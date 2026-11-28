@@ -20,6 +20,8 @@ adhere to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Changed
 
+- gmlx is now licensed under the Apache License 2.0 instead of the Business
+  Source License 1.1.
 - Qwen3.8-Flash-Next verify steps take less GPU time.
 - Qwen3.8-Flash-Next drafts faster with its DFlash 2 drafter, which attends
   over its key ring in place instead of copying the rows it reads.
@@ -27,6 +29,7 @@ adhere to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   (`GMLX_DFLASH_ROW_FLOOR` default 0.3, was 0.5), which decodes faster.
 - Qwen3.8-Flash-Next decodes faster with its DFlash 2 or MTP drafter: a verify
   goes to the GPU as it is built. `GMLX_SPEC_VERIFY_BOUND=0` turns it off.
+- Requires mlx-kquant 0.5.16.
 
 ### Fixed
 
