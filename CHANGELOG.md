@@ -6,6 +6,11 @@ adhere to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Changed
+
+- gmlx is now licensed under the Apache License 2.0 instead of the Business
+  Source License 1.1.
+
 ## [0.5.8] - 2026-11-25
 
 ### Added

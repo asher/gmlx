@@ -201,14 +201,8 @@ mlx-lm and mlx-vlm in its package, under their licenses. Speech uses
 
 ## License
 
-gmlx is released under the [Business Source License
-1.1](https://github.com/asher/gmlx/blob/main/LICENSE), which is
-source-available but not open source. You may use, modify and run gmlx for
-your own purposes, including commercial work, and you may redistribute
-unmodified copies free of charge. You may not sell gmlx or a derivative of
-it, incorporate either into a commercial product or service, or offer
-either to others as a hosted service. Each released version converts to
-the Apache License 2.0 four years after its release, and downloaded model
+gmlx is released under the [Apache License
+2.0](https://github.com/asher/gmlx/blob/main/LICENSE). Downloaded model
 weights have their own licenses.
 
 The files listed in
@@ -216,7 +210,7 @@ The files listed in
 licensed and have an SPDX header saying so. A header that names MIT beside
 another license, such as `Apache-2.0 AND MIT`, puts the parts gmlx wrote
 under MIT. The ComfyUI node pack in
-`gmlx/comfyui_pack` is licensed under the Apache License 2.0, with its own
-LICENSE file. Vendored third-party code is
+`gmlx/comfyui_pack` carries its own copy of the Apache License 2.0.
+Vendored third-party code is
 documented in
 the [third-party notices](https://github.com/asher/gmlx/blob/main/THIRD_PARTY_NOTICES.md).
