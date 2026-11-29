@@ -101,9 +101,12 @@ def _kq_tail_kernel(name: str):
     return fn
 
 
-# Queries per call that take kq's sparse decode kernel: a decode step, or a
-# speculative verify block.
+# Queries per call that reuse one evaluated zero value slot: a decode step,
+# or a speculative verify block.
 _KQ_MAX_L = 8
+# Queries per call of kq's sparse decode kernel (its limit). A longer prefill
+# chunk runs in blocks of this many.
+_KQ_BLOCK = 4096
 
 
 @functools.cache
@@ -626,29 +629,39 @@ class HyV4Attention(nn.Module):
                 and env_bool("GMLX_HY4_SPARSE_KQ", True))
 
     def _step_kq(self, q_nope, q_pe, kv, top_k, mask):
-        """A decode step or a verify block as one kq kernel call over the
-        cache rows ``kv``: every row read whole while the cache is within
-        the key budget, the picked rows through the index list past it,
-        the rope half as the score-only tail. ``mask`` is the call's bool
-        [L, S] visibility, None for one query."""
+        """Attention on kq's sparse decode kernel over the cache rows
+        ``kv``, the queries a batch dimension: every row read whole while
+        the cache is within the key budget, the picked rows through the
+        index list past it, the rope half as the score-only tail. ``mask``
+        is the call's bool [L, S] visibility, None for one query. A chunk
+        longer than the kernel takes runs in blocks of queries."""
         B, _, L, _ = q_nope.shape
         kernel = _kq_tail_kernel("sdpa_sparse_decode")
         q = mx.concatenate([self.embed_q(q_nope).astype(kv.dtype),
                             q_pe.astype(kv.dtype)], axis=-1)
-        if top_k is None:
-            out = kernel(q, kv, kv[:, 0, :1], _no_rows(B, L), self.scale,
-                         sinks=self.sinks, win_mask=mask, score_tail=64)
-        else:
-            idx = top_k[:, 0].astype(mx.int32)
+        idx = None if top_k is None else top_k[:, 0].astype(mx.int32)
+        outs = []
+        for j0 in range(0, L, _KQ_BLOCK):
+            j1 = min(j0 + _KQ_BLOCK, L)
+            qb = q if j1 - j0 == L else q[:, :, j0:j1]
+            mb = None if mask is None else mask[j0:j1]
+            if idx is None:
+                outs.append(kernel(
+                    qb, kv, kv[:, 0, :1], _no_rows(B, j1 - j0), self.scale,
+                    sinks=self.sinks, win_mask=mb, score_tail=64))
+                continue
+            ib = idx if j1 - j0 == L else idx[:, j0:j1]
             sel_mask = None
-            if mask is not None:
+            if mb is not None:
                 # A query with fewer visible keys than the budget picks
                 # some it cannot see.
                 sel_mask = mx.take_along_axis(
-                    mx.broadcast_to(mask, (B,) + mask.shape), idx, axis=-1)
-            out = kernel(q, kv[:, :, -1:], kv[:, 0], idx, self.scale,
-                         sinks=self.sinks, win_mask=_no_window(L),
-                         sel_mask=sel_mask, score_tail=64)
+                    mx.broadcast_to(mb, (B,) + mb.shape), ib, axis=-1)
+            outs.append(kernel(
+                qb, kv[:, :, -1:], kv[:, 0], ib, self.scale,
+                sinks=self.sinks, win_mask=_no_window(j1 - j0),
+                sel_mask=sel_mask, score_tail=64))
+        out = outs[0] if len(outs) == 1 else mx.concatenate(outs, axis=2)
         return self.unembed_out(out)
 
     def __call__(
@@ -701,9 +714,9 @@ class HyV4Attention(nn.Module):
                 and idx_cache.keys is not None:
             depends_keys(kv_cache, (idx_cache.keys, idx_cache.values))
 
-        if (L <= _KQ_MAX_L and self._kq_ok(kv)
-                and (mask is None or (not isinstance(mask, str)
-                                      and mask.ndim == 2))):
+        if self._kq_ok(kv) and (
+                (L == 1 and mask is None)
+                or (isinstance(mask, mx.array) and mask.ndim == 2)):
             out = self._step_kq(q_nope, q_pe, kv, top_k, mask)
             out = out.transpose(0, 2, 1, 3).reshape(B, L, -1)
             out = out * mx.sigmoid(self.attn_gate(x)).astype(out.dtype)

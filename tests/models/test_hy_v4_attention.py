@@ -372,14 +372,18 @@ def _assert_kernel_as_close_as_ops(kq_out, ops_out, ref):
     assert kq_err <= max(2 * ops_err, 1e-3 * scale), (kq_err, ops_err, scale)
 
 
-@pytest.mark.parametrize("prefill,topk,block", [
-    (11, None, 1),   # every cached row, one query
-    (11, 6, 1),      # the picked rows, one query
-    (11, None, 4),   # every cached row, a causal verify block
-    (11, 6, 4),      # picked rows, a block whose first rows see few keys
+@pytest.mark.parametrize("prefill,topk,block,kq_block", [
+    (11, None, 1, None),   # every cached row, one query
+    (11, 6, 1, None),      # the picked rows, one query
+    (11, None, 4, None),   # every cached row, a causal verify block
+    (11, 6, 4, None),      # picked rows, a block whose first rows see few keys
+    (11, 6, 12, None),     # a prefill chunk past the key budget
+    (11, 6, 12, 5),        # the same chunk in blocks of queries
 ])
 def test_kernel_step_matches_fp64_reference(monkeypatch, prefill, topk,
-                                            block):
+                                            block, kq_block):
+    if kq_block is not None:
+        monkeypatch.setattr(hy_v4_model, "_KQ_BLOCK", kq_block)
     attn = _kq_attention(seed=21)
     rng = np.random.default_rng(22)
     D = KQ_SHAPE["hidden_size"]
