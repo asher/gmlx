@@ -1,18 +1,28 @@
-"""Where the cluster port listens, a taken port, and the frames the
-listener refuses before AUTH. Every listener binds loopback on port 0."""
+"""Where the cluster port listens, a taken port, the accept loop, and the
+frames the listener refuses from a peer, before AUTH and after. Every
+listener binds loopback on port 0."""
 from __future__ import annotations
 
+import errno
+import fcntl
 import logging
+import resource
+import socket
+import sys
+import threading
 
 import numpy as np
 import pytest
 
-from gmlx.cluster import discovery
+from gmlx.cluster import discovery, identity, pairing
+from gmlx.cluster import listener as listener_mod
 from gmlx.cluster import protocol as P
 from gmlx.cluster.errors import ClusterLinkError, ClusterRemoteError, Status
 from gmlx.cluster.link import Link
-from gmlx.cluster.listener import LOOPBACK, Listener, bind_addresses
-from gmlx.cluster.transport import TcpTransport
+from gmlx.cluster.listener import LOOPBACK, PREAUTH_MAX, Listener, bind_addresses, \
+    bind_targets
+from gmlx.cluster.transport import IP_BOUND_IF, IPV6_BOUND_IF, ServerSocket, \
+    TcpServerSocket, TcpTransport, Transport
 
 _BRIDGE = discovery.InterfaceAddrs(True, ("169.254.1.2",), ("fe80::1%bridge0",))
 _WIFI = discovery.InterfaceAddrs(True, ("192.168.1.5",), ("fe80::9%en0",))
@@ -40,10 +50,107 @@ def test_a_named_interface_or_address_binds_itself_and_loopback():
     assert bind_addresses("127.0.0.1", addrs_of=_addrs_of) == [LOOPBACK]
 
 
+def test_an_interface_s_sockets_are_bound_to_it():
+    assert bind_targets("thunderbolt", bridge="bridge0", addrs_of=_addrs_of) == [
+        ("169.254.1.2", "bridge0"), ("fe80::1%bridge0", "bridge0"), (LOOPBACK, None)]
+    assert bind_targets("en0", addrs_of=_addrs_of)[0] == ("192.168.1.5", "en0")
+    assert bind_targets("10.0.0.7", addrs_of=_addrs_of) == [("10.0.0.7", None),
+                                                            (LOOPBACK, None)]
+
+
+_WILDCARDS = ("0.0.0.0", "::", "[::]", "::0", "0:0:0:0:0:0:0:0", "::%en0", "0", "0.0",
+              "0x0", "", " ", "*", "any")
+
+
 def test_no_setting_binds_a_wildcard():
     for bind in ("thunderbolt", "loopback", "en0", "bridge0"):
         got = bind_addresses(bind, bridge="bridge0", addrs_of=_addrs_of)
         assert not {"0.0.0.0", "::"} & set(got)
+    for bind in _WILDCARDS:
+        with pytest.raises(ValueError, match="every network of this Mac; use thunderbolt"):
+            bind_addresses(bind, bridge="bridge0", addrs_of=_addrs_of)
+
+
+def test_a_listener_told_to_bind_a_wildcard_stays_off(make_node, caplog):
+    lst = Listener(make_node("alpha").home, name="alpha", port=0, bind="0.0.0.0")
+    with caplog.at_level(logging.WARNING, logger="gmlx.cluster.listener"):
+        assert lst.start() is False
+    assert not lst.active and lst.addresses == [] and "every network" in lst.refusal
+    assert len(caplog.records) == 1
+
+
+@pytest.mark.skipif(sys.platform != "darwin", reason="IP_BOUND_IF is a macOS option")
+@pytest.mark.parametrize("host, level, opt", [
+    (LOOPBACK, socket.IPPROTO_IP, IP_BOUND_IF), ("::1", socket.IPPROTO_IPV6, IPV6_BOUND_IF)])
+def test_a_socket_on_an_interface_is_bound_to_it(host, level, opt):
+    server = TcpTransport().listen(host, 0, interface="lo0")
+    try:
+        assert server._sock.getsockopt(level, opt) == socket.if_nametoindex("lo0")
+        conn = TcpTransport().connect(host, server.address[1])
+        got = server.accept(threading.Event())
+        assert got is not None
+        got.close()
+        conn.close()
+    finally:
+        server.close()
+
+
+def test_accept_takes_a_descriptor_past_1023():
+    """The accept wait is a selector, not select(), which refuses a
+    descriptor number of FD_SETSIZE or more."""
+    soft, hard = resource.getrlimit(resource.RLIMIT_NOFILE)
+    want = 2048
+    if soft < want and hard != resource.RLIM_INFINITY and hard < want:
+        pytest.skip(f"the descriptor limit is {hard}")
+    if soft < want:
+        resource.setrlimit(resource.RLIMIT_NOFILE, (want, hard))
+    raw = socket.create_server((LOOPBACK, 0))
+    try:
+        high = socket.socket(fileno=fcntl.fcntl(raw.fileno(), fcntl.F_DUPFD, 1500))
+        raw.close()
+        assert high.fileno() >= 1500
+        server = TcpServerSocket(high)
+        client = TcpTransport().connect(LOOPBACK, server.address[1])
+        got = server.accept(threading.Event())
+        assert got is not None
+        got.close()
+        client.close()
+        server.close()
+    finally:
+        raw.close()
+        if soft < want:
+            resource.setrlimit(resource.RLIMIT_NOFILE, (soft, hard))
+
+
+class _BrokenSocket(ServerSocket):
+    address = (LOOPBACK, 4321)
+
+    def accept(self, stop):
+        raise OSError(errno.EBADF, "Bad file descriptor")
+
+    def close(self):
+        pass
+
+
+class _BrokenTransport(Transport):
+    def connect(self, host, port, *, timeout=3.0):
+        raise NotImplementedError
+
+    def listen(self, host, port, *, interface=None):
+        return _BrokenSocket()
+
+
+def test_an_accept_loop_that_fails_logs_and_turns_the_listener_off(make_node, caplog):
+    lst = Listener(make_node("alpha").home, name="alpha", port=4321,
+                   transport=_BrokenTransport(), addresses=[LOOPBACK])
+    with caplog.at_level(logging.WARNING, logger="gmlx.cluster.listener"):
+        assert lst.start()
+        for t in lst._threads:
+            t.join(30)
+    assert not lst.active and "Bad file descriptor" in lst.refusal
+    (rec,) = caplog.records
+    assert "stopped listening" in rec.getMessage() and rec.exc_info is None
+    lst.stop()
 
 
 def test_a_taken_port_logs_once_and_turns_the_cluster_off(make_node, caplog):
@@ -89,3 +196,194 @@ def test_a_handshake_frame_with_tensors_is_dropped(make_node):
         link.request(P.Op.HELLO, meta={"node_id": "x", "nonce": "y"}, preauth=True,
                      tensors=[P.Tensor.from_numpy(np.zeros(4, np.uint8))])
     assert link.closed
+
+
+def test_the_hello_reply_names_the_node_and_nothing_more(nodes):
+    a, b = nodes
+    rogue = _Raw(b.listener.port)
+    try:
+        rogue.send(_frame(P.Op.HELLO, _hello(a)))
+        reply = rogue.frame()
+        assert reply.status == Status.OK
+        assert set(reply.meta) == {"proto", "node_id", "name", "port", "nonce"}
+    finally:
+        rogue.close()
+    b.settle()
+
+
+# A peer's malformed input: one log line per connection, never a traceback,
+# and the listener goes on serving.
+
+def _frame(op, meta: dict | None = None, *, raw_meta: bytes | None = None, seq: int = 1):
+    if raw_meta is None:
+        return P.to_bytes(P.Frame(op=op, seq=seq, meta=meta))
+    flags = P.Flag.HAS_META if raw_meta else 0
+    return P.HEADER.pack(P.MAGIC, P.PROTO, int(op), int(flags), 0, seq, 0, 0, 0,
+                         len(raw_meta), 0, 0) + raw_meta
+
+
+def _hello(node, **over) -> dict:
+    return {**identity.hello_fields(node.mine()), "nonce": pairing.new_nonce(),
+            "purpose": "link", **over}
+
+
+class _Raw:
+    """A client that writes bytes to the listener and reads its frames."""
+
+    def __init__(self, port):
+        self.s = socket.create_connection((LOOPBACK, port), timeout=30)
+
+    def send(self, raw: bytes) -> None:
+        self.s.sendall(raw)
+
+    def _take(self, n):
+        buf = bytearray()
+        while len(buf) < n:
+            k = self.s.recv(n - len(buf))
+            if not k:
+                raise ConnectionResetError("the listener hung up")
+            buf += k
+        return buf
+
+    def frame(self) -> P.Frame:
+        return P.read_frame(self._take)
+
+    def wait_closed(self) -> None:
+        try:
+            while self.s.recv(65536):
+                pass
+        except ConnectionResetError:
+            pass
+
+    def close(self) -> None:
+        self.s.close()
+
+
+def _hello_then_auth(a, auth_meta):
+    """HELLO as ``a``, then one AUTH with ``auth_meta``."""
+    def run(rogue):
+        rogue.send(_frame(P.Op.HELLO, _hello(a)))
+        assert rogue.frame().status == Status.OK
+        rogue.send(_frame(P.Op.AUTH, auth_meta, seq=2))
+    return run
+
+
+def _proved_then(a, b, node_meta):
+    """The whole handshake as ``a``, with ``node_meta`` as its second AUTH."""
+    def run(rogue):
+        mine = _hello(a)
+        rogue.send(_frame(P.Op.HELLO, mine))
+        reply = rogue.frame()
+        key = a.home.find("beta").key_bytes()
+        mac = pairing.proof(key, "client", mine["nonce"], reply.meta["nonce"],
+                            mine["node_id"], reply.meta["node_id"])
+        rogue.send(_frame(P.Op.AUTH, {"mac": mac}, seq=2))
+        assert rogue.frame().status == Status.OK
+        rogue.send(_frame(P.Op.AUTH, node_meta, seq=3))
+    return run
+
+
+def _sends(raw_of):
+    return lambda a, b: (lambda rogue: rogue.send(raw_of(a)))
+
+
+_PREAUTH_INPUTS = {
+    "json nested past the parser": _sends(
+        lambda a: _frame(P.Op.HELLO, raw_meta=b"[" * 30000 + b"]" * 30000)),
+    "meta that is not UTF-8": _sends(
+        lambda a: _frame(P.Op.HELLO, raw_meta=b'{"name": "\xff"}')),
+    "a NaN": _sends(lambda a: _frame(P.Op.HELLO, raw_meta=b'{"proto": NaN}')),
+    "a lone surrogate nonce": _sends(lambda a: _frame(P.Op.HELLO, _hello(a, nonce="\ud800"))),
+    "a lone surrogate node id": _sends(
+        lambda a: _frame(P.Op.HELLO, _hello(a, node_id="\udfff"))),
+    "a node id of another form": _sends(
+        lambda a: _frame(P.Op.HELLO, _hello(a, node_id="a/../b"))),
+    "a name that is a list": _sends(
+        lambda a: _frame(P.Op.HELLO, _hello(a, node_id="c" * 32, name=[[["x"]]]))),
+    "a protocol that is a string": _sends(lambda a: _frame(P.Op.HELLO, _hello(a, proto="1"))),
+    "a non-ASCII mac": lambda a, b: _hello_then_auth(a, {"mac": "\u00e9" * 64}),
+    "a short mac": lambda a, b: _hello_then_auth(a, {"mac": "ab"}),
+    "a mac that is a number": lambda a, b: _hello_then_auth(a, {"mac": 5}),
+    "no node fields": lambda a, b: _proved_then(a, b, {"node": "x"}),
+    "node fields of the wrong types": lambda a, b: _proved_then(
+        a, b, {"node": {"gmlx": [1], "ram": "lots", "chip": {"a": 1}}}),
+}
+
+
+@pytest.mark.parametrize("name", list(_PREAUTH_INPUTS))
+def test_malformed_handshake_input_logs_one_line(nodes, caplog, name):
+    a, b = nodes
+    rogue = _Raw(b.listener.port)
+    with caplog.at_level(logging.INFO, logger="gmlx.cluster.listener"):
+        try:
+            _PREAUTH_INPUTS[name](a, b)(rogue)
+            rogue.wait_closed()
+        finally:
+            rogue.close()
+        b.settle()
+    (rec,) = [r for r in caplog.records if r.name == "gmlx.cluster.listener"]
+    assert rec.levelno == logging.WARNING and rec.exc_info is None
+    assert "\n" not in rec.getMessage()
+    link = a.link_to(b)
+    assert link.ping() >= 0
+    link.bye()
+
+
+def _post_auth_head(op, *, meta_len=0, n_tensors=0, payload_len=0) -> bytes:
+    flags = P.Flag.HAS_META if meta_len else 0
+    return P.HEADER.pack(P.MAGIC, P.PROTO, int(op), int(flags), n_tensors, 50, 0, 0, 0,
+                         meta_len, 0, payload_len)
+
+
+_SESSION_INPUTS = {
+    "a payload past free memory": _post_auth_head(P.Op.FORWARD, n_tensors=1,
+                                                  payload_len=1 << 62),
+    "meta past the limit": _post_auth_head(P.Op.STAT, meta_len=P.META_MAX + 1),
+    "tensors on LOAD": _post_auth_head(P.Op.LOAD, n_tensors=1, payload_len=4),
+    "json nested past the parser": _frame(P.Op.STAT, raw_meta=b"[" * 100000 + b"]" * 100000,
+                                          seq=50),
+    "a reply where a request belongs": _frame(P.Op.PING | P.REPLY, {}, seq=50),
+    "bad magic": b"HTTP/1.1 200 OK\r\n" + b"\0" * 64,
+}
+
+
+@pytest.mark.parametrize("name", list(_SESSION_INPUTS))
+def test_malformed_input_after_auth_logs_one_line(nodes, caplog, name):
+    a, b = nodes
+    link = a.link_to(b)
+    assert link.ping() >= 0
+    sock = link.conn._sock
+    with caplog.at_level(logging.INFO, logger="gmlx.cluster.listener"):
+        sock.sendall(_SESSION_INPUTS[name])
+        sock.settimeout(30)
+        try:
+            while sock.recv(65536):
+                pass
+        except ConnectionResetError:
+            pass
+        b.settle()
+    link.close()
+    (rec,) = [r for r in caplog.records if r.name == "gmlx.cluster.listener"]
+    assert rec.exc_info is None and "\n" not in rec.getMessage()
+    again = a.link_to(b)
+    assert again.ping() >= 0
+    again.bye()
+
+
+def test_connections_past_the_handshake_cap_are_closed_at_accept(nodes, caplog,
+                                                                  monkeypatch):
+    a, b = nodes
+    monkeypatch.setattr(listener_mod, "CONTROL_TIMEOUT_S", 60.0)
+    held = [_Raw(b.listener.port) for _ in range(PREAUTH_MAX)]
+    with caplog.at_level(logging.WARNING, logger="gmlx.cluster.listener"):
+        extra = _Raw(b.listener.port)
+        extra.wait_closed()
+        extra.close()
+        assert any("others are in the handshake" in r.getMessage()
+                   for r in caplog.records)
+        for r in held:
+            r.close()
+        b.settle()
+    link = a.link_to(b)
+    assert link.ping() >= 0
+    link.bye()

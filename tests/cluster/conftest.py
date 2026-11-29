@@ -46,6 +46,16 @@ class Node:
             node_id=theirs["node_id"], name=theirs["name"], key=key.hex(), host=LOOPBACK,
             port=lst.port, paired_at=time.time()))
 
+    def settle(self) -> None:
+        """Wait until every connection this node's listener serves has ended,
+        its log lines written."""
+        lst = self.listener
+        with lst._conns_lock:
+            threads = list(lst._conns.values())
+        for t in threads:
+            t.join(30)
+            assert not t.is_alive()
+
     def link_to(self, other: "Node", **kw):
         peer = self.home.find(other.name)
         return open_link(TcpTransport(), LOOPBACK, other.listener.port, peer=peer,

@@ -151,3 +151,69 @@ def test_the_public_record_has_no_key():
 def test_the_store_follows_xdg_data_home(tmp_path, monkeypatch):
     monkeypatch.setenv("XDG_DATA_HOME", str(tmp_path))
     assert pairing.ClusterHome().path == tmp_path / "gmlx" / "cluster"
+
+
+def test_verify_takes_only_a_mac_of_the_issued_form():
+    """A peer's mac is checked for 64 lowercase hex before any compare, so
+    a value of another type or alphabet is a failed proof, never an
+    error."""
+    k = pairing.pair_key("K7QD2MX9PT", "s")
+    args = ("nc", "ns", "c", "s")
+    mac = pairing.proof(k, "client", *args)
+    assert pairing.is_nonce(mac) and pairing.verify(k, "client", *args, mac)
+    for bad in (mac.upper(), mac[:-1], mac + "0", "é" * 64, "\ud800" * 64, 5, None,
+                [mac]):
+        assert not pairing.verify(k, "client", *args, bad)
+
+
+def test_nonces_and_node_ids_have_the_issued_forms(tmp_path):
+    assert pairing.is_nonce(pairing.new_nonce())
+    assert pairing.is_node_id(pairing.ClusterHome(tmp_path).node_id())
+    assert pairing.is_node_id("n-beta_2")
+    for bad in ("", "a" * 65, "a/b", "a b", "\ud800", "é", 5, None):
+        assert not pairing.is_node_id(bad)
+        assert not pairing.is_nonce(bad)
+
+
+def test_a_node_id_of_another_form_is_made_again(tmp_path):
+    home = pairing.ClusterHome(tmp_path)
+    first = home.node_id()
+    home.node_path.write_text(json.dumps({"node_id": "../x"}))
+    again = home.node_id()
+    assert again != first and pairing.is_node_id(again) and home.node_id() == again
+
+
+def test_the_peer_store_is_read_again_only_when_it_changes(tmp_path, monkeypatch):
+    home = pairing.ClusterHome(tmp_path)
+    home.add_peer(_rec("n1", "studio"))
+    reads = []
+    real = home._read_json
+
+    def counted(path, default):
+        reads.append(path)
+        return real(path, default)
+    monkeypatch.setattr(home, "_read_json", counted)
+    for _ in range(3):
+        assert [p.name for p in home.peers()] == ["studio"]
+    home.peers()[0].name = "changed"            # each call hands out copies
+    assert home.find_id("n1").name == "studio"
+    assert reads.count(home.peers_path) == 1
+    pairing.ClusterHome(tmp_path).add_peer(_rec("n2", "laptop"))   # another process
+    assert {p.name for p in home.peers()} == {"studio", "laptop"}
+    assert reads.count(home.peers_path) == 2
+    home.peers_path.write_text("{not json")
+    for _ in range(2):
+        with pytest.raises(pairing.PairingError, match="not JSON"):
+            home.peers()
+    assert reads.count(home.peers_path) == 3
+    home.peers_path.unlink()
+    assert home.peers() == []
+
+
+def test_find_id_matches_a_node_id_and_never_a_name(tmp_path):
+    home = pairing.ClusterHome(tmp_path)
+    home.add_peer(_rec("n1", "studio"))
+    home.add_peer(_rec("studio-x", "laptop"))
+    assert home.find_id("n1").name == "studio"
+    assert home.find_id("studio") is None and home.find_id("laptop") is None
+    assert home.find("studio").node_id == "n1"

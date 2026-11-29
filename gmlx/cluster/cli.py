@@ -42,7 +42,30 @@ def _mine(home, ccfg) -> dict:
 
 
 def _gb(n) -> str:
-    return f"{n / 2**30:.0f} GB" if n else "unknown RAM"
+    ok = isinstance(n, int) and not isinstance(n, bool) and n > 0
+    return f"{n / 2**30:.0f} GB" if ok else "unknown RAM"
+
+
+def _count(v) -> int | None:
+    """A byte count from a peer's STAT, or None."""
+    return v if isinstance(v, int) and not isinstance(v, bool) and v >= 0 else None
+
+
+def _text(v) -> str | None:
+    return None if v is None else str(v)[:200]
+
+
+def _node_name(text: str | None, flag: str) -> str | None:
+    """``--name`` as a node name, or None when not given. Raises ValueError
+    for a name with no letter or digit."""
+    from .identity import clean_name
+
+    if text is None:
+        return None
+    name = clean_name(text)
+    if not name:
+        raise ValueError(f"{flag}: {text!r} has no letters or digits to make a node name of")
+    return name
 
 
 def _add_config(ap) -> None:
@@ -72,9 +95,9 @@ def _peer_state(peer, home, ccfg, mine) -> dict:
     try:
         rtt = link.ping()
         stat = link.stat().meta or {}
-        row.update(up=True, rtt_ms=round(rtt * 1e3, 2), chip=stat.get("chip"),
-                   ram=stat.get("ram"), gmlx=stat.get("gmlx"),
-                   offer_bytes=stat.get("offer_bytes"))
+        row.update(up=True, rtt_ms=round(rtt * 1e3, 2), chip=_text(stat.get("chip")),
+                   ram=_count(stat.get("ram")), gmlx=_text(stat.get("gmlx")),
+                   offer_bytes=_count(stat.get("offer_bytes")))
     except ClusterError as e:
         row["detail"] = str(e)
     finally:
@@ -183,14 +206,15 @@ def _find_waiting(seconds: float = 3.0):
 
 def _join(a, home, ccfg) -> int:
     from .errors import ClusterError
-    from .identity import clean_name
+    from .identity import clean_name, peer_text, port_of
     from .link import pair_with
     from .pairing import PairingError, PeerRecord, normalize_code
     from .transport import TcpTransport
 
     try:
         code = normalize_code(a.code)
-    except PairingError as e:
+        alias = _node_name(a.name, "--name")
+    except (PairingError, ValueError) as e:
         print(f"error: {e}", file=sys.stderr)
         return 2
     if a.host:
@@ -208,8 +232,8 @@ def _join(a, home, ccfg) -> int:
         return 1
     rec = home.add_peer(PeerRecord(
         node_id=theirs["node_id"],
-        name=clean_name(a.name or theirs.get("name") or "") or "peer", key=key.hex(),
-        host=host, port=int(theirs.get("port") or port), paired_at=time.time()))
+        name=alias or clean_name(peer_text(theirs.get("name"))) or "peer", key=key.hex(),
+        host=host, port=port_of(theirs.get("port")) or port, paired_at=time.time()))
     print(f"paired with {rec.name} ({theirs.get('chip') or 'unknown chip'}, "
           f"{_gb(theirs.get('ram'))}) at {host}:{rec.port}")
     return 0
@@ -217,16 +241,26 @@ def _join(a, home, ccfg) -> int:
 
 def _wait(a, home, ccfg) -> int:
     from . import discovery
+    from .link import Timeouts
     from .listener import Listener
     from .pairing import PAIR_WINDOW_S, new_code, pair_key
 
+    try:
+        alias = _node_name(a.name, "--name")
+    except ValueError as e:
+        print(f"error: {e}", file=sys.stderr)
+        return 2
     code = new_code()
     expires = time.time() + PAIR_WINDOW_S
     key = pair_key(code, home.node_id())
     name = _name(ccfg)
     port = ccfg.port if a.port is None else a.port
-    lst = Listener(home, name=name, port=port, bind=ccfg.bind)
+    lst = Listener(home, name=name, port=port, bind=ccfg.bind,
+                   timeouts=Timeouts.from_cfg(ccfg))
     before = {p.node_id for p in home.peers()}
+    # Armed before the port opens, so the other Mac can never connect
+    # ahead of it.
+    lst.expect_pairing(key, expires, name=alias)
     started = lst.start()
     adv = None
     if started and ccfg.discover:
@@ -237,7 +271,7 @@ def _wait(a, home, ccfg) -> int:
                                        "proto": "1"})
     if not started:
         # A running listener on this Mac holds the port; hand it the pairing.
-        home.write_pending(key, expires, name=a.name)
+        home.write_pending(key, expires, name=alias)
     print(f"pairing code: {code}")
     print(f"On the other Mac, run: gmlx cluster pair {code}")
     if started:
@@ -246,7 +280,6 @@ def _wait(a, home, ccfg) -> int:
             print(f"If it does not find this Mac, add: --host {addrs.split(', ')[0]} "
                   f"--port {lst.port}   (this Mac: {addrs})")
     print(f"Waiting {PAIR_WINDOW_S / 60:.0f} minutes. Ctrl-C stops.", flush=True)
-    lst.expect_pairing(key, expires, name=a.name)
     rec = None
     try:
         while time.time() < expires:
@@ -290,7 +323,8 @@ def _cmd_pair(argv, prog: str) -> int:
                     help="The cluster port: the other Mac's with CODE, this Mac's without "
                          "(default: cluster.port).")
     ap.add_argument("--name", default=None, metavar="NAME",
-                    help="The name this Mac keeps for the other Mac (default: the name it "
+                    help="The name this Mac keeps for the other Mac, made a node name: "
+                         "lowercase letters, digits and dashes (default: the name it "
                          "reports).")
     _add_config(ap)
     a = ap.parse_args(argv)
@@ -369,6 +403,10 @@ def _plan_pins(a, setting):
         raise ValueError(f"--cuts: expected layer numbers, got {a.cuts!r}") from None
     if any(c <= 0 for c in cuts) or any(b <= a_ for a_, b in zip(cuts, cuts[1:])):
         raise ValueError(f"--cuts: layer numbers must be positive and rise, got {list(cuts)}")
+    if len(nodes) == 1:
+        raise ValueError(f"--nodes: a split takes this Mac first and at least one paired "
+                         f"Mac, got only {nodes[0]}; name two or more, such as "
+                         f"--nodes {nodes[0]},PEER, or drop --nodes")
     if nodes and cuts and len(cuts) != len(nodes) - 1:
         raise ValueError(f"{len(nodes)} nodes take {len(nodes) - 1} cut"
                          f"{_s(len(nodes) - 1)}, got {list(cuts)}")
@@ -415,8 +453,8 @@ def _cmd_plan(argv, prog: str) -> int:
                     help="Requests at once to reserve KV for (default: the model's "
                          "cluster.width, else 1).")
     ap.add_argument("--nodes", default=None, metavar="A,B",
-                    help="Pin the Macs, this Mac first, and plan a split even when the "
-                         "model fits here.")
+                    help="Pin the Macs, this Mac first and at least one paired Mac, and "
+                         "plan a split even when the model fits here.")
     ap.add_argument("--cuts", default=None, metavar="40,62",
                     help="Pin the layer each Mac after the first starts at, and plan a "
                          "split even when the model fits here.")

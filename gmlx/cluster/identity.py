@@ -1,8 +1,9 @@
 """Who a node is, and which GGUF a model is.
 
-A node's HELLO names its protocol, its gmlx, mlx-kquant and mlx versions, a
-hash of its gmlx source, its chip and its RAM. Two nodes with different
-versions never link. Two with the same versions and different source link
+A node's HELLO names its protocol, its node id, its name and its port.
+Once both sides have proved the pairing key, each sends its node fields:
+its gmlx, mlx-kquant and mlx versions, a hash of its gmlx source, its chip
+and its RAM. Two nodes with different versions never link. Two with the same versions and different source link
 only under ``GMLX_CLUSTER_ALLOW_SKEW=1``: the source hash covers every
 ``.py`` file of the installed gmlx package, the tensor name remap and the
 copied model code among them, and those decide which tensors a segment
@@ -111,9 +112,49 @@ def default_name() -> str:
 
 
 def node_info(node_id: str, name: str) -> dict:
-    """The HELLO fields of this node, without the nonce."""
+    """Everything this node tells a peer, without the nonce: the HELLO
+    fields and the node fields."""
     return {"proto": PROTO, "node_id": node_id, "name": name, **versions(),
             "source": source_hash(), "chip": chip(), "ram": ram_bytes()}
+
+
+# What HELLO carries before AUTH, and what crosses only after it.
+HELLO_FIELDS = ("proto", "node_id", "name", "port")
+NODE_FIELDS = ("gmlx", "kq", "mlx", "source", "chip", "ram")
+_FIELD_CHARS = 200
+
+
+def peer_text(value) -> str:
+    """A string field of a peer's frame, cut short; any other value is
+    empty."""
+    return value[:_FIELD_CHARS] if isinstance(value, str) else ""
+
+
+def hello_fields(info: dict) -> dict:
+    return {k: info[k] for k in HELLO_FIELDS if k in info}
+
+
+def node_fields(info: dict) -> dict:
+    return {k: info.get(k) for k in NODE_FIELDS}
+
+
+def peer_node_fields(meta) -> dict | None:
+    """A peer's node fields from the meta of its second AUTH frame, as
+    short strings and a RAM byte count, or None when there are none."""
+    node = meta.get("node") if isinstance(meta, dict) else None
+    if not isinstance(node, dict):
+        return None
+    out: dict = {k: str(node.get(k))[:_FIELD_CHARS] for k in NODE_FIELDS if k != "ram"}
+    ram = node.get("ram")
+    out["ram"] = ram if isinstance(ram, int) and not isinstance(ram, bool) and ram >= 0 else 0
+    return out
+
+
+def port_of(value) -> int | None:
+    """``value`` when it is a TCP port number, else None."""
+    if isinstance(value, int) and not isinstance(value, bool) and 1 <= value <= 65535:
+        return value
+    return None
 
 
 _VERSION_FIELDS = (("proto", "cluster protocol"), ("gmlx", "gmlx"),
@@ -124,12 +165,26 @@ def allow_skew() -> bool:
     return os.environ.get(SKEW_ENV, "").strip().lower() in ("1", "true", "yes", "on")
 
 
-def hello_refusal(mine: dict, theirs: dict, *, skew_ok: bool | None = None
-                  ) -> tuple[Status, str] | None:
-    """Why this node refuses a peer's HELLO, or None. The message names both
-    sides."""
+def proto_refusal(mine: dict, theirs: dict) -> tuple[Status, str] | None:
+    """Why this node refuses a peer's HELLO before AUTH: another cluster
+    protocol. None when it speaks this one."""
+    proto = theirs.get("proto")
+    if not isinstance(proto, int) or isinstance(proto, bool) or proto != mine.get("proto"):
+        them = peer_text(theirs.get("name")) or "the peer"
+        shown = proto if isinstance(proto, int) else peer_text(proto) or "unknown"
+        return (Status.E_VERSION,
+                f"cluster protocol {shown} on {them}, "
+                f"{mine.get('proto')} on {mine.get('name') or 'this Mac'}; install the same "
+                "releases on every Mac in the cluster")
+    return None
+
+
+def version_refusal(mine: dict, theirs: dict, *, skew_ok: bool | None = None
+                    ) -> tuple[Status, str] | None:
+    """Why this node refuses a peer's node fields after AUTH, or None. The
+    message names both sides."""
     me = mine.get("name") or "this Mac"
-    them = theirs.get("name") or "the peer"
+    them = peer_text(theirs.get("name")) or "the peer"
     for key, label in _VERSION_FIELDS:
         a, b = mine.get(key), theirs.get(key)
         if str(a) != str(b):

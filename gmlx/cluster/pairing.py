@@ -10,15 +10,22 @@ pairing gets a key of its own.
 
 Each Mac keeps its node id in ``node.json`` and its peers in
 ``peers.json`` under ``$XDG_DATA_HOME/gmlx/cluster``, both mode 0600.
+
+A nonce is 64 lowercase hex characters and a node id at most 64 ASCII
+letters, digits, dashes and underscores (this module issues 32 hex). A
+handshake checks both forms on a peer's values before any proof is made
+over them.
 """
 from __future__ import annotations
 
 import contextlib
+import copy
 import fcntl
 import hashlib
 import hmac
 import json
 import os
+import re
 import secrets
 import time
 from dataclasses import asdict, dataclass, field
@@ -34,8 +41,20 @@ _SCRYPT = {"n": 1 << 14, "r": 8, "p": 1, "dklen": 32}
 _DOMAIN = b"gmlx-cluster-v1"
 
 
+_HEX64 = re.compile(r"[0-9a-f]{64}")
+_NODE_ID = re.compile(r"[A-Za-z0-9_-]{1,64}")
+
+
 class PairingError(ValueError):
     """A code that does not parse, or a peer store that cannot be read."""
+
+
+def is_nonce(value) -> bool:
+    return isinstance(value, str) and _HEX64.fullmatch(value) is not None
+
+
+def is_node_id(value) -> bool:
+    return isinstance(value, str) and _NODE_ID.fullmatch(value) is not None
 
 
 def new_code() -> str:
@@ -75,9 +94,12 @@ def proof(key: bytes, role: str, nonce_c: str, nonce_s: str, id_c: str, id_s: st
 
 def verify(key: bytes, role: str, nonce_c: str, nonce_s: str, id_c: str, id_s: str,
            mac) -> bool:
-    if not isinstance(mac, str):
+    """Whether ``mac``, a peer's value, is the proof. Anything but 64 hex
+    characters is not."""
+    if not is_nonce(mac):          # a proof has the form of a nonce
         return False
-    return hmac.compare_digest(proof(key, role, nonce_c, nonce_s, id_c, id_s), mac)
+    want = proof(key, role, nonce_c, nonce_s, id_c, id_s)
+    return hmac.compare_digest(want.encode("ascii"), mac.encode("ascii"))
 
 
 def new_nonce() -> str:
@@ -132,6 +154,8 @@ class ClusterHome:
 
     def __init__(self, path: str | os.PathLike | None = None):
         self.path = Path(path) if path is not None else default_home()
+        # (stat key, rows or the error) of the last peers.json read.
+        self._peers_cache: tuple | None = None
 
     @property
     def peers_path(self) -> Path:
@@ -175,13 +199,14 @@ class ClusterHome:
             raise PairingError(f"{path} is not JSON ({e}); remove it and pair again") from None
 
     def node_id(self) -> str:
-        """This Mac's node id, made on first use."""
+        """This Mac's node id, made on first use, and made again when the
+        stored one is not of the issued form."""
         doc = self._read_json(self.node_path, None)
-        if isinstance(doc, dict) and isinstance(doc.get("node_id"), str):
+        if isinstance(doc, dict) and is_node_id(doc.get("node_id")):
             return doc["node_id"]
         with self.locked():
             doc = self._read_json(self.node_path, None)
-            if isinstance(doc, dict) and isinstance(doc.get("node_id"), str):
+            if isinstance(doc, dict) and is_node_id(doc.get("node_id")):
                 return doc["node_id"]
             node_id = secrets.token_hex(16)
             _write_private(self.node_path, json.dumps(
@@ -189,18 +214,39 @@ class ClusterHome:
             return node_id
 
     def peers(self) -> list[PeerRecord]:
-        doc = self._read_json(self.peers_path, {"peers": []})
+        """The paired Macs. ``peers.json`` is read again only when it
+        changed (every write replaces the file), so a listener does not
+        read it for each connection."""
+        try:
+            st = os.stat(self.peers_path)
+        except FileNotFoundError:
+            self._peers_cache = None
+            return []
+        except OSError as e:
+            raise PairingError(f"cannot read {self.peers_path}: {e}") from None
+        stamp = (st.st_dev, st.st_ino, st.st_mtime_ns, st.st_size)
+        if self._peers_cache is None or self._peers_cache[0] != stamp:
+            try:
+                rows = self._parse_peers(self._read_json(self.peers_path, {"peers": []}))
+            except PairingError as e:
+                rows = e
+            self._peers_cache = (stamp, rows)
+        rows = self._peers_cache[1]
+        if isinstance(rows, PairingError):
+            raise PairingError(str(rows))
+        return [PeerRecord(**copy.deepcopy(row)) for row in rows]
+
+    def _parse_peers(self, doc) -> list[dict]:
         rows = doc.get("peers") if isinstance(doc, dict) else None
         if not isinstance(rows, list):
             raise PairingError(f"{self.peers_path} has no peers list; remove it and pair again")
-        out = []
         for row in rows:
             try:
-                out.append(PeerRecord(**row))
+                PeerRecord(**row)
             except TypeError as e:
                 raise PairingError(f"{self.peers_path}: a peer entry does not parse ({e})") \
                     from None
-        return out
+        return rows
 
     def has_peers(self) -> bool:
         try:
@@ -213,6 +259,10 @@ class ClusterHome:
             if name_or_id in (p.name, p.node_id):
                 return p
         return None
+
+    def find_id(self, node_id: str) -> PeerRecord | None:
+        """The peer with this node id; a name never matches."""
+        return next((p for p in self.peers() if p.node_id == node_id), None)
 
     def _save(self, peers: list[PeerRecord]) -> None:
         self._ensure()

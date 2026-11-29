@@ -6,11 +6,14 @@ from __future__ import annotations
 import json
 import os
 import re
+import socket
 import threading
 
 import pytest
 
 from gmlx.cluster import cli, discovery, identity, listener, pairing
+from gmlx.cluster import protocol as P
+from gmlx.cluster.errors import ClusterProtocolError
 from gmlx.cluster.link import pair_with
 from gmlx.cluster.transport import TcpTransport
 from gmlx.commands.doctor import check_cluster
@@ -112,8 +115,11 @@ def test_pair_waits_for_the_other_mac(make_node, monkeypatch, tmp_path, capsys):
     started = threading.Event()
     made = []
 
+    armed = []
+
     class Spy(listener.Listener):
         def start(self):
+            armed.append(self._pair_key is not None)
             ok = super().start()
             made.append(self)
             started.set()
@@ -132,10 +138,152 @@ def test_pair_waits_for_the_other_mac(make_node, monkeypatch, tmp_path, capsys):
         pair_with(TcpTransport(), "127.0.0.1", lst.port, "K7QD2MX9PT", mine=b.mine())
     finally:
         t.join(60)
-    assert rc == [0]
+    assert rc == [0] and armed == [True]
     out = capsys.readouterr().out
     assert "pairing code: K7QD2MX9PT" in out and "paired with beta" in out
     assert a.home.find("beta").node_id == b.home.node_id()
+
+
+def test_the_name_a_mac_is_paired_under_can_be_pinned(make_node, monkeypatch, tmp_path):
+    """``--name`` on the waiting side is cleaned to a node name, as on the
+    joining side, so a config can pin the Mac by it."""
+    a, b = make_node("alpha"), make_node("beta")
+    started = threading.Event()
+    made = []
+
+    class Spy(listener.Listener):
+        def start(self):
+            ok = super().start()
+            made.append(self)
+            started.set()
+            return ok
+    monkeypatch.setattr(listener, "Listener", Spy)
+    monkeypatch.setattr(pairing, "new_code", lambda: "K7QD2MX9PT")
+    _as(monkeypatch, a)
+    rc = []
+    t = threading.Thread(target=lambda: rc.append(cli.cmd_cluster(
+        ["pair", "--port", "0", "--name", "Studio Mac", "--config", _config(tmp_path)])))
+    t.start()
+    try:
+        assert started.wait(30)
+        pair_with(TcpTransport(), "127.0.0.1", made[0].port, "K7QD2MX9PT", mine=b.mine())
+    finally:
+        t.join(60)
+    assert rc == [0]
+    (rec,) = a.home.peers()
+    assert rec.name == "studio-mac" and rec.node_id == b.home.node_id()
+    cfg = build_config({"cluster": {"name": "alpha"}, "models": {"m": {
+        "path": "/abs/m.gguf", "cluster": {"nodes": ["alpha", rec.name]}}}})
+    assert cfg.models["m"].cluster.nodes == ("alpha", "studio-mac")
+
+
+@pytest.mark.parametrize("argv", [["--name", "!!!"], ["K7QD2MX9PT", "--host", "127.0.0.1",
+                                                      "--name=---"]])
+def test_a_name_with_nothing_to_keep_is_refused(make_node, monkeypatch, tmp_path, capsys,
+                                                argv):
+    _as(monkeypatch, make_node("alpha"))
+    assert cli.cmd_cluster(["pair", *argv, "--config", _config(tmp_path)]) == 2
+    assert "no letters or digits" in capsys.readouterr().err
+
+
+# A rogue peer: whatever it sends, a command prints one line.
+
+class _Rogue:
+    """A loopback server that answers the frames of one connection with
+    scripted replies, then hangs up."""
+
+    def __init__(self, replies):
+        self.srv = socket.create_server(("127.0.0.1", 0))
+        self.srv.settimeout(30)
+        self.port = self.srv.getsockname()[1]
+        self.replies = replies
+        self.t = threading.Thread(target=self._run, daemon=True)
+        self.t.start()
+
+    def _run(self):
+        try:
+            s, _ = self.srv.accept()
+        except OSError:
+            return
+        with s:
+            s.settimeout(30)
+
+            def take(n):
+                buf = bytearray()
+                while len(buf) < n:
+                    k = s.recv(n - len(buf))
+                    if not k:
+                        raise ConnectionResetError
+                    buf += k
+                return buf
+            try:
+                for make in self.replies:
+                    s.sendall(make(P.read_frame(take)))
+            except (OSError, ClusterProtocolError):
+                pass
+
+    def close(self):
+        self.t.join(60)
+        self.srv.close()
+
+
+def _raw_reply(req, meta: bytes) -> bytes:
+    return P.HEADER.pack(P.MAGIC, P.PROTO, int(req.op | P.REPLY), int(P.Flag.HAS_META), 0,
+                         req.seq, 0, 0, 0, len(meta), 0, 0) + meta
+
+
+def _hello_reply(**over):
+    meta = {"proto": P.PROTO, "node_id": "b" * 32, "name": "beta", "port": 1,
+            "nonce": "0" * 64, **over}
+    return lambda req: P.to_bytes(req.reply(meta=meta))
+
+
+_ROGUE = {
+    "not a gmlx node": [lambda req: b"HTTP/1.1 400 Bad Request\r\n" + b"\0" * 64],
+    "json nested past the parser": [lambda req: _raw_reply(req, b"[" * 30000 + b"]" * 30000)],
+    "a NaN": [lambda req: _raw_reply(req, b'{"proto": NaN}')],
+    "a lone surrogate nonce": [_hello_reply(nonce="\ud800")],
+    "a lone surrogate node id": [_hello_reply(node_id="\udfff")],
+    "a non-ASCII mac": [_hello_reply(),
+                        lambda req: P.to_bytes(req.reply(meta={"mac": "\u00e9" * 64}))],
+    "a reply to another request": [lambda req: P.to_bytes(P.Frame(op=P.Op.STAT | P.REPLY,
+                                                                  seq=req.seq))],
+}
+
+
+@pytest.mark.parametrize("name", list(_ROGUE))
+def test_status_against_a_rogue_peer_prints_one_line(make_node, monkeypatch, tmp_path,
+                                                     capsys, name):
+    a = make_node("alpha")
+    rogue = _Rogue(_ROGUE[name])
+    a.home.add_peer(pairing.PeerRecord(node_id="b" * 32, name="beta", key="00" * 32,
+                                       host="127.0.0.1", port=rogue.port))
+    _as(monkeypatch, a)
+    try:
+        assert cli.cmd_cluster(["status", "--config", _config(tmp_path)]) == 0
+    finally:
+        rogue.close()
+    out, err = capsys.readouterr()
+    assert err == ""
+    (line,) = [ln for ln in out.splitlines() if ln.lstrip().startswith("beta ")]
+    assert re.search(r"beta .* down: ", line)
+
+
+@pytest.mark.parametrize("name", list(_ROGUE))
+def test_pair_against_a_rogue_peer_prints_one_line(make_node, monkeypatch, tmp_path, capsys,
+                                                   name):
+    a = make_node("alpha")
+    rogue = _Rogue(_ROGUE[name])
+    _as(monkeypatch, a)
+    try:
+        assert cli.cmd_cluster(["pair", "K7QD2MX9PT", "--host", "127.0.0.1", "--port",
+                                str(rogue.port), "--config", _config(tmp_path)]) == 1
+    finally:
+        rogue.close()
+    out, err = capsys.readouterr()
+    (line,) = err.splitlines()
+    assert line.startswith(f"error: pairing with 127.0.0.1:{rogue.port} failed: ")
+    assert a.home.peers() == []
 
 
 def test_remove_forgets_a_peer(nodes, monkeypatch, capsys):

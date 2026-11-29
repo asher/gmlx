@@ -17,7 +17,7 @@ Shape (see ``docs/config.md`` for the full reference)::
     talk:      {model, voice, speed, system, language, max_tokens, mode, wake_word, wake_threshold, vad, input_device, output_device, chime, brain, push_to_talk_modifier}
     launch:    {container: {enabled, mount_cwd, mounts, volumes, forward, network, cpus, memory, ssh_agent, env, open_browser, paste_copy_max, clients}}
     assistant: {max_tool_rounds, tool_timeout_s, mcp, memory}   # shared tool-loop assistant
-    cluster:   {enabled, name, port, bind, discover, transport, split, reserve_gb, timeout_s, forward_timeout_s, load_queue_timeout_s, drain_wait_s, push_dir, push_reserve_gb}
+    cluster:   {enabled, name, port, bind, discover, transport, split, reserve_gb, timeout_s, forward_timeout_s, load_queue_timeout_s, load_timeout_s, drain_wait_s, push_dir, push_reserve_gb}
     theme:     <name>                             # chat default theme (--theme overrides)
     themes:    {<name>: {<slot>: {bold, dim, italic, underline, fg16, rgb}, extends, code_theme, ptk_toolbar}}
 
@@ -224,7 +224,8 @@ _ASSISTANT_ALIAS_KEYS = frozenset({"model", "memory", "mcp"})
 _CLUSTER_KEYS = frozenset({"enabled", "name", "port", "bind", "discover",
                            "transport", "split", "reserve_gb", "timeout_s",
                            "forward_timeout_s", "load_queue_timeout_s",
-                           "drain_wait_s", "push_dir", "push_reserve_gb"})
+                           "load_timeout_s", "drain_wait_s", "push_dir",
+                           "push_reserve_gb"})
 _MODEL_CLUSTER_KEYS = frozenset({"split", "nodes", "cuts", "ctx", "width"})
 CLUSTER_SPLITS = ("auto", "never", "always")
 CLUSTER_TRANSPORTS = ("tcp",)
@@ -1043,6 +1044,7 @@ class ModelClusterCfg:
     None for ``cluster.split``; ``nodes`` and ``cuts`` pin the placement;
     ``ctx`` and ``width`` size the KV the plan reserves."""
     split: str | None = None
+    # The Macs by name, this Mac first and at least one paired Mac after it.
     nodes: tuple = ()
     cuts: tuple = ()
     ctx: int | None = None
@@ -1071,7 +1073,7 @@ class ClusterCfg:
     name: str | None = None          # None: the computer name
     port: int = CLUSTER_PORT
     # thunderbolt (the Thunderbolt bridge), loopback, an interface name or an
-    # address. Loopback is always bound beside it.
+    # address, never a wildcard. Loopback is always bound beside it.
     bind: str = "thunderbolt"
     discover: bool = True
     transport: str = "tcp"
@@ -1080,6 +1082,8 @@ class ClusterCfg:
     timeout_s: float = 60.0
     forward_timeout_s: float = 300.0
     load_queue_timeout_s: float = 600.0
+    # Most seconds a model load or a file transfer may take in all.
+    load_timeout_s: float = 3600.0
     drain_wait_s: float = 120.0
     push_dir: str | None = None      # None: the first server.model_dirs entry
     push_reserve_gb: float = 20.0
@@ -2720,6 +2724,10 @@ def _normalize_model_cluster(value, where: str = "model"):
         raise ConfigError(f"{key}.cuts: layer numbers must rise, got {list(cuts)}")
     if split == "never" and (nodes or cuts):
         raise ConfigError(f"{key}: nodes and cuts have no effect with split: never")
+    if len(nodes) == 1:
+        raise ConfigError(f"{key}.nodes: a split takes this Mac first and at least one "
+                          f"paired Mac, got only {nodes[0]!r}; list two or more, such as "
+                          f"[{nodes[0]}, PEER], or drop nodes")
     if nodes and cuts and len(cuts) != len(nodes) - 1:
         raise ConfigError(f"{key}: {len(nodes)} nodes take {len(nodes) - 1} "
                           f"cut{'' if len(nodes) == 2 else 's'}, got {list(cuts)}")
@@ -2760,9 +2768,11 @@ def _parse_cluster(raw) -> ClusterCfg:
     if not 1 <= port <= 65535:
         raise ConfigError(f"cluster.port: {port} is not a TCP port")
     bind = str(get("bind")).strip()
-    if not bind:
-        raise ConfigError("cluster.bind: expected thunderbolt, loopback, an interface "
-                          "name or an address")
+    from gmlx.cluster.discovery import wildcard_refusal
+
+    why = wildcard_refusal(bind)
+    if why is not None:
+        raise ConfigError(why)
     transport = str(get("transport")).strip().lower()
     if transport not in CLUSTER_TRANSPORTS:
         raise ConfigError(f"cluster.transport: {transport!r} is not available; this "
@@ -2786,6 +2796,7 @@ def _parse_cluster(raw) -> ClusterCfg:
         reserve_gb=num("reserve_gb"), timeout_s=num("timeout_s", positive=True),
         forward_timeout_s=num("forward_timeout_s", positive=True),
         load_queue_timeout_s=num("load_queue_timeout_s", positive=True),
+        load_timeout_s=num("load_timeout_s", positive=True),
         drain_wait_s=num("drain_wait_s"),
         push_dir=None if push_dir is None else str(push_dir),
         push_reserve_gb=num("push_reserve_gb"))
@@ -4206,6 +4217,11 @@ def build_config(doc: dict) -> ServerCfg:
             raise ConfigError(f"model {mid!r}.cluster: nodes and cuts have no effect "
                               "under cluster.split: never; set split in the model's "
                               "cluster key")
+        me = cfg.cluster.name
+        if eff is not None and eff.nodes and me and eff.nodes[0] != me:
+            raise ConfigError(f"model {mid!r}.cluster.nodes: the first node is this Mac, "
+                              f"{me!r} (cluster.name), got {eff.nodes[0]!r}; list this Mac "
+                              "first")
     _validate(cfg)
     return cfg
 

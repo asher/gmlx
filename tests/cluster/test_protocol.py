@@ -8,7 +8,7 @@ import numpy as np
 import pytest
 
 from gmlx.cluster import protocol as P
-from gmlx.cluster.errors import ClusterProtocolError
+from gmlx.cluster.errors import ClusterLinkError, ClusterProtocolError
 
 
 def _frame(**kw) -> P.Frame:
@@ -90,8 +90,10 @@ def test_continue_frames_carry_a_state_and_a_count():
     assert P.continue_state(got) == ("loading", 4096)
     with pytest.raises(ValueError):
         P.continue_frame(_frame(), "sleeping", 0)
-    with pytest.raises(ClusterProtocolError):
-        P.continue_state(P.Frame(op=P.Op.LOAD, meta={"state": "loading", "bytes": -1}))
+    for meta in ({"state": "loading", "bytes": -1}, {"state": "loading", "bytes": True},
+                 {"state": ["loading"], "bytes": 1}, {"state": "loading"}):
+        with pytest.raises(ClusterProtocolError):
+            P.continue_state(P.Frame(op=P.Op.LOAD, meta=meta))
 
 
 def test_stats_clamp_to_their_fields():
@@ -148,3 +150,79 @@ def test_a_tensor_past_six_dims_or_without_a_code_is_refused():
         P.Tensor.from_numpy(np.zeros(2, np.complex64))
     with pytest.raises(ValueError, match="uint16 bits"):
         P.Tensor.from_numpy(np.zeros(2, np.float32), bfloat16=True)
+
+
+# A peer's bytes: every frame is bounded from its header, and nothing a
+# peer sends escapes as anything but ClusterProtocolError.
+
+def _head(op, *, meta_len=0, n_tensors=0, payload_len=0, seq=1) -> bytes:
+    flags = P.Flag.HAS_META if meta_len else 0
+    return P.HEADER.pack(P.MAGIC, P.PROTO, int(op), int(flags), n_tensors, seq, 0, 0, 0,
+                         meta_len, 0, payload_len)
+
+
+def _reader(raw, limit=None):
+    """``recv_exact`` over ``raw``; asking for more than ``limit`` bytes in
+    all fails the test, so a refusal must come from the header."""
+    mv, pos = memoryview(raw), [0]
+
+    def take(n):
+        assert limit is None or pos[0] + n <= limit, "read past the header"
+        out = mv[pos[0]:pos[0] + n]
+        pos[0] += n
+        if len(out) != n:
+            raise ClusterProtocolError("frame is truncated")
+        return out
+    return take
+
+
+def _with_meta(op, meta: bytes) -> bytes:
+    return _head(op, meta_len=len(meta)) + meta
+
+
+@pytest.mark.parametrize("meta, match", [
+    (b"[" * 30000 + b"]" * 30000, "nests too deep"),
+    (b'{"a":' * 10000 + b"1" + b"}" * 10000, "nests too deep"),
+    (b'{"a": "\xff"}', "not JSON"),
+    (b'{"a": 1e999999}', "out of range"),
+    (b'{"a": NaN}', "not a JSON number"),
+    (b'{"a": -Infinity}', "not a JSON number"),
+    (b'{"a": ' + b"9" * 5000 + b"}", "not JSON"),
+], ids=["deep-list", "deep-object", "not-utf8", "huge-float", "nan", "infinity",
+        "long-int"])
+@pytest.mark.parametrize("preauth", [True, False])
+def test_meta_a_peer_sends_fails_only_as_a_protocol_error(meta, match, preauth):
+    raw = _with_meta(P.Op.HELLO if preauth else P.Op.STAT, meta)
+    with pytest.raises(ClusterProtocolError, match=match):
+        P.read_frame(_reader(raw), preauth=preauth)
+
+
+def test_meta_past_the_limit_is_refused_from_the_header():
+    raw = _head(P.Op.FORWARD, meta_len=P.META_MAX + 1)
+    with pytest.raises(ClusterProtocolError, match="limit"):
+        P.read_frame(_reader(raw, limit=P.HEADER.size))
+    with pytest.raises(ValueError, match="at most"):
+        P.encode(P.Frame(op=P.Op.LEDGER, meta={"pad": "x" * P.META_MAX}))
+
+
+@pytest.mark.parametrize("op", [P.Op.LOAD, P.Op.LOAD | P.REPLY, P.Op.CACHE_MAKE,
+                                P.Op.CACHE_EXTRACT, P.Op.PING, P.Op.FILE_STAT])
+def test_tensors_on_an_op_that_carries_none_are_refused_from_the_header(op):
+    raw = _head(op, n_tensors=1, payload_len=4)
+    with pytest.raises(ClusterProtocolError, match="carries no tensors"):
+        P.read_frame(_reader(raw, limit=P.HEADER.size), payload_room=lambda: 1 << 40)
+
+
+def test_a_payload_past_free_memory_is_a_link_error_from_the_header():
+    raw = _head(P.Op.FORWARD, n_tensors=1, payload_len=1 << 62)
+    with pytest.raises(ClusterLinkError, match="free memory") as e:
+        P.read_frame(_reader(raw, limit=P.HEADER.size), payload_room=lambda: 1 << 30)
+    assert type(e.value) is ClusterLinkError
+
+
+def test_an_op_that_carries_tensors_takes_them_up_to_free_memory():
+    sent = P.Frame(op=P.Op.FILE_DATA, tensors=[P.Tensor.from_numpy(np.arange(8, dtype=np.uint8))])
+    got = P.read_frame(_reader(P.to_bytes(sent)), payload_room=lambda: 8)
+    assert np.array_equal(got.tensors[0].numpy(), np.arange(8, dtype=np.uint8))
+    with pytest.raises(ClusterLinkError, match="free memory"):
+        P.read_frame(_reader(P.to_bytes(sent)), payload_room=lambda: 7)

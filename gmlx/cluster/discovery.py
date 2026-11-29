@@ -6,11 +6,14 @@ exits on its own, so each call runs it with ``-t`` for a few seconds and
 parses what it printed. The parsers are pure functions over that text.
 
 The bridge interface and its addresses come from ``networksetup`` and
-``ifconfig``.
+``ifconfig``. :func:`wildcard_refusal` keeps ``cluster.bind`` off the
+addresses that listen on every network.
 """
 from __future__ import annotations
 
+import ipaddress
 import re
+import socket
 import subprocess
 from dataclasses import dataclass, field
 
@@ -237,6 +240,32 @@ def parse_ifconfig(text: str, interface: str) -> InterfaceAddrs:
                     addr = f"{addr}%{interface}"
                 v6.append(addr.lower().replace(f"%{interface.lower()}", f"%{interface}"))
     return InterfaceAddrs(up, tuple(v4), tuple(v6))
+
+
+BIND_CHOICES = ("thunderbolt, loopback, an interface name such as en0, or one address "
+                "of this Mac")
+
+
+def wildcard_refusal(bind) -> str | None:
+    """Why ``cluster.bind`` is refused, or None: an empty or unspecified
+    address (``0.0.0.0``, ``::`` and their other spellings) would listen on
+    every network of the Mac."""
+    text = str(bind).strip()
+    host = text[1:-1] if text.startswith("[") and text.endswith("]") else text
+    host = host.split("%", 1)[0].strip()
+    wild = host in ("", "*", "any")
+    if not wild:
+        try:
+            wild = ipaddress.ip_address(host).is_unspecified
+        except ValueError:
+            try:                       # the C forms such as 0, 0.0 and 0x0
+                wild = socket.inet_aton(host) == b"\0\0\0\0"
+            except OSError:
+                wild = False
+    if not wild:
+        return None
+    return (f"cluster.bind: {text!r} would listen on every network of this Mac; use "
+            f"{BIND_CHOICES}")
 
 
 def interface_addrs(interface: str) -> InterfaceAddrs:

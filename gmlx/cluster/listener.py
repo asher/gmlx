@@ -3,12 +3,20 @@
 The listener binds the Thunderbolt bridge interface and loopback only. It
 never binds a wildcard address or another interface's link-local address:
 ``fe80::`` on Wi-Fi or Ethernet reaches the LAN, and frames after AUTH
-carry no MAC. When the port is taken, as by a second ``gmlx serve`` on the
+carry no MAC. Each socket on an interface is also bound to that interface
+(``IP_BOUND_IF``), so a packet for its address that arrives on another
+interface never reaches it. The addresses are read once, at start: an
+address the bridge gets later is not listened on until the listener
+starts again. When the port is taken, as by a second ``gmlx serve`` on the
 same Mac, it logs one line and the process runs with the cluster off.
 
 Every connection starts with HELLO and AUTH (see :mod:`gmlx.cluster.link`).
-After AUTH a connection takes PING, STAT and BYE here, and the ops that
-later layers register with :meth:`Listener.handle`.
+At most ``PREAUTH_MAX`` connections wait in the handshake at once, and a
+connection that breaks the handshake logs one line. After AUTH a
+connection takes PING, STAT and BYE here, and the ops that later layers
+register with :meth:`Listener.handle`. A session waits for a request with
+no deadline, and once a frame starts each gap between its bytes, and each
+send, is held to ``cluster.timeout_s``.
 """
 from __future__ import annotations
 
@@ -21,13 +29,15 @@ from typing import Callable
 
 from . import discovery, identity, pairing, protocol
 from .errors import ClusterLinkError, ClusterProtocolError, Status
-from .link import CONTROL_TIMEOUT_S
+from .link import CONTROL_TIMEOUT_S, Timeouts
 from .protocol import Flag, Frame, Op
 from .transport import Conn, ServerSocket, TcpTransport, Transport
 
 _log = logging.getLogger(__name__)
 
 LOOPBACK = "127.0.0.1"
+# Connections in the handshake at once; one more is closed at accept.
+PREAUTH_MAX = 8
 
 # (meta, stats) for a STAT reply.
 StatProvider = Callable[[], "tuple[dict, protocol.Stats]"]
@@ -43,28 +53,43 @@ def _is_address(text: str) -> bool:
     return True
 
 
-def bind_addresses(bind: str, *, bridge: str | None = None,
-                   addrs_of: Callable[[str], discovery.InterfaceAddrs] | None = None
-                   ) -> list[str]:
-    """The addresses ``cluster.bind`` names, loopback always among them.
-    ``thunderbolt`` is the Thunderbolt bridge's IPv4 and link-local IPv6
-    addresses; an interface name is that interface's; an address is itself."""
+def bind_targets(bind: str, *, bridge: str | None = None,
+                 addrs_of: Callable[[str], discovery.InterfaceAddrs] | None = None
+                 ) -> list[tuple[str, str | None]]:
+    """``(address, interface)`` of each socket ``cluster.bind`` names,
+    loopback always among them. ``thunderbolt`` is the Thunderbolt bridge's
+    IPv4 and link-local IPv6 addresses on the bridge; an interface name is
+    that interface's addresses on it; an address is itself, on no one
+    interface. Raises ValueError for a wildcard."""
+    why = discovery.wildcard_refusal(bind)
+    if why is not None:
+        raise ValueError(why)
     addrs_of = addrs_of or discovery.interface_addrs
-    out: list[str] = []
+    out: list[tuple[str, str | None]] = []
     if bind == "loopback":
         pass
     elif bind == "thunderbolt":
         dev = bridge if bridge is not None else discovery.thunderbolt_bridge()
         if dev:
             a = addrs_of(dev)
-            out += [*a.ipv4, *a.ipv6_link_local]
+            out += [(h, dev) for h in (*a.ipv4, *a.ipv6_link_local)]
     elif _is_address(bind):
-        out.append(bind)
+        out.append((bind, None))
     else:
         a = addrs_of(bind)
-        out += [*a.ipv4, *a.ipv6_link_local]
-    out.append(LOOPBACK)
-    return list(dict.fromkeys(out))
+        out += [(h, bind) for h in (*a.ipv4, *a.ipv6_link_local)]
+    out.append((LOOPBACK, None))
+    seen: dict[str, str | None] = {}
+    for host, dev in out:
+        seen.setdefault(host, dev)
+    return list(seen.items())
+
+
+def bind_addresses(bind: str, *, bridge: str | None = None,
+                   addrs_of: Callable[[str], discovery.InterfaceAddrs] | None = None
+                   ) -> list[str]:
+    """The addresses of :func:`bind_targets`."""
+    return [h for h, _ in bind_targets(bind, bridge=bridge, addrs_of=addrs_of)]
 
 
 class Session:
@@ -80,23 +105,27 @@ class Session:
 
     @property
     def name(self) -> str:
-        return self.peer.name if self.peer else str(self.hello.get("name") or self.conn.peer)
+        if self.peer:
+            return self.peer.name
+        return identity.peer_text(self.hello.get("name")) or self.conn.peer
 
 
 class Listener:
     """The cluster listener of one process.
 
     ``start`` binds and returns False when the port is taken. ``stop`` closes
-    every socket and connection. For a pairing, ``expect_pairing`` holds the
-    key derived from the printed code until a peer proves it, or the code
-    expires; a pairing written by another process (``ClusterHome.pending``)
-    is honored too.
+    every socket and connection. An accept loop that ends on an error logs
+    it and turns the listener off (``active`` False, ``refusal`` says why).
+    For a pairing, ``expect_pairing`` holds the key derived from the
+    printed code until a peer proves it, or the code expires; a pairing
+    written by another process (``ClusterHome.pending``) is honored too.
     """
 
     def __init__(self, home: pairing.ClusterHome, *, name: str, port: int,
                  bind: str = "thunderbolt", transport: Transport | None = None,
                  addresses: list[str] | None = None,
-                 stat_provider: StatProvider | None = None):
+                 stat_provider: StatProvider | None = None,
+                 timeouts: Timeouts | None = None):
         self.home = home
         self.name = name
         self.port = port
@@ -104,15 +133,19 @@ class Listener:
         self.transport = transport or TcpTransport()
         self._want = addresses
         self.stat_provider = stat_provider
+        self.timeouts = timeouts or Timeouts()
         self.addresses: list[str] = []
         self.active = False
         self.refusal: str | None = None
         self._sockets: list[ServerSocket] = []
+        self._sockets_lock = threading.Lock()
         self._threads: list[threading.Thread] = []
         self._conns: dict = {}           # Conn -> its thread
         self._conns_lock = threading.Lock()
+        self._preauth = 0                # connections in the handshake
         self._stop = threading.Event()
         self._epoch = 0
+        self._epoch_lock = threading.Lock()
         self._handlers: dict[int, Handler] = {}
         self._pair_key: bytes | None = None
         self._pair_expires = 0.0
@@ -140,11 +173,19 @@ class Listener:
     def start(self) -> bool:
         if self.active:
             return True
-        want = self._want if self._want is not None else bind_addresses(self.bind)
-        port = self.port
-        for host in want:
+        if self._want is not None:
+            want = [(h, None) for h in self._want]
+        else:
             try:
-                sock = self.transport.listen(host, port)
+                want = bind_targets(self.bind)
+            except ValueError as e:
+                self.refusal = f"{e}; the cluster is off in this process"
+                _log.warning(self.refusal)
+                return False
+        port = self.port
+        for host, dev in want:
+            try:
+                sock = self.transport.listen(host, port, interface=dev)
             except OSError as e:
                 if e.errno == errno.EADDRINUSE:
                     self.refusal = (f"cluster port {port} is in use on {host}, by another "
@@ -176,10 +217,12 @@ class Listener:
         return True
 
     def _close_sockets(self) -> None:
-        for s in self._sockets:
+        with self._sockets_lock:
+            socks = list(self._sockets)
+            self._sockets.clear()
+            self.addresses.clear()
+        for s in socks:
             s.close()
-        self._sockets.clear()
-        self.addresses.clear()
 
     def stop(self) -> None:
         """Close every socket and connection, and wait for their threads."""
@@ -205,22 +248,48 @@ class Listener:
     # Connections.
 
     def _accept_loop(self, sock: ServerSocket) -> None:
-        while not self._stop.is_set():
-            conn = sock.accept(self._stop)
-            if conn is None:
-                return
-            t = threading.Thread(target=self._serve_conn, args=(conn,), daemon=True,
-                                 name=f"gmlx-cluster-conn-{conn.peer}")
-            with self._conns_lock:
-                if self._stop.is_set():
+        host = sock.address[0]
+        why = "the listening socket closed"
+        try:
+            while not self._stop.is_set():
+                conn = sock.accept(self._stop)
+                if conn is None:
+                    break
+                t = threading.Thread(target=self._serve_conn, args=(conn,), daemon=True,
+                                     name=f"gmlx-cluster-conn-{conn.peer}")
+                with self._conns_lock:
+                    if self._stop.is_set():
+                        conn.close()
+                        return
+                    full = self._preauth >= PREAUTH_MAX
+                    if not full:
+                        self._preauth += 1
+                        self._conns[conn] = t
+                if full:
+                    _log.warning("cluster: dropped a connection from %s: %d others are "
+                                 "in the handshake", conn.peer, PREAUTH_MAX)
                     conn.close()
-                    return
-                self._conns[conn] = t
-            t.start()
+                    continue
+                t.start()
+        except Exception as e:       # an accept error ends this socket, logged below
+            why = f"{type(e).__name__}: {e}"
+        self._accept_ended(host, why)
+
+    def _accept_ended(self, host: str, why: str) -> None:
+        """An accept loop ended without ``stop``: log it and turn off."""
+        with self._conns_lock:
+            if self._stop.is_set() or not self.active:
+                return
+            self.active = False
+        self.refusal = (f"cluster: stopped listening on {host} port {self.port}: {why}; "
+                        "the cluster is off in this process")
+        _log.warning(self.refusal)
+        self._close_sockets()
 
     def _next_epoch(self) -> int:
-        self._epoch = self._epoch % 0xFFFF + 1
-        return self._epoch
+        with self._epoch_lock:
+            self._epoch = self._epoch % 0xFFFF + 1
+            return self._epoch
 
     def _pending_pair(self) -> tuple[bytes, str | None] | None:
         if self._pair_key is not None and time.time() < self._pair_expires:
@@ -231,7 +300,12 @@ class Listener:
             return None
         if doc is None:
             return None
-        return bytes.fromhex(doc["key"]), doc.get("name")
+        try:
+            key = bytes.fromhex(doc["key"])
+        except ValueError:
+            return None
+        name = doc.get("name")
+        return key, name if isinstance(name, str) else None
 
     def _send(self, conn: Conn, frame: Frame) -> None:
         conn.send(frame, deadline=time.monotonic() + CONTROL_TIMEOUT_S)
@@ -244,12 +318,25 @@ class Listener:
         conn.close()
 
     def _serve_conn(self, conn: Conn) -> None:
+        session = None
         try:
-            session = self._handshake(conn)
+            try:
+                session = self._handshake(conn)
+            except ClusterLinkError as e:
+                _log.warning("cluster: dropped a connection from %s before AUTH: %s",
+                             conn.peer, e)
+                return
+            finally:
+                with self._conns_lock:
+                    self._preauth -= 1
             if session is not None:
                 self._serve_session(session)
+        except ClusterProtocolError as e:
+            _log.warning("cluster: closed the link from %s: %s", session.name if session
+                         else conn.peer, e)
         except ClusterLinkError as e:
-            _log.debug("cluster: %s", e)
+            _log.info("cluster: the link from %s ended: %s", session.name if session
+                      else conn.peer, e)
         except Exception:  # a handler bug must not take the listener down
             _log.exception("cluster: connection from %s failed", conn.peer)
         finally:
@@ -257,74 +344,104 @@ class Listener:
             with self._conns_lock:
                 self._conns.pop(conn, None)
 
+    def _refuse_logged(self, conn: Conn, req: Frame, status: Status, message: str,
+                       who: str) -> None:
+        _log.warning("cluster: refused %s: %s", who, message)
+        self._refuse(conn, req, status, message)
+
     def _handshake(self, conn: Conn) -> Session | None:
         due = time.monotonic() + CONTROL_TIMEOUT_S
         hello = conn.recv(deadline=due, preauth=True)
+        who = conn.peer
         if hello.op != Op.HELLO:
-            self._refuse(conn, hello, Status.E_PROTO, "the first frame must be HELLO")
+            self._refuse_logged(conn, hello, Status.E_PROTO, "the first frame must be HELLO",
+                                who)
             return None
         theirs = hello.meta or {}
-        mine = self.mine()
-        refusal = identity.hello_refusal(mine, theirs)
-        if refusal is not None:
-            _log.warning("cluster: refused %s: %s", theirs.get("name") or conn.peer,
-                         refusal[1])
-            self._refuse(conn, hello, *refusal)
+        raw_id, raw_nonce = theirs.get("node_id"), theirs.get("nonce")
+        if not pairing.is_node_id(raw_id) or not pairing.is_nonce(raw_nonce):
+            self._refuse_logged(conn, hello, Status.E_PROTO,
+                                "HELLO carries a node id and a nonce of the issued forms", who)
             return None
-        id_c, nonce_c = theirs.get("node_id"), theirs.get("nonce")
-        if not isinstance(id_c, str) or not isinstance(nonce_c, str):
-            self._refuse(conn, hello, Status.E_PROTO, "HELLO carries a node id and a nonce")
+        id_c, nonce_c = str(raw_id), str(raw_nonce)
+        who = f"{identity.clean_name(identity.peer_text(theirs.get('name'))) or id_c} " \
+              f"({conn.peer})"
+        mine = self.mine()
+        refusal = identity.proto_refusal(mine, theirs)
+        if refusal is not None:
+            self._refuse_logged(conn, hello, *refusal, who)
             return None
         pairing_req = theirs.get("purpose") == "pair"
         peer = None
         if pairing_req:
             pend = self._pending_pair()
             if pend is None:
-                self._refuse(conn, hello, Status.E_AUTH,
-                             f"no pairing is waiting on {self.name}; run `gmlx cluster pair` "
-                             "there first")
+                self._refuse_logged(conn, hello, Status.E_AUTH,
+                                    f"no pairing is waiting on {self.name}; run `gmlx "
+                                    "cluster pair` there first", who)
                 return None
             key, alias = pend
         else:
             try:
-                peer = self.home.find(id_c)
+                peer = self.home.find_id(id_c)
             except pairing.PairingError as e:
-                self._refuse(conn, hello, Status.E_AUTH, str(e))
+                self._refuse_logged(conn, hello, Status.E_AUTH, str(e), who)
                 return None
             if peer is None:
-                self._refuse(conn, hello, Status.E_AUTH,
-                             f"{self.name} is not paired with {theirs.get('name')!r}; run "
-                             "`gmlx cluster pair` on one Mac and `gmlx cluster pair CODE` "
-                             "on the other")
+                self._refuse_logged(
+                    conn, hello, Status.E_AUTH,
+                    f"{self.name} is not paired with "
+                    f"{identity.peer_text(theirs.get('name')) or id_c!r}; run `gmlx "
+                    "cluster pair` on one Mac and `gmlx cluster pair CODE` on the other",
+                    who)
                 return None
-            key, alias = peer.key_bytes(), None
+            try:
+                key, alias = peer.key_bytes(), None
+            except ValueError:
+                self._refuse_logged(conn, hello, Status.E_AUTH,
+                                    f"the key {self.name} keeps for {peer.name} is damaged; "
+                                    "pair the two Macs again", who)
+                return None
         nonce_s = pairing.new_nonce()
         epoch = self._next_epoch()
-        self._send(conn, hello.reply(meta={**mine, "nonce": nonce_s}, aux=epoch))
+        self._send(conn, hello.reply(meta={**identity.hello_fields(mine), "nonce": nonce_s},
+                                     aux=epoch))
         auth = conn.recv(deadline=time.monotonic() + CONTROL_TIMEOUT_S, preauth=True)
         if auth.op != Op.AUTH:
-            self._refuse(conn, auth, Status.E_PROTO, "AUTH must follow HELLO")
+            self._refuse_logged(conn, auth, Status.E_PROTO, "AUTH must follow HELLO", who)
             return None
         id_s = mine["node_id"]
         if not pairing.verify(key, "client", nonce_c, nonce_s, id_c, id_s,
                               (auth.meta or {}).get("mac")):
-            _log.warning("cluster: %s failed to prove the %s key",
-                         theirs.get("name") or conn.peer,
-                         "pairing" if pairing_req else "peer")
-            self._refuse(conn, auth, Status.E_AUTH,
-                         "the pairing code does not match" if pairing_req
-                         else "the peer key does not match; pair the two Macs again")
+            self._refuse_logged(conn, auth, Status.E_AUTH,
+                                "the pairing code does not match" if pairing_req
+                                else "the peer key does not match; pair the two Macs again",
+                                who)
             return None
         self._send(conn, auth.reply(meta={"mac": pairing.proof(key, "server", nonce_c,
                                                                nonce_s, id_c, id_s)}))
+        # Both sides have proved the key: now the node fields cross.
+        info = conn.recv(deadline=time.monotonic() + CONTROL_TIMEOUT_S, preauth=True)
+        node = identity.peer_node_fields(info.meta) if info.op == Op.AUTH else None
+        if node is None:
+            self._refuse_logged(conn, info, Status.E_PROTO,
+                                "a second AUTH with the node fields must follow AUTH", who)
+            return None
+        theirs = {**theirs, **node}
+        refusal = identity.version_refusal(mine, theirs)
+        if refusal is not None:
+            self._refuse_logged(conn, info, *refusal, who)
+            return None
+        self._send(conn, info.reply(meta={"node": identity.node_fields(mine)}))
         if pairing_req:
             self._store_pairing(conn, theirs, key, nonce_c, nonce_s, alias)
             conn.close()
             return None
         host = conn.peer.rsplit(":", 1)[0].strip("[]")
-        if isinstance(theirs.get("port"), int):
+        port = identity.port_of(theirs.get("port"))
+        if port is not None:
             try:
-                self.home.update_address(id_c, host, theirs["port"])
+                self.home.update_address(id_c, host, port)
             except pairing.PairingError:
                 pass
         return Session(self, conn, peer, theirs, epoch)
@@ -332,10 +449,13 @@ class Listener:
     def _store_pairing(self, conn: Conn, theirs: dict, key: bytes, nonce_c: str,
                        nonce_s: str, alias: str | None) -> None:
         host = conn.peer.rsplit(":", 1)[0].strip("[]")
-        port = theirs.get("port") if isinstance(theirs.get("port"), int) else None
+        port = identity.port_of(theirs.get("port"))
         rec = self.home.add_peer(pairing.PeerRecord(
             node_id=theirs["node_id"],
-            name=alias or identity.clean_name(theirs.get("name") or "") or "peer",
+            # The name this Mac keeps is a node name a config can pin.
+            name=(identity.clean_name(alias or "")
+                  or identity.clean_name(identity.peer_text(theirs.get("name")))
+                  or "peer"),
             key=pairing.peer_key(key, nonce_c, nonce_s).hex(), host=host, port=port,
             paired_at=time.time()))
         self._pair_key = None
@@ -345,13 +465,14 @@ class Listener:
         except pairing.PairingError:
             pass
         self.paired_record = rec
-        self.paired.set()
         _log.warning("cluster: paired with %s", rec.name)
+        self.paired.set()
 
     def _serve_session(self, s: Session) -> None:
         conn = s.conn
+        stall = self.timeouts.timeout_s
         while not self._stop.is_set() and not conn.closed:
-            req = conn.recv(deadline=None)
+            req = conn.recv(deadline=None, stall_s=stall)
             if req.is_reply:
                 raise ClusterProtocolError(f"{s.name}: a reply where a request belongs")
             op = req.op
@@ -373,7 +494,7 @@ class Listener:
                 continue
             reply = fn(s, req)
             if reply is not None and not req.has(Flag.NO_REPLY):
-                conn.send(reply, deadline=None)
+                conn.send(reply, deadline=None, stall_s=stall)
 
     def _stat_reply(self, req: Frame) -> Frame:
         mine = self.mine()

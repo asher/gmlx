@@ -64,6 +64,8 @@ def test_the_server_split_is_every_model_s_default():
     ({"split": "never", "nodes": ["a"]}, "no effect"),
     ({"nodes": ["a", "b"], "cuts": [10, 20]}, "take 1 cut"),
     ({"nodes": ["a", "a"]}, "named twice"),
+    ({"nodes": ["a"]}, "at least one paired Mac"),
+    ({"nodes": ["a"], "cuts": []}, "at least one paired Mac"),
     ({"width": 0}, "above 0"),
     ({"layers": 3}, "layers"),
     (5, "expected auto"),
@@ -87,6 +89,12 @@ def test_pins_under_a_server_never_are_refused():
     ({"enabled": "yes"}, "true or false"),
     ({"discover": 1}, "true or false"),
     ({"bind": ""}, "thunderbolt"),
+    ({"bind": "0.0.0.0"}, "every network"),
+    ({"bind": "::"}, "every network"),
+    ({"bind": "[::]"}, "every network"),
+    ({"bind": "*"}, "every network"),
+    ({"bind": "0"}, "every network"),
+    ({"load_timeout_s": 0}, "above 0"),
     ({"prot": 8790}, "prot"),
 ])
 def test_a_bad_cluster_block_is_refused(block, match):
@@ -99,12 +107,26 @@ def test_the_cluster_block_parses():
         "enabled": True, "name": "studio", "port": 9000, "bind": "loopback",
         "discover": False, "split": "always", "reserve_gb": 4, "timeout_s": 30,
         "forward_timeout_s": 120, "load_queue_timeout_s": 900, "drain_wait_s": 0,
-        "push_dir": "/models", "push_reserve_gb": 50}})
+        "load_timeout_s": 7200, "push_dir": "/models", "push_reserve_gb": 50}})
     assert cfg.cluster == ClusterCfg(
         enabled=True, name="studio", port=9000, bind="loopback", discover=False,
         split="always", reserve_gb=4.0, timeout_s=30.0, forward_timeout_s=120.0,
-        load_queue_timeout_s=900.0, drain_wait_s=0.0, push_dir="/models",
-        push_reserve_gb=50.0)
+        load_queue_timeout_s=900.0, drain_wait_s=0.0, load_timeout_s=7200.0,
+        push_dir="/models", push_reserve_gb=50.0)
+
+
+def test_the_load_cap_defaults_to_an_hour():
+    assert ClusterCfg().load_timeout_s == 3600.0
+
+
+def test_the_first_node_is_this_mac():
+    """``nodes`` lists this Mac first: a pin that names another Mac first is
+    refused once cluster.name says which Mac this is."""
+    ok = {**_doc(cluster={"nodes": ["studio", "laptop"]}), "cluster": {"name": "studio"}}
+    assert _resolved(ok).cluster.nodes == ("studio", "laptop")
+    bad = {**_doc(cluster={"nodes": ["laptop", "studio"]}), "cluster": {"name": "studio"}}
+    with pytest.raises(ConfigError, match="first node is this Mac, 'studio'"):
+        build_config(bad)
 
 
 def test_cluster_settings_round_trip_through_print_config():
@@ -115,13 +137,14 @@ def test_cluster_settings_round_trip_through_print_config():
     doc = {"models": {"a": {"path": "/abs/a.gguf"},
                       "b": {"path": "/abs/b.gguf", "cluster": "never"},
                       "c": {"path": "/abs/c.gguf",
-                            "cluster": {"nodes": ["x", "y"], "cuts": [12], "ctx": 4096}}},
+                            "cluster": {"nodes": ["studio", "y"], "cuts": [12],
+                                        "ctx": 4096}}},
            "cluster": {"name": "studio", "timeout_s": 30}}
     cfg = build_config(doc)
     dumped = yaml.safe_load(srv._dump_cfg_yaml(cfg))
     assert dumped["models"]["a"]["cluster"] == "auto"
     assert dumped["models"]["b"]["cluster"] == "never"
-    assert dumped["models"]["c"]["cluster"] == {"nodes": ["x", "y"], "cuts": [12],
+    assert dumped["models"]["c"]["cluster"] == {"nodes": ["studio", "y"], "cuts": [12],
                                                 "ctx": 4096, "split": "auto"}
     again = build_config(dumped)
     assert again.cluster == cfg.cluster

@@ -3,16 +3,22 @@ refusals, the request lock, CONTINUE frames and the deadlines. The
 deadline arithmetic runs on synthetic times. CPU only."""
 from __future__ import annotations
 
+import logging
+import socket
 import threading
+import time
+import tracemalloc
 
+import numpy as np
 import pytest
 
+from gmlx.cluster import identity, pairing
 from gmlx.cluster import protocol as P
 from gmlx.cluster.errors import ClusterLinkError, ClusterProtocolError, ClusterRemoteError, \
     Status
-from gmlx.cluster.link import Deadline, Link, Timeouts, _Clock, deadline_for
+from gmlx.cluster.link import Deadline, Link, Timeouts, _Clock, deadline_for, open_link
 from gmlx.cluster.protocol import Flag, Op
-from gmlx.cluster.transport import Conn
+from gmlx.cluster.transport import Conn, TcpConn, Transport
 
 
 def test_a_paired_link_answers_ping_and_stat(nodes):
@@ -258,7 +264,7 @@ def test_a_queued_load_outlives_timeout_s_and_fails_at_the_queue_limit():
         c.on_continue(P.STATE_QUEUED, 0, t)
         assert c.due() == min(t + 60, 610.0)
     assert "queued" in c.why(610.0)
-    c.on_continue(P.STATE_LOADING, 0, 615.0)     # leaving the queue is progress
+    c.on_continue(P.STATE_LOADING, 0, 615.0)     # the first loading frame is progress
     assert c.due() == 675.0
 
 
@@ -268,3 +274,207 @@ def test_a_forward_fails_at_its_total_cap():
         c.on_continue(P.STATE_RUNNING, t, float(t))
     assert c.due() == 300.0
     assert "no reply in 300 s" in c.why(300.0)
+
+
+def test_two_states_in_turn_are_no_progress():
+    """Progress is a count above every one before or a state not seen in
+    the request; flipping between two states, or a count that falls and
+    climbs back, keeps nothing alive."""
+    c = _clock(Op.LOAD, timeout_s=60)
+    c.on_continue(P.STATE_LOADING, 100, 10.0)
+    c.on_continue(P.STATE_WRITING, 100, 20.0)
+    for t, state, n in ((30.0, P.STATE_LOADING, 50), (40.0, P.STATE_WRITING, 100),
+                        (50.0, P.STATE_LOADING, 80), (60.0, P.STATE_WRITING, 100),
+                        (70.0, P.STATE_LOADING, 100)):
+        c.on_continue(state, n, t)
+    assert c.due() == 80.0
+    assert "no progress in 60 s" in c.why(80.0)
+    c.on_continue(P.STATE_RUNNING, 100, 75.0)    # a state not seen before
+    assert c.due() == 135.0
+
+
+def test_the_queue_limit_sums_every_spell_in_the_queue():
+    c = _clock(Op.LOAD, timeout_s=60, load_queue_timeout_s=600)
+    c.on_continue(P.STATE_QUEUED, 0, 0.0)
+    c.on_continue(P.STATE_QUEUED, 0, 50.0)
+    c.on_continue(P.STATE_LOADING, 10, 100.0)    # 100 s queued so far
+    c.on_continue(P.STATE_LOADING, 20, 150.0)
+    c.on_continue(P.STATE_QUEUED, 20, 160.0)     # 500 s of queue left
+    for t in range(200, 700, 50):
+        c.on_continue(P.STATE_QUEUED, 20, float(t))
+        assert c.due() == min(t + 60.0, 660.0)
+    assert "queued" in c.why(660.0)
+
+
+def test_a_load_fails_at_its_total_cap_however_it_progresses():
+    assert _clock(Op.FILE_DATA).d.total_s == 3600.0
+    c = _clock(Op.LOAD, timeout_s=60, load_timeout_s=1000)
+    for i, t in enumerate(range(50, 1000, 50)):
+        c.on_continue(P.STATE_LOADING, (i + 1) * 100, float(t))
+    assert c.due() == 1000.0
+    assert "no reply in 1000 s" in c.why(1000.0)
+
+
+def test_a_malformed_continue_closes_the_link():
+    conn = _ScriptConn([lambda req: P.Frame(op=req.op | P.REPLY, seq=req.seq,
+                                            flags=Flag.CONTINUE,
+                                            meta={"state": "napping", "bytes": 1})])
+    link = Link(conn, peer="beta")
+    with pytest.raises(ClusterProtocolError, match="CONTINUE"):
+        link.request(Op.LOAD)
+    assert link.closed
+
+
+def test_a_caller_that_gives_up_on_a_continue_closes_the_link():
+    conn = _ScriptConn([lambda req: P.continue_frame(req, P.STATE_LOADING, 1)])
+    link = Link(conn, peer="beta")
+
+    def give_up(state, nbytes):
+        raise KeyboardInterrupt
+    with pytest.raises(KeyboardInterrupt):
+        link.request(Op.LOAD, on_continue=give_up)
+    assert link.closed and "abandoned" in link.close_reason
+
+
+class _OneConn(Transport):
+    """A transport whose connect hands out one scripted connection."""
+
+    def __init__(self, conn):
+        self.conn = conn
+        self.calls = 0
+
+    def connect(self, host, port, *, timeout=3.0):
+        self.calls += 1
+        return self.conn
+
+    def listen(self, host, port, *, interface=None):
+        raise NotImplementedError
+
+
+def _peer(key="00" * 32):
+    return pairing.PeerRecord(node_id="b" * 32, name="beta", key=key)
+
+
+def _mine():
+    return {**identity.node_info("a" * 32, "alpha"), "port": 0}
+
+
+def test_a_hello_refused_with_a_status_that_keeps_links_closes_the_socket():
+    conn = _ScriptConn([lambda req: req.reply(status=Status.E_BUSY,
+                                              meta={"error": "draining"})])
+    with pytest.raises(ClusterRemoteError) as e:
+        open_link(_OneConn(conn), "h", 1, peer=_peer(), mine=_mine())
+    assert e.value.status == Status.E_BUSY and conn.closed
+    (hello,) = conn.sent
+    # Before AUTH a node names itself and nothing more.
+    assert set(hello.meta) == {"proto", "node_id", "name", "port", "nonce", "purpose"}
+
+
+def test_a_damaged_stored_key_fails_before_connecting():
+    t = _OneConn(_ScriptConn([]))
+    with pytest.raises(ClusterLinkError, match="damaged.*gmlx cluster remove beta"):
+        open_link(t, "h", 1, peer=_peer(key="zz"), mine=_mine())
+    assert t.calls == 0
+
+
+def test_versions_are_checked_only_after_auth(nodes, make_node, monkeypatch):
+    """An unpaired node learns nothing about this one: it is refused at AUTH
+    whatever its versions are."""
+    a, b = nodes
+    c = make_node("gamma")
+    c.home.add_peer(a.home.find("beta"))
+    real = c.mine
+    monkeypatch.setattr(c, "mine", lambda port=0: {**real(port), "gmlx": "other"})
+    with pytest.raises(ClusterRemoteError) as e:
+        c.link_to(b)
+    assert e.value.status == Status.E_AUTH
+
+
+# The transport's limits, over a socket pair.
+
+def _socket_pair():
+    mine, theirs = socket.socketpair()
+    return TcpConn(mine, "beta"), theirs
+
+
+def test_a_frame_that_stops_midway_fails_at_the_stall_limit():
+    conn, other = _socket_pair()
+    try:
+        other.sendall(P.to_bytes(P.Frame(op=Op.PING, seq=1))[:10])
+        with pytest.raises(ClusterLinkError, match="no byte for 0.1 s inside a frame"):
+            conn.recv(deadline=None, stall_s=0.1)
+        assert conn.closed
+    finally:
+        other.close()
+
+
+def test_the_wait_for_a_first_byte_takes_no_stall_limit():
+    conn, other = _socket_pair()
+    try:
+        with pytest.raises(ClusterLinkError, match="no frame before the deadline"):
+            conn.recv(deadline=time.monotonic() + 0.5, stall_s=0.05)
+    finally:
+        other.close()
+
+
+def test_a_send_the_peer_stops_reading_fails_at_the_stall_limit():
+    conn, other = _socket_pair()
+    big = P.Frame(op=Op.FORWARD, tensors=[P.Tensor.from_numpy(np.zeros(16 << 20, np.uint8))])
+    try:
+        with pytest.raises(ClusterLinkError, match="timed out sending"):
+            conn.send(big, deadline=None, stall_s=0.1)
+        assert conn.closed
+    finally:
+        other.close()
+
+
+def _forward_head(nbytes: int) -> bytes:
+    """A FORWARD header and descriptor that claim one uint8 tensor of
+    ``nbytes``."""
+    head = P.HEADER.pack(P.MAGIC, P.PROTO, int(Op.FORWARD), 0, 1, 1, 0, 0, 0, 0, 0, nbytes)
+    return head + P.DESC.pack(int(P.Dtype.UINT8), 1, 0, nbytes, 0, 0, 0, 0, 0, 0)
+
+
+def test_a_payload_past_free_memory_closes_the_connection():
+    conn, other = _socket_pair()
+    conn.payload_room = lambda: 1 << 20
+    try:
+        other.sendall(_forward_head(2 << 20))
+        with pytest.raises(ClusterLinkError, match="free memory"):
+            conn.recv(deadline=None)
+        assert conn.closed
+    finally:
+        other.close()
+
+
+def test_a_claimed_payload_is_read_in_chunks():
+    """A header may claim gigabytes; the buffer grows with the bytes that
+    arrive, so a peer that sends a few and hangs up costs no more."""
+    conn, other = _socket_pair()
+    conn.payload_room = lambda: 1 << 40
+    other.sendall(_forward_head(0xFFFFFFFF) + b"x" * 100)
+    other.close()
+    tracemalloc.start()
+    try:
+        with pytest.raises(ClusterLinkError, match="closed the connection"):
+            conn.recv(deadline=None)
+        peak = tracemalloc.get_traced_memory()[1]
+    finally:
+        tracemalloc.stop()
+    assert peak < 64 << 20 and conn.closed
+
+
+def test_a_session_that_stops_midway_through_a_frame_is_closed(nodes, caplog):
+    a, b = nodes
+    b.listener.timeouts = Timeouts(timeout_s=0.2)
+    link = a.link_to(b)
+    assert link.ping() >= 0
+    sock = link.conn._sock
+    with caplog.at_level(logging.INFO, logger="gmlx.cluster.listener"):
+        sock.sendall(P.to_bytes(P.Frame(op=Op.PING, seq=99))[:10])
+        sock.settimeout(30)
+        assert sock.recv(1) == b""              # the listener hung up
+        b.settle()
+    (rec,) = [r for r in caplog.records if "inside a frame" in r.getMessage()]
+    assert rec.exc_info is None
+    link.close()

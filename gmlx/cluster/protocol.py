@@ -8,12 +8,21 @@ carries the request's op with ``REPLY`` set and echoes its ``seq``.
 numpy has no bfloat16, so a BF16 tensor travels as its uint16 bits and is
 viewed as bfloat16 when it becomes an MLX array.
 
+Every frame a peer sends is bounded before a byte of its body is read:
+handshake frames by ``PREAUTH_META_MAX`` and no tensors, later frames by
+``META_MAX`` of meta, no tensors on the ops that carry none
+(``NO_PAYLOAD_OPS``), and a payload no larger than the receiver's free
+memory. Meta is JSON as :func:`encode` writes it, so NaN, Infinity and a
+number out of float range are refused. Anything of a peer's that does not
+parse raises :class:`ClusterProtocolError`.
+
 This module reads and writes bytes only; :mod:`gmlx.cluster.transport` moves
 them. Nothing here imports MLX at module level.
 """
 from __future__ import annotations
 
 import json
+import math
 import struct
 from dataclasses import dataclass, field
 from enum import IntEnum, IntFlag
@@ -21,7 +30,7 @@ from typing import Any, Callable, Sequence
 
 import numpy as np
 
-from .errors import ClusterProtocolError
+from .errors import ClusterLinkError, ClusterProtocolError
 
 MAGIC = b"GMXC"
 PROTO = 1
@@ -36,6 +45,9 @@ MAX_NDIM = 6
 # Before AUTH a frame is a handshake: JSON meta of this size at most, and no
 # tensors.
 PREAUTH_META_MAX = 64 << 10
+# The JSON meta of any frame after AUTH. Tensors travel as payload, so meta
+# stays small.
+META_MAX = 4 << 20
 
 _U16 = 0xFFFF
 _U32 = 0xFFFFFFFF
@@ -77,6 +89,15 @@ class Op(IntEnum):
     FILE_STAT = 64
     FILE_DATA = 65
     FILE_END = 66
+
+
+# Ops whose requests and replies never carry tensors. A frame of one of
+# these with a descriptor or a payload is refused before its body is read.
+NO_PAYLOAD_OPS = frozenset({
+    Op.HELLO, Op.AUTH, Op.PING, Op.STAT, Op.BYE, Op.LOAD, Op.UNLOAD,
+    Op.CACHE_MAKE, Op.CACHE_PREPARE, Op.CACHE_FINALIZE, Op.CACHE_EXTEND,
+    Op.CACHE_FILTER, Op.CACHE_EXTRACT, Op.CACHE_CLONE, Op.CACHE_MERGE,
+    Op.CACHE_RESERVE, Op.CACHE_TRIM, Op.CACHE_FREE, Op.FILE_STAT, Op.FILE_END})
 
 
 def op_name(op: int) -> str:
@@ -185,7 +206,7 @@ class Tensor:
                 a = a.astype(a.dtype.newbyteorder("<"))
         _check_shape(a.shape)
         return cls(role, int(code), tuple(int(d) for d in a.shape),
-                   memoryview(a.reshape(-1).view(np.uint8)))
+                   a.reshape(-1).view(np.uint8).data)
 
     @classmethod
     def from_mx(cls, a, role: int = ROLE_DATA) -> "Tensor":
@@ -293,7 +314,8 @@ def continue_state(frame: Frame) -> tuple[str, int]:
     meta = frame.meta or {}
     state = meta.get("state")
     nbytes = meta.get("bytes")
-    if state not in CONTINUE_STATES or not isinstance(nbytes, int) or nbytes < 0:
+    if state not in CONTINUE_STATES or not isinstance(nbytes, int) \
+            or isinstance(nbytes, bool) or nbytes < 0:
         raise ClusterProtocolError(
             f"a CONTINUE frame carries a state and a byte count, got {meta!r}")
     return state, nbytes
@@ -308,6 +330,9 @@ def encode(frame: Frame) -> list:
         if not isinstance(frame.meta, dict):
             raise TypeError("frame meta must be a dict")
         meta = json.dumps(frame.meta, separators=(",", ":"), allow_nan=False).encode()
+        if len(meta) > META_MAX:
+            raise ValueError(f"frame meta is {len(meta)} bytes, and a frame carries at "
+                             f"most {META_MAX}")
         flags |= Flag.HAS_META
     if frame.stats is not None:
         flags |= Flag.HAS_STATS
@@ -405,12 +430,26 @@ def parse_body(header: Header, body) -> tuple[list, Stats | None, dict | None]:
     meta = None
     if header.meta_len:
         try:
-            meta = json.loads(bytes(mv[off:off + header.meta_len]).decode("utf-8"))
-        except (UnicodeDecodeError, ValueError) as e:
+            meta = json.loads(bytes(mv[off:off + header.meta_len]).decode("utf-8"),
+                              parse_float=_finite, parse_constant=_no_constant)
+        except RecursionError:
+            raise ClusterProtocolError("frame meta nests too deep") from None
+        except (ValueError, MemoryError) as e:     # UnicodeDecodeError is a ValueError
             raise ClusterProtocolError(f"frame meta is not JSON: {e}") from None
         if not isinstance(meta, dict):
             raise ClusterProtocolError("frame meta must be a JSON object")
     return descs, stats, meta
+
+
+def _finite(text: str) -> float:
+    x = float(text)
+    if not math.isfinite(x):
+        raise ValueError(f"{text[:20]} is out of range")
+    return x
+
+
+def _no_constant(text: str):
+    raise ValueError(f"{text} is not a JSON number")
 
 
 def split_payload(descs: list, payload) -> list:
@@ -429,15 +468,36 @@ def build(header: Header, descs: list, stats, meta, payload) -> Frame:
                  meta=meta, stats=stats, tensors=split_payload(descs, payload))
 
 
-def read_frame(recv_exact: Callable[[int], Any], *, preauth: bool = False) -> Frame:
-    """Read one frame through ``recv_exact(n)``, which returns exactly ``n``
-    bytes or raises. ``preauth`` holds a handshake frame to its limits."""
-    header = parse_header(recv_exact(HEADER.size))
-    if preauth and (header.n_tensors or header.payload_len
-                    or header.meta_len > PREAUTH_META_MAX):
+def check_limits(header: Header, *, preauth: bool = False,
+                 payload_room: Callable[[], int] | None = None) -> None:
+    """Refuse a frame past this node's limits, from its header alone.
+    ``payload_room()`` is the most payload bytes the receiver can hold."""
+    if preauth:
+        if header.n_tensors or header.payload_len or header.meta_len > PREAUTH_META_MAX:
+            raise ClusterProtocolError(
+                "a handshake frame carries JSON meta only, of at most "
+                f"{PREAUTH_META_MAX} bytes")
+        return
+    if header.meta_len > META_MAX:
         raise ClusterProtocolError(
-            "a handshake frame carries JSON meta only, of at most "
-            f"{PREAUTH_META_MAX} bytes")
+            f"frame meta of {header.meta_len} bytes, past the {META_MAX}-byte limit")
+    if (header.n_tensors or header.payload_len) and (header.op & ~REPLY) in NO_PAYLOAD_OPS:
+        raise ClusterProtocolError(f"{op_name(header.op)} carries no tensors")
+    if header.payload_len and payload_room is not None:
+        room = int(payload_room())
+        if header.payload_len > room:
+            raise ClusterLinkError(
+                f"a frame of {header.payload_len} payload bytes, more than the {room} "
+                "bytes of free memory on this Mac")
+
+
+def read_frame(recv_exact: Callable[[int], Any], *, preauth: bool = False,
+               payload_room: Callable[[], int] | None = None) -> Frame:
+    """Read one frame through ``recv_exact(n)``, which returns exactly ``n``
+    bytes or raises. ``preauth`` holds a handshake frame to its limits, and
+    ``payload_room`` bounds the payload (see :func:`check_limits`)."""
+    header = parse_header(recv_exact(HEADER.size))
+    check_limits(header, preauth=preauth, payload_room=payload_room)
     body = recv_exact(header.body_len) if header.body_len else b""
     descs, stats, meta = parse_body(header, body)
     payload = recv_exact(header.payload_len) if header.payload_len else b""
