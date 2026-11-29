@@ -60,7 +60,9 @@ def load_gguf_wire_bytes(
 
     ``extra_skip`` names more tensors that get no array, as for the
     layers of a split model that another node holds. Their shapes and
-    codecs are still returned.
+    codecs are still returned, except on a later shard that holds only
+    skipped tensors: that shard is not opened (``_table_only_shapes``),
+    so its tensors come back with shapes only.
     """
     if shards is None:
         shards = find_split_shards(gguf_path)
