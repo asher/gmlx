@@ -907,6 +907,14 @@ class HyV4MoEGate(nn.Module):
         )
 
 
+def _fused_pairs(args) -> int:
+    """The (row, expert) pair count from which a MoE call leaves the fused
+    decode kernels: where mlx-kquant's segment GEMM takes a sorted call, at
+    1.75 pairs an expert. Under it, the sorted route's per-row kernels read
+    HY4's routed codecs slower than the decode kernels do."""
+    return -(-7 * int(args.n_routed_experts) // 4)
+
+
 class HyV4MoE(nn.Module):
     def __init__(self, args: ModelArgs):
         super().__init__()
@@ -917,6 +925,8 @@ class HyV4MoE(nn.Module):
             args.n_routed_experts,
             activation=LimitedSwiGLU(args.swiglu_limit),
         )
+        # Read by the fused class the loader installs on the experts.
+        self.switch_mlp._kq_fused_pairs = _fused_pairs(args)
         # Shared expert: unclamped, and unscaled (routed_scaling_factor is
         # already folded into the routed weights by the gate).
         self.shared_experts = HyV4MLP(

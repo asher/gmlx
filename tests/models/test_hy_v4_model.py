@@ -393,3 +393,15 @@ def test_mlx_lm_loader_resolves_hy_v4_to_the_gmlx_module():
     assert Model_cls is Model
     assert Args_cls is ModelArgs
     assert "gmlx._vendor.mlx_lm.models.hy_v4" not in sys.modules
+
+
+def test_short_prompts_and_verify_blocks_keep_the_decode_expert_route():
+    """An 8-row verify block at 8 experts a token is 64 (row, expert)
+    pairs, where other models' expert kernels start sorting by expert.
+    HY4 keeps the decode kernels up to the segment GEMM's floor of 1.75
+    pairs an expert, the first width at which the sorted route is faster
+    on its routed codecs."""
+    moe = hy_v4_model.HyV4MoE(_args(n_routed_experts=256, num_experts_per_tok=8))
+    cut = moe.switch_mlp._kq_fused_pairs
+    assert cut > 8 * 8
+    assert 4 * cut >= 7 * 256 > 4 * (cut - 1)
