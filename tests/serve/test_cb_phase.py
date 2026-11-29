@@ -975,9 +975,12 @@ def test_a_block_puts_back_the_threads_caps_or_none(fake_kq):
     caps. Another thread's hold changes neither."""
     import gmlx.serve.cb_phase as cb_phase
 
+    me = threading.get_ident()
     with cb_phase.one_buffer():
         assert fake_kq.get_cb_caps() == cb_phase._WHOLE
     assert fake_kq.get_cb_caps() == (50, 50) and cb_phase._tl.caps is None
+    # The table equals FINE, so the thread record tells the two apart.
+    assert me not in fake_kq._own
     cb_phase.flip("prefill")
     entered, done = threading.Event(), threading.Event()
 
@@ -995,18 +998,23 @@ def test_a_block_puts_back_the_threads_caps_or_none(fake_kq):
     finally:
         done.set()
         job.join(10)
-    assert fake_kq.get_cb_caps() == cb_phase.FINE
+    assert fake_kq._own[me] == cb_phase.FINE
     assert cb_phase.snapshot() == ("prefill", cb_phase.FINE)
 
 
 def test_a_block_in_a_hold_keeps_the_fine_caps(fake_kq):
+    """The table equals FINE, so the thread record shows the hold set FINE
+    as the thread's own caps and its end dropped them."""
     import gmlx.serve.cb_phase as cb_phase
 
+    me = threading.get_ident()
     with cb_phase.hold():
+        assert fake_kq._own[me] == cb_phase.FINE
         with cb_phase.thread_caps((7, 7)) as lifted:
-            assert not lifted and fake_kq.get_cb_caps() == cb_phase.FINE
+            assert not lifted and fake_kq._own[me] == cb_phase.FINE
         with cb_phase.one_buffer():
-            assert fake_kq.get_cb_caps() == cb_phase.FINE
+            assert fake_kq._own[me] == cb_phase.FINE
+    assert me not in fake_kq._own
     assert fake_kq.get_cb_caps() == (50, 50)
 
 
