@@ -152,8 +152,10 @@ class _ChatBuild:
         from . import bridge_vlm as _serving
         from .cb_phase import clear_thread
 
-        # A thread that flipped earlier would run the build on its own
-        # caps, not the global ones a streaming lift sets.
+        # The load itself runs on the new engine worker thread, which
+        # holds no caps (the bridge lifts there for a streamed build).
+        # This drops the calling thread's own caps, if it flipped
+        # earlier, for the build's steps around the load on this thread.
         clear_thread()
         _warn_if_batch_unsafe(model_path)
         # The capacity table is derived (header-based, no load needed) and

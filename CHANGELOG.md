@@ -18,6 +18,8 @@ adhere to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   model's decode no longer runs on the caps of the other's prefill.
 - A plain request served after a speculative one no longer decodes on the
   speculative rounds' command buffer caps.
+- `gmlx serve` loads a streamed model from its config, or after an earlier
+  streamed model, on the coarse command buffer caps `gmlx run` loads on.
 - Qwen3.5, Qwen3.6 and Qwen3.8-Flash-Next GGUFs from newer llama.cpp
   converters, which merge `attn_qkv_gate` and `ssm_beta_alpha`, now load and
   take LoRA adapters, including ones on the merged tensors.

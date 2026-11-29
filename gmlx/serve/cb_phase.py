@@ -381,6 +381,20 @@ def relift() -> None:
         lift()
 
 
+def lift_load() -> None:
+    """Lift for the load of a streamed build in a running server, on the
+    thread that runs it, as the CLI lifts for its loads: again after the
+    CLI's lift ended (``relift``), or for a placement from config
+    (``lift``). The install, or the end of the load, ends it. Nothing
+    under the user's pin or GMLX_CB_PHASE=0."""
+    if not _live():
+        return
+    if _state["lifted"]:
+        relift()
+    else:
+        lift()
+
+
 def install_cb_phase_flips() -> bool:
     """Wrap the mlx-vlm engine's step entrypoints with phase flips."""
     if not _live():
