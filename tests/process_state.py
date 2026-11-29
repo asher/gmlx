@@ -6,9 +6,10 @@ run, ``gmlx serve`` exports its settings, ``--stream-cpu`` lifts the MLX
 command buffer caps, the umbrella replaces ``warnings.formatwarning``, and
 library entry points set the MLX default device, seed the RNG, set the
 memory, cache and wired limits and the mlx-kquant command buffer caps,
-and rebind ``mx.set_wired_limit``. The caps come back with the phase and
-the caps ``gmlx.serve.cb_phase`` last set, since a flip to the caps it
-already holds sets nothing, and with its record of the CLI's caps lift.
+global and the test thread's own, and rebind ``mx.set_wired_limit``. The
+caps come back with the test thread's phase and caps in
+``gmlx.serve.cb_phase``, since a flip to the caps a thread already holds
+sets nothing, and with its record of the CLI's caps lift.
 
 Python-side copies of those settings come back with them: the
 ``wired_limit`` context in ``mlx_lm.generate`` and ``mlx_lm.utils``, which
@@ -161,8 +162,9 @@ def start_session() -> None:
     try:
         import mlx_kquant as kq
 
-        _setters["get_cb_caps"] = kq.get_cb_caps
-        _setters["set_cb_caps"] = kq.set_cb_caps
+        _setters.update({name: getattr(kq, name) for name in (
+            "get_cb_caps", "set_cb_caps", "set_thread_cb_caps",
+            "clear_thread_cb_caps")})
     except (ImportError, AttributeError):
         pass
     vlm = tuple(dict.fromkeys(m for m, _ in _VLM_BINDINGS))
@@ -183,22 +185,64 @@ def start_session() -> None:
 
 
 def cb_caps():
-    """The MLX command buffer caps mlx-kquant sets, or None without them."""
+    """The MLX command buffer caps the calling thread runs on, which
+    mlx-kquant sets, or None without them."""
     get = _setters.get("get_cb_caps")
     if get is None or not _gpu():
         return None
     return tuple(get())
 
 
-# The cb_phase fields this module hands back, as its import leaves them.
-_CB_PHASE_FRESH = {"phase": None, "caps": None, "lifted": False,
-                   "pre_lift": None, "holds": 0}
+# The cb_phase fields this module hands back, as its import leaves them:
+# the test thread's record, then the process-wide lift.
+_CB_PHASE_THREAD = {"phase": None, "caps": None, "holds": 0, "spec": False}
+_CB_PHASE_FRESH = {**_CB_PHASE_THREAD, "lifted": False, "pre_lift": None}
+
+
+def _cb_phase():
+    return sys.modules.get("gmlx.serve.cb_phase")
 
 
 def _cb_phase_state():
-    """cb_phase's state dict, or None before the module is imported."""
-    mod = sys.modules.get("gmlx.serve.cb_phase")
-    return None if mod is None else mod._state
+    """cb_phase's fields, the calling thread's record and the lift, or None
+    before the module is imported."""
+    mod = _cb_phase()
+    if mod is None:
+        return None
+    return {**{k: getattr(mod._tl, k) for k in _CB_PHASE_THREAD},
+            "lifted": mod._state["lifted"], "pre_lift": mod._state["pre_lift"]}
+
+
+def _put_back_cb_phase(fields: dict) -> bool:
+    """Hand back cb_phase's fields as ``fields`` holds them. True when
+    any had changed."""
+    mod = _cb_phase()
+    if mod is None or _cb_phase_state() == fields:
+        return False
+    for k in _CB_PHASE_THREAD:
+        setattr(mod._tl, k, fields[k])
+    mod._tl.model = mod._UNSET
+    mod._state["lifted"], mod._state["pre_lift"] = (fields["lifted"],
+                                                    fields["pre_lift"])
+    return True
+
+
+def _put_back_cb_caps(caps, own) -> bool:
+    """Give the test thread ``own`` as its caps (none of its own for
+    None), then the global table ``caps`` where the thread reads it. True
+    when either had changed."""
+    if caps is None:
+        return False
+    before = cb_caps()
+    if own is None:
+        _setters["clear_thread_cb_caps"]()
+    else:
+        _setters["set_thread_cb_caps"](*own)
+    changed = cb_caps() != before
+    if own is None and cb_caps() != caps:
+        changed = True
+        _setters["set_cb_caps"](*caps)
+    return changed
 
 
 def _prefill_decay():
@@ -409,15 +453,10 @@ def restore(state: dict) -> list:
         changed.append("rng")
         hi, lo = _prior["rng"].tolist()
         _setters["seed"]((int(hi) << 32) | int(lo))
-    caps = state["cb_caps"]
-    if caps is not None and cb_caps() != caps:
-        changed.append("cb_caps")
-        _setters["set_cb_caps"](*caps)
-    phase = _cb_phase_state()
-    fields = state["cb_phase"]
-    if phase is not None and any(phase[k] != v for k, v in fields.items()):
+    if _put_back_cb_phase(state["cb_phase"]):
         changed.append("cb_phase")
-        phase.update(fields)
+    if _put_back_cb_caps(state["cb_caps"], state["cb_phase"]["caps"]):
+        changed.append("cb_caps")
     for mod, fn in state["wired_limit"]:
         if getattr(mod, "wired_limit", _MISSING) is fn:
             continue

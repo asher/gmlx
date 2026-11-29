@@ -149,11 +149,11 @@ things.
 
 Each test hands the process back as it found it. `tests/process_state.py`
 captures the environment, the MLX default device and streams, the memory,
-cache and wired limits, the RNG key, the command buffer caps and the
-Python-side copies of those settings as the first function-scoped fixture
-of a test sets up, and puts them back after the last one tears down. What
-a class-, module- or session-scoped fixture changes stays for the tests
-that share it.
+cache and wired limits, the RNG key, the command buffer caps (the global
+caps, and the test thread's own) and the Python-side copies of those
+settings as the first function-scoped fixture of a test sets up, and puts
+them back after the last one tears down. What a class-, module- or
+session-scoped fixture changes stays for the tests that share it.
 
 The last test of a run, `test_the_run_ends_on_production_numerics` in
 `tests/test_process_state.py`, checks that the run ends on the session's

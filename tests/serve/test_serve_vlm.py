@@ -10,6 +10,8 @@ import types
 
 import pytest
 
+import cb_fake
+
 pytest.importorskip("gmlx._vendor.mlx_vlm")
 
 import gmlx.serve.bridge_vlm as serving  # noqa: E402
@@ -342,13 +344,8 @@ def test_a_failed_load_ends_the_streaming_caps_lift(monkeypatch, make_error,
     import gmlx.serve.cb_phase as cb_phase
 
     gen = importlib.import_module("gmlx._vendor.mlx_vlm.server.generation")
-    writes = []
-    monkeypatch.setitem(cb_phase._state, "kq", types.SimpleNamespace(
-        set_cb_caps=lambda ops, mb: writes.append((ops, mb)) or cb_phase.COARSE))
-    for key, value in (("phase", None), ("caps", None), ("lifted", False),
-                       ("pre_lift", None)):
-        monkeypatch.setitem(cb_phase._state, key, value)
-    cb_phase.note_lift()                # the argv lift, latched at init
+    fake = cb_fake.install(monkeypatch, cb_phase, cb_phase.COARSE)
+    cb_phase.note_lift()                # the argv lift, read from the env
     error = make_error()
 
     def fail(*args, **kwargs):
@@ -366,5 +363,6 @@ def test_a_failed_load_ends_the_streaming_caps_lift(monkeypatch, make_error,
         assert info.value.__cause__ is error
     else:
         assert info.value is error
-    assert writes == [cb_phase.FINE]
+    assert fake.globals == [cb_phase.COARSE, cb_phase.FINE]
+    assert fake.writes == []
     assert cb_phase._state["pre_lift"] is None

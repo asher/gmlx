@@ -124,6 +124,24 @@ def test_d_the_next_decode_step_sets_the_decode_caps():
     assert process_state.cb_caps() == cb_phase.decode_caps(None)
 
 
+_GLOBAL: list = []
+
+
+def test_e_a_test_leaves_caps_on_its_thread():
+    # Caps of the test thread's own, set outside cb_phase's record.
+    if process_state.cb_caps() is None:
+        pytest.skip("needs command buffer caps")
+    _GLOBAL[:] = [process_state.cb_caps()]
+    kq.set_thread_cb_caps(9, 9)
+    assert process_state.cb_caps() == (9, 9)
+
+
+def test_f_the_next_test_runs_on_the_global_caps():
+    if not _GLOBAL:
+        pytest.skip("runs after test_e_a_test_leaves_caps_on_its_thread")
+    assert process_state.cb_caps() == _GLOBAL[0]
+
+
 # The Python-side copies of the MLX settings. Each pair changes one group
 # the way a library entry point does and checks that the next test finds
 # it as the first found it.

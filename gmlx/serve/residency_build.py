@@ -150,7 +150,11 @@ class _ChatBuild:
                     footprint, *, ttl=None, env=None,
                     build_spec=None) -> _Entry:
         from . import bridge_vlm as _serving
+        from .cb_phase import clear_thread
 
+        # A thread that flipped earlier would run the build on its own
+        # caps, not the global ones a streaming lift sets.
+        clear_thread()
         _warn_if_batch_unsafe(model_path)
         # The capacity table is derived (header-based, no load needed) and
         # gated before the box's biggest allocation starts.

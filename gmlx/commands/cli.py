@@ -2529,8 +2529,9 @@ def maybe_load_from_config(args, parser, argv) -> int | None:
 def _lift_stream_cb_caps(argv: list[str]) -> None:
     """Lift MLX's command-buffer split caps for streaming placements.
 
-    MLX latches the env caps once, at Metal device init, which the verb
-    imports trigger, so this must run at entry. The MLX defaults of the
+    MLX reads the env caps once, as it fills its first command buffer,
+    into its global caps, so this must run at entry, before any GPU work.
+    The MLX defaults of the
     time (10 ops / 40 MB per buffer) split a streamed decode token into
     about 1450 command buffers whose turnaround gaps left the GPU 18%
     utilized; the lift measured +40% streamed decode, output
@@ -2555,13 +2556,12 @@ def _lift_stream_cb_caps(argv: list[str]) -> None:
 
 def _ensure_stream_cb_caps(args) -> None:
     """Same lift for the load of a placement that came from config, not
-    argv. The env is latched by the time the overlay runs, so write the
-    live device fields instead (what the serve engine flips); the streamed
-    install sets back the caps it found. Also latches the
-    stream flags before the load, for `run` and `chat` alike: the warm
-    touch reads the latch to leave the streamable tables and the expert
-    stacks untouched. And it declares the table stream's install on the
-    model of ``args.gguf`` and decides the wired cap
+    argv. MLX has read the env by the time the overlay runs, so write the
+    global caps instead; the streamed install sets back the caps it found.
+    Also latches the stream flags before the load, for `run` and `chat`
+    alike: the warm touch reads the latch to leave the streamable tables
+    and the expert stacks untouched. And it declares the table stream's
+    install on the model of ``args.gguf`` and decides the wired cap
     (``_decide_table_cap``), for a caller that has not yet."""
     from gmlx.stream.table_stream import force_table_stream
 
@@ -2596,8 +2596,8 @@ def _decide_table_cap(args) -> None:
 
 
 def _lift_live_cb_caps() -> None:
-    """The streaming command-buffer caps on the live device, for the load
-    of a placement from config."""
+    """The streaming command-buffer caps in the global table, for the
+    load of a placement from config."""
     from gmlx.serve.cb_phase import env_caps_set, lift
 
     if env_caps_set():
