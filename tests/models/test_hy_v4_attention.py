@@ -15,6 +15,8 @@ mask and the absorbed value read - the parts a transcription error hides in.
 
 from __future__ import annotations
 
+import os
+
 import numpy as np
 import pytest
 
@@ -419,13 +421,22 @@ def test_kernel_step_matches_fp64_reference(monkeypatch, prefill, topk,
     _assert_kernel_as_close_as_ops(kq_out, ops_out, ref)
 
 
+@pytest.mark.parametrize("device", ["cpu", "gpu"])
 @pytest.mark.parametrize("dtype", [mx.bfloat16, mx.float16])
-def test_the_compiled_output_gate_keeps_the_ops_bits(dtype):
-    mx.random.seed(5)
-    out = mx.random.normal((1, 3, 16384)).astype(dtype)
-    gate = (mx.random.normal((1, 3, 16384)) * 4).astype(dtype)
-    want = out * mx.sigmoid(gate).astype(out.dtype)
-    got = hy_v4_model._output_gate(out, gate)
-    mx.eval(want, got)
+def test_the_compiled_output_gate_keeps_the_ops_bits(dtype, device):
+    if device == "gpu" and (os.environ.get("KQUANT_FORCE_CPU")
+                            or not mx.metal.is_available()):
+        pytest.skip("needs the GPU")
+    before = mx.default_device()
+    mx.set_default_device(mx.cpu if device == "cpu" else mx.gpu)
+    try:
+        mx.random.seed(5)
+        out = mx.random.normal((1, 3, 16384)).astype(dtype)
+        gate = (mx.random.normal((1, 3, 16384)) * 4).astype(dtype)
+        want = out * mx.sigmoid(gate).astype(out.dtype)
+        got = hy_v4_model._output_gate(out, gate)
+        mx.eval(want, got)
+    finally:
+        mx.set_default_device(before)
     assert got.dtype == want.dtype
     assert mx.array_equal(got, want).item()

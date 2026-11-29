@@ -144,8 +144,16 @@ def _zero_values(B: int, L: int, dtype) -> mx.array:
 
 
 @functools.partial(mx.compile, shapeless=True)
+def _output_gate_fused(out: mx.array, gate: mx.array) -> mx.array:
+    return out * mx.sigmoid(gate).astype(out.dtype)
+
+
 def _output_gate(out: mx.array, gate: mx.array) -> mx.array:
-    """``out * sigmoid(gate)``, one kernel with the two ops' bits."""
+    """``out * sigmoid(gate)`` with the two ops' bits: one compiled kernel
+    on the GPU, the ops on the CPU, where the compiled float16 sigmoid
+    skips its rounding."""
+    if mx.default_device() == mx.gpu:
+        return _output_gate_fused(out, gate)
     return out * mx.sigmoid(gate).astype(out.dtype)
 
 
