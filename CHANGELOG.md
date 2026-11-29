@@ -23,6 +23,8 @@ adhere to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   of indexer scores on their last prefill chunk.
 - Hy4 prefills prompts past about 20k tokens in 4096-token chunks, where it
   halved them to 2048.
+- `gmlx serve` keeps Hy4's experts in memory at the default context on a
+  256 GB Mac, where its KV room counted 12 GB of prefill scores Hy4 never holds.
 
 ### Changed
 

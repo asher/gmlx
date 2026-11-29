@@ -342,14 +342,25 @@ def prefill_activation_bytes(cfg, step: int | None = None,
     streams = max(1, _width(c, *_STREAMS))
     per_row = 4 * (4 * hidden * streams + heads * head_dim
                    + k * (2 * expert_in + 3 * ff))
+    return per_row * chunk_rows(cfg, step, resident)
+
+
+def chunk_rows(cfg, step: int | None = None, resident: bool = False) -> int:
+    """Rows of the widest prefill chunk of the model ``cfg`` describes:
+    ``resident_prefill_rows`` for a load that keeps its experts in memory,
+    else ``prefill_rows``."""
+    from gmlx.serve.mem_preflight import _get
+
+    text = _get(cfg, "text_config")
+    c = text if text is not None else cfg
     mt = _get(c, "model_type") or _get(cfg, "model_type")
     mt = mt if isinstance(mt, str) else None
     if resident:
         from gmlx.gen.prefill_decay import _EXPERTS
 
-        return per_row * resident_prefill_rows(step, mt, _width(c, *_EXPERTS),
-                                               k)
-    return per_row * prefill_rows(mt, step)
+        return resident_prefill_rows(step, mt, _width(c, *_EXPERTS),
+                                     _width(c, *_TOP_K))
+    return prefill_rows(mt, step)
 
 
 def pool_override() -> int | None:
@@ -396,16 +407,14 @@ def price_room(costs, trained_ctx, ws: float, transient: float,
     from gmlx.serve.mem_preflight import prompt_kv_bytes
     from gmlx.serve.memory import priced_admit_reserve_bytes
 
-    depth = max(1, int(depth) if depth else env_int(
-        "GMLX_STREAM_KV_CTX", _DEFAULT_CTX))
+    depth = room_depth(depth)
     width = max(1, env_int("GMLX_STREAM_KV_WIDTH", 1))
     legacy = legacy_room_bytes()
     flat = KvRoom(legacy, depth, width, 0, 0, 0, priced=False,
                   pool_bytes=pool_bytes(0, fallback=legacy))
     if os.environ.get("GMLX_DECODE_KV_RESERVE_GB", "") or not costs or not ws:
         return flat
-    if isinstance(trained_ctx, int) and trained_ctx > 0:
-        depth = min(depth, trained_ctx)
+    depth = room_depth(depth, trained_ctx)
     kv = int(prompt_kv_bytes(costs, depth) * width)
     # Serve decodes a batch up to the decode batch cap on a streamed model
     # too, so the reserve covers that many rows at the room's depth.
@@ -416,6 +425,34 @@ def price_room(costs, trained_ctx, ws: float, transient: float,
     return KvRoom(kv + int(transient) + act + pool + reserve, depth, width,
                   kv, int(transient), reserve, priced=True,
                   activation_bytes=act, pool_bytes=pool)
+
+
+def room_depth(depth: int | None = None, trained_ctx=None) -> int:
+    """The tokens a KV room prices: ``depth``, else
+    ``GMLX_STREAM_KV_CTX``, at most the trained context."""
+    depth = max(1, int(depth) if depth else env_int(
+        "GMLX_STREAM_KV_CTX", _DEFAULT_CTX))
+    if isinstance(trained_ctx, int) and trained_ctx > 0:
+        depth = min(depth, trained_ctx)
+    return depth
+
+
+def room_score_bytes(cfg, heads, kv_fp16: bool, depth: int,
+                     step: int) -> float:
+    """The prefill score transient a KV room keeps: the price of the
+    model type's profile declaration at ``depth`` and a ``step`` chunk,
+    held at the cap, else the cap."""
+    from gmlx.gen.prefill_decay import (_cap_bytes, declared_transient_bytes,
+                                        transient_declaration)
+
+    cap = _cap_bytes()
+    decl = transient_declaration(cfg)
+    if decl is not None and decl.profile is not None:
+        price = declared_transient_bytes(decl, heads, kv_fp16, depth, 0, cap,
+                                         step, hold_at_cap=True)
+        if price is not None:
+            return price
+    return cap
 
 
 def kv_room_bytes(gguf_path: str | None, env: dict | None = None,
@@ -431,16 +468,18 @@ def kv_room_bytes(gguf_path: str | None, env: dict | None = None,
     if os.environ.get("GMLX_DECODE_KV_RESERVE_GB", "") or not gguf_path:
         return price_room(None, None, 0, 0, depth=depth)
     try:
-        from gmlx.gen.prefill_decay import _cap_bytes
         from gmlx.serve.capacity import boot_costs, working_set_bytes
 
         priced = boot_costs(gguf_path, env)
         ws = working_set_bytes()
         if priced is None or not ws:
             return price_room(None, None, 0, 0, depth=depth)
-        cfg, costs, _, _ = priced
-        return price_room(costs, cfg.get("max_position_embeddings"), ws,
-                          _cap_bytes(),
+        cfg, costs, heads, kv_fp16 = priced
+        trained = cfg.get("max_position_embeddings")
+        scores = room_score_bytes(cfg, heads, kv_fp16,
+                                  room_depth(depth, trained),
+                                  chunk_rows(cfg, step, resident))
+        return price_room(costs, trained, ws, scores,
                           prefill_activation_bytes(cfg, step, resident),
                           depth=depth)
     except Exception:

@@ -31,5 +31,12 @@ def _score_profile(model, prompt_cache):
     return SCORE_PROFILE if _kernel_route(cfg) else None
 
 
+def _declaration(config):
+    if not _kernel_route(config):
+        return None
+    return _prefill_decay.TransientDeclaration(profile=SCORE_PROFILE)
+
+
 for _mt in ("hy_v4", "hy_v4_vl"):
     _prefill_decay.register_score_profile(_mt, _score_profile)
+    _prefill_decay.register_transient_declaration(_mt, _declaration)
