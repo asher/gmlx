@@ -19,6 +19,10 @@ adhere to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - Qwen3.5, Qwen3.6 and Qwen3.8-Flash-Next GGUFs from newer llama.cpp
   converters, which merge `attn_qkv_gate` and `ssm_beta_alpha`, now load and
   take LoRA adapters, including ones on the merged tensors.
+- Hy4 prompts whose length is not a multiple of 64 no longer hold several GB
+  of indexer scores on their last prefill chunk.
+- Hy4 prefills prompts past about 20k tokens in 4096-token chunks, where it
+  halved them to 2048.
 
 ### Changed
 

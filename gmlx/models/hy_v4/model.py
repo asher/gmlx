@@ -102,6 +102,15 @@ def _kq_tail_kernel(name: str):
     return fn
 
 
+def sparse_kq_ready(kv_lora_rank, rope_head_dim) -> bool:
+    """Whether attention at these latent widths runs on kq's sparse decode
+    kernel on this device, which holds no score tensor at any chunk."""
+    return (_kq_tail_kernel("sdpa_sparse_decode") is not None
+            and kv_lora_rank == 512 and rope_head_dim == 64
+            and mx.default_device().type == mx.DeviceType.gpu
+            and env_bool("GMLX_HY4_SPARSE_KQ", True))
+
+
 # Queries per call that reuse one evaluated zero value slot: a decode step,
 # or a speculative verify block.
 _KQ_MAX_L = 8
@@ -638,11 +647,8 @@ class HyV4Attention(nn.Module):
         )
 
     def _kq_ok(self, kv: mx.array) -> bool:
-        return (_kq_tail_kernel("sdpa_sparse_decode") is not None
-                and self.kv_lora_rank == 512 and self.qk_rope_head_dim == 64
-                and kv.dtype in (mx.float16, mx.bfloat16)
-                and mx.default_device().type == mx.DeviceType.gpu
-                and env_bool("GMLX_HY4_SPARSE_KQ", True))
+        return (kv.dtype in (mx.float16, mx.bfloat16)
+                and sparse_kq_ready(self.kv_lora_rank, self.qk_rope_head_dim))
 
     def _sinks_as(self, dtype):
         """The sinks in ``dtype``, cast once. The kernel casts them to the

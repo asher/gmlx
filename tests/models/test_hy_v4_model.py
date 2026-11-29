@@ -391,3 +391,41 @@ def test_short_prompts_and_verify_blocks_keep_the_decode_expert_route():
     cut = moe.switch_mlp._kq_fused_pairs
     assert cut > 8 * 8
     assert 4 * cut >= 7 * 256 > 4 * (cut - 1)
+
+
+# Hy4's attention and indexer widths, which kq's kernels take.
+HY4_WIDTHS = dict(num_attention_heads=64, kv_lora_rank=512,
+                  qk_rope_head_dim=64, index_n_heads=32, index_head_dim=128,
+                  index_topk=2048)
+
+
+def test_hy4_prefill_on_kq_prices_the_indexer_scores_and_keeps_a_wide_chunk(
+        monkeypatch):
+    """On kq's kernels a Hy4 prefill chunk holds the indexer's one score per
+    query and key and no attention scores, so the decay keeps a 4096-row
+    chunk at 32k keys, where the dense model at 64 heads halves it. Off
+    either kernel the dense model stands."""
+    from types import SimpleNamespace
+
+    import gmlx.gen.prefill_decay as pd
+    import gmlx.models.hy_v4 as hy
+    from gmlx.models.hy_v4 import idx_kernels
+
+    for k in ("GMLX_HY4_IDX_KERNEL", "GMLX_HY4_SPARSE_KQ",
+              "GMLX_PREFILL_SCORE_PROFILE", "GMLX_PREFILL_MIN_STEP"):
+        monkeypatch.delenv(k, raising=False)
+    if not (idx_kernels.chunk_route(32, 128, 2048)
+            and hy_v4_model.sparse_kq_ready(512, 64)):
+        pytest.skip("kq's Hy4 prefill kernels are unavailable on this device")
+    model = SimpleNamespace(model_type="hy_v4",
+                            args=SimpleNamespace(**HY4_WIDTHS))
+    cache = [hy_v4_model.HyV4KVCache()]
+    profile = pd.resolve_score_profile(model, cache)
+    assert profile == hy.SCORE_PROFILE
+    cap = 12.93e9
+    assert pd.decayed_step(4096, 32768, 64, cap=cap, profile=profile) == 4096
+    assert pd.decayed_step(4096, 32768, 64, cap=cap) == 2048
+    for env in ("GMLX_HY4_IDX_KERNEL", "GMLX_HY4_SPARSE_KQ"):
+        monkeypatch.setenv(env, "0")
+        assert pd.resolve_score_profile(model, cache) is None
+        monkeypatch.delenv(env)

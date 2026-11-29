@@ -43,6 +43,13 @@ def _enabled() -> bool:
     return os.environ.get("GMLX_HY4_IDX_KERNEL", "1") != "0"
 
 
+def chunk_route(n_heads, head_dim, topk) -> bool:
+    """Whether ``select`` takes a chunk of an indexer of these widths on
+    this device, where no per-head score tensor exists."""
+    return bool(_HAVE and _enabled() and mx.default_device() == mx.gpu
+                and topk in _TOPK and n_heads in _HEADS and head_dim == 128)
+
+
 def select(q, k, weights, topk, offset, mask):
     """Top-``topk`` key indices per query row, or None to use the ops path.
 
@@ -50,11 +57,9 @@ def select(q, k, weights, topk, offset, mask):
     ``mask`` is HY4's plain causal array; the kernels rebuild it from
     ``offset``, so a mask of any other shape declines the route.
     """
-    if not (_HAVE and _enabled() and mx.default_device() == mx.gpu):
-        return None
     B, H, L, hd = q.shape
     S = k.shape[2]
-    if (topk not in _TOPK or H not in _HEADS or hd != 128
+    if (not chunk_route(H, hd, topk)
             or q.dtype not in (mx.float16, mx.bfloat16) or S < topk):
         return None
     if mask is not None and mask.shape[-2:] != (L, S):
