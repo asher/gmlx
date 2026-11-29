@@ -1,0 +1,581 @@
+"""Where each layer of a split model runs.
+
+:func:`plan_split` places contiguous layer ranges on this Mac (the
+coordinator) and on the paired Macs that offer room. Each layer is priced
+from the GGUF: the bytes of its ``blk.N.`` tensors and its KV per token
+(``capacity.boot_costs``) at the planned context and width. The
+coordinator holds the first range, the embedding and the head; each other
+Mac holds one range. The hidden state goes out to each follower and comes
+back to the coordinator in turn, so the Macs form a star.
+
+The preference order:
+
+1. No split when the model fits this Mac (``split: auto``).
+2. A thin coordinator when one paired Mac fits the whole model: this Mac
+   keeps the embedding, the head and the fewest layers it may, and that
+   Mac holds every other layer.
+3. The fewest Macs.
+4. The least estimated token time, from a profile's per-node layer times.
+   Without a profile every plan ties here.
+5. The most layers on the coordinator, then on each Mac in turn.
+
+Ties after that break on the node names, so the same inputs always give
+the same plan. :func:`plan_for` prices a GGUF and plans it.
+"""
+from __future__ import annotations
+
+import itertools
+from dataclasses import dataclass, field, replace
+from typing import Mapping, Sequence
+
+from .contract import ClusterSpec
+from .segment import Segment, block_of, split
+
+KIND_LOCAL = "local"
+KIND_SPLIT = "split"
+# A whole request sent to a Mac that holds the model is a later plan kind,
+# "replica"; no plan has it yet.
+KINDS = (KIND_LOCAL, KIND_SPLIT)
+POLICIES = ("auto", "never", "always")
+
+
+@dataclass(frozen=True)
+class LayerCosts:
+    """What a model costs, layer by layer. ``kv`` holds each layer's KV
+    cost entries ``(window, bytes_per_token)`` (``mem_preflight``);
+    ``spread_kv`` holds entries no one layer owns, charged to each range
+    by its share of the layers. ``overhead_bytes`` is held on every node
+    beside its weights and KV: the prefill transient at the planned
+    depth."""
+
+    weights: tuple[int, ...]
+    kv: tuple[tuple, ...]
+    head_bytes: int = 0
+    shared_bytes: int = 0
+    extra_bytes: int = 0
+    spread_kv: tuple = ()
+    overhead_bytes: int = 0
+
+    def __post_init__(self):
+        if len(self.kv) != len(self.weights):
+            raise ValueError(f"{len(self.weights)} layer weights and {len(self.kv)} "
+                             f"layer KV costs")
+
+    @property
+    def n_layers(self) -> int:
+        return len(self.weights)
+
+
+@dataclass(frozen=True)
+class Offer:
+    """The room one Mac offers this model, in bytes. ``local`` marks this
+    Mac. ``estimated`` marks a room priced from the Mac's RAM, when its
+    server quoted no offer."""
+
+    name: str
+    room_bytes: int
+    local: bool = False
+    estimated: bool = False
+    node_id: str = ""
+
+
+@dataclass(frozen=True)
+class Pins:
+    """Placement fixed by config or the command line: the Macs by name,
+    this Mac first, and the layer each Mac after the first starts at."""
+
+    nodes: tuple[str, ...] = ()
+    cuts: tuple[int, ...] = ()
+
+    @classmethod
+    def of(cls, setting) -> "Pins | None":
+        """The pins of a model's cluster setting, or None."""
+        nodes = tuple(getattr(setting, "nodes", ()) or ())
+        cuts = tuple(getattr(setting, "cuts", ()) or ())
+        return cls(nodes, cuts) if nodes or cuts else None
+
+
+@dataclass(frozen=True)
+class Profile:
+    """Decode times by node name: seconds per layer per token, and the
+    round trip of one hop to the node."""
+
+    layer_s: Mapping[str, float] = field(default_factory=dict)
+    hop_s: Mapping[str, float] = field(default_factory=dict)
+
+
+@dataclass(frozen=True)
+class Placement:
+    """Layers ``[start, end)`` on ``node``, and what they need there."""
+
+    node: str
+    start: int
+    end: int
+    weight_bytes: int
+    kv_bytes: int
+    need_bytes: int
+    room_bytes: int
+    estimated: bool = False
+
+    @property
+    def fits(self) -> bool:
+        return self.need_bytes <= self.room_bytes
+
+    def to_json(self) -> dict:
+        return {"node": self.node, "start": self.start, "end": self.end,
+                "weight_bytes": self.weight_bytes, "kv_bytes": self.kv_bytes,
+                "need_bytes": self.need_bytes, "room_bytes": self.room_bytes,
+                "room_estimated": self.estimated, "fits": self.fits}
+
+
+@dataclass(frozen=True)
+class Plan:
+    """A placement and the reason for each choice. ``kind`` is local (the
+    model stays on this Mac, whether or not it fits) or split."""
+
+    kind: str
+    placements: tuple[Placement, ...]
+    ctx: int
+    width: int
+    fits: bool
+    thin: bool = False
+    est_token_s: float | None = None
+    reasons: tuple[str, ...] = ()
+
+    @property
+    def cuts(self) -> tuple[int, ...]:
+        return tuple(p.start for p in self.placements[1:])
+
+    @property
+    def nodes(self) -> tuple[str, ...]:
+        return tuple(p.node for p in self.placements)
+
+    def segments(self, spec: ClusterSpec) -> list[Segment]:
+        """The segments of a split, the coordinator's first."""
+        return split(spec, self.cuts)
+
+    def to_json(self) -> dict:
+        return {"kind": self.kind, "fits": self.fits, "thin": self.thin,
+                "ctx": self.ctx, "width": self.width, "nodes": list(self.nodes),
+                "cuts": list(self.cuts), "est_token_s": self.est_token_s,
+                "placements": [p.to_json() for p in self.placements],
+                "reasons": list(self.reasons)}
+
+
+def _gb(n: float) -> str:
+    return f"{n / 1e9:.1f} GB"
+
+
+def _span(layers) -> str:
+    a, b = layers
+    return f"layer {a}" if b - a == 1 else f"layers {a}-{b - 1}"
+
+
+class _Pricer:
+    """Bytes and times of layer ranges, from prefix sums."""
+
+    def __init__(self, costs: LayerCosts, ctx: int, width: int, profile: Profile | None):
+        from gmlx.serve.mem_preflight import span_tokens
+
+        n = costs.n_layers
+        self.costs, self.n, self.profile = costs, n, profile
+        self.w = [0] * (n + 1)
+        self.k = [0.0] * (n + 1)
+        for i in range(n):
+            kv = sum(bpt * span_tokens(win, ctx) for win, bpt in costs.kv[i])
+            self.w[i + 1] = self.w[i] + int(costs.weights[i])
+            self.k[i + 1] = self.k[i] + kv * width
+        self.spread = sum(bpt * span_tokens(win, ctx) for win, bpt in costs.spread_kv) * width
+
+    def weights(self, a: int, b: int, coordinator: bool) -> int:
+        c = self.costs
+        return (self.w[b] - self.w[a] + c.shared_bytes + c.extra_bytes
+                + (c.head_bytes if coordinator else 0))
+
+    def kv(self, a: int, b: int) -> int:
+        return int(self.k[b] - self.k[a] + self.spread * (b - a) / max(1, self.n))
+
+    def place(self, offer: Offer, a: int, b: int, coordinator: bool) -> Placement:
+        w, kv = self.weights(a, b, coordinator), self.kv(a, b)
+        return Placement(offer.name, a, b, w, kv, w + kv + int(self.costs.overhead_bytes),
+                         int(offer.room_bytes), offer.estimated)
+
+    def fits(self, offer: Offer, a: int, b: int, coordinator: bool) -> bool:
+        return self.place(offer, a, b, coordinator).fits
+
+    def times(self, order: Sequence[Offer]):
+        """Nanoseconds per layer and per hop for each node of ``order``, or
+        None when the profile does not cover every node."""
+        p = self.profile
+        if p is None or any(o.name not in p.layer_s for o in order):
+            return None
+        return ([round(float(p.layer_s[o.name]) * 1e9) for o in order],
+                [round(float(p.hop_s.get(o.name, 0.0)) * 1e9) for o in order])
+
+
+def _token_ns(times, order_len: int, bounds) -> int:
+    per_layer, hop = times
+    return sum((b - a) * per_layer[j] + (hop[j] if j else 0)
+               for j, (a, b) in enumerate(bounds[:order_len]))
+
+
+def _best_cuts(pr: _Pricer, order: Sequence[Offer], legal: Sequence[int]):
+    """The cuts of ``order`` (coordinator first) that fit, by the least
+    token time, then the most layers early. ``(rank, cuts)`` or None."""
+    k, n = len(order), pr.n
+    bnd = [0, *legal, n]
+    last = len(bnd) - 1
+    times = pr.times(order)
+    memo: dict = {}
+
+    def best(j: int, x: int):
+        key = (j, x)
+        if key in memo:
+            return memo[key]
+        a = bnd[x]
+        out = None
+
+        def took(b: int) -> int:
+            return 0 if times is None else (b - a) * times[0][j] + (times[1][j] if j else 0)
+
+        if j == k - 1:
+            if pr.fits(order[j], a, n, j == 0):
+                out = (took(n), ())
+        else:
+            # Leave one boundary for each Mac after this one.
+            for y in range(x + 1, last - (k - 2 - j)):
+                b = bnd[y]
+                if not pr.fits(order[j], a, b, j == 0):
+                    break
+                sub = best(j + 1, y)
+                if sub is None:
+                    continue
+                cand = (took(b) + sub[0], (-b,) + sub[1])
+                if out is None or cand < out:
+                    out = cand
+        memo[key] = out
+        return out
+
+    got = best(0, 0)
+    if got is None:
+        return None
+    t, neg = got
+    return ((0, t) if times is not None else (1, 0)), tuple(-c for c in neg)
+
+
+def _placements(pr: _Pricer, order: Sequence[Offer], cuts: Sequence[int]):
+    bounds = list(zip((0, *cuts), (*cuts, pr.n)))
+    return tuple(pr.place(o, a, b, j == 0) for j, (o, (a, b)) in enumerate(zip(order, bounds)))
+
+
+def _est(pr: _Pricer, order, cuts) -> float | None:
+    times = pr.times(order)
+    if times is None:
+        return None
+    return _token_ns(times, len(order), list(zip((0, *cuts), (*cuts, pr.n)))) / 1e9
+
+
+def _room_notes(offers: Sequence[Offer]) -> list[str]:
+    return [f"{o.name}'s room is estimated from its RAM: its server quotes no offer"
+            for o in offers if o.estimated]
+
+
+def plan_split(layer_costs: LayerCosts, spec: ClusterSpec, offers: Sequence[Offer], *,
+               ctx: int, width: int = 1, policy: str = "auto", pins: Pins | None = None,
+               profile: Profile | None = None) -> Plan:
+    """The plan for a model of ``layer_costs`` cut as ``spec`` allows,
+    over ``offers`` (this Mac's is the one marked ``local``), with KV for
+    ``width`` requests of ``ctx`` tokens. ``policy`` is the model's split
+    setting. ``pins`` fix the Macs, the cuts or both."""
+    if policy not in POLICIES:
+        raise ValueError(f"split policy {policy!r} is not one of {', '.join(POLICIES)}")
+    if layer_costs.n_layers != spec.n_layers:
+        raise ValueError(f"costs for {layer_costs.n_layers} layers, and the model has "
+                         f"{spec.n_layers}")
+    offers = list(offers)
+    mine = [o for o in offers if o.local]
+    if len(mine) != 1:
+        raise ValueError("exactly one offer is this Mac's")
+    me = mine[0]
+    peers = sorted((o for o in offers if not o.local), key=lambda o: o.name)
+    if len({o.name for o in offers}) != len(offers):
+        raise ValueError("two offers carry the same name")
+    ctx, width = int(ctx), max(1, int(width))
+    pr = _Pricer(layer_costs, ctx, width, profile)
+    n = spec.n_layers
+    whole = pr.place(me, 0, n, True)
+    at = f"at {ctx} tokens x {width}"
+
+    def local(fits: bool, *why: str) -> Plan:
+        return Plan(KIND_LOCAL, (whole,), ctx, width, fits, reasons=tuple(why))
+
+    if policy == "never":
+        return local(whole.fits, "split: never keeps the model on this Mac")
+    here = f"{'fits' if whole.fits else 'does not fit'} this Mac {at}: needs " \
+           f"{_gb(whole.need_bytes)} of {_gb(whole.room_bytes)}"
+    if policy == "auto" and whole.fits:
+        return local(True, here)
+    reasons = [here if policy == "auto" else f"split: always splits it ({here})"]
+    if not spec.cuts:
+        return local(whole.fits, *reasons, "this model has no legal cut")
+    if not peers:
+        return local(whole.fits, *reasons, "no paired Mac offers room")
+
+    pins = pins or Pins()
+    if pins.nodes:
+        if pins.nodes[0] != me.name:
+            return local(whole.fits, *reasons, f"the pinned nodes start with "
+                         f"{pins.nodes[0]}, and the first is this Mac, {me.name}")
+        by_name = {o.name: o for o in peers}
+        missing = [m for m in pins.nodes[1:] if m not in by_name]
+        if missing:
+            return local(whole.fits, *reasons, f"pinned {missing[0]} offers no room: it is "
+                         f"not paired or not up")
+        orders = [tuple(by_name[m] for m in pins.nodes[1:])]
+        reasons.append(f"nodes pinned: {', '.join(pins.nodes)}")
+    else:
+        orders = None
+    if pins.cuts:
+        try:
+            split(spec, pins.cuts)
+        except ValueError as e:
+            return local(whole.fits, *reasons, f"the pinned cuts: {e}")
+        if pins.nodes and len(pins.cuts) != len(pins.nodes) - 1:
+            return local(whole.fits, *reasons, f"{len(pins.nodes)} pinned nodes take "
+                         f"{len(pins.nodes) - 1} cuts, and {len(pins.cuts)} are pinned")
+        reasons.append(f"cuts pinned: {', '.join(map(str, pins.cuts))}")
+    reasons += _room_notes(peers)
+
+    # A thin coordinator: one Mac fits the whole model.
+    if not pins.cuts and (orders is None or len(orders[0]) == 1):
+        cands = [p for p in (orders[0] if orders else peers)
+                 if pr.place(p, 0, n, True).fits]
+        c0 = spec.cuts[0]
+        if cands and pr.fits(me, 0, c0, True):
+            def thin_rank(p):
+                t = pr.times((me, p))
+                return ((0, _token_ns(t, 2, [(0, c0), (c0, n)])) if t else (1, 0), p.name)
+
+            peer = min(cands, key=thin_rank)
+            placed = _placements(pr, (me, peer), (c0,))
+            reasons.append(
+                f"{peer.name} fits the whole model: a thin coordinator, this Mac keeps the "
+                f"embedding, the head and {_span((0, c0))}; {peer.name} holds the rest")
+            return Plan(KIND_SPLIT, placed, ctx, width, True, thin=True,
+                        est_token_s=_est(pr, (me, peer), (c0,)), reasons=tuple(reasons))
+
+    if pins.cuts:
+        counts = [len(pins.cuts) + 1]
+    elif orders is not None:
+        counts = [len(orders[0]) + 1]
+    else:
+        counts = list(range(2, len(peers) + 2))
+    for k in counts:
+        if k - 1 > len(spec.cuts):
+            break
+        pool = orders if orders is not None else itertools.permutations(peers, k - 1)
+        best = None
+        for order in pool:
+            full = (me, *order)
+            if pins.cuts:
+                placed = _placements(pr, full, pins.cuts)
+                if not all(p.fits for p in placed):
+                    if orders is not None:     # nodes and cuts both pinned
+                        why = [f"{p.node} needs {_gb(p.need_bytes)} for {_span((p.start, p.end))} "
+                               f"and offers {_gb(p.room_bytes)}" for p in placed if not p.fits]
+                        return Plan(KIND_SPLIT, placed, ctx, width, False,
+                                    est_token_s=_est(pr, full, pins.cuts),
+                                    reasons=tuple(reasons + ["the pinned plan does not fit: "
+                                                             + "; ".join(why)]))
+                    continue
+                t = pr.times(full)
+                rank = ((0, _token_ns(t, k, list(zip((0, *pins.cuts), (*pins.cuts, n)))))
+                        if t else (1, 0))
+                got = (rank, tuple(pins.cuts))
+            else:
+                got = _best_cuts(pr, full, spec.cuts)
+                if got is None:
+                    continue
+            key = (got[0], tuple(-c for c in got[1]), tuple(o.name for o in order))
+            if best is None or key < best[0]:
+                best = (key, full, got[1])
+        if best is not None:
+            _key, full, cuts = best
+            if orders is None:
+                reasons.append(f"the fewest Macs that hold it: {k}")
+            if profile is not None and pr.times(full) is not None:
+                reasons.append("cuts chosen for the least estimated token time from the "
+                               "profile, then the most layers on this Mac")
+            elif not pins.cuts:
+                reasons.append("no profile covers these Macs: the most layers on this Mac")
+            return Plan(KIND_SPLIT, _placements(pr, full, cuts), ctx, width, True,
+                        est_token_s=_est(pr, full, cuts), reasons=tuple(reasons))
+    rooms = ", ".join(f"{o.name} {_gb(o.room_bytes)}" for o in (me, *peers))
+    return local(whole.fits, *reasons, f"no split over the paired Macs holds it {at} "
+                 f"(rooms: {rooms}; the model needs {_gb(whole.need_bytes)})")
+
+
+# Pricing a GGUF.
+
+def _per_layer_kv(cfg: dict, costs, n_layers: int):
+    """Each layer's KV cost entries, and the entries no one layer owns.
+    The entries follow the config's cache geometry, one geometry entry
+    per layer for a model a cluster splits; a stack of another shape is
+    charged evenly."""
+    from types import SimpleNamespace
+
+    from gmlx.serve.mem_preflight import _lm_config, config_geometry
+
+    costs = list(costs or ())
+    try:
+        geo = config_geometry(_lm_config(SimpleNamespace(config=cfg)))
+    except Exception:
+        geo = None
+    if geo and len(geo) == n_layers:
+        per, i = [], 0
+        for g in geo:
+            k = int(bool(g.attn)) + int(bool(g.state)) + int(bool(g.pool))
+            per.append(tuple(costs[i:i + k]))
+            i += k
+        if i <= len(costs):
+            return tuple(per), tuple(costs[i:])
+    return tuple(() for _ in range(n_layers)), tuple(costs)
+
+
+def model_spec(gguf_path: str, cfg: dict | None = None):
+    """``(model_type, ClusterSpec)`` of a GGUF, from a skeleton built from
+    its header (no weights are read). Raises ClusterRefusal for a model
+    type a cluster does not split."""
+    from gmlx.commands.tool_preflight import _synth_config
+    from gmlx.load.loader import build_model
+
+    from .contract import adapter_for, unsupported_reason
+    from .errors import ClusterRefusal
+
+    cfg = cfg if cfg is not None else _synth_config(gguf_path)
+    if not cfg:
+        raise ClusterRefusal(f"the header of {gguf_path} cannot be read")
+    model_type = cfg.get("model_type") or ""
+    adapter = adapter_for(model_type)
+    if adapter is None:
+        raise ClusterRefusal(f"{model_type} is not split: {unsupported_reason(model_type)}")
+    owner, _ = build_model(dict(cfg))
+    adapter.check(owner)
+    spec = adapter.spec(adapter.trunk_of(owner))
+    del owner
+    return model_type, spec
+
+
+def layer_costs_of(gguf_path: str, spec: ClusterSpec, *, ctx: int, width: int = 1,
+                   env: dict | None = None, priced=None) -> LayerCosts:
+    """The costs of a GGUF's layers: tensor bytes from the headers of
+    every shard, KV from ``capacity.boot_costs`` under ``env``, and the
+    prefill transient at ``ctx`` for ``width`` rows."""
+    from gmlx.commands.tool_preflight import _shards
+    from gmlx.load.headerscan import scan_gguf
+    from gmlx.serve import capacity
+
+    from .segment import _matches
+
+    n = spec.n_layers
+    weights = [0] * n
+    head = shared = extra = 0
+    edge = tuple(spec.embed_tensors) + tuple(spec.head_tensors)
+    for shard in _shards(gguf_path):
+        for t in scan_gguf(shard, array_limit=0).tensors:
+            b = block_of(t.name)
+            if b is not None:
+                if b < n:
+                    weights[b] += int(t.nbytes)
+                if _matches(t.name, spec.segment_extra_tensors):
+                    extra += int(t.nbytes)
+            elif _matches(t.name, edge):
+                head += int(t.nbytes)
+            else:
+                shared += int(t.nbytes)
+    priced = priced if priced is not None else capacity.boot_costs(gguf_path, env)
+    if priced is None:
+        raise ValueError(f"the KV cost of {gguf_path} cannot be priced from its header")
+    cfg, costs, heads, kv_fp16 = priced
+    per, spread = _per_layer_kv(cfg, costs, n)
+    overhead = 0.0
+    try:
+        from gmlx.gen.prefill_decay import transient_declaration
+
+        overhead = capacity._transient_bytes(heads, int(ctx), decl=transient_declaration(cfg),
+                                             kv_fp16=kv_fp16, rows=max(1, int(width)))
+    except Exception:
+        overhead = 0.0
+    return LayerCosts(tuple(weights), per, head, shared, extra, spread, int(overhead))
+
+
+def local_room_bytes() -> int:
+    """What this Mac can hold for one model with nothing else loaded: the
+    serve working budget less the admission reserve. Without Metal, the
+    budget a Mac of this RAM plans under."""
+    from gmlx.serve import capacity
+    from gmlx.serve.memory import admit_reserve_bytes
+
+    from .identity import ram_bytes
+
+    ws = capacity.working_set_bytes()
+    budget = capacity.wired_cap_bytes(ws) if ws else None
+    if not ws or budget is None:
+        ram = float(ram_bytes())
+        ws, budget = capacity.working_set_for_ram(ram), capacity.ram_budget_bytes(ram)
+    return max(0, int(budget - admit_reserve_bytes(ws)))
+
+
+def peer_offer(name: str, stat: Mapping, node_id: str = "") -> Offer | None:
+    """A peer's offer from its STAT reply: the ``offer_bytes`` it quotes,
+    else the budget of a Mac of its RAM, marked estimated. None when it
+    reports neither."""
+    from gmlx.serve import capacity
+    from gmlx.serve.memory import admit_reserve_bytes
+
+    quoted = stat.get("offer_bytes")
+    if quoted is not None:
+        return Offer(name, max(0, int(quoted)), node_id=node_id)
+    ram = stat.get("ram")
+    if not ram:
+        return None
+    ram = float(ram)
+    room = capacity.ram_budget_bytes(ram) - admit_reserve_bytes(capacity.working_set_for_ram(ram))
+    return Offer(name, max(0, int(room)), estimated=True, node_id=node_id)
+
+
+def plan_for(gguf_path: str, offers: Sequence[Offer], *, ctx: int | None = None,
+             width: int | None = None, policy: str = "auto", pins: Pins | None = None,
+             profile: Profile | None = None, env: dict | None = None) -> tuple[Plan, dict]:
+    """Price ``gguf_path`` and plan it over ``offers``. Returns the plan
+    and the model facts it was made from (``model_type``, ``n_layers``,
+    ``cuts``). A model type a cluster does not split plans local, with
+    the reason. ``ctx`` defaults to the model's context, ``width`` to 1."""
+    from gmlx.serve import capacity
+
+    from .errors import ClusterRefusal
+
+    priced = capacity.boot_costs(gguf_path, env)
+    cfg = priced[0] if priced else None
+    width = max(1, int(width or 1))
+    if ctx is None:
+        ctx = capacity.effective_context_length(gguf_path) or 4096
+    facts: dict = {"path": gguf_path, "model_type": (cfg or {}).get("model_type")}
+    try:
+        model_type, spec = model_spec(gguf_path, cfg)
+    except ClusterRefusal as e:
+        # Priced whole, as one range with no cut, so the plan still says
+        # whether it fits this Mac.
+        layers = (cfg or {}).get("num_hidden_layers")
+        if not isinstance(layers, int) or layers <= 0:
+            raise
+        spec = ClusterSpec(n_layers=layers, cuts=())
+        costs = layer_costs_of(gguf_path, spec, ctx=int(ctx), width=width, env=env,
+                               priced=priced)
+        plan = plan_split(costs, spec, offers, ctx=int(ctx), width=width, policy="never")
+        facts.update(n_layers=layers, cuts=[])
+        return replace(plan, reasons=(str(e),)), facts
+    facts.update(model_type=model_type, n_layers=spec.n_layers, cuts=list(spec.cuts))
+    costs = layer_costs_of(gguf_path, spec, ctx=int(ctx), width=width, env=env, priced=priced)
+    return plan_split(costs, spec, offers, ctx=int(ctx), width=width, policy=policy,
+                      pins=pins, profile=profile), facts

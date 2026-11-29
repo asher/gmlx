@@ -8,11 +8,12 @@ import time
 
 from gmlx.textfmt import plural_s as _s
 
-ACTIONS = ("status", "pair", "remove")
+ACTIONS = ("status", "pair", "remove", "plan")
 _ACTION_DESC = {
     "status": "show this Mac's cluster settings and its paired Macs",
     "pair": "print a pairing code, or pair with the Mac that printed one",
     "remove": "forget a paired Mac",
+    "plan": "show which layers of a model go to which Mac, and why",
 }
 
 
@@ -327,7 +328,170 @@ def _cmd_remove(argv, prog: str) -> int:
     return 0
 
 
-HANDLERS = {"status": _cmd_status, "pair": _cmd_pair, "remove": _cmd_remove}
+# plan
+
+def _model_arg(raw: str, config: str | None):
+    """``(path, cluster setting)`` of a MODEL argument: a GGUF path, or a
+    model id or alias of the config. ``(None, None)`` when it is neither."""
+    import os
+
+    from gmlx.config import load_cli_config, resolve_cli_model
+
+    p = os.path.expanduser(raw)
+    if os.path.exists(p) or raw.lower().endswith(".gguf") or os.sep in raw:
+        return p, None
+    cfg, _path = load_cli_config(config)
+    rm = resolve_cli_model(raw, cfg) if cfg is not None else None
+    if rm is None:
+        return None, None
+    return rm.path, rm.cluster
+
+
+def _csv(text: str | None) -> list[str]:
+    return [t.strip() for t in (text or "").split(",") if t.strip()]
+
+
+def _plan_pins(a, setting):
+    """``(pins, policy override)`` from the flags, else the model's setting.
+    Raises ValueError for a malformed flag."""
+    from .identity import clean_name
+    from .placement import Pins
+
+    nodes = tuple(_csv(a.nodes))
+    bad = [n for n in nodes if clean_name(n) != n]
+    if bad:
+        raise ValueError(f"--nodes: {bad[0]!r} is not a node name")
+    if len(set(nodes)) != len(nodes):
+        raise ValueError(f"--nodes: a node is named twice in {list(nodes)}")
+    try:
+        cuts = tuple(int(c) for c in _csv(a.cuts))
+    except ValueError:
+        raise ValueError(f"--cuts: expected layer numbers, got {a.cuts!r}") from None
+    if any(c <= 0 for c in cuts) or any(b <= a_ for a_, b in zip(cuts, cuts[1:])):
+        raise ValueError(f"--cuts: layer numbers must be positive and rise, got {list(cuts)}")
+    if nodes and cuts and len(cuts) != len(nodes) - 1:
+        raise ValueError(f"{len(nodes)} nodes take {len(nodes) - 1} cut"
+                         f"{_s(len(nodes) - 1)}, got {list(cuts)}")
+    if nodes or cuts:
+        return Pins(nodes, cuts), "always"
+    return Pins.of(setting), None
+
+
+def _print_plan(doc: dict) -> None:
+    from .segment import _ranges
+
+    plan = doc["plan"]
+    if doc.get("n_layers"):
+        legal = _ranges(doc.get("cuts") or ())
+        print(f"{doc['path']}: {doc.get('model_type')}, {doc['n_layers']} layers, "
+              f"legal cuts {legal}")
+    if plan["kind"] == "split":
+        head = (f"split over {len(plan['nodes'])} Macs" if plan["fits"] else
+                "the pinned split does not fit")
+    else:
+        head = "stays on this Mac" + ("" if plan["fits"] else ", and does not fit it")
+    print(f"plan at {plan['ctx']} tokens x {plan['width']}: {head}")
+    for p in plan["placements"]:
+        span = (f"layer {p['start']}" if p["end"] - p["start"] == 1 else
+                f"layers {p['start']}-{p['end'] - 1}")
+        room = f"{p['room_bytes'] / 1e9:.1f} GB" + (" (estimated)" if p["room_estimated"] else "")
+        print(f"  {p['node']:<16} {span:<16} weights {p['weight_bytes'] / 1e9:.1f} GB, "
+              f"KV {p['kv_bytes'] / 1e9:.1f} GB, needs {p['need_bytes'] / 1e9:.1f} GB "
+              f"of {room}")
+    if plan["est_token_s"] is not None:
+        print(f"estimated token time {plan['est_token_s'] * 1e3:.1f} ms")
+    print("why:")
+    for line in doc["skipped"] + plan["reasons"]:
+        print(f"  - {line}")
+
+
+def _cmd_plan(argv, prog: str) -> int:
+    ap = argparse.ArgumentParser(prog=prog, description=_ACTION_DESC["plan"] + ".")
+    ap.add_argument("model", metavar="MODEL", help="A GGUF, or a model id of the config.")
+    ap.add_argument("--ctx", type=int, default=None, metavar="N",
+                    help="Context length to reserve KV for (default: the model's "
+                         "cluster.ctx, else its context).")
+    ap.add_argument("--width", type=int, default=None, metavar="N",
+                    help="Requests at once to reserve KV for (default: the model's "
+                         "cluster.width, else 1).")
+    ap.add_argument("--nodes", default=None, metavar="A,B",
+                    help="Pin the Macs, this Mac first, and plan a split even when the "
+                         "model fits here.")
+    ap.add_argument("--cuts", default=None, metavar="40,62",
+                    help="Pin the layer each Mac after the first starts at, and plan a "
+                         "split even when the model fits here.")
+    ap.add_argument("--json", action="store_true", help="Print the plan as JSON.")
+    _add_config(ap)
+    a = ap.parse_args(argv)
+    import os
+
+    from gmlx.config import ConfigError
+
+    from . import placement
+    from .errors import ClusterError
+    from .pairing import ClusterHome, PairingError
+
+    _cfg, ccfg = _settings(a.config)
+    try:
+        path, setting = _model_arg(a.model, a.config)
+        pins, forced = _plan_pins(a, setting)
+    except (ConfigError, ValueError) as e:
+        print(f"error: {e}", file=sys.stderr)
+        return 2
+    if path is None or not os.path.isfile(path):
+        print(f"error: {a.model!r} is neither a GGUF nor a model of the config",
+              file=sys.stderr)
+        return 1
+    policy = forced or (setting.split if setting is not None and setting.split else
+                        ccfg.split)
+    ctx = a.ctx or (setting.ctx if setting is not None else None)
+    width = a.width or (setting.width if setting is not None else None)
+    me = _name(ccfg)
+    home = ClusterHome()
+    try:
+        peers = home.peers()
+    except PairingError as e:
+        print(f"error: {e}", file=sys.stderr)
+        return 1
+    if pins is not None and pins.nodes:
+        if pins.nodes[0] != me:
+            print(f"error: the first node is this Mac, {me}; got {pins.nodes[0]}",
+                  file=sys.stderr)
+            return 2
+        paired = {p.name for p in peers}
+        unknown = [n for n in pins.nodes[1:] if n not in paired]
+        if unknown:
+            print(f"error: {unknown[0]} is not a paired Mac", file=sys.stderr)
+            return 2
+        peers = [p for p in peers if p.name in pins.nodes]
+    mine = _mine(home, ccfg) if peers else None
+    rows = [_peer_state(p, home, ccfg, mine) for p in peers]
+    offers = [placement.Offer(me, placement.local_room_bytes(), local=True,
+                              node_id=home.node_id())]
+    skipped = []
+    for r in rows:
+        offer = placement.peer_offer(r["name"], r, r.get("node_id") or "") if r["up"] else None
+        if offer is None:
+            skipped.append(f"{r['name']} is left out: " +
+                           (f"down ({r['detail']})" if not r["up"] else "it reports no RAM"))
+        else:
+            offers.append(offer)
+    try:
+        plan, facts = placement.plan_for(path, offers, ctx=ctx, width=width, policy=policy,
+                                         pins=pins)
+    except (ClusterError, ValueError) as e:
+        print(f"error: {e}", file=sys.stderr)
+        return 1
+    doc = {"model": a.model, **facts, "path": path, "policy": policy, "plan": plan.to_json(),
+           "peers": rows, "skipped": skipped}
+    if a.json:
+        print(json.dumps(doc, indent=2))
+    else:
+        _print_plan(doc)
+    return 0
+
+
+HANDLERS = {"status": _cmd_status, "pair": _cmd_pair, "remove": _cmd_remove, "plan": _cmd_plan}
 
 
 def _print_help(prog: str) -> None:

@@ -62,7 +62,7 @@ _DISTILL_ACTIONS = ("gen", "filter", "cache", "align", "train", "eval", "census"
 _IMAGE_ACTIONS = ("generate", "bench", "pack-vae")
 _VIDEO_ACTIONS = ("generate", "bench", "pull")
 _COMFYUI_ACTIONS = ("install", "uninstall", "status")
-_CLUSTER_ACTIONS = ("status", "pair", "remove")
+_CLUSTER_ACTIONS = ("status", "pair", "remove", "plan")
 
 
 # A candidate value is typed into the user's command line, and some come from
@@ -549,6 +549,8 @@ def _positional_candidates(verb: str, after_verb: list[str]) -> list[str]:
         return [] if filled else [f"{a}\tcluster action" for a in _CLUSTER_ACTIONS]
     if verb == "cluster remove":
         return [] if filled else _cluster_peer_candidates()
+    if verb == "cluster plan":
+        return [] if filled else ["::files", *_model_candidates(after_verb)]
     if verb in ("image generate", "image bench"):
         # an image_models id of the config, or a DiT GGUF
         return [] if filled else ["::files", *_image_model_candidates(after_verb)]

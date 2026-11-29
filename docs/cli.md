@@ -1811,6 +1811,7 @@ gmlx cluster pair                  # on the first Mac: prints a code
 gmlx cluster pair K7QD2MX9PT       # on the second Mac
 gmlx cluster status
 gmlx cluster remove studio
+gmlx cluster plan big
 ```
 
 `pair` without a code prints a code, offers this Mac on the Thunderbolt
@@ -1841,6 +1842,21 @@ answers only while a gmlx process there holds the cluster port.
 `remove NAME` forgets a paired Mac, by its name or node id. This Mac
 refuses that Mac from then on. The other Mac keeps its record until
 `gmlx cluster remove` runs there too.
+
+`plan MODEL` prints which layers of the model each Mac would hold, what
+each share needs against the room that Mac offers, and why, as
+[Plan a split](cluster.md#plan-a-split) describes. It asks each paired Mac
+for its room and reads only the GGUF's header.
+
+| Flag | Default | Meaning |
+|------|---------|---------|
+| `MODEL`, positional | None | A GGUF, or a model id or alias of the config. |
+| `--ctx N` | The model's `cluster.ctx`, else its context | Context length to reserve KV for. |
+| `--width N` | The model's `cluster.width`, else `1` | Requests at once to reserve KV for. |
+| `--nodes A,B` | The plan's | Pin the Macs, this Mac first, and plan a split even when the model fits here. |
+| `--cuts 40,62` | The plan's | Pin the layer each Mac after the first starts at, and plan a split even when the model fits here. |
+| `--json` | Off | Emit JSON. |
+| `--config FILE` | The first default location | Read the cluster block and the model from this config. |
 
 ## gmlx doctor
 

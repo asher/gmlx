@@ -21,6 +21,7 @@ peer store.
 | `families.py` | The adapter of each model type, and `UNSUPPORTED`: every other model type with its reason |
 | `segment.py` | `Segment`: one node's layers and the GGUF tensors they read |
 | `cache.py` | `RemoteSegmentCache`: the coordinator's stand-in for a remote segment's caches |
+| `placement.py` | `plan_split` and `plan_for`: which Mac holds which layers, and why |
 | `cli.py` | `gmlx cluster` |
 
 ## Frames
@@ -219,3 +220,34 @@ prefix cache's clone helper in `apc.py` returns None for it, so a store
 is declined, and a lookup is a miss that drops the entry.
 `tests/cluster/test_remote_cache_surface.py` drives each of these through
 the engine's own helpers with a fake segment.
+
+## Placement
+
+`plan_split(layer_costs, spec, offers, *, ctx, width, policy, pins,
+profile)` returns a `Plan`: its kind (`local` or `split`), one placement
+per Mac with the bytes it needs and the room it offers, and the reason for
+each choice. `plan_for(path, offers, ...)` prices a GGUF and plans it.
+
+- Layer weights are the GGUF tensor bytes grouped by `blk.N.`. The
+  embedding and head count on the coordinator; other tensors outside the
+  blocks count on every Mac.
+- KV per layer comes from `capacity.boot_costs`, split per layer along the
+  config's cache geometry, priced at `ctx` tokens for `width` requests.
+  Entries no single layer owns are charged by each range's share of the
+  layers. Every Mac also holds the prefill transient at that depth.
+- This Mac's room is the serve budget less the admission reserve. A peer's
+  is the `offer_bytes` its STAT quotes, or, when it quotes none, the
+  budget of a Mac of its RAM, marked estimated.
+- The order: no split when it fits here (`auto`); a thin coordinator when
+  one Mac fits the whole model; the fewest Macs; the least token time
+  from a profile's per-node layer and hop times; the most layers on this
+  Mac, then on each Mac in turn; then the node names. For each order of
+  the Macs a search over the legal cuts finds the best cuts, so the plan
+  depends only on its inputs.
+- `pins` fix the Macs (this Mac first), the cuts, or both. A pinned plan
+  that does not fit is returned with `fits` false and the Mac that is
+  short.
+
+`tests/cluster/test_placement.py` covers each step of the order, unequal
+Macs both ways round, four Macs, legal cuts, pins, a profile, determinism
+over shuffled offers, pricing from a tiny GGUF, and `gmlx cluster plan`.

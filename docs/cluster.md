@@ -61,6 +61,33 @@ To forget a Mac, remove it by name on each side:
 gmlx cluster remove studio
 ```
 
+## Plan a split
+
+`gmlx cluster plan` shows which layers of a model each Mac would hold, what
+each share needs in memory against the room that Mac offers, and the
+reason for each choice. It reads only the GGUF's header:
+
+```sh
+gmlx cluster plan big
+gmlx cluster plan Big-Model-Q4_K_M.gguf --ctx 65536
+gmlx cluster plan big --nodes studio,laptop --cuts 40
+```
+
+A model that fits this Mac stays here. Otherwise the plan prefers, in
+order:
+
+1. One Mac that fits the whole model: this Mac keeps the embedding, the
+   output head and the fewest layers it may, and that Mac holds the rest.
+2. The fewest Macs.
+3. The most layers on this Mac.
+
+The KV of each layer is priced at the model's context, or at `--ctx`, for
+one request at a time, or `--width`. A paired Mac whose server is not
+running quotes no room, so its room is estimated from its RAM and the
+plan says so. `--nodes` and `--cuts` pin the Macs and the cuts as a
+model's [`cluster`](config.md#modelscluster) key does, and plan a split
+even for a model that fits here.
+
 ## Versions
 
 Every Mac in a cluster runs the same releases of gmlx, mlx-kquant and

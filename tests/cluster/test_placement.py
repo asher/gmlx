@@ -1,0 +1,324 @@
+"""Placement: which Mac holds which layers. The planner is pure over its
+inputs, so most cases use synthetic costs and offers; a tiny GGUF covers
+the pricing from a header and `gmlx cluster plan`."""
+from __future__ import annotations
+
+import json
+import random
+
+import pytest
+
+from gmlx.cluster import cli, placement, segment
+from gmlx.cluster.contract import ClusterSpec
+from gmlx.cluster.placement import LayerCosts, Offer, Pins, Profile, plan_split
+
+GB = 10**9
+
+
+def _costs(n=60, layer=3 * GB, head=2 * GB, kv_per_token=1000, **kw) -> LayerCosts:
+    return LayerCosts(weights=(layer,) * n, kv=(((None, float(kv_per_token)),),) * n,
+                      head_bytes=head, **kw)
+
+
+def _spec(n=60, cuts=None) -> ClusterSpec:
+    return ClusterSpec(n_layers=n, cuts=tuple(range(1, n)) if cuts is None else tuple(cuts))
+
+
+def _plan(offers, costs=None, spec=None, **kw):
+    kw.setdefault("ctx", 1000)
+    return plan_split(costs or _costs(), spec or _spec(), offers, **kw)
+
+
+def _me(gb):
+    return Offer("alpha", int(gb * GB), local=True)
+
+
+def _peer(name, gb, **kw):
+    return Offer(name, int(gb * GB), **kw)
+
+
+def _covers(plan, n):
+    p = plan.placements
+    assert p[0].start == 0 and p[-1].end == n
+    assert all(x.end == y.start for x, y in zip(p, p[1:]))
+    assert all(x.fits for x in p)
+
+
+# The preference order.
+
+def test_a_model_that_fits_this_mac_is_not_split():
+    plan = _plan([_me(300), _peer("beta", 500)])
+    assert plan.kind == "local" and plan.fits and plan.nodes == ("alpha",)
+    assert plan.placements[0].need_bytes == 182 * GB + 60 * 1000 * 1000
+    assert plan.reasons[0].startswith("fits this Mac at 1000 tokens x 1")
+    never = _plan([_me(100), _peer("beta", 500)], policy="never")
+    assert never.kind == "local" and not never.fits
+    always = _plan([_me(300), _peer("beta", 120)], policy="always")
+    assert always.kind == "split" and always.reasons[0].startswith("split: always")
+
+
+def test_one_mac_that_fits_the_whole_model_gets_a_thin_coordinator():
+    plan = _plan([_me(100), _peer("beta", 120), _peer("gamma", 250)])
+    assert plan.kind == "split" and plan.thin and plan.nodes == ("alpha", "gamma")
+    assert plan.cuts == (1,) and plan.placements[0].weight_bytes == 5 * GB
+    assert "gamma fits the whole model: a thin coordinator" in plan.reasons[-1]
+    # Two that fit: the name breaks the tie, a profile overrules it.
+    both = [_me(100), _peer("delta", 250), _peer("gamma", 250)]
+    assert _plan(both).nodes == ("alpha", "delta")
+    fast = Profile(layer_s={"alpha": 2e-3, "delta": 3e-3, "gamma": 1e-3})
+    assert _plan(both, profile=fast).nodes == ("alpha", "gamma")
+    # The coordinator needs room for its first layer and the head.
+    assert not _plan([_me(4), _peer("gamma", 250)]).thin
+
+
+@pytest.mark.parametrize("coord, peer", [(100, 220), (220, 100)], ids=["128-256", "256-128"])
+def test_unequal_macs_put_the_most_layers_on_the_coordinator(coord, peer):
+    costs = _costs(n=80, layer=3 * GB)          # 242 GB: neither Mac holds it whole
+    plan = _plan([_me(coord), _peer("studio", peer)], costs=costs, spec=_spec(80))
+    assert plan.kind == "split" and not plan.thin and plan.nodes == ("alpha", "studio")
+    _covers(plan, 80)
+    first = plan.cuts[0]
+    # As many layers as fit here; one more would not.
+    assert plan.placements[0].need_bytes <= coord * GB
+    assert (first + 1) * 3 * GB + 2 * GB + (first + 1) * 10**6 > coord * GB
+    assert "the most layers on this Mac" in plan.reasons[-1]
+
+
+def test_four_macs_when_three_cannot_hold_it():
+    costs = _costs(n=100, layer=5 * GB)         # 502 GB
+    offers = [_me(110), _peer("d", 140), _peer("b", 140), _peer("c", 140)]
+    plan = _plan(offers, costs=costs, spec=_spec(100))
+    assert plan.kind == "split" and len(plan.nodes) == 4 and plan.nodes[0] == "alpha"
+    _covers(plan, 100)
+    assert plan.nodes == ("alpha", "b", "c", "d")
+    assert "the fewest Macs that hold it: 4" in plan.reasons
+    # A fifth Mac with room for half does not add a hop: three suffice.
+    plan = _plan(offers + [_peer("e", 300)], costs=costs, spec=_spec(100))
+    assert len(plan.nodes) == 3 and "the fewest Macs that hold it: 3" in plan.reasons
+
+
+def test_the_cuts_are_legal_ones():
+    spec = _spec(60, cuts=range(4, 60, 4))
+    plan = _plan([_me(100), _peer("beta", 120)], spec=spec)
+    assert set(plan.cuts) <= set(spec.cuts)
+    _covers(plan, 60)
+    none = _plan([_me(100), _peer("beta", 120)], spec=_spec(60, cuts=()))
+    assert none.kind == "local" and "no legal cut" in none.reasons[-1]
+
+
+def test_nothing_fits_stays_local_and_says_why():
+    plan = _plan([_me(50), _peer("beta", 50)])
+    assert plan.kind == "local" and not plan.fits
+    assert "no split over the paired Macs holds it" in plan.reasons[-1]
+    assert "alpha 50.0 GB" in plan.reasons[-1] and "beta 50.0 GB" in plan.reasons[-1]
+    alone = _plan([_me(50)])
+    assert alone.kind == "local" and alone.reasons[-1] == "no paired Mac offers room"
+
+
+# KV and width.
+
+def test_kv_is_priced_at_the_context_and_width():
+    costs = _costs(kv_per_token=2 * 10**6)      # 2 MB per token per layer
+    short = _plan([_me(200), _peer("beta", 300)], costs=costs, ctx=100)
+    assert short.kind == "local"
+    long = _plan([_me(200), _peer("beta", 300)], costs=costs, ctx=1000)
+    assert long.kind == "split"                 # 182 GB + 120 GB of KV
+    one, three = (_plan([_me(400)], costs=costs, ctx=100, width=w) for w in (1, 3))
+    assert three.placements[0].kv_bytes == 3 * one.placements[0].kv_bytes == 36 * GB
+    sliding = LayerCosts(weights=(3 * GB,) * 60, kv=(((16, 2e6),),) * 60, head_bytes=2 * GB)
+    assert _plan([_me(200)], costs=sliding, ctx=10**6).placements[0].kv_bytes == 60 * 16 * 2 * 10**6
+
+
+def test_overhead_and_spread_kv_are_charged_to_every_node():
+    costs = _costs(overhead_bytes=4 * GB, spread_kv=((None, 6e3),), shared_bytes=GB)
+    plan = _plan([_me(100), _peer("beta", 150)], costs=costs)
+    for p in plan.placements:
+        layers = p.end - p.start
+        head = 2 * GB if p.start == 0 else 0
+        assert p.weight_bytes == layers * 3 * GB + GB + head
+        assert p.kv_bytes == layers * 10**6 + int(6e6 * layers / 60)
+        assert p.need_bytes == p.weight_bytes + p.kv_bytes + 4 * GB
+
+
+# Pins, profiles and determinism.
+
+def test_pins_fix_the_macs_and_the_cuts():
+    offers = [_me(100), _peer("beta", 250), _peer("gamma", 250)]
+    plan = _plan(offers, pins=Pins(("alpha", "gamma"), (30,)))
+    assert plan.nodes == ("alpha", "gamma") and plan.cuts == (30,) and plan.fits
+    assert not plan.thin and "nodes pinned: alpha, gamma" in plan.reasons
+    by_cut = _plan(offers, pins=Pins((), (20, 40)))
+    assert by_cut.cuts == (20, 40) and by_cut.nodes == ("alpha", "beta", "gamma")
+    too_big = _plan(offers, pins=Pins(("alpha", "beta"), (50,)))
+    assert too_big.kind == "split" and not too_big.fits
+    assert "the pinned plan does not fit: alpha needs" in too_big.reasons[-1]
+    for pins, why in ((Pins(("beta", "alpha"), ()), "first is this Mac, alpha"),
+                      (Pins(("alpha", "zeta"), ()), "pinned zeta offers no room"),
+                      (Pins((), (0,)), "not a legal cut"),
+                      (Pins(("alpha", "beta"), (10, 20)), "2 pinned nodes take 1 cuts")):
+        refused = _plan(offers, pins=pins)
+        assert refused.kind == "local" and why in refused.reasons[-1], why
+
+
+def test_a_profile_puts_more_layers_on_the_faster_mac():
+    costs = _costs(n=80)
+    offers = [_me(150), _peer("studio", 200)]
+    plain = _plan(offers, costs=costs, spec=_spec(80))
+    fast = Profile(layer_s={"alpha": 4e-3, "studio": 1e-3}, hop_s={"studio": 5e-4})
+    timed = _plan(offers, costs=costs, spec=_spec(80), profile=fast)
+    assert timed.cuts[0] < plain.cuts[0]
+    _covers(timed, 80)
+    # Every layer the studio can hold goes there.
+    studio = timed.placements[1]
+    assert studio.need_bytes + 3 * GB + 10**6 > studio.room_bytes
+    layers_here = timed.cuts[0]
+    assert timed.est_token_s == pytest.approx(layers_here * 4e-3 + (80 - layers_here) * 1e-3 + 5e-4)
+    assert any("least estimated token time" in r for r in timed.reasons)
+    # A profile that misses a Mac ranks as no profile.
+    partial = Profile(layer_s={"alpha": 4e-3})
+    assert _plan(offers, costs=costs, spec=_spec(80), profile=partial).cuts == plain.cuts
+
+
+def test_the_same_inputs_give_the_same_plan():
+    costs = _costs(n=100, layer=5 * GB)
+    offers = [_me(110), _peer("d", 140), _peer("b", 140), _peer("c", 140), _peer("e", 90)]
+    want = _plan(offers, costs=costs, spec=_spec(100))
+    rng = random.Random(3)
+    for _ in range(5):
+        shuffled = offers[:]
+        rng.shuffle(shuffled)
+        assert _plan(shuffled, costs=costs, spec=_spec(100)) == want
+
+
+def test_bad_inputs_are_refused():
+    with pytest.raises(ValueError, match="exactly one offer"):
+        _plan([_peer("beta", 100)])
+    with pytest.raises(ValueError, match="same name"):
+        _plan([_me(10), _peer("alpha", 100)])
+    with pytest.raises(ValueError, match="not one of"):
+        _plan([_me(10)], policy="sometimes")
+    with pytest.raises(ValueError, match="costs for 60 layers"):
+        _plan([_me(10)], spec=_spec(61))
+
+
+def test_a_peer_offer_is_quoted_or_estimated_from_its_ram():
+    assert placement.peer_offer("beta", {"offer_bytes": 5 * GB, "ram": 128 << 30}) == \
+        Offer("beta", 5 * GB)
+    est = placement.peer_offer("beta", {"offer_bytes": None, "ram": 128 << 30})
+    assert est.estimated and 0 < est.room_bytes < 128 << 30
+    assert placement.peer_offer("beta", {"offer_bytes": None, "ram": None}) is None
+    plan = _plan([_me(100), Offer("beta", 250 * GB, estimated=True)])
+    assert "beta's room is estimated from its RAM" in " ".join(plan.reasons)
+    assert plan.placements[1].estimated
+
+
+# From a GGUF.
+
+@pytest.fixture(scope="module")
+def llama(tmp_path_factory):
+    from test_loader_api import _mint_tiny_llama
+
+    path = str(tmp_path_factory.mktemp("plan") / "llama.gguf")
+    _mint_tiny_llama(path, untied=True, layers=4)
+    return path
+
+
+def test_a_gguf_is_priced_from_its_header(llama):
+    from gmlx.load.headerscan import scan_gguf
+
+    model_type, spec = placement.model_spec(llama)
+    assert model_type == "llama" and spec.n_layers == 4 and spec.cuts == (1, 2, 3)
+    costs = placement.layer_costs_of(llama, spec, ctx=64)
+    tensors = scan_gguf(llama, array_limit=0).tensors
+    assert sum(costs.weights) + costs.head_bytes + costs.shared_bytes == \
+        sum(t.nbytes for t in tensors)
+    for i in range(4):
+        assert costs.weights[i] == sum(t.nbytes for t in tensors if segment.block_of(t.name) == i)
+    assert all(len(kv) == 1 for kv in costs.kv) and costs.spread_kv == ()
+
+    plan, facts = placement.plan_for(llama, [_me(100)], ctx=64)
+    assert plan.kind == "local" and plan.fits and facts["cuts"] == [1, 2, 3]
+    need = plan.placements[0].need_bytes
+    tight = Offer("alpha", need - 1, local=True)
+    split_plan, _ = placement.plan_for(llama, [tight, _peer("beta", 100)], ctx=64)
+    assert split_plan.kind == "split" and split_plan.nodes == ("alpha", "beta")
+
+
+def test_a_model_type_that_is_not_split_plans_local(llama, monkeypatch):
+    import gmlx.cluster.contract as contract
+
+    monkeypatch.setattr(contract, "registered", lambda: {})
+    plan, facts = placement.plan_for(llama, [_me(0.000001), _peer("beta", 100)], ctx=64)
+    assert plan.kind == "local" and not plan.fits and facts["cuts"] == []
+    assert plan.reasons == ("llama is not split: no cluster adapter for this model type",)
+
+
+# gmlx cluster plan.
+
+@pytest.fixture
+def paired(tmp_path, monkeypatch):
+    """This Mac is alpha, with beta paired; beta answers STAT with a room."""
+    from gmlx.cluster import identity, pairing
+
+    home = pairing.ClusterHome(tmp_path / "cluster")
+    monkeypatch.setattr(pairing, "default_home", lambda: home.path)
+    monkeypatch.setattr(identity, "default_name", lambda: "alpha")
+    home.add_peer(pairing.PeerRecord(node_id="n-beta", name="beta", key="00",
+                                     host="127.0.0.1", port=1))
+    rooms = {"beta": 100 * GB}
+
+    def peer_state(peer, home, ccfg, mine):
+        up = peer.name in rooms
+        return {"name": peer.name, "node_id": peer.node_id, "host": peer.host,
+                "port": peer.port, "up": up, "detail": "" if up else "refused",
+                "offer_bytes": rooms.get(peer.name), "ram": 128 << 30}
+
+    monkeypatch.setattr(cli, "_peer_state", peer_state)
+    cfg = tmp_path / "gmlx.yaml"
+    cfg.write_text(json.dumps({"cluster": {"name": "alpha"}}))
+    return str(cfg), rooms
+
+
+def test_cluster_plan_prints_the_split_and_why(llama, paired, monkeypatch, capsys):
+    cfg, _rooms = paired
+    monkeypatch.setattr(placement, "local_room_bytes", lambda: 1)
+    assert cli.cmd_cluster(["plan", llama, "--ctx", "64", "--json", "--config", cfg]) == 0
+    doc = json.loads(capsys.readouterr().out)
+    assert doc["model_type"] == "llama" and doc["n_layers"] == 4 and doc["policy"] == "auto"
+    assert doc["plan"]["kind"] == "local" and not doc["plan"]["fits"]
+    monkeypatch.setattr(placement, "local_room_bytes", lambda: 10**9)
+    assert cli.cmd_cluster(["plan", llama, "--ctx", "64", "--nodes", "alpha,beta",
+                            "--cuts", "2", "--config", cfg]) == 0
+    out = capsys.readouterr().out
+    assert "plan at 64 tokens x 1: split over 2 Macs" in out
+    assert out.count("\n  alpha ") == 1 and "layers 0-1" in out and "layers 2-3" in out
+    assert "  - split: always splits it" in out and "  - cuts pinned: 2" in out
+
+
+def test_cluster_plan_leaves_out_a_mac_that_is_down(llama, paired, monkeypatch, capsys):
+    cfg, rooms = paired
+    rooms.clear()
+    monkeypatch.setattr(placement, "local_room_bytes", lambda: 1)
+    assert cli.cmd_cluster(["plan", llama, "--json", "--config", cfg]) == 0
+    doc = json.loads(capsys.readouterr().out)
+    assert doc["skipped"] == ["beta is left out: down (refused)"]
+    assert doc["plan"]["reasons"][-1] == "no paired Mac offers room"
+
+
+@pytest.mark.parametrize("argv, err", [
+    (["--cuts", "3,2"], "must be positive and rise"),
+    (["--nodes", "alpha,Beta"], "is not a node name"),
+    (["--nodes", "beta,alpha"], "the first node is this Mac, alpha"),
+    (["--nodes", "alpha,zeta"], "zeta is not a paired Mac"),
+    (["--nodes", "alpha,beta", "--cuts", "1,2"], "2 nodes take 1 cut"),
+])
+def test_cluster_plan_refuses_bad_flags(llama, paired, capsys, argv, err):
+    cfg, _rooms = paired
+    assert cli.cmd_cluster(["plan", llama, *argv, "--config", cfg]) == 2
+    assert err in capsys.readouterr().err
+
+
+def test_cluster_plan_names_a_model_it_cannot_find(paired, capsys):
+    cfg, _rooms = paired
+    assert cli.cmd_cluster(["plan", "nothing-here", "--config", cfg]) == 1
+    assert "neither a GGUF nor a model of the config" in capsys.readouterr().err
