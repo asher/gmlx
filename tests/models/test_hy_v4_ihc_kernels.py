@@ -163,13 +163,12 @@ def test_expand_and_collapse_in_one_dispatch_give_the_two_kernels_bits(
         assert mx.array_equal(a, b).item()
 
 
-# 6144 is full Hy4's width: 48 sums of squares, past one per lane.
-@pytest.mark.parametrize("width", [D, 6144])
+@pytest.mark.parametrize("width", [D, 6144])  # 6144 is full Hy4's width
 @pytest.mark.parametrize("length", [1, 4, 8])
 @pytest.mark.parametrize("dtype", [mx.bfloat16, mx.float16])
 def test_a_few_rows_staged_match_the_one_dispatch_form(
         monkeypatch, width, length, dtype):
-    """Up to 8 rows run as three dispatches spread over threadgroups. The
+    """Up to 8 rows run as two dispatches spread over threadgroups. The
     streams keep their bits; the collapse and the gates part from the
     one-dispatch form by the order of their sums alone."""
     hc, norm = _make_hc_and_norm(width)
@@ -196,3 +195,29 @@ def test_a_few_rows_staged_match_the_one_dispatch_form(
     o_err = np.abs(np.array(single[1].astype(mx.float32)) - ref_c).max()
     assert s_err <= o_err * 1.25 + 1e-4, (s_err, o_err)
     assert np.abs(np.array(staged[2]) - ref_p).max() < 1e-5
+
+
+@pytest.mark.parametrize("dtype", [mx.bfloat16, mx.float16])
+def test_staged_norm_holds_when_the_streams_nearly_cancel(monkeypatch, dtype):
+    """The staged form takes the collapsed row's sum of squares from the
+    stream Gram terms. Streams in opposed pairs leave a collapse far
+    smaller than each stream, the case where those terms cancel."""
+    hc, norm = _make_hc_and_norm(6144)
+    a = mx.random.normal((1, 1, 1, 6144))
+    b = mx.random.normal((1, 1, 1, 6144))
+    n = mx.random.normal((1, 1, HC, 6144)) * 0.01
+    x = (mx.concatenate([a, -a, b, -b], axis=2) + n).astype(dtype)
+    mx.eval(x)
+    if not ihc_kernels.eligible(x, HC):
+        pytest.skip("no Metal device")
+    assert ihc_kernels._staged(1, 1, HC, 6144)
+    staged = hc.pre_norm(x, norm)
+    mx.eval(*staged)
+    monkeypatch.setenv("GMLX_HY4_IHC_STAGED", "0")
+    single = hc.pre_norm(x, norm)
+    mx.eval(*single)
+
+    ref_c, _ = _reference(x, hc.fn, hc.base, hc.scale, norm.weight)
+    s_err = np.abs(np.array(staged[0].astype(mx.float32)) - ref_c).max()
+    o_err = np.abs(np.array(single[0].astype(mx.float32)) - ref_c).max()
+    assert s_err <= o_err * 1.25 + 1e-4, (s_err, o_err)
