@@ -429,8 +429,9 @@ def _run_ahead(monkeypatch, level, counted=False, **kw):
 
 def _cut_exact():
     """On the CPU stream a verify ahead of a cut leaves the target cache
-    equal to rounding, not to the bit (measured 7e-7 of its largest
-    value). The GPU keeps the bits."""
+    equal to rounding, not to the bit. On mlx 0.32.5 the drift is 3.9e-6
+    of its largest value from PROMPT, inside the bound _close keeps, and
+    5.8e-6 from HIT_PROMPT, past it. The GPU keeps the bits."""
     return mx.default_device().type == mx.DeviceType.gpu
 
 
