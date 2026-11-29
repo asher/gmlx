@@ -430,6 +430,9 @@ _STAGED_NORM = """
         uint c   = tg % NC;
 
         float v = (lane < (uint)NC) ? ssqp[row * NC + lane] : 0.0f;
+        if (NC > 32 && lane + 32 < (uint)NC) {
+            v += ssqp[row * NC + lane + 32];
+        }
         v = simd_sum(v);
         float inv = metal::precise::rsqrt(v / (float)D + NEPS);
 
@@ -501,13 +504,13 @@ def eligible(x: mx.array, hc_mult: int) -> bool:
 def _staged(B: int, L: int, H: int, D: int) -> bool:
     """A few rows of a width the staged kernels tile: 256 stream values
     and 32 float4 of the collapsed row per threadgroup, the latter's sums
-    of squares within one simdgroup."""
+    of squares two to a lane of one simdgroup."""
     return (
         _staged_kernels is not None
         and B * L <= _STAGED_MAX_ROWS
         and (H * D) % 256 == 0
         and D % 128 == 0
-        and D <= 4096
+        and D <= 8192
         and os.environ.get("GMLX_HY4_IHC_STAGED", "1") != "0"
     )
 
