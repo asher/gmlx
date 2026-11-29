@@ -181,6 +181,11 @@ experts and decodes without the drafter:
 [mtp] auto MTP is off: the experts stay in memory, and the 2.8 GB MTP drafter does not fit beside them. --speculative streams the experts to keep it.
 ```
 
+A Hy4 DFly2 drafter keeps the experts in memory past the stream budget
+while the memory free now holds both, less the kernel floor and the KV
+room, because its rounds verify several rows and streamed experts would be
+read once a row.
+
 A drafter that a flag or `speculative: true` asked for loads, and the
 experts stream. When they would stay in memory without it, the stream line
 says so:

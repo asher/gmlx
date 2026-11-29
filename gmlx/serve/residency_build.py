@@ -90,9 +90,12 @@ class _ChatBuild:
         guard keeps too (``_latch_guarded_wire``). An auto drafter
         (``speculative_auto``) loads only when the experts fit in memory
         beside it, as run's auto drafter does. None for a dense model or
-        an unreadable header. A check that fails logs its line."""
+        an unreadable header. A DFly2 drafter keeps the experts in memory
+        past the stream budget when the pair fits the free RAM
+        (``budget.check_wire_beside_drafter``). A check that fails logs its
+        line."""
         from gmlx.device import stream_budget_bytes
-        from gmlx.load.discovery import text_tensor_bytes
+        from gmlx.load.discovery import drafter_holds_experts, text_tensor_bytes
         from gmlx.stream import budget as bmod
         from gmlx.stream.table_stream import stream_ple_env
 
@@ -115,10 +118,12 @@ class _ChatBuild:
         held, _ceiling, host, _floor = self._stream_reservations()
         drafter = _drafter_bytes(model_path, build_spec)
         auto = bool(getattr(build_spec, "speculative_auto", False))
+        hold = bool(drafter) and drafter_holds_experts(
+            getattr(build_spec, "draft_gguf", None) or "")
         check = bmod.settled_wire_check(lambda: bmod.check_wire_with_tables(
             text - deferred + extra, tables, drafter, auto=auto,
             room_bytes=room.bytes + held + host,
-            budget=stream_budget_bytes()))
+            budget=stream_budget_bytes(), hold=hold))
         if not check.fits:
             _log.warning("[stream] %s: %s", model_path, check.line(room))
         return check, room, held + host

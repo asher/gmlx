@@ -925,7 +925,8 @@ def check_wire_beside_drafter(set_bytes: int, drafter_bytes: int, *,
                               auto: bool, room_bytes: int,
                               alone_room_bytes: int | None = None,
                               kept_streamed: bool = False,
-                              budget: int | None = None) -> WireCheck:
+                              budget: int | None = None,
+                              hold: bool = False) -> WireCheck:
     """``check_resident_wire`` for a resident set that an MTP drafter of
     ``drafter_bytes`` loads beside. An ``auto`` drafter (no flag asked
     for it) that tips the set over is dropped: the check of the set
@@ -936,7 +937,11 @@ def check_wire_beside_drafter(set_bytes: int, drafter_bytes: int, *,
     load takes no auto drafter, unless it is ``kept_streamed`` (a VLM's
     text-only MTP), which the check then counts, as a drafter a flag
     asked for. A drafter a flag asked for loads and the experts stream;
-    when the set fits alone, ``tipped_bytes`` says so."""
+    when the set fits alone, ``tipped_bytes`` says so. A ``hold`` drafter
+    (``discovery.drafter_holds_experts``) that tips only the budget of a
+    set that fits alone is judged again without the budget: on free RAM
+    less the keep, the wired cap and RAM. The pair stays in memory when
+    that fits."""
     check = check_resident_wire(set_bytes + drafter_bytes,
                                 room_bytes=room_bytes, budget=budget)
     if check.fits or not drafter_bytes:
@@ -944,10 +949,18 @@ def check_wire_beside_drafter(set_bytes: int, drafter_bytes: int, *,
     alone = check_resident_wire(
         set_bytes, budget=budget,
         room_bytes=room_bytes if alone_room_bytes is None else alone_room_bytes)
+    held_settle = 0
+    if hold and alone.fits and check.reason == "budget":
+        held = check_resident_wire(set_bytes + drafter_bytes,
+                                   room_bytes=room_bytes)
+        if held.fits:
+            return held
+        held_settle = held.settle_bytes
     if not auto:
-        return (replace(check, tipped_bytes=drafter_bytes) if alone.fits
-                else check)
-    settle = max(check.settle_bytes, alone.settle_bytes)
+        return (replace(check, tipped_bytes=drafter_bytes,
+                        settle_bytes=max(check.settle_bytes, held_settle))
+                if alone.fits else check)
+    settle = max(check.settle_bytes, alone.settle_bytes, held_settle)
     if alone.fits or not kept_streamed:
         return replace(alone, dropped_bytes=drafter_bytes, settle_bytes=settle)
     return replace(check, settle_bytes=settle)
@@ -965,7 +978,8 @@ def check_wire_with_tables(set_bytes: int, table_bytes: int,
                            room_bytes: int,
                            alone_room_bytes: int | None = None,
                            kept_streamed: bool = False,
-                           budget: int | None = None) -> WireCheck:
+                           budget: int | None = None,
+                           hold: bool = False) -> WireCheck:
     """``check_wire_beside_drafter`` with the table-only step first. A set
     that does not keep its experts and its auto drafter in memory, and
     holds ``table_bytes`` of streamable tables, is judged again without
@@ -978,7 +992,7 @@ def check_wire_with_tables(set_bytes: int, table_bytes: int,
         return check_wire_beside_drafter(
             n, drafter_bytes, auto=auto, room_bytes=room_bytes,
             alone_room_bytes=alone_room_bytes, kept_streamed=kept_streamed,
-            budget=budget)
+            budget=budget, hold=hold)
 
     check = judge(set_bytes)
     if (not table_bytes or (check.fits and not check.mtp_off)

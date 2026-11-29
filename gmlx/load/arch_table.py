@@ -220,6 +220,13 @@ MTP_DRAFTER_ARCHES = {
 }
 
 
+# Drafter arches whose pair with a MoE target is held past the stream
+# budget when it fits the free RAM (budget.check_wire_beside_drafter):
+# each round verifies a block of rows, and streamed experts are read once
+# a row, so streaming loses the drafter's gain. Measured on Hy4 DFly2.
+HELD_EXPERT_DRAFTER_ARCHES = ("hy_v4_dfly2",)
+
+
 # model_types whose drafter ONLY ever ships as a companion GGUF, so the
 # loaders (and the cli speculative-auto gates) autodetect one next to the
 # target instead of requiring --draft-gguf. Deliberately narrower than

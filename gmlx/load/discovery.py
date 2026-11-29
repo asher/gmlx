@@ -1495,6 +1495,14 @@ def drafter_derived_bytes(scan) -> int:
                          read_int(scan.kv, "dflash.vocab_size") or 0)
 
 
+def drafter_holds_experts(path: str) -> bool:
+    """Whether the drafter at ``path`` keeps a MoE target's experts in
+    memory past the stream budget when the pair fits the free RAM
+    (``arch_table.HELD_EXPERT_DRAFTER_ARCHES``). Header peek only."""
+    meta = header_meta(path) if path else None
+    return bool(meta) and meta.get("arch") in _arch_table.HELD_EXPERT_DRAFTER_ARCHES
+
+
 def drafter_resident_bytes(path: str) -> int:
     """The bytes a drafter file holds once loaded: its size plus what it
     builds at bind (``drafter_derived_bytes``). 0 for a missing file."""

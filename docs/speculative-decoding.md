@@ -195,10 +195,12 @@ drafts up to 6 tokens and ends the block where the product of the
 drafter's pick probabilities falls under 0.3. Code output gains the most.
 On chat prose the target accepts about one draft in four, and decode runs
 slower than without the drafter. The drafter and its head copy hold
-4.6 GB, which on a 256 GB Mac does not fit beside the experts under the
-default budget: a drafter in the folder is left out, and one that
-`--draft-gguf` names streams the experts, which decodes slower than Hy4
-alone. [When a MoE streams its experts](streaming.md#when-a-moe-streams-its-experts)
+4.6 GB, which puts Hy4 past its stream budget on a 256 GB Mac. The experts
+stay in memory beside the drafter while the memory free now holds both,
+because streamed experts would be read once for every row a round
+verifies. When it holds only Hy4, a drafter in the folder is left out, and
+one that `--draft-gguf` names streams the experts.
+[When a MoE streams its experts](streaming.md#when-a-moe-streams-its-experts)
 has the lines each case prints.
 
 ## Context copy
