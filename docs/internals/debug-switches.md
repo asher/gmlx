@@ -92,7 +92,7 @@ is already running does not see a variable you export later.
 | `GMLX_DFLASH_COUNTED_SHORT=0` | A ring shorter than the window takes the plain draft, not the counted one with its dead rows masked. The two differ in rounding only. |
 | `GMLX_DFLASH_RING_SLACK=N` | Spare rows of the DFlash ring past its window (512, at least 16): more rows, fewer compactions, which a commit ahead cannot take back. |
 | `GMLX_SPEC_DEFER_CUT=0` | A DFlash 2 or Hy4 DFly2 drafter cuts its draft rows before it returns. The target then verifies the cut rows only, so output differs in rounding. |
-| `GMLX_DFLASH_ROW_FLOOR=P` | Cut a DFlash 2 or Hy4 DFly2 draft where the product of the drafter's untempered pick probabilities falls under P. The first draft stays. Default 0.3 on Flash-Next and Hy4, `0` off. |
+| `GMLX_DFLASH_ROW_FLOOR=P` | Cut a DFlash 2 or DFly2 draft where the product of its untempered pick probabilities falls under P. The first draft stays. 0.3 on Flash-Next and Hy4, `0` off. |
 | `GMLX_DFLASH_RING_IN_PLACE=0` | DFlash draft attention copies the ring buffer per layer, not reading it in place. |
 | `GMLX_DFLASH_QMM_MULTI=0` | Run each DFlash draft projection that shares an input (q/k/v, gate/up) as its own dispatch, not one per codec. |
 | `GMLX_DFLASH_WALK_KERNEL=0` | Run the DFlash 2 selector walk (picks, proposal rows, row cut) as an op chain, not one kernel. |
@@ -133,7 +133,7 @@ is already running does not see a variable you export later.
 | `GMLX_MOE_EXPERT_STORE_HOT=file.npz` | Bounded store: `counts` [blocks, experts] of use. The most used experts get the slots. Without it, the lowest ids. |
 | `GMLX_MOE_EXPERT_STORE_ROWS=2,16` | Bounded store: the row counts a block serves from the store. Other widths keep the in-place kernels. |
 | `GMLX_MOE_EXPERT_STORE_GLU_ROWS=8` | Bounded store: the fewest rows served by the store GLU. Below it, the in-place GLU feeds the store down. |
-| `GMLX_DRAFT_HEAD` | `q8` or `q4` drafts an MTP, DFlash 2 or DFly2 round through a `q8_0` or `q4_0` copy of a float target head, and `f16` uses the head as is. The default is `q8`, and `q4` for the Hy4 DFly2 drafter. |
+| `GMLX_DRAFT_HEAD` | `q8` or `q4` drafts through a `q8_0` or `q4_0` copy of a float target head, `f16` through the head as is. `q8` unless the drafter sets one (`q4` on Hy4 DFly2). |
 | `GMLX_DRAFT_BLOCK_SIZE` | Block size of each speculative round for `serve`, as `--draft-block-size` sets. A round drafts one token fewer. |
 | `GMLX_NEM_MTP_BLOCK=N` | Block of a Nemotron-H native head, drafts plus one: 8 on Nemotron 3.5 Transcribe, 3 on the others. `--draft-block-size` cannot go deeper. |
 | `GMLX_Q4_MTP_LADDER` | Drafts per Flash-Next round by the confidence in the first, as `conf:drafts` steps under the block size. Default `0.9:5,0.5:3,0:1`; `0` drafts a fixed three. |
