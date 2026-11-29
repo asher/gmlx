@@ -31,8 +31,9 @@ mlx-lm has no hy_v4 class. The runtime follows the llama.cpp reference
      renormalized then scaled) with clamped SwiGLU on the routed experts
      only. The leading dense layer and the shared expert are unclamped.
 
-The model has no MTP block: the converter drops the nextn layers, so this
-family cannot drive speculative decoding.
+The model has no MTP block: the converter drops the nextn layers. It
+drafts with the DFly2 companion (:mod:`gmlx.models.hy_v4.dfly2`), which
+reads five layers' cached keys and selections through ``layer_tap``.
 """
 
 import functools
@@ -937,6 +938,9 @@ class HyV4Model(nn.Module):
                        for i in range(args.num_hidden_layers)]
         self.hc_head = HyperHead(args)
         self.norm = nn.RMSNorm(args.hidden_size, eps=args.rms_norm_eps)
+        # Called as tap(layer, cache entry, top_k) after each layer: the
+        # DFly2 drafter reads its paired layers' keys and selections.
+        self.layer_tap = None
 
     def __call__(
         self,
@@ -979,9 +983,12 @@ class HyV4Model(nn.Module):
 
         # Each layer's last expand rides in the next layer's first collapse.
         top_k = pending = prev = None
-        for layer, layer_cache in zip(self.layers, cache):
+        tap = self.layer_tap
+        for i, (layer, layer_cache) in enumerate(zip(self.layers, cache)):
             pending, top_k = layer.body(h, pending, mask, layer_cache,
                                         top_k=top_k, pos=pos)
+            if tap is not None:
+                tap(i, layer_cache, top_k)
             prev = layer
         if pending is not None:
             h = prev.close(pending)

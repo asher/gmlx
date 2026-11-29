@@ -46,7 +46,7 @@ from . import arch_table as _arch_table
 # hidden size it carries as a "backbone" field). The set is the fast path; the
 # backbone-field probe in `_looks_like_drafter` catches future naming.
 _DRAFTER_ARCHES = frozenset({"gemma4_assistant", "gemma4-assistant", "gemma4_mtp",
-                             "deepseek4-dspark",
+                             "deepseek4-dspark", "hy_v4_dfly2",
                              "dflash"})  # llama.cpp's arch name for DSpark
 _BACKBONE_FIELDS = ("backbone_embedding_length", "embedding_length_out",
                     "n_embd_backbone")

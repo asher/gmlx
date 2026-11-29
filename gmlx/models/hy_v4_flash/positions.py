@@ -139,6 +139,13 @@ def active(slot) -> bool:
     return slot is not None and len(slot.cache) > 1 and slot[1] is not None
 
 
+def text_delta(slot) -> int:
+    """How far the next text row's position sits past its cache slot: 0
+    before the first image."""
+    state = _load(slot, 0) if active(slot) else None
+    return int(state[0]) if state is not None else 0
+
+
 def snapshot(slot):
     """The walk's state on ``slot`` as it stands, for ``restore``. None
     where no walk is active."""

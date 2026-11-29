@@ -67,6 +67,13 @@ _MTP_TARGET_HOOKS_BY_TYPE = {
         "speculative_argmax_from_hidden",
         "speculative_verify_hidden",
     ),
+    # HyV4SpecLM (owned class): same lean set as deepseek_v4.
+    "hy_v4": (
+        "rollback_speculative_cache",
+        "speculative_logits_from_hidden",
+        "speculative_argmax_from_hidden",
+        "speculative_verify_hidden",
+    ),
     # HyV4FlashSpecLM (owned class): same lean set as deepseek_v4.
     "hy_v4_flash": (
         "rollback_speculative_cache",
@@ -259,6 +266,16 @@ def _mtp_target_classes(
             return glm5_next_mtp.Glm5NextSpecLM(ModelArgs.from_dict(config))
 
         return glm5_next_mtp.Glm5NextSpecLM, build
+    if model_type == "hy_v4":
+        import gmlx.models.hy_v4.mtp as hy_v4_mtp
+        from gmlx.models.hy_v4.model import ModelArgs, ensure_registered
+
+        ensure_registered()
+
+        def build(config: dict) -> nn.Module:
+            return hy_v4_mtp.HyV4SpecLM(ModelArgs.from_dict(config))
+
+        return hy_v4_mtp.HyV4SpecLM, build
     if model_type == "hy_v4_flash":
         import gmlx.models.hy_v4_flash.mtp as hy_v4_flash_mtp
         from gmlx.models.hy_v4_flash.model import ModelArgs, ensure_registered
@@ -317,6 +334,8 @@ _VLM_SPEC_MODEL_TYPE_ALIASES = {
     "nemotron_h_transcribe": "nemotron_h",
     # The vision container's language model carries HyV4FlashSpecHooks.
     "hy_v4_flash_vl": "hy_v4_flash",
+    # The vision container's language model carries HyV4SpecHooks.
+    "hy_v4_vl": "hy_v4",
     # The vision container's language model is Inkling2SpecLM.
     "inkling2_vl": "inkling2",
 }

@@ -2,9 +2,8 @@
 
 Nothing here loads the 229 GB GGUF. A tiny real HY4 stack stands in, which is
 enough for every claim below because each is structural: which parameter names
-are pinned fp32, which cache classes refuse quantization, which streaming
-levers find their gate submodule, and that no speculative-decoding table can
-ever name this family.
+are pinned fp32, which cache classes refuse quantization, and which streaming
+levers find their gate submodule.
 
 Two facts are maintained in two places by hand and are cross-checked here:
 ``Model.cast_predicate`` and ``loader._FP32_KEEP_BY_MODEL_TYPE["hy_v4"]``
@@ -231,19 +230,6 @@ def test_a_quantizable_stack_still_quantizes():
                                      kv_bits=4)
     assert policy.verdict in ("full", "partial")
     assert policy.n_quant > 0
-
-
-# --- no speculative decoding -------------------------------------------------
-
-
-def test_hy_v4_is_never_a_speculative_target_or_drafter():
-    # The converter drops the nextn layers, so no HY4 GGUF carries an MTP
-    # block. A sibling file must never be autowired as draft_gguf.
-    from gmlx.load.arch_table import MTP_DRAFTER_ARCHES, MTP_WIRED_MODEL_TYPES
-
-    assert "hyv4" not in MTP_DRAFTER_ARCHES
-    assert "hy_v4" not in MTP_DRAFTER_ARCHES
-    assert "hy_v4" not in MTP_WIRED_MODEL_TYPES
 
 
 # --- streaming levers --------------------------------------------------------

@@ -411,7 +411,7 @@ def test_target_classes_declare_a_per_row_rollback():
     one_row = MTP_WIRED_MODEL_TYPES - PER_ROW_TARGETS
     assert one_row == {"deepseek_v4", "hy_v3", "muse_glimmer", "qwen4_exp",
                        "glm5_next", "nemotron_h", "ricursive", "hy_v4_flash",
-                       "inkling2"}
+                       "inkling2", "hy_v4"}
     for model_type in sorted(MTP_WIRED_MODEL_TYPES):
         cls, _build = _mtp_target_classes(model_type)
         assert callable(getattr(cls, "rollback_speculative_cache", None))

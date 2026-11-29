@@ -77,14 +77,14 @@ def test_assistant_dispatch_routes_by_kind(monkeypatch, model_type,
 
 def test_companion_auto_domain_matches_the_table():
     assert set(arch_table.MTP_COMPANION_AUTO_MODEL_TYPES) == {
-        "deepseek_v4", "qwen4_exp", "muse_glimmer"}
+        "deepseek_v4", "qwen4_exp", "muse_glimmer", "hy_v4"}
     # Every auto family has a drafter-arch row to search with.
     for mt in arch_table.MTP_COMPANION_AUTO_MODEL_TYPES:
         assert arch_table.drafter_arches(mt)
 
 
 @pytest.mark.parametrize("model_type", ["deepseek_v4", "qwen4_exp",
-                                        "muse_glimmer"])
+                                        "muse_glimmer", "hy_v4"])
 def test_companion_resolver_promotes_and_raises(monkeypatch, model_type):
     import gmlx.load.discovery as discovery
 
