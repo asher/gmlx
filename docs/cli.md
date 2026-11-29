@@ -37,6 +37,7 @@ gmlx help serve       # the same as gmlx serve --help
 | [`gmlx kld`](#gmlx-kld) | Measure the KL divergence of a GGUF from a reference GGUF over a text. |
 | [`gmlx image`](#gmlx-image) | Generate images from GGUF diffusion models. |
 | [`gmlx comfyui`](#gmlx-comfyui) | Put the gmlx node pack into ComfyUI, or remove it. |
+| [`gmlx cluster`](#gmlx-cluster) | Pair Macs on a Thunderbolt cable, show them, or remove one. |
 | [`gmlx doctor`](#gmlx-doctor) | Check the runtime, config, models and services. |
 | [`gmlx completion`](#gmlx-completion) | Print a shell completion script. |
 
@@ -1800,6 +1801,47 @@ again, it refreshes the copy and the links it made before.
 prints the copy, the gmlx command the nodes run and each ComfyUI with its
 version; `--json` prints the same as JSON.
 
+## gmlx cluster
+
+`gmlx cluster` pairs Macs joined by a Thunderbolt cable, as
+[Clusters](cluster.md) describes. Each action takes its own flags.
+
+```sh
+gmlx cluster pair                  # on the first Mac: prints a code
+gmlx cluster pair K7QD2MX9PT       # on the second Mac
+gmlx cluster status
+gmlx cluster remove studio
+```
+
+`pair` without a code prints a code, offers this Mac on the Thunderbolt
+bridge and waits ten minutes for the other Mac. With the code, it finds the
+waiting Mac on the bridge, proves that both sides hold the code and stores
+a key on both Macs. Where discovery finds nothing, pass the address that the
+first Mac printed.
+
+| Flag | Default | Meaning |
+|------|---------|---------|
+| `CODE`, positional | None | The code `gmlx cluster pair` printed on the other Mac. |
+| `--host HOST` | Found on the Thunderbolt bridge | The other Mac's address. |
+| `--port N` | `cluster.port` | With a code, the other Mac's cluster port; without one, this Mac's. |
+| `--name NAME` | The name the other Mac reports | The name this Mac keeps for the other Mac. |
+| `--config FILE` | The first default location | Read the cluster block from this config. |
+
+`status` prints this Mac's name, whether the cluster is on and why, the
+Thunderbolt bridge and its addresses, and for each paired Mac whether it
+answers, with its round trip, chip, RAM and gmlx version. A paired Mac
+answers only while a gmlx process there holds the cluster port.
+
+| Flag | Default | Meaning |
+|------|---------|---------|
+| `--json` | Off | Emit JSON. |
+| `--offline` | Off | Read this Mac's records only, without connecting to the paired Macs. |
+| `--config FILE` | The first default location | Read the cluster block from this config. |
+
+`remove NAME` forgets a paired Mac, by its name or node id. This Mac
+refuses that Mac from then on. The other Mac keeps its record until
+`gmlx cluster remove` runs there too.
+
 ## gmlx doctor
 
 `gmlx doctor` checks what a working setup needs and prints a PASS, WARN,
@@ -1812,7 +1854,9 @@ one family. Once `gmlx comfyui install` has run, its `comfyui` check reads
 each ComfyUI folder's link to the gmlx nodes and its version against the
 range the nodes were tested on. Its `stream marks` check warns about a
 `stream: experts` key that a folder scan wrote for a model that now fits
-in memory, which `gmlx sync-models` drops. No check uses the network.
+in memory, which `gmlx sync-models` drops. Once a Mac is paired, its
+`cluster` check reads the peer store's file mode and the Thunderbolt
+bridge's addresses. No check uses the network.
 
 ```sh
 gmlx doctor

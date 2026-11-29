@@ -1,0 +1,250 @@
+"""Finding paired Macs on the Thunderbolt bridge.
+
+Discovery runs ``/usr/bin/dns-sd`` for the ``_gmlx._tcp`` service on the
+Thunderbolt bridge interface only, so no dependency is added. dns-sd never
+exits on its own, so each call runs it with ``-t`` for a few seconds and
+parses what it printed. The parsers are pure functions over that text.
+
+The bridge interface and its addresses come from ``networksetup`` and
+``ifconfig``.
+"""
+from __future__ import annotations
+
+import re
+import subprocess
+from dataclasses import dataclass, field
+
+DNS_SD = "/usr/bin/dns-sd"
+NETWORKSETUP = "/usr/sbin/networksetup"
+IFCONFIG = "/sbin/ifconfig"
+SERVICE = "_gmlx._tcp"
+DOMAIN = "local"
+BRIDGE_PORT = "Thunderbolt Bridge"
+
+
+@dataclass(frozen=True)
+class Browsed:
+    instance: str
+    interface: int
+    added: bool
+
+
+@dataclass(frozen=True)
+class Resolved:
+    instance: str
+    host: str
+    port: int
+    interface: int
+    txt: dict = field(default_factory=dict)
+
+
+@dataclass(frozen=True)
+class Address:
+    host: str
+    address: str
+    interface: int
+
+
+_BROWSE = re.compile(
+    r"^\S+\s+(Add|Rmv)\s+\d+\s+(\d+)\s+(\S+)\s+(_[\w-]+\._(?:tcp|udp)\.)\s+(.+?)\s*$")
+_LOOKUP = re.compile(
+    r"^\S+\s+(.+?)\._[\w-]+\._(?:tcp|udp)\.\S*\s+can be reached at\s+(\S+?):(\d+)"
+    r"\s+\(interface (\d+)\)")
+_ADDR = re.compile(r"^\S+\s+(Add|Rmv)\s+\S+\s+(\d+)\s+(\S+)\s+(\S+)\s+\d+\s*$")
+_ESC = re.compile(r"\\(\d{3}|.)")
+
+
+def unescape(name: str) -> str:
+    """dns-sd prints a service instance with ``\\DDD`` decimal escapes and
+    ``\\.`` for a literal dot."""
+    return _ESC.sub(lambda m: chr(int(m.group(1))) if m.group(1).isdigit()
+                    else m.group(1), name)
+
+
+def parse_browse(text: str) -> list[Browsed]:
+    """Instances from ``dns-sd -B``, in order, adds and removes."""
+    out = []
+    for line in text.splitlines():
+        m = _BROWSE.match(line)
+        if m:
+            out.append(Browsed(m.group(5), int(m.group(2)), m.group(1) == "Add"))
+    return out
+
+
+def live_instances(rows: list[Browsed], interface: int | None = None) -> list[str]:
+    """Instances still present after the adds and removes, on one interface
+    when given."""
+    seen: dict = {}
+    for r in rows:
+        if interface is not None and r.interface != interface:
+            continue
+        key = (r.instance, r.interface)
+        if r.added:
+            seen[key] = r
+        else:
+            seen.pop(key, None)
+    names = []
+    for inst, _ in seen:
+        if inst not in names:
+            names.append(inst)
+    return names
+
+
+def _txt(line: str) -> dict:
+    out = {}
+    for tok in line.split():
+        k, sep, v = tok.partition("=")
+        if sep and k:
+            out[k] = v
+    return out
+
+
+def parse_lookup(text: str) -> list[Resolved]:
+    """Hosts, ports and TXT records from ``dns-sd -L``. The TXT record is
+    the indented line after a ``can be reached at`` line."""
+    out = []
+    lines = text.splitlines()
+    for i, line in enumerate(lines):
+        m = _LOOKUP.match(line)
+        if not m:
+            continue
+        txt = {}
+        if i + 1 < len(lines) and lines[i + 1].startswith(" "):
+            txt = _txt(lines[i + 1])
+        out.append(Resolved(unescape(m.group(1)), m.group(2).rstrip("."), int(m.group(3)),
+                            int(m.group(4)), txt))
+    return out
+
+
+def parse_addresses(text: str) -> list[Address]:
+    """Addresses from ``dns-sd -G v4v6``. An IPv6 address keeps its
+    ``%interface`` scope; one with an unnamed scope is dropped."""
+    out = []
+    for line in text.splitlines():
+        m = _ADDR.match(line)
+        if not m or m.group(1) != "Add":
+            continue
+        addr = m.group(4)
+        if "%<" in addr:
+            continue
+        if ":" in addr:
+            host, _, scope = addr.partition("%")
+            addr = host.lower() + (f"%{scope}" if scope else "")
+        out.append(Address(m.group(3).rstrip("."), addr, int(m.group(2))))
+    return out
+
+
+def _run(args: list[str], seconds: float) -> str:
+    try:
+        done = subprocess.run([DNS_SD, "-t", str(max(int(seconds), 1)), *args],
+                              capture_output=True, text=True,
+                              timeout=seconds + 10)
+    except (OSError, subprocess.SubprocessError):
+        return ""
+    return done.stdout
+
+
+def browse(interface: str, seconds: float = 3.0) -> list[str]:
+    """Instance names of ``_gmlx._tcp`` on ``interface``."""
+    return [unescape(n) for n in live_instances(parse_browse(
+        _run(["-i", interface, "-B", SERVICE, DOMAIN], seconds)))]
+
+
+def resolve(instance: str, interface: str, seconds: float = 3.0) -> Resolved | None:
+    rows = parse_lookup(_run(["-i", interface, "-L", instance, SERVICE, DOMAIN], seconds))
+    return rows[0] if rows else None
+
+
+def addresses(host: str, interface: str, seconds: float = 3.0) -> list[Address]:
+    return parse_addresses(_run(["-i", interface, "-G", "v4v6", host], seconds))
+
+
+class Advertisement:
+    """A running ``dns-sd -R`` on one interface. Stop it with :meth:`stop`."""
+
+    def __init__(self, instance: str, port: int, interface: str, txt: dict):
+        args = [DNS_SD, "-i", interface, "-R", instance, SERVICE, DOMAIN, str(port),
+                *(f"{k}={v}" for k, v in sorted(txt.items()))]
+        self.proc = subprocess.Popen(args, stdin=subprocess.DEVNULL,
+                                     stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+    def stop(self) -> None:
+        if self.proc.poll() is None:
+            self.proc.terminate()
+            try:
+                self.proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                self.proc.kill()
+                self.proc.wait()
+
+
+def advertise(instance: str, port: int, interface: str, txt: dict) -> Advertisement | None:
+    try:
+        return Advertisement(instance, port, interface, txt)
+    except OSError:
+        return None
+
+
+# The Thunderbolt bridge.
+
+def parse_hardware_ports(text: str) -> dict[str, str]:
+    """``networksetup -listallhardwareports`` as hardware port -> device."""
+    out = {}
+    port = None
+    for line in text.splitlines():
+        if line.startswith("Hardware Port:"):
+            port = line.split(":", 1)[1].strip()
+        elif line.startswith("Device:") and port is not None:
+            out[port] = line.split(":", 1)[1].strip()
+            port = None
+    return out
+
+
+def thunderbolt_bridge() -> str | None:
+    """The device of the Thunderbolt Bridge hardware port, such as
+    ``bridge0``, or None."""
+    try:
+        done = subprocess.run([NETWORKSETUP, "-listallhardwareports"],
+                              capture_output=True, text=True, timeout=10)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    return parse_hardware_ports(done.stdout).get(BRIDGE_PORT)
+
+
+@dataclass(frozen=True)
+class InterfaceAddrs:
+    up: bool
+    ipv4: tuple
+    ipv6_link_local: tuple    # with their %interface scope
+
+
+def parse_ifconfig(text: str, interface: str) -> InterfaceAddrs:
+    """The state and addresses of one interface from ``ifconfig IF``."""
+    up = False
+    v4, v6 = [], []
+    for line in text.splitlines():
+        s = line.strip()
+        if line.startswith(f"{interface}:"):
+            m = re.search(r"flags=\w+<([^>]*)>", line)
+            up = bool(m and "UP" in m.group(1).split(",")
+                      and "RUNNING" in m.group(1).split(","))
+        elif s.startswith("inet "):
+            v4.append(s.split()[1])
+        elif s.startswith("inet6 "):
+            addr = s.split()[1]
+            if addr.lower().startswith("fe80:"):
+                if "%" not in addr:
+                    addr = f"{addr}%{interface}"
+                v6.append(addr.lower().replace(f"%{interface.lower()}", f"%{interface}"))
+    return InterfaceAddrs(up, tuple(v4), tuple(v6))
+
+
+def interface_addrs(interface: str) -> InterfaceAddrs:
+    try:
+        done = subprocess.run([IFCONFIG, interface], capture_output=True, text=True,
+                              timeout=10)
+    except (OSError, subprocess.SubprocessError):
+        return InterfaceAddrs(False, (), ())
+    if done.returncode != 0:
+        return InterfaceAddrs(False, (), ())
+    return parse_ifconfig(done.stdout, interface)

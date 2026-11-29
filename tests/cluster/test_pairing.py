@@ -1,0 +1,153 @@
+"""Pairing: codes, key derivation, the proofs, a pairing over loopback and
+the peer store's files. CPU only."""
+from __future__ import annotations
+
+import json
+import stat
+import time
+
+import pytest
+
+from gmlx.cluster import pairing
+from gmlx.cluster.errors import ClusterRemoteError, Status
+from gmlx.cluster.link import pair_with
+from gmlx.cluster.listener import LOOPBACK
+from gmlx.cluster.transport import TcpTransport
+
+
+def test_a_new_code_is_ten_unambiguous_characters():
+    for _ in range(20):
+        code = pairing.new_code()
+        assert len(code) == 10 and set(code) <= set(pairing.CODE_ALPHABET)
+    assert not set("ILOU") & set(pairing.CODE_ALPHABET)
+
+
+def test_a_typed_code_is_normalized():
+    assert pairing.normalize_code("k7qd-2mx9 pt") == "K7QD2MX9PT"
+    assert pairing.normalize_code("OIL0000000") == "0110000000"
+    for bad in ("K7QD2MX9P", "K7QD2MX9PTX", "K7QD2MX9P!"):
+        with pytest.raises(pairing.PairingError, match="10 letters"):
+            pairing.normalize_code(bad)
+
+
+def test_the_key_depends_on_the_code_and_the_waiting_node():
+    k = pairing.pair_key("K7QD2MX9PT", "node-a")
+    assert k == pairing.pair_key("k7qd-2mx9pt", "node-a") and len(k) == 32
+    assert k != pairing.pair_key("K7QD2MX9PV", "node-a")
+    assert k != pairing.pair_key("K7QD2MX9PT", "node-b")
+
+
+def test_a_proof_names_its_role_and_both_sides():
+    k = pairing.pair_key("K7QD2MX9PT", "s")
+    args = ("nc", "ns", "c", "s")
+    mac = pairing.proof(k, "client", *args)
+    assert pairing.verify(k, "client", *args, mac)
+    assert not pairing.verify(k, "server", *args, mac)
+    assert not pairing.verify(k, "client", "nc", "ns", "c", "x", mac)
+    assert not pairing.verify(pairing.pair_key("K7QD2MX9PV", "s"), "client", *args, mac)
+    assert not pairing.verify(k, "client", *args, None)
+
+
+def test_pairing_stores_one_key_on_both_sides(nodes):
+    a, b = nodes
+    on_a, on_b = a.home.find("beta"), b.home.find(a.home.node_id())
+    assert on_b is not None and on_b.name == "alpha"
+    assert on_a.node_id == b.home.node_id()
+    assert on_a.key == on_b.key and len(on_a.key_bytes()) == 32
+    assert on_b.host == LOOPBACK and b.listener.paired_record.node_id == a.home.node_id()
+
+
+def test_the_peer_store_is_private(nodes):
+    a, _ = nodes
+    assert stat.S_IMODE(a.home.peers_path.stat().st_mode) == 0o600
+    assert stat.S_IMODE(a.home.node_path.stat().st_mode) == 0o600
+    assert stat.S_IMODE(a.home.path.stat().st_mode) == 0o700
+
+
+def test_a_wrong_code_pairs_nothing(make_node):
+    a, b = make_node("alpha"), make_node("beta")
+    lst = b.listen()
+    lst.expect_pairing(pairing.pair_key("K7QD2MX9PT", b.home.node_id()), time.time() + 600)
+    with pytest.raises(ClusterRemoteError, match="does not match") as e:
+        pair_with(TcpTransport(), LOOPBACK, lst.port, "K7QD2MX9PV", mine=a.mine())
+    assert e.value.status == Status.E_AUTH
+    assert not lst.paired.is_set()
+    assert b.home.peers() == [] and a.home.peers() == []
+
+
+def test_pairing_without_a_waiting_code_is_refused(make_node):
+    a, b = make_node("alpha"), make_node("beta")
+    lst = b.listen()
+    with pytest.raises(ClusterRemoteError, match="no pairing is waiting"):
+        pair_with(TcpTransport(), LOOPBACK, lst.port, "K7QD2MX9PT", mine=a.mine())
+
+
+def test_an_expired_code_is_refused(make_node):
+    a, b = make_node("alpha"), make_node("beta")
+    lst = b.listen()
+    lst.expect_pairing(pairing.pair_key("K7QD2MX9PT", b.home.node_id()), time.time() - 1)
+    with pytest.raises(ClusterRemoteError, match="no pairing is waiting"):
+        pair_with(TcpTransport(), LOOPBACK, lst.port, "K7QD2MX9PT", mine=a.mine())
+
+
+def test_a_pairing_handed_over_in_pending_json_is_honored(make_node):
+    """The waiting command could not bind the port, so the listener of
+    another process reads the key from pending.json."""
+    a, b = make_node("alpha"), make_node("beta")
+    lst = b.listen()
+    b.home.write_pending(pairing.pair_key("K7QD2MX9PT", b.home.node_id()),
+                         time.time() + 600, name="laptop")
+    assert stat.S_IMODE(b.home.pending_path.stat().st_mode) == 0o600
+    pair_with(TcpTransport(), LOOPBACK, lst.port, "K7QD2MX9PT", mine=a.mine())
+    assert lst.paired.wait(10)
+    assert b.home.find("laptop").node_id == a.home.node_id()
+    assert b.home.pending() is None and not b.home.pending_path.exists()
+
+
+def test_an_expired_pending_file_is_ignored(tmp_path):
+    home = pairing.ClusterHome(tmp_path)
+    home.write_pending(b"k" * 32, time.time() - 1)
+    assert home.pending() is None
+
+
+def _rec(node_id, name):
+    return pairing.PeerRecord(node_id=node_id, name=name, key="00" * 32)
+
+
+def test_a_repaired_node_replaces_its_record_and_names_stay_unique(tmp_path):
+    home = pairing.ClusterHome(tmp_path)
+    home.add_peer(_rec("n1", "studio"))
+    assert home.add_peer(_rec("n2", "studio")).name == "studio-2"
+    home.add_peer(pairing.PeerRecord(node_id="n1", name="studio", key="11" * 32))
+    peers = {p.node_id: p for p in home.peers()}
+    assert len(peers) == 2 and peers["n1"].key == "11" * 32
+    assert home.remove_peer("studio-2").node_id == "n2"
+    assert home.remove_peer("n1").name == "studio"
+    assert home.remove_peer("studio") is None and not home.has_peers()
+
+
+def test_the_node_id_is_made_once(tmp_path):
+    home = pairing.ClusterHome(tmp_path)
+    nid = home.node_id()
+    assert len(nid) == 32 and pairing.ClusterHome(tmp_path).node_id() == nid
+
+
+def test_a_damaged_peer_store_is_an_error_not_an_empty_list(tmp_path):
+    home = pairing.ClusterHome(tmp_path)
+    tmp_path.mkdir(exist_ok=True)
+    home.peers_path.write_text("{not json")
+    with pytest.raises(pairing.PairingError, match="not JSON"):
+        home.peers()
+    assert not home.has_peers()
+    home.peers_path.write_text(json.dumps({"peers": [{"name": "x"}]}))
+    with pytest.raises(pairing.PairingError, match="does not parse"):
+        home.peers()
+
+
+def test_the_public_record_has_no_key():
+    assert "key" not in _rec("n1", "studio").public()
+
+
+def test_the_store_follows_xdg_data_home(tmp_path, monkeypatch):
+    monkeypatch.setenv("XDG_DATA_HOME", str(tmp_path))
+    assert pairing.ClusterHome().path == tmp_path / "gmlx" / "cluster"

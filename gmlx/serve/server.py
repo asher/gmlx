@@ -2929,6 +2929,10 @@ def _dump_cfg_yaml(cfg: ServerCfg) -> str:
         if m.pop("speculative_auto") and m.get("speculative"):
             m["speculative"] = "auto"
         m["adapters"] = [{"path": p, "strength": st} for p, st in m["adapters"]]
+        cl = {k: list(v) if isinstance(v, tuple) else v
+              for k, v in (m["cluster"] or {}).items() if v not in (None, (), [])}
+        cl["split"] = cl.get("split") or cfg.cluster.split
+        m["cluster"] = cl["split"] if len(cl) == 1 else cl
         models[mid] = m
     images = {}
     for iid, m in d.pop("image_models").items():
@@ -2954,7 +2958,8 @@ def _dump_cfg_yaml(cfg: ServerCfg) -> str:
            "discover": d.pop("discover"), "talk": talk,
            "launch": d.pop("launch"),
            "assistant": d.pop("assistant"),
-           "theme": d.pop("theme"), "themes": d.pop("themes")}
+           "theme": d.pop("theme"), "themes": d.pop("themes"),
+           "cluster": d.pop("cluster")}
     assert not d, f"ServerCfg fields missing from --print-config: {sorted(d)}"
     body = yaml.safe_dump(doc, sort_keys=False, default_flow_style=False,
                           width=2 ** 16)

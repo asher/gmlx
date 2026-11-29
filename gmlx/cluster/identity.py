@@ -1,0 +1,190 @@
+"""Who a node is, and which GGUF a model is.
+
+A node's HELLO names its protocol, its gmlx, mlx-kquant and mlx versions, a
+hash of its gmlx source, its chip and its RAM. Two nodes with different
+versions never link. Two with the same versions and different source link
+only under ``GMLX_CLUSTER_ALLOW_SKEW=1``: the source hash covers every
+``.py`` file of the installed gmlx package, the tensor name remap and the
+copied model code among them, and those decide which tensors a segment
+holds and what its layers compute.
+
+A GGUF's identity is a sha256 of its tensor table, its shard sizes and
+sixteen 64 KiB probes of its data, so two Macs can tell they hold the same
+file without reading all of it.
+"""
+from __future__ import annotations
+
+import functools
+import hashlib
+import os
+import re
+import socket
+import subprocess
+from pathlib import Path
+
+from .errors import Status
+from .protocol import PROTO
+
+SKEW_ENV = "GMLX_CLUSTER_ALLOW_SKEW"
+PROBES = 16
+PROBE_BYTES = 64 << 10
+
+
+@functools.lru_cache(maxsize=1)
+def source_hash() -> str:
+    """sha256 over the path and sha256 of every ``.py`` file of the
+    installed gmlx package. Computed once per process."""
+    import gmlx
+
+    root = Path(gmlx.__file__).resolve().parent
+    return source_hash_of(root)
+
+
+def source_hash_of(root: Path) -> str:
+    h = hashlib.sha256()
+    files = sorted(p for p in root.rglob("*.py") if "__pycache__" not in p.parts)
+    for p in files:
+        rel = p.relative_to(root).as_posix()
+        digest = hashlib.sha256(p.read_bytes()).hexdigest()
+        h.update(f"{rel}\0{digest}\n".encode())
+    return h.hexdigest()
+
+
+def _dist_version(dist: str) -> str:
+    from importlib import metadata
+
+    try:
+        return metadata.version(dist)
+    except metadata.PackageNotFoundError:
+        return "unknown"
+
+
+@functools.lru_cache(maxsize=1)
+def versions() -> dict:
+    import gmlx
+
+    return {"gmlx": gmlx.__version__, "kq": _dist_version("mlx-kquant"),
+            "mlx": _dist_version("mlx")}
+
+
+def _sysctl(name: str) -> str:
+    try:
+        out = subprocess.run(["/usr/sbin/sysctl", "-n", name], capture_output=True,
+                             text=True, timeout=5)
+    except (OSError, subprocess.SubprocessError):
+        return ""
+    return out.stdout.strip() if out.returncode == 0 else ""
+
+
+@functools.lru_cache(maxsize=1)
+def chip() -> str:
+    return _sysctl("machdep.cpu.brand_string") or "unknown"
+
+
+def ram_bytes() -> int:
+    try:
+        return int(os.sysconf("SC_PHYS_PAGES") * os.sysconf("SC_PAGE_SIZE"))
+    except (ValueError, OSError):
+        return 0
+
+
+_NAME_RUN = re.compile(r"[^a-z0-9]+")
+
+
+def clean_name(text: str) -> str:
+    """A node name as the CLI takes it: lowercase letters, digits and
+    single dashes."""
+    return _NAME_RUN.sub("-", str(text).lower()).strip("-")[:63]
+
+
+def default_name() -> str:
+    """This Mac's computer name as a node name."""
+    name = ""
+    try:
+        out = subprocess.run(["/usr/sbin/scutil", "--get", "ComputerName"],
+                             capture_output=True, text=True, timeout=5)
+        if out.returncode == 0:
+            name = out.stdout.strip()
+    except (OSError, subprocess.SubprocessError):
+        name = ""
+    return clean_name(name or socket.gethostname().split(".")[0]) or "mac"
+
+
+def node_info(node_id: str, name: str) -> dict:
+    """The HELLO fields of this node, without the nonce."""
+    return {"proto": PROTO, "node_id": node_id, "name": name, **versions(),
+            "source": source_hash(), "chip": chip(), "ram": ram_bytes()}
+
+
+_VERSION_FIELDS = (("proto", "cluster protocol"), ("gmlx", "gmlx"),
+                   ("kq", "mlx-kquant"), ("mlx", "mlx"))
+
+
+def allow_skew() -> bool:
+    return os.environ.get(SKEW_ENV, "").strip().lower() in ("1", "true", "yes", "on")
+
+
+def hello_refusal(mine: dict, theirs: dict, *, skew_ok: bool | None = None
+                  ) -> tuple[Status, str] | None:
+    """Why this node refuses a peer's HELLO, or None. The message names both
+    sides."""
+    me = mine.get("name") or "this Mac"
+    them = theirs.get("name") or "the peer"
+    for key, label in _VERSION_FIELDS:
+        a, b = mine.get(key), theirs.get(key)
+        if str(a) != str(b):
+            return (Status.E_VERSION,
+                    f"{label} {b} on {them}, {a} on {me}; install the same "
+                    "releases on every Mac in the cluster")
+    if skew_ok is None:
+        skew_ok = allow_skew()
+    if mine.get("source") != theirs.get("source") and not skew_ok:
+        return (Status.E_SKEW,
+                f"gmlx {mine.get('gmlx')} on {them} and on {me} has different "
+                f"source files; install the same gmlx tree on both, or set "
+                f"{SKEW_ENV}=1 on both to link anyway")
+    return None
+
+
+def gguf_identity(path: str) -> str:
+    """sha256 of the tensor table, the shard sizes and sixteen 64 KiB data
+    probes of a (possibly split) GGUF."""
+    from gmlx.load.headerscan import scan_gguf
+    from gmlx.load.preflight import find_split_shards
+
+    shards = find_split_shards(path)
+    h = hashlib.sha256(b"gmlx-gguf-identity-v1\n")
+    spans = []
+    for shard in shards:
+        scan = scan_gguf(shard, array_limit=0)
+        h.update(f"shard {scan.size} {scan.n_tensors}\n".encode())
+        for t in scan.tensors:
+            shape = ",".join(str(d) for d in t.shape)
+            h.update(f"{t.name}\0{t.type_name}\0{shape}\0{t.offset}\0{t.nbytes}\n".encode())
+        if scan.size > scan.data_offset:
+            spans.append((shard, scan.data_offset, scan.size))
+    total = sum(end - start for _, start, end in spans)
+    for i in range(PROBES if total else 0):
+        at = (total - PROBE_BYTES) * i // max(PROBES - 1, 1) if total > PROBE_BYTES else 0
+        h.update(_probe(spans, max(at, 0)))
+    return h.hexdigest()
+
+
+def _probe(spans, at: int) -> bytes:
+    """``PROBE_BYTES`` from logical data offset ``at`` across the shards'
+    data sections."""
+    out = bytearray()
+    want = PROBE_BYTES
+    for shard, start, end in spans:
+        n = end - start
+        if at >= n:
+            at -= n
+            continue
+        with open(shard, "rb") as f:
+            f.seek(start + at)
+            out += f.read(min(want, n - at))
+        want = PROBE_BYTES - len(out)
+        at = 0
+        if not want:
+            break
+    return bytes(out)

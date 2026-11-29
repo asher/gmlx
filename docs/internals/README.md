@@ -27,6 +27,8 @@ setup is in the [contributing guide](../../CONTRIBUTING.md).
   replies, and how the server plans their memory.
 - [Image step routes](image-steps.md): The contract that lets a sampler in
   another program, such as ComfyUI, run an image model one step at a time.
+- [Cluster internals](cluster.md): The link between paired Macs, its
+  frames, handshake and deadlines.
 
 ## Working on gmlx
 

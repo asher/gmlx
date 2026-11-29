@@ -134,6 +134,7 @@ nav:
           - lfm3.md
           - nemotron-transcribe.md
           - streaming.md
+          - cluster.md
           - long-context.md
           - lora.md
           - distill.md
@@ -180,4 +181,5 @@ nav:
       - internals/distill.md
       - internals/image-serving.md
       - internals/image-steps.md
+      - internals/cluster.md
       - Contributing: https://github.com/asher/gmlx/blob/main/CONTRIBUTING.md

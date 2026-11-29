@@ -1,0 +1,124 @@
+# Cluster internals
+
+The `gmlx/cluster` package links paired Macs and splits a model's layers
+between them. [Clusters](../cluster.md) is the user guide. This page
+covers the link: the frame format, the handshake, the deadlines and the
+peer store.
+
+## Modules
+
+| Module | Holds |
+|--------|-------|
+| `errors.py` | The status codes of a reply and the exceptions a link raises |
+| `protocol.py` | Frame encode and decode, ops, flags, tensor descriptors, the stats block. Bytes only, no sockets and no MLX at import. |
+| `transport.py` | `Transport`, `Conn` and `ServerSocket`, and `TcpTransport` over them |
+| `link.py` | `Link`: one authenticated connection with its deadlines, and the client side of the handshake |
+| `listener.py` | `Listener`: the cluster port, the server side of the handshake, PING and STAT |
+| `identity.py` | This Mac's HELLO fields, the source hash, the version check and a GGUF's identity |
+| `pairing.py` | Pairing codes, key derivation and proofs, and the peer store |
+| `discovery.py` | `dns-sd` browse, resolve and advertise, and the Thunderbolt Bridge's addresses |
+| `cli.py` | `gmlx cluster` |
+
+## Frames
+
+A frame is little-endian:
+
+1. A 48-byte header, `<4sHHHHIIiQIIQ`: the magic `GMXC`, the protocol
+   version, op, flags, tensor count, sequence number, model id, status,
+   handle, meta length, aux and payload length.
+2. A 32-byte descriptor per tensor, `<BBH6II`: dtype, ndim, role and up
+   to six dims.
+3. A 64-byte stats block, `<7Q2I`, when `HAS_STATS` is set: receive and
+   send times, compute and queue time, headroom, cache and wired bytes,
+   tokens and rows.
+4. UTF-8 JSON meta, when `HAS_META` is set.
+5. The tensors' bytes in descriptor order.
+
+A reply carries the request's op with bit `0x8000` set and echoes its
+sequence number. A reply that does not echo both closes the link. A
+handle carries the epoch of the listener that issued it in its high 16
+bits, so a follower can refuse a handle from before its restart with
+`E_STALE`.
+
+numpy has no bfloat16, so a bfloat16 tensor travels as its uint16 bits
+and becomes bfloat16 again when it turns into an MLX array.
+
+| Flag | Value | Meaning |
+|------|-------|---------|
+| `HAS_META` | 1 | JSON meta follows the descriptors |
+| `HAS_STATS` | 2 | The stats block follows the descriptors |
+| `NO_REPLY` | 4 | The sender reads no reply, as for a cache free |
+| `CONTINUE` | 8 | A keepalive of a long request, with its state and byte count in meta |
+| `RELAY` | 16 | Reserved for follower to follower relay |
+| `RDMA_PAYLOAD` | 32 | Reserved for a payload sent over RDMA |
+| `DRAINING` | 64 | The sender is freeing this model to make room |
+
+## Handshake
+
+1. The client connects and sends HELLO with its node id, name, versions,
+   source hash, chip, RAM and a nonce.
+2. The listener refuses unequal versions with `E_VERSION` and unequal
+   source with `E_SKEW`, unless `GMLX_CLUSTER_ALLOW_SKEW` is set on its
+   side. It refuses a node id that is not paired with `E_AUTH`. Otherwise
+   it replies with its own fields, a nonce, and its epoch in aux.
+3. The client checks the same versions, checks that the node id that
+   answered is the one it paired, and sends AUTH with an HMAC-SHA256
+   proof over both nonces and both node ids.
+4. The listener checks the proof and replies with its own proof, which the
+   client checks.
+
+Before AUTH a frame carries no tensors and at most 64 KiB of meta, and
+only HELLO and AUTH are read.
+
+Pairing rides the same two ops with `purpose: pair` in HELLO. The waiting
+Mac derives a key from the code with scrypt, salted with its own node id,
+and the joining Mac derives the same key once HELLO's reply names that
+node id. Both prove it as above. The key each keeps is an HMAC of that key
+over both nonces, so the code itself never leaves either Mac. When the
+cluster port on the waiting Mac is held by another gmlx process, `gmlx
+cluster pair` writes the derived key to `pending.json` for that listener,
+with its expiry, and reads the result back from the peer store.
+
+## Deadlines
+
+| Op | Deadline |
+|----|----------|
+| Connect | 3 s |
+| HELLO, AUTH, PING, STAT, BYE | 5 s |
+| LOAD and the file ops | `timeout_s` without a frame or without progress, and `load_queue_timeout_s` in the queued state |
+| FORWARD | `forward_timeout_s` in all, and `timeout_s` without a frame |
+| UNLOAD, LEDGER and the cache ops | `timeout_s` |
+
+A long request stays alive on CONTINUE frames, sent every 2 s, whose
+meta carries a state (`queued`, `loading`, `writing` or `running`) and a
+byte count. A count that grows or a change of state is progress. A socket
+error or a missed deadline closes the link and raises
+`ClusterLinkError`. A reply with a nonzero status raises
+`ClusterRemoteError`. The statuses `E_AUTH`, `E_VERSION`, `E_SKEW`,
+`E_PROTO` and `E_EVICTED` also close the link.
+
+## Peer store
+
+`ClusterHome` keeps three files under `$XDG_DATA_HOME/gmlx/cluster/`,
+each written atomically at mode 0600 under a file lock:
+
+| File | Holds |
+|------|-------|
+| `node.json` | This Mac's node id, made on first use |
+| `peers.json` | One record per paired Mac: node id, name, key, last address and port |
+| `pending.json` | A pairing waiting for a listener in another process |
+
+A listener records the address each paired Mac last connected from, so
+`gmlx cluster status` finds it after its link-local address changes.
+
+## Binding
+
+`bind: thunderbolt` binds the Thunderbolt Bridge's IPv4 address and its
+IPv6 link-local address, found through `networksetup` and `ifconfig`, and
+loopback. Other link-local interfaces are never bound. An interface name
+binds that interface's addresses, and an address binds itself, each with
+loopback. When the port is taken, the listener logs one line and the
+cluster is off in that process.
+
+Tests bind loopback on port 0, and they parse canned `dns-sd` output
+without advertising.

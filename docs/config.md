@@ -100,6 +100,7 @@ Every block is optional. A server needs models, from `models` or from a
 | [`talk`](#voice) | The voice client's model, voice, wake phrase and listening thresholds |
 | [`assistant`](#assistant) | Tool servers and long-term memory of the built-in assistant |
 | [`launch`](#launch) | How `gmlx launch` runs clients in containers |
+| [`cluster`](#cluster) | This Mac's part in a cluster of Macs that split one model |
 | [`theme`, `themes`](#chat-themes) | Colors of the terminal chat |
 
 A key is named by its full path, such as `server.port`. `models.*.pin`
@@ -146,6 +147,7 @@ keeps running. `gmlx sync-models` removes such entries.
 | <a id="modelspin"></a>`pin` | `false` | Load at start and stay loaded. Only `POST /unload` unloads a pinned model. |
 | <a id="modelsttl_s"></a>`ttl_s` | `server.defaults.ttl_s` | Seconds without a request before the model unloads. `null` or `0` turns off the timeout. |
 | <a id="modelsstream"></a>`stream` | none | Run a model larger than memory. `experts` streams the routed experts from disk, `cpu` runs the whole model on the CPU. |
+| <a id="modelscluster"></a>`cluster` | `auto` | Split the model across [paired Macs](#cluster): `auto`, `never`, `always`, or a mapping that also pins the Macs and the cuts |
 
 Each drafter has its own default `speculative_width_cap`, which
 [Several requests at once](speculative-decoding.md#several-requests-at-once)
@@ -1016,6 +1018,60 @@ the client keys `image`, `build`, `seed` and `assistants`. The table lists
 [the source folder](launch-agents.md#the-source-folder),
 [what the agent gets](launch-agents.md#what-the-agent-gets) and
 [a browser interface](launch-agents.md#a-browser-interface).
+
+## Cluster
+
+The `cluster` block sets this Mac's part in a cluster: Macs joined by a
+Thunderbolt cable and paired with `gmlx cluster pair`, which split the
+layers of a model too big for one of them. [Clusters](cluster.md) is the
+guide. A Mac with no peer paired ignores the block, and every key has a
+default, so most setups leave it out.
+
+```yaml
+cluster:
+  name: studio
+  port: 8790
+  bind: thunderbolt
+  timeout_s: 60
+models:
+  big:
+    path: Big-Model-Q4_K_M.gguf
+    cluster:
+      split: always
+      nodes: [studio, laptop]
+      cuts: [40]
+```
+
+| Key | Default | Meaning |
+|-----|---------|---------|
+| <a id="clusterenabled"></a>`enabled` | on when a Mac is paired | Run the cluster port in this process. `false` keeps a paired Mac out of every cluster. |
+| <a id="clustername"></a>`name` | the computer name | This Mac's name in `gmlx cluster status` on the other Macs, in lowercase letters, digits and dashes |
+| <a id="clusterport"></a>`port` | `8790` | TCP port of the cluster link. When another process holds it, the cluster is off in this one, with one log line. |
+| <a id="clusterbind"></a>`bind` | `thunderbolt` | Where the port listens: `thunderbolt` for the Thunderbolt bridge, `loopback`, an interface name such as `en0`, or one address. Loopback is always bound as well. |
+| <a id="clusterdiscover"></a>`discover` | `true` | Offer this Mac on the Thunderbolt bridge while `gmlx cluster pair` waits, so the other Mac finds it without an address |
+| <a id="clustertransport"></a>`transport` | `tcp` | How tensors cross the cable. `tcp` is the only one so far. |
+| <a id="clustersplit"></a>`split` | `auto` | The default of every model's `cluster` key |
+| <a id="clusterreserve_gb"></a>`reserve_gb` | `0` | Memory this Mac keeps back from what it offers to the other Macs |
+| <a id="clustertimeout_s"></a>`timeout_s` | `60` | Seconds a cache request may take, and seconds without progress before a model load or file transfer fails |
+| <a id="clusterforward_timeout_s"></a>`forward_timeout_s` | `300` | Most seconds one forward pass on another Mac may take |
+| <a id="clusterload_queue_timeout_s"></a>`load_queue_timeout_s` | `600` | Most seconds a model load waits in another Mac's queue before it starts |
+| <a id="clusterdrain_wait_s"></a>`drain_wait_s` | `120` | Seconds a load on this Mac waits for a busy part of another Mac's model to finish and free its memory |
+| <a id="clusterpush_dir"></a>`push_dir` | the first `server.model_dirs` folder | Folder that receives the GGUFs another Mac sends |
+| <a id="clusterpush_reserve_gb"></a>`push_reserve_gb` | `20` | Free disk space, in GB, that a received file must leave |
+
+A model's `cluster` key takes `auto`, `never` or `always`, or a mapping
+of these keys:
+
+| Key | Default | Meaning |
+|-----|---------|---------|
+| <a id="modelsclustersplit"></a>`split` | `cluster.split` | `auto` splits only a model that does not fit this Mac, `never` keeps it on this Mac, `always` splits it or fails to load |
+| <a id="modelsclusternodes"></a>`nodes` | the plan's | The Macs to use, by name, this Mac first |
+| <a id="modelsclustercuts"></a>`cuts` | the plan's | The layer each Mac after the first starts at, in rising order |
+| <a id="modelsclusterctx"></a>`ctx` | the model's context | Context length the plan reserves KV for |
+| <a id="modelsclusterwidth"></a>`width` | `1` | Requests at once the plan reserves KV for |
+
+`cluster: false` means `never`. `nodes` and `cuts` under `split: never`
+are an error, and with both set there is one cut fewer than nodes.
 
 ## Chat themes
 

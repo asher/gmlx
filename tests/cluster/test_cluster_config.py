@@ -1,0 +1,140 @@
+"""The cluster config keys: defaults, validation, the effect on a model's
+load signature, the print-config round trip and when the cluster is on.
+CPU only."""
+from __future__ import annotations
+
+import pytest
+
+import gmlx.cluster as cluster
+from gmlx.cluster import pairing
+from gmlx.config import ClusterCfg, ConfigError, ModelClusterCfg, build_config, \
+    resolve_model
+
+
+def _doc(**model):
+    return {"models": {"m": {"path": "/abs/m.gguf", **model}}}
+
+
+def _resolved(doc):
+    return resolve_model("m", build_config(doc))
+
+
+def test_no_cluster_key_leaves_the_load_signature_alone():
+    cfg = build_config(_doc())
+    assert cfg.cluster == ClusterCfg() and cfg.models["m"].cluster is None
+    r = resolve_model("m", cfg)
+    assert r.cluster is None
+    assert not any(isinstance(p, tuple) and p[:1] == ("cluster",)
+                   for p in r.load_signature())
+
+
+@pytest.mark.parametrize("value", ["auto", {"split": "auto"}, {}])
+def test_an_explicit_auto_keeps_the_same_signature(value):
+    assert _resolved(_doc(cluster=value)).load_signature() == \
+        _resolved(_doc()).load_signature()
+
+
+@pytest.mark.parametrize("value, want", [
+    ("never", ModelClusterCfg(split="never")),
+    (False, ModelClusterCfg(split="never")),
+    ("always", ModelClusterCfg(split="always")),
+    ({"nodes": ["studio", "laptop"], "cuts": [40]},
+     ModelClusterCfg(split="auto", nodes=("studio", "laptop"), cuts=(40,))),
+    ({"split": "always", "cuts": "40,62", "ctx": 32768, "width": 2},
+     ModelClusterCfg(split="always", cuts=(40, 62), ctx=32768, width=2)),
+])
+def test_a_model_cluster_key_forks_the_signature(value, want):
+    r = _resolved(_doc(cluster=value))
+    assert r.cluster == want
+    assert r.load_signature() != _resolved(_doc()).load_signature()
+
+
+def test_the_server_split_is_every_model_s_default():
+    doc = {**_doc(), "cluster": {"split": "never"}}
+    assert _resolved(doc).cluster == ModelClusterCfg(split="never")
+    doc = {**_doc(cluster="auto"), "cluster": {"split": "never"}}
+    assert _resolved(doc).cluster is None
+
+
+@pytest.mark.parametrize("value, match", [
+    (True, "ambiguous"),
+    ("sometimes", "not one of"),
+    ({"cuts": [40, 30]}, "must rise"),
+    ({"cuts": [0]}, "above 0"),
+    ({"split": "never", "nodes": ["a"]}, "no effect"),
+    ({"nodes": ["a", "b"], "cuts": [10, 20]}, "take 1 cut"),
+    ({"nodes": ["a", "a"]}, "named twice"),
+    ({"width": 0}, "above 0"),
+    ({"layers": 3}, "layers"),
+    (5, "expected auto"),
+])
+def test_a_bad_model_cluster_key_is_refused(value, match):
+    with pytest.raises(ConfigError, match=match):
+        build_config(_doc(cluster=value))
+
+
+def test_pins_under_a_server_never_are_refused():
+    with pytest.raises(ConfigError, match="cluster.split: never"):
+        build_config({**_doc(cluster={"cuts": [10]}), "cluster": {"split": "never"}})
+
+
+@pytest.mark.parametrize("block, match", [
+    ({"name": "Mac Studio"}, "not a node name"),
+    ({"port": 70000}, "not a TCP port"),
+    ({"transport": "rdma"}, "not available"),
+    ({"timeout_s": 0}, "above 0"),
+    ({"reserve_gb": -1}, "at least 0"),
+    ({"enabled": "yes"}, "true or false"),
+    ({"discover": 1}, "true or false"),
+    ({"bind": ""}, "thunderbolt"),
+    ({"prot": 8790}, "prot"),
+])
+def test_a_bad_cluster_block_is_refused(block, match):
+    with pytest.raises(ConfigError, match=match):
+        build_config({**_doc(), "cluster": block})
+
+
+def test_the_cluster_block_parses():
+    cfg = build_config({**_doc(), "cluster": {
+        "enabled": True, "name": "studio", "port": 9000, "bind": "loopback",
+        "discover": False, "split": "always", "reserve_gb": 4, "timeout_s": 30,
+        "forward_timeout_s": 120, "load_queue_timeout_s": 900, "drain_wait_s": 0,
+        "push_dir": "/models", "push_reserve_gb": 50}})
+    assert cfg.cluster == ClusterCfg(
+        enabled=True, name="studio", port=9000, bind="loopback", discover=False,
+        split="always", reserve_gb=4.0, timeout_s=30.0, forward_timeout_s=120.0,
+        load_queue_timeout_s=900.0, drain_wait_s=0.0, push_dir="/models",
+        push_reserve_gb=50.0)
+
+
+def test_cluster_settings_round_trip_through_print_config():
+    import yaml
+
+    from gmlx.serve import server as srv
+
+    doc = {"models": {"a": {"path": "/abs/a.gguf"},
+                      "b": {"path": "/abs/b.gguf", "cluster": "never"},
+                      "c": {"path": "/abs/c.gguf",
+                            "cluster": {"nodes": ["x", "y"], "cuts": [12], "ctx": 4096}}},
+           "cluster": {"name": "studio", "timeout_s": 30}}
+    cfg = build_config(doc)
+    dumped = yaml.safe_load(srv._dump_cfg_yaml(cfg))
+    assert dumped["models"]["a"]["cluster"] == "auto"
+    assert dumped["models"]["b"]["cluster"] == "never"
+    assert dumped["models"]["c"]["cluster"] == {"nodes": ["x", "y"], "cuts": [12],
+                                                "ctx": 4096, "split": "auto"}
+    again = build_config(dumped)
+    assert again.cluster == cfg.cluster
+    for mid in ("a", "b", "c"):
+        assert resolve_model(mid, again).cluster == resolve_model(mid, cfg).cluster
+
+
+def test_the_cluster_is_on_only_when_a_peer_is_paired(tmp_path, monkeypatch):
+    home = pairing.ClusterHome(tmp_path)
+    assert not cluster.enabled(ClusterCfg(), home)
+    assert cluster.enabled(ClusterCfg(enabled=True), home)
+    home.add_peer(pairing.PeerRecord(node_id="n1", name="studio", key="00"))
+    assert cluster.enabled(ClusterCfg(), home)
+    assert not cluster.enabled(ClusterCfg(enabled=False), home)
+    monkeypatch.setenv("GMLX_CLUSTER", "0")
+    assert not cluster.enabled(ClusterCfg(enabled=True), home)
