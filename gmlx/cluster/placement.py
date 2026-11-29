@@ -82,7 +82,8 @@ class Offer:
 @dataclass(frozen=True)
 class Pins:
     """Placement fixed by config or the command line: the Macs by name,
-    this Mac first, and the layer each Mac after the first starts at."""
+    this Mac first and at least one paired Mac after it, and the layer
+    each Mac after the first starts at."""
 
     nodes: tuple[str, ...] = ()
     cuts: tuple[int, ...] = ()
@@ -131,7 +132,9 @@ class Placement:
 @dataclass(frozen=True)
 class Plan:
     """A placement and the reason for each choice. ``kind`` is local (the
-    model stays on this Mac, whether or not it fits) or split."""
+    model stays on this Mac, whether or not it fits) or split. A split
+    always has two Macs or more: this Mac first, holding layer 0 on, and
+    at least one paired Mac holding layers after a cut."""
 
     kind: str
     placements: tuple[Placement, ...]
@@ -141,6 +144,12 @@ class Plan:
     thin: bool = False
     est_token_s: float | None = None
     reasons: tuple[str, ...] = ()
+
+    def __post_init__(self):
+        if self.kind == KIND_SPLIT and (len(self.placements) < 2
+                                        or self.placements[0].start != 0):
+            raise ValueError("a split places layer 0 on this Mac and the rest on at least "
+                             "one other Mac")
 
     @property
     def cuts(self) -> tuple[int, ...]:
@@ -292,6 +301,10 @@ def plan_split(layer_costs: LayerCosts, spec: ClusterSpec, offers: Sequence[Offe
     if layer_costs.n_layers != spec.n_layers:
         raise ValueError(f"costs for {layer_costs.n_layers} layers, and the model has "
                          f"{spec.n_layers}")
+    pins = pins or Pins()
+    if len(pins.nodes) == 1:
+        raise ValueError(f"the pinned nodes name only {pins.nodes[0]}: a split takes this "
+                         "Mac first and at least one paired Mac")
     offers = list(offers)
     mine = [o for o in offers if o.local]
     if len(mine) != 1:
@@ -321,7 +334,6 @@ def plan_split(layer_costs: LayerCosts, spec: ClusterSpec, offers: Sequence[Offe
     if not peers:
         return local(whole.fits, *reasons, "no paired Mac offers room")
 
-    pins = pins or Pins()
     if pins.nodes:
         if pins.nodes[0] != me.name:
             return local(whole.fits, *reasons, f"the pinned nodes start with "
@@ -485,10 +497,14 @@ def layer_costs_of(gguf_path: str, spec: ClusterSpec, *, ctx: int, width: int = 
         for t in scan_gguf(shard, array_limit=0).tensors:
             b = block_of(t.name)
             if b is not None:
-                if b < n:
-                    weights[b] += int(t.nbytes)
+                # Each charge matches Segment.holds: an extra tensor on every
+                # node, a trunk block on the node of its layer. A block past
+                # the trunk (an MTP or nextn head) is read by no segment, so
+                # a split model runs without it and no node pays for it.
                 if _matches(t.name, spec.segment_extra_tensors):
                     extra += int(t.nbytes)
+                elif b < n:
+                    weights[b] += int(t.nbytes)
             elif _matches(t.name, edge):
                 head += int(t.nbytes)
             else:

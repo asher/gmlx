@@ -10,7 +10,8 @@ import pytest
 
 from gmlx.cluster import cli, placement, segment
 from gmlx.cluster.contract import ClusterSpec
-from gmlx.cluster.placement import LayerCosts, Offer, Pins, Profile, plan_split
+from gmlx.cluster.placement import LayerCosts, Offer, Pins, Placement, Plan, Profile, \
+    plan_split
 
 GB = 10**9
 
@@ -212,6 +213,23 @@ def test_a_peer_offer_is_quoted_or_estimated_from_its_ram():
     assert plan.placements[1].estimated
 
 
+def test_a_split_always_has_this_mac_at_layer_0_and_another_mac():
+    here = Placement("alpha", 0, 60, 1, 1, 2, 10)
+    there = Placement("beta", 30, 60, 1, 1, 2, 10)
+    Plan("split", (Placement("alpha", 0, 30, 1, 1, 2, 10), there), 1000, 1, True)
+    for placements in ((here,), (there, here)):
+        with pytest.raises(ValueError, match="layer 0 on this Mac"):
+            Plan("split", placements, 1000, 1, True)
+    assert Plan("local", (here,), 1000, 1, True).nodes == ("alpha",)
+
+
+def test_one_pinned_node_is_refused():
+    with pytest.raises(ValueError, match="only alpha"):
+        _plan([_me(10), _peer("beta", 500)], pins=Pins(("alpha",)))
+    with pytest.raises(ValueError, match="only alpha"):
+        _plan([_me(10)], pins=Pins(("alpha",)), policy="never")
+
+
 # From a GGUF.
 
 @pytest.fixture(scope="module")
@@ -221,6 +239,35 @@ def llama(tmp_path_factory):
     path = str(tmp_path_factory.mktemp("plan") / "llama.gguf")
     _mint_tiny_llama(path, untied=True, layers=4)
     return path
+
+
+@pytest.fixture(scope="module")
+def llama_mtp(tmp_path_factory):
+    """Four trunk layers and one MTP block, ``blk.4``, past them."""
+    from test_loader_api import _mint_tiny_llama
+
+    path = str(tmp_path_factory.mktemp("plan") / "llama-mtp.gguf")
+    _mint_tiny_llama(path, untied=True, layers=5, nextn=1)
+    return path
+
+
+def test_each_mac_is_priced_for_what_it_loads_and_an_mtp_block_for_none(llama_mtp):
+    """A segment reads no block past the trunk, so a split model runs
+    without its MTP head, and no Mac pays for it."""
+    from gmlx.load.headerscan import scan_gguf
+
+    _model_type, spec = placement.model_spec(llama_mtp)
+    assert spec.n_layers == 4
+    costs = placement.layer_costs_of(llama_mtp, spec, ctx=64)
+    tensors = scan_gguf(llama_mtp, array_limit=0).tensors
+    mtp = {t.name for t in tensors if segment.block_of(t.name) == 4}
+    assert mtp
+    pr = placement._Pricer(costs, 64, 1, None)
+    for cuts in ((2,), (1, 3)):
+        for seg in segment.split(spec, cuts):
+            reads = sum(t.nbytes for t in tensors if seg.holds(t.name))
+            assert pr.weights(seg.start, seg.end, seg.on_coordinator) == reads
+            assert mtp <= set(segment.wire_skip([llama_mtp], seg))
 
 
 def test_a_gguf_is_priced_from_its_header(llama):
@@ -311,6 +358,8 @@ def test_cluster_plan_leaves_out_a_mac_that_is_down(llama, paired, monkeypatch, 
     (["--nodes", "beta,alpha"], "the first node is this Mac, alpha"),
     (["--nodes", "alpha,zeta"], "zeta is not a paired Mac"),
     (["--nodes", "alpha,beta", "--cuts", "1,2"], "2 nodes take 1 cut"),
+    (["--nodes", "alpha"], "at least one paired Mac, got only alpha; name two or more"),
+    (["--nodes", "alpha", "--cuts", "2"], "at least one paired Mac"),
 ])
 def test_cluster_plan_refuses_bad_flags(llama, paired, capsys, argv, err):
     cfg, _rooms = paired
