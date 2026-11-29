@@ -123,9 +123,9 @@ class _OracleDrafter(HyV4DFly2Drafter):
         self._prompt_len = 0
 
     def draft_block(self, last_bonus, hidden, cache, block_size, sampler,
-                    token_dtype=mx.int32, greedy=False, stash=None):
+                    token_dtype=mx.int32, greedy=False, stash=None, **kw):
         tok = super().draft_block(last_bonus, hidden, cache, block_size,
-                                  sampler, token_dtype, greedy, stash)
+                                  sampler, token_dtype, greedy, stash, **kw)
         n = int(tok.shape[1])
         # The anchor sits at the cache offset; the engine drew the first
         # generated token itself, at the prompt's end.
@@ -178,6 +178,52 @@ def test_greedy_dfly2_decode_gives_the_plain_tokens_as_drafts_hold_in_part():
     # Rounds that keep all six drafts and rounds cut short by a miss.
     assert BLOCK - 1 in accepts
     assert len(set(accepts)) >= 3
+
+
+CUT_FLOOR = 0.05
+
+
+def test_a_row_floor_cuts_blocks_and_keeps_the_greedy_tokens():
+    lm = _lm(seed=GREEDY_SEED)
+    drafter = _drafter(lm.args)
+    drafter.row_floor = CUT_FLOOR
+    prompt = _prompt(lm)
+    ref, _ = _greedy_reference(lm, prompt, N_GEN)
+
+    assert _spec_decode(lm, drafter, prompt, N_GEN) == ref
+    assert 1 <= min(drafter.draft_lens) < BLOCK - 1
+
+
+def test_a_deferred_cut_keeps_the_stash_of_the_kept_drafts_and_the_next_one():
+    from gmlx.spec.drafter_protocol import DraftStash
+
+    lm = _lm(seed=GREEDY_SEED)
+    drafter = _drafter(lm.args)
+    drafter.row_floor = CUT_FLOOR
+    drafter.reset(_target(lm))
+    cache = lm.make_cache()
+    out = _prefill(lm, _prompt(lm), cache)
+    hidden = out.hidden_states[-1][:, -1]
+    bonus = int(mx.argmax(out.logits[0, -1]).item())
+
+    def draft(**kw):
+        mx.random.seed(5)
+        stash = DraftStash(q=[])
+        return drafter.draft_block(bonus, hidden, cache, BLOCK, None,
+                                   stash=stash, **kw), stash
+
+    cut, cut_stash = draft()
+    block, stash = draft(defer_cut=True)
+    assert block.shape == (1, BLOCK - 1) and len(stash.q) == BLOCK - 1
+    n = drafter.pending_row_cut()
+    q = list(stash.q)
+    drafter.apply_row_cut(n)
+
+    assert n < BLOCK - 1 and not drafter.row_cut_pending
+    assert np.array_equal(np.array(block[:, :n]), np.array(cut))
+    assert len(stash.q) == len(cut_stash.q) == n
+    assert stash.cut[0] == int(block[0, n].item()) and stash.cut[1] is q[n]
+    assert cut_stash.cut[0] == stash.cut[0]
 
 
 @pytest.mark.parametrize("accepted", [0, 3, 6])
@@ -339,7 +385,11 @@ def test_a_neox_target_attends_as_the_file_s_interleaved_order():
 def test_the_loader_builds_binds_and_drafts_from_a_gguf(tmp_path):
     import gguf
 
-    from gmlx.spec.mtp_load import _assistant_kind, _load_assistant_drafter
+    from gmlx.spec.mtp_load import (
+        _assistant_kind,
+        _dflash2_row_floor,
+        _load_assistant_drafter,
+    )
 
     lm = _lm()
     args = lm.args
@@ -374,10 +424,11 @@ def test_the_loader_builds_binds_and_drafts_from_a_gguf(tmp_path):
     assert drafter.config.correction_size == config.correction_size
     assert lm.model.layer_tap == drafter._tap
     assert drafter.mtp_width_limit == 1
+    assert drafter.row_floor == _dflash2_row_floor("hy_v4") > 0
 
     cache = lm.make_cache()
     _prefill(lm, _prompt(lm, 9), cache)
     drafter.reset(target)
     toks = drafter.draft_block(3, mx.zeros((1, args.hidden_size)), None,
-                               BLOCK, None, greedy=True)
-    assert toks.shape == (1, BLOCK - 1)
+                               BLOCK, None, greedy=True, defer_cut=True)
+    assert toks.shape == (1, BLOCK - 1) and drafter.row_cut_pending

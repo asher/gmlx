@@ -20,6 +20,11 @@ cache) and six copies of the mask token, at the anchor's position on.
   correction over ``concat[hidden_norm(h_j), embed_norm(E(prev))]``,
   where ``prev`` is the token the row before drew, and the target's head.
 
+A row floor (``row_floor``) keeps the leading drafts whose whole prefix
+the drafter gives at least that chance, so the verify skips rows it
+would most likely throw away; each verify row of Hy4 routes its own
+experts. The cut can be left to the engine (``defer_cut``).
+
 The rope rows of the file are in the interleaved (HF) order. A target
 whose rope runs NeoX halves (the VL conversion) gets the drafter's rows
 permuted to its order at load (``remap_dfly2_arrays``), so both sides
@@ -40,7 +45,7 @@ import mlx.nn as nn
 
 from . import model as hy
 from gmlx.models.hy_v4_flash import positions as rope_positions
-from gmlx.spec.dflash_drafter import draw_rows
+from gmlx.spec.dflash_drafter import _note_cut_draft, draw_rows, rows_over_floor
 from gmlx.spec.drafter_protocol import DraftStash
 
 _NEG = -1e30
@@ -201,6 +206,7 @@ class HyV4DFly2Drafter(nn.Module):
     requires_owned_engine = True
     supports_q_stash = True
     stochastic_draft = True
+    supports_deferred_row_cut = True
     kind_label = "dfly2"
 
     def __init__(self, config: HyV4DFly2Config):
@@ -230,6 +236,10 @@ class HyV4DFly2Drafter(nn.Module):
         # call) from the last target forward; layer 0's entry carries the
         # walk. Weak, so a finished request's cache is not kept.
         object.__setattr__(self, "_reads", {})
+        # 0 keeps every draft; the loader sets the target family's floor.
+        object.__setattr__(self, "row_floor", 0.0)
+        # (keep count, stash, block) of a defer_cut block, until applied.
+        object.__setattr__(self, "_pending_cut", None)
         self.accept_lens: List[float] = []
         self.draft_lens: List[int] = []
 
@@ -372,10 +382,16 @@ class HyV4DFly2Drafter(nn.Module):
         token_dtype: mx.Dtype = mx.int32,
         greedy: bool = False,
         stash: Optional[DraftStash] = None,
+        defer_cut: bool = False,
     ) -> mx.array:
         """One round: the block through the layers, then the corrected
-        head over the first ``block_size - 1`` draft rows."""
+        head over the first ``block_size - 1`` draft rows, cut at the row
+        floor. ``defer_cut`` returns the whole block unevaluated and leaves
+        the cut to the caller (``pending_row_cut``, ``apply_row_cut``)."""
         del cache
+        object.__setattr__(self, "_pending_cut", None)
+        if stash is not None:
+            stash.cut = None
         n = int(block_size) - 1
         if not 1 <= n < int(self.config.native_block_size):
             raise RuntimeError(
@@ -403,7 +419,62 @@ class HyV4DFly2Drafter(nn.Module):
                                  sampler=sampler, stash=stash)[0]
 
             rows, toks = self.chain(h, anchor_tok, n, draw)
-        return toks[None].astype(token_dtype)
+        out = toks[None].astype(token_dtype)
+        floor = float(self.row_floor or 0.0)
+        if not greedy and stash is not None and (stash.pq is not None
+                                                 or stash.top2 is not None):
+            # The sampled walk behind the p/q and top-2 logs has no test of
+            # a cut draft, so a cut there would bias the token at the cut.
+            floor = 0.0
+        if floor <= 0:
+            return out
+        picked = mx.take_along_axis(rows, toks.astype(mx.int32)[:, None],
+                                    axis=-1)[:, 0]
+        keep = rows_over_floor(picked - mx.logsumexp(rows, axis=-1), floor)
+        if defer_cut:
+            mx.async_eval(out, keep)
+            object.__setattr__(self, "_pending_cut", (keep, stash, out))
+            return out
+        mx.eval(out, keep)
+        kept = max(1, int(keep.item()))
+        _note_cut_draft(stash, out, kept)
+        _trim_stash(stash, kept)
+        return out[:, :kept]
+
+    @property
+    def row_cut_pending(self) -> bool:
+        """Whether the last block left its row cut to the caller."""
+        return self._pending_cut is not None
+
+    def pending_row_cut(self) -> int:
+        """Drafts the pending cut keeps. Waits for the draft."""
+        return max(1, int(self._pending_cut[0].item()))
+
+    def pending_row_cut_array(self) -> mx.array:
+        """The pending cut's keep count as drafted, not read."""
+        return self._pending_cut[0]
+
+    def apply_row_cut(self, n: int) -> None:
+        """Close the pending cut at ``n`` drafts: the stash keeps the rows
+        of the drafts the caller verifies."""
+        pend = self._pending_cut
+        object.__setattr__(self, "_pending_cut", None)
+        if pend is None:
+            return
+        _note_cut_draft(pend[1], pend[2], n)
+        _trim_stash(pend[1], n)
+
+    def discard_block(self) -> None:
+        object.__setattr__(self, "_pending_cut", None)
+
+
+def _trim_stash(stash: Optional[DraftStash], n: int) -> None:
+    """The engine pairs one stash row with each draft it verifies."""
+    if stash is None:
+        return
+    for rows in (stash.q, stash.pq, stash.top2):
+        if rows is not None:
+            del rows[n:]
 
 
 # --- weights --------------------------------------------------------------

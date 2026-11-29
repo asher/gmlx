@@ -1676,11 +1676,13 @@ def _load_plain_dflash_drafter(
     return drafter
 
 
-# DFlash 2 row cut by target family (DFlash2Drafter.row_floor): the chance
-# under which a draft is not worth its verify row. A row costs most where
-# the target is a mixture of experts, since each row routes its own.
+# DFlash 2 and DFly2 row cut by target family (``row_floor`` of
+# DFlash2Drafter and HyV4DFly2Drafter): the chance under which a draft is
+# not worth its verify row. A row costs most where the target is a mixture
+# of experts, since each row routes its own.
 _DFLASH2_ROW_FLOOR = {
     "qwen4_exp": 0.3,
+    "hy_v4": 0.3,
 }
 
 
@@ -2299,9 +2301,11 @@ def _load_hy_v4_dfly2_drafter(
         block_size=block_total,
     ))
     split_rope = not bool(args.rope_traditional)
+    drafter.row_floor = _dflash2_row_floor("hy_v4")
     log(f"[mtp] drafter: hy_v4 dfly2 layers={n_layers} reads={kv_layers} "
         f"block_total={block_total} "
-        f"rope={'neox' if split_rope else 'interleaved'}")
+        f"rope={'neox' if split_rope else 'interleaved'}"
+        + (f"; row floor {drafter.row_floor:g}" if drafter.row_floor else ""))
     d_weights, d_meta = remap_dfly2_arrays(
         arrays, kquant_meta, args=args, n_layers=n_layers,
         split_rope=split_rope)
