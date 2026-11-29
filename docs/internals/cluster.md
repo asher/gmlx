@@ -48,6 +48,24 @@ bits, so a follower can refuse a handle from before its restart with
 numpy has no bfloat16, so a bfloat16 tensor travels as its uint16 bits
 and becomes bfloat16 again when it turns into an MLX array.
 
+A receiver bounds each frame from its header, before it reads the rest:
+
+- Before AUTH, no tensors and at most 64 KiB of meta.
+- After AUTH, at most 4 MiB of meta (`META_MAX`), and no tensors on an op
+  that carries none (`NO_PAYLOAD_OPS`: the handshake and control ops,
+  LOAD, UNLOAD, the cache ops, FILE_STAT and FILE_END).
+- A payload no larger than the receiver's free memory. The descriptors
+  must add up to the payload length, so the size a frame claims is the
+  size its tensors imply. There is no fixed cap: a payload past free
+  memory raises `ClusterLinkError` and closes the link.
+
+The receive buffer starts at 1 MiB and doubles as bytes arrive, so a
+header that claims more than the peer sends costs at most twice what
+came. Meta is JSON as `encode` writes it: NaN, Infinity, a number out of
+float range and nesting past the parser's depth are refused. Whatever a
+peer sends, a frame that does not parse raises `ClusterProtocolError`,
+a subclass of `ClusterLinkError`, and closes the connection.
+
 | Flag | Value | Meaning |
 |------|-------|---------|
 | `HAS_META` | 1 | JSON meta follows the descriptors |
@@ -60,20 +78,35 @@ and becomes bfloat16 again when it turns into an MLX array.
 
 ## Handshake
 
-1. The client connects and sends HELLO with its node id, name, versions,
-   source hash, chip, RAM and a nonce.
-2. The listener refuses unequal versions with `E_VERSION` and unequal
-   source with `E_SKEW`, unless `GMLX_CLUSTER_ALLOW_SKEW` is set on its
-   side. It refuses a node id that is not paired with `E_AUTH`. Otherwise
-   it replies with its own fields, a nonce, and its epoch in aux.
-3. The client checks the same versions, checks that the node id that
-   answered is the one it paired, and sends AUTH with an HMAC-SHA256
-   proof over both nonces and both node ids.
-4. The listener checks the proof and replies with its own proof, which the
+1. The client connects and sends HELLO with its protocol, node id, name,
+   port and a nonce, and nothing more about itself.
+2. The listener checks the node id and the nonce for the forms it issues
+   (a node id of at most 64 ASCII letters, digits, dashes and
+   underscores; a nonce of 64 lowercase hex characters), refuses another
+   protocol with `E_VERSION`, and looks the node id up in the peer store,
+   by id only. A node id that is not paired is refused with `E_AUTH`.
+   Otherwise it replies with the same four fields of its own, a nonce,
+   and its epoch in aux.
+3. The client checks the reply's forms and that the node id that answered
+   is the one it paired, and sends AUTH with an HMAC-SHA256 proof over
+   both nonces and both node ids. A proof is 64 lowercase hex characters;
+   anything else fails the check without a compare.
+4. The listener checks the proof and replies with its own, which the
    client checks.
+5. Only now the node fields cross: the client sends a second AUTH with its
+   gmlx, mlx-kquant and mlx versions, source hash, chip and RAM. The
+   listener refuses unequal versions with `E_VERSION` and unequal source
+   with `E_SKEW`, unless `GMLX_CLUSTER_ALLOW_SKEW` is set on its side, and
+   replies with its own node fields, which the client checks the same way.
 
-Before AUTH a frame carries no tensors and at most 64 KiB of meta, and
-only HELLO and AUTH are read.
+So a node that has not proved the key learns this Mac's name and
+protocol, never its versions, chip or RAM. A string field of a peer is
+cut to 200 characters, and RAM that is not a byte count reads as 0.
+
+Before AUTH only HELLO and AUTH are read. At most 8 connections wait in
+the handshake at once (`PREAUTH_MAX`); one more is closed at accept with a
+log line. A connection that breaks the handshake, or sends anything that
+does not parse, logs one line and is closed; the listener goes on.
 
 Pairing rides the same two ops with `purpose: pair` in HELLO. The waiting
 Mac derives a key from the code with scrypt, salted with its own node id,
@@ -90,15 +123,23 @@ with its expiry, and reads the result back from the peer store.
 |----|----------|
 | Connect | 3 s |
 | HELLO, AUTH, PING, STAT, BYE | 5 s |
-| LOAD and the file ops | `timeout_s` without a frame or without progress, and `load_queue_timeout_s` in the queued state |
+| LOAD and the file ops | `timeout_s` without a frame or without progress, `load_queue_timeout_s` in the queued state summed over each spell, and `load_timeout_s` in all |
 | FORWARD | `forward_timeout_s` in all, and `timeout_s` without a frame |
 | UNLOAD, LEDGER and the cache ops | `timeout_s` |
 
 A long request stays alive on CONTINUE frames, sent every 2 s, whose
 meta carries a state (`queued`, `loading`, `writing` or `running`) and a
-byte count. A count that grows or a change of state is progress. A socket
-error or a missed deadline closes the link and raises
-`ClusterLinkError`. A reply with a nonzero status raises
+byte count. Progress is a count above every one before in the request,
+or a state the request has not been in; two states in turn, or a count
+that falls and climbs back, are not. While queued the stall clock stands
+still. A CONTINUE that does not parse closes the link, and so does a
+caller's `on_continue` that raises, since the rest of the reply is never
+read. A socket error or a missed deadline closes the link and raises
+`ClusterLinkError`.
+
+On the listener, a session waits for the first byte of a request with no
+deadline. Once a frame starts, each gap between its bytes is held to
+`timeout_s`, and so is each send. A reply with a nonzero status raises
 `ClusterRemoteError`. The statuses `E_AUTH`, `E_VERSION`, `E_SKEW`,
 `E_PROTO` and `E_EVICTED` also close the link.
 
@@ -122,8 +163,19 @@ A listener records the address each paired Mac last connected from, so
 IPv6 link-local address, found through `networksetup` and `ifconfig`, and
 loopback. Other link-local interfaces are never bound. An interface name
 binds that interface's addresses, and an address binds itself, each with
-loopback. When the port is taken, the listener logs one line and the
-cluster is off in that process.
+loopback. A wildcard (`0.0.0.0`, `::`, an empty value and their other
+spellings) is refused, in the config and by the listener. A socket on an
+interface's address is also bound to that interface with `IP_BOUND_IF` or
+`IPV6_BOUND_IF`, so a packet for the address that arrives on another
+interface never reaches it; a bare address binds no interface. When the
+port is taken, the listener logs one line and the cluster is off in that
+process.
+
+The addresses are read once, when the listener starts. A cable plugged in
+later, or an address the bridge gets later, is listened on only after the
+listener starts again. An accept loop that ends on an error logs one line
+and turns the listener off; descriptors past 1023 are fine, since the wait
+is a `selectors` selector.
 
 Tests bind loopback on port 0, and they parse canned `dns-sd` output
 without advertising.
@@ -168,7 +220,9 @@ node's share of a split model from that node's own copy of the GGUF:
   adapter names in `segment_extra_tensors`. The segment that starts at
   layer 0 is the coordinator's and also reads the embedding and the
   head. Other tensors outside the blocks, such as rope factors, are read
-  by every segment.
+  by every segment. A block past the trunk, such as an MTP or nextn head
+  (`blk.N` with N of at least the layer count), is read by no segment:
+  a split model runs without its MTP head.
 - The names it does not read come from the shards' headers and go to
   the wire loader as `extra_skip`, so they get no mmap view. Their shapes
   still reach config synthesis, so every segment builds the same config.
@@ -215,9 +269,12 @@ model's prefix cache runs in exact mode.
 
 A snapshot the follower declines (`E_NO_ROOM`, or `E_REFUSED` for a
 batch its clone helper refuses) is `{"remote": None}`. Restoring that, or
-a handle the follower no longer holds, raises `ClusterCacheMiss`. The
+a handle the follower no longer holds, raises `ClusterCacheMiss`, and so
+does a restore or a reserve on a stand-in bound to no segment. The
 prefix cache's clone helper in `apc.py` returns None for it, so a store
-is declined, and a lookup is a miss that drops the entry.
+is declined, and a lookup is a miss that drops the entry. In a warm
+merge, a row the follower no longer holds makes `apc.py`'s merge return
+None, so the batch prefills cold.
 `tests/cluster/test_remote_cache_surface.py` drives each of these through
 the engine's own helpers with a fake segment.
 
@@ -228,9 +285,12 @@ profile)` returns a `Plan`: its kind (`local` or `split`), one placement
 per Mac with the bytes it needs and the room it offers, and the reason for
 each choice. `plan_for(path, offers, ...)` prices a GGUF and plans it.
 
-- Layer weights are the GGUF tensor bytes grouped by `blk.N.`. The
+- Each Mac is priced for exactly the tensors its segment reads. Layer
+  weights are the GGUF tensor bytes grouped by `blk.N.`; a block tensor
+  the adapter names in `segment_extra_tensors` counts on every Mac. The
   embedding and head count on the coordinator; other tensors outside the
-  blocks count on every Mac.
+  blocks count on every Mac. A block past the trunk (MTP or nextn) counts
+  on none, since no segment reads it.
 - KV per layer comes from `capacity.boot_costs`, split per layer along the
   config's cache geometry, priced at `ctx` tokens for `width` requests.
   Entries no single layer owns are charged by each range's share of the
@@ -244,6 +304,10 @@ each choice. `plan_for(path, offers, ...)` prices a GGUF and plans it.
   Mac, then on each Mac in turn; then the node names. For each order of
   the Macs a search over the legal cuts finds the best cuts, so the plan
   depends only on its inputs.
+- A split always has two Macs or more: this Mac first, holding layer 0,
+  and at least one paired Mac. `nodes` names this Mac too, so one name is
+  refused by the config, by `gmlx cluster plan --nodes` and by
+  `plan_split`.
 - `pins` fix the Macs (this Mac first), the cuts, or both. A pinned plan
   that does not fit is returned with `fits` false and the Mac that is
   short.

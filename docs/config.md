@@ -1054,10 +1054,17 @@ models:
 | <a id="clusterreserve_gb"></a>`reserve_gb` | `0` | Memory this Mac keeps back from what it offers to the other Macs |
 | <a id="clustertimeout_s"></a>`timeout_s` | `60` | Seconds a cache request may take, and seconds without progress before a model load or file transfer fails |
 | <a id="clusterforward_timeout_s"></a>`forward_timeout_s` | `300` | Most seconds one forward pass on another Mac may take |
-| <a id="clusterload_queue_timeout_s"></a>`load_queue_timeout_s` | `600` | Most seconds a model load waits in another Mac's queue before it starts |
+| <a id="clusterload_queue_timeout_s"></a>`load_queue_timeout_s` | `600` | Most seconds a model load waits in another Mac's queue before it starts, summed over each time it waits |
+| <a id="clusterload_timeout_s"></a>`load_timeout_s` | `3600` | Most seconds one model load or file transfer to another Mac may take, however it progresses |
 | <a id="clusterdrain_wait_s"></a>`drain_wait_s` | `120` | Seconds a load on this Mac waits for a busy part of another Mac's model to finish and free its memory |
 | <a id="clusterpush_dir"></a>`push_dir` | the first `server.model_dirs` folder | Folder that receives the GGUFs another Mac sends |
 | <a id="clusterpush_reserve_gb"></a>`push_reserve_gb` | `20` | Free disk space, in GB, that a received file must leave |
+
+`bind` never takes a wildcard such as `0.0.0.0`, `::` or an empty value,
+which would listen on every network of the Mac. The port's addresses are
+read when it opens, so an address the bridge gets later, as when the
+cable is plugged in after the server starts, is listened on after a
+restart.
 
 A model's `cluster` key takes `auto`, `never` or `always`, or a mapping
 of these keys:
@@ -1065,13 +1072,14 @@ of these keys:
 | Key | Default | Meaning |
 |-----|---------|---------|
 | <a id="modelsclustersplit"></a>`split` | `cluster.split` | `auto` splits only a model that does not fit this Mac, `never` keeps it on this Mac, `always` splits it or fails to load |
-| <a id="modelsclusternodes"></a>`nodes` | the plan's | The Macs to use, by name, this Mac first |
+| <a id="modelsclusternodes"></a>`nodes` | the plan's | The Macs to use, by name: this Mac first, then at least one paired Mac. One name alone is refused. |
 | <a id="modelsclustercuts"></a>`cuts` | the plan's | The layer each Mac after the first starts at, in rising order |
 | <a id="modelsclusterctx"></a>`ctx` | the model's context | Context length the plan reserves KV for |
 | <a id="modelsclusterwidth"></a>`width` | `1` | Requests at once the plan reserves KV for |
 
 `cluster: false` means `never`. `nodes` and `cuts` under `split: never`
-are an error, and with both set there is one cut fewer than nodes.
+are an error, and with both set there is one cut fewer than nodes. When
+`cluster.name` is set, the first of `nodes` must be that name.
 
 ## Chat themes
 

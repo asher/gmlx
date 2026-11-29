@@ -1825,7 +1825,7 @@ first Mac printed.
 | `CODE`, positional | None | The code `gmlx cluster pair` printed on the other Mac. |
 | `--host HOST` | Found on the Thunderbolt bridge | The other Mac's address. |
 | `--port N` | `cluster.port` | With a code, the other Mac's cluster port; without one, this Mac's. |
-| `--name NAME` | The name the other Mac reports | The name this Mac keeps for the other Mac. |
+| `--name NAME` | The name the other Mac reports | The name this Mac keeps for the other Mac, made a node name of lowercase letters, digits and dashes: `Studio Mac` is kept as `studio-mac`. |
 | `--config FILE` | The first default location | Read the cluster block from this config. |
 
 `status` prints this Mac's name, whether the cluster is on and why, the
@@ -1853,7 +1853,7 @@ for its room and reads only the GGUF's header.
 | `MODEL`, positional | None | A GGUF, or a model id or alias of the config. |
 | `--ctx N` | The model's `cluster.ctx`, else its context | Context length to reserve KV for. |
 | `--width N` | The model's `cluster.width`, else `1` | Requests at once to reserve KV for. |
-| `--nodes A,B` | The plan's | Pin the Macs, this Mac first, and plan a split even when the model fits here. |
+| `--nodes A,B` | The plan's | Pin the Macs, this Mac first and at least one paired Mac, and plan a split even when the model fits here. |
 | `--cuts 40,62` | The plan's | Pin the layer each Mac after the first starts at, and plan a split even when the model fits here. |
 | `--json` | Off | Emit JSON. |
 | `--config FILE` | The first default location | Read the cluster block and the model from this config. |
