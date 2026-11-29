@@ -19,6 +19,7 @@ peer store.
 | `discovery.py` | `dns-sd` browse, resolve and advertise, and the Thunderbolt Bridge's addresses |
 | `contract.py` | `ClusterSpec`, `SegmentAdapter` and the layer-loop adapters, and the registry |
 | `families.py` | The adapter of each model type, and `UNSUPPORTED`: every other model type with its reason |
+| `segment.py` | `Segment`: one node's layers and the GGUF tensors they read |
 | `cli.py` | `gmlx cluster` |
 
 ## Frames
@@ -155,3 +156,30 @@ and logits and every cache state equal the unsplit forward through a
 prefill and two decode steps, at one row and at two rows with left
 padding. A model type the arch table gains must be registered or listed
 in `UNSUPPORTED`, or `tests/cluster/test_cluster_arch_tripwire.py` fails.
+
+## Segment load
+
+`load_model(path, segment=Segment(start, end, n_layers))` loads one
+node's share of a split model from that node's own copy of the GGUF:
+
+- A segment reads `blk.N.*` for its layers, plus any block tensor its
+  adapter names in `segment_extra_tensors`. The segment that starts at
+  layer 0 is the coordinator's and also reads the embedding and the
+  head. Other tensors outside the blocks, such as rope factors, are read
+  by every segment.
+- The names it does not read come from the shards' headers and go to
+  the wire loader as `extra_skip`, so they get no mmap view. Their shapes
+  still reach config synthesis, so every segment builds the same config.
+- The model is built whole, and sanitize and the installs see the whole
+  skeleton. The adapter then prunes it to the segment just before the
+  weights load, and the fill check runs on what is left.
+- A model type with no adapter, a trunk the adapter does not know, or a
+  layer count other than the one the segment was planned for raises
+  `ClusterRefusal`.
+
+`tests/cluster/test_segment_load.py` loads tiny llama, gemma3 and
+qwen3moe GGUFs in two segments: each read skips exactly the other
+segment's tensors, the two parameter sets union to the whole model with
+equal values, and the trunk output through both segments equals the
+whole model's. Every registered family also sanitizes, prunes and fills
+from a segment's share of its weights.

@@ -28,6 +28,7 @@ def load_gguf_wire_bytes(
     shards: list[str] | None = None,
     expect_quant: bool = True,
     arch: str | None = None,
+    extra_skip=(),
 ) -> tuple[dict[str, mx.array], dict[str, str], str | None, dict, dict]:
     """Load GGUF tensors as raw kquant wire bytes via the C++ ``kq.load_gguf``.
 
@@ -56,11 +57,16 @@ def load_gguf_wire_bytes(
     budget. The model reads their rows from the GGUF instead
     (``stream.table_pread``), and the loader attaches the sources with
     ``install_deferred_tables``.
+
+    ``extra_skip`` names more tensors that get no array, as for the
+    layers of a split model that another node holds. Their shapes and
+    codecs are still returned.
     """
     if shards is None:
         shards = find_split_shards(gguf_path)
     arch = _arch_of(shards, arch)
-    skip = _deferred_table_names(shards, arch)
+    tables = _deferred_table_names(shards, arch)
+    skip = sorted(set(tables) | set(extra_skip)) if extra_skip else tables
     arrays: dict[str, mx.array] = {}
     kquant_meta: dict[str, str] = {}
     meta: dict = {}
@@ -77,9 +83,13 @@ def load_gguf_wire_bytes(
         except TypeError as e:
             if not skip:
                 raise
+            if not tables:
+                raise RuntimeError(
+                    "loading part of a model's layers needs an mlx-kquant "
+                    "with load_gguf(skip=...)") from e
             raise RuntimeError(
                 f"this model has a tensor past the device buffer ceiling "
-                f"({', '.join(sorted(skip))}); reading it needs an "
+                f"({', '.join(tables)}); reading it needs an "
                 f"mlx-kquant with load_gguf(skip=...)") from e
         except RuntimeError as e:
             _raise_if_oversize(shard, skip, e)

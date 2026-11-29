@@ -1672,16 +1672,20 @@ def _resolve_indexer_sidecar(
 
 
 def merge_indexer_sidecar(gguf_path, arch, arrays, kquant_meta, meta,
-                          tensor_shapes, *, zero_copy=True, log=None) -> None:
+                          tensor_shapes, *, zero_copy=True, log=None,
+                          keep=None) -> None:
     """Merge the indexer sidecar that ``_resolve_indexer_sidecar`` finds
     into the wire set in place, ahead of remap and config synthesis, so its
-    tensors flow like a native MSA GGUF's. The text and VLM loads share it."""
+    tensors flow like a native MSA GGUF's. The text and VLM loads share it.
+    ``keep``, when given, says which sidecar tensors a segment load reads."""
     sidecar = _resolve_indexer_sidecar(gguf_path, arch, tensor_shapes)
     if not sidecar:
         return
     s_arrays, s_kmeta, _s_arch, s_meta, s_shapes = load_gguf_wire_bytes(
         sidecar, zero_copy=zero_copy, expect_quant=False
     )
+    if keep is not None:
+        s_arrays = {k: v for k, v in s_arrays.items() if keep(k)}
     arrays.update(s_arrays)
     kquant_meta.update(s_kmeta)
     tensor_shapes.update(s_shapes)
@@ -1710,6 +1714,7 @@ def load_model(
     verbose: bool = False,
     rope_override: rope_scaling.RopeOverride | None = None,
     decision: bool = False,
+    segment=None,
 ):
     """Load a text-only GGUF K-quant file into an mlx-lm model.
 
@@ -1739,6 +1744,11 @@ def load_model(
         decision: the caller runs the decision forward, so a decision
             model loads (``gmlx.load.decision``). Every other caller
             gets ``DecisionModelOnly`` for one.
+        segment: a ``gmlx.cluster.segment.Segment``: read and keep only
+            that segment's layers of a split model. The tensors it does
+            not hold get no mmap view, and the built model is pruned to
+            the segment before its weights load. The model type must have
+            a cluster adapter.
     """
 
     _log = loadlog.verbose_print
@@ -1774,8 +1784,16 @@ def load_model(
     # 1. load wire bytes via kq.load_gguf (now known IQ-free; shards reused).
     loadlog.stage("reading tensors")
     t0 = time.perf_counter()
+    extra_skip: list[str] = []
+    if segment is not None:
+        from gmlx.cluster.segment import wire_skip
+
+        extra_skip = wire_skip(pf.shards, segment)
+        _log(f"[segment] layers {segment.start}-{segment.end - 1} of "
+             f"{segment.n_layers}: skipping {len(extra_skip)} tensors")
     arrays, kquant_meta, _arch_meta, meta, tensor_shapes = load_gguf_wire_bytes(
-        gguf_path, zero_copy=zero_copy, shards=pf.shards, arch=arch
+        gguf_path, zero_copy=zero_copy, shards=pf.shards, arch=arch,
+        extra_skip=extra_skip,
     )
     _log(
         f"[gguf] {len(arrays)} arrays, {len(kquant_meta)} kquant "
@@ -1789,7 +1807,8 @@ def load_model(
     #     its contents merge into the wire set ahead of remap/synth so they
     #     flow exactly like a native MSA GGUF's.
     merge_indexer_sidecar(gguf_path, arch, arrays, kquant_meta, meta,
-                          tensor_shapes, zero_copy=zero_copy, log=_log)
+                          tensor_shapes, zero_copy=zero_copy, log=_log,
+                          keep=None if segment is None else segment.holds)
 
     # 1b. coalesce legacy per-expert MoE weights (old Mixtral split format) into
     #     the stacked `_exps` form the remap + SwitchGLU expect. No-op otherwise.
@@ -1861,6 +1880,11 @@ def load_model(
         config_dict = synthesize_config(meta, tensor_shapes)
     model, config = build_model(config_dict)
     loadlog.fact("model_type", config.get("model_type"))
+    seg_adapter = None
+    if segment is not None:
+        from gmlx.cluster.segment import segment_adapter
+
+        seg_adapter = segment_adapter(model, config.get("model_type"), segment)
     if config.get("use_sparse_attention"):
         loadlog.fact(
             "attn",
@@ -2043,6 +2067,12 @@ def load_model(
     if n_occ:
         _log(f"[install] occupancy fusion (qkv + gate/up decode) on "
              f"{n_occ} modules")
+
+    # 6b. a segment of a split model: the layers other nodes hold, and off
+    #     the coordinator the embedding, norm and head, leave the tree now,
+    #     after sanitize and the installs saw the whole skeleton.
+    if seg_adapter is not None:
+        seg_adapter.prune(model, segment)
 
     # 7. partition by what the constructed model actually defines + load.
     loadlog.stage("loading weights")

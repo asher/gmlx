@@ -13,99 +13,12 @@ from mlx.utils import tree_flatten
 from gmlx.cache import kv_cache
 from gmlx.cluster import contract, protocol
 from gmlx.cluster.contract import PrunedLayer, PrunedModule
-from gmlx.load.loader import build_model
-
-_BASE = {"hidden_size": 32, "num_hidden_layers": 4, "intermediate_size": 64,
-         "num_attention_heads": 4, "num_key_value_heads": 2, "head_dim": 8,
-         "rms_norm_eps": 1e-5, "vocab_size": 64, "max_position_embeddings": 128,
-         "rope_theta": 10000.0, "tie_word_embeddings": False}
-_MIXED = ["sliding_attention", "full_attention", "full_attention", "sliding_attention"]
-
-
-def _cfg(model_type, **kw):
-    return {**_BASE, "model_type": model_type, **kw}
-
-
-CONFIGS = {
-    "qwen3": _cfg("qwen3"),
-    "qwen2": _cfg("qwen2"),
-    "qwen3_moe": _cfg("qwen3_moe", num_experts=4, num_experts_per_tok=2,
-                      decoder_sparse_step=1, mlp_only_layers=[0], moe_intermediate_size=16,
-                      norm_topk_prob=True),
-    "phi3": _cfg("phi3"),
-    "seed_oss": _cfg("seed_oss"),
-    "ernie4_5_moe": _cfg("ernie4_5_moe", use_bias=False, moe_num_experts=4, moe_k=2,
-                         moe_intermediate_size=16, moe_layer_start_index=1),
-    "minimax": _cfg("minimax", num_experts_per_tok=2, num_local_experts=4,
-                    shared_intermediate_size=16, rotary_dim=4, intermediate_size=16),
-    "minimax_m3": _cfg("minimax_m3", num_experts_per_tok=2, num_local_experts=4,
-                       dense_intermediate_size=64, shared_intermediate_size=16,
-                       rotary_dim=4, intermediate_size=16,
-                       mlp_layer_types=["dense", "sparse", "sparse", "sparse"]),
-    "granite": _cfg("granite", logits_scaling=2.0, attention_multiplier=0.125,
-                    embedding_multiplier=4.0, residual_multiplier=0.5,
-                    attention_bias=False, mlp_bias=False),
-    "hunyuan": _cfg("hunyuan", attention_bias=False, moe_topk=2, num_experts=4,
-                    num_shared_expert=1, use_mixed_mlp_moe=True, use_qk_norm=True,
-                    use_cla=True, cla_share_factor=2, moe_intermediate_size=16,
-                    rope_scaling={"type": "dynamic", "factor": 1.0, "alpha": 1000.0}),
-    "deepseek_v3": _cfg("deepseek_v3", moe_intermediate_size=16, num_key_value_heads=4,
-                        n_shared_experts=1, n_routed_experts=4, kv_lora_rank=16,
-                        q_lora_rank=16, qk_rope_head_dim=4, v_head_dim=8,
-                        qk_nope_head_dim=8, num_experts_per_tok=2, first_k_dense_replace=1),
-    "glm4_moe": _cfg("glm4_moe", moe_intermediate_size=16, norm_topk_prob=True, n_group=1,
-                     topk_group=1, n_shared_experts=1, n_routed_experts=4,
-                     routed_scaling_factor=1.0, num_experts_per_tok=2,
-                     first_k_dense_replace=1, rope_scaling=None, use_qk_norm=True,
-                     attention_bias=False, partial_rotary_factor=0.5),
-    "llama": _cfg("llama", layer_types=_MIXED, sliding_window=4),
-    "smollm3": _cfg("smollm3"),
-    "ministral3": _cfg("ministral3", layer_types=_MIXED, sliding_window=4,
-                       rope_parameters={"rope_type": "default", "rope_theta": 10000.0,
-                                        "llama_4_scaling_beta": 0.1,
-                                        "original_max_position_embeddings": 4}),
-    "gemma3_text": _cfg("gemma3_text", num_hidden_layers=6, sliding_window=4,
-                        sliding_window_pattern=3, query_pre_attn_scalar=8),
-    "gemma2": _cfg("gemma2", query_pre_attn_scalar=8.0),
-    "gemma": _cfg("gemma"),
-    "gpt_oss": _cfg("gpt_oss", num_local_experts=4, num_experts_per_tok=2,
-                    sliding_window=4),
-}
+from gmlx.cluster.segment import Segment
+from tiny_families import CONFIGS, build, copy
 
 PROMPT = [[5, 9, 30, 41, 7, 60, 12], [3, 8, 22, 17, 50, 2, 33]]
 DECODE = [[[11], [19]], [[40], [6]]]
 LEFT_PAD = [2, 0]
-# GatherMM runs float32 only on the CPU, so the MoE families run float32;
-# the dense ones run bfloat16, the served activation dtype.
-_F32 = {"deepseek_v3", "ernie4_5_moe", "glm4_moe", "gpt_oss", "hunyuan", "minimax",
-        "minimax_m3", "qwen3_moe"}
-
-
-def _dtype(model_type):
-    return mx.float32 if model_type in _F32 else mx.bfloat16
-
-
-def _build(model_type):
-    mx.random.seed(7)
-    model, _ = build_model(CONFIGS[model_type])
-    model.set_dtype(_dtype(model_type))
-    mx.eval(model.parameters())
-    return model
-
-
-def _copy(ref, model_type):
-    model, _ = build_model(CONFIGS[model_type])
-    model.set_dtype(_dtype(model_type))
-    model.load_weights(tree_flatten(ref.parameters()))
-    mx.eval(model.parameters())
-    return model
-
-
-class _Seg:
-    def __init__(self, start, end):
-        self.start, self.end = start, end
-
-
 def _wire(h):
     """The hidden state through the frame codec, as a FORWARD carries it."""
     frame = protocol.Frame(op=protocol.Op.FORWARD,
@@ -185,7 +98,7 @@ def test_every_tiny_config_is_a_registered_family():
 @pytest.mark.parametrize("batch", [False, True], ids=["b1", "b2"])
 @pytest.mark.parametrize("model_type", sorted(CONFIGS))
 def test_split_forward_equals_unsplit(model_type, batch):
-    ref = _build(model_type)
+    ref = build(model_type)
     adapter = contract.adapter_for(model_type)
     adapter.check(ref)
     spec = adapter.spec(adapter.trunk_of(ref))
@@ -197,12 +110,12 @@ def test_split_forward_equals_unsplit(model_type, batch):
 def _check_split(ref, adapter, model_type, cuts, n, batch):
     bounds = list(zip((0,) + cuts, cuts + (n,)))
 
-    base = _copy(ref, model_type)
+    base = copy(ref, model_type)
     want_caches = kv_cache.make_prompt_cache(base)
     owners = []
     for s, e in bounds:
-        owner = _copy(ref, model_type)
-        adapter.prune(owner, _Seg(s, e))
+        owner = copy(ref, model_type)
+        adapter.prune(owner, Segment(s, e, n))
         owners.append(owner)
     got_caches = [c for owner, (s, e) in zip(owners, bounds)
                   for c in adapter.make_cache(owner, s, e)]
@@ -222,11 +135,11 @@ def _check_split(ref, adapter, model_type, cuts, n, batch):
 def test_prune_keeps_only_the_segment():
     """A pruned follower holds its layers and nothing of the head; the
     coordinator keeps the embedding, the norm and the head."""
-    ref = _build("qwen3")
+    ref = build("qwen3")
     adapter = contract.adapter_for("qwen3")
-    head, tail = _copy(ref, "qwen3"), _copy(ref, "qwen3")
-    adapter.prune(head, _Seg(0, 1))
-    adapter.prune(tail, _Seg(1, 4))
+    head, tail = copy(ref, "qwen3"), copy(ref, "qwen3")
+    adapter.prune(head, Segment(0, 1, 4))
+    adapter.prune(tail, Segment(1, 4, 4))
     layers = [type(m) for m in tail.model.layers]
     assert layers[0] is PrunedLayer and PrunedLayer not in layers[1:]
     assert isinstance(tail.model.embed_tokens, PrunedModule)
@@ -241,12 +154,12 @@ def test_prune_keeps_only_the_segment():
     with pytest.raises(RuntimeError, match="layer 0 is held by another node"):
         tail.model.layers[0](mx.zeros((1, 1, 32)))
     with pytest.raises(ValueError, match="outside"):
-        adapter.prune(_copy(ref, "qwen3"), _Seg(2, 9))
+        adapter.prune(copy(ref, "qwen3"), Segment(2, 9, 9))
 
 
 def test_hunyuan_cuts_only_at_a_shared_kv_group():
     adapter = contract.adapter_for("hunyuan")
-    spec = adapter.spec(adapter.trunk_of(_build("hunyuan")))
+    spec = adapter.spec(adapter.trunk_of(build("hunyuan")))
     assert spec.cuts == (2,) and spec.n_layers == 4 and spec.min_head_layers == 1
 
 
@@ -254,11 +167,11 @@ def test_an_adapter_refuses_a_trunk_it_was_not_written_for():
     from gmlx.cluster.errors import ClusterRefusal
 
     with pytest.raises(ClusterRefusal, match="Qwen2Model is not the trunk"):
-        contract.adapter_for("qwen3").check(_build("qwen2"))
+        contract.adapter_for("qwen3").check(build("qwen2"))
 
 
 def test_a_split_minimax_m3_refuses_a_caller_mask():
-    ref = _build("minimax_m3")
+    ref = build("minimax_m3")
     adapter = contract.adapter_for("minimax_m3")
     with pytest.raises(ValueError, match="builds its own mask"):
         adapter.begin(adapter.trunk_of(ref), mx.array([[1, 2]]), None,
