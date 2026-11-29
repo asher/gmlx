@@ -70,18 +70,20 @@ _KV_ROW = """
                 w[tid * 4 + i] * static_cast<T>(xr[tid * 4 + i] * inv_sh[0]);
         }
 
-        // mx.fast.rope on the rope half, traditional pairs.
+        // mx.fast.rope on the rope half: consecutive pairs (TRAD), else
+        // the NeoX halves.
         if (tid < P / 2) {
             float d = static_cast<float>(tid) / static_cast<float>(P / 2);
             float inv_freq = metal::exp2(-d * consts[0]);
             float theta = static_cast<float>(pos[row % L]) * inv_freq;
             float costheta = metal::fast::cos(theta);
             float sintheta = metal::fast::sin(theta);
-            float x1 = static_cast<float>(xr[R + 2 * tid]);
-            float x2 = static_cast<float>(xr[R + 2 * tid + 1]);
-            orow[R + 2 * tid] = static_cast<T>(x1 * costheta - x2 * sintheta);
-            orow[R + 2 * tid + 1] =
-                static_cast<T>(x1 * sintheta + x2 * costheta);
+            uint i1 = TRAD ? 2 * tid : tid;
+            uint i2 = TRAD ? 2 * tid + 1 : tid + P / 2;
+            float x1 = static_cast<float>(xr[R + i1]);
+            float x2 = static_cast<float>(xr[R + i2]);
+            orow[R + i1] = static_cast<T>(x1 * costheta - x2 * sintheta);
+            orow[R + i2] = static_cast<T>(x1 * sintheta + x2 * costheta);
         }
 """
 
@@ -108,10 +110,12 @@ _Q_ROW = """
         float theta = static_cast<float>(pos[l]) * inv_freq;
         float costheta = metal::fast::cos(theta);
         float sintheta = metal::fast::sin(theta);
-        float x1 = static_cast<float>(qr[2 * t]);
-        float x2 = static_cast<float>(qr[2 * t + 1]);
-        orow[R + 2 * t] = static_cast<T>(x1 * costheta - x2 * sintheta);
-        orow[R + 2 * t + 1] = static_cast<T>(x1 * sintheta + x2 * costheta);
+        uint i1 = TRAD ? 2 * t : t;
+        uint i2 = TRAD ? 2 * t + 1 : t + P / 2;
+        float x1 = static_cast<float>(qr[i1]);
+        float x2 = static_cast<float>(qr[i2]);
+        orow[R + i1] = static_cast<T>(x1 * costheta - x2 * sintheta);
+        orow[R + i2] = static_cast<T>(x1 * sintheta + x2 * costheta);
 """
 
 
@@ -160,8 +164,8 @@ def _positions(offset: int, L: int) -> mx.array:
 
 
 def eligible(x: mx.array, norm, rope, latent: int, rope_dims: int) -> bool:
-    """A decode-width call on the GPU in a 16-bit type, with the plain
-    traditional rope and a norm weight in the row's type."""
+    """A decode-width call on the GPU in a 16-bit type, with a plain rope
+    (either pair order) and a norm weight in the row's type."""
     return (
         x.ndim == 3
         and x.shape[1] <= MAX_ROWS
@@ -169,7 +173,6 @@ def eligible(x: mx.array, norm, rope, latent: int, rope_dims: int) -> bool:
         and rope_dims == ROPE
         and x.dtype in (mx.float16, mx.bfloat16)
         and type(rope) is nn.RoPE
-        and rope.traditional
         and rope.scale == 1.0
         and "weight" in norm
         and norm.weight.dtype == x.dtype
@@ -192,6 +195,7 @@ def kv_row(compressed, norm, rope, offset: int) -> mx.array:
             ("R", LATENT),
             ("P", ROPE),
             ("L", L),
+            ("TRAD", bool(rope.traditional)),
         ],
         grid=(B * L * 128, 1, 1),
         threadgroup=(128, 1, 1),
@@ -216,6 +220,7 @@ def q_row(emb, q_flat, rope, offset: int) -> mx.array:
             ("H", H),
             ("L", L),
             ("QD", qd),
+            ("TRAD", bool(rope.traditional)),
         ],
         grid=(B * H * L * 32, 1, 1),
         threadgroup=(32, 1, 1),

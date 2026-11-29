@@ -102,9 +102,12 @@ def _kq_tail_kernel(name: str):
     return fn
 
 
-# Queries per call that take kq's sparse decode kernel: a decode step, or a
-# speculative verify block.
+# Queries per call that reuse one evaluated zero value slot: a decode step,
+# or a speculative verify block.
 _KQ_MAX_L = 8
+# Queries per call of kq's sparse decode kernel (its limit). A longer prefill
+# chunk runs in blocks of this many.
+_KQ_BLOCK = 4096
 
 
 @functools.cache
@@ -626,30 +629,42 @@ class HyV4Attention(nn.Module):
                 and mx.default_device().type == mx.DeviceType.gpu
                 and env_bool("GMLX_HY4_SPARSE_KQ", True))
 
-    def _step_kq(self, q_nope, q_pe, kv, top_k, mask):
-        """A decode step or a verify block as one kq kernel call over the
-        cache rows ``kv``: every row read whole while the cache is within
-        the key budget, the picked rows through the index list past it,
-        the rope half as the score-only tail. ``mask`` is the call's bool
-        [L, S] visibility, None for one query."""
+    def _step_kq(self, q_nope, q_pe, kv, top_k, mask, q=None):
+        """Attention on kq's sparse decode kernel over the cache rows
+        ``kv``, the queries a batch dimension: every row read whole while
+        the cache is within the key budget, the picked rows through the
+        index list past it, the rope half as the score-only tail. ``mask``
+        is the call's bool [L, S] visibility, None for one query. ``q`` is
+        the query rows when the caller has built them. A chunk longer than
+        the kernel takes runs in blocks of queries."""
         B, _, L, _ = q_nope.shape
         kernel = _kq_tail_kernel("sdpa_sparse_decode")
-        q = mx.concatenate([self.embed_q(q_nope).astype(kv.dtype),
-                            q_pe.astype(kv.dtype)], axis=-1)
-        if top_k is None:
-            out = kernel(q, kv, kv[:, 0, :1], _no_rows(B, L), self.scale,
-                         sinks=self.sinks, win_mask=mask, score_tail=64)
-        else:
-            idx = top_k[:, 0].astype(mx.int32)
+        if q is None:
+            q = mx.concatenate([self.embed_q(q_nope).astype(kv.dtype),
+                                q_pe.astype(kv.dtype)], axis=-1)
+        idx = None if top_k is None else top_k[:, 0].astype(mx.int32)
+        outs = []
+        for j0 in range(0, L, _KQ_BLOCK):
+            j1 = min(j0 + _KQ_BLOCK, L)
+            qb = q if j1 - j0 == L else q[:, :, j0:j1]
+            mb = None if mask is None else mask[j0:j1]
+            if idx is None:
+                outs.append(kernel(
+                    qb, kv, kv[:, 0, :1], _no_rows(B, j1 - j0), self.scale,
+                    sinks=self.sinks, win_mask=mb, score_tail=64))
+                continue
+            ib = idx if j1 - j0 == L else idx[:, j0:j1]
             sel_mask = None
-            if mask is not None:
+            if mb is not None:
                 # A query with fewer visible keys than the budget picks
                 # some it cannot see.
                 sel_mask = mx.take_along_axis(
-                    mx.broadcast_to(mask, (B,) + mask.shape), idx, axis=-1)
-            out = kernel(q, kv[:, :, -1:], kv[:, 0], idx, self.scale,
-                         sinks=self.sinks, win_mask=_no_window(L),
-                         sel_mask=sel_mask, score_tail=64)
+                    mx.broadcast_to(mb, (B,) + mb.shape), ib, axis=-1)
+            outs.append(kernel(
+                qb, kv[:, :, -1:], kv[:, 0], ib, self.scale,
+                sinks=self.sinks, win_mask=_no_window(j1 - j0),
+                sel_mask=sel_mask, score_tail=64))
+        out = outs[0] if len(outs) == 1 else mx.concatenate(outs, axis=2)
         return self.unembed_out(out)
 
     def __call__(
@@ -663,25 +678,45 @@ class HyV4Attention(nn.Module):
         B, L, _ = x.shape
 
         qr = self.q_a_layernorm(self.q_a_proj(x))
-        q = self.q_b_proj(qr).reshape(
+        q_flat = self.q_b_proj(qr)
+        q = q_flat.reshape(
             B, L, self.num_heads, self.q_head_dim).transpose(0, 2, 1, 3)
         q_nope, q_pe = mx.split(q, [self.qk_nope_head_dim], axis=-1)
 
         compressed = self.kv_a_proj_with_mqa(x)
-        compressed, k_pe = mx.split(compressed, [self.kv_lora_rank], axis=-1)
-        k_pe = k_pe.reshape(
-            B, L, 1, self.qk_rope_head_dim).transpose(0, 2, 1, 3)
-        latent = mx.expand_dims(self.kv_a_layernorm(compressed), axis=1)
 
         # A full layer's cache is a CacheList (latent, indexer keys); a
         # shared layer owns no indexer, so its cache is the latent alone.
         kv_cache, idx_cache = split_cache(cache)
 
         offset = kv_cache.offset if kv_cache is not None else 0
-        q_pe = _rope_pe(self.rope, self.args, q_pe, offset, pos)
-        k_pe = _rope_pe(self.rope, self.args, k_pe, offset, pos)
-
-        kv = mx.concatenate([latent, k_pe.astype(latent.dtype)], axis=-1)
+        # Where the rope starts: the slot, or the text position after an
+        # image. None for rows that hold image slots.
+        rope_at_0 = offset if pos is None else pos.start
+        mask_ok = ((L == 1 and mask is None)
+                   or (isinstance(mask, mx.array) and mask.ndim == 2))
+        q_rows = None
+        if (mask_ok and rope_at_0 is not None
+                and q_flat.dtype == compressed.dtype
+                and self._kq_ok(compressed)
+                and row_kernels.eligible(
+                    compressed, self.kv_a_layernorm, self.rope,
+                    self.kv_lora_rank, self.qk_rope_head_dim)):
+            # A decode step: the key row and the query rows, a kernel each.
+            kv = row_kernels.kv_row(
+                compressed, self.kv_a_layernorm, self.rope, rope_at_0)
+            q_rows = row_kernels.q_row(
+                self.embed_q(q_nope).astype(q_flat.dtype), q_flat,
+                self.rope, rope_at_0)
+        else:
+            compressed, k_pe = mx.split(
+                compressed, [self.kv_lora_rank], axis=-1)
+            k_pe = k_pe.reshape(
+                B, L, 1, self.qk_rope_head_dim).transpose(0, 2, 1, 3)
+            latent = mx.expand_dims(self.kv_a_layernorm(compressed), axis=1)
+            q_pe = _rope_pe(self.rope, self.args, q_pe, offset, pos)
+            k_pe = _rope_pe(self.rope, self.args, k_pe, offset, pos)
+            kv = mx.concatenate([latent, k_pe.astype(latent.dtype)], axis=-1)
         if kv_cache is not None:
             kv, _ = kv_cache.update_and_fetch(
                 kv, _zero_values(B, L, kv.dtype))
@@ -702,10 +737,8 @@ class HyV4Attention(nn.Module):
                 and idx_cache.keys is not None:
             depends_keys(kv_cache, (idx_cache.keys, idx_cache.values))
 
-        if (L <= _KQ_MAX_L and self._kq_ok(kv)
-                and (mask is None or (not isinstance(mask, str)
-                                      and mask.ndim == 2))):
-            out = self._step_kq(q_nope, q_pe, kv, top_k, mask)
+        if mask_ok and self._kq_ok(kv):
+            out = self._step_kq(q_nope, q_pe, kv, top_k, mask, q=q_rows)
             out = out.transpose(0, 2, 1, 3).reshape(B, L, -1)
             out = out * mx.sigmoid(self.attn_gate(x)).astype(out.dtype)
             return self.o_proj(out), top_k
