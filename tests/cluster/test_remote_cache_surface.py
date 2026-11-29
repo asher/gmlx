@@ -284,3 +284,31 @@ def test_copies_clone_on_the_follower_and_nothing_pickles():
     del c, twin, snap, obj
     gc.collect()
     assert set(handles) <= set(seg.freed) and len(seg.ops) == n_ops   # queued, never sent
+
+
+def test_a_snapshot_bound_to_no_segment_is_a_miss():
+    """A stand-in never bound to a segment snapshots as empty; restoring
+    that into another unbound one, or reserving on one, is a miss, never
+    an attribute error."""
+    snap = RemoteSegmentCache().prefix_cache_snapshot()
+    fresh = RemoteSegmentCache()
+    with pytest.raises(ClusterCacheMiss, match="bound to no segment"):
+        fresh.prefix_cache_restore(snap)
+    with pytest.raises(ClusterCacheMiss, match="bound to no segment"):
+        fresh.prefix_cache_reserve(8)
+
+
+def _restored(seg, tokens: int) -> list:
+    """A prompt cache as a prefix lookup hands it back."""
+    row = [_kv(tokens), _kv(tokens), RemoteSegmentCache()]
+    row[2].prefix_cache_restore(_live(seg, tokens)[2].prefix_cache_snapshot())
+    return row
+
+
+def test_a_warm_batch_with_a_row_the_follower_dropped_prefills_cold():
+    seg = FakeSegment()
+    rows = [_restored(seg, 16), _restored(seg, 8)]
+    out, n = apc.make_warm_batch_exact_cache_multi(rows, [16, 8])
+    assert n == 16 and isinstance(out[2], RemoteSegmentCache) and out[2].batch
+    seg.held.pop(rows[0][2].handle)              # evicted on the follower
+    assert apc.make_warm_batch_exact_cache_multi(rows, [16, 8]) == (None, 0)

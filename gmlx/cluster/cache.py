@@ -269,6 +269,8 @@ class RemoteSegmentCache(_BaseCache):
             self.segment = snap.segment
         elif snap.segment is not self.segment:
             raise ClusterCacheMiss("the prefix snapshot belongs to another segment")
+        if self.segment is None:
+            raise ClusterCacheMiss("the prefix snapshot is bound to no segment")
         if snap.handle is None:     # an empty cache: nothing to clone
             old, self.handle, self._size, self.remote_bytes = self.handle, None, 0, 0
             _queue_free(self.segment, old)
@@ -284,13 +286,19 @@ class RemoteSegmentCache(_BaseCache):
         _queue_free(self.segment, old)
 
     def prefix_cache_reserve(self, min_capacity_tokens: int) -> tuple:
+        """Room for ``min_capacity_tokens`` on the follower. A stand-in
+        bound to no segment raises ClusterCacheMiss."""
+        if self.segment is None:
+            raise ClusterCacheMiss("a remote segment cache bound to no segment")
         self._op(Op.CACHE_RESERVE, (self.ensure(),), {"tokens": int(min_capacity_tokens)})
         return ()
 
     def prefix_cache_merge(self, rows, prefix_lens):  # pyright: ignore[reportIncompatibleMethodOverride]
         """One batched cache from the single-row caches ``rows``: restored
         ones and fresh cold ones, as the prefix cache's warm admission
-        passes them. None when a row is not a stand-in of this segment."""
+        passes them. None when a row is not a stand-in of this segment.
+        A row the follower no longer holds raises ClusterCacheMiss, which
+        the warm merge takes as a miss, so the batch prefills cold."""
         rows = list(rows)
         if not rows or any(not isinstance(r, RemoteSegmentCache) or r.segment is not self.segment
                            for r in rows):

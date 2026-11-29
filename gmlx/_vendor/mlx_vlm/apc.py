@@ -4499,8 +4499,16 @@ def _merge_exact_cache_entries(
 ) -> Any:
     """Merge single-row exact snapshots via the registered cache adapter."""
     from .apc_adapters import merge_cache_entries
+    from gmlx.cluster.errors import ClusterCacheMiss
 
-    return merge_cache_entries(entries, prefix_lens)
+    # gmlx: a split model's row that the other Mac no longer holds is a
+    # miss: None, so the warm batch prefills cold, as for any merge that
+    # cannot be made.
+    try:
+        return merge_cache_entries(entries, prefix_lens)
+    except ClusterCacheMiss as e:
+        logger.info("APC: remote segment row unavailable for a warm merge (%s)", e)
+        return None
 
 
 def _empty_quant_batch_cache(left_padding: List[int], kv_quant_config: dict) -> Any:
