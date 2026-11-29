@@ -11,6 +11,8 @@ adhere to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - SenseNova-Loop-9B GGUFs run, with image input through its mmproj,
   speculative decoding on its built-in MTP head, and LoRA adapters from
   `gmlx train` or llama.cpp.
+- Hy4 drafts with Tencent's DFly2 drafter, from `--draft-gguf` or the
+  model's folder, when the drafter fits beside the experts in memory.
 
 ### Fixed
 

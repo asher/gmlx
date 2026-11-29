@@ -181,6 +181,14 @@ experts and decodes without the drafter:
 [mtp] auto MTP is off: the experts stay in memory, and the 2.8 GB MTP drafter does not fit beside them. --speculative streams the experts to keep it.
 ```
 
+A drafter that a flag or `speculative: true` asked for loads, and the
+experts stream. When they would stay in memory without it, the stream line
+says so:
+
+```text
+[stream] the experts stream because the model is over its memory budget: holding them takes 235.0 GB, past the 232.7 GB budget. The 4.6 GB MTP drafter asked for tips them over, and without it they stay in memory. GMLX_OVERCOMMIT=1 keeps them in memory unless the memory the kernel can reclaim runs out while they wire.
+```
+
 ## When a model cannot stream
 
 A MoE file holds two kinds of tensors. The routed experts stream from
