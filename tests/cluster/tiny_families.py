@@ -30,10 +30,16 @@ CONFIGS = {
                          moe_intermediate_size=16, moe_layer_start_index=1),
     "minimax": _cfg("minimax", num_experts_per_tok=2, num_local_experts=4,
                     shared_intermediate_size=16, rotary_dim=4, intermediate_size=16),
+    # Layers 1 and 3 run MiniMax sparse attention. Blocks of 2 tokens and a
+    # top 2 make a 7-token prompt select blocks, so the sparse prefill and
+    # decode run, not the dense form a short cache takes.
     "minimax_m3": _cfg("minimax_m3", num_experts_per_tok=2, num_local_experts=4,
                        dense_intermediate_size=64, shared_intermediate_size=16,
                        rotary_dim=4, intermediate_size=16,
-                       mlp_layer_types=["dense", "sparse", "sparse", "sparse"]),
+                       mlp_layer_types=["dense", "sparse", "sparse", "sparse"],
+                       use_sparse_attention=True, msa_layers=[1, 3], sparse_index_dim=8,
+                       sparse_num_index_heads=2, sparse_topk_blocks=2,
+                       sparse_block_size=2),
     "granite": _cfg("granite", logits_scaling=2.0, attention_multiplier=0.125,
                     embedding_multiplier=4.0, residual_multiplier=0.5,
                     attention_bias=False, mlp_bias=False),

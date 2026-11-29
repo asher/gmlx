@@ -78,6 +78,9 @@ def test_segment_skeletons_union_to_the_model(model_type):
     spec = adapter.spec(adapter.trunk_of(ref))
     full = dict(tree_flatten(ref.parameters()))
     cuts = (spec.cuts[0], spec.cuts[-1]) if len(spec.cuts) > 1 else spec.cuts
+    # What the unsplit load takes: the model's own sanitize of every weight.
+    whole, _ = build_model(CONFIGS[model_type])
+    want = whole.sanitize(dict(full)) if hasattr(whole, "sanitize") else full
     seen: dict = {}
     for seg in split(spec, cuts):
         owner, _ = build_model(CONFIGS[model_type])
@@ -89,8 +92,9 @@ def test_segment_skeletons_union_to_the_model(model_type):
         got = dict(tree_flatten(owner.parameters()))
         assert not got.keys() & seen.keys()
         seen.update(got)
-    assert seen.keys() == full.keys()
-    assert all(mx.array_equal(seen[k], full[k]) for k in full)
+    assert seen.keys() == full.keys() == want.keys()
+    assert all(seen[k].dtype == want[k].dtype and mx.array_equal(seen[k], want[k])
+               for k in want)
 
 
 # Real loads of tiny GGUFs.

@@ -220,7 +220,8 @@ class LayerLoop(SegmentAdapter):
     def scale(self, trunk, h):
         return h
 
-    def layer_cache(self, owner, trunk, i: int):
+    def layer_cache(self, owner, trunk, i: int) -> Any:
+        """The cache of layer ``i``: a KVCache, or a family's own kind."""
         from gmlx.cache.kv_cache import KVCache
 
         return KVCache()

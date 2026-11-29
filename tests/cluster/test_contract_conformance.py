@@ -52,12 +52,15 @@ def _install(adapter, owners, bounds):
     head.__class__ = type(base.__name__, (base,), {"__call__": __call__})
 
 
-def _to_batch(c):
-    """The batch cache the engine makes for ``c`` (``_make_cache``)."""
+def _to_batch(c, left_pad=LEFT_PAD):
+    """The batch cache the engine makes for ``c`` (``_make_cache``). The
+    engine never batches a MiniMax sparse-attention cache (its to_batch
+    refuses), so the B=2 run of that family takes plain batch caches and
+    the dense attention they fall back to; B=1 runs the sparse path."""
     if isinstance(c, kv_cache.RotatingKVCache):
-        return kv_cache.BatchRotatingKVCache(c.max_size, LEFT_PAD)
+        return kv_cache.BatchRotatingKVCache(c.max_size, left_pad)
     assert isinstance(c, kv_cache.KVCache)
-    return kv_cache.BatchKVCache(LEFT_PAD)
+    return kv_cache.BatchKVCache(left_pad)
 
 
 def _drive(model, caches, batch: bool):
@@ -107,18 +110,22 @@ def test_split_forward_equals_unsplit(model_type, batch):
         _check_split(ref, adapter, model_type, cuts, spec.n_layers, batch)
 
 
-def _check_split(ref, adapter, model_type, cuts, n, batch):
+def _segments(ref, adapter, model_type, cuts, n):
     bounds = list(zip((0,) + cuts, cuts + (n,)))
-
-    base = copy(ref, model_type)
-    want_caches = kv_cache.make_prompt_cache(base)
     owners = []
     for s, e in bounds:
         owner = copy(ref, model_type)
         adapter.prune(owner, Segment(s, e, n))
         owners.append(owner)
-    got_caches = [c for owner, (s, e) in zip(owners, bounds)
-                  for c in adapter.make_cache(owner, s, e)]
+    caches = [c for owner, (s, e) in zip(owners, bounds)
+              for c in adapter.make_cache(owner, s, e)]
+    return owners, bounds, caches
+
+
+def _check_split(ref, adapter, model_type, cuts, n, batch):
+    base = copy(ref, model_type)
+    want_caches = kv_cache.make_prompt_cache(base)
+    owners, bounds, got_caches = _segments(ref, adapter, model_type, cuts, n)
     _same_caches(want_caches, got_caches)
     if batch:
         want_caches = [_to_batch(c) for c in want_caches]
@@ -130,6 +137,71 @@ def _check_split(ref, adapter, model_type, cuts, n, batch):
     for step, (u, v) in enumerate(zip(want, got)):
         assert u.dtype == v.dtype and mx.array_equal(u, v), f"cuts {cuts} step {step} logits"
     _same_caches(want_caches, got_caches)
+
+
+def test_minimax_m3_runs_sparse_attention_on_both_sides(monkeypatch):
+    """The tiny config takes the sparse prefill and decode, so the split is
+    held to them, not to the dense form."""
+    from gmlx.models import minimax_m3
+
+    calls = []
+    for name in ("_msa_prefill", "_msa_decode"):
+        real = getattr(minimax_m3.MiniMaxM3Attention, name)
+
+        def spy(self, *a, _real=real, _name=name, **kw):
+            calls.append(_name)
+            return _real(self, *a, **kw)
+        monkeypatch.setattr(minimax_m3.MiniMaxM3Attention, name, spy)
+    ref = build("minimax_m3")
+    adapter = contract.adapter_for("minimax_m3")
+    spec = adapter.spec(adapter.trunk_of(ref))
+    _check_split(ref, adapter, "minimax_m3", (spec.cuts[0],), spec.n_layers, False)
+    # Two sparse layers, each run unsplit and split: a prefill and two decodes.
+    assert calls.count("_msa_prefill") == 4 and calls.count("_msa_decode") == 8
+
+
+def test_ministral3_takes_the_scale_offset_from_a_cache_of_layer_0s_kind():
+    """In a right-padded batch prefill a sliding cache rolls a row's padding
+    out of its window at the next chunk, so its offset falls behind a full
+    cache's until finalize. The trunk reads layer 0's cache, a sliding one;
+    the segment after cut 1 starts on full layers and must read its
+    sliding layer's cache. The third chunk's scale shows which it read:
+    row 1's positions start at 3 or at 4, either side of a step of the
+    scale (original_max_position_embeddings 4)."""
+    model_type = "ministral3"
+    ref = build(model_type)
+    adapter = contract.adapter_for(model_type)
+    n = adapter.spec(adapter.trunk_of(ref)).n_layers
+    assert adapter.trunk_of(ref).layer_types[:2] == ["sliding_attention", "full_attention"]
+    prompt = mx.array(PROMPT)
+    lengths, right = [7, 1], [0, 6]
+
+    def drive(model, caches):
+        for c in caches:
+            c.prepare(lengths=lengths, right_padding=right)
+        out, offsets = [], None
+        for a, b in ((0, 2), (2, 4), (4, 7)):
+            if a == 4:
+                offsets = [c.offset.tolist() for c in caches]
+            out.append(model(prompt[:, a:b], cache=caches))
+            mx.eval(out, [c.state for c in caches])
+        for c in caches:
+            c.finalize()
+        for step in DECODE:
+            out.append(model(mx.array(step), cache=caches))
+            mx.eval(out[-1], [c.state for c in caches])
+        return out, offsets
+
+    base = copy(ref, model_type)
+    want, _ = drive(base, [_to_batch(c, [0, 0]) for c in kv_cache.make_prompt_cache(base)])
+    owners, bounds, caches = _segments(ref, adapter, model_type, (1,), n)
+    _install(adapter, owners, bounds)
+    got, offsets = drive(owners[0], [_to_batch(c, [0, 0]) for c in caches])
+    # Before the third chunk: sliding layers 0 and 3 at row 1's length plus
+    # the chunk, full layer 1 counting the padding too.
+    assert offsets[0] == offsets[3] == [4, 3] and offsets[1] == [4, 4]
+    for step, (u, v) in enumerate(zip(want, got)):
+        assert mx.array_equal(u, v), f"step {step} logits"
 
 
 def test_prune_keeps_only_the_segment():
