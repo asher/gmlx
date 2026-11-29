@@ -20,6 +20,7 @@ adhere to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Changed
 
+- gmlx requires mlx 0.32.5 and mlx-kquant 0.6.0.
 - Qwen3.8-Flash-Next verify steps take less GPU time.
 - Qwen3.8-Flash-Next drafts faster with its DFlash 2 drafter, which attends
   over its key ring in place instead of copying the rows it reads.
