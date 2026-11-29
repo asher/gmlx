@@ -59,6 +59,7 @@ from __future__ import annotations
 import importlib
 import os
 import sys
+import threading
 import warnings
 import weakref
 
@@ -193,6 +194,21 @@ def cb_caps():
     return tuple(get())
 
 
+def global_cb_caps():
+    """The global command buffer caps table, which a thread with no caps
+    of its own runs on, or None without the caps. Read on a thread of its
+    own: get_cb_caps answers with the calling thread's caps when it holds
+    some, and a write to read it would reach every other thread."""
+    get = _setters.get("get_cb_caps")
+    if get is None or not _gpu():
+        return None
+    out: list = []
+    th = threading.Thread(target=lambda: out.append(tuple(get())))
+    th.start()
+    th.join()
+    return out[0]
+
+
 # The cb_phase fields this module hands back, as its import leaves them:
 # the test thread's record, then the process-wide lift.
 _CB_PHASE_THREAD = {"phase": None, "caps": None, "holds": 0, "spec": False}
@@ -227,22 +243,19 @@ def _put_back_cb_phase(fields: dict) -> bool:
     return True
 
 
-def _put_back_cb_caps(caps, own) -> bool:
-    """Give the test thread ``own`` as its caps (none of its own for
-    None), then the global table ``caps`` where the thread reads it. True
-    when either had changed."""
-    if caps is None:
+def _put_back_cb_caps(table, own) -> bool:
+    """Put back the global table ``table`` and give the test thread
+    ``own`` as its caps (none of its own for None). True when either had
+    changed."""
+    if table is None:
         return False
     before = cb_caps()
+    changed = tuple(_setters["set_cb_caps"](*table)) != table
     if own is None:
         _setters["clear_thread_cb_caps"]()
     else:
         _setters["set_thread_cb_caps"](*own)
-    changed = cb_caps() != before
-    if own is None and cb_caps() != caps:
-        changed = True
-        _setters["set_cb_caps"](*caps)
-    return changed
+    return changed or cb_caps() != before
 
 
 def _prefill_decay():
@@ -357,7 +370,7 @@ def capture() -> dict:
         "streams": {},
         "set_wired_limit": mx.set_wired_limit,
         "device_info": mx.device_info,
-        "cb_caps": cb_caps(),
+        "cb_global": global_cb_caps(),
         # Before the module is imported, the fields its first flip finds.
         "cb_phase": {k: (_cb_phase_state() or _CB_PHASE_FRESH)[k]
                      for k in _CB_PHASE_FRESH},
@@ -455,7 +468,7 @@ def restore(state: dict) -> list:
         _setters["seed"]((int(hi) << 32) | int(lo))
     if _put_back_cb_phase(state["cb_phase"]):
         changed.append("cb_phase")
-    if _put_back_cb_caps(state["cb_caps"], state["cb_phase"]["caps"]):
+    if _put_back_cb_caps(state["cb_global"], state["cb_phase"]["caps"]):
         changed.append("cb_caps")
     for mod, fn in state["wired_limit"]:
         if getattr(mod, "wired_limit", _MISSING) is fn:

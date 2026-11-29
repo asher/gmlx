@@ -60,7 +60,8 @@ class _Marked:
 @pytest.fixture
 def phases(monkeypatch):
     """cb_phase live on the real caps: global caps of GLOBAL, prefill on
-    PREFILL, a model in RAM decoding in one buffer, the lift on LIFT."""
+    PREFILL, a model in RAM decoding in one buffer, the lift on LIFT. The
+    global table goes back as the fixture found it."""
     import gmlx.serve.cb_phase as cb_phase
 
     for k in ("MLX_MAX_OPS_PER_BUFFER", "MLX_MAX_MB_PER_BUFFER",
@@ -74,9 +75,10 @@ def phases(monkeypatch):
     monkeypatch.setattr(cb_phase, "RAM_DECODE", (HIGH, HIGH))
     monkeypatch.setattr(cb_phase, "COARSE", LIFT)
     cb_phase.clear_thread()
-    kq.set_cb_caps(*GLOBAL)
+    table = kq.set_cb_caps(*GLOBAL)
     yield cb_phase
     cb_phase.clear_thread()
+    kq.set_cb_caps(*table)
 
 
 def _threads(*bodies):
