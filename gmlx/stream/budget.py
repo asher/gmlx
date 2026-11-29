@@ -790,7 +790,9 @@ class WireCheck:
     (``check_wire_beside_drafter``): to keep the experts in memory when
     it fits, else because they stream. ``table_bytes`` are streamable
     tables the load reads from the file to get under live memory
-    (``check_wire_with_tables``), out of ``wire_bytes``. ``settle_bytes``
+    (``check_wire_with_tables``), out of ``wire_bytes``. ``tipped_bytes``
+    is a drafter a flag asked for, without which the set would stay in
+    memory (``check_wire_beside_drafter``). ``settle_bytes``
     is the memory not wired a set under the budget that keeps more in
     memory than this check needs beside its keep, 0 when none does
     (``settled_wire_check``)."""
@@ -805,6 +807,7 @@ class WireCheck:
     settle_bytes: int = 0
     cap_bytes: int | None = None
     room_bytes: int = 0
+    tipped_bytes: int = 0
 
     @property
     def past_ram(self) -> bool:
@@ -829,11 +832,16 @@ class WireCheck:
     def line(self, room: KvRoom | None = None,
              depth: int | None = None) -> str:
         """The stream line of a failed check, in GB: its fixed sentence,
-        the leg that failed, and the ways to keep the experts in memory.
-        ``room`` is the KV room the keep holds, priced at ``depth``
-        (``wire_room_label``) unless it is flat. A set larger than RAM
-        gets the reason and the numbers, with no lever."""
+        the leg that failed, the drafter that tipped it, and the ways to
+        keep the experts in memory. ``room`` is the KV room the keep
+        holds, priced at ``depth`` (``wire_room_label``) unless it is
+        flat. A set larger than RAM gets the reason and the numbers, with
+        no lever."""
         lever = "" if self.past_ram else f" {OVERCOMMIT_LEVER}"
+        if self.tipped_bytes:
+            lever = (f" The {_gb(self.tipped_bytes)} MTP drafter asked for "
+                     "tips them over, and without it they stay in "
+                     f"memory.{lever}")
         if self.reason == "budget":
             past = " and more than RAM" if self.past_ram else ""
             return (f"{STREAM_OVER_BUDGET}: holding them takes "
@@ -927,14 +935,18 @@ def check_wire_beside_drafter(set_bytes: int, drafter_bytes: int, *,
     auto MTP off. When it does not, the experts stream, and a streamed
     load takes no auto drafter, unless it is ``kept_streamed`` (a VLM's
     text-only MTP), which the check then counts, as a drafter a flag
-    asked for."""
+    asked for. A drafter a flag asked for loads and the experts stream;
+    when the set fits alone, ``tipped_bytes`` says so."""
     check = check_resident_wire(set_bytes + drafter_bytes,
                                 room_bytes=room_bytes, budget=budget)
-    if check.fits or not (auto and drafter_bytes):
+    if check.fits or not drafter_bytes:
         return check
     alone = check_resident_wire(
         set_bytes, budget=budget,
         room_bytes=room_bytes if alone_room_bytes is None else alone_room_bytes)
+    if not auto:
+        return (replace(check, tipped_bytes=drafter_bytes) if alone.fits
+                else check)
     settle = max(check.settle_bytes, alone.settle_bytes)
     if alone.fits or not kept_streamed:
         return replace(alone, dropped_bytes=drafter_bytes, settle_bytes=settle)

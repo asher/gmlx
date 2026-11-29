@@ -476,8 +476,23 @@ def _mtp_dbg(msg: str) -> None:
         print(msg, file=sys.stderr, flush=True)
 
 
-def _patch_draft_head_quantized(drafter, head_attr: str = "_lm_head_fn") -> None:
-    """Swap the drafter's lm_head for a q8_0-encoded draft-side copy.
+# The draft-head copy of the Hy4 DFly2 drafter: q4_0 drafts level with
+# q8_0 on Hy4 and holds 0.37 GB less beside the experts.
+_DFLY2_DRAFT_HEAD = "q4"
+
+
+def draft_head_codec(default: str = "q8") -> str | None:
+    """The kq codec of a drafter's draft-side head copy: GMLX_DRAFT_HEAD,
+    else ``default``; None keeps the stock head (``f16``)."""
+    return {"q8": "q8_0", "q4": "q4_0"}.get(
+        os.environ.get("GMLX_DRAFT_HEAD", default))
+
+
+def _patch_draft_head_quantized(drafter, head_attr: str = "_lm_head_fn",
+                                default: str = "q8") -> None:
+    """Swap the drafter's lm_head for a quantized draft-side copy, q8_0
+    unless ``default`` or GMLX_DRAFT_HEAD names another
+    (``draft_head_codec``).
 
     The draft proposal only needs argmax/sample fidelity; verify keeps the
     target's own head, so emitted tokens are unchanged (lossless). On targets
@@ -488,10 +503,7 @@ def _patch_draft_head_quantized(drafter, head_attr: str = "_lm_head_fn") -> None
     bytes for acceptance risk (measurement-gated).
     ``head_attr`` names the drafter attribute its bind sets to the head.
     """
-    mode = os.environ.get("GMLX_DRAFT_HEAD", "q8")
-    if mode == "f16":
-        return
-    codec = {"q8": "q8_0", "q4": "q4_0"}.get(mode)
+    codec = draft_head_codec(default)
     if codec is None:
         return
     orig_bind = drafter.bind
@@ -2324,7 +2336,7 @@ def _load_hy_v4_dfly2_drafter(
     from .drafter_protocol import validate_drafter
 
     validate_drafter(drafter)
-    _patch_draft_head_quantized(drafter)
+    _patch_draft_head_quantized(drafter, default=_DFLY2_DRAFT_HEAD)
     _stamp_mtp_width_cap(drafter, "hy_v4", target=target, hard_limit=1,
                          log=log)
     return drafter
