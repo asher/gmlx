@@ -7,7 +7,7 @@ the defect.
 
 ## `mx.addmm` misreads a first argument of one column on the GPU
 
-- Dependency: mlx 0.32.2 and 0.32.3, GPU streams. The CPU stream is right.
+- Dependency: mlx 0.32.2, 0.32.3 and 0.32.5, GPU streams. The CPU stream is right.
 - Affected: `mx.addmm(c, a, b)` whose result has one column and more than one row, so c is
   [..., M, 1] with M above 1, when c is a view whose M values are not consecutive in memory: a
   column of a wider array, every second row of a taller one, reversed rows, a transposed row.
@@ -49,7 +49,8 @@ print(mx.addmm(mx.contiguous(c), a, b).reshape(-1))  # GPU: [3, 10, 17]
 ## `mx.pad` misplaces its input past 2^31 output elements on the GPU
 
 - Dependency: mlx 0.32.3, which mlx-kquant 0.5 pins, measured on GPU streams. 0.32.4 has the same
-  code. The CPU stream is right. MLX main fixes it in afc03c5 (#4744), which no release carries yet.
+  code. The CPU stream is right. 0.32.5 carries the fix, afc03c5 (#4744), and the repro below is
+  right there.
 - Affected: `mx.pad` in the constant mode, when the output holds more than 2^31 elements, the input
   holds at most INT32_MAX, and the input's last element lands more than INT32_MAX elements past
   its first one in the output. That takes a padded axis after a non-unit one, such as the token axis
@@ -105,8 +106,8 @@ print((out[:, 0] != want).sum())  # 0
 - Guard: `pad` in `gmlx/mlx_guards.py`, which all four call. Past 2^31 output elements it builds
   the output as the fill with the input written in by a slice update. At or under 2^31 it is the
   stock op, so the graph of every smaller shape is unchanged. At the tested shapes it holds the
-  stock op's memory peak. It stays until an MLX release carries afc03c5 and an A/B on these shapes
-  shows the stock op right.
+  stock op's memory peak. It stays until an A/B on these shapes shows the stock op of 0.32.5
+  right.
 - Test: `test_a_row_joining_a_batch_past_2_31_elements_keeps_every_key`,
   `test_a_row_joining_sliding_window_rows_past_2_31_elements_keeps_every_key` and
   `test_a_row_joining_a_quantized_batch_past_2_31_elements_keeps_every_key` in
@@ -128,8 +129,8 @@ print((out[:, 0] != want).sum())  # 0
 ## `mx.concatenate` misplaces an input past 2^31 output elements on the GPU
 
 - Dependency: mlx 0.32.3, which mlx-kquant 0.5 pins, measured on GPU streams. 0.32.4 has the same
-  code. The CPU stream is right. MLX main fixes it in df46f58 (#4758), which no release carries yet.
-  `mx.stack` on a later axis goes through concatenate.
+  code. The CPU stream is right. 0.32.5 carries the fix, df46f58 (#4758), and the repro below is
+  right there. `mx.stack` on a later axis goes through concatenate.
 - Affected: `mx.concatenate` when the output holds more than 2^31 elements, an input holds at most
   INT32_MAX, and that input's last element lands more than INT32_MAX elements past its first one in
   the output. That takes a joined axis after a non-unit one, such as the token axis of [B, H, S, D]
@@ -191,8 +192,8 @@ print((out[:, 0] != want).sum())  # 0
 - Guard: `concatenate` in `gmlx/mlx_guards.py`, which all six call. Past 2^31 output elements it
   builds the output as zeros with each input written in by a slice update. At or under 2^31 it is
   the stock op, so the graph of every smaller shape is unchanged. At the tested shapes it holds the
-  stock op's memory peak. It stays until an MLX release carries df46f58 and an A/B on these shapes
-  shows the stock op right.
+  stock op's memory peak. It stays until an A/B on these shapes shows the stock op of 0.32.5
+  right.
 - Test: `test_a_decode_regrow_past_2_31_elements_keeps_every_key` in
   `tests/cache/test_kv_past_int32.py`, `test_joining_rows_padded_past_2_31_elements_keep_every_key`
   in `tests/spec/test_shared_kv_past_int32.py` and
@@ -210,7 +211,8 @@ print((out[:, 0] != want).sum())  # 0
 
 ## A gather misreads a strided view that spans more than INT32_MAX elements on the GPU
 
-- Dependency: mlx 0.32.3, GPU streams. The CPU stream is right.
+- Dependency: mlx 0.32.3, GPU streams. The CPU stream is right. 0.32.5 fixes it in 06122f8b
+  (#4724), and the repro below is right there.
 - Affected: a gather, `mx.take(x, indices, axis=...)` or an index such as `x[0]` or `x[idx]`,
   when x is a strided view of at most INT32_MAX elements whose elements span more than INT32_MAX
   elements of its buffer: one part of a split of a fused product with many rows, or a band of
@@ -248,7 +250,7 @@ print((mx.take(mx.contiguous(view), mx.arange(rows), axis=0)[:, 0] != want).sum(
 
 ## CPU reductions lose digits over a long row
 
-- Dependency: mlx 0.32.3, CPU streams. GPU streams are right.
+- Dependency: mlx 0.32.3 and 0.32.5, CPU streams. GPU streams are right.
 - Affected: `mx.fast.layer_norm`, `mx.mean`, `mx.var` and `mx.sum` over a long float32 axis on
   the CPU stream, which is the device of gmlx's CI and of `KQUANT_FORCE_CPU=1`.
 - What goes wrong: a CPU reduction adds the row in float32 one element after another, so its error
@@ -281,7 +283,8 @@ for s in (mx.cpu, mx.gpu):
 
 ## Integer floor division runs as eight GPU kernels
 
-- Dependency: mlx 0.32.3, any stream.
+- Dependency: mlx 0.32.3, any stream. 0.32.5 builds the op as one FloorDivide primitive
+  (2654664a, #4642), and the repro below counts 2 ops there, one of them a kernel.
 - Affected: `a // k` and `mx.floor_divide` on integer arrays, unsigned ones included.
 - What goes wrong: the op is built as a divide plus a sign fix of seven more ops (remainder,
   compares, a logical and, a cast, a subtract), each its own kernel. The values are right. For an
