@@ -85,6 +85,12 @@ class _Thread(threading.local):
     model, _UNSET when the last set had no model. holds: the hold blocks
     the thread is in. spec: its speculative rounds are on."""
 
+    phase: str | None
+    caps: tuple[int, int] | None
+    model: object
+    holds: int
+    spec: bool
+
     def __init__(self):
         self.phase = None
         self.caps = None
@@ -139,7 +145,7 @@ def clear_thread() -> None:
     if _tl.caps is not None:
         kq = _kq()
         if kq:
-            kq.clear_thread_cb_caps()
+            _put(kq, None)
     _tl.phase, _tl.caps, _tl.model = None, None, _UNSET
 
 
@@ -204,10 +210,10 @@ def _ref(model):
 def _same_model(model) -> bool:
     """``model`` is the model this thread's caps were last set for."""
     ref = _tl.model
-    if ref is _UNSET:
-        return False
     if ref is None:
         return model is None
+    if not isinstance(ref, weakref.ref):
+        return False                    # _UNSET: no repeat shortcut
     return model is not None and ref() is model
 
 
