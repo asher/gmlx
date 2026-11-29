@@ -865,3 +865,28 @@ def test_reinstall_under_another_wrap_keeps_it(monkeypatch):
     k = mx.ones((1, 4, 8, 64), dtype=mx.float16)
     mx.eval(mx.fast.scaled_dot_product_attention(q, k, k, scale=1.0))
     assert calls == [1]
+
+
+def test_a_sliding_window_takes_the_stock_op(monkeypatch):
+    """mlx 0.32.5 gives the stock op a window_size. The kq routes attend
+    over every key, so a call with a window goes to the stock op with it,
+    and the same call without one takes its route."""
+    stock = _stock_sdpa()
+    monkeypatch.setattr(attn_hd512, "_orig_sdpa", stock)
+    monkeypatch.setattr(attn_hd512, "_PREFILL_TILE", 8)
+    q, k, v = (a.astype(mx.float32) for a in _rand(24, kL=24, hq=4, hkv=2))
+
+    def routed(**kw):
+        before = attn_hd512.route_counts()
+        out = attn_hd512._wrapped_sdpa(q, k, v, scale=SCALE, mask="causal",
+                                       **kw)
+        after = attn_hd512.route_counts()
+        return out, [key[0] for key in after if after[key] > before.get(key, 0)]
+
+    out, grew = routed(window_size=5)
+    assert grew == ["stock"], grew
+    want = stock(q, k, v, scale=SCALE, mask="causal", window_size=5)
+    assert mx.allclose(out, want, atol=1e-5).item()
+    full, grew = routed()
+    assert grew == ["chunked_prefill"], grew
+    assert not mx.allclose(full, want, atol=1e-3).item()

@@ -672,6 +672,10 @@ def _sdpa_debug(route, q, k, mask):
 
 
 def _wrapped_sdpa(q, k, v, *, scale=1.0, mask=None, **kw):
+    # The kq routes attend over every key, so a sliding window stays stock.
+    if kw.get("window_size", -1) != -1:
+        _route("stock", q, k, mask)
+        return _orig_sdpa(q, k, v, scale=scale, mask=mask, **kw)
     if (_HAS_GQA_DECODE and _GQA_DECODE
             and _gqa_decode_eligible(q, k, v, mask)):
         try:
