@@ -330,10 +330,19 @@ def _clone_cache_entry_for_apc(
 ) -> Optional[Any]:
     """Deep-copy one prompt-cache entry via the registered cache adapter."""
     from .apc_adapters import clone_cache_entry
+    from gmlx.cluster.errors import ClusterCacheMiss
 
-    return clone_cache_entry(
-        c, min_capacity_tokens=min_capacity_tokens, eval_targets=eval_targets
-    )
+    # gmlx: a split model's stand-in for its remote layers raises
+    # ClusterCacheMiss when the other Mac declined the snapshot or no
+    # longer holds it. The clone is then None, as for any cache that
+    # cannot be cloned: a store is declined and a lookup is a miss.
+    try:
+        return clone_cache_entry(
+            c, min_capacity_tokens=min_capacity_tokens, eval_targets=eval_targets
+        )
+    except ClusterCacheMiss as e:
+        logger.info("APC: remote segment snapshot unavailable (%s)", e)
+        return None
 
 
 def _clone_prompt_cache_for_apc(
@@ -3657,6 +3666,11 @@ class APCManager:
             min_capacity_tokens=prompt_capacity_tokens,
         )
         if prompt_cache is None:
+            # gmlx: an entry that cloned when it was stored and no longer
+            # does holds a remote snapshot the other Mac dropped: drop it.
+            with self.lock:
+                if best_key is not None and self._exact_cache.get(best_key) is best_entry:
+                    self._exact_cache.pop(best_key, None)
             return None, 0
         with self.lock:
             self.stats.exact_hits += 1

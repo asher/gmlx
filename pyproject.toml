@@ -240,6 +240,7 @@ include = [
     "gmlx/cache/fresh_gate.py",
     "gmlx/cache/retire_key.py",
     "gmlx/cache/snapshot.py",
+    "gmlx/cluster/cache.py",
     "gmlx/commands/capture.py",
     "gmlx/commands/cli.py",
     "gmlx/commands/speech_run.py",

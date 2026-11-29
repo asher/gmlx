@@ -20,6 +20,7 @@ peer store.
 | `contract.py` | `ClusterSpec`, `SegmentAdapter` and the layer-loop adapters, and the registry |
 | `families.py` | The adapter of each model type, and `UNSUPPORTED`: every other model type with its reason |
 | `segment.py` | `Segment`: one node's layers and the GGUF tensors they read |
+| `cache.py` | `RemoteSegmentCache`: the coordinator's stand-in for a remote segment's caches |
 | `cli.py` | `gmlx cluster` |
 
 ## Frames
@@ -183,3 +184,38 @@ segment's tensors, the two parameter sets union to the whole model with
 equal values, and the trunk output through both segments equals the
 whole model's. Every registered family also sanitizes, prunes and fills
 from a segment's share of its weights.
+
+## Caches of remote layers
+
+`make_cache()` on a split model gives the local layers' own caches and
+one `RemoteSegmentCache` per remote segment. The follower holds that
+segment's real caches under a handle and runs gmlx's own cache helpers on
+them. Each engine helper the stand-in meets becomes one cache op:
+
+| Engine call | Op |
+|---|---|
+| `prepare`, `finalize`, `extend`, `filter` | `CACHE_PREPARE`, `CACHE_FINALIZE`, `CACHE_EXTEND`, `CACHE_FILTER` |
+| `extract(row)` | `CACHE_EXTRACT`, a new single-row handle |
+| `merge`, the prefix cache's warm merge | `CACHE_MERGE`, a new batch handle |
+| a prefix-cache snapshot | `CACHE_CLONE` with `snapshot`, held as a `RemoteSnapshot` |
+| a restore, `copy.deepcopy` | `CACHE_CLONE`, a new handle |
+| the capacity reserve after a restore | `CACHE_RESERVE` |
+
+The follower's caches are made on the first op, so building a stack, the
+prefix-cache plan and the startup clone check send nothing. A cache never
+made snapshots as empty. Frees go through `SegmentRef.queue_free` from
+`__del__` and are never sent from it.
+
+The stand-in has no `keys`, `values`, `offset`, `caches`, `bits`,
+`is_single_row` or `from_state`, and `kv_policy_exempt` keeps it out of
+KV quantization. Its `nbytes` and `admit_bytes()` are 0: the follower's
+pool prices those bytes. It registers as a checkpoint cache, so a split
+model's prefix cache runs in exact mode.
+
+A snapshot the follower declines (`E_NO_ROOM`, or `E_REFUSED` for a
+batch its clone helper refuses) is `{"remote": None}`. Restoring that, or
+a handle the follower no longer holds, raises `ClusterCacheMiss`. The
+prefix cache's clone helper in `apc.py` returns None for it, so a store
+is declined, and a lookup is a miss that drops the entry.
+`tests/cluster/test_remote_cache_surface.py` drives each of these through
+the engine's own helpers with a fake segment.

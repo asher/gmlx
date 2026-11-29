@@ -1,0 +1,322 @@
+"""The coordinator's stand-in for the KV caches of a remote segment.
+
+``make_cache()`` on a split model returns the real caches of the local
+layers plus one :class:`RemoteSegmentCache` per remote segment. The
+follower holds the real caches of that segment's layers under a handle
+and applies gmlx's own cache helpers to them; every batch op the engine
+runs on the stand-in becomes one cache op on the follower.
+
+The stand-in deliberately has no ``keys``, ``values``, ``offset``,
+``caches``, ``bits``, ``is_single_row`` or ``from_state``, so every engine
+probe that looks for a KV layout, a cache list or a quantized cache takes
+the branch that leaves it alone. Its ``nbytes`` is 0: the bytes live on
+the follower and its pool prices them. It is registered as a checkpoint
+cache, so the prefix cache stores it whole, through
+:meth:`prefix_cache_snapshot`, as one clone on the follower.
+
+A snapshot the follower declined, or a handle it no longer holds, raises
+ClusterCacheMiss. The prefix cache's clone helper takes that as a cache
+it cannot clone: a store is declined, and a lookup is a miss that drops
+the entry and prefills from zero.
+"""
+from __future__ import annotations
+
+import contextlib
+import threading
+from typing import Sequence
+
+from gmlx._vendor.mlx_vlm.apc_adapters import Capability, register_capability
+from gmlx.cache.kv_cache import _BaseCache
+
+from .errors import ClusterCacheMiss, ClusterRemoteError, Status
+from .protocol import Op
+
+# Statuses that mean the follower no longer holds a handle.
+_GONE = frozenset({Status.E_NOT_FOUND, Status.E_STALE, Status.E_EVICTED})
+
+
+class SegmentRef:
+    """The coordinator's end of one remote segment: the link to its
+    follower and its layer range. :class:`RemoteSegmentCache` sends its
+    cache ops through here."""
+
+    start: int = 0
+    end: int = 0
+    peer: str = ""
+
+    def cache_op(self, op: int, handles: Sequence[int] = (), meta: dict | None = None) -> dict:
+        """Run one cache op on the follower and return the reply's meta.
+        Raises ClusterRemoteError for a refused op and ClusterLinkError for
+        a broken link.
+
+        The follower applies gmlx's own cache helpers to the segment's
+        caches, as the engine applies them to local ones. Every reply on a
+        cache carries ``size`` (its tokens) and ``bytes`` (its KV bytes on
+        the follower), and an op that makes a cache carries its
+        ``handle``. Each op mirrors one engine helper: EXTEND promotes a
+        single-row cache as the engine's ``_extend_cache`` does, and a
+        snapshot CLONE clones each layer with the prefix cache's clone
+        helper, answering E_REFUSED when that helper refuses one (a batch
+        of several rows) and E_NO_ROOM when the follower cannot hold it."""
+        raise NotImplementedError
+
+    def queue_free(self, handle: int) -> None:
+        """Queue a free of ``handle``. It goes out with the next op, or on
+        the idle timer; this call never sends."""
+        raise NotImplementedError
+
+
+class _Absent:
+    """A class attribute that reads as missing, so ``hasattr`` is False
+    for a name the base class defines."""
+
+    def __set_name__(self, owner, name):
+        self.name = name
+
+    def __get__(self, obj, owner=None):
+        raise AttributeError(self.name)
+
+
+class RemoteSnapshot:
+    """A prefix-cache snapshot held on the follower, or of an empty cache
+    when ``handle`` is None. When the last reference goes, the clone is
+    freed."""
+
+    __slots__ = ("segment", "handle", "size", "remote_bytes", "__weakref__")
+
+    def __init__(self, segment: SegmentRef | None, handle: int | None, size: int = 0,
+                 remote_bytes: int = 0):
+        self.segment = segment
+        self.handle = handle
+        self.size = size
+        self.remote_bytes = remote_bytes
+
+    def __reduce__(self):
+        raise TypeError("a remote prefix snapshot lives on another Mac and cannot be "
+                        "written to disk")
+
+    def __deepcopy__(self, memo):
+        return self
+
+    def __del__(self):
+        _queue_free(self.segment, self.handle)
+
+
+def _queue_free(segment, handle) -> None:
+    if segment is None or handle is None:
+        return
+    with contextlib.suppress(Exception):     # a finalizer never raises
+        segment.queue_free(handle)
+
+
+class RemoteSegmentCache(_BaseCache):
+    kv_policy_exempt = True
+    cluster_remote = True
+    from_state = _Absent()  # pyright: ignore[reportAssignmentType]
+
+    def __init__(self, segment: SegmentRef | None = None, *, handle: int | None = None,
+                 batch: bool = False, left_padding: Sequence[int] | None = None):
+        self.segment = segment
+        self.handle = handle
+        self.batch = batch
+        self._left_padding = None if left_padding is None else [int(p) for p in left_padding]
+        self._size = 0
+        self.remote_bytes = 0
+        self._lock = threading.Lock()
+
+    # The surface the engine probes.
+
+    @property
+    def state(self):
+        return []
+
+    @state.setter
+    def state(self, v):
+        raise ValueError("a remote segment cache holds no local state")
+
+    @property
+    def nbytes(self) -> int:
+        return 0
+
+    def size(self):  # pyright: ignore[reportIncompatibleMethodOverride]
+        return self._size
+
+    def empty(self) -> bool:
+        return self.handle is None or self._size == 0
+
+    def is_trimmable(self):
+        return False
+
+    def trim(self, n: int) -> int:
+        return 0
+
+    def admit_bytes(self) -> tuple[int, int, int]:
+        """Nothing for local admission: the follower's pool prices the
+        bytes, and the cluster memory hook reports them."""
+        return 0, 0, 0
+
+    # Ops on the follower.
+
+    def _op(self, op: int, handles=(), meta=None, *, mine: bool = True) -> dict:
+        """Send one op. ``mine`` is False for an op whose reply describes
+        another cache (a child, a merge, a snapshot), which notes it."""
+        if self.segment is None:
+            raise RuntimeError("this remote segment cache is not bound to a segment")
+        reply = self.segment.cache_op(op, list(handles), meta) or {}
+        if mine:
+            self._note(reply)
+        return reply
+
+    def _note(self, reply: dict) -> None:
+        if "size" in reply:
+            self._size = int(reply["size"])
+        if "bytes" in reply:
+            self.remote_bytes = int(reply["bytes"])
+
+    def _child(self, reply: dict, *, batch: bool) -> "RemoteSegmentCache":
+        out = RemoteSegmentCache(self.segment, handle=int(reply["handle"]), batch=batch)
+        out._note(reply)
+        return out
+
+    def ensure(self) -> int:
+        """The follower handle, making the follower's caches on first use."""
+        with self._lock:
+            if self.handle is None:
+                reply = self._op(Op.CACHE_MAKE, (), {"batch": self.batch,
+                                                     "left_padding": self._left_padding})
+                self.handle = int(reply["handle"])
+            return self.handle
+
+    def to_batch(self, left_padding) -> "RemoteSegmentCache":
+        """The batch form of a fresh cache, as the engine makes one per
+        layer before a batch prefill."""
+        if self.handle is not None:
+            raise ValueError("to_batch takes a fresh remote segment cache")
+        return RemoteSegmentCache(self.segment, batch=True, left_padding=_ints(left_padding))
+
+    def prepare(self, *, left_padding=None, lengths=None, right_padding=None) -> None:
+        meta = {k: _ints(v) for k, v in (("left_padding", left_padding), ("lengths", lengths),
+                                          ("right_padding", right_padding)) if v is not None}
+        self._op(Op.CACHE_PREPARE, (self.ensure(),), meta)
+
+    def finalize(self) -> None:
+        self._op(Op.CACHE_FINALIZE, (self.ensure(),))
+
+    def extend(self, other: "RemoteSegmentCache") -> None:
+        if not isinstance(other, RemoteSegmentCache) or other.segment is not self.segment:
+            raise TypeError("a remote segment cache extends only with one of the same segment")
+        self._op(Op.CACHE_EXTEND, (self.ensure(), other.ensure()))
+
+    def filter(self, batch_indices) -> None:
+        self._op(Op.CACHE_FILTER, (self.ensure(),), {"rows": _ints(batch_indices)})
+
+    def extract(self, idx: int) -> "RemoteSegmentCache":
+        reply = self._op(Op.CACHE_EXTRACT, (self.ensure(),), {"row": int(idx)}, mine=False)
+        return self._child(reply, batch=False)
+
+    @classmethod
+    def merge(cls, caches, prefix_lens=None) -> "RemoteSegmentCache":
+        caches = list(caches)
+        if not caches:
+            raise ValueError("nothing to merge")
+        first = caches[0]
+        if any(not isinstance(c, RemoteSegmentCache) or c.segment is not first.segment
+               for c in caches):
+            raise TypeError("remote segment caches merge only with ones of the same segment")
+        meta = None if prefix_lens is None else {"prefix_lens": _ints(prefix_lens)}
+        try:
+            reply = first._op(Op.CACHE_MERGE, [c.ensure() for c in caches], meta, mine=False)
+        except ClusterRemoteError as e:
+            if e.status in _GONE:
+                raise ClusterCacheMiss(f"the follower no longer holds a row to merge "
+                                       f"({Status(e.status).name})") from e
+            raise
+        return first._child(reply, batch=True)
+
+    # The prefix cache.
+
+    def prefix_cache_snapshot(self) -> dict:
+        """``{"remote": RemoteSnapshot}``, one clone on the follower, or
+        ``{"remote": None}`` when the follower declines it (no room, or a
+        cache its clone helper refuses); restoring that raises
+        ClusterCacheMiss, so the prefix cache declines the store. A cache
+        never made on the follower snapshots as empty, with no op."""
+        if self.handle is None:
+            return {"remote": RemoteSnapshot(self.segment, None)}
+        try:
+            reply = self._op(Op.CACHE_CLONE, (self.handle,), {"snapshot": True}, mine=False)
+        except ClusterRemoteError as e:
+            if e.status in (Status.E_NO_ROOM, Status.E_REFUSED):
+                return {"remote": None}
+            if e.status in _GONE:
+                raise ClusterCacheMiss(f"the follower no longer holds this cache "
+                                       f"({Status(e.status).name})") from e
+            raise
+        return {"remote": RemoteSnapshot(self.segment, int(reply["handle"]),
+                                         int(reply.get("size", self._size)),
+                                         int(reply.get("bytes", 0)))}
+
+    def prefix_cache_restore(self, snapshot: dict) -> None:
+        """Make this fresh cache a clone of ``snapshot``, which stays held
+        for the next restore. A stand-in made with no segment, as the
+        prefix cache's clone makes one, takes the snapshot's. Raises
+        ClusterCacheMiss when the snapshot was declined, or the follower no
+        longer holds it."""
+        snap = snapshot.get("remote") if isinstance(snapshot, dict) else None
+        if not isinstance(snap, RemoteSnapshot):
+            raise ClusterCacheMiss("the prefix entry holds no remote snapshot")
+        if self.segment is None and self.handle is None:
+            self.segment = snap.segment
+        elif snap.segment is not self.segment:
+            raise ClusterCacheMiss("the prefix snapshot belongs to another segment")
+        if snap.handle is None:     # an empty cache: nothing to clone
+            old, self.handle, self._size, self.remote_bytes = self.handle, None, 0, 0
+            _queue_free(self.segment, old)
+            return
+        try:
+            reply = self._op(Op.CACHE_CLONE, (snap.handle,), {"snapshot": False})
+        except ClusterRemoteError as e:
+            if e.status in _GONE:
+                raise ClusterCacheMiss(f"the follower no longer holds the prefix snapshot "
+                                       f"({Status(e.status).name})") from e
+            raise
+        old, self.handle = self.handle, int(reply["handle"])
+        _queue_free(self.segment, old)
+
+    def prefix_cache_reserve(self, min_capacity_tokens: int) -> tuple:
+        self._op(Op.CACHE_RESERVE, (self.ensure(),), {"tokens": int(min_capacity_tokens)})
+        return ()
+
+    def prefix_cache_merge(self, rows, prefix_lens):  # pyright: ignore[reportIncompatibleMethodOverride]
+        """One batched cache from the single-row caches ``rows``: restored
+        ones and fresh cold ones, as the prefix cache's warm admission
+        passes them. None when a row is not a stand-in of this segment."""
+        rows = list(rows)
+        if not rows or any(not isinstance(r, RemoteSegmentCache) or r.segment is not self.segment
+                           for r in rows):
+            return None
+        return RemoteSegmentCache.merge(rows, prefix_lens)
+
+    # Copies and lifetime.
+
+    def __deepcopy__(self, memo) -> "RemoteSegmentCache":
+        if self.handle is None:
+            return RemoteSegmentCache(self.segment, batch=self.batch,
+                                      left_padding=self._left_padding)
+        reply = self._op(Op.CACHE_CLONE, (self.handle,), {"snapshot": False}, mine=False)
+        return self._child(reply, batch=self.batch)
+
+    def __reduce__(self):
+        raise TypeError("a remote segment cache lives on another Mac and cannot be pickled")
+
+    def __del__(self):
+        _queue_free(getattr(self, "segment", None), getattr(self, "handle", None))
+
+
+def _ints(v) -> list[int]:
+    if hasattr(v, "tolist"):
+        v = v.tolist()
+    return [int(x) for x in v]
+
+
+register_capability(RemoteSegmentCache, Capability.CHECKPOINT)
