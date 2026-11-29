@@ -142,6 +142,12 @@ def _zero_values(B: int, L: int, dtype) -> mx.array:
     return _zero_values_const(B, L, dtype).__copy__()
 
 
+@functools.partial(mx.compile, shapeless=True)
+def _output_gate(out: mx.array, gate: mx.array) -> mx.array:
+    """``out * sigmoid(gate)``, one kernel with the two ops' bits."""
+    return out * mx.sigmoid(gate).astype(out.dtype)
+
+
 def split_rows(kv: mx.array, kv_lora_rank: int = 512):
     """``(latent, k_pe)`` views of joined key rows [B, 1, S, rank + rope],
     the layout ``HyV4KVCache`` holds."""
@@ -607,6 +613,7 @@ class HyV4Attention(nn.Module):
 
         # Per-head learnable sinks, fp32 (a raw array, not a module).
         self.sinks = mx.zeros((self.num_heads,), dtype=mx.float32)
+        self._sinks_cast = None
 
         self.is_full = bool(
             args.index_topk
@@ -628,6 +635,17 @@ class HyV4Attention(nn.Module):
                 and mx.default_device().type == mx.DeviceType.gpu
                 and env_bool("GMLX_HY4_SPARSE_KQ", True))
 
+    def _sinks_as(self, dtype):
+        """The sinks in ``dtype``, cast once. The kernel casts them to the
+        query dtype on every call it is handed another."""
+        src = self.sinks
+        held = self._sinks_cast
+        if held is None or held[0] is not src or held[1].dtype != dtype:
+            cast = src.astype(dtype)
+            mx.eval(cast)
+            held = self._sinks_cast = (src, cast)
+        return held[1]
+
     def _step_kq(self, q_nope, q_pe, kv, top_k, mask, q=None):
         """Attention on kq's sparse decode kernel over the cache rows
         ``kv``, the queries a batch dimension: every row read whole while
@@ -641,7 +659,10 @@ class HyV4Attention(nn.Module):
         if q is None:
             q = mx.concatenate([self.embed_q(q_nope).astype(kv.dtype),
                                 q_pe.astype(kv.dtype)], axis=-1)
-        idx = None if top_k is None else top_k[:, 0].astype(mx.int32)
+        idx = None if top_k is None else top_k[:, 0]
+        if idx is not None and idx.dtype not in (mx.int32, mx.uint32):
+            idx = idx.astype(mx.int32)
+        sinks = self._sinks_as(q.dtype)
         outs = []
         for j0 in range(0, L, _KQ_BLOCK):
             j1 = min(j0 + _KQ_BLOCK, L)
@@ -650,7 +671,7 @@ class HyV4Attention(nn.Module):
             if idx is None:
                 outs.append(kernel(
                     qb, kv, kv[:, 0, :1], _no_rows(B, j1 - j0), self.scale,
-                    sinks=self.sinks, win_mask=mb, score_tail=64))
+                    sinks=sinks, win_mask=mb, score_tail=64))
                 continue
             ib = idx if j1 - j0 == L else idx[:, j0:j1]
             sel_mask = None
@@ -661,7 +682,7 @@ class HyV4Attention(nn.Module):
                     mx.broadcast_to(mb, (B,) + mb.shape), ib, axis=-1)
             outs.append(kernel(
                 qb, kv[:, :, -1:], kv[:, 0], ib, self.scale,
-                sinks=self.sinks, win_mask=_no_window(j1 - j0),
+                sinks=sinks, win_mask=_no_window(j1 - j0),
                 sel_mask=sel_mask, score_tail=64))
         out = outs[0] if len(outs) == 1 else mx.concatenate(outs, axis=2)
         return self.unembed_out(out)
@@ -739,7 +760,7 @@ class HyV4Attention(nn.Module):
         if mask_ok and self._kq_ok(kv):
             out = self._step_kq(q_nope, q_pe, kv, top_k, mask, q=q_rows)
             out = out.transpose(0, 2, 1, 3).reshape(B, L, -1)
-            out = out * mx.sigmoid(self.attn_gate(x)).astype(out.dtype)
+            out = _output_gate(out, self.attn_gate(x))
             return self.o_proj(out), top_k
 
         latent, k_pe = split_rows(kv, self.kv_lora_rank)

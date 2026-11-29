@@ -417,3 +417,15 @@ def test_kernel_step_matches_fp64_reference(monkeypatch, prefill, topk,
     ref = _ref_attention(attn, full, mask=_causal(S, S),
                          top_k=full_sel)[:, prefill:]
     _assert_kernel_as_close_as_ops(kq_out, ops_out, ref)
+
+
+@pytest.mark.parametrize("dtype", [mx.bfloat16, mx.float16])
+def test_the_compiled_output_gate_keeps_the_ops_bits(dtype):
+    mx.random.seed(5)
+    out = mx.random.normal((1, 3, 16384)).astype(dtype)
+    gate = (mx.random.normal((1, 3, 16384)) * 4).astype(dtype)
+    want = out * mx.sigmoid(gate).astype(out.dtype)
+    got = hy_v4_model._output_gate(out, gate)
+    mx.eval(want, got)
+    assert got.dtype == want.dtype
+    assert mx.array_equal(got, want).item()
