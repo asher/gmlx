@@ -161,7 +161,7 @@ def test_verify_takes_only_a_mac_of_the_issued_form():
     args = ("nc", "ns", "c", "s")
     mac = pairing.proof(k, "client", *args)
     assert pairing.is_nonce(mac) and pairing.verify(k, "client", *args, mac)
-    for bad in (mac.upper(), mac[:-1], mac + "0", "é" * 64, "\ud800" * 64, 5, None,
+    for bad in (mac.upper(), mac[:-1], mac + "0", "\u00e9" * 64, "\ud800" * 64, 5, None,
                 [mac]):
         assert not pairing.verify(k, "client", *args, bad)
 
@@ -170,7 +170,7 @@ def test_nonces_and_node_ids_have_the_issued_forms(tmp_path):
     assert pairing.is_nonce(pairing.new_nonce())
     assert pairing.is_node_id(pairing.ClusterHome(tmp_path).node_id())
     assert pairing.is_node_id("n-beta_2")
-    for bad in ("", "a" * 65, "a/b", "a b", "\ud800", "é", 5, None):
+    for bad in ("", "a" * 65, "a/b", "a b", "\ud800", "\u00e9", 5, None):
         assert not pairing.is_node_id(bad)
         assert not pairing.is_nonce(bad)
 
