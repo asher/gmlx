@@ -23,15 +23,18 @@ forward never outgrows it.
 
 A chunk that stock MLX runs through its fused attention kernel never
 materializes the score tensor. An arch whose prefill attention is stock
-SDPA with a causal or array mask registers fused_attention_profile, which
-prices such a chunk at zero: on the GPU, on plain float KV caches, a chunk
-at least fused_min_rows(head_dim) wide stays whole at any depth. Shrinking
-it below that width would create the transient it means to cap. At head
-dim 256, MLX 0.32.x fuses chunks of 1024 rows or more only on NAX GPUs,
-for 16-bit activations or with TF32 on. A chunk a caller cuts under the
-fused width (the prompt's tail, a row end, a prefix-cache checkpoint, a
-media block) takes the dense fit, and a batch cache's bool mask, (B + 1)
-bytes per score element while it is built, still bounds a fused chunk.
+SDPA with a causal or array mask registers fused_attention_profile,
+which prices such a chunk at zero: on the GPU, on plain float KV caches,
+a chunk at least fused_min_rows(head_dim) wide stays whole at any depth.
+Shrinking it below that width would create the transient it means to
+cap. At head dim 256, MLX 0.32.x fuses chunks of 1024 rows or more only
+on NAX GPUs, for 16-bit activations or with TF32 on. MLX 0.32.5 also
+fuses 512 rows or more of 16-bit activations at 8 query heads or more
+across the batch, which the table prices dense: its width holds for
+every head count. A chunk a caller cuts under the fused width (the
+prompt's tail, a row end, a prefix-cache checkpoint, a media block)
+takes the dense fit, and a batch cache's bool mask, (B + 1) bytes per
+score element while it is built, still bounds a fused chunk.
 
 The dense [heads, step, S] model is the conservative default. Archs whose
 prefill attention runs fused/streaming kernels never materialize it; their
@@ -321,8 +324,8 @@ def resolve_score_profile(model, prompt_cache) -> Optional[ScoreTransientProfile
 def fused_min_rows(head_dim: int) -> int:
     """Narrowest causal or array-masked prefill chunk of 16-bit activations
     that stock MLX runs through its fused attention kernel at this head dim
-    on this GPU, where no [heads, step, S] score tensor exists. 0 = never
-    fused.
+    on this GPU for any head count, where no [heads, step, S] score tensor
+    exists. 0 = never fused.
     tests/gen/test_prefill_fused_rule.py pins the table against the
     installed MLX on the GPU."""
     if head_dim in (64, 72, 80, 96, 128):
