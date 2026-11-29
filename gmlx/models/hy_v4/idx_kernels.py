@@ -6,7 +6,9 @@ The ops path materializes the [B, 32, L, S] per-head score tensor before
 the head reduction: 2.1 GB at a 4096-token chunk against 4096 keys, on a
 model that is already streaming its experts through what memory is left.
 ``kq.dsa_indexer_scores`` reduces the heads inside a steel GEMM and emits
-[B, 1, L, S]; ``kq.dsa_topk_indices`` runs a radix select over it.
+[B, 1, L, S]; ``kq.dsa_topk_indices`` runs a radix select over it. A chunk
+off the kernels' 64-row tile, such as a prompt's tail or a chunk after a
+prefix-cache hit, is padded to it rather than sent to the ops path.
 
 The selected set is not identical to ``argpartition``'s. Both admit ties at
 the threshold in scan order, and the kernel reduces the heads at the score
@@ -64,8 +66,22 @@ def select(q, k, weights, topk, offset, mask):
             q, k.reshape(B, S, hd), w, offset, 1)
         return mx.stop_gradient(_kq.dsa_topk_indices(scores, topk))
 
-    if L % _TILE or S % _TILE:
+    if S != offset + L:
         return None
-    scores = _kq.dsa_indexer_scores(q, k, w, True, causal_q_offset=offset)
-    return mx.stop_gradient(
-        _kq.dsa_topk_indices(scores, topk, causal_valid_prefix=True))
+    # The kernels take tile multiples, and the top-k scans row r to its
+    # causal prefix K - L + r + 1. Zero rows in front of the queries and
+    # behind both the queries and the keys keep K - L at the offset less
+    # the front rows, so a real row's prefix still ends at its own key and
+    # no padded key is ever scanned. The padded rows are sliced off.
+    front = offset % _TILE
+    back = -S % _TILE
+    if front or back:
+        q = mx.pad(q, [(0, 0), (0, 0), (front, back), (0, 0)])
+        w = mx.pad(w, [(0, 0), (front, back), (0, 0)])
+        k = mx.pad(k, [(0, 0), (0, 0), (0, back), (0, 0)])
+    scores = _kq.dsa_indexer_scores(
+        q, k, w, True, causal_q_offset=offset - front)
+    sel = _kq.dsa_topk_indices(scores, topk, causal_valid_prefix=True)
+    if front or back:
+        sel = sel[:, :, front:front + L]
+    return mx.stop_gradient(sel)
