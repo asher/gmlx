@@ -11,10 +11,9 @@ pairing gets a key of its own.
 Each Mac keeps its node id in ``node.json`` and its peers in
 ``peers.json`` under ``$XDG_DATA_HOME/gmlx/cluster``, both mode 0600.
 
-A nonce is 64 lowercase hex characters and a node id at most 64 ASCII
-letters, digits, dashes and underscores (this module issues 32 hex). A
-handshake checks both forms on a peer's values before any proof is made
-over them.
+A nonce is 64 lowercase hex characters and a node id 32, the forms this
+module issues. A handshake checks both on a peer's values before any
+proof is made over them.
 """
 from __future__ import annotations
 
@@ -42,7 +41,7 @@ _DOMAIN = b"gmlx-cluster-v1"
 
 
 _HEX64 = re.compile(r"[0-9a-f]{64}")
-_NODE_ID = re.compile(r"[A-Za-z0-9_-]{1,64}")
+_NODE_ID = re.compile(r"[0-9a-f]{32}")
 
 
 class PairingError(ValueError):

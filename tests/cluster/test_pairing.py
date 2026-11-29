@@ -169,8 +169,8 @@ def test_verify_takes_only_a_mac_of_the_issued_form():
 def test_nonces_and_node_ids_have_the_issued_forms(tmp_path):
     assert pairing.is_nonce(pairing.new_nonce())
     assert pairing.is_node_id(pairing.ClusterHome(tmp_path).node_id())
-    assert pairing.is_node_id("n-beta_2")
-    for bad in ("", "a" * 65, "a/b", "a b", "\ud800", "\u00e9", 5, None):
+    for bad in ("", "a" * 31, "A" * 32, "n-beta", "a/b", "a b", "\ud800", "\u00e9", 5,
+                None):
         assert not pairing.is_node_id(bad)
         assert not pairing.is_nonce(bad)
 

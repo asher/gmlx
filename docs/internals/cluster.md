@@ -81,10 +81,9 @@ a subclass of `ClusterLinkError`, and closes the connection.
 1. The client connects and sends HELLO with its protocol, node id, name,
    port and a nonce, and nothing more about itself.
 2. The listener checks the node id and the nonce for the forms it issues
-   (a node id of at most 64 ASCII letters, digits, dashes and
-   underscores; a nonce of 64 lowercase hex characters), refuses another
-   protocol with `E_VERSION`, and looks the node id up in the peer store,
-   by id only. A node id that is not paired is refused with `E_AUTH`.
+   (a node id of 32 lowercase hex characters, a nonce of 64), refuses
+   another protocol with `E_VERSION`, and looks the node id up in the peer
+   store, by id only. A node id that is not paired is refused with `E_AUTH`.
    Otherwise it replies with the same four fields of its own, a nonce,
    and its epoch in aux.
 3. The client checks the reply's forms and that the node id that answered
