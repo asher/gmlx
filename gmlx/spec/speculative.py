@@ -2798,7 +2798,12 @@ def owned_server_rounds(
         rope_deltas=_row_deltas(rope_deltas, 1),
         round_lp=round_lp, lp_k=lp_k)
     from gmlx.serve import cb_phase
+    # The rounds' caps hold only while this generator runs, on the thread
+    # running it, and drop at each yield: an abandoned generator is
+    # finalized on whatever thread collects it, and the engine thread's
+    # plain decode must not keep them.
     cb_phase.spec_rounds(True, model)
+    spec_on = True
     last = False
     try:
         for tok in rounds:
@@ -2846,9 +2851,13 @@ def owned_server_rounds(
             if round_lp is not None:
                 meta["logprobs"] = [round_lp[pos[0]] if pos[0] < len(round_lp)
                                     else None]
+            cb_phase.spec_rounds(False, model)
+            spec_on = False
             yield [tok], meta
             if last:
                 return
+            cb_phase.spec_rounds(True, model)
+            spec_on = True
     finally:
         if seeded is not None:
             seeded[0]._kq_rows = seeded[1]
@@ -2858,7 +2867,8 @@ def owned_server_rounds(
         # close would only fire at frame teardown, after this finally).
         # The terminal-token path above already closed, retired, and nulled
         # the locals, so this can't double-store. See _retire_b1.
-        cb_phase.spec_rounds(False, model)
+        if spec_on:
+            cb_phase.spec_rounds(False, model)
         if rounds is not None:
             rounds.close()
         if (retire_ctx is not None

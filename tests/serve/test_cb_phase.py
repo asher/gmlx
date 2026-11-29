@@ -1034,6 +1034,61 @@ def test_speculative_rounds_move_only_their_threads_decode_caps(fake_kq):
     assert cb_phase.decode_caps(model) == cb_phase.RAM_DECODE
 
 
+def _server_rounds(monkeypatch, fake_kq, model, tokens, seen, **kw):
+    """owned_server_rounds of ``model`` over one fake round of ``tokens``;
+    ``seen`` gets the caps each token was drafted on."""
+    import mlx.core as mx
+
+    import gmlx.spec.speculative as spec
+    from test_mtp_preempt_resume import _EchoDrafter
+    from test_mtp_width_cap import _FakeCache
+
+    def fake_rounds(model, drafter, lm, prompt_cache, *, round_pos, **_):
+        for i, t in enumerate(tokens):
+            round_pos[:] = [i, len(tokens)]
+            seen.append(fake_kq.get_cb_caps())
+            yield t
+
+    monkeypatch.setattr(spec, "_owned_decode_rounds", fake_rounds)
+    return spec.owned_server_rounds(
+        model, _EchoDrafter(cap=0), [_FakeCache(width=1)],
+        mx.zeros((1, 4, 8)), first_bonus=5, sampler=None,
+        shared_kv_states=None, prompt_tokens=None, greedy_sampling=True,
+        max_tokens=20, **kw)
+
+
+def test_an_abandoned_requests_rounds_leave_no_caps_on_the_engine_thread(
+        monkeypatch, fake_kq):
+    """The server abandons a finished request's generator at its last
+    yield, and a dropped one mid-stream; either is finalized on whatever
+    thread collects it. The engine thread's plain decode after each runs
+    on the plain decode caps, and the finalizing thread keeps its own."""
+    import gmlx.serve.cb_phase as cb_phase
+
+    model = _model(False)
+    seen: list = []
+    cb_phase.flip("decode", model)
+    done = _server_rounds(monkeypatch, fake_kq, model, [6, 7, 8], seen,
+                          eos_token_ids={7})
+    assert next(done)[0] == [6] and next(done)[0] == [7]
+    cb_phase.flip("decode", model)
+    assert fake_kq.get_cb_caps() == cb_phase.RAM_DECODE
+    dropped = _server_rounds(monkeypatch, fake_kq, model, [9, 10, 11], seen)
+    assert next(dropped)[0] == [9]
+    cb_phase.flip("decode", model)
+    assert fake_kq.get_cb_caps() == cb_phase.RAM_DECODE
+
+    def finalize():
+        dropped.close()
+        done.close()
+        return fake_kq.get_cb_caps()
+
+    assert _on_thread(finalize) == (50, 50)
+    cb_phase.flip("decode", model)
+    assert fake_kq.get_cb_caps() == cb_phase.RAM_DECODE
+    assert seen == [cb_phase.FINE_DECODE] * 3
+
+
 def test_a_restore_of_no_caps_puts_the_thread_back_on_the_global_caps(
         fake_kq):
     """A job step on an engine thread that has not flipped yet prefills on
