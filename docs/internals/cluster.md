@@ -17,6 +17,8 @@ peer store.
 | `identity.py` | This Mac's HELLO fields, the source hash, the version check and a GGUF's identity |
 | `pairing.py` | Pairing codes, key derivation and proofs, and the peer store |
 | `discovery.py` | `dns-sd` browse, resolve and advertise, and the Thunderbolt Bridge's addresses |
+| `contract.py` | `ClusterSpec`, `SegmentAdapter` and the layer-loop adapters, and the registry |
+| `families.py` | The adapter of each model type, and `UNSUPPORTED`: every other model type with its reason |
 | `cli.py` | `gmlx cluster` |
 
 ## Frames
@@ -122,3 +124,34 @@ cluster is off in that process.
 
 Tests bind loopback on port 0, and they parse canned `dns-sd` output
 without advertising.
+
+## Per-architecture contract
+
+An adapter splits one trunk's forward (the module holding the embedding,
+the layer list and the final norm) without touching the model's own
+`__call__`:
+
+| Method | Runs on | Does |
+|--------|---------|------|
+| `begin` | coordinator | The embedding and its scale |
+| `local_aux` | each segment's node | The masks and positions of a segment, from that segment's own caches |
+| `layers` | each segment's node | Layers `[start, end)` |
+| `end` | coordinator | The final norm |
+| `make_cache` | each segment's node | The caches of layers `[start, end)`, the types the model's own `make_cache` gives |
+| `prune` | each segment's node | Replaces the layers outside the segment, and off the coordinator the embedding, norm and head, with stand-ins that hold no weights |
+
+Every cache of one kind holds the same offset and padding, so a
+segment's first cache of each kind gives the masks the whole trunk
+builds. `PlainLoop` builds one mask. `TypedMaskLoop` builds a full and a
+sliding-window mask and picks one per layer by its type. hunyuan's
+cross-layer attention reuses KV within a group of layers, so its legal
+cuts are the group starts. An adapter names the trunk classes it was
+written against and refuses any other.
+
+`tests/cluster/test_contract_conformance.py` runs each registered family
+as a tiny model with random weights. For every legal cut, each segment
+runs on its own pruned copy, the hidden state crosses the frame codec,
+and logits and every cache state equal the unsplit forward through a
+prefill and two decode steps, at one row and at two rows with left
+padding. A model type the arch table gains must be registered or listed
+in `UNSUPPORTED`, or `tests/cluster/test_cluster_arch_tripwire.py` fails.
