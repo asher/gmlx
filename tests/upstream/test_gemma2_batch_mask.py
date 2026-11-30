@@ -24,7 +24,7 @@ PROMPTS = [[5, 9, 30, 41, 7, 60, 12, 3, 8], [14, 27, 4],
 
 
 def _attention(copy: str):
-    if copy == "mlx_lm":
+    if copy == "lm":
         from gmlx._vendor.mlx_lm.models import gemma2 as m
         args = m.ModelArgs(**CONFIG)
     else:
@@ -39,7 +39,7 @@ def _attention(copy: str):
 
 
 @pytest.mark.parametrize("rows", [2, 3, 4])
-@pytest.mark.parametrize("copy", ["mlx_lm", "mlx_vlm"])
+@pytest.mark.parametrize("copy", ["lm", "vlm"])
 def test_each_row_of_a_left_padded_batch_attends_on_its_own_mask(copy, rows):
     attn = _attention(copy)
     n = 6
