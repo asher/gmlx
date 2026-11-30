@@ -181,6 +181,10 @@ class Listener:
         self._handlers: dict[int, Handler] = {}
         self._pair_key: bytes | None = None
         self._pair_expires = 0.0
+        # Set while a joiner that proved the code of expect_pairing has its
+        # pairing stored, so a second one that proved it too is refused.
+        self._pair_taken = False
+        self._pair_lock = threading.Lock()
         self._pair_name: str | None = None
         # The outcome of a pairing with the code of expect_pairing, for the
         # command that armed it: set once it is stored, or why the store
@@ -204,7 +208,9 @@ class Listener:
         self._handlers[int(op)] = fn
 
     def expect_pairing(self, key: bytes, expires: float, name: str | None = None) -> None:
-        self._pair_key, self._pair_expires, self._pair_name = key, expires, name
+        with self._pair_lock:
+            self._pair_key, self._pair_expires, self._pair_name = key, expires, name
+            self._pair_taken = False
         self.paired.clear()
         self.paired_record = None
         self.pair_error = None
@@ -212,23 +218,47 @@ class Listener:
     def start(self, *, retry: bool = False) -> bool:
         """Bind and serve. False when the port is taken. A ``retry`` does
         not log that, and binds the addresses the last start looked up
-        while they are younger than TARGETS_TTL_S."""
+        while they are younger than TARGETS_TTL_S; once those bind, it
+        looks them up again and binds afresh if they moved."""
         if self.active:
             return True
+        reused = False
         if self._want is not None:
             why = next((w for w in map(discovery.wildcard_refusal, self._want) if w), None)
             if why is not None:
                 self.refusal = f"{why}; the cluster is off in this process"
                 _log.warning(self.refusal)
                 return False
-            want = [(h, None) for h in self._want]
+            want: list[tuple[str, str | None]] = [(h, None) for h in self._want]
         else:
             try:
-                want = self._bind_targets(retry)
+                want, reused = self._bind_targets(retry)
             except ValueError as e:
                 self.refusal = f"{e}; the cluster is off in this process"
                 _log.warning(self.refusal)
                 return False
+        if not self._bind(want, retry):
+            return False
+        if reused:
+            # The port is ours: one more lookup, so a bridge that came up
+            # since the cached one is bound too.
+            fresh, _ = self._bind_targets(False)
+            if fresh != want:
+                self._close_sockets()
+                if not self._bind(fresh, retry):
+                    return False
+        self.active = True
+        self._stop.clear()
+        for sock in self._sockets:
+            t = threading.Thread(target=self._accept_loop, args=(sock,), daemon=True,
+                                 name=f"gmlx-cluster-accept-{sock.address[0]}")
+            t.start()
+            self._threads.append(t)
+        return True
+
+    def _bind(self, want: list[tuple[str, str | None]], quiet: bool) -> bool:
+        """Listen on each of ``want``; False, with every socket closed,
+        when the port is taken or nothing binds."""
         port = self.port
         for host, dev in want:
             try:
@@ -238,7 +268,7 @@ class Listener:
                     self.refusal = (f"cluster port {port} is in use on {host}, by another "
                                     "gmlx serve or cluster command; the cluster is off in "
                                     "this process")
-                    (_log.debug if retry else _log.warning)(self.refusal)
+                    (_log.debug if quiet else _log.warning)(self.refusal)
                     self._close_sockets()
                     return False
                 _log.info("cluster: cannot listen on %s port %s: %s", host, port, e)
@@ -254,21 +284,15 @@ class Listener:
         self.port = port
         if self._mine is not None:
             self._mine["port"] = port
-        self.active = True
-        self._stop.clear()
-        for sock in self._sockets:
-            t = threading.Thread(target=self._accept_loop, args=(sock,), daemon=True,
-                                 name=f"gmlx-cluster-accept-{sock.address[0]}")
-            t.start()
-            self._threads.append(t)
         return True
 
-    def _bind_targets(self, reuse: bool) -> list[tuple[str, str | None]]:
+    def _bind_targets(self, reuse: bool) -> tuple[list[tuple[str, str | None]], bool]:
+        """bind_targets, and whether it is the last lookup's, reused."""
         now = time.monotonic()
-        if not (reuse and self._targets is not None
-                and now - self._targets[0] < TARGETS_TTL_S):
-            self._targets = (now, bind_targets(self.bind))
-        return self._targets[1]
+        if reuse and self._targets is not None and now - self._targets[0] < TARGETS_TTL_S:
+            return self._targets[1], True
+        self._targets = (now, bind_targets(self.bind))
+        return self._targets[1], False
 
     def _close_sockets(self) -> None:
         with self._sockets_lock:
@@ -402,8 +426,10 @@ class Listener:
         the code of expect_pairing while it holds, then each one another
         process waits on in the pending folder (``handed``)."""
         out = []
-        if self._pair_key is not None and time.time() < self._pair_expires:
-            out.append((self._pair_key, self._pair_name, False))
+        with self._pair_lock:
+            own = self._pair_key, self._pair_name, self._pair_taken, self._pair_expires
+        if own[0] is not None and not own[2] and time.time() < own[3]:
+            out.append((own[0], own[1], False))
         try:
             handed = self.home.pending_keys()
         except (pairing.PairingError, OSError):
@@ -573,8 +599,10 @@ class Listener:
         that take-back is written; otherwise the pairing ends with the
         error. The waiting command learns the outcome from ``paired`` and
         ``pair_error``, or, for a pairing ``handed`` over in the pending
-        folder, from its document, which is claimed first: one its command
-        withdrew, or another listener claimed, is refused."""
+        folder, from its document. Either code is claimed first, the
+        listener's own under its lock and a handed one in its document, so
+        of two joiners that proved one code the second is refused, as is
+        one whose code was withdrawn."""
         if handed:
             try:
                 why_not = self.home.claim_pending(key)
@@ -583,10 +611,12 @@ class Listener:
                 _log.warning("cluster: refused %s: %s", who, why)
                 self._refuse(conn, info, Status.E_INTERNAL, why)
                 return
-            if why_not is not None:
-                self._refuse_logged(conn, info, Status.E_AUTH, _CLAIM_REFUSALS.get(
-                    why_not, "the pairing code was withdrawn"), who)
-                return
+        else:
+            why_not = self._claim_own(key)
+        if why_not is not None:
+            self._refuse_logged(conn, info, Status.E_AUTH, _CLAIM_REFUSALS.get(
+                why_not, "the pairing code was withdrawn"), who)
+            return
         try:
             rec, old = self._store_pairing(conn, theirs, key, nonce_c, nonce_s, alias)
         except (pairing.PairingError, OSError) as e:
@@ -605,13 +635,15 @@ class Listener:
             if left is None:
                 if handed:
                     self._release(key)
+                else:
+                    self._end_own(key, spent=False)
             else:
                 why = (f"{self.name} stored the pairing, its answer did not reach the other "
                        f"Mac, and it could not take the pairing back: {left}")
                 if handed:
                     self._settle(key, {"error": why})
                 else:
-                    self._pair_key = None
+                    self._end_own(key, spent=True)
                     self.pair_error = why
             raise
         conn.close()
@@ -619,9 +651,32 @@ class Listener:
         if handed:
             self._settle(key, {"paired": rec.node_id})
         else:
-            self._pair_key = None
+            self._end_own(key, spent=True)
             self.paired_record = rec
             self.paired.set()
+
+    def _claim_own(self, key: bytes) -> str | None:
+        """Claim the code of expect_pairing for one joiner, as claim_pending
+        does a handed one: None once claimed, else "withdrawn", "taken" or
+        "expired"."""
+        with self._pair_lock:
+            if self._pair_key != key:
+                return "withdrawn"
+            if self._pair_taken:
+                return "taken"
+            if time.time() >= self._pair_expires:
+                return "expired"
+            self._pair_taken = True
+        return None
+
+    def _end_own(self, key: bytes, *, spent: bool) -> None:
+        """Give the claim on the code of expect_pairing back, or with
+        ``spent`` retire the code."""
+        with self._pair_lock:
+            if self._pair_key == key:
+                self._pair_taken = False
+                if spent:
+                    self._pair_key = None
 
     def _settle(self, key: bytes, outcome: dict) -> None:
         """Write the outcome of a pairing handed over in the pending folder

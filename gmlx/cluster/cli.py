@@ -320,15 +320,23 @@ def _outcome(home, doc):
         "is gone since")
 
 
-def _take_back(home, key: bytes):
+def _swept(doc, seen) -> bool:
+    """Whether a handed pairing's document is gone because a listing swept
+    it: it was last seen unclaimed, and its code has expired since. No
+    listener claims an expired code."""
+    return doc is None and "claimed" not in seen and time.time() >= seen["expires"]
+
+
+def _take_back(home, key: bytes, seen: dict):
     """Withdraw this command's handed pairing as it stops: None when no
     listener had claimed it, else how the pairing ended, waited for when a
     listener has claimed it but not said: up to two handshake deadlines
-    from the claim, and never longer than that from now."""
+    from the claim, and never longer than that from now. ``seen`` is the
+    document as this command last read it."""
     from .link import CONTROL_TIMEOUT_S
 
     doc = home.withdraw_pending(key)
-    if doc is not None and "claimed" not in doc:
+    if (doc is not None and "claimed" not in doc) or _swept(doc, seen):
         return None
     due = time.monotonic() + 2 * CONTROL_TIMEOUT_S
     try:
@@ -400,6 +408,7 @@ def _wait(a, home, ccfg) -> int:
     got = None              # the stored peer record, or the text of an error
     stopped = False
     take_over = True
+    seen = {"expires": expires}     # the handed document as last read
     try:
         while got is None and time.time() < expires:
             if not handed:
@@ -410,7 +419,8 @@ def _wait(a, home, ccfg) -> int:
                 continue
             _pause(0.5)
             doc = home.read_pending(key)
-            got = _outcome(home, doc)
+            got = None if _swept(doc, seen) else _outcome(home, doc)
+            seen = doc if doc is not None else seen
             if got is None and doc is not None and "claimed" not in doc and take_over \
                     and lst.start(retry=True):
                 # The listener that held the port is gone: take the code
@@ -435,7 +445,7 @@ def _wait(a, home, ccfg) -> int:
         lst.stop()
     try:
         if handed and got is None:
-            got = _take_back(home, key)
+            got = _take_back(home, key, seen)
         elif handed:
             home.withdraw_pending(key)
     except PairingError as e:

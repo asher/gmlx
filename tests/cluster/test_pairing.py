@@ -454,13 +454,16 @@ def test_the_store_files_are_read_only_as_small_regular_files(tmp_path, which, k
     if kind == "oversized":
         cap = pairing.NODE_FILE_MAX if which == "node" else pairing.PEERS_FILE_MAX
         path.write_text(json.dumps({"node_id": "ab" * 16, "peers": [], "pad": "x" * cap}))
-        want = f"is larger than {cap} bytes"
+        want = f"is larger than {cap} bytes; remove it and pair again"
+    elif kind == "symlink":
+        _bad_file(path, kind)
+        want = "is a symbolic link; gmlx writes this file itself, so replace the link with the file"
     else:
         _bad_file(path, kind)
-        want = "is a symbolic link" if kind == "symlink" else "is not a regular file"
+        want = "is not a regular file; remove it and pair again"
     got = _in_time(home.node_id if which == "node" else home.peers, path)
     assert isinstance(got, pairing.PairingError)
-    assert str(got) == f"{path} {want}; remove it and pair again"
+    assert str(got) == f"{path} {want}"
 
 
 @pytest.mark.parametrize("kind", ["bytes", "nesting"])
@@ -481,6 +484,21 @@ def test_a_damaged_peers_json_refuses_a_link_in_one_line(nodes, caplog, kind):
     assert e.value.message.endswith("; remove it and pair again")
     (rec,) = [r for r in caplog.records if r.name == "gmlx.cluster.listener"]
     assert rec.levelno == logging.WARNING and rec.exc_info is None
+
+
+def test_a_peer_store_past_its_cap_is_refused_on_write(tmp_path, monkeypatch):
+    """gmlx never writes a peers.json it would then refuse to read."""
+    home = pairing.ClusterHome(tmp_path)
+    home.add_peer(_rec("n1", "studio"))
+    before = home.peers_path.read_bytes()
+    monkeypatch.setattr(pairing, "PEERS_FILE_MAX", len(before) + 10)
+    with pytest.raises(pairing.PairingError) as e:
+        home.add_peer(_rec("n2", "laptop"))
+    assert str(e.value) == (f"2 peers do not fit the {len(before) + 10} bytes of "
+                            f"{home.peers_path}; remove the ones this Mac no longer uses "
+                            "with `gmlx cluster remove NAME`")
+    assert home.peers_path.read_bytes() == before
+    assert [p.name for p in home.peers()] == ["studio"]
 
 
 def test_a_settled_error_is_cut_so_its_document_stays_readable(tmp_path):

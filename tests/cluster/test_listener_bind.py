@@ -172,6 +172,71 @@ def test_a_taken_port_logs_once_and_turns_the_cluster_off(make_node, caplog):
     assert first.active and first.addresses == [LOOPBACK]
 
 
+class _IdleSocket(ServerSocket):
+    def __init__(self, host, port):
+        self._address = (host, port)
+
+    @property
+    def address(self):
+        return self._address
+
+    def accept(self, stop):
+        stop.wait()
+        return None
+
+    def close(self):
+        pass
+
+
+class _TakenPort(Transport):
+    """A port held by another process until ``free``; records each listen."""
+
+    def __init__(self):
+        self.free = False
+        self.listens = []
+
+    def connect(self, host, port, *, timeout=3.0):
+        raise NotImplementedError
+
+    def listen(self, host, port, *, interface=None):
+        self.listens.append(host)
+        if not self.free:
+            raise OSError(errno.EADDRINUSE, "Address already in use")
+        return _IdleSocket(host, port)
+
+
+@pytest.mark.parametrize("came_up", [True, False])
+def test_a_retried_start_binds_a_bridge_that_came_up_since_its_lookup(make_node,
+                                                                     monkeypatch, came_up):
+    """A retry binds the addresses an earlier start looked up; once they
+    bind, one more lookup finds a bridge that came up since, and the
+    listener binds that too."""
+    bridge, lookups = [None], []
+
+    def thunderbolt_bridge():
+        lookups.append(bridge[0])
+        return bridge[0]
+    monkeypatch.setattr(discovery, "thunderbolt_bridge", thunderbolt_bridge)
+    monkeypatch.setattr(discovery, "interface_addrs", _addrs_of)
+    port = _TakenPort()
+    lst = Listener(make_node("alpha").home, name="alpha", port=4321, transport=port)
+    assert lst.start() is False and port.listens == [LOOPBACK]
+    port.free = True
+    if came_up:
+        bridge[0] = "bridge0"
+    try:
+        assert lst.start(retry=True)
+        assert len(lookups) == 2
+        if came_up:
+            assert lst.addresses == ["169.254.1.2", "fe80::1%bridge0", LOOPBACK]
+            assert port.listens == [LOOPBACK, LOOPBACK, "169.254.1.2", "fe80::1%bridge0",
+                                    LOOPBACK]
+        else:
+            assert lst.addresses == [LOOPBACK] and port.listens == [LOOPBACK, LOOPBACK]
+    finally:
+        lst.stop()
+
+
 def test_a_listener_restarts_on_the_port_it_released(make_node):
     node = make_node("alpha")
     lst = node.listen()

@@ -416,6 +416,87 @@ def test_a_handed_code_nobody_proves_ends_in_one_line(make_node, monkeypatch, tm
     assert _no_docs(a.home) and a.home.peers() == []
 
 
+def test_two_joiners_proving_the_waiting_code_at_once_pair_one(make_node, monkeypatch,
+                                                                tmp_path, capsys):
+    """Both prove the code of the command's own listener and pass both
+    checks together: one pairs, the other is told another Mac took the
+    code, and the command reports the one that paired."""
+    a, b, c = make_node("alpha"), make_node("beta"), make_node("gamma")
+    starts, _ = _spy_waits(monkeypatch, ["K7QD2MX9PT"])
+    gate = threading.Barrier(2, timeout=30)
+    refused = threading.Event()
+    real_check, real_refuse = identity.version_refusal, listener.Listener._refuse_logged
+    real_add = pairing.ClusterHome.add_peer
+
+    def check(mine, theirs, **kw):
+        if mine.get("name") == "alpha":         # the waiting command's listener
+            gate.wait()
+        return real_check(mine, theirs, **kw)
+
+    def refuse(self, *args):
+        real_refuse(self, *args)
+        refused.set()
+
+    def add(self, rec):                         # the store waits for the refusal
+        assert refused.wait(30)
+        return real_add(self, rec)
+    monkeypatch.setattr(identity, "version_refusal", check)
+    monkeypatch.setattr(listener.Listener, "_refuse_logged", refuse)
+    monkeypatch.setattr(pairing.ClusterHome, "add_peer", add)
+    _as(monkeypatch, a)
+    t, rc = _waiting(tmp_path, "--port", "0")
+    lst, ok = starts.get(timeout=30)
+    assert ok
+    said = {}
+
+    def join(node):
+        try:
+            pair_with(TcpTransport(), "127.0.0.1", lst.port, "K7QD2MX9PT", mine=node.mine())
+            said[node.name] = "paired"
+        except ClusterRemoteError as e:
+            said[node.name] = (e.status, e.message)
+    joiners = [threading.Thread(target=join, args=(n,), daemon=True) for n in (b, c)]
+    for j in joiners:
+        j.start()
+    for j in joiners:
+        j.join(60)
+    t.join(60)
+    assert rc == [0]
+    (won,) = [n for n, s in said.items() if s == "paired"]
+    (lost,) = [s for s in said.values() if s != "paired"]
+    assert lost[0] == Status.E_AUTH and "another Mac took the pairing code first" in lost[1]
+    out = capsys.readouterr().out
+    assert out.count("paired with") == 1 and f"paired with {won}" in out
+    assert [p.name for p in a.home.peers()] == [won]
+
+
+def test_a_handed_code_swept_at_its_expiry_reads_as_expired(make_node, monkeypatch,
+                                                           tmp_path, capsys):
+    """Another process's listing removes the expired document before this
+    command takes it back: the command says the code expired."""
+    a = make_node("alpha")
+    serve = a.listen()
+    _spy_waits(monkeypatch, ["K7QD2MX9PT"])
+    # The command's clock runs a window behind, so its document has
+    # expired for every other process from the start.
+    late = [-pairing.PAIR_WINDOW_S - 10]
+    monkeypatch.setattr(cli, "time", types.SimpleNamespace(
+        time=lambda: time.time() + late[0], monotonic=time.monotonic))
+    looks = []
+
+    def pause(seconds):
+        looks.append(1)
+        if len(looks) == 2:                     # after one look at the document
+            assert a.home.pending_keys() == [] and _no_docs(a.home)
+            late[0] = 0.0
+    monkeypatch.setattr(cli, "_pause", pause)
+    _as(monkeypatch, a)
+    rc = cli.cmd_cluster(["pair", "--port", str(serve.port), "--config", _config(tmp_path)])
+    line = capsys.readouterr().err.splitlines()[-1]
+    assert rc == 1 and line == "error: the pairing code expired; run `gmlx cluster pair` again"
+    assert len(looks) == 2
+
+
 def test_a_claim_whose_listener_never_says_is_reported_at_its_deadline(make_node,
                                                                        monkeypatch,
                                                                        tmp_path, capsys):
@@ -481,7 +562,7 @@ def test_each_state_of_a_handed_pairing_reads_as_its_outcome(make_node, monkeypa
     assert cli._outcome(home, stale) == cli.UNSAID
     # As it stops: an unclaimed code is taken back and nothing paired.
     home.write_pending(key, time.time() + 600)
-    assert cli._take_back(home, key) is None and home.read_pending(key) is None
+    assert cli._take_back(home, key, doc) is None and home.read_pending(key) is None
     # A claimed one is waited for, two handshake deadlines on a clock that
     # jumps, and then left for its listener, which may still write; a second
     # Ctrl-C ends that wait.
@@ -491,14 +572,14 @@ def test_each_state_of_a_handed_pairing_reads_as_its_outcome(make_node, monkeypa
     monkeypatch.setattr(cli, "time", types.SimpleNamespace(time=time.time,
                                                            monotonic=lambda: next(ticks)))
     monkeypatch.setattr(cli, "_pause", lambda seconds: None)
-    assert cli._take_back(home, key) == cli.UNSAID
+    assert cli._take_back(home, key, doc) == cli.UNSAID
 
     def ctrl_c(seconds):
         raise KeyboardInterrupt
     monkeypatch.setattr(cli, "_pause", ctrl_c)
-    assert cli._take_back(home, key) == cli.STILL_STORING
+    assert cli._take_back(home, key, doc) == cli.STILL_STORING
     assert home.settle_pending(key, {"paired": peer.node_id})
-    assert cli._take_back(home, key).name == "beta" and home.read_pending(key) is None
+    assert cli._take_back(home, key, doc).name == "beta" and home.read_pending(key) is None
 
 
 @pytest.mark.parametrize("outcome_lost", [False, True])

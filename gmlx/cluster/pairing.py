@@ -176,8 +176,8 @@ def _read_capped(path: Path, cap: int) -> bytes | None:
         return None
     except OSError as e:
         if e.errno == errno.ELOOP:
-            raise PairingError(f"{path} is a symbolic link; remove it and pair again") \
-                from None
+            raise PairingError(f"{path} is a symbolic link; gmlx writes this file itself, so "
+                               "replace the link with the file") from None
         raise PairingError(f"cannot read {path}: {e}") from None
     try:
         if not stat.S_ISREG(os.fstat(fd).st_mode):
@@ -321,9 +321,16 @@ class ClusterHome:
         return next((p for p in self.peers() if p.node_id == node_id), None)
 
     def _save(self, peers: list[PeerRecord]) -> None:
+        """Write peers.json; a store past PEERS_FILE_MAX, which no read
+        would take, is refused and the file left as it was."""
+        text = json.dumps({"peers": [asdict(p) for p in peers]}, indent=2) + "\n"
+        if len(text.encode()) > PEERS_FILE_MAX:
+            raise PairingError(
+                f"{len(peers)} peers do not fit the {PEERS_FILE_MAX} bytes of "
+                f"{self.peers_path}; remove the ones this Mac no longer uses with `gmlx "
+                "cluster remove NAME`")
         self._ensure()
-        _write_private(self.peers_path, json.dumps(
-            {"peers": [asdict(p) for p in peers]}, indent=2) + "\n")
+        _write_private(self.peers_path, text)
 
     @staticmethod
     def _put(peers: list[PeerRecord], rec: PeerRecord) -> list[PeerRecord]:
