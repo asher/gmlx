@@ -120,11 +120,10 @@ the waiting `gmlx cluster pair` prints too, whether its own listener or
 another process's took the pairing. An OK that does not go out takes the
 store back in one write, while the store still holds that key: the
 record it replaced returns, or with none the new one goes. A string
-field of a peer is cut to 200 characters, and each
-character in it that is not printable, such as a newline or an escape,
-is logged and printed as its backslash escape. The same holds for the
-error text of a peer's reply, cut to 1000 characters. RAM that is not a
-byte count reads as 0.
+field of a peer is cut to 200 characters, and each character in it that
+is not printable, such as a newline or an escape, is logged and printed
+as its backslash escape. The same holds for the error text of a peer's
+reply, cut to 1000 characters. RAM that is not a byte count reads as 0.
 
 Before AUTH only HELLO and AUTH are read. At most 8 connections wait in
 the handshake at once (`PREAUTH_MAX`), and at most 2 from one address
@@ -141,17 +140,35 @@ Pairing rides the same two ops with `purpose: pair` in HELLO. The waiting
 Mac derives a key from the code with scrypt, salted with its own node id,
 and the joining Mac derives the same key once HELLO's reply names that
 node id. Both prove it as above. The key each keeps is an HMAC of that key
-over both nonces, so the code itself never leaves either Mac. When the
-cluster port on the waiting Mac is held by another gmlx process, `gmlx
-cluster pair` writes the derived key to `pending.json` for that listener,
-with its expiry. The listener that takes it writes the outcome into the
-same document, the node id it paired or why the store failed, and the
-command prints that and removes the document. A listener writes only to
-the document that holds the key it used, and a pairing with its own code
-leaves the document alone, so a second waiting `gmlx cluster pair` keeps
-its code. When the outcome cannot be written, the document is removed,
-so the code is never taken twice, and the command says the listener's
-log has the reason.
+over both nonces, so the code itself never leaves either Mac.
+
+When the cluster port on the waiting Mac is held by another gmlx
+process, `gmlx cluster pair` hands the pairing over: it writes the
+derived key, its expiry and the name to keep into a document of its own
+in the `pending` folder, named by a hash of the key. At most 4 wait at
+once (`PENDING_MAX`), and a fifth command is refused in one line. A
+listener checks a joiner's one AUTH proof against its own code's key,
+when it has one, and against the key of each waiting document that has
+not expired and is not claimed. So a guess gets one try per waiting code,
+under the same handshake caps. When the proof matches a document's key
+and both checks pass, the listener claims the document under the folder
+lock, or refuses `E_AUTH` "the pairing code was withdrawn" when the
+command has taken it back. It then stores the pairing and writes the
+outcome into the document: the node id it paired, or why the store
+failed. An OK that does not go out releases the claim, so the code can
+be proved again. When the outcome cannot be written, the document is
+removed, so the code is never taken twice, and the command says the
+listener's log has the reason; a listener that finds the document gone
+when it writes the outcome logs one line.
+
+The command reads its own document every half second, prints the
+outcome and removes the document. As it stops, on Ctrl-C or at expiry,
+it removes its document if no listener has claimed it. If one has, it
+waits up to two handshake deadlines for the outcome and prints it. While
+it waits it also tries the port again, and once the holder has gone it
+takes its code back and waits on the port itself. Expired documents are
+removed whenever the folder is read, a claimed one a minute after its
+expiry. A `pending.json` that an earlier gmlx wrote is never read.
 
 ## Deadlines
 
@@ -183,20 +200,20 @@ The thread inside a request owns the link's socket. `Link.close` from
 another thread shuts the socket down, which ends that request with an
 error that carries the reason `close` was given, and the socket closes
 once the request lets go; the listener evicts and stops its connections
-the same way. No thread closes a socket another thread
-is waiting on, so a descriptor number reused by a later connection never
-reaches a waiting receive.
+the same way. No thread closes a socket another thread is waiting on, so
+a descriptor number reused by a later connection never reaches a waiting
+receive.
 
 ## Peer store
 
-`ClusterHome` keeps three files under `$XDG_DATA_HOME/gmlx/cluster/`,
-each written atomically at mode 0600 under a file lock:
+`ClusterHome` keeps these under `$XDG_DATA_HOME/gmlx/cluster/`, each
+file written atomically at mode 0600 under a file lock:
 
 | File | Holds |
 |------|-------|
 | `node.json` | This Mac's node id, made on first use |
 | `peers.json` | One record per paired Mac: node id, name, key, last address and port |
-| `pending.json` | A pairing waiting for a listener in another process, then its outcome |
+| `pending/` | One document per pairing handed to a listener in another process, then its claim and outcome; the folder is mode 0700 |
 
 A listener records the address each paired Mac last connected from, so
 `gmlx cluster status` finds it after its link-local address changes. An
