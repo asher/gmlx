@@ -832,9 +832,7 @@ def test_a_turn_waits_for_a_chat_model_in_use_and_runs_on_its_release(
                    lambda: pool.lora_turn(x, 3 * GB, subject="s"))
     w.waiting.wait()
     assert t.is_alive()
-    with pool._lock:
-        c.busy = 0
-    pool.release(SimpleNamespace(busy=0))
+    pool.release(c)
     finish(t, out)
     assert x.lora.pending == 3 * GB
     assert not pool.entry_resident(c)
