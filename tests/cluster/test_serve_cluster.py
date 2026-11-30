@@ -49,10 +49,14 @@ def test_the_server_hosts_segments_while_it_runs_and_unloads_them_when_it_stops(
     a, b = paired
     path, ident = gguf
     _, pool, _ = make_pool(64, {})
-    node = sc.start_cluster(_cfg(tmp_path), pool, model_paths=[path], home=b.home,
-                            addresses=["127.0.0.1"])
+    node = sc.start_cluster(_cfg(tmp_path, drain_wait_s=45.0), pool, model_paths=[path],
+                            home=b.home, addresses=["127.0.0.1"])
     assert node is not None and node.advert is None
     assert cm.snapshot_store() is node.hosting.snapshots
+    # The pool makes splits over the paired Macs, and waits drain_wait_s
+    # for the segments it drains.
+    assert pool.splits is node.splits and pool.splits.name == "beta"
+    assert pool._drain_wait_limit() == 45.0
     b.listener = node.listener
     link = a.link_to(b)
     reply = link.request(Op.LOAD, meta={"identity": ident, "file": os.path.basename(path),
@@ -66,7 +70,7 @@ def test_the_server_hosts_segments_while_it_runs_and_unloads_them_when_it_stops(
     link.close()
     assert seg.gone.is_set() and not [e for e in pool._entries.values()
                                       if e.kind == SEGMENT_KIND]
-    assert cm.snapshot_store() is None
+    assert cm.snapshot_store() is None and pool.splits is None
 
 
 def test_off_or_with_its_port_taken_the_server_runs_without_a_cluster(paired, make_node,
@@ -81,7 +85,7 @@ def test_off_or_with_its_port_taken_the_server_runs_without_a_cluster(paired, ma
     taken = b.listen()
     node = sc.start_cluster(_cfg(tmp_path, port=taken.port), pool, home=b.home,
                             addresses=["127.0.0.1"])
-    assert node is None and cm.snapshot_store() is None
+    assert node is None and cm.snapshot_store() is None and pool.splits is None
 
 
 def test_a_segments_file_is_looked_for_where_this_mac_keeps_models(tmp_path):

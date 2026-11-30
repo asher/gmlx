@@ -9,7 +9,10 @@ from .residency_footprint import (_decode_feeder_of, _drafter_bytes,
                                   _plain_footprint, _prefill_ring_of,
                                   _stamp_apc_mode, _stamp_boot_kv_costs,
                                   _streamed_shares, text_adapter_bytes)
-from .residency_types import _Entry, _Scratch, _build_scratch, _log
+from gmlx.cluster.errors import NeedsPeers
+
+from .residency_types import (_Entry, _Scratch, _build_scratch, _log,
+                              building_split)
 
 
 class _ChatBuild:
@@ -176,7 +179,6 @@ class _ChatBuild:
     def _build_chat(self, cache_key, model_path, adapter_path, model_kind,
                     footprint, *, ttl=None, env=None,
                     build_spec=None) -> _Entry:
-        from . import bridge_vlm as _serving
         from .cb_phase import clear_thread
 
         # The capacity table is derived (header-based, no load needed) and
@@ -184,7 +186,6 @@ class _ChatBuild:
         from .capacity import (
             gathered_table_bytes,
             held_table_bytes,
-            install_boot_table,
             predicted_stream_bytes,
             preload_gate_bytes,
         )
@@ -202,6 +203,11 @@ class _ChatBuild:
 
         force_table_stream(
             getattr(build_spec, "stream", None) in ("cpu", "experts"))
+        prep = building_split.get()
+        if prep is not None and prep.ready:
+            _clear_table_step(model_path)
+            return self._build_split(cache_key, model_path, adapter_path, model_kind,
+                                     prep, ttl=ttl, env=env, build_spec=build_spec)
         # The text adapters' bytes, added where each figure is used: the
         # repricing below resets gate_bytes from the base.
         adapter_bytes = text_adapter_bytes(build_spec)
@@ -250,6 +256,15 @@ class _ChatBuild:
                 elif self._tables_for_memory(model_path,
                                              gate_bytes + adapter_bytes, env):
                     gate_bytes = _plain_footprint(model_path, footprint, env)
+            # A model that does not fit splits across the paired Macs, ahead
+            # of the expert streaming or the deferral it takes without them:
+            # the acquire makes the split with no lock held, and builds again.
+            prep = building_split.get()
+            if prep is not None and not prep.tried:
+                short = (f"its resident set does not fit ({for_memory})" if for_memory
+                         else self._short_text(gate_bytes + adapter_bytes, model_path))
+                if short:
+                    raise NeedsPeers(short)
             if for_memory:
                 # Priced and gated as a stream build; the install streams
                 # the experts without trying the wire.
@@ -286,6 +301,71 @@ class _ChatBuild:
             getattr(build_spec, "stream", None) is None and not for_memory,
             *kept)
         _say_tables_offloaded(model_path, offloaded)
+        return self._load_chat(
+            cache_key, model_path, adapter_path, model_kind, footprint,
+            gate_bytes=gate_bytes, adapter_bytes=adapter_bytes,
+            streamed=streamed, shares=shares, gathered=gathered,
+            for_memory=for_memory, guarded=guarded, ttl=ttl, env=env,
+            build_spec=build_spec)
+
+    def _short_text(self, gate_bytes, model_path) -> str | None:
+        """Why the plain build's gate defers the model, or None when it
+        passes: the measured room it is short."""
+        short = self._gate_short(gate_bytes, model_path)
+        if short is None:
+            return None
+        if short <= 0:
+            return "it does not fit the measured room"
+        return f"the measured room is {short / 1e9:.1f} GB short"
+
+    def _build_split(self, cache_key, model_path, adapter_path, model_kind, prep,
+                     *, ttl=None, env=None, build_spec=None) -> _Entry:
+        """The build of a split model on its coordinator: this Mac's layers
+        (``prep.local``), with the embedding and the head, gated alone, its
+        capacity table priced at its own layers' KV. The remote segments
+        are loaded (``prep.hops``); the load installs the split on the
+        model (``bridge_vlm.set_build_split``). The automatic drafter and
+        the prefix cache's disk tier are off for it, each with a line, and
+        under ``cluster: always`` so is an mmproj its folder paired."""
+        import dataclasses
+
+        name = os.path.basename(str(model_path))
+        env = dict(env or {})
+        if getattr(build_spec, "speculative_auto", False):
+            _log.warning("[mtp] %s: the automatic drafter is left out of the split",
+                         model_path)
+            env["MLX_VLM_GGUF_SPECULATIVE"] = "0"
+        if env.get("APC_DISK_PATH") or os.environ.get("APC_DISK_PATH"):
+            _log.warning("cluster: the prefix cache of split %s keeps no disk tier: its "
+                         "shards carry no split", name)
+        env["APC_DISK_PATH"] = ""
+        if prep.drop_vision and getattr(build_spec, "mmproj", None):
+            _log.warning("cluster: %s splits without vision: cluster: always leaves out "
+                         "the mmproj its folder paired", name)
+            build_spec = dataclasses.replace(build_spec, mmproj=None, mmproj_paired=False)
+        gate_bytes = int(prep.local.weight_bytes)
+        self._gate(gate_bytes, model_path, drain=True)
+        return self._load_chat(
+            cache_key, model_path, adapter_path, model_kind, gate_bytes,
+            gate_bytes=gate_bytes, adapter_bytes=0, streamed=0, shares=(0, 0),
+            gathered=0, for_memory="", guarded=False, ttl=ttl, env=env,
+            build_spec=build_spec, prep=prep)
+
+    def _load_chat(self, cache_key, model_path, adapter_path, model_kind,
+                   footprint, *, gate_bytes, adapter_bytes, streamed, shares,
+                   gathered, for_memory, guarded, ttl, env, build_spec,
+                   prep=None) -> _Entry:
+        """The gated build's load, from the capacity table to the entry.
+        ``prep``, a split's, prices the table at this Mac's layers' KV and
+        has the load install the split."""
+        from gmlx.stream.table_stream import stream_experts_for_memory
+
+        from . import bridge_vlm as _serving
+        from .capacity import (held_table_bytes, install_boot_table,
+                               preload_gate_bytes)
+
+        # A split's table prices the KV of this Mac's layers alone.
+        table_kw = {} if prep is None else {"kv_costs": prep.local_kv_costs()}
         # What the entry holds resident. A streaming build adds its decode
         # arena below, once the loader has sized it.
         resident_bytes = gate_bytes + adapter_bytes
@@ -293,7 +373,7 @@ class _ChatBuild:
         # streaming model's table must also price only the resident share:
         # the expert stacks decode through the disk arena, not the KV budget.
         install_boot_table(str(model_path), resident_bytes, str(model_path),
-                           env=env)
+                           env=env, **table_kw)
         # Imported before the try: the handlers and the finally below
         # call them.
         from gmlx.gen.prefill_decay import (
@@ -307,6 +387,7 @@ class _ChatBuild:
         scratch = _Scratch()
         token = _build_scratch.set(scratch)
         saved_env = apc_saved = None
+        split = None
         # The set-up runs inside the try, so the finally undoes whatever of
         # it ran when a step raises.
         try:
@@ -323,6 +404,7 @@ class _ChatBuild:
             # the build lock serialises builds (one spec live at a time);
             # cleared in the finally.
             _serving.set_build_spec(build_spec)
+            _serving.set_build_split(prep)
             # The stock loader's ``apc.from_env`` stays unpatched and unused:
             # capture the effective APC enablement (this model's window value
             # over any ambient shell var, the stock precedence) into
@@ -382,6 +464,8 @@ class _ChatBuild:
                   else contextlib.nullcontext()):
                 self._stock_get(model_path, adapter_path,
                                 model_kind=model_kind)
+            if prep is not None:
+                split = _installed_split(scratch, model_path)
             # One policy resolve per load, inside the env window. An
             # error verdict fails residency. Runs before the APC salt
             # below, which reads the stamp it leaves on the model.
@@ -474,14 +558,14 @@ class _ChatBuild:
                 try:
                     install_boot_table(
                         str(model_path), resident_bytes,
-                        str(model_path), env=env)
+                        str(model_path), env=env, **table_kw)
                 except RuntimeError as e:
                     _log.warning("[capacity] the decode arena leaves no "
                                  "context at width 1 (GMLX_DECODE_ARENA_GB "
                                  "lowers it): %s", e)
             elif repriced:
                 install_boot_table(str(model_path), resident_bytes,
-                                   str(model_path), env=env)
+                                   str(model_path), env=env, **table_kw)
         except BaseException as e:
             # A failed build never reaches _teardown: drop its partial
             # registrations here or they tax headroom forever.
@@ -498,18 +582,24 @@ class _ChatBuild:
             table_install_follows(str(model_path), False)
             set_untracked_weights_owner(None)
             _serving.set_build_spec(None)
+            _serving.set_build_split(None)
             _serving.pop_built_apc_manager()
             self._restore_env(apc_saved)
             self._restore_env(saved_env)
             _build_scratch.reset(token)
-        return self._new_entry(
+        entry = self._new_entry(
             cache_key, model_path, resident_bytes, ttl,
             model_cache=scratch.model_cache,
             response_generator=scratch.response_generator,
             apc_manager=scratch.apc_manager,
             kv_policy=kv_policy,
             priced_up=priced_up,
+            split=split,
         )
+        if prep is not None:
+            # The entry owns the hops from here: its teardown unloads them.
+            prep.installed = True
+        return entry
 
     @staticmethod
     def _apply_env(env):
@@ -578,3 +668,20 @@ def _latch_guarded_wire(model_path, plain: bool, room=None,
         guard_resident_wire(model_path, on, room, extra)
         return on
     return False
+
+
+def _installed_split(scratch, model_path):
+    """The split the load installed on the built model, which a split build
+    requires."""
+    from gmlx.cluster.memory import split_of
+
+    rg = scratch.response_generator
+    model = getattr(rg, "model", None)
+    if model is None:
+        mc = scratch.model_cache
+        model = mc.get("model") if hasattr(mc, "get") else None
+    split = split_of(model)
+    if split is None:
+        raise RuntimeError(f"the load of {os.path.basename(str(model_path))} installed "
+                           "no split")
+    return split

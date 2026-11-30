@@ -9,6 +9,7 @@ from collections import OrderedDict
 from typing import Any, Callable
 
 import gmlx.load.loadlog as loadlog
+from gmlx.cluster.errors import NeedsPeers
 
 from .capacity import DrainDeferred, LoadDeferred, _defer
 from .residency_build import _clear_table_step
@@ -21,8 +22,8 @@ from .residency_types import (IMAGE_KIND, SEGMENT_KIND, STORE, VIDEO_KIND,
                               ModelBusyError, _STOCK_IMAGE_KINDS,
                               _WORKER_KINDS, _WORKER_ORDER, _Drained,
                               _DrainWait, _Entry, _Figures, _Ledger, _log,
-                              _mine, _victim_order, drained_raises,
-                              profile_label)
+                              _mine, _victim_order, building_split,
+                              drained_raises, profile_label)
 from .residency_workers import _holds_worker
 
 
@@ -104,6 +105,9 @@ class _PoolCore:
         # its check at each teardown and measure.
         self._seam = None
         self.figures = _Figures(budget=self._budget)
+        # This Mac's side of the splits it coordinates
+        # (gmlx.cluster.prepare.Splits), set while the cluster runs.
+        self.splits = None
 
     # public
     def acquire(self, model_path, adapter_path, model_kind, *,
@@ -186,11 +190,19 @@ class _PoolCore:
         # The room the drains hold for this load until its eviction, in a
         # box its attempts and waits share.
         drained = [0]
+        # The split this load may take, before any lock: under
+        # cluster: always it is made now, and its remote segments load.
+        prep = self._prepare_split(model_path, model_kind, build_spec, env)
+        if prep is not None and prep.ready:
+            incoming = self._split_incoming(prep)
+        token = building_split.set(prep)
         try:
             # Every wait of the load shares one deadline. A measure that
             # finds the room busy segments or peer snapshots hold takes it
             # and leaves the build lock and the worker reservation; the
-            # load waits with no lock held and starts again.
+            # load waits with no lock held and starts again. A build that
+            # finds the model does not fit leaves them the same way, and
+            # the split is made with no lock held before it builds again.
             with self._deadline_scope():
                 while True:
                     try:
@@ -201,11 +213,36 @@ class _PoolCore:
                             drained=drained, late=late)
                     except _DrainWait as w:
                         self._wait_drain(w, incoming, model_path, drained)
+                    except NeedsPeers as w:
+                        self._hit("split")
+                        prep.splits.make(prep, w.short)
+                        if prep.ready:
+                            incoming = self._split_incoming(prep)
         finally:
-            if drained[0]:
-                with self._lock:
-                    self._drain_done(drained[0])
-            self._release_images(late)
+            building_split.reset(token)
+            try:
+                if prep is not None:
+                    prep.close()
+            finally:
+                if drained[0]:
+                    with self._lock:
+                        self._drain_done(drained[0])
+                self._release_images(late)
+
+    def _prepare_split(self, model_path, model_kind, build_spec, env):
+        """The split a cold load of a chat model may take
+        (``gmlx.cluster.prepare.Splits.prepare``), or None: no cluster, a
+        worker kind or a segment."""
+        splits = self.splits
+        if splits is None or model_kind in _WORKER_KINDS or model_kind == SEGMENT_KIND:
+            return None
+        return splits.prepare(model_path, build_spec, env)
+
+    @staticmethod
+    def _split_incoming(prep) -> int:
+        """The bytes a split's build holds on this Mac: its own layers'
+        weights, with the embedding and the head."""
+        return int(prep.local.weight_bytes)
 
     def _wait_drain(self, w: _DrainWait, incoming: int, model_path,
                     drained: list) -> None:
@@ -774,6 +811,11 @@ class _PoolCore:
         hold. A keep mark is of this Mac's model, not of a segment of it."""
         kept = (entry.model_path in self._keep_paths
                 and entry.kind != SEGMENT_KIND)
+        if (entry.split is not None and entry.split.broken
+                and entry.busy <= entry.retained):
+            # A split that cannot run is reaped idle, pinned or not; the
+            # next request plans it again.
+            return True
         if entry.pinned or kept or not entry.ttl or entry.ttl <= 0:
             return False
         if now - entry.last_access < entry.ttl:
@@ -789,8 +831,14 @@ class _PoolCore:
         for entry in list(self._entries.values()):
             if not self._reapable(entry, now):
                 continue
-            _log.info("idle TTL unload (%.0fs): %s",
-                      entry.ttl, entry.model_path)
+            broken = entry.split.broken if entry.split is not None else None
+            if broken:
+                _log.warning("cluster: %s is torn down idle and planned again at the "
+                             "next request: %s",
+                             os.path.basename(str(entry.model_path)), broken)
+            else:
+                _log.info("idle TTL unload (%.0fs): %s",
+                          entry.ttl, entry.model_path)
             self._detach(entry, torn)
             reaped.append(entry.model_path)
 

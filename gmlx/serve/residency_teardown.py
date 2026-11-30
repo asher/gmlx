@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import contextlib
+import threading
 
 from gmlx.stream.installs import streaming_owner as _streaming_owner
 
@@ -124,6 +125,13 @@ class _Teardown:
     def _teardown_chat(self, entry: _Entry):
         from . import bridge_vlm as _serving
 
+        split, entry.split = entry.split, None
+        if split is not None:
+            # Its UNLOADs go out on a thread of their own: a teardown holds
+            # the build lock, and a follower's reply never waits on it.
+            threading.Thread(target=_close_split, args=(split,), daemon=True,
+                             name="gmlx-split-close").start()
+
         # Drop any stashed in-memory MTP drafter for this path, or its weights
         # stay referenced after the model is gone.
         _serving.drop_mtp_stash(entry.model_path)
@@ -235,3 +243,12 @@ class _Teardown:
         from .governor import drop_gone_throttles
 
         drop_gone_throttles()
+
+
+def _close_split(split) -> None:
+    """Unload a torn-down split's remote segments and close its links."""
+    try:
+        split.close()
+    except Exception:  # noqa: BLE001 - the thread's end
+        _log.warning("cluster: the remote segments of a split did not unload",
+                     exc_info=True)

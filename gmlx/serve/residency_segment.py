@@ -237,7 +237,19 @@ class _Segments:
         """Under _lock, at an acquire's lookup that found ``entry``: a
         draining segment is refused, and a draining entry of this Mac's
         raises ``_Drained``, which the acquire waits out with no lock
-        held."""
+        held. A split entry whose hop broke, or whose follower drains its
+        segment, drains from here: it takes no new request, and goes once
+        its last one ends, at once when it has none."""
+        split = entry.split
+        if split is not None and not entry.draining:
+            why = split.broken or ("a follower drains its segment for a load of its own"
+                                   if split.draining else None)
+            if why:
+                entry.draining = True
+                _log.warning("cluster: %s is torn down and planned again at the next "
+                             "request: %s", os.path.basename(str(entry.model_path)), why)
+                self._retire_if_drained(entry)
+                self._publish()
         if not entry.draining:
             return
         if entry.kind == SEGMENT_KIND:
@@ -400,11 +412,11 @@ class _Segments:
         self._drain_held -= held
 
     def _retire_if_drained(self, entry: _Entry) -> None:
-        """Under _lock, once a segment's use falls to 0: a draining one is
-        torn down now, on a thread of its own, as the build lock it waits
-        for may be held."""
-        if (entry.kind == SEGMENT_KIND and entry.draining and entry.busy == 0
-                and self._in_pool(entry)):
+        """Under _lock, once a segment's or a split entry's use falls to 0:
+        a draining one is torn down now, on a thread of its own, as the
+        build lock it waits for may be held."""
+        if ((entry.kind == SEGMENT_KIND or entry.split is not None)
+                and entry.draining and entry.busy == 0 and self._in_pool(entry)):
             threading.Thread(target=self._retire_drained, args=(entry,),
                              daemon=True, name="gmlx-segment-drained").start()
 
@@ -414,7 +426,8 @@ class _Segments:
         try:
             self.retire_draining(entry)
         except Exception as e:  # noqa: BLE001 - the thread's end
-            _log.warning("the drained segment of %s did not tear down: %s",
+            _log.warning("the drained %s of %s did not tear down: %s",
+                         "segment" if entry.kind == SEGMENT_KIND else "split",
                          os.path.basename(str(entry.model_path)), e)
 
     def mark_draining(self, entry: _Entry) -> None:

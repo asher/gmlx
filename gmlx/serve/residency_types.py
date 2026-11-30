@@ -117,6 +117,10 @@ class SegmentNoRoom(RuntimeError):
 
 # Set where the caller waits for a draining entry itself, on a thread of
 # its own: an acquire that meets one raises _Drained to it.
+# The split a cold load of a chat model may take (gmlx.cluster.prepare),
+# read by its build on the acquiring thread.
+building_split: ContextVar[Any] = ContextVar("gmlx_building_split", default=None)
+
 drained_raises: ContextVar[bool] = ContextVar("gmlx_drained_raises",
                                               default=False)
 
