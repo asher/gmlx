@@ -37,7 +37,7 @@ adhere to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - Non-streamed chat requests with audio that holds no samples get a 400, where
   the model ran on an empty clip.
 - A chat model preload that waits on memory at startup is retried for up to
-  `GMLX_PRELOAD_RETRY_S`, where it gave up and loaded on the first request.
+  ten minutes, where it gave up and loaded on the first request.
 
 ### Changed
 

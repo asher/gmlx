@@ -636,14 +636,27 @@ takes no snapshot's room. The pool's `figures` carry their sum as
   intake, and the figures request plans and body intake read. Only then
   do idle segments go, then this Mac's idle models, and only then is a
   busy segment marked draining. A snapshot asked for on a draining
-  segment is `E_NO_ROOM`. A measure waits for the drops of the snapshots
-  taken as it waits for the shed teardowns.
+  segment is `E_NO_ROOM`.
+- A check takes snapshots only when it goes on with what it takes, all
+  or none: a LoRA turn takes them first only when they make its room
+  alone, else with the models its eviction takes, and a turn refused at
+  once takes none. A streaming load that the snapshots and every idle
+  entry cannot fit defers before it takes any. A keep or table step past
+  its load's deadline takes none and marks no segment, as it goes on in
+  another mode. Bodies being read that reach into the snapshots' room
+  take them.
 - A snapshot taken leaves the count at once, and its bytes are pending
   until its segment's thread drops it, in order with that segment's ops.
   The thread drops it only while it is still no request's cache, and
   names the ones it dropped to the hosting, which adds each to the
   `evicted` list of the link that made it. The next reply on that link,
   of any op, STAT and refusals included, carries the list and clears it.
+- The drop lets go of the snapshot's caches, clears MLX's cache, which a
+  measure under the wired cap reads as used, and counts the bytes down,
+  in one hold of the pool's lock. A measure reads the bytes still pending
+  as free and waits for none of them, as a peer's long op on the
+  segment's thread would hold it; one that a drop lands during is made
+  again, so each byte reads as pending or as free, once.
 - The governor takes them through the store `Hosting` installs
   (`PeerSnapshots`): `nbytes()` is the landed ones' sum as of `figures`,
   `pending()` the bytes taken and not yet dropped, and `evict(want)`
@@ -678,9 +691,10 @@ frees them:
   that long, and past the defer ceiling every cache would go. A gate that
   measures counts the bytes as coming free instead: the load gate, the
   plain MoE build's keep check and the LoRA turn's measured room wait for
-  those teardowns, and for the drops of the snapshots taken, before they
-  measure, up to the load's or the turn's one deadline, so a free in
-  flight never defers them.
+  those teardowns before they measure, up to the load's or the turn's one
+  deadline, so a free in flight never defers them. An upload's
+  admission, its measure and its store turn share one deadline, and so
+  does the 503 of a turn that never started.
   The budget's figures count them free already, so a refit, which
   checks only the budget, needs no wait. An unload's and an eviction's
   teardowns stay under the build lock.
@@ -709,14 +723,19 @@ gone; else the pass goes on as a normal one for what is short. The wait
 belongs to its join: only a pass whose candidates include one of its
 rows skips the back-off or lands, such as the rest of the join after the
 defer ceiling admitted its head. Another join can reach the head of the
-queue first, as a row the tick guard requeues there does; its pass is a
-normal one, since nothing was evicted for it. The bytes coming back are
-the waiting join's: that pass counts none of them, and when its own
-eviction would leave bytes coming back it defers with its retry
-back-off and leaves the wait as it is. The gate clears the wait
-when a pass admits any of the join's rows, and once none of them waits
-in the queue, however they left it, so the next join's first pass is a
-normal pass.
+queue first, as a row the tick guard requeues there does. Once peer
+bytes landed while a join waits, the first pass of any join clears the
+MLX cache before it measures, with no back-off, and admits that join when it fits; the wait
+stays the waiting join's, whose own pass then lands, and evicts for
+itself if the row took the room. Each pass books the bytes it leaves
+coming back to its join, and counts the bytes coming back as freed but
+those booked to other joins, so a row requeued ahead of the waiting join
+counts none of the join's and evicts once for its own, then defers with
+its retry back-off and leaves the wait as it is. The book follows the
+bytes coming back down as they land, oldest first. The gate clears the
+wait, and a join's booked bytes, when a pass admits any of the join's
+rows, and once none of them waits in the queue, however they left it, so
+the next join's first pass is a normal pass.
 
 Sheds. Every shed of the registered caches (`_evict_registered`) takes
 peer bytes first, up to its need, which is its fraction of the
