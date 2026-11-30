@@ -212,10 +212,6 @@ class HyV4DFly2Drafter(nn.Module):
     supports_q_stash = True
     stochastic_draft = True
     supports_deferred_row_cut = True
-    # Engine round levers this drafter turns on (GMLX_SPEC_CUT_PREDICT,
-    # GMLX_SPEC_DRAFT_ONE_BUFFER): the draft is GPU bound, so the verify is
-    # built during it at the width the last cut kept. Same output.
-    round_levers = frozenset({"cut_predict", "draft_one_buffer"})
     kind_label = "dfly2"
 
     def __init__(self, config: HyV4DFly2Config):
@@ -488,6 +484,19 @@ class HyV4DFly2Drafter(nn.Module):
     def row_cut_pending(self) -> bool:
         """Whether the last block left its row cut to the caller."""
         return self._pending_cut is not None
+
+    @property
+    def round_levers(self) -> frozenset:
+        """Engine round levers this drafter turns on where their switch is
+        unset. The draft is GPU bound, so the verify is built during it at
+        the width the last cut kept (cut_predict, draft_one_buffer: same
+        output). With the confidence cut, the verify also goes ahead of
+        the cut at that width, and the drafter drafts only those rows and
+        scores one more (ahead_draft)."""
+        levers = {"cut_predict", "draft_one_buffer"}
+        if self.draft_rows_cost:
+            levers.add("ahead_draft")
+        return frozenset(levers)
 
     @property
     def draft_rows_cost(self) -> bool:

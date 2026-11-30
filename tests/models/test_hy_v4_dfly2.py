@@ -265,13 +265,13 @@ def test_the_confidence_head_cuts_where_its_product_falls_under_its_floor():
 
 @pytest.mark.parametrize("levers", [
     {},
-    {"_VERIFY_AHEAD": 2, "_AHEAD_PREDICT": 1, "_AHEAD_DRAFT": True},
+    {"_VERIFY_AHEAD": 1, "_AHEAD_DRAFT": 0},
 ])
 def test_the_round_levers_keep_the_greedy_tokens_under_the_confidence_cut(
         monkeypatch, levers):
-    """The drafter's own levers (the verify built during the draft at the
-    last cut's width), and the verify ahead of the cut with the drafter
-    drafting only the rows it runs."""
+    """The drafter's own levers: the verify ahead of the cut at the last
+    cut's width with the drafter drafting only the rows it runs, and with
+    those off, the verify built during the draft at that width."""
     import gmlx.spec.speculative as sp
 
     for name, value in levers.items():
@@ -279,6 +279,7 @@ def test_the_round_levers_keep_the_greedy_tokens_under_the_confidence_cut(
     lm = _lm(seed=GREEDY_SEED)
     drafter = _drafter(lm.args)
     drafter.conf_floor = CUT_FLOOR
+    assert "ahead_draft" in drafter.round_levers
     chained = []
     chain = drafter.chain
 
@@ -293,7 +294,7 @@ def test_the_round_levers_keep_the_greedy_tokens_under_the_confidence_cut(
     assert _spec_decode(lm, drafter, prompt, N_GEN) == ref
     lens = list(drafter.draft_lens)
     assert 1 <= min(lens) < max(lens)
-    if "_AHEAD_DRAFT" in levers:
+    if not levers:
         # The first round drafts the whole block; each later one drafts the
         # rows its verify runs, a row more after a cut the probe let grow.
         assert chained[0] == BLOCK - 1 and chained[1:] == lens[1:]

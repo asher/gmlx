@@ -194,7 +194,9 @@ Pass it with `--draft-gguf`, or keep it in the model's folder. A round
 drafts up to 6 tokens and ends the block where the product of the
 chances that the drafter's confidence head gives each draft falls under
 0.5. A drafter file with no confidence head ends it where the product of
-its pick probabilities falls under 0.3. Code output gains the most. On
+its pick probabilities falls under 0.3. With the head, the target
+verifies ahead of that cut as many drafts as the last round kept, and
+the drafter drafts only those. Code output gains the most. On
 chat prose the target accepts about one draft in four, and decode runs
 slower than without the drafter. The drafter and its head copy hold
 4.6 GB, which puts Hy4 past its stream budget on a 256 GB Mac. The experts
