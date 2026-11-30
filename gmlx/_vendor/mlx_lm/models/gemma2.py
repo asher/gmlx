@@ -39,6 +39,24 @@ class RMSNorm(nn.Module):
         return mx.fast.rms_norm(x, 1.0 + self.weight, self.eps)
 
 
+def _plain_kv(cache, keys, values):
+    # gmlx: arrays pass through. A uniform quantized cache returns
+    # (packed, scales, biases) tuples; other codecs dequantize their own
+    # state. As dequantize_kv_state in the mlx-vlm copy.
+    if isinstance(keys, mx.array):
+        return keys, values
+    if type(keys) in (tuple, list):
+        return tuple(
+            mx.dequantize(
+                *(mx.contiguous(x) for x in kv),
+                group_size=cache.group_size,
+                bits=cache.bits,
+            )
+            for kv in (keys, values)
+        )
+    return cache.dequantize(keys, values)
+
+
 class Attention(nn.Module):
     def __init__(self, args: ModelArgs):
         super().__init__()
@@ -78,6 +96,9 @@ class Attention(nn.Module):
             queries = self.rope(queries, offset=cache.offset)
             keys = self.rope(keys, offset=cache.offset)
             keys, values = cache.update_and_fetch(keys, values)
+            # gmlx: the softcap builds the scores by hand, so the packed
+            # state a quantized cache returns is dequantized first.
+            keys, values = _plain_kv(cache, keys, values)
         else:
             queries = self.rope(queries)
             keys = self.rope(keys)

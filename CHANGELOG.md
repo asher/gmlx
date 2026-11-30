@@ -58,6 +58,8 @@ adhere to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   layer graphs, which kept the model's weights in memory.
 - Gemma 2 models serve concurrent requests of different lengths, where the
   batch failed, or decoded wrong text when it held one request per KV head.
+- Gemma 2 models run with `--kv-bits` on the affine scheme, where the first
+  step on the quantized cache failed with a type error.
 
 ## [0.5.8] - 2026-11-25
 
