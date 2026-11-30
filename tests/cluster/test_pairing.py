@@ -75,29 +75,26 @@ def test_a_wrong_code_pairs_nothing(make_node):
     assert b.home.peers() == [] and a.home.peers() == []
 
 
-@pytest.mark.parametrize("refuser", ["joiner", "waiting"])
+@pytest.mark.parametrize("refuser", ["alpha", "beta"])
 def test_a_pairing_either_side_refuses_is_stored_on_neither(make_node, monkeypatch,
                                                             refuser):
-    """The joiner checks the waiting Mac's node fields first, and the
-    waiting Mac stores the pairing only once its own check of the joiner's
-    has passed too."""
+    """Each side checks the other's node fields, as when only one of them
+    sets the skew switch. The joiner (alpha) checks first and sends its own
+    only when it takes the waiting Mac's, and the waiting Mac (beta) stores
+    the pairing only once its own check has passed."""
     a, b = make_node("alpha"), make_node("beta")
     lst = b.listen()
     lst.expect_pairing(pairing.pair_key("K7QD2MX9PT", b.home.node_id()), time.time() + 600)
-    if refuser == "joiner":
-        real = a.mine
-        monkeypatch.setattr(a, "mine", lambda port=0: {**real(port), "gmlx": "other"})
-    else:
-        real_check = identity.version_refusal
+    real_check = identity.version_refusal
 
-        def check(mine, theirs, **kw):
-            if mine.get("name") == "beta":
-                return Status.E_SKEW, "beta refuses alpha"
-            return real_check(mine, theirs, **kw)
-        monkeypatch.setattr(identity, "version_refusal", check)
+    def check(mine, theirs, **kw):
+        if mine.get("name") == refuser:
+            return Status.E_SKEW, f"{refuser} refuses the other Mac"
+        return real_check(mine, theirs, **kw)
+    monkeypatch.setattr(identity, "version_refusal", check)
     with pytest.raises(ClusterRemoteError) as e:
         pair_with(TcpTransport(), LOOPBACK, lst.port, "K7QD2MX9PT", mine=a.mine())
-    assert e.value.status == (Status.E_VERSION if refuser == "joiner" else Status.E_SKEW)
+    assert e.value.status == Status.E_SKEW and refuser in e.value.message
     b.settle()
     assert not lst.paired.is_set()
     assert b.home.peers() == [] and a.home.peers() == []
