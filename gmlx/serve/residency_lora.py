@@ -7,8 +7,9 @@ import threading
 import time
 from typing import NamedTuple
 
-from .residency_types import (STORE, LoraRefused, _WORKER_NAMES, _WORKER_ORDER,
-                              _WORKER_WORDS, _log, _mine, _owner_kind, gb)
+from .residency_types import (SEGMENT_KIND, STORE, LoraRefused, _WORKER_NAMES,
+                              _WORKER_ORDER, _WORKER_WORDS, _log, _mine,
+                              _owner_kind, _victim_order, gb)
 
 
 class _Aside(NamedTuple):
@@ -139,12 +140,15 @@ class _LoraTurn:
         it keeps and ``beside`` the other entries its job holds, such as a
         borrowed encoder, which count as its own. Sheds idle LoRA bytes,
         evicts idle models as a cold load does, measures and books, or
-        waits for chat models in use within the deadline. A release
-        queued on the other worker frees its bytes first: after it sheds
-        and before it evicts, the turn waits on it until the bytes freed
-        cover its shortfall, within one window of half the deadline left
-        when it first waits, which it may wait in more than once; the
-        rest keeps the wait for the build lock.
+        waits for chat models in use within the deadline. Busy segments
+        other Macs placed here whose bytes it needs past those it drains,
+        as a load does, and waits for their teardowns in the same wait;
+        until it next evicts, a segment's load counts the room it needs
+        as held. A release queued on the other worker frees its bytes
+        first: after it sheds and before it evicts, the turn waits on it
+        until the bytes freed cover its shortfall, within one window of
+        half the deadline left when it first waits, which it may wait in
+        more than once; the rest keeps the wait for the build lock.
         Raises LoraRefused: 413 when no unload makes room, else 503 with
         Retry-After."""
         from .capacity import overcommit
@@ -171,60 +175,72 @@ class _LoraTurn:
             return
         err = None
         aside_end = None
-        while True:
-            now = time.monotonic()
-            left = deadline - now
-            if err is not None and left <= 0:
-                raise err
-            if not self._build_lock.acquire(timeout=max(0.0, left)):
-                head = (None if over or err is not None
-                        else self._measured_lora_room())
+        # The room the turn's drain holds in _drain_held, in a box the
+        # holds that set and end it share.
+        drained = [0]
+        try:
+            while True:
+                now = time.monotonic()
+                left = deadline - now
+                if err is not None and left <= 0:
+                    raise err
+                if not self._build_lock.acquire(timeout=max(0.0, left)):
+                    head = (None if over or err is not None
+                            else self._measured_lora_room())
+                    with self._lock:
+                        if err is not None and not self._building:
+                            raise err
+                        raise self._late_503(owner, need, subject, retry,
+                                             head, beside)
+                try:
+                    got = self._turn_room(
+                        owner, need, subject, hold, held, store, retry, over,
+                        beside, aside=left > 0 and (aside_end is None
+                                                    or now < aside_end),
+                        drained=drained)
+                finally:
+                    self._build_lock.release()
+                if got is None:
+                    return
+                if isinstance(got, _Aside):
+                    # Off the build lock, which the release may wait on.
+                    # One window, half the deadline left as the turn first
+                    # waits: past it, the turn evicts as before, with the
+                    # rest to wait for the build lock.
+                    if aside_end is None:
+                        t = time.monotonic()
+                        aside_end = t + (deadline - t) / 2
+                    with self._lock:
+                        while (self._aside(owner) > 0
+                               and self._aside_freed(owner) - got.freed
+                               < got.short):
+                            left = aside_end - time.monotonic()
+                            if left <= 0:
+                                break
+                            self._idle.wait(left)
+                    continue
+                seen, err = got
                 with self._lock:
-                    if err is not None and not self._building:
-                        raise err
-                    raise self._late_503(owner, need, subject, retry, head,
-                                         beside)
-            try:
-                got = self._turn_room(
-                    owner, need, subject, hold, held, store, retry, over,
-                    beside, aside=left > 0 and (aside_end is None
-                                                or now < aside_end))
-            finally:
-                self._build_lock.release()
-            if got is None:
-                return
-            if isinstance(got, _Aside):
-                # Off the build lock, which the release may wait on. One
-                # window, half the deadline left as the turn first waits:
-                # past it, the turn evicts as before, with the rest to
-                # wait for the build lock.
-                if aside_end is None:
-                    t = time.monotonic()
-                    aside_end = t + (deadline - t) / 2
-                with self._lock:
-                    while (self._aside(owner) > 0 and self._aside_freed(owner)
-                           - got.freed < got.short):
-                        left = aside_end - time.monotonic()
+                    while self._releases == seen:
+                        left = deadline - time.monotonic()
                         if left <= 0:
-                            break
+                            raise err
                         self._idle.wait(left)
-                continue
-            seen, err = got
-            with self._lock:
-                while self._releases == seen:
-                    left = deadline - time.monotonic()
-                    if left <= 0:
-                        raise err
-                    self._idle.wait(left)
+        finally:
+            if drained[0]:
+                with self._lock:
+                    self._drain_done(drained[0])
+                    drained[0] = 0
 
     def _turn_room(self, owner, need, subject, hold, held, store, retry,
-                   over, beside, aside: bool = True):
+                   over, beside, aside: bool = True, *, drained: list):
         """Under the build lock: shed, evict, measure, then check and book
         in one hold. Returns None when booked, (the release count, the
         503) to wait on, or, with ``aside``, an _Aside when the releases
         queued on the other worker free the bytes the turn is still short
         of after it sheds: the turn waits on them before it picks a
-        victim."""
+        victim. ``drained`` boxes the room the turn's drain holds, which
+        ends at the eviction and is set again by a drain after it."""
         self._hit("turn")
         head = None if over else self._measured_lora_room()
         with self._lock:
@@ -242,6 +258,10 @@ class _LoraTurn:
         released: list = []
         try:
             with self._lock:
+                # The build lock is held from here to the booking, so no
+                # segment's load takes the room this lets go.
+                self._drain_done(drained[0])
+                drained[0] = 0
                 if not over:
                     self._evict_for_room(need, torn=torn, strict=True,
                                          extra=self._uploads(),
@@ -260,7 +280,7 @@ class _LoraTurn:
                 self._publish()
                 return None
             return self._refusal(owner, need, head, live, held, subject,
-                                 retry, beside)
+                                 retry, beside, drained)
 
     def _shortfall(self, owner, need: int, head, live: int) -> int:
         """Under _lock: the bytes past the budget or the measured room."""
@@ -342,8 +362,9 @@ class _LoraTurn:
         """Under _lock: the 503 of a turn left short. It names the cold
         load in flight, else what held up a turn with room (``held_up``),
         else the room the budget leaves beside the models in use whose
-        bytes go once idle, past the job's own entries ``own``, or,
-        ``measured``, the working set's."""
+        bytes go once idle, past the job's own entries ``own``, or beside
+        the segments other Macs placed here that drain, or, ``measured``,
+        the working set's. It never names another Mac's file."""
         lead = f"{subject} need {gb(n, True)} GB of memory"
         if self._building:
             return LoraRefused(
@@ -362,12 +383,20 @@ class _LoraTurn:
                     f"{free} in the working set now; close other apps or "
                     "unload a model to make room")
         else:
-            busy = self._lora_busy(own, pinned=False)
-            transient = bool(busy)
-            tail = (f"{free} beside the models in use ({', '.join(busy)}); "
-                    "retry when one is idle" if busy else
-                    f"{free}; unload a model or retry when the requests in "
-                    "flight finish")
+            busy = self._lora_busy(own, pinned=False, segments=False)
+            segs = [e for e in self._entries.values()
+                    if e.kind == SEGMENT_KIND and (e.busy or e.draining)]
+            transient = bool(busy or segs)
+            if busy:
+                tail = (f"{free} beside the models in use "
+                        f"({', '.join(busy)}); retry when one is idle")
+            elif any(e.draining for e in segs):
+                tail = (f"{free} beside layers other Macs placed here, "
+                        "which drain to make room; retry when they are "
+                        "unloaded")
+            else:
+                tail = (f"{free}; unload a model or retry when the requests "
+                        "in flight finish")
         return LoraRefused(503, f"{lead}, and {tail}", retry,
                            transient=transient)
 
@@ -397,12 +426,13 @@ class _LoraTurn:
             "(POST /unload) to make room", retry)
 
     def _refusal(self, owner, need, head, live, held, subject, retry,
-                 beside):
+                 beside, drained):
         """Under _lock, in the hold that found the turn short: raise the
         413 when no unload makes room, the 503 at once when no chat model
-        in use holds the bytes, else return (the release count, the 503)
-        for the turn to wait on. The entries the job holds are its own,
-        never waited for."""
+        in use holds the bytes and no busy segment drains for them, else
+        return (the release count, the 503) for the turn to wait on. The
+        entries the job holds are its own, never waited for. A drain
+        holds the room the turn needs in ``drained`` (a box)."""
         budget = self._budget
         es = list(self._entries.values())
         self._hopeless_413(budget, es, owner, beside, need + held, subject)
@@ -419,6 +449,9 @@ class _LoraTurn:
                        and _mine(e, kind))
             freed = idle + sum(self._entry_bytes(e) for e in chat)
             short = resident + need - budget
+            drain = (self._lora_drain(es, ids, short - freed, need, subject)
+                     if freed < short else [])
+            freed += sum(self._entry_bytes(e) for e in drain)
             if freed < short:
                 aside = self._aside_503(subject, need,
                                         max(0, budget - resident), retry,
@@ -427,8 +460,11 @@ class _LoraTurn:
                     raise aside
             err = self._lora_503(subject, need, max(0, budget - resident),
                                  retry, own)
-            if not chat or freed < short:
+            if freed < short or not (chat or drain):
                 raise err
+            if drain and not drained[0]:
+                self._drain_held += need
+                drained[0] = need
             return self._releases, err
         # The measured room is short: the budget passed in this hold.
         room = self._measured_room(owner, head, live)
@@ -437,6 +473,35 @@ class _LoraTurn:
         if not chat:
             raise err
         return self._releases, err
+
+    def _lora_drain(self, es, ids, rest: int, need: int,
+                    subject: str) -> list:
+        """Under _lock: the busy segments other Macs placed here that a
+        turn ``rest`` bytes short past the idle entries and the chat
+        models in use drains, as a load does: least recently used first
+        until they cover ``rest``, each marked ``draining``. Empty, with
+        none marked, when they cannot cover it."""
+        drain, got = [], 0
+        for e in sorted((e for e in es if e.kind == SEGMENT_KIND
+                         and e.busy > 0 and not e.pinned
+                         and id(e) not in ids), key=_victim_order):
+            if got >= rest:
+                break
+            drain.append(e)
+            got += self._entry_bytes(e)
+        if got < rest:
+            return []
+        new = [e for e in drain if not e.draining]
+        for e in new:
+            e.draining = True
+        if new:
+            self._publish()
+            _log.info("draining %d busy segment(s) of other Macs to fit "
+                      "%.1f GB for %s: %s", len(new), need / 1e9, subject,
+                      ", ".join(f"{os.path.basename(str(e.model_path))} "
+                                f"layers {e.cache_key[3]}-{e.cache_key[4]}"
+                                for e in new))
+        return drain
 
     def _late_503(self, owner, need: int, subject: str, retry: int, head,
                   beside=(), worker: bool = False) -> "LoraRefused":
@@ -533,13 +598,16 @@ class _LoraTurn:
             head -= max(0.0, ws - budget)
         return head
 
-    def _lora_busy(self, own=(), pinned: bool = True) -> list:
+    def _lora_busy(self, own=(), pinned: bool = True,
+                   segments: bool = True) -> list:
         """Under _lock: the names of the models in use beside the entries
-        ``own`` a job holds, the pinned ones only with ``pinned``."""
+        ``own`` a job holds, the pinned ones only with ``pinned``, the
+        segments other Macs placed here only with ``segments``."""
         ids = {id(e) for e in own}
         return [self._lora_name(e) for e in self._entries.values()
                 if e.busy > e.retained and id(e) not in ids
-                and (pinned or not e.pinned)]
+                and (pinned or not e.pinned)
+                and (segments or e.kind != SEGMENT_KIND)]
 
     def _torn(self, kind, n: int) -> None:
         """Under _lock: ``n`` tearing bytes, of a pipeline of worker

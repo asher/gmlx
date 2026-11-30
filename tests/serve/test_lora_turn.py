@@ -853,6 +853,97 @@ def test_a_turn_waits_at_most_the_retry_and_names_the_models_in_use(
             "in use (c); retry when one is idle" in ei.value.message)
 
 
+def busy_segment(pool, path, fp_gb):
+    """A segment another Mac placed here, priced at ``fp_gb``, whose link
+    holds one live request cache."""
+    from gmlx.cluster.protocol import Op
+    from test_residency_segment import GB as GIB
+    from test_residency_segment import _op, _segment
+
+    seg = _segment(pool, path, fp_gb * GB / GIB)
+    assert seg.footprint == int(fp_gb * GB)
+    live = _op(seg, Op.CACHE_MAKE)["handle"]
+    assert seg.busy == 1
+    return seg, live
+
+
+def free_cache(seg, live):
+    from gmlx.cluster.protocol import Op
+    from test_residency_segment import _op
+
+    _op(seg, Op.CACHE_FREE, [live])
+
+
+def test_a_turn_drains_the_busy_segments_it_needs_and_books_once_they_go(
+        monkeypatch):
+    """Two segments other Macs placed here hold the bytes a turn needs
+    while their links hold live request caches. The turn drains both and
+    waits. Between their teardowns a peer's load asks for the room the
+    first one freed: the drain holds it for the turn, so the peer's load
+    is refused and re-plans. Once the second goes the turn books, and the
+    room it held is anyone's."""
+    from gmlx.serve.residency import SegmentNoRoom
+    from test_residency_segment import _segment
+
+    pool = make_pool(monkeypatch, 10, retry=LONG)
+    x = image(pool, "x", 4, busy=True)
+    a, live_a = busy_segment(pool, "/a.gguf", 3)
+    b, live_b = busy_segment(pool, "/b.gguf", 3)
+    w = waits(pool)
+    t, out = start("image-worker-test",
+                   lambda: pool.lora_turn(x, 5 * GB, subject="s"))
+    w.waiting.wait()
+    assert a.draining and b.draining and t.is_alive()
+    free_cache(a, live_a)
+    assert a.gone.wait(LONG) and t.is_alive()
+    with pytest.raises(SegmentNoRoom, match="nothing was evicted"):
+        _segment(pool, "/c.gguf", 3 * GB / (1 << 30))
+    free_cache(b, live_b)
+    finish(t, out)
+    assert x.lora.pending == 5 * GB and b.gone.is_set()
+    assert not pool.entry_resident(a) and not pool.entry_resident(b)
+    assert pool._drain_held == 0
+    _segment(pool, "/d.gguf", 1 * GB / (1 << 30))
+
+
+def test_a_turn_past_its_limit_beside_segments_names_no_file_of_a_peer(
+        monkeypatch):
+    """The 503 of a turn whose drain outlasts its limit says the layers
+    other Macs placed here drain, names no file of theirs as one to
+    unload, and ends by itself: the segment keeps draining, and a retry
+    finds the room. A busy segment that cannot make the room is not
+    drained, and the 503 names this Mac's models in use alone."""
+    pool = make_pool(monkeypatch, 10, retry=1)
+    x = image(pool, "x", 4, busy=True)
+    seg, live = busy_segment(pool, "/peer.gguf", 4)
+    with pytest.raises(LoraRefused) as ei:
+        turn(pool, x, 3 * GB)
+    assert (ei.value.status, ei.value.retry_after) == (503, 1)
+    assert ei.value.transient
+    assert ei.value.message == (
+        "the test's LoRA need 3.0 GB of memory, and 2.0 GB is free beside "
+        "layers other Macs placed here, which drain to make room; retry "
+        "when they are unloaded")
+    assert seg.draining and pool._drain_held == 0
+    free_cache(seg, live)
+    assert seg.gone.wait(LONG)
+    turn(pool, x, 3 * GB)
+    assert x.lora.pending == 3 * GB
+
+    pool = make_pool(monkeypatch, 10, retry=5)
+    x = image(pool, "x", 3, busy=True)
+    image(pool, "y", 3, busy=True)
+    seg, live = busy_segment(pool, "/peer.gguf", 1)
+    w = waits(pool)
+    with pytest.raises(LoraRefused) as ei:
+        turn(pool, x, 5 * GB)
+    assert w.timeouts == [] and not seg.draining
+    assert ei.value.message == (
+        "the test's LoRA need 5.0 GB of memory, and 3.0 GB is free beside "
+        "the models in use (y); retry when one is idle")
+    free_cache(seg, live)
+
+
 def test_no_wait_on_a_worker_entry_in_use_or_a_preload(monkeypatch):
     pool = make_pool(monkeypatch, 10, retry=5)
     x = image(pool, "x", 4, busy=True)
