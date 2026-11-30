@@ -193,6 +193,9 @@ def _tiny_target(seed=0):
         moe_latent_size=16, n_routed_experts=8, n_shared_experts=1,
         num_experts_per_tok=2, norm_topk_prob=True, routed_scaling_factor=5.0,
         n_group=1, topk_group=1)
+    # The kept conv1d weights come from mlx's init, so seed mlx too: on its
+    # time-seeded key each process drew its own model.
+    mx.random.seed(seed)
     model = NemotronHSpecLM(args)
     rng = np.random.default_rng(seed)
     model.update(tree_unflatten([
@@ -241,8 +244,14 @@ def test_capture_packs_trunk_and_layers():
 @pytest.mark.parametrize("accepted", [0, 2, 4])
 def test_batched_verify_rollback_matches_a_fresh_prefix(accepted, capture):
     # The verify runs batched; rolling back to the accepted prefix must
-    # leave the caches as running that prefix would.
-    model = _tiny_target(2)
+    # leave the caches as running that prefix would. Seed 97 routes every
+    # token of the verify, the fresh prefix and both next steps by at least
+    # 0.346 between the chosen and the next selection score in all six cases
+    # (GPU and CPU); the worst case sits 8.9e-4 apart on the GPU (a sixth of
+    # the bound), 3e-7 on the CPU. Of seeds 0 to 199 on the GPU, seed 2 (the
+    # old numpy seed, mlx seeded alike) misses the bound at 8.5e-3 and 10
+    # route some token by under 1e-3.
+    model = _tiny_target(97)
     if capture:
         model.set_dflash_capture(capture)
     prompt = mx.array([[1, 5, 9, 2]])
