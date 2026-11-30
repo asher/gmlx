@@ -969,47 +969,26 @@ def test_flush_all_closes_resident_apc():
     assert sorted(closed) == ["/m/a.gguf", "/m/b.gguf"]
 
 
-def test_warn_if_batch_unsafe_fires_once_for_gemma2(monkeypatch, caplog, capsys):
-    """gemma2 warns once on load (batched decode is unreliable); a clean arch is
-    silent; a header-read failure is silent. Pure header read - no model, no GPU."""
-    import gmlx.serve.residency as residency
+def test_a_gemma2_load_logs_no_line_against_batching(monkeypatch, caplog, capsys):
+    """Gemma 2 batches requests of different lengths as any model does, so
+    its load says nothing about serving it one request at a time."""
 
     class _Field:
-        def __init__(self, s):
-            self.parts = [s.encode("utf-8")]
-            self.data = [0]
+        parts = [b"gemma2"]
+        data = [0]
 
     class _Reader:
-        arch = ""
-
         def __init__(self, path, mode="r"):
-            self.fields = (
-                {"general.architecture": _Field(_Reader.arch)} if _Reader.arch else {}
-            )
+            self.fields = {"general.architecture": _Field()}
 
     monkeypatch.setattr("gguf.GGUFReader", _Reader)
-    residency._batch_unsafe_warned.clear()
-
-    with caplog.at_level("WARNING", logger="gmlx.serve.residency"):
-        # a clean (sdpa) arch never warns
-        _Reader.arch = "qwen3"
-        residency._warn_if_batch_unsafe("/x/qwen3.gguf")
-        assert caplog.text == ""
-
-        # gemma2 warns once, naming the arch and the failure mode
-        _Reader.arch = "gemma2"
-        residency._warn_if_batch_unsafe("/x/gemma2.gguf")
-        assert "gemma2" in caplog.text
-        assert "batched decode is unreliable" in caplog.text
-        caplog.clear()
-
-        # the same path again is silent (warn-once) - no log record and no
-        # stray print either (a demoted or print-based repeat would still nag)
-        capsys.readouterr()
-        residency._warn_if_batch_unsafe("/x/gemma2.gguf")
-        assert caplog.text == ""
-        out = capsys.readouterr()
-        assert out.err == "" and out.out == ""
+    _proxy, pool, _ = make_pool(100, {"/x/gemma2.gguf": 10})
+    with caplog.at_level("INFO"):
+        acquire(pool, "/x/gemma2.gguf")
+    assert resident(pool) == {"/x/gemma2.gguf"}
+    out = capsys.readouterr()
+    for text in (caplog.text, out.err, out.out):
+        assert "batched decode" not in text and "one request at a time" not in text
 
 
 @pytest.mark.parametrize("name", ["residency", "residency_types", "residency_build", "residency_workers", "residency_teardown", "residency_lora", "residency_pool"])
