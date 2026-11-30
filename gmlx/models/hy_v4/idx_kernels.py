@@ -86,7 +86,8 @@ def select(q, k, weights, topk, offset, mask):
         k = mx.pad(k, [(0, 0), (0, 0), (0, back), (0, 0)])
     scores = _kq.dsa_indexer_scores(
         q, k, w, True, causal_q_offset=offset - front)
-    sel = _kq.dsa_topk_indices(scores, topk, causal_valid_prefix=True)
+    sel = mx.stop_gradient(
+        _kq.dsa_topk_indices(scores, topk, causal_valid_prefix=True))
     if front or back:
         sel = sel[:, :, front:front + L]
-    return mx.stop_gradient(sel)
+    return sel
