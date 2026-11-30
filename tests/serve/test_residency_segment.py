@@ -223,6 +223,67 @@ def test_a_load_that_measures_while_a_shed_segment_frees_waits_for_it(
     pool.release(box["out"])
 
 
+def test_a_gate_woken_before_the_shed_bytes_leave_wakes_again_when_they_do(
+        monkeypatch):
+    """The teardown's own release wakes a gate that waits, and the gate can
+    look before the shed thread takes the bytes off. It waits again, and
+    the shed thread's end wakes it, not the drain wait's limit."""
+    _, pool, _ = make_pool(64, {"/new.gguf": 8})
+    pool.drain_wait_s = 3600.0
+    shed = _segment(pool, "/shed.gguf", 4)
+    go, held, reached, rewait = (threading.Event() for _ in range(4))
+    waits = []
+
+    class _Counted(threading.Condition):
+        def wait(self, timeout=None):
+            if threading.current_thread().name == "gate":
+                waits.append(timeout)
+                if len(waits) == 2:
+                    rewait.set()
+            return super().wait(timeout)
+    pool._idle = _Counted(pool._lock)
+
+    def seam(name):
+        if (name == "teardown"
+                and threading.current_thread().name == "gmlx-segment-shed"):
+            held.set()
+            assert go.wait(60)
+        elif name == "shed-wait":
+            reached.set()
+    pool._seam = seam
+    teardown_all = pool._teardown_all
+
+    def torn_then_held(torn, released):
+        teardown_all(torn, released)
+        if threading.current_thread().name == "gmlx-segment-shed":
+            assert rewait.wait(60)
+    pool._teardown_all = torn_then_held
+    monkeypatch.setattr(capacity, "preload_gate", lambda *a, **k: None)
+    assert pool.shed_segments(1) == 4 * GB
+    assert held.wait(60)
+    box: dict = {}
+
+    def load():
+        try:
+            box["out"] = pool.acquire("/new.gguf", None, "auto")
+        except BaseException as e:  # noqa: BLE001 - to the test
+            box["error"] = e
+    t = threading.Thread(target=load, daemon=True, name="gate")
+    t.start()
+    assert reached.wait(60)
+    go.set()
+    _shed_threads_joined()
+    t.join(60)
+    if t.is_alive():
+        with pool._lock:
+            pool._idle.notify_all()
+        t.join(60)
+        pytest.fail("the gate slept past the shed thread's end")
+    assert "out" in box, box.get("error")
+    assert len(waits) == 2 and shed.gone.is_set()
+    pool.release(box["out"])
+
+
 def test_idle_segments_go_by_last_use_not_by_load():
     """The segment loaded first ran a request after the second loaded: a
     load of this Mac's own that needs one segment's room takes the
