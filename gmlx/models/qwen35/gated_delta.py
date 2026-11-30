@@ -32,6 +32,13 @@ from gmlx.eval_guard import guard
 # --- transformers>=5.13). Pure mlx.core/mlx.nn; behaviour is identical.
 
 
+def _lanes_fit(k: mx.array) -> bool:
+    """Whether the step kernels take this key dim. Each of their 32 lanes
+    holds Dk / 32 key entries, so a key dim off a multiple of 32 drops the
+    rest from the output and the state (or has no lanes below 32)."""
+    return k.shape[-1] % 32 == 0
+
+
 def _expand_k_heads(x: mx.array, factor: int, tiled: bool) -> mx.array:
     """[B, T, Hk, D] to one K head per V head, in the model's head order."""
     if tiled:
@@ -446,7 +453,8 @@ def gated_delta_update(
         Hv, Dv = v.shape[-2:]
         state = mx.zeros((B, Hv, Dv, Dk), dtype=mx.float32)
 
-    if not use_kernel or mx.default_device() != mx.gpu or not mx.metal.is_available():
+    if (not use_kernel or mx.default_device() != mx.gpu
+            or not mx.metal.is_available() or not _lanes_fit(k)):
         # Prefill (T>1) with scalar gating: use the chunked parallel scan, which
         # is ~20x faster than the per-token loop on backends without a fused
         # kernel (e.g. CUDA). Decode (T==1) and vectorized gating fall back to
@@ -622,6 +630,7 @@ def gated_delta_update_with_states(
         or not use_kernel
         or mx.default_device() != mx.gpu
         or not mx.metal.is_available()
+        or not _lanes_fit(k)
     ):
         return _gated_delta_with_states_ops(
             q, k, v, g, beta, state, mask, tiled=tiled
@@ -932,6 +941,7 @@ def gated_delta_state_update(
         tiled
         or g.ndim != 3
         or not use_kernel
+        or not _lanes_fit(k)
         or mx.default_device() != mx.gpu
         or not mx.metal.is_available()
     ):

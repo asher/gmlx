@@ -774,7 +774,7 @@ class GatedDeltaNet(nn.Module):
         return (
             _gp._gdn_fused_verify_kernel is not None and _gp.gpu_active()
             and self.head_v_dim % _gp.gdn_sg(B) == 0
-            and self.head_k_dim % 32 == 0
+            and _gp.verify_dims_fit(self.head_k_dim, self.head_v_dim)
         )
 
     def _staged_scan_on(self, S, mask) -> bool:

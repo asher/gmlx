@@ -941,6 +941,15 @@ _GDN_VERIFY_SGS = 4
 _GDN_VERIFY_RPS = 4
 _GDN_VERIFY_ROWS = _GDN_VERIFY_SGS * _GDN_VERIFY_RPS
 
+
+def verify_dims_fit(Dk: int, Dv: int) -> bool:
+    """Whether the fused verify kernels take these head dims: the scan puts
+    Dk / 32 key entries on each of 32 lanes and the value rows in blocks of
+    _GDN_VERIFY_ROWS, and the gate puts Dv / 32 value entries on each lane.
+    A value dim off a multiple of 32 leaves gate outputs unwritten."""
+    return Dk % 32 == 0 and Dv % 32 == 0 and Dv % _GDN_VERIFY_ROWS == 0
+
+
 _GDN_VERIFY_SCAN_TEMPLATE = r"""
     constexpr int n_per_t = Dk / 32;
     constexpr int key_dim = Hk * Dk;
@@ -1993,8 +2002,7 @@ def _gdn_fused_verify_call(
         or gdn_sink is None
         or S <= 1
         or _gdn_fused_verify_kernel is None
-        or Dv % _GDN_VERIFY_ROWS != 0
-        or self.head_k_dim % 32 != 0
+        or not verify_dims_fit(self.head_k_dim, Dv)
     ):
         if _ROUTE_DEBUG:
             _log_gdn_route_once("vlm", S, B, gdn_sink, mask, "STOCK-unfused")
