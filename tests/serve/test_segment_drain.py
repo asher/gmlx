@@ -222,6 +222,32 @@ def test_the_room_a_drain_frees_stays_its_loads_against_a_peers_load(caplog):
     assert resident(pool) == {"/new.gguf", "/d.gguf"}
 
 
+def test_a_load_that_fails_after_its_drain_lets_the_room_go(monkeypatch):
+    """The load drains a segment, then fails before its eviction, here at
+    the worker reservation: the room its drain held is anyone's again,
+    and a peer's load takes it."""
+    _, pool, _ = make_pool(10, {"/new.gguf": 6})
+    pool.drain_wait_s = WAIT_S
+    seg, live = _busy(pool, "/s.gguf", 6)
+    real = pool._worker_for
+
+    def worker_for(*a, **k):
+        if "teardown" in k:
+            return real(*a, **k)
+        raise RuntimeError("no worker")
+    monkeypatch.setattr(pool, "_worker_for", worker_for)
+    marked = _on(pool, "draining")
+    t, box = _in_thread(lambda: pool.acquire("/new.gguf", None, "auto"))
+    assert marked.wait(WAIT_S) and seg.draining
+    _op(seg, Op.CACHE_FREE, [live])
+    t.join(WAIT_S)
+    assert not t.is_alive() and isinstance(box.get("error"), RuntimeError)
+    assert seg.gone.is_set() and pool._drain_held == 0
+    monkeypatch.setattr(pool, "_worker_for", real)
+    _segment(pool, "/peer.gguf", 6)
+    assert resident(pool) == {"/peer.gguf"}
+
+
 def test_a_segment_drained_while_its_load_holds_it_goes_at_the_release():
     """A LOAD's acquire holds the segment until the link has it; a drain
     meanwhile takes it at that release."""
