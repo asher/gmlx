@@ -28,6 +28,15 @@ The memory governor takes idle segments too, for its peer bytes
 (``gmlx.cluster.memory``): each leaves the pool at once and tears down on
 a thread of its own under the build lock, and its bytes count in
 ``shed_segment_bytes`` until that teardown ends.
+
+A segment's entry counts the prefix-cache snapshots its peer stores here
+besides its weights and KV room: each snapshot, and each prefix entry
+cloned from one, from its clone until it is freed or runs as a request's
+cache. A new one fits the budget beside everything the pool holds, or
+the oldest peer snapshots of any segment make its room; else it is
+refused, and nothing is evicted for it. The governor takes them oldest
+first too. A snapshot taken leaves the count at once, and its bytes are
+pending until its segment's thread drops it.
 """
 
 from __future__ import annotations
@@ -35,6 +44,7 @@ from __future__ import annotations
 import os
 import threading
 import time
+from collections import OrderedDict
 
 from .residency_types import (SEGMENT_KIND, SegmentNoRoom, _Drained, _Entry,
                               _log, _victim_order)
@@ -51,6 +61,45 @@ def _names(entries) -> str:
     """The segments ``entries`` by file and layer range, for a log line."""
     return ", ".join(f"{os.path.basename(str(e.model_path))} layers "
                      f"{e.cache_key[3]}-{e.cache_key[4]}" for e in entries)
+
+
+class _Snap:
+    """One peer snapshot on a segment: its handle and bytes, and whether
+    its clone has landed. One whose clone runs is never taken."""
+
+    __slots__ = ("entry", "handle", "nbytes", "ready")
+
+    def __init__(self, entry: _Entry, handle: int, nbytes: int):
+        self.entry = entry
+        self.handle = handle
+        self.nbytes = nbytes
+        self.ready = False
+
+
+class SnapshotRoom:
+    """A segment host's door to the pool's count of its snapshots, called
+    on the segment's thread."""
+
+    def __init__(self, pool, entry: _Entry):
+        self.pool = pool
+        self.entry = entry
+
+    def book(self, handle: int, nbytes: int, source: int) -> list:
+        """Room for a snapshot of ``nbytes`` under ``handle``, before its
+        clone from ``source``, which is used and never taken. Returns the
+        older snapshots taken for it, ``[(host, handle, nbytes)]``; raises
+        SegmentNoRoom, with nothing taken, when they cannot make it."""
+        return self.pool.book_snapshot(self.entry, handle, nbytes, source)
+
+    def changed(self, sizes: dict, used=()) -> None:
+        """After an op: each handle of ``sizes`` holds that many bytes
+        now, or None once it is freed or runs as a request's cache; each
+        of ``used`` was cloned from."""
+        self.pool.snapshots_changed(self.entry, sizes, used)
+
+    def dropped(self, nbytes: int) -> None:
+        """Snapshots the pool took are dropped: their bytes are back."""
+        self.pool.snapshots_dropped(nbytes)
 
 
 def _peer_room(e: _Entry) -> bool:
@@ -73,6 +122,11 @@ class _Segments:
     # until each reaches the eviction or gives up: a segment's load counts
     # them as held, so the room a drain frees stays its load's.
     _drain_held: int = 0
+    # The peer snapshots on the segments, least recently used first, by
+    # (host, handle); made on first use. Under _lock.
+    _snaps: OrderedDict | None = None
+    # The bytes of the snapshots taken whose segment has not dropped them.
+    _snap_pending: int = 0
 
     def _drain_wait_limit(self) -> float:
         if self.drain_wait_s is not None:
@@ -213,10 +267,133 @@ class _Segments:
 
     def idle_segment_bytes(self) -> int:
         """The bytes of the idle segments the governor may take, as of
-        ``figures``: read with no lock, as the governor runs on an engine
-        thread. ``shed_segments`` checks each one again under the lock."""
-        return sum(self._entry_bytes(e) for e in self.figures.entries
-                   if _sheddable(e))
+        ``figures``, their snapshots aside, which it counts first: read
+        with no lock, as the governor runs on an engine thread.
+        ``shed_segments`` checks each one again under the lock."""
+        return sum(self._entry_bytes(e) - e.snapshot_bytes
+                   for e in self.figures.entries if _sheddable(e))
+
+    # Peer snapshots.
+
+    def _snap_book(self) -> OrderedDict:
+        if self._snaps is None:
+            self._snaps = OrderedDict()
+        return self._snaps
+
+    def _take_snaps(self, want: int, keep=None) -> list:
+        """Under _lock: the oldest landed snapshots of segments in the
+        pool, ``keep`` aside, whose bytes cover ``want``, or all of them
+        when they cannot. Drops the records of segments that left the pool
+        on the way."""
+        book = self._snap_book()
+        out: list = []
+        got = 0
+        for key, snap in list(book.items()):
+            if got >= want:
+                break
+            if not self._in_pool(snap.entry):
+                del book[key]
+            elif snap.ready and key != keep:
+                out.append(snap)
+                got += snap.nbytes
+        return out
+
+    def _taken(self, snaps: list) -> list:
+        """Under _lock: ``snaps`` leave the count and are pending until
+        their segments drop them. Returns ``[(host, handle, nbytes)]``."""
+        book = self._snap_book()
+        for s in snaps:
+            del book[(s.entry.segment, s.handle)]
+            s.entry.snapshot_bytes -= s.nbytes
+            self._snap_pending += s.nbytes
+        return [(s.entry.segment, s.handle, s.nbytes) for s in snaps]
+
+    def book_snapshot(self, entry: _Entry, handle: int, nbytes: int,
+                      source: int | None = None) -> list:
+        """Count a snapshot of ``nbytes`` under ``handle`` on segment
+        ``entry`` before its clone from ``source``: it fits the budget
+        beside what the pool holds and the room drains hold, or the oldest
+        peer snapshots other than ``source`` make the room, all or none.
+        Those come back as ``[(host, handle, nbytes)]`` for the caller to
+        drop. SegmentNoRoom when they cannot, with nothing taken."""
+        nbytes = max(0, int(nbytes))
+        with self._lock:
+            if not self._in_pool(entry):
+                raise SegmentNoRoom("the segment left this Mac's pool")
+            held = self._resident_bytes() + self._drain_held
+            short = held + nbytes - self._budget if self._budget else 0
+            keep = (entry.segment, source)
+            snaps = self._take_snaps(short, keep) if short > 0 else []
+            if short > sum(s.nbytes for s in snaps):
+                raise SegmentNoRoom(
+                    f"no room for a prefix snapshot of {nbytes / 1e9:.2f} GB "
+                    f"in the {self._budget / 1e9:.1f} GB budget beside "
+                    f"{held / 1e9:.1f} GB held")
+            taken = self._taken(snaps)
+            self._snap_book()[(entry.segment, handle)] = _Snap(entry, handle, nbytes)
+            entry.snapshot_bytes += nbytes
+            self._publish()
+        return taken
+
+    def snapshots_changed(self, entry: _Entry, sizes: dict, used=()) -> None:
+        """Each handle of ``sizes`` on segment ``entry`` holds that many
+        bytes, its clone landed; or None, once it is freed or runs as a
+        request's cache. Each of ``used`` becomes the newest."""
+        with self._lock:
+            book = self._snap_book()
+            for h, n in sizes.items():
+                key = (entry.segment, h)
+                snap = book.get(key)
+                if snap is None:
+                    continue
+                if n is None:
+                    del book[key]
+                    entry.snapshot_bytes -= snap.nbytes
+                else:
+                    entry.snapshot_bytes += int(n) - snap.nbytes
+                    snap.nbytes, snap.ready = int(n), True
+            for h in used:
+                if (entry.segment, h) in book:
+                    book.move_to_end((entry.segment, h))
+            self._publish()
+
+    def snapshots_dropped(self, nbytes: int) -> None:
+        """Snapshots taken are dropped on their segment's thread."""
+        with self._lock:
+            self._snap_pending = max(0, self._snap_pending - int(nbytes))
+
+    def snapshot_bytes(self) -> int:
+        """The peer snapshots' bytes, as of ``figures``, read with no
+        lock."""
+        return self.figures.snapshots
+
+    def snapshot_pending(self) -> int:
+        """The bytes of the snapshots taken and not dropped yet."""
+        return self._snap_pending
+
+    def evict_snapshots(self, want: int) -> int:
+        """Take peer snapshots oldest first until their bytes cover
+        ``want``, for the governor. Each segment's thread drops its own;
+        their bytes are pending until it has. Returns the bytes taken."""
+        if want <= 0:
+            return 0
+        with self._lock:
+            taken = self._taken(self._take_snaps(int(want)))
+            self._publish()
+        _drop_taken(taken)
+        got = sum(n for _h, _x, n in taken)
+        if got:
+            _log.info("memory governor: evicting %d peer snapshot(s), %.2f GB",
+                      len(taken), got / 1e9)
+        return got
+
+    def _forget_snapshots(self, entry: _Entry) -> None:
+        """A torn-down segment's snapshots leave the book; their bytes
+        left with its entry."""
+        with self._lock:
+            book = self._snap_book()
+            for key in [k for k, s in book.items() if s.entry is entry]:
+                del book[key]
 
     def shed_segment_bytes(self) -> int:
         """The bytes of the segments ``shed_segments`` took whose teardown
@@ -320,8 +497,10 @@ class _Segments:
             raise
         finally:
             set_untracked_weights_owner(None)
-        return self._new_entry(cache_key, model_path, footprint, ttl,
-                               kind=SEGMENT_KIND, segment=host)
+        entry = self._new_entry(cache_key, model_path, footprint, ttl,
+                                kind=SEGMENT_KIND, segment=host)
+        host.snapshot_room = SnapshotRoom(self, entry)
+        return entry
 
     def _teardown_segment(self, entry: _Entry) -> None:
         """Stop the segment's host: it ends the ops it has queued, then
@@ -335,6 +514,7 @@ class _Segments:
             if host is not None:
                 host.stop()
         finally:
+            self._forget_snapshots(entry)
             forget_untracked_weights(entry.cache_key)
 
     def segment_rows(self, entry: _Entry, delta: int) -> bool:
@@ -391,3 +571,12 @@ class _Segments:
             finally:
                 self._teardown_all(torn, released)
         return True
+
+
+def _drop_taken(taken: list) -> None:
+    """Have each segment's thread drop the snapshots taken from it."""
+    by_host: dict = {}
+    for host, handle, nbytes in taken:
+        by_host.setdefault(host, []).append((handle, nbytes))
+    for host, victims in by_host.items():
+        host.drop_snapshots(victims)

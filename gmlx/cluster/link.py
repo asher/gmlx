@@ -14,14 +14,21 @@ comes with its versions, source hash, chip and RAM and the link epoch;
 the client checks them and sends its own in a second AUTH, which the
 listener checks. A node sends nothing about itself beyond its id and
 name to a peer that has not proved the key.
+
+A cache free queued on a link goes out ahead of its next request. One
+thread for the process sends those queued on an idle link within
+FREE_FLUSH_S, so an idle follower does not hold memory freed here.
 """
 from __future__ import annotations
 
 import collections
 import contextlib
+import logging
+import queue
 import threading
 import time
 from dataclasses import dataclass
+from typing import Callable
 
 from . import identity, pairing, protocol
 from .errors import (CLOSING, ClusterLinkError, ClusterNoAnswer, ClusterProtocolError,
@@ -33,6 +40,11 @@ CONTROL_TIMEOUT_S = 5.0
 CONTINUE_EVERY_S = 2.0
 # The longest error text of a peer's reply this node keeps.
 ERROR_CHARS = 1000
+# A free queued on an idle link goes out within this many seconds, with
+# the others queued meanwhile.
+FREE_FLUSH_S = 0.5
+
+_log = logging.getLogger(__name__)
 
 
 @dataclass(frozen=True)
@@ -154,12 +166,62 @@ class _Clock:
         self.seen.add(state)
 
 
+class _FreeFlusher:
+    """The thread that sends the frees queued on idle links. A link wakes
+    it with each free it queues, from a finalizer too, as
+    ``SimpleQueue.put`` is safe there. It gathers the links that wake it
+    for FREE_FLUSH_S, then flushes each that no request holds; one that a
+    request holds is tried again a window later, as that request may be
+    its last. It waits on its queue, so it costs nothing while no free
+    waits."""
+
+    def __init__(self):
+        self._q: queue.SimpleQueue = queue.SimpleQueue()
+        self._lock = threading.Lock()
+        self._thread: threading.Thread | None = None
+
+    def start(self) -> None:
+        """Start the thread once per process; never from a finalizer."""
+        with self._lock:
+            if self._thread is None or not self._thread.is_alive():
+                self._thread = threading.Thread(target=self._run, daemon=True,
+                                                name="gmlx-cluster-frees")
+                self._thread.start()
+
+    def wake(self, link: "Link") -> None:
+        self._q.put(link)
+
+    def _run(self) -> None:
+        while True:
+            due = {self._q.get()}
+            end = time.monotonic() + FREE_FLUSH_S
+            while (left := end - time.monotonic()) > 0:
+                try:
+                    due.add(self._q.get(timeout=left))
+                except queue.Empty:
+                    break
+            for link in due:
+                try:
+                    if not link.flush_if_idle():
+                        self._q.put(link)
+                except Exception:  # noqa: BLE001 - the thread keeps going
+                    _log.warning("cluster: queued frees to %s were not sent", link.peer,
+                                 exc_info=True)
+
+
+_FLUSHER = _FreeFlusher()
+
+
 class Link:
     """One connection to one peer. Thread-safe: requests serialize on the
     link's leaf lock, and the thread that holds it owns the connection.
     :meth:`close` from another thread hangs the connection up, which ends
     the owner's request, and the connection closes once the owner lets go,
-    so no thread closes a socket another is inside."""
+    so no thread closes a socket another is inside.
+
+    A final reply's meta may name ``evicted``: the peer dropped those
+    caches of this link to free memory. ``on_evicted(handles)`` takes
+    them, on the requesting thread with the link held."""
 
     def __init__(self, conn: Conn, *, peer: str, timeouts: Timeouts = Timeouts(),
                  epoch: int = 0, remote: dict | None = None):
@@ -176,6 +238,8 @@ class Link:
         self._hung_up = False
         self._seq = 0
         self._frees: collections.deque = collections.deque()
+        self.on_evicted: Callable[[list], object] | None = None
+        _FLUSHER.start()
 
     @property
     def closed(self) -> bool:
@@ -227,9 +291,11 @@ class Link:
         return self._seq
 
     def queue_free(self, handle: int) -> None:
-        """Queue a CACHE_FREE; it goes out ahead of the next request. Never
-        takes the link lock, so a finalizer may call it."""
+        """Queue a CACHE_FREE; it goes out ahead of the next request, or
+        within FREE_FLUSH_S while the link is idle. Takes no lock, so a
+        finalizer may call it."""
         self._frees.append(int(handle))
+        _FLUSHER.wake(self)
 
     def pending_frees(self) -> int:
         return len(self._frees)
@@ -237,6 +303,26 @@ class Link:
     def flush_frees(self) -> None:
         with self._held():
             self._flush_locked()
+
+    def flush_if_idle(self) -> bool:
+        """Send the queued frees now unless a request holds the link, which
+        is False. A link that breaks on the way closes, as a request's
+        does."""
+        if not self._frees:
+            return True
+        if not self._lock.acquire(blocking=False):
+            return False
+        self._owner = threading.get_ident()
+        try:
+            self._flush_locked()
+        except ClusterLinkError as e:
+            self.close(str(e))
+        finally:
+            self._owner = None
+            if self._hung_up:
+                self.conn.close()
+            self._lock.release()
+        return True
 
     def _flush_locked(self) -> None:
         if self.conn.closed:
@@ -317,6 +403,7 @@ class Link:
                     continue
                 if reply.stats is not None:
                     self.last_stats = reply.stats
+                self._take_evicted(reply)
                 if reply.status != Status.OK:
                     # The peer's own words, kept to one printable line.
                     msg = identity.shown((reply.meta or {}).get("error", ""), ERROR_CHARS)
@@ -325,6 +412,25 @@ class Link:
                     raise ClusterRemoteError(reply.status, str(msg), peer=self.peer,
                                              meta=reply.meta)
                 return reply
+
+    def _take_evicted(self, reply: Frame) -> None:
+        """Hand the handles a final reply names in ``evicted`` to
+        ``on_evicted``. A list that is not of handles closes the link."""
+        gone = (reply.meta or {}).get("evicted")
+        if gone is None:
+            return
+        if not isinstance(gone, list) or not all(
+                isinstance(h, int) and not isinstance(h, bool) and 0 < h < 1 << 64
+                for h in gone):
+            self.close("a reply's evicted is not a list of handles")
+            raise ClusterProtocolError(f"{self.peer}: a reply's evicted is not a list of "
+                                       "handles", peer=self.peer)
+        if gone and self.on_evicted is not None:
+            try:
+                self.on_evicted(list(gone))
+            except Exception:  # noqa: BLE001 - the reply stands
+                _log.warning("cluster: the evicted handles from %s were not taken",
+                             self.peer, exc_info=True)
 
     def ping(self) -> float:
         """Round trip of one PING, in seconds."""

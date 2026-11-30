@@ -67,6 +67,8 @@ StatProvider = Callable[[], "tuple[dict, protocol.Stats]"]
 Handler = Callable[["Session", Frame], "Frame | None"]
 # flags(session) -> the flags every reply on the session carries.
 ReplyFlags = Callable[["Session"], int]
+# meta(session) -> fields for the reply about to go out on the session.
+ReplyMeta = Callable[["Session"], dict]
 
 
 def _is_address(text: str) -> bool:
@@ -166,6 +168,9 @@ class Listener:
         # The flags every reply on a session carries besides its own: a
         # host sets DRAINING while a segment of the session's drains.
         self.reply_flags: ReplyFlags | None = None
+        # Fields for the next reply on a session, called as it goes out: a
+        # host names the snapshots it dropped for room.
+        self.reply_meta: ReplyMeta | None = None
         self.timeouts = timeouts or Timeouts()
         self.addresses: list[str] = []
         self.active = False
@@ -775,6 +780,15 @@ class Listener:
     def _flags(self, s: Session) -> int:
         return 0 if self.reply_flags is None else int(self.reply_flags(s))
 
+    def _stamp(self, s: Session, reply: Frame) -> Frame:
+        """``reply`` with what every reply on ``s`` carries: the session's
+        flags and the host's fields."""
+        reply.flags |= self._flags(s)
+        extra = self.reply_meta(s) if self.reply_meta is not None else None
+        if extra:
+            reply.meta = {**(reply.meta or {}), **extra}
+        return reply
+
     def _serve_session(self, s: Session) -> None:
         conn = s.conn
         stall = self.timeouts.timeout_s
@@ -790,25 +804,22 @@ class Listener:
             if op == Op.BYE:
                 return
             if op == Op.PING:
-                self._send(conn, req.reply(flags=self._flags(s)))
+                self._send(conn, self._stamp(s, req.reply()))
                 continue
             if op == Op.STAT:
-                reply = self._stat_reply(req)
-                reply.flags |= self._flags(s)
-                self._send(conn, reply)
+                self._send(conn, self._stamp(s, self._stat_reply(req)))
                 continue
             fn = self._handlers.get(op)
             if fn is None:
                 if not req.has(Flag.NO_REPLY):
-                    self._send(conn, req.reply(
-                        status=Status.E_REFUSED, flags=self._flags(s),
+                    self._send(conn, self._stamp(s, req.reply(
+                        status=Status.E_REFUSED,
                         meta={"error": f"{protocol.op_name(op)} is not served by "
-                                       f"{self.name}"}))
+                                       f"{self.name}"})))
                 continue
             reply = fn(s, req)
             if reply is not None and not req.has(Flag.NO_REPLY):
-                reply.flags |= self._flags(s)
-                conn.send(reply, deadline=None, stall_s=stall)
+                conn.send(self._stamp(s, reply), deadline=None, stall_s=stall)
                 if reply.status in CLOSING:
                     return               # the other end closes on it too
 
@@ -817,9 +828,9 @@ class Listener:
         for and has read into nothing; the link stays open."""
         h = big.header                   # a request that expects a reply
         _log.warning("cluster: %s sent %s; answered E_MEMORY", s.name, big)
-        s.conn.send(Frame(op=h.op | protocol.REPLY, seq=h.seq, model=h.model,
-                          status=Status.E_MEMORY, handle=h.handle, flags=self._flags(s),
-                          meta={"error": f"{self.name}: {big}"}),
+        s.conn.send(self._stamp(s, Frame(op=h.op | protocol.REPLY, seq=h.seq, model=h.model,
+                                         status=Status.E_MEMORY, handle=h.handle,
+                                         meta={"error": f"{self.name}: {big}"})),
                     deadline=None, stall_s=stall)
 
     def _stat_reply(self, req: Frame) -> Frame:

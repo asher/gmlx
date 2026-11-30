@@ -426,7 +426,8 @@ class _PoolCore:
             budget=self._budget, entries=es, held=held,
             footprints=sum(e.footprint for e in es),
             lora=sum(held) + pending, building=self._building,
-            tearing=self._tearing, incoming=self._incoming)
+            tearing=self._tearing, incoming=self._incoming,
+            snapshots=sum(e.snapshot_bytes for e in es))
 
     def _read_lora(self, entry):
         """({request key: bytes}, own bytes) the LoRA caches of ``entry``
@@ -452,7 +453,8 @@ class _PoolCore:
 
     def _entry_bytes(self, e) -> int:
         led = e.lora
-        return e.footprint + (0 if led is None else led.held + led.pending)
+        return (e.footprint + e.snapshot_bytes
+                + (0 if led is None else led.held + led.pending))
 
     def release(self, entry: _Entry) -> None:
         """Drop one in-flight reference taken by :meth:`acquire`. At zero the

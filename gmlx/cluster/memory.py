@@ -41,9 +41,15 @@ _snapshots: SnapshotStore | None = None
 
 
 def set_snapshot_store(store: SnapshotStore | None) -> None:
-    """Install the store of the snapshots held here for peers, or None."""
+    """Install the store of the snapshots held here for peers, or None.
+    The segment hosting installs its own (``gmlx.cluster.host.Hosting``)."""
     global _snapshots
     _snapshots = store
+
+
+def snapshot_store() -> SnapshotStore | None:
+    """The store installed, or None."""
+    return _snapshots
 
 
 def _pool():

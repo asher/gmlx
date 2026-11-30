@@ -163,6 +163,7 @@ def follower(nodes, gguf, tmp_path):
     f.link.bye()
     b.settle()
     pool.clear()
+    hosting.close()
 
 
 def _load(f, start=2, end=4, kv=1 << 20, link=None, **kw):
@@ -393,12 +394,15 @@ def test_a_draining_segment_says_so_on_its_links_replies_and_goes_with_its_last_
     t.start()
     assert marked.wait(60) and seg.draining
     for ask in (f.link.ping, f.link.stat,
-                lambda: f.link.request(Op.CACHE_CLONE, handle=live, meta={"snapshot": True})):
+                lambda: f.link.request(Op.CACHE_RESERVE, handle=live, meta={"tokens": 8})):
         f.link.draining = False
         ask()
         assert f.link.draining
     assert f.link.stat().meta["segments"][0]["draining"] is True
-    for ask, status in ((lambda: _load(f), Status.E_NO_ROOM),
+    # The room the drain frees is the load's: a snapshot has none.
+    for ask, status in ((lambda: f.link.request(Op.CACHE_CLONE, handle=live,
+                                                meta={"snapshot": True}), Status.E_NO_ROOM),
+                        (lambda: _load(f), Status.E_NO_ROOM),
                         (lambda: f.link.request(Op.FORWARD, model=mid), Status.E_REFUSED),
                         (lambda: f.link.request(Op.LEDGER), Status.E_REFUSED)):
         f.link.draining = False

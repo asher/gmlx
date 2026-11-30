@@ -208,10 +208,12 @@ class _Figures:
     building: int = 0
     tearing: int = 0            # the victims whose teardown runs
     incoming: int = 0           # the upload bodies admitted, not put
+    snapshots: int = 0          # the segments' peer snapshots
 
     @property
     def resident(self) -> int:
-        return self.footprints + self.lora + self.building + self.tearing
+        return (self.footprints + self.lora + self.building + self.tearing
+                + self.snapshots)
 
 
 @dataclass
@@ -238,6 +240,10 @@ class _Entry:
     lora: _Ledger | None = None  # an image or video entry's LoRA bytes
     tearing: int = 0            # counted until its teardown or release ends
     segment: Any = None         # a segment entry's SegmentHost
+    # A segment's prefix-cache bytes held for its peer: snapshots and the
+    # prefix entries cloned from them, until each runs as a request's
+    # cache, which its KV room prices.
+    snapshot_bytes: int = 0
     # Being freed: a segment for a load of this Mac's, or a split entry
     # whose follower drains its segment. An acquire never returns one.
     draining: bool = False

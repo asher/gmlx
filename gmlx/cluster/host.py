@@ -16,6 +16,13 @@ on. The prefix cache stores an entry as such a clone and restores one the
 same way, and runs on a stored entry never, so a segment that holds only
 prefix entries is idle, and goes before this Mac's own idle models.
 
+Those snapshots are the peer snapshots of the segment's pool entry: each
+is counted before its clone, and a CLONE that has no room for one, even
+once the oldest peer snapshots are taken, answers E_NO_ROOM. The pool and
+the memory governor take them oldest first; the segment's thread drops
+each, and the replies on the link that made it name it in ``evicted``
+from then on, STAT's too.
+
 On a dropped connection the link's caches are freed, and the segment's
 layers stay loaded for SEGMENT_KEEP_S, so a link that comes back skips
 the reload. The last link's UNLOAD unloads it once no build of this
@@ -133,11 +140,12 @@ class _Held:
 
 
 class _Job:
-    __slots__ = ("fn", "phase", "done", "result", "error")
+    __slots__ = ("fn", "phase", "done", "result", "error", "posted")
 
-    def __init__(self, fn, phase):
+    def __init__(self, fn, phase, posted: bool = False):
         self.fn = fn
         self.phase = phase
+        self.posted = posted
         self.done = threading.Event()
         self.result: Any = None
         self.error: BaseException | None = None
@@ -148,7 +156,11 @@ class SegmentHost:
     and its teardown. ``held`` is touched on that thread only; ``live``,
     ``handles`` and ``cache_bytes`` are as of its last op, for STAT.
     ``links`` counts the links that hold it, under the pool's lock.
-    ``count_rows(delta)`` takes each change of ``live``."""
+    ``count_rows(delta)`` takes each change of ``live``.
+
+    ``snapshot_room``, which the pool sets, counts the peer snapshots, and
+    ``priced`` holds the bytes it counts for each, on the segment's thread
+    only. ``on_evicted(handles)`` takes the snapshots dropped for room."""
 
     def __init__(self, spec: SegmentSpec):
         self.spec = spec
@@ -160,6 +172,9 @@ class SegmentHost:
         self.cache_bytes = 0
         self.links = 0
         self.count_rows: Callable[[int], Any] | None = None
+        self.snapshot_room: Any = None
+        self.priced: dict[int, int] = {}
+        self.on_evicted: Callable[[list], Any] | None = None
         self.stopped = False
         self._jobs: queue.SimpleQueue = queue.SimpleQueue()
         self._lock = threading.Lock()
@@ -186,6 +201,17 @@ class SegmentHost:
             raise job.error
         return job.result
 
+    def post(self, fn: Callable[[], Any]) -> bool:
+        """Queue ``fn()`` on the segment's thread and return at once; what
+        it raises is logged. False, with nothing queued, once the host has
+        stopped."""
+        job = _Job(fn, None, posted=True)
+        with self._lock:
+            if self.stopped:
+                return False
+            self._jobs.put(job)
+        return True
+
     def _run(self) -> None:
         from gmlx.serve import cb_phase
 
@@ -202,6 +228,9 @@ class SegmentHost:
                     job.result = job.fn()
                 except BaseException as e:  # noqa: BLE001 - to the caller
                     job.error = e
+                    if job.posted:
+                        _log.warning("cluster: a job of layers %d-%d failed",
+                                     self.spec.start, self.spec.end, exc_info=e)
                 finally:
                     job.done.set()
         finally:
@@ -220,6 +249,7 @@ class SegmentHost:
 
     def _drop(self) -> None:
         self.held.clear()
+        self.priced.clear()
         self.model = self.adapter = None
         self.live = self.handles = self.cache_bytes = 0
         gc.collect()
@@ -256,12 +286,15 @@ class SegmentHost:
 
     def op(self, op: int, handles: list[int], meta: dict, new: int | None) -> dict:
         """Apply one cache op to the held caches; returns the reply's meta.
-        The change in live caches goes to ``count_rows``."""
+        The change in live caches goes to ``count_rows``, and the change in
+        the peer snapshots to the pool."""
         before = self.live
         try:
             return self._apply(Op(op), handles, meta, new)
         finally:
             self._recount()
+            self._reprice(handles if new is None else [*handles, new], new,
+                          handles if op == Op.CACHE_CLONE else ())
             if self.live != before and self.count_rows is not None:
                 self.count_rows(self.live - before)
 
@@ -271,8 +304,78 @@ class SegmentHost:
         for h in handles:
             self.held.pop(h, None)
         self._recount()
+        self._reprice(handles)
         if self.live != before and self.count_rows is not None:
             self.count_rows(self.live - before)
+
+    # The peer snapshots.
+
+    def _reprice(self, names, new: int | None = None, used=()) -> None:
+        """Tell the pool what changed among the snapshots ``names``: the
+        bytes of a clone that landed, or that one was freed or runs as a
+        request's cache. ``used`` were cloned from."""
+        if self.snapshot_room is None:
+            return
+        sizes: dict = {}
+        for h in names:
+            n = self.priced.get(h)
+            if n is None:
+                continue
+            held = self.held.get(h)
+            if held is None or held.live:
+                sizes[h] = None
+                del self.priced[h]
+            elif h == new or held.nbytes != n:
+                sizes[h] = self.priced[h] = held.nbytes
+        used = [h for h in used if h in self.priced]
+        if sizes or used:
+            self.snapshot_room.changed(sizes, used)
+
+    def _book(self, new: int, nbytes: int, source: int) -> None:
+        """Count a clone that runs as no request's cache yet with the pool
+        before it is made, dropping the snapshots taken for its room.
+        E_NO_ROOM when the oldest peer snapshots cannot make it."""
+        from gmlx.serve.residency_types import SegmentNoRoom
+
+        if self.snapshot_room is None:
+            return
+        try:
+            taken = self.snapshot_room.book(new, nbytes, source)
+        except SegmentNoRoom as e:
+            raise SegmentOpError(Status.E_NO_ROOM, str(e)) from None
+        self.priced[new] = nbytes
+        by_host: dict = {}
+        for host, h, n in taken:
+            by_host.setdefault(host, []).append((h, n))
+        mine = by_host.pop(self, [])
+        for host, victims in by_host.items():
+            host.drop_snapshots(victims)
+        if mine:
+            self._drop_snapshots(mine)
+
+    def drop_snapshots(self, victims: list) -> None:
+        """Drop the snapshots ``[(handle, nbytes)]`` the pool took, on the
+        segment's thread. Once the host has stopped, its teardown dropped
+        them."""
+        if not self.post(lambda: self._drop_snapshots(victims)):
+            if self.snapshot_room is not None:
+                self.snapshot_room.dropped(sum(n for _h, n in victims))
+
+    def _drop_snapshots(self, victims: list) -> None:
+        """On the segment's thread: drop each of ``victims`` that is still
+        no request's cache, and name those dropped to ``on_evicted``."""
+        gone = []
+        for h, _n in victims:
+            held = self.held.get(h)
+            self.priced.pop(h, None)
+            if held is not None and not held.live:
+                del self.held[h]
+                gone.append(h)
+        self._recount()
+        if self.snapshot_room is not None:
+            self.snapshot_room.dropped(sum(n for _h, n in victims))
+        if gone and self.on_evicted is not None:
+            self.on_evicted(gone)
 
     def _recount(self) -> None:
         self.live = sum(1 for h in self.held.values() if h.live)
@@ -307,7 +410,8 @@ class SegmentHost:
             _eval(caches)
             return self._made(new, _Held(caches))
         elif op == Op.CACHE_CLONE:
-            return self._made(new, self._clone(target, bool(meta.get("snapshot"))))
+            return self._made(new, self._clone(target, bool(meta.get("snapshot")), new,
+                                               handles[0]))
         elif op == Op.CACHE_MERGE:
             return self._made(new, self._merge(hs, meta))
         elif op == Op.CACHE_RESERVE:
@@ -370,11 +474,20 @@ class SegmentHost:
         target.live = True
         target.rows = len(rows)
 
-    def _clone(self, src: _Held, snapshot: bool) -> _Held:
+    def _clone(self, src: _Held, snapshot: bool, new: int | None = None,
+               source: int = 0) -> _Held:
         """A snapshot, or a copy: of a snapshot, a prefix entry or a
         restored row, which counts once it is reserved or run on; of any
-        other cache, one that counts as it does."""
-        if snapshot or src.snapshot:
+        other cache, one that counts as it does. One that counts as no
+        request's cache yet is a peer snapshot, counted with the pool
+        first at the source's bytes."""
+        keep = snapshot or src.snapshot
+        if keep and src.batch and src.rows > 1:
+            # Refused before its room is made: the helper takes one row.
+            raise SegmentOpError(Status.E_REFUSED, "the prefix cache's clone refuses this cache")
+        if new is not None and (keep or not src.live):
+            self._book(new, _nbytes(src.caches), source)
+        if keep:
             from gmlx._vendor.mlx_vlm.apc import _clone_prompt_cache_for_apc
 
             caches = _clone_prompt_cache_for_apc(src.caches)
@@ -494,11 +607,32 @@ def resolve_in(dirs) -> Callable[[str, str], str | None]:
 class _Link:
     """What one connection holds: the segments it loaded, by model id, and
     each cache handle it made, with its segment's id. Touched on that
-    connection's thread only."""
+    connection's thread only, but ``evicted``, the handles of its
+    snapshots dropped for room that no reply has named yet, which is
+    under the hosting's lock."""
 
     models: dict = field(default_factory=dict)
     handles: dict = field(default_factory=dict)
     next_model: int = 1
+    evicted: list = field(default_factory=list)
+
+
+class PeerSnapshots:
+    """The memory governor's store of the peer snapshots in ``pool``
+    (``gmlx.cluster.memory.SnapshotStore``). Each segment's thread drops
+    the ones it takes, so their bytes come back pending."""
+
+    def __init__(self, pool):
+        self.pool = pool
+
+    def nbytes(self) -> int:
+        return self.pool.snapshot_bytes()
+
+    def pending(self) -> int:
+        return self.pool.snapshot_pending()
+
+    def evict(self, want: int) -> tuple[int, int]:
+        return 0, self.pool.evict_snapshots(want)
 
 
 class Hosting:
@@ -506,10 +640,13 @@ class Hosting:
     UNLOAD, the cache ops, FORWARD (refused for now) and the segment
     fields of STAT. ``pool`` is this Mac's residency pool, and
     ``resolve(identity, name)`` the path of this Mac's copy of the GGUF a
-    LOAD names, or None."""
+    LOAD names, or None. It installs the governor's store of the peer
+    snapshots until :meth:`close`."""
 
     def __init__(self, listener, pool, resolve: Callable[[str, str], str | None], *,
                  keep_s: float = SEGMENT_KEEP_S):
+        from .memory import set_snapshot_store
+
         self.listener = listener
         self.pool = pool
         self.resolve = resolve
@@ -522,6 +659,17 @@ class Hosting:
         listener.on_session_end(self._end)
         listener.stat_provider = self.stat
         listener.reply_flags = self._reply_flags
+        listener.reply_meta = self._reply_meta
+        self.snapshots = PeerSnapshots(pool)
+        set_snapshot_store(self.snapshots)
+
+    def close(self) -> None:
+        """Take this hosting's store of the peer snapshots back out of the
+        governor, if it is still the one installed."""
+        from . import memory
+
+        if memory.snapshot_store() is self.snapshots:
+            memory.set_snapshot_store(None)
 
     # Dispatch.
 
@@ -556,6 +704,27 @@ class Hosting:
                 link = self._links[s] = _Link()
             return link
 
+    def _evicted(self, handles: list) -> None:
+        """A segment's thread dropped the snapshots ``handles`` for room:
+        the link that made each hears so on its next reply."""
+        with self._lock:
+            for s, link in self._links.items():
+                mine = [h for h in handles if handle_ok(h, s.epoch)]
+                link.evicted.extend(mine)
+
+    def _reply_meta(self, s) -> dict:
+        """``evicted``: the snapshots of the link of ``s`` dropped since its
+        last reply, which leave the link's handles. Called on the
+        connection's thread as the reply goes out."""
+        with self._lock:
+            link = self._links.get(s)
+            if link is None or not link.evicted:
+                return {}
+            gone, link.evicted = link.evicted, []
+        for h in gone:
+            link.handles.pop(h, None)
+        return {"evicted": gone}
+
     # LOAD and UNLOAD.
 
     def _load(self, s, req: Frame) -> Frame:
@@ -588,6 +757,7 @@ class Hosting:
             link.models[mid] = entry
             host = entry.segment
             host.count_rows = lambda d, e=entry: self.pool.segment_rows(e, d)
+            host.on_evicted = self._evicted
             self.pool.segment_link(entry, 1, self.keep_s)
         finally:
             self.pool.release(entry)

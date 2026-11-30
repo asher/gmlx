@@ -18,11 +18,17 @@ A snapshot the follower declined, or a handle it no longer holds, raises
 ClusterCacheMiss. The prefix cache's clone helper takes that as a cache
 it cannot clone: a store is declined, and a lookup is a miss that drops
 the entry and prefills from zero.
+
+The follower prices those snapshots and drops the oldest when it needs
+the room, and its replies name them in ``evicted``. :func:`mark_evicted`
+marks the stand-ins and snapshots that hold them: each is then a prefix
+miss with no op, and frees nothing.
 """
 from __future__ import annotations
 
 import contextlib
 import threading
+import weakref
 from typing import Sequence
 
 from gmlx._vendor.mlx_vlm.apc_adapters import Capability, register_capability
@@ -33,6 +39,35 @@ from .protocol import Op
 
 # Statuses that mean the follower no longer holds a handle.
 _GONE = frozenset({Status.E_NOT_FOUND, Status.E_STALE, Status.E_EVICTED})
+
+# The stand-ins and snapshots that hold a follower handle, by (segment,
+# handle), so the handles a reply names in ``evicted`` reach them.
+_HOLDERS: weakref.WeakValueDictionary = weakref.WeakValueDictionary()
+_HOLDERS_LOCK = threading.Lock()
+
+
+def mark_evicted(segment: "SegmentRef", handles) -> int:
+    """The follower of ``segment`` dropped ``handles`` to free memory:
+    the stand-in or snapshot that holds each is a prefix miss from now on,
+    with no op, and frees nothing. Returns how many are held here. For
+    the link's ``on_evicted``."""
+    n = 0
+    with _HOLDERS_LOCK:
+        for h in handles:
+            obj = _HOLDERS.pop((segment, int(h)), None)
+            if obj is not None:
+                obj.evicted = True
+                n += 1
+    return n
+
+
+def _rebind(obj, segment, old: int | None, new: int | None) -> None:
+    """``obj`` holds ``new`` of ``segment`` in place of ``old``."""
+    with _HOLDERS_LOCK:
+        if old is not None and _HOLDERS.get((segment, old)) is obj:
+            del _HOLDERS[(segment, old)]
+        if segment is not None and new is not None:
+            _HOLDERS[(segment, new)] = obj
 
 
 class SegmentRef:
@@ -80,9 +115,9 @@ class _Absent:
 class RemoteSnapshot:
     """A prefix-cache snapshot held on the follower, or of an empty cache
     when ``handle`` is None. When the last reference goes, the clone is
-    freed."""
+    freed, unless the follower dropped it (``evicted``)."""
 
-    __slots__ = ("segment", "handle", "size", "remote_bytes", "__weakref__")
+    __slots__ = ("segment", "handle", "size", "remote_bytes", "evicted", "__weakref__")
 
     def __init__(self, segment: SegmentRef | None, handle: int | None, size: int = 0,
                  remote_bytes: int = 0):
@@ -90,6 +125,8 @@ class RemoteSnapshot:
         self.handle = handle
         self.size = size
         self.remote_bytes = remote_bytes
+        self.evicted = False
+        _rebind(self, segment, None, handle)
 
     def __reduce__(self):
         raise TypeError("a remote prefix snapshot lives on another Mac and cannot be "
@@ -99,7 +136,8 @@ class RemoteSnapshot:
         return self
 
     def __del__(self):
-        _queue_free(self.segment, self.handle)
+        if not getattr(self, "evicted", True):
+            _queue_free(self.segment, self.handle)
 
 
 def _queue_free(segment, handle) -> None:
@@ -117,7 +155,9 @@ class RemoteSegmentCache(_BaseCache):
     def __init__(self, segment: SegmentRef | None = None, *, handle: int | None = None,
                  batch: bool = False, left_padding: Sequence[int] | None = None):
         self.segment = segment
-        self.handle = handle
+        self.handle: int | None = None
+        self.evicted = False
+        self._bind(handle)
         self.batch = batch
         self._left_padding = None if left_padding is None else [int(p) for p in left_padding]
         self._size = 0
@@ -157,11 +197,21 @@ class RemoteSegmentCache(_BaseCache):
 
     # Ops on the follower.
 
+    def _bind(self, handle: int | None) -> int | None:
+        """Hold ``handle`` in place of the handle before, which it returns."""
+        old = self.handle
+        _rebind(self, self.segment, old, handle)
+        self.handle, self.evicted = handle, False
+        return old
+
     def _op(self, op: int, handles=(), meta=None, *, mine: bool = True) -> dict:
         """Send one op. ``mine`` is False for an op whose reply describes
-        another cache (a child, a merge, a snapshot), which notes it."""
+        another cache (a child, a merge, a snapshot), which notes it. An op
+        on a handle the follower dropped for room is a prefix miss."""
         if self.segment is None:
             raise RuntimeError("this remote segment cache is not bound to a segment")
+        if self.evicted and self.handle in handles:
+            raise ClusterCacheMiss("the follower dropped this prefix cache to free memory")
         reply = self.segment.cache_op(op, list(handles), meta) or {}
         if mine:
             self._note(reply)
@@ -181,11 +231,13 @@ class RemoteSegmentCache(_BaseCache):
     def ensure(self) -> int:
         """The follower handle, making the follower's caches on first use."""
         with self._lock:
-            if self.handle is None:
+            handle = self.handle
+            if handle is None:
                 reply = self._op(Op.CACHE_MAKE, (), {"batch": self.batch,
                                                      "left_padding": self._left_padding})
-                self.handle = int(reply["handle"])
-            return self.handle
+                handle = int(reply["handle"])
+                self._bind(handle)
+            return handle
 
     def to_batch(self, left_padding) -> "RemoteSegmentCache":
         """The batch form of a fresh cache, as the engine makes one per
@@ -223,6 +275,8 @@ class RemoteSegmentCache(_BaseCache):
         if any(not isinstance(c, RemoteSegmentCache) or c.segment is not first.segment
                for c in caches):
             raise TypeError("remote segment caches merge only with ones of the same segment")
+        if any(c.evicted for c in caches):
+            raise ClusterCacheMiss("the follower dropped a row to merge to free memory")
         meta = None if prefix_lens is None else {"prefix_lens": _ints(prefix_lens)}
         try:
             reply = first._op(Op.CACHE_MERGE, [c.ensure() for c in caches], meta, mine=False)
@@ -271,26 +325,37 @@ class RemoteSegmentCache(_BaseCache):
             raise ClusterCacheMiss("the prefix snapshot belongs to another segment")
         if self.segment is None:
             raise ClusterCacheMiss("the prefix snapshot is bound to no segment")
+        if snap.evicted:
+            raise ClusterCacheMiss("the follower dropped the prefix snapshot to free memory")
+        was = self.evicted
         if snap.handle is None:     # an empty cache: nothing to clone
-            old, self.handle, self._size, self.remote_bytes = self.handle, None, 0, 0
+            old = self._bind(None)
+            self._size, self.remote_bytes = 0, 0
+        else:
+            try:
+                reply = self._op(Op.CACHE_CLONE, (snap.handle,), {"snapshot": False})
+            except ClusterRemoteError as e:
+                if e.status in _GONE or e.status == Status.E_NO_ROOM:
+                    raise ClusterCacheMiss(f"the follower no longer holds the prefix "
+                                           f"snapshot, or has no room for its copy "
+                                           f"({Status(e.status).name})") from e
+                raise
+            old = self._bind(int(reply["handle"]))
+        if not was:
             _queue_free(self.segment, old)
-            return
-        try:
-            reply = self._op(Op.CACHE_CLONE, (snap.handle,), {"snapshot": False})
-        except ClusterRemoteError as e:
-            if e.status in _GONE:
-                raise ClusterCacheMiss(f"the follower no longer holds the prefix snapshot "
-                                       f"({Status(e.status).name})") from e
-            raise
-        old, self.handle = self.handle, int(reply["handle"])
-        _queue_free(self.segment, old)
 
     def prefix_cache_reserve(self, min_capacity_tokens: int) -> tuple:
         """Room for ``min_capacity_tokens`` on the follower. A stand-in
         bound to no segment raises ClusterCacheMiss."""
         if self.segment is None:
             raise ClusterCacheMiss("a remote segment cache bound to no segment")
-        self._op(Op.CACHE_RESERVE, (self.ensure(),), {"tokens": int(min_capacity_tokens)})
+        try:
+            self._op(Op.CACHE_RESERVE, (self.ensure(),), {"tokens": int(min_capacity_tokens)})
+        except ClusterRemoteError as e:
+            if e.status in _GONE:
+                raise ClusterCacheMiss(f"the follower no longer holds the restored cache "
+                                       f"({Status(e.status).name})") from e
+            raise
         return ()
 
     def prefix_cache_merge(self, rows, prefix_lens):  # pyright: ignore[reportIncompatibleMethodOverride]
@@ -318,7 +383,8 @@ class RemoteSegmentCache(_BaseCache):
         raise TypeError("a remote segment cache lives on another Mac and cannot be pickled")
 
     def __del__(self):
-        _queue_free(getattr(self, "segment", None), getattr(self, "handle", None))
+        if not getattr(self, "evicted", True):
+            _queue_free(getattr(self, "segment", None), getattr(self, "handle", None))
 
 
 def _ints(v) -> list[int]:
