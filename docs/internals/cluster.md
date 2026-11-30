@@ -172,11 +172,10 @@ not go out takes the store back, and then releases the claim, so the
 code can be proved again. When the take-back cannot be written, the
 pairing ends with that error and the code is spent, so no second Mac
 pairs with it while this Mac keeps the first one's key; the listener's
-own code ends the same way. When the outcome
-cannot be written, the document is removed, so the code is never taken
-twice, and the command says the listener's log has the reason; a
-listener that finds the document gone when it writes the outcome logs
-one line.
+own code ends the same way. When the outcome cannot be written, the
+document is removed, so the code is never taken twice, and the command
+says the listener's log has the reason; a listener that finds the
+document gone when it writes the outcome logs one line.
 
 The command reads its own document every half second, prints the
 outcome and removes the document. A listener that claimed it says how
@@ -431,8 +430,10 @@ Each segment is an entry of the follower's residency pool, of kind
 - It never overcommits the budget. When the idle entries cannot make its
   room, the LOAD is `E_NO_ROOM` and nothing is evicted.
 - An idle segment is evicted before any idle model of this Mac's, however
-  old that model is. Idle segments go in order of last use: when the
-  last live cache went, or the load for one that never had one.
+  old that model is. Idle segments go in order of last use, which moves
+  each time its count of live caches falls to 0 (an op held on it that
+  leaves no live cache counts too), and each time a LOAD from a link
+  that does not hold it yet loads it or finds it loaded.
 - It is never pinned, and a pin or keep mark of the same file holds only
   this Mac's own model of it. It is none of this Mac's models: the busy
   paths, `/v1/models`, the queue caps and the capacity routes leave it
