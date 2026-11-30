@@ -21,8 +21,9 @@ each is marked ``draining``, its links' replies carry the DRAINING flag,
 and it is torn down the moment its last live cache goes. The load waits
 for that with no lock held, up to ``drain_wait_s``, and then takes the
 normal path; a segment past the limit keeps draining, so a retry finds
-the room. An acquire for a draining entry's key waits for its teardown
-and builds fresh; a draining segment's own load is refused.
+the room. An acquire for a draining entry's key is refused with the
+retryable ``DrainDeferred``, but for the warm, which waits for its
+teardown and builds fresh; a draining segment's own load is refused.
 
 The memory governor takes idle segments too, for its peer bytes
 (``gmlx.cluster.memory``): each leaves the pool at once and tears down on

@@ -8,6 +8,7 @@ from contextvars import copy_context
 from types import SimpleNamespace
 
 import os
+import threading
 
 import pytest
 
@@ -81,6 +82,67 @@ def resident(pool):
 def busy_count(pool, path):
     return next(e["busy"] for e in pool.stats()["resident"]
                 if e["model_path"] == path)
+
+
+def split_resolver(pool, drain_at=None):
+    """A pooled resolver over ``pool`` for the route tests, as the
+    server's seam is: its hold rides ``_active_hold`` and a deferred load
+    is the typed 503. Call ``drain_at`` finds the first entry it handed
+    out draining, as a follower's drain marks a split model between the
+    warm and the handler's own resolve. Returns the resolver and the
+    entries it handed out."""
+    from gmlx.serve.capacity import LoadDeferred
+    from gmlx.serve.residency import _http_from_load_deferred
+
+    got: list = []
+    calls: list = []
+
+    def resolve(model_id, *_a, **_k):
+        calls.append(model_id)
+        if len(calls) == drain_at:
+            pool.mark_draining(got[0])
+        try:
+            entry = pool.acquire(model_id, None, "auto")
+        except LoadDeferred as e:
+            raise _http_from_load_deferred(model_id, e) from e
+        got.append(entry)
+        prev = _active_hold.get()
+        if prev is not None:
+            prev.release()
+        _active_hold.set(_BusyHold(pool, entry))
+        return entry.model_cache["model"], None, None
+    return resolve, got
+
+
+def retire_held(pool, entry):
+    """End the drain of ``entry`` while a warm still holds it."""
+    pool.release(entry)
+    pool.retire_draining(entry)
+
+
+def post_within(client, path, body, unstick=None, bound_s=30):
+    """``client.post`` on a thread, joined with a bound: a route whose
+    resolve waited out a drain while its warm held the entry would never
+    answer. A post still waiting fails the test after ``unstick`` ends
+    the drain, so no executor thread is left waiting at exit."""
+    box: dict = {}
+
+    def run():
+        try:
+            box["reply"] = client.post(path, json=body)
+        except BaseException as e:  # noqa: BLE001 - to the test
+            box["error"] = e
+    t = threading.Thread(target=run, daemon=True)
+    t.start()
+    t.join(bound_s)
+    if t.is_alive():
+        if unstick is not None:
+            unstick()
+            t.join(bound_s)
+        pytest.fail(f"{path} waited out the drain")
+    if "error" in box:
+        raise box["error"]
+    return box["reply"]
 
 
 def test_byte_budget_evicts_lru_unpinned():

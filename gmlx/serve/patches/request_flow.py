@@ -168,9 +168,10 @@ def install_chat_load_offload() -> None:
     or until the handler returns, so no eviction takes the model between the
     two and the request counts once. A warm failure is swallowed: the stock
     handler re-resolves and surfaces the real error (404/400/500) normally.
-    A model draining for a split's peer is waited out by the warm; the
-    handler's resolve on the loop never waits, and one that still meets a
-    drain is the retryable 503. Idempotent per route."""
+    A model draining for a split's peer is waited out by the warm alone;
+    the handler's resolve never waits, on the loop or off it, since the
+    warm's hold is still on the entry, and one that meets a drain is the
+    retryable 503. Idempotent per route."""
     from .. import residency
 
     app_mod = importlib.import_module("gmlx._vendor.mlx_vlm.server.app")

@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import asyncio
 import os
 import threading
 import time
@@ -111,28 +110,26 @@ class _PoolCore:
                 loaded_as=None) -> _Entry:
         """The entry for the key, resident or built now, with one more
         in-flight reference for the caller to :meth:`release`. A draining
-        entry is never returned: the caller waits for its teardown with no
-        lock held and tries again, so it builds fresh and never beside it.
-        On an event loop it never waits: the draining entry is the
-        retryable ``LoadDeferred``. Where ``drained_raises`` is set the
-        caller waits itself, on ``_Drained``. A draining segment is refused
-        (``SegmentNoRoom``)."""
-        while True:
-            try:
-                return self._acquire(model_path, adapter_path, model_kind, ttl=ttl,
-                                     cache_key_extra=cache_key_extra, env=env,
-                                     build_spec=build_spec, loaded_as=loaded_as)
-            except _Drained as d:
-                self._hit("drained")
-                if drained_raises.get():
-                    raise
-                if _on_event_loop():
-                    raise DrainDeferred(
-                        f"model load deferred: "
-                        f"{os.path.basename(str(model_path))} is draining "
-                        "for a load on another Mac it is split across. Retry "
-                        "when it is unloaded.") from None
-                d.gone.wait()
+        entry is never returned, and the acquire never waits for its
+        teardown: the caller may hold the entry itself, as a warmed route's
+        resolve holds the warm's, and the teardown waits for every hold.
+        It is the retryable ``DrainDeferred``, on an event loop or off it.
+        Where ``drained_raises`` is set, the caller holds nothing: it gets
+        ``_Drained``, waits for the teardown and builds fresh. A draining
+        segment is refused (``SegmentNoRoom``)."""
+        try:
+            return self._acquire(model_path, adapter_path, model_kind, ttl=ttl,
+                                 cache_key_extra=cache_key_extra, env=env,
+                                 build_spec=build_spec, loaded_as=loaded_as)
+        except _Drained:
+            self._hit("drained")
+            if drained_raises.get():
+                raise
+            raise DrainDeferred(
+                f"model load deferred: "
+                f"{os.path.basename(str(model_path))} is draining "
+                "for a load on another Mac it is split across. Retry "
+                "when it is unloaded.") from None
 
     def _acquire(self, model_path, adapter_path, model_kind, *,
                  ttl=None, cache_key_extra=(), env=None, build_spec=None,
@@ -959,15 +956,6 @@ class _PoolCore:
                               and fields.get("kind") != SEGMENT_KIND),
                       footprint=footprint, ttl=ttl,
                       last_access=self._time_fn(), **fields)
-
-
-def _on_event_loop() -> bool:
-    """Whether this thread runs an asyncio event loop now."""
-    try:
-        asyncio.get_running_loop()
-    except RuntimeError:
-        return False
-    return True
 
 
 def _default_lora_figures(entry):

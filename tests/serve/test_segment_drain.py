@@ -299,11 +299,27 @@ def _locks(pool):
     return pool._build_lock.locked(), pool._lock._is_owned()
 
 
-def test_a_request_for_a_draining_entry_waits_then_builds_fresh():
-    """The split entry a coordinator drains: a request for its model waits
-    at the fast lookup with no lock held, loads no second copy meanwhile,
-    and builds fresh once the teardown ends. Another model loads during
-    the drain."""
+def _warm_acquire(pool, path):
+    """An acquire made the way the warm makes it: it holds nothing, so it
+    waits out a drain itself and builds fresh."""
+    from gmlx.serve.residency_types import _Drained, drained_raises
+
+    token = drained_raises.set(True)
+    try:
+        while True:
+            try:
+                return pool.acquire(path, None, "auto")
+            except _Drained as d:
+                d.gone.wait()
+    finally:
+        drained_raises.reset(token)
+
+
+def test_the_warm_meets_a_draining_entry_with_no_lock_and_builds_fresh():
+    """The split entry a coordinator drains: the warm for its model meets
+    it at the fast lookup with no lock held, loads no second copy while it
+    waits, and builds fresh once the teardown ends. Another model loads
+    during the drain."""
     _, pool, teardowns = make_pool(64, {"/split.gguf": 8, "/other.gguf": 4})
     old = pool.acquire("/split.gguf", None, "auto")       # a live request
     pool.mark_draining(old)
@@ -315,7 +331,7 @@ def test_a_request_for_a_draining_entry_waits_then_builds_fresh():
             seen.append(_locks(pool))
             drained.set()
     pool._seam = seam
-    t, box = _in_thread(lambda: pool.acquire("/split.gguf", None, "auto"))
+    t, box = _in_thread(lambda: _warm_acquire(pool, "/split.gguf"))
     assert drained.wait(WAIT_S) and seen == [(False, False)]
     acquire(pool, "/other.gguf")
     assert t.is_alive() and pool._building == 0
@@ -356,10 +372,14 @@ class _Watched:
         self._l.release()
 
 
-def test_a_request_that_finds_a_draining_entry_under_the_build_lock_leaves_it_first():
-    """A request that missed the fast lookup queues on the build lock
-    behind the build of its model, which drains as it lands: the request
-    leaves the build lock, waits for the teardown, and builds fresh."""
+@pytest.mark.parametrize("caller", ["warm", "resolve"])
+def test_a_draining_entry_met_under_the_build_lock_leaves_it_first(caller):
+    """A caller that missed the fast lookup queues on the build lock
+    behind the build of its model, which drains as it lands. It meets the
+    drain with no lock held: the warm waits for the teardown and builds
+    fresh, and any other resolve is the retryable refusal at once."""
+    from gmlx.serve.capacity import DrainDeferred
+
     _, pool, teardowns = make_pool(64, {"/split.gguf": 8})
     key = ("/split.gguf", None, "auto")
     roomed, go, at_lock, drained = (threading.Event() for _ in range(4))
@@ -386,12 +406,21 @@ def test_a_request_that_finds_a_draining_entry_under_the_build_lock_leaves_it_fi
     pool._seam = seam
     t1, box1 = _in_thread(lambda: pool.acquire("/split.gguf", None, "auto"), first)
     assert roomed.wait(WAIT_S)
-    t2, box2 = _in_thread(lambda: pool.acquire("/split.gguf", None, "auto"), second)
+    second_acquire = ((lambda: _warm_acquire(pool, "/split.gguf")) if caller == "warm"
+                      else (lambda: pool.acquire("/split.gguf", None, "auto")))
+    t2, box2 = _in_thread(second_acquire, second)
     assert at_lock.wait(WAIT_S)
     go.set()
     t1.join(WAIT_S)
     assert drained.wait(WAIT_S) and seen == [(False, False)]
     old = box1["out"]
+    if caller == "resolve":
+        t2.join(WAIT_S)
+        assert not t2.is_alive() and isinstance(box2.get("error"), DrainDeferred)
+        assert old.busy == 1
+        pool.release(old)
+        assert pool.retire_draining(old) and teardowns == ["/split.gguf"]
+        return
     assert old.draining and t2.is_alive()
     pool.release(old)
     assert pool.retire_draining(old)
@@ -400,10 +429,13 @@ def test_a_request_that_finds_a_draining_entry_under_the_build_lock_leaves_it_fi
     pool.release(box2["out"])
 
 
-def test_on_the_event_loop_a_draining_entry_is_refused_and_never_waited_on():
-    """A resolve on the event loop would freeze the server waiting there:
-    it gets the retryable refusal at once. A caller that waits itself gets
-    the teardown to wait on. Neither takes a hold."""
+@pytest.mark.parametrize("where", ["event loop", "worker thread"])
+def test_a_resolve_that_meets_a_draining_entry_is_refused_and_never_waits(where):
+    """A resolve that waited for the teardown would freeze the server on
+    the event loop, and on a worker thread a warmed route's resolve holds
+    the warm's hold, which the teardown waits for: either way it gets the
+    retryable refusal at once. A caller that waits itself gets the
+    teardown to wait on. None takes a hold."""
     import asyncio
 
     from gmlx.serve.capacity import DrainDeferred
@@ -413,9 +445,11 @@ def test_on_the_event_loop_a_draining_entry_is_refused_and_never_waited_on():
     old = pool.acquire("/split.gguf", None, "auto")
     pool.mark_draining(old)
 
-    async def resolve():
+    async def on_loop():
         return pool.acquire("/split.gguf", None, "auto")
-    t, box = _in_thread(lambda: asyncio.run(resolve()))
+    t, box = _in_thread(
+        (lambda: asyncio.run(on_loop())) if where == "event loop"
+        else (lambda: pool.acquire("/split.gguf", None, "auto")))
     t.join(WAIT_S)
     alive = t.is_alive()
     token = drained_raises.set(True)
@@ -431,12 +465,12 @@ def test_on_the_event_loop_a_draining_entry_is_refused_and_never_waited_on():
     assert ei.value.gone is old.gone and busy == 1
 
 
-def test_a_teardown_that_raises_still_restarts_the_waiting_request(monkeypatch):
+def test_a_teardown_that_raises_still_restarts_the_waiting_warm(monkeypatch):
     _, pool, _ = make_pool(64, {"/split.gguf": 8})
     old = pool.acquire("/split.gguf", None, "auto")
     pool.mark_draining(old)
     drained = _on(pool, "drained")
-    t, box = _in_thread(lambda: pool.acquire("/split.gguf", None, "auto"))
+    t, box = _in_thread(lambda: _warm_acquire(pool, "/split.gguf"))
     assert drained.wait(WAIT_S)
     pool.release(old)
 

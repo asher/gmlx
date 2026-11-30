@@ -509,16 +509,20 @@ goes on as it does today. A segment's load never drains another.
   chat models in use, up to its `Retry-After`. Its 503 past that says the
   layers other Macs placed here drain, and names no file of theirs.
 
-An acquire for a draining entry's key never gets that entry. Off the
-event loop it waits for the entry's teardown with no lock held, at
-either of the pool's lookups, then builds fresh; the lookup under the
-build lock leaves that lock first, since the teardown takes it. On the
-event loop it never waits: the lookup raises `DrainDeferred`, a 503
-`model_load_deferred` with the floor `Retry-After`. The chat routes warm
-the model on a thread before the handler's own lookup on the loop. A
-warm that meets a draining entry, or whose entry starts draining before
-that lookup, lets its hold go, waits for the teardown on a thread of its
-own rather than the default executor the token steps share, and takes a
+An acquire for a draining entry's key never gets that entry, and only
+the warm waits for its teardown. The routes that warm (chat, responses,
+messages, completions, systemone and prewarm) load the model on a thread
+before the handler's own resolve and keep the warm's hold until the
+handler returns, so a resolve that waited would hold the entry its
+teardown waits for. Every other acquire that meets a draining entry, at
+either of the pool's lookups, on the event loop or on a worker thread,
+raises `DrainDeferred`, a 503 `model_load_deferred` with the floor
+`Retry-After`. That covers the handler's own resolve, the routes that do
+not warm, such as tokenize, and the keep and preload warms, which leave
+the load to the first request as on any failed warm. A warm that meets a
+draining entry, or whose entry starts draining before the handler's
+resolve, lets its hold go, waits for the teardown on a thread of its own
+rather than the default executor the token steps share, and takes a
 fresh entry, so a request that only warmed adds no rows to a draining
 split. A load of another model does not wait. `mark_draining(entry)`
 marks any entry draining, and `retire_draining(entry)` tears it down
