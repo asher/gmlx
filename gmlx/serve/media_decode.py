@@ -107,10 +107,11 @@ def charge(what: str, pixels: int = 0, item: bool = True) -> None:
 # The refusal for bytes in no audio format the reader knows.
 _UNKNOWN_AUDIO = ("{field} is not WAV, MP3, FLAC, AAC, M4A, Ogg, WebM, CAF or AIFF "
                   "audio, the formats this server reads")
-# How far past a cut a read decodes before it resamples, in input frames
-# per output frame and at least this many: mlx-audio's FIR reads 64 zero
-# crossings of its sinc on each side of a sample, at the lower of the two
-# rates. With a second more, the cut samples are the start of a whole read.
+# Past a cut, a read that resamples decodes one second more, and this many
+# input frames times the input rate over the output rate, rounded up. That
+# covers mlx-audio's FIR, which reads 64 zero crossings of its sinc on each
+# side of a sample at the lower of the two rates, so the cut samples are
+# the start of a whole read.
 _RESAMPLE_REACH = 128
 
 

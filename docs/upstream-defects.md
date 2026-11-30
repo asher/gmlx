@@ -570,7 +570,8 @@ python -c "import torch.distributed.elastic.multiprocessing"
   - The private format check `_detect_format_from_bytes`, which gmlx's reader imported, returns
     None for bytes it does not know instead of raising, and names AIFF, ADTS AAC and MPEG-2 MP3.
     Audio of an unknown format in an embeddings request got a 400 that read `Unsupported format:
-    None`, and in a chat request a 500 with that text.
+    None`, in a chat request a 500 with that text, and in a streamed chat request an error event
+    with it.
 
 Smallest repro, with a reader of the 0.5.8 signature in place of the stock one:
 
