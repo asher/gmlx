@@ -471,10 +471,12 @@ When a load of this Mac's own needs room that only busy segments hold,
 it drains them. After the load's header checks and before the build
 lock, the pool walks its entries as the eviction does, under the same
 budget and count-cap test: the idle entries in eviction order, then the
-busy segments, least recently used first, until the load fits. Each busy
-segment it needs is marked draining. When the busy segments cannot make
-the room either, none is marked, and the load goes on as it does today.
-A segment's load never drains another.
+busy segments, least recently used first, until the load fits. A load
+the walk empties the pool for fits, as the eviction loads it alone over
+the budget. Among busy segments the least recently used is the one busy
+the longest. Each busy segment it needs is marked draining. When the
+busy segments cannot make the room either, none is marked, and the load
+goes on as it does today. A segment's load never drains another.
 
 - Every reply on a draining segment's links carries `DRAINING` until its
   teardown ends: the replies to its ops, PING, STAT and the refusals. A
@@ -488,18 +490,39 @@ A segment's load never drains another.
   or not the load still waits, on a thread of its own
   (`gmlx-segment-drained`) and under the build lock. Its link's next op
   is `E_EVICTED`.
-- The load waits for those teardowns with no lock held, up to
-  `cluster.drain_wait_s` (120 s). Past it the load takes today's path: a
-  resident load goes over the budget, and a streamed one gets the retry
-  503. The segments keep draining, so a retry finds the room.
+- The load waits for those teardowns with no lock held, up to the
+  pool's `drain_wait_s`, 120 s by default. The pool reads it from
+  `cluster.drain_wait_s` in the config once that key is wired. Past it
+  the load takes today's path: a resident load goes over the budget, and
+  a streamed one gets the retry 503. The segments keep draining, so a
+  retry finds the room.
+- From the mark until the load reaches its eviction or gives up, a
+  segment's load counts the load's bytes as held, so a peer's LOAD that
+  would take the room a teardown freed is `E_NO_ROOM` and re-plans.
+- A streamed build whose install prices it up and defers for bytes only
+  busy segments hold marks them draining the same way, so its retry
+  finds the room.
+- A LoRA turn whose budget test needs room that busy segments hold, past
+  the idle entries and the chat models in use, drains them the same way,
+  holds the room as a load does, and waits for them in its wait for the
+  chat models in use, up to its `Retry-After`. Its 503 past that says the
+  layers other Macs placed here drain, and names no file of theirs.
 
-An acquire for a draining entry's key never gets that entry. It waits
-for the entry's teardown with no lock held, at either of the pool's
-lookups, then builds fresh; the lookup under the build lock leaves that
-lock first, since the teardown takes it. A load of another model does
-not wait. `mark_draining(entry)` marks any entry draining, and
-`retire_draining(entry)` tears it down once no live request holds it,
-for the split entry of a coordinator whose follower drains.
+An acquire for a draining entry's key never gets that entry. Off the
+event loop it waits for the entry's teardown with no lock held, at
+either of the pool's lookups, then builds fresh; the lookup under the
+build lock leaves that lock first, since the teardown takes it. On the
+event loop it never waits: the lookup raises `DrainDeferred`, a 503
+`model_load_deferred` with the floor `Retry-After`. The chat routes warm
+the model on a thread before the handler's own lookup on the loop. A
+warm that meets a draining entry, or whose entry starts draining before
+that lookup, lets its hold go, waits for the teardown on a thread of its
+own rather than the default executor the token steps share, and takes a
+fresh entry, so a request that only warmed adds no rows to a draining
+split. A load of another model does not wait. `mark_draining(entry)`
+marks any entry draining, and `retire_draining(entry)` tears it down
+once no live request holds it, for the split entry of a coordinator
+whose follower drains.
 
 Cache ops name their handles in meta `handles`, or in the header's
 handle. The follower makes each new handle with its link's epoch; a

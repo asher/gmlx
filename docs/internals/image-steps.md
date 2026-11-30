@@ -210,10 +210,12 @@ holds and the pinned models gets 413 in the same words. A turn left
 short gets 503 with `Retry-After`, naming the GB its LoRAs need and one
 of: the model the server is loading; the GB free beside the models in
 use whose memory goes once they are idle; the GB free with none of them
-in use, to unload a model or retry; or the GB free in the working set
-macOS measures, to retry when the models in use finish or, with none in
-use, to close other apps or unload a model. While a chat model in use
-holds the memory, the turn waits for it up to those seconds first. An
+in use, to unload a model or retry; the GB free beside the layers other
+Macs placed here, which drain for the turn; or the GB free in the
+working set macOS measures, to retry when the models in use finish or,
+with none in use, to close other apps or unload a model. While a chat
+model in use holds the memory, or layers other Macs placed here that it
+drains, the turn waits for them up to those seconds first. An
 upload that does not fit takes a turn of its own. One the image thread
 does not start within those seconds gets the 503 of what is short then,
 the budget or the working set, or with neither short, a 503 naming the

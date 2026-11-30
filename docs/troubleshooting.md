@@ -436,6 +436,11 @@ and the room or what holds the request up. Each 503 carries
   once they are idle. The server waits for a chat model among them up to
   the `Retry-After` seconds before it answers. Send the request again
   when one finishes. In ComfyUI, queue the prompt again.
+- `... and ... GB is free beside layers other Macs placed here, which
+  drain to make room; retry when they are unloaded` (503): the layers of
+  a model split across Macs hold the memory while their requests run.
+  They unload once those finish, and the server waits for them up to the
+  `Retry-After` seconds before it answers. Send the request again then.
 - `... and the image worker is busy with ...; retry when it is idle`
   (503): an upload waited the `Retry-After` seconds for a job of the
   image models named, with the memory free. Send it again when the job
