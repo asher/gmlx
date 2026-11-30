@@ -39,21 +39,19 @@ class RMSNorm(nn.Module):
         return mx.fast.rms_norm(x, 1.0 + self.weight, self.eps)
 
 
+def _affine_state(cache, keys) -> bool:
+    # gmlx: a uniform quantized cache returns (packed, scales, biases)
+    # tuples. The scores and the output read them in place through
+    # quantized_matmul, as the quantized SDPA of other families does, with
+    # the softcap between the two.
+    return type(keys) in (tuple, list) and hasattr(cache, "bits")
+
+
 def _plain_kv(cache, keys, values):
-    # gmlx: arrays pass through. A uniform quantized cache returns
-    # (packed, scales, biases) tuples; other codecs dequantize their own
-    # state. As dequantize_kv_state in the mlx-vlm copy.
+    # gmlx: arrays pass through; any other codec's state dequantizes
+    # through its cache.
     if isinstance(keys, mx.array):
         return keys, values
-    if type(keys) in (tuple, list):
-        return tuple(
-            mx.dequantize(
-                *(mx.contiguous(x) for x in kv),
-                group_size=cache.group_size,
-                bits=cache.bits,
-            )
-            for kv in (keys, values)
-        )
     return cache.dequantize(keys, values)
 
 
@@ -96,10 +94,11 @@ class Attention(nn.Module):
             queries = self.rope(queries, offset=cache.offset)
             keys = self.rope(keys, offset=cache.offset)
             keys, values = cache.update_and_fetch(keys, values)
-            # gmlx: the softcap builds the scores by hand, so the packed
-            # state a quantized cache returns is dequantized first.
-            keys, values = _plain_kv(cache, keys, values)
+            packed = _affine_state(cache, keys)
+            if not packed:
+                keys, values = _plain_kv(cache, keys, values)
         else:
+            packed = False
             queries = self.rope(queries)
             keys = self.rope(keys)
 
@@ -109,10 +108,20 @@ class Attention(nn.Module):
             queries = queries.reshape(
                 B, self.n_kv_heads, self.repeats, L, self.head_dim
             )
-            keys = mx.expand_dims(keys, 2)
-            values = mx.expand_dims(values, 2)
+            if packed:
+                keys = tuple(mx.expand_dims(x, 2) for x in keys)
+                values = tuple(mx.expand_dims(x, 2) for x in values)
+            else:
+                keys = mx.expand_dims(keys, 2)
+                values = mx.expand_dims(values, 2)
 
-        scores = queries @ keys.swapaxes(-1, -2)
+        if packed:
+            scores = mx.quantized_matmul(
+                queries, *keys, transpose=True,
+                group_size=cache.group_size, bits=cache.bits,
+            )
+        else:
+            scores = queries @ keys.swapaxes(-1, -2)
         scores = mx.tanh(scores / self.attn_logit_softcapping)
         scores *= self.attn_logit_softcapping
 
@@ -128,7 +137,13 @@ class Attention(nn.Module):
             else:
                 scores = scores + mask
         scores = mx.softmax(scores, precise=True, axis=-1)
-        output = scores @ values
+        if packed:
+            output = mx.quantized_matmul(
+                scores, *values, transpose=False,
+                group_size=cache.group_size, bits=cache.bits,
+            )
+        else:
+            output = scores @ values
         if self.repeats > 1:
             output = output.reshape(B, self.n_heads, L, self.head_dim)
         output = output.transpose(0, 2, 1, 3).reshape(B, L, -1)
