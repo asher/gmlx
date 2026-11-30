@@ -562,8 +562,6 @@ def _spec_decode(monkeypatch, mode, n_gen=40, block=4):
     from gmlx.spec.speculative import stream_speculative
     from test_qwen4exp_mtp import _randomize, _Wrap
 
-    monkeypatch.setenv("KQ_FUSED_DIRECT_ANY", "1")
-    kq.env_cache(True)
     monkeypatch.setattr(vb, "_MODE", mode)
     monkeypatch.setattr(vb, "_local", threading.local())
     monkeypatch.setattr(q4, "_FUSED_WHOLE", None)
@@ -578,12 +576,22 @@ def _spec_decode(monkeypatch, mode, n_gen=40, block=4):
     mx.random.seed(11)
     prompt = mx.random.randint(0, args.vocab_size, (1, PROMPT))
     cache = lm.make_cache()
-    toks = list(stream_speculative(
-        lm, drafter, prompt, prompt_cache=cache, max_tokens=n_gen,
-        sampler=None, draft_block_size=block))
-    states = [np.array(a.astype(mx.float32)) for c in cache for a in c.state
-              if isinstance(a, mx.array)]
-    return toks, states, dict(vb.stats), q4._fused_whole()
+    # The lever holds for this decode only: kq keeps what a record learns
+    # under it until its env cache turns over, so the decode turns the
+    # cache off and takes the key away before it returns.
+    with monkeypatch.context() as mp:
+        mp.setenv("KQ_FUSED_DIRECT_ANY", "1")
+        kq.env_cache(True)
+        try:
+            toks = list(stream_speculative(
+                lm, drafter, prompt, prompt_cache=cache, max_tokens=n_gen,
+                sampler=None, draft_block_size=block))
+            states = [np.array(a.astype(mx.float32)) for c in cache
+                      for a in c.state if isinstance(a, mx.array)]
+            whole = q4._fused_whole()
+        finally:
+            kq.env_cache(False)
+    return toks, states, dict(vb.stats), whole
 
 
 def test_the_round_loop_binds_records_with_the_same_tokens(monkeypatch):
