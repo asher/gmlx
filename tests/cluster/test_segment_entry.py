@@ -24,8 +24,10 @@ from gmlx.cluster.identity import gguf_identity
 from gmlx.cluster.link import Timeouts
 from gmlx.cluster.protocol import Op
 from gmlx.cluster.segment import Segment, held_bytes
+from gmlx.gen import prefill_decay as pd
 from gmlx.load import loader as loader_mod
 from gmlx.load import populate
+from gmlx.load.loader import segment_source_key, weights_source_key
 from gmlx.serve.residency import SEGMENT_KIND
 from test_loader_api import _HD, _KV, _mint_tiny_llama
 from test_residency import GB, acquire, make_pool, resident
@@ -246,8 +248,55 @@ def test_a_dropped_link_frees_its_caches_and_the_layers_stay_for_the_next(follow
     assert _load(f).model == 1 and _segments(f.pool) == [seg] and seg.segment is host
     assert seg.ttl is None and host.links == 1
     f.link.request(Op.UNLOAD, model=1)
-    assert seg.gone.is_set() and host.stopped and _segments(f.pool) == []
+    assert seg.gone.wait(timeout=60) and host.stopped and _segments(f.pool) == []
     assert f.pool.stats()["resident_bytes"] == 0
+
+
+def test_the_last_links_unload_answers_before_a_build_of_this_mac_ends(follower):
+    """The teardown waits for the build lock that a load of this Mac's
+    holds; the UNLOAD's reply does not. A link that loads the range again
+    before then keeps the layers, and its own UNLOAD takes them later."""
+    f = follower
+    _load(f)
+    (seg,) = _segments(f.pool)
+    f.pool._build_lock.acquire()
+    try:
+        f.link.request(Op.UNLOAD, model=1)
+        assert not seg.gone.is_set() and _segments(f.pool) == [seg]
+        again = f.a.link_to(f.b)
+        assert _load(f, link=again).model == 1 and seg.segment.links == 1
+    finally:
+        f.pool._build_lock.release()
+    again.ping()
+    with f.pool._build_lock:            # the unload's teardown, if any, has run
+        assert not seg.gone.is_set() and _segments(f.pool) == [seg]
+    again.request(Op.UNLOAD, model=1)
+    assert seg.gone.wait(timeout=60) and _segments(f.pool) == []
+    again.bye()
+
+
+def test_a_segments_untracked_weights_are_its_own_and_leave_with_it(follower, monkeypatch):
+    """A segment registers its weight bytes under its own key, owned by
+    its entry. A whole load of the file registers the whole file's, and
+    the segment's leave the estimate when its UNLOAD tears it down."""
+    f = follower
+    monkeypatch.setattr(loader_mod, "_active_now", lambda: None)   # every byte mapped
+    _load(f)
+    (seg,) = _segments(f.pool)
+    key, whole = segment_source_key([f.path], Segment(2, 4, 4)), weights_source_key(f.path)
+    part = pd.untracked_weight_bytes_for(key)
+    assert part > 0 and pd._UNTRACKED_OWNERS[key] == {seg.cache_key}
+    pd.set_untracked_weights_owner("whole")
+    try:
+        loader_mod.load_model(f.path)
+    finally:
+        pd.set_untracked_weights_owner(None)
+    assert pd.untracked_weight_bytes_for(whole) > part
+    f.link.request(Op.UNLOAD, model=1)
+    assert seg.gone.wait(timeout=60)
+    assert key not in pd._UNTRACKED_WEIGHTS and key not in pd._UNTRACKED_OWNERS
+    pd.forget_untracked_weights("whole")
+    assert whole not in pd._UNTRACKED_WEIGHTS
 
 
 def test_an_evicted_segment_answers_evicted_and_its_link_closes(follower):

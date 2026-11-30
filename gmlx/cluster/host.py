@@ -18,8 +18,9 @@ prefix entries is idle, and goes before this Mac's own idle models.
 
 On a dropped connection the link's caches are freed, and the segment's
 layers stay loaded for SEGMENT_KEEP_S, so a link that comes back skips
-the reload. The last link's UNLOAD unloads it at once. An evicted
-segment answers its link's next op E_EVICTED, which closes the link.
+the reload. The last link's UNLOAD unloads it once no build of this
+Mac's holds the build lock. An evicted segment answers its link's next
+op E_EVICTED, which closes the link.
 """
 from __future__ import annotations
 
@@ -600,7 +601,11 @@ class Hosting:
         if entry is None:
             raise SegmentOpError(Status.E_NOT_FOUND, f"no segment {req.model} on this link")
         self._leave(link, req.model, entry)
-        self.pool.unload_segment(entry)
+        # The teardown waits for the build lock: off this thread, so the
+        # reply never waits behind a load of this Mac's own.
+        threading.Thread(target=self.pool.unload_segment, args=(entry,), daemon=True,
+                         name=f"gmlx-segment-unload-{entry.segment.spec.start}-"
+                              f"{entry.segment.spec.end}").start()
         return req.reply()
 
     def _leave(self, link: _Link, mid: int, entry) -> None:

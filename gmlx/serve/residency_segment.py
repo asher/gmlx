@@ -51,40 +51,62 @@ class _Segments:
     def _build_segment(self, cache_key, model_path, footprint, *, ttl=None,
                        build_spec=None) -> _Entry:
         """Gate the segment's bytes, then load its layers on a thread of its
-        own. A gate's refusal is SegmentNoRoom."""
+        own. A gate's refusal is SegmentNoRoom. What the load registers as
+        untracked weight bytes is the entry's, as a chat build's is: its
+        teardown forgets them, and so does a load that fails."""
         from gmlx.cluster.host import SegmentHost
+        from gmlx.gen.prefill_decay import (forget_untracked_weights,
+                                            set_untracked_weights_owner)
 
         try:
             self._gate(footprint, model_path)
         except RuntimeError as e:
             raise SegmentNoRoom(str(e)) from e
         host = SegmentHost(build_spec)
+        # The window reaches the segment's thread as a chat build's reaches
+        # the engine's; the build lock keeps one open at a time.
+        set_untracked_weights_owner(cache_key)
         try:
             host.load()
         except BaseException:
-            host.stop()
+            try:
+                host.stop()
+            finally:
+                forget_untracked_weights(cache_key)
             raise
+        finally:
+            set_untracked_weights_owner(None)
         return self._new_entry(cache_key, model_path, footprint, ttl,
                                kind=SEGMENT_KIND, segment=host)
 
     def _teardown_segment(self, entry: _Entry) -> None:
         """Stop the segment's host: it ends the ops it has queued, then
         drops its caches and layers on its own thread, and this waits for
-        that."""
+        that. Its untracked weight bytes leave the estimate however the
+        stop ends."""
+        from gmlx.gen.prefill_decay import forget_untracked_weights
+
         host = entry.segment
-        if host is not None:
-            host.stop()
+        try:
+            if host is not None:
+                host.stop()
+        finally:
+            forget_untracked_weights(entry.cache_key)
 
     def segment_rows(self, entry: _Entry, delta: int) -> bool:
         """Count ``delta`` more live request caches on segment ``entry``. A
-        segment with any is busy, and no evictor takes it. False, with
-        nothing counted, for a count that grows on a segment the pool no
-        longer holds."""
+        segment with any is busy, and no evictor takes it. The count's
+        fall to 0 is the segment's last use, which orders the idle
+        segments the evictors take. False, with nothing counted, for a
+        count that grows on a segment the pool no longer holds."""
         with self._lock:
             if delta > 0 and not self._in_pool(entry):
                 return False
             entry.busy = max(0, entry.busy + int(delta))
             if delta < 0:
+                if entry.busy == 0:
+                    self._clock += 1
+                    entry.seq = self._clock
                 self._releases += 1
                 self._idle.notify_all()
         return True
@@ -105,16 +127,21 @@ class _Segments:
 
     def unload_segment(self, entry: _Entry) -> bool:
         """Tear segment ``entry`` down now, when it is idle and no link
-        holds it, as the last link's UNLOAD asks. It tears down on its own
-        thread and this waits for it, holding no build lock. False when it
-        stays."""
+        holds it, as the last link's UNLOAD asks. It tears down under the
+        build lock, as every teardown does, so no load's gate measures
+        while it frees, and on its own thread, which this waits for.
+        False when it stays."""
+        released: list = []
         torn: list = []
-        with self._lock:
-            host = entry.segment
-            if (not self._in_pool(entry) or entry.busy
-                    or (host is not None and host.links)):
-                return False
-            self._detach(entry, torn)
-            self._publish()
-        self._teardown_all(torn, [])
+        with self._teardown_window(released, lambda e: e is entry):
+            try:
+                with self._lock:
+                    host = entry.segment
+                    if (not self._in_pool(entry) or entry.busy
+                            or (host is not None and host.links)):
+                        return False
+                    self._detach(entry, torn)
+                    self._publish()
+            finally:
+                self._teardown_all(torn, released)
         return True

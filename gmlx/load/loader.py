@@ -849,6 +849,13 @@ def weights_source_key(*paths: str) -> tuple | None:
     return tuple(os.path.abspath(p) for p in paths) or None
 
 
+def segment_source_key(paths, segment) -> tuple:
+    """The registry key of a segment's weights: the shards and the range,
+    so a whole load of the file and a segment of another range each
+    register their own bytes (see weights_source_key)."""
+    return (*(weights_source_key(*paths) or ()), ("layers", segment.start, segment.end))
+
+
 def _warm_mmap_residency(
     model, *, log=print, paths: list[str] | None = None,
     batch_bytes: int = 4 << 30, threshold_bytes: int | None = None,
@@ -2157,7 +2164,9 @@ def load_model(
                  f"{act_name} ({NORM_ENV_VAR}=activation casts them)")
     _warm_mmap_residency(model, log=_log, paths=pf.shards,
                          active_before=active_before, keep=keep,
-                         on_read=on_read)
+                         on_read=on_read,
+                         source_key=(None if segment is None
+                                     else segment_source_key(pf.shards, segment)))
 
     # DiffusionGemma's denoiser needs a dense float embedding table for its
     # probability-weighted soft-embedding step; dequantize it post-load.

@@ -18,7 +18,9 @@ from gmlx.cache.kv_cache import KVCache
 from gmlx.cluster.host import SegmentSpec
 from gmlx.cluster.protocol import Op
 from gmlx.cluster.segment import Segment
+from gmlx.gen import prefill_decay as pd
 from gmlx.serve import capacity
+from gmlx.serve import residency_pool
 from gmlx.serve.residency import SEGMENT_KIND, SegmentNoRoom
 from test_residency import GB, acquire, make_pool, resident
 
@@ -33,11 +35,13 @@ class _Layers:
         return [KVCache() for _ in range(start, end)]
 
 
-def _spec(path, weight_gb, kv_gb=0.0, start=2, end=4):
+def _spec(path, weight_gb, kv_gb=0.0, start=2, end=4, load=None):
     loads = []
 
     def loader(spec):
         loads.append(threading.current_thread().name)
+        if load is not None:
+            load(spec)
         return SimpleNamespace(), _Layers()
     spec = SegmentSpec(path=path, identity="ab" * 32, segment=Segment(start, end, 4),
                        model_type="llama", weight_bytes=int(weight_gb * GB),
@@ -132,6 +136,22 @@ def test_the_load_gate_refuses_a_segment_as_no_room(monkeypatch):
     assert resident(pool) == set()
 
 
+def test_idle_segments_go_by_last_use_not_by_load():
+    """The segment loaded first ran a request after the second loaded: a
+    load of this Mac's own that needs one segment's room takes the
+    second."""
+    _, pool, _ = make_pool(10, {"/new.gguf": 3})
+    first = _segment(pool, "/a.gguf", 4)
+    second = _segment(pool, "/b.gguf", 4)
+    assert first.seq < second.seq
+    h = _op(first, Op.CACHE_MAKE)["handle"]
+    assert first.seq < second.seq           # a use ends when its last live cache goes
+    _op(first, Op.CACHE_FREE, [h])
+    assert first.seq > second.seq
+    acquire(pool, "/new.gguf")
+    assert resident(pool) == {"/a.gguf", "/new.gguf"} and second.gone.is_set()
+
+
 def test_an_idle_segment_goes_before_an_older_idle_model():
     _, pool, _ = make_pool(10, {"/old.gguf": 4, "/new.gguf": 4})
     acquire(pool, "/old.gguf")
@@ -214,6 +234,54 @@ def test_the_last_links_unload_tears_a_segment_down_at_once():
     assert pool.unload_segment(seg) and seg.gone.is_set()
     assert resident(pool) == set() and pool.stats()["resident_bytes"] == 0
     assert pool._tearing == 0
+
+
+def test_the_unload_tears_down_under_the_build_lock():
+    """As every teardown: a load's gate never measures while the segment
+    frees."""
+    _, pool, _ = make_pool(64, {})
+    seg = _segment(pool, "/m.gguf", 4)
+    held = []
+    pool._seam = lambda name: held.append(pool._build_lock.locked()) if name == "teardown" \
+        else None
+    assert pool.unload_segment(seg) and held == [True] and seg.gone.is_set()
+
+
+def test_a_segment_owns_what_its_load_registers_and_a_failed_load_keeps_none(monkeypatch):
+    """The untracked weight bytes a segment's load registers are the
+    entry's: they leave with its teardown, or with a load that fails,
+    which leaves the table step of a model of the same file alone."""
+    _, pool, _ = make_pool(64, {})
+    owners = []
+
+    def note(spec):
+        owners.append(pd.untracked_weights_owner())
+        pd.note_untracked_weights(GB, key=("seg", spec.path))
+    spec, _ = _spec("/m.gguf", 4, load=note)
+    seg = pool.acquire("/m.gguf", None, SEGMENT_KIND, cache_key_extra=(2, 4), build_spec=spec)
+    pool.release(seg)
+    assert owners == [seg.cache_key] and pd.untracked_weights_owner() is None
+    assert pd.untracked_weight_bytes_for(("seg", "/m.gguf")) == GB
+    assert pool.clear() and ("seg", "/m.gguf") not in pd._UNTRACKED_WEIGHTS
+
+    cleared = []
+    monkeypatch.setattr(residency_pool, "_clear_table_step", cleared.append)
+
+    def fail(spec):
+        note(spec)
+        raise RuntimeError("the layers did not load")
+    spec, _ = _spec("/m.gguf", 4, load=fail)
+    with pytest.raises(RuntimeError, match="did not load"):
+        pool.acquire("/m.gguf", None, SEGMENT_KIND, cache_key_extra=(2, 4), build_spec=spec)
+    assert ("seg", "/m.gguf") not in pd._UNTRACKED_WEIGHTS
+    assert pd.untracked_weights_owner() is None and cleared == [] and resident(pool) == set()
+
+
+def test_a_segment_of_the_file_never_stands_for_its_models_adapter():
+    _, pool, _ = make_pool(64, {"/m.gguf": 4})
+    _segment(pool, "/m.gguf", 4)
+    pool.release(pool.acquire("/m.gguf", "/style.lora", "auto"))
+    assert pool.resident_adapter("/m.gguf") == "/style.lora"
 
 
 def test_a_pin_or_a_keep_mark_of_the_file_holds_only_this_macs_model():
