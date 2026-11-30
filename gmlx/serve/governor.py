@@ -472,7 +472,8 @@ def cover_admission_shortfall(gen, projected: float, slack: float,
     cannot cover the whole shortfall: the deferral and its handoff stand.
     Peer bytes still coming back count as freed. While any count toward
     the shortfall the join defers, with no retry back-off, and the first
-    pass after they land measures it again."""
+    pass after they land measures it again. They are the waiting join's:
+    another join's pass counts none of them and leaves the wait alone."""
     if not shortfall_eviction_due(gen, uids):
         return False
     st = gen._kq_governor
@@ -492,7 +493,9 @@ def cover_admission_shortfall(gen, projected: float, slack: float,
     now = time.perf_counter()
     want = short + max(0.0, slack)
     peer = cluster_memory.peer_reclaimable_bytes()
-    pending = cluster_memory.peer_pending_bytes()
+    # The bytes coming back belong to the join they were freed for.
+    theirs = st.shortfall_pending is not None and not _waits(st, uids)
+    pending = 0 if theirs else cluster_memory.peer_pending_bytes()
     room = ((mgr.reclaimable_bytes() if mgr is not None else 0)
             + (spec.governor_bytes() if spec is not None else 0)
             + peer + pending)
@@ -501,7 +504,7 @@ def cover_admission_shortfall(gen, projected: float, slack: float,
         return False
     if peer or pending:
         return _cover_with_peer_bytes(gen, st, projected, uids, want, short,
-                                      pending)
+                                      pending, theirs)
     pool_freed = mgr.evict_bytes(want) if mgr is not None else 0
     spec_freed = (spec.evict_bytes(want - pool_freed)
                   if spec is not None and pool_freed < want else 0)
@@ -522,11 +525,14 @@ def cover_admission_shortfall(gen, projected: float, slack: float,
 
 
 def _cover_with_peer_bytes(gen, st: "_GovState", projected: float, uids,
-                           want: float, short: float, pending: int) -> bool:
+                           want: float, short: float, pending: int,
+                           theirs: bool = False) -> bool:
     """The rest of ``cover_admission_shortfall`` when peer bytes count:
     the ones still coming back come off ``want`` first, then peer bytes
     are evicted, then the prompt cache pool and the drafter's prefix layer
-    give what is still short."""
+    give what is still short. ``theirs``: another join waits for the bytes
+    coming back, so a pass whose own eviction leaves bytes coming back
+    defers with the retry back-off and leaves that join's wait as it is."""
     mgr, spec = _shortfall_pool(gen), _shortfall_spec(gen)
     rest = want - pending
     peer_freed = peer_pending = 0
@@ -553,6 +559,9 @@ def _cover_with_peer_bytes(gen, st: "_GovState", projected: float, uids,
                   short / 1e9, peer_freed / 1e9, peer_pending / 1e9,
                   pool_freed / 1e9, spec_freed / 1e9, pending / 1e9)
     if pending or peer_pending:
+        if theirs:
+            st.shortfall_missed_at = time.perf_counter()
+            return False
         # The join waits for the teardowns: no retry stamp, and no cache
         # is evicted for the bytes they give back.
         st.shortfall_pending = frozenset(uids)

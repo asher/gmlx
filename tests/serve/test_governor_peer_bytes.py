@@ -305,6 +305,28 @@ def test_a_row_requeued_ahead_of_the_waiting_join_does_not_land(rig, band):
     assert g.admitted == [1] and st.shortfall_pending is None
 
 
+def test_a_row_requeued_during_the_wait_counts_none_of_the_joins_bytes(rig):
+    """Join 1 waits for the segment it took, and a row requeued ahead of it
+    has its pass while the teardown still runs. The bytes coming back are
+    the join's: the row's pass counts none of them, defers with its retry
+    stamp and leaves the wait {1}. Once the row leaves and the teardown
+    lands, the join's pass admits it."""
+    _, segs = _peers(rig, segs=(4,))
+    g, _ = _join(rig, 3, 1, segs=segs)
+    st = gov._state(g)
+    with _teardowns_held(rig.pool):
+        _pass(rig, g)
+        assert st.shortfall_pending == {1}
+        g._unprocessed_sequences[:0] = [_pending(7)]
+        _pass(rig, g)
+        assert g.admitted == [] and st.shortfall_pending == {1}
+        assert st.shortfall_missed_at is not None
+        assert gov._STATS["shortfall_evictions"] == 1
+    g._unprocessed_sequences.pop(0)           # its client went
+    _pass(rig, g)
+    assert g.admitted == [1] and st.shortfall_pending is None
+
+
 def test_the_rest_of_a_waiting_join_lands_after_the_ceiling_took_its_head(rig):
     """A join of two rows waits for the segment it took. The defer
     ceiling admits its head alone, and the wait stays the join's while its
