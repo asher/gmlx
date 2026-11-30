@@ -63,6 +63,10 @@ class _Segments:
     drain_wait_s: float | None = None
     # The bytes of the segments the governor took whose teardown runs.
     _shed_tearing: int = 0
+    # The bytes of this Mac's loads that drained segments, from the mark
+    # until each reaches the eviction or gives up: a segment's load counts
+    # them as held, so the room a drain frees stays its load's.
+    _drain_held: int = 0
 
     def _drain_wait_limit(self) -> float:
         if self.drain_wait_s is not None:
@@ -91,9 +95,8 @@ class _Segments:
         same ``_over_capacity``, and a load the pool empties for fits, as
         it loads alone there; then the busy segments, least recently used
         first, which among busy ones is the one busy the longest, until
-        the load fits.
-        Empty, with none marked, when the idle entries make the room or
-        the busy segments cannot."""
+        the load fits. Empty, with none marked, when the idle entries make
+        the room or the busy segments cannot."""
         held = self._resident_bytes()
         count = len(self._entries)
 
@@ -124,15 +127,17 @@ class _Segments:
             e.draining = True
         return drain
 
-    def _drain_wait(self, incoming: int, model_path) -> None:
+    def _drain_wait(self, incoming: int, model_path) -> int:
         """Drain the busy segments a load of ``incoming`` bytes needs the
         room of, and wait for their teardowns with no lock held, up to
         ``drain_wait_s``. Past it the load takes the normal path and they
-        keep draining."""
+        keep draining. Returns the bytes it holds in ``_drain_held``, which
+        the caller lets go with ``_drain_done``."""
         with self._lock:
             drain = self._drain_for(incoming)
             if not drain:
-                return
+                return 0
+            self._drain_held += incoming
             self._publish()
         names = ", ".join(f"{os.path.basename(str(e.model_path))} layers "
                           f"{e.cache_key[3]}-{e.cache_key[4]}" for e in drain)
@@ -148,7 +153,13 @@ class _Segments:
                     "segments still draining after %.0f s; %s loads on the "
                     "normal path and they keep draining: %s", limit,
                     os.path.basename(str(model_path)), names)
-                return
+                break
+        return incoming
+
+    def _drain_done(self, held: int) -> None:
+        """Under _lock: a load that drained reached the eviction or gave
+        up; the room it held is anyone's again."""
+        self._drain_held -= held
 
     def _retire_if_drained(self, entry: _Entry) -> None:
         """Under _lock, once a segment's use falls to 0: a draining one is
@@ -256,9 +267,10 @@ class _Segments:
     def _segment_room(self, incoming: int, model_path) -> None:
         """Under _lock: raise SegmentNoRoom unless the idle entries a
         segment's load may take (``_peer_room``), in the evictors' order,
-        make ``incoming`` bytes fit the budget and the count cap. Evicts
+        make ``incoming`` bytes fit the budget and the count cap beside the
+        room the drains of this Mac's loads hold for them. Evicts
         nothing."""
-        held = self._resident_bytes()
+        held = self._resident_bytes() + self._drain_held
         count = len(self._entries)
         for e in sorted((e for e in self._entries.values() if _peer_room(e)),
                         key=_victim_order):

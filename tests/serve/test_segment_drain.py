@@ -186,6 +186,7 @@ def test_past_the_drain_wait_a_load_gets_todays_answer_and_a_retry_finds_the_roo
         assert resident(pool) == {"/s.gguf", "/new.gguf"} and "will exceed" in caplog.text
     assert "still draining" in caplog.text
     assert seg.draining and not seg.gone.is_set()
+    assert pool._drain_held == 0          # the load let its room go
     load, _ = _spec("/s.gguf", 6)
     with pytest.raises(SegmentNoRoom, match="draining for a load of its own"):
         pool.acquire("/s.gguf", None, SEGMENT_KIND, cache_key_extra=(2, 4), build_spec=load)
@@ -194,6 +195,31 @@ def test_past_the_drain_wait_a_load_gets_todays_answer_and_a_retry_finds_the_roo
     pool.release(pool.acquire("/new.gguf", None, "auto", build_spec=spec))
     assert resident(pool) == {"/new.gguf"} and teardowns == []
     assert pool.stats()["resident_bytes"] == 6 * GB
+
+
+def test_the_room_a_drain_frees_stays_its_loads_against_a_peers_load(caplog):
+    """A load drains two busy segments. Between the two teardowns a peer's
+    LOAD asks for the room the first one freed: the drain holds it for the
+    waiting load, so the peer's load is refused and re-plans, and the load
+    lands within the budget. Once it is in, the room it held is anyone's."""
+    _, pool, _ = make_pool(10, {"/new.gguf": 7})
+    pool.drain_wait_s = WAIT_S
+    a, live_a = _busy(pool, "/a.gguf", 4)
+    b, live_b = _busy(pool, "/b.gguf", 4)
+    marked = _on(pool, "draining")
+    t, box = _in_thread(lambda: pool.acquire("/new.gguf", None, "auto"))
+    assert marked.wait(WAIT_S) and a.draining and b.draining
+    _op(a, Op.CACHE_FREE, [live_a])
+    assert a.gone.wait(WAIT_S) and t.is_alive()
+    with pytest.raises(SegmentNoRoom, match="nothing was evicted"):
+        _segment(pool, "/c.gguf", 4)
+    _op(b, Op.CACHE_FREE, [live_b])
+    t.join(WAIT_S)
+    assert not t.is_alive() and "error" not in box
+    assert resident(pool) == {"/new.gguf"} and "will exceed" not in caplog.text
+    pool.release(box["out"])
+    _segment(pool, "/d.gguf", 3)
+    assert resident(pool) == {"/new.gguf", "/d.gguf"}
 
 
 def test_a_segment_drained_while_its_load_holds_it_goes_at_the_release():

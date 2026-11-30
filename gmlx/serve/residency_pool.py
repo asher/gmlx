@@ -179,17 +179,19 @@ class _PoolCore:
                 effective = getattr(build_spec, "effective_adapters", None)
                 adapter_load_refusal(
                     model_path, effective() if callable(effective) else ())
-        # A load of this Mac's own that needs the room of busy segments
-        # another Mac placed here drains them, and waits for them with no
-        # lock held.
-        if model_kind != SEGMENT_KIND:
-            self._drain_wait(incoming, model_path)
         # Image pipelines a post-build refit evicts. The worker reservation
         # was decided before the build, which may have seen them busy, so
         # they are released after the build lock drops: a reservation taken
         # since waits on that lock, and a release would queue behind it.
         late: list = []
+        # The room a drain holds for this load until its eviction.
+        drained = 0
         try:
+            # A load of this Mac's own that needs the room of busy segments
+            # another Mac placed here drains them, and waits for them with
+            # no lock held.
+            if model_kind != SEGMENT_KIND:
+                drained = self._drain_wait(incoming, model_path)
             # A worker entry busy when the worker reservations are decided
             # can be idle at the eviction. Its release would queue on its
             # worker behind a reservation that waits on the build lock, so
@@ -224,6 +226,8 @@ class _PoolCore:
                                 continue
                             if model_kind == SEGMENT_KIND:
                                 self._segment_room(incoming, model_path)
+                            self._drain_done(drained)
+                            drained = 0
                             try:
                                 self._evict_for_room(
                                     incoming, model_path=model_path,
@@ -309,6 +313,9 @@ class _PoolCore:
                 "worker could not be held to release it. Retry when a slot "
                 "frees.")
         finally:
+            if drained:
+                with self._lock:
+                    self._drain_done(drained)
             self._release_images(late)
 
     def _price(self, model_path, model_kind, build_spec, env,
