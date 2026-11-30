@@ -420,3 +420,50 @@ def test_a_streamed_build_loads_on_the_lift(monkeypatch, case):
                             else before)
     assert fake.writes == []
     assert cb_phase._state["pre_lift"] is None
+
+
+@pytest.mark.parametrize("case", ["config", "after the cli lift"])
+def test_a_streamed_build_whose_load_raises_ends_its_lift(monkeypatch, case):
+    """A streamed build whose load raises puts the global caps back, as one
+    whose load returns does: the server outlives the load, so no later load
+    or prompt runs on the coarse caps of the lift."""
+    import importlib
+
+    import gmlx.serve.cb_phase as cb_phase
+
+    gen = importlib.import_module("gmlx._vendor.mlx_vlm.server.generation")
+    for k in ("MLX_MAX_OPS_PER_BUFFER", "MLX_MAX_MB_PER_BUFFER",
+              "GMLX_CB_PHASE"):
+        monkeypatch.delenv(k, raising=False)
+    table = cb_phase.COARSE if case == "after the cli lift" else (50, 50)
+    fake = cb_fake.install(monkeypatch, cb_phase, table)
+    if case == "after the cli lift":
+        monkeypatch.setenv("MLX_MAX_OPS_PER_BUFFER", "400")
+        monkeypatch.setenv("MLX_MAX_MB_PER_BUFFER", "100000")
+        cb_phase.note_lift()            # the argv lift, read from the env
+        cb_phase.end_lift()             # the first streamed install
+    before = list(fake.globals)
+    seen = []
+    error = MemoryError("the load ran out of memory")
+
+    def fail(model_path, **kwargs):
+        seen.append(fake.get_cb_caps())
+        raise error
+
+    monkeypatch.setattr(gen, serving._BRIDGE_FLAG, False, raising=False)
+    monkeypatch.setattr(gen, "load_model_resources",
+                        lambda model_path, adapter_path=None: None,
+                        raising=False)
+    monkeypatch.setattr(serving, "load_serveable_model", fail)
+    serving.install_gguf_server_bridge()
+    serving.set_build_spec(types.SimpleNamespace(stream="cpu"))
+    try:
+        with pytest.raises(MemoryError) as info:
+            gen.load_model_resources("/m/text.gguf")
+    finally:
+        serving.set_build_spec(None)
+    assert info.value is error
+    assert seen == [cb_phase.COARSE]
+    assert fake.globals == before + [cb_phase.COARSE, before[-1]]
+    assert fake.writes == []
+    assert cb_phase._state["pre_lift"] is None
