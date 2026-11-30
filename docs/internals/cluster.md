@@ -506,8 +506,17 @@ goes on as it does today. A segment's load never drains another.
 - A LoRA turn whose budget test needs room that busy segments hold, past
   the idle entries and the chat models in use, drains them the same way,
   holds the room as a load does, and waits for them in its wait for the
-  chat models in use, up to its `Retry-After`. Its 503 past that says the
-  layers other Macs placed here drain, and names no file of theirs.
+  chat models in use, up to its `Retry-After`. A drained segment's
+  teardown counts as a release in that wait, so the turn tries again
+  once the room is free. Its 503 past that says the layers other Macs
+  placed here drain, and names no file of theirs.
+- Measured room is room. A load of this Mac's own whose gate finds the
+  measured working set short, after the budget passed, drains the busy
+  segments whose bytes cover the shortfall, least recently used first,
+  and still answers the retryable 503, so its retry finds the room. A
+  LoRA turn whose measured room is short, with no chat model in use to
+  wait for, drains them the same way and waits for them, holding the
+  room as for the budget. Neither drains a segment it does not need.
 
 An acquire for a draining entry's key never gets that entry, and only
 the warm waits for its teardown. The routes that warm (chat, responses,

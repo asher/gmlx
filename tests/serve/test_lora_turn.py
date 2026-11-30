@@ -906,6 +906,79 @@ def test_a_turn_drains_the_busy_segments_it_needs_and_books_once_they_go(
     _segment(pool, "/d.gguf", 1 * GB / (1 << 30))
 
 
+def test_a_turn_short_of_measured_room_drains_the_busy_segment_that_holds_it(
+        monkeypatch):
+    """The budget has room for the turn, but the working set is 3 GB
+    short, and a busy segment other Macs placed here holds 4 GB of it.
+    Measured room is room: the turn drains it, waits, and books once its
+    teardown frees the room; the room it held is anyone's after."""
+    pool = make_pool(monkeypatch, 40, retry=LONG)
+    x = image(pool, "x", 4, busy=True)
+    seg, live = busy_segment(pool, "/peer.gguf", 4)
+    pool._headroom_fn = lambda: (7 if seg.gone.is_set() else 3) * GB
+    w = waits(pool)
+    t, out = start("image-worker-test",
+                   lambda: pool.lora_turn(x, 6 * GB, subject="s"))
+    assert w.waiting.wait(60)
+    assert seg.draining and t.is_alive()
+    free_cache(seg, live)
+    finish(t, out)
+    assert x.lora.pending == 6 * GB and seg.gone.is_set()
+    assert pool._drain_held == 0
+
+
+def test_a_measured_drain_past_the_turns_limit_names_no_file_of_a_peer(
+        monkeypatch):
+    """The 503 of a turn whose measured drain outlasts its limit says the
+    layers other Macs placed here drain, names no file of theirs, and
+    ends by itself: a retry once the segment is gone books."""
+    pool = make_pool(monkeypatch, 40, retry=1)
+    x = image(pool, "x", 4, busy=True)
+    seg, live = busy_segment(pool, "/peer.gguf", 4)
+    pool._headroom_fn = lambda: (7 if seg.gone.is_set() else 3) * GB
+    with pytest.raises(LoraRefused) as ei:
+        turn(pool, x, 6 * GB)
+    assert (ei.value.status, ei.value.retry_after) == (503, 1)
+    assert ei.value.transient
+    assert ei.value.message == (
+        "the test's LoRA need 6.0 GB of memory, and 3.0 GB is free in the "
+        "working set now beside layers other Macs placed here, which drain "
+        "to make room; retry when they are unloaded")
+    assert seg.draining and pool._drain_held == 0
+    free_cache(seg, live)
+    for h in threading.enumerate():
+        if h.name == "gmlx-segment-drained":
+            h.join(60)
+    turn(pool, x, 6 * GB)
+    assert x.lora.pending == 6 * GB
+
+
+def test_an_image_load_the_measure_defers_drains_the_busy_segment_for_it(
+        monkeypatch):
+    """An image model's load whose measure is 3 GB short drains the busy
+    segment that covers it, as a chat model's does, and loads on its
+    retry once the segment is gone."""
+    from gmlx.serve import capacity as cap
+
+    pool = make_pool(monkeypatch, 40)
+    seg, live = busy_segment(pool, "/peer.gguf", 4)
+
+    def gate(nbytes, model_id, **kw):
+        if not seg.gone.is_set():
+            cap._defer(f"{model_id} does not fit the measured room",
+                       short=3 * GB)
+    monkeypatch.setattr(cap, "preload_gate", gate)
+    with pytest.raises(cap.LoadDeferred, match="the measured room"):
+        image(pool, "y", 4)
+    assert seg.draining
+    free_cache(seg, live)
+    for h in threading.enumerate():
+        if h.name == "gmlx-segment-drained":
+            h.join(60)
+    assert seg.gone.is_set()
+    image(pool, "y", 4)
+
+
 def test_a_turn_measures_once_the_segments_the_governor_took_are_freed(
         monkeypatch):
     """The governor took an idle segment whose teardown still frees its

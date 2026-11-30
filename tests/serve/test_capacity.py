@@ -519,8 +519,10 @@ def test_preload_gate_judges_the_serve_ceiling(rig, monkeypatch):
     monkeypatch.setattr(cap, "working_budget_bytes", lambda: 18.0 * GB)
     monkeypatch.setattr(cap, "_kernel_gate", lambda *a, **k: None)
     cap.preload_gate(3.0 * GB, "fits")                   # 5 - (20 - 18) = 3
-    with pytest.raises(cap.LoadDeferred, match="free working set 3.0 GB"):
+    with pytest.raises(cap.LoadDeferred, match="free working set 3.0 GB") as ei:
         cap.preload_gate(3.5 * GB, "edge")
+    # What the measure is short by, for the drain of a load of this Mac's.
+    assert ei.value.short_bytes == pytest.approx(0.5 * GB)
 
 
 @pytest.mark.parametrize("engaged", [True, False])
@@ -592,8 +594,9 @@ def test_preload_gate_kernel_floor(rig, monkeypatch):
     monkeypatch.setattr(gov, "armed_kernel_floor_bytes", lambda: 3.0 * GB)
     cap.preload_gate(3.0 * GB, "fits")                   # 6 - 3 floor = 3
     with pytest.raises(cap.LoadDeferred,
-                       match="the 6.0 GB of memory not wired less the 3.0 GB"):
+                       match="the 6.0 GB of memory not wired less the 3.0 GB") as ei:
         cap.preload_gate(4.0 * GB, "squeezed")
+    assert ei.value.short_bytes == pytest.approx(1.0 * GB)
     monkeypatch.setattr(kv, "unwired_bytes", lambda: None)
     cap.preload_gate(4.0 * GB, "no-probe")               # probe unavailable admits
 

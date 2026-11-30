@@ -248,6 +248,40 @@ def test_a_load_that_fails_after_its_drain_lets_the_room_go(monkeypatch):
     assert resident(pool) == {"/peer.gguf"}
 
 
+def test_a_load_the_measure_defers_drains_the_busy_segments_that_cover_it(
+        monkeypatch):
+    """The budget has room for the load, but the measured room is 3 GB
+    short, which busy segments other Macs placed here hold. Measured room
+    is room: the least recently used ones that cover the shortfall drain,
+    the load still answers the retryable deferral, and its retry loads
+    once they are gone. The segment it does not need keeps serving."""
+    from gmlx.serve import capacity
+
+    _, pool, _ = make_pool(64, {"/new.gguf": 8})
+    segs = [_busy(pool, f"/{n}.gguf", 2) for n in "abc"]
+
+    def gate(nbytes, model_id, **kw):
+        free = nbytes - 3 * GB + sum(2 * GB for s, _ in segs if s.gone.is_set())
+        if nbytes > free:
+            capacity._defer(f"{model_id} does not fit the measured room",
+                            short=nbytes - free)
+    monkeypatch.setattr(capacity, "preload_gate", gate)
+    with pytest.raises(LoadDeferred, match="the measured room"):
+        pool.acquire("/new.gguf", None, "auto")
+    assert [s.draining for s, _ in segs] == [True, True, False]
+    assert pool._drain_held == 0
+    for seg, live in segs[:2]:
+        _op(seg, Op.CACHE_FREE, [live])
+    for h in threading.enumerate():
+        if h.name == "gmlx-segment-drained":
+            h.join(WAIT_S)
+    assert resident(pool) == {"/c.gguf"}
+    pool.release(pool.acquire("/new.gguf", None, "auto"))
+    assert resident(pool) == {"/c.gguf", "/new.gguf"}
+    seg, live = segs[2]
+    _op(seg, Op.CACHE_FREE, [live])
+
+
 def test_a_drain_wait_that_raises_lets_the_room_go():
     """The load's wait for the segment it drains raises, here at its seam,
     before the load holds the room: the drain lets it go itself, and a

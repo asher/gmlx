@@ -38,7 +38,7 @@ class _Workers:
         """An image or video entry: the kind's ``load`` on the image
         worker, gated on the weights and the activation reserve together.
         Never reaches the stock loader."""
-        self._gate(footprint, model_path, image=True)
+        self._gate(footprint, model_path, image=True, drain=True)
         pipe = self._kind_fn(kind, 1)(build_spec)
         return self._new_entry(cache_key, model_path, footprint, ttl,
                                kind=kind, pipeline=pipe)

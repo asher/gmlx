@@ -192,6 +192,32 @@ class _Segments:
             e.draining = True
         return drain
 
+    def _drain_busy(self, rest: float, why: str, ids=frozenset()) -> list:
+        """The busy segments other Macs placed here, past those whose ids
+        are in ``ids``, that cover ``rest`` bytes, least recently used
+        first, each marked ``draining`` and logged with ``why``. Empty,
+        with none marked, when they cannot cover it. Takes _lock."""
+        with self._lock:
+            drain, got = [], 0
+            for e in sorted((e for e in self._entries.values()
+                             if e.kind == SEGMENT_KIND and e.busy > 0
+                             and not e.pinned and id(e) not in ids),
+                            key=_victim_order):
+                if got >= rest:
+                    break
+                drain.append(e)
+                got += self._entry_bytes(e)
+            if got < rest:
+                return []
+            new = [e for e in drain if not e.draining]
+            for e in new:
+                e.draining = True
+            if new:
+                self._publish()
+                _log.info("draining %d busy segment(s) of other Macs %s: %s",
+                          len(new), why, _names(new))
+            return drain
+
     def _drain_wait(self, incoming: int, model_path) -> int:
         """Drain the busy segments a load of ``incoming`` bytes needs the
         room of, and wait for their teardowns with no lock held, up to
@@ -263,7 +289,8 @@ class _Segments:
         """Tear draining ``entry`` down once it has no live use, under the
         build lock as every teardown is. False when it is not draining,
         not in the pool or still in use. Its waiters wake however the
-        teardown ends."""
+        teardown ends, a LoRA turn that waits for the room among them: the
+        teardown counts as a release."""
         released: list = []
         torn: list = []
         with self._teardown_window(released, lambda e: e is entry):
@@ -275,7 +302,14 @@ class _Segments:
                     self._detach(entry, torn)
                     self._publish()
             finally:
-                self._teardown_all(torn, released)
+                retired = bool(torn)
+                try:
+                    self._teardown_all(torn, released)
+                finally:
+                    if retired:
+                        with self._lock:
+                            self._releases += 1
+                            self._idle.notify_all()
         return True
 
     def idle_segment_bytes(self) -> int:

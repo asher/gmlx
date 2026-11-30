@@ -902,7 +902,11 @@ class LoadDeferred(RuntimeError):
     """The load gate's retryable refusal: the weights would fit this box,
     but not next to what is resident and pinned or busy right now. A
     ``RuntimeError`` so every existing handler still sees a load failure;
-    the chat pre-warm turns it into a typed 503 with ``Retry-After``."""
+    the chat pre-warm turns it into a typed 503 with ``Retry-After``.
+    ``short_bytes`` is what the measured room was short by, where a
+    measure refused."""
+
+    short_bytes: float | None = None
 
 
 class DrainDeferred(LoadDeferred):
@@ -991,7 +995,8 @@ def preload_gate(weight_bytes: float, model_id: str, *,
             f"{weight_bytes / GB:.1f} GB exceed the measured free "
             f"working set {head / GB:.1f} GB{kept} (resident models are "
             f"pinned or busy). Retry when a slot frees, or "
-            f"GMLX_OVERCOMMIT=1 overrides.", quiet=quiet)
+            f"GMLX_OVERCOMMIT=1 overrides.", quiet=quiet,
+            short=weight_bytes - head)
     _kernel_gate(weight_bytes, model_id, reserved_ram_bytes,
                  ram_floor_bytes, streaming=streaming, quiet=quiet)
 
@@ -1000,12 +1005,14 @@ _DEFER_WARN_S = 10.0
 _defer_warned_at = 0.0
 
 
-def _defer(msg: str, *, quiet: bool = False) -> NoReturn:
+def _defer(msg: str, *, quiet: bool = False,
+           short: float | None = None) -> NoReturn:
     """Log and raise a LoadDeferred. The 503 body reaches only the client,
     so without this line a refusing gate leaves no server-side trace at
     all (2026-08-26: two bench arms deferred for their whole 240 s startup
     window with an empty log). Rate-limited so a client retry loop cannot
-    flood. ``quiet`` raises without the line."""
+    flood. ``quiet`` raises without the line; ``short`` is the measured
+    room's shortfall (``LoadDeferred.short_bytes``)."""
     global _defer_warned_at
     import time
 
@@ -1013,7 +1020,9 @@ def _defer(msg: str, *, quiet: bool = False) -> NoReturn:
     if not quiet and now - _defer_warned_at >= _DEFER_WARN_S:
         _defer_warned_at = now
         _log.warning("[capacity] %s", msg)
-    raise LoadDeferred(msg)
+    err = LoadDeferred(msg)
+    err.short_bytes = short
+    raise err
 
 
 _SETTLE_S = 3.0          # how long a short load waits for memory on its way
@@ -1093,7 +1102,7 @@ def _kernel_gate(weight_bytes: float, model_id: str,
         f"exceed the {free / GB:.1f} GB of memory not wired less the "
         f"{floor / GB:.1f} GB floor{kept} (other processes hold the rest "
         f"wired). Retry when memory frees, or GMLX_OVERCOMMIT=1 "
-        f"overrides.", quiet=quiet)
+        f"overrides.", quiet=quiet, short=need - (free - hold))
 
 
 def install_boot_table(gguf_path: str, weight_bytes: float | None,

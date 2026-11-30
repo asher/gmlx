@@ -54,12 +54,16 @@ class _ChatBuild:
     """The cold build of a chat model, gated before the stock load."""
 
     def _gate(self, gate_bytes, model_path, *, streaming: bool = False,
-              image: bool = False, quiet: bool = False) -> None:
+              image: bool = False, quiet: bool = False,
+              drain: bool = False) -> None:
         """U4: a model load and swap take the same headroom check a
         request takes, beside the room the resident streamed models keep.
         Raises with the numbers; GMLX_OVERCOMMIT=1 skips. ``quiet`` raises
-        without the log line."""
-        from .capacity import preload_gate
+        without the log line. A load of this Mac's own (``drain``) that
+        the measure defers drains the busy segments other Macs placed
+        here whose bytes cover the shortfall, so its retry finds the
+        room: measured room is room."""
+        from .capacity import LoadDeferred, preload_gate
 
         # The segments the governor took free their bytes off the build
         # lock; the measure waits for them rather than read them as used.
@@ -67,10 +71,18 @@ class _ChatBuild:
         self._hit("measure")
         extra = {"image": True} if image else {}
         room, ceiling, host, floor = self._stream_reservations()
-        preload_gate(gate_bytes, str(model_path), streaming=streaming,
-                     reserved_bytes=room + ceiling,
-                     reserved_ram_bytes=room + host, ram_floor_bytes=floor,
-                     quiet=quiet, **extra)
+        try:
+            preload_gate(gate_bytes, str(model_path), streaming=streaming,
+                         reserved_bytes=room + ceiling,
+                         reserved_ram_bytes=room + host,
+                         ram_floor_bytes=floor, quiet=quiet, **extra)
+        except LoadDeferred as e:
+            if drain and e.short_bytes:
+                self._drain_busy(
+                    e.short_bytes, f"for the retry of "
+                    f"{os.path.basename(str(model_path))}, "
+                    f"{e.short_bytes / 1e9:.1f} GB short of the measured room")
+            raise
 
     def _gate_fits(self, gate_bytes, model_path) -> bool:
         """The plain build's gate as a question, with nothing logged."""
@@ -252,7 +264,7 @@ class _ChatBuild:
                     gate_bytes / 1e9)
         self._gate(gate_bytes + adapter_bytes, model_path,
                    streaming=(getattr(build_spec, "stream", None) == "experts"
-                              or bool(for_memory)))
+                              or bool(for_memory)), drain=True)
         guarded = _latch_guarded_wire(
             model_path,
             getattr(build_spec, "stream", None) is None and not for_memory,

@@ -7,10 +7,9 @@ import threading
 import time
 from typing import NamedTuple
 
-from .residency_segment import _names
 from .residency_types import (SEGMENT_KIND, STORE, LoraRefused, _WORKER_NAMES,
                               _WORKER_ORDER, _WORKER_WORDS, _log, _mine,
-                              _owner_kind, _victim_order, gb)
+                              _owner_kind, gb)
 
 
 class _Aside(NamedTuple):
@@ -377,12 +376,20 @@ class _LoraTurn:
         if held_up is not None:
             tail = held_up
         elif measured:
-            busy = self._lora_busy(own)
-            transient = bool(busy)
-            tail = (f"{free} in the working set now; retry when the models "
-                    "in use finish" if busy else
-                    f"{free} in the working set now; close other apps or "
-                    "unload a model to make room")
+            busy = self._lora_busy(own, segments=False)
+            segs = [e for e in self._entries.values()
+                    if e.kind == SEGMENT_KIND and (e.busy or e.draining)]
+            transient = bool(busy or segs)
+            if busy or (segs and not any(e.draining for e in segs)):
+                tail = (f"{free} in the working set now; retry when the "
+                        "models in use finish")
+            elif segs:
+                tail = (f"{free} in the working set now beside layers other "
+                        "Macs placed here, which drain to make room; retry "
+                        "when they are unloaded")
+            else:
+                tail = (f"{free} in the working set now; close other apps or "
+                        "unload a model to make room")
         else:
             busy = self._lora_busy(own, pinned=False, segments=False)
             segs = [e for e in self._entries.values()
@@ -450,7 +457,7 @@ class _LoraTurn:
                        and _mine(e, kind))
             freed = idle + sum(self._entry_bytes(e) for e in chat)
             short = resident + need - budget
-            drain = (self._lora_drain(es, ids, short - freed, need, subject)
+            drain = (self._lora_drain(ids, short - freed, need, subject)
                      if freed < short else [])
             freed += sum(self._entry_bytes(e) for e in drain)
             if freed < short:
@@ -468,39 +475,28 @@ class _LoraTurn:
                 drained[0] = need
             return self._releases, err
         # The measured room is short: the budget passed in this hold.
+        # Measured room is room: past the chat models in use, the busy
+        # segments whose bytes cover the shortfall drain, as for the
+        # budget, and the turn waits for them.
         room = self._measured_room(owner, head, live)
+        if not chat and room is not None:
+            if (self._lora_drain(ids, need - room, need, subject)
+                    and not drained[0]):
+                self._drain_held += need
+                drained[0] = need
         err = self._lora_503(subject, need, room or 0, retry, own,
                              measured=True)
-        if not chat:
+        if not (chat or drained[0]):
             raise err
         return self._releases, err
 
-    def _lora_drain(self, es, ids, rest: int, need: int,
-                    subject: str) -> list:
+    def _lora_drain(self, ids, rest: int, need: int, subject: str) -> list:
         """Under _lock: the busy segments other Macs placed here that a
-        turn ``rest`` bytes short past the idle entries and the chat
-        models in use drains, as a load does: least recently used first
-        until they cover ``rest``, each marked ``draining``. Empty, with
-        none marked, when they cannot cover it."""
-        drain, got = [], 0
-        for e in sorted((e for e in es if e.kind == SEGMENT_KIND
-                         and e.busy > 0 and not e.pinned
-                         and id(e) not in ids), key=_victim_order):
-            if got >= rest:
-                break
-            drain.append(e)
-            got += self._entry_bytes(e)
-        if got < rest:
-            return []
-        new = [e for e in drain if not e.draining]
-        for e in new:
-            e.draining = True
-        if new:
-            self._publish()
-            _log.info("draining %d busy segment(s) of other Macs to fit "
-                      "%.1f GB for %s: %s", len(new), need / 1e9, subject,
-                      _names(new))
-        return drain
+        turn ``rest`` bytes short drains, as a load does: least recently
+        used first until they cover ``rest``, each marked ``draining``.
+        Empty, with none marked, when they cannot cover it."""
+        return self._drain_busy(
+            rest, f"to fit {need / 1e9:.1f} GB for {subject}", ids)
 
     def _late_503(self, owner, need: int, subject: str, retry: int, head,
                   beside=(), worker: bool = False) -> "LoraRefused":
