@@ -29,6 +29,13 @@ adhere to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - Qwen3.5, Qwen3.6 and Qwen3.8-Flash-Next GGUFs from newer llama.cpp
   converters, which merge `attn_qkv_gate` and `ssm_beta_alpha`, now load and
   take LoRA adapters, including ones on the merged tensors.
+- Non-streamed chat requests with audio of an unknown format get a 400 that
+  names the formats the server reads, where they got a 500.
+- AIFF and raw AAC audio decode.
+- Inline M4A audio whose index follows the audio decodes, where chat ran the
+  model on no audio and embeddings refused it as too short to embed.
+- Non-streamed chat requests with audio that holds no samples get a 400, where
+  the model ran on an empty clip.
 
 ### Changed
 

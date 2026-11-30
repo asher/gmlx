@@ -98,13 +98,17 @@ def test_attention_call_mirror():
             ),
             ("scaled_dot_product_attention(", "_sdpa(", 2),
             (
-                # the training route inserted ahead of the plain dispatch
+                # the training routes inserted ahead of the plain dispatch
                 "    elif output is None:\n"
                 "        output = _sdpa(queries, keys, values, cache=cache, "
                 "scale=self.scale, mask=mask)",
                 "    elif output is None and cache is None and self.training "
                 "and env_bool('GMLX_TRAIN_BLOCKED_ATTN', True):\n"
                 "        output = blocked_attention(queries, keys, values, "
+                "scale=self.scale, mask=mask)\n"
+                "    elif output is None and cache is None and self.training "
+                "and vector_queries(queries):\n"
+                "        output = unfused_attention(queries, keys, values, "
                 "scale=self.scale, mask=mask)\n"
                 "    elif output is None:\n"
                 "        output = _sdpa(queries, keys, values, cache=cache, "

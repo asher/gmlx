@@ -2020,7 +2020,7 @@ def _gdn_fused_verify_body(self, inputs, mask, cache, gdn_sink, *, records=False
     """Fused multi-position verify forward, shared by the class patch
     (stock fallback loads) and the owned GatedDeltaNet class. Callers
     guarantee the route conditions: sink set, S>1, kernel available,
-    Dv%16==0, Dk%32==0.
+    verify_dims_fit(Dk, Dv).
 
     ``records`` runs the records form of the scan: the sink carries a
     GdnRecords and the cache a pending replay of all S positions, so the

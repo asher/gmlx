@@ -1,9 +1,13 @@
 """Attention for training with bounded memory.
 
-Under gradient tracing, MLX runs ``mx.fast.scaled_dot_product_attention``
-through its unfused ops for both the forward and the backward, and the
-backward needs the full ``[B, H, T, T]`` softmax of every layer, which
-stays on the gradient tape until the step evaluates. ``blocked_attention``
+Where MLX differentiates ``mx.fast.scaled_dot_product_attention`` through
+its unfused ops, the backward needs the full ``[B, H, T, T]`` softmax of
+every layer, which stays on the gradient tape until the step evaluates.
+MLX 0.32.3 takes that path for every training call. MLX 0.32.5 takes it
+for a call with an array mask, a shape without a fused kernel or a CPU
+stream, and its fused GPU backward, which keeps a log-sum-exp per row,
+for the others (see below for the calls that backward raises on).
+``blocked_attention``
 computes the same attention over blocks of query rows inside an
 ``mx.custom_function``: the forward keeps the output and one float32
 log-sum-exp per row, and the backward recomputes each block's
@@ -22,7 +26,10 @@ positional scores that depend on parameters as the mask.
 Attention sinks are not supported by ``blocked_attention``. A training call
 with sinks takes ``unfused_attention``, MLX's unfused ops written out, so
 its gradient is autodiff of those ops. MLX 0.32.5 picks its fused GPU
-backward by dtype alone, and that backward raises on sinks.
+backward by dtype alone, and that backward raises on sinks. With
+``GMLX_TRAIN_BLOCKED_ATTN=0``, a training call of 8 queries or fewer takes
+``unfused_attention`` too: MLX 0.32.5 runs those on its vector kernels,
+which give no log-sum-exp, and its backward raises there.
 """
 from __future__ import annotations
 
@@ -33,6 +40,17 @@ from gmlx.upstream.patching import link, wrapped_with
 
 _BLOCK = 256
 _FLAG = "_gmlx_training_attention"
+# The most queries MLX's vector SDPA kernels take. They give no log-sum-exp,
+# so MLX 0.32.5's backward raises on them.
+_VECTOR_QUERIES = 8
+
+
+def vector_queries(queries) -> bool:
+    """Whether ``queries`` has ``_VECTOR_QUERIES`` queries or fewer, the
+    lengths MLX's vector kernels serve, which give no log-sum-exp. It checks
+    the query count only, not the head dim, the mask or the stream, so a
+    longer call costs one comparison."""
+    return queries.shape[-2] <= _VECTOR_QUERIES
 
 
 def _prep_mask(mask, Tq: int, Tk: int):
@@ -231,8 +249,10 @@ def install_training_attention(model, *, block: int = _BLOCK):
     (the mlx-lm and mlx-vlm seam every stock attention calls) and returns
     a function that restores them. A training call with attention sinks
     takes ``unfused_attention`` instead, with ``GMLX_TRAIN_BLOCKED_ATTN=0``
-    too. Calls with a cache, made while the model is in eval mode or made
-    with ``GMLX_TRAIN_BLOCKED_ATTN=0`` without sinks, take the original path.
+    too. With ``GMLX_TRAIN_BLOCKED_ATTN=0``, a training call of 8 queries or
+    fewer (``vector_queries``) takes ``unfused_attention`` and a longer one
+    without sinks the original path. Calls with a cache or made while the
+    model is in eval mode take the original path.
 
     The restore takes out each layer that is still on top. A layer that
     another installer wrapped since stays under that wrap, spent: it drops
@@ -265,6 +285,9 @@ def install_training_attention(model, *, block: int = _BLOCK):
                     if env_bool("GMLX_TRAIN_BLOCKED_ATTN", True):
                         return blocked_attention(queries, keys, values, scale=scale,
                                                  mask=mask, block=block)
+                    if vector_queries(queries):
+                        return unfused_attention(queries, keys, values, scale=scale,
+                                                 mask=mask)
                 return orig(queries, keys, values, cache, scale, mask,
                             *(() if sinks is None else (sinks,)), **kw)
             return link(sdpa, orig, _FLAG)

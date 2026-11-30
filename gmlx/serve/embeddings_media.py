@@ -96,7 +96,7 @@ def _audio(ref: MediaRef, options: proc.Options, max_tokens: int) -> proc.Audio:
 def _video(ref: MediaRef) -> proc.Video:
     from gmlx._vendor.mlx_vlm.utils import VideoSampling
 
-    from . import media_decode, media_sinks
+    from . import media_decode, media_programs, media_sinks
 
     sampling = VideoSampling(fps=proc.VIDEO_FPS, max_frames=proc.VIDEO_MAX_FRAMES)
 
@@ -119,7 +119,7 @@ def _video(ref: MediaRef) -> proc.Video:
     else:
         data = _bytes(ref)
         media_sinks._check_container(data, ref.field)
-        with media_sinks._private_file(data, ".video") as path:
+        with media_programs.private_file(data, ".video") as path:
             frames, _ = read(path)
     return proc.Video(np.ascontiguousarray(frames.transpose(0, 2, 3, 1)))
 
