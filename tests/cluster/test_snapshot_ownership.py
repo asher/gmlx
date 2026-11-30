@@ -195,6 +195,74 @@ def test_a_new_snapshot_takes_the_oldest_unused_one_and_its_reply_names_it(follo
     assert entry.snapshot_bytes == sum(before.values())
 
 
+def test_a_copy_of_a_restored_copy_counts_until_it_runs(follower):
+    """A copy of a restored copy that no request has run on yet, as a
+    deepcopy of a restored cache makes, is no request's cache either: it
+    counts from its clone, and leaves the count once it is reserved."""
+    f = follower
+    seg, entry = _ref(f)
+    row = _live(seg, entry)                  # held: its stand-in frees it at its end
+    snap = _snap(f, row[2].handle)
+    copy = f.link.request(Op.CACHE_CLONE, handle=snap,
+                          meta={"snapshot": False}).meta["handle"]
+    again = f.link.request(Op.CACHE_CLONE, handle=copy,
+                           meta={"snapshot": False}).meta["handle"]
+    priced = _priced(entry)
+    assert set(priced) == {snap, copy, again} and priced[again] > 0
+    assert entry.snapshot_bytes == sum(priced.values())
+    f.link.request(Op.CACHE_RESERVE, handle=again, meta={"tokens": 8})
+    assert set(_priced(entry)) == {snap, copy}
+    assert entry.snapshot_bytes == priced[snap] + priced[copy]
+
+
+def test_a_batch_snapshot_is_refused_before_its_room_is_counted(follower):
+    """The prefix cache's clone helper takes one row, so a snapshot of a
+    batch of two is refused before any room is counted: nothing is
+    priced, and no older snapshot is taken for it."""
+    f = follower
+    seg, entry = _ref(f)
+    row = _live(seg, entry)
+    snap = _snap(f, row[2].handle)
+    hb = f.link.request(Op.CACHE_MAKE, model=seg.mid,
+                        meta={"batch": True, "left_padding": [0, 0]}).meta["handle"]
+    _fill(entry, hb, rows=2, tokens=5)
+    before = _priced(entry)
+    f.pool._budget = f.pool._resident_bytes()   # room only by taking the older one
+    with pytest.raises(ClusterRemoteError) as e:
+        _snap(f, hb)
+    assert e.value.status == Status.E_REFUSED and "evicted" not in (e.value.meta or {})
+    assert _priced(entry) == before == {snap: before[snap]}
+    assert entry.snapshot_bytes == before[snap] and f.pool.snapshot_pending() == 0
+
+
+def test_a_snapshot_taken_that_runs_before_its_drop_is_kept_and_not_named(follower,
+                                                                         monkeypatch):
+    """The governor takes a restored copy that is no request's cache yet,
+    and a request reserves it before the segment's thread drops it: the
+    drop keeps it, names only the snapshot it dropped, and none of the
+    bytes taken stay pending."""
+    f = follower
+    seg, entry = _ref(f)
+    row = _live(seg, entry)
+    snap = _snap(f, row[2].handle)
+    copy = f.link.request(Op.CACHE_CLONE, handle=snap,
+                          meta={"snapshot": False}).meta["handle"]
+    host = entry.segment
+    taken: list = []
+    monkeypatch.setattr(host, "drop_snapshots", taken.append)
+    assert f.pool.evict_snapshots(1 << 40) == sum(_priced(entry).values())
+    assert entry.snapshot_bytes == 0 and f.pool.snapshot_pending() > 0
+    f.link.request(Op.CACHE_RESERVE, handle=copy, meta={"tokens": 8})
+    (victims,) = taken
+    assert sorted(h for h, _n in victims) == sorted([snap, copy])
+    type(host).drop_snapshots(host, victims)           # the drop it queued runs now
+    host.call(lambda: None)
+    assert f.link.stat().meta["evicted"] == [snap]
+    assert host.call(lambda: copy in host.held and host.held[copy].live)
+    assert f.pool.snapshot_pending() == 0 and entry.snapshot_bytes == 0
+    f.link.request(Op.CACHE_RESERVE, handle=copy, meta={"tokens": 16})   # still held
+
+
 def test_the_pool_books_snapshots_oldest_first_all_or_none():
     """Two segments' snapshots in one book: the oldest landed ones of
     either go, the source and one whose clone runs never do, and a booking
