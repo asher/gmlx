@@ -492,10 +492,14 @@ class Listener:
         except Exception:  # a handler bug must not take the listener down
             _log.exception("cluster: connection from %s failed", conn.peer)
         finally:
+            # The end hooks run before the connection leaves the tables, so
+            # a stop that waits for its thread waits for them too.
             conn.close()
-            self._forget(conn)
-            if session is not None:
-                self._session_ended(session)
+            try:
+                if session is not None:
+                    self._session_ended(session)
+            finally:
+                self._forget(conn)
 
     def _session_ended(self, s: Session) -> None:
         for fn in list(self._enders):

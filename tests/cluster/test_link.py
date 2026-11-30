@@ -41,6 +41,32 @@ def test_a_paired_link_answers_ping_and_stat(nodes):
     assert link.closed
 
 
+def test_a_links_end_hooks_run_while_its_connection_is_still_counted(nodes):
+    """A stop, or a wait for every connection, waits for the end hooks of
+    the links that ended too: the connection leaves the listener's tables
+    after its hooks."""
+    a, b = nodes
+    entered, gate = threading.Event(), threading.Event()
+
+    def ender(s):
+        entered.set()
+        gate.wait(30)
+    b.listener.on_session_end(ender)
+    link = a.link_to(b)
+    link.ping()
+    link.bye()
+    try:
+        assert entered.wait(30)
+        with b.listener._conns_lock:
+            threads = list(b.listener._conns.values())
+        assert len(threads) == 1 and threads[0].is_alive()
+    finally:
+        gate.set()
+    b.settle()
+    with b.listener._conns_lock:
+        assert not b.listener._conns
+
+
 def test_requests_from_two_threads_each_get_their_own_reply(nodes):
     a, b = nodes
     b.listener.handle(Op.LEDGER, lambda s, req: req.reply(meta={"i": req.meta["i"]}))
