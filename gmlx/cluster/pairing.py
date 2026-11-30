@@ -19,6 +19,7 @@ from __future__ import annotations
 
 import contextlib
 import copy
+import errno
 import fcntl
 import hashlib
 import hmac
@@ -26,6 +27,7 @@ import json
 import os
 import re
 import secrets
+import stat
 import time
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
@@ -41,6 +43,15 @@ PENDING_MAX = 4
 # How long a claimed or settled pending document outlives its expiry, for
 # the command that waits on it to read the outcome.
 PENDING_GRACE_S = 60.0
+# The largest file each kind can be. A pending document holds a key, three
+# times, a node name and an error text cut to PENDING_ERROR_CHARS, which
+# is at most 12 bytes a character as JSON writes it. peers.json holds about
+# 350 bytes a peer, so this is room for some 3000; node.json holds an id
+# and a time.
+PENDING_DOC_MAX = 16 << 10
+PENDING_ERROR_CHARS = 1000
+PEERS_FILE_MAX = 1 << 20
+NODE_FILE_MAX = 4 << 10
 
 _SCRYPT = {"n": 1 << 14, "r": 8, "p": 1, "dklen": 32}
 _DOMAIN = b"gmlx-cluster-v1"
@@ -154,6 +165,37 @@ def _write_private(path: Path, text: str) -> None:
         raise
 
 
+def _read_capped(path: Path, cap: int) -> bytes | None:
+    """The bytes of a regular file of at most ``cap`` bytes, or None when
+    there is no file. A symbolic link, a FIFO, a device or a larger file
+    is refused with PairingError: none is followed, waited on or read
+    whole."""
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except FileNotFoundError:
+        return None
+    except OSError as e:
+        if e.errno == errno.ELOOP:
+            raise PairingError(f"{path} is a symbolic link; remove it and pair again") \
+                from None
+        raise PairingError(f"cannot read {path}: {e}") from None
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise PairingError(f"{path} is not a regular file; remove it and pair again")
+        chunks, n = [], 0
+        while chunk := os.read(fd, cap + 1 - n):
+            chunks.append(chunk)
+            n += len(chunk)
+            if n > cap:
+                raise PairingError(f"{path} is larger than {cap} bytes; remove it and "
+                                   "pair again")
+    except OSError as e:
+        raise PairingError(f"cannot read {path}: {e}") from None
+    finally:
+        os.close(fd)
+    return b"".join(chunks)
+
+
 class ClusterHome:
     """This Mac's node id, its peers and a pending pairing, in one folder."""
 
@@ -161,6 +203,8 @@ class ClusterHome:
         self.path = Path(path) if path is not None else default_home()
         # (stat key, rows or the error) of the last peers.json read.
         self._peers_cache: tuple | None = None
+        # (stat key of the pending folder, its documents) of the last listing.
+        self._pending_cache: tuple | None = None
 
     @property
     def peers_path(self) -> Path:
@@ -200,26 +244,23 @@ class ClusterHome:
             fcntl.flock(fd, fcntl.LOCK_UN)
             os.close(fd)
 
-    def _read_json(self, path: Path, default):
-        try:
-            text = path.read_text()
-        except FileNotFoundError:
+    def _read_json(self, path: Path, default, cap: int):
+        data = _read_capped(path, cap)
+        if data is None:
             return default
-        except OSError as e:
-            raise PairingError(f"cannot read {path}: {e}") from None
         try:
-            return json.loads(text)
-        except ValueError as e:
+            return json.loads(data.decode("utf-8"))
+        except (ValueError, RecursionError) as e:   # bytes that are not UTF-8 included
             raise PairingError(f"{path} is not JSON ({e}); remove it and pair again") from None
 
     def node_id(self) -> str:
         """This Mac's node id, made on first use, and made again when the
         stored one is not of the issued form."""
-        doc = self._read_json(self.node_path, None)
+        doc = self._read_json(self.node_path, None, NODE_FILE_MAX)
         if isinstance(doc, dict) and is_node_id(doc.get("node_id")):
             return doc["node_id"]
         with self.locked():
-            doc = self._read_json(self.node_path, None)
+            doc = self._read_json(self.node_path, None, NODE_FILE_MAX)
             if isinstance(doc, dict) and is_node_id(doc.get("node_id")):
                 return doc["node_id"]
             node_id = secrets.token_hex(16)
@@ -241,7 +282,8 @@ class ClusterHome:
         stamp = (st.st_dev, st.st_ino, st.st_mtime_ns, st.st_size)
         if self._peers_cache is None or self._peers_cache[0] != stamp:
             try:
-                rows = self._parse_peers(self._read_json(self.peers_path, {"peers": []}))
+                rows = self._parse_peers(self._read_json(self.peers_path, {"peers": []},
+                                                         PEERS_FILE_MAX))
             except PairingError as e:
                 rows = e
             self._peers_cache = (stamp, rows)
@@ -338,7 +380,8 @@ class ClusterHome:
     # `claimed` before it stores, then writes the outcome into it, `paired`
     # (the node id) or `error` (why the store failed). The command that
     # wrote it reads that and removes it. Every change is made under the
-    # folder lock. A pending.json of an earlier gmlx is never read.
+    # folder lock, and replaces the file. A pending.json of an earlier gmlx
+    # is never read.
     @staticmethod
     def _taken(doc: dict) -> bool:
         return "claimed" in doc or _settled(doc)
@@ -358,7 +401,7 @@ class ClusterHome:
                 continue                 # a write in progress
             path = self.pending_dir / n
             try:
-                doc = _pending_doc(self._read_json(path, None))
+                doc = _pending_doc(self._read_json(path, None, PENDING_DOC_MAX))
             except PairingError:
                 doc = None
             if doc is None or n != f"{self.pending_id(bytes.fromhex(doc['key']))}.json" \
@@ -385,32 +428,56 @@ class ClusterHome:
     def read_pending(self, key: bytes) -> dict | None:
         """The key's document as written, its claim and outcome included,
         or None."""
-        doc = _pending_doc(self._read_json(self.pending_file(key), None))
+        doc = _pending_doc(self._read_json(self.pending_file(key), None, PENDING_DOC_MAX))
         return doc if doc is not None and doc["key"] == key.hex() else None
+
+    def _pending_stamp(self) -> tuple | None:
+        try:
+            st = os.stat(self.pending_dir)
+        except FileNotFoundError:
+            return None
+        except OSError as e:
+            raise PairingError(f"cannot read {self.pending_dir}: {e}") from None
+        return st.st_dev, st.st_ino, st.st_mtime_ns, st.st_size
 
     def pending_keys(self) -> list[tuple[bytes, str | None]]:
         """``(key, name)`` of each pairing waiting to be taken: not expired,
-        not claimed, no outcome."""
-        with self.locked():
-            docs = self._pending_docs()
+        not claimed, no outcome. The folder is listed again, under the
+        lock, only when it changed, so a joiner's HELLO costs one stat;
+        a claim checks its document again under the lock."""
+        stamp = self._pending_stamp()
+        if stamp is None:
+            self._pending_cache = None
+            return []
+        if self._pending_cache is None or self._pending_cache[0] != stamp:
+            with self.locked():
+                docs = self._pending_docs()
+                stamp = self._pending_stamp()   # after the sweep; writers wait on the lock
+            self._pending_cache = (stamp, docs)
         now = time.time()
         out = []
-        for doc in docs:
+        for doc in self._pending_cache[1]:
             if not self._taken(doc) and doc["expires"] >= now:
                 name = doc.get("name")
                 out.append((bytes.fromhex(doc["key"]), name if isinstance(name, str) else None))
         return out
 
-    def claim_pending(self, key: bytes) -> bool:
-        """Mark the key's document claimed, while it has not expired and no
-        listener has claimed it; False, and nothing written, otherwise."""
+    def claim_pending(self, key: bytes) -> str | None:
+        """Mark the key's document claimed, at the time it is claimed.
+        None once it is; otherwise, with nothing written, why not: "taken"
+        when a listener claimed it first, "expired", or "withdrawn" when
+        its command took it back."""
         with self.locked():
             doc = self.read_pending(key)
-            if doc is None or self._taken(doc) or doc["expires"] < time.time():
-                return False
+            if doc is None:
+                return "withdrawn"
+            if self._taken(doc):
+                return "taken"
+            if doc["expires"] < time.time():
+                return "expired"
             _write_private(self.pending_file(key),
                            json.dumps({**doc, "claimed": time.time()}) + "\n")
-        return True
+        return None
 
     def release_pending(self, key: bytes) -> None:
         """Take back a claim whose pairing was not stored, so the code
@@ -422,10 +489,12 @@ class ClusterHome:
                 _write_private(self.pending_file(key), json.dumps(doc) + "\n")
 
     def settle_pending(self, key: bytes, outcome: dict) -> bool:
-        """Write ``outcome`` into the key's claimed document; False, and
-        nothing written, when there is none. When that write fails the
-        document is removed, so the key is never taken twice, and the
-        error is raised."""
+        """Write ``outcome`` into the key's claimed document, an error text
+        cut to PENDING_ERROR_CHARS; False, and nothing written, when there
+        is none. When that write fails the document is removed, so the key
+        is never taken twice, and the error is raised."""
+        if isinstance(outcome.get("error"), str):
+            outcome = {**outcome, "error": outcome["error"][:PENDING_ERROR_CHARS]}
         with self.locked():
             doc = self.read_pending(key)
             if doc is None or "claimed" not in doc or _settled(doc):
@@ -456,12 +525,13 @@ def _settled(doc: dict) -> bool:
 
 
 def _pending_doc(doc) -> dict | None:
-    """A pending document of the written form, ``expires`` a float, or
-    None."""
+    """A pending document of the written form, ``expires`` and any
+    ``claimed`` floats, or None."""
     if not isinstance(doc, dict) or not isinstance(doc.get("key"), str) \
             or not _HEX64.fullmatch(doc["key"]):
         return None
-    expires = doc.get("expires")
-    if isinstance(expires, bool) or not isinstance(expires, (int, float)):
+    times = {k: doc[k] for k in ("expires", "claimed") if k in doc}
+    if "expires" not in times or any(isinstance(v, bool) or not isinstance(v, (int, float))
+                                     for v in times.values()):
         return None
-    return {**doc, "expires": float(expires)}
+    return {**doc, **{k: float(v) for k, v in times.items()}}

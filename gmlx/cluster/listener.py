@@ -52,6 +52,13 @@ PREAUTH_MAX = 8
 PREAUTH_PER_SOURCE = 2
 # The most often the listener logs those closes; each line has a count.
 DROP_LOG_EVERY_S = 60.0
+# How long a retried start binds the addresses an earlier start looked up,
+# so a command that retries the port every half second does not run
+# networksetup and ifconfig each time.
+TARGETS_TTL_S = 30.0
+# Why a handed pairing's claim is refused, by what claim_pending says.
+_CLAIM_REFUSALS = {"taken": "another Mac took the pairing code first",
+                   "expired": "the pairing code expired"}
 
 # (meta, stats) for a STAT reply.
 StatProvider = Callable[[], "tuple[dict, protocol.Stats]"]
@@ -182,6 +189,8 @@ class Listener:
         self.paired_record: pairing.PeerRecord | None = None
         self.pair_error: str | None = None
         self._mine: dict | None = None
+        # (when, what) bind_targets gave the last start.
+        self._targets: tuple[float, list[tuple[str, str | None]]] | None = None
 
     # Setup.
 
@@ -200,9 +209,10 @@ class Listener:
         self.paired_record = None
         self.pair_error = None
 
-    def start(self, *, quiet: bool = False) -> bool:
-        """Bind and serve. False when the port is taken, which ``quiet``
-        does not log."""
+    def start(self, *, retry: bool = False) -> bool:
+        """Bind and serve. False when the port is taken. A ``retry`` does
+        not log that, and binds the addresses the last start looked up
+        while they are younger than TARGETS_TTL_S."""
         if self.active:
             return True
         if self._want is not None:
@@ -214,7 +224,7 @@ class Listener:
             want = [(h, None) for h in self._want]
         else:
             try:
-                want = bind_targets(self.bind)
+                want = self._bind_targets(retry)
             except ValueError as e:
                 self.refusal = f"{e}; the cluster is off in this process"
                 _log.warning(self.refusal)
@@ -228,7 +238,7 @@ class Listener:
                     self.refusal = (f"cluster port {port} is in use on {host}, by another "
                                     "gmlx serve or cluster command; the cluster is off in "
                                     "this process")
-                    (_log.debug if quiet else _log.warning)(self.refusal)
+                    (_log.debug if retry else _log.warning)(self.refusal)
                     self._close_sockets()
                     return False
                 _log.info("cluster: cannot listen on %s port %s: %s", host, port, e)
@@ -252,6 +262,13 @@ class Listener:
             t.start()
             self._threads.append(t)
         return True
+
+    def _bind_targets(self, reuse: bool) -> list[tuple[str, str | None]]:
+        now = time.monotonic()
+        if not (reuse and self._targets is not None
+                and now - self._targets[0] < TARGETS_TTL_S):
+            self._targets = (now, bind_targets(self.bind))
+        return self._targets[1]
 
     def _close_sockets(self) -> None:
         with self._sockets_lock:
@@ -552,21 +569,23 @@ class Listener:
         """Store a pairing that passed both checks, then answer OK, so the
         joiner stores it only once this Mac has. A store that fails is
         refused with E_INTERNAL and its reason, and an OK that does not go
-        out takes the store back. The waiting command learns the outcome
-        from ``paired`` and ``pair_error``, or, for a pairing ``handed``
-        over in the pending folder, from its document, which is claimed
-        first: one its command withdrew is refused."""
+        out takes the store back. The code can be proved again only once
+        that take-back is written; otherwise the pairing ends with the
+        error. The waiting command learns the outcome from ``paired`` and
+        ``pair_error``, or, for a pairing ``handed`` over in the pending
+        folder, from its document, which is claimed first: one its command
+        withdrew, or another listener claimed, is refused."""
         if handed:
             try:
-                claimed = self.home.claim_pending(key)
+                why_not = self.home.claim_pending(key)
             except (pairing.PairingError, OSError) as e:
                 why = f"{self.name} could not claim the pairing: {e}"
                 _log.warning("cluster: refused %s: %s", who, why)
                 self._refuse(conn, info, Status.E_INTERNAL, why)
                 return
-            if not claimed:
-                self._refuse_logged(conn, info, Status.E_AUTH,
-                                    "the pairing code was withdrawn", who)
+            if why_not is not None:
+                self._refuse_logged(conn, info, Status.E_AUTH, _CLAIM_REFUSALS.get(
+                    why_not, "the pairing code was withdrawn"), who)
                 return
         try:
             rec, old = self._store_pairing(conn, theirs, key, nonce_c, nonce_s, alias)
@@ -582,9 +601,18 @@ class Listener:
         try:
             self._send(conn, info.reply())
         except ClusterLinkError:
-            self._unstore_pairing(rec, old)
-            if handed:
-                self._release(key)
+            left = self._unstore_pairing(rec, old)
+            if left is None:
+                if handed:
+                    self._release(key)
+            else:
+                why = (f"{self.name} stored the pairing, its answer did not reach the other "
+                       f"Mac, and it could not take the pairing back: {left}")
+                if handed:
+                    self._settle(key, {"error": why})
+                else:
+                    self._pair_key = None
+                    self.pair_error = why
             raise
         conn.close()
         _log.warning("cluster: paired with %s", rec.name)
@@ -631,11 +659,13 @@ class Listener:
         return rec, old
 
     def _unstore_pairing(self, rec: pairing.PeerRecord, old: pairing.PeerRecord | None
-                         ) -> None:
+                         ) -> str | None:
         """Put the peer store back as it was before ``rec``, while it still
-        holds ``rec``."""
+        holds ``rec``. None once that is written; otherwise what this Mac
+        keeps instead, which is logged too."""
         try:
-            self.home.revert_peer(rec, old)
+            if self.home.revert_peer(rec, old):
+                return None
         except (pairing.PairingError, OSError) as e:
             left = (f"this Mac keeps the new key for {rec.name}, which that Mac did not "
                     "store; pair the two Macs again" if old is not None else
@@ -643,6 +673,11 @@ class Listener:
                     f"`gmlx cluster remove {rec.name}`")
             _log.warning("cluster: could not take back the pairing with %s (%s); %s",
                          rec.name, e, left)
+            return left
+        left = (f"the record for {rec.name} changed in the store meanwhile; `gmlx cluster "
+                "status` shows what this Mac keeps")
+        _log.warning("cluster: did not take back the pairing with %s: %s", rec.name, left)
+        return left
 
     def _serve_session(self, s: Session) -> None:
         conn = s.conn

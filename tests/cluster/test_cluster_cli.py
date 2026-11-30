@@ -193,8 +193,8 @@ def _spy_waits(monkeypatch, codes):
     starts, handed = queue.Queue(), queue.Queue()
 
     class Spy(listener.Listener):
-        def start(self, *, quiet=False):
-            ok = super().start(quiet=quiet)
+        def start(self, *, retry=False):
+            ok = super().start(retry=retry)
             starts.put((self, ok))
             return ok
     real = pairing.ClusterHome.write_pending
@@ -416,6 +416,51 @@ def test_a_handed_code_nobody_proves_ends_in_one_line(make_node, monkeypatch, tm
     assert _no_docs(a.home) and a.home.peers() == []
 
 
+def test_a_claim_whose_listener_never_says_is_reported_at_its_deadline(make_node,
+                                                                       monkeypatch,
+                                                                       tmp_path, capsys):
+    """A listener claims the code and is gone before it writes the
+    outcome: once two handshake deadlines have passed since the claim, the
+    command reports it at the next look, not at the code's expiry."""
+    a = make_node("alpha")
+    serve = a.listen()
+    _, handed = _spy_waits(monkeypatch, ["K7QD2MX9PT"])
+    late = [0.0]
+    monkeypatch.setattr(cli, "time", types.SimpleNamespace(
+        time=lambda: time.time() + late[0], monotonic=time.monotonic))
+    looks = []
+
+    def pause(seconds):
+        assert not looks, "the command waited on past the claim's deadline"
+        looks.append(1)
+        assert a.home.claim_pending(handed.get_nowait()) is None
+        late[0] = 2 * link.CONTROL_TIMEOUT_S + 1
+    monkeypatch.setattr(cli, "_pause", pause)
+    _as(monkeypatch, a)
+    rc = cli.cmd_cluster(["pair", "--port", str(serve.port), "--config", _config(tmp_path)])
+    assert rc == 1 and capsys.readouterr().err.splitlines()[-1] == f"error: {cli.UNSAID}"
+    assert a.home.peers() == []
+
+
+def test_a_waiting_pair_retries_the_port_without_looking_up_the_bridge_each_time(
+        make_node, monkeypatch, tmp_path, capsys):
+    a = make_node("alpha")
+    serve = a.listen()
+    starts, _ = _spy_waits(monkeypatch, ["K7QD2MX9PT"])
+    lookups = []
+    monkeypatch.setattr(discovery, "thunderbolt_bridge", lambda: lookups.append(1))
+
+    def pause(seconds):
+        if starts.qsize() > 3:                  # the first start and three retries
+            raise KeyboardInterrupt
+    monkeypatch.setattr(cli, "_pause", pause)
+    _as(monkeypatch, a)
+    rc = cli.cmd_cluster(["pair", "--port", str(serve.port), "--config", _config(tmp_path)])
+    assert rc == 130 and starts.qsize() == 4
+    assert [ok for _, ok in list(starts.queue)] == [False] * 4
+    assert len(lookups) == 1
+
+
 def test_each_state_of_a_handed_pairing_reads_as_its_outcome(make_node, monkeypatch):
     """What the waiting command prints for each state of its document, and
     what it takes back as it stops."""
@@ -425,23 +470,32 @@ def test_each_state_of_a_handed_pairing_reads_as_its_outcome(make_node, monkeypa
                                             key="00" * 32, host="127.0.0.1"))
     key = b"k" * 32
     doc = {"key": key.hex(), "expires": time.time() + 600, "name": None}
-    took = {**doc, "claimed": 1.0}
+    took = {**doc, "claimed": time.time()}
     assert cli._outcome(home, None) == cli.GONE
     assert cli._outcome(home, doc) is None and cli._outcome(home, took) is None
     assert cli._outcome(home, {**took, "paired": peer.node_id}).name == "beta"
     assert cli._outcome(home, {**took, "paired": "f" * 32}) == (
         "the pairing with node ffffffff was stored and its record is gone since")
     assert cli._outcome(home, {**took, "error": "no\nroom"}) == "no\\nroom"
+    stale = {**doc, "claimed": time.time() - 2 * link.CONTROL_TIMEOUT_S - 1}
+    assert cli._outcome(home, stale) == cli.UNSAID
     # As it stops: an unclaimed code is taken back and nothing paired.
     home.write_pending(key, time.time() + 600)
     assert cli._take_back(home, key) is None and home.read_pending(key) is None
     # A claimed one is waited for, two handshake deadlines on a clock that
-    # jumps, and then left for its listener, which may still write.
+    # jumps, and then left for its listener, which may still write; a second
+    # Ctrl-C ends that wait.
     home.write_pending(key, time.time() + 600)
-    assert home.claim_pending(key)
+    assert home.claim_pending(key) is None
     ticks = iter(range(0, 1000, 4))
-    monkeypatch.setattr(cli, "time", types.SimpleNamespace(monotonic=lambda: next(ticks)))
+    monkeypatch.setattr(cli, "time", types.SimpleNamespace(time=time.time,
+                                                           monotonic=lambda: next(ticks)))
     monkeypatch.setattr(cli, "_pause", lambda seconds: None)
+    assert cli._take_back(home, key) == cli.UNSAID
+
+    def ctrl_c(seconds):
+        raise KeyboardInterrupt
+    monkeypatch.setattr(cli, "_pause", ctrl_c)
     assert cli._take_back(home, key) == cli.STILL_STORING
     assert home.settle_pending(key, {"paired": peer.node_id})
     assert cli._take_back(home, key).name == "beta" and home.read_pending(key) is None

@@ -288,6 +288,8 @@ def _join(a, home, ccfg) -> int:
 
 GONE = ("the listener that took this pairing did not say how it ended; its log says "
         "why, and `gmlx cluster status` shows whether it was stored")
+UNSAID = ("the listener that took this pairing did not say how it ended in time; its log "
+          "says why, and `gmlx cluster status` shows whether it was stored")
 STILL_STORING = ("the listener that took this pairing had not said how it ended when this "
                  "command stopped; `gmlx cluster status` shows whether it was stored")
 
@@ -300,12 +302,17 @@ def _pause(seconds: float) -> None:
 def _outcome(home, doc):
     """How a pairing this command handed over stands, from its pending
     document: None while it waits or is being stored, else the stored
-    peer record or the text of an error."""
+    peer record or the text of an error. A listener that claimed it says
+    how it ended within two handshake deadlines of the claim, or never."""
+    from .link import CONTROL_TIMEOUT_S
+
     if doc is None:
         return GONE
     if "error" in doc:
         return _said(doc["error"])
     if "paired" not in doc:
+        if "claimed" in doc and time.time() >= doc["claimed"] + 2 * CONTROL_TIMEOUT_S:
+            return UNSAID
         return None
     rec = home.find_id(str(doc["paired"]))
     return rec if rec is not None else (
@@ -315,8 +322,9 @@ def _outcome(home, doc):
 
 def _take_back(home, key: bytes):
     """Withdraw this command's handed pairing as it stops: None when no
-    listener had claimed it, else how the pairing ended, waited for up to
-    two handshake deadlines when a listener has claimed it but not said."""
+    listener had claimed it, else how the pairing ended, waited for when a
+    listener has claimed it but not said: up to two handshake deadlines
+    from the claim, and never longer than that from now."""
     from .link import CONTROL_TIMEOUT_S
 
     doc = home.withdraw_pending(key)
@@ -330,7 +338,7 @@ def _take_back(home, key: bytes):
                 home.withdraw_pending(key)
                 return got
             if time.monotonic() >= due:
-                return STILL_STORING
+                return UNSAID
             _pause(0.5)
             doc = home.read_pending(key)
     except KeyboardInterrupt:
@@ -404,7 +412,7 @@ def _wait(a, home, ccfg) -> int:
             doc = home.read_pending(key)
             got = _outcome(home, doc)
             if got is None and doc is not None and "claimed" not in doc and take_over \
-                    and lst.start(quiet=True):
+                    and lst.start(retry=True):
                 # The listener that held the port is gone: take the code
                 # back and wait on the port here, unless a listener has
                 # claimed it since.

@@ -5,7 +5,9 @@ from __future__ import annotations
 import errno
 import json
 import logging
+import os
 import stat
+import threading
 import time
 
 import pytest
@@ -239,9 +241,12 @@ def test_a_pairing_handed_over_in_the_pending_folder_is_honored(make_node):
     assert b.home.pending_keys() == [] and not lst.paired.is_set()
 
 
-def test_a_code_withdrawn_during_the_handshake_pairs_nothing(make_node, monkeypatch):
-    """The command stops (Ctrl-C, or its code expires) while a joiner is in
-    the handshake: the listener's claim finds no document and refuses."""
+@pytest.mark.parametrize("race", ["withdrawn", "taken"])
+def test_a_code_withdrawn_or_taken_during_the_handshake_pairs_nothing(make_node,
+                                                                    monkeypatch, race):
+    """While a joiner is in the handshake, the command stops (Ctrl-C, or
+    its code expires), or another joiner's listener claims the code: the
+    claim refuses, saying which."""
     a, b = make_node("alpha"), make_node("beta")
     lst = b.listen()
     key = pairing.pair_key("K7QD2MX9PT", b.home.node_id())
@@ -250,15 +255,21 @@ def test_a_code_withdrawn_during_the_handshake_pairs_nothing(make_node, monkeypa
 
     def check(mine, theirs, **kw):
         if mine.get("name") == "beta":          # the listener's own check
-            assert b.home.withdraw_pending(key) is not None
+            if race == "withdrawn":
+                assert b.home.withdraw_pending(key) is not None
+            else:
+                assert b.home.claim_pending(key) is None
         return real(mine, theirs, **kw)
     monkeypatch.setattr(identity, "version_refusal", check)
-    with pytest.raises(ClusterRemoteError, match="the pairing code was withdrawn") as e:
+    want = ("the pairing code was withdrawn" if race == "withdrawn"
+            else "another Mac took the pairing code first")
+    with pytest.raises(ClusterRemoteError, match=want) as e:
         pair_with(TcpTransport(), LOOPBACK, lst.port, "K7QD2MX9PT", mine=a.mine())
     b.settle()
     assert e.value.status == Status.E_AUTH
     assert b.home.peers() == [] and a.home.peers() == []
-    assert b.home.read_pending(key) is None
+    doc = b.home.read_pending(key)
+    assert doc is None if race == "withdrawn" else ("claimed" in doc and "paired" not in doc)
 
 
 def test_a_handed_pairing_whose_ok_does_not_go_out_can_be_proved_again(make_node,
@@ -283,6 +294,48 @@ def test_a_handed_pairing_whose_ok_does_not_go_out_can_be_proved_again(make_node
     pair_with(TcpTransport(), LOOPBACK, lst.port, "K7QD2MX9PT", mine=a.mine())
     b.settle()
     assert b.home.read_pending(key)["paired"] == a.home.node_id()
+
+
+@pytest.mark.parametrize("handed", [True, False])
+def test_a_pairing_not_taken_back_ends_with_the_error_and_spends_the_code(make_node,
+                                                                         monkeypatch,
+                                                                         handed):
+    """The OK does not go out and the disk refuses the take-back too: the
+    pairing ends with that error, and no second joiner can prove the code
+    while this Mac keeps the first one's key."""
+    a, b, c = make_node("alpha"), make_node("beta"), make_node("gamma")
+    lst = b.listen()
+    key = pairing.pair_key("K7QD2MX9PT", b.home.node_id())
+    if handed:
+        b.home.write_pending(key, time.time() + 600)
+    else:
+        lst.expect_pairing(key, time.time() + 600)
+    real = lst._send
+
+    def send(conn, frame):
+        if frame.op == P.Op.AUTH | P.REPLY and not frame.meta:
+            conn.hang_up()
+            raise ClusterLinkError("the joiner is gone")
+        real(conn, frame)
+
+    def revert(self, rec, old):
+        raise OSError(errno.ENOSPC, "No space left on device")
+    monkeypatch.setattr(lst, "_send", send)
+    monkeypatch.setattr(pairing.ClusterHome, "revert_peer", revert)
+    with pytest.raises(ClusterLinkError):
+        pair_with(TcpTransport(), LOOPBACK, lst.port, "K7QD2MX9PT", mine=a.mine())
+    b.settle()
+    why = ("beta stored the pairing, its answer did not reach the other Mac, and it could "
+           "not take the pairing back: this Mac keeps a pairing with alpha that Mac did "
+           "not store; run `gmlx cluster remove alpha`")
+    if handed:
+        assert b.home.read_pending(key)["error"] == why
+    else:
+        assert lst.pair_error == why and not lst.paired.is_set()
+    monkeypatch.setattr(lst, "_send", real)
+    with pytest.raises(ClusterRemoteError, match="no pairing is waiting"):
+        pair_with(TcpTransport(), LOOPBACK, lst.port, "K7QD2MX9PT", mine=c.mine())
+    assert [p.name for p in b.home.peers()] == ["alpha"]
 
 
 def test_a_settle_that_finds_no_document_logs_one_line(make_node, monkeypatch, caplog):
@@ -329,6 +382,135 @@ def test_a_pending_json_of_an_earlier_gmlx_is_never_read(make_node):
          "expires": time.time() + 600, "name": None}))
     with pytest.raises(ClusterRemoteError, match="no pairing is waiting"):
         pair_with(TcpTransport(), LOOPBACK, lst.port, "K7QD2MX9PT", mine=a.mine())
+
+
+def _bad_file(path, kind) -> None:
+    """Put a file at ``path`` that no store file may be read as."""
+    if kind == "bytes":
+        path.write_bytes(b"\xff\xfe{}")
+    elif kind == "nesting":
+        path.write_text("[" * 20000 + "]" * 20000)
+    elif kind == "fifo":
+        os.mkfifo(path)
+    elif kind == "symlink":
+        path.symlink_to("/dev/zero")
+    else:                                       # a document past the size cap
+        path.write_text(json.dumps({"key": "ab" * 32, "expires": time.time() + 600,
+                                    "name": "x" * pairing.PENDING_DOC_MAX}))
+
+
+def _in_time(fn, path):
+    """``fn()`` in a thread: its result, or the exception it raised. Fails
+    the test, after letting it go, when it waits on a FIFO at ``path``."""
+    out = []
+
+    def run():
+        try:
+            out.append(fn())
+        except Exception as e:  # noqa: BLE001
+            out.append(e)
+    t = threading.Thread(target=run, daemon=True)
+    t.start()
+    t.join(30)
+    if t.is_alive():
+        os.close(os.open(path, os.O_WRONLY | os.O_NONBLOCK))
+        t.join(30)
+        pytest.fail(f"reading the store waited on the FIFO at {path}")
+    return out[0]
+
+
+@pytest.mark.parametrize("kind", ["bytes", "nesting", "fifo", "symlink", "oversized"])
+def test_a_bad_file_in_the_pending_folder_is_swept_and_pairing_goes_on(make_node, kind):
+    """Nothing in the pending folder is followed, waited on or read whole,
+    and what does not read as a document is removed, whether a joiner
+    proves a handed code or the listener's own."""
+    a, b, c = make_node("alpha"), make_node("beta"), make_node("gamma")
+    lst = b.listen()
+    handed = pairing.pair_key("K7QD2MX9PT", b.home.node_id())
+    b.home.write_pending(handed, time.time() + 600)
+    bad = b.home.pending_dir / ("ab" * 16 + ".json")
+    if kind == "oversized":
+        bad = b.home.pending_dir / f"{b.home.pending_id(bytes.fromhex('ab' * 32))}.json"
+    _bad_file(bad, kind)
+    assert _in_time(b.home.pending_keys, bad) == [(handed, None)]
+    assert not os.path.lexists(bad)
+    _bad_file(bad, kind)
+    lst.expect_pairing(pairing.pair_key("H4RW8NC3JV", b.home.node_id()), time.time() + 600)
+    pair_with(TcpTransport(), LOOPBACK, lst.port, "H4RW8NC3JV", mine=c.mine())
+    pair_with(TcpTransport(), LOOPBACK, lst.port, "K7QD2MX9PT", mine=a.mine())
+    b.settle()
+    assert {p.name for p in b.home.peers()} == {"alpha", "gamma"}
+    assert not os.path.lexists(bad)
+
+
+@pytest.mark.parametrize("which", ["node", "peers"])
+@pytest.mark.parametrize("kind", ["fifo", "symlink", "oversized"])
+def test_the_store_files_are_read_only_as_small_regular_files(tmp_path, which, kind):
+    home = pairing.ClusterHome(tmp_path)
+    home.node_id()
+    home.add_peer(_rec("n1", "studio"))
+    path = home.node_path if which == "node" else home.peers_path
+    path.unlink()
+    if kind == "oversized":
+        cap = pairing.NODE_FILE_MAX if which == "node" else pairing.PEERS_FILE_MAX
+        path.write_text(json.dumps({"node_id": "ab" * 16, "peers": [], "pad": "x" * cap}))
+        want = f"is larger than {cap} bytes"
+    else:
+        _bad_file(path, kind)
+        want = "is a symbolic link" if kind == "symlink" else "is not a regular file"
+    got = _in_time(home.node_id if which == "node" else home.peers, path)
+    assert isinstance(got, pairing.PairingError)
+    assert str(got) == f"{path} {want}; remove it and pair again"
+
+
+@pytest.mark.parametrize("kind", ["bytes", "nesting"])
+def test_a_damaged_peers_json_refuses_a_link_in_one_line(nodes, caplog, kind):
+    """Bytes that are not UTF-8, or JSON nested past what the parser takes,
+    read as a damaged store: the link is refused with that reason, and
+    the listener logs one line and no traceback."""
+    a, b = nodes
+    _bad_file(b.home.peers_path, kind)
+    with caplog.at_level(logging.INFO, logger="gmlx.cluster.listener"):
+        with pytest.raises(ClusterRemoteError, match=r"peers\.json is not JSON \(") as e:
+            a.link_to(b)
+        b.settle()
+    assert e.value.status == Status.E_AUTH
+    assert e.value.message.endswith("; remove it and pair again")
+    (rec,) = [r for r in caplog.records if r.name == "gmlx.cluster.listener"]
+    assert rec.levelno == logging.WARNING and rec.exc_info is None
+
+
+def test_a_settled_error_is_cut_so_its_document_stays_readable(tmp_path):
+    home = pairing.ClusterHome(tmp_path)
+    key = b"k" * 32
+    home.write_pending(key, time.time() + 600, name="m" * 63)
+    assert home.claim_pending(key) is None
+    assert home.settle_pending(key, {"error": "\U0001f4a5" * 5000})
+    doc = home.read_pending(key)
+    assert doc["error"] == "\U0001f4a5" * pairing.PENDING_ERROR_CHARS
+    assert home.pending_file(key).stat().st_size <= pairing.PENDING_DOC_MAX
+
+
+def test_a_joiners_hello_lists_the_pending_folder_only_when_it_changed(make_node,
+                                                                       monkeypatch):
+    a, b = make_node("alpha"), make_node("beta")
+    lst = b.listen()
+    b.home.write_pending(pairing.pair_key("K7QD2MX9PT", b.home.node_id()), time.time() + 600)
+    listings = []
+    real = pairing.ClusterHome._pending_docs
+
+    def counted(self):
+        listings.append(1)
+        return real(self)
+    monkeypatch.setattr(pairing.ClusterHome, "_pending_docs", counted)
+    for _ in range(3):
+        with pytest.raises(ClusterRemoteError, match="the pairing code does not match"):
+            pair_with(TcpTransport(), LOOPBACK, lst.port, "H4RW8NC3JV", mine=a.mine())
+    assert len(listings) == 1
+    b.home.withdraw_pending(pairing.pair_key("K7QD2MX9PT", b.home.node_id()))
+    with pytest.raises(ClusterRemoteError, match="no pairing is waiting"):
+        pair_with(TcpTransport(), LOOPBACK, lst.port, "K7QD2MX9PT", mine=a.mine())
+    assert len(listings) == 2
 
 
 def _rec(node_id, name):
@@ -410,9 +592,9 @@ def test_the_peer_store_is_read_again_only_when_it_changes(tmp_path, monkeypatch
     reads = []
     real = home._read_json
 
-    def counted(path, default):
+    def counted(path, default, cap):
         reads.append(path)
-        return real(path, default)
+        return real(path, default, cap)
     monkeypatch.setattr(home, "_read_json", counted)
     for _ in range(3):
         assert [p.name for p in home.peers()] == ["studio"]
