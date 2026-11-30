@@ -561,7 +561,7 @@ def _body_cap_bytes() -> float:
     limit = _NOTED_CACHE_LIMIT
     if not cap_follows_headroom() or limit is None:
         return legacy
-    room = _headroom_bytes()
+    room = _prefill_room()
     if room is None:
         return legacy
     cap = max(legacy, min(_HEADROOM_FRACTION * room, limit))
@@ -978,9 +978,9 @@ def headroom_bytes(m: float | None = None) -> float | None:
     (``capacity.wired_cap_bytes``, ``m`` its margin), and the buffer
     cache counts as used. Sampled fresh per call, never memoized. The one
     shared accounting: the governor, the prefill caps, the serve memory
-    trace, the load gate and the admission gate all read this. On the
-    engine thread of a split model it is the least of this figure and
-    each follower's last reported headroom (``gmlx.cluster.memory.floor``)."""
+    trace, the load gate and the admission gate all read this. It is this
+    Mac's alone; the prefill caps and the admission projection read it
+    through :func:`split_headroom_bytes`."""
     from gmlx.serve.capacity import cap_applies, wired_cap_bytes
 
     try:
@@ -1000,12 +1000,26 @@ def headroom_bytes(m: float | None = None) -> float | None:
         return None
     with _UNTRACKED_LOCK:
         build = _build_credit_locked(active)
-    # A split model's engine thread runs on its followers' memory too.
-    return cluster_floor(base - untracked_weight_bytes() + streamed_tracked_bytes()
-                         + build - active - cache)
+    return (base - untracked_weight_bytes() + streamed_tracked_bytes()
+            + build - active - cache)
 
 
 _headroom_bytes = headroom_bytes
+
+
+def split_headroom_bytes(m: float | None = None) -> float | None:
+    """:func:`headroom_bytes`, or on the engine thread of a split model the
+    least of it and each follower's last reported headroom
+    (``gmlx.cluster.memory.floor``): a prefill chunk and a join run on every
+    Mac of the split. What the prefill caps and the admission projection
+    read; the governor sheds and evicts on this Mac and reads its own."""
+    return cluster_floor(headroom_bytes() if m is None else headroom_bytes(m))
+
+
+def _prefill_room() -> float | None:
+    """The prefill caps' headroom: :func:`split_headroom_bytes` of the
+    ``_headroom_bytes`` hook."""
+    return cluster_floor(_headroom_bytes())
 
 
 def own_wired_bytes() -> float | None:
@@ -1134,7 +1148,7 @@ def _seed_cap_bytes() -> float:
             return max(0.1, float(env)) * 1e9
         except ValueError:
             pass
-    room = _headroom_bytes()
+    room = _prefill_room()
     if room is None:
         return _body_cap_bytes()
     return max(_body_cap_bytes(), _HEADROOM_FRACTION * room)
@@ -1230,7 +1244,7 @@ def moe_base_step(model, rows: int = 1) -> int | None:
             return None
     except Exception:
         return None
-    room = _headroom_bytes()
+    room = _prefill_room()
     if room is None or room < _MOE_WIDE_FLOOR_BYTES:
         return None
     return wide

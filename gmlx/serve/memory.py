@@ -590,7 +590,7 @@ def project_admission(gen, candidates):
     ``candidates`` are pending-queue tuples (uid, prompt, max_tokens, ...).
     """
     from gmlx.device import metal_value
-    from gmlx.gen.prefill_decay import headroom_bytes, score_transient_bytes
+    from gmlx.gen.prefill_decay import score_transient_bytes, split_headroom_bytes
 
     update_kv_rates(gen)
     rates = getattr(gen, "_kq_admit_kv_rates", None)
@@ -600,7 +600,7 @@ def project_admission(gen, candidates):
         rates = boot_kv_rates(getattr(gen, "model", None))
     if not rates:
         return None
-    head = headroom_bytes()
+    head = split_headroom_bytes()
     if head is None:
         return None
     cand_tokens = []

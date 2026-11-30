@@ -7,9 +7,12 @@ its layers. Each forward a follower runs answers with that Mac's report
 each follower. Two hooks read them, and neither changes a number without
 a split:
 
-- ``gmlx.gen.prefill_decay.headroom_bytes`` returns :func:`floor` of its
-  local figure: on the engine thread of a split model, the least of it and
-  the followers' headrooms; on every other thread, the local figure.
+- ``gmlx.gen.prefill_decay.split_headroom_bytes`` returns :func:`floor`
+  of this Mac's headroom: on the engine thread of a split model, the least
+  of it and the followers' headrooms; on every other thread, the local
+  figure. The prefill caps and the admission projection read it. The
+  governor reads ``headroom_bytes``, this Mac's alone, as it sheds and
+  evicts only here.
 - ``gmlx.serve.memory.project_admission`` passes its projection through
   :func:`worst_node`, which prices each follower's share of the new KV
   against that follower's headroom and returns the Mac with the least

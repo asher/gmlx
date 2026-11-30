@@ -476,10 +476,13 @@ Each FORWARD's reply carries the follower's headroom and the bytes of
 the segment's caches there. Two hooks read them, and neither changes a
 number without a split:
 
-- `prefill_decay.headroom_bytes` returns `memory.floor` of its local
-  figure: on the engine thread of a split model (the thread its forward
-  last ran on), the least of it and each follower's last headroom; on
-  any other thread, the local figure.
+- `prefill_decay.split_headroom_bytes` returns `memory.floor` of this
+  Mac's headroom: on the engine thread of a split model (the thread its
+  forward last ran on), the least of it and each follower's last
+  headroom; on any other thread, the local figure. The prefill caps and
+  the admission projection read it. The governor reads
+  `headroom_bytes`, this Mac's alone: it sheds and evicts only here, so
+  a short follower never makes it shed this Mac's rows or peer bytes.
 - `project_admission` passes its projection through `memory.worst_node`.
   Each follower that has reported is priced at its share of the new KV,
   the plan's KV bytes of its range per byte of this Mac's, plus the

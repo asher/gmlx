@@ -1,7 +1,8 @@
 """The two memory hooks of a split model. On its engine thread the
-headroom is the least of this Mac's and its followers', and an admission
-is judged on the Mac with the least room left; on every other thread, and
-with no split, both give the numbers they give without a cluster."""
+prefill caps read the least headroom of this Mac and its followers, and
+an admission is judged on the Mac with the least room left; the governor
+reads this Mac's own. On every other thread, and with no split, both
+give the numbers they give without a cluster."""
 from __future__ import annotations
 
 import threading
@@ -55,15 +56,42 @@ def test_the_floor_is_the_least_headroom_on_the_split_engine_thread_only(bound):
     assert memory.floor(1000) == 1000                 # the split is gone
 
 
-def test_headroom_bytes_runs_through_the_floor(bound, monkeypatch):
+def test_a_short_follower_moves_the_prefill_and_admission_reads_and_not_the_governors(
+        bound, monkeypatch):
+    """On the split engine thread the prefill caps and the admission
+    projection read the least headroom of the split's Macs. The governor
+    sheds and evicts on this Mac only, so it reads this Mac's own."""
+    import mlx.core as mx
+
+    import gmlx.serve.governor as gov
+    import gmlx.serve.memory as sm
+    from gmlx.stream import budget
+    from test_admit_gate import FakeGen, _pending
+
     monkeypatch.setattr(capacity, "cap_applies", lambda: False)
+    monkeypatch.setattr(capacity, "working_set_bytes", lambda: 64e9)
     monkeypatch.setattr(pd, "metal_value", lambda key: 64e9)
-    local = pd.headroom_bytes()
-    assert local is not None and local > 1e9
-    split = bound(_Split([("beta", 1.0, 1e9)]))
-    assert pd.headroom_bytes() == 1e9
-    assert _on_other_thread(pd.headroom_bytes) == pytest.approx(local, rel=0.01)
-    del split
+    monkeypatch.setattr(mx, "get_active_memory", lambda: 4e9)
+    monkeypatch.delenv("GMLX_MTP_SEED_SCORE_CAP_GB", raising=False)
+    g = FakeGen(rows=1)
+    sm.update_kv_rates(g)
+
+    def reads():
+        return {"split": pd.split_headroom_bytes(), "seed cap": pd._seed_cap_bytes(),
+                "admission": sm.project_admission(g, [_pending(2, 300, 200)])[1:],
+                "governor": gov._headroom_and_ws(0.05),
+                "governor tick": budget.governor_headroom_bytes(),
+                "local": pd.headroom_bytes()}
+    alone = reads()
+    assert alone["split"] == alone["local"] > 1e9
+    monkeypatch.setattr(g.model, "_gmlx_split", bound(_Split([("beta", 1.0, 1e6)])),
+                        raising=False)
+    short = reads()
+    for k in ("governor", "governor tick", "local"):
+        assert short[k] == alone[k], k
+    assert short["split"] == 1e6 and short["seed cap"] < alone["seed cap"]
+    assert short["admission"][0] == 1e6 and short["admission"][1].endswith(" on beta")
+    assert _on_other_thread(pd.split_headroom_bytes) == alone["local"]
 
 
 def test_an_admission_is_judged_on_the_mac_with_the_least_room(bound):
@@ -92,7 +120,7 @@ def test_the_gate_projects_a_split_models_join_on_the_mac_with_the_least_room(
     import gmlx.serve.memory as sm
     from test_admit_gate import FakeGen, _pending
 
-    monkeypatch.setattr(pd, "headroom_bytes", lambda: memory.floor(10e9))
+    monkeypatch.setattr(pd, "headroom_bytes", lambda: 10e9)
     g = FakeGen(rows=1)
     sm.update_kv_rates(g)
     projected, head, parts = sm.project_admission(g, [_pending(2, 300, 200)])

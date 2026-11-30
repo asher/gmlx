@@ -72,7 +72,7 @@ def prefill_plan(model, *, V: int, cap_gb: float = 4.0, floor: bool = False,
     base = _resolve_prefill_step(model, requested_trunk)[0] or 2048
     plan["trunk_base"] = int(base)
     mx.clear_cache()
-    hb = prefill_decay.headroom_bytes()
+    hb = prefill_decay.split_headroom_bytes()
     plan["headroom_gb"] = None if hb is None else hb / GB
     cfg = config
     if cfg is None:
