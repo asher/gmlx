@@ -7,7 +7,9 @@ from __future__ import annotations
 
 import asyncio
 import importlib
+import logging
 import os
+import threading
 from types import SimpleNamespace
 
 import pytest
@@ -91,6 +93,7 @@ def test_a_segments_file_is_looked_for_where_this_mac_keeps_models(tmp_path):
 
 def test_the_cluster_starts_with_the_server_and_stops_with_it(monkeypatch):
     seen: list = []
+    monkeypatch.setattr(sc, "_enabled", lambda cfg: True)
     monkeypatch.setattr(sc, "_start", lambda cfg: seen.append(("start", cfg)))
     monkeypatch.setattr(sc, "stop_cluster", lambda: seen.append(("stop",)))
     app = importlib.import_module("gmlx._vendor.mlx_vlm.server.app").app
@@ -105,3 +108,31 @@ def test_the_cluster_starts_with_the_server_and_stops_with_it(monkeypatch):
     finally:
         app.router.lifespan_context = original
     assert seen == [("start", "cfg"), ("serving",), ("stop",)]
+
+
+def test_with_no_peer_paired_the_server_starts_and_stops_with_no_thread_and_no_line(
+        tmp_path, monkeypatch, caplog):
+    """The server's start and stop with no peer paired make the threads the
+    server's own lifespan makes, and none more, and log nothing of the
+    cluster's."""
+    monkeypatch.setenv("XDG_DATA_HOME", str(tmp_path / "data"))     # nothing paired
+    monkeypatch.delenv("GMLX_CLUSTER", raising=False)
+    app = importlib.import_module("gmlx._vendor.mlx_vlm.server.app").app
+    original = app.router.lifespan_context
+
+    def new_threads():
+        async def run():
+            before = {t.ident for t in threading.enumerate()}
+            async with app.router.lifespan_context(app):
+                pass
+            return sorted(t.name for t in threading.enumerate() if t.ident not in before)
+        return asyncio.run(run())
+    try:
+        main = new_threads()
+        sc.prepare_cluster(_cfg(tmp_path))
+        with caplog.at_level(logging.DEBUG):
+            ours = new_threads()
+    finally:
+        app.router.lifespan_context = original
+    assert ours == main
+    assert not [r for r in caplog.records if r.name.startswith(("gmlx.cluster", sc.__name__))]

@@ -126,19 +126,38 @@ def _start(cfg) -> None:
                      "process", exc_info=True)
 
 
+def _enabled(cfg) -> bool:
+    """Whether the cluster runs in this server (``gmlx.cluster.enabled``):
+    the environment, the config and a stat of the pairing store."""
+    from gmlx import cluster
+
+    try:
+        return cluster.enabled(cfg.cluster)
+    except Exception:  # noqa: BLE001 - the server runs without the cluster
+        _log.warning("cluster: the pairing store could not be read; the cluster is off "
+                     "in this process", exc_info=True)
+        return False
+
+
 def prepare_cluster(cfg) -> None:
     """Start the cluster with the server and stop it with the server. The
-    serve path calls this before uvicorn starts."""
+    serve path calls this before uvicorn starts. Whether the cluster runs
+    is read on the event loop's thread first: off, as with no peer paired,
+    the server starts and stops as it does without a cluster, with no
+    thread made and no line logged."""
     app = importlib.import_module(f"{_SERVER}.app").app
     original = app.router.lifespan_context
 
     @contextlib.asynccontextmanager
     async def lifespan(app_):
-        await asyncio.to_thread(_start, cfg)
+        on = _enabled(cfg)
+        if on:
+            await asyncio.to_thread(_start, cfg)
         try:
             async with original(app_) as state:
                 yield state
         finally:
-            await asyncio.to_thread(stop_cluster)
+            if on:
+                await asyncio.to_thread(stop_cluster)
 
     app.router.lifespan_context = lifespan
