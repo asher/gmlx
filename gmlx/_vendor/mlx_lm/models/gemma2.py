@@ -6,6 +6,8 @@ from typing import Any, Optional
 import mlx.core as mx
 import mlx.nn as nn
 
+from gmlx.cache.attention import align_attention_mask_to_scores
+
 from .base import BaseModelArgs, create_attention_mask
 
 
@@ -94,6 +96,10 @@ class Attention(nn.Module):
         scores *= self.attn_logit_softcapping
 
         if mask is not None:
+            # gmlx: with repeats > 1 the scores are (B, n_kv, repeats, L, S).
+            # A batch's (B, 1, L, S) mask takes its new axes before (L, S),
+            # so its rows stay on the batch axis, not on the kv heads.
+            mask = align_attention_mask_to_scores(mask, scores)
             if mask.dtype == mx.bool_:
                 scores = mx.where(
                     mask, scores, mx.array(mx.finfo(scores.dtype).min, scores.dtype)
