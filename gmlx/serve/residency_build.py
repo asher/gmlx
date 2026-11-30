@@ -12,6 +12,44 @@ from .residency_footprint import (_decode_feeder_of, _drafter_bytes,
 from .residency_types import _Entry, _Scratch, _build_scratch, _log
 
 
+# Archs whose mlx-lm model hand-rolls attention in a way that mishandles the batch
+# generator's ragged left-padded mask, so concurrent/ragged batched decode is
+# unreliable. The server batches, so warn the operator once per model. gemma2 is the
+# lone case: it hand-rolls the +/-50 attn-logit softcap then applies the mask manually
+# instead of via scaled_dot_product_attention. Verified upstream, not a gmlx/kq
+# bug - single-stream matches llama.cpp token-for-token, and the sdpa-based gemma3 /
+# gemma4 batch cleanly (see tests/gen/test_batch_parity.py CANDIDATE_ARCHES note).
+_BATCH_UNSAFE_ARCHES = {"gemma2"}
+
+
+_batch_unsafe_warned: set = set()
+
+
+def _warn_if_batch_unsafe(model_path: str) -> None:
+    """Warn once, to stderr, if ``model_path``'s arch is unreliable under the server's
+    ragged batched decode. Best-effort: a header-read failure stays silent (the load
+    itself will surface any real problem)."""
+    if not model_path or model_path in _batch_unsafe_warned:
+        return
+    _batch_unsafe_warned.add(model_path)
+    try:
+        from gguf import GGUFReader
+
+        f = GGUFReader(model_path, "r").fields.get("general.architecture")
+        arch = bytes(f.parts[f.data[0]]).decode("utf-8") if f is not None else ""
+    except Exception:
+        return  # advisory warning only; an unreadable header stays silent
+    if arch in _BATCH_UNSAFE_ARCHES:
+        _log.warning(
+            "%r batched decode is unreliable - mlx-lm hand-rolls %s softcap "
+            "attention and its manual mask mishandles the batch generator's "
+            "ragged left-padded mask, so concurrent requests can corrupt "
+            "output. Single-stream output is correct; serve %s one request "
+            "at a time until this is fixed upstream.",
+            arch, arch, arch,
+        )
+
+
 class _ChatBuild:
     """The cold build of a chat model, gated before the stock load."""
 
@@ -175,11 +213,7 @@ class _ChatBuild:
         from . import bridge_vlm as _serving
         from .cb_phase import clear_thread
 
-        # The load itself runs on the new engine worker thread, which
-        # holds no caps (the bridge lifts there for a streamed build).
-        # This drops the calling thread's own caps, if it flipped
-        # earlier, for the build's steps around the load on this thread.
-        clear_thread()
+        _warn_if_batch_unsafe(model_path)
         # The capacity table is derived (header-based, no load needed) and
         # gated before the box's biggest allocation starts.
         from .capacity import (
@@ -189,6 +223,11 @@ class _ChatBuild:
             predicted_stream_bytes,
             preload_gate_bytes,
         )
+        # The load itself runs on the new engine worker thread, which
+        # holds no caps (the bridge lifts there for a streamed build).
+        # This drops the calling thread's own caps, if it flipped
+        # earlier, for the build's steps around the load on this thread.
+        clear_thread()
         # Before the load, as in the CLI: both stream placements stream
         # the tables and the experts, and the warm touch must not wire
         # them first. Set per build, so a later resident model is touched.

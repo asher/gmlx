@@ -83,10 +83,13 @@ from .residency_footprint import (  # noqa: F401 - re-exported
     text_adapter_bytes,
 )
 from .residency_build import (  # noqa: F401 - re-exported
+    _BATCH_UNSAFE_ARCHES,
+    _batch_unsafe_warned,
     _ChatBuild,
     _clear_table_step,
     _latch_guarded_wire,
     _say_tables_offloaded,
+    _warn_if_batch_unsafe,
 )
 from .residency_workers import (  # noqa: F401 - re-exported
     _holds_worker,
