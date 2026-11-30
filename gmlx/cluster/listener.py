@@ -28,7 +28,7 @@ import time
 from typing import Callable
 
 from . import discovery, identity, pairing, protocol
-from .errors import ClusterLinkError, ClusterProtocolError, Status
+from .errors import ClusterFrameTooLarge, ClusterLinkError, ClusterProtocolError, Status
 from .link import CONTROL_TIMEOUT_S, Timeouts
 from .protocol import Flag, Frame, Op
 from .transport import Conn, ServerSocket, TcpTransport, Transport
@@ -472,7 +472,11 @@ class Listener:
         conn = s.conn
         stall = self.timeouts.timeout_s
         while not self._stop.is_set() and not conn.closed:
-            req = conn.recv(deadline=None, stall_s=stall)
+            try:
+                req = conn.recv(deadline=None, stall_s=stall, drain_oversize=True)
+            except ClusterFrameTooLarge as big:
+                self._too_large(s, big, stall)
+                continue
             if req.is_reply:
                 raise ClusterProtocolError(f"{s.name}: a reply where a request belongs")
             op = req.op
@@ -495,6 +499,19 @@ class Listener:
             reply = fn(s, req)
             if reply is not None and not req.has(Flag.NO_REPLY):
                 conn.send(reply, deadline=None, stall_s=stall)
+
+    def _too_large(self, s: Session, big: ClusterFrameTooLarge, stall: float) -> None:
+        """Answer E_MEMORY to a request whose payload this Mac had no room
+        for and has read into nothing; the link stays open."""
+        h = big.header
+        if h.op & protocol.REPLY:
+            raise ClusterProtocolError(f"{s.name}: a reply where a request belongs")
+        _log.warning("cluster: %s sent %s; answered E_MEMORY", s.name, big)
+        if not h.flags & Flag.NO_REPLY:
+            s.conn.send(Frame(op=h.op | protocol.REPLY, seq=h.seq, model=h.model,
+                              status=Status.E_MEMORY, handle=h.handle,
+                              meta={"error": f"{self.name}: {big}"}),
+                        deadline=None, stall_s=stall)
 
     def _stat_reply(self, req: Frame) -> Frame:
         mine = self.mine()

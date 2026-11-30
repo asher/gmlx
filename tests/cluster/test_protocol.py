@@ -8,7 +8,7 @@ import numpy as np
 import pytest
 
 from gmlx.cluster import protocol as P
-from gmlx.cluster.errors import ClusterLinkError, ClusterProtocolError
+from gmlx.cluster.errors import ClusterFrameTooLarge, ClusterLinkError, ClusterProtocolError
 
 
 def _frame(**kw) -> P.Frame:
@@ -213,16 +213,17 @@ def test_tensors_on_an_op_that_carries_none_are_refused_from_the_header(op):
         P.read_frame(_reader(raw, limit=P.HEADER.size), payload_room=lambda: 1 << 40)
 
 
-def test_a_payload_past_free_memory_is_a_link_error_from_the_header():
+def test_a_payload_past_free_memory_is_refused_from_the_header():
     raw = _head(P.Op.FORWARD, n_tensors=1, payload_len=1 << 62)
-    with pytest.raises(ClusterLinkError, match="free memory") as e:
+    with pytest.raises(ClusterFrameTooLarge, match="free") as e:
         P.read_frame(_reader(raw, limit=P.HEADER.size), payload_room=lambda: 1 << 30)
-    assert type(e.value) is ClusterLinkError
+    assert not isinstance(e.value, ClusterLinkError)
+    assert e.value.header.payload_len == 1 << 62 and e.value.room == 1 << 30
 
 
 def test_an_op_that_carries_tensors_takes_them_up_to_free_memory():
     sent = P.Frame(op=P.Op.FILE_DATA, tensors=[P.Tensor.from_numpy(np.arange(8, dtype=np.uint8))])
     got = P.read_frame(_reader(P.to_bytes(sent)), payload_room=lambda: 8)
     assert np.array_equal(got.tensors[0].numpy(), np.arange(8, dtype=np.uint8))
-    with pytest.raises(ClusterLinkError, match="free memory"):
+    with pytest.raises(ClusterFrameTooLarge, match="free"):
         P.read_frame(_reader(P.to_bytes(sent)), payload_room=lambda: 7)

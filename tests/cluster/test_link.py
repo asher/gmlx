@@ -4,6 +4,7 @@ deadline arithmetic runs on synthetic times. CPU only."""
 from __future__ import annotations
 
 import logging
+import mmap
 import socket
 import threading
 import time
@@ -14,8 +15,9 @@ import pytest
 
 from gmlx.cluster import identity, pairing
 from gmlx.cluster import protocol as P
-from gmlx.cluster.errors import ClusterLinkError, ClusterProtocolError, ClusterRemoteError, \
-    Status
+from gmlx.cluster import transport
+from gmlx.cluster.errors import ClusterFrameTooLarge, ClusterLinkError, ClusterProtocolError, \
+    ClusterRemoteError, Status
 from gmlx.cluster.link import Deadline, Link, Timeouts, _Clock, deadline_for, open_link
 from gmlx.cluster.protocol import Flag, Op
 from gmlx.cluster.transport import Conn, TcpConn, Transport
@@ -440,16 +442,102 @@ def test_a_payload_past_free_memory_closes_the_connection():
     conn.payload_room = lambda: 1 << 20
     try:
         other.sendall(_forward_head(2 << 20))
-        with pytest.raises(ClusterLinkError, match="free memory"):
+        with pytest.raises(ClusterLinkError, match="memory that are free"):
             conn.recv(deadline=None)
         assert conn.closed
     finally:
         other.close()
 
 
-def test_a_claimed_payload_is_read_in_chunks():
-    """A header may claim gigabytes; the buffer grows with the bytes that
-    arrive, so a peer that sends a few and hangs up costs no more."""
+def _send_beside(sock, data: bytes) -> threading.Thread:
+    """Write ``data`` to ``sock`` from a thread, so a frame larger than the
+    socket buffer can arrive while the test reads it."""
+    t = threading.Thread(target=sock.sendall, args=(data,), daemon=True)
+    t.start()
+    return t
+
+
+def test_a_payload_past_free_memory_is_drained_when_asked_and_the_link_stays():
+    conn, other = _socket_pair()
+    conn.payload_room = lambda: 1 << 20
+    big = P.Frame(op=Op.FORWARD, seq=1, meta={"k": "v"},
+                  tensors=[P.Tensor.from_numpy(np.ones(2 << 20, np.uint8))])
+    sender = _send_beside(other, P.to_bytes(big) + P.to_bytes(P.Frame(op=Op.PING, seq=2)))
+    try:
+        with pytest.raises(ClusterFrameTooLarge, match="memory that are free") as e:
+            conn.recv(deadline=None, stall_s=30, drain_oversize=True)
+        assert e.value.header.seq == 1 and not conn.closed
+        nxt = conn.recv(deadline=None, stall_s=30)
+        assert (nxt.op, nxt.seq) == (Op.PING, 2)
+        sender.join(30)
+    finally:
+        conn.close()
+        other.close()
+
+
+def test_a_large_frame_lands_whole_in_one_mapping():
+    conn, other = _socket_pair()
+    conn.payload_room = lambda: 1 << 30
+    data = np.random.default_rng(7).integers(0, 256, 3 << 20, dtype=np.uint8)
+    small = np.arange(16, dtype=np.uint8)
+    sent = P.Frame(op=Op.FORWARD, seq=1, tensors=[P.Tensor.from_numpy(data),
+                                                  P.Tensor.from_numpy(small)])
+    sender = _send_beside(other, P.to_bytes(sent))
+    try:
+        got = conn.recv(deadline=None, stall_s=30)
+        sender.join(30)
+        assert np.array_equal(got.tensors[0].numpy(), data)
+        assert np.array_equal(got.tensors[1].numpy(), small)
+        assert isinstance(got.tensors[0].data.obj, mmap.mmap)
+    finally:
+        conn.close()
+        other.close()
+
+
+class _Counted:
+    """A socket that records the bytes each send and receive call asks for."""
+
+    def __init__(self, sock):
+        self.sock, self.asked = sock, []
+
+    def sendmsg(self, bufs):
+        self.asked.append(sum(memoryview(b).nbytes for b in bufs))
+        return self.sock.sendmsg(bufs)
+
+    def recv_into(self, buf, n=0):
+        self.asked.append(n or len(buf))
+        return self.sock.recv_into(buf, n)
+
+    def __getattr__(self, name):
+        return getattr(self.sock, name)
+
+
+def test_no_socket_call_moves_more_than_io_max(monkeypatch):
+    monkeypatch.setattr(transport, "IO_MAX", 1000)
+    mine, theirs = socket.socketpair()
+    rx, tx = _Counted(mine), _Counted(theirs)
+    conn, peer = TcpConn(rx, "beta"), TcpConn(tx, "alpha")
+    conn.payload_room = lambda: 1 << 30
+    data = np.random.default_rng(3).integers(0, 256, 50_000, dtype=np.uint8)
+    sent = P.Frame(op=Op.FORWARD, seq=1, meta={"k": "v" * 3000},
+                   tensors=[P.Tensor.from_numpy(data)])
+    t = threading.Thread(target=peer.send, args=(sent,), kwargs={"deadline": None},
+                         daemon=True)
+    t.start()
+    try:
+        got = conn.recv(deadline=None, stall_s=30)
+        t.join(30)
+        assert np.array_equal(got.tensors[0].numpy(), data) and got.meta == sent.meta
+        assert max(rx.asked) <= 1000 and max(tx.asked) <= 1000
+    finally:
+        conn.close()
+        peer.close()
+
+
+def test_a_claimed_payload_costs_only_the_bytes_that_arrive():
+    """A header may claim gigabytes; the buffer of that size is a mapping
+    whose pages are committed as bytes arrive, so a peer that sends a few
+    and hangs up costs no more."""
     conn, other = _socket_pair()
     conn.payload_room = lambda: 1 << 40
     other.sendall(_forward_head(0xFFFFFFFF) + b"x" * 100)
@@ -478,3 +566,44 @@ def test_a_session_that_stops_midway_through_a_frame_is_closed(nodes, caplog):
     (rec,) = [r for r in caplog.records if "inside a frame" in r.getMessage()]
     assert rec.exc_info is None
     link.close()
+
+
+def _echo(session, req):
+    return req.reply(tensors=req.tensors)
+
+
+def test_a_request_past_free_memory_gets_e_memory_and_the_link_stays(nodes, caplog,
+                                                                       monkeypatch):
+    a, b = nodes
+    monkeypatch.setattr(transport, "payload_room", lambda: 1 << 20)
+    b.listener.handle(Op.FORWARD, _echo)
+    link = a.link_to(b)
+    with caplog.at_level(logging.WARNING, logger="gmlx.cluster.listener"):
+        with pytest.raises(ClusterRemoteError, match="memory that are free") as e:
+            link.request(Op.FORWARD, tensors=[P.Tensor.from_numpy(np.ones(2 << 20, np.uint8))])
+    assert e.value.status == Status.E_MEMORY and not link.closed
+    (rec,) = [r for r in caplog.records if "E_MEMORY" in r.getMessage()]
+    assert rec.levelno == logging.WARNING
+    assert link.ping() >= 0
+    small = np.arange(64, dtype=np.uint8)
+    got = link.request(Op.FORWARD, tensors=[P.Tensor.from_numpy(small)])
+    assert np.array_equal(got.tensors[0].numpy(), small)
+    link.bye()
+
+
+def test_a_drained_payload_that_stops_fails_at_the_stall_limit(nodes, caplog, monkeypatch):
+    a, b = nodes
+    monkeypatch.setattr(transport, "payload_room", lambda: 1 << 20)
+    b.listener.timeouts = Timeouts(timeout_s=0.2)
+    link = a.link_to(b)
+    sock = link.conn._sock
+    with caplog.at_level(logging.INFO, logger="gmlx.cluster.listener"):
+        sock.sendall(_forward_head(2 << 20) + b"x" * 100)
+        sock.settimeout(30)
+        assert sock.recv(1) == b""              # the listener hung up
+        b.settle()
+    (rec,) = [r for r in caplog.records if "inside a frame" in r.getMessage()]
+    assert "no byte for 0.2 s" in rec.getMessage()
+    assert not [r for r in caplog.records if "E_MEMORY" in r.getMessage()]
+    link.close()
+

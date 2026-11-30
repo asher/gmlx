@@ -8,15 +8,20 @@ payloads beside them, behind the same interface.
 
 Every failure to move bytes, a missed deadline included, closes the
 connection and raises :class:`ClusterLinkError`, and a frame that does not
-parse raises :class:`ClusterProtocolError`. A receive grows its buffer as
-bytes arrive, and a payload larger than this Mac's free memory is refused
-from the header.
+parse raises :class:`ClusterProtocolError`. A payload larger than this
+Mac's free memory is refused from the header: a receive that asks for it
+reads the frame's bytes into nothing and raises
+:class:`ClusterFrameTooLarge` with the connection open, and otherwise the
+connection closes. A part of a frame larger than ``RECV_CHUNK`` lands in
+one anonymous mapping of its exact size, whose pages are committed only
+as bytes arrive.
 """
 from __future__ import annotations
 
 import abc
 import errno
 import logging
+import mmap
 import os
 import selectors
 import socket
@@ -26,13 +31,17 @@ import threading
 import time
 
 from . import protocol
-from .errors import ClusterLinkError, ClusterProtocolError
+from .errors import ClusterFrameTooLarge, ClusterLinkError, ClusterProtocolError
 
 _log = logging.getLogger(__name__)
 
 CONNECT_TIMEOUT_S = 3.0
-# A receive buffer starts at this size and doubles as bytes arrive.
+# A part of a frame up to this size is read into a bytearray; a larger one
+# into an anonymous mapping. A discarded payload is read in pieces of it.
 RECV_CHUNK = 1 << 20
+# The most bytes one send or receive call moves: macOS refuses a call of
+# more than 2 GiB with EINVAL.
+IO_MAX = 1 << 30
 # macOS binds a socket to one interface with these (netinet/in.h).
 IP_BOUND_IF = getattr(socket, "IP_BOUND_IF", 25)
 IPV6_BOUND_IF = getattr(socket, "IPV6_BOUND_IF", 125)
@@ -44,7 +53,9 @@ class Conn(abc.ABC):
     """One connection. ``deadline`` is an absolute time on the monotonic
     clock for the whole frame, None for none. ``stall_s`` bounds each gap
     between bytes once a frame has started: a receive waits for the first
-    byte of a frame under ``deadline`` alone."""
+    byte of a frame under ``deadline`` alone. With ``drain_oversize`` a
+    receive reads a frame past this Mac's free memory into nothing and
+    raises ClusterFrameTooLarge, the connection open."""
 
     peer: str = ""
 
@@ -54,10 +65,16 @@ class Conn(abc.ABC):
 
     @abc.abstractmethod
     def recv(self, *, deadline: float | None, preauth: bool = False,
-             stall_s: float | None = None) -> protocol.Frame: ...
+             stall_s: float | None = None,
+             drain_oversize: bool = False) -> protocol.Frame: ...
 
     @abc.abstractmethod
     def close(self) -> None: ...
+
+    def hang_up(self) -> None:
+        """End the connection from a thread that does not own it: the peer
+        and a receive in progress see it end, and the owner closes it."""
+        self.close()
 
     @property
     @abc.abstractmethod
@@ -108,11 +125,11 @@ def _wait_s(deadline: float | None, stall_s: float | None, what: str,
 
 def payload_room() -> int:
     """The most payload bytes one frame may carry into this process: the
-    free and inactive memory of this Mac, else its free pages, else its
-    RAM."""
+    memory of this Mac that is not wired (``kernel_vm.unwired_bytes``, the
+    governor's measure), else its free pages off macOS, else its RAM."""
     from gmlx.serve import kernel_vm
 
-    got = kernel_vm.available_bytes()
+    got = kernel_vm.unwired_bytes()
     if got is not None:
         return int(got)
     try:
@@ -122,6 +139,19 @@ def payload_room() -> int:
     from .identity import ram_bytes
 
     return ram_bytes() or 1 << 30
+
+
+def _batch(bufs: list) -> list:
+    """The first pieces of ``bufs`` for one ``sendmsg``: at most 64 of
+    them and IO_MAX bytes in all."""
+    out, total = [], 0
+    for b in bufs[:64]:
+        if total >= IO_MAX:
+            break
+        piece = b[:IO_MAX - total]
+        out.append(piece)
+        total += piece.nbytes
+    return out
 
 
 class TcpConn(Conn):
@@ -148,6 +178,18 @@ class TcpConn(Conn):
             pass
         self._sock.close()
 
+    def hang_up(self) -> None:
+        # A shutdown, not a close: the descriptor stays this socket's until
+        # the owner closes it, so a receive in progress never waits on a
+        # connection accepted later under the same number.
+        with self._close_lock:
+            if self._closed:
+                return
+            try:
+                self._sock.shutdown(socket.SHUT_RDWR)
+            except OSError:
+                pass
+
     def _fail(self, message: str, cause: BaseException | None = None):
         self.close()
         err = ClusterLinkError(f"{self.peer}: {message}", peer=self.peer)
@@ -163,7 +205,7 @@ class TcpConn(Conn):
         try:
             while bufs:
                 self._sock.settimeout(_wait_s(deadline, stall_s, "sending", self.peer))
-                n = self._sock.sendmsg(bufs[:64])
+                n = self._sock.sendmsg(_batch(bufs))
                 while n and bufs:
                     if n >= bufs[0].nbytes:
                         n -= bufs[0].nbytes
@@ -179,44 +221,69 @@ class TcpConn(Conn):
         except OSError as e:
             self._fail(f"send failed: {e}", e)
 
+    def _recv_some(self, part: memoryview, deadline: float | None,
+                   stall_s: float | None, started: list) -> int:
+        """Bytes into ``part``, at least one. ``started[0]`` turns true at
+        the frame's first byte, and from then on ``stall_s`` applies."""
+        self._sock.settimeout(_wait_s(deadline, stall_s if started[0] else None,
+                                      "waiting for a reply", self.peer))
+        try:
+            k = self._sock.recv_into(part, min(len(part), IO_MAX))
+        except TimeoutError:
+            if started[0] and stall_s is not None and (
+                    deadline is None or time.monotonic() < deadline):
+                raise ClusterLinkError(
+                    f"{self.peer}: no byte for {stall_s:g} s inside a frame",
+                    peer=self.peer) from None
+            raise
+        if k == 0:
+            raise ConnectionResetError("the peer closed the connection")
+        started[0] = True
+        return k
+
     def _recv_exact(self, n: int, deadline: float | None, stall_s: float | None,
-                    started: list) -> bytearray:
-        """``n`` bytes. The buffer starts at RECV_CHUNK and doubles as the
-        bytes arrive, so a header that claims more than the peer sends
-        holds at most twice the bytes that came. ``started[0]`` turns true at the
-        frame's first byte, and from then on ``stall_s`` applies."""
-        buf = bytearray(min(n, RECV_CHUNK))
+                    started: list):
+        """``n`` bytes, in one buffer of exactly ``n``: a bytearray up to
+        RECV_CHUNK, else an anonymous mapping whose pages are committed as
+        bytes arrive. The header's bounds are checked before a payload is
+        asked for, so a header that claims more than the peer sends costs
+        at most RECV_CHUNK or the pages of what came."""
+        buf = bytearray(n) if n <= RECV_CHUNK else mmap.mmap(-1, n)
         got = 0
-        while got < n:
-            if got == len(buf):
-                buf.extend(bytes(min(len(buf), n - len(buf))))
-            self._sock.settimeout(_wait_s(deadline, stall_s if started[0] else None,
-                                          "waiting for a reply", self.peer))
-            try:
-                with memoryview(buf) as view, view[got:] as part:
-                    k = self._sock.recv_into(part)
-            except TimeoutError:
-                if started[0] and stall_s is not None and (
-                        deadline is None or time.monotonic() < deadline):
-                    raise ClusterLinkError(
-                        f"{self.peer}: no byte for {stall_s:g} s inside a frame",
-                        peer=self.peer) from None
-                raise
-            if k == 0:
-                raise ConnectionResetError("the peer closed the connection")
-            started[0] = True
-            got += k
+        with memoryview(buf) as view:
+            while got < n:
+                with view[got:] as part:
+                    got += self._recv_some(part, deadline, stall_s, started)
         return buf
 
+    def _drain(self, n: int, deadline: float | None, stall_s: float | None,
+               started: list) -> None:
+        """Read ``n`` bytes into nothing, RECV_CHUNK at a time."""
+        scratch = bytearray(min(n, RECV_CHUNK))
+        with memoryview(scratch) as view:
+            while n > 0:
+                with view[:min(n, len(scratch))] as part:
+                    n -= self._recv_some(part, deadline, stall_s, started)
+
     def recv(self, *, deadline: float | None, preauth: bool = False,
-             stall_s: float | None = None) -> protocol.Frame:
+             stall_s: float | None = None,
+             drain_oversize: bool = False) -> protocol.Frame:
         if self._closed:
             raise ClusterLinkError(f"{self.peer}: the link is closed", peer=self.peer)
         started = [False]
         try:
-            return protocol.read_frame(
-                lambda n: self._recv_exact(n, deadline, stall_s, started),
-                preauth=preauth, payload_room=self.payload_room)
+            try:
+                return protocol.read_frame(
+                    lambda n: self._recv_exact(n, deadline, stall_s, started),
+                    preauth=preauth, payload_room=self.payload_room)
+            except ClusterFrameTooLarge as big:
+                if not drain_oversize:
+                    raise ClusterLinkError(f"{self.peer}: {big}", peer=self.peer) from None
+                h = big.header
+                self._drain(h.body_len + h.payload_len, deadline, stall_s, started)
+                raise
+        except ClusterFrameTooLarge:
+            raise                       # drained: the connection stays open
         except ClusterLinkError as e:
             self.close()
             if e.peer is None:
@@ -264,14 +331,18 @@ class TcpServerSocket(ServerSocket):
         self._sock.setblocking(False)
         self._address = sock.getsockname()[:2]
         self._wake_r, self._wake_w = os.pipe()
+        sel = None
         try:
-            self._sel = selectors.DefaultSelector()
-            self._sel.register(self._sock, selectors.EVENT_READ)
-            self._sel.register(self._wake_r, selectors.EVENT_READ)
+            sel = selectors.DefaultSelector()
+            sel.register(self._sock, selectors.EVENT_READ)
+            sel.register(self._wake_r, selectors.EVENT_READ)
         except BaseException:
+            if sel is not None:
+                sel.close()
             for fd in (self._wake_r, self._wake_w):
                 os.close(fd)
             raise
+        self._sel = sel
         self._closed = False
         self._released = False
         self._waiting = 0
@@ -371,9 +442,9 @@ class TcpTransport(Transport):
 
     def listen(self, host: str, port: int, *, interface: str | None = None) -> ServerSocket:
         """A listening socket on exactly ``host``, and on macOS bound to
-        ``interface`` too, so it takes no packet that arrives on another
-        interface. Raises ``OSError`` (errno EADDRINUSE when the port is
-        taken)."""
+        ``interface`` too: its replies leave by that interface, so a
+        handshake that arrives on another one does not complete. Raises
+        ``OSError`` (errno EADDRINUSE when the port is taken)."""
         family, kind, proto, _, addr = _addrinfo(host, port, passive=True)
         sock = socket.socket(family, kind, proto)
         try:

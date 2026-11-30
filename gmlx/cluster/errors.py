@@ -50,6 +50,19 @@ class ClusterProtocolError(ClusterLinkError):
     that disagree, or a reply that does not echo its request."""
 
 
+class ClusterFrameTooLarge(ClusterError):
+    """A frame whose payload is larger than the memory this Mac has free,
+    refused from its header. A receiver that read the rest and discarded
+    it keeps the link and answers the request ``E_MEMORY``; otherwise the
+    link closes as for any :class:`ClusterLinkError`. ``header`` is the
+    frame's parsed header."""
+
+    def __init__(self, message: str, *, header, room: int):
+        super().__init__(message)
+        self.header = header
+        self.room = int(room)
+
+
 class ClusterRemoteError(ClusterError):
     """The peer answered with a non-zero status. The link stays open unless
     the status says otherwise (``E_EVICTED``, ``E_AUTH``, ``E_VERSION``,

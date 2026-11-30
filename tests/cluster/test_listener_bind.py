@@ -345,8 +345,6 @@ def _post_auth_head(op, *, meta_len=0, n_tensors=0, payload_len=0) -> bytes:
 
 
 _SESSION_INPUTS = {
-    "a payload past free memory": _post_auth_head(P.Op.FORWARD, n_tensors=1,
-                                                  payload_len=1 << 62),
     "meta past the limit": _post_auth_head(P.Op.STAT, meta_len=P.META_MAX + 1),
     "tensors on LOAD": _post_auth_head(P.Op.LOAD, n_tensors=1, payload_len=4),
     "json nested past the parser": _frame(P.Op.STAT, raw_meta=b"[" * 100000 + b"]" * 100000,

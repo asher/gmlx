@@ -12,7 +12,8 @@ Every frame a peer sends is bounded before a byte of its body is read:
 handshake frames by ``PREAUTH_META_MAX`` and no tensors, later frames by
 ``META_MAX`` of meta, no tensors on the ops that carry none
 (``NO_PAYLOAD_OPS``), and a payload no larger than the receiver's free
-memory. Meta is JSON as :func:`encode` writes it, so NaN, Infinity and a
+memory (:class:`ClusterFrameTooLarge`, which a receiver may answer once it
+has discarded the frame). Meta is JSON as :func:`encode` writes it, so NaN, Infinity and a
 number out of float range are refused. Anything of a peer's that does not
 parse raises :class:`ClusterProtocolError`.
 
@@ -30,7 +31,7 @@ from typing import Any, Callable, Sequence
 
 import numpy as np
 
-from .errors import ClusterLinkError, ClusterProtocolError
+from .errors import ClusterFrameTooLarge, ClusterProtocolError
 
 MAGIC = b"GMXC"
 PROTO = 1
@@ -471,7 +472,9 @@ def build(header: Header, descs: list, stats, meta, payload) -> Frame:
 def check_limits(header: Header, *, preauth: bool = False,
                  payload_room: Callable[[], int] | None = None) -> None:
     """Refuse a frame past this node's limits, from its header alone.
-    ``payload_room()`` is the most payload bytes the receiver can hold."""
+    ``payload_room()`` is the most payload bytes the receiver can hold; a
+    frame past it raises ClusterFrameTooLarge, every other breach
+    ClusterProtocolError."""
     if preauth:
         if header.n_tensors or header.payload_len or header.meta_len > PREAUTH_META_MAX:
             raise ClusterProtocolError(
@@ -486,9 +489,9 @@ def check_limits(header: Header, *, preauth: bool = False,
     if header.payload_len and payload_room is not None:
         room = int(payload_room())
         if header.payload_len > room:
-            raise ClusterLinkError(
-                f"a frame of {header.payload_len} payload bytes, more than the {room} "
-                "bytes of free memory on this Mac")
+            raise ClusterFrameTooLarge(
+                f"a {op_name(header.op)} of {header.payload_len} payload bytes, past the "
+                f"{room} bytes of memory that are free", header=header, room=room)
 
 
 def read_frame(recv_exact: Callable[[int], Any], *, preauth: bool = False,
