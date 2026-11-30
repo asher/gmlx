@@ -248,6 +248,31 @@ def test_a_load_that_fails_after_its_drain_lets_the_room_go(monkeypatch):
     assert resident(pool) == {"/peer.gguf"}
 
 
+def test_a_drain_wait_that_raises_lets_the_room_go():
+    """The load's wait for the segment it drains raises, here at its seam,
+    before the load holds the room: the drain lets it go itself, and a
+    peer's load takes it once the segment is gone."""
+    _, pool, _ = make_pool(10, {"/new.gguf": 6})
+    pool.drain_wait_s = WAIT_S
+    seg, live = _busy(pool, "/s.gguf", 6)
+
+    def seam(name):
+        if name == "draining":
+            raise RuntimeError("interrupted")
+    pool._seam = seam
+    with pytest.raises(RuntimeError, match="interrupted"):
+        pool.acquire("/new.gguf", None, "auto")
+    assert seg.draining and pool._drain_held == 0
+    pool._seam = None
+    _op(seg, Op.CACHE_FREE, [live])
+    for h in threading.enumerate():
+        if h.name == "gmlx-segment-drained":
+            h.join(WAIT_S)
+    assert seg.gone.is_set()
+    _segment(pool, "/peer.gguf", 6)
+    assert resident(pool) == {"/peer.gguf"}
+
+
 def test_a_segment_drained_while_its_load_holds_it_goes_at_the_release():
     """A LOAD's acquire holds the segment until the link has it; a drain
     meanwhile takes it at that release."""

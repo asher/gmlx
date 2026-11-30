@@ -193,28 +193,36 @@ class _Segments:
         room of, and wait for their teardowns with no lock held, up to
         ``drain_wait_s``. Past it the load takes the normal path and they
         keep draining. Returns the bytes it holds in ``_drain_held``, which
-        the caller lets go with ``_drain_done``."""
+        the caller lets go with ``_drain_done``; a wait that raises lets
+        them go itself."""
         with self._lock:
             drain = self._drain_for(incoming)
             if not drain:
                 return 0
             self._drain_held += incoming
             self._publish()
-        names = _names(drain)
-        _log.info("draining %d busy segment(s) of other Macs to fit %.1f GB "
-                  "of %s: %s", len(drain), incoming / 1e9,
-                  os.path.basename(str(model_path)), names)
-        self._hit("draining")
-        limit = self._drain_wait_limit()
-        deadline = time.monotonic() + limit
-        for e in drain:
-            if not e.gone.wait(max(0.0, deadline - time.monotonic())):
-                _log.warning(
-                    "segments still draining after %.0f s; %s loads on the "
-                    "normal path and they keep draining: %s", limit,
-                    os.path.basename(str(model_path)), names)
-                break
-        return incoming
+        handed = False
+        try:
+            names = _names(drain)
+            _log.info("draining %d busy segment(s) of other Macs to fit "
+                      "%.1f GB of %s: %s", len(drain), incoming / 1e9,
+                      os.path.basename(str(model_path)), names)
+            self._hit("draining")
+            limit = self._drain_wait_limit()
+            deadline = time.monotonic() + limit
+            for e in drain:
+                if not e.gone.wait(max(0.0, deadline - time.monotonic())):
+                    _log.warning(
+                        "segments still draining after %.0f s; %s loads on "
+                        "the normal path and they keep draining: %s", limit,
+                        os.path.basename(str(model_path)), names)
+                    break
+            handed = True
+            return incoming
+        finally:
+            if not handed:
+                with self._lock:
+                    self._drain_done(incoming)
 
     def _drain_done(self, held: int) -> None:
         """Under _lock: a load that drained reached the eviction or gave
