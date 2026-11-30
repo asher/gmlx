@@ -450,11 +450,15 @@ def _is_batched_cache(c) -> bool:
     """True if ``c`` already holds batch rows.
 
     Batch caches carry ``left_padding``; their scalar counterparts do not.
-    A CacheList carries nothing of its own, so ask its members.
+    A CacheList carries nothing of its own, so ask its members. Another
+    Mac's layers join on that Mac, whose extend takes a single row as
+    well, so they pass unmerged, as stock's test passes them.
     """
     subs = getattr(c, "caches", None)
     if subs is not None:
         return any(_is_batched_cache(s) for s in subs)
+    if getattr(c, "cluster_remote", False):
+        return True
     return hasattr(c, "left_padding")
 
 

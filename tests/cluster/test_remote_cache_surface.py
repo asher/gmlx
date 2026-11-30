@@ -24,6 +24,8 @@ from gmlx.cluster.protocol import Op
 
 ar = importlib.import_module("gmlx._vendor.mlx_vlm.generate.ar")
 common = importlib.import_module("gmlx._vendor.mlx_vlm.generate.common")
+# The engine's own batch extend, before a serve patch replaces it.
+_STOCK_EXTEND = ar._extend_cache
 
 
 class FakeSegment(SegmentRef):
@@ -143,7 +145,17 @@ def test_probing_a_split_stack_sends_nothing():
 
 # Batching: each engine helper becomes one op.
 
-def test_the_batch_helpers_send_one_op_each():
+@pytest.mark.parametrize("extend", ["stock", "serve"])
+def test_the_batch_helpers_send_one_op_each(monkeypatch, extend):
+    """Under the engine's batch extend and the one serve installs in its
+    place, which merges a cache it reads as a single row first."""
+    from gmlx.cache.apc_pooling import install_batched_cachelist_admission
+
+    monkeypatch.setattr(ar, "_extend_cache", _STOCK_EXTEND)
+    if extend == "serve":
+        monkeypatch.delenv("GMLX_BATCHED_CACHELIST_ADMISSION", raising=False)
+        install_batched_cachelist_admission()
+        assert ar._extend_cache is not _STOCK_EXTEND
     seg = FakeSegment()
     model = _SplitModel(seg)
     batch = ar._make_cache(model, [1, 0])
@@ -163,6 +175,7 @@ def test_the_batch_helpers_send_one_op_each():
     seg.forward(other, 2)
     (joined,) = ar._extend_cache([remote], [other])
     assert joined is remote and seg.ops[-1] == ("CACHE_EXTEND", [remote.handle, other.handle], {})
+    assert "CACHE_MERGE" not in [op for op, _, _ in seg.ops]
 
     remote.filter(mx.array([0, 2], mx.int32))
     assert seg.ops[-1] == ("CACHE_FILTER", [remote.handle], {"rows": [0, 2]})
