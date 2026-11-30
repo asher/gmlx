@@ -62,6 +62,9 @@ def _visible_overlap(kernel, ops, length, keys, offset):
 @pytest.mark.parametrize("length,keys,offset", [
     (64, 4160, 4096),   # a chunked prefill step past the selection boundary
     (1, 4160, 4159),    # decode
+    (1, 4163, 4162),    # decode at a key count off the chunk tile
+    (4, 4163, 4159),    # a verify block
+    (8, 2052, 2044),    # a verify block whose first rows see under topk keys
 ])
 def test_the_kernel_selects_what_argpartition_selects(length, keys, offset):
     q, k, w, mask = _inputs(length, keys, offset)
@@ -93,7 +96,7 @@ def test_unsupported_topk_widths_decline(topk):
     assert idx_kernels.select(q, k, w, topk, 4096, mask) is None
 
 
-def test_a_key_count_off_the_tile_declines():
+def test_a_chunk_key_count_off_the_tile_declines():
     q, k, w, mask = _inputs(64, 4160, 4096)
     assert idx_kernels.select(q, k[:, :, :4130], w, TOPK, 4096, None) is None
 

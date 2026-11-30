@@ -50,12 +50,16 @@ def _ops_q(emb, q_flat, rope, offset):
 @pytest.mark.parametrize("dtype", [mx.bfloat16, mx.float16])
 @pytest.mark.parametrize("theta", [1e7, 1e4])
 @pytest.mark.parametrize("batch,length", [(1, 1), (1, 4), (2, 1), (3, 8)])
-def test_the_rows_carry_the_ops_bits(dtype, theta, batch, length):
+@pytest.mark.parametrize("traditional", [True, False])
+def test_the_rows_carry_the_ops_bits(dtype, theta, batch, length,
+                                     traditional):
+    # Hy4-flash rotates consecutive pairs; the full Hy4 file rotates the
+    # NeoX halves.
     if not _gpu():
         pytest.skip("Metal row kernels unavailable")
     mx.random.seed(11)
     norm = _norm(dtype)
-    rope = nn.RoPE(ROPE, traditional=True, base=theta)
+    rope = nn.RoPE(ROPE, traditional=traditional, base=theta)
     for offset in (0, 1, 511, 16385, 131071, 1048577):
         # Rows of mixed size, one near zero where eps carries the norm.
         scale = mx.array([[[3.0]], [[1e-3]], [[40.0]]])[:batch]
@@ -83,7 +87,7 @@ def test_the_kernels_leave_other_shapes_to_the_ops(monkeypatch):
     rope = nn.RoPE(ROPE, traditional=True, base=1e4)
     x = mx.zeros((1, 1, LATENT + ROPE), dtype=mx.bfloat16)
     assert row_kernels.eligible(x, norm, rope, LATENT, ROPE)
-    # A prefill chunk, fp32 rows, another rank, a scaled or split-half rope.
+    # A prefill chunk, fp32 rows, another rank, a scaled rope.
     wide = mx.zeros((1, row_kernels.MAX_ROWS + 1, LATENT + ROPE),
                     dtype=mx.bfloat16)
     assert not row_kernels.eligible(wide, norm, rope, LATENT, ROPE)
@@ -93,8 +97,6 @@ def test_the_kernels_leave_other_shapes_to_the_ops(monkeypatch):
     assert not row_kernels.eligible(
         x, norm, nn.RoPE(ROPE, traditional=True, base=1e4, scale=0.5),
         LATENT, ROPE)
-    assert not row_kernels.eligible(
-        x, norm, nn.RoPE(ROPE, traditional=False, base=1e4), LATENT, ROPE)
     monkeypatch.setenv("GMLX_HY4_ROW_KERNEL", "0")
     assert not row_kernels.eligible(x, norm, rope, LATENT, ROPE)
 
