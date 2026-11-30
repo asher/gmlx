@@ -833,6 +833,20 @@ def _feed(c, *chunks):
     return c
 
 
+def _msa(*chunks):
+    """minimax_m3's segment cache, its keys, values and indexer keys fed
+    in step."""
+    import mlx.core as mx
+
+    from gmlx.models.minimax_m3 import MSAKVCache
+
+    c = MSAKVCache()
+    for n in chunks:
+        k, v = (mx.random.normal((1, 2, n, 64)).astype(mx.float16) for _ in range(2))
+        c.update_and_fetch_msa(k, v, mx.random.normal((1, 1, n, 32)).astype(mx.float16))
+    return c
+
+
 def _arrays():
     import mlx.core as mx
 
@@ -860,6 +874,7 @@ def _clone_cases():
         "chunked": lambda: _feed(kc.ChunkedKVCache(64), 40),
         "chunked past a step": lambda: _feed(kc.ChunkedKVCache(512), 300),
         "quantized": lambda: _feed(kc.QuantizedKVCache(64, 8), 40, 1, 1),
+        "msa": lambda: _msa(40, 1, 1),
         "arrays": _arrays,
         "composite": lambda: kc.CacheList(_feed(kc.KVCache(), 40),
                                           _feed(kc.RotatingKVCache(32), 20, 30)),
@@ -871,8 +886,9 @@ def test_a_snapshot_is_booked_at_the_bytes_its_clone_lands_at_for_each_cache(nam
     """For each cache a segment can hold, the booking made before a
     snapshot's clone is the bytes the prefix cache's clone helper lands
     at: a plain cache's tokens and not its grown buffer, a window's or a
-    chunk's whole buffer, a quantized cache's packed state, an SSM's
-    arrays, each part of a composite. Never below them, so a store never
+    chunk's whole buffer, a quantized cache's packed state, minimax_m3's
+    indexer keys with its keys and values, an SSM's arrays, each part of a
+    composite. Never below them, so a store never
     runs the pool over its budget until the clone lands."""
     from gmlx._vendor.mlx_vlm.apc import _clone_prompt_cache_for_apc
 
