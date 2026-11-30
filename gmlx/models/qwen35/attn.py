@@ -1000,8 +1000,8 @@ class OwnedQwen3_5Attention(_L.Qwen3_5Attention):
         elif (output is None and cache is None and self.training
               and env_bool("GMLX_TRAIN_BLOCKED_ATTN", True)):
             # Training: the query-block recompute keeps nothing quadratic
-            # in L on the gradient tape (MLX's own training path holds
-            # the full [B, H, L, L] softmax per layer).
+            # in L on the gradient tape (MLX's unfused training path
+            # holds the full [B, H, L, L] softmax per layer).
             output = blocked_attention(
                 queries, keys, values, scale=self.scale, mask=mask
             )

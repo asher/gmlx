@@ -421,7 +421,8 @@ mx.eval(mx.grad(f)(q))  # RuntimeError: [ScaledDotProductAttentionVJP] NYI: atte
   calls, and the same 32 shapes pass on it.
 - Affected: a gradient through `mx.fast.scaled_dot_product_attention` with 8 queries or fewer
   on a head dim the vector kernels take (64 and 128 measured), with or without sinks, in float32
-  or bfloat16. A training step whose longest row has 8 tokens or fewer is that case.
+  or bfloat16. A training step that feeds the model 8 queries or fewer is that case: under
+  mlx-lm's loss, which feeds the model all but the last token, a batch 9 tokens wide or less.
 - What goes wrong: under a gradient, mlx 0.32.5 takes its fused forward with a logsumexp output,
   and for 8 queries or fewer that forward is a vector kernel, which has none. The evaluation
   raises `[scaled_dot_product_attention] the vector kernels do not produce a logsumexp; the VJP
@@ -449,18 +450,24 @@ mx.eval(mx.grad(f)(q))  # RuntimeError: [scaled_dot_product_attention] the vecto
   sinks: on 0.32.5 all 24 cases of 1, 4 and 8 queries raise; at 9 queries the 4 without sinks
   pass and the 4 with sinks raise the sinks error above; all 32 pass on 0.32.3. With a boolean
   or additive array mask, 1 and 8 queries pass in all 32 cases on 0.32.5.
-- Where gmlx meets it: `gmlx train` and `gmlx distill train` with `GMLX_TRAIN_BLOCKED_ATTN=0`,
-  which sends training calls to the stock helper, on a batch whose longest row has 8 tokens or
-  fewer. One LoRA step of each tiny training architecture on such a batch raised for 14 of the
-  20 with the switch off and for none with it on. Of the six that passed, flint carries sinks,
-  which the scope already sent to the unfused ops, and the other five send an array mask.
+- Where gmlx meets it: a training step under `install_training_attention` with
+  `GMLX_TRAIN_BLOCKED_ATTN=0`, which sends training calls to the stock helper, that feeds the
+  model 8 queries or fewer. `gmlx train` pads each batch to one more than a multiple of 32
+  tokens, capped at `--max-seq-length`, and feeds the model all but the last token, so it meets
+  the bug only with `--max-seq-length` 9 or less. `gmlx distill train` pads each batch to a
+  multiple of 32 tokens and does not meet it. A custom training loop under the scope meets it
+  on any step of 8 queries or fewer. One LoRA step of each tiny training
+  architecture on an unpadded batch 9 tokens wide (rows of 9 and 6 tokens, so 8 queries) raised
+  for 14 of the 20 with the switch off and for none with it on. Of the six that passed, flint
+  carries sinks, which the scope already sent to the unfused ops, and the other five send an
+  array mask.
 - Guard: with `GMLX_TRAIN_BLOCKED_ATTN=0`, `install_training_attention` in
   `gmlx/tune/attention.py` sends a training call of 8 queries or fewer to `unfused_attention`
   where it would reach the stock helper (`vector_queries`, which reads the query length only).
   The owned qwen3.5 attention, which does not go through that helper, does the same. With the
   switch on, training calls of any length keep the blocked attention, which has no such limit.
   Calls in eval mode, as in serving, and calls with a cache go to mlx as before.
-- Test: `tests/tune/test_training_short_rows.py` takes a training step of 3 and of 8 tokens with
+- Test: `tests/tune/test_training_short_rows.py` takes a training step of 3 and of 8 queries with
   `GMLX_TRAIN_BLOCKED_ATTN=0` on the GPU, through the scope (a tiny llama) and through the owned
   qwen3.5 attention, and holds its gradients to the stock step on the CPU; without the route
   each step raises. `tests/tune/test_attention.py` checks the routes on the CPU: with the switch

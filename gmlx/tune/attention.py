@@ -1,9 +1,13 @@
 """Attention for training with bounded memory.
 
-Under gradient tracing, MLX runs ``mx.fast.scaled_dot_product_attention``
-through its unfused ops for both the forward and the backward, and the
-backward needs the full ``[B, H, T, T]`` softmax of every layer, which
-stays on the gradient tape until the step evaluates. ``blocked_attention``
+Where MLX differentiates ``mx.fast.scaled_dot_product_attention`` through
+its unfused ops, the backward needs the full ``[B, H, T, T]`` softmax of
+every layer, which stays on the gradient tape until the step evaluates.
+MLX 0.32.3 takes that path for every training call. MLX 0.32.5 takes it
+for a call with an array mask, a shape without a fused kernel or a CPU
+stream, and its fused GPU backward, which keeps a log-sum-exp per row,
+for the others (see below for the calls that backward raises on).
+``blocked_attention``
 computes the same attention over blocks of query rows inside an
 ``mx.custom_function``: the forward keeps the output and one float32
 log-sum-exp per row, and the backward recomputes each block's
@@ -42,9 +46,10 @@ _VECTOR_QUERIES = 8
 
 
 def vector_queries(queries) -> bool:
-    """Whether MLX serves ``queries`` on its vector kernels, which give no
-    log-sum-exp: ``_VECTOR_QUERIES`` queries or fewer. Reads the query
-    length and nothing else, so a longer call costs nothing."""
+    """Whether ``queries`` has ``_VECTOR_QUERIES`` queries or fewer, the
+    lengths MLX's vector kernels serve, which give no log-sum-exp. It checks
+    the query count only, not the head dim, the mask or the stream, so a
+    longer call costs one comparison."""
     return queries.shape[-2] <= _VECTOR_QUERIES
 
 
