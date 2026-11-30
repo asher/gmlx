@@ -22,7 +22,10 @@ positional scores that depend on parameters as the mask.
 Attention sinks are not supported by ``blocked_attention``. A training call
 with sinks takes ``unfused_attention``, MLX's unfused ops written out, so
 its gradient is autodiff of those ops. MLX 0.32.5 picks its fused GPU
-backward by dtype alone, and that backward raises on sinks.
+backward by dtype alone, and that backward raises on sinks. A training
+call of 8 queries or fewer takes ``unfused_attention`` too: MLX 0.32.5
+runs those on its vector kernels, which give no log-sum-exp, and its
+backward raises there.
 """
 from __future__ import annotations
 
@@ -33,6 +36,17 @@ from gmlx.upstream.patching import link, wrapped_with
 
 _BLOCK = 256
 _FLAG = "_gmlx_training_attention"
+# The most queries MLX's vector SDPA kernels take. They give no log-sum-exp,
+# so MLX 0.32.5's backward raises on them.
+_VECTOR_QUERIES = 8
+
+
+def takes_unfused(queries, sinks=None) -> bool:
+    """Whether a training call takes ``unfused_attention``: one with sinks,
+    which MLX's fused backward lacks, or one of ``_VECTOR_QUERIES`` queries
+    or fewer, which MLX's vector kernels serve without a log-sum-exp. Reads
+    the query length and nothing else, so a longer call costs nothing."""
+    return sinks is not None or queries.shape[-2] <= _VECTOR_QUERIES
 
 
 def _prep_mask(mask, Tq: int, Tk: int):
@@ -229,10 +243,11 @@ def install_training_attention(model, *, block: int = _BLOCK):
     while ``model.training`` is set. Patches the ``scaled_dot_product_attention``
     global in each module that defines one of the model's layer classes
     (the mlx-lm and mlx-vlm seam every stock attention calls) and returns
-    a function that restores them. A training call with attention sinks
-    takes ``unfused_attention`` instead, with ``GMLX_TRAIN_BLOCKED_ATTN=0``
-    too. Calls with a cache, made while the model is in eval mode or made
-    with ``GMLX_TRAIN_BLOCKED_ATTN=0`` without sinks, take the original path.
+    a function that restores them. A training call that ``takes_unfused``
+    (attention sinks, or 8 queries or fewer) takes ``unfused_attention``
+    instead, with ``GMLX_TRAIN_BLOCKED_ATTN=0`` too. Calls with a cache,
+    made while the model is in eval mode, or made with
+    ``GMLX_TRAIN_BLOCKED_ATTN=0`` past that, take the original path.
 
     The restore takes out each layer that is still on top. A layer that
     another installer wrapped since stays under that wrap, spent: it drops
@@ -259,7 +274,7 @@ def install_training_attention(model, *, block: int = _BLOCK):
                 if (trained is not None and trained.training and cache is None
                         and not kw and scale is not None
                         and isinstance(keys, mx.array)):
-                    if sinks is not None:
+                    if takes_unfused(queries, sinks):
                         return unfused_attention(queries, keys, values, scale=scale,
                                                  mask=mask, sinks=sinks)
                     if env_bool("GMLX_TRAIN_BLOCKED_ATTN", True):

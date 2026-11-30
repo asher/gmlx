@@ -415,6 +415,57 @@ mx.eval(mx.grad(f)(q))  # RuntimeError: [ScaledDotProductAttentionVJP] NYI: atte
   to the unfused path of mlx on the CPU for every mask form and grouped heads, gradients of q, k,
   v and the sinks included.
 
+## The GPU backward of attention with 8 queries or fewer raises
+
+- Dependency: mlx 0.32.5, GPU streams, measured. mlx 0.32.3 runs its unfused backward for these
+  calls, and the same 32 shapes pass on it.
+- Affected: a gradient through `mx.fast.scaled_dot_product_attention` with 8 queries or fewer
+  on a head dim the vector kernels take (64 and 128 measured), with or without sinks, in float32
+  or bfloat16. A training step whose longest row has 8 tokens or fewer is that case.
+- What goes wrong: under a gradient, mlx 0.32.5 takes its fused forward with a logsumexp output,
+  and for 8 queries or fewer that forward is a vector kernel, which has none. The evaluation
+  raises `[scaled_dot_product_attention] the vector kernels do not produce a logsumexp; the VJP
+  path requires the full-attention kernel`.
+- Not affected: 9 queries or more without sinks (mlx's fused backward runs); calls with an array
+  mask, boolean or additive, which mlx sends to its unfused path; the CPU; calls outside a
+  gradient. Head dim 512 at 8 queries passes.
+
+Smallest repro (a GPU stream):
+
+```python
+import mlx.core as mx
+
+q = mx.random.normal((1, 4, 8, 64))
+k = mx.random.normal((1, 2, 16, 64))
+v = mx.random.normal((1, 2, 16, 64))
+
+def f(q):
+    return mx.fast.scaled_dot_product_attention(q, k, v, scale=0.125).sum()
+
+mx.eval(mx.grad(f)(q))  # RuntimeError: [scaled_dot_product_attention] the vector kernels ...
+```
+
+- Measured on an M5, head dim 64 and 128 over 16 keys, float32 and bfloat16, with and without
+  sinks: on 0.32.5 all 24 cases of 1, 4 and 8 queries raise; at 9 queries the 4 without sinks
+  pass and the 4 with sinks raise the sinks error above; all 32 pass on 0.32.3. With a boolean
+  or additive array mask, 1 and 8 queries pass in all 32 cases on 0.32.5.
+- Where gmlx meets it: `gmlx train` and `gmlx distill train` with `GMLX_TRAIN_BLOCKED_ATTN=0`,
+  which sends training calls to the stock helper, on a batch whose longest row has 8 tokens or
+  fewer. One LoRA step of each tiny training architecture on such a batch raised for 14 of the
+  20 with the switch off and for none with it on. Of the six that passed, flint carries sinks,
+  which the scope already sent to the unfused ops, and the other five send an array mask.
+- Guard: `install_training_attention` in `gmlx/tune/attention.py` sends a training call of 8
+  queries or fewer to `unfused_attention`, whatever `GMLX_TRAIN_BLOCKED_ATTN` says, as it does a
+  call with sinks (`takes_unfused`, which reads the query length only). The owned qwen3.5
+  attention, which does not go through that helper, does the same. Calls in eval mode, as in
+  serving, and calls with a cache go to mlx as before.
+- Test: `tests/tune/test_training_short_rows.py` takes a training step of 3 and of 8 tokens with
+  `GMLX_TRAIN_BLOCKED_ATTN=0` on the GPU, through the scope (a tiny llama) and through the owned
+  qwen3.5 attention, and holds its gradients to the stock step on the CPU; without the route
+  each step raises. `tests/tune/test_attention.py` checks the routes on the CPU: 8 queries take
+  the unfused ops with the switch on and off, 9 stay where they were, and eval calls reach the
+  stock helper.
+
 ## The diffusers single-file loader leaves a BF16 tensor outside a linear layer undecoded
 
 - Dependency: diffusers at e0abab83, the revision the image reference scripts under
