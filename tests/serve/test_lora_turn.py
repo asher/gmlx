@@ -953,6 +953,41 @@ def test_a_measured_drain_past_the_turns_limit_names_no_file_of_a_peer(
     assert x.lora.pending == 6 * GB
 
 
+def test_a_turn_short_of_measured_room_waits_for_chat_in_use_before_it_drains(
+        monkeypatch):
+    """The working set is 3 GB short while a chat model is in use: the
+    turn waits for that model first and drains no segment. Once the chat
+    model is done, the turn drains the busy segment that covers the
+    shortfall and books once its teardown frees the room."""
+    pool = make_pool(monkeypatch, 40, retry=LONG)
+    x = image(pool, "x", 4, busy=True)
+    c = chat(pool, "c", 3, busy=1)
+    seg, live = busy_segment(pool, "/peer.gguf", 4)
+    pool._headroom_fn = lambda: (7 if seg.gone.is_set() else 3) * GB
+    w = waits(pool)
+    released, again = threading.Event(), threading.Event()
+    wait = w.wait
+
+    def wait_after_release(timeout=None):
+        if released.is_set():
+            again.set()
+        return wait(timeout)
+    w.wait = wait_after_release
+    t, out = start("image-worker-test",
+                   lambda: pool.lora_turn(x, 6 * GB, subject="s"))
+    assert w.waiting.wait(60)
+    assert not seg.draining and t.is_alive()
+    with pool._lock:
+        released.set()
+        pool.release(c)
+    assert again.wait(60)
+    assert seg.draining and t.is_alive()
+    free_cache(seg, live)
+    finish(t, out)
+    assert x.lora.pending == 6 * GB and seg.gone.is_set()
+    assert pool._drain_held == 0
+
+
 def test_an_image_load_the_measure_defers_drains_the_busy_segment_for_it(
         monkeypatch):
     """An image model's load whose measure is 3 GB short drains the busy

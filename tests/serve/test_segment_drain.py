@@ -282,6 +282,28 @@ def test_a_load_the_measure_defers_drains_the_busy_segments_that_cover_it(
     _op(seg, Op.CACHE_FREE, [live])
 
 
+def test_a_segment_load_or_a_gate_question_the_measure_defers_drains_nothing(
+        monkeypatch):
+    """The same shortfall for a segment's own load, which never drains
+    another, and for the plain build's gate question, which loads nothing:
+    each is refused and every busy segment keeps serving."""
+    from gmlx.serve import capacity
+
+    _, pool, _ = make_pool(64, {"/new.gguf": 8})
+    segs = [_busy(pool, f"/{n}.gguf", 2) for n in "ab"]
+
+    def gate(nbytes, model_id, **kw):
+        capacity._defer(f"{model_id} does not fit the measured room",
+                        short=3 * GB)
+    monkeypatch.setattr(capacity, "preload_gate", gate)
+    with pytest.raises(SegmentNoRoom, match="the measured room"):
+        _segment(pool, "/d.gguf", 2)
+    assert not pool._gate_fits(8 * GB, "/new.gguf")
+    assert [s.draining for s, _ in segs] == [False, False]
+    for seg, live in segs:
+        _op(seg, Op.CACHE_FREE, [live])
+
+
 def test_a_drain_wait_that_raises_lets_the_room_go():
     """The load's wait for the segment it drains raises, here at its seam,
     before the load holds the room: the drain lets it go itself, and a
