@@ -22,6 +22,7 @@ peer store.
 | `segment.py` | `Segment`: one node's layers and the GGUF tensors they read |
 | `cache.py` | `RemoteSegmentCache`: the coordinator's stand-in for a remote segment's caches |
 | `host.py` | `SegmentHost` and `Hosting`: the follower's end of a split model, the segments other Macs place here |
+| `memory.py` | The bytes this Mac holds for its peers, as the memory governor reads and frees them |
 | `placement.py` | `plan_split` and `plan_for`: which Mac holds which layers, and why |
 | `cli.py` | `gmlx cluster` |
 
@@ -549,6 +550,57 @@ eviction order and the busy rule, `tests/serve/test_segment_drain.py` the
 drain and the wait for a draining entry, and
 `tests/serve/test_cb_phase_threads.py` counts the command buffer commits
 of a segment thread in decode beside an engine thread in prefill.
+
+## Peer bytes in the governor
+
+The memory governor (`gmlx/serve/governor.py`) frees the bytes this Mac
+holds for its peers before its own caches. They are the prefix-cache
+snapshots held here for the segments other Macs placed on this Mac, and
+those segments while they are idle. `gmlx/cluster/memory.py` reads and
+frees them:
+
+- `peer_reclaimable_bytes()`: the snapshots, and the idle segments that
+  are neither draining nor pinned.
+- `peer_pending_bytes()`: the bytes freed and not yet back. A segment the
+  governor takes leaves the pool at once and tears down on a thread of
+  its own (`gmlx-segment-shed`), under the build lock as every teardown
+  does. Its bytes count here until that teardown ends. A segment the
+  pool evicts or drains for a load is that load's room, and never counts
+  here.
+- `evict_peer_bytes(want)`: frees snapshots oldest first, then whole idle
+  segments, least recently used first, only for what the snapshots
+  cannot cover. It returns the bytes freed now and the bytes newly
+  pending.
+
+`set_snapshot_store(store)` installs the store of the snapshots. With
+none installed they count 0. With no segment hosted here and no store,
+each function returns 0 and frees nothing, so the governor's numbers are
+what they are without a cluster.
+
+Admission. When a join is over the budget in green or yellow,
+`cover_admission_shortfall` counts the peer bytes in the room, those
+coming back included. If the room cannot cover what the join is short,
+nothing is evicted, as without a cluster. The bytes coming back come off
+the shortfall first, so nothing is evicted for bytes about to return.
+Peer bytes go next, then the prompt cache pool, then the drafter's
+prefix layer. While bytes coming back count toward the shortfall, the
+join defers on every pass with no retry back-off and evicts nothing for
+them. The first pass after they land clears the MLX cache, measures the
+shortfall again, and admits the join on the governor's test when it is
+gone; else the pass goes on as a normal one for what is short. The wait
+belongs to its join: the gate clears it when any of the join's rows is
+admitted, by any route, and when none of them waits in the queue, so the
+next join's first pass is a normal pass.
+
+Sheds. Every shed of the registered caches (`_evict_registered`) takes
+peer bytes first, up to its need, which is its fraction of the
+registered bytes. The registered caches then shed only the remainder. A
+segment in teardown counts as freed, and the tick does not wait for it.
+A full fraction takes all of both.
+
+`tests/serve/test_governor_peer_bytes.py` covers both paths on a pool
+with real segments and a stand-in snapshot store, and that with no
+cluster the governor's numbers do not change.
 
 ## Placement
 
