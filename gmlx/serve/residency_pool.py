@@ -734,6 +734,11 @@ class _PoolCore:
                         "idle_s": max(0.0, now - e.last_access),
                         "kv_quant": (e.kv_policy.to_json()
                                      if e.kv_policy is not None else None),
+                        # A split model's caches on its followers, as their
+                        # last forwards reported them: never in this Mac's
+                        # bytes.
+                        **({"remote_bytes": e.split.remote_bytes()}
+                           if e.split is not None else {}),
                     }
                     for e in self._entries.values()
                 ],

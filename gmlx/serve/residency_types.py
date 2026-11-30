@@ -254,6 +254,9 @@ class _Entry:
     lora: _Ledger | None = None  # an image or video entry's LoRA bytes
     tearing: int = 0            # counted until its teardown or release ends
     segment: Any = None         # a segment entry's SegmentHost
+    # A split model's Split (gmlx.cluster.coordinator): its layers on the
+    # followers, whose bytes are theirs to price.
+    split: Any = None
     # A segment's prefix-cache bytes held for its peer: snapshots and the
     # prefix entries cloned from them, until each runs as a request's
     # cache, which its KV room prices.

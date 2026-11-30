@@ -3618,6 +3618,9 @@ def _serve(cfg: ServerCfg, a, reload_fn) -> int:
     # and this run's sockets when the server stops.
     from .patches.session_sockets import prepare_session_sockets
     prepare_session_sockets(host, port)
+    # Paired Macs reach this one on its cluster listener while it serves.
+    from .patches.cluster import prepare_cluster
+    prepare_cluster(cfg)
 
     loop = "uvloop" if _has_uvloop() else "auto"
     uvicorn.run("gmlx._vendor.mlx_vlm.server:app", host=host, port=port, workers=1,

@@ -526,6 +526,7 @@ def _resident_models_view() -> list:
             "idle_s": round(e.get("idle_s", 0.0), 1),
             "ttl_s": e.get("ttl_s"),
             "kv_quant": e.get("kv_quant"),
+            **({"remote_bytes": e["remote_bytes"]} if "remote_bytes" in e else {}),
         })
     return out
 

@@ -29,7 +29,7 @@ from gmlx.load import loader as loader_mod
 from gmlx.load import populate
 from gmlx.load.loader import segment_source_key, weights_source_key
 from gmlx.serve.residency import SEGMENT_KIND
-from test_loader_api import _HD, _KV, _mint_tiny_llama
+from test_loader_api import _HD, _HID, _KV, _mint_tiny_llama
 from test_residency import GB, acquire, make_pool, resident
 
 pytestmark = pytest.mark.host_gb(64)
@@ -244,11 +244,12 @@ def test_handles_of_another_link_are_stale_and_unknown_ones_not_found(follower):
             f.link.request(Op.CACHE_FINALIZE, handle=bad)
         assert e.value.status == status and not f.link.closed
     with pytest.raises(ClusterRemoteError) as e:
-        f.link.request(Op.FORWARD, model=mid)
-    assert e.value.status == Status.E_REFUSED and not f.link.closed
-    with pytest.raises(ClusterRemoteError) as e:
         f.link.request(Op.CACHE_MAKE, model=mid + 1, meta={})
     assert e.value.status == Status.E_NOT_FOUND
+    # A FORWARD with no hidden state breaks the frame contract: the link closes.
+    with pytest.raises(ClusterRemoteError) as e:
+        f.link.request(Op.FORWARD, model=mid)
+    assert e.value.status == Status.E_PROTO and f.link.closed
 
 
 def test_a_dropped_link_frees_its_caches_and_the_layers_stay_for_the_next(follower):
@@ -369,7 +370,8 @@ def test_a_draining_segment_says_so_on_its_links_replies_and_goes_with_its_last_
         follower):
     """This Mac's own load needs the room of a segment with a live request
     cache, so the segment drains. Every reply on its link carries
-    DRAINING, a refusal's and STAT's too; a link without it hears none.
+    DRAINING, a refusal's, a forward's and STAT's too; a link without it
+    hears none.
     A LOAD of its range is refused no room on either link. It goes once
     the live cache is freed, the load lands, and the link's next op hears
     the segment was evicted."""
@@ -399,12 +401,16 @@ def test_a_draining_segment_says_so_on_its_links_replies_and_goes_with_its_last_
     for ask, status in ((lambda: f.link.request(Op.CACHE_CLONE, handle=live,
                                                 meta={"snapshot": True}), Status.E_NO_ROOM),
                         (lambda: _load(f), Status.E_NO_ROOM),
-                        (lambda: f.link.request(Op.FORWARD, model=mid), Status.E_REFUSED),
                         (lambda: f.link.request(Op.LEDGER), Status.E_REFUSED)):
         f.link.draining = False
         with pytest.raises(ClusterRemoteError) as e:
             ask()
         assert e.value.status == status and f.link.draining and not f.link.closed
+    # The live rows run on while it drains.
+    f.link.draining = False
+    hidden = P.Tensor.from_mx(mx.zeros((1, 1, _HID), mx.float16), P.ROLE_HIDDEN)
+    reply = f.link.request(Op.FORWARD, model=mid, handle=live, tensors=[hidden])
+    assert reply.meta["size"] == 5 and f.link.draining
     other = f.a.link_to(f.b)
     with pytest.raises(ClusterRemoteError) as e:
         _load(f, link=other)
@@ -738,3 +744,37 @@ def test_a_load_this_mac_cannot_serve_is_refused(follower, ask, status, words):
         f.link.request(Op.LOAD, meta=meta)
     assert e.value.status == status and words in e.value.message
     assert f.link.closed == (status == Status.E_PROTO) and _segments(f.pool) == []
+
+
+def test_a_split_models_followers_bytes_show_in_its_view_and_count_nowhere_here(
+        monkeypatch):
+    from gmlx.serve.patches import routes
+
+    _, pool, _ = make_pool(64, {"/m.gguf": 4})
+    model = acquire(pool, "/m.gguf")
+    model.split = SimpleNamespace(remote_bytes=lambda: 3 * GB)
+    pkg = importlib.import_module("gmlx._vendor.mlx_vlm.server")
+    monkeypatch.setattr(pkg, "_kq_residency_pool", pool, raising=False)
+    (row,) = pool.stats()["resident"]
+    assert row["remote_bytes"] == 3 * GB and row["footprint_bytes"] == 4 * GB
+    assert pool.stats()["resident_bytes"] == 4 * GB
+    (view,) = routes._resident_models_view()
+    assert view["remote_bytes"] == 3 * GB
+    model.split = None
+    assert "remote_bytes" not in pool.stats()["resident"][0]
+
+
+def test_closing_the_hosting_unloads_its_segments_and_counts_no_peer_bytes(follower):
+    from gmlx.cluster import memory as cm
+
+    f = follower
+    _load(f)
+    (seg,) = _segments(f.pool)
+    f.link.bye()
+    f.b.settle()                         # the link's end lets go of the segment
+    assert seg.segment.links == 0 and f.pool.idle_segment_bytes() > 0
+    assert cm.snapshot_store() is f.hosting.snapshots
+    f.hosting.close()
+    assert _segments(f.pool) == [] and seg.gone.is_set()
+    assert f.pool.idle_segment_bytes() == 0 and cm.peer_reclaimable_bytes() == 0
+    assert cm.snapshot_store() is None

@@ -1,0 +1,107 @@
+"""The cluster in a serving process: it starts with the server when a peer
+is paired, hosts the segments paired Macs place here, and stops with the
+server, the segments it hosted unloaded. Off, or with its port taken, the
+server runs as it does without a cluster. CPU only: the listener binds
+loopback on port 0 and never advertises."""
+from __future__ import annotations
+
+import asyncio
+import importlib
+import os
+from types import SimpleNamespace
+
+import pytest
+
+from gmlx.cluster import memory as cm
+from gmlx.cluster.protocol import Op
+from gmlx.config import ClusterCfg
+from gmlx.serve.patches import cluster as sc
+from gmlx.serve.residency import SEGMENT_KIND
+import test_segment_entry as _entry_tests
+from test_residency import make_pool
+
+pytestmark = pytest.mark.host_gb(64)
+
+gguf = _entry_tests.gguf
+
+
+def _cfg(tmp_path, **kw):
+    ccfg = ClusterCfg(**{"port": 0, "discover": False, "name": "beta", **kw})
+    return SimpleNamespace(cluster=ccfg, model_dirs=[str(tmp_path / "models")])
+
+
+@pytest.fixture
+def paired(make_node):
+    """``(a, b)``: a paired with b, b's listener stopped so the server's
+    own takes its place."""
+    a, b = make_node("alpha"), make_node("beta")
+    b.listen()
+    a.pair_to(b)
+    b.listener.stop()
+    b.listener = None
+    return a, b
+
+
+def test_the_server_hosts_segments_while_it_runs_and_unloads_them_when_it_stops(
+        paired, gguf, tmp_path):
+    a, b = paired
+    path, ident = gguf
+    _, pool, _ = make_pool(64, {})
+    node = sc.start_cluster(_cfg(tmp_path), pool, model_paths=[path], home=b.home,
+                            addresses=["127.0.0.1"])
+    assert node is not None and node.advert is None
+    assert cm.snapshot_store() is node.hosting.snapshots
+    b.listener = node.listener
+    link = a.link_to(b)
+    reply = link.request(Op.LOAD, meta={"identity": ident, "file": os.path.basename(path),
+                                        "start": 2, "end": 4, "kv_bytes": 1 << 20})
+    assert reply.meta["start"] == 2
+    (seg,) = [e for e in pool._entries.values() if e.kind == SEGMENT_KIND]
+    assert link.stat().meta["segments"][0]["links"] == 1
+    node.stop()
+    b.listener = None
+    assert not node.listener.active
+    link.close()
+    assert seg.gone.is_set() and not [e for e in pool._entries.values()
+                                      if e.kind == SEGMENT_KIND]
+    assert cm.snapshot_store() is None
+
+
+def test_off_or_with_its_port_taken_the_server_runs_without_a_cluster(paired, make_node,
+                                                                    tmp_path):
+    a, b = paired
+    _, pool, _ = make_pool(64, {})
+    assert sc.start_cluster(_cfg(tmp_path, enabled=False), pool, home=b.home,
+                            addresses=["127.0.0.1"]) is None
+    alone = make_node("gamma")
+    assert sc.start_cluster(_cfg(tmp_path), pool, home=alone.home,
+                            addresses=["127.0.0.1"]) is None      # nothing paired
+    taken = b.listen()
+    node = sc.start_cluster(_cfg(tmp_path, port=taken.port), pool, home=b.home,
+                            addresses=["127.0.0.1"])
+    assert node is None and cm.snapshot_store() is None
+
+
+def test_a_segments_file_is_looked_for_where_this_mac_keeps_models(tmp_path):
+    cfg = SimpleNamespace(cluster=ClusterCfg(push_dir="~/pushed"),
+                          model_dirs=[str(tmp_path / "a"), str(tmp_path / "a")])
+    dirs = sc.segment_dirs(cfg, [str(tmp_path / "b" / "m.gguf"), "", str(tmp_path / "a" / "x")])
+    assert dirs == [os.path.expanduser("~/pushed"), str(tmp_path / "a"), str(tmp_path / "b")]
+
+
+def test_the_cluster_starts_with_the_server_and_stops_with_it(monkeypatch):
+    seen: list = []
+    monkeypatch.setattr(sc, "_start", lambda cfg: seen.append(("start", cfg)))
+    monkeypatch.setattr(sc, "stop_cluster", lambda: seen.append(("stop",)))
+    app = importlib.import_module("gmlx._vendor.mlx_vlm.server.app").app
+    original = app.router.lifespan_context
+    try:
+        sc.prepare_cluster("cfg")
+
+        async def run():
+            async with app.router.lifespan_context(app):
+                seen.append(("serving",))
+        asyncio.run(run())
+    finally:
+        app.router.lifespan_context = original
+    assert seen == [("start", "cfg"), ("serving",), ("stop",)]
