@@ -42,14 +42,11 @@ never calls these functions for itself.
 
 from __future__ import annotations
 
-import contextlib
 import importlib
 import io
 import os
-import shutil
 import stat
 import sys
-import tempfile
 from pathlib import Path
 
 from gmlx.safe_path import (
@@ -287,21 +284,6 @@ def _audio_reader(original):
     return read
 
 
-@contextlib.contextmanager
-def _private_file(data: bytes, suffix: str):
-    """Write ``data`` to a file in a new private folder and yield its path.
-    The folder is removed afterwards."""
-    folder = tempfile.mkdtemp(prefix="gmlx-media-")        # mode 0700
-    try:
-        path = os.path.join(folder, f"media{suffix}")
-        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
-        with os.fdopen(fd, "wb") as f:
-            f.write(data)
-        yield path
-    finally:
-        shutil.rmtree(folder, ignore_errors=True)
-
-
 def _video_loader(original):
     # The stock loader is never called: media_decode.read_video does its work
     # within the limits.
@@ -324,7 +306,7 @@ def _video_loader(original):
         _check_container(data, "video")
         # The video reader opens files only, and a path it is handed goes
         # through ffmpeg's protocol parsing, so inline data becomes a file.
-        with _private_file(data, ".video") as path:
+        with media_programs.private_file(data, ".video") as path:
             return media_decode.read_video(path, *args, **kwargs)
     return load_video
 

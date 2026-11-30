@@ -1043,6 +1043,95 @@ def test_ffmpeg_stops_at_a_duration(endless_ffmpeg):
     assert _gone(int((endless_ffmpeg / "ffmpeg.pid").read_text()))
 
 
+def _ffmpeg_writes(path, *args) -> bytes:
+    """Write ``path`` with ffmpeg from the inputs and options ``args``, and
+    give its bytes."""
+    subprocess.run([media_programs.find("ffmpeg"), "-v", "error", "-y", *args, str(path)],
+                   check=True, capture_output=True)
+    return path.read_bytes()
+
+
+def _top_level_boxes(data: bytes) -> list[str]:
+    boxes, at = [], 0
+    while at + 8 <= len(data):
+        size = int.from_bytes(data[at:at + 4], "big")
+        boxes.append(data[at + 4:at + 8].decode("latin-1"))
+        if size < 8:
+            break
+        at += size
+    return boxes
+
+
+def test_an_m4a_with_its_index_after_the_audio_decodes_from_bytes(tmp_path, ffmpeg_reader):
+    """ffmpeg cannot seek in a pipe, and from one an M4A whose moov box
+    follows the audio decodes to no samples, past the few seconds that
+    ffmpeg can seek back over. ffmpeg writes the box last unless told
+    otherwise."""
+    path = tmp_path / "clip.m4a"
+    data = _ffmpeg_writes(path, "-f", "lavfi", "-i",
+                          "sine=frequency=500:sample_rate=44100:duration=10", "-ac", "2",
+                          "-c:a", "aac")
+    boxes = _top_level_boxes(data)
+    assert boxes.index("moov") > boxes.index("mdat")
+    inline, rate = md.read_audio(io.BytesIO(data), dtype="int16")
+    from_file, _ = md.read_audio(str(path), dtype="int16")
+    assert rate == 44100 and inline.shape == (441000, 2)
+    assert np.array_equal(inline, from_file)
+
+
+@pytest.mark.parametrize("inline", [False, True], ids=["file", "bytes"])
+def test_the_first_audio_track_that_holds_samples_is_decoded(tmp_path, ffmpeg_reader,
+                                                             inline):
+    """The first track holds no samples, at 16 kHz mono; the second, the
+    default, a second of 800 Hz at 48 kHz stereo. The second decodes at its
+    own rate and channels."""
+    path = tmp_path / "tracks.mka"
+    data = _ffmpeg_writes(
+        path, "-f", "lavfi", "-i", "sine=frequency=400:sample_rate=16000:duration=1",
+        "-f", "lavfi", "-i", "aevalsrc=sin(800*2*PI*t)|sin(800*2*PI*t):s=48000:d=1",
+        "-filter_complex", "[0:a]atrim=end_sample=0[empty]", "-map", "[empty]",
+        "-map", "1:a", "-c:a", "pcm_s16le", "-disposition:a:0", "0",
+        "-disposition:a:1", "default")
+    got, rate = md.read_audio(io.BytesIO(data) if inline else str(path), dtype="float32")
+    assert rate == 48000 and got.shape == (48000, 2)
+    spectrum = np.abs(np.fft.rfft(got[:, 0]))
+    assert np.fft.rfftfreq(len(got), 1 / rate)[np.argmax(spectrum)] == pytest.approx(800)
+
+
+def test_audio_that_decodes_to_no_samples_is_refused(installed, tmp_path, ffmpeg_reader):
+    """An AIFF of a header and no frames: ffmpeg ends with status 0 and no
+    samples. Chat ran the model on the empty clip, and embeddings refused
+    it as too short to embed."""
+    from gmlx._vendor.mlx_vlm.server.generation import PromptTooLongError
+
+    data = _ffmpeg_writes(tmp_path / "empty.aiff", "-f", "lavfi", "-i",
+                          "anullsrc=r=16000:cl=mono", "-t", "0", "-c:a", "pcm_s16be")
+    with pytest.raises(MediaRefused, match=r"^input_audio decodes to no audio samples\. "
+                                           r"Check that the clip plays, and send it again\.$"):
+        md.read_audio(io.BytesIO(data), field="input_audio")
+
+    class Processor:
+        def __call__(self, **kwargs):
+            raise AssertionError("the processor ran on an empty clip")
+    with pytest.raises(PromptTooLongError, match="decodes to no audio samples"):
+        _UTILS.prepare_inputs(Processor(), audio=[io.BytesIO(data)], prompts="hi")
+
+
+def test_ffmpeg_errors_name_inline_audio_by_its_field(monkeypatch):
+    """ffmpeg's errors name its input, and the input of inline audio is a
+    private file of the server, so the error names the field instead."""
+    def run(argv, data, limit, keep=False):
+        return 1, bytearray(), f"Error opening input file {argv[argv.index('-i') + 1]}.".encode()
+    monkeypatch.setattr(media_programs, "_run_bounded", run)
+    monkeypatch.setattr(media_programs, "program", lambda name: name)
+    probe = b'{"streams": [{"sample_rate": "16000", "channels": 1}]}'
+    monkeypatch.setattr(media_programs, "_run", lambda argv, data: type(
+        "P", (), {"returncode": 0, "stderr": b"", "stdout": probe})())
+    with pytest.raises(RuntimeError, match=r"^ffmpeg decoding failed: Error opening input "
+                                           r"file input_audio\.$"):
+        media_programs.decode(b"x", "input_audio")
+
+
 def test_ffmpeg_mode_mixes_stereo_down_as_ffmpeg_does():
     left = np.arange(-4000, 4000, 8, dtype=np.int64)
     clip = wav(np.stack([left, left // 2], axis=1).reshape(-1), 8000, channels=2)

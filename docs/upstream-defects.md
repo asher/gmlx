@@ -604,6 +604,9 @@ utils.load_audio("t.wav", sample_rate=24000)  # 0.6.8: TypeError: ... 'duration'
   second and twice the filter's reach past a cut, so the cut samples are the start of a whole
   read. It names the format from the first bytes itself, past ID3 tags, and refuses bytes of no
   format it knows with its own text, so its answers do not move with the mlx-audio release.
+  Its ffmpeg decode takes three more changes from 0.6.8: inline bytes decode from a private
+  file, as ffmpeg cannot seek in a pipe; the audio tracks are tried in order; and a decode of no
+  samples is refused.
 - Test: `tests/serve/test_media_decode.py` holds the reader to fixed values: the rates, channels
   and dtypes, a tone through the FIR up and down, the rounded cut and its stop on a clip past
   the limit, the format routes and the refusal text. With the 0.5.8 signature,
