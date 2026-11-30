@@ -234,11 +234,36 @@ def test_a_pairing_handed_over_in_the_pending_folder_is_honored(make_node):
     pair_with(TcpTransport(), LOOPBACK, lst.port, "K7QD2MX9PT", mine=a.mine())
     b.settle()
     assert b.home.find("laptop").node_id == a.home.node_id()
-    # The outcome waits in the document for the command that wrote it, the
-    # code cannot be used again, and the listener's own event stays clear.
+    # The outcome waits in the document for the command that wrote it, and
+    # the listener's own event stays clear.
     doc = b.home.read_pending(key)
     assert doc["paired"] == a.home.node_id() and "claimed" in doc
-    assert b.home.pending_keys() == [] and not lst.paired.is_set()
+    assert not lst.paired.is_set()
+
+
+@pytest.mark.parametrize("handed", [True, False])
+def test_a_late_joiner_of_a_code_another_mac_took_is_told_so(make_node, handed):
+    """One joiner paired with the code; a second that proves it after is
+    told another Mac took it, and nothing changes in either store."""
+    a, b, c = make_node("alpha"), make_node("beta"), make_node("gamma")
+    lst = b.listen()
+    key = pairing.pair_key("K7QD2MX9PT", b.home.node_id())
+    if handed:
+        b.home.write_pending(key, time.time() + 600, name="laptop")
+    else:
+        lst.expect_pairing(key, time.time() + 600, name="laptop")
+    pair_with(TcpTransport(), LOOPBACK, lst.port, "K7QD2MX9PT", mine=a.mine())
+    b.settle()
+    with pytest.raises(ClusterRemoteError,
+                       match="another Mac took the pairing code first") as e:
+        pair_with(TcpTransport(), LOOPBACK, lst.port, "K7QD2MX9PT", mine=c.mine())
+    b.settle()
+    assert e.value.status == Status.E_AUTH and c.home.peers() == []
+    assert [(p.name, p.node_id) for p in b.home.peers()] == [("laptop", a.home.node_id())]
+    if handed:
+        assert b.home.read_pending(key)["paired"] == a.home.node_id()
+    else:
+        assert lst.paired_record.node_id == a.home.node_id()
 
 
 @pytest.mark.parametrize("race", ["withdrawn", "taken"])
@@ -333,7 +358,7 @@ def test_a_pairing_not_taken_back_ends_with_the_error_and_spends_the_code(make_n
     else:
         assert lst.pair_error == why and not lst.paired.is_set()
     monkeypatch.setattr(lst, "_send", real)
-    with pytest.raises(ClusterRemoteError, match="no pairing is waiting"):
+    with pytest.raises(ClusterRemoteError, match="another Mac took the pairing code first"):
         pair_with(TcpTransport(), LOOPBACK, lst.port, "K7QD2MX9PT", mine=c.mine())
     assert [p.name for p in b.home.peers()] == ["alpha"]
 
@@ -358,10 +383,15 @@ def test_a_settle_that_finds_no_document_logs_one_line(make_node, monkeypatch, c
 
 
 def test_the_pending_folder_sweeps_expired_documents_and_caps_the_rest(tmp_path):
+    """An expired document is offered to no joiner and counts for no cap;
+    a listing removes it once the grace after its expiry has passed."""
     home = pairing.ClusterHome(tmp_path)
     old = pairing.pair_key("K7QD2MX9PT", home.node_id())
+    gone = pairing.pair_key("M3RT8WX2KD", home.node_id())
     home.write_pending(old, time.time() - 1)
-    assert home.pending_keys() == [] and not home.pending_file(old).exists()
+    home.write_pending(gone, time.time() - pairing.PENDING_GRACE_S - 1)
+    assert home.pending_keys() == [] and not home.pending_file(gone).exists()
+    assert home.pending_file(old).exists()
     keys = [bytes([i]) * 32 for i in range(pairing.PENDING_MAX)]
     for k in keys:
         home.write_pending(k, time.time() + 600)

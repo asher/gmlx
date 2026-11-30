@@ -322,9 +322,14 @@ def _outcome(home, doc):
 
 def _swept(doc, seen) -> bool:
     """Whether a handed pairing's document is gone because a listing swept
-    it: it was last seen unclaimed, and its code has expired since. No
-    listener claims an expired code."""
-    return doc is None and "claimed" not in seen and time.time() >= seen["expires"]
+    it: it was last seen unclaimed, and the grace after its expiry has
+    passed since. Before that a listing keeps it, so a document gone
+    sooner was claimed after the last look and removed as its outcome
+    failed to write."""
+    from .pairing import PENDING_GRACE_S
+
+    return doc is None and "claimed" not in seen \
+        and time.time() >= seen["expires"] + PENDING_GRACE_S
 
 
 def _take_back(home, key: bytes, seen: dict):

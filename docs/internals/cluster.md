@@ -150,28 +150,29 @@ derived key, its expiry and the name to keep into a document of its own
 in the `pending` folder, named by a hash of the key. At most 4 wait at
 once (`PENDING_MAX`), and a fifth command is refused in one line. A
 listener checks a joiner's one AUTH proof against its own code's key,
-when it has one, and against the key of each waiting document that has
-not expired and is not claimed. So a guess gets one try per waiting code,
-under the same handshake caps. A joiner's HELLO lists the folder, under
-the lock, only when the folder changed since the last listing, so a
-HELLO costs one stat. When the proof matches a document's key and both
-checks pass, the listener claims the document under the lock, checking
-it again there. It refuses `E_AUTH` "the pairing code was withdrawn"
-when the command has taken it back, and "another Mac took the pairing
-code first" when another joiner's listener claimed it. The listener's
+when it has one, and against the key of each waiting document, until
+each expires. So a guess gets one try per waiting code, under the same
+handshake caps. A joiner's HELLO lists the folder, under the lock, only
+when the folder changed since the last listing, so a HELLO costs one
+stat. When the proof matches a document's key and both checks pass, the
+listener claims the document under the lock, checking it again there.
+It refuses `E_AUTH` "the pairing code was withdrawn" when the command
+has taken it back, and "another Mac took the pairing code first" when
+another joiner's listener claimed it or paired with it. The listener's
 own code is claimed at the same point, under a lock of the listener, so
-of two joiners that prove it at once the second gets that refusal and
-the command reports the first. It then stores
+of two joiners that prove it at once the second gets that refusal, and
+the command reports the first. A joiner that proves either code after
+another paired with it gets the same refusal. The listener then stores
 the pairing and writes the outcome into the document: the node id it
-paired, or why the store failed. An OK that does not go out takes the
-store back, and then releases the claim, so the code can be proved
-again. When the take-back cannot be written, the pairing ends with that
-error and the code is spent, so no second Mac pairs with it while this
-Mac keeps the first one's key; the listener's own code ends the same
-way. When the outcome cannot be written, the document is removed, so the
-code is never taken twice, and the command says the listener's log has
-the reason; a listener that finds the document gone when it writes the
-outcome logs one line.
+paired, or why the store failed. An OK that does not go out takes the store back, and then
+releases the claim, so the code can be proved again. When the take-back
+cannot be written, the pairing ends with that error and the code is
+spent, so no second Mac pairs with it while this Mac keeps the first
+one's key; the listener's own code ends the same way. When the outcome
+cannot be written, the document is removed, so the code is never taken
+twice, and the command says the listener's log has the reason; a
+listener that finds the document gone when it writes the outcome logs
+one line.
 
 The command reads its own document every half second, prints the
 outcome and removes the document. A listener that claimed it says how
@@ -184,10 +185,13 @@ waits it also tries the port again, binding the addresses it looked up
 at most 30 s before (`TARGETS_TTL_S`). Once those bind, it looks them up
 again and binds afresh if they moved, so a bridge that came up meanwhile
 is bound too. Once the holder has gone, it takes its code back and waits
-on the port itself. Expired documents are removed whenever the folder is
-listed, a claimed one a minute after its expiry. A document that was
-unclaimed when the command last read it and is gone after its expiry
-was removed that way, and the command says the code expired. A
+on the port itself. A listing of the folder removes each document a
+minute after its expiry (`PENDING_GRACE_S`), and an expired one that no
+listener took counts toward no cap. A document that was unclaimed when
+the command last read it and is gone once that minute has passed was
+removed that way, and the command says the code expired. One gone
+sooner was claimed after that look and removed as its outcome failed to
+write, and the command says the listener did not say how it ended. A
 `pending.json` that an earlier gmlx wrote is never read.
 
 ## Deadlines

@@ -182,8 +182,11 @@ class Listener:
         self._pair_key: bytes | None = None
         self._pair_expires = 0.0
         # Set while a joiner that proved the code of expect_pairing has its
-        # pairing stored, so a second one that proved it too is refused.
+        # pairing stored, so a second one that proved it too is refused;
+        # spent once one paired with it, or its pairing could not be taken
+        # back, so a late joiner hears another Mac took it.
         self._pair_taken = False
+        self._pair_spent = False
         self._pair_lock = threading.Lock()
         self._pair_name: str | None = None
         # The outcome of a pairing with the code of expect_pairing, for the
@@ -210,7 +213,7 @@ class Listener:
     def expect_pairing(self, key: bytes, expires: float, name: str | None = None) -> None:
         with self._pair_lock:
             self._pair_key, self._pair_expires, self._pair_name = key, expires, name
-            self._pair_taken = False
+            self._pair_taken = self._pair_spent = False
         self.paired.clear()
         self.paired_record = None
         self.pair_error = None
@@ -423,12 +426,14 @@ class Listener:
 
     def _pairing_keys(self) -> list[tuple[bytes, str | None, bool]]:
         """``(key, name, handed)`` of each pairing a joiner may prove here:
-        the code of expect_pairing while it holds, then each one another
-        process waits on in the pending folder (``handed``)."""
+        the code of expect_pairing until it expires, then each one another
+        process waits on in the pending folder (``handed``). A code another
+        joiner took is offered too, so a late joiner that proves it is told
+        so by the claim."""
         out = []
         with self._pair_lock:
-            own = self._pair_key, self._pair_name, self._pair_taken, self._pair_expires
-        if own[0] is not None and not own[2] and time.time() < own[3]:
+            own = self._pair_key, self._pair_name, self._pair_expires
+        if own[0] is not None and time.time() < own[2]:
             out.append((own[0], own[1], False))
         try:
             handed = self.home.pending_keys()
@@ -662,7 +667,7 @@ class Listener:
         with self._pair_lock:
             if self._pair_key != key:
                 return "withdrawn"
-            if self._pair_taken:
+            if self._pair_taken or self._pair_spent:
                 return "taken"
             if time.time() >= self._pair_expires:
                 return "expired"
@@ -675,8 +680,7 @@ class Listener:
         with self._pair_lock:
             if self._pair_key == key:
                 self._pair_taken = False
-                if spent:
-                    self._pair_key = None
+                self._pair_spent = self._pair_spent or spent
 
     def _settle(self, key: bytes, outcome: dict) -> None:
         """Write the outcome of a pairing handed over in the pending folder

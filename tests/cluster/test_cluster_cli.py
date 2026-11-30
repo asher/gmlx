@@ -470,31 +470,49 @@ def test_two_joiners_proving_the_waiting_code_at_once_pair_one(make_node, monkey
     assert [p.name for p in a.home.peers()] == [won]
 
 
-def test_a_handed_code_swept_at_its_expiry_reads_as_expired(make_node, monkeypatch,
-                                                           tmp_path, capsys):
-    """Another process's listing removes the expired document before this
-    command takes it back: the command says the code expired."""
+@pytest.mark.parametrize("case", ["kept", "claimed", "swept"])
+def test_a_handed_code_gone_after_its_expiry_reads_by_why(make_node, monkeypatch,
+                                                         tmp_path, capsys, case):
+    """kept: another process lists the folder just after the code expired,
+    and the document stays for the command to take back. claimed: a
+    listener claims the code after the command's last look and the
+    document is removed, as when its outcome fails to write; the command
+    says the listener did not say. swept: a listing removed the document
+    past the grace; the command says the code expired."""
     a = make_node("alpha")
     serve = a.listen()
-    _spy_waits(monkeypatch, ["K7QD2MX9PT"])
-    # The command's clock runs a window behind, so its document has
-    # expired for every other process from the start.
-    late = [-pairing.PAIR_WINDOW_S - 10]
+    _, handed = _spy_waits(monkeypatch, ["K7QD2MX9PT"])
+    # How far behind every other process the command's clock runs; its
+    # document has expired for them by 1 s, or past the grace.
+    behind = pairing.PAIR_WINDOW_S + (pairing.PENDING_GRACE_S + 10 if case == "swept" else 1)
+    late = [0.0 if case == "claimed" else -behind]
     monkeypatch.setattr(cli, "time", types.SimpleNamespace(
         time=lambda: time.time() + late[0], monotonic=time.monotonic))
-    looks = []
+    looks, keys = [], []
 
     def pause(seconds):
         looks.append(1)
-        if len(looks) == 2:                     # after one look at the document
-            assert a.home.pending_keys() == [] and _no_docs(a.home)
-            late[0] = 0.0
+        if len(looks) == 1:                     # before the first look
+            keys.append(handed.get_nowait())
+            return
+        (key,) = keys
+        if case == "claimed":
+            assert a.home.claim_pending(key) is None
+            a.home.pending_file(key).unlink()
+            late[0] = pairing.PAIR_WINDOW_S + 1
+            return
+        assert a.home.pending_keys() == []      # expired: no joiner may prove it
+        assert _no_docs(a.home) == (case == "swept")
+        late[0] = 0.0
     monkeypatch.setattr(cli, "_pause", pause)
     _as(monkeypatch, a)
     rc = cli.cmd_cluster(["pair", "--port", str(serve.port), "--config", _config(tmp_path)])
     line = capsys.readouterr().err.splitlines()[-1]
-    assert rc == 1 and line == "error: the pairing code expired; run `gmlx cluster pair` again"
-    assert len(looks) == 2
+    if case == "claimed":
+        assert rc == 1 and line == f"error: {cli.GONE}"
+    else:
+        assert rc == 1 and line == "error: the pairing code expired; run `gmlx cluster pair` again"
+    assert len(looks) == 2 and _no_docs(a.home) and a.home.peers() == []
 
 
 def test_a_claim_whose_listener_never_says_is_reported_at_its_deadline(make_node,

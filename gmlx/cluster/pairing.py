@@ -40,8 +40,9 @@ PAIR_WINDOW_S = 600.0
 # Pairings that may wait on one Mac at once, handed over by `gmlx cluster
 # pair` commands that could not bind the port.
 PENDING_MAX = 4
-# How long a claimed or settled pending document outlives its expiry, for
-# the command that waits on it to read the outcome.
+# How long a pending document outlives its expiry before a listing sweeps
+# it: the command that waits on it reads the outcome of a claimed one, and
+# tells one a listing swept from one removed for another reason.
 PENDING_GRACE_S = 60.0
 # The largest file each kind can be. A pending document holds a key, three
 # times, a node name and an error text cut to PENDING_ERROR_CHARS, which
@@ -412,7 +413,7 @@ class ClusterHome:
             except PairingError:
                 doc = None
             if doc is None or n != f"{self.pending_id(bytes.fromhex(doc['key']))}.json" \
-                    or doc["expires"] + (PENDING_GRACE_S if self._taken(doc) else 0) < now:
+                    or doc["expires"] + PENDING_GRACE_S < now:
                 with contextlib.suppress(OSError):
                     path.unlink()
                 continue
@@ -423,7 +424,11 @@ class ClusterHome:
         """Hand a pairing to the listener of another process. Raises
         PairingError when PENDING_MAX already wait."""
         with self.locked():
-            if len(self._pending_docs()) >= PENDING_MAX:
+            now = time.time()
+            # An expired document no listener took waits for nothing; it
+            # stays only for its grace.
+            if sum(self._taken(d) or d["expires"] >= now
+                   for d in self._pending_docs()) >= PENDING_MAX:
                 raise PairingError(f"{PENDING_MAX} pairings already wait on this Mac; "
                                    "finish or stop one of them first")
             self.pending_dir.mkdir(mode=0o700, exist_ok=True)
@@ -448,10 +453,12 @@ class ClusterHome:
         return st.st_dev, st.st_ino, st.st_mtime_ns, st.st_size
 
     def pending_keys(self) -> list[tuple[bytes, str | None]]:
-        """``(key, name)`` of each pairing waiting to be taken: not expired,
-        not claimed, no outcome. The folder is listed again, under the
-        lock, only when it changed, so a joiner's HELLO costs one stat;
-        a claim checks its document again under the lock."""
+        """``(key, name)`` of each pairing a joiner may prove: not expired.
+        One a listener claimed, or with its outcome, is listed too, so the
+        claim tells a late joiner that proves it another Mac took it. The
+        folder is listed again, under the lock, only when it changed, so a
+        joiner's HELLO costs one stat; a claim checks its document again
+        under the lock."""
         stamp = self._pending_stamp()
         if stamp is None:
             self._pending_cache = None
@@ -464,7 +471,7 @@ class ClusterHome:
         now = time.time()
         out = []
         for doc in self._pending_cache[1]:
-            if not self._taken(doc) and doc["expires"] >= now:
+            if doc["expires"] >= now:
                 name = doc.get("name")
                 out.append((bytes.fromhex(doc["key"]), name if isinstance(name, str) else None))
         return out
