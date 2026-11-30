@@ -1111,6 +1111,7 @@ def test_a_load_on_a_thread_that_flipped_runs_on_the_global_caps(
     caps, which reach only threads with none."""
     import gmlx.serve.cb_phase as cb_phase
     import gmlx.serve.residency_build as rb
+    import gmlx.stream.table_stream as table_stream
 
     cb_phase.flip("prefill")
     seen = []
@@ -1124,11 +1125,11 @@ def test_a_load_on_a_thread_that_flipped_runs_on_the_global_caps(
         cb_phase.lift()
         cb_phase.flip("prefill")
 
-        def stop(model_path):
+        def stop(*_a, **_k):
             seen.append(fake_kq.get_cb_caps())
             raise LookupError
 
-        monkeypatch.setattr(rb, "_warn_if_batch_unsafe", stop)
+        monkeypatch.setattr(table_stream, "force_table_stream", stop)
         with pytest.raises(LookupError):
             rb._ChatBuild._build_chat(SimpleNamespace(), "k", "m.gguf", None,
                                       "chat", 0)
