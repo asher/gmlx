@@ -16,8 +16,9 @@ listener checks. A node sends nothing about itself beyond its id and
 name to a peer that has not proved the key.
 
 A cache free queued on a link goes out ahead of its next request. One
-thread for the process sends those queued on an idle link within
-FREE_FLUSH_S, so an idle follower does not hold memory freed here.
+thread for the process gathers those queued on idle links, and each such
+link sends its own within FREE_FLUSH_S on a thread of its own, so an idle
+follower does not hold memory freed here and a slow one delays no other.
 """
 from __future__ import annotations
 
@@ -170,10 +171,11 @@ class _FreeFlusher:
     """The thread that sends the frees queued on idle links. A link wakes
     it with each free it queues, from a finalizer too, as
     ``SimpleQueue.put`` is safe there. It gathers the links that wake it
-    for FREE_FLUSH_S, then flushes each that no request holds; one that a
-    request holds is tried again a window later, as that request may be
-    its last. It waits on its queue, so it costs nothing while no free
-    waits."""
+    for FREE_FLUSH_S, then hands each to a thread of that link's own,
+    which sends them unless a request holds the link, so a slow peer holds
+    up only its own link's frees; one that a request holds is tried again
+    a window later, as that request may be its last. It waits on its
+    queue, so it costs nothing while no free waits."""
 
     def __init__(self):
         self._q: queue.SimpleQueue = queue.SimpleQueue()
@@ -201,12 +203,35 @@ class _FreeFlusher:
                 except queue.Empty:
                     break
             for link in due:
+                if link._flushing or not link._frees:
+                    # Its own thread sends what is queued, this too.
+                    continue
+                link._flushing = True
                 try:
-                    if not link.flush_if_idle():
-                        self._q.put(link)
+                    threading.Thread(target=self._flush, args=(link,), daemon=True,
+                                     name=f"gmlx-cluster-frees-{link.peer}").start()
                 except Exception:  # noqa: BLE001 - the thread keeps going
-                    _log.warning("cluster: queued frees to %s were not sent", link.peer,
+                    link._flushing = False
+                    self._q.put(link)
+                    _log.warning("cluster: queued frees to %s wait for a thread", link.peer,
                                  exc_info=True)
+
+    def _flush(self, link: "Link") -> None:
+        """One link's flush, on a thread of its own. A request that took the
+        link meanwhile sends the frees with it, or they wait a window."""
+        held = failed = False
+        try:
+            held = not link.flush_if_idle()
+        except Exception:  # noqa: BLE001 - the thread's end
+            failed = True
+            _log.warning("cluster: queued frees to %s were not sent", link.peer,
+                         exc_info=True)
+        finally:
+            link._flushing = False
+            # A request held the link, or frees were queued while this sent
+            # the others; after a failure, the next free or request sends.
+            if held or (not failed and link._frees and not link.closed):
+                self._q.put(link)
 
 
 _FLUSHER = _FreeFlusher()
@@ -238,6 +263,7 @@ class Link:
         self._hung_up = False
         self._seq = 0
         self._frees: collections.deque = collections.deque()
+        self._flushing = False           # a thread of the flusher sends them
         self.on_evicted: Callable[[list], object] | None = None
         _FLUSHER.start()
 

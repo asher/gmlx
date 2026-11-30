@@ -793,3 +793,47 @@ def test_a_peer_that_connected_over_link_local_is_reached_at_that_address(make_n
     back = open_link(TcpTransport(), rec.host, rec.port, peer=rec, mine=b.mine())
     assert back.ping() >= 0
     back.bye()
+
+
+class _FreeConn(Conn):
+    """A connection that takes NO_REPLY frees; ``hold`` blocks each send
+    until it is set."""
+
+    def __init__(self, hold=None):
+        self.hold = hold
+        self.sending = threading.Event()
+        self.sent = threading.Event()
+        self.frees: list = []
+        self._closed = False
+
+    def send(self, frame, *, deadline):
+        self.sending.set()
+        if self.hold is not None:
+            assert self.hold.wait(60)
+        self.frees.append(frame.handle)
+        self.sent.set()
+
+    def recv(self, *, deadline, preauth=False):
+        raise AssertionError("no request rides this link")
+
+    def close(self):
+        self._closed = True
+
+    @property
+    def closed(self):
+        return self._closed
+
+
+def test_a_slow_peer_holds_up_only_its_own_links_frees():
+    release = threading.Event()
+    slow_conn, fast_conn = _FreeConn(hold=release), _FreeConn()
+    slow, fast = Link(slow_conn, peer="slow"), Link(fast_conn, peer="fast")
+    try:
+        slow.queue_free(P.make_handle(1, 5))
+        assert slow_conn.sending.wait(30)         # its flush is inside the send
+        fast.queue_free(P.make_handle(1, 6))
+        assert fast_conn.sent.wait(30) and fast_conn.frees == [P.make_handle(1, 6)]
+        assert slow_conn.frees == []
+    finally:
+        release.set()
+    assert slow_conn.sent.wait(30) and slow_conn.frees == [P.make_handle(1, 5)]
