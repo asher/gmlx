@@ -49,17 +49,15 @@ def test_a_model_cluster_key_forks_the_signature(value, want):
     assert r.load_signature() != _resolved(_doc()).load_signature()
 
 
-def test_only_an_mmproj_the_folder_scan_paired_resolves_as_paired():
+def test_an_mmproj_resolves_as_paired_only_with_the_mark_a_scan_or_pull_writes():
     """A split under cluster: always drops a paired mmproj and refuses one
-    the config names, so the flag is the scan's, never a config key."""
+    the user named. The scan's or a pull's mark is written with the
+    mmproj, so it outlives the write; with no mmproj it means nothing."""
     cfg = build_config(_doc(mmproj="/abs/mmproj.gguf"))
     assert not resolve_model("m", cfg).mmproj_paired
-    cfg.models["m"].mmproj_paired = True                 # as the scan sets it
+    cfg = build_config(_doc(mmproj="/abs/mmproj.gguf", mmproj_paired=True))
     assert resolve_model("m", cfg).mmproj_paired
-    cfg.models["m"].mmproj = None
-    assert not resolve_model("m", cfg).mmproj_paired
-    with pytest.raises(ConfigError, match="mmproj_paired"):
-        build_config(_doc(mmproj_paired=True))
+    assert not resolve_model("m", build_config(_doc(mmproj_paired=True))).mmproj_paired
 
 
 def test_the_server_split_is_every_model_s_default():

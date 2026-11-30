@@ -1439,6 +1439,8 @@ def _apply_sync(path, removed, discovered, dirs, new_roots=(),
                 _insert_key_keep_trailing(ent, "path", "mmproj",
                                           discovery._rel(mpath, dirs),
                                           companion_note)
+                # The scan paired it, as it marks the mmproj of a new entry.
+                _insert_key_keep_trailing(ent, "mmproj", "mmproj_paired", True)
         if not models:
             _empty_models_block(doc, models)
 
@@ -1665,7 +1667,9 @@ def register_downloads(paths: list, config_path=None, *,
         for m in newly:
             pr = pairs.get(os.path.abspath(m.path), {})
             if pr.get("mmproj"):
+                # The pull pairs it, as the scan pairs its own.
                 m.mmproj = pr["mmproj"]
+                m.mmproj_paired = True
             if pr.get("speculative") is False:
                 m.speculative = m.speculative_auto = False
             if pr.get("draft_gguf"):
@@ -2931,9 +2935,10 @@ def _dump_cfg_yaml(cfg: ServerCfg) -> str:
     models = {}
     for mid, m in d.pop("models").items():
         m.pop("id")
-        # The folder scan's mark on an mmproj it paired is no config key:
-        # the printed config names the mmproj as the config would.
-        m.pop("mmproj_paired", None)
+        # The folder scan's mark on an mmproj it paired prints with it, as
+        # a write of the entry keeps it.
+        if not (m.get("mmproj_paired") and m.get("mmproj")):
+            m.pop("mmproj_paired", None)
         if m.pop("speculative_auto") and m.get("speculative"):
             m["speculative"] = "auto"
         m["adapters"] = [{"path": p, "strength": st} for p, st in m["adapters"]]

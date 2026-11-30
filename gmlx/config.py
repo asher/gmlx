@@ -196,8 +196,8 @@ TEMPLATE_CALL_KEYS = frozenset({
     "tokenizer_kwargs", "sanitize_control_tokens", "return_messages",
     "num_images", "num_audios", "video", "max_pixels", "fps", "audio_token",
     "processor_kwargs", "load_audio_from_video"})
-_MODEL_KEYS = frozenset({"path", "profile", "family", "profiles", "mmproj", "asr",
-                         "draft_gguf", "native_mtp", "adapter", "adapters", "stream",
+_MODEL_KEYS = frozenset({"path", "profile", "family", "profiles", "mmproj", "mmproj_paired",
+                         "asr", "draft_gguf", "native_mtp", "adapter", "adapters", "stream",
                          "cpu_moe",  # deprecated alias for `stream:`
                          "moe_experts", "moe_expert_mass",
                          "moe_miss_shed", "moe_layer_shed", "moe_prestage",
@@ -576,7 +576,8 @@ class ModelCfg:
     # `@coding` means for this one model.
     profiles: dict = field(default_factory=dict)
     mmproj: str | None = None
-    # The folder scan paired the mmproj (pair_mmproj), not the config.
+    # The folder scan or a catalog pull paired the mmproj, not the user.
+    # Written with it to the config as `mmproj_paired: true`.
     mmproj_paired: bool = False
     # Speech companion GGUF for a model that reads audio through one; False
     # turns off the one discovery would pair.
@@ -1318,8 +1319,8 @@ class ResolvedModel:
     # ModelCfg.cluster (None = auto). Load-affecting: it decides whether the
     # model loads whole or as a split, and where the split cuts.
     cluster: Any = None
-    # The folder scan paired the mmproj, not the config: a split under
-    # cluster: always drops it rather than refuse the model.
+    # The folder scan or a catalog pull paired the mmproj, not the user: a
+    # split under cluster: always drops it rather than refuse the model.
     mmproj_paired: bool = False
 
     def effective_adapters(self) -> tuple:
@@ -3128,6 +3129,7 @@ def _parse_model(model_id: str, raw: dict) -> ModelCfg:
         family=raw.get("family"),
         profiles=norm_tweaks,
         mmproj=raw.get("mmproj"),
+        mmproj_paired=bool(raw.get("mmproj_paired", False)),
         asr=_normalize_asr(raw.get("asr"), f"model {model_id!r}"),
         draft_gguf=raw.get("draft_gguf"),
         native_mtp=bool(raw.get("native_mtp", False)),

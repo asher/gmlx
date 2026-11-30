@@ -1591,9 +1591,12 @@ def test_sync_add_companions_adds_an_mmproj_to_an_entry(monkeypatch,
     assert cfg.models["qwen3.8-27b-ud-q8"].mmproj == \
         "unsloth__Qwen3.8-27B-GGUF/mmproj-BF16.gguf"   # first by name
     note = srv.discovery.COMPANION_MARK_NOTE
+    # The scan paired it: a split under cluster: always drops it.
     assert (f"    mmproj: unsloth__Qwen3.8-27B-GGUF/mmproj-BF16.gguf  # {note}\n"
+            "    mmproj_paired: true\n"
             "  # sampling: t=1 top_p=0.95\n  ternary-bonsai-2-27b-pq2:"
             ) in cfg_path.read_text()
+    assert cfg.models["qwen3.8-27b-ud-q8"].mmproj_paired
 
 
 def test_sync_without_add_companions_leaves_entries_alone(monkeypatch,
@@ -1733,7 +1736,8 @@ def test_sync_add_companions_writes_into_a_flow_style_entry(monkeypatch,
     assert srv._cmd_sync(["--config", str(cfg_path), "--add-companions",
                           "--no-reload"]) == 0
     assert cfg_path.read_text().endswith(
-        "  muse: {path: muse.gguf, mmproj: mmproj-muse.gguf, pin: true}\n")
+        "  muse: {path: muse.gguf, mmproj: mmproj-muse.gguf, mmproj_paired: true, "
+        "pin: true}\n")
     assert load_config(cfg_path).models["muse"].mmproj == "mmproj-muse.gguf"
 
 
@@ -3515,13 +3519,15 @@ def test_register_downloads_writes_the_pairs_onto_a_new_entry(
     assert got == srv.Registered({str(model): "ternary-bonsai-2-27b-pq2"},
                                  "ternary-bonsai-2-27b", None)
     text = cfg_path.read_text()
+    # The pull paired the tower: a split under cluster: always drops it.
     assert (f"    path: {_BONSAI_MODEL}\n    mmproj: {_BONSAI_MMPROJ}\n"
-            f"    draft_gguf: {_BONSAI_DRAFTER}\n") in text
+            f"    mmproj_paired: true\n    draft_gguf: {_BONSAI_DRAFTER}\n") in text
     assert ("\n\naliases:\n  ternary-bonsai-2-27b: ternary-bonsai-2-27b-pq2"
             f"  # {srv.discovery.PULL_ALIAS_NOTE}\n") in text
     assert "speculative:" not in text          # draft_gguf turns it on
     cfg = load_config(cfg_path)
     assert cfg.aliases == {"ternary-bonsai-2-27b": "ternary-bonsai-2-27b-pq2"}
+    assert cfg.models["ternary-bonsai-2-27b-pq2"].mmproj_paired
     out = capsys.readouterr()
     assert ("registered ternary-bonsai-2-27b-pq2 in "
             f"{cfg_path}  (images, faster replies)\n") in out.out
@@ -3580,10 +3586,12 @@ def test_register_downloads_writes_the_pairs_onto_an_open_entry(
     text = cfg_path.read_text()
     # A paired drafter turns speculation on as `auto`, the value main writes.
     assert (f"  bonsai:\n    path: {_BONSAI_MODEL}\n    mmproj: {_BONSAI_MMPROJ}\n"
+            f"    mmproj_paired: true\n"
             f"    draft_gguf: {_BONSAI_DRAFTER}\n    speculative: auto\n"
             "    overrides:\n      load:\n        kv_bits: 4\n") in text
     cfg = load_config(cfg_path)
     assert cfg.models["bonsai"].overrides == {"load": {"kv_bits": 4}}
+    assert cfg.models["bonsai"].mmproj_paired
     assert cfg.aliases == {"ternary-bonsai-2-27b": "bonsai"}
     out = capsys.readouterr().out
     assert ("registered Qwen3.8-27B-DFlash2-Q8_0.gguf for faster replies on "

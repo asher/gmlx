@@ -2137,6 +2137,9 @@ def model_to_entry(mc: ModelCfg, model_dirs) -> dict:
     entry: dict = {"path": _rel(mc.path, model_dirs)}
     if mc.mmproj:
         entry["mmproj"] = _rel(mc.mmproj, model_dirs)
+        # The scan's mark on an mmproj it paired outlives the write.
+        if mc.mmproj_paired:
+            entry["mmproj_paired"] = True
     if mc.draft_gguf:
         entry["draft_gguf"] = _rel(mc.draft_gguf, model_dirs)
     # A `draft_gguf` turns speculative decoding on at config load, so only
@@ -2296,6 +2299,8 @@ def _scaffold_models_block(models, dirs) -> list[str]:
             lines.append(f"    profile: {mc.profile}")
         if mc.mmproj:
             lines.append(f"    mmproj: {_rel(mc.mmproj, dirs)}")
+            if mc.mmproj_paired:
+                lines.append("    mmproj_paired: true")
         if mc.draft_gguf:
             # The drafter key turns speculative decoding on at load.
             lines.append(f"    draft_gguf: {_rel(mc.draft_gguf, dirs)}")

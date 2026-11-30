@@ -1328,13 +1328,16 @@ def test_scaffold_round_trips_through_build_config():
         ModelCfg(id="qwen3.6-27b", path="/models/qwen3.6-27b/m-Q4_K_S.gguf",
                  speculative=True),
         ModelCfg(id="gemma-e4b-vlm", path="/models/gemma/llm-Q6_K.gguf",
-                 mmproj="/models/gemma/mmproj-bf16.gguf"),
+                 mmproj="/models/gemma/mmproj-bf16.gguf", mmproj_paired=True),
     ]
     text = disc.scaffold_yaml(models, model_dirs=["/models"])
     cfg = build_config(yaml.safe_load(text))
     assert set(cfg.models) == {"qwen3.6-27b", "gemma-e4b-vlm"}
     assert cfg.models["qwen3.6-27b"].speculative is True
     assert cfg.models["gemma-e4b-vlm"].mmproj.endswith("mmproj-bf16.gguf")
+    # The scan paired it, and the config written says so.
+    assert cfg.models["gemma-e4b-vlm"].mmproj_paired
+    assert not cfg.models["qwen3.6-27b"].mmproj_paired
     # Paths rendered relative to the model_dirs root.
     assert cfg.models["qwen3.6-27b"].path == "qwen3.6-27b/m-Q4_K_S.gguf"
 
@@ -1496,6 +1499,20 @@ def test_model_to_entry_includes_mmproj_and_speculative():
         "mmproj": "mmproj-bf16.gguf",
         "speculative": True,
     }
+
+
+def test_model_to_entry_marks_an_mmproj_the_scan_paired():
+    """The mark a split under cluster: always reads outlives the write,
+    and the config written loads with it."""
+    from gmlx.config import build_config, resolve_model
+
+    mc = ModelCfg(id="g", path="/models/llm-Q6_K.gguf",
+                  mmproj="/models/mmproj-bf16.gguf", mmproj_paired=True)
+    entry = disc.model_to_entry(mc, ["/models"])
+    assert entry == {"path": "llm-Q6_K.gguf", "mmproj": "mmproj-bf16.gguf",
+                     "mmproj_paired": True}
+    cfg = build_config({"server": {"model_dirs": ["/models"]}, "models": {"g": entry}})
+    assert resolve_model("g", cfg).mmproj_paired
 
 
 def test_model_to_entry_draft_gguf_implies_speculative():
