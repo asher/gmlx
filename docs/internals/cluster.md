@@ -641,7 +641,8 @@ takes no snapshot's room. The pool's `figures` carry their sum as
   or none: a LoRA turn takes them first only when they make its room
   alone, else with the models its eviction takes, and a turn refused at
   once takes none. A streaming load that the snapshots and every idle
-  entry cannot fit defers before it takes any. A keep or table step past
+  entry cannot fit takes no snapshot: it evicts the idle entries and
+  defers, as it does with no cluster. A keep or table step past
   its load's deadline takes none and marks no segment, as it goes on in
   another mode. Bodies being read that reach into the snapshots' room
   take them.

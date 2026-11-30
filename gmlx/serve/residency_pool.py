@@ -916,8 +916,9 @@ class _PoolCore:
         request or kill a live generation. A streaming model is the
         exception: its arena is sized to the ceiling, so an overcommit
         takes the room the live generation's KV needs and the governor
-        sheds it. That one defers with the typed 503 instead, before it
-        takes a snapshot or an entry.
+        sheds it. That one defers with the typed 503 instead, once the
+        idle entries are gone, and takes no peer snapshot for room it
+        cannot make.
 
         A LoRA turn (``strict``) fits the budget alone, with ``extra``
         upload bytes, and takes no entry unless the entries it takes make
@@ -954,17 +955,18 @@ class _PoolCore:
             return True
         if self._budget:
             # A streaming load that the landed peer snapshots and every
-            # idle entry cannot make room for defers before it takes any;
-            # one that would empty the pool loads alone, as without them.
+            # idle entry cannot make room for takes no snapshot: it evicts
+            # the idle entries and defers below, as without a cluster.
+            defers = False
             if streaming:
                 held = (self._resident_bytes() - self._ready_snaps()
                         - sum(self._entry_bytes(e) - self._ready_of(e)
                               for e in self._entries.values()
                               if not e.pinned and e.busy == 0))
-                if held > 0 and held + incoming > self._budget:
-                    self._streamed_defer(model_path, incoming, held)
-            self._free_snaps(self._resident_bytes() + incoming - self._budget,
-                             why)
+                defers = held + incoming > self._budget
+            if not defers:
+                self._free_snaps(
+                    self._resident_bytes() + incoming - self._budget, why)
         while self._entries and self._over_capacity(incoming):
             victim = min(
                 (e for e in self._entries.values() if not e.pinned and e.busy == 0),
@@ -975,7 +977,14 @@ class _PoolCore:
                 held = self._resident_bytes()
                 if (streaming and self._budget
                         and held + incoming > self._budget):
-                    self._streamed_defer(model_path, incoming, held)
+                    _defer(
+                        f"model load deferred: {model_path} priced at "
+                        f"{incoming / 1e9:.1f} GB resident (every-token weights "
+                        f"plus decode arena and prefill ring) does not fit the "
+                        f"{self._budget / 1e9:.1f} GB budget beside "
+                        f"{held / 1e9:.1f} GB of pinned or busy models. Retry "
+                        "when a slot frees, or cap the arena with "
+                        "GMLX_DECODE_ARENA_GB.")
                 _log.warning(
                     "all %d resident models pinned or busy (%.1f GB); incoming "
                     "%.1f GB will exceed the %.1f GB budget",
@@ -989,19 +998,6 @@ class _PoolCore:
             )
             self._detach(victim, torn)
         return True
-
-    def _streamed_defer(self, model_path, incoming: int, held: int):
-        """The typed 503 of a streaming load ``incoming`` bytes that does
-        not fit the budget beside ``held`` bytes of pinned or busy
-        models."""
-        _defer(
-            f"model load deferred: {model_path} priced at "
-            f"{incoming / 1e9:.1f} GB resident (every-token weights "
-            f"plus decode arena and prefill ring) does not fit the "
-            f"{self._budget / 1e9:.1f} GB budget beside "
-            f"{held / 1e9:.1f} GB of pinned or busy models. Retry "
-            "when a slot frees, or cap the arena with "
-            "GMLX_DECODE_ARENA_GB.")
 
     def _detach(self, entry: _Entry, torn: list) -> None:
         """Under _lock: take ``entry`` out of the pool, with its ledger,

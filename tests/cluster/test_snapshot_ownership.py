@@ -860,23 +860,28 @@ def test_a_measure_that_a_drop_lands_during_is_made_again():
     assert pool._coming_free(measure) == 0 and seen == [GB, 0]
 
 
-def test_a_streamed_load_that_defers_takes_no_snapshot_and_no_idle_model():
-    """A busy 7 GB model, an idle 1 GB model and a busy 1 GB segment with
-    1 GB of landed snapshots fill a 10 GB budget. A 4 GB streamed load
-    cannot fit even once the snapshots and the idle model go: it defers
-    with both still there."""
+@pytest.mark.parametrize("cluster", [True, False], ids=["cluster", "no cluster"])
+def test_a_streamed_load_that_defers_takes_no_snapshot_and_evicts_as_without_a_cluster(
+        cluster):
+    """A busy 7 GB model and an idle 1 GB model in a 10 GB budget, with a
+    busy 1 GB segment holding 1 GB of landed snapshots beside them in a
+    cluster. A 4 GB streamed load cannot fit even once the snapshots and
+    the idle model go. It evicts the idle model and defers, as it does with
+    no cluster, and takes no snapshot."""
     from gmlx.serve.capacity import LoadDeferred
 
     _, pool, teardowns = make_pool(10, {"/idle.gguf": 1, "/m.gguf": 7,
                                         "/x.gguf": 4})
     acquire(pool, "/idle.gguf")
     pool.acquire("/m.gguf", None, "auto")
-    seg = _busy_segment_with_snapshots(pool, GB)
+    seg = _busy_segment_with_snapshots(pool, GB) if cluster else None
     with pytest.raises(LoadDeferred, match="pinned or busy"):
         pool.acquire("/x.gguf", None, "auto",
                      build_spec=SimpleNamespace(stream="experts"))
-    assert seg.snapshot_bytes == GB and pool.snapshot_pending() == 0
-    assert teardowns == [] and pool.resident_entry("/idle.gguf") is not None
+    assert teardowns == ["/idle.gguf"] and pool.resident_entry("/idle.gguf") is None
+    assert pool.resident_entry("/m.gguf") is not None
+    if seg is not None:
+        assert seg.snapshot_bytes == GB and pool.snapshot_pending() == 0
 
 
 class _StandInHost:
