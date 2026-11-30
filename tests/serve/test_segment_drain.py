@@ -343,8 +343,9 @@ def test_a_mode_check_short_by_busy_segments_drains_them_and_keeps_all_in_memory
     """A plain MoE build whose memory check would stream its experts, or
     read its tables from the file, because a busy segment holds the room:
     it drains the segment, waits and loads with all of it in memory. Past
-    the load's deadline it takes today's mode and the segment keeps
-    draining; with no segment there it takes today's mode."""
+    the load's deadline it takes today's mode, which never comes back for
+    the room, so it marks no segment; with no segment there it takes
+    today's mode."""
     from gmlx.serve import capacity
     from gmlx.stream import budget, table_stream
 
@@ -402,7 +403,7 @@ def test_a_mode_check_short_by_busy_segments_drains_them_and_keeps_all_in_memory
         return
     assert isinstance(box.get("error"), _Mode) and not waiting.is_set()
     if seg is not None:
-        assert seg.draining
+        assert not seg.draining
         _op(seg, Op.CACHE_FREE, [live])
 
 

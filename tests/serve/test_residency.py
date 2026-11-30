@@ -2685,7 +2685,7 @@ def test_text_adapters_price_twice_their_files_in_every_figure(monkeypatch,
         return SimpleNamespace(fits=True)
 
     monkeypatch.setattr(bmod, "check_wire_with_tables", check)
-    monkeypatch.setattr(bmod, "settled_wire_check", lambda f: f())
+    monkeypatch.setattr(bmod, "settled_wire_check", lambda f, **k: f())
     pool._keep_check("m", build_spec=spec)
     assert seen["text"] == 5 * GB + add
     pool._keep_check("m", build_spec=bare)

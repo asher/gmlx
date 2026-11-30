@@ -90,6 +90,12 @@ def reclaimable_ram_bytes() -> int | None:
     return _available_ram_bytes()
 
 
+def _unwired_plus(freeing_bytes: int) -> int | None:
+    """``unwired_ram_bytes`` with ``freeing_bytes`` read as unwired."""
+    free = unwired_ram_bytes()
+    return None if free is None else free + max(0, int(freeing_bytes))
+
+
 def unwired_ram_bytes() -> int | None:
     """RAM a wire can take: every page that is neither wired nor holding
     compressed data (``kernel_vm.unwired_bytes``), read at the moment of
@@ -874,7 +880,8 @@ class WireCheck:
 
 
 def check_resident_wire(wire_bytes: int, *, room_bytes: int,
-                        budget: int | None = None) -> WireCheck:
+                        budget: int | None = None,
+                        freeing_bytes: int = 0) -> WireCheck:
     """Whether wiring ``wire_bytes`` resident leaves the box room: under
     ``budget``, and under unwired RAM less the kept bytes
     (``wire_keep_bytes``), read live as the wire's chunk guard reads it
@@ -887,13 +894,14 @@ def check_resident_wire(wire_bytes: int, *, room_bytes: int,
     waits for the GPU work in flight. A wire of at most
     ``WIRE_EXEMPT_BYTES`` is judged on the budget and the cap only.
     GMLX_OVERCOMMIT=1 or an unreadable box admits, except a set larger
-    than RAM, which fails on the budget leg."""
+    than RAM, which fails on the budget leg. ``freeing_bytes`` are wired
+    bytes already let go of and not yet freed, read as unwired."""
     from gmlx.serve.capacity import cap_applies, wired_cap_bytes
 
     ram = ram_bytes()
     keep = wire_keep_bytes(room_bytes)
     w = max(0, int(wire_bytes))
-    free = unwired_ram_bytes() if w > WIRE_EXEMPT_BYTES else None
+    free = _unwired_plus(freeing_bytes) if w > WIRE_EXEMPT_BYTES else None
     cap = wired_cap_bytes() if cap_applies() else None
     room = max(0, int(room_bytes))
     reason = ""
@@ -917,7 +925,8 @@ def check_wire_beside_drafter(set_bytes: int, drafter_bytes: int, *,
                               auto: bool, room_bytes: int,
                               alone_room_bytes: int | None = None,
                               kept_streamed: bool = False,
-                              budget: int | None = None) -> WireCheck:
+                              budget: int | None = None,
+                              freeing_bytes: int = 0) -> WireCheck:
     """``check_resident_wire`` for a resident set that an MTP drafter of
     ``drafter_bytes`` loads beside. An ``auto`` drafter (no flag asked
     for it) that tips the set over is dropped: the check of the set
@@ -929,11 +938,12 @@ def check_wire_beside_drafter(set_bytes: int, drafter_bytes: int, *,
     text-only MTP), which the check then counts, as a drafter a flag
     asked for."""
     check = check_resident_wire(set_bytes + drafter_bytes,
-                                room_bytes=room_bytes, budget=budget)
+                                room_bytes=room_bytes, budget=budget,
+                                freeing_bytes=freeing_bytes)
     if check.fits or not (auto and drafter_bytes):
         return check
     alone = check_resident_wire(
-        set_bytes, budget=budget,
+        set_bytes, budget=budget, freeing_bytes=freeing_bytes,
         room_bytes=room_bytes if alone_room_bytes is None else alone_room_bytes)
     settle = max(check.settle_bytes, alone.settle_bytes)
     if alone.fits or not kept_streamed:
@@ -953,7 +963,8 @@ def check_wire_with_tables(set_bytes: int, table_bytes: int,
                            room_bytes: int,
                            alone_room_bytes: int | None = None,
                            kept_streamed: bool = False,
-                           budget: int | None = None) -> WireCheck:
+                           budget: int | None = None,
+                           freeing_bytes: int = 0) -> WireCheck:
     """``check_wire_beside_drafter`` with the table-only step first. A set
     that does not keep its experts and its auto drafter in memory, and
     holds ``table_bytes`` of streamable tables, is judged again without
@@ -966,7 +977,7 @@ def check_wire_with_tables(set_bytes: int, table_bytes: int,
         return check_wire_beside_drafter(
             n, drafter_bytes, auto=auto, room_bytes=room_bytes,
             alone_room_bytes=alone_room_bytes, kept_streamed=kept_streamed,
-            budget=budget)
+            budget=budget, freeing_bytes=freeing_bytes)
 
     check = judge(set_bytes)
     if (not table_bytes or (check.fits and not check.mtp_off)
@@ -979,7 +990,7 @@ def check_wire_with_tables(set_bytes: int, table_bytes: int,
     return replace(check, settle_bytes=settle)
 
 
-def settled_wire_check(judge) -> WireCheck:
+def settled_wire_check(judge, freeing_bytes: int = 0) -> WireCheck:
     """``judge()``, made again once unwired memory stops rising when it
     is short of a set under the budget that keeps more in memory
     (``WireCheck.settle_bytes``): the experts, the auto drafter, the
@@ -987,15 +998,16 @@ def settled_wire_check(judge) -> WireCheck:
     process or a process that just exited, unwires its pages over a few
     seconds, and a check that reads them as wired streams the experts,
     drops the drafter or reads the tables from the file of a load that
-    fits (``capacity._settle_unwired``)."""
+    fits (``capacity._settle_unwired``). ``freeing_bytes``, which
+    ``judge`` read as unwired, are read so again."""
     from gmlx.serve.capacity import _settle_unwired
 
     check = judge()
     if (check.unwired_bytes is None
             or check.settle_bytes <= check.unwired_bytes):
         return check
-    after = _settle_unwired(lambda: unwired_ram_bytes(), check.unwired_bytes,
-                            check.settle_bytes)
+    after = _settle_unwired(lambda: _unwired_plus(freeing_bytes),
+                            check.unwired_bytes, check.settle_bytes)
     if after is None or after <= check.unwired_bytes:
         return check
     return judge()

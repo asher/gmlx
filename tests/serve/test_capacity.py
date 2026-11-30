@@ -601,6 +601,31 @@ def test_preload_gate_kernel_floor(rig, monkeypatch):
     cap.preload_gate(4.0 * GB, "no-probe")               # probe unavailable admits
 
 
+def test_preload_gate_reads_memory_coming_free_as_free(rig, monkeypatch):
+    # Snapshot drops still in flight on a segment's thread are memory
+    # coming free: both the MLX measure and the kernel's read them as free,
+    # so a load that fits once they land does not wait for them.
+    rig(weights_gb=10.0, ws_gb=20.0)
+    import time as _time
+
+    import gmlx.gen.prefill_decay as pd
+    import gmlx.serve.governor as gov
+    import gmlx.serve.kernel_vm as kv
+    monkeypatch.setattr(_time, "sleep", lambda s: None)
+    monkeypatch.setattr(pd, "headroom_bytes", lambda: 5.0 * GB)
+    monkeypatch.setattr(cap, "working_budget_bytes", lambda: 20.0 * GB)
+    monkeypatch.setattr(gov, "armed_kernel_floor_bytes", lambda: 0.0)
+    with pytest.raises(cap.LoadDeferred, match="free working set 5.0 GB"):
+        cap.preload_gate(6.0 * GB, "short")
+    cap.preload_gate(6.0 * GB, "coming", freeing_bytes=1.0 * GB)
+    monkeypatch.setattr(pd, "headroom_bytes", lambda: 50.0 * GB)
+    monkeypatch.setattr(kv, "unwired_bytes", lambda: 6.0 * GB)
+    monkeypatch.setattr(gov, "armed_kernel_floor_bytes", lambda: 3.0 * GB)
+    with pytest.raises(cap.LoadDeferred, match="6.0 GB of memory not wired"):
+        cap.preload_gate(4.0 * GB, "squeezed")
+    cap.preload_gate(4.0 * GB, "coming", freeing_bytes=1.0 * GB)
+
+
 def test_kernel_gate_judges_the_whole_model_against_unwired_memory(
         rig, monkeypatch):
     # A 90 GB model on a 128 GiB Mac. Its cached pages are unwired until

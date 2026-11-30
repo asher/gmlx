@@ -4,14 +4,18 @@ refuses one it has no room for, which declines the coordinator's store,
 and frees the oldest for a newer one or for its memory governor. The
 replies on the link that made one name it once it is dropped, and the
 coordinator's stand-in then meets it as a prefix miss with no op. Frees
-queued on an idle link go out on a timer. CPU only: the link is
-loopback, the GGUF is minted for the test, and the coordinator's end of
-the segment is a stand-in over the link."""
+queued on an idle link go out on a timer. CPU only, but for one check of
+MLX's buffer cache on the GPU: the link is loopback, the GGUF is minted
+for the test, and the coordinator's end of the segment is a stand-in
+over the link."""
 from __future__ import annotations
 
 import gc
 import importlib
+import os
 import threading
+import time
+from types import SimpleNamespace
 
 import pytest
 
@@ -30,6 +34,7 @@ from test_remote_cache_surface import FakeSegment, _kv
 from test_residency import GB, acquire, make_pool
 from test_residency_segment import _fill as _fill_direct
 from test_residency_segment import _op, _segment
+import test_lora_turn as _lora
 import test_segment_entry as _entry_tests
 from test_segment_entry import _fill, _load, _segments
 
@@ -709,3 +714,301 @@ def test_a_snapshot_asked_for_during_a_drain_is_no_room():
     with pytest.raises(SegmentNoRoom, match="drains"):
         pool.book_snapshot(seg, 2, GB // 4)
     assert seg.snapshot_bytes == GB // 2 and pool.snapshot_pending() == 0
+
+
+# A drop clears MLX's cache, and a measure reads a drop in flight as free.
+
+def test_a_dropped_snapshot_leaves_mlx_cache_before_the_pool_counts_it(follower,
+                                                                    monkeypatch):
+    """A stored prefix's snapshot that a room check takes is dropped on
+    its segment's thread: its caches are let go, then MLX's cache is
+    cleared, and only then are its bytes counted down, all in one hold
+    of the pool's lock. A measure under the wired cap reads the cache as
+    used, and the bytes still pending as free."""
+    import weakref
+
+    from gmlx.cluster import host as host_mod
+
+    f = follower
+    seg, entry = _ref(f)
+    man = apc.APCManager(num_blocks=64, block_size=16)
+    assert man.store_exact_cache(list(range(512)), _live(seg, entry, tokens=512))
+    _after_frees(f)
+    host = entry.segment
+    (h,) = _priced(entry)
+    ref = host.call(lambda: weakref.ref(host.held[h]))
+    seen: list = []
+    monkeypatch.setattr(host_mod, "_clear_cache", lambda: seen.append(
+        (ref() is None, f.pool.snapshot_pending(), f.pool._lock._is_owned())))
+    with f.pool._lock:
+        taken = f.pool._free_snaps(1, "for the test")
+    host.call(lambda: None)
+    assert taken > 0 and seen == [(True, taken, True)]
+    assert f.pool.snapshot_pending() == 0
+
+
+@pytest.mark.skipif(bool(os.environ.get("KQUANT_FORCE_CPU")),
+                    reason="needs the Metal GPU")
+def test_a_dropped_snapshot_is_not_left_in_mlx_cache(follower):
+    """On the GPU, the buffers of a snapshot a room check took leave MLX's
+    cache once its segment's thread drops it, as a teardown's do, so a
+    measure under the wired cap, which counts the cache as used, reads
+    them free."""
+    import mlx.core as mx
+
+    f = follower
+    seg, entry = _ref(f)
+    man = apc.APCManager(num_blocks=64, block_size=16)
+    assert man.store_exact_cache(list(range(512)), _live(seg, entry, tokens=512))
+    _after_frees(f)
+    snap = sum(_priced(entry).values())
+    host = entry.segment
+    host.call(lambda: mx.clear_cache())
+    before = mx.get_cache_memory()
+    with f.pool._lock:
+        taken = f.pool._free_snaps(snap, "for the test")
+    host.call(lambda: None)
+    after = mx.get_cache_memory()
+    assert taken == snap and f.pool.snapshot_pending() == 0
+    assert after - before < snap // 2, (before, after, snap)
+
+
+def test_a_measure_reads_a_drop_in_flight_as_free_and_waits_for_none():
+    """A peer's long op holds the segment's thread, so the drop of the
+    snapshot a room check took waits behind it. The measure returns at
+    once and reads its bytes as free; once the drop lands it reads them
+    in the headroom instead."""
+    _, pool, _ = make_pool(10, {"/m.gguf": 3})
+    pool.drain_wait_s = 1.0
+    seg = _busy_segment_with_snapshots(pool, GB)
+    freed = {"head": 2 * GB}
+    pool._headroom_fn = lambda: freed["head"]
+    go = threading.Event()
+    assert seg.segment.post(lambda: go.wait(60))
+    hits: list = []
+    pool._seam = hits.append
+    with pool._lock:
+        assert pool._free_snaps(GB, "for the test") == GB
+    assert pool._measured_lora_room() == 3 * GB and pool.snapshot_pending() == GB
+    assert "shed-wait" not in hits
+    go.set()
+    _dropped(pool, seg)
+    freed["head"] = 3 * GB
+    assert pool._measured_lora_room() == 3 * GB
+
+
+def test_the_load_gate_and_the_keep_check_read_a_drop_in_flight_as_free(
+        monkeypatch):
+    """With the drop of a taken snapshot held behind a peer's op, a load's
+    gate reads its bytes as free headroom, and a MoE's keep check reads
+    them as unwired, in the check and in its settle wait."""
+    import gmlx.serve.capacity as cap
+    import gmlx.stream.budget as bmod
+
+    _, pool, _ = make_pool(10, {"/m.gguf": 3})
+    seg = _busy_segment_with_snapshots(pool, GB)
+    go = threading.Event()
+    assert seg.segment.post(lambda: go.wait(60))
+    with pool._lock:
+        assert pool._free_snaps(GB, "for the test") == GB
+    seen: list = []
+    monkeypatch.setattr(cap, "preload_gate", lambda w, m, **k: seen.append(
+        ("gate", k["freeing_bytes"])))
+    monkeypatch.setattr(cap, "streamed_expert_bytes", lambda p: 1)
+    monkeypatch.setattr("gmlx.load.discovery.text_tensor_bytes", lambda p: 5 * GB)
+    monkeypatch.setattr(cap, "deferred_table_bytes", lambda p, env=None: 0)
+    monkeypatch.setattr(cap, "streamed_table_bytes", lambda p: 0)
+    monkeypatch.setattr(bmod, "kv_room_bytes",
+                        lambda p, env=None, resident=True: SimpleNamespace(bytes=0))
+
+    def check(*a, freeing_bytes=0, **k):
+        seen.append(("check", freeing_bytes))
+        return SimpleNamespace(fits=True)
+
+    def settled(judge, freeing_bytes=0):
+        seen.append(("settle", freeing_bytes))
+        return judge()
+    monkeypatch.setattr(bmod, "check_wire_with_tables", check)
+    monkeypatch.setattr(bmod, "settled_wire_check", settled)
+    try:
+        pool._gate(2 * GB, "/x.gguf")
+        pool._keep_check("/x.gguf")
+    finally:
+        go.set()
+    _dropped(pool, seg)
+    assert seen == [("gate", GB), ("settle", GB), ("check", GB)]
+
+
+def test_a_measure_that_a_drop_lands_during_is_made_again():
+    """A drop lands while a measure runs: what it read as coming free may
+    now read as free too, so the measure is made again on the new
+    figure."""
+    _, pool, _ = make_pool(10, {})
+    seg = _busy_segment_with_snapshots(pool, GB)
+    go = threading.Event()
+    assert seg.segment.post(lambda: go.wait(60))
+    with pool._lock:
+        assert pool._free_snaps(GB, "for the test") == GB
+    seen: list = []
+
+    def measure(coming):
+        seen.append(coming)
+        if len(seen) == 1:
+            go.set()
+            _dropped(pool, seg)
+        return coming
+    assert pool._coming_free(measure) == 0 and seen == [GB, 0]
+
+
+def test_a_streamed_load_that_defers_takes_no_snapshot_and_no_idle_model():
+    """A busy 7 GB model, an idle 1 GB model and a busy 1 GB segment with
+    1 GB of landed snapshots fill a 10 GB budget. A 4 GB streamed load
+    cannot fit even once the snapshots and the idle model go: it defers
+    with both still there."""
+    from gmlx.serve.capacity import LoadDeferred
+
+    _, pool, teardowns = make_pool(10, {"/idle.gguf": 1, "/m.gguf": 7,
+                                        "/x.gguf": 4})
+    acquire(pool, "/idle.gguf")
+    pool.acquire("/m.gguf", None, "auto")
+    seg = _busy_segment_with_snapshots(pool, GB)
+    with pytest.raises(LoadDeferred, match="pinned or busy"):
+        pool.acquire("/x.gguf", None, "auto",
+                     build_spec=SimpleNamespace(stream="experts"))
+    assert seg.snapshot_bytes == GB and pool.snapshot_pending() == 0
+    assert teardowns == [] and pool.resident_entry("/idle.gguf") is not None
+
+
+class _StandInHost:
+    """A segment's host that drops what the pool takes at once."""
+
+    def __init__(self, pool):
+        self.pool = pool
+        self.dropped: list = []
+
+    def drop_snapshots(self, victims):
+        self.dropped += victims
+        self.pool.snapshots_dropped(sum(n for _h, n in victims))
+
+
+def _busy_stand_in(pool, path, nbytes, host, *snaps):
+    """A busy segment entry on ``host`` of ``nbytes``, with landed peer
+    snapshots of ``snaps`` bytes."""
+    from gmlx.serve.residency_types import SEGMENT_KIND, _Entry
+
+    seg = _Entry(cache_key=(path, None, SEGMENT_KIND, 2, 4), model_path=path,
+                 footprint=int(nbytes), busy=1, kind=SEGMENT_KIND,
+                 segment=host)
+    with pool._lock:
+        pool._entries[seg.cache_key] = seg
+        pool._touch(seg)
+        pool._publish()
+    for h, n in enumerate(snaps, 1):
+        pool.book_snapshot(seg, h, n)
+        pool.snapshots_changed(seg, {h: n})
+    return seg
+
+
+def test_a_lora_turn_refused_at_once_takes_no_snapshot(monkeypatch):
+    """A 10 GB budget: the turn's owner, a busy 4 GB video entry; a busy
+    4 GB image entry on the other worker; a busy 0.5 GB segment with 1 GB
+    of landed snapshots. A 3 GB turn is 2.5 GB short, which the snapshots
+    and no idle entry or busy segment can cover: it is refused at once,
+    and the snapshots stay. One the snapshots cover alone takes them."""
+    pool = _lora.make_pool(monkeypatch, 10)
+    v = _lora.video(pool, "v", 4, busy=True)
+    _lora.image(pool, "x", 4, busy=True)
+    host = _StandInHost(pool)
+    seg = _busy_stand_in(pool, "/s.gguf", _lora.GB // 2, host, _lora.GB)
+    with pytest.raises(_lora.LoraRefused) as e:
+        _lora.turn(pool, v, 3 * _lora.GB)
+    assert e.value.status == 503
+    assert seg.snapshot_bytes == _lora.GB and host.dropped == []
+    assert not seg.draining
+    _lora.turn(pool, v, _lora.GB)
+    assert seg.snapshot_bytes == 0 and host.dropped == [(1, _lora.GB)]
+
+
+def test_a_lora_turn_short_of_the_measure_drains_past_the_landed_snapshots(
+        monkeypatch):
+    """A turn the budget fits and the measured room is 3 GB short of. The
+    landed 1 GB snapshot makes part of it, so two busy 1 GB segments drain
+    for the rest, and the turn waits for them; nothing releases by its
+    deadline, so it is refused, with the snapshot still there."""
+    pool = _lora.make_pool(monkeypatch, 64)
+    v = _lora.video(pool, "v", 4, busy=True)
+    pool.head = 0
+    host = _StandInHost(pool)
+    a = _busy_stand_in(pool, "/a.gguf", _lora.GB, host, _lora.GB)
+    b = _busy_stand_in(pool, "/b.gguf", _lora.GB, host)
+    with pytest.raises(_lora.LoraRefused) as e:
+        _lora.turn(pool, v, 3 * _lora.GB)
+    assert e.value.status == 503 and a.draining and b.draining
+    assert a.snapshot_bytes == _lora.GB and host.dropped == []
+
+
+@pytest.mark.parametrize("late", [False, True], ids=["in time", "past the deadline"])
+def test_a_keep_step_past_its_deadline_takes_and_marks_nothing(late):
+    """A plain MoE build's keep check is short by more than the landed
+    snapshot, which a busy segment covers. In time it takes the snapshot,
+    marks the segment and waits; past the load's deadline it goes on in
+    the check's mode, so it takes nothing and marks nothing, as it never
+    comes back for the room."""
+    from gmlx.serve.residency_types import _DrainWait
+
+    _, pool, _ = make_pool(10, {"/m.gguf": 3})
+    seg = _busy_segment_with_snapshots(pool, GB, weight_gb=2)
+    keep = SimpleNamespace(unwired_bytes=GB, fits=False, table_bytes=0,
+                           reason="unwired", settle_bytes=3 * GB)
+    with pool._deadline_scope(time.monotonic() - 1 if late else None):
+        if late:
+            pool._keep_room(keep, "/m.gguf")
+        else:
+            with pytest.raises(_DrainWait):
+                pool._keep_room(keep, "/m.gguf")
+    if late:
+        assert seg.snapshot_bytes == GB and not seg.draining
+        assert pool.snapshot_pending() == 0
+    else:
+        assert seg.snapshot_bytes == 0 and seg.draining
+        _dropped(pool, seg)
+
+
+def test_bodies_that_reach_into_the_snapshots_room_take_them_all_or_none(
+        monkeypatch):
+    """Body intake counts the landed snapshots as free. A body that fits
+    beside them takes none; bodies that reach into their room take the
+    oldest for what they reach into. When they cannot cover it, the
+    body is a 503 and takes none."""
+    from gmlx.serve.patches import body_intake as bi
+
+    _, pool, _ = make_pool(10, {"/m.gguf": 3})
+    monkeypatch.setattr(importlib.import_module(_SERVER), "_kq_residency_pool", pool,
+                        raising=False)
+    monkeypatch.delenv("GMLX_OVERCOMMIT", raising=False)
+    acquire(pool, "/m.gguf")
+    seg = _busy_segment_with_snapshots(pool, GB, GB)
+    free = bi._pool_free()
+    assert free == 6 * GB
+
+    def over():
+        return AssertionError("refused as too large")
+    a, b = bi.BodyHold(), bi.BodyHold()
+    try:
+        a.admit(3 * GB, free, over)
+        assert seg.snapshot_bytes == 2 * GB
+        b.admit(2 * GB, free, over)
+        assert seg.snapshot_bytes == GB and pool.snapshot_pending() == GB
+    finally:
+        a.release()
+        b.release()
+    _dropped(pool, seg)
+    # A snapshot whose clone runs takes the room the landed one was to
+    # cover: the figure read before it is stale, and the body takes none.
+    free = bi._pool_free()
+    pool.book_snapshot(seg, 3, 2 * GB)
+    c = bi.BodyHold()
+    with pytest.raises(bi.BodyRefused) as e:
+        c.admit(free, free, over)
+    assert e.value.status == 503 and seg.snapshot_bytes == 3 * GB
+    assert bi.held_bytes() == 0 and pool.snapshot_pending() == 0

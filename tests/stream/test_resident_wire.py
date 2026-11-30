@@ -221,6 +221,28 @@ def test_the_room_is_kept():
     assert _check(w, room=8 * GiB).reason == "unwired"
 
 
+def test_bytes_coming_free_read_as_unwired_in_the_check_and_its_settle(
+        monkeypatch):
+    # Wired bytes let go of and not yet freed, such as a snapshot drop in
+    # flight on a segment's thread, read as unwired: in the check, and in
+    # each sample of its settle wait, so a reading that rises makes the
+    # check again.
+    import time
+
+    monkeypatch.setattr(time, "sleep", lambda s: None)
+    box, _ = host_box.mac(128)
+    _box(box, unwired=40 * GiB)
+    assert _check(50 * GiB).reason == "unwired"
+    assert _check(50 * GiB, freeing_bytes=20 * GiB).fits
+    readings = iter([40 * GiB, 45 * GiB, 50 * GiB])
+    monkeypatch.setattr(budget, "unwired_ram_bytes",
+                        lambda: next(readings, 50 * GiB))
+    check = budget.settled_wire_check(
+        lambda: _check(50 * GiB, freeing_bytes=10 * GiB),
+        freeing_bytes=10 * GiB)
+    assert check.fits and check.unwired_bytes == 60 * GiB
+
+
 def test_the_troubleshooting_page_is_filed_under_the_lines_a_load_prints():
     # A search for the line a load printed finds its entry.
     page = Path(__file__).parents[2] / "docs" / "troubleshooting.md"

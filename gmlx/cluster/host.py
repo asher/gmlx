@@ -255,12 +255,7 @@ class SegmentHost:
         self.model = self.adapter = None
         self.live = self.handles = self.cache_bytes = 0
         gc.collect()
-        try:
-            import mlx.core as mx
-
-            mx.clear_cache()
-        except Exception:  # noqa: S110 - cache release is advisory
-            pass
+        _clear_cache()
 
     # The load.
 
@@ -365,7 +360,27 @@ class SegmentHost:
 
     def _drop_snapshots(self, victims: list) -> None:
         """On the segment's thread: drop each of ``victims`` that is still
-        no request's cache, and name those dropped to ``on_evicted``."""
+        no request's cache, and name those dropped to ``on_evicted``. Their
+        buffers leave MLX's cache, as a teardown's do (``_drop``), before
+        the pool counts them dropped and in the same hold of its lock: a
+        measure reads the cache as used under the wired cap, and the bytes
+        still pending as free."""
+        gone: list = []
+
+        def release() -> None:
+            gone.extend(self._unhold(victims))
+            if gone:
+                _clear_cache()
+        if self.snapshot_room is not None:
+            self.snapshot_room.dropped(sum(n for _h, n in victims), release)
+        else:
+            release()
+        if gone and self.on_evicted is not None:
+            self.on_evicted(gone)
+
+    def _unhold(self, victims: list) -> list[int]:
+        """Let go of each of ``victims`` that is still no request's cache;
+        returns their handles. No reference to their caches outlives it."""
         gone = []
         for h, _n in victims:
             held = self.held.get(h)
@@ -374,10 +389,7 @@ class SegmentHost:
                 del self.held[h]
                 gone.append(h)
         self._recount()
-        if self.snapshot_room is not None:
-            self.snapshot_room.dropped(sum(n for _h, n in victims))
-        if gone and self.on_evicted is not None:
-            self.on_evicted(gone)
+        return gone
 
     def _recount(self) -> None:
         self.live = sum(1 for h in self.held.values() if h.live)
@@ -541,6 +553,16 @@ class SegmentHost:
         if targets:
             mx.eval(targets)
         target.live = True
+
+
+def _clear_cache() -> None:
+    """Return MLX's cached buffers to the system; advisory."""
+    try:
+        import mlx.core as mx
+
+        mx.clear_cache()
+    except Exception:  # noqa: S110 - cache release is advisory
+        pass
 
 
 def _clonable(caches) -> bool:

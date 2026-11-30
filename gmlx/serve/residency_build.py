@@ -74,10 +74,12 @@ class _ChatBuild:
         extra = {"image": True} if image else {}
         room, ceiling, host, floor = self._stream_reservations()
         try:
-            preload_gate(gate_bytes, str(model_path), streaming=streaming,
-                         reserved_bytes=room + ceiling,
-                         reserved_ram_bytes=room + host,
-                         ram_floor_bytes=floor, quiet=quiet, **extra)
+            # The peer snapshots taken and not yet dropped read as free.
+            self._coming_free(lambda coming: preload_gate(
+                gate_bytes, str(model_path), streaming=streaming,
+                reserved_bytes=room + ceiling,
+                reserved_ram_bytes=room + host, ram_floor_bytes=floor,
+                quiet=quiet, freeing_bytes=coming, **extra))
         except LoadDeferred as e:
             if drain and e.short_bytes:
                 self._drain_measured(
@@ -120,7 +122,8 @@ class _ChatBuild:
         short = keep.settle_bytes - keep.unwired_bytes
         self._drain_measured(
             short, f"to keep {os.path.basename(str(model_path))} in memory, "
-            f"{short / 1e9:.1f} GB short of the memory not wired")
+            f"{short / 1e9:.1f} GB short of the memory not wired",
+            retried=False)
 
     def _keep_check(self, model_path: str, env=None, build_spec=None):
         """The check a run makes before it loads a MoE
@@ -160,10 +163,13 @@ class _ChatBuild:
         held, _ceiling, host, _floor = self._stream_reservations()
         drafter = _drafter_bytes(model_path, build_spec)
         auto = bool(getattr(build_spec, "speculative_auto", False))
-        check = bmod.settled_wire_check(lambda: bmod.check_wire_with_tables(
-            text - deferred + extra, tables, drafter, auto=auto,
-            room_bytes=room.bytes + held + host,
-            budget=stream_budget_bytes()))
+        # The peer snapshots taken and not yet dropped read as unwired.
+        check = self._coming_free(lambda coming: bmod.settled_wire_check(
+            lambda: bmod.check_wire_with_tables(
+                text - deferred + extra, tables, drafter, auto=auto,
+                room_bytes=room.bytes + held + host,
+                budget=stream_budget_bytes(), freeing_bytes=coming),
+            freeing_bytes=coming))
         if not check.fits:
             _log.warning("[stream] %s: %s", model_path, check.line(room))
         return check, room, held + host
@@ -196,7 +202,8 @@ class _ChatBuild:
         self._drain_measured(
             short, f"to keep the tables of "
             f"{os.path.basename(str(model_path))} in memory, "
-            f"{short / 1e9:.1f} GB short of the measured room")
+            f"{short / 1e9:.1f} GB short of the measured room",
+            retried=False)
         stream_tables_for_memory(model_path)
         return True
 

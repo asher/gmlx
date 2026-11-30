@@ -257,10 +257,14 @@ class _LoraTurn:
         head = None if over else self._measured_lora_room()
         with self._lock:
             short = self._shortfall(owner, need, head, self._uploads())
-            # Peer snapshots go first, before any LoRA byte or model; the
-            # measure after waits for their drops.
+            # Peer snapshots go first, before any LoRA byte or model, when
+            # they make the room alone: the turn books on them. Short of
+            # that they go with the models the eviction takes, all or
+            # none, or the refusal counts them, and a turn refused takes
+            # none.
             taken = (self._free_snaps(short, f"for {subject}")
-                     if short > 0 and not over else 0)
+                     if 0 < short <= self._ready_snaps() and not over
+                     else 0)
         if taken:
             head = self._measured_lora_room()
             with self._lock:
@@ -504,7 +508,10 @@ class _LoraTurn:
         # budget, and the turn waits for them.
         room = self._measured_room(owner, head, live)
         if not chat and room is not None:
-            if (self._lora_drain(ids, need - room, need, subject)
+            # The landed peer snapshots make part of it; the retry after
+            # the drain takes them.
+            rest = need - room - self._ready_snaps()
+            if (rest > 0 and self._lora_drain(ids, rest, need, subject)
                     and not drained[0]):
                 self._drain_held += need
                 drained[0] = need
@@ -604,18 +611,27 @@ class _LoraTurn:
     def _measured_lora_room(self):
         """The free working set measured now, against the serve ceiling,
         or None where it cannot be measured. Read with no pool lock, once
-        the segments the governor took have freed their bytes."""
+        the segments the governor took have freed their bytes; the peer
+        snapshots taken and not yet dropped read as free."""
         self._shed_settled()
         self._hit("measure")
         if self._headroom_fn is not None:
-            return self._headroom_fn()
+            head = self._headroom_fn()
+            return None if head is None else head + coming
         from gmlx.gen.prefill_decay import headroom_bytes
+        return self._coming_free(self._lora_head)
+
+    def _lora_head(self, coming: int):
+        """``_measured_lora_room`` with ``coming`` bytes read as free."""
 
         from .capacity import (cap_applies, working_budget_bytes,
                                working_set_bytes)
 
         head = headroom_bytes()
-        if head is None or cap_applies():
+        if head is None:
+            return None
+        head += coming
+        if cap_applies():
             # Under the wired cap the headroom is measured against it.
             return head
         budget, ws = working_budget_bytes(), working_set_bytes()

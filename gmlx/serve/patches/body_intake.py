@@ -109,7 +109,7 @@ def _pool_free() -> int | None:
     from its figures with no lock, or None with no budget to price by
     (no pool, no working budget, or GMLX_OVERCOMMIT set). The landed
     snapshots other Macs keep here count as free: they are the first
-    bytes any room check takes."""
+    bytes any room check takes, a body's too (:func:`_snapshot_room`)."""
     from ..capacity import overcommit
 
     if overcommit():
@@ -123,6 +123,23 @@ def _pool_free() -> int | None:
     if not f.budget:
         return None
     return max(0, f.budget - f.resident + f.snapshots_ready - f.incoming)
+
+
+def _snapshot_room(total: int) -> bool:
+    """Bodies of ``total`` bytes held that reach into the room of the
+    landed peer snapshots, which :func:`_pool_free` counts as free, take
+    those snapshots, all or none (the pool's ``take_body_room``). False,
+    with nothing taken, when they cannot make it; True with no pool or
+    none needed."""
+    from ._common import _get_pool
+
+    pool = _get_pool()
+    f = getattr(pool, "figures", None)
+    if f is None or not f.budget or not f.snapshots_ready:
+        return True
+    if total <= f.budget - f.resident - f.incoming:
+        return True
+    return pool.take_body_room(total, "for request bodies")
 
 
 # The bytes the request bodies being read hold in RAM, each counted by its
@@ -160,14 +177,18 @@ class BodyHold:
     def admit(self, need: int, free: int, over, add: int | None = None):
         """Count ``add`` more bytes, by default up to ``need``, when
         ``need``, what the body holds at its peak, fits ``free``, the
-        pool's figure, beside what the other bodies hold. Raises
-        ``over()``, its 413, when it does not fit alone, and a 503 when it
-        fits once the others are read."""
+        pool's figure, beside what the other bodies hold. Bodies that
+        reach into the room of the landed peer snapshots take them first.
+        Raises ``over()``, its 413, when it does not fit alone, and a 503
+        when it fits once the others are read, or the snapshots it counted
+        are gone."""
         global _held
         with _HELD_LOCK:
             others = _held - self.n
             if need <= free - others:
                 add = max(0, need - self.n) if add is None else add
+                if not _snapshot_room(_held + add):
+                    raise _busy(need, free, others)
                 _held += add
                 self.n += add
                 return

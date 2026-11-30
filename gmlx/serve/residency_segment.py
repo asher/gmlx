@@ -41,15 +41,19 @@ cache. A new one fits the budget beside everything the pool holds, or
 the oldest peer snapshots of any segment make its room; else it is
 refused, and nothing is evicted for it. The governor takes them oldest
 first too. A snapshot taken leaves the count at once, and its bytes are
-pending until its segment's thread drops it.
+pending until its segment's thread drops it, which lets go of its caches,
+clears MLX's cache and counts the bytes down in one hold of the pool's
+lock. A measure reads the pending bytes as free and waits for none of
+them (``_coming_free``): a peer's long op on the segment's thread would
+hold it.
 
 Every room check of this Mac's takes peer snapshots first: a load's
 eviction, its drain walk, a segment's room check, a LoRA turn and the
 figures plans and uploads read count the landed ones as room, before idle
 segments, before this Mac's own idle models and before any busy segment
-is marked draining. A measure waits for their drops as it waits for the
-shed teardowns. A load, and a LoRA turn, share one deadline among all its
-waits (``_deadline_scope``).
+is marked draining. A check takes them only when it goes on with what it
+takes: one that refuses or defers anyway takes none. A load, and a LoRA
+turn, share one deadline among all its waits (``_deadline_scope``).
 """
 
 from __future__ import annotations
@@ -63,6 +67,10 @@ from contextvars import ContextVar
 
 from .residency_types import (SEGMENT_KIND, SegmentNoRoom, _Drained,
                               _DrainWait, _Entry, _log, _victim_order)
+
+# How many times a measure is made while drops of taken snapshots land
+# during it (``_coming_free``).
+_MEASURE_TRIES = 3
 
 # The monotonic deadline of the load or LoRA turn on this thread, which
 # every settle and drain wait in it shares; None outside one.
@@ -117,9 +125,10 @@ class SnapshotRoom:
         of ``used`` was cloned from."""
         self.pool.snapshots_changed(self.entry, sizes, used)
 
-    def dropped(self, nbytes: int) -> None:
-        """Snapshots the pool took are dropped: their bytes are back."""
-        self.pool.snapshots_dropped(nbytes)
+    def dropped(self, nbytes: int, release=None) -> None:
+        """Snapshots the pool took are dropped: ``release()`` lets go of
+        them under the pool's lock, and their bytes are back."""
+        self.pool.snapshots_dropped(nbytes, release)
 
 
 def _peer_room(e: _Entry) -> bool:
@@ -149,6 +158,9 @@ class _Segments:
     _snaps: OrderedDict | None = None
     # The bytes of the snapshots taken whose segment has not dropped them.
     _snap_pending: int = 0
+    # Counts the drops of taken snapshots that landed: a measure that read
+    # the pending bytes on both sides of one reads them again.
+    _snap_epoch: int = 0
 
     def _drain_wait_limit(self) -> float:
         if self.drain_wait_s is not None:
@@ -305,16 +317,19 @@ class _Segments:
                     "draining: %s", self._drain_wait_limit(), name, names)
                 return
 
-    def _drain_measured(self, short: int, why: str) -> None:
+    def _drain_measured(self, short: int, why: str, *,
+                        retried: bool = True) -> None:
         """A measure of a load of this Mac's own is ``short`` bytes short.
         The landed peer snapshots, then the busy segments whose bytes
         cover the rest, are what it takes, all or none: the snapshots
         taken, the segments marked draining, and, before the load's
         deadline, _DrainWait raised for it to wait for them with no lock
         held and measure again. Returns, with nothing taken, when they
-        cannot cover it. Past the deadline it takes them and returns: the
-        load takes today's path, and the segments marked keep draining
-        for its retry."""
+        cannot cover it. Past the deadline a load that defers for a retry
+        (``retried``) takes them and returns, so the segments marked keep
+        draining for its retry; one that goes on in another mode, the
+        keep and table steps, takes nothing and marks nothing new, and
+        those marked before keep draining."""
         if short <= 0:
             return
         with self._lock:
@@ -324,10 +339,13 @@ class _Segments:
             if ready < short and not drain:
                 return
             taken = self._free_snaps(min(short, ready), why)
-        if (taken or drain) and time.monotonic() < self._wait_deadline():
+        if (taken or drain) and not late:
             raise _DrainWait(drain, taken)
 
     def _drain_done(self, held: int) -> None:
+        late = time.monotonic() >= self._wait_deadline()
+        if late and not retried:
+            return
         """Under _lock: a load that drained reached the eviction or gave
         up; the room it held is anyone's again."""
         self._drain_held -= held
@@ -508,12 +526,61 @@ class _Segments:
                     book.move_to_end((entry.segment, h))
             self._publish()
 
-    def snapshots_dropped(self, nbytes: int) -> None:
-        """Snapshots taken are dropped on their segment's thread, waking
-        a measure that waits for them."""
+    def snapshots_dropped(self, nbytes: int, release=None) -> None:
+        """Snapshots taken are dropped on their segment's thread:
+        ``release()`` lets go of their caches and clears MLX's cache, and
+        their bytes leave the pending count, in one hold of _lock, so a
+        measure (``_coming_free``) reads each byte as pending or as free,
+        never both and never neither."""
         with self._lock:
-            self._snap_pending = max(0, self._snap_pending - int(nbytes))
-            self._idle.notify_all()
+            try:
+                if release is not None:
+                    release()
+            finally:
+                self._snap_pending = max(0, self._snap_pending - int(nbytes))
+                self._snap_epoch += 1
+                self._idle.notify_all()
+
+    def _coming_free(self, measure):
+        """``measure(coming)``, with no lock held, where ``coming`` is the
+        bytes of the taken peer snapshots whose drop is still queued on
+        their segments' threads: the measure reads them as free and waits
+        for none. A drop that lands while it measures moves bytes from
+        ``coming`` into what it reads as free, so it measures again; past
+        a few tries it keeps the last answer. An answer the measure raises
+        counts as one."""
+        for tries in range(_MEASURE_TRIES, 0, -1):
+            with self._lock:
+                epoch, coming = self._snap_epoch, self._snap_pending
+            try:
+                out = measure(coming)
+            except Exception:
+                with self._lock:
+                    if self._snap_epoch == epoch or tries == 1:
+                        raise
+                continue
+            with self._lock:
+                if self._snap_epoch == epoch:
+                    break
+        return out
+
+    def take_body_room(self, nbytes: int, why: str) -> bool:
+        """Request bodies of ``nbytes`` held in RAM, which the pool does
+        not count, that reach into the room of the landed peer snapshots,
+        which ``figures`` reads as free: take the oldest of those for the
+        part past the room without them, all or none. False, with nothing
+        taken, when they cannot make it."""
+        with self._lock:
+            f = self.figures
+            if not f.budget:
+                return True
+            dip = int(nbytes) - (f.budget - f.resident - f.incoming)
+            if dip <= 0:
+                return True
+            if self._ready_snaps() < dip:
+                return False
+            self._free_snaps(dip, why)
+            return True
 
     def snapshot_bytes(self) -> int:
         """The landed peer snapshots' bytes, which the governor can take,
@@ -602,25 +669,25 @@ class _Segments:
 
     def _shed_settled(self) -> None:
         """Wait, with no lock held on entry, for the teardowns of the
-        segments the governor took and the drops of the peer snapshots
-        taken, up to the deadline of the load or turn it runs in. A gate
-        that measures calls it first: their bytes are coming free, and the
-        measure reads them as free only once they are. Bytes past the
-        deadline read as used, as a slow free always did."""
+        segments the governor took, up to the deadline of the load or turn
+        it runs in. A gate that measures calls it first: their bytes are
+        coming free, and the measure reads them as free only once they
+        are. Bytes past the deadline read as used, as a slow free always
+        did. The peer snapshots taken are no wait: the measure reads them
+        as free (``_coming_free``)."""
         with self._lock:
-            if self._shed_tearing <= 0 and self._snap_pending <= 0:
+            if self._shed_tearing <= 0:
                 return
             self._hit("shed-wait")
             deadline = self._wait_deadline()
-            while self._shed_tearing > 0 or self._snap_pending > 0:
+            while self._shed_tearing > 0:
                 left = deadline - time.monotonic()
                 if left <= 0:
                     _log.warning(
-                        "the segments the memory governor took and the peer "
-                        "snapshots taken are still freeing at the deadline "
-                        "of %.0f s; measuring with their %.1f GB in use",
-                        self._drain_wait_limit(),
-                        (self._shed_tearing + self._snap_pending) / 1e9)
+                        "the segments the memory governor took are still "
+                        "tearing down at the deadline of %.0f s; measuring "
+                        "with their %.1f GB in use",
+                        self._drain_wait_limit(), self._shed_tearing / 1e9)
                     return
                 self._idle.wait(left)
 

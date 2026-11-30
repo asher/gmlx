@@ -920,7 +920,8 @@ def preload_gate(weight_bytes: float, model_id: str, *,
                  reserved_bytes: float = 0.0,
                  reserved_ram_bytes: float = 0.0,
                  ram_floor_bytes: float = 0.0,
-                 quiet: bool = False) -> None:
+                 quiet: bool = False,
+                 freeing_bytes: float = 0.0) -> None:
     """The same headroom check a request takes, at model load and swap:
     a build whose weights cannot fit the measured free working set (the
     pool has already evicted what it may) refuses with numbers instead
@@ -936,7 +937,9 @@ def preload_gate(weight_bytes: float, model_id: str, *,
     kernel gate holds both back from the memory not wired.
     ``image`` names the bytes as an image model's weights and the memory
     of one image at its default size. ``quiet`` defers without the log
-    line, for a caller that asks whether a build fits."""
+    line, for a caller that asks whether a build fits. ``freeing_bytes``
+    are bytes already let go of and not yet freed, which both measures
+    read as free."""
     if overcommit() or weight_bytes <= 0:
         return
     if image:
@@ -962,6 +965,8 @@ def preload_gate(weight_bytes: float, model_id: str, *,
     # kernel gate; the load waits until it has lapsed.
     yield_for_load()
     head = headroom_bytes()
+    if head is not None:
+        head += max(0.0, float(freeing_bytes))
     engaged = cap_applies()
     budget = working_budget_bytes()
     ws = working_set_bytes()
@@ -998,7 +1003,8 @@ def preload_gate(weight_bytes: float, model_id: str, *,
             f"GMLX_OVERCOMMIT=1 overrides.", quiet=quiet,
             short=weight_bytes - head)
     _kernel_gate(weight_bytes, model_id, reserved_ram_bytes,
-                 ram_floor_bytes, streaming=streaming, quiet=quiet)
+                 ram_floor_bytes, streaming=streaming, quiet=quiet,
+                 freeing_bytes=freeing_bytes)
 
 
 _DEFER_WARN_S = 10.0
@@ -1061,7 +1067,8 @@ def _settle_unwired(sample, free, need: float):
 def _kernel_gate(weight_bytes: float, model_id: str,
                  reserved_bytes: float = 0.0,
                  floor_bytes: float = 0.0, *,
-                 streaming: bool = False, quiet: bool = False) -> None:
+                 streaming: bool = False, quiet: bool = False,
+                 freeing_bytes: float = 0.0) -> None:
     """The kernel's side of the same question: MLX accounting cannot see
     other processes' pages (2026-08-25: another process's wired memory
     let an 81 GB load through and Metal OOM'd). The weights wire once
@@ -1074,7 +1081,7 @@ def _kernel_gate(weight_bytes: float, model_id: str,
     keeps (``preload_gate``), held back too, and ``floor_bytes`` the host
     floor its arena leaves free. Both floors are free RAM kept for the
     system, so the larger one applies. ``streaming`` marks a load whose
-    every-token weights are mlocked."""
+    every-token weights are mlocked. ``freeing_bytes`` read as unwired."""
     try:
         from .governor import armed_kernel_floor_bytes
         from .kernel_vm import unwired_bytes
@@ -1083,14 +1090,19 @@ def _kernel_gate(weight_bytes: float, model_id: str,
                     float(floor_bytes))
         if floor <= 0 and reserved_bytes <= 0:
             return
-        free = unwired_bytes()
+        extra = max(0.0, float(freeing_bytes))
+
+        def sample():
+            v = unwired_bytes()
+            return None if v is None else v + extra
+        free = sample()
     except Exception:
         return
     need = float(weight_bytes)
     hold = floor + max(0.0, float(reserved_bytes))
     if need <= 0 or free is None or need <= free - hold:
         return
-    free = _settle_unwired(unwired_bytes, free, need + hold)
+    free = _settle_unwired(sample, free, need + hold)
     if free is None or need <= free - hold:
         return
     kept = (f" and the {reserved_bytes / GB:.1f} GB of KV room, ring and "
