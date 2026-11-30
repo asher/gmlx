@@ -982,6 +982,9 @@ class Hosting:
         if path is None:
             raise SegmentOpError(Status.E_NOT_FOUND,
                                  f"no copy of {name} with that identity on this Mac")
+        coordinates = self._coordinates(s, path)
+        if coordinates is not None:
+            raise SegmentOpError(Status.E_COORDINATOR, coordinates)
         spec = _spec(path, identity, start, end, kv_bytes)
         entry = self._acquire(s, req, spec)
         try:
@@ -995,6 +998,30 @@ class Hosting:
         finally:
             self.pool.release(entry)
         return self._loaded(req, mid, entry.segment.spec)
+
+    def _coordinates(self, s, path: str) -> str | None:
+        """Why this Mac answers a LOAD of ``path`` from the peer of ``s``
+        E_COORDINATOR, or None: it coordinates a split of the file or
+        serves it whole, or it is making a split of it and its node id is
+        the lower, so of two Macs that start at once the lower node id
+        coordinates."""
+        from gmlx.serve.residency_types import _WORKER_KINDS, SEGMENT_KIND
+
+        name = os.path.basename(path)
+        real = os.path.realpath(path)
+        for e in list(self.pool.figures.entries):
+            if e.kind in _WORKER_KINDS or e.kind == SEGMENT_KIND or e.draining \
+                    or os.path.realpath(str(e.model_path)) != real:
+                continue
+            return (f"coordinates a split of {name}" if e.split is not None
+                    else f"serves {name} whole")
+        splits = getattr(self.pool, "splits", None)
+        if splits is None or not splits.building(path):
+            return None
+        theirs = s.peer.node_id if s.peer is not None else (s.hello or {}).get("node_id")
+        if theirs and str(theirs) < splits.node_id:
+            return None
+        return f"is making a split of {name}"
 
     @staticmethod
     def _loaded(req: Frame, mid: int, spec: SegmentSpec) -> Frame:
