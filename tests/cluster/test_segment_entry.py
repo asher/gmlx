@@ -294,6 +294,33 @@ def test_the_last_links_unload_answers_before_a_build_of_this_mac_ends(follower)
     again.bye()
 
 
+def _join_helpers(prefix):
+    for t in threading.enumerate():
+        if t.name.startswith(prefix):
+            t.join(60)
+
+
+def test_an_unload_whose_teardown_raises_logs_its_traceback_once(follower, monkeypatch,
+                                                                 caplog):
+    f = follower
+    _load(f)
+    (seg,) = _segments(f.pool)
+    hooked: list = []
+    monkeypatch.setattr(threading, "excepthook", hooked.append)
+    real = SegmentHost.stop
+
+    def stop(self):
+        real(self)
+        raise RuntimeError("stop failed")
+    monkeypatch.setattr(SegmentHost, "stop", stop)
+    f.link.request(Op.UNLOAD, model=1)
+    assert seg.gone.wait(60)
+    _join_helpers("gmlx-segment-unload-")
+    assert hooked == [] and _segments(f.pool) == []
+    assert len([r for r in caplog.records if r.exc_info]) == 1
+    assert "the unload of layers 2-4 of tiny.gguf failed: stop failed" in caplog.text
+
+
 def test_a_segments_untracked_weights_are_its_own_and_leave_with_it(follower, monkeypatch):
     """A segment registers its weight bytes under its own key, owned by
     its entry. A whole load of the file registers the whole file's, and

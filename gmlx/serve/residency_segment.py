@@ -135,8 +135,17 @@ class _Segments:
         for may be held."""
         if (entry.kind == SEGMENT_KIND and entry.draining and entry.busy == 0
                 and self._in_pool(entry)):
-            threading.Thread(target=self.retire_draining, args=(entry,),
+            threading.Thread(target=self._retire_drained, args=(entry,),
                              daemon=True, name="gmlx-segment-drained").start()
+
+    def _retire_drained(self, entry: _Entry) -> None:
+        """``retire_draining`` on a thread of its own. A teardown that
+        fails logged its traceback; this adds one line."""
+        try:
+            self.retire_draining(entry)
+        except Exception as e:  # noqa: BLE001 - the thread's end
+            _log.warning("the drained segment of %s did not tear down: %s",
+                         os.path.basename(str(entry.model_path)), e)
 
     def mark_draining(self, entry: _Entry) -> None:
         """Mark ``entry`` draining: no acquire returns it from now on, and

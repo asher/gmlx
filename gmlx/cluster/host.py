@@ -649,10 +649,20 @@ class Hosting:
         self._leave(link, req.model, entry)
         # The teardown waits for the build lock: off this thread, so the
         # reply never waits behind a load of this Mac's own.
-        threading.Thread(target=self.pool.unload_segment, args=(entry,), daemon=True,
+        threading.Thread(target=self._unload_segment, args=(entry,), daemon=True,
                          name=f"gmlx-segment-unload-{entry.segment.spec.start}-"
                               f"{entry.segment.spec.end}").start()
         return req.reply()
+
+    def _unload_segment(self, entry) -> None:
+        """The pool's unload of ``entry``, on a thread of its own. A
+        teardown that fails logged its traceback; this adds one line."""
+        try:
+            self.pool.unload_segment(entry)
+        except Exception as e:  # noqa: BLE001 - the thread's end
+            spec = entry.segment.spec
+            _log.warning("cluster: the unload of layers %d-%d of %s failed: %s",
+                         spec.start, spec.end, os.path.basename(spec.path), e)
 
     def _leave(self, link: _Link, mid: int, entry) -> None:
         """Free the caches ``link`` made on segment ``mid`` and let go of

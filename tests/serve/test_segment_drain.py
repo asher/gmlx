@@ -190,6 +190,35 @@ def test_a_segment_drained_while_its_load_holds_it_goes_at_the_release():
     pool.release(box["out"])
 
 
+def test_a_drained_segment_whose_teardown_raises_logs_its_traceback_once(monkeypatch,
+                                                                         caplog):
+    from gmlx.cluster.host import SegmentHost
+
+    _, pool, _ = make_pool(10, {"/new.gguf": 6})
+    pool.drain_wait_s = WAIT_S
+    seg, live = _busy(pool, "/s.gguf", 6)
+    hooked: list = []
+    monkeypatch.setattr(threading, "excepthook", hooked.append)
+    real = SegmentHost.stop
+
+    def stop(self):
+        real(self)
+        raise RuntimeError("stop failed")
+    monkeypatch.setattr(SegmentHost, "stop", stop)
+    marked = _on(pool, "draining")
+    t, box = _in_thread(lambda: pool.acquire("/new.gguf", None, "auto"))
+    assert marked.wait(WAIT_S)
+    _op(seg, Op.CACHE_FREE, [live])
+    t.join(WAIT_S)
+    for h in threading.enumerate():
+        if h.name == "gmlx-segment-drained":
+            h.join(WAIT_S)
+    assert not t.is_alive() and seg.gone.is_set() and hooked == []
+    assert len([r for r in caplog.records if r.exc_info]) == 1
+    assert "the drained segment of s.gguf did not tear down: stop failed" in caplog.text
+    pool.release(box["out"])
+
+
 def _locks(pool):
     """What the calling thread holds: the build lock (anyone's), and the
     pool lock."""
