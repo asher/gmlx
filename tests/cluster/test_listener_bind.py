@@ -307,6 +307,15 @@ _PREAUTH_INPUTS = {
     "no node fields": lambda a, b: _proved_then(a, b, {"node": "x"}),
     "node fields of the wrong types": lambda a, b: _proved_then(
         a, b, {"node": {"gmlx": [1], "ram": "lots", "chip": {"a": 1}}}),
+    # Control characters in a peer's text never reach the log as such.
+    "a name with a forged line": _sends(lambda a: _frame(
+        P.Op.HELLO, _hello(a, node_id="d" * 32, name="x\nWARNING forged line"))),
+    "a protocol with an escape": _sends(
+        lambda a: _frame(P.Op.HELLO, _hello(a, proto="1\x1b[31mred"))),
+    "a name with a carriage return": _sends(
+        lambda a: _frame(P.Op.HELLO, _hello(a, name="a\rb", proto=P.PROTO + 1))),
+    "node fields with a newline": lambda a, b: _proved_then(
+        a, b, {"node": {**identity.node_fields(a.mine()), "gmlx": "1\nWARNING forged"}}),
 }
 
 
@@ -323,7 +332,7 @@ def test_malformed_handshake_input_logs_one_line(nodes, caplog, name):
         b.settle()
     (rec,) = [r for r in caplog.records if r.name == "gmlx.cluster.listener"]
     assert rec.levelno == logging.WARNING and rec.exc_info is None
-    assert "\n" not in rec.getMessage()
+    assert rec.getMessage().isprintable()
     link = a.link_to(b)
     assert link.ping() >= 0
     link.bye()

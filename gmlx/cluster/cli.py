@@ -52,7 +52,19 @@ def _count(v) -> int | None:
 
 
 def _text(v) -> str | None:
-    return None if v is None else str(v)[:200]
+    """A text field of a peer's STAT, on one printable line, or None."""
+    from .identity import shown
+
+    return None if v is None else shown(v)
+
+
+def _said(e) -> str:
+    """An error's text, which may carry a peer's words, on one printable
+    line."""
+    from .identity import shown
+    from .link import ERROR_CHARS
+
+    return shown(e, ERROR_CHARS)
 
 
 def _node_name(text: str | None, flag: str) -> str | None:
@@ -90,7 +102,7 @@ def _peer_state(peer, home, ccfg, mine) -> dict:
         link = open_link(TcpTransport(), peer.host, peer.port, peer=peer, mine=mine,
                          timeouts=Timeouts.from_cfg(ccfg))
     except ClusterError as e:
-        row["detail"] = str(e)
+        row["detail"] = _said(e)
         return row
     try:
         rtt = link.ping()
@@ -99,7 +111,7 @@ def _peer_state(peer, home, ccfg, mine) -> dict:
                    ram=_count(stat.get("ram")), gmlx=_text(stat.get("gmlx")),
                    offer_bytes=_count(stat.get("offer_bytes")))
     except ClusterError as e:
-        row["detail"] = str(e)
+        row["detail"] = _said(e)
     finally:
         link.bye()
     return row
@@ -189,7 +201,7 @@ def _find_waiting(seconds: float = 3.0):
               "printed", file=sys.stderr)
         return None
     if len(waiting) > 1:
-        names = ", ".join(r.instance for r in waiting)
+        names = ", ".join(_text(r.instance) or "" for r in waiting)
         print(f"error: {len(waiting)} Macs are waiting to pair ({names}); pass --host",
               file=sys.stderr)
         return None
@@ -198,7 +210,7 @@ def _find_waiting(seconds: float = 3.0):
     v4 = [x.address for x in addrs if ":" not in x.address]
     v6 = [x.address for x in addrs if ":" in x.address and "%" in x.address]
     if not (v4 or v6):
-        print(f"error: {r.instance} was found but its address did not resolve; pass "
+        print(f"error: {_text(r.instance)} was found but its address did not resolve; pass "
               "--host with the address it printed", file=sys.stderr)
         return None
     return (v4 or v6)[0], r.port
@@ -228,7 +240,7 @@ def _join(a, home, ccfg) -> int:
     try:
         key, theirs = pair_with(TcpTransport(), host, port, code, mine=_mine(home, ccfg))
     except ClusterError as e:
-        print(f"error: pairing with {host}:{port} failed: {e}", file=sys.stderr)
+        print(f"error: pairing with {host}:{port} failed: {_said(e)}", file=sys.stderr)
         return 1
     rec = home.add_peer(PeerRecord(
         node_id=theirs["node_id"],

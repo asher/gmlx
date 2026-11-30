@@ -13,7 +13,7 @@ import pytest
 
 from gmlx.cluster import cli, discovery, identity, listener, pairing
 from gmlx.cluster import protocol as P
-from gmlx.cluster.errors import ClusterProtocolError
+from gmlx.cluster.errors import ClusterProtocolError, Status
 from gmlx.cluster.link import pair_with
 from gmlx.cluster.transport import TcpTransport
 from gmlx.commands.doctor import check_cluster
@@ -248,7 +248,16 @@ _ROGUE = {
                         lambda req: P.to_bytes(req.reply(meta={"mac": "\u00e9" * 64}))],
     "a reply to another request": [lambda req: P.to_bytes(P.Frame(op=P.Op.STAT | P.REPLY,
                                                                   seq=req.seq))],
+    # Control characters in a peer's text are printed as escapes.
+    "an error with control characters": [lambda req: P.to_bytes(req.reply(
+        status=Status.E_AUTH, meta={"error": "a\nb\x1b[31mred"}))],
+    "a name with a newline and another protocol": [_hello_reply(name="x\ny",
+                                                                proto=P.PROTO + 1)],
 }
+
+
+def _printable(text: str) -> bool:
+    return all(ln.isprintable() for ln in text.split("\n"))
 
 
 @pytest.mark.parametrize("name", list(_ROGUE))
@@ -264,7 +273,7 @@ def test_status_against_a_rogue_peer_prints_one_line(make_node, monkeypatch, tmp
     finally:
         rogue.close()
     out, err = capsys.readouterr()
-    assert err == ""
+    assert err == "" and _printable(out)
     (line,) = [ln for ln in out.splitlines() if ln.lstrip().startswith("beta ")]
     assert re.search(r"beta .* down: ", line)
 
@@ -281,9 +290,11 @@ def test_pair_against_a_rogue_peer_prints_one_line(make_node, monkeypatch, tmp_p
     finally:
         rogue.close()
     out, err = capsys.readouterr()
+    assert _printable(err)
     (line,) = err.splitlines()
     assert line.startswith(f"error: pairing with 127.0.0.1:{rogue.port} failed: ")
     assert a.home.peers() == []
+
 
 
 def test_remove_forgets_a_peer(nodes, monkeypatch, capsys):

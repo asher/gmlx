@@ -28,6 +28,8 @@ from .transport import CONNECT_TIMEOUT_S, Conn, Transport
 
 CONTROL_TIMEOUT_S = 5.0
 CONTINUE_EVERY_S = 2.0
+# The longest error text of a peer's reply this node keeps.
+ERROR_CHARS = 1000
 
 
 @dataclass(frozen=True)
@@ -273,7 +275,8 @@ class Link:
                 if reply.stats is not None:
                     self.last_stats = reply.stats
                 if reply.status != Status.OK:
-                    msg = (reply.meta or {}).get("error", "")
+                    # The peer's own words, kept to one printable line.
+                    msg = identity.shown((reply.meta or {}).get("error", ""), ERROR_CHARS)
                     if reply.status in CLOSING:
                         self.close(str(msg) or Status(reply.status).name)
                     raise ClusterRemoteError(reply.status, str(msg), peer=self.peer,

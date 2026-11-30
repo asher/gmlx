@@ -1,10 +1,11 @@
 """Who a node is, and which GGUF a model is.
 
 A node's HELLO names its protocol, its node id, its name and its port.
-Once both sides have proved the pairing key, each sends its node fields:
-its gmlx, mlx-kquant and mlx versions, a hash of its gmlx source, its chip
-and its RAM. Two nodes with different versions never link. Two with the same versions and different source link
-only under ``GMLX_CLUSTER_ALLOW_SKEW=1``: the source hash covers every
+Each node sends its node fields only to a peer that has proved the
+pairing key: its gmlx, mlx-kquant and mlx versions, a hash of its gmlx
+source, its chip and its RAM. Two nodes with different versions never
+link. Two with the same versions and different source link only under
+``GMLX_CLUSTER_ALLOW_SKEW=1``: the source hash covers every
 ``.py`` file of the installed gmlx package, the tensor name remap and the
 copied model code among them, and those decide which tensors a segment
 holds and what its layers compute.
@@ -124,10 +125,21 @@ NODE_FIELDS = ("gmlx", "kq", "mlx", "source", "chip", "ram")
 _FIELD_CHARS = 200
 
 
+def shown(text, limit: int = _FIELD_CHARS) -> str:
+    """``text`` safe to log or print on one line: each character that is
+    not printable (a newline, a carriage return, an escape) becomes its
+    backslash escape, and the result is cut to ``limit`` characters."""
+    s = str(text)[:limit]
+    if not s.isprintable():
+        s = "".join(c if c.isprintable() else c.encode("unicode_escape").decode("ascii")
+                    for c in s)
+    return s[:limit]
+
+
 def peer_text(value) -> str:
-    """A string field of a peer's frame, cut short; any other value is
-    empty."""
-    return value[:_FIELD_CHARS] if isinstance(value, str) else ""
+    """A string field of a peer's frame as :func:`shown` makes it; any
+    other value is empty."""
+    return shown(value) if isinstance(value, str) else ""
 
 
 def hello_fields(info: dict) -> dict:
@@ -139,12 +151,13 @@ def node_fields(info: dict) -> dict:
 
 
 def peer_node_fields(meta) -> dict | None:
-    """A peer's node fields from the meta of its second AUTH frame, as
-    short strings and a RAM byte count, or None when there are none."""
+    """A peer's node fields from the meta of the AUTH frame that carries
+    them, as strings :func:`shown` makes and a RAM byte count, or None when
+    there are none."""
     node = meta.get("node") if isinstance(meta, dict) else None
     if not isinstance(node, dict):
         return None
-    out: dict = {k: str(node.get(k))[:_FIELD_CHARS] for k in NODE_FIELDS if k != "ram"}
+    out: dict = {k: shown(node.get(k)) for k in NODE_FIELDS if k != "ram"}
     ram = node.get("ram")
     out["ram"] = ram if isinstance(ram, int) and not isinstance(ram, bool) and ram >= 0 else 0
     return out
@@ -171,9 +184,9 @@ def proto_refusal(mine: dict, theirs: dict) -> tuple[Status, str] | None:
     proto = theirs.get("proto")
     if not isinstance(proto, int) or isinstance(proto, bool) or proto != mine.get("proto"):
         them = peer_text(theirs.get("name")) or "the peer"
-        shown = proto if isinstance(proto, int) else peer_text(proto) or "unknown"
+        said = proto if isinstance(proto, int) else peer_text(proto) or "unknown"
         return (Status.E_VERSION,
-                f"cluster protocol {shown} on {them}, "
+                f"cluster protocol {said} on {them}, "
                 f"{mine.get('proto')} on {mine.get('name') or 'this Mac'}; install the same "
                 "releases on every Mac in the cluster")
     return None
