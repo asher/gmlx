@@ -26,6 +26,7 @@ peer store.
 | `coordinator.py` | `install` and `Split`: a model loaded with the coordinator's segment made into the whole model's forward |
 | `memory.py` | The memory hooks of a split model, and the bytes this Mac holds for its peers, as the memory governor reads and frees them |
 | `placement.py` | `plan_split` and `plan_for`: which Mac holds which layers, and why |
+| `prepare.py` | `Splits` and `Prepared`: a split from the settings check of a cold load to its loaded remote segments, the back-off of a Mac that cannot be reached, and the claim that keeps one coordinator per model |
 | `cli.py` | `gmlx cluster` |
 
 ## Frames
@@ -297,9 +298,13 @@ port opens. With `discover` on and `bind: thunderbolt`, it advertises the
 listener on the bridge. A port another process holds leaves the cluster
 off in this one, with one line. A LOAD's file is looked for by name in
 `push_dir`, each `model_dirs` entry and the folder of each configured
-model, and taken only at the identity the LOAD names. The server's
-shutdown stops the advert, then the listener, which ends every link and
-frees its caches, then the hosting, which unloads the segments left.
+model, and taken only at the identity the LOAD names. Once the listener
+runs, the server hands the residency pool a `Splits` over the same peer
+store and `cluster.drain_wait_s`, so its cold loads may split (see
+[Pool integration](#pool-integration)). The server's shutdown stops the
+advert, then the listener, which ends every link and frees its caches,
+then the hosting, which unloads the segments left, and last takes the
+`Splits` back from the pool.
 
 ## Per-architecture contract
 
@@ -865,9 +870,17 @@ cluster the governor's numbers do not change.
 ## Placement
 
 `plan_split(layer_costs, spec, offers, *, ctx, width, policy, pins,
-profile)` returns a `Plan`: its kind (`local` or `split`), one placement
-per Mac with the bytes it needs and the room it offers, and the reason for
-each choice. `plan_for(path, offers, ...)` prices a GGUF and plans it.
+profile, short)` returns a `Plan`: its kind (`local` or `split`), one
+placement per Mac with the bytes it needs and the room it offers, and the
+reason for each choice. `price_for(path, ...)` prices a GGUF once, as a
+`Priced`, and `plan_priced(priced, offers, ...)` plans it, so a split
+planned again without a Mac does not price the file again.
+`plan_for(path, offers, ...)` does both. `short`, under `auto`, is why
+the build found the whole model does not fit this Mac, from the room it
+measured: the plan then splits whatever the priced fit says, and its
+first reason quotes it. `local_kv_costs(costs, end)` is the KV of layers
+`[0, end)`, with their share of the entries no one layer owns, which
+prices a split coordinator's capacity table.
 
 - Each Mac is priced for exactly the tensors its segment reads. Layer
   weights are the GGUF tensor bytes grouped by `blk.N.`; a block tensor
@@ -899,3 +912,77 @@ each choice. `plan_for(path, offers, ...)` prices a GGUF and plans it.
 `tests/cluster/test_placement.py` covers each step of the order, unequal
 Macs both ways round, four Macs, legal cuts, pins, a profile, determinism
 over shuffled offers, pricing from a tiny GGUF, and `gmlx cluster plan`.
+
+## Pool integration
+
+The residency pool decides a split at each cold load of a chat model,
+through the `Splits` the server hands it (`pool.splits`; None with no
+cluster, for a worker kind and for a segment).
+
+- Before any lock, `Splits.prepare` reads only the model's settings.
+  `never`, a path that is not a GGUF, or a setting that keeps the model
+  on one Mac (`kept_here`: `stream:`, an explicit drafter, adapters,
+  `KV_BITS` or `KV_QUANT_SCHEME` in the build's env, `asr`, an mmproj
+  set in the config, or under `auto` one the folder scan paired) gives
+  None. Under `auto` that setting is logged once per model; under
+  `always` it is a `ClusterRefusal`. Otherwise it returns a `Prepared`,
+  and under `always` makes the split at once.
+- Under `auto` the build decides, under the build lock: once the keep
+  check has run and before the experts would stream or the gate would
+  defer, a model whose resident set does not fit, or whose gate falls
+  short of the measured room, raises `NeedsPeers` with why. The acquire
+  then makes the split with no lock held (`Splits.make`) and builds
+  again. A follower's LOAD may queue behind that Mac's own build lock,
+  so no Mac waits on a peer while it holds its own.
+- `Splits.make` prices the GGUF, reaches each paired Mac that is up and
+  plans over this Mac's room and their STAT offers. It loads each remote
+  segment over a link of its own, in parallel. A Mac that answers
+  `E_NO_ROOM` or `E_NOT_FOUND`, or drops the link, is left out and the
+  plan is made again without it. A split that cannot be made sets
+  `declined`, logs it and leaves the build on its path with no cluster;
+  under `always` it is a `ClusterRefusal`.
+- A ready split's build (`_build_split`) gates this Mac's layers, with
+  the embedding and the head, alone, prices its capacity table at their
+  KV (`local_kv_costs`), turns off the automatic drafter and the prefix
+  cache's disk tier, and drops a paired mmproj under `always`, each with
+  a line. The build passes the `Prepared` to the load on the engine's
+  worker thread (`bridge_vlm.set_build_split`). The load reads this
+  Mac's segment alone and installs the split on the model, which the
+  entry keeps as `entry.split`. The bridge refuses a split build that
+  would load an mmproj or a drafter.
+- The acquire's `finally` closes the `Prepared`: hops that no installed
+  split took are unloaded, and the claim on the file ends.
+
+A Mac that cannot be reached is left out for a back-off of `BACKOFF_S`
+(1 s), doubled at each failure in a row up to `BACKOFF_MAX_S` (30 s),
+and the line that leaves it out says when it is tried again, in whole
+seconds. A Mac reached again leaves the back-off.
+
+One coordinator per model. From `make` to the `Prepared`'s close,
+`Splits.building(path)` holds a claim on the file, keyed by its real
+path. The listener answers a LOAD `E_COORDINATOR` when this Mac has a
+chat entry of the file that is not draining, which coordinates a split of it or serves it
+whole, or when it holds a claim on the file and its node id is lower
+than the requester's. The requester then loads the model as it does
+with no cluster, under `always` too, and logs the Mac that answered.
+
+A split entry leaves the pool by the drain path. At an acquire's lookup,
+a split whose hop broke, or whose follower drains its segment for a load
+of its own, marks the entry draining, logs why, and the entry goes once
+its last request ends. The reaper takes an idle broken split even when
+it is pinned. The teardown closes the `Split` on a thread of its own
+(`gmlx-split-close`), so its UNLOADs never wait under the build lock.
+
+A follower that runs out of memory answers `E_MEMORY`, which the link
+raises as `ClusterMemoryError`, a `RuntimeError`. The tick guard reads it
+as a memory error and as a command buffer that failed, since the local
+layers of the step already ran: the engine is dropped, its rows requeue,
+and the split stands.
+
+`tests/cluster/test_split_decision.py` covers the decision in order, with
+real splits whose logits equal the whole model's; `test_refusals.py` each
+setting's line and refusal; `test_one_coordinator.py` each answer of
+`E_COORDINATOR`; `test_deadlines.py` the back-off and two Macs that each
+coordinate a model on the other; `test_split_failures.py` a broken
+split, an idle one, a follower out of memory and the teardown off the
+build lock.

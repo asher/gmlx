@@ -126,6 +126,65 @@ keeps it on this Mac, and `always` splits it even when it fits.
 [`GMLX_CLUSTER`](env-vars.md#server) set to `0` turns the cluster off for
 one process, so a paired Mac runs alone.
 
+## When a model splits
+
+`gmlx serve` decides at each load of a model that is not already in
+memory, in this order:
+
+1. A model that fits this Mac loads here, and no other Mac is asked.
+2. A model with `stream:` set streams, as it does with no Mac paired.
+3. A model that does not fit splits over the paired Macs that answer,
+   before its experts would stream or the load would wait for room. One
+   line in the server log names the Macs and the cuts:
+
+   ```text
+   cluster: Big-Model-Q4_K_M.gguf is split over studio, laptop, cut at layer 40
+   ```
+
+4. With no split to make, the model loads as it does with no Mac
+   paired, and one line says why: no paired Mac answers, none holds a
+   copy of the file, or no split fits.
+
+Under `always` a model splits even when it fits, and a split that cannot
+be made refuses the load with the reason.
+
+Each paired Mac reads its own copy of the GGUF. It looks for the file by
+name in its `push_dir`, its `model_dirs` and the folder of each model in
+its config, and takes it only when its tensor table, size and sampled
+data match the copy on the Mac that asks.
+
+Some settings keep a model on one Mac: `stream:`, `speculative: true`,
+adapters, `kv_bits` or `kv_quant_scheme`, `asr`, and an `mmproj` set in
+the config. Under `auto` such a model loads here as today, and one line
+names the setting. Under `always` the load is refused, with the setting
+to remove. An mmproj that gmlx paired from the model's folder keeps the
+model on one Mac under `auto`; under `always` the model splits without
+vision, with a line saying so. A split model leaves out the automatic
+drafter, and its prefix cache keeps no disk tier.
+
+When a paired Mac does not answer, it is left out of the split, and the
+next split tries it again after a wait that starts at 1 s and doubles
+each time it fails again, up to 30 s.
+
+One Mac coordinates each model. When a paired Mac already coordinates a
+split of the model, serves it whole, or is starting a split of it, it
+holds no layers of that model for this Mac, and this Mac loads the model
+as it does with no Mac paired, with a line naming the other Mac. When
+two Macs start a split of the same file at once, one of them, the same
+one each time, coordinates it.
+
+When one paired Mac fits the whole model, this Mac keeps the fewest
+layers it can and the line says so. A request sent to that Mac instead
+loads the model there whole, with nothing sent across the cable, once
+the requests on this Mac's split finish.
+
+A split stops taking new requests when its link breaks or a paired Mac
+needs the memory of its layers for a load of its own. It unloads once its
+last request ends, and the next request plans the split again. When a
+paired Mac runs out of memory running its layers, the step fails as one
+that runs out of memory on this Mac does: the server frees memory and
+runs the requests again, on the same split.
+
 ## Security
 
 Pairing keys are in `peers.json` under `~/.local/share/gmlx/cluster/`, or
