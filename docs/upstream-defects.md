@@ -308,6 +308,55 @@ print(f.getvalue().count("shape=rectangle"))  # 14 ops, 8 of them kernels
   paths of `gmlx/load/expert_store.py`, `gmlx/load/modules.py` and `gmlx/lora_rows.py` use it.
 - Test: `test_floor_divide_of_sorted_route_ids_is_one_kernel` in `tests/test_mlx_guards.py`.
 
+## Attention of head dim 72 or 80 takes its padding from the first call of the process
+
+- Dependency: mlx 0.32.5, GPU streams of a NAX GPU, measured. mlx 0.32.3 and 0.32.4 read the
+  key from the environment at each call, so each call got its own default.
+- Affected: `mx.fast.scaled_dot_product_attention` for full attention (more than 8 queries) of
+  head dim 72 or 80 in float16 or bfloat16 with no logsumexp output, in a process that has not
+  set `MLX_SDPA_PAD_HEAD_DIM` in the environment or in `mx.config`.
+- What goes wrong: such a call pads the head dim to 96 to reach the NAX kernel when the key reads
+  1, and reads it with a default of its own: 1 for 512 or more queries and keys with no mask, no
+  causal mask and no sinks, 0 for any other. mlx 0.32.5 reads it through `mx.config`, which
+  stores the value it returns for a key nobody set, so the first such call of the process sets it
+  for every later one. After a short call first, a long unmasked one runs unpadded; after a long
+  one first, a causal or masked one runs padded. The attention is right either way: the added
+  lanes are zero and the scale is kept. The kernel and the bits change: at 1024 patches of 16
+  heads in bfloat16, 13% of the outputs differ, by up to 9.8e-4 at head dim 72 and 2e-3 at 80.
+- Not affected: a process that sets the key, which reads that value at every call; other head
+  dims, float32, GPUs without NAX, calls of 8 queries or fewer and calls with a logsumexp output,
+  none of which read the key.
+
+Smallest repro (a NAX GPU, the key unset):
+
+```python
+import mlx.core as mx
+
+def qkv(n):
+    return [mx.random.normal((1, 16, n, 72), key=mx.random.key(n + i)).astype(mx.bfloat16)
+            for i in range(3)]
+
+mx.eval(mx.fast.scaled_dot_product_attention(*qkv(64), scale=72**-0.5))
+print(mx.config.get("MLX_SDPA_PAD_HEAD_DIM", 1))  # 0: a 1024-patch call now runs unpadded
+```
+
+- Where gmlx meets it: vision towers of head dim 72, such as SigLIP's 16 heads in gemma3,
+  paligemma and idefics3, and the Qwen2.5-VL tower's 16 heads of 80. The Qwen2.5-VL tower runs
+  window layers of fewer than 512 patches before its first full-image layer, so its full-image
+  layers never pad. A SigLIP tower takes the padding of the first such call of the process,
+  from any model.
+- Guard: the attention seam in `gmlx/upstream/attn_hd512.py`. When neither the environment nor
+  `mx.config` holds the key, `install_hd512_sdpa` sets it to 2 (`_pin_pad_key`), a value mlx
+  never pads on and a user's 0 or 1 reads apart from. Each call that goes on to stock attention
+  goes through `_stock`, which pads q, k and v to 96 with zeros where mlx 0.32.3 padded by
+  default (`_pads_as_0323`), keeps the caller's scale and slices the output back. A key the user
+  set, before the install or after it, goes to mlx as it is. Calls with a window and calls that
+  reach mlx without the seam are not padded; none of those has head dim 72 or 80 today.
+- Test: `tests/upstream/test_sdpa_pad_latch.py` runs each arm in a fresh process on a NAX GPU: a
+  long call after a short first call, and a causal call after a long first call, each give the
+  bits of a process whose first call is that call. `tests/upstream/test_sdpa_pad_pin.py` checks
+  the pin, the calls the seam pads and a key the user set, on any device.
+
 ## The diffusers single-file loader leaves a BF16 tensor outside a linear layer undecoded
 
 - Dependency: diffusers at e0abab83, the revision the image reference scripts under
