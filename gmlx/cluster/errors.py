@@ -91,6 +91,20 @@ class ClusterRemoteError(ClusterError):
         self.meta = dict(meta or {})
 
 
+class ClusterMemoryError(ClusterRemoteError, RuntimeError):
+    """The peer ran out of memory running the op (``E_MEMORY``). A
+    RuntimeError too, so the engine's tick guard takes a FORWARD that met
+    it for a command buffer that ran out of memory: the local layers ran,
+    so the tick's caches are spoiled and every row requeues."""
+
+
+def remote_error(status: int, message: str = "", *, peer: str | None = None,
+                 meta: dict | None = None) -> ClusterRemoteError:
+    """The error of a peer's answer of ``status``."""
+    cls = ClusterMemoryError if int(status) == Status.E_MEMORY else ClusterRemoteError
+    return cls(status, message, peer=peer, meta=meta)
+
+
 class ClusterRefusal(ClusterError):
     """A model that ``cluster: always`` asks to split cannot be split. The
     message names the setting that keeps it on one Mac."""
@@ -105,3 +119,14 @@ class ClusterCacheMiss(ClusterError):
 # Statuses after which the follower closes the connection.
 CLOSING = frozenset({Status.E_AUTH, Status.E_VERSION, Status.E_SKEW,
                      Status.E_PROTO, Status.E_EVICTED})
+
+
+class NeedsPeers(Exception):
+    """Raised by a build under the build lock: the model does not fit this
+    Mac (``short`` says why), so the acquire makes the split with no lock
+    held and builds again (``gmlx.cluster.prepare``). Not a ClusterError:
+    nothing failed."""
+
+    def __init__(self, short: str):
+        super().__init__(short)
+        self.short = short

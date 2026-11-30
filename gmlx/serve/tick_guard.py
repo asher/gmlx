@@ -66,10 +66,18 @@ _GPU_MARKS = ("Command buffer execution failed", "kIOGPUCommand")
 _row_failed_callbacks: list = []
 
 
+def _peer_out_of_memory(e: BaseException) -> bool:
+    """A split model's follower ran out of memory running its layers."""
+    from gmlx.cluster.errors import ClusterMemoryError
+
+    return isinstance(e, ClusterMemoryError)
+
+
 def is_memory_error(e: BaseException) -> bool:
-    """The allocator refused, or Metal reported it ran out of memory."""
-    return isinstance(e, RuntimeError) and any(
-        m in str(e) for m in _MEM_MARKS)
+    """The allocator refused, Metal reported it ran out of memory, or a
+    split model's follower did."""
+    return isinstance(e, RuntimeError) and (
+        any(m in str(e) for m in _MEM_MARKS) or _peer_out_of_memory(e))
 
 
 def is_gpu_fault(e: BaseException) -> bool:
@@ -82,8 +90,10 @@ def is_gpu_fault(e: BaseException) -> bool:
 def is_command_buffer_failure(e: BaseException) -> bool:
     """A command buffer failed, for memory or any other reason. Its
     outputs are not valid, and the wait that reports it can come a step
-    after the failed work."""
-    return isinstance(e, RuntimeError) and any(m in str(e) for m in _GPU_MARKS)
+    after the failed work. A follower out of memory counts: the layers
+    before its own ran, so the tick's caches are spoiled."""
+    return isinstance(e, RuntimeError) and (
+        any(m in str(e) for m in _GPU_MARKS) or _peer_out_of_memory(e))
 
 
 def is_allocator_refusal(e: BaseException) -> bool:

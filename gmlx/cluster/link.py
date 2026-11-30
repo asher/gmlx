@@ -33,7 +33,7 @@ from typing import Callable
 
 from . import identity, pairing, protocol
 from .errors import (CLOSING, ClusterLinkError, ClusterNoAnswer, ClusterProtocolError,
-                     ClusterRemoteError, Status)
+                     ClusterRemoteError, Status, remote_error)
 from .protocol import Flag, Frame, Op
 from .transport import CONNECT_TIMEOUT_S, Conn, Transport
 
@@ -435,8 +435,8 @@ class Link:
                     msg = identity.shown((reply.meta or {}).get("error", ""), ERROR_CHARS)
                     if reply.status in CLOSING:
                         self.close(str(msg) or Status(reply.status).name)
-                    raise ClusterRemoteError(reply.status, str(msg), peer=self.peer,
-                                             meta=reply.meta)
+                    raise remote_error(reply.status, str(msg), peer=self.peer,
+                                       meta=reply.meta)
                 return reply
 
     def _take_evicted(self, reply: Frame) -> None:
