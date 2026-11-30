@@ -322,6 +322,69 @@ def test_the_rest_of_a_waiting_join_lands_after_the_ceiling_took_its_head(rig):
     assert g.admitted == [1, 2, 3] and st.shortfall_pending is None
 
 
+def test_the_landing_clears_the_mlx_cache_before_it_measures(rig):
+    """Under the wired cap the measure reads MLX's buffer cache as used,
+    and the torn-down segment's buffers sit there until it is cleared.
+    The landing pass clears it first, so the join is admitted on it."""
+    _, segs = _peers(rig, segs=(4,))
+    g, _ = _join(rig, 3, 1, segs=segs)
+    cleared: list = []                        # each clear: the segment gone?
+    rig.mp.setattr(gov.mx, "clear_cache",
+                   lambda: cleared.append(segs[0].gone.is_set()))
+    rig.mp.setattr(gov, "_headroom_and_ws", lambda margin: (
+        (1 + (4 if True in cleared else 0)) * GB, 100e9))
+    with _teardowns_held(rig.pool):
+        _pass(rig, g)
+        assert g.admitted == [] and True not in cleared
+    _pass(rig, g)
+    assert cleared.count(True) == 1 and g.admitted == [1]
+
+
+def test_in_orange_the_waiting_join_does_not_land(rig):
+    """Orange owns the caches with its own rungs: the join's wait gives it
+    no pass of the governor's there, even once the teardown landed. The
+    wait stays for the pass back in yellow."""
+    _, segs = _peers(rig, segs=(4,))
+    g, _ = _join(rig, 3, 1, segs=segs)
+    st = gov._state(g)
+    with _teardowns_held(rig.pool):
+        _pass(rig, g)
+        assert st.shortfall_pending == {1}
+    st.band = gov.ORANGE
+    _pass(rig, g)
+    assert g.admitted == [] and st.shortfall_pending == {1}
+    st.band = gov.YELLOW
+    _pass(rig, g)
+    assert g.admitted == [1]
+
+
+def test_a_landing_that_fits_clears_the_retry_stamp_of_the_wait(rig):
+    """While join 1 waits, its projection grows past every byte there is
+    to free, which stamps the retry. Back at its size, it fits once the
+    teardown lands, and the landing clears the stamp: the next join, over
+    by less than the prompt cache pool holds, takes it from there at once."""
+    rig.mp.setattr(gov, "_SHORTFALL_RETRY_S", 3600.0)
+    rig.mp.setattr(sm, "admission_slack_bytes", lambda gen, n: 0.25 * GB)
+    _, segs = _peers(rig, segs=(4,))
+    prompt = _PromptPool(4)
+    g, box = _join(rig, 3, 1, segs=segs, prompt=prompt)
+    st = gov._state(g)
+    with _teardowns_held(rig.pool):
+        _pass(rig, g)
+        assert st.shortfall_pending == {1} and prompt.asked == []
+        box.projected = 20 * GB
+        _pass(rig, g)
+        assert st.shortfall_missed_at is not None
+        box.projected = 3 * GB
+    _pass(rig, g)
+    assert g.admitted == [1] and st.shortfall_missed_at is None
+    g._generation_batch = FakeBatch([100], [FakeKV()])
+    g._unprocessed_sequences.append(_pending(2))
+    box.projected = 6 * GB
+    _pass(rig, g)
+    assert g.admitted == [1, 2] and len(prompt.asked) == 1
+
+
 def test_a_shed_takes_peer_bytes_first_and_the_caches_only_the_rest(rig):
     """Half of 8 GB of registered caches is a need of 4 GB. The 1 GB
     snapshot and a 2 GB segment give 3 GB, the segment counted as freed
