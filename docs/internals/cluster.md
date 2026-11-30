@@ -362,9 +362,10 @@ them. Each engine helper the stand-in meets becomes one cache op:
 | `prepare`, `finalize`, `extend`, `filter` | `CACHE_PREPARE`, `CACHE_FINALIZE`, `CACHE_EXTEND`, `CACHE_FILTER` |
 | `extract(row)` | `CACHE_EXTRACT`, a new single-row handle |
 | `merge`, the prefix cache's warm merge | `CACHE_MERGE`, a new batch handle |
-| a prefix-cache snapshot | `CACHE_CLONE` with `snapshot`, held as a `RemoteSnapshot` |
-| a restore, `copy.deepcopy` | `CACHE_CLONE`, a new handle |
-| the capacity reserve after a restore | `CACHE_RESERVE` |
+| a prefix-cache store | `CACHE_CLONE` with `snapshot`, a new stand-in |
+| a prefix-cache lookup | `CACHE_CLONE` with `reserve`, a new stand-in |
+| `copy.deepcopy` | `CACHE_CLONE`, a new handle |
+| a capacity reserve | `CACHE_RESERVE` |
 
 The follower's caches are made on the first op, so building a stack, the
 prefix-cache plan and the startup clone check send nothing. A cache never
@@ -382,14 +383,19 @@ KV quantization. Its `nbytes` and `admit_bytes()` are 0: the follower's
 pool prices those bytes. It registers as a checkpoint cache, so a split
 model's prefix cache runs in exact mode.
 
-A snapshot the follower declines (`E_NO_ROOM`, or `E_REFUSED` for a
-batch its clone helper refuses) is `{"remote": None}`. Restoring that, or
-a handle the follower no longer holds, raises `ClusterCacheMiss`, and so
-does a restore or a reserve on a stand-in bound to no segment. The
-prefix cache's clone helper in `apc.py` returns None for it, so a store
-is declined, and a lookup is a miss that drops the entry. In a warm
-merge, a row the follower no longer holds makes `apc.py`'s merge return
-None, so the batch prefills cold.
+The prefix cache copies a stand-in through its `prefix_cache_clone`, one
+op each way: a store's copy is a snapshot the follower holds for the
+entry, and a lookup's is a copy of that snapshot reserved for the
+request in the same op, which runs as a request's cache and takes no
+snapshot's room. A copy the follower declines (`E_NO_ROOM`, `E_MEMORY`,
+or `E_REFUSED` for a cache its clone helper refuses), of a handle it no
+longer holds, or of a stand-in bound to no segment raises
+`ClusterCacheMiss`. The prefix cache's clone helper in `apc.py` returns
+None for it, so a store is declined, and a lookup is a miss that drops
+the entry. The generic `prefix_cache_snapshot` and `prefix_cache_restore`
+of a stand-in raise it with no op, so the disk tier declines a split
+model's entries. In a warm merge, a row the follower no longer holds
+makes `apc.py`'s merge return None, so the batch prefills cold.
 `tests/cluster/test_remote_cache_surface.py` drives each of these through
 the engine's own helpers with a fake segment.
 
@@ -398,12 +404,11 @@ room (see Prefix snapshots held for peers). The first final reply on the
 link that made it names it in its meta's `evicted`, whatever that
 reply's status. `Link.on_evicted(handles)` takes the list, on the
 requesting thread with the link held, and `mark_evicted(segment,
-handles)` marks the stand-ins and `RemoteSnapshot`s that hold those
-handles: each is a prefix miss from then on, with no op, and frees
-nothing. An `evicted` that is not a list of handles closes the link. A
-restore that meets a dropped handle before any reply named it is a miss
-too, as are a restore whose clone has no room (`E_NO_ROOM`) and a
-reserve on a restored copy the follower no longer holds. The code that
+handles)` marks the stand-ins that hold those handles: each is a prefix
+miss from then on, with no op, and frees nothing. An `evicted` that is
+not a list of handles closes the link. A lookup that meets a dropped
+handle before any reply named it is a miss too, as is a reserve on a
+copy the follower no longer holds. The code that
 makes a `SegmentRef` over a link sets that link's `on_evicted` to
 `mark_evicted` for it, once that is wired.
 
@@ -468,10 +473,11 @@ Each segment is an entry of the follower's residency pool, of kind
 
 A segment is busy while its links hold live request caches, and no
 evictor takes a busy entry. Every handle is live except a prefix-cache
-snapshot (`CACHE_CLONE` with `snapshot`) and a clone of a snapshot, which
-is how the prefix cache stores an entry and restores one. Such a clone is
-live once it is reserved, prepared, finalized, extended into or
-filtered. A segment that holds only prefix entries is idle. An op that
+snapshot (`CACHE_CLONE` with `snapshot`), which is how the prefix cache
+stores an entry. A lookup's copy (`CACHE_CLONE` with `reserve`) is live
+from its clone, as is a copy of a snapshot once it is reserved,
+prepared, finalized, extended into or filtered. A segment that holds
+only prefix entries is idle. An op that
 may make a live cache holds the segment busy from its arrival until its
 count lands, so no evictor takes the layers it is about to run on.
 
@@ -530,12 +536,22 @@ goes on as it does today. A segment's load never drains another.
   once the room is free. Its 503 past that says the layers other Macs
   placed here drain, and names no file of theirs.
 - Measured room is room. A load of this Mac's own whose gate finds the
-  measured working set short, after the budget passed, drains the busy
-  segments whose bytes cover the shortfall, least recently used first,
-  and still answers the retryable 503, so its retry finds the room. A
-  LoRA turn whose measured room is short, with no chat model in use to
-  wait for, drains them the same way and waits for them, holding the
-  room as for the budget. Neither drains a segment it does not need.
+  measured working set short, after the budget passed, takes the landed
+  peer snapshots first, then drains the busy segments whose bytes cover
+  the rest, least recently used first. It leaves the build lock and the
+  worker reservation, holds its room as a budget drain does, waits for
+  the teardowns with no lock held and measures again. Past its deadline
+  it answers the retryable 503 as today, and the segments keep draining
+  for its retry. A plain MoE build whose keep check would stream its
+  experts, or read its tables from the file, for room busy segments
+  hold drains and waits the same way before it picks that mode, and
+  takes the mode past its deadline. A LoRA turn whose measured room is
+  short, with no chat model in use to wait for, drains them the same
+  way and waits for them, holding the room as for the budget. None
+  drains a segment it does not need.
+- Every wait of one load, the measures' settles and the drain waits,
+  shares one deadline of `drain_wait_s` from its start; a LoRA turn's
+  is its `Retry-After`, capped at `drain_wait_s`.
 - The segments draining already count first in those walks and in the
   LoRA turn's budget walk, as their bytes come free whatever the walk
   marks. In the measured walks so does a draining segment whose last
@@ -594,10 +610,13 @@ of a segment thread in decode beside an engine thread in prefill.
 
 A segment's pool entry counts the prefix-cache snapshots its peer stores
 here besides its weights and KV room, in `snapshot_bytes`: each snapshot
-(`CACHE_CLONE` with `snapshot`), and each clone of one that is no
+(`CACHE_CLONE` with `snapshot`), and each copy of one that is no
 request's cache yet, from its clone until it is freed or runs as a
-request's cache, which its KV room prices from then on. The pool's
-`figures` carry their sum as `snapshots`, inside `resident`.
+request's cache, which its KV room prices from then on. A lookup's copy
+is reserved in its clone and is a request's cache from the start, so it
+takes no snapshot's room. The pool's `figures` carry their sum as
+`snapshots`, inside `resident`, and the landed ones' as
+`snapshots_ready`.
 
 - A new one is counted before its clone, at its source's bytes, and at
   the clone's own bytes once the clone lands. It fits the budget beside
@@ -605,11 +624,20 @@ request's cache, which its KV room prices from then on. The pool's
   landed peer snapshots of any segment make its room, all or none. The
   one it is cloned from is never taken. When they cannot make it, the
   CLONE is `E_NO_ROOM` with nothing taken, and nothing else is evicted
-  for it: the prefix cache declines the store, or the restore is a miss.
+  for it: the prefix cache declines the store.
 - A batch cache of more than one row is `E_REFUSED` as a snapshot before
   any room is counted, as the prefix cache's clone helper takes one row.
 - A clone from a snapshot makes that snapshot the newest, so a prefix in
-  use is taken last.
+  use is taken last. A hit takes no room, so it never costs the entry it
+  hit or another.
+- Every room check of this Mac's counts the landed snapshots as room and
+  takes them first, oldest first: a load's eviction and drain walk, a
+  segment's LOAD, a LoRA turn's budget and measured room, an upload's
+  intake, and the figures request plans and body intake read. Only then
+  do idle segments go, then this Mac's idle models, and only then is a
+  busy segment marked draining. A snapshot asked for on a draining
+  segment is `E_NO_ROOM`. A measure waits for the drops of the snapshots
+  taken as it waits for the shed teardowns.
 - A snapshot taken leaves the count at once, and its bytes are pending
   until its segment's thread drops it, in order with that segment's ops.
   The thread drops it only while it is still no request's cache, and
@@ -617,9 +645,10 @@ request's cache, which its KV room prices from then on. The pool's
   `evicted` list of the link that made it. The next reply on that link,
   of any op, STAT and refusals included, carries the list and clears it.
 - The governor takes them through the store `Hosting` installs
-  (`PeerSnapshots`): `nbytes()` is their sum as of `figures`,
+  (`PeerSnapshots`): `nbytes()` is the landed ones' sum as of `figures`,
   `pending()` the bytes taken and not yet dropped, and `evict(want)`
-  takes the oldest until they cover `want`, all of it pending.
+  takes the oldest landed ones until they cover `want`, all of it
+  pending. A snapshot whose clone still runs is never taken.
   `Hosting.close()` takes the store back out if it is still the one
   installed.
 - A segment's teardown forgets its snapshots, whose bytes leave with its
@@ -647,9 +676,11 @@ frees them:
 - That teardown takes no build lock, which a cold build holds for as
   long as it loads; the join the governor frees the bytes for would wait
   that long, and past the defer ceiling every cache would go. A gate that
-  measures counts the bytes as coming free instead: the load gate and
-  the LoRA turn's measured room wait for those teardowns before they
-  measure, up to `drain_wait_s`, so a free in flight never defers them.
+  measures counts the bytes as coming free instead: the load gate, the
+  plain MoE build's keep check and the LoRA turn's measured room wait for
+  those teardowns, and for the drops of the snapshots taken, before they
+  measure, up to the load's or the turn's one deadline, so a free in
+  flight never defers them.
   The budget's figures count them free already, so a refit, which
   checks only the budget, needs no wait. An unload's and an eviction's
   teardowns stay under the build lock.
@@ -659,9 +690,10 @@ frees them:
   pending.
 
 `set_snapshot_store(store)` installs the store of the snapshots; the
-segment hosting installs its own. With none installed they count 0. With no segment hosted here and no store,
-each function returns 0 and frees nothing, so the governor's numbers are
-what they are without a cluster.
+segment hosting installs its own. With none installed they count 0.
+With no segment hosted here and no store, each function returns 0 and
+frees nothing, so the governor's numbers are what they are without a
+cluster.
 
 Admission. When a join is over the budget in green or yellow,
 `cover_admission_shortfall` counts the peer bytes in the room, those
@@ -678,7 +710,10 @@ belongs to its join: only a pass whose candidates include one of its
 rows skips the back-off or lands, such as the rest of the join after the
 defer ceiling admitted its head. Another join can reach the head of the
 queue first, as a row the tick guard requeues there does; its pass is a
-normal one, since nothing was evicted for it. The gate clears the wait
+normal one, since nothing was evicted for it. The bytes coming back are
+the waiting join's: that pass counts none of them, and when its own
+eviction would leave bytes coming back it defers with its retry
+back-off and leaves the wait as it is. The gate clears the wait
 when a pass admits any of the join's rows, and once none of them waits
 in the queue, however they left it, so the next join's first pass is a
 normal pass.
