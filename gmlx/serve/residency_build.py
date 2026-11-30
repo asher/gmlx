@@ -27,7 +27,7 @@ class _ChatBuild:
         and waits for them before its deadline (``_drain_measured``):
         measured room is room. Past it, it defers as today, and they keep
         draining for its retry."""
-        from .capacity import LoadDeferred, preload_gate
+        from .capacity import LoadDeferred, preload_gate, say_deferred
 
         # The segments the governor took free their bytes off the build
         # lock; the measure waits for them rather than read them as used.
@@ -36,13 +36,17 @@ class _ChatBuild:
         extra = {"image": True} if image else {}
         room, ceiling, host, floor = self._stream_reservations()
         try:
-            # The peer snapshots taken and not yet dropped read as free.
+            # The peer snapshots taken and not yet dropped read as free. A
+            # read the measure makes again stands for the first, so only
+            # the last one's deferral is logged.
             self._coming_free(lambda coming: preload_gate(
                 gate_bytes, str(model_path), streaming=streaming,
                 reserved_bytes=room + ceiling,
                 reserved_ram_bytes=room + host, ram_floor_bytes=floor,
-                quiet=quiet, freeing_bytes=coming, **extra))
+                quiet=True, freeing_bytes=coming, **extra))
         except LoadDeferred as e:
+            if not quiet:
+                say_deferred(e)
             if drain and e.short_bytes:
                 self._drain_measured(
                     int(e.short_bytes), f"for "

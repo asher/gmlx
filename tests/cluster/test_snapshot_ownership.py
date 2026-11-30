@@ -1213,6 +1213,36 @@ def test_a_landing_counts_its_bytes_until_the_next_clear(monkeypatch):
     assert not cm._dirty and cm._landed_bytes == 0
 
 
+@pytest.mark.parametrize("second", ["passes", "defers"])
+def test_a_gate_logs_the_deferral_of_its_last_read_alone(second, monkeypatch, caplog):
+    """A take lands while the load gate's first read defers, so the gate
+    reads once more. The line of the first read is not logged: a second
+    read that passes logs none, and one that defers logs its own, once."""
+    import gmlx.serve.capacity as cap
+
+    _, pool, _ = make_pool(10, {})
+    monkeypatch.setattr(cap, "_defer_warned_at", 0.0)
+    reads: list = []
+
+    def gate(w, m, *, quiet, **k):
+        reads.append(quiet)
+        if len(reads) == 1:
+            cm.note_landed()               # a take lands while it runs
+            cap._defer(f"model load deferred: read {len(reads)}", quiet=quiet, short=1)
+        if second == "defers":
+            cap._defer(f"model load deferred: read {len(reads)}", quiet=quiet, short=1)
+    monkeypatch.setattr(cap, "preload_gate", gate)
+    with caplog.at_level("WARNING", logger="gmlx.serve.capacity"):
+        if second == "defers":
+            with pytest.raises(cap.LoadDeferred):
+                pool._gate(GB, "/x.gguf")
+        else:
+            pool._gate(GB, "/x.gguf")
+    lines = [r.getMessage() for r in caplog.records if "load deferred" in r.getMessage()]
+    assert len(reads) == 2
+    assert lines == ([] if second == "passes" else ["[capacity] model load deferred: read 2"])
+
+
 @pytest.mark.parametrize("cluster", [True, False], ids=["cluster", "no cluster"])
 def test_a_streamed_load_that_defers_takes_no_snapshot_and_evicts_as_without_a_cluster(
         cluster):

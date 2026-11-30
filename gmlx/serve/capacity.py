@@ -1032,16 +1032,23 @@ def _defer(msg: str, *, quiet: bool = False,
     window with an empty log). Rate-limited so a client retry loop cannot
     flood. ``quiet`` raises without the line; ``short`` is the measured
     room's shortfall (``LoadDeferred.short_bytes``)."""
+    err = LoadDeferred(msg)
+    err.short_bytes = short
+    if not quiet:
+        say_deferred(err)
+    raise err
+
+
+def say_deferred(err: LoadDeferred) -> None:
+    """The line of a deferral raised quiet, for a caller that logs only
+    the last of several reads; rate limited with every other."""
     global _defer_warned_at
     import time
 
     now = time.monotonic()
-    if not quiet and now - _defer_warned_at >= _DEFER_WARN_S:
+    if now - _defer_warned_at >= _DEFER_WARN_S:
         _defer_warned_at = now
-        _log.warning("[capacity] %s", msg)
-    err = LoadDeferred(msg)
-    err.short_bytes = short
-    raise err
+        _log.warning("[capacity] %s", err)
 
 
 _SETTLE_S = 3.0          # how long a short load waits for memory on its way
