@@ -18,7 +18,6 @@ import pytest
 import gmlx.spec.speculative as spec
 from gmlx.gen.logprobs import RoundLogprobs
 from gmlx.serve.row_sampling import GREEDY_KEY, RowSettings
-from gmlx.spec.speculative import _width_cap_logged
 
 from test_mtp_preempt_resume import _ArmableDrafter
 from test_mtp_width_cap import _FakeCache
@@ -40,10 +39,10 @@ def _clean_env(monkeypatch):
     monkeypatch.setattr(spec, "_ROUND_GATE", 0.0)
     monkeypatch.setattr(spec, "_ROUND_GATE_AUTO", False)
     spec._width_cap_memo = ("", None)
-    _width_cap_logged.clear()
+    spec._width_cap_logged.clear()
     yield
     spec._width_cap_memo = ("", None)
-    _width_cap_logged.clear()
+    spec._width_cap_logged.clear()
 
 
 def _greedy_next(tok):

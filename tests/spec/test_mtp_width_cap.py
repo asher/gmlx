@@ -17,7 +17,6 @@ import pytest
 from gmlx.spec.speculative import (
     _mtp_width_cap,
     _owned_decode_rounds_batch,
-    _width_cap_logged,
 )
 import gmlx.spec.speculative as spec
 
@@ -29,10 +28,10 @@ def _clean_width_cap_env(monkeypatch):
     monkeypatch.delenv("GMLX_MTP_WIDTH_CAP", raising=False)
     monkeypatch.delenv("MLX_VLM_GGUF_SPEC_WIDTH_CAP", raising=False)
     spec._width_cap_memo = ("", None)
-    _width_cap_logged.clear()
+    spec._width_cap_logged.clear()
     yield
     spec._width_cap_memo = ("", None)
-    _width_cap_logged.clear()
+    spec._width_cap_logged.clear()
 
 
 class _FakeCache:

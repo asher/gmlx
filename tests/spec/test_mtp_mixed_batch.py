@@ -21,7 +21,6 @@ from gmlx.spec.speculative import (
     _mixed_policy,
     _mixed_walk,
     _owned_decode_rounds_batch,
-    _width_cap_logged,
     annotate_sampling_params,
     owned_server_rounds_batch,
 )
@@ -38,10 +37,10 @@ def _clean_env(monkeypatch):
         monkeypatch.delenv(var, raising=False)
     monkeypatch.setenv("GMLX_MTP_MIXED", "1")
     spec._width_cap_memo = ("", None)
-    _width_cap_logged.clear()
+    spec._width_cap_logged.clear()
     yield
     spec._width_cap_memo = ("", None)
-    _width_cap_logged.clear()
+    spec._width_cap_logged.clear()
 
 
 class _EchoLM:
