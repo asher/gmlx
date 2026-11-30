@@ -619,15 +619,18 @@ class _Reads:
                 self.allowed -= 1
 
 
+# A run of the populate in the tests that gate its reads.
+_RUN = 1024
+
+
 @pytest.fixture
 def reads(monkeypatch):
-    """A segment load whose populate reads a 4 KiB run at a time on one
+    """A segment load whose populate reads a 1 KiB run at a time on one
     reader, the whole of its tensors before the load returns, a run only
-    when ``reads`` lets one through. The test's link fails a load whose
-    count stands still for 1 s, and the follower sends a CONTINUE every
-    0.1 s."""
+    when ``reads`` lets one through. The follower sends a CONTINUE every
+    0.05 s."""
     monkeypatch.setattr(populate, "_streams", {})
-    monkeypatch.setattr(populate, "_POPULATE_CHUNK", 4096)
+    monkeypatch.setattr(populate, "_POPULATE_CHUNK", _RUN)
     monkeypatch.setattr(populate, "_POPULATE_WORKERS", 1)
 
     def resident(path, **kw):
@@ -636,7 +639,7 @@ def reads(monkeypatch):
         return 1.0 if any(st.done >= st.want for st in populate._streams_of(path)) else 0.0
     monkeypatch.setattr(populate, "resident_fraction", resident)
     monkeypatch.setenv("GMLX_POPULATE_WAIT_TAIL", "0")
-    monkeypatch.setattr(host_mod, "CONTINUE_EVERY_S", 0.1)
+    monkeypatch.setattr(host_mod, "CONTINUE_EVERY_S", 0.05)
     r = _Reads()
     real = os.preadv
 
@@ -662,13 +665,14 @@ def _kept(f):
 def test_a_load_slower_than_timeout_s_lives_while_its_count_rises(follower, reads,
                                                                   monkeypatch, early):
     """Each CONTINUE lets one more run of the segment's tensors be read, so
-    the load outlives the link's 1 s stall limit and every frame but the
-    first few shows more bytes than the last. The populate reads the
-    segment's tensors and nothing else of the file, from the early kick
-    or, with that off, from the residency warm's."""
+    the load outlives the link's 3 s stall limit, which leaves seconds
+    between two counts, and every frame but the first few shows more
+    bytes than the last. The populate reads the segment's tensors and
+    nothing else of the file, from the early kick or, with that off,
+    from the residency warm's."""
     f = follower
     monkeypatch.setenv("GMLX_POPULATE_EARLY", "1" if early else "0")
-    link = f.a.link_to(f.b, timeouts=Timeouts(timeout_s=1.0))
+    link = f.a.link_to(f.b, timeouts=Timeouts(timeout_s=3.0))
     seen: list = []
 
     def on_continue(state, nbytes):
@@ -686,7 +690,7 @@ def test_a_load_slower_than_timeout_s_lives_while_its_count_rises(follower, read
     assert reply.model == 1 and elapsed > link.timeouts.timeout_s
     assert seg.segment.spec.progress.nbytes == want >= held_bytes([f.path], Segment(2, 4, 4))
     counts = [n for state, n in seen if state == P.STATE_LOADING]
-    assert counts == sorted(counts) and len(set(counts)) > want // 4096 // 2
+    assert counts == sorted(counts) and len(set(counts)) > want // _RUN // 2
     assert all(any(a <= lo and hi <= b for a, b in runs) for lo, hi in reads.ranges)
     assert sum(hi - lo for lo, hi in reads.ranges) == want
 
