@@ -212,6 +212,10 @@ class HyV4DFly2Drafter(nn.Module):
     supports_q_stash = True
     stochastic_draft = True
     supports_deferred_row_cut = True
+    # Engine round levers this drafter turns on (GMLX_SPEC_CUT_PREDICT,
+    # GMLX_SPEC_DRAFT_ONE_BUFFER): the draft is GPU bound, so the verify is
+    # built during it at the width the last cut kept. Same output.
+    round_levers = frozenset({"cut_predict", "draft_one_buffer"})
     kind_label = "dfly2"
 
     def __init__(self, config: HyV4DFly2Config):
@@ -367,11 +371,12 @@ class HyV4DFly2Drafter(nn.Module):
         return self.norm(x)
 
     def chain(self, h: mx.array, anchor_tok: mx.array, n: int, pick,
-              confidence: bool = False):
+              confidence: bool = False, probe: bool = False):
         """Logits [n, vocab] of draft rows 1..n, the tokens [n] ``pick``
         draws from them, each row corrected on the token the row before
         drew, and with ``confidence`` the head's logits [n] on the
-        corrected rows (else None)."""
+        corrected rows (else None). ``probe`` adds the head's logit of row
+        n + 1, corrected on the last pick, with no head pass for it."""
         prev = anchor_tok.reshape(1, 1).astype(mx.int32)
         rows, toks, confs = [], [], []
         for j in range(1, n + 1):
@@ -384,6 +389,9 @@ class HyV4DFly2Drafter(nn.Module):
             rows.append(logits[0])
             toks.append(tok)
             prev = tok.reshape(1, 1).astype(mx.int32)
+        if confidence and probe and n + 1 < h.shape[1]:
+            c = self.correction(h[:, n + 1:n + 2], self._embed(prev))
+            confs.append(self.confidence(c).reshape(-1)[:1].astype(mx.float32))
         return (mx.stack(rows), mx.concatenate(toks),
                 mx.concatenate(confs) if confidence else None)
 
@@ -410,12 +418,15 @@ class HyV4DFly2Drafter(nn.Module):
         greedy: bool = False,
         stash: Optional[DraftStash] = None,
         defer_cut: bool = False,
+        probe_next: bool = False,
     ) -> mx.array:
         """One round: the block through the layers, then the corrected
         head over the first ``block_size - 1`` draft rows, cut at the
         confidence or row floor. ``defer_cut`` returns the whole block
         unevaluated and leaves the cut to the caller (``pending_row_cut``,
-        ``apply_row_cut``)."""
+        ``apply_row_cut``). ``probe_next`` scores the row past the block on
+        the confidence head, so a deferred cut's count reads one more when
+        that row would have held too."""
         del cache
         object.__setattr__(self, "_pending_cut", None)
         if stash is not None:
@@ -440,7 +451,8 @@ class HyV4DFly2Drafter(nn.Module):
             and (stash.pq is not None or stash.top2 is not None))
         if greedy:
             rows, toks, conf = self.chain(
-                h, anchor_tok, n, lambda r: mx.argmax(r, axis=-1), on_conf)
+                h, anchor_tok, n, lambda r: mx.argmax(r, axis=-1), on_conf,
+                probe_next)
             if stash is not None:
                 draw_rows(rows, None, vocab=vocab, greedy=True,
                           sampler=sampler, stash=stash)
@@ -449,7 +461,8 @@ class HyV4DFly2Drafter(nn.Module):
                 return draw_rows(row, None, vocab=vocab, greedy=False,
                                  sampler=sampler, stash=stash)[0]
 
-            rows, toks, conf = self.chain(h, anchor_tok, n, draw, on_conf)
+            rows, toks, conf = self.chain(h, anchor_tok, n, draw, on_conf,
+                                          probe_next)
         out = toks[None].astype(token_dtype)
         if floor <= 0:
             return out
@@ -466,7 +479,7 @@ class HyV4DFly2Drafter(nn.Module):
             object.__setattr__(self, "_pending_cut", (keep, stash, out))
             return out
         mx.eval(out, keep)
-        kept = max(1, int(keep.item()))
+        kept = max(1, min(int(keep.item()), n))
         _note_cut_draft(stash, out, kept)
         _trim_stash(stash, kept)
         return out[:, :kept]
@@ -476,9 +489,16 @@ class HyV4DFly2Drafter(nn.Module):
         """Whether the last block left its row cut to the caller."""
         return self._pending_cut is not None
 
+    @property
+    def draft_rows_cost(self) -> bool:
+        """Whether a draft row costs its own chain step and a probed row
+        past the block reads the cut: the cut on the confidence head."""
+        return self._cut_floor(False)[1]
+
     def pending_row_cut(self) -> int:
         """Drafts the pending cut keeps. Waits for the draft."""
-        return max(1, int(self._pending_cut[0].item()))
+        keep, _, out = self._pending_cut
+        return max(1, min(int(keep.item()), int(out.shape[1])))
 
     def pending_row_cut_array(self) -> mx.array:
         """The pending cut's keep count as drafted, not read."""

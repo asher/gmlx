@@ -263,6 +263,44 @@ def test_the_confidence_head_cuts_where_its_product_falls_under_its_floor():
     assert np.array_equal(np.array(_first_block(lm, bare)), np.array(pick_cut))
 
 
+@pytest.mark.parametrize("levers", [
+    {},
+    {"_VERIFY_AHEAD": 2, "_AHEAD_PREDICT": 1, "_AHEAD_DRAFT": True},
+])
+def test_the_round_levers_keep_the_greedy_tokens_under_the_confidence_cut(
+        monkeypatch, levers):
+    """The drafter's own levers (the verify built during the draft at the
+    last cut's width), and the verify ahead of the cut with the drafter
+    drafting only the rows it runs."""
+    import gmlx.spec.speculative as sp
+
+    for name, value in levers.items():
+        monkeypatch.setattr(sp, name, value)
+    lm = _lm(seed=GREEDY_SEED)
+    drafter = _drafter(lm.args)
+    drafter.conf_floor = CUT_FLOOR
+    chained = []
+    chain = drafter.chain
+
+    def counted(h, anchor, n, *rest):
+        chained.append(n)
+        return chain(h, anchor, n, *rest)
+
+    object.__setattr__(drafter, "chain", counted)
+    prompt = _prompt(lm)
+    ref, _ = _greedy_reference(lm, prompt, N_GEN)
+
+    assert _spec_decode(lm, drafter, prompt, N_GEN) == ref
+    lens = list(drafter.draft_lens)
+    assert 1 <= min(lens) < max(lens)
+    if "_AHEAD_DRAFT" in levers:
+        # The first round drafts the whole block; each later one drafts the
+        # rows its verify runs, a row more after a cut the probe let grow.
+        assert chained[0] == BLOCK - 1 and chained[1:] == lens[1:]
+    else:
+        assert chained.count(BLOCK - 1) > len(chained) // 2
+
+
 @pytest.mark.parametrize("accepted", [0, 3, 6])
 @pytest.mark.parametrize("prompt_len", [3, 9])
 def test_a_rejected_verify_leaves_the_caches_of_the_accepted_prefix(
