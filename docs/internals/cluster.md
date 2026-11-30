@@ -61,12 +61,13 @@ A receiver bounds each frame from its header, before it reads the rest:
   add up to the payload length, so the size a frame claims is the size
   its tensors imply. There is no fixed cap.
 
-A request after AUTH whose payload is past that bound is read into
-nothing, a piece of 1 MiB at a time and each gap between bytes held to
-`timeout_s`, and answered `E_MEMORY` with a log line; the link stays
-open. A reply past it, and any frame past it on the client side, raises
-`ClusterLinkError` and closes the link. Before AUTH a frame carries no
-payload at all.
+A request after AUTH that expects a reply and whose payload is past that
+bound is read into nothing, a piece of 1 MiB at a time and each gap
+between bytes held to `timeout_s`, and answered `E_MEMORY` with a log
+line; the link stays open. A `NO_REPLY` request or a reply past it closes
+the link with a log line, since no reply can tell its sender, and so
+does any frame past it on the client side. Before AUTH a frame carries
+no payload at all.
 
 A part of a frame up to 1 MiB is read into a buffer of its size, and a
 larger one lands in one anonymous mapping of its exact size, committed as
@@ -104,8 +105,8 @@ connection.
 4. The listener checks the proof and replies with its own, its node
    fields (gmlx, mlx-kquant and mlx versions, source hash, chip and RAM)
    and the link epoch in aux.
-5. The client checks the proof and the node fields: unequal versions are
-   `E_VERSION` and unequal source `E_SKEW`, unless
+5. The client checks the proof and the node fields: unequal versions
+   are `E_VERSION` and unequal source `E_SKEW`, unless
    `GMLX_CLUSTER_ALLOW_SKEW` is set on its side. Only when it takes them
    does it send its own node fields in a second AUTH, which the listener
    checks the same way and answers with OK.
@@ -113,20 +114,25 @@ connection.
 So a node that has not proved the key learns this Mac's name and
 protocol, never its versions, chip or RAM. A pairing is stored only once
 both sides have passed the checks: the listener stores it after its own
-check, and the joining Mac after that OK. A string field of a peer is cut
-to 200 characters, and each character in it that is not printable, such
-as a newline or an escape, is logged and printed as its backslash escape.
-The same holds for the error text of a peer's reply, cut to 1000
-characters. RAM that is not a byte count reads as 0.
+check and before its OK, and the joining Mac after that OK. A store that
+fails on the listener is refused with `E_INTERNAL`, and the waiting
+`gmlx cluster pair` prints why; an OK that does not go out takes the
+store back. A string field of a peer is cut to 200 characters, and each
+character in it that is not printable, such as a newline or an escape,
+is logged and printed as its backslash escape. The same holds for the
+error text of a peer's reply, cut to 1000 characters. RAM that is not a
+byte count reads as 0.
 
 Before AUTH only HELLO and AUTH are read. At most 8 connections wait in
 the handshake at once (`PREAUTH_MAX`), and at most 2 from one address
 (`PREAUTH_PER_SOURCE`). A new connection from an address that has 2
-waiting closes the older of those, and one past the 8 closes the oldest
-of all, so idle sockets cannot hold the port. Those closes log one line
-a minute at most, with a count. A
-connection that breaks the handshake, or sends anything that does not
-parse, logs one line and is closed; the listener goes on.
+others waiting closes one of those, and one past the 8 closes one of
+all: the oldest that has sent nothing, else the oldest. So idle sockets
+cannot hold the port. A connection leaves that table once its proof
+verifies, and no later one can close it. Those closes log one line a
+minute at most, with a count. A connection that breaks the handshake, or
+sends anything that does not parse, logs one line and is closed; the
+listener goes on.
 
 Pairing rides the same two ops with `purpose: pair` in HELLO. The waiting
 Mac derives a key from the code with scrypt, salted with its own node id,
@@ -163,6 +169,13 @@ deadline. Once a frame starts, each gap between its bytes is held to
 `ClusterRemoteError`. The statuses `E_AUTH`, `E_VERSION`, `E_SKEW`,
 `E_PROTO` and `E_EVICTED` also close the link.
 
+The thread inside a request owns the link's socket. `Link.close` from
+another thread shuts the socket down, which ends that request, and the
+socket closes once the request lets go; the listener evicts and stops
+its connections the same way. No thread closes a socket another thread
+is waiting on, so a descriptor number reused by a later connection never
+reaches a waiting receive.
+
 ## Peer store
 
 `ClusterHome` keeps three files under `$XDG_DATA_HOME/gmlx/cluster/`,
@@ -175,7 +188,9 @@ each written atomically at mode 0600 under a file lock:
 | `pending.json` | A pairing waiting for a listener in another process |
 
 A listener records the address each paired Mac last connected from, so
-`gmlx cluster status` finds it after its link-local address changes.
+`gmlx cluster status` finds it after its link-local address changes. An
+IPv6 link-local address keeps its zone (`fe80::1%bridge0`), which Python
+gives apart from the host at accept.
 
 ## Binding
 
@@ -188,10 +203,9 @@ spellings) is refused, in the config and by the listener, whether it
 comes from `bind` or from a list of addresses. A socket on an interface's
 address is also bound to that interface with `IP_BOUND_IF` or
 `IPV6_BOUND_IF`: replies go out the bound interface, so a handshake from
-another interface does not complete. A bare address binds no
-interface. When the
-port is taken, the listener logs one line and the cluster is off in that
-process.
+another interface does not complete. A bare address binds no interface.
+When the port is taken, the listener logs one line and the cluster is
+off in that process.
 
 The addresses are read once, when the listener starts. A cable plugged in
 later, or an address the bridge gets later, is listened on only after the
