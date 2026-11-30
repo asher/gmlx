@@ -1416,6 +1416,39 @@ def test_kernel_floor_quarter_floor_reclaims_everything(rig, monkeypatch):
     assert evicted == [1.0]
 
 
+@pytest.mark.parametrize("landed", [True, False], ids=["landed", "no landing"])
+def test_the_kernel_floor_clears_a_landed_drop_before_it_reads(rig, monkeypatch,
+                                                               landed):
+    """No wired cap. A drop of peer bytes landed and its buffers sit in
+    MLX's cache, which reads as wired while a generation holds MLX's wired
+    limit raised: the kernel reads 5 GB not wired, under the rig's 8 GB
+    floor. The tick clears the cache before it reads, reads 11 GB, and the
+    floor rung neither reds nor evicts. With no landing the read comes
+    first, and the rung evicts and clears as it does today."""
+    import gmlx.cluster.memory as cm
+    import gmlx.serve.capacity as capmod
+
+    monkeypatch.setattr(capmod, "cap_applies", lambda: False)
+    monkeypatch.setattr(cm, "_dirty", False)
+    clears: list = []
+
+    def clear():
+        clears.append(rig["kernel"])
+        rig["kernel"] = 11e9
+    monkeypatch.setattr(gov.mx, "clear_cache", clear)
+    evicted: list = []
+    gov.register_cache("apc", lambda: 30e9,
+                       lambda f: (evicted.append(f), 30e9)[1])
+    rig["kernel"] = 5e9
+    if landed:
+        cm.note_landed()
+    gov._governor_tick(FakeGen(rows=2))
+    assert clears == [5e9]
+    assert gov._STATS["kernel_floor_reds"] == (0 if landed else 1)
+    assert (evicted == []) == landed
+    assert gov._STATS["kernel_unwired_bytes"] == int(11e9 if landed else 5e9)
+
+
 def test_governor_stats_samples_the_kernel_live(monkeypatch):
     # /v1/metrics at idle must not show the last decode tick's sample.
     monkeypatch.setitem(gov._STATS, "kernel_unwired_bytes", int(2e9))

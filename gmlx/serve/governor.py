@@ -433,6 +433,22 @@ def _unbook(st: "_GovState", gone) -> None:
                          if b.st is not st or not gone(b.uids)]
 
 
+def _unbook_closed(gen) -> None:
+    """A generator that closes drops every booking of its joins: their
+    bytes coming back count for no join."""
+    st = getattr(gen, "_kq_governor", None)
+    if st is not None and _PEER_BOOK:
+        _unbook(st, lambda u: True)
+
+
+def _unbook_gone() -> None:
+    """Drop the bookings of generators collected unclosed, which take no
+    lock as they go (``drop_gone_throttles``)."""
+    if any(b.st.gone for b in list(_PEER_BOOK)):
+        with _PEER_BOOK_LOCK:
+            _PEER_BOOK[:] = [b for b in _PEER_BOOK if not b.st.gone]
+
+
 def _peer_landed(st: "_GovState") -> bool:
     """Whether a take of peer bytes of this Mac's landed since this
     generator's last look, whoever it was taken for; the look is taken
@@ -917,7 +933,10 @@ def drop_gone_throttles() -> None:
     unclosed (``_drop_gone``). Each tick calls it, so a new generator that
     ticks green from its start still drops them, and a model's unload
     calls it after its collection, when no generator may tick again. The
-    caller holds no limit lock."""
+    caller holds no limit lock. The bookings of those generators' joins
+    go too (``_unbook_gone``)."""
+    if _PEER_BOOK:
+        _unbook_gone()
     if not any(h.gone for h in list(_HOLDERS)):
         return
     with _HOLDERS_LOCK:
@@ -1385,6 +1404,10 @@ def _kernel_sample(gen, st: "_GovState", floor: float):
            or st.kernel_prompt_prev)
     st.kernel_prompt_prev = prompt_now
     if due:
+        # The buffers of peer bytes that landed read as wired while a
+        # generation holds MLX's wired limit raised, cap or not: the floor
+        # rung would evict for them.
+        cluster_memory.clear_if_dirty()
         st.kernel_last = _kernel_unwired()
         st.kernel_sampled_tick = st.tick_no
     return st.kernel_last
@@ -1826,6 +1849,7 @@ def install_governor() -> bool:
         except Exception:
             _log.warning("[governor] throttle release at close failed",
                          exc_info=True)
+        _unbook_closed(self)
         return _orig_close(self)
 
     def _collected(self):

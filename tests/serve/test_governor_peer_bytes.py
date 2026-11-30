@@ -260,10 +260,11 @@ def test_the_landing_pass_runs_with_nothing_left_to_evict(rig):
 def test_the_wait_ends_with_its_join_and_the_next_join_starts_fresh(rig, route):
     """A join that waits for a teardown is admitted another way: through
     the defer ceiling, alone on an idle batch, or on the gate's own test.
-    The first two skip the admitting line, so the wait ends when the gate
-    finds the join gone from the queue; the third ends it as it admits.
-    The next join's first pass is a normal one: it fits the governor's
-    measure, is over the gate's, and defers."""
+    The ceiling skips the admitting line, so the wait and the join's
+    booking end when the gate finds the join gone from the queue; the
+    other two end them as they admit. The next join's first pass is a
+    normal one: it fits the governor's measure, is over the gate's, and
+    defers."""
     _, segs = _peers(rig, segs=(4,))
     g, box = _join(rig, 3, 1, segs=segs)
     st = gov._state(g)
@@ -282,7 +283,8 @@ def test_the_wait_ends_with_its_join_and_the_next_join_starts_fresh(rig, route):
             box.gate_head = 8 * GB
         _pass(rig, g)
         assert g.admitted == [1]
-        assert st.shortfall_pending == (None if route == "fits" else {1})
+        assert st.shortfall_pending == (None if route != "ceiling" else {1})
+        assert gov._booked(st) == (route == "ceiling")
     g._generation_batch = FakeBatch([100], [FakeKV()])
     g._unprocessed_sequences.append(_pending(2))
     box.projected, box.gate_head = 2 * GB, 0.5 * GB
@@ -729,3 +731,32 @@ def test_the_bytes_a_shed_took_count_for_no_join(rig):
             ev.set()
         _landed()
         rig.pool._seam = None
+
+
+@pytest.mark.parametrize("how", ["close", "collected"])
+def test_a_generator_that_goes_takes_its_joins_booking_with_it(rig, how):
+    """A join waits for the segment it took, booked to it, and its
+    generator goes before any pass admits it: it closes, or it is
+    collected unclosed. The booking leaves the book at the close, or, for
+    a collection, which takes no lock, at the next drop of gone
+    throttles that every tick makes."""
+    for name in ("_next", "close", "__del__"):
+        rig.mp.setattr(ar.BatchGenerator, name, ar.BatchGenerator.__dict__[name])
+    rig.mp.setattr(gov, "_ARMED_FLOOR", gov._ARMED_FLOOR)
+    rig.mp.setitem(gov._STATS, "kernel_floor", gov._STATS.get("kernel_floor"))
+    rig.mp.setenv("GMLX_GOV_KERNEL_FLOOR_GB", "0")
+    _, segs = _peers(rig, segs=(4,))
+    g, _ = _join(rig, 3, 1, segs=segs)
+    st = gov._state(g)
+    with _teardowns_held(rig.pool):
+        _pass(rig, g)
+        assert st.shortfall_pending == {1} and gov._booked(st)
+        assert gov.install_governor()
+        g._wire_stack = None
+        if how == "close":
+            ar.BatchGenerator.close(g)
+        else:
+            ar.BatchGenerator.__del__(g)
+            assert st.gone and gov._booked(st)
+            gov.drop_gone_throttles()
+        assert not gov._booked(st) and gov._PEER_BOOK == []

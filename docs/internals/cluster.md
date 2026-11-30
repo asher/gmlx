@@ -799,7 +799,9 @@ frees them:
   measures counts the bytes as coming free instead: the load gate, the
   plain MoE build's keep check and the LoRA turn's measured room wait for
   those teardowns before they measure, up to the load's or the turn's one
-  deadline, so a free in flight never defers them. An upload's
+  deadline, so a free in flight never defers them. A teardown older than
+  `drain_wait_s` counts as used again, with one log line, and no later
+  measure waits for it. An upload's
   admission, its measure and its store turn share one deadline, and so
   does the 503 of a turn that never started.
   The budget's figures count them free already, so a refit, which
@@ -841,8 +843,9 @@ counts none of the join's and evicts once for its own, then defers with
 its retry back-off and leaves the wait as it is. The book follows the
 bytes coming back down as they land, oldest first. The gate clears the
 wait, and a join's booked bytes, when a pass admits any of the join's
-rows, and once none of them waits in the queue, however they left it, so
-the next join's first pass is a normal pass.
+rows, alone on an idle batch included, once none of them waits in the
+queue, however they left it, and when the generator closes, so the next
+join's first pass is a normal pass.
 
 Sheds. Every shed of the registered caches (`_evict_registered`) takes
 peer bytes first, up to its need, which is its fraction of the

@@ -750,8 +750,10 @@ class _Segments:
 
     def shed_segment_bytes(self) -> int:
         """The bytes of the segments ``shed_segments`` took whose teardown
-        has not ended."""
-        return sum(t.nbytes for t in self._takes if t.seg)
+        has not ended. One past ``drain_wait_s`` counts as used again, with
+        one log line (``_fresh``): a teardown that hangs holds no later
+        measure's settle."""
+        return self._pending_of(ANY, seg=True)
 
     def shed_pending_bytes(self, owner=ANY) -> int:
         """``shed_segment_bytes`` of the segments taken for ``owner``, or
@@ -821,7 +823,8 @@ class _Segments:
             self._hit("shed-wait")
             deadline = self._wait_deadline()
             while (tearing := self.shed_segment_bytes()) > 0:
-                left = deadline - time.monotonic()
+                now = time.monotonic()
+                left = deadline - now
                 if left <= 0:
                     _log.warning(
                         "the segments the memory governor took are still "
@@ -829,7 +832,14 @@ class _Segments:
                         "with their %.1f GB in use",
                         self._drain_wait_limit(), tearing / 1e9)
                     return
-                self._idle.wait(left)
+                self._idle.wait(min(left, self._shed_stale_in(now)))
+
+    def _shed_stale_in(self, now: float) -> float:
+        """Under _lock: the seconds until the oldest shed segment's take
+        counts as used (``_fresh``)."""
+        limit = self._drain_wait_limit()
+        ats = [t.at for t in self._takes if t.seg and not t.stale]
+        return max(0.0, min(ats) + limit - now) if ats else limit
 
     def _segment_room(self, incoming: int, model_path) -> None:
         """Under _lock: raise SegmentNoRoom unless the idle entries a

@@ -318,9 +318,11 @@ def test_the_keep_check_measures_after_the_shed_settles(monkeypatch):
 
 def test_every_settle_of_a_load_shares_its_one_deadline(monkeypatch):
     """A shed teardown that does not end: the build settles before its keep
-    check and again in its gate, and the two wait one drain_wait_s between
-    them, not one each, before the load measures with the bytes in use.
-    The clock is the test's: each wait moves it by its whole timeout."""
+    check and waits out drain_wait_s, its deadline, by which the take
+    counts as used again; its gate's settle then waits for nothing. The
+    two wait one drain_wait_s between them, not one each, before the load
+    measures with the bytes in use. The clock is the test's: each wait
+    moves it by its whole timeout."""
     from gmlx.serve import residency_segment
 
     _, pool, _ = make_pool(64, {"/new.gguf": 8})
@@ -366,8 +368,48 @@ def test_every_settle_of_a_load_shares_its_one_deadline(monkeypatch):
     go.set()
     _shed_threads_joined()
     assert not t.is_alive() and "out" in box, box.get("error")
-    assert len(settles) == 2 and sum(waited) == 30.0
+    assert len(settles) == 1 and sum(waited) == 30.0
     pool.release(box["out"])
+
+
+def test_a_shed_teardown_that_hangs_holds_no_later_load(monkeypatch, caplog):
+    """A segment the governor took never ends its teardown. A load in
+    time waits for it up to its deadline; once drain_wait_s has passed
+    since the take, its bytes count as used with one log line, and later
+    loads measure at once, with no wait and no second line."""
+    from gmlx.serve import residency_segment
+
+    _, pool, _ = make_pool(64, {"/a.gguf": 1, "/b.gguf": 1})
+    pool.drain_wait_s = 30.0
+    _segment(pool, "/shed.gguf", 4)
+    clock = [1000.0]
+    monkeypatch.setattr(residency_segment, "time",
+                        SimpleNamespace(monotonic=lambda: clock[0]))
+    go, held = threading.Event(), threading.Event()
+
+    def seam(name):
+        if (name == "teardown"
+                and threading.current_thread().name == "gmlx-segment-shed"):
+            held.set()
+            assert go.wait(60)
+    pool._seam = seam
+    monkeypatch.setattr(capacity, "preload_gate", lambda *a, **k: None)
+    try:
+        assert pool.shed_segments(1) == 4 * GB
+        assert held.wait(60)
+        clock[0] += 10.0
+        assert pool.shed_segment_bytes() == 4 * GB
+        clock[0] += 20.0
+        hits: list = []
+        pool._seam = lambda name: hits.append(name)
+        for path in ("/a.gguf", "/b.gguf"):
+            pool.release(pool.acquire(path, None, "auto"))
+        assert "shed-wait" not in hits and pool.shed_segment_bytes() == 0
+    finally:
+        go.set()
+        _shed_threads_joined()
+    lines = [r for r in caplog.records if "is not back yet" in r.getMessage()]
+    assert len(lines) == 1
 
 
 def test_a_lora_grant_counts_a_segment_tearing_down_as_coming_free():
@@ -579,3 +621,99 @@ def test_a_pin_or_a_keep_mark_of_the_file_holds_only_this_macs_model():
     clock[0] += 10_000
     assert pool.reap_idle() == ["/m.gguf"]
     assert seg.gone.is_set() and resident(pool) == {"/m.gguf"}
+
+
+def _modeled_memory(monkeypatch, *, cap: bool, wired_cache: bool):
+    """5 GB free, a 1 GB kernel floor, and MLX's buffer cache holding a
+    landed drop's bytes until a clear. Under the cap the headroom reads
+    that cache as used; with ``wired_cache``, a generation holding MLX's
+    wired limit raised, the kernel's memory not wired reads it as used
+    too. ``on_yield`` runs once, in the keep-alive wait of the load gate."""
+    import time
+
+    from gmlx.cluster import memory as cm
+    from gmlx.serve import governor, idle_release, kernel_vm, residency_keepalive
+
+    m = SimpleNamespace(landed=0, cache=0, clears=0, on_yield=None)
+
+    def clear():
+        m.clears += 1
+        m.cache = 0
+    monkeypatch.setattr(mx, "clear_cache", clear)
+    monkeypatch.setattr(capacity, "cap_applies", lambda: cap)
+    monkeypatch.setattr(capacity, "working_budget_bytes", lambda: 60 * GB)
+    monkeypatch.setattr(capacity, "working_set_bytes", lambda: 60 * GB)
+    monkeypatch.setattr(pd, "headroom_bytes", lambda m_=None: (
+        5 * GB + m.landed - (m.cache if cap else 0)))
+    monkeypatch.setattr(kernel_vm, "unwired_bytes", lambda: int(
+        6 * GB + m.landed - (m.cache if wired_cache else 0)))
+    monkeypatch.setattr(governor, "armed_kernel_floor_bytes", lambda: 1 * GB)
+    monkeypatch.setattr(capacity, "_SETTLE_S", 0.0)
+    monkeypatch.setattr(idle_release, "before_load_gate", lambda: 0)
+
+    def yield_for_load(now=None, sleep=time.sleep):
+        hook, m.on_yield = m.on_yield, None
+        if hook is not None:
+            hook()
+        return 0.0
+    monkeypatch.setattr(residency_keepalive, "yield_for_load", yield_for_load)
+    monkeypatch.setattr(cm, "_dirty", False)
+    return m
+
+
+@pytest.mark.parametrize("when", ["never", "before", "during"])
+@pytest.mark.parametrize("cap,wired", [(True, True), (False, True), (False, False)],
+                         ids=["cap", "no cap, wired limit raised", "no cap"])
+def test_a_load_reads_the_peer_snapshot_it_took_as_free_wherever_it_lands(
+        monkeypatch, cap, wired, when):
+    """A load needs 8 GB beside 5 GB free and a 4 GB peer snapshot it
+    took. The snapshot's drop lands never, before the measure or inside
+    it, in the load gate's keep-alive wait, and its buffers sit in MLX's
+    cache until a clear. Its bytes are coming or back either way: the
+    load gate and its kernel check pass in every case, with at most one
+    clear."""
+    import time
+
+    from gmlx.serve.capacity import LoadDeferred
+    from gmlx.serve.residency_segment import _OWNER, _Take
+
+    _, pool, _ = make_pool(64, {"/m.gguf": 1})
+    m = _modeled_memory(monkeypatch, cap=cap, wired_cache=wired)
+
+    def land():
+        m.landed += 4 * GB
+        m.cache += 4 * GB
+        with pool._lock:
+            pool._land(lambda t: True)
+    with pool._deadline_scope():
+        t = _Take(("host", 1), 4 * GB, _OWNER.get(), time.monotonic())
+        with pool._lock:
+            pool._takes = (*pool._takes, t)
+        if when == "before":
+            land()
+        elif when == "during":
+            m.on_yield = land
+        try:
+            pool._coming_free(lambda coming: capacity.preload_gate(
+                8 * GB, "m", freeing_bytes=coming))
+        except LoadDeferred as e:
+            pytest.fail(f"deferred {e.short_bytes / GB:.1f} GB short")
+    assert m.clears <= (0 if when == "never" else 1)
+
+
+def test_the_keep_check_reads_a_landed_drop_as_unwired(monkeypatch):
+    """With MLX's wired limit raised and no cap, a landed drop's buffers in
+    MLX's cache read as wired: a MoE's keep check would stream the experts
+    of a set that fits. Its read of the memory not wired clears them first,
+    once."""
+    from gmlx.cluster import memory as cm
+    from gmlx.stream import budget as bmod
+
+    m = _modeled_memory(monkeypatch, cap=False, wired_cache=True)
+    monkeypatch.setattr(bmod, "wire_keep_bytes", lambda room: 1 * GB)
+    monkeypatch.setattr(bmod, "ram_bytes", lambda: 128 * GB)
+    m.landed, m.cache = 4 * GB, 4 * GB
+    cm.note_landed()
+    check = bmod.settled_wire_check(
+        lambda: bmod.check_resident_wire(8 * GB, room_bytes=0))
+    assert check.fits and check.unwired_bytes == 10 * GB and m.clears == 1

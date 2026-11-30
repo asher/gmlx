@@ -146,6 +146,11 @@ def _should_decline(gen) -> bool:
     # Nothing to wait for: admitting is the only way to make progress.
     if batch_rows(gen) == 0:
         _price_lone_join(gen)
+        # The join admits alone: a wait for peer bytes and their booking
+        # end with it, as on the admitting line.
+        from .governor import shortfall_join_admitted
+
+        shortfall_join_admitted(gen, _candidate_uids(gen))
         return False
 
     uids = _candidate_uids(gen)
