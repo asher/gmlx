@@ -105,11 +105,19 @@ def test_a_pairing_either_side_refuses_is_stored_on_neither(make_node, monkeypat
     assert b.home.peers() == [] and a.home.peers() == []
 
 
+@pytest.mark.parametrize("handed", [True, False])
 def test_a_pairing_the_waiting_mac_cannot_store_is_stored_on_neither(make_node, caplog,
-                                                                     monkeypatch):
-    a, b = make_node("alpha"), make_node("beta")
+                                                                     monkeypatch, handed):
+    """The store fails and the pairing ends with that error; a joiner
+    that proves the code after is told so, not that another Mac took
+    it."""
+    a, b, c = make_node("alpha"), make_node("beta"), make_node("gamma")
     lst = b.listen()
-    lst.expect_pairing(pairing.pair_key("K7QD2MX9PT", b.home.node_id()), time.time() + 600)
+    key = pairing.pair_key("K7QD2MX9PT", b.home.node_id())
+    if handed:
+        b.home.write_pending(key, time.time() + 600)
+    else:
+        lst.expect_pairing(key, time.time() + 600)
 
     def damaged(rec):
         raise pairing.PairingError("peers.json is damaged")
@@ -120,10 +128,20 @@ def test_a_pairing_the_waiting_mac_cannot_store_is_stored_on_neither(make_node, 
         b.settle()
     assert e.value.status == Status.E_INTERNAL
     assert e.value.message == "beta could not store the pairing: peers.json is damaged"
-    assert not lst.paired.is_set() and lst.pair_error == e.value.message
+    if handed:
+        assert b.home.read_pending(key)["error"] == e.value.message
+    else:
+        assert not lst.paired.is_set() and lst.pair_error == e.value.message
     assert b.home.peers() == [] and a.home.peers() == []
     (rec,) = [r for r in caplog.records if r.name == "gmlx.cluster.listener"]
     assert rec.levelno == logging.WARNING and rec.exc_info is None
+    monkeypatch.undo()
+    with pytest.raises(ClusterRemoteError) as late:
+        pair_with(TcpTransport(), LOOPBACK, lst.port, "K7QD2MX9PT", mine=c.mine())
+    b.settle()
+    assert late.value.status == Status.E_AUTH and late.value.message == (
+        "beta could not store the pairing with this code; start a new pairing")
+    assert b.home.peers() == [] and c.home.peers() == []
 
 
 def test_a_repairing_whose_ok_does_not_go_out_keeps_the_old_record(nodes, monkeypatch):

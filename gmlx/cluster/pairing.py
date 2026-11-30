@@ -478,13 +478,16 @@ class ClusterHome:
 
     def claim_pending(self, key: bytes) -> str | None:
         """Mark the key's document claimed, at the time it is claimed.
-        None once it is; otherwise, with nothing written, why not: "taken"
-        when a listener claimed it first, "expired", or "withdrawn" when
-        its command took it back."""
+        None once it is; otherwise, with nothing written, why not:
+        "failed" when a listener could not store its pairing, "taken" when
+        a listener claimed it first, "expired", or "withdrawn" when its
+        command took it back."""
         with self.locked():
             doc = self.read_pending(key)
             if doc is None:
                 return "withdrawn"
+            if doc.get("failed") is True:
+                return "failed"
             if self._taken(doc):
                 return "taken"
             if doc["expires"] < time.time():

@@ -186,9 +186,11 @@ class Listener:
         # Set while a joiner that proved the code of expect_pairing has its
         # pairing stored, so a second one that proved it too is refused;
         # spent once one paired with it, or its pairing could not be taken
-        # back, so a late joiner hears another Mac took it.
+        # back, so a late joiner hears another Mac took it; failed once its
+        # store failed, which ends the pairing, so a late joiner hears that.
         self._pair_taken = False
         self._pair_spent = False
+        self._pair_failed = False
         self._pair_lock = threading.Lock()
         self._pair_name: str | None = None
         # The outcome of a pairing with the code of expect_pairing, for the
@@ -220,7 +222,7 @@ class Listener:
     def expect_pairing(self, key: bytes, expires: float, name: str | None = None) -> None:
         with self._pair_lock:
             self._pair_key, self._pair_expires, self._pair_name = key, expires, name
-            self._pair_taken = self._pair_spent = False
+            self._pair_taken = self._pair_spent = self._pair_failed = False
         self.paired.clear()
         self.paired_record = None
         self.pair_error = None
@@ -635,8 +637,10 @@ class Listener:
         else:
             why_not = self._claim_own(key)
         if why_not is not None:
-            self._refuse_logged(conn, info, Status.E_AUTH, _CLAIM_REFUSALS.get(
-                why_not, "the pairing code was withdrawn"), who)
+            self._refuse_logged(conn, info, Status.E_AUTH, (
+                f"{self.name} could not store the pairing with this code; start a new "
+                "pairing" if why_not == "failed" else
+                _CLAIM_REFUSALS.get(why_not, "the pairing code was withdrawn")), who)
             return
         try:
             rec, old = self._store_pairing(conn, theirs, key, nonce_c, nonce_s, alias)
@@ -644,8 +648,9 @@ class Listener:
             why = f"{self.name} could not store the pairing: {e}"
             _log.warning("cluster: refused %s: %s", who, why)
             if handed:
-                self._settle(key, {"error": why})
+                self._settle(key, {"error": why, "failed": True})
             else:
+                self._end_own(key, spent=False, failed=True)
                 self.pair_error = why
             self._refuse(conn, info, Status.E_INTERNAL, why)
             return
@@ -678,11 +683,13 @@ class Listener:
 
     def _claim_own(self, key: bytes) -> str | None:
         """Claim the code of expect_pairing for one joiner, as claim_pending
-        does a handed one: None once claimed, else "withdrawn", "taken" or
-        "expired"."""
+        does a handed one: None once claimed, else "withdrawn", "failed",
+        "taken" or "expired"."""
         with self._pair_lock:
             if self._pair_key != key:
                 return "withdrawn"
+            if self._pair_failed:
+                return "failed"
             if self._pair_taken or self._pair_spent:
                 return "taken"
             if time.time() >= self._pair_expires:
@@ -690,13 +697,15 @@ class Listener:
             self._pair_taken = True
         return None
 
-    def _end_own(self, key: bytes, *, spent: bool) -> None:
+    def _end_own(self, key: bytes, *, spent: bool, failed: bool = False) -> None:
         """Give the claim on the code of expect_pairing back, or with
-        ``spent`` retire the code."""
+        ``spent`` retire the code, or with ``failed`` end it as a store
+        that failed."""
         with self._pair_lock:
             if self._pair_key == key:
                 self._pair_taken = False
                 self._pair_spent = self._pair_spent or spent
+                self._pair_failed = self._pair_failed or failed
 
     def _settle(self, key: bytes, outcome: dict) -> None:
         """Write the outcome of a pairing handed over in the pending folder
