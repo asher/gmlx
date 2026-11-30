@@ -50,9 +50,10 @@ print(mx.addmm(mx.contiguous(c), a, b).reshape(-1))  # GPU: [3, 10, 17]
 
 Changes of mlx 0.32.5 that move results without making them wrong. gmlx guards none of them.
 
-- `mx.addmm`, and so a Linear with a bias, adds the bias in float32 on its gemv and GEMM paths
-  and rounds once. mlx 0.32.3 rounded twice. bfloat16 and float16 goldens of a Linear with a
-  bias can move. The gpt-oss MoE router is such a layer: in a raw greedy decode of gpt-oss-20b
+- `mx.addmm`, and so a Linear with a bias, adds the bias in float32 on its gemv path, the one
+  of a single row such as a decode step, and rounds once. mlx 0.32.3's gemv rounded twice; its
+  GEMM path already rounded once. bfloat16 and float16 goldens of a Linear with a bias on one
+  row can move. The gpt-oss MoE router is such a layer: in a raw greedy decode of gpt-oss-20b
   it flips an exact bfloat16 logit tie at step 4, and one side of the tie runs into a loop of
   " ..." that the model itself predicts. `tests/gen/test_long_context.py` decodes gpt-oss and
   beam from a chat turn for that reason.
