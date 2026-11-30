@@ -905,6 +905,12 @@ class LoadDeferred(RuntimeError):
     the chat pre-warm turns it into a typed 503 with ``Retry-After``."""
 
 
+class DrainDeferred(LoadDeferred):
+    """A request's resolve on the event loop met its model draining for a
+    load on another Mac it is split across. Its 503 takes the floor
+    ``Retry-After``: the readiness read would hold the loop."""
+
+
 def preload_gate(weight_bytes: float, model_id: str, *,
                  streaming: bool = False, image: bool = False,
                  reserved_bytes: float = 0.0,

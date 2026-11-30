@@ -326,6 +326,37 @@ def test_a_request_that_finds_a_draining_entry_under_the_build_lock_leaves_it_fi
     pool.release(box2["out"])
 
 
+def test_on_the_event_loop_a_draining_entry_is_refused_and_never_waited_on():
+    """A resolve on the event loop would freeze the server waiting there:
+    it gets the retryable refusal at once. A caller that waits itself gets
+    the teardown to wait on. Neither takes a hold."""
+    import asyncio
+
+    from gmlx.serve.capacity import DrainDeferred
+    from gmlx.serve.residency_types import _Drained, drained_raises
+
+    _, pool, _ = make_pool(64, {"/split.gguf": 8})
+    old = pool.acquire("/split.gguf", None, "auto")
+    pool.mark_draining(old)
+
+    async def resolve():
+        return pool.acquire("/split.gguf", None, "auto")
+    t, box = _in_thread(lambda: asyncio.run(resolve()))
+    t.join(WAIT_S)
+    alive = t.is_alive()
+    token = drained_raises.set(True)
+    try:
+        with pytest.raises(_Drained) as ei:
+            pool.acquire("/split.gguf", None, "auto")
+    finally:
+        drained_raises.reset(token)
+    busy = old.busy
+    pool.release(old)
+    assert pool.retire_draining(old)
+    assert not alive and isinstance(box.get("error"), DrainDeferred)
+    assert ei.value.gone is old.gone and busy == 1
+
+
 def test_a_teardown_that_raises_still_restarts_the_waiting_request(monkeypatch):
     _, pool, _ = make_pool(64, {"/split.gguf": 8})
     old = pool.acquire("/split.gguf", None, "auto")

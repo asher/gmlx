@@ -115,6 +115,12 @@ class SegmentNoRoom(RuntimeError):
     room check refused."""
 
 
+# Set where the caller waits for a draining entry itself, on a thread of
+# its own: an acquire that meets one raises _Drained to it.
+drained_raises: ContextVar[bool] = ContextVar("gmlx_drained_raises",
+                                              default=False)
+
+
 class _Drained(Exception):
     """An acquire met a draining entry for its key: it waits on ``gone``
     with no lock held and tries again."""

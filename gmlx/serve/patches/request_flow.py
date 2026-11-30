@@ -4,12 +4,14 @@ profile capture."""
 
 from __future__ import annotations
 
+import asyncio
 import importlib
 import logging
+import threading
 
 
 import gmlx.serve.bridge_vlm as serving
-from ..capacity import LoadDeferred
+from ..capacity import DrainDeferred, LoadDeferred
 from ._common import (
     _CHAT_PATHS,
     _wrap_post_routes,
@@ -81,17 +83,73 @@ def deferred_retry_after() -> int:
     return int(retry)
 
 
+def _retry_floor() -> int:
+    from ..queue_cap import _RETRY_MIN_S
+
+    return int(_RETRY_MIN_S)
+
+
 def _load_deferred_response(model_id, exc):
     """503 for a gate-deferred load: typed error body carrying the gate's
-    numbers, with ``deferred_retry_after``."""
+    numbers, with ``deferred_retry_after``, or the floor for a drain."""
     from fastapi.responses import JSONResponse
 
-    retry = deferred_retry_after()
+    retry = (_retry_floor() if isinstance(exc, DrainDeferred)
+             else deferred_retry_after())
     return JSONResponse(status_code=503, content={
         "error": {"message": str(exc), "type": "model_load_deferred",
                   "code": "load_deferred", "model": model_id},
         "retry_after_s": int(retry),
     }, headers={"Retry-After": str(int(retry))})
+
+
+async def _wait_gone(gone: threading.Event) -> None:
+    """Wait for a draining entry's teardown on a thread of its own: the
+    default executor runs every stream's token steps, and a drain lasts
+    as long as the replies it waits for."""
+    if gone.is_set():
+        return
+    loop = asyncio.get_running_loop()
+    done = loop.create_future()
+
+    def wake():
+        if not done.done():
+            done.set_result(None)
+
+    def run():
+        gone.wait()
+        try:
+            loop.call_soon_threadsafe(wake)
+        except RuntimeError:  # noqa: S110 - the loop closed; no one waits
+            pass
+
+    threading.Thread(target=run, daemon=True, name="gmlx-drain-wait").start()
+    await done
+
+
+async def _warm_resident(model_id, adapter):
+    """The warm's hold on ``model_id``, loaded off the event loop. A warm
+    that meets a draining entry, or holds one marked draining by the time
+    it returns, lets its hold go, waits for the teardown and acquires
+    fresh, so its request adds no rows to a draining split."""
+    from ..residency_types import _Drained, drained_raises
+
+    while True:
+        token = drained_raises.set(True)
+        try:
+            hold = await asyncio.to_thread(_routes._load_resident, model_id,
+                                           adapter)
+        except _Drained as d:
+            gone = d.gone
+        else:
+            entry = getattr(hold, "_entry", None)
+            if entry is None or not entry.draining:
+                return hold
+            gone = entry.gone
+            hold.release()
+        finally:
+            drained_raises.reset(token)
+        await _wait_gone(gone)
 
 
 def install_chat_load_offload() -> None:
@@ -110,9 +168,9 @@ def install_chat_load_offload() -> None:
     or until the handler returns, so no eviction takes the model between the
     two and the request counts once. A warm failure is swallowed: the stock
     handler re-resolves and surfaces the real error (404/400/500) normally.
-    Idempotent per route."""
-    import asyncio
-
+    A model draining for a split's peer is waited out by the warm; the
+    handler's resolve on the loop never waits, and one that still meets a
+    drain is the retryable 503. Idempotent per route."""
     from .. import residency
 
     app_mod = importlib.import_module("gmlx._vendor.mlx_vlm.server.app")
@@ -126,8 +184,7 @@ def install_chat_load_offload() -> None:
             hold = None
             if model_id is not None:
                 try:
-                    hold = await asyncio.to_thread(_routes._load_resident,
-                                                   model_id, adapter)
+                    hold = await _warm_resident(model_id, adapter)
                     if hold is not None:
                         # The thread set it in a copy of this context; here
                         # the handler's own resolve releases it.
