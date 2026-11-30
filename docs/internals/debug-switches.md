@@ -263,6 +263,7 @@ fusions.
 | `GMLX_DS4_PREFILL_BLOCK=N` | Set the DeepSeek-V4.1 prefill query-block width for the window, sparse and indexer scores. `0` scores the whole chunk. |
 | `GMLX_DSA_INDEXER=0` | Compute DeepSeek-V4 and V4.1 indexer scores and top-k on the inline fp32 op chain instead of the mlx-kquant kernels. |
 | `GMLX_DSA_INDEXER_Q=0` | Keep the indexer GEMM on fp16 operands where tensor-op hardware would run the int8 kernel. Output is bit-identical. |
+| `GMLX_HY4_WPROJ_GEMV_ROWS=N` | Up to N rows (8), the Hy4 indexer's head weights take one matrix-vector product a row, the bits of one row alone; `1` takes the matmul from 2 rows. |
 | `GMLX_HY4_SPARSE_DISABLE=1` | Make every Hy4-preview and Hy4-flash sparse layer attend all of its keys instead of the indexer's picks. The indexer still runs. |
 | `GMLX_HY4_IHC_KERNEL=0` | Run Hy4-preview and Hy4-flash hyper-connection steps op by op instead of on the fused kernels. |
 | `GMLX_HY4_IHC_FUSE=0` | Run the expand that closes a hyper-connected sublayer and the next sublayer's collapse as two dispatches instead of one. Output is bit-identical. |

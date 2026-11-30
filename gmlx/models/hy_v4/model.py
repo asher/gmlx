@@ -52,7 +52,7 @@ from gmlx._vendor.mlx_lm.models.rope_utils import initialize_rope
 from gmlx._vendor.mlx_lm.models.switch_layers import SwitchGLU
 
 from gmlx.cache import refusals
-from gmlx.envflags import env_bool
+from gmlx.envflags import env_bool, env_int
 from gmlx.cache.attention import create_attention_mask
 from gmlx.cache.kv_append import depends_keys
 from gmlx.cache.kv_cache import ArraysCache, CacheList, KVCache
@@ -427,6 +427,15 @@ class IndependentHyperConnection(nn.Module):
         return out.astype(residual.dtype)
 
 
+# Rows up to which the indexer's float32 weights projection runs as one
+# matrix-vector product a row, joined, as it does at one row: the same bits
+# as one row at a time. MLX's matmul of a bf16 input by the float32 weight
+# at 2 rows or more takes about 60 us a layer against about 18 at 2 rows
+# this way (a speculative verify). GMLX_HY4_WPROJ_GEMV_ROWS=1 takes the
+# matmul from 2 rows.
+_WPROJ_GEMV_ROWS = env_int("GMLX_HY4_WPROJ_GEMV_ROWS", 8)
+
+
 class HyV4Indexer(nn.Module):
     """DSA lightning indexer: per-token top-k key selection.
 
@@ -488,7 +497,16 @@ class HyV4Indexer(nn.Module):
         if k.shape[2] <= self.index_topk:
             return None
 
-        weights = self.weights_proj(x) * self.weight_scale
+        if (1 < B * L <= _WPROJ_GEMV_ROWS
+                and type(self.weights_proj) is nn.Linear):
+            w = self.weights_proj.weight.T
+            rows = x.reshape(B * L, -1)
+            weights = mx.concatenate(
+                [rows[r:r + 1] @ w for r in range(B * L)],
+                axis=0).reshape(B, L, -1)
+        else:
+            weights = self.weights_proj(x)
+        weights = weights * self.weight_scale
         sel = idx_kernels.select(
             q, k, weights, self.index_topk, offset, mask)
         if sel is not None:
