@@ -242,10 +242,16 @@ def _join(a, home, ccfg) -> int:
     except ClusterError as e:
         print(f"error: pairing with {host}:{port} failed: {_said(e)}", file=sys.stderr)
         return 1
-    rec = home.add_peer(PeerRecord(
-        node_id=theirs["node_id"],
-        name=alias or clean_name(peer_text(theirs.get("name"))) or "peer", key=key.hex(),
-        host=host, port=port_of(theirs.get("port")) or port, paired_at=time.time()))
+    try:
+        rec = home.add_peer(PeerRecord(
+            node_id=theirs["node_id"],
+            name=alias or clean_name(peer_text(theirs.get("name"))) or "peer", key=key.hex(),
+            host=host, port=port_of(theirs.get("port")) or port, paired_at=time.time()))
+    except (PairingError, OSError) as e:
+        print(f"error: the other Mac stored the pairing and this one could not ({e}); "
+              "fix that, run `gmlx cluster remove` on the other Mac, and pair again",
+              file=sys.stderr)
+        return 1
     print(f"paired with {rec.name} ({theirs.get('chip') or 'unknown chip'}, "
           f"{_gb(theirs.get('ram'))}) at {host}:{rec.port}")
     return 0
@@ -255,7 +261,7 @@ def _wait(a, home, ccfg) -> int:
     from . import discovery
     from .link import Timeouts
     from .listener import Listener
-    from .pairing import PAIR_WINDOW_S, new_code, pair_key
+    from .pairing import PAIR_WINDOW_S, PairingError, new_code, pair_key
 
     try:
         alias = _node_name(a.name, "--name")
@@ -299,9 +305,16 @@ def _wait(a, home, ccfg) -> int:
                 if lst.paired.wait(timeout=0.5):
                     rec = lst.paired_record
                     break
+                if lst.pair_error:
+                    print(f"error: {lst.pair_error}", file=sys.stderr)
+                    return 1
             else:
                 time.sleep(0.5)
-                new = [p for p in home.peers() if p.node_id not in before]
+                try:
+                    new = [p for p in home.peers() if p.node_id not in before]
+                except PairingError as e:
+                    print(f"error: {e}", file=sys.stderr)
+                    return 1
                 if new:
                     rec = new[-1]
                     break

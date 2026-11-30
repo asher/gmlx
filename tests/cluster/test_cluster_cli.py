@@ -3,6 +3,7 @@ two nodes in this process. The Thunderbolt bridge is stubbed out, so no
 test reads this Mac's network or advertises."""
 from __future__ import annotations
 
+import errno
 import json
 import os
 import re
@@ -13,7 +14,7 @@ import pytest
 
 from gmlx.cluster import cli, discovery, identity, listener, pairing
 from gmlx.cluster import protocol as P
-from gmlx.cluster.errors import ClusterProtocolError, Status
+from gmlx.cluster.errors import ClusterProtocolError, ClusterRemoteError, Status
 from gmlx.cluster.link import pair_with
 from gmlx.cluster.transport import TcpTransport
 from gmlx.commands.doctor import check_cluster
@@ -142,6 +143,43 @@ def test_pair_waits_for_the_other_mac(make_node, monkeypatch, tmp_path, capsys):
     out = capsys.readouterr().out
     assert "pairing code: K7QD2MX9PT" in out and "paired with beta" in out
     assert a.home.find("beta").node_id == b.home.node_id()
+
+
+def test_a_waiting_pair_that_cannot_store_says_why_in_one_line(make_node, monkeypatch,
+                                                                tmp_path, capsys):
+    a, b = make_node("alpha"), make_node("beta")
+    started = threading.Event()
+    made = []
+
+    class Spy(listener.Listener):
+        def start(self):
+            ok = super().start()
+            made.append(self)
+            started.set()
+            return ok
+
+    def full(self, rec):
+        raise OSError(errno.ENOSPC, "No space left on device")
+    monkeypatch.setattr(listener, "Listener", Spy)
+    monkeypatch.setattr(pairing, "new_code", lambda: "K7QD2MX9PT")
+    monkeypatch.setattr(pairing.ClusterHome, "add_peer", full)
+    _as(monkeypatch, a)
+    rc = []
+    t = threading.Thread(target=lambda: rc.append(cli.cmd_cluster(
+        ["pair", "--port", "0", "--config", _config(tmp_path)])))
+    t.start()
+    try:
+        assert started.wait(30)
+        (lst,) = made
+        with pytest.raises(ClusterRemoteError, match="could not store the pairing") as e:
+            pair_with(TcpTransport(), "127.0.0.1", lst.port, "K7QD2MX9PT", mine=b.mine())
+        assert e.value.status == Status.E_INTERNAL
+    finally:
+        t.join(60)
+    assert rc == [1]
+    (line,) = capsys.readouterr().err.splitlines()
+    assert line == "error: alpha could not store the pairing: [Errno 28] No space left on device"
+    assert a.home.peers() == [] and b.home.peers() == []
 
 
 def test_the_name_a_mac_is_paired_under_can_be_pinned(make_node, monkeypatch, tmp_path):

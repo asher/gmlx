@@ -3,13 +3,15 @@ the peer store's files. CPU only."""
 from __future__ import annotations
 
 import json
+import logging
 import stat
 import time
 
 import pytest
 
 from gmlx.cluster import identity, pairing
-from gmlx.cluster.errors import ClusterRemoteError, Status
+from gmlx.cluster import protocol as P
+from gmlx.cluster.errors import ClusterLinkError, ClusterRemoteError, Status
 from gmlx.cluster.link import pair_with
 from gmlx.cluster.listener import LOOPBACK
 from gmlx.cluster.transport import TcpTransport
@@ -98,6 +100,50 @@ def test_a_pairing_either_side_refuses_is_stored_on_neither(make_node, monkeypat
     b.settle()
     assert not lst.paired.is_set()
     assert b.home.peers() == [] and a.home.peers() == []
+
+
+def test_a_pairing_the_waiting_mac_cannot_store_is_stored_on_neither(make_node, caplog,
+                                                                     monkeypatch):
+    a, b = make_node("alpha"), make_node("beta")
+    lst = b.listen()
+    lst.expect_pairing(pairing.pair_key("K7QD2MX9PT", b.home.node_id()), time.time() + 600)
+
+    def damaged(rec):
+        raise pairing.PairingError("peers.json is damaged")
+    monkeypatch.setattr(b.home, "add_peer", damaged)
+    with caplog.at_level(logging.INFO, logger="gmlx.cluster.listener"):
+        with pytest.raises(ClusterRemoteError, match="could not store the pairing") as e:
+            pair_with(TcpTransport(), LOOPBACK, lst.port, "K7QD2MX9PT", mine=a.mine())
+        b.settle()
+    assert e.value.status == Status.E_INTERNAL
+    assert not lst.paired.is_set() and "peers.json is damaged" in lst.pair_error
+    assert b.home.peers() == [] and a.home.peers() == []
+    (rec,) = [r for r in caplog.records if r.name == "gmlx.cluster.listener"]
+    assert rec.levelno == logging.WARNING and rec.exc_info is None
+
+
+def test_a_repairing_whose_ok_does_not_go_out_keeps_the_old_record(nodes, monkeypatch):
+    """The waiting Mac stores the pairing before its OK; when the OK
+    cannot be sent, the store is taken back and the record it replaced
+    returns."""
+    a, b = nodes
+    lst = b.listener
+    old = b.home.find("alpha")
+    lst.expect_pairing(pairing.pair_key("K7QD2MX9PT", b.home.node_id()), time.time() + 600)
+    real = lst._send
+
+    def send(conn, frame):
+        if frame.op == P.Op.AUTH | P.REPLY and not frame.meta:
+            conn.hang_up()
+            raise ClusterLinkError("the joiner is gone")
+        real(conn, frame)
+    monkeypatch.setattr(lst, "_send", send)
+    with pytest.raises(ClusterLinkError):
+        pair_with(TcpTransport(), LOOPBACK, lst.port, "K7QD2MX9PT", mine=a.mine())
+    b.settle()
+    assert not lst.paired.is_set()
+    assert [(p.node_id, p.name, p.key) for p in b.home.peers()] == [
+        (old.node_id, old.name, old.key)]
 
 
 def test_pairing_without_a_waiting_code_is_refused(make_node):
