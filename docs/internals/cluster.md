@@ -311,10 +311,15 @@ LOAD's file is looked for by name in
 model, and taken only at the identity the LOAD names. Once the listener
 runs, the server hands the residency pool a `Splits` over the same peer
 store and `cluster.drain_wait_s`, so its cold loads may split (see
-[Pool integration](#pool-integration)). The server's shutdown stops the
-advert, then the listener, which ends every link and frees its caches,
-then the hosting, which unloads the segments left, and last takes the
-`Splits` back from the pool.
+[Pool integration](#pool-integration)). The server's shutdown first
+takes the `Splits` back from the pool, so no new split is made, and
+closes each split the pool holds (`close_splits`): its entry drains, and
+its UNLOADs go out on threads the stop waits for up to `CLOSE_WAIT_S`
+(10 s), so each follower frees its layers at once rather than at its
+keep time. A split a teardown closes, as after `/unload`, closes on the
+same kind of thread, and the process's exit waits for it as well. Then
+the shutdown stops the advert, then the listener, which ends every link
+and frees its caches, then the hosting, which unloads the segments left.
 
 The patch chain adds the cluster's routes (`gmlx/cluster/routes.py`),
 which read the node, why the cluster is off and the config through
@@ -978,7 +983,8 @@ cluster, for a worker kind and for a segment).
   `never`, a path that is not a GGUF, or a setting that keeps the model
   on one Mac (`kept_here`: `stream:`, an explicit drafter, adapters,
   `KV_BITS` or `KV_QUANT_SCHEME` in the build's env, `asr`, an mmproj
-  set in the config, or under `auto` one the folder scan paired) gives
+  set in the config, or under `auto` one the folder scan or a pull
+  paired, which a written entry marks `mmproj_paired`) gives
   None. Under `auto` that setting is logged once per model; under
   `always` it is a `ClusterRefusal`. Otherwise it returns a `Prepared`,
   and under `always` makes the split at once.

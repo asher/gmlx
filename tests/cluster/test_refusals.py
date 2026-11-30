@@ -63,7 +63,7 @@ def test_never_a_file_that_is_not_a_gguf_and_the_automatic_drafter_need_no_line(
     assert splits.prepare(PATH, Spec(cluster=ModelClusterCfg(split="never"))) is None
     assert splits.prepare("/models/big", Spec(cluster=ModelClusterCfg(split="always"))) is None
     prep = splits.prepare(PATH, Spec(speculative=True, speculative_auto=True))
-    assert prep is not None and not prep.tried and not splits.building(PATH)
+    assert prep is not None and not prep.tried and not prep.claimed
     assert caplog.records == []
 
 

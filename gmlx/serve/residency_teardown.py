@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import atexit
 import contextlib
 import threading
+import time
 
 from gmlx.stream.installs import streaming_owner as _streaming_owner
 
@@ -12,9 +14,38 @@ from .residency_types import (SEGMENT_KIND, _Entry, _Scratch, _build_scratch,
                               _log)
 from .residency_workers import _holds_worker
 
+# How long the server's stop, and the process's exit, wait for the splits
+# that still send their UNLOADs.
+CLOSE_WAIT_S = 10.0
+# The threads of those closes, by the id of the split each one closes.
+_CLOSES: dict = {}
+_CLOSES_LOCK = threading.Lock()
+_AT_EXIT: list = []
+
 
 class _Teardown:
     """Teardown of the entries the pool took out, with no _lock held."""
+
+    def close_splits(self, timeout_s: float = CLOSE_WAIT_S) -> bool:
+        """At the server's stop: close every split the pool holds, so each
+        follower frees its layers at once, and wait up to ``timeout_s``
+        for those closes and any a teardown began; False when one is still
+        sending. A closed split's entry drains: no request takes it, and
+        it is torn down once its last one ends."""
+        with self._lock:
+            splits = []
+            for e in self._entries.values():
+                if e.split is None or e.split.closed:
+                    continue
+                splits.append(e.split)
+                if not e.draining:
+                    e.draining = True
+                    self._retire_if_drained(e)
+            if splits:
+                self._publish()
+        for split in splits:
+            close_split_soon(split)
+        return wait_split_closes(timeout_s)
 
     def _teardown_all(self, torn: list, released: list) -> None:
         """Tear down the entries taken out of the pool, with no _lock held:
@@ -129,8 +160,7 @@ class _Teardown:
         if split is not None:
             # Its UNLOADs go out on a thread of their own: a teardown holds
             # the build lock, and a follower's reply never waits on it.
-            threading.Thread(target=_close_split, args=(split,), daemon=True,
-                             name="gmlx-split-close").start()
+            close_split_soon(split)
 
         # Drop any stashed in-memory MTP drafter for this path, or its weights
         # stay referenced after the model is gone.
@@ -252,3 +282,46 @@ def _close_split(split) -> None:
     except Exception:  # noqa: BLE001 - the thread's end
         _log.warning("cluster: the remote segments of a split did not unload",
                      exc_info=True)
+
+
+def close_split_soon(split) -> threading.Thread:
+    """Close ``split`` on a thread of its own, which the server's stop
+    and the process's exit wait for up to CLOSE_WAIT_S
+    (:func:`wait_split_closes`): each follower then frees the layers at
+    once, as an UNLOAD asks, where a link that only drops leaves them for
+    the follower's keep time. A split already closing keeps its thread."""
+    key = id(split)
+
+    def run() -> None:
+        try:
+            _close_split(split)
+        finally:
+            with _CLOSES_LOCK:
+                _CLOSES.pop(key, None)
+
+    with _CLOSES_LOCK:
+        t = _CLOSES.get(key)
+        if t is not None:
+            return t
+        if not _AT_EXIT:
+            _AT_EXIT.append(atexit.register(wait_split_closes))
+        t = threading.Thread(target=run, daemon=True, name="gmlx-split-close")
+        # Started under the lock: a wait never joins a thread not started.
+        _CLOSES[key] = t
+        t.start()
+    return t
+
+
+def wait_split_closes(timeout_s: float = CLOSE_WAIT_S) -> bool:
+    """Wait up to ``timeout_s`` for the split closes in flight; False when
+    one is still sending."""
+    end = time.monotonic() + timeout_s
+    while True:
+        with _CLOSES_LOCK:
+            pending = list(_CLOSES.values())
+        if not pending:
+            return True
+        left = end - time.monotonic()
+        if left <= 0:
+            return False
+        pending[0].join(left)

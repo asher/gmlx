@@ -11,10 +11,11 @@ advertises the listener on the Thunderbolt bridge when
 second server on this Mac or a pairing command, leaves the cluster off in
 this one, with one log line, and the server tries the port again every
 ``RETRY_S`` until it binds. ``gmlx serve --no-cluster`` keeps the cluster
-off. The server's shutdown stops the advert, then the listener, which
-ends every link and frees its caches, then the hosting, which unloads the
-segments left, and takes the splits back from the pool, so no new split
-is made.
+off. The server's shutdown takes the splits back from the pool, so no
+new split is made, and closes each split the pool holds, so its followers
+free their layers at once; then it stops the advert, then the listener,
+which ends every link and frees its caches, then the hosting, which
+unloads the segments left.
 
 The cluster's routes (``gmlx.cluster.routes``) and the ``cluster``
 section of ``/v1/metrics`` read the node this module keeps.
@@ -110,11 +111,29 @@ class ServeNode:
         self._retry.start()
 
     def stop(self) -> None:
-        """Stop the port's retries, the advert, the listener, then the
-        hosting, then take the splits back from the pool; each step runs
-        whatever the one before it raised."""
+        """Take the splits back from the pool, so no new split is made,
+        and close the ones it holds, waiting a bounded time for their
+        UNLOADs (each follower frees its layers at once, where a link that
+        only drops leaves them there for the follower's keep time); then
+        stop the port's retries, the advert, the listener and the hosting.
+        Each step runs whatever the one before it raised."""
+        from gmlx.serve.residency_teardown import CLOSE_WAIT_S
+
         with self._lock:
             self._stop.set()
+        pool = self.pool
+        try:
+            if pool is not None and self.splits is not None and \
+                    getattr(pool, "splits", None) is self.splits:
+                pool.splits = None
+            close = getattr(pool, "close_splits", None)
+            if callable(close) and not close(CLOSE_WAIT_S):
+                _log.warning("cluster: a paired Mac did not answer the unload of its layers "
+                             "within %.0f s; it frees them at its keep time", CLOSE_WAIT_S)
+        finally:
+            self._stop_rest()
+
+    def _stop_rest(self) -> None:
         retry = self._retry
         if retry is not None and retry is not threading.current_thread():
             retry.join(30)
@@ -125,12 +144,7 @@ class ServeNode:
             try:
                 self.listener.stop()
             finally:
-                try:
-                    self.hosting.close()
-                finally:
-                    if self.pool is not None and self.splits is not None and \
-                            getattr(self.pool, "splits", None) is self.splits:
-                        self.pool.splits = None
+                self.hosting.close()
 
 
 def segment_dirs(cfg, model_paths=()) -> list[str]:

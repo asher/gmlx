@@ -115,23 +115,25 @@ class SegmentNoRoom(RuntimeError):
     room check refused."""
 
 
-# Set where the caller waits for a draining entry itself, on a thread of
-# its own: an acquire that meets one raises _Drained to it.
 # The split a cold load of a chat model may take (gmlx.cluster.prepare),
 # read by its build on the acquiring thread.
 building_split: ContextVar[Any] = ContextVar("gmlx_building_split", default=None)
 
+# Set where the caller waits for a draining entry itself, on a thread of
+# its own: an acquire that meets one raises _Drained to it.
 drained_raises: ContextVar[bool] = ContextVar("gmlx_drained_raises",
                                               default=False)
 
 
 class _Drained(Exception):
     """An acquire met a draining entry for its key: it waits on ``gone``
-    with no lock held and tries again."""
+    with no lock held and tries again. ``why`` names a split's broken hop,
+    else the entry drains for a follower's load of its own."""
 
-    def __init__(self, gone: threading.Event):
+    def __init__(self, gone: threading.Event, why: str | None = None):
         super().__init__("the entry is draining")
         self.gone = gone
+        self.why = why
 
 
 class _DrainWait(Exception):

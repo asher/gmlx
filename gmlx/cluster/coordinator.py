@@ -129,6 +129,12 @@ class Split:
     def draining(self) -> bool:
         return any(hop.draining for hop in self.hops)
 
+    def watch_draining(self, fn) -> None:
+        """Call ``fn()`` when a reply of a hop first says its follower
+        drains the segment, on the thread of that request."""
+        for hop in self.hops:
+            hop.link.on_draining = fn
+
     # The end.
 
     def close(self) -> None:

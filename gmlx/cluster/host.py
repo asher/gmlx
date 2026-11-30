@@ -817,6 +817,13 @@ def _row(v, key: str, held: _Held) -> int:
     return v
 
 
+def _size(path: str) -> int | None:
+    try:
+        return os.path.getsize(path)
+    except OSError:
+        return None
+
+
 def resolve_in(dirs) -> Callable[[str, str], str | None]:
     """A resolver for :class:`Hosting`: the file named ``name`` in one of
     ``dirs`` whose identity is ``identity``, or None. A name with a path
@@ -880,8 +887,13 @@ class Hosting:
 
     def __init__(self, listener, pool, resolve: Callable[[str, str], str | None], *,
                  keep_s: float = SEGMENT_KEEP_S):
+        from gmlx.stream.wired_limit import track_wired_limit
+
         from .memory import set_snapshot_store
 
+        # The readers of the landed peer bytes ask whether MLX's wired
+        # limit is raised (memory.landed_wired).
+        track_wired_limit()
         self.listener = listener
         self.pool = pool
         self.resolve = resolve
@@ -994,7 +1006,7 @@ class Hosting:
         if path is None:
             raise SegmentOpError(Status.E_NOT_FOUND,
                                  f"no copy of {name} with that identity on this Mac")
-        coordinates = self._coordinates(s, path)
+        coordinates = self._coordinates(s, identity, path)
         if coordinates is not None:
             raise SegmentOpError(Status.E_COORDINATOR, coordinates)
         spec = _spec(path, identity, start, end, kv_bytes)
@@ -1011,29 +1023,35 @@ class Hosting:
             self.pool.release(entry)
         return self._loaded(req, mid, entry.segment.spec)
 
-    def _coordinates(self, s, path: str) -> str | None:
-        """Why this Mac answers a LOAD of ``path`` from the peer of ``s``
-        E_COORDINATOR, or None: it coordinates a split of the file or
-        serves it whole, or it is making a split of it and its node id is
-        the lower, so of two Macs that start at once the lower node id
-        coordinates."""
+    def _coordinates(self, s, identity: str, path: str) -> str | None:
+        """Why this Mac answers a LOAD of the GGUF of ``identity``, here at
+        ``path``, from the peer of ``s`` E_COORDINATOR, or None: it
+        coordinates a split of that GGUF or serves it whole, from any path
+        and under any name, or it claims it for a split of its own
+        (``Splits.answer_load``), so of two Macs that start at once the
+        lower node id coordinates."""
         from gmlx.serve.residency_types import _WORKER_KINDS, SEGMENT_KIND
+
+        from .identity import file_identity
 
         name = os.path.basename(path)
         real = os.path.realpath(path)
+        size = _size(real)
         for e in list(self.pool.figures.entries):
-            if e.kind in _WORKER_KINDS or e.kind == SEGMENT_KIND or e.draining \
-                    or os.path.realpath(str(e.model_path)) != real:
+            if e.kind in _WORKER_KINDS or e.kind == SEGMENT_KIND or e.draining:
+                continue
+            theirs = os.path.realpath(str(e.model_path))
+            if theirs != real and (_size(theirs) != size or file_identity(theirs) != identity):
                 continue
             return (f"coordinates a split of {name}" if e.split is not None
                     else f"serves {name} whole")
         splits = getattr(self.pool, "splits", None)
-        if splits is None or not splits.building(path):
+        if splits is None:
             return None
-        theirs = s.peer.node_id if s.peer is not None else (s.hello or {}).get("node_id")
-        if theirs and str(theirs) < splits.node_id:
-            return None
-        return f"is making a split of {name}"
+        hello = s.hello or {}
+        theirs = s.peer.node_id if s.peer is not None else hello.get("node_id")
+        peer = s.peer.name if s.peer is not None else hello.get("name")
+        return splits.answer_load(identity, name, theirs, peer)
 
     @staticmethod
     def _loaded(req: Frame, mid: int, spec: SegmentSpec) -> Frame:

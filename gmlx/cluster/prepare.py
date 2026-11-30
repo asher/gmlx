@@ -28,11 +28,17 @@ A pin set at run time (:meth:`Splits.pin`, ``POST /v1/cluster/pin``)
 fixes the Macs, the cuts or both of a model's next loads, which then split
 as under ``always`` unless the model's setting is ``never``.
 
-One coordinator per model: while a split of a file is being made or
-built here, :meth:`Splits.building` names it, and the listener answers a
-peer's LOAD of the same file ``E_COORDINATOR`` when this Mac's node id is
-the lower, so of two Macs that start at once the lower node id wins. A
-Mac that coordinates a split of the file answers it so too
+One coordinator per model, by the GGUF's identity, wherever the file is
+and whatever its name. While a split of a file is being made here, this
+Mac holds a claim on it (:meth:`Splits.building`). A peer's LOAD of the
+same file (:meth:`Splits.answer_load`) is answered ``E_COORDINATOR`` when
+this Mac's node id is the lower; when the peer's is the lower, this Mac
+answers the LOAD, and its own make gives way: its build unloads the hops
+it placed and loads the model as it does without a cluster, naming the
+peer (``SplitYielded``). So of two Macs that start at once the lower node
+id coordinates. From the start of a split's build here, every LOAD of the
+file is answered ``E_COORDINATOR``, whatever the peer's id, as it is by a
+Mac that coordinates a split of the file or serves it whole
 (``gmlx.cluster.host``).
 """
 from __future__ import annotations
@@ -44,8 +50,8 @@ import threading
 import time
 from dataclasses import dataclass, field
 
-from .errors import (ClusterError, ClusterLinkError, ClusterRefusal, ClusterRemoteError,
-                     NeedsPeers, Status)
+from .errors import (ClusterError, ClusterRefusal, ClusterRemoteError, NeedsPeers,
+                     SplitYielded, Status)
 from .placement import KIND_SPLIT, Offer, Pins, Plan, Priced
 
 _log = logging.getLogger(__name__)
@@ -56,7 +62,19 @@ BACKOFF_S = 1.0
 BACKOFF_MAX_S = 30.0
 
 
-__all__ = ["BACKOFF_MAX_S", "BACKOFF_S", "NeedsPeers", "Prepared", "Splits", "kept_here"]
+__all__ = ["BACKOFF_MAX_S", "BACKOFF_S", "NeedsPeers", "Prepared", "SplitYielded", "Splits",
+           "kept_here", "split_env"]
+
+
+def split_env(env, spec) -> dict:
+    """The env window a split's build loads under: ``env``, the model's,
+    with the automatic drafter off and no disk tier for the prefix cache.
+    Its price reads the same window."""
+    out = dict(env or {})
+    if getattr(spec, "speculative_auto", False):
+        out["MLX_VLM_GGUF_SPECULATIVE"] = "0"
+    out["APC_DISK_PATH"] = ""
+    return out
 
 
 def kept_here(spec, env, policy: str) -> tuple[str | None, bool]:
@@ -106,9 +124,19 @@ class Prepared:
     # The Mac that coordinates or serves the model, when one answered so.
     coordinator: str | None = None
     tried: bool = False
-    installed: bool = False
-    # The build's claim on the file (Splits.building), from make to close.
+    # The env window the build loads under, which the price reads too.
+    env: dict | None = None
+    # The make's claim on the file (Splits.building), from make to close.
     claimed: bool = False
+    # A Mac of a lower node id whose LOAD of the file this Mac answered
+    # while it made its own split, which gives way to it.
+    yielded: str | None = None
+    # The split's build started: every LOAD of the file is answered
+    # E_COORDINATOR from here.
+    building: bool = False
+    # The split the load installed, and whether the pool's entry took it.
+    split: object = None
+    taken: bool = False
 
     @property
     def ready(self) -> bool:
@@ -128,6 +156,12 @@ class Prepared:
         """This Mac's segment of the plan, which its load reads alone."""
         return self.plan.segments(self.priced.spec)[0]
 
+    def start_build(self) -> None:
+        """The split's build starts here: from now on every LOAD of the
+        file is answered E_COORDINATOR. Raises SplitYielded when this Mac
+        answered the LOAD of a Mac of a lower node id first."""
+        self.splits._start_build(self)
+
     def install(self, model):
         """Install the split on ``model``, loaded with :meth:`segment`:
         the ``Split`` the pool's entry keeps."""
@@ -137,16 +171,31 @@ class Prepared:
         adapter = adapter_for(self.priced.facts["model_type"])
         if adapter is None:
             raise ClusterRefusal(f"{os.path.basename(self.model_path)} has no cluster adapter")
-        split = coordinator.install(model, adapter, self.plan, self.hops)
-        self.installed = True
-        return split
+        self.split = coordinator.install(model, adapter, self.plan, self.hops)
+        return self.split
+
+    def give_way(self) -> None:
+        """After SplitYielded, with no lock of the pool held: unload the
+        hops this make placed and drop its plan, so the build loads the
+        model as it does without a cluster, with a line naming the Mac it
+        gave way to."""
+        name = os.path.basename(self.model_path)
+        hops, self.hops, self.plan = self.hops, [], None
+        self.coordinator = self.yielded
+        self.declined = f"{self.yielded} is making a split of {name}"
+        for hop in hops:
+            hop.unload()
+        _log.warning("cluster: %s; this Mac loads %s as it does without a cluster",
+                     self.declined, name)
 
     def close(self) -> None:
-        """Unload every hop that no installed split took, and end the
-        build's claim. Called with no lock of the pool held."""
+        """Close every hop no pool entry took, an installed split's too,
+        and end the make's claim. Called with no lock of the pool held."""
         hops: list = []
-        if not self.installed:
+        if not self.taken:
             hops, self.hops = self.hops, []
+            if self.split is not None:
+                self.split.closed = True
         try:
             for hop in hops:
                 hop.unload()
@@ -172,7 +221,8 @@ class Splits:
         self._lock = threading.Lock()
         # A Mac left out: (until, why, the back-off that set it).
         self._down: dict[str, tuple[float, str, float]] = {}
-        self._building: dict[str, int] = {}
+        # The makes that claim a file, by its identity.
+        self._claims: dict[str, list] = {}
         self._said: set = set()
         # Pins set at run time, by the file's real path.
         self._pins: dict[str, Pins] = {}
@@ -204,9 +254,13 @@ class Splits:
             return None
         prep = Prepared(self, str(model_path), policy,
                         pinned if pinned is not None else Pins.of(setting), setting,
-                        drop_vision=drop_vision)
+                        drop_vision=drop_vision, env=split_env(env, spec))
         if policy == "always":
-            self.make(prep, None)
+            try:
+                self.make(prep, None)
+            except BaseException:
+                prep.close()
+                raise
         return prep
 
     def _say_once(self, model_path, key, line: str) -> None:
@@ -250,31 +304,67 @@ class Splits:
 
     # One coordinator per model.
 
-    def building(self, model_path) -> bool:
-        """Whether a split of ``model_path``, the file wherever it is
-        linked from, is being made or built here."""
+    def building(self, identity: str | None) -> bool:
+        """Whether a split of the GGUF of ``identity`` is being made or
+        built here."""
         with self._lock:
-            return bool(self._building.get(os.path.realpath(str(model_path))))
+            return bool(identity) and bool(self._claims.get(identity))
+
+    def answer_load(self, identity: str, name: str, theirs, peer: str | None) -> str | None:
+        """Why this Mac answers a LOAD of the GGUF of ``identity`` from the
+        Mac ``peer`` of node id ``theirs`` E_COORDINATOR, from its claims,
+        or None. A split of it whose build started here: always. One being
+        made here: when this Mac's node id is the lower; else every make
+        of the file here gives way to the peer (``SplitYielded``), and the
+        LOAD is answered."""
+        with self._lock:
+            claims = list(self._claims.get(identity, ()))
+            if not claims:
+                return None
+            if any(p.building for p in claims):
+                return f"coordinates a split of {name}"
+            if not theirs or str(theirs) >= self.node_id:
+                return f"is making a split of {name}"
+            for p in claims:
+                if p.yielded is None:
+                    p.yielded = peer or "a Mac of a lower node id"
+        return None
+
+    def _start_build(self, prep: Prepared) -> None:
+        with self._lock:
+            if prep.yielded is not None:
+                raise SplitYielded(prep.yielded)
+            prep.building = True
 
     def _begin(self, prep: Prepared) -> None:
-        key = os.path.realpath(prep.model_path)
         with self._lock:
-            self._building[key] = self._building.get(key, 0) + 1
+            self._claims.setdefault(prep.identity, []).append(prep)
             prep.claimed = True
 
     def _end(self, prep: Prepared) -> None:
-        key = os.path.realpath(prep.model_path)
         with self._lock:
             if not prep.claimed:
                 return
             prep.claimed = False
-            n = self._building.get(key, 0) - 1
-            if n > 0:
-                self._building[key] = n
-            else:
-                self._building.pop(key, None)
+            claims = self._claims.get(prep.identity, [])
+            if prep in claims:
+                claims.remove(prep)
+            if not claims:
+                self._claims.pop(prep.identity, None)
 
     # The split.
+
+    def none_up(self, prep: Prepared) -> bool:
+        """Whether no paired Mac is up, as far as this Mac knows with no
+        network: none is paired, or each is in its back-off. Then the
+        split is not tried, with one line naming why."""
+        skipped: list[str] = []
+        if self._up(prep.pins, skipped):
+            return False
+        prep.tried = True
+        prep.declined = "; ".join(skipped)
+        self._not_split(prep)
+        return True
 
     def make(self, prep: Prepared, short: str | None) -> None:
         """Make the split of ``prep`` with no lock held: plan it over the
@@ -282,25 +372,29 @@ class Splits:
         why the whole model does not fit this Mac. Leaves ``prep.plan`` and
         ``prep.hops``, or ``prep.declined``. Raises ClusterRefusal under
         ``always`` for a split that cannot be made, unless another Mac
-        coordinates the model."""
+        coordinates the model. With no paired Mac up it neither prices
+        the model nor claims the file."""
         from . import placement
         from .identity import gguf_identity
 
         if prep.tried:
             return
+        if self.none_up(prep):
+            return
         prep.tried = True
-        self._begin(prep)
         name = os.path.basename(prep.model_path)
         skipped: list[str] = []
+        prep.identity = gguf_identity(prep.model_path)
+        self._begin(prep)
         try:
             if prep.priced is None:
                 s = prep.setting
                 prep.priced = placement.price_for(prep.model_path, ctx=getattr(s, "ctx", None),
-                                                  width=getattr(s, "width", None))
+                                                  width=getattr(s, "width", None),
+                                                  env=prep.env)
             if prep.priced.refusal is not None:
                 prep.declined = prep.priced.refusal
             else:
-                prep.identity = gguf_identity(prep.model_path)
                 self._plan_and_load(prep, short, skipped)
         except ClusterError as e:
             prep.declined = str(e)
@@ -318,17 +412,22 @@ class Splits:
             _log.warning("cluster: %s; this Mac loads %s as it does without a cluster",
                          prep.declined, name)
             return
-        why = "; ".join([*skipped, prep.declined or "no split fits"])
-        prep.declined = why
+        prep.declined = "; ".join([*skipped, prep.declined or "no split fits"])
+        self._not_split(prep)
+
+    def _not_split(self, prep: Prepared) -> None:
+        """The line of a split that cannot be made, or under ``always``
+        its ClusterRefusal."""
+        name = os.path.basename(prep.model_path)
         if prep.policy == "always":
-            raise ClusterRefusal(f"cluster: always cannot split {name}: {why}")
+            raise ClusterRefusal(f"cluster: always cannot split {name}: {prep.declined}")
         _log.warning("cluster: %s is not split (%s); it loads as it does without a cluster",
-                     name, why)
+                     name, prep.declined)
 
     def _plan_and_load(self, prep: Prepared, short: str | None, skipped: list) -> None:
         from . import placement
 
-        peers = self._peers(prep.pins)
+        peers = self._up(prep.pins, skipped)
         local = Offer(self.name, placement.local_room_bytes(), local=True, node_id=self.node_id)
         while True:
             links: dict = {}
@@ -366,6 +465,28 @@ class Splits:
             peers = [p for p in peers if p.name in pins.nodes[1:]]
         return peers
 
+    def _up(self, pins: Pins | None, skipped: list) -> list:
+        """The Macs of :meth:`_peers` that are up as far as this Mac knows,
+        with no network: each one in its back-off, or with no address on
+        record, is left out with its line in ``skipped``, and with none
+        paired the line says so."""
+        now = self._clock()
+        up: list = []
+        for peer in self._peers(pins):
+            with self._lock:
+                down = self._down.get(peer.name)
+            if down is not None and down[0] > now:
+                skipped.append(f"{peer.name} is left out: down ({down[1]}), tried again in "
+                               f"{math.ceil(down[0] - now)} s")
+            elif not peer.host or not peer.port:
+                skipped.append(f"{peer.name} is left out: no address on record; pair again")
+            else:
+                up.append(peer)
+        if not up and not skipped:
+            skipped.append("no pinned Mac is paired" if pins is not None and pins.nodes
+                           else "no Mac is paired")
+        return up
+
     def _reach(self, peer, skipped: list):
         """``(link, offer)`` of a paired Mac that is up, else None with the
         line saying why in ``skipped``. A Mac that cannot be reached is not
@@ -375,16 +496,8 @@ class Splits:
         from .link import open_link
         from .placement import peer_offer
 
-        now = self._clock()
         with self._lock:
             down = self._down.get(peer.name)
-        if down is not None and down[0] > now:
-            skipped.append(f"{peer.name} is left out: down ({down[1]}), tried again in "
-                           f"{math.ceil(down[0] - now)} s")
-            return None
-        if not peer.host or not peer.port:
-            skipped.append(f"{peer.name} is left out: no address on record; pair again")
-            return None
         mine = {**node_info(self.node_id, self.name), "port": self.ccfg.port}
         try:
             link = open_link(self.transport, peer.host, peer.port, peer=peer, mine=mine,
@@ -426,7 +539,7 @@ class Splits:
             try:
                 out[i] = load(links[p.node], identity=prep.identity, file=name,
                               start=p.start, end=p.end, kv_bytes=int(p.kv_bytes))
-            except (ClusterLinkError, ClusterRemoteError) as e:
+            except Exception as e:  # noqa: BLE001 - that Mac is left out of the plan
                 errors[i] = e
         threads = [threading.Thread(target=one, args=(i, p), daemon=True,
                                     name=f"gmlx-split-load-{p.node}")

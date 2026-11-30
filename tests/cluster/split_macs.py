@@ -22,6 +22,8 @@ from gmlx.serve.residency import _ResidencyPool, _RuntimeProxy
 from test_residency import GB, _FakeOriginal
 
 PROMPT = [[5, 9, 30, 41, 7, 60, 12]]
+# Why a dense model can never fit a Mac, as the pool's static check says.
+WONT = "its weights, 1000.0 GB, exceed this Mac's working budget of 64.0 GB"
 DECODE = [[[11]], [[19]]]
 
 # The env a build's load runs under, as the stock load reads it.
@@ -54,7 +56,8 @@ class Mac:
         self.node = node
         self.loads: list = []
         self.proxy = _RuntimeProxy(_FakeOriginal())
-        footprints = footprints or {}
+        # The bytes in GB a whole load of each path holds, 1 by default.
+        self.footprints = dict(footprints or {})
 
         def stock_get(model_path, adapter_path, *, model_kind="auto"):
             from gmlx.serve import bridge_vlm
@@ -72,7 +75,7 @@ class Mac:
 
         self.pool = _ResidencyPool(
             self.proxy, stock_get, lambda: True, int(budget_gb * GB), (),
-            footprint_fn=lambda p: int(footprints.get(p, 1) * GB))
+            footprint_fn=lambda p: int(self.footprints.get(p, 1) * GB))
         self.hosting = Hosting(node.listener, self.pool, resolve_in(list(dirs)))
         self.splits = Splits(node.home, ClusterCfg(name=node.name, port=node.listener.port),
                              name=node.name)
@@ -91,6 +94,14 @@ class Mac:
                 e.split.close()
         self.pool.clear()
         self.hosting.close()
+
+
+def wont_fit(monkeypatch, *macs):
+    """The whole model can never fit these Macs, as the pool's check
+    before any drain or eviction finds it (``_wont_fit``); whatever loads
+    after the decision passes the gate, a whole load as well."""
+    for mac in macs:
+        monkeypatch.setattr(mac.pool, "_wont_fit", lambda *a, **k: WONT)
 
 
 def pair_both(a, b):

@@ -9,7 +9,7 @@ from collections import OrderedDict
 from typing import Any, Callable
 
 import gmlx.load.loadlog as loadlog
-from gmlx.cluster.errors import NeedsPeers
+from gmlx.cluster.errors import NeedsPeers, SplitYielded
 
 from .capacity import DrainDeferred, LoadDeferred, _defer
 from .residency_build import _clear_table_step
@@ -126,15 +126,19 @@ class _PoolCore:
             return self._acquire(model_path, adapter_path, model_kind, ttl=ttl,
                                  cache_key_extra=cache_key_extra, env=env,
                                  build_spec=build_spec, loaded_as=loaded_as)
-        except _Drained:
+        except _Drained as d:
             self._hit("drained")
             if drained_raises.get():
                 raise
+            name = os.path.basename(str(model_path))
+            if d.why:
+                raise DrainDeferred(
+                    f"model load deferred: {name} is torn down: a hop of its split "
+                    f"broke ({d.why}). Retry: the next load plans the split "
+                    "again.") from None
             raise DrainDeferred(
-                f"model load deferred: "
-                f"{os.path.basename(str(model_path))} is draining "
-                "for a load on another Mac it is split across. Retry "
-                "when it is unloaded.") from None
+                f"model load deferred: {name} is draining for a load on another "
+                "Mac it is split across. Retry when it is unloaded.") from None
 
     def _acquire(self, model_path, adapter_path, model_kind, *,
                  ttl=None, cache_key_extra=(), env=None, build_spec=None,
@@ -190,22 +194,37 @@ class _PoolCore:
         # The room the drains hold for this load until its eviction, in a
         # box its attempts and waits share.
         drained = [0]
+        whole = incoming
         # The split this load may take, before any lock: under
         # cluster: always it is made now, and its remote segments load.
+        # A refused make ends its own claim.
         prep = self._prepare_split(model_path, model_kind, build_spec, env)
-        if prep is not None and prep.ready:
-            incoming = self._split_incoming(prep)
-        token = building_split.set(prep)
+        token = None
         try:
+            if prep is not None and not prep.tried:
+                # A dense model that can never fit here splits before any
+                # drain or eviction, which then cover only this Mac's share.
+                why = self._wont_fit(model_path, file_bytes, env, build_spec)
+                if why is not None:
+                    self._hit("split")
+                    prep.splits.make(prep, why)
+            if prep is not None and prep.ready:
+                incoming = self._split_incoming(prep)
+            token = building_split.set(prep)
             # Every wait of the load shares one deadline. A measure that
             # finds the room busy segments or peer snapshots hold takes it
             # and leaves the build lock and the worker reservation; the
-            # load waits with no lock held and starts again. A build that
-            # finds the model does not fit leaves them the same way, and
-            # the split is made with no lock held before it builds again.
+            # load waits with no lock held and starts again. A MoE build
+            # whose resident set does not fit leaves them the same way,
+            # and the split is made with no lock held before it builds
+            # again; the make spends none of the deadline. A split that
+            # gives way to a Mac of a lower node id unloads its hops and
+            # builds the model as it does without a cluster.
             with self._deadline_scope():
                 while True:
                     try:
+                        if prep is not None and prep.ready and prep.yielded is not None:
+                            raise SplitYielded(prep.yielded)
                         return self._cold_load(
                             cache_key, model_path, adapter_path, model_kind,
                             file_bytes, incoming, ttl=ttl, env=env,
@@ -215,11 +234,17 @@ class _PoolCore:
                         self._wait_drain(w, incoming, model_path, drained)
                     except NeedsPeers as w:
                         self._hit("split")
+                        t0 = time.monotonic()
                         prep.splits.make(prep, w.short)
+                        self._extend_deadline(time.monotonic() - t0)
                         if prep.ready:
                             incoming = self._split_incoming(prep)
+                    except SplitYielded:
+                        prep.give_way()
+                        incoming = whole
         finally:
-            building_split.reset(token)
+            if token is not None:
+                building_split.reset(token)
             try:
                 if prep is not None:
                     prep.close()
@@ -369,6 +394,8 @@ class _PoolCore:
                     except BaseException:
                         self._teardown(entry, late)
                         raise
+                    if entry.split is not None:
+                        self._watch_split(entry)
                     with self._lock:
                         self._hit("insert")
                         entry.lora = lora

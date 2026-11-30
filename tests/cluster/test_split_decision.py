@@ -1,14 +1,18 @@
 """The split decision of a cold load, in order: a model that fits loads
-here; an explicit ``stream:`` streams; a model that does not fit splits
-over the paired Macs that are up, ahead of the expert streaming it would
-take; and with no split to make it loads as today, with a line saying why.
-The splits are real: the follower loads its segment over a link, and the
-split model's logits equal the whole model's. CPU only: the link is
-loopback and the GGUF is minted for the test."""
+here; an explicit ``stream:`` streams; a dense model over this Mac's
+working budget splits over the paired Macs that are up before any drain
+or eviction, and a MoE ahead of the expert streaming it would take; a
+model short only of the room free now defers or reclaims as it does
+without a cluster; and with no split to make it loads as today, with a
+line saying why. The splits are real: the follower loads its segment
+over a link, and the split model's logits equal the whole model's. CPU
+only: the link is loopback and the GGUF is minted for the test."""
 from __future__ import annotations
 
 import logging
 import os
+import threading
+import time
 from types import SimpleNamespace
 
 import pytest
@@ -20,13 +24,14 @@ from gmlx.cluster.identity import gguf_identity
 from gmlx.cluster.placement import local_kv_costs, price_for
 from gmlx.config import ModelClusterCfg
 from gmlx.serve import capacity
-from split_macs import Mac, Spec, drive, pair_both, segments, whole_logits
+from gmlx.serve.residency_types import _DrainWait, building_split
+from split_macs import Mac, Spec, drive, pair_both, segments, whole_logits, wont_fit
 from test_loader_api import _mint_tiny_llama
+from test_residency import GB
 
 pytestmark = pytest.mark.host_gb(64)
 
 PINNED = ModelClusterCfg(cuts=(2,))
-SHORT = "the measured room is 3.0 GB short"
 
 
 @pytest.fixture(scope="module")
@@ -49,13 +54,11 @@ def macs(make_node, gguf):
 
 
 @pytest.fixture
-def short(monkeypatch):
-    """The whole model does not fit this Mac, as the build's gate measures
-    it; whatever loads after the decision passes the gate."""
-    from gmlx.serve import residency_build
-
-    monkeypatch.setattr(residency_build._ChatBuild, "_short_text",
-                        lambda self, gate_bytes, model_path: SHORT)
+def short(macs, monkeypatch):
+    """The whole model can never fit alpha, as its check before any drain
+    or eviction finds; whatever loads after the decision passes the
+    gate."""
+    wont_fit(monkeypatch, macs.alpha)
 
 
 def _split_runs_whole(m, entry):
@@ -233,3 +236,256 @@ def test_under_always_a_split_that_cannot_be_made_is_refused(macs, caplog):
                        r"beta is left out: down \("):
         m.alpha.acquire(m.path, Spec(cluster=ModelClusterCfg(split="always")))
     assert m.alpha.loads == []
+
+
+# A dense model over the working budget, and one short of room right now.
+
+# 1000 GiB of weights over a working budget of 64 GiB, in GB.
+WONT_HERE = "its weights, 1073.7 GB, exceed this Mac's working budget of 68.7 GB"
+
+
+def test_the_static_check_names_a_dense_model_over_the_working_budget(macs, monkeypatch):
+    """The check before any drain or eviction: a dense GGUF whose weights
+    exceed the working budget, which the gate refuses whatever is
+    resident. A model within it, an explicit stream, a MoE and the
+    overcommit switch leave the decision to the build."""
+    pool, path = macs.alpha.pool, macs.path
+    experts = [0]
+    monkeypatch.setattr(capacity, "working_budget_bytes", lambda: 64 * GB)
+    monkeypatch.setattr(capacity, "streamed_expert_bytes", lambda *a, **k: experts[0])
+    assert pool._wont_fit(path, 1000 * GB, None, Spec()) == WONT_HERE
+    assert pool._wont_fit(path, 32 * GB, None, Spec()) is None
+    assert pool._wont_fit(path, 1000 * GB, None, Spec(stream="experts")) is None
+    assert pool._wont_fit("/models/big", 1000 * GB, None, Spec()) is None
+    experts[0] = 900 * GB
+    assert pool._wont_fit(path, 1000 * GB, None, Spec()) is None
+    experts[0] = 0
+    monkeypatch.setenv("GMLX_OVERCOMMIT", "1")
+    assert pool._wont_fit(path, 1000 * GB, None, Spec()) is None
+
+
+@pytest.fixture
+def other(tmp_path_factory):
+    """Another model, of two layers, to sit idle in alpha's pool."""
+    path = tmp_path_factory.mktemp("other") / "other.gguf"
+    _mint_tiny_llama(str(path), q8_0=True, untied=True, layers=2)
+    return str(path)
+
+
+def test_a_dense_model_over_the_working_budget_splits_before_any_eviction(
+        macs, other, monkeypatch, caplog):
+    """Its whole footprint would evict every idle model here and still be
+    refused: the split is decided first, and the eviction then makes room
+    for this Mac's layers alone, which the idle model leaves."""
+    m = macs
+    caplog.set_level(logging.INFO)
+    monkeypatch.setattr(capacity, "working_budget_bytes", lambda: 64 * GB)
+    idle = m.alpha.acquire(other, Spec())
+    assert idle.split is None
+    m.alpha.footprints[m.path] = 1000
+    seen: list = []
+    real = m.alpha.splits.make
+
+    def make(prep, short):
+        seen.append((short, m.alpha.pool._in_pool(idle)))
+        return real(prep, short)
+
+    monkeypatch.setattr(m.alpha.splits, "make", make)
+    entry = m.alpha.acquire(m.path, Spec(cluster=PINNED))
+    assert entry.split is not None and entry.split.plan.cuts == (2,)
+    assert seen == [(WONT_HERE, True)]
+    assert m.alpha.pool._in_pool(idle) and not idle.gone.is_set()
+    assert "cluster: tiny.gguf is split over alpha, beta, cut at layer 2" in caplog.text
+    _split_runs_whole(m, entry)
+
+
+@pytest.fixture
+def room(monkeypatch):
+    """The measured gate defers alpha's whole build (LoadDeferred, 3 GB
+    short) while ``room['short']``; a ready split's build always passes.
+    Short right now, not too big for this Mac."""
+    state = {"short": True}
+
+    def gate(weight_bytes, model_id, **kw):
+        prep = building_split.get()
+        # Alpha's own build only: beta's segment loads run on their own
+        # threads in this process and see a gate with room.
+        own = not threading.current_thread().name.startswith("gmlx-segment-load")
+        if own and state["short"] and not (prep is not None and prep.ready):
+            e = capacity.LoadDeferred("model load deferred: resident models are "
+                                      "pinned or busy. Retry when a slot frees")
+            e.short_bytes = 3e9
+            raise e
+
+    monkeypatch.setattr(capacity, "preload_gate", gate)
+    return state
+
+
+def test_a_dense_model_short_of_room_right_now_defers_as_without_a_cluster(macs, room):
+    m = macs
+    with pytest.raises(capacity.LoadDeferred):
+        m.alpha.acquire(m.path, Spec(cluster=PINNED))
+    assert segments(m.beta) == [] and m.alpha.loads == []
+    room["short"] = False                  # the room frees, as for the retry
+    entry = m.alpha.acquire(m.path, Spec(cluster=PINNED))
+    assert entry.split is None and m.alpha.loads[-1].split is None
+    assert segments(m.beta) == []
+
+
+def test_the_pools_reclaim_covers_a_short_gate_before_any_split(macs, room, monkeypatch):
+    """The gate's drain step finds peer bytes that cover the shortfall and
+    takes them, so the next measure passes and the model loads whole."""
+    m = macs
+    reclaimed: list = []
+    made: list = []
+
+    def drain(short, why, *, retried=True):
+        reclaimed.append(short)
+        room["short"] = False
+        raise _DrainWait([], taken=int(short))
+
+    monkeypatch.setattr(m.alpha.pool, "_drain_measured", drain)
+    real = m.alpha.splits.make
+    monkeypatch.setattr(m.alpha.splits, "make",
+                        lambda prep, short: (made.append(short), real(prep, short))[1])
+    entry = m.alpha.acquire(m.path, Spec(cluster=PINNED))
+    assert entry.split is None and reclaimed == [3_000_000_000] and made == []
+    assert segments(m.beta) == []
+
+
+@pytest.mark.parametrize("why", ["none paired", "backed off"])
+def test_with_no_mac_up_a_model_over_the_budget_is_refused_as_today_with_one_line(
+        make_node, gguf, monkeypatch, caplog, why):
+    """No Mac up as far as this Mac knows with no network: the model is
+    neither priced nor claimed, one line says why, and the load ends as
+    it does without a cluster."""
+    from gmlx.cluster import placement
+
+    folder = os.path.dirname(gguf[0])
+    a = make_node("alpha")
+    if why == "none paired":
+        a.listen()
+        alpha = Mac(a, [folder], footprints={gguf[0]: 1000})
+        beta = None
+    else:
+        b = make_node("beta")
+        pair_both(a, b)
+        alpha = Mac(a, [folder], footprints={gguf[0]: 1000})
+        beta = Mac(b, [folder])
+        alpha.splits._down["beta"] = (time.monotonic() + 600, "the connection was refused",
+                                      1.0)
+    try:
+        monkeypatch.setattr(capacity, "working_budget_bytes", lambda: 64 * GB)
+        priced: list = []
+        real = placement.price_for
+        monkeypatch.setattr(placement, "price_for",
+                            lambda *a, **k: (priced.append(a), real(*a, **k))[1])
+        alpha.pool.splits = None
+        with pytest.raises(Exception) as today:
+            alpha.acquire(gguf[0], Spec())
+        alpha.pool.splits = alpha.splits
+        caplog.set_level(logging.INFO)
+        with pytest.raises(type(today.value)) as got:
+            alpha.acquire(gguf[0], Spec())
+        assert str(got.value) == str(today.value)
+        assert priced == [] and alpha.splits._claims == {}
+        lines = [r.getMessage() for r in caplog.records if "is not split" in r.getMessage()]
+        said = ("no Mac is paired" if why == "none paired"
+                else "beta is left out: down (the connection was refused), tried again in ")
+        assert len(lines) == 1 and lines[0].startswith(f"cluster: tiny.gguf is not split ({said}")
+        assert lines[0].endswith("; it loads as it does without a cluster")
+    finally:
+        alpha.close()
+        if beta is not None:
+            beta.close()
+
+
+def test_a_mac_whose_load_fails_any_way_is_left_out(macs, short, monkeypatch, caplog):
+    """A load that raises on a Mac's link, whatever the error, leaves that
+    Mac out of the plan, as a refusal does."""
+    from gmlx.cluster import hop
+
+    m = macs
+    caplog.set_level(logging.INFO)
+
+    def fails(*a, **k):
+        raise RuntimeError("the reply could not be read")
+
+    monkeypatch.setattr(hop, "load", fails)
+    entry = m.alpha.acquire(m.path, Spec(cluster=PINNED))
+    assert entry.split is None and m.alpha.loads[-1].split is None
+    line = next(r.getMessage() for r in caplog.records
+                if r.getMessage().startswith("cluster: tiny.gguf is not split ("))
+    assert "beta is left out: the reply could not be read" in line, line
+
+
+def test_the_make_of_a_split_spends_none_of_the_loads_deadline(macs, streams, monkeypatch):
+    """A MoE whose keep check fails makes its split between two builds:
+    the second build's waits get the deadline the make left them."""
+    from gmlx.serve import residency_pool
+
+    m = macs
+    pool = m.alpha.pool
+    skew = [0.0]
+    clock = residency_pool.time.monotonic
+    monkeypatch.setattr(residency_pool, "time",
+                        SimpleNamespace(monotonic=lambda: clock() + skew[0]))
+    ends: list = []
+    cold = pool._cold_load
+
+    def cold_load(*a, **k):
+        ends.append(pool._scope_end())
+        return cold(*a, **k)
+
+    monkeypatch.setattr(pool, "_cold_load", cold_load)
+    real = m.alpha.splits.make
+
+    def make(prep, short):
+        skew[0] += 100.0                    # the make took 100 s
+        return real(prep, short)
+
+    monkeypatch.setattr(m.alpha.splits, "make", make)
+    entry = m.alpha.acquire(m.path, Spec(cluster=PINNED))
+    assert entry.split is not None and streams == [] and len(ends) == 2
+    assert ends[1] - ends[0] >= 100.0
+
+
+def test_an_inherited_kv_bits_prices_the_split_at_the_caches_it_makes(macs, short,
+                                                                       monkeypatch):
+    """KV_BITS and an automatic drafter's MLX_VLM_GGUF_SPECULATIVE=1 in the
+    server's environment: the split's build turns the drafter off, so its
+    caches are packed, and its price reads the same env window."""
+    m = macs
+    monkeypatch.setenv("KV_BITS", "8")
+    monkeypatch.setenv("MLX_VLM_GGUF_SPECULATIVE", "1")
+    entry = m.alpha.acquire(m.path, Spec(cluster=PINNED, speculative=True,
+                                         speculative_auto=True))
+    assert entry.split is not None
+    assert m.alpha.loads[-1].env["MLX_VLM_GGUF_SPECULATIVE"] == "0"
+    built = local_kv_costs(price_for(m.path, env={"MLX_VLM_GGUF_SPECULATIVE": "0",
+                                                  "APC_DISK_PATH": ""}).costs, 2)
+    assert capacity.boot_kv_costs(m.path) == built
+    # Priced with the drafter on, as the environment alone reads, every
+    # layer's cache is fp16.
+    assert local_kv_costs(price_for(m.path).costs, 2) != built
+
+
+def test_with_no_mac_up_a_moe_streams_its_experts_unpriced_with_one_line(
+        macs, streams, monkeypatch, caplog):
+    """beta is in its back-off: the build that would stream the experts
+    raises no NeedsPeers, and the model is neither priced nor tried."""
+    from gmlx.cluster import placement
+
+    m = macs
+    caplog.set_level(logging.INFO)
+    m.alpha.splits._down["beta"] = (time.monotonic() + 600, "the connection was refused", 1.0)
+    priced: list = []
+    real = placement.price_for
+    monkeypatch.setattr(placement, "price_for",
+                        lambda *a, **k: (priced.append(a), real(*a, **k))[1])
+    entry = m.alpha.acquire(m.path, Spec(cluster=PINNED))
+    assert entry.split is None and segments(m.beta) == []
+    assert streams == [(m.path, "the experts do not fit")] and priced == []
+    lines = [r.getMessage() for r in caplog.records if "is not split" in r.getMessage()]
+    assert len(lines) == 1, lines
+    assert "beta is left out: down (the connection was refused), tried again in " in lines[0]

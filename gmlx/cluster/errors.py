@@ -130,3 +130,15 @@ class NeedsPeers(Exception):
     def __init__(self, short: str):
         super().__init__(short)
         self.short = short
+
+
+class SplitYielded(Exception):
+    """Raised by a split's build when this Mac answered the LOAD of a Mac
+    of a lower node id that is making a split of the same model: the
+    acquire unloads this Mac's hops with no lock held and loads the model
+    as it does without a cluster (``gmlx.cluster.prepare``). Not a
+    ClusterError: nothing failed."""
+
+    def __init__(self, coordinator: str):
+        super().__init__(coordinator)
+        self.coordinator = coordinator

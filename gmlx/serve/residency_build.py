@@ -9,7 +9,7 @@ from .residency_footprint import (_decode_feeder_of, _drafter_bytes,
                                   _plain_footprint, _prefill_ring_of,
                                   _stamp_apc_mode, _stamp_boot_kv_costs,
                                   _streamed_shares, text_adapter_bytes)
-from gmlx.cluster.errors import NeedsPeers
+from gmlx.cluster.errors import NeedsPeers, SplitYielded
 
 from .residency_types import (_Entry, _Scratch, _build_scratch, _log,
                               building_split)
@@ -205,6 +205,8 @@ class _ChatBuild:
             getattr(build_spec, "stream", None) in ("cpu", "experts"))
         prep = building_split.get()
         if prep is not None and prep.ready:
+            if prep.yielded is not None:
+                raise SplitYielded(prep.yielded)
             _clear_table_step(model_path)
             return self._build_split(cache_key, model_path, adapter_path, model_kind,
                                      prep, ttl=ttl, env=env, build_spec=build_spec)
@@ -256,15 +258,15 @@ class _ChatBuild:
                 elif self._tables_for_memory(model_path,
                                              gate_bytes + adapter_bytes, env):
                     gate_bytes = _plain_footprint(model_path, footprint, env)
-            # A model that does not fit splits across the paired Macs, ahead
-            # of the expert streaming or the deferral it takes without them:
-            # the acquire makes the split with no lock held, and builds again.
+            # A MoE whose resident set does not fit splits across the
+            # paired Macs that are up, ahead of the expert streaming it
+            # takes without them: the acquire makes the split with no lock
+            # held, and builds again. A dense model that can never fit
+            # here was split before the eviction (``_wont_fit``).
             prep = building_split.get()
-            if prep is not None and not prep.tried:
-                short = (f"its resident set does not fit ({for_memory})" if for_memory
-                         else self._short_text(gate_bytes + adapter_bytes, model_path))
-                if short:
-                    raise NeedsPeers(short)
+            if (for_memory and prep is not None and not prep.tried
+                    and not prep.splits.none_up(prep)):
+                raise NeedsPeers(f"its resident set does not fit ({for_memory})")
             if for_memory:
                 # Priced and gated as a stream build; the install streams
                 # the experts without trying the wire.
@@ -308,15 +310,32 @@ class _ChatBuild:
             for_memory=for_memory, guarded=guarded, ttl=ttl, env=env,
             build_spec=build_spec)
 
-    def _short_text(self, gate_bytes, model_path) -> str | None:
-        """Why the plain build's gate defers the model, or None when it
-        passes: the measured room it is short."""
-        short = self._gate_short(gate_bytes, model_path)
-        if short is None:
+    def _wont_fit(self, model_path, footprint, env=None, build_spec=None) -> str | None:
+        """Why a plain build of a dense model can never fit this Mac, or
+        None: its weights, less the tables the table step reads from the
+        file, exceed the working budget, which the gate refuses outright
+        (``capacity.over_budget``). A model that is short only of the room
+        free now defers as it does without a cluster, and a MoE splits
+        where its keep check fails, under the build lock."""
+        from gmlx.stream.table_stream import stream_ple_env
+
+        from .capacity import (deferred_table_bytes, over_budget, streamed_expert_bytes,
+                               streamed_table_bytes)
+
+        if (getattr(build_spec, "stream", None) is not None
+                or not (isinstance(model_path, str) and model_path.endswith(".gguf"))
+                or streamed_expert_bytes(model_path)):
             return None
-        if short <= 0:
-            return "it does not fit the measured room"
-        return f"the measured room is {short / 1e9:.1f} GB short"
+        gate_bytes = (_plain_footprint(model_path, footprint, env)
+                      + text_adapter_bytes(build_spec))
+        if stream_ple_env(env) != "0":
+            gate_bytes -= max(0, streamed_table_bytes(model_path)
+                              - deferred_table_bytes(model_path, env=env))
+        budget = over_budget(gate_bytes)
+        if budget is None:
+            return None
+        return (f"its weights, {gate_bytes / 1e9:.1f} GB, exceed this Mac's working "
+                f"budget of {budget / 1e9:.1f} GB")
 
     def _build_split(self, cache_key, model_path, adapter_path, model_kind, prep,
                      *, ttl=None, env=None, build_spec=None) -> _Entry:
@@ -329,16 +348,19 @@ class _ChatBuild:
         under ``cluster: always`` so is an mmproj its folder paired."""
         import dataclasses
 
+        from gmlx.cluster.prepare import split_env
+
+        # From here every LOAD of the file is answered E_COORDINATOR, or
+        # this Mac gives way to the lower node id whose LOAD it answered.
+        prep.start_build()
         name = os.path.basename(str(model_path))
-        env = dict(env or {})
         if getattr(build_spec, "speculative_auto", False):
             _log.warning("[mtp] %s: the automatic drafter is left out of the split",
                          model_path)
-            env["MLX_VLM_GGUF_SPECULATIVE"] = "0"
-        if env.get("APC_DISK_PATH") or os.environ.get("APC_DISK_PATH"):
+        if (env or {}).get("APC_DISK_PATH") or os.environ.get("APC_DISK_PATH"):
             _log.warning("cluster: the prefix cache of split %s keeps no disk tier: its "
                          "shards carry no split", name)
-        env["APC_DISK_PATH"] = ""
+        env = split_env(env, build_spec)
         if prep.drop_vision and getattr(build_spec, "mmproj", None):
             _log.warning("cluster: %s splits without vision: cluster: always leaves out "
                          "the mmproj its folder paired", name)
@@ -598,7 +620,7 @@ class _ChatBuild:
         )
         if prep is not None:
             # The entry owns the hops from here: its teardown unloads them.
-            prep.installed = True
+            prep.taken = True
         return entry
 
     @staticmethod

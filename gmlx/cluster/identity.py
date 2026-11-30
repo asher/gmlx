@@ -238,6 +238,33 @@ def gguf_identity(path: str) -> str:
     return h.hexdigest()
 
 
+# The identities read by file_identity, by real path: (size, mtime, identity).
+_KNOWN: dict = {}
+_KNOWN_MOST = 64
+
+
+def file_identity(path: str) -> str | None:
+    """``gguf_identity`` of ``path``, read again only when the file's real
+    path, size or modification time changed since the last read; None for
+    a file that cannot be read."""
+    try:
+        real = os.path.realpath(str(path))
+        st = os.stat(real)
+    except OSError:
+        return None
+    known = _KNOWN.get(real)
+    if known is not None and known[:2] == (st.st_size, st.st_mtime_ns):
+        return known[2]
+    try:
+        got = gguf_identity(real)
+    except Exception:  # noqa: BLE001 - a file that is no GGUF has none
+        return None
+    if len(_KNOWN) >= _KNOWN_MOST:
+        _KNOWN.pop(next(iter(_KNOWN)))
+    _KNOWN[real] = (st.st_size, st.st_mtime_ns, got)
+    return got
+
+
 def _probe(spans, at: int) -> bytes:
     """``PROBE_BYTES`` from logical data offset ``at`` across the shards'
     data sections."""

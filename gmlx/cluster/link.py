@@ -246,7 +246,9 @@ class Link:
 
     A final reply's meta may name ``evicted``: the peer dropped those
     caches of this link to free memory. ``on_evicted(handles)`` takes
-    them, on the requesting thread with the link held."""
+    them, on the requesting thread with the link held. A reply that first
+    carries DRAINING calls ``on_draining()`` on the requesting thread once
+    the link is let go of."""
 
     def __init__(self, conn: Conn, *, peer: str, timeouts: Timeouts = Timeouts(),
                  epoch: int = 0, remote: dict | None = None):
@@ -265,6 +267,7 @@ class Link:
         self._frees: collections.deque = collections.deque()
         self._flushing = False           # a thread of the flusher sends them
         self.on_evicted: Callable[[list], object] | None = None
+        self.on_draining: Callable[[], object] | None = None
         _FLUSHER.start()
 
     @property
@@ -381,6 +384,21 @@ class Link:
         """Send a request and return its final reply. A non-zero status
         raises :class:`ClusterRemoteError`; a broken link or a missed
         deadline closes the link and raises :class:`ClusterLinkError`."""
+        drained = self.draining
+        try:
+            return self._request(op, meta=meta, tensors=tensors, model=model, handle=handle,
+                                 aux=aux, flags=flags, deadline=deadline,
+                                 on_continue=on_continue, stats=stats, preauth=preauth)
+        finally:
+            if self.draining and not drained and self.on_draining is not None:
+                try:
+                    self.on_draining()
+                except Exception:  # noqa: BLE001 - the reply stands
+                    _log.warning("cluster: the drain %s reported was not taken", self.peer,
+                                 exc_info=True)
+
+    def _request(self, op: int, *, meta, tensors, model: int, handle: int, aux: int,
+                 flags: int, deadline, on_continue, stats, preauth: bool) -> Frame:
         d = deadline or deadline_for(op, self.timeouts)
         with self._held(op):
             self._check_open()

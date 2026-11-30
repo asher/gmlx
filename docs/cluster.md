@@ -89,7 +89,9 @@ order:
 The KV of each layer is priced at the model's context, or at `--ctx`, for
 one request at a time, or `--width`. A paired Mac whose server is not
 running quotes no room, so its room is estimated from its RAM and the
-plan says so. `--nodes` and `--cuts` pin the Macs and the cuts as a
+plan says so. A paired Mac makes room for its layers by unloading the
+models it holds that no request is using; [pin](config.md#modelspin) a
+model there to keep a split from unloading it. `--nodes` and `--cuts` pin the Macs and the cuts as a
 model's [`cluster`](config.md#modelscluster) key does, and plan a split
 even for a model that fits here.
 
@@ -143,17 +145,21 @@ memory, in this order:
 
 1. A model that fits this Mac loads here, and no other Mac is asked.
 2. A model with `stream:` set streams, as it does with no Mac paired.
-3. A model that does not fit splits over the paired Macs that answer,
-   before its experts would stream or the load would wait for room. One
-   line in the server log names the Macs and the cuts:
+3. A model that does not fit splits over the paired Macs that answer:
+   a MoE whose experts would stream, before they stream, and a model
+   whose weights exceed this Mac's working budget, before the load is
+   refused and before any model here unloads for it. A model short only
+   of the memory free right now waits for room as it does with no Mac
+   paired. One line in the server log names the Macs and the cuts:
 
    ```text
    cluster: Big-Model-Q4_K_M.gguf is split over studio, laptop, cut at layer 40
    ```
 
 4. With no split to make, the model loads as it does with no Mac
-   paired, and one line says why: no paired Mac answers, none holds a
-   copy of the file, or no split fits.
+   paired, and one line says why: no Mac is paired or each one is left
+   out for now, no paired Mac answers, none holds a copy of the file, or
+   no split fits.
 
 Under `always` a model splits even when it fits, and a split that cannot
 be made refuses the load with the reason.
@@ -167,9 +173,10 @@ Some settings keep a model on one Mac: `stream:`, `speculative: true`,
 adapters, `kv_bits` or `kv_quant_scheme`, `asr`, and an `mmproj` set in
 the config. Under `auto` such a model loads here as today, and one line
 names the setting. Under `always` the load is refused, with the setting
-to remove. An mmproj that gmlx paired from the model's folder keeps the
-model on one Mac under `auto`; under `always` the model splits without
-vision, with a line saying so. A split model leaves out the automatic
+to remove. An mmproj that gmlx paired from the model's folder, or that a
+pull named, keeps the model on one Mac under `auto`; under `always` the
+model splits without vision, with a line saying so. A config entry that
+gmlx writes for such a model marks the mmproj `mmproj_paired: true`. A split model leaves out the automatic
 drafter, and its prefix cache keeps no disk tier.
 
 When a paired Mac does not answer, it is left out of the split, and the
@@ -180,8 +187,11 @@ One Mac coordinates each model. When a paired Mac already coordinates a
 split of the model, serves it whole, or is starting a split of it, it
 holds no layers of that model for this Mac, and this Mac loads the model
 as it does with no Mac paired, with a line naming the other Mac. When
-two Macs start a split of the same file at once, one of them, the same
-one each time, coordinates it.
+two Macs start a split of the same file at once, the one of the lower
+node id coordinates it: the other unloads the layers it placed and loads
+the model as it does with no Mac paired. Once a split starts to build on
+a Mac, that Mac coordinates the model. A copy of the file under another
+name or in another folder is the same model.
 
 When one paired Mac fits the whole model, this Mac keeps the fewest
 layers it can and the line says so. A request sent to that Mac instead
@@ -190,7 +200,8 @@ the requests on this Mac's split finish.
 
 A split stops taking new requests when its link breaks or a paired Mac
 needs the memory of its layers for a load of its own. It unloads once its
-last request ends, and the next request plans the split again. When a
+last request ends, and the next request plans the split again. A server
+that stops unloads its splits' layers on the paired Macs as it goes. When a
 paired Mac runs out of memory running its layers, the step fails as one
 that runs out of memory on this Mac does: the server frees memory and
 runs the requests again, on the same split.

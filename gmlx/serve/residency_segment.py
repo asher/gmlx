@@ -67,6 +67,7 @@ import contextlib
 import os
 import threading
 import time
+import weakref
 from collections import OrderedDict
 from contextvars import ContextVar
 
@@ -84,6 +85,8 @@ _DEADLINE: ContextVar[float | None] = ContextVar("gmlx_pool_deadline",
 # outside one.
 _OWNER: ContextVar[object | None] = ContextVar("gmlx_pool_owner",
                                                default=None)
+
+_FOLLOWER_DRAINS = "a follower drains its segment for a load of its own"
 
 
 def _sheddable(e: _Entry) -> bool:
@@ -227,6 +230,15 @@ class _Segments:
         """The deadline of the scope this thread runs in, or None."""
         return _DEADLINE.get()
 
+    @staticmethod
+    def _extend_deadline(by_s: float) -> None:
+        """Move the deadline of the scope this thread runs in ``by_s``
+        later: the time a split's make took, which no wait of the load
+        spends. The scope's end puts back the deadline before it."""
+        end = _DEADLINE.get()
+        if end is not None and by_s > 0:
+            _DEADLINE.set(end + by_s)
+
     def _wait_deadline(self) -> float:
         """The deadline of the wait about to start: the scope's, else
         ``drain_wait_s`` from now."""
@@ -242,21 +254,39 @@ class _Segments:
         its last one ends, at once when it has none."""
         split = entry.split
         if split is not None and not entry.draining:
-            why = split.broken or ("a follower drains its segment for a load of its own"
-                                   if split.draining else None)
+            why = split.broken or (_FOLLOWER_DRAINS if split.draining else None)
             if why:
-                entry.draining = True
-                _log.warning("cluster: %s is torn down and planned again at the next "
-                             "request: %s", os.path.basename(str(entry.model_path)), why)
-                self._retire_if_drained(entry)
-                self._publish()
+                self._mark_split_draining(entry, why)
         if not entry.draining:
             return
         if entry.kind == SEGMENT_KIND:
             raise SegmentNoRoom(
                 f"the layers of {os.path.basename(str(entry.model_path))} on "
                 "this Mac are draining for a load of its own")
-        raise _Drained(entry.gone)
+        raise _Drained(entry.gone, split.broken if split is not None else None)
+
+    def _mark_split_draining(self, entry: _Entry, why: str) -> None:
+        """Under _lock: split ``entry`` takes no new request from now on,
+        and goes once its last one ends, at once when it has none."""
+        entry.draining = True
+        _log.warning("cluster: %s is torn down and planned again at the next "
+                     "request: %s", os.path.basename(str(entry.model_path)), why)
+        self._retire_if_drained(entry)
+        self._publish()
+
+    def _watch_split(self, entry: _Entry) -> None:
+        """Have split ``entry`` drain as soon as a reply of one of its hops
+        says that follower drains the segment, not at the next lookup."""
+        ref = weakref.ref(entry)
+
+        def drains() -> None:
+            e = ref()
+            if e is None:
+                return
+            with self._lock:
+                if not e.draining and self._in_pool(e):
+                    self._mark_split_draining(e, _FOLLOWER_DRAINS)
+        entry.split.watch_draining(drains)
 
     def _drain_for(self, incoming: int) -> list:
         """Under _lock: the busy segments a load of ``incoming`` bytes must
@@ -415,8 +445,11 @@ class _Segments:
         """Under _lock, once a segment's or a split entry's use falls to 0:
         a draining one is torn down now, on a thread of its own, as the
         build lock it waits for may be held."""
+        # A preload's hold kept past its request (``retained``) is no use:
+        # it holds a pinned primary's split as it holds no other drain.
         if ((entry.kind == SEGMENT_KIND or entry.split is not None)
-                and entry.draining and entry.busy == 0 and self._in_pool(entry)):
+                and entry.draining and self._live_count(entry, ignore_retained=True) == 0
+                and self._in_pool(entry)):
             threading.Thread(target=self._retire_drained, args=(entry,),
                              daemon=True, name="gmlx-segment-drained").start()
 
@@ -573,15 +606,16 @@ class _Segments:
                    and not (coming and t.freeing)
                    and self._fresh(t, now, limit))
 
-    def _land(self, match) -> None:
+    def _land(self, match, *, cleared: bool = False) -> None:
         """Under _lock: the takes ``match(take)`` names are back, and
         MLX's cache may hold their buffers (``cluster_memory.note_landed``),
-        a store's room among them: the new clone need not reuse them."""
+        a store's room among them: the new clone need not reuse them. A
+        segment's teardown (``cleared``) cleared that cache as it ended."""
         landed = [t for t in self._takes if match(t)]
         if not landed:
             return
         self._takes = tuple(t for t in self._takes if not match(t))
-        cluster_memory.note_landed(sum(t.nbytes for t in landed))
+        cluster_memory.note_landed(sum(t.nbytes for t in landed), cached=not cleared)
         self._idle.notify_all()
 
     def note_body_bytes(self, nbytes: int) -> None:
@@ -759,7 +793,7 @@ class _Segments:
             for key in [k for k, s in book.items() if s.entry is entry]:
                 del book[key]
             host = entry.segment
-            self._land(lambda t: not t.seg and t.key[0] is host)
+            self._land(lambda t: not t.seg and t.key[0] is host, cleared=True)
 
     def shed_segment_bytes(self) -> int:
         """The bytes of the segments ``shed_segments`` took whose teardown
@@ -820,7 +854,8 @@ class _Segments:
                          os.path.basename(str(entry.model_path)), e)
         finally:
             with self._lock:
-                self._land(lambda t: t.seg and t.key is entry)
+                # The segment's teardown cleared MLX's cache as it ended.
+                self._land(lambda t: t.seg and t.key is entry, cleared=True)
 
     def _shed_settled(self) -> None:
         """Wait, with no lock held on entry, for the teardowns of the

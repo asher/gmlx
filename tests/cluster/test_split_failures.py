@@ -1,13 +1,18 @@
-"""A split model that fails: a hop that breaks takes the entry out, and the
-next request plans the split again; a follower out of memory running its
-layers fails the tick as a command buffer that ran out of memory, so the
-engine's memory ladder takes it and the split stands; and a split's
-teardown sends its UNLOADs off the build lock. CPU only: the link is
-loopback and the GGUF is minted for the test."""
+"""A split model that fails: a hop that breaks takes the entry out, a
+pinned one a preload still holds too, and the next request plans the
+split again; a follower that drains its segment takes the entry out from
+the reply that says so; a follower out of memory running its layers fails
+the tick as a command buffer that ran out of memory, so the engine's
+memory ladder takes it and the split stands; a build that fails after the
+install unloads its hops; and a split's teardown sends its UNLOADs off the
+build lock, which the server's stop and the process's exit wait for, so
+each follower frees its layers at once. CPU only: the link is loopback
+and the GGUF is minted for the test."""
 from __future__ import annotations
 
 import logging
 import os
+import re
 import threading
 from types import SimpleNamespace
 
@@ -22,13 +27,12 @@ from gmlx.cluster.protocol import Op
 from gmlx.config import ModelClusterCfg
 from gmlx.serve import tick_guard as tg
 from gmlx.serve.capacity import DrainDeferred
-from split_macs import Mac, Spec, drive, pair_both, segments, whole_logits
+from split_macs import PROMPT, Mac, Spec, drive, pair_both, segments, whole_logits, wont_fit
 from test_loader_api import _mint_tiny_llama
 
 pytestmark = pytest.mark.host_gb(64)
 
 PINNED = ModelClusterCfg(cuts=(2,))
-SHORT = "the measured room is 3.0 GB short"
 
 
 @pytest.fixture(scope="module")
@@ -45,7 +49,7 @@ def split(make_node, gguf, monkeypatch):
     pair_both(a, b)
     folder = os.path.dirname(gguf[0])
     alpha, beta = Mac(a, [folder]), Mac(b, [folder])
-    monkeypatch.setattr(alpha.pool, "_short_text", lambda gate_bytes, model_path: SHORT)
+    wont_fit(monkeypatch, alpha)
     entry = alpha.acquire(gguf[0], Spec(cluster=PINNED))
     assert entry.split is not None
     yield SimpleNamespace(alpha=alpha, beta=beta, path=gguf[0], entry=entry)
@@ -65,7 +69,9 @@ def test_a_broken_split_is_torn_down_and_planned_again_at_the_next_request(split
     with pytest.raises((ClusterLinkError, ClusterRemoteError)):
         drive(old.owner, old.owner.make_cache())
     assert old.broken.startswith("beta: ")
-    with pytest.raises(DrainDeferred):
+    with pytest.raises(DrainDeferred, match=re.escape(
+            f"model load deferred: tiny.gguf is torn down: a hop of its split broke "
+            f"({old.broken}). Retry: the next load plans the split again.")):
         s.alpha.pool.acquire(s.path, None, "auto", build_spec=Spec(cluster=PINNED))
     assert s.entry.gone.wait(60)
     assert (f"cluster: tiny.gguf is torn down and planned again at the next request: "
@@ -146,3 +152,124 @@ def test_a_split_teardown_sends_its_unloads_off_the_build_lock(split):
     for t in closer:
         t.join(30)
     assert old.hops[0].link.closed
+
+
+def test_a_pinned_split_a_preload_still_holds_drains_once_its_hop_breaks(split):
+    """A pinned model's preload keeps its hold past its request
+    (``retained``). That hold keeps no broken split: the lookup that finds
+    the hop broken tears it down, with no request of its own in flight."""
+    s = split
+    pool = s.alpha.pool
+    held = pool.acquire(s.path, None, "auto", build_spec=Spec(cluster=PINNED))
+    assert held is s.entry
+    pool.mark_retained(SimpleNamespace(_entry=held))
+    s.entry.pinned = True
+    s.entry.split.hops[0].broken = "beta: the connection closed"
+    with pytest.raises(DrainDeferred, match=re.escape(
+            "a hop of its split broke (beta: the connection closed)")):
+        pool.acquire(s.path, None, "auto", build_spec=Spec(cluster=PINNED))
+    assert s.entry.gone.wait(60)
+    assert s.path not in {e.model_path for e in pool._entries.values()}
+
+
+def test_a_split_drains_from_the_reply_that_says_its_follower_drains(split, caplog):
+    """beta drains its segment for a load of its own: the next reply of
+    the hop says so, and the split takes no new request from then on, not
+    from the next lookup. Its request in flight runs on; it goes once
+    that ends."""
+    import mlx.core as mx
+
+    s = split
+    caplog.set_level(logging.INFO)
+    pool = s.alpha.pool
+    (seg,) = segments(s.beta)
+    held = pool.acquire(s.path, None, "auto", build_spec=Spec(cluster=PINNED))
+    model = s.entry.split.owner
+    # beta's teardown of the drained segment waits for its build lock, so
+    # the reply of the forward finds the segment still draining.
+    with s.beta.pool._build_lock:
+        s.beta.pool.mark_draining(seg)
+        mx.eval(model(mx.array(PROMPT), cache=model.make_cache()))
+    assert s.entry.draining and not s.entry.gone.is_set()
+    assert ("cluster: tiny.gguf is torn down and planned again at the next request: "
+            "a follower drains its segment for a load of its own") in caplog.text
+    pool.release(held)
+    assert s.entry.gone.wait(60)
+
+
+@pytest.fixture
+def macs(make_node, gguf, monkeypatch):
+    a, b = make_node("alpha"), make_node("beta")
+    pair_both(a, b)
+    folder = os.path.dirname(gguf[0])
+    alpha, beta = Mac(a, [folder]), Mac(b, [folder])
+    wont_fit(monkeypatch, alpha)
+    yield SimpleNamespace(alpha=alpha, beta=beta, path=gguf[0])
+    alpha.close()
+    beta.close()
+
+
+def test_a_build_that_fails_after_the_install_unloads_its_hops(macs, monkeypatch):
+    """The split is installed on the model and a later step of the build
+    fails: no entry takes the hops, so the load's end unloads them, and
+    beta frees its layers at once, as an UNLOAD asks."""
+    m = macs
+    real = m.alpha.pool._stock_get
+
+    def fails(*a, **k):
+        real(*a, **k)
+        raise RuntimeError("a step after the install failed")
+
+    monkeypatch.setattr(m.alpha.pool, "_stock_get", fails)
+    with pytest.raises(RuntimeError, match="after the install"):
+        m.alpha.acquire(m.path, Spec(cluster=PINNED))
+    held = segments(m.beta)
+    assert [(e.segment.spec.start, e.segment.links) for e in held] in ([], [(2, 0)])
+    for e in held:
+        assert e.gone.wait(60)
+    assert m.alpha.splits._claims == {}
+
+
+def test_the_servers_stop_unloads_each_split_so_its_follower_frees_the_layers(split):
+    """The server stops with a split resident: its stop sends the split's
+    UNLOADs and waits for them, so beta frees the layers at once, where a
+    link that only drops leaves them for beta's keep time."""
+    from gmlx.config import ClusterCfg
+    from gmlx.serve.patches import cluster as sc
+
+    s = split
+    a = s.alpha.node
+    node = sc.ServeNode(a.listener, s.alpha.hosting, pool=s.alpha.pool,
+                        splits=s.alpha.splits, home=a.home,
+                        ccfg=ClusterCfg(name="alpha", port=a.listener.port, discover=False),
+                        name="alpha")
+    (seg,) = segments(s.beta)
+    old = s.entry.split
+    node.stop()
+    assert s.alpha.pool.splits is None and old.closed and s.entry.draining
+    assert all(h.link.closed for h in old.hops)
+    assert seg.segment.links == 0 and seg.gone.wait(60)
+    assert s.entry.gone.wait(60)
+
+
+def test_a_teardowns_close_is_waited_for_at_the_stop_and_the_exit(split, monkeypatch):
+    """A split an unload tore down sends its UNLOADs on a thread of its
+    own: the server's stop and the process's exit wait for that thread."""
+    from gmlx.serve import residency_teardown as rt
+
+    s = split
+    hold, done = threading.Event(), threading.Event()
+    real = rt._close_split
+
+    def slow(split):
+        assert hold.wait(60)
+        real(split)
+        done.set()
+
+    monkeypatch.setattr(rt, "_close_split", slow)
+    old = s.entry.split
+    assert s.alpha.pool.evict(s.path) and s.entry.gone.is_set()
+    assert not rt.wait_split_closes(0.0)
+    assert rt._AT_EXIT                        # the exit waits as well
+    hold.set()
+    assert rt.wait_split_closes(60) and done.is_set() and old.closed

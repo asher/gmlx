@@ -932,6 +932,18 @@ def freeing_now(freeing) -> float:
     return max(0.0, float(v or 0.0))
 
 
+def over_budget(weight_bytes: float) -> float | None:
+    """The working budget ``weight_bytes`` exceed, which the load gate
+    refuses outright whatever is resident, or None: they fit it, it
+    cannot be read, or GMLX_OVERCOMMIT=1 skips the gate."""
+    if overcommit() or weight_bytes <= 0:
+        return None
+    budget = working_budget_bytes()
+    if budget is None or weight_bytes <= budget:
+        return None
+    return float(budget)
+
+
 def preload_gate(weight_bytes: float, model_id: str, *,
                  streaming: bool = False, image: bool = False,
                  reserved_bytes: float = 0.0,
@@ -1002,6 +1014,7 @@ def preload_gate(weight_bytes: float, model_id: str, *,
     kept = (f" less the {reserved_bytes / GB:.1f} GB ring and KV room a "
             "resident streamed model keeps"
             if reserved_bytes > 0 else "")
+    # The refusal over_budget names, whatever is resident.
     if budget is not None and weight_bytes > budget:
         lower = (", or RAM less the reserve and the memory wired outside "
                  "the server when lower" if engaged else "")
