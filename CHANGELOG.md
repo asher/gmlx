@@ -22,6 +22,8 @@ adhere to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   streamed model, on the coarse command buffer caps `gmlx run` loads on.
 - Vision towers with attention heads of 72 or 80, as in SigLIP and Qwen2.5-VL,
   run the same attention kernel whatever ran first in the process.
+- Mamba-2 layers with a state size off a multiple of 32 decode right on the
+  GPU, where the decode step dropped part of the state.
 - Qwen3.5, Qwen3.6 and Qwen3.8-Flash-Next GGUFs from newer llama.cpp
   converters, which merge `attn_qkv_gate` and `ssm_beta_alpha`, now load and
   take LoRA adapters, including ones on the merged tensors.
