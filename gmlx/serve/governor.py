@@ -261,16 +261,16 @@ def governor_stats() -> dict:
     # enabled distinguishes guards-off from guards-quiet in metrics
     out = dict(_STATS, enabled=governor_enabled())
     # The tick samples the kernel only while a batch decodes. A read at
-    # idle gets a live sample, not the last tick's, cleared first as the
-    # tick's is after a landing of peer bytes.
+    # idle gets a live sample, not the last tick's. It runs on the event
+    # loop, so it never clears MLX's cache: the landed peer bytes it may
+    # hold read as unwired, as the tick's cleared read finds them.
     if _ARMED_FLOOR > 0:
         try:
-            cluster_memory.clear_if_dirty()
             unw, waiters = _kernel_unwired(), _kernel_waiters()
         except Exception:
             unw = waiters = None
         if unw is not None:
-            out["kernel_unwired_bytes"] = int(unw)
+            out["kernel_unwired_bytes"] = int(unw) + cluster_memory.landed_wired()
         if waiters is not None:
             out["kernel_free_page_waiters"] = int(waiters)
     return out

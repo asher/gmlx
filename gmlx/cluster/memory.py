@@ -36,8 +36,12 @@ no pool lock held (:func:`clear_if_dirty`): the headroom under the wired
 cap, and every check of the kernel's memory not wired, which counts the
 cache as wired while a generation holds MLX's wired limit raised. A
 measure that a landing moved while it ran reads once more. A read on a
-decode step or a frame's receipt never clears: it counts the landed bytes
-MLX's cache may still hold as free instead (:func:`landed_in_cache`).
+decode step, a frame's receipt, a follower's report or the event loop
+never clears: it counts the landed bytes MLX's cache may still hold as
+free instead, in the headroom under the cap (:func:`landed_in_cache`)
+and in the memory not wired only while the wired limit is raised
+(:func:`landed_wired`). At limit 0 those buffers read as unwired
+already.
 
 With no segment hosted here and no snapshot store installed, each function
 returns 0 and frees nothing, so the governor's numbers are what they are
@@ -65,17 +69,19 @@ def node_memory_report() -> dict:
     ``wired_bytes``, the bytes this process holds wired. Each is None when
     MLX's counters cannot be read. The one builder of a node's report;
     called on a listener's threads, which run no split model, so the
-    headroom is this Mac's own. Under the wired cap, where the headroom
-    counts MLX's cache as used, a landing since the last clear clears it
-    first: a follower with no generator of its own clears nowhere else."""
+    headroom is this Mac's own. It rides every FORWARD reply, so it never
+    clears MLX's cache: under the wired cap, where the headroom counts
+    that cache as used, the landed peer bytes it may hold read as free
+    (:func:`landed_in_cache`)."""
     from gmlx.gen.prefill_decay import headroom_bytes, own_wired_bytes
     from gmlx.serve.capacity import cap_applies
 
-    clear_if_dirty(cap_applies)
-
     def whole(v):
         return None if v is None else int(v)
-    return {"headroom_bytes": whole(headroom_bytes()), "wired_bytes": whole(own_wired_bytes())}
+    head = headroom_bytes()
+    if head is not None and cap_applies():
+        head += landed_in_cache()
+    return {"headroom_bytes": whole(head), "wired_bytes": whole(own_wired_bytes())}
 
 
 def bind_thread(split) -> None:
@@ -264,23 +270,23 @@ _dirty = False
 _landed_bytes = 0
 
 
-def note_landed(nbytes: int = 0) -> None:
+def note_landed(nbytes: int = 0, *, cached: bool = True) -> None:
     """A take of this Mac's own of ``nbytes`` landed: its bytes are back,
-    and its buffers may sit in MLX's buffer cache."""
+    and its buffers may sit in MLX's buffer cache. A teardown that cleared
+    that cache itself (``cached`` False) only moves the count."""
     global _landings, _dirty, _landed_bytes
     with _LANDED_LOCK:
         _landings += 1
-        _dirty = True
-        _landed_bytes += max(0, int(nbytes))
+        if cached:
+            _dirty = True
+            _landed_bytes += max(0, int(nbytes))
 
 
 def landed_in_cache() -> int:
     """The bytes of the takes that landed since the last clear, as far as
-    MLX's buffer cache holds that many: what a read that must not clear,
-    on a decode step or a frame's receipt, counts as free. 0 when nothing
-    landed. Where no generation holds the wired limit raised, those
-    buffers read as unwired already, so such a read may count them twice
-    until the next measure that clears."""
+    MLX's buffer cache holds that many: what a read of the headroom under
+    the wired cap that must not clear counts as free. 0 when nothing
+    landed. A read of the memory not wired takes :func:`landed_wired`."""
     if not _dirty:
         return 0
     try:
@@ -290,6 +296,18 @@ def landed_in_cache() -> int:
     except Exception:  # noqa: BLE001 - no counter: nothing counted
         return 0
     return max(0, min(_landed_bytes, cached))
+
+
+def landed_wired() -> int:
+    """:func:`landed_in_cache` while MLX's wired limit is raised, where
+    the buffers of its cache read as wired to the kernel; else 0, where
+    they read as unwired already. What a read of the memory not wired
+    that must not clear counts as free."""
+    from gmlx.stream.wired_limit import wired_limit_raised
+
+    if not _dirty or not wired_limit_raised():
+        return 0
+    return landed_in_cache()
 
 
 def peer_landings() -> int:

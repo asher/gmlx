@@ -24,7 +24,8 @@ serve governor saved when it armed its throttle, the cache limit the
 server noted for the prefill decay, the table stream's latch and its
 declared installs, the reading of the memory wired outside the process
 that the first load takes for the wired cap, the MLX memory limit the
-cap replaced, and the prefill decay's weight registries (untracked and
+cap replaced, the wired limit its recorder last saw reach MLX, and the
+prefill decay's weight registries (untracked and
 streamed bytes, their owners, the open build credits), which a build
 leaves keyed to a model the next test never holds. A governor state
 that outlives the test goes back to the saved limits it held when the
@@ -287,7 +288,7 @@ def _wired_limit():
 _DECAY_REGISTRIES = ("_UNTRACKED_WEIGHTS", "_UNTRACKED_OWNERS",
                      "_STREAMED_TRACKED", "_STREAMED_CAP", "_BUILD_CREDIT")
 _WIRED_LIMIT_FIELDS = {"_CAP_MEMORY_LIMIT": None, "_CLAMP_LOGGED": False,
-                       "_ANNOUNCE": False}
+                       "_ANNOUNCE": False, "_LIMIT_NOW": 0}
 
 
 # A governor state's throttle fields: the limits it saved and the ones it

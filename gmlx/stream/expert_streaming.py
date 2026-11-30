@@ -219,7 +219,9 @@ _WIRE_WAIT_S = 10.0
 
 class _ChunkGuard:
     """Before each chunk of a resident wire: True once unwired RAM, read
-    live (``budget.unwired_on_step``), covers ``keep`` plus the chunk.
+    live (``budget.unwired_cleared``: a load's read, which clears MLX's
+    cache once after a landing of peer bytes), covers ``keep`` plus the
+    chunk.
     With the pre-load check's keep, that check runs again before each
     chunk: each chunk takes its bytes out of unwired RAM, so a wire the
     check passed goes through, unless another process wires more or the
@@ -252,7 +254,7 @@ class _ChunkGuard:
         best = None
         try:
             while True:
-                self.last = budget.unwired_on_step()
+                self.last = budget.unwired_cleared()
                 if self.last is None or self.last >= self.line:
                     return True
                 now = time.monotonic()

@@ -1,7 +1,11 @@
 """Every read of the memory MLX's cache may hold counts the peer bytes that
-landed in it as free: a read off the decode path clears the cache first
-when a take landed since the last clear, and a read on a decode step or a
-frame's receipt, which must not clear, counts those bytes as free."""
+landed in it as free. A read off the decode path, a load's chunk guard
+among them, clears the cache first when a take landed since the last
+clear. A read that must not clear, on the event loop, in a follower's
+report, on a decode step or at a frame's receipt, counts those bytes as
+free only where they read as used: in the headroom under the wired cap,
+and in the memory not wired while MLX's wired limit is raised. At limit
+0 the kernel reads MLX's cache as unwired already."""
 from __future__ import annotations
 
 from types import SimpleNamespace
@@ -63,80 +67,153 @@ def _governor_stats(monkeypatch):
     return governor.governor_stats()["kernel_unwired_bytes"]
 
 
-def _node_report(monkeypatch, events):
-    monkeypatch.setattr("gmlx.serve.capacity.cap_applies", lambda: True)
-    monkeypatch.setattr("gmlx.gen.prefill_decay.headroom_bytes",
-                        lambda: events.append("read") or BASE)
-    monkeypatch.setattr("gmlx.gen.prefill_decay.own_wired_bytes", lambda: 0)
-    return cm.node_memory_report()["headroom_bytes"]
-
-
 def _load_read(monkeypatch):
     from gmlx.stream import budget
 
     return budget.unwired_cleared()
 
 
+def _chunk_guard(monkeypatch, nbytes=0, keep=0):
+    from gmlx.stream.expert_streaming import _ChunkGuard
+
+    monkeypatch.setattr("gmlx.stream.budget.kernel_floor_bytes", lambda: 0.0)
+    return _ChunkGuard(keep, stall_s=0.0, wait_s=0.0)(nbytes)
+
+
 @pytest.mark.parametrize("site", ["store floor", "arena clamp", "idle release",
-                                  "governor stats", "node report", "load read"])
+                                  "load read", "chunk guard"])
 def test_a_read_off_the_decode_path_clears_mlx_cache_first(site, landed, monkeypatch):
     """The prompt cache store's floor, the decode arena clamp, the idle
-    release, the governor's stats, a follower's report to its peers and a
-    load's read clear MLX's cache once, then read."""
-    if site == "node report":
-        got = _node_report(monkeypatch, landed)
-    else:
-        got = {"store floor": _store_floor, "arena clamp": _arena_clamp,
-               "idle release": _idle_release, "governor stats": _governor_stats,
-               "load read": _load_read}[site](monkeypatch)
+    release, a load's read and the expert chunk guard of a load's wire
+    clear MLX's cache once, then read."""
+    got = {"store floor": _store_floor, "arena clamp": _arena_clamp,
+           "idle release": _idle_release, "load read": _load_read,
+           "chunk guard": _chunk_guard}[site](monkeypatch)
     assert landed == ["clear", "read"]
     assert not cm._dirty and cm.landed_in_cache() == 0
-    if site in ("idle release", "governor stats", "node report", "load read"):
+    if site in ("idle release", "load read"):
         assert got == BASE
 
 
-def test_a_follower_report_off_the_cap_does_not_clear(landed, monkeypatch):
-    """Off the wired cap the headroom does not count MLX's cache as used:
-    the report reads it as it stands."""
-    monkeypatch.setattr("gmlx.serve.capacity.cap_applies", lambda: False)
-    monkeypatch.setattr("gmlx.gen.prefill_decay.headroom_bytes",
-                        lambda: landed.append("read") or BASE)
-    monkeypatch.setattr("gmlx.gen.prefill_decay.own_wired_bytes", lambda: 0)
-    assert cm.node_memory_report()["headroom_bytes"] == BASE
+@pytest.fixture(params=[True, False], ids=["limit raised", "limit 0"])
+def raised(request, monkeypatch):
+    """MLX's wired limit raised, as a generation holds it, or at 0."""
+    from gmlx.stream import wired_limit
+
+    monkeypatch.setattr(wired_limit, "_LIMIT_NOW", GB if request.param else 0)
+    assert wired_limit.wired_limit_raised() is request.param
+    return request.param
+
+
+def _payload_room(monkeypatch):
+    from gmlx.cluster.transport import payload_room
+
+    return payload_room()
+
+
+@pytest.mark.parametrize("site", ["governor stats", "frame receipt"])
+def test_a_read_that_must_not_clear_counts_the_landed_bytes_while_they_read_as_wired(
+        site, raised, landed, monkeypatch):
+    """The governor's stats on the event loop and a frame's receipt never
+    clear. Under a raised wired limit the landed bytes MLX's cache holds
+    read as wired, and count as free as far as the cache holds them; at
+    limit 0 the kernel's count holds them already."""
+    got = {"governor stats": _governor_stats, "frame receipt": _payload_room}[site](
+        monkeypatch)
+    assert got == BASE + (min(LANDED, CACHED) if raised else 0)
     assert landed == ["read"] and cm._dirty
 
 
-def _feeder_room(nbytes):
+def test_the_decode_feeders_room_reads_the_kernel_as_it_stands(raised, landed, monkeypatch):
+    """The decode feeder's room check never clears, and counts no landed
+    byte as free."""
     from gmlx.stream.decode_feeder import DecodeFeeder
 
-    return DecodeFeeder._kernel_has_room(nbytes)
-
-
-def _chunk_guard(nbytes):
-    from gmlx.stream.expert_streaming import _ChunkGuard
-
-    return _ChunkGuard(0, stall_s=0.0, wait_s=0.0)(nbytes)
-
-
-@pytest.mark.parametrize("site", ["feeder room", "chunk guard"])
-def test_a_read_on_a_decode_step_counts_the_landed_bytes_as_free(site, landed,
-                                                                 monkeypatch):
-    """The decode feeder's room check and the expert chunk guard never
-    clear: they read the landed bytes MLX's cache holds as free, as far as
-    the cache holds them."""
     monkeypatch.setattr("gmlx.stream.budget.kernel_floor_bytes", lambda: 0.0)
-    fits = {"feeder room": _feeder_room, "chunk guard": _chunk_guard}[site]
-    room = BASE + min(LANDED, CACHED)
-    assert fits(room)
-    assert not fits(room + 1)
+    assert DecodeFeeder._kernel_has_room(BASE)
+    assert not DecodeFeeder._kernel_has_room(BASE + 1)
     assert "clear" not in landed and cm._dirty
 
 
-def test_a_frame_receipt_counts_the_landed_bytes_as_free(landed):
-    from gmlx.cluster.transport import payload_room
+@pytest.mark.parametrize("cap", [True, False], ids=["under the cap", "off the cap"])
+def test_a_follower_report_never_clears(cap, landed, monkeypatch):
+    """A follower's report rides every FORWARD reply: it never clears.
+    Under the wired cap the headroom counts MLX's cache as used, so the
+    landed bytes it holds read as free; off the cap the report reads the
+    headroom as it stands."""
+    monkeypatch.setattr("gmlx.serve.capacity.cap_applies", lambda: cap)
+    monkeypatch.setattr("gmlx.gen.prefill_decay.headroom_bytes",
+                        lambda: landed.append("read") or BASE)
+    monkeypatch.setattr("gmlx.gen.prefill_decay.own_wired_bytes", lambda: 0)
+    for _ in range(2):
+        assert cm.node_memory_report()["headroom_bytes"] == (
+            BASE + min(LANDED, CACHED) if cap else BASE)
+    assert landed == ["read", "read"] and cm._dirty
 
-    assert payload_room() == BASE + CACHED
-    assert landed == ["read"] and cm._dirty
+
+def test_at_wired_limit_0_the_chunk_guard_answers_the_same_across_a_clear(landed,
+                                                                          monkeypatch):
+    """At limit 0 a GB that landed in a GB of MLX's cache reads as unwired
+    in the kernel's count already: the guard does not count it twice, so
+    a clear does not turn its answer."""
+    import mlx.core as mx
+
+    from gmlx.stream import wired_limit
+
+    monkeypatch.setattr(wired_limit, "_LIMIT_NOW", 0)
+    monkeypatch.setattr(cm, "_landed_bytes", GB)
+    monkeypatch.setattr(mx, "get_cache_memory", lambda: GB)
+    keep = BASE + GB // 2
+    first = _chunk_guard(monkeypatch, keep=keep)
+    cm.clear_if_dirty()
+    again = _chunk_guard(monkeypatch, keep=keep)
+    assert first is again is False
+
+
+def test_a_landing_whose_teardown_cleared_the_cache_leaves_no_landed_bytes(monkeypatch):
+    """A segment's teardown clears MLX's cache as it ends: the takes it
+    lands move the count of landings, and no read counts their bytes as
+    held in the cache."""
+    import mlx.core as mx
+
+    monkeypatch.setattr(cm, "_dirty", False)
+    monkeypatch.setattr(cm, "_landed_bytes", 0)
+    monkeypatch.setattr(mx, "get_cache_memory", lambda: CACHED)
+    before = cm.peer_landings()
+    cm.note_landed(GB, cached=False)
+    assert cm.peer_landings() == before + 1
+    assert not cm._dirty and cm.landed_in_cache() == 0 and cm.landed_wired() == 0
+    cm.note_landed(GB)
+    assert cm._dirty and cm.landed_in_cache() == GB
+
+
+def test_the_wired_limit_reads_raised_only_while_mlx_holds_it_raised(monkeypatch):
+    """The recorder under ``mx.set_wired_limit`` sees each limit that
+    reaches MLX; a hold that keeps it at 0 reads as not raised."""
+    import mlx.core as mx
+
+    from gmlx.stream import wired_limit
+
+    asked: list = []
+
+    def fake(limit):
+        prev = asked[-1] if asked else 0
+        asked.append(int(limit))
+        return prev
+
+    monkeypatch.setattr(mx, "set_wired_limit", fake)
+    monkeypatch.setattr(wired_limit, "_LIMIT_NOW", 0)
+    wired_limit.track_wired_limit()
+    wired_limit.track_wired_limit()             # once
+    mx.set_wired_limit(8 * GB)
+    assert asked == [8 * GB] and wired_limit.wired_limit_raised()
+    with wired_limit.wired_limit_held():
+        assert not wired_limit.wired_limit_raised()
+        mx.set_wired_limit(4 * GB)              # recorded, held at 0
+        assert not wired_limit.wired_limit_raised()
+    assert asked == [8 * GB, 0, 4 * GB] and wired_limit.wired_limit_raised()
+    mx.set_wired_limit(0)
+    assert not wired_limit.wired_limit_raised()
 
 
 def test_the_landed_bytes_count_until_the_clear_and_no_further_than_the_cache(
