@@ -667,7 +667,13 @@ def test_a_body_with_no_length_is_counted_a_step_at_a_time(monkeypatch):
                            "headers": [(b"content-type",
                                         b"application/json")]}, receive)
         task = asyncio.create_task(bi.read_json(request))
-        await waiting.wait()
+        asked = asyncio.create_task(waiting.wait())
+        done, _ = await asyncio.wait({task, asked},
+                                     return_when=asyncio.FIRST_COMPLETED)
+        if task in done:
+            asked.cancel()
+            task.result()                 # a read that failed fails here
+            raise AssertionError("the read ended before its body did")
         held = bi.held_bytes()
         task.cancel()
         with pytest.raises(asyncio.CancelledError):
@@ -679,6 +685,42 @@ def test_a_body_with_no_length_is_counted_a_step_at_a_time(monkeypatch):
     monkeypatch.setenv("GMLX_OVERCOMMIT", "1")
     assert asyncio.run(main()) == 0
     assert figures.incoming == 0
+
+
+def test_a_figure_that_raises_fails_the_read_at_once_and_ends_its_count(
+        monkeypatch):
+    """The pool's figure raises as a body with no length arrives, as one
+    missing a field the intake reads would: the read fails with that
+    error at once, asks for no more of the body, and its count ends."""
+    import asyncio
+
+    from starlette.requests import Request
+
+    from gmlx.serve import image_steps
+
+    monkeypatch.setattr(image_steps, "BODY_STEP", 64 << 10)
+    calls: list = []
+
+    def figure():
+        calls.append(1)
+        if len(calls) > 1:
+            raise AttributeError("snapshots_ready")
+        return 1 << 30
+    monkeypatch.setattr(bi, "_pool_free", figure)
+    parts = [b"a" * (100 << 10), b'{"prompt": "']
+
+    async def receive():
+        if not parts:
+            raise AssertionError("the read asked for more after it failed")
+        return {"type": "http.request", "body": parts.pop(),
+                "more_body": True}
+    request = Request({"type": "http", "method": "POST",
+                       "path": "/v1/videos", "query_string": b"",
+                       "headers": [(b"content-type", b"application/json")]},
+                      receive)
+    with pytest.raises(AttributeError, match="snapshots_ready"):
+        asyncio.run(bi.read_json(request))
+    assert len(calls) == 2 and parts == [] and bi.held_bytes() == 0
 
 
 def test_a_parse_prices_against_the_figure_read_in_its_turn(monkeypatch):
