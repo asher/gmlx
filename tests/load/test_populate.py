@@ -383,6 +383,37 @@ def test_a_kick_joins_only_a_stream_that_reads_all_it_wants(tmp_path, fake_threa
     assert sum(part) == hi - lo and sum(whole) == size
 
 
+def test_wait_for_waits_on_every_stream_of_a_file(tmp_path, fake_threads,
+                                                  monkeypatch):
+    """A segment's stream and a whole load's stream of one file: a wait
+    for the file waits on each until it is read. Each poll here reads the
+    next stream to its end."""
+    from gmlx.cluster.segment import Segment
+
+    path = str(tmp_path / "s.gguf")
+    _layered_gguf(path)
+    monkeypatch.setattr(populate, "resident_fraction", lambda p, **kw: 0.0)
+    monkeypatch.setenv("GMLX_POPULATE_WAIT_TAIL", "0")
+    quiet = dict(log=lambda *a: None)
+    populate.start_populate([path], keep=Segment(1, 2, 3).holds, **quiet)
+    populate.start_populate([path], **quiet)
+    streams = list(populate._streams.values())
+    assert len(streams) == 2
+
+    def read_next():
+        st = next(s for s in streams if s.done < s.want)
+        st.done = st.want
+        for t in st.threads:
+            t.alive = False
+
+    clock = _Clock(on_poll=read_next)
+    monkeypatch.setattr(populate, "time", clock)
+    lines: list = []
+    populate.wait_for([path], log=lines.append)
+    assert clock.polls == 2 and all(s.done == s.want for s in streams)
+    assert lines and "waited" in lines[0]
+
+
 def test_the_budget_weighs_only_the_kept_bytes(tmp_path, monkeypatch):
     """A file past the budget whose kept tensors fit is populated for them."""
     import os
