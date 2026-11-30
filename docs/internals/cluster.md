@@ -460,7 +460,10 @@ follower returns every column, and `end` runs on the shape the whole
 model's trunk runs it on: at more than one row, a norm of the last
 columns alone is not bit for bit the norm of all of them, so no column
 is cut before it. FORWARD's `aux` (the last columns only) stays in the
-protocol, unused by the coordinator.
+protocol, unused by the coordinator. A trunk that takes `keep_last`
+itself cuts where it chooses, before its norm in the Gemma 4 text trunk,
+so a family with such a trunk is split only with an adapter that cuts in
+that order; the conformance tests fail for one registered without it.
 
 A link error, a status after which the follower closes the link, and
 `E_NOT_FOUND` or `E_STALE` on a FORWARD or on a cache op on a request's

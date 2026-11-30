@@ -36,6 +36,9 @@ P3 = [14, 27, 4, 55, 9]
 # MiniMax M3's sparse attention selects blocks per row from its own cache
 # state and takes one row at a time.
 BATCHED = sorted(set(CONFIGS) - {"minimax_m3"})
+# Families whose trunk takes keep_last itself and whose adapter cuts the
+# columns in the trunk's own order. None yet: the split cuts after ``end``.
+TRUNK_ORDER: frozenset = frozenset()
 
 
 def _dtypes(fam):
@@ -164,6 +167,24 @@ def test_a_prefill_that_keeps_its_last_column_at_three_rows_runs_as_the_whole_mo
     want, got = run(env.ref), run(env.head)
     assert want[0].shape[:2] == (3, 1)
     _same(want, got, "kept")
+
+
+@pytest.mark.parametrize("fam", sorted(CONFIGS))
+def test_a_family_whose_trunk_cuts_its_own_columns_is_split_only_in_that_order(fam):
+    """A trunk that takes keep_last cuts where it chooses (the Gemma 4 text
+    trunk cuts before its norm). The split cuts after ``end``, which at more
+    than one row is not bit for bit the same. Such a family registers only
+    with an adapter that cuts in the trunk's order, listed in TRUNK_ORDER,
+    and with the kept-column cases at three rows."""
+    from gmlx.models.vlm_text_only import _takes_keep_last
+
+    ad = contract.adapter_for(fam)
+    if not _takes_keep_last(ad.trunk_of(build(fam))):
+        return
+    assert fam in TRUNK_ORDER, (
+        f"{fam}'s trunk takes keep_last: its adapter must cut the columns in the "
+        "trunk's order, then list it in TRUNK_ORDER")
+    assert fam in BATCHED, f"{fam} needs the kept-column cases at three rows"
 
 
 def _engine(lm):
