@@ -150,24 +150,35 @@ once (`PENDING_MAX`), and a fifth command is refused in one line. A
 listener checks a joiner's one AUTH proof against its own code's key,
 when it has one, and against the key of each waiting document that has
 not expired and is not claimed. So a guess gets one try per waiting code,
-under the same handshake caps. When the proof matches a document's key
-and both checks pass, the listener claims the document under the folder
-lock, or refuses `E_AUTH` "the pairing code was withdrawn" when the
-command has taken it back. It then stores the pairing and writes the
-outcome into the document: the node id it paired, or why the store
-failed. An OK that does not go out releases the claim, so the code can
-be proved again. When the outcome cannot be written, the document is
-removed, so the code is never taken twice, and the command says the
-listener's log has the reason; a listener that finds the document gone
-when it writes the outcome logs one line.
+under the same handshake caps. A joiner's HELLO lists the folder, under
+the lock, only when the folder changed since the last listing, so a
+HELLO costs one stat. When the proof matches a document's key and both
+checks pass, the listener claims the document under the lock, checking
+it again there. It refuses `E_AUTH` "the pairing code was withdrawn"
+when the command has taken it back, and "another Mac took the pairing
+code first" when another joiner's listener claimed it. It then stores
+the pairing and writes the outcome into the document: the node id it
+paired, or why the store failed. An OK that does not go out takes the
+store back, and then releases the claim, so the code can be proved
+again. When the take-back cannot be written, the pairing ends with that
+error and the code is spent, so no second Mac pairs with it while this
+Mac keeps the first one's key; the listener's own code ends the same
+way. When the outcome cannot be written, the document is removed, so the
+code is never taken twice, and the command says the listener's log has
+the reason; a listener that finds the document gone when it writes the
+outcome logs one line.
 
 The command reads its own document every half second, prints the
-outcome and removes the document. As it stops, on Ctrl-C or at expiry,
-it removes its document if no listener has claimed it. If one has, it
-waits up to two handshake deadlines for the outcome and prints it. While
-it waits it also tries the port again, and once the holder has gone it
+outcome and removes the document. A listener that claimed it says how
+the pairing ended within two handshake deadlines of the claim; when
+that time has passed with no outcome, the command says so at its next
+look, whether it is waiting or stopping. As it stops, on Ctrl-C or at
+expiry, it removes its document if no listener has claimed it, and
+otherwise waits out that time; a second Ctrl-C ends the wait. While it
+waits it also tries the port again, binding the addresses it looked up
+at most 30 s before (`TARGETS_TTL_S`), and once the holder has gone it
 takes its code back and waits on the port itself. Expired documents are
-removed whenever the folder is read, a claimed one a minute after its
+removed whenever the folder is listed, a claimed one a minute after its
 expiry. A `pending.json` that an earlier gmlx wrote is never read.
 
 ## Deadlines
@@ -214,6 +225,14 @@ file written atomically at mode 0600 under a file lock:
 | `node.json` | This Mac's node id, made on first use |
 | `peers.json` | One record per paired Mac: node id, name, key, last address and port |
 | `pending/` | One document per pairing handed to a listener in another process, then its claim and outcome; the folder is mode 0700 |
+
+Each is read only as a regular file of at most its size: 4 KiB for
+`node.json`, 1 MiB for `peers.json` (some 3000 peers) and 16 KiB for a
+pending document, which holds an error text cut to 1000 characters. A
+symbolic link is not followed, a FIFO is not waited on and a larger file
+is not read. Such a file, or one whose bytes are not UTF-8 JSON, is a
+damaged store, refused in one line that names it; in the pending folder
+it is removed.
 
 A listener records the address each paired Mac last connected from, so
 `gmlx cluster status` finds it after its link-local address changes. An
