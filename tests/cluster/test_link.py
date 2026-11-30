@@ -6,6 +6,7 @@ from __future__ import annotations
 import logging
 import mmap
 import socket
+import sys
 import threading
 import time
 import tracemalloc
@@ -22,7 +23,7 @@ from gmlx.cluster.errors import ClusterFrameTooLarge, ClusterLinkError, ClusterP
 from gmlx.cluster.link import Deadline, Link, Timeouts, _Clock, deadline_for, open_link
 from gmlx.cluster.listener import LOOPBACK
 from gmlx.cluster.protocol import Flag, Op
-from gmlx.cluster.transport import Conn, TcpConn, Transport
+from gmlx.cluster.transport import Conn, TcpConn, TcpTransport, Transport
 
 
 def test_a_paired_link_answers_ping_and_stat(nodes):
@@ -704,3 +705,62 @@ def test_closing_a_link_from_another_thread_ends_its_request():
     finally:
         other.close()
 
+
+def test_an_accepted_link_local_address_keeps_its_zone():
+    index, name = socket.if_nameindex()[0]
+    assert transport.peer_name(("fe80::1", 5, 0, index)) == f"[fe80::1%{name}]:5"
+    assert transport.peer_name(("::1", 5, 0, 0)) == "[::1]:5"
+    assert transport.peer_name(("127.0.0.1", 5)) == "127.0.0.1:5"
+
+
+_LO0 = "fe80::1%lo0"
+
+
+def _lo0_answers() -> bool:
+    """Whether a byte sent over lo0's link-local address arrives here;
+    macOS may hold link-local traffic back from a process that lacks its
+    Local Network permission."""
+    try:
+        fam, kind, proto, _, addr = socket.getaddrinfo(_LO0, 0, type=socket.SOCK_STREAM)[0]
+        srv = socket.socket(fam, kind, proto)
+    except OSError:
+        return False
+    with srv:
+        try:
+            srv.bind(addr)
+            srv.listen()
+            srv.settimeout(2)
+            with socket.socket(fam, kind, proto) as c:
+                c.settimeout(2)
+                c.connect(socket.getaddrinfo(_LO0, srv.getsockname()[1],
+                                             type=socket.SOCK_STREAM)[0][4])
+                s, _ = srv.accept()
+                with s:
+                    s.settimeout(2)
+                    c.sendall(b"x")
+                    return s.recv(1) == b"x"
+        except OSError:
+            return False
+
+
+@pytest.mark.skipif(sys.platform != "darwin", reason="lo0 has fe80::1 on macOS")
+def test_a_peer_that_connected_over_link_local_is_reached_at_that_address(make_node):
+    if not _lo0_answers():
+        pytest.skip("link-local traffic on lo0 does not reach this process")
+    a, b = make_node("alpha"), make_node("beta")
+    lst_b = listener_mod.Listener(b.home, name="beta", port=0, addresses=[LOOPBACK, _LO0])
+    assert lst_b.start()
+    b.listener = lst_b
+    a.pair_to(b)
+    lst_a = listener_mod.Listener(a.home, name="alpha", port=0, addresses=[_LO0])
+    assert lst_a.start()
+    a.listener = lst_a
+    link = open_link(TcpTransport(), _LO0, lst_b.port, peer=a.home.find("beta"),
+                     mine=a.mine(port=lst_a.port))
+    link.bye()
+    b.settle()
+    rec = b.home.find("alpha")
+    assert (rec.host, rec.port) == (_LO0, lst_a.port)
+    back = open_link(TcpTransport(), rec.host, rec.port, peer=rec, mine=b.mine())
+    assert back.ping() >= 0
+    back.bye()

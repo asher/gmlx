@@ -328,6 +328,20 @@ def format_addr(host: str, port: int) -> str:
     return f"[{host}]:{port}" if ":" in host else f"{host}:{port}"
 
 
+def peer_name(addr) -> str:
+    """``host:port`` of an address ``accept`` returned. Python leaves an
+    IPv6 address's zone out of the host and gives its interface index
+    apart; a link-local host gets it back as ``%ifname``, so the address
+    still reaches the peer when it is dialed later."""
+    host = str(addr[0])
+    if len(addr) >= 4 and addr[3] and "%" not in host:
+        try:
+            host = f"{host}%{socket.if_indextoname(addr[3])}"
+        except OSError:
+            pass
+    return format_addr(host, addr[1])
+
+
 class TcpServerSocket(ServerSocket):
     """A listening socket that a pipe wakes. Its descriptors close when the
     last thread in :meth:`accept` leaves, never under a running select.
@@ -405,7 +419,7 @@ class TcpServerSocket(ServerSocket):
                 except OSError:          # the peer is already gone
                     sock.close()
                     continue
-                return TcpConn(sock, format_addr(addr[0], addr[1]))
+                return TcpConn(sock, peer_name(addr))
             return None
         finally:
             with self._lock:
