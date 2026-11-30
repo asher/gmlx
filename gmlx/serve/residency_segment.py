@@ -23,17 +23,26 @@ import os
 from .residency_types import SEGMENT_KIND, SegmentNoRoom, _Entry, _victim_order
 
 
+def _peer_room(e: _Entry) -> bool:
+    """Whether a segment's load may count ``e`` as room: any idle entry
+    that is not pinned, this Mac's own models too. Idle segments go
+    first (``_victim_order``), so a rule of idle segments only changes
+    here."""
+    return not e.pinned and e.busy == 0
+
+
 class _Segments:
     """The pool's side of the segments other Macs place here."""
 
     def _segment_room(self, incoming: int, model_path) -> None:
-        """Under _lock: raise SegmentNoRoom unless the idle entries, taken
-        in the evictors' order, make ``incoming`` bytes fit the budget and
-        the count cap. Evicts nothing."""
+        """Under _lock: raise SegmentNoRoom unless the idle entries a
+        segment's load may take (``_peer_room``), in the evictors' order,
+        make ``incoming`` bytes fit the budget and the count cap. Evicts
+        nothing."""
         held = self._resident_bytes()
         count = len(self._entries)
-        for e in sorted((e for e in self._entries.values()
-                         if not e.pinned and e.busy == 0), key=_victim_order):
+        for e in sorted((e for e in self._entries.values() if _peer_room(e)),
+                        key=_victim_order):
             if not self._over_capacity(incoming, held, count):
                 return
             held -= self._entry_bytes(e)

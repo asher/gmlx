@@ -224,7 +224,9 @@ class _Entry:
     tearing: int = 0            # counted until its teardown or release ends
     segment: Any = None         # a segment entry's SegmentHost
     draining: bool = False      # a segment a load of this Mac waits on
-    # Set once the entry's teardown has ended, however it ended.
+    # Set once the entry's teardown has ended, however it ended. An image
+    # or video entry's ends as its pipeline is handed to its release,
+    # which may run after.
     gone: threading.Event = field(default_factory=threading.Event)
 
     def __post_init__(self):

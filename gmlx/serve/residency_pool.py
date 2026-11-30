@@ -447,6 +447,15 @@ class _PoolCore:
                 self._teardown_all(torn, released)
             return cleared
 
+    def busy_segments(self) -> list:
+        """The segments other Macs placed here that hold live request
+        caches, as ``{"file", "start", "end"}``."""
+        with self._lock:
+            return [{"file": os.path.basename(str(e.model_path)),
+                     "start": e.segment.spec.start, "end": e.segment.spec.end}
+                    for e in self._entries.values()
+                    if e.kind == SEGMENT_KIND and e.busy > 0 and e.segment is not None]
+
     def busy_paths(self) -> list:
         """Model paths that currently have in-flight requests. A segment
         another Mac placed here is none of this Mac's models."""
@@ -604,7 +613,10 @@ class _PoolCore:
                         "loaded_as": e.loaded_as,
                         "profile": profile_label(e.cache_key),
                         "pinned": e.pinned,
-                        "kept": e.model_path in self._keep_paths,
+                        # A keep mark is of this Mac's model, not of a
+                        # segment of the file (see _reapable).
+                        "kept": (e.model_path in self._keep_paths
+                                 and e.kind != SEGMENT_KIND),
                         "seq": e.seq,
                         "busy": e.busy,
                         "retained": e.retained,

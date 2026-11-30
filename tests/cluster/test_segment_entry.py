@@ -73,6 +73,7 @@ def test_a_segment_is_none_of_this_macs_models(monkeypatch):
     seg, _ = _stub_segment(pool, "/m.gguf")
     seg.busy = 1                                 # a live request cache of another Mac
     assert proxy._last_entry is model
+    assert pool.resident_adapter("/m.gguf") is None      # the model's, which has none
     assert pool.resident_chat_entry("/m.gguf", ()) is model
     assert pool.load_entry("/m.gguf", None) is model
     assert pool.resident_entry("/m.gguf") is model
@@ -80,8 +81,12 @@ def test_a_segment_is_none_of_this_macs_models(monkeypatch):
     assert pool.evict("/m.gguf") and pool.resident_entry("/m.gguf") is None
     assert pool.resident_chat_entry("/m.gguf", ()) is None
     assert pool.load_entry("/m.gguf", None) is not seg
+    assert pool.resident_adapter("/m.gguf") is None
     assert [r["kind"] for r in pool.stats()["resident"]] == ["segment"]
 
+    from fastapi.testclient import TestClient
+
+    import gmlx.serve.patches as sp
     from gmlx.serve import queue_cap
     from gmlx.serve.patches import capacity_routes, routes
 
@@ -90,8 +95,22 @@ def test_a_segment_is_none_of_this_macs_models(monkeypatch):
     assert queue_cap.concurrency_stats()["in_flight"] == 0
     assert routes._resident_models_view() == []
     assert not capacity_routes._any_model_has_headroom(4)
-    seg.busy = 0
-    assert pool.clear() and seg.gone.is_set()
+    # An unload of every model says the segment in use stays.
+    from gmlx.serve.patches import _common
+
+    app = importlib.import_module("gmlx._vendor.mlx_vlm.server.app").app
+    saved = _common._snapshot_routes(app)
+    try:
+        sp.install_pool_aware_unload()
+        r = TestClient(app).post("/unload")
+        assert r.json() == {"status": "busy", "skipped_busy": [],
+                            "skipped_segments": [{"file": "m.gguf", "start": 2, "end": 4}]}
+        assert not seg.gone.is_set()
+        seg.busy = 0
+        assert TestClient(app).post("/unload").json() == {"status": "success"}
+    finally:
+        _common._restore_routes(app, saved)
+    assert seg.gone.is_set()
 
 
 def test_a_segment_loads_and_tears_down_on_its_own_thread(monkeypatch):

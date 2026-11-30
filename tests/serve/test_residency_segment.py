@@ -125,6 +125,15 @@ def test_a_segment_that_cannot_fit_beside_models_in_use_evicts_nothing():
     pool.release(held)
 
 
+def test_a_segment_the_count_cap_leaves_no_room_for_is_refused():
+    _, pool, _ = make_pool(0, {"/busy.gguf": 6}, max_models=1)
+    held = pool.acquire("/busy.gguf", None, "auto")
+    with pytest.raises(SegmentNoRoom, match="do not fit the model count cap"):
+        _segment(pool, "/m.gguf", 1)
+    assert resident(pool) == {"/busy.gguf"}
+    pool.release(held)
+
+
 def test_the_load_gate_refuses_a_segment_as_no_room(monkeypatch):
     _, pool, _ = make_pool(64, {})
 
@@ -290,6 +299,8 @@ def test_a_pin_or_a_keep_mark_of_the_file_holds_only_this_macs_model():
     model = acquire(pool, "/m.gguf")
     seg = _segment(pool, "/m.gguf", 4)
     assert model.pinned and not seg.pinned
+    kept = {r["kind"]: r["kept"] for r in pool.stats()["resident"]}
+    assert kept == {"chat": True, "segment": False}
     clock = [100.0]
     pool._time_fn = lambda: clock[0]
     pool._in_flight_fn = lambda: 0

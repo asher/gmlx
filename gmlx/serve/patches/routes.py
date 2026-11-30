@@ -718,9 +718,12 @@ def install_pool_aware_unload() -> None:
             # Same rule: a model skipped as busy keeps its preload hold.
             _release_preload_holds(pool, None, only_evicted=True)
         busy = pool.busy_paths() if pool is not None else []
-        if busy:
+        # The layers another Mac runs a request on stay too.
+        segments = pool.busy_segments() if pool is not None else []
+        if busy or segments:
             return {"status": "success" if cleared else "busy",
-                    "skipped_busy": [os.path.basename(p) for p in busy]}
+                    "skipped_busy": [os.path.basename(p) for p in busy],
+                    **({"skipped_segments": segments} if segments else {})}
         return {"status": "success" if cleared else "no_model_loaded"}
 
     _remove_routes(app, "/unload")
