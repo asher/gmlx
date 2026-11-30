@@ -679,8 +679,9 @@ class _Closes(TcpConn):
 
 def test_closing_a_link_from_another_thread_ends_its_request():
     """A reaper closes a link while a request waits on it: the request
-    ends on the hang-up, not at its deadline, and the thread inside it
-    closes the socket, so no socket closes under a waiting receive."""
+    ends on the hang-up, not at its deadline, with the reaper's reason,
+    and the thread inside it closes the socket, so no socket closes under
+    a waiting receive."""
     mine, other = socket.socketpair()
     conn = _Closes(mine, "beta")
     link = Link(conn, peer="beta")
@@ -699,9 +700,11 @@ def test_closing_a_link_from_another_thread_ends_its_request():
         t.join(30)
         assert not t.is_alive()
         (err,) = got
-        assert "deadline" not in str(err)
+        assert str(err) == "beta: PING: the link is closed: reaped"
         assert link.closed and link.close_reason == "reaped" and conn._sock.fileno() == -1
         assert conn.closers[0] == "asker"
+        with pytest.raises(ClusterLinkError, match="^beta: PING: the link is closed: reaped$"):
+            link.request(Op.PING)
     finally:
         other.close()
 

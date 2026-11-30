@@ -199,16 +199,27 @@ class Link:
             self._lock.release()
 
     @contextlib.contextmanager
-    def _held(self):
-        """The link lock, with this thread as the connection's owner."""
+    def _held(self, op: int | None = None):
+        """The link lock, with this thread as the connection's owner. A
+        link error after another thread closed the link says so, with the
+        reason it gave."""
         with self._lock:
             self._owner = threading.get_ident()
             try:
                 yield
+            except ClusterLinkError as e:
+                if not self._hung_up:
+                    raise
+                raise self._closed_error(op) from e
             finally:
                 self._owner = None
                 if self._hung_up:
                     self.conn.close()
+
+    def _closed_error(self, op: int | None = None) -> ClusterLinkError:
+        what = f"{protocol.op_name(op)}: " if op is not None else ""
+        why = f": {self.close_reason}" if self.close_reason else ""
+        return ClusterLinkError(f"{self.peer}: {what}the link is closed{why}", peer=self.peer)
 
     def _next_seq(self) -> int:
         self._seq = (self._seq + 1) & 0xFFFFFFFF
@@ -237,13 +248,12 @@ class Link:
                            deadline=time.monotonic() + self.timeouts.timeout_s)
 
     def _check_open(self) -> None:
-        if self.conn.closed:
-            why = f": {self.close_reason}" if self.close_reason else ""
-            raise ClusterLinkError(f"{self.peer}: the link is closed{why}", peer=self.peer)
+        if self.conn.closed or self._hung_up:
+            raise self._closed_error()
 
     def send_no_reply(self, op: int, *, meta: dict | None = None, tensors=(),
                       model: int = 0, handle: int = 0, aux: int = 0) -> None:
-        with self._held():
+        with self._held(op):
             self._check_open()
             self._flush_locked()
             self.conn.send(Frame(op=op, seq=self._next_seq(), flags=Flag.NO_REPLY,
@@ -259,7 +269,7 @@ class Link:
         raises :class:`ClusterRemoteError`; a broken link or a missed
         deadline closes the link and raises :class:`ClusterLinkError`."""
         d = deadline or deadline_for(op, self.timeouts)
-        with self._held():
+        with self._held(op):
             self._check_open()
             if not preauth:
                 self._flush_locked()
