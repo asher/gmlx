@@ -99,6 +99,7 @@ def rig(monkeypatch):
     monkeypatch.setattr(sm, "admission_slack_bytes", lambda gen, n: 0.0)
     monkeypatch.setitem(gov._STATS, "shortfall_evictions", 0)
     monkeypatch.setattr(gov, "_REG", {})
+    monkeypatch.setattr(gov, "_PEER_BOOK", [])
     _, pool, _ = make_pool(64, {"/own.gguf": 1})
     monkeypatch.setattr(cm, "_pool", lambda: pool)
     monkeypatch.setattr(cm, "_snapshots", None)
@@ -286,11 +287,12 @@ def test_the_wait_ends_with_its_join_and_the_next_join_starts_fresh(rig, route):
 def test_a_row_requeued_ahead_of_the_waiting_join_does_not_land(rig, band):
     """Join 1 waits for the segment it took. Meanwhile the tick guard
     requeues a row at the head of the queue, as ``_requeue`` does. The
-    teardown lands, and the next pass is that row's: nothing was evicted
-    for it, so it is a normal pass and defers. The join's own pass after
-    it lands, once the row has left."""
+    teardown lands, and the next pass is that row's: it clears MLX's cache
+    and measures, but nothing was evicted for it, so it does not land, and
+    too large for the room that came back, it defers. The join's own pass
+    lands once the row has left."""
     _, segs = _peers(rig, segs=(4,))
-    g, _ = _join(rig, 3, 1, segs=segs)
+    g, box = _join(rig, 3, 1, segs=segs)
     st = gov._state(g)
     with _teardowns_held(rig.pool):
         _pass(rig, g)
@@ -298,11 +300,78 @@ def test_a_row_requeued_ahead_of_the_waiting_join_does_not_land(rig, band):
         g._unprocessed_sequences[:0] = [_pending(7)]
     if band == "yellow":
         st.band = gov.YELLOW
+    box.projected = 8 * GB
     _pass(rig, g)
     assert g.admitted == [] and st.shortfall_pending == {1}
     g._unprocessed_sequences.pop(0)           # its client went
+    box.projected = 3 * GB
     _pass(rig, g)
     assert g.admitted == [1] and st.shortfall_pending is None
+
+
+@pytest.mark.parametrize("cap", [False, True], ids=["measured", "wired cap"])
+def test_a_row_that_stays_queued_takes_the_room_that_landed_and_the_join_lands_next(
+        rig, cap):
+    """Join 1 waits for the segment it took, and a row the tick guard
+    requeues ahead of it stays queued; its pass during the teardown
+    counts none of the join's bytes and stamps its retry. Under the wired
+    cap the measure reads MLX's buffer cache as used until a clear. Once
+    the teardown lands, the row's next pass clears the cache, with no
+    back-off, and measures: it fits and is admitted. The wait stayed the
+    join's, whose own pass lands next and admits it, long before the
+    defer ceiling."""
+    _, segs = _peers(rig, segs=(4,))
+    g, _ = _join(rig, 3, 1, segs=segs)
+    cleared: list = []        # each clear of a pass: the segment gone?
+
+    def clear():
+        if threading.current_thread() is threading.main_thread():
+            cleared.append(segs[0].gone.is_set())
+    if cap:
+        rig.mp.setattr(gov.mx, "clear_cache", clear)
+        rig.mp.setattr(gov, "_headroom_and_ws", lambda margin: (
+            (1 + (4 if True in cleared else 0)) * GB, 100e9))
+    st = gov._state(g)
+    with _teardowns_held(rig.pool):
+        _pass(rig, g)
+        assert st.shortfall_pending == {1}
+        g._unprocessed_sequences[:0] = [_pending(7)]
+        _pass(rig, g)
+        assert g.admitted == [] and st.shortfall_missed_at is not None
+    assert True not in cleared
+    _pass(rig, g)
+    assert g.admitted == [7] and st.shortfall_pending == {1}
+    assert cleared == ([True] if cap else [])
+    _pass(rig, g)
+    assert g.admitted == [7, 1] and st.shortfall_pending is None
+
+
+def test_a_row_requeued_during_the_wait_evicts_once_for_its_own_need(rig):
+    """Three idle 4 GB segments. Join 1 takes one and waits for it. A row
+    requeued ahead of it, 2 GB short, counts none of the join's bytes and
+    takes a second segment; its passes after the back-off count that one's
+    bytes as coming back, and take no third. Once both land, the row is
+    admitted, then the join."""
+    _, segs = _peers(rig, segs=(4, 4, 4))
+    g, _ = _join(rig, 3, 1, segs=segs)
+    rig.mp.setattr(gov, "time", SimpleNamespace(perf_counter=rig.clock))
+    st = gov._state(g)
+    with _teardowns_held(rig.pool):
+        _pass(rig, g)
+        assert st.shortfall_pending == {1}
+        g._unprocessed_sequences[:0] = [_pending(7)]
+        for _ in range(4):
+            _pass(rig, g)
+            rig.clock.advance(1.1)
+        assert sum(1 for e in segs if e.tearing) == 2
+        assert gov._STATS["shortfall_evictions"] == 2
+        assert g.admitted == [] and st.shortfall_pending == {1}
+    assert sum(1 for e in segs if rig.pool._in_pool(e)) == 1
+    _pass(rig, g)
+    assert g.admitted == [7]
+    _pass(rig, g)
+    assert g.admitted == [7, 1] and st.shortfall_pending is None
+    assert cm.peer_pending_bytes() == 0 and gov._PEER_BOOK == []
 
 
 def test_a_row_requeued_during_the_wait_counts_none_of_the_joins_bytes(rig):

@@ -327,6 +327,10 @@ class _GovState:
         # teardowns, until the pass after they land or the join leaves
         # the queue
         self.shortfall_pending: frozenset | None = None
+        # the peer bytes coming back at the last pass that looked: fewer
+        # now, while a join waits, means some landed since, and the next
+        # pass clears MLX's cache before it measures
+        self.peer_seen = 0
         # U5 fault injection: (kind, tick) directives already fired
         self.injected: set = set()
 
@@ -368,6 +372,60 @@ def make_room_for_admission(gen) -> None:
 # walks every block of the pool.
 _SHORTFALL_RETRY_S = 1.0
 
+# The peer bytes coming back, each booked to the join its pass freed them
+# for, oldest first: [governor state, uids, bytes]. A pass counts the bytes
+# coming back as its own but those booked to other joins. The book follows
+# the bytes still coming back down as they land, oldest first.
+_PEER_BOOK: list = []
+_PEER_BOOK_LOCK = threading.Lock()
+
+
+def _settle_book(total: int) -> None:
+    """Under _PEER_BOOK_LOCK: drop the booked bytes past ``total``, the
+    bytes still coming back, oldest first."""
+    over = sum(e[2] for e in _PEER_BOOK) - total
+    while over > 0 and _PEER_BOOK:
+        cut = min(_PEER_BOOK[0][2], over)
+        _PEER_BOOK[0][2] -= cut
+        over -= cut
+        if _PEER_BOOK[0][2] <= 0:
+            _PEER_BOOK.pop(0)
+
+
+def _own_pending(st: "_GovState", uids) -> int:
+    """The peer bytes coming back that the join of ``uids`` counts as
+    freed: all of them but those booked to other joins."""
+    total = cluster_memory.peer_pending_bytes()
+    with _PEER_BOOK_LOCK:
+        _settle_book(total)
+        others = sum(n for s, u, n in _PEER_BOOK
+                     if s is not st or u.isdisjoint(uids))
+    return max(0, total - others)
+
+
+def _book_pending(st: "_GovState", uids, nbytes: int) -> None:
+    """Book ``nbytes`` coming back to the join of ``uids``."""
+    if nbytes > 0:
+        with _PEER_BOOK_LOCK:
+            _PEER_BOOK.append([st, frozenset(uids), int(nbytes)])
+
+
+def _unbook(st: "_GovState", gone) -> None:
+    """Free the bytes booked to the joins of ``st`` that ``gone(uids)``
+    says were admitted or left the queue: they are anyone's now."""
+    with _PEER_BOOK_LOCK:
+        _PEER_BOOK[:] = [e for e in _PEER_BOOK
+                         if e[0] is not st or not gone(e[1])]
+
+
+def _peer_landed(st: "_GovState") -> bool:
+    """Whether peer bytes coming back at this generator's last look have
+    landed since; the look is taken now either way."""
+    total = cluster_memory.peer_pending_bytes()
+    landed = total < st.peer_seen
+    st.peer_seen = total
+    return landed
+
 
 def _admission_shortfall(gen, st: "_GovState", projected: float):
     """Bytes a join of ``projected`` is over the budget by yellow's own
@@ -405,9 +463,10 @@ def shortfall_eviction_due(gen, uids=()) -> bool:
     """Whether ``cover_admission_shortfall`` may evict for the join of
     ``uids`` now: a governed batch with a prompt cache pool, a drafter's
     prefix layer or peer bytes, in green or yellow, that has not just
-    found them short; or the join that waits for peer segments'
-    teardowns, with no retry back-off. Orange and red own the caches with
-    their own rungs."""
+    found them short; the join that waits for peer segments' teardowns;
+    or any join once peer bytes landed while that join waits, whose pass
+    clears MLX's cache and measures. The last two take no retry back-off.
+    Orange and red own the caches with their own rungs."""
     if not governor_enabled():
         return False
     st = getattr(gen, "_kq_governor", None)
@@ -415,6 +474,15 @@ def shortfall_eviction_due(gen, uids=()) -> bool:
         return False
     if _waits(st, uids):
         return True
+    if (st.shortfall_pending is not None
+            and cluster_memory.peer_pending_bytes() < st.peer_seen):
+        return True
+    return _evicts(gen, st)
+
+
+def _evicts(gen, st: "_GovState") -> bool:
+    """Whether a pass may evict: a prompt cache pool, a drafter's prefix
+    layer or peer bytes, and no retry back-off."""
     if (_shortfall_pool(gen) is None and _shortfall_spec(gen) is None
             and not _peer_bytes_held()):
         return False
@@ -425,20 +493,29 @@ def shortfall_eviction_due(gen, uids=()) -> bool:
 
 def shortfall_join_admitted(gen, uids) -> None:
     """Clear the wait of the join a peer teardown held once any of its
-    ``uids`` is admitted."""
+    ``uids`` is admitted, and the bytes booked to it."""
     st = getattr(gen, "_kq_governor", None)
-    flag = getattr(st, "shortfall_pending", None)
+    if st is None:
+        return
+    flag = st.shortfall_pending
     if flag is not None and not flag.isdisjoint(uids):
         st.shortfall_pending = None
+    if _PEER_BOOK:
+        _unbook(st, lambda u: not u.isdisjoint(uids))
 
 
 def shortfall_join_queued(gen, queued) -> None:
     """Clear the wait of the join a peer teardown held once none of its
-    uids is in ``queued``, the uids still waiting for admission."""
+    uids is in ``queued``, the uids still waiting for admission, and the
+    bytes booked to each such join."""
     st = getattr(gen, "_kq_governor", None)
-    flag = getattr(st, "shortfall_pending", None)
+    if st is None:
+        return
+    flag = st.shortfall_pending
     if flag is not None and flag.isdisjoint(queued):
         st.shortfall_pending = None
+    if _PEER_BOOK:
+        _unbook(st, lambda u: u.isdisjoint(queued))
 
 
 def _waits(st: "_GovState", uids) -> bool:
@@ -454,8 +531,9 @@ def _waits(st: "_GovState", uids) -> bool:
 
 def _landing(st: "_GovState", uids) -> bool:
     """Whether this pass is the first of the waiting join, ``uids``, after
-    the teardowns it waits for landed. Another join's pass never lands:
-    nothing was evicted for it."""
+    the teardowns it waits for landed. Another join's pass never lands,
+    and the wait stays the join's: it clears MLX's cache once the bytes
+    landed and measures, and a join that fits then takes the room."""
     return _waits(st, uids) and cluster_memory.peer_pending_bytes() == 0
 
 
@@ -470,22 +548,37 @@ def cover_admission_shortfall(gen, projected: float, slack: float,
 
     Nothing is evicted when the join fits already or when all of them
     cannot cover the whole shortfall: the deferral and its handoff stand.
-    Peer bytes still coming back count as freed. While any count toward
-    the shortfall the join defers, with no retry back-off, and the first
-    pass after they land measures it again. They are the waiting join's:
-    another join's pass counts none of them and leaves the wait alone."""
+    Peer bytes still coming back count as freed, but those a pass freed
+    for another join (``_PEER_BOOK``). While any count toward the
+    shortfall the join defers, with no retry back-off for the join that
+    waits, and the first pass after they land measures it again. While a
+    join waits, the first pass of any join after peer bytes landed clears
+    MLX's cache before it measures, and a join that fits then takes the
+    room; the wait stays the waiting join's, whose own pass lands."""
     if not shortfall_eviction_due(gen, uids):
         return False
     st = gen._kq_governor
+    cleared = _peer_landed(st) and st.shortfall_pending is not None
+    if cleared:
+        mx.clear_cache()
     if _landing(st, uids):
         st.shortfall_pending = None
-        mx.clear_cache()
+        if not cleared:
+            mx.clear_cache()
         left = _admission_shortfall(gen, st, projected)
         if left is not None and left < 0:
             st.shortfall_missed_at = None
             _log.info("[governor] the peer bytes a join waited for are "
                       "back; the join fits")
             return True
+    elif cleared:
+        left = _admission_shortfall(gen, st, projected)
+        if left is not None and left < 0:
+            st.shortfall_missed_at = None
+            _log.info("[governor] peer bytes are back; the join fits")
+            return True
+        if not _waits(st, uids) and not _evicts(gen, st):
+            return False
     mgr, spec = _shortfall_pool(gen), _shortfall_spec(gen)
     short = _admission_shortfall(gen, st, projected)
     if short is None or short < 0:
@@ -495,7 +588,7 @@ def cover_admission_shortfall(gen, projected: float, slack: float,
     peer = cluster_memory.peer_reclaimable_bytes()
     # The bytes coming back belong to the join they were freed for.
     theirs = st.shortfall_pending is not None and not _waits(st, uids)
-    pending = 0 if theirs else cluster_memory.peer_pending_bytes()
+    pending = _own_pending(st, uids)
     room = ((mgr.reclaimable_bytes() if mgr is not None else 0)
             + (spec.governor_bytes() if spec is not None else 0)
             + peer + pending)
@@ -531,8 +624,9 @@ def _cover_with_peer_bytes(gen, st: "_GovState", projected: float, uids,
     the ones still coming back come off ``want`` first, then peer bytes
     are evicted, then the prompt cache pool and the drafter's prefix layer
     give what is still short. ``theirs``: another join waits for the bytes
-    coming back, so a pass whose own eviction leaves bytes coming back
-    defers with the retry back-off and leaves that join's wait as it is."""
+    coming back, so a pass with bytes of its own coming back defers with
+    the retry back-off and leaves that join's wait as it is; its later
+    passes count them as freed and evict no more for them."""
     mgr, spec = _shortfall_pool(gen), _shortfall_spec(gen)
     rest = want - pending
     peer_freed = peer_pending = 0
@@ -540,6 +634,8 @@ def _cover_with_peer_bytes(gen, st: "_GovState", projected: float, uids,
         peer_freed, peer_pending = cluster_memory.evict_peer_bytes(
             math.ceil(rest))
         rest -= peer_freed + peer_pending
+        _book_pending(st, uids, peer_pending)
+        st.peer_seen = cluster_memory.peer_pending_bytes()
     pool_freed = mgr.evict_bytes(rest) if mgr is not None and rest > 0 else 0
     spec_freed = (spec.evict_bytes(rest - pool_freed)
                   if spec is not None and pool_freed < rest else 0)
