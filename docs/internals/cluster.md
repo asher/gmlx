@@ -73,11 +73,13 @@ A part of a frame up to 1 MiB is read into a buffer of its size, and a
 larger one lands in one anonymous mapping of its exact size, committed as
 bytes arrive, so a header that claims more than the peer sends costs only
 the pages that came. No send or receive call moves more than 1 GiB, since
-macOS refuses a call past 2 GiB. Meta is JSON as `encode` writes it: NaN,
-Infinity, a number out of float range and nesting past the parser's depth
-are refused. Whatever a peer sends, a frame that does not parse raises
-`ClusterProtocolError`, a subclass of `ClusterLinkError`, and closes the
-connection.
+macOS refuses a call past 2 GiB. Meta is a JSON object as `encode` writes
+it: NaN, Infinity and a number out of float range are refused, and so is
+nesting past the depth the json module parses. That depth differs between
+Python versions, from some thousands of levels in 3.12 to some hundreds
+of thousands in 3.14. Whatever a peer sends, a frame that does not parse
+raises `ClusterProtocolError`, a subclass of `ClusterLinkError`, and
+closes the connection.
 
 | Flag | Value | Meaning |
 |------|-------|---------|
@@ -156,7 +158,10 @@ HELLO costs one stat. When the proof matches a document's key and both
 checks pass, the listener claims the document under the lock, checking
 it again there. It refuses `E_AUTH` "the pairing code was withdrawn"
 when the command has taken it back, and "another Mac took the pairing
-code first" when another joiner's listener claimed it. It then stores
+code first" when another joiner's listener claimed it. The listener's
+own code is claimed at the same point, under a lock of the listener, so
+of two joiners that prove it at once the second gets that refusal and
+the command reports the first. It then stores
 the pairing and writes the outcome into the document: the node id it
 paired, or why the store failed. An OK that does not go out takes the
 store back, and then releases the claim, so the code can be proved
@@ -176,10 +181,14 @@ look, whether it is waiting or stopping. As it stops, on Ctrl-C or at
 expiry, it removes its document if no listener has claimed it, and
 otherwise waits out that time; a second Ctrl-C ends the wait. While it
 waits it also tries the port again, binding the addresses it looked up
-at most 30 s before (`TARGETS_TTL_S`), and once the holder has gone it
-takes its code back and waits on the port itself. Expired documents are
-removed whenever the folder is listed, a claimed one a minute after its
-expiry. A `pending.json` that an earlier gmlx wrote is never read.
+at most 30 s before (`TARGETS_TTL_S`). Once those bind, it looks them up
+again and binds afresh if they moved, so a bridge that came up meanwhile
+is bound too. Once the holder has gone, it takes its code back and waits
+on the port itself. Expired documents are removed whenever the folder is
+listed, a claimed one a minute after its expiry. A document that was
+unclaimed when the command last read it and is gone after its expiry
+was removed that way, and the command says the code expired. A
+`pending.json` that an earlier gmlx wrote is never read.
 
 ## Deadlines
 
@@ -232,7 +241,12 @@ pending document, which holds an error text cut to 1000 characters. A
 symbolic link is not followed, a FIFO is not waited on and a larger file
 is not read. Such a file, or one whose bytes are not UTF-8 JSON, is a
 damaged store, refused in one line that names it; in the pending folder
-it is removed.
+it is removed. A symbolic link is refused with a line that says gmlx
+writes the file itself and to put the file in place of the link: every
+write replaces the file, so a link is only there when something other
+than gmlx put it there. A write that would take `peers.json` past its size
+is refused in one line that says to remove peers, so gmlx never writes a
+file it would refuse to read.
 
 A listener records the address each paired Mac last connected from, so
 `gmlx cluster status` finds it after its link-local address changes. An
