@@ -95,16 +95,19 @@ class Progress:
     ``queued`` until its build starts, then ``loading`` with the bytes of
     its tensors read so far. The page-cache populate's readers count
     them (``add``) as they read, so the count rises while the loader
-    works and stops when the load hangs."""
+    works and stops when the load hangs. ``last_read`` is the monotonic
+    time of the last count, None before the first."""
 
     state: str = protocol.STATE_QUEUED
     nbytes: int = 0
+    last_read: float | None = field(default=None, compare=False)
     _lock: threading.Lock = field(default_factory=threading.Lock, repr=False,
                                   compare=False)
 
     def add(self, nbytes: int) -> None:
         with self._lock:
             self.nbytes += int(nbytes)
+            self.last_read = time.monotonic()
 
 
 @dataclass
@@ -298,8 +301,17 @@ class SegmentHost:
 
         from .contract import adapter_for
 
+        t0 = time.monotonic()
         model, config, _tok = load_model(spec.path, segment=spec.segment,
                                          on_read=spec.progress.add)
+        # The LOAD's CONTINUE frames show no progress while the count
+        # stands still, so the time it stood still at the end is logged.
+        now = time.monotonic()
+        last = spec.progress.last_read
+        _log.info("cluster: layers %d-%d of %s loaded in %.2f s; the populate counted %d "
+                  "tensor bytes, and the count stood still for the last %.2f s",
+                  spec.start, spec.end, os.path.basename(spec.path), now - t0,
+                  spec.progress.nbytes, now - (t0 if last is None or last < t0 else last))
         adapter = adapter_for(str(config.get("model_type") or spec.model_type))
         if adapter is None:
             raise ClusterRefusal(f"{spec.model_type} is not split")
