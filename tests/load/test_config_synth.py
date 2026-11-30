@@ -2167,12 +2167,13 @@ def test_qwen4exp_synth_instantiates(monkeypatch):
     qwen4_exp_model.ensure_registered()
     # On M5 the full forward's f32 GEMMs run at TF32 and the step's GEMVs
     # are exact, so a router gate differs ~5e-5 between the two forwards.
-    # Random weights put two experts that close at the top-k edge for about
-    # one seed in 40. The step then routes to the other expert and the
-    # logits drift ~3e-2. This seed routes every layer by over 1e-2 and
-    # scores the QSA blocks apart. The test asserts both margins before it
+    # Random weights can put two experts that close at the top-k edge, and
+    # the step then routes to the other expert and the logits drift ~3e-2.
+    # This seed routes every layer by 1.4e-2 or more and scores the QSA
+    # blocks 1.6 apart, on the GPU and the CPU; 21 of the seeds 0 to 79 route
+    # some layer by less than 1e-3. The test asserts both margins before it
     # compares the paths.
-    mx.random.seed(17)
+    mx.random.seed(61)
 
     c = synthesize_config(_qwen4exp_meta(), tensor_shapes=_QWEN4EXP_SHAPES)
     assert c["model_type"] == "qwen4_exp"
@@ -2225,8 +2226,8 @@ def test_qwen4exp_synth_instantiates(monkeypatch):
     top = sorted(s_step.tolist(), reverse=True)
     assert top[1] - top[2] > 0.05, "near-tie QSA blocks"
     assert sorted(sel_step.tolist()) == sorted(sel_full.tolist())
-    # Not 1e-4: the TF32 full forward against the exact step drifts ~5e-4
-    # across the 4 layers (CPU passes 1e-4).
+    # Not 1e-4: the TF32 full forward against the exact step drifts 1.1e-3
+    # across the 4 layers at this seed (7e-7 on the CPU).
     for h_step, h_full in zip(at_step["layer"], trace["layer"], strict=True):
         assert mx.abs(h_full - h_step).max().item() < 2e-3
     assert mx.abs(full[0, -1] - out[0, -1]).max().item() < 2e-3
