@@ -52,11 +52,15 @@ a shallow one growing fast is not.
 A join over the budget does not wait for the ladder. In green and
 yellow the admission gate asks cover_admission_shortfall to evict what
 the join is short of by yellow's own test (pending shed + projection +
-K_y x rate - headroom, plus the gate's slack) from the prompt cache pool
-by bytes, the coldest first, then what the pool cannot give from the
-drafter's prefix layer, and admits when that covers it. Caches that
-cannot cover it together are not touched. Orange and red keep both to
-their rungs.
+K_y x rate - headroom, plus the gate's slack): peer bytes first
+(gmlx.cluster.memory: the prefix-cache snapshots this Mac holds for
+other Macs, then their idle segments), then the prompt cache pool by
+bytes, the coldest first, then the drafter's prefix layer, and admits
+when that covers it. Caches that cannot cover it together are not
+touched. A segment's bytes come back when its teardown ends, so the
+join waits for that, deferring each pass with no retry back-off, and
+is admitted on the first pass after it lands when the measured
+shortfall is gone. Orange and red keep all of these to their rungs.
 
 Anti-thrash: minimum dwell per band and a cap on shed actions per
 minute, or orange fights a decode loop that immediately
@@ -73,7 +77,10 @@ it regrows only into headroom the governor is not using), so orange
 and red reclaim decode speed before they fail a row. A drafter's
 prefix layer (SpecPrefixCache, whole-prompt snapshots and hiddens)
 registers when it comes up (register_spec_prefix) and evicts least
-recently used first. Registered
+recently used first. Peer bytes are not registered: every shed takes
+them first, up to its need (fraction x the registered bytes), and the
+registered caches shed only what is left of it; a full-fraction shed
+takes all of both. Registered
 bytes are sampled on a slow cadence (every 16 ticks and at band
 transitions), and so is the kernel's unwired count while it sits above
 twice the floor with no prompt step near; the per-tick trajectory rides
@@ -130,6 +137,7 @@ from __future__ import annotations
 
 import enum
 import logging
+import math
 import os
 import threading
 import time
@@ -137,6 +145,7 @@ import weakref
 
 import mlx.core as mx
 
+from gmlx.cluster import memory as cluster_memory
 from gmlx.device import metal_value
 from gmlx.upstream.patching import link, wrapped_with
 
@@ -314,6 +323,10 @@ class _GovState:
         self.floor_warned_at = 0.0
         # last time the pool could not cover a join's shortfall
         self.shortfall_missed_at = None
+        # the uids of the join whose shortfall waits for peer segments'
+        # teardowns, until the pass after they land or the join leaves
+        # the queue
+        self.shortfall_pending: frozenset | None = None
         # U5 fault injection: (kind, tick) directives already fired
         self.injected: set = set()
 
@@ -382,47 +395,102 @@ def _shortfall_spec(gen):
     return spec if hasattr(spec, "evict_bytes") else None
 
 
+def _peer_bytes_held() -> bool:
+    """Whether this Mac holds peer bytes, or has some coming back."""
+    return (cluster_memory.peer_reclaimable_bytes() > 0
+            or cluster_memory.peer_pending_bytes() > 0)
+
+
 def shortfall_eviction_due(gen) -> bool:
     """Whether ``cover_admission_shortfall`` may evict for a join now:
-    a governed batch with a prompt cache pool or a drafter's prefix layer,
-    in green or yellow, that has not just found them short. Orange and red
-    own both with their own rungs."""
+    a governed batch with a prompt cache pool, a drafter's prefix layer or
+    peer bytes, in green or yellow, that has not just found them short; or
+    a join that waits for peer segments' teardowns. Orange and red own the
+    caches with their own rungs."""
     if not governor_enabled():
         return False
     st = getattr(gen, "_kq_governor", None)
     if st is None or st.band > YELLOW:
         return False
-    if _shortfall_pool(gen) is None and _shortfall_spec(gen) is None:
+    if st.shortfall_pending is not None:
+        return True
+    if (_shortfall_pool(gen) is None and _shortfall_spec(gen) is None
+            and not _peer_bytes_held()):
         return False
     missed = st.shortfall_missed_at
     return (missed is None
             or time.perf_counter() - missed >= _SHORTFALL_RETRY_S)
 
 
-def cover_admission_shortfall(gen, projected: float, slack: float) -> bool:
-    """Evict what a pending join is over budget from the prompt cache
-    pool, the coldest first, and what the pool cannot give from the
+def shortfall_join_admitted(gen, uids) -> None:
+    """Clear the wait of the join a peer teardown held once any of its
+    ``uids`` is admitted."""
+    st = getattr(gen, "_kq_governor", None)
+    flag = getattr(st, "shortfall_pending", None)
+    if flag is not None and not flag.isdisjoint(uids):
+        st.shortfall_pending = None
+
+
+def shortfall_join_queued(gen, queued) -> None:
+    """Clear the wait of the join a peer teardown held once none of its
+    uids is in ``queued``, the uids still waiting for admission."""
+    st = getattr(gen, "_kq_governor", None)
+    flag = getattr(st, "shortfall_pending", None)
+    if flag is not None and flag.isdisjoint(queued):
+        st.shortfall_pending = None
+
+
+def _landing(st: "_GovState") -> bool:
+    """Whether this pass is the first after the teardowns a join waits for
+    landed. The wait is that join's: the gate clears it once the join is
+    admitted or leaves the queue, so no other join's pass gets here."""
+    return (st.shortfall_pending is not None
+            and cluster_memory.peer_pending_bytes() == 0)
+
+
+def cover_admission_shortfall(gen, projected: float, slack: float,
+                              uids=()) -> bool:
+    """Evict what a pending join of ``uids`` is over budget: peer bytes
+    first, then the prompt cache pool, the coldest first, then the
     drafter's prefix layer, least recently used first, so the gate admits
     the join now and not after the deferral. ``slack`` is the gate's price
     of what the batch grows by before the join lands. True when the
     eviction gave the shortfall and the join then fits.
 
-    Nothing is evicted when the join fits already or when the two cannot
-    cover the whole shortfall: the deferral and its handoff stand."""
+    Nothing is evicted when the join fits already or when all of them
+    cannot cover the whole shortfall: the deferral and its handoff stand.
+    Peer bytes still coming back count as freed. While any count toward
+    the shortfall the join defers, with no retry back-off, and the first
+    pass after they land measures it again."""
     if not shortfall_eviction_due(gen):
         return False
     st = gen._kq_governor
+    if _landing(st):
+        st.shortfall_pending = None
+        mx.clear_cache()
+        left = _admission_shortfall(gen, st, projected)
+        if left is not None and left < 0:
+            st.shortfall_missed_at = None
+            _log.info("[governor] the peer bytes a join waited for are "
+                      "back; the join fits")
+            return True
     mgr, spec = _shortfall_pool(gen), _shortfall_spec(gen)
     short = _admission_shortfall(gen, st, projected)
     if short is None or short < 0:
         return False
     now = time.perf_counter()
     want = short + max(0.0, slack)
+    peer = cluster_memory.peer_reclaimable_bytes()
+    pending = cluster_memory.peer_pending_bytes()
     room = ((mgr.reclaimable_bytes() if mgr is not None else 0)
-            + (spec.governor_bytes() if spec is not None else 0))
+            + (spec.governor_bytes() if spec is not None else 0)
+            + peer + pending)
     if room < want:
         st.shortfall_missed_at = now
         return False
+    if peer or pending:
+        return _cover_with_peer_bytes(gen, st, projected, uids, want, short,
+                                      pending)
     pool_freed = mgr.evict_bytes(want) if mgr is not None else 0
     spec_freed = (spec.evict_bytes(want - pool_freed)
                   if spec is not None and pool_freed < want else 0)
@@ -439,6 +507,48 @@ def cover_admission_shortfall(gen, projected: float, slack: float) -> bool:
               "drafter's prefix layer; the join %s",
               short / 1e9, pool_freed / 1e9, spec_freed / 1e9,
               "fits" if fits else "is still over budget")
+    return fits
+
+
+def _cover_with_peer_bytes(gen, st: "_GovState", projected: float, uids,
+                           want: float, short: float, pending: int) -> bool:
+    """The rest of ``cover_admission_shortfall`` when peer bytes count:
+    the ones still coming back come off ``want`` first, then peer bytes
+    are evicted, then the prompt cache pool and the drafter's prefix layer
+    give what is still short."""
+    mgr, spec = _shortfall_pool(gen), _shortfall_spec(gen)
+    rest = want - pending
+    peer_freed = peer_pending = 0
+    if rest > 0:
+        peer_freed, peer_pending = cluster_memory.evict_peer_bytes(
+            math.ceil(rest))
+        rest -= peer_freed + peer_pending
+    pool_freed = mgr.evict_bytes(rest) if mgr is not None and rest > 0 else 0
+    spec_freed = (spec.evict_bytes(rest - pool_freed)
+                  if spec is not None and pool_freed < rest else 0)
+    freed = peer_freed + pool_freed + spec_freed
+    if freed or peer_pending:
+        # A pass that only waits evicts and logs nothing.
+        if freed:
+            mx.clear_cache()
+        _STATS["shortfall_evictions"] += 1
+        _STATS["last_action"] = (
+            f"admission shortfall evict freed {freed / 1e9:.2f} GB, "
+            f"{(pending + peer_pending) / 1e9:.2f} GB coming back")
+        _log.info("[governor] admission shortfall %.2f GB: evicted %.2f GB "
+                  "of peer bytes now and %.2f GB in teardown, %.2f GB of the "
+                  "prompt cache pool and %.2f GB of the drafter's prefix "
+                  "layer; %.2f GB were already coming back",
+                  short / 1e9, peer_freed / 1e9, peer_pending / 1e9,
+                  pool_freed / 1e9, spec_freed / 1e9, pending / 1e9)
+    if pending or peer_pending:
+        # The join waits for the teardowns: no retry stamp, and no cache
+        # is evicted for the bytes they give back.
+        st.shortfall_pending = frozenset(uids)
+        return False
+    left = _admission_shortfall(gen, st, projected)
+    fits = left is not None and left < 0
+    st.shortfall_missed_at = None if fits else time.perf_counter()
     return fits
 
 
@@ -911,8 +1021,33 @@ def _floor_evict_fraction(recl: float, floor: float) -> float:
     return min(1.0, max(0.0, want / have))
 
 
+def _evict_peer_first(fraction: float) -> tuple:
+    """Peer bytes a shed of ``fraction`` takes first, and the fraction
+    the registered caches then shed: the need is ``fraction`` of the
+    registered bytes, the peer bytes go up to it and the caches shed the
+    remainder. A full fraction takes all of both. A segment in teardown
+    counts as freed."""
+    if fraction >= 1.0:
+        freed, pending = cluster_memory.evict_peer_bytes(
+            cluster_memory.peer_reclaimable_bytes())
+        return float(freed + pending), fraction
+    local = _registered_bytes()
+    need = fraction * local
+    if need <= 0:
+        return 0.0, fraction
+    freed, pending = cluster_memory.evict_peer_bytes(math.ceil(need))
+    took = float(freed + pending)
+    if not took:
+        return 0.0, fraction
+    return took, max(0.0, need - took) / local
+
+
 def _evict_registered(fraction: float) -> float:
     freed = 0.0
+    if cluster_memory.peer_reclaimable_bytes() > 0:
+        freed, fraction = _evict_peer_first(fraction)
+        if fraction <= 0.0:
+            return freed
     for name in list(_REG):
         entry = _REG.get(name)
         if entry is None:

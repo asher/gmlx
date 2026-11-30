@@ -23,6 +23,11 @@ for that with no lock held, up to ``drain_wait_s``, and then takes the
 normal path; a segment past the limit keeps draining, so a retry finds
 the room. An acquire for a draining entry's key waits for its teardown
 and builds fresh; a draining segment's own load is refused.
+
+The memory governor takes idle segments too, for its peer bytes
+(``gmlx.cluster.memory``): each leaves the pool at once and tears down on
+a thread of its own under the build lock, and its bytes count in
+``shed_segment_bytes`` until that teardown ends.
 """
 
 from __future__ import annotations
@@ -33,6 +38,13 @@ import time
 
 from .residency_types import (SEGMENT_KIND, SegmentNoRoom, _Drained, _Entry,
                               _log, _victim_order)
+
+
+def _sheddable(e: _Entry) -> bool:
+    """Whether the governor may take ``e`` for its peer bytes: an idle
+    segment that is not draining."""
+    return (e.kind == SEGMENT_KIND and e.busy == 0 and not e.draining
+            and not e.pinned)
 
 
 def _peer_room(e: _Entry) -> bool:
@@ -49,6 +61,8 @@ class _Segments:
     # Seconds a load waits for the segments it drains; None reads the
     # cluster config's default.
     drain_wait_s: float | None = None
+    # The bytes of the segments the governor took whose teardown runs.
+    _shed_tearing: int = 0
 
     def _drain_wait_limit(self) -> float:
         if self.drain_wait_s is not None:
@@ -173,6 +187,64 @@ class _Segments:
             finally:
                 self._teardown_all(torn, released)
         return True
+
+    def idle_segment_bytes(self) -> int:
+        """The bytes of the idle segments the governor may take, as of
+        ``figures``: read with no lock, as the governor runs on an engine
+        thread. ``shed_segments`` checks each one again under the lock."""
+        return sum(self._entry_bytes(e) for e in self.figures.entries
+                   if _sheddable(e))
+
+    def shed_segment_bytes(self) -> int:
+        """The bytes of the segments ``shed_segments`` took whose teardown
+        has not ended."""
+        return self._shed_tearing
+
+    def shed_segments(self, want: int) -> int:
+        """Take idle segments out of the pool, least recently used first,
+        until their bytes cover ``want``, for the governor. Each tears down
+        on a thread of its own, under the build lock as every teardown is,
+        and its bytes count in ``shed_segment_bytes`` until that ends; the
+        caller never waits for the build lock. Returns the bytes taken."""
+        if want <= 0:
+            return 0
+        taken: list = []
+        with self._lock:
+            got = 0
+            for e in sorted((e for e in self._entries.values()
+                             if _sheddable(e)), key=_victim_order):
+                if got >= want:
+                    break
+                self._detach(e, taken)
+                got += e.tearing
+            if not taken:
+                return 0
+            sizes = [(e, e.tearing) for e in taken]
+            self._shed_tearing += got
+            self._publish()
+        names = ", ".join(f"{os.path.basename(str(e.model_path))} layers "
+                          f"{e.cache_key[3]}-{e.cache_key[4]}" for e in taken)
+        _log.info("memory governor: evicting %d idle segment(s) of other "
+                  "Macs, %.1f GB: %s", len(taken), got / 1e9, names)
+        for e, n in sizes:
+            threading.Thread(target=self._shed_teardown, args=(e, n),
+                             daemon=True, name="gmlx-segment-shed").start()
+        return got
+
+    def _shed_teardown(self, entry: _Entry, nbytes: int) -> None:
+        """Tear down a segment ``shed_segments`` took, under the build lock,
+        and take its bytes off ``shed_segment_bytes`` however that ends."""
+        released: list = []
+        try:
+            with self._teardown_window(released, lambda e: e is entry):
+                self._teardown_all([entry], released)
+        except Exception as e:  # noqa: BLE001 - the thread's end
+            _log.warning("the segment of %s the memory governor took did not "
+                         "tear down: %s",
+                         os.path.basename(str(entry.model_path)), e)
+        finally:
+            with self._lock:
+                self._shed_tearing -= nbytes
 
     def _segment_room(self, incoming: int, model_path) -> None:
         """Under _lock: raise SegmentNoRoom unless the idle entries a

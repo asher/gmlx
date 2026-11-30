@@ -1,0 +1,369 @@
+"""The memory governor frees the bytes this Mac holds for other Macs of a
+cluster before its own caches: the prefix-cache snapshots held for them,
+oldest first, then their idle segments, least recently used first. A join's
+admission counts them toward the room and waits for a segment's teardown;
+a shed takes them up to its need, and the registered caches shed only the
+rest. With no cluster every figure is what it was.
+
+CPU only: each segment is a real pool entry with its own thread, the
+snapshot store and the prompt cache pool are stand-ins, and the headroom
+is scripted from what each holder gave back."""
+from __future__ import annotations
+
+import contextlib
+import importlib
+import threading
+import time
+from types import SimpleNamespace
+
+import pytest
+
+import gmlx.cluster.memory as cm
+import gmlx.serve.admit_gate as ag
+import gmlx.serve.governor as gov
+import gmlx.serve.memory as sm
+from gmlx._vendor.mlx_vlm.generate import ar
+from test_admit_gate import FakeBatch, FakeGen, FakeKV, _Clock, _fake_next, _pending
+from test_residency import GB, acquire, make_pool
+from test_residency_segment import _segment
+
+pytestmark = pytest.mark.host_gb(64)
+
+
+class _Snapshots:
+    """Snapshots held for peers, oldest first, each freed whole."""
+
+    def __init__(self, *sizes_gb):
+        self.held = [int(g * GB) for g in sizes_gb]
+        self.evicted: list = []
+
+    def nbytes(self):
+        return sum(self.held)
+
+    def pending(self):
+        return 0
+
+    def evict(self, want):
+        freed = 0
+        while self.held and freed < want:
+            n = self.held.pop(0)
+            self.evicted.append(n)
+            freed += n
+        return freed, 0
+
+
+class _PromptPool:
+    """A prompt cache pool: what it holds, and each eviction asked of it."""
+
+    def __init__(self, gb):
+        self.held = int(gb * GB)
+        self.asked: list = []
+
+    def reclaimable_bytes(self):
+        return self.held
+
+    def evict_bytes(self, want):
+        self.asked.append(int(want))
+        n = min(self.held, max(0, int(want)))
+        self.held -= n
+        return n
+
+
+class _Registered:
+    """A registered cache: its bytes, and each fraction asked of it."""
+
+    def __init__(self, gb):
+        self.held = float(gb * GB)
+        self.asked: list = []
+
+    def nbytes(self):
+        return self.held
+
+    def evict(self, fraction):
+        self.asked.append(fraction)
+        n = fraction * self.held
+        self.held -= n
+        return n
+
+
+@pytest.fixture
+def rig(monkeypatch):
+    """The gate over a stock tick that admits, a pool to host segments in,
+    and no snapshot store."""
+    monkeypatch.delenv("GMLX_GOVERNOR", raising=False)
+    monkeypatch.delenv("GMLX_ADMIT_DEFER_MAX_S", raising=False)
+    monkeypatch.setattr(ar.BatchGenerator, "_next", _fake_next)
+    clock = _Clock()
+    monkeypatch.setattr(ag, "time", SimpleNamespace(perf_counter=clock))
+    ag.install_admit_headroom_gate()
+    monkeypatch.setattr(sm, "admission_slack_bytes", lambda gen, n: 0.0)
+    monkeypatch.setitem(gov._STATS, "shortfall_evictions", 0)
+    monkeypatch.setattr(gov, "_REG", {})
+    _, pool, _ = make_pool(64, {"/own.gguf": 1})
+    monkeypatch.setattr(cm, "_pool", lambda: pool)
+    monkeypatch.setattr(cm, "_snapshots", None)
+    yield SimpleNamespace(tick=ar.BatchGenerator._next, clock=clock, pool=pool,
+                          mp=monkeypatch)
+    _landed()
+
+
+def _landed():
+    """Wait for the teardowns of the segments the governor took."""
+    for t in threading.enumerate():
+        if t.name == "gmlx-segment-shed":
+            t.join(30)
+            assert not t.is_alive()
+
+
+@contextlib.contextmanager
+def _teardowns_held(pool):
+    """Hold every teardown behind the build lock, as a cold build would."""
+    pool._build_lock.acquire()
+    try:
+        yield
+    finally:
+        pool._build_lock.release()
+        _landed()
+
+
+def _peers(rig, snaps=(), segs=()):
+    """Snapshots held for peers and their idle segments, the first segment
+    used least recently."""
+    store = _Snapshots(*snaps) if snaps else None
+    rig.mp.setattr(cm, "_snapshots", store)
+    entries = [_segment(rig.pool, f"/peer{i}.gguf", gb)
+               for i, gb in enumerate(segs)]
+    return store, entries
+
+
+def _join(rig, projected_gb, free_gb, store=None, segs=(), prompt=None,
+          gate_head_gb=0.5):
+    """A decoding row and a waiting request of ``projected_gb``, which the
+    gate's own test defers. The governor measures ``free_gb`` plus what the
+    snapshots, the prompt cache pool and each torn down segment gave back."""
+    snaps0 = store.nbytes() if store is not None else 0
+    prompt0 = prompt.held if prompt is not None else 0
+    box = SimpleNamespace(projected=projected_gb * GB,
+                          gate_head=gate_head_gb * GB)
+
+    def head():
+        back = sum(e.footprint for e in segs if e.gone.is_set())
+        return (free_gb * GB + back
+                + snaps0 - (store.nbytes() if store is not None else 0)
+                + prompt0 - (prompt.held if prompt is not None else 0))
+
+    rig.mp.setattr(gov, "_headroom_and_ws", lambda margin: (head(), 100e9))
+
+    def project(gen, cands):
+        gen._kq_admit_last_projection = (time.perf_counter(), box.projected)
+        return box.projected, box.gate_head, "kv"
+
+    rig.mp.setattr(sm, "project_admission", project)
+    g = FakeGen(rows=1, pending=(1,))
+    g._kq_admit_kv_rates = {"k": {"rate": 1.0, "window": None}}
+    if prompt is not None:
+        g.apc_manager = prompt
+    gov._state(g)
+    return g, box
+
+
+def _pass(rig, g):
+    rig.clock.advance(0.05)
+    rig.tick(g)
+
+
+def test_a_join_waits_for_the_segment_it_evicts_and_is_admitted_when_it_lands(rig):
+    """A join 3 GB short, with 1 GB in the prompt cache pool: today it would
+    defer and evict nothing. With 2 GB of snapshots and two 4 GB idle
+    segments the room is there. The snapshots go first, oldest first; the
+    least recently used segment goes for what they cannot cover. The join
+    defers on every pass of the teardown, with no retry stamp, and nothing
+    more is evicted for the bytes coming back. The first pass after the
+    teardown lands admits it on the governor's measure, though the gate's
+    own test still has it over."""
+    store, segs = _peers(rig, snaps=(1, 1), segs=(4, 4))
+    prompt = _PromptPool(1)
+    g, _ = _join(rig, 4, 1, store, segs, prompt)
+    st = gov._state(g)
+    with _teardowns_held(rig.pool):
+        for _ in range(3):
+            _pass(rig, g)
+            assert g.admitted == []
+            assert st.shortfall_pending == {1}
+            assert st.shortfall_missed_at is None
+            assert store.held == [] and len(store.evicted) == 2
+            assert not rig.pool._in_pool(segs[0]) and rig.pool._in_pool(segs[1])
+            assert cm.peer_pending_bytes() == 4 * GB
+            assert cm.peer_reclaimable_bytes() == 4 * GB
+            assert prompt.asked == []
+        assert gov._STATS["shortfall_evictions"] == 1
+    assert cm.peer_pending_bytes() == 0 and segs[0].gone.is_set()
+    _pass(rig, g)
+    assert g.admitted == [1]
+    assert st.shortfall_pending is None
+    assert rig.pool._in_pool(segs[1]) and prompt.asked == []
+
+
+@pytest.mark.parametrize("projected_gb, admitted, snaps_left, segs_left", [
+    (2.5, [1], 0, 2), (13, [], 2, 2)], ids=["snapshots-cover", "all-short"])
+def test_snapshots_go_before_a_segment_and_nothing_goes_when_all_are_short(
+        rig, projected_gb, admitted, snaps_left, segs_left):
+    """A join 1.5 GB short takes the 2 GB of snapshots and no segment, and
+    is admitted on the same pass. A join 12 GB short, with 11 GB in
+    snapshots, segments and the prompt cache pool together, takes nothing
+    and stamps its retry, as today."""
+    store, segs = _peers(rig, snaps=(1, 1), segs=(4, 4))
+    prompt = _PromptPool(1)
+    g, _ = _join(rig, projected_gb, 1, store, segs, prompt)
+    st = gov._state(g)
+    _pass(rig, g)
+    assert g.admitted == admitted
+    assert len(store.held) == snaps_left
+    assert sum(rig.pool._in_pool(e) for e in segs) == segs_left
+    assert prompt.asked == [] and st.shortfall_pending is None
+    assert (st.shortfall_missed_at is None) == bool(admitted)
+
+
+def test_the_landing_pass_runs_with_nothing_left_to_evict(rig):
+    """No prompt cache pool, no drafter, and one segment that the join
+    takes whole: once it is torn down there are no peer bytes either, and
+    the pass after still measures the join and admits it."""
+    _, segs = _peers(rig, segs=(4,))
+    g, _ = _join(rig, 3, 1, segs=segs)
+    with _teardowns_held(rig.pool):
+        _pass(rig, g)
+        assert g.admitted == []
+    assert cm.peer_reclaimable_bytes() == cm.peer_pending_bytes() == 0
+    assert gov._shortfall_pool(g) is None and gov._shortfall_spec(g) is None
+    _pass(rig, g)
+    assert g.admitted == [1]
+
+
+@pytest.mark.parametrize("route", ["ceiling", "lone", "fits"])
+def test_the_wait_ends_with_its_join_and_the_next_join_starts_fresh(rig, route):
+    """A join that waits for a teardown is admitted another way: through
+    the defer ceiling, alone on an idle batch, or on the gate's own test.
+    The first two skip the admitting line, so the wait ends when the gate
+    finds the join gone from the queue; the third ends it as it admits.
+    The next join's first pass is a normal one: it fits the governor's
+    measure, is over the gate's, and defers."""
+    _, segs = _peers(rig, segs=(4,))
+    g, box = _join(rig, 3, 1, segs=segs)
+    st = gov._state(g)
+    if route == "ceiling":
+        rig.mp.setenv("GMLX_ADMIT_DEFER_MAX_S", "0.5")
+    with _teardowns_held(rig.pool):
+        _pass(rig, g)
+        assert st.shortfall_pending == {1}
+        if route == "ceiling":
+            rig.clock.advance(1.0)
+            _pass(rig, g)
+            rig.clock.advance(1.0)
+        elif route == "lone":
+            g._generation_batch = FakeBatch([], [])
+        else:
+            box.gate_head = 8 * GB
+        _pass(rig, g)
+        assert g.admitted == [1]
+        assert st.shortfall_pending == (None if route == "fits" else {1})
+    g._generation_batch = FakeBatch([100], [FakeKV()])
+    g._unprocessed_sequences.append(_pending(2))
+    box.projected, box.gate_head = 2 * GB, 0.5 * GB
+    _pass(rig, g)
+    assert st.shortfall_pending is None
+    assert g.admitted == [1]
+
+
+def test_a_shed_takes_peer_bytes_first_and_the_caches_only_the_rest(rig):
+    """Half of 8 GB of registered caches is a need of 4 GB. The 1 GB
+    snapshot and a 2 GB segment give 3 GB, the segment counted as freed
+    while it tears down, and the caches shed the last 1 GB of it."""
+    store, segs = _peers(rig, snaps=(1,), segs=(2,))
+    reg = _Registered(8)
+    rig.mp.setattr(gov, "_REG", {"local": (reg.nbytes, reg.evict)})
+    with _teardowns_held(rig.pool):
+        assert gov._evict_registered(0.5) == 4 * GB
+        assert cm.peer_pending_bytes() == 2 * GB
+    assert reg.asked == [0.125]
+    assert store.held == [] and not rig.pool._in_pool(segs[0])
+
+
+def test_peer_bytes_that_cover_the_need_spare_the_caches(rig):
+    """A quarter of 8 GB is 2 GB: the snapshot and the least recently used
+    segment cover it, and the caches and the other segment stay."""
+    store, segs = _peers(rig, snaps=(1,), segs=(2, 2))
+    reg = _Registered(8)
+    rig.mp.setattr(gov, "_REG", {"local": (reg.nbytes, reg.evict)})
+    assert gov._evict_registered(0.25) == 3 * GB
+    assert reg.asked == [] and store.held == []
+    assert [rig.pool._in_pool(e) for e in segs] == [False, True]
+
+
+def test_a_full_shed_takes_every_peer_byte_and_every_cache(rig):
+    store, segs = _peers(rig, snaps=(1, 1), segs=(2, 2))
+    reg = _Registered(8)
+    rig.mp.setattr(gov, "_REG", {"local": (reg.nbytes, reg.evict)})
+    assert gov._evict_registered(1.0) == 14 * GB
+    assert reg.asked == [1.0] and store.held == []
+    assert not any(rig.pool._in_pool(e) for e in segs)
+    assert cm.peer_reclaimable_bytes() == 0
+
+
+def test_a_segment_with_a_live_request_cache_is_no_peer_byte(rig):
+    """A segment whose link holds a live request cache is in use between
+    two tokens: the governor neither counts it nor takes it."""
+    _, segs = _peers(rig, segs=(2, 2))
+    assert rig.pool.segment_rows(segs[0], 1)
+    assert cm.peer_reclaimable_bytes() == 2 * GB
+    assert cm.evict_peer_bytes(4 * GB) == (0, 2 * GB)
+    assert rig.pool._in_pool(segs[0]) and not rig.pool._in_pool(segs[1])
+    rig.pool.segment_rows(segs[0], -1)
+
+
+@pytest.mark.parametrize("server", ["none", "own-models-only"])
+def test_no_cluster_means_todays_numbers(monkeypatch, server):
+    """With no segment hosted and no snapshot store, the peer figures are 0
+    and every figure of both paths is what it is without a cluster: the
+    shed hands each cache its fraction as given, and a join's eviction asks
+    the prompt cache pool for exactly its shortfall and slack, or for
+    nothing and stamps its retry."""
+    monkeypatch.delenv("GMLX_GOVERNOR", raising=False)
+    monkeypatch.setattr(cm, "_snapshots", None)
+    monkeypatch.setitem(gov._STATS, "shortfall_evictions", 0)
+    pkg = importlib.import_module("gmlx._vendor.mlx_vlm.server")
+    if server == "none":
+        monkeypatch.delattr(pkg, "_kq_residency_pool", raising=False)
+    else:
+        _, pool, _ = make_pool(64, {"/own.gguf": 4})
+        acquire(pool, "/own.gguf")
+        monkeypatch.setattr(pkg, "_kq_residency_pool", pool, raising=False)
+    assert cm.peer_reclaimable_bytes() == cm.peer_pending_bytes() == 0
+    assert cm.evict_peer_bytes(4 * GB) == (0, 0)
+
+    reg = _Registered(8)
+    monkeypatch.setattr(gov, "_REG", {"local": (reg.nbytes, reg.evict)})
+    for f in (0.3, 0.0, 1.0):
+        reg.held = 8.0 * GB
+        assert gov._evict_registered(f) == f * 8.0 * GB
+        assert reg.asked[-1] is f
+
+    prompt = _PromptPool(4)
+    monkeypatch.setattr(gov, "_headroom_and_ws", lambda margin: (
+        1 * GB + 4 * GB - prompt.held, 100e9))
+    g = FakeGen(rows=1, pending=(1,))
+    g._kq_admit_kv_rates = {"k": {"rate": 1.0, "window": None}}
+    st = gov._state(g)
+    assert not gov.shortfall_eviction_due(g)
+    g.apc_manager = prompt
+    assert gov.shortfall_eviction_due(g)
+    want = int(gov._admission_shortfall(g, st, 3 * GB) + 0.25 * GB)
+    assert gov.cover_admission_shortfall(g, 3 * GB, 0.25 * GB, [1])
+    assert prompt.asked == [want]
+    assert gov._STATS["shortfall_evictions"] == 1
+    assert gov._STATS["last_action"] == (
+        f"admission shortfall evict freed {want / 1e9:.2f} GB")
+    assert st.shortfall_pending is None and st.shortfall_missed_at is None
+    assert not gov.cover_admission_shortfall(g, 40 * GB, 0.0, [1])
+    assert prompt.asked == [want]
+    assert st.shortfall_missed_at is not None
+    assert not gov.shortfall_eviction_due(g)

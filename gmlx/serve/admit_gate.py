@@ -28,12 +28,17 @@ rest re-project next tick, so past-ceiling admission stays serialized
 for as long as the projection keeps failing.
 
 Before it declines, the gate has the governor evict what the join is
-over the governed budget from the prompt cache pool, the coldest blocks
-first, then from a drafter's prefix layer
-(governor.cover_admission_shortfall), and admits on the same tick when
-that covers it. Both are plain active memory to the budget, so full
-caches would otherwise defer every join. Caches that cannot cover the
-whole shortfall together are left alone and the deferral above stands.
+over the governed budget: the bytes this Mac holds for other Macs of a
+cluster first, then the prompt cache pool, the coldest blocks first,
+then a drafter's prefix layer (governor.cover_admission_shortfall), and
+admits on the same tick when that covers it. All of them are plain
+active memory to the budget, so full caches would otherwise defer every
+join. Caches that cannot cover the whole shortfall together are left
+alone and the deferral above stands. When the bytes come back only as a
+peer's segment finishes its teardown, the join defers until it does and
+is admitted on the governor's measure on the pass after; the gate passes
+the governor the join's uids, and clears that wait once one of them is
+admitted or none is still queued.
 
 The projection is conservative in one direction by design: a finished
 batch that has not yet released its footprint makes measured headroom
@@ -106,6 +111,9 @@ def _candidate_uids(gen) -> list:
 
 
 def _prune_state(gen, pending_uids) -> None:
+    from .governor import shortfall_join_queued
+
+    shortfall_join_queued(gen, pending_uids)
     deferred = getattr(gen, "_kq_admit_deferred_s", None)
     if deferred:
         for uid in [u for u in deferred if u not in pending_uids]:
@@ -237,7 +245,8 @@ def _evict_shortfall(gen, cands, projected: float) -> bool:
     if not shortfall_eviction_due(gen):
         return False
     return cover_admission_shortfall(
-        gen, projected, admission_slack_bytes(gen, len(cands)))
+        gen, projected, admission_slack_bytes(gen, len(cands)),
+        [s[0] for s in cands])
 
 
 def _evict_shortfall_held(gen, cands) -> bool:
@@ -260,7 +269,11 @@ def _evict_shortfall_held(gen, cands) -> bool:
 def _log_admit(gen, uids, deferred) -> None:
     """Mark deferred candidates for the admitting line, which the wrapper
     logs once the tick has taken them (_log_taken). The pacer inside the
-    gate can still hold a join the gate lets through."""
+    gate can still hold a join the gate lets through. A join the governor
+    held for a peer's teardown no longer waits for it."""
+    from .governor import shortfall_join_admitted
+
+    shortfall_join_admitted(gen, uids)
     waited = {u: deferred[u] for u in uids if u in deferred}
     gen._kq_admit_announce = waited or None
 
