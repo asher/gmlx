@@ -149,14 +149,30 @@ def _kq_decode_kernel():
     return fn
 
 
-def _prefill_route(queries, q_keys, q_values, scale, mask, group_size, bits):
+def takes_prefill_route(width: int) -> bool:
+    """Whether a query ``width`` rows wide over a quantized cache takes the
+    prefill route: GMLX_KV8_PREFILL_FLASH on, and the width at
+    GMLX_KV8_PREFILL_FLASH_MIN_L or more. A family that builds its scores
+    by hand reads the same switch."""
+    return width >= env_int(
+        "GMLX_KV8_PREFILL_FLASH_MIN_L", _PREFILL_MIN_L
+    ) and env_bool("GMLX_KV8_PREFILL_FLASH", True)
+
+
+def dequantized_kv(q_keys, q_values, group_size, bits):
+    """The keys and values of a quantized cache's packed state, each
+    dequantized once: the prefill route's dense K/V."""
     # Cache fetches are lazy strided slices, and mlx before 0.32.2
     # dequantized strided biases wrong (mlx #4381). A contiguous slice
     # costs nothing here.
-    keys = mx.dequantize(*(mx.contiguous(t) for t in q_keys),
-                         group_size=group_size, bits=bits)
-    values = mx.dequantize(*(mx.contiguous(t) for t in q_values),
-                           group_size=group_size, bits=bits)
+    return tuple(
+        mx.dequantize(*(mx.contiguous(t) for t in q), group_size=group_size,
+                      bits=bits)
+        for q in (q_keys, q_values))
+
+
+def _prefill_route(queries, q_keys, q_values, scale, mask, group_size, bits):
+    keys, values = dequantized_kv(q_keys, q_values, group_size, bits)
     return mx.fast.scaled_dot_product_attention(
         queries, keys, values, scale=scale, mask=mask)
 
@@ -221,9 +237,7 @@ def quantized_scaled_dot_product_attention(
     group_size: int = 64,
     bits: int = 8,
 ) -> mx.array:
-    if queries.shape[-2] >= env_int(
-        "GMLX_KV8_PREFILL_FLASH_MIN_L", _PREFILL_MIN_L
-    ) and env_bool("GMLX_KV8_PREFILL_FLASH", True):
+    if takes_prefill_route(queries.shape[-2]):
         return _prefill_route(
             queries, q_keys, q_values, scale, mask, group_size, bits
         )
