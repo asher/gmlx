@@ -41,8 +41,12 @@ def _pressure_level() -> int:
 
 
 def _unwired():
+    # Cleared first when a take of peer bytes landed since the last clear.
+    from gmlx.cluster import memory as cluster_memory
+
     from .kernel_vm import unwired_bytes
 
+    cluster_memory.clear_if_dirty()
     return unwired_bytes()
 
 

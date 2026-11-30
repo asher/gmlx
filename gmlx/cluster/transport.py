@@ -129,12 +129,17 @@ def _wait_s(deadline: float | None, stall_s: float | None, what: str,
 def payload_room() -> int:
     """The most payload bytes one frame may carry into this process: the
     memory of this Mac that is not wired (``kernel_vm.unwired_bytes``, the
-    governor's measure), else its free pages off macOS, else its RAM."""
+    governor's measure), with the landed peer bytes MLX's cache may hold
+    read as free, as a read on each frame never clears
+    (``memory.landed_in_cache``); else its free pages off macOS, else its
+    RAM."""
     from gmlx.serve import kernel_vm
+
+    from . import memory
 
     got = kernel_vm.unwired_bytes()
     if got is not None:
-        return int(got)
+        return int(got) + memory.landed_in_cache()
     try:
         return int(os.sysconf("SC_AVPHYS_PAGES") * os.sysconf("SC_PAGE_SIZE"))
     except (ValueError, OSError, AttributeError):

@@ -729,13 +729,17 @@ class GmlxAPCManager(_apc.APCManager):
         tests never stop a store). A block store runs as one
         uninterrupted call between governed ticks (~30 s for an
         80k-token row), so it checks the floor itself per block and
-        stops storing rather than wiring the box past it."""
+        stops storing rather than wiring the box past it. MLX's cache is
+        cleared first when a take of peer bytes landed since the last
+        clear, as its buffers may read as wired."""
+        from gmlx.cluster import memory as cluster_memory
         from gmlx.serve.governor import armed_kernel_floor_bytes
         from gmlx.serve.kernel_vm import unwired_bytes
 
         floor = armed_kernel_floor_bytes()
         if floor <= 0:
             return False
+        cluster_memory.clear_if_dirty()
         unw = unwired_bytes()
         return unw is not None and unw < floor
 

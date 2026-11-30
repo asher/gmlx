@@ -219,7 +219,7 @@ _WIRE_WAIT_S = 10.0
 
 class _ChunkGuard:
     """Before each chunk of a resident wire: True once unwired RAM, read
-    live (``budget.unwired_ram_bytes``), covers ``keep`` plus the chunk.
+    live (``budget.unwired_on_step``), covers ``keep`` plus the chunk.
     With the pre-load check's keep, that check runs again before each
     chunk: each chunk takes its bytes out of unwired RAM, so a wire the
     check passed goes through, unless another process wires more or the
@@ -252,7 +252,7 @@ class _ChunkGuard:
         best = None
         try:
             while True:
-                self.last = budget.unwired_ram_bytes()
+                self.last = budget.unwired_on_step()
                 if self.last is None or self.last >= self.line:
                     return True
                 now = time.monotonic()
@@ -1587,7 +1587,7 @@ def install_expert_streaming(
                      and os.environ.get("GMLX_DECODE_ARENA_GB"))
     avail0 = None
     if arena_kw and feeder_prefill:
-        from gmlx.stream.budget import unwired_ram_bytes
+        from gmlx.stream.budget import unwired_cleared
         from gmlx.stream.prefill_feeder import ring_bytes
 
         # Sized before the ring exists: its slots are wired at
@@ -1595,7 +1595,7 @@ def install_expert_streaming(
         # them twice.
         ring = ring_bytes(prefetcher.offsets)
         if env_arena:
-            avail0 = unwired_ram_bytes()
+            avail0 = unwired_cleared()
         else:
             held = _decode_arena_bytes(
                 total_bytes + lora_bytes, prefetcher.offsets, budget, ring_bytes=ring,

@@ -108,6 +108,23 @@ def _unwired_plus(freeing_bytes: Freeing) -> int | None:
     return None if free is None else free + int(freeing_now(freeing_bytes))
 
 
+def unwired_cleared() -> int | None:
+    """``unwired_ram_bytes`` for a read off the decode path: MLX's cache is
+    cleared first when a take of peer bytes landed since the last clear
+    (``gmlx.cluster.memory.clear_if_dirty``)."""
+    return _unwired_plus(0)
+
+
+def unwired_on_step() -> int | None:
+    """``unwired_ram_bytes`` for a read on a decode step, which never
+    clears: the landed peer bytes MLX's cache may still hold read as
+    unwired (``gmlx.cluster.memory.landed_in_cache``)."""
+    from gmlx.cluster import memory as cluster_memory
+
+    free = unwired_ram_bytes()
+    return None if free is None else free + cluster_memory.landed_in_cache()
+
+
 def unwired_ram_bytes() -> int | None:
     """RAM a wire can take: every page that is neither wired nor holding
     compressed data (``kernel_vm.unwired_bytes``), read at the moment of

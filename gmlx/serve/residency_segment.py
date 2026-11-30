@@ -568,7 +568,7 @@ class _Segments:
         if not landed:
             return
         self._takes = tuple(t for t in self._takes if not match(t))
-        cluster_memory.note_landed()
+        cluster_memory.note_landed(sum(t.nbytes for t in landed))
         self._idle.notify_all()
 
     def note_body_bytes(self, nbytes: int) -> None:

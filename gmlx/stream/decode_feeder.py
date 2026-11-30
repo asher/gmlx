@@ -1169,12 +1169,9 @@ class DecodeFeeder:
         """Whether the memory not wired covers ``nbytes`` above the
         kernel floor. Unknown counts as no room."""
         try:
-            from gmlx.stream.budget import (
-                kernel_floor_bytes,
-                unwired_ram_bytes,
-            )
+            from gmlx.stream.budget import kernel_floor_bytes, unwired_on_step
 
-            avail = unwired_ram_bytes()
+            avail = unwired_on_step()
             if avail is None:
                 return False
             return avail - kernel_floor_bytes() >= nbytes
@@ -2144,9 +2141,9 @@ class DecodeFeeder:
         need = self._arena_bytes_at(self._pressure_steps - 1) - self.arena_bytes
         try:
             from gmlx.stream.budget import _ram_floor_bytes
-            from gmlx.stream.budget import kernel_floor_bytes, unwired_ram_bytes
+            from gmlx.stream.budget import kernel_floor_bytes, unwired_on_step
 
-            avail = unwired_ram_bytes()
+            avail = unwired_on_step()
         except Exception:
             return True
         if avail is None:

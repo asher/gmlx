@@ -35,7 +35,9 @@ cache as used clears it once when it is dirty, before it reads and with
 no pool lock held (:func:`clear_if_dirty`): the headroom under the wired
 cap, and every check of the kernel's memory not wired, which counts the
 cache as wired while a generation holds MLX's wired limit raised. A
-measure that a landing moved while it ran reads once more.
+measure that a landing moved while it ran reads once more. A read on a
+decode step or a frame's receipt never clears: it counts the landed bytes
+MLX's cache may still hold as free instead (:func:`landed_in_cache`).
 
 With no segment hosted here and no snapshot store installed, each function
 returns 0 and frees nothing, so the governor's numbers are what they are
@@ -63,8 +65,13 @@ def node_memory_report() -> dict:
     ``wired_bytes``, the bytes this process holds wired. Each is None when
     MLX's counters cannot be read. The one builder of a node's report;
     called on a listener's threads, which run no split model, so the
-    headroom is this Mac's own."""
+    headroom is this Mac's own. Under the wired cap, where the headroom
+    counts MLX's cache as used, a landing since the last clear clears it
+    first: a follower with no generator of its own clears nowhere else."""
     from gmlx.gen.prefill_decay import headroom_bytes, own_wired_bytes
+    from gmlx.serve.capacity import cap_applies
+
+    clear_if_dirty(cap_applies)
 
     def whole(v):
         return None if v is None else int(v)
@@ -253,15 +260,36 @@ def evict_peer_bytes(want: int, owner=None) -> tuple[int, int]:
 _LANDED_LOCK = threading.Lock()
 _landings = 0
 _dirty = False
+# The bytes of the takes that landed since the last clear.
+_landed_bytes = 0
 
 
-def note_landed() -> None:
-    """A take of this Mac's own landed: its bytes are back, and its
-    buffers may sit in MLX's buffer cache."""
-    global _landings, _dirty
+def note_landed(nbytes: int = 0) -> None:
+    """A take of this Mac's own of ``nbytes`` landed: its bytes are back,
+    and its buffers may sit in MLX's buffer cache."""
+    global _landings, _dirty, _landed_bytes
     with _LANDED_LOCK:
         _landings += 1
         _dirty = True
+        _landed_bytes += max(0, int(nbytes))
+
+
+def landed_in_cache() -> int:
+    """The bytes of the takes that landed since the last clear, as far as
+    MLX's buffer cache holds that many: what a read that must not clear,
+    on a decode step or a frame's receipt, counts as free. 0 when nothing
+    landed. Where no generation holds the wired limit raised, those
+    buffers read as unwired already, so such a read may count them twice
+    until the next measure that clears."""
+    if not _dirty:
+        return 0
+    try:
+        import mlx.core as mx
+
+        cached = int(mx.get_cache_memory())
+    except Exception:  # noqa: BLE001 - no counter: nothing counted
+        return 0
+    return max(0, min(_landed_bytes, cached))
 
 
 def peer_landings() -> int:
@@ -281,7 +309,7 @@ def clear_if_dirty(applies=None) -> bool:
     no pool lock held. One measure makes the clear, and one that comes
     while it runs waits for it, under a lock of its own, so neither reads
     the landed buffers as used. True when this call cleared."""
-    global _dirty
+    global _dirty, _landed_bytes
     if not _dirty and not _CLEAR_LOCK.locked():
         return False
     if applies is not None and not applies():
@@ -289,6 +317,7 @@ def clear_if_dirty(applies=None) -> bool:
     with _CLEAR_LOCK:
         with _LANDED_LOCK:
             was, _dirty = _dirty, False
+            _landed_bytes = 0
         if was:
             try:
                 import mlx.core as mx

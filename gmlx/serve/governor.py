@@ -261,9 +261,11 @@ def governor_stats() -> dict:
     # enabled distinguishes guards-off from guards-quiet in metrics
     out = dict(_STATS, enabled=governor_enabled())
     # The tick samples the kernel only while a batch decodes. A read at
-    # idle gets a live sample, not the last tick's.
+    # idle gets a live sample, not the last tick's, cleared first as the
+    # tick's is after a landing of peer bytes.
     if _ARMED_FLOOR > 0:
         try:
+            cluster_memory.clear_if_dirty()
             unw, waiters = _kernel_unwired(), _kernel_waiters()
         except Exception:
             unw = waiters = None

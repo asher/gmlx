@@ -1197,6 +1197,22 @@ def test_a_measure_a_drop_lands_in_reads_once_more_and_each_byte_once():
     assert runs == [GB, 0, 0]
 
 
+def test_a_landing_counts_its_bytes_until_the_next_clear(monkeypatch):
+    """The drop of a 1 GB snapshot taken for a load lands its bytes: they
+    count as landed in MLX's cache until the next clear."""
+    _, pool, _ = make_pool(10, {})
+    seg = _busy_segment_with_snapshots(pool, GB)
+    monkeypatch.setattr(cm, "_dirty", False)
+    monkeypatch.setattr(cm, "_landed_bytes", 0)
+    with pool._deadline_scope():
+        with pool._lock:
+            assert pool._free_snaps(GB, "for the test") == GB
+        _dropped(pool, seg)
+    assert cm._dirty and cm._landed_bytes == GB
+    cm.clear_if_dirty()
+    assert not cm._dirty and cm._landed_bytes == 0
+
+
 @pytest.mark.parametrize("cluster", [True, False], ids=["cluster", "no cluster"])
 def test_a_streamed_load_that_defers_takes_no_snapshot_and_evicts_as_without_a_cluster(
         cluster):
