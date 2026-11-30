@@ -43,7 +43,9 @@ A reply carries the request's op with bit `0x8000` set and echoes its
 sequence number. A reply that does not echo both closes the link. A
 handle carries the epoch of the listener that issued it in its high 16
 bits, so a follower can refuse a handle from before its restart with
-`E_STALE`.
+`E_STALE`. A listener starts its epochs at a random point, so one that
+starts again is unlikely to issue an epoch of its last run, and takes the
+next epoch only for a connection that has proved the key.
 
 numpy has no bfloat16, so a bfloat16 tensor travels as its uint16 bits
 and becomes bfloat16 again when it turns into an MLX array.
@@ -54,17 +56,27 @@ A receiver bounds each frame from its header, before it reads the rest:
 - After AUTH, at most 4 MiB of meta (`META_MAX`), and no tensors on an op
   that carries none (`NO_PAYLOAD_OPS`: the handshake and control ops,
   LOAD, UNLOAD, the cache ops, FILE_STAT and FILE_END).
-- A payload no larger than the receiver's free memory. The descriptors
-  must add up to the payload length, so the size a frame claims is the
-  size its tensors imply. There is no fixed cap: a payload past free
-  memory raises `ClusterLinkError` and closes the link.
+- A payload no larger than the receiver's memory that is not wired, the
+  governor's measure (`kernel_vm.unwired_bytes`). The descriptors must
+  add up to the payload length, so the size a frame claims is the size
+  its tensors imply. There is no fixed cap.
 
-The receive buffer starts at 1 MiB and doubles as bytes arrive, so a
-header that claims more than the peer sends costs at most twice what
-came. Meta is JSON as `encode` writes it: NaN, Infinity, a number out of
-float range and nesting past the parser's depth are refused. Whatever a
-peer sends, a frame that does not parse raises `ClusterProtocolError`,
-a subclass of `ClusterLinkError`, and closes the connection.
+A request after AUTH whose payload is past that bound is read into
+nothing, a piece of 1 MiB at a time and each gap between bytes held to
+`timeout_s`, and answered `E_MEMORY` with a log line; the link stays
+open. A reply past it, and any frame past it on the client side, raises
+`ClusterLinkError` and closes the link. Before AUTH a frame carries no
+payload at all.
+
+A part of a frame up to 1 MiB is read into a buffer of its size, and a
+larger one lands in one anonymous mapping of its exact size, committed as
+bytes arrive, so a header that claims more than the peer sends costs only
+the pages that came. No send or receive call moves more than 1 GiB, since
+macOS refuses a call past 2 GiB. Meta is JSON as `encode` writes it: NaN,
+Infinity, a number out of float range and nesting past the parser's depth
+are refused. Whatever a peer sends, a frame that does not parse raises
+`ClusterProtocolError`, a subclass of `ClusterLinkError`, and closes the
+connection.
 
 | Flag | Value | Meaning |
 |------|-------|---------|
@@ -84,28 +96,37 @@ a subclass of `ClusterLinkError`, and closes the connection.
    (a node id of 32 lowercase hex characters, a nonce of 64), refuses
    another protocol with `E_VERSION`, and looks the node id up in the peer
    store, by id only. A node id that is not paired is refused with `E_AUTH`.
-   Otherwise it replies with the same four fields of its own, a nonce,
-   and its epoch in aux.
+   Otherwise it replies with the same four fields of its own and a nonce.
 3. The client checks the reply's forms and that the node id that answered
    is the one it paired, and sends AUTH with an HMAC-SHA256 proof over
    both nonces and both node ids. A proof is 64 lowercase hex characters;
    anything else fails the check without a compare.
-4. The listener checks the proof and replies with its own, which the
-   client checks.
-5. Only now the node fields cross: the client sends a second AUTH with its
-   gmlx, mlx-kquant and mlx versions, source hash, chip and RAM. The
-   listener refuses unequal versions with `E_VERSION` and unequal source
-   with `E_SKEW`, unless `GMLX_CLUSTER_ALLOW_SKEW` is set on its side, and
-   replies with its own node fields, which the client checks the same way.
+4. The listener checks the proof and replies with its own, its node
+   fields (gmlx, mlx-kquant and mlx versions, source hash, chip and RAM)
+   and the link epoch in aux.
+5. The client checks the proof and the node fields: unequal versions are
+   `E_VERSION` and unequal source `E_SKEW`, unless
+   `GMLX_CLUSTER_ALLOW_SKEW` is set on its side. Only when it takes them
+   does it send its own node fields in a second AUTH, which the listener
+   checks the same way and answers with OK.
 
 So a node that has not proved the key learns this Mac's name and
-protocol, never its versions, chip or RAM. A string field of a peer is
-cut to 200 characters, and RAM that is not a byte count reads as 0.
+protocol, never its versions, chip or RAM. A pairing is stored only once
+both sides have passed the checks: the listener stores it after its own
+check, and the joining Mac after that OK. A string field of a peer is cut
+to 200 characters, and each character in it that is not printable, such
+as a newline or an escape, is logged and printed as its backslash escape.
+The same holds for the error text of a peer's reply, cut to 1000
+characters. RAM that is not a byte count reads as 0.
 
 Before AUTH only HELLO and AUTH are read. At most 8 connections wait in
-the handshake at once (`PREAUTH_MAX`); one more is closed at accept with a
-log line. A connection that breaks the handshake, or sends anything that
-does not parse, logs one line and is closed; the listener goes on.
+the handshake at once (`PREAUTH_MAX`), and at most 2 from one address
+(`PREAUTH_PER_SOURCE`). A new connection from an address that has 2
+waiting closes the older of those, and one past the 8 closes the oldest
+of all, so idle sockets cannot hold the port. Those closes log one line
+a minute at most, with a count. A
+connection that breaks the handshake, or sends anything that does not
+parse, logs one line and is closed; the listener goes on.
 
 Pairing rides the same two ops with `purpose: pair` in HELLO. The waiting
 Mac derives a key from the code with scrypt, salted with its own node id,
@@ -163,10 +184,12 @@ IPv6 link-local address, found through `networksetup` and `ifconfig`, and
 loopback. Other link-local interfaces are never bound. An interface name
 binds that interface's addresses, and an address binds itself, each with
 loopback. A wildcard (`0.0.0.0`, `::`, an empty value and their other
-spellings) is refused, in the config and by the listener. A socket on an
-interface's address is also bound to that interface with `IP_BOUND_IF` or
-`IPV6_BOUND_IF`, so a packet for the address that arrives on another
-interface never reaches it; a bare address binds no interface. When the
+spellings) is refused, in the config and by the listener, whether it
+comes from `bind` or from a list of addresses. A socket on an interface's
+address is also bound to that interface with `IP_BOUND_IF` or
+`IPV6_BOUND_IF`: replies go out the bound interface, so a handshake from
+another interface does not complete. A bare address binds no
+interface. When the
 port is taken, the listener logs one line and the cluster is off in that
 process.
 
