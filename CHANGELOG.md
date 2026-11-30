@@ -25,6 +25,8 @@ adhere to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   halved them to 2048.
 - `gmlx serve` keeps Hy4's experts in memory at the default context on a
   256 GB Mac, where its KV room counted 12 GB of prefill scores Hy4 never holds.
+- A chat request with `enable_thinking: false` turns thinking off on Hy4,
+  Hy3, Kimi and MiniMax-M3, where it still reasoned.
 
 ### Changed
 

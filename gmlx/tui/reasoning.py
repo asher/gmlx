@@ -920,3 +920,31 @@ def map_thinking_controls(base: dict, thinking=None, reasoning_effort=None,
               "thinking control is likely a no-op")
         out["enable_thinking"] = mode == "on"
     return out
+
+
+def map_enable_thinking(base: dict, on: bool, template: str, *,
+                        keep=frozenset(), override: bool = True) -> dict:
+    """``base`` with an ``enable_thinking`` value spelled as the switch
+    ``template`` reads in its place (``thinking_mode``, a bare
+    ``thinking``, or Hy3's ``reasoning_effort: no_think``), as
+    :func:`map_thinking_controls` maps ``thinking: on/off``. A template that
+    reads ``enable_thinking`` itself, or has no other switch, gets ``base``
+    back as is. A key named in ``keep`` stays as set, and so does a switch
+    key already in ``base`` when ``override`` is off. With ``override`` on,
+    on clears a ``no_think`` effort and off replaces any effort level."""
+    if (not template or _reads(template, "enable_thinking")
+            or inkling_template(template) or not _has_thinking_switch(template)):
+        return base
+    if _reads(template, "thinking_mode"):
+        key = "thinking_mode"
+    elif _reads_bare_thinking(template):
+        key = "thinking"
+    else:
+        key = "reasoning_effort"
+    if key in keep or (not override and key in base):
+        return base
+    out = dict(base)
+    if key == "reasoning_effort" and (
+            not on or str(out.get(key)).strip().lower() == "no_think"):
+        out.pop(key, None)
+    return map_thinking_controls(out, "on" if on else "off", None, template)

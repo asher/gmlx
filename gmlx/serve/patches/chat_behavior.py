@@ -155,9 +155,24 @@ def _stash_template_kwargs(args, request, _processor):
                                        warn=_warn_thinking)
     from gmlx.tui.reasoning import (
         inkling_template,
+        map_enable_thinking,
+        normalize_template_kwargs,
         off_by_budget,
         thinking_switch_flag,
     )
+
+    # The request's or the server's enable_thinking, which mlx-vlm has
+    # already resolved onto args, spelled as the switch a template reads in
+    # its place (Hy4 reads only reasoning_effort). The request's value wins
+    # over every control but its own template kwargs; the server's fills a
+    # switch nothing else set.
+    if (request_switch or (server_switch and raw is None)) and isinstance(
+            getattr(args, "enable_thinking", None), bool):
+        req_kw = getattr(request, "chat_template_kwargs", None)
+        keep = (frozenset(normalize_template_kwargs(req_kw, template))
+                if isinstance(req_kw, dict) else frozenset())
+        merged = map_enable_thinking(merged, args.enable_thinking, template,
+                                     keep=keep, override=request_switch)
 
     # A template with no thinking switch takes off as a thinking budget of
     # 0. An explicit budget wins.

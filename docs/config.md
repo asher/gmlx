@@ -422,7 +422,10 @@ as it opens. A [`thinking_budget`](#samplingthinking_budget) you set wins
 over it.
 
 A request's `enable_thinking`, `thinking` or `reasoning_effort` field wins
-over the profile. `gmlx run` and `gmlx chat` take `--thinking` and
+over the profile. An `enable_thinking` from the request, a profile's
+`sampling` or `MLX_VLM_ENABLE_THINKING` maps onto a template that reads
+another switch the way `thinking` does, so `false` is `no_think` on Hy3
+and Hy4. `gmlx run` and `gmlx chat` take `--thinking` and
 `--reasoning-effort`.
 
 A request's `thinking` also takes the z.ai form, `{"type": "enabled"}` or
