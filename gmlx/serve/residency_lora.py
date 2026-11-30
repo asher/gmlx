@@ -410,7 +410,7 @@ class _LoraTurn:
         ids = {id(e) for e in own}
         kind = _owner_kind(owner)
         chat = [e for e in es if id(e) not in ids and not e.pinned
-                and not e.is_image and e.busy > e.retained]
+                and e.is_chat and e.busy > e.retained]
         resident = self._lora_resident(live)
         if budget and resident + need > budget:
             # The idle entries this turn can evict: chat and its worker's.

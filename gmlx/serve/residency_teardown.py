@@ -7,7 +7,8 @@ import contextlib
 from gmlx.stream.installs import streaming_owner as _streaming_owner
 
 from .residency_build import _clear_table_step
-from .residency_types import _Entry, _Scratch, _build_scratch, _log
+from .residency_types import (SEGMENT_KIND, _Entry, _Scratch, _build_scratch,
+                              _log)
 from .residency_workers import _holds_worker
 
 
@@ -61,18 +62,25 @@ class _Teardown:
         ``released``, which the caller hands to :meth:`_release_images`
         once it drops ``_lock``: the release waits on its worker, and
         a collection there can finalize a hold whose release takes
-        ``_lock``. Called with no _lock held."""
-        self._hit("teardown")
-        if entry.is_image:
-            pipe, entry.pipeline = entry.pipeline, None
-            # The bytes it counts as tearing go with the pipeline.
-            item, entry.tearing = (entry.kind, pipe, entry.tearing), 0
-            if released is None:
-                self._release_images([item])
-            else:
-                released.append(item)
-            return
-        self._teardown_chat(entry)
+        ``_lock``. Called with no _lock held. ``gone`` is set however it
+        ends, so a caller that waits on it is never left waiting."""
+        try:
+            self._hit("teardown")
+            if entry.is_image:
+                pipe, entry.pipeline = entry.pipeline, None
+                # The bytes it counts as tearing go with the pipeline.
+                item, entry.tearing = (entry.kind, pipe, entry.tearing), 0
+                if released is None:
+                    self._release_images([item])
+                else:
+                    released.append(item)
+                return
+            if entry.kind == SEGMENT_KIND:
+                self._teardown_segment(entry)
+                return
+            self._teardown_chat(entry)
+        finally:
+            entry.gone.set()
 
     @contextlib.contextmanager
     def _teardown_window(self, released: list, which=None):

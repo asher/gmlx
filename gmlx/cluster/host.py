@@ -1,0 +1,783 @@
+"""The follower's end of a split model.
+
+Each segment another Mac places here is an entry of this Mac's residency
+pool (``SEGMENT_KIND``) with a :class:`SegmentHost`: one thread that
+loads the segment's layers, holds their real per-layer caches under
+handles, runs the segment's ops in the order they arrive, and tears it
+all down. Each op sets that thread's own command buffer caps for the
+phase it names, so a segment never changes the caps of this Mac's own
+engines. :class:`Hosting` serves LOAD, UNLOAD and the cache ops on a
+listener, and the segment fields of STAT.
+
+A segment is busy while its links hold live request caches, and the pool
+evicts no busy entry. Every handle counts but a prefix-cache snapshot and
+a prefix entry cloned from one, which counts once it is reserved or run
+on. The prefix cache stores an entry as such a clone and restores one the
+same way, and runs on a stored entry never, so a segment that holds only
+prefix entries is idle, and goes before this Mac's own idle models.
+
+On a dropped connection the link's caches are freed, and the segment's
+layers stay loaded for SEGMENT_KEEP_S, so a link that comes back skips
+the reload. The last link's UNLOAD unloads it at once. An evicted
+segment answers its link's next op E_EVICTED, which closes the link.
+"""
+from __future__ import annotations
+
+import copy
+import gc
+import itertools
+import logging
+import os
+import queue
+import re
+import threading
+from dataclasses import dataclass, field
+from typing import Any, Callable
+
+from . import protocol
+from .errors import ClusterRefusal, Status
+from .link import CONTINUE_EVERY_S
+from .protocol import Frame, Op
+from .segment import Segment
+
+_log = logging.getLogger(__name__)
+
+# How long a segment's layers stay loaded once no link holds it.
+SEGMENT_KEEP_S = 300.0
+
+_HEX64 = re.compile(r"[0-9a-f]{64}")
+
+_CACHE_OPS = (Op.CACHE_MAKE, Op.CACHE_PREPARE, Op.CACHE_FINALIZE, Op.CACHE_EXTEND,
+              Op.CACHE_FILTER, Op.CACHE_EXTRACT, Op.CACHE_CLONE, Op.CACHE_MERGE,
+              Op.CACHE_RESERVE, Op.CACHE_TRIM, Op.CACHE_FREE)
+# Ops that make a cache, and the handles each names.
+_MAKES = frozenset({Op.CACHE_MAKE, Op.CACHE_EXTRACT, Op.CACHE_CLONE, Op.CACHE_MERGE})
+_ONE = frozenset({Op.CACHE_PREPARE, Op.CACHE_FINALIZE, Op.CACHE_FILTER, Op.CACHE_EXTRACT,
+                  Op.CACHE_CLONE, Op.CACHE_RESERVE, Op.CACHE_TRIM, Op.CACHE_FREE})
+
+
+class SegmentGone(Exception):
+    """The segment's host has stopped: it was evicted or unloaded."""
+
+
+class SegmentOpError(Exception):
+    """An op the segment refuses, with the status of its reply."""
+
+    def __init__(self, status: Status, message: str):
+        super().__init__(message)
+        self.status = status
+        self.message = message
+
+
+@dataclass
+class Progress:
+    """Where a segment's load stands, for its LOAD's CONTINUE frames:
+    ``queued`` until its build starts, then ``loading`` with the bytes of
+    the layers read so far."""
+
+    state: str = protocol.STATE_QUEUED
+    nbytes: int = 0
+
+
+@dataclass
+class SegmentSpec:
+    """A segment a LOAD asks for: ``segment`` of the GGUF at ``path``, of
+    identity ``identity``, whose layers read ``weight_bytes``, and the
+    ``kv_bytes`` of KV room the LOAD names. The pool prices it at the two
+    summed. ``loader(spec)`` returns ``(model, adapter)``; None reads the
+    GGUF."""
+
+    path: str
+    identity: str
+    segment: Segment
+    model_type: str
+    weight_bytes: int
+    kv_bytes: int
+    progress: Progress = field(default_factory=Progress)
+    loader: Callable[["SegmentSpec"], tuple] | None = None
+
+    @property
+    def start(self) -> int:
+        return self.segment.start
+
+    @property
+    def end(self) -> int:
+        return self.segment.end
+
+
+@dataclass
+class _Held:
+    """The caches under one handle, one per layer, and what they hold."""
+
+    caches: list
+    batch: bool = False
+    live: bool = True            # counts toward the segment's busy
+    snapshot: bool = False
+    nbytes: int = 0
+
+
+class _Job:
+    __slots__ = ("fn", "phase", "done", "result", "error")
+
+    def __init__(self, fn, phase):
+        self.fn = fn
+        self.phase = phase
+        self.done = threading.Event()
+        self.result: Any = None
+        self.error: BaseException | None = None
+
+
+class SegmentHost:
+    """One segment's thread: its load, its ops in the order they arrive,
+    and its teardown. ``held`` is touched on that thread only; ``live``,
+    ``handles`` and ``cache_bytes`` are as of its last op, for STAT.
+    ``links`` counts the links that hold it, under the pool's lock.
+    ``count_rows(delta)`` takes each change of ``live``."""
+
+    def __init__(self, spec: SegmentSpec):
+        self.spec = spec
+        self.model: Any = None
+        self.adapter: Any = None
+        self.held: dict[int, _Held] = {}
+        self.live = 0
+        self.handles = 0
+        self.cache_bytes = 0
+        self.links = 0
+        self.count_rows: Callable[[int], Any] | None = None
+        self.stopped = False
+        self._jobs: queue.SimpleQueue = queue.SimpleQueue()
+        self._lock = threading.Lock()
+        name = os.path.basename(spec.path)
+        self._thread = threading.Thread(
+            target=self._run, daemon=True,
+            name=f"gmlx-segment-{name}-{spec.start}-{spec.end}")
+        self._thread.start()
+
+    # The thread.
+
+    def call(self, fn: Callable[[], Any], *, phase: str | None = None) -> Any:
+        """Run ``fn()`` on the segment's thread, once it has set its caps
+        for ``phase`` (``prefill`` or ``decode``; ``load`` drops them), and
+        return what it returns or raise what it raised. Raises SegmentGone
+        once the host has stopped."""
+        job = _Job(fn, phase)
+        with self._lock:
+            if self.stopped:
+                raise SegmentGone(f"the segment {self.spec.start}-{self.spec.end} is gone")
+            self._jobs.put(job)
+        job.done.wait()
+        if job.error is not None:
+            raise job.error
+        return job.result
+
+    def _run(self) -> None:
+        from gmlx.serve import cb_phase
+
+        try:
+            while True:
+                job = self._jobs.get()
+                if job is None:
+                    return
+                try:
+                    if job.phase in ("prefill", "decode"):
+                        cb_phase.flip(job.phase, self.model)
+                    elif job.phase == "load":
+                        cb_phase.clear_thread()
+                    job.result = job.fn()
+                except BaseException as e:  # noqa: BLE001 - to the caller
+                    job.error = e
+                finally:
+                    job.done.set()
+        finally:
+            self._drop()
+            cb_phase.clear_thread()
+
+    def stop(self) -> None:
+        """Take no more ops, finish the queued ones, then drop the caches
+        and the layers on the segment's thread, and wait for that."""
+        with self._lock:
+            if not self.stopped:
+                self.stopped = True
+                self._jobs.put(None)
+        if threading.current_thread() is not self._thread:
+            self._thread.join()
+
+    def _drop(self) -> None:
+        self.held.clear()
+        self.model = self.adapter = None
+        self.live = self.handles = self.cache_bytes = 0
+        gc.collect()
+        try:
+            import mlx.core as mx
+
+            mx.clear_cache()
+        except Exception:  # noqa: S110 - cache release is advisory
+            pass
+
+    # The load.
+
+    def load(self) -> None:
+        self.call(self._load, phase="load")
+
+    def _load(self) -> None:
+        spec = self.spec
+        spec.progress.state = protocol.STATE_LOADING
+        if spec.loader is not None:
+            self.model, self.adapter = spec.loader(spec)
+            return
+        import mlx.core as mx
+        from mlx.utils import tree_flatten
+
+        from gmlx.load.loader import load_model
+
+        from .contract import adapter_for
+
+        model, config, _tok = load_model(spec.path, segment=spec.segment)
+        adapter = adapter_for(str(config.get("model_type") or spec.model_type))
+        if adapter is None:
+            raise ClusterRefusal(f"{spec.model_type} is not split")
+        trunk = adapter.trunk_of(model)
+        # Each layer's weights are read in turn, so the LOAD's count rises
+        # as they are.
+        for i in spec.segment.layers:
+            arrays = [v for _, v in tree_flatten(trunk.layers[i].parameters())]
+            mx.eval(arrays)
+            spec.progress.nbytes += sum(int(a.nbytes) for a in arrays)
+        self.model, self.adapter = model, adapter
+
+    # The ops, each on the segment's thread.
+
+    def op(self, op: int, handles: list[int], meta: dict, new: int | None) -> dict:
+        """Apply one cache op to the held caches; returns the reply's meta.
+        The change in live caches goes to ``count_rows``."""
+        before = self.live
+        try:
+            return self._apply(Op(op), handles, meta, new)
+        finally:
+            self._recount()
+            if self.live != before and self.count_rows is not None:
+                self.count_rows(self.live - before)
+
+    def free(self, handles) -> None:
+        """Drop ``handles``, as a link's end does."""
+        before = self.live
+        for h in handles:
+            self.held.pop(h, None)
+        self._recount()
+        if self.live != before and self.count_rows is not None:
+            self.count_rows(self.live - before)
+
+    def _recount(self) -> None:
+        self.live = sum(1 for h in self.held.values() if h.live)
+        self.handles = len(self.held)
+        self.cache_bytes = sum(h.nbytes for h in self.held.values())
+
+    def _apply(self, op: Op, handles: list[int], meta: dict, new: int | None) -> dict:
+        if op == Op.CACHE_FREE:
+            for h in handles:
+                self.held.pop(h, None)
+            return {}
+        hs = []
+        for h in handles:
+            held = self.held.get(h)
+            if held is None:
+                raise SegmentOpError(Status.E_NOT_FOUND, f"no cache {h:#x} on this segment")
+            hs.append(held)
+        if op == Op.CACHE_MAKE:
+            return self._made(new, self._make(meta))
+        if op == Op.CACHE_TRIM:
+            raise SegmentOpError(Status.E_REFUSED, "a remote segment's cache is not trimmed")
+        target = hs[0]
+        if op in (Op.CACHE_PREPARE, Op.CACHE_FINALIZE):
+            self._each(target, op, meta)
+        elif op == Op.CACHE_EXTEND:
+            self._extend(target, hs[1])
+        elif op == Op.CACHE_FILTER:
+            self._filter(target, meta)
+        elif op == Op.CACHE_EXTRACT:
+            row = _int(meta, "row")
+            caches = [c.extract(row) for c in target.caches]
+            _eval(caches)
+            return self._made(new, _Held(caches))
+        elif op == Op.CACHE_CLONE:
+            return self._made(new, self._clone(target, bool(meta.get("snapshot"))))
+        elif op == Op.CACHE_MERGE:
+            return self._made(new, self._merge(hs, meta))
+        elif op == Op.CACHE_RESERVE:
+            self._reserve(target, _int(meta, "tokens"))
+        target.nbytes = _nbytes(target.caches)
+        return {"size": _size(target.caches), "bytes": target.nbytes}
+
+    def _made(self, new: int | None, held: _Held) -> dict:
+        assert new is not None
+        held.nbytes = _nbytes(held.caches)
+        self.held[new] = held
+        return {"handle": new, "size": _size(held.caches), "bytes": held.nbytes}
+
+    def _make(self, meta: dict) -> _Held:
+        from types import SimpleNamespace
+
+        layers = self.adapter.make_cache(self.model, self.spec.start, self.spec.end)
+        if not meta.get("batch"):
+            return _Held(layers)
+        from gmlx._vendor.mlx_vlm.generate import ar
+
+        pads = _ints(meta.get("left_padding") or [0])
+        return _Held(ar._make_cache(SimpleNamespace(make_cache=lambda: layers), pads),
+                     batch=True)
+
+    def _each(self, target: _Held, op: Op, meta: dict) -> None:
+        """PREPARE or FINALIZE on every layer, as the engine runs each on
+        its own caches; refused, with nothing changed, when a layer has
+        none."""
+        name = "prepare" if op == Op.CACHE_PREPARE else "finalize"
+        fns = [getattr(c, name, None) for c in target.caches]
+        if not all(callable(f) for f in fns):
+            raise SegmentOpError(Status.E_REFUSED, f"a layer's cache has no {name}()")
+        kw = {k: _ints(meta[k]) for k in ("left_padding", "lengths", "right_padding")
+              if name == "prepare" and meta.get(k) is not None}
+        for f in fns:
+            f(**kw)
+        _eval(target.caches)
+        target.live = True
+
+    def _extend(self, a: _Held, b: _Held) -> None:
+        from gmlx._vendor.mlx_vlm.generate import ar
+
+        a.caches = list(ar._extend_cache(a.caches, b.caches))
+        a.batch = a.live = True
+
+    def _filter(self, target: _Held, meta: dict) -> None:
+        import mlx.core as mx
+
+        rows = _ints(meta.get("rows") or [])
+        if not rows:
+            raise SegmentOpError(Status.E_REFUSED, "a filter keeps at least one row")
+        keep = mx.array(rows, mx.int32)
+        for c in target.caches:
+            c.filter(keep)
+        _eval(target.caches)
+        target.live = True
+
+    def _clone(self, src: _Held, snapshot: bool) -> _Held:
+        """A snapshot, or a copy: of a snapshot, a prefix entry or a
+        restored row, which counts once it is reserved or run on; of any
+        other cache, one that counts as it does."""
+        if snapshot or src.snapshot:
+            from gmlx._vendor.mlx_vlm.apc import _clone_prompt_cache_for_apc
+
+            caches = _clone_prompt_cache_for_apc(src.caches)
+            if caches is None:
+                raise SegmentOpError(Status.E_REFUSED,
+                                     "the prefix cache's clone refuses this cache")
+            return _Held(list(caches), live=False, snapshot=snapshot)
+        return _Held(copy.deepcopy(src.caches), batch=src.batch, live=src.live)
+
+    def _merge(self, hs: list[_Held], meta: dict) -> _Held:
+        from gmlx._vendor.mlx_vlm.apc_adapters import merge_cache_entries
+
+        lens = meta.get("prefix_lens")
+        out = []
+        for i in range(len(hs[0].caches)):
+            entries = [h.caches[i] for h in hs]
+            if lens is not None:
+                merged = merge_cache_entries(entries, _ints(lens))
+            else:
+                fn = getattr(type(entries[0]), "merge", None)
+                merged = fn(entries) if callable(fn) else None
+            if merged is None:
+                raise SegmentOpError(Status.E_REFUSED,
+                                     f"a layer's {type(entries[0]).__name__} does not merge")
+            out.append(merged)
+        _eval(out)
+        return _Held(out, batch=True)
+
+    def _reserve(self, target: _Held, tokens: int) -> None:
+        import mlx.core as mx
+
+        from gmlx._vendor.mlx_vlm.apc_adapters import reserve_checkpoint_capacity
+
+        targets: list = []
+        for c in target.caches:
+            reserve_checkpoint_capacity(c, min_capacity_tokens=tokens, eval_targets=targets)
+        if targets:
+            mx.eval(targets)
+        target.live = True
+
+
+def _eval(caches) -> None:
+    from gmlx.cache.kv_append import eval_cache
+
+    for c in caches:
+        eval_cache(c)
+
+
+def _nbytes(caches) -> int:
+    from gmlx.cache.kv_cache import cache_nbytes
+
+    return int(cache_nbytes(list(caches)))
+
+
+def _size(caches) -> int:
+    """The tokens a cache holds: its longest layer's."""
+    n = 0
+    for c in caches:
+        fn = getattr(c, "size", None)
+        if callable(fn):
+            try:
+                n = max(n, int(fn()))
+            except (TypeError, ValueError):
+                pass
+    return n
+
+
+def _ints(v) -> list[int]:
+    if not isinstance(v, list) or not all(isinstance(x, int) and not isinstance(x, bool)
+                                         for x in v):
+        raise SegmentOpError(Status.E_PROTO, f"expected a list of integers, got {v!r:.80}")
+    return list(v)
+
+
+def _int(meta: dict, key: str) -> int:
+    v = meta.get(key)
+    if not isinstance(v, int) or isinstance(v, bool) or v < 0:
+        raise SegmentOpError(Status.E_PROTO, f"{key} must be an integer of at least 0")
+    return v
+
+
+def resolve_in(dirs) -> Callable[[str, str], str | None]:
+    """A resolver for :class:`Hosting`: the file named ``name`` in one of
+    ``dirs`` whose identity is ``identity``, or None. A name with a path
+    in it is never looked up."""
+    from .identity import gguf_identity
+
+    def resolve(identity: str, name: str) -> str | None:
+        if not name or os.path.basename(name) != name or name in (".", ".."):
+            return None
+        for d in dirs:
+            path = os.path.join(str(d), name)
+            if os.path.isfile(path):
+                try:
+                    if gguf_identity(path) == identity:
+                        return path
+                except (OSError, ValueError):
+                    continue
+        return None
+    return resolve
+
+
+@dataclass
+class _Link:
+    """What one connection holds: the segments it loaded, by model id, and
+    each cache handle it made, with its segment's id. Touched on that
+    connection's thread only."""
+
+    models: dict = field(default_factory=dict)
+    handles: dict = field(default_factory=dict)
+    next_model: int = 1
+
+
+class Hosting:
+    """The segments other Macs place here, served on ``listener``: LOAD,
+    UNLOAD, the cache ops, FORWARD (refused for now) and the segment
+    fields of STAT. ``pool`` is this Mac's residency pool, and
+    ``resolve(identity, name)`` the path of this Mac's copy of the GGUF a
+    LOAD names, or None."""
+
+    def __init__(self, listener, pool, resolve: Callable[[str, str], str | None], *,
+                 keep_s: float = SEGMENT_KEEP_S):
+        self.listener = listener
+        self.pool = pool
+        self.resolve = resolve
+        self.keep_s = float(keep_s)
+        self._links: dict = {}
+        self._lock = threading.Lock()
+        self._ids = itertools.count(1)
+        for op in (Op.LOAD, Op.UNLOAD, Op.FORWARD, *_CACHE_OPS):
+            listener.handle(op, self._serve)
+        listener.on_session_end(self._end)
+        listener.stat_provider = self.stat
+
+    # Dispatch.
+
+    def _serve(self, s, req: Frame) -> Frame | None:
+        try:
+            if req.op == Op.LOAD:
+                return self._load(s, req)
+            if req.op == Op.UNLOAD:
+                return self._unload(s, req)
+            if req.op == Op.FORWARD:
+                raise SegmentOpError(Status.E_REFUSED, "segment forwards are not served yet")
+            return self._cache(s, req)
+        except SegmentOpError as e:
+            return req.reply(status=e.status,
+                             meta={"error": f"{self.listener.name}: {e.message}"})
+
+    def _link(self, s) -> _Link:
+        with self._lock:
+            link = self._links.get(s)
+            if link is None:
+                link = self._links[s] = _Link()
+            return link
+
+    # LOAD and UNLOAD.
+
+    def _load(self, s, req: Frame) -> Frame:
+        identity, name, start, end, kv_bytes = _load_meta(req.meta or {})
+        link = self._link(s)
+        for mid, entry in link.models.items():
+            spec = entry.segment.spec
+            if (spec.identity, spec.start, spec.end) == (identity, start, end) \
+                    and not entry.segment.stopped:
+                return self._loaded(req, mid, spec)
+        path = self.resolve(identity, name)
+        if path is None:
+            raise SegmentOpError(Status.E_NOT_FOUND,
+                                 f"no copy of {name} with that identity on this Mac")
+        spec = _spec(path, identity, start, end, kv_bytes)
+        entry = self._acquire(s, req, spec)
+        try:
+            mid = link.next_model
+            link.next_model += 1
+            link.models[mid] = entry
+            host = entry.segment
+            host.count_rows = lambda d, e=entry: self.pool.segment_rows(e, d)
+            self.pool.segment_link(entry, 1, self.keep_s)
+        finally:
+            self.pool.release(entry)
+        return self._loaded(req, mid, entry.segment.spec)
+
+    @staticmethod
+    def _loaded(req: Frame, mid: int, spec: SegmentSpec) -> Frame:
+        reply = req.reply(meta={"model": mid, "start": spec.start, "end": spec.end,
+                                "weight_bytes": spec.weight_bytes,
+                                "kv_bytes": spec.kv_bytes})
+        reply.model = mid
+        return reply
+
+    def _acquire(self, s, req: Frame, spec: SegmentSpec):
+        """The pool's entry for ``spec``, built on a thread of its own while
+        this one sends a CONTINUE every CONTINUE_EVERY_S. A load that
+        lands after the link dropped is left to the pool's idle TTL."""
+        from gmlx.serve.residency_types import SEGMENT_KIND
+
+        done = threading.Event()
+        box: dict = {}
+
+        def run() -> None:
+            try:
+                box["entry"] = self.pool.acquire(
+                    spec.path, None, SEGMENT_KIND, cache_key_extra=(spec.start, spec.end),
+                    build_spec=spec)
+            except BaseException as e:  # noqa: BLE001 - to the LOAD
+                box["error"] = e
+            finally:
+                done.set()
+
+        threading.Thread(target=run, daemon=True,
+                         name=f"gmlx-segment-load-{spec.start}-{spec.end}").start()
+        stall = self.listener.timeouts.timeout_s
+        try:
+            while not done.wait(CONTINUE_EVERY_S):
+                s.conn.send(protocol.continue_frame(req, spec.progress.state,
+                                                    spec.progress.nbytes),
+                            deadline=None, stall_s=stall)
+        except BaseException:
+            done.wait()
+            entry = box.get("entry")
+            if entry is not None:
+                self.pool.segment_link(entry, 0, self.keep_s)
+                self.pool.release(entry)
+            raise
+        error = box.get("error")
+        if error is not None:
+            raise _refusal(error, spec) from error
+        return box["entry"]
+
+    def _unload(self, s, req: Frame) -> Frame:
+        link = self._link(s)
+        entry = link.models.pop(req.model, None)
+        if entry is None:
+            raise SegmentOpError(Status.E_NOT_FOUND, f"no segment {req.model} on this link")
+        self._leave(link, req.model, entry)
+        self.pool.unload_segment(entry)
+        return req.reply()
+
+    def _leave(self, link: _Link, mid: int, entry) -> None:
+        """Free the caches ``link`` made on segment ``mid`` and let go of
+        it."""
+        mine = [h for h, m in link.handles.items() if m == mid]
+        for h in mine:
+            del link.handles[h]
+        host = entry.segment
+        try:
+            host.call(lambda: host.free(mine))
+        except SegmentGone:
+            pass
+        self.pool.segment_link(entry, -1, self.keep_s)
+
+    def _end(self, s) -> None:
+        """A connection ended: free its caches. Its segments stay loaded
+        for ``keep_s`` once no link holds them."""
+        with self._lock:
+            link = self._links.pop(s, None)
+        if link is None:
+            return
+        for mid, entry in list(link.models.items()):
+            self._leave(link, mid, entry)
+        link.models.clear()
+
+    # The cache ops.
+
+    def _cache(self, s, req: Frame) -> Frame | None:
+        op = Op(req.op)
+        meta = req.meta or {}
+        link = self._link(s)
+        handles = _handles(req, meta)
+        if op == Op.CACHE_FREE:
+            for h in handles:
+                mid = link.handles.pop(h, None)
+                entry = link.models.get(mid) if mid is not None else None
+                if entry is not None and handle_ok(h, s.epoch):
+                    host = entry.segment
+                    try:
+                        host.call(lambda h=h, host=host: host.op(op, [h], {}, None))
+                    except SegmentGone:
+                        pass
+            return None
+        if op == Op.CACHE_MAKE and handles:
+            raise SegmentOpError(Status.E_PROTO, "CACHE_MAKE names no handle")
+        if (op in _ONE and len(handles) != 1) or (op == Op.CACHE_EXTEND and len(handles) != 2) \
+                or (op == Op.CACHE_MERGE and not handles):
+            raise SegmentOpError(Status.E_PROTO,
+                                 f"{protocol.op_name(op)} names {len(handles)} handles")
+        for h in handles:
+            if not handle_ok(h, s.epoch):
+                raise SegmentOpError(Status.E_STALE, f"cache {h:#x} is of an earlier link")
+        mids = {link.handles.get(h) for h in handles}
+        if None in mids or len(mids) > 1 or (req.model and mids and req.model not in mids):
+            raise SegmentOpError(Status.E_NOT_FOUND, "no such cache on this link")
+        mid = req.model or (mids.pop() if mids else 0)
+        entry = link.models.get(mid)
+        if entry is None:
+            raise SegmentOpError(Status.E_NOT_FOUND, f"no segment {mid} on this link")
+        host = entry.segment
+        if host.stopped:
+            raise SegmentOpError(Status.E_EVICTED, "the segment was evicted from this Mac")
+        new = protocol.make_handle(s.epoch, self._next_id()) if op in _MAKES else None
+        # An op that may leave a live cache holds the segment until its
+        # count lands, so no evictor takes it in between.
+        hold = not (op == Op.CACHE_CLONE and meta.get("snapshot")) and op != Op.CACHE_TRIM
+        if hold and not self.pool.segment_rows(entry, 1):
+            raise SegmentOpError(Status.E_EVICTED, "the segment was evicted from this Mac")
+        try:
+            out = host.call(lambda: host.op(op, handles, meta, new), phase=meta.get("phase"))
+        except SegmentGone:
+            raise SegmentOpError(Status.E_EVICTED,
+                                 "the segment was evicted from this Mac") from None
+        except SegmentOpError:
+            raise
+        except Exception as e:
+            raise _op_failure(op, e) from e
+        finally:
+            if hold:
+                self.pool.segment_rows(entry, -1)
+        if new is not None:
+            link.handles[new] = mid
+        return req.reply(meta=out, handle=new if new is not None else req.handle)
+
+    def _next_id(self) -> int:
+        with self._lock:
+            return next(self._ids)
+
+    # STAT.
+
+    def stat(self) -> tuple[dict, protocol.Stats]:
+        """The segments this Mac holds for others, as of each one's last
+        op, and their KV bytes in the stats block."""
+        from gmlx.serve.residency_types import SEGMENT_KIND
+
+        segments = []
+        for e in self.pool.figures.entries:
+            host = e.segment
+            if e.kind != SEGMENT_KIND or host is None:
+                continue
+            spec = host.spec
+            segments.append({
+                "identity": spec.identity, "file": os.path.basename(spec.path),
+                "start": spec.start, "end": spec.end,
+                "weight_bytes": spec.weight_bytes, "kv_bytes": spec.kv_bytes,
+                "cache_bytes": host.cache_bytes, "handles": host.handles,
+                "live": host.live, "links": host.links, "draining": bool(e.draining)})
+        return ({"segments": segments},
+                protocol.Stats(cache_bytes=sum(s["cache_bytes"] for s in segments)))
+
+
+def handle_ok(handle: int, epoch: int) -> bool:
+    """Whether ``handle`` was made on the link of ``epoch``."""
+    return protocol.handle_epoch(handle) == epoch & 0xFFFF
+
+
+def _handles(req: Frame, meta: dict) -> list[int]:
+    """The handles an op names: meta ``handles``, else the header's."""
+    hs = meta.get("handles")
+    if hs is None:
+        return [req.handle] if req.handle else []
+    out = _ints(hs)
+    if any(h <= 0 or h >= 1 << 64 for h in out):
+        raise SegmentOpError(Status.E_PROTO, "a handle is a positive 64-bit integer")
+    return out
+
+
+def _load_meta(meta: dict) -> tuple[str, str, int, int, int]:
+    identity, name = meta.get("identity"), meta.get("file")
+    if not isinstance(identity, str) or not _HEX64.fullmatch(identity):
+        raise SegmentOpError(Status.E_PROTO, "LOAD names the identity of a GGUF")
+    if not isinstance(name, str) or not name:
+        raise SegmentOpError(Status.E_PROTO, "LOAD names a file")
+    start, end, kv = _int(meta, "start"), _int(meta, "end"), _int(meta, "kv_bytes")
+    return identity, name, start, end, kv
+
+
+def _spec(path: str, identity: str, start: int, end: int, kv_bytes: int) -> SegmentSpec:
+    """The spec of layers ``[start, end)`` of the GGUF at ``path``, from its
+    headers. A range that is no segment of it, or one that holds layer 0,
+    which stays on the coordinator, is refused."""
+    from gmlx.commands.tool_preflight import _shards
+
+    from .placement import model_spec
+    from .segment import held_bytes
+
+    try:
+        model_type, cspec = model_spec(path)
+        seg = Segment.of(cspec, start, end)
+    except (ClusterRefusal, ValueError) as e:
+        raise SegmentOpError(Status.E_REFUSED, str(e)) from None
+    if seg.on_coordinator:
+        raise SegmentOpError(Status.E_REFUSED, "layer 0 stays on the coordinator")
+    return SegmentSpec(path=path, identity=identity, segment=seg, model_type=model_type,
+                       weight_bytes=held_bytes(_shards(path), seg), kv_bytes=kv_bytes)
+
+
+def _refusal(error: BaseException, spec: SegmentSpec) -> SegmentOpError:
+    """A failed LOAD's answer: E_NO_ROOM for a segment this Mac has no room
+    for, E_REFUSED for one it does not split, else E_INTERNAL."""
+    from gmlx.serve.capacity import LoadDeferred
+    from gmlx.serve.residency_types import SegmentNoRoom
+
+    what = f"layers {spec.start}-{spec.end} of {os.path.basename(spec.path)}"
+    if isinstance(error, (SegmentNoRoom, LoadDeferred)):
+        return SegmentOpError(Status.E_NO_ROOM, f"{what}: {error}")
+    if isinstance(error, ClusterRefusal):
+        return SegmentOpError(Status.E_REFUSED, f"{what}: {error}")
+    _log.warning("cluster: the load of %s failed", what, exc_info=error)
+    return SegmentOpError(Status.E_INTERNAL, f"{what} did not load: {error}")
+
+
+def _op_failure(op: Op, e: Exception) -> SegmentOpError:
+    from gmlx.serve.tick_guard import is_memory_error
+
+    if is_memory_error(e):
+        return SegmentOpError(Status.E_MEMORY, f"{protocol.op_name(op)}: {e}")
+    _log.warning("cluster: %s failed", protocol.op_name(op), exc_info=e)
+    return SegmentOpError(Status.E_INTERNAL, f"{protocol.op_name(op)} failed: {e}")

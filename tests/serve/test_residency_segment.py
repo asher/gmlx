@@ -1,0 +1,232 @@
+"""The residency pool's segments: layers of a split model another Mac
+placed here. The pool prices one at its layers' bytes and the KV room its
+load names, gates it, never overcommits for it, takes idle segments
+before its own idle models, and keeps one whose links hold a live request
+cache. CPU only: each segment's host runs on its own thread with real KV
+caches from a stand-in model, and the chat models are the fake stock
+loads of the pool tests."""
+from __future__ import annotations
+
+import threading
+from types import SimpleNamespace
+
+import pytest
+
+import mlx.core as mx
+
+from gmlx.cache.kv_cache import KVCache
+from gmlx.cluster.host import SegmentSpec
+from gmlx.cluster.protocol import Op
+from gmlx.cluster.segment import Segment
+from gmlx.serve import capacity
+from gmlx.serve.residency import SEGMENT_KIND, SegmentNoRoom
+from test_residency import GB, acquire, make_pool, resident
+
+pytestmark = pytest.mark.host_gb(64)
+
+
+class _Layers:
+    """A stand-in segment model: real KV caches, one per layer."""
+
+    @staticmethod
+    def make_cache(owner, start, end):
+        return [KVCache() for _ in range(start, end)]
+
+
+def _spec(path, weight_gb, kv_gb=0.0, start=2, end=4):
+    loads = []
+
+    def loader(spec):
+        loads.append(threading.current_thread().name)
+        return SimpleNamespace(), _Layers()
+    spec = SegmentSpec(path=path, identity="ab" * 32, segment=Segment(start, end, 4),
+                       model_type="llama", weight_bytes=int(weight_gb * GB),
+                       kv_bytes=int(kv_gb * GB), loader=loader)
+    return spec, loads
+
+
+def _segment(pool, path, weight_gb, kv_gb=0.0, start=2, end=4):
+    """Load a segment as a LOAD does, idle and held by no link."""
+    spec, _ = _spec(path, weight_gb, kv_gb, start, end)
+    entry = pool.acquire(path, None, SEGMENT_KIND, cache_key_extra=(start, end),
+                         build_spec=spec)
+    entry.segment.count_rows = lambda d: pool.segment_rows(entry, d)
+    pool.release(entry)
+    return entry
+
+
+_ids = iter(range(1, 1 << 20))
+
+
+def _op(entry, op, handles=(), meta=None):
+    """One cache op on the segment's thread, as the host runs a link's;
+    returns the reply's meta."""
+    host = entry.segment
+    new = next(_ids) if op in (Op.CACHE_MAKE, Op.CACHE_CLONE) else None
+    return host.call(lambda: host.op(op, list(handles), meta or {}, new))
+
+
+def _fill(entry, handle, tokens=4):
+    """What a forward leaves in a fresh single-row cache."""
+    host = entry.segment
+
+    def run():
+        for c in host.held[handle].caches:
+            k = mx.random.normal((1, 2, tokens, 8))
+            c.update_and_fetch(k, k + 1)
+            mx.eval(c.state)
+    host.call(run)
+
+
+def _snapshots_only(entry):
+    """The prefix cache's store of a finished request: the live cache is
+    snapshotted, the snapshot cloned into the stored entry, and both the
+    live cache and the snapshot freed."""
+    live = _op(entry, Op.CACHE_MAKE)["handle"]
+    _fill(entry, live)
+    snap = _op(entry, Op.CACHE_CLONE, [live], {"snapshot": True})["handle"]
+    stored = _op(entry, Op.CACHE_CLONE, [snap], {"snapshot": False})["handle"]
+    _op(entry, Op.CACHE_FREE, [live])
+    _op(entry, Op.CACHE_FREE, [snap])
+    return stored
+
+
+def test_a_segment_is_priced_at_its_layers_and_kv_and_loads_on_its_thread():
+    _, pool, _ = make_pool(64, {"/m.gguf": 8})
+    spec, loads = _spec("/m.gguf", 6, 2)
+    entry = pool.acquire("/m.gguf", None, SEGMENT_KIND, cache_key_extra=(2, 4),
+                         build_spec=spec)
+    pool.release(entry)
+    assert entry.kind == SEGMENT_KIND and entry.footprint == 8 * GB
+    assert pool.stats()["resident_bytes"] == 8 * GB
+    (row,) = pool.stats()["resident"]
+    assert row["kind"] == "segment" and row["footprint_bytes"] == 8 * GB
+    assert loads == [entry.segment._thread.name]
+    assert loads[0].startswith("gmlx-segment-m.gguf-2-4")
+
+
+def test_a_segment_that_cannot_fit_beside_models_in_use_evicts_nothing():
+    """A model of this Mac's own overcommits rather than refuse a request;
+    a segment is refused, and the idle model it could not make room with
+    stays."""
+    _, pool, _ = make_pool(10, {"/busy.gguf": 6, "/idle.gguf": 3})
+    held = pool.acquire("/busy.gguf", None, "auto")
+    acquire(pool, "/idle.gguf")
+    with pytest.raises(SegmentNoRoom, match="nothing was evicted"):
+        _segment(pool, "/m.gguf", 5)
+    assert resident(pool) == {"/busy.gguf", "/idle.gguf"}
+    # With the idle model's room it fits, and that model goes.
+    entry = _segment(pool, "/m.gguf", 4)
+    assert resident(pool) == {"/busy.gguf", "/m.gguf"} and entry.kind == SEGMENT_KIND
+    pool.release(held)
+
+
+def test_the_load_gate_refuses_a_segment_as_no_room(monkeypatch):
+    _, pool, _ = make_pool(64, {})
+
+    def gate(nbytes, model_id, **kw):
+        raise capacity.LoadDeferred(f"{model_id}: {nbytes} bytes do not fit")
+    monkeypatch.setattr(capacity, "preload_gate", gate)
+    with pytest.raises(SegmentNoRoom, match="do not fit"):
+        _segment(pool, "/m.gguf", 4)
+    assert resident(pool) == set()
+
+
+def test_an_idle_segment_goes_before_an_older_idle_model():
+    _, pool, _ = make_pool(10, {"/old.gguf": 4, "/new.gguf": 4})
+    acquire(pool, "/old.gguf")
+    seg = _segment(pool, "/m.gguf", 4)
+    assert seg.seq > pool._entries[("/old.gguf", None, "auto")].seq
+    acquire(pool, "/new.gguf")
+    assert resident(pool) == {"/old.gguf", "/new.gguf"}
+    assert seg.gone.is_set() and seg.segment.stopped
+
+
+@pytest.mark.parametrize("victim", ["load", "lora"])
+def test_a_live_request_cache_keeps_a_segment_and_snapshots_do_not(victim):
+    """Two segments of the same size: one holds a request's live cache, the
+    other only the prefix entries a finished request left. A load of this
+    Mac's own, or a LoRA turn's bytes, takes the second."""
+    _, pool, _ = make_pool(10, {"/new.gguf": 4})
+    live = _segment(pool, "/a.gguf", 4)
+    stored = _segment(pool, "/b.gguf", 4)
+    h = _op(live, Op.CACHE_MAKE)["handle"]
+    _snapshots_only(stored)
+    assert (live.busy, stored.busy) == (1, 0)
+    assert live.segment.live == 1 and stored.segment.handles == 1
+    if victim == "load":
+        acquire(pool, "/new.gguf")
+        assert resident(pool) == {"/a.gguf", "/new.gguf"}
+    else:
+        torn: list = []
+        with pool._lock:
+            assert pool._evict_for_room(3 * GB, torn=torn, strict=True)
+        pool._teardown_all(torn, [])
+        assert resident(pool) == {"/a.gguf"}
+    assert stored.gone.is_set() and not live.gone.is_set()
+    # Once the request's cache is freed, that segment is idle too.
+    _op(live, Op.CACHE_FREE, [h])
+    assert live.busy == 0
+    assert pool.clear() and resident(pool) == set() and live.gone.is_set()
+
+
+def test_a_restored_prefix_entry_counts_once_it_is_reserved():
+    """A lookup clones the stored entry and reserves room in the clone,
+    which a request then runs on: from the reserve on, it is live."""
+    _, pool, _ = make_pool(64, {})
+    seg = _segment(pool, "/m.gguf", 4)
+    stored = _snapshots_only(seg)
+    snap = _op(seg, Op.CACHE_CLONE, [stored], {"snapshot": True})["handle"]
+    row = _op(seg, Op.CACHE_CLONE, [snap], {"snapshot": False})["handle"]
+    assert seg.busy == 0 and seg.segment.handles == 3
+    _op(seg, Op.CACHE_RESERVE, [row], {"tokens": 16})
+    assert seg.busy == 1
+    _op(seg, Op.CACHE_FREE, [row])
+    assert seg.busy == 0
+
+
+def test_a_segment_holds_no_ttl_while_linked_and_its_layers_outlive_the_link():
+    _, pool, _ = make_pool(64, {})
+    clock = [100.0]
+    pool._time_fn = lambda: clock[0]
+    pool._in_flight_fn = lambda: 0
+    seg = _segment(pool, "/m.gguf", 4)
+    pool.segment_link(seg, 1, 300.0)
+    clock[0] += 10_000
+    assert seg.ttl is None and pool.reap_idle() == []
+    pool.segment_link(seg, -1, 300.0)
+    assert seg.ttl == 300.0
+    clock[0] += 299
+    assert pool.reap_idle() == []
+    clock[0] += 1
+    assert pool.reap_idle() == ["/m.gguf"] and seg.gone.is_set()
+
+
+def test_the_last_links_unload_tears_a_segment_down_at_once():
+    _, pool, _ = make_pool(64, {})
+    seg = _segment(pool, "/m.gguf", 4)
+    pool.segment_link(seg, 1, 300.0)
+    assert not pool.unload_segment(seg)          # a link still holds it
+    pool.segment_link(seg, -1, 300.0)
+    h = _op(seg, Op.CACHE_MAKE)["handle"]
+    assert not pool.unload_segment(seg)          # a live cache holds it
+    _op(seg, Op.CACHE_FREE, [h])
+    assert pool.unload_segment(seg) and seg.gone.is_set()
+    assert resident(pool) == set() and pool.stats()["resident_bytes"] == 0
+    assert pool._tearing == 0
+
+
+def test_a_pin_or_a_keep_mark_of_the_file_holds_only_this_macs_model():
+    _, pool, _ = make_pool(64, {"/m.gguf": 4}, pinned=("/m.gguf",))
+    pool.set_keep("/m.gguf", True)
+    model = acquire(pool, "/m.gguf")
+    seg = _segment(pool, "/m.gguf", 4)
+    assert model.pinned and not seg.pinned
+    clock = [100.0]
+    pool._time_fn = lambda: clock[0]
+    pool._in_flight_fn = lambda: 0
+    pool.segment_link(seg, 0, 300.0)
+    model.ttl = 300.0
+    clock[0] += 10_000
+    assert pool.reap_idle() == ["/m.gguf"]
+    assert seg.gone.is_set() and resident(pool) == {"/m.gguf"}

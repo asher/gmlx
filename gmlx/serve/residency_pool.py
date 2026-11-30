@@ -16,9 +16,10 @@ from .residency_footprint import (_decode_feeder_of, _gguf_footprint_bytes,
                                   _plain_footprint, _prefill_feeder_of,
                                   _ring_room, _streaming_footprint,
                                   text_adapter_bytes)
-from .residency_types import (IMAGE_KIND, STORE, VIDEO_KIND, ModelBusyError,
-                              _STOCK_IMAGE_KINDS, _WORKER_KINDS, _WORKER_ORDER,
-                              _Entry, _Figures, _Ledger, _log, _mine,
+from .residency_types import (IMAGE_KIND, SEGMENT_KIND, STORE, VIDEO_KIND,
+                              ModelBusyError, _STOCK_IMAGE_KINDS,
+                              _WORKER_KINDS, _WORKER_ORDER, _Entry, _Figures,
+                              _Ledger, _log, _mine, _victim_order,
                               profile_label)
 from .residency_workers import _holds_worker
 
@@ -142,11 +143,12 @@ class _PoolCore:
             from gmlx.load.preflight import preflight
             preflight(model_path)
             # An adapter the base cannot take is refused from the headers,
-            # so it evicts nothing.
-            from gmlx.load.adapter import adapter_load_refusal
-            effective = getattr(build_spec, "effective_adapters", None)
-            adapter_load_refusal(
-                model_path, effective() if callable(effective) else ())
+            # so it evicts nothing. A segment loads none.
+            if model_kind != SEGMENT_KIND:
+                from gmlx.load.adapter import adapter_load_refusal
+                effective = getattr(build_spec, "effective_adapters", None)
+                adapter_load_refusal(
+                    model_path, effective() if callable(effective) else ())
         # Image pipelines a post-build refit evicts. The worker reservation
         # was decided before the build, which may have seen them busy, so
         # they are released after the build lock drops: a reservation taken
@@ -181,6 +183,8 @@ class _PoolCore:
                             if missing:
                                 force = force | missing
                                 continue
+                            if model_kind == SEGMENT_KIND:
+                                self._segment_room(incoming, model_path)
                             try:
                                 self._evict_for_room(
                                     incoming, model_path=model_path,
@@ -218,9 +222,12 @@ class _PoolCore:
                                                 build_spec=build_spec)
                         except BaseException:
                             # Free the failed build before the lock drops: a waiting
-                            # acquire gates on live memory next.
+                            # acquire gates on live memory next. A segment
+                            # latched no table step; a model of the same file
+                            # may have.
                             _collect_failed_build()
-                            _clear_table_step(model_path)
+                            if model_kind != SEGMENT_KIND:
+                                _clear_table_step(model_path)
                             raise
                         if entry.priced_up:
                             self._fit_repriced(entry, model_path, late)
@@ -271,7 +278,11 @@ class _PoolCore:
         worker kind's weights and activation reserve, a streamed model's
         every-token weights and arena beside ``held`` resident bytes (the
         pool's now when None), else the file less the tables read from
-        it."""
+        it. A segment's are its layers' tensors and the KV room its load
+        names."""
+        if model_kind == SEGMENT_KIND:
+            n = int(build_spec.weight_bytes) + int(build_spec.kv_bytes)
+            return n, n
         if model_kind in _WORKER_KINDS:
             # From the headers: a file that is no model of the kind is
             # refused here, before any eviction.
@@ -294,7 +305,7 @@ class _PoolCore:
         ``model_path`` under ``signature`` (a load signature), or None. The
         entry may be mid-teardown."""
         for e in self.figures.entries:
-            if (not e.is_image and str(e.model_path) == str(model_path)
+            if (e.is_chat and str(e.model_path) == str(model_path)
                     and tuple(e.cache_key[3:]) == tuple(signature)):
                 return e
         return None
@@ -305,7 +316,7 @@ class _PoolCore:
         a cold load of it books."""
         f = self.figures
         for e in f.entries:
-            if not e.is_image and str(e.model_path) == str(model_path):
+            if e.is_chat and str(e.model_path) == str(model_path):
                 return e
         _file, price = self._price(model_path, "auto", spec, env, f.resident)
         return _Entry(cache_key=(model_path,), model_path=model_path,
@@ -396,7 +407,8 @@ class _PoolCore:
         inheritance), or None."""
         with self._lock:
             for entry in self._entries.values():
-                if entry.model_path == model_path:
+                if (entry.model_path == model_path
+                        and entry.kind != SEGMENT_KIND):
                     return entry.cache_key[1]
         return None
 
@@ -436,10 +448,11 @@ class _PoolCore:
             return cleared
 
     def busy_paths(self) -> list:
-        """Model paths that currently have in-flight requests."""
+        """Model paths that currently have in-flight requests. A segment
+        another Mac placed here is none of this Mac's models."""
         with self._lock:
             return sorted({str(e.model_path) for e in self._entries.values()
-                           if e.busy > 0})
+                           if e.busy > 0 and e.kind != SEGMENT_KIND})
 
     def mark_retained(self, hold) -> None:
         """Count ``hold`` (a ``_BusyHold`` the caller keeps for the process
@@ -467,7 +480,8 @@ class _PoolCore:
         loads: a dry-run must not pull a model in."""
         with self._lock:
             hits = [e for e in self._entries.values()
-                    if str(e.model_path) == str(model_path)]
+                    if str(e.model_path) == str(model_path)
+                    and e.kind != SEGMENT_KIND]
         if not hits:
             return None
         return max(hits, key=lambda e: e.last_access)
@@ -516,15 +530,18 @@ class _PoolCore:
         - a 409 must leave the preload exactly as pinned as it found it.
 
         Also drops any keep mark - an explicit unload is a full release, so the
-        path won't be silently re-kept (and TTL-exempted) on a later reload."""
+        path won't be silently re-kept (and TTL-exempted) on a later reload.
+        A segment of the same file that another Mac placed here stays."""
         released: list = []
         torn: list = []
         with self._teardown_window(
-                released, lambda e: e.model_path == model_path):
+                released, lambda e: e.model_path == model_path
+                and e.kind != SEGMENT_KIND):
             with self._lock:
                 self._keep_paths.discard(model_path)
                 keys = [k for k, e in self._entries.items()
-                        if e.model_path == model_path]
+                        if e.model_path == model_path
+                        and e.kind != SEGMENT_KIND]
                 in_flight = sum(
                     self._live_count(self._entries[k], ignore_retained)
                     for k in keys)
@@ -581,7 +598,9 @@ class _PoolCore:
                     {
                         "model_path": e.model_path,
                         "kind": ("video" if e.kind == VIDEO_KIND else
-                                 "image" if e.is_image else "chat"),
+                                 "image" if e.is_image else
+                                 "segment" if e.kind == SEGMENT_KIND else
+                                 "chat"),
                         "loaded_as": e.loaded_as,
                         "profile": profile_label(e.cache_key),
                         "pinned": e.pinned,
@@ -626,9 +645,10 @@ class _PoolCore:
     def _reapable(self, entry, now) -> bool:
         """Under _lock: whether the reaper takes ``entry``, idle past its
         TTL and neither pinned, kept nor held past a preload's lifetime
-        hold."""
-        if (entry.pinned or entry.model_path in self._keep_paths
-                or not entry.ttl or entry.ttl <= 0):
+        hold. A keep mark is of this Mac's model, not of a segment of it."""
+        kept = (entry.model_path in self._keep_paths
+                and entry.kind != SEGMENT_KIND)
+        if entry.pinned or kept or not entry.ttl or entry.ttl <= 0:
             return False
         if now - entry.last_access < entry.ttl:
             return False
@@ -664,12 +684,13 @@ class _PoolCore:
         self._clock += 1
         entry.seq = self._clock
         entry.last_access = self._time_fn()   # resets the idle-TTL timer
-        if entry.model_path in self._pinned_paths:
+        # A pin is of this Mac's model, not of a segment of the same file.
+        if entry.model_path in self._pinned_paths and entry.kind != SEGMENT_KIND:
             entry.pinned = True
         self._entries.move_to_end(entry.cache_key)
-        if not entry.is_image:
+        if entry.is_chat:
             # The proxy's fallback outside a request is the last chat
-            # entry; an image entry has no stock state to read.
+            # entry; an image entry or a segment has no stock state to read.
             self._proxy._last_entry = entry
 
     def _resident_bytes(self) -> int:
@@ -744,7 +765,7 @@ class _PoolCore:
         kinds = set()
         for e in sorted((e for e in self._entries.values()
                          if not e.pinned and e.busy == 0),
-                        key=lambda e: e.seq):
+                        key=_victim_order):
             if not self._over_capacity(incoming, held, count):
                 break
             if e.is_image:
@@ -783,7 +804,7 @@ class _PoolCore:
             for e in sorted((e for e in self._entries.values()
                              if not e.pinned and e.busy == 0
                              and (kind is None or _mine(e, kind))),
-                            key=lambda e: e.seq):
+                            key=_victim_order):
                 if freed >= short:
                     break
                 victims.append(e)
@@ -798,7 +819,7 @@ class _PoolCore:
         while self._entries and self._over_capacity(incoming):
             victim = min(
                 (e for e in self._entries.values() if not e.pinned and e.busy == 0),
-                key=lambda e: e.seq,
+                key=_victim_order,
                 default=None,
             )
             if victim is None:
@@ -849,6 +870,9 @@ class _PoolCore:
             return self._build_image(cache_key, model_path, footprint,
                                      ttl=ttl, build_spec=build_spec,
                                      kind=model_kind)
+        if model_kind == SEGMENT_KIND:
+            return self._build_segment(cache_key, model_path, footprint,
+                                       ttl=ttl, build_spec=build_spec)
         return self._build_chat(cache_key, model_path, adapter_path,
                                 model_kind, footprint, ttl=ttl, env=env,
                                 build_spec=build_spec)
@@ -856,7 +880,8 @@ class _PoolCore:
     def _new_entry(self, cache_key, model_path, footprint, ttl,
                    **fields) -> _Entry:
         return _Entry(cache_key=cache_key, model_path=model_path,
-                      pinned=model_path in self._pinned_paths,
+                      pinned=(model_path in self._pinned_paths
+                              and fields.get("kind") != SEGMENT_KIND),
                       footprint=footprint, ttl=ttl,
                       last_access=self._time_fn(), **fields)
 

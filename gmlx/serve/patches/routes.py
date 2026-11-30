@@ -69,6 +69,8 @@ def _models_payload() -> dict:
     pool = _get_pool()
     if pool is not None:
         for e in pool.stats()["resident"]:
+            if e.get("kind") == "segment":   # another Mac's layers, no model here
+                continue
             resident.add(e["model_path"])
             if e["pinned"]:
                 pinned.add(e["model_path"])
@@ -502,6 +504,8 @@ def _resident_models_view() -> list:
     out = []
     for e in pool.stats()["resident"]:
         kind = e.get("kind", "chat")
+        if kind == "segment":           # another Mac's layers, no model here
+            continue
         if kind == "image":
             ids = serving.image_ids_for_path(e["model_path"])
         elif kind == "video":

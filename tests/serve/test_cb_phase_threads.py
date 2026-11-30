@@ -128,6 +128,45 @@ def test_two_engines_in_different_phases_keep_their_own_caps(phases):
     assert commits() == split(GLOBAL)
 
 
+def test_a_segment_decoding_leaves_a_local_engines_prefill_caps(phases):
+    """A segment another Mac placed here runs its ops on its own thread,
+    which flips its caps per op: its decode leaves this Mac's engine on
+    the prefill caps, during the op and after it."""
+    from gmlx.cluster.host import SegmentHost, SegmentSpec
+    from gmlx.cluster.segment import Segment
+
+    host = SegmentHost(SegmentSpec(
+        path="/m.gguf", identity="ab" * 32, segment=Segment(2, 4, 4),
+        model_type="llama", weight_bytes=0, kv_bytes=0,
+        loader=lambda spec: (_Marked(False), None)))
+    held, done = threading.Barrier(2), threading.Barrier(2)
+
+    def in_segment():
+        held.wait(timeout=60)
+        seen = commits()
+        done.wait(timeout=60)
+        return seen
+
+    def segment():
+        return host.call(in_segment, phase="decode")
+
+    def engine():
+        phases.flip("prefill", _Marked(False))
+        held.wait(timeout=60)
+        seen = commits()
+        done.wait(timeout=60)
+        return seen, commits()
+
+    try:
+        host.load()
+        seg_seen, (engine_seen, engine_after) = _threads(segment, engine)
+    finally:
+        host.stop()
+    assert seg_seen == ONE_BUFFER
+    assert engine_seen == engine_after == split(PREFILL)
+    assert commits() == split(GLOBAL)
+
+
 def test_one_buffer_and_the_verify_lift_reach_a_phased_thread(phases):
     from gmlx.spec import verify_submit
 

@@ -4,8 +4,9 @@ from __future__ import annotations
 
 import logging
 import os
+import threading
 from contextvars import ContextVar
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Any
 
 # One logger for every residency module.
@@ -89,6 +90,12 @@ VIDEO_KIND = "gmlx_video"
 _WORKER_KINDS = frozenset({IMAGE_KIND, VIDEO_KIND})
 
 
+# The cache-key kind of a segment another Mac placed here: some layers of
+# a split model, on a thread of its own, priced and evicted by this pool.
+# It is no worker kind, and no model this Mac serves.
+SEGMENT_KIND = "gmlx_segment"
+
+
 # The workers in the order a thread that holds both takes them.
 _WORKER_ORDER = (IMAGE_KIND, VIDEO_KIND)
 
@@ -100,6 +107,12 @@ _WORKER_WORDS = {IMAGE_KIND: "image", VIDEO_KIND: "video"}
 
 
 _STOCK_IMAGE_KINDS = frozenset({"image_generation", "image_edit"})
+
+
+class SegmentNoRoom(RuntimeError):
+    """A segment's load that does not fit: the idle entries cannot make its
+    room, or the load gate refused. Nothing was evicted for it when the
+    room check refused."""
 
 
 class LoraRefused(Exception):
@@ -204,11 +217,15 @@ class _Entry:
     retained: int = 0           # of ``busy``: process-lifetime holds (preload), not requests
     loaded_as: str | None = None  # the configured ``id[@profile]`` whose request built it
     kv_policy: Any = None       # ServeKvPolicy (None when kv-bits is off)
-    kind: str = "chat"          # "chat", IMAGE_KIND or VIDEO_KIND
+    kind: str = "chat"          # "chat", IMAGE_KIND, VIDEO_KIND or SEGMENT_KIND
     pipeline: Any = None        # an image or video entry's served pipeline
     priced_up: bool = False     # the install streamed less than predicted
     lora: _Ledger | None = None  # an image or video entry's LoRA bytes
     tearing: int = 0            # counted until its teardown or release ends
+    segment: Any = None         # a segment entry's SegmentHost
+    draining: bool = False      # a segment a load of this Mac waits on
+    # Set once the entry's teardown has ended, however it ended.
+    gone: threading.Event = field(default_factory=threading.Event)
 
     def __post_init__(self):
         if self.model_cache is None:
@@ -220,12 +237,25 @@ class _Entry:
         the image worker or a video model on the video worker."""
         return self.kind in _WORKER_KINDS
 
+    @property
+    def is_chat(self) -> bool:
+        """Whether the entry is a model this Mac serves chat on: neither a
+        worker's pipeline nor a segment another Mac placed here."""
+        return self.kind == "chat"
+
 
 def _owner_kind(owner) -> str:
     """The worker kind of a turn's owner: the upload store's is the image
     worker's, where its store turn runs."""
     kind = getattr(owner, "kind", None)
     return kind if kind in _WORKER_KINDS else IMAGE_KIND
+
+
+def _victim_order(e) -> tuple:
+    """The order idle entries are taken in, by every evictor and its
+    forecast: segments other Macs placed here first, then the least
+    recently used."""
+    return (e.kind != SEGMENT_KIND, e.seq)
 
 
 def _mine(e, kind: str) -> bool:

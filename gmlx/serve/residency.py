@@ -56,6 +56,8 @@ from .residency_types import (  # noqa: F401 - re-exported
     _owner_kind,
     profile_label,
     _Scratch,
+    SEGMENT_KIND,
+    SegmentNoRoom,
     _STOCK_IMAGE_KINDS,
     STORE,
     _Store,
@@ -107,6 +109,7 @@ from .residency_pool import (  # noqa: F401 - re-exported
     _default_lora_figures,
     _PoolCore,
 )
+from .residency_segment import _Segments
 
 _log = logging.getLogger(__name__)
 
@@ -324,7 +327,8 @@ class _RuntimeProxy:
         return getattr(self._original, name)
 
 
-class _ResidencyPool(_PoolCore, _LoraTurn, _Workers, _Teardown, _ChatBuild):
+class _ResidencyPool(_PoolCore, _LoraTurn, _Workers, _Teardown, _ChatBuild,
+                     _Segments):
     """Pinned + LRU pool of resident models, backed by stock load/teardown."""
 
 

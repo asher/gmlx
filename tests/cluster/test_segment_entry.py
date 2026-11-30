@@ -1,0 +1,352 @@
+"""A segment another Mac placed here: an entry of this Mac's pool that is
+none of its models, loaded over a real link from a tiny GGUF, its cache
+ops run on real per-layer caches on its own thread, and torn down there.
+CPU only: the link is loopback, the chat models are the pool tests' fake
+stock loads, and every GGUF is minted for the test."""
+from __future__ import annotations
+
+import importlib
+import threading
+from types import SimpleNamespace
+
+import pytest
+
+import mlx.core as mx
+
+from gmlx.cache.kv_cache import KVCache
+from gmlx.cluster import host as host_mod
+from gmlx.cluster import protocol as P
+from gmlx.cluster.errors import ClusterRemoteError, Status
+from gmlx.cluster.host import Hosting, SegmentHost, SegmentSpec, resolve_in
+from gmlx.cluster.identity import gguf_identity
+from gmlx.cluster.protocol import Op
+from gmlx.cluster.segment import Segment, held_bytes
+from gmlx.serve.residency import SEGMENT_KIND
+from test_loader_api import _HD, _KV, _mint_tiny_llama
+from test_residency import GB, acquire, make_pool, resident
+
+pytestmark = pytest.mark.host_gb(64)
+
+
+@pytest.fixture(scope="module")
+def gguf(tmp_path_factory):
+    path = tmp_path_factory.mktemp("segment") / "tiny.gguf"
+    _mint_tiny_llama(str(path), q8_0=True, untied=True, layers=4)
+    return str(path), gguf_identity(str(path))
+
+
+# The entry in the pool.
+
+class _Layers:
+    @staticmethod
+    def make_cache(owner, start, end):
+        return [KVCache() for _ in range(start, end)]
+
+
+def _stub_segment(pool, path, gb=4.0, teardown=None):
+    seen: list = []
+
+    def loader(spec):
+        seen.append(threading.current_thread().name)
+        return SimpleNamespace(), _Layers()
+    spec = SegmentSpec(path=path, identity="ab" * 32, segment=Segment(2, 4, 4),
+                       model_type="llama", weight_bytes=int(gb * GB), kv_bytes=0,
+                       loader=loader)
+    entry = pool.acquire(path, None, SEGMENT_KIND, cache_key_extra=(2, 4), build_spec=spec)
+    pool.release(entry)
+    return entry, seen
+
+
+def test_a_segment_is_none_of_this_macs_models(monkeypatch):
+    """A model and a segment of the same file: every lookup of a model of
+    this Mac finds the model, and the views of the server's models and
+    its requests in flight leave the segment out."""
+    proxy, pool, _ = make_pool(64, {"/m.gguf": 4})
+    model = acquire(pool, "/m.gguf")
+    seg, _ = _stub_segment(pool, "/m.gguf")
+    seg.busy = 1                                 # a live request cache of another Mac
+    assert proxy._last_entry is model
+    assert pool.resident_chat_entry("/m.gguf", ()) is model
+    assert pool.load_entry("/m.gguf", None) is model
+    assert pool.resident_entry("/m.gguf") is model
+    assert pool.busy_paths() == []
+    assert pool.evict("/m.gguf") and pool.resident_entry("/m.gguf") is None
+    assert pool.resident_chat_entry("/m.gguf", ()) is None
+    assert pool.load_entry("/m.gguf", None) is not seg
+    assert [r["kind"] for r in pool.stats()["resident"]] == ["segment"]
+
+    from gmlx.serve import queue_cap
+    from gmlx.serve.patches import capacity_routes, routes
+
+    pkg = importlib.import_module("gmlx._vendor.mlx_vlm.server")
+    monkeypatch.setattr(pkg, "_kq_residency_pool", pool, raising=False)
+    assert queue_cap.concurrency_stats()["in_flight"] == 0
+    assert routes._resident_models_view() == []
+    assert not capacity_routes._any_model_has_headroom(4)
+    seg.busy = 0
+    assert pool.clear() and seg.gone.is_set()
+
+
+def test_a_segment_loads_and_tears_down_on_its_own_thread(monkeypatch):
+    _, pool, _ = make_pool(64, {})
+    drops = []
+    real = SegmentHost._drop
+
+    def drop(self):
+        drops.append(threading.current_thread().name)
+        real(self)
+    monkeypatch.setattr(SegmentHost, "_drop", drop)
+    seg, loads = _stub_segment(pool, "/m.gguf")
+    name = seg.segment._thread.name
+    assert loads == [name] and threading.current_thread().name != name
+    assert not seg.gone.is_set()
+    assert pool.clear()
+    assert drops == [name] and seg.gone.is_set() and not seg.segment._thread.is_alive()
+
+
+@pytest.mark.parametrize("kind", ["segment", "chat"])
+def test_gone_is_set_when_a_teardown_raises(monkeypatch, kind):
+    _, pool, _ = make_pool(64, {"/m.gguf": 4})
+    if kind == "segment":
+        entry, _ = _stub_segment(pool, "/s.gguf")
+        monkeypatch.setattr(SegmentHost, "stop", lambda self: 1 / 0)
+    else:
+        entry = acquire(pool, "/m.gguf")
+        monkeypatch.setattr(type(pool), "_teardown_chat", lambda self, e: 1 / 0)
+    with pytest.raises(ZeroDivisionError):
+        pool.clear()
+    assert entry.gone.is_set() and resident(pool) == set() and pool._tearing == 0
+    if kind == "segment":
+        monkeypatch.undo()
+        entry.segment.stop()
+
+
+# Over a link.
+
+@pytest.fixture
+def follower(nodes, gguf, tmp_path):
+    """``(link, pool, hosting)``: beta hosts segments of the tiny GGUF for
+    alpha, in a pool of 64 GB with one 4 GB model of its own."""
+    a, b = nodes
+    path, _ident = gguf
+    _, pool, _ = make_pool(64, {"/own.gguf": 4})
+    hosting = Hosting(b.listener, pool, resolve_in([str(tmp_path), path.rsplit("/", 1)[0]]))
+    f = SimpleNamespace(a=a, b=b, link=a.link_to(b), pool=pool, hosting=hosting, path=path,
+                        ident=_ident)
+    yield f
+    f.link.bye()
+    b.settle()
+    pool.clear()
+
+
+def _load(f, start=2, end=4, kv=1 << 20, link=None, **kw):
+    meta = {"identity": f.ident, "file": "tiny.gguf", "start": start, "end": end,
+            "kv_bytes": kv}
+    return (link or f.link).request(Op.LOAD, meta=meta, **kw)
+
+
+def _segments(pool):
+    return [e for e in pool._entries.values() if e.kind == SEGMENT_KIND]
+
+
+def _fill(entry, handle, rows=1, tokens=4):
+    """What a forward leaves in a cache: K and V for ``tokens`` more."""
+    host = entry.segment
+
+    def run():
+        for c in host.held[handle].caches:
+            k = mx.random.normal((rows, _KV, tokens, _HD))
+            c.update_and_fetch(k, k + 1)
+            mx.eval(c.state)
+    host.call(run)
+
+
+def test_a_load_over_a_link_holds_real_caches_and_counts_the_live_ones(follower):
+    f = follower
+    reply = _load(f)
+    mid = reply.model
+    (seg,) = _segments(f.pool)
+    want = held_bytes([f.path], Segment(2, 4, 4))
+    assert mid == reply.meta["model"] == 1 and reply.meta["weight_bytes"] == want
+    assert seg.footprint == want + (1 << 20) and seg.segment.links == 1 and seg.ttl is None
+    assert _load(f).model == mid and _segments(f.pool) == [seg]     # LOAD is idempotent
+
+    batch = f.link.request(Op.CACHE_MAKE, model=mid, meta={"batch": True,
+                                                            "left_padding": [1, 0]})
+    hb = batch.meta["handle"]
+    assert batch.handle == hb and P.handle_epoch(hb) == f.link.epoch
+    assert [type(c).__name__ for c in seg.segment.held[hb].caches] == ["BatchKVCache"] * 2
+    row = f.link.request(Op.CACHE_MAKE, model=mid, meta={"batch": False}).meta["handle"]
+    _fill(seg, hb, rows=2, tokens=5)
+    _fill(seg, row, tokens=3)
+    assert seg.busy == 2
+    out = f.link.request(Op.CACHE_EXTEND, meta={"handles": [hb, row]}).meta
+    assert out["size"] == 5 and out["bytes"] > 0
+    out = f.link.request(Op.CACHE_FILTER, handle=hb, meta={"rows": [0, 2]}).meta
+    assert out["size"] == 4
+    # The prefix cache's store of a finished row: neither the snapshot nor
+    # the stored entry counts.
+    one = f.link.request(Op.CACHE_EXTRACT, handle=hb, meta={"row": 1}).meta["handle"]
+    snap = f.link.request(Op.CACHE_CLONE, handle=one, meta={"snapshot": True}).meta["handle"]
+    stored = f.link.request(Op.CACHE_CLONE, handle=snap,
+                            meta={"snapshot": False}).meta["handle"]
+    assert seg.busy == 3            # the batch, the row extended into it, the row extracted
+    for h in (one, snap, row):
+        f.link.queue_free(h)
+    assert f.link.stat().meta["segments"][0]["handles"] == 2     # after the frees
+    assert seg.busy == 1 and seg.segment.live == 1
+    with pytest.raises(ClusterRemoteError) as e:
+        f.link.request(Op.CACHE_CLONE, handle=hb, meta={"snapshot": True})
+    assert e.value.status == Status.E_REFUSED and "clone refuses" in e.value.message
+    f.link.queue_free(hb)
+    st = f.link.stat()
+    (fields,) = st.meta["segments"]
+    assert fields == {"identity": f.ident, "file": "tiny.gguf", "start": 2, "end": 4,
+                      "weight_bytes": want, "kv_bytes": 1 << 20,
+                      "cache_bytes": seg.segment.cache_bytes, "handles": 1, "live": 0,
+                      "links": 1, "draining": False}
+    assert st.stats.cache_bytes == fields["cache_bytes"] > 0 and seg.busy == 0
+    assert stored in seg.segment.held
+
+
+def test_handles_of_another_link_are_stale_and_unknown_ones_not_found(follower):
+    f = follower
+    mid = _load(f).model
+    h = f.link.request(Op.CACHE_MAKE, model=mid, meta={}).meta["handle"]
+    for bad, status in ((P.make_handle(f.link.epoch + 1, h & 0xFFFF), Status.E_STALE),
+                        (P.make_handle(f.link.epoch, (h & 0xFFFF) + 99), Status.E_NOT_FOUND)):
+        with pytest.raises(ClusterRemoteError) as e:
+            f.link.request(Op.CACHE_FINALIZE, handle=bad)
+        assert e.value.status == status and not f.link.closed
+    with pytest.raises(ClusterRemoteError) as e:
+        f.link.request(Op.FORWARD, model=mid)
+    assert e.value.status == Status.E_REFUSED and not f.link.closed
+    with pytest.raises(ClusterRemoteError) as e:
+        f.link.request(Op.CACHE_MAKE, model=mid + 1, meta={})
+    assert e.value.status == Status.E_NOT_FOUND
+
+
+def test_a_dropped_link_frees_its_caches_and_the_layers_stay_for_the_next(follower):
+    f = follower
+    mid = _load(f).model
+    f.link.request(Op.CACHE_MAKE, model=mid, meta={"batch": True, "left_padding": [0]})
+    (seg,) = _segments(f.pool)
+    host = seg.segment
+    assert seg.busy == 1
+    f.link.bye()
+    f.b.settle()
+    assert seg.busy == 0 and host.handles == 0 and host.links == 0
+    assert seg.ttl == host_mod.SEGMENT_KEEP_S and not seg.gone.is_set()
+    f.link = f.a.link_to(f.b)
+    assert _load(f).model == 1 and _segments(f.pool) == [seg] and seg.segment is host
+    assert seg.ttl is None and host.links == 1
+    f.link.request(Op.UNLOAD, model=1)
+    assert seg.gone.is_set() and host.stopped and _segments(f.pool) == []
+    assert f.pool.stats()["resident_bytes"] == 0
+
+
+def test_an_evicted_segment_answers_evicted_and_its_link_closes(follower):
+    """The segment holds only a prefix entry, so this Mac's own load takes
+    it; the link's next op hears so and the link closes."""
+    f = follower
+    f.pool._budget = 5 * GB
+    mid = _load(f, kv=4 * GB).model
+    live = f.link.request(Op.CACHE_MAKE, model=mid, meta={}).meta["handle"]
+    (seg,) = _segments(f.pool)
+    _fill(seg, live)
+    snap = f.link.request(Op.CACHE_CLONE, handle=live, meta={"snapshot": True}).meta["handle"]
+    f.link.request(Op.CACHE_CLONE, handle=snap, meta={"snapshot": False})
+    for h in (live, snap):
+        f.link.queue_free(h)
+    f.link.ping()                   # after the frees, which the follower runs in order
+    assert seg.busy == 0
+    acquire(f.pool, "/own.gguf")
+    assert seg.gone.is_set() and resident(f.pool) == {"/own.gguf"}
+    with pytest.raises(ClusterRemoteError) as e:
+        f.link.request(Op.CACHE_MAKE, model=mid, meta={})
+    assert e.value.status == Status.E_EVICTED and f.link.closed
+    f.b.settle()
+
+
+def test_an_op_queued_on_the_segments_thread_holds_it(follower, monkeypatch):
+    """A MAKE waiting behind another op on the segment's thread has made
+    no cache yet; it holds the segment from its arrival, so no evictor
+    takes the layers it is about to run on."""
+    f = follower
+    f.pool._budget = 5 * GB
+    mid = _load(f, kv=4 * GB).model
+    (seg,) = _segments(f.pool)
+    host = seg.segment
+    running, gate, queued = threading.Event(), threading.Event(), threading.Event()
+    call = host.call
+
+    def block():
+        running.set()
+        gate.wait(timeout=60)
+    blocker = threading.Thread(target=call, args=(block,))
+    blocker.start()
+    assert running.wait(timeout=60)
+
+    def calling(fn, **kw):
+        queued.set()
+        return call(fn, **kw)
+    monkeypatch.setattr(host, "call", calling)
+    out: list = []
+    maker = threading.Thread(target=lambda: out.append(
+        f.link.request(Op.CACHE_MAKE, model=mid, meta={})))
+    maker.start()
+    try:
+        assert queued.wait(timeout=60)
+        torn: list = []
+        with f.pool._lock:
+            fits = f.pool._evict_for_room(2 * GB, torn=torn, strict=True)
+        assert not fits and torn == []
+    finally:
+        gate.set()
+        maker.join(timeout=60)
+        blocker.join(timeout=60)
+    assert seg.busy == 1 and out[0].meta["handle"] in host.held
+
+
+def test_a_load_this_mac_has_no_room_for_is_answered_no_room(follower):
+    f = follower
+    f.pool._budget = 2 * GB
+    with pytest.raises(ClusterRemoteError) as e:
+        _load(f, kv=4 * GB)
+    assert e.value.status == Status.E_NO_ROOM and "nothing was evicted" in e.value.message
+    assert not f.link.closed and _segments(f.pool) == []
+
+
+def test_a_load_queued_behind_a_build_of_this_mac_says_so(follower, monkeypatch):
+    f = follower
+    monkeypatch.setattr(host_mod, "CONTINUE_EVERY_S", 0.05)
+    seen = []
+    f.pool._build_lock.acquire()
+
+    def on_continue(state, nbytes):
+        seen.append(state)
+        if f.pool._build_lock.locked():
+            f.pool._build_lock.release()
+    try:
+        reply = _load(f, on_continue=on_continue)
+    finally:
+        if f.pool._build_lock.locked() and not seen:
+            f.pool._build_lock.release()
+    assert seen[0] == P.STATE_QUEUED and reply.model == 1
+
+
+@pytest.mark.parametrize("ask, status, words", [
+    ({"file": "other.gguf"}, Status.E_NOT_FOUND, "no copy of other.gguf"),
+    ({"start": 0}, Status.E_REFUSED, "layer 0 stays on the coordinator"),
+    ({"end": 9}, Status.E_REFUSED, "is not a range"),
+    ({"identity": "ab" * 32}, Status.E_NOT_FOUND, "no copy of tiny.gguf"),
+    ({"kv_bytes": -1}, Status.E_PROTO, "kv_bytes"),
+])
+def test_a_load_this_mac_cannot_serve_is_refused(follower, ask, status, words):
+    f = follower
+    meta = {"identity": f.ident, "file": "tiny.gguf", "start": 2, "end": 4, "kv_bytes": 0,
+            **ask}
+    with pytest.raises(ClusterRemoteError) as e:
+        f.link.request(Op.LOAD, meta=meta)
+    assert e.value.status == status and words in e.value.message
+    assert f.link.closed == (status == Status.E_PROTO) and _segments(f.pool) == []

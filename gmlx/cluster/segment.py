@@ -130,3 +130,12 @@ def wire_skip(shards, segment: Segment) -> list[str]:
 
     names = [t.name for s in shards for t in scan_gguf(s, array_limit=0).tensors]
     return segment.skip(names)
+
+
+def held_bytes(shards, segment: Segment) -> int:
+    """The bytes of the tensors of ``shards`` that ``segment`` reads. Reads
+    only the headers."""
+    from gmlx.load.headerscan import scan_gguf
+
+    return sum(int(t.nbytes) for s in shards for t in scan_gguf(s, array_limit=0).tensors
+               if segment.holds(t.name))

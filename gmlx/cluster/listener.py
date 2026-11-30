@@ -38,7 +38,8 @@ import time
 from typing import Callable
 
 from . import discovery, identity, pairing, protocol
-from .errors import ClusterFrameTooLarge, ClusterLinkError, ClusterProtocolError, Status
+from .errors import (CLOSING, ClusterFrameTooLarge, ClusterLinkError, ClusterProtocolError,
+                     Status)
 from .link import CONTROL_TIMEOUT_S, Timeouts
 from .protocol import Flag, Frame, Op
 from .transport import Conn, ServerSocket, TcpTransport, Transport
@@ -179,6 +180,7 @@ class Listener:
         self._epoch = secrets.randbelow(0xFFFF)
         self._epoch_lock = threading.Lock()
         self._handlers: dict[int, Handler] = {}
+        self._enders: list[Callable[[Session], None]] = []
         self._pair_key: bytes | None = None
         self._pair_expires = 0.0
         # Set while a joiner that proved the code of expect_pairing has its
@@ -209,6 +211,11 @@ class Listener:
 
     def handle(self, op: int, fn: Handler) -> None:
         self._handlers[int(op)] = fn
+
+    def on_session_end(self, fn: Callable[[Session], None]) -> None:
+        """Call ``fn(session)`` on the session's thread once its connection
+        has ended, however it ended."""
+        self._enders.append(fn)
 
     def expect_pairing(self, key: bytes, expires: float, name: str | None = None) -> None:
         with self._pair_lock:
@@ -480,6 +487,15 @@ class Listener:
         finally:
             conn.close()
             self._forget(conn)
+            if session is not None:
+                self._session_ended(session)
+
+    def _session_ended(self, s: Session) -> None:
+        for fn in list(self._enders):
+            try:
+                fn(s)
+            except Exception:  # one hook's bug must not skip the others
+                _log.exception("cluster: the end of the link from %s failed", s.name)
 
     def _refuse_logged(self, conn: Conn, req: Frame, status: Status, message: str,
                        who: str) -> None:
@@ -769,6 +785,8 @@ class Listener:
             reply = fn(s, req)
             if reply is not None and not req.has(Flag.NO_REPLY):
                 conn.send(reply, deadline=None, stall_s=stall)
+                if reply.status in CLOSING:
+                    return               # the other end closes on it too
 
     def _too_large(self, s: Session, big: ClusterFrameTooLarge, stall: float) -> None:
         """Answer E_MEMORY to a request whose payload this Mac had no room
