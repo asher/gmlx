@@ -165,11 +165,14 @@ of two joiners that prove it at once the second gets that refusal, and
 the command reports the first. A joiner that proves either code after
 another paired with it gets the same refusal. The listener then stores
 the pairing and writes the outcome into the document: the node id it
-paired, or why the store failed. An OK that does not go out takes the store back, and then
-releases the claim, so the code can be proved again. When the take-back
-cannot be written, the pairing ends with that error and the code is
-spent, so no second Mac pairs with it while this Mac keeps the first
-one's key; the listener's own code ends the same way. When the outcome
+paired, or why the store failed. A store that fails ends the pairing,
+and a joiner that proves the code after is refused `E_AUTH` "could not
+store the pairing with this code; start a new pairing". An OK that does
+not go out takes the store back, and then releases the claim, so the
+code can be proved again. When the take-back cannot be written, the
+pairing ends with that error and the code is spent, so no second Mac
+pairs with it while this Mac keeps the first one's key; the listener's
+own code ends the same way. When the outcome
 cannot be written, the document is removed, so the code is never taken
 twice, and the command says the listener's log has the reason; a
 listener that finds the document gone when it writes the outcome logs
@@ -330,6 +333,9 @@ node's share of a split model from that node's own copy of the GGUF:
   still reach config synthesis, so every segment builds the same config.
 - The page-cache populate reads only the tensors the segment reads, and
   the budget it checks is their bytes, not the file's.
+- Its untracked weight bytes are registered under a key of the shards
+  and the range (`segment_source_key`), so a whole load of the file and
+  a segment of another range each register their own.
 - The model is built whole, and sanitize and the installs see the whole
   skeleton. The adapter then prunes it to the segment just before the
   weights load, and the fill check runs on what is left.
@@ -401,11 +407,12 @@ page-cache populate reads those tensors and no others of the file, and
 its readers count each run as they read it, so the count rises while
 the loader works on the rest. A load that hangs stops the count, and the
 coordinator fails the LOAD once `timeout_s` passes without progress.
-The reply's header
-model id names the segment on this link, and its meta has `model`,
-`start`, `end`, `weight_bytes` and `kv_bytes`. A second LOAD of the same
-range on a link gets the same id; a LOAD from another link shares the
-same layers, priced by the first LOAD's `kv_bytes`.
+The reply's header model id names the segment on this link, and its meta
+has `model`, `start`, `end`, `weight_bytes` and `kv_bytes`. A second
+LOAD of the same range on a link gets the same id; a LOAD from another
+link shares the same layers, priced by the first LOAD's `kv_bytes`. A
+link carries one range, since its end frees every segment it loaded: a
+LOAD on it for another range is `E_PROTO`.
 
 Each segment is an entry of the follower's residency pool, of kind
 `gmlx_segment`:
@@ -413,14 +420,20 @@ Each segment is an entry of the follower's residency pool, of kind
 - It is priced at the bytes of the tensors its layers read, from the
   shards' headers, plus `kv_bytes`. It has no adapter bytes. The load
   gate applies, and its refusal is `E_NO_ROOM`.
+- The untracked weight bytes its load registers are the entry's, as a
+  chat build's are: its teardown forgets them, and so does a load that
+  fails.
 - It never overcommits the budget. When the idle entries cannot make its
   room, the LOAD is `E_NO_ROOM` and nothing is evicted.
 - An idle segment is evicted before any idle model of this Mac's, however
-  old that model is.
+  old that model is. Idle segments go in order of last use: when the
+  last live cache went, or the load for one that never had one.
 - It is never pinned, and a pin or keep mark of the same file holds only
   this Mac's own model of it. It is none of this Mac's models: the busy
   paths, `/v1/models`, the queue caps and the capacity routes leave it
-  out. The pool's stats list it with kind `segment`.
+  out. The pool's stats list it with kind `segment`, `kept` false. An
+  `/unload` of every model leaves a segment that holds a live cache, and
+  its reply names it in `skipped_segments`.
 - One thread per segment, `gmlx-segment-<file>-<start>-<end>`, loads its
   layers, runs its ops in the order they arrive, and tears it down. An
   op's meta `phase` (`prefill` or `decode`) sets that thread's command
@@ -440,23 +453,31 @@ While any link holds a segment it has no idle TTL. When a link leaves,
 by UNLOAD or a dropped connection, the caches it made are freed. Once no
 link holds the segment, the reaper may unload it after
 `SEGMENT_KEEP_S` (300 s), so a link that comes back finds its layers
-loaded. The last link's UNLOAD of an idle segment tears it down at once.
-A segment evicted for this Mac's own load answers its link's next op
-`E_EVICTED`, and the link closes.
+loaded. The last link's UNLOAD of an idle segment tears it down as soon
+as no build of this Mac's holds the build lock, under that lock, as
+every teardown, so no load's gate measures while it frees. The teardown
+runs on a thread of its own, so the reply does not wait, and a link that
+loads the range again before then keeps the layers. A segment evicted
+for this Mac's own load answers its link's next op `E_EVICTED`, and the
+link closes.
 
 Cache ops name their handles in meta `handles`, or in the header's
 handle. The follower makes each new handle with its link's epoch; a
 handle of another link is `E_STALE` and an unknown one `E_NOT_FOUND`.
-`CACHE_FREE` is `NO_REPLY`. A reply carries the tokens the caches hold
-(`size`), their `bytes`, and the new `handle` for an op that makes one.
-`CACHE_TRIM` is `E_REFUSED`, and so is `CACHE_PREPARE` or
-`CACHE_FINALIZE` on caches without that step and `CACHE_FILTER` with no
-rows. An op that runs out of memory is `E_MEMORY`.
+`CACHE_FREE` is `NO_REPLY`, and one sent without it is `E_PROTO`. A
+reply carries the tokens the caches hold (`size`), their `bytes`, and
+the new `handle` for an op that makes one. `CACHE_TRIM` is `E_REFUSED`,
+and so is `CACHE_PREPARE` or `CACHE_FINALIZE` on caches without that
+step and `CACHE_FILTER` with no rows. A `CACHE_FILTER` or
+`CACHE_EXTRACT` row past the batch's rows, and a `CACHE_MERGE` whose
+`prefix_lens` does not name one length per cache, are `E_PROTO`. An op
+that runs out of memory is `E_MEMORY`.
 
 STAT's meta gains `segments`, one object per segment with `identity`,
 `file`, `start`, `end`, `weight_bytes`, `kv_bytes`, `cache_bytes`,
-`handles`, `live`, `links` and `draining`, each as of the segment's last
-op. The stats block's cache bytes are their `cache_bytes` summed.
+`handles`, `live`, `links` and `draining`. The cache figures are as of
+the segment's last op, and `links` and `draining` as they are now. The
+stats block's cache bytes are their `cache_bytes` summed.
 
 `tests/cluster/test_segment_entry.py` loads a tiny GGUF's segment over a
 real loopback link and runs every cache op on its real caches.
