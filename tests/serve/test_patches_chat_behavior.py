@@ -926,6 +926,46 @@ def test_enable_thinking_reaches_hy4_as_its_reasoning_effort(
     assert _hy4_system_line(args).startswith(effort)
 
 
+@pytest.mark.parametrize("fields, kwargs, effort", [
+    # The vLLM and OpenAI client spelling.
+    ({}, {"enable_thinking": False}, "no_think"),
+    ({}, {"enable_thinking": "false"}, "no_think"),
+    ({}, {"thinking": {"type": "disabled"}}, "no_think"),
+    # Over the request's top-level controls.
+    ({"enable_thinking": True}, {"enable_thinking": False}, "no_think"),
+    ({"reasoning_effort": "low"}, {"enable_thinking": False}, "no_think"),
+    ({"enable_thinking": False}, {"enable_thinking": True}, "high"),
+    # A switch the same kwargs name stays as they set it.
+    ({}, {"enable_thinking": False, "reasoning_effort": "low"}, "low"),
+])
+def test_template_kwarg_enable_thinking_reaches_hy4_as_its_reasoning_effort(
+        monkeypatch, fields, kwargs, effort):
+    """chat_template_kwargs enable_thinking lands on Hy4's reasoning_effort
+    as the top-level field does."""
+    req = types.SimpleNamespace(model_fields_set=set(fields),
+                                chat_template_kwargs=kwargs, **fields)
+    args = _build_with_server_thinking(
+        monkeypatch, req, template=_HY4_TEMPLATE.read_text())
+    assert _hy4_system_line(args).startswith(effort)
+
+
+@pytest.mark.parametrize("fields, kwargs, mode", [
+    ({"enable_thinking": False}, None, "disabled"),
+    ({"enable_thinking": True}, None, "enabled"),
+    ({}, {"enable_thinking": False}, "disabled"),
+    ({}, {"enable_thinking": False, "thinking_mode": "adaptive"}, "adaptive"),
+])
+def test_enable_thinking_reaches_a_thinking_mode_template(
+        monkeypatch, fields, kwargs, mode):
+    """A template that reads thinking_mode in place of enable_thinking."""
+    req = types.SimpleNamespace(model_fields_set=set(fields),
+                                chat_template_kwargs=kwargs, **fields)
+    args = _build_with_server_thinking(
+        monkeypatch, req,
+        template='{% if thinking_mode == "adaptive" %}{% endif %}')
+    assert args.to_template_kwargs()["thinking_mode"] == mode
+
+
 class _RecordingTok:
     """A tokenizer stand-in that records the kwargs a render passes it."""
     chat_template = "{{ messages }}"
