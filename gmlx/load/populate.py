@@ -50,9 +50,11 @@ _KEEP_GAP = 64 << 10
 
 
 class _Stream:
-    """One file's populate: a shared file-order chunk frontier that steps
-    over the ``skip`` byte ranges (sorted, absolute, disjoint). Each
-    listener is called with the bytes of every run a reader reads."""
+    """One populate of a file: a shared file-order chunk frontier that
+    steps over the ``skip`` byte ranges (sorted, absolute, disjoint) and
+    reads the rest, ``wants``. Each listener ``(fn, ranges)`` is called
+    with the bytes of every run a reader reads, or with those of the run
+    inside ``ranges`` when it names some."""
 
     def __init__(self, path: str, size: int,
                  skip: list[tuple[int, int]] | None = None, listeners=()):
@@ -60,10 +62,24 @@ class _Stream:
         self.size = size
         self.skip = skip or []
         self.want = size - sum(min(b, size) - min(a, size) for a, b in self.skip)
+        self.wants = _complement(_merge(self.skip), size)
         self.next = 0        # first unclaimed byte (frontier)
         self.done = 0        # bytes actually read
         self.threads: list[threading.Thread] = []
         self.listeners: list = list(listeners)
+
+    def live(self) -> bool:
+        return any(t.is_alive() for t in self.threads)
+
+    def covers(self, wants) -> bool:
+        """Whether the stream reads every byte of ``wants``."""
+        return all(any(a <= x and y <= b for a, b in self.wants) for x, y in wants)
+
+    def listen(self, fn, wants) -> None:
+        """Count ``fn`` in once, with the bytes of ``wants`` the stream
+        reads. Call under ``_lock``."""
+        if not any(f == fn for f, _ in self.listeners):
+            self.listeners.append((fn, None if wants == self.wants else list(wants)))
 
     def claim(self) -> tuple[int, int] | None:
         """The next run to read, ``(offset, length)``, or None at the end.
@@ -86,8 +102,21 @@ class _Stream:
         return off, end - off
 
 
-_streams: dict[str, _Stream] = {}
+# By real path and the byte ranges the stream reads.
+_streams: dict[tuple, _Stream] = {}
 _lock = threading.Lock()
+
+
+def _streams_of(path: str) -> list[_Stream]:
+    """The streams of ``path``'s file, live or finished. Call under
+    ``_lock``."""
+    key = os.path.realpath(path)
+    return [st for (p, _), st in _streams.items() if p == key]
+
+
+def _overlap(lo: int, hi: int, ranges) -> int:
+    """The bytes of ``[lo, hi)`` inside ``ranges``."""
+    return sum(max(0, min(hi, b) - max(lo, a)) for a, b in ranges)
 
 
 def resident_fraction(path: str, samples: int = 512,
@@ -173,9 +202,12 @@ def _reader(st: _Stream) -> None:
             with _lock:
                 st.done += r
                 listeners = list(st.listeners)
-            for fn in listeners:
+            for fn, ranges in listeners:
+                n = r if ranges is None else _overlap(off, off + r, ranges)
+                if n <= 0:
+                    continue
                 try:
-                    fn(r)
+                    fn(n)
                 except Exception:  # noqa: S110 - a listener never stops the read
                     pass
     except OSError:
@@ -189,9 +221,11 @@ def start_populate(paths: list[str], log=print, *, keep=None,
     """Stream GGUF shard(s) into the page cache on daemon reader threads.
 
     Readers claim 32 MB runs off one file-order frontier per shard, so
-    coverage always grows front-to-back (~forward-pass order). A live
-    stream is deduped (the phase-7 residency-warm re-kick is a no-op while
-    the preflight kick is in flight); a finished one is retriable, so a
+    coverage always grows front-to-back (~forward-pass order). A kick
+    joins a live stream of the file that reads all it wants (the phase-7
+    residency-warm re-kick joins the preflight kick's stream, and a load
+    of some tensors joins a stream of the whole file), and starts its own
+    otherwise; a finished one is retriable, so a
     later load in the same process re-streams a file whose pages were
     evicted in between (served: TTL unload, neighbor loads evict, then a
     re-request). Already-resident shards are skipped (a warm re-read is a
@@ -205,8 +239,8 @@ def start_populate(paths: list[str], log=print, *, keep=None,
     ``keep(name)``, when given, limits the read to the tensors it selects
     (a segment of a split model reads its own layers), and the residency
     test samples only their pages. ``on_read(nbytes)`` is called from the
-    readers with each run they read, also when the kick joins a live
-    stream of the file.
+    readers with the bytes they read of what this kick wants, also when
+    it joins a live stream.
     """
     started = 0
     skipped = 0
@@ -222,11 +256,6 @@ def start_populate(paths: list[str], log=print, *, keep=None,
     with _lock:
         for path in paths:
             key = os.path.realpath(path)
-            st = _streams.get(key)
-            if st is not None and any(t.is_alive() for t in st.threads):
-                # The phase-7 kick of a load joins its own early stream.
-                st.listeners.extend(fn for fn in listeners if fn not in st.listeners)
-                continue
             try:
                 size = os.path.getsize(path)
             except OSError:
@@ -236,7 +265,17 @@ def start_populate(paths: list[str], log=print, *, keep=None,
             if kept is not None:
                 ranges = kept.get(key, [])
                 skip += _complement(ranges, size)
-            st = _Stream(path, size, _merge(skip), listeners)
+            skip = _merge(skip)
+            wants = _complement(skip, size)
+            live = next((st for st in _streams_of(path)
+                         if st.live() and st.covers(wants)), None)
+            if live is not None:
+                for fn in listeners:
+                    live.listen(fn, wants)
+                continue
+            st = _Stream(path, size, skip)
+            for fn in listeners:
+                st.listen(fn, wants)
             if st.want <= 0:
                 skipped += st.size
                 continue
@@ -250,7 +289,7 @@ def start_populate(paths: list[str], log=print, *, keep=None,
                                  name="gmlx-populate", daemon=True)
                 for _ in range(_POPULATE_WORKERS)
             ]
-            _streams[key] = st
+            _streams[(key, tuple(st.wants))] = st
             for t in st.threads:
                 t.start()
             started += 1
@@ -352,10 +391,7 @@ def wait_for(paths: list[str], log=print) -> None:
     if not env_bool("GMLX_POPULATE_WAIT", True):
         return
     with _lock:
-        pending = [
-            st for p in paths
-            if (st := _streams.get(os.path.realpath(p))) is not None
-        ]
+        pending = [st for p in paths for st in _streams_of(p)]
     _wait(pending, env_float("GMLX_POPULATE_WAIT_TAIL", 0.25), log)
 
 

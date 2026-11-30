@@ -332,9 +332,55 @@ def test_a_kick_that_joins_a_live_stream_adds_its_count_once(tmp_path, fake_thre
     for _ in range(2):
         populate.start_populate([str(p)], log=lambda *a: None, on_read=counted.append)
     (st,) = populate._streams.values()
-    assert st.listeners == [counted.append] and len(fake_threads) == populate._POPULATE_WORKERS
+    assert st.listeners == [(counted.append, None)]
+    assert len(fake_threads) == populate._POPULATE_WORKERS
     populate._reader(st)
     assert sum(counted) == st.done == 8192
+
+
+def test_a_kick_joins_only_a_stream_that_reads_all_it_wants(tmp_path, fake_threads,
+                                                            monkeypatch):
+    """A segment's kick joins a live stream of the whole file and counts
+    only the bytes of its own tensors that stream reads. A whole load's
+    kick beside a live segment stream starts its own, which reads the
+    whole file, and the segment's count stays its own."""
+    import os
+
+    from gmlx.cluster.segment import Segment
+
+    path = str(tmp_path / "s.gguf")
+    _layered_gguf(path)
+    size = os.path.getsize(path)
+    keep = Segment(1, 2, 3).holds
+    lo, hi = _span(path, "rope_freqs.weight", "blk.1.attn_q.weight", "blk.1.attn_k.weight")
+    monkeypatch.setattr(populate, "resident_fraction", lambda p, **kw: 0.0)
+    monkeypatch.setattr(populate, "_POPULATE_CHUNK", 4096)
+    quiet = dict(log=lambda *a: None)
+
+    whole: list = []
+    part: list = []
+    populate.start_populate([path], on_read=whole.append, **quiet)
+    populate.start_populate([path], keep=keep, on_read=part.append, **quiet)
+    (st,) = populate._streams.values()
+    assert len(fake_threads) == populate._POPULATE_WORKERS
+    assert st.listeners == [(whole.append, None), (part.append, [(lo, hi)])]
+    populate._reader(st)
+    assert sum(whole) == st.done == size and sum(part) == hi - lo
+
+    populate._streams.clear()
+    whole.clear()
+    part.clear()
+    populate.start_populate([path], keep=keep, on_read=part.append, **quiet)
+    populate.start_populate([path], on_read=whole.append, **quiet)
+    seg, full = populate._streams.values()
+    assert len(fake_threads) == 3 * populate._POPULATE_WORKERS
+    assert seg.wants == [(lo, hi)] and full.wants == [(0, size)]
+    assert seg.listeners == [(part.append, None)] and full.listeners == [(whole.append, None)]
+    with populate._lock:
+        assert populate._streams_of(path) == [seg, full]
+    for s in (seg, full):
+        populate._reader(s)
+    assert sum(part) == hi - lo and sum(whole) == size
 
 
 def test_the_budget_weighs_only_the_kept_bytes(tmp_path, monkeypatch):

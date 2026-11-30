@@ -604,9 +604,9 @@ def reads(monkeypatch):
     monkeypatch.setattr(populate, "_POPULATE_WORKERS", 1)
 
     def resident(path, **kw):
-        """Cold, until a stream has read all it wants of the file."""
-        st = populate._streams.get(os.path.realpath(path))
-        return 1.0 if st is not None and st.done >= st.want else 0.0
+        """Cold, until a stream has read all it wants of the file. The
+        kick asks under the populate lock."""
+        return 1.0 if any(st.done >= st.want for st in populate._streams_of(path)) else 0.0
     monkeypatch.setattr(populate, "resident_fraction", resident)
     monkeypatch.setenv("GMLX_POPULATE_WAIT_TAIL", "0")
     monkeypatch.setattr(host_mod, "CONTINUE_EVERY_S", 0.1)
