@@ -96,9 +96,14 @@ def reclaimable_ram_bytes() -> int | None:
 
 def _unwired_plus(freeing_bytes: Freeing) -> int | None:
     """``unwired_ram_bytes`` with ``freeing_bytes`` read as unwired, after
-    the read (``capacity.freeing_now``)."""
+    the read (``capacity.freeing_now``): the wire checks' read. MLX's cache
+    is cleared first when a take of peer bytes landed since the last
+    clear, cap or not, as it reads as wired while a generation holds MLX's
+    wired limit raised (``gmlx.cluster.memory.clear_if_dirty``)."""
+    from gmlx.cluster import memory as cluster_memory
     from gmlx.serve.capacity import freeing_now
 
+    cluster_memory.clear_if_dirty()
     free = unwired_ram_bytes()
     return None if free is None else free + int(freeing_now(freeing_bytes))
 

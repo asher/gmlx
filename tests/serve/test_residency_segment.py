@@ -400,6 +400,16 @@ def test_a_lora_grant_counts_a_segment_tearing_down_as_coming_free():
     assert pool._seg_tearing == 0
 
 
+@pytest.mark.parametrize("head", [3 * GB, 3.5 * GB, None], ids=["int", "float", "none"])
+def test_with_nothing_taken_the_lora_room_is_the_measure_itself(head):
+    """No peer bytes taken: a LoRA turn's measured room is the headroom
+    measure's own figure, its type included, as without a cluster."""
+    _, pool, _ = make_pool(10, {})
+    pool._headroom_fn = lambda: head
+    got = pool._measured_lora_room()
+    assert got == head and type(got) is type(head)
+
+
 def test_idle_segments_go_by_last_use_not_by_load():
     """The segment loaded first ran a request after the second loaded: a
     load of this Mac's own that needs one segment's room takes the

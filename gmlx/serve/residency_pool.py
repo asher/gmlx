@@ -212,7 +212,8 @@ class _PoolCore:
         """With no lock held: a measure of the load took peer snapshots
         or drained busy segments. Hold the load's room for its eviction,
         as a budget drain does, and wait for the segments' teardowns up to
-        its deadline; the next measure waits for the snapshots' drops."""
+        its deadline. The snapshots taken are no wait: the next measure
+        reads them as free while their drops run (``_coming_free``)."""
         with self._lock:
             if not drained[0]:
                 self._drain_held += incoming

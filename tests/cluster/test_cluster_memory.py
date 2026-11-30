@@ -160,3 +160,60 @@ def test_a_split_models_prefill_sizing_reads_its_followers_and_lets_go_after(mon
     batch.model = SimpleNamespace()
     assert pd.decayed_for_batch(batch) == 512
     assert seen == [(split, 1e6), (None, 10e9)] and memory.bound_split() is None
+
+
+class _SpyLock:
+    """A lock that names each thread that comes to take it."""
+
+    def __init__(self, on_enter):
+        self._lock = threading.Lock()
+        self._on_enter = on_enter
+
+    def locked(self):
+        return self._lock.locked()
+
+    def __enter__(self):
+        self._on_enter(threading.current_thread().name)
+        self._lock.acquire()
+        return self
+
+    def __exit__(self, *exc):
+        self._lock.release()
+        return False
+
+
+def test_a_measure_that_finds_a_clear_running_waits_for_it(monkeypatch):
+    """A take landed. One measure clears MLX's cache for it; another that
+    comes while that clear runs waits for it to end, under the clear's own
+    lock, and clears nothing again: it never reads the landed buffers as
+    used. With nothing landed since, a measure clears nothing."""
+    import mlx.core as mx
+
+    inside, release, second_waits = (threading.Event() for _ in range(3))
+    done: list = []
+
+    def clear():
+        inside.set()
+        assert release.wait(30)
+        done.append("cleared")
+    monkeypatch.setattr(mx, "clear_cache", clear)
+    monkeypatch.setattr(memory, "_dirty", False)
+    monkeypatch.setattr(memory, "_CLEAR_LOCK", _SpyLock(
+        lambda name: second_waits.set() if name == "second" else None))
+    memory.note_landed()
+    got: dict = {}
+
+    def measure(name):
+        cleared = memory.clear_if_dirty()
+        got[name] = (cleared, list(done))
+    first = threading.Thread(target=measure, args=("first",), name="first")
+    first.start()
+    assert inside.wait(30)
+    second = threading.Thread(target=measure, args=("second",), name="second")
+    second.start()
+    assert second_waits.wait(30)
+    release.set()
+    first.join(30)
+    second.join(30)
+    assert got == {"first": (True, ["cleared"]), "second": (False, ["cleared"])}
+    assert memory.clear_if_dirty() is False and done == ["cleared"]

@@ -117,22 +117,18 @@ class _Take:
     to their segment's thread to drop, ``key`` their host and handle, or
     a segment the governor took whose teardown runs (``seg``), ``key`` its
     entry. Only ``owner``, the consumer it was taken for, counts it as
-    coming free; None is no one. ``local``: its landing marks MLX's cache
-    dirty, which a take for a peer's own store does not, as the new clone
-    reuses its buffers. ``freeing``: its drop is letting go of the arrays,
-    and no measure reads it as coming free from then on."""
+    coming free; None is no one. ``freeing``: its drop is letting go of
+    the arrays, and no measure reads it as coming free from then on."""
 
-    __slots__ = ("key", "nbytes", "owner", "at", "seg", "local", "freeing",
-                 "stale")
+    __slots__ = ("key", "nbytes", "owner", "at", "seg", "freeing", "stale")
 
     def __init__(self, key, nbytes: int, owner, at: float, *,
-                 seg: bool = False, local: bool = True):
+                 seg: bool = False):
         self.key = key
         self.nbytes = int(nbytes)
         self.owner = owner
         self.at = at
         self.seg = seg
-        self.local = local
         self.freeing = False
         self.stale = False
 
@@ -519,7 +515,7 @@ class _Segments:
                 got += snap.nbytes
         return out
 
-    def _taken(self, snaps: list, owner=None, *, local: bool = True) -> list:
+    def _taken(self, snaps: list, owner=None) -> list:
         """Under _lock: ``snaps`` leave the count and are pending until
         their segments drop them, each a take booked to ``owner``.
         Returns ``[(host, handle, nbytes)]``."""
@@ -530,7 +526,7 @@ class _Segments:
             del book[(s.entry.segment, s.handle)]
             s.entry.snapshot_bytes -= s.nbytes
             new.append(_Take((s.entry.segment, s.handle), s.nbytes, owner,
-                             now, local=local))
+                             now))
         if new:
             self._takes = (*self._takes, *new)
         return [(s.entry.segment, s.handle, s.nbytes) for s in snaps]
@@ -565,15 +561,14 @@ class _Segments:
                    and self._fresh(t, now, limit))
 
     def _land(self, match) -> None:
-        """Under _lock: the takes ``match(take)`` names are back. One of
-        this Mac's own marks MLX's cache dirty
-        (``cluster_memory.note_landed``)."""
+        """Under _lock: the takes ``match(take)`` names are back, and
+        MLX's cache may hold their buffers (``cluster_memory.note_landed``),
+        a store's room among them: the new clone need not reuse them."""
         landed = [t for t in self._takes if match(t)]
         if not landed:
             return
         self._takes = tuple(t for t in self._takes if not match(t))
-        if any(t.local for t in landed):
-            cluster_memory.note_landed()
+        cluster_memory.note_landed()
         self._idle.notify_all()
 
     def note_body_bytes(self, nbytes: int) -> None:
@@ -609,7 +604,7 @@ class _Segments:
                     f"no room for a prefix snapshot of {nbytes / 1e9:.2f} GB "
                     f"in the {self._budget / 1e9:.1f} GB budget beside "
                     f"{held / 1e9:.1f} GB held")
-            taken = self._taken(snaps, local=False)
+            taken = self._taken(snaps)
             self._snap_book()[(entry.segment, handle)] = _Snap(entry, handle, nbytes)
             entry.snapshot_bytes += nbytes
             self._publish()
@@ -663,18 +658,37 @@ class _Segments:
         return self._pending_of(owner, seg=False, coming=True)
 
     def _coming_free(self, measure):
-        """``measure(coming)``, once, with no lock held. ``coming()`` reads
-        the bytes of the peer snapshots the load or turn of this scope
-        took whose drop has not started to free them: the measure reads
-        them as free and waits for none. It reads ``coming()`` after it
-        reads memory, and a drop stops counting as coming before it frees
-        a byte, so no byte reads as free twice. Under the wired cap, where
+        """``measure(coming)`` with no lock held. ``coming()`` reads the
+        bytes of the peer snapshots the load or turn of this scope took
+        whose drop has not started to free them: the measure reads them as
+        free and waits for none. It reads ``coming()`` after it reads
+        memory, and a drop stops counting as coming before it frees a
+        byte, so no byte reads as free twice. Under the wired cap, where
         MLX's cache reads as used, a take of this Mac's that landed since
         the last clear has MLX's cache cleared first, outside the pool's
-        lock, so a dropped byte never reads as used either."""
-        clear_landed()
+        lock, so a dropped byte never reads as used either; the kernel's
+        checks clear for themselves. A take that lands while the measure
+        runs, after that clear, can leave its buffers in the cache the
+        measure read: a measure that defers, or returns a figure, while
+        one landed reads once more, after the clear. A measure that passes
+        (None) stands."""
+        from .capacity import LoadDeferred
+
         owner = _OWNER.get()
-        return measure(lambda: self._coming_bytes(owner))
+
+        def read():
+            clear_landed()
+            return measure(lambda: self._coming_bytes(owner))
+        seen = cluster_memory.peer_landings()
+        try:
+            got = read()
+        except LoadDeferred:
+            if cluster_memory.peer_landings() == seen:
+                raise
+            return read()
+        if got is None or cluster_memory.peer_landings() == seen:
+            return got
+        return read()
 
     def take_body_room(self, nbytes: int, why: str) -> bool:
         """Request bodies of ``nbytes`` held in RAM, which the pool does
@@ -948,17 +962,11 @@ class _Segments:
 def clear_landed() -> None:
     """Under the wired cap, where MLX's buffer cache reads as used, clear
     it once before a measure when a take of peer bytes of this Mac's
-    landed since the last clear (``gmlx.cluster.memory.take_dirty``).
+    landed since the last clear (``gmlx.cluster.memory.clear_if_dirty``).
     Called with no pool lock held."""
     from .capacity import cap_applies
 
-    if cluster_memory.take_dirty(cap_applies):
-        try:
-            import mlx.core as mx
-
-            mx.clear_cache()
-        except Exception:  # noqa: S110 - cache release is advisory
-            pass
+    cluster_memory.clear_if_dirty(cap_applies)
 
 
 def _drop_taken(taken: list) -> None:

@@ -711,8 +711,12 @@ takes no snapshot's room. The pool's `figures` carry their sum as
 `snapshots`, inside `resident`, and the landed ones' as
 `snapshots_ready`.
 
-- A new one is counted before its clone, at its source's bytes, and at
-  the clone's own bytes once the clone lands. It fits the budget beside
+- A new one is counted before its clone at the bytes of the arrays the
+  clone copies, read from their shapes (a window's or a chunk's whole
+  buffer, a quantized cache's packed state, a plain cache's tokens), or at
+  its source's bytes where the copy cannot be read that way, so the count
+  is never below what lands; and at the clone's own bytes once the clone
+  lands. It fits the budget beside
   everything the pool holds and the room drains hold, or the oldest
   landed peer snapshots of any segment make its room, all or none. The
   one it is cloned from is never taken. When they cannot make it, the
@@ -745,12 +749,21 @@ takes no snapshot's room. The pool's `figures` carry their sum as
   names the ones it dropped to the hosting, which adds each to the
   `evicted` list of the link that made it. The next reply on that link,
   of any op, STAT and refusals included, carries the list and clears it.
-- The drop lets go of the snapshot's caches, clears MLX's cache, which a
-  measure under the wired cap reads as used, and counts the bytes down,
-  in one hold of the pool's lock. A measure reads the bytes still pending
-  as free and waits for none of them, as a peer's long op on the
-  segment's thread would hold it; one that a drop lands during is made
-  again, so each byte reads as pending or as free, once.
+- The drop lets go of the snapshot's caches with no lock held and counts
+  the bytes down after. It clears nothing: each landing of this Mac's own
+  takes, a store's room included, marks MLX's cache dirty, and the next
+  measure that reads that cache as used clears it once before it reads,
+  with no pool lock held. Those are the headroom under the wired cap, and
+  every check of the memory not wired, cap or not, as the cache reads as
+  wired while a generation holds MLX's wired limit raised: the load gate's
+  kernel check, the wire checks and the governor's kernel floor. A
+  measure that finds a clear running waits for it.
+- A measure reads the bytes still pending as free and waits for none of
+  them, as a peer's long op on the segment's thread would hold it. A drop
+  stops counting as pending before it frees a byte, and a measure that a
+  landing moved while it ran, and that defers or returns a figure, reads
+  once more after the clear, so each byte reads as pending or as free,
+  once.
 - The governor takes them through the store `Hosting` installs
   (`PeerSnapshots`): `nbytes()` is the landed ones' sum as of `figures`,
   `pending()` the bytes taken and not yet dropped, and `evict(want)`

@@ -29,11 +29,13 @@ taken for, the ``owner`` each take names: a join of the governor's, a load,
 a LoRA turn or an upload. A shed's take names none, and counts for no one.
 
 Each take of this Mac's own that lands (a snapshot dropped, a segment torn
-down) moves :func:`peer_landings` and marks MLX's buffer cache dirty: its
-buffers may sit there. Under the wired cap a measure reads that cache as
-used, so each measure there clears it once when it is dirty, before it
-reads and with no pool lock held (:func:`take_dirty`). A drop made for a
-peer's own store marks nothing: the new clone reuses its buffers.
+down, a store's room made) moves :func:`peer_landings` and marks MLX's
+buffer cache dirty: its buffers may sit there. A measure that reads that
+cache as used clears it once when it is dirty, before it reads and with
+no pool lock held (:func:`clear_if_dirty`): the headroom under the wired
+cap, and every check of the kernel's memory not wired, which counts the
+cache as wired while a generation holds MLX's wired limit raised. A
+measure that a landing moved while it ran reads once more.
 
 With no segment hosted here and no snapshot store installed, each function
 returns 0 and frees nothing, so the governor's numbers are what they are
@@ -267,14 +269,31 @@ def peer_landings() -> int:
     return _landings
 
 
-def take_dirty(applies) -> bool:
-    """Whether a measure about to read should clear MLX's buffer cache
-    once: a take landed since the last clear and ``applies()``, the
-    wired cap, under which the cache reads as used. True hands the clear
-    to the caller, which makes it with no pool lock held."""
+# Held while one measure clears MLX's buffer cache for a landing.
+_CLEAR_LOCK = threading.Lock()
+
+
+def clear_if_dirty(applies=None) -> bool:
+    """Clear MLX's buffer cache once, before a measure reads memory that
+    counts it as used, when a take of this Mac's own landed since the
+    last clear: under the wired cap (``applies``, ``capacity.cap_applies``),
+    or always, with None, for a check of the memory not wired. Called with
+    no pool lock held. One measure makes the clear, and one that comes
+    while it runs waits for it, under a lock of its own, so neither reads
+    the landed buffers as used. True when this call cleared."""
     global _dirty
-    if not _dirty or not applies():
+    if not _dirty and not _CLEAR_LOCK.locked():
         return False
-    with _LANDED_LOCK:
-        was, _dirty = _dirty, False
+    if applies is not None and not applies():
+        return False
+    with _CLEAR_LOCK:
+        with _LANDED_LOCK:
+            was, _dirty = _dirty, False
+        if was:
+            try:
+                import mlx.core as mx
+
+                mx.clear_cache()
+            except Exception:  # noqa: S110 - cache release is advisory
+                pass
     return was

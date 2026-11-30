@@ -1095,8 +1095,13 @@ def _kernel_gate(weight_bytes: float, model_id: str,
     floor its arena leaves free. Both floors are free RAM kept for the
     system, so the larger one applies. ``streaming`` marks a load whose
     every-token weights are mlocked. ``freeing_bytes`` read as unwired,
-    after each sample."""
+    after each sample. Each sample clears MLX's cache first when a take of
+    peer bytes landed since the last clear, cap or not: while a generation
+    holds MLX's wired limit raised, the cache reads as wired
+    (``gmlx.cluster.memory.clear_if_dirty``)."""
     try:
+        from gmlx.cluster import memory as cluster_memory
+
         from .governor import armed_kernel_floor_bytes
         from .kernel_vm import unwired_bytes
 
@@ -1105,6 +1110,7 @@ def _kernel_gate(weight_bytes: float, model_id: str,
         if floor <= 0 and reserved_bytes <= 0:
             return
         def sample():
+            cluster_memory.clear_if_dirty()
             v = unwired_bytes()
             return None if v is None else v + freeing_now(freeing_bytes)
         free = sample()

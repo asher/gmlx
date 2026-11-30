@@ -185,8 +185,8 @@ def _pass(rig, g):
 def _under_the_wired_cap(rig):
     """A measure reads MLX's buffer cache as used, as under the wired cap,
     so one clears it first once a take landed."""
-    real = cm.take_dirty
-    rig.mp.setattr(cm, "take_dirty", lambda applies: real(lambda: True))
+    real = cm.clear_if_dirty
+    rig.mp.setattr(cm, "clear_if_dirty", lambda applies=None: real(None))
 
 
 def test_a_join_waits_for_the_segment_it_evicts_and_is_admitted_when_it_lands(rig):

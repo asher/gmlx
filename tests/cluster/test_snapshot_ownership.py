@@ -726,8 +726,8 @@ def _wired_cap(monkeypatch):
     counted, each with whether the pool's lock was held."""
     import mlx.core as mx
 
-    real = cm.take_dirty
-    monkeypatch.setattr(cm, "take_dirty", lambda applies: real(lambda: True))
+    real = cm.clear_if_dirty
+    monkeypatch.setattr(cm, "clear_if_dirty", lambda applies=None: real(None))
     monkeypatch.setattr(cm, "_dirty", False)
     clears: list = []
     monkeypatch.setattr(mx, "clear_cache", lambda: clears.append(
@@ -780,12 +780,13 @@ def test_a_drop_lets_go_of_its_caches_with_no_lock_held_and_clears_nothing(
     assert got == [0, 0] and clears == ["MainThread"]
 
 
-def test_a_store_at_a_full_budget_clears_no_cache(follower, monkeypatch):
+def test_a_store_at_a_full_budget_clears_at_the_next_measure_alone(follower,
+                                                                    monkeypatch):
     """One stored prefix and the budget full but for a byte short of the
     next one: its store takes the first snapshot for its room, which its
-    segment's thread drops at once. The new clone reuses those buffers, so
-    nothing marks MLX's cache dirty: no clear at the store, and none at the
-    measure after it."""
+    segment's thread drops at once. The new clone need not reuse those
+    buffers, so the landing marks MLX's cache dirty, as any does: no clear
+    at the store, one at the measure after it, and none at the next."""
     f = follower
     clears = _wired_cap(monkeypatch)
     seg, entry = _ref(f)
@@ -798,8 +799,10 @@ def test_a_store_at_a_full_budget_clears_no_cache(follower, monkeypatch):
     assert man.store_exact_cache(list(range(100, 132)), live)
     _after_frees(f)
     assert first not in _priced(entry) and len(_priced(entry)) == 1
+    assert clears == [] and cm._dirty
     f.pool._coming_free(lambda coming: coming())
-    assert clears == []
+    f.pool._coming_free(lambda coming: coming())
+    assert clears == ["MainThread"]
 
 
 def test_a_snapshot_is_counted_at_the_bytes_its_clone_holds(follower, monkeypatch):
@@ -818,6 +821,151 @@ def test_a_snapshot_is_counted_at_the_bytes_its_clone_holds(follower, monkeypatc
     snap = _snap(f, live[2].handle)
     landed = _priced(entry)[snap]
     assert booked == [landed] and landed < source
+
+
+def _feed(c, *chunks):
+    """Append chunks of float16 keys and values of these many tokens."""
+    import mlx.core as mx
+
+    for n in chunks:
+        k, v = (mx.random.normal((1, 2, n, 64)).astype(mx.float16) for _ in range(2))
+        c.update_and_fetch(k, v)
+    return c
+
+
+def _arrays():
+    import mlx.core as mx
+
+    from gmlx.cache import kv_cache as kc
+
+    c = kc.ArraysCache(2)
+    c[0] = mx.random.normal((1, 3, 64)).astype(mx.float16)
+    c[1] = mx.random.normal((1, 2, 16, 16))
+    return c
+
+
+def _clone_cases():
+    from gmlx.cache import kv_cache as kc
+
+    return {
+        "plain": lambda: _feed(kc.KVCache(), 40, 1, 1, 1),
+        "plain empty": kc.KVCache,
+        "batch": lambda: _feed(kc.BatchKVCache([0]), 40, 1, 1),
+        "batch left padded": lambda: _feed(kc.BatchKVCache([3]), 40, 1, 1),
+        "rotating in its window": lambda: _feed(kc.RotatingKVCache(64), 20, 1, 1, 1),
+        "rotating past its window": lambda: _feed(kc.RotatingKVCache(32), 20, 30),
+        "rotating wrapped": lambda: _feed(kc.RotatingKVCache(32), 40, *[1] * 40),
+        "batch rotating": lambda: _feed(kc.BatchRotatingKVCache(32, [0]), 20, 30),
+        "buffered rotating": lambda: _feed(kc.BufferedRotatingKVCache(32), 20, 30),
+        "chunked": lambda: _feed(kc.ChunkedKVCache(64), 40),
+        "chunked past a step": lambda: _feed(kc.ChunkedKVCache(512), 300),
+        "quantized": lambda: _feed(kc.QuantizedKVCache(64, 8), 40, 1, 1),
+        "arrays": _arrays,
+        "composite": lambda: kc.CacheList(_feed(kc.KVCache(), 40),
+                                          _feed(kc.RotatingKVCache(32), 20, 30)),
+    }
+
+
+@pytest.mark.parametrize("name", list(_clone_cases()))
+def test_a_snapshot_is_booked_at_the_bytes_its_clone_lands_at_for_each_cache(name):
+    """For each cache a segment can hold, the booking made before a
+    snapshot's clone is the bytes the prefix cache's clone helper lands
+    at: a plain cache's tokens and not its grown buffer, a window's or a
+    chunk's whole buffer, a quantized cache's packed state, an SSM's
+    arrays, each part of a composite. Never below them, so a store never
+    runs the pool over its budget until the clone lands."""
+    from gmlx._vendor.mlx_vlm.apc import _clone_prompt_cache_for_apc
+
+    src = [_clone_cases()[name]()]
+    booked = _clone_bytes(src)
+    clone = _clone_prompt_cache_for_apc(src, min_capacity_tokens=None)
+    assert clone is not None
+    landed = _nbytes(clone)
+    assert booked >= landed and booked == landed, (booked, landed, _nbytes(src))
+
+
+def _under_the_cap(monkeypatch):
+    """A measure reads MLX's buffer cache as used, as under the wired cap."""
+    import gmlx.serve.capacity as capmod
+
+    monkeypatch.setattr(capmod, "cap_applies", lambda: True)
+    monkeypatch.setattr(cm, "_dirty", False)
+
+
+def test_a_drop_that_lands_inside_a_measure_reads_as_free_under_the_cap(
+        follower, monkeypatch):
+    """Under the cap a load's measure clears MLX's cache first, then reads
+    memory, then its coming bytes. Its own take's drop lands after that
+    clear and before the reads, as one can while the load gate waits for
+    the keep-alive: the measure reads once more, after a clear, and the
+    bytes read as free."""
+    import mlx.core as mx
+
+    f = follower
+    _under_the_cap(monkeypatch)
+    seg, entry = _ref(f)
+    man = apc.APCManager(num_blocks=64, block_size=16)
+    assert man.store_exact_cache(list(range(512)), _live(seg, entry, tokens=512))
+    _after_frees(f)
+    snap = sum(_priced(entry).values())
+    host = entry.segment
+    host.call(lambda: mx.clear_cache())
+    monkeypatch.setattr(cm, "_dirty", False)
+    go = threading.Event()
+    assert host.post(lambda: go.wait(30))
+    reads: list = []
+    with f.pool._deadline_scope():
+        with f.pool._lock:
+            taken = f.pool._free_snaps(snap, "for the test")
+        base = mx.get_cache_memory()
+
+        def measure(coming):
+            if not go.is_set():
+                go.set()
+                host.call(lambda: None)          # the drop lands mid-measure
+            reads.append((mx.get_cache_memory() - base, coming()))
+            return reads[-1]
+        cache, coming = f.pool._coming_free(measure)
+    assert taken == snap and len(reads) == 2
+    assert reads[0][0] - reads[0][1] >= snap // 2      # the first read short
+    assert cache - coming < snap // 2
+
+
+def test_a_stores_victims_leave_mlx_cache_before_the_next_measure_under_the_cap(
+        follower, monkeypatch):
+    """Under the cap, a peer's store at a full budget takes an older
+    snapshot whose buffers its larger clone cannot reuse. The next
+    measure reads none of them as used in MLX's cache, as with a store
+    that had room and took nothing."""
+    import mlx.core as mx
+
+    f = follower
+    _under_the_cap(monkeypatch)
+    seg, entry = _ref(f)
+    host = entry.segment
+    man = apc.APCManager(num_blocks=256, block_size=16)
+    assert man.store_exact_cache(list(range(256)), _live(seg, entry, tokens=256))
+    _after_frees(f)
+    first = sum(_priced(entry).values())
+
+    def store(start, room):
+        live = _live(seg, entry, tokens=512)
+        est = _estimate(entry, live[2].handle)
+        f.pool._budget = f.pool._resident_bytes() + est - (0 if room else first)
+        host.call(lambda: mx.clear_cache())
+        monkeypatch.setattr(cm, "_dirty", False)
+        before = mx.get_cache_memory()
+        assert man.store_exact_cache(list(range(start, start + 512)), live)
+        _after_frees(f)
+        with f.pool._deadline_scope():
+            after = f.pool._coming_free(lambda coming: mx.get_cache_memory())
+        return after - before, sum(1 for n in _priced(entry).values() if n == first)
+
+    grew, kept = store(1000, room=True)
+    assert kept == 1
+    grew_victim, kept = store(2000, room=False)
+    assert kept == 0
+    assert grew_victim - grew < first // 2
 
 
 def test_a_measure_reads_only_its_own_drops_in_flight_as_free():
@@ -919,8 +1067,8 @@ def test_a_dropped_snapshot_is_not_left_in_mlx_cache(follower, monkeypatch):
     import mlx.core as mx
 
     f = follower
-    real = cm.take_dirty
-    monkeypatch.setattr(cm, "take_dirty", lambda applies: real(lambda: True))
+    real = cm.clear_if_dirty
+    monkeypatch.setattr(cm, "clear_if_dirty", lambda applies=None: real(None))
     seg, entry = _ref(f)
     man = apc.APCManager(num_blocks=64, block_size=16)
     assert man.store_exact_cache(list(range(512)), _live(seg, entry, tokens=512))
@@ -1005,11 +1153,12 @@ def test_the_load_gate_and_the_keep_check_read_a_drop_in_flight_as_free(
     assert seen == [("gate", GB), ("settle", GB), ("check", GB)]
 
 
-def test_a_measure_runs_once_and_reads_its_coming_bytes_after_memory():
+def test_a_measure_a_drop_lands_in_reads_once_more_and_each_byte_once():
     """A drop lands while a measure runs, before it reads memory: the
     memory it reads holds the bytes as free, and the coming bytes it reads
-    after hold them no more, so it reads them once. The measure runs once
-    whatever lands."""
+    after hold them no more, so it reads them once. As a take landed while
+    it ran, the measure reads once more, the bytes back in memory and none
+    coming; with no landing it reads once."""
     _, pool, _ = make_pool(10, {})
     seg = _busy_segment_with_snapshots(pool, GB)
     go = threading.Event()
@@ -1027,7 +1176,9 @@ def test_a_measure_runs_once_and_reads_its_coming_bytes_after_memory():
         with pool._lock:
             assert pool._free_snaps(GB, "for the test") == GB
         assert pool._coming_free(measure) == 3 * GB
-    assert runs == [GB]
+        assert runs == [GB, 0]
+        assert pool._coming_free(measure) == 3 * GB
+    assert runs == [GB, 0, 0]
 
 
 @pytest.mark.parametrize("cluster", [True, False], ids=["cluster", "no cluster"])

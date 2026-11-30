@@ -628,18 +628,21 @@ class _LoraTurn:
         (``capacity.freeing_now``)."""
         from .capacity import freeing_now
 
+        def plus(head):
+            # With nothing coming the figure is the measure's own, its type
+            # and all.
+            n = None if head is None else freeing_now(coming)
+            return head + n if n else head
         if self._headroom_fn is not None:
-            head = self._headroom_fn()
-            return None if head is None else head + freeing_now(coming)
+            return plus(self._headroom_fn())
         from gmlx.gen.prefill_decay import headroom_bytes
 
         from .capacity import (cap_applies, working_budget_bytes,
                                working_set_bytes)
 
-        head = headroom_bytes()
+        head = plus(headroom_bytes())
         if head is None:
             return None
-        head += freeing_now(coming)
         if cap_applies():
             # Under the wired cap the headroom is measured against it.
             return head

@@ -45,7 +45,6 @@ import copy
 import gc
 import itertools
 import logging
-import math
 import os
 import queue
 import re
@@ -447,8 +446,8 @@ class SegmentHost:
         pool stops reading them as coming free before their caches are let
         go and counts them back after, each in a short hold of its lock;
         the caches are let go with no lock held. MLX's cache is not cleared
-        here: a measure under the wired cap clears it once, after a drop of
-        this Mac's own landed (``gmlx.cluster.memory.take_dirty``)."""
+        here: the next measure that reads it as used clears it once
+        (``gmlx.cluster.memory.clear_if_dirty``)."""
         room = self.snapshot_room
         handles = [h for h, _n in victims]
         if room is not None:
@@ -711,32 +710,63 @@ def _nbytes(caches) -> int:
 
 
 def _clone_bytes(caches) -> int:
-    """What the prefix cache's clone of ``caches`` holds once made: for
-    each layer, from its memory profile, its fixed bytes and the tokens it
-    copies, at most its window and at least the capacity it keeps, at the
-    bytes a token takes, with none of the step or grid rounding a live
-    cache grows by, and never past its source's bytes. A layer with no
-    profile of its own counts at its source's bytes."""
-    from gmlx._vendor.mlx_vlm.apc_adapters import cache_memory_components
-
+    """What the prefix cache's clone of ``caches`` holds once made, with
+    no reserve: per layer, the bytes of the arrays the clone helper copies
+    (``_copied_bytes``), read from their shapes with nothing evaluated. A
+    layer whose copy cannot be read that way counts at its source's
+    bytes."""
     total = 0
     for c in caches:
-        n = _size([c])
-        source = _nbytes([c])
         try:
-            profiles = cache_memory_components([c], n)
+            n = _copied_bytes(c)
         except Exception:
-            profiles = None
-        if not profiles or any(p.fallback for p in profiles):
-            total += source
-            continue
-        layer = 0
-        for p in profiles:
-            t = n if p.window_size is None else min(n, int(p.window_size))
-            t = max(t, int(p.min_capacity))
-            layer += p.fixed_bytes + math.ceil(t * p.bytes_per_token)
-        total += min(layer, source)
+            n = None
+        total += _nbytes([c]) if n is None else n
     return total
+
+
+def _copied_bytes(c) -> int | None:
+    """The bytes ``apc_adapters.clone_cache_entry`` copies for layer
+    ``c``, by its dispatch: a batch cache's one row, each part of a
+    composite, the cache's own snapshot (a window's whole buffer, a
+    chunk's, a packed quantized state), the float keys and values a
+    quantized cache with no snapshot of its own dequantizes to, or its
+    state. None where it names no copy."""
+    from gmlx._vendor.mlx_vlm import apc_adapters as ad
+    from gmlx.cache import kv_cache as kc
+
+    if callable(getattr(c, "extract", None)) and callable(
+            getattr(c, "is_single_row", None)):
+        if not c.is_single_row():
+            return None
+        return 0 if c.empty() else _copied_bytes(c.extract(0))
+    if isinstance(c, (kc.CacheList, tuple)):
+        parts = [_copied_bytes(s) for s in (c.caches if isinstance(c, kc.CacheList) else c)]
+        if any(p is None for p in parts):
+            return None
+        return sum(p for p in parts if p is not None)
+    if ad._has_explicit_snapshot_contract(c):
+        return _array_bytes(c.prefix_cache_snapshot())
+    if hasattr(c, "dequantize_for_apc"):
+        dk, dv = c.dequantize_for_apc()
+        return 0 if dk is None or dv is None else int(dk.nbytes + dv.nbytes)
+    if ad._custom_state_contract(c):
+        return _array_bytes(c.state)
+    return None
+
+
+def _array_bytes(tree) -> int:
+    """The bytes of each MLX array in ``tree``, once per place it sits, as
+    the clone copies each."""
+    import mlx.core as mx
+
+    if isinstance(tree, mx.array):
+        return int(tree.nbytes)
+    if isinstance(tree, dict):
+        return sum(_array_bytes(v) for v in tree.values())
+    if isinstance(tree, (list, tuple)):
+        return sum(_array_bytes(v) for v in tree)
+    return 0
 
 
 def _size(caches) -> int:

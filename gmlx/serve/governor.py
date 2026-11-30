@@ -446,12 +446,11 @@ def _peer_landed(st: "_GovState") -> bool:
 def _clear_landed() -> None:
     """Under the wired cap, where MLX's buffer cache reads as used, clear
     it once before a measure when a take of peer bytes landed since the
-    last clear (``cluster_memory.take_dirty``): the landed buffers may sit
-    there."""
+    last clear (``cluster_memory.clear_if_dirty``): the landed buffers may
+    sit there."""
     from .capacity import cap_applies
 
-    if cluster_memory.take_dirty(cap_applies):
-        mx.clear_cache()
+    cluster_memory.clear_if_dirty(cap_applies)
 
 
 def _admission_shortfall(gen, st: "_GovState", projected: float):
