@@ -19,21 +19,27 @@ class _Teardown:
         """Tear down the entries taken out of the pool, with no _lock held:
         every one is tried, and the first failure raises after. Each one's
         bytes leave the tearing count once its teardown ends, an image
-        entry's once its pipeline's release ends."""
+        entry's once its pipeline's release ends. An exit past the loop,
+        such as an interrupt, leaves the rest untried, and their waiters
+        wake all the same."""
         first = None
-        while torn:
-            entry = torn.pop(0)
-            try:
-                self._teardown(entry, released)
-            except Exception as e:  # noqa: BLE001 - raised after the rest
-                _log.warning("teardown of %s failed", entry.model_path,
-                             exc_info=True)
-                first = first or e
-            finally:
-                # An image entry's bytes went with its pipeline.
-                with self._lock:
-                    n, entry.tearing = entry.tearing, 0
-                    self._torn(entry.kind if entry.is_image else None, n)
+        try:
+            while torn:
+                entry = torn.pop(0)
+                try:
+                    self._teardown(entry, released)
+                except Exception as e:  # noqa: BLE001 - raised after the rest
+                    _log.warning("teardown of %s failed", entry.model_path,
+                                 exc_info=True)
+                    first = first or e
+                finally:
+                    # An image entry's bytes went with its pipeline.
+                    with self._lock:
+                        n, entry.tearing = entry.tearing, 0
+                        self._torn(entry.kind if entry.is_image else None, n)
+        finally:
+            for entry in torn:
+                entry.gone.set()
         if first is not None:
             raise first
 

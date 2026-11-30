@@ -1887,6 +1887,31 @@ def test_a_build_repriced_up_beside_a_busy_segment_drains_it_and_defers(
     assert list(pool._entries) == [key]
 
 
+def test_an_interrupt_in_one_teardown_wakes_the_waiters_of_the_rest(
+        monkeypatch):
+    """An exception that is no Exception, such as an interrupt, ends the
+    teardown of the first of two victims and leaves the second untried:
+    the waiters on both wake all the same."""
+    import pytest
+
+    _, pool, _ = make_pool(64, {"A": 4, "B": 4})
+    a, b = acquire(pool, "A"), acquire(pool, "B")
+
+    class Stop(BaseException):
+        pass
+
+    def teardown_chat(entry):
+        raise Stop
+    monkeypatch.setattr(pool, "_teardown_chat", teardown_chat)
+    torn: list = []
+    with pool._lock:
+        pool._detach(a, torn)
+        pool._detach(b, torn)
+    with pytest.raises(Stop):
+        pool._teardown_all(torn, [])
+    assert a.gone.is_set() and b.gone.is_set()
+
+
 def test_a_build_repriced_up_releases_an_evicted_image_off_the_lock(
         monkeypatch):
     """The image entry was busy when acquire decided the worker
