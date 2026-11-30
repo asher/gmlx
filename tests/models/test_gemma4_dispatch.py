@@ -216,9 +216,9 @@ def test_the_hd512_wrapper_takes_an_owned_global_layer(width):
 def test_training_attention_wraps_the_owned_module_and_restores_it(
         monkeypatch):
     """install_training_attention patches the module global the owned
-    layers call: a training call past 8 queries takes the blocked
-    attention, an eval call takes the dispatch with the logits it gave
-    before, and the restore gives back the dispatch."""
+    layers call: a training call takes the blocked attention, an eval call
+    takes the dispatch with the logits it gave before, and the restore
+    gives back the dispatch."""
     import gmlx.tune.attention as tune_attention
 
     calls = []
@@ -230,8 +230,7 @@ def test_training_attention_wraps_the_owned_module_and_restores_it(
 
     monkeypatch.setattr(tune_attention, "blocked_attention", spy)
     lm = probes.tiny(owned)
-    # 12 queries: 8 or fewer take the unfused ops in training.
-    ids = mx.array([probes.PROMPT + [11, 21, 31, 41]])
+    ids = mx.array([probes.PROMPT])
     want = lm(ids).logits
     restore = tune_attention.install_training_attention(lm)
     try:

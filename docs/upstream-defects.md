@@ -454,17 +454,18 @@ mx.eval(mx.grad(f)(q))  # RuntimeError: [scaled_dot_product_attention] the vecto
   fewer. One LoRA step of each tiny training architecture on such a batch raised for 14 of the
   20 with the switch off and for none with it on. Of the six that passed, flint carries sinks,
   which the scope already sent to the unfused ops, and the other five send an array mask.
-- Guard: `install_training_attention` in `gmlx/tune/attention.py` sends a training call of 8
-  queries or fewer to `unfused_attention`, whatever `GMLX_TRAIN_BLOCKED_ATTN` says, as it does a
-  call with sinks (`takes_unfused`, which reads the query length only). The owned qwen3.5
-  attention, which does not go through that helper, does the same. Calls in eval mode, as in
-  serving, and calls with a cache go to mlx as before.
+- Guard: with `GMLX_TRAIN_BLOCKED_ATTN=0`, `install_training_attention` in
+  `gmlx/tune/attention.py` sends a training call of 8 queries or fewer to `unfused_attention`
+  where it would reach the stock helper (`vector_queries`, which reads the query length only).
+  The owned qwen3.5 attention, which does not go through that helper, does the same. With the
+  switch on, training calls of any length keep the blocked attention, which has no such limit.
+  Calls in eval mode, as in serving, and calls with a cache go to mlx as before.
 - Test: `tests/tune/test_training_short_rows.py` takes a training step of 3 and of 8 tokens with
   `GMLX_TRAIN_BLOCKED_ATTN=0` on the GPU, through the scope (a tiny llama) and through the owned
   qwen3.5 attention, and holds its gradients to the stock step on the CPU; without the route
-  each step raises. `tests/tune/test_attention.py` checks the routes on the CPU: 8 queries take
-  the unfused ops with the switch on and off, 9 stay where they were, and eval calls reach the
-  stock helper.
+  each step raises. `tests/tune/test_attention.py` checks the routes on the CPU: with the switch
+  on a 5 query training call takes the blocked attention; with it at 0, 8 queries take the
+  unfused ops and 9 reach the stock helper; eval calls reach the stock helper.
 
 ## The diffusers single-file loader leaves a BF16 tensor outside a linear layer undecoded
 

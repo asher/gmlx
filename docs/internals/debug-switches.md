@@ -398,7 +398,7 @@ other layer adds its delta on stock ops.
 
 | Variable | Meaning |
 |----------|---------|
-| `GMLX_TRAIN_BLOCKED_ATTN=0` | Run training attention on MLX's unfused path, not the query-block recompute. Calls with sinks or 8 queries or fewer take gmlx's unfused ops either way. |
+| `GMLX_TRAIN_BLOCKED_ATTN=0` | Run training attention on MLX's unfused path, not the query-block recompute. Calls with sinks, or of 8 queries or fewer, take gmlx's unfused ops instead. |
 | `GMLX_TRAIN_GDN_CHUNK=0` | Run a training forward's gated delta scan on mlx-lm's per-token loop instead of the chunked rule in `gmlx.tune.gdn`. |
 | `MLX_ENABLE_TF32=1` | Keep TF32 float32 matmul in `gmlx train` and `gmlx distill`, which otherwise turn it off. The chunked gated delta rule then takes the loop. |
 

@@ -39,7 +39,7 @@ import gmlx.load.loadlog as loadlog
 from gmlx.cache import attention as _attn
 from gmlx.device import metal_info
 from gmlx.envflags import env_bool
-from gmlx.tune.attention import blocked_attention, takes_unfused, unfused_attention
+from gmlx.tune.attention import blocked_attention, unfused_attention, vector_queries
 from gmlx.cache.kvarn_cache import KVarNView
 from gmlx.cache.row_ends import row_ends_attention
 from gmlx.load.hadamard_modules import fold_of, glu_rotate
@@ -997,18 +997,19 @@ class OwnedQwen3_5Attention(_L.Qwen3_5Attention):
                 ],
                 axis=2,
             )
-        elif output is None and cache is None and self.training and takes_unfused(queries):
-            # 8 queries or fewer: MLX 0.32.5's vector kernels give no
-            # log-sum-exp and its backward raises, so the ops take them.
-            output = unfused_attention(
-                queries, keys, values, scale=self.scale, mask=mask
-            )
         elif (output is None and cache is None and self.training
               and env_bool("GMLX_TRAIN_BLOCKED_ATTN", True)):
             # Training: the query-block recompute keeps nothing quadratic
             # in L on the gradient tape (MLX's own training path holds
             # the full [B, H, L, L] softmax per layer).
             output = blocked_attention(
+                queries, keys, values, scale=self.scale, mask=mask
+            )
+        elif output is None and cache is None and self.training and vector_queries(queries):
+            # GMLX_TRAIN_BLOCKED_ATTN=0 and 8 queries or fewer: MLX 0.32.5's
+            # vector kernels give no log-sum-exp and its backward raises,
+            # so the ops take them.
+            output = unfused_attention(
                 queries, keys, values, scale=self.scale, mask=mask
             )
         elif output is None:
