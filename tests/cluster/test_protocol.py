@@ -181,20 +181,30 @@ def _with_meta(op, meta: bytes) -> bytes:
 
 
 @pytest.mark.parametrize("meta, match", [
-    (b"[" * 30000 + b"]" * 30000, "nests too deep"),
-    (b'{"a":' * 10000 + b"1" + b"}" * 10000, "nests too deep"),
+    # Past the depth 3.12 parses, inside what 3.14 does.
+    (b"[" * 30000 + b"]" * 30000, "nests too deep|must be a JSON object"),
     (b'{"a": "\xff"}', "not JSON"),
     (b'{"a": 1e999999}', "out of range"),
     (b'{"a": NaN}', "not a JSON number"),
     (b'{"a": -Infinity}', "not a JSON number"),
     (b'{"a": ' + b"9" * 5000 + b"}", "not JSON"),
-], ids=["deep-list", "deep-object", "not-utf8", "huge-float", "nan", "infinity",
-        "long-int"])
+], ids=["deep-list", "not-utf8", "huge-float", "nan", "infinity", "long-int"])
 @pytest.mark.parametrize("preauth", [True, False])
 def test_meta_a_peer_sends_fails_only_as_a_protocol_error(meta, match, preauth):
     raw = _with_meta(P.Op.HELLO if preauth else P.Op.STAT, meta)
     with pytest.raises(ClusterProtocolError, match=match):
         P.read_frame(_reader(raw), preauth=preauth)
+
+
+@pytest.mark.parametrize("meta", [b"[" * 1_000_000 + b"]" * 1_000_000,
+                                  b'{"a":' * 600_000 + b"1" + b"}" * 600_000],
+                         ids=["list", "object"])
+def test_meta_nested_past_the_parser_is_a_protocol_error(meta):
+    """Nesting past what the json module parses, a depth that differs
+    between Python versions, raises ClusterProtocolError and never
+    RecursionError. Both fit META_MAX and pass every version's depth."""
+    with pytest.raises(ClusterProtocolError, match="nests too deep"):
+        P.read_frame(_reader(_with_meta(P.Op.STAT, meta)), preauth=False)
 
 
 def test_meta_past_the_limit_is_refused_from_the_header():

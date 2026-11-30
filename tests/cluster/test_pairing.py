@@ -465,16 +465,19 @@ def test_the_store_files_are_read_only_as_small_regular_files(tmp_path, which, k
 
 @pytest.mark.parametrize("kind", ["bytes", "nesting"])
 def test_a_damaged_peers_json_refuses_a_link_in_one_line(nodes, caplog, kind):
-    """Bytes that are not UTF-8, or JSON nested past what the parser takes,
-    read as a damaged store: the link is refused with that reason, and
-    the listener logs one line and no traceback."""
+    """Bytes that are not UTF-8, or JSON nested 20000 deep, read as a
+    damaged store: the link is refused with a reason that names the file,
+    and the listener logs one line and no traceback. The reason for the
+    nesting depends on the Python: 3.12 stops parsing it, 3.14 parses it
+    and finds no peers list."""
     a, b = nodes
     _bad_file(b.home.peers_path, kind)
     with caplog.at_level(logging.INFO, logger="gmlx.cluster.listener"):
-        with pytest.raises(ClusterRemoteError, match=r"peers\.json is not JSON \(") as e:
+        with pytest.raises(ClusterRemoteError) as e:
             a.link_to(b)
         b.settle()
     assert e.value.status == Status.E_AUTH
+    assert e.value.message.startswith(f"{b.home.peers_path} ")
     assert e.value.message.endswith("; remove it and pair again")
     (rec,) = [r for r in caplog.records if r.name == "gmlx.cluster.listener"]
     assert rec.levelno == logging.WARNING and rec.exc_info is None

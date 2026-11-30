@@ -295,7 +295,7 @@ def _sends(raw_of):
 
 
 _PREAUTH_INPUTS = {
-    "json nested past the parser": _sends(
+    "json nested 30000 deep": _sends(
         lambda a: _frame(P.Op.HELLO, raw_meta=b"[" * 30000 + b"]" * 30000)),
     "meta that is not UTF-8": _sends(
         lambda a: _frame(P.Op.HELLO, raw_meta=b'{"name": "\xff"}')),
@@ -354,7 +354,9 @@ def _post_auth_head(op, *, meta_len=0, n_tensors=0, payload_len=0) -> bytes:
 _SESSION_INPUTS = {
     "meta past the limit": _post_auth_head(P.Op.STAT, meta_len=P.META_MAX + 1),
     "tensors on LOAD": _post_auth_head(P.Op.LOAD, n_tensors=1, payload_len=4),
-    "json nested past the parser": _frame(P.Op.STAT, raw_meta=b"[" * 100000 + b"]" * 100000,
+    # Past every Python's json depth, inside META_MAX.
+    "json nested past the parser": _frame(P.Op.STAT,
+                                          raw_meta=b"[" * 1_000_000 + b"]" * 1_000_000,
                                           seq=50),
     "a reply where a request belongs": _frame(P.Op.PING | P.REPLY, {}, seq=50),
     "bad magic": b"HTTP/1.1 200 OK\r\n" + b"\0" * 64,

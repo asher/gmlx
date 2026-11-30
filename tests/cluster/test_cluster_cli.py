@@ -669,7 +669,7 @@ def _hello_reply(**over):
 
 _ROGUE = {
     "not a gmlx node": [lambda req: b"HTTP/1.1 400 Bad Request\r\n" + b"\0" * 64],
-    "json nested past the parser": [lambda req: _raw_reply(req, b"[" * 30000 + b"]" * 30000)],
+    "json nested 30000 deep": [lambda req: _raw_reply(req, b"[" * 30000 + b"]" * 30000)],
     "a NaN": [lambda req: _raw_reply(req, b'{"proto": NaN}')],
     "a lone surrogate nonce": [_hello_reply(nonce="\ud800")],
     "a lone surrogate node id": [_hello_reply(node_id="\udfff")],
