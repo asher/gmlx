@@ -55,9 +55,11 @@ class Conn(abc.ABC):
     between bytes once a frame has started: a receive waits for the first
     byte of a frame under ``deadline`` alone. With ``drain_oversize`` a
     receive reads a frame past this Mac's free memory into nothing and
-    raises ClusterFrameTooLarge, the connection open."""
+    raises ClusterFrameTooLarge, the connection open. ``bytes_in`` counts
+    the bytes received."""
 
     peer: str = ""
+    bytes_in: int = 0
 
     @abc.abstractmethod
     def send(self, frame: protocol.Frame, *, deadline: float | None,
@@ -239,6 +241,7 @@ class TcpConn(Conn):
         if k == 0:
             raise ConnectionResetError("the peer closed the connection")
         started[0] = True
+        self.bytes_in += k
         return k
 
     def _recv_exact(self, n: int, deadline: float | None, stall_s: float | None,

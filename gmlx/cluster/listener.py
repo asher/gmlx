@@ -294,20 +294,22 @@ class Listener:
                     if self._stop.is_set():
                         conn.close()
                         return
-                    victim = self._make_room(src)
                     self._preauth[conn] = src
                     self._conns[conn] = t
-                if victim is not None:   # counted first: the hang-up is what a peer sees
-                    self._note_drop(f"from {victim.peer}")
-                    victim.hang_up()     # its own thread closes it
                 try:
                     self._start_thread(t)
                 except Exception as e:   # no thread left to serve it
-                    with self._conns_lock:
-                        self._preauth.pop(conn, None)
-                        self._conns.pop(conn, None)
+                    self._forget(conn)
                     self._note_drop(f"from {conn.peer}, with no thread to serve it ({e})")
                     conn.close()
+                    continue
+                # Room is made only for a connection that has its thread, so
+                # a failed start costs no other connection its place.
+                with self._conns_lock:
+                    victim = self._make_room(conn, src)
+                if victim is not None:   # counted first: the hang-up is what a peer sees
+                    self._note_drop(f"from {victim.peer}")
+                    victim.hang_up()     # its own thread closes it
         except Exception as e:       # an accept error ends this socket, logged below
             why = f"{type(e).__name__}: {e}"
         self._accept_ended(host, why)
@@ -315,20 +317,32 @@ class Listener:
     def _start_thread(self, t: threading.Thread) -> None:
         t.start()
 
-    def _make_room(self, src: str):
-        """The oldest connection waiting in the handshake that a new one
-        from ``src`` displaces, taken out of the table, or None. Called
-        under the connections lock."""
-        same = [c for c, s in self._preauth.items() if s == src]
+    def _make_room(self, new: Conn, src: str):
+        """The connection waiting in the handshake that ``new``, from
+        ``src``, displaces, taken out of the table, or None. It is chosen
+        among those from ``src`` when ``src`` has PREAUTH_PER_SOURCE others
+        waiting, else among all when PREAUTH_MAX others wait: the oldest
+        that has sent nothing, else the oldest. Called under the
+        connections lock."""
+        others = [c for c in self._preauth if c is not new]
+        same = [c for c in others if self._preauth[c] == src]
         if len(same) >= PREAUTH_PER_SOURCE:
-            victim = same[0]
-        elif len(self._preauth) >= PREAUTH_MAX:
-            victim = next(iter(self._preauth))
+            pool = same
+        elif len(others) >= PREAUTH_MAX:
+            pool = others
         else:
             return None
+        victim = next((c for c in pool if not c.bytes_in), pool[0])
         del self._preauth[victim]
         self._evicted.add(victim)
         return victim
+
+    def _forget(self, conn: Conn) -> None:
+        """Take a connection that has ended out of every table."""
+        with self._conns_lock:
+            self._preauth.pop(conn, None)
+            self._conns.pop(conn, None)
+            self._evicted.discard(conn)
 
     def _note_drop(self, what: str) -> None:
         """Count a connection closed out of the handshake, and log one
@@ -414,9 +428,7 @@ class Listener:
             _log.exception("cluster: connection from %s failed", conn.peer)
         finally:
             conn.close()
-            with self._conns_lock:
-                self._conns.pop(conn, None)
-                self._evicted.discard(conn)
+            self._forget(conn)
 
     def _refuse_logged(self, conn: Conn, req: Frame, status: Status, message: str,
                        who: str) -> None:
@@ -490,6 +502,12 @@ class Listener:
                                 else "the peer key does not match; pair the two Macs again",
                                 who)
             return None
+        # The proof is the commit point: from here no new connection can
+        # displace this one. One displaced before it got here ends.
+        with self._conns_lock:
+            if conn in self._evicted:
+                return None
+            self._preauth.pop(conn, None)
         # The peer has proved the key: it gets this Mac's proof, node fields
         # and epoch. It checks the fields and, only when it takes them,
         # sends its own, so neither side stores a pairing the other refused.

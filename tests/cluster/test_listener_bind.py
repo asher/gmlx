@@ -422,6 +422,7 @@ def test_idle_sockets_from_one_address_never_hold_the_port(nodes, caplog, monkey
     # A closed connection logs nothing of its own; the one still waiting
     # when the test hung up does.
     assert len([r for r in caplog.records if "dropped a connection" in r.getMessage()]) == 1
+    assert not b.listener._evicted and not b.listener._preauth
 
 
 def test_a_full_handshake_table_closes_its_oldest(nodes, monkeypatch):
@@ -466,28 +467,86 @@ def test_handshake_closes_log_one_line_per_interval_with_a_count(nodes, caplog,
     assert all(ln.isprintable() for ln in lines)
 
 
-def test_a_connection_with_no_thread_to_serve_it_gives_its_slot_back(nodes, caplog,
-                                                                     monkeypatch):
+def test_a_connection_with_no_thread_to_serve_it_costs_no_one_their_slot(nodes, caplog,
+                                                                         monkeypatch):
     a, b = nodes
+    monkeypatch.setattr(listener_mod, "CONTROL_TIMEOUT_S", 60.0)
     lst = b.listener
     real = lst._start_thread
-    failed = []
+    starts = []
 
-    def start_once(t):
-        if not failed:
-            failed.append(t)
+    def third_fails(t):
+        starts.append(t)
+        if len(starts) == PREAUTH_PER_SOURCE + 1:
             raise RuntimeError("can't start new thread")
         real(t)
-    monkeypatch.setattr(lst, "_start_thread", start_once)
+    monkeypatch.setattr(lst, "_start_thread", third_fails)
     b.settle()
     with caplog.at_level(logging.WARNING, logger="gmlx.cluster.listener"):
+        held = _hold(lst.port, PREAUTH_PER_SOURCE)
         raw = _Raw(lst.port)
         raw.wait_closed()
         raw.close()
     (line,) = _drop_lines(caplog.records)
     assert "no thread to serve it" in line
+    assert all(_is_open(r) for r in held)
     with lst._conns_lock:
-        assert lst._preauth == {} and lst._conns == {}
+        assert len(lst._preauth) == PREAUTH_PER_SOURCE and len(lst._conns) == PREAUTH_PER_SOURCE
+    for r in held:
+        r.close()
+    b.settle()
     link = a.link_to(b)
     assert link.ping() >= 0
     link.bye()
+
+
+def _waiting_for_auth(a, port) -> _Raw:
+    """A socket that has sent HELLO as ``a`` and read the reply, so the
+    listener waits on it for AUTH."""
+    r = _Raw(port)
+    r.send(_frame(P.Op.HELLO, _hello(a)))
+    assert r.frame().status == Status.OK
+    return r
+
+
+def test_a_socket_that_has_sent_nothing_goes_before_one_in_the_handshake(nodes,
+                                                                         monkeypatch):
+    a, b = nodes
+    monkeypatch.setattr(listener_mod, "CONTROL_TIMEOUT_S", 60.0)
+    port = b.listener.port
+    busy = _waiting_for_auth(a, port)
+    idle = _Raw(port)
+    new = _Raw(port)
+    try:
+        idle.wait_closed()
+        assert _is_open(busy) and _is_open(new)
+    finally:
+        for r in (busy, idle, new):
+            r.close()
+    b.settle()
+
+
+def test_a_proved_link_survives_new_sockets_from_its_address(nodes, monkeypatch):
+    """Once its proof verifies, a connection leaves the handshake table:
+    two sockets from its address that reach the listener before its
+    handshake ends close nothing."""
+    a, b = nodes
+    monkeypatch.setattr(listener_mod, "CONTROL_TIMEOUT_S", 60.0)
+    real = identity.version_refusal
+    late = []
+
+    def check(mine, theirs, **kw):
+        if mine.get("name") == "beta" and not late:
+            late.extend(_waiting_for_auth(a, b.listener.port) for _ in range(2))
+        return real(mine, theirs, **kw)
+    monkeypatch.setattr(identity, "version_refusal", check)
+    try:
+        link = a.link_to(b)
+        assert link.ping() >= 0
+        link.bye()
+        assert len(late) == 2 and all(_is_open(r) for r in late)
+    finally:
+        for r in late:
+            r.close()
+    b.settle()
+    assert not b.listener._evicted
