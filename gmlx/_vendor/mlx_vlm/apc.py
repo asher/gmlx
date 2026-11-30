@@ -332,11 +332,15 @@ def _clone_cache_entry_for_apc(
     from .apc_adapters import clone_cache_entry
     from gmlx.cluster.errors import ClusterCacheMiss
 
-    # gmlx: a split model's stand-in for its remote layers raises
-    # ClusterCacheMiss when the other Mac declined the snapshot or no
-    # longer holds it. The clone is then None, as for any cache that
-    # cannot be cloned: a store is declined and a lookup is a miss.
+    # gmlx: a split model's stand-in for its remote layers copies itself
+    # in one clone on the other Mac (prefix_cache_clone), and raises
+    # ClusterCacheMiss when that Mac declined the copy or no longer holds
+    # its source. The clone is then None, as for any cache that cannot be
+    # cloned: a store is declined and a lookup is a miss.
     try:
+        clone = getattr(c, "prefix_cache_clone", None)
+        if callable(clone):
+            return clone(min_capacity_tokens=min_capacity_tokens)
         return clone_cache_entry(
             c, min_capacity_tokens=min_capacity_tokens, eval_targets=eval_targets
         )

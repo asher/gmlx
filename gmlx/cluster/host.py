@@ -11,14 +11,16 @@ listener, and the segment fields of STAT.
 
 A segment is busy while its links hold live request caches, and the pool
 evicts no busy entry. Every handle counts but a prefix-cache snapshot and
-a prefix entry cloned from one, which counts once it is reserved or run
-on. The prefix cache stores an entry as such a clone and restores one the
-same way, and runs on a stored entry never, so a segment that holds only
-prefix entries is idle, and goes before this Mac's own idle models.
+a copy of one that is not reserved, which counts once it is reserved or
+run on. The prefix cache stores an entry as a snapshot, restores one as a
+copy reserved in the same CLONE, and runs on a stored entry never, so a
+segment that holds only prefix entries is idle, and goes before this
+Mac's own idle models.
 
 Those snapshots are the peer snapshots of the segment's pool entry: each
 is counted before its clone, and a CLONE that has no room for one, even
-once the oldest peer snapshots are taken, answers E_NO_ROOM. The pool and
+once the oldest peer snapshots are taken, answers E_NO_ROOM. A restore
+counts as a request's cache from its clone and takes none. The pool and
 the memory governor take them oldest first; the segment's thread drops
 each, and the replies on the link that made it name it in ``evicted``
 from then on, STAT's too.
@@ -410,8 +412,9 @@ class SegmentHost:
             _eval(caches)
             return self._made(new, _Held(caches))
         elif op == Op.CACHE_CLONE:
+            reserve = _int(meta, "reserve") if "reserve" in meta else None
             return self._made(new, self._clone(target, bool(meta.get("snapshot")), new,
-                                               handles[0]))
+                                               handles[0], reserve))
         elif op == Op.CACHE_MERGE:
             return self._made(new, self._merge(hs, meta))
         elif op == Op.CACHE_RESERVE:
@@ -475,26 +478,33 @@ class SegmentHost:
         target.rows = len(rows)
 
     def _clone(self, src: _Held, snapshot: bool, new: int | None = None,
-               source: int = 0) -> _Held:
-        """A snapshot, or a copy: of a snapshot, a prefix entry or a
-        restored row, which counts once it is reserved or run on; of any
-        other cache, one that counts as it does. One that counts as no
+               source: int = 0, reserve: int | None = None) -> _Held:
+        """A snapshot, or a copy. A copy with ``reserve`` is a prefix
+        restore: the prefix cache's clone with room for that many tokens,
+        a request's cache from its clone, so it counts as one and takes no
+        snapshot's room. Any other copy of a snapshot, a prefix entry or a
+        restored row counts once it is reserved or run on; of any other
+        cache, it counts as its source does. One that counts as no
         request's cache yet is a peer snapshot, counted with the pool
-        first at the source's bytes."""
-        keep = snapshot or src.snapshot
-        if keep and src.batch and src.rows > 1:
+        first at the source's bytes, once the clone helper is known to
+        take the source."""
+        keep = snapshot or src.snapshot or reserve is not None
+        if snapshot and reserve is not None:
+            raise SegmentOpError(Status.E_PROTO, "a snapshot is not reserved")
+        if keep and ((src.batch and src.rows > 1) or not _clonable(src.caches)):
             # Refused before its room is made: the helper takes one row.
             raise SegmentOpError(Status.E_REFUSED, "the prefix cache's clone refuses this cache")
-        if new is not None and (keep or not src.live):
+        if new is not None and reserve is None and (keep or not src.live):
             self._book(new, _nbytes(src.caches), source)
         if keep:
             from gmlx._vendor.mlx_vlm.apc import _clone_prompt_cache_for_apc
 
-            caches = _clone_prompt_cache_for_apc(src.caches)
+            caches = _clone_prompt_cache_for_apc(src.caches, min_capacity_tokens=reserve)
             if caches is None:
                 raise SegmentOpError(Status.E_REFUSED,
                                      "the prefix cache's clone refuses this cache")
-            return _Held(list(caches), live=False, snapshot=snapshot, rows=src.rows)
+            return _Held(list(caches), live=reserve is not None, snapshot=snapshot,
+                         rows=src.rows)
         return _Held(copy.deepcopy(src.caches), batch=src.batch, live=src.live,
                      rows=src.rows)
 
@@ -531,6 +541,15 @@ class SegmentHost:
         if targets:
             mx.eval(targets)
         target.live = True
+
+
+def _clonable(caches) -> bool:
+    """Whether the prefix cache's clone helper takes every layer of
+    ``caches``, as far as its caps tell before the clone: the exact
+    store's test."""
+    from gmlx._vendor.mlx_vlm.apc_adapters import apc_exact_eligible
+
+    return all(apc_exact_eligible(c) for c in caches)
 
 
 def _eval(caches) -> None:

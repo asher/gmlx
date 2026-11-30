@@ -11,8 +11,10 @@ The stand-in deliberately has no ``keys``, ``values``, ``offset``,
 probe that looks for a KV layout, a cache list or a quantized cache takes
 the branch that leaves it alone. Its ``nbytes`` is 0: the bytes live on
 the follower and its pool prices them. It is registered as a checkpoint
-cache, so the prefix cache stores it whole, through
-:meth:`prefix_cache_snapshot`, as one clone on the follower.
+cache, so the prefix cache stores it whole. The prefix cache's clone
+helper copies it through :meth:`RemoteSegmentCache.prefix_cache_clone`,
+one clone on the follower: a store's is a snapshot, a lookup's a copy
+that runs as a request's cache from its clone.
 
 A snapshot the follower declined, or a handle it no longer holds, raises
 ClusterCacheMiss. The prefix cache's clone helper takes that as a cache
@@ -21,8 +23,8 @@ the entry and prefills from zero.
 
 The follower prices those snapshots and drops the oldest when it needs
 the room, and its replies name them in ``evicted``. :func:`mark_evicted`
-marks the stand-ins and snapshots that hold them: each is then a prefix
-miss with no op, and frees nothing.
+marks the stand-ins that hold them: each is then a prefix miss with no
+op, and frees nothing.
 """
 from __future__ import annotations
 
@@ -39,16 +41,20 @@ from .protocol import Op
 
 # Statuses that mean the follower no longer holds a handle.
 _GONE = frozenset({Status.E_NOT_FOUND, Status.E_STALE, Status.E_EVICTED})
+# Statuses of a prefix copy the follower could not make: a snapshot with no
+# room, a cache its clone helper refuses, a clone that ran out of memory.
+# The prefix cache is a shortcut, so each is a store declined or a miss.
+_DECLINED = frozenset({Status.E_NO_ROOM, Status.E_REFUSED, Status.E_MEMORY})
 
-# The stand-ins and snapshots that hold a follower handle, by (segment,
-# handle), so the handles a reply names in ``evicted`` reach them.
+# The stand-ins that hold a follower handle, by (segment, handle), so the
+# handles a reply names in ``evicted`` reach them.
 _HOLDERS: weakref.WeakValueDictionary = weakref.WeakValueDictionary()
 _HOLDERS_LOCK = threading.Lock()
 
 
 def mark_evicted(segment: "SegmentRef", handles) -> int:
     """The follower of ``segment`` dropped ``handles`` to free memory:
-    the stand-in or snapshot that holds each is a prefix miss from now on,
+    the stand-in that holds each is a prefix miss from now on,
     with no op, and frees nothing. Returns how many are held here. For
     the link's ``on_evicted``."""
     n = 0
@@ -89,10 +95,12 @@ class SegmentRef:
         cache carries ``size`` (its tokens) and ``bytes`` (its KV bytes on
         the follower), and an op that makes a cache carries its
         ``handle``. Each op mirrors one engine helper: EXTEND promotes a
-        single-row cache as the engine's ``_extend_cache`` does, and a
-        snapshot CLONE clones each layer with the prefix cache's clone
-        helper, answering E_REFUSED when that helper refuses one (a batch
-        of several rows) and E_NO_ROOM when the follower cannot hold it."""
+        single-row cache as the engine's ``_extend_cache`` does. A
+        snapshot CLONE, and one with ``reserve`` (a copy with room for that
+        many tokens, a request's cache from its clone), clone each layer
+        with the prefix cache's clone helper, answering E_REFUSED when that
+        helper refuses one (a batch of several rows) and a snapshot
+        E_NO_ROOM when the follower cannot hold it."""
         raise NotImplementedError
 
     def queue_free(self, handle: int) -> None:
@@ -110,34 +118,6 @@ class _Absent:
 
     def __get__(self, obj, owner=None):
         raise AttributeError(self.name)
-
-
-class RemoteSnapshot:
-    """A prefix-cache snapshot held on the follower, or of an empty cache
-    when ``handle`` is None. When the last reference goes, the clone is
-    freed, unless the follower dropped it (``evicted``)."""
-
-    __slots__ = ("segment", "handle", "size", "remote_bytes", "evicted", "__weakref__")
-
-    def __init__(self, segment: SegmentRef | None, handle: int | None, size: int = 0,
-                 remote_bytes: int = 0):
-        self.segment = segment
-        self.handle = handle
-        self.size = size
-        self.remote_bytes = remote_bytes
-        self.evicted = False
-        _rebind(self, segment, None, handle)
-
-    def __reduce__(self):
-        raise TypeError("a remote prefix snapshot lives on another Mac and cannot be "
-                        "written to disk")
-
-    def __deepcopy__(self, memo):
-        return self
-
-    def __del__(self):
-        if not getattr(self, "evicted", True):
-            _queue_free(self.segment, self.handle)
 
 
 def _queue_free(segment, handle) -> None:
@@ -289,60 +269,47 @@ class RemoteSegmentCache(_BaseCache):
 
     # The prefix cache.
 
-    def prefix_cache_snapshot(self) -> dict:
-        """``{"remote": RemoteSnapshot}``, one clone on the follower, or
-        ``{"remote": None}`` when the follower declines it (no room, or a
-        cache its clone helper refuses); restoring that raises
-        ClusterCacheMiss, so the prefix cache declines the store. A cache
-        never made on the follower snapshots as empty, with no op."""
+    def prefix_cache_clone(self, *, min_capacity_tokens: int | None = None
+                           ) -> "RemoteSegmentCache":
+        """The prefix cache's copy of this cache, one clone on the
+        follower. A store's (no ``min_capacity_tokens``) is a snapshot,
+        which the follower counts with its peer snapshots before the clone
+        and declines when it has no room. A lookup's is a copy with room
+        for ``min_capacity_tokens`` that runs as a request's cache from its
+        clone, so it takes no snapshot's room, and the entry it copies
+        becomes the newest. A cache never made on the follower copies as
+        empty, with no op. Raises ClusterCacheMiss for a copy the follower
+        declined or ran out of memory for, a handle it no longer holds, or
+        a stand-in bound to no segment."""
+        if self.segment is None:
+            raise ClusterCacheMiss("a remote segment cache bound to no segment")
         if self.handle is None:
-            return {"remote": RemoteSnapshot(self.segment, None)}
+            return RemoteSegmentCache(self.segment)
+        if min_capacity_tokens is None:
+            meta: dict = {"snapshot": True}
+        else:
+            meta = {"snapshot": False, "reserve": int(min_capacity_tokens)}
         try:
-            reply = self._op(Op.CACHE_CLONE, (self.handle,), {"snapshot": True}, mine=False)
+            reply = self._op(Op.CACHE_CLONE, (self.handle,), meta, mine=False)
         except ClusterRemoteError as e:
-            if e.status in (Status.E_NO_ROOM, Status.E_REFUSED):
-                return {"remote": None}
-            if e.status in _GONE:
-                raise ClusterCacheMiss(f"the follower no longer holds this cache "
+            if e.status in _GONE or e.status in _DECLINED:
+                raise ClusterCacheMiss(f"the follower declined the prefix copy or no "
+                                       f"longer holds its source "
                                        f"({Status(e.status).name})") from e
             raise
-        return {"remote": RemoteSnapshot(self.segment, int(reply["handle"]),
-                                         int(reply.get("size", self._size)),
-                                         int(reply.get("bytes", 0)))}
+        return self._child(reply, batch=False)
 
-    def prefix_cache_restore(self, snapshot: dict) -> None:
-        """Make this fresh cache a clone of ``snapshot``, which stays held
-        for the next restore. A stand-in made with no segment, as the
-        prefix cache's clone makes one, takes the snapshot's. Raises
-        ClusterCacheMiss when the snapshot was declined, or the follower no
-        longer holds it."""
-        snap = snapshot.get("remote") if isinstance(snapshot, dict) else None
-        if not isinstance(snap, RemoteSnapshot):
-            raise ClusterCacheMiss("the prefix entry holds no remote snapshot")
-        if self.segment is None and self.handle is None:
-            self.segment = snap.segment
-        elif snap.segment is not self.segment:
-            raise ClusterCacheMiss("the prefix snapshot belongs to another segment")
-        if self.segment is None:
-            raise ClusterCacheMiss("the prefix snapshot is bound to no segment")
-        if snap.evicted:
-            raise ClusterCacheMiss("the follower dropped the prefix snapshot to free memory")
-        was = self.evicted
-        if snap.handle is None:     # an empty cache: nothing to clone
-            old = self._bind(None)
-            self._size, self.remote_bytes = 0, 0
-        else:
-            try:
-                reply = self._op(Op.CACHE_CLONE, (snap.handle,), {"snapshot": False})
-            except ClusterRemoteError as e:
-                if e.status in _GONE or e.status == Status.E_NO_ROOM:
-                    raise ClusterCacheMiss(f"the follower no longer holds the prefix "
-                                           f"snapshot, or has no room for its copy "
-                                           f"({Status(e.status).name})") from e
-                raise
-            old = self._bind(int(reply["handle"]))
-        if not was:
-            _queue_free(self.segment, old)
+    def prefix_cache_snapshot(self):
+        """Refused with no op: the stand-in's state lives on the follower,
+        so the prefix cache copies it whole (:meth:`prefix_cache_clone`)
+        and its disk tier declines it."""
+        raise ClusterCacheMiss("a remote segment cache is copied on its follower, "
+                               "never snapshotted here")
+
+    def prefix_cache_restore(self, snapshot) -> None:
+        """Refused with no op, as no snapshot of a stand-in is made."""
+        raise ClusterCacheMiss("a remote segment cache is copied on its follower, "
+                               "never restored from a snapshot")
 
     def prefix_cache_reserve(self, min_capacity_tokens: int) -> tuple:
         """Room for ``min_capacity_tokens`` on the follower. A stand-in

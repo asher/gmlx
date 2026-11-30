@@ -1,8 +1,8 @@
 """The stand-in for a remote segment's caches meets each engine probe on
 the branch meant for it: the KV, quantization and memory probes leave it
 alone, the batch helpers and the prefix cache send one cache op each, and
-a snapshot the other Mac declined or dropped is a store declined or a
-lookup missed. A fake segment records the ops and holds token counts in
+a copy the other Mac declined or a handle it dropped is a store declined or
+a lookup missed. A fake segment records the ops and holds token counts in
 place of caches."""
 from __future__ import annotations
 
@@ -18,7 +18,7 @@ import mlx.core as mx
 from gmlx._vendor.mlx_vlm import apc, apc_adapters
 from gmlx._vendor.mlx_vlm.apc_adapters import Capability
 from gmlx.cache import kv_cache
-from gmlx.cluster.cache import RemoteSegmentCache, RemoteSnapshot, SegmentRef
+from gmlx.cluster.cache import RemoteSegmentCache, SegmentRef
 from gmlx.cluster.errors import ClusterCacheMiss, ClusterRemoteError, Status
 from gmlx.cluster.protocol import Op
 
@@ -105,6 +105,16 @@ def _live(seg, tokens: int) -> list:
     return [_kv(tokens), _kv(tokens), remote]
 
 
+def _store(c):
+    """The prefix cache's copy of ``c`` for a store, or None."""
+    return apc._clone_cache_entry_for_apc(c, min_capacity_tokens=None, eval_targets=[])
+
+
+def _restore(c, tokens: int):
+    """The prefix cache's copy of ``c`` for a lookup of ``tokens``, or None."""
+    return apc._clone_cache_entry_for_apc(c, min_capacity_tokens=tokens, eval_targets=[])
+
+
 # The probes that must leave it alone.
 
 def test_the_kv_quantization_and_memory_probes_leave_it_alone():
@@ -189,43 +199,47 @@ def test_the_batch_helpers_send_one_op_each(monkeypatch, extend):
 
 # The prefix cache.
 
-def test_a_store_and_a_lookup_clone_the_remote_segment():
+def test_a_store_and_a_lookup_each_send_one_clone():
+    """A store's copy is a snapshot, a lookup's a copy reserved in the
+    same op: one CLONE each, and no RESERVE."""
     seg = FakeSegment()
     man = apc.APCManager(num_blocks=8, block_size=16)
     tokens = list(range(32))
     live = _live(seg, 32)
     n_ops = len(seg.ops)
     assert man.store_exact_cache(tokens, live)
-    clone_snap, restore = seg.ops[n_ops:n_ops + 2]
-    assert clone_snap == ("CACHE_CLONE", [live[2].handle], {"snapshot": True})
-    assert restore[0] == "CACHE_CLONE" and restore[2] == {"snapshot": False}
-    gc.collect()
-    assert restore[1][0] in seg.freed          # the snapshot between them is freed
+    assert seg.ops[n_ops:] == [("CACHE_CLONE", [live[2].handle], {"snapshot": True})]
     (entry,) = man._exact_cache.values()
     stored = entry.prompt_cache[2]
     assert isinstance(stored, RemoteSegmentCache) and stored.segment is seg
     assert stored.handle in seg.held and stored.handle != live[2].handle
-    assert stored.size() == 32
+    assert stored.size() == 32 and not stored.batch
 
+    n_ops = len(seg.ops)
     got, n = man.lookup_exact_cache(tokens + [40, 41])
     assert n == 32 and isinstance(got[2], RemoteSegmentCache)
+    assert seg.ops[n_ops:] == [("CACHE_CLONE", [stored.handle],
+                                {"snapshot": False, "reserve": 34})]
     assert got[2].segment is seg and got[2].handle not in (stored.handle, live[2].handle)
     assert got[2].size() == 32 and mx.array_equal(got[0].state[0], live[0].state[0])
-    assert ("CACHE_RESERVE", [got[2].handle], {"tokens": 34}) in seg.ops
 
 
-def test_a_declined_snapshot_declines_the_store():
+def test_a_declined_or_dropped_copy_declines_the_store_or_misses():
     seg = FakeSegment()
     man = apc.APCManager(num_blocks=8, block_size=16)
     live = _live(seg, 32)
-    for status in (Status.E_NO_ROOM, Status.E_REFUSED):
-        seg.fail[Op.CACHE_CLONE] = status
-        assert live[2].prefix_cache_snapshot() == {"remote": None}
+    for status in (Status.E_NO_ROOM, Status.E_REFUSED, Status.E_MEMORY):
         seg.fail[Op.CACHE_CLONE] = status
         assert not man.store_exact_cache(list(range(32)), live)
-    assert not man._exact_cache and man.stats.rejects_by_reason["unclonable"] == 2
-    with pytest.raises(ClusterCacheMiss, match="no remote snapshot"):
-        RemoteSegmentCache(seg).prefix_cache_restore({"remote": None})
+    assert not man._exact_cache and man.stats.rejects_by_reason["unclonable"] == 3
+    stored = _store(live[2])
+    for status in (Status.E_NOT_FOUND, Status.E_STALE, Status.E_EVICTED, Status.E_MEMORY):
+        seg.fail[Op.CACHE_CLONE] = status
+        with pytest.raises(ClusterCacheMiss, match=status.name):
+            stored.prefix_cache_clone(min_capacity_tokens=40)
+    seg.fail[Op.CACHE_CLONE] = Status.E_BUSY
+    with pytest.raises(ClusterRemoteError):
+        stored.prefix_cache_clone(min_capacity_tokens=40)
 
 
 def test_a_dropped_snapshot_is_a_miss_that_drops_the_entry():
@@ -242,27 +256,9 @@ def test_a_dropped_snapshot_is_a_miss_that_drops_the_entry():
     assert len(seg.ops) == n_ops
 
 
-def test_a_restore_meets_a_gone_or_foreign_snapshot_as_a_miss():
-    seg, other = FakeSegment(), FakeSegment(4, 6, "gamma")
-    snap = _live(seg, 8)[2].prefix_cache_snapshot()
-    with pytest.raises(ClusterCacheMiss, match="another segment"):
-        RemoteSegmentCache(other).prefix_cache_restore(snap)
-    for status in (Status.E_NOT_FOUND, Status.E_STALE, Status.E_EVICTED):
-        seg.fail[Op.CACHE_CLONE] = status
-        with pytest.raises(ClusterCacheMiss, match=status.name):
-            RemoteSegmentCache(seg).prefix_cache_restore(snap)
-    seg.fail[Op.CACHE_CLONE] = Status.E_BUSY
-    with pytest.raises(ClusterRemoteError):
-        RemoteSegmentCache(seg).prefix_cache_restore(snap)
-    fresh = RemoteSegmentCache()
-    fresh.prefix_cache_restore(snap)
-    assert fresh.segment is seg and fresh.size() == 8
-
-
 def test_warm_admission_merges_restored_and_cold_rows_in_one_op():
     seg = FakeSegment()
-    warm = RemoteSegmentCache()
-    warm.prefix_cache_restore(_live(seg, 16)[2].prefix_cache_snapshot())
+    warm = _restore(_store(_live(seg, 16)[2]), 16)
     cold = RemoteSegmentCache(seg)
     merged = apc_adapters.merge_cache_entries([warm, cold], [16, 0])
     assert isinstance(merged, RemoteSegmentCache) and merged.batch and merged.size() == 16
@@ -285,37 +281,36 @@ def test_copies_clone_on_the_follower_and_nothing_pickles():
     n_ops = len(seg.ops)
     fresh = copy.deepcopy(RemoteSegmentCache(seg))
     assert fresh.handle is None and len(seg.ops) == n_ops
-    snap = c.prefix_cache_snapshot()
-    for obj in (c, snap["remote"]):
-        with pytest.raises(TypeError, match="another Mac"):
-            pickle.dumps(obj)
-    assert copy.deepcopy(snap)["remote"] is snap["remote"]
-    assert isinstance(snap["remote"], RemoteSnapshot)
-
-    handles = (c.handle, twin.handle, snap["remote"].handle)
+    stored = _store(c)
+    with pytest.raises(TypeError, match="another Mac"):
+        pickle.dumps(c)
+    handles = (c.handle, twin.handle, stored.handle)
     n_ops = len(seg.ops)
-    del c, twin, snap, obj
+    del c, twin, stored
     gc.collect()
     assert set(handles) <= set(seg.freed) and len(seg.ops) == n_ops   # queued, never sent
 
 
-def test_a_snapshot_bound_to_no_segment_is_a_miss():
-    """A stand-in never bound to a segment snapshots as empty; restoring
-    that into another unbound one, or reserving on one, is a miss, never
-    an attribute error."""
-    snap = RemoteSegmentCache().prefix_cache_snapshot()
-    fresh = RemoteSegmentCache()
-    with pytest.raises(ClusterCacheMiss, match="bound to no segment"):
-        fresh.prefix_cache_restore(snap)
-    with pytest.raises(ClusterCacheMiss, match="bound to no segment"):
-        fresh.prefix_cache_reserve(8)
+def test_the_snapshot_contract_and_a_stand_in_bound_to_no_segment_send_nothing():
+    """The prefix cache copies a stand-in whole: its snapshot and restore,
+    which the disk tier would write and read, are refused with no op, and
+    so is any copy or reserve of one bound to no segment."""
+    seg = FakeSegment()
+    live = _live(seg, 8)[2]
+    n_ops = len(seg.ops)
+    for miss in (live.prefix_cache_snapshot, lambda: live.prefix_cache_restore({}),
+                 lambda: RemoteSegmentCache().prefix_cache_clone(),
+                 lambda: RemoteSegmentCache().prefix_cache_reserve(8)):
+        with pytest.raises(ClusterCacheMiss):
+            miss()
+    assert len(seg.ops) == n_ops
+    empty = _restore(RemoteSegmentCache(seg), 8)
+    assert empty.segment is seg and empty.handle is None and len(seg.ops) == n_ops
 
 
 def _restored(seg, tokens: int) -> list:
     """A prompt cache as a prefix lookup hands it back."""
-    row = [_kv(tokens), _kv(tokens), RemoteSegmentCache()]
-    row[2].prefix_cache_restore(_live(seg, tokens)[2].prefix_cache_snapshot())
-    return row
+    return [_kv(tokens), _kv(tokens), _restore(_store(_live(seg, tokens)[2]), tokens)]
 
 
 def test_a_warm_batch_with_a_row_the_follower_dropped_prefills_cold():

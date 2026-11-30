@@ -211,14 +211,12 @@ def test_a_load_over_a_link_holds_real_caches_and_counts_the_live_ones(follower)
     assert out["size"] == 5 and out["bytes"] > 0
     out = f.link.request(Op.CACHE_FILTER, handle=hb, meta={"rows": [0, 2]}).meta
     assert out["size"] == 4
-    # The prefix cache's store of a finished row: neither the snapshot nor
-    # the stored entry counts.
+    # The prefix cache's store of a finished row: the snapshot it stores
+    # does not count.
     one = f.link.request(Op.CACHE_EXTRACT, handle=hb, meta={"row": 1}).meta["handle"]
-    snap = f.link.request(Op.CACHE_CLONE, handle=one, meta={"snapshot": True}).meta["handle"]
-    stored = f.link.request(Op.CACHE_CLONE, handle=snap,
-                            meta={"snapshot": False}).meta["handle"]
+    stored = f.link.request(Op.CACHE_CLONE, handle=one, meta={"snapshot": True}).meta["handle"]
     assert seg.busy == 3            # the batch, the row extended into it, the row extracted
-    for h in (one, snap, row):
+    for h in (one, row):
         f.link.queue_free(h)
     assert f.link.stat().meta["segments"][0]["handles"] == 2     # after the frees
     assert seg.busy == 1 and seg.segment.live == 1
@@ -355,10 +353,8 @@ def test_an_evicted_segment_answers_evicted_and_its_link_closes(follower):
     live = f.link.request(Op.CACHE_MAKE, model=mid, meta={}).meta["handle"]
     (seg,) = _segments(f.pool)
     _fill(seg, live)
-    snap = f.link.request(Op.CACHE_CLONE, handle=live, meta={"snapshot": True}).meta["handle"]
-    f.link.request(Op.CACHE_CLONE, handle=snap, meta={"snapshot": False})
-    for h in (live, snap):
-        f.link.queue_free(h)
+    f.link.request(Op.CACHE_CLONE, handle=live, meta={"snapshot": True})
+    f.link.queue_free(live)
     f.link.ping()                   # after the frees, which the follower runs in order
     assert seg.busy == 0
     acquire(f.pool, "/own.gguf")
