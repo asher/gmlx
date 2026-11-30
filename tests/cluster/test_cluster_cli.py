@@ -6,6 +6,7 @@ from __future__ import annotations
 import errno
 import json
 import os
+import queue
 import re
 import socket
 import threading
@@ -180,6 +181,131 @@ def test_a_waiting_pair_that_cannot_store_says_why_in_one_line(make_node, monkey
     (line,) = capsys.readouterr().err.splitlines()
     assert line == "error: alpha could not store the pairing: [Errno 28] No space left on device"
     assert a.home.peers() == [] and b.home.peers() == []
+
+
+def _spy_waits(monkeypatch, codes):
+    """Patch what `gmlx cluster pair` without a code makes, so a test can
+    wait on it: returns two queues, of ``(listener, started)`` for each
+    listener it starts and of each key it hands over in pending.json."""
+    starts, handed = queue.Queue(), queue.Queue()
+
+    class Spy(listener.Listener):
+        def start(self):
+            ok = super().start()
+            starts.put((self, ok))
+            return ok
+    real = pairing.ClusterHome.write_pending
+
+    def write_pending(self, key, expires, name=None):
+        real(self, key, expires, name=name)
+        handed.put(key)
+    codes = iter(codes)
+    monkeypatch.setattr(listener, "Listener", Spy)
+    monkeypatch.setattr(pairing.ClusterHome, "write_pending", write_pending)
+    monkeypatch.setattr(pairing, "new_code", lambda: next(codes))
+    return starts, handed
+
+
+def _waiting(tmp_path, *argv, name="alpha"):
+    """`gmlx cluster pair` without a code, in a thread: (thread, [rc])."""
+    rc = []
+    t = threading.Thread(target=lambda: rc.append(cli.cmd_cluster(
+        ["pair", *argv, "--config", _config(tmp_path, name=name)])), daemon=True)
+    t.start()
+    return t, rc
+
+
+def test_two_waiting_pairs_on_one_mac_each_report_their_own(make_node, monkeypatch,
+                                                            tmp_path, capsys):
+    """The first `gmlx cluster pair` holds the port and the second hands
+    its code over in pending.json. A pairing with the first's code leaves
+    the second's alone, and the second reports only the Mac that proves
+    its own code, here through a listener that starts later."""
+    a, b, c = make_node("alpha"), make_node("beta"), make_node("gamma")
+    starts, handed = _spy_waits(monkeypatch, ["K7QD2MX9PT", "H4RW8NC3JV"])
+    _as(monkeypatch, a)
+    first, rc1 = _waiting(tmp_path, "--port", "0")
+    lst, ok = starts.get(timeout=30)
+    assert ok
+    second, rc2 = _waiting(tmp_path, "--port", str(lst.port))
+    try:
+        assert starts.get(timeout=30)[1] is False
+        key = handed.get(timeout=30)
+        pair_with(TcpTransport(), "127.0.0.1", lst.port, "K7QD2MX9PT", mine=b.mine())
+        first.join(60)
+        assert rc1 == [0]
+        doc = a.home.read_pending()
+        assert doc["key"] == key.hex() and not {"paired", "error"} & set(doc)
+        assert second.is_alive()
+        serve = a.listen()
+        pair_with(TcpTransport(), "127.0.0.1", serve.port, "H4RW8NC3JV", mine=c.mine())
+    finally:
+        second.join(60)
+    assert rc2 == [0]
+    out = capsys.readouterr().out
+    assert out.count("paired with beta") == 1 and out.count("paired with gamma") == 1
+    assert {p.name for p in a.home.peers()} == {"beta", "gamma"}
+    assert not a.home.pending_path.exists()
+
+
+def test_a_repairing_handed_to_the_listener_holding_the_port_is_reported(
+        nodes, monkeypatch, tmp_path, capsys):
+    """A Mac paired before pairs again through the listener that holds the
+    port: the waiting command reports it, though its node id is not new."""
+    a, b = nodes
+    starts, handed = _spy_waits(monkeypatch, ["K7QD2MX9PT"])
+    _as(monkeypatch, b)
+    t, rc = _waiting(tmp_path, "--port", str(b.listener.port), name="beta")
+    try:
+        assert starts.get(timeout=30)[1] is False
+        handed.get(timeout=30)
+        pair_with(TcpTransport(), "127.0.0.1", b.listener.port, "K7QD2MX9PT", mine=a.mine())
+    finally:
+        t.join(60)
+    assert rc == [0]
+    assert "paired with alpha" in capsys.readouterr().out
+    assert not b.home.pending_path.exists()
+
+
+@pytest.mark.parametrize("outcome_lost", [False, True])
+def test_a_store_that_fails_in_the_listener_holding_the_port_reaches_the_waiting_pair(
+        make_node, monkeypatch, tmp_path, capsys, outcome_lost):
+    """The listener writes why into pending.json. When the disk refuses
+    that too, it removes the document, and the command says where the
+    reason is."""
+    a, b = make_node("alpha"), make_node("beta")
+    serve = a.listen()
+    starts, handed = _spy_waits(monkeypatch, ["K7QD2MX9PT"])
+
+    def full(self, rec):
+        raise OSError(errno.ENOSPC, "No space left on device")
+    monkeypatch.setattr(pairing.ClusterHome, "add_peer", full)
+    if outcome_lost:
+        real = pairing._write_private
+
+        def write(path, text):
+            if '"error"' in text:
+                raise OSError(errno.ENOSPC, "No space left on device")
+            real(path, text)
+        monkeypatch.setattr(pairing, "_write_private", write)
+    _as(monkeypatch, a)
+    t, rc = _waiting(tmp_path, "--port", str(serve.port))
+    try:
+        assert starts.get(timeout=30)[1] is False
+        handed.get(timeout=30)
+        with pytest.raises(ClusterRemoteError) as e:
+            pair_with(TcpTransport(), "127.0.0.1", serve.port, "K7QD2MX9PT", mine=b.mine())
+    finally:
+        t.join(60)
+    why = "alpha could not store the pairing: [Errno 28] No space left on device"
+    assert e.value.status == Status.E_INTERNAL and e.value.message == why
+    assert rc == [1]
+    (line,) = capsys.readouterr().err.splitlines()
+    assert line == ("error: the listener that took this pairing did not say how it ended; "
+                    "its log says why, and `gmlx cluster status` shows whether it was "
+                    "stored" if outcome_lost else f"error: {why}")
+    assert a.home.peers() == [] and b.home.peers() == []
+    assert not a.home.pending_path.exists()
 
 
 def test_the_name_a_mac_is_paired_under_can_be_pinned(make_node, monkeypatch, tmp_path):

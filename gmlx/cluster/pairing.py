@@ -300,20 +300,57 @@ class ClusterHome:
                     return
 
     # A pairing that `gmlx cluster pair` hands to a running listener: the
-    # key derived from the code (never the code), and when it expires.
+    # key derived from the code (never the code), and when it expires. The
+    # listener that takes it writes the outcome into the same document,
+    # `paired` (the node id) or `error` (why the store failed), and the
+    # command that wrote it reads that and removes it.
     def write_pending(self, key: bytes, expires: float, name: str | None = None) -> None:
-        self._ensure()
-        _write_private(self.pending_path, json.dumps(
-            {"key": key.hex(), "expires": expires, "name": name}) + "\n")
+        with self.locked():
+            _write_private(self.pending_path, json.dumps(
+                {"key": key.hex(), "expires": expires, "name": name}) + "\n")
+
+    def read_pending(self) -> dict | None:
+        """pending.json as written, its outcome included, or None."""
+        doc = self._read_json(self.pending_path, None)
+        return doc if isinstance(doc, dict) and isinstance(doc.get("key"), str) else None
+
+    @staticmethod
+    def _settled(doc: dict) -> bool:
+        return "paired" in doc or "error" in doc
 
     def pending(self) -> dict | None:
-        doc = self._read_json(self.pending_path, None)
-        if not isinstance(doc, dict) or not isinstance(doc.get("key"), str):
+        """The pairing waiting to be taken: not expired, no outcome yet."""
+        doc = self.read_pending()
+        if doc is None or self._settled(doc):
             return None
         if float(doc.get("expires") or 0) < time.time():
             return None
         return doc
 
-    def clear_pending(self) -> None:
-        with contextlib.suppress(FileNotFoundError):
-            self.pending_path.unlink()
+    def settle_pending(self, key: bytes, outcome: dict) -> bool:
+        """Write ``outcome`` into pending.json while it holds ``key`` with
+        no outcome; False, and nothing written, otherwise. When that write
+        fails the document is removed, so the key is never taken twice, and
+        the error is raised."""
+        with self.locked():
+            doc = self.read_pending()
+            if doc is None or doc["key"] != key.hex() or self._settled(doc):
+                return False
+            try:
+                _write_private(self.pending_path, json.dumps({**doc, **outcome}) + "\n")
+            except OSError:
+                with contextlib.suppress(FileNotFoundError):
+                    self.pending_path.unlink()
+                raise
+        return True
+
+    def clear_pending(self, key: bytes) -> None:
+        """Remove pending.json while it holds ``key``."""
+        with self.locked():
+            try:
+                doc = self.read_pending()
+            except PairingError:
+                return
+            if doc is not None and doc["key"] == key.hex():
+                with contextlib.suppress(FileNotFoundError):
+                    self.pending_path.unlink()

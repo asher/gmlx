@@ -116,7 +116,8 @@ def test_a_pairing_the_waiting_mac_cannot_store_is_stored_on_neither(make_node, 
             pair_with(TcpTransport(), LOOPBACK, lst.port, "K7QD2MX9PT", mine=a.mine())
         b.settle()
     assert e.value.status == Status.E_INTERNAL
-    assert not lst.paired.is_set() and "peers.json is damaged" in lst.pair_error
+    assert e.value.message == "beta could not store the pairing: peers.json is damaged"
+    assert not lst.paired.is_set() and lst.pair_error == e.value.message
     assert b.home.peers() == [] and a.home.peers() == []
     (rec,) = [r for r in caplog.records if r.name == "gmlx.cluster.listener"]
     assert rec.levelno == logging.WARNING and rec.exc_info is None
@@ -172,7 +173,10 @@ def test_a_pairing_handed_over_in_pending_json_is_honored(make_node):
     pair_with(TcpTransport(), LOOPBACK, lst.port, "K7QD2MX9PT", mine=a.mine())
     assert lst.paired.wait(10)
     assert b.home.find("laptop").node_id == a.home.node_id()
-    assert b.home.pending() is None and not b.home.pending_path.exists()
+    # The outcome waits in the document for the command that wrote it, and
+    # the code cannot be used again.
+    assert b.home.read_pending()["paired"] == a.home.node_id()
+    assert b.home.pending() is None
 
 
 def test_an_expired_pending_file_is_ignored(tmp_path):

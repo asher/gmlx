@@ -137,7 +137,8 @@ class Listener:
     it and turns the listener off (``active`` False, ``refusal`` says why).
     For a pairing, ``expect_pairing`` holds the key derived from the
     printed code until a peer proves it, or the code expires; a pairing
-    written by another process (``ClusterHome.pending``) is honored too.
+    written by another process (``ClusterHome.pending``) is honored too,
+    and its outcome is written back into that document.
     """
 
     def __init__(self, home: pairing.ClusterHome, *, name: str, port: int,
@@ -176,7 +177,8 @@ class Listener:
         self._pair_name: str | None = None
         self.paired = threading.Event()
         self.paired_record: pairing.PeerRecord | None = None
-        # Why a pairing that passed its checks was not stored, for the CLI.
+        # Why a pairing with the key of expect_pairing that passed its
+        # checks was not stored, for the CLI.
         self.pair_error: str | None = None
         self._mine: dict | None = None
 
@@ -375,9 +377,11 @@ class Listener:
             self._epoch = self._epoch % 0xFFFF + 1
             return self._epoch
 
-    def _pending_pair(self) -> tuple[bytes, str | None] | None:
+    def _pending_pair(self) -> tuple[bytes, str | None, bool] | None:
+        """``(key, name, handed)`` of the pairing waiting here; ``handed``
+        is True for one another process wrote to pending.json."""
         if self._pair_key is not None and time.time() < self._pair_expires:
-            return self._pair_key, self._pair_name
+            return self._pair_key, self._pair_name, False
         try:
             doc = self.home.pending()
         except pairing.PairingError:
@@ -389,7 +393,7 @@ class Listener:
         except ValueError:
             return None
         name = doc.get("name")
-        return key, name if isinstance(name, str) else None
+        return key, name if isinstance(name, str) else None, True
 
     def _send(self, conn: Conn, frame: Frame) -> None:
         conn.send(frame, deadline=time.monotonic() + CONTROL_TIMEOUT_S)
@@ -466,8 +470,9 @@ class Listener:
                                     f"no pairing is waiting on {self.name}; run `gmlx "
                                     "cluster pair` there first", who)
                 return None
-            key, alias = pend
+            key, alias, handed = pend
         else:
+            handed = False
             try:
                 peer = self.home.find_id(id_c)
             except pairing.PairingError as e:
@@ -527,7 +532,7 @@ class Listener:
             self._refuse_logged(conn, info, *refusal, who)
             return None
         if pairing_req:
-            self._pair(conn, info, theirs, key, nonce_c, nonce_s, alias, who)
+            self._pair(conn, info, theirs, key, nonce_c, nonce_s, alias, who, handed)
             return None
         self._send(conn, info.reply())
         host = _host_of(conn.peer)
@@ -540,19 +545,23 @@ class Listener:
         return Session(self, conn, peer, theirs, epoch)
 
     def _pair(self, conn: Conn, info: Frame, theirs: dict, key: bytes, nonce_c: str,
-              nonce_s: str, alias: str | None, who: str) -> None:
+              nonce_s: str, alias: str | None, who: str, handed: bool) -> None:
         """Store a pairing that passed both checks, then answer OK, so the
         joiner stores it only once this Mac has. A store that fails is
-        refused with E_INTERNAL, and an OK that does not go out takes the
-        store back."""
+        refused with E_INTERNAL and its reason, and an OK that does not go
+        out takes the store back. The waiting command learns the outcome
+        from ``paired`` and ``pair_error``, or, for a pairing ``handed``
+        over in pending.json, from that document."""
         try:
             rec, old = self._store_pairing(conn, theirs, key, nonce_c, nonce_s, alias)
         except (pairing.PairingError, OSError) as e:
-            self.pair_error = f"{self.name} could not store the pairing: {e}"
-            _log.warning("cluster: refused %s: %s", who, self.pair_error)
-            self._refuse(conn, info, Status.E_INTERNAL,
-                         f"{self.name} could not store the pairing; `gmlx cluster pair` "
-                         "there says why")
+            why = f"{self.name} could not store the pairing: {e}"
+            _log.warning("cluster: refused %s: %s", who, why)
+            if handed:
+                self._settle(key, {"error": why})
+            else:
+                self.pair_error = why
+            self._refuse(conn, info, Status.E_INTERNAL, why)
             return
         try:
             self._send(conn, info.reply())
@@ -560,7 +569,22 @@ class Listener:
             self._unstore_pairing(rec, old)
             raise
         conn.close()
-        self._paired(rec)
+        if handed:
+            self._settle(key, {"paired": rec.node_id})
+        else:
+            self._pair_key = None
+        self.paired_record = rec
+        _log.warning("cluster: paired with %s", rec.name)
+        self.paired.set()
+
+    def _settle(self, key: bytes, outcome: dict) -> None:
+        """Write the outcome of a pairing handed over in pending.json back
+        into it, for the command that waits there."""
+        try:
+            self.home.settle_pending(key, outcome)
+        except (pairing.PairingError, OSError) as e:
+            _log.warning("cluster: could not tell the waiting `gmlx cluster pair` how its "
+                         "pairing ended: %s", e)
 
     def _store_pairing(self, conn: Conn, theirs: dict, key: bytes, nonce_c: str,
                        nonce_s: str, alias: str | None
@@ -588,17 +612,6 @@ class Listener:
                 self.home.add_peer(old)
         except (pairing.PairingError, OSError) as e:
             _log.warning("cluster: could not take back the pairing with %s: %s", rec.name, e)
-
-    def _paired(self, rec: pairing.PeerRecord) -> None:
-        self._pair_key = None
-        try:
-            if self.home.pending() is not None:
-                self.home.clear_pending()
-        except (pairing.PairingError, OSError):
-            pass
-        self.paired_record = rec
-        _log.warning("cluster: paired with %s", rec.name)
-        self.paired.set()
 
     def _serve_session(self, s: Session) -> None:
         conn = s.conn

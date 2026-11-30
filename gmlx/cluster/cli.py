@@ -257,6 +257,27 @@ def _join(a, home, ccfg) -> int:
     return 0
 
 
+def _handed_over(home, key: bytes):
+    """How the pairing this command handed to another process's listener
+    in pending.json stands: None while it waits, the stored peer record,
+    or the text of an error. Raises PairingError when pending.json or the
+    peer store cannot be read."""
+    doc = home.read_pending()
+    if doc is None:
+        return ("the listener that took this pairing did not say how it ended; its "
+                "log says why, and `gmlx cluster status` shows whether it was stored")
+    if doc["key"] != key.hex():
+        return "another `gmlx cluster pair` on this Mac replaced this pairing code"
+    if "error" in doc:
+        return _said(doc["error"])
+    if "paired" not in doc:
+        return None
+    rec = home.find_id(str(doc["paired"]))
+    return rec if rec is not None else (
+        f"the pairing with node {_said(doc['paired'])[:8]} was stored and its record "
+        "is gone since")
+
+
 def _wait(a, home, ccfg) -> int:
     from . import discovery
     from .link import Timeouts
@@ -275,7 +296,6 @@ def _wait(a, home, ccfg) -> int:
     port = ccfg.port if a.port is None else a.port
     lst = Listener(home, name=name, port=port, bind=ccfg.bind,
                    timeouts=Timeouts.from_cfg(ccfg))
-    before = {p.node_id for p in home.peers()}
     # Armed before the port opens, so the other Mac can never connect
     # ahead of it.
     lst.expect_pairing(key, expires, name=alias)
@@ -289,7 +309,12 @@ def _wait(a, home, ccfg) -> int:
                                        "proto": "1"})
     if not started:
         # A running listener on this Mac holds the port; hand it the pairing.
-        home.write_pending(key, expires, name=alias)
+        try:
+            home.write_pending(key, expires, name=alias)
+        except OSError as e:
+            print(f"error: cannot hand the pairing to the listener on port {port}: {e}",
+                  file=sys.stderr)
+            return 1
     print(f"pairing code: {code}")
     print(f"On the other Mac, run: gmlx cluster pair {code}")
     if started:
@@ -311,12 +336,15 @@ def _wait(a, home, ccfg) -> int:
             else:
                 time.sleep(0.5)
                 try:
-                    new = [p for p in home.peers() if p.node_id not in before]
+                    done = _handed_over(home, key)
                 except PairingError as e:
                     print(f"error: {e}", file=sys.stderr)
                     return 1
-                if new:
-                    rec = new[-1]
+                if isinstance(done, str):
+                    print(f"error: {done}", file=sys.stderr)
+                    return 1
+                if done is not None:
+                    rec = done
                     break
     except KeyboardInterrupt:
         print("stopped; no Mac was paired", file=sys.stderr)
@@ -326,7 +354,10 @@ def _wait(a, home, ccfg) -> int:
             adv.stop()
         lst.stop()
         if not started:
-            home.clear_pending()
+            try:
+                home.clear_pending(key)
+            except (PairingError, OSError) as e:
+                print(f"warning: {e}", file=sys.stderr)
     if rec is None:
         print("error: the pairing code expired; run `gmlx cluster pair` again",
               file=sys.stderr)
