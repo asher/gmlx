@@ -533,8 +533,9 @@ teardown waits for. Every other acquire that meets a draining entry, at
 either of the pool's lookups, on the event loop or on a worker thread,
 raises `DrainDeferred`, a 503 `model_load_deferred` with the floor
 `Retry-After`. That covers the handler's own resolve, the routes that do
-not warm, such as tokenize, and the keep and preload warms, which leave
-the load to the first request as on any failed warm. A warm that meets a
+not warm, such as tokenize, the keep warm, which leaves the load to the
+first request as on any failed warm, and the preload, which retries a
+deferral with its back-off up to `GMLX_PRELOAD_RETRY_S`. A warm that meets a
 draining entry, or whose entry starts draining before the handler's
 resolve, lets its hold go, waits for the teardown on a thread of its own
 rather than the default executor the token steps share, and takes a
