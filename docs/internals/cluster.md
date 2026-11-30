@@ -461,6 +461,40 @@ loads the range again before then keeps the layers. A segment evicted
 for this Mac's own load answers its link's next op `E_EVICTED`, and the
 link closes.
 
+When a load of this Mac's own needs room that only busy segments hold,
+it drains them. After the load's header checks and before the build
+lock, the pool walks its entries as the eviction does, under the same
+budget and count-cap test: the idle entries in eviction order, then the
+busy segments, least recently used first, until the load fits. Each busy
+segment it needs is marked draining. When the busy segments cannot make
+the room either, none is marked, and the load goes on as it does today.
+A segment's load never drains another.
+
+- Every reply on a draining segment's links carries `DRAINING` until its
+  teardown ends: the replies to its ops, PING, STAT and the refusals. A
+  link that holds no draining segment hears none. STAT's `draining`
+  field says the same per segment.
+- A LOAD of a draining segment's range is `E_NO_ROOM`, on its own link
+  or another.
+- The follower runs every op its links send meanwhile; admitting no new
+  rows to the split is the coordinator's part.
+- The segment is torn down the moment its last live cache goes, whether
+  or not the load still waits, on a thread of its own
+  (`gmlx-segment-drained`) and under the build lock. Its link's next op
+  is `E_EVICTED`.
+- The load waits for those teardowns with no lock held, up to
+  `cluster.drain_wait_s` (120 s). Past it the load takes today's path: a
+  resident load goes over the budget, and a streamed one gets the retry
+  503. The segments keep draining, so a retry finds the room.
+
+An acquire for a draining entry's key never gets that entry. It waits
+for the entry's teardown with no lock held, at either of the pool's
+lookups, then builds fresh; the lookup under the build lock leaves that
+lock first, since the teardown takes it. A load of another model does
+not wait. `mark_draining(entry)` marks any entry draining, and
+`retire_draining(entry)` tears it down once no live request holds it,
+for the split entry of a coordinator whose follower drains.
+
 Cache ops name their handles in meta `handles`, or in the header's
 handle. The follower makes each new handle with its link's epoch; a
 handle of another link is `E_STALE` and an unknown one `E_NOT_FOUND`.
@@ -482,7 +516,8 @@ stats block's cache bytes are their `cache_bytes` summed.
 `tests/cluster/test_segment_entry.py` loads a tiny GGUF's segment over a
 real loopback link and runs every cache op on its real caches.
 `tests/serve/test_residency_segment.py` covers the pricing, the gate, the
-eviction order and the busy rule, and
+eviction order and the busy rule, `tests/serve/test_segment_drain.py` the
+drain and the wait for a draining entry, and
 `tests/serve/test_cb_phase_threads.py` counts the command buffer commits
 of a segment thread in decode beside an engine thread in prefill.
 
