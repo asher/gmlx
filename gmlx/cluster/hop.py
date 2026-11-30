@@ -167,7 +167,7 @@ class Hop(SegmentRef):
             carry[carry_roles[i]] = t.to_mx()
         if bad is not None:
             self.link.close(bad)
-            self.broken = self.broken or bad
+            self.broken = self.broken or f"{self.peer}: {bad}"
             raise ClusterProtocolError(f"{self.peer}: {bad}", peer=self.peer)
         return hidden[0].to_mx(), carry
 
@@ -178,6 +178,8 @@ class Hop(SegmentRef):
                 e.status in CLOSING or (request and e.status in _DISAGREE)):
             return
         if self.broken is None:
+            # A link error names the peer, and a follower's answer its own
+            # name: the reason names the Mac once either way.
             self.broken = str(e)
 
     # Snapshots the follower dropped.

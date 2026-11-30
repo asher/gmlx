@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import gc
 import inspect
+import logging
 import threading
 from types import SimpleNamespace
 
@@ -92,7 +93,7 @@ def test_a_split_over_a_link_runs_as_the_whole_model(follower, batch):
     assert host.call(lambda: host.held[handle].rows) == (2 if batch else 1)
     assert h.cache_bytes == host.cache_bytes > 0 == remote.nbytes
     assert split.remote_bytes() == h.cache_bytes and remote.remote_bytes > 0
-    assert memory.bound_split() is split and not split.broken and not split.draining
+    assert memory.bound_split() is None and not split.broken and not split.draining
 
     del got_c, remote
     gc.collect()
@@ -114,6 +115,31 @@ def test_the_trunk_keeps_its_name_and_signature(follower):
     split.uninstall()
     assert type(trunk) is base and type(model) is owner
     assert "_gmlx_split" not in trunk.__dict__ and "_gmlx_split" not in model.__dict__
+
+
+def test_a_split_is_bound_to_its_thread_only_while_its_forward_runs(follower, monkeypatch):
+    """The followers' headroom feeds this thread's reads while the split's
+    forward runs, and the binding is given back when the forward ends, or
+    raises."""
+    f = follower
+    model, split, h = _split(f)
+    seen = []
+    run = hop.Hop.run
+
+    def spy(self, *a, **kw):
+        seen.append(memory.bound_split())
+        return run(self, *a, **kw)
+    monkeypatch.setattr(hop.Hop, "run", spy)
+    mx.eval(model(mx.array(PROMPT[:1]), cache=model.make_cache()))
+    assert seen == [split] and memory.bound_split() is None
+
+    def fails(self, *a, **kw):
+        seen.append(memory.bound_split())
+        raise RuntimeError("the hop failed")
+    monkeypatch.setattr(hop.Hop, "run", fails)
+    with pytest.raises(RuntimeError, match="the hop failed"):
+        model(mx.array(PROMPT[:1]), cache=model.make_cache())
+    assert seen == [split, split] and memory.bound_split() is None
 
 
 def test_install_takes_only_a_split_whose_hops_match_its_plan(follower):
@@ -150,7 +176,7 @@ def test_a_forward_or_a_request_cache_op_the_follower_cannot_place_breaks_the_sp
     with pytest.raises(ClusterRemoteError) as e:
         row.filter([0])
     assert e.value.status == Status.E_NOT_FOUND and "E_NOT_FOUND" in h.broken
-    assert split.broken.startswith("beta: ")
+    assert split.broken == h.broken and split.broken.count("beta") == 1
 
     model2, split2, h2 = _split(SimpleNamespace(**{**vars(f), "link": f.a.link_to(f.b)}))
     caches = model2.make_cache()
@@ -189,7 +215,7 @@ def test_a_forward_reply_that_is_not_the_segments_output_closes_the_link(what):
     seg = hop.Hop(link, 1, 2, 4)
     with pytest.raises(ClusterProtocolError):
         seg.run(h, {}, None)
-    assert link.closed_with and seg.broken == link.closed_with
+    assert link.closed_with and seg.broken == f"beta: {link.closed_with}"
     ok = hop.Hop(_Reply([good]), 1, 2, 4)
     out, carry = ok.run(h, {}, None)
     assert out.shape == h.shape and carry == {} and ok.broken is None
@@ -289,3 +315,46 @@ def test_a_forward_that_runs_long_sends_continue_frames(follower, monkeypatch):
                            on_continue=on_continue)
     assert states and set(states) == {P.STATE_RUNNING} and len(reply.tensors) == 1
     assert entry.busy == 0
+
+
+def test_a_link_that_drops_mid_forward_ends_in_one_line_with_no_traceback(
+        follower, monkeypatch, caplog):
+    """The coordinator leaves while the follower runs a FORWARD: the
+    follower's next CONTINUE fails, and its session ends with one line."""
+    from gmlx.cluster import host as host_mod
+
+    f = follower
+    mid = _entry_tests._load(f).model
+    (entry,) = _segments(f.pool)
+    failed = threading.Event()
+    run, forward = host_mod.SegmentHost.run, host_mod.SegmentHost.forward
+
+    def spied(self, fn, *, phase=None, tick=None):
+        def t():
+            try:
+                return tick()
+            except BaseException:
+                failed.set()
+                raise
+        return run(self, fn, phase=phase, tick=t if tick is not None else None)
+
+    def held(self, *a, **kw):
+        assert failed.wait(60)
+        return forward(self, *a, **kw)
+    monkeypatch.setattr(host_mod.SegmentHost, "run", spied)
+    monkeypatch.setattr(host_mod.SegmentHost, "forward", held)
+    monkeypatch.setattr(host_mod, "CONTINUE_EVERY_S", 0.05)
+
+    def leave(state, nbytes):
+        raise RuntimeError("the caller left")
+    with caplog.at_level(logging.INFO, logger="gmlx.cluster"):
+        with pytest.raises(RuntimeError, match="the caller left"):
+            f.link.request(Op.FORWARD, model=mid, tensors=[_hidden((1, 3, 64))],
+                           on_continue=leave)
+        f.b.settle()
+    assert failed.is_set() and entry.busy == 0
+    lines = [r for r in caplog.records if r.name.startswith("gmlx.cluster")]
+    assert [r.exc_info for r in lines] == [None] * len(lines)
+    about = [r.getMessage() for r in lines
+             if "ended" in r.getMessage() or "failed" in r.getMessage()]
+    assert len(about) == 1 and "ended" in about[0], about

@@ -144,7 +144,7 @@ def test_a_batch_with_a_join_and_a_filter_runs_as_the_whole_model(split_env, fam
         return outs
 
     _same(run(env.ref), run(env.head), "batch")
-    assert memory.bound_split() is env.split
+    assert memory.bound_split() is None
 
 
 @pytest.mark.parametrize("fam,cut,dt", _cases(every_cut=False))

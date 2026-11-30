@@ -55,7 +55,7 @@ from dataclasses import dataclass, field
 from typing import Any, Callable
 
 from . import protocol
-from .errors import ClusterRefusal, Status
+from .errors import ClusterLinkError, ClusterRefusal, Status
 from .link import CONTINUE_EVERY_S
 from .memory import ANY
 from .protocol import Flag, Frame, Op
@@ -1164,7 +1164,9 @@ class Hosting:
         except SegmentGone:
             raise SegmentOpError(Status.E_EVICTED,
                                  "the segment was evicted from this Mac") from None
-        except SegmentOpError:
+        except (SegmentOpError, ClusterLinkError):
+            # A link that drops mid-forward ends its session, which logs one
+            # line for it.
             raise
         except Exception as e:
             raise _op_failure(Op.FORWARD, e) from e

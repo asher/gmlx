@@ -138,3 +138,25 @@ def test_a_node_reports_its_own_headroom_whatever_split_its_thread_runs(bound, m
     bound(_Split([("beta", 1.0, 5)]))
     report = _on_other_thread(memory.node_memory_report)
     assert report["headroom_bytes"] > 1e9 and set(report) == {"headroom_bytes", "wired_bytes"}
+
+
+def test_a_split_models_prefill_sizing_reads_its_followers_and_lets_go_after(monkeypatch):
+    """A prefill chunk of a split model runs on every Mac of the split, so
+    its sizing reads the followers' headroom; the thread is bound to the
+    split only while it sizes the chunk."""
+    split = _Split([("beta", 1.0, 1e6)])
+    seen = []
+
+    def size_chunk(model, profile, base, depth, cols, cut, rows, request=None):
+        seen.append((memory.bound_split(), pd.split_headroom_bytes()))
+        return base, base, False
+    monkeypatch.setattr(pd, "size_chunk", size_chunk)
+    monkeypatch.setattr(pd, "_enabled", lambda: True)
+    monkeypatch.setattr(pd, "headroom_bytes", lambda: 10e9)
+    monkeypatch.setattr(pd, "resolve_score_profile", lambda model, cache: None)
+    batch = SimpleNamespace(prefill_step_size=512, prompt_cache=[], _inputs_embeds=None,
+                            model=SimpleNamespace(_model=SimpleNamespace(_gmlx_split=split)))
+    assert pd.decayed_for_batch(batch) == 512
+    batch.model = SimpleNamespace()
+    assert pd.decayed_for_batch(batch) == 512
+    assert seen == [(split, 1e6), (None, 10e9)] and memory.bound_split() is None

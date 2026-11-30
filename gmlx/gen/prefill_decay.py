@@ -101,7 +101,9 @@ from typing import Callable, NamedTuple, Optional
 
 import mlx.core as mx
 
+from gmlx.cluster.memory import bound as cluster_bound
 from gmlx.cluster.memory import floor as cluster_floor
+from gmlx.cluster.memory import split_of as cluster_split_of
 from gmlx.device import cpu_default_device, metal_value
 from gmlx.envflags import env_bool, env_float, env_int
 from gmlx.upstream.patching import link
@@ -1350,10 +1352,13 @@ def decayed_for_batch(batch) -> int | None:
     # when the last chunk and the last token run as one.
     cols = None if embeds is None else (
         lambda: embeds.shape[1] - (0 if _folds(batch) else 1))
-    step, run_base, ticked = size_chunk(
-        batch.model, profile, base, depth, cols,
-        lambda s: _cut_chunk(batch, s), prompt_rows(batch),
-        request=lambda b: batch_request_step(batch, b))
+    # A split model's chunk runs on every Mac of the split: its caps read
+    # the followers' headroom too.
+    with cluster_bound(cluster_split_of(batch.model)):
+        step, run_base, ticked = size_chunk(
+            batch.model, profile, base, depth, cols,
+            lambda s: _cut_chunk(batch, s), prompt_rows(batch),
+            request=lambda b: batch_request_step(batch, b))
     global _LAST_STEP
     _LAST_STEP = int(step or 0)
     if env_bool("GMLX_PREFILL_DECAY_LOG", False):

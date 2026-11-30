@@ -18,8 +18,8 @@ whole model's forward, and leaves its ``__call__`` untouched:
   whose ``fused_greedy_decode``, where the model has one, is None, as that
   path runs every layer here.
 
-The thread a split model's forward runs on reads the followers' headroom
-through the memory hooks (``gmlx.cluster.memory``).
+While a split model's forward runs, its thread reads the followers'
+headroom through the memory hooks (``gmlx.cluster.memory.bound``).
 """
 from __future__ import annotations
 
@@ -61,7 +61,13 @@ class Split:
         keep = kwargs.pop("keep_last", None)
         adapter = self.adapter
         inputs, cache, kw = adapter.bind(trunk, args, kwargs)
-        memory.bind_thread(self)
+        with memory.bound(self):
+            out = self._run(trunk, adapter, inputs, cache, kw)
+        if keep and out.ndim == 3 and out.shape[1] > int(keep):
+            out = out[:, -int(keep):]
+        return out
+
+    def _run(self, trunk, adapter, inputs, cache, kw):
         c = self.local_end
         if cache is None:
             local, remote = None, [None] * len(self.hops)
@@ -87,10 +93,7 @@ class Split:
                                      f"{hop.start}-{hop.end}")
             h, carry = hop.run(h, carry, rc, carry_roles=self.spec.carry_roles,
                                phase=phase)
-        out = adapter.end(trunk, h, carry, kw)
-        if keep and out.ndim == 3 and out.shape[1] > int(keep):
-            out = out[:, -int(keep):]
-        return out
+        return adapter.end(trunk, h, carry, kw)
 
     def make_cache(self) -> list:
         local = self.adapter.make_cache(self.owner, 0, self.local_end)
@@ -116,10 +119,10 @@ class Split:
 
     @property
     def broken(self) -> str | None:
-        """Why a hop broke, or None."""
+        """Why a hop broke, naming its Mac, or None."""
         for hop in self.hops:
             if hop.broken:
-                return f"{hop.peer}: {hop.broken}"
+                return hop.broken
         return None
 
     @property

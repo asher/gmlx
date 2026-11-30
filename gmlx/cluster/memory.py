@@ -8,11 +8,11 @@ each follower. Two hooks read them, and neither changes a number without
 a split:
 
 - ``gmlx.gen.prefill_decay.split_headroom_bytes`` returns :func:`floor`
-  of this Mac's headroom: on the engine thread of a split model, the least
-  of it and the followers' headrooms; on every other thread, the local
-  figure. The prefill caps and the admission projection read it. The
-  governor reads ``headroom_bytes``, this Mac's alone, as it sheds and
-  evicts only here.
+  of this Mac's headroom: while a split model's forward or its prefill
+  sizing runs on the thread (:func:`bound`), the least of it and the
+  followers' headrooms; otherwise the local figure. The prefill caps and
+  the admission projection read it. The governor reads
+  ``headroom_bytes``, this Mac's alone, as it sheds and evicts only here.
 - ``gmlx.serve.memory.project_admission`` passes its projection through
   :func:`worst_node`, which prices each follower's share of the new KV
   against that follower's headroom and returns the Mac with the least
@@ -41,6 +41,7 @@ without a cluster.
 """
 from __future__ import annotations
 
+import contextlib
 import logging
 import sys
 import threading
@@ -69,23 +70,40 @@ def node_memory_report() -> dict:
 
 
 def bind_thread(split) -> None:
-    """The calling thread runs ``split``'s engine: its :func:`floor`
-    counts that split's followers from now on."""
+    """Bind ``split`` to the calling thread: its :func:`floor` counts that
+    split's followers until the binding is given back (:func:`bound`)."""
     _tl.split = weakref.ref(split)
 
 
+@contextlib.contextmanager
+def bound(split):
+    """Bind ``split`` to the calling thread for the block, and give back
+    what was bound before in a finally, the block raising or not. A split
+    model's forward and its prefill sizing run so. None binds nothing."""
+    if split is None:
+        yield
+        return
+    prev = getattr(_tl, "split", None)
+    bind_thread(split)
+    try:
+        yield
+    finally:
+        _tl.split = prev
+
+
 def bound_split():
-    """The split model whose engine runs on this thread, or None. A split
-    that has closed is left out by the hooks."""
+    """The split model bound to this thread (its forward or its prefill
+    sizing runs here), or None. A split that has closed is left out by the
+    hooks."""
     ref = getattr(_tl, "split", None)
     split = ref() if ref is not None else None
     return split
 
 
 def floor(local):
-    """``local``, this Mac's headroom, or on the engine thread of a split
-    model the least of it and each follower's last reported headroom.
-    None stays None."""
+    """``local``, this Mac's headroom, or while a split model is bound to
+    this thread the least of it and each follower's last reported
+    headroom. None stays None."""
     _tl.local = local
     if local is None:
         return None
