@@ -47,6 +47,12 @@ def _sheddable(e: _Entry) -> bool:
             and not e.pinned)
 
 
+def _names(entries) -> str:
+    """The segments ``entries`` by file and layer range, for a log line."""
+    return ", ".join(f"{os.path.basename(str(e.model_path))} layers "
+                     f"{e.cache_key[3]}-{e.cache_key[4]}" for e in entries)
+
+
 def _peer_room(e: _Entry) -> bool:
     """Whether a segment's load may count ``e`` as room: any idle entry
     that is not pinned, this Mac's own models too. Idle segments go
@@ -139,8 +145,7 @@ class _Segments:
                 return 0
             self._drain_held += incoming
             self._publish()
-        names = ", ".join(f"{os.path.basename(str(e.model_path))} layers "
-                          f"{e.cache_key[3]}-{e.cache_key[4]}" for e in drain)
+        names = _names(drain)
         _log.info("draining %d busy segment(s) of other Macs to fit %.1f GB "
                   "of %s: %s", len(drain), incoming / 1e9,
                   os.path.basename(str(model_path)), names)
@@ -240,8 +245,7 @@ class _Segments:
             sizes = [(e, e.tearing) for e in taken]
             self._shed_tearing += got
             self._publish()
-        names = ", ".join(f"{os.path.basename(str(e.model_path))} layers "
-                          f"{e.cache_key[3]}-{e.cache_key[4]}" for e in taken)
+        names = _names(taken)
         _log.info("memory governor: evicting %d idle segment(s) of other "
                   "Macs, %.1f GB: %s", len(taken), got / 1e9, names)
         for e, n in sizes:

@@ -11,12 +11,13 @@ from typing import Any, Callable
 
 import gmlx.load.loadlog as loadlog
 
-from .capacity import DrainDeferred, _defer
+from .capacity import DrainDeferred, LoadDeferred, _defer
 from .residency_build import _clear_table_step
 from .residency_footprint import (_decode_feeder_of, _gguf_footprint_bytes,
                                   _plain_footprint, _prefill_feeder_of,
                                   _ring_room, _streaming_footprint,
                                   text_adapter_bytes)
+from .residency_segment import _names
 from .residency_types import (IMAGE_KIND, SEGMENT_KIND, STORE, VIDEO_KIND,
                               ModelBusyError, _STOCK_IMAGE_KINDS,
                               _WORKER_KINDS, _WORKER_ORDER, _Drained, _Entry,
@@ -372,18 +373,31 @@ class _PoolCore:
         """The install streamed less than the header predicted, so the
         entry holds more than the budget admitted. Evict for the new price
         as for any build; when only pinned or busy models remain and it
-        cannot fit, unload the new model and defer the request. Evicted
-        image pipelines go to ``released`` for the caller to release
-        outside the build lock."""
+        cannot fit, unload the new model and defer the request. The busy
+        segments other Macs placed here that would make the room drain
+        first, as for a load, so a retry finds it. Evicted image
+        pipelines go to ``released`` for the caller to release outside
+        the build lock."""
         torn: list = []
         try:
             try:
                 with self._lock:
                     # The build counts at its new price once, in this hold.
                     self._building = 0
-                    self._evict_for_room(entry.footprint,
-                                         model_path=model_path,
-                                         streaming=True, torn=torn)
+                    try:
+                        self._evict_for_room(entry.footprint,
+                                             model_path=model_path,
+                                             streaming=True, torn=torn)
+                    except LoadDeferred:
+                        drain = self._drain_for(entry.footprint)
+                        if drain:
+                            self._publish()
+                            _log.info(
+                                "draining %d busy segment(s) of other Macs "
+                                "for the retry of %s at %.1f GB: %s",
+                                len(drain), os.path.basename(str(model_path)),
+                                entry.footprint / 1e9, _names(drain))
+                        raise
                     self._building = entry.footprint
                     self._publish()
             finally:

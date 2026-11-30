@@ -7,6 +7,7 @@ import threading
 import time
 from typing import NamedTuple
 
+from .residency_segment import _names
 from .residency_types import (SEGMENT_KIND, STORE, LoraRefused, _WORKER_NAMES,
                               _WORKER_ORDER, _WORKER_WORDS, _log, _mine,
                               _owner_kind, _victim_order, gb)
@@ -498,9 +499,7 @@ class _LoraTurn:
             self._publish()
             _log.info("draining %d busy segment(s) of other Macs to fit "
                       "%.1f GB for %s: %s", len(new), need / 1e9, subject,
-                      ", ".join(f"{os.path.basename(str(e.model_path))} "
-                                f"layers {e.cache_key[3]}-{e.cache_key[4]}"
-                                for e in new))
+                      _names(new))
         return drain
 
     def _late_503(self, owner, need: int, subject: str, retry: int, head,

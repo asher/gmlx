@@ -1861,6 +1861,30 @@ def test_a_build_repriced_up_beside_a_busy_model_defers(monkeypatch):
                      build_spec=SimpleNamespace(stream="experts"))
     assert torn == ["a"]
     assert list(pool._entries) == [("b", None, "auto")]
+    assert not pool._entries[("b", None, "auto")].draining
+
+
+def test_a_build_repriced_up_beside_a_busy_segment_drains_it_and_defers(
+        monkeypatch):
+    """The refit defers for bytes only a busy segment another Mac placed
+    here holds: that segment is marked draining, so a retry finds the
+    room, as a load that drains finds it."""
+    import pytest
+
+    from gmlx.serve.capacity import LoadDeferred
+    from gmlx.serve.residency import SEGMENT_KIND, _Entry
+
+    pool, _tables, torn = _repriced_up(monkeypatch, busy=1)
+    del pool._entries[("b", None, "auto")]
+    key = ("b", None, SEGMENT_KIND, 2, 4)
+    seg = _Entry(cache_key=key, model_path="b", footprint=160 * GB, busy=1,
+                 kind=SEGMENT_KIND)
+    pool._entries[key] = seg
+    with pytest.raises(LoadDeferred, match="does not fit the"):
+        pool.acquire("a", None, "auto",
+                     build_spec=SimpleNamespace(stream="experts"))
+    assert torn == ["a"] and seg.draining
+    assert list(pool._entries) == [key]
 
 
 def test_a_build_repriced_up_releases_an_evicted_image_off_the_lock(
