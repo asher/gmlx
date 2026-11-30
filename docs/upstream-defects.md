@@ -46,6 +46,17 @@ print(mx.addmm(mx.contiguous(c), a, b).reshape(-1))  # GPU: [3, 10, 17]
   of one output over a column of a wider array and an image LoRA band of one output column
   against a float64 sum, and it holds that a wider c reaches the stock op as the same array.
 
+## mlx 0.32.5 changes that are not defects
+
+Changes of mlx 0.32.5 that move results without making them wrong. gmlx guards none of them.
+
+- `mx.addmm`, and so a Linear with a bias, adds the bias in float32 on its gemv and GEMM paths
+  and rounds once. mlx 0.32.3 rounded twice. bfloat16 and float16 goldens of a Linear with a
+  bias can move. The gpt-oss MoE router is such a layer: in a raw greedy decode of gpt-oss-20b
+  it flips an exact bfloat16 logit tie at step 4, and one side of the tie runs into a loop of
+  " ..." that the model itself predicts. `tests/gen/test_long_context.py` decodes gpt-oss and
+  beam from a chat turn for that reason.
+
 ## `mx.pad` misplaces its input past 2^31 output elements on the GPU
 
 - Dependency: mlx 0.32.3, which mlx-kquant 0.5 pins, measured on GPU streams. 0.32.4 has the same
