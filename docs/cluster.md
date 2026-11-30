@@ -55,6 +55,11 @@ and for each paired Mac whether it answers, with its chip, RAM, gmlx
 version and the round trip over the cable. A paired Mac answers only while
 a gmlx process there holds the cluster port.
 
+When a Mac takes the connection over a link-local address, such as the
+Thunderbolt Bridge's, and never answers, `pair` and `status` add a hint:
+macOS Local Network permission may be off for the app that runs gmlx.
+Turn it on in System Settings, Privacy and Security, Local Network.
+
 To forget a Mac, remove it by name on each side:
 
 ```sh

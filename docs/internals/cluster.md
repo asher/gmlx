@@ -115,9 +115,12 @@ So a node that has not proved the key learns this Mac's name and
 protocol, never its versions, chip or RAM. A pairing is stored only once
 both sides have passed the checks: the listener stores it after its own
 check and before its OK, and the joining Mac after that OK. A store that
-fails on the listener is refused with `E_INTERNAL`, and the waiting
-`gmlx cluster pair` prints why; an OK that does not go out takes the
-store back. A string field of a peer is cut to 200 characters, and each
+fails on the listener is refused with `E_INTERNAL` and its reason, which
+the waiting `gmlx cluster pair` prints too, whether its own listener or
+another process's took the pairing. An OK that does not go out takes the
+store back in one write, while the store still holds that key: the
+record it replaced returns, or with none the new one goes. A string
+field of a peer is cut to 200 characters, and each
 character in it that is not printable, such as a newline or an escape,
 is logged and printed as its backslash escape. The same holds for the
 error text of a peer's reply, cut to 1000 characters. RAM that is not a
@@ -141,7 +144,14 @@ node id. Both prove it as above. The key each keeps is an HMAC of that key
 over both nonces, so the code itself never leaves either Mac. When the
 cluster port on the waiting Mac is held by another gmlx process, `gmlx
 cluster pair` writes the derived key to `pending.json` for that listener,
-with its expiry, and reads the result back from the peer store.
+with its expiry. The listener that takes it writes the outcome into the
+same document, the node id it paired or why the store failed, and the
+command prints that and removes the document. A listener writes only to
+the document that holds the key it used, and a pairing with its own code
+leaves the document alone, so a second waiting `gmlx cluster pair` keeps
+its code. When the outcome cannot be written, the document is removed,
+so the code is never taken twice, and the command says the listener's
+log has the reason.
 
 ## Deadlines
 
@@ -170,9 +180,10 @@ deadline. Once a frame starts, each gap between its bytes is held to
 `E_PROTO` and `E_EVICTED` also close the link.
 
 The thread inside a request owns the link's socket. `Link.close` from
-another thread shuts the socket down, which ends that request, and the
-socket closes once the request lets go; the listener evicts and stops
-its connections the same way. No thread closes a socket another thread
+another thread shuts the socket down, which ends that request with an
+error that carries the reason `close` was given, and the socket closes
+once the request lets go; the listener evicts and stops its connections
+the same way. No thread closes a socket another thread
 is waiting on, so a descriptor number reused by a later connection never
 reaches a waiting receive.
 
@@ -185,7 +196,7 @@ each written atomically at mode 0600 under a file lock:
 |------|-------|
 | `node.json` | This Mac's node id, made on first use |
 | `peers.json` | One record per paired Mac: node id, name, key, last address and port |
-| `pending.json` | A pairing waiting for a listener in another process |
+| `pending.json` | A pairing waiting for a listener in another process, then its outcome |
 
 A listener records the address each paired Mac last connected from, so
 `gmlx cluster status` finds it after its link-local address changes. An
