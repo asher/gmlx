@@ -2926,6 +2926,9 @@ def _dump_cfg_yaml(cfg: ServerCfg) -> str:
     models = {}
     for mid, m in d.pop("models").items():
         m.pop("id")
+        # The folder scan's mark on an mmproj it paired is no config key:
+        # the printed config names the mmproj as the config would.
+        m.pop("mmproj_paired", None)
         if m.pop("speculative_auto") and m.get("speculative"):
             m["speculative"] = "auto"
         m["adapters"] = [{"path": p, "strength": st} for p, st in m["adapters"]]

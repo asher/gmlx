@@ -319,6 +319,9 @@ def test_scan_pairs_sibling_mmproj(tmp_path, fake_classify):
     models = _scan(root)
     assert len(models) == 1                       # mmproj is a companion, not a model
     assert models[0].mmproj.endswith("mmproj-qwen3.6-27b-bf16.gguf")
+    # The scan paired it, not the config: a split under cluster: always
+    # drops it.
+    assert models[0].mmproj_paired
 
 
 def test_scan_skips_unsupported_arch(tmp_path, fake_classify):
@@ -787,7 +790,8 @@ def test_root_mmproj_pairs_into_every_quant_folder_of_one_model(
     assert sorted(os.path.basename(os.path.dirname(m.path)) for m in models) \
         == ["UD-IQ2_XXS", "UD-Q4_K_XL"]
     # the first projector in scan order wins, as beside a model
-    assert all(m.mmproj == str(root / "mmproj-BF16.gguf") for m in models)
+    assert all(m.mmproj == str(root / "mmproj-BF16.gguf") and m.mmproj_paired
+               for m in models)
 
 
 def test_root_mmproj_unpaired_when_a_quant_folder_holds_another_model(

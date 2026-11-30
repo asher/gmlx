@@ -576,6 +576,8 @@ class ModelCfg:
     # `@coding` means for this one model.
     profiles: dict = field(default_factory=dict)
     mmproj: str | None = None
+    # The folder scan paired the mmproj (pair_mmproj), not the config.
+    mmproj_paired: bool = False
     # Speech companion GGUF for a model that reads audio through one; False
     # turns off the one discovery would pair.
     asr: str | bool | None = None
@@ -1316,6 +1318,9 @@ class ResolvedModel:
     # ModelCfg.cluster (None = auto). Load-affecting: it decides whether the
     # model loads whole or as a split, and where the split cuts.
     cluster: Any = None
+    # The folder scan paired the mmproj, not the config: a split under
+    # cluster: always drops it rather than refuse the model.
+    mmproj_paired: bool = False
 
     def effective_adapters(self) -> tuple:
         """The adapters the resident entry serving this id carries: the
@@ -2226,6 +2231,7 @@ def resolve_model(
         speculative_auto=bool(model.speculative_auto),
         context_copy=model.context_copy,
         mmproj=resolve_path(model.mmproj, cfg.model_dirs),
+        mmproj_paired=bool(model.mmproj_paired and model.mmproj),
         asr=(resolve_path(model.asr, cfg.model_dirs)
              if isinstance(model.asr, str) else None),
         no_asr=model.asr is False,

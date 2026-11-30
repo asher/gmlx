@@ -1646,6 +1646,7 @@ def _emit_dir(classified, spec, used_ids, out, *, configured=None,
                 for tgt in _mmproj_targets(mm, made):
                     if tgt.mmproj is None:
                         tgt.mmproj = mm.path
+                        tgt.mmproj_paired = True
                 if old_mm:
                     # Quiet when the call above said why already, or when
                     # an entry here names an mmproj: the user chose.
@@ -1944,6 +1945,7 @@ def _pair_parent_mmproj(by_dir, made, configured, mmproj_pairs) -> None:
                     mmproj_pairs.setdefault(mc.id, mm.path)
                 else:
                     mc.mmproj = mm.path
+                    mc.mmproj_paired = True
 
 
 def _configured_in_dir(dirpath: str, configured) -> list:
