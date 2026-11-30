@@ -79,6 +79,13 @@ def test_a_listener_told_to_bind_a_wildcard_stays_off(make_node, caplog):
     assert len(caplog.records) == 1
 
 
+@pytest.mark.parametrize("host", ["0.0.0.0", "::", ""])
+def test_a_listener_given_a_wildcard_address_stays_off(make_node, host):
+    lst = Listener(make_node("alpha").home, name="alpha", port=0, addresses=[LOOPBACK, host])
+    assert lst.start() is False
+    assert not lst.active and lst.addresses == [] and "every network" in lst.refusal
+
+
 @pytest.mark.skipif(sys.platform != "darwin", reason="IP_BOUND_IF is a macOS option")
 @pytest.mark.parametrize("host, level, opt", [
     (LOOPBACK, socket.IPPROTO_IP, IP_BOUND_IF), ("::1", socket.IPPROTO_IPV6, IPV6_BOUND_IF)])

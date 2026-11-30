@@ -174,6 +174,11 @@ class Listener:
         if self.active:
             return True
         if self._want is not None:
+            why = next((w for w in map(discovery.wildcard_refusal, self._want) if w), None)
+            if why is not None:
+                self.refusal = f"{why}; the cluster is off in this process"
+                _log.warning(self.refusal)
+                return False
             want = [(h, None) for h in self._want]
         else:
             try:
