@@ -240,7 +240,7 @@ class SegmentHost:
         # Each layer's weights are read in turn, so the LOAD's count rises
         # as they are.
         for i in spec.segment.layers:
-            arrays = [v for _, v in tree_flatten(trunk.layers[i].parameters())]
+            arrays = list(dict(tree_flatten(trunk.layers[i].parameters())).values())
             mx.eval(arrays)
             spec.progress.nbytes += sum(int(a.nbytes) for a in arrays)
         self.model, self.adapter = model, adapter
@@ -424,8 +424,9 @@ def _size(caches) -> int:
     for c in caches:
         fn = getattr(c, "size", None)
         if callable(fn):
+            got: Any = fn()
             try:
-                n = max(n, int(fn()))
+                n = max(n, int(got))
             except (TypeError, ValueError):
                 pass
     return n
