@@ -21,6 +21,11 @@ layers stay loaded for SEGMENT_KEEP_S, so a link that comes back skips
 the reload. The last link's UNLOAD unloads it once no build of this
 Mac's holds the build lock. An evicted segment answers its link's next
 op E_EVICTED, which closes the link.
+
+A load of this Mac's own that needs a busy segment's room drains it
+(``gmlx.serve.residency_segment``): every reply on its links carries
+DRAINING, a LOAD of its range is refused E_NO_ROOM, and it is torn down
+the moment its last live cache goes.
 """
 from __future__ import annotations
 
@@ -516,6 +521,7 @@ class Hosting:
             listener.handle(op, self._serve)
         listener.on_session_end(self._end)
         listener.stat_provider = self.stat
+        listener.reply_flags = self._reply_flags
 
     # Dispatch.
 
@@ -531,6 +537,17 @@ class Hosting:
         except SegmentOpError as e:
             return req.reply(status=e.status,
                              meta={"error": f"{self.listener.name}: {e.message}"})
+
+    def _reply_flags(self, s) -> int:
+        """DRAINING while a segment the link of ``s`` loaded drains for a
+        load of this Mac's own, until its teardown ends."""
+        with self._lock:
+            link = self._links.get(s)
+        if link is None:
+            return 0
+        if any(e.draining and not e.gone.is_set() for e in list(link.models.values())):
+            return Flag.DRAINING
+        return 0
 
     def _link(self, s) -> _Link:
         with self._lock:
@@ -553,6 +570,11 @@ class Hosting:
                     f"this link holds layers {spec.start}-{spec.end} of "
                     f"{os.path.basename(spec.path)}; a link carries one range"))
             if not entry.segment.stopped:
+                if entry.draining:
+                    raise SegmentOpError(Status.E_NO_ROOM, (
+                        f"layers {spec.start}-{spec.end} of "
+                        f"{os.path.basename(spec.path)} on this Mac are draining "
+                        "for a load of its own"))
                 return self._loaded(req, mid, spec)
         path = self.resolve(identity, name)
         if path is None:
@@ -604,7 +626,8 @@ class Hosting:
         try:
             while not done.wait(CONTINUE_EVERY_S):
                 s.conn.send(protocol.continue_frame(req, spec.progress.state,
-                                                    spec.progress.nbytes),
+                                                    spec.progress.nbytes,
+                                                    flags=self._reply_flags(s)),
                             deadline=None, stall_s=stall)
         except BaseException:
             done.wait()

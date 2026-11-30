@@ -341,6 +341,62 @@ def test_an_evicted_segment_answers_evicted_and_its_link_closes(follower):
     f.b.settle()
 
 
+def test_a_draining_segment_says_so_on_its_links_replies_and_goes_with_its_last_live_cache(
+        follower):
+    """This Mac's own load needs the room of a segment with a live request
+    cache, so the segment drains. Every reply on its link carries
+    DRAINING, a refusal's and STAT's too; a link without it hears none.
+    A LOAD of its range is refused no room on either link. It goes once
+    the live cache is freed, the load lands, and the link's next op hears
+    the segment was evicted."""
+    f = follower
+    f.pool._budget = 5 * GB
+    f.pool.drain_wait_s = 60             # a guard: the drain ends when the cache does
+    mid = _load(f, kv=4 * GB).model
+    live = f.link.request(Op.CACHE_MAKE, model=mid, meta={}).meta["handle"]
+    (seg,) = _segments(f.pool)
+    _fill(seg, live)
+    f.link.ping()
+    assert not f.link.draining
+    marked = threading.Event()
+    f.pool._seam = lambda name: marked.set() if name == "draining" else None
+    box: dict = {}
+    t = threading.Thread(target=lambda: box.update(out=f.pool.acquire("/own.gguf", None, "auto")),
+                         daemon=True)
+    t.start()
+    assert marked.wait(60) and seg.draining
+    for ask in (f.link.ping, f.link.stat,
+                lambda: f.link.request(Op.CACHE_CLONE, handle=live, meta={"snapshot": True})):
+        f.link.draining = False
+        ask()
+        assert f.link.draining
+    assert f.link.stat().meta["segments"][0]["draining"] is True
+    for ask, status in ((lambda: _load(f), Status.E_NO_ROOM),
+                        (lambda: f.link.request(Op.FORWARD, model=mid), Status.E_REFUSED),
+                        (lambda: f.link.request(Op.LEDGER), Status.E_REFUSED)):
+        f.link.draining = False
+        with pytest.raises(ClusterRemoteError) as e:
+            ask()
+        assert e.value.status == status and f.link.draining and not f.link.closed
+    other = f.a.link_to(f.b)
+    with pytest.raises(ClusterRemoteError) as e:
+        _load(f, link=other)
+    assert e.value.status == Status.E_NO_ROOM and "draining" in e.value.message
+    assert not other.draining
+    other.bye()
+    assert t.is_alive() and not seg.gone.is_set()
+    f.link.queue_free(live)
+    f.link.ping()                        # after the free
+    assert seg.gone.wait(60)
+    t.join(60)
+    assert not t.is_alive() and resident(f.pool) == {"/own.gguf"}
+    f.pool.release(box["out"])
+    with pytest.raises(ClusterRemoteError) as e:
+        f.link.request(Op.CACHE_MAKE, model=mid, meta={})
+    assert e.value.status == Status.E_EVICTED and f.link.closed and not f.link.draining
+    f.b.settle()
+
+
 def test_an_op_queued_on_the_segments_thread_holds_it(follower, monkeypatch):
     """A MAKE waiting behind another op on the segment's thread has made
     no cache yet; it holds the segment from its arrival, so no evictor

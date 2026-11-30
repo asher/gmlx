@@ -65,6 +65,8 @@ _CLAIM_REFUSALS = {"taken": "another Mac took the pairing code first",
 StatProvider = Callable[[], "tuple[dict, protocol.Stats]"]
 # handler(session, frame) -> reply frame, or None for a NO_REPLY op.
 Handler = Callable[["Session", Frame], "Frame | None"]
+# flags(session) -> the flags every reply on the session carries.
+ReplyFlags = Callable[["Session"], int]
 
 
 def _is_address(text: str) -> bool:
@@ -161,6 +163,9 @@ class Listener:
         self.transport = transport or TcpTransport()
         self._want = addresses
         self.stat_provider = stat_provider
+        # The flags every reply on a session carries besides its own: a
+        # host sets DRAINING while a segment of the session's drains.
+        self.reply_flags: ReplyFlags | None = None
         self.timeouts = timeouts or Timeouts()
         self.addresses: list[str] = []
         self.active = False
@@ -763,6 +768,9 @@ class Listener:
         _log.warning("cluster: did not take back the pairing with %s: %s", rec.name, left)
         return left
 
+    def _flags(self, s: Session) -> int:
+        return 0 if self.reply_flags is None else int(self.reply_flags(s))
+
     def _serve_session(self, s: Session) -> None:
         conn = s.conn
         stall = self.timeouts.timeout_s
@@ -778,21 +786,24 @@ class Listener:
             if op == Op.BYE:
                 return
             if op == Op.PING:
-                self._send(conn, req.reply())
+                self._send(conn, req.reply(flags=self._flags(s)))
                 continue
             if op == Op.STAT:
-                self._send(conn, self._stat_reply(req))
+                reply = self._stat_reply(req)
+                reply.flags |= self._flags(s)
+                self._send(conn, reply)
                 continue
             fn = self._handlers.get(op)
             if fn is None:
                 if not req.has(Flag.NO_REPLY):
                     self._send(conn, req.reply(
-                        status=Status.E_REFUSED,
+                        status=Status.E_REFUSED, flags=self._flags(s),
                         meta={"error": f"{protocol.op_name(op)} is not served by "
                                        f"{self.name}"}))
                 continue
             reply = fn(s, req)
             if reply is not None and not req.has(Flag.NO_REPLY):
+                reply.flags |= self._flags(s)
                 conn.send(reply, deadline=None, stall_s=stall)
                 if reply.status in CLOSING:
                     return               # the other end closes on it too
@@ -803,7 +814,7 @@ class Listener:
         h = big.header                   # a request that expects a reply
         _log.warning("cluster: %s sent %s; answered E_MEMORY", s.name, big)
         s.conn.send(Frame(op=h.op | protocol.REPLY, seq=h.seq, model=h.model,
-                          status=Status.E_MEMORY, handle=h.handle,
+                          status=Status.E_MEMORY, handle=h.handle, flags=self._flags(s),
                           meta={"error": f"{self.name}: {big}"}),
                     deadline=None, stall_s=stall)
 
