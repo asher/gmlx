@@ -135,10 +135,13 @@ def kvarn_unsupported(model) -> str | None:
     if not dims & set(HEAD_DIMS):
         shown = "/".join(str(d) for d in sorted(dims)) or "unknown"
         return f"head_dim {shown} (kvarn supports 128/256/512)"
-    from gmlx.cache.kv_policy import attention_sinks
+    from gmlx.cache.kv_policy import attention_sinks, attention_softcap
 
     if attention_sinks(model):
         return "attention sinks (the kvarn route has no sink term)"
+    if attention_softcap(model):
+        return ("attention logit softcap: the arch is not kvarn-capable (the "
+                "kvarn route has no softcap term)")
     return None
 
 

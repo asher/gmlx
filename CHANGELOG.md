@@ -60,6 +60,8 @@ adhere to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   batch failed or decoded wrong text, and a load no longer warns against it.
 - Gemma 2 models run with `--kv-bits` on the affine scheme, where the first
   step on the quantized cache failed with a type error.
+- Gemma 2 models with `--kv-quant-scheme kvarn` keep their KV in fp16 and
+  the load says why, where the first step failed.
 
 ## [0.5.8] - 2026-11-25
 

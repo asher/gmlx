@@ -531,6 +531,16 @@ def attention_sinks(model) -> bool:
                is not None for layer in getattr(lm, "layers", None) or [])
 
 
+def attention_softcap(model) -> bool:
+    """Whether any attention layer of ``model`` caps its scores with a
+    logit softcap (gemma 2). That attention builds its scores by hand from
+    what the cache returns, and the kvarn route has no softcap term."""
+    lm = getattr(model, "language_model", model)
+    return any(getattr(getattr(layer, "self_attn", None),
+                       "attn_logit_softcapping", None)
+               for layer in getattr(lm, "layers", None) or [])
+
+
 def attention_kv_decline(model) -> str | None:
     """Why this model's attention cannot read an affine-quantized cache, or
     None. The mlx-lm MLA attention (DeepSeek-V3, Kimi-K2) and the ones
