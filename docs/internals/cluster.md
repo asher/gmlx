@@ -27,7 +27,10 @@ peer store.
 | `memory.py` | The memory hooks of a split model, and the bytes this Mac holds for its peers, as the memory governor reads and frees them |
 | `placement.py` | `plan_split` and `plan_for`: which Mac holds which layers, and why |
 | `prepare.py` | `Splits` and `Prepared`: a cold load's split from its settings check to its remote segments, the back-off of a Mac and the one-coordinator claim |
-| `cli.py` | `gmlx cluster` |
+| `cli.py` | `gmlx cluster`, and the status and plan documents its routes answer too |
+| `ledger.py` | `HopLedger` and `stage_of`: each hop's stage times, their p50 and p95 per phase, and the CSV of `GMLX_CLUSTER_LOG` |
+| `routes.py` | The cluster's routes on a serving Mac, and the `cluster` section of `/v1/metrics` |
+| `_testnode.py` | A cluster node in a process of its own, for tests |
 
 ## Frames
 
@@ -291,12 +294,19 @@ without advertising.
 ## In a serving process
 
 `gmlx serve` starts the listener with the server when the cluster is on
-(`cluster.enabled`, else a peer paired, and `GMLX_CLUSTER` not `0`), and
-hosts on it the segments paired Macs place here
+(`cluster.enabled`, else a peer paired, `GMLX_CLUSTER` not `0`, and no
+`--no-cluster`), and hosts on it the segments paired Macs place here
 (`gmlx/serve/patches/cluster.py`). Its handlers are in place before the
 port opens. With `discover` on and `bind: thunderbolt`, it advertises the
 listener on the bridge. A port another process holds leaves the cluster
-off in this one, with one line. A LOAD's file is looked for by name in
+off in this one, with one line, and a `ServeNode` that waits for the
+port: a thread (`gmlx-cluster-port`) tries it again every `RETRY_S`
+(5 s), and once it binds, the node hands the pool its `Splits` and
+advertises, as a start that bound at once does. The thread runs only
+while the port is taken, and the server's shutdown ends it. The
+listener reads the bridge's addresses when it binds, so a cable
+connected after that is not listened on until the server restarts. A
+LOAD's file is looked for by name in
 `push_dir`, each `model_dirs` entry and the folder of each configured
 model, and taken only at the identity the LOAD names. Once the listener
 runs, the server hands the residency pool a `Splits` over the same peer
@@ -305,6 +315,19 @@ store and `cluster.drain_wait_s`, so its cold loads may split (see
 advert, then the listener, which ends every link and frees its caches,
 then the hosting, which unloads the segments left, and last takes the
 `Splits` back from the pool.
+
+The patch chain adds the cluster's routes (`gmlx/cluster/routes.py`),
+which read the node, why the cluster is off and the config through
+`patches.cluster.state()`, whether the cluster runs or not. `GET
+/v1/cluster` is `cli.status_doc` with the node's view over it, and
+reaches the peers only with `?check=1`. `POST /v1/cluster/plan` is
+`cli.plan_doc` for a configured model id. `POST /v1/cluster/pin` checks
+the pin as `plan --nodes --cuts` does, stores it in `Splits` by the
+file's real path, and evicts the model unless a request holds it.
+`Splits.prepare` reads a stored pin before the model's own pins and
+makes the split as under `always`. The runtime snapshot adds the node's
+view as `cluster`. A launch session socket refuses the four routes, as
+it does every route outside its list.
 
 ## Per-architecture contract
 
@@ -503,6 +526,29 @@ number without a split:
 `Split.remote_bytes()`, the followers' cache bytes, is a resident
 model's `remote_bytes` in `/v1/metrics`, never in this Mac's bytes.
 
+## Stage ledger
+
+Each `Hop` keeps a `HopLedger`. `Hop.run` reads `perf_counter_ns` at
+its start, after evaluating the hidden state and the carry, after making
+the request's tensors, at the send, at the reply and after its tensors
+become arrays, and `stage_of` makes a `Stage` of those and the reply's
+stats block. The follower's figures need no op of their own: the stats
+block of each FORWARD reply carries `t_recv_ns`, `t_send_ns`,
+`queue_ns` and `compute_ns`, on the follower's clock, and only their
+differences are used, so the two clocks need not agree. `wire_us` is
+`rtt_us` less `t_send_ns - t_recv_ns`. A request's first forward makes
+its caches with a `CACHE_MAKE` between the tensors and the send, which
+no field counts.
+
+The ledger keeps the last `KEEP` (1024) stages of each phase in a deque
+and counts every one; a phase other than `prefill` counts as `decode`.
+`summary()` gives the nearest-rank p50 and p95 of each field. The sink
+of `GMLX_CLUSTER_LOG` opens the file at the first stage after the
+variable is set, writes the header to a new or empty file, flushes each
+row, and follows the variable when it changes or goes. A file that
+cannot be written logs one warning and is left until the variable
+changes.
+
 ## Segments hosted here
 
 `Hosting` serves LOAD, UNLOAD, FORWARD and the cache ops on a follower's
@@ -538,7 +584,16 @@ populate has read them, and when none runs (the pages are resident, or
 `GMLX_RESIDENCY_WARM=0`), the count stands still while the loader works
 on the rest. The coordinator fails the LOAD once `timeout_s` passes
 without progress: a load that hangs, and also one whose stages after
-the populate take longer than that.
+the populate take longer than that. Each segment load logs its time and
+how long the count stood still at its end:
+
+```text
+cluster: layers 40-80 of Big-Model-Q4_K_M.gguf loaded in 31.20 s; the populate counted 41023012864 tensor bytes, and the count stood still for the last 2.10 s
+```
+
+`tests/cluster/test_two_process.py` records the two figures of a minted
+GGUF's segment, with the populate and with `GMLX_RESIDENCY_WARM=0`, and
+holds the time the count stood still under half of `timeout_s`.
 The reply's header model id names the segment on this link, and its meta
 has `model`, `start`, `end`, `weight_bytes` and `kv_bytes`. A second
 LOAD of the same range on a link gets the same id; a LOAD from another
@@ -985,4 +1040,7 @@ setting's line and refusal; `test_one_coordinator.py` each answer of
 `E_COORDINATOR`; `test_deadlines.py` the back-off and two Macs that each
 coordinate a model on the other; `test_split_failures.py` a broken
 split, an idle one, a follower out of memory and the teardown off the
-build lock.
+build lock; `test_ledger.py` the stage arithmetic and a real split's
+stages; `test_cluster_routes.py` the routes, a pin and the metrics;
+`test_two_process.py` a follower in a process of its own, at one row and
+at three, and the link error once it is killed.

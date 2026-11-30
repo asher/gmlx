@@ -124,7 +124,17 @@ models:
 `auto` splits a model only when it does not fit on this Mac, `never`
 keeps it on this Mac, and `always` splits it even when it fits.
 [`GMLX_CLUSTER`](env-vars.md#server) set to `0` turns the cluster off for
-one process, so a paired Mac runs alone.
+one process, so a paired Mac runs alone, and `gmlx serve --no-cluster`
+does the same for one server.
+
+The server holds the cluster port while it runs. When another gmlx
+process holds it, such as a second server or a `gmlx cluster pair` that
+waits for its code, the server runs without the cluster, says so in one
+line, and tries the port again every 5 s until it is free.
+
+The server listens on the addresses the Thunderbolt Bridge has when its
+cluster starts. Connect the cable before you start the server, or
+restart the server (`gmlx restart`) once the cable is in.
 
 ## When a model splits
 
@@ -184,6 +194,52 @@ last request ends, and the next request plans the split again. When a
 paired Mac runs out of memory running its layers, the step fails as one
 that runs out of memory on this Mac does: the server frees memory and
 runs the requests again, on the same split.
+
+## Watch a split
+
+The server answers four routes about its cluster, behind its API key:
+
+| Route | Answers |
+|-------|---------|
+| `GET /v1/cluster` | This Mac's settings and bridge, its paired Macs, its splits, the segments it holds for other Macs, the Macs it leaves out for now and the pins |
+| `POST /v1/cluster/plan` | The plan of `{"model": "big"}`, as `gmlx cluster plan --json` prints it. `ctx`, `width`, `nodes` and `cuts` work as the flags do. |
+| `POST /v1/cluster/pin` | Pin the Macs, the cuts or both of a model until the server stops |
+| `GET /v1/cluster/ledger` | Where the time of each hop of each split goes, for prefill and decode |
+
+`GET /v1/cluster` reaches each paired Mac for its state with `?check=1`
+only, as `gmlx cluster status` does. With the cluster off in this
+server, the routes answer `"enabled": false` and the reason, and a pin
+is refused.
+
+A pin takes the body of a plan, such as
+`{"model": "big", "nodes": ["studio", "laptop"], "cuts": [40]}`, and a
+pinned model splits at its next load as under `always`. The route
+unloads the model at once when no request runs on it. Otherwise it
+answers `"busy": true`, and the model keeps its split until it unloads.
+A body with neither `nodes` nor `cuts` drops the pin. A model under
+`cluster: never` takes no pin. A plan of a pinned model with neither
+in its body plans the pin.
+
+Each hop records the stages of every forward across it, in
+microseconds and bytes:
+
+| Field | Time or bytes of |
+|-------|------------------|
+| `local_us` | This Mac's layers before the hop |
+| `serialize_us` | The hidden state made into the request's tensors |
+| `rtt_us` | The request's round trip |
+| `follower_queue_us` | The wait on the other Mac for its layers' thread |
+| `follower_compute_us` | The other Mac's layers |
+| `wire_us` | The round trip less the other Mac's time from the request to the reply |
+| `deserialize_us` | The reply's tensors made into the hidden state |
+| `bytes_out`, `bytes_in` | The tensors sent and received |
+
+The ledger gives the count of the forwards of each phase, and the p50
+and p95 of each field over the last 1024. The `cluster` section of
+[`/v1/metrics`](capacity.md#live-metrics) carries the same figures, which
+Prometheus reads as `gmlx_cluster_*` series. With
+[`GMLX_CLUSTER_LOG`](env-vars.md#server) set to a file path, each
+forward appends its stages to that file as a CSV row.
 
 ## Security
 

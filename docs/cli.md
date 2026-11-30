@@ -129,6 +129,7 @@ These flags control the process:
 | `--log FILE` | `~/.cache/gmlx/server-<host>-<port>.log` | Write the background log here. Each start rotates the last one to `.1`. |
 | `--log-level LEVEL` | `info` | Set the log level to `critical`, `error`, `warning`, `info`, `debug` or `trace`. |
 | `--start-timeout S` | `40` | A background start waits this many seconds for readiness before it returns. |
+| `--no-cluster` | Off | Keep the [cluster](cluster.md) off in this server, as `GMLX_CLUSTER=0` does: no cluster port, and every model loads on this Mac. |
 
 `serve` has no `--api-key` flag. The key lives in the config, as
 [Address and authentication](config.md#address-and-authentication)
