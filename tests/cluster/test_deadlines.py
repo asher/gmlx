@@ -25,9 +25,11 @@ pytestmark = pytest.mark.host_gb(64)
 def ggufs(tmp_path_factory):
     folder = tmp_path_factory.mktemp("deadlines")
     out = []
-    for name in ("tiny.gguf", "other.gguf"):
+    # Two models, not two copies of one: a split is claimed by the file's
+    # identity, and a copy's would match.
+    for name, extra in (("tiny.gguf", ()), ("other.gguf", ("<x>",))):
         path = str(folder / name)
-        _mint_tiny_llama(path, q8_0=True, untied=True, layers=4)
+        _mint_tiny_llama(path, q8_0=True, untied=True, layers=4, extra_tokens=extra)
         out.append(path)
     return out
 
@@ -59,6 +61,7 @@ def test_a_down_peer_is_left_out_at_once_and_tried_again_after_a_doubling_back_o
     for _ in range(7):
         now[0] = t
         skipped: list = []
+        assert [p.name for p in splits._up(None, skipped)] == ["beta"] and skipped == []
         assert splits._reach(peer, skipped) is None
         assert skipped[0].startswith("beta is left out: down (")
         back = splits._down["beta"][2]
@@ -67,7 +70,7 @@ def test_a_down_peer_is_left_out_at_once_and_tried_again_after_a_doubling_back_o
         # when it is tried again.
         now[0] = t + back / 2
         skipped = []
-        assert splits._reach(peer, skipped) is None
+        assert splits._up(None, skipped) == []
         assert skipped == [f"beta is left out: down ({splits._down['beta'][1]}), tried "
                            f"again in {math.ceil(back / 2)} s"]
         t += back
