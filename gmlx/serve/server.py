@@ -1827,6 +1827,9 @@ def _add_serve_args(ap: argparse.ArgumentParser) -> None:
                     help="Serve a single positional model without the in-memory "
                          "prompt cache, which is on for it by default (config "
                          "mode: `server.cache.enabled`).")
+    ap.add_argument("--no-cluster", action="store_true",
+                    help="Keep the cluster off in this server, as GMLX_CLUSTER=0 does: "
+                         "no cluster port, and every model loads on this Mac.")
     ap.add_argument("--hf-source", default=None,
                     help="Processor/config override for a single VLM model (rarely "
                          "needed; the processor is synthesized from the GGUFs).")
@@ -2210,6 +2213,8 @@ def _bg_serve_args(a, cfg_path) -> list:
         out.append("--no-asr")
     if getattr(a, "no_prompt_cache", False):
         out.append("--no-prompt-cache")
+    if getattr(a, "no_cluster", False):
+        out.append("--no-cluster")
     if a.hf_source:
         out += ["--hf-source", a.hf_source]
     if a.speculative:
@@ -3623,7 +3628,7 @@ def _serve(cfg: ServerCfg, a, reload_fn) -> int:
     prepare_session_sockets(host, port)
     # Paired Macs reach this one on its cluster listener while it serves.
     from .patches.cluster import prepare_cluster
-    prepare_cluster(cfg)
+    prepare_cluster(cfg, off=bool(getattr(a, "no_cluster", False)))
 
     loop = "uvloop" if _has_uvloop() else "auto"
     uvicorn.run("gmlx._vendor.mlx_vlm.server:app", host=host, port=port, workers=1,

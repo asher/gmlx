@@ -24,6 +24,10 @@ the path it takes without a cluster and logs which Mac that is. A split
 that cannot be made leaves ``declined`` set, the build takes today's
 path, and the line says why; under ``always`` it is a ``ClusterRefusal``.
 
+A pin set at run time (:meth:`Splits.pin`, ``POST /v1/cluster/pin``)
+fixes the Macs, the cuts or both of a model's next loads, which then split
+as under ``always`` unless the model's setting is ``never``.
+
 One coordinator per model: while a split of a file is being made or
 built here, :meth:`Splits.building` names it, and the listener answers a
 peer's LOAD of the same file ``E_COORDINATOR`` when this Mac's node id is
@@ -170,6 +174,8 @@ class Splits:
         self._down: dict[str, tuple[float, str, float]] = {}
         self._building: dict[str, int] = {}
         self._said: set = set()
+        # Pins set at run time, by the file's real path.
+        self._pins: dict[str, Pins] = {}
 
     # The settings.
 
@@ -184,6 +190,9 @@ class Splits:
         policy = (getattr(setting, "split", None) or self.ccfg.split or "auto")
         if policy == "never":
             return None
+        pinned = self.pinned(model_path)
+        if pinned is not None:
+            policy = "always"
         why, drop_vision = kept_here(spec, env, policy)
         if why is not None:
             if policy == "always":
@@ -193,7 +202,8 @@ class Splits:
             self._say_once(model_path, why, f"cluster: {os.path.basename(model_path)} "
                            f"stays on this Mac if it does not fit: {why} keeps it on one Mac")
             return None
-        prep = Prepared(self, str(model_path), policy, Pins.of(setting), setting,
+        prep = Prepared(self, str(model_path), policy,
+                        pinned if pinned is not None else Pins.of(setting), setting,
                         drop_vision=drop_vision)
         if policy == "always":
             self.make(prep, None)
@@ -205,6 +215,38 @@ class Splits:
                 return
             self._said.add((model_path, key))
         _log.info(line)
+
+    # Pins set at run time.
+
+    def pin(self, model_path, pins: Pins | None) -> None:
+        """Fix the Macs and cuts of the next loads of ``model_path``, or
+        drop its pin for None."""
+        key = os.path.realpath(str(model_path))
+        with self._lock:
+            if pins is None:
+                self._pins.pop(key, None)
+            else:
+                self._pins[key] = pins
+
+    def pinned(self, model_path) -> Pins | None:
+        with self._lock:
+            return self._pins.get(os.path.realpath(str(model_path)))
+
+    def pins_view(self) -> list:
+        """Each pin set at run time: the file's name, its Macs and cuts."""
+        with self._lock:
+            pins = sorted(self._pins.items())
+        return [{"file": os.path.basename(k), "nodes": list(p.nodes), "cuts": list(p.cuts)}
+                for k, p in pins]
+
+    def down_view(self) -> list:
+        """Each paired Mac left out now: its name, why, and the seconds
+        until it is tried again."""
+        now = self._clock()
+        with self._lock:
+            down = sorted(self._down.items())
+        return [{"name": n, "why": why, "retry_in_s": round(max(0.0, until - now), 1)}
+                for n, (until, why, _back) in down if until > now]
 
     # One coordinator per model.
 

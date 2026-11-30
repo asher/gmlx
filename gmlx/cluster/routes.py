@@ -1,0 +1,323 @@
+"""The cluster's routes on a serving Mac, behind the server's API key as
+every route but ``/health`` is:
+
+- ``GET /v1/cluster``: this Mac's cluster settings, its Thunderbolt Bridge,
+  its paired Macs (reached for their state with ``?check=1``), the splits
+  it coordinates, the segments it holds for other Macs, the Macs it leaves
+  out for now and the pins set at run time. With the cluster off in this
+  process, ``enabled`` is false and ``reason`` says why.
+- ``POST /v1/cluster/plan``: the plan of a configured model, as
+  ``gmlx cluster plan --json`` prints it. The body names ``model`` and may
+  set ``ctx``, ``width``, ``nodes`` and ``cuts``; with neither of the last
+  two, a pin set at run time plans as the next load runs (``pinned``).
+- ``POST /v1/cluster/pin``: fix the Macs, the cuts or both of a configured
+  model's next loads, which then split as under ``cluster: always``, and
+  unload the model so the next request loads it so. A body with no
+  ``nodes`` and no ``cuts`` drops the pin.
+- ``GET /v1/cluster/ledger``: the stage ledger of each hop of each split
+  (``gmlx.cluster.ledger``).
+
+The ``cluster`` section of ``/v1/metrics`` is :func:`node_view`, present
+while the cluster runs.
+"""
+# No ``from __future__ import annotations``: FastAPI reads each route's
+# ``Request`` annotation, imported where the routes are made.
+import asyncio
+import importlib
+import logging
+import os
+
+_log = logging.getLogger(__name__)
+
+_APP = "gmlx._vendor.mlx_vlm.server.app"
+_FLAG = "_gmlx_cluster_route"
+
+__all__ = ["install", "ledger_view", "node_view", "split_view"]
+
+
+def _state():
+    from gmlx.serve.patches import cluster as serve_cluster
+
+    return serve_cluster.state()
+
+
+def _entries(node) -> list:
+    pool = node.pool
+    if pool is None:
+        return []
+    return [e for e in pool.figures.entries if getattr(e, "split", None) is not None]
+
+
+def _hop_view(hop, *, ledger: bool) -> dict:
+    view = {"peer": str(hop.peer), "start": hop.start, "end": hop.end,
+            "headroom_bytes": hop.headroom_bytes, "cache_bytes": int(hop.cache_bytes),
+            "broken": hop.broken, "draining": bool(hop.draining)}
+    if ledger:
+        view["ledger"] = hop.ledger.summary()
+    return view
+
+
+def split_view(entry, *, ledger: bool = True) -> dict:
+    """One split model this Mac coordinates: its Macs and cuts, its state
+    and each hop, with the hop's stage ledger when ``ledger``."""
+    split = entry.split
+    plan = split.plan
+    file = os.path.basename(str(entry.model_path))
+    return {"model": getattr(entry, "loaded_as", None) or file, "file": file,
+            "nodes": list(plan.nodes), "cuts": list(plan.cuts), "thin": bool(plan.thin),
+            "broken": split.broken, "draining": bool(split.draining or entry.draining),
+            "remote_bytes": split.remote_bytes(),
+            "hops": [_hop_view(h, ledger=ledger) for h in split.hops]}
+
+
+def node_view(node) -> dict:
+    """The running cluster of this server: where it listens, its splits,
+    the segments it holds for other Macs, the Macs it leaves out and the
+    pins set at run time."""
+    lst, splits = node.listener, node.splits
+    view = {"enabled": True, "name": node.name,
+            "node_id": splits.node_id if splits is not None else node.home.node_id(),
+            "listening": bool(lst.active), "port": lst.port,
+            "addresses": list(lst.addresses) if lst.active else []}
+    if node.waiting:
+        view["waiting"] = node.waiting
+    view["splits"] = [split_view(e) for e in _entries(node)]
+    view["segments"] = node.hosting.stat()[0]["segments"]
+    view["down"] = splits.down_view() if splits is not None else []
+    view["pins"] = splits.pins_view() if splits is not None else []
+    return view
+
+
+def ledger_view(node) -> dict:
+    """The stage ledger of each hop of each split this Mac coordinates."""
+    out = []
+    for e in _entries(node):
+        view = split_view(e, ledger=False)
+        view["hops"] = [{"peer": str(h.peer), "start": h.start, "end": h.end,
+                         **h.ledger.summary()} for h in e.split.hops]
+        out.append(view)
+    return {"splits": out}
+
+
+# The routes.
+
+def _error(status: int, message: str, err_type: str = "invalid_request_error"):
+    from fastapi.responses import JSONResponse
+
+    return JSONResponse(status_code=status,
+                        content={"error": {"message": message, "type": err_type}})
+
+
+def _authed(request) -> None:
+    importlib.import_module(_APP)._require_management_api_key(request)
+
+
+async def _body(request) -> dict:
+    """The request's JSON object; ValueError for anything else."""
+    import json
+
+    raw = await request.body()
+    try:
+        body = json.loads(raw or b"{}")
+    except ValueError:
+        raise ValueError("the body is not JSON") from None
+    if not isinstance(body, dict):
+        raise ValueError("the body is a JSON object")
+    return body
+
+
+def _int_or_none(body: dict, key: str) -> int | None:
+    v = body.get(key)
+    if v is None:
+        return None
+    if isinstance(v, bool) or not isinstance(v, int) or v < 1:
+        raise ValueError(f"{key} is a positive integer, got {v!r}")
+    return v
+
+
+def _pin_fields(body: dict) -> tuple:
+    """The body's ``nodes`` and ``cuts``: each a list, comma-separated
+    text or absent."""
+    from .cli import PinError
+
+    out = []
+    for key in ("nodes", "cuts"):
+        v = body.get(key)
+        if v is not None and not isinstance(v, (str, list)):
+            raise PinError(f"{key} is a list, got {v!r}")
+        out.append(v)
+    return tuple(out)
+
+
+def _model(body: dict):
+    """``(model id, path, cluster setting)`` of the body's configured
+    ``model``. ValueError for none; LookupError for one the config does
+    not serve."""
+    from gmlx.serve import bridge_vlm as serving
+
+    model = body.get("model")
+    if not isinstance(model, str) or not model.strip():
+        raise ValueError("model is required: a model id of the config")
+    try:
+        path, rm = serving.resolve_request_model(model)
+    except (KeyError, ValueError) as e:
+        raise LookupError(str(e).strip("'\"") or f"no model {model!r}") from None
+    if not str(path).endswith(".gguf"):
+        raise ValueError(f"{model} is not a GGUF, so it does not split")
+    return model, str(path), getattr(rm, "cluster", None)
+
+
+def _settings(cfg):
+    from gmlx.config import ClusterCfg
+
+    return getattr(cfg, "cluster", None) or ClusterCfg()
+
+
+def status(check: bool) -> dict:
+    """``GET /v1/cluster``."""
+    from .cli import status_doc
+    from .pairing import ClusterHome
+
+    node, off, cfg = _state()
+    ccfg = node.ccfg if node is not None else _settings(cfg)
+    home = node.home if node is not None else ClusterHome()
+    doc = status_doc(ccfg, home, check=check)
+    if node is None:
+        doc.update(enabled=False, reason=off or doc["reason"])
+        return doc
+    doc.update(node_view(node))
+    return doc
+
+
+def plan(body: dict) -> dict:
+    """``POST /v1/cluster/plan``."""
+    from .cli import plan_doc
+    from .pairing import ClusterHome
+
+    node, _off, cfg = _state()
+    model, path, setting = _model(body)
+    ccfg = node.ccfg if node is not None else _settings(cfg)
+    home = node.home if node is not None else ClusterHome()
+    nodes, cuts = _pin_fields(body)
+    # With neither in the body, a pin set at run time plans as the next
+    # load runs.
+    pinned = (node.splits.pinned(path) if nodes is None and cuts is None and node is not None
+              and node.splits is not None else None)
+    if pinned is not None:
+        nodes, cuts = list(pinned.nodes), list(pinned.cuts)
+    doc = plan_doc(model, path, setting, ccfg, home, ctx=_int_or_none(body, "ctx"),
+                   width=_int_or_none(body, "width"), nodes=nodes, cuts=cuts,
+                   flags=("nodes", "cuts"))
+    doc["pinned"] = pinned is not None
+    return doc
+
+
+class Refused(Exception):
+    """A request the cluster's state cannot take (409)."""
+
+
+def pin(body: dict) -> dict:
+    """``POST /v1/cluster/pin``."""
+    from gmlx.serve.residency_types import ModelBusyError
+
+    from .cli import check_pinned_nodes, plan_pins
+
+    node, off, _cfg = _state()
+    if node is None or node.splits is None:
+        raise Refused(f"the cluster is off in this process ({off or 'its port is taken'})")
+    model, path, setting = _model(body)
+    if (getattr(setting, "split", None) or node.ccfg.split) == "never":
+        raise Refused(f"{model} is cluster: never, so no pin applies to it")
+    pins, _forced = plan_pins(*_pin_fields(body), None, flags=("nodes", "cuts"))
+    check_pinned_nodes(pins, node.name, node.home.peers())
+    node.splits.pin(path, pins)
+    busy = False
+    evicted = False
+    try:
+        evicted = bool(node.pool.evict(path, ignore_retained=True))
+    except ModelBusyError:
+        busy = True
+    _log.info("cluster: %s %s%s", os.path.basename(path),
+              f"is pinned to {_pin_text(pins)}" if pins is not None else "has no pin",
+              "; it loads so once its requests end and it unloads" if busy else "")
+    return {"model": model, "file": os.path.basename(path),
+            "pin": None if pins is None else {"nodes": list(pins.nodes),
+                                              "cuts": list(pins.cuts)},
+            "evicted": evicted, "busy": busy}
+
+
+def _pin_text(pins) -> str:
+    parts = []
+    if pins.nodes:
+        parts.append(", ".join(pins.nodes))
+    if pins.cuts:
+        parts.append("cut at " + ", ".join(str(c) for c in pins.cuts))
+    return "; ".join(parts)
+
+
+def ledger() -> dict:
+    """``GET /v1/cluster/ledger``."""
+    node, off, _cfg = _state()
+    if node is None:
+        return {"enabled": False, "reason": off, "splits": []}
+    return {"enabled": True, **ledger_view(node)}
+
+
+def install(app) -> None:
+    """Add the cluster's routes to ``app``. Idempotent."""
+    from fastapi import Request
+
+    from .cli import PinError
+    from .errors import ClusterError
+    from .pairing import PairingError
+
+    def run(fn, *args):
+        try:
+            return fn(*args)
+        except PinError as e:
+            return _error(400, str(e))
+        except Refused as e:
+            return _error(409, str(e), "conflict")
+        except LookupError as e:
+            return _error(404, str(e), "not_found_error")
+        except PairingError as e:
+            return _error(500, str(e), "server_error")
+        except (ClusterError, ValueError) as e:
+            return _error(422 if isinstance(e, ClusterError) else 400, str(e))
+
+    async def cluster_status(request: Request):
+        _authed(request)
+        check = request.query_params.get("check", "") in ("1", "true", "yes")
+        return await asyncio.to_thread(run, status, check)
+
+    async def cluster_plan(request: Request):
+        _authed(request)
+        try:
+            body = await _body(request)
+        except ValueError as e:
+            return _error(400, str(e))
+        return await asyncio.to_thread(run, plan, body)
+
+    async def cluster_pin(request: Request):
+        _authed(request)
+        try:
+            body = await _body(request)
+        except ValueError as e:
+            return _error(400, str(e))
+        return await asyncio.to_thread(run, pin, body)
+
+    async def cluster_ledger(request: Request):
+        _authed(request)
+        return ledger()
+
+    for path, method, fn in (("/v1/cluster", "GET", cluster_status),
+                             ("/v1/cluster/plan", "POST", cluster_plan),
+                             ("/v1/cluster/pin", "POST", cluster_pin),
+                             ("/v1/cluster/ledger", "GET", cluster_ledger)):
+        if any(getattr(r, "path", None) == path and method in (getattr(r, "methods", None)
+                                                               or ())
+               and getattr(getattr(r, "endpoint", None), _FLAG, False)
+               for r in app.router.routes):
+            continue
+        fn.__dict__[_FLAG] = True
+        app.add_api_route(path, fn, methods=[method])

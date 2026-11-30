@@ -1,8 +1,9 @@
 """The cluster in a serving process: it starts with the server when a peer
 is paired, hosts the segments paired Macs place here, and stops with the
-server, the segments it hosted unloaded. Off, or with its port taken, the
-server runs as it does without a cluster. CPU only: the listener binds
-loopback on port 0 and never advertises."""
+server, the segments it hosted unloaded. Off, the server runs as it does
+without a cluster; with its port taken, it runs without one until the
+port is free. CPU only: the listener binds loopback and never
+advertises."""
 from __future__ import annotations
 
 import asyncio
@@ -25,6 +26,14 @@ from test_residency import make_pool
 pytestmark = pytest.mark.host_gb(64)
 
 gguf = _entry_tests.gguf
+
+
+@pytest.fixture(autouse=True)
+def _module_state(monkeypatch):
+    """The node, the reason the cluster is off and the config, as they
+    were before the test."""
+    for name in ("_NODE", "_OFF", "_CFG"):
+        monkeypatch.setattr(sc, name, getattr(sc, name))
 
 
 def _cfg(tmp_path, **kw):
@@ -73,8 +82,7 @@ def test_the_server_hosts_segments_while_it_runs_and_unloads_them_when_it_stops(
     assert cm.snapshot_store() is None and pool.splits is None
 
 
-def test_off_or_with_its_port_taken_the_server_runs_without_a_cluster(paired, make_node,
-                                                                    tmp_path):
+def test_off_the_server_runs_without_a_cluster(paired, make_node, tmp_path):
     a, b = paired
     _, pool, _ = make_pool(64, {})
     assert sc.start_cluster(_cfg(tmp_path, enabled=False), pool, home=b.home,
@@ -82,10 +90,63 @@ def test_off_or_with_its_port_taken_the_server_runs_without_a_cluster(paired, ma
     alone = make_node("gamma")
     assert sc.start_cluster(_cfg(tmp_path), pool, home=alone.home,
                             addresses=["127.0.0.1"]) is None      # nothing paired
+    assert cm.snapshot_store() is None and pool.splits is None
+
+
+def test_with_its_port_taken_the_server_waits_for_the_port_and_hosts_once_it_binds(
+        paired, tmp_path, caplog):
+    a, b = paired
+    _, pool, _ = make_pool(64, {})
+    taken = b.listen()
+    caplog.set_level(logging.INFO)
+    node = sc.start_cluster(_cfg(tmp_path, port=taken.port), pool, home=b.home,
+                            addresses=["127.0.0.1"], retry_s=0.1)
+    try:
+        assert node is not None and not node.bound.is_set()
+        assert pool.splits is None and not node.listener.active
+        assert str(taken.port) in node.waiting
+        assert (f"{node.waiting} until it is free; this server tries it again every 0.1 s"
+                in caplog.text)
+        taken.stop()
+        b.listener = None
+        assert node.bound.wait(30)
+        assert node.waiting is None and pool.splits is node.splits
+        assert node.listener.active and node.listener.port == taken.port
+    finally:
+        node.stop()
+    assert pool.splits is None and not node.listener.active
+
+
+def test_a_server_that_stops_while_it_waits_for_its_port_never_binds_it(paired, tmp_path):
+    a, b = paired
+    _, pool, _ = make_pool(64, {})
     taken = b.listen()
     node = sc.start_cluster(_cfg(tmp_path, port=taken.port), pool, home=b.home,
-                            addresses=["127.0.0.1"])
-    assert node is None and cm.snapshot_store() is None and pool.splits is None
+                            addresses=["127.0.0.1"], retry_s=0.1)
+    node.stop()
+    assert not node._retry.is_alive()
+    taken.stop()
+    b.listener = None
+    assert not node.bound.is_set() and not node.listener.active and pool.splits is None
+
+
+def test_serve_no_cluster_keeps_the_cluster_off(monkeypatch):
+    started: list = []
+    monkeypatch.setattr(sc, "_enabled", lambda cfg: True)
+    monkeypatch.setattr(sc, "_start", lambda cfg: started.append(cfg))
+    app = importlib.import_module("gmlx._vendor.mlx_vlm.server.app").app
+    original = app.router.lifespan_context
+    try:
+        sc.prepare_cluster("cfg", off=True)
+        assert app.router.lifespan_context is original
+
+        async def run():
+            async with app.router.lifespan_context(app):
+                pass
+        asyncio.run(run())
+    finally:
+        app.router.lifespan_context = original
+    assert started == [] and sc.state() == (None, "serve --no-cluster", "cfg")
 
 
 def test_a_segments_file_is_looked_for_where_this_mac_keeps_models(tmp_path):
@@ -140,3 +201,4 @@ def test_with_no_peer_paired_the_server_starts_and_stops_with_no_thread_and_no_l
         app.router.lifespan_context = original
     assert ours == main
     assert not [r for r in caplog.records if r.name.startswith(("gmlx.cluster", sc.__name__))]
+    assert sc.state()[1] == "no peer is paired"

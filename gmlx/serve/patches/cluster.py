@@ -8,11 +8,16 @@ the splits it may make of a model too big for this Mac
 (``gmlx.cluster.prepare.Splits``) and ``cluster.drain_wait_s``, and
 advertises the listener on the Thunderbolt bridge when
 ``cluster.discover`` is on. A port another process holds, such as a
-second server on this Mac, leaves the cluster off in this one, with one
-log line. The server's shutdown stops the advert, then the listener,
-which ends every link and frees its caches, then the hosting, which
-unloads the segments left, and takes the splits back from the pool, so
-no new split is made.
+second server on this Mac or a pairing command, leaves the cluster off in
+this one, with one log line, and the server tries the port again every
+``RETRY_S`` until it binds. ``gmlx serve --no-cluster`` keeps the cluster
+off. The server's shutdown stops the advert, then the listener, which
+ends every link and frees its caches, then the hosting, which unloads the
+segments left, and takes the splits back from the pool, so no new split
+is made.
+
+The cluster's routes (``gmlx.cluster.routes``) and the ``cluster``
+section of ``/v1/metrics`` read the node this module keeps.
 
 A segment's GGUF is looked up by its file name in ``cluster.push_dir``,
 then each ``server.model_dirs`` entry, then the folder of each configured
@@ -25,29 +30,94 @@ import contextlib
 import importlib
 import logging
 import os
+import threading
 
 _log = logging.getLogger(__name__)
 
 _SERVER = "gmlx._vendor.mlx_vlm.server"
 
+# Seconds between tries of a cluster port another process holds.
+RETRY_S = 5.0
+
 # The node this process runs while the server is up, or None.
 _NODE: "ServeNode | None" = None
+# Why the cluster is off in this process, while no node runs.
+_OFF: str | None = None
+# The config the server runs, for the routes.
+_CFG = None
 
 
 class ServeNode:
-    """This process's listener, the hosting on it and its advert."""
+    """This process's listener, the hosting on it and its advert, and the
+    splits the pool makes once the listener runs."""
 
-    def __init__(self, listener, hosting, advert=None, pool=None, splits=None):
+    def __init__(self, listener, hosting, advert=None, pool=None, splits=None, *,
+                 home=None, ccfg=None, name: str = ""):
         self.listener = listener
         self.hosting = hosting
         self.advert = advert
         self.pool = pool
         self.splits = splits
+        self.home = home
+        self.ccfg = ccfg
+        self.name = name or getattr(listener, "name", "")
+        # Set once the listener runs.
+        self.bound = threading.Event()
+        # Why the listener does not run yet, while it waits for its port.
+        self.waiting: str | None = None
+        self._lock = threading.Lock()
+        self._stop = threading.Event()
+        self._retry: threading.Thread | None = None
+
+    def listening(self) -> None:
+        """The listener runs: give the pool its splits, advertise, and say
+        where it listens."""
+        from gmlx.cluster import discovery
+        from gmlx.cluster.prepare import Splits
+
+        ccfg, lst = self.ccfg, self.listener
+        with self._lock:
+            if self._stop.is_set():
+                return
+            self.waiting = None
+            if self.splits is None:
+                self.splits = Splits(self.home, ccfg, name=self.name)
+            if self.pool is not None:
+                self.pool.splits = self.splits
+                self.pool.drain_wait_s = ccfg.drain_wait_s
+            if ccfg.discover and ccfg.bind == "thunderbolt":
+                bridge = discovery.thunderbolt_bridge()
+                if bridge:
+                    self.advert = discovery.advertise(
+                        self.name, lst.port, bridge, {"node": self.home.node_id(),
+                                                      "proto": "1"})
+            self.bound.set()
+        _log.info("cluster: %s listens on %s port %d and hosts segments for paired Macs",
+                  self.name, ", ".join(lst.addresses), lst.port)
+
+    def wait_for_port(self, retry_s: float = RETRY_S) -> None:
+        """Try the port again every ``retry_s`` on a thread of its own,
+        until it binds or the server stops."""
+        def run():
+            while not self._stop.wait(retry_s):
+                if self.listener.start(retry=True):
+                    if self._stop.is_set():
+                        self.listener.stop()
+                        return
+                    self.listening()
+                    return
+        self._retry = threading.Thread(target=run, daemon=True, name="gmlx-cluster-port")
+        self._retry.start()
 
     def stop(self) -> None:
-        """Stop the advert, the listener, then the hosting, then take the
-        splits back from the pool; each step runs whatever the one before
-        it raised."""
+        """Stop the port's retries, the advert, the listener, then the
+        hosting, then take the splits back from the pool; each step runs
+        whatever the one before it raised."""
+        with self._lock:
+            self._stop.set()
+        retry = self._retry
+        if retry is not None and retry is not threading.current_thread():
+            retry.join(30)
         try:
             if self.advert is not None:
                 self.advert.stop()
@@ -58,7 +128,7 @@ class ServeNode:
                 try:
                     self.hosting.close()
                 finally:
-                    if self.pool is not None and \
+                    if self.pool is not None and self.splits is not None and \
                             getattr(self.pool, "splits", None) is self.splits:
                         self.pool.splits = None
 
@@ -77,20 +147,20 @@ def segment_dirs(cfg, model_paths=()) -> list[str]:
     return out
 
 
-def start_cluster(cfg, pool, *, model_paths=(), home=None, addresses=None
-                  ) -> ServeNode | None:
+def start_cluster(cfg, pool, *, model_paths=(), home=None, addresses=None,
+                  retry_s: float = RETRY_S) -> ServeNode | None:
     """Start the listener of ``cfg.cluster`` and host segments on it in
     ``pool``. None, with the cluster off in this process, when the cluster
-    is off or the listener cannot bind (its line logged). ``addresses``
-    binds exactly those, and ``home`` is the pairing store, for tests."""
+    is off or the listener cannot bind (its line logged). A port another
+    process holds gives a node that waits for it, tried again every
+    ``retry_s``. ``addresses`` binds exactly those, and ``home`` is the
+    pairing store, for tests."""
     from gmlx import cluster
-    from gmlx.cluster import discovery
     from gmlx.cluster.host import Hosting, resolve_in
     from gmlx.cluster.identity import default_name
     from gmlx.cluster.link import Timeouts
     from gmlx.cluster.listener import Listener
     from gmlx.cluster.pairing import ClusterHome
-    from gmlx.cluster.prepare import Splits
 
     ccfg = cfg.cluster
     home = home if home is not None else ClusterHome()
@@ -102,21 +172,19 @@ def start_cluster(cfg, pool, *, model_paths=(), home=None, addresses=None
     # Its handlers are in place before the port opens, so no peer meets a
     # listener that serves no segment.
     hosting = Hosting(lst, pool, resolve_in(segment_dirs(cfg, model_paths)))
-    if not lst.start():
+    node = ServeNode(lst, hosting, pool=pool, home=home, ccfg=ccfg, name=name)
+    # Quiet on a taken port, which this function says itself.
+    if lst.start(retry=True):
+        node.listening()
+        return node
+    if not lst.port_taken:
         hosting.close()
         return None
-    splits = Splits(home, ccfg, name=name)
-    pool.splits = splits
-    pool.drain_wait_s = ccfg.drain_wait_s
-    advert = None
-    if ccfg.discover and ccfg.bind == "thunderbolt":
-        bridge = discovery.thunderbolt_bridge()
-        if bridge:
-            advert = discovery.advertise(name, lst.port, bridge,
-                                         {"node": home.node_id(), "proto": "1"})
-    _log.info("cluster: %s listens on %s port %d and hosts segments for paired Macs",
-              name, ", ".join(lst.addresses), lst.port)
-    return ServeNode(lst, hosting, advert, pool=pool, splits=splits)
+    node.waiting = lst.refusal
+    _log.warning("%s until it is free; this server tries it again every %g s",
+                 lst.refusal, retry_s)
+    node.wait_for_port(retry_s)
+    return node
 
 
 def stop_cluster() -> None:
@@ -128,7 +196,7 @@ def stop_cluster() -> None:
 
 
 def _start(cfg) -> None:
-    global _NODE
+    global _NODE, _OFF
     from gmlx.serve import bridge_vlm as serving
 
     pool = getattr(importlib.import_module(_SERVER), "_kq_residency_pool", None)
@@ -140,6 +208,20 @@ def _start(cfg) -> None:
     except Exception:  # noqa: BLE001 - the server runs without the cluster
         _log.warning("cluster: the listener did not start; the cluster is off in this "
                      "process", exc_info=True)
+    if _NODE is None:
+        _OFF = "the cluster listener did not start; see the server log"
+
+
+def off_reason(cfg) -> str:
+    """Why the cluster is off with ``cfg``: the environment, the config,
+    or no peer paired."""
+    from gmlx import cluster
+
+    if cluster.off_by_env():
+        return f"{cluster.ENV}=0"
+    if getattr(cfg.cluster, "enabled", None) is False:
+        return "cluster.enabled is false"
+    return "no peer is paired"
 
 
 def _enabled(cfg) -> bool:
@@ -155,22 +237,30 @@ def _enabled(cfg) -> bool:
         return False
 
 
-def prepare_cluster(cfg) -> None:
+def prepare_cluster(cfg, *, off: bool = False) -> None:
     """Start the cluster with the server and stop it with the server. The
-    serve path calls this before uvicorn starts. Whether the cluster runs
-    is read on the event loop's thread first: off, as with no peer paired,
-    the server starts and stops as it does without a cluster, with no
-    thread made and no line logged."""
+    serve path calls this before uvicorn starts; ``off`` is ``serve
+    --no-cluster``. Whether the cluster runs is read on the event loop's
+    thread first: off, as with no peer paired, the server starts and stops
+    as it does without a cluster, with no thread made and no line logged."""
+    global _CFG, _OFF
     from gmlx.upstream.patching import link
 
     app = importlib.import_module(f"{_SERVER}.app").app
+    _CFG = cfg
+    if off:
+        _OFF = "serve --no-cluster"
+        return
     original = app.router.lifespan_context
 
     @contextlib.asynccontextmanager
     async def lifespan(app_):
+        global _OFF
         on = _enabled(cfg)
         if on:
             await asyncio.to_thread(_start, cfg)
+        else:
+            _OFF = off_reason(cfg)
         try:
             async with original(app_) as state:
                 yield state
@@ -181,3 +271,13 @@ def prepare_cluster(cfg) -> None:
     # Linked, as the session sockets' lifespan is: each wraps the one
     # below it.
     app.router.lifespan_context = link(lifespan, original)
+
+
+def node() -> ServeNode | None:
+    """The node this server runs, or None."""
+    return _NODE
+
+
+def state() -> tuple:
+    """``(node, why the cluster is off, config)`` of this server."""
+    return _NODE, _OFF, _CFG

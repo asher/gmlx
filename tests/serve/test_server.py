@@ -163,6 +163,11 @@ def test_no_prompt_cache_needs_a_positional_model(mode, capsys):
     assert "--no-prompt-cache applies to a positional GGUF" in capsys.readouterr().err
 
 
+def test_serve_no_cluster_survives_the_background_re_exec():
+    assert "--no-cluster" in srv._bg_serve_args(_serve_args("--no-cluster"), None)
+    assert "--no-cluster" not in srv._bg_serve_args(_serve_args(), None)
+
+
 def test_bg_serve_args_forwards_thinking_flags():
     """--thinking / --thinking-budget must survive the background re-exec."""
     import argparse

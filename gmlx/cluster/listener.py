@@ -175,6 +175,8 @@ class Listener:
         self.addresses: list[str] = []
         self.active = False
         self.refusal: str | None = None
+        # The last start found the port held by another process.
+        self.port_taken = False
         self._sockets: list[ServerSocket] = []
         self._sockets_lock = threading.Lock()
         self._threads: list[threading.Thread] = []
@@ -282,11 +284,13 @@ class Listener:
         """Listen on each of ``want``; False, with every socket closed,
         when the port is taken or nothing binds."""
         port = self.port
+        self.port_taken = False
         for host, dev in want:
             try:
                 sock = self.transport.listen(host, port, interface=dev)
             except OSError as e:
                 if e.errno == errno.EADDRINUSE:
+                    self.port_taken = True
                     self.refusal = (f"cluster port {port} is in use on {host}, by another "
                                     "gmlx serve or cluster command; the cluster is off in "
                                     "this process")

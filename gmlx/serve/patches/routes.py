@@ -653,10 +653,30 @@ def install_runtime_snapshot_enrichment() -> None:
             base["requests"] = live_requests_view()
         except Exception:
             _log.debug("metrics snapshot: requests unavailable", exc_info=True)
+        try:
+            from . import cluster as serve_cluster
+
+            node = serve_cluster.node()
+            if node is not None:
+                from gmlx.cluster.routes import node_view
+
+                base["cluster"] = node_view(node)
+        except Exception:
+            _log.debug("metrics snapshot: cluster unavailable", exc_info=True)
         return base
 
     snapshot.__dict__[_PATCH_FLAG] = True
     app._server_runtime_snapshot = link(snapshot, original)
+
+
+# The cluster's routes
+def install_cluster_routes() -> None:
+    """``GET /v1/cluster``, ``POST /v1/cluster/plan``, ``POST
+    /v1/cluster/pin`` and ``GET /v1/cluster/ledger``
+    (``gmlx.cluster.routes``). Idempotent."""
+    from gmlx.cluster import routes as cluster_routes
+
+    cluster_routes.install(importlib.import_module("gmlx._vendor.mlx_vlm.server.app").app)
 
 
 # Pool-aware /unload + /v1/reload

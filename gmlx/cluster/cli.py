@@ -142,6 +142,32 @@ def _peer_state(peer, home, ccfg, mine) -> dict:
     return row
 
 
+def status_doc(ccfg, home, *, check: bool = True) -> dict:
+    """This Mac's cluster settings, its Thunderbolt Bridge and each paired
+    Mac, reached for its state when ``check``. Raises PairingError for a
+    pairing store that cannot be read."""
+    from . import enabled, off_by_env
+    from .discovery import interface_addrs, thunderbolt_bridge
+
+    peers = home.peers()
+    bridge = thunderbolt_bridge()
+    baddrs = interface_addrs(bridge) if bridge else None
+    on = enabled(ccfg, home)
+    why = ("GMLX_CLUSTER=0" if off_by_env() else
+           "cluster.enabled" if ccfg.enabled is not None else
+           "a peer is paired" if peers else "no peer is paired")
+    mine = _mine(home, ccfg) if peers and check else None
+    rows = [_peer_state(p, home, ccfg, mine) if mine else
+            {"name": p.name, "node_id": p.node_id, "host": p.host, "port": p.port,
+             "up": None, "detail": "not checked"} for p in peers]
+    return {"name": _name(ccfg), "node_id": home.node_id(), "enabled": on, "reason": why,
+            "port": ccfg.port, "bind": ccfg.bind, "bridge": bridge,
+            "bridge_up": bool(baddrs and baddrs.up),
+            "bridge_addresses": list((baddrs.ipv4 + baddrs.ipv6_link_local) if baddrs
+                                     else ()),
+            "peers": rows}
+
+
 def _cmd_status(argv, prog: str) -> int:
     ap = argparse.ArgumentParser(prog=prog, description=_ACTION_DESC["status"] + ".")
     _add_config(ap)
@@ -149,32 +175,15 @@ def _cmd_status(argv, prog: str) -> int:
     ap.add_argument("--offline", action="store_true",
                     help="Read this Mac's records only; do not connect to the peers.")
     a = ap.parse_args(argv)
-    from . import enabled, off_by_env
-    from .discovery import interface_addrs, thunderbolt_bridge
     from .pairing import ClusterHome, PairingError
 
     _cfg, ccfg = _settings(a.config)
-    home = ClusterHome()
     try:
-        peers = home.peers()
+        doc = status_doc(ccfg, ClusterHome(), check=not a.offline)
     except PairingError as e:
         print(f"error: {e}", file=sys.stderr)
         return 1
-    bridge = thunderbolt_bridge()
-    baddrs = interface_addrs(bridge) if bridge else None
-    on = enabled(ccfg, home)
-    why = ("GMLX_CLUSTER=0" if off_by_env() else
-           "cluster.enabled" if ccfg.enabled is not None else
-           "a peer is paired" if peers else "no peer is paired")
-    mine = _mine(home, ccfg) if peers and not a.offline else None
-    rows = [_peer_state(p, home, ccfg, mine) if mine else
-            {"name": p.name, "node_id": p.node_id, "host": p.host, "port": p.port,
-             "up": None, "detail": "not checked"} for p in peers]
-    doc = {"name": _name(ccfg), "node_id": home.node_id(), "enabled": on, "reason": why,
-           "port": ccfg.port, "bind": ccfg.bind, "bridge": bridge,
-           "bridge_up": bool(baddrs and baddrs.up),
-           "bridge_addresses": list((baddrs.ipv4 + baddrs.ipv6_link_local) if baddrs else ()),
-           "peers": rows}
+    on, why, rows, bridge = doc["enabled"], doc["reason"], doc["peers"], doc["bridge"]
     if a.json:
         print(json.dumps(doc, indent=2))
         return 0
@@ -546,34 +555,92 @@ def _csv(text: str | None) -> list[str]:
     return [t.strip() for t in (text or "").split(",") if t.strip()]
 
 
-def _plan_pins(a, setting):
-    """``(pins, policy override)`` from the flags, else the model's setting.
-    Raises ValueError for a malformed flag."""
+class PinError(ValueError):
+    """Pinned Macs or cuts that no plan can take."""
+
+
+def plan_pins(nodes, cuts, setting, *, flags=("--nodes", "--cuts")):
+    """``(pins, policy override)`` from ``nodes`` and ``cuts`` (lists, or
+    the comma-separated text of the flags), else the model's setting.
+    Raises PinError for a malformed pin; ``flags`` name the two in its
+    message."""
     from .identity import clean_name
     from .placement import Pins
 
-    nodes = tuple(_csv(a.nodes))
-    bad = [n for n in nodes if clean_name(n) != n]
+    fn, fc = flags
+    nodes = tuple(_csv(nodes) if isinstance(nodes, str) or nodes is None else nodes)
+    bad = [n for n in nodes if not isinstance(n, str) or clean_name(n) != n]
     if bad:
-        raise ValueError(f"--nodes: {bad[0]!r} is not a node name")
+        raise PinError(f"{fn}: {bad[0]!r} is not a node name")
     if len(set(nodes)) != len(nodes):
-        raise ValueError(f"--nodes: a node is named twice in {list(nodes)}")
+        raise PinError(f"{fn}: a node is named twice in {list(nodes)}")
+    raw = _csv(cuts) if isinstance(cuts, str) or cuts is None else list(cuts)
     try:
-        cuts = tuple(int(c) for c in _csv(a.cuts))
-    except ValueError:
-        raise ValueError(f"--cuts: expected layer numbers, got {a.cuts!r}") from None
+        if any(isinstance(c, bool) or isinstance(c, float) for c in raw):
+            raise ValueError
+        cuts = tuple(int(c) for c in raw)
+    except (TypeError, ValueError):
+        raise PinError(f"{fc}: expected layer numbers, got {raw!r}") from None
     if any(c <= 0 for c in cuts) or any(b <= a_ for a_, b in zip(cuts, cuts[1:])):
-        raise ValueError(f"--cuts: layer numbers must be positive and rise, got {list(cuts)}")
+        raise PinError(f"{fc}: layer numbers must be positive and rise, got {list(cuts)}")
     if len(nodes) == 1:
-        raise ValueError(f"--nodes: a split takes this Mac first and at least one paired "
-                         f"Mac, got only {nodes[0]}; name two or more, such as "
-                         f"--nodes {nodes[0]},PEER, or drop --nodes")
+        raise PinError(f"{fn}: a split takes this Mac first and at least one paired "
+                       f"Mac, got only {nodes[0]}; name two or more, such as "
+                       f"{fn} {nodes[0]},PEER, or drop {fn}")
     if nodes and cuts and len(cuts) != len(nodes) - 1:
-        raise ValueError(f"{len(nodes)} nodes take {len(nodes) - 1} cut"
-                         f"{_s(len(nodes) - 1)}, got {list(cuts)}")
+        raise PinError(f"{len(nodes)} nodes take {len(nodes) - 1} cut"
+                       f"{_s(len(nodes) - 1)}, got {list(cuts)}")
     if nodes or cuts:
         return Pins(nodes, cuts), "always"
     return Pins.of(setting), None
+
+
+def check_pinned_nodes(pins, me: str, peers) -> list:
+    """The paired Macs a plan of ``pins`` may use: every paired Mac, or the
+    pinned ones. Raises PinError when the first pinned node is not this Mac
+    or a pinned node is not paired."""
+    if pins is None or not pins.nodes:
+        return list(peers)
+    if pins.nodes[0] != me:
+        raise PinError(f"the first node is this Mac, {me}; got {pins.nodes[0]}")
+    paired = {p.name for p in peers}
+    unknown = [n for n in pins.nodes[1:] if n not in paired]
+    if unknown:
+        raise PinError(f"{unknown[0]} is not a paired Mac")
+    return [p for p in peers if p.name in pins.nodes]
+
+
+def plan_doc(model: str, path: str, setting, ccfg, home, *, ctx=None, width=None,
+             nodes=None, cuts=None, flags=("--nodes", "--cuts")) -> dict:
+    """The plan of the GGUF at ``path`` (named ``model``), with its facts,
+    the state of each paired Mac it reached and the Macs it left out.
+    Raises PinError for a malformed pin, and ClusterError, PairingError or
+    ValueError when the model cannot be planned."""
+    from . import placement
+
+    pins, forced = plan_pins(nodes, cuts, setting, flags=flags)
+    policy = forced or (setting.split if setting is not None and setting.split else
+                        ccfg.split)
+    ctx = ctx or (setting.ctx if setting is not None else None)
+    width = width or (setting.width if setting is not None else None)
+    me = _name(ccfg)
+    peers = check_pinned_nodes(pins, me, home.peers())
+    mine = _mine(home, ccfg) if peers else None
+    rows = [_peer_state(p, home, ccfg, mine) for p in peers]
+    offers = [placement.Offer(me, placement.local_room_bytes(), local=True,
+                              node_id=home.node_id())]
+    skipped = []
+    for r in rows:
+        offer = placement.peer_offer(r["name"], r, r.get("node_id") or "") if r["up"] else None
+        if offer is None:
+            skipped.append(f"{r['name']} is left out: " +
+                           (f"down ({r['detail']})" if not r["up"] else "it reports no RAM"))
+        else:
+            offers.append(offer)
+    plan, facts = placement.plan_for(path, offers, ctx=ctx, width=width, policy=policy,
+                                     pins=pins)
+    return {"model": model, **facts, "path": path, "policy": policy, "plan": plan.to_json(),
+            "peers": rows, "skipped": skipped}
 
 
 def _print_plan(doc: dict) -> None:
@@ -626,14 +693,13 @@ def _cmd_plan(argv, prog: str) -> int:
 
     from gmlx.config import ConfigError
 
-    from . import placement
     from .errors import ClusterError
     from .pairing import ClusterHome, PairingError
 
     _cfg, ccfg = _settings(a.config)
     try:
         path, setting = _model_arg(a.model, a.config)
-        pins, forced = _plan_pins(a, setting)
+        plan_pins(a.nodes, a.cuts, setting)
     except (ConfigError, ValueError) as e:
         print(f"error: {e}", file=sys.stderr)
         return 2
@@ -641,48 +707,15 @@ def _cmd_plan(argv, prog: str) -> int:
         print(f"error: {a.model!r} is neither a GGUF nor a model of the config",
               file=sys.stderr)
         return 1
-    policy = forced or (setting.split if setting is not None and setting.split else
-                        ccfg.split)
-    ctx = a.ctx or (setting.ctx if setting is not None else None)
-    width = a.width or (setting.width if setting is not None else None)
-    me = _name(ccfg)
-    home = ClusterHome()
     try:
-        peers = home.peers()
-    except PairingError as e:
+        doc = plan_doc(a.model, path, setting, ccfg, ClusterHome(), ctx=a.ctx,
+                       width=a.width, nodes=a.nodes, cuts=a.cuts)
+    except PinError as e:
+        print(f"error: {e}", file=sys.stderr)
+        return 2
+    except (ClusterError, PairingError, ValueError) as e:
         print(f"error: {e}", file=sys.stderr)
         return 1
-    if pins is not None and pins.nodes:
-        if pins.nodes[0] != me:
-            print(f"error: the first node is this Mac, {me}; got {pins.nodes[0]}",
-                  file=sys.stderr)
-            return 2
-        paired = {p.name for p in peers}
-        unknown = [n for n in pins.nodes[1:] if n not in paired]
-        if unknown:
-            print(f"error: {unknown[0]} is not a paired Mac", file=sys.stderr)
-            return 2
-        peers = [p for p in peers if p.name in pins.nodes]
-    mine = _mine(home, ccfg) if peers else None
-    rows = [_peer_state(p, home, ccfg, mine) for p in peers]
-    offers = [placement.Offer(me, placement.local_room_bytes(), local=True,
-                              node_id=home.node_id())]
-    skipped = []
-    for r in rows:
-        offer = placement.peer_offer(r["name"], r, r.get("node_id") or "") if r["up"] else None
-        if offer is None:
-            skipped.append(f"{r['name']} is left out: " +
-                           (f"down ({r['detail']})" if not r["up"] else "it reports no RAM"))
-        else:
-            offers.append(offer)
-    try:
-        plan, facts = placement.plan_for(path, offers, ctx=ctx, width=width, policy=policy,
-                                         pins=pins)
-    except (ClusterError, ValueError) as e:
-        print(f"error: {e}", file=sys.stderr)
-        return 1
-    doc = {"model": a.model, **facts, "path": path, "policy": policy, "plan": plan.to_json(),
-           "peers": rows, "skipped": skipped}
     if a.json:
         print(json.dumps(doc, indent=2))
     else:
