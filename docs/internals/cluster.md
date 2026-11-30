@@ -517,6 +517,12 @@ goes on as it does today. A segment's load never drains another.
   LoRA turn whose measured room is short, with no chat model in use to
   wait for, drains them the same way and waits for them, holding the
   room as for the budget. Neither drains a segment it does not need.
+- The segments draining already count first in those walks and in the
+  LoRA turn's budget walk, as their bytes come free whatever the walk
+  marks. In the measured walks so does a draining segment whose last
+  cache has gone and whose teardown has not yet run: a turn that
+  measures in that window keeps waiting rather than answer the 503. The
+  budget walk counts that segment among its idle entries instead.
 
 An acquire for a draining entry's key never gets that entry, and only
 the warm waits for its teardown. The routes that warm (chat, responses,

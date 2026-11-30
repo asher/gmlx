@@ -192,17 +192,23 @@ class _Segments:
             e.draining = True
         return drain
 
-    def _drain_busy(self, rest: float, why: str, ids=frozenset()) -> list:
+    def _drain_busy(self, rest: float, why: str, ids=frozenset(), *,
+                    idle: bool = True) -> list:
         """The busy segments other Macs placed here, past those whose ids
-        are in ``ids``, that cover ``rest`` bytes, least recently used
-        first, each marked ``draining`` and logged with ``why``. Empty,
-        with none marked, when they cannot cover it. Takes _lock."""
+        are in ``ids``, that cover ``rest`` bytes, each marked ``draining``
+        and logged with ``why``. Empty, with none marked, when they cannot
+        cover it. Takes _lock. The segments draining already count first,
+        as their bytes come free whatever this marks; with ``idle`` so do
+        the ones whose use has ended, which their teardown is about to
+        free (a caller that counts idle entries itself passes False). The
+        rest go least recently used first."""
         with self._lock:
             drain, got = [], 0
             for e in sorted((e for e in self._entries.values()
-                             if e.kind == SEGMENT_KIND and e.busy > 0
+                             if e.kind == SEGMENT_KIND
+                             and (e.busy > 0 or (idle and e.draining))
                              and not e.pinned and id(e) not in ids),
-                            key=_victim_order):
+                            key=lambda e: (not e.draining, _victim_order(e))):
                 if got >= rest:
                     break
                 drain.append(e)

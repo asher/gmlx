@@ -988,6 +988,80 @@ def test_a_turn_short_of_measured_room_waits_for_chat_in_use_before_it_drains(
     assert pool._drain_held == 0
 
 
+def test_a_turn_short_of_its_budget_counts_an_idle_segment_that_drains_once(
+        monkeypatch):
+    """An idle segment that drains counts among the idle entries the turn
+    frees, once: the rest of the shortfall drains the busy segment that
+    covers it, and the turn books once both are gone."""
+    from test_residency_segment import GB as GIB
+    from test_residency_segment import _segment
+
+    pool = make_pool(monkeypatch, 10, retry=LONG)
+    x = image(pool, "x", 4, busy=True)
+    idle = _segment(pool, "/idle.gguf", 2 * GB / GIB)
+    pool.mark_draining(idle)
+    seg, live = busy_segment(pool, "/peer.gguf", 2)
+    w = waits(pool)
+    t, out = start("image-worker-test",
+                   lambda: pool.lora_turn(x, 6 * GB, subject="s"))
+    assert w.waiting.wait(60)
+    assert seg.draining and t.is_alive()
+    free_cache(seg, live)
+    finish(t, out)
+    assert x.lora.pending == 6 * GB
+    assert not pool.entry_resident(idle) and seg.gone.is_set()
+
+
+def test_a_turn_that_measures_before_its_drained_segment_goes_wakes_on_it(
+        monkeypatch):
+    """The segment's last request cache goes, which wakes the turn, and
+    the turn measures again before the segment's teardown has freed its
+    bytes. The teardown counts as a release: it wakes the turn, which
+    books, with no other release to come."""
+    pool = make_pool(monkeypatch, 40, retry=LONG)
+    x = image(pool, "x", 4, busy=True)
+    seg, live = busy_segment(pool, "/peer.gguf", 4)
+    pool._headroom_fn = lambda: (7 if seg.gone.is_set() else 3) * GB
+    w = waits(pool)
+    freed, remeasured, rewaited = (threading.Event() for _ in range(3))
+    wait = w.wait
+
+    def wait_after_the_measure(timeout=None):
+        if remeasured.is_set():
+            rewaited.set()
+        return wait(timeout)
+    w.wait = wait_after_the_measure
+
+    def seam(name):
+        if (name == "measure" and freed.is_set()
+                and threading.current_thread().name == "image-worker-test"):
+            remeasured.set()
+    pool._seam = seam
+    retire = pool.retire_draining
+
+    def retire_after_the_measure(entry):
+        assert rewaited.wait(60)
+        return retire(entry)
+    pool.retire_draining = retire_after_the_measure
+    t, out = start("image-worker-test",
+                   lambda: pool.lora_turn(x, 6 * GB, subject="s"))
+    assert w.waiting.wait(60)
+    assert seg.draining
+    freed.set()
+    free_cache(seg, live)
+    t.join(60)
+    if t.is_alive():
+        with pool._lock:
+            pool._releases += 1
+            pool._idle.notify_all()
+        t.join(60)
+        pytest.fail("the turn slept past the teardown of the segment it "
+                    "drained")
+    finish(t, out)
+    assert x.lora.pending == 6 * GB and seg.gone.is_set()
+    assert rewaited.is_set() and pool._drain_held == 0
+
+
 def test_an_image_load_the_measure_defers_drains_the_busy_segment_for_it(
         monkeypatch):
     """An image model's load whose measure is 3 GB short drains the busy

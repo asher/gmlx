@@ -457,7 +457,8 @@ class _LoraTurn:
                        and _mine(e, kind))
             freed = idle + sum(self._entry_bytes(e) for e in chat)
             short = resident + need - budget
-            drain = (self._lora_drain(ids, short - freed, need, subject)
+            drain = (self._lora_drain(ids, short - freed, need, subject,
+                                      idle=False)
                      if freed < short else [])
             freed += sum(self._entry_bytes(e) for e in drain)
             if freed < short:
@@ -490,13 +491,17 @@ class _LoraTurn:
             raise err
         return self._releases, err
 
-    def _lora_drain(self, ids, rest: int, need: int, subject: str) -> list:
+    def _lora_drain(self, ids, rest: int, need: int, subject: str, *,
+                    idle: bool = True) -> list:
         """Under _lock: the busy segments other Macs placed here that a
-        turn ``rest`` bytes short drains, as a load does: least recently
-        used first until they cover ``rest``, each marked ``draining``.
-        Empty, with none marked, when they cannot cover it."""
+        turn ``rest`` bytes short drains, as a load does (``_drain_busy``):
+        those draining already first, then least recently used first until
+        they cover ``rest``, each marked ``draining``. Empty, with none
+        marked, when they cannot cover it. The budget's caller counts the
+        idle entries itself (``idle`` False)."""
         return self._drain_busy(
-            rest, f"to fit {need / 1e9:.1f} GB for {subject}", ids)
+            rest, f"to fit {need / 1e9:.1f} GB for {subject}", ids,
+            idle=idle)
 
     def _late_503(self, owner, need: int, subject: str, retry: int, head,
                   beside=(), worker: bool = False) -> "LoraRefused":

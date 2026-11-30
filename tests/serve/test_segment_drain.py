@@ -282,6 +282,28 @@ def test_a_load_the_measure_defers_drains_the_busy_segments_that_cover_it(
     _op(seg, Op.CACHE_FREE, [live])
 
 
+def test_a_load_the_measure_defers_counts_the_segments_draining_already_first(
+        monkeypatch):
+    """The segment used last drains already, for a split whose follower
+    gives it up, and its bytes cover the load's shortfall: the load marks
+    no other, though the other is the least recently used."""
+    from gmlx.serve import capacity
+
+    _, pool, _ = make_pool(64, {"/new.gguf": 8})
+    segs = [_busy(pool, f"/{n}.gguf", 2) for n in "ab"]
+    pool.mark_draining(segs[1][0])
+
+    def gate(nbytes, model_id, **kw):
+        capacity._defer(f"{model_id} does not fit the measured room",
+                        short=2 * GB)
+    monkeypatch.setattr(capacity, "preload_gate", gate)
+    with pytest.raises(LoadDeferred, match="the measured room"):
+        pool.acquire("/new.gguf", None, "auto")
+    assert [s.draining for s, _ in segs] == [False, True]
+    for seg, live in segs:
+        _op(seg, Op.CACHE_FREE, [live])
+
+
 def test_a_segment_load_or_a_gate_question_the_measure_defers_drains_nothing(
         monkeypatch):
     """The same shortfall for a segment's own load, which never drains
