@@ -369,7 +369,12 @@ them. Each engine helper the stand-in meets becomes one cache op:
 The follower's caches are made on the first op, so building a stack, the
 prefix-cache plan and the startup clone check send nothing. A cache never
 made snapshots as empty. Frees go through `SegmentRef.queue_free` from
-`__del__` and are never sent from it.
+`__del__` and are never sent from it. A free queued on a link goes out
+ahead of its next request. One thread for the process
+(`gmlx-cluster-frees`) sends those queued on an idle link within
+`FREE_FLUSH_S` (0.5 s), so an idle follower is not left holding memory
+freed here. A link a request holds is tried again a window later, as
+that request may be its last.
 
 The stand-in has no `keys`, `values`, `offset`, `caches`, `bits`,
 `is_single_row` or `from_state`, and `kv_policy_exempt` keeps it out of
@@ -387,6 +392,20 @@ merge, a row the follower no longer holds makes `apc.py`'s merge return
 None, so the batch prefills cold.
 `tests/cluster/test_remote_cache_surface.py` drives each of these through
 the engine's own helpers with a fake segment.
+
+The follower may drop a snapshot, or a prefix entry cloned from one, for
+room (see Prefix snapshots held for peers). The first final reply on the
+link that made it names it in its meta's `evicted`, whatever that
+reply's status. `Link.on_evicted(handles)` takes the list, on the
+requesting thread with the link held, and `mark_evicted(segment,
+handles)` marks the stand-ins and `RemoteSnapshot`s that hold those
+handles: each is a prefix miss from then on, with no op, and frees
+nothing. An `evicted` that is not a list of handles closes the link. A
+restore that meets a dropped handle before any reply named it is a miss
+too, as are a restore whose clone has no room (`E_NO_ROOM`) and a
+reserve on a restored copy the follower no longer holds. The code that
+makes a `SegmentRef` over a link sets that link's `on_evicted` to
+`mark_evicted` for it, once that is wired.
 
 ## Segments hosted here
 
@@ -571,6 +590,45 @@ drain and the wait for a draining entry, and
 `tests/serve/test_cb_phase_threads.py` counts the command buffer commits
 of a segment thread in decode beside an engine thread in prefill.
 
+## Prefix snapshots held for peers
+
+A segment's pool entry counts the prefix-cache snapshots its peer stores
+here besides its weights and KV room, in `snapshot_bytes`: each snapshot
+(`CACHE_CLONE` with `snapshot`), and each clone of one that is no
+request's cache yet, from its clone until it is freed or runs as a
+request's cache, which its KV room prices from then on. The pool's
+`figures` carry their sum as `snapshots`, inside `resident`.
+
+- A new one is counted before its clone, at its source's bytes, and at
+  the clone's own bytes once the clone lands. It fits the budget beside
+  everything the pool holds and the room drains hold, or the oldest
+  landed peer snapshots of any segment make its room, all or none. The
+  one it is cloned from is never taken. When they cannot make it, the
+  CLONE is `E_NO_ROOM` with nothing taken, and nothing else is evicted
+  for it: the prefix cache declines the store, or the restore is a miss.
+- A batch cache of more than one row is `E_REFUSED` as a snapshot before
+  any room is counted, as the prefix cache's clone helper takes one row.
+- A clone from a snapshot makes that snapshot the newest, so a prefix in
+  use is taken last.
+- A snapshot taken leaves the count at once, and its bytes are pending
+  until its segment's thread drops it, in order with that segment's ops.
+  The thread drops it only while it is still no request's cache, and
+  names the ones it dropped to the hosting, which adds each to the
+  `evicted` list of the link that made it. The next reply on that link,
+  of any op, STAT and refusals included, carries the list and clears it.
+- The governor takes them through the store `Hosting` installs
+  (`PeerSnapshots`): `nbytes()` is their sum as of `figures`,
+  `pending()` the bytes taken and not yet dropped, and `evict(want)`
+  takes the oldest until they cover `want`, all of it pending.
+  `Hosting.close()` takes the store back out if it is still the one
+  installed.
+- A segment's teardown forgets its snapshots, whose bytes leave with its
+  entry. The idle segment bytes the governor reads leave the snapshots
+  out, as it counts them first.
+
+`tests/cluster/test_snapshot_ownership.py` covers both ends over a real
+link.
+
 ## Peer bytes in the governor
 
 The memory governor (`gmlx/serve/governor.py`) frees the bytes this Mac
@@ -600,8 +658,8 @@ frees them:
   cannot cover. It returns the bytes freed now and the bytes newly
   pending.
 
-`set_snapshot_store(store)` installs the store of the snapshots. With
-none installed they count 0. With no segment hosted here and no store,
+`set_snapshot_store(store)` installs the store of the snapshots; the
+segment hosting installs its own. With none installed they count 0. With no segment hosted here and no store,
 each function returns 0 and frees nothing, so the governor's numbers are
 what they are without a cluster.
 
