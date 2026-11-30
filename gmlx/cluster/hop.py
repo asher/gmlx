@@ -27,15 +27,19 @@ a handle it dropped for room before a reply said so, which the stand-in
 takes as a prefix miss. A broken split is torn down and planned again.
 
 Each FORWARD's reply carries the follower's headroom and the bytes of the
-segment's caches there, which the memory hooks and the metrics read.
+segment's caches there, which the memory hooks and the metrics read. Each
+forward records its stages in the hop's ledger (``gmlx.cluster.ledger``).
 """
 from __future__ import annotations
 
 import logging
+import os
 import threading
+import time
 import weakref
 
 from . import protocol
+from .ledger import HopLedger, stage_of
 from .cache import SegmentRef, drop_evicted_prefix_entries, mark_evicted
 from .errors import CLOSING, ClusterLinkError, ClusterProtocolError, ClusterRemoteError, Status
 from .protocol import Op
@@ -63,7 +67,7 @@ def load(link, *, identity: str, file: str, start: int, end: int, kv_bytes: int,
         link.close("a LOAD reply for another range")
         raise ClusterProtocolError(f"{link.peer}: LOAD of layers {start}-{end} was answered "
                                    f"for {meta.get('start')}-{meta.get('end')}", peer=link.peer)
-    return Hop(link, reply.model, start, end)
+    return Hop(link, reply.model, start, end, file=file)
 
 
 def _prefix_op(op: int, meta: dict) -> bool:
@@ -79,11 +83,13 @@ class Hop(SegmentRef):
     follower at the other end of ``link``. One hop owns its link: no other
     segment's ops ride it."""
 
-    def __init__(self, link, model_id: int, start: int, end: int):
+    def __init__(self, link, model_id: int, start: int, end: int, *, file: str = ""):
         self.link = link
         self.model_id = int(model_id)
         self.start, self.end = int(start), int(end)
         self.peer = link.peer
+        self.ledger = HopLedger(str(self.peer), self.start, self.end,
+                                model=os.path.basename(file))
         # From the last FORWARD's reply: the follower's headroom, None until
         # one reported it, and the bytes of the segment's caches there.
         self.headroom_bytes: int | None = None
@@ -123,20 +129,30 @@ class Hop(SegmentRef):
         buffer caps for the run."""
         import mlx.core as mx
 
+        t0 = time.perf_counter_ns()
         mx.eval(h, *carry.values())
+        t_eval = time.perf_counter_ns()
         tensors = [protocol.Tensor.from_mx(h, protocol.ROLE_HIDDEN)]
         for i, role in enumerate(carry_roles):
             if role in carry:
                 tensors.append(protocol.Tensor.from_mx(carry[role], protocol.ROLE_CARRY + i))
+        t_ser = time.perf_counter_ns()
         try:
             handle = cache.ensure() if cache is not None else 0
+            t_sent = time.perf_counter_ns()
             reply = self.link.request(Op.FORWARD, model=self.model_id, handle=handle,
                                       tensors=tensors,
                                       meta={"phase": phase} if phase else None)
         except (ClusterLinkError, ClusterRemoteError) as e:
             self._failed(e, request=True)
             raise
+        t_reply = time.perf_counter_ns()
         out, out_carry = self._outputs(reply, h, carry_roles)
+        self.ledger.record(phase or "decode", stage_of(
+            t0_ns=t0, t_eval_ns=t_eval, t_ser_ns=t_ser, t_sent_ns=t_sent, t_reply_ns=t_reply,
+            t_done_ns=time.perf_counter_ns(), stats=reply.stats,
+            bytes_out=sum(t.nbytes for t in tensors),
+            bytes_in=sum(t.nbytes for t in reply.tensors)))
         meta = reply.meta or {}
         if cache is not None:
             cache._note(meta)
