@@ -579,7 +579,9 @@ class _LoraTurn:
 
     def _measured_lora_room(self):
         """The free working set measured now, against the serve ceiling,
-        or None where it cannot be measured. Read with no pool lock."""
+        or None where it cannot be measured. Read with no pool lock, once
+        the segments the governor took have freed their bytes."""
+        self._shed_settled()
         self._hit("measure")
         if self._headroom_fn is not None:
             return self._headroom_fn()

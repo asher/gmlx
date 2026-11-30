@@ -61,6 +61,9 @@ class _ChatBuild:
         without the log line."""
         from .capacity import preload_gate
 
+        # The segments the governor took free their bytes off the build
+        # lock; the measure waits for them rather than read them as used.
+        self._shed_settled()
         self._hit("measure")
         extra = {"image": True} if image else {}
         room, ceiling, host, floor = self._stream_reservations()

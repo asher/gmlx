@@ -27,8 +27,12 @@ teardown and builds fresh; a draining segment's own load is refused.
 
 The memory governor takes idle segments too, for its peer bytes
 (``gmlx.cluster.memory``): each leaves the pool at once and tears down on
-a thread of its own under the build lock, and its bytes count in
-``shed_segment_bytes`` until that teardown ends.
+a thread of its own, and its bytes count in ``shed_segment_bytes`` until
+that teardown ends. That teardown takes no build lock, which a cold
+build holds for as long as it loads: the join the governor frees the
+bytes for would wait that long. A gate that measures counts the bytes as
+coming free instead: it waits for those teardowns before it measures
+(``_shed_settled``), so their free never defers a load.
 
 A segment's entry counts the prefix-cache snapshots its peer stores here
 besides its weights and KV room: each snapshot, and each prefix entry
@@ -412,9 +416,9 @@ class _Segments:
     def shed_segments(self, want: int) -> int:
         """Take idle segments out of the pool, least recently used first,
         until their bytes cover ``want``, for the governor. Each tears down
-        on a thread of its own, under the build lock as every teardown is,
-        and its bytes count in ``shed_segment_bytes`` until that ends; the
-        caller never waits for the build lock. Returns the bytes taken."""
+        on a thread of its own with no build lock, and its bytes count in
+        ``shed_segment_bytes`` until that ends; neither the caller nor the
+        teardown waits for a build. Returns the bytes taken."""
         if want <= 0:
             return 0
         taken: list = []
@@ -440,12 +444,12 @@ class _Segments:
         return got
 
     def _shed_teardown(self, entry: _Entry, nbytes: int) -> None:
-        """Tear down a segment ``shed_segments`` took, under the build lock,
-        and take its bytes off ``shed_segment_bytes`` however that ends."""
-        released: list = []
+        """Tear down a segment ``shed_segments`` took, with no build lock,
+        and take its bytes off ``shed_segment_bytes`` however that ends,
+        waking the gates that wait for them. A segment holds no worker, so
+        its teardown needs no reservation either."""
         try:
-            with self._teardown_window(released, lambda e: e is entry):
-                self._teardown_all([entry], released)
+            self._teardown_all([entry], [])
         except Exception as e:  # noqa: BLE001 - the thread's end
             _log.warning("the segment of %s the memory governor took did not "
                          "tear down: %s",
@@ -453,6 +457,29 @@ class _Segments:
         finally:
             with self._lock:
                 self._shed_tearing -= nbytes
+                self._idle.notify_all()
+
+    def _shed_settled(self) -> None:
+        """Wait, with no lock held on entry, for the teardowns of the
+        segments the governor took, up to the drain wait. A gate that
+        measures calls it first: their bytes are coming free, and the
+        measure reads them as free only once they are. A teardown past the
+        limit reads as used, as a slow free always did."""
+        with self._lock:
+            if self._shed_tearing <= 0:
+                return
+            self._hit("shed-wait")
+            deadline = time.monotonic() + self._drain_wait_limit()
+            while self._shed_tearing > 0:
+                left = deadline - time.monotonic()
+                if left <= 0:
+                    _log.warning(
+                        "the segments the memory governor took are still "
+                        "tearing down after %.0f s; measuring with their "
+                        "%.1f GB in use", self._drain_wait_limit(),
+                        self._shed_tearing / 1e9)
+                    return
+                self._idle.wait(left)
 
     def _segment_room(self, incoming: int, model_path) -> None:
         """Under _lock: raise SegmentNoRoom unless the idle entries a

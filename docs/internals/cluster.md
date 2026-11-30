@@ -567,10 +567,18 @@ frees them:
   are neither draining nor pinned.
 - `peer_pending_bytes()`: the bytes freed and not yet back. A segment the
   governor takes leaves the pool at once and tears down on a thread of
-  its own (`gmlx-segment-shed`), under the build lock as every teardown
-  does. Its bytes count here until that teardown ends. A segment the
-  pool evicts or drains for a load is that load's room, and never counts
-  here.
+  its own (`gmlx-segment-shed`). Its bytes count here until that teardown
+  ends. A segment the pool evicts or drains for a load is that load's
+  room, and never counts here.
+- That teardown takes no build lock, which a cold build holds for as
+  long as it loads; the join the governor frees the bytes for would wait
+  that long, and past the defer ceiling every cache would go. A gate that
+  measures counts the bytes as coming free instead: the load gate and
+  the LoRA turn's measured room wait for those teardowns before they
+  measure, up to `drain_wait_s`, so a free in flight never defers them.
+  The budget's figures count them free already, so a refit, which
+  checks only the budget, needs no wait. An unload's and an eviction's
+  teardowns stay under the build lock.
 - `evict_peer_bytes(want)`: frees snapshots oldest first, then whole idle
   segments, least recently used first, only for what the snapshots
   cannot cover. It returns the bytes freed now and the bytes newly

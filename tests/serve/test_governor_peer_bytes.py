@@ -117,13 +117,21 @@ def _landed():
 
 @contextlib.contextmanager
 def _teardowns_held(pool):
-    """Hold every teardown behind the build lock, as a cold build would."""
-    pool._build_lock.acquire()
+    """Hold the teardowns of the segments the governor takes at their
+    start, as a slow stop would."""
+    go = threading.Event()
+
+    def seam(name):
+        if (name == "teardown"
+                and threading.current_thread().name == "gmlx-segment-shed"):
+            assert go.wait(30)
+    pool._seam = seam
     try:
         yield
     finally:
-        pool._build_lock.release()
+        go.set()
         _landed()
+        pool._seam = None
 
 
 def _peers(rig, snaps=(), segs=()):

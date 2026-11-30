@@ -906,6 +906,38 @@ def test_a_turn_drains_the_busy_segments_it_needs_and_books_once_they_go(
     _segment(pool, "/d.gguf", 1 * GB / (1 << 30))
 
 
+def test_a_turn_measures_once_the_segments_the_governor_took_are_freed(
+        monkeypatch):
+    """The governor took an idle segment whose teardown still frees its
+    bytes, off the build lock, when a turn measures: the turn waits for
+    it, as a load's gate does, and books on the room it frees instead of
+    a 503 for it."""
+    from test_residency_segment import _segment
+
+    pool = make_pool(monkeypatch, 40, retry=LONG)
+    x = image(pool, "x", 4, busy=True)
+    seg = _segment(pool, "/peer.gguf", 4 * GB / (1 << 30))
+    pool._headroom_fn = lambda: (7 if seg.gone.is_set() else 3) * GB
+    go, held, reached = (threading.Event() for _ in range(3))
+
+    def seam(name):
+        me = threading.current_thread().name
+        if name == "teardown" and me == "gmlx-segment-shed":
+            held.set()
+            assert go.wait(60)
+        elif name in ("shed-wait", "measure") and me == "image-worker-test":
+            reached.set()
+    pool._seam = seam
+    assert pool.shed_segments(1) == seg.footprint
+    assert held.wait(60)
+    t, out = start("image-worker-test",
+                   lambda: pool.lora_turn(x, 6 * GB, subject="s"))
+    assert reached.wait(60)
+    go.set()
+    finish(t, out)
+    assert x.lora.pending == 6 * GB and seg.gone.is_set()
+
+
 def test_a_turn_past_its_limit_beside_segments_names_no_file_of_a_peer(
         monkeypatch):
     """The 503 of a turn whose drain outlasts its limit says the layers

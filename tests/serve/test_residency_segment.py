@@ -145,6 +145,84 @@ def test_the_load_gate_refuses_a_segment_as_no_room(monkeypatch):
     assert resident(pool) == set()
 
 
+def _shed_threads_joined():
+    for t in threading.enumerate():
+        if t.name == "gmlx-segment-shed":
+            t.join(60)
+            assert not t.is_alive()
+
+
+def test_a_shed_segment_tears_down_off_the_build_lock_and_an_unload_under_it():
+    """A cold build holds the build lock for as long as it loads: the
+    segment the governor takes tears down meanwhile, so the join it frees
+    the bytes for waits for no build. A segment its last link unloads
+    still tears down under the lock, as an eviction's victim does."""
+    _, pool, _ = make_pool(64, {})
+    shed = _segment(pool, "/shed.gguf", 4)
+    kept = _segment(pool, "/kept.gguf", 4)
+    locked = {}
+
+    def seam(name):
+        if name == "teardown":
+            locked[threading.current_thread().name] = pool._build_lock.locked()
+    pool._seam = seam
+    with pool._build_lock:                      # a cold build in flight
+        assert pool.shed_segments(1) == 4 * GB
+        assert pool.shed_segment_bytes() == 4 * GB
+        _shed_threads_joined()
+        assert shed.gone.is_set() and pool.shed_segment_bytes() == 0
+    assert pool.unload_segment(kept)
+    assert locked == {"gmlx-segment-shed": True,
+                      threading.current_thread().name: True}
+    assert resident(pool) == set()
+
+
+def test_a_load_that_measures_while_a_shed_segment_frees_waits_for_it(
+        monkeypatch):
+    """The race the build lock once closed: a build's gate measures while
+    the segment the governor took still frees its bytes, off that lock.
+    The gate waits for the teardown and measures after it, so the free
+    never defers the load."""
+    _, pool, _ = make_pool(64, {"/new.gguf": 8})
+    shed = _segment(pool, "/shed.gguf", 4)
+    go, held, reached = (threading.Event() for _ in range(3))
+    measured = []
+
+    def seam(name):
+        if (name == "teardown"
+                and threading.current_thread().name == "gmlx-segment-shed"):
+            held.set()
+            assert go.wait(60)
+        elif name in ("shed-wait", "measure"):
+            reached.set()
+    pool._seam = seam
+
+    def gate(nbytes, model_id, **kw):
+        measured.append(shed.gone.is_set())
+        if not shed.gone.is_set():
+            capacity._defer(f"{model_id} does not fit beside the shed "
+                            "segment", short=4 * GB)
+    monkeypatch.setattr(capacity, "preload_gate", gate)
+    assert pool.shed_segments(1) == 4 * GB
+    assert held.wait(60)
+    box: dict = {}
+
+    def load():
+        try:
+            box["out"] = pool.acquire("/new.gguf", None, "auto")
+        except BaseException as e:  # noqa: BLE001 - to the test
+            box["error"] = e
+    t = threading.Thread(target=load, daemon=True)
+    t.start()
+    assert reached.wait(60)
+    go.set()
+    t.join(60)
+    _shed_threads_joined()
+    assert not t.is_alive() and "out" in box, box.get("error")
+    assert measured == [True] and pool.shed_segment_bytes() == 0
+    pool.release(box["out"])
+
+
 def test_idle_segments_go_by_last_use_not_by_load():
     """The segment loaded first ran a request after the second loaded: a
     load of this Mac's own that needs one segment's room takes the
