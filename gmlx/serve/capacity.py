@@ -517,11 +517,13 @@ def _affine_bpe_vector(geometry, e, raw):
 
 
 def derive_table(gguf_path: str, weight_bytes: float | None = None,
-                 env: dict | None = None) -> dict | None:
+                 env: dict | None = None, kv_costs=None) -> dict | None:
     """The capacity table for serving ``gguf_path`` on this box, or None
     when the header or the device cannot be read (callers keep stock
     behavior then). ``env`` is the model's residency env window; its kv
-    params reprice the quantized layers."""
+    params reprice the quantized layers. ``kv_costs`` replaces the
+    header's KV cost entries: a split model's coordinator holds the KV of
+    its own layers alone."""
     from gmlx.device import metal_info
 
     from .mem_preflight import prompt_kv_bytes, span_tokens
@@ -537,6 +539,8 @@ def derive_table(gguf_path: str, weight_bytes: float | None = None,
         if not (priced and ws):
             return None
         cfg, costs, heads, kv_fp16 = priced
+        if kv_costs is not None:
+            costs = [(w, float(bpt)) for w, bpt in kv_costs]
         from gmlx.gen.prefill_decay import transient_declaration
 
         decl = transient_declaration(cfg)
@@ -1143,12 +1147,14 @@ def _kernel_gate(weight_bytes: float, model_id: str,
 
 
 def install_boot_table(gguf_path: str, weight_bytes: float | None,
-                       model_id: str, env: dict | None = None) -> dict | None:
+                       model_id: str, env: dict | None = None,
+                       kv_costs=None) -> dict | None:
     """Derive, log, install, and gate the capacity table after a build.
     Raises with the numbers when the configuration cannot fit at width
-    1 (unless GMLX_OVERCOMMIT=1, which logs that it is armed)."""
+    1 (unless GMLX_OVERCOMMIT=1, which logs that it is armed).
+    ``kv_costs`` as for :func:`derive_table`."""
     global _TABLE
-    t = derive_table(gguf_path, weight_bytes, env=env)
+    t = derive_table(gguf_path, weight_bytes, env=env, kv_costs=kv_costs)
     if t is None:
         _log.info("[capacity] no table for %s (header or device "
                   "unreadable); stock behavior kept", model_id)

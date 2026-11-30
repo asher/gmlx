@@ -291,11 +291,14 @@ def _room_notes(offers: Sequence[Offer]) -> list[str]:
 
 def plan_split(layer_costs: LayerCosts, spec: ClusterSpec, offers: Sequence[Offer], *,
                ctx: int, width: int = 1, policy: str = "auto", pins: Pins | None = None,
-               profile: Profile | None = None) -> Plan:
+               profile: Profile | None = None, short: str | None = None) -> Plan:
     """The plan for a model of ``layer_costs`` cut as ``spec`` allows,
     over ``offers`` (this Mac's is the one marked ``local``), with KV for
     ``width`` requests of ``ctx`` tokens. ``policy`` is the model's split
-    setting. ``pins`` fix the Macs, the cuts or both."""
+    setting. ``pins`` fix the Macs, the cuts or both. ``short``, under
+    ``auto``, says why a load of the whole model on this Mac fell short
+    as its build measured it: the plan splits it whatever the priced fit
+    says."""
     if policy not in POLICIES:
         raise ValueError(f"split policy {policy!r} is not one of {', '.join(POLICIES)}")
     if layer_costs.n_layers != spec.n_layers:
@@ -326,7 +329,9 @@ def plan_split(layer_costs: LayerCosts, spec: ClusterSpec, offers: Sequence[Offe
         return local(whole.fits, "split: never keeps the model on this Mac")
     here = f"{'fits' if whole.fits else 'does not fit'} this Mac {at}: needs " \
            f"{_gb(whole.need_bytes)} of {_gb(whole.room_bytes)}"
-    if policy == "auto" and whole.fits:
+    if policy == "auto" and short:
+        here = f"does not fit this Mac: {short}"
+    elif policy == "auto" and whole.fits:
         return local(True, here)
     reasons = [here if policy == "auto" else f"split: always splits it ({here})"]
     if not spec.cuts:
@@ -560,13 +565,26 @@ def peer_offer(name: str, stat: Mapping, node_id: str = "") -> Offer | None:
     return Offer(name, max(0, int(room)), estimated=True, node_id=node_id)
 
 
-def plan_for(gguf_path: str, offers: Sequence[Offer], *, ctx: int | None = None,
-             width: int | None = None, policy: str = "auto", pins: Pins | None = None,
-             profile: Profile | None = None, env: dict | None = None) -> tuple[Plan, dict]:
-    """Price ``gguf_path`` and plan it over ``offers``. Returns the plan
-    and the model facts it was made from (``model_type``, ``n_layers``,
-    ``cuts``). A model type a cluster does not split plans local, with
-    the reason. ``ctx`` defaults to the model's context, ``width`` to 1."""
+@dataclass(frozen=True)
+class Priced:
+    """A GGUF priced for a plan: its facts (``path``, ``model_type``,
+    ``n_layers``, ``cuts``), its spec, its layer costs, and the context
+    and width they are priced at. ``refusal`` says why a cluster does not
+    split its model type, which is then priced whole, as one range with
+    no cut."""
+
+    facts: dict
+    spec: ClusterSpec
+    costs: LayerCosts
+    ctx: int
+    width: int
+    refusal: str | None = None
+
+
+def price_for(gguf_path: str, *, ctx: int | None = None, width: int | None = None,
+              env: dict | None = None) -> Priced:
+    """Price ``gguf_path`` for a plan. ``ctx`` defaults to the model's
+    context, ``width`` to 1."""
     from gmlx.serve import capacity
 
     from .errors import ClusterRefusal
@@ -580,18 +598,48 @@ def plan_for(gguf_path: str, offers: Sequence[Offer], *, ctx: int | None = None,
     try:
         model_type, spec = model_spec(gguf_path, cfg)
     except ClusterRefusal as e:
-        # Priced whole, as one range with no cut, so the plan still says
-        # whether it fits this Mac.
         layers = (cfg or {}).get("num_hidden_layers")
         if not isinstance(layers, int) or layers <= 0:
             raise
         spec = ClusterSpec(n_layers=layers, cuts=())
         costs = layer_costs_of(gguf_path, spec, ctx=int(ctx), width=width, env=env,
                                priced=priced)
-        plan = plan_split(costs, spec, offers, ctx=int(ctx), width=width, policy="never")
         facts.update(n_layers=layers, cuts=[])
-        return replace(plan, reasons=(str(e),)), facts
+        return Priced(facts, spec, costs, int(ctx), width, refusal=str(e))
     facts.update(model_type=model_type, n_layers=spec.n_layers, cuts=list(spec.cuts))
     costs = layer_costs_of(gguf_path, spec, ctx=int(ctx), width=width, env=env, priced=priced)
-    return plan_split(costs, spec, offers, ctx=int(ctx), width=width, policy=policy,
-                      pins=pins, profile=profile), facts
+    return Priced(facts, spec, costs, int(ctx), width)
+
+
+def plan_priced(priced: Priced, offers: Sequence[Offer], *, policy: str = "auto",
+                pins: Pins | None = None, profile: Profile | None = None,
+                short: str | None = None) -> Plan:
+    """:func:`plan_split` of a priced GGUF. A model type a cluster does
+    not split plans local, with the reason."""
+    if priced.refusal is not None:
+        plan = plan_split(priced.costs, priced.spec, offers, ctx=priced.ctx,
+                          width=priced.width, policy="never")
+        return replace(plan, reasons=(priced.refusal,))
+    return plan_split(priced.costs, priced.spec, offers, ctx=priced.ctx, width=priced.width,
+                      policy=policy, pins=pins, profile=profile, short=short)
+
+
+def plan_for(gguf_path: str, offers: Sequence[Offer], *, ctx: int | None = None,
+             width: int | None = None, policy: str = "auto", pins: Pins | None = None,
+             profile: Profile | None = None, env: dict | None = None) -> tuple[Plan, dict]:
+    """Price ``gguf_path`` and plan it over ``offers``. Returns the plan
+    and the model facts it was made from (``model_type``, ``n_layers``,
+    ``cuts``). A model type a cluster does not split plans local, with
+    the reason. ``ctx`` defaults to the model's context, ``width`` to 1."""
+    priced = price_for(gguf_path, ctx=ctx, width=width, env=env)
+    return plan_priced(priced, offers, policy=policy, pins=pins, profile=profile), priced.facts
+
+
+def local_kv_costs(costs: LayerCosts, end: int) -> list:
+    """The KV cost entries ``(window, bytes per token)`` of layers
+    ``[0, end)``: their own, and their share of the entries no one layer
+    owns."""
+    out = [e for layer in costs.kv[:end] for e in layer]
+    share = end / max(1, costs.n_layers)
+    out += [(win, bpt * share) for win, bpt in costs.spread_kv]
+    return out
