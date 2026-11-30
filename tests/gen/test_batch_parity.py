@@ -46,15 +46,10 @@ import mlx.core as mx  # noqa: E402
 # set spans the K-quant module types: dense (KQuantLinear), MoE (gather_qmm),
 # absorbed-MLA (KQuantMultiLinear), and MXFP4. Dense+SWA coverage comes from
 # gemma3 / gemma4 (both use scaled_dot_product_attention and batch correctly).
-#
-# gemma2 is deliberately EXCLUDED: mlx-lm's gemma2 is the lone arch that hand-rolls
-# attention to apply the +-50 attn-logit softcap, then does a manual `scores + mask`
-# (gemma2.py) instead of sdpa - and that path mishandles BatchGenerator's ragged
-# left-padded mask, so ragged batched decode diverges confidently. It is an upstream
-# mlx-lm defect, not a gmlx/kq one: single-stream matches llama.cpp token-for-
-# token, batch-size-1 == single-stream, and the sdpa-based gemma3/gemma4 batch cleanly.
+# gemma2 builds its scores by hand for the attention logit softcap; its ragged
+# batch mask is aligned to the grouped scores (tests/upstream/test_gemma2_batch_mask.py).
 CANDIDATE_ARCHES = [
-    "qwen2", "qwen3", "llama", "gemma3", "phi3", "glm4",
+    "qwen2", "qwen3", "llama", "gemma2", "gemma3", "phi3", "glm4",
     "qwen2moe", "qwen3moe", "mixtral", "glm4moe", "gemma4",
     "deepseek2", "nemotron_h_moe", "gpt-oss", "seed_oss", "smollm3", "granite",
     "ernie4_5-moe", "minimax-m2", "minimax-m3", "hunyuan-moe", "granitehybrid",
@@ -94,8 +89,8 @@ N_TOKENS = 32
 # ULP scales with logit magnitude (0.0/0.0625/0.125 measured on qwen3/phi3/gemma4,
 # but ~0.5-1.0 nat once an uncapped model's top logits run large), so a tight bound
 # would flake on a genuine tie. A real attention/masking/position bug instead
-# promotes a far-rank token at *many* nats: the excluded gemma2 batched path (see
-# CANDIDATE_ARCHES) showed rank-16-to-137 tokens at 2.3-7.0 nats - the divergence
+# promotes a far-rank token at *many* nats: gemma2's batched path before its mask
+# fix showed rank-16-to-137 tokens at 2.3-7.0 nats - the divergence
 # magnitude this bound is calibrated against. 1.3 clears any plausible bf16-ULP tie
 # yet stays far below that real-bug regime (the failure prints the rank to confirm).
 TIE_EPS = 1.3
