@@ -405,8 +405,13 @@ segment the follower sends a `CONTINUE` every 2 s, with the state
 `loading` and the bytes of the segment's tensors read so far. The
 page-cache populate reads those tensors and no others of the file, and
 its readers count each run as they read it, so the count rises while
-the loader works on the rest. A load that hangs stops the count, and the
-coordinator fails the LOAD once `timeout_s` passes without progress.
+they read. A LOAD that starts while a load of the whole file streams it
+joins that stream and counts only its own tensors' bytes. Once the
+populate has read them, and when none runs (the pages are resident, or
+`GMLX_RESIDENCY_WARM=0`), the count stands still while the loader works
+on the rest. The coordinator fails the LOAD once `timeout_s` passes
+without progress: a load that hangs, and also one whose stages after
+the populate take longer than that.
 The reply's header model id names the segment on this link, and its meta
 has `model`, `start`, `end`, `weight_bytes` and `kv_bytes`. A second
 LOAD of the same range on a link gets the same id; a LOAD from another
