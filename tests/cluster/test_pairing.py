@@ -2,6 +2,7 @@
 the peer store's files. CPU only."""
 from __future__ import annotations
 
+import errno
 import json
 import logging
 import stat
@@ -145,6 +146,60 @@ def test_a_repairing_whose_ok_does_not_go_out_keeps_the_old_record(nodes, monkey
     assert not lst.paired.is_set()
     assert [(p.node_id, p.name, p.key) for p in b.home.peers()] == [
         (old.node_id, old.name, old.key)]
+
+
+@pytest.mark.parametrize("fails_from", [2, 3])
+def test_a_repairing_taken_back_on_a_failing_disk_keeps_a_record(nodes, monkeypatch, caplog,
+                                                                  fails_from):
+    """The take-back is one write. When the disk refuses writes from the
+    one after the store's, the old record returns whole; when it refuses
+    the take-back itself, the new record stays and the log says so."""
+    a, b = nodes
+    lst = b.listener
+    old = b.home.find("alpha")
+    lst.expect_pairing(pairing.pair_key("K7QD2MX9PT", b.home.node_id()), time.time() + 600)
+    real_send, real_save = lst._send, pairing.ClusterHome._save
+    saves = []
+
+    def send(conn, frame):
+        if frame.op == P.Op.AUTH | P.REPLY and not frame.meta:
+            conn.hang_up()
+            raise ClusterLinkError("the joiner is gone")
+        real_send(conn, frame)
+
+    def save(self, peers):
+        saves.append(len(peers))
+        if len(saves) >= fails_from:
+            raise OSError(errno.ENOSPC, "No space left on device")
+        real_save(self, peers)
+    monkeypatch.setattr(lst, "_send", send)
+    monkeypatch.setattr(pairing.ClusterHome, "_save", save)
+    with caplog.at_level(logging.WARNING, logger="gmlx.cluster.listener"):
+        with pytest.raises(ClusterLinkError):
+            pair_with(TcpTransport(), LOOPBACK, lst.port, "K7QD2MX9PT", mine=a.mine())
+        b.settle()
+    (rec,) = b.home.peers()
+    assert (rec.node_id, rec.name) == (old.node_id, old.name)
+    lines = [r.getMessage() for r in caplog.records if "take back" in r.getMessage()]
+    if fails_from == 3:
+        assert rec.key == old.key and lines == []
+    else:
+        assert rec.key != old.key
+        assert lines == ["cluster: could not take back the pairing with alpha ([Errno 28] "
+                         "No space left on device); this Mac keeps the new key for alpha, "
+                         "which that Mac did not store; pair the two Macs again"]
+
+
+def test_a_take_back_goes_by_node_id_and_spares_a_record_paired_again(tmp_path):
+    home = pairing.ClusterHome(tmp_path)
+    home.add_peer(_rec("n2", "n1"))                # named as the other's node id
+    first = home.add_peer(_rec("n1", "studio"))
+    home.add_peer(pairing.PeerRecord(node_id="n1", name="studio", key="11" * 32))
+    assert not home.revert_peer(first, None)       # paired again since: left alone
+    again = home.find_id("n1")
+    assert again.key == "11" * 32
+    assert home.revert_peer(again, None)
+    assert [(p.node_id, p.name) for p in home.peers()] == [("n2", "n1")]
 
 
 def test_pairing_without_a_waiting_code_is_refused(make_node):

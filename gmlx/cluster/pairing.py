@@ -268,19 +268,36 @@ class ClusterHome:
         _write_private(self.peers_path, json.dumps(
             {"peers": [asdict(p) for p in peers]}, indent=2) + "\n")
 
+    @staticmethod
+    def _put(peers: list[PeerRecord], rec: PeerRecord) -> list[PeerRecord]:
+        peers = [p for p in peers if p.node_id != rec.node_id]
+        taken = {p.name for p in peers}
+        base, n = rec.name, 2
+        while rec.name in taken:
+            rec.name = f"{base}-{n}"
+            n += 1
+        return [*peers, rec]
+
     def add_peer(self, rec: PeerRecord) -> PeerRecord:
         """Store a peer. A record with the same node id is replaced. A name
         another peer holds gets a numbered suffix."""
         with self.locked():
-            peers = [p for p in self.peers() if p.node_id != rec.node_id]
-            taken = {p.name for p in peers}
-            base, n = rec.name, 2
-            while rec.name in taken:
-                rec.name = f"{base}-{n}"
-                n += 1
-            peers.append(rec)
-            self._save(peers)
+            self._save(self._put(self.peers(), rec))
         return rec
+
+    def revert_peer(self, rec: PeerRecord, old: PeerRecord | None) -> bool:
+        """Take back the add_peer that stored ``rec``, in one write: ``old``,
+        the record it replaced, returns, or with none ``rec`` goes by node
+        id. False, and nothing written, when the store no longer holds
+        ``rec`` with its key."""
+        with self.locked():
+            peers = self.peers()
+            cur = next((p for p in peers if p.node_id == rec.node_id), None)
+            if cur is None or cur.key != rec.key:
+                return False
+            rest = [p for p in peers if p is not cur]
+            self._save(self._put(rest, old) if old is not None else rest)
+        return True
 
     def remove_peer(self, name_or_id: str) -> PeerRecord | None:
         with self.locked():

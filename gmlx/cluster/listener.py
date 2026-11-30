@@ -605,13 +605,17 @@ class Listener:
 
     def _unstore_pairing(self, rec: pairing.PeerRecord, old: pairing.PeerRecord | None
                          ) -> None:
-        """Put the peer store back as it was before ``rec``."""
+        """Put the peer store back as it was before ``rec``, while it still
+        holds ``rec``."""
         try:
-            self.home.remove_peer(rec.node_id)
-            if old is not None:
-                self.home.add_peer(old)
+            self.home.revert_peer(rec, old)
         except (pairing.PairingError, OSError) as e:
-            _log.warning("cluster: could not take back the pairing with %s: %s", rec.name, e)
+            left = (f"this Mac keeps the new key for {rec.name}, which that Mac did not "
+                    "store; pair the two Macs again" if old is not None else
+                    f"this Mac keeps a pairing with {rec.name} that Mac did not store; run "
+                    f"`gmlx cluster remove {rec.name}`")
+            _log.warning("cluster: could not take back the pairing with %s (%s); %s",
+                         rec.name, e, left)
 
     def _serve_session(self, s: Session) -> None:
         conn = s.conn
