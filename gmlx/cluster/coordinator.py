@@ -1,0 +1,232 @@
+"""The coordinator's end of a split model.
+
+The coordinator loads the model with its own segment, layer 0 up to the
+first cut, plus the embedding, the final norm and the head; the followers
+hold the other segments, each loaded over its own link
+(``gmlx.cluster.hop.load``). :func:`install` then makes that model the
+whole model's forward, and leaves its ``__call__`` untouched:
+
+- The trunk's class becomes a subclass whose ``__call__`` runs the
+  adapter's ``begin``, the local layers, then one :meth:`Hop.run` per
+  remote segment in order, then ``end``. It keeps the trunk's signature,
+  module and name, so the engine's probes of the trunk read as before, and
+  takes ``keep_last``: a forward that keeps only its last columns asks the
+  last follower for those alone.
+- The model's class becomes a subclass whose ``make_cache`` gives the local
+  layers' caches and one ``RemoteSegmentCache`` per remote segment, and
+  whose ``fused_greedy_decode``, where the model has one, is None, as that
+  path runs every layer here.
+
+The thread a split model's forward runs on reads the followers' headroom
+through the memory hooks (``gmlx.cluster.memory``).
+"""
+from __future__ import annotations
+
+import functools
+import inspect
+import logging
+import threading
+
+from . import memory
+from .cache import RemoteSegmentCache
+from .placement import KIND_SPLIT
+
+_log = logging.getLogger(__name__)
+
+# The subclasses made for a split, by (base class, role), made once each.
+_CLASSES: dict = {}
+_CLASSES_LOCK = threading.Lock()
+
+
+class Split:
+    """A split model as installed: its adapter, its plan and the hop of
+    each remote segment, in layer order."""
+
+    def __init__(self, owner, trunk, adapter, plan, hops):
+        self.owner = owner
+        self.trunk = trunk
+        self.adapter = adapter
+        self.plan = plan
+        self.hops = list(hops)
+        self.spec = adapter.spec(trunk)
+        self.local_end = plan.placements[0].end
+        self.closed = False
+        p0 = plan.placements[0]
+        self._shares = [_share(p, p0) for p in plan.placements[1:]]
+
+    # The forward.
+
+    def forward(self, trunk, args, kwargs):
+        keep = kwargs.pop("keep_last", None)
+        adapter = self.adapter
+        inputs, cache, kw = adapter.bind(trunk, args, kwargs)
+        memory.bind_thread(self)
+        c = self.local_end
+        if cache is None:
+            local, remote = None, [None] * len(self.hops)
+        else:
+            cache = list(cache)
+            if len(cache) != c + len(self.hops):
+                raise ValueError(f"this split model takes {c + len(self.hops)} caches, "
+                                 f"got {len(cache)}")
+            local, remote = cache[:c], cache[c:]
+        h, carry = adapter.begin(trunk, inputs, cache, kw)
+        aux = adapter.local_aux(trunk, h, local, 0, c, carry)
+        h, carry = adapter.layers(trunk, h, local, 0, c, aux, carry)
+        phase = _phase(h)
+        last = len(self.hops) - 1
+        for i, (hop, rc) in enumerate(zip(self.hops, remote)):
+            if rc is not None:
+                if not isinstance(rc, RemoteSegmentCache):
+                    raise TypeError(f"layers {hop.start}-{hop.end} take a remote segment "
+                                    f"cache, got {type(rc).__name__}")
+                if rc.segment is None:
+                    rc.segment = hop
+                elif rc.segment is not hop:
+                    raise ValueError(f"a cache of another segment for layers "
+                                     f"{hop.start}-{hop.end}")
+            h, carry = hop.run(h, carry, rc, carry_roles=self.spec.carry_roles,
+                               keep=int(keep) if keep and i == last else 0, phase=phase)
+        return adapter.end(trunk, h, carry, kw)
+
+    def make_cache(self) -> list:
+        local = self.adapter.make_cache(self.owner, 0, self.local_end)
+        return [*local, *(RemoteSegmentCache(hop) for hop in self.hops)]
+
+    # What the memory hooks and the metrics read.
+
+    def peer_headrooms(self) -> list:
+        """``(peer, headroom)`` of each follower, as its last forward
+        reported it, or None before one did."""
+        return [(hop.peer, hop.headroom_bytes) for hop in self.hops]
+
+    def peer_shares(self) -> list:
+        """``(peer, share, headroom)`` of each follower: its KV bytes per
+        byte of this Mac's KV, from the plan, and its headroom."""
+        return [(hop.peer, share, hop.headroom_bytes)
+                for hop, share in zip(self.hops, self._shares)]
+
+    def remote_bytes(self) -> int:
+        """The bytes of the segments' caches on the followers, as their last
+        forwards reported them."""
+        return sum(int(hop.cache_bytes) for hop in self.hops)
+
+    @property
+    def broken(self) -> str | None:
+        """Why a hop broke, or None."""
+        for hop in self.hops:
+            if hop.broken:
+                return f"{hop.peer}: {hop.broken}"
+        return None
+
+    @property
+    def draining(self) -> bool:
+        return any(hop.draining for hop in self.hops)
+
+    # The end.
+
+    def close(self) -> None:
+        """Unload every remote segment and close its link. The model's
+        forward fails from then on; the memory hooks leave it out."""
+        self.closed = True
+        for hop in self.hops:
+            hop.unload()
+
+    def uninstall(self) -> None:
+        """Give the trunk and the model their own classes back."""
+        for obj in (self.trunk, self.owner):
+            base = getattr(type(obj), "_gmlx_split_base", None)
+            if base is not None:
+                obj.__class__ = base
+            obj.__dict__.pop("_gmlx_split", None)
+
+
+def install(model, adapter, plan, hops) -> Split:
+    """Make ``model``, loaded with the coordinator's segment of ``plan``,
+    run the whole split forward, through ``hops``: one loaded hop per
+    remote placement of the plan, in order. Raises ValueError for a plan
+    that is not a split, hops that do not match its placements, or a model
+    already split, and ClusterRefusal for a trunk the adapter does not
+    know."""
+    if plan.kind != KIND_SPLIT:
+        raise ValueError(f"install takes a split plan, not {plan.kind!r}")
+    adapter.check(model)
+    trunk = adapter.trunk_of(model)
+    segments = plan.segments(adapter.spec(trunk))
+    hops = list(hops)
+    if len(hops) != len(segments) - 1:
+        raise ValueError(f"the plan has {len(segments) - 1} remote segments, "
+                         f"got {len(hops)} hops")
+    for seg, hop in zip(segments[1:], hops):
+        if (hop.start, hop.end) != (seg.start, seg.end):
+            raise ValueError(f"a hop of layers {hop.start}-{hop.end} where the plan has "
+                             f"{seg.start}-{seg.end}")
+    if "_gmlx_split" in model.__dict__ or "_gmlx_split" in trunk.__dict__:
+        raise ValueError("this model is already split")
+    split = Split(model, trunk, adapter, plan, hops)
+    object.__setattr__(trunk, "_gmlx_split", split)
+    object.__setattr__(model, "_gmlx_split", split)
+    trunk.__class__ = _trunk_class(type(trunk))
+    model.__class__ = _owner_class(type(model))
+    return split
+
+
+def _share(p, p0) -> float:
+    """``p``'s KV bytes per byte of ``p0``'s, by layers when ``p0``'s
+    are 0."""
+    if p0.kv_bytes > 0:
+        return p.kv_bytes / p0.kv_bytes
+    return (p.end - p.start) / max(1, p0.end - p0.start)
+
+
+def _phase(h) -> str:
+    """The calling thread's phase, or one by the forward's width."""
+    from gmlx.serve import cb_phase
+
+    ph = cb_phase.snapshot()[0]
+    if ph in ("prefill", "decode"):
+        return ph
+    return "prefill" if h.ndim > 1 and h.shape[1] > 1 else "decode"
+
+
+def _derived(base, role: str, ns: dict):
+    """The subclass of ``base`` for ``role``, made once, with ``base``'s
+    module, name and qualified name."""
+    with _CLASSES_LOCK:
+        cls = _CLASSES.get((base, role))
+        if cls is None:
+            cls = type(base.__name__, (base,), {
+                "__module__": base.__module__, "__qualname__": base.__qualname__,
+                "_gmlx_split_base": base, **ns})
+            _CLASSES[(base, role)] = cls
+        return cls
+
+
+def _trunk_class(base):
+    call = base.__call__
+
+    @functools.wraps(call)
+    def __call__(self, *args, **kwargs):
+        return self.__dict__["_gmlx_split"].forward(self, args, kwargs)
+    __call__.__signature__ = _with_keep_last(inspect.signature(call))  # type: ignore[attr-defined]
+    return _derived(base, "trunk", {"__call__": __call__})
+
+
+def _with_keep_last(sig: inspect.Signature) -> inspect.Signature:
+    """``sig`` with a keyword-only ``keep_last`` when it has none."""
+    params = list(sig.parameters.values())
+    if any(p.name == "keep_last" for p in params):
+        return sig
+    keep = inspect.Parameter("keep_last", inspect.Parameter.KEYWORD_ONLY, default=None)
+    at = next((i for i, p in enumerate(params) if p.kind == p.VAR_KEYWORD), len(params))
+    return sig.replace(parameters=[*params[:at], keep, *params[at:]])
+
+
+def _owner_class(base):
+    def make_cache(self):
+        return self.__dict__["_gmlx_split"].make_cache()
+
+    ns: dict = {"make_cache": make_cache}
+    if callable(getattr(base, "fused_greedy_decode", None)):
+        ns["fused_greedy_decode"] = None
+    return _derived(base, "owner", ns)

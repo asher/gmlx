@@ -1,0 +1,220 @@
+"""The coordinator's end of one remote segment: its link, its cache ops and
+the forward across its cut.
+
+A :class:`Hop` is the ``SegmentRef`` that the stand-ins of its segment
+(``gmlx.cluster.cache``) send their cache ops through, and :meth:`Hop.run`
+is the step of a split model's forward from one segment to the next. It
+evaluates the hidden state and the carry, sends them in one FORWARD with the
+handle of the request's caches on the follower, and returns what the
+follower's layers made of them. The follower makes those caches on a
+stand-in's first op, so a forward with fresh caches costs one CACHE_MAKE
+before it.
+
+Each reply may name in ``evicted`` the prefix snapshots the follower dropped
+for room. The link's ``on_evicted`` is the hop's: it marks the stand-ins
+that hold them (``mark_evicted``), and drops at once, from each prefix cache
+that stored a cache of this segment (:meth:`Hop.watch_prefix_cache`), the
+entries that hold one, so no lookup picks an entry it can no longer
+restore.
+
+A link error, or a reply after which the follower closes the link, leaves
+the hop ``broken`` with the reason. So does a FORWARD or a cache op on a
+request's cache that the follower answers with no such segment or cache, as
+the two Macs then disagree on what the split holds: the follower drops a
+request's cache only when its link ends or the segment goes, and each of
+those closes the link. Only a prefix-cache copy, reserve or merge may name
+a handle it dropped for room before a reply said so, which the stand-in
+takes as a prefix miss. A broken split is torn down and planned again.
+
+Each FORWARD's reply carries the follower's headroom and the bytes of the
+segment's caches there, which the memory hooks and the metrics read.
+"""
+from __future__ import annotations
+
+import logging
+import threading
+import weakref
+
+from . import protocol
+from .cache import SegmentRef, drop_evicted_prefix_entries, mark_evicted
+from .errors import CLOSING, ClusterLinkError, ClusterProtocolError, ClusterRemoteError, Status
+from .protocol import Op
+
+_log = logging.getLogger(__name__)
+
+# A FORWARD, or a cache op on a request's cache, answered with one of these
+# leaves the split broken.
+_DISAGREE = frozenset({Status.E_NOT_FOUND, Status.E_STALE})
+_FLOATS = (protocol.Dtype.FLOAT16, protocol.Dtype.FLOAT32, protocol.Dtype.BFLOAT16)
+
+
+def load(link, *, identity: str, file: str, start: int, end: int, kv_bytes: int,
+         on_continue=None) -> "Hop":
+    """Load layers ``[start, end)`` of the GGUF of ``identity``, which the
+    follower finds by its basename ``file``, on ``link``'s follower with
+    ``kv_bytes`` of KV room, and return its hop. Raises what the LOAD
+    raises; a reply for another range closes the link."""
+    reply = link.request(Op.LOAD, meta={"identity": identity, "file": file,
+                                        "start": int(start), "end": int(end),
+                                        "kv_bytes": int(kv_bytes)},
+                         on_continue=on_continue)
+    meta = reply.meta or {}
+    if not reply.model or (meta.get("start"), meta.get("end")) != (int(start), int(end)):
+        link.close("a LOAD reply for another range")
+        raise ClusterProtocolError(f"{link.peer}: LOAD of layers {start}-{end} was answered "
+                                   f"for {meta.get('start')}-{meta.get('end')}", peer=link.peer)
+    return Hop(link, reply.model, start, end)
+
+
+def _prefix_op(op: int, meta: dict) -> bool:
+    """An op of the prefix cache, which may name a snapshot the follower
+    dropped for room: a snapshot or a reserved copy, a reserve, a merge."""
+    if op == Op.CACHE_CLONE:
+        return bool(meta.get("snapshot")) or "reserve" in meta
+    return op in (Op.CACHE_RESERVE, Op.CACHE_MERGE)
+
+
+class Hop(SegmentRef):
+    """Layers ``[start, end)`` loaded as segment ``model_id`` on the
+    follower at the other end of ``link``. One hop owns its link: no other
+    segment's ops ride it."""
+
+    def __init__(self, link, model_id: int, start: int, end: int):
+        self.link = link
+        self.model_id = int(model_id)
+        self.start, self.end = int(start), int(end)
+        self.peer = link.peer
+        # From the last FORWARD's reply: the follower's headroom, None until
+        # one reported it, and the bytes of the segment's caches there.
+        self.headroom_bytes: int | None = None
+        self.cache_bytes = 0
+        self.broken: str | None = None
+        self._watched: weakref.WeakSet = weakref.WeakSet()
+        self._watch_lock = threading.Lock()
+        link.on_evicted = self._evicted
+
+    @property
+    def draining(self) -> bool:
+        """The follower drains the segment for a load of its own."""
+        return bool(self.link.draining)
+
+    # The cache ops of the stand-ins.
+
+    def cache_op(self, op: int, handles=(), meta: dict | None = None) -> dict:
+        meta = dict(meta or {})
+        if handles:
+            meta["handles"] = [int(h) for h in handles]
+        try:
+            return self.link.request(op, model=self.model_id, meta=meta).meta or {}
+        except (ClusterLinkError, ClusterRemoteError) as e:
+            self._failed(e, request=not _prefix_op(op, meta))
+            raise
+
+    def queue_free(self, handle: int) -> None:
+        self.link.queue_free(handle)
+
+    # The forward.
+
+    def run(self, h, carry: dict, cache, *, carry_roles=(), keep: int = 0,
+            phase: str | None = None):
+        """Run the segment's layers on ``h`` and ``carry`` against ``cache``,
+        the request's stand-in for this segment, or no caches for None.
+        Returns the hidden state, its last ``keep`` columns for a non-zero
+        ``keep``, and the carry. ``phase`` (``prefill`` or ``decode``) sets
+        the follower's command buffer caps for the run."""
+        import mlx.core as mx
+
+        mx.eval(h, *carry.values())
+        tensors = [protocol.Tensor.from_mx(h, protocol.ROLE_HIDDEN)]
+        for i, role in enumerate(carry_roles):
+            if role in carry:
+                tensors.append(protocol.Tensor.from_mx(carry[role], protocol.ROLE_CARRY + i))
+        try:
+            handle = cache.ensure() if cache is not None else 0
+            reply = self.link.request(Op.FORWARD, model=self.model_id, handle=handle,
+                                      aux=int(keep), tensors=tensors,
+                                      meta={"phase": phase} if phase else None)
+        except (ClusterLinkError, ClusterRemoteError) as e:
+            self._failed(e, request=True)
+            raise
+        out, out_carry = self._outputs(reply, h, keep, carry_roles)
+        meta = reply.meta or {}
+        if cache is not None:
+            cache._note(meta)
+        head = meta.get("headroom_bytes")
+        self.headroom_bytes = head if isinstance(head, int) and not isinstance(head, bool) else None
+        if reply.stats is not None:
+            self.cache_bytes = int(reply.stats.cache_bytes)
+        return out, out_carry
+
+    def _outputs(self, reply, h, keep: int, carry_roles):
+        """The hidden state and carry of a FORWARD's reply: one hidden state
+        of the sent shape, cut to ``keep`` columns, and the carry roles of
+        the segment. Anything else closes the link."""
+        cols = min(int(keep), h.shape[1]) if keep else h.shape[1]
+        want = (h.shape[0], cols, *h.shape[2:])
+        hidden = [t for t in reply.tensors if t.role == protocol.ROLE_HIDDEN]
+        bad = None
+        if len(hidden) != 1 or tuple(hidden[0].shape) != want or hidden[0].dtype not in _FLOATS:
+            got = [tuple(t.shape) for t in hidden]
+            bad = f"a FORWARD reply's hidden state is {got}, not one float of shape {want}"
+        carry: dict = {}
+        for t in reply.tensors:
+            if bad is not None or t.role == protocol.ROLE_HIDDEN:
+                continue
+            i = t.role - protocol.ROLE_CARRY
+            if not 0 <= i < len(carry_roles) or carry_roles[i] in carry or t.dtype not in _FLOATS:
+                bad = f"a FORWARD reply's tensor of role {t.role:#x} is no carry of the segment"
+                continue
+            carry[carry_roles[i]] = t.to_mx()
+        if bad is not None:
+            self.link.close(bad)
+            self.broken = self.broken or bad
+            raise ClusterProtocolError(f"{self.peer}: {bad}", peer=self.peer)
+        return hidden[0].to_mx(), carry
+
+    def _failed(self, e: Exception, *, request: bool = False) -> None:
+        """``request``: the op ran on a request's cache, which the follower
+        holds while the split stands."""
+        if isinstance(e, ClusterRemoteError) and not (
+                e.status in CLOSING or (request and e.status in _DISAGREE)):
+            return
+        if self.broken is None:
+            self.broken = str(e)
+
+    # Snapshots the follower dropped.
+
+    def watch_prefix_cache(self, manager) -> None:
+        """``manager`` stored a cache of this segment: the entries of it
+        that hold a snapshot the follower drops are dropped as the drop is
+        named."""
+        with self._watch_lock:
+            self._watched.add(manager)
+
+    def _evicted(self, handles: list) -> None:
+        """The link's ``on_evicted``, on the requesting thread with the link
+        held. No prefix cache sends an op while it holds its lock, so taking
+        that lock here waits on no link."""
+        if not mark_evicted(self, handles):
+            return
+        with self._watch_lock:
+            managers = list(self._watched)
+        for manager in managers:
+            n = drop_evicted_prefix_entries(manager, self)
+            if n:
+                _log.info("cluster: %s dropped %d prefix entr%s of layers %d-%d for room",
+                          self.peer, n, "y" if n == 1 else "ies", self.start, self.end)
+
+    # The end.
+
+    def unload(self) -> None:
+        """Send UNLOAD and close the link. A link already closed is left as
+        it is; the follower freed its caches when it closed."""
+        try:
+            if not self.link.closed:
+                self.link.request(Op.UNLOAD, model=self.model_id)
+        except (ClusterLinkError, ClusterRemoteError) as e:
+            _log.info("cluster: the unload of layers %d-%d on %s failed: %s",
+                      self.start, self.end, self.peer, e)
+        finally:
+            self.link.bye()

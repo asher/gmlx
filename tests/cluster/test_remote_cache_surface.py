@@ -320,3 +320,38 @@ def test_a_warm_batch_with_a_row_the_follower_dropped_prefills_cold():
     assert n == 16 and isinstance(out[2], RemoteSegmentCache) and out[2].batch
     seg.held.pop(rows[0][2].handle)              # evicted on the follower
     assert apc.make_warm_batch_exact_cache_multi(rows, [16, 8]) == (None, 0)
+
+
+def test_a_segment_is_keyed_by_identity_whatever_its_fields():
+    """A dataclass ref does not hash, and two frozen ones of equal fields
+    hash alike: each is still one segment of its own."""
+    import dataclasses
+
+    from gmlx.cluster.cache import mark_evicted
+
+    @dataclasses.dataclass
+    class Plain(SegmentRef):
+        start: int = 2
+        end: int = 4
+        peer: str = "beta"
+
+        def queue_free(self, handle):
+            pass
+
+    @dataclasses.dataclass(frozen=True)
+    class Frozen(SegmentRef):
+        start: int = 2
+        end: int = 4
+        peer: str = "beta"
+
+        def queue_free(self, handle):
+            pass
+
+    plain = Plain()
+    a, b = Frozen(), Frozen()
+    assert a == b and hash(a) == hash(b)
+    held = [RemoteSegmentCache(s, handle=7) for s in (plain, a, b)]
+    assert mark_evicted(b, [7]) == 1 and held[2].evicted
+    assert not held[0].evicted and not held[1].evicted
+    assert mark_evicted(plain, [7]) == 1 and held[0].evicted
+    assert mark_evicted(a, [7]) == 1 and held[1].evicted

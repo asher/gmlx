@@ -24,7 +24,10 @@ the entry and prefills from zero.
 The follower prices those snapshots and drops the oldest when it needs
 the room, and its replies name them in ``evicted``. :func:`mark_evicted`
 marks the stand-ins that hold them: each is then a prefix miss with no
-op, and frees nothing.
+op, and frees nothing. A prefix cache that stores a copy of a stand-in
+registers with its segment (:func:`watch_prefix_cache`), which then drops
+the entries that hold a dropped one as the drop is named
+(:func:`drop_evicted_prefix_entries`).
 """
 from __future__ import annotations
 
@@ -52,34 +55,94 @@ _HOLDERS: weakref.WeakValueDictionary = weakref.WeakValueDictionary()
 _HOLDERS_LOCK = threading.Lock()
 
 
+class _Same:
+    """A segment as a key by identity, whatever its own equality: a
+    dataclass ref compares by value or does not hash, and two refs of
+    equal fields are two segments."""
+
+    __slots__ = ("obj",)
+
+    def __init__(self, obj):
+        self.obj = obj
+
+    def __hash__(self) -> int:
+        return id(self.obj)
+
+    def __eq__(self, other) -> bool:
+        return isinstance(other, _Same) and other.obj is self.obj
+
+
 def mark_evicted(segment: "SegmentRef", handles) -> int:
     """The follower of ``segment`` dropped ``handles`` to free memory:
     the stand-in that holds each is a prefix miss from now on,
     with no op, and frees nothing. Returns how many are held here. For
     the link's ``on_evicted``."""
     n = 0
+    key = _Same(segment)
     with _HOLDERS_LOCK:
         for h in handles:
-            obj = _HOLDERS.pop((segment, int(h)), None)
+            obj = _HOLDERS.pop((key, int(h)), None)
             if obj is not None:
                 obj.evicted = True
                 n += 1
     return n
 
 
+def watch_prefix_cache(manager, prompt_cache) -> None:
+    """``manager``, a prefix cache, stored a copy of ``prompt_cache``: the
+    segment of each stand-in in it drops at once the entries of
+    ``manager`` that hold a snapshot its follower drops for room."""
+    for c in prompt_cache:
+        if isinstance(c, RemoteSegmentCache):
+            watch = getattr(c.segment, "watch_prefix_cache", None)
+            if callable(watch):
+                watch(manager)
+
+
+def drop_evicted_prefix_entries(manager, segment: "SegmentRef") -> int:
+    """Drop the exact entries of ``manager`` that hold a stand-in of
+    ``segment`` whose follower dropped it; returns how many. The entries
+    are let go of after the manager's lock."""
+    lock = getattr(manager, "lock", None)
+    exact = getattr(manager, "_exact_cache", None)
+    if lock is None or not isinstance(exact, dict):
+        return 0
+    with lock:
+        keys = [k for k, e in exact.items()
+                if _holds_evicted(getattr(e, "prompt_cache", None) or (), segment)]
+        gone = [exact.pop(k) for k in keys]
+    n = len(gone)
+    del gone
+    return n
+
+
+def _holds_evicted(caches, segment) -> bool:
+    for c in caches:
+        if isinstance(c, RemoteSegmentCache):
+            if c.segment is segment and c.evicted:
+                return True
+            continue
+        subs = c if isinstance(c, (list, tuple)) else getattr(c, "caches", None)
+        if isinstance(subs, (list, tuple)) and _holds_evicted(subs, segment):
+            return True
+    return False
+
+
 def _rebind(obj, segment, old: int | None, new: int | None) -> None:
     """``obj`` holds ``new`` of ``segment`` in place of ``old``."""
+    key = _Same(segment)
     with _HOLDERS_LOCK:
-        if old is not None and _HOLDERS.get((segment, old)) is obj:
-            del _HOLDERS[(segment, old)]
+        if old is not None and _HOLDERS.get((key, old)) is obj:
+            del _HOLDERS[(key, old)]
         if segment is not None and new is not None:
-            _HOLDERS[(segment, new)] = obj
+            _HOLDERS[(key, new)] = obj
 
 
 class SegmentRef:
     """The coordinator's end of one remote segment: the link to its
     follower and its layer range. :class:`RemoteSegmentCache` sends its
-    cache ops through here."""
+    cache ops through here. Two refs are two segments, whatever their
+    fields: the stand-ins key a ref by its identity."""
 
     start: int = 0
     end: int = 0

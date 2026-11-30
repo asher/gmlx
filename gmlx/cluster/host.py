@@ -6,8 +6,11 @@ loads the segment's layers, holds their real per-layer caches under
 handles, runs the segment's ops in the order they arrive, and tears it
 all down. Each op sets that thread's own command buffer caps for the
 phase it names, so a segment never changes the caps of this Mac's own
-engines. :class:`Hosting` serves LOAD, UNLOAD and the cache ops on a
-listener, and the segment fields of STAT.
+engines. :class:`Hosting` serves LOAD, UNLOAD, the cache ops and FORWARD
+on a listener, and the segment fields of STAT. A FORWARD runs the
+segment's layers on the hidden state it carries, against the request's
+caches, and its reply carries the hidden state back with this Mac's
+headroom (``gmlx.cluster.memory.node_memory_report``).
 
 A segment is busy while its links hold live request caches, and the pool
 evicts no busy entry. Every handle counts but a prefix-cache snapshot and
@@ -46,6 +49,7 @@ import os
 import queue
 import re
 import threading
+import time
 from dataclasses import dataclass, field
 from typing import Any, Callable
 
@@ -142,7 +146,8 @@ class _Held:
 
 
 class _Job:
-    __slots__ = ("fn", "phase", "done", "result", "error", "posted")
+    __slots__ = ("fn", "phase", "done", "result", "error", "posted", "queued_ns",
+                 "started_ns", "ended_ns")
 
     def __init__(self, fn, phase, posted: bool = False):
         self.fn = fn
@@ -151,6 +156,8 @@ class _Job:
         self.done = threading.Event()
         self.result: Any = None
         self.error: BaseException | None = None
+        self.queued_ns = time.monotonic_ns()
+        self.started_ns = self.ended_ns = 0
 
 
 class SegmentHost:
@@ -178,6 +185,7 @@ class SegmentHost:
         self.priced: dict[int, int] = {}
         self.on_evicted: Callable[[list], Any] | None = None
         self.stopped = False
+        self._spec_cache = None
         self._jobs: queue.SimpleQueue = queue.SimpleQueue()
         self._lock = threading.Lock()
         name = os.path.basename(spec.path)
@@ -193,15 +201,30 @@ class SegmentHost:
         for ``phase`` (``prefill`` or ``decode``; ``load`` drops them), and
         return what it returns or raise what it raised. Raises SegmentGone
         once the host has stopped."""
+        return self.run(fn, phase=phase).result
+
+    def run(self, fn: Callable[[], Any], *, phase: str | None = None,
+            tick: Callable[[], Any] | None = None) -> _Job:
+        """:meth:`call`, returning the finished job with its times. While
+        it waits, ``tick()`` runs every CONTINUE_EVERY_S; one that raises
+        ends the wait once the job has finished, with what it raised."""
         job = _Job(fn, phase)
         with self._lock:
             if self.stopped:
                 raise SegmentGone(f"the segment {self.spec.start}-{self.spec.end} is gone")
             self._jobs.put(job)
-        job.done.wait()
+        if tick is None:
+            job.done.wait()
+        else:
+            try:
+                while not job.done.wait(CONTINUE_EVERY_S):
+                    tick()
+            except BaseException:
+                job.done.wait()
+                raise
         if job.error is not None:
             raise job.error
-        return job.result
+        return job
 
     def post(self, fn: Callable[[], Any]) -> bool:
         """Queue ``fn()`` on the segment's thread and return at once; what
@@ -222,6 +245,7 @@ class SegmentHost:
                 job = self._jobs.get()
                 if job is None:
                     return
+                job.started_ns = time.monotonic_ns()
                 try:
                     if job.phase in ("prefill", "decode"):
                         cb_phase.flip(job.phase, self.model)
@@ -234,6 +258,7 @@ class SegmentHost:
                         _log.warning("cluster: a job of layers %d-%d failed",
                                      self.spec.start, self.spec.end, exc_info=e)
                 finally:
+                    job.ended_ns = time.monotonic_ns()
                     job.done.set()
         finally:
             self._drop()
@@ -252,7 +277,7 @@ class SegmentHost:
     def _drop(self) -> None:
         self.held.clear()
         self.priced.clear()
-        self.model = self.adapter = None
+        self.model = self.adapter = self._spec_cache = None
         self.live = self.handles = self.cache_bytes = 0
         gc.collect()
         _clear_cache()
@@ -294,6 +319,62 @@ class SegmentHost:
                           handles if op == Op.CACHE_CLONE else ())
             if self.live != before and self.count_rows is not None:
                 self.count_rows(self.live - before)
+
+    def forward(self, handle: int, tensors: list, keep: int = 0) -> tuple[list, dict]:
+        """Run the segment's layers on the hidden state and carry of
+        ``tensors`` (wire tensors) against the caches under ``handle``, or
+        no caches for 0, which the run makes a request's cache. Returns the
+        hidden state, its last ``keep`` columns for a non-zero ``keep``,
+        and the carry as wire tensors, and the reply's meta."""
+        before = self.live
+        try:
+            return self._forward(handle, tensors, keep)
+        finally:
+            self._recount()
+            if handle:
+                self._reprice([handle])
+            if self.live != before and self.count_rows is not None:
+                self.count_rows(self.live - before)
+
+    def _forward(self, handle: int, tensors: list, keep: int) -> tuple[list, dict]:
+        import mlx.core as mx
+
+        trunk = self.adapter.trunk_of(self.model)
+        spec = self._cluster_spec(trunk)
+        h, carry = _forward_inputs(tensors, spec)
+        _check_hidden(h, spec, trunk)
+        held = None
+        if handle:
+            held = self.held.get(handle)
+            if held is None:
+                raise SegmentOpError(Status.E_NOT_FOUND, f"no cache {handle:#x} on this segment")
+            if h.shape[0] != held.rows:
+                raise SegmentOpError(Status.E_PROTO, (
+                    f"a hidden state of {h.shape[0]} rows for a cache of {held.rows}"))
+        caches = held.caches if held is not None else None
+        start, end = self.spec.start, self.spec.end
+        aux = self.adapter.local_aux(trunk, h, caches, start, end, carry)
+        h, carry = self.adapter.layers(trunk, h, caches, start, end, aux, carry)
+        if keep:
+            h = h[:, -keep:]
+        mx.eval(h, *carry.values())
+        meta: dict = {}
+        if held is not None:
+            _eval(held.caches)
+            held.live = True
+            held.nbytes = _nbytes(held.caches)
+            meta = {"size": _size(held.caches), "bytes": held.nbytes}
+        out = [protocol.Tensor.from_mx(h, protocol.ROLE_HIDDEN)]
+        for i, role in enumerate(spec.carry_roles):
+            if role in carry:
+                out.append(protocol.Tensor.from_mx(carry[role], protocol.ROLE_CARRY + i))
+        return out, meta
+
+    def _cluster_spec(self, trunk):
+        spec = getattr(self, "_spec_cache", None)
+        if spec is None:
+            spec = self._spec_cache = self.adapter.spec(trunk)
+        return spec
 
     def free(self, handles) -> None:
         """Drop ``handles``, as a link's end does."""
@@ -574,6 +655,44 @@ def _clonable(caches) -> bool:
     return all(apc_exact_eligible(c) for c in caches)
 
 
+_FLOATS = (protocol.Dtype.FLOAT16, protocol.Dtype.FLOAT32, protocol.Dtype.BFLOAT16)
+
+
+def _forward_inputs(tensors: list, spec) -> tuple[Any, dict]:
+    """The hidden state and the carry a FORWARD's tensors hold, as MLX
+    arrays: one hidden state, and at most one tensor per carry role."""
+    hidden = [t for t in tensors if t.role == protocol.ROLE_HIDDEN]
+    if len(hidden) != 1:
+        raise SegmentOpError(Status.E_PROTO, f"a FORWARD carries one hidden state, "
+                                             f"got {len(hidden)}")
+    carry: dict = {}
+    for t in tensors:
+        if t.role == protocol.ROLE_HIDDEN:
+            continue
+        i = t.role - protocol.ROLE_CARRY
+        if not 0 <= i < len(spec.carry_roles) or spec.carry_roles[i] in carry:
+            raise SegmentOpError(Status.E_PROTO, f"a FORWARD tensor of role {t.role:#x}, "
+                                                 "which this segment does not take")
+        if t.dtype not in _FLOATS:
+            raise SegmentOpError(Status.E_PROTO, "a carry tensor is a float")
+        carry[spec.carry_roles[i]] = t.to_mx()
+    if hidden[0].dtype not in _FLOATS:
+        raise SegmentOpError(Status.E_PROTO, "the hidden state is a float")
+    return hidden[0].to_mx(), carry
+
+
+def _check_hidden(h, spec, trunk) -> None:
+    """A hidden state of the trunk's rank and width, with rows and
+    columns."""
+    width = getattr(getattr(trunk, "args", None), "hidden_size", None)
+    if h.ndim != spec.hidden_rank or 0 in h.shape[:2] or (
+            isinstance(width, int) and h.shape[-1] != width):
+        want = f"rank {spec.hidden_rank}" + (f", width {width}" if isinstance(width, int)
+                                             else "")
+        raise SegmentOpError(Status.E_PROTO, f"a hidden state of shape {tuple(h.shape)}; "
+                                             f"this segment takes {want}")
+
+
 def _eval(caches) -> None:
     from gmlx.cache.kv_append import eval_cache
 
@@ -678,8 +797,8 @@ class PeerSnapshots:
 
 class Hosting:
     """The segments other Macs place here, served on ``listener``: LOAD,
-    UNLOAD, the cache ops, FORWARD (refused for now) and the segment
-    fields of STAT. ``pool`` is this Mac's residency pool, and
+    UNLOAD, the cache ops, FORWARD and the segment fields of STAT.
+    ``pool`` is this Mac's residency pool, and
     ``resolve(identity, name)`` the path of this Mac's copy of the GGUF a
     LOAD names, or None. It installs the governor's store of the peer
     snapshots until :meth:`close`."""
@@ -705,10 +824,20 @@ class Hosting:
         set_snapshot_store(self.snapshots)
 
     def close(self) -> None:
-        """Take this hosting's store of the peer snapshots back out of the
-        governor, if it is still the one installed."""
+        """Once the listener has stopped, so no link holds a segment: unload
+        every segment hosted here, which no peer can reach any more, then
+        take this hosting's store of the peer snapshots back out of the
+        governor, if it is still the one installed. The governor then
+        counts no peer bytes here, neither idle segments nor snapshots. A
+        segment that stays (one a link still holds) leaves with its idle
+        time."""
+        from gmlx.serve.residency_types import SEGMENT_KIND
+
         from . import memory
 
+        for e in list(self.pool.figures.entries):
+            if e.kind == SEGMENT_KIND and e.segment is not None:
+                self._unload_segment(e)
         if memory.snapshot_store() is self.snapshots:
             memory.set_snapshot_store(None)
 
@@ -721,7 +850,7 @@ class Hosting:
             if req.op == Op.UNLOAD:
                 return self._unload(s, req)
             if req.op == Op.FORWARD:
-                raise SegmentOpError(Status.E_REFUSED, "segment forwards are not served yet")
+                return self._forward(s, req)
             return self._cache(s, req)
         except SegmentOpError as e:
             return req.reply(status=e.status,
@@ -959,6 +1088,68 @@ class Hosting:
         if new is not None:
             link.handles[new] = mid
         return req.reply(meta=out, handle=new if new is not None else req.handle)
+
+    # FORWARD.
+
+    def _forward(self, s, req: Frame) -> Frame:
+        """Run the segment the request's model names on its hidden state,
+        against the cache its handle names (none for 0), on the segment's
+        thread. A forward that runs past CONTINUE_EVERY_S sends CONTINUE
+        frames in state ``running``. The reply carries the hidden state,
+        the carry, the cache's ``size`` and ``bytes``, this Mac's memory
+        report and the run's times."""
+        from .memory import node_memory_report
+
+        t_recv = time.monotonic_ns()
+        link = self._link(s)
+        entry = link.models.get(req.model)
+        if entry is None:
+            raise SegmentOpError(Status.E_NOT_FOUND, f"no segment {req.model} on this link")
+        host = entry.segment
+        if host.stopped:
+            raise SegmentOpError(Status.E_EVICTED, "the segment was evicted from this Mac")
+        handle = int(req.handle)
+        if handle:
+            if not handle_ok(handle, s.epoch):
+                raise SegmentOpError(Status.E_STALE, f"cache {handle:#x} is of an earlier link")
+            if link.handles.get(handle) != req.model:
+                raise SegmentOpError(Status.E_NOT_FOUND, "no such cache on this link")
+        phase = (req.meta or {}).get("phase")
+        if phase not in ("prefill", "decode"):
+            phase = None
+        stall = self.listener.timeouts.timeout_s
+
+        def tick() -> None:
+            s.conn.send(protocol.continue_frame(req, protocol.STATE_RUNNING, 0,
+                                                flags=self._reply_flags(s)),
+                        deadline=None, stall_s=stall)
+        if not self.pool.segment_rows(entry, 1):
+            raise SegmentOpError(Status.E_EVICTED, "the segment was evicted from this Mac")
+        try:
+            job = host.run(lambda: host.forward(handle, req.tensors, int(req.aux)),
+                           phase=phase, tick=tick)
+        except SegmentGone:
+            raise SegmentOpError(Status.E_EVICTED,
+                                 "the segment was evicted from this Mac") from None
+        except SegmentOpError:
+            raise
+        except Exception as e:
+            raise _op_failure(Op.FORWARD, e) from e
+        finally:
+            self.pool.segment_rows(entry, -1)
+        out, meta = job.result
+        report = node_memory_report()
+        meta = {**meta, "headroom_bytes": report["headroom_bytes"]}
+        hidden = out[0]
+        stats = protocol.Stats(
+            t_recv_ns=t_recv, compute_ns=job.ended_ns - job.started_ns,
+            queue_ns=job.started_ns - job.queued_ns,
+            headroom_bytes=max(0, int(report["headroom_bytes"] or 0)),
+            cache_bytes=host.cache_bytes, wired_bytes=max(0, int(report["wired_bytes"] or 0)),
+            tokens=hidden.shape[1] if len(hidden.shape) > 1 else 0,
+            rows=hidden.shape[0] if hidden.shape else 0)
+        stats.t_send_ns = time.monotonic_ns()
+        return req.reply(meta=meta, stats=stats, tensors=out)
 
     def _next_id(self) -> int:
         with self._lock:

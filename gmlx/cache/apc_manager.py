@@ -606,6 +606,11 @@ class GmlxAPCManager(_apc.APCManager):
         if out:
             self.kq_record("exact", _apc._sequence_hash(
                 tuple(int(t) for t in token_ids), salt, self.block_size))
+            if any(getattr(c, "cluster_remote", False) for c in prompt_cache):
+                # A split model's entry: dropped as its follower drops it.
+                from gmlx.cluster.cache import watch_prefix_cache
+
+                watch_prefix_cache(self, prompt_cache)
         self._trim_exact_to_budget()
         return out
 

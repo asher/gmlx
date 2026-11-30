@@ -155,7 +155,10 @@ class SegmentAdapter:
 
 
 def _known_class(trunk, names):
-    """The first class in the trunk's MRO named in ``names``, or None."""
+    """The first class in the trunk's MRO named in ``names``, or None. The
+    subclass a split installs (``gmlx.cluster.coordinator``) carries its
+    base's module and names, and its ``__call__`` its base's signature, so
+    it reads as its base."""
     for cls in type(trunk).__mro__:
         qual = f"{cls.__module__}.{cls.__name__}"
         if any(qual == n or qual.endswith("." + n) for n in names):
