@@ -362,6 +362,107 @@ def test_an_op_queued_on_the_segments_thread_holds_it(follower, monkeypatch):
     assert seg.busy == 1 and out[0].meta["handle"] in host.held
 
 
+def _refused(link, op, **kw):
+    with pytest.raises(ClusterRemoteError) as e:
+        link.request(op, **kw)
+    return e.value
+
+
+@pytest.mark.parametrize("bad", ["filter", "extract", "merge", "free"])
+def test_an_op_that_names_no_row_of_its_cache_is_a_protocol_error(follower, bad):
+    """A filter or extract past the batch's rows, a merge with a length
+    per cache short, and a free that asks for a reply: each is E_PROTO,
+    which closes the link, and the caches are as they were."""
+    f = follower
+    mid = _load(f).model
+    hb = f.link.request(Op.CACHE_MAKE, model=mid, meta={"batch": True,
+                                                        "left_padding": [0, 0]}).meta["handle"]
+    (seg,) = _segments(f.pool)
+    _fill(seg, hb, rows=2)
+    held = seg.segment.held[hb]
+    if bad == "filter":
+        e = _refused(f.link, Op.CACHE_FILTER, handle=hb, meta={"rows": [0, 2]})
+    elif bad == "extract":
+        e = _refused(f.link, Op.CACHE_EXTRACT, handle=hb, meta={"row": 2})
+    elif bad == "merge":
+        e = _refused(f.link, Op.CACHE_MERGE, meta={"handles": [hb], "prefix_lens": [4, 4]})
+    else:
+        e = _refused(f.link, Op.CACHE_FREE, handle=hb)
+    words = {"filter": "rows names 2, not a row of the cache's 2",
+             "extract": "row names 2, not a row of the cache's 2",
+             "merge": "prefix_lens names 2 lengths for 1 caches",
+             "free": "CACHE_FREE is sent NO_REPLY"}[bad]
+    assert e.status == Status.E_PROTO and words in e.message and f.link.closed
+    assert held.rows == 2 and _size_of(held) == 4
+    f.b.settle()
+
+
+def _size_of(held):
+    return max(c.size() for c in held.caches)
+
+
+def test_a_filter_and_an_extract_index_the_rows_they_leave(follower):
+    f = follower
+    mid = _load(f).model
+    hb = f.link.request(Op.CACHE_MAKE, model=mid, meta={"batch": True,
+                                                        "left_padding": [0, 0, 0]}).meta["handle"]
+    (seg,) = _segments(f.pool)
+    _fill(seg, hb, rows=3)
+    f.link.request(Op.CACHE_FILTER, handle=hb, meta={"rows": [0, 2]})
+    assert seg.segment.held[hb].rows == 2
+    one = f.link.request(Op.CACHE_EXTRACT, handle=hb, meta={"row": 1}).meta["handle"]
+    assert seg.segment.held[one].rows == 1
+    e = _refused(f.link, Op.CACHE_EXTRACT, handle=one, meta={"row": 1})
+    assert e.status == Status.E_PROTO
+    f.b.settle()
+
+
+def test_a_link_carries_one_range(follower):
+    """A second LOAD on a link for another range is E_PROTO: the link's end
+    frees every segment it loaded."""
+    f = follower
+    _load(f, start=2, end=4)
+    e = _refused(f.link, Op.LOAD, meta={"identity": f.ident, "file": "tiny.gguf",
+                                         "start": 1, "end": 2, "kv_bytes": 0})
+    assert e.status == Status.E_PROTO and "a link carries one range" in e.message
+    f.b.settle()
+    (seg,) = _segments(f.pool)
+    assert (seg.segment.spec.start, seg.segment.links) == (2, 0)
+
+
+def test_a_load_whose_link_fails_meanwhile_is_left_to_its_keep_time(follower, monkeypatch):
+    """The LOAD waits behind a build of this Mac's and its CONTINUE cannot
+    be sent. Once the build lands the segment is idle, held by no link,
+    and its layers stay for SEGMENT_KEEP_S."""
+    f = follower
+    monkeypatch.setattr(host_mod, "CONTINUE_EVERY_S", 0.05)
+    failed = threading.Event()
+
+    def continue_frame(*a, **kw):
+        failed.set()
+        raise ClusterLinkError("the link is gone")
+    monkeypatch.setattr(P, "continue_frame", continue_frame)
+    errors: list = []
+
+    def load():
+        try:
+            _load(f)
+        except ClusterLinkError as e:
+            errors.append(e)
+    f.pool._build_lock.acquire()
+    t = threading.Thread(target=load)
+    t.start()
+    try:
+        assert failed.wait(timeout=60)
+    finally:
+        f.pool._build_lock.release()
+    t.join(timeout=60)
+    f.b.settle()
+    assert errors and f.link.closed
+    (seg,) = _segments(f.pool)
+    assert seg.busy == 0 and seg.segment.links == 0 and seg.ttl == host_mod.SEGMENT_KEEP_S
+
+
 def test_a_load_this_mac_has_no_room_for_is_answered_no_room(follower):
     f = follower
     f.pool._budget = 2 * GB

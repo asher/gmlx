@@ -38,7 +38,7 @@ from typing import Any, Callable
 from . import protocol
 from .errors import ClusterRefusal, Status
 from .link import CONTINUE_EVERY_S
-from .protocol import Frame, Op
+from .protocol import Flag, Frame, Op
 from .segment import Segment
 
 _log = logging.getLogger(__name__)
@@ -116,13 +116,15 @@ class SegmentSpec:
 
 @dataclass
 class _Held:
-    """The caches under one handle, one per layer, and what they hold."""
+    """The caches under one handle, one per layer, and what they hold:
+    ``rows`` is the batch's row count, which FILTER and EXTRACT index."""
 
     caches: list
     batch: bool = False
     live: bool = True            # counts toward the segment's busy
     snapshot: bool = False
     nbytes: int = 0
+    rows: int = 1
 
 
 class _Job:
@@ -295,7 +297,7 @@ class SegmentHost:
         elif op == Op.CACHE_FILTER:
             self._filter(target, meta)
         elif op == Op.CACHE_EXTRACT:
-            row = _int(meta, "row")
+            row = _row(meta.get("row"), "row", target)
             caches = [c.extract(row) for c in target.caches]
             _eval(caches)
             return self._made(new, _Held(caches))
@@ -324,7 +326,7 @@ class SegmentHost:
 
         pads = _ints(meta.get("left_padding") or [0])
         return _Held(ar._make_cache(SimpleNamespace(make_cache=lambda: layers), pads),
-                     batch=True)
+                     batch=True, rows=len(pads))
 
     def _each(self, target: _Held, op: Op, meta: dict) -> None:
         """PREPARE or FINALIZE on every layer, as the engine runs each on
@@ -346,6 +348,7 @@ class SegmentHost:
 
         a.caches = list(ar._extend_cache(a.caches, b.caches))
         a.batch = a.live = True
+        a.rows += b.rows
 
     def _filter(self, target: _Held, meta: dict) -> None:
         import mlx.core as mx
@@ -353,11 +356,14 @@ class SegmentHost:
         rows = _ints(meta.get("rows") or [])
         if not rows:
             raise SegmentOpError(Status.E_REFUSED, "a filter keeps at least one row")
+        for r in rows:
+            _row(r, "rows", target)
         keep = mx.array(rows, mx.int32)
         for c in target.caches:
             c.filter(keep)
         _eval(target.caches)
         target.live = True
+        target.rows = len(rows)
 
     def _clone(self, src: _Held, snapshot: bool) -> _Held:
         """A snapshot, or a copy: of a snapshot, a prefix entry or a
@@ -370,13 +376,17 @@ class SegmentHost:
             if caches is None:
                 raise SegmentOpError(Status.E_REFUSED,
                                      "the prefix cache's clone refuses this cache")
-            return _Held(list(caches), live=False, snapshot=snapshot)
-        return _Held(copy.deepcopy(src.caches), batch=src.batch, live=src.live)
+            return _Held(list(caches), live=False, snapshot=snapshot, rows=src.rows)
+        return _Held(copy.deepcopy(src.caches), batch=src.batch, live=src.live,
+                     rows=src.rows)
 
     def _merge(self, hs: list[_Held], meta: dict) -> _Held:
         from gmlx._vendor.mlx_vlm.apc_adapters import merge_cache_entries
 
         lens = meta.get("prefix_lens")
+        if lens is not None and len(_ints(lens)) != len(hs):
+            raise SegmentOpError(Status.E_PROTO, f"prefix_lens names {len(lens)} lengths "
+                                                 f"for {len(hs)} caches")
         out = []
         for i in range(len(hs[0].caches)):
             entries = [h.caches[i] for h in hs]
@@ -390,7 +400,7 @@ class SegmentHost:
                                      f"a layer's {type(entries[0]).__name__} does not merge")
             out.append(merged)
         _eval(out)
-        return _Held(out, batch=True)
+        return _Held(out, batch=True, rows=sum(h.rows for h in hs))
 
     def _reserve(self, target: _Held, tokens: int) -> None:
         import mlx.core as mx
@@ -443,6 +453,14 @@ def _int(meta: dict, key: str) -> int:
     v = meta.get(key)
     if not isinstance(v, int) or isinstance(v, bool) or v < 0:
         raise SegmentOpError(Status.E_PROTO, f"{key} must be an integer of at least 0")
+    return v
+
+
+def _row(v, key: str, held: _Held) -> int:
+    """``v``, the meta ``key`` names, as a row of ``held``'s batch."""
+    if not isinstance(v, int) or isinstance(v, bool) or not 0 <= v < held.rows:
+        raise SegmentOpError(Status.E_PROTO, f"{key} names {v!r:.40}, not a row of the "
+                                             f"cache's {held.rows}")
     return v
 
 
@@ -528,8 +546,13 @@ class Hosting:
         link = self._link(s)
         for mid, entry in link.models.items():
             spec = entry.segment.spec
-            if (spec.identity, spec.start, spec.end) == (identity, start, end) \
-                    and not entry.segment.stopped:
+            if (spec.identity, spec.start, spec.end) != (identity, start, end):
+                # A session's end frees every segment of its link: one link
+                # carries one split model's range.
+                raise SegmentOpError(Status.E_PROTO, (
+                    f"this link holds layers {spec.start}-{spec.end} of "
+                    f"{os.path.basename(spec.path)}; a link carries one range"))
+            if not entry.segment.stopped:
                 return self._loaded(req, mid, spec)
         path = self.resolve(identity, name)
         if path is None:
@@ -640,6 +663,8 @@ class Hosting:
         link = self._link(s)
         handles = _handles(req, meta)
         if op == Op.CACHE_FREE:
+            if not req.has(Flag.NO_REPLY):
+                raise SegmentOpError(Status.E_PROTO, "CACHE_FREE is sent NO_REPLY")
             for h in handles:
                 mid = link.handles.pop(h, None)
                 entry = link.models.get(mid) if mid is not None else None
@@ -698,8 +723,9 @@ class Hosting:
     # STAT.
 
     def stat(self) -> tuple[dict, protocol.Stats]:
-        """The segments this Mac holds for others, as of each one's last
-        op, and their KV bytes in the stats block."""
+        """The segments this Mac holds for others, and their KV bytes in
+        the stats block. A segment's caches are as of its last op; its
+        links and whether it drains are as they are now."""
         from gmlx.serve.residency_types import SEGMENT_KIND
 
         segments = []
