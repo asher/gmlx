@@ -178,9 +178,22 @@ class Hop(SegmentRef):
                 e.status in CLOSING or (request and e.status in _DISAGREE)):
             return
         if self.broken is None:
-            # A link error names the peer, and a follower's answer its own
-            # name: the reason names the Mac once either way.
-            self.broken = str(e)
+            self.broken = self._reason(e)
+
+    def _reason(self, e: Exception) -> str:
+        """Why the hop broke, led by the Mac's name, once. A transport
+        error names the socket's address, a deadline the Mac, and a
+        follower's answer may carry its own name after the status."""
+        own = f"{self.peer}: "
+        if isinstance(e, ClusterRemoteError):
+            try:
+                name = Status(e.status).name
+            except ValueError:
+                name = f"status {e.status}"
+            said = e.message[len(own):] if e.message.startswith(own) else e.message
+            return f"{own}{name}: {said}" if said else f"{own}{name}"
+        text = str(e)
+        return text if text.startswith(own) else f"{own}{text}"
 
     # Snapshots the follower dropped.
 

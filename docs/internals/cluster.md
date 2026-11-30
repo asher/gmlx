@@ -464,10 +464,12 @@ protocol, unused by the coordinator.
 
 A link error, a status after which the follower closes the link, and
 `E_NOT_FOUND` or `E_STALE` on a FORWARD or on a cache op on a request's
-cache leave the hop `broken`, and `Split.broken` names the peer. The
-follower drops a request's cache only when its link ends or the segment
-goes, and each of those closes the link, so such a status means the two
-Macs disagree on what the split holds. Only a prefix copy, reserve or
+cache leave the hop `broken`, and `Split.broken` gives the reason led by
+the peer's name, once: a transport error names the socket's address and
+a follower's answer its own name after the status, so neither repeats
+it. The follower drops a request's cache only when its link ends or the
+segment goes, and each of those closes the link, so such a status means
+the two Macs disagree on what the split holds. Only a prefix copy, reserve or
 merge may name a snapshot the follower dropped before a reply said so;
 the stand-in makes that a prefix miss and the hop stands. A broken split
 is torn down and planned again.

@@ -22,13 +22,15 @@ from gmlx.cache.apc_manager import GmlxAPCManager
 from gmlx.cluster import contract, coordinator, hop, memory
 from gmlx.cluster import protocol as P
 from gmlx.cluster.cache import RemoteSegmentCache
-from gmlx.cluster.errors import ClusterCacheMiss, ClusterProtocolError, ClusterRemoteError, \
-    Status
+from gmlx.cluster.errors import ClusterCacheMiss, ClusterLinkError, ClusterProtocolError, \
+    ClusterRemoteError, Status
+from gmlx.cluster.link import Timeouts
 from gmlx.cluster.placement import KIND_LOCAL, KIND_SPLIT, Placement, Plan
 from gmlx.cluster.protocol import Op
 from gmlx.cluster.segment import Segment
 from gmlx.load.loader import load_model
 import test_segment_entry as _entry_tests
+from test_residency import GB, acquire, resident
 from test_segment_entry import _fill, _segments
 
 pytestmark = pytest.mark.host_gb(64)
@@ -187,6 +189,46 @@ def test_a_forward_or_a_request_cache_op_the_follower_cannot_place_breaks_the_sp
     for c in (snap, row, caches[2]):
         c.evicted = True                         # nothing to free for these
     h2.link.bye()
+
+
+@pytest.mark.parametrize("why", ["dead", "timeout", "evicted"])
+def test_a_broken_split_names_its_mac_once(follower, why):
+    """A follower that closes its end, one that answers no FORWARD before
+    its cap, and one that evicted the segment: each reason leads with the
+    Mac's name and names it once."""
+    f = follower
+    link = f.a.link_to(f.b, timeouts=Timeouts(forward_timeout_s=1.0))
+    model, split, h = _split(SimpleNamespace(**{**vars(f), "link": link}))
+    caches = model.make_cache()
+    (seg,) = _segments(f.pool)
+    release = threading.Event()
+    blocker = None
+    if why == "dead":
+        with f.b.listener._conns_lock:
+            conns = list(f.b.listener._conns)
+        for conn in conns:
+            conn.close()
+    elif why == "timeout":
+        caches[2].ensure()
+        blocker = threading.Thread(target=lambda: seg.segment.call(release.wait))
+        blocker.start()                 # the FORWARD queues behind it
+    else:
+        f.pool._budget = 4 * GB
+        acquire(f.pool, "/own.gguf")
+        assert seg.gone.is_set() and resident(f.pool) == {"/own.gguf"}
+    try:
+        with pytest.raises((ClusterLinkError, ClusterRemoteError)):
+            model(mx.array(PROMPT[:1]), cache=caches)
+    finally:
+        release.set()
+        if blocker is not None:
+            blocker.join(30)
+    reason = split.broken
+    assert reason.startswith("beta: ") and reason.count("beta") == 1, reason
+    assert {"dead": "connection", "timeout": "FORWARD",
+            "evicted": "E_EVICTED"}[why] in reason, reason
+    caches[2].evicted = True                    # nothing to free on a closed link
+    link.close()
 
 
 class _Reply:
