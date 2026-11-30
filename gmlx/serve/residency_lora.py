@@ -168,8 +168,9 @@ class _LoraTurn:
         beside = tuple(beside)
         over = overcommit()
         retry = self._retry()
-        deadline = time.monotonic() + retry
-        # Every settle and wait of the turn shares its deadline.
+        # Every settle and wait of the turn shares its deadline, and that of
+        # the scope it runs in, an upload's.
+        deadline = self._scope_end() or time.monotonic() + retry
         with self._deadline_scope(deadline):
             figs = self._read_lora(owner)
             head = None if over else self._measured_lora_room()
@@ -564,11 +565,13 @@ class _LoraTurn:
     def lora_late(self, owner, need: int, subject: str) -> None:
         """The 503 of a turn that its worker did not start within
         its deadline. The measure and the deadline are read before the
-        pool's lock."""
+        pool's lock; the measure waits for nothing, as the deadline has
+        passed."""
         from .capacity import overcommit
 
         retry = self._retry()
-        head = None if overcommit() else self._measured_lora_room()
+        with self._deadline_scope(time.monotonic()):
+            head = None if overcommit() else self._measured_lora_room()
         with self._lock:
             raise self._late_503(owner, int(need), subject, retry, head,
                                  worker=True)
@@ -615,14 +618,14 @@ class _LoraTurn:
         snapshots taken and not yet dropped read as free."""
         self._shed_settled()
         self._hit("measure")
-        if self._headroom_fn is not None:
-            head = self._headroom_fn()
-            return None if head is None else head + coming
-        from gmlx.gen.prefill_decay import headroom_bytes
         return self._coming_free(self._lora_head)
 
     def _lora_head(self, coming: int):
         """``_measured_lora_room`` with ``coming`` bytes read as free."""
+        if self._headroom_fn is not None:
+            head = self._headroom_fn()
+            return None if head is None else head + coming
+        from gmlx.gen.prefill_decay import headroom_bytes
 
         from .capacity import (cap_applies, working_budget_bytes,
                                working_set_bytes)

@@ -234,9 +234,9 @@ class _PoolCore:
         for :meth:`_acquire` to wait."""
         # A load of this Mac's own that needs the room of busy segments
         # another Mac placed here drains them, and waits for them with
-        # no lock held.
-        if model_kind != SEGMENT_KIND and not drained[0]:
-            drained[0] = self._drain_wait(incoming, model_path)
+        # no lock held, on every attempt up to its deadline.
+        if model_kind != SEGMENT_KIND:
+            self._drain_wait(incoming, model_path, drained)
         # A worker entry busy when the worker reservations are decided
         # can be idle at the eviction. Its release would queue on its
         # worker behind a reservation that waits on the build lock, so

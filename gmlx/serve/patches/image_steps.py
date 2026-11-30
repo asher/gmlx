@@ -531,20 +531,24 @@ def _admit(pool, n: int) -> None:
     """Admit ``n`` bytes of an upload into the store before they are read,
     off the event loop: at once when the pool's room holds them beside the
     store, else at a store turn on the image worker, which sheds and
-    evicts for them. The put holds the store to its cap. The caller's
+    evicts for them. The admission, its measure and the turn share one
+    deadline. The put holds the store to its cap. The caller's
     ``pool.upload_done`` ends the count. Raises the StepError of a
     refusal."""
+    import time
+
     from ..image_service import store_turn
     from ..image_steps import UPLOAD
     from ..residency import STORE, LoraRefused
 
     _hopeless(pool, STORE, n, UPLOAD)
-    if pool.upload_admit(n, pool._measured_lora_room()):
-        return
-    try:
-        store_turn(pool, n, UPLOAD)
-    except LoraRefused as e:
-        raise _refused(e) from None
+    with pool._deadline_scope(time.monotonic() + pool._retry()):
+        if pool.upload_admit(n, pool._measured_lora_room()):
+            return
+        try:
+            store_turn(pool, n, UPLOAD)
+        except LoraRefused as e:
+            raise _refused(e) from None
 
 
 async def _admitted_wire(request: Request, pool):

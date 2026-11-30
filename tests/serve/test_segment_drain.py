@@ -706,3 +706,53 @@ def test_a_teardown_that_raises_still_restarts_the_waiting_warm(monkeypatch):
     t.join(WAIT_S)
     assert not t.is_alive() and box["out"] is not old and old.gone.is_set()
     pool.release(box["out"])
+
+
+def test_a_load_that_starts_again_drains_for_the_budget_again(monkeypatch):
+    """A streamed load fits the budget beside two busy segments, but its
+    measure is short by the older one, which it drains and waits for.
+    Meanwhile a model of this Mac's own loads and stays busy, so once the
+    segment is gone the load's budget needs the other one's room too. Its
+    next attempt drains that one as well and waits again, under the same
+    deadline and the same held room, and then loads: no deferral."""
+    from gmlx.serve import capacity
+
+    _, pool, _ = make_pool(10, {"/new.gguf": 6, "/m.gguf": 4})
+    pool.drain_wait_s = WAIT_S
+    a, a_live = _busy(pool, "/a.gguf", 2)
+    c, c_live = _busy(pool, "/c.gguf", 2)
+
+    def gate(nbytes, model_id, **kw):
+        if model_id.endswith("new.gguf") and not a.gone.is_set():
+            capacity._defer(f"{model_id} does not fit the measured room",
+                            short=2 * GB)
+    monkeypatch.setattr(capacity, "preload_gate", gate)
+    reached = {"drain-wait": threading.Event(), "draining": threading.Event()}
+    held: list = []
+
+    def seam(name):
+        if name in reached:
+            held.append((name, pool._drain_held))
+            reached[name].set()
+    pool._seam = seam
+
+    def load():
+        try:
+            return pool.acquire("/new.gguf", None, "auto",
+                                build_spec=SimpleNamespace(stream="experts"))
+        finally:
+            for ev in reached.values():
+                ev.set()
+    t, box = _in_thread(load)
+    assert reached["drain-wait"].wait(WAIT_S) and a.draining, box
+    m = pool.acquire("/m.gguf", None, "auto")
+    _op(a, Op.CACHE_FREE, [a_live])
+    assert reached["draining"].wait(WAIT_S)
+    assert c.draining, box.get("error")
+    _op(c, Op.CACHE_FREE, [c_live])
+    t.join(WAIT_S)
+    assert not t.is_alive() and "out" in box, box.get("error")
+    assert held == [("drain-wait", 6 * GB), ("draining", 6 * GB)]
+    assert resident(pool) == {"/m.gguf", "/new.gguf"} and pool._drain_held == 0
+    pool.release(box["out"])
+    pool.release(m)

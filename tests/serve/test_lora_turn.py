@@ -2079,3 +2079,66 @@ def test_two_workers_turn_at_once_and_never_release_on_each_other(
         want = "video-worker" if kinds[name] == VIDEO_KIND else "image-worker"
         assert "worker" not in thread or thread.startswith(want), (name,
                                                                    thread)
+
+
+class _Deadlines:
+    """Each deadline a wait of the pool reads, beside the clock then."""
+
+    def __init__(self, monkeypatch, pool):
+        import time
+
+        self.seen: list = []
+        real = pool._wait_deadline
+
+        def read():
+            d = real()
+            self.seen.append((d, time.monotonic()))
+            return d
+        monkeypatch.setattr(pool, "_wait_deadline", read)
+
+
+def test_an_uploads_admission_its_measure_and_its_turn_share_one_deadline(
+        monkeypatch):
+    """An upload the budget is short for measures at its admission, then
+    takes a store turn on the image worker, which measures again and
+    evicts an idle model for it. Every measure and the turn run in the
+    one deadline of the upload, so a slow free costs it one window."""
+    from gmlx.serve.patches import image_steps as routes
+
+    pool = make_pool(monkeypatch, 10, retry=30)
+    idle = image(pool, "idle", 4)
+    image(pool, "x", 4)
+    seen: list = []
+    pool._seam = lambda name: seen.append((name, pool._scope_end())) \
+        if name in ("measure", "turn") else None
+    w = StoreWorker(monkeypatch)
+    try:
+        routes._admit(pool, 3 * GB)
+    finally:
+        w.drain()
+    assert pool._incoming == 3 * GB and not pool.entry_resident(idle)
+    names = [n for n, _d in seen]
+    assert names[0] == "measure" and names.count("turn") == 1
+    assert len({d for _n, d in seen}) == 1 and seen[0][1] is not None
+
+
+def test_the_503_of_a_turn_that_never_started_measures_without_a_wait(
+        monkeypatch):
+    """The turn's deadline passed before its worker started it: the 503's
+    measure reads the deadline as passed, so a shed teardown still in
+    flight costs it no second wait."""
+    import time
+
+    pool = make_pool(monkeypatch, 10)
+    pool.drain_wait_s = 0.5
+    image(pool, "x", 4, busy=True)
+    pool._shed_tearing = GB
+    deadlines = _Deadlines(monkeypatch, pool)
+    try:
+        with pytest.raises(LoraRefused) as e:
+            pool.lora_late(STORE, 7 * GB, "the upload")
+    finally:
+        pool._shed_tearing = 0
+    assert e.value.status == 503
+    assert deadlines.seen and all(d <= t for d, t in deadlines.seen)
+    assert time.monotonic() >= deadlines.seen[0][0]

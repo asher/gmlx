@@ -184,6 +184,11 @@ class _Segments:
         finally:
             _DEADLINE.reset(token)
 
+    @staticmethod
+    def _scope_end() -> float | None:
+        """The deadline of the scope this thread runs in, or None."""
+        return _DEADLINE.get()
+
     def _wait_deadline(self) -> float:
         """The deadline of the wait about to start: the scope's, else
         ``drain_wait_s`` from now."""
@@ -277,19 +282,25 @@ class _Segments:
                           len(new), why, _names(new))
             return drain
 
-    def _drain_wait(self, incoming: int, model_path) -> int:
+    def _drain_wait(self, incoming: int, model_path, drained: list) -> None:
         """Drain the busy segments a load of ``incoming`` bytes needs the
         room of, and wait for their teardowns with no lock held, up to
         ``drain_wait_s``, the load's deadline. Past it the load takes the
-        normal path and they keep draining. Returns the bytes it holds in
-        ``_drain_held``, which the caller lets go with ``_drain_done``; a
-        wait that raises lets them go itself."""
+        normal path and they keep draining. Every attempt of the load
+        walks again, under the same deadline: the room a wait found can be
+        taken by another load meanwhile. ``drained`` boxes the bytes it
+        holds in ``_drain_held``, one hold for all the attempts, which
+        the caller lets go with ``_drain_done``; a wait that raises lets
+        go of one it set itself."""
         with self._lock:
             drain = self._drain_for(incoming)
             if not drain:
-                return 0
-            self._drain_held += incoming
-            self._publish()
+                return
+            mine = not drained[0]
+            if mine:
+                self._drain_held += incoming
+                drained[0] = incoming
+                self._publish()
         handed = False
         try:
             names = _names(drain)
@@ -299,11 +310,11 @@ class _Segments:
             self._hit("draining")
             self._wait_gone(drain, os.path.basename(str(model_path)), names)
             handed = True
-            return incoming
         finally:
-            if not handed:
+            if mine and not handed:
                 with self._lock:
                     self._drain_done(incoming)
+                    drained[0] = 0
 
     def _wait_gone(self, drain: list, name: str, names: str) -> None:
         """Wait with no lock held for the teardowns of ``drain``, up to the
@@ -332,6 +343,9 @@ class _Segments:
         those marked before keep draining."""
         if short <= 0:
             return
+        late = time.monotonic() >= self._wait_deadline()
+        if late and not retried:
+            return
         with self._lock:
             ready = self._ready_snaps()
             drain = (self._drain_busy(short - ready, why)
@@ -343,9 +357,6 @@ class _Segments:
             raise _DrainWait(drain, taken)
 
     def _drain_done(self, held: int) -> None:
-        late = time.monotonic() >= self._wait_deadline()
-        if late and not retried:
-            return
         """Under _lock: a load that drained reached the eviction or gave
         up; the room it held is anyone's again."""
         self._drain_held -= held
