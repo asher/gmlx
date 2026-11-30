@@ -185,7 +185,8 @@ def _limit_seconds(rate: int, channels: int) -> str:
 
 
 def decode(source, field: str = "audio", sample_rate: int | None = None,
-           nchannels: int | None = None, max_seconds: float | None = None) -> tuple:
+           nchannels: int | None = None, max_seconds: float | None = None,
+           duration: float | None = None) -> tuple:
     """Decode audio bytes or an audio file to 16-bit samples at
     ``sample_rate`` with ``nchannels`` channels, each the one that ffprobe
     reads when not given, and give the samples, the rate and the channel
@@ -195,7 +196,10 @@ def decode(source, field: str = "audio", sample_rate: int | None = None,
     rate and channel count, or at a sample rate over
     :data:`~.patches.media_gate.AUDIO_MAX_RATE`, is refused, and the decode
     stops at that count. With ``max_seconds``, the decode stops after that
-    many seconds instead, and no clip is refused for its length."""
+    many seconds instead, and no clip is refused for its length. With
+    ``duration``, it gives the first ``round(duration * rate)`` frames, as
+    mlx-audio's ``duration`` does, and the fewer of the two cuts with
+    both."""
     import numpy as np
 
     from .patches import media_gate as mg
@@ -225,16 +229,30 @@ def decode(source, field: str = "audio", sample_rate: int | None = None,
         seconds = float(streams[0].get("duration", "nan"))
     except (TypeError, ValueError):
         seconds = math.nan
-    frames = None
+    frames, filters = None, []
     if max_seconds is not None and math.ceil(max_seconds * rate) * channels \
             <= mg.AUDIO_MAX_SAMPLES:
         frames = math.ceil(max_seconds * rate)
-        limit_t, limit = str(max_seconds), 2 * frames * channels
-    else:
+        limit_t = str(max_seconds)
+    if duration is not None:
+        cut = round(duration * rate)
+        if cut * channels <= mg.AUDIO_MAX_SAMPLES and (frames is None or cut < frames):
+            frames = cut
+            # One frame more, so that ffmpeg's rounding cannot leave the
+            # result short. -t cuts by timestamp, and a file's timestamps
+            # can jump: asetpts numbers them by sample, so the cut lands on
+            # the frame count.
+            limit_t = f"{(cut + 1) / rate:.6f}"
+            filters = ["-af", "asetpts=N/SR/TB"]
+    if frames is None:
         if seconds * rate * channels > mg.AUDIO_MAX_SAMPLES:
             raise mg.audio_too_long(field, rate, channels)
         limit_t, limit = _limit_seconds(rate, channels), 2 * mg.AUDIO_MAX_SAMPLES
-    out = _run_bounded([ffmpeg, "-v", "error", "-i", name, "-t", limit_t,
+    elif frames == 0:
+        return np.empty(0, dtype=np.int16), rate, channels
+    else:
+        limit = 2 * frames * channels
+    out = _run_bounded([ffmpeg, "-v", "error", "-i", name, *filters, "-t", limit_t,
                         "-f", "s16le", "-acodec", "pcm_s16le", "-ar", str(rate),
                         "-ac", str(channels), "pipe:1"],
                        data, limit, keep=frames is not None)

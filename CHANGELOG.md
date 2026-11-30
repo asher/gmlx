@@ -29,6 +29,8 @@ adhere to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - Qwen3.5, Qwen3.6 and Qwen3.8-Flash-Next GGUFs from newer llama.cpp
   converters, which merge `attn_qkv_gate` and `ssm_beta_alpha`, now load and
   take LoRA adapters, including ones on the merged tensors.
+- Chat requests with audio of an unknown format get a 400 that names the
+  formats the server reads, where they got a 500. AIFF and raw AAC now decode.
 
 ### Changed
 

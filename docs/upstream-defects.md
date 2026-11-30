@@ -539,3 +539,60 @@ python -c "import torch.distributed.elastic.multiprocessing"
   any command runs.
 - Test: `test_a_command_prints_no_torch_redirect_note` in `tests/commands/test_cli_quiet.py`
   runs a command in a child process where torch is installed and reads its output.
+
+## mlx-audio 0.6.8 hands its reader a duration and resamples every rate change through its FIR
+
+- Dependency: mlx-audio 0.6.8, which `mlx-audio>=0.5.2` lets a fresh install resolve. 0.5.8 is
+  not affected.
+- Affected: the audio reader `gmlx serve` installs in place of `mlx_audio.audio_io.read`, so that
+  every decode stops at the sample limit.
+- What changes:
+  - `mlx_audio.utils.load_audio` passes `duration=` to the reader on every call, so a reader
+    without that argument raises `TypeError` on any call.
+  - `read` keeps the first `round(duration * rate)` frames of a `duration`, and refuses one that
+    is not a positive finite number.
+  - `read` resamples WAV, MP3 and FLAC to any other rate through its chunked FIR. 0.5.8 did that
+    only to a lower rate, and let miniaudio raise the rate. On a 500 Hz tone raised from 8 kHz to
+    24 kHz, miniaudio's samples miss the tone by up to 0.34 of full scale, the FIR's by less
+    than four 16-bit steps.
+  - The private format check `_detect_format_from_bytes`, which gmlx's reader imported, returns
+    None for bytes it does not know instead of raising, and names AIFF, ADTS AAC and MPEG-2 MP3.
+    Audio of an unknown format in an embeddings request got a 400 that read `Unsupported format:
+    None`, and in a chat request a 500 with that text.
+
+Smallest repro, with a reader of the 0.5.8 signature in place of the stock one:
+
+```python
+import wave
+
+import numpy as np
+from mlx_audio import audio_io, utils
+
+with wave.open("t.wav", "wb") as w:
+    w.setnchannels(1), w.setsampwidth(2), w.setframerate(8000)
+    w.writeframes(np.zeros(800, "<i2").tobytes())
+
+
+def read(file, always_2d=False, dtype="float64", sample_rate=None, nchannels=None):
+    return np.zeros(2400, np.float32), sample_rate
+
+
+audio_io.read = read
+utils.load_audio("t.wav", sample_rate=24000)  # 0.6.8: TypeError: ... 'duration'
+```
+
+- Where gmlx meets it: no route `gmlx serve` answers calls the reader with a duration or a sample
+  rate. Its own callers pass neither, its speech route takes voice names only, and the copied
+  mlx-vlm speech route is removed or replaced at start. A model's own code that reads a file of
+  its folder through `load_audio` reaches it.
+- Guard: `read_audio` in `gmlx/serve/media_decode.py` takes `duration` as 0.6.8 does, and cuts an
+  ffmpeg decode the same way in `decode` in `gmlx/serve/media_programs.py`. It resamples any rate
+  change of a WAV, MP3 or FLAC file through the public `resample_audio_chunks`, and decodes a
+  second and twice the filter's reach past a cut, so the cut samples are the start of a whole
+  read. It names the format from the first bytes itself, past ID3 tags, and refuses bytes of no
+  format it knows with its own text, so its answers do not move with the mlx-audio release.
+- Test: `tests/serve/test_media_decode.py` holds the reader to fixed values: the rates, channels
+  and dtypes, a tone through the FIR up and down, the rounded cut and its stop on a clip past
+  the limit, the format routes and the refusal text. With the 0.5.8 signature,
+  `test_stock_load_audio_reads_a_model_file_through_the_installed_reader` raises the
+  `TypeError` on 0.6.8, and passes on 0.5.8 and 0.6.8 with the guard.

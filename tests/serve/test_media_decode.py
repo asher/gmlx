@@ -238,22 +238,105 @@ def test_chat_audio_refusal_is_a_400_of_the_generation_routes(installed, monkeyp
     with pytest.raises(PromptTooLongError, match="the limit for one audio clip"):
         _UTILS.prepare_inputs(Processor(), audio=[io.BytesIO(flac_silence(100))],
                               prompts="hi")
+    # So is audio of no format the reader knows, which was a 500.
+    with pytest.raises(PromptTooLongError, match="is not WAV, MP3, FLAC"):
+        _UTILS.prepare_inputs(Processor(), audio=[io.BytesIO(b"\0" * 64)], prompts="hi")
 
 
-def test_the_reader_gives_what_mlx_audio_gives(installed):
-    stock = media_sinks._originals[(_AUDIO_IO, "read")]
+def _tone(rate: int, seconds: float = 1.0) -> np.ndarray:
+    """A 500 Hz sine at half scale, as 16-bit samples at ``rate``."""
+    t = np.arange(round(rate * seconds)) / rate
+    return np.rint(16384 * np.sin(2 * np.pi * 500 * t)).astype(np.int64)
+
+
+def _tone_error(samples: np.ndarray, rate: int) -> float:
+    """How far ``samples`` miss the 500 Hz sine at ``rate``, away from the
+    ends, where a resampler's filter runs off the clip."""
+    t = np.arange(len(samples)) / rate
+    edge = rate // 20
+    want = 0.5 * np.sin(2 * np.pi * 500 * t)
+    return float(np.abs(samples[edge:-edge] - want[edge:-edge]).max())
+
+
+def test_the_reader_keeps_the_file_s_rate_channels_and_samples():
     rng = np.random.default_rng(0)
-    stereo = wav(rng.integers(-3000, 3000, 2000), 8000, channels=2)
-    for data in (stereo, flac_silence(2), wav(np.arange(500), 16000)):
-        for kwargs in ({}, {"dtype": "float32"}, {"dtype": "int16", "always_2d": True},
-                       {"sample_rate": 4000}, {"sample_rate": 4000, "dtype": "int16"},
-                       {"sample_rate": 24000, "dtype": "float32"},
-                       {"nchannels": 1}, {"nchannels": 2, "dtype": "int16"},
-                       {"sample_rate": 4000, "nchannels": 1, "dtype": "float32"}):
-            got, rate = md.read_audio(io.BytesIO(data), **kwargs)
-            want, want_rate = stock(io.BytesIO(data), **kwargs)
-            assert rate == want_rate and got.dtype == want.dtype, kwargs
-            assert got.shape == want.shape and np.array_equal(got, want), kwargs
+    left, right = rng.integers(-3000, 3000, 2000), rng.integers(-3000, 3000, 2000)
+    pair = np.stack([left, right], axis=1)
+    stereo = wav(pair.reshape(-1), 8000, channels=2)
+    got, rate = md.read_audio(io.BytesIO(stereo))
+    assert rate == 8000 and got.dtype == np.float64 and np.array_equal(got, pair / 32768)
+    got, rate = md.read_audio(io.BytesIO(stereo), dtype="float32")
+    assert got.dtype == np.float32 and np.array_equal(got, (pair / 32768).astype(np.float32))
+    mono = wav(left, 16000)
+    got, rate = md.read_audio(io.BytesIO(mono), dtype="int16", always_2d=True)
+    assert rate == 16000 and got.dtype == np.int16 and np.array_equal(got, left[:, None])
+    # Two equal channels mix down to themselves, and one spreads to two.
+    twin = wav(np.stack([left, left], axis=1).reshape(-1), 8000, channels=2)
+    got, _ = md.read_audio(io.BytesIO(twin), nchannels=1, dtype="int16")
+    assert np.array_equal(got, left)
+    got, _ = md.read_audio(io.BytesIO(mono), nchannels=2, dtype="int16")
+    assert np.array_equal(got, np.stack([left, left], axis=1))
+
+
+@pytest.mark.parametrize("native, target", [(8000, 24000), (8000, 4000), (44100, 16000)])
+def test_a_new_rate_resamples_through_the_fir_up_or_down(native, target):
+    """The FIR keeps a tone within four 16-bit steps at the new rate, as
+    mlx-audio 0.6 reads. miniaudio's own resampler, which took the
+    upsampling before, misses it by far more."""
+    clip = wav(_tone(native), native)
+    got, rate = md.read_audio(io.BytesIO(clip), sample_rate=target, dtype="float32")
+    assert rate == target and got.shape == (target,) and got.dtype == np.float32
+    assert _tone_error(got, target) < 4 / 32768
+    stereo = wav(np.repeat(_tone(native), 2), native, channels=2)
+    pair, _ = md.read_audio(io.BytesIO(stereo), sample_rate=target, dtype="float32")
+    assert pair.shape == (target, 2) and np.array_equal(pair[:, 0], got)
+    steps, _ = md.read_audio(io.BytesIO(clip), sample_rate=target, dtype="int16")
+    assert steps.dtype == np.int16
+    assert np.array_equal(steps, np.clip(np.rint(got * 32768.0), -32768, 32767))
+
+
+@pytest.mark.parametrize("target, frames", [(None, 799), (24000, 2398), (4000, 400)])
+def test_duration_keeps_the_rounded_start_of_the_whole_read(target, frames):
+    clip = wav(_tone(8000), 8000)
+    whole, _ = md.read_audio(io.BytesIO(clip), sample_rate=target, dtype="float32")
+    rate = target or 8000
+    # 0.0999 s is 799.2 frames at 8 kHz: the count rounds, as mlx-audio's does.
+    for seconds, count in ((0.0999, frames), (0.3, round(0.3 * rate)), (1e-6, 0),
+                           (5.0, rate)):
+        got, got_rate = md.read_audio(io.BytesIO(clip), sample_rate=target,
+                                      dtype="float32", duration=seconds)
+        assert got_rate == rate and got.shape == (count,), seconds
+        assert np.array_equal(got, whole[:count]), seconds
+
+
+def test_duration_stops_the_decode_of_a_clip_past_the_limit(monkeypatch):
+    monkeypatch.setattr(mg, "AUDIO_MAX_SAMPLES", 1 << 20)
+    data = flac_silence(100)            # 6.5 million samples at 8 kHz
+    with pytest.raises(MediaRefused, match="the limit for one audio clip"):
+        md.read_audio(io.BytesIO(data))
+    for target, frames in ((None, 16000), (16000, 32000), (4000, 8000)):
+        got, rate = md.read_audio(io.BytesIO(data), sample_rate=target, duration=2)
+        assert rate == (target or 8000) and got.shape == (frames,) and not got.any()
+
+
+@pytest.mark.parametrize("seconds", [0, -1.0, float("nan"), float("inf")])
+def test_a_duration_that_is_not_a_positive_finite_number_is_refused(seconds):
+    with pytest.raises(ValueError, match="duration must be a positive finite number"):
+        md.read_audio(io.BytesIO(wav(_tone(8000), 8000)), duration=seconds)
+
+
+def test_stock_load_audio_reads_a_model_file_through_the_installed_reader(
+        installed, monkeypatch, tmp_path):
+    """mlx-audio's load_audio, which TTS models read their voice prompts
+    with, reads a model's own file at the model's rate through the reader
+    gmlx installs. mlx-audio 0.6 hands the reader a duration."""
+    import mlx_audio.utils as audio_utils
+
+    path = tmp_path / "prompt.wav"
+    path.write_bytes(wav(_tone(8000), 8000))
+    monkeypatch.setattr(media_sinks, "_model_roots", (media_sinks.canonical(str(tmp_path)),))
+    got = np.array(audio_utils.load_audio(str(path), sample_rate=24000))
+    assert got.shape == (24000,) and _tone_error(got, 24000) < 4 / 32768
 
 
 def test_the_installed_reader_takes_the_target_rate_and_channels(installed):
@@ -269,35 +352,62 @@ def test_the_installed_reader_takes_the_target_rate_and_channels(installed):
 
 
 @pytest.mark.parametrize("name", ["a.m4a", "a.m4b", "a.mp4", "a.aac", "a.ogg",
-                                  "a.opus", "a.webm", "a.caf"])
+                                  "a.opus", "a.webm", "a.caf", "a.aiff", "a.aifc"])
 def test_the_container_files_mlx_audio_hands_ffmpeg_go_to_ffmpeg(tmp_path,
                                                                 monkeypatch, name):
     seen = []
 
     def decode(source, field="audio", sample_rate=None, nchannels=None,
-               max_seconds=None):
-        seen.append((source, sample_rate, nchannels))
+               max_seconds=None, duration=None):
+        seen.append((source, sample_rate, nchannels, duration))
         return np.zeros(4, dtype=np.int16), sample_rate or 8000, nchannels or 1
     monkeypatch.setattr(media_programs, "decode", decode)
     path = tmp_path / name
     path.write_bytes(b"\0" * 16)
-    md.read_audio(str(path), sample_rate=8000, nchannels=1)
-    assert seen == [(str(path), 8000, 1)]
+    md.read_audio(str(path), sample_rate=8000, nchannels=1, duration=2.5)
+    assert seen == [(str(path), 8000, 1, 2.5)]
+
+
+# An ID3v2 tag of no frames: the header alone, its size 0.
+_ID3 = b"ID3\x04\0\0\0\0\0\0"
 
 
 @pytest.mark.parametrize("head", [b"\0\0\0\x18ftypM4A ", b"OggS", b"\x1a\x45\xdf\xa3",
-                                  b"caff"])
+                                  b"caff", b"FORM\0\0\0\x20AIFF", b"FORM\0\0\0\x20AIFC",
+                                  b"\xff\xf1\x50\x80", _ID3 + b"\xff\xf1\x50\x80",
+                                  _ID3 + b"\0" * 300 + b"OggS"],
+                         ids=["m4a", "ogg", "webm", "caf", "aiff", "aifc", "adts",
+                              "id3-adts", "id3-padding-ogg"])
 def test_the_container_bytes_mlx_audio_hands_ffmpeg_go_to_ffmpeg(monkeypatch, head):
+    """Containers, AIFF and ADTS AAC go to ffmpeg, also after ID3 tags and
+    the zero padding after them."""
     seen = []
 
     def decode(source, field="audio", sample_rate=None, nchannels=None,
-               max_seconds=None):
+               max_seconds=None, duration=None):
         seen.append(source)
         return np.zeros(4, dtype=np.int16), 8000, 1
     monkeypatch.setattr(media_programs, "decode", decode)
     data = head + b"\0" * 16
     md.read_audio(io.BytesIO(data))
     assert seen == [data]
+
+
+def test_bytes_of_no_audio_format_are_refused_by_name():
+    with pytest.raises(MediaRefused, match="^audio is not WAV, MP3, FLAC, AAC, M4A, Ogg, "
+                                           "WebM, CAF or AIFF audio, the formats this "
+                                           "server reads$"):
+        md.read_audio(io.BytesIO(b"\0" * 64))
+
+
+@pytest.mark.parametrize("head", [b"\xff\xf3\x64\xc4", b"\xff\xfb\x90\x64",
+                                  _ID3 + b"\x55" * 8], ids=["mpeg2", "mpeg1", "id3"])
+def test_mpeg_frames_and_tagged_bytes_go_to_miniaudio(monkeypatch, head):
+    """An MPEG audio frame of any version, or ID3 tags before bytes of no
+    other format, read as MP3."""
+    monkeypatch.setattr(media_programs, "decode", lambda *a, **k: pytest.fail("ffmpeg"))
+    with pytest.raises(MediaRefused, match="cannot be decoded as audio"):
+        md.read_audio(io.BytesIO(head + b"\x55" * 64))
 
 
 def test_ffmpeg_decodes_to_the_target_rate_and_channels(monkeypatch):
@@ -901,6 +1011,36 @@ def test_ffmpeg_gets_the_cut_as_its_time_limit(monkeypatch):
     argv, limit = seen[0]
     assert argv[argv.index("-t") + 1] == "30.25"
     assert limit == 2 * (16000 * 30 + 4000)
+
+
+def test_ffmpeg_cuts_a_duration_at_its_rounded_frame_count(monkeypatch):
+    """mlx-audio's duration: round(duration * rate) frames, with timestamps
+    numbered by sample and one frame more in the time limit."""
+    seen = []
+
+    def run(argv, data, limit, keep=False):
+        seen.append((argv, limit, keep))
+        return 0, bytearray(b"\1\0" * 5000), b""
+    monkeypatch.setattr(media_programs, "_run_bounded", run)
+    monkeypatch.setattr(media_programs, "program", lambda name: name)
+    probe = b'{"streams": [{"sample_rate": "8000", "channels": 1, "duration": "9000"}]}'
+    monkeypatch.setattr(media_programs, "_run", lambda argv, data: type(
+        "P", (), {"returncode": 0, "stderr": b"", "stdout": probe})())
+    monkeypatch.setattr(mg, "AUDIO_MAX_SAMPLES", 16000 * 60)
+    samples, rate, channels = media_programs.decode(b"x", duration=0.49995)
+    assert (rate, channels, len(samples)) == (8000, 1, 4000)
+    (argv, limit, keep), = seen
+    assert argv[argv.index("-af") + 1] == "asetpts=N/SR/TB"
+    assert argv[argv.index("-t") + 1] == "0.500125" and limit == 2 * 4000 and keep
+    # A duration under half a frame reads nothing, and runs no decode.
+    samples, _, _ = media_programs.decode(b"x", duration=1e-6)
+    assert len(samples) == 0 and len(seen) == 1
+
+
+def test_ffmpeg_stops_at_a_duration(endless_ffmpeg):
+    samples, rate, channels = media_programs.decode(b"OggS" + b"\0" * 64, duration=1.5)
+    assert (rate, channels, len(samples)) == (48000, 2, 72000 * 2)
+    assert _gone(int((endless_ffmpeg / "ffmpeg.pid").read_text()))
 
 
 def test_ffmpeg_mode_mixes_stereo_down_as_ffmpeg_does():

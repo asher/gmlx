@@ -38,11 +38,18 @@ from pathlib import Path
 from gmlx.serve import media_programs
 from gmlx.serve.patches import media_gate as mg
 
-# The formats that mlx-audio decodes with ffmpeg, by file name extension.
-# The extensions and headers that mlx-audio decodes with ffmpeg.
-_FFMPEG_EXTS = ("m4a", "m4b", "mp4", "aac", "ogg", "opus", "webm", "caf")
+# The audio formats that ffmpeg decodes, by the name the first bytes give
+# or by file name extension. miniaudio decodes WAV, MP3 and FLAC.
+_FFMPEG_FORMATS = frozenset({"m4a", "m4b", "mp4", "aac", "ogg", "opus", "webm", "caf",
+                             "aiff", "aifc"})
 # Frames read from miniaudio at a time.
 _CHUNK_FRAMES = 1 << 16
+# Seconds of audio that the resampler takes at a time.
+_RESAMPLE_SECONDS = 1.0
+# How far the format check looks past ID3v2 tags at the start of a file:
+# the tags in a row, and the bytes of zero padding after one.
+_MAX_ID3_TAGS = 8
+_MAX_ID3_PADDING = 1 << 16
 
 
 # The decode pass of one request
@@ -97,45 +104,107 @@ def charge(what: str, pixels: int = 0, item: bool = True) -> None:
 
 # Audio
 
-def _miniaudio_info(data: bytes):
-    import miniaudio
-    from mlx_audio.audio_io import _detect_format_from_bytes
+# The refusal for bytes in no audio format the reader knows.
+_UNKNOWN_AUDIO = ("{field} is not WAV, MP3, FLAC, AAC, M4A, Ogg, WebM, CAF or AIFF "
+                  "audio, the formats this server reads")
+# How far past a cut a read decodes before it resamples, in input frames
+# per output frame and at least this many: mlx-audio's FIR reads 64 zero
+# crossings of its sinc on each side of a sample, at the lower of the two
+# rates. With a second more, the cut samples are the start of a whole read.
+_RESAMPLE_REACH = 128
 
-    fmt = _detect_format_from_bytes(data)
+
+def _format_of(head: bytes) -> str | None:
+    """The audio format that the first bytes of a file name, or None."""
+    if head[:4] == b"RIFF" and head[8:12] == b"WAVE":
+        return "wav"
+    if head[:4] == b"FORM" and head[8:12] in (b"AIFF", b"AIFC"):
+        return head[8:12].decode().lower()
+    if head[:3] == b"ID3":
+        return "mp3"
+    if len(head) >= 2 and head[0] == 0xFF and head[1] & 0xE0 == 0xE0:
+        # An MPEG audio frame. ADTS AAC has the same sync, with layer bits 00.
+        return "aac" if head[1] & 0x06 == 0 else "mp3"
+    if head[:4] == b"fLaC":
+        return "flac"
+    if head[:4] == b"OggS":
+        return "ogg"
+    if head[4:8] == b"ftyp":
+        return "m4a"
+    if head[:4] == b"\x1a\x45\xdf\xa3":
+        return "webm"
+    if head[:4] == b"caff":
+        return "caf"
+    return None
+
+
+def _audio_format(f) -> str | None:
+    """The audio format of the binary file ``f`` from its first bytes, or
+    None. MP3, AAC, FLAC and Ogg files can start with ID3v2 tags and zero
+    padding: the check looks past them, and names MP3 when bytes of no
+    known format follow them."""
+    f.seek(0)
+    head = f.read(12)
+    if head[:3] != b"ID3":
+        return _format_of(head)
+    offset = 0
+    for _ in range(_MAX_ID3_TAGS):
+        if len(head) < 10:
+            break
+        size = ((head[6] & 0x7F) << 21 | (head[7] & 0x7F) << 14
+                | (head[8] & 0x7F) << 7 | head[9] & 0x7F)
+        # The header, the tag, and a footer when the tag's flags name one.
+        offset += 10 + size + (10 if head[5] & 0x10 else 0)
+        f.seek(offset)
+        head = f.read(12)
+        if head[:1] == b"\0":
+            block = head + f.read(_MAX_ID3_PADDING)
+            offset += len(block) - len(block.lstrip(b"\0"))
+            f.seek(offset)
+            head = f.read(12)
+        if head[:3] != b"ID3":
+            return _format_of(head) or "mp3"
+    return "mp3"
+
+
+def _cut_frames(rate: int, max_seconds: float | None,
+                duration: float | None) -> int | None:
+    """The frames at ``rate`` that a read keeps: ``duration`` seconds,
+    rounded as mlx-audio rounds them, or ``max_seconds`` rounded up, the
+    fewer with both. None keeps the whole clip."""
+    cuts = [] if duration is None else [round(duration * rate)]
+    if max_seconds is not None:
+        cuts.append(math.ceil(max_seconds * rate))
+    return min(cuts, default=None)
+
+
+def _miniaudio_info(data: bytes, fmt: str):
+    import miniaudio
+
     readers = {"wav": miniaudio.wav_get_info, "mp3": miniaudio.mp3_get_info,
-               "flac": miniaudio.flac_get_info, "vorbis": miniaudio.vorbis_get_info}
-    if fmt not in readers:
-        raise ValueError(f"Unsupported format: {fmt}")
+               "flac": miniaudio.flac_get_info}
     return readers[fmt](data)
 
 
-def _miniaudio_decode(source, field: str, rate: int | None = None,
-                      channels: int | None = None,
-                      max_seconds: float | None = None) -> tuple[bytearray, int, int]:
-    """16-bit samples, the sample rate and the channel count of ``source``,
-    bytes or a file path, decoded by miniaudio at ``rate`` with ``channels``
-    channels, each the file's own when not given, as mlx-audio decodes it.
-    With ``max_seconds``, the decode stops after that many seconds."""
+def _miniaudio_decode(source, info, field: str, channels: int | None = None,
+                      frames: int | None = None) -> tuple[bytearray, int]:
+    """16-bit samples and the channel count of ``source``, bytes or a file
+    path that miniaudio's ``info`` describes, decoded by miniaudio at the
+    file's rate with ``channels`` channels, the file's own when not given.
+    With ``frames``, the decode stops after that many frames."""
     import miniaudio
 
-    if isinstance(source, str):
-        info = miniaudio.get_file_info(source)
-    else:
-        info = _miniaudio_info(source)
-    native = int(info.sample_rate)
-    rate, channels = rate or native, channels or int(info.nchannels)
-    for r in (native, rate):
-        if not 0 < r <= mg.AUDIO_MAX_RATE:
-            raise mg.audio_rate_refusal(field, r)
+    rate = int(info.sample_rate)
+    channels = channels or int(info.nchannels)
+    if not 0 < rate <= mg.AUDIO_MAX_RATE:
+        raise mg.audio_rate_refusal(field, rate)
     stop = None
-    if max_seconds is not None and math.ceil(max_seconds * rate) * channels \
-            <= mg.AUDIO_MAX_SAMPLES:
-        stop = 2 * math.ceil(max_seconds * rate) * channels
+    if frames is not None and frames * channels <= mg.AUDIO_MAX_SAMPLES:
+        stop = 2 * frames * channels
     # The length in the header refuses a long clip before the decode. A
     # header can give no length or a wrong one, so the decode stops at the
     # limit too.
-    if stop is None and (math.ceil(int(info.num_frames) * rate / native) * channels
-                         > mg.AUDIO_MAX_SAMPLES):
+    if stop is None and int(info.num_frames) * channels > mg.AUDIO_MAX_SAMPLES:
         raise mg.audio_too_long(field, rate, channels)
     if isinstance(source, str):
         stream = miniaudio.stream_file(source, miniaudio.SampleFormat.SIGNED16, channels,
@@ -155,19 +224,17 @@ def _miniaudio_decode(source, field: str, rate: int | None = None,
                 raise mg.audio_too_long(field, rate, channels)
     finally:
         stream.close()
-    return pcm, rate, channels
+    return pcm, channels
 
 
-def _downsample(samples, rate: int, target: int, channels: int):
+def _resample(samples, rate: int, target: int, channels: int):
     """``samples`` (16-bit, interleaved) at ``target`` Hz as normalized
-    float32, through mlx-audio's chunked FIR resampler, as its reader
-    downsamples."""
+    float32, through mlx-audio's chunked FIR resampler."""
     import numpy as np
-    from mlx_audio.audio_io import _RESAMPLE_CHUNK_DURATION_SECONDS
     from mlx_audio.resample import resample_audio_chunks
 
     frames = samples.reshape(-1, channels) if channels > 1 else samples
-    step = max(1, int(_RESAMPLE_CHUNK_DURATION_SECONDS * rate))
+    step = max(1, int(_RESAMPLE_SECONDS * rate))
 
     def chunks():
         for start in range(0, len(frames), step):
@@ -176,36 +243,43 @@ def _downsample(samples, rate: int, target: int, channels: int):
             yield chunk
 
     return resample_audio_chunks(chunks(), rate, target, len(frames),
-                                 chunk_duration_seconds=_RESAMPLE_CHUNK_DURATION_SECONDS)
+                                 chunk_duration_seconds=_RESAMPLE_SECONDS)
 
 
-def _read_miniaudio(source, field: str, sample_rate: int | None,
-                    nchannels: int | None, max_seconds: float | None):
-    """:func:`read_audio`'s decode of WAV, FLAC, MP3 and Vorbis: the
-    samples, the rate, the channel count, and whether the samples are
-    floats already. A file miniaudio cannot decode is refused."""
+def _read_miniaudio(source, fmt: str, field: str, sample_rate: int | None,
+                    nchannels: int | None, max_seconds: float | None,
+                    duration: float | None):
+    """:func:`read_audio`'s decode of WAV, FLAC and MP3: the samples, the
+    rate, the channel count, and whether the samples are floats already. A
+    file miniaudio cannot decode is refused."""
     import miniaudio
     import numpy as np
 
     try:
-        if isinstance(source, str):
-            native = int(_file_info(source).sample_rate)
-        else:
-            native = int(_miniaudio_info(source).sample_rate)
-        if sample_rate is not None and sample_rate < native:
-            # mlx-audio decodes at the file's rate and downsamples through
-            # its FIR resampler.
-            pcm, rate, channels = _miniaudio_decode(source, field, None, nchannels,
-                                                    max_seconds)
-            if math.ceil(len(pcm) // 2 // channels * sample_rate / rate) * channels \
-                    > mg.AUDIO_MAX_SAMPLES:
-                raise mg.audio_too_long(field, sample_rate, channels)
-            samples = _downsample(np.frombuffer(pcm, dtype=np.int16), rate,
-                                  sample_rate, channels)
-            return samples, sample_rate, channels, True
-        pcm, rate, channels = _miniaudio_decode(source, field, sample_rate,
-                                                nchannels, max_seconds)
-        return np.frombuffer(pcm, dtype=np.int16), rate, channels, False
+        info = _file_info(source) if isinstance(source, str) else _miniaudio_info(source, fmt)
+        native = int(info.sample_rate)
+        if sample_rate is None or sample_rate == native:
+            pcm, channels = _miniaudio_decode(source, info, field, nchannels,
+                                              _cut_frames(native, max_seconds, duration))
+            return np.frombuffer(pcm, dtype=np.int16), native, channels, False
+        if sample_rate > mg.AUDIO_MAX_RATE:
+            raise mg.audio_rate_refusal(field, sample_rate)
+        # Another rate decodes at the file's rate and resamples through
+        # mlx-audio's FIR, up or down, as mlx-audio 0.6 reads.
+        cut = _cut_frames(sample_rate, max_seconds, duration)
+        need = None
+        if cut is not None:
+            need = (math.ceil(cut * native / sample_rate) + native
+                    + _RESAMPLE_REACH * math.ceil(native / sample_rate))
+        pcm, channels = _miniaudio_decode(source, info, field, nchannels, need)
+        out = math.ceil(len(pcm) // 2 // channels * sample_rate / native)
+        if (out if cut is None else min(out, cut)) * channels > mg.AUDIO_MAX_SAMPLES:
+            raise mg.audio_too_long(field, sample_rate, channels)
+        samples = _resample(np.frombuffer(pcm, dtype=np.int16), native, sample_rate,
+                            channels)
+        if cut is not None:
+            samples = samples[:cut]
+        return samples, sample_rate, channels, True
     except miniaudio.MiniaudioError:
         raise mg.MediaRefused(f"{field} cannot be decoded as audio: the file is "
                               "damaged or cut short") from None
@@ -213,38 +287,54 @@ def _read_miniaudio(source, field: str, sample_rate: int | None,
 
 def read_audio(file, always_2d: bool = False, dtype: str = "float64",
                sample_rate: int | None = None, nchannels: int | None = None,
-               field: str = "audio", max_seconds: float | None = None):
+               duration: float | None = None, *, field: str = "audio",
+               max_seconds: float | None = None):
     """Read audio as mlx-audio's ``audio_io.read`` does, from a file path or
     a BytesIO, at ``sample_rate`` with ``nchannels`` channels when given,
-    and give the samples and the sample rate. The decode stops at
-    :data:`~.patches.media_gate.AUDIO_MAX_SAMPLES` samples, or with
-    ``max_seconds`` after that many seconds, and then gives the start of a
-    longer clip."""
+    and give the samples and the sample rate. A WAV, FLAC or MP3 file at
+    another rate resamples through mlx-audio's FIR.
+
+    ``duration`` keeps the first ``round(duration * rate)`` frames, as in
+    mlx-audio's ``read``, and ``max_seconds`` the first
+    ``ceil(max_seconds * rate)``. The decode stops there, or else at
+    :data:`~.patches.media_gate.AUDIO_MAX_SAMPLES` samples, and then gives
+    the start of a longer clip.
+
+    The first bytes name the format, and a file path's extension does when
+    they name none. Bytes of no format the reader knows are refused."""
     import numpy as np
 
     if sample_rate is not None and sample_rate <= 0:
         raise ValueError(f"sample_rate must be positive, got {sample_rate}")
     if nchannels is not None and nchannels <= 0:
         raise ValueError(f"nchannels must be positive, got {nchannels}")
+    if duration is not None and not (duration > 0 and math.isfinite(duration)):
+        raise ValueError(f"duration must be a positive finite number, got {duration}")
     if isinstance(file, (str, Path)):
         source = str(file)
-        use_ffmpeg = Path(source).suffix.lstrip(".").lower() in _FFMPEG_EXTS
+        try:
+            with open(source, "rb") as f:
+                fmt = _audio_format(f)
+        except OSError:
+            fmt = None
+        fmt = fmt or Path(source).suffix.lstrip(".").lower()
     elif isinstance(file, io.BytesIO):
         source = file.getvalue()
-        use_ffmpeg = (source[4:8] == b"ftyp" or source[:4] == b"OggS"
-                      or source[:4] == b"\x1a\x45\xdf\xa3" or source[:4] == b"caff")
+        fmt = _audio_format(io.BytesIO(source))
+        if fmt is None:
+            raise mg.MediaRefused(_UNKNOWN_AUDIO.format(field=field))
     else:
         raise TypeError(f"Unsupported file type: {type(file)}")
     normalized = False
     # Shaped (frames,) or (frames, channels) by the file.
     samples: np.ndarray
-    if use_ffmpeg:
+    if fmt in _FFMPEG_FORMATS:
         samples, rate, channels = media_programs.decode(
             source, field, sample_rate=sample_rate, nchannels=nchannels,
-            max_seconds=max_seconds)
+            max_seconds=max_seconds, duration=duration)
     else:
         samples, rate, channels, normalized = _read_miniaudio(
-            source, field, sample_rate, nchannels, max_seconds)
+            source, fmt, field, sample_rate, nchannels, max_seconds, duration)
     if channels > 1 and samples.ndim == 1:
         samples = samples.reshape(-1, channels)
     if dtype in ("float32", "float64"):
