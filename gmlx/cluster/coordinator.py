@@ -9,9 +9,10 @@ whole model's forward, and leaves its ``__call__`` untouched:
 - The trunk's class becomes a subclass whose ``__call__`` runs the
   adapter's ``begin``, the local layers, then one :meth:`Hop.run` per
   remote segment in order, then ``end``. It keeps the trunk's signature,
-  module and name, so the engine's probes of the trunk read as before, and
-  takes ``keep_last``: a forward that keeps only its last columns asks the
-  last follower for those alone.
+  module and name, so the engine's probes of the trunk read as before.
+  The last follower returns every column and ``end`` runs on the shape the
+  whole model's trunk runs it on: a norm of fewer columns is not bit for
+  bit the same at more than one row, so no column is cut before it.
 - The model's class becomes a subclass whose ``make_cache`` gives the local
   layers' caches and one ``RemoteSegmentCache`` per remote segment, and
   whose ``fused_greedy_decode``, where the model has one, is None, as that
@@ -23,7 +24,6 @@ through the memory hooks (``gmlx.cluster.memory``).
 from __future__ import annotations
 
 import functools
-import inspect
 import logging
 import threading
 
@@ -57,6 +57,7 @@ class Split:
     # The forward.
 
     def forward(self, trunk, args, kwargs):
+        # A trunk that takes keep_last gets its columns cut after ``end``.
         keep = kwargs.pop("keep_last", None)
         adapter = self.adapter
         inputs, cache, kw = adapter.bind(trunk, args, kwargs)
@@ -74,8 +75,7 @@ class Split:
         aux = adapter.local_aux(trunk, h, local, 0, c, carry)
         h, carry = adapter.layers(trunk, h, local, 0, c, aux, carry)
         phase = _phase(h)
-        last = len(self.hops) - 1
-        for i, (hop, rc) in enumerate(zip(self.hops, remote)):
+        for hop, rc in zip(self.hops, remote):
             if rc is not None:
                 if not isinstance(rc, RemoteSegmentCache):
                     raise TypeError(f"layers {hop.start}-{hop.end} take a remote segment "
@@ -86,8 +86,11 @@ class Split:
                     raise ValueError(f"a cache of another segment for layers "
                                      f"{hop.start}-{hop.end}")
             h, carry = hop.run(h, carry, rc, carry_roles=self.spec.carry_roles,
-                               keep=int(keep) if keep and i == last else 0, phase=phase)
-        return adapter.end(trunk, h, carry, kw)
+                               phase=phase)
+        out = adapter.end(trunk, h, carry, kw)
+        if keep and out.ndim == 3 and out.shape[1] > int(keep):
+            out = out[:, -int(keep):]
+        return out
 
     def make_cache(self) -> list:
         local = self.adapter.make_cache(self.owner, 0, self.local_end)
@@ -208,18 +211,7 @@ def _trunk_class(base):
     @functools.wraps(call)
     def __call__(self, *args, **kwargs):
         return self.__dict__["_gmlx_split"].forward(self, args, kwargs)
-    __call__.__signature__ = _with_keep_last(inspect.signature(call))  # type: ignore[attr-defined]
     return _derived(base, "trunk", {"__call__": __call__})
-
-
-def _with_keep_last(sig: inspect.Signature) -> inspect.Signature:
-    """``sig`` with a keyword-only ``keep_last`` when it has none."""
-    params = list(sig.parameters.values())
-    if any(p.name == "keep_last" for p in params):
-        return sig
-    keep = inspect.Parameter("keep_last", inspect.Parameter.KEYWORD_ONLY, default=None)
-    at = next((i for i, p in enumerate(params) if p.kind == p.VAR_KEYWORD), len(params))
-    return sig.replace(parameters=[*params[:at], keep, *params[at:]])
 
 
 def _owner_class(base):

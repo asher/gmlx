@@ -115,13 +115,12 @@ class Hop(SegmentRef):
 
     # The forward.
 
-    def run(self, h, carry: dict, cache, *, carry_roles=(), keep: int = 0,
-            phase: str | None = None):
+    def run(self, h, carry: dict, cache, *, carry_roles=(), phase: str | None = None):
         """Run the segment's layers on ``h`` and ``carry`` against ``cache``,
         the request's stand-in for this segment, or no caches for None.
-        Returns the hidden state, its last ``keep`` columns for a non-zero
-        ``keep``, and the carry. ``phase`` (``prefill`` or ``decode``) sets
-        the follower's command buffer caps for the run."""
+        Returns the hidden state, every column of it, and the carry.
+        ``phase`` (``prefill`` or ``decode``) sets the follower's command
+        buffer caps for the run."""
         import mlx.core as mx
 
         mx.eval(h, *carry.values())
@@ -132,12 +131,12 @@ class Hop(SegmentRef):
         try:
             handle = cache.ensure() if cache is not None else 0
             reply = self.link.request(Op.FORWARD, model=self.model_id, handle=handle,
-                                      aux=int(keep), tensors=tensors,
+                                      tensors=tensors,
                                       meta={"phase": phase} if phase else None)
         except (ClusterLinkError, ClusterRemoteError) as e:
             self._failed(e, request=True)
             raise
-        out, out_carry = self._outputs(reply, h, keep, carry_roles)
+        out, out_carry = self._outputs(reply, h, carry_roles)
         meta = reply.meta or {}
         if cache is not None:
             cache._note(meta)
@@ -147,12 +146,11 @@ class Hop(SegmentRef):
             self.cache_bytes = int(reply.stats.cache_bytes)
         return out, out_carry
 
-    def _outputs(self, reply, h, keep: int, carry_roles):
+    def _outputs(self, reply, h, carry_roles):
         """The hidden state and carry of a FORWARD's reply: one hidden state
-        of the sent shape, cut to ``keep`` columns, and the carry roles of
-        the segment. Anything else closes the link."""
-        cols = min(int(keep), h.shape[1]) if keep else h.shape[1]
-        want = (h.shape[0], cols, *h.shape[2:])
+        of the sent shape and the carry roles of the segment. Anything else
+        closes the link."""
+        want = tuple(h.shape)
         hidden = [t for t in reply.tensors if t.role == protocol.ROLE_HIDDEN]
         bad = None
         if len(hidden) != 1 or tuple(hidden[0].shape) != want or hidden[0].dtype not in _FLOATS:

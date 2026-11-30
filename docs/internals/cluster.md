@@ -453,11 +453,14 @@ every layer here. `Split.uninstall` gives both their classes back.
 `Hop.run` evaluates the hidden state and the carry, sends them in one
 FORWARD with the handle of the request's stand-in (a stand-in's first
 use makes its caches with one `CACHE_MAKE`), and checks the reply: one
-float hidden state of the sent shape, cut to the columns asked, and only
-the segment's carry roles. Anything else closes the link. The phase of
-the calling thread, else prefill for more than one column, sets the
-follower's caps. A `keep_last` the trunk takes asks the last follower
-for that many columns only.
+float hidden state of the sent shape and only the segment's carry roles.
+Anything else closes the link. The phase of the calling thread, else
+prefill for more than one column, sets the follower's caps. The last
+follower returns every column, and `end` runs on the shape the whole
+model's trunk runs it on: at more than one row, a norm of the last
+columns alone is not bit for bit the norm of all of them, so no column
+is cut before it. FORWARD's `aux` (the last columns only) stays in the
+protocol, unused by the coordinator.
 
 A link error, a status after which the follower closes the link, and
 `E_NOT_FOUND` or `E_STALE` on a FORWARD or on a cache op on a request's

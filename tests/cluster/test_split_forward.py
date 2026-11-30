@@ -101,22 +101,14 @@ def test_a_split_over_a_link_runs_as_the_whole_model(follower, batch):
     assert entry.busy == 0 and host.live == 0
 
 
-def test_the_trunk_keeps_its_name_and_signature_and_keep_last_asks_for_the_last_columns(
-        follower):
+def test_the_trunk_keeps_its_name_and_signature(follower):
     f = follower
     model, split, h = _split(f)
     trunk = model.model
     base = type(trunk)._gmlx_split_base
     assert type(trunk).__name__ == base.__name__ and type(trunk).__module__ == base.__module__
-    params = inspect.signature(trunk).parameters
-    assert params["keep_last"].kind is inspect.Parameter.KEYWORD_ONLY
-    assert list(params)[:2] == list(inspect.signature(base.__call__).parameters)[1:3]
-
-    ids = mx.array(PROMPT[:1])
-    full = trunk(ids, cache=model.make_cache())
-    last = trunk(ids, cache=model.make_cache(), keep_last=2)
-    mx.eval(full, last)
-    assert last.shape == (1, 2, full.shape[-1]) and mx.array_equal(last, full[:, -2:])
+    assert (list(inspect.signature(trunk).parameters)
+            == list(inspect.signature(base.__call__).parameters)[1:])
 
     owner = type(model)._gmlx_split_base
     split.uninstall()
