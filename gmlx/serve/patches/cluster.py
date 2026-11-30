@@ -145,6 +145,8 @@ def prepare_cluster(cfg) -> None:
     is read on the event loop's thread first: off, as with no peer paired,
     the server starts and stops as it does without a cluster, with no
     thread made and no line logged."""
+    from gmlx.upstream.patching import link
+
     app = importlib.import_module(f"{_SERVER}.app").app
     original = app.router.lifespan_context
 
@@ -160,4 +162,6 @@ def prepare_cluster(cfg) -> None:
             if on:
                 await asyncio.to_thread(stop_cluster)
 
-    app.router.lifespan_context = lifespan
+    # Linked, as the session sockets' lifespan is: each wraps the one
+    # below it.
+    app.router.lifespan_context = link(lifespan, original)
