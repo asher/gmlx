@@ -38,8 +38,16 @@ if before != "none":
 
 import gmlx.upstream.attn_hd512 as a
 
-assert a.install_hd512_sdpa()
-out = {"pinned": a._pad_pinned, "value": mx.config.get(KEY, -7)}
+installed = a.install_hd512_sdpa()
+if sys.argv[2] == "reload":
+    import importlib
+
+    # A reload resets the module's flag; mx.config still holds the pin.
+    a = importlib.reload(a)
+    assert not a._pad_pinned
+    installed = a.install_hd512_sdpa()
+out = {"installed": installed, "pinned": a._pad_pinned,
+       "value": mx.config.get(KEY, -7)}
 # The rule's GPU and NAX reads stand in for a NAX GPU stream.
 a._on_gpu = lambda kw: True
 a._nax = lambda: True
@@ -81,10 +89,10 @@ print(json.dumps(out))
 """
 
 
-def _child(before="none", env=None):
-    e = {k: v for k, v in os.environ.items() if k != _KEY}
+def _child(before="none", env=None, mode="once"):
+    e = {k: v for k, v in os.environ.items() if k not in (_KEY, "GMLX_HD512")}
     e.update(env or {})
-    r = subprocess.run([sys.executable, "-c", _CHILD, before],
+    r = subprocess.run([sys.executable, "-c", _CHILD, before, mode],
                        capture_output=True, text=True, timeout=600, env=e)
     assert r.returncode == 0, (r.stdout + r.stderr)[-6000:]
     return json.loads(r.stdout.strip().splitlines()[-1])
@@ -95,6 +103,7 @@ def test_the_install_pins_an_unset_key_and_pads_as_032_3():
     0.32.3 padded by default. A value the user sets later, scoped or
     global, takes the call back to mlx."""
     out = _child()
+    assert out["installed"]
     assert out["pinned"] and out["value"] == attn_hd512._PAD_PIN
     rule = out.pop("rule")
     assert rule.pop("72 bf16 512 rows") and rule.pop("80 f16 4096 rows")
@@ -110,3 +119,23 @@ def test_a_key_the_user_set_goes_to_mlx(value):
     for out in (_child(env={_KEY: value}), _child(before=value)):
         assert not out["pinned"] and out["value"] == int(value)
         assert not any(out["rule"].values()), out["rule"]
+
+
+def test_a_reload_of_the_module_keeps_the_pin():
+    """A reload resets the module's flag while mx.config holds the pin. The
+    next install takes the held pin as its own, and calls pad as before;
+    reading it as the user's key left every call unpadded."""
+    out = _child(mode="reload")
+    assert out["installed"]
+    assert out["pinned"] and out["value"] == attn_hd512._PAD_PIN
+    rule = out.pop("rule")
+    assert rule.pop("72 bf16 512 rows") and rule.pop("80 f16 4096 rows")
+    assert not any(rule.values()), rule
+
+
+def test_with_the_seam_off_the_key_is_still_pinned():
+    """GMLX_HD512=0 leaves SDPA stock and still pins the key, so mlx never
+    pads and the first call of the process fixes nothing."""
+    out = _child(env={"GMLX_HD512": "0"})
+    assert not out["installed"]
+    assert out["pinned"] and out["value"] == attn_hd512._PAD_PIN

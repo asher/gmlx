@@ -41,6 +41,11 @@ if arm == "seam":
     import gmlx.upstream.attn_hd512 as a
 
     assert a.install_hd512_sdpa() and a._pad_pinned
+elif arm == "off":
+    import gmlx.upstream.attn_hd512 as a
+
+    # GMLX_HD512=0: SDPA stays stock and the key is still pinned.
+    assert not a.install_hd512_sdpa() and a._pad_pinned
 
 
 def qkv(rows):
@@ -54,19 +59,23 @@ scale = d ** -0.5
 if first == "short":
     # 64 patches first, where the default is off; then 1024, where it is on.
     first_call, mask = 64, None
-else:
+elif first == "long":
     # 1024 unmasked patches first, where it is on; then a causal 1024.
     first_call, mask = 1024, "causal"
-if arm == "seam":
+else:
+    # 1024 unmasked patches first, then 1024 unmasked again.
+    first_call, mask = 1024, None
+if arm in ("seam", "off"):
     mx.eval(sdpa(*qkv(first_call), scale=scale))
 out = sdpa(*qkv(1024), scale=scale, mask=mask)
 np.save(path, np.array(out.view(mx.uint16)))
 """
 
 
-def _arm(arm, d, first, tmp_path):
+def _arm(arm, d, first, tmp_path, **extra):
     path = tmp_path / f"{arm}-{d}-{first}.npy"
-    env = {k: v for k, v in os.environ.items() if k != _KEY}
+    env = {k: v for k, v in os.environ.items() if k not in (_KEY, "GMLX_HD512")}
+    env.update(extra)
     r = subprocess.run(
         [sys.executable, "-c", _CHILD, arm, str(d), first, str(path)],
         capture_output=True, text=True, timeout=600, env=env)
@@ -96,3 +105,15 @@ def test_a_causal_call_after_a_long_first_call_stays_unpadded(d, tmp_path):
     seam = _arm("seam", d, "long", tmp_path)
     differ = int((fresh != seam).sum())
     assert differ == 0, f"{differ} of {fresh.size} bf16 outputs differ"
+
+
+@pytest.mark.parametrize("d", [72, 80])
+def test_with_the_seam_off_a_long_call_stays_unpadded(d, tmp_path):
+    """With GMLX_HD512=0, a long unmasked call after a long unmasked first
+    call gives the bits of a process that set the key to 0: the pin holds
+    without the seam, so no call pads. Without the pin, the first call
+    fixes the key at 1 and both run padded."""
+    zero = _arm("fresh", d, "long-plain", tmp_path, **{_KEY: "0"})
+    off = _arm("off", d, "long-plain", tmp_path, GMLX_HD512="0")
+    differ = int((zero != off).sum())
+    assert differ == 0, f"{differ} of {zero.size} bf16 outputs differ"

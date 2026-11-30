@@ -280,12 +280,18 @@ def _pad_latches() -> bool:
 def _pin_pad_key() -> bool:
     """Pin the key when the environment and mx.config hold none, before
     mlx reads it. Returns whether the pin holds. A key mx.config already
-    holds stays: the user set it, or an earlier call already fixed it."""
+    holds stays: the user set it, or an earlier call already fixed it. A
+    held value of the pin's own is the pin, from before a reload of this
+    module reset the flag."""
     global _pad_pinned
     if _pad_pinned or not _pad_latches() or _PAD_KEY in os.environ:
         return _pad_pinned
     unset = -(2**31)
-    if mx.config.get(_PAD_KEY, unset) != unset:
+    held = mx.config.get(_PAD_KEY, unset)
+    if held == _PAD_PIN:
+        _pad_pinned = True
+        return True
+    if held != unset:
         return False
     mx.config.update(_PAD_KEY, _PAD_PIN)
     _pad_pinned = True
@@ -844,9 +850,12 @@ def _wrapped_sdpa(q, k, v, *, scale=1.0, mask=None, **kw):
 
 def install_hd512_sdpa() -> bool:
     """Route head_dim-512 SDPA through the compiled kernel + chunked prefill,
-    and pin MLX_SDPA_PAD_HEAD_DIM (_pin_pad_key). Idempotent; no-op when
-    GMLX_HD512=0. Returns True if the patch is active."""
+    and pin MLX_SDPA_PAD_HEAD_DIM (_pin_pad_key). Idempotent. GMLX_HD512=0
+    leaves SDPA stock but still pins the key, so head dim 72 and 80 calls run
+    unpadded whatever came first in the process (one kernel each, not the
+    padding mlx 0.32.3 chose per call). Returns True if the patch is active."""
     global _orig_sdpa, _installed
+    _pin_pad_key()
     if not env_bool("GMLX_HD512", True):
         return False
     if _installed:
@@ -859,6 +868,5 @@ def install_hd512_sdpa() -> bool:
     link(_wrapped_sdpa, _orig_sdpa, _FLAG)
     if getattr(cur, _FLAG, False) or not wrapped_with(cur, _FLAG):
         mx.fast.scaled_dot_product_attention = _wrapped_sdpa
-    _pin_pad_key()
     _installed = True
     return True

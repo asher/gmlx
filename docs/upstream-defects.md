@@ -351,11 +351,16 @@ print(mx.config.get("MLX_SDPA_PAD_HEAD_DIM", 1))  # 0: a 1024-patch call now run
   goes through `_stock`, which pads q, k and v to 96 with zeros where mlx 0.32.3 padded by
   default (`_pads_as_0323`), keeps the caller's scale and slices the output back. A key the user
   set, before the install or after it, goes to mlx as it is. Calls with a window and calls that
-  reach mlx without the seam are not padded; none of those has head dim 72 or 80 today.
+  reach mlx without the seam are not padded; none of those has head dim 72 or 80 today. A held
+  2 is the pin, so a reload of the module keeps it. With `GMLX_HD512=0` the seam stays off and
+  the key is still pinned: head dim 72 and 80 calls then run unpadded in any order, one kernel
+  each, where mlx 0.32.3 padded the long unmasked ones.
 - Test: `tests/upstream/test_sdpa_pad_latch.py` runs each arm in a fresh process on a NAX GPU: a
   long call after a short first call, and a causal call after a long first call, each give the
-  bits of a process whose first call is that call. `tests/upstream/test_sdpa_pad_pin.py` checks
-  the pin, the calls the seam pads and a key the user set, on any device.
+  bits of a process whose first call is that call, and with `GMLX_HD512=0` a long call after a
+  long first call gives the bits of a process that set the key to 0.
+  `tests/upstream/test_sdpa_pad_pin.py` checks the pin, the calls the seam pads, a key the user
+  set, the pin across a reload of the module and the pin with `GMLX_HD512=0`, on any device.
 
 ## The GPU backward of attention with sinks raises when the sinks take no gradient
 
