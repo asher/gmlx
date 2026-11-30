@@ -81,11 +81,11 @@ is already running does not see a variable you export later.
 | `GMLX_DFLASH_COUNTED_GATHER=0` | A counted draft masks the ring buffer rows (stock attention), not reading them by row index in the plain key order or in place. |
 | `GMLX_DFLASH_COUNTED_IN_PLACE=0` | A counted draft gathers its ring rows and joins the block, not reading the ring in place within bounds the GPU holds. Rounding differs. |
 | `GMLX_DFLASH_COUNTED_ONE_TAKE=0` | A counted round the in-place layout does not fit gathers the ring rows and joins the block, not one take. Same bits on the GPU. |
-| `GMLX_SPEC_VERIFY_AHEAD=N` | Submit a B=1 verify before the row cut is read: 1 after a whole round, 2 always, 0 never. Default 2 on Hy4 DFly2, 1 for a one-submission verify, else 0. |
+| `GMLX_SPEC_VERIFY_AHEAD=N` | Submit a B=1 verify before the row cut is read: 1 after a whole round, 2 always, 0 never. Default 2 on a DFly2 confidence cut, 1 for one submission, else 0. |
 | `GMLX_SPEC_VERIFY_PREBUILT=N` | With a counted commit and VERIFY_AHEAD=2: the next verify is built ahead for the N likeliest accept counts; the others are dropped. |
 | `GMLX_SPEC_APC_LONGER=1` | A prompt both prefix cache levels hold restores the longer record; a DFlash request keeps its last hidden rows to seed that turn. |
 | `GMLX_SPEC_PREBUILT_LATE_ROWS=1` | A verify built ahead for a count other than the full accept reads its table rows when it is taken up; `2` holds every build. Same bits. |
-| `GMLX_SPEC_AHEAD_PREDICT=N` | With VERIFY_AHEAD=2: the verify ahead of the row cut runs the rows of the last known cut and N minus 1 more, not the whole block. 1 on Hy4 DFly2, else 0. |
+| `GMLX_SPEC_AHEAD_PREDICT=N` | With VERIFY_AHEAD=2: the verify ahead of the row cut runs the rows of the last known cut and N minus 1 more, not the whole block. 1 on a DFly2 confidence cut. |
 | `GMLX_SPEC_AHEAD_DRAFT=0` | With AHEAD_PREDICT on, a Hy4 DFly2 drafter drafts every row of its block, not only the rows that verify runs and the confidence of one more. |
 | `GMLX_SPEC_CUT_PREDICT=0` | A deferred cut builds the verify during the draft only after a round that kept every row, not at the last cut's width. On for Hy4 DFly2. |
 | `GMLX_SPEC_DRAFT_ONE_BUFFER=0` | A B=1 draft is submitted under the decode command buffer caps, not as one buffer a submission. On for Hy4 DFly2. Same bits. |
@@ -96,7 +96,7 @@ is already running does not see a variable you export later.
 | `GMLX_DFLASH_RING_SLACK=N` | Spare rows of the DFlash ring past its window (512, at least 16): more rows, fewer compactions, which a commit ahead cannot take back. |
 | `GMLX_SPEC_DEFER_CUT=0` | A DFlash 2 or Hy4 DFly2 drafter cuts its draft rows before it returns. The target then verifies the cut rows only, so output differs in rounding. |
 | `GMLX_DFLASH_ROW_FLOOR=P` | Cut a DFlash 2 or DFly2 draft where the product of its untempered pick probabilities falls under P. The first draft stays. 0.3 on Flash-Next and Hy4, `0` off. |
-| `GMLX_DFLY2_CONF_FLOOR=P` | Cut a Hy4 DFly2 draft where the product of its confidence head's chances falls under P. 0.5; `0` cuts at the row floor. |
+| `GMLX_DFLY2_CONF_FLOOR=P` | Cut a Hy4 DFly2 draft where the product of its confidence head's chances falls under P (the confidence cut). 0.5; `0` or no head cuts at the row floor. |
 | `GMLX_DFLASH_RING_IN_PLACE=0` | DFlash draft attention copies the ring buffer per layer, not reading it in place. |
 | `GMLX_DFLASH_QMM_MULTI=0` | Run each DFlash draft projection that shares an input (q/k/v, gate/up) as its own dispatch, not one per codec. |
 | `GMLX_DFLASH_WALK_KERNEL=0` | Run the DFlash 2 selector walk (picks, proposal rows, row cut) as an op chain, not one kernel. |

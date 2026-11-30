@@ -335,10 +335,12 @@ _ASSUME_ACCEPT = env_bool("GMLX_SPEC_ASSUME_ACCEPT", False)
 # whole block read, on a model that offers it (reuse_verify_rows).
 _REUSE_ROWS = env_bool("GMLX_SPEC_REUSE_ROWS", False)
 # Rounds the assumed accept ran on: hits, misses, and hits whose block was
-# redrafted because the bonus fell in the id range its head skipped.
+# redrafted because the bonus fell in the id range its head skipped. The
+# cut_* counts are verifies built at the last cut's width during the draft
+# (GMLX_SPEC_CUT_PREDICT) that the cut then kept or rebuilt.
 _assume_stats = {"hit": 0, "miss": 0, "skip": 0, "counted": 0,
                  "ahead": 0, "ahead_cut": 0, "prebuilt": 0, "prebuilt_miss": 0,
-                 "nomark": 0, "nofit": 0}
+                 "nomark": 0, "nofit": 0, "cut_hit": 0, "cut_miss": 0}
 # The same submission with no assumption: the commit writes every row, and
 # the next draft reads the accepted count on the GPU (drafter counted_ok).
 # Same math as the plain order, the drafter's keys in another order.
@@ -1879,11 +1881,13 @@ def _owned_decode_rounds(
                         gated = estimate.item() < threshold
 
                 # Deferred row cut: the block is whole and still running.
-                # After a round whose cut kept every row the next one
-                # mostly does too, so the full-width verify is built now,
-                # over a snapshot of the cache, while the GPU runs the
-                # draft. After a cut round, or on a stack the snapshot
-                # cannot copy, the build waits for the cut.
+                # The next cut mostly keeps what the last one did, so the
+                # verify is built now at that width (the whole block after
+                # a round that kept every row; the last cut's with
+                # CUT_PREDICT), over a snapshot of the cache, while the GPU
+                # runs the draft. A cut that keeps another count rebuilds.
+                # Without a prediction, or on a stack the snapshot cannot
+                # copy, the build waits for the cut.
                 cut_snap = None
                 go_ahead = (_ahead_ok and not gated and drafter.row_cut_pending
                             and (_cut_whole or _ahead >= 2))
@@ -1908,6 +1912,7 @@ def _owned_decode_rounds(
                               else _last_cut if _cut_predict
                               and _last_cut is not None
                               and _last_cut < bs - 1 else None)
+                    cut_pred = pred_w is not None and not _cut_whole
                     if pred_w is not None:
                         cut_snap = _cache_snapshot(prompt_cache)
                     if cut_snap is None:
@@ -1951,7 +1956,10 @@ def _owned_decode_rounds(
                         _cut_whole = n_cut >= bs - 1
                         _last_cut = n_cut
                         drafter.apply_row_cut(n_cut)
-                        if n_cut != int(draft_tokens.shape[1]):
+                        hit = n_cut == int(draft_tokens.shape[1])
+                        if cut_pred:
+                            _assume_stats["cut_hit" if hit else "cut_miss"] += 1
+                        if not hit:
                             verify = None
                             _cache_restore(cut_snap)
                             cut_snap = None
@@ -2251,6 +2259,7 @@ def _owned_decode_rounds(
                 # Evaluated with the block: no wait.
                 pred_cut[0] = max(1, int(keep_late.item()))
                 _cut_whole = pred_cut[0] >= bs - 1
+                _last_cut = pred_cut[0]
                 _assume_stats["ahead"] += 1
                 _assume_stats["ahead_cut"] += not _cut_whole
             if top2_stash is not None:

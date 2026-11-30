@@ -276,6 +276,8 @@ def test_the_round_levers_keep_the_greedy_tokens_under_the_confidence_cut(
 
     for name, value in levers.items():
         monkeypatch.setattr(sp, name, value)
+    monkeypatch.setattr(sp, "_assume_stats",
+                        dict.fromkeys(sp._assume_stats, 0))
     lm = _lm(seed=GREEDY_SEED)
     drafter = _drafter(lm.args)
     drafter.conf_floor = CUT_FLOOR
@@ -300,6 +302,10 @@ def test_the_round_levers_keep_the_greedy_tokens_under_the_confidence_cut(
         assert chained[0] == BLOCK - 1 and chained[1:] == lens[1:]
     else:
         assert chained.count(BLOCK - 1) > len(chained) // 2
+        # Verifies built at the last cut's width: one the cut kept, and
+        # one it rebuilt at another.
+        assert sp._assume_stats["cut_hit"] > 0
+        assert sp._assume_stats["cut_miss"] > 0
 
 
 @pytest.mark.parametrize("accepted", [0, 3, 6])
