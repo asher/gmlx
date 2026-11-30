@@ -22,7 +22,9 @@ peer store.
 | `segment.py` | `Segment`: one node's layers and the GGUF tensors they read |
 | `cache.py` | `RemoteSegmentCache`: the coordinator's stand-in for a remote segment's caches |
 | `host.py` | `SegmentHost` and `Hosting`: the follower's end of a split model, the segments other Macs place here |
-| `memory.py` | The bytes this Mac holds for its peers, as the memory governor reads and frees them |
+| `hop.py` | `Hop`: the coordinator's end of one remote segment, its link, its cache ops and the forward across its cut |
+| `coordinator.py` | `install` and `Split`: a model loaded with the coordinator's segment made into the whole model's forward |
+| `memory.py` | The memory hooks of a split model, and the bytes this Mac holds for its peers, as the memory governor reads and frees them |
 | `placement.py` | `plan_split` and `plan_for`: which Mac holds which layers, and why |
 | `cli.py` | `gmlx cluster` |
 
@@ -285,6 +287,20 @@ is a `selectors` selector.
 Tests bind loopback on port 0, and they parse canned `dns-sd` output
 without advertising.
 
+## In a serving process
+
+`gmlx serve` starts the listener with the server when the cluster is on
+(`cluster.enabled`, else a peer paired, and `GMLX_CLUSTER` not `0`), and
+hosts on it the segments paired Macs place here
+(`gmlx/serve/patches/cluster.py`). Its handlers are in place before the
+port opens. With `discover` on and `bind: thunderbolt`, it advertises the
+listener on the bridge. A port another process holds leaves the cluster
+off in this one, with one line. A LOAD's file is looked for by name in
+`push_dir`, each `model_dirs` entry and the folder of each configured
+model, and taken only at the identity the LOAD names. The server's
+shutdown stops the advert, then the listener, which ends every link and
+frees its caches, then the hosting, which unloads the segments left.
+
 ## Per-architecture contract
 
 An adapter splits one trunk's forward (the module holding the embedding,
@@ -372,10 +388,11 @@ prefix-cache plan and the startup clone check send nothing. A cache never
 made snapshots as empty. Frees go through `SegmentRef.queue_free` from
 `__del__` and are never sent from it. A free queued on a link goes out
 ahead of its next request. One thread for the process
-(`gmlx-cluster-frees`) sends those queued on an idle link within
-`FREE_FLUSH_S` (0.5 s), so an idle follower is not left holding memory
-freed here. A link a request holds is tried again a window later, as
-that request may be its last.
+(`gmlx-cluster-frees`) gathers those queued on idle links, and each such
+link sends its own within `FREE_FLUSH_S` (0.5 s) on a thread of its own,
+so an idle follower is not left holding memory freed here, and a slow
+peer delays only its own link's frees. A link a request holds is tried
+again a window later, as that request may be its last.
 
 The stand-in has no `keys`, `values`, `offset`, `caches`, `bits`,
 `is_single_row` or `from_state`, and `kv_policy_exempt` keeps it out of
@@ -408,15 +425,85 @@ handles)` marks the stand-ins that hold those handles: each is a prefix
 miss from then on, with no op, and frees nothing. An `evicted` that is
 not a list of handles closes the link. A lookup that meets a dropped
 handle before any reply named it is a miss too, as is a reserve on a
-copy the follower no longer holds. The code that
-makes a `SegmentRef` over a link sets that link's `on_evicted` to
-`mark_evicted` for it, once that is wired.
+copy the follower no longer holds. A `Hop` sets its link's
+`on_evicted` to its own, which marks the stand-ins and then drops at once,
+from each prefix cache that stored a cache of that segment, the exact
+entries that hold a marked one. The gmlx prefix cache registers with the
+segment of each stand-in in a stack it stores, so the entry leaves
+before any lookup could pick it. No prefix cache sends an op while it
+holds its lock, so the drop, which takes that lock on the requesting
+thread, waits on no link. The stand-ins key a `SegmentRef` by its
+identity, so a ref of any class, a dataclass among them, is one
+segment.
+
+## A split model's forward
+
+`coordinator.install(model, adapter, plan, hops)` takes a model loaded
+with the coordinator's segment (layer 0 to the first cut, with the
+embedding, the final norm and the head) and one loaded `Hop` per remote
+placement of the plan, in order (`hop.load` sends the LOAD). It swaps
+the trunk's class for a subclass whose `__call__` runs the adapter's
+`begin`, the local layers, then `Hop.run` per remote segment, then `end`,
+with the trunk's signature, module and name, so the engine's probes read
+as before. The model's class gets a `make_cache` that gives the local
+layers' caches and one `RemoteSegmentCache` per hop, and a
+`fused_greedy_decode` of None where the model has one, as that path runs
+every layer here. `Split.uninstall` gives both their classes back.
+
+`Hop.run` evaluates the hidden state and the carry, sends them in one
+FORWARD with the handle of the request's stand-in (a stand-in's first
+use makes its caches with one `CACHE_MAKE`), and checks the reply: one
+float hidden state of the sent shape, cut to the columns asked, and only
+the segment's carry roles. Anything else closes the link. The phase of
+the calling thread, else prefill for more than one column, sets the
+follower's caps. A `keep_last` the trunk takes asks the last follower
+for that many columns only.
+
+A link error, a status after which the follower closes the link, and
+`E_NOT_FOUND` or `E_STALE` on a FORWARD or on a cache op on a request's
+cache leave the hop `broken`, and `Split.broken` names the peer. The
+follower drops a request's cache only when its link ends or the segment
+goes, and each of those closes the link, so such a status means the two
+Macs disagree on what the split holds. Only a prefix copy, reserve or
+merge may name a snapshot the follower dropped before a reply said so;
+the stand-in makes that a prefix miss and the hop stands. A broken split
+is torn down and planned again.
+
+Each FORWARD's reply carries the follower's headroom and the bytes of
+the segment's caches there. Two hooks read them, and neither changes a
+number without a split:
+
+- `prefill_decay.headroom_bytes` returns `memory.floor` of its local
+  figure: on the engine thread of a split model (the thread its forward
+  last ran on), the least of it and each follower's last headroom; on
+  any other thread, the local figure.
+- `project_admission` passes its projection through `memory.worst_node`.
+  Each follower that has reported is priced at its share of the new KV,
+  the plan's KV bytes of its range per byte of this Mac's, plus the
+  transient, against its own headroom; this Mac keeps its projection
+  against its own. The Mac with the least room left decides, and the
+  admission line names a follower when it is that one.
+
+`Split.remote_bytes()`, the followers' cache bytes, is a resident
+model's `remote_bytes` in `/v1/metrics`, never in this Mac's bytes.
 
 ## Segments hosted here
 
 `Hosting` serves LOAD, UNLOAD, FORWARD and the cache ops on a follower's
-listener, and adds the segments to its STAT. FORWARD is refused for now
-(`E_REFUSED`).
+listener, and adds the segments to its STAT. A FORWARD carries the hidden
+state (and the carry roles of the model's adapter) and names the
+request's caches by its header handle, or none for 0. It runs the
+segment's layers on the segment's thread, under the command buffer caps
+of the phase its meta names, marks the cache it ran on a request's cache,
+and replies with the hidden state, its last `aux` columns when `aux` is
+not 0, the cache's `size` and `bytes`, this Mac's `headroom_bytes`
+(`memory.node_memory_report`, the one builder of a node's report) and a
+stats block with the queue and compute times. A FORWARD that runs past
+2 s sends `CONTINUE` frames in state `running`. A hidden state of
+another rank or width, a tensor of no carry role, or a cache of another
+row count is `E_PROTO`. `Hosting.close()`, once the listener has
+stopped, unloads every segment left and takes its snapshot store out of
+the governor, so the governor counts no peer bytes here of either kind.
 
 A LOAD's meta names the GGUF's `identity` (64 hex), the `file` to look
 for, the range `start` and `end`, and `kv_bytes`, the KV room the
