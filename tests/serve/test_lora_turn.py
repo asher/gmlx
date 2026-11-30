@@ -2129,16 +2129,79 @@ def test_the_503_of_a_turn_that_never_started_measures_without_a_wait(
     flight costs it no second wait."""
     import time
 
+    from gmlx.serve.residency_segment import _Take
+
     pool = make_pool(monkeypatch, 10)
     pool.drain_wait_s = 0.5
     image(pool, "x", 4, busy=True)
-    pool._shed_tearing = GB
+    pool._takes = (_Take(SimpleNamespace(model_path="/shed.gguf"), GB, None,
+                         time.monotonic(), seg=True),)
     deadlines = _Deadlines(monkeypatch, pool)
     try:
         with pytest.raises(LoraRefused) as e:
             pool.lora_late(STORE, 7 * GB, "the upload")
     finally:
-        pool._shed_tearing = 0
+        pool._takes = ()
     assert e.value.status == 503
     assert deadlines.seen and all(d <= t for d, t in deadlines.seen)
     assert time.monotonic() >= deadlines.seen[0][0]
+
+
+def test_a_store_turn_keeps_the_retry_of_its_own_start_with_no_cluster(
+        monkeypatch):
+    """No cluster. An upload's store turn waits behind a step on the image
+    worker that runs 1.5 s of the 2 s retry, then for a chat model in
+    use. As without a cluster, the upload waits for the worker up to the
+    whole retry, and the turn's own wait runs to the retry from its start,
+    not to the upload's deadline, and nothing is capped at drain_wait_s:
+    the release admits it. The clock is the test's, moved by the step."""
+    import time
+
+    from gmlx.serve import residency_segment
+    from gmlx.serve.patches import image_steps as routes
+
+    pool = make_pool(monkeypatch, 10, retry=2)
+    pool.drain_wait_s = 0.5
+    image(pool, "x", 4, busy=True)
+    c = chat(pool, "c", 4, busy=1)
+    ahead = [0.0]
+    clock = SimpleNamespace(monotonic=lambda: time.monotonic() + ahead[0],
+                            sleep=time.sleep, time=time.time)
+    monkeypatch.setattr(residency_lora, "time", clock)
+    monkeypatch.setattr(residency_segment, "time", clock)
+    w = StoreWorker(monkeypatch)
+    worker_waits: list = []
+    queued = threading.Event()
+    submit = w.submit
+
+    def recorded(fn, *a, **k):
+        fut = submit(fn, *a, **k)
+        result = fut.result
+
+        def timed(timeout=None):
+            worker_waits.append(timeout)
+            return result(timeout)
+        fut.result = timed
+        queued.set()
+        return fut
+    w.submit = recorded
+    go = threading.Event()
+
+    def step():
+        assert go.wait(60)
+        ahead[0] += 1.5
+    w.real.submit(step)
+    turn_waits = waits(pool)
+    t, out = start("upload", lambda: routes._admit(pool, 3 * GB))
+    try:
+        assert queued.wait(60)
+        go.set()
+        assert turn_waits.waiting.wait(60)
+        pool.release(c)
+        finish(t, out)
+    finally:
+        go.set()
+        w.drain()
+    assert worker_waits[0] == 2
+    assert turn_waits.timeouts[0] > 1.5
+    assert pool._incoming == 3 * GB

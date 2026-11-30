@@ -626,6 +626,26 @@ def test_preload_gate_reads_memory_coming_free_as_free(rig, monkeypatch):
     cap.preload_gate(4.0 * GB, "coming", freeing_bytes=1.0 * GB)
 
 
+def test_preload_gate_reads_coming_bytes_after_the_headroom(rig, monkeypatch):
+    # Bytes coming free are read after each memory read: a drop that lands
+    # between the two reads is then in the memory and no longer coming, so
+    # it counts once.
+    rig(weights_gb=10.0, ws_gb=20.0)
+    import gmlx.gen.prefill_decay as pd
+    import gmlx.serve.governor as gov
+    import gmlx.serve.kernel_vm as kv
+    reads: list = []
+
+    def read(name, v):
+        return lambda: reads.append(name) or v
+    monkeypatch.setattr(pd, "headroom_bytes", read("memory", 5.0 * GB))
+    monkeypatch.setattr(kv, "unwired_bytes", read("unwired", 50.0 * GB))
+    monkeypatch.setattr(cap, "working_budget_bytes", lambda: 20.0 * GB)
+    monkeypatch.setattr(gov, "armed_kernel_floor_bytes", lambda: 3.0 * GB)
+    cap.preload_gate(6.0 * GB, "coming", freeing_bytes=read("coming", GB))
+    assert reads == ["memory", "coming", "unwired", "coming"]
+
+
 def test_kernel_gate_judges_the_whole_model_against_unwired_memory(
         rig, monkeypatch):
     # A 90 GB model on a 128 GiB Mac. Its cached pages are unwired until

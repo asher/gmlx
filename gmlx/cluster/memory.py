@@ -21,7 +21,16 @@ governor frees them before this Mac's own caches, by bytes: snapshots oldest
 first, then a whole idle segment, least recently used first, only when the
 snapshots cannot cover the need. A segment taken this way leaves the pool at
 once and tears down on a thread of its own; its bytes are pending until that
-teardown ends, and count as freed meanwhile.
+teardown ends. Pending bytes count as freed only for the consumer they were
+taken for, the ``owner`` each take names: a join of the governor's, a load,
+a LoRA turn or an upload. A shed's take names none, and counts for no one.
+
+Each take of this Mac's own that lands (a snapshot dropped, a segment torn
+down) moves :func:`peer_landings` and marks MLX's buffer cache dirty: its
+buffers may sit there. Under the wired cap a measure reads that cache as
+used, so each measure there clears it once when it is dirty, before it
+reads and with no pool lock held (:func:`take_dirty`). A drop made for a
+peer's own store marks nothing: the new clone reuses its buffers.
 
 With no segment hosted here and no snapshot store installed, each function
 returns 0 and frees nothing, so the governor's numbers are what they are
@@ -122,18 +131,23 @@ def worst_node(model, kv_bytes: float, transient: float, projected: float, head:
     return best
 
 
+# ``owner`` of the pending queries: the bytes of every take, whoever it was
+# made for.
+ANY = object()
+
+
 class SnapshotStore(Protocol):
     """The prefix-cache snapshots this Mac holds for its peers."""
 
     def nbytes(self) -> int:
         """The bytes held, pending ones aside."""
 
-    def pending(self) -> int:
-        """The bytes of snapshots freed and not yet back."""
+    def pending(self, owner=ANY) -> int:
+        """The bytes of snapshots freed for ``owner`` and not yet back."""
 
-    def evict(self, want: int) -> tuple[int, int]:
-        """Free snapshots oldest first until ``want`` bytes are covered:
-        ``(freed now, newly pending)``."""
+    def evict(self, want: int, owner=None) -> tuple[int, int]:
+        """Free snapshots oldest first until ``want`` bytes are covered,
+        for ``owner``: ``(freed now, newly pending)``."""
 
 
 # The snapshot store the segment hosts install; None until one does, and the
@@ -171,13 +185,15 @@ def peer_reclaimable_bytes() -> int:
         return 0
 
 
-def peer_pending_bytes() -> int:
-    """Peer bytes freed and not yet back: segments still tearing down, and
-    snapshots the store has not let go of yet."""
+def peer_pending_bytes(owner=ANY) -> int:
+    """Peer bytes freed for ``owner`` and not yet back: segments still
+    tearing down, and snapshots the store has not let go of yet. A
+    snapshot whose drop has waited past the pool's drain limit counts as
+    used again. ``ANY`` counts every take."""
     try:
         store, pool = _snapshots, _pool()
-        return ((int(store.pending()) if store is not None else 0)
-                + (int(pool.shed_segment_bytes()) if pool is not None
+        return ((int(store.pending(owner)) if store is not None else 0)
+                + (int(pool.shed_pending_bytes(owner)) if pool is not None
                    else 0))
     except Exception:
         _log.warning("pending peer bytes unreadable; counting none",
@@ -185,11 +201,12 @@ def peer_pending_bytes() -> int:
         return 0
 
 
-def evict_peer_bytes(want: int) -> tuple[int, int]:
-    """Free ``want`` bytes of peer bytes: snapshots oldest first, then whole
-    idle segments, least recently used first, only for what the snapshots
-    cannot cover. ``(freed now, newly pending)``; a segment's bytes are
-    pending until its teardown ends."""
+def evict_peer_bytes(want: int, owner=None) -> tuple[int, int]:
+    """Free ``want`` bytes of peer bytes for ``owner``: snapshots oldest
+    first, then whole idle segments, least recently used first, only for
+    what the snapshots cannot cover. ``(freed now, newly pending)``; a
+    segment's bytes are pending until its teardown ends, and count only
+    for ``owner`` meanwhile (:func:`peer_pending_bytes`)."""
     want = int(want)
     if want <= 0:
         return 0, 0
@@ -197,12 +214,46 @@ def evict_peer_bytes(want: int) -> tuple[int, int]:
     try:
         store = _snapshots
         if store is not None:
-            freed, pending = (int(n) for n in store.evict(want))
+            freed, pending = (int(n) for n in store.evict(want, owner))
         rest = want - freed - pending
         pool = _pool()
         if rest > 0 and pool is not None:
-            pending += int(pool.shed_segments(rest))
+            pending += int(pool.shed_segments(rest, owner))
     except Exception:
         _log.warning("peer bytes eviction failed after %.2f GB",
                      (freed + pending) / 1e9, exc_info=True)
     return freed, pending
+
+
+# Landings of this Mac's own takes, and whether MLX's buffer cache may hold
+# buffers of one that landed since the last clear.
+_LANDED_LOCK = threading.Lock()
+_landings = 0
+_dirty = False
+
+
+def note_landed() -> None:
+    """A take of this Mac's own landed: its bytes are back, and its
+    buffers may sit in MLX's buffer cache."""
+    global _landings, _dirty
+    with _LANDED_LOCK:
+        _landings += 1
+        _dirty = True
+
+
+def peer_landings() -> int:
+    """How many takes of this Mac's own have landed; it moves at each."""
+    return _landings
+
+
+def take_dirty(applies) -> bool:
+    """Whether a measure about to read should clear MLX's buffer cache
+    once: a take landed since the last clear and ``applies()``, the
+    wired cap, under which the cache reads as used. True hands the clear
+    to the caller, which makes it with no pool lock held."""
+    global _dirty
+    if not _dirty or not applies():
+        return False
+    with _LANDED_LOCK:
+        was, _dirty = _dirty, False
+    return was

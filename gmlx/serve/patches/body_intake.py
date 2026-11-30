@@ -143,10 +143,21 @@ def _snapshot_room(total: int) -> bool:
 
 
 # The bytes the request bodies being read hold in RAM, each counted by its
-# BodyHold. The intake's own count, under its own lock: the pool never
-# sees it.
+# BodyHold. The intake's own count, under its own lock. The pool sees it
+# only as the room a peer snapshot books beside (:func:`_tell_pool`).
 _HELD_LOCK = threading.Lock()
 _held = 0
+
+
+def _tell_pool(total: int) -> None:
+    """Under _HELD_LOCK: tell the pool the bodies hold ``total`` bytes, so
+    a snapshot a peer stores here books beside them. Told before a body
+    takes room and again as bodies drop."""
+    from ._common import _get_pool
+
+    note = getattr(_get_pool(), "note_body_bytes", None)
+    if note is not None:
+        note(total)
 
 
 def held_bytes() -> int:
@@ -187,7 +198,9 @@ class BodyHold:
             others = _held - self.n
             if need <= free - others:
                 add = max(0, need - self.n) if add is None else add
+                _tell_pool(_held + add)
                 if not _snapshot_room(_held + add):
+                    _tell_pool(_held)
                     raise _busy(need, free, others)
                 _held += add
                 self.n += add
@@ -217,6 +230,7 @@ class BodyHold:
         if self._ended and not self._turns:
             _held -= self.n
             self.n = 0
+            _tell_pool(_held)
 
 
 def free_beside(hold: BodyHold) -> int | None:

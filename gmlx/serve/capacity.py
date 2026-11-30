@@ -37,7 +37,7 @@ import os
 import time
 import weakref
 from collections import deque
-from typing import NoReturn
+from typing import Callable, NoReturn, TypeAlias
 from types import SimpleNamespace
 
 _log = logging.getLogger(__name__)
@@ -915,13 +915,26 @@ class DrainDeferred(LoadDeferred):
     ``Retry-After``: the readiness read would hold the loop."""
 
 
+# Bytes already let go of and not yet freed, which a measure reads as
+# free: a number, or a callable the measure reads after its memory read.
+Freeing: TypeAlias = "float | Callable[[], float]"
+
+
+def freeing_now(freeing) -> float:
+    """``freeing``, a number or a callable read now, as bytes. A measure
+    reads it after it reads memory: bytes that free in between are no
+    longer in it, so no byte reads as free twice."""
+    v = freeing() if callable(freeing) else freeing
+    return max(0.0, float(v or 0.0))
+
+
 def preload_gate(weight_bytes: float, model_id: str, *,
                  streaming: bool = False, image: bool = False,
                  reserved_bytes: float = 0.0,
                  reserved_ram_bytes: float = 0.0,
                  ram_floor_bytes: float = 0.0,
                  quiet: bool = False,
-                 freeing_bytes: float = 0.0) -> None:
+                 freeing_bytes: Freeing = 0.0) -> None:
     """The same headroom check a request takes, at model load and swap:
     a build whose weights cannot fit the measured free working set (the
     pool has already evicted what it may) refuses with numbers instead
@@ -939,7 +952,7 @@ def preload_gate(weight_bytes: float, model_id: str, *,
     of one image at its default size. ``quiet`` defers without the log
     line, for a caller that asks whether a build fits. ``freeing_bytes``
     are bytes already let go of and not yet freed, which both measures
-    read as free."""
+    read as free, after each memory read (``freeing_now``)."""
     if overcommit() or weight_bytes <= 0:
         return
     if image:
@@ -966,7 +979,7 @@ def preload_gate(weight_bytes: float, model_id: str, *,
     yield_for_load()
     head = headroom_bytes()
     if head is not None:
-        head += max(0.0, float(freeing_bytes))
+        head += freeing_now(freeing_bytes)
     engaged = cap_applies()
     budget = working_budget_bytes()
     ws = working_set_bytes()
@@ -1068,7 +1081,7 @@ def _kernel_gate(weight_bytes: float, model_id: str,
                  reserved_bytes: float = 0.0,
                  floor_bytes: float = 0.0, *,
                  streaming: bool = False, quiet: bool = False,
-                 freeing_bytes: float = 0.0) -> None:
+                 freeing_bytes: Freeing = 0.0) -> None:
     """The kernel's side of the same question: MLX accounting cannot see
     other processes' pages (2026-08-25: another process's wired memory
     let an 81 GB load through and Metal OOM'd). The weights wire once
@@ -1081,7 +1094,8 @@ def _kernel_gate(weight_bytes: float, model_id: str,
     keeps (``preload_gate``), held back too, and ``floor_bytes`` the host
     floor its arena leaves free. Both floors are free RAM kept for the
     system, so the larger one applies. ``streaming`` marks a load whose
-    every-token weights are mlocked. ``freeing_bytes`` read as unwired."""
+    every-token weights are mlocked. ``freeing_bytes`` read as unwired,
+    after each sample."""
     try:
         from .governor import armed_kernel_floor_bytes
         from .kernel_vm import unwired_bytes
@@ -1090,11 +1104,9 @@ def _kernel_gate(weight_bytes: float, model_id: str,
                     float(floor_bytes))
         if floor <= 0 and reserved_bytes <= 0:
             return
-        extra = max(0.0, float(freeing_bytes))
-
         def sample():
             v = unwired_bytes()
-            return None if v is None else v + extra
+            return None if v is None else v + freeing_now(freeing_bytes)
         free = sample()
     except Exception:
         return

@@ -25,9 +25,13 @@ from __future__ import annotations
 import os
 import re
 from dataclasses import dataclass, replace
+from typing import TYPE_CHECKING
 
 from gmlx.device import metal_value
 from gmlx.envflags import env_bool, env_int
+
+if TYPE_CHECKING:
+    from gmlx.serve.capacity import Freeing
 
 _DEFAULT_CTX = 32768
 _LEGACY_RESERVE_GB = 8.0
@@ -90,10 +94,13 @@ def reclaimable_ram_bytes() -> int | None:
     return _available_ram_bytes()
 
 
-def _unwired_plus(freeing_bytes: int) -> int | None:
-    """``unwired_ram_bytes`` with ``freeing_bytes`` read as unwired."""
+def _unwired_plus(freeing_bytes: Freeing) -> int | None:
+    """``unwired_ram_bytes`` with ``freeing_bytes`` read as unwired, after
+    the read (``capacity.freeing_now``)."""
+    from gmlx.serve.capacity import freeing_now
+
     free = unwired_ram_bytes()
-    return None if free is None else free + max(0, int(freeing_bytes))
+    return None if free is None else free + int(freeing_now(freeing_bytes))
 
 
 def unwired_ram_bytes() -> int | None:
@@ -881,7 +888,7 @@ class WireCheck:
 
 def check_resident_wire(wire_bytes: int, *, room_bytes: int,
                         budget: int | None = None,
-                        freeing_bytes: int = 0) -> WireCheck:
+                        freeing_bytes: Freeing = 0) -> WireCheck:
     """Whether wiring ``wire_bytes`` resident leaves the box room: under
     ``budget``, and under unwired RAM less the kept bytes
     (``wire_keep_bytes``), read live as the wire's chunk guard reads it
@@ -926,7 +933,7 @@ def check_wire_beside_drafter(set_bytes: int, drafter_bytes: int, *,
                               alone_room_bytes: int | None = None,
                               kept_streamed: bool = False,
                               budget: int | None = None,
-                              freeing_bytes: int = 0) -> WireCheck:
+                              freeing_bytes: Freeing = 0) -> WireCheck:
     """``check_resident_wire`` for a resident set that an MTP drafter of
     ``drafter_bytes`` loads beside. An ``auto`` drafter (no flag asked
     for it) that tips the set over is dropped: the check of the set
@@ -964,7 +971,7 @@ def check_wire_with_tables(set_bytes: int, table_bytes: int,
                            alone_room_bytes: int | None = None,
                            kept_streamed: bool = False,
                            budget: int | None = None,
-                           freeing_bytes: int = 0) -> WireCheck:
+                           freeing_bytes: Freeing = 0) -> WireCheck:
     """``check_wire_beside_drafter`` with the table-only step first. A set
     that does not keep its experts and its auto drafter in memory, and
     holds ``table_bytes`` of streamable tables, is judged again without
@@ -990,7 +997,7 @@ def check_wire_with_tables(set_bytes: int, table_bytes: int,
     return replace(check, settle_bytes=settle)
 
 
-def settled_wire_check(judge, freeing_bytes: int = 0) -> WireCheck:
+def settled_wire_check(judge, freeing_bytes: Freeing = 0) -> WireCheck:
     """``judge()``, made again once unwired memory stops rising when it
     is short of a set under the budget that keeps more in memory
     (``WireCheck.settle_bytes``): the experts, the auto drafter, the

@@ -531,8 +531,10 @@ def _admit(pool, n: int) -> None:
     """Admit ``n`` bytes of an upload into the store before they are read,
     off the event loop: at once when the pool's room holds them beside the
     store, else at a store turn on the image worker, which sheds and
-    evicts for them. The admission, its measure and the turn share one
-    deadline. The put holds the store to its cap. The caller's
+    evicts for them. The cluster waits of the admission, its measure and
+    the turn share one deadline, and the peer bytes they take count for
+    one consumer; the turn's own waits keep their retry. The put holds the
+    store to its cap. The caller's
     ``pool.upload_done`` ends the count. Raises the StepError of a
     refusal."""
     import time

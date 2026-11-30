@@ -150,7 +150,8 @@ class _LoraTurn:
         borrowed encoder, which count as its own. Takes the landed peer
         snapshots first, then sheds idle LoRA bytes, evicts idle models as
         a cold load does, measures and books, or waits for chat models in
-        use within the deadline, which every settle of it shares. Busy
+        use within the deadline, the retry from its start. Its settles and
+        drains share the deadline of the scope it runs in, if any. Busy
         segments other Macs placed here whose bytes it needs past those it
         drains, as a load does, and waits for their teardowns in the same
         wait; until it next evicts, a segment's load counts the room it
@@ -168,9 +169,10 @@ class _LoraTurn:
         beside = tuple(beside)
         over = overcommit()
         retry = self._retry()
-        # Every settle and wait of the turn shares its deadline, and that of
-        # the scope it runs in, an upload's.
-        deadline = self._scope_end() or time.monotonic() + retry
+        # The turn waits up to the retry from its start, as without a
+        # cluster. Its cluster waits, its settles and drains, share the
+        # deadline of the scope it runs in, an upload's, or else its own.
+        deadline = time.monotonic() + retry
         with self._deadline_scope(deadline):
             figs = self._read_lora(owner)
             head = None if over else self._measured_lora_room()
@@ -620,11 +622,15 @@ class _LoraTurn:
         self._hit("measure")
         return self._coming_free(self._lora_head)
 
-    def _lora_head(self, coming: int):
-        """``_measured_lora_room`` with ``coming`` bytes read as free."""
+    def _lora_head(self, coming):
+        """``_measured_lora_room`` with ``coming`` bytes read as free, a
+        number or a callable read after the headroom
+        (``capacity.freeing_now``)."""
+        from .capacity import freeing_now
+
         if self._headroom_fn is not None:
             head = self._headroom_fn()
-            return None if head is None else head + coming
+            return None if head is None else head + freeing_now(coming)
         from gmlx.gen.prefill_decay import headroom_bytes
 
         from .capacity import (cap_applies, working_budget_bytes,
@@ -633,7 +639,7 @@ class _LoraTurn:
         head = headroom_bytes()
         if head is None:
             return None
-        head += coming
+        head += freeing_now(coming)
         if cap_applies():
             # Under the wired cap the headroom is measured against it.
             return head

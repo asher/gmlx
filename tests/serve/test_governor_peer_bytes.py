@@ -40,10 +40,10 @@ class _Snapshots:
     def nbytes(self):
         return sum(self.held)
 
-    def pending(self):
+    def pending(self, owner=cm.ANY):
         return 0
 
-    def evict(self, want):
+    def evict(self, want, owner=None):
         freed = 0
         while self.held and freed < want:
             n = self.held.pop(0)
@@ -100,6 +100,7 @@ def rig(monkeypatch):
     monkeypatch.setitem(gov._STATS, "shortfall_evictions", 0)
     monkeypatch.setattr(gov, "_REG", {})
     monkeypatch.setattr(gov, "_PEER_BOOK", [])
+    monkeypatch.setattr(cm, "_dirty", False)
     _, pool, _ = make_pool(64, {"/own.gguf": 1})
     monkeypatch.setattr(cm, "_pool", lambda: pool)
     monkeypatch.setattr(cm, "_snapshots", None)
@@ -179,6 +180,13 @@ def _join(rig, projected_gb, free_gb, store=None, segs=(), prompt=None,
 def _pass(rig, g):
     rig.clock.advance(0.05)
     rig.tick(g)
+
+
+def _under_the_wired_cap(rig):
+    """A measure reads MLX's buffer cache as used, as under the wired cap,
+    so one clears it first once a take landed."""
+    real = cm.take_dirty
+    rig.mp.setattr(cm, "take_dirty", lambda applies: real(lambda: True))
 
 
 def test_a_join_waits_for_the_segment_it_evicts_and_is_admitted_when_it_lands(rig):
@@ -328,6 +336,7 @@ def test_a_row_that_stays_queued_takes_the_room_that_landed_and_the_join_lands_n
         if threading.current_thread() is threading.main_thread():
             cleared.append(segs[0].gone.is_set())
     if cap:
+        _under_the_wired_cap(rig)
         rig.mp.setattr(gov.mx, "clear_cache", clear)
         rig.mp.setattr(gov, "_headroom_and_ws", lambda margin: (
             (1 + (4 if True in cleared else 0)) * GB, 100e9))
@@ -427,6 +436,7 @@ def test_the_landing_clears_the_mlx_cache_before_it_measures(rig):
     The landing pass clears it first, so the join is admitted on it."""
     _, segs = _peers(rig, segs=(4,))
     g, _ = _join(rig, 3, 1, segs=segs)
+    _under_the_wired_cap(rig)
     cleared: list = []                        # each clear: the segment gone?
     rig.mp.setattr(gov.mx, "clear_cache",
                    lambda: cleared.append(segs[0].gone.is_set()))
@@ -577,3 +587,145 @@ def test_no_cluster_means_todays_numbers(monkeypatch, server):
     assert prompt.asked == [want]
     assert st.shortfall_missed_at is not None
     assert not gov.shortfall_eviction_due(g)
+
+
+# Bytes coming back count for the join they were taken for, item by item,
+# and every landing clears MLX's cache before the next measure under the
+# wired cap.
+
+def _held_per_segment(rig, segs):
+    """Hold each shed teardown at its start until its own gate is set."""
+    gates = {id(e): threading.Event() for e in segs}
+
+    def seam(name):
+        th = threading.current_thread()
+        if name == "teardown" and th.name == "gmlx-segment-shed":
+            assert gates[id(getattr(th, "_args")[0])].wait(30)
+    rig.pool._seam = seam
+    return gates
+
+
+def _let_land(gates, *entries):
+    """Let the teardowns of ``entries`` run, and wait until their bytes
+    are back."""
+    for e in entries:
+        gates[id(e)].set()
+    for t in threading.enumerate():
+        args = getattr(t, "_args", ())
+        if t.name == "gmlx-segment-shed" and args and any(args[0] is e for e in entries):
+            t.join(30)
+            assert not t.is_alive()
+
+
+def _wired(rig, segs):
+    """Under the wired cap: a measure reads the landed segments' buffers as
+    used until a governor clear after they landed."""
+    seen = [0]
+
+    def clear():
+        seen[0] = sum(1 for e in segs if e.gone.is_set())
+    _under_the_wired_cap(rig)
+    rig.mp.setattr(gov.mx, "clear_cache", clear)
+    rig.mp.setattr(gov, "_headroom_and_ws",
+                   lambda margin: ((1 + 4 * seen[0]) * GB, 100e9))
+
+
+@pytest.mark.parametrize("n_segs", [2, 3])
+def test_a_row_whose_own_bytes_land_after_the_waiting_join_left_clears_and_fits(
+        rig, n_segs):
+    """Idle 4 GB segments, under the wired cap. Join 1 takes one and waits;
+    a row requeued ahead of it takes another for its own need. Join 1's
+    client leaves, which ends its wait, and then both teardowns land. The
+    row's next pass, with no back-off, clears MLX's cache, as takes
+    landed, measures and fits: it takes no third segment."""
+    _, segs = _peers(rig, segs=(4,) * n_segs)
+    g, _ = _join(rig, 3, 1, segs=segs)
+    rig.mp.setattr(gov, "time", SimpleNamespace(perf_counter=rig.clock))
+    _wired(rig, segs)
+    gates = _held_per_segment(rig, segs)
+    st = gov._state(g)
+    try:
+        _pass(rig, g)                                  # join 1 takes one
+        assert st.shortfall_pending == {1}
+        g._unprocessed_sequences[:0] = [_pending(7)]
+        _pass(rig, g)                                  # the row takes one
+        assert [bool(e.tearing) for e in segs[:2]] == [True, True]
+        g._unprocessed_sequences[:] = [
+            s for s in g._unprocessed_sequences if s[0] != 1]
+        _pass(rig, g)                                  # join 1 left
+        assert st.shortfall_pending is None and g.admitted == []
+        _let_land(gates, *segs[:2])
+        _pass(rig, g)
+        assert g.admitted == [7]
+        assert all(rig.pool._in_pool(e) for e in segs[2:])
+        assert gov._STATS["shortfall_evictions"] == 2
+    finally:
+        for ev in gates.values():
+            ev.set()
+        _landed()
+        rig.pool._seam = None
+
+
+def test_two_generators_each_count_only_their_own_bytes_coming_back(rig):
+    """Two models' joins each take an idle 4 GB peer segment and wait for
+    it. The second one's lands first, and the room it gives back goes to
+    other work, so the headroom stays. The first join still counts its own
+    segment as coming back: it takes no third, and its own landing admits
+    it."""
+    from test_admit_gate import FakeGen
+
+    _, segs = _peers(rig, segs=(4, 4, 4))
+    g1, _ = _join(rig, 3, 1, segs=segs)
+    rig.mp.setattr(gov, "_headroom_and_ws", lambda margin: (
+        (1 + 4 * segs[0].gone.is_set()) * GB, 100e9))
+    g2 = FakeGen(rows=1, pending=(11,))
+    g2._kq_admit_kv_rates = {"k": {"rate": 1.0, "window": None}}
+    st1, st2 = gov._state(g1), gov._state(g2)
+    gates = _held_per_segment(rig, segs)
+    try:
+        _pass(rig, g1)                                 # A takes the first
+        _pass(rig, g2)                                 # B takes the second
+        assert st1.shortfall_pending == {1} and st2.shortfall_pending == {11}
+        assert gov._own_pending(st1, {1}) == gov._own_pending(st2, {11}) == 4 * GB
+        _let_land(gates, segs[1])
+        assert gov._own_pending(st1, {1}) == 4 * GB
+        assert gov._own_pending(st2, {11}) == 0
+        _pass(rig, g1)
+        assert g1.admitted == [] and st1.shortfall_pending == {1}
+        assert rig.pool._in_pool(segs[2])
+        _let_land(gates, segs[0])
+        _pass(rig, g1)
+        assert g1.admitted == [1] and rig.pool._in_pool(segs[2])
+    finally:
+        for ev in gates.values():
+            ev.set()
+        _landed()
+        rig.pool._seam = None
+
+
+def test_the_bytes_a_shed_took_count_for_no_join(rig):
+    """A shed of the governor's takes an idle 4 GB segment for the
+    registered caches' need, and its teardown is slow. A join 2 GB short
+    then counts none of those bytes as its own: it takes the next segment
+    for its own need, waits for that one alone, and its landing admits it
+    while the shed's teardown still runs."""
+    _, segs = _peers(rig, segs=(4, 4))
+    reg = _Registered(8)
+    rig.mp.setattr(gov, "_REG", {"local": (reg.nbytes, reg.evict)})
+    g, _ = _join(rig, 3, 1, segs=segs)
+    st = gov._state(g)
+    gates = _held_per_segment(rig, segs)
+    try:
+        assert gov._evict_registered(0.5) == 4 * GB    # the shed takes one
+        assert cm.peer_pending_bytes() == cm.peer_pending_bytes(owner=None) == 4 * GB
+        _pass(rig, g)
+        assert [rig.pool._in_pool(e) for e in segs] == [False, False]
+        assert st.shortfall_pending == {1} and gov._own_pending(st, {1}) == 4 * GB
+        _let_land(gates, segs[1])
+        _pass(rig, g)
+        assert g.admitted == [1] and cm.peer_pending_bytes() == 4 * GB
+    finally:
+        for ev in gates.values():
+            ev.set()
+        _landed()
+        rig.pool._seam = None

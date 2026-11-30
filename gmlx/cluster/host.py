@@ -45,6 +45,7 @@ import copy
 import gc
 import itertools
 import logging
+import math
 import os
 import queue
 import re
@@ -56,6 +57,7 @@ from typing import Any, Callable
 from . import protocol
 from .errors import ClusterRefusal, Status
 from .link import CONTINUE_EVERY_S
+from .memory import ANY
 from .protocol import Flag, Frame, Op
 from .segment import Segment
 
@@ -437,25 +439,25 @@ class SegmentHost:
         them."""
         if not self.post(lambda: self._drop_snapshots(victims)):
             if self.snapshot_room is not None:
-                self.snapshot_room.dropped(sum(n for _h, n in victims))
+                self.snapshot_room.dropped([h for h, _n in victims])
 
     def _drop_snapshots(self, victims: list) -> None:
         """On the segment's thread: drop each of ``victims`` that is still
-        no request's cache, and name those dropped to ``on_evicted``. Their
-        buffers leave MLX's cache, as a teardown's do (``_drop``), before
-        the pool counts them dropped and in the same hold of its lock: a
-        measure reads the cache as used under the wired cap, and the bytes
-        still pending as free."""
-        gone: list = []
-
-        def release() -> None:
-            gone.extend(self._unhold(victims))
-            if gone:
-                _clear_cache()
-        if self.snapshot_room is not None:
-            self.snapshot_room.dropped(sum(n for _h, n in victims), release)
-        else:
-            release()
+        no request's cache, and name those dropped to ``on_evicted``. The
+        pool stops reading them as coming free before their caches are let
+        go and counts them back after, each in a short hold of its lock;
+        the caches are let go with no lock held. MLX's cache is not cleared
+        here: a measure under the wired cap clears it once, after a drop of
+        this Mac's own landed (``gmlx.cluster.memory.take_dirty``)."""
+        room = self.snapshot_room
+        handles = [h for h, _n in victims]
+        if room is not None:
+            room.freeing(handles)
+        try:
+            gone = self._unhold(victims)
+        finally:
+            if room is not None:
+                room.dropped(handles)
         if gone and self.on_evicted is not None:
             self.on_evicted(gone)
 
@@ -579,8 +581,9 @@ class SegmentHost:
         restored row counts once it is reserved or run on; of any other
         cache, it counts as its source does. One that counts as no
         request's cache yet is a peer snapshot, counted with the pool
-        first at the source's bytes, once the clone helper is known to
-        take the source."""
+        first, once the clone helper is known to take the source: a prefix
+        clone at the bytes it holds once made (``_clone_bytes``), a copy at
+        its source's."""
         keep = snapshot or src.snapshot or reserve is not None
         if snapshot and reserve is not None:
             raise SegmentOpError(Status.E_PROTO, "a snapshot is not reserved")
@@ -588,7 +591,8 @@ class SegmentHost:
             # Refused before its room is made: the helper takes one row.
             raise SegmentOpError(Status.E_REFUSED, "the prefix cache's clone refuses this cache")
         if new is not None and reserve is None and (keep or not src.live):
-            self._book(new, _nbytes(src.caches), source)
+            self._book(new, _clone_bytes(src.caches) if keep else _nbytes(src.caches),
+                       source)
         if keep:
             from gmlx._vendor.mlx_vlm.apc import _clone_prompt_cache_for_apc
 
@@ -706,6 +710,35 @@ def _nbytes(caches) -> int:
     return int(cache_nbytes(list(caches)))
 
 
+def _clone_bytes(caches) -> int:
+    """What the prefix cache's clone of ``caches`` holds once made: for
+    each layer, from its memory profile, its fixed bytes and the tokens it
+    copies, at most its window and at least the capacity it keeps, at the
+    bytes a token takes, with none of the step or grid rounding a live
+    cache grows by, and never past its source's bytes. A layer with no
+    profile of its own counts at its source's bytes."""
+    from gmlx._vendor.mlx_vlm.apc_adapters import cache_memory_components
+
+    total = 0
+    for c in caches:
+        n = _size([c])
+        source = _nbytes([c])
+        try:
+            profiles = cache_memory_components([c], n)
+        except Exception:
+            profiles = None
+        if not profiles or any(p.fallback for p in profiles):
+            total += source
+            continue
+        layer = 0
+        for p in profiles:
+            t = n if p.window_size is None else min(n, int(p.window_size))
+            t = max(t, int(p.min_capacity))
+            layer += p.fixed_bytes + math.ceil(t * p.bytes_per_token)
+        total += min(layer, source)
+    return total
+
+
 def _size(caches) -> int:
     """The tokens a cache holds: its longest layer's."""
     n = 0
@@ -788,11 +821,11 @@ class PeerSnapshots:
     def nbytes(self) -> int:
         return self.pool.snapshot_bytes()
 
-    def pending(self) -> int:
-        return self.pool.snapshot_pending()
+    def pending(self, owner=ANY) -> int:
+        return self.pool.snapshot_pending(owner)
 
-    def evict(self, want: int) -> tuple[int, int]:
-        return 0, self.pool.evict_snapshots(want)
+    def evict(self, want: int, owner=None) -> tuple[int, int]:
+        return 0, self.pool.evict_snapshots(want, owner)
 
 
 class Hosting:

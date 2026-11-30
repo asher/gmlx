@@ -25,7 +25,7 @@ from gmlx.cluster import memory as cm
 from gmlx.cluster.cache import RemoteSegmentCache, SegmentRef, mark_evicted
 from gmlx.cluster.errors import ClusterCacheMiss, ClusterProtocolError, ClusterRemoteError, \
     Status
-from gmlx.cluster.host import Hosting, PeerSnapshots, SegmentHost, _nbytes
+from gmlx.cluster.host import Hosting, PeerSnapshots, SegmentHost, _clone_bytes, _nbytes
 from gmlx.cluster.link import Link
 from gmlx.cluster.protocol import Op
 from gmlx.cluster.transport import Conn
@@ -104,9 +104,9 @@ def _priced(entry) -> dict:
 
 
 def _estimate(entry, handle) -> int:
-    """What a clone of ``handle`` is counted at before it is made."""
+    """What a prefix clone of ``handle`` is counted at before it is made."""
     host = entry.segment
-    return host.call(lambda: _nbytes(host.held[handle].caches))
+    return host.call(lambda: _clone_bytes(host.held[handle].caches))
 
 
 # Priced by the follower.
@@ -292,7 +292,8 @@ def test_the_pool_books_snapshots_oldest_first_all_or_none():
     assert taken == [(b.segment, 2, GB), (a.segment, 3, GB)]
     assert (a.snapshot_bytes, b.snapshot_bytes) == (3 * GB, GB)
     assert pool.snapshot_pending() == 2 * GB
-    pool.snapshots_dropped(2 * GB)
+    pool.snapshots_dropped(b.segment, [2])
+    pool.snapshots_dropped(a.segment, [3])
     pool.snapshots_changed(a, {5: None})                     # its clone failed
     assert a.snapshot_bytes == GB and pool.figures.snapshots == 2 * GB
     assert pool.clear() and pool.figures.snapshots == 0 and not pool._snaps
@@ -716,20 +717,36 @@ def test_a_snapshot_asked_for_during_a_drain_is_no_room():
     assert seg.snapshot_bytes == GB // 2 and pool.snapshot_pending() == 0
 
 
-# A drop clears MLX's cache, and a measure reads a drop in flight as free.
+# A drop frees with no lock held and clears nothing; a measure reads its
+# own drops in flight as free, and clears MLX's cache under the wired cap.
 
-def test_a_dropped_snapshot_leaves_mlx_cache_before_the_pool_counts_it(follower,
-                                                                    monkeypatch):
+def _wired_cap(monkeypatch):
+    """A measure reads MLX's buffer cache as used, as under the wired cap,
+    so one clears it first once a take of this Mac's landed. Clears are
+    counted, each with whether the pool's lock was held."""
+    import mlx.core as mx
+
+    real = cm.take_dirty
+    monkeypatch.setattr(cm, "take_dirty", lambda applies: real(lambda: True))
+    monkeypatch.setattr(cm, "_dirty", False)
+    clears: list = []
+    monkeypatch.setattr(mx, "clear_cache", lambda: clears.append(
+        threading.current_thread().name))
+    return clears
+
+
+def test_a_drop_lets_go_of_its_caches_with_no_lock_held_and_clears_nothing(
+        follower, monkeypatch):
     """A stored prefix's snapshot that a room check takes is dropped on
-    its segment's thread: its caches are let go, then MLX's cache is
-    cleared, and only then are its bytes counted down, all in one hold
-    of the pool's lock. A measure under the wired cap reads the cache as
-    used, and the bytes still pending as free."""
+    its segment's thread: it leaves the measures' coming bytes before its
+    caches are let go, which runs with the pool's lock free, and its bytes
+    are back after. The drop clears no cache; the next measure under the
+    wired cap clears it once, with no lock held, and the one after it
+    clears nothing."""
     import weakref
 
-    from gmlx.cluster import host as host_mod
-
     f = follower
+    clears = _wired_cap(monkeypatch)
     seg, entry = _ref(f)
     man = apc.APCManager(num_blocks=64, block_size=16)
     assert man.store_exact_cache(list(range(512)), _live(seg, entry, tokens=512))
@@ -738,25 +755,172 @@ def test_a_dropped_snapshot_leaves_mlx_cache_before_the_pool_counts_it(follower,
     (h,) = _priced(entry)
     ref = host.call(lambda: weakref.ref(host.held[h]))
     seen: list = []
-    monkeypatch.setattr(host_mod, "_clear_cache", lambda: seen.append(
-        (ref() is None, f.pool.snapshot_pending(), f.pool._lock._is_owned())))
-    with f.pool._lock:
-        taken = f.pool._free_snaps(1, "for the test")
-    host.call(lambda: None)
-    assert taken > 0 and seen == [(True, taken, True)]
-    assert f.pool.snapshot_pending() == 0
+    unhold = host._unhold
+
+    def spy(victims):
+        seen.append(("before", f.pool._lock._is_owned(),
+                     f.pool._coming_bytes(owner), f.pool.snapshot_pending()))
+        out = unhold(victims)
+        seen.append(("after", ref() is None, f.pool.snapshot_pending()))
+        return out
+    monkeypatch.setattr(host, "_unhold", spy)
+    with f.pool._deadline_scope():
+        from gmlx.serve.residency_segment import _OWNER
+
+        owner = _OWNER.get()
+        with f.pool._lock:
+            taken = f.pool._free_snaps(1, "for the test")
+        host.call(lambda: None)
+        assert taken > 0 and clears == []
+        assert seen == [("before", False, 0, taken), ("after", True, taken)]
+        assert f.pool.snapshot_pending() == 0
+        got: list = []
+        f.pool._coming_free(lambda coming: got.append(coming()))
+        f.pool._coming_free(lambda coming: got.append(coming()))
+    assert got == [0, 0] and clears == ["MainThread"]
+
+
+def test_a_store_at_a_full_budget_clears_no_cache(follower, monkeypatch):
+    """One stored prefix and the budget full but for a byte short of the
+    next one: its store takes the first snapshot for its room, which its
+    segment's thread drops at once. The new clone reuses those buffers, so
+    nothing marks MLX's cache dirty: no clear at the store, and none at the
+    measure after it."""
+    f = follower
+    clears = _wired_cap(monkeypatch)
+    seg, entry = _ref(f)
+    man = apc.APCManager(num_blocks=64, block_size=16)
+    assert man.store_exact_cache(list(range(32)), _live(seg, entry))
+    _after_frees(f)
+    (first,) = _priced(entry)
+    live = _live(seg, entry)
+    f.pool._budget = f.pool._resident_bytes() + _estimate(entry, live[2].handle) - 1
+    assert man.store_exact_cache(list(range(100, 132)), live)
+    _after_frees(f)
+    assert first not in _priced(entry) and len(_priced(entry)) == 1
+    f.pool._coming_free(lambda coming: coming())
+    assert clears == []
+
+
+def test_a_snapshot_is_counted_at_the_bytes_its_clone_holds(follower, monkeypatch):
+    """A 32-token row's cache grows in steps, so its buffers hold room for
+    more tokens than it has. The snapshot of it copies the 32 tokens: the
+    pool counts it at those bytes before the clone, the bytes it holds once
+    landed, and not at its source's buffers."""
+    f = follower
+    seg, entry = _ref(f)
+    live = _live(seg, entry)
+    source = entry.segment.call(lambda: _nbytes(entry.segment.held[live[2].handle].caches))
+    booked: list = []
+    real = f.pool.book_snapshot
+    monkeypatch.setattr(f.pool, "book_snapshot", lambda e, h, n, src=None: (
+        booked.append(n), real(e, h, n, src))[1])
+    snap = _snap(f, live[2].handle)
+    landed = _priced(entry)[snap]
+    assert booked == [landed] and landed < source
+
+
+def test_a_measure_reads_only_its_own_drops_in_flight_as_free():
+    """Two scopes, a load's and a LoRA turn's, and request bodies, each take
+    a peer snapshot whose drop waits behind a peer's op. Each measure reads
+    its own scope's bytes as coming free and no other's; the body's count
+    for no measure."""
+    _, pool, _ = make_pool(10, {})
+    seg = _busy_segment_with_snapshots(pool, GB, GB, GB)
+    go = threading.Event()
+    assert seg.segment.post(lambda: go.wait(60))
+    got: dict = {}
+    try:
+        for name in ("load", "turn"):
+            with pool._deadline_scope():
+                with pool._lock:
+                    assert pool._free_snaps(GB, "for the test") == GB
+                got[name] = pool._coming_free(lambda coming: coming())
+        body = pool._budget - pool._resident_bytes() + 1     # one byte into its room
+        assert pool.take_body_room(body, "for the test")
+        with pool._deadline_scope():
+            got["other"] = pool._coming_free(lambda coming: coming())
+        got["none"] = pool._coming_free(lambda coming: coming())
+        assert pool.snapshot_pending() == 3 * GB
+    finally:
+        go.set()
+    _dropped(pool, seg)
+    assert got == {"load": GB, "turn": GB, "other": 0, "none": 0}
+
+
+def test_a_drop_stuck_past_the_drain_wait_counts_as_used(monkeypatch, caplog):
+    """A peer's op holds the segment's thread past drain_wait_s, so the
+    drop of a snapshot a load took never runs. Until then the load's
+    measure reads its bytes as free; from then on as used, with one log
+    line, and the governor counts them pending no more."""
+    from gmlx.serve import residency_segment
+
+    _, pool, _ = make_pool(10, {})
+    pool.drain_wait_s = 30.0
+    clock = [1000.0]
+    monkeypatch.setattr(residency_segment, "time",
+                        SimpleNamespace(monotonic=lambda: clock[0]))
+    seg = _busy_segment_with_snapshots(pool, GB)
+    go = threading.Event()
+    assert seg.segment.post(lambda: go.wait(60))
+    seen: list = []
+    try:
+        with pool._deadline_scope(clock[0] + 3600):
+            with pool._lock:
+                assert pool._free_snaps(GB, "for the test") == GB
+            for step in (29.0, 1.0, 5.0):
+                clock[0] += step
+                seen.append((pool._coming_free(lambda coming: coming()),
+                             pool.snapshot_pending()))
+    finally:
+        go.set()
+    _dropped(pool, seg)
+    assert seen == [(GB, GB), (0, 0), (0, 0)]
+    lines = [r for r in caplog.records if "is not back yet" in r.getMessage()]
+    assert len(lines) == 1
+
+
+def test_a_body_holds_its_room_against_the_next_peer_snapshot(monkeypatch):
+    """Peer snapshots fill a 10 GB budget beside an idle 3 GB model. A 2 GB
+    request body takes a 3 GB snapshot's room. While it holds that room, a
+    peer's next 3 GB snapshot books beside it: it takes the other landed
+    snapshot, and what the pool holds and the body together stay in the
+    budget. Once the body is released its room is anyone's."""
+    from gmlx.serve.patches import body_intake
+
+    _, pool, _ = make_pool(10, {"/m.gguf": 3})
+    monkeypatch.setattr(importlib.import_module(_SERVER), "_kq_residency_pool", pool,
+                        raising=False)
+    monkeypatch.delenv("GMLX_OVERCOMMIT", raising=False)
+    acquire(pool, "/m.gguf")
+    seg = _busy_segment_with_snapshots(pool, 3 * GB, 3 * GB)
+    hold = body_intake.BodyHold()
+    try:
+        hold.admit(2 * GB, body_intake.free_beside(hold), lambda: RuntimeError("413"))
+        _dropped(pool, seg)
+        assert pool.book_snapshot(seg, 9, 3 * GB) == [(seg.segment, 2, 3 * GB)]
+        seg.segment.drop_snapshots([(2, 3 * GB)])       # as its host does
+        pool.snapshots_changed(seg, {9: 3 * GB})
+        _dropped(pool, seg)
+        assert pool._resident_bytes() + body_intake.held_bytes() <= pool._budget
+    finally:
+        hold.release()
+    assert pool._body_bytes == 0
+    assert pool.book_snapshot(seg, 10, 3 * GB) == []
 
 
 @pytest.mark.skipif(bool(os.environ.get("KQUANT_FORCE_CPU")),
                     reason="needs the Metal GPU")
-def test_a_dropped_snapshot_is_not_left_in_mlx_cache(follower):
+def test_a_dropped_snapshot_is_not_left_in_mlx_cache(follower, monkeypatch):
     """On the GPU, the buffers of a snapshot a room check took leave MLX's
-    cache once its segment's thread drops it, as a teardown's do, so a
-    measure under the wired cap, which counts the cache as used, reads
-    them free."""
+    cache at the first measure under the wired cap after its segment's
+    thread drops it, so that measure, which counts the cache as used,
+    reads them free."""
     import mlx.core as mx
 
     f = follower
+    real = cm.take_dirty
+    monkeypatch.setattr(cm, "take_dirty", lambda applies: real(lambda: True))
     seg, entry = _ref(f)
     man = apc.APCManager(num_blocks=64, block_size=16)
     assert man.store_exact_cache(list(range(512)), _live(seg, entry, tokens=512))
@@ -768,7 +932,7 @@ def test_a_dropped_snapshot_is_not_left_in_mlx_cache(follower):
     with f.pool._lock:
         taken = f.pool._free_snaps(snap, "for the test")
     host.call(lambda: None)
-    after = mx.get_cache_memory()
+    after = f.pool._coming_free(lambda coming: mx.get_cache_memory())
     assert taken == snap and f.pool.snapshot_pending() == 0
     assert after - before < snap // 2, (before, after, snap)
 
@@ -787,14 +951,15 @@ def test_a_measure_reads_a_drop_in_flight_as_free_and_waits_for_none():
     assert seg.segment.post(lambda: go.wait(60))
     hits: list = []
     pool._seam = hits.append
-    with pool._lock:
-        assert pool._free_snaps(GB, "for the test") == GB
-    assert pool._measured_lora_room() == 3 * GB and pool.snapshot_pending() == GB
-    assert "shed-wait" not in hits
-    go.set()
-    _dropped(pool, seg)
-    freed["head"] = 3 * GB
-    assert pool._measured_lora_room() == 3 * GB
+    with pool._deadline_scope():
+        with pool._lock:
+            assert pool._free_snaps(GB, "for the test") == GB
+        assert pool._measured_lora_room() == 3 * GB and pool.snapshot_pending() == GB
+        assert "shed-wait" not in hits
+        go.set()
+        _dropped(pool, seg)
+        freed["head"] = 3 * GB
+        assert pool._measured_lora_room() == 3 * GB
 
 
 def test_the_load_gate_and_the_keep_check_read_a_drop_in_flight_as_free(
@@ -809,11 +974,9 @@ def test_the_load_gate_and_the_keep_check_read_a_drop_in_flight_as_free(
     seg = _busy_segment_with_snapshots(pool, GB)
     go = threading.Event()
     assert seg.segment.post(lambda: go.wait(60))
-    with pool._lock:
-        assert pool._free_snaps(GB, "for the test") == GB
     seen: list = []
     monkeypatch.setattr(cap, "preload_gate", lambda w, m, **k: seen.append(
-        ("gate", k["freeing_bytes"])))
+        ("gate", cap.freeing_now(k["freeing_bytes"]))))
     monkeypatch.setattr(cap, "streamed_expert_bytes", lambda p: 1)
     monkeypatch.setattr("gmlx.load.discovery.text_tensor_bytes", lambda p: 5 * GB)
     monkeypatch.setattr(cap, "deferred_table_bytes", lambda p, env=None: 0)
@@ -822,42 +985,49 @@ def test_the_load_gate_and_the_keep_check_read_a_drop_in_flight_as_free(
                         lambda p, env=None, resident=True: SimpleNamespace(bytes=0))
 
     def check(*a, freeing_bytes=0, **k):
-        seen.append(("check", freeing_bytes))
+        seen.append(("check", cap.freeing_now(freeing_bytes)))
         return SimpleNamespace(fits=True)
 
     def settled(judge, freeing_bytes=0):
-        seen.append(("settle", freeing_bytes))
+        seen.append(("settle", cap.freeing_now(freeing_bytes)))
         return judge()
     monkeypatch.setattr(bmod, "check_wire_with_tables", check)
     monkeypatch.setattr(bmod, "settled_wire_check", settled)
     try:
-        pool._gate(2 * GB, "/x.gguf")
-        pool._keep_check("/x.gguf")
+        with pool._deadline_scope():
+            with pool._lock:
+                assert pool._free_snaps(GB, "for the test") == GB
+            pool._gate(2 * GB, "/x.gguf")
+            pool._keep_check("/x.gguf")
     finally:
         go.set()
     _dropped(pool, seg)
     assert seen == [("gate", GB), ("settle", GB), ("check", GB)]
 
 
-def test_a_measure_that_a_drop_lands_during_is_made_again():
-    """A drop lands while a measure runs: what it read as coming free may
-    now read as free too, so the measure is made again on the new
-    figure."""
+def test_a_measure_runs_once_and_reads_its_coming_bytes_after_memory():
+    """A drop lands while a measure runs, before it reads memory: the
+    memory it reads holds the bytes as free, and the coming bytes it reads
+    after hold them no more, so it reads them once. The measure runs once
+    whatever lands."""
     _, pool, _ = make_pool(10, {})
     seg = _busy_segment_with_snapshots(pool, GB)
     go = threading.Event()
     assert seg.segment.post(lambda: go.wait(60))
-    with pool._lock:
-        assert pool._free_snaps(GB, "for the test") == GB
-    seen: list = []
+    free = {"head": 2 * GB}
+    runs: list = []
 
     def measure(coming):
-        seen.append(coming)
-        if len(seen) == 1:
-            go.set()
-            _dropped(pool, seg)
-        return coming
-    assert pool._coming_free(measure) == 0 and seen == [GB, 0]
+        runs.append(coming())
+        go.set()
+        _dropped(pool, seg)
+        free["head"] = 3 * GB             # the memory read after the drop
+        return free["head"] + coming()
+    with pool._deadline_scope():
+        with pool._lock:
+            assert pool._free_snaps(GB, "for the test") == GB
+        assert pool._coming_free(measure) == 3 * GB
+    assert runs == [GB]
 
 
 @pytest.mark.parametrize("cluster", [True, False], ids=["cluster", "no cluster"])
@@ -893,7 +1063,7 @@ class _StandInHost:
 
     def drop_snapshots(self, victims):
         self.dropped += victims
-        self.pool.snapshots_dropped(sum(n for _h, n in victims))
+        self.pool.snapshots_dropped(self, [h for h, _n in victims])
 
 
 def _busy_stand_in(pool, path, nbytes, host, *snaps):

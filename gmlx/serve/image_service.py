@@ -2038,28 +2038,25 @@ def store_turn(pool, n: int, subject: str, hold=()) -> None:
     """An upload's store turn: the image worker sheds idle uploads, then
     the entries' idle LoRA bytes, evicts idle models as a cold load does
     and admits ``n`` bytes into the store. The upload waits for the worker
-    up to the turn's deadline, which the turn's own waits share, and that
-    of the scope it runs in, its admission's: a turn that has not started
-    by then is cancelled and raises the turn's own 503, and one that
-    started runs to its end, which the same deadline bounds, so no upload
-    leaves with bytes admitted for it."""
+    up to the retry: a turn that has not started by then is cancelled and
+    raises the turn's own 503, and one that started runs to its end,
+    which its own deadline bounds, so no upload leaves with bytes admitted
+    for it. The turn runs in its caller's context, so its cluster waits
+    share the deadline of the scope the upload's admission opened."""
     import concurrent.futures
     import contextvars
-    import time
 
     from .residency import STORE
 
-    with pool._deadline_scope(time.monotonic() + pool._retry()):
-        deadline = pool._scope_end()
-        fut = WORKER.submit(contextvars.copy_context().run, pool.lora_turn,
-                            STORE, n, subject=subject, store=tuple(hold))
-        try:
-            fut.result(timeout=max(0.0, deadline - time.monotonic()))
-            return
-        except concurrent.futures.TimeoutError:
-            if fut.cancel():
-                pool.lora_late(STORE, n, subject)
-        fut.result()
+    fut = WORKER.submit(contextvars.copy_context().run, pool.lora_turn,
+                        STORE, n, subject=subject, store=tuple(hold))
+    try:
+        fut.result(timeout=pool._retry())
+        return
+    except concurrent.futures.TimeoutError:
+        if fut.cancel():
+            pool.lora_late(STORE, n, subject)
+    fut.result()
 
 
 def turn_figures(entry, pipe, tid) -> tuple:

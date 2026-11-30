@@ -27,25 +27,29 @@ teardown and builds fresh; a draining segment's own load is refused.
 
 The memory governor takes idle segments too, for its peer bytes
 (``gmlx.cluster.memory``): each leaves the pool at once and tears down on
-a thread of its own, and its bytes count in ``shed_segment_bytes`` until
-that teardown ends. That teardown takes no build lock, which a cold
-build holds for as long as it loads: the join the governor frees the
-bytes for would wait that long. A gate that measures counts the bytes as
-coming free instead: it waits for those teardowns before it measures
-(``_shed_settled``), so their free never defers a load.
+a thread of its own, and its bytes are pending until that teardown ends.
+That teardown takes no build lock, which a cold build holds for as long
+as it loads: the join the governor frees the bytes for would wait that
+long. A gate that measures waits for those teardowns before it measures
+instead (``_shed_settled``), so their free never defers a load.
 
 A segment's entry counts the prefix-cache snapshots its peer stores here
 besides its weights and KV room: each snapshot, and each prefix entry
 cloned from one, from its clone until it is freed or runs as a request's
-cache. A new one fits the budget beside everything the pool holds, or
-the oldest peer snapshots of any segment make its room; else it is
-refused, and nothing is evicted for it. The governor takes them oldest
-first too. A snapshot taken leaves the count at once, and its bytes are
-pending until its segment's thread drops it, which lets go of its caches,
-clears MLX's cache and counts the bytes down in one hold of the pool's
-lock. A measure reads the pending bytes as free and waits for none of
-them (``_coming_free``): a peer's long op on the segment's thread would
-hold it.
+cache, at the bytes the clone holds. A new one fits the budget beside
+everything the pool holds, the room drains hold and the request bodies
+being read, or the oldest peer snapshots of any segment make its room;
+else it is refused, and nothing is evicted for it. The governor takes
+them oldest first too. A snapshot taken leaves the count at once, and its
+bytes are pending until its segment's thread drops it, which lets go of
+its caches with no lock held.
+
+Each take is booked (``_Take``) to the consumer it was taken for: the
+load or LoRA turn of the scope it runs in (``_deadline_scope``), a join
+of the governor's, or no one. A measure of a load or turn reads its own
+takes' pending snapshot bytes as free and waits for none of them
+(``_coming_free``): a peer's long op on the segment's thread would hold
+it. A take that is not back after ``drain_wait_s`` counts as used again.
 
 Every room check of this Mac's takes peer snapshots first: a load's
 eviction, its drain walk, a segment's room check, a LoRA turn and the
@@ -53,7 +57,8 @@ figures plans and uploads read count the landed ones as room, before idle
 segments, before this Mac's own idle models and before any busy segment
 is marked draining. A check takes them only when it goes on with what it
 takes: one that refuses or defers anyway takes none. A load, and a LoRA
-turn, share one deadline among all its waits (``_deadline_scope``).
+turn, share one deadline among all its cluster waits, its settles and
+its drains (``_deadline_scope``).
 """
 
 from __future__ import annotations
@@ -65,17 +70,20 @@ import time
 from collections import OrderedDict
 from contextvars import ContextVar
 
+from gmlx.cluster import memory as cluster_memory
+from gmlx.cluster.memory import ANY
+
 from .residency_types import (SEGMENT_KIND, SegmentNoRoom, _Drained,
                               _DrainWait, _Entry, _log, _victim_order)
-
-# How many times a measure is made while drops of taken snapshots land
-# during it (``_coming_free``).
-_MEASURE_TRIES = 3
 
 # The monotonic deadline of the load or LoRA turn on this thread, which
 # every settle and drain wait in it shares; None outside one.
 _DEADLINE: ContextVar[float | None] = ContextVar("gmlx_pool_deadline",
                                                  default=None)
+# The consumer the peer bytes taken in that scope are booked to; None
+# outside one.
+_OWNER: ContextVar[object | None] = ContextVar("gmlx_pool_owner",
+                                               default=None)
 
 
 def _sheddable(e: _Entry) -> bool:
@@ -104,6 +112,31 @@ class _Snap:
         self.ready = False
 
 
+class _Take:
+    """Peer bytes a take let go of that are not back yet: snapshots posted
+    to their segment's thread to drop, ``key`` their host and handle, or
+    a segment the governor took whose teardown runs (``seg``), ``key`` its
+    entry. Only ``owner``, the consumer it was taken for, counts it as
+    coming free; None is no one. ``local``: its landing marks MLX's cache
+    dirty, which a take for a peer's own store does not, as the new clone
+    reuses its buffers. ``freeing``: its drop is letting go of the arrays,
+    and no measure reads it as coming free from then on."""
+
+    __slots__ = ("key", "nbytes", "owner", "at", "seg", "local", "freeing",
+                 "stale")
+
+    def __init__(self, key, nbytes: int, owner, at: float, *,
+                 seg: bool = False, local: bool = True):
+        self.key = key
+        self.nbytes = int(nbytes)
+        self.owner = owner
+        self.at = at
+        self.seg = seg
+        self.local = local
+        self.freeing = False
+        self.stale = False
+
+
 class SnapshotRoom:
     """A segment host's door to the pool's count of its snapshots, called
     on the segment's thread."""
@@ -125,10 +158,15 @@ class SnapshotRoom:
         of ``used`` was cloned from."""
         self.pool.snapshots_changed(self.entry, sizes, used)
 
-    def dropped(self, nbytes: int, release=None) -> None:
-        """Snapshots the pool took are dropped: ``release()`` lets go of
-        them under the pool's lock, and their bytes are back."""
-        self.pool.snapshots_dropped(nbytes, release)
+    def freeing(self, handles) -> None:
+        """The snapshots ``handles`` the pool took are about to be let go
+        of: no measure reads them as coming free from now on."""
+        self.pool.snapshots_freeing(self.entry.segment, handles)
+
+    def dropped(self, handles) -> None:
+        """The snapshots ``handles`` the pool took are let go of: their
+        bytes are back."""
+        self.pool.snapshots_dropped(self.entry.segment, handles)
 
 
 def _peer_room(e: _Entry) -> bool:
@@ -145,8 +183,6 @@ class _Segments:
     # Seconds a load waits for the segments it drains; None reads the
     # cluster config's default.
     drain_wait_s: float | None = None
-    # The bytes of the segments the governor took whose teardown runs.
-    _shed_tearing: int = 0
     # The bytes of every segment whose teardown runs, inside _tearing.
     _seg_tearing: int = 0
     # The bytes of this Mac's loads that drained segments, from the mark
@@ -156,11 +192,13 @@ class _Segments:
     # The peer snapshots on the segments, least recently used first, by
     # (host, handle); made on first use. Under _lock.
     _snaps: OrderedDict | None = None
-    # The bytes of the snapshots taken whose segment has not dropped them.
-    _snap_pending: int = 0
-    # Counts the drops of taken snapshots that landed: a measure that read
-    # the pending bytes on both sides of one reads them again.
-    _snap_epoch: int = 0
+    # The peer bytes taken and not back yet (_Take), oldest first. Replaced
+    # whole under _lock and never changed in place, so a reader with no
+    # lock, the governor's, reads one whole tuple.
+    _takes: tuple = ()
+    # The bytes the request bodies being read hold in RAM, as body intake
+    # last counted them; a plain store it makes, read under _lock.
+    _body_bytes: int = 0
 
     def _drain_wait_limit(self) -> float:
         if self.drain_wait_s is not None:
@@ -171,17 +209,21 @@ class _Segments:
 
     @contextlib.contextmanager
     def _deadline_scope(self, until: float | None = None):
-        """One deadline for every wait of the load or LoRA turn in the
-        block: ``until``, capped at ``drain_wait_s`` from now. A scope
-        inside another keeps the outer one's."""
+        """One deadline for every cluster wait of the load or LoRA turn
+        in the block, its settles and drains: ``until``, capped at
+        ``drain_wait_s`` from now. The peer bytes taken in the block are
+        booked to it, one consumer. A scope inside another keeps the outer
+        one's deadline and consumer."""
         if _DEADLINE.get() is not None:
             yield
             return
         cap = time.monotonic() + self._drain_wait_limit()
         token = _DEADLINE.set(cap if until is None else min(until, cap))
+        owner = _OWNER.set(object())
         try:
             yield
         finally:
+            _OWNER.reset(owner)
             _DEADLINE.reset(token)
 
     @staticmethod
@@ -439,14 +481,17 @@ class _Segments:
         return sum(s.nbytes for s in self._snaps.values()
                    if s.ready and s.entry is entry)
 
-    def _free_snaps(self, short: int, why: str) -> int:
+    def _free_snaps(self, short: int, why: str, *, mine: bool = True) -> int:
         """Under _lock: take the oldest landed peer snapshots until their
         bytes cover ``short``, or all of them, and post their drops to
         their segments' threads. Their bytes leave the count at once and
-        are pending until dropped. Returns the bytes taken."""
+        are pending until dropped, booked to the load or turn of the scope
+        this runs in, or with ``mine`` False to no one. Returns the bytes
+        taken."""
         if short <= 0:
             return 0
-        taken = self._taken(self._take_snaps(int(short)))
+        taken = self._taken(self._take_snaps(int(short)),
+                            _OWNER.get() if mine else None)
         if not taken:
             return 0
         self._publish()
@@ -474,25 +519,80 @@ class _Segments:
                 got += snap.nbytes
         return out
 
-    def _taken(self, snaps: list) -> list:
+    def _taken(self, snaps: list, owner=None, *, local: bool = True) -> list:
         """Under _lock: ``snaps`` leave the count and are pending until
-        their segments drop them. Returns ``[(host, handle, nbytes)]``."""
+        their segments drop them, each a take booked to ``owner``.
+        Returns ``[(host, handle, nbytes)]``."""
         book = self._snap_book()
+        now = time.monotonic()
+        new = []
         for s in snaps:
             del book[(s.entry.segment, s.handle)]
             s.entry.snapshot_bytes -= s.nbytes
-            self._snap_pending += s.nbytes
+            new.append(_Take((s.entry.segment, s.handle), s.nbytes, owner,
+                             now, local=local))
+        if new:
+            self._takes = (*self._takes, *new)
         return [(s.entry.segment, s.handle, s.nbytes) for s in snaps]
+
+    def _fresh(self, t: _Take, now: float, limit: float) -> bool:
+        """Whether take ``t`` still counts as pending: one older than
+        ``drain_wait_s`` counts as used again, as a drop stuck behind a
+        peer's op or a teardown that hangs may never land. One line when
+        it first does."""
+        if now - t.at < limit:
+            return True
+        if not t.stale:
+            t.stale = True
+            what = ("segment of " + os.path.basename(str(t.key.model_path))
+                    if t.seg else "peer snapshot")
+            _log.warning("the %s taken %.0f s ago is not back yet; its %.2f "
+                         "GB count as used", what, now - t.at, t.nbytes / 1e9)
+        return False
+
+    def _pending_of(self, owner, *, seg: bool, coming: bool = False) -> int:
+        """The bytes of the fresh takes of one kind, snapshots or segments
+        (``seg``), booked to ``owner``, or to anyone for ``ANY``. With
+        ``coming``, a measure's: those whose drop is freeing them now
+        aside. Reads the takes with no lock."""
+        takes = self._takes
+        if not takes:
+            return 0
+        now, limit = time.monotonic(), self._drain_wait_limit()
+        return sum(t.nbytes for t in takes
+                   if t.seg is seg and (owner is ANY or t.owner is owner)
+                   and not (coming and t.freeing)
+                   and self._fresh(t, now, limit))
+
+    def _land(self, match) -> None:
+        """Under _lock: the takes ``match(take)`` names are back. One of
+        this Mac's own marks MLX's cache dirty
+        (``cluster_memory.note_landed``)."""
+        landed = [t for t in self._takes if match(t)]
+        if not landed:
+            return
+        self._takes = tuple(t for t in self._takes if not match(t))
+        if any(t.local for t in landed):
+            cluster_memory.note_landed()
+        self._idle.notify_all()
+
+    def note_body_bytes(self, nbytes: int) -> None:
+        """Body intake's count of the bytes the request bodies being read
+        hold, before it takes room for them and as they drop: a peer
+        snapshot books beside them. A plain store, with no lock, as the
+        intake runs on the event loop."""
+        self._body_bytes = max(0, int(nbytes))
 
     def book_snapshot(self, entry: _Entry, handle: int, nbytes: int,
                       source: int | None = None) -> list:
         """Count a snapshot of ``nbytes`` under ``handle`` on segment
         ``entry`` before its clone from ``source``: it fits the budget
-        beside what the pool holds and the room drains hold, or the oldest
-        peer snapshots other than ``source`` make the room, all or none.
-        Those come back as ``[(host, handle, nbytes)]`` for the caller to
-        drop. SegmentNoRoom when they cannot, with nothing taken, and for
-        a segment that drains."""
+        beside what the pool holds, the room drains hold and the request
+        bodies being read, or the oldest peer snapshots other than
+        ``source`` make the room, all or none. Those come back as
+        ``[(host, handle, nbytes)]`` for the caller to drop, taken for no
+        consumer of this Mac's. SegmentNoRoom when they cannot, with
+        nothing taken, and for a segment that drains."""
         nbytes = max(0, int(nbytes))
         with self._lock:
             if not self._in_pool(entry):
@@ -500,7 +600,7 @@ class _Segments:
             if entry.draining:
                 raise SegmentNoRoom("the segment drains for a load of this "
                                     "Mac's own")
-            held = self._resident_bytes() + self._drain_held
+            held = self._resident_bytes() + self._drain_held + self._body_bytes
             short = held + nbytes - self._budget if self._budget else 0
             keep = (entry.segment, source)
             snaps = self._take_snaps(short, keep) if short > 0 else []
@@ -509,7 +609,7 @@ class _Segments:
                     f"no room for a prefix snapshot of {nbytes / 1e9:.2f} GB "
                     f"in the {self._budget / 1e9:.1f} GB budget beside "
                     f"{held / 1e9:.1f} GB held")
-            taken = self._taken(snaps)
+            taken = self._taken(snaps, local=False)
             self._snap_book()[(entry.segment, handle)] = _Snap(entry, handle, nbytes)
             entry.snapshot_bytes += nbytes
             self._publish()
@@ -537,50 +637,51 @@ class _Segments:
                     book.move_to_end((entry.segment, h))
             self._publish()
 
-    def snapshots_dropped(self, nbytes: int, release=None) -> None:
-        """Snapshots taken are dropped on their segment's thread:
-        ``release()`` lets go of their caches and clears MLX's cache, and
-        their bytes leave the pending count, in one hold of _lock, so a
-        measure (``_coming_free``) reads each byte as pending or as free,
-        never both and never neither."""
+    def snapshots_freeing(self, host, handles) -> None:
+        """The drop of the taken snapshots ``handles`` on ``host`` is about
+        to let go of their arrays: from now on no measure reads them as
+        coming free, so none reads a byte as free twice. They stay pending
+        for the governor until they land (``snapshots_dropped``)."""
+        keys = {(host, h) for h in handles}
         with self._lock:
-            try:
-                if release is not None:
-                    release()
-            finally:
-                self._snap_pending = max(0, self._snap_pending - int(nbytes))
-                self._snap_epoch += 1
-                self._idle.notify_all()
+            for t in self._takes:
+                if not t.seg and t.key in keys:
+                    t.freeing = True
+
+    def snapshots_dropped(self, host, handles) -> None:
+        """The taken snapshots ``handles`` on ``host`` are let go of, their
+        arrays freed with no lock held: their bytes are back."""
+        keys = {(host, h) for h in handles}
+        with self._lock:
+            self._land(lambda t: not t.seg and t.key in keys)
+
+    def _coming_bytes(self, owner) -> int:
+        """The bytes of the snapshots ``owner``, a load or turn, took whose
+        drop has not started freeing them: 0 for no owner."""
+        if owner is None:
+            return 0
+        return self._pending_of(owner, seg=False, coming=True)
 
     def _coming_free(self, measure):
-        """``measure(coming)``, with no lock held, where ``coming`` is the
-        bytes of the taken peer snapshots whose drop is still queued on
-        their segments' threads: the measure reads them as free and waits
-        for none. A drop that lands while it measures moves bytes from
-        ``coming`` into what it reads as free, so it measures again; past
-        a few tries it keeps the last answer. An answer the measure raises
-        counts as one."""
-        for tries in range(_MEASURE_TRIES, 0, -1):
-            with self._lock:
-                epoch, coming = self._snap_epoch, self._snap_pending
-            try:
-                out = measure(coming)
-            except Exception:
-                with self._lock:
-                    if self._snap_epoch == epoch or tries == 1:
-                        raise
-                continue
-            with self._lock:
-                if self._snap_epoch == epoch:
-                    break
-        return out
+        """``measure(coming)``, once, with no lock held. ``coming()`` reads
+        the bytes of the peer snapshots the load or turn of this scope
+        took whose drop has not started to free them: the measure reads
+        them as free and waits for none. It reads ``coming()`` after it
+        reads memory, and a drop stops counting as coming before it frees
+        a byte, so no byte reads as free twice. Under the wired cap, where
+        MLX's cache reads as used, a take of this Mac's that landed since
+        the last clear has MLX's cache cleared first, outside the pool's
+        lock, so a dropped byte never reads as used either."""
+        clear_landed()
+        owner = _OWNER.get()
+        return measure(lambda: self._coming_bytes(owner))
 
     def take_body_room(self, nbytes: int, why: str) -> bool:
         """Request bodies of ``nbytes`` held in RAM, which the pool does
         not count, that reach into the room of the landed peer snapshots,
         which ``figures`` reads as free: take the oldest of those for the
-        part past the room without them, all or none. False, with nothing
-        taken, when they cannot make it."""
+        part past the room without them, all or none, for no consumer of
+        this Mac's. False, with nothing taken, when they cannot make it."""
         with self._lock:
             f = self.figures
             if not f.budget:
@@ -590,7 +691,7 @@ class _Segments:
                 return True
             if self._ready_snaps() < dip:
                 return False
-            self._free_snaps(dip, why)
+            self._free_snaps(dip, why, mine=False)
             return True
 
     def snapshot_bytes(self) -> int:
@@ -599,18 +700,21 @@ class _Segments:
         nowhere until it lands."""
         return self.figures.snapshots_ready
 
-    def snapshot_pending(self) -> int:
-        """The bytes of the snapshots taken and not dropped yet."""
-        return self._snap_pending
+    def snapshot_pending(self, owner=ANY) -> int:
+        """The bytes of the snapshots taken for ``owner``, or anyone for
+        ``ANY``, and not dropped yet; one past ``drain_wait_s`` counts as
+        used again."""
+        return self._pending_of(owner, seg=False)
 
-    def evict_snapshots(self, want: int) -> int:
+    def evict_snapshots(self, want: int, owner=None) -> int:
         """Take peer snapshots oldest first until their bytes cover
-        ``want``, for the governor. Each segment's thread drops its own;
-        their bytes are pending until it has. Returns the bytes taken."""
+        ``want``, for the governor, booked to ``owner``, a join of its or
+        None. Each segment's thread drops its own; their bytes are pending
+        until it has. Returns the bytes taken."""
         if want <= 0:
             return 0
         with self._lock:
-            taken = self._taken(self._take_snaps(int(want)))
+            taken = self._taken(self._take_snaps(int(want)), owner)
             self._publish()
         _drop_taken(taken)
         got = sum(n for _h, _x, n in taken)
@@ -621,23 +725,33 @@ class _Segments:
 
     def _forget_snapshots(self, entry: _Entry) -> None:
         """A torn-down segment's snapshots leave the book; their bytes
-        left with its entry."""
+        left with its entry. A drop taken from it that never ran is back
+        too: the teardown let go of every cache."""
         with self._lock:
             book = self._snap_book()
             for key in [k for k, s in book.items() if s.entry is entry]:
                 del book[key]
+            host = entry.segment
+            self._land(lambda t: not t.seg and t.key[0] is host)
 
     def shed_segment_bytes(self) -> int:
         """The bytes of the segments ``shed_segments`` took whose teardown
         has not ended."""
-        return self._shed_tearing
+        return sum(t.nbytes for t in self._takes if t.seg)
 
-    def shed_segments(self, want: int) -> int:
+    def shed_pending_bytes(self, owner=ANY) -> int:
+        """``shed_segment_bytes`` of the segments taken for ``owner``, or
+        anyone for ``ANY``; one past ``drain_wait_s`` counts as used
+        again."""
+        return self._pending_of(owner, seg=True)
+
+    def shed_segments(self, want: int, owner=None) -> int:
         """Take idle segments out of the pool, least recently used first,
-        until their bytes cover ``want``, for the governor. Each tears down
-        on a thread of its own with no build lock, and its bytes count in
-        ``shed_segment_bytes`` until that ends; neither the caller nor the
-        teardown waits for a build. Returns the bytes taken."""
+        until their bytes cover ``want``, for the governor, booked to
+        ``owner``, a join of its or None. Each tears down on a thread of
+        its own with no build lock, and its bytes are pending until that
+        ends (``shed_pending_bytes``); neither the caller nor the teardown
+        waits for a build. Returns the bytes taken."""
         if want <= 0:
             return 0
         taken: list = []
@@ -652,7 +766,9 @@ class _Segments:
             if not taken:
                 return 0
             sizes = [(e, e.tearing) for e in taken]
-            self._shed_tearing += got
+            now = time.monotonic()
+            self._takes = (*self._takes, *(
+                _Take(e, n, owner, now, seg=True) for e, n in sizes))
             self._publish()
         names = _names(taken)
         _log.info("memory governor: evicting %d idle segment(s) of other "
@@ -664,9 +780,9 @@ class _Segments:
 
     def _shed_teardown(self, entry: _Entry, nbytes: int) -> None:
         """Tear down a segment ``shed_segments`` took, with no build lock,
-        and take its bytes off ``shed_segment_bytes`` however that ends,
-        waking the gates that wait for them. A segment holds no worker, so
-        its teardown needs no reservation either."""
+        and land its take however that ends, waking the gates that wait
+        for it. A segment holds no worker, so its teardown needs no
+        reservation either."""
         try:
             self._teardown_all([entry], [])
         except Exception as e:  # noqa: BLE001 - the thread's end
@@ -675,8 +791,7 @@ class _Segments:
                          os.path.basename(str(entry.model_path)), e)
         finally:
             with self._lock:
-                self._shed_tearing -= nbytes
-                self._idle.notify_all()
+                self._land(lambda t: t.seg and t.key is entry)
 
     def _shed_settled(self) -> None:
         """Wait, with no lock held on entry, for the teardowns of the
@@ -684,21 +799,21 @@ class _Segments:
         it runs in. A gate that measures calls it first: their bytes are
         coming free, and the measure reads them as free only once they
         are. Bytes past the deadline read as used, as a slow free always
-        did. The peer snapshots taken are no wait: the measure reads them
-        as free (``_coming_free``)."""
+        did. The peer snapshots taken are no wait: the measure reads its
+        own as free (``_coming_free``)."""
         with self._lock:
-            if self._shed_tearing <= 0:
+            if self.shed_segment_bytes() <= 0:
                 return
             self._hit("shed-wait")
             deadline = self._wait_deadline()
-            while self._shed_tearing > 0:
+            while (tearing := self.shed_segment_bytes()) > 0:
                 left = deadline - time.monotonic()
                 if left <= 0:
                     _log.warning(
                         "the segments the memory governor took are still "
                         "tearing down at the deadline of %.0f s; measuring "
                         "with their %.1f GB in use",
-                        self._drain_wait_limit(), self._shed_tearing / 1e9)
+                        self._drain_wait_limit(), tearing / 1e9)
                     return
                 self._idle.wait(left)
 
@@ -828,6 +943,22 @@ class _Segments:
             finally:
                 self._teardown_all(torn, released)
         return True
+
+
+def clear_landed() -> None:
+    """Under the wired cap, where MLX's buffer cache reads as used, clear
+    it once before a measure when a take of peer bytes of this Mac's
+    landed since the last clear (``gmlx.cluster.memory.take_dirty``).
+    Called with no pool lock held."""
+    from .capacity import cap_applies
+
+    if cluster_memory.take_dirty(cap_applies):
+        try:
+            import mlx.core as mx
+
+            mx.clear_cache()
+        except Exception:  # noqa: S110 - cache release is advisory
+            pass
 
 
 def _drop_taken(taken: list) -> None:
