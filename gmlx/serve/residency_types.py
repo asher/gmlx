@@ -115,6 +115,15 @@ class SegmentNoRoom(RuntimeError):
     room check refused."""
 
 
+class _Drained(Exception):
+    """An acquire met a draining entry for its key: it waits on ``gone``
+    with no lock held and tries again."""
+
+    def __init__(self, gone: threading.Event):
+        super().__init__("the entry is draining")
+        self.gone = gone
+
+
 class LoraRefused(Exception):
     """LoRA bytes a turn or a route cannot grant: ``status`` 413 when no
     unload makes room, 503 when one can, with ``retry_after`` seconds.
@@ -223,7 +232,9 @@ class _Entry:
     lora: _Ledger | None = None  # an image or video entry's LoRA bytes
     tearing: int = 0            # counted until its teardown or release ends
     segment: Any = None         # a segment entry's SegmentHost
-    draining: bool = False      # a segment a load of this Mac waits on
+    # Being freed: a segment for a load of this Mac's, or a split entry
+    # whose follower drains its segment. An acquire never returns one.
+    draining: bool = False
     # Set once the entry's teardown has ended, however it ended. An image
     # or video entry's ends as its pipeline is handed to its release,
     # which may run after.

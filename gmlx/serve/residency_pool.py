@@ -18,8 +18,8 @@ from .residency_footprint import (_decode_feeder_of, _gguf_footprint_bytes,
                                   text_adapter_bytes)
 from .residency_types import (IMAGE_KIND, SEGMENT_KIND, STORE, VIDEO_KIND,
                               ModelBusyError, _STOCK_IMAGE_KINDS,
-                              _WORKER_KINDS, _WORKER_ORDER, _Entry, _Figures,
-                              _Ledger, _log, _mine, _victim_order,
+                              _WORKER_KINDS, _WORKER_ORDER, _Drained, _Entry,
+                              _Figures, _Ledger, _log, _mine, _victim_order,
                               profile_label)
 from .residency_workers import _holds_worker
 
@@ -107,6 +107,23 @@ class _PoolCore:
     def acquire(self, model_path, adapter_path, model_kind, *,
                 ttl=None, cache_key_extra=(), env=None, build_spec=None,
                 loaded_as=None) -> _Entry:
+        """The entry for the key, resident or built now, with one more
+        in-flight reference for the caller to :meth:`release`. A draining
+        entry is never returned: the caller waits for its teardown with no
+        lock held and tries again, so it builds fresh and never beside it.
+        A draining segment is refused (``SegmentNoRoom``)."""
+        while True:
+            try:
+                return self._acquire(model_path, adapter_path, model_kind, ttl=ttl,
+                                     cache_key_extra=cache_key_extra, env=env,
+                                     build_spec=build_spec, loaded_as=loaded_as)
+            except _Drained as d:
+                self._hit("drained")
+                d.gone.wait()
+
+    def _acquire(self, model_path, adapter_path, model_kind, *,
+                 ttl=None, cache_key_extra=(), env=None, build_spec=None,
+                 loaded_as=None) -> _Entry:
         # ``cache_key_extra`` (a model's load_signature) distinguishes two ids
         # backed by the same GGUF but loaded with different params (kv bits,
         # mmproj, drafter) - they become separate resident entries.
@@ -118,6 +135,7 @@ class _PoolCore:
         with self._lock:
             entry = self._entries.get(cache_key)
             if entry is not None:
+                self._not_draining(entry)
                 if ttl is not None:
                     entry.ttl = ttl          # latest acquire's TTL wins
                 self._touch(entry)
@@ -149,6 +167,11 @@ class _PoolCore:
                 effective = getattr(build_spec, "effective_adapters", None)
                 adapter_load_refusal(
                     model_path, effective() if callable(effective) else ())
+        # A load of this Mac's own that needs the room of busy segments
+        # another Mac placed here drains them, and waits for them with no
+        # lock held.
+        if model_kind != SEGMENT_KIND:
+            self._drain_wait(incoming, model_path)
         # Image pipelines a post-build refit evicts. The worker reservation
         # was decided before the build, which may have seen them busy, so
         # they are released after the build lock drops: a reservation taken
@@ -171,6 +194,10 @@ class _PoolCore:
                         with self._lock:
                             entry = self._entries.get(cache_key)
                             if entry is not None:
+                                # A draining entry's teardown takes the build
+                                # lock: its waiter leaves it and the worker
+                                # reservation before it waits.
+                                self._not_draining(entry)
                                 if ttl is not None:
                                     entry.ttl = ttl
                                 self._touch(entry)
@@ -396,9 +423,10 @@ class _PoolCore:
 
     def release(self, entry: _Entry) -> None:
         """Drop one in-flight reference taken by :meth:`acquire`. At zero the
-        entry becomes LRU-evictable again."""
+        entry becomes LRU-evictable again, and a draining segment goes."""
         with self._lock:
             entry.busy = max(0, entry.busy - 1)
+            self._retire_if_drained(entry)
             self._releases += 1
             self._idle.notify_all()
 

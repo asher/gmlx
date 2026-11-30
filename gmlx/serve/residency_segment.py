@@ -14,13 +14,25 @@ A segment is busy while its links hold live request caches; the host
 counts them into ``busy``. While a link holds it, it has no idle TTL;
 once the last link drops, the reaper may unload it after the time its
 host keeps it.
+
+A load of this Mac's own that the idle entries cannot make room for
+drains busy segments, least recently used first, when they can make it:
+each is marked ``draining``, its links' replies carry the DRAINING flag,
+and it is torn down the moment its last live cache goes. The load waits
+for that with no lock held, up to ``drain_wait_s``, and then takes the
+normal path; a segment past the limit keeps draining, so a retry finds
+the room. An acquire for a draining entry's key waits for its teardown
+and builds fresh; a draining segment's own load is refused.
 """
 
 from __future__ import annotations
 
 import os
+import threading
+import time
 
-from .residency_types import SEGMENT_KIND, SegmentNoRoom, _Entry, _victim_order
+from .residency_types import (SEGMENT_KIND, SegmentNoRoom, _Drained, _Entry,
+                              _log, _victim_order)
 
 
 def _peer_room(e: _Entry) -> bool:
@@ -33,6 +45,125 @@ def _peer_room(e: _Entry) -> bool:
 
 class _Segments:
     """The pool's side of the segments other Macs place here."""
+
+    # Seconds a load waits for the segments it drains; None reads the
+    # cluster config's default.
+    drain_wait_s: float | None = None
+
+    def _drain_wait_limit(self) -> float:
+        if self.drain_wait_s is not None:
+            return float(self.drain_wait_s)
+        from gmlx.config import ClusterCfg
+
+        return float(ClusterCfg.drain_wait_s)
+
+    def _not_draining(self, entry: _Entry) -> None:
+        """Under _lock, at an acquire's lookup that found ``entry``: a
+        draining segment is refused, and a draining entry of this Mac's
+        raises ``_Drained``, which the acquire waits out with no lock
+        held."""
+        if not entry.draining:
+            return
+        if entry.kind == SEGMENT_KIND:
+            raise SegmentNoRoom(
+                f"the layers of {os.path.basename(str(entry.model_path))} on "
+                "this Mac are draining for a load of its own")
+        raise _Drained(entry.gone)
+
+    def _drain_for(self, incoming: int) -> list:
+        """Under _lock: the busy segments a load of ``incoming`` bytes must
+        drain, each marked ``draining``. The walk is the evictors': the
+        idle entries ``_evict_for_room`` takes, in its order, under the
+        same ``_over_capacity``; then the busy segments, least recently
+        used first, until the load fits. Empty, with none marked, when
+        the idle entries make the room or the busy segments cannot."""
+        held = self._resident_bytes()
+        count = len(self._entries)
+        for e in sorted((e for e in self._entries.values()
+                         if not e.pinned and e.busy == 0),
+                        key=_victim_order):
+            if not self._over_capacity(incoming, held, count):
+                return []
+            held -= self._entry_bytes(e)
+            count -= 1
+        if not self._over_capacity(incoming, held, count):
+            return []
+        drain = []
+        for e in sorted((e for e in self._entries.values()
+                         if e.kind == SEGMENT_KIND and e.busy > 0),
+                        key=_victim_order):
+            drain.append(e)
+            held -= self._entry_bytes(e)
+            count -= 1
+            if not self._over_capacity(incoming, held, count):
+                break
+        else:
+            return []
+        for e in drain:
+            e.draining = True
+        return drain
+
+    def _drain_wait(self, incoming: int, model_path) -> None:
+        """Drain the busy segments a load of ``incoming`` bytes needs the
+        room of, and wait for their teardowns with no lock held, up to
+        ``drain_wait_s``. Past it the load takes the normal path and they
+        keep draining."""
+        with self._lock:
+            drain = self._drain_for(incoming)
+            if not drain:
+                return
+            self._publish()
+        names = ", ".join(f"{os.path.basename(str(e.model_path))} layers "
+                          f"{e.cache_key[3]}-{e.cache_key[4]}" for e in drain)
+        _log.info("draining %d busy segment(s) of other Macs to fit %.1f GB "
+                  "of %s: %s", len(drain), incoming / 1e9,
+                  os.path.basename(str(model_path)), names)
+        self._hit("draining")
+        limit = self._drain_wait_limit()
+        deadline = time.monotonic() + limit
+        for e in drain:
+            if not e.gone.wait(max(0.0, deadline - time.monotonic())):
+                _log.warning(
+                    "segments still draining after %.0f s; %s loads on the "
+                    "normal path and they keep draining: %s", limit,
+                    os.path.basename(str(model_path)), names)
+                return
+
+    def _retire_if_drained(self, entry: _Entry) -> None:
+        """Under _lock, once a segment's use falls to 0: a draining one is
+        torn down now, on a thread of its own, as the build lock it waits
+        for may be held."""
+        if (entry.kind == SEGMENT_KIND and entry.draining and entry.busy == 0
+                and self._in_pool(entry)):
+            threading.Thread(target=self.retire_draining, args=(entry,),
+                             daemon=True, name="gmlx-segment-drained").start()
+
+    def mark_draining(self, entry: _Entry) -> None:
+        """Mark ``entry`` draining: no acquire returns it from now on, and
+        one for its key waits for its teardown. For a split entry whose
+        follower drains its segment."""
+        with self._lock:
+            entry.draining = True
+            self._publish()
+
+    def retire_draining(self, entry: _Entry) -> bool:
+        """Tear draining ``entry`` down once it has no live use, under the
+        build lock as every teardown is. False when it is not draining,
+        not in the pool or still in use. Its waiters wake however the
+        teardown ends."""
+        released: list = []
+        torn: list = []
+        with self._teardown_window(released, lambda e: e is entry):
+            try:
+                with self._lock:
+                    if (not entry.draining or not self._in_pool(entry)
+                            or self._live_count(entry, ignore_retained=True)):
+                        return False
+                    self._detach(entry, torn)
+                    self._publish()
+            finally:
+                self._teardown_all(torn, released)
+        return True
 
     def _segment_room(self, incoming: int, model_path) -> None:
         """Under _lock: raise SegmentNoRoom unless the idle entries a
@@ -107,7 +238,8 @@ class _Segments:
         segment with any is busy, and no evictor takes it. The count's
         fall to 0 is the segment's last use, which orders the idle
         segments the evictors take. False, with nothing counted, for a
-        count that grows on a segment the pool no longer holds."""
+        count that grows on a segment the pool no longer holds. A draining
+        segment's fall to 0 tears it down, on a thread of its own."""
         with self._lock:
             if delta > 0 and not self._in_pool(entry):
                 return False
@@ -116,6 +248,7 @@ class _Segments:
                 if entry.busy == 0:
                     self._clock += 1
                     entry.seq = self._clock
+                    self._retire_if_drained(entry)
                 self._releases += 1
                 self._idle.notify_all()
         return True

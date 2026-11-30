@@ -1,0 +1,316 @@
+"""A load of this Mac's own that needs the room of segments other Macs
+placed here while their links hold live request caches: it drains them,
+least recently used first, and waits for their teardowns with no lock
+held, each the moment its last live cache goes. An acquire for a draining
+entry's key waits for its teardown and builds fresh; the split entry a
+coordinator drains stands in here as a chat entry. CPU only: the segments
+run real KV caches from a stand-in model on their own threads, and the
+chat models are the fake stock loads of the pool tests."""
+from __future__ import annotations
+
+import threading
+from types import SimpleNamespace
+
+import pytest
+
+from gmlx.cluster.protocol import Op
+from gmlx.serve import residency_pool
+from gmlx.serve.capacity import LoadDeferred
+from gmlx.serve.residency import SEGMENT_KIND, SegmentNoRoom
+from test_residency import GB, acquire, make_pool, resident
+from test_residency_segment import _op, _segment, _spec
+
+pytestmark = pytest.mark.host_gb(64)
+
+# A guard on every wait: a drain ends when the live caches do.
+WAIT_S = 60
+
+
+def _busy(pool, path, gb):
+    """A segment whose link holds one live request cache."""
+    seg = _segment(pool, path, gb)
+    live = _op(seg, Op.CACHE_MAKE)["handle"]
+    assert seg.busy == 1
+    return seg, live
+
+
+def _in_thread(fn, threads=None):
+    """Run ``fn`` on a thread, which it adds to ``threads`` first; its
+    result or its error lands in the box."""
+    box: dict = {}
+
+    def run():
+        if threads is not None:
+            threads.append(threading.current_thread())
+        try:
+            box["out"] = fn()
+        except BaseException as e:  # noqa: BLE001 - to the test
+            box["error"] = e
+    t = threading.Thread(target=run, daemon=True)
+    t.start()
+    return t, box
+
+
+def _on(pool, name):
+    """An event the pool's seam sets at ``name``."""
+    ev = threading.Event()
+    pool._seam = lambda n: ev.set() if n == name else None
+    return ev
+
+
+def _same_price(monkeypatch):
+    """A streamed load priced at its file, as a resident one is here."""
+    monkeypatch.setattr(residency_pool, "_streaming_footprint",
+                        lambda path, file_bytes, env=None, held_bytes=0: file_bytes)
+
+
+def test_a_load_drains_the_least_recently_used_busy_segments_it_needs():
+    """Each segment goes the moment its last live cache does, whether or
+    not the load still waits, under the build lock as every teardown does;
+    the load lands once the last one has gone."""
+    _, pool, _ = make_pool(10, {"/new.gguf": 5})
+    pool.drain_wait_s = WAIT_S
+    a, live_a = _busy(pool, "/a.gguf", 3)
+    b, live_b = _busy(pool, "/b.gguf", 3)
+    c, live_c = _busy(pool, "/c.gguf", 3)
+    _op(a, Op.CACHE_FREE, [live_a])          # a's last use is now the latest
+    live_a = _op(a, Op.CACHE_MAKE)["handle"]
+    marked = threading.Event()
+    locked = []
+
+    def seam(name):
+        if name == "draining":
+            marked.set()
+        elif name == "teardown":
+            locked.append(pool._build_lock.locked())
+    pool._seam = seam
+    t, box = _in_thread(lambda: pool.acquire("/new.gguf", None, "auto"))
+    assert marked.wait(WAIT_S)
+    assert (a.draining, b.draining, c.draining) == (False, True, True)
+    _op(b, Op.CACHE_FREE, [live_b])
+    assert b.gone.wait(WAIT_S) and t.is_alive() and not c.gone.is_set()
+    _op(c, Op.CACHE_FREE, [live_c])
+    t.join(WAIT_S)
+    assert not t.is_alive() and "out" in box
+    assert resident(pool) == {"/a.gguf", "/new.gguf"} and not a.draining
+    assert pool.stats()["resident_bytes"] == 8 * GB and locked == [True, True]
+    pool.release(box["out"])
+
+
+def test_busy_segments_that_cannot_make_the_room_are_not_drained(caplog):
+    """A busy model of this Mac's holds the rest: the load goes over the
+    budget at once, as it does today, and the segment keeps its rows."""
+    _, pool, _ = make_pool(10, {"/busy.gguf": 6, "/new.gguf": 5})
+    pool.drain_wait_s = 0
+    held = pool.acquire("/busy.gguf", None, "auto")
+    seg, _live = _busy(pool, "/s.gguf", 3)
+    entry = pool.acquire("/new.gguf", None, "auto")
+    assert not seg.draining and not seg.gone.is_set()
+    assert resident(pool) == {"/busy.gguf", "/s.gguf", "/new.gguf"}
+    assert "will exceed" in caplog.text
+    pool.release(entry)
+    pool.release(held)
+
+
+@pytest.mark.parametrize("bound", ["budget", "count", "streamed"])
+def test_drain_and_eviction_agree_on_fit(bound, monkeypatch, caplog):
+    """The drain counts room as the eviction takes it: a load an idle
+    model makes room for drains nothing, and one only the busy segment
+    can make room for fits once it goes, with no overcommit and no retry
+    503."""
+    _same_price(monkeypatch)
+    sizes = {"/busy.gguf": 4, "/idle.gguf": 2, "/n1.gguf": 3, "/n2.gguf": 3}
+    if bound == "count":
+        _, pool, _ = make_pool(0, sizes, max_models=3)
+    else:
+        _, pool, _ = make_pool(10, sizes)
+    pool.drain_wait_s = WAIT_S
+    spec = SimpleNamespace(stream="experts") if bound == "streamed" else None
+    busy = pool.acquire("/busy.gguf", None, "auto")
+    seg, live = _busy(pool, "/s.gguf", 3)
+    acquire(pool, "/idle.gguf")
+    n1 = pool.acquire("/n1.gguf", None, "auto", build_spec=spec)
+    assert not seg.draining
+    assert resident(pool) == {"/busy.gguf", "/s.gguf", "/n1.gguf"}
+    marked = _on(pool, "draining")
+    t, box = _in_thread(lambda: pool.acquire("/n2.gguf", None, "auto", build_spec=spec))
+    assert marked.wait(WAIT_S) and seg.draining
+    _op(seg, Op.CACHE_FREE, [live])
+    t.join(WAIT_S)
+    assert not t.is_alive() and "error" not in box
+    assert resident(pool) == {"/busy.gguf", "/n1.gguf", "/n2.gguf"}
+    assert "will exceed" not in caplog.text
+    for e in (busy, n1, box["out"]):
+        pool.release(e)
+
+
+@pytest.mark.parametrize("streamed", [False, True])
+def test_past_the_drain_wait_a_load_gets_todays_answer_and_a_retry_finds_the_room(
+        streamed, monkeypatch, caplog):
+    """A streamed load gets the retry 503 and a resident one goes over the
+    budget. The segment keeps draining: a load of its range is refused,
+    and it goes with its last live cache."""
+    _same_price(monkeypatch)
+    _, pool, teardowns = make_pool(10, {"/new.gguf": 6})
+    pool.drain_wait_s = 0
+    seg, live = _busy(pool, "/s.gguf", 6)
+    spec = SimpleNamespace(stream="experts") if streamed else None
+    if streamed:
+        with pytest.raises(LoadDeferred, match="Retry when a slot frees"):
+            pool.acquire("/new.gguf", None, "auto", build_spec=spec)
+        assert resident(pool) == {"/s.gguf"}
+    else:
+        pool.release(pool.acquire("/new.gguf", None, "auto"))
+        assert resident(pool) == {"/s.gguf", "/new.gguf"} and "will exceed" in caplog.text
+    assert "still draining" in caplog.text
+    assert seg.draining and not seg.gone.is_set()
+    load, _ = _spec("/s.gguf", 6)
+    with pytest.raises(SegmentNoRoom, match="draining for a load of its own"):
+        pool.acquire("/s.gguf", None, SEGMENT_KIND, cache_key_extra=(2, 4), build_spec=load)
+    _op(seg, Op.CACHE_FREE, [live])
+    assert seg.gone.wait(WAIT_S)
+    pool.release(pool.acquire("/new.gguf", None, "auto", build_spec=spec))
+    assert resident(pool) == {"/new.gguf"} and teardowns == []
+    assert pool.stats()["resident_bytes"] == 6 * GB
+
+
+def test_a_segment_drained_while_its_load_holds_it_goes_at_the_release():
+    """A LOAD's acquire holds the segment until the link has it; a drain
+    meanwhile takes it at that release."""
+    _, pool, _ = make_pool(10, {"/new.gguf": 6})
+    pool.drain_wait_s = WAIT_S
+    spec, _ = _spec("/s.gguf", 6)
+    seg = pool.acquire("/s.gguf", None, SEGMENT_KIND, cache_key_extra=(2, 4), build_spec=spec)
+    marked = _on(pool, "draining")
+    t, box = _in_thread(lambda: pool.acquire("/new.gguf", None, "auto"))
+    assert marked.wait(WAIT_S) and seg.draining
+    pool.release(seg)
+    t.join(WAIT_S)
+    assert not t.is_alive() and seg.gone.is_set() and resident(pool) == {"/new.gguf"}
+    pool.release(box["out"])
+
+
+def _locks(pool):
+    """What the calling thread holds: the build lock (anyone's), and the
+    pool lock."""
+    return pool._build_lock.locked(), pool._lock._is_owned()
+
+
+def test_a_request_for_a_draining_entry_waits_then_builds_fresh():
+    """The split entry a coordinator drains: a request for its model waits
+    at the fast lookup with no lock held, loads no second copy meanwhile,
+    and builds fresh once the teardown ends. Another model loads during
+    the drain."""
+    _, pool, teardowns = make_pool(64, {"/split.gguf": 8, "/other.gguf": 4})
+    old = pool.acquire("/split.gguf", None, "auto")       # a live request
+    pool.mark_draining(old)
+    seen = []
+    drained = threading.Event()
+
+    def seam(name):
+        if name == "drained":
+            seen.append(_locks(pool))
+            drained.set()
+    pool._seam = seam
+    t, box = _in_thread(lambda: pool.acquire("/split.gguf", None, "auto"))
+    assert drained.wait(WAIT_S) and seen == [(False, False)]
+    acquire(pool, "/other.gguf")
+    assert t.is_alive() and pool._building == 0
+    assert [e for e in pool._entries.values() if e.model_path == "/split.gguf"] == [old]
+    assert not pool.retire_draining(old)         # its request is live
+    pool.release(old)
+    assert pool.retire_draining(old)
+    t.join(WAIT_S)
+    assert not t.is_alive() and box["out"] is not old and old.gone.is_set()
+    assert teardowns == ["/split.gguf"] and resident(pool) == {"/split.gguf", "/other.gguf"}
+    pool.release(box["out"])
+
+
+class _Watched:
+    """The build lock, with a hook at each enter and exit."""
+
+    def __init__(self, lock, on_enter, on_exit):
+        self._l, self._enter, self._exit = lock, on_enter, on_exit
+
+    def __enter__(self):
+        self._enter()
+        self._l.acquire()
+        return self
+
+    def __exit__(self, *exc):
+        try:
+            self._exit()
+        finally:
+            self._l.release()
+
+    def locked(self):
+        return self._l.locked()
+
+    def acquire(self, *a, **kw):
+        return self._l.acquire(*a, **kw)
+
+    def release(self):
+        self._l.release()
+
+
+def test_a_request_that_finds_a_draining_entry_under_the_build_lock_leaves_it_first():
+    """A request that missed the fast lookup queues on the build lock
+    behind the build of its model, which drains as it lands: the request
+    leaves the build lock, waits for the teardown, and builds fresh."""
+    _, pool, teardowns = make_pool(64, {"/split.gguf": 8})
+    key = ("/split.gguf", None, "auto")
+    roomed, go, at_lock, drained = (threading.Event() for _ in range(4))
+    first: list = []
+    second: list = []
+    seen = []
+
+    def on_enter():
+        if threading.current_thread() in second:
+            at_lock.set()
+
+    def on_exit():
+        if threading.current_thread() in first and not pool._entries[key].draining:
+            pool.mark_draining(pool._entries[key])
+    pool._build_lock = _Watched(pool._build_lock, on_enter, on_exit)
+
+    def seam(name):
+        if name == "roomed" and threading.current_thread() in first and not roomed.is_set():
+            roomed.set()
+            go.wait(WAIT_S)
+        elif name == "drained":
+            seen.append(_locks(pool))
+            drained.set()
+    pool._seam = seam
+    t1, box1 = _in_thread(lambda: pool.acquire("/split.gguf", None, "auto"), first)
+    assert roomed.wait(WAIT_S)
+    t2, box2 = _in_thread(lambda: pool.acquire("/split.gguf", None, "auto"), second)
+    assert at_lock.wait(WAIT_S)
+    go.set()
+    t1.join(WAIT_S)
+    assert drained.wait(WAIT_S) and seen == [(False, False)]
+    old = box1["out"]
+    assert old.draining and t2.is_alive()
+    pool.release(old)
+    assert pool.retire_draining(old)
+    t2.join(WAIT_S)
+    assert not t2.is_alive() and box2["out"] is not old and teardowns == ["/split.gguf"]
+    pool.release(box2["out"])
+
+
+def test_a_teardown_that_raises_still_restarts_the_waiting_request(monkeypatch):
+    _, pool, _ = make_pool(64, {"/split.gguf": 8})
+    old = pool.acquire("/split.gguf", None, "auto")
+    pool.mark_draining(old)
+    drained = _on(pool, "drained")
+    t, box = _in_thread(lambda: pool.acquire("/split.gguf", None, "auto"))
+    assert drained.wait(WAIT_S)
+    pool.release(old)
+
+    def boom(entry):
+        raise RuntimeError("teardown failed")
+    monkeypatch.setattr(pool, "_teardown_chat", boom)
+    with pytest.raises(RuntimeError, match="teardown failed"):
+        pool.retire_draining(old)
+    t.join(WAIT_S)
+    assert not t.is_alive() and box["out"] is not old and old.gone.is_set()
+    pool.release(box["out"])
