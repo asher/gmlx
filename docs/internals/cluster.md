@@ -592,9 +592,14 @@ join defers on every pass with no retry back-off and evicts nothing for
 them. The first pass after they land clears the MLX cache, measures the
 shortfall again, and admits the join on the governor's test when it is
 gone; else the pass goes on as a normal one for what is short. The wait
-belongs to its join: the gate clears it when any of the join's rows is
-admitted, by any route, and when none of them waits in the queue, so the
-next join's first pass is a normal pass.
+belongs to its join: only a pass whose candidates include one of its
+rows skips the back-off or lands, such as the rest of the join after the
+defer ceiling admitted its head. Another join can reach the head of the
+queue first, as a row the tick guard requeues there does; its pass is a
+normal one, since nothing was evicted for it. The gate clears the wait
+when a pass admits any of the join's rows, and once none of them waits
+in the queue, however they left it, so the next join's first pass is a
+normal pass.
 
 Sheds. Every shed of the registered caches (`_evict_registered`) takes
 peer bytes first, up to its need, which is its fraction of the

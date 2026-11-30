@@ -242,7 +242,7 @@ def _evict_shortfall(gen, cands, projected: float) -> bool:
     from .governor import cover_admission_shortfall, shortfall_eviction_due
     from .memory import admission_slack_bytes
 
-    if not shortfall_eviction_due(gen):
+    if not shortfall_eviction_due(gen, [s[0] for s in cands]):
         return False
     return cover_admission_shortfall(
         gen, projected, admission_slack_bytes(gen, len(cands)),
@@ -256,7 +256,7 @@ def _evict_shortfall_held(gen, cands) -> bool:
     from .governor import shortfall_eviction_due
     from .memory import project_admission
 
-    if not shortfall_eviction_due(gen):
+    if not shortfall_eviction_due(gen, [s[0] for s in cands]):
         return False
     stamp = getattr(gen, "_kq_admit_last_projection", None)
     verdict = project_admission(gen, cands)

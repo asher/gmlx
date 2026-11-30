@@ -401,18 +401,19 @@ def _peer_bytes_held() -> bool:
             or cluster_memory.peer_pending_bytes() > 0)
 
 
-def shortfall_eviction_due(gen) -> bool:
-    """Whether ``cover_admission_shortfall`` may evict for a join now:
-    a governed batch with a prompt cache pool, a drafter's prefix layer or
-    peer bytes, in green or yellow, that has not just found them short; or
-    a join that waits for peer segments' teardowns. Orange and red own the
-    caches with their own rungs."""
+def shortfall_eviction_due(gen, uids=()) -> bool:
+    """Whether ``cover_admission_shortfall`` may evict for the join of
+    ``uids`` now: a governed batch with a prompt cache pool, a drafter's
+    prefix layer or peer bytes, in green or yellow, that has not just
+    found them short; or the join that waits for peer segments'
+    teardowns, with no retry back-off. Orange and red own the caches with
+    their own rungs."""
     if not governor_enabled():
         return False
     st = getattr(gen, "_kq_governor", None)
     if st is None or st.band > YELLOW:
         return False
-    if st.shortfall_pending is not None:
+    if _waits(st, uids):
         return True
     if (_shortfall_pool(gen) is None and _shortfall_spec(gen) is None
             and not _peer_bytes_held()):
@@ -440,12 +441,22 @@ def shortfall_join_queued(gen, queued) -> None:
         st.shortfall_pending = None
 
 
-def _landing(st: "_GovState") -> bool:
-    """Whether this pass is the first after the teardowns a join waits for
-    landed. The wait is that join's: the gate clears it once the join is
-    admitted or leaves the queue, so no other join's pass gets here."""
-    return (st.shortfall_pending is not None
-            and cluster_memory.peer_pending_bytes() == 0)
+def _waits(st: "_GovState", uids) -> bool:
+    """Whether the join of ``uids`` is the one that waits for peer
+    segments' teardowns: one with any of its rows, such as the rest of a
+    waiting join the defer ceiling admitted the head of. The gate clears
+    the wait once that join is admitted or leaves the queue; until then
+    another join can come first, as a row the tick guard requeues at the
+    head of the queue does, and it waits for nothing."""
+    flag = st.shortfall_pending
+    return flag is not None and not flag.isdisjoint(uids)
+
+
+def _landing(st: "_GovState", uids) -> bool:
+    """Whether this pass is the first of the waiting join, ``uids``, after
+    the teardowns it waits for landed. Another join's pass never lands:
+    nothing was evicted for it."""
+    return _waits(st, uids) and cluster_memory.peer_pending_bytes() == 0
 
 
 def cover_admission_shortfall(gen, projected: float, slack: float,
@@ -462,10 +473,10 @@ def cover_admission_shortfall(gen, projected: float, slack: float,
     Peer bytes still coming back count as freed. While any count toward
     the shortfall the join defers, with no retry back-off, and the first
     pass after they land measures it again."""
-    if not shortfall_eviction_due(gen):
+    if not shortfall_eviction_due(gen, uids):
         return False
     st = gen._kq_governor
-    if _landing(st):
+    if _landing(st, uids):
         st.shortfall_pending = None
         mx.clear_cache()
         left = _admission_shortfall(gen, st, projected)

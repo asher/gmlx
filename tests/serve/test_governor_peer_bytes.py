@@ -274,6 +274,54 @@ def test_the_wait_ends_with_its_join_and_the_next_join_starts_fresh(rig, route):
     assert g.admitted == [1]
 
 
+@pytest.mark.parametrize("band", ["green", "yellow"])
+def test_a_row_requeued_ahead_of_the_waiting_join_does_not_land(rig, band):
+    """Join 1 waits for the segment it took. Meanwhile the tick guard
+    requeues a row at the head of the queue, as ``_requeue`` does. The
+    teardown lands, and the next pass is that row's: nothing was evicted
+    for it, so it is a normal pass and defers. The join's own pass after
+    it lands, once the row has left."""
+    _, segs = _peers(rig, segs=(4,))
+    g, _ = _join(rig, 3, 1, segs=segs)
+    st = gov._state(g)
+    with _teardowns_held(rig.pool):
+        _pass(rig, g)
+        assert st.shortfall_pending == {1}
+        g._unprocessed_sequences[:0] = [_pending(7)]
+    if band == "yellow":
+        st.band = gov.YELLOW
+    _pass(rig, g)
+    assert g.admitted == [] and st.shortfall_pending == {1}
+    g._unprocessed_sequences.pop(0)           # its client went
+    _pass(rig, g)
+    assert g.admitted == [1] and st.shortfall_pending is None
+
+
+def test_the_rest_of_a_waiting_join_lands_after_the_ceiling_took_its_head(rig):
+    """A join of two rows waits for the segment it took. The defer
+    ceiling admits its head alone, and the wait stays the join's while its
+    second row is queued. The first pass after the teardown lands takes
+    that row with a later one: the room came back for its join, so the
+    pass lands and admits both."""
+    _, segs = _peers(rig, segs=(4,))
+    g, _ = _join(rig, 3, 1, segs=segs)
+    g.prefill_batch_size = 2
+    g._unprocessed_sequences.append(_pending(2))
+    st = gov._state(g)
+    rig.mp.setenv("GMLX_ADMIT_DEFER_MAX_S", "0.5")
+    with _teardowns_held(rig.pool):
+        _pass(rig, g)
+        assert g.admitted == [] and st.shortfall_pending == {1, 2}
+        rig.clock.advance(1.0)
+        _pass(rig, g)
+        rig.clock.advance(1.0)
+        _pass(rig, g)
+        assert g.admitted == [1] and st.shortfall_pending == {1, 2}
+        g._unprocessed_sequences.append(_pending(3))
+    _pass(rig, g)
+    assert g.admitted == [1, 2, 3] and st.shortfall_pending is None
+
+
 def test_a_shed_takes_peer_bytes_first_and_the_caches_only_the_rest(rig):
     """Half of 8 GB of registered caches is a need of 4 GB. The 1 GB
     snapshot and a 2 GB segment give 3 GB, the segment counted as freed
