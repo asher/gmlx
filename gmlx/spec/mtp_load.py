@@ -1706,6 +1706,24 @@ def _dflash2_row_floor(model_type) -> float:
     return min(max(float(floor), 0.0), 1.0)
 
 
+# DFly2 row cut on the drafter's confidence head (``conf_floor`` of
+# HyV4DFly2Drafter): rows stay while the product of the head's chances
+# holds at or above it. It takes the cut over the row floor, which stays
+# the cut of a drafter with no head.
+_DFLY2_CONF_FLOOR = {
+    "hy_v4": 0.5,
+}
+
+
+def _dfly2_conf_floor(model_type) -> float:
+    """GMLX_DFLY2_CONF_FLOOR, else the family's row, else 0 (no cut on the
+    head)."""
+    floor = env_float("GMLX_DFLY2_CONF_FLOOR", -1.0)
+    if floor < 0:
+        floor = _DFLY2_CONF_FLOOR.get(str(model_type), 0.0)
+    return min(max(float(floor), 0.0), 1.0)
+
+
 def _load_dflash2_drafter(
     draft_gguf_path: str,
     target,
@@ -2311,13 +2329,22 @@ def _load_hy_v4_dfly2_drafter(
         correction_size=int(shapes[corr][0]),
         native_block_size=native_total,
         block_size=block_total,
+        confidence_head=(
+            "model.dfly_layers.confidence_head.proj.weight" in arrays),
     ))
     split_rope = not bool(args.rope_traditional)
     drafter.row_floor = _dflash2_row_floor("hy_v4")
+    if drafter.config.confidence_head:
+        drafter.conf_floor = _dfly2_conf_floor("hy_v4")
+    if drafter.conf_floor:
+        cut = f"; confidence floor {drafter.conf_floor:g}"
+    elif drafter.row_floor:
+        cut = f"; row floor {drafter.row_floor:g}"
+    else:
+        cut = ""
     log(f"[mtp] drafter: hy_v4 dfly2 layers={n_layers} reads={kv_layers} "
         f"block_total={block_total} "
-        f"rope={'neox' if split_rope else 'interleaved'}"
-        + (f"; row floor {drafter.row_floor:g}" if drafter.row_floor else ""))
+        f"rope={'neox' if split_rope else 'interleaved'}" + cut)
     d_weights, d_meta = remap_dfly2_arrays(
         arrays, kquant_meta, args=args, n_layers=n_layers,
         split_rope=split_rope)

@@ -226,6 +226,43 @@ def test_a_deferred_cut_keeps_the_stash_of_the_kept_drafts_and_the_next_one():
     assert cut_stash.cut[0] == stash.cut[0]
 
 
+def _first_block(lm, drafter):
+    """The greedy block ``drafter`` drafts after a prefill, cut as it cuts."""
+    drafter.reset(_target(lm))
+    cache = lm.make_cache()
+    out = _prefill(lm, _prompt(lm), cache)
+    bonus = int(mx.argmax(out.logits[0, -1]).item())
+    return drafter.draft_block(bonus, out.hidden_states[-1][:, -1], cache,
+                               BLOCK, None, greedy=True)
+
+
+def test_the_confidence_head_cuts_where_its_product_falls_under_its_floor():
+    import dataclasses
+    import math
+
+    lm = _lm(seed=GREEDY_SEED)
+    drafter = _drafter(lm.args)
+    drafter.row_floor = CUT_FLOOR
+    # Every corrected row holds with chance 0.8: 0.8, 0.64 and 0.512 clear
+    # 0.5, and 0.41 does not.
+    drafter.confidence.weight = mx.zeros_like(drafter.confidence.weight)
+    drafter.confidence.bias = mx.array([math.log(0.8 / 0.2)])
+    drafter.conf_floor = 0.5
+    assert _first_block(lm, drafter).shape == (1, 3)
+
+    # With no head, the row floor cuts as it does with the head's floor off.
+    drafter.conf_floor = 0.0
+    pick_cut = _first_block(lm, drafter)
+    bare = HyV4DFly2Drafter(dataclasses.replace(
+        _config(lm.args), confidence_head=False))
+    bare.load_weights([(k, v) for k, v in tree_flatten(drafter.parameters())
+                       if not k.startswith("confidence.")])
+    bare.row_floor, bare.conf_floor = CUT_FLOOR, 0.5
+    assert "confidence" not in bare
+    assert pick_cut.shape[1] != 3
+    assert np.array_equal(np.array(_first_block(lm, bare)), np.array(pick_cut))
+
+
 @pytest.mark.parametrize("accepted", [0, 3, 6])
 @pytest.mark.parametrize("prompt_len", [3, 9])
 def test_a_rejected_verify_leaves_the_caches_of_the_accepted_prefix(
@@ -382,12 +419,14 @@ def test_a_neox_target_attends_as_the_file_s_interleaved_order():
     assert float(mx.abs(out[True] - out[False]).max()) < 1e-4
 
 
-def test_the_loader_builds_binds_and_drafts_from_a_gguf(tmp_path):
+@pytest.mark.parametrize("head", [True, False])
+def test_the_loader_builds_binds_and_drafts_from_a_gguf(tmp_path, head):
     import gguf
 
     from gmlx.spec.mtp_load import (
         _assistant_kind,
         _dflash2_row_floor,
+        _dfly2_conf_floor,
         _load_assistant_drafter,
     )
 
@@ -405,7 +444,8 @@ def test_the_loader_builds_binds_and_drafts_from_a_gguf(tmp_path):
     w.add_array(pre + "target_kv_layers", list(READS))
     w.add_array(pre + "target_index_layers", list(READS))
     for name, arr in _file_arrays(args, config).items():
-        w.add_tensor(name, np.array(arr))
+        if head or "confidence_head" not in name:
+            w.add_tensor(name, np.array(arr))
     w.write_header_to_file()
     w.write_kv_data_to_file()
     w.write_tensors_to_file()
@@ -425,6 +465,11 @@ def test_the_loader_builds_binds_and_drafts_from_a_gguf(tmp_path):
     assert lm.model.layer_tap == drafter._tap
     assert drafter.mtp_width_limit == 1
     assert drafter.row_floor == _dflash2_row_floor("hy_v4") > 0
+    # A file with the confidence head cuts on it; one without keeps the
+    # row floor.
+    assert drafter.config.confidence_head is head
+    assert drafter.conf_floor == (_dfly2_conf_floor("hy_v4") if head else 0)
+    assert _dfly2_conf_floor("hy_v4") > 0
 
     cache = lm.make_cache()
     _prefill(lm, _prompt(lm, 9), cache)

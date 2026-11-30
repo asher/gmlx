@@ -20,10 +20,13 @@ cache) and six copies of the mask token, at the anchor's position on.
   correction over ``concat[hidden_norm(h_j), embed_norm(E(prev))]``,
   where ``prev`` is the token the row before drew, and the target's head.
 
-A row floor (``row_floor``) keeps the leading drafts whose whole prefix
-the drafter gives at least that chance, so the verify skips rows it
-would most likely throw away; each verify row of Hy4 routes its own
-experts. The cut can be left to the engine (``defer_cut``).
+A row cut keeps the leading drafts the drafter expects to hold, so the
+verify skips rows it would most likely throw away; each verify row of
+Hy4 routes its own experts. With ``conf_floor`` set, the cut keeps rows
+while the product of the trained confidence head's chances, one per
+corrected row, stays at or above it. Else ``row_floor`` cuts on the
+product of the pick probabilities. The first draft always stays, and the
+cut can be left to the engine (``defer_cut``).
 
 The rope rows of the file are in the interleaved (HF) order. A target
 whose rope runs NeoX halves (the VL conversion) gets the drafter's rows
@@ -67,6 +70,8 @@ class HyV4DFly2Config:
     correction_size: int = 6144
     native_block_size: int = 7
     block_size: int = 7
+    # The file carries the confidence head: one logit per corrected row.
+    confidence_head: bool = True
 
 
 def target_rows(entry, idx: mx.array, rank: int):
@@ -223,7 +228,8 @@ class HyV4DFly2Drafter(nn.Module):
         self.norm = nn.RMSNorm(hidden, eps=eps)
         self.fusion = MTPFusion(hidden, eps)
         self.correction = HiddenCorrection(hidden, config.correction_size, eps)
-        self.confidence = nn.Linear(hidden, 1, bias=True)
+        if config.confidence_head:
+            self.confidence = nn.Linear(hidden, 1, bias=True)
         n = int(config.native_block_size)
         causal = mx.triu(mx.full((n, n), _NEG, dtype=mx.float32), k=1)
         object.__setattr__(self, "_causal", causal)
@@ -236,8 +242,11 @@ class HyV4DFly2Drafter(nn.Module):
         # call) from the last target forward; layer 0's entry carries the
         # walk. Weak, so a finished request's cache is not kept.
         object.__setattr__(self, "_reads", {})
-        # 0 keeps every draft; the loader sets the target family's floor.
+        # 0 keeps every draft; the loader sets the target family's floors.
+        # A confidence floor, with the head, takes the cut over the row
+        # floor.
         object.__setattr__(self, "row_floor", 0.0)
+        object.__setattr__(self, "conf_floor", 0.0)
         # (keep count, stash, block) of a defer_cut block, until applied.
         object.__setattr__(self, "_pending_cut", None)
         self.accept_lens: List[float] = []
@@ -357,20 +366,38 @@ class HyV4DFly2Drafter(nn.Module):
             x = layer(x, ctx, self._rope, offset, self._causal)
         return self.norm(x)
 
-    def chain(self, h: mx.array, anchor_tok: mx.array, n: int, pick):
-        """Logits [n, vocab] of draft rows 1..n and the tokens [n] ``pick``
+    def chain(self, h: mx.array, anchor_tok: mx.array, n: int, pick,
+              confidence: bool = False):
+        """Logits [n, vocab] of draft rows 1..n, the tokens [n] ``pick``
         draws from them, each row corrected on the token the row before
-        drew."""
+        drew, and with ``confidence`` the head's logits [n] on the
+        corrected rows (else None)."""
         prev = anchor_tok.reshape(1, 1).astype(mx.int32)
-        rows, toks = [], []
+        rows, toks, confs = [], [], []
         for j in range(1, n + 1):
             c = self.correction(h[:, j:j + 1], self._embed(prev))
+            if confidence:
+                confs.append(
+                    self.confidence(c).reshape(-1)[:1].astype(mx.float32))
             logits = self._lm_head_fn(c).reshape(1, -1).astype(mx.float32)
             tok = pick(logits).reshape(1)
             rows.append(logits[0])
             toks.append(tok)
             prev = tok.reshape(1, 1).astype(mx.int32)
-        return mx.stack(rows), mx.concatenate(toks)
+        return (mx.stack(rows), mx.concatenate(toks),
+                mx.concatenate(confs) if confidence else None)
+
+    def _cut_floor(self, sampled_logs: bool) -> tuple:
+        """``(floor, on the confidence head)`` of this round's row cut; a
+        floor of 0 keeps every draft."""
+        if sampled_logs:
+            # The sampled walk behind the p/q and top-2 logs has no test of
+            # a cut draft, so a cut there would bias the token at the cut.
+            return 0.0, False
+        conf = float(self.conf_floor or 0.0)
+        if conf > 0 and "confidence" in self:
+            return conf, True
+        return float(self.row_floor or 0.0), False
 
     def draft_block(
         self,
@@ -385,9 +412,10 @@ class HyV4DFly2Drafter(nn.Module):
         defer_cut: bool = False,
     ) -> mx.array:
         """One round: the block through the layers, then the corrected
-        head over the first ``block_size - 1`` draft rows, cut at the row
-        floor. ``defer_cut`` returns the whole block unevaluated and leaves
-        the cut to the caller (``pending_row_cut``, ``apply_row_cut``)."""
+        head over the first ``block_size - 1`` draft rows, cut at the
+        confidence or row floor. ``defer_cut`` returns the whole block
+        unevaluated and leaves the cut to the caller (``pending_row_cut``,
+        ``apply_row_cut``)."""
         del cache
         object.__setattr__(self, "_pending_cut", None)
         if stash is not None:
@@ -407,9 +435,12 @@ class HyV4DFly2Drafter(nn.Module):
                               anchor + self._rope_delta())
         mx.async_eval(h)
         vocab = int(self.config.text.vocab_size)
+        floor, on_conf = self._cut_floor(
+            not greedy and stash is not None
+            and (stash.pq is not None or stash.top2 is not None))
         if greedy:
-            rows, toks = self.chain(h, anchor_tok, n,
-                                    lambda r: mx.argmax(r, axis=-1))
+            rows, toks, conf = self.chain(
+                h, anchor_tok, n, lambda r: mx.argmax(r, axis=-1), on_conf)
             if stash is not None:
                 draw_rows(rows, None, vocab=vocab, greedy=True,
                           sampler=sampler, stash=stash)
@@ -418,19 +449,18 @@ class HyV4DFly2Drafter(nn.Module):
                 return draw_rows(row, None, vocab=vocab, greedy=False,
                                  sampler=sampler, stash=stash)[0]
 
-            rows, toks = self.chain(h, anchor_tok, n, draw)
+            rows, toks, conf = self.chain(h, anchor_tok, n, draw, on_conf)
         out = toks[None].astype(token_dtype)
-        floor = float(self.row_floor or 0.0)
-        if not greedy and stash is not None and (stash.pq is not None
-                                                 or stash.top2 is not None):
-            # The sampled walk behind the p/q and top-2 logs has no test of
-            # a cut draft, so a cut there would bias the token at the cut.
-            floor = 0.0
         if floor <= 0:
             return out
-        picked = mx.take_along_axis(rows, toks.astype(mx.int32)[:, None],
-                                    axis=-1)[:, 0]
-        keep = rows_over_floor(picked - mx.logsumexp(rows, axis=-1), floor)
+        if on_conf:
+            # Each row's chance to hold, as the head's log-sigmoid.
+            lp = -mx.logaddexp(0.0, -conf)
+        else:
+            picked = mx.take_along_axis(
+                rows, toks.astype(mx.int32)[:, None], axis=-1)[:, 0]
+            lp = picked - mx.logsumexp(rows, axis=-1)
+        keep = rows_over_floor(lp, floor)
         if defer_cut:
             mx.async_eval(out, keep)
             object.__setattr__(self, "_pending_cut", (keep, stash, out))
