@@ -88,19 +88,26 @@ class _Segments:
         """Under _lock: the busy segments a load of ``incoming`` bytes must
         drain, each marked ``draining``. The walk is the evictors': the
         idle entries ``_evict_for_room`` takes, in its order, under the
-        same ``_over_capacity``; then the busy segments, least recently
-        used first, until the load fits. Empty, with none marked, when
-        the idle entries make the room or the busy segments cannot."""
+        same ``_over_capacity``, and a load the pool empties for fits, as
+        it loads alone there; then the busy segments, least recently used
+        first, which among busy ones is the one busy the longest, until
+        the load fits.
+        Empty, with none marked, when the idle entries make the room or
+        the busy segments cannot."""
         held = self._resident_bytes()
         count = len(self._entries)
+
+        def fits() -> bool:
+            return count == 0 or not self._over_capacity(incoming, held, count)
+
         for e in sorted((e for e in self._entries.values()
                          if not e.pinned and e.busy == 0),
                         key=_victim_order):
-            if not self._over_capacity(incoming, held, count):
+            if fits():
                 return []
             held -= self._entry_bytes(e)
             count -= 1
-        if not self._over_capacity(incoming, held, count):
+        if fits():
             return []
         drain = []
         for e in sorted((e for e in self._entries.values()
@@ -109,7 +116,7 @@ class _Segments:
             drain.append(e)
             held -= self._entry_bytes(e)
             count -= 1
-            if not self._over_capacity(incoming, held, count):
+            if fits():
                 break
         else:
             return []

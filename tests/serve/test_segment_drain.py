@@ -145,6 +145,28 @@ def test_drain_and_eviction_agree_on_fit(bound, monkeypatch, caplog):
 
 
 @pytest.mark.parametrize("streamed", [False, True])
+def test_a_load_over_the_budget_on_its_own_drains_and_then_loads_alone(
+        streamed, monkeypatch, caplog):
+    """A load over the budget on its own loads alone in an empty pool
+    today. Beside a busy segment it drains it, as the eviction then
+    empties the pool for it, and loads alone once it goes: no overcommit
+    and no retry 503."""
+    _same_price(monkeypatch)
+    _, pool, _ = make_pool(10, {"/big.gguf": 12})
+    pool.drain_wait_s = WAIT_S
+    seg, live = _busy(pool, "/s.gguf", 3)
+    spec = SimpleNamespace(stream="experts") if streamed else None
+    marked = _on(pool, "draining")
+    t, box = _in_thread(lambda: pool.acquire("/big.gguf", None, "auto", build_spec=spec))
+    assert marked.wait(WAIT_S) and seg.draining
+    _op(seg, Op.CACHE_FREE, [live])
+    t.join(WAIT_S)
+    assert not t.is_alive() and "error" not in box
+    assert resident(pool) == {"/big.gguf"} and "will exceed" not in caplog.text
+    pool.release(box["out"])
+
+
+@pytest.mark.parametrize("streamed", [False, True])
 def test_past_the_drain_wait_a_load_gets_todays_answer_and_a_retry_finds_the_room(
         streamed, monkeypatch, caplog):
     """A streamed load gets the retry 503 and a resident one goes over the
