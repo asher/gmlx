@@ -8,7 +8,7 @@ import time
 
 import pytest
 
-from gmlx.cluster import pairing
+from gmlx.cluster import identity, pairing
 from gmlx.cluster.errors import ClusterRemoteError, Status
 from gmlx.cluster.link import pair_with
 from gmlx.cluster.listener import LOOPBACK
@@ -71,6 +71,34 @@ def test_a_wrong_code_pairs_nothing(make_node):
     with pytest.raises(ClusterRemoteError, match="does not match") as e:
         pair_with(TcpTransport(), LOOPBACK, lst.port, "K7QD2MX9PV", mine=a.mine())
     assert e.value.status == Status.E_AUTH
+    assert not lst.paired.is_set()
+    assert b.home.peers() == [] and a.home.peers() == []
+
+
+@pytest.mark.parametrize("refuser", ["joiner", "waiting"])
+def test_a_pairing_either_side_refuses_is_stored_on_neither(make_node, monkeypatch,
+                                                            refuser):
+    """The joiner checks the waiting Mac's node fields first, and the
+    waiting Mac stores the pairing only once its own check of the joiner's
+    has passed too."""
+    a, b = make_node("alpha"), make_node("beta")
+    lst = b.listen()
+    lst.expect_pairing(pairing.pair_key("K7QD2MX9PT", b.home.node_id()), time.time() + 600)
+    if refuser == "joiner":
+        real = a.mine
+        monkeypatch.setattr(a, "mine", lambda port=0: {**real(port), "gmlx": "other"})
+    else:
+        real_check = identity.version_refusal
+
+        def check(mine, theirs, **kw):
+            if mine.get("name") == "beta":
+                return Status.E_SKEW, "beta refuses alpha"
+            return real_check(mine, theirs, **kw)
+        monkeypatch.setattr(identity, "version_refusal", check)
+    with pytest.raises(ClusterRemoteError) as e:
+        pair_with(TcpTransport(), LOOPBACK, lst.port, "K7QD2MX9PT", mine=a.mine())
+    assert e.value.status == (Status.E_VERSION if refuser == "joiner" else Status.E_SKEW)
+    b.settle()
     assert not lst.paired.is_set()
     assert b.home.peers() == [] and a.home.peers() == []
 

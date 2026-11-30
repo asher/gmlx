@@ -15,10 +15,12 @@ import pytest
 
 from gmlx.cluster import identity, pairing
 from gmlx.cluster import protocol as P
+from gmlx.cluster import listener as listener_mod
 from gmlx.cluster import transport
 from gmlx.cluster.errors import ClusterFrameTooLarge, ClusterLinkError, ClusterProtocolError, \
     ClusterRemoteError, Status
 from gmlx.cluster.link import Deadline, Link, Timeouts, _Clock, deadline_for, open_link
+from gmlx.cluster.listener import LOOPBACK
 from gmlx.cluster.protocol import Flag, Op
 from gmlx.cluster.transport import Conn, TcpConn, Transport
 
@@ -607,3 +609,29 @@ def test_a_drained_payload_that_stops_fails_at_the_stall_limit(nodes, caplog, mo
     assert not [r for r in caplog.records if "E_MEMORY" in r.getMessage()]
     link.close()
 
+
+def test_listeners_start_on_random_epochs(make_node):
+    starts = {listener_mod.Listener(make_node(f"n{i}").home, name=f"n{i}", port=0,
+                                    addresses=[LOOPBACK])._epoch for i in range(4)}
+    assert len(starts) > 1
+
+
+def test_only_a_proved_handshake_takes_an_epoch(nodes, make_node):
+    a, b = nodes
+    before = b.listener._epoch
+    c = make_node("gamma")
+    c.home.add_peer(a.home.find("beta"))
+    with pytest.raises(ClusterRemoteError, match="not paired"):
+        c.link_to(b)
+    rec = a.home.find("beta")
+    good = rec.key
+    rec.key = "11" * 32
+    a.home.add_peer(rec)
+    with pytest.raises(ClusterRemoteError, match="key does not match"):
+        a.link_to(b)
+    rec.key = good
+    a.home.add_peer(rec)
+    b.settle()
+    link = a.link_to(b)
+    assert link.epoch == before % 0xFFFF + 1
+    link.bye()

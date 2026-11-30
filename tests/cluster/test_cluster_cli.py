@@ -296,6 +296,66 @@ def test_pair_against_a_rogue_peer_prints_one_line(make_node, monkeypatch, tmp_p
     assert a.home.peers() == []
 
 
+_DIRTY = {"chip": "M\x1b[2J9", "gmlx": "1\n2"}
+
+
+def _proving_rogue(key: bytes, stat: bool) -> "_Rogue":
+    """A peer that holds ``key`` and passes the handshake, and whose node
+    fields and STAT carry control characters."""
+    seen = {}
+
+    def hello(req):
+        seen.update(req.meta)
+        return _hello_reply()(req)
+
+    def auth(req):
+        mac = pairing.proof(key, "server", seen["nonce"], "0" * 64, seen["node_id"], "b" * 32)
+        node = {**identity.node_fields(identity.node_info("b" * 32, "beta")),
+                "chip": _DIRTY["chip"]}
+        return P.to_bytes(req.reply(meta={"mac": mac, "node": node}, aux=1))
+
+    replies = [hello, auth, lambda req: P.to_bytes(req.reply())]
+    if stat:
+        replies += [lambda req: P.to_bytes(req.reply()),
+                    lambda req: P.to_bytes(req.reply(meta={"name": "beta", "ram": 8 << 30,
+                                                           **_DIRTY}))]
+    return _Rogue(replies)
+
+
+def test_status_prints_a_peer_s_stat_on_one_printable_line(make_node, monkeypatch,
+                                                           tmp_path, capsys):
+    a = make_node("alpha")
+    rogue = _proving_rogue(bytes(32), stat=True)
+    a.home.add_peer(pairing.PeerRecord(node_id="b" * 32, name="beta", key="00" * 32,
+                                       host="127.0.0.1", port=rogue.port))
+    _as(monkeypatch, a)
+    try:
+        assert cli.cmd_cluster(["status", "--config", _config(tmp_path)]) == 0
+    finally:
+        rogue.close()
+    out, err = capsys.readouterr()
+    assert err == "" and _printable(out)
+    (line,) = [ln for ln in out.splitlines() if ln.lstrip().startswith("beta ")]
+    assert re.search(r"beta .* up, .*M\\x1b\[2J9.*gmlx 1\\n2$", line)
+
+
+def test_pair_prints_a_peer_s_node_fields_on_one_printable_line(make_node, monkeypatch,
+                                                                tmp_path, capsys):
+    a = make_node("alpha")
+    code = "K7QD2MX9PT"
+    rogue = _proving_rogue(pairing.pair_key(code, "b" * 32), stat=False)
+    _as(monkeypatch, a)
+    try:
+        assert cli.cmd_cluster(["pair", code, "--host", "127.0.0.1", "--port",
+                                str(rogue.port), "--config", _config(tmp_path)]) == 0
+    finally:
+        rogue.close()
+    out, err = capsys.readouterr()
+    assert err == "" and _printable(out)
+    (line,) = out.splitlines()
+    assert line.startswith("paired with beta (M\\x1b[2J9, ")
+    assert [p.node_id for p in a.home.peers()] == ["b" * 32]
+
 
 def test_remove_forgets_a_peer(nodes, monkeypatch, capsys):
     a, _ = nodes

@@ -19,8 +19,8 @@ from gmlx.cluster import listener as listener_mod
 from gmlx.cluster import protocol as P
 from gmlx.cluster.errors import ClusterLinkError, ClusterRemoteError, Status
 from gmlx.cluster.link import Link
-from gmlx.cluster.listener import LOOPBACK, PREAUTH_MAX, Listener, bind_addresses, \
-    bind_targets
+from gmlx.cluster.listener import LOOPBACK, PREAUTH_MAX, PREAUTH_PER_SOURCE, Listener, \
+    bind_addresses, bind_targets
 from gmlx.cluster.transport import IP_BOUND_IF, IPV6_BOUND_IF, ServerSocket, \
     TcpServerSocket, TcpTransport, Transport
 
@@ -384,20 +384,110 @@ def test_malformed_input_after_auth_logs_one_line(nodes, caplog, name):
     again.bye()
 
 
-def test_connections_past_the_handshake_cap_are_closed_at_accept(nodes, caplog,
-                                                                  monkeypatch):
+def _hold(port, n):
+    return [_Raw(port) for _ in range(n)]
+
+
+def _is_open(raw) -> bool:
+    """True while the listener holds ``raw`` open; it has sent nothing."""
+    raw.s.setblocking(False)
+    try:
+        raw.s.recv(1)
+    except BlockingIOError:
+        return True
+    finally:
+        raw.s.settimeout(30)
+    return False
+
+
+def _drop_lines(records):
+    return [r.getMessage() for r in records if "waiting in the handshake" in r.getMessage()]
+
+
+def test_idle_sockets_from_one_address_never_hold_the_port(nodes, caplog, monkeypatch):
     a, b = nodes
     monkeypatch.setattr(listener_mod, "CONTROL_TIMEOUT_S", 60.0)
-    held = [_Raw(b.listener.port) for _ in range(PREAUTH_MAX)]
     with caplog.at_level(logging.WARNING, logger="gmlx.cluster.listener"):
-        extra = _Raw(b.listener.port)
-        extra.wait_closed()
-        extra.close()
-        assert any("others are in the handshake" in r.getMessage()
-                   for r in caplog.records)
+        held = _hold(b.listener.port, PREAUTH_MAX)
+        link = a.link_to(b)
+        assert link.ping() >= 0
+        link.bye()
+        for r in held[:PREAUTH_MAX - PREAUTH_PER_SOURCE]:
+            r.wait_closed()
         for r in held:
             r.close()
         b.settle()
+    (line,) = _drop_lines(caplog.records)
+    assert line.startswith("cluster: closed 1 connection waiting in the handshake")
+    # A closed connection logs nothing of its own; the one still waiting
+    # when the test hung up does.
+    assert len([r for r in caplog.records if "dropped a connection" in r.getMessage()]) == 1
+
+
+def test_a_full_handshake_table_closes_its_oldest(nodes, monkeypatch):
+    a, b = nodes
+    monkeypatch.setattr(listener_mod, "CONTROL_TIMEOUT_S", 60.0)
+    monkeypatch.setattr(listener_mod, "PREAUTH_PER_SOURCE", PREAUTH_MAX)
+    held = _hold(b.listener.port, PREAUTH_MAX + 1)
+    try:
+        held[0].wait_closed()
+        assert all(_is_open(r) for r in held[1:])
+        link = a.link_to(b)
+        assert link.ping() >= 0
+        link.bye()
+        held[1].wait_closed()
+    finally:
+        for r in held:
+            r.close()
+    b.settle()
+
+
+def test_handshake_closes_log_one_line_per_interval_with_a_count(nodes, caplog,
+                                                                 monkeypatch):
+    a, b = nodes
+    monkeypatch.setattr(listener_mod, "CONTROL_TIMEOUT_S", 60.0)
+    now = [1000.0]
+    b.listener.clock = lambda: now[0]
+    port = b.listener.port
+    with caplog.at_level(logging.WARNING, logger="gmlx.cluster.listener"):
+        held = _hold(port, PREAUTH_PER_SOURCE)
+        for i in range(3):
+            held.append(_Raw(port))
+            held[i].wait_closed()
+        now[0] += listener_mod.DROP_LOG_EVERY_S
+        held.append(_Raw(port))
+        held[3].wait_closed()
+        for r in held:
+            r.close()
+        b.settle()
+    lines = _drop_lines(caplog.records)
+    assert [ln.split(" waiting")[0] for ln in lines] == [
+        "cluster: closed 1 connection", "cluster: closed 3 connections"]
+    assert all(ln.isprintable() for ln in lines)
+
+
+def test_a_connection_with_no_thread_to_serve_it_gives_its_slot_back(nodes, caplog,
+                                                                     monkeypatch):
+    a, b = nodes
+    lst = b.listener
+    real = lst._start_thread
+    failed = []
+
+    def start_once(t):
+        if not failed:
+            failed.append(t)
+            raise RuntimeError("can't start new thread")
+        real(t)
+    monkeypatch.setattr(lst, "_start_thread", start_once)
+    b.settle()
+    with caplog.at_level(logging.WARNING, logger="gmlx.cluster.listener"):
+        raw = _Raw(lst.port)
+        raw.wait_closed()
+        raw.close()
+    (line,) = _drop_lines(caplog.records)
+    assert "no thread to serve it" in line
+    with lst._conns_lock:
+        assert lst._preauth == {} and lst._conns == {}
     link = a.link_to(b)
     assert link.ping() >= 0
     link.bye()

@@ -8,11 +8,12 @@ file ops stay alive while CONTINUE frames show new bytes or a new state, up
 to a total cap; a FORWARD has a hard cap on its total time.
 
 :func:`open_link` connects and runs the handshake: HELLO both ways with the
-node ids and nonces, AUTH both ways, where each side proves the pairing key
-with an HMAC over both nonces and both node ids, then a second AUTH that
-carries each side's versions, source hash, chip and RAM, checked on both
-sides. Nothing about a node beyond its id and name crosses before both
-sides have proved the key.
+node ids and nonces, then AUTH, where each side proves the pairing key
+with an HMAC over both nonces and both node ids. The listener's proof
+comes with its versions, source hash, chip and RAM and the link epoch;
+the client checks them and sends its own in a second AUTH, which the
+listener checks. A node sends nothing about itself beyond its id and
+name to a peer that has not proved the key.
 """
 from __future__ import annotations
 
@@ -316,14 +317,16 @@ def _hello(conn: Conn, mine: dict, *, peer: str, purpose: str) -> tuple[Link, di
         link.close("a HELLO reply without a nonce or node id")
         raise ClusterProtocolError(f"{peer}: the HELLO reply has no valid nonce or node id",
                                    peer=peer)
-    link.epoch = int(reply.aux) & 0xFFFF
     link.remote = dict(theirs)
     return link, theirs, nonce_c
 
 
 def _auth(link: Link, key: bytes, mine: dict, theirs: dict, nonce_c: str) -> dict:
-    """Prove the key both ways, then trade node fields, each side sending
-    its own only once the other has proved the key. Returns the peer's."""
+    """Prove the key both ways and trade node fields, each side sending its
+    own only to a peer that has proved the key. The peer's come with its
+    proof; this side checks them, and sends its own only when it takes
+    them, so the peer never stores a pairing this side refused. Returns
+    the peer's node fields."""
     nonce_s = theirs["nonce"]
     id_c, id_s = mine["node_id"], theirs["node_id"]
     reply = link.request(Op.AUTH, meta={"mac": pairing.proof(key, "client", nonce_c, nonce_s,
@@ -334,16 +337,17 @@ def _auth(link: Link, key: bytes, mine: dict, theirs: dict, nonce_c: str) -> dic
         link.close("the peer did not prove the pairing key")
         raise ClusterRemoteError(Status.E_AUTH, "the peer did not prove the pairing key; "
                                  "pair the two Macs again", peer=link.peer)
-    reply = link.request(Op.AUTH, meta={"node": identity.node_fields(mine)}, preauth=True)
     node = identity.peer_node_fields(reply.meta)
     if node is None:
-        link.close("no node fields after AUTH")
-        raise ClusterProtocolError(f"{link.peer}: the peer sent no node fields after AUTH",
-                                   peer=link.peer)
+        link.close("no node fields with the proof")
+        raise ClusterProtocolError(f"{link.peer}: the peer sent no node fields with its "
+                                   "proof", peer=link.peer)
     refusal = identity.version_refusal(mine, {**theirs, **node})
     if refusal is not None:
         link.close(refusal[1])
         raise ClusterRemoteError(refusal[0], refusal[1], peer=link.peer)
+    link.epoch = int(reply.aux) & 0xFFFF
+    link.request(Op.AUTH, meta={"node": identity.node_fields(mine)}, preauth=True)
     link.remote.update(node)
     return node
 
