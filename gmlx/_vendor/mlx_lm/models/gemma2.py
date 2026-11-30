@@ -6,7 +6,11 @@ from typing import Any, Optional
 import mlx.core as mx
 import mlx.nn as nn
 
-from gmlx.cache.attention import align_attention_mask_to_scores
+from gmlx.cache.attention import (
+    align_attention_mask_to_scores,
+    dequantized_kv,
+    takes_prefill_route,
+)
 
 from .base import BaseModelArgs, create_attention_mask
 
@@ -41,9 +45,10 @@ class RMSNorm(nn.Module):
 
 def _affine_state(cache, keys) -> bool:
     # gmlx: a uniform quantized cache returns (packed, scales, biases)
-    # tuples. The scores and the output read them in place through
-    # quantized_matmul, as the quantized SDPA of other families does, with
-    # the softcap between the two.
+    # tuples. Below the prefill width the scores and the output read them
+    # in place through quantized_matmul, as the quantized SDPA of other
+    # families does, with the softcap between the two; from it up they
+    # are dequantized once, by the same switch (takes_prefill_route).
     return type(keys) in (tuple, list) and hasattr(cache, "bits")
 
 
@@ -95,7 +100,12 @@ class Attention(nn.Module):
             keys = self.rope(keys, offset=cache.offset)
             keys, values = cache.update_and_fetch(keys, values)
             packed = _affine_state(cache, keys)
-            if not packed:
+            if packed and takes_prefill_route(L):
+                keys, values = dequantized_kv(
+                    keys, values, cache.group_size, cache.bits
+                )
+                packed = False
+            elif not packed:
                 keys, values = _plain_kv(cache, keys, values)
         else:
             packed = False
