@@ -357,6 +357,54 @@ print(mx.config.get("MLX_SDPA_PAD_HEAD_DIM", 1))  # 0: a 1024-patch call now run
   bits of a process whose first call is that call. `tests/upstream/test_sdpa_pad_pin.py` checks
   the pin, the calls the seam pads and a key the user set, on any device.
 
+## The GPU backward of attention with sinks raises when the sinks take no gradient
+
+- Dependency: mlx 0.32.5, GPU streams, measured. mlx 0.32.3 runs its unfused backward for every
+  call with sinks, and the same 32 shapes pass on it.
+- Affected: a gradient through `mx.fast.scaled_dot_product_attention` with `sinks` on a shape the
+  fused kernel takes (more than 8 queries of head dim 64, 72, 80, 96, 128, 192 or 256, no array
+  mask, no window), in float32, float16 or bfloat16, when no gradient of the sinks is asked for.
+  Frozen sinks, as in an adapter trained on base weights, are that case.
+- What goes wrong: under a gradient, mlx 0.32.5 takes its fused forward with a logsumexp output
+  and its fused backward whenever the dtype and the stream allow it. The fused backward has no
+  sinks, and the evaluation raises `[ScaledDotProductAttentionVJP] NYI: attention sinks`.
+- Not affected: a gradient of the sinks, which mlx sends to its unfused backward; calls with an
+  array mask or a window; head dims without a fused kernel, such as 16; the CPU; calls outside a
+  gradient.
+
+Smallest repro (a GPU stream):
+
+```python
+import mlx.core as mx
+
+q = mx.random.normal((1, 4, 12, 64))
+k = mx.random.normal((1, 2, 12, 64))
+v = mx.random.normal((1, 2, 12, 64))
+sinks = mx.zeros((4,))
+
+def f(q):
+    return mx.fast.scaled_dot_product_attention(
+        q, k, v, scale=0.125, mask="causal", sinks=sinks).sum()
+
+mx.eval(mx.grad(f)(q))  # RuntimeError: [ScaledDotProductAttentionVJP] NYI: attention sinks
+```
+
+- Where gmlx meets it: `gmlx train` and `gmlx distill train` on a model with sinks. A flint or
+  gpt-oss step raised on the GPU. DeepSeek-V4.1 and MiMo-V2-Flash reach attention through the
+  same module helper as those two. Inkling 2, Hy-V4 and Hy-V4-Flash pass an array mask with their
+  sinks, which mlx sends to its unfused path under a gradient.
+- Guard: `install_training_attention` in `gmlx/tune/attention.py`, the training scope that
+  already takes the `scaled_dot_product_attention` helper of each model module. A training call
+  with sinks goes to `unfused_attention`, the unfused attention of mlx written out in ops, whose
+  gradient autodiff takes, as mlx 0.32.3 did for these calls. It does with
+  `GMLX_TRAIN_BLOCKED_ATTN=0` too. Calls with a cache or in eval mode go to the helper as before.
+- Test: `tests/tune/test_training_sinks.py` takes a training step of a two layer gpt-oss with
+  frozen sinks of head dim 64 on the GPU under the scope and holds its gradients to the step on
+  the CPU; without the routing the step raises. `tests/tune/test_training_step.py` trains flint
+  end to end, which raised the same way. `tests/tune/test_attention.py` holds `unfused_attention`
+  to the unfused path of mlx on the CPU for every mask form and grouped heads, gradients of q, k,
+  v and the sinks included.
+
 ## The diffusers single-file loader leaves a BF16 tensor outside a linear layer undecoded
 
 - Dependency: diffusers at e0abab83, the revision the image reference scripts under

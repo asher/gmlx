@@ -18,7 +18,11 @@ exceeds the query length), a boolean array or an additive array whose
 last two axes are ``[T_q, T_k]`` with leading axes that broadcast against
 ``[B, H_q]``. An additive mask is a differentiable input: MLA models pass
 positional scores that depend on parameters as the mask.
-Attention sinks are not supported here and fall through to MLX.
+
+Attention sinks are not supported by ``blocked_attention``. A training call
+with sinks takes ``unfused_attention``, MLX's unfused ops written out, so
+its gradient is autodiff of those ops. MLX 0.32.5 picks its fused GPU
+backward by dtype alone, and that backward raises on sinks.
 """
 from __future__ import annotations
 
@@ -178,14 +182,57 @@ def blocked_attention(queries, keys, values, *, scale: float, mask=None,
     return out
 
 
+def unfused_attention(queries, keys, values, *, scale: float, mask=None,
+                      sinks=None):
+    """MLX's unfused ``scaled_dot_product_attention`` in ops: the scale on
+    the queries, scores in the input dtype, the mask, the sink logit of
+    each head as a first column, a precise softmax, the sink column
+    dropped before the value matmul. Masks as ``blocked_attention`` takes
+    them; ``sinks`` is ``[H_q]``. The whole ``[B, H, T_q, T_k]`` softmax
+    stays on the gradient tape, as on MLX's own unfused path."""
+    B, Hq, Tq, _ = queries.shape
+    Hkv, Tk = keys.shape[1], keys.shape[2]
+    rep = Hq // Hkv
+    dtype = queries.dtype
+    q = mx.array(scale, dtype) * queries
+    k = keys.astype(dtype)
+    v = values.astype(dtype)
+    if rep > 1:
+        q = q.reshape(B, Hkv, rep, Tq, q.shape[-1])
+        k = k[:, :, None]
+        v = v[:, :, None]
+    s = mx.matmul(q, k.swapaxes(-1, -2))
+    low = mx.array(mx.finfo(s.dtype).min, s.dtype)
+    if isinstance(mask, str):
+        if mask != "causal":
+            raise ValueError(f"unfused_attention: unsupported mask {mask!r}")
+        rows = mx.arange(Tk - Tq, Tk)[:, None]
+        s = mx.where(rows >= mx.arange(Tk)[None, :], s, low)
+    elif mask is not None:
+        m = mx.broadcast_to(mask, (B, Hq, Tq, Tk))
+        if rep > 1:
+            m = m.reshape(B, Hkv, rep, Tq, Tk)
+        s = mx.where(m, s, low) if m.dtype == mx.bool_ else s + m.astype(dtype)
+    if sinks is not None:
+        lead = (1, Hkv, rep, 1, 1) if rep > 1 else (1, Hq, 1, 1)
+        col = mx.broadcast_to(sinks.astype(dtype).reshape(lead), s.shape[:-1] + (1,))
+        s = mx.concatenate([col, s], axis=-1)
+    p = mx.softmax(s, axis=-1, precise=True)
+    if sinks is not None:
+        p = p[..., 1:]
+    out = mx.matmul(p, v)
+    return out.reshape(B, Hq, Tq, v.shape[-1]) if rep > 1 else out
+
+
 def install_training_attention(model, *, block: int = _BLOCK):
     """Route every attention call of ``model`` to ``blocked_attention``
     while ``model.training`` is set. Patches the ``scaled_dot_product_attention``
     global in each module that defines one of the model's layer classes
     (the mlx-lm and mlx-vlm seam every stock attention calls) and returns
-    a function that restores them. Calls with a cache or attention sinks,
-    made while the model is in eval mode or made with
-    ``GMLX_TRAIN_BLOCKED_ATTN=0``, take the original path.
+    a function that restores them. A training call with attention sinks
+    takes ``unfused_attention`` instead, with ``GMLX_TRAIN_BLOCKED_ATTN=0``
+    too. Calls with a cache, made while the model is in eval mode or made
+    with ``GMLX_TRAIN_BLOCKED_ATTN=0`` without sinks, take the original path.
 
     The restore takes out each layer that is still on top. A layer that
     another installer wrapped since stays under that wrap, spent: it drops
@@ -210,11 +257,14 @@ def install_training_attention(model, *, block: int = _BLOCK):
                      sinks=None, **kw):
                 trained = live.get("model")
                 if (trained is not None and trained.training and cache is None
-                        and sinks is None and not kw and scale is not None
-                        and isinstance(keys, mx.array)
-                        and env_bool("GMLX_TRAIN_BLOCKED_ATTN", True)):
-                    return blocked_attention(queries, keys, values, scale=scale,
-                                             mask=mask, block=block)
+                        and not kw and scale is not None
+                        and isinstance(keys, mx.array)):
+                    if sinks is not None:
+                        return unfused_attention(queries, keys, values, scale=scale,
+                                                 mask=mask, sinks=sinks)
+                    if env_bool("GMLX_TRAIN_BLOCKED_ATTN", True):
+                        return blocked_attention(queries, keys, values, scale=scale,
+                                                 mask=mask, block=block)
                 return orig(queries, keys, values, cache, scale, mask,
                             *(() if sinks is None else (sinks,)), **kw)
             return link(sdpa, orig, _FLAG)
