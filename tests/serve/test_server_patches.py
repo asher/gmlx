@@ -1880,11 +1880,15 @@ def test_a_resolve_on_the_loop_that_meets_a_drain_is_a_503_and_frees_the_warm(
     assert len(got) == 1 and busy_count(pool, "/split.gguf") == 0
     assert pool.retire_draining(got[0])
 
+    reads = []
+
     def readiness():
-        raise AssertionError("a readiness read on the event loop")
+        reads.append(1)
+        return False, "busy", 30
     monkeypatch.setattr(cr, "readiness", readiness)
     err = _http_from_load_deferred("m", DrainDeferred("m is draining"))
     assert err.status_code == 503 and err.headers["Retry-After"] == "2"
+    assert reads == []
 
 
 def test_warm_and_release_drops_hold(monkeypatch):
