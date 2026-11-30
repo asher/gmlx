@@ -380,6 +380,42 @@ def test_a_waiting_pair_past_the_cap_is_refused_in_one_line(make_node, monkeypat
                     "stop one of them first")
 
 
+@pytest.mark.parametrize("end", ["ctrl-c", "expiry", "damaged"])
+def test_a_handed_code_nobody_proves_ends_in_one_line(make_node, monkeypatch, tmp_path,
+                                                      capsys, end):
+    """A handed code that no joiner proves: Ctrl-C and expiry take it back,
+    and a document that no longer reads says where it is."""
+    a = make_node("alpha")
+    serve = a.listen()
+    _, handed = _spy_waits(monkeypatch, ["K7QD2MX9PT"])
+    late = [0.0]
+    monkeypatch.setattr(cli, "time", types.SimpleNamespace(
+        time=lambda: time.time() + late[0], monotonic=time.monotonic))
+
+    def pause(seconds):
+        key = handed.get_nowait()
+        if end == "ctrl-c":
+            raise KeyboardInterrupt
+        if end == "expiry":
+            late[0] = pairing.PAIR_WINDOW_S + 1
+        else:
+            a.home.pending_file(key).write_text("{")
+    monkeypatch.setattr(cli, "_pause", pause)
+    _as(monkeypatch, a)
+    rc = cli.cmd_cluster(["pair", "--port", str(serve.port), "--config", _config(tmp_path)])
+    line = capsys.readouterr().err.splitlines()[-1]
+    if end == "ctrl-c":
+        assert rc == 130 and line == "stopped; no Mac was paired"
+    elif end == "expiry":
+        assert rc == 1
+        assert line == "error: the pairing code expired; run `gmlx cluster pair` again"
+    else:
+        assert rc == 1 and line.startswith(f"error: {a.home.pending_dir}/")
+        assert line.endswith("; remove it and pair again")
+        assert a.home.pending_keys() == []      # the next look sweeps it
+    assert _no_docs(a.home) and a.home.peers() == []
+
+
 def test_each_state_of_a_handed_pairing_reads_as_its_outcome(make_node, monkeypatch):
     """What the waiting command prints for each state of its document, and
     what it takes back as it stops."""
