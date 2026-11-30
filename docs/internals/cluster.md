@@ -21,6 +21,7 @@ peer store.
 | `families.py` | The adapter of each model type, and `UNSUPPORTED`: every other model type with its reason |
 | `segment.py` | `Segment`: one node's layers and the GGUF tensors they read |
 | `cache.py` | `RemoteSegmentCache`: the coordinator's stand-in for a remote segment's caches |
+| `host.py` | `SegmentHost` and `Hosting`: the follower's end of a split model, the segments other Macs place here |
 | `placement.py` | `plan_split` and `plan_for`: which Mac holds which layers, and why |
 | `cli.py` | `gmlx cluster` |
 
@@ -378,6 +379,84 @@ merge, a row the follower no longer holds makes `apc.py`'s merge return
 None, so the batch prefills cold.
 `tests/cluster/test_remote_cache_surface.py` drives each of these through
 the engine's own helpers with a fake segment.
+
+## Segments hosted here
+
+`Hosting` serves LOAD, UNLOAD, FORWARD and the cache ops on a follower's
+listener, and adds the segments to its STAT. FORWARD is refused for now
+(`E_REFUSED`).
+
+A LOAD's meta names the GGUF's `identity` (64 hex), the `file` to look
+for, the range `start` and `end`, and `kv_bytes`, the KV room the
+coordinator planned for that range. The follower looks in its model
+folders for a file of that basename and identity, and answers
+`E_NOT_FOUND` when it has none. A range that is no segment of the model,
+or one that holds layer 0, is `E_REFUSED`. While the pool builds the
+segment the follower sends a `CONTINUE` every 2 s, with the state
+`queued` while the load waits behind another build of this Mac's, then
+`loading` and the bytes of the layers read so far. The reply's header
+model id names the segment on this link, and its meta has `model`,
+`start`, `end`, `weight_bytes` and `kv_bytes`. A second LOAD of the same
+range on a link gets the same id; a LOAD from another link shares the
+same layers, priced by the first LOAD's `kv_bytes`.
+
+Each segment is an entry of the follower's residency pool, of kind
+`gmlx_segment`:
+
+- It is priced at the bytes of the tensors its layers read, from the
+  shards' headers, plus `kv_bytes`. It has no adapter bytes. The load
+  gate applies, and its refusal is `E_NO_ROOM`.
+- It never overcommits the budget. When the idle entries cannot make its
+  room, the LOAD is `E_NO_ROOM` and nothing is evicted.
+- An idle segment is evicted before any idle model of this Mac's, however
+  old that model is.
+- It is never pinned, and a pin or keep mark of the same file holds only
+  this Mac's own model of it. It is none of this Mac's models: the busy
+  paths, `/v1/models`, the queue caps and the capacity routes leave it
+  out. The pool's stats list it with kind `segment`.
+- One thread per segment, `gmlx-segment-<file>-<start>-<end>`, loads its
+  layers, runs its ops in the order they arrive, and tears it down. An
+  op's meta `phase` (`prefill` or `decode`) sets that thread's command
+  buffer caps through `cb_phase` before the op runs, so a segment never
+  changes the caps of this Mac's own engines.
+
+A segment is busy while its links hold live request caches, and no
+evictor takes a busy entry. Every handle is live except a prefix-cache
+snapshot (`CACHE_CLONE` with `snapshot`) and a clone of a snapshot, which
+is how the prefix cache stores an entry and restores one. Such a clone is
+live once it is reserved, prepared, finalized, extended into or
+filtered. A segment that holds only prefix entries is idle. An op that
+may make a live cache holds the segment busy from its arrival until its
+count lands, so no evictor takes the layers it is about to run on.
+
+While any link holds a segment it has no idle TTL. When a link leaves,
+by UNLOAD or a dropped connection, the caches it made are freed. Once no
+link holds the segment, the reaper may unload it after
+`SEGMENT_KEEP_S` (300 s), so a link that comes back finds its layers
+loaded. The last link's UNLOAD of an idle segment tears it down at once.
+A segment evicted for this Mac's own load answers its link's next op
+`E_EVICTED`, and the link closes.
+
+Cache ops name their handles in meta `handles`, or in the header's
+handle. The follower makes each new handle with its link's epoch; a
+handle of another link is `E_STALE` and an unknown one `E_NOT_FOUND`.
+`CACHE_FREE` is `NO_REPLY`. A reply carries the tokens the caches hold
+(`size`), their `bytes`, and the new `handle` for an op that makes one.
+`CACHE_TRIM` is `E_REFUSED`, and so is `CACHE_PREPARE` or
+`CACHE_FINALIZE` on caches without that step and `CACHE_FILTER` with no
+rows. An op that runs out of memory is `E_MEMORY`.
+
+STAT's meta gains `segments`, one object per segment with `identity`,
+`file`, `start`, `end`, `weight_bytes`, `kv_bytes`, `cache_bytes`,
+`handles`, `live`, `links` and `draining`, each as of the segment's last
+op. The stats block's cache bytes are their `cache_bytes` summed.
+
+`tests/cluster/test_segment_entry.py` loads a tiny GGUF's segment over a
+real loopback link and runs every cache op on its real caches.
+`tests/serve/test_residency_segment.py` covers the pricing, the gate, the
+eviction order and the busy rule, and
+`tests/serve/test_cb_phase_threads.py` counts the command buffer commits
+of a segment thread in decode beside an engine thread in prefill.
 
 ## Placement
 
