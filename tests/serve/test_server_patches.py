@@ -2161,6 +2161,9 @@ def test_unload_409_keeps_the_preload_hold(monkeypatch):
         def busy_paths(self):
             return ["/abs/qwen.gguf"]
 
+        def busy_segments(self):
+            return []
+
         resident = True
 
         def entry_resident(self, e):
