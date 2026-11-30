@@ -635,15 +635,12 @@ class Listener:
     def _too_large(self, s: Session, big: ClusterFrameTooLarge, stall: float) -> None:
         """Answer E_MEMORY to a request whose payload this Mac had no room
         for and has read into nothing; the link stays open."""
-        h = big.header
-        if h.op & protocol.REPLY:
-            raise ClusterProtocolError(f"{s.name}: a reply where a request belongs")
+        h = big.header                   # a request that expects a reply
         _log.warning("cluster: %s sent %s; answered E_MEMORY", s.name, big)
-        if not h.flags & Flag.NO_REPLY:
-            s.conn.send(Frame(op=h.op | protocol.REPLY, seq=h.seq, model=h.model,
-                              status=Status.E_MEMORY, handle=h.handle,
-                              meta={"error": f"{self.name}: {big}"}),
-                        deadline=None, stall_s=stall)
+        s.conn.send(Frame(op=h.op | protocol.REPLY, seq=h.seq, model=h.model,
+                          status=Status.E_MEMORY, handle=h.handle,
+                          meta={"error": f"{self.name}: {big}"}),
+                    deadline=None, stall_s=stall)
 
     def _stat_reply(self, req: Frame) -> Frame:
         mine = self.mine()

@@ -432,10 +432,11 @@ def test_a_send_the_peer_stops_reading_fails_at_the_stall_limit():
         other.close()
 
 
-def _forward_head(nbytes: int) -> bytes:
+def _forward_head(nbytes: int, flags: int = 0) -> bytes:
     """A FORWARD header and descriptor that claim one uint8 tensor of
     ``nbytes``."""
-    head = P.HEADER.pack(P.MAGIC, P.PROTO, int(Op.FORWARD), 0, 1, 1, 0, 0, 0, 0, 0, nbytes)
+    head = P.HEADER.pack(P.MAGIC, P.PROTO, int(Op.FORWARD), int(flags), 1, 1, 0, 0, 0, 0, 0,
+                         nbytes)
     return head + P.DESC.pack(int(P.Dtype.UINT8), 1, 0, nbytes, 0, 0, 0, 0, 0, 0)
 
 
@@ -635,6 +636,23 @@ def test_only_a_proved_handshake_takes_an_epoch(nodes, make_node):
     link = a.link_to(b)
     assert link.epoch == before % 0xFFFF + 1
     link.bye()
+
+
+def test_a_no_reply_request_past_free_memory_closes_the_link(nodes, caplog, monkeypatch):
+    """No reply could tell the sender, so the listener closes the link at
+    the header and reads none of the payload."""
+    a, b = nodes
+    monkeypatch.setattr(transport, "payload_room", lambda: 1 << 20)
+    link = a.link_to(b)
+    sock = link.conn._sock
+    with caplog.at_level(logging.INFO, logger="gmlx.cluster.listener"):
+        sock.sendall(_forward_head(2 << 20, flags=Flag.NO_REPLY))
+        sock.settimeout(30)
+        assert sock.recv(1) == b""              # the listener hung up
+        b.settle()
+    (rec,) = [r for r in caplog.records if r.name == "gmlx.cluster.listener"]
+    assert rec.levelno == logging.WARNING and "reads no reply" in rec.getMessage()
+    link.close()
 
 
 def _take(sock, n):

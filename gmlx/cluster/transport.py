@@ -9,12 +9,12 @@ payloads beside them, behind the same interface.
 Every failure to move bytes, a missed deadline included, closes the
 connection and raises :class:`ClusterLinkError`, and a frame that does not
 parse raises :class:`ClusterProtocolError`. A payload larger than this
-Mac's free memory is refused from the header: a receive that asks for it
-reads the frame's bytes into nothing and raises
-:class:`ClusterFrameTooLarge` with the connection open, and otherwise the
-connection closes. A part of a frame larger than ``RECV_CHUNK`` lands in
-one anonymous mapping of its exact size, whose pages are committed only
-as bytes arrive.
+Mac's free memory is refused from the header: for a request that expects
+a reply, a receive that asks for it reads the frame's bytes into nothing
+and raises :class:`ClusterFrameTooLarge` with the connection open, and
+otherwise the connection closes. A part of a frame larger than
+``RECV_CHUNK`` lands in one anonymous mapping of its exact size, whose
+pages are committed only as bytes arrive.
 """
 from __future__ import annotations
 
@@ -54,9 +54,10 @@ class Conn(abc.ABC):
     clock for the whole frame, None for none. ``stall_s`` bounds each gap
     between bytes once a frame has started: a receive waits for the first
     byte of a frame under ``deadline`` alone. With ``drain_oversize`` a
-    receive reads a frame past this Mac's free memory into nothing and
-    raises ClusterFrameTooLarge, the connection open. ``bytes_in`` counts
-    the bytes received."""
+    receive reads a request past this Mac's free memory into nothing and
+    raises ClusterFrameTooLarge, the connection open; a reply or a
+    ``NO_REPLY`` request past it closes the connection, since no reply can
+    say so. ``bytes_in`` counts the bytes received."""
 
     peer: str = ""
     bytes_in: int = 0
@@ -280,9 +281,13 @@ class TcpConn(Conn):
                     lambda n: self._recv_exact(n, deadline, stall_s, started),
                     preauth=preauth, payload_room=self.payload_room)
             except ClusterFrameTooLarge as big:
+                h = big.header
                 if not drain_oversize:
                     raise ClusterLinkError(f"{self.peer}: {big}", peer=self.peer) from None
-                h = big.header
+                if h.op & protocol.REPLY or h.flags & protocol.Flag.NO_REPLY:
+                    raise ClusterProtocolError(
+                        f"{self.peer}: {big}, and the sender reads no reply that could "
+                        "say so", peer=self.peer) from None
                 self._drain(h.body_len + h.payload_len, deadline, stall_s, started)
                 raise
         except ClusterFrameTooLarge:
