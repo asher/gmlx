@@ -410,6 +410,27 @@ def test_attention_sinks_decline_to_fp16(monkeypatch):
     assert rg.kv_bits is None
 
 
+def test_gemma2_declines_kvarn_at_the_load(kvarn_ops_ok, monkeypatch):
+    """Gemma 2 caps its attention scores by hand, which the kvarn route
+    cannot read: an explicit kvarn scheme drops to fp16 at the load with
+    the reason, where its first step raised."""
+    from gmlx._vendor.mlx_lm.models import gemma2
+    from gmlx.models.vlm_text_only import Model as TextModel
+
+    monkeypatch.setenv("KV_QUANT_SCHEME", "kvarn")
+    monkeypatch.setenv("KV_BITS", "6")
+    monkeypatch.delenv("MLX_VLM_GGUF_SPECULATIVE", raising=False)
+    cfg = dict(model_type="gemma2", hidden_size=64, num_hidden_layers=2,
+               intermediate_size=128, num_attention_heads=4, head_dim=128,
+               rms_norm_eps=1e-6, vocab_size=97, num_key_value_heads=2)
+    model = TextModel(gemma2.Model(gemma2.ModelArgs(**cfg)), cfg)
+    pol = skv.resolve_for_load(_rg(model=model, kv_bits=6.0,
+                                   kv_quant_scheme="kvarn"), "gemma2")
+    assert pol.single.verdict == "dropped" and pol.batched.verdict == "dropped"
+    assert "not kvarn-capable" in kv_line("gemma2", pol.single)
+    assert "softcap" in pol.single.reason
+
+
 def test_mla_decline_checks_every_layer(monkeypatch):
     """Kimi-K3 opens on linear-attention layers, so the MLA layers behind
     them decline too, instead of quantizing a cache the attention reads
