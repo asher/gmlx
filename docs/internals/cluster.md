@@ -26,7 +26,7 @@ peer store.
 | `coordinator.py` | `install` and `Split`: a model loaded with the coordinator's segment made into the whole model's forward |
 | `memory.py` | The memory hooks of a split model, and the bytes this Mac holds for its peers, as the memory governor reads and frees them |
 | `placement.py` | `plan_split` and `plan_for`: which Mac holds which layers, and why |
-| `prepare.py` | `Splits` and `Prepared`: a split from the settings check of a cold load to its loaded remote segments, the back-off of a Mac that cannot be reached, and the claim that keeps one coordinator per model |
+| `prepare.py` | `Splits` and `Prepared`: a cold load's split from its settings check to its remote segments, the back-off of a Mac and the one-coordinator claim |
 | `cli.py` | `gmlx cluster` |
 
 ## Frames
