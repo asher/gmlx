@@ -13,7 +13,7 @@ import threading
 
 import pytest
 
-from gmlx.cluster import cli, discovery, identity, listener, pairing
+from gmlx.cluster import cli, discovery, identity, link, listener, pairing
 from gmlx.cluster import protocol as P
 from gmlx.cluster.errors import ClusterProtocolError, ClusterRemoteError, Status
 from gmlx.cluster.link import pair_with
@@ -306,6 +306,39 @@ def test_a_store_that_fails_in_the_listener_holding_the_port_reaches_the_waiting
                     "stored" if outcome_lost else f"error: {why}")
     assert a.home.peers() == [] and b.home.peers() == []
     assert not a.home.pending_path.exists()
+
+
+@pytest.mark.parametrize("link_local", [True, False])
+def test_a_link_local_peer_that_never_answers_gets_the_local_network_hint(
+        make_node, monkeypatch, tmp_path, capsys, link_local):
+    """What macOS shows when it holds back local traffic: the connection
+    opens and HELLO hears nothing back. Loopback stands in for the bridge
+    address, with the address check patched."""
+    a = make_node("alpha")
+    silent = socket.socket()
+    silent.bind(("127.0.0.1", 0))
+    silent.listen(8)                         # takes connections, never reads
+    port = silent.getsockname()[1]
+    monkeypatch.setattr(link, "CONTROL_TIMEOUT_S", 1.0)
+    monkeypatch.setattr(cli, "_link_local", lambda host: link_local)
+    a.home.add_peer(pairing.PeerRecord(node_id="b" * 32, name="beta", key="00" * 32,
+                                       host="127.0.0.1", port=port))
+    _as(monkeypatch, a)
+    try:
+        assert cli.cmd_cluster(["pair", "K7QD2MX9PT", "--host", "127.0.0.1", "--port",
+                                str(port), "--config", _config(tmp_path)]) == 1
+        err = capsys.readouterr().err.splitlines()
+        assert cli.cmd_cluster(["status", "--config", _config(tmp_path)]) == 0
+        out = capsys.readouterr().out.splitlines()
+    finally:
+        silent.close()
+    hint = [cli.LOCAL_NETWORK_HINT] if link_local else []
+    assert err[0] == (f"error: pairing with 127.0.0.1:{port} failed: 127.0.0.1:{port}: "
+                      "HELLO: no reply in 1 s")
+    assert err[1:] == hint
+    (row,) = [ln for ln in out if ln.lstrip().startswith("beta ")]
+    assert row.endswith("down: beta: HELLO: no reply in 1 s")
+    assert out[out.index(row) + 1:] == hint
 
 
 def test_the_name_a_mac_is_paired_under_can_be_pinned(make_node, monkeypatch, tmp_path):

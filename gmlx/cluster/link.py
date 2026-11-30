@@ -24,7 +24,8 @@ import time
 from dataclasses import dataclass
 
 from . import identity, pairing, protocol
-from .errors import CLOSING, ClusterLinkError, ClusterProtocolError, ClusterRemoteError, Status
+from .errors import (CLOSING, ClusterLinkError, ClusterNoAnswer, ClusterProtocolError,
+                     ClusterRemoteError, Status)
 from .protocol import Flag, Frame, Op
 from .transport import CONNECT_TIMEOUT_S, Conn, Transport
 
@@ -288,7 +289,7 @@ class Link:
                         self.close(clock.why(now))
                         raise ClusterLinkError(
                             f"{self.peer}: {protocol.op_name(op)}: {clock.why(now)}",
-                            peer=self.peer) from e
+                            peer=self.peer, timed_out=True) from e
                     self.close(str(e))
                     raise
                 if reply.op != (op | protocol.REPLY) or reply.seq != seq:
@@ -347,8 +348,13 @@ class Link:
 def _hello(conn: Conn, mine: dict, *, peer: str, purpose: str) -> tuple[Link, dict, str]:
     nonce_c = pairing.new_nonce()
     link = Link(conn, peer=peer)
-    reply = link.request(Op.HELLO, meta={**identity.hello_fields(mine), "nonce": nonce_c,
-                                         "purpose": purpose}, preauth=True)
+    try:
+        reply = link.request(Op.HELLO, meta={**identity.hello_fields(mine), "nonce": nonce_c,
+                                             "purpose": purpose}, preauth=True)
+    except ClusterLinkError as e:
+        if e.timed_out:
+            raise ClusterNoAnswer(str(e), peer=peer) from e
+        raise
     theirs = reply.meta or {}
     refusal = identity.proto_refusal(mine, theirs)
     if refusal is not None:

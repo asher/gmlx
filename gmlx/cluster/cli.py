@@ -58,6 +58,29 @@ def _text(v) -> str | None:
     return None if v is None else shown(v)
 
 
+# A link that connects and then hears nothing back, over a link-local
+# address, is what macOS shows when it holds back local traffic.
+LOCAL_NETWORK_HINT = ("hint: macOS Local Network permission may be off for this app "
+                      "(System Settings, Privacy and Security, Local Network)")
+
+
+def _link_local(host: str | None) -> bool:
+    """Whether ``host`` is an IPv6 fe80::/10 or IPv4 169.254/16 address."""
+    import ipaddress
+
+    try:
+        return ipaddress.ip_address(str(host).split("%", 1)[0]).is_link_local
+    except ValueError:
+        return False
+
+
+def _unanswered(e, host: str | None) -> bool:
+    """Whether ``e`` is a HELLO that a link-local ``host`` never answered."""
+    from .errors import ClusterNoAnswer
+
+    return isinstance(e, ClusterNoAnswer) and _link_local(host)
+
+
 def _said(e) -> str:
     """An error's text, which may carry a peer's words, on one printable
     line."""
@@ -103,6 +126,8 @@ def _peer_state(peer, home, ccfg, mine) -> dict:
                          timeouts=Timeouts.from_cfg(ccfg))
     except ClusterError as e:
         row["detail"] = _said(e)
+        if _unanswered(e, peer.host):
+            row["hint"] = LOCAL_NETWORK_HINT
         return row
     try:
         rtt = link.ping()
@@ -175,6 +200,8 @@ def _cmd_status(argv, prog: str) -> int:
         else:
             state = f"down: {r['detail']}"
         print(f"  {r['name']:<16} {where:<28} {state}")
+    if any(r.get("hint") for r in rows):
+        print(LOCAL_NETWORK_HINT)
     return 0
 
 
@@ -241,6 +268,8 @@ def _join(a, home, ccfg) -> int:
         key, theirs = pair_with(TcpTransport(), host, port, code, mine=_mine(home, ccfg))
     except ClusterError as e:
         print(f"error: pairing with {host}:{port} failed: {_said(e)}", file=sys.stderr)
+        if _unanswered(e, host):
+            print(LOCAL_NETWORK_HINT, file=sys.stderr)
         return 1
     try:
         rec = home.add_peer(PeerRecord(

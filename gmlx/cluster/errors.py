@@ -40,9 +40,19 @@ class ClusterLinkError(ClusterError):
     frame that did not parse. The link is closed when this is raised, and
     the requests that ride it fail."""
 
-    def __init__(self, message: str, *, peer: str | None = None):
+    def __init__(self, message: str, *, peer: str | None = None, timed_out: bool = False):
         super().__init__(message)
         self.peer = peer
+        # The deadline of a request ran out, as opposed to the link breaking.
+        self.timed_out = timed_out
+
+
+class ClusterNoAnswer(ClusterLinkError):
+    """The peer took the connection and sent no reply to HELLO before its
+    deadline."""
+
+    def __init__(self, message: str, *, peer: str | None = None):
+        super().__init__(message, peer=peer, timed_out=True)
 
 
 class ClusterProtocolError(ClusterLinkError):
