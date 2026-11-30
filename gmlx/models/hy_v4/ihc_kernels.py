@@ -17,8 +17,10 @@ Both differences move the result toward the fp32 reference, which
 
 A kernel that gives each row one threadgroup runs a decode step's single
 row on one GPU core. Up to ``_STAGED_MAX_ROWS`` rows take the staged form
-instead: the mix dots, the collapse and the norm are a dispatch each, and
-each spreads the row over many threadgroups. Its sums associate in another
+instead, two dispatches that each spread the row over many threadgroups.
+The first sums the mix dots and the ten Gram terms of the four streams;
+the second collapses the streams and norms the result, its sum of squares
+taken from the Gram terms and the pre gates. Its sums associate in another
 order, so it parts from the one-dispatch form by a rounding here and there;
 ``GMLX_HY4_IHC_STAGED=0`` restores the one-dispatch form.
 
@@ -296,73 +298,104 @@ def _make_expand_kernel():
 # prefill chunk has rows enough to fill the GPU a threadgroup each.
 _STAGED_MAX_ROWS = 8
 
-# One value of the [hc * D] stream row per thread: its mix products and
-# its square, summed over the threadgroup into ``part`` [16 floats].
+# Threads a threadgroup of the staged mix dots, one row position each.
+_GRAM_TG = 64
+
+# One position d of the row per thread, all four streams: the mix
+# products, and the ten stream Gram terms x_s[d] * x_t[d] the collapsed
+# row's sum of squares is built from, summed over the threadgroup into
+# ``part`` [32 floats].
 _STAGED_DOTS = """
         uint tid  = thread_position_in_threadgroup.x;
         uint tg   = threadgroup_position_in_grid.x;
         uint lane = thread_index_in_simdgroup;
         uint sg   = simdgroup_index_in_threadgroup;
 
-        constexpr int MIX = 2 * HC;
-        constexpr int KD  = HC * D;
-        constexpr int NTG = KD / 256;
+        constexpr int MIX  = 2 * HC;
+        constexpr int KD   = HC * D;
+        constexpr int NG   = D / GT;
+        constexpr int NACC = MIX + 10;
 
-        uint row = tg / NTG;
-        uint i   = (tg % NTG) * 256 + tid;
+        uint row = tg / NG;
+        uint d   = (tg % NG) * GT + tid;
+        float xs[4];
         @LOAD@
 
-        threadgroup float red_sh[8][MIX + 1];
+        threadgroup float red_sh[GT / 32][NACC];
 
-        const device float4* f4 = (const device float4*)fn_t + i * (MIX / 4);
-        float acc[MIX + 1];
+        float acc[NACC];
         #pragma clang loop unroll(full)
-        for (int j = 0; j < MIX / 4; ++j) {
-            float4 f = f4[j];
-            acc[4*j+0] = xv * f.x;
-            acc[4*j+1] = xv * f.y;
-            acc[4*j+2] = xv * f.z;
-            acc[4*j+3] = xv * f.w;
+        for (int j = 0; j < MIX; ++j) {
+            acc[j] = 0.0f;
         }
-        acc[MIX] = xv * xv;
+        const device float4* f4 = (const device float4*)fn_t;
         #pragma clang loop unroll(full)
-        for (int j = 0; j <= MIX; ++j) {
+        for (int s = 0; s < 4; ++s) {
+            const device float4* fr = f4 + (s * D + d) * (MIX / 4);
+            #pragma clang loop unroll(full)
+            for (int q = 0; q < MIX / 4; ++q) {
+                float4 f = fr[q];
+                acc[4*q+0] = metal::fma(xs[s], f.x, acc[4*q+0]);
+                acc[4*q+1] = metal::fma(xs[s], f.y, acc[4*q+1]);
+                acc[4*q+2] = metal::fma(xs[s], f.z, acc[4*q+2]);
+                acc[4*q+3] = metal::fma(xs[s], f.w, acc[4*q+3]);
+            }
+        }
+        acc[MIX + 0] = xs[0] * xs[0];
+        acc[MIX + 1] = xs[0] * xs[1];
+        acc[MIX + 2] = xs[0] * xs[2];
+        acc[MIX + 3] = xs[0] * xs[3];
+        acc[MIX + 4] = xs[1] * xs[1];
+        acc[MIX + 5] = xs[1] * xs[2];
+        acc[MIX + 6] = xs[1] * xs[3];
+        acc[MIX + 7] = xs[2] * xs[2];
+        acc[MIX + 8] = xs[2] * xs[3];
+        acc[MIX + 9] = xs[3] * xs[3];
+        #pragma clang loop unroll(full)
+        for (int j = 0; j < NACC; ++j) {
             acc[j] = simd_sum(acc[j]);
         }
         if (lane == 0) {
-            for (int j = 0; j <= MIX; ++j) {
+            for (int j = 0; j < NACC; ++j) {
                 red_sh[sg][j] = acc[j];
             }
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
-        if (sg == 0 && lane <= (uint)MIX) {
+        if (sg == 0 && lane < (uint)NACC) {
             float tot = 0.0f;
-            for (int g = 0; g < 8; ++g) {
+            for (int g = 0; g < GT / 32; ++g) {
                 tot += red_sh[g][lane];
             }
-            part[tg * 16 + lane] = tot;
+            part[tg * 32 + lane] = tot;
         }
 """
 
-_STAGED_LOAD = "float xv = (float)x_in[row * KD + i];"
+_STAGED_LOAD = """#pragma clang loop unroll(full)
+        for (int s = 0; s < 4; ++s) {
+            xs[s] = (float)x_in[row * KD + s * D + d];
+        }"""
 # The expand of the sublayer before, rounded as ``ihc_expand`` rounds it.
-_STAGED_LOAD_FUSED = """uint si = i / (uint)D;
-        float xv = (float)T(metal::fma(
-            post_prev[row * HC + si],
-            (float)y_in[row * D + (i - si * (uint)D)],
-            (float)x_in[row * KD + i]));
-        h_out[row * KD + i] = T(xv);"""
+_STAGED_LOAD_FUSED = """float yv = (float)y_in[row * D + d];
+        #pragma clang loop unroll(full)
+        for (int s = 0; s < 4; ++s) {
+            T h = T(metal::fma(post_prev[row * HC + s], yv,
+                               (float)x_in[row * KD + s * D + d]));
+            h_out[row * KD + s * D + d] = h;
+            xs[s] = (float)h;
+        }"""
 
-# 32 float4 of the collapsed row per threadgroup, kept in fp32 with the
-# threadgroup's share of the sum of squares.
+# The gates from the mix sums, then 32 float4 of the collapsed row per
+# threadgroup, normed by the sum of squares the Gram terms give:
+# ||sum_s p_s x_s||^2 = sum_st p_s p_t G_st.
 _STAGED_COLLAPSE = """
         uint lane = thread_index_in_simdgroup;
         uint tg   = threadgroup_position_in_grid.x;
 
-        constexpr int MIX = 2 * HC;
-        constexpr int KD  = HC * D;
-        constexpr int NTG = KD / 256;
-        constexpr int NC  = D / 128;
+        constexpr int MIX  = 2 * HC;
+        constexpr int KD   = HC * D;
+        constexpr int NG   = D / GT;
+        constexpr int NC   = D / 128;
+        constexpr int NACC = MIX + 10;
         constexpr float EPS  = EPS_INT * 1e-9;
         constexpr float NEPS = NEPS_INT * 1e-9;
         constexpr float MAG  = MAG_INT * 1e-6;
@@ -370,18 +403,24 @@ _STAGED_COLLAPSE = """
         uint row = tg / NC;
         uint c   = tg % NC;
 
-        threadgroup float tot_sh[MIX + 1];
+        threadgroup float tot_sh[NACC];
         threadgroup float pre_sh[HC];
 
-        if (lane <= (uint)MIX) {
+        if (lane < (uint)NACC) {
             float tot = 0.0f;
-            for (int g = 0; g < NTG; ++g) {
-                tot += part[(row * NTG + g) * 16 + lane];
+            for (int g = 0; g < NG; ++g) {
+                tot += part[(row * NG + g) * 32 + lane];
             }
             tot_sh[lane] = tot;
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
-        float rrms = metal::precise::rsqrt(tot_sh[MIX] / (float)KD + NEPS);
+        const float g00 = tot_sh[MIX + 0], g01 = tot_sh[MIX + 1];
+        const float g02 = tot_sh[MIX + 2], g03 = tot_sh[MIX + 3];
+        const float g11 = tot_sh[MIX + 4], g12 = tot_sh[MIX + 5];
+        const float g13 = tot_sh[MIX + 6], g22 = tot_sh[MIX + 7];
+        const float g23 = tot_sh[MIX + 8], g33 = tot_sh[MIX + 9];
+        float rrms = metal::precise::rsqrt(
+            ((g00 + g11) + (g22 + g33)) / (float)KD + NEPS);
         if (lane < (uint)HC) {
             float pre_z  = tot_sh[lane] * rrms * scale[0] + base[lane];
             float post_z =
@@ -398,8 +437,14 @@ _STAGED_COLLAPSE = """
         const float p1 = pre_sh[1];
         const float p2 = pre_sh[2];
         const float p3 = pre_sh[3];
+        float sq = p0 * p0 * g00 + p1 * p1 * g11 + p2 * p2 * g22
+                 + p3 * p3 * g33
+                 + 2.0f * (p0 * (p1 * g01 + p2 * g02 + p3 * g03)
+                           + p1 * (p2 * g12 + p3 * g13) + p2 * p3 * g23);
+        float inv = metal::precise::rsqrt(max(sq, 0.0f) / (float)D + NEPS);
 
         using T4 = vec<T, 4>;
+        using U4 = vec<U, 4>;
         const device T* x_row = x_in + row * KD;
         uint d4 = c * 32 + lane;
         float4 x0 = float4(((const device T4*)(x_row + 0*D))[d4]);
@@ -409,37 +454,10 @@ _STAGED_COLLAPSE = """
         float4 result = fma(float4(p0), x0,
                         fma(float4(p1), x1,
                         fma(float4(p2), x2, float4(p3) * x3)));
-        ((device float4*)vals)[row * (D / 4) + d4] = result;
-        float ssq = result.x * result.x + result.y * result.y
-                  + result.z * result.z + result.w * result.w;
-        ssq = simd_sum(ssq);
-        if (lane == 0) {
-            ssqp[row * NC + c] = ssq;
-        }
-"""
-
-# The sublayer norm of the collapsed row, 32 float4 per threadgroup.
-_STAGED_NORM = """
-        uint lane = thread_index_in_simdgroup;
-        uint tg   = threadgroup_position_in_grid.x;
-
-        constexpr int NC = D / 128;
-        constexpr float NEPS = NEPS_INT * 1e-9;
-
-        uint row = tg / NC;
-        uint c   = tg % NC;
-
-        float v = (lane < (uint)NC) ? ssqp[row * NC + lane] : 0.0f;
-        v = simd_sum(v);
-        float inv = metal::precise::rsqrt(v / (float)D + NEPS);
-
-        using U4 = vec<U, 4>;
-        uint d4 = c * 32 + lane;
-        uint d = d4 * 4;
-        float4 wv = float4((float)w[d],     (float)w[d + 1],
-                           (float)w[d + 2], (float)w[d + 3]);
-        ((device U4*)collapsed)[row * (D / 4) + d4] =
-            U4(((const device float4*)vals)[row * (D / 4) + d4] * inv * wv);
+        uint dd = d4 * 4;
+        float4 wv = float4((float)w[dd],     (float)w[dd + 1],
+                           (float)w[dd + 2], (float)w[dd + 3]);
+        ((device U4*)collapsed)[row * (D / 4) + d4] = U4(result * inv * wv);
 """
 
 
@@ -462,19 +480,12 @@ def _make_staged_kernels():
     )
     collapse = mx.fast.metal_kernel(
         name="ihc_staged_collapse",
-        input_names=["x_in", "part", "scale", "base"],
-        output_names=["vals", "ssqp", "post"],
+        input_names=["x_in", "part", "scale", "base", "w"],
+        output_names=["collapsed", "post"],
         source=_STAGED_COLLAPSE,
         ensure_row_contiguous=True,
     )
-    norm = mx.fast.metal_kernel(
-        name="ihc_staged_norm",
-        input_names=["vals", "ssqp", "w"],
-        output_names=["collapsed"],
-        source=_STAGED_NORM,
-        ensure_row_contiguous=True,
-    )
-    return dots, expand_dots, collapse, norm
+    return dots, expand_dots, collapse
 
 
 _front_collapse_kernel = _make_front_collapse_kernel()
@@ -499,65 +510,58 @@ def eligible(x: mx.array, hc_mult: int) -> bool:
 
 
 def _staged(B: int, L: int, H: int, D: int) -> bool:
-    """A few rows of a width the staged kernels tile: 256 stream values
-    and 32 float4 of the collapsed row per threadgroup, the latter's sums
-    of squares within one simdgroup."""
+    """A few rows of a width the staged kernels tile: 64 row positions
+    and 32 float4 of the collapsed row per threadgroup."""
     return (
         _staged_kernels is not None
         and B * L <= _STAGED_MAX_ROWS
-        and (H * D) % 256 == 0
         and D % 128 == 0
-        and D <= 4096
         and os.environ.get("GMLX_HY4_IHC_STAGED", "1") != "0"
     )
 
 
+def _staged_dots(kernel, inputs, B, L, H, D, dtype, outs=()):
+    """The mix and Gram sums of each row, a threadgroup's share each."""
+    ng = D // _GRAM_TG
+    return kernel(
+        inputs=inputs,
+        template=[("T", dtype), ("HC", H), ("D", D), ("GT", _GRAM_TG)],
+        grid=(B * L * D, 1, 1),
+        threadgroup=(_GRAM_TG, 1, 1),
+        output_shapes=[shape for shape, _ in outs] + [(B, L, ng, 32)],
+        output_dtypes=[dt for _, dt in outs] + [mx.float32],
+    )
+
+
 def _staged_tail(x, part, scale, base, w, hc_eps, norm_eps, magnitude):
-    """The collapse and the norm of streams ``x`` from their mix sums."""
+    """The collapse and the norm of streams ``x`` from their dot sums."""
     B, L, H, D = x.shape
     nc = D // 128
-    vals, ssqp, post = _staged_kernels[2](
-        inputs=[x, part, scale, base],
+    return _staged_kernels[2](
+        inputs=[x, part, scale, base, w],
         template=[
             ("T", x.dtype),
+            ("U", x.dtype),
             ("HC", H),
             ("D", D),
+            ("GT", _GRAM_TG),
             ("EPS_INT", round(hc_eps / 1e-9)),
             ("NEPS_INT", round(norm_eps / 1e-9)),
             ("MAG_INT", round(magnitude / 1e-6)),
         ],
         grid=(B * L * nc * 32, 1, 1),
         threadgroup=(32, 1, 1),
-        output_shapes=[(B, L, D), (B, L, nc), (B, L, H)],
-        output_dtypes=[mx.float32, mx.float32, mx.float32],
+        output_shapes=[(B, L, D), (B, L, H)],
+        output_dtypes=[x.dtype, mx.float32],
     )
-    collapsed = _staged_kernels[3](
-        inputs=[vals, ssqp, w],
-        template=[
-            ("U", x.dtype),
-            ("D", D),
-            ("NEPS_INT", round(norm_eps / 1e-9)),
-        ],
-        grid=(B * L * nc * 32, 1, 1),
-        threadgroup=(32, 1, 1),
-        output_shapes=[(B, L, D)],
-        output_dtypes=[x.dtype],
-    )[0]
-    return collapsed, post
 
 
 def front_collapse(x, fn_t, scale, base, w, hc_eps, norm_eps, magnitude):
     """``x`` [B, L, hc, D] -> (rms_norm(collapse(x), w), post [B, L, hc])."""
     B, L, H, D = x.shape
     if _staged(B, L, H, D):
-        part = _staged_kernels[0](
-            inputs=[x, fn_t],
-            template=[("T", x.dtype), ("HC", H), ("D", D)],
-            grid=(B * L * H * D, 1, 1),
-            threadgroup=(256, 1, 1),
-            output_shapes=[(B, L, H * D // 256, 16)],
-            output_dtypes=[mx.float32],
-        )[0]
+        part = _staged_dots(
+            _staged_kernels[0], [x, fn_t], B, L, H, D, x.dtype)[0]
         return _staged_tail(
             x, part, scale, base, w, hc_eps, norm_eps, magnitude)
     return _front_collapse_kernel(
@@ -599,14 +603,9 @@ def expand_front_collapse(y, residual, post_prev, fn_t, scale, base, w,
     [B, L, D], post [B, L, hc]), each the bits the two kernels give."""
     B, L, H, D = residual.shape
     if _staged(B, L, H, D):
-        h, part = _staged_kernels[1](
-            inputs=[y, residual, post_prev, fn_t],
-            template=[("T", residual.dtype), ("HC", H), ("D", D)],
-            grid=(B * L * H * D, 1, 1),
-            threadgroup=(256, 1, 1),
-            output_shapes=[(B, L, H, D), (B, L, H * D // 256, 16)],
-            output_dtypes=[residual.dtype, mx.float32],
-        )
+        h, part = _staged_dots(
+            _staged_kernels[1], [y, residual, post_prev, fn_t], B, L, H, D,
+            residual.dtype, outs=[((B, L, H, D), residual.dtype)])
         collapsed, post = _staged_tail(
             h, part, scale, base, w, hc_eps, norm_eps, magnitude)
         return h, collapsed, post
