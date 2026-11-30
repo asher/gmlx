@@ -635,3 +635,54 @@ def test_only_a_proved_handshake_takes_an_epoch(nodes, make_node):
     link = a.link_to(b)
     assert link.epoch == before % 0xFFFF + 1
     link.bye()
+
+
+def _take(sock, n):
+    buf = bytearray()
+    while len(buf) < n:
+        k = sock.recv(n - len(buf))
+        assert k, "the link hung up"
+        buf += k
+    return buf
+
+
+class _Closes(TcpConn):
+    """A connection that records the thread of each close."""
+
+    def __init__(self, *args):
+        super().__init__(*args)
+        self.closers: list[str] = []
+
+    def close(self):
+        self.closers.append(threading.current_thread().name)
+        super().close()
+
+
+def test_closing_a_link_from_another_thread_ends_its_request():
+    """A reaper closes a link while a request waits on it: the request
+    ends on the hang-up, not at its deadline, and the thread inside it
+    closes the socket, so no socket closes under a waiting receive."""
+    mine, other = socket.socketpair()
+    conn = _Closes(mine, "beta")
+    link = Link(conn, peer="beta")
+    got = []
+
+    def ask():
+        try:
+            link.request(Op.PING, deadline=Deadline(total_s=600))
+        except ClusterLinkError as e:
+            got.append(e)
+    t = threading.Thread(target=ask, daemon=True, name="asker")
+    t.start()
+    try:
+        assert P.read_frame(lambda n: _take(other, n)).op == Op.PING
+        link.close("reaped")
+        t.join(30)
+        assert not t.is_alive()
+        (err,) = got
+        assert "deadline" not in str(err)
+        assert link.closed and link.close_reason == "reaped" and conn._sock.fileno() == -1
+        assert conn.closers[0] == "asker"
+    finally:
+        other.close()
+

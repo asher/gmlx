@@ -18,6 +18,7 @@ name to a peer that has not proved the key.
 from __future__ import annotations
 
 import collections
+import contextlib
 import threading
 import time
 from dataclasses import dataclass
@@ -154,7 +155,10 @@ class _Clock:
 
 class Link:
     """One connection to one peer. Thread-safe: requests serialize on the
-    link's leaf lock."""
+    link's leaf lock, and the thread that holds it owns the connection.
+    :meth:`close` from another thread hangs the connection up, which ends
+    the owner's request, and the connection closes once the owner lets go,
+    so no thread closes a socket another is inside."""
 
     def __init__(self, conn: Conn, *, peer: str, timeouts: Timeouts = Timeouts(),
                  epoch: int = 0, remote: dict | None = None):
@@ -167,6 +171,8 @@ class Link:
         self.last_stats: protocol.Stats | None = None
         self.close_reason: str | None = None
         self._lock = threading.Lock()
+        self._owner: int | None = None   # the thread that holds the lock
+        self._hung_up = False
         self._seq = 0
         self._frees: collections.deque = collections.deque()
 
@@ -177,7 +183,32 @@ class Link:
     def close(self, reason: str | None = None) -> None:
         if reason and not self.close_reason:
             self.close_reason = reason
-        self.conn.close()
+        if self._owner == threading.get_ident():
+            self.conn.close()
+            return
+        if not self._lock.acquire(blocking=False):
+            # Another thread is inside a request: hang up, which ends it,
+            # and close once it lets go (it closes too, on its way out).
+            self._hung_up = True
+            self.conn.hang_up()
+            if not self._lock.acquire(timeout=CONTROL_TIMEOUT_S):
+                return
+        try:
+            self.conn.close()
+        finally:
+            self._lock.release()
+
+    @contextlib.contextmanager
+    def _held(self):
+        """The link lock, with this thread as the connection's owner."""
+        with self._lock:
+            self._owner = threading.get_ident()
+            try:
+                yield
+            finally:
+                self._owner = None
+                if self._hung_up:
+                    self.conn.close()
 
     def _next_seq(self) -> int:
         self._seq = (self._seq + 1) & 0xFFFFFFFF
@@ -192,7 +223,7 @@ class Link:
         return len(self._frees)
 
     def flush_frees(self) -> None:
-        with self._lock:
+        with self._held():
             self._flush_locked()
 
     def _flush_locked(self) -> None:
@@ -212,7 +243,7 @@ class Link:
 
     def send_no_reply(self, op: int, *, meta: dict | None = None, tensors=(),
                       model: int = 0, handle: int = 0, aux: int = 0) -> None:
-        with self._lock:
+        with self._held():
             self._check_open()
             self._flush_locked()
             self.conn.send(Frame(op=op, seq=self._next_seq(), flags=Flag.NO_REPLY,
@@ -228,7 +259,7 @@ class Link:
         raises :class:`ClusterRemoteError`; a broken link or a missed
         deadline closes the link and raises :class:`ClusterLinkError`."""
         d = deadline or deadline_for(op, self.timeouts)
-        with self._lock:
+        with self._held():
             self._check_open()
             if not preauth:
                 self._flush_locked()
