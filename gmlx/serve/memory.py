@@ -669,6 +669,13 @@ def project_admission(gen, candidates):
 
     gen._kq_admit_last_projection = (time.perf_counter(), projected,
                                      tuple(c[0] for c in candidates))
+    # A split model admits on the Mac with the least room left.
+    from gmlx.cluster.memory import worst_node
+
+    projected, head, node = worst_node(getattr(gen, "model", None), kv_new, transient,
+                                       projected, head)
+    if node is not None:
+        parts += f" on {node}"
     return projected, head, parts
 
 

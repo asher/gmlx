@@ -101,6 +101,7 @@ from typing import Callable, NamedTuple, Optional
 
 import mlx.core as mx
 
+from gmlx.cluster.memory import floor as cluster_floor
 from gmlx.device import cpu_default_device, metal_value
 from gmlx.envflags import env_bool, env_float, env_int
 from gmlx.upstream.patching import link
@@ -977,7 +978,9 @@ def headroom_bytes(m: float | None = None) -> float | None:
     (``capacity.wired_cap_bytes``, ``m`` its margin), and the buffer
     cache counts as used. Sampled fresh per call, never memoized. The one
     shared accounting: the governor, the prefill caps, the serve memory
-    trace, the load gate and the admission gate all read this."""
+    trace, the load gate and the admission gate all read this. On the
+    engine thread of a split model it is the least of this figure and
+    each follower's last reported headroom (``gmlx.cluster.memory.floor``)."""
     from gmlx.serve.capacity import cap_applies, wired_cap_bytes
 
     try:
@@ -997,8 +1000,9 @@ def headroom_bytes(m: float | None = None) -> float | None:
         return None
     with _UNTRACKED_LOCK:
         build = _build_credit_locked(active)
-    return (base - untracked_weight_bytes() + streamed_tracked_bytes()
-            + build - active - cache)
+    # A split model's engine thread runs on its followers' memory too.
+    return cluster_floor(base - untracked_weight_bytes() + streamed_tracked_bytes()
+                         + build - active - cache)
 
 
 _headroom_bytes = headroom_bytes

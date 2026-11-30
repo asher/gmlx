@@ -1,4 +1,19 @@
-"""The bytes this Mac holds for its peers, as its memory governor frees them.
+"""Memory across the Macs of a split model, and the bytes this Mac holds
+for its peers.
+
+A split model's engine thread runs on the memory of every Mac that holds
+its layers. Each forward a follower runs answers with that Mac's report
+(:func:`node_memory_report`), and the coordinator keeps the last one of
+each follower. Two hooks read them, and neither changes a number without
+a split:
+
+- ``gmlx.gen.prefill_decay.headroom_bytes`` returns :func:`floor` of its
+  local figure: on the engine thread of a split model, the least of it and
+  the followers' headrooms; on every other thread, the local figure.
+- ``gmlx.serve.memory.project_admission`` passes its projection through
+  :func:`worst_node`, which prices each follower's share of the new KV
+  against that follower's headroom and returns the Mac with the least
+  room left.
 
 Peer bytes are the prefix-cache snapshots held here for the segments other
 Macs placed on this Mac, and those segments while they are idle. The
@@ -16,9 +31,95 @@ from __future__ import annotations
 
 import logging
 import sys
+import threading
+import weakref
 from typing import Protocol
 
 _log = logging.getLogger(__name__)
+
+# The split model whose engine runs on a thread, and the local headroom the
+# floor last read there.
+_tl = threading.local()
+
+
+def node_memory_report() -> dict:
+    """This Mac's memory as it reports it to a peer: ``headroom_bytes``,
+    the free working set the governor and the gates read, and
+    ``wired_bytes``, the bytes this process holds wired. Each is None when
+    MLX's counters cannot be read. The one builder of a node's report;
+    called on a listener's threads, which run no split model, so the
+    headroom is this Mac's own."""
+    from gmlx.gen.prefill_decay import headroom_bytes, own_wired_bytes
+
+    def whole(v):
+        return None if v is None else int(v)
+    return {"headroom_bytes": whole(headroom_bytes()), "wired_bytes": whole(own_wired_bytes())}
+
+
+def bind_thread(split) -> None:
+    """The calling thread runs ``split``'s engine: its :func:`floor`
+    counts that split's followers from now on."""
+    _tl.split = weakref.ref(split)
+
+
+def bound_split():
+    """The split model whose engine runs on this thread, or None. A split
+    that has closed is left out by the hooks."""
+    ref = getattr(_tl, "split", None)
+    split = ref() if ref is not None else None
+    return split
+
+
+def floor(local):
+    """``local``, this Mac's headroom, or on the engine thread of a split
+    model the least of it and each follower's last reported headroom.
+    None stays None."""
+    _tl.local = local
+    if local is None:
+        return None
+    split = bound_split()
+    if split is None or split.closed:
+        return local
+    peers = [h for _name, h in split.peer_headrooms() if h is not None]
+    return min([local, *peers]) if peers else local
+
+
+def split_of(model):
+    """The split installed on ``model``, or on the model a language-model
+    wrapper holds, or None."""
+    for _ in range(4):
+        if model is None:
+            return None
+        split = getattr(model, "_gmlx_split", None)
+        if split is not None:
+            return split
+        inner = getattr(model, "_model", None)
+        model = inner if inner is not None else getattr(model, "language_model", None)
+    return None
+
+
+def worst_node(model, kv_bytes: float, transient: float, projected: float, head: float):
+    """The admission projection of the Mac with the least room left:
+    ``(projected, headroom, node)``, node None for this Mac. For a split
+    model each follower that has reported is priced at its share of
+    ``kv_bytes``, this Mac's new KV, by the plan's KV bytes of each range,
+    plus ``transient``; this Mac keeps ``projected`` against its own
+    headroom, the one :func:`floor` last read on this thread. Without a
+    split it returns ``(projected, head, None)``."""
+    split = split_of(model)
+    if split is None or split.closed:
+        return projected, head, None
+    local = getattr(_tl, "local", None)
+    if local is None:
+        local = head
+    best = (projected, local, None)
+    for name, share, h in split.peer_shares():
+        if h is None:
+            continue
+        mine = kv_bytes * share + transient
+        if h - mine < best[1] - best[0]:
+            best = (mine, h, name)
+    return best
 
 
 class SnapshotStore(Protocol):
