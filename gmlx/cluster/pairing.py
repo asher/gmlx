@@ -35,6 +35,12 @@ CODE_ALPHABET = "0123456789ABCDEFGHJKMNPQRSTVWXYZ"
 CODE_LEN = 10
 _CODE_FIX = {"O": "0", "I": "1", "L": "1"}
 PAIR_WINDOW_S = 600.0
+# Pairings that may wait on one Mac at once, handed over by `gmlx cluster
+# pair` commands that could not bind the port.
+PENDING_MAX = 4
+# How long a claimed or settled pending document outlives its expiry, for
+# the command that waits on it to read the outcome.
+PENDING_GRACE_S = 60.0
 
 _SCRYPT = {"n": 1 << 14, "r": 8, "p": 1, "dklen": 32}
 _DOMAIN = b"gmlx-cluster-v1"
@@ -165,8 +171,17 @@ class ClusterHome:
         return self.path / "node.json"
 
     @property
-    def pending_path(self) -> Path:
-        return self.path / "pending.json"
+    def pending_dir(self) -> Path:
+        return self.path / "pending"
+
+    @staticmethod
+    def pending_id(key: bytes) -> str:
+        """The name of a key's pending document: a hash of the key, never
+        the key."""
+        return hashlib.sha256(_DOMAIN + b" pending " + key).hexdigest()[:32]
+
+    def pending_file(self, key: bytes) -> Path:
+        return self.pending_dir / f"{self.pending_id(key)}.json"
 
     def _ensure(self) -> None:
         self.path.mkdir(parents=True, exist_ok=True, mode=0o700)
@@ -316,58 +331,137 @@ class ClusterHome:
                     self._save(peers)
                     return
 
-    # A pairing that `gmlx cluster pair` hands to a running listener: the
-    # key derived from the code (never the code), and when it expires. The
-    # listener that takes it writes the outcome into the same document,
-    # `paired` (the node id) or `error` (why the store failed), and the
-    # command that wrote it reads that and removes it.
-    def write_pending(self, key: bytes, expires: float, name: str | None = None) -> None:
-        with self.locked():
-            _write_private(self.pending_path, json.dumps(
-                {"key": key.hex(), "expires": expires, "name": name}) + "\n")
-
-    def read_pending(self) -> dict | None:
-        """pending.json as written, its outcome included, or None."""
-        doc = self._read_json(self.pending_path, None)
-        return doc if isinstance(doc, dict) and isinstance(doc.get("key"), str) else None
-
+    # A pairing that `gmlx cluster pair` hands to a running listener, one
+    # document per code in the pending folder, named by pending_id: the key
+    # derived from the code (never the code), when it expires and the name
+    # to keep. A listener whose joiner proves the key marks the document
+    # `claimed` before it stores, then writes the outcome into it, `paired`
+    # (the node id) or `error` (why the store failed). The command that
+    # wrote it reads that and removes it. Every change is made under the
+    # folder lock. A pending.json of an earlier gmlx is never read.
     @staticmethod
-    def _settled(doc: dict) -> bool:
-        return "paired" in doc or "error" in doc
+    def _taken(doc: dict) -> bool:
+        return "claimed" in doc or _settled(doc)
 
-    def pending(self) -> dict | None:
-        """The pairing waiting to be taken: not expired, no outcome yet."""
-        doc = self.read_pending()
-        if doc is None or self._settled(doc):
-            return None
-        if float(doc.get("expires") or 0) < time.time():
-            return None
-        return doc
+    def _pending_docs(self) -> list[dict]:
+        """Every pending document, the expired and damaged ones removed.
+        Called under the lock."""
+        try:
+            names = sorted(os.listdir(self.pending_dir))
+        except FileNotFoundError:
+            return []
+        except OSError as e:
+            raise PairingError(f"cannot read {self.pending_dir}: {e}") from None
+        now, docs = time.time(), []
+        for n in names:
+            if n.startswith(".") or not n.endswith(".json"):
+                continue                 # a write in progress
+            path = self.pending_dir / n
+            try:
+                doc = _pending_doc(self._read_json(path, None))
+            except PairingError:
+                doc = None
+            if doc is None or n != f"{self.pending_id(bytes.fromhex(doc['key']))}.json" \
+                    or doc["expires"] + (PENDING_GRACE_S if self._taken(doc) else 0) < now:
+                with contextlib.suppress(OSError):
+                    path.unlink()
+                continue
+            docs.append(doc)
+        return docs
+
+    def write_pending(self, key: bytes, expires: float, name: str | None = None) -> None:
+        """Hand a pairing to the listener of another process. Raises
+        PairingError when PENDING_MAX already wait."""
+        with self.locked():
+            if len(self._pending_docs()) >= PENDING_MAX:
+                raise PairingError(f"{PENDING_MAX} pairings already wait on this Mac; "
+                                   "finish or stop one of them first")
+            self.pending_dir.mkdir(mode=0o700, exist_ok=True)
+            with contextlib.suppress(OSError):
+                os.chmod(self.pending_dir, 0o700)
+            _write_private(self.pending_file(key), json.dumps(
+                {"key": key.hex(), "expires": float(expires), "name": name}) + "\n")
+
+    def read_pending(self, key: bytes) -> dict | None:
+        """The key's document as written, its claim and outcome included,
+        or None."""
+        doc = _pending_doc(self._read_json(self.pending_file(key), None))
+        return doc if doc is not None and doc["key"] == key.hex() else None
+
+    def pending_keys(self) -> list[tuple[bytes, str | None]]:
+        """``(key, name)`` of each pairing waiting to be taken: not expired,
+        not claimed, no outcome."""
+        with self.locked():
+            docs = self._pending_docs()
+        now = time.time()
+        out = []
+        for doc in docs:
+            if not self._taken(doc) and doc["expires"] >= now:
+                name = doc.get("name")
+                out.append((bytes.fromhex(doc["key"]), name if isinstance(name, str) else None))
+        return out
+
+    def claim_pending(self, key: bytes) -> bool:
+        """Mark the key's document claimed, while it has not expired and no
+        listener has claimed it; False, and nothing written, otherwise."""
+        with self.locked():
+            doc = self.read_pending(key)
+            if doc is None or self._taken(doc) or doc["expires"] < time.time():
+                return False
+            _write_private(self.pending_file(key),
+                           json.dumps({**doc, "claimed": time.time()}) + "\n")
+        return True
+
+    def release_pending(self, key: bytes) -> None:
+        """Take back a claim whose pairing was not stored, so the code
+        can be proved again."""
+        with self.locked():
+            doc = self.read_pending(key)
+            if doc is not None and "claimed" in doc and not _settled(doc):
+                doc.pop("claimed")
+                _write_private(self.pending_file(key), json.dumps(doc) + "\n")
 
     def settle_pending(self, key: bytes, outcome: dict) -> bool:
-        """Write ``outcome`` into pending.json while it holds ``key`` with
-        no outcome; False, and nothing written, otherwise. When that write
-        fails the document is removed, so the key is never taken twice, and
-        the error is raised."""
+        """Write ``outcome`` into the key's claimed document; False, and
+        nothing written, when there is none. When that write fails the
+        document is removed, so the key is never taken twice, and the
+        error is raised."""
         with self.locked():
-            doc = self.read_pending()
-            if doc is None or doc["key"] != key.hex() or self._settled(doc):
+            doc = self.read_pending(key)
+            if doc is None or "claimed" not in doc or _settled(doc):
                 return False
             try:
-                _write_private(self.pending_path, json.dumps({**doc, **outcome}) + "\n")
+                _write_private(self.pending_file(key), json.dumps({**doc, **outcome}) + "\n")
             except OSError:
                 with contextlib.suppress(FileNotFoundError):
-                    self.pending_path.unlink()
+                    self.pending_file(key).unlink()
                 raise
         return True
 
-    def clear_pending(self, key: bytes) -> None:
-        """Remove pending.json while it holds ``key``."""
+    def withdraw_pending(self, key: bytes) -> dict | None:
+        """Take back the key's document as its command stops: one no
+        listener claimed, or one with its outcome, is removed; a claimed
+        one still waiting for its outcome stays. Returns the document as
+        it was, or None."""
         with self.locked():
-            try:
-                doc = self.read_pending()
-            except PairingError:
-                return
-            if doc is not None and doc["key"] == key.hex():
+            doc = self.read_pending(key)
+            if doc is not None and ("claimed" not in doc or _settled(doc)):
                 with contextlib.suppress(FileNotFoundError):
-                    self.pending_path.unlink()
+                    self.pending_file(key).unlink()
+        return doc
+
+
+def _settled(doc: dict) -> bool:
+    return "paired" in doc or "error" in doc
+
+
+def _pending_doc(doc) -> dict | None:
+    """A pending document of the written form, ``expires`` a float, or
+    None."""
+    if not isinstance(doc, dict) or not isinstance(doc.get("key"), str) \
+            or not _HEX64.fullmatch(doc["key"]):
+        return None
+    expires = doc.get("expires")
+    if isinstance(expires, bool) or not isinstance(expires, (int, float)):
+        return None
+    return {**doc, "expires": float(expires)}

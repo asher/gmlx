@@ -136,9 +136,9 @@ class Listener:
     every socket and connection. An accept loop that ends on an error logs
     it and turns the listener off (``active`` False, ``refusal`` says why).
     For a pairing, ``expect_pairing`` holds the key derived from the
-    printed code until a peer proves it, or the code expires; a pairing
-    written by another process (``ClusterHome.pending``) is honored too,
-    and its outcome is written back into that document.
+    printed code until a peer proves it, or the code expires. The pairings
+    other processes wait on in the pending folder are honored too: each is
+    claimed before it is stored, and its outcome is written back.
     """
 
     def __init__(self, home: pairing.ClusterHome, *, name: str, port: int,
@@ -175,10 +175,11 @@ class Listener:
         self._pair_key: bytes | None = None
         self._pair_expires = 0.0
         self._pair_name: str | None = None
+        # The outcome of a pairing with the code of expect_pairing, for the
+        # command that armed it: set once it is stored, or why the store
+        # failed. A handed pairing's outcome goes into its document.
         self.paired = threading.Event()
         self.paired_record: pairing.PeerRecord | None = None
-        # Why a pairing with the key of expect_pairing that passed its
-        # checks was not stored, for the CLI.
         self.pair_error: str | None = None
         self._mine: dict | None = None
 
@@ -199,7 +200,9 @@ class Listener:
         self.paired_record = None
         self.pair_error = None
 
-    def start(self) -> bool:
+    def start(self, *, quiet: bool = False) -> bool:
+        """Bind and serve. False when the port is taken, which ``quiet``
+        does not log."""
         if self.active:
             return True
         if self._want is not None:
@@ -225,7 +228,7 @@ class Listener:
                     self.refusal = (f"cluster port {port} is in use on {host}, by another "
                                     "gmlx serve or cluster command; the cluster is off in "
                                     "this process")
-                    _log.warning(self.refusal)
+                    (_log.debug if quiet else _log.warning)(self.refusal)
                     self._close_sockets()
                     return False
                 _log.info("cluster: cannot listen on %s port %s: %s", host, port, e)
@@ -377,23 +380,19 @@ class Listener:
             self._epoch = self._epoch % 0xFFFF + 1
             return self._epoch
 
-    def _pending_pair(self) -> tuple[bytes, str | None, bool] | None:
-        """``(key, name, handed)`` of the pairing waiting here; ``handed``
-        is True for one another process wrote to pending.json."""
+    def _pairing_keys(self) -> list[tuple[bytes, str | None, bool]]:
+        """``(key, name, handed)`` of each pairing a joiner may prove here:
+        the code of expect_pairing while it holds, then each one another
+        process waits on in the pending folder (``handed``)."""
+        out = []
         if self._pair_key is not None and time.time() < self._pair_expires:
-            return self._pair_key, self._pair_name, False
+            out.append((self._pair_key, self._pair_name, False))
         try:
-            doc = self.home.pending()
-        except pairing.PairingError:
-            return None
-        if doc is None:
-            return None
-        try:
-            key = bytes.fromhex(doc["key"])
-        except ValueError:
-            return None
-        name = doc.get("name")
-        return key, name if isinstance(name, str) else None, True
+            handed = self.home.pending_keys()
+        except (pairing.PairingError, OSError):
+            handed = []
+        out += [(k, n, True) for k, n in handed if k != self._pair_key]
+        return out
 
     def _send(self, conn: Conn, frame: Frame) -> None:
         conn.send(frame, deadline=time.monotonic() + CONTROL_TIMEOUT_S)
@@ -464,15 +463,15 @@ class Listener:
         pairing_req = theirs.get("purpose") == "pair"
         peer = None
         if pairing_req:
-            pend = self._pending_pair()
-            if pend is None:
+            # The joiner's one proof is checked against each code waiting
+            # here, so a guess gets one try per waiting code.
+            keys = self._pairing_keys()
+            if not keys:
                 self._refuse_logged(conn, hello, Status.E_AUTH,
                                     f"no pairing is waiting on {self.name}; run `gmlx "
                                     "cluster pair` there first", who)
                 return None
-            key, alias, handed = pend
         else:
-            handed = False
             try:
                 peer = self.home.find_id(id_c)
             except pairing.PairingError as e:
@@ -487,7 +486,7 @@ class Listener:
                     who)
                 return None
             try:
-                key, alias = peer.key_bytes(), None
+                keys = [(peer.key_bytes(), None, False)]
             except ValueError:
                 self._refuse_logged(conn, hello, Status.E_AUTH,
                                     f"the key {self.name} keeps for {peer.name} is damaged; "
@@ -500,13 +499,17 @@ class Listener:
             self._refuse_logged(conn, auth, Status.E_PROTO, "AUTH must follow HELLO", who)
             return None
         id_s = mine["node_id"]
-        if not pairing.verify(key, "client", nonce_c, nonce_s, id_c, id_s,
-                              (auth.meta or {}).get("mac")):
+        mac = (auth.meta or {}).get("mac")
+        match = next((k for k in keys
+                      if pairing.verify(k[0], "client", nonce_c, nonce_s, id_c, id_s, mac)),
+                     None)
+        if match is None:
             self._refuse_logged(conn, auth, Status.E_AUTH,
                                 "the pairing code does not match" if pairing_req
                                 else "the peer key does not match; pair the two Macs again",
                                 who)
             return None
+        key, alias, handed = match
         # The proof is the commit point: from here no new connection can
         # displace this one. One displaced before it got here ends.
         with self._conns_lock:
@@ -551,7 +554,20 @@ class Listener:
         refused with E_INTERNAL and its reason, and an OK that does not go
         out takes the store back. The waiting command learns the outcome
         from ``paired`` and ``pair_error``, or, for a pairing ``handed``
-        over in pending.json, from that document."""
+        over in the pending folder, from its document, which is claimed
+        first: one its command withdrew is refused."""
+        if handed:
+            try:
+                claimed = self.home.claim_pending(key)
+            except (pairing.PairingError, OSError) as e:
+                why = f"{self.name} could not claim the pairing: {e}"
+                _log.warning("cluster: refused %s: %s", who, why)
+                self._refuse(conn, info, Status.E_INTERNAL, why)
+                return
+            if not claimed:
+                self._refuse_logged(conn, info, Status.E_AUTH,
+                                    "the pairing code was withdrawn", who)
+                return
         try:
             rec, old = self._store_pairing(conn, theirs, key, nonce_c, nonce_s, alias)
         except (pairing.PairingError, OSError) as e:
@@ -567,24 +583,35 @@ class Listener:
             self._send(conn, info.reply())
         except ClusterLinkError:
             self._unstore_pairing(rec, old)
+            if handed:
+                self._release(key)
             raise
         conn.close()
+        _log.warning("cluster: paired with %s", rec.name)
         if handed:
             self._settle(key, {"paired": rec.node_id})
         else:
             self._pair_key = None
-        self.paired_record = rec
-        _log.warning("cluster: paired with %s", rec.name)
-        self.paired.set()
+            self.paired_record = rec
+            self.paired.set()
 
     def _settle(self, key: bytes, outcome: dict) -> None:
-        """Write the outcome of a pairing handed over in pending.json back
-        into it, for the command that waits there."""
+        """Write the outcome of a pairing handed over in the pending folder
+        into its document, for the command that waits on it."""
         try:
-            self.home.settle_pending(key, outcome)
+            if not self.home.settle_pending(key, outcome):
+                _log.warning("cluster: the document of a pairing handed over by `gmlx "
+                             "cluster pair` was gone when it ended (%s)",
+                             ", ".join(f"{k} {v}" for k, v in outcome.items()))
         except (pairing.PairingError, OSError) as e:
             _log.warning("cluster: could not tell the waiting `gmlx cluster pair` how its "
                          "pairing ended: %s", e)
+
+    def _release(self, key: bytes) -> None:
+        try:
+            self.home.release_pending(key)
+        except (pairing.PairingError, OSError) as e:
+            _log.warning("cluster: could not release the claim on a handed pairing: %s", e)
 
     def _store_pairing(self, conn: Conn, theirs: dict, key: bytes, nonce_c: str,
                        nonce_s: str, alias: str | None

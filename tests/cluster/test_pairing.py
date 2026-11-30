@@ -217,27 +217,118 @@ def test_an_expired_code_is_refused(make_node):
         pair_with(TcpTransport(), LOOPBACK, lst.port, "K7QD2MX9PT", mine=a.mine())
 
 
-def test_a_pairing_handed_over_in_pending_json_is_honored(make_node):
+def test_a_pairing_handed_over_in_the_pending_folder_is_honored(make_node):
     """The waiting command could not bind the port, so the listener of
-    another process reads the key from pending.json."""
+    another process reads the key from its document in the pending folder,
+    claims it and writes the outcome back."""
     a, b = make_node("alpha"), make_node("beta")
     lst = b.listen()
-    b.home.write_pending(pairing.pair_key("K7QD2MX9PT", b.home.node_id()),
-                         time.time() + 600, name="laptop")
-    assert stat.S_IMODE(b.home.pending_path.stat().st_mode) == 0o600
+    key = pairing.pair_key("K7QD2MX9PT", b.home.node_id())
+    b.home.write_pending(key, time.time() + 600, name="laptop")
+    (path,) = b.home.pending_dir.iterdir()
+    assert path.name == f"{b.home.pending_id(key)}.json" and key.hex() not in path.name
+    assert stat.S_IMODE(path.stat().st_mode) == 0o600
+    assert stat.S_IMODE(b.home.pending_dir.stat().st_mode) == 0o700
     pair_with(TcpTransport(), LOOPBACK, lst.port, "K7QD2MX9PT", mine=a.mine())
-    assert lst.paired.wait(10)
+    b.settle()
     assert b.home.find("laptop").node_id == a.home.node_id()
-    # The outcome waits in the document for the command that wrote it, and
-    # the code cannot be used again.
-    assert b.home.read_pending()["paired"] == a.home.node_id()
-    assert b.home.pending() is None
+    # The outcome waits in the document for the command that wrote it, the
+    # code cannot be used again, and the listener's own event stays clear.
+    doc = b.home.read_pending(key)
+    assert doc["paired"] == a.home.node_id() and "claimed" in doc
+    assert b.home.pending_keys() == [] and not lst.paired.is_set()
 
 
-def test_an_expired_pending_file_is_ignored(tmp_path):
+def test_a_code_withdrawn_during_the_handshake_pairs_nothing(make_node, monkeypatch):
+    """The command stops (Ctrl-C, or its code expires) while a joiner is in
+    the handshake: the listener's claim finds no document and refuses."""
+    a, b = make_node("alpha"), make_node("beta")
+    lst = b.listen()
+    key = pairing.pair_key("K7QD2MX9PT", b.home.node_id())
+    b.home.write_pending(key, time.time() + 600)
+    real = identity.version_refusal
+
+    def check(mine, theirs, **kw):
+        if mine.get("name") == "beta":          # the listener's own check
+            assert b.home.withdraw_pending(key) is not None
+        return real(mine, theirs, **kw)
+    monkeypatch.setattr(identity, "version_refusal", check)
+    with pytest.raises(ClusterRemoteError, match="the pairing code was withdrawn") as e:
+        pair_with(TcpTransport(), LOOPBACK, lst.port, "K7QD2MX9PT", mine=a.mine())
+    b.settle()
+    assert e.value.status == Status.E_AUTH
+    assert b.home.peers() == [] and a.home.peers() == []
+    assert b.home.read_pending(key) is None
+
+
+def test_a_handed_pairing_whose_ok_does_not_go_out_can_be_proved_again(make_node,
+                                                                        monkeypatch):
+    a, b = make_node("alpha"), make_node("beta")
+    lst = b.listen()
+    key = pairing.pair_key("K7QD2MX9PT", b.home.node_id())
+    b.home.write_pending(key, time.time() + 600)
+    real = lst._send
+
+    def send(conn, frame):
+        if frame.op == P.Op.AUTH | P.REPLY and not frame.meta:
+            conn.hang_up()
+            raise ClusterLinkError("the joiner is gone")
+        real(conn, frame)
+    monkeypatch.setattr(lst, "_send", send)
+    with pytest.raises(ClusterLinkError):
+        pair_with(TcpTransport(), LOOPBACK, lst.port, "K7QD2MX9PT", mine=a.mine())
+    b.settle()
+    assert b.home.peers() == [] and "claimed" not in b.home.read_pending(key)
+    monkeypatch.setattr(lst, "_send", real)
+    pair_with(TcpTransport(), LOOPBACK, lst.port, "K7QD2MX9PT", mine=a.mine())
+    b.settle()
+    assert b.home.read_pending(key)["paired"] == a.home.node_id()
+
+
+def test_a_settle_that_finds_no_document_logs_one_line(make_node, monkeypatch, caplog):
+    a, b = make_node("alpha"), make_node("beta")
+    lst = b.listen()
+    key = pairing.pair_key("K7QD2MX9PT", b.home.node_id())
+    b.home.write_pending(key, time.time() + 600)
+    real = pairing.ClusterHome.add_peer
+
+    def add(self, rec):
+        self.pending_file(key).unlink()         # removed by hand while it stores
+        return real(self, rec)
+    monkeypatch.setattr(pairing.ClusterHome, "add_peer", add)
+    with caplog.at_level(logging.WARNING, logger="gmlx.cluster.listener"):
+        pair_with(TcpTransport(), LOOPBACK, lst.port, "K7QD2MX9PT", mine=a.mine())
+        b.settle()
+    lines = [r.getMessage() for r in caplog.records if "was gone" in r.getMessage()]
+    assert lines == ["cluster: the document of a pairing handed over by `gmlx cluster pair` "
+                     f"was gone when it ended (paired {a.home.node_id()})"]
+
+
+def test_the_pending_folder_sweeps_expired_documents_and_caps_the_rest(tmp_path):
     home = pairing.ClusterHome(tmp_path)
-    home.write_pending(b"k" * 32, time.time() - 1)
-    assert home.pending() is None
+    old = pairing.pair_key("K7QD2MX9PT", home.node_id())
+    home.write_pending(old, time.time() - 1)
+    assert home.pending_keys() == [] and not home.pending_file(old).exists()
+    keys = [bytes([i]) * 32 for i in range(pairing.PENDING_MAX)]
+    for k in keys:
+        home.write_pending(k, time.time() + 600)
+    assert sorted(k for k, _ in home.pending_keys()) == keys
+    with pytest.raises(pairing.PairingError, match=f"^{pairing.PENDING_MAX} pairings already "
+                       "wait on this Mac; finish or stop one of them first$"):
+        home.write_pending(b"z" * 32, time.time() + 600)
+    assert home.withdraw_pending(keys[0]) is not None
+    home.write_pending(b"z" * 32, time.time() + 600)
+
+
+def test_a_pending_json_of_an_earlier_gmlx_is_never_read(make_node):
+    a, b = make_node("alpha"), make_node("beta")
+    lst = b.listen()
+    b.home.path.mkdir(parents=True, exist_ok=True)
+    (b.home.path / "pending.json").write_text(json.dumps(
+        {"key": pairing.pair_key("K7QD2MX9PT", b.home.node_id()).hex(),
+         "expires": time.time() + 600, "name": None}))
+    with pytest.raises(ClusterRemoteError, match="no pairing is waiting"):
+        pair_with(TcpTransport(), LOOPBACK, lst.port, "K7QD2MX9PT", mine=a.mine())
 
 
 def _rec(node_id, name):

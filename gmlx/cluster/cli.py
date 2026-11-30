@@ -286,17 +286,23 @@ def _join(a, home, ccfg) -> int:
     return 0
 
 
-def _handed_over(home, key: bytes):
-    """How the pairing this command handed to another process's listener
-    in pending.json stands: None while it waits, the stored peer record,
-    or the text of an error. Raises PairingError when pending.json or the
-    peer store cannot be read."""
-    doc = home.read_pending()
+GONE = ("the listener that took this pairing did not say how it ended; its log says "
+        "why, and `gmlx cluster status` shows whether it was stored")
+STILL_STORING = ("the listener that took this pairing had not said how it ended when this "
+                 "command stopped; `gmlx cluster status` shows whether it was stored")
+
+
+def _pause(seconds: float) -> None:
+    """The wait between two looks at a handed pairing's document."""
+    time.sleep(seconds)
+
+
+def _outcome(home, doc):
+    """How a pairing this command handed over stands, from its pending
+    document: None while it waits or is being stored, else the stored
+    peer record or the text of an error."""
     if doc is None:
-        return ("the listener that took this pairing did not say how it ended; its "
-                "log says why, and `gmlx cluster status` shows whether it was stored")
-    if doc["key"] != key.hex():
-        return "another `gmlx cluster pair` on this Mac replaced this pairing code"
+        return GONE
     if "error" in doc:
         return _said(doc["error"])
     if "paired" not in doc:
@@ -307,8 +313,50 @@ def _handed_over(home, key: bytes):
         "is gone since")
 
 
-def _wait(a, home, ccfg) -> int:
+def _take_back(home, key: bytes):
+    """Withdraw this command's handed pairing as it stops: None when no
+    listener had claimed it, else how the pairing ended, waited for up to
+    two handshake deadlines when a listener has claimed it but not said."""
+    from .link import CONTROL_TIMEOUT_S
+
+    doc = home.withdraw_pending(key)
+    if doc is not None and "claimed" not in doc:
+        return None
+    due = time.monotonic() + 2 * CONTROL_TIMEOUT_S
+    try:
+        while True:
+            got = _outcome(home, doc)
+            if got is not None:
+                home.withdraw_pending(key)
+                return got
+            if time.monotonic() >= due:
+                return STILL_STORING
+            _pause(0.5)
+            doc = home.read_pending(key)
+    except KeyboardInterrupt:
+        return STILL_STORING
+
+
+def _offer(lst, home, ccfg, name: str):
+    """Print where this Mac waits, and advertise it on the bridge when
+    discovery is on; returns the advert, or None."""
     from . import discovery
+
+    adv = None
+    if ccfg.discover:
+        bridge = discovery.thunderbolt_bridge() if ccfg.bind == "thunderbolt" else None
+        if bridge:
+            adv = discovery.advertise(name, lst.port, bridge,
+                                      {"node": home.node_id(), "pairing": "1",
+                                       "proto": "1"})
+    addrs = ", ".join(h for h in lst.addresses if h != "127.0.0.1")
+    if addrs:
+        print(f"If it does not find this Mac, add: --host {addrs.split(', ')[0]} "
+              f"--port {lst.port}   (this Mac: {addrs})", flush=True)
+    return adv
+
+
+def _wait(a, home, ccfg) -> int:
     from .link import Timeouts
     from .listener import Listener
     from .pairing import PAIR_WINDOW_S, PairingError, new_code, pair_key
@@ -328,70 +376,75 @@ def _wait(a, home, ccfg) -> int:
     # Armed before the port opens, so the other Mac can never connect
     # ahead of it.
     lst.expect_pairing(key, expires, name=alias)
-    started = lst.start()
-    adv = None
-    if started and ccfg.discover:
-        bridge = discovery.thunderbolt_bridge() if ccfg.bind == "thunderbolt" else None
-        if bridge:
-            adv = discovery.advertise(name, lst.port, bridge,
-                                      {"node": home.node_id(), "pairing": "1",
-                                       "proto": "1"})
-    if not started:
+    handed = not lst.start()
+    if handed:
         # A running listener on this Mac holds the port; hand it the pairing.
         try:
             home.write_pending(key, expires, name=alias)
-        except OSError as e:
+        except (PairingError, OSError) as e:
             print(f"error: cannot hand the pairing to the listener on port {port}: {e}",
                   file=sys.stderr)
             return 1
     print(f"pairing code: {code}")
     print(f"On the other Mac, run: gmlx cluster pair {code}")
-    if started:
-        addrs = ", ".join(h for h in lst.addresses if h != "127.0.0.1")
-        if addrs:
-            print(f"If it does not find this Mac, add: --host {addrs.split(', ')[0]} "
-                  f"--port {lst.port}   (this Mac: {addrs})")
+    adv = None if handed else _offer(lst, home, ccfg, name)
     print(f"Waiting {PAIR_WINDOW_S / 60:.0f} minutes. Ctrl-C stops.", flush=True)
-    rec = None
+    got = None              # the stored peer record, or the text of an error
+    stopped = False
+    take_over = True
     try:
-        while time.time() < expires:
-            if started:
+        while got is None and time.time() < expires:
+            if not handed:
                 if lst.paired.wait(timeout=0.5):
-                    rec = lst.paired_record
-                    break
-                if lst.pair_error:
-                    print(f"error: {lst.pair_error}", file=sys.stderr)
-                    return 1
-            else:
-                time.sleep(0.5)
-                try:
-                    done = _handed_over(home, key)
-                except PairingError as e:
-                    print(f"error: {e}", file=sys.stderr)
-                    return 1
-                if isinstance(done, str):
-                    print(f"error: {done}", file=sys.stderr)
-                    return 1
-                if done is not None:
-                    rec = done
-                    break
+                    got = lst.paired_record
+                elif lst.pair_error:
+                    got = lst.pair_error
+                continue
+            _pause(0.5)
+            doc = home.read_pending(key)
+            got = _outcome(home, doc)
+            if got is None and doc is not None and "claimed" not in doc and take_over \
+                    and lst.start(quiet=True):
+                # The listener that held the port is gone: take the code
+                # back and wait on the port here, unless a listener has
+                # claimed it since.
+                doc = home.withdraw_pending(key)
+                if doc is not None and "claimed" in doc:
+                    lst.stop()
+                    take_over = False
+                    got = _outcome(home, doc)
+                    continue
+                handed = False
+                print(f"Port {lst.port} is free again; this command waits on it now.")
+                adv = _offer(lst, home, ccfg, name)
     except KeyboardInterrupt:
-        print("stopped; no Mac was paired", file=sys.stderr)
-        return 130
+        stopped = True
+    except PairingError as e:
+        got = str(e)
     finally:
         if adv is not None:
             adv.stop()
         lst.stop()
-        if not started:
-            try:
-                home.clear_pending(key)
-            except (PairingError, OSError) as e:
-                print(f"warning: {e}", file=sys.stderr)
-    if rec is None:
+    try:
+        if handed and got is None:
+            got = _take_back(home, key)
+        elif handed:
+            home.withdraw_pending(key)
+    except PairingError as e:
+        got = got or str(e)
+    if got is None and lst.paired.is_set():
+        got = lst.paired_record          # it paired as this command stopped
+    if isinstance(got, str):
+        print(f"error: {got}", file=sys.stderr)
+        return 1
+    if got is None:
+        if stopped:
+            print("stopped; no Mac was paired", file=sys.stderr)
+            return 130
         print("error: the pairing code expired; run `gmlx cluster pair` again",
               file=sys.stderr)
         return 1
-    print(f"paired with {rec.name}" + (f" at {rec.host}" if rec.host else ""))
+    print(f"paired with {got.name}" + (f" at {got.host}" if got.host else ""))
     return 0
 
 

@@ -10,6 +10,8 @@ import queue
 import re
 import socket
 import threading
+import time
+import types
 
 import pytest
 
@@ -186,12 +188,13 @@ def test_a_waiting_pair_that_cannot_store_says_why_in_one_line(make_node, monkey
 def _spy_waits(monkeypatch, codes):
     """Patch what `gmlx cluster pair` without a code makes, so a test can
     wait on it: returns two queues, of ``(listener, started)`` for each
-    listener it starts and of each key it hands over in pending.json."""
+    start, retries included, and of each key it hands over in the pending
+    folder."""
     starts, handed = queue.Queue(), queue.Queue()
 
     class Spy(listener.Listener):
-        def start(self):
-            ok = super().start()
+        def start(self, *, quiet=False):
+            ok = super().start(quiet=quiet)
             starts.put((self, ok))
             return ok
     real = pairing.ClusterHome.write_pending
@@ -215,37 +218,53 @@ def _waiting(tmp_path, *argv, name="alpha"):
     return t, rc
 
 
-def test_two_waiting_pairs_on_one_mac_each_report_their_own(make_node, monkeypatch,
-                                                            tmp_path, capsys):
-    """The first `gmlx cluster pair` holds the port and the second hands
-    its code over in pending.json. A pairing with the first's code leaves
-    the second's alone, and the second reports only the Mac that proves
-    its own code, here through a listener that starts later."""
+def _no_docs(home) -> bool:
+    return not list(home.pending_dir.glob("*.json"))
+
+
+def _until_started(starts) -> None:
+    """Wait for a start that bound the port, past the retries that did not."""
+    while not starts.get(timeout=30)[1]:
+        pass
+
+
+@pytest.mark.parametrize("order", ["first", "second"])
+@pytest.mark.parametrize("holder", ["serve", "command"])
+def test_two_waiting_pairs_are_each_paired_by_their_own_joiner(make_node, monkeypatch,
+                                                                tmp_path, capsys, holder,
+                                                                order):
+    """Two `gmlx cluster pair` commands wait on one Mac at once, the port
+    held by a serve-like listener or by the first command. Each code pairs
+    the joiner that proves it, in either order, and each command reports
+    only its own."""
     a, b, c = make_node("alpha"), make_node("beta"), make_node("gamma")
     starts, handed = _spy_waits(monkeypatch, ["K7QD2MX9PT", "H4RW8NC3JV"])
     _as(monkeypatch, a)
-    first, rc1 = _waiting(tmp_path, "--port", "0")
-    lst, ok = starts.get(timeout=30)
-    assert ok
-    second, rc2 = _waiting(tmp_path, "--port", str(lst.port))
-    try:
-        assert starts.get(timeout=30)[1] is False
-        key = handed.get(timeout=30)
-        pair_with(TcpTransport(), "127.0.0.1", lst.port, "K7QD2MX9PT", mine=b.mine())
-        first.join(60)
-        assert rc1 == [0]
-        doc = a.home.read_pending()
-        assert doc["key"] == key.hex() and not {"paired", "error"} & set(doc)
-        assert second.is_alive()
-        serve = a.listen()
-        pair_with(TcpTransport(), "127.0.0.1", serve.port, "H4RW8NC3JV", mine=c.mine())
-    finally:
-        second.join(60)
-    assert rc2 == [0]
+    if holder == "serve":
+        port = a.listen().port
+        one, rc1 = _waiting(tmp_path, "--port", str(port), "--name", "one")
+        handed.get(timeout=30)
+    else:
+        one, rc1 = _waiting(tmp_path, "--port", "0", "--name", "one")
+        lst, ok = starts.get(timeout=30)
+        assert ok
+        port = lst.port
+    two, rc2 = _waiting(tmp_path, "--port", str(port), "--name", "two")
+    handed.get(timeout=30)
+    joins = [(b, "K7QD2MX9PT"), (c, "H4RW8NC3JV")]
+    for node, code in joins if order == "first" else joins[::-1]:
+        pair_with(TcpTransport(), "127.0.0.1", port, code, mine=node.mine())
+        if holder == "command" and order == "first" and code == "K7QD2MX9PT":
+            one.join(60)            # the first command ends, and the second
+            _until_started(starts)  # takes the port over
+    one.join(60)
+    two.join(60)
+    assert rc1 == [0] and rc2 == [0]
     out = capsys.readouterr().out
-    assert out.count("paired with beta") == 1 and out.count("paired with gamma") == 1
-    assert {p.name for p in a.home.peers()} == {"beta", "gamma"}
-    assert not a.home.pending_path.exists()
+    assert out.count("paired with one") == 1 and out.count("paired with two") == 1
+    assert a.home.find("one").node_id == b.home.node_id()
+    assert a.home.find("two").node_id == c.home.node_id()
+    assert _no_docs(a.home)
 
 
 def test_a_repairing_handed_to_the_listener_holding_the_port_is_reported(
@@ -257,22 +276,147 @@ def test_a_repairing_handed_to_the_listener_holding_the_port_is_reported(
     _as(monkeypatch, b)
     t, rc = _waiting(tmp_path, "--port", str(b.listener.port), name="beta")
     try:
-        assert starts.get(timeout=30)[1] is False
         handed.get(timeout=30)
         pair_with(TcpTransport(), "127.0.0.1", b.listener.port, "K7QD2MX9PT", mine=a.mine())
     finally:
         t.join(60)
     assert rc == [0]
     assert "paired with alpha" in capsys.readouterr().out
-    assert not b.home.pending_path.exists()
+    assert _no_docs(b.home)
+
+
+def test_a_claimed_code_survives_ctrl_c_and_reports_its_outcome(make_node, monkeypatch,
+                                                                tmp_path, capsys):
+    """Ctrl-C lands while the listener holding the port stores a pairing
+    it has claimed: the command waits for the outcome and prints it."""
+    a, b = make_node("alpha"), make_node("beta")
+    serve = a.listen()
+    _spy_waits(monkeypatch, ["K7QD2MX9PT"])
+    claimed, release, settled = threading.Event(), threading.Event(), threading.Event()
+    home_cls = pairing.ClusterHome
+    real_claim, real_add, real_settle = (home_cls.claim_pending, home_cls.add_peer,
+                                         home_cls.settle_pending)
+
+    def claim(self, key):
+        ok = real_claim(self, key)
+        claimed.set()
+        return ok
+
+    def add(self, rec):
+        assert release.wait(30)
+        return real_add(self, rec)
+
+    def settle(self, key, outcome):
+        try:
+            return real_settle(self, key, outcome)
+        finally:
+            settled.set()
+    joiner = []
+
+    def pause(seconds):
+        if not joiner:
+            # The first look: a joiner proves the code, and Ctrl-C lands
+            # once the listener has claimed it.
+            joiner.append(threading.Thread(target=pair_with, args=(
+                TcpTransport(), "127.0.0.1", serve.port, "K7QD2MX9PT"),
+                kwargs={"mine": b.mine()}, daemon=True))
+            joiner[0].start()
+            assert claimed.wait(30)
+            raise KeyboardInterrupt
+        release.set()               # the store goes on only while the command waits
+        assert settled.wait(30)
+    monkeypatch.setattr(home_cls, "claim_pending", claim)
+    monkeypatch.setattr(home_cls, "add_peer", add)
+    monkeypatch.setattr(home_cls, "settle_pending", settle)
+    monkeypatch.setattr(cli, "_pause", pause)
+    _as(monkeypatch, a)
+    t, rc = _waiting(tmp_path, "--port", str(serve.port))
+    try:
+        t.join(60)
+    finally:
+        release.set()
+    joiner[0].join(30)
+    assert rc == [0]
+    assert "paired with beta" in capsys.readouterr().out
+    assert a.home.find("beta").node_id == b.home.node_id()
+    assert _no_docs(a.home)
+
+
+def test_a_waiting_pair_takes_over_the_port_when_its_holder_exits(make_node, monkeypatch,
+                                                                  tmp_path, capsys):
+    a, b = make_node("alpha"), make_node("beta")
+    serve = a.listen()
+    port = serve.port
+    starts, handed = _spy_waits(monkeypatch, ["K7QD2MX9PT"])
+    _as(monkeypatch, a)
+    t, rc = _waiting(tmp_path, "--port", str(port))
+    try:
+        assert starts.get(timeout=30)[1] is False
+        handed.get(timeout=30)
+        serve.stop()
+        _until_started(starts)
+        pair_with(TcpTransport(), "127.0.0.1", port, "K7QD2MX9PT", mine=b.mine())
+    finally:
+        t.join(60)
+    assert rc == [0]
+    out = capsys.readouterr().out
+    assert f"Port {port} is free again; this command waits on it now." in out
+    assert "paired with beta" in out and _no_docs(a.home)
+
+
+def test_a_waiting_pair_past_the_cap_is_refused_in_one_line(make_node, monkeypatch, tmp_path,
+                                                            capsys):
+    a = make_node("alpha")
+    serve = a.listen()
+    for i in range(pairing.PENDING_MAX):
+        a.home.write_pending(bytes([i]) * 32, time.time() + 600)
+    _as(monkeypatch, a)
+    t, rc = _waiting(tmp_path, "--port", str(serve.port))
+    t.join(60)
+    assert rc == [1]
+    (line,) = capsys.readouterr().err.splitlines()
+    assert line == (f"error: cannot hand the pairing to the listener on port {serve.port}: "
+                    f"{pairing.PENDING_MAX} pairings already wait on this Mac; finish or "
+                    "stop one of them first")
+
+
+def test_each_state_of_a_handed_pairing_reads_as_its_outcome(make_node, monkeypatch):
+    """What the waiting command prints for each state of its document, and
+    what it takes back as it stops."""
+    a, b = make_node("alpha"), make_node("beta")
+    home = a.home
+    peer = home.add_peer(pairing.PeerRecord(node_id=b.home.node_id(), name="beta",
+                                            key="00" * 32, host="127.0.0.1"))
+    key = b"k" * 32
+    doc = {"key": key.hex(), "expires": time.time() + 600, "name": None}
+    took = {**doc, "claimed": 1.0}
+    assert cli._outcome(home, None) == cli.GONE
+    assert cli._outcome(home, doc) is None and cli._outcome(home, took) is None
+    assert cli._outcome(home, {**took, "paired": peer.node_id}).name == "beta"
+    assert cli._outcome(home, {**took, "paired": "f" * 32}) == (
+        "the pairing with node ffffffff was stored and its record is gone since")
+    assert cli._outcome(home, {**took, "error": "no\nroom"}) == "no\\nroom"
+    # As it stops: an unclaimed code is taken back and nothing paired.
+    home.write_pending(key, time.time() + 600)
+    assert cli._take_back(home, key) is None and home.read_pending(key) is None
+    # A claimed one is waited for, two handshake deadlines on a clock that
+    # jumps, and then left for its listener, which may still write.
+    home.write_pending(key, time.time() + 600)
+    assert home.claim_pending(key)
+    ticks = iter(range(0, 1000, 4))
+    monkeypatch.setattr(cli, "time", types.SimpleNamespace(monotonic=lambda: next(ticks)))
+    monkeypatch.setattr(cli, "_pause", lambda seconds: None)
+    assert cli._take_back(home, key) == cli.STILL_STORING
+    assert home.settle_pending(key, {"paired": peer.node_id})
+    assert cli._take_back(home, key).name == "beta" and home.read_pending(key) is None
 
 
 @pytest.mark.parametrize("outcome_lost", [False, True])
 def test_a_store_that_fails_in_the_listener_holding_the_port_reaches_the_waiting_pair(
         make_node, monkeypatch, tmp_path, capsys, outcome_lost):
-    """The listener writes why into pending.json. When the disk refuses
-    that too, it removes the document, and the command says where the
-    reason is."""
+    """The listener writes why into the command's document. When the disk
+    refuses that too, it removes the document, and the command says where
+    the reason is."""
     a, b = make_node("alpha"), make_node("beta")
     serve = a.listen()
     starts, handed = _spy_waits(monkeypatch, ["K7QD2MX9PT"])
@@ -291,7 +435,6 @@ def test_a_store_that_fails_in_the_listener_holding_the_port_reaches_the_waiting
     _as(monkeypatch, a)
     t, rc = _waiting(tmp_path, "--port", str(serve.port))
     try:
-        assert starts.get(timeout=30)[1] is False
         handed.get(timeout=30)
         with pytest.raises(ClusterRemoteError) as e:
             pair_with(TcpTransport(), "127.0.0.1", serve.port, "K7QD2MX9PT", mine=b.mine())
@@ -304,8 +447,7 @@ def test_a_store_that_fails_in_the_listener_holding_the_port_reaches_the_waiting
     assert line == ("error: the listener that took this pairing did not say how it ended; "
                     "its log says why, and `gmlx cluster status` shows whether it was "
                     "stored" if outcome_lost else f"error: {why}")
-    assert a.home.peers() == [] and b.home.peers() == []
-    assert not a.home.pending_path.exists()
+    assert a.home.peers() == [] and b.home.peers() == [] and _no_docs(a.home)
 
 
 @pytest.mark.parametrize("link_local", [True, False])
