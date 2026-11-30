@@ -244,7 +244,7 @@ def test_warm_touch_leaves_a_streaming_bound_model(on_cpu, monkeypatch):
     monkeypatch.delenv("GMLX_RESIDENCY_WARM", raising=False)
     _metal(monkeypatch, **{WS: 100})
     calls = []
-    monkeypatch.setattr(loader, "start_populate", lambda p, log: calls.append(p))
+    monkeypatch.setattr(loader, "start_populate", lambda p, log, **kw: calls.append(p))
     loader._warm_touch_pass([], 1000, log=lambda *_: None, paths=["m.gguf"],
                             batch_bytes=1, threshold_bytes=10**6)
     assert calls == []
@@ -258,7 +258,7 @@ def test_warm_touch_runs_on_the_gpu_device_only(on_cpu, monkeypatch):
     monkeypatch.delenv("GMLX_RESIDENCY_WARM", raising=False)
     populated, logs = [], []
     monkeypatch.setattr(loader, "start_populate",
-                        lambda p, log: populated.append(p))
+                        lambda p, log, **kw: populated.append(p))
     arrays = [mx.ones((64, 64))]
 
     def warm():
@@ -279,7 +279,7 @@ def test_early_populate(on_cpu, monkeypatch, tmp_path):
     monkeypatch.delenv("GMLX_POPULATE_EARLY", raising=False)
     calls = []
     monkeypatch.setattr(populate, "start_populate",
-                        lambda p, log: calls.append(p))
+                        lambda p, log, **kw: calls.append(p))
     shard = tmp_path / "m.gguf"
     shard.write_bytes(b"\0" * 64)
     populate.maybe_populate_for_load([str(shard)], log=lambda *_: None)

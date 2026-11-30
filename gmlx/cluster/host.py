@@ -73,10 +73,18 @@ class SegmentOpError(Exception):
 class Progress:
     """Where a segment's load stands, for its LOAD's CONTINUE frames:
     ``queued`` until its build starts, then ``loading`` with the bytes of
-    the layers read so far."""
+    its tensors read so far. The page-cache populate's readers count
+    them (``add``) as they read, so the count rises while the loader
+    works and stops when the load hangs."""
 
     state: str = protocol.STATE_QUEUED
     nbytes: int = 0
+    _lock: threading.Lock = field(default_factory=threading.Lock, repr=False,
+                                  compare=False)
+
+    def add(self, nbytes: int) -> None:
+        with self._lock:
+            self.nbytes += int(nbytes)
 
 
 @dataclass
@@ -225,24 +233,15 @@ class SegmentHost:
         if spec.loader is not None:
             self.model, self.adapter = spec.loader(spec)
             return
-        import mlx.core as mx
-        from mlx.utils import tree_flatten
-
         from gmlx.load.loader import load_model
 
         from .contract import adapter_for
 
-        model, config, _tok = load_model(spec.path, segment=spec.segment)
+        model, config, _tok = load_model(spec.path, segment=spec.segment,
+                                         on_read=spec.progress.add)
         adapter = adapter_for(str(config.get("model_type") or spec.model_type))
         if adapter is None:
             raise ClusterRefusal(f"{spec.model_type} is not split")
-        trunk = adapter.trunk_of(model)
-        # Each layer's weights are read in turn, so the LOAD's count rises
-        # as they are.
-        for i in spec.segment.layers:
-            arrays = list(dict(tree_flatten(trunk.layers[i].parameters())).values())
-            mx.eval(arrays)
-            spec.progress.nbytes += sum(int(a.nbytes) for a in arrays)
         self.model, self.adapter = model, adapter
 
     # The ops, each on the segment's thread.

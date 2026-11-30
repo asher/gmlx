@@ -328,6 +328,8 @@ node's share of a split model from that node's own copy of the GGUF:
 - The names it does not read come from the shards' headers and go to
   the wire loader as `extra_skip`, so they get no mmap view. Their shapes
   still reach config synthesis, so every segment builds the same config.
+- The page-cache populate reads only the tensors the segment reads, and
+  the budget it checks is their bytes, not the file's.
 - The model is built whole, and sanitize and the installs see the whole
   skeleton. The adapter then prunes it to the segment just before the
   weights load, and the fill check runs on what is left.
@@ -394,7 +396,12 @@ folders for a file of that basename and identity, and answers
 or one that holds layer 0, is `E_REFUSED`. While the pool builds the
 segment the follower sends a `CONTINUE` every 2 s, with the state
 `queued` while the load waits behind another build of this Mac's, then
-`loading` and the bytes of the layers read so far. The reply's header
+`loading` and the bytes of the segment's tensors read so far. The
+page-cache populate reads those tensors and no others of the file, and
+its readers count each run as they read it, so the count rises while
+the loader works on the rest. A load that hangs stops the count, and the
+coordinator fails the LOAD once `timeout_s` passes without progress.
+The reply's header
 model id names the segment on this link, and its meta has `model`,
 `start`, `end`, `weight_bytes` and `kv_bytes`. A second LOAD of the same
 range on a link gets the same id; a LOAD from another link shares the

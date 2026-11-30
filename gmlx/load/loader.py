@@ -853,6 +853,7 @@ def _warm_mmap_residency(
     model, *, log=print, paths: list[str] | None = None,
     batch_bytes: int = 4 << 30, threshold_bytes: int | None = None,
     active_before: float | None = None, source_key: tuple | None = None,
+    keep=None, on_read=None,
 ) -> None:
     """Pre-wire GPU residency of mmap-backed weights in small batches.
 
@@ -873,6 +874,7 @@ def _warm_mmap_residency(
     the page-cache populate runs. On the CPU default device nothing is
     wired, so only the populate runs there as well. GMLX_RESIDENCY_WARM=0
     disables everything, =1 forces the GPU touch regardless of size.
+    ``keep`` and ``on_read`` go to the populate (``start_populate``).
     """
     pairs = cast(list[tuple[str, mx.array]], tree_flatten(model.parameters()))
     total = sum(a.nbytes for _, a in pairs)
@@ -900,7 +902,8 @@ def _warm_mmap_residency(
     try:
         _warm_touch_pass(arrays, total, log=log, paths=paths,
                          batch_bytes=batch_bytes,
-                         threshold_bytes=threshold_bytes)
+                         threshold_bytes=threshold_bytes, keep=keep,
+                         on_read=on_read)
     finally:
         # Register on every exit path: the headroom estimate needs weight
         # bytes counted whether or not the touch pass ran. Only bytes
@@ -930,7 +933,8 @@ def _warm_mmap_residency(
 
 
 def _warm_touch_pass(
-    arrays, total, *, log, paths, batch_bytes, threshold_bytes,
+    arrays, total, *, log, paths, batch_bytes, threshold_bytes, keep=None,
+    on_read=None,
 ) -> None:
     mode = os.environ.get("GMLX_RESIDENCY_WARM", "")
     if mode == "0":
@@ -945,7 +949,9 @@ def _warm_touch_pass(
     if mode != "1" and budget is not None and total > budget:
         return  # streaming-bound: bytes are page cache, never wired
     if paths:
-        start_populate(paths, log=log)
+        # A segment's populate reads its own tensors (``keep``), not the
+        # file: ``total`` is the segment's, and the file may be past RAM.
+        start_populate(paths, log=log, keep=keep, on_read=on_read)
     if mode != "1" and total < threshold_bytes:
         return
     if cpu_default_device() or not arrays:
@@ -1715,6 +1721,7 @@ def load_model(
     rope_override: rope_scaling.RopeOverride | None = None,
     decision: bool = False,
     segment=None,
+    on_read=None,
 ):
     """Load a text-only GGUF K-quant file into an mlx-lm model.
 
@@ -1748,7 +1755,11 @@ def load_model(
             that segment's layers of a split model. The tensors it does
             not hold get no mmap view, and the built model is pruned to
             the segment before its weights load. The model type must have
-            a cluster adapter.
+            a cluster adapter. Its page-cache populate reads only the
+            tensors it holds.
+        on_read: called with the bytes of each run the page-cache populate
+            reads, from its reader threads: the load's progress through
+            its weights.
     """
 
     _log = loadlog.verbose_print
@@ -1774,7 +1785,8 @@ def load_model(
     # Kick off the page-cache populate as early as the shard list exists so
     # the disk stream overlaps the whole CPU-bound remainder of load (the
     # phase-7 residency warm dedupes via the populate registry).
-    maybe_populate_for_load(pf.shards, log=_log)
+    keep = None if segment is None else segment.holds
+    maybe_populate_for_load(pf.shards, log=_log, keep=keep, on_read=on_read)
 
     # Larger-than-RAM shards leave a stale cache remnant that taxes the next
     # process's fault path; sweep it back to the free list at exit.
@@ -2144,7 +2156,8 @@ def load_model(
             _log(f"[dtype] {n_norms} norms keep float32 weights and return "
                  f"{act_name} ({NORM_ENV_VAR}=activation casts them)")
     _warm_mmap_residency(model, log=_log, paths=pf.shards,
-                         active_before=active_before)
+                         active_before=active_before, keep=keep,
+                         on_read=on_read)
 
     # DiffusionGemma's denoiser needs a dense float embedding table for its
     # probability-weighted soft-embedding step; dequantize it post-load.

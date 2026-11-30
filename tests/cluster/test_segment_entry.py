@@ -6,7 +6,9 @@ stock loads, and every GGUF is minted for the test."""
 from __future__ import annotations
 
 import importlib
+import os
 import threading
+import time
 from types import SimpleNamespace
 
 import pytest
@@ -16,11 +18,14 @@ import mlx.core as mx
 from gmlx.cache.kv_cache import KVCache
 from gmlx.cluster import host as host_mod
 from gmlx.cluster import protocol as P
-from gmlx.cluster.errors import ClusterRemoteError, Status
+from gmlx.cluster.errors import ClusterLinkError, ClusterRemoteError, Status
 from gmlx.cluster.host import Hosting, SegmentHost, SegmentSpec, resolve_in
 from gmlx.cluster.identity import gguf_identity
+from gmlx.cluster.link import Timeouts
 from gmlx.cluster.protocol import Op
 from gmlx.cluster.segment import Segment, held_bytes
+from gmlx.load import loader as loader_mod
+from gmlx.load import populate
 from gmlx.serve.residency import SEGMENT_KIND
 from test_loader_api import _HD, _KV, _mint_tiny_llama
 from test_residency import GB, acquire, make_pool, resident
@@ -333,6 +338,133 @@ def test_a_load_queued_behind_a_build_of_this_mac_says_so(follower, monkeypatch)
         if f.pool._build_lock.locked() and not seen:
             f.pool._build_lock.release()
     assert seen[0] == P.STATE_QUEUED and reply.model == 1
+
+
+class _Reads:
+    """The page-cache populate's reads, each run let through by ``allow``
+    or all of them once ``open``; and the byte range of each."""
+
+    def __init__(self):
+        self.cv = threading.Condition()
+        self.allowed = 0
+        self.free = False
+        self.ranges: list = []
+
+    def allow(self, n: int = 1) -> None:
+        with self.cv:
+            self.allowed += n
+            self.cv.notify_all()
+
+    def open(self) -> None:
+        with self.cv:
+            self.free = True
+            self.cv.notify_all()
+
+    def take(self) -> None:
+        with self.cv:
+            self.cv.wait_for(lambda: self.free or self.allowed > 0)
+            if not self.free:
+                self.allowed -= 1
+
+
+@pytest.fixture
+def reads(monkeypatch):
+    """A segment load whose populate reads a 4 KiB run at a time on one
+    reader, the whole of its tensors before the load returns, a run only
+    when ``reads`` lets one through. The test's link fails a load whose
+    count stands still for 1 s, and the follower sends a CONTINUE every
+    0.1 s."""
+    monkeypatch.setattr(populate, "_streams", {})
+    monkeypatch.setattr(populate, "_POPULATE_CHUNK", 4096)
+    monkeypatch.setattr(populate, "_POPULATE_WORKERS", 1)
+
+    def resident(path, **kw):
+        """Cold, until a stream has read all it wants of the file."""
+        st = populate._streams.get(os.path.realpath(path))
+        return 1.0 if st is not None and st.done >= st.want else 0.0
+    monkeypatch.setattr(populate, "resident_fraction", resident)
+    monkeypatch.setenv("GMLX_POPULATE_WAIT_TAIL", "0")
+    monkeypatch.setattr(host_mod, "CONTINUE_EVERY_S", 0.1)
+    r = _Reads()
+    real = os.preadv
+
+    def preadv(fd, bufs, off):
+        if threading.current_thread().name != "gmlx-populate":
+            return real(fd, bufs, off)
+        r.take()
+        n = real(fd, bufs, off)
+        with r.cv:
+            r.ranges.append((off, off + n))
+        return n
+    monkeypatch.setattr(os, "preadv", preadv)
+    yield r
+    r.open()
+
+
+def _kept(f):
+    (runs,) = populate.kept_ranges([f.path], Segment(2, 4, 4).holds).values()
+    return runs
+
+
+@pytest.mark.parametrize("early", [True, False])
+def test_a_load_slower_than_timeout_s_lives_while_its_count_rises(follower, reads,
+                                                                  monkeypatch, early):
+    """Each CONTINUE lets one more run of the segment's tensors be read, so
+    the load outlives the link's 1 s stall limit and every frame but the
+    first few shows more bytes than the last. The populate reads the
+    segment's tensors and nothing else of the file, from the early kick
+    or, with that off, from the residency warm's."""
+    f = follower
+    monkeypatch.setenv("GMLX_POPULATE_EARLY", "1" if early else "0")
+    link = f.a.link_to(f.b, timeouts=Timeouts(timeout_s=1.0))
+    seen: list = []
+
+    def on_continue(state, nbytes):
+        seen.append((state, nbytes))
+        reads.allow()
+    t0 = time.monotonic()
+    try:
+        reply = _load(f, link=link, on_continue=on_continue)
+        elapsed = time.monotonic() - t0
+    finally:
+        link.bye()
+    runs = _kept(f)
+    want = sum(b - a for a, b in runs)
+    (seg,) = _segments(f.pool)
+    assert reply.model == 1 and elapsed > link.timeouts.timeout_s
+    assert seg.segment.spec.progress.nbytes == want >= held_bytes([f.path], Segment(2, 4, 4))
+    counts = [n for state, n in seen if state == P.STATE_LOADING]
+    assert counts == sorted(counts) and len(set(counts)) > want // 4096 // 2
+    assert all(any(a <= lo and hi <= b for a, b in runs) for lo, hi in reads.ranges)
+    assert sum(hi - lo for lo, hi in reads.ranges) == want
+
+
+def test_a_load_that_hangs_once_its_bytes_are_read_fails_at_timeout_s(follower, reads,
+                                                                     monkeypatch):
+    """The reads run free and the load then hangs: the count stops at the
+    segment's bytes, and the link fails the LOAD 1 s later and closes."""
+    f = follower
+    reads.open()
+    hung, release = threading.Event(), threading.Event()
+
+    def hang():
+        hung.set()
+        release.wait()
+    monkeypatch.setattr(loader_mod, "collect_after_load", hang)
+    link = f.a.link_to(f.b, timeouts=Timeouts(timeout_s=1.0))
+    seen: list = []
+    try:
+        with pytest.raises(ClusterLinkError, match="no progress in 1 s"):
+            _load(f, link=link, on_continue=lambda st, n: seen.append((st, n)))
+        assert hung.is_set() and link.closed
+    finally:
+        release.set()
+    want = sum(b - a for a, b in _kept(f))
+    assert seen[-1] == (P.STATE_LOADING, want)
+    f.link.bye()
+    f.b.settle()                    # the failed LOAD's end on the follower too
+    (seg,) = _segments(f.pool)
+    assert seg.segment.links == 0 and seg.ttl == host_mod.SEGMENT_KEEP_S
 
 
 @pytest.mark.parametrize("ask, status, words", [
