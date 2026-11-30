@@ -233,6 +233,10 @@ def ssm_update(
         or state is None
         or mx.default_device() != mx.gpu
         or not mx.metal.is_available()
+        # gmlx: the kernel gives each of its 32 lanes state_size / 32 state
+        # entries, so a state size off a multiple of 32 drops the rest from
+        # the output and the new state. The scan takes those.
+        or B.shape[-1] % 32 != 0
     ):
         return ssm_attn(
             hidden_states,

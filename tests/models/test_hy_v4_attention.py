@@ -15,6 +15,8 @@ mask and the absorbed value read - the parts a transcription error hides in.
 
 from __future__ import annotations
 
+import os
+
 import numpy as np
 import pytest
 
@@ -55,27 +57,34 @@ def _attention(seed=0, **over):
     mx.random.seed(seed)
     attn = HyV4Attention(_args(**over), layer_idx=0)
     rng = np.random.default_rng(seed)
-    attn.sinks = mx.array(rng.normal(scale=1.0, size=(H,)).astype("float32"))
+    attn.sinks = mx.array(rng.normal(
+        scale=1.0, size=(attn.num_heads,)).astype("float32"))
     mx.eval(attn.parameters())
     return attn
+
+
+def _f64(a) -> np.ndarray:
+    """An array of any float dtype, bf16 included, as fp64 NumPy."""
+    return np.array(a.astype(mx.float32), dtype=np.float64)
 
 
 def _projections(attn, x, offset=0):
     """The module's own front half, as fp64 NumPy."""
     B, L, _ = x.shape
+    h, nope = attn.num_heads, attn.qk_nope_head_dim
+    pe = attn.qk_rope_head_dim
     qr = attn.q_a_layernorm(attn.q_a_proj(x))
-    q = attn.q_b_proj(qr).reshape(B, L, H, NOPE + PE).transpose(0, 2, 1, 3)
-    q_nope, q_pe = mx.split(q, [NOPE], axis=-1)
+    q = attn.q_b_proj(qr).reshape(B, L, h, nope + pe).transpose(0, 2, 1, 3)
+    q_nope, q_pe = mx.split(q, [nope], axis=-1)
     compressed = attn.kv_a_proj_with_mqa(x)
-    compressed, k_pe = mx.split(compressed, [R], axis=-1)
-    k_pe = k_pe.reshape(B, L, 1, PE).transpose(0, 2, 1, 3)
+    compressed, k_pe = mx.split(compressed, [attn.kv_lora_rank], axis=-1)
+    k_pe = k_pe.reshape(B, L, 1, pe).transpose(0, 2, 1, 3)
     latent = mx.expand_dims(attn.kv_a_layernorm(compressed), axis=1)
     q_pe = attn.rope(q_pe, offset)
     k_pe = attn.rope(k_pe, offset)
     qr_emb = attn.embed_q(q_nope)                      # [B, H, L, R]
     mx.eval(qr_emb, q_pe, latent, k_pe)
-    f = lambda a: np.array(a, dtype=np.float64)        # noqa: E731
-    return f(qr_emb), f(q_pe), f(latent), f(k_pe)
+    return _f64(qr_emb), _f64(q_pe), _f64(latent), _f64(k_pe)
 
 
 def _ref_attention(attn, x, mask=None, top_k=None, offset=0):
@@ -98,18 +107,18 @@ def _ref_attention(attn, x, mask=None, top_k=None, offset=0):
     scores = np.where(keep, scores, -np.inf)
 
     # The sink is a raw extra logit: unscaled, and never masked away.
-    sink = np.array(attn.sinks, dtype=np.float64).reshape(1, H, 1, 1)
+    sink = _f64(attn.sinks).reshape(1, -1, 1, 1)
     m = np.maximum(scores.max(axis=-1, keepdims=True), sink)
     p = np.exp(np.where(np.isfinite(scores), scores - m, -np.inf))
     denom = p.sum(axis=-1, keepdims=True) + np.exp(sink - m)
     ctx = (p @ latent) / denom                          # [B, H, L, R]
 
-    w_v = np.array(attn.unembed_out.weight, dtype=np.float64)   # [H, V, R]
+    w_v = _f64(attn.unembed_out.weight)   # [H, V, R]
     out = np.einsum("bhlr,hvr->bhlv", ctx, w_v)
-    out = out.transpose(0, 2, 1, 3).reshape(B, L, H * V)
-    gate = 1.0 / (1.0 + np.exp(-np.array(attn.attn_gate(x), dtype=np.float64)))
+    out = out.transpose(0, 2, 1, 3).reshape(B, L, -1)
+    gate = 1.0 / (1.0 + np.exp(-_f64(attn.attn_gate(x))))
     out = out * gate
-    w_o = np.array(attn.o_proj.weight, dtype=np.float64)
+    w_o = _f64(attn.o_proj.weight)
     return out @ w_o.T
 
 
@@ -324,3 +333,110 @@ def test_sparse_disable_env_forces_dense(monkeypatch):
     forced = np.array(attn(x, mask=mask, top_k=mx.array(sel))[0])
     assert np.allclose(forced, _ref_attention(attn, x, mask), atol=_ATOL)
     assert not np.allclose(sparse, forced)     # the selection did bite
+
+
+# --- the kq sparse decode kernel ---------------------------------------------
+#
+# A decode step or a short verify block runs one kq kernel over the joined
+# cache rows. The kernel needs the deployed head shape (a 512 latent beside a
+# 64-wide rope half) and 16-bit rows, so these tests build a bf16 block at
+# that shape and hold the kernel to the error of the ops path it replaces,
+# both against the fp64 reference.
+
+KQ_SHAPE = dict(kv_lora_rank=512, qk_rope_head_dim=64, qk_nope_head_dim=32,
+                v_head_dim=16, hidden_size=64, q_lora_rank=32)
+
+
+def _kq_attention(seed):
+    attn = _attention(seed=seed, **KQ_SHAPE)
+    sinks = attn.sinks
+    attn.set_dtype(mx.bfloat16)
+    attn.sinks = sinks
+    mx.eval(attn.parameters())
+    if not attn._kq_ok(mx.zeros((1,), dtype=mx.bfloat16)):
+        pytest.skip("kq sparse decode kernel unavailable")
+    return attn
+
+
+def _both_paths(monkeypatch, run):
+    """``run()`` on the kernel, then on the ops path."""
+    kq_out = run()
+    monkeypatch.setenv("GMLX_HY4_SPARSE_KQ", "0")
+    ops_out = run()
+    monkeypatch.delenv("GMLX_HY4_SPARSE_KQ")
+    return kq_out, ops_out
+
+
+def _assert_kernel_as_close_as_ops(kq_out, ops_out, ref):
+    kq_err = np.abs(_f64(kq_out) - ref).max()
+    ops_err = np.abs(_f64(ops_out) - ref).max()
+    scale = np.abs(ref).max()
+    assert kq_err <= max(2 * ops_err, 1e-3 * scale), (kq_err, ops_err, scale)
+
+
+@pytest.mark.parametrize("prefill,topk,block,kq_block", [
+    (11, None, 1, None),   # every cached row, one query
+    (11, 6, 1, None),      # the picked rows, one query
+    (11, None, 4, None),   # every cached row, a causal verify block
+    (11, 6, 4, None),      # picked rows, a block whose first rows see few keys
+    (11, 6, 12, None),     # a prefill chunk past the key budget
+    (11, 6, 12, 5),        # the same chunk in blocks of queries
+])
+def test_kernel_step_matches_fp64_reference(monkeypatch, prefill, topk,
+                                            block, kq_block):
+    if kq_block is not None:
+        monkeypatch.setattr(hy_v4_model, "_KQ_BLOCK", kq_block)
+    attn = _kq_attention(seed=21)
+    rng = np.random.default_rng(22)
+    D = KQ_SHAPE["hidden_size"]
+    xs = mx.array(rng.normal(scale=0.5, size=(1, prefill, D))).astype(
+        mx.bfloat16)
+    step = mx.array(rng.normal(scale=0.5, size=(1, block, D))).astype(
+        mx.bfloat16)
+    S = prefill + block
+    sel = None
+    if topk is not None:
+        # Picks anywhere in the cache: a row of the block may pick keys its
+        # causal mask hides, which the kernel must drop.
+        sel = np.stack([np.sort(rng.permutation(S)[:topk])
+                        for _ in range(block)]).reshape(1, 1, block, topk)
+    mask = mx.array(_causal(block, S)[0, 0]) if block > 1 else None
+
+    def run():
+        cache = hy_v4_model.HyV4KVCache()
+        attn(xs, mask=mx.array(_causal(prefill, prefill)), cache=cache)
+        out = attn(step, mask=mask, cache=cache,
+                   top_k=None if sel is None else mx.array(sel))[0]
+        mx.eval(out)
+        return out
+
+    kq_out, ops_out = _both_paths(monkeypatch, run)
+    full = mx.concatenate([xs, step], axis=1)
+    full_sel = None
+    if sel is not None:
+        full_sel = np.concatenate(
+            [np.zeros((1, 1, prefill, topk), dtype=sel.dtype), sel], axis=2)
+    ref = _ref_attention(attn, full, mask=_causal(S, S),
+                         top_k=full_sel)[:, prefill:]
+    _assert_kernel_as_close_as_ops(kq_out, ops_out, ref)
+
+
+@pytest.mark.parametrize("device", ["cpu", "gpu"])
+@pytest.mark.parametrize("dtype", [mx.bfloat16, mx.float16])
+def test_the_compiled_output_gate_keeps_the_ops_bits(dtype, device):
+    if device == "gpu" and (os.environ.get("KQUANT_FORCE_CPU")
+                            or not mx.metal.is_available()):
+        pytest.skip("needs the GPU")
+    before = mx.default_device()
+    mx.set_default_device(mx.cpu if device == "cpu" else mx.gpu)
+    try:
+        mx.random.seed(5)
+        out = mx.random.normal((1, 3, 16384)).astype(dtype)
+        gate = (mx.random.normal((1, 3, 16384)) * 4).astype(dtype)
+        want = out * mx.sigmoid(gate).astype(out.dtype)
+        got = hy_v4_model._output_gate(out, gate)
+        mx.eval(want, got)
+    finally:
+        mx.set_default_device(before)
+    assert got.dtype == want.dtype
+    assert mx.array_equal(got, want).item()

@@ -36,18 +36,22 @@ def _args(**kw):
     return ModelArgs(**base)
 
 
-@pytest.fixture
-def hc_and_norm():
+def _make_hc_and_norm(width=D):
     mx.random.seed(4)
-    hc = IndependentHyperConnection(_args())
-    hc.fn = mx.random.normal((2 * HC, HC * D)) * 0.02
+    hc = IndependentHyperConnection(_args(hidden_size=width))
+    hc.fn = mx.random.normal((2 * HC, HC * width)) * 0.02
     hc.base = mx.random.normal((2 * HC,)) * 0.1
     hc.scale = mx.random.uniform(0.5, 1.5, (2,))
-    norm = nn.RMSNorm(D, eps=NEPS)
-    norm.weight = mx.random.uniform(0.5, 1.5, (D,))
+    norm = nn.RMSNorm(width, eps=NEPS)
+    norm.weight = mx.random.uniform(0.5, 1.5, (width,))
     mx.eval(hc.parameters(), norm.parameters())
     hc.eval()  # the kernels serve inference only, as after a load
     return hc, norm
+
+
+@pytest.fixture
+def hc_and_norm():
+    return _make_hc_and_norm()
 
 
 def _reference(x, fn, base, scale, w):
@@ -159,26 +163,27 @@ def test_expand_and_collapse_in_one_dispatch_give_the_two_kernels_bits(
         assert mx.array_equal(a, b).item()
 
 
+@pytest.mark.parametrize("width", [D, 6144])  # 6144 is full Hy4's width
 @pytest.mark.parametrize("length", [1, 4, 8])
 @pytest.mark.parametrize("dtype", [mx.bfloat16, mx.float16])
 def test_a_few_rows_staged_match_the_one_dispatch_form(
-        monkeypatch, hc_and_norm, length, dtype):
-    """Up to 8 rows run as three dispatches spread over threadgroups. The
+        monkeypatch, width, length, dtype):
+    """Up to 8 rows run as two dispatches spread over threadgroups. The
     streams keep their bits; the collapse and the gates part from the
     one-dispatch form by the order of their sums alone."""
-    hc, norm = hc_and_norm
-    resid = (mx.random.normal((1, length, HC, D)) * 0.5).astype(dtype)
-    y = (mx.random.normal((1, length, D)) * 0.5).astype(dtype)
+    hc, norm = _make_hc_and_norm(width)
+    resid = (mx.random.normal((1, length, HC, width)) * 0.5).astype(dtype)
+    y = (mx.random.normal((1, length, width)) * 0.5).astype(dtype)
     post = mx.random.uniform(0.0, 2.0, (1, length, HC))
     mx.eval(resid, y, post)
     if not ihc_kernels.eligible(resid, HC):
         pytest.skip("no Metal device")
-    assert ihc_kernels._staged(1, length, HC, D)
-    assert not ihc_kernels._staged(1, 9, HC, D)
+    assert ihc_kernels._staged(1, length, HC, width)
+    assert not ihc_kernels._staged(1, 9, HC, width)
     staged = hc.expand_pre_norm(y, resid, post, norm)
     mx.eval(*staged)
     monkeypatch.setenv("GMLX_HY4_IHC_STAGED", "0")
-    assert not ihc_kernels._staged(1, length, HC, D)
+    assert not ihc_kernels._staged(1, length, HC, width)
     single = hc.expand_pre_norm(y, resid, post, norm)
     mx.eval(*single)
 
@@ -190,3 +195,29 @@ def test_a_few_rows_staged_match_the_one_dispatch_form(
     o_err = np.abs(np.array(single[1].astype(mx.float32)) - ref_c).max()
     assert s_err <= o_err * 1.25 + 1e-4, (s_err, o_err)
     assert np.abs(np.array(staged[2]) - ref_p).max() < 1e-5
+
+
+@pytest.mark.parametrize("dtype", [mx.bfloat16, mx.float16])
+def test_staged_norm_holds_when_the_streams_nearly_cancel(monkeypatch, dtype):
+    """The staged form takes the collapsed row's sum of squares from the
+    stream Gram terms. Streams in opposed pairs leave a collapse far
+    smaller than each stream, the case where those terms cancel."""
+    hc, norm = _make_hc_and_norm(6144)
+    a = mx.random.normal((1, 1, 1, 6144))
+    b = mx.random.normal((1, 1, 1, 6144))
+    n = mx.random.normal((1, 1, HC, 6144)) * 0.01
+    x = (mx.concatenate([a, -a, b, -b], axis=2) + n).astype(dtype)
+    mx.eval(x)
+    if not ihc_kernels.eligible(x, HC):
+        pytest.skip("no Metal device")
+    assert ihc_kernels._staged(1, 1, HC, 6144)
+    staged = hc.pre_norm(x, norm)
+    mx.eval(*staged)
+    monkeypatch.setenv("GMLX_HY4_IHC_STAGED", "0")
+    single = hc.pre_norm(x, norm)
+    mx.eval(*single)
+
+    ref_c, _ = _reference(x, hc.fn, hc.base, hc.scale, norm.weight)
+    s_err = np.abs(np.array(staged[0].astype(mx.float32)) - ref_c).max()
+    o_err = np.abs(np.array(single[0].astype(mx.float32)) - ref_c).max()
+    assert s_err <= o_err * 1.25 + 1e-4, (s_err, o_err)

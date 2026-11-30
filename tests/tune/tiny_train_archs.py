@@ -245,6 +245,27 @@ CASES = {
 }
 
 
+def _conv_weights_at_full_fan_in(model, seed=0):
+    """Every conv weight drawn from U(-s, s), s = sqrt(1 / (in_channels *
+    kernel size)), the scale the bounds of these models were measured at
+    (mlx 0.32.3's default). mlx 0.32.5 scales a grouped conv by its fan in
+    per group, sqrt(channels) wider for a depthwise conv, and the gated
+    delta models then move their logits by 5 to 7% for a bf16 rounding of
+    the LoRA factors alone."""
+    import mlx.nn as nn
+
+    r = np.random.default_rng(seed)
+    upd = []
+    for name, m in model.named_modules():
+        if isinstance(m, (nn.Conv1d, nn.Conv2d)):
+            w = m.weight
+            s = (w.shape[-1] * m.groups * int(np.prod(w.shape[1:-1]))) ** -0.5
+            upd.append((f"{name}.weight",
+                        mx.array(r.uniform(-s, s, w.shape).astype(np.float32))))
+    if upd:
+        model.load_weights(upd, strict=False)
+
+
 def _randomize_zero_params(model, seed=0, std=0.05):
     """Small noise in every all-zero float parameter, so a zero-initialized
     weight cannot fake a zero gradient."""
@@ -414,6 +435,7 @@ def build(name):
     if config.get("gdn_split_layout"):
         _patch_qwen3next_split_gdn(model)
     require_tiled_gdn(model, config)
+    _conv_weights_at_full_fan_in(model)
     mx.eval(model.parameters())
     _randomize_zero_params(model)
     model = _quantize(model, config, case.float_patterns)

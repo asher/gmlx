@@ -6,10 +6,10 @@ about one per layer, and mlx holds the host once ten are in flight: the
 verify's submit then returns only when the GPU is most of the way through
 it. Under the lever the verify graph carries its own boundaries (kq
 ``cb_commit_mark`` on the stream ahead of the layers listed in
-``GMLX_SPEC_VERIFY_MARKS``), the caps are lifted for the one async_eval
-that submits it, and the caps are put back. The first buffers are short,
-so the GPU starts while the host encodes; the rest of the verify is one
-buffer, so the submit returns as soon as it is encoded.
+``GMLX_SPEC_VERIFY_MARKS``), the calling thread's caps are lifted for
+the one async_eval that submits it, and its caps are put back. The first
+buffers are short, so the GPU starts while the host encodes; the rest of
+the verify is one buffer, so the submit returns as soon as it is encoded.
 
 Only the boundaries move: the primitives, their order and their bits are
 those of the stock caps. Needs a kq build with ``cb_commit_mark`` and a
@@ -53,7 +53,8 @@ def _kq():
     if _state["kq"] is None:
         try:
             import mlx_kquant as kq
-            ok = hasattr(kq, "cb_commit_mark") and hasattr(kq, "set_cb_caps")
+            ok = (hasattr(kq, "cb_commit_mark")
+                  and hasattr(kq, "set_thread_cb_caps"))
             _state["kq"] = kq if ok else False
         except ImportError:
             _state["kq"] = False
@@ -116,23 +117,14 @@ def marks(lm):
 
 
 def submit(*arrays) -> None:
-    """async_eval ``arrays`` with the marks as the only boundaries. While an
-    image or video job holds the device on fine caps, or the phase caps are
-    off, the stock caps stay and the marks only add boundaries."""
+    """async_eval ``arrays`` with the marks as the only boundaries, on caps
+    lifted for this thread alone. In a hold on this thread, or with the
+    phase caps off, the thread's caps stay and the marks only add
+    boundaries."""
     from gmlx.serve import cb_phase
-    kq = _state["kq"]
-    with cb_phase._LOCK:
-        lift = not cb_phase._state["holds"] and cb_phase._live()
-        if not lift:
-            _state["plain"] += 1
-            mx.async_eval(*arrays)
-            return
-        prev = kq.set_cb_caps(*_HIGH)
-        try:
-            mx.async_eval(*arrays)
-        finally:
-            kq.set_cb_caps(int(prev[0]), int(prev[1]))
-        _state["submits"] += 1
+    with cb_phase.thread_caps(_HIGH) as lifted:
+        mx.async_eval(*arrays)
+    _state["submits" if lifted else "plain"] += 1
 
 
 _tl = threading.local()

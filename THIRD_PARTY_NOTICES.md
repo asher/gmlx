@@ -1,6 +1,6 @@
 # Third-party notices
 
-gmlx (Business Source License 1.1, see [LICENSE](LICENSE)) vendors or
+gmlx (Apache License 2.0, see [LICENSE](LICENSE)) vendors or
 derives code from the following projects. The files taken from them keep
 their project's license. Full license texts, with per-file provenance, live
 in [`licenses/`](licenses/).

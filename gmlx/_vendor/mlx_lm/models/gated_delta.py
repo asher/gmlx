@@ -309,7 +309,15 @@ def gated_delta_update(
         Hv, Dv = v.shape[-2:]
         state = mx.zeros((B, Hv, Dv, Dk), dtype=mx.float32)
 
-    # gmlx: both scans take the head order.
-    if not use_kernel or mx.default_device() != mx.gpu or not mx.metal.is_available():
+    # gmlx: both scans take the head order. The kernel gives each of its 32
+    # lanes Dk / 32 key entries, so a key dim off a multiple of 32 drops the
+    # rest from the output and the state (or has no lanes below 32); the
+    # ops take it, as in the mlx-vlm copy.
+    if (
+        not use_kernel
+        or mx.default_device() != mx.gpu
+        or not mx.metal.is_available()
+        or k.shape[-1] % 32 != 0
+    ):
         return gated_delta_ops(q, k, v, g, beta, state, mask, tiled=tiled)
     return gated_delta_kernel(q, k, v, g, beta, state, mask, tiled=tiled)

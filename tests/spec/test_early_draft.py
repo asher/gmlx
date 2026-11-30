@@ -61,9 +61,10 @@ def _plain_round_levers(monkeypatch):
 
 
 def _run(monkeypatch, early, *, stop_after=None, sampler=None, n=N_GEN,
-         floor=0.0):
+         floor=0.0, prompt=None):
     """Tokens, target cache arrays, ring arrays and ring counters of one
-    walk; ``stop_after`` closes the generator after that many tokens."""
+    walk from ``prompt`` (PROMPT by default); ``stop_after`` closes the
+    generator after that many tokens."""
     monkeypatch.setattr(sp, "_DRAFT_EARLY", early)
     lm = _target()
     monkeypatch.setattr(type(lm), "speculative_rollback_repeatable", True,
@@ -78,7 +79,7 @@ def _run(monkeypatch, early, *, stop_after=None, sampler=None, n=N_GEN,
         return orig(*a, **kw)
 
     monkeypatch.setattr(drafter, "draft_block", draft_block)
-    prompt = mx.array(PROMPT)
+    prompt = mx.array(PROMPT if prompt is None else prompt)
     mx.random.seed(SEED)
     lm.set_dflash_capture(CAPTURE)
     cache = lm.make_cache()

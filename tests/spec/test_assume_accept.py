@@ -27,6 +27,13 @@ def _plain_round_levers(monkeypatch):
 
 MODES = [False, True, "sharp"]
 
+# The prompt of the assumed rounds. The random pair accepts a whole block
+# only where the target's chain repeats a token the drafter proposes. From
+# PROMPT, the 64 greedy tokens never do on mlx 0.32.5, whose grouped Conv1d
+# init draws the target's depthwise conv at another scale; from this prompt
+# they do once (one hit, 60 misses, on the CPU and the GPU).
+HIT_PROMPT = [[5, 4, 3, 2, 1]]
+
 
 def _kw(monkeypatch, sampled):
     """Greedy, the serve sampler, or a near-greedy sampler and draft: a
@@ -46,11 +53,15 @@ def _run(monkeypatch, on, **kw):
     return out
 
 
+def _run_hits(monkeypatch, on, **kw):
+    return _run(monkeypatch, on, prompt=HIT_PROMPT, **kw)
+
+
 def test_greedy_rounds_emit_the_plain_chain_on_hits_and_misses(monkeypatch):
     lm = _target()
-    ref = _engine_reference(lm, mx.array(PROMPT), N_GEN)
-    plain = _run(monkeypatch, False, floor=0.5)
-    on = _run(monkeypatch, True, floor=0.5)
+    ref = _engine_reference(lm, mx.array(HIT_PROMPT), N_GEN)
+    plain = _run_hits(monkeypatch, False, floor=0.5)
+    on = _run_hits(monkeypatch, True, floor=0.5)
     assert on["toks"][:N_GEN] == ref == plain["toks"][:N_GEN]
     _same(plain, on)
     assert not any(plain["stats"].values())
@@ -61,9 +72,9 @@ def test_greedy_rounds_emit_the_plain_chain_on_hits_and_misses(monkeypatch):
 @pytest.mark.parametrize("n", [24, 64])
 def test_long_runs_hit_and_miss_and_keep_the_plain_state(monkeypatch, sampled, n):
     kw = _kw(monkeypatch, sampled)
-    plain = _run(monkeypatch, False, n=n, floor=0.5, **kw)
+    plain = _run_hits(monkeypatch, False, n=n, floor=0.5, **kw)
     kw = _kw(monkeypatch, sampled)
-    on = _run(monkeypatch, True, n=n, floor=0.5, **kw)
+    on = _run_hits(monkeypatch, True, n=n, floor=0.5, **kw)
     _same(plain, on)
     if n == 64 and sampled is not True:
         assert on["stats"]["hit"] > 0 and on["stats"]["miss"] > 0
@@ -72,9 +83,9 @@ def test_long_runs_hit_and_miss_and_keep_the_plain_state(monkeypatch, sampled, n
 @pytest.mark.parametrize("sampled", MODES)
 def test_a_hit_submits_the_next_draft_before_its_round_goes_out(monkeypatch, sampled):
     kw = _kw(monkeypatch, sampled)
-    plain = _run(monkeypatch, False, n=64, floor=0.5, **kw)
+    plain = _run_hits(monkeypatch, False, n=64, floor=0.5, **kw)
     kw = _kw(monkeypatch, sampled)
-    on = _run(monkeypatch, True, n=64, floor=0.5, **kw)
+    on = _run_hits(monkeypatch, True, n=64, floor=0.5, **kw)
     # One more draft call per miss and per redraft; a hit's draft started
     # with fewer tokens out than the plain order's.
     extra = on["stats"]["miss"] + on["stats"]["skip"]
@@ -87,9 +98,9 @@ def test_a_hit_submits_the_next_draft_before_its_round_goes_out(monkeypatch, sam
 def test_a_stop_inside_a_round_leaves_the_plain_order_state(
         monkeypatch, sampled, stop_after):
     kw = _kw(monkeypatch, sampled)
-    plain = _run(monkeypatch, False, stop_after=stop_after, n=64, floor=0.5, **kw)
+    plain = _run_hits(monkeypatch, False, stop_after=stop_after, n=64, floor=0.5, **kw)
     kw = _kw(monkeypatch, sampled)
-    on = _run(monkeypatch, True, stop_after=stop_after, n=64, floor=0.5, **kw)
+    on = _run_hits(monkeypatch, True, stop_after=stop_after, n=64, floor=0.5, **kw)
     _same(plain, on)
 
 
@@ -106,10 +117,10 @@ def test_a_bonus_in_the_skipped_range_redrafts_the_block(monkeypatch, sampled):
         return len(calls) % 2 == 0
 
     kw = _kw(monkeypatch, sampled)
-    plain = _run(monkeypatch, False, n=64, floor=0.5, **kw)
+    plain = _run_hits(monkeypatch, False, n=64, floor=0.5, **kw)
     monkeypatch.setattr(DFlash2Drafter, "note_bonus", note_bonus)
     kw = _kw(monkeypatch, sampled)
-    on = _run(monkeypatch, True, n=64, floor=0.5, **kw)
+    on = _run_hits(monkeypatch, True, n=64, floor=0.5, **kw)
     _same(plain, on)
     if sampled is not True:
         assert on["stats"]["skip"] > 0
@@ -418,8 +429,9 @@ def _run_ahead(monkeypatch, level, counted=False, **kw):
 
 def _cut_exact():
     """On the CPU stream a verify ahead of a cut leaves the target cache
-    equal to rounding, not to the bit (measured 7e-7 of its largest
-    value). The GPU keeps the bits."""
+    equal to rounding, not to the bit. On mlx 0.32.5 the drift is 3.9e-6
+    of its largest value from PROMPT, inside the bound _close keeps, and
+    5.8e-6 from HIT_PROMPT, past it. The GPU keeps the bits."""
     return mx.default_device().type == mx.DeviceType.gpu
 
 

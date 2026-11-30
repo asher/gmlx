@@ -301,8 +301,8 @@ def _prefill_and_step(model, tokens, chunk):
 def test_prefill_layer_eval_is_bit_identical(monkeypatch):
     import gmlx.models.nemotron_h.model as nh
 
-    # The GPU decode kernel splits the state over 32 lanes, so a state
-    # narrower than 32 would leave its update unwritten.
+    # A state of 32 keeps the decode step on the GPU kernel, which splits
+    # the state over 32 lanes (a smaller one takes the scan).
     model = _randomized(_tiny_args(ssm_state_size=32), seed=6)
     tokens = mx.array(np.random.default_rng(6).integers(0, 40, (1, 201)))
     on = _prefill_and_step(model, tokens, 100)

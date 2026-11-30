@@ -299,7 +299,11 @@ class Rwkv7TimeMixing(nn.Module):
                 (B, self.num_heads, self.head_dim, self.head_dim), dtype=r.dtype
             )
 
-        if mx.default_device() == mx.gpu and mx.metal.is_available():
+        # gmlx: the kernel gives each of its 32 lanes head_dim / 32 entries,
+        # so a head dim off a multiple of 32 drops the rest from the output
+        # and the state (or has no lanes below 32). The step ops take it.
+        if (mx.default_device() == mx.gpu and mx.metal.is_available()
+                and r.shape[-1] % 32 == 0):
             return wkv7_kernel(r, w, k, v, a, b, state)
         else:
             ys = []

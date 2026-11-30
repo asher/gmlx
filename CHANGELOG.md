@@ -14,12 +14,27 @@ adhere to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- Two models served at once keep their own command buffer caps, so one
+  model's decode no longer runs on the caps of the other's prefill.
+- A plain request served after a speculative one no longer decodes on the
+  speculative rounds' command buffer caps.
+- `gmlx serve` loads a streamed model from its config, or after an earlier
+  streamed model, on the coarse command buffer caps `gmlx run` loads on.
+- Vision towers with attention heads of 72 or 80, as in SigLIP and Qwen2.5-VL,
+  run the same attention kernel whatever ran first in the process.
+- Mamba-2 layers with a state size off a multiple of 32 decode right on the
+  GPU, where the decode step dropped part of the state.
+- Gated delta and RWKV-7 layers with a head dim off a multiple of 32 decode
+  and verify right on the GPU, where the step kernels dropped part of a head.
 - Qwen3.5, Qwen3.6 and Qwen3.8-Flash-Next GGUFs from newer llama.cpp
   converters, which merge `attn_qkv_gate` and `ssm_beta_alpha`, now load and
   take LoRA adapters, including ones on the merged tensors.
 
 ### Changed
 
+- gmlx is now licensed under the Apache License 2.0 instead of the Business
+  Source License 1.1.
+- gmlx requires mlx 0.32.5 and mlx-kquant 0.6.0.
 - Qwen3.8-Flash-Next verify steps take less GPU time.
 - Qwen3.8-Flash-Next drafts faster with its DFlash 2 drafter, which attends
   over its key ring in place instead of copying the rows it reads.

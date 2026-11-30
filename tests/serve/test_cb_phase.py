@@ -1,5 +1,6 @@
-"""cb_phase flip dedupe, per-model caps, the user's pin and engine install
-marking."""
+"""cb_phase flip dedupe, per-model caps, the user's pin, engine install
+marking and per-thread caps, on a fake of mlx-kquant's caps.
+test_cb_phase_threads.py counts real command buffer commits."""
 
 import importlib
 import os
@@ -8,42 +9,28 @@ from types import SimpleNamespace
 
 import pytest
 
+import cb_fake
+
 _HOLDS = ("MLX_MAX_OPS_PER_BUFFER", "MLX_MAX_MB_PER_BUFFER", "GMLX_CB_PHASE")
 
 
 @pytest.fixture
 def fake_kq(monkeypatch):
-    """A device on (50, 50) at init. Returns its caps writes."""
-    calls = []
-
-    def set_cb_caps(ops, mb):
-        held = calls[-1] if calls else (50, 50)
-        calls.append((ops, mb))
-        return held
-
+    """Global caps of (50, 50) and no thread caps. Returns the fake."""
     import gmlx.serve.cb_phase as cb_phase
     for k in _HOLDS:
         # setenv first, so teardown also drops a key the test sets.
         monkeypatch.setenv(k, "")
         monkeypatch.delenv(k)
     monkeypatch.delenv("GMLX_CB_FINE_DECODE", raising=False)
-    monkeypatch.setitem(cb_phase._state, "kq",
-                        SimpleNamespace(set_cb_caps=set_cb_caps))
-    monkeypatch.setitem(cb_phase._state, "phase", None)
-    monkeypatch.setitem(cb_phase._state, "caps", None)
-    monkeypatch.setitem(cb_phase._state, "lifted", False)
-    monkeypatch.setitem(cb_phase._state, "pre_lift", None)
-    monkeypatch.setitem(cb_phase._state, "model", cb_phase._UNSET)
-    monkeypatch.setitem(cb_phase._state, "holds", 0)
-    monkeypatch.setitem(cb_phase._state, "spec", False)
     monkeypatch.delenv("GMLX_SPEC_CB_FINE", raising=False)
-    return calls
+    return cb_fake.install(monkeypatch, cb_phase)
 
 
 @pytest.fixture(params=_HOLDS)
 def held(request, monkeypatch, fake_kq):
     """The user's pin of either cap, or GMLX_CB_PHASE=0. Returns the key
-    and the caps writes."""
+    and the fake."""
     key = request.param
     monkeypatch.setenv(key, "0" if key == "GMLX_CB_PHASE" else "200")
     return key, fake_kq
@@ -110,7 +97,7 @@ def test_flip_dedupes(fake_kq):
     cb_phase.flip("decode")
     cb_phase.flip("prefill")
     cb_phase.flip("decode")
-    assert fake_kq == [cb_phase.RAM_DECODE, cb_phase.FINE, cb_phase.RAM_DECODE]
+    assert fake_kq.writes == [cb_phase.RAM_DECODE, cb_phase.FINE, cb_phase.RAM_DECODE]
 
 
 def test_one_buffer_lifts_the_caps_for_its_block(fake_kq):
@@ -120,27 +107,27 @@ def test_one_buffer_lifts_the_caps_for_its_block(fake_kq):
 
     cb_phase.flip("prefill")
     with cb_phase.one_buffer():
-        assert fake_kq[-1] == cb_phase._WHOLE
+        assert fake_kq.writes[-1] == cb_phase._WHOLE
     with pytest.raises(RuntimeError), cb_phase.one_buffer():
         raise RuntimeError
     cb_phase.flip("prefill")
-    assert fake_kq == [cb_phase.FINE, cb_phase._WHOLE, cb_phase.FINE,
+    assert fake_kq.writes == [cb_phase.FINE, cb_phase._WHOLE, cb_phase.FINE,
                        cb_phase._WHOLE, cb_phase.FINE]
 
 
 def test_one_buffer_keeps_a_hold_a_pin_or_the_switch(held):
     import gmlx.serve.cb_phase as cb_phase
 
-    key, writes = held
+    key, fake = held
     with cb_phase.one_buffer():
         pass
-    assert writes == []
+    assert fake.log == []
     value = os.environ.pop(key)
     with cb_phase.hold():
         with cb_phase.one_buffer():
             pass
     os.environ[key] = value
-    assert writes == [cb_phase.FINE]
+    assert fake.writes == [cb_phase.FINE]
 
 
 def test_spec_rounds_decode_fine_and_plain_decode_keeps_its_caps(
@@ -152,29 +139,29 @@ def test_spec_rounds_decode_fine_and_plain_decode_keeps_its_caps(
     cb_phase.spec_rounds(True, model)
     cb_phase.flip("decode", model)      # the engine flips at every step
     cb_phase.spec_rounds(False, model)
-    assert fake_kq == [cb_phase.RAM_DECODE, cb_phase.FINE_DECODE,
+    assert fake_kq.writes == [cb_phase.RAM_DECODE, cb_phase.FINE_DECODE,
                        cb_phase.RAM_DECODE]
 
-    del fake_kq[:]
+    del fake_kq.writes[:]
     monkeypatch.setenv("GMLX_SPEC_CB_FINE", "0")
     cb_phase.spec_rounds(True, model)
     cb_phase.spec_rounds(False, model)
-    assert fake_kq == []
+    assert fake_kq.writes == []
 
     monkeypatch.delenv("GMLX_SPEC_CB_FINE")
     streamed = _model(True)
     cb_phase.flip("decode", streamed)
-    del fake_kq[:]
+    del fake_kq.writes[:]
     cb_phase.spec_rounds(True, streamed)
     cb_phase.spec_rounds(False, streamed)
-    assert fake_kq == []
+    assert fake_kq.writes == []
 
 
 def test_flip_noop_without_kq(monkeypatch):
     import gmlx.serve.cb_phase as cb_phase
 
     monkeypatch.setitem(cb_phase._state, "kq", False)
-    monkeypatch.setitem(cb_phase._state, "phase", None)
+    monkeypatch.setattr(cb_phase._tl, "phase", None)
     cb_phase.flip("decode")  # must not raise
 
 
@@ -230,7 +217,7 @@ def test_phase_invariant_across_request_sequences(monkeypatch, fake_kq):
 
     def rec(name):
         def stub(self, *args, **kwargs):
-            seen.append((name, cb_phase._state["phase"]))
+            seen.append((name, cb_phase._tl.phase))
         return stub
 
     monkeypatch.setattr(ar.GenerationBatch, "_step", rec("step"))
@@ -269,14 +256,14 @@ def test_phased_steps_flips_at_first_token(fake_kq):
         yield "t2"
 
     gen = cb_phase.phased_steps(steps())
-    assert fake_kq == []  # nothing until iteration starts
+    assert fake_kq.writes == []  # nothing until iteration starts
     assert next(gen) == "t0"
-    assert fake_kq == [cb_phase.FINE, cb_phase.RAM_DECODE]
+    assert fake_kq.writes == [cb_phase.FINE, cb_phase.RAM_DECODE]
     assert list(gen) == ["t1", "t2"]
-    assert fake_kq == [cb_phase.FINE, cb_phase.RAM_DECODE]
+    assert fake_kq.writes == [cb_phase.FINE, cb_phase.RAM_DECODE]
     # the next prompt's prefill flips fine again
     list(cb_phase.phased_steps(steps()))
-    assert fake_kq == [cb_phase.FINE, cb_phase.RAM_DECODE] * 2
+    assert fake_kq.writes == [cb_phase.FINE, cb_phase.RAM_DECODE] * 2
 
 
 def test_phased_steps_close_closes_wrapped_generator(fake_kq):
@@ -400,7 +387,7 @@ def test_the_fine_decode_switch_moves_decode_only(monkeypatch, fake_kq, value):
     assert cb_phase.prefill_caps(_model(False)) == cb_phase.FINE
     cb_phase.flip("prefill", _model(False))
     cb_phase.flip("decode", _model(False))
-    assert fake_kq == [cb_phase.FINE, want]
+    assert fake_kq.writes == [cb_phase.FINE, want]
 
 
 def test_prefill_caps_follow_the_streaming_verdict(fake_kq, distinct_prefill):
@@ -417,7 +404,7 @@ def test_prefill_caps_follow_the_streaming_verdict(fake_kq, distinct_prefill):
     ids = mx.array([[1, 2, 3, 4]])
     _chunked_prefill_cache(_lm, ids, 2, cache=[], owner=_model(True))
     _chunked_prefill_cache(_lm, ids, 2, cache=[], owner=_model(False))
-    assert fake_kq == [cb_phase.STREAMED_PREFILL, cb_phase.FINE]
+    assert fake_kq.writes == [cb_phase.STREAMED_PREFILL, cb_phase.FINE]
 
 
 def test_engine_steps_set_each_models_caps(monkeypatch, fake_kq,
@@ -446,7 +433,7 @@ def test_engine_steps_set_each_models_caps(monkeypatch, fake_kq,
     wanted = [cb_phase.RAM_DECODE, cb_phase.RAM_DECODE, cb_phase.STREAMED_DECODE,
               cb_phase.RAM_DECODE, cb_phase.FINE, cb_phase.STREAMED_PREFILL,
               cb_phase.STREAMED_DECODE]
-    assert fake_kq == [c for i, c in enumerate(wanted)
+    assert fake_kq.writes == [c for i, c in enumerate(wanted)
                        if i == 0 or c != wanted[i - 1]]
 
 
@@ -467,7 +454,7 @@ def test_a_streamed_run_prefills_and_decodes_on_the_streamed_caps(
     model = nn.Module()
     model._kq_streaming = True
     assert list(lmgen.generate_step([1, 2], model)) == ["t0", "t1"]
-    assert fake_kq == [cb_phase.STREAMED_PREFILL, cb_phase.STREAMED_DECODE]
+    assert fake_kq.writes == [cb_phase.STREAMED_PREFILL, cb_phase.STREAMED_DECODE]
 
 
 def test_a_streamed_prefill_runs_on_the_fine_caps(monkeypatch, fake_kq):
@@ -504,7 +491,7 @@ def test_a_streamed_prefill_runs_on_the_fine_caps(monkeypatch, fake_kq):
         # A model in RAM decodes in between, so each prefill writes its caps.
         cb_phase.flip("decode", _model(False))
         prefill()
-    assert fake_kq == [cb_phase.RAM_DECODE, (50, 50)] * len(prefills)
+    assert fake_kq.writes == [cb_phase.RAM_DECODE, (50, 50)] * len(prefills)
 
 
 def _caps_forward(seen):
@@ -512,7 +499,7 @@ def _caps_forward(seen):
     import gmlx.serve.cb_phase as cb_phase
 
     def forward(ids, cache=None, n_to_process=0, **kwargs):
-        seen.append(cb_phase._state["caps"])
+        seen.append(cb_phase._tl.caps)
 
     forward.make_cache = lambda: []
     return forward
@@ -638,9 +625,10 @@ def test_the_binding_stream_generate_calls_is_phased(monkeypatch, fake_kq,
 
 
 def test_a_placement_lift_goes_through_the_caps_record(monkeypatch, fake_kq):
-    """A config placement lifts the live caps for its load (a chat model
-    switch, say). The lift goes through cb_phase, so a decode step after
-    it still sets the model's decode caps."""
+    """A config placement lifts the global caps for its load (a chat model
+    switch, say). The loading thread drops its own caps first, so the load
+    runs on the lift, and a decode step after it sets the model's decode
+    caps again."""
     from gmlx.commands.cli import _lift_live_cb_caps
 
     import gmlx.serve.cb_phase as cb_phase
@@ -650,8 +638,9 @@ def test_a_placement_lift_goes_through_the_caps_record(monkeypatch, fake_kq):
     cb_phase.flip("decode", streamed)
     _lift_live_cb_caps()
     cb_phase.flip("decode", streamed)
-    assert fake_kq == [cb_phase.STREAMED_DECODE, cb_phase.COARSE,
-                       cb_phase.STREAMED_DECODE]
+    assert fake_kq.log == [("thread", cb_phase.STREAMED_DECODE),
+                           ("clear", None), ("global", cb_phase.COARSE),
+                           ("thread", cb_phase.STREAMED_DECODE)]
 
 
 def test_relift_lifts_a_second_streamed_load_after_the_cli_lift(fake_kq):
@@ -665,7 +654,8 @@ def test_relift_lifts_a_second_streamed_load_after_the_cli_lift(fake_kq):
     cb_phase.end_lift()
     cb_phase.relift()
     cb_phase.end_lift()
-    assert fake_kq == [cb_phase.FINE, cb_phase.COARSE, cb_phase.FINE]
+    assert fake_kq.globals == [(50, 50), cb_phase.FINE, cb_phase.COARSE,
+                               cb_phase.FINE]
 
 
 def test_relift_keeps_the_user_pin(monkeypatch, fake_kq):
@@ -673,7 +663,7 @@ def test_relift_keeps_the_user_pin(monkeypatch, fake_kq):
 
     monkeypatch.setenv("MLX_MAX_OPS_PER_BUFFER", "200")
     cb_phase.relift()
-    assert fake_kq == []
+    assert fake_kq.log == []
 
 
 @pytest.mark.parametrize("on_language_model", [True, False])
@@ -704,7 +694,7 @@ def test_serve_steps_keep_a_pin_or_the_switch(monkeypatch, held):
     pytest.importorskip("gmlx._vendor.mlx_vlm")
     import gmlx.serve.cb_phase as cb_phase
 
-    key, writes = held
+    key, fake = held
     ar = _stub_engine_steps(monkeypatch)
     assert cb_phase.install_cb_phase_flips() is False
     value = os.environ.pop(key)
@@ -717,19 +707,19 @@ def test_serve_steps_keep_a_pin_or_the_switch(monkeypatch, held):
     ar.PromptProcessingBatch.prompt_step(prompt)
     ar.PromptProcessingBatch.generate(prompt)
     ar.GenerationBatch._step(batch)
-    assert writes == []
+    assert fake.log == []
 
 
 def test_run_steps_keep_a_pin_or_the_switch(held):
     """The pin or the switch holds through each phase of run and chat."""
     import gmlx.serve.cb_phase as cb_phase
 
-    _, writes = held
+    _, fake = held
     assert cb_phase.install_cb_phase_steps() is False
     for model in (_model(True), _model(False)):
         assert list(cb_phase.phased_steps(iter(["t0", "t1"]), model)) == [
             "t0", "t1"]
-    assert writes == []
+    assert fake.log == []
 
 
 def test_a_job_step_keeps_a_pin_or_the_switch(held):
@@ -737,10 +727,10 @@ def test_a_job_step_keeps_a_pin_or_the_switch(held):
     the pin or the switch."""
     from gmlx.serve import engine_jobs
 
-    _, writes = held
+    _, fake = held
     with engine_jobs._step_scope(None):
         pass
-    assert writes == []
+    assert fake.log == []
 
 
 def test_a_chunked_prefill_keeps_a_pin_or_the_switch(held):
@@ -750,10 +740,10 @@ def test_a_chunked_prefill_keeps_a_pin_or_the_switch(held):
 
     from gmlx.gen.generation import _chunked_prefill_cache
 
-    _, writes = held
+    _, fake = held
     _chunked_prefill_cache(_lm, mx.array([[1, 2, 3, 4]]), 2, cache=[],
                            owner=_model(True))
-    assert writes == []
+    assert fake.log == []
 
 
 def test_a_buffer_size_pin_holds_with_stream_experts(monkeypatch, fake_kq):
@@ -773,42 +763,35 @@ def test_a_buffer_size_pin_holds_with_stream_experts(monkeypatch, fake_kq):
     cb_phase.end_lift()
     cb_phase.flip("prefill", _model(True))
     cb_phase.flip("decode", _model(True))
-    assert fake_kq == []
+    assert fake_kq.log == []
 
 
-def test_engine_threads_leave_the_record_on_the_device_caps(monkeypatch,
-                                                            fake_kq):
-    """Engines of a residency pool step on their own threads. A step that
-    sets the caps while another is between its write and its record must
-    leave the record on the caps the device holds, or the next decode step
-    of the other engine dedupes to no write and runs on the wrong caps."""
+def test_engine_threads_keep_their_own_caps(fake_kq):
+    """Engines of a residency pool step on their own threads, and each
+    runs on its own model's caps while the other holds its own. A thread
+    that never flipped runs on the global caps."""
     import gmlx.serve.cb_phase as cb_phase
 
-    device = []
-    entered, go = threading.Event(), threading.Event()
+    both = threading.Barrier(2, timeout=5)
+    seen = {}
 
-    def set_cb_caps(ops, mb):
-        device.append((ops, mb))
-        if (ops, mb) == cb_phase.RAM_DECODE and not go.is_set():
-            entered.set()
-            go.wait(5)
-        return ops, mb
+    def engine(name, phase, model):
+        cb_phase.flip(phase, model)
+        both.wait()
+        seen[name] = fake_kq.get_cb_caps()
+        both.wait()
 
-    monkeypatch.setitem(cb_phase._state, "kq",
-                        SimpleNamespace(set_cb_caps=set_cb_caps))
-    resident = threading.Thread(target=cb_phase.flip,
-                                args=("decode", _model(False)))
-    streamed = threading.Thread(target=cb_phase.flip,
-                                args=("decode", _model(True)))
-    resident.start()
-    assert entered.wait(5)
-    streamed.start()
-    streamed.join(0.2)   # it would write and record here without the lock
-    go.set()
-    resident.join(5)
-    streamed.join(5)
-    assert device == [cb_phase.RAM_DECODE, cb_phase.STREAMED_DECODE]
-    assert cb_phase._state["caps"] == device[-1]
+    threads = [threading.Thread(target=engine, args=a) for a in (
+        ("resident", "decode", _model(False)),
+        ("streamed", "decode", _model(True)))]
+    for th in threads:
+        th.start()
+    for th in threads:
+        th.join(10)
+    assert seen == {"resident": cb_phase.RAM_DECODE,
+                    "streamed": cb_phase.STREAMED_DECODE}
+    assert fake_kq.get_cb_caps() == (50, 50)
+    assert cb_phase._tl.caps is None
 
 
 def test_a_repeat_flip_for_the_same_model_reads_nothing(monkeypatch, fake_kq):
@@ -844,32 +827,33 @@ def test_a_repeat_flip_for_the_same_model_reads_nothing(monkeypatch, fake_kq):
     assert len(picks) == 7
 
 
-def test_a_hold_keeps_the_fine_caps_through_the_engines_flips(fake_kq):
-    """A served image job holds FINE from the decode caps a chat turn left.
-    An engine's decode or prefill flip and a restore of caps taken before
-    the hold all keep FINE until the hold ends, and the engine's next step
-    after it sets its own caps."""
+def test_a_hold_keeps_the_fine_caps_through_the_threads_flips(fake_kq):
+    """A hold puts FINE on a thread that holds decode caps. A decode or
+    prefill flip on that thread and a restore of caps taken before the
+    hold all keep FINE until the hold ends. Then the thread is back on its
+    decode caps and record, so its next decode step sets nothing."""
     import gmlx.serve.cb_phase as cb_phase
 
     model = _model(False)
     cb_phase.flip("decode", model)
     before = cb_phase.snapshot()
-    assert fake_kq == [cb_phase.RAM_DECODE]
+    assert fake_kq.writes == [cb_phase.RAM_DECODE]
     with cb_phase.hold():
-        assert fake_kq == [cb_phase.RAM_DECODE, cb_phase.FINE]
+        assert fake_kq.writes == [cb_phase.RAM_DECODE, cb_phase.FINE]
         cb_phase.flip("prefill", model)
         cb_phase.flip("decode", model)
         cb_phase.restore(before)
-        assert fake_kq == [cb_phase.RAM_DECODE, cb_phase.FINE]
-    assert cb_phase._state["holds"] == 0
+        assert fake_kq.writes == [cb_phase.RAM_DECODE, cb_phase.FINE]
+    assert cb_phase._tl.holds == 0
+    assert fake_kq.writes == [cb_phase.RAM_DECODE, cb_phase.FINE,
+                              cb_phase.RAM_DECODE]
     cb_phase.flip("decode", model)
-    assert fake_kq == [cb_phase.RAM_DECODE, cb_phase.FINE,
-                       cb_phase.RAM_DECODE]
+    assert len(fake_kq.writes) == 3
 
 
 def test_holds_nest_and_the_last_one_out_ends_them(fake_kq):
-    """The image and video workers each hold; the caps go back to the
-    engines only when both jobs have ended."""
+    """Holds nest on one thread; its own caps come back only when the
+    outermost ends."""
     import gmlx.serve.cb_phase as cb_phase
 
     model = _model(False)
@@ -878,9 +862,9 @@ def test_holds_nest_and_the_last_one_out_ends_them(fake_kq):
         with cb_phase.hold():
             pass
         cb_phase.flip("decode", model)
-        assert cb_phase._state["caps"] == cb_phase.FINE
+        assert cb_phase._tl.caps == cb_phase.FINE
     cb_phase.flip("decode", model)
-    assert cb_phase._state["caps"] == cb_phase.RAM_DECODE
+    assert cb_phase._tl.caps == cb_phase.RAM_DECODE
 
 
 def test_a_hold_keeps_a_pin_or_the_switch(held):
@@ -888,24 +872,24 @@ def test_a_hold_keeps_a_pin_or_the_switch(held):
     it write none either."""
     import gmlx.serve.cb_phase as cb_phase
 
-    _, writes = held
+    _, fake = held
     with cb_phase.hold():
         cb_phase.flip("decode", _model(False))
-    assert writes == []
-    assert cb_phase._state["holds"] == 0
+    assert fake.log == []
+    assert cb_phase._tl.holds == 0
 
 
 @pytest.mark.parametrize("service", ["image_service", "video_service"])
 def test_a_served_media_job_after_a_chat_turn_runs_unwired_on_the_fine_caps(
         fake_kq, monkeypatch, service):
-    """A chat turn's generator leaves the working set as the wired limit
-    and the device on its decode caps, (400, 100000), under which a
-    MiniMax-H3-Image edit's encode held 43 GB more than on FINE and wired
-    all it loaded. Each job on the image or video worker, a reserved
-    block's included, runs with the wired limit at 0 on FINE however the
-    chat engine flips and asks meanwhile. After the job the limit is the
-    one the engine last asked for, and the engine decodes on its own caps
-    again."""
+    """A chat turn's generator leaves the working set as the wired limit,
+    and its engine decodes on (400, 100000), under which a MiniMax-H3-Image
+    edit's encode held 43 GB more than on FINE and wired all it loaded.
+    Each job on the image or video worker, a reserved block's included,
+    runs with the wired limit at 0 on FINE however the chat engine flips
+    and asks meanwhile, and the engine keeps its own decode caps. After
+    the job the limit is the one the engine last asked for, and the worker
+    thread holds no caps of its own."""
     import mlx.core as mx
 
     import gmlx.serve.cb_phase as cb_phase
@@ -923,16 +907,22 @@ def test_a_served_media_job_after_a_chat_turn_runs_unwired_on_the_fine_caps(
     mx.set_wired_limit(ws)
     cb_phase.flip("decode", model)
 
+    engine_caps = []
+
     def engine_step():
         cb_phase.flip("decode", model)
         mx.set_wired_limit(ws)
+        engine_caps.append(fake_kq.get_cb_caps())
+
+    workers = set()
 
     def job():
-        seen = [(device[0], cb_phase._state["caps"])]
+        workers.add(threading.get_ident())
+        seen = [(device[0], fake_kq.get_cb_caps())]
         engine = threading.Thread(target=engine_step)
         engine.start()
         engine.join(5)
-        seen.append((device[0], cb_phase._state["caps"]))
+        seen.append((device[0], fake_kq.get_cb_caps()))
         return seen
 
     assert worker.submit(job).result(10) == [(0, cb_phase.FINE)] * 2
@@ -940,6 +930,224 @@ def test_a_served_media_job_after_a_chat_turn_runs_unwired_on_the_fine_caps(
     with worker.reserved():
         assert worker.run(job) == [(0, cb_phase.FINE)] * 2
     assert device[0] == ws and mx.set_wired_limit is set_wired_limit
+    assert engine_caps == [cb_phase.RAM_DECODE] * 2
+    assert workers and not workers & fake_kq._own.keys()
+    assert fake_kq.get_cb_caps() == cb_phase.RAM_DECODE
+    assert cb_phase._tl.holds == 0
+
+
+def _on_thread(fn):
+    """``fn()`` on a new thread; returns its result or raises its error."""
+    out = {}
+
+    def run():
+        try:
+            out["value"] = fn()
+        except BaseException as e:  # noqa: BLE001 - to the caller
+            out["error"] = e
+
+    th = threading.Thread(target=run)
+    th.start()
+    th.join(10)
+    if "error" in out:
+        raise out["error"]
+    return out["value"]
+
+
+def test_clear_thread_drops_the_caps_and_the_record(fake_kq):
+    """A thread back on the global caps sets its caps again at its next
+    flip, even to the caps it held before."""
+    import gmlx.serve.cb_phase as cb_phase
+
+    model = _model(False)
     cb_phase.flip("decode", model)
-    assert cb_phase._state["caps"] == cb_phase.RAM_DECODE
-    assert cb_phase._state["holds"] == 0
+    cb_phase.clear_thread()
+    assert fake_kq.get_cb_caps() == (50, 50)
+    assert cb_phase.snapshot() == (None, None)
+    cb_phase.flip("decode", model)
+    assert fake_kq.writes == [cb_phase.RAM_DECODE] * 2
+    assert fake_kq.get_cb_caps() == cb_phase.RAM_DECODE
+
+
+def test_a_block_puts_back_the_threads_caps_or_none(fake_kq):
+    """one_buffer and the verify lift run on their caps and then put back
+    the thread's own caps; a thread with none goes back to the global
+    caps. Another thread's hold changes neither."""
+    import gmlx.serve.cb_phase as cb_phase
+
+    me = threading.get_ident()
+    with cb_phase.one_buffer():
+        assert fake_kq.get_cb_caps() == cb_phase._WHOLE
+    assert fake_kq.get_cb_caps() == (50, 50) and cb_phase._tl.caps is None
+    # The table equals FINE, so the thread record tells the two apart.
+    assert me not in fake_kq._own
+    cb_phase.flip("prefill")
+    entered, done = threading.Event(), threading.Event()
+
+    def media_job():
+        with cb_phase.hold():
+            entered.set()
+            done.wait(10)
+
+    job = threading.Thread(target=media_job)
+    job.start()
+    assert entered.wait(10)
+    try:
+        with cb_phase.thread_caps((7, 7)) as lifted:
+            assert lifted and fake_kq.get_cb_caps() == (7, 7)
+    finally:
+        done.set()
+        job.join(10)
+    assert fake_kq._own[me] == cb_phase.FINE
+    assert cb_phase.snapshot() == ("prefill", cb_phase.FINE)
+
+
+def test_a_block_in_a_hold_keeps_the_fine_caps(fake_kq):
+    """The table equals FINE, so the thread record shows the hold set FINE
+    as the thread's own caps and its end dropped them."""
+    import gmlx.serve.cb_phase as cb_phase
+
+    me = threading.get_ident()
+    with cb_phase.hold():
+        assert fake_kq._own[me] == cb_phase.FINE
+        with cb_phase.thread_caps((7, 7)) as lifted:
+            assert not lifted and fake_kq._own[me] == cb_phase.FINE
+        with cb_phase.one_buffer():
+            assert fake_kq._own[me] == cb_phase.FINE
+    assert me not in fake_kq._own
+    assert fake_kq.get_cb_caps() == (50, 50)
+
+
+def test_speculative_rounds_move_only_their_threads_decode_caps(fake_kq):
+    import gmlx.serve.cb_phase as cb_phase
+
+    model = _model(False)
+    cb_phase.flip("decode", model)
+
+    def rounds():
+        cb_phase.flip("decode", model)
+        cb_phase.spec_rounds(True, model)
+        return fake_kq.get_cb_caps()
+
+    assert _on_thread(rounds) == cb_phase.FINE_DECODE
+    assert fake_kq.get_cb_caps() == cb_phase.RAM_DECODE
+    assert cb_phase.decode_caps(model) == cb_phase.RAM_DECODE
+
+
+def _server_rounds(monkeypatch, fake_kq, model, tokens, seen, **kw):
+    """owned_server_rounds of ``model`` over one fake round of ``tokens``;
+    ``seen`` gets the caps each token was drafted on."""
+    import mlx.core as mx
+
+    import gmlx.spec.speculative as spec
+    from test_mtp_preempt_resume import _EchoDrafter
+    from test_mtp_width_cap import _FakeCache
+
+    def fake_rounds(model, drafter, lm, prompt_cache, *, round_pos, **_):
+        for i, t in enumerate(tokens):
+            round_pos[:] = [i, len(tokens)]
+            seen.append(fake_kq.get_cb_caps())
+            yield t
+
+    monkeypatch.setattr(spec, "_owned_decode_rounds", fake_rounds)
+    return spec.owned_server_rounds(
+        model, _EchoDrafter(cap=0), [_FakeCache(width=1)],
+        mx.zeros((1, 4, 8)), first_bonus=5, sampler=None,
+        shared_kv_states=None, prompt_tokens=None, greedy_sampling=True,
+        max_tokens=20, **kw)
+
+
+def test_an_abandoned_requests_rounds_leave_no_caps_on_the_engine_thread(
+        monkeypatch, fake_kq):
+    """The server abandons a finished request's generator at its last
+    yield, and a dropped one mid-stream; either is finalized on whatever
+    thread collects it. The engine thread's plain decode after each runs
+    on the plain decode caps, and the finalizing thread keeps its own."""
+    import gmlx.serve.cb_phase as cb_phase
+
+    model = _model(False)
+    seen: list = []
+    cb_phase.flip("decode", model)
+    done = _server_rounds(monkeypatch, fake_kq, model, [6, 7, 8], seen,
+                          eos_token_ids={7})
+    assert next(done)[0] == [6] and next(done)[0] == [7]
+    cb_phase.flip("decode", model)
+    assert fake_kq.get_cb_caps() == cb_phase.RAM_DECODE
+    dropped = _server_rounds(monkeypatch, fake_kq, model, [9, 10, 11], seen)
+    assert next(dropped)[0] == [9]
+    cb_phase.flip("decode", model)
+    assert fake_kq.get_cb_caps() == cb_phase.RAM_DECODE
+
+    def finalize():
+        dropped.close()
+        done.close()
+        return fake_kq.get_cb_caps()
+
+    assert _on_thread(finalize) == (50, 50)
+    cb_phase.flip("decode", model)
+    assert fake_kq.get_cb_caps() == cb_phase.RAM_DECODE
+    assert seen == [cb_phase.FINE_DECODE] * 3
+
+
+def test_a_restore_of_no_caps_puts_the_thread_back_on_the_global_caps(
+        fake_kq):
+    """A job step on an engine thread that has not flipped yet prefills on
+    FINE and then runs on the global caps again."""
+    import gmlx.serve.cb_phase as cb_phase
+    from gmlx.serve import engine_jobs
+
+    with engine_jobs._step_scope(None):
+        assert fake_kq.get_cb_caps() == cb_phase.FINE
+    assert fake_kq.writes == [cb_phase.FINE]
+    assert fake_kq.log[-1] == ("clear", None)
+    assert fake_kq.get_cb_caps() == (50, 50)
+
+
+@pytest.mark.parametrize("load", ["lift", "relift", "build"])
+def test_a_load_on_a_thread_that_flipped_runs_on_the_global_caps(
+        monkeypatch, fake_kq, load):
+    """lift, relift and a pool's chat build drop the calling thread's own
+    caps first, so a load after a fine-caps flip reads the lift's coarse
+    caps, which reach only threads with none."""
+    import gmlx.serve.cb_phase as cb_phase
+    import gmlx.serve.residency_build as rb
+
+    cb_phase.flip("prefill")
+    seen = []
+    if load == "lift":
+        cb_phase.lift()
+    elif load == "relift":
+        cb_phase.note_lift()
+        cb_phase.end_lift()
+        cb_phase.relift()
+    else:
+        cb_phase.lift()
+        cb_phase.flip("prefill")
+
+        def stop(model_path):
+            seen.append(fake_kq.get_cb_caps())
+            raise LookupError
+
+        monkeypatch.setattr(rb, "_warn_if_batch_unsafe", stop)
+        with pytest.raises(LookupError):
+            rb._ChatBuild._build_chat(SimpleNamespace(), "k", "m.gguf", None,
+                                      "chat", 0)
+    seen.append(fake_kq.get_cb_caps())
+    assert seen[0] == cb_phase.COARSE and cb_phase.snapshot() == (None, None)
+
+
+def test_an_engine_thread_drops_its_caps_on_exit(monkeypatch, fake_kq):
+    import gmlx.serve.cb_phase as cb_phase
+
+    gen = importlib.import_module("gmlx._vendor.mlx_vlm.server.generation")
+    rg = object.__new__(gen.ResponseGenerator)
+    idents = []
+
+    def run_impl():
+        idents.append(threading.get_ident())
+        cb_phase.flip("decode", _model(False))
+
+    rg._run_impl = run_impl
+    _on_thread(rg._run)
+    assert fake_kq.writes == [cb_phase.RAM_DECODE]
+    assert idents and idents[0] not in fake_kq._own

@@ -1,4 +1,4 @@
-"""Per-phase MLX command-buffer split caps.
+"""Per-phase MLX command-buffer split caps, held per thread.
 
 Decode on a model in RAM runs on RAM_DECODE, 400 ops per buffer with no
 size cap: at the device's 50 MB cap a step's encode splits into enough
@@ -14,26 +14,28 @@ start each layer while the host still encodes it. It prefills on the fine
 caps too: a coarse buffer keeps a finished layer's buffers in flight
 while the next layer allocates.
 
-kq.set_cb_caps writes the live device fields, so the serve engine flips
-at prompt steps (prefill_caps of the batch's model) and decode steps
-(decode_caps), and `gmlx run` (its bench too) and `gmlx chat` wrap the
-token-step generators the same way. GMLX_CB_PHASE=0, or the user's own
-MLX_MAX_OPS_PER_BUFFER or MLX_MAX_MB_PER_BUFFER, keeps the caps as they
-are in every phase. The engines of a residency pool share the device
-fields, so a model in RAM and a streamed one decoding at once switch the
-caps at each step.
+MLX reads the caps on the thread that encodes, and kq.set_thread_cb_caps
+gives one thread caps of its own, which win over the global table that
+kq.set_cb_caps writes. The serve engine flips its own thread at prompt
+steps (prefill_caps of the batch's model) and decode steps (decode_caps),
+and `gmlx run` (its bench too) and `gmlx chat` wrap the token-step
+generators the same way. The engines of a residency pool each step on
+their own thread, so a model in RAM and a streamed one decoding at once
+keep their own caps. GMLX_CB_PHASE=0, or the user's own
+MLX_MAX_OPS_PER_BUFFER or MLX_MAX_MB_PER_BUFFER, sets no thread caps in
+any phase.
 
-The CLI lifts the caps to COARSE for the load of a streamed model, and
-the streamed install ends the lift (end_lift), so no phase of a streamed
-model runs on the lift, with GMLX_CB_PHASE=0 too.
+The CLI lifts the global caps to COARSE for the load of a streamed model,
+and the streamed install ends the lift (end_lift), so no phase of a
+streamed model runs on the lift, with GMLX_CB_PHASE=0 too. A lift reaches
+only threads with no caps of their own, so a thread drops its own
+(clear_thread) before it loads.
 
 A served image or video job runs its forwards on its own worker thread,
 beside the engines, on thousands of rows at once: an encode, a DiT step,
-a VAE pass. The decode caps a chat turn leaves on the device keep every
-layer's transients of such a forward live: a MiniMax-H3-Image edit's
-encode after a chat turn held 43 GB more than on FINE. The job runs
-under hold, which keeps FINE on the device until it ends, whatever phase
-an engine flips to meanwhile.
+a VAE pass. A MiniMax-H3-Image edit's encode on the decode caps held
+43 GB more than on FINE. The job runs under hold, which keeps FINE on its
+thread until it ends.
 """
 
 from __future__ import annotations
@@ -62,43 +64,89 @@ STREAMED_PREFILL = FINE
 _FLAG = "_gmlx_cb_phase"
 _STREAMED_ATTR = "_gmlx_cb_streamed"
 _ENV_CAPS = ("MLX_MAX_OPS_PER_BUFFER", "MLX_MAX_MB_PER_BUFFER")
-# pre_lift: the caps end_lift sets back, while a lift holds.
+# The kq calls the caps take. An older kq has no thread caps, and the
+# phase caps stay off with it.
+_KQ_CALLS = ("set_cb_caps", "set_thread_cb_caps", "clear_thread_cb_caps")
 _UNSET = object()
-# model: a weak reference to the model the caps were last set for, None
-# for a flip without a model, _UNSET when the last set had no model.
-# holds: the jobs in a hold block, which keep FINE on the device.
-_state: dict = {"phase": None, "caps": None, "kq": None, "lifted": False,
-                "pre_lift": None, "model": _UNSET, "holds": 0,
-                "spec": False}
+# Process-wide: the kq module, the CLI's lift, and pre_lift, the global
+# caps end_lift sets back while a lift holds.
+_state: dict = {"kq": None, "lifted": False, "pre_lift": None}
 # The phase a hold records, which no engine flips to.
 _HOLD = "hold"
-# Engines on separate threads share the device fields: the compare, the
-# write and the record go together, so the record matches the device.
-# flip's repeat check reads phase and model without the lock: a torn
-# pair at worst skips one flip the other engine is overriding anyway.
+# lift and end_lift on separate threads: the global write and pre_lift go
+# together.
 _LOCK = threading.Lock()
+
+
+class _Thread(threading.local):
+    """One thread's record. caps: the caps kq holds for the thread, None
+    when it has none and reads the global table. model: a weak reference
+    to the model the caps were last set for, None for a flip without a
+    model, _UNSET when the last set had no model. holds: the hold blocks
+    the thread is in. spec: its speculative rounds are on."""
+
+    phase: str | None
+    caps: tuple[int, int] | None
+    model: object
+    holds: int
+    spec: bool
+
+    def __init__(self):
+        self.phase = None
+        self.caps = None
+        self.model = _UNSET
+        self.holds = 0
+        self.spec = False
+
+
+_tl = _Thread()
 
 
 def _kq():
     if _state["kq"] is None:
         try:
             import mlx_kquant as kq
-            _state["kq"] = kq if hasattr(kq, "set_cb_caps") else False
+            ok = all(hasattr(kq, name) for name in _KQ_CALLS)
+            _state["kq"] = kq if ok else False
         except ImportError:
             _state["kq"] = False
     return _state["kq"]
 
 
+def _put(kq, caps) -> None:
+    """Give this thread ``caps``, or for None none of its own."""
+    if caps is None:
+        kq.clear_thread_cb_caps()
+    else:
+        kq.set_thread_cb_caps(*caps)
+    _tl.caps = caps
+
+
 def snapshot() -> tuple:
-    """The phase and caps set now, for :func:`restore`."""
-    return _state["phase"], _state["caps"]
+    """This thread's phase and caps, for :func:`restore`."""
+    return _tl.phase, _tl.caps
 
 
 def restore(saved: tuple) -> None:
-    """Set the caps a :func:`snapshot` recorded (nothing before a flip)."""
+    """Put back on this thread the phase and caps a :func:`snapshot`
+    recorded, or no caps of its own when it recorded none. A hold keeps
+    FINE."""
     ph, caps = saved
     if caps is not None:
         _set(caps, ph)
+    elif not _tl.holds:
+        clear_thread()
+
+
+def clear_thread() -> None:
+    """Drop this thread's caps, so it runs on the global caps, and its
+    record, so its next flip sets its caps again. A thread calls it before
+    a load, and an engine thread on exit."""
+    if _tl.caps is not None:
+        kq = _kq()
+        if kq:
+            _put(kq, None)
+    _tl.phase, _tl.caps, _tl.model = None, None, _UNSET
 
 
 def _streamed(model) -> bool:
@@ -121,24 +169,24 @@ def _streamed(model) -> bool:
 def decode_caps(model) -> tuple[int, int]:
     """The decode caps for ``model``: STREAMED_DECODE when its experts
     stream from the drive, RAM_DECODE otherwise (FINE_DECODE under
-    GMLX_CB_FINE_DECODE=1)."""
+    GMLX_CB_FINE_DECODE=1, or in this thread's speculative rounds)."""
     if _streamed(model):
         return STREAMED_DECODE
-    if os.environ.get("GMLX_CB_FINE_DECODE") == "1" or _state.get("spec"):
+    if os.environ.get("GMLX_CB_FINE_DECODE") == "1" or _tl.spec:
         return FINE_DECODE
     return RAM_DECODE
 
 
 def spec_rounds(on: bool, model=None) -> None:
-    """Speculative rounds of ``model`` start or end. They decode on
-    FINE_DECODE: a round's host work is one large graph, and the GPU
-    starts on its first 50 ops while the host encodes the rest. Plain
+    """Speculative rounds of ``model`` start or end on this thread. They
+    decode on FINE_DECODE: a round's host work is one large graph, and the
+    GPU starts on its first 50 ops while the host encodes the rest. Plain
     decode keeps RAM_DECODE, as the rounds do under GMLX_SPEC_CB_FINE=0."""
     on = bool(on) and os.environ.get("GMLX_SPEC_CB_FINE", "1") != "0"
-    if bool(_state.get("spec")) == on:
+    if _tl.spec == on:
         return
-    _state["spec"] = on
-    if _state["phase"] == "decode" and _live():
+    _tl.spec = on
+    if _tl.phase == "decode" and _live():
         _set(decode_caps(model), "decode", model)
 
 
@@ -160,38 +208,41 @@ def _ref(model):
 
 
 def _same_model(model) -> bool:
-    """``model`` is the model the caps were last set for."""
-    ref = _state["model"]
-    if ref is _UNSET:
-        return False
+    """``model`` is the model this thread's caps were last set for."""
+    ref = _tl.model
     if ref is None:
         return model is None
+    if not isinstance(ref, weakref.ref):
+        return False                    # _UNSET: no repeat shortcut
     return model is not None and ref() is model
 
 
-def _set(caps: tuple[int, int], ph: str | None,
-         model=_UNSET) -> tuple[int, int] | None:
-    """Set ``caps`` on the device. Dedupes on the caps set, so a phase
-    change that keeps the caps costs nothing and a model change that
-    moves them under one phase still applies. Records the phase and the
-    model it was set for. While a job is in a hold block, every set is of
-    FINE and records the hold's phase. Returns the caps the device held
-    before, None when they are not known."""
-    with _LOCK:
-        if _state["holds"]:
-            caps, ph = FINE, _HOLD
-        prev = _state["caps"]
-        if prev != caps:
-            kq = _kq()
-            if not kq:
-                return None
-            held = kq.set_cb_caps(*caps)
-            if held is not None:
-                prev = (int(held[0]), int(held[1]))
-            _state["caps"] = caps
-        _state["phase"] = ph
-        _state["model"] = _UNSET if model is _UNSET else _ref(model)
-        return prev
+def _set(caps: tuple[int, int], ph: str | None, model=_UNSET) -> None:
+    """Give this thread ``caps``. Dedupes on the caps it holds, so a phase
+    change that keeps the caps costs nothing and a model change that moves
+    them under one phase still applies. Records the phase and the model it
+    was set for. While the thread is in a hold block, every set is of FINE
+    and records the hold's phase."""
+    if _tl.holds:
+        caps, ph = FINE, _HOLD
+    if _tl.caps != caps:
+        kq = _kq()
+        if not kq:
+            return
+        _put(kq, caps)
+    _tl.phase = ph
+    _tl.model = _UNSET if model is _UNSET else _ref(model)
+
+
+def _set_global(caps: tuple[int, int]) -> tuple[int, int] | None:
+    """Write ``caps`` to the global table, which every thread with no caps
+    of its own reads. Returns the global caps before, None when not known.
+    The caller holds _LOCK."""
+    kq = _kq()
+    if not kq:
+        return None
+    held = kq.set_cb_caps(*caps)
+    return None if held is None else (int(held[0]), int(held[1]))
 
 
 def env_caps_set() -> bool:
@@ -211,10 +262,10 @@ def _live() -> bool:
 
 
 def flip(phase: str, model=None) -> None:
-    """Set the caps for ``phase``: prefill_caps(model) for prefill,
-    decode_caps(model) for decode. A repeat of the last phase for the
-    last model returns at once: the engine flips at every step."""
-    if _state["phase"] == phase and _same_model(model):
+    """Set this thread's caps for ``phase``: prefill_caps(model) for
+    prefill, decode_caps(model) for decode. A repeat of the last phase for
+    the last model returns at once: the engine flips at every step."""
+    if _tl.phase == phase and _same_model(model):
         return
     if not _live():
         return
@@ -224,23 +275,50 @@ def flip(phase: str, model=None) -> None:
 
 @contextlib.contextmanager
 def hold():
-    """Keep FINE on the device for the block, whatever phase an engine
-    flips to meanwhile, for a served image or video job's forwards on its
-    worker thread. Blocks nest and may run on several threads. No engine
-    flips to the hold's phase, so when the last block ends, the next flip
-    of each engine sets its own caps again. Nothing under the user's pin
-    or GMLX_CB_PHASE=0, or without kq."""
-    if not _live() or not _kq():
+    """Keep FINE on this thread for the block, whatever phase it flips to
+    meanwhile, for a served image or video job's forwards on its worker
+    thread. Blocks nest. Other threads keep their own caps. When the
+    outermost block ends, the thread is back on its caps and record from
+    before it, or on none of its own. Nothing under the user's pin or
+    GMLX_CB_PHASE=0, or without kq."""
+    kq = _kq()
+    if not _live() or not kq:
         yield
         return
-    with _LOCK:
-        _state["holds"] += 1
+    outer = _tl.holds == 0
+    saved = (_tl.phase, _tl.caps, _tl.model)
+    _tl.holds += 1
     try:
         _set(FINE, _HOLD)
         yield
     finally:
-        with _LOCK:
-            _state["holds"] -= 1
+        _tl.holds -= 1
+        if outer:
+            phase, caps, model = saved
+            if _tl.caps != caps:
+                _put(kq, caps)
+            _tl.phase, _tl.model = phase, model
+
+
+@contextlib.contextmanager
+def thread_caps(caps: tuple[int, int]):
+    """Run the block on ``caps`` on this thread, then put back the
+    thread's caps from before it, or none of its own. Yields True when it
+    set them, and False when the caps stay: in a hold, under the user's
+    pin or GMLX_CB_PHASE=0, or without kq. Nothing inside may flip a
+    phase."""
+    kq = _kq()
+    if _tl.holds or not _live() or not kq:
+        yield False
+        return
+    saved = _tl.caps
+    if saved != caps:
+        _put(kq, caps)
+    try:
+        yield True
+    finally:
+        if _tl.caps != saved:
+            _put(kq, saved)
 
 
 # Caps no single submission reaches.
@@ -249,57 +327,71 @@ _WHOLE = (1 << 20, 1 << 20)
 
 @contextlib.contextmanager
 def one_buffer():
-    """Each submission inside goes to the GPU as one command buffer. MLX
-    holds the host while ten buffers are in flight, so a submission the
-    phase caps would cut into many waits once, not once a buffer. The
-    caps are put back at the end. The caps stay under a hold, the user's
-    pin, GMLX_CB_PHASE=0 or without kq. Nothing inside may flip a phase."""
-    kq = _kq()
-    with _LOCK:
-        if _state["holds"] or not _live() or not kq:
-            yield
-            return
-        prev = kq.set_cb_caps(*_WHOLE)
-        try:
-            yield
-        finally:
-            kq.set_cb_caps(int(prev[0]), int(prev[1]))
+    """Each submission this thread makes inside goes to the GPU as one
+    command buffer. MLX holds the host while ten buffers are in flight, so
+    a submission the phase caps would cut into many waits once, not once
+    a buffer. The thread's caps are put back at the end. The caps stay in
+    a hold, under the user's pin, GMLX_CB_PHASE=0 or without kq. Nothing
+    inside may flip a phase."""
+    with thread_caps(_WHOLE):
+        yield
 
 
 def lift() -> None:
-    """Set the coarse caps on the live device for the load of a streaming
-    placement from config, which the argv lift does not cover. Through
-    _set, so the next flip sees them. The caps the device held before are
-    the ones end_lift sets back."""
-    prev = _set(COARSE, None)
-    if _state["pre_lift"] is None:
-        _state["pre_lift"] = prev
+    """Set the coarse caps in the global table for the load of a
+    streaming placement from config, which the argv lift does not cover.
+    The calling thread drops its own caps first, so its load runs on the
+    lift; other threads keep theirs. The global caps from before are the
+    ones end_lift sets back."""
+    clear_thread()
+    with _LOCK:
+        prev = _set_global(COARSE)
+        if _state["pre_lift"] is None:
+            _state["pre_lift"] = prev
 
 
 def note_lift() -> None:
     """The CLI entry lifted the env caps for a streaming placement, with
     neither cap set before it. A cap set before that lift is the user's
-    pin. MLX latches the lift at device init, so no caps from before it
-    exist: end_lift sets FINE, the caps of every phase of a streamed model
-    and the device defaults on a Max or Ultra chip."""
+    pin. MLX reads the env once, into the global table, so no caps from
+    before the lift exist: end_lift sets FINE, the caps of every phase of
+    a streamed model and the device defaults on a Max or Ultra chip."""
     _state["lifted"] = True
     _state["pre_lift"] = FINE
 
 
 def end_lift() -> None:
-    """End the lift at the end of a streamed install: set back the caps
-    from before it. Nothing when no lift holds, as under the user's pin."""
-    pre, _state["pre_lift"] = _state["pre_lift"], None
-    if pre is not None:
-        _set(pre, None)
+    """End the lift at the end of a streamed install: set back the global
+    caps from before it. Nothing when no lift holds, as under the user's
+    pin."""
+    with _LOCK:
+        pre, _state["pre_lift"] = _state["pre_lift"], None
+        if pre is not None:
+            _set_global(pre)
 
 
 def relift() -> None:
     """Lift again for a later streamed load in one process: the CLI entry
-    lifted for the first load, and that install ended the lift. Nothing
-    while a lift holds, and nothing without a CLI lift (the user's pin,
-    or a placement from config, which lifts through ``lift``)."""
+    lifted for the first load, and that install ended the lift. The
+    calling thread drops its own caps either way. No lift while one holds,
+    and none without a CLI lift (the user's pin, or a placement from
+    config, which lifts through ``lift``)."""
+    clear_thread()
     if _state["lifted"] and _state["pre_lift"] is None:
+        lift()
+
+
+def lift_load() -> None:
+    """Lift for the load of a streamed build in a running server, on the
+    thread that runs it, as the CLI lifts for its loads: again after the
+    CLI's lift ended (``relift``), or for a placement from config
+    (``lift``). The install, or the end of the load, ends it. Nothing
+    under the user's pin or GMLX_CB_PHASE=0."""
+    if not _live():
+        return
+    if _state["lifted"]:
+        relift()
+    else:
         lift()
 
 

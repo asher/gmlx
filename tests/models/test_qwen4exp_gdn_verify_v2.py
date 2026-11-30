@@ -254,6 +254,33 @@ def _walk(v2, rounds, prompt_len=9):
     return out + [step, hid] + states
 
 
+def _verify_hidden(dv, route):
+    args = _args(linear_value_head_dim=dv)
+    lm = Qwen4ExpSpecLM(args)
+    _randomize(lm)
+    q4.prepare_runtime(lm)
+    for m in lm.modules():
+        if isinstance(m, q4.GatedDeltaNet):
+            m._fused_verify = route != "unfused"
+            m._verify_v2 = route == "v2"
+    mx.random.seed(5)
+    cache = lm.make_cache()
+    mx.eval(lm(mx.random.randint(0, args.vocab_size, (1, 9)), cache=cache).logits)
+    hid, _, _ = lm.speculative_verify_hidden(
+        mx.random.randint(0, args.vocab_size, (1, 4)), cache)
+    mx.eval(hid)
+    return hid
+
+
+@pytest.mark.parametrize("route", ["v1", "v2"])
+def test_a_value_dim_off_the_lanes_verifies_as_the_unfused_layer(route):
+    """The two-kernel verify's gate puts Dv / 32 value entries on each of 32
+    lanes, so at a value dim of 48 a verify came out 1.25 off (v1) or 5e-2
+    off (v2, which hands that dim to the two-kernel form) against hiddens of
+    0.28. Such a verify takes the unfused layer now."""
+    assert mx.array_equal(_verify_hidden(48, route), _verify_hidden(48, "unfused"))
+
+
 ROUNDS = [
     [(4, 1), (4, 3), (4, 2)],
     [(2, 1), (8, 5), (8, 8), (3, 1)],

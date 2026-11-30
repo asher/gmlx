@@ -47,6 +47,7 @@ def _observe() -> dict:
         "rng": mx.random.state[0].tolist(),
         "set_wired_limit": mx.set_wired_limit,
         "cb_caps": process_state.cb_caps(),
+        "cb_global": process_state.global_cb_caps(),
         # cb_phase's record, read on the CPU leg too: the phase, the caps
         # and the CLI's caps lift.
         "cb_phase": {k: (process_state._cb_phase_state()
@@ -92,7 +93,8 @@ def test_b_the_next_test_finds_the_process_as_it_was():
     if not _BEFORE:
         pytest.skip("runs after test_a_cli_run_changes_the_process")
     now = _observe()
-    for key in ("env", "device", "stream", "rng", "cb_caps", "cb_phase"):
+    for key in ("env", "device", "stream", "rng", "cb_caps", "cb_global",
+                "cb_phase"):
         assert now[key] == _BEFORE[key], key
     assert now["formatwarning"] is _BEFORE["formatwarning"]
     assert now["set_wired_limit"] is _BEFORE["set_wired_limit"]
@@ -122,6 +124,42 @@ def test_d_the_next_decode_step_sets_the_decode_caps():
     cb_phase = _phase_caps()
     cb_phase.flip("decode")
     assert process_state.cb_caps() == cb_phase.decode_caps(None)
+
+
+_GLOBAL: list = []
+
+
+def test_e_a_test_leaves_caps_on_its_thread():
+    # Caps of the test thread's own, set outside cb_phase's record.
+    if process_state.cb_caps() is None:
+        pytest.skip("needs command buffer caps")
+    _GLOBAL[:] = [process_state.cb_caps()]
+    kq.set_thread_cb_caps(9, 9)
+    assert process_state.cb_caps() == (9, 9)
+
+
+def test_f_the_next_test_runs_on_the_global_caps():
+    if not _GLOBAL:
+        pytest.skip("runs after test_e_a_test_leaves_caps_on_its_thread")
+    assert process_state.cb_caps() == _GLOBAL[0]
+
+
+def test_f2_a_restore_puts_back_the_global_under_the_threads_own_caps():
+    # A wider fixture left the test thread on caps of its own before the
+    # capture; the test then moves the global table, which other threads
+    # run on.
+    from gmlx.serve import cb_phase
+
+    if process_state.cb_caps() is None:
+        pytest.skip("needs command buffer caps")
+    table = process_state.global_cb_caps()
+    cb_phase.flip("prefill")
+    own = process_state.cb_caps()
+    state = process_state.capture()
+    kq.set_cb_caps(7, 7)
+    assert "cb_caps" in process_state.restore(state)
+    assert process_state.global_cb_caps() == table
+    assert process_state.cb_caps() == own
 
 
 # The Python-side copies of the MLX settings. Each pair changes one group

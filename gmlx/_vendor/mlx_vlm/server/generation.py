@@ -2021,6 +2021,10 @@ class ResponseGenerator:
             except Exception:
                 logger.exception("Error closing APC after generation worker shutdown")
             finally:
+                # gmlx: the thread's own command buffer caps go with it.
+                from gmlx.serve.cb_phase import clear_thread
+
+                clear_thread()
                 clear_mlx_streams()
 
     def _run_impl(self):

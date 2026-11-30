@@ -32,6 +32,9 @@ except ImportError:  # pragma: no cover - kq is a hard dependency
 _TOPK = (512, 2048)
 _HEADS = (32, 64)
 _TILE = 64
+# Query rows the decode-width score kernel takes: a decode step or a verify
+# block. It reads any key count, so the key tile applies to chunks alone.
+_DECODE_MAX_L = 8
 
 
 def _enabled() -> bool:
@@ -50,24 +53,18 @@ def select(q, k, weights, topk, offset, mask):
     B, H, L, hd = q.shape
     S = k.shape[2]
     if (topk not in _TOPK or H not in _HEADS or hd != 128
-            or q.dtype not in (mx.float16, mx.bfloat16)
-            or S % _TILE or S < topk):
+            or q.dtype not in (mx.float16, mx.bfloat16) or S < topk):
         return None
     if mask is not None and mask.shape[-2:] != (L, S):
         return None
 
     w = weights.astype(q.dtype)
-    if L == 1:
-        if H != 64:
-            pad = mx.zeros((B, 64 - H, 1, hd), q.dtype)
-            q = mx.concatenate([q, pad], axis=1)
-            w = mx.concatenate([w, mx.zeros((B, 1, 64 - H), w.dtype)],
-                               axis=-1)
+    if L == 1 or (L <= _DECODE_MAX_L and mask is not None):
         scores = _kq.dsa_indexer_score_decode(
             q, k.reshape(B, S, hd), w, offset, 1)
         return mx.stop_gradient(_kq.dsa_topk_indices(scores, topk))
 
-    if L % _TILE:
+    if L % _TILE or S % _TILE:
         return None
     scores = _kq.dsa_indexer_scores(q, k, w, True, causal_q_offset=offset)
     return mx.stop_gradient(

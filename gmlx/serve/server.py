@@ -3286,7 +3286,8 @@ def _serve(cfg: ServerCfg, a, reload_fn) -> int:
     else:
         print("[server] command buffer caps: not installed "
               "(GMLX_CB_PHASE=0, MLX_MAX_OPS_PER_BUFFER or "
-              "MLX_MAX_MB_PER_BUFFER set, or mlx-kquant lacks set_cb_caps); "
+              "MLX_MAX_MB_PER_BUFFER set, or mlx-kquant lacks "
+              "set_thread_cb_caps); "
               "every phase keeps the caps set at start")
     from .gpu_share import install_chat_ticks
     install_chat_ticks()

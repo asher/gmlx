@@ -119,10 +119,12 @@ def test_a_job_hold_keeps_the_stock_caps(monkeypatch):
     from gmlx.serve import cb_phase
     caps = kq.get_cb_caps()
     seen = []
-    real = kq.set_cb_caps
-    monkeypatch.setattr(vs._kq(), "set_cb_caps",
-                        lambda *a: (seen.append(a), real(*a))[1])
-    monkeypatch.setitem(cb_phase._state, "holds", 1)
+    for name in ("set_cb_caps", "set_thread_cb_caps"):
+        real = getattr(kq, name)
+        monkeypatch.setattr(
+            vs._kq(), name,
+            lambda *a, real=real: (seen.append(a), real(*a))[1])
+    monkeypatch.setattr(cb_phase._tl, "holds", 1)
     want = _one(monkeypatch, False)
     plain = vs._state["plain"]
     got = _one(monkeypatch, True)

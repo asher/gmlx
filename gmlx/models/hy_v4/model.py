@@ -35,6 +35,7 @@ The model has no MTP block: the converter drops the nextn layers, so this
 family cannot drive speculative decoding.
 """
 
+import functools
 import math
 import os
 from dataclasses import dataclass, field
@@ -50,6 +51,7 @@ from gmlx._vendor.mlx_lm.models.rope_utils import initialize_rope
 from gmlx._vendor.mlx_lm.models.switch_layers import SwitchGLU
 
 from gmlx.cache import refusals
+from gmlx.envflags import env_bool
 from gmlx.cache.attention import create_attention_mask
 from gmlx.cache.kv_append import depends_keys
 from gmlx.cache.kv_cache import ArraysCache, CacheList, KVCache
@@ -63,6 +65,101 @@ from gmlx.models.deepseek_v4.model import (
     ensure_registered as _ds4_ensure_registered,
 )
 from gmlx.models.hy_v4 import idx_kernels, ihc_kernels
+from gmlx.models.hy_v4_flash import row_kernels
+
+# Router pairs (rows x experts) up to which a call takes kq's one-dispatch
+# router: decode, and a DFly2 verify of 7 rows at 8 experts.
+_ROUTER_KQ_PAIRS = 64
+
+
+@functools.cache
+def _kq_router_kernel():
+    """kq.moe_router_topk when the mlx_kquant build has its sigmoid arm,
+    else None."""
+    try:
+        import mlx_kquant as kq
+    except ImportError:
+        return None
+    fn = getattr(kq, "moe_router_topk", None)
+    if fn is None or "sigmoid" not in (fn.__doc__ or ""):
+        return None
+    return fn
+
+
+@functools.cache
+def _kq_tail_kernel(name: str):
+    """kq's sparse attention kernel ``name`` when the mlx_kquant build
+    takes a score-only tail on its rows (the rope half beside the latent),
+    else None."""
+    try:
+        import mlx_kquant as kq
+    except ImportError:
+        return None
+    fn = getattr(kq, name, None)
+    if fn is None or "score_tail" not in (fn.__doc__ or ""):
+        return None
+    return fn
+
+
+# Queries per call that reuse one evaluated zero value slot: a decode step,
+# or a speculative verify block.
+_KQ_MAX_L = 8
+# Queries per call of kq's sparse decode kernel (its limit). A longer prefill
+# chunk runs in blocks of this many.
+_KQ_BLOCK = 4096
+
+
+@functools.cache
+def _no_rows(B: int, L: int) -> mx.array:
+    """An index list that names no row. Evaluated once."""
+    out = mx.full((B, L, 1), -1, dtype=mx.int32)
+    mx.eval(out)
+    return out
+
+
+@functools.cache
+def _no_window(L: int) -> mx.array:
+    """A window mask that drops the one window row, for a call whose keys
+    all come through its index list. Evaluated once."""
+    out = mx.zeros((L, 1), dtype=mx.bool_)
+    mx.eval(out)
+    return out
+
+
+@functools.cache
+def _zero_values_const(B: int, L: int, dtype) -> mx.array:
+    out = mx.zeros((B, 1, L, 1), dtype=dtype)
+    mx.eval(out)
+    return out
+
+
+def _zero_values(B: int, L: int, dtype) -> mx.array:
+    """What the unused value slot of a cache takes. A decode step gets one
+    evaluated constant behind a fresh handle, since a cache may keep the
+    array it is handed and write into it; a chunk gets its own zeros."""
+    if L > _KQ_MAX_L:
+        return mx.zeros((B, 1, L, 1), dtype=dtype)
+    return _zero_values_const(B, L, dtype).__copy__()
+
+
+@functools.partial(mx.compile, shapeless=True)
+def _output_gate_fused(out: mx.array, gate: mx.array) -> mx.array:
+    return out * mx.sigmoid(gate).astype(out.dtype)
+
+
+def _output_gate(out: mx.array, gate: mx.array) -> mx.array:
+    """``out * sigmoid(gate)`` with the two ops' bits: one compiled kernel
+    on the GPU, the ops on the CPU, where the compiled float16 sigmoid
+    skips its rounding."""
+    if mx.default_device() == mx.gpu:
+        return _output_gate_fused(out, gate)
+    return out * mx.sigmoid(gate).astype(out.dtype)
+
+
+def split_rows(kv: mx.array, kv_lora_rank: int = 512):
+    """``(latent, k_pe)`` views of joined key rows [B, 1, S, rank + rope],
+    the layout ``HyV4KVCache`` holds."""
+    return mx.split(kv, [kv_lora_rank], axis=-1)
 
 
 def ensure_registered() -> None:
@@ -127,7 +224,13 @@ class ModelArgs(BaseModelArgs):
 
 
 class HyV4KVCache(KVCache):
-    """Latent + rope-half KV cache that refuses ``--kv-bits``.
+    """MLA key rows that refuse ``--kv-bits``.
+
+    Each key row is the latent then its rope half (``split_rows``), so
+    kq's sparse attention reads the rows in place; the value slot holds
+    one zero column. The rows append in place: a slice write copies the
+    whole buffer whenever the step before still holds it, which is every
+    step of a pipelined decode (gmlx/cache/kv_append.py).
 
     Quantized SDPA has no sinks argument, so mlx-lm's helper raises on any
     cache carrying ``bits`` while a sink term is present, and HY4 has
@@ -137,6 +240,8 @@ class HyV4KVCache(KVCache):
     quantized step (MSAKVCache precedent).
     """
 
+    _kv_routed = True
+    _kv_grid = True
     kv_quant_unsupported = True
     # Kept out of batching and the stock KV quant arms (gmlx.cache.refusals).
     to_batch = refusals.refuse_batch
@@ -516,6 +621,7 @@ class HyV4Attention(nn.Module):
 
         # Per-head learnable sinks, fp32 (a raw array, not a module).
         self.sinks = mx.zeros((self.num_heads,), dtype=mx.float32)
+        self._sinks_cast = None
 
         self.is_full = bool(
             args.index_topk
@@ -530,6 +636,65 @@ class HyV4Attention(nn.Module):
             scaling_config=args.rope_scaling,
         )
 
+    def _kq_ok(self, kv: mx.array) -> bool:
+        return (_kq_tail_kernel("sdpa_sparse_decode") is not None
+                and self.kv_lora_rank == 512 and self.qk_rope_head_dim == 64
+                and kv.dtype in (mx.float16, mx.bfloat16)
+                and mx.default_device().type == mx.DeviceType.gpu
+                and env_bool("GMLX_HY4_SPARSE_KQ", True))
+
+    def _sinks_as(self, dtype):
+        """The sinks in ``dtype``, cast once. The kernel casts them to the
+        query dtype on every call it is handed another."""
+        src = self.sinks
+        held = self._sinks_cast
+        if held is None or held[0] is not src or held[1].dtype != dtype:
+            cast = src.astype(dtype)
+            mx.eval(cast)
+            held = self._sinks_cast = (src, cast)
+        return held[1]
+
+    def _step_kq(self, q_nope, q_pe, kv, top_k, mask, q=None):
+        """Attention on kq's sparse decode kernel over the cache rows
+        ``kv``, the queries a batch dimension: every row read whole while
+        the cache is within the key budget, the picked rows through the
+        index list past it, the rope half as the score-only tail. ``mask``
+        is the call's bool [L, S] visibility, None for one query. ``q`` is
+        the query rows when the caller has built them. A chunk longer than
+        the kernel takes runs in blocks of queries."""
+        B, _, L, _ = q_nope.shape
+        kernel = _kq_tail_kernel("sdpa_sparse_decode")
+        if q is None:
+            q = mx.concatenate([self.embed_q(q_nope).astype(kv.dtype),
+                                q_pe.astype(kv.dtype)], axis=-1)
+        idx = None if top_k is None else top_k[:, 0]
+        if idx is not None and idx.dtype not in (mx.int32, mx.uint32):
+            idx = idx.astype(mx.int32)
+        sinks = self._sinks_as(q.dtype)
+        outs = []
+        for j0 in range(0, L, _KQ_BLOCK):
+            j1 = min(j0 + _KQ_BLOCK, L)
+            qb = q if j1 - j0 == L else q[:, :, j0:j1]
+            mb = None if mask is None else mask[j0:j1]
+            if idx is None:
+                outs.append(kernel(
+                    qb, kv, kv[:, 0, :1], _no_rows(B, j1 - j0), self.scale,
+                    sinks=sinks, win_mask=mb, score_tail=64))
+                continue
+            ib = idx if j1 - j0 == L else idx[:, j0:j1]
+            sel_mask = None
+            if mb is not None:
+                # A query with fewer visible keys than the budget picks
+                # some it cannot see.
+                sel_mask = mx.take_along_axis(
+                    mx.broadcast_to(mb, (B,) + mb.shape), ib, axis=-1)
+            outs.append(kernel(
+                qb, kv[:, :, -1:], kv[:, 0], ib, self.scale,
+                sinks=sinks, win_mask=_no_window(j1 - j0),
+                sel_mask=sel_mask, score_tail=64))
+        out = outs[0] if len(outs) == 1 else mx.concatenate(outs, axis=2)
+        return self.unembed_out(out)
+
     def __call__(
         self,
         x: mx.array,
@@ -541,26 +706,48 @@ class HyV4Attention(nn.Module):
         B, L, _ = x.shape
 
         qr = self.q_a_layernorm(self.q_a_proj(x))
-        q = self.q_b_proj(qr).reshape(
+        q_flat = self.q_b_proj(qr)
+        q = q_flat.reshape(
             B, L, self.num_heads, self.q_head_dim).transpose(0, 2, 1, 3)
         q_nope, q_pe = mx.split(q, [self.qk_nope_head_dim], axis=-1)
 
         compressed = self.kv_a_proj_with_mqa(x)
-        compressed, k_pe = mx.split(compressed, [self.kv_lora_rank], axis=-1)
-        k_pe = k_pe.reshape(
-            B, L, 1, self.qk_rope_head_dim).transpose(0, 2, 1, 3)
-        latent = mx.expand_dims(self.kv_a_layernorm(compressed), axis=1)
 
         # A full layer's cache is a CacheList (latent, indexer keys); a
         # shared layer owns no indexer, so its cache is the latent alone.
         kv_cache, idx_cache = split_cache(cache)
 
         offset = kv_cache.offset if kv_cache is not None else 0
-        q_pe = _rope_pe(self.rope, self.args, q_pe, offset, pos)
-        k_pe = _rope_pe(self.rope, self.args, k_pe, offset, pos)
-
+        # Where the rope starts: the slot, or the text position after an
+        # image. None for rows that hold image slots.
+        rope_at_0 = offset if pos is None else pos.start
+        mask_ok = ((L == 1 and mask is None)
+                   or (isinstance(mask, mx.array) and mask.ndim == 2))
+        q_rows = None
+        if (mask_ok and rope_at_0 is not None
+                and q_flat.dtype == compressed.dtype
+                and self._kq_ok(compressed)
+                and row_kernels.eligible(
+                    compressed, self.kv_a_layernorm, self.rope,
+                    self.kv_lora_rank, self.qk_rope_head_dim)):
+            # A decode step: the key row and the query rows, a kernel each.
+            kv = row_kernels.kv_row(
+                compressed, self.kv_a_layernorm, self.rope, rope_at_0)
+            q_rows = row_kernels.q_row(
+                self.embed_q(q_nope).astype(q_flat.dtype), q_flat,
+                self.rope, rope_at_0)
+        else:
+            compressed, k_pe = mx.split(
+                compressed, [self.kv_lora_rank], axis=-1)
+            k_pe = k_pe.reshape(
+                B, L, 1, self.qk_rope_head_dim).transpose(0, 2, 1, 3)
+            latent = mx.expand_dims(self.kv_a_layernorm(compressed), axis=1)
+            q_pe = _rope_pe(self.rope, self.args, q_pe, offset, pos)
+            k_pe = _rope_pe(self.rope, self.args, k_pe, offset, pos)
+            kv = mx.concatenate([latent, k_pe.astype(latent.dtype)], axis=-1)
         if kv_cache is not None:
-            latent, k_pe = kv_cache.update_and_fetch(latent, k_pe)
+            kv, _ = kv_cache.update_and_fetch(
+                kv, _zero_values(B, L, kv.dtype))
 
         if self.indexer is not None:
             top_k = self.indexer(x, qr, mask, cache=idx_cache, pos=pos)
@@ -571,6 +758,20 @@ class HyV4Attention(nn.Module):
             # two paths then differ in the selection alone, which is the
             # whole point of the comparison.
             top_k = None
+
+        # Keep the indexer cache write on the graph even when the selection
+        # goes unused, so the graph does not grow across steps.
+        if kv_cache is not None and idx_cache is not None \
+                and idx_cache.keys is not None:
+            depends_keys(kv_cache, (idx_cache.keys, idx_cache.values))
+
+        if mask_ok and self._kq_ok(kv):
+            out = self._step_kq(q_nope, q_pe, kv, top_k, mask, q=q_rows)
+            out = out.transpose(0, 2, 1, 3).reshape(B, L, -1)
+            out = _output_gate(out, self.attn_gate(x))
+            return self.o_proj(out), top_k
+
+        latent, k_pe = split_rows(kv, self.kv_lora_rank)
         if top_k is not None:
             if L == 1:
                 idx = top_k[:, :, 0, :, None]
@@ -591,12 +792,6 @@ class HyV4Attention(nn.Module):
                 sparse = mx.put_along_axis(
                     sparse, top_k, mx.array(True), axis=-1)
                 mask = sparse if mask is None else (sparse & mask)
-
-        # Keep the indexer cache write on the graph even when the selection
-        # goes unused, so the graph does not grow across steps.
-        if kv_cache is not None and idx_cache is not None \
-                and idx_cache.keys is not None:
-            depends_keys(kv_cache, (idx_cache.keys, idx_cache.values))
 
         S = latent.shape[2]
         if (L > 1 and not isinstance(mask, str)
@@ -685,7 +880,31 @@ class HyV4MoEGate(nn.Module):
             (args.n_routed_experts,), dtype=mx.float32)
 
     def __call__(self, x: mx.array):
-        logits = x.astype(mx.float32) @ self.weight.T
+        if not self.training and row_kernels.router_eligible(x, self.weight):
+            logits = row_kernels.router_logits(x, self.weight)
+        else:
+            logits = x.astype(mx.float32) @ self.weight.T
+        t = logits.size // self.n_routed_experts
+        kernel = _kq_router_kernel()
+        if (kernel is not None and t * self.top_k <= _ROUTER_KQ_PAIRS
+                and not self.training
+                and mx.default_device().type == mx.DeviceType.gpu):
+            # Decode and verify widths: score, pick, renormalize and scale
+            # in one dispatch. Ties at the boundary go to the lower index
+            # here and by argpartition order below; fp32 scores make them
+            # rare.
+            inds, weights = kernel(
+                logits.reshape(t, self.n_routed_experts),
+                self.top_k,
+                self.norm_topk_prob,
+                shared_gate=False,
+                bias=self.e_score_correction_bias,
+                scoring="sigmoid",
+                scale=self.routed_scaling_factor,
+            )
+            shp = logits.shape[:-1]
+            return (inds.reshape(*shp, self.top_k),
+                    weights.reshape(*shp, self.top_k))
         return _expert_select(
             logits,
             self.e_score_correction_bias,
@@ -694,6 +913,14 @@ class HyV4MoEGate(nn.Module):
             self.norm_topk_prob,
             "sigmoid",
         )
+
+
+def _fused_pairs(args) -> int:
+    """The (row, expert) pair count from which a MoE call leaves the fused
+    decode kernels: where mlx-kquant's segment GEMM takes a sorted call, at
+    1.75 pairs an expert. Under it, the sorted route's per-row kernels read
+    HY4's routed codecs slower than the decode kernels do."""
+    return -(-7 * int(args.n_routed_experts) // 4)
 
 
 class HyV4MoE(nn.Module):
@@ -706,6 +933,8 @@ class HyV4MoE(nn.Module):
             args.n_routed_experts,
             activation=LimitedSwiGLU(args.swiglu_limit),
         )
+        # Read by the fused class the loader installs on the experts.
+        self.switch_mlp._kq_fused_pairs = _fused_pairs(args)
         # Shared expert: unclamped, and unscaled (routed_scaling_factor is
         # already folded into the routed weights by the gate).
         self.shared_experts = HyV4MLP(
@@ -746,14 +975,29 @@ class HyV4DecoderLayer(nn.Module):
         top_k: Optional[mx.array] = None,
         pos=None,
     ):
-        x, post = self.attn_hc.pre_norm(h, self.input_layernorm)
+        pending, top_k = self.body(h, None, mask, cache, top_k, pos)
+        return self.close(pending), top_k
+
+    def body(self, h: mx.array, pending, mask=None, cache=None, top_k=None,
+             pos=None):
+        """The block up to its last expand, handed back unapplied as
+        ``((y, streams, post), top_k)``. ``pending`` is the layer before's,
+        and ``h`` is unused then: each expand runs in the dispatch of the
+        collapse after it."""
+        if pending is None:
+            x, post = self.attn_hc.pre_norm(h, self.input_layernorm)
+        else:
+            h, x, post = self.attn_hc.expand_pre_norm(
+                *pending, self.input_layernorm)
         x, top_k = self.self_attn(x, mask=mask, cache=cache, top_k=top_k,
                                   pos=pos)
-        h = self.attn_hc.expand(x, h, post)
+        h, x, post = self.ffn_hc.expand_pre_norm(
+            x, h, post, self.post_attention_layernorm)
+        return (self.mlp(x), h, post), top_k
 
-        x, post = self.ffn_hc.pre_norm(h, self.post_attention_layernorm)
-        x = self.mlp(x)
-        return self.ffn_hc.expand(x, h, post), top_k
+    def close(self, pending) -> mx.array:
+        """The streams after a ``body``'s last expand."""
+        return self.ffn_hc.expand(*pending)
 
 
 class HyV4Model(nn.Module):
@@ -805,9 +1049,14 @@ class HyV4Model(nn.Module):
             h[:, :, None, :],
             (h.shape[0], h.shape[1], self.args.hc_mult, h.shape[2])))
 
-        top_k = None
+        # Each layer's last expand rides in the next layer's first collapse.
+        top_k = pending = prev = None
         for layer, layer_cache in zip(self.layers, cache):
-            h, top_k = layer(h, mask, layer_cache, top_k=top_k, pos=pos)
+            pending, top_k = layer.body(h, pending, mask, layer_cache,
+                                        top_k=top_k, pos=pos)
+            prev = layer
+        if pending is not None:
+            h = prev.close(pending)
 
         return self.norm(self.hc_head(h))
 

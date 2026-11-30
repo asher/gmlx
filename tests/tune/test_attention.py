@@ -91,6 +91,47 @@ def test_bf16_inputs_track_the_reference():
     _check(q, k, v, "causal", block=16, atol=2e-2, rtol=2e-2)
 
 
+def _bool_mask(T=33):
+    causal = np.tril(np.ones((T, T), dtype=bool))
+    valid = np.ones((2, T), dtype=bool)
+    valid[1, 25:] = False
+    return mx.array(causal[None, None] & valid[:, None, None, :])
+
+
+@pytest.mark.parametrize("Hkv", [2, 8])
+@pytest.mark.parametrize("mask", [None, "causal", "bool", "additive"])
+def test_unfused_attention_with_sinks_matches_mlx(mask, Hkv):
+    """The routed form of a training call with sinks against MLX's own
+    unfused path (the CPU), outputs and the gradients of q, k, v and the
+    sinks."""
+    from gmlx.tune.attention import unfused_attention
+
+    q, k, v = _inputs(Hkv=Hkv, Tq=33, Tk=33)
+    if mask == "bool":
+        mask = _bool_mask()
+    elif mask == "additive":
+        r = np.random.default_rng(3)
+        mask = mx.array((r.standard_normal((2, 8, 33, 33)) * 0.5).astype(np.float32))
+    sinks = mx.array(np.random.default_rng(4).standard_normal(8).astype(np.float32))
+    w = mx.array(np.random.default_rng(1).standard_normal((2, 8, 33, 32)).astype(np.float32))
+
+    def ref(q, k, v, s):
+        return (mx.fast.scaled_dot_product_attention(
+            q, k, v, scale=0.2, mask=mask, sinks=s) * w).sum()
+
+    def ours(q, k, v, s):
+        return (unfused_attention(q, k, v, scale=0.2, mask=mask, sinks=s) * w).sum()
+
+    g0 = mx.value_and_grad(ref, argnums=(0, 1, 2, 3))(q, k, v, sinks)
+    g1 = mx.value_and_grad(ours, argnums=(0, 1, 2, 3))(q, k, v, sinks)
+    mx.eval(g0, g1)
+    assert np.allclose(_np(g0[0]), _np(g1[0]), rtol=1e-5)
+    for name, a, b in zip(("q", "k", "v", "sinks"), g0[1], g1[1]):
+        a, b = _np(a), _np(b)
+        assert np.abs(a).max() > 0, name
+        assert np.allclose(a, b, atol=1e-5 * np.abs(a).max(), rtol=1e-5), name
+
+
 def test_nothing_quadratic_survives_the_forward():
     """The forward returns only the output; the custom vjp sees primals,
     the output and the lse, so a T x T array never sits on the tape."""
