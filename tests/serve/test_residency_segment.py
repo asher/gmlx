@@ -84,14 +84,11 @@ def _fill(entry, handle, tokens=4):
 
 def _snapshots_only(entry):
     """The prefix cache's store of a finished request: the live cache is
-    snapshotted, the snapshot cloned into the stored entry, and both the
-    live cache and the snapshot freed."""
+    snapshotted into the stored entry, and the live cache freed."""
     live = _op(entry, Op.CACHE_MAKE)["handle"]
     _fill(entry, live)
-    snap = _op(entry, Op.CACHE_CLONE, [live], {"snapshot": True})["handle"]
-    stored = _op(entry, Op.CACHE_CLONE, [snap], {"snapshot": False})["handle"]
+    stored = _op(entry, Op.CACHE_CLONE, [live], {"snapshot": True})["handle"]
     _op(entry, Op.CACHE_FREE, [live])
-    _op(entry, Op.CACHE_FREE, [snap])
     return stored
 
 
@@ -284,6 +281,125 @@ def test_a_gate_woken_before_the_shed_bytes_leave_wakes_again_when_they_do(
     pool.release(box["out"])
 
 
+def test_the_keep_check_measures_after_the_shed_settles(monkeypatch):
+    """A plain MoE build's keep check measures the memory not wired, which
+    a shed segment still tearing reads as wired: a model that fits would
+    stream its experts. The build waits for that teardown before the keep
+    check, as its gate does."""
+    from gmlx.serve import residency_build
+
+    _, pool, _ = make_pool(64, {"/new.gguf": 8})
+    _segment(pool, "/shed.gguf", 4)
+    go, held = threading.Event(), threading.Event()
+
+    def seam(name):
+        if (name == "teardown"
+                and threading.current_thread().name == "gmlx-segment-shed"):
+            held.set()
+            assert go.wait(60)
+        elif name == "shed-wait":
+            go.set()
+    pool._seam = seam
+    seen: list = []
+
+    def keep_check(model_path, env=None, build_spec=None):
+        seen.append(pool.shed_segment_bytes())
+        go.set()
+    monkeypatch.setattr(pool, "_keep_check", keep_check)
+    monkeypatch.setattr(capacity, "preload_gate", lambda *a, **k: None)
+    monkeypatch.setattr(residency_build, "_clear_table_step", lambda p: None)
+    monkeypatch.setattr(residency_pool, "_clear_table_step", lambda p: None)
+    assert pool.shed_segments(1) == 4 * GB
+    assert held.wait(60)
+    pool.release(pool.acquire("/new.gguf", None, "auto"))
+    _shed_threads_joined()
+    assert seen == [0]
+
+
+def test_every_settle_of_a_load_shares_its_one_deadline(monkeypatch):
+    """A shed teardown that does not end: the build settles before its keep
+    check and again in its gate, and the two wait one drain_wait_s between
+    them, not one each, before the load measures with the bytes in use.
+    The clock is the test's: each wait moves it by its whole timeout."""
+    from gmlx.serve import residency_segment
+
+    _, pool, _ = make_pool(64, {"/new.gguf": 8})
+    pool.drain_wait_s = 30.0
+    _segment(pool, "/shed.gguf", 4)
+    clock = [1000.0]
+    monkeypatch.setattr(residency_segment, "time",
+                        SimpleNamespace(monotonic=lambda: clock[0]))
+    waited: list = []
+
+    class _Clocked(threading.Condition):
+        def wait(self, timeout=None):
+            if threading.current_thread().name == "load":
+                waited.append(timeout)
+                clock[0] += timeout
+                return super().wait(0)
+            return super().wait(timeout)
+    pool._idle = _Clocked(pool._lock)
+    go, held = threading.Event(), threading.Event()
+    settles: list = []
+
+    def seam(name):
+        if (name == "teardown"
+                and threading.current_thread().name == "gmlx-segment-shed"):
+            held.set()
+            assert go.wait(60)
+        elif name == "shed-wait":
+            settles.append(name)
+    pool._seam = seam
+    monkeypatch.setattr(capacity, "preload_gate", lambda *a, **k: None)
+    assert pool.shed_segments(1) == 4 * GB
+    assert held.wait(60)
+    box: dict = {}
+
+    def load():
+        try:
+            box["out"] = pool.acquire("/new.gguf", None, "auto")
+        except BaseException as e:  # noqa: BLE001 - to the test
+            box["error"] = e
+    t = threading.Thread(target=load, daemon=True, name="load")
+    t.start()
+    t.join(60)
+    go.set()
+    _shed_threads_joined()
+    assert not t.is_alive() and "out" in box, box.get("error")
+    assert len(settles) == 2 and sum(waited) == 30.0
+    pool.release(box["out"])
+
+
+def test_a_lora_grant_counts_a_segment_tearing_down_as_coming_free():
+    """A segment the governor took tears down off the build lock, on a
+    thread that waits on no worker: a LoRA grant fits beside its bytes,
+    where an idle model would go for them. The bytes of another teardown
+    still count as held."""
+    _, pool, _ = make_pool(10, {"/m.gguf": 3})
+    owner = acquire(pool, "/m.gguf")
+    _segment(pool, "/shed.gguf", 4)
+    go, held = threading.Event(), threading.Event()
+
+    def seam(name):
+        if (name == "teardown"
+                and threading.current_thread().name == "gmlx-segment-shed"):
+            held.set()
+            assert go.wait(60)
+    pool._seam = seam
+    try:
+        assert pool.shed_segments(1) == 4 * GB
+        assert held.wait(60)
+        with pool._lock:
+            assert pool._fits(owner, 7 * GB, None, 0)
+            pool._tearing += GB             # another teardown, not yet done
+            assert not pool._fits(owner, 7 * GB, None, 0)
+            pool._tearing -= GB
+    finally:
+        go.set()
+        _shed_threads_joined()
+    assert pool._seg_tearing == 0
+
+
 def test_idle_segments_go_by_last_use_not_by_load():
     """The segment loaded first ran a request after the second loaded: a
     load of this Mac's own that needs one segment's room takes the
@@ -338,18 +454,23 @@ def test_a_live_request_cache_keeps_a_segment_and_snapshots_do_not(victim):
     assert pool.clear() and resident(pool) == set() and live.gone.is_set()
 
 
-def test_a_restored_prefix_entry_counts_once_it_is_reserved():
-    """A lookup clones the stored entry and reserves room in the clone,
-    which a request then runs on: from the reserve on, it is live."""
+def test_a_restored_prefix_entry_counts_from_its_reserved_clone():
+    """A lookup clones the stored entry into a copy reserved in the same
+    op, which a request then runs on: it is live from its clone. A copy
+    not reserved, as a deepcopy of a stored entry makes, is live once it
+    is reserved."""
     _, pool, _ = make_pool(64, {})
     seg = _segment(pool, "/m.gguf", 4)
     stored = _snapshots_only(seg)
-    snap = _op(seg, Op.CACHE_CLONE, [stored], {"snapshot": True})["handle"]
-    row = _op(seg, Op.CACHE_CLONE, [snap], {"snapshot": False})["handle"]
-    assert seg.busy == 0 and seg.segment.handles == 3
-    _op(seg, Op.CACHE_RESERVE, [row], {"tokens": 16})
-    assert seg.busy == 1
+    row = _op(seg, Op.CACHE_CLONE, [stored], {"snapshot": False, "reserve": 16})["handle"]
+    assert seg.busy == 1 and seg.segment.handles == 2
     _op(seg, Op.CACHE_FREE, [row])
+    assert seg.busy == 0
+    copy = _op(seg, Op.CACHE_CLONE, [stored], {"snapshot": False})["handle"]
+    assert seg.busy == 0 and seg.segment.handles == 2
+    _op(seg, Op.CACHE_RESERVE, [copy], {"tokens": 16})
+    assert seg.busy == 1
+    _op(seg, Op.CACHE_FREE, [copy])
     assert seg.busy == 0
 
 

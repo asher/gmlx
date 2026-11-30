@@ -67,8 +67,11 @@ class _LoraTurn:
 
     def _lora_resident(self, live: int) -> int:
         """Under _lock: what the budget counts with ``live`` upload bytes,
-        the victims whose teardown runs included."""
-        return self._resident_bytes() + self._tearing + live
+        the victims whose teardown runs included, so no grant takes their
+        bytes first. A segment's are coming free: its teardown waits on no
+        worker, and the measure reads what it still holds."""
+        return (self._resident_bytes() + self._tearing - self._seg_tearing
+                + live)
 
     def _measured_room(self, owner, head, live: int):
         """Under _lock: the measured room of a turn, or None unmeasured:
@@ -106,12 +109,18 @@ class _LoraTurn:
         figure when they fit the budget and the measured room ``head``
         (read with no lock) beside what the pool holds. Runs off the event
         loop and takes the pool lock for the count. It books, claims and
-        sheds no model or LoRA memory."""
+        sheds no model or LoRA memory; landed peer snapshots that cover
+        what the budget is short of go first."""
         from .capacity import overcommit
 
         over = overcommit()
         with self._lock:
             ok = over or self._fits(STORE, n, head, self._uploads())
+            if not ok and self._budget:
+                short = self._lora_resident(self._uploads()) + n - self._budget
+                if 0 < short <= self._ready_snaps():
+                    self._free_snaps(short, "for an upload")
+                    ok = self._fits(STORE, n, head, self._uploads())
             if ok:
                 self._book(STORE, n)
                 self._publish()
@@ -138,13 +147,14 @@ class _LoraTurn:
         or admitted into the upload store. ``hold`` names the owner's keys
         its job keeps, ``held`` their bytes held now, ``store`` the uploads
         it keeps and ``beside`` the other entries its job holds, such as a
-        borrowed encoder, which count as its own. Sheds idle LoRA bytes,
-        evicts idle models as a cold load does, measures and books, or
-        waits for chat models in use within the deadline. Busy segments
-        other Macs placed here whose bytes it needs past those it drains,
-        as a load does, and waits for their teardowns in the same wait;
-        until it next evicts, a segment's load counts the room it needs
-        as held. A release queued on the other worker frees its bytes
+        borrowed encoder, which count as its own. Takes the landed peer
+        snapshots first, then sheds idle LoRA bytes, evicts idle models as
+        a cold load does, measures and books, or waits for chat models in
+        use within the deadline, which every settle of it shares. Busy
+        segments other Macs placed here whose bytes it needs past those it
+        drains, as a load does, and waits for their teardowns in the same
+        wait; until it next evicts, a segment's load counts the room it
+        needs as held. A release queued on the other worker frees its bytes
         first: after it sheds and before it evicts, the turn waits on it
         until the bytes freed cover its shortfall, within one window of
         half the deadline left when it first waits, which it may wait in
@@ -159,78 +169,80 @@ class _LoraTurn:
         over = overcommit()
         retry = self._retry()
         deadline = time.monotonic() + retry
-        figs = self._read_lora(owner)
-        head = None if over else self._measured_lora_room()
-        with self._lock:
-            late = self._reconcile(owner, figs)
-            # A turn that allocates nothing needs no room.
-            ok = owner is not STORE and (
-                need == 0 or self._fits(owner, need, head, self._uploads()))
+        # Every settle and wait of the turn shares its deadline.
+        with self._deadline_scope(deadline):
+            figs = self._read_lora(owner)
+            head = None if over else self._measured_lora_room()
+            with self._lock:
+                late = self._reconcile(owner, figs)
+                # A turn that allocates nothing needs no room.
+                ok = owner is not STORE and (
+                    need == 0 or self._fits(owner, need, head, self._uploads()))
+                if ok:
+                    self._book(owner, need)
+                    self._hit("booked")
+                self._publish()
+            self._overrun(subject, late)
             if ok:
-                self._book(owner, need)
-                self._hit("booked")
-            self._publish()
-        self._overrun(subject, late)
-        if ok:
-            return
-        err = None
-        aside_end = None
-        # The room the turn's drain holds in _drain_held, in a box the
-        # holds that set and end it share.
-        drained = [0]
-        try:
-            while True:
-                now = time.monotonic()
-                left = deadline - now
-                if err is not None and left <= 0:
-                    raise err
-                if not self._build_lock.acquire(timeout=max(0.0, left)):
-                    head = (None if over or err is not None
-                            else self._measured_lora_room())
+                return
+            err = None
+            aside_end = None
+            # The room the turn's drain holds in _drain_held, in a box the
+            # holds that set and end it share.
+            drained = [0]
+            try:
+                while True:
+                    now = time.monotonic()
+                    left = deadline - now
+                    if err is not None and left <= 0:
+                        raise err
+                    if not self._build_lock.acquire(timeout=max(0.0, left)):
+                        head = (None if over or err is not None
+                                else self._measured_lora_room())
+                        with self._lock:
+                            if err is not None and not self._building:
+                                raise err
+                            raise self._late_503(owner, need, subject, retry,
+                                                 head, beside)
+                    try:
+                        got = self._turn_room(
+                            owner, need, subject, hold, held, store, retry, over,
+                            beside, aside=left > 0 and (aside_end is None
+                                                        or now < aside_end),
+                            drained=drained)
+                    finally:
+                        self._build_lock.release()
+                    if got is None:
+                        return
+                    if isinstance(got, _Aside):
+                        # Off the build lock, which the release may wait on.
+                        # One window, half the deadline left as the turn first
+                        # waits: past it, the turn evicts as before, with the
+                        # rest to wait for the build lock.
+                        if aside_end is None:
+                            t = time.monotonic()
+                            aside_end = t + (deadline - t) / 2
+                        with self._lock:
+                            while (self._aside(owner) > 0
+                                   and self._aside_freed(owner) - got.freed
+                                   < got.short):
+                                left = aside_end - time.monotonic()
+                                if left <= 0:
+                                    break
+                                self._idle.wait(left)
+                        continue
+                    seen, err = got
                     with self._lock:
-                        if err is not None and not self._building:
-                            raise err
-                        raise self._late_503(owner, need, subject, retry,
-                                             head, beside)
-                try:
-                    got = self._turn_room(
-                        owner, need, subject, hold, held, store, retry, over,
-                        beside, aside=left > 0 and (aside_end is None
-                                                    or now < aside_end),
-                        drained=drained)
-                finally:
-                    self._build_lock.release()
-                if got is None:
-                    return
-                if isinstance(got, _Aside):
-                    # Off the build lock, which the release may wait on.
-                    # One window, half the deadline left as the turn first
-                    # waits: past it, the turn evicts as before, with the
-                    # rest to wait for the build lock.
-                    if aside_end is None:
-                        t = time.monotonic()
-                        aside_end = t + (deadline - t) / 2
-                    with self._lock:
-                        while (self._aside(owner) > 0
-                               and self._aside_freed(owner) - got.freed
-                               < got.short):
-                            left = aside_end - time.monotonic()
+                        while self._releases == seen:
+                            left = deadline - time.monotonic()
                             if left <= 0:
-                                break
+                                raise err
                             self._idle.wait(left)
-                    continue
-                seen, err = got
-                with self._lock:
-                    while self._releases == seen:
-                        left = deadline - time.monotonic()
-                        if left <= 0:
-                            raise err
-                        self._idle.wait(left)
-        finally:
-            if drained[0]:
-                with self._lock:
-                    self._drain_done(drained[0])
-                    drained[0] = 0
+            finally:
+                if drained[0]:
+                    with self._lock:
+                        self._drain_done(drained[0])
+                        drained[0] = 0
 
     def _turn_room(self, owner, need, subject, hold, held, store, retry,
                    over, beside, aside: bool = True, *, drained: list):
@@ -245,6 +257,14 @@ class _LoraTurn:
         head = None if over else self._measured_lora_room()
         with self._lock:
             short = self._shortfall(owner, need, head, self._uploads())
+            # Peer snapshots go first, before any LoRA byte or model; the
+            # measure after waits for their drops.
+            taken = (self._free_snaps(short, f"for {subject}")
+                     if short > 0 and not over else 0)
+        if taken:
+            head = self._measured_lora_room()
+            with self._lock:
+                short = self._shortfall(owner, need, head, self._uploads())
         if short > 0:
             self._shed_for(owner, short, hold, store)
             if aside and not over and self._has_aside(owner):
@@ -451,16 +471,19 @@ class _LoraTurn:
                 and e.is_chat and e.busy > e.retained]
         resident = self._lora_resident(live)
         if budget and resident + need > budget:
-            # The idle entries this turn can evict: chat and its worker's.
-            idle = sum(self._entry_bytes(e) for e in es
+            # The landed peer snapshots, then the idle entries this turn
+            # can evict: chat and its worker's.
+            idle = sum(self._entry_bytes(e) - self._ready_of(e) for e in es
                        if id(e) not in ids and not e.pinned and e.busy == 0
                        and _mine(e, kind))
-            freed = idle + sum(self._entry_bytes(e) for e in chat)
+            freed = (self._ready_snaps() + idle
+                     + sum(self._entry_bytes(e) for e in chat))
             short = resident + need - budget
             drain = (self._lora_drain(ids, short - freed, need, subject,
                                       idle=False)
                      if freed < short else [])
-            freed += sum(self._entry_bytes(e) for e in drain)
+            freed += sum(self._entry_bytes(e) - self._ready_of(e)
+                         for e in drain)
             if freed < short:
                 aside = self._aside_503(subject, need,
                                         max(0, budget - resident), retry,

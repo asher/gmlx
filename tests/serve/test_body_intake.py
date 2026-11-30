@@ -16,7 +16,7 @@ def test_the_free_figure_is_the_budget_less_the_resident_and_incoming(
     """The resident bytes and the upload bodies admitted both count, and
     GMLX_OVERCOMMIT or a pool with no budget leaves the body unpriced."""
     figures = SimpleNamespace(budget=100 << 20, resident=30 << 20,
-                              incoming=20 << 20)
+                              incoming=20 << 20, snapshots_ready=0)
     monkeypatch.setattr(_common, "_get_pool",
                         lambda: SimpleNamespace(figures=figures))
     monkeypatch.delenv("GMLX_OVERCOMMIT", raising=False)
@@ -580,7 +580,8 @@ def test_a_json_body_sent_in_small_pieces_holds_its_bytes_not_theirs():
 
 def _pool(monkeypatch, free: int) -> SimpleNamespace:
     """A pool with ``free`` bytes of its budget free, and none admitted."""
-    figures = SimpleNamespace(budget=free, resident=0, incoming=0)
+    figures = SimpleNamespace(budget=free, resident=0, incoming=0,
+                              snapshots_ready=0)
     monkeypatch.setattr(_common, "_get_pool",
                         lambda: SimpleNamespace(figures=figures))
     monkeypatch.delenv("GMLX_OVERCOMMIT", raising=False)

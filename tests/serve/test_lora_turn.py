@@ -1065,11 +1065,13 @@ def test_a_turn_that_measures_before_its_drained_segment_goes_wakes_on_it(
 def test_an_image_load_the_measure_defers_drains_the_busy_segment_for_it(
         monkeypatch):
     """An image model's load whose measure is 3 GB short drains the busy
-    segment that covers it, as a chat model's does, and loads on its
-    retry once the segment is gone."""
+    segment that covers it, as a chat model's does. Past its deadline,
+    here at once, it answers as today, and its retry loads once the
+    segment is gone."""
     from gmlx.serve import capacity as cap
 
     pool = make_pool(monkeypatch, 40)
+    pool.drain_wait_s = 0
     seg, live = busy_segment(pool, "/peer.gguf", 4)
 
     def gate(nbytes, model_id, **kw):

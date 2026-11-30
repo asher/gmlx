@@ -19,9 +19,10 @@ from .residency_footprint import (_decode_feeder_of, _gguf_footprint_bytes,
 from .residency_segment import _names
 from .residency_types import (IMAGE_KIND, SEGMENT_KIND, STORE, VIDEO_KIND,
                               ModelBusyError, _STOCK_IMAGE_KINDS,
-                              _WORKER_KINDS, _WORKER_ORDER, _Drained, _Entry,
-                              _Figures, _Ledger, _log, _mine, _victim_order,
-                              drained_raises, profile_label)
+                              _WORKER_KINDS, _WORKER_ORDER, _Drained,
+                              _DrainWait, _Entry, _Figures, _Ledger, _log,
+                              _mine, _victim_order, drained_raises,
+                              profile_label)
 from .residency_workers import _holds_worker
 
 
@@ -182,146 +183,189 @@ class _PoolCore:
         # they are released after the build lock drops: a reservation taken
         # since waits on that lock, and a release would queue behind it.
         late: list = []
-        # The room a drain holds for this load until its eviction.
-        drained = 0
+        # The room the drains hold for this load until its eviction, in a
+        # box its attempts and waits share.
+        drained = [0]
         try:
-            # A load of this Mac's own that needs the room of busy segments
-            # another Mac placed here drains them, and waits for them with
-            # no lock held.
-            if model_kind != SEGMENT_KIND:
-                drained = self._drain_wait(incoming, model_path)
-            # A worker entry busy when the worker reservations are decided
-            # can be idle at the eviction. Its release would queue on its
-            # worker behind a reservation that waits on the build lock, so
-            # that attempt evicts nothing and the next takes the
-            # reservation of that entry's worker, and no other.
-            force: frozenset = frozenset()
-            for _attempt in range(len(_WORKER_ORDER) + 1):
-                with self._worker_for(model_kind, incoming=incoming,
-                                      force=force), \
-                        self._build_lock:
-                    released: list = []
-                    torn: list = []
+            # Every wait of the load shares one deadline. A measure that
+            # finds the room busy segments or peer snapshots hold takes it
+            # and leaves the build lock and the worker reservation; the
+            # load waits with no lock held and starts again.
+            with self._deadline_scope():
+                while True:
                     try:
-                        with self._lock:
-                            entry = self._entries.get(cache_key)
-                            if entry is not None:
-                                # A draining entry's teardown takes the build
-                                # lock: its waiter leaves it and the worker
-                                # reservation before it waits.
-                                self._not_draining(entry)
-                                if ttl is not None:
-                                    entry.ttl = ttl
-                                self._touch(entry)
-                                entry.busy += 1
-                                self._publish()
-                                return entry
-                            missing = frozenset(
-                                k for k in self._victim_kinds(incoming)
-                                if not _holds_worker(k))
-                            if missing:
-                                force = force | missing
-                                continue
-                            if model_kind == SEGMENT_KIND:
-                                self._segment_room(incoming, model_path)
-                            self._drain_done(drained)
-                            drained = 0
-                            try:
-                                self._evict_for_room(
-                                    incoming, model_path=model_path,
-                                    streaming=getattr(build_spec, "stream", None) == "experts",
-                                    torn=torn)
-                            finally:
-                                self._publish()
-                            self._hit("room")
-                            # The build's room, in the hold that found it, so
-                            # a LoRA turn cannot take it before the insert.
-                            self._building = incoming
-                            self._loading = (loaded_as or
-                                             os.path.basename(str(model_path)))
-                            self._publish()
-                        self._hit("roomed")
-                    finally:
-                        # The victims go after _lock drops, under the
-                        # build lock; a teardown that raises releases the
-                        # pipelines all the same and ends the build.
-                        try:
-                            self._teardown_all(torn, released)
-                        except BaseException:
-                            with self._lock:
-                                self._building = 0
-                                self._loading = None
-                                self._publish()
-                            raise
-                        finally:
-                            self._release_images(released)
-                    inserted = False
-                    try:
-                        try:
-                            entry = self._build(cache_key, model_path, adapter_path,
-                                                model_kind, file_bytes, ttl=ttl, env=env,
-                                                build_spec=build_spec)
-                        except BaseException:
-                            # Free the failed build before the lock drops: a waiting
-                            # acquire gates on live memory next. A segment
-                            # latched no table step; a model of the same file
-                            # may have.
-                            _collect_failed_build()
-                            if model_kind != SEGMENT_KIND:
-                                _clear_table_step(model_path)
-                            raise
-                        if entry.priced_up:
-                            self._fit_repriced(entry, model_path, late)
-                        # The id that built the entry names it for the process lifetime
-                        # (a metrics label wants a name fixed per entry; aliases sharing
-                        # the signature reuse this entry and keep the first name).
-                        entry.loaded_as = loaded_as
-                        # The LoRA figures are read before the hold: no
-                        # cache lock is taken inside it.
-                        try:
-                            self._hit("inserting")
-                            lora = self._new_ledger(entry)
-                        except BaseException:
-                            self._teardown(entry, late)
-                            raise
-                        with self._lock:
-                            self._hit("insert")
-                            entry.lora = lora
-                            self._entries[cache_key] = entry
-                            self._building = 0
-                            self._loading = None
-                            inserted = True
+                        return self._cold_load(
+                            cache_key, model_path, adapter_path, model_kind,
+                            file_bytes, incoming, ttl=ttl, env=env,
+                            build_spec=build_spec, loaded_as=loaded_as,
+                            drained=drained, late=late)
+                    except _DrainWait as w:
+                        self._wait_drain(w, incoming, model_path, drained)
+        finally:
+            if drained[0]:
+                with self._lock:
+                    self._drain_done(drained[0])
+            self._release_images(late)
+
+    def _wait_drain(self, w: _DrainWait, incoming: int, model_path,
+                    drained: list) -> None:
+        """With no lock held: a measure of the load took peer snapshots
+        or drained busy segments. Hold the load's room for its eviction,
+        as a budget drain does, and wait for the segments' teardowns up to
+        its deadline; the next measure waits for the snapshots' drops."""
+        with self._lock:
+            if not drained[0]:
+                self._drain_held += incoming
+                drained[0] = incoming
+                self._publish()
+        self._hit("drain-wait")
+        if w.drain:
+            names = _names(w.drain)
+            _log.info("waiting for %d draining segment(s) of other Macs for "
+                      "the measured room of %s: %s", len(w.drain),
+                      os.path.basename(str(model_path)), names)
+            self._wait_gone(w.drain, os.path.basename(str(model_path)), names)
+
+    def _cold_load(self, cache_key, model_path, adapter_path, model_kind,
+                   file_bytes, incoming, *, ttl, env, build_spec, loaded_as,
+                   drained: list, late: list) -> _Entry:
+        """One attempt at a cold load, from the budget drain to the insert.
+        Raises _DrainWait out of the build lock and the worker reservation
+        for :meth:`_acquire` to wait."""
+        # A load of this Mac's own that needs the room of busy segments
+        # another Mac placed here drains them, and waits for them with
+        # no lock held.
+        if model_kind != SEGMENT_KIND and not drained[0]:
+            drained[0] = self._drain_wait(incoming, model_path)
+        # A worker entry busy when the worker reservations are decided
+        # can be idle at the eviction. Its release would queue on its
+        # worker behind a reservation that waits on the build lock, so
+        # that attempt evicts nothing and the next takes the
+        # reservation of that entry's worker, and no other.
+        force: frozenset = frozenset()
+        for _attempt in range(len(_WORKER_ORDER) + 1):
+            with self._worker_for(model_kind, incoming=incoming,
+                                  force=force), \
+                    self._build_lock:
+                released: list = []
+                torn: list = []
+                try:
+                    with self._lock:
+                        entry = self._entries.get(cache_key)
+                        if entry is not None:
+                            # A draining entry's teardown takes the build
+                            # lock: its waiter leaves it and the worker
+                            # reservation before it waits.
+                            self._not_draining(entry)
+                            if ttl is not None:
+                                entry.ttl = ttl
                             self._touch(entry)
                             entry.busy += 1
                             self._publish()
-                        return entry
+                            return entry
+                        missing = frozenset(
+                            k for k in self._victim_kinds(incoming)
+                            if not _holds_worker(k))
+                        if missing:
+                            force = force | missing
+                            continue
+                        if model_kind == SEGMENT_KIND:
+                            self._segment_room(incoming, model_path)
+                        self._drain_done(drained[0])
+                        drained[0] = 0
+                        try:
+                            self._evict_for_room(
+                                incoming, model_path=model_path,
+                                streaming=getattr(build_spec, "stream", None) == "experts",
+                                torn=torn)
+                        finally:
+                            self._publish()
+                        self._hit("room")
+                        # The build's room, in the hold that found it, so
+                        # a LoRA turn cannot take it before the insert.
+                        self._building = incoming
+                        self._loading = (loaded_as or
+                                         os.path.basename(str(model_path)))
+                        self._publish()
+                    self._hit("roomed")
+                finally:
+                    # The victims go after _lock drops, under the
+                    # build lock; a teardown that raises releases the
+                    # pipelines all the same and ends the build.
+                    try:
+                        self._teardown_all(torn, released)
+                    except BaseException:
+                        with self._lock:
+                            self._building = 0
+                            self._loading = None
+                            self._publish()
+                        raise
                     finally:
-                        if not inserted:
-                            with self._lock:
-                                self._building = 0
-                                self._loading = None
-                                self._publish()
-            # Without a byte budget, only the count cap evicts.
-            bound = (f"the {self._budget / 1e9:.1f} GB budget"
-                     if self._budget else "the model count cap")
-            _defer(
-                f"model load deferred: {model_path} priced at "
-                f"{incoming / 1e9:.1f} GB resident does not fit {bound} "
-                "unless an idle image or video model is evicted, and its "
-                "worker could not be held to release it. Retry when a slot "
-                "frees.")
-        finally:
-            if drained:
-                with self._lock:
-                    self._drain_done(drained)
-            self._release_images(late)
+                        self._release_images(released)
+                inserted = False
+                try:
+                    try:
+                        entry = self._build(cache_key, model_path, adapter_path,
+                                            model_kind, file_bytes, ttl=ttl, env=env,
+                                            build_spec=build_spec)
+                    except BaseException:
+                        # Free the failed build before the lock drops: a waiting
+                        # acquire gates on live memory next. A segment
+                        # latched no table step; a model of the same file
+                        # may have.
+                        _collect_failed_build()
+                        if model_kind != SEGMENT_KIND:
+                            _clear_table_step(model_path)
+                        raise
+                    if entry.priced_up:
+                        self._fit_repriced(entry, model_path, late)
+                    # The id that built the entry names it for the process lifetime
+                    # (a metrics label wants a name fixed per entry; aliases sharing
+                    # the signature reuse this entry and keep the first name).
+                    entry.loaded_as = loaded_as
+                    # The LoRA figures are read before the hold: no
+                    # cache lock is taken inside it.
+                    try:
+                        self._hit("inserting")
+                        lora = self._new_ledger(entry)
+                    except BaseException:
+                        self._teardown(entry, late)
+                        raise
+                    with self._lock:
+                        self._hit("insert")
+                        entry.lora = lora
+                        self._entries[cache_key] = entry
+                        self._building = 0
+                        self._loading = None
+                        inserted = True
+                        self._touch(entry)
+                        entry.busy += 1
+                        self._publish()
+                    return entry
+                finally:
+                    if not inserted:
+                        with self._lock:
+                            self._building = 0
+                            self._loading = None
+                            self._publish()
+        # Without a byte budget, only the count cap evicts.
+        bound = (f"the {self._budget / 1e9:.1f} GB budget"
+                 if self._budget else "the model count cap")
+        _defer(
+            f"model load deferred: {model_path} priced at "
+            f"{incoming / 1e9:.1f} GB resident does not fit {bound} "
+            "unless an idle image or video model is evicted, and its "
+            "worker could not be held to release it. Retry when a slot "
+            "frees.")
+        raise AssertionError("unreachable: _defer raises")
 
     def _price(self, model_path, model_kind, build_spec, env,
                held: int | None = None) -> tuple:
         """(file bytes, resident bytes) of a cold load of ``model_path``: a
         worker kind's weights and activation reserve, a streamed model's
         every-token weights and arena beside ``held`` resident bytes (the
-        pool's now when None), else the file less the tables read from
+        pool's now when None, past the landed peer snapshots, which its
+        eviction takes first), else the file less the tables read from
         it. A segment's are its layers' tensors and the KV room its load
         names."""
         if model_kind == SEGMENT_KIND:
@@ -335,9 +379,11 @@ class _PoolCore:
             file_bytes = incoming = self._footprint_fn(model_path)
         stream = getattr(build_spec, "stream", None)
         if stream == "experts":
-            incoming = _streaming_footprint(
-                model_path, file_bytes, env, held_bytes=(
-                    self._resident_bytes() if held is None else held))
+            if held is None:
+                with self._lock:
+                    held = self._resident_bytes() - self._ready_snaps()
+            incoming = _streaming_footprint(model_path, file_bytes, env,
+                                            held_bytes=held)
         elif stream is None and model_kind not in _WORKER_KINDS:
             incoming = _plain_footprint(model_path, file_bytes, env)
         if model_kind not in _WORKER_KINDS:
@@ -362,7 +408,8 @@ class _PoolCore:
         for e in f.entries:
             if e.is_chat and str(e.model_path) == str(model_path):
                 return e
-        _file, price = self._price(model_path, "auto", spec, env, f.resident)
+        _file, price = self._price(model_path, "auto", spec, env,
+                                   f.resident - f.snapshots_ready)
         return _Entry(cache_key=(model_path,), model_path=model_path,
                       footprint=int(price), loaded_as=getattr(spec, "id", None))
 
@@ -424,7 +471,8 @@ class _PoolCore:
             footprints=sum(e.footprint for e in es),
             lora=sum(held) + pending, building=self._building,
             tearing=self._tearing, incoming=self._incoming,
-            snapshots=sum(e.snapshot_bytes for e in es))
+            snapshots=sum(e.snapshot_bytes for e in es),
+            snapshots_ready=self._ready_snaps())
 
     def _read_lora(self, entry):
         """({request key: bytes}, own bytes) the LoRA caches of ``entry``
@@ -775,10 +823,11 @@ class _PoolCore:
     def plan_beside(self, owner) -> int:
         """What the pool holds beside a request plan on entry ``owner``,
         from ``figures`` with no lock: the resident bytes less its weights
-        and its held LoRA bytes, which the plan counts itself."""
+        and its held LoRA bytes, which the plan counts itself, and less the
+        landed peer snapshots, which the governor frees first."""
         f = self.figures
         mine = next((h for e, h in zip(f.entries, f.held) if e is owner), 0)
-        return f.resident - owner.footprint - mine
+        return f.resident - f.snapshots_ready - owner.footprint - mine
 
     def _stream_reservations(self, entries=None) -> tuple[int, int, int, int]:
         """``(room, ceiling margin, host overhead, host floor)`` the
@@ -831,8 +880,9 @@ class _PoolCore:
     def _victim_kinds(self, incoming: int) -> frozenset:
         """Under _lock: the worker kinds of the entries
         :meth:`_evict_for_room` would evict to fit ``incoming``, taking
-        victims in its order. Evicts nothing."""
-        held = self._resident_bytes()
+        the landed peer snapshots first, then victims in its order. Evicts
+        nothing."""
+        held = self._resident_bytes() - self._ready_snaps()
         count = len(self._entries)
         kinds = set()
         for e in sorted((e for e in self._entries.values()
@@ -842,7 +892,7 @@ class _PoolCore:
                 break
             if e.is_image:
                 kinds.add(e.kind)
-            held -= self._entry_bytes(e)
+            held -= self._entry_bytes(e) - self._ready_of(e)
             count -= 1
         return frozenset(kinds)
 
@@ -850,10 +900,10 @@ class _PoolCore:
                         streaming: bool = False, torn: list,
                         strict: bool = False, extra: int = 0,
                         kind: str | None = None) -> bool:
-        """Under _lock: take LRU idle unpinned entries out of the pool, into
-        ``torn``, until ``incoming`` more bytes fit. The caller tears them
-        down after _lock drops, under the build lock. Returns whether it
-        fits.
+        """Under _lock: take the landed peer snapshots, then LRU idle
+        unpinned entries out of the pool, into ``torn``, until ``incoming``
+        more bytes fit. The caller tears them down after _lock drops, under
+        the build lock. Returns whether it fits.
 
         A cold load (not ``strict``) fits the budget and the optional count
         cap. It never evicts a pinned or busy (in-flight generation) model;
@@ -868,11 +918,18 @@ class _PoolCore:
         the room. It takes chat entries and those of its own worker
         ``kind`` only, whose release runs inline on that worker; the other
         worker's idle entries are named by its 503."""
+        why = f"to fit {incoming / 1e9:.1f} GB"
         if strict:
             if not self._budget:
                 return True
             short = self._lora_resident(extra) + incoming - self._budget
-            victims, freed = [], 0
+            if short <= 0:
+                return True
+            ready = self._ready_snaps()
+            if ready >= short:
+                self._free_snaps(short, why)
+                return True
+            victims, freed = [], ready
             for e in sorted((e for e in self._entries.values()
                              if not e.pinned and e.busy == 0
                              and (kind is None or _mine(e, kind))),
@@ -880,14 +937,18 @@ class _PoolCore:
                 if freed >= short:
                     break
                 victims.append(e)
-                freed += self._entry_bytes(e)
+                freed += self._entry_bytes(e) - self._ready_of(e)
             if freed < short:
                 return False
+            self._free_snaps(ready, why)
             for v in victims:
                 _log.info("evicting LRU model (%.1f GB) for LoRA bytes: %s",
                           v.footprint / 1e9, v.model_path)
                 self._detach(v, torn)
             return True
+        if self._budget:
+            self._free_snaps(self._resident_bytes() + incoming - self._budget,
+                             why)
         while self._entries and self._over_capacity(incoming):
             victim = min(
                 (e for e in self._entries.values() if not e.pinned and e.busy == 0),
@@ -929,6 +990,8 @@ class _PoolCore:
             self._proxy._last_entry = None
         entry.tearing = self._entry_bytes(entry)
         self._tearing += entry.tearing
+        if entry.kind == SEGMENT_KIND:
+            self._seg_tearing += entry.tearing
         if entry.is_image:
             self._tearing_kind[entry.kind] += entry.tearing
         entry.lora = None

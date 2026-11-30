@@ -18,7 +18,7 @@ import pytest
 from gmlx._vendor.mlx_vlm import apc
 from gmlx.cluster import link as link_mod
 from gmlx.cluster import memory as cm
-from gmlx.cluster.cache import RemoteSegmentCache, RemoteSnapshot, SegmentRef, mark_evicted
+from gmlx.cluster.cache import RemoteSegmentCache, SegmentRef, mark_evicted
 from gmlx.cluster.errors import ClusterCacheMiss, ClusterProtocolError, ClusterRemoteError, \
     Status
 from gmlx.cluster.host import Hosting, PeerSnapshots, SegmentHost, _nbytes
@@ -27,7 +27,7 @@ from gmlx.cluster.protocol import Op
 from gmlx.cluster.transport import Conn
 from gmlx.serve.residency import SegmentNoRoom
 from test_remote_cache_surface import FakeSegment, _kv
-from test_residency import GB, make_pool
+from test_residency import GB, acquire, make_pool
 from test_residency_segment import _fill as _fill_direct
 from test_residency_segment import _op, _segment
 import test_segment_entry as _entry_tests
@@ -112,8 +112,9 @@ def test_a_stored_prefix_counts_in_the_segments_entry_until_it_runs_or_is_freed(
     man = apc.APCManager(num_blocks=8, block_size=16)
     tokens = list(range(32))
     live = _live(seg, entry)
+    n = len(seg.ops)
     assert man.store_exact_cache(tokens, live)
-    _after_frees(f)                          # the snapshot between the clones is freed
+    assert seg.ops[n:] == [("CACHE_CLONE", [live[2].handle])]     # one clone, a snapshot
     stored = man._exact_cache[next(iter(man._exact_cache))].prompt_cache[2]
     priced = _priced(entry)
     assert list(priced) == [stored.handle] and priced[stored.handle] > 0
@@ -122,8 +123,9 @@ def test_a_stored_prefix_counts_in_the_segments_entry_until_it_runs_or_is_freed(
     assert f.pool.stats()["resident_bytes"] == entry.footprint + nb
     assert f.hosting.snapshots.nbytes() == nb and cm.snapshot_store() is f.hosting.snapshots
 
+    n_ops = len(seg.ops)
     got, n = man.lookup_exact_cache(tokens + [40])   # restored and reserved: a request's
-    assert n == 32
+    assert n == 32 and seg.ops[n_ops:] == [("CACHE_CLONE", [stored.handle])]
     _after_frees(f)
     assert _priced(entry) == {stored.handle: nb} and entry.snapshot_bytes == nb
     del got
@@ -138,7 +140,8 @@ def test_a_stored_prefix_counts_in_the_segments_entry_until_it_runs_or_is_freed(
 def test_a_snapshot_with_no_room_is_refused_and_declines_the_store(follower):
     """No room beside what the pool holds, and no older snapshot to take:
     the CLONE is E_NO_ROOM, nothing is counted, and the coordinator's
-    store is declined. A lookup whose copy has no room is a miss."""
+    store is declined. A lookup's copy runs as a request's cache, so it
+    needs no snapshot room: it hits at a full budget."""
     f = follower
     seg, entry = _ref(f)
     man = apc.APCManager(num_blocks=8, block_size=16)
@@ -148,7 +151,8 @@ def test_a_snapshot_with_no_room_is_refused_and_declines_the_store(follower):
     with pytest.raises(ClusterRemoteError) as e:
         _snap(f, live[2].handle)
     assert e.value.status == Status.E_NO_ROOM and "no room for a prefix snapshot" in e.value.message
-    assert live[2].prefix_cache_snapshot() == {"remote": None}
+    with pytest.raises(ClusterCacheMiss, match="E_NO_ROOM"):
+        live[2].prefix_cache_clone()
     assert not man.store_exact_cache(list(range(32)), live)
     assert man.stats.rejects_by_reason["unclonable"] == 1 and not man._exact_cache
     assert entry.snapshot_bytes == 0 and _priced(entry) == {}
@@ -156,10 +160,9 @@ def test_a_snapshot_with_no_room_is_refused_and_declines_the_store(follower):
 
     f.pool._budget = 64 * GB
     assert man.store_exact_cache(list(range(32)), live)
-    _after_frees(f)
-    f.pool._budget = f.pool._resident_bytes()        # the stored entry is the source
-    assert man.lookup_exact_cache(list(range(32)) + [40]) == (None, 0)
-    assert not man._exact_cache
+    f.pool._budget = f.pool._resident_bytes()
+    got, n = man.lookup_exact_cache(list(range(32)) + [40])
+    assert n == 32 and len(man._exact_cache) == 1 and f.pool.snapshot_pending() == 0
 
 
 def test_a_new_snapshot_takes_the_oldest_unused_one_and_its_reply_names_it(follower):
@@ -415,7 +418,7 @@ def test_a_snapshot_dropped_on_an_idle_link_is_freed_on_the_timer(follower, monk
     f = follower
     seg, entry = _ref(f)
     remote = _live(seg, entry)[2]
-    snap = remote.prefix_cache_snapshot()["remote"]
+    snap = remote.prefix_cache_clone()
     handle = snap.handle
     assert handle in _priced(entry)
     freed = _on_free(monkeypatch)
@@ -491,49 +494,36 @@ def test_a_replys_evicted_reaches_the_link_whatever_its_status():
     assert link.closed and got == [[7, 9], [11]]
 
 
-def test_a_marked_stand_in_or_snapshot_is_a_miss_with_no_op_and_frees_nothing():
+def test_a_marked_stand_in_is_a_miss_with_no_op_and_frees_nothing():
     seg = FakeSegment()
     remote = RemoteSegmentCache(seg)
     seg.forward(remote, 8)
-    snap = remote.prefix_cache_snapshot()["remote"]
-    restored = RemoteSegmentCache()
-    restored.prefix_cache_restore({"remote": snap})
-    old = remote.handle
-    assert mark_evicted(seg, [snap.handle, restored.handle, 999]) == 2
-    assert snap.evicted and restored.evicted and not remote.evicted
+    stored = remote.prefix_cache_clone()
+    restored = stored.prefix_cache_clone(min_capacity_tokens=8)
+    assert mark_evicted(seg, [stored.handle, restored.handle, 999]) == 2
+    assert stored.evicted and restored.evicted and not remote.evicted
     n = len(seg.ops)
-    for miss in (lambda: RemoteSegmentCache(seg).prefix_cache_restore({"remote": snap}),
-                 lambda: restored.prefix_cache_snapshot(),
+    for miss in (lambda: stored.prefix_cache_clone(min_capacity_tokens=8),
+                 lambda: restored.prefix_cache_clone(),
                  lambda: restored.prefix_cache_reserve(16),
                  lambda: RemoteSegmentCache.merge([remote, restored])):
         with pytest.raises(ClusterCacheMiss, match="dropped"):
             miss()
     assert len(seg.ops) == n
-    handles = (snap.handle, restored.handle)
-    snap = restored = None
+    handles = (stored.handle, restored.handle)
+    stored = restored = None
     gc.collect()
     assert not set(handles) & set(seg.freed)
-
-    # A stand-in restored over its handle holds the new one only.
-    again = remote.prefix_cache_snapshot()["remote"]
-    remote.prefix_cache_restore({"remote": again})
-    assert remote.handle != old and old in seg.freed
-    assert mark_evicted(seg, [old]) == 0 and not remote.evicted
-    assert mark_evicted(seg, [remote.handle]) == 1 and remote.evicted
     other = FakeSegment(4, 6, "gamma")
-    assert mark_evicted(other, [again.handle]) == 0 and not again.evicted
+    assert mark_evicted(other, [remote.handle]) == 0 and not remote.evicted
+    assert mark_evicted(seg, [remote.handle]) == 1 and remote.evicted
 
 
-def test_a_restore_with_no_room_or_a_reserve_on_a_dropped_copy_is_a_miss():
+def test_a_reserve_on_a_dropped_copy_is_a_miss():
     seg = FakeSegment()
     remote = RemoteSegmentCache(seg)
     seg.forward(remote, 8)
-    snap = remote.prefix_cache_snapshot()
-    seg.fail[Op.CACHE_CLONE] = Status.E_NO_ROOM
-    with pytest.raises(ClusterCacheMiss, match="E_NO_ROOM"):
-        RemoteSegmentCache().prefix_cache_restore(snap)
-    fresh = RemoteSegmentCache()
-    fresh.prefix_cache_restore(snap)
+    fresh = remote.prefix_cache_clone().prefix_cache_clone(min_capacity_tokens=8)
     for status in (Status.E_NOT_FOUND, Status.E_STALE, Status.E_EVICTED):
         seg.fail[Op.CACHE_RESERVE] = status
         with pytest.raises(ClusterCacheMiss, match=status.name):
@@ -541,7 +531,6 @@ def test_a_restore_with_no_room_or_a_reserve_on_a_dropped_copy_is_a_miss():
     seg.fail[Op.CACHE_RESERVE] = Status.E_BUSY
     with pytest.raises(ClusterRemoteError):
         fresh.prefix_cache_reserve(16)
-    assert isinstance(snap["remote"], RemoteSnapshot)
 
 
 def test_hosting_installs_its_store_until_it_closes(nodes):
@@ -554,3 +543,169 @@ def test_hosting_installs_its_store_until_it_closes(nodes):
     assert cm.snapshot_store() is second.snapshots
     second.close()
     assert cm.snapshot_store() is None
+
+
+# A hit takes no snapshot's room.
+
+@pytest.mark.parametrize("slack", [0, 1])
+def test_a_hit_keeps_the_entry_it_hit_and_its_neighbour(follower, slack):
+    """Two stored prefixes, the budget full or with one entry of slack. A
+    lookup's copy is one CLONE that runs as a request's cache, so it takes
+    no snapshot's room: both entries outlive any number of hits. The entry
+    hit last is the newest, so a store that needs one entry's room takes
+    the other."""
+    f = follower
+    seg, entry = _ref(f)
+    man = apc.APCManager(num_blocks=8, block_size=16,
+                         overrides={"checkpoint_entries": 3})
+    t1, t2, t3 = list(range(32)), list(range(100, 132)), list(range(200, 232))
+    assert man.store_exact_cache(t1, _live(seg, entry))
+    assert man.store_exact_cache(t2, _live(seg, entry))
+    _after_frees(f)
+    stored = {i: e.prompt_cache[2] for i, e in enumerate(man._exact_cache.values())}
+    one = max(_priced(entry).values())
+    f.pool._budget = f.pool._resident_bytes() + slack * one
+    for tokens in (t1, t2, t1, t2, t1):
+        got, n = man.lookup_exact_cache(tokens + [40])
+        assert n == 32
+        del got
+        _after_frees(f)
+    assert not any(s.evicted for s in stored.values())
+    assert set(_priced(entry)) == {s.handle for s in stored.values()}
+    assert f.pool.snapshot_pending() == 0
+
+    live = _live(seg, entry)
+    est = _estimate(entry, live[2].handle)
+    f.pool._budget = f.pool._resident_bytes() + est - (1 - slack) * one
+    assert man.store_exact_cache(t3, live)
+    _after_frees(f)
+    f.link.ping()
+    assert not stored[0].evicted and stored[1].evicted is (slack == 0)
+    assert man.lookup_exact_cache(t1 + [40])[1] == 32
+    assert man.lookup_exact_cache(t2 + [40])[1] == (0 if slack == 0 else 32)
+
+
+# Every room check takes peer snapshots first.
+
+def _busy_segment_with_snapshots(pool, *sizes, weight_gb=1):
+    """A segment with a live request cache and landed peer snapshots of
+    ``sizes`` bytes."""
+    seg = _segment(pool, "/s.gguf", weight_gb)
+    pool.segment_rows(seg, 1)
+    for h, n in enumerate(sizes, 1):
+        pool.book_snapshot(seg, h, n)
+        pool.snapshots_changed(seg, {h: n})
+    return seg
+
+
+def _dropped(pool, seg) -> None:
+    """Wait until the segment's thread ran the drops posted to it."""
+    seg.segment.call(lambda: None)
+    assert pool.snapshot_pending() == 0
+
+
+def test_a_local_load_takes_peer_snapshots_before_its_own_idle_model():
+    _, pool, _ = make_pool(10, {"/m.gguf": 3, "/new.gguf": 3})
+    acquire(pool, "/m.gguf")
+    seg = _busy_segment_with_snapshots(pool, 4 * GB)
+    acquire(pool, "/new.gguf")
+    _dropped(pool, seg)
+    assert pool.resident_entry("/m.gguf") is not None and not seg.draining
+    assert pool.figures.snapshots == 0 and seg.snapshot_bytes == 0
+
+
+def test_a_local_load_takes_a_busy_segments_snapshots_and_does_not_drain_it():
+    """This Mac's model is busy too: the snapshots make the room, so the
+    segment is not drained."""
+    _, pool, _ = make_pool(10, {"/m.gguf": 3, "/new.gguf": 3})
+    pool.drain_wait_s = 0
+    pool.acquire("/m.gguf", None, "auto")
+    seg = _busy_segment_with_snapshots(pool, 2 * GB, 2 * GB)
+    acquire(pool, "/new.gguf")
+    _dropped(pool, seg)
+    assert not seg.draining and not seg.gone.is_set()
+    assert seg.snapshot_bytes == 2 * GB             # one was enough
+    assert pool.resident_entry("/m.gguf") is not None
+
+
+def test_a_peer_load_counts_landed_snapshots_as_room():
+    """A segment's LOAD that fits once the landed snapshots go is placed,
+    and takes them; this Mac's model stays."""
+    _, pool, _ = make_pool(10, {"/m.gguf": 3})
+    pool.acquire("/m.gguf", None, "auto")
+    seg = _busy_segment_with_snapshots(pool, 4 * GB)
+    other = _segment(pool, "/t.gguf", 4)
+    _dropped(pool, seg)
+    assert other.segment is not None and seg.snapshot_bytes == 0
+    assert pool.resident_entry("/m.gguf") is not None
+
+
+def test_a_lora_turn_takes_peer_snapshots_before_an_idle_model():
+    _, pool, _ = make_pool(10, {"/m.gguf": 3})
+    acquire(pool, "/m.gguf")
+    seg = _busy_segment_with_snapshots(pool, 4 * GB)
+    torn: list = []
+    with pool._lock:
+        assert pool._evict_for_room(4 * GB, torn=torn, strict=True)
+    assert torn == [] and seg.snapshot_bytes == 0
+    _dropped(pool, seg)
+    pool.book_snapshot(seg, 5, GB)
+    pool.snapshots_changed(seg, {5: GB})
+    with pool._lock:          # all or none: the snapshot and the model fall short
+        assert not pool._evict_for_room(10 * GB, torn=torn, strict=True)
+    assert torn == [] and seg.snapshot_bytes == GB
+    assert pool.resident_entry("/m.gguf") is not None
+
+
+def test_plans_and_upload_intake_count_landed_snapshots_as_free(monkeypatch):
+    """A plan beside the pool, a streamed model's price and the upload
+    intake read the landed peer snapshots as free, as every room check
+    takes them first; one whose clone runs counts as held. With none, the
+    figures are what they were."""
+    from gmlx.serve.patches import body_intake
+
+    _, pool, _ = make_pool(10, {"/m.gguf": 3})
+    monkeypatch.setattr(importlib.import_module(_SERVER), "_kq_residency_pool", pool,
+                        raising=False)
+    monkeypatch.delenv("GMLX_OVERCOMMIT", raising=False)
+    owner = acquire(pool, "/m.gguf")
+    seg = _segment(pool, "/s.gguf", 1)
+    pool.segment_rows(seg, 1)
+    before = (body_intake.free_bytes(), pool.plan_beside(owner))
+    assert before == (6 * GB, GB) and pool.figures.snapshots_ready == 0
+    pool.book_snapshot(seg, 1, GB)                       # its clone runs: held
+    assert body_intake.free_bytes() == 5 * GB and pool.plan_beside(owner) == 2 * GB
+    room = pool._budget - pool._resident_bytes()
+    pool.book_snapshot(seg, 2, room)
+    pool.snapshots_changed(seg, {2: room})
+    assert body_intake.free_bytes() == 5 * GB and pool.plan_beside(owner) == 2 * GB
+
+
+def test_reclaimable_peer_bytes_count_only_landed_snapshots(monkeypatch):
+    """A busy segment holds one landed snapshot and one whose clone runs:
+    the governor counts what it can take, and takes all of it."""
+    _, pool, _ = make_pool(64, {})
+    monkeypatch.setattr(importlib.import_module(_SERVER), "_kq_residency_pool", pool,
+                        raising=False)
+    monkeypatch.setattr(cm, "_snapshots", PeerSnapshots(pool))
+    seg = _busy_segment_with_snapshots(pool, GB)
+    pool.book_snapshot(seg, 2, GB)                       # its clone runs
+    room = cm.peer_reclaimable_bytes()
+    assert room == GB and cm.evict_peer_bytes(room) == (0, room)
+    _dropped(pool, seg)
+
+
+def test_a_snapshot_asked_for_during_a_drain_is_no_room():
+    """This Mac's load needs more than the landed snapshot, so the busy
+    segment drains; a snapshot asked for on it then is refused, and takes
+    no older one."""
+    _, pool, _ = make_pool(10, {"/m.gguf": 3})
+    pool.acquire("/m.gguf", None, "auto")
+    seg = _busy_segment_with_snapshots(pool, GB // 2)
+    with pool._lock:                       # what _drain_wait does under the lock
+        assert pool._drain_for(7 * GB) == [seg] and seg.draining
+        pool._drain_held += 7 * GB
+        pool._publish()
+    with pytest.raises(SegmentNoRoom, match="drains"):
+        pool.book_snapshot(seg, 2, GB // 4)
+    assert seg.snapshot_bytes == GB // 2 and pool.snapshot_pending() == 0

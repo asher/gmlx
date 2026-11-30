@@ -60,9 +60,11 @@ class _ChatBuild:
         request takes, beside the room the resident streamed models keep.
         Raises with the numbers; GMLX_OVERCOMMIT=1 skips. ``quiet`` raises
         without the log line. A load of this Mac's own (``drain``) that
-        the measure defers drains the busy segments other Macs placed
-        here whose bytes cover the shortfall, so its retry finds the
-        room: measured room is room."""
+        the measure defers takes the peer snapshots, then drains the busy
+        segments other Macs placed here, whose bytes cover the shortfall,
+        and waits for them before its deadline (``_drain_measured``):
+        measured room is room. Past it, it defers as today, and they keep
+        draining for its retry."""
         from .capacity import LoadDeferred, preload_gate
 
         # The segments the governor took free their bytes off the build
@@ -78,19 +80,47 @@ class _ChatBuild:
                          ram_floor_bytes=floor, quiet=quiet, **extra)
         except LoadDeferred as e:
             if drain and e.short_bytes:
-                self._drain_busy(
-                    e.short_bytes, f"for the retry of "
+                self._drain_measured(
+                    int(e.short_bytes), f"for "
                     f"{os.path.basename(str(model_path))}, "
                     f"{e.short_bytes / 1e9:.1f} GB short of the measured room")
             raise
 
     def _gate_fits(self, gate_bytes, model_path) -> bool:
         """The plain build's gate as a question, with nothing logged."""
+        return self._gate_short(gate_bytes, model_path) is None
+
+    def _gate_short(self, gate_bytes, model_path) -> int | None:
+        """The plain build's gate as a question, with nothing logged: None
+        when it passes, else the bytes the measure is short, 0 when it
+        does not say."""
+        from .capacity import LoadDeferred
+
         try:
             self._gate(gate_bytes, model_path, quiet=True)
+        except LoadDeferred as e:
+            return int(e.short_bytes or 0)
         except RuntimeError:
-            return False
-        return True
+            return 0
+        return None
+
+    def _keep_room(self, keep, model_path) -> None:
+        """A keep check that streams the experts, or reads the tables from
+        the file, for memory not wired that busy segments and peer
+        snapshots hold: take that room for the resident set first
+        (``_drain_measured``), waiting before the load's deadline. Past
+        it, or when they cannot cover it, the load takes the check's
+        mode."""
+        if keep is None or keep.unwired_bytes is None:
+            return
+        if (keep.fits and not keep.table_bytes) or keep.reason not in ("", "unwired"):
+            return
+        if keep.settle_bytes <= keep.unwired_bytes:
+            return
+        short = keep.settle_bytes - keep.unwired_bytes
+        self._drain_measured(
+            short, f"to keep {os.path.basename(str(model_path))} in memory, "
+            f"{short / 1e9:.1f} GB short of the memory not wired")
 
     def _keep_check(self, model_path: str, env=None, build_spec=None):
         """The check a run makes before it loads a MoE
@@ -145,7 +175,9 @@ class _ChatBuild:
         tables the budget step leaves in it. The step is then latched for
         the load (``table_stream.stream_tables_for_memory``): the tables
         serve from the file, and the install keeps the experts in memory
-        if they fit."""
+        if they fit. When busy segments and peer snapshots hold the room
+        the whole set lacks, they are taken first and the load waits for
+        them (``_drain_measured``); past its deadline the step stands."""
         from gmlx.stream.table_stream import (stream_ple_env,
                                               stream_tables_for_memory)
 
@@ -155,9 +187,16 @@ class _ChatBuild:
             return False
         tables = (streamed_table_bytes(model_path)
                   - deferred_table_bytes(model_path, env=env))
-        if (tables <= 0 or self._gate_fits(gate_bytes, model_path)
-                or not self._gate_fits(gate_bytes - tables, model_path)):
+        if tables <= 0:
             return False
+        short = self._gate_short(gate_bytes, model_path)
+        if short is None or not self._gate_fits(gate_bytes - tables,
+                                                model_path):
+            return False
+        self._drain_measured(
+            short, f"to keep the tables of "
+            f"{os.path.basename(str(model_path))} in memory, "
+            f"{short / 1e9:.1f} GB short of the measured room")
         stream_tables_for_memory(model_path)
         return True
 
@@ -214,9 +253,14 @@ class _ChatBuild:
             _clear_table_step(model_path)
             gate_bytes = _plain_footprint(model_path, footprint, env)
             if isinstance(model_path, str) and model_path.endswith(".gguf"):
+                # The keep check measures the memory not wired: the
+                # segments the governor took and the snapshots taken free
+                # theirs first, as for the gate.
+                self._shed_settled()
                 judged = self._keep_check(model_path, env, build_spec)
                 keep, kept = ((None, (None, 0)) if judged is None
                               else (judged[0], judged[1:]))
+                self._keep_room(keep, model_path)
                 if keep is not None and keep.mtp_off:
                     # As a run does: the load leaves the auto drafter out,
                     # beside experts kept in memory or streamed.

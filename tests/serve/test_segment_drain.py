@@ -248,16 +248,18 @@ def test_a_load_that_fails_after_its_drain_lets_the_room_go(monkeypatch):
     assert resident(pool) == {"/peer.gguf"}
 
 
-def test_a_load_the_measure_defers_drains_the_busy_segments_that_cover_it(
+def test_past_its_deadline_a_load_the_measure_defers_answers_and_they_keep_draining(
         monkeypatch):
     """The budget has room for the load, but the measured room is 3 GB
     short, which busy segments other Macs placed here hold. Measured room
-    is room: the least recently used ones that cover the shortfall drain,
-    the load still answers the retryable deferral, and its retry loads
-    once they are gone. The segment it does not need keeps serving."""
+    is room: the least recently used ones that cover the shortfall drain.
+    Past the load's deadline, here at once, it answers the retryable
+    deferral with no room held, and its retry loads once they are gone.
+    The segment it does not need keeps serving."""
     from gmlx.serve import capacity
 
     _, pool, _ = make_pool(64, {"/new.gguf": 8})
+    pool.drain_wait_s = 0
     segs = [_busy(pool, f"/{n}.gguf", 2) for n in "abc"]
 
     def gate(nbytes, model_id, **kw):
@@ -290,6 +292,7 @@ def test_a_load_the_measure_defers_counts_the_segments_draining_already_first(
     from gmlx.serve import capacity
 
     _, pool, _ = make_pool(64, {"/new.gguf": 8})
+    pool.drain_wait_s = 0
     segs = [_busy(pool, f"/{n}.gguf", 2) for n in "ab"]
     pool.mark_draining(segs[1][0])
 
@@ -302,6 +305,123 @@ def test_a_load_the_measure_defers_counts_the_segments_draining_already_first(
     assert [s.draining for s, _ in segs] == [False, True]
     for seg, live in segs:
         _op(seg, Op.CACHE_FREE, [live])
+
+
+def test_a_load_the_measure_defers_waits_for_its_drain_and_holds_the_room(
+        monkeypatch):
+    """The measured room is 4 GB short, which a busy segment holds. The
+    load drains it and waits with no lock held, its room held for it as a
+    budget drain holds it, and loads once the segment's last live cache
+    goes: no retry answer."""
+    from gmlx.serve import capacity
+
+    _, pool, _ = make_pool(64, {"/new.gguf": 8})
+    pool.drain_wait_s = WAIT_S
+    seg, live = _busy(pool, "/s.gguf", 4)
+
+    def gate(nbytes, model_id, **kw):
+        if not seg.gone.is_set():
+            capacity._defer(f"{model_id} does not fit the measured room",
+                            short=4 * GB)
+    monkeypatch.setattr(capacity, "preload_gate", gate)
+    waiting = _on(pool, "drain-wait")
+    t, box = _in_thread(lambda: pool.acquire("/new.gguf", None, "auto"))
+    assert waiting.wait(WAIT_S) and seg.draining
+    assert pool._drain_held == 8 * GB
+    assert not pool._build_lock.locked()
+    _op(seg, Op.CACHE_FREE, [live])
+    t.join(WAIT_S)
+    assert not t.is_alive() and "out" in box, box.get("error")
+    assert resident(pool) == {"/new.gguf"} and pool._drain_held == 0
+    pool.release(box["out"])
+
+
+@pytest.mark.parametrize("step", ["experts", "tables"])
+@pytest.mark.parametrize("case", ["drained", "past the deadline", "no cluster"])
+def test_a_mode_check_short_by_busy_segments_drains_them_and_keeps_all_in_memory(
+        step, case, monkeypatch):
+    """A plain MoE build whose memory check would stream its experts, or
+    read its tables from the file, because a busy segment holds the room:
+    it drains the segment, waits and loads with all of it in memory. Past
+    the load's deadline it takes today's mode and the segment keeps
+    draining; with no segment there it takes today's mode."""
+    from gmlx.serve import capacity
+    from gmlx.stream import budget, table_stream
+
+    class _Mode(Exception):
+        pass
+
+    def experts(path, reason=""):
+        """The experts' latch: set with a reason raises, a clear passes."""
+        if reason:
+            raise _Mode(step)
+
+    def tables(path, on=True):
+        """The tables' latch: set raises, a clear passes."""
+        if on:
+            raise _Mode(step)
+    _, pool, _ = make_pool(64, {"/new.gguf": 8})
+    pool.drain_wait_s = 0 if case == "past the deadline" else WAIT_S
+    seg, live = (None, None) if case == "no cluster" else _busy(pool, "/s.gguf", 4)
+
+    def short() -> bool:
+        return seg is None or not seg.gone.is_set()
+    if step == "experts":
+        def keep_check(model_path, env=None, build_spec=None):
+            if not short():
+                return budget.WireCheck(8 * GB, 20 * GB, 0, None), None, 0
+            return (budget.WireCheck(8 * GB, 20 * GB, 0, None, reason="unwired",
+                                     settle_bytes=23 * GB), None, 0)
+        monkeypatch.setattr(pool, "_keep_check", keep_check)
+        monkeypatch.setattr(table_stream, "stream_experts_for_memory", experts)
+        monkeypatch.setattr(capacity, "preload_gate", lambda *a, **k: None)
+    else:
+        monkeypatch.setattr(pool, "_keep_check", lambda *a, **k: None)
+        monkeypatch.setattr(capacity, "streamed_table_bytes", lambda p: 3 * GB)
+        monkeypatch.setattr(capacity, "deferred_table_bytes",
+                            lambda p, budget=None, env=None: 0)
+        monkeypatch.setattr(table_stream, "stream_tables_for_memory", tables)
+
+        def gate(nbytes, model_id, **kw):
+            room = 6 * GB if short() else 10 * GB
+            if nbytes > room:
+                capacity._defer(f"{model_id} does not fit the measured room",
+                                short=nbytes - room)
+        monkeypatch.setattr(capacity, "preload_gate", gate)
+    waiting = _on(pool, "drain-wait")
+    t, box = _in_thread(lambda: pool.acquire("/new.gguf", None, "auto"))
+    if case == "drained":
+        assert waiting.wait(WAIT_S) and seg.draining
+        _op(seg, Op.CACHE_FREE, [live])
+    t.join(WAIT_S)
+    assert not t.is_alive() and pool._drain_held == 0
+    if case == "drained":
+        assert "out" in box, box.get("error")
+        assert resident(pool) == {"/new.gguf"}
+        pool.release(box["out"])
+        return
+    assert isinstance(box.get("error"), _Mode) and not waiting.is_set()
+    if seg is not None:
+        assert seg.draining
+        _op(seg, Op.CACHE_FREE, [live])
+
+
+@pytest.mark.parametrize("path", ["unload", "eviction"])
+def test_every_teardown_of_a_draining_segment_wakes_the_waiters(path):
+    """A turn that waits for a draining segment's room wakes on the pool's
+    releases. Its teardown counts as one whichever path takes it: the last
+    link's UNLOAD, or a load's eviction, as well as its last live cache."""
+    _, pool, _ = make_pool(10, {"/new.gguf": 8})
+    seg = _segment(pool, "/s.gguf", 4)
+    pool.mark_draining(seg)
+    seen = pool._releases
+    if path == "unload":
+        assert pool.unload_segment(seg)
+    else:
+        entry = pool.acquire("/new.gguf", None, "auto")
+    assert seg.gone.is_set() and pool._releases > seen
+    if path == "eviction":
+        pool.release(entry)
 
 
 def test_a_segment_load_or_a_gate_question_the_measure_defers_drains_nothing(

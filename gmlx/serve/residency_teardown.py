@@ -33,13 +33,25 @@ class _Teardown:
                                  exc_info=True)
                     first = first or e
                 finally:
-                    # An image entry's bytes went with its pipeline.
+                    # An image entry's bytes went with its pipeline. A
+                    # draining entry's teardown, by any path, counts as a
+                    # release: the turns and loads that wait for its room
+                    # wake.
                     with self._lock:
                         n, entry.tearing = entry.tearing, 0
+                        if entry.kind == SEGMENT_KIND:
+                            self._seg_tearing = max(0, self._seg_tearing - n)
                         self._torn(entry.kind if entry.is_image else None, n)
+                        if entry.draining:
+                            self._releases += 1
+                            self._idle.notify_all()
         finally:
             for entry in torn:
                 entry.gone.set()
+            if any(e.draining for e in torn):
+                with self._lock:
+                    self._releases += 1
+                    self._idle.notify_all()
         if first is not None:
             raise first
 

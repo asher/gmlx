@@ -107,7 +107,9 @@ def _mib(n: int, up: bool = False) -> str:
 def _pool_free() -> int | None:
     """The bytes free beside what the pool holds and the uploads admitted,
     from its figures with no lock, or None with no budget to price by
-    (no pool, no working budget, or GMLX_OVERCOMMIT set)."""
+    (no pool, no working budget, or GMLX_OVERCOMMIT set). The landed
+    snapshots other Macs keep here count as free: they are the first
+    bytes any room check takes."""
     from ..capacity import overcommit
 
     if overcommit():
@@ -120,7 +122,7 @@ def _pool_free() -> int | None:
     f = pool.figures
     if not f.budget:
         return None
-    return max(0, f.budget - f.resident - f.incoming)
+    return max(0, f.budget - f.resident + f.snapshots_ready - f.incoming)
 
 
 # The bytes the request bodies being read hold in RAM, each counted by its

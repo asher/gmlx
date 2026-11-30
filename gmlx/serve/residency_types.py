@@ -130,6 +130,19 @@ class _Drained(Exception):
         self.gone = gone
 
 
+class _DrainWait(Exception):
+    """A measure of a load of this Mac's own found the room that peer
+    snapshots and busy segments hold: the snapshots ``taken`` are coming
+    free and the segments ``drain`` are draining. The load leaves the
+    build lock and its worker reservation, waits for them with no lock
+    held, holding its room, and measures again."""
+
+    def __init__(self, drain: list, taken: int = 0):
+        super().__init__("waiting for peer bytes to come free")
+        self.drain = drain
+        self.taken = taken
+
+
 class LoraRefused(Exception):
     """LoRA bytes a turn or a route cannot grant: ``status`` 413 when no
     unload makes room, 503 when one can, with ``retry_after`` seconds.
@@ -209,6 +222,7 @@ class _Figures:
     tearing: int = 0            # the victims whose teardown runs
     incoming: int = 0           # the upload bodies admitted, not put
     snapshots: int = 0          # the segments' peer snapshots
+    snapshots_ready: int = 0    # those whose clone landed, which go first
 
     @property
     def resident(self) -> int:
