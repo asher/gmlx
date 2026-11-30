@@ -367,9 +367,12 @@ print(mx.config.get("MLX_SDPA_PAD_HEAD_DIM", 1))  # 0: a 1024-patch call now run
 - Dependency: mlx 0.32.5, GPU streams, measured. mlx 0.32.3 runs its unfused backward for every
   call with sinks, and the same 32 shapes pass on it.
 - Affected: a gradient through `mx.fast.scaled_dot_product_attention` with `sinks` on a shape the
-  fused kernel takes (more than 8 queries of head dim 64, 72, 80, 96, 128, 192 or 256, no array
-  mask, no window), in float32, float16 or bfloat16, when no gradient of the sinks is asked for.
-  Frozen sinks, as in an adapter trained on base weights, are that case.
+  fused kernel takes (more than 8 queries of head dim 64, 72, 80, 96, 128, 192 or 256, of head
+  dim 512 on a NAX GPU, or of query and key head dim 96 with value head dim 64; no array mask, no
+  window), in float32, float16 or bfloat16, when no gradient of the sinks is asked for. Frozen
+  sinks, as in an adapter trained on base weights, are that case. With 8 queries or fewer the
+  same calls raise `[scaled_dot_product_attention] the vector kernels do not produce a
+  logsumexp` instead.
 - What goes wrong: under a gradient, mlx 0.32.5 takes its fused forward with a logsumexp output
   and its fused backward whenever the dtype and the stream allow it. The fused backward has no
   sinks, and the evaluation raises `[ScaledDotProductAttentionVJP] NYI: attention sinks`.
@@ -401,8 +404,10 @@ mx.eval(mx.grad(f)(q))  # RuntimeError: [ScaledDotProductAttentionVJP] NYI: atte
 - Guard: `install_training_attention` in `gmlx/tune/attention.py`, the training scope that
   already takes the `scaled_dot_product_attention` helper of each model module. A training call
   with sinks goes to `unfused_attention`, the unfused attention of mlx written out in ops, whose
-  gradient autodiff takes, as mlx 0.32.3 did for these calls. It does with
-  `GMLX_TRAIN_BLOCKED_ATTN=0` too. Calls with a cache or in eval mode go to the helper as before.
+  gradient autodiff takes, as mlx 0.32.3 did for these calls. The route reads no shape, so it
+  covers every affected head dim and query count above, head dim 512 and the (96, 64) pair
+  included. It does with `GMLX_TRAIN_BLOCKED_ATTN=0` too. Calls with a cache or in eval mode go
+  to the helper as before.
 - Test: `tests/tune/test_training_sinks.py` takes a training step of a two layer gpt-oss with
   frozen sinks of head dim 64 on the GPU under the scope and holds its gradients to the step on
   the CPU; without the routing the step raises. `tests/tune/test_training_step.py` trains flint
