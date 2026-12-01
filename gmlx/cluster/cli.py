@@ -405,20 +405,26 @@ def _bind(lst, home, expires: float, *, retry: bool = False) -> bool:
     between the two waits for the port rather than run without its
     cluster, and takes the note back when the port stays shut. A
     ``retry``, which a handed pairing makes every half second while a
-    running server holds the port, writes the note only once the port
-    is its own, so a server that starts meanwhile never waits on a note
+    running server holds the port, writes the note the moment the port
+    is its own (``on_bound``), before the listener looks up the bridge
+    once more, so a server that starts meanwhile never waits on a note
     that comes and goes. The note follows the bind on port 0, which
     names the port, and when another command's live note is there; once
-    the port is this command's, its note replaces any other."""
-    early = (not retry and lst.port != 0
-             and home.pairing_holds(lst.port) is None)
-    if early:
+    the port is this command's, its note replaces any other. The start
+    is quiet on a taken port: a handed pairing says so in its own
+    words."""
+    noted = [not retry and lst.port != 0 and home.pairing_holds(lst.port) is None]
+    if noted[0]:
         _hold_port(home, lst.port, expires)
-    if lst.start(retry=True) if retry else lst.start():
-        if not early:
+
+    def note():
+        if not noted[0]:
             _hold_port(home, lst.port, expires)
+            noted[0] = True
+    if lst.start(retry=True, on_bound=note):
+        note()
         return True
-    if early:
+    if noted[0]:
         home.release_port(lst.port)
     return False
 
@@ -452,6 +458,9 @@ def _wait(a, home, ccfg) -> int:
             print(f"error: cannot hand the pairing to the listener on port {port}: {e}",
                   file=sys.stderr)
             return 1
+        if lst.port_taken:
+            print(f"Port {port} is held by a running gmlx serve or cluster command on this "
+                  "Mac; this pairing goes through it.")
     print(f"pairing code: {code}")
     print(f"On the other Mac, run: gmlx cluster pair {code}")
     adv = None if handed else _offer(lst, home, ccfg, name)

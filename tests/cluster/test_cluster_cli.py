@@ -9,12 +9,15 @@ import os
 import queue
 import re
 import socket
+import subprocess
+import sys
 import threading
 import time
 import types
 
 import pytest
 
+import gmlx
 from gmlx.cluster import cli, discovery, identity, link, listener, pairing
 from gmlx.cluster import protocol as P
 from gmlx.cluster.errors import ClusterProtocolError, ClusterRemoteError, Status
@@ -122,9 +125,9 @@ def test_pair_waits_for_the_other_mac(make_node, monkeypatch, tmp_path, capsys):
     armed = []
 
     class Spy(listener.Listener):
-        def start(self):
+        def start(self, **kw):
             armed.append(self._pair_key is not None)
-            ok = super().start()
+            ok = super().start(**kw)
             made.append(self)
             started.set()
             return ok
@@ -168,14 +171,17 @@ def test_the_pair_commands_note_is_there_before_its_first_bind(make_node, opens)
     it is the command's own, and then its note replaces any other."""
     a = make_node("alpha")
     port = 47123                        # no socket opens on it
-    seen = []
+    seen, bound = [], []
 
     class Shut:
         def __init__(self):
             self.port = port
 
-        def start(self, retry=False):
+        def start(self, retry=False, on_bound=None):
             seen.append(a.home.pairing_holds(port))
+            if opens:
+                on_bound()
+                bound.append(a.home.pairing_holds(port))
             return opens
     expires = time.time() + 600
     assert cli._bind(Shut(), a.home, expires) is opens
@@ -190,6 +196,51 @@ def test_the_pair_commands_note_is_there_before_its_first_bind(make_node, opens)
     assert cli._bind(Shut(), a.home, expires, retry=True) is opens
     assert seen[-1] is None
     assert (a.home.pairing_holds(port) == expires) is opens
+    # The retry's note is there once the port is its own, before the start
+    # goes on to look up the bridge.
+    assert bound == ([expires] * 3 if opens else [])
+
+
+def test_a_pair_handed_to_a_running_server_says_so_once_and_nothing_on_stderr(tmp_path):
+    """`gmlx cluster pair` beside a running server, whose listener holds
+    the port: the command hands the server its code and says so in one
+    line. Its stderr says nothing of a cluster that is off, which it is
+    not."""
+    held = socket.socket()
+    held.bind(("127.0.0.1", 0))
+    held.listen(1)                      # the running server's listener
+    port = held.getsockname()[1]
+    root = os.path.dirname(os.path.dirname(os.path.abspath(gmlx.__file__)))
+    env = dict(os.environ, XDG_DATA_HOME=str(tmp_path / "data"), PYTHONUNBUFFERED="1",
+               PYTHONPATH=os.pathsep.join(p for p in (root, os.environ.get("PYTHONPATH"))
+                                          if p))
+    env.pop("GMLX_CLUSTER", None)
+    proc = subprocess.Popen(
+        [sys.executable, "-m", "gmlx", "cluster", "pair", "--port", str(port), "--config",
+         _config(tmp_path, bind="loopback", discover=False)],
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=env)
+    lines: queue.Queue = queue.Queue()
+
+    def read():
+        for line in iter(proc.stdout.readline, ""):
+            lines.put(line.rstrip("\n"))
+        lines.put(None)
+    threading.Thread(target=read, daemon=True).start()
+    out = []
+    try:
+        while not out or not (out[-1] or "").startswith("pairing code:"):
+            out.append(lines.get(timeout=60))
+            if out[-1] is None:
+                break
+    finally:
+        proc.kill()
+        held.close()
+    err = proc.stderr.read()
+    proc.wait(60)
+    assert "the cluster is off" not in err and "is in use" not in err, err
+    assert out[0] == (f"Port {port} is held by a running gmlx serve or cluster command on "
+                      "this Mac; this pairing goes through it."), (out, err)
+    assert (out[1] or "").startswith("pairing code: "), (out, err)
 
 
 def test_a_waiting_pair_that_cannot_store_says_why_in_one_line(make_node, monkeypatch,
@@ -199,8 +250,8 @@ def test_a_waiting_pair_that_cannot_store_says_why_in_one_line(make_node, monkey
     made = []
 
     class Spy(listener.Listener):
-        def start(self):
-            ok = super().start()
+        def start(self, **kw):
+            ok = super().start(**kw)
             made.append(self)
             started.set()
             return ok
@@ -237,8 +288,8 @@ def _spy_waits(monkeypatch, codes):
     starts, handed = queue.Queue(), queue.Queue()
 
     class Spy(listener.Listener):
-        def start(self, *, retry=False):
-            ok = super().start(retry=retry)
+        def start(self, **kw):
+            ok = super().start(**kw)
             starts.put((self, ok))
             return ok
     real = pairing.ClusterHome.write_pending
@@ -724,8 +775,8 @@ def test_the_name_a_mac_is_paired_under_can_be_pinned(make_node, monkeypatch, tm
     made = []
 
     class Spy(listener.Listener):
-        def start(self):
-            ok = super().start()
+        def start(self, **kw):
+            ok = super().start(**kw)
             made.append(self)
             started.set()
             return ok

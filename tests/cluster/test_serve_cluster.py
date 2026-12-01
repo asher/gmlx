@@ -17,7 +17,8 @@ from types import SimpleNamespace
 
 import pytest
 
-from gmlx.cluster import discovery
+from gmlx.cluster import cli, discovery
+from gmlx.cluster import listener as listener_mod
 from gmlx.cluster import memory as cm
 from gmlx.cluster.protocol import Op
 from gmlx.config import ClusterCfg
@@ -216,6 +217,54 @@ def test_a_pairing_that_ends_between_the_bind_and_the_look_at_its_note_leaves_th
         assert len(calls) == call
     finally:
         node.stop()
+
+
+def test_a_server_that_starts_while_a_pair_retry_looks_up_the_bridge_waits_for_the_port(
+        paired, tmp_path, monkeypatch):
+    """A handed `gmlx cluster pair` retries the port, binds it, then looks
+    up the bridge once more. Its note is there from the bind, so a server
+    that starts during that lookup waits for the port, and binds it once
+    the command ends."""
+    _, b = paired
+    _, pool, _ = make_pool(64, {})
+    serve = b.listen()                  # the server the command was handed to
+    port = serve.port
+    lookups, looking, go = [], threading.Event(), threading.Event()
+
+    def targets(bind, **kw):
+        lookups.append(bind)
+        if len(lookups) == 2:           # the one after the retry's bind
+            looking.set()
+            go.wait(60)
+        return [(listener_mod.LOOPBACK, None)]
+    monkeypatch.setattr(listener_mod, "bind_targets", targets)
+    cmd = listener_mod.Listener(b.home, name="beta", port=port, bind="loopback")
+    expires = time.time() + 600
+    assert not cli._bind(cmd, b.home, expires)          # handed
+    serve.stop()
+    b.listener = None
+    done: list = []
+    retry = threading.Thread(target=lambda: done.append(
+        cli._bind(cmd, b.home, expires, retry=True)))
+    retry.start()
+    node = None
+    try:
+        try:
+            assert looking.wait(30)
+            node = sc.start_cluster(_cfg(tmp_path, port=port), pool, home=b.home,
+                                    addresses=["127.0.0.1"], retry_s=0.1)
+            assert node.off is None and node.waiting is not None
+        finally:
+            go.set()
+            retry.join(30)
+        assert done == [True]
+        cmd.stop()
+        b.home.release_port(port)
+        assert node.bound.wait(30) and node.listener.port == port
+    finally:
+        if node is not None:
+            node.stop()
+        cmd.stop()
 
 
 def test_a_stop_while_the_bound_server_looks_up_its_bridge_never_waits_for_it(

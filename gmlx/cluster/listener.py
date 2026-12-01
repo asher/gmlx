@@ -239,11 +239,14 @@ class Listener:
         self.paired_record = None
         self.pair_error = None
 
-    def start(self, *, retry: bool = False, targets_ttl_s: float = TARGETS_TTL_S) -> bool:
+    def start(self, *, retry: bool = False, targets_ttl_s: float = TARGETS_TTL_S,
+              on_bound: Callable[[], object] | None = None) -> bool:
         """Bind and serve. False when the port is taken. A ``retry`` does
         not log that, and binds the addresses the last start looked up
         while they are younger than ``targets_ttl_s``; once those bind, it
-        looks them up again and binds afresh if they moved."""
+        looks them up again and binds afresh if they moved. ``on_bound()``
+        runs the moment the port is this listener's, before that second
+        lookup, which can take as long as its spawns' timeouts."""
         if self.active:
             return True
         reused = False
@@ -263,6 +266,8 @@ class Listener:
                 return False
         if not self._bind(want, retry):
             return False
+        if on_bound is not None:
+            on_bound()
         if reused:
             # The port is ours: one more lookup, so a bridge that came up
             # since the cached one is bound too.
