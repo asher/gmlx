@@ -238,8 +238,9 @@ def test_a_pair_handed_to_a_running_server_says_so_once_and_nothing_on_stderr(tm
     err = proc.stderr.read()
     proc.wait(60)
     assert "the cluster is off" not in err and "is in use" not in err, err
-    assert out[0] == (f"Port {port} is held by a running gmlx serve or cluster command on "
-                      "this Mac; this pairing goes through it."), (out, err)
+    assert out[0] == (f"Port {port} is in use on this Mac. If gmlx serve holds it, this "
+                      "pairing goes through that server. If another program holds it, press "
+                      "Ctrl-C and run again with --port."), (out, err)
     assert (out[1] or "").startswith("pairing code: "), (out, err)
 
 

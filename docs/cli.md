@@ -1819,10 +1819,13 @@ gmlx cluster plan big
 bridge and waits ten minutes for the other Mac. With the code, it finds the
 waiting Mac on the bridge, proves that both sides hold the code and stores
 a key on both Macs. Where discovery finds nothing, pass the address that the
-first Mac printed. When another gmlx process on this Mac holds the cluster
-port, `pair` hands its code to that process, says so in one line, and
-waits on the port itself once that process exits. Up to 4 codes wait on
-one Mac at once.
+first Mac printed. When the cluster port on this Mac is in use, `pair`
+hands its code to the process that holds it, says so in one line, and
+waits on the port itself once that process exits. A gmlx server or
+another `gmlx cluster pair` there takes the pairing. `pair` does not
+check that the holder is gmlx: if another program holds the port,
+nothing takes the code, so press Ctrl-C and run `pair` again with
+`--port`. Up to 4 codes wait on one Mac at once.
 
 | Flag | Default | Meaning |
 |------|---------|---------|

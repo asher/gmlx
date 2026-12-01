@@ -316,8 +316,12 @@ note the moment the port is its own (the `on_bound` of
 `Listener.start`), before the listener looks up the bridge once more, so
 no note comes and goes on each try and a server that starts during that
 lookup waits. Such a pairing logs no line of a taken port; it says in
-one line that the running process holds the port and that the pairing
-goes through it. Once the port is the command's, its note replaces any
+one line that the port is in use, that a gmlx server or pair command
+holding it takes the pairing, and that a holder other than gmlx needs
+Ctrl-C and another `--port`. Nothing checks that the holder is a gmlx
+listener, which would take a HELLO probe on loopback: a program other
+than gmlx on the port leaves the code to expire unless the user stops
+the command. Once the port is the command's, its note replaces any
 other, and it takes the note back once it has stopped listening. When
 the port's holder is such a command (`pairing_holds`: its pid alive and
 started when the note says, so a process that got the pid since is not
