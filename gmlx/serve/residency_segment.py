@@ -96,6 +96,12 @@ def _sheddable(e: _Entry) -> bool:
             and not e.pinned)
 
 
+def _dead_segment(e: _Entry) -> bool:
+    """Whether ``e`` is a segment whose thread has ended: no op runs on it
+    again, so no acquire returns it."""
+    return e.kind == SEGMENT_KIND and e.segment is not None and e.segment.stopped
+
+
 def _names(entries) -> str:
     """The segments ``entries`` by file and layer range, for a log line."""
     return ", ".join(f"{os.path.basename(str(e.model_path))} layers "
@@ -944,7 +950,33 @@ class _Segments:
         entry = self._new_entry(cache_key, model_path, footprint, ttl,
                                 kind=SEGMENT_KIND, segment=host)
         host.snapshot_room = SnapshotRoom(self, entry)
+        host.on_died = lambda: self._segment_died(entry)
         return entry
+
+    def _segment_died(self, entry: _Entry) -> None:
+        """The thread of segment ``entry`` ended on an error. It leaves the
+        pool now, whatever holds it, on a thread of its own, as the build
+        lock its teardown takes may be held; the next LOAD of it builds a
+        fresh one."""
+        threading.Thread(target=self._retire_dead, args=(entry,), daemon=True,
+                         name="gmlx-segment-dead").start()
+
+    def _retire_dead(self, entry: _Entry) -> None:
+        released: list = []
+        torn: list = []
+        try:
+            with self._teardown_window(released, lambda e: e is entry):
+                try:
+                    with self._lock:
+                        if not self._in_pool(entry):
+                            return
+                        self._detach(entry, torn)
+                        self._publish()
+                finally:
+                    self._teardown_all(torn, released)
+        except Exception as e:  # noqa: BLE001 - the thread's end
+            _log.warning("the dead segment of %s did not tear down: %s",
+                         os.path.basename(str(entry.model_path)), e)
 
     def _teardown_segment(self, entry: _Entry) -> None:
         """Stop the segment's host: it ends the ops it has queued, then

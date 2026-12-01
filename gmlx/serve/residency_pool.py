@@ -17,7 +17,7 @@ from .residency_footprint import (_decode_feeder_of, _gguf_footprint_bytes,
                                   _plain_footprint, _prefill_feeder_of,
                                   _ring_room, _streaming_footprint,
                                   text_adapter_bytes)
-from .residency_segment import _names
+from .residency_segment import _dead_segment, _names
 from .residency_types import (IMAGE_KIND, SEGMENT_KIND, STORE, VIDEO_KIND,
                               ModelBusyError, _STOCK_IMAGE_KINDS,
                               _WORKER_KINDS, _WORKER_ORDER, _Drained,
@@ -150,10 +150,12 @@ class _PoolCore:
         # Every acquire returns with the entry's in-flight refcount incremented;
         # the caller pairs it with release() when the request finishes (the
         # pooled get_cached_model wraps it in a _BusyHold).
-        # Fast path: already resident - never blocks on a cold build.
+        # Fast path: already resident - never blocks on a cold build. A
+        # segment whose thread has ended goes on the cold path, which
+        # takes it out.
         with self._lock:
             entry = self._entries.get(cache_key)
-            if entry is not None:
+            if entry is not None and not _dead_segment(entry):
                 self._not_draining(entry)
                 if ttl is not None:
                     entry.ttl = ttl          # latest acquire's TTL wins
@@ -317,6 +319,11 @@ class _PoolCore:
                 try:
                     with self._lock:
                         entry = self._entries.get(cache_key)
+                        if entry is not None and _dead_segment(entry):
+                            # Its thread has ended: it goes with the
+                            # victims, and the build makes it afresh.
+                            self._detach(entry, torn)
+                            entry = None
                         if entry is not None:
                             # A draining entry's teardown takes the build
                             # lock: its waiter leaves it and the worker

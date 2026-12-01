@@ -10,10 +10,11 @@ a decode beside this Mac's own prefills, as a local decode is, and with
 none in flight it idles. :class:`Hosting` serves LOAD, UNLOAD, the cache
 ops and FORWARD on a listener, and the segment fields of STAT. A thread
 that ends on an error stops its host: each op queued on it fails
-SegmentGone, as every later one does. A FORWARD runs the
-segment's layers on the hidden state it carries, against the request's
-caches, and its reply carries the hidden state back with this Mac's
-headroom (``gmlx.cluster.memory.node_memory_report``).
+SegmentGone, as every later one does, and the pool takes the segment
+out, so the next LOAD builds it afresh. A FORWARD runs the segment's
+layers on the hidden state it carries, against the request's caches,
+and its reply carries the hidden state back with this Mac's headroom
+(``gmlx.cluster.memory.node_memory_report``).
 
 A segment is busy while its links hold live request caches, and the pool
 evicts no busy entry. Every handle counts but a prefix-cache snapshot and
@@ -176,7 +177,9 @@ class SegmentHost:
 
     ``snapshot_room``, which the pool sets, counts the peer snapshots, and
     ``priced`` holds the bytes it counts for each, on the segment's thread
-    only. ``on_evicted(handles)`` takes the snapshots dropped for room."""
+    only. ``on_evicted(handles)`` takes the snapshots dropped for room.
+    ``on_died()``, which the pool sets, runs on the segment's thread once
+    the thread has ended on an error and failed the ops queued on it."""
 
     def __init__(self, spec: SegmentSpec):
         self.spec = spec
@@ -191,7 +194,10 @@ class SegmentHost:
         self.snapshot_room: Any = None
         self.priced: dict[int, int] = {}
         self.on_evicted: Callable[[list], Any] | None = None
+        self.on_died: Callable[[], Any] | None = None
         self.stopped = False
+        # Set when the thread ended on an error rather than at a stop.
+        self.died = False
         self._spec_cache = None
         self._jobs: queue.SimpleQueue = queue.SimpleQueue()
         self._lock = threading.Lock()
@@ -276,6 +282,7 @@ class SegmentHost:
                         job.ended_ns = time.monotonic_ns()
                         job.done.set()
         except Exception:  # noqa: BLE001 - logged; the host stops
+            self.died = True
             _log.exception("cluster: the thread of layers %d-%d of %s ended on an error, "
                            "so this Mac drops them", self.spec.start, self.spec.end,
                            os.path.basename(self.spec.path))
@@ -289,7 +296,13 @@ class SegmentHost:
                 self._drop()
                 cb_phase.clear_thread()
             finally:
-                self._fail_queued()
+                try:
+                    self._fail_queued()
+                finally:
+                    # The pool takes the dead segment out, so the next LOAD
+                    # builds it afresh.
+                    if self.died and self.on_died is not None:
+                        self.on_died()
 
     def _fail_queued(self) -> None:
         gone = SegmentGone(f"the segment {self.spec.start}-{self.spec.end} is gone")

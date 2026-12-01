@@ -310,6 +310,51 @@ def test_handles_of_another_link_are_stale_and_unknown_ones_not_found(follower):
     assert e.value.status == Status.E_PROTO and f.link.closed
 
 
+@pytest.mark.parametrize("taken", ["at once", "by the next load"])
+def test_a_segment_whose_thread_died_is_built_afresh_by_the_next_load(follower, monkeypatch,
+                                                                      taken):
+    """A segment whose thread ends on an error leaves the pool, so the LOAD
+    a coordinator retries with gets a fresh segment that serves, never the
+    dead one. It goes at once; a LOAD that comes first takes it out."""
+    from gmlx.serve import cb_phase
+
+    f = follower
+    mid = _load(f).model
+    (dead,) = _segments(f.pool)
+    host = dead.segment
+    if taken == "by the next load":
+        host.on_died = None
+    real = cb_phase.idle
+
+    def idle():
+        if threading.current_thread() is host._thread:
+            raise RuntimeError("the phase reset failed")
+        real()
+    monkeypatch.setattr(cb_phase, "idle", idle)
+    h = f.link.request(Op.CACHE_MAKE, model=mid, meta={"batch": False}).meta["handle"]
+    f.link.queue_free(h)            # its last live cache: the phase resets and raises
+    f.link.stat()
+    host._thread.join(60)
+    assert host.stopped and not host._thread.is_alive()
+    if taken == "at once":
+        assert dead.gone.wait(60) and _segments(f.pool) == []
+    else:
+        assert _segments(f.pool) == [dead]
+    with pytest.raises(ClusterRemoteError) as e:
+        f.link.request(Op.CACHE_MAKE, model=mid, meta={"batch": False})
+    assert e.value.status == Status.E_EVICTED
+    retry = f.a.link_to(f.b)
+    try:
+        again = _load(f, link=retry).model
+        (fresh,) = _segments(f.pool)
+        assert fresh is not dead and dead.gone.is_set() and not fresh.segment.stopped
+        h = retry.request(Op.CACHE_MAKE, model=again, meta={"batch": False}).meta["handle"]
+        assert h in fresh.segment.held
+        retry.queue_free(h)
+    finally:
+        retry.bye()
+
+
 def test_a_dropped_link_frees_its_caches_and_the_layers_stay_for_the_next(follower):
     f = follower
     mid = _load(f).model
