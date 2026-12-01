@@ -181,9 +181,8 @@ def test_dflash2_takes_its_measured_block(monkeypatch):
 
 
 def test_the_inkling2_dflash2_drafter_drafts_its_trained_block():
-    """Inkling 2's DFlash 2 drafter has no measured block: it drafts its
-    trained 8, which won the served block 4, 6 and 8 sweep on every set
-    and target. Its header declares Inkling 2 Mini."""
+    """Inkling 2's DFlash 2 drafter has no measured block entry, so it
+    drafts its trained 8. Its header declares Inkling 2 Mini."""
     arrays, _ = _skeleton()
     assert not {"inkling-2-mini", "inkling-2"} & set(mtp_load._DRAFTER_BLOCK_BY_ID)
     meta = _meta(**{"general.base_model.count": 1,
