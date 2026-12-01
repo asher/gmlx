@@ -659,17 +659,28 @@ _HOLD_CHUNK = 256 << 20
 
 def _read_in_ram(src: TableSource) -> mx.array:
     """``src``'s bytes as one uint8 array [rows, row_bytes], read by
-    parallel F_NOCACHE preads straight into the array's buffer. The
-    buffer starts at the table's page phase, so every read is on the
-    kernel's direct path and none goes through the page cache."""
+    parallel F_NOCACHE preads straight into the array's buffer. A few
+    spare rows ahead of the table put it at its file page phase when a
+    whole row count can, so the reads take the kernel's direct path and
+    none goes through the page cache. The buffer is rows by row_bytes
+    because an MLX dimension stops at 2**31 and a table can pass that."""
     from concurrent.futures import ThreadPoolExecutor
+    from math import gcd
 
     from .feeder_common import read_range_aligned
 
-    pad = src.offset % mmap.PAGESIZE
-    flat = mx.zeros((pad + src.nbytes,), dtype=mx.uint8)
-    mx.eval(flat)
-    view = memoryview(np.array(flat, copy=False))
+    page, rb = mmap.PAGESIZE, src.row_bytes
+    spare = page // gcd(rb, page)
+    cap = max_buffer_bytes()
+    if cap is not None and src.nbytes + spare * rb > cap:
+        spare = 0
+    buf = mx.zeros((src.rows + spare, rb), dtype=mx.uint8)
+    mx.eval(buf)
+    host = np.array(buf, copy=False).reshape(-1)
+    base = host.ctypes.data
+    lead = next((k for k in range(spare)
+                 if (base + k * rb - src.offset) % page == 0), 0)
+    view = memoryview(host[lead * rb:lead * rb + src.nbytes])
     fd = os.open(src.path, os.O_RDONLY)
     try:
         if hasattr(fcntl, "F_NOCACHE"):
@@ -678,15 +689,16 @@ def _read_in_ram(src: TableSource) -> mx.array:
 
         def fill(lo: int) -> None:
             hi = min(lo + _HOLD_CHUNK, src.nbytes)
-            read_range_aligned(fd, view[pad + lo:pad + hi], src.offset + lo,
-                               size)
+            read_range_aligned(fd, view[lo:hi], src.offset + lo, size)
 
         with ThreadPoolExecutor(_HOLD_READERS,
                                 thread_name_prefix="gmlx-table-hold") as ex:
             list(ex.map(fill, range(0, src.nbytes, _HOLD_CHUNK)))
     finally:
         os.close(fd)
-    return flat[pad:].reshape(src.rows, src.row_bytes)
+    weight = buf[lead:lead + src.rows]
+    mx.eval(weight)
+    return weight
 
 
 _IN_RAM_CACHE: dict[type, type] = {}

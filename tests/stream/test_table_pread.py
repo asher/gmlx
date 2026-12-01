@@ -1001,8 +1001,12 @@ def test_the_tables_key_reaches_the_load_through_its_env_window(
 def test_a_held_table_gathers_what_the_file_read_gives(hy_table_gguf,
                                                         monkeypatch):
     """The held table's bytes come in by chunked reads off the page
-    boundary; a gather from them decodes as a row read from the file
-    does. The held table is a weight: no ladder sees it."""
+    boundary, into a buffer that is rows by row_bytes (an MLX dimension
+    stops at 2**31, and the real table is 63 GB) with the table at its
+    file page phase; a gather from them decodes as a row read from the
+    file does. The held table is a weight: no ladder sees it."""
+    import mmap
+
     import gmlx.device as device
     import gmlx.stream.table_pread as tpr
     from gmlx.load.discovery import text_tensor_bytes
@@ -1016,13 +1020,21 @@ def test_a_held_table_gathers_what_the_file_read_gives(hy_table_gguf,
     monkeypatch.setattr(tpr, "_HOLD_READERS", 3)
     monkeypatch.setattr(device, "stream_budget_bytes",
                         lambda: text_tensor_bytes(path))
+    shapes, zeros = [], mx.zeros
+    monkeypatch.setattr(mx, "zeros", lambda shape, *a, **k: (
+        shapes.append(tuple(shape)), zeros(shape, *a, **k))[1])
     sources = tpr.load_table_sources([path], "hy_v4_flash")
     assert [(n, s.in_ram) for n, s in sources.items()] == [(HY_TABLE, True)]
-    assert sources[HY_TABLE].offset % 4096
+    src = sources[HY_TABLE]
+    assert src.offset % 4096
     table = _hy_table()
     model = _HyModel(table)
+    shapes.clear()
     attached = install_deferred_tables(model, sources)
     assert attached == [HY_TABLE]
+    assert [s[1:] for s in shapes] == [(HY_DIMS,)]
+    host = np.array(table.weight, copy=False)
+    assert (host.ctypes.data - src.offset) % mmap.PAGESIZE == 0
     assert tpr.install_lines(sources, attached) == [
         f"[install] 1 table(s) held in memory, 0.0 GB: {HY_TABLE}"]
     assert table.weight.dtype == mx.uint8
