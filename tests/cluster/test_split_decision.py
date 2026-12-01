@@ -3,10 +3,11 @@ here; an explicit ``stream:`` streams; a model over this Mac's working
 budget, dense or MoE, splits over the paired Macs that are up before any
 drain or eviction, and a MoE short of the room free now ahead of the
 expert streaming it would take; a dense model short only of the room
-free now defers or reclaims as it does without a cluster; and with no split to make it loads as today, with a
-line saying why. The splits are real: the follower loads its segment
-over a link, and the split model's logits equal the whole model's. CPU
-only: the link is loopback and the GGUF is minted for the test."""
+free now defers or reclaims as it does without a cluster; and with no
+split to make it loads as today, with a line saying why. The splits are
+real: the follower loads its segment over a link, and the split model's
+logits equal the whole model's. CPU only: the link is loopback and the
+GGUF is minted for the test."""
 from __future__ import annotations
 
 import logging
