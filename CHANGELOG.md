@@ -23,11 +23,13 @@ adhere to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   (`GMLX_DFLASH_ROW_FLOOR` default 0.3, was 0.5), which decodes faster.
 - Qwen3.8-Flash-Next decodes faster with its DFlash 2 or MTP drafter: a verify
   goes to the GPU as it is built. `GMLX_SPEC_VERIFY_BOUND=0` turns it off.
-- Models with grouped-query attention at head dim 128, such as Llama 3 class
-  models, decode faster from 4096 tokens of context, alone or in a batch.
+- Llama 3 class models (head dim 128, grouped-query attention) decode faster
+  at long context, alone or in a batch.
 
 ### Fixed
 
+- `gmlx run --stream-cpu` no longer stops with a kernel error at long context
+  on grouped-query models such as gpt-oss.
 - Qwen3.5, Qwen3.6 and Qwen3.8-Flash-Next GGUFs from newer llama.cpp
   converters load and take LoRA adapters, where the load failed.
 - Gemma 2 models batch concurrent requests of different lengths, where the

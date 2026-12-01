@@ -200,7 +200,8 @@ log the attention route.
 | `GMLX_CASCADE_SDPA=0` | Disable the shared-prefix cascade decode route, which reads a shared prefix once per step for the whole batch. |
 | `GMLX_CASCADE_MIN_P` | Shortest shared prefix, in tokens, that the cascade route handles. The default is `1024`. |
 | `GMLX_GQA_SDPA_MINKV128` | Fewest keys at which one-row head dim 128 decode at GQA group 8 or 10, as in Flint and Ripple, takes the mlx-kquant decode kernel. The default is `1024`. |
-| `GMLX_GQA_SDPA_MINKV128_MASK` | Keys from which masked or 1-row head dim 128 decode, GQA group 2 to 8 or 10, takes the mlx-kquant kernel; 1 row at 8 or 10 reads the row above. Default 4096. |
+| `GMLX_GQA_SDPA_MINKV128_MID` | Fewest keys at which one-row head dim 128 decode at GQA group 5 to 7 takes the mlx-kquant decode kernel. The default is `2048`. |
+| `GMLX_GQA_SDPA_MINKV128_MASK` | Fewest keys at which head dim 128 decode takes the mlx-kquant kernel at 1 row and GQA group 2 to 4, or in a served batch at 2 to 8 or 10. Default 4096. |
 | `GMLX_SWA_KQ=0` | On NAX GPUs (M5), keep sliding-window prefill (Flint, Gemma 4, Muse Glimmer, Muse Spark) on stock attention instead of the mlx-kquant window kernel. |
 | `GMLX_GQA_SDPA_NAX512=0` | On NAX GPUs (M5), keep gemma-4 global-layer decode on the previous kernel instead of the faster one past 768 to 3072 keys. |
 | `GMLX_MSA_GATHER_MIN` | Context length past which MiniMax-M3 prefill attends over each token's selected blocks instead of the masked full cache. The default is `16384`. |

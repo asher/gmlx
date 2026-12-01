@@ -50,6 +50,7 @@ from __future__ import annotations
 import mlx.core as mx
 
 import gmlx.upstream.attn_hd512 as attn_hd512
+from gmlx.device import cpu_default_device
 from gmlx.envflags import env_bool
 
 try:
@@ -196,9 +197,12 @@ def _claim(queries, keys, values, cache, scale, mask, sinks):
     # Decode width: one batched kernel call, per-row starts. The explicit
     # dtype/gqa gates mirror the op validator so an ineligible call walks
     # the row loop without paying an exception; anything else the op
-    # rejects at build time lands there through the except.
+    # rejects at build time lands there through the except. The op has no
+    # CPU kernel and refuses a CPU stream only at eval, so a call on the CPU
+    # walks the row loop, whose rows the hd512 wrapper keeps on stock.
     if (
         qL == 1
+        and not cpu_default_device()
         and _HAS_STARTS
         and queries.dtype in (mx.float16, mx.bfloat16)
         and keys.dtype == queries.dtype

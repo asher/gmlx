@@ -1,5 +1,6 @@
 """hd512/hd256 speculative-verify routes: numerics vs stock SDPA + gating."""
 
+import contextlib
 import os
 
 import mlx.core as mx
@@ -294,58 +295,71 @@ def test_gqa_decode_hd512_eligibility(monkeypatch):
     assert not _gqa_elig(16, 1, 65536)
 
 
-def _unmasked_elig(hq, hkv, kL, b=1):
+def _unmasked_elig(hq, hkv, kL, b=1, dtype=mx.bfloat16):
     return attn_hd512._gqa_decode_eligible(
-        mx.zeros((b, hq, 1, 128), dtype=mx.bfloat16),
-        mx.zeros((b, hkv, kL, 128), dtype=mx.bfloat16),
-        mx.zeros((b, hkv, kL, 128), dtype=mx.bfloat16), None)
+        mx.zeros((b, hq, 1, 128), dtype=dtype),
+        mx.zeros((b, hkv, kL, 128), dtype=dtype),
+        mx.zeros((b, hkv, kL, 128), dtype=dtype), None)
 
 
-def test_gqa_decode_hd128_routes_flint_from_the_floor(monkeypatch):
+@pytest.fixture
+def _hd128_floors(monkeypatch):
+    """The head_dim 128 floors at their defaults, whatever the environment
+    set."""
+    monkeypatch.setattr(attn_hd512, "_GQA_MIN_KV_128", 1024)
+    monkeypatch.setattr(attn_hd512, "_GQA_MIN_KV_128_MID", 2048)
+    monkeypatch.setattr(attn_hd512, "_GQA_MIN_KV_128_MASK", 4096)
+
+
+def test_gqa_decode_hd128_routes_flint_from_the_floor(_hd128_floors):
     # With no mask, one row with a group of 8 at head_dim 128 takes
     # kq.sdpa_decode_gqa at and above GMLX_GQA_SDPA_MINKV128; a batch stays
     # stock.
-    monkeypatch.setattr(attn_hd512, "_GQA_MIN_KV_128", 1024)
-    monkeypatch.setattr(attn_hd512, "_GQA_MIN_KV_128_MASK", 4096)
-
     assert _unmasked_elig(32, 4, 1024)
     assert not _unmasked_elig(32, 4, 1023)
     assert not _unmasked_elig(32, 4, 65536, b=2)
 
 
-# Query and KV heads at GQA groups 2 to 7, in order; the Llama 3 class 32/8
-# is a group of 4.
-_GROUPS_2_TO_7 = [(32, 16), (24, 8), (32, 8), (40, 8), (48, 8), (56, 8)]
+# Query and KV heads at GQA groups 2 to 7, in order, with the floor of
+# each group: GMLX_GQA_SDPA_MINKV128_MASK at 2 to 4 (the Llama 3 class
+# 32/8 is 4), GMLX_GQA_SDPA_MINKV128_MID at 5 to 7.
+_GROUPS_2_TO_7 = [(32, 16, 4096), (24, 8, 4096), (32, 8, 4096),
+                  (40, 8, 2048), (48, 8, 2048), (56, 8, 2048)]
 
 
-@pytest.mark.parametrize("hq,hkv", _GROUPS_2_TO_7)
+@pytest.mark.parametrize("hq,hkv,floor", _GROUPS_2_TO_7)
 def test_one_unmasked_hd128_row_at_a_group_of_2_to_7_takes_the_kernel_from_its_floor(
-        hq, hkv, monkeypatch):
+        hq, hkv, floor, _hd128_floors):
     # With no mask, as a single-stream decode on a plain KV cache passes,
-    # one row at a group of 2 to 7 takes kq.sdpa_decode_gqa from
-    # GMLX_GQA_SDPA_MINKV128_MASK keys, not from GMLX_GQA_SDPA_MINKV128. A
-    # batch with no mask stays stock.
-    monkeypatch.setattr(attn_hd512, "_GQA_MIN_KV_128", 1024)
-    monkeypatch.setattr(attn_hd512, "_GQA_MIN_KV_128_MASK", 4096)
-
-    assert _unmasked_elig(hq, hkv, 4096)
+    # one row at a group of 2 to 7 takes kq.sdpa_decode_gqa from the floor
+    # of its group, not from GMLX_GQA_SDPA_MINKV128. A batch with no mask
+    # stays stock.
+    assert _unmasked_elig(hq, hkv, floor)
     assert _unmasked_elig(hq, hkv, 67000)
-    assert not _unmasked_elig(hq, hkv, 4095)
+    assert not _unmasked_elig(hq, hkv, floor - 1)
     assert not _unmasked_elig(hq, hkv, 1024)
     assert not _unmasked_elig(hq, hkv, 67000, b=2)
 
 
+@pytest.mark.parametrize("hq,hkv", [(32, 8), (32, 4)])
+def test_a_float32_hd128_row_with_no_mask_stays_stock(hq, hkv, _hd128_floors):
+    # The kernel takes float16 and bfloat16 only. A float32 row goes to
+    # stock up front, where the op would refuse it and warn.
+    assert _unmasked_elig(hq, hkv, 67000)
+    assert not _unmasked_elig(hq, hkv, 67000, dtype=mx.float32)
+
+
 @pytest.mark.skipif(bool(os.environ.get("KQUANT_FORCE_CPU")),
                     reason="mlx_kquant.sdpa_decode_gqa runs on the Metal device")
-@pytest.mark.parametrize("kL", [4096, 17000])
-@pytest.mark.parametrize("hq,hkv", _GROUPS_2_TO_7)
+@pytest.mark.parametrize("deep", [False, True], ids=["floor", "17000"])
+@pytest.mark.parametrize("hq,hkv,floor", _GROUPS_2_TO_7)
 def test_one_unmasked_hd128_row_at_a_group_of_2_to_7_matches_stock(
-        hq, hkv, kL, monkeypatch):
+        hq, hkv, floor, deep, _hd128_floors, monkeypatch):
     """A single-stream decode step at a group of 2 to 7 takes the kernel
     and matches stock SDPA."""
     stock = _stock_sdpa()
     monkeypatch.setattr(attn_hd512, "_orig_sdpa", stock)
-    monkeypatch.setattr(attn_hd512, "_GQA_MIN_KV_128_MASK", 4096)
+    kL = 17000 if deep else floor
     kq_, kk, kv_ = mx.random.split(mx.random.key(hq * 31 + hkv * 7 + kL), 3)
     q = mx.random.normal((1, hq, 1, 128), key=kq_).astype(mx.bfloat16)
     k = mx.random.normal((1, hkv, kL, 128), key=kk).astype(mx.bfloat16)
@@ -355,7 +369,43 @@ def test_one_unmasked_hd128_row_at_a_group_of_2_to_7_matches_stock(
     assert grew == ["gqa_decode"], grew
     want = stock(q, k, v, scale=128**-0.5, mask=None)
     err = mx.abs(out.astype(mx.float32) - want.astype(mx.float32)).max().item()
-    assert err < 2e-2, f"{hq}/{hkv} kL={kL} err={err}"
+    assert err < 2e-3, f"{hq}/{hkv} kL={kL} err={err}"
+
+
+@contextlib.contextmanager
+def _on_the_cpu():
+    """The CPU as the default device, as ``gmlx run --stream-cpu`` sets it,
+    and the device before it back after."""
+    prev = mx.default_device()
+    mx.set_default_device(mx.cpu)
+    try:
+        yield
+    finally:
+        mx.set_default_device(prev)
+
+
+@pytest.mark.parametrize("hq,hkv,hd,kL,sinks", [
+    (32, 8, 128, 4096, False),   # a group of 4 from its floor
+    (32, 4, 128, 1024, False),   # a group of 8 from its floor
+    (64, 8, 64, 4096, True),     # head dim 64 with sinks, as gpt-oss
+], ids=["hd128-g4", "hd128-g8", "hd64-sinks"])
+def test_a_decode_on_the_cpu_device_takes_no_kq_route(
+        hq, hkv, hd, kL, sinks, _hd128_floors, monkeypatch):
+    """The kq ops have no CPU kernel and refuse a CPU stream only at eval,
+    past the wrapper's fallback. A decode step on the CPU device goes to
+    stock and evaluates."""
+    monkeypatch.setattr(attn_hd512, "_orig_sdpa", _stock_sdpa())
+    monkeypatch.setattr(attn_hd512, "_GQA_MIN_KV", 4096)
+    with _on_the_cpu():
+        kq_, kk, kv_ = mx.random.split(mx.random.key(hq + hd + kL), 3)
+        q = mx.random.normal((1, hq, 1, hd), key=kq_).astype(mx.bfloat16)
+        k = mx.random.normal((1, hkv, kL, hd), key=kk).astype(mx.bfloat16)
+        v = mx.random.normal((1, hkv, kL, hd), key=kv_).astype(mx.bfloat16)
+        kw = {"sinks": mx.zeros((hq,), dtype=mx.bfloat16)} if sinks else {}
+        out, grew = _routed(q, k, v, None, **kw)
+        mx.eval(out)
+    assert grew == ["stock"], grew
+    assert out.shape == (1, hq, 1, hd)
 
 
 def test_gqa_decode_hd128_group_10_needs_the_wide_probe(monkeypatch):
@@ -415,14 +465,12 @@ _NEEDS_STARTS = pytest.mark.skipif(
 
 
 @_NEEDS_STARTS
-def test_gqa_decode_hd128_under_a_batch_mask_from_its_floor(monkeypatch):
+def test_gqa_decode_hd128_under_a_batch_mask_from_its_floor(_hd128_floors):
     # Under a batch cache's decode mask, a group of 2 to 8 at any batch
     # takes kq.sdpa_decode_gqa from GMLX_GQA_SDPA_MINKV128_MASK keys, and
-    # one row with a group of 8 from GMLX_GQA_SDPA_MINKV128, as with no
-    # mask. A group of 16 stays stock.
-    monkeypatch.setattr(attn_hd512, "_GQA_MIN_KV_128", 1024)
-    monkeypatch.setattr(attn_hd512, "_GQA_MIN_KV_128_MASK", 4096)
-
+    # one row from the floor of its group with no mask: a group of 8 from
+    # GMLX_GQA_SDPA_MINKV128, 5 to 7 from GMLX_GQA_SDPA_MINKV128_MID. A
+    # group of 16 stays stock.
     def elig(hq, hkv, kL, pads):
         q, k, v, mask = _served_step(len(pads), hq, hkv, kL, pads)
         return attn_hd512._gqa_decode_eligible(q, k, v, mask)
@@ -434,6 +482,10 @@ def test_gqa_decode_hd128_under_a_batch_mask_from_its_floor(monkeypatch):
     assert elig(32, 4, 1024, [0])
     assert not elig(32, 4, 4095, [0, 900])
     assert elig(32, 4, 4096, [0, 900])
+    assert elig(40, 8, 2048, [0])
+    assert not elig(40, 8, 2047, [0])
+    assert not elig(40, 8, 4095, [0, 900])
+    assert elig(40, 8, 4096, [0, 900])
     assert not elig(32, 2, 8192, [0])
 
 
@@ -491,6 +543,8 @@ def test_a_mask_without_recorded_starts_or_with_a_window_stays_stock(monkeypatch
 
     monkeypatch.setattr(attn_hd512, "_orig_sdpa", _stock_sdpa())
     monkeypatch.setattr(attn_hd512, "_GQA_MIN_KV_128_MASK", 4096)
+    # A stand-in for the Metal kernel, so the route runs on either device.
+    monkeypatch.setattr(attn_hd512, "_on_gpu", lambda kw: True)
     monkeypatch.setattr(attn_hd512, "mlx_kquant", type("KQ", (), {
         "sdpa_decode_gqa": staticmethod(lambda q, k, v, scale, **kw: q)}))
     pads = [0, 900]
