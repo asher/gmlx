@@ -86,7 +86,7 @@ def phases(monkeypatch):
     import gmlx.serve.cb_phase as cb_phase
 
     for k in ("MLX_MAX_OPS_PER_BUFFER", "MLX_MAX_MB_PER_BUFFER",
-              "GMLX_CB_PHASE", "GMLX_CB_FINE_DECODE"):
+              "GMLX_CB_PHASE", "GMLX_CB_FINE_DECODE", "GMLX_CB_BESIDE_MB"):
         monkeypatch.delenv(k, raising=False)
     monkeypatch.setitem(cb_phase._state, "kq", None)
     monkeypatch.setitem(cb_phase._state, "lifted", False)

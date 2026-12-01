@@ -26,8 +26,8 @@ def fake_kq(monkeypatch):
         # setenv first, so teardown also drops a key the test sets.
         monkeypatch.setenv(k, "")
         monkeypatch.delenv(k)
-    monkeypatch.delenv("GMLX_CB_FINE_DECODE", raising=False)
-    monkeypatch.delenv("GMLX_SPEC_CB_FINE", raising=False)
+    for k in ("GMLX_CB_FINE_DECODE", "GMLX_SPEC_CB_FINE", "GMLX_CB_BESIDE_MB"):
+        monkeypatch.delenv(k, raising=False)
     return cb_fake.install(monkeypatch, cb_phase)
 
 
@@ -437,7 +437,8 @@ def test_a_reply_the_collector_ends_inside_the_decode_lock_hangs_nothing(where):
     roots = [os.path.dirname(cb_fake.__file__),
              os.path.dirname(os.path.dirname(os.path.dirname(cb_phase.__file__)))]
     env = {k: v for k, v in os.environ.items() if k not in _HOLDS
-           and k not in ("GMLX_CB_FINE_DECODE", "GMLX_SPEC_CB_FINE")}
+           and k not in ("GMLX_CB_FINE_DECODE", "GMLX_SPEC_CB_FINE",
+                         "GMLX_CB_BESIDE_MB")}
     env["PYTHONPATH"] = os.pathsep.join(
         roots + [p for p in [env.get("PYTHONPATH")] if p])
     try:
@@ -455,7 +456,7 @@ def test_a_reply_the_collector_ends_inside_the_decode_lock_hangs_nothing(where):
 def test_a_prefill_beside_a_decode_keeps_its_buffers_bounded(fake_kq):
     """Beside another engine's decode, a prefill of a model in RAM takes
     the decode ops count with buffers of at most BESIDE_DECODE_MB; with no
-    size cap a deep prefill failed with a GPU timeout."""
+    size cap a deep prefill's transients grew 48 GiB over FINE."""
     import gmlx.serve.cb_phase as cb_phase
 
     decoding, done = threading.Event(), threading.Event()
@@ -500,6 +501,42 @@ def test_a_streamed_prefill_beside_a_decode_keeps_its_prefill_caps(
         assert decoding.wait(timeout=60)
         cb_phase.flip("prefill", _model(True))
         assert fake_kq.writes[-1] == cb_phase.STREAMED_PREFILL == (100, 100)
+    finally:
+        done.set()
+        other.join(timeout=60)
+        cb_phase.clear_thread()
+
+
+def test_the_beside_switch_sets_the_size_cap_at_each_prefill_step(
+        monkeypatch, fake_kq):
+    """GMLX_CB_BESIDE_MB sets the size cap of a prefill beside a decode,
+    read at each step, so a change between steps holds at the next one. A
+    value that is not a positive whole number keeps BESIDE_DECODE_MB."""
+    import gmlx.serve.cb_phase as cb_phase
+
+    decoding, done = threading.Event(), threading.Event()
+
+    def engine():
+        cb_phase.flip("decode", _model(False))
+        decoding.set()
+        done.wait(timeout=60)
+        cb_phase.clear_thread()
+
+    other = threading.Thread(target=engine)
+    other.start()
+    try:
+        assert decoding.wait(timeout=60)
+        model, seen = _model(False), []
+        for value in ("512", "1024", "0", "big", None):
+            if value is None:
+                monkeypatch.delenv("GMLX_CB_BESIDE_MB")
+            else:
+                monkeypatch.setenv("GMLX_CB_BESIDE_MB", value)
+            cb_phase.flip("prefill", model)
+            seen.append(fake_kq.get_cb_caps())
+        ops, mb = cb_phase.RAM_DECODE[0], cb_phase.BESIDE_DECODE_MB
+        assert seen == [(ops, 512), (ops, 1024), (ops, mb), (ops, mb),
+                        (ops, mb)]
     finally:
         done.set()
         other.join(timeout=60)

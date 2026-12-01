@@ -285,6 +285,7 @@ fusions.
 | `GMLX_HY4_IMAGE_POS_1D=1` | Rotate Hy4-flash image slots at their slot index, as llama.cpp does, instead of the reference's (t, h, w) positions. |
 | `GMLX_CB_PHASE=0` | Disable the per-phase command-buffer caps (same output, slower decode). `MLX_MAX_OPS_PER_BUFFER` or `MLX_MAX_MB_PER_BUFFER` set by hand holds in every phase. |
 | `GMLX_CB_FINE_DECODE=1` | Decode a model in memory on 50 ops per command buffer, not 400, with no size cap, and its prefill beside a decode on 50 ops. Streamed models keep theirs. |
+| `GMLX_CB_BESIDE_MB=<mb>` | Most MB per command buffer of a prefill of a model in memory beside another engine's decode. The default is `128`. Read at each prefill step. |
 | `GMLX_NATIVE_FP` | MXFP4 and NVFP4 layout. `auto`, the default, keeps the file bytes as `wire` does, and `packed` copies MoE experts into MLX's layout. |
 | `GMLX_BATCH_INVARIANT=1` | Run small float `nn.Linear` layers on a row-count-invariant kernel. Raw-array routers, router calls under 64 rows and training are not covered. |
 | `GMLX_BATCH_INVARIANT_MAX_OUT` | Most outputs of a float projection that the batch-invariant kernel takes. The default is `512`. |
