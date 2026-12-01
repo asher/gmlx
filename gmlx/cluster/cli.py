@@ -459,9 +459,9 @@ def _wait(a, home, ccfg) -> int:
                   file=sys.stderr)
             return 1
         if lst.port_taken:
-            print(f"Port {port} is in use on this Mac. If gmlx serve holds it, this pairing "
-                  "goes through that server. If another program holds it, press Ctrl-C "
-                  "and run again with --port.")
+            print(f"Port {port} is in use on this Mac. If gmlx holds it, this pairing goes "
+                  "through it. If another program holds it, press Ctrl-C and run again "
+                  "with --port.")
     print(f"pairing code: {code}")
     print(f"On the other Mac, run: gmlx cluster pair {code}")
     adv = None if handed else _offer(lst, home, ccfg, name)
