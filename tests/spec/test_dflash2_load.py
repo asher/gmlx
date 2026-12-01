@@ -113,6 +113,19 @@ def test_remap_covers_every_dflash2_param_exactly():
     assert "candidate_selector.predecessor_codebook.weight" in meta
 
 
+def test_a_token_norm_is_mapped_and_built_when_the_file_has_one():
+    """The Inkling 2 DFlash 2 drafter norms its embedded block tokens
+    (token_embd_norm); the remap and the drafter tree carry it only then."""
+    arrays, kq = _skeleton()
+    arrays["token_embd_norm.weight"] = None
+    weights, _, _ = remap_dflash_arrays(arrays, kq, "dflash2")
+    config, _ = _dflash_config_from_meta("d.gguf", _meta(), _target_dict(),
+                                         "dflash2", arrays=arrays)
+    params = {k for k, _ in tree_flatten(DFlash2Drafter(config).parameters())}
+    assert config.token_norm and "token_norm.weight" in params
+    assert {k for k in weights if not k.endswith(".scales")} == params
+
+
 def test_remap_is_closed_per_container():
     arrays, kq = _skeleton()
     with pytest.raises(RuntimeError, match="unknown tensor"):
@@ -167,6 +180,20 @@ def test_dflash2_takes_its_measured_block(monkeypatch):
     assert config.runtime_block_size == 4
 
 
+def test_the_inkling2_dflash2_drafter_drafts_its_trained_block():
+    """Inkling 2's DFlash 2 drafter has no measured block entry, so it
+    drafts its trained 8. Its header declares Inkling 2 Mini."""
+    arrays, _ = _skeleton()
+    assert not {"inkling-2-mini", "inkling-2"} & set(mtp_load._DRAFTER_BLOCK_BY_ID)
+    meta = _meta(**{"general.base_model.count": 1,
+                    "general.base_model.0.name": "Inkling 2 Mini"})
+    config, _ = _dflash_config_from_meta(
+        "d.gguf", meta, _target_dict(model_type="inkling2", layer_visits=list(range(4))),
+        "dflash2", arrays=arrays)
+    assert config.runtime_block_size is None
+    assert config.block_size == 8 and config.native_block_size == 8
+
+
 @pytest.mark.parametrize("layers", [[0, 2], [1, 5], [3, 1], [1, 1]])
 def test_config_rejects_out_of_range_or_unordered_layers(layers):
     arrays, _ = _skeleton()
@@ -193,9 +220,34 @@ def test_config_checks_hidden_vocab_and_family():
     for family in ("qwen3_5", "qwen3_5_text", "muse_glimmer"):
         _dflash_config_from_meta("d.gguf", _meta(), _target_dict(model_type=family),
                                  "dflash2", arrays=arrays)
+    _dflash_config_from_meta(
+        "d.gguf", _meta(), _target_dict(model_type="inkling2",
+                                        layer_visits=list(range(4))),
+        "dflash2", arrays=arrays)
     for family in ("muse_glimmer", "gemma4_text"):
         _dflash_config_from_meta("d.gguf", _meta(), _target_dict(model_type=family),
                                  "dflash", arrays=arrays)
+
+
+def test_inkling2_target_taps_visit_inputs_over_the_unpadded_vocab():
+    """A DFlash 2 drafter on Inkling 2 keeps the visit-input tap ids (the
+    last is the normed final hidden), drafts over the unpadded vocabulary
+    the selector tables cover, and reads the score softcap order."""
+    arrays, _ = _skeleton()
+    target = _target_dict(model_type="inkling2", layer_visits=list(range(6)),
+                          vocab_size=VOCAB + 6, unpadded_vocab_size=VOCAB,
+                          final_logit_softcapping=30.0)
+    meta = _meta(**{"dflash.target_layers": [1, 3, 6],
+                    "dflash.selector_softcap_after_correction": True})
+    config, ids = _dflash_config_from_meta(
+        "d.gguf", meta, target, "dflash2", arrays=arrays,
+        shapes={"selector_predecessor.weight": [RANK, VOCAB]})
+    assert ids == (1, 3, 6) and config.num_target_layers == 6
+    assert config.vocab_size == VOCAB and config.padded_vocab_size == VOCAB + 6
+    assert config.selector_softcap_post and config.markov_rank == 0
+    plain, _ = _dflash_config_from_meta("d.gguf", _meta(), _target_dict(),
+                                        "dflash2", arrays=arrays)
+    assert not plain.selector_softcap_post
 
 
 def test_drafter_header_wins_the_logit_tail():

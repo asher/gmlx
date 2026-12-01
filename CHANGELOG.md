@@ -6,6 +6,8 @@ adhere to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.5.9] - 2026-12-01
+
 ### Added
 
 - SenseNova-Loop-9B GGUFs run, with image input through its mmproj,
@@ -13,6 +15,23 @@ adhere to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   `gmlx train` or llama.cpp.
 - Hy4 drafts with Tencent's DFly2 drafter, from `--draft-gguf` or the
   model's folder, when the drafter fits beside the experts in memory.
+
+### Changed
+
+- gmlx is now licensed under the Apache License 2.0 instead of the Business
+  Source License 1.1.
+- Qwen3.8-Flash-Next verify steps take less GPU time.
+- Qwen3.8-Flash-Next drafts faster with its DFlash 2 drafter, which attends
+  over its key ring in place instead of copying the rows it reads.
+- Qwen3.8-Flash-Next cuts fewer DFlash 2 draft rows before the verify
+  (`GMLX_DFLASH_ROW_FLOOR` default 0.3, was 0.5), which decodes faster.
+- Qwen3.8-Flash-Next decodes faster with its DFlash 2 or MTP drafter: a verify
+  goes to the GPU as it is built. `GMLX_SPEC_VERIFY_BOUND=0` turns it off.
+- Hy4 verifies a speculative block of 2 to 7 tokens about 0.9 ms faster, and
+  batched decode of 2 to 8 streams takes the same faster indexer path.
+- `gmlx pull inkling-2-mini` downloads the DFlash 2 drafter in place of the
+  DSpark one, and serve pairs DFlash 2 when both are on disk: replies come faster.
+- Requires mlx-kquant 0.5.17.
 
 ### Fixed
 
@@ -28,26 +47,9 @@ adhere to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - A chat request with `enable_thinking: false`, as a field or in
   `chat_template_kwargs`, turns thinking off on Hy4 and Kimi, where it still
   reasoned.
-
-### Changed
-
-- gmlx is now licensed under the Apache License 2.0 instead of the Business
-  Source License 1.1.
-- Qwen3.8-Flash-Next verify steps take less GPU time.
-- Qwen3.8-Flash-Next drafts faster with its DFlash 2 drafter, which attends
-  over its key ring in place instead of copying the rows it reads.
-- Qwen3.8-Flash-Next cuts fewer DFlash 2 draft rows before the verify
-  (`GMLX_DFLASH_ROW_FLOOR` default 0.3, was 0.5), which decodes faster.
-- Qwen3.8-Flash-Next decodes faster with its DFlash 2 or MTP drafter: a verify
-  goes to the GPU as it is built. `GMLX_SPEC_VERIFY_BOUND=0` turns it off.
-- Hy4 verifies a speculative block of 2 to 7 tokens about 0.9 ms faster, and
-  batched decode of 2 to 8 streams takes the same faster indexer path.
-- Requires mlx-kquant 0.5.16.
-
-### Fixed
-
 - Unloading a Qwen3.8-Flash-Next or Inkling-2-Mini model frees its recorded
   layer graphs, which kept the model's weights in memory.
+- The Inkling 2 Mini DFlash 2 drafter GGUF now loads and drafts.
 
 ## [0.5.8] - 2026-11-25
 

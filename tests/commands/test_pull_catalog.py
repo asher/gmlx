@@ -1064,45 +1064,71 @@ def test_a_live_plan_downloads_the_files_main_holds_now():
         catalog.live_plan(plan, no_drafter.get)
 
 
-def test_inkling_drafter_fit_counts_the_head_copies():
-    """The Inkling 2 drafter builds 4-bit copies of its folded head and of
-    the target's head beyond its file, so its add-on prices both; the
-    download size stays the file."""
+INKLING_DRAFTER = ("maternion/Inkling-2-Mini-DFlash2-GGUF", "Inkling-2-Mini-DFlash2-Draft-Q8_0.gguf",
+                   "99bde2f1a9da85b636037de946040c4c98623f08")
+
+
+def _listing(repos: dict, pinned: dict):
+    """A live listing: ``repos[repo]`` at main, ``pinned[(repo, rev)]`` at a
+    commit, None for a repo it has no entry for."""
+    def listing(repo, revision="main"):
+        return repos.get(repo) if revision == "main" else pinned.get((repo, revision))
+    return listing
+
+
+def test_inkling_pulls_its_dflash2_drafter_at_the_pinned_commit():
+    """Inkling's drafter is the DFlash 2 file at the commit it was measured
+    at: the ref names that commit, the live check lists the drafter there
+    and not at main, and the add-on prices the file alone (the drafter
+    builds nothing at bind)."""
+    repo, file, rev = INKLING_DRAFTER
     m = catalog.model("inkling-2-mini")
     d = m.drafter
-    # Rank 256 and hidden 2304 over the 200058 drawn rows: 4-bit weights
-    # with a bf16 scale and bias per 64 columns.
-    assert d.derived_bytes == 200058 * (256 // 2 + 256 // 16
-                                        + 2304 // 2 + 2304 // 16)
+    assert (d.kind, d.repo, d.file, d.revision) == ("dflash2", repo, file, rev)
+    assert re.fullmatch(r"[0-9a-f]{40}", d.revision)
+    assert d.derived_bytes == 0
     assert (catalog.addon_bytes(m, False, True)
-            == d.bytes + d.derived_bytes + (m.asr.bytes if m.asr else 0))
+            == d.bytes + (m.asr.bytes if m.asr else 0))
+    bal = next(r for r in m.rungs if r.tier == "balanced")
+    plan = catalog.PullPlan(m, bal, False, True, False)
+    assert catalog.plan_refs(plan)[-1] == f"hf:{repo}/{file}@{rev}"
+    ref = remote.parse_ref(catalog.plan_refs(plan)[-1])
+    assert (ref.repo, ref.path_in_repo, ref.revision) == (repo, file, rev)
+    main = {"unsloth/Inkling-2-Mini-GGUF": {bal.path: bal.bytes}, repo: {}}
+    live = catalog.live_plan(plan, _listing(main, {(repo, rev): {file: G(0.6)}}))
+    assert live.model.drafter.bytes == G(0.6)
+    with pytest.raises(catalog.GoneFromRepo, match=f"{repo} has no {file} at {rev[:8]}"):
+        catalog.live_plan(plan, _listing({**main, repo: {file: G(0.6)}}, {(repo, rev): {}}))
 
 
 def test_a_tier_from_another_repo_pulls_and_pairs_from_there(tmp_path):
     """Inkling's fastest tier is bartowski's Q4_0: the model file comes
-    from that repo and lands in its folder, the projector and drafter come
-    from Unsloth's, and registration pairs them across the two."""
+    from that repo and lands in its folder, the projector comes from
+    Unsloth's and the drafter from its own repo, and registration pairs
+    them across the three."""
     m = catalog.model("inkling-2-mini")
     fast = next(r for r in m.rungs if r.tier == "fastest")
     assert (fast.quant, fast.repo) == ("Q4_0", "bartowski/Inkling-2-Mini-GGUF")
     assert all(r.repo == "" for r in m.rungs if r is not fast)
     plan = catalog.PullPlan(m, fast, True, True, False)
+    repo, file, rev = INKLING_DRAFTER
     assert catalog.plan_refs(plan) == [
         "hf:bartowski/Inkling-2-Mini-GGUF/Inkling-2-Mini-Q4_0.gguf",
         "hf:unsloth/Inkling-2-Mini-GGUF/mmproj-BF16.gguf",
-        "hf:unsloth/Inkling-2-Mini-GGUF/dspark-Inkling-2-Mini-Q8_0.gguf"]
+        f"hf:{repo}/{file}@{rev}"]
     base = str(tmp_path)
     (model_path, pairs), = catalog.plan_pairs(plan, base, True).items()
     assert model_path == os.path.join(base, "bartowski__Inkling-2-Mini-GGUF",
                                       "Inkling-2-Mini-Q4_0.gguf")
     assert pairs["mmproj"] == os.path.join(base, "unsloth__Inkling-2-Mini-GGUF", "mmproj-BF16.gguf")
+    assert pairs["draft_gguf"] == os.path.join(base, repo.replace("/", "__"), file)
     # The live listing of the file is the other repo's, the projector's the entry's.
     repos = {"bartowski/Inkling-2-Mini-GGUF": {"Inkling-2-Mini-Q4_0.gguf": G(14.5)},
-             "unsloth/Inkling-2-Mini-GGUF": {"mmproj-BF16.gguf": G(0.7),
-                                             "dspark-Inkling-2-Mini-Q8_0.gguf": G(0.5)}}
-    live = catalog.live_plan(plan, repos.get)
+             "unsloth/Inkling-2-Mini-GGUF": {"mmproj-BF16.gguf": G(0.7)}}
+    pinned = {(repo, rev): {file: G(0.5)}}
+    live = catalog.live_plan(plan, _listing(repos, pinned))
     assert live.rung.bytes == G(14.5) and live.rung.repo == fast.repo
     assert live.model.mmproj_bytes == G(0.7)
     gone = {**repos, "bartowski/Inkling-2-Mini-GGUF": {}}
     with pytest.raises(catalog.GoneFromRepo, match="bartowski/Inkling-2-Mini-GGUF has no Q4_0"):
-        catalog.live_plan(plan, gone.get)
+        catalog.live_plan(plan, _listing(gone, pinned))

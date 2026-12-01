@@ -1173,6 +1173,7 @@ _DFLASH2_ROOT = {
     "selector_hidden": "candidate_selector.hidden_projection.weight",
     "selector_predecessor": "candidate_selector.predecessor_codebook.weight",
     "selector_successor": "candidate_selector.successor_codebook.weight",
+    "token_embd_norm": "token_norm.weight",
 }
 # DSpark on the DFlash backbone: the bigram and confidence heads, and the
 # noise-level embedding of a log-SNR-conditioned drafter. ``conf_proj`` is
@@ -1375,9 +1376,13 @@ def _dflash_config_from_meta(
             f"tokenizer.ggml.mask_token_id missing - re-run the converter"
         )
     inkling2 = container == "dflash_dspark_inkling2"
-    if inkling2:
+    # Any drafter on an Inkling 2 target taps layer-visit inputs and drafts
+    # over the unpadded vocabulary; the DSpark head checks stay DSpark's.
+    inkling_target = inkling2 or family == "inkling2"
+    if inkling_target:
         # Layer-visit inputs, as the Inkling 2 capture seam takes them;
-        # index len(layer_visits) is the normed final hidden state.
+        # index len(layer_visits) is the normed final hidden state. The
+        # Inkling 2 DSpark and DFlash 2 GGUFs both write [5, 23, 41, 48].
         layer_ids = tuple(int(i) for i in layers)
         n_target_layers = len(target_config_dict.get("layer_visits") or ())
         top = n_target_layers
@@ -1393,7 +1398,7 @@ def _dflash_config_from_meta(
     ):
         raise ValueError(
             f"{draft_gguf_path}: dflash.target_layers {layers} must be "
-            f"strictly increasing and within [{0 if inkling2 else 1}, "
+            f"strictly increasing and within [{0 if inkling_target else 1}, "
             f"{n_target_layers}]"
         )
     hidden = int(target_config_dict["hidden_size"])
@@ -1406,7 +1411,7 @@ def _dflash_config_from_meta(
     vocab = int(target_config_dict["vocab_size"])
     padded_vocab = None
     mainline = inkling2 and "markov_w2.weight" in arrays
-    if inkling2:
+    if inkling_target:
         # Drafts are drawn over the unpadded vocabulary; the head keeps the
         # padded rows, and so does the Unsloth layout's markov table.
         padded_vocab = vocab
@@ -1528,6 +1533,8 @@ def _dflash_config_from_meta(
         conv_group_size=int(meta.get("dflash.conv_group_size") or 0),
         selector_rank=int(meta.get("dflash.selector_rank") or 0),
         selector_top_k=int(meta.get("dflash.selector_top_k") or 0),
+        selector_softcap_post=bool(
+            meta.get("dflash.selector_softcap_after_correction") or False),
         markov_rank=markov_rank,
         confidence_head=confidence,
         log_snr_range=snr_range,
@@ -1535,6 +1542,9 @@ def _dflash_config_from_meta(
         padded_vocab_size=padded_vocab,
         inkling2_mainline=mainline,
         attention_sinks=any(n.endswith(".attn_sinks.weight") for n in arrays),
+        # DSpark's mask-block embedding takes no token norm (llama.cpp).
+        token_norm=(container == "dflash2"
+                    and "token_embd_norm.weight" in arrays),
         **(_lilicorr_head_keys(draft_gguf_path, meta)
            if container == "lilicorr" else {}),
     )
