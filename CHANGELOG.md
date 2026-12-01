@@ -36,6 +36,8 @@ adhere to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   model on no audio and embeddings refused it as too short to embed.
 - Non-streamed chat requests with audio that holds no samples get a 400, where
   the model ran on an empty clip.
+- A chat model preload that waits on memory at startup is retried for up to
+  ten minutes, where it gave up and loaded on the first request.
 
 ### Changed
 
