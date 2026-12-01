@@ -314,6 +314,32 @@ def test_a_prefill_beside_a_decode_keeps_its_buffers_bounded(fake_kq):
         cb_phase.clear_thread()
 
 
+def test_a_streamed_prefill_beside_a_decode_keeps_its_prefill_caps(
+        fake_kq, distinct_prefill):
+    """Beside another engine's decode, a streamed model prefills on
+    STREAMED_PREFILL, as it does alone, not on its decode caps."""
+    import gmlx.serve.cb_phase as cb_phase
+
+    decoding, done = threading.Event(), threading.Event()
+
+    def engine():
+        cb_phase.flip("decode", _model(False))
+        decoding.set()
+        done.wait(timeout=60)
+        cb_phase.clear_thread()
+
+    other = threading.Thread(target=engine)
+    other.start()
+    try:
+        assert decoding.wait(timeout=60)
+        cb_phase.flip("prefill", _model(True))
+        assert fake_kq.writes[-1] == cb_phase.STREAMED_PREFILL == (100, 100)
+    finally:
+        done.set()
+        other.join(timeout=60)
+        cb_phase.clear_thread()
+
+
 def test_install_steps_wraps_generate_step_once(monkeypatch, fake_kq):
     lmgen = importlib.import_module("gmlx._vendor.mlx_lm.generate")
     spec = importlib.import_module("gmlx.spec.speculative")

@@ -277,8 +277,11 @@ def spec_rounds(on: bool, model=None) -> None:
 
 
 def beside_caps(model) -> tuple[int, int]:
-    """The caps of a prefill of ``model`` beside a decode: the ops count
-    of decode_caps(model), with buffers of at most BESIDE_DECODE_MB."""
+    """The caps of a prefill of ``model`` beside a decode: for a model in
+    RAM the ops count of decode_caps(model), with buffers of at most
+    BESIDE_DECODE_MB, and for a streamed model prefill_caps(model)."""
+    if _streamed(model):
+        return prefill_caps(model)
     ops, mb = decode_caps(model)
     return ops, min(mb, BESIDE_DECODE_MB)
 
