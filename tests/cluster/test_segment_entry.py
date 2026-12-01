@@ -248,7 +248,9 @@ def test_a_segment_is_in_its_decode_phase_only_while_a_row_is_in_flight(follower
     h = f.link.request(Op.CACHE_MAKE, model=mid, meta={"batch": False}).meta["handle"]
     assert thread not in cb_phase._state["decoders"]
     seg.segment.call(lambda: None, phase="decode")
-    f.link.request(Op.CACHE_FINALIZE, handle=h)
+    assert thread in cb_phase._state["decoders"]
+    # Another op on the live row keeps it there.
+    f.link.request(Op.CACHE_RESERVE, handle=h, meta={"tokens": 8})
     assert thread in cb_phase._state["decoders"]
     f.link.queue_free(h)
     assert f.link.stat().meta["segments"][0]["live"] == 0       # after the free
