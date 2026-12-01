@@ -6,8 +6,9 @@ run, ``gmlx serve`` exports its settings, ``--stream-cpu`` lifts the MLX
 command buffer caps, the umbrella replaces ``warnings.formatwarning``, and
 library entry points set the MLX default device, seed the RNG, set the
 memory, cache and wired limits and the mlx-kquant command buffer caps,
-global and the test thread's own, and rebind ``mx.set_wired_limit``. The
-caps come back with the test thread's phase and caps in
+global and the test thread's own, and rebind ``mx.set_wired_limit``,
+over the recorder of the limit MLX holds, which goes on at session start.
+The caps come back with the test thread's phase and caps in
 ``gmlx.serve.cb_phase``, since a flip to the caps a thread already holds
 sets nothing, with its record of the CLI's caps lift, and with the
 threads it counts in their decode phase, which set a prefill's caps.
@@ -159,6 +160,11 @@ def start_session() -> None:
         fn = getattr(mx, name)
         _setters[name] = fn
         setattr(mx, name, _record(name, fn))
+    # The recorder of each wired limit that reaches MLX goes on under
+    # ``mx.set_wired_limit`` at its module's import, as in a server, so
+    # every capture holds it: a first import inside a test would hand back
+    # the setter from before it, and the limit would read as never raised.
+    importlib.import_module("gmlx.stream.wired_limit")
     _setters["seed"] = mx.random.seed
     mx.random.seed = _record_seed(mx.random.seed)
     # Held here, since a test may stand a stub in for mlx_kquant.
