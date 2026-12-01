@@ -438,8 +438,9 @@ def test_a_served_hd128_decode_takes_the_kernel_with_the_masks_row_starts(
 @_NEEDS_STARTS
 def test_a_mask_without_recorded_starts_or_with_a_window_stays_stock(monkeypatch):
     """The kernel reads only row starts. The cache's own decode mask takes
-    it; the same mask built outside the cache, the cache's mask under a
-    sliding window, and the cache's mask with a window_size stay stock."""
+    it; the same mask built outside the cache and the cache's mask under a
+    sliding window stay stock. A window_size call is stock before any
+    route (test_a_sliding_window_takes_the_stock_op)."""
     from gmlx.cache.kv_cache import create_causal_mask
 
     monkeypatch.setattr(attn_hd512, "_orig_sdpa", _stock_sdpa())
@@ -454,7 +455,6 @@ def test_a_mask_without_recorded_starts_or_with_a_window_stays_stock(monkeypatch
     assert _routed(q, k, v, mask)[1] == ["gqa_decode"]
     assert _routed(q, k, v, built)[1] == ["stock"]
     assert _routed(q, k, v, windowed)[1] == ["stock"]
-    assert _routed(q, k, v, mask, window_size=2048)[1] == ["stock"]
 
 
 def test_gqa_wide_probe_caches_a_refusal(monkeypatch):
