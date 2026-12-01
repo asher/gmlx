@@ -160,6 +160,35 @@ def test_pair_waits_for_the_other_mac(make_node, monkeypatch, tmp_path, capsys):
     assert a.home.find("beta").node_id == b.home.node_id()
 
 
+@pytest.mark.parametrize("opens", [True, False], ids=["opens", "stays shut"])
+def test_the_pair_commands_note_is_there_before_its_port_opens(make_node, opens):
+    """A server that starts between the bind and the note waits for the
+    port. A port that stays shut takes the note back, and the note of
+    another command that holds the port stays."""
+    a = make_node("alpha")
+    port = 47123                        # no socket opens on it
+    seen = []
+
+    class Shut:
+        def __init__(self):
+            self.port = port
+
+        def start(self):
+            seen.append(a.home.pairing_holds(port))
+            return opens
+    expires = time.time() + 600
+    assert cli._bind(Shut(), a.home, expires) is opens
+    assert seen == [expires]
+    assert (a.home.pairing_holds(port) == expires) is opens
+    if opens:
+        return
+    other = os.getppid()
+    a.home.port_hold_file(port).write_text(json.dumps(
+        {"pid": other, "port": port, "expires": expires + 1}))
+    assert cli._bind(Shut(), a.home, expires) is False
+    assert a.home.pairing_holds(port) == expires + 1 == seen[-1]
+
+
 def test_a_waiting_pair_that_cannot_store_says_why_in_one_line(make_node, monkeypatch,
                                                                 tmp_path, capsys):
     a, b = make_node("alpha"), make_node("beta")

@@ -19,6 +19,7 @@ from gmlx.cluster.errors import ClusterLinkError, ClusterRemoteError, Status
 from gmlx.cluster.link import pair_with
 from gmlx.cluster.listener import LOOPBACK
 from gmlx.cluster.transport import TcpTransport
+from gmlx.process_start import process_start
 
 
 def test_a_new_code_is_ten_unambiguous_characters():
@@ -695,8 +696,9 @@ def test_find_id_matches_a_node_id_and_never_a_name(tmp_path):
 def test_a_waiting_commands_hold_of_its_port_lasts_while_it_runs_and_its_code_holds(
         tmp_path):
     """A server whose port is taken waits for it only while this note names
-    a live command whose code has not expired; a command that died, or a
-    code past its expiry and the grace, leaves it nothing to wait for."""
+    a live command whose code has not expired; a command that died, a
+    process that got its pid since, or a code past its expiry and the
+    grace, leaves it nothing to wait for."""
     home = pairing.ClusterHome(tmp_path)
     assert home.pairing_holds(8790) is None
     expires = time.time() + 600
@@ -714,3 +716,7 @@ def test_a_waiting_commands_hold_of_its_port_lasts_while_it_runs_and_its_code_ho
     home.hold_port(8790, expires)
     home.release_port(8790)
     assert not home.port_hold_file(8790).exists()
+    me = os.getpid()
+    home.port_hold_file(8790).write_text(json.dumps(
+        {"pid": me, "pid_start": process_start(me) + 1, "port": 8790, "expires": expires}))
+    assert home.pairing_holds(8790) is None

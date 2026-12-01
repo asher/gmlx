@@ -32,6 +32,8 @@ import time
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 
+from gmlx.process_start import process_start
+
 # Crockford base32: no I, L, O or U, so a code read aloud is not misread.
 CODE_ALPHABET = "0123456789ABCDEFGHJKMNPQRSTVWXYZ"
 CODE_LEN = 10
@@ -385,9 +387,11 @@ class ClusterHome:
                     return
 
     # The cluster port a waiting `gmlx cluster pair` listens on, one file a
-    # port: the command's pid and when its code expires. A server that finds
-    # its port taken reads it, and waits for the port only while it names a
-    # live command whose code has not expired.
+    # port: the command's pid, when that process started and when its code
+    # expires. A server that finds its port taken reads it, and waits for
+    # the port only while it names a live command whose code has not
+    # expired. The start time tells the command from a process that got its
+    # pid once it ended.
     def port_hold_file(self, port: int) -> Path:
         return self.path / f"pair-port-{int(port)}.json"
 
@@ -395,8 +399,10 @@ class ClusterHome:
         """Say that this process waits for a pairing on ``port`` until
         ``expires``."""
         self._ensure()
+        pid = os.getpid()
         _write_private(self.port_hold_file(port), json.dumps(
-            {"pid": os.getpid(), "port": int(port), "expires": float(expires)}) + "\n")
+            {"pid": pid, "pid_start": process_start(pid), "port": int(port),
+             "expires": float(expires)}) + "\n")
 
     def release_port(self, port: int) -> None:
         """Take back this process's :meth:`hold_port`, once it no longer
@@ -423,6 +429,11 @@ class ClusterHome:
             return None
         if expires + PORT_HOLD_GRACE_S < time.time() or not _alive(pid):
             return None
+        start = doc.get("pid_start")
+        if isinstance(start, int) and not isinstance(start, bool):
+            now = process_start(pid)
+            if now is not None and now != start:
+                return None             # another process got the pid
         return float(expires)
 
     # A pairing that `gmlx cluster pair` hands to a running listener, one

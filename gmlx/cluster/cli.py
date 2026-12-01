@@ -399,6 +399,24 @@ def _hold_port(home, port: int, expires: float) -> None:
         pass
 
 
+def _bind(lst, home, expires: float, *, retry: bool = False) -> bool:
+    """Open the cluster port with the note of :func:`_hold_port` written
+    first, so a server that starts between the two waits for the port
+    rather than run without its cluster, and take the note back when the
+    port stays shut. The note waits for the bind on port 0, which names
+    the port, and is never written over another command's live one."""
+    early = lst.port != 0 and home.pairing_holds(lst.port) is None
+    if early:
+        _hold_port(home, lst.port, expires)
+    if lst.start(retry=True) if retry else lst.start():
+        if not early:
+            _hold_port(home, lst.port, expires)
+        return True
+    if early:
+        home.release_port(lst.port)
+    return False
+
+
 def _wait(a, home, ccfg) -> int:
     from .link import Timeouts
     from .listener import Listener
@@ -419,10 +437,8 @@ def _wait(a, home, ccfg) -> int:
     # Armed before the port opens, so the other Mac can never connect
     # ahead of it.
     lst.expect_pairing(key, expires, name=alias)
-    handed = not lst.start()
-    if not handed:
-        _hold_port(home, lst.port, expires)
-    else:
+    handed = not _bind(lst, home, expires)
+    if handed:
         # A running listener on this Mac holds the port; hand it the pairing.
         try:
             home.write_pending(key, expires, name=alias)
@@ -451,18 +467,18 @@ def _wait(a, home, ccfg) -> int:
             got = None if _swept(doc, seen) else _outcome(home, doc)
             seen = doc if doc is not None else seen
             if got is None and doc is not None and "claimed" not in doc and take_over \
-                    and lst.start(retry=True):
+                    and _bind(lst, home, expires, retry=True):
                 # The listener that held the port is gone: take the code
                 # back and wait on the port here, unless a listener has
                 # claimed it since.
                 doc = home.withdraw_pending(key)
                 if doc is not None and "claimed" in doc:
                     lst.stop()
+                    home.release_port(lst.port)
                     take_over = False
                     got = _outcome(home, doc)
                     continue
                 handed = False
-                _hold_port(home, lst.port, expires)
                 print(f"Port {lst.port} is free again; this command waits on it now.")
                 adv = _offer(lst, home, ccfg, name)
     except KeyboardInterrupt:

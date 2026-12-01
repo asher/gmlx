@@ -25,7 +25,6 @@ import shutil
 import signal
 import socket
 import stat
-import struct
 import subprocess
 import sys
 import threading
@@ -37,6 +36,7 @@ from typing import Callable
 
 from gmlx import safe_path
 from gmlx.config import AGENT_RUN_SCRIPT, parse_size_bytes, target_label
+from gmlx.process_start import process_start as _process_start
 from gmlx.rlimit import low_limit_warning, raise_nofile_limit
 from gmlx.serve.session_paths import SESSION_CONNECTIONS_MAX, SOCKET_PATH_MAX
 
@@ -91,6 +91,7 @@ def web_origin(port: int) -> str:
     """The address of the browser app on Mac port ``port``, with no path."""
     return f"http://[{WEB_HOST}]:{port}"
 
+
 Say = Callable[[str], None]
 
 
@@ -104,10 +105,6 @@ def fwd_guest_sock(port: int) -> str:
 
 # Session locks and the session record
 
-# struct timeval on macOS, and room for one struct kinfo_proc (648 bytes
-# on arm64).
-_TIMEVAL = struct.Struct("@qi")
-_KINFO_PROC_MAX = 1024
 # How many times a launch opens its session lock when another launch keeps
 # removing the empty project folder before the open.
 _LOCK_TRIES = 5
@@ -378,29 +375,6 @@ def _launch_alive(record: dict) -> bool:
         return True
     now = _process_start(int(pid or 0))
     return now is None or now == start
-
-
-def _process_start(pid: int) -> int | None:
-    """When process ``pid`` started, in microseconds since the epoch, from
-    the kernel's process table. None when there is no such process or the
-    system cannot tell."""
-    import ctypes
-
-    try:
-        sysctl = ctypes.CDLL(None, use_errno=True).sysctl
-        # CTL_KERN, KERN_PROC, KERN_PROC_PID: one struct kinfo_proc, which
-        # starts with the process start time as a struct timeval.
-        mib = (ctypes.c_int * 4)(1, 14, 1, pid)
-        buf = ctypes.create_string_buffer(_KINFO_PROC_MAX)
-        size = ctypes.c_size_t(len(buf))
-        if sysctl(mib, 4, buf, ctypes.byref(size), None, ctypes.c_size_t(0)) != 0:
-            return None
-    except (OSError, AttributeError, TypeError, OverflowError):
-        return None
-    if size.value < _TIMEVAL.size:
-        return None                     # no such process
-    seconds, micros = _TIMEVAL.unpack_from(buf.raw)
-    return seconds * 1_000_000 + micros
 
 
 # The session folder
