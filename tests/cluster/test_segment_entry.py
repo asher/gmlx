@@ -688,15 +688,19 @@ def test_a_load_queued_behind_a_build_of_this_mac_says_so(follower, monkeypatch)
     monkeypatch.setattr(host_mod, "CONTINUE_EVERY_S", 0.05)
     seen = []
     f.pool._build_lock.acquire()
+    held = [True]
 
     def on_continue(state, nbytes):
+        # Only the test's own hold: a later CONTINUE can come while the
+        # load's build holds the lock.
         seen.append(state)
-        if f.pool._build_lock.locked():
+        if held[0]:
+            held[0] = False
             f.pool._build_lock.release()
     try:
         reply = _load(f, on_continue=on_continue)
     finally:
-        if f.pool._build_lock.locked() and not seen:
+        if held[0]:
             f.pool._build_lock.release()
     assert seen[0] == P.STATE_QUEUED and reply.model == 1
 
