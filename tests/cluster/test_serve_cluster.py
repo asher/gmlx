@@ -222,7 +222,8 @@ def test_a_stop_while_the_bound_server_looks_up_its_bridge_never_waits_for_it(
         paired, tmp_path, monkeypatch):
     """The lookup runs outside the node's lock and past the retries' end,
     so a stop meanwhile returns at once, and the advert the lookup leads
-    to once the node stopped is stopped there."""
+    to once the node stopped is stopped there. During the lookup the
+    status no longer says the server waits for its port."""
     _, b = paired
     _, pool, _ = make_pool(64, {})
     taken = _pairing_holds(b)
@@ -250,6 +251,8 @@ def test_a_stop_while_the_bound_server_looks_up_its_bridge_never_waits_for_it(
         b.listener = None
         b.home.release_port(taken.port)
         assert looking.wait(30)
+        # The listener runs: the status says so during the lookup.
+        assert node.listener.active and node.reason() is None
         stopper = threading.Thread(target=node.stop)
         stopper.start()
         stopper.join(30)

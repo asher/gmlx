@@ -92,6 +92,8 @@ class ServeNode:
         with self._lock:
             if self._stop.is_set():
                 return
+            # The listener runs: the status no longer says it waits.
+            self.waiting = None
             if self.splits is None:
                 self.splits = Splits(self.home, ccfg, name=self.name)
             if self.pool is not None:
@@ -106,7 +108,7 @@ class ServeNode:
         with self._lock:
             stopped = self._stop.is_set()
             if not stopped:
-                self.waiting, self.advert = None, advert
+                self.advert = advert
                 self.bound.set()
         if stopped:
             if advert is not None:
