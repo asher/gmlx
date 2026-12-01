@@ -8,9 +8,8 @@ adhere to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
-- SenseNova-Loop-9B GGUFs run, with image input through its mmproj,
-  speculative decoding on its built-in MTP head, and LoRA adapters from
-  `gmlx train` or llama.cpp.
+- SenseNova-Loop-9B GGUFs run, with image input, speculative decoding on
+  its MTP head and LoRA adapters.
 
 ### Changed
 
@@ -30,8 +29,7 @@ adhere to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 ### Fixed
 
 - Qwen3.5, Qwen3.6 and Qwen3.8-Flash-Next GGUFs from newer llama.cpp
-  converters, which merge `attn_qkv_gate` and `ssm_beta_alpha`, now load and
-  take LoRA adapters, including ones on the merged tensors.
+  converters load and take LoRA adapters, where the load failed.
 - Gemma 2 models batch concurrent requests of different lengths, where the
   batch failed or decoded wrong text, and a load no longer warns against it.
 - Gemma 2 models run with `--kv-bits` on the affine scheme, where the first
