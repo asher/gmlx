@@ -148,7 +148,7 @@ keeps running. `gmlx sync-models` removes such entries.
 | <a id="modelspin"></a>`pin` | `false` | Load at start and stay loaded. Only `POST /unload` unloads a pinned model. |
 | <a id="modelsttl_s"></a>`ttl_s` | `server.defaults.ttl_s` | Seconds without a request before the model unloads. `null` or `0` turns off the timeout. |
 | <a id="modelsstream"></a>`stream` | none | Run a model larger than memory. `experts` streams the routed experts from disk, `cpu` runs the whole model on the CPU. |
-| <a id="modelscluster"></a>`cluster` | `auto` | Split the model across [paired Macs](#cluster): `auto`, `never`, `always`, or a mapping that also pins the Macs and the cuts |
+| <a id="modelscluster"></a>`cluster` | `auto` | Split the model across [paired Macs](#cluster): `auto`, `never`, `always`, or a mapping that also sets the Macs and the cuts |
 
 Each drafter has its own default `speculative_width_cap`, which
 [Several requests at once](speculative-decoding.md#several-requests-at-once)

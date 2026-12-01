@@ -90,10 +90,11 @@ The KV of each layer is priced at the model's context, or at `--ctx`, for
 one request at a time, or `--width`. A paired Mac whose server is not
 running quotes no room, so its room is estimated from its RAM and the
 plan says so. A paired Mac makes room for its layers by unloading the
-models it holds that no request is using; [pin](config.md#modelspin) a
-model there to keep a split from unloading it. `--nodes` and `--cuts` pin the Macs and the cuts as a
-model's [`cluster`](config.md#modelscluster) key does, and plan a split
-even for a model that fits here.
+models it holds that no request is using; a model there with
+[`pin: true`](config.md#modelspin) stays loaded. `--nodes` and `--cuts`
+pin the Macs and the cuts as a model's
+[`cluster`](config.md#modelscluster) key does, and plan a split even for
+a model that fits here.
 
 ## Versions
 
@@ -145,12 +146,14 @@ memory, in this order:
 
 1. A model that fits this Mac loads here, and no other Mac is asked.
 2. A model with `stream:` set streams, as it does with no Mac paired.
-3. A model that does not fit splits over the paired Macs that answer:
-   a MoE whose experts would stream, before they stream, and a model
-   whose weights exceed this Mac's working budget, before the load is
-   refused and before any model here unloads for it. A model short only
-   of the memory free right now waits for room as it does with no Mac
-   paired. One line in the server log names the Macs and the cuts:
+3. A model that does not fit splits over the paired Macs that answer.
+   A model whose weights exceed this Mac's working budget splits before
+   any model here unloads for it, where a dense model would be refused
+   and a MoE would stream its experts. A MoE short only of the memory
+   free right now splits once the idle models here have unloaded, before
+   its experts would stream. A dense model short only of the memory free
+   right now waits for room as it does with no Mac paired. One line in
+   the server log names the Macs and the cuts:
 
    ```text
    cluster: Big-Model-Q4_K_M.gguf is split over studio, laptop, cut at layer 40
