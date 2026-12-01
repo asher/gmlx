@@ -49,6 +49,8 @@ adhere to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   (`GMLX_DFLASH_ROW_FLOOR` default 0.3, was 0.5), which decodes faster.
 - Qwen3.8-Flash-Next decodes faster with its DFlash 2 or MTP drafter: a verify
   goes to the GPU as it is built. `GMLX_SPEC_VERIFY_BOUND=0` turns it off.
+- Served models with grouped-query attention at head dim 128, such as Llama 3
+  class models, decode faster from 4096 tokens of context.
 
 ### Fixed
 

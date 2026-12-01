@@ -295,8 +295,9 @@ def test_gqa_decode_hd512_eligibility(monkeypatch):
 
 
 def test_gqa_decode_hd128_routes_flint_from_the_floor(monkeypatch):
-    # One row with a group of 8 at head_dim 128 takes kq.sdpa_decode_gqa at
-    # and above GMLX_GQA_SDPA_MINKV128; a group of 4 and a batch stay stock.
+    # With no mask, one row with a group of 8 at head_dim 128 takes
+    # kq.sdpa_decode_gqa at and above GMLX_GQA_SDPA_MINKV128; a group of 4
+    # and a batch stay stock.
     monkeypatch.setattr(attn_hd512, "_GQA_MIN_KV_128", 1024)
 
     def elig(hq, hkv, kL, b=1):
@@ -338,6 +339,122 @@ def test_gqa_decode_hd128_group_10_needs_the_wide_probe(monkeypatch):
     assert probes == [(mx.bfloat16, 128, 10)]
     fits = False
     assert not elig(80, 8, 65536)
+
+
+def _served_step(b, hq, hkv, kL, pads, window=None):
+    """One decode step of a served batch at head_dim 128: ``b`` rows
+    left-padded by ``pads`` in a BatchKVCache holding kL - 1 keys. Returns
+    the query, the keys and values after the step's append, and the mask
+    the model builds for the step. The padding holds values of 64, so an
+    output that reads any of it is far off."""
+    from gmlx.cache.attention import create_attention_mask
+    from gmlx.cache.kv_cache import BatchKVCache
+
+    kq_, kk, kv_ = mx.random.split(mx.random.key(b * 7919 + hq * 31 + kL), 3)
+    q = mx.random.normal((b, hq, 1, 128), key=kq_).astype(mx.bfloat16)
+    k = mx.random.normal((b, hkv, kL, 128), key=kk).astype(mx.bfloat16)
+    v = mx.random.normal((b, hkv, kL, 128), key=kv_).astype(mx.bfloat16)
+    pad = mx.arange(kL)[None, :] < mx.array(pads)[:, None]
+    v = mx.where(pad[:, None, :, None], mx.array(64.0, mx.bfloat16), v)
+    cache = BatchKVCache(left_padding=list(pads))
+    cache.update_and_fetch(k[:, :, :-1], v[:, :, :-1])
+    mask = create_attention_mask(mx.zeros((b, 1, 8)), cache, window_size=window)
+    keys, values = cache.update_and_fetch(k[:, :, -1:], v[:, :, -1:])
+    mx.eval(q, keys, values, mask)
+    return q, keys, values, mask
+
+
+_NEEDS_STARTS = pytest.mark.skipif(
+    not attn_hd512._GQA_STARTS, reason="mlx_kquant.sdpa_decode_gqa takes no row starts")
+
+
+@_NEEDS_STARTS
+def test_gqa_decode_hd128_under_a_batch_mask_from_its_floor(monkeypatch):
+    # Under a batch cache's decode mask, a group of 2 to 8 at any batch
+    # takes kq.sdpa_decode_gqa from GMLX_GQA_SDPA_MINKV128_MASK keys, and
+    # one row with a group of 8 from GMLX_GQA_SDPA_MINKV128, as with no
+    # mask. A group of 16 stays stock.
+    monkeypatch.setattr(attn_hd512, "_GQA_MIN_KV_128", 1024)
+    monkeypatch.setattr(attn_hd512, "_GQA_MIN_KV_128_MASK", 4096)
+
+    def elig(hq, hkv, kL, pads):
+        q, k, v, mask = _served_step(len(pads), hq, hkv, kL, pads)
+        return attn_hd512._gqa_decode_eligible(q, k, v, mask)
+
+    assert elig(32, 8, 4096, [0])
+    assert not elig(32, 8, 4095, [0])
+    assert elig(32, 8, 4096, [0, 900])
+    assert elig(32, 16, 4096, [300, 0])
+    assert elig(32, 4, 1024, [0])
+    assert not elig(32, 4, 4095, [0, 900])
+    assert elig(32, 4, 4096, [0, 900])
+    assert not elig(32, 2, 8192, [0])
+
+
+def _routed(q, k, v, mask, **kw):
+    """The wrapper's output for a head_dim 128 call, with the routes it
+    bumped."""
+    before = attn_hd512.route_counts()
+    out = attn_hd512._wrapped_sdpa(q, k, v, scale=128**-0.5, mask=mask, **kw)
+    after = attn_hd512.route_counts()
+    return out, [key[0] for key in after if after[key] > before.get(key, 0)]
+
+
+@_NEEDS_STARTS
+@pytest.mark.skipif(bool(os.environ.get("KQUANT_FORCE_CPU")),
+                    reason="mlx_kquant.sdpa_decode_gqa runs on the Metal device")
+@pytest.mark.parametrize("hq,hkv,pads", [
+    (32, 8, [0]), (32, 8, [0, 900]), (32, 4, [0]), (32, 4, [900, 0])])
+def test_a_served_hd128_decode_takes_the_kernel_with_the_masks_row_starts(
+        hq, hkv, pads, monkeypatch):
+    """Served decode passes the batch cache's bool mask, one row included.
+    A group of 4 (32/8) or 8 (32/4) takes kq.sdpa_decode_gqa with the
+    cache's left padding as the row starts, and matches stock under the
+    mask."""
+    import functools
+
+    stock = _stock_sdpa()
+    monkeypatch.setattr(attn_hd512, "_orig_sdpa", stock)
+    monkeypatch.setattr(attn_hd512, "_GQA_MIN_KV_128", 1024)
+    monkeypatch.setattr(attn_hd512, "_GQA_MIN_KV_128_MASK", 4096)
+    kq = attn_hd512.mlx_kquant
+    real, starts = kq.sdpa_decode_gqa, []
+
+    @functools.wraps(real)
+    def spy(*a, **kw):
+        starts.append(kw.get("starts"))
+        return real(*a, **kw)
+
+    monkeypatch.setattr(kq, "sdpa_decode_gqa", spy)
+    q, k, v, mask = _served_step(len(pads), hq, hkv, 4096, pads)
+    out, grew = _routed(q, k, v, mask)
+    assert grew == ["gqa_decode"], grew
+    assert [s.tolist() for s in starts] == [pads]
+    want = stock(q, k, v, scale=128**-0.5, mask=mask)
+    err = mx.abs(out.astype(mx.float32) - want.astype(mx.float32)).max().item()
+    assert err < 2e-2, f"{hq}/{hkv} pads={pads} err={err}"
+
+
+@_NEEDS_STARTS
+def test_a_mask_without_recorded_starts_or_with_a_window_stays_stock(monkeypatch):
+    """The kernel reads only row starts. The cache's own decode mask takes
+    it; the same mask built outside the cache, the cache's mask under a
+    sliding window, and the cache's mask with a window_size stay stock."""
+    from gmlx.cache.kv_cache import create_causal_mask
+
+    monkeypatch.setattr(attn_hd512, "_orig_sdpa", _stock_sdpa())
+    monkeypatch.setattr(attn_hd512, "_GQA_MIN_KV_128_MASK", 4096)
+    monkeypatch.setattr(attn_hd512, "mlx_kquant", type("KQ", (), {
+        "sdpa_decode_gqa": staticmethod(lambda q, k, v, scale, **kw: q)}))
+    pads = [0, 900]
+    q, k, v, mask = _served_step(2, 32, 8, 4096, pads)
+    windowed = _served_step(2, 32, 8, 4096, pads, window=2048)[3]
+    built = create_causal_mask(1, offset=4095, left_padding=mx.array(pads))
+    assert mx.array_equal(built, mask).item()
+    assert _routed(q, k, v, mask)[1] == ["gqa_decode"]
+    assert _routed(q, k, v, built)[1] == ["stock"]
+    assert _routed(q, k, v, windowed)[1] == ["stock"]
+    assert _routed(q, k, v, mask, window_size=2048)[1] == ["stock"]
 
 
 def test_gqa_wide_probe_caches_a_refusal(monkeypatch):

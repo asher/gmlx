@@ -2148,9 +2148,20 @@ class BatchKVCache(_BaseCache):
         return n
 
     def make_mask(self, N: int, return_array: bool = False, **kwargs):
-        return create_causal_mask(
+        mask = create_causal_mask(
             N, offset=self._idx, left_padding=self.left_padding, **kwargs
         )
+        # gmlx: a plain decode mask of even rows is causal over the left
+        # padding: record its row starts for the decode SDPA routes.
+        if (
+            N == 1
+            and self._row_ends is None
+            and not any(v is not None for v in kwargs.values())
+        ):
+            from .attention import _register_starts
+
+            _register_starts(mask, self.left_padding)
+        return mask
 
     def filter(self, batch_indices):
         """
