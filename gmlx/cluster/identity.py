@@ -22,6 +22,7 @@ import os
 import re
 import socket
 import subprocess
+import threading
 from pathlib import Path
 
 from .errors import Status
@@ -239,8 +240,10 @@ def gguf_identity(path: str) -> str:
 
 
 # The identities read by file_identity, by real path: (size, mtime, identity).
+# Read and evicted under _KNOWN_LOCK: the listener's threads read them too.
 _KNOWN: dict = {}
 _KNOWN_MOST = 64
+_KNOWN_LOCK = threading.Lock()
 
 
 def file_identity(path: str) -> str | None:
@@ -252,16 +255,19 @@ def file_identity(path: str) -> str | None:
         st = os.stat(real)
     except OSError:
         return None
-    known = _KNOWN.get(real)
+    with _KNOWN_LOCK:
+        known = _KNOWN.get(real)
     if known is not None and known[:2] == (st.st_size, st.st_mtime_ns):
         return known[2]
     try:
         got = gguf_identity(real)
     except Exception:  # noqa: BLE001 - a file that is no GGUF has none
         return None
-    if len(_KNOWN) >= _KNOWN_MOST:
-        _KNOWN.pop(next(iter(_KNOWN)))
-    _KNOWN[real] = (st.st_size, st.st_mtime_ns, got)
+    with _KNOWN_LOCK:
+        _KNOWN.pop(real, None)
+        while len(_KNOWN) >= _KNOWN_MOST:
+            _KNOWN.pop(next(iter(_KNOWN)))
+        _KNOWN[real] = (st.st_size, st.st_mtime_ns, got)
     return got
 
 
