@@ -100,7 +100,11 @@ _governor_states: weakref.WeakSet = weakref.WeakSet()
 # KQ_* keys mlx-kquant reads at each call. A key it reads once and keeps
 # is any other, so a key a new test sets fails the end-of-run check until
 # the kq source shows it is read at each call and it joins this set.
-_KQ_READ_EACH_CALL = frozenset({"KQ_GQA_NAX", "KQ_SWITCH_GEMM_MIN_ROWS"})
+# KQ_FUSED_DIRECT_ANY: kq_env_flag at each direct_reset of a fused record
+# (src/kquant_fused_graph.cpp), live while kq's env cache is off, which
+# conftest's _kq_env_reads_live sets after each test.
+_KQ_READ_EACH_CALL = frozenset({"KQ_GQA_NAX", "KQ_SWITCH_GEMM_MIN_ROWS",
+                                "KQ_FUSED_DIRECT_ANY"})
 # (test node id, key) for each other KQ_* key a test set, changed or
 # removed.
 KQ_TOUCHED: list = []

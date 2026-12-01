@@ -17,9 +17,9 @@ gmlx run model.gguf --bench-depths "0,4096" --speculative  # measure the gain
 Some GGUF files carry a [native head](glossary.md#native-head), a small
 extra layer that drafts tokens, as the Qwen3.5, Qwen3.6, Qwen3.8 and
 SenseNova Loop models do. `run` and `chat` turn speculation on for these without a flag. DeepSeek-V4,
-Qwen3.8-Flash-Next, Muse Glimmer and Nemotron 3.5 Super VL turn it on the
-same way when their companion drafter sits in the model's folder, or in an
-`MTP` folder inside or beside it. Nemotron 3.5 Bolt and MiniCPM-V 4.7 35B-A3B
+Qwen3.8-Flash-Next, Muse Glimmer, Hy4 and Nemotron 3.5 Super VL turn it on
+the same way when their companion drafter sits in the model's folder, or in
+an `MTP` folder inside or beside it. Nemotron 3.5 Bolt and MiniCPM-V 4.7 35B-A3B
 turn it on when their drafter repo, `<repo>-LiLiCorr-GGUF` or
 `<repo>-DSpark-gguf`, sits beside the model's repo. Other families, such as
 gemma-4 with its assistant drafter, need `--draft-gguf`.
@@ -116,7 +116,7 @@ before its token limit.
 |---------|-------------|
 | A native head on a dense Qwen model, the gemma-4 assistant drafter, and any family without a default of its own | 2 |
 | Any mixture-of-experts model | 1 |
-| The heads of Hy3, DeepSeek-V4, Muse Glimmer, Nemotron-H, Qwen3.8-Flash-Next and GLM-5.3-Flash, and every DFlash drafter | 1, which no setting raises |
+| The heads of Hy3, DeepSeek-V4, Muse Glimmer, Nemotron-H, Qwen3.8-Flash-Next and GLM-5.3-Flash, every DFlash drafter and the Hy4 DFly2 drafter | 1, which no setting raises |
 
 A DFlash drafter therefore drafts only for a request that decodes alone,
 and two or more requests decode without speculation. The native head of a
@@ -187,6 +187,25 @@ speculates on text turns. Its block is 16, but a round drafts 3 tokens,
 because longer drafts cost more than they gain. `--draft-block-size` sets
 another size. The 1B's drafter decodes slower than the 1B alone, so gmlx
 never pairs it. Pass it with `--draft-gguf` to try it.
+
+Hy4 drafts with Tencent's DFly2 drafter, which reads the cached keys of
+five of the target's own layers instead of keeping a cache of its own.
+Pass it with `--draft-gguf`, or keep it in the model's folder. A round
+drafts up to 6 tokens and ends the block where the product of the
+chances that the drafter's confidence head gives each draft falls under
+0.5. A drafter file with no confidence head ends it where the product of
+its pick probabilities falls under 0.3. With the head, the target
+verifies ahead of that cut as many drafts as the last round kept, and
+the drafter drafts only those. Code output gains the most. On
+chat prose the target accepts about one draft in four, and decode runs
+slower than without the drafter. The drafter and its head copy hold
+4.6 GB, which puts Hy4 past its stream budget on a 256 GB Mac. The experts
+stay in memory beside the drafter while the memory free now holds both,
+because streamed experts would be read once for every row a round
+verifies. When it holds only Hy4, a drafter in the folder is left out, and
+one that `--draft-gguf` names streams the experts.
+[When a MoE streams its experts](streaming.md#when-a-moe-streams-its-experts)
+has the lines each case prints.
 
 ## Context copy
 

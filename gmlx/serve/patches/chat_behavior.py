@@ -155,9 +155,35 @@ def _stash_template_kwargs(args, request, _processor):
                                        warn=_warn_thinking)
     from gmlx.tui.reasoning import (
         inkling_template,
+        map_enable_thinking,
+        normalize_template_kwargs,
         off_by_budget,
         thinking_switch_flag,
     )
+
+    # The request's or the server's enable_thinking, which mlx-vlm has
+    # already resolved onto args, spelled as the switch a template reads in
+    # its place (Hy4 reads only reasoning_effort). The request's value wins
+    # over every control but its own template kwargs; the server's fills a
+    # switch nothing else set.
+    if (request_switch or (server_switch and raw is None)) and isinstance(
+            getattr(args, "enable_thinking", None), bool):
+        req_kw = getattr(request, "chat_template_kwargs", None)
+        keep = (frozenset(normalize_template_kwargs(req_kw, template))
+                if isinstance(req_kw, dict) else frozenset())
+        merged = map_enable_thinking(merged, args.enable_thinking, template,
+                                     keep=keep, override=request_switch)
+    # The request's own chat_template_kwargs enable_thinking (the vLLM and
+    # OpenAI client spelling) is spelled the same way, over every other
+    # control. A switch those kwargs also name stays as they set it.
+    req_kw = getattr(request, "chat_template_kwargs", None)
+    if isinstance(req_kw, dict):
+        req_kw = normalize_template_kwargs(req_kw, template)
+        kw_on = _kwarg_switch(req_kw.get("enable_thinking"))
+        if kw_on is not None:
+            merged = map_enable_thinking(
+                merged, kw_on, template,
+                keep=frozenset(req_kw) - {"enable_thinking"})
 
     # A template with no thinking switch takes off as a thinking budget of
     # 0. An explicit budget wins.
@@ -229,6 +255,15 @@ def _inkling_effort_kwargs(args, request, merged, template, *, switch,
         from fastapi import HTTPException
 
         raise HTTPException(status_code=400, detail=str(exc)) from None
+
+
+def _kwarg_switch(value) -> bool | None:
+    """A template kwarg ``enable_thinking`` as on/off: a bool or the
+    strings true and false. None for anything else, which passes through
+    as set."""
+    if isinstance(value, str):
+        value = {"true": True, "false": False}.get(value.strip().lower())
+    return value if isinstance(value, bool) else None
 
 
 def _template_switch(value) -> bool | None:

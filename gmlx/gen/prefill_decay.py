@@ -147,11 +147,13 @@ def register_score_profile(model_type: str, provider: Callable) -> None:
 
 class TransientDeclaration(NamedTuple):
     """What a model type states from its config alone: its prefill
-    attention is stock SDPA at this head dim, on plain 16-bit KV. A reader
-    with no model and no cache (the boot table, the fit check, the pull
-    picker, an idle engine) prices the fused transient from it."""
+    attention is stock SDPA at this head dim, on plain 16-bit KV, or a
+    ``profile`` of what its own kernels hold for one prompt. A reader with
+    no model and no cache (the boot table, the fit check, the pull picker,
+    an idle engine, the streaming KV room) prices the transient from it."""
 
-    head_dim: int
+    head_dim: int = 0
+    profile: ScoreTransientProfile | None = None
 
 
 # model_type -> from_config(config) -> TransientDeclaration | None. Only a
@@ -267,11 +269,28 @@ def declared_transient_bytes(decl: TransientDeclaration | None, heads: int,
     The runtime price drops by half at each context where the cap halves
     the step. ``hold_at_cap`` keeps the price at the cap from the first
     such context on, so it never falls as ``ctx`` grows. A reader that
-    searches for the largest context that fits needs that."""
+    searches for the largest context that fits needs that.
+
+    A ``profile`` declaration prices one prompt at the runtime's price of
+    that profile; a batch cache disarms the kernels it describes, so the
+    dense price stands for more rows."""
     if decl is None or not kv_fp16 or not heads:
         return None
     if not env_bool("GMLX_PREFILL_SCORE_PROFILE", True):
         return None
+    if decl.profile is not None:
+        p = decl.profile
+        if rows > 1:
+            return None
+        if cap is None:
+            cap = _body_cap_bytes()
+        price = _transient_price(p, int(ctx), int(heads), int(base), cap)
+        undecayed = (p.heads * _live_rows(int(base), p.rows)
+                     * (int(ctx) + int(base)) * p.bytes_per_elem
+                     / p.depth_divisor)
+        if hold_at_cap and undecayed > cap:
+            price = max(price, float(cap))
+        return price
     fused = fused_min_rows(decl.head_dim)
     if not fused:
         return None

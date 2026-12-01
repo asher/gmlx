@@ -2,9 +2,8 @@
 
 Nothing here loads the 229 GB GGUF. A tiny real HY4 stack stands in, which is
 enough for every claim below because each is structural: which parameter names
-are pinned fp32, which cache classes refuse quantization, which streaming
-levers find their gate submodule, and that no speculative-decoding table can
-ever name this family.
+are pinned fp32, which cache classes refuse quantization, and which streaming
+levers find their gate submodule.
 
 Two facts are maintained in two places by hand and are cross-checked here:
 ``Model.cast_predicate`` and ``loader._FP32_KEEP_BY_MODEL_TYPE["hy_v4"]``
@@ -233,19 +232,6 @@ def test_a_quantizable_stack_still_quantizes():
     assert policy.n_quant > 0
 
 
-# --- no speculative decoding -------------------------------------------------
-
-
-def test_hy_v4_is_never_a_speculative_target_or_drafter():
-    # The converter drops the nextn layers, so no HY4 GGUF carries an MTP
-    # block. A sibling file must never be autowired as draft_gguf.
-    from gmlx.load.arch_table import MTP_DRAFTER_ARCHES, MTP_WIRED_MODEL_TYPES
-
-    assert "hyv4" not in MTP_DRAFTER_ARCHES
-    assert "hy_v4" not in MTP_DRAFTER_ARCHES
-    assert "hy_v4" not in MTP_WIRED_MODEL_TYPES
-
-
 # --- streaming levers --------------------------------------------------------
 
 
@@ -405,3 +391,41 @@ def test_short_prompts_and_verify_blocks_keep_the_decode_expert_route():
     cut = moe.switch_mlp._kq_fused_pairs
     assert cut > 8 * 8
     assert 4 * cut >= 7 * 256 > 4 * (cut - 1)
+
+
+# Hy4's attention and indexer widths, which kq's kernels take.
+HY4_WIDTHS = dict(num_attention_heads=64, kv_lora_rank=512,
+                  qk_rope_head_dim=64, index_n_heads=32, index_head_dim=128,
+                  index_topk=2048)
+
+
+def test_hy4_prefill_on_kq_prices_the_indexer_scores_and_keeps_a_wide_chunk(
+        monkeypatch):
+    """On kq's kernels a Hy4 prefill chunk holds the indexer's one score per
+    query and key and no attention scores, so the decay keeps a 4096-row
+    chunk at 32k keys, where the dense model at 64 heads halves it. Off
+    either kernel the dense model stands."""
+    from types import SimpleNamespace
+
+    import gmlx.gen.prefill_decay as pd
+    import gmlx.models.hy_v4 as hy
+    from gmlx.models.hy_v4 import idx_kernels
+
+    for k in ("GMLX_HY4_IDX_KERNEL", "GMLX_HY4_SPARSE_KQ",
+              "GMLX_PREFILL_SCORE_PROFILE", "GMLX_PREFILL_MIN_STEP"):
+        monkeypatch.delenv(k, raising=False)
+    if not (idx_kernels.chunk_route(32, 128, 2048)
+            and hy_v4_model.sparse_kq_ready(512, 64)):
+        pytest.skip("kq's Hy4 prefill kernels are unavailable on this device")
+    model = SimpleNamespace(model_type="hy_v4",
+                            args=SimpleNamespace(**HY4_WIDTHS))
+    cache = [hy_v4_model.HyV4KVCache()]
+    profile = pd.resolve_score_profile(model, cache)
+    assert profile == hy.SCORE_PROFILE
+    cap = 12.93e9
+    assert pd.decayed_step(4096, 32768, 64, cap=cap, profile=profile) == 4096
+    assert pd.decayed_step(4096, 32768, 64, cap=cap) == 2048
+    for env in ("GMLX_HY4_IDX_KERNEL", "GMLX_HY4_SPARSE_KQ"):
+        monkeypatch.setenv(env, "0")
+        assert pd.resolve_score_profile(model, cache) is None
+        monkeypatch.delenv(env)

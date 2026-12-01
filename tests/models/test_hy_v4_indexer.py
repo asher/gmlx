@@ -192,6 +192,27 @@ def test_selection_appears_once_past_top_k_keys():
     assert out.shape == (1, 1, L, idx.index_topk)
 
 
+
+def test_a_verify_of_a_few_rows_weights_its_heads_as_one_row_each(
+        monkeypatch):
+    """A verify block's head weights hold the bits each row gets alone, as
+    in decode, at Hy4's hidden width."""
+    import gmlx.models.hy_v4.model as hy
+
+    L, hidden = 5, 6144
+    idx = _indexer(seed=21, hidden_size=hidden)
+    rng = np.random.default_rng(22)
+    x = mx.array(rng.normal(size=(1, L, hidden))).astype(mx.bfloat16)
+    qr = mx.array(rng.normal(size=(1, L, QLORA))).astype(mx.bfloat16)
+    seen = []
+    monkeypatch.setattr(hy.idx_kernels, "select",
+                        lambda q, k, w, *a: seen.append(w))
+    idx(x, qr, mask=None)
+    one = mx.concatenate([idx.weights_proj(x[:, r:r + 1]) for r in range(L)],
+                         axis=1) * idx.weight_scale
+    assert mx.array_equal(seen[0], one).item()
+
+
 # --- the shared chain --------------------------------------------------------
 
 

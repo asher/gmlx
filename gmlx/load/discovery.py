@@ -46,7 +46,7 @@ from . import arch_table as _arch_table
 # hidden size it carries as a "backbone" field). The set is the fast path; the
 # backbone-field probe in `_looks_like_drafter` catches future naming.
 _DRAFTER_ARCHES = frozenset({"gemma4_assistant", "gemma4-assistant", "gemma4_mtp",
-                             "deepseek4-dspark",
+                             "deepseek4-dspark", "hy_v4_dfly2",
                              "dflash"})  # llama.cpp's arch name for DSpark
 _BACKBONE_FIELDS = ("backbone_embedding_length", "embedding_length_out",
                     "n_embd_backbone")
@@ -1440,14 +1440,42 @@ def _layer_codec_bytes(scan) -> int:
     return total
 
 
+def _dfly2_head_bytes(scan) -> int:
+    """The draft-side copy of the target's head a Hy4 DFly2 drafter builds
+    at bind (``mtp_load._patch_draft_head_quantized``), at its codec. Priced
+    as for a float target head, which the Hy4 files ship; a quantized head
+    builds none."""
+    import json
+
+    from gmlx.spec.mtp_load import _DFLY2_DRAFT_HEAD, draft_head_codec
+
+    codec = draft_head_codec(_DFLY2_DRAFT_HEAD)
+    hidden = read_int(scan.kv, "hy_v4_dfly2.embedding_length") or 0
+    try:
+        cfg = json.loads(read_string(scan.kv, "hy_v4_dfly2.hf_config") or "{}")
+    except ValueError:
+        cfg = {}
+    vocab = int(cfg.get("vocab_size")
+                or (cfg.get("text_config") or {}).get("vocab_size") or 0)
+    if codec is None or not hidden or not vocab:
+        return 0
+    from mlx_kquant.codec_geometry import CODEC_GEOMETRY
+
+    _, _, block_bytes, block_n = CODEC_GEOMETRY[codec]
+    return vocab * hidden // block_n * block_bytes
+
+
 def drafter_derived_bytes(scan) -> int:
     """Bytes a drafter builds beyond its file: the Inkling 2 DSpark
     drafter derives its folded head and a draft copy of the target's head
     (``gmlx.models.inkling2.dspark.derived_bytes``); in llama.cpp's
     mainline layout the file carries the folded head (``markov_w2``,
     [rank, unpadded vocab]). A DFlash 2 drafter under the codec lever
-    builds its re-encoded linears (``_layer_codec_bytes``). 0 for every
+    builds its re-encoded linears (``_layer_codec_bytes``), and a Hy4
+    DFly2 drafter its head copy (``_dfly2_head_bytes``). 0 for every
     other drafter."""
+    if read_string(scan.kv, "general.architecture") == "hy_v4_dfly2":
+        return _dfly2_head_bytes(scan)
     codec = _layer_codec_bytes(scan)
     if codec:
         return codec
@@ -1465,6 +1493,14 @@ def drafter_derived_bytes(scan) -> int:
     return derived_bytes(hidden,
                          read_int(scan.kv, "dflash.dspark.markov_rank") or 0,
                          read_int(scan.kv, "dflash.vocab_size") or 0)
+
+
+def drafter_holds_experts(path: str) -> bool:
+    """Whether the drafter at ``path`` keeps a MoE target's experts in
+    memory past the stream budget when the pair fits the free RAM
+    (``arch_table.HELD_EXPERT_DRAFTER_ARCHES``). Header peek only."""
+    meta = header_meta(path) if path else None
+    return bool(meta) and meta.get("arch") in _arch_table.HELD_EXPERT_DRAFTER_ARCHES
 
 
 def drafter_resident_bytes(path: str) -> int:

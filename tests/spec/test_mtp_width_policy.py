@@ -16,7 +16,6 @@ import pytest
 
 import gmlx.spec.speculative as spec
 from gmlx.spec.mtp_load import _stamp_mtp_width_cap
-from gmlx.spec.speculative import _width_cap_logged
 
 from test_mtp_mixed_batch import (VOCAB, _chain, _drive, _RowDrafter,
                                   _streams)
@@ -29,10 +28,10 @@ def _clean_env(monkeypatch):
                 "GMLX_MTP_MIXED", "GMLX_MTP_RESUME"):
         monkeypatch.delenv(var, raising=False)
     spec._width_cap_memo = ("", None)
-    _width_cap_logged.clear()
+    spec._width_cap_logged.clear()
     yield
     spec._width_cap_memo = ("", None)
-    _width_cap_logged.clear()
+    spec._width_cap_logged.clear()
 
 
 def _one_row_drafter():

@@ -476,8 +476,23 @@ def _mtp_dbg(msg: str) -> None:
         print(msg, file=sys.stderr, flush=True)
 
 
-def _patch_draft_head_quantized(drafter, head_attr: str = "_lm_head_fn") -> None:
-    """Swap the drafter's lm_head for a q8_0-encoded draft-side copy.
+# The draft-head copy of the Hy4 DFly2 drafter: q4_0 drafts level with
+# q8_0 on Hy4 and holds 0.37 GB less beside the experts.
+_DFLY2_DRAFT_HEAD = "q4"
+
+
+def draft_head_codec(default: str = "q8") -> str | None:
+    """The kq codec of a drafter's draft-side head copy: GMLX_DRAFT_HEAD,
+    else ``default``; None keeps the stock head (``f16``)."""
+    return {"q8": "q8_0", "q4": "q4_0"}.get(
+        os.environ.get("GMLX_DRAFT_HEAD", default))
+
+
+def _patch_draft_head_quantized(drafter, head_attr: str = "_lm_head_fn",
+                                default: str = "q8") -> None:
+    """Swap the drafter's lm_head for a quantized draft-side copy, q8_0
+    unless ``default`` or GMLX_DRAFT_HEAD names another
+    (``draft_head_codec``).
 
     The draft proposal only needs argmax/sample fidelity; verify keeps the
     target's own head, so emitted tokens are unchanged (lossless). On targets
@@ -488,10 +503,7 @@ def _patch_draft_head_quantized(drafter, head_attr: str = "_lm_head_fn") -> None
     bytes for acceptance risk (measurement-gated).
     ``head_attr`` names the drafter attribute its bind sets to the head.
     """
-    mode = os.environ.get("GMLX_DRAFT_HEAD", "q8")
-    if mode == "f16":
-        return
-    codec = {"q8": "q8_0", "q4": "q4_0"}.get(mode)
+    codec = draft_head_codec(default)
     if codec is None:
         return
     orig_bind = drafter.bind
@@ -1676,11 +1688,13 @@ def _load_plain_dflash_drafter(
     return drafter
 
 
-# DFlash 2 row cut by target family (DFlash2Drafter.row_floor): the chance
-# under which a draft is not worth its verify row. A row costs most where
-# the target is a mixture of experts, since each row routes its own.
+# DFlash 2 and DFly2 row cut by target family (``row_floor`` of
+# DFlash2Drafter and HyV4DFly2Drafter): the chance under which a draft is
+# not worth its verify row. A row costs most where the target is a mixture
+# of experts, since each row routes its own.
 _DFLASH2_ROW_FLOOR = {
     "qwen4_exp": 0.3,
+    "hy_v4": 0.3,
 }
 
 
@@ -1689,6 +1703,24 @@ def _dflash2_row_floor(model_type) -> float:
     floor = env_float("GMLX_DFLASH_ROW_FLOOR", -1.0)
     if floor < 0:
         floor = _DFLASH2_ROW_FLOOR.get(str(model_type), 0.0)
+    return min(max(float(floor), 0.0), 1.0)
+
+
+# DFly2 row cut on the drafter's confidence head (``conf_floor`` of
+# HyV4DFly2Drafter): rows stay while the product of the head's chances
+# holds at or above it. It takes the cut over the row floor, which stays
+# the cut of a drafter with no head.
+_DFLY2_CONF_FLOOR = {
+    "hy_v4": 0.5,
+}
+
+
+def _dfly2_conf_floor(model_type) -> float:
+    """GMLX_DFLY2_CONF_FLOOR, else the family's row, else 0 (no cut on the
+    head)."""
+    floor = env_float("GMLX_DFLY2_CONF_FLOOR", -1.0)
+    if floor < 0:
+        floor = _DFLY2_CONF_FLOOR.get(str(model_type), 0.0)
     return min(max(float(floor), 0.0), 1.0)
 
 
@@ -1998,12 +2030,15 @@ def _drafter_header_arch(draft_gguf_path: str) -> str | None:
 def _assistant_kind(model_type: str | None, draft_gguf_path: str) -> str:
     """Which companion loader a ``--draft-gguf`` takes: ``deepseek4`` for a
     deepseek_v4 target (its drafters share the ``dflash`` tag with DSpark),
-    ``nemotron`` for a nemotron_h MTP sidecar, ``dflash`` for a muse_glimmer
+    ``nemotron`` for a nemotron_h MTP sidecar, ``hy_v4_dfly2`` for a Hy4
+    target or a DFly2 header, ``dflash`` for a muse_glimmer
     target or any ``dflash`` header, else ``gemma4``. Each loader validates
     the pairing it is handed."""
     if model_type == "deepseek_v4":
         return "deepseek4"
     header_arch = _drafter_header_arch(draft_gguf_path)
+    if model_type == "hy_v4" or header_arch == "hy_v4_dfly2":
+        return "hy_v4_dfly2"
     if model_type == "qwen4_exp" and header_arch != "dflash":
         return "qwen4exp"
     if model_type == "nemotron_h" and header_arch != "dflash":
@@ -2230,6 +2265,110 @@ def _load_deepseek4_dspark_drafter(
     return drafter
 
 
+def _load_hy_v4_dfly2_drafter(
+    draft_gguf_path: str,
+    target,
+    target_config_dict: dict,
+    *,
+    zero_copy: bool = True,
+    log=loadlog.verbose_print,
+):
+    """Build, load and bind the Hy4 DFly2 drafter (arch ``hy_v4_dfly2``):
+    five dense MLA layers over the target's own cached keys at the layers
+    the file names, an MTP fusion on the anchor slot and a hidden-state
+    correction before the target's head. The rope rows go to the target's
+    order (``remap_dfly2_arrays``)."""
+    from gmlx.models.hy_v4.dfly2 import (
+        HyV4DFly2Config,
+        HyV4DFly2Drafter,
+        remap_dfly2_arrays,
+    )
+    from gmlx.models.hy_v4.model import ModelArgs
+
+    if target_config_dict.get("model_type") not in ("hy_v4", "hy_v4_vl"):
+        raise ValueError(
+            f"{draft_gguf_path}: a hy_v4_dfly2 drafter drives a Hy4 target, "
+            f"not {target_config_dict.get('model_type')!r}")
+    active_before = _active_now()
+    arrays, kquant_meta, d_arch, meta, shapes = load_gguf_wire_bytes(
+        draft_gguf_path, zero_copy=zero_copy)
+    if d_arch != "hy_v4_dfly2":
+        raise ValueError(
+            f"{draft_gguf_path}: expected a hy_v4_dfly2 drafter GGUF for a "
+            f"Hy4 target, got arch {d_arch!r}")
+    args = ModelArgs.from_dict(target_config_dict)
+    pre = "hy_v4_dfly2."
+    hidden = read_int(meta, pre + "embedding_length")
+    if hidden != int(args.hidden_size):
+        raise ValueError(
+            f"{draft_gguf_path}: drafter width {hidden} != target "
+            f"{args.hidden_size}")
+    kv_layers = tuple(int(i) for i in meta.get(pre + "target_kv_layers") or ())
+    index_layers = tuple(
+        int(i) for i in meta.get(pre + "target_index_layers") or kv_layers)
+    n_layers = read_int(meta, pre + "block_count") or 0
+    mask_id = read_int(meta, pre + "mask_token_id")
+    if (not kv_layers or len(kv_layers) != n_layers or mask_id is None
+            or len(index_layers) != n_layers):
+        raise ValueError(
+            f"{draft_gguf_path}: hy_v4_dfly2 metadata is incomplete "
+            f"(target_kv_layers={kv_layers}, block_count={n_layers}, "
+            f"mask_token_id={mask_id})")
+    native_total, block_total = _drafter_block_depths(
+        read_int(meta, pre + "block_size") or 7)
+    mlp = "model.dfly_layers.0.mlp.gate_proj.weight"
+    corr = "model.dfly_layers.hidden_correction.down_proj.weight"
+    drafter = HyV4DFly2Drafter(HyV4DFly2Config(
+        text=args,
+        kv_layers=kv_layers,
+        index_layers=index_layers,
+        mask_token_id=int(mask_id),
+        top_k=int(read_int(meta, pre + "target_index_top_k")
+                  or args.index_topk),
+        intermediate_size=int(shapes[mlp][-1]),
+        correction_size=int(shapes[corr][0]),
+        native_block_size=native_total,
+        block_size=block_total,
+        confidence_head=(
+            "model.dfly_layers.confidence_head.proj.weight" in arrays),
+    ))
+    split_rope = not bool(args.rope_traditional)
+    drafter.row_floor = _dflash2_row_floor("hy_v4")
+    if drafter.config.confidence_head:
+        drafter.conf_floor = _dfly2_conf_floor("hy_v4")
+    if drafter.conf_floor:
+        cut = f"; confidence floor {drafter.conf_floor:g}"
+    elif drafter.row_floor:
+        cut = f"; row floor {drafter.row_floor:g}"
+    else:
+        cut = ""
+    log(f"[mtp] drafter: hy_v4 dfly2 layers={n_layers} reads={kv_layers} "
+        f"block_total={block_total} "
+        f"rope={'neox' if split_rope else 'interleaved'}" + cut)
+    d_weights, d_meta = remap_dfly2_arrays(
+        arrays, kquant_meta, args=args, n_layers=n_layers,
+        split_rope=split_rope)
+    _install_and_load(
+        drafter,
+        d_weights,
+        d_meta,
+        log=log,
+        sanitize=False,
+        fp32_keep=("self_attn.sinks", "confidence."),
+        source_key=weights_source_key(draft_gguf_path),
+        active_before=active_before,
+    )
+    drafter.bind(target)
+
+    from .drafter_protocol import validate_drafter
+
+    validate_drafter(drafter)
+    _patch_draft_head_quantized(drafter, default=_DFLY2_DRAFT_HEAD)
+    _stamp_mtp_width_cap(drafter, "hy_v4", target=target, hard_limit=1,
+                         log=log)
+    return drafter
+
+
 # Companion-container hints for the required-and-missing error, one per
 # family in arch_table.MTP_COMPANION_AUTO_MODEL_TYPES. deepseek_v4 never
 # carries an in-GGUF nextn block even though its metadata advertises
@@ -2239,6 +2378,7 @@ _COMPANION_REQUIRED_HINTS = {
     "deepseek_v4": "arch deepseek4-dspark or deepseek4_mtp_support",
     "qwen4_exp": "arch qwen4exp-mtp, or a llama.cpp mtp-*.gguf sidecar",
     "muse_glimmer": "arch dflash",
+    "hy_v4": "arch hy_v4_dfly2",
 }
 
 
@@ -2296,6 +2436,11 @@ def _load_assistant_drafter(draft_gguf_path: str, model, text_config_dict: dict,
     if kind == "dflash":
         return _load_dflash_drafter(
             draft_gguf_path, model, text_config_dict, zero_copy=zero_copy, log=log
+        )
+    if kind == "hy_v4_dfly2":
+        return _load_hy_v4_dfly2_drafter(
+            draft_gguf_path, model, text_config_dict, zero_copy=zero_copy,
+            log=log,
         )
     return _load_gemma4_assistant_drafter(
         draft_gguf_path, model, zero_copy=zero_copy, log=log,
