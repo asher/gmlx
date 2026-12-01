@@ -34,11 +34,14 @@ and at 7.65 with the prefill on 400 ops. So while another thread is in
 its decode phase, a thread's prefill flips to beside_caps(model), and
 each prefill step checks again: a prefill that started alone moves to
 them when a neighbor starts to decode, and back to FINE when the last
-one stops. A prefill alone keeps FINE. The size cap keeps a deep chunk's
-transients near FINE's; with no size cap a deep prefill fails. A thread is
-in its decode phase from its decode flip until it flips to
-prefill, its engine goes idle (idle), its `gmlx run` or `gmlx chat`
-reply ends, it enters a hold, or it drops its caps (clear_thread).
+one stops. A prefill alone keeps FINE. The size cap leaves no buffer large
+enough to time out the GPU or to keep a deep chunk's transients live: a
+32768-token Qwen3.8-27B prefill in 2048-token chunks peaked 0.79 GiB over
+FINE on (400, 128) and 1.78 GiB over on (400, 256), and on (400, 1024)
+and on the decode caps it failed with a GPU timeout. A thread is in its
+decode phase from its decode flip until it flips to prefill, its engine
+goes idle (idle), its `gmlx run` or `gmlx chat` reply ends, it enters a
+hold, or it drops its caps (clear_thread).
 
 What sets a thread's caps, and how each meets the threads in decode:
 
@@ -91,11 +94,13 @@ STREAMED_DECODE = FINE
 # V4.1 Flash served streamed, an 8k prompt on (400, 100000) wired 13 GiB
 # within a quarter second and left 5.4 GB of pages free.
 STREAMED_PREFILL = FINE
-# The buffer size cap, in MB, of a prefill beside a decode. A 32768-token
-# prefill of Qwen3.8-27B in RAM, in 2048-token chunks, peaked at 19.77 GiB
-# on FINE, 20.56 on (400, 128), 21.55 on (400, 256) and 23.95 on
-# (400, 512). On (400, 1024) and on RAM_DECODE it failed with a GPU
-# timeout (kIOGPUCommandBufferCallbackErrorTimeout).
+# The buffer size cap, in MB, of a prefill beside a decode: no buffer
+# large enough to time out the GPU or to keep a deep chunk's transients
+# live. A 32768-token prefill of Qwen3.8-27B in RAM, in 2048-token chunks,
+# peaked at 19.77 GiB on FINE, 20.56 on (400, 128), 21.55 on (400, 256)
+# and 23.95 on (400, 512). On (400, 1024) and on RAM_DECODE it failed with
+# a GPU timeout (kIOGPUCommandBufferCallbackErrorTimeout), on a 15 W supply
+# with the battery low, where the GPU may have been clamped.
 BESIDE_DECODE_MB = 128
 
 _FLAG = "_gmlx_cb_phase"
