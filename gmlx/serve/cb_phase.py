@@ -120,8 +120,8 @@ class _Thread(threading.local):
     model, _UNSET when the last set had no model. holds: the hold blocks
     the thread is in. spec: its speculative rounds are on. decoding: the
     thread is in its decode phase, one of _state["decoders"]. epoch: the
-    epoch its last prefill flip read, None when its caps were set
-    otherwise."""
+    epoch its last prefill flip read alone, None when the flip found a
+    thread in decode or its caps were set otherwise."""
 
     phase: str | None
     caps: tuple[int, int] | None
@@ -300,8 +300,9 @@ def _set(caps: tuple[int, int], ph: str | None, model=_UNSET,
     """Give this thread ``caps``. Dedupes on the caps it holds, so a phase
     change that keeps the caps costs nothing and a model change that moves
     them under one phase still applies. Records the phase, the model it
-    was set for and the epoch a prefill flip read. While the thread is in
-    a hold block, every set is of FINE and records the hold's phase."""
+    was set for and the epoch a prefill flip read alone. While the thread
+    is in a hold block, every set is of FINE and records the hold's
+    phase."""
     if _tl.holds:
         caps, ph = FINE, _HOLD
     if _tl.caps != caps:
@@ -347,8 +348,10 @@ def flip(phase: str, model=None) -> None:
     while another thread is in its decode phase. A decode flip puts the
     thread in its decode phase, outside a hold, and a prefill flip takes
     it out. A repeat of the last phase for the last model returns at once,
-    a prefill's only while no thread has entered or left its decode phase
-    since: the engine flips at every step."""
+    a prefill's only when it ran alone and no thread has entered or left
+    its decode phase since: the engine flips at every step. A prefill
+    beside a decode checks again at each step, so a neighbor whose thread
+    ended in its decode phase is dropped."""
     decode = phase == "decode"
     _in_decode(decode and not _tl.holds)
     if _tl.phase == phase and _same_model(model) and (
@@ -360,7 +363,10 @@ def flip(phase: str, model=None) -> None:
         _set(decode_caps(model), phase, model)
         return
     beside, epoch = _beside_decode()
-    _set(decode_caps(model) if beside else prefill_caps(model), phase, model, epoch)
+    if beside:
+        _set(decode_caps(model), phase, model)
+    else:
+        _set(prefill_caps(model), phase, model, epoch)
 
 
 @contextlib.contextmanager

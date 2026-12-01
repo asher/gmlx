@@ -202,6 +202,35 @@ def test_a_prefill_moves_as_its_neighbor_starts_and_stops_decoding(phases):
                     split(PREFILL)]
 
 
+def test_a_prefill_drops_a_neighbor_whose_thread_ended_in_decode(phases):
+    """The engine beside a prefill ends its thread in its decode phase,
+    without leaving it. The prefill's next step is back on FINE."""
+    decoding, end = threading.Event(), threading.Event()
+
+    def neighbor():
+        phases.flip("decode", _Marked(False))
+        decoding.set()
+        end.wait(timeout=60)
+
+    gone = threading.Thread(target=neighbor)
+    gone.start()
+
+    def prefill():
+        try:
+            assert decoding.wait(timeout=60)
+            model = _Marked(False)
+            phases.flip("prefill", model)
+            seen = [commits()]
+        finally:
+            end.set()
+            gone.join(timeout=60)
+        phases.flip("prefill", model)
+        seen.append(commits())
+        return seen
+
+    assert _threads(prefill) == [[ONE_BUFFER, split(PREFILL)]]
+
+
 def test_one_buffer_and_the_verify_lift_reach_a_phased_thread(phases):
     from gmlx.spec import verify_submit
 
