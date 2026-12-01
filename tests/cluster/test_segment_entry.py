@@ -130,6 +130,41 @@ def test_a_segment_loads_and_tears_down_on_its_own_thread(monkeypatch):
     assert drops == [name] and seg.gone.is_set() and not seg.segment._thread.is_alive()
 
 
+def test_a_segment_thread_that_ends_on_an_error_fails_the_ops_queued_on_it(monkeypatch,
+                                                                         caplog):
+    """The phase reset after an op raises, which ends the thread: its
+    caller has the op's answer, the op queued behind it and every later
+    one fail SegmentGone, the host is stopped, and one line says so."""
+    from gmlx.serve import cb_phase
+
+    host = SegmentHost(SegmentSpec(path="/m.gguf", identity="ab" * 32,
+                                   segment=Segment(2, 4, 4), model_type="llama",
+                                   weight_bytes=0, kv_bytes=0))
+    queued = host_mod._Job(lambda: "never runs", None)
+
+    def first():
+        # On the segment's thread: an op of another link arrives meanwhile.
+        host._jobs.put(queued)
+        return "ran"
+
+    def idle():
+        raise RuntimeError("the phase reset failed")
+
+    monkeypatch.setattr(cb_phase, "idle", idle)
+    with caplog.at_level("ERROR", logger=host_mod.__name__):
+        assert host.call(first) == "ran"
+        assert queued.done.wait(60)
+        host._thread.join(60)
+    assert isinstance(queued.error, host_mod.SegmentGone) and queued.result is None
+    assert host.stopped and not host._thread.is_alive()
+    with pytest.raises(host_mod.SegmentGone):
+        host.call(lambda: None)
+    host.stop()
+    (line,) = [r.getMessage() for r in caplog.records if r.name == host_mod.__name__]
+    assert line == ("cluster: the thread of layers 2-4 of m.gguf ended on an error, so this "
+                    "Mac drops them")
+
+
 @pytest.mark.parametrize("kind", ["segment", "chat"])
 def test_gone_is_set_when_a_teardown_raises(monkeypatch, kind):
     _, pool, _ = make_pool(64, {"/m.gguf": 4})
