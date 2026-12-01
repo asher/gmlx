@@ -45,7 +45,7 @@ adhere to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - Gated delta and RWKV-7 layers with a head dim off a multiple of 32 decode
   and verify right on the GPU, where the step kernels dropped part of a head.
 - Two models served at once keep their own command buffer caps, and one
-  model's prefill no longer starves the other's decode.
+  model decodes faster while the other prefills, in buffers of up to 2048 MB.
 - A plain request served after a speculative one no longer decodes on the
   speculative rounds' command buffer caps.
 - `gmlx serve` loads a streamed model from its config, or after an earlier

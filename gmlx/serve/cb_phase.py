@@ -26,23 +26,30 @@ keep their own caps. GMLX_CB_PHASE=0, or the user's own
 MLX_MAX_OPS_PER_BUFFER or MLX_MAX_MB_PER_BUFFER, sets no thread caps in
 any phase.
 
-A prefill of a model in RAM beside a decode takes the decode ops count of
-its model, with buffers of at most BESIDE_DECODE_MB, or the MB that
-GMLX_CB_BESIDE_MB sets (beside_caps); a streamed model keeps its prefill
-caps. A prefill on FINE starves a decode on another engine of the
-process: Dolphin 8B decoded at 3.02 tokens per second while Qwen3.8-27B
-prefilled 8192 tokens on FINE, and at 7.65 with the prefill on 400 ops.
-So while another thread is in its decode phase, a thread's prefill flips
-to beside_caps(model), and each prefill step checks again: a prefill that
-started alone moves to them when a neighbor starts to decode, and back to
-FINE when the last one stops. A prefill alone keeps FINE. The size cap
-limits how far a deep chunk's transients grow: a 32768-token Qwen3.8-27B
-prefill in 2048-token chunks peaked 0.79 GiB over FINE on (400, 128),
-1.78 on (400, 256), 4.18 on (400, 512), 8.82 on (400, 1024) and 48.46 on
-the decode caps. A thread is in its decode phase from its decode flip
-until it flips to prefill, its engine goes idle (idle), its `gmlx run` or
-`gmlx chat` reply ends, it enters a hold, it drops its caps
-(clear_thread), or its thread ends.
+A prefill on FINE starves a decode on another engine of the process, so
+while another thread is in its decode phase, a thread's prefill flips to
+beside_caps(model): for a model in RAM the decode ops count of its model,
+with buffers of at most BESIDE_DECODE_MB or the MB that GMLX_CB_BESIDE_MB
+sets, and for a streamed model its prefill caps. Each prefill step checks
+again: a prefill that started alone moves to them when a neighbor starts
+to decode, and back to FINE when the last one stops. A prefill alone
+keeps FINE.
+
+The size cap trades the decode beside a prefill against the prefill's
+transient memory. Dolphin 8B, which decoded at about 75 tokens per
+second alone, decoded at these while Qwen3.8-27B prefilled 8192 tokens
+beside it, two rounds a cap: 3.11 and 3.41 at 256 MB, 4.43 and 4.43 at
+512, 5.90 and 6.00 at 1024, 8.64 and 8.72 at 2048, and 7.65 and 7.66
+with no size cap. The prefill took 11.6 to 13.1 s at each. A 32768-token
+Qwen3.8-27B prefill in 2048-token chunks peaked over FINE by 0.79 GiB at
+128 MB, 1.78 at 256, 4.18 at 512, 8.82 at 1024, 19.06 at 2048 and 48.46
+with no size cap. At 2048 the decode is fastest, with less than half the
+transients of no size cap.
+
+A thread is in its decode phase from its decode flip until it flips to
+prefill, its engine goes idle (idle), its `gmlx run` or `gmlx chat` reply
+ends, it enters a hold, it drops its caps (clear_thread), or its thread
+ends.
 
 What sets a thread's caps, and how each meets the threads in decode:
 
@@ -99,12 +106,11 @@ STREAMED_DECODE = FINE
 # within a quarter second and left 5.4 GB of pages free.
 STREAMED_PREFILL = FINE
 # The buffer size cap, in MB, of a prefill of a model in RAM beside a
-# decode, unless GMLX_CB_BESIDE_MB sets another. It limits how far a deep
-# chunk's transients grow. A 32768-token prefill of Qwen3.8-27B in RAM, in
-# 2048-token chunks, peaked at 19.77 GiB on FINE, and over that by 0.79
-# GiB on (400, 128), 1.78 on (400, 256), 4.18 on (400, 512), 8.82 on
-# (400, 1024) and 48.46 on RAM_DECODE, a peak of 68.23 GiB.
-BESIDE_DECODE_MB = 128
+# decode, unless GMLX_CB_BESIDE_MB sets another. The module docstring has
+# the decode beside a prefill and the prefill's transients by cap. A
+# 32768-token prefill of Qwen3.8-27B in RAM, in 2048-token chunks, peaked
+# at 19.77 GiB on FINE, 38.83 on (400, 2048) and 68.23 on RAM_DECODE.
+BESIDE_DECODE_MB = 2048
 
 _FLAG = "_gmlx_cb_phase"
 _STREAMED_ATTR = "_gmlx_cb_streamed"

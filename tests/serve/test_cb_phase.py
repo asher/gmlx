@@ -527,7 +527,7 @@ def test_the_beside_switch_sets_the_size_cap_at_each_prefill_step(
     try:
         assert decoding.wait(timeout=60)
         model, seen = _model(False), []
-        for value in ("512", "1024", "0", "big", None):
+        for value in ("512", "4096", "0", "big", None):
             if value is None:
                 monkeypatch.delenv("GMLX_CB_BESIDE_MB")
             else:
@@ -535,7 +535,8 @@ def test_the_beside_switch_sets_the_size_cap_at_each_prefill_step(
             cb_phase.flip("prefill", model)
             seen.append(fake_kq.get_cb_caps())
         ops, mb = cb_phase.RAM_DECODE[0], cb_phase.BESIDE_DECODE_MB
-        assert seen == [(ops, 512), (ops, 1024), (ops, mb), (ops, mb),
+        assert mb not in (512, 4096)
+        assert seen == [(ops, 512), (ops, 4096), (ops, mb), (ops, mb),
                         (ops, mb)]
     finally:
         done.set()
