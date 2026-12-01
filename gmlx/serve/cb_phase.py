@@ -26,22 +26,23 @@ keep their own caps. GMLX_CB_PHASE=0, or the user's own
 MLX_MAX_OPS_PER_BUFFER or MLX_MAX_MB_PER_BUFFER, sets no thread caps in
 any phase.
 
-A prefill beside a decode takes the decode ops count of its own model,
-with buffers of at most BESIDE_DECODE_MB (beside_caps). A prefill on FINE
-starves a decode on another engine of the process: Dolphin 8B decoded at
-3.02 tokens per second while Qwen3.8-27B prefilled 8192 tokens on FINE,
-and at 7.65 with the prefill on 400 ops. So while another thread is in
-its decode phase, a thread's prefill flips to beside_caps(model), and
-each prefill step checks again: a prefill that started alone moves to
-them when a neighbor starts to decode, and back to FINE when the last
-one stops. A prefill alone keeps FINE. The size cap leaves no buffer large
-enough to time out the GPU or to keep a deep chunk's transients live: a
-32768-token Qwen3.8-27B prefill in 2048-token chunks peaked 0.79 GiB over
-FINE on (400, 128) and 1.78 GiB over on (400, 256), and on (400, 1024)
-and on the decode caps it failed with a GPU timeout. A thread is in its
-decode phase from its decode flip until it flips to prefill, its engine
-goes idle (idle), its `gmlx run` or `gmlx chat` reply ends, it enters a
-hold, or it drops its caps (clear_thread).
+A prefill of a model in RAM beside a decode takes the decode ops count of
+its model, with buffers of at most BESIDE_DECODE_MB (beside_caps); a
+streamed model keeps its prefill caps. A prefill on FINE starves a decode
+on another engine of the process: Dolphin 8B decoded at 3.02 tokens per
+second while Qwen3.8-27B prefilled 8192 tokens on FINE, and at 7.65 with
+the prefill on 400 ops. So while another thread is in its decode phase, a
+thread's prefill flips to beside_caps(model), and each prefill step
+checks again: a prefill that started alone moves to them when a neighbor
+starts to decode, and back to FINE when the last one stops. A prefill
+alone keeps FINE. The size cap is there so that no buffer grows large
+enough to time out the GPU, and it limits how far a deep chunk's
+transients grow: a 32768-token Qwen3.8-27B prefill in 2048-token chunks
+peaked 0.79 GiB over FINE on (400, 128) and 1.78 GiB over on (400, 256).
+In that probe the decode caps and (400, 1024) timed out the GPU. A thread
+is in its decode phase from its decode flip until it flips to prefill,
+its engine goes idle (idle), its `gmlx run` or `gmlx chat` reply ends,
+it enters a hold, it drops its caps (clear_thread), or its thread ends.
 
 What sets a thread's caps, and how each meets the threads in decode:
 
@@ -94,13 +95,13 @@ STREAMED_DECODE = FINE
 # V4.1 Flash served streamed, an 8k prompt on (400, 100000) wired 13 GiB
 # within a quarter second and left 5.4 GB of pages free.
 STREAMED_PREFILL = FINE
-# The buffer size cap, in MB, of a prefill beside a decode: no buffer
-# large enough to time out the GPU or to keep a deep chunk's transients
-# live. A 32768-token prefill of Qwen3.8-27B in RAM, in 2048-token chunks,
-# peaked at 19.77 GiB on FINE, 20.56 on (400, 128), 21.55 on (400, 256)
-# and 23.95 on (400, 512). On (400, 1024) and on RAM_DECODE it failed with
-# a GPU timeout (kIOGPUCommandBufferCallbackErrorTimeout), on a 15 W supply
-# with the battery low, where the GPU may have been clamped.
+# The buffer size cap, in MB, of a prefill of a model in RAM beside a
+# decode, so that no buffer grows large enough to time out the GPU. It also
+# limits how far a deep chunk's transients grow. A 32768-token prefill of
+# Qwen3.8-27B in RAM, in 2048-token chunks, peaked at 19.77 GiB on FINE,
+# 20.56 on (400, 128), 21.55 on (400, 256) and 23.95 on (400, 512). On
+# (400, 1024) and on RAM_DECODE it timed out the GPU
+# (kIOGPUCommandBufferCallbackErrorTimeout).
 BESIDE_DECODE_MB = 128
 
 _FLAG = "_gmlx_cb_phase"
