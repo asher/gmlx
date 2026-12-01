@@ -225,8 +225,10 @@ def test_a_broken_split_names_its_mac_once(follower, why):
             blocker.join(30)
     reason = split.broken
     assert reason.startswith("beta: ") and reason.count("beta") == 1, reason
-    assert {"dead": "connection", "timeout": "FORWARD",
-            "evicted": "E_EVICTED"}[why] in reason, reason
+    # A closed end reads as the peer's close or as a reset, by timing:
+    # "the peer closed the connection" or "Connection reset by peer".
+    want = {"dead": "connection", "timeout": "FORWARD", "evicted": "E_EVICTED"}[why]
+    assert want in (reason.lower() if why == "dead" else reason), reason
     caches[2].evicted = True                    # nothing to free on a closed link
     link.close()
 
