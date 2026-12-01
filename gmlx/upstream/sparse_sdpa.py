@@ -39,6 +39,7 @@ from __future__ import annotations
 
 import mlx.core as mx
 
+from gmlx.device import cpu_default_device
 from gmlx.envflags import env_bool, env_int
 from gmlx.upstream.patching import wrapped_with
 
@@ -167,6 +168,10 @@ def _pads(cache, B):
 def _claim(queries, keys, values, cache, scale, mask, sinks):
     """Sparse output for a claimable deep decode call, else None."""
     if cache is None or not isinstance(keys, mx.array):
+        return None
+    # The paged op has no CPU kernel and refuses a CPU stream only at eval,
+    # past the try below.
+    if cpu_default_device():
         return None
     B, Hq = queries.shape[0], queries.shape[1]
     hd = queries.shape[-1]

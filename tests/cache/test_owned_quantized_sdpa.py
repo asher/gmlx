@@ -13,8 +13,8 @@ and run fused SDPA; those tests pin numerics against the dequantized
 reference and the upstream body, the threshold and the switch. At decode
 width, 8-bit K/V in 64-wide groups go to mlx_kquant's sdpa_decode_gqa
 when its build takes quantized operands and row starts; those tests pin
-the starts a batch cache's make_mask records, the fallbacks and the
-switch. Where a route does not apply, the result must equal the upstream
+the starts a batch cache's make_mask records, quantized or not, the
+fallbacks and the switch. Where a route does not apply, the result must equal the upstream
 body's exactly.
 
 The upstream body scales ``queries`` in place, so every call here takes
@@ -485,3 +485,20 @@ def test_make_mask_records_only_plain_decode_masks(monkeypatch):
     assert starts.tolist() == [3, 0] and starts.dtype == mx.int32
     for mask in (c.make_mask(4), c.make_mask(1, window_size=4)):
         assert owned_attention._registered_starts(mask) is None
+
+
+def test_a_batch_cache_records_its_plain_decode_masks_too(monkeypatch):
+    # The unquantized batch cache records the same starts, for the
+    # head_dim 128 decode route of gmlx.upstream.attn_hd512. A mask over
+    # uneven row ends records none: its rows end before the keys do.
+    _fresh_memo(monkeypatch)
+    c = owned.BatchKVCache([3, 0])
+    k = mx.zeros((2, 4, 8, 64), mx.float16)
+    c.update_and_fetch(k, k)
+    decode = c.make_mask(1)
+    starts = owned_attention._registered_starts(decode)
+    assert starts.tolist() == [3, 0] and starts.dtype == mx.int32
+    for mask in (c.make_mask(4), c.make_mask(1, window_size=4)):
+        assert owned_attention._registered_starts(mask) is None
+    c._set_row_ends([8, 6])
+    assert owned_attention._registered_starts(c.make_mask(1)) is None

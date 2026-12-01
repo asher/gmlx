@@ -369,13 +369,18 @@ def _zeros_like_queries(q, *args, **kwargs):
     return mx.zeros(q.shape, q.dtype)
 
 
+def _no_cpu() -> bool:
+    return False
+
+
 def route_claims(lang) -> dict:
     """Claims the gmlx attention routes take from the attention of
     ``lang``, by call, with every route gate open: the batched hd512 route
     at decode and verify width, its relay to a KV-shared consumer, the
     cascade route on a stamped batch cache and on a rotating one, a call
     both of those routes take, and the sparse route by opt-in. The fused
-    cascade and paged kernels are stand-ins that return zeros."""
+    cascade and paged kernels are stand-ins that return zeros, so their
+    claims run on either device."""
     import os
 
     import mlx_kquant
@@ -395,6 +400,7 @@ def route_claims(lang) -> dict:
     kernels = ("sdpa_decode_gqa_cascade", "sdpa_decode_gqa_paged")
     saved_kernels = {k: getattr(mlx_kquant, k, None) for k in kernels}
     saved = (hd512._installed, hd512._MIN_KV, cascade._installed_route)
+    saved_device = (cascade.cpu_default_device, sparse.cpu_default_device)
 
     def setenv(**kw):
         for k, v in kw.items():
@@ -410,6 +416,7 @@ def route_claims(lang) -> dict:
             setattr(mlx_kquant, k, _zeros_like_queries)
         hd512._installed, hd512._MIN_KV = True, 32
         cascade._installed_route = True
+        cascade.cpu_default_device = sparse.cpu_default_device = _no_cpu
         setenv(**env)
 
         full = attention(lang, 1)
@@ -477,6 +484,7 @@ def route_claims(lang) -> dict:
             else:
                 setattr(mlx_kquant, k, fn)
         hd512._installed, hd512._MIN_KV, cascade._installed_route = saved
+        cascade.cpu_default_device, sparse.cpu_default_device = saved_device
         setenv(**saved_env)
     return out
 

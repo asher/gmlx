@@ -8,36 +8,8 @@ adhere to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
-- SenseNova-Loop-9B GGUFs run, with image input through its mmproj,
-  speculative decoding on its built-in MTP head, and LoRA adapters from
-  `gmlx train` or llama.cpp.
-
-### Fixed
-
-- Two models served at once keep their own command buffer caps, so one
-  model's decode no longer runs on the caps of the other's prefill.
-- A plain request served after a speculative one no longer decodes on the
-  speculative rounds' command buffer caps.
-- `gmlx serve` loads a streamed model from its config, or after an earlier
-  streamed model, on the coarse command buffer caps `gmlx run` loads on.
-- Vision towers with attention heads of 72 or 80, as in SigLIP and Qwen2.5-VL,
-  run the same attention kernel whatever ran first in the process.
-- Mamba-2 layers with a state size off a multiple of 32 decode right on the
-  GPU, where the decode step dropped part of the state.
-- Gated delta and RWKV-7 layers with a head dim off a multiple of 32 decode
-  and verify right on the GPU, where the step kernels dropped part of a head.
-- Qwen3.5, Qwen3.6 and Qwen3.8-Flash-Next GGUFs from newer llama.cpp
-  converters, which merge `attn_qkv_gate` and `ssm_beta_alpha`, now load and
-  take LoRA adapters, including ones on the merged tensors.
-- Non-streamed chat requests with audio of an unknown format get a 400 that
-  names the formats the server reads, where they got a 500.
-- AIFF and raw AAC audio decode.
-- Inline M4A audio whose index follows the audio decodes, where chat ran the
-  model on no audio and embeddings refused it as too short to embed.
-- Non-streamed chat requests with audio that holds no samples get a 400, where
-  the model ran on an empty clip.
-- A chat model preload that waits on memory at startup is retried for up to
-  ten minutes, where it gave up and loaded on the first request.
+- SenseNova-Loop-9B GGUFs run, with image input, speculative decoding on
+  its MTP head and LoRA adapters.
 
 ### Changed
 
@@ -51,17 +23,44 @@ adhere to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   (`GMLX_DFLASH_ROW_FLOOR` default 0.3, was 0.5), which decodes faster.
 - Qwen3.8-Flash-Next decodes faster with its DFlash 2 or MTP drafter: a verify
   goes to the GPU as it is built. `GMLX_SPEC_VERIFY_BOUND=0` turns it off.
+- Llama 3 class models (head dim 128, grouped-query attention) decode faster
+  at long context, alone or in a batch.
 
 ### Fixed
 
-- Unloading a Qwen3.8-Flash-Next or Inkling-2-Mini model frees its recorded
-  layer graphs, which kept the model's weights in memory.
+- `--stream-cpu` no longer stops with a kernel error after 384 to 32768
+  tokens on models such as gpt-oss, Llama 3 70B, Gemma 4 and Qwen3.5 122B.
+- Qwen3.5, Qwen3.6 and Qwen3.8-Flash-Next GGUFs from newer llama.cpp
+  converters load and take LoRA adapters, where the load failed.
 - Gemma 2 models batch concurrent requests of different lengths, where the
   batch failed or decoded wrong text, and a load no longer warns against it.
 - Gemma 2 models run with `--kv-bits` on the affine scheme, where the first
   step on the quantized cache failed with a type error.
 - Gemma 2 models with `--kv-quant-scheme kvarn` keep their KV in fp16 and
   the load says why, where the first step failed.
+- Unloading a Qwen3.8-Flash-Next or Inkling-2-Mini model frees its recorded
+  layer graphs, which kept the model's weights in memory.
+- Vision towers with attention heads of 72 or 80, as in SigLIP and Qwen2.5-VL,
+  run the same attention kernel whatever ran first in the process.
+- Mamba-2 layers with a state size off a multiple of 32 decode right on the
+  GPU, where the decode step dropped part of the state.
+- Gated delta and RWKV-7 layers with a head dim off a multiple of 32 decode
+  and verify right on the GPU, where the step kernels dropped part of a head.
+- Two models served at once keep their own command buffer caps, and one
+  model decodes faster while the other prefills.
+- A plain request served after a speculative one no longer decodes on the
+  speculative rounds' command buffer caps.
+- `gmlx serve` loads a streamed model from its config, or after an earlier
+  streamed model, on the coarse command buffer caps `gmlx run` loads on.
+- A chat model preload that waits on memory at startup is retried for up to
+  ten minutes, where it gave up and loaded on the first request.
+- Non-streamed chat requests with audio of an unknown format get a 400 that
+  names the formats the server reads, where they got a 500.
+- AIFF and raw AAC audio decode.
+- Inline M4A audio whose index follows the audio decodes, where chat ran the
+  model on no audio and embeddings refused it as too short to embed.
+- Non-streamed chat requests with audio that holds no samples get a 400, where
+  the model ran on an empty clip.
 
 ## [0.5.8] - 2026-11-25
 

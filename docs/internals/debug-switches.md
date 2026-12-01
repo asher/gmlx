@@ -199,7 +199,9 @@ log the attention route.
 | `KV_KEY_BITS`, `KV_VALUE_BITS` | Upstream mlx-vlm widths for kvarn keys and values, for the whole server. They override [`GMLX_KVARN_BITS`](../env-vars.md#runtime). |
 | `GMLX_CASCADE_SDPA=0` | Disable the shared-prefix cascade decode route, which reads a shared prefix once per step for the whole batch. |
 | `GMLX_CASCADE_MIN_P` | Shortest shared prefix, in tokens, that the cascade route handles. The default is `1024`. |
-| `GMLX_GQA_SDPA_MINKV128` | Fewest keys at which Flint decode leaves stock attention for the mlx-kquant decode kernel. The default is `1024`. |
+| `GMLX_GQA_SDPA_MINKV128` | Fewest keys at which one-row head dim 128 decode at GQA group 8 or 10, as in Flint and Ripple, takes the mlx-kquant decode kernel. The default is `1024`. |
+| `GMLX_GQA_SDPA_MINKV128_MID` | Fewest keys at which one-row head dim 128 decode at GQA group 5 to 7 takes the mlx-kquant decode kernel. The default is `2048`. |
+| `GMLX_GQA_SDPA_MINKV128_MASK` | Fewest keys at which head dim 128 decode takes the mlx-kquant kernel at 1 row and GQA group 2 to 4, or in a served batch at 2 to 8 or 10. Default 4096. |
 | `GMLX_SWA_KQ=0` | On NAX GPUs (M5), keep sliding-window prefill (Flint, Gemma 4, Muse Glimmer, Muse Spark) on stock attention instead of the mlx-kquant window kernel. |
 | `GMLX_GQA_SDPA_NAX512=0` | On NAX GPUs (M5), keep gemma-4 global-layer decode on the previous kernel instead of the faster one past 768 to 3072 keys. |
 | `GMLX_MSA_GATHER_MIN` | Context length past which MiniMax-M3 prefill attends over each token's selected blocks instead of the masked full cache. The default is `16384`. |
@@ -283,7 +285,8 @@ fusions.
 | `GMLX_HY4_ROUTER_SPLIT=0` | Compute Hy4-flash router logits at decode widths with the stock matmul instead of the split-sum kernel. |
 | `GMLX_HY4_IMAGE_POS_1D=1` | Rotate Hy4-flash image slots at their slot index, as llama.cpp does, instead of the reference's (t, h, w) positions. |
 | `GMLX_CB_PHASE=0` | Disable the per-phase command-buffer caps (same output, slower decode). `MLX_MAX_OPS_PER_BUFFER` or `MLX_MAX_MB_PER_BUFFER` set by hand holds in every phase. |
-| `GMLX_CB_FINE_DECODE=1` | Decode a model in memory on 50 ops per command buffer instead of 400, both with no size cap. Prefill and streamed models keep their caps. |
+| `GMLX_CB_FINE_DECODE=1` | Decode a model in memory on 50 ops per command buffer, not 400, with no size cap, and its prefill beside a decode on 50 ops. Streamed models keep theirs. |
+| `GMLX_CB_BESIDE_MB=<mb>` | Most MB per command buffer of an in-memory model's prefill beside another engine's decode. The default is `2048`; a value not a positive whole number keeps it. |
 | `GMLX_NATIVE_FP` | MXFP4 and NVFP4 layout. `auto`, the default, keeps the file bytes as `wire` does, and `packed` copies MoE experts into MLX's layout. |
 | `GMLX_BATCH_INVARIANT=1` | Run small float `nn.Linear` layers on a row-count-invariant kernel. Raw-array routers, router calls under 64 rows and training are not covered. |
 | `GMLX_BATCH_INVARIANT_MAX_OUT` | Most outputs of a float projection that the batch-invariant kernel takes. The default is `512`. |

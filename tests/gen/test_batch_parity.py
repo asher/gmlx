@@ -89,9 +89,9 @@ N_TOKENS = 32
 # ULP scales with logit magnitude (0.0/0.0625/0.125 measured on qwen3/phi3/gemma4,
 # but ~0.5-1.0 nat once an uncapped model's top logits run large), so a tight bound
 # would flake on a genuine tie. A real attention/masking/position bug instead
-# promotes a far-rank token at *many* nats: gemma2's batched path before its mask
-# fix showed rank-16-to-137 tokens at 2.3-7.0 nats - the divergence
-# magnitude this bound is calibrated against. 1.3 clears any plausible bf16-ULP tie
+# promotes a far-rank token at many nats: gemma2's batched path before its mask
+# fix showed rank-16-to-137 tokens at 2.3-7.0 nats, the divergence magnitude this
+# bound is calibrated against. 1.3 clears any plausible bf16-ULP tie
 # yet stays far below that real-bug regime (the failure prints the rank to confirm).
 TIE_EPS = 1.3
 

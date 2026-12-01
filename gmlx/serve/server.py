@@ -3290,11 +3290,12 @@ def _serve(cfg: ServerCfg, a, reload_fn) -> int:
     # (deep-context safety; see server_memory).
     from .memory import apply_cache_limit
     apply_cache_limit(cfg)
-    from .cb_phase import (FINE, STREAMED_DECODE, STREAMED_PREFILL, decode_caps,
-                           install_cb_phase_flips)
+    from .cb_phase import (FINE, STREAMED_DECODE, STREAMED_PREFILL, beside_caps,
+                           decode_caps, install_cb_phase_flips)
     if install_cb_phase_flips():
         print(f"[server] command buffer caps: per-phase (decode {decode_caps(None)}, "
-              f"prefill {FINE}; streamed decode {STREAMED_DECODE}, "
+              f"prefill {FINE}, prefill beside a decode {beside_caps(None)}; "
+              f"streamed decode {STREAMED_DECODE}, "
               f"streamed prefill {STREAMED_PREFILL})")
     else:
         print("[server] command buffer caps: not installed "

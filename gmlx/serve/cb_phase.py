@@ -17,13 +17,56 @@ while the next layer allocates.
 MLX reads the caps on the thread that encodes, and kq.set_thread_cb_caps
 gives one thread caps of its own, which win over the global table that
 kq.set_cb_caps writes. The serve engine flips its own thread at prompt
-steps (prefill_caps of the batch's model) and decode steps (decode_caps),
+steps (the prefill caps of the batch's model, below) and decode steps
+(decode_caps),
 and `gmlx run` (its bench too) and `gmlx chat` wrap the token-step
 generators the same way. The engines of a residency pool each step on
 their own thread, so a model in RAM and a streamed one decoding at once
 keep their own caps. GMLX_CB_PHASE=0, or the user's own
 MLX_MAX_OPS_PER_BUFFER or MLX_MAX_MB_PER_BUFFER, sets no thread caps in
 any phase.
+
+A prefill on FINE starves a decode on another engine of the process, so
+while another thread is in its decode phase, a thread's prefill flips to
+beside_caps(model): for a model in RAM the decode ops count of its model,
+with buffers of at most BESIDE_DECODE_MB or the MB that GMLX_CB_BESIDE_MB
+sets, and for a streamed model its prefill caps. Each prefill step checks
+again: a prefill that started alone moves to them when a neighbor starts
+to decode, and back to FINE when the last one stops. A prefill alone
+keeps FINE.
+
+The size cap trades the decode beside a prefill against the prefill's
+transient memory. Dolphin 8B, which decoded at about 75 tokens per
+second alone, decoded at these while Qwen3.8-27B prefilled 8192 tokens
+beside it, two rounds a cap: 3.11 and 3.41 at 256 MB, 4.43 and 4.43 at
+512, 5.90 and 6.00 at 1024, 8.64 and 8.72 at 2048, and 7.65 and 7.66
+with no size cap. The prefill took 11.6 to 13.1 s at each. A 32768-token
+Qwen3.8-27B prefill in 2048-token chunks peaked over FINE by 0.79 GiB at
+128 MB, 1.78 at 256, 4.18 at 512, 8.82 at 1024, 19.06 at 2048 and 48.46
+with no size cap. At 2048 the decode is fastest, with less than half the
+transients of no size cap.
+
+A thread is in its decode phase from its decode flip until it flips to
+prefill, its engine goes idle (idle), its `gmlx run` or `gmlx chat` reply
+ends, it enters a hold, it drops its caps (clear_thread), or its thread
+ends.
+
+What sets a thread's caps, and how each meets the threads in decode:
+
+  flip("decode")      decode_caps(model); the thread is in decode
+  flip("prefill")     prefill_caps(model) alone, beside_caps(model) beside
+                      a thread in decode; checked again at each step
+  idle                an engine with no request in flight leaves decode
+  phased_steps        flips as the engine does; its end takes out the
+                      decode entry its first token made
+  hold                FINE for the block; the thread leaves decode
+  spec_rounds         FINE_DECODE for a decoding thread's rounds
+  thread_caps         a block's own caps (one_buffer, the verify lift)
+  snapshot, restore   a job's flips, then the caps from before
+  clear_thread        no caps of its own; the thread leaves decode
+  lift, end_lift      the global table, for a streamed load
+
+GMLX_CB_PHASE=0 and the user's pin set no thread caps in any of them.
 
 The CLI lifts the global caps to COARSE for the load of a streamed model,
 and the streamed install ends the lift (end_lift), so no phase of a
@@ -45,6 +88,8 @@ import os
 import threading
 import weakref
 
+from gmlx.envflags import env_int
+
 COARSE = (400, 100000)
 FINE = (50, 50)  # the MLX device defaults on a Max or Ultra chip
 # Decode caps of a model in RAM. FINE_DECODE, 50 ops with no size cap,
@@ -60,6 +105,12 @@ STREAMED_DECODE = FINE
 # V4.1 Flash served streamed, an 8k prompt on (400, 100000) wired 13 GiB
 # within a quarter second and left 5.4 GB of pages free.
 STREAMED_PREFILL = FINE
+# The buffer size cap, in MB, of a prefill of a model in RAM beside a
+# decode, unless GMLX_CB_BESIDE_MB sets another. The module docstring has
+# the decode beside a prefill and the prefill's transients by cap. A
+# 32768-token prefill of Qwen3.8-27B in RAM, in 2048-token chunks, peaked
+# at 19.77 GiB on FINE, 38.83 on (400, 2048) and 68.23 on RAM_DECODE.
+BESIDE_DECODE_MB = 2048
 
 _FLAG = "_gmlx_cb_phase"
 _STREAMED_ATTR = "_gmlx_cb_streamed"
@@ -68,14 +119,26 @@ _ENV_CAPS = ("MLX_MAX_OPS_PER_BUFFER", "MLX_MAX_MB_PER_BUFFER")
 # phase caps stay off with it.
 _KQ_CALLS = ("set_cb_caps", "set_thread_cb_caps", "clear_thread_cb_caps")
 _UNSET = object()
-# Process-wide: the kq module, the CLI's lift, and pre_lift, the global
-# caps end_lift sets back while a lift holds.
-_state: dict = {"kq": None, "lifted": False, "pre_lift": None}
+# Process-wide: the kq module, the CLI's lift, pre_lift, the global caps
+# end_lift sets back while a lift holds, decoders, each thread in its
+# decode phase with the generation of its entry, gen, the last generation
+# given, epoch, a count of the changes to decoders, and ended, the decode
+# entries of the replies that ended, for the next holder of _DECODE_LOCK
+# to take out.
+_state: dict = {"kq": None, "lifted": False, "pre_lift": None,
+                "decoders": {}, "gen": 0, "epoch": 0, "ended": []}
 # The phase a hold records, which no engine flips to.
 _HOLD = "hold"
 # lift and end_lift on separate threads: the global write and pre_lift go
 # together.
 _LOCK = threading.Lock()
+# Guards decoders, gen and epoch: every change to them, and every read of
+# decoders, holds it. A reply's end takes no lock. The cycle collector
+# finalizes an abandoned reply on whichever thread it runs on, which can
+# be one inside a locked section, and a thread that waited on the lock
+# there would wait on itself. The end appends to ended, and the next
+# holder takes it out.
+_DECODE_LOCK = threading.Lock()
 
 
 class _Thread(threading.local):
@@ -83,13 +146,16 @@ class _Thread(threading.local):
     when it has none and reads the global table. model: a weak reference
     to the model the caps were last set for, None for a flip without a
     model, _UNSET when the last set had no model. holds: the hold blocks
-    the thread is in. spec: its speculative rounds are on."""
+    the thread is in. spec: its speculative rounds are on. epoch: the
+    epoch its last prefill flip read alone, None when the flip found a
+    thread in decode or its caps were set otherwise."""
 
     phase: str | None
     caps: tuple[int, int] | None
     model: object
     holds: int
     spec: bool
+    epoch: int | None
 
     def __init__(self):
         self.phase = None
@@ -97,6 +163,7 @@ class _Thread(threading.local):
         self.model = _UNSET
         self.holds = 0
         self.spec = False
+        self.epoch = None
 
 
 _tl = _Thread()
@@ -122,6 +189,74 @@ def _put(kq, caps) -> None:
     _tl.caps = caps
 
 
+def _in_decode(on: bool) -> None:
+    """Put this thread in its decode phase, under a new generation, or
+    take it out."""
+    me = threading.current_thread()
+    with _DECODE_LOCK:
+        _drain()
+        decoders = _state["decoders"]
+        if (me in decoders) == on:
+            return
+        if on:
+            _state["gen"] += 1
+            decoders[me] = _state["gen"]
+        else:
+            del decoders[me]
+        _state["epoch"] += 1
+
+
+def _entry() -> tuple[threading.Thread, int] | None:
+    """This thread's decode entry, the thread and the generation it
+    entered its decode phase under, or None out of it."""
+    me = threading.current_thread()
+    with _DECODE_LOCK:
+        gen = _state["decoders"].get(me)
+    return None if gen is None else (me, gen)
+
+
+def _end_decode(entry: tuple[threading.Thread, int]) -> None:
+    """A reply's decode entry ended: record it for the next holder of
+    _DECODE_LOCK to take out. Takes no lock, so a collection inside a
+    locked section can run it."""
+    _state["ended"].append(entry)
+
+
+def _drain() -> None:
+    """Take each ended entry's thread out of its decode phase, unless the
+    thread entered it again since, under a newer generation. The caller
+    holds _DECODE_LOCK."""
+    ended, decoders = _state["ended"], _state["decoders"]
+    while ended:
+        thread, gen = ended.pop()
+        if decoders.get(thread) == gen:
+            del decoders[thread]
+            _state["epoch"] += 1
+
+
+def _beside_decode() -> tuple[bool, int]:
+    """Whether another live thread is in its decode phase, and the epoch
+    the answer holds for. A thread that ended in its decode phase is
+    dropped."""
+    me = threading.current_thread()
+    with _DECODE_LOCK:
+        _drain()
+        decoders = _state["decoders"]
+        dead = [t for t in decoders if not t.is_alive()]
+        for t in dead:
+            del decoders[t]
+        if dead:
+            _state["epoch"] += 1
+        return any(t is not me for t in decoders), _state["epoch"]
+
+
+def idle() -> None:
+    """This thread's engine has no request in flight, so it is in no
+    decode phase. Its caps stay. The serve engine calls it each time it
+    waits for a request with none in flight."""
+    _in_decode(False)
+
+
 def snapshot() -> tuple:
     """This thread's phase and caps, for :func:`restore`."""
     return _tl.phase, _tl.caps
@@ -142,11 +277,12 @@ def clear_thread() -> None:
     """Drop this thread's caps, so it runs on the global caps, and its
     record, so its next flip sets its caps again. A thread calls it before
     a load, and an engine thread on exit."""
+    _in_decode(False)
     if _tl.caps is not None:
         kq = _kq()
         if kq:
             _put(kq, None)
-    _tl.phase, _tl.caps, _tl.model = None, None, _UNSET
+    _tl.phase, _tl.caps, _tl.model, _tl.epoch = None, None, _UNSET, None
 
 
 def _streamed(model) -> bool:
@@ -190,6 +326,18 @@ def spec_rounds(on: bool, model=None) -> None:
         _set(decode_caps(model), "decode", model)
 
 
+def beside_caps(model) -> tuple[int, int]:
+    """The caps of a prefill of ``model`` beside a decode: for a model in
+    RAM the ops count of decode_caps(model), with buffers of at most
+    BESIDE_DECODE_MB, or GMLX_CB_BESIDE_MB when that is a positive whole
+    number of MB, and for a streamed model prefill_caps(model)."""
+    if _streamed(model):
+        return prefill_caps(model)
+    ops, mb = decode_caps(model)
+    cap = env_int("GMLX_CB_BESIDE_MB", BESIDE_DECODE_MB)
+    return ops, min(mb, cap if cap > 0 else BESIDE_DECODE_MB)
+
+
 def prefill_caps(model) -> tuple[int, int]:
     """The prefill caps for ``model``: STREAMED_PREFILL when its experts
     stream from the drive, FINE otherwise."""
@@ -217,12 +365,14 @@ def _same_model(model) -> bool:
     return model is not None and ref() is model
 
 
-def _set(caps: tuple[int, int], ph: str | None, model=_UNSET) -> None:
+def _set(caps: tuple[int, int], ph: str | None, model=_UNSET,
+         epoch: int | None = None) -> None:
     """Give this thread ``caps``. Dedupes on the caps it holds, so a phase
     change that keeps the caps costs nothing and a model change that moves
-    them under one phase still applies. Records the phase and the model it
-    was set for. While the thread is in a hold block, every set is of FINE
-    and records the hold's phase."""
+    them under one phase still applies. Records the phase, the model it
+    was set for and the epoch a prefill flip read alone. While the thread
+    is in a hold block, every set is of FINE and records the hold's
+    phase."""
     if _tl.holds:
         caps, ph = FINE, _HOLD
     if _tl.caps != caps:
@@ -232,6 +382,7 @@ def _set(caps: tuple[int, int], ph: str | None, model=_UNSET) -> None:
         _put(kq, caps)
     _tl.phase = ph
     _tl.model = _UNSET if model is _UNSET else _ref(model)
+    _tl.epoch = epoch
 
 
 def _set_global(caps: tuple[int, int]) -> tuple[int, int] | None:
@@ -262,15 +413,30 @@ def _live() -> bool:
 
 
 def flip(phase: str, model=None) -> None:
-    """Set this thread's caps for ``phase``: prefill_caps(model) for
-    prefill, decode_caps(model) for decode. A repeat of the last phase for
-    the last model returns at once: the engine flips at every step."""
-    if _tl.phase == phase and _same_model(model):
+    """Set this thread's caps for ``phase``: decode_caps(model) for
+    decode, and for prefill prefill_caps(model), or beside_caps(model)
+    while another thread is in its decode phase. A decode flip puts the
+    thread in its decode phase, outside a hold, and a prefill flip takes
+    it out. A repeat of the last phase for the last model returns at once,
+    a prefill's only when it ran alone and no thread has entered or left
+    its decode phase since: the engine flips at every step. A prefill
+    beside a decode checks again at each step, so a neighbor whose thread
+    ended in its decode phase is dropped."""
+    decode = phase == "decode"
+    _in_decode(decode and not _tl.holds)
+    if _tl.phase == phase and _same_model(model) and (
+            decode or _tl.epoch == _state["epoch"]):
         return
     if not _live():
         return
-    caps = decode_caps(model) if phase == "decode" else prefill_caps(model)
-    _set(caps, phase, model)
+    if decode:
+        _set(decode_caps(model), phase, model)
+        return
+    beside, epoch = _beside_decode()
+    if beside:
+        _set(beside_caps(model), phase, model)
+    else:
+        _set(prefill_caps(model), phase, model, epoch)
 
 
 @contextlib.contextmanager
@@ -287,6 +453,7 @@ def hold():
         return
     outer = _tl.holds == 0
     saved = (_tl.phase, _tl.caps, _tl.model)
+    _in_decode(False)
     _tl.holds += 1
     try:
         _set(FINE, _HOLD)
@@ -297,7 +464,7 @@ def hold():
             phase, caps, model = saved
             if _tl.caps != caps:
                 _put(kq, caps)
-            _tl.phase, _tl.model = phase, model
+            _tl.phase, _tl.model, _tl.epoch = phase, model, None
 
 
 @contextlib.contextmanager
@@ -427,21 +594,30 @@ def install_cb_phase_flips() -> bool:
 
 
 def phased_steps(gen, model=None):
-    """Iterate a token-step generator on prefill_caps(model) through its
-    prefill and decode_caps(model) from the first token on. The generator
+    """Iterate a token-step generator on flip's prefill caps for ``model``
+    through its prefill and decode_caps(model) from the first token on. The generator
     body runs on the first next(), so the prefill flip happens here, not
     at call. Closing this generator closes the wrapped one at once, so its
     own cleanup, such as a speculative loop's mid-round cache rollback,
-    runs before the caller goes on."""
+    runs before the caller goes on. Its end takes the thread out of the
+    decode phase its first token put it in, whichever thread ends it. A
+    thread that has entered its decode phase again since, for a newer
+    reply, stays in. The end records the entry without a lock, and the
+    next flip, idle, hold or clear_thread on any thread takes it out."""
     flip("prefill", model)
-    first = True
+    entry, first = None, True
     try:
         for item in gen:
             if first:
-                flip("decode", model)
                 first = False
+                flip("decode", model)
+                entry = _entry()
             yield item
     finally:
+        if entry is not None:
+            _end_decode(entry)
+        # The collector can run this on a thread that holds _DECODE_LOCK,
+        # so no cleanup of the wrapped generator may take it.
         close = getattr(gen, "close", None)
         if close is not None:
             close()

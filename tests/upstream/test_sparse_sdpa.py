@@ -153,6 +153,21 @@ def test_route_left_padded_matches_manual_call(monkeypatch):
     assert mx.array_equal(got, want)
 
 
+def test_a_deep_decode_on_the_cpu_device_is_not_claimed(monkeypatch):
+    """The paged op has no CPU kernel and refuses a CPU stream only at
+    eval, past the claim's except. A deep decode step on the CPU device,
+    as `gmlx run --stream-cpu` runs it, is not claimed."""
+    monkeypatch.setenv("GMLX_SPARSE_MIN_S", "1024")
+    monkeypatch.setenv("GMLX_SPARSE_K", "512")
+    prev = mx.default_device()
+    mx.set_default_device(mx.cpu)
+    try:
+        q, k, v = _mk(2, 16, 8, 4096)
+        assert sp._claim(q, k, v, _FakeCache(), 0.125, None, None) is None
+    finally:
+        mx.set_default_device(prev)
+
+
 def test_select_pages_per_row_pads():
     pads = [0, 640, 1000]
     q, k, _ = _mk(3, 16, 8, 4096)

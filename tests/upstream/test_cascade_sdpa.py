@@ -338,6 +338,29 @@ def test_starts_memoized_on_pad_identity(monkeypatch):
     assert cache._gmlx_casc_starts is not memo
 
 
+def test_a_stamped_decode_on_the_cpu_device_is_not_claimed(monkeypatch):
+    """The fused op has no CPU kernel and refuses a CPU stream only at
+    eval, past the claim's except. A stamped decode step on the CPU device,
+    as `gmlx run --stream-cpu` runs it, falls through to the seam's
+    original and evaluates."""
+    _install()
+    monkeypatch.setenv("GMLX_CASCADE_MIN_P", "256")
+    prev = mx.default_device()
+    mx.set_default_device(mx.cpu)
+    try:
+        pads = [0, 64, 128, 32]
+        q, k, v = _shared_batch(4, 16, 8, 2048, 96, pads)
+        cache = _FakeBatchCache(pads, P=2048)
+        assert cs._claim(q, k, v, cache, 0.125, None, None) is None
+        n0 = cs.claims()
+        out = llama_mod.scaled_dot_product_attention(
+            q, k, v, cache=cache, scale=0.125, mask=None)
+        mx.eval(out)
+    finally:
+        mx.set_default_device(prev)
+    assert cs.claims() == n0
+
+
 def test_install_idempotent_and_killable(monkeypatch):
     _install()
     route = llama_mod.scaled_dot_product_attention
@@ -369,6 +392,9 @@ def test_rotating_cache_declined_past_window(monkeypatch, origin):
 
     monkeypatch.setattr(mlx_kquant, "sdpa_decode_gqa_cascade", spy,
                         raising=False)
+    # The spy stands in for the Metal kernel, so the claim runs on either
+    # device.
+    monkeypatch.setattr(cs, "cpu_default_device", lambda: False)
     route = llama_mod.scaled_dot_product_attention
     W, P, suf, hq, hkv, d = 64, 96, [10, 7], 4, 2, 64
     L = P + max(suf)

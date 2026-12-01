@@ -27,8 +27,11 @@ pytestmark = pytest.mark.skipif(
 HIGH = 1 << 20
 N_ADDS = 12
 ONE_BUFFER = [0] * N_ADDS
+# A prefill beside a decode: the decode ops count with buffers capped in
+# size. The fixed graph's arrays sit far under the size cap: one buffer.
+BESIDE = ONE_BUFFER
 # The test's phase caps, by ops cap: each splits the graph its own way.
-GLOBAL, PREFILL, LIFT = (5, HIGH), (3, HIGH), (7, HIGH)
+GLOBAL, PREFILL, LIFT, STREAMED = (5, HIGH), (3, HIGH), (7, HIGH), (2, HIGH)
 
 
 def split(caps):
@@ -50,6 +53,23 @@ def commits():
     return log
 
 
+def large_commits(n=1 << 20):
+    """The buffer of each probe of a graph whose every add reads a fresh
+    4 MB array, as a prefill chunk reads its layers' weights, evaluated
+    here."""
+    xs = [mx.ones((n,), dtype=mx.float32) for _ in range(N_ADDS)]
+    h = mx.zeros((n,), dtype=mx.float32)
+    mx.eval(h, *xs)
+    mx.synchronize()
+    kq.cb_probe_log()
+    for x in xs:
+        h = kq.cb_probe(h + x)
+    mx.eval(h)
+    log = kq.cb_probe_log()
+    assert len(log) == N_ADDS and mx.all(h == N_ADDS).item()
+    return log
+
+
 class _Marked:
     """A model the streaming install marked, in RAM or streamed."""
 
@@ -60,19 +80,23 @@ class _Marked:
 @pytest.fixture
 def phases(monkeypatch):
     """cb_phase live on the real caps: global caps of GLOBAL, prefill on
-    PREFILL, a model in RAM decoding in one buffer, the lift on LIFT. The
+    PREFILL, a model in RAM decoding in one buffer, a streamed one on
+    STREAMED, the lift on LIFT, and no thread in its decode phase. The
     global table goes back as the fixture found it."""
     import gmlx.serve.cb_phase as cb_phase
 
     for k in ("MLX_MAX_OPS_PER_BUFFER", "MLX_MAX_MB_PER_BUFFER",
-              "GMLX_CB_PHASE", "GMLX_CB_FINE_DECODE"):
+              "GMLX_CB_PHASE", "GMLX_CB_FINE_DECODE", "GMLX_CB_BESIDE_MB"):
         monkeypatch.delenv(k, raising=False)
     monkeypatch.setitem(cb_phase._state, "kq", None)
     monkeypatch.setitem(cb_phase._state, "lifted", False)
     monkeypatch.setitem(cb_phase._state, "pre_lift", None)
+    monkeypatch.setitem(cb_phase._state, "decoders", {})
+    monkeypatch.setitem(cb_phase._state, "ended", [])
     monkeypatch.setattr(cb_phase, "FINE", PREFILL)
     monkeypatch.setattr(cb_phase, "STREAMED_PREFILL", PREFILL)
     monkeypatch.setattr(cb_phase, "RAM_DECODE", (HIGH, HIGH))
+    monkeypatch.setattr(cb_phase, "STREAMED_DECODE", STREAMED)
     monkeypatch.setattr(cb_phase, "COARSE", LIFT)
     cb_phase.clear_thread()
     table = kq.set_cb_caps(*GLOBAL)
@@ -110,20 +134,27 @@ def _threads(*bodies):
     return out
 
 
-def test_two_engines_in_different_phases_keep_their_own_caps(phases):
+def test_a_prefill_beside_a_decoding_engine_commits_at_decode_granularity(phases):
+    """Two engines of one server: a streamed model decodes on its own caps
+    while a model in RAM prefills. The prefill takes its own model's
+    decode caps: on FINE its buffers starve the decode."""
     held = threading.Barrier(2)
 
     def prefill():
-        phases.flip("prefill", _Marked(False))
         held.wait(timeout=60)
-        return commits()
+        phases.flip("prefill", _Marked(False))
+        seen = commits()
+        held.wait(timeout=60)
+        return seen
 
     def decode():
-        phases.flip("decode", _Marked(False))
+        phases.flip("decode", _Marked(True))
         held.wait(timeout=60)
-        return commits()
+        seen = commits()
+        held.wait(timeout=60)
+        return seen
 
-    assert _threads(prefill, decode) == [split(PREFILL), ONE_BUFFER]
+    assert _threads(prefill, decode) == [BESIDE, split(STREAMED)]
     # A thread that flipped nothing encodes on the global caps.
     assert commits() == split(GLOBAL)
 
@@ -165,6 +196,163 @@ def test_a_segment_decoding_leaves_a_local_engines_prefill_caps(phases):
     assert seg_seen == ONE_BUFFER
     assert engine_seen == engine_after == split(PREFILL)
     assert commits() == split(GLOBAL)
+
+
+def test_a_large_prefill_beside_a_decode_splits_its_buffers_by_size(
+        phases, monkeypatch):
+    """Beside a decode, a prefill whose adds read large arrays commits
+    more than one buffer at the size cap, where the decode caps of the
+    engine beside it hold the same graph in one. Each thread evaluates
+    while the other waits, so no commit of one lands in the other's
+    count."""
+    monkeypatch.setattr(phases, "BESIDE_DECODE_MB", 1)
+    decoded, done = threading.Event(), threading.Event()
+
+    def prefill():
+        try:
+            assert decoded.wait(timeout=60)
+            phases.flip("prefill", _Marked(False))
+            return large_commits()
+        finally:
+            done.set()
+
+    def decode():
+        try:
+            phases.flip("decode", _Marked(False))
+            return large_commits()
+        finally:
+            decoded.set()
+            done.wait(timeout=60)
+
+    beside, decoding = _threads(prefill, decode)
+    assert decoding == ONE_BUFFER
+    assert len(set(beside)) > 1
+
+
+def test_a_prefill_alone_commits_at_fine_granularity(phases):
+    """Beside engines in no decode phase, a prefill keeps FINE: one that
+    decoded and went idle, one that left its decode for a prefill of its
+    own, and one whose `gmlx run` reply ended."""
+    ready, done = threading.Barrier(4), threading.Event()
+
+    def went_idle():
+        phases.flip("decode", _Marked(False))
+        phases.idle()
+        ready.wait(timeout=60)
+        done.wait(timeout=60)
+
+    def own_prefill():
+        phases.flip("decode", _Marked(False))
+        phases.flip("prefill", _Marked(False))
+        ready.wait(timeout=60)
+        done.wait(timeout=60)
+
+    def reply_ended():
+        assert list(phases.phased_steps(iter(range(3)), _Marked(False))) == [0, 1, 2]
+        ready.wait(timeout=60)
+        done.wait(timeout=60)
+
+    def prefill():
+        ready.wait(timeout=60)
+        phases.flip("prefill", _Marked(False))
+        seen = commits()
+        done.set()
+        return seen
+
+    assert _threads(went_idle, own_prefill, reply_ended, prefill)[3] == split(PREFILL)
+
+
+def test_a_prefill_moves_as_its_neighbor_starts_and_stops_decoding(phases):
+    """Each prefill step checks again. A prefill that started alone moves
+    to the decode caps when the engine beside it starts to decode, back to
+    FINE when that engine goes idle, to the decode caps when it decodes
+    again, and back once that engine drops its caps."""
+    step = threading.Barrier(2)
+    model = _Marked(False)
+
+    def prefill():
+        seen = []
+        for i in range(5):
+            if i:                       # the neighbor changes in between
+                step.wait(timeout=60)
+                step.wait(timeout=60)
+            phases.flip("prefill", model)
+            seen.append(commits())
+        return seen
+
+    def neighbor():
+        for change in (lambda: phases.flip("decode", _Marked(False)), phases.idle,
+                       lambda: phases.flip("decode", _Marked(False)),
+                       phases.clear_thread):
+            step.wait(timeout=60)
+            change()
+            step.wait(timeout=60)
+
+    seen, _ = _threads(prefill, neighbor)
+    assert seen == [split(PREFILL), BESIDE, split(PREFILL), BESIDE,
+                    split(PREFILL)]
+
+
+def test_a_prefill_drops_a_neighbor_whose_thread_ended_in_decode(phases):
+    """The engine beside a prefill ends its thread in its decode phase,
+    without leaving it. The prefill's next step is back on FINE."""
+    decoding, end = threading.Event(), threading.Event()
+
+    def neighbor():
+        phases.flip("decode", _Marked(False))
+        decoding.set()
+        end.wait(timeout=60)
+
+    gone = threading.Thread(target=neighbor)
+    gone.start()
+
+    def prefill():
+        try:
+            assert decoding.wait(timeout=60)
+            model = _Marked(False)
+            phases.flip("prefill", model)
+            seen = [commits()]
+        finally:
+            end.set()
+            gone.join(timeout=60)
+        phases.flip("prefill", model)
+        seen.append(commits())
+        return seen
+
+    assert _threads(prefill) == [[BESIDE, split(PREFILL)]]
+
+
+def test_a_reply_closed_on_another_thread_takes_its_own_thread_out(phases):
+    """A `gmlx run` reply decodes on one thread and its generator is closed
+    on another, itself decoding. The close takes the reply's thread out of
+    its decode phase and leaves the closing thread's as it was."""
+    handed, closed, done = threading.Event(), threading.Event(), threading.Event()
+    box: dict = {}
+
+    def reply():
+        gen = phases.phased_steps(iter(range(3)), _Marked(False))
+        assert next(gen) == 0
+        box["gen"] = gen
+        handed.set()
+        done.wait(timeout=60)
+
+    def closer():
+        phases.flip("decode", _Marked(False))
+        assert handed.wait(timeout=60)
+        box["gen"].close()
+        kept = threading.current_thread() in phases._state["decoders"]
+        phases.idle()
+        closed.set()
+        return kept
+
+    def prefill():
+        assert closed.wait(timeout=60)
+        phases.flip("prefill", _Marked(False))
+        seen = commits()
+        done.set()
+        return seen
+
+    assert _threads(reply, closer, prefill)[1:] == [True, split(PREFILL)]
 
 
 def test_one_buffer_and_the_verify_lift_reach_a_phased_thread(phases):
