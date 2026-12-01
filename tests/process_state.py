@@ -212,7 +212,7 @@ def global_cb_caps():
 
 # The cb_phase fields this module hands back, as its import leaves them:
 # the test thread's record, then the process-wide lift and the threads in
-# their decode phase.
+# their decode phase, each with the generation of its entry.
 _CB_PHASE_THREAD = {"phase": None, "caps": None, "holds": 0, "spec": False}
 _CB_PHASE_FRESH = {**_CB_PHASE_THREAD, "lifted": False, "pre_lift": None,
                    "decoders": frozenset()}
@@ -230,7 +230,7 @@ def _cb_phase_state():
         return None
     return {**{k: getattr(mod._tl, k) for k in _CB_PHASE_THREAD},
             "lifted": mod._state["lifted"], "pre_lift": mod._state["pre_lift"],
-            "decoders": frozenset(mod._state["decoders"])}
+            "decoders": frozenset(mod._state["decoders"].items())}
 
 
 def _put_back_cb_phase(fields: dict) -> bool:
@@ -244,7 +244,7 @@ def _put_back_cb_phase(fields: dict) -> bool:
     mod._tl.model, mod._tl.epoch = mod._UNSET, None
     mod._state["lifted"], mod._state["pre_lift"] = (fields["lifted"],
                                                     fields["pre_lift"])
-    mod._state["decoders"] = set(fields["decoders"])
+    mod._state["decoders"] = dict(fields["decoders"])
     mod._state["epoch"] += 1
     return True
 

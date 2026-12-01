@@ -51,7 +51,7 @@ def install(monkeypatch, cb_phase, table=(50, 50)) -> FakeCaps:
     monkeypatch.setitem(cb_phase._state, "kq", fake)
     monkeypatch.setitem(cb_phase._state, "lifted", False)
     monkeypatch.setitem(cb_phase._state, "pre_lift", None)
-    monkeypatch.setitem(cb_phase._state, "decoders", set())
+    monkeypatch.setitem(cb_phase._state, "decoders", {})
     for name, value in (("phase", None), ("caps", None),
                         ("model", cb_phase._UNSET), ("holds", 0),
                         ("spec", False), ("epoch", None)):

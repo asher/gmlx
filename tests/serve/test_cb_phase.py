@@ -286,6 +286,41 @@ def test_phased_steps_close_closes_wrapped_generator(fake_kq):
     assert events == ["inner closed"]
 
 
+def _prefill_elsewhere(fake):
+    """The caps a prefill of a model in RAM takes on a thread of its own."""
+    import gmlx.serve.cb_phase as cb_phase
+
+    def prefill():
+        cb_phase.flip("prefill", _model(False))
+        caps = fake.get_cb_caps()
+        cb_phase.clear_thread()
+        return caps
+
+    return _on_thread(prefill)
+
+
+@pytest.mark.parametrize("ended_on", ["the same thread", "another thread"])
+def test_an_older_reply_that_ends_late_leaves_a_newer_reply_in_decode(
+        fake_kq, ended_on):
+    """A reply is left mid-decode and the next one starts on the same
+    thread; the old reply's generator is finalized (closed) only after the
+    new one's first token, on the thread that runs them or on another. A
+    prefill elsewhere stays beside the new reply's decode until it ends."""
+    import gmlx.serve.cb_phase as cb_phase
+
+    old = cb_phase.phased_steps(iter(range(3)), _model(False))
+    assert next(old) == 0
+    new = cb_phase.phased_steps(iter(range(3)), _model(False))
+    assert next(new) == 0
+    if ended_on == "the same thread":
+        old.close()
+    else:
+        _on_thread(old.close)
+    assert _prefill_elsewhere(fake_kq) == cb_phase.beside_caps(_model(False))
+    new.close()
+    assert _prefill_elsewhere(fake_kq) == cb_phase.FINE
+
+
 def test_a_prefill_beside_a_decode_keeps_its_buffers_bounded(fake_kq):
     """Beside another engine's decode, a prefill of a model in RAM takes
     the decode ops count with buffers of at most BESIDE_DECODE_MB; with no

@@ -133,7 +133,7 @@ def test_an_engine_with_no_request_in_flight_leaves_its_decode_phase(monkeypatch
     from gmlx.serve import cb_phase
 
     monkeypatch.setenv("GMLX_CB_PHASE", "0")    # the record only, no caps
-    monkeypatch.setitem(cb_phase._state, "decoders", set())
+    monkeypatch.setitem(cb_phase._state, "decoders", {})
     rg = _response_generator(monkeypatch)
     finished, idle = threading.Event(), threading.Event()
     in_decode = []
