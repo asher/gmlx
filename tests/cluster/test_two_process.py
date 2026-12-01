@@ -152,7 +152,9 @@ def test_a_follower_in_its_own_process_runs_the_split_as_the_whole_model(
         with pytest.raises(ClusterLinkError) as e:
             _one_row(split.owner)
         took = time.monotonic() - t0
-        # The link's own error: no deadline ran out (transport.py).
+        # The link's own error: no deadline ran out, the link's
+        # (timed_out) or the transport's (transport.py).
+        assert not e.value.timed_out, str(e.value)
         assert "deadline passed" not in str(e.value) and "no answer in" not in str(e.value)
         assert split.broken is not None and split.broken.startswith("beta: ")
     finally:
