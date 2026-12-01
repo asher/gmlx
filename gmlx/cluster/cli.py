@@ -400,12 +400,18 @@ def _hold_port(home, port: int, expires: float) -> None:
 
 
 def _bind(lst, home, expires: float, *, retry: bool = False) -> bool:
-    """Open the cluster port with the note of :func:`_hold_port` written
-    first, so a server that starts between the two waits for the port
-    rather than run without its cluster, and take the note back when the
-    port stays shut. The note waits for the bind on port 0, which names
-    the port, and is never written over another command's live one."""
-    early = lst.port != 0 and home.pairing_holds(lst.port) is None
+    """Open the cluster port with the note of :func:`_hold_port`. The
+    first try writes the note before the bind, so a server that starts
+    between the two waits for the port rather than run without its
+    cluster, and takes the note back when the port stays shut. A
+    ``retry``, which a handed pairing makes every half second while a
+    running server holds the port, writes the note only once the port
+    is its own, so a server that starts meanwhile never waits on a note
+    that comes and goes. The note follows the bind on port 0, which
+    names the port, and when another command's live note is there; once
+    the port is this command's, its note replaces any other."""
+    early = (not retry and lst.port != 0
+             and home.pairing_holds(lst.port) is None)
     if early:
         _hold_port(home, lst.port, expires)
     if lst.start(retry=True) if retry else lst.start():

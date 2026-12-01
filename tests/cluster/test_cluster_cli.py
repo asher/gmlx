@@ -161,10 +161,11 @@ def test_pair_waits_for_the_other_mac(make_node, monkeypatch, tmp_path, capsys):
 
 
 @pytest.mark.parametrize("opens", [True, False], ids=["opens", "stays shut"])
-def test_the_pair_commands_note_is_there_before_its_port_opens(make_node, opens):
-    """A server that starts between the bind and the note waits for the
-    port. A port that stays shut takes the note back, and the note of
-    another command that holds the port stays."""
+def test_the_pair_commands_note_is_there_before_its_first_bind(make_node, opens):
+    """A server that starts between the command's first bind and its note
+    waits for the port. A port that stays shut takes the note back, and
+    another command's live note stays. A retry notes the port only once
+    it is the command's own, and then its note replaces any other."""
     a = make_node("alpha")
     port = 47123                        # no socket opens on it
     seen = []
@@ -173,20 +174,22 @@ def test_the_pair_commands_note_is_there_before_its_port_opens(make_node, opens)
         def __init__(self):
             self.port = port
 
-        def start(self):
+        def start(self, retry=False):
             seen.append(a.home.pairing_holds(port))
             return opens
     expires = time.time() + 600
     assert cli._bind(Shut(), a.home, expires) is opens
     assert seen == [expires]
     assert (a.home.pairing_holds(port) == expires) is opens
-    if opens:
-        return
-    other = os.getppid()
     a.home.port_hold_file(port).write_text(json.dumps(
-        {"pid": other, "port": port, "expires": expires + 1}))
-    assert cli._bind(Shut(), a.home, expires) is False
-    assert a.home.pairing_holds(port) == expires + 1 == seen[-1]
+        {"pid": os.getppid(), "port": port, "expires": expires + 1}))
+    assert cli._bind(Shut(), a.home, expires) is opens
+    assert seen[-1] == expires + 1      # the other command's note, as it was
+    assert a.home.pairing_holds(port) == (expires if opens else expires + 1)
+    a.home.port_hold_file(port).unlink()
+    assert cli._bind(Shut(), a.home, expires, retry=True) is opens
+    assert seen[-1] is None
+    assert (a.home.pairing_holds(port) == expires) is opens
 
 
 def test_a_waiting_pair_that_cannot_store_says_why_in_one_line(make_node, monkeypatch,
