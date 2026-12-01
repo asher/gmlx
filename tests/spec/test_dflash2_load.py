@@ -180,6 +180,21 @@ def test_dflash2_takes_its_measured_block(monkeypatch):
     assert config.runtime_block_size == 4
 
 
+def test_the_inkling2_dflash2_drafter_drafts_its_trained_block():
+    """Inkling 2's DFlash 2 drafter has no measured block: it drafts its
+    trained 8, which won the served block 4, 6 and 8 sweep on every set
+    and target. Its header declares Inkling 2 Mini."""
+    arrays, _ = _skeleton()
+    assert not {"inkling-2-mini", "inkling-2"} & set(mtp_load._DRAFTER_BLOCK_BY_ID)
+    meta = _meta(**{"general.base_model.count": 1,
+                    "general.base_model.0.name": "Inkling 2 Mini"})
+    config, _ = _dflash_config_from_meta(
+        "d.gguf", meta, _target_dict(model_type="inkling2", layer_visits=list(range(4))),
+        "dflash2", arrays=arrays)
+    assert config.runtime_block_size is None
+    assert config.block_size == 8 and config.native_block_size == 8
+
+
 @pytest.mark.parametrize("layers", [[0, 2], [1, 5], [3, 1], [1, 1]])
 def test_config_rejects_out_of_range_or_unordered_layers(layers):
     arrays, _ = _skeleton()

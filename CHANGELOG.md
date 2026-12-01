@@ -42,6 +42,8 @@ adhere to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   goes to the GPU as it is built. `GMLX_SPEC_VERIFY_BOUND=0` turns it off.
 - Hy4 verifies a speculative block of 2 to 7 tokens about 0.9 ms faster, and
   batched decode of 2 to 8 streams takes the same faster indexer path.
+- `gmlx pull inkling-2-mini` downloads the DFlash 2 drafter in place of the
+  DSpark one, and serve pairs DFlash 2 when both are on disk: replies come faster.
 - Requires mlx-kquant 0.5.16.
 
 ### Fixed
