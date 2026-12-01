@@ -248,6 +248,7 @@ file written atomically at mode 0600 under a file lock:
 | `node.json` | This Mac's node id, made on first use |
 | `peers.json` | One record per paired Mac: node id, name, key, last address and port |
 | `pending/` | One document per pairing handed to a listener in another process, then its claim and outcome; the folder is mode 0700 |
+| `pair-port-N.json` | The pid of a `gmlx cluster pair` that waits for its code on port N, and when the code expires |
 
 Each is read only as a regular file of at most its size: 4 KiB for
 `node.json`, 1 MiB for `peers.json` (some 3000 peers) and 16 KiB for a
@@ -280,7 +281,10 @@ address is also bound to that interface with `IP_BOUND_IF` or
 `IPV6_BOUND_IF`: replies go out the bound interface, so a handshake from
 another interface does not complete. A bare address binds no interface.
 When the port is taken, the listener logs one line and the cluster is
-off in that process.
+off in that process. A retried start is quiet, and binds the addresses
+an earlier start looked up while they are younger than its
+`targets_ttl_s`: `TARGETS_TTL_S` (30 s) for `gmlx cluster pair`, and the
+whole wait for a server.
 
 The addresses are read once, when the listener starts. A cable plugged in
 later, or an address the bridge gets later, is listened on only after the
@@ -299,11 +303,23 @@ without advertising.
 (`gmlx/serve/patches/cluster.py`). Its handlers are in place before the
 port opens. With `discover` on and `bind: thunderbolt`, it advertises the
 listener on the bridge. A port another process holds leaves the cluster
-off in this one, with one line, and a `ServeNode` that waits for the
-port: a thread (`gmlx-cluster-port`) tries it again every `RETRY_S`
-(5 s), and once it binds, the node hands the pool its `Splits` and
-advertises, as a start that bound at once does. The thread runs only
-while the port is taken, and the server's shutdown ends it. The
+off in this one, with one line, and a `ServeNode` whose `reason()` says
+why. While `gmlx cluster pair` waits for its code, it notes its pid and
+the code's expiry in `pair-port-N.json` (`ClusterHome.hold_port`), and
+takes the note back once it has stopped listening. When the port's
+holder is such a command (`pairing_holds`: its pid alive, and the code
+not past its expiry by more than `PORT_HOLD_GRACE_S`, 10 s), the node
+waits for the port: a thread (`gmlx-cluster-port`) tries it again every
+`RETRY_S` (5 s), and once it binds, the node hands the pool its `Splits`
+and advertises, as a start that bound at once does. Its retries look up
+no address, so they spawn no `networksetup` or `ifconfig`. Once no
+pairing holds the port and it is still taken, the thread logs one line
+and ends, and the cluster stays off in this process (`off`). A holder
+that is no pairing, such as another server, gives a node that is off at
+once, with no thread: a server that waited could take the port of one
+that restarts, between its stop and its start. The shutdown ends the
+thread. The routes, and the metrics, report such a node as `enabled`
+false, its `reason`, and `waiting` while it tries the port. The
 listener reads the bridge's addresses when it binds, so a cable
 connected after that is not listened on until the server restarts. A
 LOAD's file is looked for by name in
@@ -327,8 +343,15 @@ which read the node, why the cluster is off and the config through
 /v1/cluster` is `cli.status_doc` with the node's view over it, and
 reaches the peers only with `?check=1`. `POST /v1/cluster/plan` is
 `cli.plan_doc` for a configured model id. `POST /v1/cluster/pin` checks
-the pin as `plan --nodes --cuts` does, stores it in `Splits` by the
-file's real path, and evicts the model unless a request holds it.
+the pin as `plan --nodes --cuts` does, then what no run time changes and
+every load would refuse: a setting `kept_here` names under `always`
+(409, with the setting), a model whose type no adapter splits or that
+has no legal cut (409), and cuts `segment.split` refuses for the
+GGUF's trunk (400). Only then does it store the pin in `Splits` by the
+file's real path, and evict the model unless a request holds it; the
+evict leaves the model's keep mark (`evict(keep_mark=True)`), as the
+model loads again at the pin. The ledger route reads the summaries on a
+worker thread.
 `Splits.prepare` reads a stored pin before the model's own pins and
 makes the split as under `always`. The runtime snapshot adds the node's
 view as `cluster`. A launch session socket refuses the four routes, as
@@ -547,7 +570,8 @@ no field counts.
 
 The ledger keeps the last `KEEP` (1024) stages of each phase in a deque
 and counts every one; a phase other than `prefill` counts as `decode`.
-`summary()` gives the nearest-rank p50 and p95 of each field. The sink
+`summary()` gives the nearest-rank p50 and p95 of each field, from one
+tuple per kept stage. The sink
 of `GMLX_CLUSTER_LOG` opens the file at the first stage after the
 variable is set, writes the header to a new or empty file, flushes each
 row, and follows the variable when it changes or goes. A file that
@@ -571,6 +595,10 @@ another rank or width, a tensor of no carry role, or a cache of another
 row count is `E_PROTO`. `Hosting.close()`, once the listener has
 stopped, unloads every segment left and takes its snapshot store out of
 the governor, so the governor counts no peer bytes here of either kind.
+A segment's thread that ends on an error, such as one its phase reset
+raises after an op, logs it, drops the layers, marks its host stopped
+and fails each op still queued with `SegmentGone`, so no caller waits on
+a thread that has ended; an op on it from then on is `E_EVICTED`.
 
 A LOAD's meta names the GGUF's `identity` (64 hex), the `file` to look
 for, the range `start` and `end`, and `kv_bytes`, the KV room the

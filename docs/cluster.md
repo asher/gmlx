@@ -60,10 +60,13 @@ Thunderbolt Bridge's, and never answers, `pair` and `status` add a hint:
 macOS Local Network permission may be off for the app that runs gmlx.
 Turn it on in System Settings, Privacy and Security, Local Network.
 
-On a Mac where no one can answer the macOS prompt, such as one with no
-one logged in or a server started as a service before login, an admin
-can exempt the link-local networks from the Local Network check instead.
-It needs macOS 15.5 or later:
+Launchd daemons, programs run as root, and tools run from Terminal or
+over SSH need no Local Network permission. An app or a login item, such
+as the menu bar app or the agent of `gmlx service install --headless`,
+does. On a Mac where no one answers the alert for it, such as a headless
+Mac that logs in automatically, an admin can exempt the link-local
+networks from the Local Network check instead. It needs macOS 15.5 or
+later:
 
 ```sh
 sudo defaults write com.apple.network.local-network \
@@ -73,8 +76,9 @@ sudo defaults write com.apple.network.local-network \
 `fe80::/10` is the IPv6 link-local range the cluster talks over on the
 Thunderbolt Bridge, and `169.254.0.0/16` the IPv4 one.
 `AllowedWiFiLocalNetworkAddresses` takes the same values for Wi-Fi.
-Restart the Mac for the setting to take effect. It exempts every program
-on those networks from the Local Network check, not only gmlx.
+Restart the Mac itself, not only the server, for the setting to take
+effect. It exempts every program on those networks from the Local
+Network check, not only gmlx.
 
 To forget a Mac, remove it by name on each side:
 
@@ -147,13 +151,18 @@ one process, so a paired Mac runs alone, and `gmlx serve --no-cluster`
 does the same for one server.
 
 The server holds the cluster port while it runs. When another gmlx
-process holds it, such as a second server or a `gmlx cluster pair` that
-waits for its code, the server runs without the cluster, says so in one
-line, and tries the port again every 5 s until it is free.
+process holds it, the server runs without the cluster and says so in one
+line. When that process is a `gmlx cluster pair` that waits for its
+code, the server tries the port again every 5 s, and its cluster comes
+on once the pairing ends. When it is another server, the cluster stays
+off in this one until it restarts, so it never takes the port of a
+server that restarts.
 
 The server listens on the addresses the Thunderbolt Bridge has when its
 cluster starts. Connect the cable before you start the server, or
-restart the server (`gmlx restart`) once the cable is in.
+restart the server once the cable is in: `gmlx restart`, or for a server
+that [`gmlx service`](cli.md#gmlx-service) runs, the
+`launchctl kickstart -k` command that `gmlx restart` prints for it.
 
 ## When a model splits
 
@@ -247,7 +256,12 @@ pinned model splits at its next load as under `always`. The route
 unloads the model at once when no request runs on it. Otherwise it
 answers `"busy": true`, and the model keeps its split until it unloads.
 A body with neither `nodes` nor `cuts` drops the pin. A model under
-`cluster: never` takes no pin. A plan of a pinned model with neither
+`cluster: never` takes no pin. A pin that every load of the model would
+refuse is refused before anything changes: cuts that are not legal cuts
+of the model answer 400 with the legal ones, and a model that a setting
+such as `stream:` keeps on one Mac answers 409 with that setting. A
+model kept loaded with [`POST /v1/keep`](api.md) stays kept once the pin
+reloads it. A plan of a pinned model with neither
 in its body plans the pin.
 
 Each hop records the stages of every forward across it, in
