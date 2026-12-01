@@ -5,8 +5,9 @@ pool (``SEGMENT_KIND``) with a :class:`SegmentHost`: one thread that
 loads the segment's layers, holds their real per-layer caches under
 handles, runs the segment's ops in the order they arrive, and tears it
 all down. Each op sets that thread's own command buffer caps for the
-phase it names, so a segment never changes the caps of this Mac's own
-engines. :class:`Hosting` serves LOAD, UNLOAD, the cache ops and FORWARD
+phase it names; while a row is in flight on it, a segment in decode is
+a decode beside this Mac's own prefills, as a local decode is, and with
+none in flight it idles. :class:`Hosting` serves LOAD, UNLOAD, the cache ops and FORWARD
 on a listener, and the segment fields of STAT. A FORWARD runs the
 segment's layers on the hidden state it carries, against the request's
 caches, and its reply carries the hidden state back with this Mac's
@@ -262,14 +263,16 @@ class SegmentHost:
                         _log.warning("cluster: a job of layers %d-%d failed",
                                      self.spec.start, self.spec.end, exc_info=e)
                 finally:
-                    if not self.live:
-                        # No row of another Mac's request is in flight
-                        # here: the segment leaves its decode phase, as an
-                        # engine with none does, and a prefill beside it
-                        # goes back to its own caps.
-                        cb_phase.idle()
-                    job.ended_ns = time.monotonic_ns()
-                    job.done.set()
+                    try:
+                        if not self.live:
+                            # No row of another Mac's request is in flight
+                            # here: the segment leaves its decode phase, as
+                            # an engine with none does, and a prefill beside
+                            # it goes back to its own caps.
+                            cb_phase.idle()
+                    finally:
+                        job.ended_ns = time.monotonic_ns()
+                        job.done.set()
         finally:
             self._drop()
             cb_phase.clear_thread()
