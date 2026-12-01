@@ -1,8 +1,9 @@
 """The cluster in a serving process: it starts with the server when a peer
 is paired, hosts the segments paired Macs place here, and stops with the
 server, the segments it hosted unloaded. Off, the server runs as it does
-without a cluster; with its port taken, it runs without one until the
-port is free. CPU only: the listener binds loopback and never
+without a cluster; with its port held by a waiting pairing, it runs
+without one until the pairing ends, and with it held by another server,
+until it restarts. CPU only: the listener binds loopback and never
 advertises."""
 from __future__ import annotations
 
@@ -11,6 +12,7 @@ import importlib
 import logging
 import os
 import threading
+import time
 from types import SimpleNamespace
 
 import pytest
@@ -93,34 +95,100 @@ def test_off_the_server_runs_without_a_cluster(paired, make_node, tmp_path):
     assert cm.snapshot_store() is None and pool.splits is None
 
 
-def test_with_its_port_taken_the_server_waits_for_the_port_and_hosts_once_it_binds(
+def _pairing_holds(b):
+    """b's listener holds its port as a `gmlx cluster pair` waiting for its
+    code does, with its note that it waits there."""
+    taken = b.listen()
+    b.home.hold_port(taken.port, time.time() + 600)
+    return taken
+
+
+def test_with_its_port_held_by_a_pairing_the_server_waits_and_hosts_once_it_binds(
         paired, tmp_path, caplog):
     a, b = paired
     _, pool, _ = make_pool(64, {})
-    taken = b.listen()
+    taken = _pairing_holds(b)
     caplog.set_level(logging.INFO)
     node = sc.start_cluster(_cfg(tmp_path, port=taken.port), pool, home=b.home,
                             addresses=["127.0.0.1"], retry_s=0.1)
     try:
-        assert node is not None and not node.bound.is_set()
+        assert node is not None and not node.bound.is_set() and node.off is None
         assert pool.splits is None and not node.listener.active
-        assert str(taken.port) in node.waiting
-        assert (f"{node.waiting} until it is free; this server tries it again every 0.1 s"
+        assert node.reason() == node.waiting == (
+            f"cluster port {taken.port} is held by a `gmlx cluster pair` waiting for its "
+            "code; the cluster is off in this process until the pairing ends")
+        assert (f"{node.waiting}, and this server tries the port every 0.1 s until then"
                 in caplog.text)
+        # The command stops listening, then takes its note back.
         taken.stop()
         b.listener = None
+        b.home.release_port(taken.port)
         assert node.bound.wait(30)
-        assert node.waiting is None and pool.splits is node.splits
+        assert node.reason() is None and pool.splits is node.splits
         assert node.listener.active and node.listener.port == taken.port
     finally:
         node.stop()
     assert pool.splits is None and not node.listener.active
 
 
+def test_a_server_beside_one_that_restarts_never_takes_its_port(paired, tmp_path, caplog):
+    """A second server finds the port taken and stays off, with one line,
+    so the first one's restart gets its port back."""
+    a, b = paired
+    _, pool, _ = make_pool(64, {})
+    _, pool2, _ = make_pool(64, {})
+    first = sc.start_cluster(_cfg(tmp_path), pool, home=b.home, addresses=["127.0.0.1"])
+    port = first.listener.port
+    caplog.set_level(logging.INFO)
+    second = sc.start_cluster(_cfg(tmp_path, port=port), pool2, home=b.home,
+                              addresses=["127.0.0.1"], retry_s=0.1)
+    restarted = None
+    try:
+        assert second._retry is None and not second.bound.is_set()
+        assert second.reason() == second.off == (
+            f"cluster port {port} is in use on 127.0.0.1, by another gmlx serve or cluster "
+            "command; the cluster is off in this process until this server restarts")
+        assert [r.getMessage() for r in caplog.records
+                if r.name == sc.__name__ and r.levelno >= logging.WARNING] == [second.off]
+        first.stop()
+        restarted = sc.start_cluster(_cfg(tmp_path, port=port), pool, home=b.home,
+                                     addresses=["127.0.0.1"])
+        assert restarted.bound.is_set() and restarted.listener.port == port
+        assert not second.bound.is_set() and pool2.splits is None
+    finally:
+        second.stop()
+        if restarted is not None:
+            restarted.stop()
+
+
+def test_once_the_pairing_ends_with_the_port_still_taken_the_server_stays_off(
+        paired, tmp_path, caplog):
+    a, b = paired
+    _, pool, _ = make_pool(64, {})
+    taken = _pairing_holds(b)
+    node = sc.start_cluster(_cfg(tmp_path, port=taken.port), pool, home=b.home,
+                            addresses=["127.0.0.1"], retry_s=0.1)
+    try:
+        assert node.waiting is not None
+        caplog.set_level(logging.INFO)
+        # Another process holds the port as the pairing takes its note back.
+        b.home.release_port(taken.port)
+        node._retry.join(30)
+        assert not node._retry.is_alive() and not node.bound.is_set()
+        assert node.reason() == node.off == (
+            f"cluster port {taken.port} is still in use once the pairing that held it "
+            "ended; the cluster is off in this process until this server restarts")
+        assert node.waiting is None and node.off in caplog.text
+    finally:
+        node.stop()
+        taken.stop()
+        b.listener = None
+
+
 def test_a_server_that_stops_while_it_waits_for_its_port_never_binds_it(paired, tmp_path):
     a, b = paired
     _, pool, _ = make_pool(64, {})
-    taken = b.listen()
+    taken = _pairing_holds(b)
     node = sc.start_cluster(_cfg(tmp_path, port=taken.port), pool, home=b.home,
                             addresses=["127.0.0.1"], retry_s=0.1)
     node.stop()

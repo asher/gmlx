@@ -44,6 +44,9 @@ PENDING_MAX = 4
 # it: the command that waits on it reads the outcome of a claimed one, and
 # tells one a listing swept from one removed for another reason.
 PENDING_GRACE_S = 60.0
+# How long past its code's expiry a waiting command's hold of the port
+# counts: the command stops listening at its next look, half a second on.
+PORT_HOLD_GRACE_S = 10.0
 # The largest file each kind can be. A pending document holds a key, three
 # times, a node name and an error text cut to PENDING_ERROR_CHARS, which
 # is at most 12 bytes a character as JSON writes it. peers.json holds about
@@ -381,6 +384,47 @@ class ClusterHome:
                     self._save(peers)
                     return
 
+    # The cluster port a waiting `gmlx cluster pair` listens on, one file a
+    # port: the command's pid and when its code expires. A server that finds
+    # its port taken reads it, and waits for the port only while it names a
+    # live command whose code has not expired.
+    def port_hold_file(self, port: int) -> Path:
+        return self.path / f"pair-port-{int(port)}.json"
+
+    def hold_port(self, port: int, expires: float) -> None:
+        """Say that this process waits for a pairing on ``port`` until
+        ``expires``."""
+        self._ensure()
+        _write_private(self.port_hold_file(port), json.dumps(
+            {"pid": os.getpid(), "port": int(port), "expires": float(expires)}) + "\n")
+
+    def release_port(self, port: int) -> None:
+        """Take back this process's :meth:`hold_port`, once it no longer
+        listens on ``port``."""
+        path = self.port_hold_file(port)
+        with contextlib.suppress(PairingError, OSError):
+            doc = self._read_json(path, None, NODE_FILE_MAX)
+            if isinstance(doc, dict) and doc.get("pid") == os.getpid():
+                path.unlink()
+
+    def pairing_holds(self, port: int) -> float | None:
+        """When the code of the `gmlx cluster pair` that listens on ``port``
+        expires, while that command runs and for PORT_HOLD_GRACE_S past the
+        expiry, as it stops; else None."""
+        try:
+            doc = self._read_json(self.port_hold_file(port), None, NODE_FILE_MAX)
+        except PairingError:
+            return None
+        if not isinstance(doc, dict) or doc.get("port") != int(port):
+            return None
+        pid, expires = doc.get("pid"), doc.get("expires")
+        if isinstance(pid, bool) or not isinstance(pid, int) or pid <= 0 \
+                or isinstance(expires, bool) or not isinstance(expires, (int, float)):
+            return None
+        if expires + PORT_HOLD_GRACE_S < time.time() or not _alive(pid):
+            return None
+        return float(expires)
+
     # A pairing that `gmlx cluster pair` hands to a running listener, one
     # document per code in the pending folder, named by pending_id: the key
     # derived from the code (never the code), when it expires and the name
@@ -535,6 +579,16 @@ class ClusterHome:
                 with contextlib.suppress(FileNotFoundError):
                     self.pending_file(key).unlink()
         return doc
+
+
+def _alive(pid: int) -> bool:
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    return True
 
 
 def _settled(doc: dict) -> bool:

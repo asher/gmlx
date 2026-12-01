@@ -7,10 +7,14 @@ paired Macs place here (``gmlx.cluster.host.Hosting``), gives the pool
 the splits it may make of a model too big for this Mac
 (``gmlx.cluster.prepare.Splits``) and ``cluster.drain_wait_s``, and
 advertises the listener on the Thunderbolt bridge when
-``cluster.discover`` is on. A port another process holds, such as a
-second server on this Mac or a pairing command, leaves the cluster off in
-this one, with one log line, and the server tries the port again every
-``RETRY_S`` until it binds. ``gmlx serve --no-cluster`` keeps the cluster
+``cluster.discover`` is on. A port another process holds leaves the
+cluster off in this one, with one log line. When that process is a
+``gmlx cluster pair`` waiting for its code (``ClusterHome.pairing_holds``),
+the server tries the port again every ``RETRY_S`` until it binds, for as
+long as the pairing holds it; once the pairing ends with the port still
+taken, or when another server holds it, the cluster stays off until this
+server restarts, so a server that waits never takes the port of one that
+restarts. ``gmlx serve --no-cluster`` keeps the cluster
 off. The server's shutdown takes the splits back from the pool, so no
 new split is made, and closes each split the pool holds, so its followers
 free their layers at once; then it stops the advert, then the listener,
@@ -30,6 +34,7 @@ import asyncio
 import contextlib
 import importlib
 import logging
+import math
 import os
 import threading
 
@@ -66,6 +71,9 @@ class ServeNode:
         self.bound = threading.Event()
         # Why the listener does not run yet, while it waits for its port.
         self.waiting: str | None = None
+        # Why the cluster is off in this process for good: its port is
+        # held by a process other than a waiting pairing.
+        self.off: str | None = None
         self._lock = threading.Lock()
         self._stop = threading.Event()
         self._retry: threading.Thread | None = None
@@ -96,19 +104,39 @@ class ServeNode:
         _log.info("cluster: %s listens on %s port %d and hosts segments for paired Macs",
                   self.name, ", ".join(lst.addresses), lst.port)
 
+    def reason(self) -> str | None:
+        """Why the cluster is off in this process, or None once it runs."""
+        if self.bound.is_set():
+            return None
+        return self.off or self.waiting
+
     def wait_for_port(self, retry_s: float = RETRY_S) -> None:
         """Try the port again every ``retry_s`` on a thread of its own,
-        until it binds or the server stops."""
+        until it binds, the server stops, or no pairing holds the port.
+        The retries bind the addresses the first start looked up, so they
+        run no lookup of the bridge."""
         def run():
             while not self._stop.wait(retry_s):
-                if self.listener.start(retry=True):
+                if self.listener.start(retry=True, targets_ttl_s=math.inf):
                     if self._stop.is_set():
                         self.listener.stop()
                         return
                     self.listening()
                     return
+                if self.home.pairing_holds(self.listener.port) is None:
+                    self._stay_off(f"cluster port {self.listener.port} is still in use once "
+                                   "the pairing that held it ended; the cluster is off in "
+                                   "this process until this server restarts")
+                    return
         self._retry = threading.Thread(target=run, daemon=True, name="gmlx-cluster-port")
         self._retry.start()
+
+    def _stay_off(self, why: str) -> None:
+        with self._lock:
+            if self._stop.is_set():
+                return
+            self.waiting, self.off = None, why
+        _log.warning(why)
 
     def stop(self) -> None:
         """Take the splits back from the pool, so no new split is made,
@@ -166,9 +194,10 @@ def start_cluster(cfg, pool, *, model_paths=(), home=None, addresses=None,
     """Start the listener of ``cfg.cluster`` and host segments on it in
     ``pool``. None, with the cluster off in this process, when the cluster
     is off or the listener cannot bind (its line logged). A port another
-    process holds gives a node that waits for it, tried again every
-    ``retry_s``. ``addresses`` binds exactly those, and ``home`` is the
-    pairing store, for tests."""
+    process holds gives a node with the cluster off (``ServeNode.reason``):
+    one that tries the port again every ``retry_s`` while a waiting
+    pairing holds it, else one that stays off. ``addresses`` binds exactly
+    those, and ``home`` is the pairing store, for tests."""
     from gmlx import cluster
     from gmlx.cluster.host import Hosting, resolve_in
     from gmlx.cluster.identity import default_name
@@ -194,9 +223,17 @@ def start_cluster(cfg, pool, *, model_paths=(), home=None, addresses=None,
     if not lst.port_taken:
         hosting.close()
         return None
-    node.waiting = lst.refusal
-    _log.warning("%s until it is free; this server tries it again every %g s",
-                 lst.refusal, retry_s)
+    if home.pairing_holds(lst.port) is None:
+        # Another server, which may be restarting: waiting would take its
+        # port, so the cluster stays off here.
+        hosting.close()
+        node.off = f"{lst.refusal} until this server restarts"
+        _log.warning(node.off)
+        return node
+    node.waiting = (f"cluster port {lst.port} is held by a `gmlx cluster pair` waiting for "
+                    "its code; the cluster is off in this process until the pairing ends")
+    _log.warning("%s, and this server tries the port every %g s until then", node.waiting,
+                 retry_s)
     node.wait_for_port(retry_s)
     return node
 

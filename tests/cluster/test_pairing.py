@@ -7,6 +7,7 @@ import json
 import logging
 import os
 import stat
+import subprocess
 import threading
 import time
 
@@ -689,3 +690,27 @@ def test_find_id_matches_a_node_id_and_never_a_name(tmp_path):
     assert home.find_id("n1").name == "studio"
     assert home.find_id("studio") is None and home.find_id("laptop") is None
     assert home.find("studio").node_id == "n1"
+
+
+def test_a_waiting_commands_hold_of_its_port_lasts_while_it_runs_and_its_code_holds(
+        tmp_path):
+    """A server whose port is taken waits for it only while this note names
+    a live command whose code has not expired; a command that died, or a
+    code past its expiry and the grace, leaves it nothing to wait for."""
+    home = pairing.ClusterHome(tmp_path)
+    assert home.pairing_holds(8790) is None
+    expires = time.time() + 600
+    home.hold_port(8790, expires)
+    assert home.pairing_holds(8790) == expires and home.pairing_holds(8791) is None
+    home.hold_port(8790, time.time() - pairing.PORT_HOLD_GRACE_S - 1)
+    assert home.pairing_holds(8790) is None
+    done = subprocess.run(["/bin/sh", "-c", "echo $$"], capture_output=True, text=True,
+                          check=True)
+    home.port_hold_file(8790).write_text(json.dumps(
+        {"pid": int(done.stdout), "port": 8790, "expires": expires}))
+    assert home.pairing_holds(8790) is None
+    home.release_port(8790)                  # another process's note stays
+    assert home.port_hold_file(8790).exists()
+    home.hold_port(8790, expires)
+    home.release_port(8790)
+    assert not home.port_hold_file(8790).exists()

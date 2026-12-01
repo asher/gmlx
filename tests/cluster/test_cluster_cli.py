@@ -130,19 +130,31 @@ def test_pair_waits_for_the_other_mac(make_node, monkeypatch, tmp_path, capsys):
             return ok
     monkeypatch.setattr(listener, "Listener", Spy)
     monkeypatch.setattr(pairing, "new_code", lambda: "K7QD2MX9PT")
+    # The command notes that it waits on the port, for a server that
+    # starts meanwhile, and takes the note back as it stops.
+    held = threading.Event()
+    hold = pairing.ClusterHome.hold_port
+
+    def note(self, port, expires):
+        hold(self, port, expires)
+        held.set()
+    monkeypatch.setattr(pairing.ClusterHome, "hold_port", note)
     _as(monkeypatch, a)
     rc = []
     t = threading.Thread(target=lambda: rc.append(cli.cmd_cluster(
         ["pair", "--port", "0", "--config", _config(tmp_path)])))
     t.start()
     try:
-        assert started.wait(30)
+        assert started.wait(30) and held.wait(30)
         (lst,) = made
         assert lst.addresses == ["127.0.0.1"]
+        assert a.home.pairing_holds(lst.port) is not None
         pair_with(TcpTransport(), "127.0.0.1", lst.port, "K7QD2MX9PT", mine=b.mine())
     finally:
         t.join(60)
     assert rc == [0] and armed == [True]
+    assert a.home.pairing_holds(lst.port) is None
+    assert not a.home.port_hold_file(lst.port).exists()
     out = capsys.readouterr().out
     assert "pairing code: K7QD2MX9PT" in out and "paired with beta" in out
     assert a.home.find("beta").node_id == b.home.node_id()

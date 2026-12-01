@@ -386,6 +386,19 @@ def _offer(lst, home, ccfg, name: str):
     return adv
 
 
+def _hold_port(home, port: int, expires: float) -> None:
+    """Note that this command listens on ``port`` for its code, so a server
+    that starts meanwhile waits for the port rather than run without its
+    cluster. A note that cannot be written is skipped, and such a server
+    then runs without the cluster, as it does beside another server."""
+    from .pairing import PairingError
+
+    try:
+        home.hold_port(port, expires)
+    except (PairingError, OSError):
+        pass
+
+
 def _wait(a, home, ccfg) -> int:
     from .link import Timeouts
     from .listener import Listener
@@ -407,7 +420,9 @@ def _wait(a, home, ccfg) -> int:
     # ahead of it.
     lst.expect_pairing(key, expires, name=alias)
     handed = not lst.start()
-    if handed:
+    if not handed:
+        _hold_port(home, lst.port, expires)
+    else:
         # A running listener on this Mac holds the port; hand it the pairing.
         try:
             home.write_pending(key, expires, name=alias)
@@ -447,6 +462,7 @@ def _wait(a, home, ccfg) -> int:
                     got = _outcome(home, doc)
                     continue
                 handed = False
+                _hold_port(home, lst.port, expires)
                 print(f"Port {lst.port} is free again; this command waits on it now.")
                 adv = _offer(lst, home, ccfg, name)
     except KeyboardInterrupt:
@@ -457,6 +473,8 @@ def _wait(a, home, ccfg) -> int:
         if adv is not None:
             adv.stop()
         lst.stop()
+        # Once the port is free, so a server waiting for it binds it.
+        home.release_port(lst.port)
     try:
         if handed and got is None:
             got = _take_back(home, key, seen)

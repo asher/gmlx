@@ -239,10 +239,10 @@ class Listener:
         self.paired_record = None
         self.pair_error = None
 
-    def start(self, *, retry: bool = False) -> bool:
+    def start(self, *, retry: bool = False, targets_ttl_s: float = TARGETS_TTL_S) -> bool:
         """Bind and serve. False when the port is taken. A ``retry`` does
         not log that, and binds the addresses the last start looked up
-        while they are younger than TARGETS_TTL_S; once those bind, it
+        while they are younger than ``targets_ttl_s``; once those bind, it
         looks them up again and binds afresh if they moved."""
         if self.active:
             return True
@@ -256,7 +256,7 @@ class Listener:
             want: list[tuple[str, str | None]] = [(h, None) for h in self._want]
         else:
             try:
-                want, reused = self._bind_targets(retry)
+                want, reused = self._bind_targets(retry, targets_ttl_s)
             except ValueError as e:
                 self.refusal = f"{e}; the cluster is off in this process"
                 _log.warning(self.refusal)
@@ -312,10 +312,11 @@ class Listener:
             self._mine["port"] = port
         return True
 
-    def _bind_targets(self, reuse: bool) -> tuple[list[tuple[str, str | None]], bool]:
+    def _bind_targets(self, reuse: bool, ttl_s: float = TARGETS_TTL_S
+                      ) -> tuple[list[tuple[str, str | None]], bool]:
         """bind_targets, and whether it is the last lookup's, reused."""
         now = time.monotonic()
-        if reuse and self._targets is not None and now - self._targets[0] < TARGETS_TTL_S:
+        if reuse and self._targets is not None and now - self._targets[0] < ttl_s:
             return self._targets[1], True
         self._targets = (now, bind_targets(self.bind))
         return self._targets[1], False
