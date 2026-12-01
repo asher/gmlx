@@ -166,11 +166,16 @@ _HD256_VERIFY = env_bool("GMLX_HD256_VERIFY", True)
 # mask's row starts against stock with the mask: 0.028 ms against 0.047 at
 # 4k keys, 0.134 against 0.162 at 17k, 0.475 against 0.720 at 67k, and at
 # 67k 0.841 against 1.262 over 2 rows and 1.945 against 3.512 over 4.
-# Stock with no mask read 0.032, 0.125 and 0.513 ms at one row. So a decode
-# mask whose row starts its batch cache recorded takes the kernel at a
-# group of 2 to 8 or 10 and any batch, from GMLX_GQA_SDPA_MINKV128_MASK
+# Stock with no mask read 0.032, 0.125 and 0.513 ms at one row. In a serial
+# chain at one row and 2048 keys, the kernel with the row starts against
+# stock with the mask took 0.0284 against 0.0427 ms at 40/8, 0.0260 against
+# 0.0397 at 48/8 and 0.0264 against 0.0423 at 56/8, and it led at groups 4
+# to 7 at every depth from 1024 to 4096 keys, with left padding or none. So
+# a decode mask whose row starts its batch cache recorded takes the kernel
+# at a group of 2 to 8 or 10 and any batch, from GMLX_GQA_SDPA_MINKV128_MASK
 # keys, or at one row from the floor of its group with no mask, where the
-# kernel already beat stock with no mask. Any other array mask stays stock.
+# kernel already matched or beat stock with no mask. Any other array mask
+# stays stock.
 _GQA_DECODE = env_bool("GMLX_GQA_SDPA", True)
 _GQA_MIN_KV = env_int("GMLX_GQA_SDPA_MINKV", 4096)
 _GQA_MIN_KV_128 = env_int("GMLX_GQA_SDPA_MINKV128", 1024)

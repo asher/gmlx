@@ -28,8 +28,8 @@ adhere to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
-- `gmlx run --stream-cpu` no longer stops with a kernel error at long context
-  on grouped-query models such as gpt-oss.
+- `--stream-cpu` no longer stops with a kernel error after 384 to 4096 tokens
+  on models such as gpt-oss, Llama 3 70B and Gemma 4.
 - Qwen3.5, Qwen3.6 and Qwen3.8-Flash-Next GGUFs from newer llama.cpp
   converters load and take LoRA adapters, where the load failed.
 - Gemma 2 models batch concurrent requests of different lengths, where the
