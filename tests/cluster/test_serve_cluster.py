@@ -17,6 +17,7 @@ from types import SimpleNamespace
 
 import pytest
 
+from gmlx.cluster import discovery
 from gmlx.cluster import memory as cm
 from gmlx.cluster.protocol import Op
 from gmlx.config import ClusterCfg
@@ -169,7 +170,7 @@ def test_once_the_pairing_ends_with_the_port_still_taken_the_server_stays_off(
     node = sc.start_cluster(_cfg(tmp_path, port=taken.port), pool, home=b.home,
                             addresses=["127.0.0.1"], retry_s=0.1)
     try:
-        assert node.waiting is not None
+        assert node.waiting is not None and cm.snapshot_store() is node.hosting.snapshots
         caplog.set_level(logging.INFO)
         # Another process holds the port as the pairing takes its note back.
         b.home.release_port(taken.port)
@@ -179,10 +180,86 @@ def test_once_the_pairing_ends_with_the_port_still_taken_the_server_stays_off(
             f"cluster port {taken.port} is still in use once the pairing that held it "
             "ended; the cluster is off in this process until this server restarts")
         assert node.waiting is None and node.off in caplog.text
+        # The hosting closed, as it does when the server stops.
+        assert cm.snapshot_store() is None
     finally:
         node.stop()
         taken.stop()
         b.listener = None
+
+
+@pytest.mark.parametrize("call", [1, 2], ids=["at start", "on a retry"])
+def test_a_pairing_that_ends_between_the_bind_and_the_look_at_its_note_leaves_the_port(
+        paired, tmp_path, monkeypatch, call):
+    """The pairing frees the port and takes its note back after the
+    server's bind failed and before the server reads the note: the server
+    binds once more, and runs."""
+    _, b = paired
+    _, pool, _ = make_pool(64, {})
+    taken = _pairing_holds(b)
+    real = b.home.pairing_holds
+    calls = []
+
+    def holds(port):
+        calls.append(port)
+        if len(calls) == call:
+            taken.stop()
+            b.listener = None
+            b.home.release_port(port)
+        return real(port)
+    monkeypatch.setattr(b.home, "pairing_holds", holds)
+    node = sc.start_cluster(_cfg(tmp_path, port=taken.port), pool, home=b.home,
+                            addresses=["127.0.0.1"], retry_s=0.1)
+    try:
+        assert node.bound.wait(30) and node.reason() is None and node.off is None
+        assert node.listener.port == taken.port and pool.splits is node.splits
+        assert len(calls) == call
+    finally:
+        node.stop()
+
+
+def test_a_stop_while_the_bound_server_looks_up_its_bridge_never_waits_for_it(
+        paired, tmp_path, monkeypatch):
+    """The lookup runs outside the node's lock and past the retries' end,
+    so a stop meanwhile returns at once, and the advert the lookup leads
+    to once the node stopped is stopped there."""
+    _, b = paired
+    _, pool, _ = make_pool(64, {})
+    taken = _pairing_holds(b)
+    looking, go = threading.Event(), threading.Event()
+    adverts = []
+
+    def bridge():
+        looking.set()
+        go.wait(60)
+        return "bridge0"
+
+    class Advert:
+        def __init__(self, *args):
+            self.stopped = False
+            adverts.append(self)
+
+        def stop(self):
+            self.stopped = True
+    monkeypatch.setattr(discovery, "thunderbolt_bridge", bridge)
+    monkeypatch.setattr(discovery, "advertise", Advert)
+    node = sc.start_cluster(_cfg(tmp_path, port=taken.port, discover=True), pool,
+                            home=b.home, addresses=["127.0.0.1"], retry_s=0.1)
+    try:
+        taken.stop()
+        b.listener = None
+        b.home.release_port(taken.port)
+        assert looking.wait(30)
+        stopper = threading.Thread(target=node.stop)
+        stopper.start()
+        stopper.join(30)
+        assert not stopper.is_alive()
+    finally:
+        go.set()
+    node._retry.join(30)
+    (advert,) = adverts
+    assert advert.stopped and node.advert is None and not node.bound.is_set()
+    assert not node.listener.active and pool.splits is None
 
 
 def test_a_server_that_stops_while_it_waits_for_its_port_never_binds_it(paired, tmp_path):
@@ -192,6 +269,7 @@ def test_a_server_that_stops_while_it_waits_for_its_port_never_binds_it(paired, 
     node = sc.start_cluster(_cfg(tmp_path, port=taken.port), pool, home=b.home,
                             addresses=["127.0.0.1"], retry_s=0.1)
     node.stop()
+    node._retry.join(30)
     assert not node._retry.is_alive()
     taken.stop()
     b.listener = None

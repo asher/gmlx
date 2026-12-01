@@ -77,10 +77,14 @@ class ServeNode:
         self._lock = threading.Lock()
         self._stop = threading.Event()
         self._retry: threading.Thread | None = None
+        # Set once the port's retries no longer start or stop the listener.
+        self._retries_done = threading.Event()
 
     def listening(self) -> None:
         """The listener runs: give the pool its splits, advertise, and say
-        where it listens."""
+        where it listens. The bridge lookup and the advert run outside the
+        node's lock, so a stop meanwhile never waits for them; an advert
+        made once the node stopped is stopped here."""
         from gmlx.cluster import discovery
         from gmlx.cluster.prepare import Splits
 
@@ -88,19 +92,26 @@ class ServeNode:
         with self._lock:
             if self._stop.is_set():
                 return
-            self.waiting = None
             if self.splits is None:
                 self.splits = Splits(self.home, ccfg, name=self.name)
             if self.pool is not None:
                 self.pool.splits = self.splits
                 self.pool.drain_wait_s = ccfg.drain_wait_s
-            if ccfg.discover and ccfg.bind == "thunderbolt":
-                bridge = discovery.thunderbolt_bridge()
-                if bridge:
-                    self.advert = discovery.advertise(
-                        self.name, lst.port, bridge, {"node": self.home.node_id(),
-                                                      "proto": "1"})
-            self.bound.set()
+        advert = None
+        if ccfg.discover and ccfg.bind == "thunderbolt":
+            bridge = discovery.thunderbolt_bridge()
+            if bridge:
+                advert = discovery.advertise(self.name, lst.port, bridge,
+                                             {"node": self.home.node_id(), "proto": "1"})
+        with self._lock:
+            stopped = self._stop.is_set()
+            if not stopped:
+                self.waiting, self.advert = None, advert
+                self.bound.set()
+        if stopped:
+            if advert is not None:
+                advert.stop()
+            return
         _log.info("cluster: %s listens on %s port %d and hosts segments for paired Macs",
                   self.name, ", ".join(lst.addresses), lst.port)
 
@@ -114,29 +125,51 @@ class ServeNode:
         """Try the port again every ``retry_s`` on a thread of its own,
         until it binds, the server stops, or no pairing holds the port.
         The retries bind the addresses the first start looked up, so they
-        run no lookup of the bridge."""
+        run no lookup of the bridge before the port is ours."""
         def run():
-            while not self._stop.wait(retry_s):
-                if self.listener.start(retry=True, targets_ttl_s=math.inf):
+            try:
+                while not self._stop.wait(retry_s):
+                    got = self._try_port()
+                    if got is False:
+                        continue
+                    if got is None:
+                        self._stay_off(f"cluster port {self.listener.port} is still in use "
+                                       "once the pairing that held it ended; the cluster is "
+                                       "off in this process until this server restarts")
+                        return
                     if self._stop.is_set():
                         self.listener.stop()
                         return
+                    self._retries_done.set()
                     self.listening()
                     return
-                if self.home.pairing_holds(self.listener.port) is None:
-                    self._stay_off(f"cluster port {self.listener.port} is still in use once "
-                                   "the pairing that held it ended; the cluster is off in "
-                                   "this process until this server restarts")
-                    return
+            finally:
+                self._retries_done.set()
         self._retry = threading.Thread(target=run, daemon=True, name="gmlx-cluster-port")
         self._retry.start()
 
+    def _try_port(self) -> bool | None:
+        """Bind the port: True once it binds, False while a pairing still
+        holds it, None when it stays taken and no pairing holds it. Before
+        None it binds once more, since the pairing may have freed the port
+        between the bind and the look at its note."""
+        lst = self.listener
+        if lst.start(retry=True, targets_ttl_s=math.inf):
+            return True
+        if self.home.pairing_holds(lst.port) is not None:
+            return False
+        return True if lst.start(retry=True, targets_ttl_s=math.inf) else None
+
     def _stay_off(self, why: str) -> None:
+        """The cluster stays off in this process: the node says why, and the
+        hosting, with its store of peer snapshots, closes as it does when
+        the server stops."""
         with self._lock:
             if self._stop.is_set():
                 return
             self.waiting, self.off = None, why
         _log.warning(why)
+        self.hosting.close()
 
     def stop(self) -> None:
         """Take the splits back from the pool, so no new split is made,
@@ -162,9 +195,11 @@ class ServeNode:
             self._stop_rest()
 
     def _stop_rest(self) -> None:
+        # The listener stops once the port's retries no longer start it;
+        # the advert a retry makes after that stops on its own.
         retry = self._retry
         if retry is not None and retry is not threading.current_thread():
-            retry.join(30)
+            self._retries_done.wait(30)
         try:
             if self.advert is not None:
                 self.advert.stop()
@@ -225,10 +260,15 @@ def start_cluster(cfg, pool, *, model_paths=(), home=None, addresses=None,
         return None
     if home.pairing_holds(lst.port) is None:
         # Another server, which may be restarting: waiting would take its
-        # port, so the cluster stays off here.
-        hosting.close()
+        # port, so the cluster stays off here. One more bind first, as a
+        # pairing may have freed the port and taken its note back between
+        # the bind and the look at the note.
+        if lst.start(retry=True, targets_ttl_s=math.inf):
+            node.listening()
+            return node
         node.off = f"{lst.refusal} until this server restarts"
         _log.warning(node.off)
+        hosting.close()
         return node
     node.waiting = (f"cluster port {lst.port} is held by a `gmlx cluster pair` waiting for "
                     "its code; the cluster is off in this process until the pairing ends")
