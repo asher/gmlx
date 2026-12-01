@@ -274,7 +274,6 @@ def test_warm_touch_runs_on_the_gpu_device_only(on_cpu, monkeypatch):
     assert len(warm()) == 1 and len(populated) == 2
 
 
-
 def test_the_warm_touch_times_itself_on_the_monotonic_clock(monkeypatch):
     # A wall clock that steps back during the touch, as a time sync does,
     # leaves the time the line gives at 0 or more.
