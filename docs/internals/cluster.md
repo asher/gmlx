@@ -248,7 +248,7 @@ file written atomically at mode 0600 under a file lock:
 | `node.json` | This Mac's node id, made on first use |
 | `peers.json` | One record per paired Mac: node id, name, key, last address and port |
 | `pending/` | One document per pairing handed to a listener in another process, then its claim and outcome; the folder is mode 0700 |
-| `pair-port-N.json` | The pid of a `gmlx cluster pair` that waits for its code on port N, and when the code expires |
+| `pair-port-N.json` | The pid of a `gmlx cluster pair` that waits for its code on port N, when that process started, and when the code expires |
 
 Each is read only as a regular file of at most its size: 4 KiB for
 `node.json`, 1 MiB for `peers.json` (some 3000 peers) and 16 KiB for a
@@ -304,22 +304,33 @@ without advertising.
 port opens. With `discover` on and `bind: thunderbolt`, it advertises the
 listener on the bridge. A port another process holds leaves the cluster
 off in this one, with one line, and a `ServeNode` whose `reason()` says
-why. While `gmlx cluster pair` waits for its code, it notes its pid and
-the code's expiry in `pair-port-N.json` (`ClusterHome.hold_port`), and
-takes the note back once it has stopped listening. When the port's
-holder is such a command (`pairing_holds`: its pid alive, and the code
-not past its expiry by more than `PORT_HOLD_GRACE_S`, 10 s), the node
-waits for the port: a thread (`gmlx-cluster-port`) tries it again every
-`RETRY_S` (5 s), and once it binds, the node hands the pool its `Splits`
-and advertises, as a start that bound at once does. Its retries look up
-no address, so they spawn no `networksetup` or `ifconfig`. Once no
-pairing holds the port and it is still taken, the thread logs one line
-and ends, and the cluster stays off in this process (`off`). A holder
-that is no pairing, such as another server, gives a node that is off at
-once, with no thread: a server that waited could take the port of one
-that restarts, between its stop and its start. The shutdown ends the
-thread. The routes, and the metrics, report such a node as `enabled`
-false, its `reason`, and `waiting` while it tries the port. The
+why. While `gmlx cluster pair` waits for its code, it notes its pid,
+when that process started, and the code's expiry in `pair-port-N.json`
+(`ClusterHome.hold_port`). It writes the note before it binds the port,
+so a server that starts between the two waits, and takes the note back
+once the port stays shut or it has stopped listening; on `--port 0` the
+note follows the bind, which names the port. It never writes over the
+live note of another command. When the port's holder is such a command
+(`pairing_holds`: its pid alive and started when the note says, so a
+process that got the pid since is not it, and the code not past its
+expiry by more than `PORT_HOLD_GRACE_S`, 10 s), the node waits for the
+port: a thread (`gmlx-cluster-port`) tries it again every `RETRY_S`
+(5 s), and once it binds, the node hands the pool its `Splits` and
+advertises, as a start that bound at once does. Its retries look up no
+address before the port is theirs. Once no pairing holds the port, the
+server binds once more, as the pairing may have freed the port between
+the bind and the look at its note; when that fails too, the thread logs
+one line and ends, the hosting closes as at the shutdown, and the
+cluster stays off in this process (`off`). A holder that is no pairing,
+such as another server, gives a node that is off at once, after that
+one more bind, with no thread and its hosting closed: a server that
+waited could take the port of one that restarts, between its stop and
+its start. The shutdown ends the thread, and waits for it only until it
+no longer starts or stops the listener: the bridge lookup and the
+advert after a bind run outside the node's lock, and an advert made
+once the node stopped is stopped there. The routes, and the metrics,
+report such a node as `enabled` false, its `reason`, and `waiting`
+while it tries the port. The
 listener reads the bridge's addresses when it binds, so a cable
 connected after that is not listened on until the server restarts. A
 LOAD's file is looked for by name in
@@ -598,7 +609,11 @@ the governor, so the governor counts no peer bytes here of either kind.
 A segment's thread that ends on an error, such as one its phase reset
 raises after an op, logs it, drops the layers, marks its host stopped
 and fails each op still queued with `SegmentGone`, so no caller waits on
-a thread that has ended; an op on it from then on is `E_EVICTED`.
+a thread that has ended; an op on it from then on is `E_EVICTED`. The
+pool then takes its entry out on a thread of its own, whatever holds
+it, and no acquire returns a segment whose thread has ended (a LOAD
+that comes first takes it out under the build lock), so the
+coordinator's next LOAD builds the range afresh.
 
 A LOAD's meta names the GGUF's `identity` (64 hex), the `file` to look
 for, the range `start` and `end`, and `kv_bytes`, the KV room the
