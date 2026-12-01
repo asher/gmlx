@@ -703,7 +703,8 @@ class _PoolCore:
                     for e in self._entries.values()
                     if e.response_generator is not None]
 
-    def evict(self, model_path, *, ignore_retained: bool = False) -> bool:
+    def evict(self, model_path, *, ignore_retained: bool = False,
+              keep_mark: bool = False) -> bool:
         """Tear down every resident entry backing ``model_path`` (a GGUF abspath),
         across all of its load profiles. Returns whether anything was evicted;
         raises :class:`ModelBusyError` if the model has in-flight requests (an
@@ -715,14 +716,17 @@ class _PoolCore:
 
         Also drops any keep mark - an explicit unload is a full release, so the
         path won't be silently re-kept (and TTL-exempted) on a later reload.
-        A segment of the same file that another Mac placed here stays."""
+        ``keep_mark`` leaves it, for an unload that only reloads the model
+        another way, as a cluster pin does. A segment of the same file that
+        another Mac placed here stays."""
         released: list = []
         torn: list = []
         with self._teardown_window(
                 released, lambda e: e.model_path == model_path
                 and e.kind != SEGMENT_KIND):
             with self._lock:
-                self._keep_paths.discard(model_path)
+                if not keep_mark:
+                    self._keep_paths.discard(model_path)
                 keys = [k for k, e in self._entries.items()
                         if e.model_path == model_path
                         and e.kind != SEGMENT_KIND]

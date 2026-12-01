@@ -6,6 +6,7 @@ load splits at the pin, the stage ledger, and the cluster section of
 for the test."""
 from __future__ import annotations
 
+import asyncio
 import importlib
 import os
 import shutil
@@ -15,6 +16,7 @@ import pytest
 
 from gmlx.cluster import discovery
 from gmlx.cluster.identity import gguf_identity
+from gmlx.cluster.ledger import HopLedger
 from gmlx.config import ClusterCfg, ModelClusterCfg, build_config
 from gmlx.serve import bridge_vlm as serving
 from gmlx.serve.patches import _common as sp_common
@@ -95,7 +97,8 @@ def served(make_node, gguf, kept, client, monkeypatch):
     node = sc.ServeNode(a.listener, alpha.hosting, pool=alpha.pool, splits=alpha.splits,
                         home=a.home, ccfg=ccfg, name="alpha")
     cfg = build_config({"models": {"tiny": {"path": gguf[0]},
-                                   "kept": {"path": kept, "cluster": "never"}}})
+                                   "kept": {"path": kept, "cluster": "never"},
+                                   "streamed": {"path": gguf[0], "stream": "experts"}}})
     serving.register_resolved_models(cfg)
     monkeypatch.setattr(sc, "_NODE", node)
     monkeypatch.setattr(sc, "_CFG", cfg)
@@ -123,6 +126,34 @@ def test_with_the_cluster_off_the_routes_say_why(client, monkeypatch):
                                             "(serve --no-cluster)")
     # No cluster section in the metrics while the cluster is off.
     assert "cluster" not in client.get("/v1/metrics", headers=AUTH).json()["server"]
+
+
+def test_while_its_port_is_held_the_routes_say_the_cluster_is_off_and_why(
+        client, make_node, monkeypatch):
+    a = make_node("alpha")
+    lst = SimpleNamespace(port=4321, active=False, addresses=[], name="alpha")
+    hosting = SimpleNamespace(stat=lambda: ({"segments": []},))
+    node = sc.ServeNode(lst, hosting, home=a.home,
+                        ccfg=ClusterCfg(name="alpha", discover=False), name="alpha")
+    node.waiting = ("cluster port 4321 is held by a `gmlx cluster pair` waiting for its "
+                    "code; the cluster is off in this process until the pairing ends")
+    monkeypatch.setattr(sc, "_NODE", node)
+    got = client.get("/v1/cluster", headers=AUTH).json()
+    assert (got["enabled"], got["reason"], got["waiting"]) == (False, node.waiting, True)
+    assert got["listening"] is False and got["port"] == 4321
+    metrics = client.get("/v1/metrics", headers=AUTH).json()["server"]["cluster"]
+    assert (metrics["enabled"], metrics["reason"]) == (False, node.waiting)
+    text = client.get("/v1/metrics?format=prometheus", headers=AUTH).text
+    assert "gmlx_cluster_enabled 0" in text and "gmlx_cluster_waiting 1" in text
+    assert client.get("/v1/cluster/ledger", headers=AUTH).json() == {
+        "enabled": False, "reason": node.waiting, "splits": []}
+    r = client.post("/v1/cluster/pin", headers=AUTH, json={"model": "tiny", "cuts": [2]})
+    assert r.status_code == 409
+    assert r.json()["error"]["message"] == f"the cluster is off in this process ({node.waiting})"
+    # Off for good: the port was held by another server.
+    node.waiting, node.off = None, "the port is held; off until this server restarts"
+    got = client.get("/v1/cluster", headers=AUTH).json()
+    assert (got["enabled"], got["reason"], got["waiting"]) == (False, node.off, False)
 
 
 def test_the_status_names_the_listener_the_paired_macs_and_each_split(served):
@@ -207,6 +238,40 @@ def test_a_pin_unloads_the_model_and_its_next_load_splits_at_the_pin(served):
     assert r.status_code == 409 and "cluster: never" in r.json()["error"]["message"]
 
 
+@pytest.mark.parametrize("body, status, message", [
+    ({"model": "tiny", "cuts": [9]}, 400,
+     "cuts: cut 9 is not a legal cut of this model (legal: 1-3)"),
+    ({"model": "tiny", "nodes": ["alpha", "beta"], "cuts": [4]}, 400,
+     "cuts: cut 4 is not a legal cut of this model (legal: 1-3)"),
+    ({"model": "streamed", "cuts": [2]}, 409,
+     "a pin cannot split streamed: stream: experts keeps it on one Mac; remove that "
+     "setting first"),
+], ids=["past the layers", "the last layer", "kept by a setting"])
+def test_a_pin_every_load_would_refuse_is_refused_and_unloads_nothing(served, body, status,
+                                                                      message):
+    s = served
+    first = s.alpha.acquire(s.path, Spec())
+    r = s.client.post("/v1/cluster/pin", headers=AUTH, json=body)
+    assert r.status_code == status, r.text
+    assert r.json()["error"]["message"] == message
+    assert s.client.get("/v1/cluster", headers=AUTH).json()["pins"] == []
+    assert not first.gone.is_set()
+    assert s.alpha.acquire(s.path, Spec()) is first
+
+
+def test_a_pin_keeps_the_keep_mark_of_the_model_it_reloads(served):
+    s = served
+    s.alpha.pool.set_keep(s.path, True)
+    first = s.alpha.acquire(s.path, Spec())
+    r = s.client.post("/v1/cluster/pin", headers=AUTH, json={"model": "tiny", "cuts": [2]})
+    assert r.status_code == 200 and r.json()["evicted"] is True
+    assert first.gone.wait(60)
+    again = s.alpha.acquire(s.path, Spec())
+    assert again.split is not None
+    (row,) = [r for r in s.alpha.pool.stats()["resident"] if r["kind"] == "chat"]
+    assert row["kept"] is True
+
+
 def test_a_pin_of_a_model_in_use_waits_for_its_requests(served):
     s = served
     entry = s.alpha.pool.acquire(s.path, None, "auto", build_spec=Spec())
@@ -219,11 +284,25 @@ def test_a_pin_of_a_model_in_use_waits_for_its_requests(served):
         s.alpha.pool.release(entry)
 
 
-def test_the_ledger_and_the_metrics_show_each_hops_stages(served):
+def test_the_ledger_and_the_metrics_show_each_hops_stages(served, monkeypatch):
     s = served
     entry = s.alpha.acquire(s.path, Spec(cluster=ALWAYS))
     drive(entry.split.owner, entry.split.owner.make_cache())
+    # The ledger route sorts its percentiles off the event loop.
+    on_loop = []
+    summary = HopLedger.summary
+
+    def spy(self):
+        try:
+            asyncio.get_running_loop()
+            on_loop.append(True)
+        except RuntimeError:
+            on_loop.append(False)
+        return summary(self)
+
+    monkeypatch.setattr(HopLedger, "summary", spy)
     got = s.client.get("/v1/cluster/ledger", headers=AUTH).json()
+    assert on_loop == [False]
     (split,) = got["splits"]
     (hop,) = split["hops"]
     assert hop["peer"] == "beta" and hop["prefill"]["count"] == 1

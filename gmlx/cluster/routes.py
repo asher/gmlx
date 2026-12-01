@@ -13,7 +13,9 @@ every route but ``/health`` is:
 - ``POST /v1/cluster/pin``: fix the Macs, the cuts or both of a configured
   model's next loads, which then split as under ``cluster: always``, and
   unload the model so the next request loads it so. A body with no
-  ``nodes`` and no ``cuts`` drops the pin.
+  ``nodes`` and no ``cuts`` drops the pin. A pin every load would refuse
+  is refused before anything changes: 400 for cuts the model does not
+  take, 409 for a model that a setting or its type keeps on one Mac.
 - ``GET /v1/cluster/ledger``: the stage ledger of each hop of each split
   (``gmlx.cluster.ledger``).
 
@@ -73,14 +75,18 @@ def split_view(entry, *, ledger: bool = True) -> dict:
 def node_view(node) -> dict:
     """The running cluster of this server: where it listens, its splits,
     the segments it holds for other Macs, the Macs it leaves out and the
-    pins set at run time."""
+    pins set at run time. While its port is held by another process, the
+    cluster is off: ``enabled`` false, ``reason`` why, and ``waiting``
+    whether the server tries the port again."""
     lst, splits = node.listener, node.splits
+    reason = node.reason()
+    if reason is not None:
+        return {"enabled": False, "reason": reason, "name": node.name, "listening": False,
+                "port": lst.port, "addresses": [], "waiting": node.off is None}
     view = {"enabled": True, "name": node.name,
             "node_id": splits.node_id if splits is not None else node.home.node_id(),
             "listening": bool(lst.active), "port": lst.port,
             "addresses": list(lst.addresses) if lst.active else []}
-    if node.waiting:
-        view["waiting"] = node.waiting
     view["splits"] = [split_view(e) for e in _entries(node)]
     view["segments"] = node.hosting.stat()[0]["segments"]
     view["down"] = splits.down_view() if splits is not None else []
@@ -150,7 +156,7 @@ def _pin_fields(body: dict) -> tuple:
 
 
 def _model(body: dict):
-    """``(model id, path, cluster setting)`` of the body's configured
+    """``(model id, path, resolved model)`` of the body's configured
     ``model``. ValueError for none; LookupError for one the config does
     not serve."""
     from gmlx.serve import bridge_vlm as serving
@@ -164,7 +170,7 @@ def _model(body: dict):
         raise LookupError(str(e).strip("'\"") or f"no model {model!r}") from None
     if not str(path).endswith(".gguf"):
         raise ValueError(f"{model} is not a GGUF, so it does not split")
-    return model, str(path), getattr(rm, "cluster", None)
+    return model, str(path), rm
 
 
 def _settings(cfg):
@@ -195,7 +201,8 @@ def plan(body: dict) -> dict:
     from .pairing import ClusterHome
 
     node, _off, cfg = _state()
-    model, path, setting = _model(body)
+    model, path, rm = _model(body)
+    setting = getattr(rm, "cluster", None)
     ccfg = node.ccfg if node is not None else _settings(cfg)
     home = node.home if node is not None else ClusterHome()
     nodes, cuts = _pin_fields(body)
@@ -224,17 +231,22 @@ def pin(body: dict) -> dict:
 
     node, off, _cfg = _state()
     if node is None or node.splits is None:
-        raise Refused(f"the cluster is off in this process ({off or 'its port is taken'})")
-    model, path, setting = _model(body)
+        why = off if node is None else node.reason()
+        raise Refused(f"the cluster is off in this process ({why or 'its port is taken'})")
+    model, path, rm = _model(body)
+    setting = getattr(rm, "cluster", None)
     if (getattr(setting, "split", None) or node.ccfg.split) == "never":
         raise Refused(f"{model} is cluster: never, so no pin applies to it")
     pins, _forced = plan_pins(*_pin_fields(body), None, flags=("nodes", "cuts"))
     check_pinned_nodes(pins, node.name, node.home.peers())
+    if pins is not None:
+        _check_pin(model, path, rm, pins)
     node.splits.pin(path, pins)
     busy = False
     evicted = False
     try:
-        evicted = bool(node.pool.evict(path, ignore_retained=True))
+        # The model reloads at the pin, so a POST /v1/keep mark stays.
+        evicted = bool(node.pool.evict(path, ignore_retained=True, keep_mark=True))
     except ModelBusyError:
         busy = True
     _log.info("cluster: %s %s%s", os.path.basename(path),
@@ -244,6 +256,37 @@ def pin(body: dict) -> dict:
             "pin": None if pins is None else {"nodes": list(pins.nodes),
                                               "cuts": list(pins.cuts)},
             "evicted": evicted, "busy": busy}
+
+
+def _check_pin(model: str, path: str, rm, pins) -> None:
+    """Refuse, before the pin is stored or the model unloads, a pin that
+    every later load would refuse: by the GGUF's layers and the model's
+    settings, which do not change while the server runs. PinError (400)
+    for cuts that are not legal cuts of the model; Refused (409) for a
+    model no split takes, naming what keeps it on one Mac."""
+    from gmlx.config import env_for
+
+    from .cli import PinError
+    from .errors import ClusterRefusal
+    from .placement import model_spec
+    from .prepare import kept_here
+    from .segment import split
+
+    why, _drop_vision = kept_here(rm, env_for(rm), "always")
+    if why is not None:
+        raise Refused(f"a pin cannot split {model}: {why} keeps it on one Mac; remove that "
+                      "setting first")
+    try:
+        _model_type, spec = model_spec(path)
+    except ClusterRefusal as e:
+        raise Refused(f"a pin cannot split {model}: {e}") from None
+    if not spec.cuts:
+        raise Refused(f"a pin cannot split {model}: it has no legal cut")
+    if pins.cuts:
+        try:
+            split(spec, pins.cuts)
+        except ValueError as e:
+            raise PinError(f"cuts: {e}") from None
 
 
 def _pin_text(pins) -> str:
@@ -258,8 +301,9 @@ def _pin_text(pins) -> str:
 def ledger() -> dict:
     """``GET /v1/cluster/ledger``."""
     node, off, _cfg = _state()
-    if node is None:
-        return {"enabled": False, "reason": off, "splits": []}
+    if node is None or node.reason() is not None:
+        return {"enabled": False, "reason": off if node is None else node.reason(),
+                "splits": []}
     return {"enabled": True, **ledger_view(node)}
 
 
@@ -308,7 +352,8 @@ def install(app) -> None:
 
     async def cluster_ledger(request: Request):
         _authed(request)
-        return ledger()
+        # The percentiles sort up to KEEP stages per field, hop and phase.
+        return await asyncio.to_thread(run, ledger)
 
     for path, method, fn in (("/v1/cluster", "GET", cluster_status),
                              ("/v1/cluster/plan", "POST", cluster_plan),

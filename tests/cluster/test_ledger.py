@@ -70,6 +70,23 @@ def test_a_ledger_keeps_its_last_stages_and_counts_every_one(no_log):
     assert empty["count"] == 0 and empty["local_us"] == {"p50": None, "p95": None}
 
 
+def test_a_summary_reads_each_kept_stage_once(no_log, monkeypatch):
+    """/health, /v1/metrics and the ledger route read the summary of every
+    hop, so it makes one tuple per kept stage, not one per stage and
+    field."""
+    led = L.HopLedger("beta", 2, 4)
+    for i in range(10):
+        led.record("decode", _stage(t_done_ns=27500 + 1000 * (i + 1)))
+    led.record("prefill", _stage())
+    calls = []
+    real = L.astuple
+    monkeypatch.setattr(L, "astuple", lambda s: calls.append(s) or real(s))
+    got = led.summary()
+    assert len(calls) == 11
+    assert got["decode"]["deserialize_us"] == {"p50": 5.0, "p95": 10.0}
+    assert got["decode"]["bytes_out"] == {"p50": 64, "p95": 64}
+
+
 def test_with_its_variable_set_every_stage_is_a_row_of_the_csv(no_log, tmp_path,
                                                                monkeypatch, caplog):
     led = L.HopLedger("beta", 2, 4, model="tiny.gguf")

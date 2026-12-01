@@ -126,8 +126,9 @@ class HopLedger:
         for phase in PHASES:
             rows = kept[phase]
             view: dict = {"count": counts[phase], "kept": len(rows)}
-            for i, name in enumerate(FIELDS):
-                col = [astuple(r)[i] for r in rows]
+            # One tuple per row, then a column per field.
+            cols = list(zip(*map(astuple, rows))) or [()] * len(FIELDS)
+            for name, col in zip(FIELDS, cols):
                 view[name] = {"p50": percentile(col, 50), "p95": percentile(col, 95)}
             out[phase] = view
         return out
