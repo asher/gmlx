@@ -261,8 +261,9 @@ class _ChatBuild:
             # A MoE whose resident set does not fit splits across the
             # paired Macs that are up, ahead of the expert streaming it
             # takes without them: the acquire makes the split with no lock
-            # held, and builds again. A dense model that can never fit
-            # here was split before the eviction (``_wont_fit``).
+            # held, and builds again. A model that can never be resident
+            # here, dense or MoE, was split before the eviction
+            # (``_wont_fit``).
             prep = building_split.get()
             if (for_memory and prep is not None and not prep.tried
                     and not prep.splits.none_up(prep)):
@@ -311,20 +312,21 @@ class _ChatBuild:
             build_spec=build_spec)
 
     def _wont_fit(self, model_path, footprint, env=None, build_spec=None) -> str | None:
-        """Why a plain build of a dense model can never fit this Mac, or
-        None: its weights, less the tables the table step reads from the
+        """Why a plain build can never hold the model resident on this Mac,
+        or None: its weights, less the tables the table step reads from the
         file, exceed the working budget, which the gate refuses outright
-        (``capacity.over_budget``). A model that is short only of the room
-        free now defers as it does without a cluster, and a MoE splits
-        where its keep check fails, under the build lock."""
+        (``capacity.over_budget``). For a MoE those weights are its
+        resident set with the experts in memory, and it would stream them.
+        A dense model that is short only of the room free now defers as it
+        does without a cluster, and a MoE so short splits where its keep
+        check fails, under the build lock, after the eviction."""
         from gmlx.stream.table_stream import stream_ple_env
 
         from .capacity import (deferred_table_bytes, over_budget, streamed_expert_bytes,
                                streamed_table_bytes)
 
         if (getattr(build_spec, "stream", None) is not None
-                or not (isinstance(model_path, str) and model_path.endswith(".gguf"))
-                or streamed_expert_bytes(model_path)):
+                or not (isinstance(model_path, str) and model_path.endswith(".gguf"))):
             return None
         gate_bytes = (_plain_footprint(model_path, footprint, env)
                       + text_adapter_bytes(build_spec))
@@ -334,8 +336,10 @@ class _ChatBuild:
         budget = over_budget(gate_bytes)
         if budget is None:
             return None
-        return (f"its weights, {gate_bytes / 1e9:.1f} GB, exceed this Mac's working "
-                f"budget of {budget / 1e9:.1f} GB")
+        what = ("its resident set, {:.1f} GB, exceeds" if streamed_expert_bytes(model_path)
+                else "its weights, {:.1f} GB, exceed")
+        return (f"{what.format(gate_bytes / 1e9)} this Mac's working budget of "
+                f"{budget / 1e9:.1f} GB")
 
     def _build_split(self, cache_key, model_path, adapter_path, model_kind, prep,
                      *, ttl=None, env=None, build_spec=None) -> _Entry:

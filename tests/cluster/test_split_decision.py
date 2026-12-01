@@ -1,9 +1,9 @@
 """The split decision of a cold load, in order: a model that fits loads
-here; an explicit ``stream:`` streams; a dense model over this Mac's
-working budget splits over the paired Macs that are up before any drain
-or eviction, and a MoE ahead of the expert streaming it would take; a
-model short only of the room free now defers or reclaims as it does
-without a cluster; and with no split to make it loads as today, with a
+here; an explicit ``stream:`` streams; a model over this Mac's working
+budget, dense or MoE, splits over the paired Macs that are up before any
+drain or eviction, and a MoE short of the room free now ahead of the
+expert streaming it would take; a dense model short only of the room
+free now defers or reclaims as it does without a cluster; and with no split to make it loads as today, with a
 line saying why. The splits are real: the follower loads its segment
 over a link, and the split model's logits equal the whole model's. CPU
 only: the link is loopback and the GGUF is minted for the test."""
@@ -238,17 +238,20 @@ def test_under_always_a_split_that_cannot_be_made_is_refused(macs, caplog):
     assert m.alpha.loads == []
 
 
-# A dense model over the working budget, and one short of room right now.
+# A model over the working budget, and one short of room right now.
 
 # 1000 GiB of weights over a working budget of 64 GiB, in GB.
 WONT_HERE = "its weights, 1073.7 GB, exceed this Mac's working budget of 68.7 GB"
+# The same of a MoE, whose experts in memory are most of them.
+WONT_MOE = "its resident set, 1073.7 GB, exceeds this Mac's working budget of 68.7 GB"
 
 
-def test_the_static_check_names_a_dense_model_over_the_working_budget(macs, monkeypatch):
-    """The check before any drain or eviction: a dense GGUF whose weights
-    exceed the working budget, which the gate refuses whatever is
-    resident. A model within it, an explicit stream, a MoE and the
-    overcommit switch leave the decision to the build."""
+def test_the_static_check_names_a_model_over_the_working_budget(macs, monkeypatch):
+    """The check before any drain or eviction: a GGUF whose weights exceed
+    the working budget, which the gate refuses whatever is resident, and
+    a MoE whose resident set with its experts in memory does, which would
+    stream them. A model within it, an explicit stream and the overcommit
+    switch leave the decision to the build."""
     pool, path = macs.alpha.pool, macs.path
     experts = [0]
     monkeypatch.setattr(capacity, "working_budget_bytes", lambda: 64 * GB)
@@ -258,7 +261,8 @@ def test_the_static_check_names_a_dense_model_over_the_working_budget(macs, monk
     assert pool._wont_fit(path, 1000 * GB, None, Spec(stream="experts")) is None
     assert pool._wont_fit("/models/big", 1000 * GB, None, Spec()) is None
     experts[0] = 900 * GB
-    assert pool._wont_fit(path, 1000 * GB, None, Spec()) is None
+    assert pool._wont_fit(path, 1000 * GB, None, Spec()) == WONT_MOE
+    assert pool._wont_fit(path, 32 * GB, None, Spec()) is None
     experts[0] = 0
     monkeypatch.setenv("GMLX_OVERCOMMIT", "1")
     assert pool._wont_fit(path, 1000 * GB, None, Spec()) is None
@@ -272,14 +276,19 @@ def other(tmp_path_factory):
     return str(path)
 
 
-def test_a_dense_model_over_the_working_budget_splits_before_any_eviction(
-        macs, other, monkeypatch, caplog):
+@pytest.mark.parametrize("kind", ["dense", "moe"])
+def test_a_model_over_the_working_budget_splits_before_any_eviction(
+        macs, other, monkeypatch, caplog, kind):
     """Its whole footprint would evict every idle model here and still be
-    refused: the split is decided first, and the eviction then makes room
-    for this Mac's layers alone, which the idle model leaves."""
+    refused, or for a MoE stream its experts: the split is decided first,
+    and the eviction then makes room for this Mac's layers alone, which
+    the idle model leaves."""
     m = macs
     caplog.set_level(logging.INFO)
     monkeypatch.setattr(capacity, "working_budget_bytes", lambda: 64 * GB)
+    if kind == "moe":
+        monkeypatch.setattr(capacity, "streamed_expert_bytes",
+                            lambda p, *a, **k: 900 * GB if p == m.path else 0)
     idle = m.alpha.acquire(other, Spec())
     assert idle.split is None
     m.alpha.footprints[m.path] = 1000
@@ -293,7 +302,7 @@ def test_a_dense_model_over_the_working_budget_splits_before_any_eviction(
     monkeypatch.setattr(m.alpha.splits, "make", make)
     entry = m.alpha.acquire(m.path, Spec(cluster=PINNED))
     assert entry.split is not None and entry.split.plan.cuts == (2,)
-    assert seen == [(WONT_HERE, True)]
+    assert seen == [(WONT_HERE if kind == "dense" else WONT_MOE, True)]
     assert m.alpha.pool._in_pool(idle) and not idle.gone.is_set()
     assert "cluster: tiny.gguf is split over alpha, beta, cut at layer 2" in caplog.text
     _split_runs_whole(m, entry)

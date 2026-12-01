@@ -202,8 +202,10 @@ class _PoolCore:
         token = None
         try:
             if prep is not None and not prep.tried:
-                # A dense model that can never fit here splits before any
-                # drain or eviction, which then cover only this Mac's share.
+                # A model that can never be resident here, dense or MoE,
+                # splits before any drain or eviction, which then cover
+                # only this Mac's share. One with no split to make goes on
+                # as it does without one.
                 why = self._wont_fit(model_path, file_bytes, env, build_spec)
                 if why is not None:
                     self._hit("split")

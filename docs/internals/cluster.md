@@ -992,6 +992,11 @@ cluster, for a worker kind and for a segment).
   None. Under `auto` that setting is logged once per model; under
   `always` it is a `ClusterRefusal`. Otherwise it returns a `Prepared`,
   and under `always` makes the split at once.
+- Under `auto`, before any drain or eviction, a model whose weights
+  exceed the working budget (`capacity.over_budget`), a MoE's with its
+  experts in memory, makes the split (`_wont_fit`, then `Splits.make`),
+  so the eviction covers only this Mac's share. A split that cannot be
+  made leaves the load on its path with no cluster.
 - Under `auto` the build decides, under the build lock: once the keep
   check has run and before the experts would stream or the gate would
   defer, a model whose resident set does not fit, or whose gate falls
