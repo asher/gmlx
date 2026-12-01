@@ -19,6 +19,8 @@ from tiny_families import CONFIGS, build, copy
 PROMPT = [[5, 9, 30, 41, 7, 60, 12], [3, 8, 22, 17, 50, 2, 33]]
 DECODE = [[[11], [19]], [[40], [6]]]
 LEFT_PAD = [2, 0]
+
+
 def _wire(h):
     """The hidden state through the frame codec, as a FORWARD carries it."""
     frame = protocol.Frame(op=protocol.Op.FORWARD,
