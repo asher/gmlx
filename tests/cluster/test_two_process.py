@@ -2,10 +2,15 @@
 loopback (``gmlx.cluster._testnode``) loads its segment of a minted GGUF
 from the file, and the split's logits equal the whole model's through
 prefill and decode at one row and at three, with a row joined and rows
-filtered. Killing the child fails the next forward with a link error well
-within the timeout, and breaks the split. The child's load line says how
-long the count its LOAD reports stood still at the end of the load, with
-the populate and without it. CPU only."""
+filtered. Killing the child fails the next forward with a link error of
+the link's own, not a deadline that ran out, and breaks the split. The
+child's load line says how long the count its LOAD reports stood still at
+the end of the load, with the populate and without it. A Mac whose split
+has started to build coordinates it whatever the node ids: the other
+Mac, a child of its own, is answered E_COORDINATOR and loads the model
+as it does without a cluster. A build publishes its split to the
+engine's thread through a process global, which two pools in one
+process would share. CPU only."""
 from __future__ import annotations
 
 import importlib
@@ -14,6 +19,7 @@ import re
 import select
 import subprocess
 import sys
+import threading
 import time
 
 import pytest
@@ -27,13 +33,14 @@ from gmlx.cluster.link import Timeouts
 from gmlx.cluster.listener import LOOPBACK
 from gmlx.config import ModelClusterCfg
 from gmlx.load.loader import load_model
-from split_macs import Mac, Spec, pair_both
+from split_macs import Mac, Spec, pair_both, segments, wont_fit
 from test_loader_api import _mint_tiny_llama
 
 pytestmark = pytest.mark.host_gb(64)
 
 ar = importlib.import_module("gmlx._vendor.mlx_vlm.generate.ar")
 ALWAYS = ModelClusterCfg(split="always", cuts=(2,))
+PINNED = ModelClusterCfg(cuts=(2,))
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(gmlx.__file__)))
 P1 = [5, 9, 30, 41, 7, 60, 12]
 P2 = [3, 8, 22, 17, 50, 2, 33]
@@ -50,7 +57,7 @@ def gguf(tmp_path_factory):
     return str(path), gguf_identity(str(path))
 
 
-def _child(tmp_path, home, folder, warm):
+def _child(tmp_path, home, folder, warm, *, name="beta", coordinate=False):
     env = dict(os.environ, XDG_DATA_HOME=str(tmp_path / "child-data"),
                PYTHONPATH=os.pathsep.join(p for p in (ROOT, os.environ.get("PYTHONPATH"))
                                           if p))
@@ -62,9 +69,10 @@ def _child(tmp_path, home, folder, warm):
     err = open(tmp_path / "child.log", "wb")
     # The minted file is in the page cache, which the populate skips.
     populate = ["--read-resident"] if warm is None else []
+    makes = ["--coordinate", "--cut", "2"] if coordinate else []
     proc = subprocess.Popen(
         [sys.executable, "-m", "gmlx.cluster._testnode", "--home", str(home.path),
-         "--name", "beta", "--dir", folder, *populate],
+         "--name", name, "--dir", folder, *populate, *makes],
         stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=err, env=env)
     err.close()
     ready, _, _ = select.select([proc.stdout], [], [], 120)
@@ -141,10 +149,11 @@ def test_a_follower_in_its_own_process_runs_the_split_as_the_whole_model(
         proc.wait(30)
         timeout_s = Timeouts().timeout_s
         t0 = time.monotonic()
-        with pytest.raises(ClusterLinkError):
+        with pytest.raises(ClusterLinkError) as e:
             _one_row(split.owner)
         took = time.monotonic() - t0
-        assert took < timeout_s
+        # The link's own error: no deadline ran out (transport.py).
+        assert "deadline passed" not in str(e.value) and "no answer in" not in str(e.value)
         assert split.broken is not None and split.broken.startswith("beta: ")
     finally:
         if proc.poll() is None:
@@ -163,3 +172,78 @@ def test_a_follower_in_its_own_process_runs_the_split_as_the_whole_model(
     print(f"segment load, {'populate' if warm is None else 'GMLX_RESIDENCY_WARM=0'}: "
           f"{loaded_s:.2f} s, {nbytes} bytes counted, still for the last {still_s:.2f} s; "
           f"the forward after the kill failed in {took:.2f} s")
+
+
+def _hold_in_build(mac, monkeypatch):
+    """Hold ``mac``'s build of its split inside the stock load, after the
+    build started, until ``go`` is set."""
+    started, go = threading.Event(), threading.Event()
+    real = mac.pool._stock_get
+
+    def held(*a, **k):
+        started.set()
+        assert go.wait(60)
+        return real(*a, **k)
+
+    monkeypatch.setattr(mac.pool, "_stock_get", held)
+    return started, go
+
+
+def test_a_mac_whose_split_started_to_build_coordinates_it_whatever_the_ids(
+        make_node, gguf, tmp_path, monkeypatch):
+    """The higher node id's split has started to build, held inside its
+    stock load, when the Mac of the lower id, in a process of its own,
+    loads the file under always: its LOAD is answered E_COORDINATOR, and
+    it loads the model as it does without a cluster. The held build then
+    ends with its split, and holds no segment of the other Mac's."""
+    path = gguf[0]
+    folder = os.path.dirname(path)
+    hi, lo = sorted([make_node("alpha"), make_node("beta")],
+                    key=lambda n: n.home.node_id(), reverse=True)
+    pair_both(hi, lo)
+    lo.listener.stop()
+    lo.listener = None
+    proc, port = _child(tmp_path, lo.home, folder, "0", name=lo.name, coordinate=True)
+    mac, go, box = None, threading.Event(), {}
+    t = None
+    try:
+        hi.home.update_address(hi.home.find(lo.name).node_id, LOOPBACK, port)
+        mac = Mac(hi, [folder])
+        wont_fit(monkeypatch, mac)
+        started, go = _hold_in_build(mac, monkeypatch)
+
+        def build():
+            try:
+                box["entry"] = mac.acquire(path, Spec(cluster=PINNED))
+            except BaseException as err:  # noqa: BLE001 - the test reads it
+                box["error"] = err
+
+        t = threading.Thread(target=build, daemon=True)
+        t.start()
+        assert started.wait(60)
+        proc.stdin.write(f"load {path}\n".encode())
+        proc.stdin.flush()
+        ready, _, _ = select.select([proc.stdout], [], [], 120)
+        reply = proc.stdout.readline().decode().strip() if ready else ""
+        go.set()
+        t.join(60)
+        assert reply == "loaded whole"
+        assert "error" not in box, box.get("error")
+        assert box["entry"].split.plan.nodes == (hi.name, lo.name)
+        assert segments(mac) == []
+    finally:
+        go.set()
+        if t is not None:
+            t.join(60)
+        if mac is not None:
+            mac.close()
+        proc.stdin.close()
+        try:
+            proc.wait(30)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.wait(30)
+        proc.stdout.close()
+    log = (tmp_path / "child.log").read_text()
+    assert (f"cluster: {hi.name} coordinates a split of tiny.gguf; this Mac loads "
+            "tiny.gguf as it does without a cluster") in log, log[-2000:]
