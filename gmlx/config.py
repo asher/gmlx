@@ -11,7 +11,7 @@ Shape (see ``docs/config.md`` for the full reference)::
     server:    {host, port, api_key, no_auth, media_urls, cors_origins, model_dirs, budget_gb, max_models, hf_cache, cache, defaults, stt, tts, embeddings, embeddings_mmproj, rerank, systemone, menubar, token_queue_timeout_s, prefill_step_size, dtype, decode_prefill_ratio, prefill_tick_ms, cache_limit_gb, family_defaults, stochastic_mtp, gpu_keepwarm, assistants, assistant_allow_remote}
     profiles:  {<name>: {extends, sampling, load, cache, system}}
     rules:     [{match: <glob>, profile: <name>}]
-    models:    {<id>: {path, profile, family, profiles, mmproj, asr, draft_gguf, adapter, adapters, stream, moe_experts, moe_expert_mass, moe_miss_shed, moe_layer_shed, moe_prestage, stream_fast_disk, speculative, speculative_width_cap, context_copy, rope_scaling, overrides, pin, ttl_s}}
+    models:    {<id>: {path, profile, family, profiles, mmproj, asr, draft_gguf, adapter, adapters, stream, moe_experts, moe_expert_mass, moe_miss_shed, moe_layer_shed, moe_prestage, stream_fast_disk, tables, speculative, speculative_width_cap, context_copy, rope_scaling, overrides, pin, ttl_s}}
     aliases:   {<name>: <id> | <id>@<profile>}    # friendly name / profile preset
     discover:  [{dir, recursive, pair_mmproj, speculative}]
     talk:      {model, voice, speed, system, language, max_tokens, mode, wake_word, wake_threshold, vad, input_device, output_device, chime, brain, push_to_talk_modifier}
@@ -201,7 +201,7 @@ _MODEL_KEYS = frozenset({"path", "profile", "family", "profiles", "mmproj", "asr
                          "moe_experts", "moe_expert_mass",
                          "moe_miss_shed", "moe_layer_shed", "moe_prestage",
                          "prefill_feeder", "decode_feeder",
-                         "stream_fast_disk", "speculative",
+                         "stream_fast_disk", "tables", "speculative",
                          "speculative_width_cap", "context_copy",
                          "rope_scaling", "overrides", "pin", "ttl_s"})
 _RULE_KEYS = frozenset({"match", "profile"})
@@ -596,6 +596,10 @@ class ModelCfg:
     decode_feeder: bool | None = None
     # Streamed-decode prefetch recipe: auto (probe the drive), on, off.
     stream_fast_disk: str | None = None
+    # Where the model's lookup tables (engram, PLE) live: auto (the
+    # arch's rule), memory (held whenever the whole load fits, else the
+    # file) or disk (read from the GGUF). None = GMLX_STREAM_PLE decides.
+    tables: str | None = None
     speculative: bool = False
     # speculative: auto, or a folder scan that turned speculative on for
     # the model's MTP head or drafter: a load that holds the experts only
@@ -1230,6 +1234,9 @@ class ResolvedModel:
     prefill_feeder: bool | None = None
     decode_feeder: bool | None = None
     stream_fast_disk: str | None = None
+    # ModelCfg.tables; load-affecting: it decides whether a table is a
+    # weight in memory or read from the GGUF.
+    tables: str | None = None
     # Sampling family (profiles.py key) the spec resolved under; informational
     # (surfaced by /v1/models and `gmlx profiles`), not load-affecting.
     family: str | None = None
@@ -1277,7 +1284,9 @@ class ResolvedModel:
         whenever it resolves to ranked behavior (``ranked``, or ``keepers``
         without ``moe_miss_shed``); the feeder tri-states resolve through the
         same explicit-then-env-then-default policy as
-        loader._resolve_feeder_defaults. The env reads happen in the serving
+        loader._resolve_feeder_defaults. ``tables`` enters as the placement
+        the load takes (the key, else GMLX_STREAM_PLE), and only when it is
+        not auto. The env reads happen in the serving
         process, which is also where the load happens, so signature and load
         always see the same values."""
         return self._signature(self.effective_adapters())
@@ -1298,6 +1307,7 @@ class ResolvedModel:
                       str(self.stream_fast_disk))
         else:
             levers = (str(None),) * 8
+        place = _table_place(self.tables)
         return (
             self.path,
             self.mmproj,
@@ -1313,6 +1323,7 @@ class ResolvedModel:
             tuple(sorted((k, str(v)) for k, v in self.load.items())),
             tuple(sorted((k, str(v)) for k, v in _flatten_cache(self.cache).items())),
             *((self.rope_scaling,) if self.rope_scaling is not None else ()),
+            *(("tables", place) if place != "auto" else ()),
         )
 
 
@@ -2172,6 +2183,7 @@ def resolve_model(
         prefill_feeder=model.prefill_feeder,
         decode_feeder=model.decode_feeder,
         stream_fast_disk=model.stream_fast_disk,
+        tables=model.tables,
         rope_scaling=model.rope_scaling,
         pin=bool(model.pin),
         ttl_s=ttl_s,
@@ -2290,6 +2302,15 @@ def _prompt_path(p: str | None, dirs: list[str]) -> str | None:
         return os.path.expanduser(os.path.expandvars(p))
 
 
+def table_env(resolved: ResolvedModel) -> dict[str, str]:
+    """The model's ``tables`` key as GMLX_STREAM_PLE, which every table
+    decision of its build reads: it wins over the shell's variable, as a
+    key in the file wins over a variable. Empty when the key is unset."""
+    if resolved.tables is None:
+        return {}
+    return {"GMLX_STREAM_PLE": resolved.tables}
+
+
 def env_for(resolved: ResolvedModel) -> dict[str, str]:
     """The env vars to set in the residency window for this model's load params + APC
     prompt-cache config. Keys absent/``None`` are omitted; booleans render ``1``/``0``;
@@ -2328,6 +2349,7 @@ def env_for(resolved: ResolvedModel) -> dict[str, str]:
     # drafter vs native_mtp), and the path registry keeps only the last one.
     # Always emitted; "" means "this id drafts with the GGUF's own head".
     env["MLX_VLM_GGUF_DRAFT"] = resolved.draft_gguf or ""
+    env.update(table_env(resolved))
     # Same reasoning, same always-emit rule: "" means "this id declares no cap,
     # use the drafter family default". Emitting only when set would let a
     # sibling id's cap linger in the process env and be inherited here.
@@ -2615,6 +2637,32 @@ def _normalize_fast_disk(value, where: str = "model"):
             f"{where}.stream_fast_disk: expected 'auto', 'on' or 'off', "
             f"got {value!r}")
     return mode
+
+
+# The words of ``tables:``, which reach a load as GMLX_STREAM_PLE
+# (gmlx.stream.table_stream.stream_ple_env reads them).
+TABLE_PLACES = ("auto", "memory", "disk")
+
+
+def _normalize_tables(value, where: str = "model"):
+    """Validate a ``tables`` placement: "auto", "memory" or "disk"."""
+    if value is None:
+        return None
+    mode = str(value).strip().lower()
+    if mode not in TABLE_PLACES:
+        raise ConfigError(
+            f"{where}.tables: expected 'auto', 'memory' or 'disk', "
+            f"got {value!r}")
+    return mode
+
+
+def _table_place(tables: str | None) -> str:
+    """The placement a load of a model set to ``tables`` takes: the key,
+    else GMLX_STREAM_PLE (``1`` is disk, unset is auto)."""
+    raw = tables if tables is not None else (
+        os.environ.get("GMLX_STREAM_PLE") or "")
+    raw = raw.strip().lower()
+    return {"": "auto", "1": "disk"}.get(raw, raw)
 
 
 def _normalize_asr(value, where: str = "model"):
@@ -2936,6 +2984,7 @@ def _parse_model(model_id: str, raw: dict) -> ModelCfg:
             raw.get("decode_feeder"), "decode_feeder", f"model {model_id!r}"),
         stream_fast_disk=_normalize_fast_disk(
             raw.get("stream_fast_disk"), f"model {model_id!r}"),
+        tables=_normalize_tables(raw.get("tables"), f"model {model_id!r}"),
         **_normalize_speculative(raw.get("speculative"), f"model {model_id!r}"),
         speculative_width_cap=_normalize_speculative_width_cap(
             raw.get("speculative_width_cap"), f"model {model_id!r}"),

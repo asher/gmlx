@@ -256,19 +256,29 @@ def _deferred(model: ModelPlan, budget: int,
     """The table bytes a load of ``model`` without a stream flag reads
     from the file: ``capacity.deferred_table_bytes`` from the header,
     with the box's buffer ceiling. All of them when it fits ``budget``
-    without them, on any arch that declares tables; on an arch that
-    reads them ahead, also those no array can hold."""
+    without them, on any arch that declares tables (on one that holds
+    them when they fit, or under ``tables: memory``, only when the whole
+    is over); on an arch that reads them ahead, also those no array can
+    hold, less the F8_E4M3 ones a load that fits holds as their bytes."""
     from gmlx.stream.table_pread import no_array_holds
-    from gmlx.stream.table_stream import tables_bring_under, tables_read_ahead
+    from gmlx.stream.table_stream import (holds_tables, tables_read_ahead,
+                                          unflagged_tables_stream)
 
     if not model.table_bytes:
         return 0
-    if tables_bring_under(model.total_bytes, model.table_bytes, budget):
+    # The loader's rule (GMLX_STREAM_PLE=1 or tables: disk reads them all
+    # from the file), with no check before a load to latch it.
+    if unflagged_tables_stream(None, model.total_bytes, model.table_bytes,
+                               budget, arch=model.arch):
         return model.table_bytes
     if not tables_read_ahead(model.arch):
         return 0
+    held = holds_tables(model.arch) and model.total_bytes <= budget
     return sum(n for n, kind in model.tables
-               if no_array_holds(n, kind, max_buffer_bytes))
+               if no_array_holds(n, kind, max_buffer_bytes)
+               and not (held and kind == "F8_E4M3"
+                        and (max_buffer_bytes is None
+                             or n <= max_buffer_bytes)))
 
 
 def box_plan(model: ModelPlan, *, ram_bytes: int | None = None,

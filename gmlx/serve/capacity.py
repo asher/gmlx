@@ -249,17 +249,20 @@ def decide_cap(loads, env=None, announce: bool = False) -> bool:
     and limits under the wired cap for its whole life: when the load of
     any of ``loads``, (path, stream placement) pairs, is predicted to map
     a streamable table outside MLX's tracker
-    (``table_stream.predicts_untracked``). Serve passes its configured
-    models at start; a command passes its one model. The cap then goes in
-    at once (``stream.wired_limit.install_wired_cap``), after the memory
-    wired outside the process is read. Later calls keep the first
-    decision, so a model it did not predict maps its table tracked."""
+    (``table_stream.predicts_untracked``). A load may carry its own env
+    window as a third item, else ``env`` prices it. Serve passes its
+    configured models at start; a command passes its one model. The cap
+    then goes in at once (``stream.wired_limit.install_wired_cap``),
+    after the memory wired outside the process is read. Later calls keep
+    the first decision, so a model it did not predict maps its table
+    tracked."""
     global _CAP
     if _CAP is None:
         from gmlx.stream.table_stream import predicts_untracked
 
-        _CAP = any(predicts_untracked(path, stream, env)
-                   for path, stream in loads)
+        _CAP = any(predicts_untracked(load[0], load[1],
+                                      load[2] if len(load) > 2 else env)
+                   for load in loads)
         if _CAP:
             from gmlx.stream.wired_limit import install_wired_cap
 
@@ -854,6 +857,23 @@ def held_table_bytes(gguf_path: str) -> int:
             return 0
         sources = deferred_tables(shards, arch, latched=True)
         return sum(s.nbytes for s in sources.values())
+    except Exception:
+        return 0
+
+
+def ram_table_bytes(gguf_path: str) -> int:
+    """Bytes of the arch's streamable tables a load of ``gguf_path``
+    without a stream flag holds in memory as their file bytes
+    (``table_pread.ram_tables``): tables ``held_table_bytes`` counts, since
+    a stream flag reads them from the file. 0 when the header cannot be
+    read."""
+    try:
+        from gmlx.stream.table_pread import ram_tables
+
+        shards, arch = _table_shards(gguf_path)
+        if not shards:
+            return 0
+        return sum(s.nbytes for s in ram_tables(shards, arch).values())
     except Exception:
         return 0
 

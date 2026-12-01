@@ -139,8 +139,10 @@ Qwen3.8-Flash-Next UD-Q4_K_XL on a Mac with 128 GB, reads those tables from
 the file and keeps its experts in memory without the flag, and a folder
 scan leaves its entry without `stream: experts`. This holds whether or not
 the whole file is over the budget, since a table read costs a few KB per
-token. `GMLX_STREAM_PLE=0` keeps the tables in memory. Each load that
-reads its tables from the file says so:
+token. `GMLX_STREAM_PLE=0` keeps the tables in memory. A model's
+[`tables`](config.md#modelstables) key sets this per model: `memory` holds
+the tables whenever the whole model fits, and `disk` always reads them
+from the file. Each load that reads its tables from the file says so:
 
 ```text
 [stream] per-layer embedding table of 28.8 GB offloaded to disk

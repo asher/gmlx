@@ -3262,9 +3262,12 @@ def _serve(cfg: ServerCfg, a, reload_fn) -> int:
     # build loads, not the config as written: an entry relative to
     # model_dirs, an hf: ref or a $VAR path resolves only there. A model
     # added later maps its table tracked unless the start decided the cap.
+    from gmlx.config import table_env
+
     from .capacity import decide_cap
 
-    decide_cap([(rm.path, rm.stream)
+    # Each under its own tables key.
+    decide_cap([(rm.path, rm.stream, table_env(rm))
                 for rm in serving.resolved_models().values()],
                announce=True)
     # MLX buffer-cache limit: explicit env/config wins, else the auto policy

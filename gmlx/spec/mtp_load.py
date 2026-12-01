@@ -2564,7 +2564,7 @@ def load_mtp_model(
     # keep sanitize=False (seam 2: GGUF norms already raw).
     _mt = config_dict.get("model_type") or ""
     from gmlx.load.hadamard import hadamard_targets_for
-    from gmlx.stream.table_pread import deferred_tables
+    from gmlx.stream.table_pread import load_table_sources
 
     with _touch_left_to_install(gguf_path, wire):
         _install_and_load(
@@ -2579,9 +2579,10 @@ def load_mtp_model(
             fp32_cast=_FP32_CAST_BY_MODEL_TYPE.get(_mt, ()),
             source_key=weights_source_key(*pf.shards),
             active_before=active_before,
-            # The tables the wire load skipped: past the buffer ceiling, or
-            # read from the file to bring the load under the budget.
-            deferred_tables=deferred_tables(pf.shards, arch),
+            # The tables the wire load skipped: past the buffer ceiling,
+            # read from the file to bring the load under the budget, or
+            # held as their bytes.
+            deferred_tables=load_table_sources(pf.shards, arch),
             hadamard=hadamard_targets_for(meta, arch, tensor_shapes),
         )
     from gmlx.load import expert_store

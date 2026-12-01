@@ -168,6 +168,12 @@ def test_a_model_just_under_the_budget_takes_the_table_only_step(monkeypatch):
     ("0", False, False),
     (None, True, True),
     (None, False, False),
+    # The words of a model's tables key; the whole load is over here.
+    ("disk", False, True),
+    ("auto", True, True),
+    ("auto", False, False),
+    ("memory", True, True),
+    ("memory", False, False),
 ])
 def test_the_unflagged_table_step_honors_the_env(monkeypatch, ple, rest_fits,
                                                  expected):
@@ -184,6 +190,25 @@ def test_the_unflagged_table_step_honors_the_env(monkeypatch, ple, rest_fits,
                                       env) is expected
     # A model with no declared table has no step to take.
     assert not ts.unflagged_tables_stream("m.gguf", 150, 0, budget, env)
+
+
+def test_tables_memory_holds_the_tables_while_the_whole_load_fits(
+        monkeypatch):
+    """A load that fits whole reads its tables from the file to keep its
+    experts in memory, unless its arch holds them or its model is set to
+    ``tables: memory``. Over the budget, both read them from the file."""
+    monkeypatch.delenv("GMLX_STREAM_PLE", raising=False)
+    memory = {"GMLX_STREAM_PLE": "memory"}
+    assert ts.tables_bring_under(150, 30, 160)
+    assert not ts.tables_bring_under(150, 30, 160, memory)
+    assert not ts.tables_bring_under(150, 30, 160, arch="hy_v4_flash")
+    assert ts.tables_bring_under(150, 30, 130, memory)
+    assert ts.tables_bring_under(150, 30, 130, arch="hy_v4_flash")
+    assert ts.holds_tables("hy_v4_flash") and not ts.holds_tables("deepseek41")
+    assert ts.holds_tables("deepseek41", memory)
+    for word, value in ((" Disk ", "1"), ("AUTO", ""), ("memory", "memory"),
+                        ("1", "1"), ("0", "0")):
+        assert ts.stream_ple_env({"GMLX_STREAM_PLE": word}) == value
 
 
 def test_selection_forced_by_stream_cpu(monkeypatch):

@@ -219,6 +219,18 @@ def test_single_model_cfg_kv_flags_ride_overrides_load(tmp_path):
     assert "kv_quant_scheme: kvarn" in srv._dump_cfg_yaml(cfg)
 
 
+def test_print_config_shows_the_tables_key():
+    import yaml
+
+    from gmlx.config import build_config
+
+    cfg = build_config({"models": {"d": {"path": "/a.gguf", "tables": "disk"},
+                                   "n": {"path": "/a.gguf"}}})
+    models = yaml.safe_load(srv._dump_cfg_yaml(cfg))["models"]
+    assert models["d"]["tables"] == "disk" and models["n"]["tables"] is None
+    assert build_config({"models": models}).models["d"].tables == "disk"
+
+
 def test_print_config_keeps_speculative_auto():
     import yaml
 
@@ -2652,7 +2664,8 @@ def test_serve_unpinned_preload_is_not_retained(monkeypatch):
     import gmlx.serve.bridge_vlm as serving_mod
     calls = _stub_serving_stack(monkeypatch)
     monkeypatch.setattr(serving_mod, "resolved_models", lambda: {
-        "m": types.SimpleNamespace(path="/m.gguf", pin=False, stream=None)})
+        "m": types.SimpleNamespace(path="/m.gguf", pin=False, stream=None,
+                                    tables=None)})
     assert srv._serve(_one_model_cfg(), _ns(), None) == 0
     assert calls.get("preload_warm") == "m"
     assert calls.get("preload_retain") is False
@@ -2664,7 +2677,8 @@ def test_serve_pinned_preload_is_retained(monkeypatch):
     import gmlx.serve.bridge_vlm as serving_mod
     calls = _stub_serving_stack(monkeypatch)
     monkeypatch.setattr(serving_mod, "resolved_models", lambda: {
-        "m": types.SimpleNamespace(path="/m.gguf", pin=True, stream=None)})
+        "m": types.SimpleNamespace(path="/m.gguf", pin=True, stream=None,
+                                    tables=None)})
     cfg = ServerCfg(models={"m": ModelCfg(id="m", path="/m.gguf", pin=True)})
     assert srv._serve(cfg, _ns(), None) == 0
     assert calls.get("preload_warm") == "m"
@@ -2679,7 +2693,7 @@ def test_serve_warms_every_pinned_model_in_file_order(monkeypatch):
     import gmlx.serve.bridge_vlm as serving_mod
     calls = _stub_serving_stack(monkeypatch)
     def ns(**kw):
-        return types.SimpleNamespace(stream=None, **kw)
+        return types.SimpleNamespace(stream=None, tables=None, **kw)
     monkeypatch.setattr(serving_mod, "resolved_models", lambda: {
         "a": ns(path="/a.gguf", pin=False), "p1": ns(path="/p1.gguf", pin=True),
         "b": ns(path="/b.gguf", pin=False), "p2": ns(path="/p2.gguf", pin=True),

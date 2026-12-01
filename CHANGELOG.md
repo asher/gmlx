@@ -13,6 +13,8 @@ adhere to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   `gmlx train` or llama.cpp.
 - Hy4 drafts with Tencent's DFly2 drafter, from `--draft-gguf` or the
   model's folder, when the drafter fits beside the experts in memory.
+- A model's `tables` key picks where its lookup tables live: `memory` holds
+  them when the model fits, `disk` reads them from the GGUF.
 
 ### Fixed
 
@@ -42,6 +44,8 @@ adhere to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   goes to the GPU as it is built. `GMLX_SPEC_VERIFY_BOUND=0` turns it off.
 - Hy4 verifies a speculative block of 2 to 7 tokens about 0.9 ms faster, and
   batched decode of 2 to 8 streams takes the same faster indexer path.
+- Hy4-flash holds its engram table in memory when the whole model fits,
+  which prefills about a quarter faster and decodes faster too.
 - Requires mlx-kquant 0.5.16.
 
 ### Fixed

@@ -248,15 +248,16 @@ def _raise_if_oversize(shard: str, skip, err: Exception) -> None:
 def _deferred_table_names(shards: list[str], arch: str | None) -> list[str]:
     """Wire names of the streamable tables the load reads from the file:
     too large for one array, or read there to bring the load under the
-    stream budget."""
-    from gmlx.stream.table_pread import deferred_tables
+    stream budget; and of those it holds as their bytes, which it reads
+    itself (``table_pread.load_table_sources``)."""
+    from gmlx.stream.table_pread import load_table_sources
 
     if arch is None:
         from .headerscan import scan_gguf
         arch = scan_gguf(
             shards[0], include_tensors=False, array_limit=0
         ).kv.get("general.architecture")
-    return sorted(deferred_tables(shards, arch))
+    return sorted(load_table_sources(shards, arch))
 
 
 # Tensor-name remap + layout transforms

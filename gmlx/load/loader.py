@@ -1435,7 +1435,8 @@ def _install_and_load(
     ``_FP32_CAST_BY_MODEL_TYPE``).
 
     ``deferred_tables``: wire name -> file source for tables the wire load
-    skipped (past the device buffer ceiling); attached after the kquant swap.
+    skipped (``table_pread.load_table_sources``: read from the file, or
+    held in memory as their bytes); attached after the kquant swap.
 
     ``active_before``: active-memory baseline for the untracked-weights split.
     Callers that read wire bytes before installing must pass the pre-read
@@ -1504,14 +1505,12 @@ def _install_and_load(
     _install_hadamard(model, hadamard, log)
     install_out_scales(model, hf_weights, hf_kquant_meta)
 
-    from gmlx.stream.table_pread import install_deferred_tables
+    from gmlx.stream.table_pread import install_deferred_tables, install_lines
     attached = install_deferred_tables(model, deferred_tables or {})
-    if attached:
-        # These bytes are in no [stream] line: a file-backed table
-        # is in no budget total either.
-        gb = sum((deferred_tables or {})[n].nbytes for n in attached) / 1e9
-        log(f"[install] {len(attached)} table(s) read from the GGUF, "
-             f"{gb:.1f} GB: {', '.join(attached)}")
+    # These bytes are in no [stream] line: a file-backed table is in no
+    # budget total either, and a held one is a weight.
+    for line in install_lines(deferred_tables or {}, attached):
+        log(line)
 
     if text_patches:
         _install_text_patches(model, log)
@@ -1981,8 +1980,8 @@ def load_model(
 
     # 6. swap leaves with kquant equivalents.
     loadlog.stage("installing quantized weights")
-    from gmlx.stream.table_pread import deferred_tables
-    deferred = deferred_tables(pf.shards, arch)
+    from gmlx.stream.table_pread import load_table_sources
+    deferred = load_table_sources(pf.shards, arch)
     dequant = dequantize_unattachable_leaves(model, hf_weights, hf_kquant_meta)
     if dequant:
         _log(f"[install] dequantized {len(dequant)} raw-array leaves to f32: "
@@ -1995,14 +1994,12 @@ def load_model(
     _install_hadamard(model, hadamard_targets, _log)
     install_out_scales(model, hf_weights, hf_kquant_meta)
 
-    from gmlx.stream.table_pread import install_deferred_tables
+    from gmlx.stream.table_pread import install_deferred_tables, install_lines
     attached = install_deferred_tables(model, deferred)
-    if attached:
-        # These bytes are in no [stream] line: a file-backed table
-        # is in no budget total either.
-        gb = sum((deferred)[n].nbytes for n in attached) / 1e9
-        _log(f"[install] {len(attached)} table(s) read from the GGUF, "
-              f"{gb:.1f} GB: {', '.join(attached)}")
+    # These bytes are in no [stream] line: a file-backed table is in no
+    # budget total either, and a held one is a weight.
+    for line in install_lines(deferred, attached):
+        _log(line)
 
     if install_hd512_sdpa():
         _log("[install] head_dim-512 fused SDPA active")

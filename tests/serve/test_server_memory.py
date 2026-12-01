@@ -127,10 +127,10 @@ def test_weight_bytes_leave_out_a_table_mlx_never_wires(
 @pytest.mark.parametrize("capped", [True, False])
 def test_weight_bytes_leave_out_a_table_no_array_holds(
         monkeypatch, tmp_path, capped):
-    """A plain E4M3 table (Hy4-flash) is read from the file by every load
-    and never mapped, so it comes off the file in any process. Counted,
-    the 63 GB table put the cache limit of a model that fits on its
-    floor."""
+    """A plain E4M3 table (Hy4-flash) that a load reads from the file is
+    never mapped, so it comes off the file in any process. Counted, the
+    63 GB table put the cache limit of a model on its floor. A load that
+    fits holds it in memory, a weight like any other."""
     from helpers import mint_type43_gguf
 
     import gmlx.serve.capacity as capacity
@@ -140,6 +140,9 @@ def test_weight_bytes_leave_out_a_table_no_array_holds(
         a, [("per_layer_token_embd.weight", (8, 64), "F8_E4M3", None)],
         arch="hy_v4_flash")
     monkeypatch.setattr(capacity, "_CAP", capped)
+    monkeypatch.delenv("GMLX_STREAM_PLE", raising=False)
+    assert sm.model_weight_bytes(a) == os.path.getsize(a)
+    monkeypatch.setenv("GMLX_STREAM_PLE", "disk")
     assert sm.model_weight_bytes(a) == os.path.getsize(a) - 8 * 64
 
 

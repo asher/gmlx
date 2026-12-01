@@ -2348,7 +2348,33 @@ def _apply_resolved_to_args(args, rm, explicit: set) -> list[str]:
                 and hasattr(args, dest)):
             setattr(args, dest, getattr(rm, dest))
             applied.append(label)
+    # No flag: the load sets it over GMLX_STREAM_PLE (_apply_tables_key).
+    if getattr(rm, "tables", None) is not None:
+        args.tables = rm.tables
+        applied.append("tables")
     return applied
+
+
+# GMLX_STREAM_PLE as the shell set it, read at the first load whose
+# config entry sets ``tables``.
+_PLE_SHELL: list = []
+
+
+def _apply_tables_key(args) -> None:
+    """Set the config entry's ``tables`` key (``args.tables``) for this
+    load as GMLX_STREAM_PLE, which every table decision reads, as a serve
+    build's env window sets it: the key wins over the shell's variable.
+    A later load with no key gets the shell's value back."""
+    tables = getattr(args, "tables", None)
+    if tables is None and not _PLE_SHELL:
+        return
+    if not _PLE_SHELL:
+        _PLE_SHELL.append(os.environ.get("GMLX_STREAM_PLE"))
+    value = tables if tables is not None else _PLE_SHELL[0]
+    if value is None:
+        os.environ.pop("GMLX_STREAM_PLE", None)
+    else:
+        os.environ["GMLX_STREAM_PLE"] = value
 
 
 def split_path_intent(args) -> None:
@@ -2581,7 +2607,9 @@ def _decide_table_cap(args) -> None:
     the wired cap (``capacity.decide_cap``). Before the first fit: the
     check before the load (``preload_wire_check``) and the run preflight
     read the decision. `run --report-only` builds no model and installs
-    nothing."""
+    nothing. First it sets the config entry's ``tables`` key for the
+    load (``_apply_tables_key``)."""
+    _apply_tables_key(args)
     if getattr(args, "report_only", False):
         return
     from gmlx.serve.capacity import decide_cap

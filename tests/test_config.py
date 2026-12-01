@@ -376,6 +376,40 @@ def test_moe_lossy_levers_parsed_and_resolved():
             build_config(doc)
 
 
+def test_tables_key_parsed_validated_and_resolved(monkeypatch):
+    """``tables`` picks where a model's lookup tables live. It reaches the
+    build's env window as GMLX_STREAM_PLE, which it wins over, and forks
+    a resident entry only when it changes the placement."""
+    monkeypatch.delenv("GMLX_STREAM_PLE", raising=False)
+    doc = _doc()
+    doc["models"]["m-t"] = {"path": "/abs/hy.gguf", "tables": "Memory"}
+    cfg = build_config(doc)
+    assert cfg.models["m-t"].tables == "memory"
+    rm = resolve_model("m-t", cfg)
+    assert rm.tables == "memory"
+    assert cfgmod.env_for(rm)["GMLX_STREAM_PLE"] == "memory"
+    bare = resolve_model("m-named", cfg)
+    assert bare.tables is None
+    assert "GMLX_STREAM_PLE" not in cfgmod.env_for(bare)
+    for bad in ("ram", "on", 1):
+        doc["models"]["m-t"] = {"path": "/abs/hy.gguf", "tables": bad}
+        with pytest.raises(ConfigError, match="tables"):
+            build_config(doc)
+
+    common = dict(path="/p", sampling={}, load={}, cache={}, system=None,
+                  speculative=False, mmproj=None, draft_gguf=None, pin=False,
+                  ttl_s=None)
+
+    def sig(tables=None):
+        return cfgmod.ResolvedModel(id="x", tables=tables,
+                                    **common).load_signature()
+
+    assert sig("auto") == sig()
+    assert len({sig(), sig("memory"), sig("disk")}) == 3
+    monkeypatch.setenv("GMLX_STREAM_PLE", "1")
+    assert sig() == sig("disk") != sig("auto")
+
+
 def test_load_signature_canonicalizes_effective_defaults(monkeypatch):
     """The signature hashes effective values, not config spellings: writing
     a default explicitly must not fork a resident entry from an unset key."""

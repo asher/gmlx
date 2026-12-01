@@ -23,7 +23,12 @@ by the load path.
 
 ``GMLX_STREAM_PLE``: unset = automatic (stream the table when the rest
 of the model fits the budget without it, or the model is over budget); ``0`` = never stream the table; ``1`` = force table
-streaming even on a fits-in-RAM model (the overhead A/B). ``--stream-cpu``
+streaming even on a fits-in-RAM model (the overhead A/B). It also takes
+the words of a model's ``tables:`` key (``auto``, ``memory``, ``disk``),
+which reaches a serve build in its env window and ``run`` and ``chat``
+in the process env: ``disk`` is ``1``, ``auto`` is unset, and ``memory``
+holds the tables whenever the whole load fits (``holds_tables``), else
+reads them from the file as ``auto`` does. ``--stream-cpu``
 forces it too, because that mode streams the experts whatever the model
 size. When the model is still over budget without the tables, the
 experts stream as well (compose); ``GMLX_STREAM_PLE_COMPOSE=0`` keeps
@@ -71,6 +76,14 @@ class ArchTables(NamedTuple):
     # Bytes of rows a table keeps from its reads from the file (mlx-kquant
     # KQ_FILE_ROWS_CACHE_BYTES), when the user set neither cache variable.
     file_rows_cache_bytes: int = 0
+    # A row read from the file still costs a step its wait on the read
+    # (hy_v4_flash: 0.5 ms a decode token, a fifth of a prefill chunk), so
+    # the load holds the tables in memory whenever the whole of it fits
+    # the budget, and reads them from the file only when it is over
+    # (``tables_bring_under``), a stream flag or GMLX_STREAM_PLE=1 asks,
+    # or the check before the load finds the memory free now short of
+    # them (``table_pread.deferred_tables``).
+    holds_when_fits: bool = False
 
 
 def _deepseek_v41_tiers(model, prefix: str = "") -> tuple[StreamableTable, ...]:
@@ -121,6 +134,7 @@ STREAMABLE_TABLES: dict[str, ArchTables] = {
         tiers=_deepseek_v41_tiers,
         reads_ahead=True,
         label="engram table",
+        holds_when_fits=True,
     ),
     "deepseek_v41_vl": ArchTables(
         arch="deepseek41",
@@ -135,6 +149,7 @@ STREAMABLE_TABLES: dict[str, ArchTables] = {
         tiers=_deepseek_v41_vl_tiers,
         reads_ahead=True,
         label="engram table",
+        holds_when_fits=True,
     ),
 }
 
@@ -147,6 +162,21 @@ def tables_read_ahead(arch: str | None) -> bool:
     stream flag (``ArchTables.reads_ahead``)."""
     return any(spec.arch == arch and spec.reads_ahead
                for spec in STREAMABLE_TABLES.values())
+
+
+def tables_held_when_fit(arch: str | None) -> bool:
+    """Whether ``arch`` (GGUF general.architecture) holds its tables in
+    memory whenever the whole load fits the budget
+    (``ArchTables.holds_when_fits``)."""
+    return bool(arch) and any(spec.arch == arch and spec.holds_when_fits
+                              for spec in STREAMABLE_TABLES.values())
+
+
+def holds_tables(arch: str | None, env=None) -> bool:
+    """Whether a load of ``arch`` holds its tables in memory whenever the
+    whole of it fits the budget: the arch's own rule
+    (``tables_held_when_fit``), or the model's ``tables: memory``."""
+    return tables_held_when_fit(arch) or stream_ple_env(env) == "memory"
 
 
 def table_label(arch: str | None) -> str:
@@ -195,9 +225,11 @@ def resident_table_bytes(mod) -> int:
     return 0 if w is None else int(w.nbytes)
 
 
-def streamable_tables_for(model) -> list[tuple[StreamableTable, object]]:
+def streamable_tables_for(model, include_in_ram: bool = False
+                          ) -> list[tuple[StreamableTable, object]]:
     """The declared streamable tables present on ``model`` (missing paths
-    are skipped: e.g. a build without the optional table)."""
+    are skipped: e.g. a build without the optional table). A table held
+    in memory as its file bytes counts only with ``include_in_ram``."""
     spec = STREAMABLE_TABLES.get(getattr(model, "model_type", None))
     if spec is None:
         return []
@@ -205,7 +237,11 @@ def streamable_tables_for(model) -> list[tuple[StreamableTable, object]]:
     out = []
     for tier in tiers:
         mod = _resolve(model, tier.param_path)
-        if mod is None:
+        if mod is None or (getattr(mod, "_kq_table_in_ram", False)
+                           and not include_in_ram):
+            # A table held in memory as its file bytes
+            # (``table_pread.install_deferred_tables``) is a weight like
+            # any other: no ladder streams it.
             continue
         if (getattr(mod, "weight", None) is not None
                 or getattr(mod, "_kq_table_source", None) is not None):
@@ -243,10 +279,19 @@ def streamed_table_bytes(model) -> int:
                if getattr(m, "_kq_table_streamed", False))
 
 
+# The words of a model's ``tables:`` key (config.TABLE_PLACES) that
+# GMLX_STREAM_PLE spells otherwise.
+_PLACE_VALUES = {"auto": "", "disk": "1"}
+
+
 def stream_ple_env(env=None) -> str:
+    """GMLX_STREAM_PLE under ``env``: ``""`` (automatic), ``"0"``, ``"1"``
+    or ``"memory"``. A ``tables:`` word reads as its value: ``disk`` as
+    ``1``, ``auto`` as unset."""
     from gmlx.envflags import env_value
 
-    return env_value("GMLX_STREAM_PLE", env) or ""
+    raw = (env_value("GMLX_STREAM_PLE", env) or "").strip().lower()
+    return _PLACE_VALUES.get(raw, raw)
 
 
 _FORCED = False
@@ -348,18 +393,19 @@ def experts_stream_for_memory(path: str | None) -> str:
 
 
 def unflagged_tables_stream(path: str | None, total_bytes: int, tbytes: int,
-                            budget: int | None, env=None) -> bool:
+                            budget: int | None, env=None,
+                            arch: str | None = None) -> bool:
     """The table-only step of a load of ``path`` with no stream flag: the
     rest of the model fits ``budget`` without its tables
-    (``tables_bring_under``), or the check before the load latched the
-    step for the memory free now (``tables_for_memory``).
-    ``GMLX_STREAM_PLE=1`` forces the step and ``GMLX_STREAM_PLE=0`` keeps
-    the tables resident."""
+    (``tables_bring_under``, by ``arch``'s rule), or the check before the
+    load latched the step for the memory free now
+    (``tables_for_memory``). ``GMLX_STREAM_PLE=1`` forces the step and
+    ``GMLX_STREAM_PLE=0`` keeps the tables resident."""
     ple = stream_ple_env(env)
     if ple == "0" or not tbytes:
         return False
     return (ple == "1" or tables_for_memory(path)
-            or tables_bring_under(total_bytes, tbytes, budget, env))
+            or tables_bring_under(total_bytes, tbytes, budget, env, arch))
 
 
 def table_stream_selected(model, total_bytes: int, budget: int | None,
@@ -376,14 +422,19 @@ def table_stream_selected(model, total_bytes: int, budget: int | None,
 
 
 def tables_bring_under(total_bytes: int, tbytes: int, budget: int | None,
-                       env=None) -> bool:
+                       env=None, arch: str | None = None) -> bool:
     """The ladder's table-only step: a load whose declared tables leave
     the rest of it under ``budget``, whether or not the whole load is
     over. The tables then serve from disk and the experts stay resident.
     A table gather reads a few KB a token, so holding the table buys
     nothing, and a load that fits whole only just would lose its experts
-    to a short wire. ``GMLX_STREAM_PLE=0`` keeps the tables resident."""
+    to a short wire. An ``arch`` that holds its tables when they fit, or
+    a model set to ``tables: memory`` (``holds_tables``), takes the step
+    only when the whole load is over ``budget``. ``GMLX_STREAM_PLE=0``
+    keeps the tables resident."""
     if stream_ple_env(env) == "0" or not tbytes or budget is None:
+        return False
+    if holds_tables(arch, env) and total_bytes <= budget:
         return False
     return total_bytes - tbytes <= budget
 
@@ -693,12 +744,13 @@ def streamed_table_ranges(shards: list[str], budget: int | None,
     load of ``shards`` keeps out of memory, from the headers alone: all of
     them when the warm touch's test selects them (``_selected`` on header
     bytes, ``budget`` as the touch uses it), else those the load reads
-    from the file (``table_pread.deferred_tables``). The page-cache
+    from the file itself (``table_pread.load_table_sources``: the rows it
+    reads, and the tables it holds as their bytes). The page-cache
     populate leaves these bytes unread, since the model reads a few rows
-    of them a token."""
+    of them a token or the load reads them once, past the page cache."""
     from gmlx.load.headerscan import scan_gguf
 
-    from .table_pread import deferred_tables
+    from .table_pread import load_table_sources
 
     if not shards:
         return {}
@@ -717,7 +769,8 @@ def streamed_table_ranges(shards: list[str], budget: int | None,
     if _selected(tbytes, total, budget, latch, env):
         keep = {name for _, name, _, _ in tables}
     else:
-        keep = set(deferred_tables(shards, arch, env=env))
+        # The tables a load holds as their file bytes it reads itself.
+        keep = set(load_table_sources(shards, arch, env=env))
     out: dict[str, list[tuple[int, int]]] = {}
     for path, name, off, n in tables:
         if name in keep:

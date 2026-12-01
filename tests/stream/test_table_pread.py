@@ -885,3 +885,185 @@ def test_a_lazy_read_of_a_row_past_the_table_raises_on_the_next_call(
         mx.eval(table(mx.array([[1]])))  # the count is settled
     finally:
         s.close()
+
+
+# --- a table held in memory as its bytes (hy_v4_flash F8_E4M3) ------------
+
+HY_ROWS, HY_DIMS = 64, 96
+HY_TABLE = "per_layer_token_embd.weight"
+
+
+@pytest.fixture
+def hy_table_gguf(tmp_path):
+    """Hy4-flash's layout in small: an STQ1_0 weight, then the engram
+    table as plain F8_E4M3, which starts off a page boundary."""
+    from helpers import mint_type43_gguf
+
+    rng = np.random.default_rng(11)
+    raw = rng.integers(0, 256, size=(HY_ROWS, HY_DIMS), dtype=np.uint8)
+    raw[raw & 127 == 127] = 1          # E4M3 NaN codes
+    path = str(tmp_path / "hy.gguf")
+    mint_type43_gguf(path, [("blk.0.ffn_up.weight", (1024,), "STQ1_0", None),
+                            (HY_TABLE, (HY_DIMS, HY_ROWS), "F8_E4M3",
+                             raw.tobytes())], arch="hy_v4_flash")
+    return path, raw
+
+
+class _HyModel:
+    """The shape the hy_v4_flash tiers walk: model.engram_embed."""
+    model_type = "hy_v4_flash"
+
+    def __init__(self, table):
+        import types
+
+        self.model = types.SimpleNamespace(engram_embed=table)
+
+
+def _hy_table():
+    from gmlx.models.deepseek_v41.model import EngramTable
+
+    return EngramTable(HY_ROWS, HY_DIMS)
+
+
+def _placed(path, arch, budget, latched=False, env=None):
+    """(read from the file, held in memory) for a load under ``budget``."""
+    from gmlx.stream.table_pread import ram_tables
+
+    kw = dict(budget=budget, latched=latched, env=env)
+    return (list(deferred_tables([path], arch, **kw)),
+            list(ram_tables([path], arch, **kw)))
+
+
+def test_an_f8_table_is_held_when_the_whole_load_fits(hy_table_gguf,
+                                                      monkeypatch):
+    """Hy4-flash holds its F8_E4M3 table as its bytes when the whole load
+    fits the budget, and reads it from the file when it is over, when a
+    stream flag or the check before the load asks, when no buffer holds
+    it, or under GMLX_STREAM_PLE=1. Another arch reads it from the file
+    unless its model is set to ``tables: memory``."""
+    from gmlx.load.discovery import text_tensor_bytes
+
+    path, _raw = hy_table_gguf
+    monkeypatch.setenv("GMLX_TABLE_MAX_BUFFER", str(1 << 40))
+    monkeypatch.delenv("GMLX_STREAM_PLE", raising=False)
+    monkeypatch.setattr(ts, "_FOR_MEMORY", set())
+    text = text_tensor_bytes(path)
+    held, drive = ([], [HY_TABLE]), ([HY_TABLE], [])
+    assert _placed(path, "hy_v4_flash", text) == held
+    assert _placed(path, "hy_v4_flash", text - 1) == drive
+    assert _placed(path, "hy_v4_flash", text, latched=True) == drive
+    ts.stream_tables_for_memory(path)
+    assert _placed(path, "hy_v4_flash", text) == drive
+    ts.stream_tables_for_memory(path, False)
+    for ple in ("1", "disk"):
+        monkeypatch.setenv("GMLX_STREAM_PLE", ple)
+        assert _placed(path, "hy_v4_flash", text) == drive
+    for ple in ("auto", "memory", "0"):
+        monkeypatch.setenv("GMLX_STREAM_PLE", ple)
+        assert _placed(path, "hy_v4_flash", text) == held
+        assert _placed(path, "hy_v4_flash", text - 1) == drive
+    monkeypatch.delenv("GMLX_STREAM_PLE")
+    assert _placed(path, "deepseek41", text) == drive
+    assert _placed(path, "deepseek41", text,
+                   env={"GMLX_STREAM_PLE": "memory"}) == held
+    monkeypatch.setenv("GMLX_TABLE_MAX_BUFFER", str(HY_ROWS * HY_DIMS - 1))
+    assert _placed(path, "hy_v4_flash", text) == drive
+
+
+def test_the_tables_key_reaches_the_load_through_its_env_window(
+        hy_table_gguf, monkeypatch):
+    """Each word of a model's ``tables`` key, from the config through
+    ``env_for``, places the table, and wins over GMLX_STREAM_PLE."""
+    from gmlx.config import build_config, env_for, resolve_model
+    from gmlx.load.discovery import text_tensor_bytes
+
+    path, _raw = hy_table_gguf
+    monkeypatch.setenv("GMLX_TABLE_MAX_BUFFER", str(1 << 40))
+    monkeypatch.setenv("GMLX_STREAM_PLE", "1")
+    monkeypatch.setattr(ts, "_FOR_MEMORY", set())
+    text = text_tensor_bytes(path)
+    cfg = build_config({"models": {
+        w: {"path": path, "tables": w} for w in ("auto", "memory", "disk")}})
+    env = {w: env_for(resolve_model(w, cfg)) for w in cfg.models}
+    for arch, word, held in (("hy_v4_flash", "auto", True),
+                             ("hy_v4_flash", "memory", True),
+                             ("hy_v4_flash", "disk", False),
+                             ("deepseek41", "auto", False),
+                             ("deepseek41", "memory", True)):
+        assert _placed(path, arch, text, env=env[word]) == (
+            ([], [HY_TABLE]) if held else ([HY_TABLE], [])), (arch, word)
+    # Without the key the shell's variable decides.
+    cfg = build_config({"models": {"m": {"path": path}}})
+    assert "GMLX_STREAM_PLE" not in env_for(resolve_model("m", cfg))
+    assert _placed(path, "hy_v4_flash", text) == ([HY_TABLE], [])
+
+
+def test_a_held_table_gathers_what_the_file_read_gives(hy_table_gguf,
+                                                        monkeypatch):
+    """The held table's bytes come in by chunked reads off the page
+    boundary; a gather from them decodes as a row read from the file
+    does. The held table is a weight: no ladder sees it."""
+    import gmlx.device as device
+    import gmlx.stream.table_pread as tpr
+    from gmlx.load.discovery import text_tensor_bytes
+
+    path, raw = hy_table_gguf
+    monkeypatch.setenv("GMLX_TABLE_MAX_BUFFER", str(1 << 40))
+    monkeypatch.delenv("GMLX_STREAM_PLE", raising=False)
+    monkeypatch.setattr(ts, "_FOR_MEMORY", set())
+    monkeypatch.setattr(ts, "_FORCED", False)
+    monkeypatch.setattr(tpr, "_HOLD_CHUNK", 1000)
+    monkeypatch.setattr(tpr, "_HOLD_READERS", 3)
+    monkeypatch.setattr(device, "stream_budget_bytes",
+                        lambda: text_tensor_bytes(path))
+    sources = tpr.load_table_sources([path], "hy_v4_flash")
+    assert [(n, s.in_ram) for n, s in sources.items()] == [(HY_TABLE, True)]
+    assert sources[HY_TABLE].offset % 4096
+    table = _hy_table()
+    model = _HyModel(table)
+    attached = install_deferred_tables(model, sources)
+    assert attached == [HY_TABLE]
+    assert tpr.install_lines(sources, attached) == [
+        f"[install] 1 table(s) held in memory, 0.0 GB: {HY_TABLE}"]
+    assert table.weight.dtype == mx.uint8
+    assert np.array_equal(np.array(table.weight), raw)
+    assert ts.streamable_tables_for(model) == []
+    assert ts.table_bytes(model) == 0
+    assert [m for _, m in ts.streamable_tables_for(
+        model, include_in_ram=True)] == [table]
+    assert install_deferred_tables(model, sources) == []
+
+    file_src = oversize_tables([path], "hy_v4_flash")
+    file_table = _hy_table()
+    install_deferred_tables(_HyModel(file_table), file_src)
+    try:
+        ids = mx.array([[3, HY_ROWS - 1, 3, 0]])
+        got, want = table(ids), file_table(ids)
+        assert got.shape == (1, 4, HY_DIMS) and got.dtype == want.dtype
+        assert mx.array_equal(got, want)
+    finally:
+        file_table._kq_table_source.close()
+
+
+def test_tables_memory_says_why_it_reads_a_table_from_the_file(
+        hy_table_gguf, monkeypatch):
+    import gmlx.stream.table_pread as tpr
+
+    path, _raw = hy_table_gguf
+    monkeypatch.setenv("GMLX_TABLE_MAX_BUFFER", str(1 << 40))
+    monkeypatch.setattr(ts, "_FORCED", False)
+    sources = oversize_tables([path], "hy_v4_flash")
+    name = [HY_TABLE]
+    monkeypatch.delenv("GMLX_STREAM_PLE", raising=False)
+    assert len(tpr.install_lines(sources, name)) == 1
+    why = f"[install] tables: memory reads {HY_TABLE} from the file: "
+    env = {"GMLX_STREAM_PLE": "memory"}
+    assert tpr.install_lines(sources, name, env)[1] == (
+        why + "the model does not fit in memory with it")
+    monkeypatch.setattr(ts, "_FORCED", True)
+    assert tpr.install_lines(sources, name, env)[1] == (
+        why + "a stream placement reads the tables from the file")
+    monkeypatch.setattr(ts, "_FORCED", False)
+    monkeypatch.setenv("GMLX_TABLE_MAX_BUFFER", "1000")
+    assert tpr.install_lines(sources, name, env)[1] == (
+        why + "past 0.0 GB, the largest buffer this Mac holds")
