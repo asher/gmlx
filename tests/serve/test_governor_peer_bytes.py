@@ -189,6 +189,30 @@ def _under_the_wired_cap(rig):
     rig.mp.setattr(cm, "clear_if_dirty", lambda applies=None: real(None))
 
 
+def _wired(rig, segs):
+    """Under the wired cap: a measure reads a torn-down segment's buffers
+    as used until MLX's cache is cleared once they dropped. The segment's
+    teardown makes that clear on its own thread, after its caches and
+    layers go and before the segment is gone and its bytes land. Returns
+    each clear, in order, as ``(where, the segment gone)``: ``"segment"``
+    on a segment's thread, else the thread's name."""
+    threads = {e.segment._thread: e for e in segs}
+    back: list = []
+    clears: list = []
+
+    def clear():
+        e = threads.get(threading.current_thread())
+        where = "segment" if e is not None else threading.current_thread().name
+        clears.append((where, e is not None and e.gone.is_set()))
+        if e is not None and e.segment.model is None:
+            back.append(e)
+    _under_the_wired_cap(rig)
+    rig.mp.setattr(gov.mx, "clear_cache", clear)
+    rig.mp.setattr(gov, "_headroom_and_ws",
+                   lambda margin: ((1 + 4 * len(back)) * GB, 100e9))
+    return clears
+
+
 def test_a_join_waits_for_the_segment_it_evicts_and_is_admitted_when_it_lands(rig):
     """A join 3 GB short, with 1 GB in the prompt cache pool: today it would
     defer and evict nothing. With 2 GB of snapshots and two 4 GB idle
@@ -297,9 +321,9 @@ def test_the_wait_ends_with_its_join_and_the_next_join_starts_fresh(rig, route):
 def test_a_row_requeued_ahead_of_the_waiting_join_does_not_land(rig, band):
     """Join 1 waits for the segment it took. Meanwhile the tick guard
     requeues a row at the head of the queue, as ``_requeue`` does. The
-    teardown lands, and the next pass is that row's: it clears MLX's cache
-    and measures, but nothing was evicted for it, so it does not land, and
-    too large for the room that came back, it defers. The join's own pass
+    teardown lands, and the next pass is that row's: it measures, but
+    nothing was evicted for it, so it does not land, and too large for the
+    room that came back, it defers. The join's own pass
     lands once the row has left."""
     _, segs = _peers(rig, segs=(4,))
     g, box = _join(rig, 3, 1, segs=segs)
@@ -325,23 +349,14 @@ def test_a_row_that_stays_queued_takes_the_room_that_landed_and_the_join_lands_n
     """Join 1 waits for the segment it took, and a row the tick guard
     requeues ahead of it stays queued; its pass during the teardown
     counts none of the join's bytes and stamps its retry. Under the wired
-    cap the measure reads MLX's buffer cache as used until a clear. Once
-    the teardown lands, the row's next pass clears the cache, with no
-    back-off, and measures: it fits and is admitted. The wait stayed the
-    join's, whose own pass lands next and admits it, long before the
-    defer ceiling."""
+    cap the measure reads MLX's buffer cache as used until the segment's
+    teardown clears it, before its bytes land. Once they land, the row's
+    next pass measures, with no back-off: it fits and is admitted. The
+    wait stayed the join's, whose own pass lands next and admits it, long
+    before the defer ceiling."""
     _, segs = _peers(rig, segs=(4,))
     g, _ = _join(rig, 3, 1, segs=segs)
-    cleared: list = []        # each clear of a pass: the segment gone?
-
-    def clear():
-        if threading.current_thread() is threading.main_thread():
-            cleared.append(segs[0].gone.is_set())
-    if cap:
-        _under_the_wired_cap(rig)
-        rig.mp.setattr(gov.mx, "clear_cache", clear)
-        rig.mp.setattr(gov, "_headroom_and_ws", lambda margin: (
-            (1 + (4 if True in cleared else 0)) * GB, 100e9))
+    clears = _wired(rig, segs) if cap else []
     st = gov._state(g)
     with _teardowns_held(rig.pool):
         _pass(rig, g)
@@ -349,10 +364,10 @@ def test_a_row_that_stays_queued_takes_the_room_that_landed_and_the_join_lands_n
         g._unprocessed_sequences[:0] = [_pending(7)]
         _pass(rig, g)
         assert g.admitted == [] and st.shortfall_missed_at is not None
-    assert True not in cleared
+        assert clears == []
     _pass(rig, g)
     assert g.admitted == [7] and st.shortfall_pending == {1}
-    assert cleared == ([True] if cap else [])
+    assert clears == ([("segment", False)] if cap else [])
     _pass(rig, g)
     assert g.admitted == [7, 1] and st.shortfall_pending is None
 
@@ -432,23 +447,22 @@ def test_the_rest_of_a_waiting_join_lands_after_the_ceiling_took_its_head(rig):
     assert g.admitted == [1, 2, 3] and st.shortfall_pending is None
 
 
-def test_the_landing_clears_the_mlx_cache_before_it_measures(rig):
+def test_the_teardown_clears_the_mlx_cache_before_the_segments_bytes_land(rig):
     """Under the wired cap the measure reads MLX's buffer cache as used,
-    and the torn-down segment's buffers sit there until it is cleared.
-    The landing pass clears it first, so the join is admitted on it."""
+    and a torn-down segment's buffers sit there until it is cleared. The
+    segment's teardown clears it on its own thread once its caches and
+    layers dropped, before the segment is gone and its bytes land: the
+    landing marks nothing for a clear, and the landing pass reads the
+    bytes back with no clear of its own and admits the join."""
     _, segs = _peers(rig, segs=(4,))
     g, _ = _join(rig, 3, 1, segs=segs)
-    _under_the_wired_cap(rig)
-    cleared: list = []                        # each clear: the segment gone?
-    rig.mp.setattr(gov.mx, "clear_cache",
-                   lambda: cleared.append(segs[0].gone.is_set()))
-    rig.mp.setattr(gov, "_headroom_and_ws", lambda margin: (
-        (1 + (4 if True in cleared else 0)) * GB, 100e9))
+    clears = _wired(rig, segs)
     with _teardowns_held(rig.pool):
         _pass(rig, g)
-        assert g.admitted == [] and True not in cleared
+        assert g.admitted == [] and clears == []
+    assert clears == [("segment", False)] and not cm._dirty
     _pass(rig, g)
-    assert cleared.count(True) == 1 and g.admitted == [1]
+    assert g.admitted == [1] and clears == [("segment", False)]
 
 
 def test_in_orange_the_waiting_join_does_not_land(rig):
@@ -592,8 +606,8 @@ def test_no_cluster_means_todays_numbers(monkeypatch, server):
 
 
 # Bytes coming back count for the join they were taken for, item by item,
-# and every landing clears MLX's cache before the next measure under the
-# wired cap.
+# and a segment's teardown clears MLX's cache before its bytes land, so the
+# next measure under the wired cap reads them back.
 
 def _held_per_segment(rig, segs):
     """Hold each shed teardown at its start until its own gate is set."""
@@ -619,31 +633,17 @@ def _let_land(gates, *entries):
             assert not t.is_alive()
 
 
-def _wired(rig, segs):
-    """Under the wired cap: a measure reads the landed segments' buffers as
-    used until a governor clear after they landed."""
-    seen = [0]
-
-    def clear():
-        seen[0] = sum(1 for e in segs if e.gone.is_set())
-    _under_the_wired_cap(rig)
-    rig.mp.setattr(gov.mx, "clear_cache", clear)
-    rig.mp.setattr(gov, "_headroom_and_ws",
-                   lambda margin: ((1 + 4 * seen[0]) * GB, 100e9))
-
-
 @pytest.mark.parametrize("n_segs", [2, 3])
-def test_a_row_whose_own_bytes_land_after_the_waiting_join_left_clears_and_fits(
-        rig, n_segs):
+def test_a_row_whose_own_bytes_land_after_the_waiting_join_left_fits(rig, n_segs):
     """Idle 4 GB segments, under the wired cap. Join 1 takes one and waits;
     a row requeued ahead of it takes another for its own need. Join 1's
-    client leaves, which ends its wait, and then both teardowns land. The
-    row's next pass, with no back-off, clears MLX's cache, as takes
-    landed, measures and fits: it takes no third segment."""
+    client leaves, which ends its wait, and then both teardowns clear
+    MLX's cache and land. The row's next pass, with no back-off, measures
+    the room they gave back and fits: it takes no third segment."""
     _, segs = _peers(rig, segs=(4,) * n_segs)
     g, _ = _join(rig, 3, 1, segs=segs)
     rig.mp.setattr(gov, "time", SimpleNamespace(perf_counter=rig.clock))
-    _wired(rig, segs)
+    clears = _wired(rig, segs)
     gates = _held_per_segment(rig, segs)
     st = gov._state(g)
     try:
@@ -658,7 +658,7 @@ def test_a_row_whose_own_bytes_land_after_the_waiting_join_left_clears_and_fits(
         assert st.shortfall_pending is None and g.admitted == []
         _let_land(gates, *segs[:2])
         _pass(rig, g)
-        assert g.admitted == [7]
+        assert g.admitted == [7] and clears == [("segment", False)] * 2
         assert all(rig.pool._in_pool(e) for e in segs[2:])
         assert gov._STATS["shortfall_evictions"] == 2
     finally:
