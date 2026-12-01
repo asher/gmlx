@@ -1342,6 +1342,16 @@ def _warm_context_lengths() -> None:
         pass
 
 
+def _load_deferral(exc: BaseException):
+    """The gate's LoadDeferred behind ``exc``: ``exc`` itself, or the one
+    the pooled resolver turned into its 503 (raised from it). None for any
+    other failure."""
+    for e in (exc, exc.__cause__):
+        if isinstance(e, _capacity.LoadDeferred):
+            return e
+    return None
+
+
 def spawn_preload_warm(model_id: str | None, extras=(), *, retain: bool = True):
     """Background-load the preload set without blocking startup. With
     ``retain`` (a pinned primary), ``model_id`` keeps its busy hold for the
@@ -1381,21 +1391,23 @@ def spawn_preload_warm(model_id: str | None, extras=(), *, retain: bool = True):
                         if pool is not None and hasattr(pool, "mark_retained"):
                             pool.mark_retained(hold)  # not an in-flight stream
                     break
-                except _capacity.LoadDeferred as exc:
+                except Exception as exc:
+                    deferred = _load_deferral(exc)
+                    if deferred is None:
+                        print(f"[server] preload: {model_id} failed, loads "
+                              f"lazily on first request "
+                              f"({type(exc).__name__}: {exc})")
+                        break
                     attempt += 1
                     wait = min(60.0, 10.0 * attempt)
                     if time.monotonic() + wait > deadline:
                         print(f"[server] preload: giving up after {attempt} "
                               f"deferred attempt(s); loads lazily on first "
-                              f"request ({exc})")
+                              f"request ({deferred})")
                         break
                     print(f"[server] preload: deferred, retry {attempt} in "
-                          f"{wait:.0f}s ({exc})")
+                          f"{wait:.0f}s ({deferred})")
                     time.sleep(wait)
-                except Exception as exc:
-                    print(f"[server] preload: {model_id} failed, loads lazily "
-                          f"on first request ({type(exc).__name__}: {exc})")
-                    break
         for mid in extras:
             if _preload_extra_over_budget(mid):
                 print(f"[server] preload: skipping {mid} - over the wired "
