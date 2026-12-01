@@ -1501,17 +1501,20 @@ def test_model_to_entry_includes_mmproj_and_speculative():
     }
 
 
-def test_model_to_entry_marks_an_mmproj_the_scan_paired():
+def test_model_to_entry_marks_an_mmproj_the_scan_paired(tmp_path):
     """The mark a split under cluster: always reads outlives the write,
     and the config written loads with it."""
     from gmlx.config import build_config, resolve_model
 
-    mc = ModelCfg(id="g", path="/models/llm-Q6_K.gguf",
-                  mmproj="/models/mmproj-bf16.gguf", mmproj_paired=True)
-    entry = disc.model_to_entry(mc, ["/models"])
+    for name in ("llm-Q6_K.gguf", "mmproj-bf16.gguf"):
+        (tmp_path / name).write_bytes(b"")
+    d = str(tmp_path)
+    mc = ModelCfg(id="g", path=f"{d}/llm-Q6_K.gguf",
+                  mmproj=f"{d}/mmproj-bf16.gguf", mmproj_paired=True)
+    entry = disc.model_to_entry(mc, [d])
     assert entry == {"path": "llm-Q6_K.gguf", "mmproj": "mmproj-bf16.gguf",
                      "mmproj_paired": True}
-    cfg = build_config({"server": {"model_dirs": ["/models"]}, "models": {"g": entry}})
+    cfg = build_config({"server": {"model_dirs": [d]}, "models": {"g": entry}})
     assert resolve_model("g", cfg).mmproj_paired
 
 
