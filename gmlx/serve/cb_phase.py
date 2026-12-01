@@ -616,6 +616,8 @@ def phased_steps(gen, model=None):
     finally:
         if entry is not None:
             _end_decode(entry)
+        # The collector can run this on a thread that holds _DECODE_LOCK,
+        # so no cleanup of the wrapped generator may take it.
         close = getattr(gen, "close", None)
         if close is not None:
             close()
