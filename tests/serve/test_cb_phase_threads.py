@@ -231,6 +231,39 @@ def test_a_prefill_drops_a_neighbor_whose_thread_ended_in_decode(phases):
     assert _threads(prefill) == [[ONE_BUFFER, split(PREFILL)]]
 
 
+def test_a_reply_closed_on_another_thread_takes_its_own_thread_out(phases):
+    """A `gmlx run` reply decodes on one thread and its generator is closed
+    on another, itself decoding. The close takes the reply's thread out of
+    its decode phase and leaves the closing thread's as it was."""
+    handed, closed, done = threading.Event(), threading.Event(), threading.Event()
+    box: dict = {}
+
+    def reply():
+        gen = phases.phased_steps(iter(range(3)), _Marked(False))
+        assert next(gen) == 0
+        box["gen"] = gen
+        handed.set()
+        done.wait(timeout=60)
+
+    def closer():
+        phases.flip("decode", _Marked(False))
+        assert handed.wait(timeout=60)
+        box["gen"].close()
+        kept = threading.current_thread() in phases._state["decoders"]
+        phases.idle()
+        closed.set()
+        return kept
+
+    def prefill():
+        assert closed.wait(timeout=60)
+        phases.flip("prefill", _Marked(False))
+        seen = commits()
+        done.set()
+        return seen
+
+    assert _threads(reply, closer, prefill)[1:] == [True, split(PREFILL)]
+
+
 def test_one_buffer_and_the_verify_lift_reach_a_phased_thread(phases):
     from gmlx.spec import verify_submit
 

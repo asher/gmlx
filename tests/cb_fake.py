@@ -54,6 +54,6 @@ def install(monkeypatch, cb_phase, table=(50, 50)) -> FakeCaps:
     monkeypatch.setitem(cb_phase._state, "decoders", set())
     for name, value in (("phase", None), ("caps", None),
                         ("model", cb_phase._UNSET), ("holds", 0),
-                        ("spec", False), ("decoding", False), ("epoch", None)):
+                        ("spec", False), ("epoch", None)):
         monkeypatch.setattr(cb_phase._tl, name, value)
     return fake

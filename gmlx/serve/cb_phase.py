@@ -118,8 +118,7 @@ class _Thread(threading.local):
     when it has none and reads the global table. model: a weak reference
     to the model the caps were last set for, None for a flip without a
     model, _UNSET when the last set had no model. holds: the hold blocks
-    the thread is in. spec: its speculative rounds are on. decoding: the
-    thread is in its decode phase, one of _state["decoders"]. epoch: the
+    the thread is in. spec: its speculative rounds are on. epoch: the
     epoch its last prefill flip read alone, None when the flip found a
     thread in decode or its caps were set otherwise."""
 
@@ -128,7 +127,6 @@ class _Thread(threading.local):
     model: object
     holds: int
     spec: bool
-    decoding: bool
     epoch: int | None
 
     def __init__(self):
@@ -137,7 +135,6 @@ class _Thread(threading.local):
         self.model = _UNSET
         self.holds = 0
         self.spec = False
-        self.decoding = False
         self.epoch = None
 
 
@@ -164,18 +161,18 @@ def _put(kq, caps) -> None:
     _tl.caps = caps
 
 
-def _in_decode(on: bool) -> None:
-    """Put this thread in its decode phase, or take it out."""
-    if _tl.decoding == on:
+def _in_decode(on: bool, thread: threading.Thread | None = None) -> None:
+    """Put ``thread``, this thread by default, in its decode phase, or
+    take it out."""
+    me = thread or threading.current_thread()
+    if (me in _state["decoders"]) == on:
         return
-    me = threading.current_thread()
     with _DECODE_LOCK:
         if on:
             _state["decoders"].add(me)
         else:
             _state["decoders"].discard(me)
         _state["epoch"] += 1
-    _tl.decoding = on
 
 
 def _beside_decode() -> tuple[bool, int]:
@@ -530,17 +527,18 @@ def phased_steps(gen, model=None):
     at call. Closing this generator closes the wrapped one at once, so its
     own cleanup, such as a speculative loop's mid-round cache rollback,
     runs before the caller goes on. Its end takes the thread out of its
-    decode phase."""
+    decode phase, whichever thread ends it."""
     flip("prefill", model)
-    first = True
+    decoder = None
     try:
         for item in gen:
-            if first:
+            if decoder is None:
                 flip("decode", model)
-                first = False
+                decoder = threading.current_thread()
             yield item
     finally:
-        _in_decode(False)
+        if decoder is not None:
+            _in_decode(False, decoder)
         close = getattr(gen, "close", None)
         if close is not None:
             close()

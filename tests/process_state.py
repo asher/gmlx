@@ -213,8 +213,7 @@ def global_cb_caps():
 # The cb_phase fields this module hands back, as its import leaves them:
 # the test thread's record, then the process-wide lift and the threads in
 # their decode phase.
-_CB_PHASE_THREAD = {"phase": None, "caps": None, "holds": 0, "spec": False,
-                    "decoding": False}
+_CB_PHASE_THREAD = {"phase": None, "caps": None, "holds": 0, "spec": False}
 _CB_PHASE_FRESH = {**_CB_PHASE_THREAD, "lifted": False, "pre_lift": None,
                    "decoders": frozenset()}
 
