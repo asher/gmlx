@@ -162,23 +162,27 @@ def test_a_large_prefill_beside_a_decode_splits_its_buffers_by_size(
         phases, monkeypatch):
     """Beside a decode, a prefill whose adds read large arrays commits
     more than one buffer at the size cap, where the decode caps of the
-    engine beside it hold the same graph in one."""
+    engine beside it hold the same graph in one. Each thread evaluates
+    while the other waits, so no commit of one lands in the other's
+    count."""
     monkeypatch.setattr(phases, "BESIDE_DECODE_MB", 1)
-    held = threading.Barrier(2)
+    decoded, done = threading.Event(), threading.Event()
 
     def prefill():
-        held.wait(timeout=60)
-        phases.flip("prefill", _Marked(False))
-        seen = large_commits()
-        held.wait(timeout=60)
-        return seen
+        try:
+            assert decoded.wait(timeout=60)
+            phases.flip("prefill", _Marked(False))
+            return large_commits()
+        finally:
+            done.set()
 
     def decode():
-        phases.flip("decode", _Marked(False))
-        held.wait(timeout=60)
-        seen = large_commits()
-        held.wait(timeout=60)
-        return seen
+        try:
+            phases.flip("decode", _Marked(False))
+            return large_commits()
+        finally:
+            decoded.set()
+            done.wait(timeout=60)
 
     beside, decoding = _threads(prefill, decode)
     assert decoding == ONE_BUFFER
