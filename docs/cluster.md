@@ -60,6 +60,22 @@ Thunderbolt Bridge's, and never answers, `pair` and `status` add a hint:
 macOS Local Network permission may be off for the app that runs gmlx.
 Turn it on in System Settings, Privacy and Security, Local Network.
 
+On a Mac where no one can answer the macOS prompt, such as one with no
+one logged in or a server started as a service before login, an admin
+can exempt the link-local networks from the Local Network check instead.
+It needs macOS 15.5 or later:
+
+```sh
+sudo defaults write com.apple.network.local-network \
+  AllowedEthernetLocalNetworkAddresses -array "fe80::/10" "169.254.0.0/16"
+```
+
+`fe80::/10` is the IPv6 link-local range the cluster talks over on the
+Thunderbolt Bridge, and `169.254.0.0/16` the IPv4 one.
+`AllowedWiFiLocalNetworkAddresses` takes the same values for Wi-Fi.
+Restart the Mac for the setting to take effect. It exempts every program
+on those networks from the Local Network check, not only gmlx.
+
 To forget a Mac, remove it by name on each side:
 
 ```sh
