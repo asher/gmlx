@@ -1285,8 +1285,8 @@ class ResolvedModel:
         without ``moe_miss_shed``); the feeder tri-states resolve through the
         same explicit-then-env-then-default policy as
         loader._resolve_feeder_defaults. ``tables`` enters as the placement
-        the load takes (the key, else GMLX_STREAM_PLE), and only when it is
-        not auto. The env reads happen in the serving
+        the load takes (the key, else the shell's GMLX_STREAM_PLE as gmlx
+        started), and only when it is not the arch's auto. The env reads happen in the serving
         process, which is also where the load happens, so signature and load
         always see the same values."""
         return self._signature(self.effective_adapters())
@@ -1307,7 +1307,7 @@ class ResolvedModel:
                       str(self.stream_fast_disk))
         else:
             levers = (str(None),) * 8
-        place = _table_place(self.tables)
+        place = _table_place(self.tables, self.path)
         return (
             self.path,
             self.mmproj,
@@ -2305,10 +2305,14 @@ def _prompt_path(p: str | None, dirs: list[str]) -> str | None:
 def table_env(resolved: ResolvedModel) -> dict[str, str]:
     """The model's ``tables`` key as GMLX_STREAM_PLE, which every table
     decision of its build reads: it wins over the shell's variable, as a
-    key in the file wins over a variable. Empty when the key is unset."""
-    if resolved.tables is None:
-        return {}
-    return {"GMLX_STREAM_PLE": resolved.tables}
+    key in the file wins over a variable. Without the key, the shell's
+    value as gmlx started (``SHELL_STREAM_PLE``), empty when unset. Always
+    emitted: the pricing on a request thread reads the model's own value
+    from it, never the one another model's build window holds in
+    os.environ, and a sibling's key never lingers into this build."""
+    value = (resolved.tables if resolved.tables is not None
+             else SHELL_STREAM_PLE)
+    return {"GMLX_STREAM_PLE": value or ""}
 
 
 def env_for(resolved: ResolvedModel) -> dict[str, str]:
@@ -2643,6 +2647,12 @@ def _normalize_fast_disk(value, where: str = "model"):
 # (gmlx.stream.table_stream.stream_ple_env reads them).
 TABLE_PLACES = ("auto", "memory", "disk")
 
+# GMLX_STREAM_PLE as the shell set it when gmlx started: a served model
+# with no ``tables`` key loads and is priced under it (``table_env``).
+# os.environ holds another model's value while that model's build window
+# is open, and a request thread reads it outside the build lock.
+SHELL_STREAM_PLE = os.environ.get("GMLX_STREAM_PLE")
+
 
 def _normalize_tables(value, where: str = "model"):
     """Validate a ``tables`` placement: "auto", "memory" or "disk"."""
@@ -2656,13 +2666,32 @@ def _normalize_tables(value, where: str = "model"):
     return mode
 
 
-def _table_place(tables: str | None) -> str:
-    """The placement a load of a model set to ``tables`` takes: the key,
-    else GMLX_STREAM_PLE (``1`` is disk, unset is auto)."""
-    raw = tables if tables is not None else (
-        os.environ.get("GMLX_STREAM_PLE") or "")
+def _table_place(tables: str | None, path: str | None = None) -> str:
+    """The placement a load of the model at ``path`` set to ``tables``
+    takes: the key, else the shell's GMLX_STREAM_PLE as gmlx started
+    (``SHELL_STREAM_PLE``; ``1`` is disk, unset is auto), as
+    ``table_env`` sets it. ``memory`` on an arch that holds its tables
+    whenever the load fits is that arch's auto, so it shares the entry."""
+    raw = tables if tables is not None else (SHELL_STREAM_PLE or "")
     raw = raw.strip().lower()
-    return {"": "auto", "1": "disk"}.get(raw, raw)
+    place = {"": "auto", "1": "disk"}.get(raw, raw)
+    if place == "memory" and path and _holds_tables_when_fit(path):
+        return "auto"
+    return place
+
+
+def _holds_tables_when_fit(path: str) -> bool:
+    """Whether the GGUF at ``path`` is of an arch that holds its tables
+    whenever the load fits (``table_stream.tables_held_when_fit``), from
+    the memoized header; False when it cannot be read."""
+    try:
+        from gmlx.load.discovery import header_meta
+        from gmlx.stream.table_stream import tables_held_when_fit
+
+        meta = header_meta(str(path))
+        return bool(meta) and tables_held_when_fit(meta.get("arch"))
+    except Exception:
+        return False
 
 
 def _normalize_asr(value, where: str = "model"):

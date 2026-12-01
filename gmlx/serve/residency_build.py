@@ -169,12 +169,16 @@ class _ChatBuild:
         # Before the load, as in the CLI: both stream placements stream
         # the tables and the experts, and the warm touch must not wire
         # them first. Set per build, so a later resident model is touched.
-        from gmlx.stream.table_stream import (force_table_stream,
+        from gmlx.stream.table_stream import (allow_table_hold,
+                                              force_table_stream,
                                               stream_experts_for_memory,
                                               stream_tables_for_memory)
 
         force_table_stream(
             getattr(build_spec, "stream", None) in ("cpu", "experts"))
+        # Only this build's own check below can latch the table hold.
+        if isinstance(model_path, str) and model_path.endswith(".gguf"):
+            allow_table_hold(model_path, False)
         # The text adapters' bytes, added where each figure is used: the
         # repricing below resets gate_bytes from the base.
         adapter_bytes = text_adapter_bytes(build_spec)
@@ -208,6 +212,10 @@ class _ChatBuild:
                         _log.warning("[mtp] %s: %s", model_path,
                                      keep.mtp_off_line("speculative: true"))
                     env = dict(env or {}, MLX_VLM_GGUF_SPECULATIVE="0")
+                if keep is not None and keep.fits and not keep.table_bytes:
+                    # The check judged the live memory with the tables
+                    # the load holds as their bytes.
+                    allow_table_hold(model_path)
                 if keep is not None and not keep.fits:
                     for_memory = keep.reason
                 elif keep is not None and keep.table_bytes:
@@ -515,16 +523,19 @@ def _say_tables_offloaded(model_path, table_bytes: int) -> None:
 
 
 def _clear_table_step(model_path) -> None:
-    """Drop the table-only step a plain build latched for ``model_path``
-    (``_ResidencyPool._tables_for_memory``). It holds while the model it
+    """Drop the table-only step and the table hold a plain build latched
+    for ``model_path`` (``_ResidencyPool._tables_for_memory``,
+    ``table_stream.allow_table_hold``). They hold while the model it
     judged is resident, so admission prices a later build of the path
     from its file."""
     if isinstance(model_path, str) and model_path.endswith(".gguf"):
-        from gmlx.stream.table_stream import (stream_experts_for_memory,
+        from gmlx.stream.table_stream import (allow_table_hold,
+                                              stream_experts_for_memory,
                                               stream_tables_for_memory)
 
         stream_tables_for_memory(model_path, False)
         stream_experts_for_memory(model_path)
+        allow_table_hold(model_path, False)
 
 
 def _latch_guarded_wire(model_path, plain: bool, room=None,

@@ -381,6 +381,7 @@ def test_tables_key_parsed_validated_and_resolved(monkeypatch):
     build's env window as GMLX_STREAM_PLE, which it wins over, and forks
     a resident entry only when it changes the placement."""
     monkeypatch.delenv("GMLX_STREAM_PLE", raising=False)
+    monkeypatch.setattr(cfgmod, "SHELL_STREAM_PLE", None)
     doc = _doc()
     doc["models"]["m-t"] = {"path": "/abs/hy.gguf", "tables": "Memory"}
     cfg = build_config(doc)
@@ -390,7 +391,7 @@ def test_tables_key_parsed_validated_and_resolved(monkeypatch):
     assert cfgmod.env_for(rm)["GMLX_STREAM_PLE"] == "memory"
     bare = resolve_model("m-named", cfg)
     assert bare.tables is None
-    assert "GMLX_STREAM_PLE" not in cfgmod.env_for(bare)
+    assert cfgmod.env_for(bare)["GMLX_STREAM_PLE"] == ""
     for bad in ("ram", "on", 1):
         doc["models"]["m-t"] = {"path": "/abs/hy.gguf", "tables": bad}
         with pytest.raises(ConfigError, match="tables"):
@@ -406,8 +407,54 @@ def test_tables_key_parsed_validated_and_resolved(monkeypatch):
 
     assert sig("auto") == sig()
     assert len({sig(), sig("memory"), sig("disk")}) == 3
-    monkeypatch.setenv("GMLX_STREAM_PLE", "1")
+    monkeypatch.setattr(cfgmod, "SHELL_STREAM_PLE", "1")
     assert sig() == sig("disk") != sig("auto")
+    assert cfgmod.env_for(bare)["GMLX_STREAM_PLE"] == "1"
+
+
+def test_a_model_without_the_tables_key_keeps_the_shells_value(monkeypatch):
+    """A model with no ``tables`` key takes the shell's GMLX_STREAM_PLE as
+    gmlx started, in its resident entry's signature and in the env its
+    pricing reads. A request thread computes both outside the build lock,
+    while another model's build window holds its own key in os.environ."""
+    monkeypatch.setattr(cfgmod, "SHELL_STREAM_PLE", "1")
+    doc = _doc()
+    doc["models"]["m-t"] = {"path": "/abs/hy.gguf", "tables": "memory"}
+    cfg = build_config(doc)
+    bare = resolve_model("m-named", cfg)
+    shell_sig = bare.load_signature()
+    # A sibling set to ``tables: memory`` is mid build.
+    monkeypatch.setenv("GMLX_STREAM_PLE",
+                       cfgmod.env_for(resolve_model("m-t", cfg))
+                       ["GMLX_STREAM_PLE"])
+    assert bare.load_signature() == shell_sig
+    assert cfgmod.env_for(bare)["GMLX_STREAM_PLE"] == "1"
+    monkeypatch.delenv("GMLX_STREAM_PLE")
+    monkeypatch.setattr(cfgmod, "SHELL_STREAM_PLE", None)
+    assert cfgmod.env_for(bare)["GMLX_STREAM_PLE"] == ""
+
+
+def test_tables_memory_shares_the_entry_where_the_arch_holds_them(
+        tmp_path, monkeypatch):
+    """``tables: memory`` on an arch that holds its tables whenever the
+    load fits is that arch's auto: the two load the same, so they share a
+    resident entry. Elsewhere it is a placement of its own."""
+    from helpers import mint_type43_gguf
+
+    monkeypatch.setattr(cfgmod, "SHELL_STREAM_PLE", None)
+    common = dict(sampling={}, load={}, cache={}, system=None,
+                  speculative=False, mmproj=None, draft_gguf=None, pin=False,
+                  ttl_s=None)
+    sigs = {}
+    for arch in ("hy_v4_flash", "deepseek41"):
+        path = str(tmp_path / f"{arch}.gguf")
+        mint_type43_gguf(path, [("blk.0.attn_norm.weight", (64,), "MXFP8",
+                                 None)], arch=arch)
+        sigs[arch] = {t: cfgmod.ResolvedModel(id="x", path=path, tables=t,
+                                              **common).load_signature()
+                      for t in (None, "memory")}
+    assert sigs["hy_v4_flash"][None] == sigs["hy_v4_flash"]["memory"]
+    assert sigs["deepseek41"][None] != sigs["deepseek41"]["memory"]
 
 
 def test_load_signature_canonicalizes_effective_defaults(monkeypatch):
@@ -801,7 +848,8 @@ def test_resolve_path_hf_ref_malformed_raises():
 
 
 # env_for - load params + APC cache -> env vars
-def test_env_for_load_params():
+def test_env_for_load_params(monkeypatch):
+    monkeypatch.setattr(cfgmod, "SHELL_STREAM_PLE", None)
     r = cfgmod.ResolvedModel(
         id="x", path="/p",
         sampling={}, load={"kv_bits": 8, "kv_group_size": 64, "max_kv_size": 4096},
@@ -816,7 +864,9 @@ def test_env_for_load_params():
                    # default (see test_env_for_always_emits_width_cap)
                    "MLX_VLM_GGUF_SPEC_WIDTH_CAP": "",
                    # always emitted; "" = context copy off
-                   "MLX_VLM_GGUF_CONTEXT_COPY": ""}
+                   "MLX_VLM_GGUF_CONTEXT_COPY": "",
+                   # always emitted; "" = the shell set none
+                   "GMLX_STREAM_PLE": ""}
 
 
 def test_env_for_emits_the_per_id_drafter():

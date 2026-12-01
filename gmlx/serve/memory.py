@@ -48,8 +48,10 @@ _AUTO_CEIL = 12 * GIB
 _UNLIMITED_WORDS = ("off", "none", "unlimited")
 
 
-def model_weight_bytes(path: str) -> int:
-    """On-disk bytes of a GGUF (all shards) its load can wire: the file,
+def model_weight_bytes(path: str, stream: str | None = None) -> int:
+    """On-disk bytes of a GGUF (all shards) its load under the stream
+    placement ``stream`` (None, ``"experts"`` or ``"cpu"``) can wire, never
+    under the one the last load latched: the file,
     less, in a process under the wired cap (``capacity.cap_applies``),
     the streamable tables a served load maps outside MLX's tracker
     (``table_stream.untracked_tables_supported`` and
@@ -75,9 +77,11 @@ def model_weight_bytes(path: str) -> int:
 
     from .capacity import cap_applies
 
+    forced = stream in ("cpu", "experts")
     try:
         if (cap_applies() and untracked_tables_supported()
-                and tables_stream_for_sure(str(path))):
+                and tables_stream_for_sure(str(path), forced=forced,
+                                           latched=False)):
             from .capacity import streamed_table_bytes
 
             total -= (streamed_table_bytes(str(path))
@@ -87,7 +91,8 @@ def model_weight_bytes(path: str) -> int:
 
             # A table no array can hold is read from the file and never
             # mapped, unless the load holds it as its bytes.
-            total -= held_table_bytes(str(path)) - ram_table_bytes(str(path))
+            total -= (held_table_bytes(str(path))
+                      - ram_table_bytes(str(path), latched=forced))
     except Exception:
         _log.debug("untracked table bytes unread; the whole file counts",
                    exc_info=True)
@@ -121,9 +126,16 @@ def _parse_explicit(raw: str) -> tuple[bool, int | None]:
     return True, int(gb * GIB)
 
 
+def _placed_weight_bytes(entry) -> int:
+    """``model_weight_bytes`` of a path, or of a ``(path, stream)`` pair."""
+    path, stream = entry if isinstance(entry, tuple) else (entry, None)
+    return model_weight_bytes(path, stream)
+
+
 def resolve_cache_limit(cfg_gb, model_paths, ws_bytes) -> tuple[int | None, str]:
     """(cache limit bytes | None, human-readable source). None => leave the
-    MLX default (unlimited) in place."""
+    MLX default (unlimited) in place. ``model_paths`` are paths, or
+    ``(path, stream)`` pairs for a load under a stream placement."""
     handled, val = _parse_explicit(os.environ.get("GMLX_CACHE_LIMIT_GB", ""))
     if handled:
         return val, "env"
@@ -131,7 +143,7 @@ def resolve_cache_limit(cfg_gb, model_paths, ws_bytes) -> tuple[int | None, str]
         if float(cfg_gb) < 0:
             return None, "config"
         return int(float(cfg_gb) * GIB), "config"
-    weights = max((model_weight_bytes(p) for p in model_paths), default=0)
+    weights = max((_placed_weight_bytes(p) for p in model_paths), default=0)
     auto = auto_cache_limit_bytes(ws_bytes, weights)
     if auto is not None:
         return auto, (f"auto: weights {weights / GIB:.1f} GiB of "
@@ -695,7 +707,8 @@ def apply_cache_limit(cfg) -> None:
     from .capacity import working_set_bytes
 
     ws = working_set_bytes() or 0.0
-    paths = [str(mc.path) for mc in getattr(cfg, "models", {}).values()]
+    paths = [(str(mc.path), getattr(mc, "stream", None))
+             for mc in getattr(cfg, "models", {}).values()]
     limit, source = resolve_cache_limit(
         getattr(cfg, "cache_limit_gb", None), paths, ws)
     if limit is None:
@@ -709,16 +722,18 @@ def apply_cache_limit(cfg) -> None:
     print(f"[serve] MLX cache limit: {limit / GIB:.1f} GiB ({source})")
 
 
-def apply_local_cache_limit(model_paths, verbose: bool = False) -> None:
+def apply_local_cache_limit(model_paths, verbose: bool = False,
+                            stream: str | None = None) -> None:
     """The serve policy for the in-process verbs (run, chat), set before
-    the load: GMLX_CACHE_LIMIT_GB, else the auto policy. A later owner
-    (expert streaming's allocator) replaces it."""
+    the load under the stream placement ``stream``: GMLX_CACHE_LIMIT_GB,
+    else the auto policy. A later owner (expert streaming's allocator)
+    replaces it."""
     import mlx.core as mx
 
     from .capacity import working_set_bytes
 
     ws = working_set_bytes() or 0.0
-    paths = [str(p) for p in model_paths if p]
+    paths = [(str(p), stream) for p in model_paths if p]
     limit, source = resolve_cache_limit(None, paths, ws)
     if limit is None:
         return

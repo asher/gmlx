@@ -16,7 +16,8 @@ def _resolve(monkeypatch, env=None, cfg=None, weights=0, ws=WS):
         monkeypatch.delenv("GMLX_CACHE_LIMIT_GB", raising=False)
     else:
         monkeypatch.setenv("GMLX_CACHE_LIMIT_GB", env)
-    monkeypatch.setattr(sm, "model_weight_bytes", lambda p: weights)
+    monkeypatch.setattr(sm, "model_weight_bytes",
+                        lambda p, stream=None: weights)
     return sm.resolve_cache_limit(cfg, ["m.gguf"], ws)
 
 
@@ -118,7 +119,7 @@ def test_weight_bytes_leave_out_a_table_mlx_never_wires(
     whole = os.path.getsize(a)
     monkeypatch.setattr(ts, "untracked_tables_supported", lambda: untracked)
     monkeypatch.setattr(ts, "tables_stream_for_sure",
-                        lambda p, env=None: True)
+                        lambda p, env=None, forced=False, latched=None: True)
     monkeypatch.setattr(capacity, "_CAP", capped)
     left_out = untracked and capped and table_type != "F16"
     assert sm.model_weight_bytes(a) == whole - (table if left_out else 0)
@@ -134,6 +135,7 @@ def test_weight_bytes_leave_out_a_table_no_array_holds(
     from helpers import mint_type43_gguf
 
     import gmlx.serve.capacity as capacity
+    import gmlx.stream.table_stream as ts
 
     a = str(tmp_path / "m.gguf")
     mint_type43_gguf(
@@ -142,6 +144,15 @@ def test_weight_bytes_leave_out_a_table_no_array_holds(
     monkeypatch.setattr(capacity, "_CAP", capped)
     monkeypatch.delenv("GMLX_STREAM_PLE", raising=False)
     assert sm.model_weight_bytes(a) == os.path.getsize(a)
+    # A figure of the file and the caller's placement: the stream flag
+    # the last load latched does not reach it, and a stream placement
+    # reads the table from the file.
+    monkeypatch.setattr(ts, "_FORCED", True)
+    assert capacity.ram_table_bytes(a) == 8 * 64
+    assert sm.model_weight_bytes(a) == os.path.getsize(a)
+    monkeypatch.setattr(ts, "_FORCED", False)
+    assert capacity.ram_table_bytes(a, latched=True) == 0
+    assert sm.model_weight_bytes(a, "experts") == os.path.getsize(a) - 8 * 64
     monkeypatch.setenv("GMLX_STREAM_PLE", "disk")
     assert sm.model_weight_bytes(a) == os.path.getsize(a) - 8 * 64
 

@@ -332,6 +332,27 @@ def tables_for_memory(path: str | None) -> bool:
     return bool(path) and _key(path) in _FOR_MEMORY
 
 
+# Real paths of the GGUFs whose next load may hold its tables in memory
+# as their bytes: the check before the load ran and passed with them.
+_HOLD_ALLOWED: set[str] = set()
+
+
+def allow_table_hold(path: str, on: bool = True) -> None:
+    """Latch, for the loads of ``path``, that the check before the load
+    (a run's, or a serve build's) judged the live memory and passed with
+    the tables it holds as their bytes. A load holds a table only under
+    it (``table_pread.load_table_sources``); a load no such check ran
+    before, as ``gmlx kld`` or ``train``, reads the table from the file.
+    Each check sets or clears it before the weights load."""
+    (_HOLD_ALLOWED.add if on else _HOLD_ALLOWED.discard)(_key(path))
+
+
+def table_hold_allowed(path: str | None) -> bool:
+    """Whether the check before the load latched the hold for ``path``
+    (``allow_table_hold``)."""
+    return bool(path) and _key(path) in _HOLD_ALLOWED
+
+
 # Real paths of the GGUFs whose next load its install wires in chunks,
 # with the KV room and the other bytes the check before the load kept.
 _GUARDED: dict[str, tuple] = {}
@@ -418,7 +439,9 @@ def table_stream_selected(model, total_bytes: int, budget: int | None,
     the rest fits, the experts go resident (table-only); otherwise the
     experts stream too (compose; ``GMLX_STREAM_PLE_COMPOSE=0`` keeps the
     table resident instead)."""
-    return _selected(table_bytes(model), total_bytes, budget, force_stream)
+    spec = STREAMABLE_TABLES.get(getattr(model, "model_type", None))
+    return _selected(table_bytes(model), total_bytes, budget, force_stream,
+                     arch=spec.arch if spec is not None else None)
 
 
 def tables_bring_under(total_bytes: int, tbytes: int, budget: int | None,
@@ -440,7 +463,7 @@ def tables_bring_under(total_bytes: int, tbytes: int, budget: int | None,
 
 
 def _selected(tbytes: int, total_bytes: int, budget: int | None,
-              force_stream: bool, env=None) -> bool:
+              force_stream: bool, env=None, arch: str | None = None) -> bool:
     from gmlx.envflags import env_bool
 
     ple = stream_ple_env(env)
@@ -450,7 +473,7 @@ def _selected(tbytes: int, total_bytes: int, budget: int | None,
         return False
     if ple == "1" or force_stream or _FORCED:
         return True
-    if tables_bring_under(total_bytes, tbytes, budget, env):
+    if tables_bring_under(total_bytes, tbytes, budget, env, arch):
         return True
     if budget is None or total_bytes <= budget:
         return False
@@ -495,7 +518,8 @@ def untracked_tables_supported() -> bool:
 
 
 def tables_stream_for_sure(path: str | None, env=None,
-                           forced: bool = False) -> bool:
+                           forced: bool = False,
+                           latched: bool | None = None) -> bool:
     """Whether a load of ``path`` streams every streamable table it maps,
     decided before the load: a stream placement streams them (``forced``,
     or the flag ``force_table_stream`` latched), the check before the load
@@ -504,13 +528,16 @@ def tables_stream_for_sure(path: str | None, env=None,
     (``capacity.gathered_table_bytes``). ``GMLX_STREAM_PLE=0`` keeps the
     tables resident and ``GMLX_STREAM_PLE_COMPOSE=0`` can, so under
     either nothing is sure. Such a load maps the tables outside MLX's
-    tracker (``untracked_table_names``)."""
+    tracker (``untracked_table_names``). ``latched`` stands for the
+    flag's latch, read when None."""
     from gmlx.envflags import env_bool
 
     if (not path or stream_ple_env(env) == "0"
             or not env_bool("GMLX_STREAM_PLE_COMPOSE", True, env)):
         return False
-    if forced or _FORCED or tables_for_memory(path):
+    if latched is None:
+        latched = _FORCED
+    if forced or latched or tables_for_memory(path):
         return True
     from gmlx.serve.capacity import gathered_table_bytes
 
@@ -563,15 +590,17 @@ def table_load_copies(type_name: str, path: str | None = None,
     return not ({codec} | _native_fp_codecs(path)) <= set(kq.codecs())
 
 
-def _mapped_tables(path: str | None, env=None) -> list:
+def _mapped_tables(path: str | None, env=None, forced: bool = False) -> list:
     """Header records of the streamable tables a load of ``path`` maps:
-    those it does not read from the file (``table_pread.deferred_tables``).
-    Empty when the header cannot be read or the arch declares none."""
+    those it neither reads from the file nor holds as their bytes
+    (``table_pread.load_table_sources``), under a stream placement when
+    ``forced``, else the one latched. Empty when the header cannot be
+    read or the arch declares none."""
     try:
         from gmlx.load.headerscan import scan_gguf
         from gmlx.load.preflight import find_split_shards
 
-        from .table_pread import deferred_tables
+        from .table_pread import load_table_sources
 
         shards = find_split_shards(str(path)) if path else []
         if not shards:
@@ -581,7 +610,8 @@ def _mapped_tables(path: str | None, env=None) -> list:
         pattern = streamable_table_names(arch)
         if pattern is None:
             return []
-        skip = set(deferred_tables(shards, arch, env=env))
+        skip = set(load_table_sources(shards, arch, env=env,
+                                      latched=True if forced else None))
         return [t for s in shards for t in scan_gguf(s, array_limit=0).tensors
                 if pattern.fullmatch(t.name) and t.name not in skip]
     except Exception:
@@ -607,7 +637,7 @@ def _maps_untracked(path: str | None, env, forced: bool) -> bool:
     if not (untracked_tables_supported()
             and tables_stream_for_sure(path, env, forced)):
         return False
-    mapped = _mapped_tables(path, env)
+    mapped = _mapped_tables(path, env, forced)
     return bool(mapped) and not any(
         table_load_copies(t.type_name, path, env) for t in mapped)
 
@@ -766,7 +796,7 @@ def streamed_table_ranges(shards: list[str], budget: int | None,
     total = sum(t.nbytes for h in scans for t in h.tensors)
     tbytes = sum(n for *_, n in tables)
     latch = any(tables_for_memory(p) for p in shards)
-    if _selected(tbytes, total, budget, latch, env):
+    if _selected(tbytes, total, budget, latch, env, arch):
         keep = {name for _, name, _, _ in tables}
     else:
         # The tables a load holds as their file bytes it reads itself.

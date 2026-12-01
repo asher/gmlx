@@ -655,7 +655,7 @@ def test_a_table_only_build_with_an_untracked_table_leaves_the_limit_free(
     monkeypatch.setattr(pd.mx, "get_active_memory", lambda: box["active"])
     monkeypatch.setattr(ts, "untracked_tables_supported", lambda: supported)
     # The header the load maps: the iq4_nl table, which no cast copies.
-    monkeypatch.setattr(ts, "_mapped_tables", lambda p, env=None: [
+    monkeypatch.setattr(ts, "_mapped_tables", lambda p, env=None, forced=False: [
         SimpleNamespace(name="per_layer_token_embd.weight",
                         type_name="IQ4_NL", nbytes=int(table))])
     monkeypatch.setattr(cap, "_CAP", decided)
@@ -1594,6 +1594,40 @@ def test_a_plain_moe_build_wires_in_chunks_at_its_install(
                          build_spec=SimpleNamespace(stream=stream))
     pool.release(entry)
     assert seen == [plain]
+
+
+@pytest.mark.parametrize("unwired,stream,held", [
+    (1000 * GB, None, True), (100 * GB, None, False),
+    (1000 * GB, "experts", False)])
+def test_a_build_holds_its_tables_only_after_a_check_that_passed(
+        monkeypatch, unwired, stream, held):
+    """A build's load holds a table as its bytes only when the check
+    before it judged the live memory and passed
+    (``table_stream.allow_table_hold``): a plain build that fits. One
+    short of memory streams its experts and a stream build runs no such
+    check; neither holds a table, whatever an earlier build of the path
+    latched."""
+    import gmlx.stream.table_stream as ts
+
+    monkeypatch.setattr(ts, "_FOR_MEMORY", set())
+    monkeypatch.setattr(ts, "_GUARDED", {})
+    monkeypatch.setattr(ts, "_HOLD_ALLOWED", set())
+    _table_only_header(monkeypatch, budget=200 * GB, unwired=unwired)
+    model = SimpleNamespace(_kq_streaming=not held, tables=False)
+    pool, _tables, _credits, _asked = _table_only_pool(monkeypatch, model)
+    stock = pool._stock_get
+    seen = []
+
+    def get(*a, **k):
+        seen.append(ts.table_hold_allowed("a.gguf"))
+        return stock(*a, **k)
+
+    pool._stock_get = get
+    ts.allow_table_hold("a.gguf", not held)
+    entry = pool.acquire("a.gguf", None, "auto",
+                         build_spec=SimpleNamespace(stream=stream))
+    pool.release(entry)
+    assert seen == [held]
 
 
 def test_a_plain_build_reprices_experts_that_stream_for_want_of_memory(

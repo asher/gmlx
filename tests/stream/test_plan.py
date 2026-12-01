@@ -211,6 +211,9 @@ def test_weight_verdict_is_the_rule_box_plan_reads(flat_room, monkeypatch):
     with monkeypatch.context() as mp:
         mp.setenv("GMLX_STREAM_PLE", "0")
         assert sp.weight_verdict(50e9, 10e9, budget, ram) == sp.VERDICT_RESIDENT
+    # An arch that holds its tables when the whole load fits holds them.
+    assert sp.weight_verdict(50e9, 10e9, budget, ram,
+                             arch="hy_v4_flash") == sp.VERDICT_RESIDENT
     # Under the budget but over by share of RAM: not resident.
     assert sp.weight_verdict(budget, 0, budget, int(budget / 0.99)) is None
     # The same answers through box_plan on the same inputs.

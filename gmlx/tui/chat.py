@@ -3618,11 +3618,13 @@ def _load_chat_backend(args, kv_kwargs, *, speculative: bool,
     check_or_exit(args.gguf,
                   streaming=getattr(args, "stream_experts", False),
                   kv_fp16=args_kv_fp16(args))
+    from gmlx.commands.cli import stream_placement
     from gmlx.serve.memory import apply_local_cache_limit
 
     apply_local_cache_limit(
         (args.gguf, args.mmproj, getattr(args, "draft_gguf", None)),
-        verbose=getattr(args, "verbose", False))
+        verbose=getattr(args, "verbose", False),
+        stream=stream_placement(args))
     if vlm_mtp:
         return _backend_vlm_mtp(args, kv_kwargs)
     if args.mmproj is not None:

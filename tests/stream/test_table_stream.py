@@ -204,6 +204,10 @@ def test_tables_memory_holds_the_tables_while_the_whole_load_fits(
     assert not ts.tables_bring_under(150, 30, 160, arch="hy_v4_flash")
     assert ts.tables_bring_under(150, 30, 130, memory)
     assert ts.tables_bring_under(150, 30, 130, arch="hy_v4_flash")
+    # The ladder's selection reads the same rule.
+    assert ts._selected(30, 150, 160, False)
+    assert not ts._selected(30, 150, 160, False, arch="hy_v4_flash")
+    assert ts._selected(30, 150, 130, False, arch="hy_v4_flash")
     assert ts.holds_tables("hy_v4_flash") and not ts.holds_tables("deepseek41")
     assert ts.holds_tables("deepseek41", memory)
     for word, value in ((" Disk ", "1"), ("AUTO", ""), ("memory", "memory"),

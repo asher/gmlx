@@ -177,13 +177,14 @@ def fused_members(model, gguf_path: str | None) -> frozenset[str]:
 def pin_exclusions(model, gguf_path: str | None) -> CastCopies:
     """The every-token tensors the streaming pin leaves unwired, and the
     dead wire bytes the arena sizer stops charging. Declared streamable
-    tables stay evictable (mlocking them starves the expert page cache);
-    cast tensors and the members of a row-fused pair have no view left on
-    their wire bytes."""
+    tables stay evictable (mlocking them starves the expert page cache),
+    and one held in memory as its bytes has no view left on the file;
+    cast tensors and the members of a row-fused pair have none either."""
     from gmlx.stream.table_stream import streamable_tables_for
 
     casts = cast_copies(model, gguf_path)
-    tables = frozenset(t.gguf_name for t, _ in streamable_tables_for(model))
+    tables = frozenset(t.gguf_name for t, _ in
+                       streamable_tables_for(model, include_in_ram=True))
     return CastCopies(
         tables | casts.names | fused_members(model, gguf_path),
         casts.dead_bytes)

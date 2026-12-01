@@ -753,7 +753,8 @@ def rung_state(m: Model, r: Rung, box: Box) -> str:
     """RESIDENT, STREAMS or OVER, from the file alone."""
     from gmlx.stream.plan import VERDICT_RESIDENT, VERDICT_TABLES, weight_verdict
 
-    v = weight_verdict(r.text_bytes or r.bytes, r.table_bytes, box.budget, box.ram)
+    v = weight_verdict(r.text_bytes or r.bytes, r.table_bytes, box.budget,
+                       box.ram, arch=m.arch or None)
     if v in (VERDICT_RESIDENT, VERDICT_TABLES):
         return RESIDENT
     if r.streams_from_gib is not None and r.streams_from_gib * GiB <= box.ram:
