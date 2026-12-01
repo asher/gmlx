@@ -823,7 +823,8 @@ def _row(v, key: str, held: _Held) -> int:
     return v
 
 
-def _size(path: str) -> int | None:
+def _file_size(path: str) -> int | None:
+    """The bytes of the file at ``path``, or None when it cannot be read."""
     try:
         return os.path.getsize(path)
     except OSError:
@@ -1042,12 +1043,12 @@ class Hosting:
 
         name = os.path.basename(path)
         real = os.path.realpath(path)
-        size = _size(real)
+        size = _file_size(real)
         for e in list(self.pool.figures.entries):
             if e.kind in _WORKER_KINDS or e.kind == SEGMENT_KIND or e.draining:
                 continue
             theirs = os.path.realpath(str(e.model_path))
-            if theirs != real and (_size(theirs) != size or file_identity(theirs) != identity):
+            if theirs != real and (_file_size(theirs) != size or file_identity(theirs) != identity):
                 continue
             return (f"coordinates a split of {name}" if e.split is not None
                     else f"serves {name} whole")
