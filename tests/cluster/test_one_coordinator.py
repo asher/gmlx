@@ -1,12 +1,15 @@
 """One coordinator per model, by the file's identity: a Mac that
 coordinates a split of a file or serves it whole, from any copy under any
-name, answers a peer's LOAD of it E_COORDINATOR, as does one whose split
-of it has started to build. Of two Macs making a split of it at once, the
-lower node id answers E_COORDINATOR, and the higher answers the lower's
-LOAD and gives way. The Mac that does not coordinate loads the model as it
-does without a cluster and names the one that does, and never refuses the
-request. A make that ends, refused or not, leaves no claim. CPU only: the
-link is loopback and the GGUF is minted for the test."""
+name, answers a peer's LOAD of it E_COORDINATOR. Of two Macs making a
+split of it at once, the lower node id answers E_COORDINATOR, and the
+higher answers the lower's LOAD and gives way. The Mac that does not
+coordinate loads the model as it does without a cluster and names the one
+that does, and never refuses the request. A make that ends, refused or
+not, leaves no claim. A Mac whose split has started to build is tested
+across two processes (test_two_process.py): a build publishes its split
+to the engine's thread through a process global, which two pools in one
+process share. CPU only: the link is loopback and the GGUF is minted for
+the test."""
 from __future__ import annotations
 
 import logging
@@ -187,21 +190,6 @@ def _hold_after_make(mac, monkeypatch):
     return made, go
 
 
-def _hold_in_build(mac, monkeypatch):
-    """Hold ``mac``'s build of its split inside the stock load, after the
-    build started, until ``go`` is set."""
-    started, go = threading.Event(), threading.Event()
-    real = mac.pool._stock_get
-
-    def held(*a, **k):
-        started.set()
-        assert go.wait(60)
-        return real(*a, **k)
-
-    monkeypatch.setattr(mac.pool, "_stock_get", held)
-    return started, go
-
-
 def _in_thread(fn):
     box: dict = {}
 
@@ -242,30 +230,6 @@ def test_of_two_macs_making_the_split_at_once_the_lower_node_id_coordinates(
     _loaded_as_today(hi, got[hi.node.name], caplog,
                      f"cluster: {lo.node.name} is making a split of tiny.gguf{TODAY}")
     assert len(segments(hi)) == 1
-
-
-def test_a_mac_whose_split_started_to_build_coordinates_it_whatever_the_ids(
-        macs, monkeypatch, caplog):
-    """The higher node id's split has started to build when the lower one
-    starts its own: its LOAD is answered E_COORDINATOR, and it loads the
-    model as it does without a cluster."""
-    m = macs
-    caplog.set_level(logging.INFO)
-    lo, hi = _ordered(m)
-    wont_fit(monkeypatch, lo, hi)
-    started, go = _hold_in_build(hi, monkeypatch)
-    t, box = _in_thread(lambda: hi.acquire(m.path, Spec(cluster=PINNED)))
-    assert started.wait(60)
-    try:
-        low = lo.acquire(m.path, Spec(cluster=PINNED))
-    finally:
-        go.set()
-        t.join(60)
-    assert "error" not in box, box.get("error")
-    assert box["entry"].split is not None
-    _loaded_as_today(lo, low, caplog,
-                     f"cluster: {hi.node.name} coordinates a split of tiny.gguf{TODAY}")
-    assert segments(hi) == [] and len(segments(lo)) == 1
 
 
 def test_two_macs_that_preload_the_model_at_once_make_one_split(macs, monkeypatch):
