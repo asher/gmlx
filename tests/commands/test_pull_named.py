@@ -710,6 +710,23 @@ def test_a_picker_opens_with_no_network_and_marks_files_on_disk(cat, monkeypatch
     assert [t.on_disk for t in dense.toggles] == [True, False]
 
 
+@pytest.mark.parametrize("on_disk", [True, False])
+def test_the_picker_marks_a_drafter_pinned_to_a_commit_on_disk(cat, monkeypatch, on_disk):
+    """A drafter the catalog pins to a commit has a ref with ``@<rev>``; the
+    picker's drafter toggle still reads whether its file is on disk."""
+    cfg, lib, _dl = cat
+    pinned = dataclasses.replace(DENSE.drafter, bytes=1000, revision="9" * 40)
+    catalog.MODELS["dense"] = dataclasses.replace(DENSE, drafter=pinned)
+    if on_disk:
+        (lib / "org__drafter").mkdir()
+        (lib / "org__drafter" / pinned.file).write_bytes(b"x" * 1000)
+    _tty(monkeypatch)
+    seen = _fake_pick(monkeypatch, lambda groups: None)
+    assert manage.cmd_pull(["--config", str(cfg)]) == 130
+    toggle = next(t for t in seen["groups"][0].rows[0].toggles if t.id == "drafter")
+    assert toggle.on_disk is on_disk
+
+
 def test_the_header_is_read_once_for_a_picked_plan(cat, monkeypatch):
     cfg, lib, _dl = cat
     _tty(monkeypatch)
