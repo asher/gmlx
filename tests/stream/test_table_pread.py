@@ -1057,6 +1057,43 @@ def test_a_held_table_gathers_what_the_file_read_gives(hy_table_gguf,
         file_table._kq_table_source.close()
 
 
+def test_a_held_table_loads_with_no_tensor_of_its_own(hy_table_gguf,
+                                                       monkeypatch):
+    """The load's check that every parameter has a tensor leaves out a
+    table held in memory: its bytes came from the file at the install."""
+    import mlx.nn as nn
+
+    import gmlx.device as device
+    import gmlx.stream.table_pread as tpr
+    from gmlx.load.discovery import text_tensor_bytes
+    from gmlx.load.loader import _install_and_load
+
+    path, raw = hy_table_gguf
+    monkeypatch.setenv("GMLX_TABLE_MAX_BUFFER", str(1 << 40))
+    monkeypatch.delenv("GMLX_STREAM_PLE", raising=False)
+    monkeypatch.setattr(ts, "_FOR_MEMORY", set())
+    monkeypatch.setattr(ts, "_FORCED", False)
+    monkeypatch.setattr(device, "stream_budget_bytes",
+                        lambda: text_tensor_bytes(path))
+
+    class Net(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.model_type = "hy_v4_flash"
+            self.model = nn.Module()
+            self.model.engram_embed = _hy_table()
+            self.model.proj = nn.Linear(4, 4, bias=False)
+
+    net = Net()
+    sources = tpr.load_table_sources([path], "hy_v4_flash")
+    _install_and_load(net, {"model.proj.weight": mx.ones((4, 4))}, {},
+                      log=lambda *_a: None, deferred_tables=sources,
+                      text_patches=False)
+    assert tpr.held_table_params(net) == {"model.engram_embed.weight"}
+    assert np.array_equal(np.array(net.model.engram_embed.weight), raw)
+    assert mx.array_equal(net.model.proj.weight, mx.ones((4, 4)))
+
+
 def test_tables_memory_says_why_it_reads_a_table_from_the_file(
         hy_table_gguf, monkeypatch):
     import gmlx.stream.table_pread as tpr

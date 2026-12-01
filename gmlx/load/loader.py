@@ -1505,7 +1505,9 @@ def _install_and_load(
     _install_hadamard(model, hadamard, log)
     install_out_scales(model, hf_weights, hf_kquant_meta)
 
-    from gmlx.stream.table_pread import install_deferred_tables, install_lines
+    from gmlx.stream.table_pread import (held_table_params,
+                                         install_deferred_tables,
+                                         install_lines)
     attached = install_deferred_tables(model, deferred_tables or {})
     # These bytes are in no [stream] line: a file-backed table is in no
     # budget total either, and a held one is a weight.
@@ -1517,8 +1519,10 @@ def _install_and_load(
 
     # 7. partition by what the constructed model actually defines + load.
     model.eval()
+    # A table held in memory read its bytes from the file at its install.
+    held = held_table_params(model)
     model_params = {p: v.shape for p, v in tree_flatten(model.parameters())
-                    if isinstance(v, mx.array)}
+                    if isinstance(v, mx.array) and p not in held}
     loadable = {k: v for k, v in hf_weights.items() if k in model_params}
     redundant = sorted(set(hf_weights.keys()) - set(loadable.keys()))
     if redundant:
@@ -1994,7 +1998,9 @@ def load_model(
     _install_hadamard(model, hadamard_targets, _log)
     install_out_scales(model, hf_weights, hf_kquant_meta)
 
-    from gmlx.stream.table_pread import install_deferred_tables, install_lines
+    from gmlx.stream.table_pread import (held_table_params,
+                                         install_deferred_tables,
+                                         install_lines)
     attached = install_deferred_tables(model, deferred)
     # These bytes are in no [stream] line: a file-backed table is in no
     # budget total either, and a held one is a weight.
@@ -2044,8 +2050,10 @@ def load_model(
     # 7. partition by what the constructed model actually defines + load.
     loadlog.stage("loading weights")
     model.eval()
+    # A table held in memory read its bytes from the file at its install.
+    held = held_table_params(model)
     model_params = {p: v.shape for p, v in tree_flatten(model.parameters())
-                    if isinstance(v, mx.array)}
+                    if isinstance(v, mx.array) and p not in held}
     loadable = {k: v for k, v in hf_weights.items() if k in model_params}
     redundant = sorted(set(hf_weights.keys()) - set(loadable.keys()))
     if redundant:

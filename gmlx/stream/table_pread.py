@@ -733,6 +733,14 @@ def _in_ram_class(cls):
     return _TableInRam
 
 
+def held_table_params(model) -> set[str]:
+    """Parameter names of the tables ``install_deferred_tables`` holds in
+    memory: their bytes came from the file, so no tensor of the load
+    fills them."""
+    return {f"{name}.weight" for name, mod in model.named_modules()
+            if getattr(mod, "_kq_table_in_ram", False)}
+
+
 def install_lines(sources: dict[str, TableSource],
                   attached: list[str], env=None) -> list[str]:
     """The load's lines for the tables ``install_deferred_tables``
