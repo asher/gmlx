@@ -185,6 +185,81 @@ def test_the_depth_mix_gradient_comes_from_the_ops_path(ops_path):
                                    rtol=1e-4, atol=1e-5)
 
 
+def _norms(nq, dim, seed):
+    mx.random.seed(seed)
+    out = []
+    for _ in range(nq):
+        n = M._Norm(dim, eps=1e-6)
+        n.weight = 1.0 + 0.1 * mx.random.normal((dim,))
+        out.append(n)
+    return tuple(out)
+
+
+@pytest.mark.parametrize("n_blocks", [1, 7])
+@pytest.mark.parametrize("nq", [1, 3])
+@pytest.mark.parametrize("L", [1, 4])
+@pytest.mark.parametrize("dtype", [mx.float32, mx.bfloat16])
+def test_the_mix_norm_has_the_bits_of_the_two_kernels(n_blocks, nq, L,
+                                                      dtype, monkeypatch):
+    """One dispatch for the depth mix and the input norms gives each query
+    row the bits the mix kernel and then the norm kernel give it."""
+    mx.random.seed(8)
+    shape = (2, L, 2304)
+    blocks = [M._rms(mx.random.normal(shape) * 2) for _ in range(n_blocks)]
+    cur = (mx.random.normal(shape) * 3).astype(dtype)
+    query = mx.random.normal((nq, 2304)) * 0.05
+    norms = _norms(nq, 2304, 9)
+    monkeypatch.setattr(M, "_MIX_NORM", True)
+    got = M._mix_norms(blocks, cur, query, norms, dtype)
+    assert got is not None and len(got) == nq
+    mixed = M.mix_rows(blocks, cur, query, dtype)
+    want = [norms[j](mixed[j]) for j in range(nq)]
+    mx.eval(got, want)
+    for g, w in zip(got, want):
+        assert g.shape == shape and g.dtype == dtype
+        assert mx.array_equal(g, w).item()
+
+
+def test_the_mix_norm_steps_aside_where_it_does_not_apply(monkeypatch):
+    mx.random.seed(10)
+    blocks = [M._rms(mx.random.normal((1, 1, 2304)))]
+    cur = mx.random.normal((1, 1, 2304)).astype(mx.bfloat16)
+    query = mx.random.normal((1, 2304))
+    monkeypatch.setattr(M, "_MIX_NORM", True)
+    assert M._mix_norms(blocks, cur, query, _norms(1, 2304, 11),
+                        mx.float32) is None
+    two_eps = (M._Norm(2304, eps=1e-6), M._Norm(2304, eps=1e-5))
+    assert M._mix_norms(blocks, cur, mx.random.normal((2, 2304)), two_eps,
+                        mx.bfloat16) is None
+    monkeypatch.setattr(M, "_MIX_NORM", False)
+    assert M._mix_norms(blocks, cur, query, _norms(1, 2304, 11),
+                        mx.bfloat16) is None
+
+
+def test_the_mix_norm_gradient_comes_from_the_ops_path(monkeypatch):
+    mx.random.seed(12)
+    blocks = [M._rms(mx.random.normal((1, 2, 512))) for _ in range(3)]
+    cur = mx.random.normal((1, 2, 512))
+    query = mx.random.normal((2, 512)) * 0.1
+    norms = _norms(2, 512, 13)
+    monkeypatch.setattr(M, "_MIX_NORM", True)
+
+    def fused(c, q):
+        return sum(x.sum() for x in M._mix_norms(blocks, c, q, norms,
+                                                  mx.float32))
+
+    def ops(c, q):
+        m = M._depth_mix(tuple(blocks), c, q)
+        return sum(mx.fast.rms_norm(m[:, :, j], norms[j].weight, 1e-6).sum()
+                   for j in range(2))
+
+    got = mx.grad(fused, argnums=(0, 1))(cur, query)
+    want = mx.grad(ops, argnums=(0, 1))(cur, query)
+    for g, w in zip(got, want):
+        np.testing.assert_allclose(np.array(g), np.array(w), rtol=1e-4,
+                                   atol=1e-5)
+
+
 @pytest.mark.parametrize("rows", [1, 4])
 @pytest.mark.parametrize("dtype", [mx.float32, mx.bfloat16])
 def test_the_controller_matches_the_ops_path(rows, dtype, ops_path):
