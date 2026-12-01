@@ -27,6 +27,9 @@ pytestmark = pytest.mark.skipif(
 HIGH = 1 << 20
 N_ADDS = 12
 ONE_BUFFER = [0] * N_ADDS
+# A prefill beside a decode: the decode ops count with buffers capped in
+# size. The fixed graph's arrays sit far under the size cap: one buffer.
+BESIDE = ONE_BUFFER
 # The test's phase caps, by ops cap: each splits the graph its own way.
 GLOBAL, PREFILL, LIFT, STREAMED = (5, HIGH), (3, HIGH), (7, HIGH), (2, HIGH)
 
@@ -44,6 +47,23 @@ def commits():
     h = x
     for _ in range(N_ADDS):
         h = kq.cb_probe(h + 1.0)
+    mx.eval(h)
+    log = kq.cb_probe_log()
+    assert len(log) == N_ADDS and mx.all(h == N_ADDS).item()
+    return log
+
+
+def large_commits(n=1 << 20):
+    """The buffer of each probe of a graph whose every add reads a fresh
+    4 MB array, as a prefill chunk reads its layers' weights, evaluated
+    here."""
+    xs = [mx.ones((n,), dtype=mx.float32) for _ in range(N_ADDS)]
+    h = mx.zeros((n,), dtype=mx.float32)
+    mx.eval(h, *xs)
+    mx.synchronize()
+    kq.cb_probe_log()
+    for x in xs:
+        h = kq.cb_probe(h + x)
     mx.eval(h)
     log = kq.cb_probe_log()
     assert len(log) == N_ADDS and mx.all(h == N_ADDS).item()
@@ -133,9 +153,36 @@ def test_a_prefill_beside_a_decoding_engine_commits_at_decode_granularity(phases
         held.wait(timeout=60)
         return seen
 
-    assert _threads(prefill, decode) == [ONE_BUFFER, split(STREAMED)]
+    assert _threads(prefill, decode) == [BESIDE, split(STREAMED)]
     # A thread that flipped nothing encodes on the global caps.
     assert commits() == split(GLOBAL)
+
+
+def test_a_large_prefill_beside_a_decode_splits_its_buffers_by_size(
+        phases, monkeypatch):
+    """Beside a decode, a prefill whose adds read large arrays commits
+    more than one buffer at the size cap, where the decode caps of the
+    engine beside it hold the same graph in one."""
+    monkeypatch.setattr(phases, "BESIDE_DECODE_MB", 1)
+    held = threading.Barrier(2)
+
+    def prefill():
+        held.wait(timeout=60)
+        phases.flip("prefill", _Marked(False))
+        seen = large_commits()
+        held.wait(timeout=60)
+        return seen
+
+    def decode():
+        phases.flip("decode", _Marked(False))
+        held.wait(timeout=60)
+        seen = large_commits()
+        held.wait(timeout=60)
+        return seen
+
+    beside, decoding = _threads(prefill, decode)
+    assert decoding == ONE_BUFFER
+    assert len(set(beside)) > 1
 
 
 def test_a_prefill_alone_commits_at_fine_granularity(phases):
@@ -198,7 +245,7 @@ def test_a_prefill_moves_as_its_neighbor_starts_and_stops_decoding(phases):
             step.wait(timeout=60)
 
     seen, _ = _threads(prefill, neighbor)
-    assert seen == [split(PREFILL), ONE_BUFFER, split(PREFILL), ONE_BUFFER,
+    assert seen == [split(PREFILL), BESIDE, split(PREFILL), BESIDE,
                     split(PREFILL)]
 
 
@@ -228,7 +275,7 @@ def test_a_prefill_drops_a_neighbor_whose_thread_ended_in_decode(phases):
         seen.append(commits())
         return seen
 
-    assert _threads(prefill) == [[ONE_BUFFER, split(PREFILL)]]
+    assert _threads(prefill) == [[BESIDE, split(PREFILL)]]
 
 
 def test_a_reply_closed_on_another_thread_takes_its_own_thread_out(phases):
