@@ -12,6 +12,8 @@ answer.
 from __future__ import annotations
 
 import ast
+import re
+import time
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -270,6 +272,26 @@ def test_warm_touch_runs_on_the_gpu_device_only(on_cpu, monkeypatch):
     assert warm() == [] and populated == [["m.gguf"]]
     mx.set_default_device(mx.gpu)
     assert len(warm()) == 1 and len(populated) == 2
+
+
+
+def test_the_warm_touch_times_itself_on_the_monotonic_clock(monkeypatch):
+    # A wall clock that steps back during the touch, as a time sync does,
+    # leaves the time the line gives at 0 or more.
+    import gmlx.load.loader as loader
+
+    monkeypatch.setenv("GMLX_RESIDENCY_WARM", "1")
+    monkeypatch.setattr(loader, "cpu_default_device", lambda: False)
+    wall = iter([1000.0, 900.0])
+    monkeypatch.setattr(loader, "time", SimpleNamespace(
+        time=lambda: next(wall), perf_counter=time.perf_counter))
+    logs: list = []
+    arrays = [mx.ones((64, 64))]
+    loader._warm_touch_pass(arrays, arrays[0].nbytes, log=logs.append, paths=None,
+                            batch_bytes=1 << 20, threshold_bytes=1)
+    (line,) = [m for m in logs if "residency warm" in m]
+    took = re.search(r"in (-?[0-9.]+)s$", line)
+    assert took is not None and float(took.group(1)) >= 0
 
 
 def test_early_populate(on_cpu, monkeypatch, tmp_path):

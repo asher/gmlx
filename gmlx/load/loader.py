@@ -963,7 +963,7 @@ def _warm_touch_pass(
         return
     if cpu_default_device() or not arrays:
         return  # nothing is wired on the CPU device, or nothing to touch
-    t0 = time.time()
+    t0 = time.perf_counter()
     pending, acc = [], 0
     for a in arrays:
         pending.append(a.sum())
@@ -974,7 +974,7 @@ def _warm_touch_pass(
     if pending:
         mx.eval(pending)
     log(f"[load_weights] residency warm: {total / 1e9:.1f} GB wired "
-        f"in {time.time() - t0:.1f}s")
+        f"in {time.perf_counter() - t0:.1f}s")
 
 
 # Per-model_type target-name substrings whose params must stay float32
