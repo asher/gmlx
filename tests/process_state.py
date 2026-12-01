@@ -9,7 +9,8 @@ memory, cache and wired limits and the mlx-kquant command buffer caps,
 global and the test thread's own, and rebind ``mx.set_wired_limit``. The
 caps come back with the test thread's phase and caps in
 ``gmlx.serve.cb_phase``, since a flip to the caps a thread already holds
-sets nothing, and with its record of the CLI's caps lift.
+sets nothing, with its record of the CLI's caps lift, and with the
+threads it counts in their decode phase, which set a prefill's caps.
 
 Python-side copies of those settings come back with them: the
 ``wired_limit`` context in ``mlx_lm.generate`` and ``mlx_lm.utils``, which
@@ -210,9 +211,12 @@ def global_cb_caps():
 
 
 # The cb_phase fields this module hands back, as its import leaves them:
-# the test thread's record, then the process-wide lift.
-_CB_PHASE_THREAD = {"phase": None, "caps": None, "holds": 0, "spec": False}
-_CB_PHASE_FRESH = {**_CB_PHASE_THREAD, "lifted": False, "pre_lift": None}
+# the test thread's record, then the process-wide lift and the threads in
+# their decode phase.
+_CB_PHASE_THREAD = {"phase": None, "caps": None, "holds": 0, "spec": False,
+                    "decoding": False}
+_CB_PHASE_FRESH = {**_CB_PHASE_THREAD, "lifted": False, "pre_lift": None,
+                   "decoders": frozenset()}
 
 
 def _cb_phase():
@@ -226,7 +230,8 @@ def _cb_phase_state():
     if mod is None:
         return None
     return {**{k: getattr(mod._tl, k) for k in _CB_PHASE_THREAD},
-            "lifted": mod._state["lifted"], "pre_lift": mod._state["pre_lift"]}
+            "lifted": mod._state["lifted"], "pre_lift": mod._state["pre_lift"],
+            "decoders": frozenset(mod._state["decoders"])}
 
 
 def _put_back_cb_phase(fields: dict) -> bool:
@@ -237,9 +242,11 @@ def _put_back_cb_phase(fields: dict) -> bool:
         return False
     for k in _CB_PHASE_THREAD:
         setattr(mod._tl, k, fields[k])
-    mod._tl.model = mod._UNSET
+    mod._tl.model, mod._tl.epoch = mod._UNSET, None
     mod._state["lifted"], mod._state["pre_lift"] = (fields["lifted"],
                                                     fields["pre_lift"])
+    mod._state["decoders"] = set(fields["decoders"])
+    mod._state["epoch"] += 1
     return True
 
 

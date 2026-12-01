@@ -17,13 +17,44 @@ while the next layer allocates.
 MLX reads the caps on the thread that encodes, and kq.set_thread_cb_caps
 gives one thread caps of its own, which win over the global table that
 kq.set_cb_caps writes. The serve engine flips its own thread at prompt
-steps (prefill_caps of the batch's model) and decode steps (decode_caps),
+steps (the prefill caps of the batch's model, below) and decode steps
+(decode_caps),
 and `gmlx run` (its bench too) and `gmlx chat` wrap the token-step
 generators the same way. The engines of a residency pool each step on
 their own thread, so a model in RAM and a streamed one decoding at once
 keep their own caps. GMLX_CB_PHASE=0, or the user's own
 MLX_MAX_OPS_PER_BUFFER or MLX_MAX_MB_PER_BUFFER, sets no thread caps in
 any phase.
+
+A prefill beside a decode takes the decode caps of its own model. A
+prefill on FINE starves a decode on another engine of the process:
+Dolphin 8B decoded at 3.02 tokens per second while Qwen3.8-27B prefilled
+8192 tokens on FINE, and at 7.65 with the prefill on 400 ops. So while
+another thread is in its decode phase, a thread's prefill flips to
+decode_caps(model), and each prefill step checks again: a prefill that
+started alone moves to the decode caps when a neighbor starts to decode,
+and back to FINE when the last one stops. A prefill alone keeps FINE.
+On the decode caps of a model in RAM a deep prefill chunk keeps more
+transients live, as it did when the caps were process-wide. A thread is
+in its decode phase from its decode flip until it flips to
+prefill, its engine goes idle (idle), its `gmlx run` or `gmlx chat`
+reply ends, it enters a hold, or it drops its caps (clear_thread).
+
+What sets a thread's caps, and how each meets the threads in decode:
+
+  flip("decode")      decode_caps(model); the thread is in decode
+  flip("prefill")     prefill_caps(model) alone, decode_caps(model) beside
+                      a thread in decode; checked again at each step
+  idle                an engine with no request in flight leaves decode
+  phased_steps        flips as the engine does; its end leaves decode
+  hold                FINE for the block; the thread leaves decode
+  spec_rounds         FINE_DECODE for a decoding thread's rounds
+  thread_caps         a block's own caps (one_buffer, the verify lift)
+  snapshot, restore   a job's flips, then the caps from before
+  clear_thread        no caps of its own; the thread leaves decode
+  lift, end_lift      the global table, for a streamed load
+
+GMLX_CB_PHASE=0 and the user's pin set no thread caps in any of them.
 
 The CLI lifts the global caps to COARSE for the load of a streamed model,
 and the streamed install ends the lift (end_lift), so no phase of a
@@ -68,14 +99,18 @@ _ENV_CAPS = ("MLX_MAX_OPS_PER_BUFFER", "MLX_MAX_MB_PER_BUFFER")
 # phase caps stay off with it.
 _KQ_CALLS = ("set_cb_caps", "set_thread_cb_caps", "clear_thread_cb_caps")
 _UNSET = object()
-# Process-wide: the kq module, the CLI's lift, and pre_lift, the global
-# caps end_lift sets back while a lift holds.
-_state: dict = {"kq": None, "lifted": False, "pre_lift": None}
+# Process-wide: the kq module, the CLI's lift, pre_lift, the global caps
+# end_lift sets back while a lift holds, decoders, the threads in their
+# decode phase, and epoch, a count of the changes to decoders.
+_state: dict = {"kq": None, "lifted": False, "pre_lift": None,
+                "decoders": set(), "epoch": 0}
 # The phase a hold records, which no engine flips to.
 _HOLD = "hold"
 # lift and end_lift on separate threads: the global write and pre_lift go
 # together.
 _LOCK = threading.Lock()
+# Guards decoders and epoch.
+_DECODE_LOCK = threading.Lock()
 
 
 class _Thread(threading.local):
@@ -83,13 +118,18 @@ class _Thread(threading.local):
     when it has none and reads the global table. model: a weak reference
     to the model the caps were last set for, None for a flip without a
     model, _UNSET when the last set had no model. holds: the hold blocks
-    the thread is in. spec: its speculative rounds are on."""
+    the thread is in. spec: its speculative rounds are on. decoding: the
+    thread is in its decode phase, one of _state["decoders"]. epoch: the
+    epoch its last prefill flip read, None when its caps were set
+    otherwise."""
 
     phase: str | None
     caps: tuple[int, int] | None
     model: object
     holds: int
     spec: bool
+    decoding: bool
+    epoch: int | None
 
     def __init__(self):
         self.phase = None
@@ -97,6 +137,8 @@ class _Thread(threading.local):
         self.model = _UNSET
         self.holds = 0
         self.spec = False
+        self.decoding = False
+        self.epoch = None
 
 
 _tl = _Thread()
@@ -122,6 +164,41 @@ def _put(kq, caps) -> None:
     _tl.caps = caps
 
 
+def _in_decode(on: bool) -> None:
+    """Put this thread in its decode phase, or take it out."""
+    if _tl.decoding == on:
+        return
+    me = threading.current_thread()
+    with _DECODE_LOCK:
+        if on:
+            _state["decoders"].add(me)
+        else:
+            _state["decoders"].discard(me)
+        _state["epoch"] += 1
+    _tl.decoding = on
+
+
+def _beside_decode() -> tuple[bool, int]:
+    """Whether another live thread is in its decode phase, and the epoch
+    the answer holds for. A thread that ended in its decode phase is
+    dropped."""
+    me = threading.current_thread()
+    with _DECODE_LOCK:
+        decoders = _state["decoders"]
+        dead = {t for t in decoders if not t.is_alive()}
+        if dead:
+            decoders -= dead
+            _state["epoch"] += 1
+        return any(t is not me for t in decoders), _state["epoch"]
+
+
+def idle() -> None:
+    """This thread's engine has no request in flight, so it is in no
+    decode phase. Its caps stay. The serve engine calls it each time it
+    waits for a request with none in flight."""
+    _in_decode(False)
+
+
 def snapshot() -> tuple:
     """This thread's phase and caps, for :func:`restore`."""
     return _tl.phase, _tl.caps
@@ -142,11 +219,12 @@ def clear_thread() -> None:
     """Drop this thread's caps, so it runs on the global caps, and its
     record, so its next flip sets its caps again. A thread calls it before
     a load, and an engine thread on exit."""
+    _in_decode(False)
     if _tl.caps is not None:
         kq = _kq()
         if kq:
             _put(kq, None)
-    _tl.phase, _tl.caps, _tl.model = None, None, _UNSET
+    _tl.phase, _tl.caps, _tl.model, _tl.epoch = None, None, _UNSET, None
 
 
 def _streamed(model) -> bool:
@@ -217,12 +295,13 @@ def _same_model(model) -> bool:
     return model is not None and ref() is model
 
 
-def _set(caps: tuple[int, int], ph: str | None, model=_UNSET) -> None:
+def _set(caps: tuple[int, int], ph: str | None, model=_UNSET,
+         epoch: int | None = None) -> None:
     """Give this thread ``caps``. Dedupes on the caps it holds, so a phase
     change that keeps the caps costs nothing and a model change that moves
-    them under one phase still applies. Records the phase and the model it
-    was set for. While the thread is in a hold block, every set is of FINE
-    and records the hold's phase."""
+    them under one phase still applies. Records the phase, the model it
+    was set for and the epoch a prefill flip read. While the thread is in
+    a hold block, every set is of FINE and records the hold's phase."""
     if _tl.holds:
         caps, ph = FINE, _HOLD
     if _tl.caps != caps:
@@ -232,6 +311,7 @@ def _set(caps: tuple[int, int], ph: str | None, model=_UNSET) -> None:
         _put(kq, caps)
     _tl.phase = ph
     _tl.model = _UNSET if model is _UNSET else _ref(model)
+    _tl.epoch = epoch
 
 
 def _set_global(caps: tuple[int, int]) -> tuple[int, int] | None:
@@ -262,15 +342,25 @@ def _live() -> bool:
 
 
 def flip(phase: str, model=None) -> None:
-    """Set this thread's caps for ``phase``: prefill_caps(model) for
-    prefill, decode_caps(model) for decode. A repeat of the last phase for
-    the last model returns at once: the engine flips at every step."""
-    if _tl.phase == phase and _same_model(model):
+    """Set this thread's caps for ``phase``: decode_caps(model) for
+    decode, and for prefill prefill_caps(model), or decode_caps(model)
+    while another thread is in its decode phase. A decode flip puts the
+    thread in its decode phase, outside a hold, and a prefill flip takes
+    it out. A repeat of the last phase for the last model returns at once,
+    a prefill's only while no thread has entered or left its decode phase
+    since: the engine flips at every step."""
+    decode = phase == "decode"
+    _in_decode(decode and not _tl.holds)
+    if _tl.phase == phase and _same_model(model) and (
+            decode or _tl.epoch == _state["epoch"]):
         return
     if not _live():
         return
-    caps = decode_caps(model) if phase == "decode" else prefill_caps(model)
-    _set(caps, phase, model)
+    if decode:
+        _set(decode_caps(model), phase, model)
+        return
+    beside, epoch = _beside_decode()
+    _set(decode_caps(model) if beside else prefill_caps(model), phase, model, epoch)
 
 
 @contextlib.contextmanager
@@ -287,6 +377,7 @@ def hold():
         return
     outer = _tl.holds == 0
     saved = (_tl.phase, _tl.caps, _tl.model)
+    _in_decode(False)
     _tl.holds += 1
     try:
         _set(FINE, _HOLD)
@@ -297,7 +388,7 @@ def hold():
             phase, caps, model = saved
             if _tl.caps != caps:
                 _put(kq, caps)
-            _tl.phase, _tl.model = phase, model
+            _tl.phase, _tl.model, _tl.epoch = phase, model, None
 
 
 @contextlib.contextmanager
@@ -427,12 +518,13 @@ def install_cb_phase_flips() -> bool:
 
 
 def phased_steps(gen, model=None):
-    """Iterate a token-step generator on prefill_caps(model) through its
-    prefill and decode_caps(model) from the first token on. The generator
+    """Iterate a token-step generator on flip's prefill caps for ``model``
+    through its prefill and decode_caps(model) from the first token on. The generator
     body runs on the first next(), so the prefill flip happens here, not
     at call. Closing this generator closes the wrapped one at once, so its
     own cleanup, such as a speculative loop's mid-round cache rollback,
-    runs before the caller goes on."""
+    runs before the caller goes on. Its end takes the thread out of its
+    decode phase."""
     flip("prefill", model)
     first = True
     try:
@@ -442,6 +534,7 @@ def phased_steps(gen, model=None):
                 first = False
             yield item
     finally:
+        _in_decode(False)
         close = getattr(gen, "close", None)
         if close is not None:
             close()

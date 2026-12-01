@@ -45,13 +45,15 @@ class FakeCaps:
 
 def install(monkeypatch, cb_phase, table=(50, 50)) -> FakeCaps:
     """cb_phase on a FakeCaps holding ``table``, with a fresh record on the
-    calling thread and no lift. Returns the fake."""
+    calling thread, no lift and no thread in its decode phase. Returns the
+    fake."""
     fake = FakeCaps(table)
     monkeypatch.setitem(cb_phase._state, "kq", fake)
     monkeypatch.setitem(cb_phase._state, "lifted", False)
     monkeypatch.setitem(cb_phase._state, "pre_lift", None)
+    monkeypatch.setitem(cb_phase._state, "decoders", set())
     for name, value in (("phase", None), ("caps", None),
                         ("model", cb_phase._UNSET), ("holds", 0),
-                        ("spec", False)):
+                        ("spec", False), ("decoding", False), ("epoch", None)):
         monkeypatch.setattr(cb_phase._tl, name, value)
     return fake

@@ -14,8 +14,8 @@ adhere to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
-- Two models served at once keep their own command buffer caps, so one
-  model's decode no longer runs on the caps of the other's prefill.
+- Two models served at once keep their own command buffer caps, and one
+  model's prefill no longer starves the other's decode.
 - A plain request served after a speculative one no longer decodes on the
   speculative rounds' command buffer caps.
 - `gmlx serve` loads a streamed model from its config, or after an earlier

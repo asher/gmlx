@@ -3,8 +3,8 @@ in the batch: an idle server must not keep the last request's images or
 audio rows alive until the next request comes. It builds the batch with the
 server's logprob cap and a neutral default row, and inserts each request
 with its own row settings. The prompt embedding reads the same settings,
-so a token embedding adapter embeds at the row's strengths. No model is
-loaded."""
+so a token embedding adapter embeds at the row's strengths. An engine
+with no request in flight leaves its decode phase. No model is loaded."""
 
 from __future__ import annotations
 
@@ -123,6 +123,43 @@ def test_an_idle_loop_holds_no_finished_requests_inputs(monkeypatch):
         assert idle.wait(timeout=5)
         gc.collect()
         assert alive() is None
+    finally:
+        _stop(rg, thread)
+
+
+def test_an_engine_with_no_request_in_flight_leaves_its_decode_phase(monkeypatch):
+    """Another engine's prefill takes the decode caps only while this one
+    decodes: once its last request ends, the idle loop takes it out."""
+    from gmlx.serve import cb_phase
+
+    monkeypatch.setenv("GMLX_CB_PHASE", "0")    # the record only, no caps
+    monkeypatch.setitem(cb_phase._state, "decoders", set())
+    rg = _response_generator(monkeypatch)
+    finished, idle = threading.Event(), threading.Event()
+    in_decode = []
+    collect = rg._collect_pending_requests
+
+    def collect_pending(**kw):
+        if finished.is_set():
+            idle.set()
+        return collect(**{**kw, "idle_timeout": 0.01})
+
+    def step(batch_gen, active):
+        cb_phase.flip("decode")
+        in_decode.append(threading.current_thread() in cb_phase._state["decoders"])
+        for uid in list(active):
+            active.pop(uid)["rqueue"].put(None)
+
+    rg._collect_pending_requests = collect_pending
+    rg._step = step
+    thread = threading.Thread(target=rg._run_impl, daemon=True)
+    thread.start()
+    try:
+        _request(rg, _GEN.GenerationArguments(max_tokens=1))
+        finished.set()
+        assert idle.wait(timeout=5)
+        assert in_decode == [True]
+        assert thread.is_alive() and not cb_phase._state["decoders"]
     finally:
         _stop(rg, thread)
 
