@@ -3,7 +3,11 @@ marking and per-thread caps, on a fake of mlx-kquant's caps.
 test_cb_phase_threads.py counts real command buffer commits."""
 
 import importlib
+import json
 import os
+import subprocess
+import sys
+import textwrap
 import threading
 from types import SimpleNamespace
 
@@ -319,6 +323,133 @@ def test_an_older_reply_that_ends_late_leaves_a_newer_reply_in_decode(
     assert _prefill_elsewhere(fake_kq) == cb_phase.beside_caps(_model(False))
     new.close()
     assert _prefill_elsewhere(fake_kq) == cb_phase.FINE
+
+
+# The cycle collector finalizes an abandoned reply on whichever thread it
+# runs on. Each scenario runs it on a thread that holds the decode lock, in
+# a process of its own, so a thread that waits on itself there hangs only
+# that process. A collection can start at any allocation; the scenarios
+# start one at a fixed point inside the locked section.
+_COLLECTED_IN_THE_LOCK = textwrap.dedent(
+    """
+    import gc
+    import json
+    import sys
+    import threading
+
+    import cb_fake
+    import gmlx.serve.cb_phase as cb_phase
+
+    cb_phase._state["kq"] = cb_fake.FakeCaps()
+    gc.disable()
+    finalized = []
+
+
+    def steps():
+        try:
+            yield from range(3)
+        finally:
+            finalized.append(True)
+
+
+    class Cycle:
+        def __init__(self, gen):
+            self.me, self.gen = self, gen
+
+
+    def beside():
+        # Another thread's reply is garbage in a cycle when a prefill's
+        # check for threads in decode runs the collector.
+        box, decoding, end = {}, threading.Event(), threading.Event()
+
+        def reply():
+            gen = cb_phase.phased_steps(steps())
+            next(gen)
+            box["cycle"] = Cycle(gen)
+            del gen
+            decoding.set()
+            end.wait(60)
+
+        threading.Thread(target=reply, daemon=True).start()
+        decoding.wait(60)
+        del box["cycle"]
+
+        class Collects:
+            def is_alive(self):
+                gc.collect()
+                return False
+
+        cb_phase._state["decoders"][Collects()] = 0
+        cb_phase.flip("prefill")
+        cb_phase.flip("prefill")       # its next step is alone
+        end.set()
+        return cb_phase._tl.caps == cb_phase.FINE
+
+
+    def own():
+        # One thread: reply 1 is garbage in a cycle when reply 2's first
+        # token enters decode and runs the collector.
+        class Collecting(dict):
+            armed = False
+
+            def __setitem__(self, key, value):
+                super().__setitem__(key, value)
+                if self.armed:
+                    self.armed = False
+                    gc.collect()
+
+        cb_phase._state["decoders"] = decoders = Collecting()
+        old = cb_phase.phased_steps(steps())
+        next(old)
+        Cycle(old)
+        del old
+        new = cb_phase.phased_steps(iter(range(3)))
+        decoders.armed = True
+        next(new)
+        seen = []
+
+        def prefill():
+            cb_phase.flip("prefill")
+            seen.append(cb_phase._tl.caps)
+
+        t = threading.Thread(target=prefill)
+        t.start()
+        t.join(30)
+        new.close()
+        return seen == [cb_phase.beside_caps(None)]   # reply 2 decodes on
+
+
+    after = {"beside": beside, "own": own}[sys.argv[1]]()
+    print(json.dumps({"finalized": finalized == [True], "after": after}))
+    """
+)
+
+
+@pytest.mark.parametrize("where", ["beside", "own"])
+def test_a_reply_the_collector_ends_inside_the_decode_lock_hangs_nothing(where):
+    """A reply finalized on a thread that holds the decode lock: a prefill
+    checking for threads in decode beside the reply's thread, or the
+    reply's own thread entering decode for its next reply. The flip
+    returns, and the reply's end holds at the next check: the prefill's
+    next step is alone, and the next reply stays in decode."""
+    import gmlx.serve.cb_phase as cb_phase
+
+    roots = [os.path.dirname(cb_fake.__file__),
+             os.path.dirname(os.path.dirname(os.path.dirname(cb_phase.__file__)))]
+    env = {k: v for k, v in os.environ.items() if k not in _HOLDS
+           and k not in ("GMLX_CB_FINE_DECODE", "GMLX_SPEC_CB_FINE")}
+    env["PYTHONPATH"] = os.pathsep.join(
+        roots + [p for p in [env.get("PYTHONPATH")] if p])
+    try:
+        out = subprocess.run(
+            [sys.executable, "-c", _COLLECTED_IN_THE_LOCK, where], env=env,
+            capture_output=True, text=True, timeout=30)
+    except subprocess.TimeoutExpired:
+        pytest.fail(f"{where}: the flip waited on the decode lock its own "
+                    "thread held")
+    assert out.returncode == 0, out.stderr
+    assert json.loads(out.stdout.strip().splitlines()[-1]) == {
+        "finalized": True, "after": True}
 
 
 def test_a_prefill_beside_a_decode_keeps_its_buffers_bounded(fake_kq):

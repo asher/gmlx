@@ -92,6 +92,7 @@ def phases(monkeypatch):
     monkeypatch.setitem(cb_phase._state, "lifted", False)
     monkeypatch.setitem(cb_phase._state, "pre_lift", None)
     monkeypatch.setitem(cb_phase._state, "decoders", {})
+    monkeypatch.setitem(cb_phase._state, "ended", [])
     monkeypatch.setattr(cb_phase, "FINE", PREFILL)
     monkeypatch.setattr(cb_phase, "STREAMED_PREFILL", PREFILL)
     monkeypatch.setattr(cb_phase, "RAM_DECODE", (HIGH, HIGH))

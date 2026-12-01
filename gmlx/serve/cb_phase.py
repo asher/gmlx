@@ -115,15 +115,22 @@ _UNSET = object()
 # Process-wide: the kq module, the CLI's lift, pre_lift, the global caps
 # end_lift sets back while a lift holds, decoders, each thread in its
 # decode phase with the generation of its entry, gen, the last generation
-# given, and epoch, a count of the changes to decoders.
+# given, epoch, a count of the changes to decoders, and ended, the decode
+# entries of the replies that ended, for the next holder of _DECODE_LOCK
+# to take out.
 _state: dict = {"kq": None, "lifted": False, "pre_lift": None,
-                "decoders": {}, "gen": 0, "epoch": 0}
+                "decoders": {}, "gen": 0, "epoch": 0, "ended": []}
 # The phase a hold records, which no engine flips to.
 _HOLD = "hold"
 # lift and end_lift on separate threads: the global write and pre_lift go
 # together.
 _LOCK = threading.Lock()
-# Guards decoders, gen and epoch: each read and change of them holds it.
+# Guards decoders, gen and epoch: every change to them, and every read of
+# decoders, holds it. A reply's end takes no lock. The cycle collector
+# finalizes an abandoned reply on whichever thread it runs on, which can
+# be one inside a locked section, and a thread that waited on the lock
+# there would wait on itself. The end appends to ended, and the next
+# holder takes it out.
 _DECODE_LOCK = threading.Lock()
 
 
@@ -180,6 +187,7 @@ def _in_decode(on: bool) -> None:
     take it out."""
     me = threading.current_thread()
     with _DECODE_LOCK:
+        _drain()
         decoders = _state["decoders"]
         if (me in decoders) == on:
             return
@@ -201,11 +209,19 @@ def _entry() -> tuple[threading.Thread, int] | None:
 
 
 def _end_decode(entry: tuple[threading.Thread, int]) -> None:
-    """Take a decode entry's thread out of its decode phase, unless the
-    thread entered it again since, under a newer generation."""
-    thread, gen = entry
-    with _DECODE_LOCK:
-        decoders = _state["decoders"]
+    """A reply's decode entry ended: record it for the next holder of
+    _DECODE_LOCK to take out. Takes no lock, so a collection inside a
+    locked section can run it."""
+    _state["ended"].append(entry)
+
+
+def _drain() -> None:
+    """Take each ended entry's thread out of its decode phase, unless the
+    thread entered it again since, under a newer generation. The caller
+    holds _DECODE_LOCK."""
+    ended, decoders = _state["ended"], _state["decoders"]
+    while ended:
+        thread, gen = ended.pop()
         if decoders.get(thread) == gen:
             del decoders[thread]
             _state["epoch"] += 1
@@ -217,6 +233,7 @@ def _beside_decode() -> tuple[bool, int]:
     dropped."""
     me = threading.current_thread()
     with _DECODE_LOCK:
+        _drain()
         decoders = _state["decoders"]
         dead = [t for t in decoders if not t.is_alive()]
         for t in dead:
@@ -576,7 +593,8 @@ def phased_steps(gen, model=None):
     runs before the caller goes on. Its end takes the thread out of the
     decode phase its first token put it in, whichever thread ends it. A
     thread that has entered its decode phase again since, for a newer
-    reply, stays in."""
+    reply, stays in. The end records the entry without a lock, and the
+    next flip, idle, hold or clear_thread on any thread takes it out."""
     flip("prefill", model)
     entry, first = None, True
     try:
