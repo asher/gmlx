@@ -262,6 +262,12 @@ class SegmentHost:
                         _log.warning("cluster: a job of layers %d-%d failed",
                                      self.spec.start, self.spec.end, exc_info=e)
                 finally:
+                    if not self.live:
+                        # No row of another Mac's request is in flight
+                        # here: the segment leaves its decode phase, as an
+                        # engine with none does, and a prefill beside it
+                        # goes back to its own caps.
+                        cb_phase.idle()
                     job.ended_ns = time.monotonic_ns()
                     job.done.set()
         finally:

@@ -631,8 +631,11 @@ Each segment is an entry of the follower's residency pool, of kind
 - One thread per segment, `gmlx-segment-<file>-<start>-<end>`, loads its
   layers, runs its ops in the order they arrive, and tears it down. An
   op's meta `phase` (`prefill` or `decode`) sets that thread's command
-  buffer caps through `cb_phase` before the op runs, so a segment never
-  changes the caps of this Mac's own engines.
+  buffer caps through `cb_phase` before the op runs. A decode op puts the
+  thread in its decode phase, as an engine's decode step does, so a
+  prefill of this Mac's own engines beside it takes the caps beside a
+  decode. The thread leaves its decode phase after an op that leaves the
+  segment no live cache, as an engine with no request in flight does.
 
 A segment is busy while its links hold live request caches, and no
 evictor takes a busy entry. Every handle is live except a prefix-cache
@@ -767,7 +770,8 @@ real loopback link and runs every cache op on its real caches.
 eviction order and the busy rule, `tests/serve/test_segment_drain.py` the
 drain and the wait for a draining entry, and
 `tests/serve/test_cb_phase_threads.py` counts the command buffer commits
-of a segment thread in decode beside an engine thread in prefill.
+of a segment thread in decode beside an engine thread in prefill, while
+a row is in flight on the segment and once its cache is freed.
 
 ## Prefix snapshots held for peers
 

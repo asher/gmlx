@@ -159,10 +159,13 @@ def test_a_prefill_beside_a_decoding_engine_commits_at_decode_granularity(phases
     assert commits() == split(GLOBAL)
 
 
-def test_a_segment_decoding_leaves_a_local_engines_prefill_caps(phases):
+def test_a_segment_with_a_row_in_flight_is_a_decode_beside_a_local_prefill(phases):
     """A segment another Mac placed here runs its ops on its own thread,
-    which flips its caps per op: its decode leaves this Mac's engine on
-    the prefill caps, during the op and after it."""
+    which flips its caps per op. While a row of that Mac's request is in
+    flight on it, a prefill here takes the caps beside a decode, during
+    the segment's decode op and after it. Once the row's cache is freed,
+    the segment leaves its decode phase, and the prefill's next step is
+    on its own caps. Each thread evaluates while the other waits."""
     from gmlx.cluster.host import SegmentHost, SegmentSpec
     from gmlx.cluster.segment import Segment
 
@@ -170,31 +173,42 @@ def test_a_segment_decoding_leaves_a_local_engines_prefill_caps(phases):
         path="/m.gguf", identity="ab" * 32, segment=Segment(2, 4, 4),
         model_type="llama", weight_bytes=0, kv_bytes=0,
         loader=lambda spec: (_Marked(False), None)))
-    held, done = threading.Barrier(2), threading.Barrier(2)
+    in_op, flipped, op_done, checked, freed = (threading.Event() for _ in range(5))
 
-    def in_segment():
-        held.wait(timeout=60)
-        seen = commits()
-        done.wait(timeout=60)
-        return seen
+    def decode():
+        host.live = 1               # the row's cache, which an earlier op made
+        in_op.set()
+        assert flipped.wait(timeout=60)
+        return commits()
+
+    def free():
+        host.live = 0               # the request ended and freed its cache
 
     def segment():
-        return host.call(in_segment, phase="decode")
+        seen = host.call(decode, phase="decode")
+        op_done.set()
+        assert checked.wait(timeout=60)
+        host.call(free)
+        freed.set()
+        return seen
 
     def engine():
-        phases.flip("prefill", _Marked(False))
-        held.wait(timeout=60)
-        seen = commits()
-        done.wait(timeout=60)
-        return seen, commits()
+        model, seen = _Marked(False), []
+        for wait, then in ((in_op, flipped), (op_done, checked), (freed, None)):
+            assert wait.wait(timeout=60)
+            phases.flip("prefill", model)
+            seen.append(commits())
+            if then is not None:
+                then.set()
+        return seen
 
     try:
         host.load()
-        seg_seen, (engine_seen, engine_after) = _threads(segment, engine)
+        seg_seen, engine_seen = _threads(segment, engine)
     finally:
         host.stop()
     assert seg_seen == ONE_BUFFER
-    assert engine_seen == engine_after == split(PREFILL)
+    assert engine_seen == [BESIDE, BESIDE, split(PREFILL)]
     assert commits() == split(GLOBAL)
 
 

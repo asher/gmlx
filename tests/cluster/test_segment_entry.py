@@ -234,6 +234,27 @@ def test_a_load_over_a_link_holds_real_caches_and_counts_the_live_ones(follower)
     assert stored in seg.segment.held
 
 
+def test_a_segment_is_in_its_decode_phase_only_while_a_row_is_in_flight(follower):
+    """A decode step on a segment puts its thread in its decode phase,
+    which sets the caps of a prefill beside it (``gmlx.serve.cb_phase``),
+    and the thread stays in it while a row's cache lives. Once the
+    request frees its rows, the thread leaves it."""
+    from gmlx.serve import cb_phase
+
+    f = follower
+    mid = _load(f).model
+    (seg,) = _segments(f.pool)
+    thread = seg.segment._thread
+    h = f.link.request(Op.CACHE_MAKE, model=mid, meta={"batch": False}).meta["handle"]
+    assert thread not in cb_phase._state["decoders"]
+    seg.segment.call(lambda: None, phase="decode")
+    f.link.request(Op.CACHE_FINALIZE, handle=h)
+    assert thread in cb_phase._state["decoders"]
+    f.link.queue_free(h)
+    assert f.link.stat().meta["segments"][0]["live"] == 0       # after the free
+    assert thread not in cb_phase._state["decoders"]
+
+
 def test_handles_of_another_link_are_stale_and_unknown_ones_not_found(follower):
     f = follower
     mid = _load(f).model
