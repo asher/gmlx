@@ -26,16 +26,16 @@ keep their own caps. GMLX_CB_PHASE=0, or the user's own
 MLX_MAX_OPS_PER_BUFFER or MLX_MAX_MB_PER_BUFFER, sets no thread caps in
 any phase.
 
-A prefill beside a decode takes the decode caps of its own model. A
-prefill on FINE starves a decode on another engine of the process:
-Dolphin 8B decoded at 3.02 tokens per second while Qwen3.8-27B prefilled
-8192 tokens on FINE, and at 7.65 with the prefill on 400 ops. So while
-another thread is in its decode phase, a thread's prefill flips to
-decode_caps(model), and each prefill step checks again: a prefill that
-started alone moves to the decode caps when a neighbor starts to decode,
-and back to FINE when the last one stops. A prefill alone keeps FINE.
-On the decode caps of a model in RAM a deep prefill chunk keeps more
-transients live, as it did when the caps were process-wide. A thread is
+A prefill beside a decode takes the decode ops count of its own model,
+with buffers of at most BESIDE_DECODE_MB (beside_caps). A prefill on FINE
+starves a decode on another engine of the process: Dolphin 8B decoded at
+3.02 tokens per second while Qwen3.8-27B prefilled 8192 tokens on FINE,
+and at 7.65 with the prefill on 400 ops. So while another thread is in
+its decode phase, a thread's prefill flips to beside_caps(model), and
+each prefill step checks again: a prefill that started alone moves to
+them when a neighbor starts to decode, and back to FINE when the last
+one stops. A prefill alone keeps FINE. The size cap keeps a deep chunk's
+transients near FINE's; with no size cap a deep prefill fails. A thread is
 in its decode phase from its decode flip until it flips to
 prefill, its engine goes idle (idle), its `gmlx run` or `gmlx chat`
 reply ends, it enters a hold, or it drops its caps (clear_thread).
@@ -43,7 +43,7 @@ reply ends, it enters a hold, or it drops its caps (clear_thread).
 What sets a thread's caps, and how each meets the threads in decode:
 
   flip("decode")      decode_caps(model); the thread is in decode
-  flip("prefill")     prefill_caps(model) alone, decode_caps(model) beside
+  flip("prefill")     prefill_caps(model) alone, beside_caps(model) beside
                       a thread in decode; checked again at each step
   idle                an engine with no request in flight leaves decode
   phased_steps        flips as the engine does; its end leaves decode
@@ -91,6 +91,12 @@ STREAMED_DECODE = FINE
 # V4.1 Flash served streamed, an 8k prompt on (400, 100000) wired 13 GiB
 # within a quarter second and left 5.4 GB of pages free.
 STREAMED_PREFILL = FINE
+# The buffer size cap, in MB, of a prefill beside a decode. A 32768-token
+# prefill of Qwen3.8-27B in RAM, in 2048-token chunks, peaked at 19.77 GiB
+# on FINE, 20.56 on (400, 128), 21.55 on (400, 256) and 23.95 on
+# (400, 512). On (400, 1024) and on RAM_DECODE it failed with a GPU
+# timeout (kIOGPUCommandBufferCallbackErrorTimeout).
+BESIDE_DECODE_MB = 128
 
 _FLAG = "_gmlx_cb_phase"
 _STREAMED_ATTR = "_gmlx_cb_streamed"
@@ -265,6 +271,13 @@ def spec_rounds(on: bool, model=None) -> None:
         _set(decode_caps(model), "decode", model)
 
 
+def beside_caps(model) -> tuple[int, int]:
+    """The caps of a prefill of ``model`` beside a decode: the ops count
+    of decode_caps(model), with buffers of at most BESIDE_DECODE_MB."""
+    ops, mb = decode_caps(model)
+    return ops, min(mb, BESIDE_DECODE_MB)
+
+
 def prefill_caps(model) -> tuple[int, int]:
     """The prefill caps for ``model``: STREAMED_PREFILL when its experts
     stream from the drive, FINE otherwise."""
@@ -341,7 +354,7 @@ def _live() -> bool:
 
 def flip(phase: str, model=None) -> None:
     """Set this thread's caps for ``phase``: decode_caps(model) for
-    decode, and for prefill prefill_caps(model), or decode_caps(model)
+    decode, and for prefill prefill_caps(model), or beside_caps(model)
     while another thread is in its decode phase. A decode flip puts the
     thread in its decode phase, outside a hold, and a prefill flip takes
     it out. A repeat of the last phase for the last model returns at once,
@@ -361,7 +374,7 @@ def flip(phase: str, model=None) -> None:
         return
     beside, epoch = _beside_decode()
     if beside:
-        _set(decode_caps(model), phase, model)
+        _set(beside_caps(model), phase, model)
     else:
         _set(prefill_caps(model), phase, model, epoch)
 

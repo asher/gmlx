@@ -286,6 +286,34 @@ def test_phased_steps_close_closes_wrapped_generator(fake_kq):
     assert events == ["inner closed"]
 
 
+def test_a_prefill_beside_a_decode_keeps_its_buffers_bounded(fake_kq):
+    """Beside another engine's decode, a prefill of a model in RAM takes
+    the decode ops count with buffers of at most BESIDE_DECODE_MB; with no
+    size cap a deep prefill failed with a GPU timeout."""
+    import gmlx.serve.cb_phase as cb_phase
+
+    decoding, done = threading.Event(), threading.Event()
+
+    def engine():
+        cb_phase.flip("decode", _model(False))
+        decoding.set()
+        done.wait(timeout=60)
+        cb_phase.clear_thread()
+
+    other = threading.Thread(target=engine)
+    other.start()
+    try:
+        assert decoding.wait(timeout=60)
+        cb_phase.flip("prefill", _model(False))
+        assert fake_kq.writes == [cb_phase.RAM_DECODE,
+                                  (cb_phase.RAM_DECODE[0],
+                                   cb_phase.BESIDE_DECODE_MB)]
+    finally:
+        done.set()
+        other.join(timeout=60)
+        cb_phase.clear_thread()
+
+
 def test_install_steps_wraps_generate_step_once(monkeypatch, fake_kq):
     lmgen = importlib.import_module("gmlx._vendor.mlx_lm.generate")
     spec = importlib.import_module("gmlx.spec.speculative")
