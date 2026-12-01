@@ -306,32 +306,38 @@ listener on the bridge. A port another process holds leaves the cluster
 off in this one, with one line, and a `ServeNode` whose `reason()` says
 why. While `gmlx cluster pair` waits for its code, it notes its pid,
 when that process started, and the code's expiry in `pair-port-N.json`
-(`ClusterHome.hold_port`). It writes the note before it binds the port,
-so a server that starts between the two waits, and takes the note back
-once the port stays shut or it has stopped listening; on `--port 0` the
-note follows the bind, which names the port. It never writes over the
-live note of another command. When the port's holder is such a command
-(`pairing_holds`: its pid alive and started when the note says, so a
-process that got the pid since is not it, and the code not past its
-expiry by more than `PORT_HOLD_GRACE_S`, 10 s), the node waits for the
-port: a thread (`gmlx-cluster-port`) tries it again every `RETRY_S`
-(5 s), and once it binds, the node hands the pool its `Splits` and
-advertises, as a start that bound at once does. Its retries look up no
-address before the port is theirs. Once no pairing holds the port, the
-server binds once more, as the pairing may have freed the port between
-the bind and the look at its note; when that fails too, the thread logs
-one line and ends, the hosting closes as at the shutdown, and the
-cluster stays off in this process (`off`). A holder that is no pairing,
-such as another server, gives a node that is off at once, after that
-one more bind, with no thread and its hosting closed: a server that
-waited could take the port of one that restarts, between its stop and
-its start. The shutdown ends the thread, and waits for it only until it
-no longer starts or stops the listener: the bridge lookup and the
-advert after a bind run outside the node's lock, and an advert made
-once the node stopped is stopped there. The routes, and the metrics,
-report such a node as `enabled` false, its `reason`, and `waiting`
-while it tries the port. The
-listener reads the bridge's addresses when it binds, so a cable
+(`ClusterHome.hold_port`). Its first bind of the port comes after the
+note, so a server that starts between the two waits, and a port that
+stays shut takes the note back. The note follows the bind on `--port 0`,
+which names the port, and when another command's live note is there:
+that note stays unless the bind succeeds. A handed pairing that retries
+the port every half second while a running server holds it writes the
+note only once the port is its own, so no note comes and goes on each
+try. Once the port is the command's, its note replaces any other, and
+it takes the note back once it has stopped listening. When the port's
+holder is such a command (`pairing_holds`: its pid alive and started
+when the note says, so a process that got the pid since is not it, and
+the code not past its expiry by more than `PORT_HOLD_GRACE_S`, 10 s),
+the node waits for the port: a thread (`gmlx-cluster-port`) tries it
+again every `RETRY_S` (5 s), and once it binds, the node hands the pool
+its `Splits` and advertises, as a start that bound at once does. Its
+retries look up no address before the port is theirs. Once no pairing
+holds the port, the server binds once more, as the pairing may have
+freed the port between the bind and the look at its note; when that
+fails too, the thread logs one line and ends, the hosting closes as at
+the shutdown, and the cluster stays off in this process (`off`). A
+holder that is no pairing, such as another server, gives a node that is
+off at once, after that one more bind, with no thread and its hosting
+closed: a server that waited could take the port of one that restarts,
+between its stop and its start. The shutdown ends the thread, and waits
+for it only until it no longer starts or stops the listener: the bridge
+lookup and the advert after a bind run outside the node's lock, and an
+advert made once the node stopped is stopped there. A bind of the thread
+still holds a shutdown, with the bridge lookup that `Listener.start`
+runs once a bind on the addresses it reused succeeds, up to that
+lookup's 10 s timeout. The routes, and the metrics, report such a node
+as `enabled` false, its `reason`, and `waiting` while it tries the port.
+The listener reads the bridge's addresses when it binds, so a cable
 connected after that is not listened on until the server restarts. A
 LOAD's file is looked for by name in
 `push_dir`, each `model_dirs` entry and the folder of each configured
