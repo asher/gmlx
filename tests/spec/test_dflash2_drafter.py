@@ -778,9 +778,10 @@ def test_a_block_the_logs_record_is_not_cut():
     assert len(logged.pq) == len(logged.top2) == cut.shape[1]
 
 
-def _walk_rows(dtype, rows=7, seed=11):
+def _walk_rows(dtype, rows=7, seed=11, cap=0.0):
     mx.random.seed(seed)
-    drafter = _drafter(top_k=8)
+    drafter = _drafter(top_k=8, final_logit_softcapping=cap or None,
+                       selector_softcap_post=bool(cap))
     H, V = _tcfg().hidden_size, _tcfg().vocab_size
     hidden = mx.random.normal((rows, H)).astype(dtype)
     logits = (mx.random.normal((rows, V)) * 4).astype(dtype)
@@ -795,11 +796,12 @@ def _path_rows(first, edges, sel):
 @_NEEDS_GPU
 @pytest.mark.parametrize("dtype", [mx.bfloat16, mx.float32])
 @pytest.mark.parametrize("floor", [0.5, 0.0])
-def test_lattice_walk_takes_the_argmax_path_of_the_lattice(dtype, floor):
+@pytest.mark.parametrize("cap", [0.0, 3.0])
+def test_lattice_walk_takes_the_argmax_path_of_the_lattice(dtype, floor, cap):
     """The walk that scores its own lattice rows takes the argmax path of
     the lattice the two-step form builds, with its pick log-probabilities
-    and row cut."""
-    sel, hidden, logits, anchor = _walk_rows(dtype)
+    and row cut, with the scores softcapped or not."""
+    sel, hidden, logits, anchor = _walk_rows(dtype, cap=cap)
     fused = sel.walk(hidden, logits, anchor, None, floor)
     if fused is None:
         pytest.skip("no Metal kernels on this device")
@@ -819,6 +821,21 @@ def test_lattice_walk_takes_the_argmax_path_of_the_lattice(dtype, floor):
     assert int(keep.item()) == want_keep
     if dtype == mx.bfloat16:
         assert cols.tolist() == dd.greedy_path(first, edges).tolist()
+
+
+@_NEEDS_GPU
+def test_score_softcap_caps_the_logit_plus_pair_term():
+    """With the softcap after the correction the lattice is the capped sum
+    of the raw logit and the pair term."""
+    sel, hidden, logits, anchor = _walk_rows(mx.float32, cap=3.0)
+    raw = _walk_rows(mx.float32)[0]
+    raw.update(sel.parameters())
+    cands, first, edges = sel.lattice(hidden, logits, anchor)
+    c0, f0, e0 = raw.lattice(hidden, logits, anchor)
+    assert cands.tolist() == c0.tolist()
+    assert np.allclose(np.array(first), np.array(mx.tanh(f0 / 3.0) * 3.0), atol=1e-5)
+    assert np.allclose(np.array(edges), np.array(mx.tanh(e0 / 3.0) * 3.0), atol=1e-5)
+    assert float(mx.abs(first).max().item()) <= 3.0
 
 
 @_NEEDS_GPU
@@ -1718,3 +1735,26 @@ def test_the_target_prices_the_capture_while_the_drafter_lives():
     gc.collect()
     assert pd.drafter_held_bytes(target, 100) == 0
     assert pd.drafter_held_bytes(SimpleNamespace(), 100) == 0
+
+
+def test_padded_head_columns_never_reach_the_selector():
+    """A target head that pads past vocab_size (Inkling 2) loses its padded
+    columns, whole or with a skipped id range taken out."""
+    V = _tcfg().vocab_size
+    drafter = _drafter(padded_vocab_size=V + 6)
+    assert drafter._unpad(mx.zeros((2, V + 6))).shape == (2, V)
+    assert drafter._unpad(mx.zeros((2, V + 6 - 32))).shape == (2, V - 32)
+    assert _drafter()._unpad(mx.zeros((2, V))).shape == (2, V)
+
+
+def test_a_token_norm_norms_the_block_embeddings_before_the_scale():
+    drafter = _drafter(token_norm=True)
+    V, H = _tcfg().vocab_size, _tcfg().hidden_size
+    mx.random.seed(14)
+    drafter.embed_tokens = nn.Embedding(V, H)
+    drafter.embed_scale = 2.0
+    drafter.token_norm.weight = mx.random.normal((H,))
+    toks = mx.array([[3, 5, 9]])
+    want = mx.fast.rms_norm(drafter.embed_tokens(toks), drafter.token_norm.weight,
+                            drafter.config.rms_norm_eps) * 2.0
+    assert mx.allclose(drafter._embed_input_tokens(toks), want).item()

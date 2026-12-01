@@ -265,7 +265,7 @@ NATIVE_ASR_ENCODER_ARCHES = frozenset({"pee"})
 # pair one.
 DFLASH_CONTAINER_TARGETS = {
     "dflash2": ("qwen3_5", "qwen3_5_text", "muse_glimmer", "ricursive",
-                "qwen4_exp"),
+                "qwen4_exp", "inkling2"),
     "dflash_dspark": ("qwen3_5", "qwen3_5_text", "qwen3_5_moe",
                       "qwen3_5_moe_text"),
     "dflash": ("muse_glimmer", "gemma4_text"),
