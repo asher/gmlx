@@ -44,7 +44,7 @@ adhere to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   batched decode of 2 to 8 streams takes the same faster indexer path.
 - `gmlx pull inkling-2-mini` downloads the DFlash 2 drafter in place of the
   DSpark one, and serve pairs DFlash 2 when both are on disk: replies come faster.
-- Requires mlx-kquant 0.5.16.
+- Requires mlx-kquant 0.5.17.
 
 ### Fixed
 
