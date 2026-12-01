@@ -584,6 +584,17 @@ def _isolated_comfyui_record(_isolated_root, monkeypatch):
 
 
 @pytest.fixture(autouse=True)
+def _isolated_cluster_env(monkeypatch):
+    # GMLX_CLUSTER=0 in the caller's shell turns the cluster off in every
+    # process the suite starts; the other two let nodes with different
+    # gmlx source link and append every stage to a CSV file. Each test
+    # starts with all three unset, and so do the children it starts. A
+    # test that wants one sets it itself.
+    for k in ("GMLX_CLUSTER", "GMLX_CLUSTER_ALLOW_SKEW", "GMLX_CLUSTER_LOG"):
+        monkeypatch.delenv(k, raising=False)
+
+
+@pytest.fixture(autouse=True)
 def _isolated_share_history(monkeypatch):
     # Launch keeps its share history under ~/.local/share whatever
     # XDG_DATA_HOME says, and most tests keep the real home folder. Here it
