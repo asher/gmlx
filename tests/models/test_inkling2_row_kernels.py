@@ -505,3 +505,59 @@ def test_the_fused_attention_gradient_comes_from_the_ops_path():
                                                     True, D ** -0.5))
     for g, w in zip(got, want):
         np.testing.assert_allclose(_f32(g), _f32(w), rtol=1e-5, atol=1e-6)
+
+
+def _wide_layers():
+    """A sliding and a full layer at D 256, where the fused depth mix and
+    norm applies, with random parameters."""
+    from mlx.utils import tree_flatten, tree_unflatten
+
+    args = M.ModelArgs(
+        model_type="inkling2", hidden_size=256, num_hidden_layers=3,
+        num_attention_heads=4, num_key_value_heads=2, head_dim=32,
+        vocab_size=64, unpadded_vocab_size=64,
+        layer_types=[M.SLIDING, M.SLIDING, M.FULL], sliding_window=16,
+        rel_length=4, rel_extent=16, attn_res_block_size=2, num_experts=8,
+        num_experts_per_tok=2, moe_intermediate_size=32)
+    mx.random.seed(15)
+    layers = []
+    for i in (1, 2):
+        layer = M.Layer(args, i)
+        params = [(k, mx.random.normal(v.shape) * 0.1 + (1.0 if "norm" in k else 0.0))
+                  for k, v in tree_flatten(layer.parameters())]
+        layer.update(tree_unflatten(params))
+        layers.append(layer)
+    return layers
+
+
+@pytest.mark.parametrize("L", [1, 3])
+def test_the_layer_call_sites_give_the_same_bits_fused_or_not(L, monkeypatch):
+    """attn_inputs and tail of a sliding and a full layer at a width where
+    the fused mix and norm runs: the same outputs with it on and off."""
+    calls = []
+    real = row_kernels.mix_norm
+
+    def spy(*args, **kw):
+        calls.append(1)
+        return real(*args, **kw)
+
+    monkeypatch.setattr(row_kernels, "mix_norm", spy)
+    mx.random.seed(16)
+    h = mx.random.normal((1, L, 256)).astype(mx.bfloat16)
+    blocks = [M._rms(mx.random.normal((1, L, 256))) for _ in range(3)]
+    positions = mx.arange(5, 5 + L)[None]
+    for layer in _wide_layers():
+        outs = {}
+        for on in (True, False):
+            monkeypatch.setattr(M, "_MIX_NORM", on)
+            n0 = len(calls)
+            q, k, v, r, sink, gate = layer.attn_inputs(
+                h, list(blocks), None, None, positions, None, None)
+            att = mx.random.normal(q.shape, key=mx.random.key(17)).astype(q.dtype)
+            out = layer.tail(h, 1, list(blocks), att, gate, None, None, None,
+                             None)
+            outs[on] = [q, k, v, r, sink, gate, out]
+            mx.eval(outs[on])
+            assert (len(calls) > n0) == on
+        for x, y in zip(outs[True], outs[False]):
+            assert x.shape == y.shape and mx.array_equal(x, y).item()

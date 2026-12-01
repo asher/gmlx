@@ -1758,3 +1758,50 @@ def test_a_token_norm_norms_the_block_embeddings_before_the_scale():
     want = mx.fast.rms_norm(drafter.embed_tokens(toks), drafter.token_norm.weight,
                             drafter.config.rms_norm_eps) * 2.0
     assert mx.allclose(drafter._embed_input_tokens(toks), want).item()
+
+
+@_NEEDS_GPU
+@pytest.mark.parametrize("subset", [True, False])
+def test_a_padded_head_drafts_raw_unpadded_logits_with_the_score_softcap(
+        monkeypatch, subset):
+    """Inkling 2's head pads past vocab_size and its drafter softcaps the
+    selector's scores, not the logits. The padded rows score highest here,
+    yet every draft is a real id, and the selector sees the raw head
+    logits without the padded columns (with the skipped ids taken out when
+    the head skip is on)."""
+    lm = _target()
+    V, H = int(_tcfg().vocab_size), int(_tcfg().hidden_size)
+    monkeypatch.setattr(dd, "_HEAD_BLOCK", 8)
+    monkeypatch.setattr(dd, "_HEAD_SUBSET", subset)
+    monkeypatch.setattr(dd, "_LATTICE_WALK", False)
+    drafter = _drafter(lm, window=8, padded_vocab_size=V + 6,
+                       final_logit_softcapping=3.0, selector_softcap_post=True)
+    _inject(drafter, 12, seed=1)
+    dd._open_ring(drafter._cache, V, list(range(16)))
+    mx.random.seed(5)
+    head = nn.Linear(H, V + 6, bias=True)
+    head.weight = mx.random.normal((V + 6, H)) * 0.1
+    head.bias = mx.concatenate([mx.zeros((V,)), mx.full((6,), 100.0)])
+    drafter.lm_head = head
+    sel, seen = drafter.candidate_selector, []
+    real_lattice = sel.lattice
+
+    def lattice(hidden, logits, anchor, skip=None):
+        seen.append((hidden, logits, anchor, skip))
+        return real_lattice(hidden, logits, anchor, skip)
+
+    monkeypatch.setattr(sel, "lattice", lattice)
+    toks = drafter.draft_block(3, None, None, BLOCK, None, greedy=True)
+    mx.eval(toks)
+    assert all(0 <= t < V for t in toks.tolist()[0])
+    hidden, logits, anchor, skip = seen[-1]
+    assert (skip is not None) == subset
+    raw = np.array(head(hidden).astype(mx.float32))[:, :V]
+    if skip is not None:
+        raw = np.concatenate([raw[:, :skip[0]], raw[:, skip[1]:]], axis=1)
+    assert logits.shape == raw.shape
+    np.testing.assert_allclose(np.array(logits.astype(mx.float32)), raw,
+                               rtol=1e-5, atol=1e-5)
+    cands, first, edges = real_lattice(hidden, mx.array(raw), anchor, skip)
+    assert float(mx.abs(first).max().item()) <= 3.0
+    assert toks.tolist()[0] == greedy_walk(cands, first, edges).tolist()
