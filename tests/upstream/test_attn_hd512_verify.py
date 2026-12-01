@@ -384,28 +384,52 @@ def _on_the_cpu():
         mx.set_default_device(prev)
 
 
-@pytest.mark.parametrize("hq,hkv,hd,kL,sinks", [
-    (32, 8, 128, 4096, False),   # a group of 4 from its floor
-    (32, 4, 128, 1024, False),   # a group of 8 from its floor
-    (64, 8, 64, 4096, True),     # head dim 64 with sinks, as gpt-oss
-], ids=["hd128-g4", "hd128-g8", "hd64-sinks"])
+@pytest.mark.parametrize("hq,hkv,hd,qL,kL,sinks,route", [
+    # a group of 4 from its floor
+    (32, 8, 128, 1, 4096, False, "gqa_decode"),
+    # a group of 8 from its floor
+    (32, 4, 128, 1, 1024, False, "gqa_decode"),
+    # head dim 64 with sinks, as gpt-oss
+    (64, 8, 64, 1, 4096, True, "gqa_decode"),
+    # a Gemma 4 global layer at 16/2, as the 26B
+    (16, 2, 512, 1, 1024, False, "sdpa_vector"),
+    # head dim 256 at a group of 16, as Qwen3.5 122B, from the fa floor
+    (32, 2, 256, 1, 32768, False, "fa_decode"),
+    # a head dim 128 verify of 4 tokens at a group of 16
+    (32, 2, 128, 4, 1024, False, "fa_verify"),
+], ids=["hd128-g4", "hd128-g8", "hd64-sinks", "hd512-vector",
+        "hd256-fa-decode", "hd128-fa-verify"])
 def test_a_decode_on_the_cpu_device_takes_no_kq_route(
-        hq, hkv, hd, kL, sinks, _hd128_floors, monkeypatch):
+        hq, hkv, hd, qL, kL, sinks, route, _hd128_floors, monkeypatch):
     """The kq ops have no CPU kernel and refuse a CPU stream only at eval,
-    past the wrapper's fallback. A decode step on the CPU device goes to
-    stock and evaluates."""
+    past the wrapper's fallback. A decode or verify step that takes a kq
+    route on the GPU goes to stock on the CPU device and evaluates."""
     monkeypatch.setattr(attn_hd512, "_orig_sdpa", _stock_sdpa())
     monkeypatch.setattr(attn_hd512, "_GQA_MIN_KV", 4096)
-    with _on_the_cpu():
+    monkeypatch.setattr(attn_hd512, "_GQA_MIN_KV_512", 0)
+    monkeypatch.setattr(attn_hd512, "_GQA_HD256", False)
+    monkeypatch.setattr(attn_hd512, "_FA_DECODE_MIN_KV", 32768)
+    mask = "causal" if qL > 1 else None
+
+    def call():
         kq_, kk, kv_ = mx.random.split(mx.random.key(hq + hd + kL), 3)
-        q = mx.random.normal((1, hq, 1, hd), key=kq_).astype(mx.bfloat16)
+        q = mx.random.normal((1, hq, qL, hd), key=kq_).astype(mx.bfloat16)
         k = mx.random.normal((1, hkv, kL, hd), key=kk).astype(mx.bfloat16)
         v = mx.random.normal((1, hkv, kL, hd), key=kv_).astype(mx.bfloat16)
         kw = {"sinks": mx.zeros((hq,), dtype=mx.bfloat16)} if sinks else {}
-        out, grew = _routed(q, k, v, None, **kw)
+        out, grew = _routed(q, k, v, mask, **kw)
         mx.eval(out)
+        return out, [name.split("(")[0] for name in grew]
+
+    if mx.default_device() == mx.Device(mx.gpu):
+        # The same call on the GPU takes the named route, so the call on
+        # the CPU below meets the device check, not the route table.
+        _, grew = call()
+        assert grew == [route], grew
+    with _on_the_cpu():
+        out, grew = call()
     assert grew == ["stock"], grew
-    assert out.shape == (1, hq, 1, hd)
+    assert out.shape == (1, hq, qL, hd)
 
 
 def test_gqa_decode_hd128_group_10_needs_the_wide_probe(monkeypatch):
