@@ -294,22 +294,68 @@ def test_gqa_decode_hd512_eligibility(monkeypatch):
     assert not _gqa_elig(16, 1, 65536)
 
 
+def _unmasked_elig(hq, hkv, kL, b=1):
+    return attn_hd512._gqa_decode_eligible(
+        mx.zeros((b, hq, 1, 128), dtype=mx.bfloat16),
+        mx.zeros((b, hkv, kL, 128), dtype=mx.bfloat16),
+        mx.zeros((b, hkv, kL, 128), dtype=mx.bfloat16), None)
+
+
 def test_gqa_decode_hd128_routes_flint_from_the_floor(monkeypatch):
     # With no mask, one row with a group of 8 at head_dim 128 takes
-    # kq.sdpa_decode_gqa at and above GMLX_GQA_SDPA_MINKV128; a group of 4
-    # and a batch stay stock.
+    # kq.sdpa_decode_gqa at and above GMLX_GQA_SDPA_MINKV128; a batch stays
+    # stock.
     monkeypatch.setattr(attn_hd512, "_GQA_MIN_KV_128", 1024)
+    monkeypatch.setattr(attn_hd512, "_GQA_MIN_KV_128_MASK", 4096)
 
-    def elig(hq, hkv, kL, b=1):
-        return attn_hd512._gqa_decode_eligible(
-            mx.zeros((b, hq, 1, 128), dtype=mx.bfloat16),
-            mx.zeros((b, hkv, kL, 128), dtype=mx.bfloat16),
-            mx.zeros((b, hkv, kL, 128), dtype=mx.bfloat16), None)
+    assert _unmasked_elig(32, 4, 1024)
+    assert not _unmasked_elig(32, 4, 1023)
+    assert not _unmasked_elig(32, 4, 65536, b=2)
 
-    assert elig(32, 4, 1024)
-    assert not elig(32, 4, 1023)
-    assert not elig(32, 8, 65536)
-    assert not elig(32, 4, 65536, b=2)
+
+# Query and KV heads at GQA groups 2 to 7, in order; the Llama 3 class 32/8
+# is a group of 4.
+_GROUPS_2_TO_7 = [(32, 16), (24, 8), (32, 8), (40, 8), (48, 8), (56, 8)]
+
+
+@pytest.mark.parametrize("hq,hkv", _GROUPS_2_TO_7)
+def test_one_unmasked_hd128_row_at_a_group_of_2_to_7_takes_the_kernel_from_its_floor(
+        hq, hkv, monkeypatch):
+    # With no mask, as a single-stream decode on a plain KV cache passes,
+    # one row at a group of 2 to 7 takes kq.sdpa_decode_gqa from
+    # GMLX_GQA_SDPA_MINKV128_MASK keys, not from GMLX_GQA_SDPA_MINKV128. A
+    # batch with no mask stays stock.
+    monkeypatch.setattr(attn_hd512, "_GQA_MIN_KV_128", 1024)
+    monkeypatch.setattr(attn_hd512, "_GQA_MIN_KV_128_MASK", 4096)
+
+    assert _unmasked_elig(hq, hkv, 4096)
+    assert _unmasked_elig(hq, hkv, 67000)
+    assert not _unmasked_elig(hq, hkv, 4095)
+    assert not _unmasked_elig(hq, hkv, 1024)
+    assert not _unmasked_elig(hq, hkv, 67000, b=2)
+
+
+@pytest.mark.skipif(bool(os.environ.get("KQUANT_FORCE_CPU")),
+                    reason="mlx_kquant.sdpa_decode_gqa runs on the Metal device")
+@pytest.mark.parametrize("kL", [4096, 17000])
+@pytest.mark.parametrize("hq,hkv", _GROUPS_2_TO_7)
+def test_one_unmasked_hd128_row_at_a_group_of_2_to_7_matches_stock(
+        hq, hkv, kL, monkeypatch):
+    """A single-stream decode step at a group of 2 to 7 takes the kernel
+    and matches stock SDPA."""
+    stock = _stock_sdpa()
+    monkeypatch.setattr(attn_hd512, "_orig_sdpa", stock)
+    monkeypatch.setattr(attn_hd512, "_GQA_MIN_KV_128_MASK", 4096)
+    kq_, kk, kv_ = mx.random.split(mx.random.key(hq * 31 + hkv * 7 + kL), 3)
+    q = mx.random.normal((1, hq, 1, 128), key=kq_).astype(mx.bfloat16)
+    k = mx.random.normal((1, hkv, kL, 128), key=kk).astype(mx.bfloat16)
+    v = mx.random.normal((1, hkv, kL, 128), key=kv_).astype(mx.bfloat16)
+    mx.eval(q, k, v)
+    out, grew = _routed(q, k, v, None)
+    assert grew == ["gqa_decode"], grew
+    want = stock(q, k, v, scale=128**-0.5, mask=None)
+    err = mx.abs(out.astype(mx.float32) - want.astype(mx.float32)).max().item()
+    assert err < 2e-2, f"{hq}/{hkv} kL={kL} err={err}"
 
 
 def test_gqa_decode_hd128_group_10_needs_the_wide_probe(monkeypatch):

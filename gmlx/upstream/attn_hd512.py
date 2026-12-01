@@ -36,12 +36,15 @@ once the KV is deep enough. head_dim 64 (e.g. gpt-oss full-attn layers) engages
 at GMLX_GQA_SDPA_MINKV (default 4096): stock MLX's fused vector path
 plateaus near 37% of read-once bandwidth at long KV; the kq kernel's coarse
 contiguous splits + GQA-shared K/V tile staging reach ~55-60% (1.3-1.6x per
-call from 16k up). head_dim 128 with a group of 8 at batch 1 (Flint) engages
-from GMLX_GQA_SDPA_MINKV128 keys (default 1024). A head_dim 128 decode
+call from 16k up). One head_dim 128 row with no mask engages at a group of
+2 to 8 or 10: a group of 8 or 10 (Flint, Ripple) from GMLX_GQA_SDPA_MINKV128
+keys (default 1024), a group of 2 to 7 (Llama 3 class 32/8 is 4) from
+GMLX_GQA_SDPA_MINKV128_MASK keys (default 4096). A head_dim 128 decode
 under a batch cache's decode mask, at a group of 2 to 8 or 10 and any batch,
 takes it with the row starts the cache recorded for the mask, from
-GMLX_GQA_SDPA_MINKV128_MASK keys (default 4096). head_dim 512 (gemma-4
-global layers) engages from GMLX_GQA_SDPA_MINKV512 keys. On NAX GPUs with
+GMLX_GQA_SDPA_MINKV128_MASK keys, or from GMLX_GQA_SDPA_MINKV128 at one row
+with a group of 8 or 10. A batch with no mask stays stock. head_dim 512
+(gemma-4 global layers) engages from GMLX_GQA_SDPA_MINKV512 keys. On NAX GPUs with
 mlx-kquant 0.4.15 or later the op runs its hd512 pass on the matrix units,
 and every layout with a group of 2 to 8 takes it once KV heads x batch x
 keys reaches 3072 (768 keys at 4 KV heads, 3072 at 1). Elsewhere layouts with 4 or more KV heads,
@@ -136,8 +139,18 @@ _HD256_VERIFY = env_bool("GMLX_HD256_VERIFY", True)
 # routes one row with a group of 8 (Flint, 32 query and 4 KV heads) or 10
 # (Ripple, 80/8) from GMLX_GQA_SDPA_MINKV128 keys: chained per call against
 # stock with no mask, 1.07-1.13x from 1k keys at 8, 1.01-1.12x to 16k and
-# 1.09-1.14x at 64-128k at 10. With no mask a group of 4 (llama3-class,
-# 32/8) stays on stock, which matched or beat the kernel from 2k to 110k.
+# 1.09-1.14x at 64-128k at 10. One row with no mask at a group of 2 to 7
+# takes it from GMLX_GQA_SDPA_MINKV128_MASK keys. Timed in a serial chain on
+# mlx 0.32.5, each query the previous call's output as in a decode step, the
+# kernel against stock at 4096 keys: 0.0563 against 0.0577 ms at 32/16,
+# 0.0373 against 0.0375 at 24/8, 0.0409 against 0.0409 at 32/8 (Llama 3
+# class), 0.040 to 0.046 against 0.047 to 0.067 at groups 5 to 7; at 67000
+# keys 0.961 against 1.032, 0.509 against 0.622, 0.507 against 0.575, and
+# 0.511 to 0.518 against 0.678 to 0.711. At 2048 keys stock matched the
+# kernel at 32/8 and beat it at 24/8 (0.0280 against 0.0295). Stock at 32/8
+# and 67000 keys took 0.575 ms a call on mlx 0.32.5 against 0.530 on 0.32.3.
+# Calls with no data dependency overlap on the GPU and hide that gap, so a
+# timing of this route chains each query on the previous output.
 # Served decode passes the batch cache's bool mask, one row included, and
 # mlx 0.32.5's two-pass vector kernel reads the mask inside its key loop
 # (mlx #4596). Per call (pipelined) at 32/8 on 0.32.5, the kernel with the
@@ -558,8 +571,9 @@ def _gqa_decode_eligible(q, k, v, mask):
                   else _GQA_MIN_KV_128_MASK)
     elif hd == 64:
         min_kv = _GQA_MIN_KV
-    elif hd == 128 and q.shape[0] == 1 and group in _GQA_GROUPS_128:
-        min_kv = _GQA_MIN_KV_128
+    elif hd == 128 and q.shape[0] == 1 and group in _GQA_MASK_GROUPS_128:
+        min_kv = (_GQA_MIN_KV_128 if group in _GQA_GROUPS_128
+                  else _GQA_MIN_KV_128_MASK)
     elif hd == 256 and _GQA_HD256:
         min_kv = _GQA_MIN_KV_256
     elif hd == 512 and (_GQA_NAX512 or (kv_heads >= 2 and (
