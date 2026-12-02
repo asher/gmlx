@@ -13,8 +13,8 @@ adhere to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   `gmlx train` or llama.cpp.
 - Hy4 drafts with Tencent's DFly2 drafter, from `--draft-gguf` or the
   model's folder, when the drafter fits beside the experts in memory.
-- Hy4-flash drafts with its DFly2 drafter from `--draft-gguf`, or from its
-  folder in `gmlx serve`, which decodes code output about a third faster.
+- Hy4-flash drafts with its DFly2 drafter, from `--draft-gguf` or the
+  model's folder, which decodes code output about a third faster.
 - A model's `tables` key picks where its lookup tables live: `memory` holds
   them when the model fits, `disk` reads them from the GGUF.
 

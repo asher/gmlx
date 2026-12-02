@@ -117,8 +117,9 @@ _L0_AFTER_FIRST = env_bool("GMLX_SPEC_L0_AFTER_FIRST", True)
 # them. Off: it runs after that wait and waits for its copies.
 _CKPT_ASYNC = env_bool("GMLX_SPEC_CKPT_ASYNC", False)
 
-# GMLX_SPEC_QUIET_CHUNKS=0: every prefill chunk waits for its forward, as
-# before quiet chunks were submitted without a wait.
+# GMLX_SPEC_QUIET_CHUNKS=0: a chunk with no checkpoint, row end, last
+# column or drafter seed waits for its forward too, as before quiet chunks
+# were submitted without a wait. No effect with GMLX_SPEC_CKPT_ASYNC=1.
 _QUIET_CHUNKS = env_bool("GMLX_SPEC_QUIET_CHUNKS", True)
 
 # GMLX_SPEC_SKIP_UNREAD_HIDDEN=0: a drafter that keeps only the newest

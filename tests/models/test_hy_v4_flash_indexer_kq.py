@@ -212,9 +212,7 @@ def test_a_verify_block_takes_its_head_weights_in_fp32(monkeypatch, dtype):
 def _routed(monkeypatch, dtype, limit, length, offset):
     """The selection of one call of ``length`` rows at ``offset`` with the
     decode-width route taken up to ``limit`` rows (None: the module's
-    limit), and which routes ran."""
-    if limit is not None:
-        monkeypatch.setattr(flash, "_IDX_KQ_MAX_L", limit)
+    limit), and which routes ran. The patches last for the call only."""
     ran = []
     real_chunk = HyV4FlashIndexer._select_chunk
     score, select = flash._kq_indexer_kernels()
@@ -227,21 +225,23 @@ def _routed(monkeypatch, dtype, limit, length, offset):
         ran.append("decode")
         return score(*a, **kw)
 
-    monkeypatch.setattr(HyV4FlashIndexer, "_select_chunk", chunk)
-    monkeypatch.setattr(flash, "_kq_indexer_kernels", lambda: (decode, select))
-    idx = _indexer(dtype)
-    pool = flash.DS4PoolingCache(KPOOL, lookback=False)
-    mx.random.seed(11)
-    # Ahead of the call the selection does not bind: no route runs.
-    assert idx(mx.random.normal((1, offset, HIDDEN)).astype(dtype),
-               mx.random.normal((1, offset, RANK)).astype(dtype),
-               pool, 0) is None
-    ran.clear()
-    x = mx.random.normal((1, length, HIDDEN)).astype(dtype)
-    qr = mx.random.normal((1, length, RANK)).astype(dtype)
-    sel = idx(x, qr, pool, offset)
-    mx.eval(sel)
-    monkeypatch.undo()
+    with monkeypatch.context() as mp:
+        if limit is not None:
+            mp.setattr(flash, "_IDX_KQ_MAX_L", limit)
+        mp.setattr(HyV4FlashIndexer, "_select_chunk", chunk)
+        mp.setattr(flash, "_kq_indexer_kernels", lambda: (decode, select))
+        idx = _indexer(dtype)
+        pool = flash.DS4PoolingCache(KPOOL, lookback=False)
+        mx.random.seed(11)
+        # Ahead of the call the selection does not bind: no route runs.
+        assert idx(mx.random.normal((1, offset, HIDDEN)).astype(dtype),
+                   mx.random.normal((1, offset, RANK)).astype(dtype),
+                   pool, 0) is None
+        ran.clear()
+        x = mx.random.normal((1, length, HIDDEN)).astype(dtype)
+        qr = mx.random.normal((1, length, RANK)).astype(dtype)
+        sel = idx(x, qr, pool, offset)
+        mx.eval(sel)
     return np.array(sel)[0], ran, int(pool.pooled.shape[1])
 
 
