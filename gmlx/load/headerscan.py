@@ -7,6 +7,10 @@ instead of materialized. Multi-GB files scan in milliseconds where gguf-py's
 never touched; the tensor table also yields the expected file size, which
 catches truncated downloads without reading a single weight.
 
+A header is not trusted: what a scan walks and holds is bounded by the
+file whatever its counts and lengths claim (``_Header``), and one that
+runs past the end raises ``HeaderEnds``.
+
 KVs come back as a plain dict, the shape the ``gguf_meta`` readers and
 ``discovery._classify_meta`` already accept.
 """
@@ -112,6 +116,34 @@ _SCALAR = {
 _STRING = 8
 _ARRAY = 9
 
+# What a scan walks and holds stays bounded by the file, whatever its
+# header claims. A count or a length whose smallest encoding runs past
+# the bytes left is refused before any walk; an array over the limit is
+# walked without a list; arrays nest at most _MAX_DEPTH deep (real GGUFs
+# hold no array inside another); and the keys, values and tensor entries
+# the scan holds stay under _MAX_HELD bytes, each value charged its bytes
+# and _EACH more for its object. A scan that reads arrays longer than
+# _LIMIT, a whole tokenizer, may hold up to _MAX_HELD_LONG: a 262k-token
+# vocabulary with its scores and types charges about 80 MiB.
+_LIMIT = 2048
+_MAX_DEPTH = 4
+_MAX_HELD = 64 << 20
+_MAX_HELD_LONG = 512 << 20
+_EACH = 64
+_TENSOR_EACH = 256
+# The smallest encodings: a key/value pair (an empty key and a u8), a
+# tensor entry (an empty name and no dims), a string and an array.
+_LEAST_KV = 8 + 4 + 1
+_LEAST_TENSOR = 8 + 4 + 4 + 8
+_LEAST = {_STRING: 8, _ARRAY: 12}
+
+
+class HeaderEnds(struct.error, ValueError):
+    """A count or a length of the header runs past the end of the bytes
+    read: a file cut inside its header, or a header that lies. Both a
+    ``struct.error``, as a read past the end raised before, and the
+    ``ValueError`` of a bad header."""
+
 
 @dataclass(frozen=True)
 class TensorMeta:
@@ -136,53 +168,97 @@ class HeaderScan:
     truncated: bool
 
 
-def _read_str(buf, off: int) -> tuple[str, int]:
-    (n,) = struct.unpack_from("<Q", buf, off)
-    off += 8
-    return bytes(buf[off:off + n]).decode("utf-8", errors="replace"), off + n
+class _Header:
+    """The bytes of one header, ``whole`` when they are the whole file, and
+    the bytes its scan holds so far, up to ``cap``."""
 
+    def __init__(self, buf, path: str, whole: bool, cap: int = _MAX_HELD):
+        self.buf, self.path, self.whole, self.cap = buf, path, whole, cap
+        self.end = len(buf)
+        self.held = 0
 
-def _skip_str(buf, off: int) -> int:
-    (n,) = struct.unpack_from("<Q", buf, off)
-    return off + 8 + n
+    def need(self, off: int, n: int, what: str) -> None:
+        if n > self.end - off:
+            where = "the file" if self.whole else "the header bytes read"
+            raise HeaderEnds(f"{self.path}: {what} at byte {off} needs {n} bytes, past "
+                             f"the end of {where}")
 
+    def hold(self, n: int) -> None:
+        self.held += n
+        if self.held > self.cap:
+            raise ValueError(f"{self.path}: the header holds more than "
+                             f"{self.cap >> 20} MiB of keys, values and tensor entries")
 
-def _read_value(buf, off: int, vtype: int, limit: int):
-    """Return (value, new_offset). Arrays longer than ``limit`` return their
-    element count as an ``int`` sentinel wrapped in ``_Skipped``."""
-    code = _SCALAR.get(vtype)
-    if code is not None:
-        (v,) = struct.unpack_from("<" + code, buf, off)
-        return v, off + struct.calcsize(code)
-    if vtype == _STRING:
-        return _read_str(buf, off)
-    if vtype == _ARRAY:
-        etype, count = struct.unpack_from("<IQ", buf, off)
+    def unpack(self, fmt: str, off: int, what: str) -> tuple:
+        self.need(off, struct.calcsize(fmt), what)
+        return struct.unpack_from(fmt, self.buf, off)
+
+    def string(self, off: int, what: str) -> tuple[str, int]:
+        (n,) = self.unpack("<Q", off, what)
+        self.need(off + 8, n, what)
+        self.hold(n + _EACH)
+        return bytes(self.buf[off + 8:off + 8 + n]).decode("utf-8", errors="replace"), off + 8 + n
+
+    def skip_string(self, off: int) -> int:
+        (n,) = self.unpack("<Q", off, "a string")
+        self.need(off + 8, n, "a string")
+        return off + 8 + n
+
+    def array(self, off: int, depth: int) -> tuple[int, int, int]:
+        """``(etype, count, offset)`` of the array at ``off``, the
+        ``depth``-th one deep, its count checked against the bytes left."""
+        if depth > _MAX_DEPTH:
+            raise ValueError(f"{self.path}: arrays nest more than {_MAX_DEPTH} deep at byte {off}")
+        etype, count = self.unpack("<IQ", off, "an array")
         off += 12
+        code = _SCALAR.get(etype)
+        least = struct.calcsize(code) if code is not None else _LEAST.get(etype)
+        if least is None and count:
+            raise ValueError(f"unknown GGUF value type {etype}")
+        self.need(off, count * (least or 0), f"an array of {count} values")
+        return etype, count, off
+
+    def value(self, off: int, vtype: int, limit: int, depth: int = 0):
+        """``(value, new_offset)``. An array longer than ``limit`` is
+        walked, not read, and returns its element count as ``_Skipped``."""
+        code = _SCALAR.get(vtype)
+        if code is not None:
+            (v,) = self.unpack("<" + code, off, "a value")
+            return v, off + struct.calcsize(code)
+        if vtype == _STRING:
+            return self.string(off, "a string")
+        if vtype != _ARRAY:
+            raise ValueError(f"unknown GGUF value type {vtype}")
+        etype, count, off = self.array(off, depth + 1)
+        if count > limit:
+            return _Skipped(count), self.skip(off, etype, count, depth + 1)
         ecode = _SCALAR.get(etype)
         if ecode is not None:
-            esize = struct.calcsize(ecode)
-            if count > limit:
-                return _Skipped(count), off + count * esize
-            vals = list(struct.unpack_from(f"<{count}{ecode}", buf, off))
-            return vals, off + count * esize
-        if etype == _STRING:
-            if count > limit:
-                for _ in range(count):
-                    off = _skip_str(buf, off)
-                return _Skipped(count), off
-            vals = []
-            for _ in range(count):
-                s, off = _read_str(buf, off)
-                vals.append(s)
-            return vals, off
-        # array of arrays: recurse (rare; no skip accounting per element)
+            self.hold(count * _EACH // 2)
+            vals = list(struct.unpack_from(f"<{count}{ecode}", self.buf, off))
+            return vals, off + count * struct.calcsize(ecode)
+        self.hold(count * 8 + _EACH)
         vals = []
         for _ in range(count):
-            v, off = _read_value(buf, off, etype, limit)
+            v, off = self.value(off, etype, limit, depth + 1)
             vals.append(v)
         return vals, off
-    raise ValueError(f"unknown GGUF value type {vtype}")
+
+    def skip(self, off: int, etype: int, count: int, depth: int) -> int:
+        """The offset past ``count`` elements of type ``etype`` at ``off``,
+        inside an array ``depth`` deep: fixed-size ones by seek, the others
+        one by one, holding nothing."""
+        code = _SCALAR.get(etype)
+        if code is not None:
+            return off + count * struct.calcsize(code)
+        if etype == _STRING:
+            for _ in range(count):
+                off = self.skip_string(off)
+            return off
+        for _ in range(count):
+            inner, n, off = self.array(off, depth + 1)
+            off = self.skip(off, inner, n, depth + 1)
+        return off
 
 
 class _Skipped(int):
@@ -190,41 +266,45 @@ class _Skipped(int):
 
 
 def scan_gguf(path: str, *, include_tensors: bool = True,
-              array_limit: int = 2048) -> HeaderScan:
+              array_limit: int = _LIMIT) -> HeaderScan:
     """Parse a GGUF's KV block (and optionally tensor infos) without touching
-    tensor data. Raises ``ValueError`` on a malformed header."""
+    tensor data. Raises ``ValueError`` on a malformed header, and
+    ``HeaderEnds``, a ``ValueError`` too, when it runs past the end of the
+    file."""
     size = os.path.getsize(path)
     with open(path, "rb") as f:
         buf = mmap.mmap(f.fileno(), 0, prot=mmap.PROT_READ)
         try:
-            return _scan(buf, path, size, include_tensors, array_limit)
+            return _scan(buf, path, size, include_tensors, array_limit, whole=True)
         finally:
             buf.close()
 
 
 def scan_bytes(buf: bytes, path: str, size: int, *,
-               array_limit: int = 2048) -> HeaderScan:
+               array_limit: int = _LIMIT) -> HeaderScan:
     """Parse a header prefix already in memory (a remote range read).
     ``size`` is the whole file's size when known, else 0. Raises
-    ``ValueError`` on a malformed header and ``struct.error`` or
-    ``IndexError`` when the prefix ends before the tensor table does."""
-    return _scan(buf, path, size, True, array_limit)
+    ``ValueError`` on a malformed header and ``HeaderEnds`` (a
+    ``struct.error``) when the prefix ends before the tensor table does."""
+    return _scan(buf, path, size, True, array_limit, whole=bool(size) and len(buf) >= size)
 
 
-def _scan(buf, path, size, include_tensors, limit) -> HeaderScan:
+def _scan(buf, path, size, include_tensors, limit, *, whole: bool) -> HeaderScan:
     if buf[:4] != _MAGIC:
         raise ValueError(f"{path}: not a GGUF (bad magic)")
-    version, n_tensors, n_kv = struct.unpack_from("<IQQ", buf, 4)
+    h = _Header(buf, path, whole, _MAX_HELD if limit <= _LIMIT else _MAX_HELD_LONG)
+    version, n_tensors, n_kv = h.unpack("<IQQ", 4, "the header")
     if version < 2:
         raise ValueError(f"{path}: GGUF v{version} not supported")
     off = 24
 
     kv: dict = {}
     skipped: dict = {}
+    h.need(off, n_kv * _LEAST_KV, f"{n_kv} keys")
     for _ in range(n_kv):
-        key, off = _read_str(buf, off)
-        (vtype,) = struct.unpack_from("<I", buf, off)
-        v, off = _read_value(buf, off + 4, vtype, limit)
+        key, off = h.string(off, "a key")
+        (vtype,) = h.unpack("<I", off, "a value type")
+        v, off = h.value(off + 4, vtype, limit)
         if isinstance(v, _Skipped):
             skipped[key] = int(v)
         else:
@@ -236,13 +316,16 @@ def _scan(buf, path, size, include_tensors, limit) -> HeaderScan:
     if include_tensors:
         from gguf.constants import GGML_QUANT_SIZES, GGMLQuantizationType
         raw = []
+        h.need(off, n_tensors * _LEAST_TENSOR, f"{n_tensors} tensor entries")
         for _ in range(n_tensors):
-            name, off = _read_str(buf, off)
-            (n_dims,) = struct.unpack_from("<I", buf, off)
+            name, off = h.string(off, "a tensor name")
+            (n_dims,) = h.unpack("<I", off, "a tensor entry")
             off += 4
+            h.need(off, 8 * n_dims, "a tensor shape")
+            h.hold(_TENSOR_EACH + 8 * n_dims)
             dims = struct.unpack_from(f"<{n_dims}Q", buf, off)
             off += 8 * n_dims
-            ttype, toff = struct.unpack_from("<IQ", buf, off)
+            ttype, toff = h.unpack("<IQ", off, "a tensor entry")
             off += 12
             raw.append((name, dims, ttype, toff))
         data_offset = (off + alignment - 1) // alignment * alignment

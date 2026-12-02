@@ -1,15 +1,18 @@
 """headerscan: fast GGUF metadata scan vs gguf-py ground truth.
 
 Parity on every KV type, skip accounting for large arrays, tensor-table
-agreement, expected-size / truncation detection, and the preflight refusal
-for truncated downloads.
+agreement, expected-size / truncation detection, the preflight refusal
+for truncated downloads, and the bounds on a header that lies.
 """
 
 import shutil
+import struct
+import tracemalloc
 
 import numpy as np
 import pytest
 
+from gmlx.load import headerscan
 from gmlx.load.headerscan import scan_gguf
 
 
@@ -112,3 +115,120 @@ def test_bad_magic_raises(tmp_path):
     with pytest.raises(ValueError, match="bad magic"):
         scan_gguf(str(p))
 
+
+
+# A header written by hand: counts and lengths that lie.
+BIG = 1 << 62
+MiB = 1 << 20
+
+
+def _s(text: str) -> bytes:
+    b = text.encode()
+    return struct.pack("<Q", len(b)) + b
+
+
+def _head(n_kv: int, body: bytes = b"", n_tensors: int = 0) -> bytes:
+    return b"GGUF" + struct.pack("<IQQ", 3, n_tensors, n_kv) + body
+
+
+def _array(key: str, etype: int, count: int, items: bytes = b"") -> bytes:
+    return _s(key) + struct.pack("<IIQ", 9, etype, count) + items
+
+
+def _file(path, head: bytes, tail: int = 0) -> str:
+    """``head`` over ``tail`` zero bytes, sparse."""
+    with open(path, "wb") as f:
+        f.write(head)
+        if tail:
+            f.truncate(len(head) + tail)
+    return str(path)
+
+
+def _peak(fn) -> int:
+    """The most Python memory ``fn`` held at once, in bytes."""
+    started = not tracemalloc.is_tracing()
+    if started:
+        tracemalloc.start()
+    tracemalloc.reset_peak()
+    base = tracemalloc.get_traced_memory()[0]
+    try:
+        fn()
+        return tracemalloc.get_traced_memory()[1] - base
+    finally:
+        if started:
+            tracemalloc.stop()
+
+
+@pytest.mark.parametrize("case", [
+    "kv count", "string length", "u8 array count", "string array count",
+    "array of arrays count", "tensor count"])
+def test_a_count_past_the_end_of_the_file_is_refused_before_any_walk(tmp_path, case):
+    """A count or a length of 2^62 is refused as soon as it is read, over
+    a tiny file or an 8 MiB tail of zeros alike, holding next to nothing."""
+    heads = {
+        "kv count": _head(BIG, _s("general.architecture") + struct.pack("<I", 8) + _s("llama")),
+        "string length": _head(1, _s("abc") + struct.pack("<IQ", 8, BIG) + b"xyz"),
+        "u8 array count": _head(1, _array("abc", 0, BIG)),
+        "string array count": _head(1, _array("abc", 8, BIG)),
+        "array of arrays count": _head(1, _array("abc", 9, BIG)),
+        "tensor count": _head(0, n_tensors=BIG),
+    }
+    p = _file(tmp_path / "crafted.gguf", heads[case], 8 * MiB)
+
+    def scan():
+        with pytest.raises(ValueError, match="past the end of the file"):
+            scan_gguf(p)
+    assert _peak(scan) < MiB
+
+
+def test_a_file_cut_inside_its_header_raises_what_the_callers_catch(tmp_path):
+    """A download cut inside the key/value block: the error is a
+    ValueError, as a bad header is, and a struct.error, as a read past
+    the end was."""
+    p = _mint(tmp_path / "m.gguf", big_arrays=True)
+    with open(p, "r+b") as f:
+        f.truncate(4096)
+    with pytest.raises(ValueError, match="past the end of the file") as e:
+        scan_gguf(p)
+    assert isinstance(e.value, struct.error)
+
+
+def test_arrays_the_limit_skips_are_walked_holding_nothing(tmp_path):
+    """200k strings and 100k arrays that the file does hold, both over the
+    limit: counted, never listed, and the key after them still reads."""
+    body = (_array("strs", 8, 200_000, _s("") * 200_000)
+            + _array("arrs", 9, 100_000, struct.pack("<IQ", 0, 0) * 100_000)
+            + _s("general.architecture") + struct.pack("<I", 8) + _s("llama"))
+    p = _file(tmp_path / "m.gguf", _head(3, body))
+    got = {}
+    assert _peak(lambda: got.update(scan=scan_gguf(p, include_tensors=False))) < MiB
+    assert got["scan"].skipped == {"strs": 200_000, "arrs": 100_000}
+    assert got["scan"].kv == {"general.architecture": "llama"}
+
+
+def test_arrays_nest_up_to_the_cap(tmp_path):
+    """An array of arrays reads as lists; arrays nested five deep, past
+    the cap of four, are refused, read or skipped."""
+    two = _array("two", 9, 2, struct.pack("<IQ", 4, 2) + struct.pack("<2I", 1, 2)
+                 + struct.pack("<IQ", 4, 1) + struct.pack("<I", 3))
+    assert scan_gguf(_file(tmp_path / "two.gguf", _head(1, two)),
+                     include_tensors=False).kv["two"] == [[1, 2], [3]]
+    deep = struct.pack("<IQ", 0, 0)
+    for _ in range(4):
+        deep = struct.pack("<IQ", 9, 1) + deep
+    p = _file(tmp_path / "deep.gguf", _head(1, _s("deep") + struct.pack("<I", 9) + deep))
+    for limit in (2048, 0):
+        with pytest.raises(ValueError, match="nest more than"):
+            scan_gguf(p, include_tensors=False, array_limit=limit)
+
+
+def test_what_a_scan_holds_is_capped_higher_when_it_reads_whole_arrays(tmp_path, monkeypatch):
+    """2000 strings of 1000 bytes: over the default cap they are refused;
+    a scan that asks for whole arrays, as a tokenizer read does, has the
+    higher cap and reads them."""
+    monkeypatch.setattr(headerscan, "_MAX_HELD", MiB, raising=False)
+    monkeypatch.setattr(headerscan, "_MAX_HELD_LONG", 8 * MiB, raising=False)
+    p = _file(tmp_path / "m.gguf", _head(1, _array("strs", 8, 2000, _s("x" * 1000) * 2000)))
+    with pytest.raises(ValueError, match="holds more than 1 MiB"):
+        scan_gguf(p, include_tensors=False)
+    assert len(scan_gguf(p, include_tensors=False, array_limit=1 << 62).kv["strs"]) == 2000

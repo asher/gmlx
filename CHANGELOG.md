@@ -73,6 +73,8 @@ adhere to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   the model ran on an empty clip.
 - A GGUF whose header holds a value of the wrong type no longer hides every
   model a `discover` folder holds; the scan skips that file and names it.
+- A GGUF header whose counts or lengths run past the end of its file is refused
+  at once, where a scan walked it and held memory in step with the file's size.
 
 ## [0.5.8] - 2026-11-25
 
