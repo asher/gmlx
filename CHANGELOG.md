@@ -40,6 +40,8 @@ adhere to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   the load says why, where the first step failed.
 - Unloading a Qwen3.8-Flash-Next or Inkling-2-Mini model frees its recorded
   layer graphs, which kept the model's weights in memory.
+- Models with Mamba layers, such as Granite 4 and Nemotron-H, answer right when
+  a batch mixes prefix cache hits, where output varied and CPU runs could crash.
 - Vision towers with attention heads of 72 or 80, as in SigLIP and Qwen2.5-VL,
   run the same attention kernel whatever ran first in the process.
 - Mamba-2 layers with a state size off a multiple of 32 decode right on the
