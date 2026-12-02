@@ -284,6 +284,31 @@ def test_a_gemma4_request_with_every_layers_inputs_closes_the_link(
             "not 26") in caplog.text
 
 
+def test_a_gemma4_reply_with_per_layer_inputs_closes_the_link(split_env, monkeypatch):
+    """A follower of an earlier build sends its per-layer inputs back: the
+    coordinator closes that link and names the count, where that follower
+    would have read other layers' inputs."""
+    from gmlx.cluster.errors import ClusterProtocolError
+
+    cfg = {**CONFIGS["gemma4_text"], **GEMMA4_SHAPES["e2b"]}
+    monkeypatch.setitem(CONFIGS, "gemma4_text", cfg)
+    env = split_env("gemma4_text", (9,), mx.float32)
+    cls = type(contract.adapter_for("gemma4_text"))
+    main = threading.main_thread()
+    layers = cls.layers
+
+    def earlier(self, trunk, h, cache_seg, start, end, aux, carry):
+        h, back = layers(self, trunk, h, cache_seg, start, end, aux, carry)
+        if threading.current_thread() is main:
+            return h, back
+        return h, {**back, "per_layer_inputs": carry["per_layer_inputs"]}
+    monkeypatch.setattr(cls, "layers", earlier)
+    with pytest.raises(ClusterProtocolError, match="a reply for layers 9-35 carries the "
+                       "per-layer inputs of 26 layers, not 0"):
+        _join_filter(env.head)
+    assert env.split.hops[0].link.closed
+
+
 def merged_rows(model, step=_step):
     """Rows prefilled one at a time and merged into a batch, as the engine
     runs a model whose caches have no batch form, then a row joined and

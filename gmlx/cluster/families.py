@@ -209,6 +209,12 @@ class _Gemma4Loop(LayerLoop):
         return {**carry, "per_layer_inputs": ple[:, :, start:end]}
 
     def merge_carry(self, trunk, carry, back, start, end):
+        echo = back.get("per_layer_inputs")
+        if echo is not None:
+            # A follower of another build sends them back.
+            raise ClusterProtocolError(
+                f"a reply for layers {start}-{end} carries the per-layer inputs of "
+                f"{echo.shape[2]} layers, not 0")
         if "per_layer_inputs" not in carry:
             return back
         return {**back, "per_layer_inputs": carry["per_layer_inputs"]}

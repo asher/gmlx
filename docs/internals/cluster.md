@@ -436,8 +436,9 @@ On E2B the cuts are 1 to 13 and on E4B 1 to 22; 26B-A4B and 31B share no
 KV and cut at any layer. The per-layer inputs of E2B and E4B cross as
 carry, and only the coordinator reads their tables. Each segment is
 sent the inputs of its own layers (`carry_for`) and sends none back; a
-request whose inputs are of another count of layers closes the link
-with a `ClusterProtocolError` that names both counts. A split Gemma 4
+request whose inputs are of another count of layers, or a reply that
+carries any, closes the link with a `ClusterProtocolError` that names
+both counts. A split Gemma 4
 trunk refuses a caller mask, token types, hidden-state and
 shared-KV captures, and `logits_to_keep`.
 
