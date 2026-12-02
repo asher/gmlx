@@ -839,8 +839,9 @@ class _DeepseekV41Loop(_WideLoop):
         writes = set()
         if i in a.kv_source_layers:
             writes |= {"pooled", "index"}
-        if i in a.index_key_layers:
-            writes.add("index_k")
+            # Only from its own indexer's keys, as the model publishes them.
+            if i in a.index_source_layers and i in a.index_key_layers:
+                writes.add("index_k")
         if i in a.index_source_layers:
             writes.add("topk")
         if i == a.candidate_source_layer:

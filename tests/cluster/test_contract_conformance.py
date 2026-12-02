@@ -471,6 +471,20 @@ def test_deepseek_v41_cuts_where_every_stream_read_after_the_cut_is_published_af
     assert adapter.spec(released).cuts == (2, 8, 14, 20)
 
 
+def test_deepseek_v41_counts_index_keys_only_where_a_source_publishes_them():
+    """A kv source publishes index keys from its own indexer. Layer 3 is
+    listed as an index-key layer but publishes nothing, so layer 4's
+    indexer reads layer 2's keys and cut 3 is refused."""
+    from types import SimpleNamespace
+
+    adapter = contract.adapter_for("deepseek_v41")
+    args = SimpleNamespace(engram_layer_ids=[1], kv_source_layers=[2, 4],
+                           index_key_layers=[2, 3], index_source_layers=[2, 4],
+                           candidate_source_layer=None,
+                           compress_ratios=[0, 0, 2, 0, 2, 2])
+    assert adapter.spec(SimpleNamespace(args=args, layers=[None] * 6)).cuts == (2,)
+
+
 _GPU = not os.environ.get("KQUANT_FORCE_CPU") and mx.metal.is_available()
 
 
