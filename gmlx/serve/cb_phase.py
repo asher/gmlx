@@ -30,10 +30,13 @@ A prefill on FINE starves a decode on another engine of the process, so
 while another thread is in its decode phase, a thread's prefill flips to
 beside_caps(model): for a model in RAM the decode ops count of its model,
 with buffers of at most BESIDE_DECODE_MB or the MB that GMLX_CB_BESIDE_MB
-sets, and for a streamed model its prefill caps. Each prefill step checks
-again: a prefill that started alone moves to them when a neighbor starts
-to decode, and back to FINE when the last one stops. A prefill alone
-keeps FINE.
+sets, and for a streamed model its prefill caps. The size cap is priced
+against this Mac's free memory (``gmlx.gen.prefill_decay.beside_cap_mb``):
+when its transient does not fit, the prefill takes a smaller cap, down to
+128 MB, and below that FINE. Each prefill step checks again: a prefill
+that started alone moves to them when a neighbor starts to decode, and
+back to FINE when the last one stops, and the cap follows the memory
+free at each step. A prefill alone keeps FINE.
 
 The size cap trades the decode beside a prefill against the prefill's
 transient memory. Dolphin 8B, which decoded at about 75 tokens per
@@ -44,7 +47,11 @@ with no size cap. The prefill took 11.6 to 13.1 s at each. A 32768-token
 Qwen3.8-27B prefill in 2048-token chunks peaked over FINE by 0.79 GiB at
 128 MB, 1.78 at 256, 4.18 at 512, 8.82 at 1024, 19.06 at 2048 and 48.46
 with no size cap. At 2048 the decode is fastest, with less than half the
-transients of no size cap.
+transients of no size cap. Over 8192 and 32768-token prompts in 512 and
+2048-token chunks, those transients stayed under ten times the cap
+(9.8 at most), and smaller chunks shrank them far less than smaller caps
+at 32768 tokens (15.08 GiB at 2048 MB in 512-token chunks), so the
+pricing steps the cap down and leaves the chunk be.
 
 A thread is in its decode phase from its decode flip until it flips to
 prefill, its engine goes idle (idle), its `gmlx run` or `gmlx chat` reply
@@ -55,7 +62,8 @@ What sets a thread's caps, and how each meets the threads in decode:
 
   flip("decode")      decode_caps(model); the thread is in decode
   flip("prefill")     prefill_caps(model) alone, beside_caps(model) beside
-                      a thread in decode; checked again at each step
+                      a thread in decode, its size cap priced against the
+                      free memory; checked again at each step
   idle                an engine with no request in flight leaves decode
   phased_steps        flips as the engine does; its end takes out the
                       decode entry its first token made
@@ -326,9 +334,9 @@ def spec_rounds(on: bool, model=None) -> None:
         _set(decode_caps(model), "decode", model)
 
 
-def beside_caps(model) -> tuple[int, int]:
-    """The caps of a prefill of ``model`` beside a decode: for a model in
-    RAM the ops count of decode_caps(model), with buffers of at most
+def beside_top_caps(model) -> tuple[int, int]:
+    """The most a prefill of ``model`` beside a decode takes: for a model
+    in RAM the ops count of decode_caps(model), with buffers of at most
     BESIDE_DECODE_MB, or GMLX_CB_BESIDE_MB when that is a positive whole
     number of MB, and for a streamed model prefill_caps(model)."""
     if _streamed(model):
@@ -336,6 +344,20 @@ def beside_caps(model) -> tuple[int, int]:
     ops, mb = decode_caps(model)
     cap = env_int("GMLX_CB_BESIDE_MB", BESIDE_DECODE_MB)
     return ops, min(mb, cap if cap > 0 else BESIDE_DECODE_MB)
+
+
+def beside_caps(model) -> tuple[int, int]:
+    """The caps of a prefill of ``model`` beside a decode: beside_top_caps
+    with the size cap this Mac's free memory prices
+    (``gmlx.gen.prefill_decay.beside_cap_mb``), or prefill_caps(model)
+    when it prices none."""
+    if _streamed(model):
+        return prefill_caps(model)
+    from gmlx.gen.prefill_decay import beside_cap_mb
+
+    ops, top = beside_top_caps(model)
+    mb = beside_cap_mb(top)
+    return prefill_caps(model) if mb is None else (ops, mb)
 
 
 def prefill_caps(model) -> tuple[int, int]:

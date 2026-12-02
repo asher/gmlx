@@ -68,6 +68,13 @@ serve path and on a model that streams its experts (a chunk reads every
 expert once whatever its width), so single-stream TTFT is untouched. The
 resolver takes the min of the depth term and the tick term.
 
+A prefill beside another thread's decode runs on larger command buffers
+(``gmlx.serve.cb_phase.beside_caps``), and its transient grows with their
+size cap. beside_cap_mb prices that transient at BESIDE_TRANSIENT_PER_CAP
+times the cap and halves the cap, down to BESIDE_FLOOR_MB, until it fits
+half this Mac's free working set less the score transient cap. When none
+fits, the prefill takes its own prefill caps.
+
 Knobs:
     GMLX_PREFILL_DECAY=0        kill switch, both terms (default on)
     GMLX_PREFILL_SCORE_CAP_GB   transient cap (default 5% of the GPU
@@ -1029,6 +1036,41 @@ def headroom_bytes(m: float | None = None) -> float | None:
 
 
 _headroom_bytes = headroom_bytes
+
+
+# What a prefill beside a decode holds over FINE, per MB of its buffer size
+# cap. Over 8192 and 32768-token prompts in 512 and 2048-token chunks, at
+# caps of 128 to 2048 MB, Qwen3.8-27B Q4_K_S peaked at most 9.8 times the
+# cap over FINE and Qwen3-8B Q8_0 at most 6.95 times.
+BESIDE_TRANSIENT_PER_CAP = 10
+# The least size cap a prefill beside a decode steps down to. Under its
+# price the prefill takes its prefill caps.
+BESIDE_FLOOR_MB = 128
+
+
+def beside_transient_bytes(mb: int) -> float:
+    """The bytes a prefill beside a decode holds over FINE on buffers of
+    at most ``mb`` MB."""
+    return BESIDE_TRANSIENT_PER_CAP * float(mb) * (1 << 20)
+
+
+def beside_cap_mb(top: int) -> int | None:
+    """The buffer size cap, in MB, of a prefill beside a decode: the
+    largest of ``top`` and the powers of two under it, down to
+    BESIDE_FLOOR_MB, whose transient fits half this Mac's free working set
+    less the score transient cap. None when none fits, and the prefill
+    takes its prefill caps; ``top`` when the headroom cannot be read. Read
+    at each prefill step, from this Mac's headroom alone."""
+    room = _headroom_bytes()
+    if room is None:
+        return top
+    budget = _HEADROOM_FRACTION * (room - _body_cap_bytes())
+    mb = top
+    while beside_transient_bytes(mb) > budget:
+        if mb <= BESIDE_FLOOR_MB:
+            return None
+        mb = max(BESIDE_FLOOR_MB, 1 << ((mb - 1).bit_length() - 1))
+    return mb
 
 
 def own_wired_bytes() -> float | None:

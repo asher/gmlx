@@ -83,6 +83,7 @@ def phases(monkeypatch):
     PREFILL, a model in RAM decoding in one buffer, a streamed one on
     STREAMED, the lift on LIFT, and no thread in its decode phase. The
     global table goes back as the fixture found it."""
+    import gmlx.gen.prefill_decay as pd
     import gmlx.serve.cb_phase as cb_phase
 
     for k in ("MLX_MAX_OPS_PER_BUFFER", "MLX_MAX_MB_PER_BUFFER",
@@ -98,6 +99,8 @@ def phases(monkeypatch):
     monkeypatch.setattr(cb_phase, "RAM_DECODE", (HIGH, HIGH))
     monkeypatch.setattr(cb_phase, "STREAMED_DECODE", STREAMED)
     monkeypatch.setattr(cb_phase, "COARSE", LIFT)
+    # Free memory enough for any size cap of a prefill beside a decode.
+    monkeypatch.setattr(pd, "_headroom_bytes", lambda: float(1 << 40))
     cb_phase.clear_thread()
     table = kq.set_cb_caps(*GLOBAL)
     yield cb_phase
