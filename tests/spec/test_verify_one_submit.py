@@ -266,13 +266,18 @@ def test_overlapping_marks_put_the_hook_back(monkeypatch):
     assert mod._VERIFY_LAYER_HOOK is None
 
 
-def _behind_run(monkeypatch, behind, floor, sampled, real):
+def _behind_run(monkeypatch, behind, floor, sampled, real, clear=None):
     """Counted DFly2 rounds on the tiny Hy4-flash target behind a verify in
     one submission, the next block one buffer (``behind``) or cut into the
     stock buffers. ``real`` is cb_phase.one_buffer as imported, which the
     run wraps to note the caps each one-buffer submit of the draft ran
-    under. Returns the tokens, the drafter's lengths, the target's cache
-    states, the round counters and those caps."""
+    under. ``clear`` (a bool) clears the cache every 8 tokens, in the next
+    round with its work in flight (True) or at the round's end, and notes
+    each round's clear booking and each clear in order: ("book", due, held,
+    the cache bytes with the GPU idle) and ("end", held after) around a
+    booking, ("clear", the cache bytes before it) for a clear. Returns the
+    tokens, the drafter's lengths, the target's cache states, the round
+    counters, those caps and those notes."""
     import contextlib
 
     import numpy as np
@@ -281,6 +286,7 @@ def _behind_run(monkeypatch, behind, floor, sampled, real):
     import gmlx.models.hy_v4_flash.model as hf
     import gmlx.serve.cb_phase as cbp
     import gmlx.spec.speculative as sp
+    from gmlx.gen import deferred_clear as dc
     from test_hy_v4_flash_dfly2 import (BLOCK, GREEDY_SEED, N_GEN,
                                         PREFILL_CHUNK, _drafter, _lm,
                                         _prompt, _sampler, _target)
@@ -300,6 +306,24 @@ def _behind_run(monkeypatch, behind, floor, sampled, real):
             yield
 
     monkeypatch.setattr(cbp, "one_buffer", spy)
+    notes = []
+    if clear is not None:
+        book, clear_now = sp._book_clear, dc.clear_now
+
+        def book_spy(held, due):
+            mx.synchronize(sp.generation_stream)
+            mx.synchronize()
+            notes.append(("book", due, held, mx.get_cache_memory()))
+            out = book(held, due)
+            notes.append(("end", out))
+            return out
+
+        monkeypatch.setattr(sp, "_CLEAR_TOKENS", 8)
+        monkeypatch.setattr(sp, "_CLEAR_IN_FLIGHT", clear)
+        monkeypatch.setattr(sp, "_KEEP_BUFFERS", False)
+        monkeypatch.setattr(sp, "_book_clear", book_spy)
+        monkeypatch.setattr(dc, "clear_now", lambda: (
+            notes.append(("clear", mx.get_cache_memory())), clear_now()))
     lm = _lm(seed=GREEDY_SEED)
     assert vs.enabled(lm, True)                 # the drafter asks for it
     drafter = _drafter(lm.args)
@@ -319,7 +343,7 @@ def _behind_run(monkeypatch, behind, floor, sampled, real):
               for _, a in tree_flatten([c.state for c in cache])
               if isinstance(a, mx.array)]
     return (toks, list(drafter.accept_lens), list(drafter.draft_lens),
-            states, stats, seen)
+            states, stats, seen, notes)
 
 
 @pytest.mark.parametrize("floor", [0.0, 0.05])
@@ -338,9 +362,9 @@ def test_a_counted_block_behind_one_submit_goes_as_one_buffer(
 
     caps = kq.get_cb_caps()
     real = cb_phase.one_buffer
-    toks, acc, lens, want, stats, plain = _behind_run(
+    toks, acc, lens, want, stats, plain, _ = _behind_run(
         monkeypatch, False, floor, sampled, real)
-    toks2, acc2, lens2, got, stats2, lifted = _behind_run(
+    toks2, acc2, lens2, got, stats2, lifted, _ = _behind_run(
         monkeypatch, True, floor, sampled, real)
     assert stats["counted"] > 0 and stats2["counted"] == stats["counted"]
     assert min(acc) < BLOCK - 1                 # rounds with rejected rows
@@ -354,3 +378,86 @@ def test_a_counted_block_behind_one_submit_goes_as_one_buffer(
     assert len(want) == len(got)
     for x, y in zip(want, got):
         assert x.shape == y.shape and np.array_equal(x, y)
+
+
+def _clear_rounds(notes):
+    """The clears before the first round, and per round: due, held on
+    entry, held on leaving, the idle cache bytes at its booking, the clears
+    inside its booking and those after it (before the next booking, or at
+    the end of the request)."""
+    pre, rounds, inside = 0, [], False
+    for n in notes:
+        if n[0] == "book":
+            rounds.append({"due": n[1], "held": n[2], "cache": n[3],
+                           "inside": 0, "after": 0})
+            inside = True
+        elif n[0] == "end":
+            rounds[-1]["out"] = n[1]
+            inside = False
+        elif not rounds:
+            pre += 1
+        else:
+            rounds[-1]["inside" if inside else "after"] += 1
+    return pre, rounds
+
+
+@pytest.mark.parametrize("behind", [False, True])
+@pytest.mark.parametrize("sampled", [False, True])
+def test_a_clear_in_flight_keeps_the_count_and_the_cache_bound(
+        monkeypatch, behind, sampled):
+    """GMLX_SPEC_CLEAR_IN_FLIGHT: a clear booked at a round's end runs in
+    the next round with that round's work on the GPU (before the block
+    drafted behind the verify, in the stock buffers or as one buffer), or at
+    the end of the request. The same rounds book a clear as with the clear
+    at the round's end, the run clears as often, tokens and cache states are
+    the same, and the allocator's cache never holds more than its peak with
+    the clear at the round's end plus one round's working set."""
+    import numpy as np
+
+    from gmlx.serve import cb_phase
+
+    real = cb_phase.one_buffer
+    toks, acc, lens, want, _, _, at_end = _behind_run(
+        monkeypatch, behind, 0.0, sampled, real, clear=False)
+    # The second run spies on the stock booking and clear, not on the
+    # first run's spies.
+    monkeypatch.undo()
+    toks2, acc2, lens2, got, _, _, in_flight = _behind_run(
+        monkeypatch, behind, 0.0, sampled, real, clear=True)
+    assert (toks2, acc2, lens2) == (toks, acc, lens)
+    for x, y in zip(want, got):
+        assert x.shape == y.shape and np.array_equal(x, y)
+    pre, a = _clear_rounds(at_end)
+    pre2, b = _clear_rounds(in_flight)
+    assert [r["due"] for r in b] == [r["due"] for r in a]
+    assert sum(r["due"] for r in a) >= 2
+    assert pre2 == pre
+    assert (sum(r["inside"] + r["after"] for r in b)
+            == sum(r["inside"] + r["after"] for r in a))
+    # At the round's end: each due round clears inside its booking.
+    assert all(r["inside"] == r["due"] and not r["after"] and not r["out"]
+               for r in a)
+    # In flight: a held clear runs once, after its round's booking or
+    # inside the next one's; no round clears with none held or due.
+    windows = 0
+    for i, r in enumerate(b):
+        held_next = i + 1 < len(b) and b[i + 1]["held"]
+        assert r["after"] + int(held_next) == int(r["out"])
+        assert r["inside"] == int(r["held"] or (r["due"] and not r["out"]))
+        windows += bool(r["after"]) and i + 1 < len(b)
+    assert windows >= 1
+    # The cache's peak, read at each booking with the GPU idle and before
+    # each clear. In flight, the older cache stays until the clear's spot
+    # in the next round, which by then has freed part of its own working
+    # set, and a buffer it took from the older cache can be larger than a
+    # fresh one (MLX reuses a cached buffer up to min(2x, size + 2 pages)).
+    # One round's working set: with the clear at the round's end, the round
+    # after a due one starts from an empty cache, so its booking reads the
+    # buffers that round freed.
+    def peak(notes):
+        return max(n[-1] for n in notes if n[0] in ("book", "clear"))
+
+    work = max(a[i + 1]["cache"] for i in range(len(a) - 1) if a[i]["due"])
+    assert work > 0
+    assert peak(in_flight) <= peak(at_end) + work, (
+        peak(in_flight), peak(at_end), work)

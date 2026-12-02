@@ -323,6 +323,30 @@ _ONE_STREAM = env_bool("GMLX_SPEC_ONE_STREAM", True)
 # prefill and through the rounds (1), so a round does not allocate again
 # what the clear just freed. The default (0) clears as before.
 _KEEP_BUFFERS = env_bool("GMLX_SPEC_KEEP_BUFFERS", False)
+# The rounds clear the allocator's cache once every this many tokens.
+_CLEAR_TOKENS = 256
+# Run that clear in the next round while the GPU works (1), in place of the
+# round's end, where the GPU has only the next block left to run: before
+# the next block drafted behind the verify when that block goes in the
+# stock buffers (the host then waits in MLX's hold for the verify), else
+# before the round's one sync. The count is the same: a clear booked at a
+# round's end runs in the next round, or at the end of the request. A clear
+# frees only cached buffers: MLX holds each buffer the work in flight uses
+# in its command buffer until that completes. 0 clears at the round's end.
+_CLEAR_IN_FLIGHT = env_bool("GMLX_SPEC_CLEAR_IN_FLIGHT", False)
+
+
+def _book_clear(held: bool, due: bool) -> bool:
+    """The token-count clear at a round's end. A clear the last round held
+    for this round's work in flight runs here when this round had none. A
+    due clear is held for the next round (GMLX_SPEC_CLEAR_IN_FLIGHT),
+    unless it settles the last prefill chunk's. Returns whether one is
+    held."""
+    if held or (due and not (_CLEAR_IN_FLIGHT
+                             and not deferred_clear.pending())):
+        deferred_clear.clear_now()
+        return False
+    return due
 # A B=1 round commits itself and submits the next draft before it yields its
 # tokens, so the GPU drafts while the consumer runs. A consumer that stops
 # inside the round has the commit taken back (accept_mark, accept_undo).
@@ -1762,6 +1786,7 @@ def _owned_decode_rounds(
     else:
         _draft_submit = contextlib.nullcontext
     _behind_submit = _draft_submit if _behind_one else contextlib.nullcontext
+    _behind_capped = not _behind_one
     _ahead_draft = ((_AHEAD_DRAFT > 0 if _AHEAD_DRAFT >= 0 else _ahead_lever)
                     and _ahead_ok and _ahead >= 2 and _ahead_predict > 0
                     and getattr(drafter, "draft_rows_cost", False))
@@ -1819,7 +1844,9 @@ def _owned_decode_rounds(
     _prev_end = time.perf_counter()
     # The last prefill chunk's clear, when it was left for the GPU's next
     # work, runs at the first round's end.
-    _last_clear = emitted - 256 if deferred_clear.pending() else emitted
+    _last_clear = (emitted - _CLEAR_TOKENS if deferred_clear.pending()
+                   else emitted)
+    _clear_held = False
     _mem_seen = [0, 0]
     forced_queue: list[int] = []
     try:
@@ -2154,6 +2181,13 @@ def _owned_decode_rounds(
                                     # expected to run, scored one past.
                                     nbs = _ahead_rows(nbs - 1) + 1
                                     probe = {"probe_next": True}
+                            if _clear_held and _behind_capped:
+                                # The clear the last round booked, while the
+                                # GPU runs the verify: the block's submit
+                                # below waits for it in MLX's hold.
+                                deferred_clear.clear_now()
+                                _clear_held = False
+                                _span("cl")
                             with _behind_submit():
                                 pre = _draft_block(
                                     w_bonus, nxt_hidden, None, nbs,
@@ -2207,6 +2241,12 @@ def _owned_decode_rounds(
                                 # for the next one.
                                 _cache_restore(base)
                                 base = _cache_snapshot(prompt_cache)
+                    if _clear_held:
+                        # The clear the last round booked, while the GPU runs
+                        # what this round submitted.
+                        deferred_clear.clear_now()
+                        _clear_held = False
+                        _span("cl")
                     mx.eval(*w_graph)                         # the one sync
                     _span("sy")
                     if _round_check is not None:
@@ -2373,8 +2413,10 @@ def _owned_decode_rounds(
                 pre_draft, hidden = assumed[2], assumed[3]
                 b = new_tokens[-1]
                 kv_offset += accepted + 1
-                if emitted + n_new - _last_clear >= 256 and not _KEEP_BUFFERS:
-                    deferred_clear.clear_now()
+                due = (emitted + n_new - _last_clear >= _CLEAR_TOKENS
+                       and not _KEEP_BUFFERS)
+                _clear_held = _book_clear(_clear_held, due)
+                if due:
                     _last_clear = emitted + n_new
             elif (_early_ok and forced is None and not gated and not copied
                     and thinking_hook is None and copier is None
@@ -2397,8 +2439,10 @@ def _owned_decode_rounds(
                                          accepted, bs)
                     b = new_tokens[-1]
                     kv_offset += accepted + 1
-                    if emitted + n_new - _last_clear >= 256 and not _KEEP_BUFFERS:
-                        deferred_clear.clear_now()
+                    due = (emitted + n_new - _last_clear >= _CLEAR_TOKENS
+                           and not _KEEP_BUFFERS)
+                    _clear_held = _book_clear(_clear_held, due)
+                    if due:
                         _last_clear = emitted + n_new
                     left = max_tokens - (emitted + n_new) + 1
                     nbs = (min(block_total, left) if _prefer_fixed_bs
@@ -2575,8 +2619,9 @@ def _owned_decode_rounds(
                                       kv_valid_len=kv_offset)
             else:
                 kv_offset += accepted + 1
-            if emitted - _last_clear >= 256 and not _KEEP_BUFFERS:
-                deferred_clear.clear_now()
+            due = emitted - _last_clear >= _CLEAR_TOKENS and not _KEEP_BUFFERS
+            _clear_held = _book_clear(_clear_held, due)
+            if due:
                 _last_clear = emitted
             _round_log((_t1 - _t0) * 1e3, (_t2 - _t1) * 1e3,
                        (time.perf_counter() - _t2) * 1e3, accepted, bs,
@@ -2588,6 +2633,9 @@ def _owned_decode_rounds(
             _prev_end = time.perf_counter()
 
     finally:
+        if _clear_held:
+            # Booked in the last round: no round came to run it.
+            deferred_clear.clear_now()
         _drop_prebuilt()
         _walk_report()
         if _assume_ok or _ahead_ok:
