@@ -188,6 +188,14 @@ CONFIGS = {
                          engram_token_map=[(i * 7) % 11 for i in range(64)]),
 }
 
+# Gemma 4 E2B and E4B shaped: 35 layers whose last 20 share KV, a full
+# attention layer every fifth (cuts 1-13), and 42 whose last 18 do, one
+# every sixth (cuts 1-22).
+GEMMA4_SHAPES = {
+    "e2b": dict(num_hidden_layers=35, num_kv_shared_layers=20, sliding_window_pattern=5),
+    "e4b": dict(num_hidden_layers=42, num_kv_shared_layers=18, sliding_window_pattern=6),
+}
+
 # GatherMM runs float32 only on the CPU, so the MoE families run float32;
 # the dense ones run bfloat16, the served activation dtype.
 F32 = {"deepseek_v3", "ernie4_5_moe", "glm4_moe", "gpt_oss", "hunyuan", "minimax",

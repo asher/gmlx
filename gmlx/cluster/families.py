@@ -55,7 +55,8 @@ class _Gemma4Loop(LayerLoop):
     KV that the last layer of its type before them wrote in the same
     forward, so a cut lands at or before the first of those sources, and
     every KV-shared layer runs in the last segment. The per-layer inputs
-    cross as carry, and keep_last as a role: the last KV-writing layer
+    cross as carry, each segment given its own layers' and none sent
+    back, and keep_last as a role: the last KV-writing layer
     writes from every column and the layers after it run on the kept
     ones, in the last segment, as the trunk runs them. That segment
     replies at the width it was sent, the kept columns last and zeros
@@ -170,7 +171,8 @@ class _Gemma4Loop(LayerLoop):
         shared: dict = {}
         for i, c, m in zip(range(start, end), caches, masks):
             kvs, offset = shared.get(trunk.previous_kvs[i], (None, None))
-            pli = None if ple is None else ple[:, :, i, :]
+            # The segment's own per-layer inputs (carry_for).
+            pli = None if ple is None else ple[:, :, i - start, :]
             kept = {}
             if kept_from is not None and i >= kept_from:
                 if i < first:
@@ -184,15 +186,27 @@ class _Gemma4Loop(LayerLoop):
             h, kvs, offset = trunk.layers[i](h, m, c, per_layer_input=pli, shared_kv=kvs,
                                              offset=offset, window=trunk.window_size, **kept)
             shared[i] = (kvs, offset)
+        # The coordinator keeps the per-layer inputs (merge_carry), and its
+        # end reads keep_last only where the columns were cut.
+        back = {k: v for k, v in carry.items() if k != "per_layer_inputs"}
         if end == len(trunk.layers):
-            # The coordinator's end reads no per-layer inputs, and reads
-            # keep_last only where the columns were cut.
-            drop = {"per_layer_inputs"} | ({"keep_last"} if kept_from is None else set())
-            carry = {k: v for k, v in carry.items() if k not in drop}
-            if kept_from is not None:
+            if kept_from is None:
+                back.pop("keep_last", None)
+            else:
                 pad = mx.zeros((h.shape[0], shift, *h.shape[2:]), h.dtype)
                 h = mx.concatenate([pad, h], axis=1)
-        return h, carry
+        return h, back
+
+    def carry_for(self, trunk, carry, start, end):
+        ple = carry.get("per_layer_inputs")
+        if ple is None:
+            return carry
+        return {**carry, "per_layer_inputs": ple[:, :, start:end]}
+
+    def merge_carry(self, trunk, carry, back):
+        if "per_layer_inputs" not in carry:
+            return back
+        return {**back, "per_layer_inputs": carry["per_layer_inputs"]}
 
     def end(self, trunk, h, carry, kw):
         if "keep_last" in carry:
@@ -476,7 +490,9 @@ class _KimiK3Loop(_HybridLoop):
     inputs: every ``attn_res_block_size``-th layer banks its input, and each
     layer mixes the bank before its attention and its FFN, the end before
     the norm. The bank crosses as carry, stacked; the normed copies the
-    scores read are made again from it, as the trunk makes them."""
+    scores read are made again from it, as the trunk makes them. A
+    segment returns only the entries it banked, and the coordinator adds
+    them to the bank it holds."""
 
     def spec(self, trunk) -> ClusterSpec:
         n = len(trunk.layers)
@@ -501,11 +517,19 @@ class _KimiK3Loop(_HybridLoop):
 
     def layers(self, trunk, h, cache_seg, start, end, aux, carry):
         mixer = self._mixer(trunk, carry)
+        held = len(mixer.raw)
         for i, c in self.pairs(trunk, cache_seg, start, end):
             h = trunk.layers[i](h, mixer, mask=aux[self.kind(trunk, i)], cache=c)
-        if not mixer.raw:
-            return h, carry
-        return h, {**carry, "bank": mx.stack(mixer.raw)}
+        back = {k: v for k, v in carry.items() if k != "bank"}
+        if len(mixer.raw) > held:
+            back["bank"] = mx.stack(mixer.raw[held:])
+        return h, back
+
+    def merge_carry(self, trunk, carry, back):
+        banks = [b for b in (carry.get("bank"), back.get("bank")) if b is not None]
+        if not banks:
+            return back
+        return {**back, "bank": banks[0] if len(banks) == 1 else mx.concatenate(banks)}
 
     def end(self, trunk, h, carry, kw):
         score = getattr(trunk, "output_res_score", None)

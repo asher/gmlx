@@ -18,7 +18,9 @@ the role names in ``ClusterSpec.carry_roles``: the token ids, key picks
 or n-gram rows a wide-residual family's later layers read, Gemma 4's
 per-layer inputs and kept-column count, Kimi-K3's residual bank.
 hunyuan's shared KV resets at the cuts its adapter allows, so it has
-none.
+none. Each segment gets ``carry_for`` its range, and ``merge_carry``
+joins what it returns to the carry the coordinator holds, so a segment
+need not send back what the coordinator keeps.
 
 The registry maps a ``model_type`` to its adapter. ``families.py``
 registers them and lists every other model type with the reason it is
@@ -129,6 +131,17 @@ class SegmentAdapter:
     def end(self, trunk, h, carry, kw):
         raise NotImplementedError
 
+    def carry_for(self, trunk, carry, start, end) -> dict:
+        """The carry segment ``[start, end)`` is given: all of it, unless
+        the family gives a segment only the part it reads."""
+        return carry
+
+    def merge_carry(self, trunk, carry, back) -> dict:
+        """The carry after a segment, from ``carry``, the one held before
+        it, and ``back``, the one it returned: ``back``, unless the family
+        has a segment return only what it made."""
+        return back
+
     def make_cache(self, owner, start, end) -> list:
         raise NotImplementedError
 
@@ -162,8 +175,10 @@ class SegmentAdapter:
         crossing the wire codec."""
         h, carry = self.begin(trunk, inputs, cache, kw)
         for seg_trunk, cache_seg, start, end in segments:
-            aux = self.local_aux(seg_trunk, h, cache_seg, start, end, carry)
-            h, carry = self.layers(seg_trunk, h, cache_seg, start, end, aux, carry)
+            given = self.carry_for(trunk, carry, start, end)
+            aux = self.local_aux(seg_trunk, h, cache_seg, start, end, given)
+            h, back = self.layers(seg_trunk, h, cache_seg, start, end, aux, given)
+            carry = self.merge_carry(trunk, carry, back)
         return self.end(trunk, h, carry, kw)
 
 

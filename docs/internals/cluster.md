@@ -421,7 +421,9 @@ and MLA layers whose residual every `attn_res_block_size`-th layer
 banks: each layer mixes the bank into its residual before its attention
 and its FFN, and the end does before the norm. The bank crosses as
 carry, stacked, and each segment makes the normed copies the scores read
-from it again, as the trunk makes them.
+from it again, as the trunk makes them. A follower is sent the whole
+bank and sends back only the entries its layers banked, which the
+coordinator adds to the bank it holds (`merge_carry`).
 
 The Gemma 4 text trunk's last `num_kv_shared_layers` layers write no KV:
 each reads the KV that the last layer of its type before them wrote in
@@ -430,9 +432,10 @@ so the last segment holds them and every KV-shared layer, and a
 segment's cache list holds only its layers that write KV (`cache_count`).
 On E2B the cuts are 1 to 13 and on E4B 1 to 22; 26B-A4B and 31B share no
 KV and cut at any layer. The per-layer inputs of E2B and E4B cross as
-carry, and only the coordinator reads their tables. A split Gemma 4
-trunk refuses a caller mask, token types, hidden-state and shared-KV
-captures, and `logits_to_keep`.
+carry, and only the coordinator reads their tables. Each segment is
+sent the inputs of its own layers (`carry_for`) and sends none back. A
+split Gemma 4 trunk refuses a caller mask, token types, hidden-state and
+shared-KV captures, and `logits_to_keep`.
 
 The wide adapters run trunks whose residual is `hc_mult` streams from
 the embedding to the head: deepseek_v4, hy_v4, hy_v4_flash and
@@ -589,7 +592,11 @@ placement of the plan, in order (`hop.load` sends the LOAD). It swaps
 the trunk's class for a subclass whose `__call__` runs the adapter's
 `begin`, the local layers, then `Hop.run` per remote segment, then `end`,
 with the trunk's signature, module and name, so the engine's probes read
-as before. The model's class gets a `make_cache` that gives the local
+as before. Each segment gets the adapter's `carry_for` its range, and
+`merge_carry` joins the carry it returns to the carry the coordinator
+holds, so a family can keep there what a segment need not send back:
+Gemma 4's per-layer inputs, Kimi-K3's bank entries made before the
+segment. The model's class gets a `make_cache` that gives the local
 layers' caches and one `RemoteSegmentCache` per hop, and a
 `fused_greedy_decode` of None where the model has one, as that path runs
 every layer here. `Split.uninstall` gives both their classes back.

@@ -8,8 +8,10 @@ whole model's forward, and leaves its ``__call__`` untouched:
 
 - The trunk's class becomes a subclass whose ``__call__`` runs the
   adapter's ``begin``, the local layers, then one :meth:`Hop.run` per
-  remote segment in order, then ``end``. It keeps the trunk's signature,
-  module and name, so the engine's probes of the trunk read as before.
+  remote segment in order, then ``end``. Each segment gets the adapter's
+  ``carry_for`` its range, and ``merge_carry`` joins what it returns to
+  the carry held here. It keeps the trunk's signature, module and name,
+  so the engine's probes of the trunk read as before.
   The last follower returns every column and ``end`` runs on the shape the
   whole model's trunk runs it on: a norm of fewer columns is not bit for
   bit the same at more than one row, so no column is cut before it. An
@@ -83,8 +85,10 @@ class Split:
                                  f"got {len(cache)}")
             local, remote = cache[:n], cache[n:]
         h, carry = adapter.begin(trunk, inputs, cache, kw)
-        aux = adapter.local_aux(trunk, h, local, 0, c, carry)
-        h, carry = adapter.layers(trunk, h, local, 0, c, aux, carry)
+        given = adapter.carry_for(trunk, carry, 0, c)
+        aux = adapter.local_aux(trunk, h, local, 0, c, given)
+        h, back = adapter.layers(trunk, h, local, 0, c, aux, given)
+        carry = adapter.merge_carry(trunk, carry, back)
         phase = _phase(h)
         for hop, rc in zip(self.hops, remote):
             if rc is not None:
@@ -96,8 +100,9 @@ class Split:
                 elif rc.segment is not hop:
                     raise ValueError(f"a cache of another segment for layers "
                                      f"{hop.start}-{hop.end}")
-            h, carry = hop.run(h, carry, rc, carry_roles=self.spec.carry_roles,
-                               phase=phase)
+            given = adapter.carry_for(trunk, carry, hop.start, hop.end)
+            h, back = hop.run(h, given, rc, carry_roles=self.spec.carry_roles, phase=phase)
+            carry = adapter.merge_carry(trunk, carry, back)
         return adapter.end(trunk, h, carry, kw)
 
     def make_cache(self) -> list:

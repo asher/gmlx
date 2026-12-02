@@ -24,7 +24,7 @@ from gmlx.cluster.placement import KIND_SPLIT, Placement, Plan
 from gmlx.cluster.segment import Segment
 from gmlx.models.vlm_text_only import Model as TextModel
 from test_residency import make_pool
-from tiny_families import CONFIGS, F32, WIDE, build, copy
+from tiny_families import CONFIGS, F32, GEMMA4_SHAPES, WIDE, build, copy
 
 pytestmark = pytest.mark.host_gb(64)
 
@@ -81,46 +81,54 @@ def _as(model, dt):
 
 
 @pytest.fixture
-def split_env(nodes, monkeypatch):
+def split_env(nodes, make_node, monkeypatch):
+    """``make(fam, cut, dt)``: the whole model and its split at ``cut``, or
+    at each cut of a tuple, one follower per segment after the first."""
     made = []
 
     def make(fam, cut, dt):
         a, b = nodes
+        cuts = (cut,) if isinstance(cut, int) else tuple(cut)
         ref = _as(build(fam), dt)
         adapter = contract.adapter_for(fam)
         n = adapter.spec(adapter.trunk_of(ref)).n_layers
-
-        def tail():
-            t = _as(copy(ref, fam), dt)
-            adapter.prune(t, Segment(cut, n, n))
-            return t
+        bounds = list(zip(cuts, cuts[1:] + (n,)))
 
         def spec(path, identity, start, end, kv):
+            def load(s):
+                t = _as(copy(ref, fam), dt)
+                adapter.prune(t, Segment(start, end, n))
+                return t, adapter
             return SegmentSpec(path=path, identity=identity, segment=Segment(start, end, n),
-                               model_type=fam, weight_bytes=1 << 20, kv_bytes=kv,
-                               loader=lambda s: (tail(), adapter))
+                               model_type=fam, weight_bytes=1 << 20, kv_bytes=kv, loader=load)
         monkeypatch.setattr(host_mod, "_spec", spec)
-        _, pool, _ = make_pool(64, {})
-        hosting = Hosting(b.listener, pool, lambda ident, name: "/nonexistent/fake.gguf")
-        link = a.link_to(b)
-        h = hop.load(link, identity=IDENT, file="fake.gguf", start=cut, end=n,
-                     kv_bytes=1 << 20)
+        hops, parts = [], []
+        for j, (s, e) in enumerate(bounds):
+            f = b if j == 0 else make_node(f"beta{j}")
+            if j:
+                f.listen()
+                a.pair_to(f)
+            _, pool, _ = make_pool(64, {})
+            hosting = Hosting(f.listener, pool, lambda ident, name: "/nonexistent/fake.gguf")
+            link = a.link_to(f)
+            hops.append(hop.load(link, identity=IDENT, file="fake.gguf", start=s, end=e,
+                                 kv_bytes=1 << 20))
+            parts.append(SimpleNamespace(link=link, pool=pool, hosting=hosting, b=f))
         head = _as(copy(ref, fam), dt)
-        adapter.prune(head, Segment(0, cut, n))
-        plan = Plan(KIND_SPLIT, (Placement("alpha", 0, cut, 1, 1000, 1, 1),
-                                 Placement("beta", cut, n, 1, 1000, 1, 1)),
+        adapter.prune(head, Segment(0, cuts[0], n))
+        plan = Plan(KIND_SPLIT, (Placement("alpha", 0, cuts[0], 1, 1000, 1, 1),
+                                 *(Placement(p.b.name, s, e, 1, 1000, 1, 1)
+                                   for p, (s, e) in zip(parts, bounds))),
                     ctx=64, width=1, fits=True)
-        split = coordinator.install(head, adapter, plan, [h])
-        env = SimpleNamespace(ref=ref, head=head, split=split, link=link, pool=pool,
-                              hosting=hosting, b=b)
-        made.append(env)
-        return env
+        split = coordinator.install(head, adapter, plan, hops)
+        made.extend(parts)
+        return SimpleNamespace(ref=ref, head=head, split=split, **vars(parts[0]))
     yield make
-    for env in made:
-        env.link.bye()
-        env.b.settle()
-        env.pool.clear()
-        env.hosting.close()
+    for p in made:
+        p.link.bye()
+        p.b.settle()
+        p.pool.clear()
+        p.hosting.close()
 
 
 def _step(model, toks, caches, **kw):
@@ -137,29 +145,74 @@ def _same(want, got, what):
             f"{what} step {i}"
 
 
+def _join_filter(model):
+    """A left-padded batch, a row joined into it, rows filtered out."""
+    main = ar._make_cache(model, [0, 2])
+    outs = [_step(model, [P1, [0, 0] + P3], main)]
+    for toks in ([[11], [19]], [[40], [6]]):
+        outs.append(_step(model, toks, main))
+    new = ar._make_cache(model, [0])
+    outs.append(_step(model, [P2], new))
+    main = ar._extend_cache(main, new)
+    for toks in ([[7], [8], [9]], [[21], [22], [23]]):
+        outs.append(_step(model, toks, main))
+    keep = mx.array([0, 2], mx.int32)
+    for c in main:
+        c.filter(keep)
+    for toks in ([[31], [32]], [[41], [42]]):
+        outs.append(_step(model, toks, main))
+    return outs
+
+
 @pytest.mark.parametrize("fam,cut,dt", _cases(every_cut=True))
 def test_a_batch_with_a_join_and_a_filter_runs_as_the_whole_model(split_env, fam, cut, dt):
     env = split_env(fam, cut, dt)
-
-    def run(model):
-        main = ar._make_cache(model, [0, 2])
-        outs = [_step(model, [P1, [0, 0] + P3], main)]
-        for toks in ([[11], [19]], [[40], [6]]):
-            outs.append(_step(model, toks, main))
-        new = ar._make_cache(model, [0])
-        outs.append(_step(model, [P2], new))
-        main = ar._extend_cache(main, new)
-        for toks in ([[7], [8], [9]], [[21], [22], [23]]):
-            outs.append(_step(model, toks, main))
-        keep = mx.array([0, 2], mx.int32)
-        for c in main:
-            c.filter(keep)
-        for toks in ([[31], [32]], [[41], [42]]):
-            outs.append(_step(model, toks, main))
-        return outs
-
-    _same(run(env.ref), run(env.head), "batch")
+    _same(_join_filter(env.ref), _join_filter(env.head), "batch")
     assert memory.bound_split() is None
+
+
+def _token_bytes(env):
+    """``(sent, got back)`` tensor bytes of each hop for one decode token
+    of a one-row prompt."""
+    caches = env.head.make_cache()
+    _step(env.head, [P1], caches)
+    _step(env.head, [[11]], caches)
+    out = []
+    for h in env.split.hops:
+        stage = h.ledger.summary()["decode"]
+        assert stage["count"] == 1
+        out.append((stage["bytes_out"]["p50"], stage["bytes_in"]["p50"]))
+    return out
+
+
+# Kimi-K3 on eight layers, layers 0, 3 and 6 banking their inputs.
+KIMI8 = dict(num_hidden_layers=8, layer_types=["linear_attention", "full_attention"] * 4,
+             attn_res_block_size=3)
+
+
+def test_a_kimi_k3_follower_sends_back_only_the_bank_entries_it_made(split_env, monkeypatch):
+    """Cuts 2 and 5: the first follower is sent layer 0's entry and sends
+    back layer 3's, the last is sent both and sends back layer 6's. The
+    split runs as the whole model through a join and a filter."""
+    monkeypatch.setitem(CONFIGS, "kimi_k3", {**CONFIGS["kimi_k3"], **KIMI8})
+    env = split_env("kimi_k3", (2, 5), mx.float32)
+    row = CONFIGS["kimi_k3"]["hidden_size"] * 4
+    assert _token_bytes(env) == [(2 * row, 2 * row), (3 * row, 2 * row)]
+    _same(_join_filter(env.ref), _join_filter(env.head), "batch")
+
+
+@pytest.mark.parametrize("shape", sorted(GEMMA4_SHAPES))
+def test_a_gemma4_segment_is_sent_only_its_own_per_layer_inputs(split_env, monkeypatch, shape):
+    """Cuts 4 and 9: each follower is sent the per-layer inputs of its own
+    layers and sends none back. The split runs as the whole model through
+    a join and a filter."""
+    cfg = {**CONFIGS["gemma4_text"], **GEMMA4_SHAPES[shape]}
+    monkeypatch.setitem(CONFIGS, "gemma4_text", cfg)
+    env = split_env("gemma4_text", (4, 9), mx.float32)
+    row, per = cfg["hidden_size"] * 4, cfg["hidden_size_per_layer_input"] * 4
+    n = cfg["num_hidden_layers"]
+    assert _token_bytes(env) == [(row + 5 * per, row), (row + (n - 9) * per, row)]
+    _same(_join_filter(env.ref), _join_filter(env.head), "batch")
 
 
 def merged_rows(model, step=_step):

@@ -16,7 +16,7 @@ from gmlx.cache import kv_cache
 from gmlx.cluster import contract, protocol
 from gmlx.cluster.contract import PrunedLayer, PrunedModule
 from gmlx.cluster.segment import Segment
-from tiny_families import CONFIGS, WIDE, build, copy
+from tiny_families import CONFIGS, GEMMA4_SHAPES, WIDE, build, copy
 
 PROMPT = [[5, 9, 30, 41, 7, 60, 12], [3, 8, 22, 17, 50, 2, 33]]
 DECODE = [[[11], [19]], [[40], [6]]]
@@ -37,8 +37,9 @@ def _wire(h, carry, roles):
 
 def _install(adapter, owners, bounds):
     """Swap the coordinator's trunk for one that runs ``begin``, each
-    segment on its own owner's trunk with the hidden state crossing the
-    codec, then ``end``. The model's own ``__call__`` runs the head."""
+    segment on its own owner's trunk with the hidden state and the carry
+    for its range crossing the codec, then ``end``, as the coordinator
+    runs them. The model's own ``__call__`` runs the head."""
     head = adapter.trunk_of(owners[0])
     base = type(head)
     roles = adapter.spec(head).carry_roles
@@ -52,16 +53,18 @@ def _install(adapter, owners, bounds):
         for j, (owner, (s, e)) in enumerate(zip(owners, bounds)):
             trunk = adapter.trunk_of(owner)
             seg = None if cache is None else cache[at[j]:at[j + 1]]
+            given = adapter.carry_for(self, carry, s, e)
             if s:
-                h, carry = _wire(h, carry, roles)
+                h, given = _wire(h, given, roles)
                 sent = h.shape
-            aux = adapter.local_aux(trunk, h, seg, s, e, carry)
-            h, carry = adapter.layers(trunk, h, seg, s, e, aux, carry)
+            aux = adapter.local_aux(trunk, h, seg, s, e, given)
+            h, back = adapter.layers(trunk, h, seg, s, e, aux, given)
             mx.eval(h)
             if s:
                 # Hop.run takes only a reply of the shape it sent.
                 assert h.shape == sent, (h.shape, sent)
-                h, carry = _wire(h, carry, roles)
+                h, back = _wire(h, back, roles)
+            carry = adapter.merge_carry(self, carry, back)
         return adapter.end(self, h, carry, kw)
 
     head.__class__ = type(base.__name__, (base,), {"__call__": __call__})
@@ -432,6 +435,21 @@ def test_gemma4_cuts_where_every_kv_shared_layer_runs_with_its_source():
     assert adapter.spec(trunk).cuts == (1, 2)
     assert [adapter.cache_count(trunk, s, 6) for s in (1, 2)] == [3, 2]
     assert len(adapter.make_cache(ref, 2, 6)) == 2
+
+
+@pytest.mark.parametrize("batch", [False, True], ids=["b1", "b2"])
+@pytest.mark.parametrize("shape", sorted(GEMMA4_SHAPES))
+def test_a_split_gemma4_of_e2b_or_e4b_shape_runs_as_the_whole_model_at_every_cut(
+        monkeypatch, shape, batch):
+    """Each segment is given only its own layers' per-layer inputs."""
+    mt = "gemma4_text"
+    monkeypatch.setitem(CONFIGS, mt, {**CONFIGS[mt], **GEMMA4_SHAPES[shape]})
+    ref = build(mt)
+    adapter = contract.adapter_for(mt)
+    spec = adapter.spec(adapter.trunk_of(ref))
+    assert spec.cuts == tuple(range(1, 14 if shape == "e2b" else 23))
+    for cuts in [*_plans(spec), (4, 9)]:
+        _check_split(ref, adapter, mt, cuts, spec.n_layers, batch)
 
 
 @pytest.mark.parametrize("kw,what", [
