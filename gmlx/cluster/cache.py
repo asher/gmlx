@@ -155,10 +155,11 @@ class SegmentRef:
 
         The follower applies gmlx's own cache helpers to the segment's
         caches, as the engine applies them to local ones. Every reply on a
-        cache carries ``size`` (its tokens) and ``bytes`` (its KV bytes on
-        the follower), and an op that makes a cache carries its
-        ``handle``. Each op mirrors one engine helper: EXTEND promotes a
-        single-row cache as the engine's ``_extend_cache`` does. A
+        cache carries ``size`` (its tokens), ``bytes`` (its KV bytes on
+        the follower) and ``empty`` (whether it holds no state), and an op
+        that makes a cache carries its ``handle``. Each op mirrors one
+        engine helper: EXTEND promotes a single-row cache as the engine's
+        ``_extend_cache`` does. A
         snapshot CLONE, and one with ``reserve`` (a copy with room for that
         many tokens, a request's cache from its clone), clone each layer
         with the prefix cache's clone helper, answering E_REFUSED when that
@@ -204,6 +205,7 @@ class RemoteSegmentCache(_BaseCache):
         self.batch = batch
         self._left_padding = None if left_padding is None else [int(p) for p in left_padding]
         self._size = 0
+        self._empty: bool | None = None
         self.remote_bytes = 0
         self._lock = threading.Lock()
 
@@ -225,7 +227,11 @@ class RemoteSegmentCache(_BaseCache):
         return self._size
 
     def empty(self) -> bool:
-        return self.handle is None or self._size == 0
+        # Recurrent layers hold state but no tokens: the follower says
+        # which, and a reply without the field leaves the size to tell.
+        if self.handle is None:
+            return True
+        return self._size == 0 if self._empty is None else self._empty
 
     def is_trimmable(self):
         return False
@@ -263,6 +269,8 @@ class RemoteSegmentCache(_BaseCache):
     def _note(self, reply: dict) -> None:
         if "size" in reply:
             self._size = int(reply["size"])
+        if "empty" in reply:
+            self._empty = bool(reply["empty"])
         if "bytes" in reply:
             self.remote_bytes = int(reply["bytes"])
 

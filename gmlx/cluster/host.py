@@ -424,7 +424,7 @@ class SegmentHost:
             _eval(held.caches)
             held.live = True
             held.nbytes = _nbytes(held.caches)
-            meta = {"size": _size(held.caches), "bytes": held.nbytes}
+            meta = _reply(held.caches, held.nbytes)
         out = [protocol.Tensor.from_mx(h, protocol.ROLE_HIDDEN)]
         for i, role in enumerate(spec.carry_roles):
             if role in carry:
@@ -574,13 +574,13 @@ class SegmentHost:
         elif op == Op.CACHE_RESERVE:
             self._reserve(target, _int(meta, "tokens"))
         target.nbytes = _nbytes(target.caches)
-        return {"size": _size(target.caches), "bytes": target.nbytes}
+        return _reply(target.caches, target.nbytes)
 
     def _made(self, new: int | None, held: _Held) -> dict:
         assert new is not None
         held.nbytes = _nbytes(held.caches)
         self.held[new] = held
-        return {"handle": new, "size": _size(held.caches), "bytes": held.nbytes}
+        return {"handle": new, **_reply(held.caches, held.nbytes)}
 
     def _make(self, meta: dict) -> _Held:
         from types import SimpleNamespace
@@ -827,6 +827,23 @@ def _array_bytes(tree) -> int:
     if isinstance(tree, (list, tuple)):
         return sum(_array_bytes(v) for v in tree)
     return 0
+
+
+def _reply(caches, nbytes: int) -> dict:
+    """What a reply says of a cache: its tokens, its bytes, and whether it
+    holds no state. A recurrent layer holds state and no tokens, so a
+    segment of recurrent layers only cannot say it by its size."""
+    size = _size(caches)
+    return {"size": size, "bytes": nbytes,
+            "empty": size == 0 and not any(_recurrent_state(c) for c in caches)}
+
+
+def _recurrent_state(c) -> bool:
+    from gmlx.cache.kv_cache import ArraysCache, CacheList
+
+    if isinstance(c, CacheList):
+        return any(_recurrent_state(x) for x in c.caches)
+    return isinstance(c, ArraysCache) and not c.empty()
 
 
 def _size(caches) -> int:

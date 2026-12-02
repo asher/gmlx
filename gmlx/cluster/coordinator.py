@@ -50,6 +50,7 @@ class Split:
         self.hops = list(hops)
         self.spec = adapter.spec(trunk)
         self.local_end = plan.placements[0].end
+        self.local_caches = adapter.cache_count(trunk, 0, self.local_end)
         self.closed = False
         p0 = plan.placements[0]
         self._shares = [_share(p, p0) for p in plan.placements[1:]]
@@ -68,15 +69,15 @@ class Split:
         return out
 
     def _run(self, trunk, adapter, inputs, cache, kw):
-        c = self.local_end
+        c, n = self.local_end, self.local_caches
         if cache is None:
             local, remote = None, [None] * len(self.hops)
         else:
             cache = list(cache)
-            if len(cache) != c + len(self.hops):
-                raise ValueError(f"this split model takes {c + len(self.hops)} caches, "
+            if len(cache) != n + len(self.hops):
+                raise ValueError(f"this split model takes {n + len(self.hops)} caches, "
                                  f"got {len(cache)}")
-            local, remote = cache[:c], cache[c:]
+            local, remote = cache[:n], cache[n:]
         h, carry = adapter.begin(trunk, inputs, cache, kw)
         aux = adapter.local_aux(trunk, h, local, 0, c, carry)
         h, carry = adapter.layers(trunk, h, local, 0, c, aux, carry)

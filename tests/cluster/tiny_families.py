@@ -12,6 +12,8 @@ _BASE = {"hidden_size": 32, "num_hidden_layers": 4, "intermediate_size": 64,
          "rms_norm_eps": 1e-5, "vocab_size": 64, "max_position_embeddings": 128,
          "rope_theta": 10000.0, "tie_word_embeddings": False}
 _MIXED = ["sliding_attention", "full_attention", "full_attention", "sliding_attention"]
+_GDN = {"linear_num_value_heads": 4, "linear_num_key_heads": 2, "linear_key_head_dim": 8,
+        "linear_value_head_dim": 8, "linear_conv_kernel_dim": 4, "full_attention_interval": 2}
 
 
 def _cfg(model_type, **kw):
@@ -68,12 +70,51 @@ CONFIGS = {
     "gemma": _cfg("gemma"),
     "gpt_oss": _cfg("gpt_oss", num_local_experts=4, num_experts_per_tok=2,
                     sliding_window=4),
+    "glm4": _cfg("glm4", attention_bias=False, partial_rotary_factor=0.5),
+    "qwen2_moe": _cfg("qwen2_moe", num_experts_per_tok=2, num_experts=4,
+                      moe_intermediate_size=16, shared_expert_intermediate_size=16),
+    "hy_v3": _cfg("hy_v3", num_experts=4, num_experts_per_tok=2, num_shared_experts=1,
+                  expert_hidden_dim=16, first_k_dense_replace=1,
+                  rope_parameters={"rope_type": "default", "rope_theta": 10000.0}),
+    # Gated delta layers 0 and 2, full attention layers 1 and 3.
+    "qwen3_5": _cfg("qwen3_5", **_GDN),
+    "qwen3_5_moe": _cfg("qwen3_5_moe", **_GDN, num_experts=4, num_experts_per_tok=2,
+                        moe_intermediate_size=16, shared_expert_intermediate_size=16),
+    "qwen3_next": _cfg("qwen3_next", **_GDN, num_experts=4, num_experts_per_tok=2,
+                       decoder_sparse_step=1, shared_expert_intermediate_size=16,
+                       mlp_only_layers=[0], moe_intermediate_size=16,
+                       partial_rotary_factor=0.5),
+    # Two Mamba layers, attention, Mamba: some segments hold no attention.
+    "granitemoehybrid": _cfg("granitemoehybrid", attention_bias=False,
+                             embedding_multiplier=4.0, attention_multiplier=0.125,
+                             logits_scaling=2.0, residual_multiplier=0.5,
+                             layer_types=["mamba", "mamba", "attention", "mamba"],
+                             num_local_experts=4, num_experts_per_tok=2,
+                             shared_intermediate_size=16, mamba_n_heads=4, mamba_d_head=8,
+                             mamba_proj_bias=False, mamba_d_state=8, mamba_d_conv=4,
+                             mamba_n_groups=1, mamba_conv_bias=True),
+    "falcon_h1": _cfg("falcon_h1", mamba_d_ssm=32, mamba_n_heads=4, mamba_d_head=8,
+                      mamba_d_state=8, mamba_chunk_size=4, mamba_d_conv=4),
+    # Mamba, attention, a dense MLP and a MoE layer (neither holds a cache),
+    # Mamba, attention.
+    "nemotron_h": _cfg("nemotron_h", attention_bias=False, mamba_num_heads=4,
+                       mamba_head_dim=8, mamba_proj_bias=False, ssm_state_size=8,
+                       conv_kernel=4, n_groups=1, mlp_bias=False, layer_norm_epsilon=1e-5,
+                       use_bias=False, use_conv_bias=True,
+                       hybrid_override_pattern=list("M*-EM*"), moe_intermediate_size=16,
+                       moe_shared_expert_intermediate_size=16, n_group=1,
+                       n_routed_experts=4, n_shared_experts=1, topk_group=1,
+                       num_experts_per_tok=2, norm_topk_prob=True,
+                       routed_scaling_factor=1.0),
+    "lfm3": _cfg("lfm3", layer_types=["conv", "sliding_attention", "full_attention", "conv"],
+                 sliding_window=4, conv_L_cache=3),
 }
 
 # GatherMM runs float32 only on the CPU, so the MoE families run float32;
 # the dense ones run bfloat16, the served activation dtype.
 F32 = {"deepseek_v3", "ernie4_5_moe", "glm4_moe", "gpt_oss", "hunyuan", "minimax",
-       "minimax_m3", "qwen3_moe"}
+       "minimax_m3", "qwen3_moe", "qwen2_moe", "hy_v3", "qwen3_5_moe", "qwen3_next",
+       "granitemoehybrid", "nemotron_h"}
 
 
 def dtype(model_type):

@@ -51,9 +51,17 @@ def _cuts(fam):
     return list(ad.spec(ad.trunk_of(ref)).cuts)
 
 
-def _cases(every_cut: bool):
+def _keeps(fam) -> bool:
+    """True when the text wrapper hands the head only the kept columns;
+    the engine runs every other model's prefill at full width."""
+    return TextModel(build(fam), {}).language_model.supports_logits_to_keep
+
+
+def _cases(every_cut: bool, keeps: bool = False):
     out = []
     for fam in BATCHED:
+        if keeps and not _keeps(fam):
+            continue
         cuts = _cuts(fam)
         for cut in (cuts if every_cut else cuts[len(cuts) // 2:][:1]):
             for dt in _dtypes(fam):
@@ -150,7 +158,7 @@ def test_a_batch_with_a_join_and_a_filter_runs_as_the_whole_model(split_env, fam
     assert memory.bound_split() is None
 
 
-@pytest.mark.parametrize("fam,cut,dt", _cases(every_cut=False))
+@pytest.mark.parametrize("fam,cut,dt", _cases(every_cut=False, keeps=True))
 def test_a_prefill_that_keeps_its_last_column_at_three_rows_runs_as_the_whole_model(
         split_env, fam, cut, dt):
     env = split_env(fam, cut, dt)
@@ -218,10 +226,49 @@ def _engine(lm):
     return [out.get(u, []) for u in uids]
 
 
+def _served(model):
+    """The text wrapper the server makes, which finds an embedding nested
+    deeper than the wrapper looks (Qwen3.5 dense, Nemotron-H)."""
+    from gmlx.serve.bridge_vlm import _ensure_text_embedding_probe
+
+    wrapped = TextModel(model, {})
+    _ensure_text_embedding_probe(wrapped, model)
+    return wrapped.language_model
+
+
 @pytest.mark.parametrize("fam,cut,dt", _cases(every_cut=False))
 def test_the_serve_engine_over_a_split_decodes_as_the_whole_model(split_env, fam, cut, dt):
     env = split_env(fam, cut, dt)
-    want = _engine(TextModel(env.ref, {}).language_model)
-    got = _engine(TextModel(env.head, {}).language_model)
+    want = _engine(_served(env.ref))
+    got = _engine(_served(env.head))
     assert [len(r) for r in got] == [6, 2, 4, 5]
     assert got == want
+
+
+def test_a_prefix_copy_of_a_segment_of_recurrent_layers_only_restores_as_the_whole_model(
+        split_env):
+    """The follower holds layer 3 alone, a Mamba layer: its caches hold
+    state and no tokens. The serve path's row snapshot takes it, the exact
+    prefix cache stores it, and a lookup restores it, as the whole
+    model's."""
+    from gmlx.cache.apc_manager import GmlxAPCManager
+    from gmlx.cache.snapshot import row_snapshot
+
+    env = split_env("granitemoehybrid", 3, mx.float32)
+    assert env.split.adapter.kind(env.split.trunk, 3) == "ssm"
+    prompt = P1 + P2 + P3
+
+    def run(model):
+        caches = model.make_cache()
+        outs = [_step(model, [prompt], caches)]
+        snap = row_snapshot(caches, 0)
+        assert snap is not None and not snap[-1].empty()
+        man = GmlxAPCManager(num_blocks=8, block_size=16)
+        assert man.store_exact_cache(prompt, snap)
+        restored, n = man.lookup_exact_cache(prompt + [11])
+        assert n == len(prompt)
+        for tok in (11, 19, 40):
+            outs.append(_step(model, [[tok]], restored))
+        return outs
+
+    _same(run(env.ref), run(env.head), "restored")

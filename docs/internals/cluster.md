@@ -406,13 +406,26 @@ cross-layer attention reuses KV within a group of layers, so its legal
 cuts are the group starts. An adapter names the trunk classes it was
 written against and refuses any other.
 
+The hybrid adapter runs trunks that mix attention with recurrent layers
+(gated delta, Mamba, short conv): qwen3_5, qwen3_5_moe, qwen3_next,
+granitemoehybrid, falcon_h1, nemotron_h and lfm3. Each layer has a kind
+(full, sliding, recurrent, or none), and each kind's mask comes from the
+segment's first cache of that kind. A Nemotron-H MLP or MoE layer holds
+no cache and no slot in the cache list (`cache_count`), so a cut lands
+only on a layer that holds a cache, with one before it. Pruning keeps
+the kinds on the trunk, as they are read from the layer modules. The
+Qwen3.5 trunk of the vision path re-runs the whole trunk a row at a
+time, and is refused; the text path's trunk splits. glm4, qwen2_moe and
+hy_v3 are plain loops that cut at any layer.
+
 `tests/cluster/test_contract_conformance.py` runs each registered family
 as a tiny model with random weights. For every legal cut, each segment
 runs on its own pruned copy, the hidden state crosses the frame codec,
 and logits and every cache state equal the unsplit forward through a
 prefill and two decode steps, at one row and at two rows with left
-padding. A model type the arch table gains must be registered or listed
-in `UNSUPPORTED`, or `tests/cluster/test_cluster_arch_tripwire.py` fails.
+padding; a forward with no caches gives the same logits too. A model
+type the arch table gains must be registered or listed in
+`UNSUPPORTED`, or `tests/cluster/test_cluster_arch_tripwire.py` fails.
 
 ## Segment load
 

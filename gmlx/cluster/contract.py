@@ -124,6 +124,11 @@ class SegmentAdapter:
     def make_cache(self, owner, start, end) -> list:
         raise NotImplementedError
 
+    def cache_count(self, trunk, start, end) -> int:
+        """How many caches layers ``[start, end)`` hold: one each, but in a
+        family whose cache list skips the layers that hold none."""
+        return end - start
+
     def prune(self, owner, segment) -> None:
         raise NotImplementedError
 

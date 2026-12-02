@@ -45,7 +45,7 @@
   "mlx_lm/models/exaone.py": {"status": "verbatim", "upstream": "d4902d790ed42c6edd1fe7494e9800869470ee95bc93024536f688fcc88a2cb1"},
   "mlx_lm/models/exaone4.py": {"status": "verbatim", "upstream": "fb7f62b3f2c6e5519e5d90e40506d81c030042bdf2e90d040ecd3b9626f34914"},
   "mlx_lm/models/exaone_moe.py": {"status": "verbatim", "upstream": "0df4f9b87ecf8ceb4fb202de5c285eba50a1a9c6363ce13cc9c893d6b298513e"},
-  "mlx_lm/models/falcon_h1.py": {"status": "verbatim", "upstream": "b888a9795a36d4b92868f7a2bb1e8850f877c45bb81e65fcb0e6e271a640fd96"},
+  "mlx_lm/models/falcon_h1.py": {"sha256": "c8e5ad2405f6ef9381edfef9e22f6d8a04e53324eed40a5e13241bf57b158ed8", "status": "edited", "upstream": "b888a9795a36d4b92868f7a2bb1e8850f877c45bb81e65fcb0e6e271a640fd96"},
   "mlx_lm/models/gated_delta.py": {"sha256": "e85d1bf5fe83f91136f64cfa701b087899582078a6eff01ad47d4748052f1de1", "status": "edited", "upstream": "79c8376a51c694b03e54d2f996ced6ea6c8c42868b8571529f97334db165a3e1"},
   "mlx_lm/models/gemma.py": {"status": "verbatim", "upstream": "8bd836c39701aaaaf615e7089e46965a41346cb415a8f32b02bcf5ce2496bf3c"},
   "mlx_lm/models/gemma2.py": {"sha256": "7ab6df69a0d3ba789a667769b963a95747ccbd34da0a45a649a39d75011e906f", "status": "edited", "upstream": "64b0935b06fe2c4d5d4ed23a9cf62deb6218c55a88b9403a657afe9e2be8f251"},

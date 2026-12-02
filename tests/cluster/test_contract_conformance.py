@@ -35,13 +35,16 @@ def _install(adapter, owners, bounds):
     codec, then ``end``. The model's own ``__call__`` runs the head."""
     head = adapter.trunk_of(owners[0])
     base = type(head)
+    # Where each segment's caches sit in the cache list: a family whose
+    # list skips the layers that hold none counts only the others.
+    at = [adapter.cache_count(head, 0, b) for b in (0, *(e for _, e in bounds))]
 
     def __call__(self, *args, **kwargs):
         inputs, cache, kw = adapter.bind(self, args, kwargs)
         h, carry = adapter.begin(self, inputs, cache, kw)
-        for owner, (s, e) in zip(owners, bounds):
+        for j, (owner, (s, e)) in enumerate(zip(owners, bounds)):
             trunk = adapter.trunk_of(owner)
-            seg = None if cache is None else cache[s:e]
+            seg = None if cache is None else cache[at[j]:at[j + 1]]
             if s:
                 h = _wire(h)
             aux = adapter.local_aux(trunk, h, seg, s, e, carry)
@@ -58,7 +61,13 @@ def _to_batch(c, left_pad=LEFT_PAD):
     """The batch cache the engine makes for ``c`` (``_make_cache``). The
     engine never batches a MiniMax sparse-attention cache (its to_batch
     refuses), so the B=2 run of that family takes plain batch caches and
-    the dense attention they fall back to; B=1 runs the sparse path."""
+    the dense attention they fall back to; B=1 runs the sparse path. A
+    recurrent cache takes the padding in place."""
+    if isinstance(c, kv_cache.CacheList):
+        return kv_cache.CacheList(*(_to_batch(x, left_pad) for x in c.caches))
+    if isinstance(c, kv_cache.ArraysCache):
+        c.left_padding = mx.array(left_pad)
+        return c
     if isinstance(c, kv_cache.RotatingKVCache):
         return kv_cache.BatchRotatingKVCache(c.max_size, left_pad)
     assert isinstance(c, kv_cache.KVCache)
@@ -122,6 +131,20 @@ def _segments(ref, adapter, model_type, cuts, n):
     caches = [c for owner, (s, e) in zip(owners, bounds)
               for c in adapter.make_cache(owner, s, e)]
     return owners, bounds, caches
+
+
+@pytest.mark.parametrize("model_type", sorted(CONFIGS))
+def test_split_forward_without_caches_equals_unsplit(model_type):
+    """A forward with no caches, as a scoring pass runs one."""
+    ref = build(model_type)
+    adapter = contract.adapter_for(model_type)
+    spec = adapter.spec(adapter.trunk_of(ref))
+    want = copy(ref, model_type)(mx.array(PROMPT))
+    for cuts in _plans(spec):
+        owners, bounds, _ = _segments(ref, adapter, model_type, cuts, spec.n_layers)
+        _install(adapter, owners, bounds)
+        got = owners[0](mx.array(PROMPT))
+        assert got.dtype == want.dtype and mx.array_equal(got, want), f"cuts {cuts}"
 
 
 def _check_split(ref, adapter, model_type, cuts, n, batch):
@@ -235,6 +258,33 @@ def test_hunyuan_cuts_only_at_a_shared_kv_group():
     adapter = contract.adapter_for("hunyuan")
     spec = adapter.spec(adapter.trunk_of(build("hunyuan")))
     assert spec.cuts == (2,) and spec.n_layers == 4 and spec.min_head_layers == 1
+
+
+def test_a_cut_lands_on_a_layer_that_holds_a_cache():
+    """Nemotron-H's cache list skips its MLP and MoE layers: no segment
+    starts on one, so every segment's caches are its own run of the
+    list."""
+    adapter = contract.adapter_for("nemotron_h")
+    trunk = adapter.trunk_of(build("nemotron_h"))
+    assert "".join(layer.block_type for layer in trunk.layers) == "M*-EM*"
+    assert adapter.spec(trunk).cuts == (1, 4, 5)
+    assert [adapter.cache_count(trunk, s, e) for s, e in ((0, 1), (1, 4), (4, 6))] == [1, 1, 2]
+
+
+def test_the_qwen3_5_vision_trunk_is_refused():
+    """The vision path's trunk runs a row at a time through the whole
+    trunk; a split runs the text trunk only."""
+    from types import SimpleNamespace
+
+    from gmlx.cluster.errors import ClusterRefusal
+    from gmlx.models.qwen35.language import Qwen3_5Model
+    from gmlx.models.qwen35.moe_language import Qwen3_5MoeModel
+
+    for cls in (Qwen3_5Model, Qwen3_5MoeModel):
+        owner = SimpleNamespace(language_model=SimpleNamespace(model=cls.__new__(cls)))
+        for model_type in ("qwen3_5", "qwen3_5_moe"):
+            with pytest.raises(ClusterRefusal, match="per-row fallback"):
+                contract.adapter_for(model_type).check(owner)
 
 
 def test_an_adapter_refuses_a_trunk_it_was_not_written_for():

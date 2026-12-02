@@ -21,6 +21,6 @@ def test_the_lists_name_only_arch_table_types_and_give_reasons():
     assert set(contract.registered()) <= types
     assert set(families.UNSUPPORTED) <= types
     assert all(r.strip() for r in families.UNSUPPORTED.values())
-    assert contract.adapter_for("qwen3_5") is None
-    assert "hybrid" in contract.unsupported_reason("qwen3_5")
+    assert contract.adapter_for("gemma3n") is None
+    assert "not yet read" in contract.unsupported_reason("gemma3n")
     assert contract.unsupported_reason("not_a_model") == "no cluster adapter for this model type"

@@ -2,7 +2,9 @@
 loopback (``gmlx.cluster._testnode``) loads its segment of a minted GGUF
 from the file, and the split's logits equal the whole model's through
 prefill and decode at one row and at three, with a row joined and rows
-filtered. Killing the child fails the next forward with a link error of
+filtered. A Qwen3.5 file, gated delta layers beside attention, does the
+same, and an exact prefix copy of a prefill restores and decodes as the
+whole model's. Killing the child fails the next forward with a link error of
 the link's own, not a deadline that ran out, and breaks the split. The
 child's load line says how long the count its LOAD reports stood still at
 the end of the load, with the populate and without it. A Mac whose split
@@ -22,11 +24,13 @@ import sys
 import threading
 import time
 
+import numpy as np
 import pytest
 
 import mlx.core as mx
 
 import gmlx
+from gmlx.cluster.cache import RemoteSegmentCache
 from gmlx.cluster.errors import ClusterLinkError
 from gmlx.cluster.identity import gguf_identity
 from gmlx.cluster.link import Timeouts
@@ -55,6 +59,86 @@ def gguf(tmp_path_factory):
     path = tmp_path_factory.mktemp("two") / "tiny.gguf"
     _mint_tiny_llama(str(path), q8_0=True, untied=True, layers=4)
     return str(path), gguf_identity(str(path))
+
+
+def _mint_qwen35(path, layers=4):
+    """A Qwen3.5 GGUF of float32 tensors: gated delta layers, then full
+    attention on every fourth."""
+    from gguf import GGUFWriter
+    from tokenizers import pre_tokenizers
+
+    hid, ffn, heads, kv, hd = 64, 128, 4, 2, 32
+    hk, hv, dk, dv, conv = 2, 4, 16, 16, 4
+    inner, qkv = hv * dv, 2 * hk * dk + hv * dv
+    arch = "qwen35"
+    toks = ["<s>", "</s>", "<pad>", *sorted(pre_tokenizers.ByteLevel.alphabet()), "He", "wo"]
+    w = GGUFWriter(path, arch)
+    for key, value in (("embedding_length", hid), ("block_count", layers),
+                       ("attention.head_count", heads), ("attention.head_count_kv", kv),
+                       ("attention.key_length", hd), ("attention.value_length", hd),
+                       ("feed_forward_length", ffn), ("context_length", 1024),
+                       ("full_attention_interval", 4), ("rope.dimension_count", hd // 4),
+                       ("ssm.conv_kernel", conv), ("ssm.group_count", hk),
+                       ("ssm.inner_size", inner), ("ssm.state_size", dk),
+                       ("ssm.time_step_rank", hv)):
+        w.add_uint32(f"{arch}.{key}", value)
+    w.add_float32(f"{arch}.attention.layer_norm_rms_epsilon", 1e-6)
+    w.add_array(f"{arch}.rope.dimension_sections", [2, 1, 1, 0])
+    w.add_float32(f"{arch}.rope.freq_base", 10000000.0)
+    w.add_string("tokenizer.ggml.model", "gpt2")
+    w.add_string("tokenizer.ggml.pre", "qwen35")
+    w.add_array("tokenizer.ggml.tokens", toks)
+    w.add_array("tokenizer.ggml.merges", ["H e", "w o"])
+    w.add_array("tokenizer.ggml.token_type", [3, 3, 3] + [1] * (len(toks) - 3))
+    w.add_uint32("tokenizer.ggml.bos_token_id", 0)
+    w.add_uint32("tokenizer.ggml.eos_token_id", 1)
+    rng = np.random.default_rng(0)
+
+    def t(name, *shape, scale=0.1):
+        a = rng.standard_normal(shape).astype(np.float32) * scale
+        if name.endswith("norm.weight"):
+            a = 1.0 + a
+        if name.endswith("ssm_a"):
+            a = -np.exp(a)
+        w.add_tensor(name, a)
+
+    t("token_embd.weight", len(toks), hid)
+    t("output_norm.weight", hid)
+    t("output.weight", len(toks), hid)
+    for i in range(layers):
+        t(f"blk.{i}.attn_norm.weight", hid)
+        t(f"blk.{i}.post_attention_norm.weight", hid)
+        if (i + 1) % 4:
+            t(f"blk.{i}.attn_qkv.weight", qkv, hid)
+            t(f"blk.{i}.attn_gate.weight", inner, hid)
+            t(f"blk.{i}.ssm_a", hv)
+            t(f"blk.{i}.ssm_alpha.weight", hv, hid)
+            t(f"blk.{i}.ssm_beta.weight", hv, hid)
+            t(f"blk.{i}.ssm_conv1d.weight", qkv, conv, scale=0.5)
+            t(f"blk.{i}.ssm_dt.bias", hv)
+            t(f"blk.{i}.ssm_norm.weight", dv)
+            t(f"blk.{i}.ssm_out.weight", hid, inner)
+        else:
+            t(f"blk.{i}.attn_q.weight", heads * hd * 2, hid)
+            t(f"blk.{i}.attn_k.weight", kv * hd, hid)
+            t(f"blk.{i}.attn_v.weight", kv * hd, hid)
+            t(f"blk.{i}.attn_output.weight", hid, heads * hd)
+            t(f"blk.{i}.attn_q_norm.weight", hd)
+            t(f"blk.{i}.attn_k_norm.weight", hd)
+        t(f"blk.{i}.ffn_gate.weight", ffn, hid)
+        t(f"blk.{i}.ffn_up.weight", ffn, hid)
+        t(f"blk.{i}.ffn_down.weight", hid, ffn)
+    w.write_header_to_file()
+    w.write_kv_data_to_file()
+    w.write_tensors_to_file()
+    w.close()
+
+
+@pytest.fixture(scope="module")
+def qwen35_gguf(tmp_path_factory):
+    path = tmp_path_factory.mktemp("two-q35") / "tiny.gguf"
+    _mint_qwen35(str(path))
+    return str(path)
 
 
 def _child(tmp_path, home, folder, warm, *, name="beta", coordinate=False):
@@ -118,10 +202,68 @@ def _three_rows(model):
     return outs
 
 
+def _restored(model):
+    """One row's prefill, its row snapshot stored as an exact prefix, and
+    decode steps on the copy a lookup restores, as the serve path runs
+    them. On a split the copy's remote segment is a clone on the
+    follower."""
+    from gmlx.cache.apc_manager import GmlxAPCManager
+    from gmlx.cache.snapshot import row_snapshot
+
+    prompt = P1 + P2 + P3
+    caches = model.make_cache()
+    outs = [_step(model, [prompt], caches)]
+    snap = row_snapshot(caches, 0)
+    assert snap is not None
+    man = GmlxAPCManager(num_blocks=8, block_size=16)
+    assert man.store_exact_cache(prompt, snap)
+    restored, n = man.lookup_exact_cache(prompt + [11])
+    assert n == len(prompt)
+    if isinstance(caches[-1], RemoteSegmentCache):
+        assert restored[-1].handle not in (None, caches[-1].handle, snap[-1].handle)
+    for tok in (11, 19, 40):
+        outs.append(_step(model, [[tok]], restored))
+    return outs
+
+
 def _same(want, got, what):
     assert len(want) == len(got), what
     for i, (u, v) in enumerate(zip(want, got)):
         assert u.shape == v.shape and mx.array_equal(u, v), f"{what} step {i}"
+
+
+def test_a_follower_in_its_own_process_runs_a_hybrid_split_as_the_whole_model(
+        make_node, qwen35_gguf, tmp_path):
+    """Layers 2-4 on the follower: a gated delta layer and an attention
+    layer, so its segment holds recurrent and KV caches."""
+    path = qwen35_gguf
+    folder = os.path.dirname(path)
+    a, b = make_node("alpha"), make_node("beta")
+    pair_both(a, b)
+    b.listener.stop()
+    b.listener = None
+    proc, port = _child(tmp_path, b.home, folder, "0")
+    alpha = None
+    try:
+        a.home.update_address(a.home.find("beta").node_id, LOOPBACK, port)
+        alpha = Mac(a, [folder])
+        split = alpha.acquire(path, Spec(cluster=ALWAYS)).split
+        assert split is not None and split.plan.nodes == ("alpha", "beta")
+        assert type(split.trunk).__name__ == "Qwen3_5TextModel"
+        assert [split.adapter.kind(split.trunk, i) for i in range(4)] == \
+            ["ssm", "ssm", "ssm", "full"]
+        whole, _, _ = load_model(path)
+        _same(_one_row(whole), _one_row(split.owner), "one row")
+        _same(_three_rows(whole), _three_rows(split.owner), "three rows")
+        _same(_restored(whole), _restored(split.owner), "restored")
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait(30)
+        proc.stdout.close()
+        proc.stdin.close()
+        if alpha is not None:
+            alpha.close()
 
 
 @pytest.mark.parametrize("warm", [None, "0"], ids=["populate", "no-populate"])
