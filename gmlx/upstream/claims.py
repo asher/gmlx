@@ -129,7 +129,8 @@ CLAIMS: tuple[Claim, ...] = (
           "spec.engine._install_apc_manager_stash; kvarn_serve APC gate; "
           "apc_pooling.install_pooled_prefill_batch_gate (prompt batches "
           "stay B=1 on pooling-cache models; to_batch_cache has no pooled "
-          "arm)",
+          "arm); apc_pooling.install_one_row_decode_gate (one request at a "
+          "time on a model that decodes one row)",
           wrappers=("gmlx.cache.apc_pooling", "gmlx.cache.kvarn_serve",
                     "gmlx.spec.engine")),
     Claim("gmlx._vendor.mlx_vlm.generate.ar", "BatchGenerator.close",
