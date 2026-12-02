@@ -1113,8 +1113,11 @@ class HyV4FlashAttention(nn.Module):
         scored = False
         if self.indexer is not None:
             sel = self.indexer(x, qr, pool_cache, offset, pos)
-            # The indexer returns a selection only from a score of its pool.
-            scored = sel is not None
+            # The indexer returns a selection only from a score of its pool,
+            # and the score reads the pool only if the selection is kept or
+            # used: GMLX_HY4_SPARSE_DISABLE drops it unread.
+            scored = sel is not None and (self.keep_sel
+                                          or not _sparse_disabled())
             if self.keep_sel:
                 object.__setattr__(self, "last_sel", sel)
             if _sparse_disabled():

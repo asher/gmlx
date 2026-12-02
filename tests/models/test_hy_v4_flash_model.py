@@ -402,6 +402,18 @@ def test_a_step_that_scores_the_pool_hangs_only_the_value_slot(
     assert below and past
 
 
+def test_with_sparse_attention_off_the_pool_still_evaluates_a_step_later(
+        monkeypatch):
+    # GMLX_HY4_SPARSE_DISABLE=1 drops each selection unread, so past the
+    # selection width too no step reads the pool, and its writes must be
+    # evaluated a step later rather than grow until the next full eval.
+    monkeypatch.setenv("GMLX_HY4_SPARSE_DISABLE", "1")
+    model = _model()
+    _, pools, _, _ = _decode_pending(model, 1)
+    half = len(pools) // 2
+    assert max(pools[half:]) <= max(pools[:half]), pools
+
+
 def test_a_sliding_window_layer_holds_its_window_alone(monkeypatch):
     model = _model()
     ids = [int(v) for v in np.random.default_rng(4).integers(0, VOCAB, 41)]
