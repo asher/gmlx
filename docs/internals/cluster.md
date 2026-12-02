@@ -27,6 +27,7 @@ peer store.
 | `memory.py` | The memory hooks of a split model, and the bytes this Mac holds for its peers, as the memory governor reads and frees them |
 | `placement.py` | `plan_split` and `plan_for`: which Mac holds which layers, and why |
 | `prepare.py` | `Splits` and `Prepared`: a cold load's split from its settings check to its remote segments, the back-off of a Mac and the one-coordinator claim |
+| `vision.py` | The VLM pairs a split keeps the vision of, their container config, and the adapters of their language models |
 | `cli.py` | `gmlx cluster`, and the status and plan documents its routes answer too |
 | `ledger.py` | `HopLedger` and `stage_of`: each hop's stage times, their p50 and p95 per phase, and the CSV of `GMLX_CLUSTER_LOG` |
 | `routes.py` | The cluster's routes on a serving Mac, and the `cluster` section of `/v1/metrics` |
@@ -447,6 +448,47 @@ segment's tensors, the two parameter sets union to the whole model with
 equal values, and the trunk output through both segments equals the
 whole model's. Every registered family also sanitizes, prunes and fills
 from a segment's share of its weights.
+
+### A split with vision
+
+A model loaded with an mmproj is an mlx-vlm container: the vision tower,
+the projector and a language model, whose class for most families is
+the container's own, not the text model's. `vision.COVERED` lists the
+container types a split keeps the vision of, each with the text model
+types of its pair: `qwen3_vl`, `qwen3_omni_moe`, `kimi_k25`,
+`minimax_m3_vision`, `pixtral`, and `llava` over `llama`.
+
+- `vision_split(model, mmproj)` reads the two headers, as a load does,
+  and synthesizes the container's config. The config passes through
+  JSON, so every Mac builds the same one. The coordinator's LOADs carry
+  it in `vlm` with the container type.
+- The coordinator loads the container with `load_vlm_model(segment=,
+  vlm_config=)`: the tower, the projector, the embedding, the head and
+  its layers. The split is installed on the language model.
+- A follower builds the container from the carried config,
+  prunes its towers and the other layers, and reads only its layers of
+  the text GGUF (`load_vlm_segment`). It needs no copy of the mmproj.
+  Its pool entry is keyed by the range and the container type.
+- The image rows are built on the coordinator, into the input
+  embeddings. Qwen3-VL and Qwen3-Omni rotate by three-axis positions
+  that the image's grid sets: they cross each cut as a float32 carry
+  (`position_ids`), exact for every position under 2^24. The deepstack
+  features of Qwen3-VL join its first layers, so those layers stay on
+  the coordinator: the adapter's `min_head_layers` is their count.
+- The mmproj's tensor bytes are priced in the coordinator's head bytes.
+  The tower's transient while it encodes an image is not priced.
+- Every other mmproj keeps the model on one Mac under `auto`, and
+  `always` splits it without vision when the folder scan paired it.
+  Gemma 4, Qwen3.5 and 3.6, MiniCPM-V, Qwen3.8-Flash-Next,
+  SenseNova-Loop, DeepSeek V4 and V4.1, HY4, Inkling-2, Muse Glimmer,
+  Muse Spark, GLM-5.3-Flash, LFM3, Nemotron-H omni and Llava over Qwen2
+  wait for adapters of their language models.
+
+`tests/cluster/test_split_vision.py` runs an image turn on a split
+Qwen3-VL and Pixtral pair through the serve pool, the MiniMax M3
+container with its tower, and the Qwen3-Omni, Kimi K2.5 and Llava
+language models given an image's embeddings and positions: the logits
+equal the whole model's bit for bit.
 
 ## Caches of remote layers
 
@@ -1047,7 +1089,8 @@ cluster, for a worker kind and for a segment).
   `KV_BITS` or `KV_QUANT_SCHEME` in the build's env, `asr`, an mmproj
   set in the config, or under `auto` one the folder scan or a pull
   paired, which a written entry marks `mmproj_paired`) gives
-  None. Under `auto` that setting is logged once per model; under
+  None. An mmproj whose pair `gmlx.cluster.vision` covers keeps nothing
+  here, paired or not: the split keeps it on the coordinator. Under `auto` that setting is logged once per model; under
   `always` it is a `ClusterRefusal`. Otherwise it returns a `Prepared`,
   and under `always` makes the split at once.
 - Under `auto`, before any drain or eviction, a model whose weights
@@ -1063,7 +1106,9 @@ cluster, for a worker kind and for a segment).
   again. A follower's LOAD may queue behind that Mac's own build lock,
   so no Mac waits on a peer while it holds its own.
 - `Splits.make` prices the GGUF, reaches each paired Mac that is up and
-  plans over this Mac's room and their STAT offers. It loads each remote
+  plans over this Mac's room and their STAT offers. A split with vision
+  prices the container's language model (`vision.spec_of`) and adds the
+  mmproj's bytes to the coordinator's head. It loads each remote
   segment over a link of its own, in parallel. A Mac that answers
   `E_NO_ROOM` or `E_NOT_FOUND`, or drops the link, is left out and the
   plan is made again without it. A split that cannot be made sets
@@ -1076,8 +1121,11 @@ cluster, for a worker kind and for a segment).
   a line. The build passes the `Prepared` to the load on the engine's
   worker thread (`bridge_vlm.set_build_split`). The load reads this
   Mac's segment alone and installs the split on the model, which the
-  entry keeps as `entry.split`. The bridge refuses a split build that
-  would load an mmproj or a drafter.
+  entry keeps as `entry.split`. A split with vision loads the VLM with
+  its towers and this Mac's layers of the language model, and installs
+  the split on the language model. The bridge refuses a split build that
+  would load a drafter, an mmproj the split does not keep, or no mmproj
+  when the split keeps one.
 - The acquire's `finally` closes the `Prepared`: hops that no installed
   split took are unloaded, and the claim on the file ends.
 

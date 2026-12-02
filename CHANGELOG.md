@@ -12,6 +12,8 @@ adhere to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   its MTP head and LoRA adapters.
 - Two Macs joined by a Thunderbolt cable and paired with `gmlx cluster pair`
   split a model too big for one of them, and `gmlx serve` runs it.
+- A split model keeps its vision for Qwen3-VL, Qwen3-Omni, Kimi K2.5,
+  MiniMax M3, Pixtral and Llava: the Mac that coordinates runs the tower.
 
 ### Changed
 

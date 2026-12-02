@@ -198,14 +198,21 @@ its config, and takes it only when its tensor table, size and sampled
 data match the copy on the Mac that asks.
 
 Some settings keep a model on one Mac: `stream:`, `speculative: true`,
-adapters, `kv_bits` or `kv_quant_scheme`, `asr`, and an `mmproj` set in
-the config. Under `auto` such a model loads here as today, and one line
-names the setting. Under `always` the load is refused, with the setting
-to remove. An mmproj that gmlx paired from the model's folder, or that a
-pull named, keeps the model on one Mac under `auto`; under `always` the
-model splits without vision, with a line saying so. A config entry that
-gmlx writes for such a model marks the mmproj `mmproj_paired: true`. A split model leaves out the automatic
-drafter, and its prefix cache keeps no disk tier.
+adapters, `kv_bits` or `kv_quant_scheme`, `asr`, and an `mmproj` of a
+family that does not split with its vision. Under `auto` such a model
+loads here as today, and one line names the setting. Under `always` the
+load is refused, with the setting to remove. An mmproj of such a family
+that gmlx paired from the model's folder, or that a pull named, keeps the
+model on one Mac under `auto`; under `always` the model splits without
+vision, with a line saying so. A config entry that gmlx writes for such a
+model marks the mmproj `mmproj_paired: true`. A split model leaves out
+the automatic drafter, and its prefix cache keeps no disk tier.
+
+A model splits with its vision when its mmproj is one of these: Qwen3-VL,
+Qwen3-Omni, Kimi K2.5, MiniMax M3, Pixtral, and Llava over a Llama text
+model. The Mac that coordinates the split runs the vision tower and holds
+the mmproj; the other Macs need only the GGUF. For Qwen3-VL the layers
+that take the image's deepstack features stay on that Mac too.
 
 When a paired Mac does not answer, it is left out of the split, and the
 next split tries it again after a wait that starts at 1 s and doubles
