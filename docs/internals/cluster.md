@@ -470,6 +470,17 @@ equal the whole model's with the tail off, and differ from the armed
 whole's by rounding. A split DeepSeek-V4.1 trunk refuses image
 positions.
 
+A split is meant to be refused at its LOAD, before any request runs:
+the adapter's check of the trunk class (the Qwen3.5 vision trunk, an
+LFM3 decision model), a range that is no segment of the model, a config
+that gives no hidden width (each FORWARD's hidden state is checked
+against the width and stream count read at LOAD), and settings that
+differ from the coordinator's. The refusals of a split trunk above each
+depend on what one call passes (a caller mask, token types, captures,
+image inputs, `logits_to_keep`, a rollback sink), so they stay in
+`begin` as guards and raise before any layer runs; no request the
+server takes reaches them.
+
 `tests/cluster/test_contract_conformance.py` runs each registered family
 as a tiny model with random weights. For every legal cut, each segment
 runs on its own pruned copy, the hidden state crosses the frame codec,
