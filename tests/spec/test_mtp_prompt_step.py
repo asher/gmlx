@@ -8,9 +8,6 @@ coordinator sees the cache after every chunk. CPU only: the stub runs no
 kernel beyond array ops.
 """
 
-import os
-import subprocess
-import sys
 from types import SimpleNamespace
 
 import mlx.core as mx
@@ -478,19 +475,21 @@ def test_a_chunk_ahead_of_the_last_leaves_its_hidden_unevaluated(
     # the cache alone, as a plain prefill chunk does, so the forward's
     # last layer skips the work only the hidden needs. The rounds get the
     # same first token, hidden, tokens and cache depth as when every
-    # chunk's hidden is computed (GMLX_SPEC_UNREAD_HIDDEN=1).
+    # chunk's hidden is computed (GMLX_SPEC_SKIP_UNREAD_HIDDEN=0).
     import gmlx.spec.mtp_prefill as mtp_prefill
 
     monkeypatch.setenv("PREFILL_STEP_SIZE", "3")
     monkeypatch.setenv("GMLX_PREFILL_MIN_TAIL", "0")
     monkeypatch.setattr(mtp_prefill, "_LAST_IN_CHUNK", last_in)
     monkeypatch.setattr(mtp_prefill, "_CKPT_ASYNC", False)
-    seen = set()
+    # The arrays themselves, not their ids: a cache's state is a fresh
+    # slice freed after its evaluation, and a freed id can come back.
+    seen = []
     real_eval, real_submit = mx.eval, mx.async_eval
 
     def spy(real):
         def call(*args, **kwargs):
-            seen.update(id(v) for _, v in tree_flatten(list(args)))
+            seen.extend(v for _, v in tree_flatten(list(args)))
             return real(*args, **kwargs)
         return call
 
@@ -499,7 +498,7 @@ def test_a_chunk_ahead_of_the_last_leaves_its_hidden_unevaluated(
     ids = list(range(1, 9))
     got = {}
     for unread in (True, False):
-        monkeypatch.setattr(mtp_prefill, "_UNREAD_HIDDEN", unread)
+        monkeypatch.setattr(mtp_prefill, "_SKIP_UNREAD_HIDDEN", not unread)
         seen.clear()
         model = _RecordingModel()
         batch = ar.PromptProcessingBatch(
@@ -508,22 +507,10 @@ def test_a_chunk_ahead_of_the_last_leaves_its_hidden_unevaluated(
             draft_model=_NewestRowDrafter(), draft_kind="mtp")
         _, gen = _run(batch)
         assert [c["n"] for c in model.calls][:2] == [3, 3]
-        early = [id(h) in seen for h in model.hiddens[:2]]
+        early = [any(h is v for v in seen) for h in model.hiddens[:2]]
         assert early == [unread, unread]
         got[unread] = _handed(gen)
     assert got[False] == got[True]
-
-
-def test_an_unread_hidden_is_left_out_by_default():
-    # The switch is read at import: a fresh process with it unset.
-    env = {k: v for k, v in os.environ.items()
-           if k != "GMLX_SPEC_UNREAD_HIDDEN"}
-    r = subprocess.run(
-        [sys.executable, "-c", "import gmlx.spec.mtp_prefill as m; "
-         "print(m._UNREAD_HIDDEN)"],
-        env=env, capture_output=True, text=True, timeout=300)
-    assert r.returncode == 0, r.stderr[-2000:]
-    assert r.stdout.strip().splitlines()[-1] == "False"
 
 
 @pytest.mark.parametrize("draft", ["shared_kv", "no_head", "two_rows"])

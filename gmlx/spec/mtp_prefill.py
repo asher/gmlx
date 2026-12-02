@@ -121,10 +121,10 @@ _CKPT_ASYNC = env_bool("GMLX_SPEC_CKPT_ASYNC", False)
 # before quiet chunks were submitted without a wait.
 _QUIET_CHUNKS = env_bool("GMLX_SPEC_QUIET_CHUNKS", True)
 
-# GMLX_SPEC_UNREAD_HIDDEN=1: a drafter that keeps only the newest chunk's
-# hidden has it computed for every chunk, as before, though the next chunk
-# replaces it unread.
-_UNREAD_HIDDEN = env_bool("GMLX_SPEC_UNREAD_HIDDEN", False)
+# GMLX_SPEC_SKIP_UNREAD_HIDDEN=0: a drafter that keeps only the newest
+# chunk's hidden has it computed for every chunk, as before, though the
+# next chunk replaces it unread.
+_SKIP_UNREAD_HIDDEN = env_bool("GMLX_SPEC_SKIP_UNREAD_HIDDEN", True)
 
 
 def _last_in_chunk_ok(batch) -> bool:
@@ -943,7 +943,7 @@ def install_full_prompt_mtp_prefill() -> None:
                                   if len(self._mtp_chunk_hiddens) == 1
                                   else mx.concatenate(self._mtp_chunk_hiddens, axis=1))
                         self._mtp_chunk_hiddens = [merged[:, -limit:]]
-        elif (streamed or _UNREAD_HIDDEN
+        elif (streamed or not _SKIP_UNREAD_HIDDEN
               or int(self._inputs_embeds.shape[1]) - nb <= 1):
             self._mtp_chunk_hiddens = [chunk_hidden]
         else:
