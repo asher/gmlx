@@ -1,10 +1,12 @@
 """Qwen35ArraysCache: the vendored qwen3.5 model's recurrent cache keeps
 0.6.15 metadata semantics (advance rebinds left_padding and lengths) on
-the mlx-vlm 0.7.3 ArraysCache base. CPU, no model."""
+the mlx-vlm 0.7.3 ArraysCache base. CPU; the disk prompt cache case builds
+a tiny model, the rest run with no model."""
 
 from types import SimpleNamespace
 
 import mlx.core as mx
+import numpy as np
 from gmlx._vendor.mlx_vlm import apc_adapters
 from gmlx._vendor.mlx_vlm.models.cache import ArraysCache
 
@@ -93,3 +95,49 @@ def test_extract_and_merge_keep_the_class():
     merged = Qwen35ArraysCache.merge([row, c.extract(0)])
     assert type(merged) is Qwen35ArraysCache
     assert isinstance(merged, ArraysCache)
+
+
+
+def test_a_disk_restore_keeps_the_class_and_decodes_as_the_cache_it_stored(
+        tmp_path):
+    # The disk prompt cache names each recurrent cache's class, so the
+    # restore builds Qwen35ArraysCache again, as the memory tier does, and
+    # decodes as the cache it stored, bit for bit. On the CPU, for exact
+    # fp32.
+    from helpers import apc_disk_restore
+
+    import gmlx.models.qwen35.owned as qwen35_owned
+    from gmlx._vendor.mlx_vlm.models.qwen3_5.config import TextConfig
+
+    cfg = TextConfig(
+        model_type="qwen3_5", hidden_size=64, intermediate_size=128,
+        linear_num_value_heads=4, linear_num_key_heads=2,
+        linear_key_head_dim=16, linear_value_head_dim=16,
+        linear_conv_kernel_dim=4, num_hidden_layers=4, num_attention_heads=4,
+        rms_norm_eps=1e-6, vocab_size=128, num_key_value_heads=2,
+        max_position_embeddings=2048, tie_word_embeddings=True, head_dim=32,
+        rope_parameters={"type": "default", "mrope_section": [2, 1, 1],
+                         "rope_theta": 100000, "partial_rotary_factor": 0.25},
+        full_attention_interval=4,
+    )
+    top = SimpleNamespace(
+        vision_config=SimpleNamespace(spatial_merge_size=2),
+        image_token_id=124, video_token_id=125, vision_start_token_id=126)
+    ids = [3, 17, 42, 9, 8, 7, 6, 5, 4, 11, 12, 13, 20, 21, 50, 51]
+    prev = mx.default_device()
+    mx.set_default_device(mx.cpu)
+    try:
+        mx.random.seed(11)
+        lm = qwen35_owned.language_model_class("qwen3_5")(cfg, top)
+        mx.eval(lm.parameters())
+        cache = lm.make_cache()
+        mx.eval(lm(mx.array([ids[:12]]), cache=cache).logits)
+        restored = apc_disk_restore(tmp_path, cache, ids[:12])
+        assert Qwen35ArraysCache in {type(c) for c in cache}
+        assert [type(c) for c in restored] == [type(c) for c in cache]
+        for t in ids[12:]:
+            want = lm(mx.array([[t]]), cache=cache).logits
+            got = lm(mx.array([[t]]), cache=restored).logits
+            assert np.array_equal(np.array(got), np.array(want))
+    finally:
+        mx.set_default_device(prev)

@@ -1888,7 +1888,17 @@ class DiskBlockStore:
                 size = int(metadata.get(f"{prefix}_size", "0"))
             except (TypeError, ValueError):
                 return None
-            c = lm_cache.ArraysCache(size=size)
+            # gmlx: a model's own subclass (Qwen35ArraysCache) loads as
+            # itself; a shard that names no class holds the base.
+            cls = lm_cache.ArraysCache
+            if f"{prefix}_qualname" in metadata:
+                cls = _resolve_checkpoint_class(
+                    metadata.get(f"{prefix}_module", ""),
+                    metadata[f"{prefix}_qualname"],
+                )
+                if cls is None or not issubclass(cls, lm_cache.ArraysCache):
+                    return None
+            c = cls(size=size)
             states: List[Optional[mx.array]] = []
             for j in range(size):
                 if metadata.get(f"{prefix}_s{j}_none", "0") == "1":
@@ -2865,6 +2875,14 @@ class DiskBlockStore:
 
         if isinstance(c, lm_cache.ArraysCache):
             metadata[f"{prefix}_kind"] = "arrays"
+            # gmlx: a subclass the loader resolves is named, so it loads as
+            # itself; any other still saves as the base.
+            if type(c) is not lm_cache.ArraysCache:
+                module_name = type(c).__module__
+                qualname = type(c).__qualname__
+                if _resolve_checkpoint_class(module_name, qualname) is not None:
+                    metadata[f"{prefix}_module"] = module_name
+                    metadata[f"{prefix}_qualname"] = qualname
             metadata[f"{prefix}_size"] = str(len(c.cache))
             for j, state in enumerate(c.cache):
                 if state is None:
