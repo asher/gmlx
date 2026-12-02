@@ -313,11 +313,11 @@ def test_a_prefix_copy_of_a_segment_of_recurrent_layers_only_restores_as_the_who
 
 
 # A cut that puts single-row layers of each kind on the follower: plain,
-# sliding and wide caches, and a wide family's token ids, key picks and
-# masks crossing the link as carry.
+# sliding and wide caches, and a wide family's token ids, key picks,
+# masks, collapse weights and engram row ids crossing the link as carry.
 RESTORED = [("llama", 2), ("ministral3", 2), ("gemma3_text", 2), ("gpt_oss", 2),
             ("deepseek_v4", 1), ("deepseek_v4", 2), ("glm5_next", 2), ("hy_v4", 1),
-            ("hy_v4", 2), ("hy_v4_flash", 2)]
+            ("hy_v4", 2), ("hy_v4_flash", 2), ("deepseek_v41", 2), ("deepseek_v41", 4)]
 
 
 @pytest.mark.parametrize("fam,cut", RESTORED, ids=[f"{f}-cut{c}" for f, c in RESTORED])

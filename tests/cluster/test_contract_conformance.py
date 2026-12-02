@@ -485,6 +485,25 @@ def test_deepseek_v41_counts_index_keys_only_where_a_source_publishes_them():
     assert adapter.spec(SimpleNamespace(args=args, layers=[None] * 6)).cuts == (2,)
 
 
+# Layouts where a layer after a cut reads the carried ids: hash routing on
+# layers 0-2 reads the token ids after cut 2, and an engram layer on cut 4
+# its row ids.
+V41_LAYOUTS = {"hash3": dict(num_hash_layers=3), "engram_on_cut": dict(engram_layer_ids=[1, 4])}
+
+
+@pytest.mark.parametrize("batch", [False, True], ids=["b1", "b2"])
+@pytest.mark.parametrize("layout", sorted(V41_LAYOUTS))
+def test_a_split_deepseek_v41_carries_the_ids_a_later_layer_reads(monkeypatch, layout, batch):
+    mt = "deepseek_v41"
+    monkeypatch.setitem(CONFIGS, mt, {**CONFIGS[mt], **V41_LAYOUTS[layout]})
+    ref = build(mt)
+    adapter = contract.adapter_for(mt)
+    spec = adapter.spec(adapter.trunk_of(ref))
+    assert spec.cuts == (2, 4)
+    for cuts in _plans(spec):
+        _check_split(ref, adapter, mt, cuts, spec.n_layers, batch)
+
+
 _GPU = not os.environ.get("KQUANT_FORCE_CPU") and mx.metal.is_available()
 
 
@@ -493,13 +512,12 @@ _GPU = not os.environ.get("KQUANT_FORCE_CPU") and mx.metal.is_available()
     pytest.param(True, marks=pytest.mark.skipif(
         not _GPU, reason="bfloat16 expert matmuls run only on the GPU")),
 ], ids=["float32", "bfloat16"])
-def test_a_deepseek_v41_split_prefill_runs_every_row_and_keeps_the_rows_of_the_whole(served):
+def test_a_deepseek_v41_split_prefill_runs_every_row_as_the_unarmed_whole(served):
     """An armed prompt end runs fewer rows in the layers after the last
-    source. A split disarms it and runs every row, as the whole model
-    unarmed does, and the next step equals the armed whole's. In
-    bfloat16, the served dtype with the model's float32 pins, its last
-    rows also equal the rows the armed whole keeps. In float32 the
-    tail's narrower matmuls round those apart."""
+    source. A split disarms it and runs every row, so its prefill, caches
+    and next step equal the unarmed whole's, in float32 and in the served
+    bfloat16 with the model's float32 pins. The armed whole's narrower
+    matmuls round apart from both."""
     mt = "deepseek_v41"
     ref = build(mt)
     if served:
@@ -525,7 +543,5 @@ def test_a_deepseek_v41_split_prefill_runs_every_row_and_keeps_the_rows_of_the_w
     assert got.dtype == plain.dtype and mx.array_equal(got, plain)
     mx.eval([c.state for c in plain_caches], [c.state for c in got_caches])
     _same_caches(plain_caches, got_caches)
-    if served:
-        assert mx.array_equal(got[:, -kept.shape[1]:], kept)
     step = mx.array([[11]])
-    assert mx.array_equal(owners[0](step, cache=got_caches), whole(step, cache=armed))
+    assert mx.array_equal(owners[0](step, cache=got_caches), whole(step, cache=plain_caches))
