@@ -306,20 +306,19 @@ def _pending_nodes(arrays) -> int:
     return f.getvalue().count("shape=rectangle")
 
 
-@pytest.mark.parametrize("rows", [1, 3])
-def test_a_step_leaves_no_cache_write_to_grow_unevaluated(rows):
-    # Below the selection width no step reads the indexer's pool, and no
-    # step reads a value slot. Evaluating only each step's logits, as a
-    # decode loop does, must still evaluate those writes a step later, or
-    # their graph grows with every step until the next full eval. A step
-    # of 3 rows is a verify block's form.
-    model = _model(index_topk=64)
+def _decode_pending(model, rows):
+    """A prefill, then steps of ``rows`` tokens with only the logits
+    evaluated, as a decode loop does. Returns each step's logits, the
+    pending nodes behind the pools and the value slots after each step,
+    and the cache state at the end."""
     ids = [int(v) for v in np.random.default_rng(5).integers(0, VOCAB, 64)]
     cache = model.make_cache()
     mx.eval(model(mx.array([ids[:5]]), cache), [c.state for c in cache])
-    pools, values, a = [], [], 5
+    logits, pools, values, a = [], [], [], 5
     for _ in range(24 // rows):
-        mx.eval(model(mx.array([ids[a:a + rows]]), cache))
+        out = model(mx.array([ids[a:a + rows]]), cache)
+        mx.eval(out)
+        logits.append(np.array(out))
         a += rows
         kv = [split_cache(c)[0] for c in cache]
         pool = [split_cache(c)[1] for c in cache]
@@ -327,11 +326,37 @@ def test_a_step_leaves_no_cache_write_to_grow_unevaluated(rows):
             [t for p in pool if p is not None for t in p.state]))
         values.append(_pending_nodes([c.values for c in kv]))
     assert a <= 64
+    state = [np.array(x) for _, x in tree_flatten([c.state for c in cache])
+             if isinstance(x, mx.array)]
+    return logits, pools, values, state
+
+
+@pytest.mark.parametrize("rows", [1, 3])
+def test_a_step_leaves_no_cache_write_to_grow_unevaluated(monkeypatch, rows):
+    # Below the selection width no step reads the indexer's pool, and no
+    # step reads a value slot. Evaluating only each step's logits, as a
+    # decode loop does, must still evaluate those writes a step later, or
+    # their graph grows with every step until the next full eval. A step
+    # of 3 rows is a verify block's form.
+    import gmlx.models.hy_v4_flash.model as hf
+
+    model = _model(index_topk=64)
+    logits, pools, values, state = _decode_pending(model, rows)
     half = len(pools) // 2
     # A pooled row lands every 4 keys, so the count cycles; it must not
     # climb.
     assert max(pools[half:]) <= max(pools[:half]), pools
     assert max(values[half:]) <= max(values[:half]), values
+    # The path that leaves the writes to the full eval: same logits, same
+    # cache state, bit for bit.
+    monkeypatch.setattr(hf, "_keep_writes", lambda *a: None)
+    logits0, pools0, values0, state0 = _decode_pending(model, rows)
+    assert len(logits0) == len(logits) and len(state0) == len(state)
+    for x, y in zip(logits + state, logits0 + state0):
+        assert x.shape == y.shape and np.array_equal(x, y)
+    # That path does leave them growing.
+    assert pools0[-1] > max(pools0[:half]), pools0
+    assert values0[-1] > max(values0[:half]), values0
 
 
 def test_a_sliding_window_layer_holds_its_window_alone(monkeypatch):
