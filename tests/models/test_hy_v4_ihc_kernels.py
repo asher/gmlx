@@ -133,6 +133,30 @@ def test_a_float32_sublayer_output_on_bf16_streams_takes_the_ops_path(
     assert mx.array_equal(got, want).item()
 
 
+def test_a_mix_stored_in_16_bits_takes_the_ops_path(hc_and_norm):
+    """The collapses read the mix ``fn`` as float32: one a file stores in
+    a 16-bit type takes the ops path."""
+    hc, norm = hc_and_norm
+    hc.fn = hc.fn.astype(mx.bfloat16)
+    resid = (mx.random.normal((1, 3, HC, D)) * 0.5).astype(mx.bfloat16)
+    y = (mx.random.normal((1, 3, D)) * 0.5).astype(mx.bfloat16)
+    post = mx.random.uniform(0.0, 2.0, (1, 3, HC))
+    if not ihc_kernels.eligible(resid, HC):
+        pytest.skip("no Metal device")
+    for x, (c, p) in ((resid, hc.pre_norm(resid, norm)),
+                      (None, hc.expand_pre_norm(y, resid, post, norm)[1:])):
+        x = hc.expand(y, resid, post) if x is None else x
+        ref_c, ref_p = _reference(x, hc.fn.astype(mx.float32), hc.base,
+                                  hc.scale, norm.weight)
+        oc, op = hc.pre(x)
+        o_err = np.abs(np.array(norm(oc).astype(mx.float32)) - ref_c).max()
+        err = np.abs(np.array(c.astype(mx.float32)) - ref_c).max()
+        assert err <= o_err * 1.5 + 1e-3, (err, o_err)
+        o_err = np.abs(np.array(op) - ref_p).max()
+        err = np.abs(np.array(p) - ref_p).max()
+        assert err <= o_err * 1.5 + 1e-5, (err, o_err)
+
+
 def test_the_env_flag_returns_the_ops_path(monkeypatch, hc_and_norm):
     hc, norm = hc_and_norm
     x = (mx.random.normal((1, 4, HC, D)) * 0.5).astype(mx.bfloat16)

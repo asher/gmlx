@@ -398,7 +398,8 @@ class IndependentHyperConnection(nn.Module):
         """``pre`` with the sublayer norm folded in, one dispatch when the
         fused kernel applies. The collapse feeds nothing but that norm.
         The kernels have no backward, so training takes the ops."""
-        if not self.training and ihc_kernels.eligible(x, self.hc_mult):
+        if (not self.training
+                and ihc_kernels.eligible(x, self.hc_mult, self.fn)):
             return ihc_kernels.front_collapse(
                 x, self._fn_transposed(), self.scale, self.base, norm.weight,
                 self.hc_eps, self.norm_eps, self.magnitude)
@@ -413,7 +414,7 @@ class IndependentHyperConnection(nn.Module):
         the same bits as the two."""
         if (not self.training and y.dtype == residual.dtype
                 and os.environ.get("GMLX_HY4_IHC_FUSE", "1") != "0"
-                and ihc_kernels.eligible(residual, self.hc_mult)):
+                and ihc_kernels.eligible(residual, self.hc_mult, self.fn)):
             return ihc_kernels.expand_front_collapse(
                 y, residual, post, self._fn_transposed(), self.scale,
                 self.base, norm.weight, self.hc_eps, self.norm_eps,
