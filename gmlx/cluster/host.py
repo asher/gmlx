@@ -1469,16 +1469,44 @@ def _variant(vlm: dict | None, rope: dict | None) -> str | None:
     return hashlib.sha256(text.encode()).hexdigest()[:16]
 
 
-# The text config's fields that fix the shapes of a language model's
-# layers, which a carried config and this Mac's copy of the GGUF agree on.
+# The text config's fields that fix the shapes and the rotation of a
+# language model's layers, which a carried config and this Mac's copy of
+# the GGUF agree on. The rope options are checked apart.
 _GEOMETRY = ("hidden_size", "num_hidden_layers", "num_attention_heads",
-             "num_key_value_heads", "vocab_size")
+             "num_key_value_heads", "vocab_size", "head_dim", "rope_theta")
+
+
+def _mrope_section(text: dict):
+    """The M-RoPE axis widths a text config carries, where its family
+    keeps them, or None."""
+    for holder in (text, text.get("rope_scaling"), text.get("rope_parameters")):
+        if isinstance(holder, dict) and holder.get("mrope_section") is not None:
+            return holder["mrope_section"]
+    return None
+
+
+def _own_mrope(path: str, model_type: str) -> list | None:
+    """The M-RoPE axis widths a ``model_type`` config built from this Mac's
+    copy of the GGUF carries, from its header's ``rope.dimension_sections``
+    as the loader reads them: Qwen3-VL takes the first three, others drop
+    the unused axes. None when the header has none."""
+    from gmlx.commands.tool_preflight import _shards
+    from gmlx.load.headerscan import scan_gguf
+
+    from .vision import QWEN3_VL
+
+    kv = scan_gguf(_shards(path)[0], include_tensors=False).kv
+    sections = kv.get(f"{kv.get('general.architecture') or ''}.rope.dimension_sections")
+    if sections is None:
+        return None
+    sections = [int(s) for s in sections]
+    return sections[:3] if model_type == QWEN3_VL else [s for s in sections if s > 0]
 
 
 def _check_carried(path: str, vlm: dict, rope: dict | None) -> None:
     """Refuse a carried config whose text config this Mac's copy of the
-    GGUF does not make: another geometry, or another rope than the LOAD's
-    options give here."""
+    GGUF does not make: another geometry, head width, rope base or M-RoPE
+    axes, or another rope than the LOAD's options give here."""
     from gmlx.commands.tool_preflight import _synth_config
     from gmlx.load import rope_scaling as rs
 
@@ -1492,6 +1520,16 @@ def _check_carried(path: str, vlm: dict, rope: dict | None) -> None:
         theirs, mine = text.get(key), own.get(key)
         if theirs is not None and mine is not None and theirs != mine:
             raise ValueError(f"the {vlm['model_type']} config of the LOAD has {key} "
+                             f"{theirs!r}, and this Mac's copy of the GGUF has {mine!r}")
+    theirs = _mrope_section(text)
+    mine = None if theirs is None else _own_mrope(path, vlm["model_type"])
+    if mine is not None:
+        try:
+            same = [int(s) for s in theirs] == mine
+        except (TypeError, ValueError):
+            same = False
+        if not same:
+            raise ValueError(f"the {vlm['model_type']} config of the LOAD has mrope_section "
                              f"{theirs!r}, and this Mac's copy of the GGUF has {mine!r}")
     want = rs.resolve_file(path, _override(rope)).identity()
     if rs.from_config(text).identity() != want:

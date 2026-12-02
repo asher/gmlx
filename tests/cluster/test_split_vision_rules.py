@@ -201,6 +201,24 @@ def test_a_pin_route_takes_a_pin_under_the_deepstack_layers_as_a_build_does(
     routes._check_pin("vl", text, rm, Pins((), (2,)))
 
 
+def test_a_pin_route_builds_the_vision_under_the_rope_options(tmp_path, monkeypatch):
+    """A pin builds the split's vision config under the model's rope
+    options, as the split's make does, so options its architecture does
+    not take are refused at pin time, not at the load after it."""
+    import gmlx.config
+    from gmlx.load import rope_scaling as rs
+
+    monkeypatch.setattr(gmlx.config, "env_for", lambda rm: {})
+    text, mmproj, *_ = _qwen3vl(tmp_path)
+    routes._check_pin("vl", text, _rm(mmproj, False, YARN), Pins((), (2,)))
+    monkeypatch.setattr(rs, "WIRED_ARCHES", rs.WIRED_ARCHES - {"qwen3vl"})
+    with pytest.raises(routes.Refused, match="^a pin cannot split vl: the config of .* "
+                       "cannot be built: the rope scaling options are not supported for "
+                       "the qwen3vl architecture"):
+        routes._check_pin("vl", text, _rm(mmproj, False, YARN), Pins((), (2,)))
+    routes._check_pin("vl", text, _rm(mmproj, False), Pins((), (2,)))
+
+
 # The follower.
 
 @pytest.fixture
@@ -238,6 +256,15 @@ def _carried(config, which):
         c["text_config"] = None
     elif which == "deepstack-3":
         c["vision_config"]["deepstack_visual_indexes"] = [0, 0, 0]
+    elif which == "head-dim-x2":
+        t["head_dim"] *= 2
+    elif which == "theta-x2":
+        t["rope_theta"] *= 2
+    elif which == "mrope-moved":
+        m = t["rope_scaling"]["mrope_section"]
+        t["rope_scaling"]["mrope_section"] = [m[0] + 1, m[1] - 1, *m[2:]]
+    elif which == "mrope-str":
+        t["rope_scaling"]["mrope_section"] = "wide"
     return c
 
 
@@ -249,6 +276,10 @@ def _carried(config, which):
     ("text-none", "has no text config"),
     # Three deepstack layers stay on the coordinator: 2 is no cut.
     ("deepstack-3", "layers 2-4 are no segment of this model: its cuts are 3"),
+    ("head-dim-x2", "has head_dim 32, and this Mac's copy of the GGUF has 16"),
+    ("theta-x2", "has rope_theta"),
+    ("mrope-moved", "has mrope_section"),
+    ("mrope-str", "has mrope_section 'wide'"),
 ])
 def test_a_follower_refuses_a_carried_config_its_copy_does_not_make(vl_follower, which,
                                                                     match):

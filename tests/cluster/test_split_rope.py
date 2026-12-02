@@ -36,6 +36,17 @@ LINEAR = RopeOverride(rope_scaling="linear", rope_scale=4.0)
 LINEAR_BLOCK = {"type": "linear", "factor": 4.0}
 YARN = RopeOverride(rope_scaling="yarn", rope_scale=4.0)
 PINNED = ModelClusterCfg(cuts=(2,))
+# Options of each kind a split must run as the whole model does: a scale,
+# YaRN by its factor and with its own options, and a base or a frequency
+# scale alone.
+OPTIONS = {
+    "linear": LINEAR,
+    "yarn": YARN,
+    "yarn options": RopeOverride(rope_scaling="yarn", rope_scale=4.0, yarn_orig_ctx=64,
+                                 yarn_beta_fast=16.0, yarn_ext_factor=0.5),
+    "freq base": RopeOverride(rope_freq_base=123456.0),
+    "freq scale": RopeOverride(rope_freq_scale=0.3),
+}
 
 
 @pytest.fixture
@@ -62,40 +73,45 @@ def macs(make_node, tmp_path, monkeypatch):
     beta.close()
 
 
-def test_a_text_split_under_rope_options_runs_as_the_whole_model_under_them(macs, tmp_path):
+@pytest.mark.parametrize("name", list(OPTIONS))
+def test_a_text_split_under_rope_options_runs_as_the_whole_model_under_them(macs, tmp_path,
+                                                                            name):
     """The text model of the Qwen3-VL pair, split with no mmproj: its tiny
     weights attend enough for the options to change its logits, where the
     tiny llama's do not."""
+    options = OPTIONS[name]
     text, *_ = _qwen3vl(tmp_path)
-    entry = macs.alpha.acquire(text, Spec(cluster=PINNED, rope_scaling=LINEAR))
+    entry = macs.alpha.acquire(text, Spec(cluster=PINNED, rope_scaling=options))
     split = entry.split
     assert split is not None and split.plan.cuts == (2,)
     assert macs.alpha.loads[-1].split.vision is None
-    whole, _, _ = load_model(text, rope_override=LINEAR)
+    whole, _, _ = load_model(text, rope_override=options)
     plain, _, _ = load_model(text)
     want = drive(whole, make_prompt_cache(whole))
     # The options change the model, and both Macs of the split take them.
     assert not mx.array_equal(want[0], drive(plain, make_prompt_cache(plain))[0])
     _same(want, drive(split.owner, split.owner.make_cache()), "qwen3")
     (seg,) = segments(macs.beta)
-    assert seg.segment.spec.override == LINEAR and seg.segment.spec.kind is None
+    assert seg.segment.spec.override == options and seg.segment.spec.kind is None
 
 
+@pytest.mark.parametrize("name", list(OPTIONS))
 def test_a_vision_split_under_rope_options_runs_an_image_turn_as_the_whole_model(
-        macs, tmp_path):
+        macs, tmp_path, name):
+    options = OPTIONS[name]
     text, mmproj, kind, _least, turn = _qwen3vl(tmp_path)
     entry = macs.alpha.acquire(text, Spec(mmproj=mmproj, mmproj_paired=True,
-                                          rope_scaling=LINEAR))
+                                          rope_scaling=options))
     split = entry.split
     assert split is not None
-    whole, _, processor = load_vlm_model(text, mmproj, rope_override=LINEAR)
+    whole, _, processor = load_vlm_model(text, mmproj, rope_override=options)
     want = turn(whole, _whole_caches(whole, kind), processor)
     _same(want, turn(macs.alpha.loads[-1].model, split.owner.make_cache(), processor), kind)
     # The config every Mac builds the language model from rotates as the
     # options give.
     carried = macs.alpha.loads[-1].split.vision.config
     assert rs.from_config(vision.text_config_of(carried)).identity() == \
-        rs.resolve_file(text, LINEAR).identity()
+        rs.resolve_file(text, options).identity()
 
 
 def test_a_split_prices_its_kv_at_the_context_its_rope_options_give(macs, llama):

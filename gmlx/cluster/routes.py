@@ -282,7 +282,7 @@ def _check_pin(model: str, path: str, rm, pins) -> None:
     spec = None
     if mmproj:
         try:
-            spec = _vision_spec(path, str(mmproj))
+            spec = _vision_spec(path, str(mmproj), getattr(rm, "rope_scaling", None))
             if pins.cuts:
                 split(spec, pins.cuts)
         except (ClusterRefusal, ValueError) as e:
@@ -309,15 +309,19 @@ def _check_pin(model: str, path: str, rm, pins) -> None:
             raise PinError(f"cuts: {e}") from None
 
 
-def _vision_spec(path: str, mmproj: str):
+def _vision_spec(path: str, mmproj: str, rope=None):
     """The ClusterSpec of the language model a split of ``path`` with the
-    vision of ``mmproj`` runs. Raises ClusterRefusal when no split keeps
-    that vision or its split cannot be built."""
+    vision of ``mmproj`` runs, its config built under the model's rope
+    options ``rope`` as a split's make builds it. Raises ClusterRefusal
+    when no split keeps that vision or its split cannot be built."""
+    from gmlx.load.rope_scaling import override_scope
+
     from .errors import ClusterError, ClusterRefusal
     from .vision import spec_of, vision_split
 
     try:
-        vision = vision_split(path, mmproj)
+        with override_scope(rope):
+            vision = vision_split(path, mmproj)
         if vision is None:
             raise ClusterRefusal(f"no split keeps the vision of {os.path.basename(mmproj)}")
         return spec_of(vision)[1]
