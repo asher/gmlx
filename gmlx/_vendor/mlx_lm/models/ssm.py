@@ -169,8 +169,14 @@ def ssm_attn(
         y = mx.swapaxes(y, 1, 2)
 
         if lengths is not None:
-            pos = mx.maximum(mx.minimum(lengths, step) - 1, 0)
-            pos = mx.expand_dims(pos, (1, 2, 3))
+            # gmlx: each row's last column in this chunk, bounded by the
+            # chunk's own width. The engine stops a right-padded prefill at
+            # a shorter row's end, so a longer row runs past a chunk
+            # narrower than ``step``: bounded by ``step`` it gathered past
+            # the end of ``decay``. A row that ended before the chunk takes
+            # column 0, which its mask zeroes, and keeps its state below.
+            last = mx.clip(lengths, 1, s) - 1
+            pos = mx.expand_dims(last, (1, 2, 3))
             decay = mx.take_along_axis(decay, pos, axis=2)
         else:
             decay = decay[:, :, -1:, :]
@@ -184,7 +190,15 @@ def ssm_attn(
 
         if state is not None:
             exp_dtA_cumsum = mx.exp(mx.cumsum(dtA, axis=-2))
-            next_state += exp_dtA_cumsum[:, -1, :, None, None] * state
+            if lengths is not None:
+                # gmlx: the carried state decays to the row's last column,
+                # not through its pad columns.
+                carry = mx.take_along_axis(
+                    exp_dtA_cumsum, mx.expand_dims(last, (1, 2)), axis=1
+                )
+                next_state += carry[:, 0, :, None, None] * state
+            else:
+                next_state += exp_dtA_cumsum[:, -1, :, None, None] * state
             C = C.reshape(b, s, g, 1, d, 1)
             y_prev = (
                 (state.reshape((b, 1, g, repeats, dh, d)) @ C).squeeze(-1).flatten(2, 3)
@@ -192,7 +206,7 @@ def ssm_attn(
             y += exp_dtA_cumsum[..., None] * y_prev
         if lengths is not None and state is not None:
             next_state = mx.where(
-                mx.expand_dims(lengths < 0, (1, 2, 3)), state, next_state
+                mx.expand_dims(lengths <= 0, (1, 2, 3)), state, next_state
             )
 
         return y.astype(x.dtype), next_state
