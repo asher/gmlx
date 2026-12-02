@@ -263,6 +263,9 @@ class _Entry:
     # A split model's Split (gmlx.cluster.coordinator): its layers on the
     # followers, whose bytes are theirs to price.
     split: Any = None
+    # A whole load made on giving way to the Mac of this node id, which
+    # makes the split: that Mac's LOAD of the file is not turned away.
+    gave_way_to: str | None = None
     # A segment's prefix-cache bytes held for its peer: snapshots and the
     # prefix entries cloned from them, until each runs as a request's
     # cache, which its KV room prices.

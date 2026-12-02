@@ -395,6 +395,9 @@ class _PoolCore:
                     # (a metrics label wants a name fixed per entry; aliases sharing
                     # the signature reuse this entry and keep the first name).
                     entry.loaded_as = loaded_as
+                    prep = building_split.get()
+                    if entry.split is None and prep is not None:
+                        entry.gave_way_to = prep.gave_way_to
                     # The LoRA figures are read before the hold: no
                     # cache lock is taken inside it.
                     try:

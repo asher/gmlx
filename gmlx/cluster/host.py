@@ -87,10 +87,11 @@ class SegmentGone(Exception):
 class SegmentOpError(Exception):
     """An op the segment refuses, with the status of its reply."""
 
-    def __init__(self, status: Status, message: str):
+    def __init__(self, status: Status, message: str, meta: dict | None = None):
         super().__init__(message)
         self.status = status
         self.message = message
+        self.meta = dict(meta or {})
 
 
 @dataclass
@@ -1027,7 +1028,7 @@ class Hosting:
             return self._cache(s, req)
         except SegmentOpError as e:
             return req.reply(status=e.status,
-                             meta={"error": f"{self.listener.name}: {e.message}"})
+                             meta={**e.meta, "error": f"{self.listener.name}: {e.message}"})
 
     def _reply_flags(self, s) -> int:
         """DRAINING while a segment the link of ``s`` loaded drains for a
@@ -1094,7 +1095,7 @@ class Hosting:
                                  f"no copy of {name} with that identity on this Mac")
         coordinates = self._coordinates(s, identity, path)
         if coordinates is not None:
-            raise SegmentOpError(Status.E_COORDINATOR, coordinates)
+            raise SegmentOpError(Status.E_COORDINATOR, *coordinates)
         spec = _spec(path, identity, start, end, kv_bytes)
         _check_settings(settings, spec.model_type)
         entry = self._acquire(s, req, spec)
@@ -1110,36 +1111,39 @@ class Hosting:
             self.pool.release(entry)
         return self._loaded(req, mid, entry.segment.spec)
 
-    def _coordinates(self, s, identity: str, path: str) -> str | None:
+    def _coordinates(self, s, identity: str, path: str) -> tuple[str, dict] | None:
         """Why this Mac answers a LOAD of the GGUF of ``identity``, here at
-        ``path``, from the peer of ``s`` E_COORDINATOR, or None: it
-        coordinates a split of that GGUF or serves it whole, from any path
-        and under any name, or it claims it for a split of its own
-        (``Splits.answer_load``), so of two Macs that start at once the
-        lower node id coordinates."""
+        ``path``, from the peer of ``s`` E_COORDINATOR, with the reply's
+        meta, or None: it coordinates a split of that GGUF or serves it
+        whole, from any path and under any name, or it claims it for a
+        split of its own (``Splits.answer_load``), so of two Macs that
+        start at once the lower node id coordinates. A whole load made on
+        giving way to the peer (``gave_way_to``) does not turn it away."""
         from gmlx.serve.residency_types import _WORKER_KINDS, SEGMENT_KIND
 
         from .identity import file_identity
 
+        hello = s.hello or {}
+        node = s.peer.node_id if s.peer is not None else hello.get("node_id")
+        peer = s.peer.name if s.peer is not None else hello.get("name")
         name = os.path.basename(path)
         real = os.path.realpath(path)
         size = _file_size(real)
         for e in list(self.pool.figures.entries):
             if e.kind in _WORKER_KINDS or e.kind == SEGMENT_KIND or e.draining:
                 continue
+            if e.split is None and node and e.gave_way_to == str(node):
+                continue
             theirs = os.path.realpath(str(e.model_path))
             if theirs != real and (_file_size(theirs) != size
                                    or file_identity(str(e.model_path)) != identity):
                 continue
             return (f"coordinates a split of {name}" if e.split is not None
-                    else f"serves {name} whole")
+                    else f"serves {name} whole"), {}
         splits = getattr(self.pool, "splits", None)
         if splits is None:
             return None
-        hello = s.hello or {}
-        theirs = s.peer.node_id if s.peer is not None else hello.get("node_id")
-        peer = s.peer.name if s.peer is not None else hello.get("name")
-        return splits.answer_load(identity, name, theirs, peer)
+        return splits.answer_load(identity, name, node, peer)
 
     @staticmethod
     def _loaded(req: Frame, mid: int, spec: SegmentSpec) -> Frame:

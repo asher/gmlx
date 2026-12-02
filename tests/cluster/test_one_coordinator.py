@@ -2,9 +2,10 @@
 coordinates a split of a file or serves it whole, from any copy under any
 name, answers a peer's LOAD of it E_COORDINATOR. Of two Macs making a
 split of it at once, the lower node id answers E_COORDINATOR, and the
-higher answers the lower's LOAD and gives way. The Mac that does not
-coordinate loads the model as it does without a cluster and names the one
-that does, and never refuses the request. A make that ends, refused or
+higher answers the lower's LOAD and gives way, also once the whole load
+it made on giving way ended. The Mac that does not coordinate loads the
+model as it does without a cluster and names the one that does, and
+never refuses the request. A make that ends, refused or
 not, leaves no claim. A Mac whose split has started to build is tested
 across two processes (test_two_process.py): a build publishes its split
 to the engine's thread through a process global, which two pools in one
@@ -250,3 +251,36 @@ def test_two_macs_that_preload_the_model_at_once_make_one_split(macs, monkeypatc
         assert "error" not in box, box.get("error")
     split = [box["entry"].split is not None for _t, box in runs]
     assert sorted(split) == [False, True]
+
+
+def test_a_mac_that_gave_way_and_loaded_whole_answers_the_coordinators_late_load(
+        macs, monkeypatch, caplog):
+    """The lower node id's LOAD reaches the higher Mac only after that Mac
+    took "is making a split" from it and its whole load ended: the whole
+    entry it loaded on giving way does not turn the coordinator away, so
+    the lower node id makes the split."""
+    m = macs
+    caplog.set_level(logging.INFO)
+    lo, hi = _ordered(m)
+    wont_fit(monkeypatch, lo, hi)
+    held, go = threading.Event(), threading.Event()
+    real = hi.hosting._coordinates
+
+    def late(*a, **k):
+        if not held.is_set():
+            held.set()
+            assert go.wait(60)
+        return real(*a, **k)
+
+    monkeypatch.setattr(hi.hosting, "_coordinates", late)
+    t, box = _in_thread(lambda: lo.acquire(m.path, Spec(cluster=PINNED)))
+    assert held.wait(60)
+    try:
+        whole = hi.acquire(m.path, Spec(cluster=PINNED))
+    finally:
+        go.set()
+        t.join(60)
+    assert "error" not in box, box.get("error")
+    _loaded_as_today(hi, whole, caplog,
+                     f"cluster: {lo.node.name} is making a split of tiny.gguf{TODAY}")
+    assert box["entry"].split is not None and len(segments(hi)) == 1

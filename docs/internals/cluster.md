@@ -1376,8 +1376,13 @@ One coordinator per model. From `make` to the `Prepared`'s close,
 path. The listener answers a LOAD `E_COORDINATOR` when this Mac has a
 chat entry of the file that is not draining, which coordinates a split of it or serves it
 whole, or when it holds a claim on the file and its node id is lower
-than the requester's. The requester then loads the model as it does
-with no cluster, under `always` too, and logs the Mac that answered.
+than the requester's (`making` in the reply's meta). The requester then
+loads the model as it does with no cluster, under `always` too, and logs
+the Mac that answered. A whole entry loaded on giving way, after a
+`making` answer or after the Mac answered the lower node id's LOAD
+while it made its own split, keeps that node id (`gave_way_to`) and
+does not turn its LOAD away: of two Macs that preload the model at once,
+the lower node id's LOAD may reach the higher once that whole load ended.
 
 A split entry leaves the pool by the drain path. At an acquire's lookup,
 a split whose hop broke, or whose follower drains its segment for a load

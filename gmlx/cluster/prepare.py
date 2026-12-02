@@ -36,10 +36,11 @@ this Mac's node id is the lower; when the peer's is the lower, this Mac
 answers the LOAD, and its own make gives way: its build unloads the hops
 it placed and loads the model as it does without a cluster, naming the
 peer (``SplitYielded``). So of two Macs that start at once the lower node
-id coordinates. From the start of a split's build here, every LOAD of the
-file is answered ``E_COORDINATOR``, whatever the peer's id, as it is by a
-Mac that coordinates a split of the file or serves it whole
-(``gmlx.cluster.host``).
+id coordinates; a whole load made on giving way, either way, does not
+turn that Mac's LOAD away (``gave_way_to``). From the start of a split's
+build here, every LOAD of the file is answered ``E_COORDINATOR``,
+whatever the peer's id, as it is by a Mac that coordinates a split of
+the file or serves it whole (``gmlx.cluster.host``).
 """
 from __future__ import annotations
 
@@ -132,6 +133,10 @@ class Prepared:
     # A Mac of a lower node id whose LOAD of the file this Mac answered
     # while it made its own split, which gives way to it.
     yielded: str | None = None
+    # The node id of the Mac this make gave way to, by its answer "is
+    # making a split" or by answering its LOAD: a whole load made here
+    # after it does not turn that Mac's LOAD away.
+    gave_way_to: str | None = None
     # The split's build started: every LOAD of the file is answered
     # E_COORDINATOR from here.
     building: bool = False
@@ -372,24 +377,27 @@ class Splits:
         with self._lock:
             return bool(identity) and bool(self._claims.get(identity))
 
-    def answer_load(self, identity: str, name: str, theirs, peer: str | None) -> str | None:
+    def answer_load(self, identity: str, name: str, theirs,
+                    peer: str | None) -> tuple[str, dict] | None:
         """Why this Mac answers a LOAD of the GGUF of ``identity`` from the
         Mac ``peer`` of node id ``theirs`` E_COORDINATOR, from its claims,
-        or None. A split of it whose build started here: always. One being
-        made here: when this Mac's node id is the lower; else every make
-        of the file here gives way to the peer (``SplitYielded``), and the
-        LOAD is answered."""
+        with the reply's meta, or None. A split of it whose build started
+        here: always. One being made here: when this Mac's node id is the
+        lower, with ``making`` in the meta; else every make of the file
+        here gives way to the peer (``SplitYielded``), and the LOAD is
+        answered."""
         with self._lock:
             claims = list(self._claims.get(identity, ()))
             if not claims:
                 return None
             if any(p.building for p in claims):
-                return f"coordinates a split of {name}"
+                return f"coordinates a split of {name}", {}
             if not theirs or str(theirs) >= self.node_id:
-                return f"is making a split of {name}"
+                return f"is making a split of {name}", {"making": True}
             for p in claims:
                 if p.yielded is None:
                     p.yielded = peer or "a Mac of a lower node id"
+                    p.gave_way_to = str(theirs)
         return None
 
     def _start_build(self, prep: Prepared) -> None:
@@ -525,6 +533,9 @@ class Splits:
             if isinstance(err, ClusterRemoteError) and err.status == Status.E_COORDINATOR:
                 own = f"{peer}: "
                 said = err.message[len(own):] if err.message.startswith(own) else err.message
+                if err.meta.get("making"):
+                    prep.gave_way_to = next((str(p.node_id) for p in peers if p.name == peer),
+                                            None)
                 prep.coordinator = peer
                 prep.declined = f"{peer} {said or 'coordinates it'}"
                 return
