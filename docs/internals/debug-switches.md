@@ -71,6 +71,7 @@ is already running does not see a variable you export later.
 | `GMLX_SPEC_FIRST_IN_PREFILL_STEP=0` | A speculative request with no other request decoding or waiting sends its first token from the step after the one that finished its prefill. |
 | `GMLX_SPEC_CKPT_ASYNC=1` | A speculative prefill stores its checkpoint before the chunk's final wait and does not wait for the copies. Memory-only caches, Flash-Next layers. |
 | `GMLX_SPEC_QUIET_CHUNKS=0` | Every speculative prefill chunk waits for its forward. By default a chunk that ends at no checkpoint, row end or last column is submitted without a wait, as a plain prefill chunk is. |
+| `GMLX_SPEC_UNREAD_HIDDEN=1` | A drafter that reads only the newest chunk's hidden (DFly2, the gemma-4 assistant) has the hidden computed for every speculative prefill chunk. By default a chunk ahead of the last evaluates only the cache, as a plain prefill chunk does. |
 | `GMLX_SERVE_FIRST_YIELD_US=N` | After a step that queued a request's first token, the worker waits N microseconds so the token reaches the client first (200). `0` turns it off. |
 | `GMLX_SPEC_DRAFT_EARLY=1` | Commit a B=1 speculative round and submit the next draft before its tokens go out. Same tokens; a stop inside a round is undone. |
 | `GMLX_SPEC_VERIFY_ONE_SUBMIT=0` | Submit a B=1 Flash-Next verify under the decode command buffer caps, not as one submission whose buffer ends are kq marks. Same bits. |

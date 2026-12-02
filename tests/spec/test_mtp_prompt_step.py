@@ -8,11 +8,15 @@ coordinator sees the cache after every chunk. CPU only: the stub runs no
 kernel beyond array ops.
 """
 
+import os
+import subprocess
+import sys
 from types import SimpleNamespace
 
 import mlx.core as mx
 import pytest
 from gmlx._vendor.mlx_vlm.models.cache import BatchKVCache
+from mlx.utils import tree_flatten
 
 from gmlx.models.gemma4.language import LanguageModel as Gemma4LanguageModel
 
@@ -448,6 +452,78 @@ def test_a_checkpoint_one_token_short_keeps_the_last_token_alone(
     _, gen = _run(_one_row(ar, model, list(range(1, 9))))
     assert [c["n"] for c in model.calls] == [7, 1]
     assert gen.first_tokens.tolist() == [8]
+
+
+class _NewestRowDrafter:
+    """A drafter with no prefill_from_target_hidden: it reads the target's
+    cache and the newest hidden row (DFly2, the gemma-4 assistant)."""
+
+
+class _RecordingModel(_HeadModel):
+    def __init__(self):
+        super().__init__()
+        self.hiddens = []
+
+    def __call__(self, *args, **kwargs):
+        out = super().__call__(*args, **kwargs)
+        self.hiddens.append(out.hidden_states[-1])
+        return out
+
+
+@pytest.mark.parametrize("last_in", [False, True])
+def test_a_chunk_ahead_of_the_last_leaves_its_hidden_unevaluated(
+        ar, monkeypatch, last_in):
+    # A drafter that keeps only the newest chunk's hidden never reads an
+    # earlier chunk's: the next chunk replaces it. Such a chunk evaluates
+    # the cache alone, as a plain prefill chunk does, so the forward's
+    # last layer skips the work only the hidden needs. The rounds get the
+    # same first token, hidden, tokens and cache depth as when every
+    # chunk's hidden is computed (GMLX_SPEC_UNREAD_HIDDEN=1).
+    import gmlx.spec.mtp_prefill as mtp_prefill
+
+    monkeypatch.setenv("PREFILL_STEP_SIZE", "3")
+    monkeypatch.setenv("GMLX_PREFILL_MIN_TAIL", "0")
+    monkeypatch.setattr(mtp_prefill, "_LAST_IN_CHUNK", last_in)
+    monkeypatch.setattr(mtp_prefill, "_CKPT_ASYNC", False)
+    seen = set()
+    real_eval, real_submit = mx.eval, mx.async_eval
+
+    def spy(real):
+        def call(*args, **kwargs):
+            seen.update(id(v) for _, v in tree_flatten(list(args)))
+            return real(*args, **kwargs)
+        return call
+
+    monkeypatch.setattr(mx, "eval", spy(real_eval))
+    monkeypatch.setattr(mx, "async_eval", spy(real_submit))
+    ids = list(range(1, 9))
+    got = {}
+    for unread in (True, False):
+        monkeypatch.setattr(mtp_prefill, "_UNREAD_HIDDEN", unread)
+        seen.clear()
+        model = _RecordingModel()
+        batch = ar.PromptProcessingBatch(
+            model, [0], [ids], [4], _embeds([ids], 8), {},
+            warm_cache=[BatchKVCache(left_padding=[0])], suffix_lens=[8],
+            draft_model=_NewestRowDrafter(), draft_kind="mtp")
+        _, gen = _run(batch)
+        assert [c["n"] for c in model.calls][:2] == [3, 3]
+        early = [id(h) in seen for h in model.hiddens[:2]]
+        assert early == [unread, unread]
+        got[unread] = _handed(gen)
+    assert got[False] == got[True]
+
+
+def test_an_unread_hidden_is_left_out_by_default():
+    # The switch is read at import: a fresh process with it unset.
+    env = {k: v for k, v in os.environ.items()
+           if k != "GMLX_SPEC_UNREAD_HIDDEN"}
+    r = subprocess.run(
+        [sys.executable, "-c", "import gmlx.spec.mtp_prefill as m; "
+         "print(m._UNREAD_HIDDEN)"],
+        env=env, capture_output=True, text=True, timeout=300)
+    assert r.returncode == 0, r.stderr[-2000:]
+    assert r.stdout.strip().splitlines()[-1] == "False"
 
 
 @pytest.mark.parametrize("draft", ["shared_kv", "no_head", "two_rows"])
