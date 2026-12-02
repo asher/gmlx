@@ -157,16 +157,31 @@ CONFIGS = {
                       index_kpool=2, n_routed_experts=4, num_experts_per_tok=2,
                       moe_intermediate_size=16, n_shared_experts=1, first_k_dense_replace=1,
                       routed_scaling_factor=2.5, hc_mult=4, hc_sinkhorn_iters=5),
+    # Sources 2 and 4 publish the streams; engram layers 1 (the history) and
+    # 3. Cuts 2 and 4: layer 3 reads layer 2's streams, layer 5 layer 4's.
+    "deepseek_v41": _cfg("deepseek_v41", num_hidden_layers=6, head_dim=16, q_lora_rank=8,
+                         qk_rope_head_dim=4, o_groups=2, o_lora_rank=4, n_routed_experts=4,
+                         num_experts_per_tok=2, n_shared_experts=1, moe_intermediate_size=16,
+                         index_n_heads=2, index_head_dim=8, index_topk=4, sliding_window=4,
+                         hc_mult=4, compress_ratios=[0, 0, 2, 2, 1, 1],
+                         kv_source_layers=[2, 4], index_key_layers=[2, 4],
+                         index_source_layers=[2, 4, 5], engram_layer_ids=[1, 3],
+                         engram_table_rows=[42, 42], engram_max_ngram_size=4,
+                         engram_n_heads=2, engram_head_dim=8, engram_pad_id=2,
+                         engram_multipliers=[3, 5, 7, 11, 13, 17, 19, 23],
+                         engram_primes=[7] * 12, engram_offsets=[0, 7, 14, 21, 28, 35] * 2,
+                         engram_token_map=[(i * 7) % 11 for i in range(64)]),
 }
 
 # GatherMM runs float32 only on the CPU, so the MoE families run float32;
 # the dense ones run bfloat16, the served activation dtype.
 F32 = {"deepseek_v3", "ernie4_5_moe", "glm4_moe", "gpt_oss", "hunyuan", "minimax",
        "minimax_m3", "qwen3_moe", "qwen2_moe", "hy_v3", "qwen3_5_moe", "qwen3_next",
-       "granitemoehybrid", "nemotron_h", "deepseek_v4", "hy_v4", "hy_v4_flash", "glm5_next"}
+       "granitemoehybrid", "nemotron_h", "deepseek_v4", "hy_v4", "hy_v4_flash", "glm5_next",
+       "deepseek_v41"}
 # Families whose hyper-connection and routing tables start at zero: random
 # values make every stream and expert differ.
-WIDE = {"deepseek_v4", "hy_v4", "hy_v4_flash", "glm5_next"}
+WIDE = {"deepseek_v4", "hy_v4", "hy_v4_flash", "glm5_next", "deepseek_v41"}
 
 
 def dtype(model_type):

@@ -5,6 +5,8 @@ hidden state crosses the wire codec at every cut, as it does between two
 Macs."""
 from __future__ import annotations
 
+import os
+
 import pytest
 
 import mlx.core as mx
@@ -351,6 +353,7 @@ def test_a_split_trunk_returns_the_raw_hidden_state_as_the_whole_trunk(model_typ
     ("hy_v4", {"slot_kinds": [0, 0]}, "text only"),
     ("hy_v4_flash", {"slot_kinds": [0, 0]}, "text only"),
     ("glm5_next", {"gdn_sink": []}, "rollback"),
+    ("deepseek_v41", {"image_mask": mx.array([[False, True]])}, "text only"),
 ])
 def test_a_split_wide_trunk_refuses_what_does_not_cross_a_cut(model_type, kw, what):
     ref = build(model_type)
@@ -359,3 +362,69 @@ def test_a_split_wide_trunk_refuses_what_does_not_cross_a_cut(model_type, kw, wh
     inputs, cache, bound = adapter.bind(trunk, (mx.array([[1, 2]]),), kw)
     with pytest.raises(ValueError, match=what):
         adapter.begin(trunk, inputs, cache, bound)
+
+
+def test_deepseek_v41_cuts_where_every_stream_read_after_the_cut_is_published_after_it():
+    """Layers 3 and 5 read the streams of sources 2 and 4, and layer 1
+    holds the engram history. On DeepSeek-V4.1 Flash's 40 layers
+    (sources 2, 8, 14 and 20, engram layers 1 and 14) the cuts are the
+    sources."""
+    from types import SimpleNamespace
+
+    adapter = contract.adapter_for("deepseek_v41")
+    spec = adapter.spec(adapter.trunk_of(build("deepseek_v41")))
+    assert spec.cuts == (2, 4)
+    assert spec.carry_roles == ("input_ids", "pre_mix", "engram_ids") and spec.hidden_rank == 4
+    sources = [2, 8, 14, 20]
+    args = SimpleNamespace(engram_layer_ids=[1, 14], kv_source_layers=sources,
+                           index_key_layers=sources, index_source_layers=sources,
+                           candidate_source_layer=20,
+                           compress_ratios=[0, 0] + [2] * 18 + [1] * 20)
+    released = SimpleNamespace(args=args, layers=[None] * 40)
+    assert adapter.spec(released).cuts == (2, 8, 14, 20)
+
+
+_GPU = not os.environ.get("KQUANT_FORCE_CPU") and mx.metal.is_available()
+
+
+@pytest.mark.parametrize("served", [
+    False,
+    pytest.param(True, marks=pytest.mark.skipif(
+        not _GPU, reason="bfloat16 expert matmuls run only on the GPU")),
+], ids=["float32", "bfloat16"])
+def test_a_deepseek_v41_split_prefill_runs_every_row_and_keeps_the_rows_of_the_whole(served):
+    """An armed prompt end runs fewer rows in the layers after the last
+    source. A split disarms it and runs every row, as the whole model
+    unarmed does, and the next step equals the armed whole's. In
+    bfloat16, the served dtype with the model's float32 pins, its last
+    rows also equal the rows the armed whole keeps. In float32 the
+    tail's narrower matmuls round those apart."""
+    mt = "deepseek_v41"
+    ref = build(mt)
+    if served:
+        cast = ref.cast_predicate
+        ref.load_weights([(k, v.astype(mx.bfloat16)
+                           if cast(k) and mx.issubdtype(v.dtype, mx.floating) else v)
+                          for k, v in tree_flatten(ref.parameters())])
+    adapter = contract.adapter_for(mt)
+    n = adapter.spec(adapter.trunk_of(ref)).n_layers
+    prompt = mx.array([[5, 9, 30, 41, 7, 60, 12, 3, 8, 22, 17, 50]])
+    whole = copy(ref, mt)
+    plain_caches = whole.make_cache()
+    plain = whole(prompt, cache=plain_caches)
+    armed = whole.make_cache()
+    armed[0]._gmlx_prefill_end = prompt.shape[1]
+    kept = whole(prompt, cache=armed)
+    assert 0 < kept.shape[1] < prompt.shape[1]
+    owners, bounds, got_caches = _segments(ref, adapter, mt, (2,), n)
+    got_caches[0]._gmlx_prefill_end = prompt.shape[1]
+    _install(adapter, owners, bounds)
+    got = owners[0](prompt, cache=got_caches)
+    assert got_caches[0]._gmlx_prefill_end is None
+    assert got.dtype == plain.dtype and mx.array_equal(got, plain)
+    mx.eval([c.state for c in plain_caches], [c.state for c in got_caches])
+    _same_caches(plain_caches, got_caches)
+    if served:
+        assert mx.array_equal(got[:, -kept.shape[1]:], kept)
+    step = mx.array([[11]])
+    assert mx.array_equal(owners[0](step, cache=got_caches), whole(step, cache=armed))

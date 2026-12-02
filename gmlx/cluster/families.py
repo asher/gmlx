@@ -605,6 +605,144 @@ class _Glm5NextLoop(_WideLoop):
                                           quantizable=False))
 
 
+class _DeepseekV41Loop(_WideLoop):
+    """Source layers publish compressed-KV, index-key, top-k and candidate
+    streams that later layers read within one forward. A cut lands where
+    every stream a later layer reads is published again at or after the
+    cut, so each segment starts fresh streams; and after the first engram
+    layer, which holds the token history. The collapse weights of the last
+    sublayer (``pre_mix``), the token ids and the engram row ids ride as
+    carry. A split runs every prompt row in every layer: the prompt-tail
+    plan, which runs fewer rows in the layers after the last source, is
+    disarmed."""
+
+    def _streams(self, trunk, i):
+        """``(writes, reads)`` of layer ``i``: the stream fields it publishes
+        and the ones a compressed layer may read."""
+        a = trunk.args
+        writes = set()
+        if i in a.kv_source_layers:
+            writes |= {"pooled", "index"}
+        if i in a.index_key_layers:
+            writes.add("index_k")
+        if i in a.index_source_layers:
+            writes.add("topk")
+        if i == a.candidate_source_layer:
+            writes.add("candidates")
+        reads = {"pooled", "index", "index_k", "topk", "candidates"} if a.compress_ratios[i] \
+            else set()
+        return writes, reads
+
+    def cut_ok(self, trunk, c):
+        ids = trunk.args.engram_layer_ids
+        if ids and c <= ids[0]:
+            return False
+        n = len(trunk.layers)
+        before = set().union(*(self._streams(trunk, i)[0] for i in range(c)))
+        fresh: set = set()
+        for i in range(c, n):
+            writes, reads = self._streams(trunk, i)
+            fresh |= writes
+            if (reads & before) - fresh:
+                return False
+        return True
+
+    def begin(self, trunk, inputs, cache, kw):
+        from gmlx.cache.kv_cache import CacheList
+
+        if kw.get("image_mask") is not None:
+            raise ValueError("a split DeepSeek-V4.1 trunk runs text only")
+        if cache is not None:
+            # Clears an armed prompt end as the trunk does; the split runs
+            # every row.
+            window, _, _ = trunk._split_cache(0, cache[0], CacheList)
+            offset = window.offset if window is not None else 0
+            trunk._tail_plan(cache[0], offset, inputs.shape[1], inputs.shape[0], False)
+        carry = {"input_ids": inputs}
+        if trunk.engram_hash is not None:
+            slot = trunk._history_slot(cache, CacheList)
+            row_ids, history = trunk.engram_hash(inputs, None if slot is None else slot[0],
+                                                 None)
+            if slot is not None:
+                slot[0] = history
+            carry["engram_ids"] = row_ids
+        h = self.widen(trunk, kw, inputs)
+        pre_mix = mx.zeros(h.shape[:3], dtype=mx.float32)
+        pre_mix[:, :, 0] = 1.0
+        carry["pre_mix"] = pre_mix
+        return h, carry
+
+    def local_aux(self, trunk, h, cache_seg, start, end, carry):
+        from gmlx.cache.kv_cache import CacheList
+
+        mod = trunk_module(trunk, self.trunk_classes)
+        first = segment_caches(cache_seg, start, end)[0]
+        window, _, _ = trunk._split_cache(start, first, CacheList)
+        mask = mod.create_attention_mask(h[:, :, 0, :], window,
+                                         window_size=trunk.args.sliding_window,
+                                         return_array=True)
+        row_ids = carry.get("engram_ids")
+        engrams = [trunk.layers[i] for i in range(start, end) if trunk.layers[i].engram is not None]
+        if row_ids is not None and engrams:
+            # A file-backed table reads its rows off-thread from here on.
+            pf = getattr(trunk.engram_embed, "prefetch", None)
+            if pf is not None:
+                pf(row_ids)
+            for layer in engrams:
+                pf = getattr(getattr(layer.engram, "embed", None), "prefetch", None)
+                if pf is not None:
+                    pf(row_ids[:, :, layer.engram_slot, :])
+        offset = window.offset if window is not None else 0
+        # A batch cache moves its offset array in place as the first layer
+        # writes; the segment reads where the step starts.
+        if isinstance(offset, mx.array):
+            offset = mx.array(offset)
+        return {"mask": mask, "offset": offset}
+
+    def layers(self, trunk, h, cache_seg, start, end, aux, carry):
+        from gmlx.cache.kv_cache import CacheList
+
+        mod = trunk_module(trunk, self.trunk_classes)
+        caches = segment_caches(cache_seg, start, end)
+        ids, pre_mix = carry["input_ids"], carry["pre_mix"]
+        row_ids = carry.get("engram_ids")
+        streams = mod.SharedStreams()
+        fused = (mod._hc_fused_route() and h.dtype in (mx.float16, mx.bfloat16)
+                 and trunk.layers[start].attn_hc.m1_fused_ok(h))
+        pending = shared_rows = None
+        mask, offset = aux["mask"], aux["offset"]
+        for i, c in zip(range(start, end), caches):
+            layer = trunk.layers[i]
+            if layer.engram is not None and row_ids is not None and h.shape[1]:
+                if pending is not None:
+                    h, pending = mod.hc_expand_m1(*pending), None
+                rows = None
+                if trunk.engram_embed is not None:
+                    if shared_rows is None:
+                        shared_rows = trunk.engram_embed(row_ids)
+                    rows = shared_rows[:, :, layer.engram_slot]
+                h = layer.engram(h, row_ids[:, :, layer.engram_slot, :], None, rows=rows)
+            parts = trunk._split_cache(i, c, CacheList)
+            if fused:
+                h, pre_mix, pending = layer.fused_step(h, pre_mix, pending, mask, parts, offset,
+                                                       streams, ids, None)
+            else:
+                h, pre_mix = layer(h, pre_mix, mask, parts, offset, streams, ids, None)
+        if pending is not None:
+            h = mod.hc_expand_m1(*pending)
+        mod._v4._materialize_cache_arrays(caches)
+        return h, {**carry, "pre_mix": pre_mix}
+
+    def end(self, trunk, h, carry, kw):
+        mod = trunk_module(trunk, self.trunk_classes)
+        return trunk.norm(mod._hc_collapse(h, carry["pre_mix"]))
+
+    def make_cache(self, owner, start, end):
+        # Model.make_cache reads the args alone.
+        mod = trunk_module(self.trunk_of(owner), self.trunk_classes)
+        return mod.Model.make_cache(owner)[start:end]
+
+
 def _wide() -> dict:
     return {
         "deepseek_v4": _DeepseekV4Loop("deepseek_v4.model.DeepseekV4Model",
@@ -614,6 +752,8 @@ def _wide() -> dict:
                                       carry=("engram_ids", "engram_live"),
                                       head_tensors=_HC_HEAD),
         "glm5_next": _Glm5NextLoop("glm5_next.model.Glm5NextModel"),
+        "deepseek_v41": _DeepseekV41Loop("deepseek_v41.model.DeepseekV41Model",
+                                         carry=("input_ids", "pre_mix", "engram_ids")),
     }
 
 
@@ -681,8 +821,6 @@ _UNREAD = "not yet read; refused until an adapter passes conformance"
 # not split. A model of one of these types loads on one Mac as it does
 # without a cluster.
 UNSUPPORTED: dict[str, str] = {
-    "deepseek_v41": "its source layers hand their compressed KV caches to the layers "
-                    "after them, and its prompt tail runs fewer rows in its last layers",
     "gemma4_text": "layers share KV across the stack, which limits the cuts: "
                    "its adapter comes later",
     "kimi_k3": "banked residuals would cross the cuts: its adapter comes later",

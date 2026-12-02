@@ -38,7 +38,7 @@ P3 = [14, 27, 4, 55, 9]
 # batch form: the engine prefills their rows one at a time and merges
 # them (MERGED), or never batches them (HY4's latent cache).
 BATCHED = sorted(set(CONFIGS) - {"minimax_m3"} - WIDE)
-MERGED = ["deepseek_v4", "glm5_next"]
+MERGED = ["deepseek_v4", "deepseek_v41", "glm5_next"]
 # Families whose trunk takes keep_last itself and whose adapter cuts the
 # columns in the trunk's own order. None yet: the split cuts after ``end``.
 TRUNK_ORDER: frozenset = frozenset()

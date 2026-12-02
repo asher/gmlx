@@ -33,7 +33,7 @@ def _served(model):
     return model
 
 
-@pytest.mark.parametrize("model_type", ["deepseek_v4", "glm5_next"])
+@pytest.mark.parametrize("model_type", ["deepseek_v4", "deepseek_v41", "glm5_next"])
 def test_a_segment_applies_the_pending_expand_before_its_cut(model_type, monkeypatch):
     cfg = {**tiny_families.CONFIGS[model_type], "hidden_size": 1024}
     monkeypatch.setitem(tiny_families.CONFIGS, model_type, cfg)
