@@ -924,12 +924,14 @@ def test_a_request_while_the_rehome_runs_evicts_no_model(make_node, gguf, monkey
         m.beta.close()
 
 
-def _beside_a_segment(make_node, gguf, monkeypatch):
+def _beside_a_segment(make_node, gguf, monkeypatch, zed=None):
     """Alpha's budget holds the whole model and beta's 1 GB segment of
-    other.gguf, held busy, but not a second copy of the model."""
+    other.gguf, held busy, but not a second copy of the model. ``zed``
+    is zed.gguf's footprint in GB, when it has one."""
     folder = os.path.dirname(gguf[0])
     m = _macs(make_node, gguf, monkeypatch, budget_gb=2.5,
-              footprints={gguf[0]: 1.0, os.path.join(folder, "other.gguf"): 1.0})
+              footprints={gguf[0]: 1.0, os.path.join(folder, "other.gguf"): 1.0,
+                          **({os.path.join(folder, "zed.gguf"): zed} if zed else {})})
     theirs, held = _theirs_busy(m, monkeypatch)
     pool = m.alpha.pool
     with pool._lock:
@@ -957,6 +959,35 @@ def test_a_request_while_the_whole_load_succeeds_takes_it_and_drains_nothing(
         got = req.served()
         (whole,) = _chat(m.alpha, m.path)
         assert got is whole and whole.split is None and len(m.alpha.loads) == loads + 1
+        assert not theirs.draining and "draining" not in caplog.text
+    finally:
+        m.alpha.pool.release(held)
+        m.alpha.close()
+        m.beta.close()
+
+
+def test_a_request_behind_another_load_drains_no_segment_while_the_rehome_runs(
+        make_node, gguf, monkeypatch, gate, caplog):
+    """An idle model loads after the close, beside a busy segment beta
+    placed on alpha, and leaves no room for the whole model. A request
+    for the model that queues behind that load waits for the re-home
+    before it takes any room: it drains no segment and takes the split
+    formed again."""
+    caplog.set_level(logging.INFO)
+    m, theirs, held = _beside_a_segment(make_node, gguf, monkeypatch, zed=0.8)
+    try:
+        _entry, seg = _split(m)
+        m.short["now"] = False
+        req = _Request(m)
+        gate["then"][m.zed] = req.start
+        _forms_again_once_parked(m, req)
+        _before_the_whole_load(m, lambda: m.alpha.acquire(m.zed, Spec()))
+        m.clock[0] += IDLE
+        assert m.alpha.pool.rehome_idle() == [m.path]
+        got = req.served()
+        (again,) = _chat(m.alpha, m.path)
+        assert got is again and again.split is not None and segments(m.beta) == [seg]
+        assert _chat(m.alpha, m.zed)
         assert not theirs.draining and "draining" not in caplog.text
     finally:
         m.alpha.pool.release(held)
