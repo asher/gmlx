@@ -35,7 +35,7 @@ def _release_clear() -> None:
     step runs it before it allocates (gmlx.gen.deferred_clear)."""
     from gmlx.spec import speculative as spec
 
-    queue = spec.step_end_queue() if spec._CLEAR_IN_FLIGHT else None
+    queue = spec.step_end_queue() if spec._clear_in_flight() else None
     if queue is None:
         mx.clear_cache()
         deferred_clear.settled()

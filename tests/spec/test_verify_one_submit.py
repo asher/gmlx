@@ -347,7 +347,12 @@ def _behind_run(monkeypatch, behind, floor, sampled, real, clear=None,
             return out
 
         monkeypatch.setattr(sp, "_CLEAR_TOKENS", 8)
-        monkeypatch.setattr(sp, "_CLEAR_IN_FLIGHT", clear)
+        # On is the default; GMLX_SPEC_CLEAR_IN_FLIGHT=0 turns it off.
+        monkeypatch.setattr(sp, "_CLEAR_IN_FLIGHT", None)
+        if clear:
+            monkeypatch.delenv("GMLX_SPEC_CLEAR_IN_FLIGHT", raising=False)
+        else:
+            monkeypatch.setenv("GMLX_SPEC_CLEAR_IN_FLIGHT", "0")
         monkeypatch.setattr(sp, "_KEEP_BUFFERS", False)
         monkeypatch.setattr(sp, "_book_clear", book_spy)
         monkeypatch.setattr(dc, "clear_now", lambda: (
@@ -516,6 +521,26 @@ def test_a_clear_in_flight_keeps_the_count_and_the_cache_bound(
     # bound (MLX's own peak leaves the cache out).
     assert peak(in_flight, -1) <= peak(at_end, -1) + work, (
         peak(in_flight, -1), peak(at_end, -1), work)
+
+
+@pytest.mark.parametrize("value", [None, "1", "0"])
+def test_the_clear_in_flight_is_on_by_default_and_0_turns_it_off(
+        monkeypatch, value):
+    # A due clear is held for the next round unless the switch is 0, which
+    # clears at the round's end.
+    import gmlx.spec.speculative as sp
+    from gmlx.gen import deferred_clear as dc
+
+    monkeypatch.setattr(sp, "_CLEAR_IN_FLIGHT", None)
+    if value is None:
+        monkeypatch.delenv("GMLX_SPEC_CLEAR_IN_FLIGHT", raising=False)
+    else:
+        monkeypatch.setenv("GMLX_SPEC_CLEAR_IN_FLIGHT", value)
+    cleared = []
+    monkeypatch.setattr(dc, "clear_now", lambda: cleared.append(1))
+    held = sp._book_clear(None, True)
+    assert (held is None, len(cleared)) == (
+        (True, 1) if value == "0" else (False, 0))
 
 
 @pytest.mark.parametrize("settle", ["run", "settled"])

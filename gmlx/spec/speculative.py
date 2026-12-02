@@ -325,19 +325,26 @@ _ONE_STREAM = env_bool("GMLX_SPEC_ONE_STREAM", True)
 _KEEP_BUFFERS = env_bool("GMLX_SPEC_KEEP_BUFFERS", False)
 # The rounds clear the allocator's cache once every this many tokens.
 _CLEAR_TOKENS = 256
-# Run that clear in the next round while the GPU works (1), in place of the
-# round's end, where the GPU has only the next block left to run: before
-# the next block drafted behind the verify when that block goes in the
-# stock buffers (the host then waits in MLX's hold for the verify), else
-# before the round's one sync. The first round's, which settles the clear
-# the last prefill chunk left for the GPU's next work, runs in the second
-# round the same way. The count is the same: a clear booked at a round's
-# end runs in the next round, or at the end of the request. A clear frees
-# only cached buffers: MLX holds each buffer the work in flight uses in its
-# command buffer until that completes. 0 clears at the round's end. The
-# serve's release of a finished speculative batch reads it too
-# (gmlx.spec.admission).
-_CLEAR_IN_FLIGHT = env_bool("GMLX_SPEC_CLEAR_IN_FLIGHT", False)
+# Run that clear in the next round while the GPU works (the default), in
+# place of the round's end, where the GPU has only the next block left to
+# run: before the next block drafted behind the verify when that block goes
+# in the stock buffers (the host then waits in MLX's hold for the verify),
+# else before the round's one sync. The first round's, which settles the
+# clear the last prefill chunk left for the GPU's next work, runs in the
+# second round the same way. The count is the same: a clear booked at a
+# round's end runs in the next round, or at the end of the request. A clear
+# frees only cached buffers: MLX holds each buffer the work in flight uses
+# in its command buffer until that completes. GMLX_SPEC_CLEAR_IN_FLIGHT=0
+# clears at the round's end. The serve's release of a finished speculative
+# batch reads it too (gmlx.spec.admission). Read at first use.
+_CLEAR_IN_FLIGHT = None
+
+
+def _clear_in_flight() -> bool:
+    global _CLEAR_IN_FLIGHT
+    if _CLEAR_IN_FLIGHT is None:
+        _CLEAR_IN_FLIGHT = env_bool("GMLX_SPEC_CLEAR_IN_FLIGHT", True)
+    return _CLEAR_IN_FLIGHT
 
 
 def _book_clear(held: int | None, due: bool) -> int | None:
@@ -347,7 +354,7 @@ def _book_clear(held: int | None, due: bool) -> int | None:
     Returns the held clear's mark (_run_held_clear), or None."""
     if held is not None and _run_held_clear(held):
         return None
-    if due and not _CLEAR_IN_FLIGHT:
+    if due and not _clear_in_flight():
         deferred_clear.clear_now()
         return None
     return deferred_clear.clears() if due else None

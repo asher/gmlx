@@ -745,7 +745,12 @@ def test_the_release_clear_waits_for_the_steps_responses(monkeypatch,
 
     gen_mod = importlib.import_module("gmlx._vendor.mlx_vlm.server.generation")
     install_continuous_batch_admission()
-    monkeypatch.setattr(sp, "_CLEAR_IN_FLIGHT", in_flight)
+    # On is the default; GMLX_SPEC_CLEAR_IN_FLIGHT=0 turns it off.
+    monkeypatch.setattr(sp, "_CLEAR_IN_FLIGHT", None)
+    if in_flight:
+        monkeypatch.delenv("GMLX_SPEC_CLEAR_IN_FLIGHT", raising=False)
+    else:
+        monkeypatch.setenv("GMLX_SPEC_CLEAR_IN_FLIGHT", "0")
     monkeypatch.delenv("GMLX_SPEC_KEEP_BUFFERS", raising=False)
     order = []
     monkeypatch.setattr(gen_mod, "_FIRST_YIELD_S", 2e-4)
