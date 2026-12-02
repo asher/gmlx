@@ -631,3 +631,102 @@ def test_admission_does_not_remerge_batched_cachelist(monkeypatch):
     calls.clear()
     ar._extend_cache([_List(batched=False)], [_List(batched=True)])
     assert calls == ["list-merge", "list-extend"]
+
+
+# Two requests that overlap in decode, through the engine with the serve
+# admission. Each model's caches hold a CacheList with an ArraysCache in it.
+
+_FALCON_H1 = {
+    "model_type": "falcon_h1", "hidden_size": 32, "num_hidden_layers": 4,
+    "intermediate_size": 64, "num_attention_heads": 4, "num_key_value_heads": 2,
+    "head_dim": 8, "rms_norm_eps": 1e-5, "vocab_size": 64,
+    "max_position_embeddings": 128, "rope_theta": 10000.0,
+    "tie_word_embeddings": False, "mamba_d_ssm": 32, "mamba_n_heads": 4,
+    "mamba_d_head": 8, "mamba_d_state": 8, "mamba_chunk_size": 4,
+    "mamba_d_conv": 4}
+
+
+def _falcon_h1():
+    """Falcon-H1 as the server wraps a text model: every layer's cache is
+    the Mamba state beside the attention keys."""
+    from gmlx.load.loader import build_model
+    from gmlx.models.vlm_text_only import Model as TextModel
+    from gmlx.serve.bridge_vlm import _ensure_text_embedding_probe
+
+    mx.random.seed(7)
+    model, _ = build_model(dict(_FALCON_H1))
+    model.set_dtype(mx.float32)
+    mx.eval(model.parameters())
+    wrapped = TextModel(model, {})
+    _ensure_text_embedding_probe(wrapped, model)
+    lm = wrapped.language_model
+    return lm, lm.input_embeds
+
+
+def _hy_v4_vision():
+    """Hy4 with its vision model: layer 0's cache ends with the image
+    position walk."""
+    from test_hy_v4_vl import _container
+
+    vl = _container()
+    return vl.language_model, lambda ids: vl.get_input_embeddings(ids).inputs_embeds
+
+
+def _serve(lm, embed, first, second=None):
+    """Greedy (token, logprob) per request; ``second`` joins once the first
+    has decoded two steps."""
+    import importlib
+    from types import SimpleNamespace
+
+    from gmlx._vendor.mlx_vlm.utils import StoppingCriteria
+
+    ar = importlib.import_module("gmlx._vendor.mlx_vlm.generate.ar")
+    proc = SimpleNamespace(tokenizer=SimpleNamespace(
+        stopping_criteria=StoppingCriteria([], None)))
+    # Prompt batches of one row, as the serve engine sets them, so a request
+    # joins while another decodes.
+    gen = ar.BatchGenerator(lm, proc, sampler=lambda x: mx.argmax(x, axis=-1),
+                            completion_batch_size=8, prefill_batch_size=1)
+
+    def insert(prompt, n):
+        kw = [{"inputs_embeds": embed(mx.array([prompt]))}]
+        return list(gen.insert([prompt], [n], prompt_kwargs=kw))
+
+    out = {}
+    try:
+        uids = insert(*first)
+        steps = 0
+        while gen.has_work:
+            _p, resp = gen.next()
+            for r in resp:
+                out.setdefault(r.uid, []).append((int(r.token), float(r.token_logprob)))
+            steps += 1
+            if second is not None and steps == 2:
+                uids += insert(*second)
+            assert steps < 100
+    finally:
+        gen.close()
+    return [out.get(u, []) for u in uids]
+
+
+@pytest.mark.parametrize("make", [_falcon_h1, _hy_v4_vision], ids=["falcon_h1", "hy_v4_vision"])
+def test_requests_that_overlap_in_decode_decode_as_each_alone(monkeypatch, make):
+    """The second request joins the batch by a merge of its single-row
+    caches. An ArraysCache has left_padding as one row too, so a list
+    that holds one read as batched, was never merged, and the join
+    failed every request in flight."""
+    from gmlx._vendor.mlx_vlm.generate import ar
+    from gmlx.cache.apc_pooling import install_batched_cachelist_admission
+
+    monkeypatch.setattr(ar, "_extend_cache", ar._extend_cache)
+    monkeypatch.delenv("GMLX_BATCHED_CACHELIST_ADMISSION", raising=False)
+    install_batched_cachelist_admission()
+    lm, embed = make()
+    first, second = ([5, 9, 3, 11, 7, 2, 12, 3, 8], 6), ([14, 27, 4, 25, 9], 4)
+    got = _serve(lm, embed, first, second)
+    want = _serve(lm, embed, first) + _serve(lm, embed, second)
+    assert [len(r) for r in got] == [6, 4]
+    for g, w in zip(got, want):
+        assert [t for t, _ in g] == [t for t, _ in w]
+        # Two rows and one take different GPU kernels; measured 1.5e-2.
+        assert all(abs(a - b) < 5e-2 for (_, a), (_, b) in zip(g, w))

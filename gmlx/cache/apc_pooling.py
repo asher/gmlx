@@ -454,6 +454,11 @@ def _is_batched_cache(c) -> bool:
     """
     subs = getattr(c, "caches", None)
     if subs is not None:
+        from gmlx.cache.kv_cache import ArraysCache
+
+        # An ArraysCache has left_padding as one row as well, so it says
+        # nothing; the list is batched when its other members are.
+        subs = [s for s in subs if not isinstance(s, ArraysCache)] or subs
         return any(_is_batched_cache(s) for s in subs)
     return hasattr(c, "left_padding")
 

@@ -53,6 +53,8 @@ adhere to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   model decodes faster while the other prefills.
 - A plain request served after a speculative one no longer decodes on the
   speculative rounds' command buffer caps.
+- Falcon-H1, DeepSeek-V4.1 and Hy4 with its vision model take a request that
+  arrives while another decodes, where every request in flight failed.
 - `gmlx serve` loads a streamed model from its config, or after an earlier
   streamed model, on the coarse command buffer caps `gmlx run` loads on.
 - A chat model preload that waits on memory at startup is retried for up to
