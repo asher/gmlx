@@ -541,8 +541,8 @@ def menubar_bundle() -> str | None:
     this gives None, and the caller runs python. A stamp beside the
     bundle records the failure, and later launches take its outcome
     without signing until codesign, gmlx, the stub, the plist or the
-    trampoline changes, the service is installed again, or _RETRY_S
-    passes."""
+    trampoline changes, the service is installed again, or the stamp's
+    age, past or ahead of the clock, reaches _RETRY_S."""
     global _VERIFY_LOGGED
 
     if sys.platform != "darwin":
@@ -578,7 +578,8 @@ def menubar_bundle() -> str | None:
             key = f"{want} {_codesign_id()} {_gmlx_version()}"
             try:
                 last = unsigned.read_text().split("\n", 2)
-                fresh = time.time() - unsigned.stat().st_mtime < _RETRY_S
+                # A stamp dated ahead, from a clock set back, ages from now too.
+                fresh = abs(time.time() - unsigned.stat().st_mtime) < _RETRY_S
             except OSError:
                 last, fresh = [], False
             if len(last) == 3 and last[0] == key and fresh:
