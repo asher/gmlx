@@ -98,12 +98,11 @@ def test_extract_and_merge_keep_the_class():
 
 
 
-def test_a_disk_restore_keeps_the_class_and_decodes_as_the_cache_it_stored(
-        tmp_path):
+def test_a_disk_restore_keeps_the_class(tmp_path):
     # The disk prompt cache names each recurrent cache's class, so the
-    # restore builds Qwen35ArraysCache again, as the memory tier does, and
-    # decodes as the cache it stored, bit for bit. On the CPU, for exact
-    # fp32.
+    # restore builds Qwen35ArraysCache again, as the memory tier does. The
+    # bit-equal decode after it is a guard: the base class decodes the same.
+    # On the CPU, for exact fp32.
     from helpers import apc_disk_restore
 
     import gmlx.models.qwen35.owned as qwen35_owned
@@ -141,3 +140,18 @@ def test_a_disk_restore_keeps_the_class_and_decodes_as_the_cache_it_stored(
             assert np.array_equal(np.array(got), np.array(want))
     finally:
         mx.set_default_device(prev)
+
+
+def test_a_disk_restore_whose_class_will_not_build_is_a_miss(
+        tmp_path, monkeypatch):
+    # A class the shard names that refuses to build loads as a miss, not
+    # an error out of the prompt cache lookup.
+    from helpers import apc_disk_restore
+
+    c = _cache()
+
+    def refuse(self, *args, **kwargs):
+        raise TypeError("refused")
+
+    monkeypatch.setattr(Qwen35ArraysCache, "__init__", refuse)
+    assert apc_disk_restore(tmp_path, [c], [1, 2, 3]) is None

@@ -959,13 +959,19 @@ _STOCK_PREFIX = "mlx_vlm."  # gmlx: stock-name
 _OWNED_CACHE_MODULE = "gmlx.cache.kv_cache"
 # gmlx: a model's own cache class (HyV4KVCache) lives in its model module,
 # so the resolver also reads the modules under gmlx.cache and gmlx.models.
-# A shard names the class it loads, so only a subclass of the cache base
-# loads from one.
 _GMLX_CACHE_PREFIXES = ("gmlx.cache.", "gmlx.models.")
 
 
 def _resolve_checkpoint_class(module_name: str, qualname: str) -> Optional[type]:
-    """Resolve an importable cache class recorded by the local disk tier."""
+    """The cache class a disk shard names, from a module this process has
+    already loaded. gmlx: nothing is imported, since a shard picks the
+    module; only a strict subclass of the cache base that the named module
+    defines under that qualname resolves, so an alias or the base is a miss."""
+    import sys
+
+    from .models.cache import _BaseCache
+
+    named = module_name
     if module_name.startswith(_STOCK_PREFIX):
         module_name = _COPY_PREFIX + module_name[len(_STOCK_PREFIX):]
     if not (
@@ -974,15 +980,24 @@ def _resolve_checkpoint_class(module_name: str, qualname: str) -> Optional[type]
         or module_name.startswith(_GMLX_CACHE_PREFIXES)
     ) or "<locals>" in qualname:
         return None
-    try:
-        value: Any = importlib.import_module(module_name)
-        for part in qualname.split("."):
-            value = getattr(value, part)
-    except (ImportError, AttributeError):
+    value: Any = sys.modules.get(module_name)
+    if value is None:
         return None
-    from .models.cache import _BaseCache
-
-    if isinstance(value, type) and issubclass(value, _BaseCache):
+    # The shard's spelling, the copy's path, or the module that path is an
+    # alias of (models.cache is gmlx.cache.kv_cache).
+    defined_in = {named, module_name, getattr(value, "__name__", module_name)}
+    for part in qualname.split("."):
+        # vars(), not getattr(): a module __getattr__ may import.
+        value = vars(value).get(part) if hasattr(value, "__dict__") else None
+        if value is None:
+            return None
+    if (
+        isinstance(value, type)
+        and value is not _BaseCache
+        and issubclass(value, _BaseCache)
+        and value.__module__ in defined_in
+        and value.__qualname__ == qualname
+    ):
         return value
     return None
 
@@ -1898,7 +1913,10 @@ class DiskBlockStore:
                 )
                 if cls is None or not issubclass(cls, lm_cache.ArraysCache):
                     return None
-            c = cls(size=size)
+            try:
+                c = cls(size=size)
+            except Exception:
+                return None
             states: List[Optional[mx.array]] = []
             for j in range(size):
                 if metadata.get(f"{prefix}_s{j}_none", "0") == "1":

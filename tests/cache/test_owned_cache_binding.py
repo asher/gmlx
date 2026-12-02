@@ -283,6 +283,71 @@ def test_the_checkpoint_resolver_refuses_the_rest():
     assert _no_stock_modules()
 
 
+def test_the_checkpoint_resolver_refuses_an_alias_and_the_base():
+    """A class resolves only under the module and qualname it is defined
+    with, and the cache base is not a cache a shard can load."""
+    resolve = _mod("gmlx._vendor.mlx_vlm.apc")._resolve_checkpoint_class
+    _mod("gmlx.models.hy_v4.model")
+    assert resolve("gmlx.models.hy_v4.model", "KVCache") is None
+    assert resolve(KV, "_BaseCache") is None
+    assert resolve(VLM_CACHE_PATH, "_BaseCache") is None
+
+
+_NO_IMPORT_CHILD = r"""
+import json
+import sys
+import tempfile
+from pathlib import Path
+
+import mlx.core as mx
+
+mx.set_default_device(mx.cpu)
+sys.path.insert(0, sys.argv[1])
+from helpers import apc_disk_restore
+from gmlx.models.granite_switch.model import SwitchRouterCache
+
+src = SwitchRouterCache()
+src.update_and_fetch(mx.zeros((1, 1, 3, 1)), mx.ones((1, 1, 3, 1)))
+mx.eval(src.state)
+
+
+def restore(module=None, qualname=None):
+    def edit(prefix, metadata):
+        if module is not None:
+            metadata[f"{prefix}_module"] = module
+            metadata[f"{prefix}_qualname"] = qualname
+    return apc_disk_restore(Path(tempfile.mkdtemp()), [src], [1, 2, 3], edit)
+
+
+out = {"plain": restore() is not None}
+for module, qualname, loads in json.loads(sys.argv[2]):
+    before = set(sys.modules)
+    got = restore(module, qualname)
+    out[module] = {"loaded_before": loads in before, "miss": got is None,
+                   "imported": sorted(set(sys.modules) - before)}
+print(json.dumps(out))
+"""
+
+
+def test_a_shard_naming_a_module_not_loaded_is_a_miss_with_no_import():
+    """A shard picks the module its class is read from, so the resolver
+    imports nothing: a shard naming the copy's chat UI (whose import exits
+    without gradio) or a model module this process never loaded is a miss
+    and loads no module."""
+    chat_ui = "gmlx._vendor.mlx_vlm.chat_ui"
+    model = "gmlx.models.qwen4_exp.model"
+    named = [(_stock(chat_ui), "main", chat_ui), (model, "QSAKVCache", model)]
+    tests = str(Path(__file__).resolve().parents[1])
+    r = subprocess.run(
+        [sys.executable, "-c", _NO_IMPORT_CHILD, tests, json.dumps(named)],
+        capture_output=True, text=True, timeout=600, env=dict(os.environ))
+    assert r.returncode == 0, r.stderr[-4000:]
+    out = json.loads(r.stdout.strip().splitlines()[-1])
+    assert out.pop("plain") is True
+    assert out == {name: {"loaded_before": False, "miss": True, "imported": []}
+                   for name, _, _ in named}
+
+
 @pytest.mark.parametrize("spelling", ["owned", "vendored", "stock"])
 def test_a_quantized_checkpoint_round_trips_the_disk_tier(
         tmp_path, monkeypatch, spelling):
