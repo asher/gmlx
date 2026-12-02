@@ -125,12 +125,14 @@ _ARRAY = 9
 # its object, are priced against the memory free when it holds them
 # (_Header.hold): the free, purgeable and file-backed pages the kernel
 # hands back without swapping anyone, less _RESERVE for the rest of the
-# process. A scan that holds less than _UNPRICED reads no figure: a real
-# header's keys and tensor table hold under 1 MiB, and a whole 262k-token
-# vocabulary with its merges about 80 MiB.
+# process. A scan that holds less than _UNPRICED reads no figure and is
+# never refused, so a real header reads as it always did, on a Mac whose
+# memory free is short too: a real header's keys and tensor table hold
+# under 1 MiB, and a whole 262k-token vocabulary with its merges about
+# 80 MiB, under a third of it.
 _LIMIT = 2048
 _MAX_DEPTH = 4
-_UNPRICED = 16 << 20
+_UNPRICED = 256 << 20
 _RESERVE = 1 << 30
 _EACH = 64
 _TENSOR_EACH = 256

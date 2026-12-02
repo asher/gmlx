@@ -233,10 +233,12 @@ def _free(monkeypatch, beyond_reserve: int) -> None:
 
 def test_a_header_that_holds_past_the_memory_free_is_refused_naming_both(tmp_path, monkeypatch):
     """A tensor table of 350k nameless entries, each the smallest the file
-    can hold, with 8 MiB free past the reserve: the scan reads the memory
-    free once it holds 16 MiB, just under which it held 15.9 MiB, and
-    stops at the 24 MiB that leaves."""
+    can hold, with 8 MiB free past the reserve and the unpriced floor at
+    16 MiB, so the file stays small: the scan reads the memory free once
+    it holds 16 MiB, just under which it held 15.9 MiB, and stops at the
+    24 MiB that leaves."""
     _free(monkeypatch, 8 * MiB)
+    monkeypatch.setattr(headerscan, "_UNPRICED", 16 * MiB)
     p = _file(tmp_path / "crafted.gguf", _head(0, n_tensors=(8 * MiB) // 24), 8 * MiB)
     with pytest.raises(ValueError, match=(
             r"needs at least 24\.0 MiB of memory for its keys, values and tensor entries, "
@@ -245,11 +247,16 @@ def test_a_header_that_holds_past_the_memory_free_is_refused_naming_both(tmp_pat
         scan_gguf(p)
 
 
-def test_a_whole_tokenizer_is_read_when_the_memory_free_holds_it(tmp_path, monkeypatch):
+@pytest.mark.parametrize("beyond_reserve", [200 * MiB, -512 * MiB],
+                         ids=["free past the reserve", "free short of it"])
+def test_a_whole_tokenizer_is_read_with_the_memory_free_ample_or_short(tmp_path, monkeypatch,
+                                                                        beyond_reserve):
     """A 262k-token vocabulary with its scores, types and 500k merges, the
     size of a large real one, about 80 MiB held when read whole, as a
-    tokenizer read does: it reads with 200 MiB free past the reserve."""
-    _free(monkeypatch, 200 * MiB)
+    tokenizer read does: it reads with 200 MiB free past the reserve, and
+    with 512 MiB less than the reserve free, as on a Mac a large model
+    and other apps fill, since it holds less than the unpriced floor."""
+    _free(monkeypatch, beyond_reserve)
     tokens, merges = 262_144, 500_000
     body = b"".join([
         _s("general.architecture") + struct.pack("<I", 8) + _s("llama"),
