@@ -252,8 +252,10 @@ def _key(nodes, cuts) -> str:
 
 
 def measure_links(api, repeat: int) -> dict:
-    """Each paired Mac's state and round trip, from ``repeat`` checks of
-    the server's cluster status."""
+    """Each paired Mac's state, transport and round trip, from ``repeat``
+    checks of the server's cluster status."""
+    from .profile import TRANSPORT
+
     rows: dict = {}
     rtts: dict = {}
     for _ in range(max(1, int(repeat))):
@@ -262,6 +264,7 @@ def measure_links(api, repeat: int) -> dict:
             if p.get("up") and isinstance(p.get("rtt_ms"), (int, float)):
                 rtts.setdefault(p["name"], []).append(p["rtt_ms"] / 1e3)
     return {name: {"up": name in rtts, "node_id": row.get("node_id"), "chip": row.get("chip"),
+                   "transport": row.get("transport") or TRANSPORT,
                    "detail": row.get("detail") or "", "rtt_s": spread(rtts.get(name, ()))}
             for name, row in sorted(rows.items())}
 
@@ -700,8 +703,8 @@ def _prefill_points(rows) -> list:
 def profile_doc(doc: dict, *, chip: str | None = None) -> dict:
     """The profile a bench document measured: each Mac's decode layer
     time, the median over the arms; its prefill time, the line fit over
-    each arm's median stage (``profile.prefill_fit``); and
-    each link's round trip and rate. ``chip`` names this Mac's chip."""
+    each arm's median stage (``profile.prefill_fit``); and each link's
+    round trip and rate by its transport. ``chip`` names this Mac's chip."""
     from .profile import TRANSPORT, node_entry, prefill_fit, stamp
 
     meta, (model,) = doc["meta"], doc["models"]
@@ -712,7 +715,8 @@ def profile_doc(doc: dict, *, chip: str | None = None) -> dict:
         for name, n in r["measured"].get("nodes", {}).items():
             per_node.setdefault(name, []).append(n)
         for name, by in r["measured"].get("links", {}).items():
-            per_link.setdefault(name, []).append(by.get(TRANSPORT) or {})
+            for via, row in by.items():
+                per_link.setdefault((name, via), []).append(row or {})
     nodes: dict = {}
     for name, rows in sorted(per_node.items()):
         row = meta["links"].get(name) or {}
@@ -726,14 +730,16 @@ def profile_doc(doc: dict, *, chip: str | None = None) -> dict:
             decode_samples=sum(n.get("decode_samples") or 0 for n in rows),
             prefill_samples=sum(n.get("prefill_samples") or 0 for n in rows))
     links: dict = {}
-    for name in sorted(set(per_link) | {n for n, r in meta["links"].items() if r["up"]}):
-        rows = per_link.get(name, [])
+    pinged = {(n, r.get("transport") or TRANSPORT): r for n, r in meta["links"].items()
+              if r["up"]}
+    for name, via in sorted(set(per_link) | set(pinged)):
+        rows = per_link.get((name, via), [])
         rtt = spread(x.get("rtt_s") for x in rows)["median"]
-        links[name] = {TRANSPORT: {
-            "rtt_s": rtt if rtt is not None else meta["links"].get(name, {}).get(
+        links.setdefault(name, {})[via] = {
+            "rtt_s": rtt if rtt is not None else pinged.get((name, via), {}).get(
                 "rtt_s", {}).get("median"),
             "bytes_per_s": spread(x.get("bytes_per_s") for x in rows)["median"],
-            "samples": sum(x.get("samples") or 0 for x in rows)}}
+            "samples": sum(x.get("samples") or 0 for x in rows)}
     return {"file": model["file"], "model_type": model["model_type"],
             "n_layers": model["n_layers"], "updated": stamp(), "source": "bench",
             "nodes": nodes, "links": links, "best": meta["best"]}

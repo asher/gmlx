@@ -490,3 +490,8 @@ class TcpTransport(Transport):
         except BaseException:
             sock.close()
             raise
+
+
+# The transports by the names ``cluster.transport`` and a peer's
+# ``transport`` setting take (gmlx.config.CLUSTER_TRANSPORTS).
+KINDS: dict[str, type[Transport]] = {TcpTransport.name: TcpTransport}

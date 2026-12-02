@@ -17,7 +17,7 @@ Shape (see ``docs/config.md`` for the full reference)::
     talk:      {model, voice, speed, system, language, max_tokens, mode, wake_word, wake_threshold, vad, input_device, output_device, chime, brain, push_to_talk_modifier}
     launch:    {container: {enabled, mount_cwd, mounts, volumes, forward, network, cpus, memory, ssh_agent, env, open_browser, paste_copy_max, clients}}
     assistant: {max_tool_rounds, tool_timeout_s, mcp, memory}   # shared tool-loop assistant
-    cluster:   {enabled, name, port, bind, discover, transport, split, optimize, prefill_weight, learn, reserve_gb, timeout_s, forward_timeout_s, load_queue_timeout_s, load_timeout_s, drain_wait_s, push_dir, push_reserve_gb}
+    cluster:   {enabled, name, port, bind, discover, transport, peers, split, optimize, prefill_weight, learn, reserve_gb, timeout_s, forward_timeout_s, load_queue_timeout_s, load_timeout_s, drain_wait_s, push_dir, push_reserve_gb}
     theme:     <name>                             # chat default theme (--theme overrides)
     themes:    {<name>: {<slot>: {bold, dim, italic, underline, fg16, rgb}, extends, code_theme, ptk_toolbar}}
 
@@ -222,7 +222,7 @@ _MEMORY_KEYS = frozenset({"enabled", "path", "top_k", "extract",
                           "ttl_days", "max_items"})
 _ASSISTANT_ALIAS_KEYS = frozenset({"model", "memory", "mcp"})
 _CLUSTER_KEYS = frozenset({"enabled", "name", "port", "bind", "discover",
-                           "transport", "split", "optimize", "prefill_weight",
+                           "transport", "peers", "split", "optimize", "prefill_weight",
                            "learn", "reserve_gb", "timeout_s",
                            "forward_timeout_s", "load_queue_timeout_s",
                            "load_timeout_s", "drain_wait_s", "push_dir",
@@ -230,6 +230,8 @@ _CLUSTER_KEYS = frozenset({"enabled", "name", "port", "bind", "discover",
 _MODEL_CLUSTER_KEYS = frozenset({"split", "nodes", "cuts", "ctx", "width", "optimize",
                                  "prefill_weight"})
 CLUSTER_SPLITS = ("auto", "never", "always")
+# A paired Mac's own settings under cluster.peers.
+_PEER_KEYS = frozenset({"transport"})
 # What a split's profile times choose its cuts for (gmlx.cluster.placement).
 CLUSTER_OPTIMIZE = ("balanced", "decode", "prefill")
 CLUSTER_TRANSPORTS = ("tcp",)
@@ -1088,6 +1090,9 @@ class ClusterCfg:
     bind: str = "thunderbolt"
     discover: bool = True
     transport: str = "tcp"
+    # Each paired Mac's own settings by its name: {"transport": ...}, over
+    # the one above.
+    peers: dict = field(default_factory=dict)
     split: str = "auto"
     # What a split's profile times choose its cuts for: balanced, decode or
     # prefill, and the share of prefill in balanced.
@@ -1104,6 +1109,10 @@ class ClusterCfg:
     drain_wait_s: float = 120.0
     push_dir: str | None = None      # None: the first server.model_dirs entry
     push_reserve_gb: float = 20.0
+
+    def transport_for(self, name: str) -> str:
+        """The transport this Mac reaches the paired Mac ``name`` by."""
+        return (self.peers.get(name) or {}).get("transport") or self.transport
 
 
 @dataclass
@@ -2783,6 +2792,38 @@ def _prefill_weight(value, key: str) -> float:
     return float(value)
 
 
+def _cluster_transport(value, key: str) -> str:
+    transport = str(value).strip().lower()
+    if transport not in CLUSTER_TRANSPORTS:
+        raise ConfigError(f"{key}: {transport!r} is not available; this "
+                          f"release has {', '.join(CLUSTER_TRANSPORTS)}")
+    return transport
+
+
+def _cluster_peers(value) -> dict:
+    """``cluster.peers``: each paired Mac's own settings, by its name."""
+    if value is None:
+        return {}
+    if not isinstance(value, dict):
+        raise ConfigError(f"cluster.peers: expected a mapping of Mac names to their settings, "
+                          f"such as {{studio: {{transport: tcp}}}}, got {value!r}")
+    from gmlx.cluster.identity import clean_name
+
+    out = {}
+    for name, cfg in value.items():
+        key = f"cluster.peers.{name}"
+        if not isinstance(name, str) or not name or clean_name(name) != name:
+            raise ConfigError(f"{key}: {name!r} is not a Mac's name as `gmlx cluster status` "
+                              f"lists it")
+        if not isinstance(cfg, dict):
+            raise ConfigError(f"{key}: expected a mapping such as {{transport: tcp}}, "
+                              f"got {cfg!r}")
+        _warn_unknown_keys(key, cfg, _PEER_KEYS, strict=True)
+        if cfg.get("transport") is not None:
+            out[name] = {"transport": _cluster_transport(cfg["transport"], f"{key}.transport")}
+    return out
+
+
 def _parse_cluster(raw) -> ClusterCfg:
     """Parse and validate the top-level ``cluster:`` block."""
     raw = _section_mapping("cluster", raw)
@@ -2814,10 +2855,7 @@ def _parse_cluster(raw) -> ClusterCfg:
     why = wildcard_refusal(bind)
     if why is not None:
         raise ConfigError(why)
-    transport = str(get("transport")).strip().lower()
-    if transport not in CLUSTER_TRANSPORTS:
-        raise ConfigError(f"cluster.transport: {transport!r} is not available; this "
-                          f"release has {', '.join(CLUSTER_TRANSPORTS)}")
+    transport = _cluster_transport(get("transport"), "cluster.transport")
 
     def num(key: str, *, positive: bool = False) -> float:
         v = _coerce_num(key, get(key), float, where="cluster")
@@ -2835,7 +2873,7 @@ def _parse_cluster(raw) -> ClusterCfg:
     push_dir = raw.get("push_dir")
     return ClusterCfg(
         enabled=enabled, name=name, port=port, bind=bind, discover=discover,
-        transport=transport,
+        transport=transport, peers=_cluster_peers(raw.get("peers")),
         split=_cluster_split(get("split"), "cluster.split"),
         optimize=_cluster_optimize(get("optimize"), "cluster.optimize"),
         prefill_weight=_prefill_weight(get("prefill_weight"), "cluster.prefill_weight"),

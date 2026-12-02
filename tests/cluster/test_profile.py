@@ -5,6 +5,7 @@ Macs it covers, and the times a split's ledgers measure. CPU only: the
 Macs listen on loopback and the GGUF is minted for the test."""
 from __future__ import annotations
 
+import dataclasses
 import json
 import logging
 import os
@@ -12,7 +13,8 @@ import statistics
 
 import pytest
 
-from gmlx.cluster import cli, profile
+from gmlx import config as gcfg
+from gmlx.cluster import cli, profile, transport
 from gmlx.cluster.identity import gguf_identity
 from gmlx.cluster.pairing import ClusterHome
 from gmlx.cluster.placement import Offer, Profile
@@ -363,9 +365,9 @@ def test_a_make_and_the_plan_command_price_the_profile_at_the_plans_chunk(macs, 
     real = profile.planner_profile
 
     @functools.wraps(real)
-    def spy(doc, offers, costs=None, chunk=None):
+    def spy(doc, offers, costs=None, chunk=None, **kw):
         seen.append(chunk)
-        return real(doc, offers, costs, chunk)
+        return real(doc, offers, costs, chunk, **kw)
 
     monkeypatch.setattr(profile, "planner_profile", spy)
     monkeypatch.setenv("PREFILL_STEP_SIZE", "512")
@@ -644,3 +646,64 @@ def test_a_links_rate_is_the_prefill_bytes_over_the_wire_time_past_its_round_tri
     assert got["rtt_s"] == pytest.approx(100e-6) and got["samples"] == 3
     # A megabyte over the millisecond past the 100 us round trip.
     assert got["bytes_per_s"] == pytest.approx(1e9)
+
+
+class _Slow(transport.TcpTransport):
+    """TCP under another transport's name, noting the ports it reaches."""
+    name = "slow"
+    reached: list = []
+
+    def connect(self, host, port, **kw):
+        _Slow.reached.append(port)
+        return super().connect(host, port, **kw)
+
+
+@pytest.fixture
+def slow(monkeypatch):
+    """A second transport the settings may name, and beta's setting of it."""
+    monkeypatch.setattr(gcfg, "CLUSTER_TRANSPORTS", ("tcp", "slow"))
+    monkeypatch.setitem(transport.KINDS, "slow", _Slow)
+    monkeypatch.setattr(_Slow, "reached", [])
+    return {"beta": {"transport": "slow"}}
+
+
+def test_a_peer_is_reached_and_learned_by_the_transport_its_settings_name(macs, gguf, slow):
+    alpha, beta, _gamma = macs
+    alpha.splits.ccfg = dataclasses.replace(alpha.splits.ccfg, peers=slow)
+    entry = alpha.acquire(gguf[0], PINNED)
+    split = entry.split
+    assert [h.transport for h in split.hops] == ["slow"]
+    assert set(_Slow.reached) == {beta.node.listener.port}
+    drive(split.owner, split.owner.make_cache())
+    _close(alpha, gguf[0], entry)
+    assert set(profile.load(alpha.node.home, gguf[1])["links"]["beta"]) == {"slow"}
+    # gmlx cluster status reaches beta the same way and names it.
+    _Slow.reached.clear()
+    ccfg = ClusterCfg(name="alpha", port=alpha.node.listener.port, peers=slow)
+    rows = cli.status_doc(ccfg, alpha.node.home)["peers"]
+    assert {r["name"]: (r["up"], r["transport"]) for r in rows} == {
+        "beta": (True, "slow"), "gamma": (True, "tcp")}
+    assert _Slow.reached == [beta.node.listener.port]
+    rows = cli.status_doc(ccfg, alpha.node.home, check=False)["peers"]
+    assert {r["name"]: r["transport"] for r in rows} == {"beta": "slow", "gamma": "tcp"}
+
+
+def test_a_split_and_gmlx_cluster_plan_price_each_peer_on_its_transport(macs, gguf, slow):
+    """beta and gamma run a layer as fast; beta's tcp link answers sooner
+    than gamma's, its slow one later."""
+    alpha, beta, gamma = macs
+    doc = _doc(alpha={"node_id": alpha.node.home.node_id(), "decode_layer_s": 4e-3},
+               beta={"node_id": beta.node.home.node_id(), "decode_layer_s": 1e-3},
+               gamma={"node_id": gamma.node.home.node_id(), "decode_layer_s": 1e-3})
+    doc["links"] = {"beta": {"tcp": {"rtt_s": 1e-4}, "slow": {"rtt_s": 9e-3}},
+                    "gamma": {"tcp": {"rtt_s": 5e-4}}}
+    profile.save(alpha.node.home, gguf[1], doc)
+    ccfg = ClusterCfg(name="alpha", port=alpha.node.listener.port)
+    for peers, peer in (({}, "beta"), (slow, "gamma")):
+        alpha.splits.ccfg = dataclasses.replace(alpha.splits.ccfg, peers=peers)
+        entry = alpha.acquire(gguf[0], ALWAYS)
+        assert entry.split.plan.nodes == ("alpha", peer)
+        _close(alpha, gguf[0], entry)
+        got = cli.plan_doc("tiny", gguf[0], ModelClusterCfg(split="always"),
+                           dataclasses.replace(ccfg, peers=peers), alpha.node.home)
+        assert got["plan"]["nodes"] == ["alpha", peer]

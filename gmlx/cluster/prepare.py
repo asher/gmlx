@@ -232,6 +232,8 @@ class Splits:
         self.node_id = home.node_id()
         self.timeouts = Timeouts.from_cfg(ccfg)
         self.transport = transport if transport is not None else TcpTransport()
+        # A transport of each kind the peers' settings name, made once.
+        self._transports = {ccfg.transport: self.transport}
         self._clock = clock
         self._lock = threading.Lock()
         # A Mac left out: (until, why, the back-off that set it).
@@ -518,7 +520,8 @@ class Splits:
                                          pins=prep.pins,
                                          profile=profiles.planner_profile(
                                              saved, offers, prep.priced.costs,
-                                             objective["chunk"]),
+                                             objective["chunk"],
+                                             transport_for=self.ccfg.transport_for),
                                          short=short, **objective)
             if plan.kind != KIND_SPLIT or not plan.fits:
                 _bye(links.values())
@@ -571,6 +574,18 @@ class Splits:
                            else "no Mac is paired")
         return up
 
+    def _transport_for(self, name: str):
+        """The transport the cluster settings name for the paired Mac
+        ``name``."""
+        from .transport import KINDS
+
+        want = self.ccfg.transport_for(name)
+        with self._lock:
+            got = self._transports.get(want)
+            if got is None:
+                got = self._transports[want] = KINDS[want]()
+        return got
+
     def _reach(self, peer, skipped: list):
         """``(link, offer)`` of a paired Mac that is up, else None with the
         line saying why in ``skipped``. A Mac that cannot be reached is not
@@ -584,8 +599,8 @@ class Splits:
             down = self._down.get(peer.name)
         mine = {**node_info(self.node_id, self.name), "port": self.ccfg.port}
         try:
-            link = open_link(self.transport, peer.host, peer.port, peer=peer, mine=mine,
-                             timeouts=self.timeouts)
+            link = open_link(self._transport_for(peer.name), peer.host, peer.port, peer=peer,
+                             mine=mine, timeouts=self.timeouts)
         except ClusterError as e:
             back = BACKOFF_S if down is None else min(down[2] * 2, BACKOFF_MAX_S)
             with self._lock:

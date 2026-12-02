@@ -165,6 +165,11 @@ model's `cluster` key, picks what the cuts favor: `decode` for token
 speed, `prefill` for prompt speed, or `balanced`, the default, for both
 ([config](config.md#clusteroptimize)).
 
+Each link is timed on its own, by its transport: a Mac on a slower cable
+costs its hop more, most of all on prompts, whose hidden states are
+large. `transport` under a Mac's name in `cluster.peers` sets how this
+Mac reaches it ([config](config.md#clusterpeers)).
+
 ## Versions
 
 Every Mac in a cluster runs the same releases of gmlx, mlx-kquant and

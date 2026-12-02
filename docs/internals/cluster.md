@@ -11,7 +11,7 @@ peer store.
 |--------|-------|
 | `errors.py` | The status codes of a reply and the exceptions a link raises |
 | `protocol.py` | Frame encode and decode, ops, flags, tensor descriptors, the stats block. Bytes only, no sockets and no MLX at import. |
-| `transport.py` | `Transport`, `Conn` and `ServerSocket`, and `TcpTransport` over them |
+| `transport.py` | `Transport`, `Conn` and `ServerSocket`, `TcpTransport` over them, and `KINDS`, the transports by name |
 | `link.py` | `Link`: one authenticated connection with its deadlines, and the client side of the handshake |
 | `listener.py` | `Listener`: the cluster port, the server side of the handshake, PING and STAT |
 | `identity.py` | This Mac's HELLO fields, the source hash, the version check and a GGUF's identity |
@@ -1160,7 +1160,12 @@ prices a split coordinator's capacity table.
   process's, else 2048) says what the times are summed for. `decode`: a
   decode token, each layer's `layer_s` and each hop's round trip.
   `prefill`: a prefill chunk, each layer's `prefill_fixed_s` plus its
-  `prefill_s` times `chunk`, and each hop's round trip.
+  `prefill_s` times `chunk`, and each hop's round trip plus the chunk's
+  hidden state out and back at the link's rate
+  (`2 * LayerCosts.hop_bytes * chunk / Profile.link_bytes_per_s`; no
+  rate, no such charge, and a reason names the peers without one).
+  `hop_bytes` is the config's `hidden_size` times its `hc_mult` (a wide
+  residual) at two bytes a value, without a family's carry.
   `balanced`: `1 - prefill_weight` times the decode sum over its value
   with every layer on this Mac, plus `prefill_weight` times the prefill
   sum over its own, in integer units of 1e-12, so neither phase's scale
@@ -1172,9 +1177,18 @@ prices a split coordinator's capacity table.
 
 A coordinator plans with the saved profile of the GGUF it splits and
 the chip estimates (`profile.load`, then `profile.planner_profile` of the
-offers and the priced costs), at each make and in `gmlx cluster plan` and
-the plan route, which name the profile they read. Each offer carries the
-chip and GPU cores its Mac reports.
+offers, the priced costs and `ClusterCfg.transport_for`), at each make
+and in `gmlx cluster plan` and the plan route, which name the profile
+they read. Each offer carries the chip and GPU cores its Mac reports.
+
+A coordinator reaches each peer by the transport its settings name
+(`cluster.peers.<name>.transport`, else `cluster.transport`):
+`Splits._transport_for` makes one of each kind from `transport.KINDS`,
+`open_link` stamps its name on the link (`Link.transport`), and the
+hop reads it (`Hop.transport`), so the times a split learns land under
+that link's transport. `gmlx cluster status` opens each peer's link the
+same way and names its transport in the peer's row. Pairing and the
+followers' listeners stay on TCP.
 
 `tests/cluster/test_placement.py` covers each step of the order, unequal
 Macs both ways round, four Macs, legal cuts, pins, a profile, determinism
@@ -1197,21 +1211,23 @@ arms a bench found fastest, which the planner does not read.
   (nested past the JSON reader's depth, say), and logs each such file
   once per change. A field of the wrong kind is dropped; a time is a
   finite number above zero.
-- `planner_profile(doc, offers, costs, chunk)` covers a Mac whose entry
-  has a decode time and whose `node_id` matches the offer's, or where
-  either side names none, and reads its prefill times beside it. Each
-  peer's hop is its link's `rtt_s`. With the model's `LayerCosts`, a
-  phase timed for some Macs fills the rest with their chips' estimates
-  times the median, over the timed Macs, of measured over estimated time
-  (for prefill, a `chunk`-token chunk's: the fixed part plus the tokens'),
-  and a Mac filled
-  for decode takes the median hop of the covered peers. A phase the
+- `planner_profile(doc, offers, costs, chunk, transport_for)` covers a
+  Mac whose entry has a decode time and whose `node_id` matches the
+  offer's, or where either side names none, and reads its prefill times
+  beside it. Each covered peer's hop is the `rtt_s` of its link on its
+  transport (`transport_for(name)`, else `tcp`), and its rate that
+  link's `bytes_per_s`. With the model's `LayerCosts`, a phase timed for
+  some Macs fills the rest with their chips' estimates times the median,
+  over the timed Macs, of measured over estimated time (for prefill, a
+  `chunk`-token chunk's: the fixed part plus the tokens'). A phase the
   profile times for no Mac stays untimed (nothing scales its estimates),
   so a profile without prefill times plans for decode. With no Mac
   covered the estimates alone are read, and only when two Macs'
   estimates differ, so Macs of one chip and core count plan as they did
   without a profile, and a binned Max takes fewer layers than the full
-  part. A Mac whose chip the estimates
+  part. A peer with a time and no link of its own on its transport takes
+  the median round trip and rate of the peers measured on that
+  transport; with none, its hop is free. A Mac whose chip the estimates
   do not know leaves them out, as does an error in them (one line): an
   order with a Mac the profile does not cover then has no times
   (`_Pricer.times` is None), and the planner ranks as without a profile

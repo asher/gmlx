@@ -19,8 +19,10 @@ The preference order:
    for a Mac it does not cover, the chip estimates (``gmlx.cluster.prior``):
    by ``objective``, the time of a decode token, of a prefill chunk, or
    (``balanced``) their weighted sum, each over its time on this Mac
-   alone. Without a profile, Macs of one chip tie here, as do Macs of a
-   chip the estimates do not know.
+   alone. A hop costs its link's round trip, and in a prefill chunk the
+   chunk's hidden state out and back at the link's rate. Without a
+   profile, Macs of one chip tie here, as do Macs of a chip the estimates
+   do not know.
 5. The most layers on the coordinator, then on each Mac in turn.
 
 Ties after that break on the node names, so the same inputs always give
@@ -74,6 +76,8 @@ class LayerCosts:
     step_bytes: tuple = ()
     step_params: tuple = ()
     head_step_bytes: int = 0
+    # What one token's hidden state crosses a cut as, each way.
+    hop_bytes: int = 0
 
     def __post_init__(self):
         if len(self.kv) != len(self.weights):
@@ -123,14 +127,16 @@ class Profile:
     """Times by node name: seconds per layer per decode token
     (``layer_s``), seconds per layer per prefill token (``prefill_s``)
     and per prefill chunk whatever its tokens (``prefill_fixed_s``, 0 when
-    absent), and the round trip of one hop to the node. ``source`` names
-    where they came from, for the plan's reason."""
+    absent), the round trip of one hop to the node, and the rate of its
+    link in bytes per second. ``source`` names where they came from, for
+    the plan's reason."""
 
     layer_s: Mapping[str, float] = field(default_factory=dict)
     hop_s: Mapping[str, float] = field(default_factory=dict)
     source: str = "profile"
     prefill_s: Mapping[str, float] = field(default_factory=dict)
     prefill_fixed_s: Mapping[str, float] = field(default_factory=dict)
+    link_bytes_per_s: Mapping[str, float] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -259,12 +265,18 @@ class _Pricer:
         """Seconds per layer and per hop of each node of ``order`` for one
         decode token or one prefill chunk."""
         p = self.profile
+        hops = [float(p.hop_s.get(o.name, 0.0)) for o in order]
         if phase == "decode":
-            per = [float(p.layer_s[o.name]) for o in order]
-        else:
-            per = [float(p.prefill_fixed_s.get(o.name, 0.0))
-                   + float(p.prefill_s[o.name]) * self.chunk for o in order]
-        return per, [float(p.hop_s.get(o.name, 0.0)) for o in order]
+            return [float(p.layer_s[o.name]) for o in order], hops
+        # The chunk's hidden state crosses each hop out and back at its
+        # link's rate, past the round trip.
+        wire = 2.0 * self.costs.hop_bytes * self.chunk
+        for j, o in enumerate(order):
+            rate = float(p.link_bytes_per_s.get(o.name, 0.0))
+            if rate > 0:
+                hops[j] += wire / rate
+        return [float(p.prefill_fixed_s.get(o.name, 0.0))
+                + float(p.prefill_s[o.name]) * self.chunk for o in order], hops
 
     def times(self, order: Sequence[Offer], phase: str | None = None):
         """Integer costs per layer and per hop for each node of ``order``:
@@ -359,10 +371,16 @@ def _est(pr: _Pricer, order, cuts, phase: str = "decode") -> float | None:
 
 def _split_plan(pr: _Pricer, order, cuts, ctx, width, fits, reasons, *, thin=False,
                 timed=True) -> Plan:
+    prefill = _est(pr, order, cuts, "prefill") if timed else None
+    unrated = [o.name for o in order[1:] if not pr.profile.link_bytes_per_s.get(o.name)] \
+        if prefill is not None and pr.costs.hop_bytes else []
+    if unrated:
+        reasons = [*reasons, f"the {pr.profile.source} has no link rate for "
+                   f"{', '.join(unrated)}, so a prefill chunk's hop there costs only its "
+                   "round trip"]
     return Plan(KIND_SPLIT, _placements(pr, order, cuts), ctx, width, fits, thin=thin,
                 est_token_s=_est(pr, order, cuts) if timed else None, reasons=tuple(reasons),
-                est_prefill_s=_est(pr, order, cuts, "prefill") if timed else None,
-                objective=pr.objective, chunk=pr.chunk)
+                est_prefill_s=prefill, objective=pr.objective, chunk=pr.chunk)
 
 
 def _chose(pr: _Pricer) -> str:
@@ -689,7 +707,26 @@ def layer_costs_of(gguf_path: str, spec: ClusterSpec, *, ctx: int, width: int = 
     except Exception:
         overhead = 0.0
     return LayerCosts(tuple(weights), per, head, shared, extra, spread, int(overhead),
-                      tuple(step), tuple(params), int(head_step))
+                      tuple(step), tuple(params), int(head_step), _hop_bytes(cfg))
+
+
+def _hop_bytes(cfg) -> int:
+    """What one token's hidden state crosses a cut as: its width times its
+    streams (``hc_mult``, a wide residual) at two bytes a value, from the
+    config (or its ``text_config``); 0 when it gives no width."""
+    from gmlx.serve.mem_preflight import _get
+
+    if not cfg:
+        return 0
+    text = _get(cfg, "text_config")
+    width = streams = None
+    for c in (text, cfg):
+        width = width if width is not None else _get(c, "hidden_size")
+        streams = streams if streams is not None else _get(c, "hc_mult")
+    if isinstance(width, bool) or not isinstance(width, int) or width <= 0:
+        return 0
+    wide = isinstance(streams, int) and not isinstance(streams, bool) and streams > 1
+    return 2 * width * (streams if wide else 1)
 
 
 def _top_k(cfg) -> int:

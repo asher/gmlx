@@ -115,6 +115,11 @@ class Hop(SegmentRef):
         link.on_evicted = self._evicted
 
     @property
+    def transport(self) -> str:
+        """The name of the transport its link rides."""
+        return getattr(self.link, "transport", "")
+
+    @property
     def draining(self) -> bool:
         """The follower drains the segment for a load of its own."""
         return bool(self.link.draining)

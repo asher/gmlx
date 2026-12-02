@@ -1051,6 +1051,7 @@ models:
 | <a id="clusterbind"></a>`bind` | `thunderbolt` | Where the port listens: `thunderbolt` for the Thunderbolt bridge, `loopback`, an interface name such as `en0`, or one address. Loopback is always bound as well. |
 | <a id="clusterdiscover"></a>`discover` | `true` | Offer this Mac on the Thunderbolt bridge while `gmlx cluster pair` waits, so the other Mac finds it without an address |
 | <a id="clustertransport"></a>`transport` | `tcp` | How tensors cross the cable. `tcp` is the only one so far. |
+| <a id="clusterpeers"></a>`peers` | none | Settings of each paired Mac, under the name `gmlx cluster status` lists: `transport`, how this Mac reaches that one, over `transport` above |
 | <a id="clustersplit"></a>`split` | `auto` | The default of every model's `cluster` key |
 | <a id="clusteroptimize"></a>`optimize` | `balanced` | What a split model's cuts favor, from its profile's times: `decode` for the fastest tokens, `prefill` for the fastest prompts, `balanced` for both |
 | <a id="clusterprefill_weight"></a>`prefill_weight` | `0.5` | The share of prompt time in `balanced`, from `0`, as `decode`, to `1`, as `prefill` |

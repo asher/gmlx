@@ -116,15 +116,16 @@ def _add_config(ap, help: str | None = None) -> None:
 def _peer_state(peer, home, ccfg, mine) -> dict:
     from .errors import ClusterError
     from .link import Timeouts, open_link
-    from .transport import TcpTransport
+    from .transport import KINDS
 
+    via = ccfg.transport_for(peer.name)
     row = {"name": peer.name, "node_id": peer.node_id, "host": peer.host,
-           "port": peer.port, "up": False, "detail": ""}
+           "port": peer.port, "transport": via, "up": False, "detail": ""}
     if not peer.host or not peer.port:
         row["detail"] = "no address on record; pair again"
         return row
     try:
-        link = open_link(TcpTransport(), peer.host, peer.port, peer=peer, mine=mine,
+        link = open_link(KINDS[via](), peer.host, peer.port, peer=peer, mine=mine,
                          timeouts=Timeouts.from_cfg(ccfg))
     except ClusterError as e:
         row["detail"] = _said(e)
@@ -162,7 +163,8 @@ def status_doc(ccfg, home, *, check: bool = True) -> dict:
     mine = _mine(home, ccfg) if peers and check else None
     rows = [_peer_state(p, home, ccfg, mine) if mine else
             {"name": p.name, "node_id": p.node_id, "host": p.host, "port": p.port,
-             "up": None, "detail": "not checked"} for p in peers]
+             "transport": ccfg.transport_for(p.name), "up": None, "detail": "not checked"}
+            for p in peers]
     return {"name": _name(ccfg), "node_id": home.node_id(), "enabled": on, "reason": why,
             "port": ccfg.port, "bind": ccfg.bind, "bridge": bridge,
             "bridge_up": bool(baddrs and baddrs.up),
@@ -698,7 +700,8 @@ def plan_doc(model: str, path: str, setting, ccfg, home, *, ctx=None, width=None
     saved = profiles.load(home, identity)
     priced = placement.price_for(path, ctx=ctx, width=width)
     objective = placement.objective_of(setting, ccfg, step=step)
-    timed = profiles.planner_profile(saved, offers, priced.costs, objective["chunk"])
+    timed = profiles.planner_profile(saved, offers, priced.costs, objective["chunk"],
+                                     transport_for=ccfg.transport_for)
     plan = placement.plan_priced(priced, offers, policy=policy, pins=pins, profile=timed,
                                  **objective)
     return {"model": model, **priced.facts, "path": path, "identity": identity,

@@ -258,6 +258,8 @@ class Link:
         self.epoch = epoch
         self.remote = dict(remote or {})
         self.draining = False
+        # The name of the transport it rides, for its hops' link times.
+        self.transport = ""
         self.last_stats: protocol.Stats | None = None
         self.close_reason: str | None = None
         self._lock = threading.Lock()
@@ -573,6 +575,7 @@ def open_link(transport: Transport, host: str, port: int, *, peer: pairing.PeerR
         conn.close()
         raise
     link.timeouts = timeouts
+    link.transport = transport.name
     return link
 
 

@@ -337,7 +337,8 @@ def measure(split, since: int = 0) -> dict:
         peer = str(hop.peer)
         nodes[peer] = _node_times(hop.ledger, lambda s: s.follower_compute_us,
                                   hop.end - hop.start, since=since)
-        links[peer] = {getattr(hop, "transport", TRANSPORT): _link_times(hop.ledger, since)}
+        links[peer] = {getattr(hop, "transport", "") or TRANSPORT: _link_times(hop.ledger,
+                                                                                since)}
     return {"nodes": nodes, "links": links}
 
 
@@ -426,30 +427,35 @@ def _covers(entry: dict | None, offer) -> bool:
     return not theirs or not offer.node_id or theirs == offer.node_id
 
 
-def planner_profile(doc: dict | None, offers, costs=None, chunk: int | None = None):
+def planner_profile(doc: dict | None, offers, costs=None, chunk: int | None = None,
+                    transport_for=None):
     """The planner's :class:`gmlx.cluster.placement.Profile` of the Macs
     of ``offers``: each Mac the saved profile ``doc`` covers by its decode
-    and prefill layer times, and its link's round trip as its hop. With
-    ``costs`` (the model's LayerCosts), a phase the profile times for some
-    Macs fills the rest from their chips' estimates
+    and prefill layer times, and each covered peer's link on its transport
+    (``transport_for(name)``, else tcp) by its round trip, as its hop, and
+    its rate. With ``costs`` (the model's LayerCosts), a phase the profile
+    times for some Macs fills the rest from their chips' estimates
     (:func:`gmlx.cluster.prior.layer_times`) times the median of the timed
     Macs' measured over estimated time, a prefill time priced as one
-    ``chunk``-token chunk (the planner's default chunk when None), and a
-    Mac filled for decode takes the covered peers' median hop. A phase it
-    times for no Mac stays untimed, since nothing scales its estimates to
-    the measured ones. With no Mac covered, the estimates alone are read,
-    and only when two Macs' estimates differ. Estimates that fail to
-    compute are left out, with one line. None when neither gives a
+    ``chunk``-token chunk (the planner's default chunk when None). A phase
+    it times for no Mac stays untimed, since nothing scales its estimates
+    to the measured ones. With no Mac covered, the estimates alone are
+    read, and only when two Macs' estimates differ. Estimates that fail to
+    compute are left out, with one line. A peer with a time and no link of
+    its own on its transport takes the median round trip and rate of the
+    peers measured on that transport. None when neither gives a
     time."""
     from . import prior
     from .placement import CHUNK, Profile
 
     offers = list(offers)
     chunk = max(1, int(chunk or CHUNK))
+    via = transport_for or (lambda name: TRANSPORT)
     layer_s: dict = {}
     prefill_s: dict = {}
     fixed_s: dict = {}
     hop_s: dict = {}
+    rate: dict = {}
     for o in offers if doc else ():
         entry = doc["nodes"].get(o.name)
         if not _covers(entry, o) or entry.get("decode_layer_s") is None:
@@ -458,9 +464,11 @@ def planner_profile(doc: dict | None, offers, costs=None, chunk: int | None = No
         if entry.get("prefill_layer_s") is not None:
             prefill_s[o.name] = entry["prefill_layer_s"]
             fixed_s[o.name] = entry.get(_FIXED) or 0.0
-        link = (doc["links"].get(o.name) or {}).get(TRANSPORT) or {}
+        link = (doc["links"].get(o.name) or {}).get(via(o.name)) or {}
         if not o.local and link.get("rtt_s") is not None:
             hop_s[o.name] = link["rtt_s"]
+            if link.get("bytes_per_s"):
+                rate[o.name] = link["bytes_per_s"]
     source = "profile"
     covered = set(layer_s)
     est = None
@@ -470,7 +478,6 @@ def planner_profile(doc: dict | None, offers, costs=None, chunk: int | None = No
         except Exception as e:  # noqa: BLE001 - the plan is made without them
             _say_prior(e)
     if est is not None and (covered or len({est[o.name] for o in offers}) > 1):
-        hop = statistics.median(hop_s.values()) if hop_s else 0.0
         filled = False
         for i, got in enumerate((layer_s, prefill_s)):
             if covered and not got:
@@ -483,13 +490,22 @@ def planner_profile(doc: dict | None, offers, costs=None, chunk: int | None = No
                 if o.name not in got:
                     got[o.name] = est[o.name][i] * scale
                     filled = True
-        for o in offers:
-            if o.name not in covered and not o.local and hop > 0:
-                hop_s[o.name] = hop
         if filled:
             source = "profile and the chip estimates" if covered else "chip estimates"
+    # A peer with a time and no link of its own on its transport takes the
+    # median of the peers measured on it.
+    measured = {o.name: via(o.name) for o in offers if o.name in hop_s}
+    for o in offers:
+        if o.local or o.name not in layer_s or o.name in hop_s:
+            continue
+        same = [n for n, t in measured.items() if t == via(o.name)]
+        if same:
+            hop_s[o.name] = statistics.median(hop_s[n] for n in same)
+            rates = [rate[n] for n in same if n in rate]
+            if rates:
+                rate[o.name] = statistics.median(rates)
     return Profile(layer_s=layer_s, hop_s=hop_s, source=source, prefill_s=prefill_s,
-                   prefill_fixed_s=fixed_s) if layer_s else None
+                   prefill_fixed_s=fixed_s, link_bytes_per_s=rate) if layer_s else None
 
 
 _PRIOR_SAID: set = set()
