@@ -649,7 +649,8 @@ changes.
 ## Segments hosted here
 
 `Hosting` serves LOAD, UNLOAD, FORWARD and the cache ops on a follower's
-listener, and adds the segments to its STAT. A FORWARD carries the hidden
+listener, and adds the segments to its STAT, with this Mac's
+`cluster.coordinate`. A FORWARD carries the hidden
 state (and the carry roles of the model's adapter) and names the
 request's caches by its header handle, or none for 0. It runs the
 segment's layers on the segment's thread, under the command buffer caps
@@ -1114,6 +1115,11 @@ cluster, for a worker kind and for a segment).
   plan is made again without it. A split that cannot be made sets
   `declined`, logs it and leaves the build on its path with no cluster;
   under `always` it is a `ClusterRefusal`.
+- Under `cluster.coordinate: never`, `Splits.make` makes no split, under
+  `always` too. It reaches the Macs that are up, and one line names the
+  one whose STAT does not say `never` and that offers the most room, as
+  the Mac to send the model's requests to. The build goes on with no
+  cluster. Its `Hosting` still serves the LOADs of other Macs.
 - A ready split's build (`_build_split`) gates this Mac's layers, with
   the embedding and the head, alone, prices its capacity table at their
   KV (`local_kv_costs`), turns off the automatic drafter and the prefix

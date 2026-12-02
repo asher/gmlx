@@ -951,7 +951,7 @@ class Hosting:
     snapshots until :meth:`close`."""
 
     def __init__(self, listener, pool, resolve: Callable[[str, str], str | None], *,
-                 keep_s: float = SEGMENT_KEEP_S):
+                 keep_s: float = SEGMENT_KEEP_S, coordinate: str = "auto"):
         from gmlx.stream.wired_limit import track_wired_limit
 
         from .memory import set_snapshot_store
@@ -963,6 +963,8 @@ class Hosting:
         self.pool = pool
         self.resolve = resolve
         self.keep_s = float(keep_s)
+        # This Mac's cluster.coordinate, which its STAT reply names.
+        self.coordinate = coordinate
         self._links: dict = {}
         self._lock = threading.Lock()
         self._ids = itertools.count(1)
@@ -1350,7 +1352,8 @@ class Hosting:
 
     def stat(self) -> tuple[dict, protocol.Stats]:
         """The segments this Mac holds for others, and their KV bytes in
-        the stats block. A segment's caches are as of its last op; its
+        the stats block, and whether this Mac coordinates splits
+        (``coordinate``). A segment's caches are as of its last op; its
         links and whether it drains are as they are now."""
         from gmlx.serve.residency_types import SEGMENT_KIND
 
@@ -1366,7 +1369,7 @@ class Hosting:
                 "weight_bytes": spec.weight_bytes, "kv_bytes": spec.kv_bytes,
                 "cache_bytes": host.cache_bytes, "handles": host.handles,
                 "live": host.live, "links": host.links, "draining": bool(e.draining)})
-        return ({"segments": segments},
+        return ({"segments": segments, "coordinate": self.coordinate},
                 protocol.Stats(cache_bytes=sum(s["cache_bytes"] for s in segments)))
 
 

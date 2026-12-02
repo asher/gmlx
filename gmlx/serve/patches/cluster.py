@@ -251,7 +251,8 @@ def start_cluster(cfg, pool, *, model_paths=(), home=None, addresses=None,
                    timeouts=Timeouts.from_cfg(ccfg))
     # Its handlers are in place before the port opens, so no peer meets a
     # listener that serves no segment.
-    hosting = Hosting(lst, pool, resolve_in(segment_dirs(cfg, model_paths)))
+    hosting = Hosting(lst, pool, resolve_in(segment_dirs(cfg, model_paths)),
+                      coordinate=ccfg.coordinate)
     node = ServeNode(lst, hosting, pool=pool, home=home, ccfg=ccfg, name=name)
     # Quiet on a taken port, which this function says itself.
     if lst.start(retry=True):

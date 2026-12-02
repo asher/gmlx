@@ -404,6 +404,10 @@ class Splits:
 
         if prep.tried:
             return
+        if self.ccfg.coordinate == "never":
+            prep.tried = True
+            self._never(prep, short)
+            return
         if self.none_up(prep):
             return
         prep.tried = True
@@ -447,6 +451,32 @@ class Splits:
         prep.declined = "; ".join([*skipped, prep.declined or "no split fits"])
         self._not_split(prep)
 
+    def _never(self, prep: Prepared, short: str | None) -> None:
+        """Under ``cluster.coordinate: never``: no split, under ``always``
+        too, and one line naming the paired Mac to send the model's
+        requests to: of the ones that are up and coordinate splits, the
+        one that offers the most room. The load goes on as it does
+        without a cluster."""
+        name = os.path.basename(prep.model_path)
+        skipped: list[str] = []
+        best = None
+        for peer in self._up(prep.pins, skipped):
+            got = self._reach(peer, skipped)
+            if got is None:
+                continue
+            link, offer, stat = got
+            link.bye()
+            if str(stat.get("coordinate") or "auto") == "never":
+                continue
+            if best is None or offer.room_bytes > best.room_bytes:
+                best = offer
+        prep.declined = "this Mac does not coordinate a split (cluster.coordinate: never)"
+        to = (f"send its requests to {best.name}, which coordinates splits" if best is not None
+              else "no paired Mac that is up coordinates a split")
+        why = f"does not fit this Mac ({short})" if short else f"is cluster: {prep.policy}"
+        _log.warning("cluster: %s %s, and %s: %s; it loads here as it does without a cluster",
+                     name, why, prep.declined, to)
+
     def _not_split(self, prep: Prepared) -> None:
         """The line of a split that cannot be made, or under ``always``
         its ClusterRefusal."""
@@ -467,7 +497,7 @@ class Splits:
             for peer in peers:
                 got = self._reach(peer, skipped)
                 if got is not None:
-                    links[peer.name], offer = got
+                    links[peer.name], offer, _stat = got
                     offers.append(offer)
             plan = placement.plan_priced(prep.priced, offers, policy=prep.policy,
                                          pins=prep.pins, short=short)
@@ -520,8 +550,9 @@ class Splits:
         return up
 
     def _reach(self, peer, skipped: list):
-        """``(link, offer)`` of a paired Mac that is up, else None with the
-        line saying why in ``skipped``. A Mac that cannot be reached is not
+        """``(link, offer, stat)`` of a paired Mac that is up, with the
+        meta of its STAT reply, else None with the line saying why in
+        ``skipped``. A Mac that cannot be reached is not
         tried again for its back-off: ``BACKOFF_S``, doubled at each
         failure in a row up to ``BACKOFF_MAX_S``."""
         from .identity import node_info
@@ -553,7 +584,7 @@ class Splits:
             link.bye()
             skipped.append(f"{peer.name} is left out: it reports no RAM")
             return None
-        return link, offer
+        return link, offer, stat
 
     def _load(self, prep: Prepared, plan: Plan, links: dict):
         """Load each remote placement of ``plan`` on its Mac's link, in

@@ -235,6 +235,9 @@ def pin(body: dict) -> dict:
         raise Refused(f"the cluster is off in this process ({why or 'its port is taken'})")
     model, path, rm = _model(body)
     setting = getattr(rm, "cluster", None)
+    if node.ccfg.coordinate == "never":
+        raise Refused(f"this Mac does not coordinate a split (cluster.coordinate: never), so "
+                      f"no pin applies to {model} here")
     if (getattr(setting, "split", None) or node.ccfg.split) == "never":
         raise Refused(f"{model} is cluster: never, so no pin applies to it")
     pins, _forced = plan_pins(*_pin_fields(body), None, flags=("nodes", "cuts"))

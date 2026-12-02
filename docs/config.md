@@ -1051,6 +1051,7 @@ models:
 | <a id="clusterbind"></a>`bind` | `thunderbolt` | Where the port listens: `thunderbolt` for the Thunderbolt bridge, `loopback`, an interface name such as `en0`, or one address. Loopback is always bound as well. |
 | <a id="clusterdiscover"></a>`discover` | `true` | Offer this Mac on the Thunderbolt bridge while `gmlx cluster pair` waits, so the other Mac finds it without an address |
 | <a id="clustertransport"></a>`transport` | `tcp` | How tensors cross the cable. `tcp` is the only one so far. |
+| <a id="clustercoordinate"></a>`coordinate` | `auto` | `never`: this Mac splits no model of its own and loads each one as it does without a cluster; it still holds layers for other Macs |
 | <a id="clustersplit"></a>`split` | `auto` | The default of every model's `cluster` key |
 | <a id="clusterreserve_gb"></a>`reserve_gb` | `0` | Memory this Mac keeps back from what it offers to the other Macs |
 | <a id="clustertimeout_s"></a>`timeout_s` | `60` | Seconds a cache request may take, and seconds without progress before a model load or file transfer fails |

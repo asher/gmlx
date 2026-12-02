@@ -146,6 +146,15 @@ models:
 
 `auto` splits a model only when it does not fit on this Mac, `never`
 keeps it on this Mac, and `always` splits it even when it fits.
+
+A Mac whose [`cluster.coordinate`](config.md#clustercoordinate) is
+`never` splits none of its own models, so the other Macs keep their
+memory for the models they serve. It still holds layers for a Mac that
+splits a model. A model that does not fit it loads as it does without a
+cluster, and one line names the paired Mac to send that model's
+requests to: of the Macs that are up and coordinate splits, the one
+with the most room. `gmlx cluster status` shows the setting of this Mac
+and of each paired Mac, and a pin is refused on such a Mac.
 [`GMLX_CLUSTER`](env-vars.md#server) set to `0` turns the cluster off for
 one process, so a paired Mac runs alone, and `gmlx serve --no-cluster`
 does the same for one server.

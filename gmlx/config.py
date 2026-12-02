@@ -222,12 +222,13 @@ _MEMORY_KEYS = frozenset({"enabled", "path", "top_k", "extract",
                           "ttl_days", "max_items"})
 _ASSISTANT_ALIAS_KEYS = frozenset({"model", "memory", "mcp"})
 _CLUSTER_KEYS = frozenset({"enabled", "name", "port", "bind", "discover",
-                           "transport", "split", "reserve_gb", "timeout_s",
+                           "transport", "coordinate", "split", "reserve_gb", "timeout_s",
                            "forward_timeout_s", "load_queue_timeout_s",
                            "load_timeout_s", "drain_wait_s", "push_dir",
                            "push_reserve_gb"})
 _MODEL_CLUSTER_KEYS = frozenset({"split", "nodes", "cuts", "ctx", "width"})
 CLUSTER_SPLITS = ("auto", "never", "always")
+CLUSTER_COORDINATE = ("auto", "never")
 CLUSTER_TRANSPORTS = ("tcp",)
 CLUSTER_PORT = 8790
 TALK_MODES = ("wake", "vad", "ptt", "text")
@@ -1080,6 +1081,8 @@ class ClusterCfg:
     bind: str = "thunderbolt"
     discover: bool = True
     transport: str = "tcp"
+    # never: this Mac makes no split; it holds layers for the Macs that do.
+    coordinate: str = "auto"
     split: str = "auto"
     reserve_gb: float = 0.0
     timeout_s: float = 60.0
@@ -2795,10 +2798,14 @@ def _parse_cluster(raw) -> ClusterCfg:
     discover = get("discover")
     if not isinstance(discover, bool):
         raise ConfigError(f"cluster.discover: expected true or false, got {discover!r}")
+    coordinate = str(get("coordinate")).strip().lower()
+    if coordinate not in CLUSTER_COORDINATE:
+        raise ConfigError(f"cluster.coordinate: {get('coordinate')!r} is not one of "
+                          f"{', '.join(CLUSTER_COORDINATE)}")
     push_dir = raw.get("push_dir")
     return ClusterCfg(
         enabled=enabled, name=name, port=port, bind=bind, discover=discover,
-        transport=transport,
+        transport=transport, coordinate=coordinate,
         split=_cluster_split(get("split"), "cluster.split"),
         reserve_gb=num("reserve_gb"), timeout_s=num("timeout_s", positive=True),
         forward_timeout_s=num("forward_timeout_s", positive=True),

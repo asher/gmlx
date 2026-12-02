@@ -134,7 +134,8 @@ def _peer_state(peer, home, ccfg, mine) -> dict:
         stat = link.stat().meta or {}
         row.update(up=True, rtt_ms=round(rtt * 1e3, 2), chip=_text(stat.get("chip")),
                    ram=_count(stat.get("ram")), gmlx=_text(stat.get("gmlx")),
-                   offer_bytes=_count(stat.get("offer_bytes")))
+                   offer_bytes=_count(stat.get("offer_bytes")),
+                   coordinate=_text(stat.get("coordinate")))
     except ClusterError as e:
         row["detail"] = _said(e)
     finally:
@@ -161,7 +162,8 @@ def status_doc(ccfg, home, *, check: bool = True) -> dict:
             {"name": p.name, "node_id": p.node_id, "host": p.host, "port": p.port,
              "up": None, "detail": "not checked"} for p in peers]
     return {"name": _name(ccfg), "node_id": home.node_id(), "enabled": on, "reason": why,
-            "port": ccfg.port, "bind": ccfg.bind, "bridge": bridge,
+            "port": ccfg.port, "bind": ccfg.bind, "coordinate": ccfg.coordinate,
+            "bridge": bridge,
             "bridge_up": bool(baddrs and baddrs.up),
             "bridge_addresses": list((baddrs.ipv4 + baddrs.ipv6_link_local) if baddrs
                                      else ()),
@@ -188,7 +190,9 @@ def _cmd_status(argv, prog: str) -> int:
         print(json.dumps(doc, indent=2))
         return 0
     print(f"{doc['name']} ({doc['node_id'][:8]}): cluster {'on' if on else 'off'}, "
-          f"{why}; port {ccfg.port}, bind {ccfg.bind}")
+          f"{why}; port {ccfg.port}, bind {ccfg.bind}"
+          + ("; coordinates no split (cluster.coordinate: never)"
+             if ccfg.coordinate == "never" else ""))
     if bridge:
         addrs = ", ".join(doc["bridge_addresses"]) or "no address"
         print(f"Thunderbolt bridge {bridge}: {'up' if doc['bridge_up'] else 'down'}, {addrs}")
@@ -203,7 +207,8 @@ def _cmd_status(argv, prog: str) -> int:
         where = f"{r['host']}:{r['port']}" if r["host"] else "no address"
         if r["up"]:
             state = (f"up, {r['rtt_ms']:.2f} ms, {r.get('chip') or 'unknown chip'}, "
-                     f"{_gb(r.get('ram'))}, gmlx {r.get('gmlx')}")
+                     f"{_gb(r.get('ram'))}, gmlx {r.get('gmlx')}"
+                     + (", coordinates no split" if r.get("coordinate") == "never" else ""))
         elif r["up"] is None:
             state = r["detail"]
         else:
@@ -687,6 +692,9 @@ def plan_doc(model: str, path: str, setting, ccfg, home, *, ctx=None, width=None
                            (f"down ({r['detail']})" if not r["up"] else "it reports no RAM"))
         else:
             offers.append(offer)
+    if ccfg.coordinate == "never":
+        skipped.insert(0, "this Mac does not coordinate a split (cluster.coordinate: never): "
+                          "a server here loads the model as it does without a cluster")
     plan, facts = placement.plan_for(path, offers, ctx=ctx, width=width, policy=policy,
                                      pins=pins)
     return {"model": model, **facts, "path": path, "policy": policy, "plan": plan.to_json(),

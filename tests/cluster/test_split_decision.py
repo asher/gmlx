@@ -10,6 +10,7 @@ logits equal the whole model's. CPU only: the link is loopback and the
 GGUF is minted for the test."""
 from __future__ import annotations
 
+import dataclasses
 import logging
 import os
 import threading
@@ -26,7 +27,7 @@ from gmlx.cluster.placement import local_kv_costs, price_for
 from gmlx.config import ModelClusterCfg
 from gmlx.serve import capacity
 from gmlx.serve.residency_types import _DrainWait, building_split
-from split_macs import Mac, Spec, drive, pair_both, segments, whole_logits, wont_fit
+from split_macs import WONT, Mac, Spec, drive, pair_both, segments, whole_logits, wont_fit
 from test_loader_api import _mint_tiny_llama
 from test_residency import GB
 
@@ -499,3 +500,57 @@ def test_with_no_mac_up_a_moe_streams_its_experts_unpriced_with_one_line(
     lines = [r.getMessage() for r in caplog.records if "is not split" in r.getMessage()]
     assert len(lines) == 1, lines
     assert "beta is left out: down (the connection was refused), tried again in " in lines[0]
+
+
+# A Mac set to cluster.coordinate: never.
+
+def _never(mac):
+    mac.splits.ccfg = dataclasses.replace(mac.splits.ccfg, coordinate="never")
+    mac.hosting.coordinate = "never"
+
+
+NEVER = ("this Mac does not coordinate a split (cluster.coordinate: never): send its "
+         "requests to beta, which coordinates splits; it loads here as it does without a "
+         "cluster")
+
+
+def test_a_mac_that_never_coordinates_loads_the_model_whole_and_names_the_mac_that_does(
+        macs, short, caplog):
+    m = macs
+    caplog.set_level(logging.INFO)
+    _never(m.alpha)
+    entry = m.alpha.acquire(m.path, Spec(cluster=PINNED))
+    assert entry.split is None and m.alpha.loads[-1].split is None
+    assert segments(m.beta) == []
+    assert (f"cluster: tiny.gguf does not fit this Mac ({WONT}), and {NEVER}"
+            in caplog.text)
+
+
+def test_a_mac_that_never_coordinates_takes_no_split_under_always(macs, caplog):
+    m = macs
+    caplog.set_level(logging.INFO)
+    _never(m.alpha)
+    entry = m.alpha.acquire(m.path, Spec(cluster=ModelClusterCfg(split="always")))
+    assert entry.split is None and segments(m.beta) == []
+    assert f"cluster: tiny.gguf is cluster: always, and {NEVER}" in caplog.text
+
+
+def test_with_every_mac_set_to_never_the_line_names_none(macs, short, caplog):
+    m = macs
+    caplog.set_level(logging.INFO)
+    _never(m.alpha)
+    _never(m.beta)
+    entry = m.alpha.acquire(m.path, Spec(cluster=PINNED))
+    assert entry.split is None
+    assert ("(cluster.coordinate: never): no paired Mac that is up coordinates a split; "
+            "it loads here as it does without a cluster") in caplog.text
+
+
+def test_a_mac_that_never_coordinates_still_holds_layers_for_one_that_does(macs, short):
+    m = macs
+    _never(m.beta)
+    entry = m.alpha.acquire(m.path, Spec(cluster=PINNED))
+    assert entry.split is not None and entry.split.plan.nodes == ("alpha", "beta")
+    (seg,) = segments(m.beta)
+    assert (seg.segment.spec.start, seg.segment.spec.end) == (2, 4)
+    _split_runs_whole(m, entry)

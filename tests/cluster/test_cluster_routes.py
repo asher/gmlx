@@ -7,6 +7,7 @@ for the test."""
 from __future__ import annotations
 
 import asyncio
+import dataclasses
 import importlib
 import os
 import shutil
@@ -257,6 +258,27 @@ def test_a_pin_every_load_would_refuse_is_refused_and_unloads_nothing(served, bo
     assert s.client.get("/v1/cluster", headers=AUTH).json()["pins"] == []
     assert not first.gone.is_set()
     assert s.alpha.acquire(s.path, Spec()) is first
+
+
+def test_a_mac_that_never_coordinates_takes_no_pin_and_says_so_in_its_status(served):
+    s = served
+    s.node.ccfg = dataclasses.replace(s.node.ccfg, coordinate="never")
+    first = s.alpha.acquire(s.path, Spec())
+    r = s.client.post("/v1/cluster/pin", headers=AUTH, json={"model": "tiny", "cuts": [2]})
+    assert r.status_code == 409
+    assert r.json()["error"]["message"] == (
+        "this Mac does not coordinate a split (cluster.coordinate: never), so no pin "
+        "applies to tiny here")
+    assert s.client.get("/v1/cluster", headers=AUTH).json()["pins"] == []
+    assert not first.gone.is_set()
+    # The paired Mac reads the setting from this Mac's STAT.
+    s.alpha.hosting.coordinate = "never"
+    got = s.client.get("/v1/cluster?check=1", headers=AUTH).json()
+    (row,) = got["peers"]
+    assert got["coordinate"] == "never"
+    assert row["name"] == "beta" and row["coordinate"] == "auto"
+    assert s.beta.hosting.stat()[0]["coordinate"] == "auto"
+    assert s.alpha.hosting.stat()[0]["coordinate"] == "never"
 
 
 def test_a_pin_keeps_the_keep_mark_of_the_model_it_reloads(served):
