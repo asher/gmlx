@@ -13,7 +13,7 @@ from gmlx.cluster.errors import NeedsPeers, SplitYielded
 
 from .capacity import LoadDeferred
 from .residency_types import (_Entry, _Scratch, _build_scratch, _log,
-                              building_split, rehoming)
+                              building_split, rehoming_whole)
 
 
 class _ChatBuild:
@@ -21,7 +21,7 @@ class _ChatBuild:
 
     def _gate(self, gate_bytes, model_path, *, streaming: bool = False,
               image: bool = False, quiet: bool = False,
-              drain: bool = False, freeing: int = 0) -> None:
+              drain: bool = False, freeing: int = 0, ask: bool = False) -> None:
         """U4: a model load and swap take the same headroom check a
         request takes, beside the room the resident streamed models keep.
         Raises with the numbers; GMLX_OVERCOMMIT=1 skips. ``quiet`` raises
@@ -31,7 +31,8 @@ class _ChatBuild:
         and waits for them before its deadline (``_drain_measured``):
         measured room is room. Past it, it defers as today, and they keep
         draining for its retry. ``freeing`` bytes read as free: those of
-        an entry the caller would take out first."""
+        an entry the caller would take out first. ``ask`` measures for a
+        question before a load (``preload_gate``)."""
         from .capacity import LoadDeferred, freeing_now, preload_gate, say_deferred
 
         # The segments the governor took free their bytes off the build
@@ -39,6 +40,8 @@ class _ChatBuild:
         self._shed_settled()
         self._hit("measure")
         extra = {"image": True} if image else {}
+        if ask:
+            extra["ask"] = True
         room, ceiling, host, floor = self._stream_reservations()
         try:
             # The peer snapshots taken and not yet dropped read as free. A
@@ -64,14 +67,15 @@ class _ChatBuild:
         """The plain build's gate as a question, with nothing logged."""
         return self._gate_short(gate_bytes, model_path) is None
 
-    def _gate_short(self, gate_bytes, model_path, freeing: int = 0) -> int | None:
+    def _gate_short(self, gate_bytes, model_path, freeing: int = 0,
+                    ask: bool = False) -> int | None:
         """The plain build's gate as a question, with nothing logged: None
         when it passes, else the bytes the measure is short, 0 when it
-        does not say. ``freeing`` as for :meth:`_gate`."""
+        does not say. ``freeing`` and ``ask`` as for :meth:`_gate`."""
         from .capacity import LoadDeferred
 
         try:
-            self._gate(gate_bytes, model_path, quiet=True, freeing=freeing)
+            self._gate(gate_bytes, model_path, quiet=True, freeing=freeing, ask=ask)
         except LoadDeferred as e:
             return int(e.short_bytes or 0)
         except RuntimeError:
@@ -317,7 +321,7 @@ class _ChatBuild:
             # A split model that loads whole once it fits, which the
             # measure now defers: it splits again, as it was.
             prep = building_split.get()
-            if (rehoming.get() and prep is not None and not prep.tried
+            if (rehoming_whole() and prep is not None and not prep.tried
                     and not prep.splits.none_up(prep)):
                 raise NeedsPeers("the whole model is short of the room free now") from None
             raise

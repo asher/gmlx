@@ -950,7 +950,7 @@ def preload_gate(weight_bytes: float, model_id: str, *,
                  reserved_ram_bytes: float = 0.0,
                  ram_floor_bytes: float = 0.0,
                  quiet: bool = False,
-                 freeing_bytes: Freeing = 0.0) -> None:
+                 freeing_bytes: Freeing = 0.0, ask: bool = False) -> None:
     """The same headroom check a request takes, at model load and swap:
     a build whose weights cannot fit the measured free working set (the
     pool has already evicted what it may) refuses with numbers instead
@@ -968,7 +968,11 @@ def preload_gate(weight_bytes: float, model_id: str, *,
     of one image at its default size. ``quiet`` defers without the log
     line, for a caller that asks whether a build fits. ``freeing_bytes``
     are bytes already let go of and not yet freed, which both measures
-    read as free, after each memory read (``freeing_now``)."""
+    read as free, after each memory read (``freeing_now``). ``ask``
+    measures for a question before a load, which changes nothing: the
+    kept buffers and the memory the residency keep-alive holds read as
+    held, and the memory not wired is read once, with no wait for it to
+    settle."""
     if overcommit() or weight_bytes <= 0:
         return
     if image:
@@ -987,12 +991,13 @@ def preload_gate(weight_bytes: float, model_id: str, *,
     from .idle_release import before_load_gate
     from .residency_keepalive import yield_for_load
 
-    # Buffers GMLX_SPEC_KEEP_BUFFERS holds read as used below; the load is
-    # measured without them, as it is with the lever off.
-    before_load_gate()
-    # The memory the residency keep-alive holds wired reads as used by the
-    # kernel gate; the load waits until it has lapsed.
-    yield_for_load()
+    if not ask:
+        # Buffers GMLX_SPEC_KEEP_BUFFERS holds read as used below; the
+        # load is measured without them, as it is with the lever off.
+        before_load_gate()
+        # The memory the residency keep-alive holds wired reads as used
+        # by the kernel gate; the load waits until it has lapsed.
+        yield_for_load()
     head = headroom_bytes()
     if head is not None:
         head += freeing_now(freeing_bytes)
@@ -1034,7 +1039,7 @@ def preload_gate(weight_bytes: float, model_id: str, *,
             short=weight_bytes - head)
     _kernel_gate(weight_bytes, model_id, reserved_ram_bytes,
                  ram_floor_bytes, streaming=streaming, quiet=quiet,
-                 freeing_bytes=freeing_bytes)
+                 freeing_bytes=freeing_bytes, settle=not ask)
 
 
 _DEFER_WARN_S = 10.0
@@ -1105,7 +1110,7 @@ def _kernel_gate(weight_bytes: float, model_id: str,
                  reserved_bytes: float = 0.0,
                  floor_bytes: float = 0.0, *,
                  streaming: bool = False, quiet: bool = False,
-                 freeing_bytes: Freeing = 0.0) -> None:
+                 freeing_bytes: Freeing = 0.0, settle: bool = True) -> None:
     """The kernel's side of the same question: MLX accounting cannot see
     other processes' pages (2026-08-25: another process's wired memory
     let an 81 GB load through and Metal OOM'd). The weights wire once
@@ -1122,7 +1127,8 @@ def _kernel_gate(weight_bytes: float, model_id: str,
     after each sample. Each sample clears MLX's cache first when a take of
     peer bytes landed since the last clear, cap or not: while a generation
     holds MLX's wired limit raised, the cache reads as wired
-    (``gmlx.cluster.memory.clear_if_dirty``)."""
+    (``gmlx.cluster.memory.clear_if_dirty``). Without ``settle`` a short
+    read is not sampled again."""
     try:
         from gmlx.cluster import memory as cluster_memory
 
@@ -1144,7 +1150,8 @@ def _kernel_gate(weight_bytes: float, model_id: str,
     hold = floor + max(0.0, float(reserved_bytes))
     if need <= 0 or free is None or need <= free - hold:
         return
-    free = _settle_unwired(sample, free, need + hold)
+    if settle:
+        free = _settle_unwired(sample, free, need + hold)
     if free is None or need <= free - hold:
         return
     kept = (f" and the {reserved_bytes / GB:.1f} GB of KV room, ring and "

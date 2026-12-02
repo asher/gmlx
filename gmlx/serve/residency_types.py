@@ -119,9 +119,19 @@ class SegmentNoRoom(RuntimeError):
 # read by its build on the acquiring thread.
 building_split: ContextVar[Any] = ContextVar("gmlx_building_split", default=None)
 
-# Set on the thread that loads a split model whole once it fits: a whole
-# load the measure defers makes the split again instead.
-rehoming: ContextVar[bool] = ContextVar("gmlx_rehoming", default=False)
+# Set on the thread that loads a split model whole once it fits, to the
+# split entry it closed (``residency_rehome``).
+rehoming: ContextVar[Any] = ContextVar("gmlx_rehoming", default=None)
+
+
+def rehoming_whole() -> bool:
+    """Whether this thread runs a re-home's whole load, before its split
+    forms again: it takes room from nothing, and where it would, the split
+    forms again instead."""
+    if rehoming.get() is None:
+        return False
+    prep = building_split.get()
+    return prep is None or not prep.ready
 
 # Set where the caller waits for a draining entry itself, on a thread of
 # its own: an acquire that meets one raises _Drained to it.

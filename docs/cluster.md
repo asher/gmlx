@@ -305,11 +305,17 @@ server has no request in flight and the split has had none for
 [`cluster.rehome_idle_s`](config.md#clusterrehome_idle_s) seconds, 300
 by default, the split closes and the model loads here whole, with a line
 saying so. This needs room for the whole model now, without unloading
-any other model, and it does not happen under `always` or for a model
-pinned with `POST /v1/cluster/pin`. If the memory runs short again during
-that load, the model splits again instead of waiting, and the next try
-waits twice as long. Set `rehome_idle_s: 0` to keep a split until it
-unloads.
+any other model or taking the memory of layers another Mac placed here,
+and it does not happen under `always`, for a model pinned with
+`POST /v1/cluster/pin`, or for a split whose model a config reload has
+changed, which stays until it unloads. When the model does not fit yet,
+the split stays and the next try waits twice as long, up to an hour. If
+the memory runs short again during that load, the model splits again
+instead of waiting, and the next try waits twice as long too; when the
+paired Macs cannot take its layers then, the model unloads and its next
+request loads it. The time the split sat idle counts toward the model's
+[`ttl_s`](config.md#modelsttl_s), so the re-home never keeps a model
+loaded longer. Set `rehome_idle_s: 0` to keep a split until it unloads.
 
 A split stops taking new requests when its link breaks or a paired Mac
 needs the memory of its layers for a load of its own. It unloads once its

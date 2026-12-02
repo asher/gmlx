@@ -24,7 +24,7 @@ from .residency_types import (IMAGE_KIND, SEGMENT_KIND, STORE, VIDEO_KIND,
                               _WORKER_KINDS, _WORKER_ORDER, _Drained,
                               _DrainWait, _Entry, _Figures, _Ledger, _log,
                               _mine, _victim_order, building_split,
-                              drained_raises, profile_label)
+                              drained_raises, profile_label, rehoming)
 from .residency_workers import _holds_worker
 
 
@@ -109,8 +109,9 @@ class _PoolCore:
         # This Mac's side of the splits it coordinates
         # (gmlx.cluster.prepare.Splits), set while the cluster runs.
         self.splits = None
-        # The re-homes of each model that ended split again in a row,
-        # which double its idle wait (``rehome_idle``).
+        # By entry key, the re-homes in a row that found the whole model
+        # short or ended split again, which double its wait, and the time
+        # of the last (``rehome_idle``).
         self._rehome_misses: dict = {}
 
     # public
@@ -305,8 +306,11 @@ class _PoolCore:
         for :meth:`_acquire` to wait."""
         # A load of this Mac's own that needs the room of busy segments
         # another Mac placed here drains them, and waits for them with
-        # no lock held, on every attempt up to its deadline.
+        # no lock held, on every attempt up to its deadline. A re-home's
+        # whole load takes room from nothing: it splits again first.
         if model_kind != SEGMENT_KIND:
+            with self._lock:
+                self._rehome_room(incoming, model_path)
             self._drain_wait(incoming, model_path, drained)
         # A worker entry busy when the worker reservations are decided
         # can be idle at the eviction. Its release would queue on its
@@ -339,6 +343,8 @@ class _PoolCore:
                             entry.busy += 1
                             self._publish()
                             return entry
+                        if model_kind != SEGMENT_KIND:
+                            self._rehome_room(incoming, model_path)
                         missing = frozenset(
                             k for k in self._victim_kinds(incoming)
                             if not _holds_worker(k))
@@ -422,6 +428,7 @@ class _PoolCore:
                         self._loading = None
                         inserted = True
                         self._touch(entry)
+                        self._rehome_carry(entry)
                         entry.busy += 1
                         self._publish()
                     return entry
@@ -511,6 +518,7 @@ class _PoolCore:
                 with self._lock:
                     # The build counts at its new price once, in this hold.
                     self._building = 0
+                    self._rehome_room(entry.footprint, model_path)
                     try:
                         self._evict_for_room(entry.footprint,
                                              model_path=model_path,
@@ -1102,6 +1110,9 @@ class _PoolCore:
         for a teardown after _lock drops. Its bytes count as tearing until
         that teardown ends, so no grant takes them first."""
         del self._entries[entry.cache_key]
+        if entry is not rehoming.get():
+            # A model that unloads tries a re-home afresh.
+            self._rehome_misses.pop(entry.cache_key, None)
         if self._proxy._last_entry is entry:
             self._proxy._last_entry = None
         entry.tearing = self._entry_bytes(entry)

@@ -75,7 +75,8 @@ from gmlx.cluster import memory as cluster_memory
 from gmlx.cluster.memory import ANY
 
 from .residency_types import (SEGMENT_KIND, SegmentNoRoom, _Drained,
-                              _DrainWait, _Entry, _log, _victim_order)
+                              _DrainWait, _Entry, _log, _victim_order,
+                              rehoming_whole)
 
 # The monotonic deadline of the load or LoRA turn on this thread, which
 # every settle and drain wait in it shares; None outside one.
@@ -377,7 +378,10 @@ class _Segments:
         taken by another load meanwhile. ``drained`` boxes the bytes it
         holds in ``_drain_held``, one hold for all the attempts, which
         the caller lets go with ``_drain_done``; a wait that raises lets
-        go of one it set itself."""
+        go of one it set itself. A re-home's whole load drains nothing
+        (``_rehome_room``)."""
+        if rehoming_whole():
+            return
         with self._lock:
             drain = self._drain_for(incoming)
             if not drain:
@@ -426,8 +430,10 @@ class _Segments:
         (``retried``) takes them and returns, so the segments marked keep
         draining for its retry; one that goes on in another mode, the
         keep and table steps, takes nothing and marks nothing new, and
-        those marked before keep draining."""
-        if short <= 0:
+        those marked before keep draining. A re-home's whole load takes
+        nothing (``rehoming_whole``): its gate defers and the split forms
+        again, and its keep and table steps take their other mode."""
+        if short <= 0 or rehoming_whole():
             return
         late = time.monotonic() >= self._wait_deadline()
         if late and not retried:
