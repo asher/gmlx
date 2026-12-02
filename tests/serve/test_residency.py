@@ -1729,6 +1729,80 @@ def test_a_build_whose_auto_drafter_does_not_fit_leaves_it_out(
     assert (entry.footprint == 150 * GB) is kept
 
 
+def _headed_gguf(path, arch, kv, shape=(64, 4)):
+    """A GGUF of ``arch`` with the uint32 keys ``kv`` and one float32
+    tensor of ``shape``."""
+    import numpy as np
+    from gguf import GGUFWriter
+
+    path.parent.mkdir(parents=True, exist_ok=True)
+    w = GGUFWriter(str(path), arch)
+    for k, v in kv.items():
+        w.add_uint32(k, v)
+    w.add_tensor("token_embd.weight", np.zeros(shape, np.float32))
+    w.write_header_to_file()
+    w.write_kv_data_to_file()
+    w.write_tensors_to_file()
+    w.close()
+    return str(path)
+
+
+def _dsv4_beside_its_mtp_folder(tmp_path):
+    """A DeepSeek-V4 GGUF whose header declares a head, and its DSpark
+    drafter in MTP/ beside it: ``(target, drafter)``."""
+    folder = tmp_path / "DeepSeek-V4-Flash-GGUF"
+    target = _headed_gguf(folder / "DeepSeek-V4-Flash-Q4_K_M.gguf", "deepseek4",
+                          {"deepseek4.embedding_length": 4096,
+                           "deepseek4.nextn_predict_layers": 1})
+    drafter = _headed_gguf(folder / "MTP" / "DeepSeek-V4-Flash-DSpark-Q8_0.gguf",
+                           "deepseek4-dspark",
+                           {"deepseek4-dspark.embedding_length": 4096})
+    return target, drafter
+
+
+def test_a_build_prices_the_drafter_its_load_finds_in_an_mtp_folder(
+        monkeypatch, tmp_path, capsys):
+    """The default scan pairs no drafter with a DeepSeek-V4 whose drafter
+    sits in MTP/, and turns speculation on; the load takes the drafter it
+    finds there. The build prices that file, not the NextN blocks the
+    model does not carry."""
+    from gmlx.config import DiscoverSpec, ServerCfg
+    from gmlx.load import discovery
+    from gmlx.serve.residency_footprint import _drafter_bytes
+
+    monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / "cache"))
+    target, drafter = _dsv4_beside_its_mtp_folder(tmp_path)
+    cfg = ServerCfg(model_dirs=[os.path.dirname(target)],
+                    discover=[DiscoverSpec()])
+    discovery.merge_discovered(cfg)
+    capsys.readouterr()
+    (m,) = cfg.models.values()
+    assert m.speculative and m.draft_gguf is None
+    spec = SimpleNamespace(speculative=True, draft_gguf=None)
+    assert _drafter_bytes(target, spec) == discovery.drafter_resident_bytes(drafter)
+    assert discovery.drafter_resident_bytes(drafter) > 0
+
+
+def test_a_build_prices_the_drafter_its_entry_names_over_the_one_in_mtp(
+        monkeypatch, tmp_path):
+    """An entry's draft_gguf, as discovery pairs one, beside a model whose
+    MTP/ folder holds another drafter: the load takes the named file, so
+    the build prices it."""
+    from gmlx.load import discovery
+    from gmlx.serve.residency_footprint import _drafter_bytes
+
+    monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / "cache"))
+    target, found = _dsv4_beside_its_mtp_folder(tmp_path)
+    named = _headed_gguf(tmp_path / "other" / "DeepSeek-V4-Flash-DSpark-BF16.gguf",
+                         "deepseek4-dspark",
+                         {"deepseek4-dspark.embedding_length": 4096},
+                         shape=(512, 64))
+    want = discovery.drafter_resident_bytes(named)
+    assert want != discovery.drafter_resident_bytes(found)
+    spec = SimpleNamespace(speculative=True, draft_gguf=named)
+    assert _drafter_bytes(target, spec) == want
+
+
 @pytest.mark.parametrize("streamed", [True, False])
 def test_a_plain_moe_build_is_repriced_on_what_its_install_did(
         monkeypatch, caplog, streamed):

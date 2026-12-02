@@ -2253,16 +2253,14 @@ def _resolve_companion_drafter(model_type: str | None, gguf_path: str, *, log):
     else None (drafts come from the in-GGUF head, or ``--draft-gguf``).
     Shared by the text and VLM loaders."""
     import gmlx.load.arch_table as arch_table
-    from gmlx.load.discovery import find_headless_drafter, find_mtp_companion
+    from gmlx.load.discovery import companion_drafter
 
+    path = companion_drafter(model_type, gguf_path)
     if model_type not in arch_table.MTP_COMPANION_AUTO_MODEL_TYPES:
-        arches = arch_table.drafter_arches(model_type) if model_type else ()
-        path = find_headless_drafter(gguf_path, arches) if arches else None
         if path is not None:
             loadlog.fact("mtp_companion", os.path.basename(path))
             log(f"[mtp] companion drafter autodetected: {path}")
         return path
-    path = find_mtp_companion(gguf_path, arch_table.drafter_arches(model_type))
     if path is None:
         raise ValueError(
             f"{model_type} MTP needs its companion drafter GGUF "

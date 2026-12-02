@@ -863,20 +863,9 @@ def _companion_drafter(gguf_path: str) -> str | None:
     a sidecar, so a DFlash2 companion stays explicit ``--draft-gguf``.
     Header-cache peeks only."""
     try:
-        import gmlx.load.arch_table as arch_table
-        import gmlx.load.config_synth as config_synth
-        from gmlx.load.discovery import (
-            find_headless_drafter,
-            find_mtp_companion,
-            header_meta,
-        )
+        from gmlx.load.discovery import companion_drafter, header_model_type
 
-        meta = header_meta(gguf_path)
-        mt = config_synth.GGUF_ARCH_TO_MODEL_TYPE.get((meta or {}).get("arch") or "")
-        if mt not in arch_table.MTP_COMPANION_AUTO_MODEL_TYPES:
-            arches = arch_table.drafter_arches(mt) if mt else ()
-            return find_headless_drafter(gguf_path, arches) if arches else None
-        return find_mtp_companion(gguf_path, arch_table.drafter_arches(mt))
+        return companion_drafter(header_model_type(gguf_path), gguf_path)
     except Exception:
         return None
 
@@ -2910,25 +2899,16 @@ def _mtp_loads(args, path: str) -> bool:
 
 def _drafter_bytes(args, path: str) -> int:
     """Bytes of the MTP drafter a run or chat loads beside the model
-    (``_mtp_loads``): the --draft-gguf file, else the model's own NextN
-    blocks or the companion file the auto path finds. 0 when none
-    loads."""
+    (``_mtp_loads``), in the load's order (``speculative_drafter_bytes``):
+    the --draft-gguf file, else the companion the load finds, else the
+    model's own NextN blocks. 0 when none loads."""
     if not _mtp_loads(args, path):
         return 0
-    from gmlx.load.discovery import mtp_block_bytes
+    from gmlx.load.discovery import speculative_drafter_bytes
 
     native = getattr(args, "native_mtp", False)
     draft = None if native else getattr(args, "draft_gguf", None)
-    if not draft and (native or _has_native_mtp_head(path)):
-        return mtp_block_bytes(path)
-    if not draft:
-        draft = _companion_drafter(path)
-    draft = os.path.expanduser(draft) if draft else ""
-    if not draft:
-        return 0
-    from gmlx.load.discovery import drafter_resident_bytes
-
-    return drafter_resident_bytes(draft)
+    return speculative_drafter_bytes(path, draft)
 
 
 def _mtp_auto(args) -> bool:

@@ -613,6 +613,27 @@ def find_headless_drafter(
     return find_sibling_drafter(path, arches)
 
 
+def companion_drafter(model_type: str | None, path: str) -> str | None:
+    """The drafter GGUF a load of the model at ``path``, of ``model_type``,
+    takes when no drafter is named, or None: for a companion-only family
+    (``MTP_COMPANION_AUTO_MODEL_TYPES``) the one :func:`find_mtp_companion`
+    finds, for another one with drafter arches the one
+    :func:`find_headless_drafter` finds."""
+    if model_type not in _arch_table.MTP_COMPANION_AUTO_MODEL_TYPES:
+        arches = _arch_table.drafter_arches(model_type) if model_type else ()
+        return find_headless_drafter(path, arches) if arches else None
+    return find_mtp_companion(path, _arch_table.drafter_arches(model_type))
+
+
+def header_model_type(path: str) -> str | None:
+    """The model type a load of the GGUF at ``path`` builds, from the arch
+    its header names, or None for a missing or unreadable file."""
+    from .config_synth import GGUF_ARCH_TO_MODEL_TYPE
+
+    arch = (header_meta(path) or {}).get("arch")
+    return GGUF_ARCH_TO_MODEL_TYPE.get(arch or "")
+
+
 def find_asr_companion(path: str) -> str | None:
     """The speech companion GGUF of the text model at ``path``, or None: one
     in the model's own folder, else one in a sibling repo folder named for
@@ -1502,6 +1523,23 @@ def mtp_block_bytes(path: str) -> int:
         return 0
     mtp = mtp_blocks(tensors)
     return sum(int(t.nbytes) for t in tensors if block_of(t.name) in mtp)
+
+
+def speculative_drafter_bytes(path: str, draft_gguf: str | None = None) -> int:
+    """Bytes of the drafter a speculative load of the model at ``path``
+    holds, taken in the load's order: the ``draft_gguf`` file when one is
+    named, else the companion the load finds (:func:`companion_drafter`),
+    else the model's own NextN blocks. A companion-only family with no
+    companion found prices 0, since its load refuses."""
+    if draft_gguf:
+        return drafter_resident_bytes(os.path.expanduser(draft_gguf))
+    model_type = header_model_type(path)
+    found = companion_drafter(model_type, path)
+    if found is not None:
+        return drafter_resident_bytes(found)
+    if model_type in _arch_table.MTP_COMPANION_AUTO_MODEL_TYPES:
+        return 0
+    return mtp_block_bytes(path)
 
 
 def _over_budget(c: ClassifiedGguf) -> tuple[int, int] | None:
