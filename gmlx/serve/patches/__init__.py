@@ -279,6 +279,7 @@ def install_server_patches(cfg, *, reload_fn=None) -> None:
     install_decode_priority_sched()
     from gmlx.cache.apc_pooling import (
         install_batched_cachelist_admission,
+        install_one_row_decode_gate,
         install_pooled_prefill_batch_gate,
         install_pooled_prompt_kv_quant,
         install_pooling_apc_support,
@@ -301,6 +302,8 @@ def install_server_patches(cfg, *, reload_fn=None) -> None:
     install_safe_kv_quantization()
     install_pooled_prompt_kv_quant()
     install_pooled_prefill_batch_gate()
+    # Outside the gates above: Hy4-flash decodes one request at a time.
+    install_one_row_decode_gate()
     # Before the load-time prefill decay wrap so this runs inside it and
     # sees the decayed step (order matters for the block extension).
     from gmlx.gen.media_spans import install_span_aware_prompt_step

@@ -1422,6 +1422,10 @@ class HyV4FlashModel(nn.Module):
 
 
 class Model(nn.Module):
+    # The attention takes one row's positions, so the server decodes one
+    # request at a time (apc_pooling.install_one_row_decode_gate).
+    decodes_one_row = True
+
     def __init__(self, args: ModelArgs):
         super().__init__()
         self.args = args

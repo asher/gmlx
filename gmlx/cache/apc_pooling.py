@@ -446,6 +446,41 @@ def install_pooled_prefill_batch_gate() -> None:
     BatchGenerator.__init__ = link(_gated_init, _orig_init)
 
 
+def decodes_one_row(model) -> bool:
+    """True if a module along ``model``'s wrapper chain sets
+    ``decodes_one_row``: its attention takes one row's positions."""
+    from gmlx.stream.installs import wrapper_chain
+
+    return any(getattr(m, "decodes_one_row", False) is True
+               for m in wrapper_chain(model))
+
+
+def install_one_row_decode_gate() -> None:
+    """Admit a request on a model that decodes one row at a time only when
+    no other request decodes.
+
+    A batched step on such a model (Hy4-flash) fails every request in
+    flight, so a second request waits for the first instead, with or
+    without a drafter. Idempotent.
+    """
+    from gmlx._vendor.mlx_vlm.generate.ar import BatchGenerator
+
+    if wrapped_with(BatchGenerator.__init__, "_kq_one_row_decode"):
+        return
+
+    _orig_init = BatchGenerator.__init__
+
+    def _one_row_init(self, model, processor, **kwargs):
+        _orig_init(self, model, processor, **kwargs)
+        if decodes_one_row(model):
+            self.completion_batch_size = 1
+            self.prefill_batch_size = 1
+            self._kq_short_group_width = 1
+
+    _one_row_init.__dict__["_kq_one_row_decode"] = True
+    BatchGenerator.__init__ = link(_one_row_init, _orig_init)
+
+
 def _is_batched_cache(c) -> bool:
     """True if ``c`` already holds batch rows.
 
