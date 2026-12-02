@@ -51,7 +51,7 @@ family, backend, status and caveat:
 | `hunyuan-moe` | hunyuan | mlx-lm | loadable |  |
 | `hy_v3` | hunyuan | mlx-lm | loadable | Early GGUFs whose arch is hy-v3 with a dash are not mapped. Reconvert them. |
 | `hy_v4` | hunyuan | mlx-lm | loadable | Drafts with DFly2 (arch hy_v4_dfly2) beside it or from `--draft-gguf`, one sequence at a time. `--kv-bits` has no effect. STQ1_0 needs mlx-kquant 0.5.15. |
-| `hy_v4_flash` | hunyuan | mlx-lm | loadable | MTP, or DFly2 (a `dflash` GGUF) from `--draft-gguf` or, for a model id the scan resolves, the model's folder or its `MTP/` folder, drafts one sequence at a time. The engram table is in memory when the model fits, else on disk. `--kv-bits` has no effect. Rope run options are refused. |
+| `hy_v4_flash` | hunyuan | mlx-lm | loadable | One request at a time, drafted by MTP or DFly2. The engram table is in memory when the model fits. `--kv-bits` has no effect. Rope run options are refused. |
 | `hyv4` | hunyuan | mlx-lm | loadable | Drafts with DFly2 (arch hy_v4_dfly2) beside it or from `--draft-gguf`. `--kv-bits` has no effect, and the KV cache stays fp16. |
 | `inkling2` | inkling | mlx-lm | loadable | The hybrid cache cannot rewind, so after `/retry` or `/undo` chat reads the earlier conversation again with the next message. `--kv-bits` has no effect. |
 | `inkling2_loop` | inkling | mlx-lm | loadable | The hybrid cache cannot rewind, so after `/retry` or `/undo` chat reads the earlier conversation again with the next message. `--kv-bits` has no effect. |

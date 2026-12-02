@@ -32,6 +32,10 @@ that streams from disk should get one request at a time too, as
 [Serving a streamed model](streaming.md#serving-a-streamed-model)
 explains.
 
+Hy4-flash serves one request at a time whatever the setting, because its
+attention cannot decode two requests in one batch. A second request waits
+until the first finishes or is cancelled, then starts.
+
 ## Admitting a new request
 
 A new request's prompt must prefill while other requests are
