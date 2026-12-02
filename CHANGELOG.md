@@ -58,9 +58,8 @@ adhere to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   layer graphs, which kept the model's weights in memory.
 - A server no longer crashes (SIGSEGV) after a clean shutdown, which Hy4-flash
   with its DFly2 drafter did on about one stop in three.
-- `gmlx serve stop` writes queued prompt cache blocks to disk before the server
-  exits, as Ctrl-C does. A stop still waits for open requests, and still exits
-  at once during a background model load.
+- `gmlx serve stop` no longer drops the prompt cache blocks queued for disk,
+  unless an open request holds the server past the stop's 15 s.
 - Two concurrent requests to Hy4-flash no longer both fail: the second waits
   for the first to finish.
 
