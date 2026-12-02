@@ -26,8 +26,13 @@ GREEDY_TIE_TOL = 1e-2
 
 
 @pytest.fixture(autouse=True)
-def _on_cpu():
+def _on_cpu(monkeypatch):
     # Exact fp32, as test_hy_v4_flash_model.py.
+    # The rounds run on the engine's stream, which a module imported
+    # first may have made on the GPU.
+    import gmlx.spec.speculative as spec
+
+    monkeypatch.setattr(spec, "generation_stream", mx.cpu)
     prev = mx.default_device()
     mx.set_default_device(mx.cpu)
     yield

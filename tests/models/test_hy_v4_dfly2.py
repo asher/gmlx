@@ -33,7 +33,12 @@ GREEDY_SEED = 28
 
 
 @pytest.fixture(autouse=True)
-def _on_cpu():
+def _on_cpu(monkeypatch):
+    # The rounds run on the engine's stream, which a module imported
+    # first may have made on the GPU.
+    import gmlx.spec.speculative as spec
+
+    monkeypatch.setattr(spec, "generation_stream", mx.cpu)
     prev = mx.default_device()
     mx.set_default_device(mx.cpu)
     yield
