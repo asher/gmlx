@@ -1671,22 +1671,29 @@ class DeepseekV41Model(PipelineMixin, nn.Module):
         cache entry), else None. A chunk that reaches the end clears the
         arm. Layers past the last kv-source layer then run only the rows
         the layers after them can still reach: the last layer needs the
-        last row, and each layer before it one window more.
-        (ds4 decoder suffix)"""
+        last row, and each layer before it one window more. Once a chunk
+        has run the tail, those layers hold only that, so a later chunk
+        of more than one row runs the tail too, even one that starts in
+        the last window. (ds4 decoder suffix)"""
         end = getattr(entry, "_gmlx_prefill_end", None)
         if end is None:
             return None
         end = int(end)
+        ran = getattr(entry, "_gmlx_prefill_tail_ran", None) == end
         if offset + L >= end:
             entry._gmlx_prefill_end = None
+            entry._gmlx_prefill_tail_ran = None
         hist = (self.args.sliding_window or 0) - 1
         sources = self.args.kv_source_layers
         if (
             fused or B != 1 or hist <= 0 or not sources
-            or offset + L > end or end - 1 - hist <= offset
+            or offset + L > end
+            or (end - 1 - hist <= offset and not (ran and L > 1))
             or not _prefill_tail_on()
         ):
             return None
+        if offset + L < end:
+            entry._gmlx_prefill_tail_ran = end
         return end, max(sources), hist
 
     def _limit_feeder_pass(self, tail, offset, L):
