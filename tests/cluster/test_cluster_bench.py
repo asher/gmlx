@@ -7,6 +7,7 @@ and a request runs the split's forward on a fixed prompt."""
 from __future__ import annotations
 
 import http.server
+import itertools
 import json
 import threading
 import time
@@ -219,7 +220,6 @@ def sse_server():
                                                     "completion_tokens": 3}}):
                 self.wfile.write(f"data: {json.dumps(chunk)}\n\n".encode())
                 self.wfile.flush()
-                time.sleep(0.01)
             self.wfile.write(b"data: [DONE]\n\n")
 
     srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
@@ -234,16 +234,19 @@ def sse_server():
 
 def test_a_request_is_timed_from_its_stream(sse_server):
     url, seen = sse_server
-    api = B.Api(url, "k")
+    ticks = itertools.count()
+    # Each reading of the clock is a quarter second after the last.
+    api = B.Api(url, "k", clock=lambda: next(ticks) * 0.25)
     row = api.complete("tiny", B.prompt_of(40), 3)
     ((path, auth, body),) = seen
     assert path == "/v1/completions" and auth == "Bearer k"
     assert body["stream"] is True and body["max_tokens"] == 3 and body["temperature"] == 0.0
     assert (row["prompt_tokens"], row["completion_tokens"]) == (40, 3)
-    # The first text comes after the empty chunk; two more follow it.
-    assert 0 < row["ttft_s"] < row["wall_s"] and row["decode_s"] >= 0.015
-    assert row["decode_tok_s"] == pytest.approx(2 / row["decode_s"])
-    assert row["prefill_tok_s"] == pytest.approx(40 / row["ttft_s"])
+    # The clock is read at the start, at each of the three texts (the
+    # empty chunk and the usage carry none) and at the end.
+    assert (row["ttft_s"], row["decode_s"], row["wall_s"]) == (0.25, 0.5, 1.0)
+    assert row["decode_tok_s"] == pytest.approx(2 / 0.5)
+    assert row["prefill_tok_s"] == pytest.approx(40 / 0.25)
     with pytest.raises(B.BenchError, match="POST /v1/cluster/pin: HTTP 409: a pin is refused"):
         api.post("/v1/cluster/pin", {"model": "tiny"})
 

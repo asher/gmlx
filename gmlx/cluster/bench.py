@@ -60,10 +60,12 @@ def _said(e: urllib.error.HTTPError) -> str:
 class Api:
     """JSON over HTTP to the gmlx server at ``root``, with its API key."""
 
-    def __init__(self, root: str, key: str | None = None, *, timeout: float = 600.0):
+    def __init__(self, root: str, key: str | None = None, *, timeout: float = 600.0,
+                 clock=time.perf_counter):
         self.root = root.rstrip("/")
         self.key = key
         self.timeout = float(timeout)
+        self.clock = clock
 
     def _open(self, method: str, path: str, body=None):
         headers = {"Content-Type": "application/json"}
@@ -94,7 +96,7 @@ class Api:
         body = {"model": model, "prompt": prompt, "max_tokens": int(max_tokens),
                 "temperature": 0.0, "stream": True,
                 "stream_options": {"include_usage": True}}
-        t0 = time.perf_counter()
+        t0 = self.clock()
         first = last = None
         pieces = 0
         usage: dict = {}
@@ -113,11 +115,11 @@ class Api:
                 if isinstance(obj.get("usage"), dict):
                     usage = obj["usage"]
                 if any(isinstance(c, dict) and c.get("text") for c in obj.get("choices") or ()):
-                    now = time.perf_counter()
+                    now = self.clock()
                     first = now if first is None else first
                     last = now
                     pieces += 1
-        end = time.perf_counter()
+        end = self.clock()
         return request_row(ttft_s=None if first is None else first - t0,
                            decode_s=None if first is None else last - first, wall_s=end - t0,
                            prompt_tokens=usage.get("prompt_tokens"),
