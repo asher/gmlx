@@ -441,7 +441,7 @@ _BEHIND_ONE_BUFFER = env_int("GMLX_SPEC_BEHIND_ONE_BUFFER", -1)
 # the GPU at each of its marks as it is built, one buffer a mark, so the GPU
 # starts on its first layers while the host builds the rest. Same bits.
 # Unset (-1): on where the drafter asks for it (verify_stream in its round
-# levers), else off.
+# levers: the Hy4 and Hy4-flash DFly2 drafters), else off.
 _VERIFY_STREAM = env_int("GMLX_SPEC_VERIFY_STREAM", -1)
 
 

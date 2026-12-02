@@ -54,6 +54,8 @@ adhere to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   batched decode of 2 to 8 streams takes the same faster indexer path.
 - Hy4-flash holds its engram table in memory when the whole model fits: long
   prompts prefill 20 to 38% faster, and decode is about 3% faster.
+- Hy4-flash decodes about 7% faster with its DFly2 drafter and Hy4 3 to 4%
+  faster: a verify built while the GPU waits now runs as it is built.
 - Long prompts prefill faster with speculative decoding on a DFlash, DFly2
   or gemma-4 assistant drafter.
 - Requires mlx-kquant 0.5.16.

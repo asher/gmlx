@@ -544,10 +544,14 @@ class HyV4DFly2Drafter(nn.Module):
         the width the last cut kept (cut_predict, draft_one_buffer: same
         output). The verify goes in one submission at ``verify_marks``
         (verify_one_submit), and the block drafted behind it as one buffer
-        (GMLX_SPEC_BEHIND_ONE_BUFFER). With the confidence cut, the verify
-        also goes ahead of the cut at that width, and the drafter drafts
-        only those rows and scores one more (ahead_draft)."""
-        levers = {"cut_predict", "draft_one_buffer", "verify_one_submit"}
+        (GMLX_SPEC_BEHIND_ONE_BUFFER). A verify the round submits at once
+        goes to the GPU at each mark as it is built (verify_stream: Hy4
+        and Hy4-flash rounds measured faster, same output). With the
+        confidence cut, the verify also goes ahead of the cut at that
+        width, and the drafter drafts only those rows and scores one more
+        (ahead_draft)."""
+        levers = {"cut_predict", "draft_one_buffer", "verify_one_submit",
+                  "verify_stream"}
         if self.draft_rows_cost:
             levers.add("ahead_draft")
         return frozenset(levers)

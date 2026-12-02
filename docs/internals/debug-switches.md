@@ -92,7 +92,7 @@ is already running does not see a variable you export later.
 | `GMLX_SPEC_AHEAD_DRAFT=0` | With AHEAD_PREDICT on, a Hy4 DFly2 drafter drafts every row of its block, not only the rows that verify runs and the confidence of one more. |
 | `GMLX_SPEC_CUT_PREDICT=0` | A deferred cut builds the verify during the draft only after a round that kept every row, not at the last cut's width. On for Hy4 DFly2. |
 | `GMLX_SPEC_DRAFT_ONE_BUFFER=0` | A B=1 draft is submitted under the decode command buffer caps, not as one buffer a submission. On for Hy4 DFly2. Same bits. |
-| `GMLX_SPEC_VERIFY_STREAM=1` | A B=1 one-submit verify that is never dropped goes to the GPU at each of its marks while it is built, not in one submit at the end. Same bits. |
+| `GMLX_SPEC_VERIFY_STREAM=0` | A B=1 one-submit verify goes to the GPU in one submit at the end, not at each mark as it is built. On for Hy4 and Hy4-flash DFly2, `1` for any model. Same bits. |
 | `GMLX_SPEC_BEHIND_ONE_BUFFER=0` | Submit the block a counted round drafts behind its verify under the decode command buffer caps, not as one buffer. Same bits. |
 | `GMLX_SPEC_RETIRE_AFTER_FINAL=0` | Close a B=1 speculative request's round loop and retire its KV into the prompt cache before its last token is sent, not after. |
 | `GMLX_SPEC_STORE_WHEN_IDLE=0` | Store a finished speculative request in the prompt cache at once, not when the worker is idle or the next request's first token is out. |

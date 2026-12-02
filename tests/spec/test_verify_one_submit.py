@@ -214,9 +214,10 @@ def test_the_round_submits_resolve_per_model_and_drafter(monkeypatch):
     verify waits for the row cut; Hy4's goes ahead of it as before (2 on
     the confidence cut, else 1 with the one submission). Every other
     pairing resolves as before: Hy4-flash or Hy4 with a drafter that does
-    not ask, qwen4_exp with a drafter without levers. No drafter streams
-    its verify (GMLX_SPEC_VERIFY_STREAM); 1 streams it on every model that
-    goes as one submission, and those are the models listed here."""
+    not ask, qwen4_exp with a drafter without levers. The two DFly2
+    drafters also stream their verify (GMLX_SPEC_VERIFY_STREAM); 1 streams
+    it on every model that goes as one submission, and those are the
+    models listed here; 0 streams none."""
     import pathlib
 
     import gmlx
@@ -252,7 +253,7 @@ def test_the_round_submits_resolve_per_model_and_drafter(monkeypatch):
 
     flash = flash_lm()
     assert resolve(flash, flash_drafter(flash.args)) == (
-        True, frozenset({1, 2, 4, 8, 16, 32}), 0, True, True, False)
+        True, frozenset({1, 2, 4, 8, 16, 32}), 0, True, True, True)
     # With a confidence cut (full Hy4's ahead_draft, which alone resolves
     # to 2), the drafter's verify_ahead 0 still holds the verify for the
     # cut. The Hy4-flash drafter loads no confidence head today.
@@ -262,20 +263,20 @@ def test_the_round_submits_resolve_per_model_and_drafter(monkeypatch):
     drafter = flash_drafter(flash.args, cls=conf)
     assert "ahead_draft" in drafter.round_levers
     assert resolve(flash, drafter) == (
-        True, frozenset({1, 2, 4, 8, 16, 32}), 0, True, True, False)
+        True, frozenset({1, 2, 4, 8, 16, 32}), 0, True, True, True)
     assert resolve(flash, Plain()) == (
         False, frozenset({1, 12}), 0, False, False, False)
     hy4 = hy4_lm()
     drafter = hy4_drafter(hy4.args)
     assert "ahead_draft" not in drafter.round_levers
     hy4_marks = frozenset({1, 2, 4, 8, 16, 32, 64})
-    assert resolve(hy4, drafter) == (True, hy4_marks, 1, True, True, False)
+    assert resolve(hy4, drafter) == (True, hy4_marks, 1, True, True, True)
     from gmlx.models.hy_v4.dfly2 import HyV4DFly2Drafter
 
     conf = type("Conf", (HyV4DFly2Drafter,), {"draft_rows_cost": True})
     drafter = hy4_drafter(hy4.args, cls=conf)
     assert "ahead_draft" in drafter.round_levers
-    assert resolve(hy4, drafter) == (True, hy4_marks, 2, True, True, False)
+    assert resolve(hy4, drafter) == (True, hy4_marks, 2, True, True, True)
     assert resolve(hy4, Plain()) == (
         False, frozenset({1, 12}), 0, False, False, False)
     q4, _ = q4_lm(True)
