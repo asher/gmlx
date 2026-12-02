@@ -80,12 +80,21 @@ _MET: contextvars.ContextVar[list | None] = contextvars.ContextVar(
 def as_if(extra: dict):
     """The companion searches run in this block, on this thread, list each
     path of ``extra`` in its folder and read its header from the file the
-    path maps to, as :func:`scan_dirs` lists its ``extra``."""
-    token = _AS_IF.set({os.path.abspath(p): src for p, src in (extra or {}).items()})
+    path maps to, as :func:`scan_dirs` lists its ``extra``. A path is
+    known by its folder's real path (:func:`_placed`), so a search that
+    reaches the folder through a link lists it too."""
+    token = _AS_IF.set({_placed(p): src for p, src in (extra or {}).items()})
     try:
         yield
     finally:
         _AS_IF.reset(token)
+
+
+def _placed(path: str) -> str:
+    """``path`` in its folder's real path, with its own name kept: how
+    :func:`as_if` knows a file that is not in its folder yet."""
+    ap = os.path.abspath(os.path.expanduser(path))
+    return os.path.join(os.path.realpath(os.path.dirname(ap)), os.path.basename(ap))
 
 
 @contextlib.contextmanager
@@ -145,7 +154,7 @@ def _names(folder: str, *, looked: bool = True) -> list[str] | None:
         names = None
     extra = _AS_IF.get()
     if extra:
-        here = os.path.abspath(folder)
+        here = os.path.realpath(folder)
         added = [os.path.basename(p) for p in extra if os.path.dirname(p) == here]
         if added:
             names = list(dict.fromkeys((names or []) + added))
@@ -618,7 +627,8 @@ def header_meta(path: str) -> dict | None:
     given path suffices. A path ``as_if`` lists reads from its file,
     uncached; a file that cannot be read is recorded (``recording``)."""
     ap = os.path.abspath(os.path.expanduser(path))
-    src = (_AS_IF.get() or {}).get(ap)
+    extra = _AS_IF.get()
+    src = extra.get(_placed(ap)) if extra else None
     if src is not None:
         try:
             return _meta_of(*_read_header(ap, src))
@@ -1501,7 +1511,7 @@ def embedder_mmproj_beside(path: str) -> str | None:
     extra = _AS_IF.get() or {}
     for name in _names(folder, looked=False) or []:
         fp = os.path.join(folder, name)
-        src = extra.get(fp)
+        src = extra.get(_placed(fp)) if extra else None
         if not name.lower().endswith(".gguf") or fp == ap or not (src or os.path.isfile(fp)):
             continue
         c = classify_gguf(fp, header=src) if src else classify_gguf(fp)

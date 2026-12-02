@@ -887,6 +887,90 @@ def test_a_push_never_changes_a_file_the_load_of_a_named_model_finds(pushing, pa
     assert not (p.folder / name).exists()
 
 
+@pytest.mark.parametrize("named", [False, True], ids=["discovered", "named"])
+@pytest.mark.parametrize("part", ["drafter", "speech companion", "nothing"])
+def test_a_push_into_a_model_folder_reached_through_a_link_is_checked_the_same(
+        pushing, tmp_path, part, named):
+    """model_dirs names the model folder through a link, as a folder on
+    another volume or /tmp on macOS is named, and the push folder is that
+    folder by the same spelling. A second drafter or speech companion
+    pushed beside a discovered or a named model is refused, as when the
+    folder is named by its real path; a push that changes no load is
+    taken."""
+    from gmlx.config import DiscoverSpec, ModelCfg, ServerCfg
+    from gmlx.load import discovery
+
+    p = pushing
+    p.folder.mkdir()
+    link = tmp_path / "models"
+    os.symlink(p.folder, link)
+    kw = {}
+    if part == "drafter":
+        target = _ds4(p.folder / "DeepSeek-V4-Flash-Q4_K_M.gguf")
+        there = _dspark(p.folder / "MTP" / "DeepSeek-V4-Flash-DSpark-Q8_0.gguf", 1)
+        src = _dspark(p.src / "DeepSeek-V4-Flash-DSpark-BF16.gguf", 2)
+        kw = {"speculative": True}
+    else:
+        target = _headed(p.folder / "Granite-Switch-Q4_K_M.gguf", "graniteswitch",
+                         {"graniteswitch.embedding_length": 64})
+        there = _headed(p.folder / "granite-speech-ctc-Q8_0.gguf", "granite-speech5-ctc", seed=1)
+        src = (_gguf(p.src / "Bar-Q8_0.gguf", 3) if part == "nothing" else
+               _headed(p.src / "granite-speech-ctc-BF16.gguf", "granite-speech5-ctc", seed=2))
+    cfg = ServerCfg(model_dirs=[str(link)],
+                    models={"m": ModelCfg(id="m", path=str(link / os.path.basename(target)),
+                                          **kw)} if named else {},
+                    discover=[] if named else [DiscoverSpec()])
+    with discovery.quiet():
+        discovery.merge_discovered(cfg)
+    [mid] = [k for k, m in cfg.models.items()
+             if os.path.realpath(m.path) == os.path.realpath(target)]
+    assert push.push_folder(cfg) == str(link)
+    push.Receiver(p.b.listener, push.push_folder(cfg), 0, model_dirs=cfg.model_dirs,
+                  config=cfg)
+    name = os.path.basename(src)
+    if part == "nothing":
+        assert _send(p, src)["sent"] == os.path.getsize(src)
+        assert (p.folder / name).read_bytes() == Path(src).read_bytes()
+        return
+    with pytest.raises(ClusterRemoteError) as e:
+        _send(p, src)
+    assert (e.value.status, e.value.message) == (Status.E_REFUSED, (
+        f"beta: {name} would change the {part} of the model id {mid} on beta, which is "
+        f"{tilde(os.path.realpath(there))} now, at the next reload or restart; {_STAYS}"
+        f"{name}.part"))
+    assert not (p.folder / name).exists()
+
+
+def test_a_push_beside_the_embeddings_model_reached_through_a_link_keeps_its_projector(
+        pushing, tmp_path):
+    """The embeddings model is named through a link to its folder, the
+    push folder by the same spelling, and pairs with the projector beside
+    it. A second one pushed there, whose name sorts first, would pair in
+    its place: the push is refused, as when the folder is named by its
+    real path."""
+    from gmlx.config import ServerCfg
+
+    p = pushing
+    p.folder.mkdir()
+    link = tmp_path / "models"
+    os.symlink(p.folder, link)
+    _headed(p.folder / "embed.gguf", "gemma-embedding2", {"gemma-embedding2.embedding_length": 64})
+    kv = {"general.type": "mmproj", "clip.has_vision_encoder": 1,
+          "clip.vision.projector_type": "gemma4v", "clip.vision.projection_dim": 64}
+    there = _headed(p.folder / "mmproj-b.gguf", "clip", kv, seed=1)
+    src = _headed(p.src / "mmproj-a.gguf", "clip", kv, seed=2)
+    cfg = ServerCfg(model_dirs=[str(link)], embeddings=str(link / "embed.gguf"))
+    push.Receiver(p.b.listener, push.push_folder(cfg), 0, model_dirs=cfg.model_dirs,
+                  config=cfg)
+    with pytest.raises(ClusterRemoteError) as e:
+        _send(p, src)
+    assert (e.value.status, e.value.message) == (Status.E_REFUSED, (
+        f"beta: mmproj-a.gguf would change the mmproj of the embeddings model on beta, which "
+        f"is {tilde(os.path.realpath(there))} now, at the next reload or restart; {_STAYS}"
+        "mmproj-a.gguf.part"))
+    assert not (p.folder / "mmproj-a.gguf").exists()
+
+
 # What each state names: from its model folder, or a model folder whole.
 _UNREAD = {"a model folder it cannot read": (None, "Permission denied"),
            "a subfolder it cannot read": ("m2/sub", "Permission denied"),
