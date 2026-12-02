@@ -1075,7 +1075,7 @@ class Hosting:
     # LOAD and UNLOAD.
 
     def _load(self, s, req: Frame) -> Frame:
-        identity, name, start, end, kv_bytes = _load_meta(req.meta or {})
+        identity, name, start, end, kv_bytes, settings = _load_meta(req.meta or {})
         link = self._link(s)
         for mid, entry in link.models.items():
             spec = entry.segment.spec
@@ -1100,6 +1100,7 @@ class Hosting:
         if coordinates is not None:
             raise SegmentOpError(Status.E_COORDINATOR, coordinates)
         spec = _spec(path, identity, start, end, kv_bytes)
+        _check_settings(settings, spec.model_type)
         entry = self._acquire(s, req, spec)
         try:
             mid = link.next_model
@@ -1407,14 +1408,32 @@ def _handles(req: Frame, meta: dict) -> list[int]:
     return out
 
 
-def _load_meta(meta: dict) -> tuple[str, str, int, int, int]:
+def _load_meta(meta: dict) -> tuple[str, str, int, int, int, dict]:
     identity, name = meta.get("identity"), meta.get("file")
     if not isinstance(identity, str) or not _HEX64.fullmatch(identity):
         raise SegmentOpError(Status.E_PROTO, "LOAD names the identity of a GGUF")
     if not isinstance(name, str) or not name:
         raise SegmentOpError(Status.E_PROTO, "LOAD names a file")
+    settings = meta.get("settings", {})
+    if not isinstance(settings, dict) or not all(
+            isinstance(k, str) and isinstance(v, str) for k, v in settings.items()):
+        raise SegmentOpError(Status.E_PROTO, "LOAD's settings map names to strings")
     start, end, kv = _int(meta, "start"), _int(meta, "end"), _int(meta, "kv_bytes")
-    return identity, name, start, end, kv
+    return identity, name, start, end, kv, settings
+
+
+def _check_settings(theirs: dict, model_type: str) -> None:
+    """Refuse a LOAD whose coordinator's settings for ``model_type`` differ
+    from this Mac's own, naming both."""
+    from .contract import adapter_for
+
+    adapter = adapter_for(model_type)
+    mine = adapter.settings() if adapter is not None else {}
+    for k in sorted(set(mine) | set(theirs)):
+        if mine.get(k) != theirs.get(k):
+            raise SegmentOpError(Status.E_REFUSED, (
+                f"{k} is {theirs.get(k, 'unset')} on the coordinator and "
+                f"{mine.get(k, 'unset')} on this Mac"))
 
 
 def _spec(path: str, identity: str, start: int, end: int, kv_bytes: int) -> SegmentSpec:

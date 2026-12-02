@@ -56,15 +56,18 @@ _CARRY = _FLOATS + (protocol.Dtype.INT32, protocol.Dtype.INT64, protocol.Dtype.U
 
 
 def load(link, *, identity: str, file: str, start: int, end: int, kv_bytes: int,
-         on_continue=None) -> "Hop":
+         settings: dict | None = None, on_continue=None) -> "Hop":
     """Load layers ``[start, end)`` of the GGUF of ``identity``, which the
     follower finds by its basename ``file``, on ``link``'s follower with
-    ``kv_bytes`` of KV room, and return its hop. Raises what the LOAD
-    raises; a reply for another range closes the link."""
-    reply = link.request(Op.LOAD, meta={"identity": identity, "file": file,
-                                        "start": int(start), "end": int(end),
-                                        "kv_bytes": int(kv_bytes)},
-                         on_continue=on_continue)
+    ``kv_bytes`` of KV room, and return its hop. ``settings`` are the
+    family's settings here (``SegmentAdapter.settings``), which the
+    follower's own must match. Raises what the LOAD raises; a reply for
+    another range closes the link."""
+    meta = {"identity": identity, "file": file, "start": int(start), "end": int(end),
+            "kv_bytes": int(kv_bytes)}
+    if settings:
+        meta["settings"] = {str(k): str(v) for k, v in settings.items()}
+    reply = link.request(Op.LOAD, meta=meta, on_continue=on_continue)
     meta = reply.meta or {}
     if not reply.model or (meta.get("start"), meta.get("end")) != (int(start), int(end)):
         link.close("a LOAD reply for another range")

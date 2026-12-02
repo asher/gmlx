@@ -112,7 +112,7 @@ def split_env(nodes, make_node, monkeypatch):
             hosting = Hosting(f.listener, pool, lambda ident, name: "/nonexistent/fake.gguf")
             link = a.link_to(f)
             hops.append(hop.load(link, identity=IDENT, file="fake.gguf", start=s, end=e,
-                                 kv_bytes=1 << 20))
+                                 kv_bytes=1 << 20, settings=adapter.settings()))
             parts.append(SimpleNamespace(link=link, pool=pool, hosting=hosting, b=f))
         head = _as(copy(ref, fam), dt)
         adapter.prune(head, Segment(0, cuts[0], n))
@@ -199,6 +199,28 @@ def test_a_kimi_k3_follower_sends_back_only_the_bank_entries_it_made(split_env, 
     row = CONFIGS["kimi_k3"]["hidden_size"] * 4
     assert _token_bytes(env) == [(2 * row, 2 * row), (3 * row, 2 * row)]
     _same(_join_filter(env.ref), _join_filter(env.head), "batch")
+
+
+def test_a_kimi_k3_follower_whose_attnres_setting_differs_refuses_the_load(
+        split_env, nodes, monkeypatch):
+    """The coordinator mixes the residual bank and the follower was started
+    with GMLX_KIMI_ATTNRES=0: its LOAD is refused, naming both values."""
+    from gmlx.cluster.errors import ClusterRemoteError, Status
+    from gmlx.models import kimi_k3
+
+    env = split_env("kimi_k3", _cuts("kimi_k3")[0], mx.float32)
+    theirs = contract.adapter_for("kimi_k3").settings()
+    monkeypatch.setattr(kimi_k3, "_ATTNRES", False)
+    seg = env.split.hops[0]
+    link = nodes[0].link_to(env.b)
+    try:
+        with pytest.raises(ClusterRemoteError) as e:
+            hop.load(link, identity=IDENT, file="fake.gguf", start=seg.start, end=seg.end,
+                     kv_bytes=1 << 20, settings=theirs)
+        assert e.value.status == Status.E_REFUSED
+        assert "GMLX_KIMI_ATTNRES is 1 on the coordinator and 0 on this Mac" in str(e.value)
+    finally:
+        link.bye()
 
 
 @pytest.mark.parametrize("shape", sorted(GEMMA4_SHAPES))

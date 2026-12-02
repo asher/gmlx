@@ -155,6 +155,12 @@ class SegmentAdapter:
                                  f"{'width and stream count' if wide else 'width'}")
         return width, streams
 
+    def settings(self) -> dict[str, str]:
+        """The settings of this process that change the family's forward,
+        by name, as their effective values. The coordinator sends its own
+        in LOAD, and a follower whose own differ refuses it."""
+        return {}
+
     def make_cache(self, owner, start, end) -> list:
         raise NotImplementedError
 

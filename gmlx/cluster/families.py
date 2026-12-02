@@ -500,6 +500,12 @@ class _KimiK3Loop(_HybridLoop):
         return ClusterSpec(n_layers=n, cuts=cuts, min_head_layers=self.min_head_layers,
                            carry_roles=("bank",))
 
+    def settings(self) -> dict[str, str]:
+        # Read once at import, in each process: both ends must mix alike.
+        from gmlx.models import kimi_k3
+
+        return {"GMLX_KIMI_ATTNRES": "1" if kimi_k3._ATTNRES else "0"}
+
     def mask(self, mod, trunk, kind, h, c):
         if kind == FULL:
             return mod.create_attention_mask(h, c, return_array=True)

@@ -454,6 +454,20 @@ def test_a_mac_whose_load_fails_any_way_is_left_out(macs, short, monkeypatch, ca
     assert "beta is left out: the reply could not be read" in line, line
 
 
+def test_a_split_carries_the_coordinators_settings_in_each_load(macs, short, monkeypatch):
+    """For a family whose forward a process setting changes, each LOAD
+    carries the coordinator's value, which the follower checks against its
+    own: alike, the model splits."""
+    from gmlx.cluster import contract
+
+    m = macs
+    monkeypatch.setattr(contract.adapter_for("llama"), "settings",
+                        lambda: {"GMLX_TEST_SETTING": "1"})
+    entry = m.alpha.acquire(m.path, Spec(cluster=PINNED))
+    assert entry.split is not None and entry.split.plan.nodes == ("alpha", "beta")
+    _split_runs_whole(m, entry)
+
+
 def test_the_make_of_a_split_spends_none_of_the_loads_deadline(macs, streams, monkeypatch):
     """A MoE whose keep check fails makes its split between two builds:
     the second build's waits get the deadline the make left them."""

@@ -528,17 +528,21 @@ class Splits:
         parallel. None when every one loaded, with the hops on ``prep``;
         else ``(peer, error)`` of the first that failed, with every hop
         that loaded unloaded and every link closed."""
+        from .contract import adapter_for
         from .hop import load
 
         remote = plan.placements[1:]
         out: list = [None] * len(remote)
         errors: list = [None] * len(remote)
         name = os.path.basename(prep.model_path)
+        adapter = adapter_for(prep.priced.facts["model_type"])
+        settings = adapter.settings() if adapter is not None else {}
 
         def one(i, p):
             try:
                 out[i] = load(links[p.node], identity=prep.identity, file=name,
-                              start=p.start, end=p.end, kv_bytes=int(p.kv_bytes))
+                              start=p.start, end=p.end, kv_bytes=int(p.kv_bytes),
+                              settings=settings)
             except Exception as e:  # noqa: BLE001 - that Mac is left out of the plan
                 errors[i] = e
         threads = [threading.Thread(target=one, args=(i, p), daemon=True,
