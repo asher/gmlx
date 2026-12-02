@@ -272,12 +272,21 @@ def _check_pin(model: str, path: str, rm, pins) -> None:
     from .prepare import kept_here
     from .segment import split
 
-    why, _drop_vision = kept_here(rm, env_for(rm), "always")
+    why, drop_vision = kept_here(rm, env_for(rm), "always", path)
     if why is not None:
         raise Refused(f"a pin cannot split {model}: {why} keeps it on one Mac; remove that "
                       "setting first")
+    mmproj = None if drop_vision else getattr(rm, "mmproj", None)
     try:
-        _model_type, spec = model_spec(path)
+        if mmproj:
+            from .vision import spec_of, vision_split
+
+            vision = vision_split(path, str(mmproj))
+            if vision is None:
+                raise ClusterRefusal(f"no split keeps the vision of {os.path.basename(mmproj)}")
+            _model_type, spec = spec_of(vision)
+        else:
+            _model_type, spec = model_spec(path)
     except ClusterRefusal as e:
         raise Refused(f"a pin cannot split {model}: {e}") from None
     if not spec.cuts:

@@ -120,7 +120,8 @@ class SegmentSpec:
     identity ``identity``, whose layers read ``weight_bytes``, and the
     ``kv_bytes`` of KV room the LOAD names. The pool prices it at the two
     summed. ``loader(spec)`` returns ``(model, adapter)``; None reads the
-    GGUF."""
+    GGUF. ``vlm``, the LOAD's (``gmlx.cluster.vision``), makes the layers
+    those of a container's language model, built from its config."""
 
     path: str
     identity: str
@@ -130,6 +131,12 @@ class SegmentSpec:
     kv_bytes: int
     progress: Progress = field(default_factory=Progress)
     loader: Callable[["SegmentSpec"], tuple] | None = None
+    vlm: dict | None = None
+
+    @property
+    def kind(self) -> str | None:
+        """The container type of a VLM's layers, None for a text model's."""
+        return None if self.vlm is None else self.vlm["model_type"]
 
     @property
     def start(self) -> int:
@@ -350,6 +357,15 @@ class SegmentHost:
         from .contract import adapter_for
 
         t0 = time.monotonic()
+        if spec.vlm is not None:
+            from gmlx.load.vlm import load_vlm_segment
+
+            self.model, self.adapter = load_vlm_segment(
+                spec.path, spec.vlm["config"], spec.segment, on_read=spec.progress.add)
+            _log.info("cluster: layers %d-%d of the %s language model of %s loaded in %.2f s",
+                      spec.start, spec.end, spec.kind, os.path.basename(spec.path),
+                      time.monotonic() - t0)
+            return
         model, config, _tok = load_model(spec.path, segment=spec.segment,
                                          on_read=spec.progress.add)
         # The LOAD's CONTINUE frames show no progress while the count
@@ -1035,10 +1051,12 @@ class Hosting:
 
     def _load(self, s, req: Frame) -> Frame:
         identity, name, start, end, kv_bytes = _load_meta(req.meta or {})
+        vlm = _vlm_meta(req.meta or {})
+        kind = None if vlm is None else vlm["model_type"]
         link = self._link(s)
         for mid, entry in link.models.items():
             spec = entry.segment.spec
-            if (spec.identity, spec.start, spec.end) != (identity, start, end):
+            if (spec.identity, spec.start, spec.end, spec.kind) != (identity, start, end, kind):
                 # A session's end frees every segment of its link: one link
                 # carries one split model's range.
                 raise SegmentOpError(Status.E_PROTO, (
@@ -1058,7 +1076,7 @@ class Hosting:
         coordinates = self._coordinates(s, identity, path)
         if coordinates is not None:
             raise SegmentOpError(Status.E_COORDINATOR, coordinates)
-        spec = _spec(path, identity, start, end, kv_bytes)
+        spec = _spec(path, identity, start, end, kv_bytes, vlm=vlm)
         entry = self._acquire(s, req, spec)
         try:
             mid = link.next_model
@@ -1121,9 +1139,11 @@ class Hosting:
 
         def run() -> None:
             try:
+                # A VLM's layers are another model than the text model's
+                # of the same range: they key apart.
+                extra = (spec.start, spec.end) + (() if spec.kind is None else (spec.kind,))
                 box["entry"] = self.pool.acquire(
-                    spec.path, None, SEGMENT_KIND, cache_key_extra=(spec.start, spec.end),
-                    build_spec=spec)
+                    spec.path, None, SEGMENT_KIND, cache_key_extra=extra, build_spec=spec)
             except BaseException as e:  # noqa: BLE001 - to the LOAD
                 box["error"] = e
             finally:
@@ -1376,24 +1396,54 @@ def _load_meta(meta: dict) -> tuple[str, str, int, int, int]:
     return identity, name, start, end, kv
 
 
-def _spec(path: str, identity: str, start: int, end: int, kv_bytes: int) -> SegmentSpec:
+def _vlm_meta(meta: dict) -> dict | None:
+    """A LOAD's ``vlm``: the container type, which a split covers, and its
+    config, or None for a text model's layers."""
+    from .vision import COVERED
+
+    vlm = meta.get("vlm")
+    if vlm is None:
+        return None
+    kind = vlm.get("model_type") if isinstance(vlm, dict) else None
+    config = vlm.get("config") if isinstance(vlm, dict) else None
+    if not isinstance(kind, str) or not isinstance(config, dict) \
+            or config.get("model_type") != kind:
+        raise SegmentOpError(Status.E_PROTO, "a LOAD's vlm names a model type and its config")
+    if kind not in COVERED:
+        raise SegmentOpError(Status.E_REFUSED, f"a {kind} model is not split with its mmproj")
+    return {"model_type": kind, "config": config}
+
+
+def _spec(path: str, identity: str, start: int, end: int, kv_bytes: int, *,
+          vlm: dict | None = None) -> SegmentSpec:
     """The spec of layers ``[start, end)`` of the GGUF at ``path``, from its
-    headers. A range that is no segment of it, or one that holds layer 0,
-    which stays on the coordinator, is refused."""
+    headers, or with ``vlm`` of the language model its config builds. A
+    range that is no segment of it, or one that holds layer 0, which stays
+    on the coordinator, is refused."""
     from gmlx.commands.tool_preflight import _shards
 
     from .placement import model_spec
     from .segment import held_bytes
 
     try:
-        model_type, cspec = model_spec(path)
+        if vlm is not None:
+            from .vision import VisionSplit, spec_of
+
+            try:
+                model_type, cspec = spec_of(VisionSplit("", vlm["model_type"], vlm["config"]))
+            except (KeyError, TypeError, AttributeError) as e:
+                raise ValueError(f"the {vlm['model_type']} config of the LOAD does not "
+                                 f"build: {e!r}") from None
+        else:
+            model_type, cspec = model_spec(path)
         seg = Segment.of(cspec, start, end)
     except (ClusterRefusal, ValueError) as e:
         raise SegmentOpError(Status.E_REFUSED, str(e)) from None
     if seg.on_coordinator:
         raise SegmentOpError(Status.E_REFUSED, "layer 0 stays on the coordinator")
     return SegmentSpec(path=path, identity=identity, segment=seg, model_type=model_type,
-                       weight_bytes=held_bytes(_shards(path), seg), kv_bytes=kv_bytes)
+                       weight_bytes=held_bytes(_shards(path), seg), kv_bytes=kv_bytes,
+                       vlm=vlm)
 
 
 def _refusal(error: BaseException, spec: SegmentSpec) -> SegmentOpError:

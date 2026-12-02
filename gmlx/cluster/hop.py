@@ -53,15 +53,18 @@ _FLOATS = (protocol.Dtype.FLOAT16, protocol.Dtype.FLOAT32, protocol.Dtype.BFLOAT
 
 
 def load(link, *, identity: str, file: str, start: int, end: int, kv_bytes: int,
-         on_continue=None) -> "Hop":
+         on_continue=None, vlm: dict | None = None) -> "Hop":
     """Load layers ``[start, end)`` of the GGUF of ``identity``, which the
     follower finds by its basename ``file``, on ``link``'s follower with
-    ``kv_bytes`` of KV room, and return its hop. Raises what the LOAD
-    raises; a reply for another range closes the link."""
-    reply = link.request(Op.LOAD, meta={"identity": identity, "file": file,
-                                        "start": int(start), "end": int(end),
-                                        "kv_bytes": int(kv_bytes)},
-                         on_continue=on_continue)
+    ``kv_bytes`` of KV room, and return its hop. ``vlm``
+    (``gmlx.cluster.vision.VisionSplit.load_meta``) names the container
+    whose language model the layers belong to, and its config. Raises
+    what the LOAD raises; a reply for another range closes the link."""
+    req = {"identity": identity, "file": file, "start": int(start), "end": int(end),
+           "kv_bytes": int(kv_bytes)}
+    if vlm is not None:
+        req["vlm"] = vlm
+    reply = link.request(Op.LOAD, meta=req, on_continue=on_continue)
     meta = reply.meta or {}
     if not reply.model or (meta.get("start"), meta.get("end")) != (int(start), int(end)):
         link.close("a LOAD reply for another range")

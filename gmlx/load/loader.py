@@ -856,6 +856,11 @@ def segment_source_key(paths, segment) -> tuple:
     return (*(weights_source_key(*paths) or ()), ("layers", segment.start, segment.end))
 
 
+def source_key_paths(source_key: tuple | None) -> list[str]:
+    """The file paths of a weights source key, without a segment's range."""
+    return [p for p in source_key or () if isinstance(p, str)]
+
+
 def _warm_mmap_residency(
     model, *, log=print, paths: list[str] | None = None,
     batch_bytes: int = 4 << 30, threshold_bytes: int | None = None,
@@ -899,7 +904,7 @@ def _warm_mmap_residency(
                                           untracked_table_array_ids,
                                           warm_touch_exclusions)
 
-    _paths = list(paths or source_key or ())
+    _paths = list(paths or source_key_paths(source_key))
     # A table the load mapped outside MLX's tracker is never wired and in
     # no MLX count: neither touched here nor registered below.
     untracked_tables = mark_untracked_tables(model, _paths)
@@ -1424,6 +1429,7 @@ def _install_and_load(
     hadamard: dict | None = None,
     act_dtype: mx.Dtype | None = None,
     text_patches: bool = True,
+    before_load=None,
 ) -> None:
     """Sanitize -> de-interleave native-fp -> swap kquant leaves -> cast -> load.
 
@@ -1462,7 +1468,9 @@ def _install_and_load(
     ``act_dtype``: the dtype the float cast targets, default
     ``activation_dtype()``. ``text_patches=False`` skips the text-model
     installs of ``_install_text_patches`` for a model that is not a text
-    model. The kquant swap still runs.
+    model. The kquant swap still runs. ``before_load``, when given, runs
+    after the installs and before the weights load: a segment of a split
+    model prunes the modules it does not hold there.
     """
     loadlog.stage("loading weights")
     if active_before is None:
@@ -1528,6 +1536,8 @@ def _install_and_load(
 
     if text_patches:
         _install_text_patches(model, log)
+    if before_load is not None:
+        before_load()
 
     # 7. partition by what the constructed model actually defines + load.
     model.eval()
@@ -1584,7 +1594,7 @@ def _install_and_load(
     from . import expert_store
 
     expert_store.build_at_load(model, drop=(loadable, hf_weights),
-                                paths=source_key)
+                                paths=source_key_paths(source_key) or None)
     _warm_mmap_residency(model, log=log, active_before=active_before,
                          source_key=source_key)
 

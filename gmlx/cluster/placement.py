@@ -25,6 +25,7 @@ the same plan. :func:`plan_for` prices a GGUF and plans it.
 from __future__ import annotations
 
 import itertools
+import os
 from dataclasses import dataclass, field, replace
 from typing import Mapping, Sequence
 
@@ -582,9 +583,11 @@ class Priced:
 
 
 def price_for(gguf_path: str, *, ctx: int | None = None, width: int | None = None,
-              env: dict | None = None) -> Priced:
+              env: dict | None = None, vision=None) -> Priced:
     """Price ``gguf_path`` for a plan. ``ctx`` defaults to the model's
-    context, ``width`` to 1."""
+    context, ``width`` to 1. ``vision`` (``gmlx.cluster.vision.VisionSplit``)
+    prices the split of the container's language model: its spec, and the
+    mmproj's bytes on the coordinator beside the embedding and the head."""
     from gmlx.serve import capacity
 
     from .errors import ClusterRefusal
@@ -596,7 +599,12 @@ def price_for(gguf_path: str, *, ctx: int | None = None, width: int | None = Non
         ctx = capacity.effective_context_length(gguf_path) or 4096
     facts: dict = {"path": gguf_path, "model_type": (cfg or {}).get("model_type")}
     try:
-        model_type, spec = model_spec(gguf_path, cfg)
+        if vision is not None:
+            from .vision import spec_of
+
+            model_type, spec = spec_of(vision)
+        else:
+            model_type, spec = model_spec(gguf_path, cfg)
     except ClusterRefusal as e:
         layers = (cfg or {}).get("num_hidden_layers")
         if not isinstance(layers, int) or layers <= 0:
@@ -608,6 +616,11 @@ def price_for(gguf_path: str, *, ctx: int | None = None, width: int | None = Non
         return Priced(facts, spec, costs, int(ctx), width, refusal=str(e))
     facts.update(model_type=model_type, n_layers=spec.n_layers, cuts=list(spec.cuts))
     costs = layer_costs_of(gguf_path, spec, ctx=int(ctx), width=width, env=env, priced=priced)
+    if vision is not None:
+        from .vision import mmproj_bytes
+
+        facts["mmproj"] = os.path.basename(vision.mmproj)
+        costs = replace(costs, head_bytes=costs.head_bytes + mmproj_bytes(vision.mmproj))
     return Priced(facts, spec, costs, int(ctx), width)
 
 

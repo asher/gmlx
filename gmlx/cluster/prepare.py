@@ -77,11 +77,14 @@ def split_env(env, spec) -> dict:
     return out
 
 
-def kept_here(spec, env, policy: str) -> tuple[str | None, bool]:
+def kept_here(spec, env, policy: str, model_path=None) -> tuple[str | None, bool]:
     """``(setting, drop_vision)``: the setting of ``spec`` that keeps the
     model on one Mac, or None, and whether the split drops an mmproj the
     folder scan paired, which ``always`` does. ``env`` is the build's env
-    window."""
+    window. An mmproj whose family a split covers
+    (``gmlx.cluster.vision``) keeps nothing here: its tower runs on the
+    coordinator. That reads the headers of ``model_path`` and the mmproj;
+    with no ``model_path`` every mmproj is taken as one no split covers."""
     env = env or {}
     if getattr(spec, "stream", None) is not None:
         return f"stream: {spec.stream}", False
@@ -94,7 +97,12 @@ def kept_here(spec, env, policy: str) -> tuple[str | None, bool]:
         return "kv_bits" if env.get("KV_BITS") else "kv_quant_scheme", False
     if getattr(spec, "asr", None):
         return "asr", False
-    if getattr(spec, "mmproj", None):
+    mmproj = getattr(spec, "mmproj", None)
+    if mmproj:
+        from .vision import splits_with
+
+        if model_path is not None and splits_with(str(model_path), str(mmproj)):
+            return None, False
         if not getattr(spec, "mmproj_paired", False):
             return "mmproj", False
         if policy != "always":
@@ -137,6 +145,10 @@ class Prepared:
     # The split the load installed, and whether the pool's entry took it.
     split: object = None
     taken: bool = False
+    # The mmproj the split keeps on this Mac, and once priced, its
+    # container's type and config (gmlx.cluster.vision.VisionSplit).
+    mmproj: str | None = None
+    vision: object = None
 
     @property
     def ready(self) -> bool:
@@ -164,11 +176,18 @@ class Prepared:
 
     def install(self, model):
         """Install the split on ``model``, loaded with :meth:`segment`:
-        the ``Split`` the pool's entry keeps."""
+        the ``Split`` the pool's entry keeps. A split with vision installs
+        on the container's language model."""
         from . import coordinator
         from .contract import adapter_for
 
-        adapter = adapter_for(self.priced.facts["model_type"])
+        if self.vision is not None:
+            from .vision import owner_of, vision_adapter
+
+            model = owner_of(model, self.vision.model_type)
+            adapter = vision_adapter(self.vision.model_type, self.vision.config)
+        else:
+            adapter = adapter_for(self.priced.facts["model_type"])
         if adapter is None:
             raise ClusterRefusal(f"{os.path.basename(self.model_path)} has no cluster adapter")
         self.split = coordinator.install(model, adapter, self.plan, self.hops)
@@ -243,7 +262,7 @@ class Splits:
         pinned = self.pinned(model_path)
         if pinned is not None:
             policy = "always"
-        why, drop_vision = kept_here(spec, env, policy)
+        why, drop_vision = kept_here(spec, env, policy, model_path)
         if why is not None:
             if policy == "always":
                 raise ClusterRefusal(
@@ -252,9 +271,11 @@ class Splits:
             self._say_once(model_path, why, f"cluster: {os.path.basename(model_path)} "
                            f"stays on this Mac if it does not fit: {why} keeps it on one Mac")
             return None
+        mmproj = getattr(spec, "mmproj", None)
         prep = Prepared(self, str(model_path), policy,
                         pinned if pinned is not None else Pins.of(setting), setting,
-                        drop_vision=drop_vision, env=split_env(env, spec))
+                        drop_vision=drop_vision, env=split_env(env, spec),
+                        mmproj=None if drop_vision or not mmproj else str(mmproj))
         if policy == "always":
             try:
                 self.make(prep, None)
@@ -389,9 +410,16 @@ class Splits:
         try:
             if prep.priced is None:
                 s = prep.setting
+                if prep.mmproj is not None and prep.vision is None:
+                    from .vision import vision_split
+
+                    prep.vision = vision_split(prep.model_path, prep.mmproj)
+                    if prep.vision is None:
+                        raise ClusterRefusal(f"no split keeps the vision of "
+                                             f"{os.path.basename(prep.mmproj)}")
                 prep.priced = placement.price_for(prep.model_path, ctx=getattr(s, "ctx", None),
                                                   width=getattr(s, "width", None),
-                                                  env=prep.env)
+                                                  env=prep.env, vision=prep.vision)
             if prep.priced.refusal is not None:
                 prep.declined = prep.priced.refusal
             else:
@@ -534,11 +562,12 @@ class Splits:
         out: list = [None] * len(remote)
         errors: list = [None] * len(remote)
         name = os.path.basename(prep.model_path)
+        vlm = prep.vision.load_meta() if prep.vision is not None else None
 
         def one(i, p):
             try:
                 out[i] = load(links[p.node], identity=prep.identity, file=name,
-                              start=p.start, end=p.end, kv_bytes=int(p.kv_bytes))
+                              start=p.start, end=p.end, kv_bytes=int(p.kv_bytes), vlm=vlm)
             except Exception as e:  # noqa: BLE001 - that Mac is left out of the plan
                 errors[i] = e
         threads = [threading.Thread(target=one, args=(i, p), daemon=True,

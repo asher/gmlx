@@ -83,7 +83,8 @@ def split_env(nodes, monkeypatch):
             adapter.prune(t, Segment(cut, n, n))
             return t
 
-        def spec(path, identity, start, end, kv):
+        def spec(path, identity, start, end, kv, *, vlm=None):
+            assert vlm is None
             return SegmentSpec(path=path, identity=identity, segment=Segment(start, end, n),
                                model_type=fam, weight_bytes=1 << 20, kv_bytes=kv,
                                loader=lambda s: (tail(), adapter))
