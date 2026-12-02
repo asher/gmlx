@@ -526,9 +526,10 @@ def test_the_sweep_runs_the_planners_cut_and_five_more_over_the_cuts_that_fit():
 def stream(request):
     """A server whose /v1/completions stream is ``request.param``: 'error'
     sends a text then an error event, 'drop' a text then closes without the
-    last chunk, 'junk' a line that is not JSON, 'slow' nothing for a
-    second."""
+    last chunk, 'junk' a line that is not JSON, 'slow' nothing until the
+    test ends."""
     mode = request.param
+    release = threading.Event()
 
     class Handler(http.server.BaseHTTPRequestHandler):
         protocol_version = "HTTP/1.1"
@@ -549,7 +550,9 @@ def stream(request):
                 self.wfile.flush()
 
             if mode == "slow":
-                time.sleep(1.0)
+                release.wait(60)
+                self.close_connection = True
+                return
             chunk('data: {"choices": [{"text": "a"}]}\n\n')
             if mode == "error":
                 chunk('data: {"error": {"message": "the link broke"}}\n\n')
@@ -566,6 +569,7 @@ def stream(request):
     try:
         yield f"http://127.0.0.1:{srv.server_address[1]}"
     finally:
+        release.set()
         srv.shutdown()
         srv.server_close()
 

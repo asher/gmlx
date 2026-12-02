@@ -1054,7 +1054,7 @@ models:
 | <a id="clustersplit"></a>`split` | `auto` | The default of every model's `cluster` key |
 | <a id="clusteroptimize"></a>`optimize` | `balanced` | What a split model's cuts favor, from its profile's times: `decode` for the fastest tokens, `prefill` for the fastest prompts, `balanced` for both |
 | <a id="clusterprefill_weight"></a>`prefill_weight` | `0.5` | The share of prompt time in `balanced`, from `0`, as `decode`, to `1`, as `prefill` |
-| <a id="clusterlearn"></a>`learn` | `true` | Save the times a split model's requests measured to its profile when it unloads, for its next load to plan from. `false` keeps each profile as it is ([Tune a split](cluster.md#tune-a-split)). |
+| <a id="clusterlearn"></a>`learn` | `true` | Save the times a split model's requests measured to its profile when it unloads. `false` keeps each profile as it is ([Tune a split](cluster.md#tune-a-split)). |
 | <a id="clusterreserve_gb"></a>`reserve_gb` | `0` | Memory this Mac keeps back from what it offers to the other Macs |
 | <a id="clustertimeout_s"></a>`timeout_s` | `60` | Seconds a cache request may take, and seconds without progress before a model load or file transfer fails |
 | <a id="clusterforward_timeout_s"></a>`forward_timeout_s` | `300` | Most seconds one forward pass on another Mac may take |

@@ -1885,7 +1885,7 @@ model. It exits with status 1 when the old pin could not be put back
 | `--cuts LIST` | The planner's cut and up to 5 more, spread over the cuts that fit | The cuts of one arm, such as `40` or `30,60`. Repeat the flag for more arms. With `--sweep prefill-step`, the one placement every arm runs at. |
 | `--steps LIST` | `256,512,1024,2048` | Each arm's prompt tokens, for `--sweep prefill-step`. A prompt up to [`prefill_step_size`](config.md#serverprefill_step_size) is one chunk. |
 | `--prompt-tokens N` | `512` | About how many tokens each prompt of a cut sweep has. |
-| `--max-tokens N` | `64` | Most tokens each request generates. A request ends sooner at the end of its text unless the server runs with `--ignore-eos`; the results hold each request's count. |
+| `--max-tokens N` | `64` | Most tokens each request generates. A request ends sooner at its text's end unless the server runs with `--ignore-eos`; the results hold each count. |
 | `--repeat N` | `3` | Timed requests per arm, and checks of each paired Mac's round trip. |
 | `--out FILE` | None | Write the results as JSON, with the top level of `bench/serve-bench.py`: `meta`, `config`, `models` and `results`. |
 | `--save-profile` | Off | Save the measured times as the model's profile, which the planner reads at its next load. |
