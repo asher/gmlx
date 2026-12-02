@@ -839,15 +839,23 @@ def _write_dflash(path, args, config, arrays, q8=(), extra=None):
     w.close()
 
 
-def test_the_loader_builds_binds_and_drafts_from_a_dflash_gguf(tmp_path):
+def test_the_loader_builds_binds_and_drafts_from_a_dflash_gguf(
+        tmp_path, monkeypatch):
     import gguf
 
     from gmlx.load.arch_table import dflash_container
+    from gmlx.load.dtypes import activation_dtype
+    from gmlx.models.hy_v4_flash import row_kernels
     from gmlx.spec.mtp_load import (
         _assistant_kind,
         _dflash2_row_floor,
         _load_assistant_drafter,
     )
+
+    # The drafter's gate widths are built at load, for the target's rows.
+    warmed = []
+    monkeypatch.setattr(row_kernels, "warm_router_rows",
+                        lambda model, dtype: warmed.append((model, dtype)))
 
     # A latent of 32 lets kv_b go out as Q8_0 rows, as the released file's.
     lm = _lm(kv_lora_rank=32)
@@ -867,6 +875,7 @@ def test_the_loader_builds_binds_and_drafts_from_a_dflash_gguf(tmp_path):
         str(path), target, text_config, zero_copy=False,
         log=lambda *a, **k: None)
     assert isinstance(drafter, HyV4FlashDFly2Drafter)
+    assert warmed == [(drafter, activation_dtype("hy_v4_flash"))]
     assert drafter.config.kv_layers == READS
     assert drafter.config.num_heads == config.num_heads
     assert drafter.config.correction_size == config.correction_size

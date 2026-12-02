@@ -2161,6 +2161,18 @@ def load_model(
                 f"[warm] {n_warm} dsa indexer kernel pipelines compiled "
                 f"({time.perf_counter() - t_warm:.2f}s)"
             )
+    if config.get("model_type") in ("hy_v4", "hy_v4_vl", "hy_v4_flash",
+                                    "hy_v4_flash_vl"):
+        # Each width of a verify block is its own router kernel.
+        from gmlx.models.hy_v4_flash.row_kernels import warm_router_rows
+
+        t_warm = time.perf_counter()
+        n_warm = warm_router_rows(model, act_dtype)
+        if n_warm:
+            _log(
+                f"[warm] {n_warm} router rows kernels compiled "
+                f"({time.perf_counter() - t_warm:.2f}s)"
+            )
 
     # 8. tokenizer (synthesized from GGUF metadata), wrapped with the full EOS
     #    set so generation stops on turn-end tokens (e.g. gemma-4 <turn|>).

@@ -169,26 +169,103 @@ def test_picked_rows_are_the_ops_rows(batch, length, picks, monkeypatch):
     assert not row_kernels.picked_eligible(sel, own)
 
 
+def _u32(a: mx.array) -> np.ndarray:
+    return np.array(a.view(mx.uint32))
+
+
+# The gates router_logits serves: Hy4-flash's MoE gate, the indexer's head
+# weights, its DFly2 drafter's gate, Hy4's gate, and a small one.
+_GATES = [(512, 3072), (16, 3072), (128, 3072), (256, 6144), (24, 512)]
+
+
 @pytest.mark.parametrize("dtype", [mx.bfloat16, mx.float16])
-@pytest.mark.parametrize("experts,width", [(512, 3072), (24, 512)])
+@pytest.mark.parametrize("experts,width", _GATES)
 def test_a_verify_block_s_router_logits_are_each_row_s_bits(
         dtype, experts, width, monkeypatch):
-    # The gate read once for every row of the block, each row's sums in
-    # the one-row kernel's order: its bits, row by row.
+    # The rows kernel reads the gate once for every row of the block, each
+    # row's sums in the one-row kernel's order: its bits, row by row, at
+    # every width, whichever kernel router_logits picks for the gate.
     if not _gpu():
         pytest.skip("Metal row kernels unavailable")
     mx.random.seed(9)
     w = mx.random.normal((experts, width)) * 0.05
-    for rows in range(2, row_kernels.MAX_ROWS + 1):
-        x = mx.random.normal((1, rows, width)).astype(dtype)
-        got = row_kernels.router_logits(x, w)
+    shapes = [(1, rows, width) for rows in range(2, row_kernels.MAX_ROWS + 1)]
+    for shape in shapes + [(2, 3, width)]:
+        x = mx.random.normal(shape).astype(dtype)
+        flat = x.reshape(-1, 1, width)
         want = mx.concatenate(
-            [row_kernels.router_logits(x[:, j:j + 1], w)
-             for j in range(rows)], axis=1)
-        assert got.shape == want.shape == (1, rows, experts)
-        np.testing.assert_array_equal(np.array(got.view(mx.uint32)),
-                                      np.array(want.view(mx.uint32)))
+            [row_kernels.router_logits(flat[j], w)
+             for j in range(flat.shape[0])]).reshape(shape[:-1] + (experts,))
+        for got in (row_kernels._router_rows(x, w),
+                    row_kernels.router_logits(x, w)):
+            assert got.shape == want.shape
+            np.testing.assert_array_equal(_u32(got), _u32(want))
     monkeypatch.setenv("GMLX_HY4_ROUTER_ROWS", "0")
-    np.testing.assert_array_equal(
-        np.array(row_kernels.router_logits(x, w).view(mx.uint32)),
-        np.array(want.view(mx.uint32)))
+    np.testing.assert_array_equal(_u32(row_kernels.router_logits(x, w)),
+                                  _u32(want))
+
+
+def _count_rows_kernel(monkeypatch):
+    calls = []
+    real = row_kernels._router_rows
+
+    def spy(x, w):
+        calls.append(x.size // x.shape[-1])
+        return real(x, w)
+    monkeypatch.setattr(row_kernels, "_router_rows", spy)
+    return calls
+
+
+@pytest.mark.parametrize("experts,width,most", [
+    (512, 3072, 8), (256, 6144, 2), (128, 3072, 2), (16, 3072, 1),
+    (64, 3072, 1)])
+def test_a_gate_takes_the_rows_kernel_where_it_was_timed_ahead(
+        experts, width, most, monkeypatch):
+    # 2 to ``most`` rows take the rows kernel; more, one row, or a call of
+    # more than MAX_ROWS rows (a prefill chunk) the one-row kernel.
+    if not _gpu():
+        pytest.skip("Metal row kernels unavailable")
+    calls = _count_rows_kernel(monkeypatch)
+    assert row_kernels.rows_kernel_rows(experts) == most
+    w = mx.zeros((experts, width))
+    for rows in range(1, row_kernels.MAX_ROWS + 2):
+        mx.eval(row_kernels.router_logits(
+            mx.zeros((1, rows, width), dtype=mx.bfloat16), w))
+    assert calls == list(range(2, most + 1))
+
+
+def test_a_call_past_max_rows_keeps_the_one_row_kernel(monkeypatch):
+    if not _gpu():
+        pytest.skip("Metal row kernels unavailable")
+    calls = _count_rows_kernel(monkeypatch)
+    monkeypatch.setattr(row_kernels, "rows_kernel_rows", lambda e: 64)
+    w = mx.zeros((512, 3072))
+    mx.eval(row_kernels.router_logits(
+        mx.zeros((1, row_kernels.MAX_ROWS + 1, 3072), dtype=mx.bfloat16), w))
+    assert calls == []
+
+
+class _Gate(nn.Module):
+    def __init__(self, experts, width):
+        super().__init__()
+        self.weight = mx.zeros((experts, width))
+        self.e_score_correction_bias = mx.zeros((experts,))
+
+
+def test_the_load_builds_each_width_a_gate_takes(monkeypatch):
+    # Every rows-kernel width of each gate shape once, for the rows'
+    # dtype; a gate the rows kernel never takes and a wide fp32 linear
+    # with no correction bias build none.
+    if not _gpu():
+        pytest.skip("Metal row kernels unavailable")
+    calls = _count_rows_kernel(monkeypatch)
+    model = nn.Module()
+    model.layers = [_Gate(512, 3072), _Gate(512, 3072), _Gate(128, 3072),
+                    _Gate(16, 3072)]
+    model.proj = nn.Linear(3072, 1024, bias=False)
+    assert row_kernels.warm_router_rows(model, mx.bfloat16) == 8
+    assert sorted(calls) == [2, 2, 3, 4, 5, 6, 7, 8]
+    assert row_kernels.warm_router_rows(model, mx.float32) == 0
+    monkeypatch.setenv("GMLX_HY4_ROUTER_ROWS", "0")
+    assert row_kernels.warm_router_rows(model, mx.bfloat16) == 0
+    assert len(calls) == 8

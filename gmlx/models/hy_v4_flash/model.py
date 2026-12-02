@@ -203,9 +203,9 @@ def _positions(offset: int, L: int, start: int, n: int, window: int,
     return mx.array(mask), own
 
 
-# A layer with no window and no picks masks every cache row, so its pair
-# is built each call and never held: 16 of them would pin [L, cache]
-# masks, about 128 MB at 1M context.
+# Held only up to a layer's held_rows: past them a layer with no window
+# and no picks masks every cache row, and 16 such pairs would pin
+# [L, cache] masks, about 128 MB at 1M context.
 _step_positions = functools.lru_cache(maxsize=16)(_positions)
 
 
@@ -805,6 +805,12 @@ class HyV4FlashAttention(nn.Module):
         self.scale = self.q_head_dim**-0.5
         self.window = args.sliding_window if args.is_swa(layer_idx) else 0
         self.kpool = args.index_kpool
+        # The widest mask a verify block reads where it is bounded: a
+        # window, or the key budget a sparse layer reads whole before it
+        # picks, plus the block. Past it (no window and no picks at long
+        # context) a step's positions are [L, cache] and never held.
+        self.held_rows = (max(args.sliding_window, args.index_topk)
+                          + _GATHER_MAX_L)
         theta = args.rope_theta_swa if self.window else args.rope_theta
         self.rope_theta = theta
 
@@ -942,9 +948,10 @@ class HyV4FlashAttention(nn.Module):
         win = kv[:, :, lo:] if lo else kv
         win_mask = own = None
         if L > 1:
-            held = self.window or sel is not None
+            n = rows - lo
+            held = n <= self.held_rows
             win_mask, own = (_step_positions if held else _positions)(
-                offset, L, start, rows - lo, self.window, r, sel is not None)
+                offset, L, start, n, self.window, r, sel is not None)
         if sel is not None:
             pool = kv[:, 0]
             if L == 1:

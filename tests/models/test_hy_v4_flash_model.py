@@ -589,8 +589,8 @@ def test_a_verify_step_reads_the_rows_its_positions_name(L):
     # _step_raw's use of the shared positions on kq's kernel, at the
     # released latent and rope widths: a rolled window layer (its cache
     # starts past 0, its window past that), a sparse layer past the key
-    # budget and one with no picks. Bits against the kernel given each
-    # layer's own masks.
+    # budget and one with no picks, under the budget and past it. Bits
+    # against the kernel given each layer's own masks.
     if not mx.metal.is_available():
         pytest.skip("no Metal device")
     mx.set_default_device(mx.gpu)
@@ -618,12 +618,21 @@ def test_a_verify_step_reads_the_rows_its_positions_name(L):
         np.testing.assert_array_equal(np.array(got.view(mx.uint16)),
                                       np.array(want.view(mx.uint16)))
 
+    def held():
+        return hf._step_positions.cache_info().currsize
+
     hf._step_positions.cache_clear()
-    # No window and no picks: built for the call, never held.
+    # Up to the key budget with no picks yet (a short chat): held, one
+    # pair for every layer of the kind.
+    step(sparse_at, 8 - L, 0, False)
+    assert held() == 1
+    # No window and no picks past the budget plus the block: built for
+    # the call, never held.
+    assert 20 + L > sparse_at.held_rows
     step(sparse_at, 20, 0, False)
-    assert hf._step_positions.cache_info().currsize == 0
+    assert held() == 1
     step(win_at, 41, 33, False)
-    assert hf._step_positions.cache_info().currsize == 1
+    assert held() == 2
     step(sparse_at, 46, 0, True)
 
 

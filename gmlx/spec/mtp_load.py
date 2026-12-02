@@ -2512,6 +2512,9 @@ def _load_hy_v4_flash_dfly2_drafter(
         active_before=active_before,
     )
     drafter.bind(target)
+    from gmlx.models.hy_v4_flash.row_kernels import warm_router_rows
+
+    warm_router_rows(drafter, activation_dtype(family))
 
     from .drafter_protocol import validate_drafter
 
