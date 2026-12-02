@@ -1,7 +1,8 @@
 """The Hy4-flash DFly2 context kernel against the ops path it replaces
 (the context rows and bias) and a whole block, bit for bit, on a tiny
 bf16 target; the compiled attention weights of both DFly2 drafters
-within a few float32 ulps of their ops."""
+within a few float32 ulps of their ops, the Hy4-flash correction's
+reads among them."""
 from __future__ import annotations
 
 import os
@@ -156,7 +157,8 @@ def test_a_block_drafts_the_ops_bits(monkeypatch):
 
     got = block()
     assert len(calls) == len(READS)
-    # Each draft layer's weights on the compiled chain.
-    assert len(fused) == len(READS)
+    # Each draft layer's weights on the compiled chain, and each corrected
+    # row's two reads (the context's and the block's).
+    assert len(fused) == len(READS) + 2 * 5
     _same(got, _ops(monkeypatch, block))
     assert len(calls) == len(READS)

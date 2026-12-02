@@ -152,19 +152,17 @@ def _f32(x: mx.array) -> mx.array:
     return x if x.dtype == mx.float32 else x.astype(mx.float32)
 
 
-def _scores(qa, q_pe, lat, pe, scale):
-    """Absorbed MLA scores [1, H, n, K] in float32: ``qa`` [1, H, n, R]
-    against ``lat`` [1, 1, K, R], ``q_pe`` against ``pe``."""
-    return (_f32(qa) @ _f32(lat).swapaxes(-1, -2)
-            + _f32(q_pe) @ _f32(pe).swapaxes(-1, -2)) * scale
-
-
-def _read(s, sink, lat):
-    """Softmax of ``s`` [1, H, n, K] with a per-head sink in the
-    normalizer, applied to ``lat`` [1, 1, K, R]: [1, H, n, R] float32."""
-    total = mx.logaddexp(mx.logsumexp(s, axis=-1, keepdims=True),
-                         _f32(sink).reshape(1, -1, 1, 1))
-    return mx.exp(s - total) @ _f32(lat)
+def _read(qa, q_pe, lat, pe, scale, bias, sink):
+    """The absorbed MLA scores in float32 of ``qa`` [1, H, n, R] against
+    ``lat`` [1, 1, K, R] and ``q_pe`` against ``pe``, scaled and biased,
+    their softmax with a per-head sink in the normalizer (the draft
+    layers' weights chain, compiled on the GPU), applied to ``lat``:
+    [1, H, n, R] float32."""
+    lat = _f32(lat)
+    w = base._weights(_f32(qa) @ lat.swapaxes(-1, -2),
+                      _f32(q_pe) @ _f32(pe).swapaxes(-1, -2), bias,
+                      _f32(sink).reshape(1, -1, 1, 1), scale)
+    return w @ lat
 
 
 class AttentiveCorrection(nn.Module):
@@ -223,17 +221,16 @@ class AttentiveCorrection(nn.Module):
         qa = self.embed_q(q_nope)
 
         c_lat, c_pe, c_bias = ctx
-        s = _scores(qa, q_pe, c_lat, c_pe, self.scale) + c_bias
-        read = _read(s, self.sinks, c_lat)
+        read = _read(qa, q_pe, c_lat, c_pe, self.scale, c_bias, self.sinks)
 
         b_lat, b_pe = mx.split(keys, [self.rank], axis=-1)
         back = slot - mx.arange(slot + 1)
-        s = (_scores(qa, q_pe, b_lat, b_pe, self.scale)
-             + self.block_rel_bias[:, back][None, :, None, :])
         gate = mx.tanh(self.block_gate(inp).astype(mx.float32)
                        + self.block_gate_bias[:, slot])
-        read = read + _read(s, self.block_sinks, b_lat) * gate.reshape(
-            1, -1, 1, 1)
+        read = read + _read(
+            qa, q_pe, b_lat, b_pe, self.scale,
+            self.block_rel_bias[:, back][None, :, None, :],
+            self.block_sinks) * gate.reshape(1, -1, 1, 1)
 
         o = self.unembed_out(read.astype(inp.dtype))
         return self.o_proj(o.transpose(0, 2, 1, 3).reshape(1, 1, -1))
