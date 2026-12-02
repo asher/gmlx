@@ -782,6 +782,7 @@ def test_a_prefill_runs_the_release_clear_before_it_allocates(monkeypatch,
     order = []
     monkeypatch.setattr(mx, "clear_cache", lambda: order.append("clear"))
     gen = object.__new__(ar.BatchGenerator)
+    gen._wire_stack = None
     gen._generation_batch = []
     gen.completion_batch_size = 4
     gen._prompt_batch = SimpleNamespace() if prefill else None
