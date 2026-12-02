@@ -2561,6 +2561,46 @@ def test_serve_nonloopback_no_auth_starts_with_warning(monkeypatch, capsys):
     assert "warning: binding" in capsys.readouterr().out
 
 
+def test_serve_tags_an_entry_mtp_at_start_when_its_build_drafts(
+        monkeypatch, tmp_path, capsys):
+    # The table resolves the entry's path against model_dirs, as the build
+    # does. An auto DeepSeek-V4 entry with no companion builds plain, so it
+    # carries no [mtp] tag until a companion lands in its MTP/ folder.
+    import numpy as np
+    from gguf import GGUFWriter
+
+    def gguf(path, arch, kv):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        w = GGUFWriter(str(path), arch)
+        for key, value in kv.items():
+            w.add_uint32(key, value)
+        w.add_tensor("token_embd.weight", np.zeros(64, dtype=np.float32))
+        w.write_header_to_file()
+        w.write_kv_data_to_file()
+        w.write_tensors_to_file()
+        w.close()
+
+    monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / "cache"))
+    folder = tmp_path / "DeepSeek-V4-Flash-GGUF"
+    gguf(folder / "DeepSeek-V4-Flash-Q4_K_M.gguf", "deepseek4",
+         {"deepseek4.embedding_length": 4096, "deepseek4.nextn_predict_layers": 1})
+    cfg = ServerCfg(model_dirs=[str(tmp_path)], models={"dsv4": ModelCfg(
+        id="dsv4", path="DeepSeek-V4-Flash-GGUF/DeepSeek-V4-Flash-Q4_K_M.gguf",
+        speculative=True, speculative_auto=True)})
+
+    def row():
+        _stub_serving_stack(monkeypatch)
+        assert srv._serve(cfg, _ns(), None) == 0
+        (line,) = [ln for ln in capsys.readouterr().out.splitlines()
+                   if ln.split()[:1] == ["dsv4"]]
+        return line
+
+    assert "[mtp]" not in row()
+    gguf(folder / "MTP" / "DeepSeek-V4-Flash-DSpark-Q8_0.gguf", "deepseek4-dspark",
+         {"deepseek4-dspark.embedding_length": 4096})
+    assert "[mtp]" in row()
+
+
 def test_serve_loopback_without_key_ok(monkeypatch, capsys):
     calls = _stub_serving_stack(monkeypatch)
     monkeypatch.delenv("GMLX_API_KEY", raising=False)

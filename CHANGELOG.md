@@ -76,8 +76,8 @@ adhere to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   prompts on Gemma 4 12B, 26B and 31B are no longer refused on a Mac with room.
 - `gmlx serve`, `run`, `chat` and `validate` count the memory of a drafter the
   load finds on its own, as DeepSeek-V4's in `MTP/`, where they left it out.
-- `gmlx run` and `chat` on DeepSeek-V4 with no companion drafter load the model
-  without speculative decoding and say why, where they exited with an error.
+- `gmlx run`, `chat` and `serve` load DeepSeek-V4 with no companion drafter
+  without speculative decoding. Run and chat exited, and serve loaded it twice.
 - `--speculative` or `--native-mtp` on DeepSeek-V4 with no companion drafter
   refuses at once, where it first read the whole file or built the whole VLM.
 

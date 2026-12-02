@@ -1803,6 +1803,210 @@ def test_a_build_prices_the_drafter_its_entry_names_over_the_one_in_mtp(
     assert _drafter_bytes(target, spec) == want
 
 
+def _serve_entry(monkeypatch, tmp_path, *, vlm, auto, family="dsv4",
+                 draft=None):
+    """A pool whose builds of one entry go through the load bridge, over a
+    serveable load whose speculative build with no drafter named resolves
+    the companion as the real one does. ``family``: a DeepSeek-V4 whose
+    header declares a head, with no companion, or a Qwen3.5 that drafts
+    with its own head. ``draft``: the entry's draft_gguf. Returns
+    ``(build, builds, folder)``: ``build()`` loads the entry once and
+    releases it, and checks that the env it handed the pool came back as
+    it went; ``builds`` records ``(vlm, speculative, drafter name)`` per
+    serveable load."""
+    import dataclasses
+    import importlib
+
+    import gmlx.serve.bridge_vlm as serving
+    from gmlx.config import ResolvedModel, env_for
+    from gmlx.load.discovery import header_model_type
+    from gmlx.spec.mtp_load import _resolve_companion_drafter
+
+    monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / "cache"))
+    if family == "dsv4":
+        folder = tmp_path / "DeepSeek-V4-Flash-GGUF"
+        target = _headed_gguf(folder / "DeepSeek-V4-Flash-Q4_K_M.gguf",
+                              "deepseek4",
+                              {"deepseek4.embedding_length": 4096,
+                               "deepseek4.nextn_predict_layers": 1})
+    else:
+        folder = tmp_path / "Qwen3.5-9B-GGUF"
+        target = _headed_gguf(folder / "Qwen3.5-9B-Q4_K_M.gguf", "qwen35",
+                              {"qwen35.embedding_length": 4096,
+                               "qwen35.nextn_predict_layers": 1})
+    mmproj = None
+    if vlm:
+        mmproj = str(folder / "mmproj-F16.gguf")
+        with open(mmproj, "wb") as f:
+            f.write(b"GGUF")
+    builds = []
+
+    def serveable(model_path, *, mmproj_path=None, speculative=False,
+                  draft_gguf_path=None, **k):
+        builds.append((mmproj_path is not None, speculative,
+                       os.path.basename(draft_gguf_path) if draft_gguf_path
+                       else None))
+        if speculative and not draft_gguf_path:
+            _resolve_companion_drafter(header_model_type(model_path),
+                                       model_path, log=print)
+        return ("SERVEABLE", model_path)
+
+    gen = importlib.import_module("gmlx._vendor.mlx_vlm.server.generation")
+    monkeypatch.setattr(gen, serving._BRIDGE_FLAG, False, raising=False)
+    monkeypatch.setattr(gen, "load_model_resources",
+                        lambda p, a=None: ("ORIG", p), raising=False)
+    monkeypatch.setattr(serving, "load_serveable_model", serveable)
+    for name in ("_GGUF_VLM_REGISTRY", "_GGUF_MTP_REGISTRY",
+                 "_MTP_DRAFTER_STASH"):
+        monkeypatch.setattr(serving, name, {})
+    for key in ("MLX_VLM_DRAFT_MODEL", "MLX_VLM_DRAFT_KIND",
+                "MLX_VLM_GGUF_SPECULATIVE", "MLX_VLM_GGUF_DRAFT"):
+        monkeypatch.setenv(key, "")
+        monkeypatch.delenv(key)
+    serving.install_gguf_server_bridge()
+    if vlm:
+        serving.register_gguf_vlm(target, mmproj)
+    pool, _tables, _credits, _asked = _table_only_pool(monkeypatch,
+                                                       SimpleNamespace())
+    stock = pool._stock_get
+
+    def get(model_path, adapter_path, *, model_kind="auto"):
+        gen.load_model_resources(model_path)
+        return stock(model_path, adapter_path, model_kind=model_kind)
+
+    pool._stock_get = get
+    spec = dataclasses.replace(
+        ResolvedModel(id="m", path=target, sampling={}, load={}, cache={},
+                      system=None, speculative=True, mmproj=mmproj,
+                      draft_gguf=draft, pin=False, ttl_s=None),
+        speculative_auto=auto)
+
+    def build():
+        env = env_for(spec)
+        sent = dict(env)
+        pool.clear()
+        entry = pool.acquire(target, None, "auto", env=env, build_spec=spec)
+        pool.release(entry)
+        assert env == sent
+        assert "MLX_VLM_GGUF_SPECULATIVE" not in os.environ
+
+    return build, builds, folder
+
+
+def _errors(caplog):
+    return [r for r in caplog.records if r.levelname == "ERROR"]
+
+
+@pytest.mark.parametrize("vlm", [False, True])
+def test_an_auto_dsv4_entry_with_no_companion_builds_plain_once(
+        monkeypatch, tmp_path, caplog, vlm):
+    """Discovery turns auto MTP on for a DeepSeek-V4 whose header declares
+    a head, and its load drafts only with a companion. With none beside
+    it, the build loads plain from the start and says so in one line,
+    where the speculative build refused, logged an ERROR and the model
+    built again plain (on the VLM path, the whole VLM twice). Once a
+    companion lands beside it, the next load drafts with it."""
+    build, builds, folder = _serve_entry(monkeypatch, tmp_path, vlm=vlm,
+                                         auto=True)
+    with caplog.at_level("INFO"):
+        build()
+    assert builds == [(vlm, False, None)]
+    assert _errors(caplog) == []
+    assert caplog.text.count("serving it without speculative decoding") == 1
+    # The entry keeps auto: a companion added later drafts from the next
+    # load.
+    _headed_gguf(folder / "MTP" / "DeepSeek-V4-Flash-DSpark-Q8_0.gguf",
+                 "deepseek4-dspark", {"deepseek4-dspark.embedding_length": 4096})
+    caplog.clear()
+    with caplog.at_level("INFO"):
+        build()
+    assert builds == [(vlm, False, None), (vlm, True, None)]
+    assert "without speculative decoding" not in caplog.text
+
+
+@pytest.mark.parametrize("vlm", [False, True])
+@pytest.mark.parametrize("case", ["qwen35-head", "dsv4-named-drafter"])
+def test_an_auto_entry_with_a_drafter_to_load_drafts(
+        monkeypatch, tmp_path, caplog, case, vlm):
+    """Auto entries the build keeps speculative: a Qwen3.5 that drafts
+    with the head in its file, and a DeepSeek-V4 with no companion beside
+    it whose entry names a drafter elsewhere, as discovery pairs one from
+    another folder. Each builds once, with its drafter."""
+    named = None
+    if case == "dsv4-named-drafter":
+        named = _headed_gguf(
+            tmp_path / "drafters" / "DeepSeek-V4-Flash-DSpark-BF16.gguf",
+            "deepseek4-dspark", {"deepseek4-dspark.embedding_length": 4096})
+    build, builds, _folder = _serve_entry(
+        monkeypatch, tmp_path, vlm=vlm, auto=True,
+        family="qwen35" if case == "qwen35-head" else "dsv4", draft=named)
+    with caplog.at_level("INFO"):
+        build()
+    assert builds == [(vlm, True, os.path.basename(named) if named else None)]
+    assert _errors(caplog) == []
+    assert "without speculative decoding" not in caplog.text
+
+
+def test_an_entry_that_asks_for_speculative_keeps_the_refusal(
+        monkeypatch, tmp_path, caplog):
+    """``speculative: true`` on DeepSeek-V4 with no companion: the build
+    tries the drafter it was asked for, and the refusal is logged before
+    the model serves plain."""
+    build, builds, _folder = _serve_entry(monkeypatch, tmp_path, vlm=False,
+                                          auto=False)
+    with caplog.at_level("INFO"):
+        build()
+    assert builds == [(False, True, None), (False, False, None)]
+    assert len(_errors(caplog)) == 1
+    assert "needs its companion drafter" in caplog.text
+
+
+def test_the_boot_table_tags_mtp_as_the_build_decides(
+        monkeypatch, tmp_path, capsys):
+    """The model table serve prints at start tags an entry [mtp] when its
+    build loads a drafter. An auto DeepSeek-V4 entry with no companion
+    builds plain, so it carries no tag until a companion lands in its
+    MTP/ folder; one set to `speculative: true` builds speculative, and
+    its load names the missing companion. A Qwen3.5 with its own head
+    keeps the tag, as does an entry that sets only `draft_gguf` or only
+    `native_mtp`."""
+    from gmlx.config import ModelCfg
+    from gmlx.serve.server import _print_models
+
+    monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / "cache"))
+    folder = tmp_path / "DeepSeek-V4-Flash-GGUF"
+    _headed_gguf(folder / "DeepSeek-V4-Flash-Q4_K_M.gguf", "deepseek4",
+                 {"deepseek4.embedding_length": 4096,
+                  "deepseek4.nextn_predict_layers": 1})
+    qwen = _headed_gguf(tmp_path / "Qwen3.5-9B-GGUF" / "Qwen3.5-9B-Q4_K_M.gguf",
+                        "qwen35", {"qwen35.embedding_length": 4096,
+                                   "qwen35.nextn_predict_layers": 1})
+    dflash = _headed_gguf(tmp_path / "Qwen3.5-9B-GGUF" / "Qwen3.5-9B-DFlash-Q8_0.gguf",
+                          "dflash", {"dflash.embedding_length": 4096})
+    # A config entry's path is relative to model_dirs.
+    dsv4 = "DeepSeek-V4-Flash-GGUF/DeepSeek-V4-Flash-Q4_K_M.gguf"
+    models = {
+        "dsv4": ModelCfg(id="dsv4", path=dsv4, speculative=True,
+                         speculative_auto=True),
+        "dsv4-on": ModelCfg(id="dsv4-on", path=dsv4, speculative=True),
+        "qwen": ModelCfg(id="qwen", path=qwen, speculative=True,
+                         speculative_auto=True),
+        "draft": ModelCfg(id="draft", path=qwen, draft_gguf=dflash),
+        "native": ModelCfg(id="native", path=qwen, native_mtp=True),
+    }
+
+    def tagged():
+        _print_models(models, [str(tmp_path)])
+        return {line.split()[0]: "[mtp]" in line
+                for line in capsys.readouterr().out.splitlines()}
+
+    assert tagged() == {"dsv4": False, "dsv4-on": True, "qwen": True,
+                        "draft": True, "native": True}
+    _headed_gguf(folder / "MTP" / "DeepSeek-V4-Flash-DSpark-Q8_0.gguf",
+                 "deepseek4-dspark", {"deepseek4-dspark.embedding_length": 4096})
+    assert tagged() == dict.fromkeys(models, True)
+
+
 @pytest.mark.parametrize("streamed", [True, False])
 def test_a_plain_moe_build_is_repriced_on_what_its_install_did(
         monkeypatch, caplog, streamed):
