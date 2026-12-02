@@ -48,10 +48,12 @@ _AUTO_CEIL = 12 * GIB
 _UNLIMITED_WORDS = ("off", "none", "unlimited")
 
 
-def model_weight_bytes(path: str, stream: str | None = None) -> int:
+def model_weight_bytes(path: str, stream: str | None = None,
+                       env=None) -> int:
     """On-disk bytes of a GGUF (all shards) its load under the stream
-    placement ``stream`` (None, ``"experts"`` or ``"cpu"``) can wire, never
-    under the one the last load latched: the file,
+    placement ``stream`` (None, ``"experts"`` or ``"cpu"``) and the model's
+    table env ``env`` (``config.table_env``; None reads os.environ) can
+    wire, never under the one the last load latched: the file,
     less, in a process under the wired cap (``capacity.cap_applies``),
     the streamable tables a served load maps outside MLX's tracker
     (``table_stream.untracked_tables_supported`` and
@@ -80,19 +82,20 @@ def model_weight_bytes(path: str, stream: str | None = None) -> int:
     forced = stream in ("cpu", "experts")
     try:
         if (cap_applies() and untracked_tables_supported()
-                and tables_stream_for_sure(str(path), forced=forced,
+                and tables_stream_for_sure(str(path), env, forced=forced,
                                            latched=False)):
             from .capacity import streamed_table_bytes
 
             total -= (streamed_table_bytes(str(path))
-                      - copied_table_bytes(str(path)))
+                      - copied_table_bytes(str(path), env))
         else:
             from .capacity import held_table_bytes, ram_table_bytes
 
             # A table no array can hold is read from the file and never
             # mapped, unless the load holds it as its bytes.
             total -= (held_table_bytes(str(path))
-                      - ram_table_bytes(str(path), latched=forced))
+                      - ram_table_bytes(str(path), latched=forced,
+                                        env=env))
     except Exception:
         _log.debug("untracked table bytes unread; the whole file counts",
                    exc_info=True)
@@ -127,15 +130,18 @@ def _parse_explicit(raw: str) -> tuple[bool, int | None]:
 
 
 def _placed_weight_bytes(entry) -> int:
-    """``model_weight_bytes`` of a path, or of a ``(path, stream)`` pair."""
-    path, stream = entry if isinstance(entry, tuple) else (entry, None)
-    return model_weight_bytes(path, stream)
+    """``model_weight_bytes`` of a path, or of a ``(path, stream)`` or
+    ``(path, stream, env)`` tuple."""
+    if not isinstance(entry, tuple):
+        return model_weight_bytes(entry)
+    return model_weight_bytes(*entry)
 
 
 def resolve_cache_limit(cfg_gb, model_paths, ws_bytes) -> tuple[int | None, str]:
     """(cache limit bytes | None, human-readable source). None => leave the
     MLX default (unlimited) in place. ``model_paths`` are paths, or
-    ``(path, stream)`` pairs for a load under a stream placement."""
+    ``(path, stream)`` pairs for a load under a stream placement, or
+    ``(path, stream, env)`` with the model's table env."""
     handled, val = _parse_explicit(os.environ.get("GMLX_CACHE_LIMIT_GB", ""))
     if handled:
         return val, "env"
@@ -704,10 +710,13 @@ def apply_cache_limit(cfg) -> None:
     Working-set source: capacity (the one accounting, U4)."""
     import mlx.core as mx
 
+    from gmlx.config import table_env
+
     from .capacity import working_set_bytes
 
     ws = working_set_bytes() or 0.0
-    paths = [(str(mc.path), getattr(mc, "stream", None))
+    # Each under its own tables key, not the shell's.
+    paths = [(str(mc.path), getattr(mc, "stream", None), table_env(mc))
              for mc in getattr(cfg, "models", {}).values()]
     limit, source = resolve_cache_limit(
         getattr(cfg, "cache_limit_gb", None), paths, ws)

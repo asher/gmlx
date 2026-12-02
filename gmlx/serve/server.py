@@ -875,11 +875,16 @@ def _warn_stale_stream_marks(cfg, path) -> None:
         stale = sorted(stale_stream_marks(path, path_of))
     except Exception:                                  # noqa: BLE001 - advisory
         return
+    from gmlx.config import table_env
+
     from .capacity import deferred_table_bytes
 
     for mid in stale:
+        # Under the model's own tables key, not the shell's.
+        env = table_env(cfg.models[mid])
         fits = ("fits with its table read from the file"
-                if deferred_table_bytes(path_of[mid]) else "fits in memory")
+                if deferred_table_bytes(path_of[mid], env=env)
+                else "fits in memory")
         print(f"[server] warning: {mid}: a folder scan set stream: experts, "
               f"and the model now {fits}, so its experts stream. Run gmlx "
               "sync-models to keep them in memory.", file=sys.stderr)

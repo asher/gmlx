@@ -861,13 +861,15 @@ def held_table_bytes(gguf_path: str) -> int:
         return 0
 
 
-def ram_table_bytes(gguf_path: str, latched: bool = False) -> int:
+def ram_table_bytes(gguf_path: str, latched: bool = False,
+                    env=None) -> int:
     """Bytes of the arch's streamable tables a load of ``gguf_path``
     without a stream flag holds in memory as their file bytes
     (``table_pread.ram_tables``): tables ``held_table_bytes`` counts, since
     a stream flag reads them from the file (``latched``: 0). A figure of
-    the file and the caller's placement, never of the stream flag the
-    last build latched. 0 when the header cannot be read."""
+    the file, the caller's placement and the model's table env ``env``
+    (None reads os.environ), never of the stream flag the last build
+    latched. 0 when the header cannot be read."""
     try:
         from gmlx.stream.table_pread import ram_tables
 
@@ -875,7 +877,8 @@ def ram_table_bytes(gguf_path: str, latched: bool = False) -> int:
         if not shards:
             return 0
         return sum(s.nbytes for s in
-                   ram_tables(shards, arch, latched=latched).values())
+                   ram_tables(shards, arch, latched=latched,
+                              env=env).values())
     except Exception:
         return 0
 

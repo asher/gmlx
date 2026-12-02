@@ -1465,26 +1465,29 @@ def test_sync_drops_the_mark_of_a_moe_that_its_table_brings_under(
         "    speculative: auto\n")
 
 
-@pytest.mark.parametrize("marked,whole,keep_table", [
-    (True, False, False), (False, False, False), (True, True, False),
-    (True, True, True)])
+@pytest.mark.parametrize("marked,whole,keep_table,own", [
+    (True, False, False, None), (False, False, False, None),
+    (True, True, False, None), (True, True, True, None),
+    (True, True, True, "auto")])
 def test_the_start_warns_of_a_mark_the_model_fits_without(monkeypatch,
                                                           tmp_path, capsys,
                                                           marked, whole,
-                                                          keep_table):
+                                                          keep_table, own):
     """An old discovery mark streams Flash-Next's experts on every start
     until sync-models drops it: the start says so once, in the server log.
     ``whole``: the config moved to a Mac the whole model fits, where the
-    table is read from the file all the same. ``keep_table``:
+    table is read from the file all the same. ``keep_table``: a shell
     GMLX_STREAM_PLE=0 keeps the table there, and the line says the model
-    fits in memory. A key the user wrote is theirs, and the start says
-    nothing of it."""
+    fits in memory, unless the model's own ``tables`` key (``own``)
+    reads it from the file. A key the user wrote is theirs, and the start
+    says nothing of it."""
     import ast
     import inspect
     import re
     import textwrap
     from pathlib import Path
 
+    import gmlx.config as config_mod
     import gmlx.device as device
     from gmlx.config import load_config
     from helpers import FLASH_NEXT, flash_next_under_its_table
@@ -1492,7 +1495,8 @@ def test_the_start_warns_of_a_mark_the_model_fits_without(monkeypatch,
     note = f"  # {srv.discovery.STREAM_MARK_NOTE}" if marked else ""
     cfg_path, lib = _sync_config(
         tmp_path, f"models:\n  flash-next:\n    path: {FLASH_NEXT}\n"
-        f"    stream: experts{note}\n")
+        f"    stream: experts{note}\n"
+        + (f"    tables: {own}\n" if own else ""))
     monkeypatch.delenv("GMLX_STREAM_PLE", raising=False)
     table = flash_next_under_its_table(monkeypatch, lib)
     if whole:
@@ -1500,9 +1504,11 @@ def test_the_start_warns_of_a_mark_the_model_fits_without(monkeypatch,
         monkeypatch.setattr(srv.discovery, "_stream_budget_bytes", lambda: big)
         monkeypatch.setattr(device, "stream_budget_bytes", lambda: big)
     if keep_table:
+        # The shell's value as gmlx started.
         monkeypatch.setenv("GMLX_STREAM_PLE", "0")
+        monkeypatch.setattr(config_mod, "SHELL_STREAM_PLE", "0")
     srv._warn_stale_stream_marks(load_config(str(cfg_path)), str(cfg_path))
-    fits = ("fits in memory" if keep_table
+    fits = ("fits in memory" if keep_table and not own
             else "fits with its table read from the file")
     line = ("[server] warning: flash-next: a folder scan set stream: "
             f"experts, and the model now {fits}, so its experts stream. Run "

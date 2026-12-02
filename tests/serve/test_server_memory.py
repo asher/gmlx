@@ -155,6 +155,37 @@ def test_weight_bytes_leave_out_a_table_no_array_holds(
     assert sm.model_weight_bytes(a, "experts") == os.path.getsize(a) - 8 * 64
     monkeypatch.setenv("GMLX_STREAM_PLE", "disk")
     assert sm.model_weight_bytes(a) == os.path.getsize(a) - 8 * 64
+    # The model's own tables key wins over the shell's, at the start too.
+    own = {"GMLX_STREAM_PLE": "auto"}
+    assert capacity.ram_table_bytes(a, env=own) == 8 * 64
+    assert sm.model_weight_bytes(a, None, own) == os.path.getsize(a)
+    monkeypatch.delenv("GMLX_STREAM_PLE")
+    disk = {"GMLX_STREAM_PLE": "disk"}
+    assert capacity.ram_table_bytes(a, env=disk) == 0
+    assert sm.model_weight_bytes(a, None, disk) == os.path.getsize(a) - 8 * 64
+
+
+def test_the_start_cache_limit_reads_each_model_under_its_tables_key(
+        monkeypatch):
+    """The start's cache limit prices each model under its own tables key,
+    never the shell's."""
+    from types import SimpleNamespace
+
+    import gmlx.config as config_mod
+
+    seen = []
+    monkeypatch.delenv("GMLX_CACHE_LIMIT_GB", raising=False)
+    monkeypatch.setattr(config_mod, "SHELL_STREAM_PLE", "disk")
+    monkeypatch.setattr(sm, "model_weight_bytes",
+                        lambda p, stream=None, env=None: seen.append(
+                            (p, stream, env)) or 0)
+    monkeypatch.setattr("gmlx.serve.capacity.working_set_bytes", lambda: 0)
+    cfg = SimpleNamespace(cache_limit_gb=None, models={
+        "a": SimpleNamespace(path="a.gguf", stream=None, tables="memory"),
+        "b": SimpleNamespace(path="b.gguf", stream="experts", tables=None)})
+    sm.apply_cache_limit(cfg)
+    assert seen == [("a.gguf", None, {"GMLX_STREAM_PLE": "memory"}),
+                    ("b.gguf", "experts", {"GMLX_STREAM_PLE": "disk"})]
 
 
 def test_a_wired_cap_of_zero_keeps_the_cache_bounded(monkeypatch):

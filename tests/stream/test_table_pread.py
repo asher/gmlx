@@ -1239,8 +1239,9 @@ def test_a_wire_that_stops_reads_the_held_table_from_the_file(
     """A plain load whose chunked wire stops streams its experts, and the
     table it held drops to the file before the stream installs: the
     memory the wire found short holds no table either. A gather reads
-    the same rows as before. The streaming pin, here and on any load,
-    leaves a held table's file range unpinned."""
+    the same rows as before, and a serve build reprices its entry with
+    the table read from the file. The streaming pin, here and on any
+    load, leaves a held table's file range unpinned."""
     import gmlx.device as device
     import gmlx.serve.capacity as capacity
     import gmlx.stream.expert_streaming as es
@@ -1275,10 +1276,17 @@ def test_a_wire_that_stops_reads_the_held_table_from_the_file(
         seen.append((kw["fallback"], ts.table_bytes(m), [
             getattr(t, "_kq_table_in_ram", False)
             for _, t in ts.streamable_tables_for(m, include_in_ram=True)]))
+        m._kq_streaming = True
 
     monkeypatch.setattr(es, "install_expert_streaming", streams)
     assert es.install_unflagged_tables(model, path)
     assert seen == [("unwired", 0, [False])]
+    # The build priced the table held (no shares); what it reprices with
+    # after the load counts the table as read from the file.
+    from gmlx.serve.residency_footprint import _streamed_shares
+
+    held = sum(s.nbytes for s in sources.values())
+    assert _streamed_shares(model, (0, 0), path)[0] == held > 0
     assert not getattr(table, "_kq_table_in_ram", False)
     assert "weight" not in table
     try:

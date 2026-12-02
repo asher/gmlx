@@ -2310,8 +2310,8 @@ def table_env(resolved: ResolvedModel) -> dict[str, str]:
     emitted: the pricing on a request thread reads the model's own value
     from it, never the one another model's build window holds in
     os.environ, and a sibling's key never lingers into this build."""
-    value = (resolved.tables if resolved.tables is not None
-             else SHELL_STREAM_PLE)
+    own = getattr(resolved, "tables", None)
+    value = own if own is not None else SHELL_STREAM_PLE
     return {"GMLX_STREAM_PLE": value or ""}
 
 
