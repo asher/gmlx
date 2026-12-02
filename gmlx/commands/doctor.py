@@ -1109,8 +1109,11 @@ def check_cluster(cfg, home=None):
         return _check("cluster", "WARN",
                       "cluster.enabled is on but no Mac is paired; run `gmlx cluster pair`")
     head = f"{len(peers)} Mac{_s(len(peers))} paired ({names}), port {ccfg.port}"
-    if ccfg.bind != "thunderbolt":
+    if ccfg.bind == "loopback":
         return _check("cluster", "PASS", f"{head}, bind {ccfg.bind}")
+    if ccfg.bind != "thunderbolt":
+        return _check("cluster", "PASS",
+                      f"{head}, bind {ccfg.bind}; {_local_network_note()}")
     bridge = discovery.thunderbolt_bridge()
     if not bridge:
         return _check("cluster", "WARN", f"{head}; this Mac has no Thunderbolt bridge, so "
@@ -1120,7 +1123,21 @@ def check_cluster(cfg, home=None):
         return _check("cluster", "WARN", f"{head}; the Thunderbolt bridge {bridge} has no "
                       "address: connect the Thunderbolt cable")
     return _check("cluster", "PASS",
-                  f"{head} on {bridge} ({', '.join((*a.ipv4, *a.ipv6_link_local))})")
+                  f"{head} on {bridge} ({', '.join((*a.ipv4, *a.ipv6_link_local))}); "
+                  f"{_local_network_note()}")
+
+
+def _local_network_note() -> str:
+    """Which app holds the macOS Local Network permission a server here
+    needs: gmlx for the server of `gmlx service`, and the app this shell
+    runs in for one started from it."""
+    from gmlx.cluster import localnet
+
+    h = localnet.holder()
+    shell = (f"one started from this shell needs none: it {h.exempt}" if h.exempt
+             else f"one started from this shell holds it as {h.app or 'the app it runs in'}")
+    return ("Local Network permission: the server of `gmlx service` holds it as gmlx; "
+            f"{shell} ({localnet.SETTINGS})")
 
 
 def _run_checks(config_path, *, deep: bool) -> list[dict]:

@@ -6,7 +6,7 @@ import time
 
 import pytest
 
-from gmlx.cluster import identity, pairing
+from gmlx.cluster import identity, localnet, pairing
 from gmlx.cluster.link import open_link, pair_with
 from gmlx.cluster.listener import LOOPBACK, Listener
 from gmlx.cluster.transport import TcpTransport
@@ -17,6 +17,12 @@ def _fixed_host(monkeypatch):
     """HELLO fields that never read this Mac's chip or RAM."""
     monkeypatch.setattr(identity, "chip", lambda: "Apple M1")
     monkeypatch.setattr(identity, "ram_bytes", lambda: 8 << 30)
+
+
+@pytest.fixture(autouse=True)
+def _no_local_network_prompt(monkeypatch):
+    """No test makes macOS ask for the Local Network permission."""
+    monkeypatch.setattr(localnet, "raise_prompt", lambda: False)
 
 
 class Node:

@@ -55,10 +55,19 @@ and for each paired Mac whether it answers, with its chip, RAM, gmlx
 version and the round trip over the cable. A paired Mac answers only while
 a gmlx process there holds the cluster port.
 
+macOS asks once whether the app that runs gmlx may reach the local
+network, and holds the cable's traffic back until it is allowed. The app
+is the terminal app a command runs in, such as iTerm2, and gmlx for the
+server of `gmlx service`. `gmlx cluster pair` makes macOS ask as the
+pairing starts, so the prompt shows then rather than at a split's first
+request; a pairing that fails stays up a few seconds so the prompt can
+show. `gmlx doctor` names the app that holds the permission.
+
 When a Mac takes the connection over a link-local address, such as the
-Thunderbolt Bridge's, and never answers, `pair` and `status` add a hint:
-macOS Local Network permission may be off for the app that runs gmlx.
-Turn it on in System Settings, Privacy and Security, Local Network.
+Thunderbolt Bridge's, and never answers, `pair` and `status` add a hint
+naming that app, and `pair` adds it when it finds no Mac waiting to
+pair. Turn the permission on in System Settings, Privacy and Security,
+Local Network.
 
 Launchd daemons, programs run as root, and tools run from Terminal or
 over SSH need no Local Network permission. An app or a login item, such

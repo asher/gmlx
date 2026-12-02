@@ -39,6 +39,9 @@ from pathlib import Path
 
 PROC_NAME = "gmlx"
 BUNDLE_ID = "org.gmlx.commands.menubar"
+# The cluster's Bonjour service type, as gmlx.cluster.discovery.SERVICE
+# has it; the cluster package is not imported for the menu bar's plist.
+SERVICE = "_gmlx._tcp"
 # The system's codesign, not the first one on PATH. A folder on PATH can
 # lie in a share that a container client writes, and launch signs the
 # menu bar bundle when it starts a server.
@@ -58,6 +61,10 @@ _INFO_PLIST = f"""<?xml version="1.0" encoding="UTF-8"?>
   <key>LSUIElement</key><true/>
   <key>NSMicrophoneUsageDescription</key>
   <string>Voice chat listens for the wake word and your questions.</string>
+  <key>NSLocalNetworkUsageDescription</key>
+  <string>gmlx connects to the Macs you pair with it to run a model across them.</string>
+  <key>NSBonjourServices</key>
+  <array><string>{SERVICE}</string></array>
 </dict>
 </plist>
 """

@@ -58,10 +58,30 @@ def _text(v) -> str | None:
     return None if v is None else shown(v)
 
 
-# A link that connects and then hears nothing back, over a link-local
-# address, is what macOS shows when it holds back local traffic.
-LOCAL_NETWORK_HINT = ("hint: macOS Local Network permission may be off for this app "
-                      "(System Settings, Privacy and Security, Local Network)")
+def _local_network_hint() -> str:
+    """The hint for a link that connects and then hears nothing back over
+    a link-local address, which is what macOS shows when it holds back
+    local traffic. It names the app that holds this command's Local
+    Network permission."""
+    from . import localnet
+
+    return localnet.hint(localnet.holder())
+
+
+def _loopback(host) -> bool:
+    """Whether ``host`` (an address, a host name or a ``cluster.bind``
+    value) stays on this Mac."""
+    import ipaddress
+
+    text = str(host).strip()
+    text = (text[1:-1] if text.startswith("[") and text.endswith("]") else text)
+    text = text.split("%", 1)[0].lower()
+    if text in ("loopback", "localhost", "lo0"):
+        return True
+    try:
+        return ipaddress.ip_address(text).is_loopback
+    except ValueError:
+        return False
 
 
 def _link_local(host: str | None) -> bool:
@@ -127,7 +147,7 @@ def _peer_state(peer, home, ccfg, mine) -> dict:
     except ClusterError as e:
         row["detail"] = _said(e)
         if _unanswered(e, peer.host):
-            row["hint"] = LOCAL_NETWORK_HINT
+            row["hint"] = _local_network_hint()
         return row
     try:
         rtt = link.ping()
@@ -214,8 +234,9 @@ def _cmd_status(argv, prog: str) -> int:
         else:
             state = f"down: {r['detail']}"
         print(f"  {r['name']:<16} {where:<28} {state}")
-    if any(r.get("hint") for r in rows):
-        print(LOCAL_NETWORK_HINT)
+    hints = [r["hint"] for r in rows if r.get("hint")]
+    if hints:
+        print(hints[0])
     return 0
 
 
@@ -240,6 +261,7 @@ def _find_waiting(seconds: float = 3.0):
         print("error: no Mac waiting to pair was found on the Thunderbolt bridge; run "
               "`gmlx cluster pair` on the other Mac, or pass --host with the address it "
               "printed", file=sys.stderr)
+        print(_local_network_hint(), file=sys.stderr)
         return None
     if len(waiting) > 1:
         names = ", ".join(_text(r.instance) or "" for r in waiting)
@@ -283,7 +305,7 @@ def _join(a, home, ccfg) -> int:
     except ClusterError as e:
         print(f"error: pairing with {host}:{port} failed: {_said(e)}", file=sys.stderr)
         if _unanswered(e, host):
-            print(LOCAL_NETWORK_HINT, file=sys.stderr)
+            print(_local_network_hint(), file=sys.stderr)
         return 1
     try:
         rec = home.add_peer(PeerRecord(
@@ -557,11 +579,44 @@ def _cmd_pair(argv, prog: str) -> int:
 
     _cfg, ccfg = _settings(a.config)
     home = ClusterHome()
+    asked = _ask_local_network(a, ccfg)
     try:
-        return _join(a, home, ccfg) if a.code else _wait(a, home, ccfg)
+        rc = _join(a, home, ccfg) if a.code else _wait(a, home, ccfg)
     except PairingError as e:
         print(f"error: {e}", file=sys.stderr)
-        return 1
+        rc = 1
+    if asked is not None and rc == 1:
+        _stay_for_prompt(asked)
+    return rc
+
+
+def _ask_local_network(a, ccfg) -> float | None:
+    """Raise the macOS Local Network prompt for the app this command runs
+    in, as the pairing starts, when the pairing goes over the network and
+    the app needs the permission. Returns when it was raised, or None."""
+    from . import localnet
+
+    target = a.host if a.code else ccfg.bind
+    if target is not None and _loopback(target):
+        return None
+    if localnet.holder().exempt or not localnet.raise_prompt():
+        return None
+    return time.monotonic()
+
+
+def _stay_for_prompt(asked: float) -> None:
+    """Keep a failed pairing up until :data:`localnet.PROMPT_STAY_S` has
+    passed since it raised the prompt: macOS may not show the prompt for
+    a process that has exited. A pairing that went through had the
+    permission, so it never waits."""
+    from .localnet import PROMPT_STAY_S
+
+    left = asked + PROMPT_STAY_S - time.monotonic()
+    if left > 0:
+        try:
+            _pause(left)
+        except KeyboardInterrupt:
+            pass
 
 
 # remove

@@ -17,6 +17,7 @@ peer store.
 | `identity.py` | This Mac's HELLO fields, the source hash, the version check and a GGUF's identity |
 | `pairing.py` | Pairing codes, key derivation and proofs, and the peer store |
 | `discovery.py` | `dns-sd` browse, resolve and advertise, and the Thunderbolt Bridge's addresses |
+| `localnet.py` | The macOS Local Network prompt a pairing raises, and the app that holds the permission |
 | `contract.py` | `ClusterSpec`, `SegmentAdapter` and the layer-loop adapters, and the registry |
 | `families.py` | The adapter of each model type, and `UNSUPPORTED`: every other model type with its reason |
 | `segment.py` | `Segment`: one node's layers and the GGUF tensors they read |
@@ -295,6 +296,31 @@ is a `selectors` selector.
 
 Tests bind loopback on port 0, and they parse canned `dns-sd` output
 without advertising.
+
+### The Local Network permission
+
+macOS holds back traffic to the local network, the Thunderbolt Bridge
+included, until the app it holds responsible for the process is allowed.
+`localnet.raise_prompt` makes it ask as a pairing starts (Apple TN3179):
+it connects a UDP socket to two random link-local IPv6 addresses on each
+interface that is up, can broadcast and has a link-local address, which
+sends no packet. A pairing that targets loopback, or whose command needs
+no permission, raises nothing. A pairing that raised it and failed stays
+up `PROMPT_STAY_S` (5 s) from the raise, since macOS may not show the
+prompt for a process that has exited; one that went through had the
+permission and exits at once.
+
+`localnet.holder` names the app: the responsible process from
+`responsibility_get_pid_responsible_for_pid` (undocumented, looked up
+with `ctypes`; without it, the outermost process of the parent chain),
+read as the outermost `.app` bundle its executable lies in. A process
+run as root, one with `sshd` among its parents, and one in Terminal
+need none. The menu bar app's Info.plist (`gmlx/serve/procname.py`)
+carries `NSLocalNetworkUsageDescription` and `NSBonjourServices`
+(`_gmlx._tcp`).
+
+The tests stub the prompt for the whole directory (`conftest.py`) and
+read canned `ifconfig` output and stand-in sockets and bundles.
 
 ## In a serving process
 
