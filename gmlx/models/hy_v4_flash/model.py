@@ -188,7 +188,8 @@ def _zero_values(B: int, L: int, dtype) -> mx.array:
 def _keep_writes(kv_cache, pool_cache) -> None:
     """Below the selection width no step reads the indexer's pool writes, so
     hang them on the keys the next step reads, before they chain to the
-    step-block eval. A step that scored the pool is read and hangs nothing."""
+    step-block eval. A step that scored the pool hangs nothing: holding its
+    buffers a step longer would make the next pool write copy the whole pool."""
     deps = []
     for v in pool_cache.stored_arrays:
         if isinstance(v, (tuple, list)):

@@ -311,22 +311,35 @@ src.update_and_fetch(mx.zeros((1, 1, 3, 1)), mx.ones((1, 1, 3, 1)))
 mx.eval(src.state)
 
 
-def restore(module=None, qualname=None):
+def restore(edits):
     def edit(prefix, metadata):
-        if module is not None:
-            metadata[f"{prefix}_module"] = module
-            metadata[f"{prefix}_qualname"] = qualname
+        for key, value in edits.items():
+            metadata[prefix + key] = value
     return apc_disk_restore(Path(tempfile.mkdtemp()), [src], [1, 2, 3], edit)
 
 
-out = {"plain": restore() is not None}
-for module, qualname, loads in json.loads(sys.argv[2]):
+out = {"plain": restore({}) is not None}
+for label, edits, module in json.loads(sys.argv[2]):
     before = set(sys.modules)
-    got = restore(module, qualname)
-    out[module] = {"loaded_before": loads in before, "miss": got is None,
-                   "imported": sorted(set(sys.modules) - before)}
+    got = restore(edits)
+    out[label] = {"loaded_before": module in before, "miss": got is None,
+                  "imported": sorted(set(sys.modules) - before)}
 print(json.dumps(out))
 """
+
+
+def _restore_in_a_child(cases):
+    """Each case is (label, metadata edits, the module the shard names): a
+    router cache shard, edited, loaded in a fresh process. What each load
+    gave and the modules it loaded, by label."""
+    tests = str(Path(__file__).resolve().parents[1])
+    r = subprocess.run(
+        [sys.executable, "-c", _NO_IMPORT_CHILD, tests, json.dumps(cases)],
+        capture_output=True, text=True, timeout=600, env=dict(os.environ))
+    assert r.returncode == 0, r.stderr[-4000:]
+    out = json.loads(r.stdout.strip().splitlines()[-1])
+    assert out.pop("plain") is True
+    return out
 
 
 def test_a_shard_naming_a_module_not_loaded_is_a_miss_with_no_import():
@@ -336,54 +349,102 @@ def test_a_shard_naming_a_module_not_loaded_is_a_miss_with_no_import():
     and loads no module."""
     chat_ui = "gmlx._vendor.mlx_vlm.chat_ui"
     model = "gmlx.models.qwen4_exp.model"
-    named = [(_stock(chat_ui), "main", chat_ui), (model, "QSAKVCache", model)]
-    tests = str(Path(__file__).resolve().parents[1])
-    r = subprocess.run(
-        [sys.executable, "-c", _NO_IMPORT_CHILD, tests, json.dumps(named)],
-        capture_output=True, text=True, timeout=600, env=dict(os.environ))
-    assert r.returncode == 0, r.stderr[-4000:]
-    out = json.loads(r.stdout.strip().splitlines()[-1])
-    assert out.pop("plain") is True
-    assert out == {name: {"loaded_before": False, "miss": True, "imported": []}
-                   for name, _, _ in named}
+    cases = [
+        ("chat_ui", {"_module": _stock(chat_ui), "_qualname": "main"}, chat_ui),
+        ("model", {"_module": model, "_qualname": "QSAKVCache"}, model)]
+    assert _restore_in_a_child(cases) == {
+        label: {"loaded_before": False, "miss": True, "imported": []}
+        for label, _, _ in cases}
+
+
+def test_a_model_cache_kind_whose_module_is_not_loaded_is_a_miss_with_no_import():
+    """The ring_kv and minimax_m3 kinds name a model's cache class: in a
+    process that has not loaded that model, a shard of either kind is a
+    miss and loads no module (unlimited_ocr patches a processor at
+    import)."""
+    ring = "gmlx._vendor.mlx_vlm.models.unlimited_ocr.language"
+    m3 = "gmlx._vendor.mlx_vlm.models.minimax_m3_vl.language"
+    cases = [("ring_kv", {"_kind": "ring_kv", "_window_size": "4"}, ring),
+             ("minimax_m3", {"_kind": "minimax_m3"}, m3)]
+    assert _restore_in_a_child(cases) == {
+        label: {"loaded_before": False, "miss": True, "imported": []}
+        for label, _, _ in cases}
+
+
+class _Probe:
+    """An object with no ``__dict__`` that notes every attribute asked of
+    it through ``__getattr__``."""
+
+    __slots__ = ()
+    asked: list = []
+
+    def __getattr__(self, name):
+        _Probe.asked.append(name)
+        raise AttributeError(name)
+
+
+def test_the_checkpoint_resolver_reads_only_classes_past_the_module(monkeypatch):
+    """A qualname step past the module reads a class's namespace only: an
+    object on the way is a miss, and its ``__getattr__`` never runs."""
+    import types
+
+    resolve = _mod("gmlx._vendor.mlx_vlm.apc")._resolve_checkpoint_class
+    mod = types.ModuleType("gmlx.models._apc_probe")
+    mod.probe = _Probe()
+    monkeypatch.setitem(sys.modules, mod.__name__, mod)
+    monkeypatch.setattr(_Probe, "asked", [])
+    assert resolve(mod.__name__, "probe.C") is None
+    assert _Probe.asked == []
+
+
+@pytest.mark.parametrize("where", ["__init__", "prefix_cache_restore"])
+def test_a_checkpoint_class_that_fails_to_build_or_restore_is_a_miss(
+        tmp_path, monkeypatch, where):
+    """Any error the shard's class raises while it is built or restored
+    makes the lookup a miss."""
+    from helpers import apc_disk_restore
+
+    from gmlx.models.granite_switch.model import SwitchRouterCache
+
+    src = SwitchRouterCache()
+    src.update_and_fetch(mx.zeros((1, 1, 3, 1)), mx.ones((1, 1, 3, 1)))
+    mx.eval(src.state)
+    assert apc_disk_restore(tmp_path / "ok", [src], [1, 2, 3]) is not None
+
+    def fail(self, *args, **kwargs):
+        raise RuntimeError("no cache here")
+
+    monkeypatch.setattr(SwitchRouterCache, where, fail)
+    assert apc_disk_restore(tmp_path / "bad", [src], [1, 2, 3]) is None
 
 
 @pytest.mark.parametrize("spelling", ["owned", "vendored", "stock"])
-def test_a_quantized_checkpoint_round_trips_the_disk_tier(
-        tmp_path, monkeypatch, spelling):
+def test_a_quantized_checkpoint_round_trips_the_disk_tier(tmp_path, spelling):
     """The vendored and stock spellings stand for shards written by earlier
     gmlx releases, which recorded the class under those modules."""
+    from helpers import apc_disk_restore
+
     module = {"owned": KV, "vendored": VLM_CACHE_PATH,
               "stock": _stock(VLM_CACHE_PATH)}[spelling]
-    apc = _mod("gmlx._vendor.mlx_vlm.apc")
     mx.random.seed(5)
     src = owned.KVCache()
     k = mx.random.normal((1, 2, 70, 64))
     src.update_and_fetch(k, k * 0.5)
     q = src.to_quantized(group_size=64, bits=8)
-    store = apc.DiskBlockStore(tmp_path, namespace="t")
-    try:
-        with monkeypatch.context() as m:
-            m.setattr(owned.QuantizedKVCache, "__module__", module)
-            snapshot = apc._DiskExactCacheSnapshot(
-                cache_hash=11, token_ids=(1, 2, 3), extra_hash=0,
-                prompt_cache=[q])
-            path = store.dir / f"exact_{11:032x}{store.SUFFIX}"
-            store._write_exact_cache_snapshot(path, snapshot)
-        assert owned.QuantizedKVCache.__module__ == KV
-        loaded = store.load_exact_cache(11)
-        assert loaded is not None
-        _ids, _extra, caches = loaded
-        back = caches[0]
-        assert type(back) is owned.QuantizedKVCache
-        assert back.offset == q.offset and back.bits == 8
-        for a, b in zip(back.state, q.state):
-            for x, y in zip(a, b):
-                assert mx.array_equal(x, y).item()
-    finally:
-        stop = getattr(store, "close", None) or getattr(store, "stop", None)
-        if callable(stop):
-            stop()
+
+    def edit(prefix, metadata):
+        assert metadata[f"{prefix}_kind"] == "checkpoint"
+        assert metadata[f"{prefix}_module"] == KV
+        metadata[f"{prefix}_module"] = module
+
+    caches = apc_disk_restore(tmp_path, [q], [1, 2, 3], edit)
+    assert caches is not None
+    back = caches[0]
+    assert type(back) is owned.QuantizedKVCache
+    assert back.offset == q.offset and back.bits == 8
+    for a, b in zip(back.state, q.state):
+        for x, y in zip(a, b):
+            assert mx.array_equal(x, y).item()
     assert _no_stock_modules()
 
 

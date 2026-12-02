@@ -45,7 +45,6 @@ from __future__ import annotations
 
 import array as _array
 import hashlib
-import importlib
 import json
 import logging
 import os
@@ -968,10 +967,10 @@ def _resolve_checkpoint_class(module_name: str, qualname: str) -> Optional[type]
     module; only a strict subclass of the cache base that the named module
     defines under that qualname resolves, so an alias or the base is a miss."""
     import sys
+    import types
 
     from .models.cache import _BaseCache
 
-    named = module_name
     if module_name.startswith(_STOCK_PREFIX):
         module_name = _COPY_PREFIX + module_name[len(_STOCK_PREFIX):]
     if not (
@@ -981,14 +980,17 @@ def _resolve_checkpoint_class(module_name: str, qualname: str) -> Optional[type]
     ) or "<locals>" in qualname:
         return None
     value: Any = sys.modules.get(module_name)
-    if value is None:
+    if not isinstance(value, types.ModuleType):
         return None
-    # The shard's spelling, the copy's path, or the module that path is an
-    # alias of (models.cache is gmlx.cache.kv_cache).
-    defined_in = {named, module_name, getattr(value, "__name__", module_name)}
-    for part in qualname.split("."):
-        # vars(), not getattr(): a module __getattr__ may import.
-        value = vars(value).get(part) if hasattr(value, "__dict__") else None
+    # The copy's path, or the module that path is an alias of (models.cache
+    # is gmlx.cache.kv_cache).
+    defined_in = {module_name, value.__name__}
+    for step, part in enumerate(qualname.split(".")):
+        # vars(), not getattr(): a module or class __getattr__ may import.
+        # Past the module only a class is read.
+        if step and not isinstance(value, type):
+            return None
+        value = vars(value).get(part)
         if value is None:
             return None
     if (
@@ -1000,6 +1002,21 @@ def _resolve_checkpoint_class(module_name: str, qualname: str) -> Optional[type]
     ):
         return value
     return None
+
+
+def _loaded_copy_class(module: str, name: str) -> Optional[type]:
+    """gmlx: class ``name`` of the copy's ``module`` (a path under the
+    package), or None where this process has not loaded that module. A
+    shard's kind names a model's cache, and the disk tier never imports a
+    model module for it (unlimited_ocr patches a processor at import)."""
+    import sys
+    import types
+
+    value = sys.modules.get(_COPY_PREFIX + module)
+    if not isinstance(value, types.ModuleType):
+        return None
+    cls = vars(value).get(name)
+    return cls if isinstance(cls, type) else None
 
 
 def _safetensors_dtype_info(dtype: str):
@@ -1780,8 +1797,11 @@ class DiskBlockStore:
 
         kind = metadata.get(f"{prefix}_kind")
         if kind == "ring_kv":
-            from .models.unlimited_ocr.language import RingSlidingKVCache
-
+            RingSlidingKVCache = _loaded_copy_class(  # gmlx: never imports
+                "models.unlimited_ocr.language", "RingSlidingKVCache"
+            )
+            if RingSlidingKVCache is None:
+                return None
             try:
                 window_size = int(metadata[f"{prefix}_window_size"])
                 offset = int(metadata.get(f"{prefix}_offset", "0"))
@@ -1985,8 +2005,11 @@ class DiskBlockStore:
             return c
 
         if kind == "minimax_m3":
-            from .models.minimax_m3_vl.language import MiniMaxM3KVCache
-
+            MiniMaxM3KVCache = _loaded_copy_class(  # gmlx: never imports
+                "models.minimax_m3_vl.language", "MiniMaxM3KVCache"
+            )
+            if MiniMaxM3KVCache is None:
+                return None
             try:
                 offset = int(metadata.get(f"{prefix}_offset", "0"))
                 index_offset = int(metadata.get(f"{prefix}_index_offset", "0"))
@@ -2080,7 +2103,7 @@ class DiskBlockStore:
                     min_capacity_tokens=min_capacity_tokens,
                     eval_targets=loaded_arrays,
                 )
-            except (KeyError, TypeError, ValueError, AttributeError):
+            except Exception:  # gmlx: any failure to build or restore is a miss
                 return None
             eval_targets.extend(loaded_arrays)
             return cache
