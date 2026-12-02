@@ -36,9 +36,10 @@ P3 = [14, 27, 4, 55, 9]
 # MiniMax M3's sparse attention selects blocks per row from its own cache
 # state and takes one row at a time. The wide families' caches have no
 # batch form: the engine prefills their rows one at a time and merges
-# them (MERGED), or never batches them (HY4's latent cache).
+# them (MERGED), or decodes one request at a time (HY4-Flash, whose
+# attention takes one row's positions).
 BATCHED = sorted(set(CONFIGS) - {"minimax_m3"} - WIDE)
-MERGED = ["deepseek_v4", "deepseek_v41", "glm5_next"]
+MERGED = ["deepseek_v4", "deepseek_v41", "glm5_next", "hy_v4"]
 # Families whose trunk takes keep_last itself and whose adapter cuts the
 # columns in the trunk's own order. None yet: the split cuts after ``end``.
 TRUNK_ORDER: frozenset = frozenset()
@@ -309,3 +310,40 @@ def test_a_prefix_copy_of_a_segment_of_recurrent_layers_only_restores_as_the_who
         return outs
 
     _same(run(env.ref), run(env.head), "restored")
+
+
+# A cut that puts single-row layers of each kind on the follower: plain,
+# sliding and wide caches, and a wide family's token ids, key picks and
+# masks crossing the link as carry.
+RESTORED = [("llama", 2), ("ministral3", 2), ("gemma3_text", 2), ("gpt_oss", 2),
+            ("deepseek_v4", 1), ("deepseek_v4", 2), ("glm5_next", 2), ("hy_v4", 1),
+            ("hy_v4", 2), ("hy_v4_flash", 2)]
+
+
+@pytest.mark.parametrize("fam,cut", RESTORED, ids=[f"{f}-cut{c}" for f, c in RESTORED])
+def test_a_prefix_copy_of_one_row_restores_as_the_whole_model(split_env, fam, cut):
+    """The follower's CACHE_EXTRACT takes row 0 of its single-row layers as
+    the whole model's row snapshot takes it; the restored copy and the live
+    caches decode on as the whole model's."""
+    from gmlx.cache.apc_manager import GmlxAPCManager
+    from gmlx.cache.snapshot import row_snapshot
+
+    env = split_env(fam, cut, mx.float32 if fam in F32 else mx.bfloat16)
+    prompt = P1 + P2 + P3
+
+    def run(model):
+        caches = model.make_cache()
+        outs = [_step(model, [prompt], caches)]
+        snap = row_snapshot(caches, 0)
+        assert snap is not None
+        man = GmlxAPCManager(num_blocks=8, block_size=16)
+        assert man.store_exact_cache(prompt, snap)
+        restored, n = man.lookup_exact_cache(prompt + [11])
+        assert n == len(prompt)
+        for live in (restored, caches):
+            for tok in (11, 19, 40):
+                outs.append(_step(model, [[tok]], live))
+        return outs
+
+    _same(run(env.ref), run(env.head), "restored")
+
