@@ -1,0 +1,488 @@
+"""Hy4-flash DFly2 on a tiny random target: greedy decode against plain
+decode, the context the target's selection gives the drafter, the rollback
+of a six-row verify, the draft after a rollback, and the load from a
+``dflash`` GGUF."""
+from __future__ import annotations
+
+import mlx.core as mx
+import numpy as np
+import pytest
+from mlx.utils import tree_flatten
+
+from gmlx.models.hy_v4_flash.dfly2 import (
+    HyV4FlashDFly2Config,
+    HyV4FlashDFly2Drafter,
+    remap_flash_dfly2_arrays,
+)
+from gmlx.models.hy_v4_flash.mtp import HyV4FlashSpecLM
+from test_hy_v4_flash_model import _args
+
+PREFILL_CHUNK = 8
+N_GEN = 24
+BLOCK = 6
+MASK = 31
+# Non-window layers with an indexer, as the released file reads 33, 37
+# and 41. Layer 1 also holds the token history.
+READS = (1, 4)
+# A verify forward runs six rows where plain decode runs one, and the two
+# round differently. A step whose top two logits are closer than this can
+# flip, which is a tie and not a lost token. The greedy tests use weights
+# (GREEDY_SEED) whose every step clears it on both prompts.
+GREEDY_TIE_TOL = 1e-2
+GREEDY_SEED = 2
+
+
+@pytest.fixture(autouse=True)
+def _on_cpu(monkeypatch):
+    # Exact fp32, as test_hy_v4_flash_model.py. The rounds run on the
+    # engine's stream, which a module imported first may have made on the
+    # GPU.
+    import gmlx.spec.speculative as spec
+
+    monkeypatch.setattr(spec, "generation_stream", mx.cpu)
+    prev = mx.default_device()
+    mx.set_default_device(mx.cpu)
+    yield
+    mx.set_default_device(prev)
+
+
+def _randomize(module, seed, scale):
+    mx.random.seed(seed)
+    params = dict(tree_flatten(module.parameters()))
+    module.load_weights(
+        [(k, mx.random.normal(v.shape, scale=scale).astype(v.dtype))
+         for k, v in params.items()])
+    mx.eval(module.parameters())
+
+
+def _lm(seed=7, scale=0.5, **over):
+    lm = HyV4FlashSpecLM(_args(**over))
+    _randomize(lm, seed, scale)
+    return lm
+
+
+def _config(args):
+    return HyV4FlashDFly2Config(
+        text=args, kv_layers=READS, index_layers=READS, mask_token_id=MASK,
+        num_heads=2, top_k=args.index_topk, n_routed_experts=8,
+        num_experts_per_tok=2, moe_intermediate_size=16, moe_latent_size=16,
+        routed_scaling_factor=2.0, correction_size=24)
+
+
+def _drafter(args, cls=HyV4FlashDFly2Drafter, seed=3):
+    drafter = cls(_config(args))
+    _randomize(drafter, seed, 0.3)
+    return drafter
+
+
+def _target(lm):
+    from gmlx.load.mtp_target import MTPTextTarget
+
+    return MTPTextTarget(lm, {"model_type": "hy_v4_flash"})
+
+
+def _prefill(lm, prompt, cache):
+    i, out = 0, None
+    while i < prompt.shape[1]:
+        out = lm(prompt[:, i:i + PREFILL_CHUNK], cache=cache,
+                 return_hidden=True)
+        i += PREFILL_CHUNK
+    return out
+
+
+def _greedy_reference(lm, prompt, n_gen):
+    """Plain greedy decode: the tokens and each step's top-2 margin."""
+    cache = lm.make_cache()
+    logits = _prefill(lm, prompt, cache).logits
+
+    def step(row):
+        srt = mx.sort(row)
+        return int(mx.argmax(row).item()), float((srt[-1] - srt[-2]).item())
+
+    tok, gap = step(logits[0, -1])
+    out, gaps = [tok], [gap]
+    for _ in range(n_gen - 1):
+        logits = lm(mx.array([[tok]], dtype=mx.int32), cache=cache).logits
+        tok, gap = step(logits[0, -1])
+        out.append(tok)
+        gaps.append(gap)
+    return out, gaps
+
+
+def _spec_decode(lm, drafter, prompt, n_gen, block=BLOCK):
+    from gmlx.spec.speculative import stream_speculative
+
+    target = _target(lm)
+    drafter.reset(target)
+    return list(stream_speculative(
+        target, drafter, prompt, prompt_cache=lm.make_cache(),
+        max_tokens=n_gen, sampler=None, draft_block_size=block,
+        prefill_chunk=PREFILL_CHUNK))
+
+
+class _OracleDrafter(HyV4FlashDFly2Drafter):
+    """Drafts a known continuation, so every draft is accepted, but for
+    the script positions in ``_miss``, which it gets wrong."""
+
+    def __init__(self, config):
+        super().__init__(config)
+        self._script = []
+        self._miss = frozenset()
+        self._prompt_len = 0
+
+    def draft_block(self, last_bonus, hidden, cache, block_size, sampler,
+                    token_dtype=mx.int32, greedy=False, stash=None, **kw):
+        tok = super().draft_block(last_bonus, hidden, cache, block_size,
+                                  sampler, token_dtype, greedy, stash, **kw)
+        n = int(tok.shape[1])
+        pos = self._anchor() - self._prompt_len + 1
+        window = self._script[pos:pos + n]
+        if len(window) == n:
+            vocab = int(self.config.text.vocab_size)
+            tok = mx.array(
+                [[(int(t) + (pos + i in self._miss)) % vocab
+                  for i, t in enumerate(window)]], dtype=token_dtype)
+        return tok
+
+
+def _prompt(lm, n=41, seed=11):
+    mx.random.seed(seed)
+    return mx.random.randint(0, lm.args.vocab_size, (1, n)).astype(mx.int32)
+
+
+# 3 tokens start inside the key budget of 8 and cross it in decode; 41
+# select from the start.
+@pytest.mark.parametrize("prompt_len", [3, 41])
+@pytest.mark.parametrize("block", [3, BLOCK])
+def test_greedy_dfly2_decode_gives_the_plain_tokens_through_rejections(
+        prompt_len, block):
+    lm = _lm(seed=GREEDY_SEED)
+    drafter = _drafter(lm.args)
+    prompt = _prompt(lm, prompt_len)
+
+    ref, gaps = _greedy_reference(lm, prompt, N_GEN)
+    spec = _spec_decode(lm, drafter, prompt, N_GEN, block)
+
+    assert min(gaps) > GREEDY_TIE_TOL
+    assert spec == ref
+    assert any(a == 0 for a in drafter.accept_lens)
+
+
+def test_greedy_dfly2_decode_gives_the_plain_tokens_as_drafts_hold_in_part():
+    lm = _lm(seed=GREEDY_SEED)
+    prompt = _prompt(lm)
+    ref, _ = _greedy_reference(lm, prompt, N_GEN)
+    oracle = _drafter(lm.args, cls=_OracleDrafter)
+    oracle._script = ref
+    oracle._prompt_len = prompt.shape[1]
+    oracle._miss = frozenset({3, 4, 11, 19})
+    spec = _spec_decode(lm, oracle, prompt, N_GEN)
+
+    assert spec == ref
+    accepts = list(oracle.accept_lens)
+    assert BLOCK - 1 in accepts
+    assert len(set(accepts)) >= 3
+
+
+def test_a_row_floor_cuts_blocks_and_keeps_the_greedy_tokens():
+    lm = _lm(seed=GREEDY_SEED)
+    drafter = _drafter(lm.args)
+    drafter.row_floor = 0.05
+    prompt = _prompt(lm)
+    ref, _ = _greedy_reference(lm, prompt, N_GEN)
+
+    assert _spec_decode(lm, drafter, prompt, N_GEN) == ref
+    assert 1 <= min(drafter.draft_lens) < BLOCK - 1
+
+
+@pytest.mark.parametrize("anchor", [9, 12, 13, 16, 30])
+def test_the_context_is_the_keys_the_target_row_before_the_anchor_reads(
+        anchor):
+    # Picked pools before the row's group, one the row cannot see yet, and
+    # the group up to the row: the target's own key set for that query.
+    lm = _lm()
+    attn = lm.model.layers[READS[-1]].self_attn
+    drafter = _drafter(lm.args)
+    r = lm.args.index_kpool
+    sel = mx.array([0, 1, (anchor - 1) // r, (anchor - 1) // r + 1],
+                   dtype=mx.int32)
+    pos, keep = drafter._keys(sel, anchor)
+    ref_pos, ref_keep = attn._sparse_keys(sel[None], anchor - 1, 1)
+
+    def kept(p, k):
+        return sorted(int(x) for x in np.array(p)[np.array(k)])
+
+    assert kept(pos, keep) == kept(ref_pos[0], ref_keep[0])
+    assert pos.shape[0] == (sel.shape[0] + 1) * r
+
+
+def test_the_drafter_reads_the_selection_of_the_row_before_the_anchor():
+    lm = _lm()
+    drafter = _drafter(lm.args)
+    drafter.bind(_target(lm))
+    prompt = _prompt(lm, 20)
+    cache = lm.make_cache()
+    _prefill(lm, prompt, cache)
+    # The last chunk ran rows 16..19; the anchor row's predecessor is 19.
+    for layer in READS:
+        sel = lm.model.layers[layer].self_attn.last_sel
+        assert sel.shape[1] == 4
+        assert np.array_equal(np.array(drafter._picked(layer, 20)),
+                              np.array(sel[0, -1]))
+        assert drafter._picked(layer, 15) is None
+
+
+@pytest.mark.parametrize("accepted", [0, 2, 5])
+@pytest.mark.parametrize("prompt_len", [3, 9, 14])
+def test_a_rejected_six_row_verify_leaves_the_caches_of_the_accepted_prefix(
+        prompt_len, accepted):
+    lm = _lm()
+    vocab = lm.args.vocab_size
+    mx.random.seed(1)
+    prompt = mx.random.randint(0, vocab, (1, prompt_len))
+    block = mx.random.randint(0, vocab, (1, BLOCK))
+    nxt = mx.random.randint(0, vocab, (1, 2))
+
+    cache_a = lm.make_cache()
+    lm(prompt, cache=cache_a)
+    hidden, _, sink = lm.speculative_verify_hidden(block, cache_a)
+    assert hidden.shape[1] == BLOCK
+    lm.rollback_speculative_cache(cache_a, sink, accepted, BLOCK)
+    logits_a = lm(nxt, cache=cache_a).logits
+
+    cache_b = lm.make_cache()
+    lm(mx.concatenate([prompt, block[:, :accepted + 1]], axis=1),
+       cache=cache_b)
+    logits_b = lm(nxt, cache=cache_b).logits
+
+    assert float(mx.abs(logits_a - logits_b).max()) < 2e-3
+
+
+@pytest.mark.parametrize("accepted", [0, 2, 5])
+def test_a_draft_after_a_rollback_reads_what_a_fresh_prefill_gives(accepted):
+    # The anchor's context comes from the verify block's selections, at the
+    # row the rollback left last; the correction reads the last layer's.
+    lm = _lm()
+    target = _target(lm)
+    vocab, width = lm.args.vocab_size, lm.args.hidden_size
+    prompt = _prompt(lm, 20)
+    mx.random.seed(4)
+    block = mx.random.randint(0, vocab, (1, BLOCK)).astype(mx.int32)
+    h_prev = mx.random.normal((1, 1, width))
+    anchor_tok = mx.array([5], dtype=mx.int32)
+
+    def draft_rows(drafter):
+        anchor = drafter._anchor()
+        assert all(drafter._picked(i, anchor) is not None for i in READS)
+        ctxs = [drafter._context(i, anchor) for i in range(len(READS))]
+        h = drafter.block_hidden(anchor_tok, h_prev, ctxs, anchor)
+        rows, _, _ = drafter.chain(h, anchor_tok, BLOCK - 1,
+                                   lambda r: mx.argmax(r, axis=-1))
+        return anchor, h, rows
+
+    a = _drafter(lm.args)
+    a.bind(target)
+    cache_a = lm.make_cache()
+    _prefill(lm, prompt, cache_a)
+    _, _, sink = lm.speculative_verify_hidden(block, cache_a)
+    lm.rollback_speculative_cache(cache_a, sink, accepted, BLOCK)
+    anchor_a, h_a, rows_a = draft_rows(a)
+
+    b = _drafter(lm.args)
+    b.bind(target)
+    cache_b = lm.make_cache()
+    _prefill(lm, mx.concatenate([prompt, block[:, :accepted + 1]], axis=1),
+             cache_b)
+    anchor_b, h_b, rows_b = draft_rows(b)
+
+    assert anchor_a == anchor_b == prompt.shape[1] + accepted + 1
+    assert float(mx.abs(h_a - h_b).max()) < 1e-4
+    assert float(mx.abs(rows_a - rows_b).max()) < 1e-3
+
+
+def _file_arrays(args, config, seed=9):
+    """Random tensors under the GGUF's names, in numpy order."""
+    H, heads = args.hidden_size, config.num_heads
+    nope, rope, v = args.qk_nope_head_dim, args.qk_rope_head_dim, args.v_head_dim
+    rank, qr = args.kv_lora_rank, args.q_lora_rank
+    E, inter = config.n_routed_experts, config.moe_intermediate_size
+    lat, corr = config.moe_latent_size, config.correction_size
+    slots = 16
+    shapes = {
+        "output_norm.weight": (H,),
+        "fusion.enorm.weight": (H,),
+        "fusion.hnorm.weight": (H,),
+        "fusion.eh_proj.weight": (H, 2 * H),
+        "fusion.gate.weight": (H,),
+        "corr.hidden_norm.weight": (H,),
+        "corr.embed_norm.weight": (H,),
+        "corr.ffn_gate.weight": (corr, 2 * H),
+        "corr.ffn_up.weight": (corr, 2 * H),
+        "corr.ffn_down.weight": (H, corr),
+        "corr.attn_q_a.weight": (qr, 2 * H),
+        "corr.attn_q_a_norm.weight": (qr,),
+        "corr.attn_q_b.weight": (heads * (nope + rope), qr),
+        "corr.attn_kv.weight": (rank + rope, 2 * H),
+        "corr.attn_kv_a_norm.weight": (rank,),
+        "corr.attn_kv_b.weight": (heads * (nope + v), rank),
+        "corr.attn_output.weight": (H, heads * v),
+        "corr.attn_sinks.weight": (heads,),
+        "corr.block_sinks.weight": (heads,),
+        "corr.block_rel_bias.weight": (heads, slots),
+        "corr.block_gate.weight": (heads, 2 * H),
+        "corr.block_gate_bias.weight": (heads, slots),
+    }
+    for i in range(len(config.kv_layers)):
+        shapes.update({f"blk.{i}.{k}": s for k, s in {
+            "attn_norm.weight": (H,),
+            "attn_q_a.weight": (qr, H),
+            "attn_q_a_norm.weight": (qr,),
+            "attn_q_b.weight": (heads * (nope + rope), qr),
+            "attn_kv_a_mqa.weight": (rank + rope, H),
+            "attn_kv_a_norm.weight": (rank,),
+            "attn_kv_b.weight": (heads * (nope + v), rank),
+            "attn_sinks.weight": (heads,),
+            "attn_gate.weight": (heads * v, H),
+            "attn_output.weight": (H, heads * v),
+            "post_attention_norm.weight": (H,),
+            "ffn_norm.weight": (H,),
+            "ffn_combine_norm.weight": (H,),
+            "ffn_gate_inp.weight": (E, H),
+            "exp_probs_b.bias": (E,),
+            "ffn_gate_exps.weight": (E, inter, lat),
+            "ffn_up_exps.weight": (E, inter, lat),
+            "ffn_down_exps.weight": (E, lat, inter),
+            "ffn_routed_down.weight": (lat, H),
+            "ffn_routed_up.weight": (H, lat),
+            "ffn_gate_shexp.weight": (inter, H),
+            "ffn_up_shexp.weight": (inter, H),
+            "ffn_down_shexp.weight": (H, inter),
+        }.items()})
+    rng = np.random.default_rng(seed)
+    return {k: rng.normal(scale=0.3, size=s).astype(np.float32)
+            for k, s in shapes.items()}
+
+
+def test_the_remap_fills_every_drafter_parameter_and_refuses_strangers():
+    args = _args()
+    config = _config(args)
+    arrays = {k: mx.array(v) for k, v in _file_arrays(args, config).items()}
+    out, meta = remap_flash_dfly2_arrays(
+        arrays, {}, args=args, n_layers=len(READS),
+        num_heads=config.num_heads)
+    want = dict(tree_flatten(HyV4FlashDFly2Drafter(config).parameters()))
+    assert set(out) == set(want) and not meta
+    assert all(out[k].shape == want[k].shape for k in want)
+    # The value half of kv_b is the second part of each head's rows.
+    nope = args.qk_nope_head_dim
+    kv_b = np.array(arrays["corr.attn_kv_b.weight"]).reshape(
+        config.num_heads, -1, args.kv_lora_rank)
+    assert np.array_equal(np.array(out["correction.attn.unembed_out.weight"]),
+                          kv_b[:, nope:])
+    assert np.array_equal(np.array(out["correction.attn.embed_q.weight"]),
+                          kv_b[:, :nope].swapaxes(1, 2))
+
+    with pytest.raises(RuntimeError, match="unexpected tensor"):
+        remap_flash_dfly2_arrays(
+            {**arrays, "blk.0.attn_q_norm.weight": mx.zeros(4)}, {},
+            args=args, n_layers=len(READS), num_heads=config.num_heads)
+
+
+def _write_dflash(path, args, config, arrays, q8=()):
+    import gguf
+
+    w = gguf.GGUFWriter(str(path), "dflash")
+    pre = "dflash."
+    w.add_uint32(pre + "block_count", len(config.kv_layers))
+    w.add_uint32(pre + "embedding_length", args.hidden_size)
+    w.add_uint32(pre + "attention.head_count", config.num_heads)
+    w.add_uint32(pre + "attention.q_lora_rank", args.q_lora_rank)
+    w.add_uint32(pre + "attention.kv_lora_rank", args.kv_lora_rank)
+    w.add_uint32(pre + "rope.dimension_count", args.qk_rope_head_dim)
+    w.add_uint32(pre + "expert_count", config.n_routed_experts)
+    w.add_uint32(pre + "expert_used_count", config.num_experts_per_tok)
+    w.add_uint32(pre + "expert_feed_forward_length",
+                 config.moe_intermediate_size)
+    w.add_uint32(pre + "expert_latent_length", config.moe_latent_size)
+    w.add_uint32(pre + "expert_shared_count", 1)
+    w.add_float32(pre + "expert_weights_scale", config.routed_scaling_factor)
+    w.add_array(pre + "swiglu_clamp_exp", [10.0] * len(config.kv_layers))
+    w.add_string(pre + "kind", "dfly2")
+    w.add_uint32(pre + "block_size", BLOCK)
+    w.add_bool(pre + "attention.causal", False)
+    w.add_array(pre + "target_kv_layers", list(config.kv_layers))
+    w.add_array(pre + "target_index_layers", list(config.index_layers))
+    w.add_uint32(pre + "attention.indexer.top_k", config.top_k)
+    w.add_bool(pre + "sample_from_anchor", False)
+    w.add_bool(pre + "has_confidence_head", False)
+    w.add_uint32("tokenizer.ggml.mask_token_id", MASK)
+    for name, arr in arrays.items():
+        if name in q8:
+            qt = gguf.GGMLQuantizationType.Q8_0
+            w.add_tensor(name, gguf.quants.quantize(arr, qt), raw_dtype=qt)
+        else:
+            w.add_tensor(name, arr)
+    w.write_header_to_file()
+    w.write_kv_data_to_file()
+    w.write_tensors_to_file()
+    w.close()
+
+
+def test_the_loader_builds_binds_and_drafts_from_a_dflash_gguf(tmp_path):
+    import gguf
+
+    from gmlx.load.arch_table import dflash_container
+    from gmlx.spec.mtp_load import (
+        _assistant_kind,
+        _dflash2_row_floor,
+        _load_assistant_drafter,
+    )
+
+    # A latent of 32 lets kv_b go out as Q8_0 rows, as the released file's.
+    lm = _lm(kv_lora_rank=32)
+    args = lm.args
+    config = _config(args)
+    arrays = _file_arrays(args, config)
+    q8 = ("blk.0.attn_kv_b.weight", "corr.attn_kv_b.weight")
+    path = tmp_path / "Hy4-flash-DFly2.gguf"
+    _write_dflash(path, args, config, arrays, q8=q8)
+    assert dflash_container(arrays) == "dfly2"
+
+    target = _target(lm)
+    text_config = {"model_type": "hy_v4_flash", **{
+        k: getattr(args, k) for k in args.__dataclass_fields__}}
+    assert _assistant_kind("hy_v4_flash", str(path)) == "dflash"
+    drafter = _load_assistant_drafter(
+        str(path), target, text_config, zero_copy=False,
+        log=lambda *a, **k: None)
+    assert isinstance(drafter, HyV4FlashDFly2Drafter)
+    assert drafter.config.kv_layers == READS
+    assert drafter.config.num_heads == config.num_heads
+    assert drafter.config.correction_size == config.correction_size
+    assert drafter.config.moe_latent_size == config.moe_latent_size
+    assert drafter.config.causal and not drafter.config.confidence_head
+    assert lm.model.layer_tap == drafter._tap
+    assert all(lm.model.layers[i].self_attn.keep_sel for i in READS)
+    assert drafter.mtp_width_limit == 1
+    assert drafter.row_floor == _dflash2_row_floor("hy_v4_flash")
+
+    # The quantized kv_b splits as its dequantized rows.
+    qt = gguf.GGMLQuantizationType.Q8_0
+    kv_b = gguf.quants.dequantize(
+        gguf.quants.quantize(arrays["corr.attn_kv_b.weight"], qt), qt)
+    kv_b = kv_b.reshape(config.num_heads, -1, args.kv_lora_rank)
+    got = np.array(drafter.correction.attn.unembed_out.weight.astype(
+        mx.float32))
+    assert np.abs(got - kv_b[:, args.qk_nope_head_dim:]).max() < 1e-2
+
+    cache = lm.make_cache()
+    _prefill(lm, _prompt(lm, 9), cache)
+    drafter.reset(target)
+    toks = drafter.draft_block(3, mx.zeros((1, args.hidden_size)), None,
+                               BLOCK, None, greedy=True)
+    assert toks.shape == (1, BLOCK - 1)
+
+    with pytest.raises(ValueError, match="Hy4-flash target"):
+        _load_assistant_drafter(
+            str(path), target, {**text_config, "model_type": "qwen3"},
+            zero_copy=False, log=lambda *a, **k: None)

@@ -723,7 +723,12 @@ class HyV4FlashAttention(nn.Module):
     The rope half never enters the SDPA call: its scores are passed as the
     float ``mask`` argument, and the bool visibility folds into them,
     because mx.fast SDPA deviates when a bool mask and a sinks term meet.
+
+    With ``keep_sel`` set (the DFly2 drafter's bind), a call keeps its
+    indexer's selection as ``last_sel``.
     """
+
+    keep_sel = False
 
     def __init__(self, args: ModelArgs, layer_idx: int):
         super().__init__()
@@ -1072,6 +1077,8 @@ class HyV4FlashAttention(nn.Module):
                 buf = pool_cache.buf_kv
                 if buf is not None:
                     depends_keys(kv_cache, (buf, pool_cache.buf_gate))
+            if self.keep_sel:
+                object.__setattr__(self, "last_sel", sel)
             if _sparse_disabled():
                 sel = None
 
@@ -1322,6 +1329,9 @@ class HyV4FlashModel(nn.Module):
             for slot, layer_id in enumerate(args.engram_layer_ids):
                 self.layers[layer_id].engram = Engram(args)
                 self.layers[layer_id].engram_slot = slot
+        # Called as tap(layer, cache entry, attention) after each layer:
+        # the DFly2 drafter reads its paired layers' keys and selections.
+        self.layer_tap = None
 
     def _history_slot(self, cache):
         """The engram token history, held on the first engram layer."""
@@ -1409,12 +1419,15 @@ class HyV4FlashModel(nn.Module):
             (h.shape[0], h.shape[1], self.args.hc_mult, h.shape[2])))
 
         pending = prev = None
-        for layer, layer_cache in zip(self.layers, cache):
+        tap = self.layer_tap
+        for i, (layer, layer_cache) in enumerate(zip(self.layers, cache)):
             if layer.engram is not None and live is not None:
                 if pending is not None:
                     h, pending = prev.close(pending), None
                 h = layer.engram(h, rows[layer.engram_slot], live)
             pending, prev = layer.body(h, pending, layer_cache, pos), layer
+            if tap is not None:
+                tap(i, layer_cache, layer.self_attn)
         if pending is not None:
             h = prev.close(pending)
 

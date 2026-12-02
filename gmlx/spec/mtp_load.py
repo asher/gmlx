@@ -1997,6 +1997,7 @@ def _load_dflash_drafter(
         "dflash": _load_plain_dflash_drafter,
         "lilicorr": _load_lilicorr_drafter,
         "dflash_dspark_inkling2": _load_inkling2_dspark_drafter,
+        "dfly2": _load_hy_v4_flash_dfly2_drafter,
     }
     loader = loaders.get(container)
     if loader is None:
@@ -2365,6 +2366,136 @@ def _load_hy_v4_dfly2_drafter(
     validate_drafter(drafter)
     _patch_draft_head_quantized(drafter, default=_DFLY2_DRAFT_HEAD)
     _stamp_mtp_width_cap(drafter, "hy_v4", target=target, hard_limit=1,
+                         log=log)
+    return drafter
+
+
+def _load_hy_v4_flash_dfly2_drafter(
+    draft_gguf_path: str,
+    target,
+    target_config_dict: dict,
+    *,
+    arrays: dict,
+    kquant_meta: dict,
+    meta: dict,
+    shapes: dict | None = None,
+    active_before: float | None = None,
+    log=loadlog.verbose_print,
+):
+    """Build, load and bind the Hy4-flash DFly2 drafter (``dflash`` with
+    ``dflash.kind`` dfly2): MoE MLA layers over the target's own cached
+    keys at the layers the file names, an MTP fusion on the anchor slot
+    and a hidden correction with an attentive read before the target's
+    head. The block trains causal (AngelSpec's Hy4 DFly2 recipes), which
+    the file's ``dflash.attention.causal`` does not record."""
+    from gmlx.models.hy_v4_flash.dfly2 import (
+        FP32_KEEP,
+        HyV4FlashDFly2Config,
+        HyV4FlashDFly2Drafter,
+        remap_flash_dfly2_arrays,
+    )
+    from gmlx.models.hy_v4_flash.model import ModelArgs
+
+    family = target_config_dict.get("model_type")
+    if family not in _arch_table.DFLASH_CONTAINER_TARGETS["dfly2"]:
+        raise ValueError(
+            f"{draft_gguf_path}: a dfly2 drafter drives a Hy4-flash target, "
+            f"not {family!r}")
+    kind = meta.get("dflash.kind")
+    if kind not in (None, "dfly2"):
+        raise ValueError(f"{draft_gguf_path}: dflash.kind {kind!r} is not "
+                         "dfly2")
+    args = ModelArgs.from_dict(target_config_dict)
+    if not args.rope_traditional:
+        raise ValueError(
+            f"{draft_gguf_path}: the target rotates NeoX halves; the dfly2 "
+            "drafter's rope rows are interleaved")
+    pre = "dflash."
+    hidden = read_int(meta, pre + "embedding_length")
+    if hidden != int(args.hidden_size):
+        raise ValueError(
+            f"{draft_gguf_path}: drafter width {hidden} != target "
+            f"{args.hidden_size}")
+    for key, want in (("attention.kv_lora_rank", args.kv_lora_rank),
+                      ("attention.q_lora_rank", args.q_lora_rank),
+                      ("rope.dimension_count", args.qk_rope_head_dim)):
+        got = read_int(meta, pre + key)
+        if got is not None and got != int(want):
+            raise ValueError(f"{draft_gguf_path}: {pre}{key} {got} != "
+                             f"target {want}")
+    kv_layers = tuple(int(i) for i in meta.get(pre + "target_kv_layers") or ())
+    index_layers = tuple(
+        int(i) for i in meta.get(pre + "target_index_layers") or kv_layers)
+    n_layers = read_int(meta, pre + "block_count") or 0
+    mask_id = read_int(meta, "tokenizer.ggml.mask_token_id")
+    if (not kv_layers or len(kv_layers) != n_layers or mask_id is None
+            or len(index_layers) != n_layers):
+        raise ValueError(
+            f"{draft_gguf_path}: dfly2 metadata is incomplete "
+            f"(target_kv_layers={kv_layers}, block_count={n_layers}, "
+            f"mask_token_id={mask_id})")
+    if meta.get(pre + "sample_from_anchor"):
+        raise ValueError(f"{draft_gguf_path}: a dfly2 drafter that samples "
+                         "from the anchor is not supported")
+    native_total, block_total = _drafter_block_depths(
+        read_int(meta, pre + "block_size") or 6)
+    heads = read_int(meta, pre + "attention.head_count") or 32
+    # GGUF order: the SwiGLU's gate is [2 * hidden, intermediate].
+    corr = shapes.get("corr.ffn_gate.weight") if shapes else None
+    config = HyV4FlashDFly2Config(
+        text=args,
+        kv_layers=kv_layers,
+        index_layers=index_layers,
+        mask_token_id=int(mask_id),
+        num_heads=int(heads),
+        top_k=int(read_int(meta, pre + "attention.indexer.top_k")
+                  or args.index_topk),
+        n_routed_experts=int(read_int(meta, pre + "expert_count") or 128),
+        num_experts_per_tok=int(read_int(meta, pre + "expert_used_count")
+                                or 3),
+        moe_intermediate_size=int(
+            read_int(meta, pre + "expert_feed_forward_length") or 1536),
+        moe_latent_size=int(read_int(meta, pre + "expert_latent_length")
+                            or 0),
+        n_shared_experts=int(read_int(meta, pre + "expert_shared_count")
+                             or 1),
+        routed_scaling_factor=float(
+            meta.get(pre + "expert_weights_scale") or 1.0),
+        swiglu_limit=float((meta.get(pre + "swiglu_clamp_exp") or [0.0])[0]),
+        correction_size=int(corr[-1]) if corr else int(args.hidden_size),
+        native_block_size=native_total,
+        block_size=block_total,
+        confidence_head=bool(meta.get(pre + "has_confidence_head")),
+    )
+    if config.confidence_head:
+        raise ValueError(f"{draft_gguf_path}: a dfly2 confidence head is not "
+                         "supported on Hy4-flash")
+    drafter = HyV4FlashDFly2Drafter(config)
+    drafter.row_floor = _dflash2_row_floor(family)
+    log(f"[mtp] drafter: hy_v4_flash dfly2 layers={n_layers} reads={kv_layers} "
+        f"experts={config.n_routed_experts}x{config.num_experts_per_tok} "
+        f"block_total={block_total}"
+        + (f"; row floor {drafter.row_floor:g}" if drafter.row_floor else ""))
+    d_weights, d_meta = remap_flash_dfly2_arrays(
+        arrays, kquant_meta, args=args, n_layers=n_layers,
+        num_heads=config.num_heads)
+    _install_and_load(
+        drafter,
+        d_weights,
+        d_meta,
+        log=log,
+        sanitize=False,
+        fp32_keep=FP32_KEEP,
+        source_key=weights_source_key(draft_gguf_path),
+        active_before=active_before,
+    )
+    drafter.bind(target)
+
+    from .drafter_protocol import validate_drafter
+
+    validate_drafter(drafter)
+    _patch_draft_head_quantized(drafter, default=_DFLY2_DRAFT_HEAD)
+    _stamp_mtp_width_cap(drafter, family, target=target, hard_limit=1,
                          log=log)
     return drafter
 

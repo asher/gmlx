@@ -217,6 +217,8 @@ MTP_DRAFTER_ARCHES = {
     "inkling2": ("dflash",),
     # Tencent's DFly2 drafter for full Hy4.
     "hy_v4": ("hy_v4_dfly2",),
+    # The DFly2 MoE drafter for Hy4-flash, in llama.cpp's dflash container.
+    "hy_v4_flash": ("dflash",),
 }
 
 
@@ -259,7 +261,7 @@ ASR_COMPANION_REPOS = {
 NATIVE_ASR_ENCODER_ARCHES = frozenset({"pee"})
 
 
-# llama.cpp packs five drafters under the ``dflash`` arch and tells them
+# llama.cpp packs six drafters under the ``dflash`` arch and tells them
 # apart by tensor names. The container decides which targets a drafter
 # can drive. The loader refuses any other target, and discovery does not
 # pair one.
@@ -272,6 +274,7 @@ DFLASH_CONTAINER_TARGETS = {
     "lilicorr": ("nemotron_h",),
     "dspark": ("deepseek_v4",),
     "dflash_dspark_inkling2": ("inkling2",),
+    "dfly2": ("hy_v4_flash",),
 }
 
 
@@ -279,8 +282,9 @@ def dflash_container(names) -> str | None:
     """Which drafter a ``dflash`` GGUF holds, from its tensor names, or
     None when they match no known container.
 
-    The DeepSeek-V4 DSpark carries MLA's ``attn_q_a`` or the
-    hyper-connection head, LiLiCorr its ``lilicorr.*`` lattice head, the
+    The Hy4-flash DFly2 carries MLA's ``attn_q_a`` and its hidden
+    correction under ``corr.*``, the DeepSeek-V4 DSpark MLA's ``attn_q_a``
+    or the hyper-connection head, LiLiCorr its ``lilicorr.*`` lattice head, the
     DFlash-backbone DSpark the markov head on plain ``attn_q`` layers,
     DFlash 2 the candidate selector, plain DFlash ``attn_q`` with per-head
     QK-norms and no hyper-connections. The Inkling 2 DSpark adds a
@@ -288,6 +292,9 @@ def dflash_container(names) -> str | None:
     (``dspark_hidden_out``), or in llama.cpp's mainline layout through its
     own ``markov_w2`` beside the head's context mix (``markov_ctx_mix``)."""
     names = list(names)
+    if (any(n.startswith("corr.") for n in names)
+            and any(".attn_q_a" in n for n in names)):
+        return "dfly2"
     if any(n.startswith("output_hc_") or ".attn_q_a" in n for n in names):
         return "dspark"
     if any(n.startswith("lilicorr.") for n in names):
