@@ -13,15 +13,13 @@ adhere to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   `gmlx train` or llama.cpp.
 - Hy4 drafts with Tencent's DFly2 drafter, from `--draft-gguf` or the
   model's folder, when the drafter fits beside the experts in memory.
-- Hy4-flash drafts with its DFly2 drafter from `--draft-gguf`, which
-  decodes code output about a third faster.
+- Hy4-flash drafts with its DFly2 drafter from `--draft-gguf`, or from its
+  folder in `gmlx serve`, which decodes code output about a third faster.
 - A model's `tables` key picks where its lookup tables live: `memory` holds
   them when the model fits, `disk` reads them from the GGUF.
 
 ### Fixed
 
-- A Hy4 DFly2 drafter file that lacks tensors or holds them in other shapes
-  is refused at load with their names, where it loaded with them at random.
 - Qwen3.5, Qwen3.6 and Qwen3.8-Flash-Next GGUFs from newer llama.cpp
   converters, which merge `attn_qkv_gate` and `ssm_beta_alpha`, now load and
   take LoRA adapters, including ones on the merged tensors.
@@ -50,6 +48,8 @@ adhere to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   batched decode of 2 to 8 streams takes the same faster indexer path.
 - Hy4-flash holds its engram table in memory when the whole model fits: long
   prompts prefill 20 to 38% faster, and decode is about 3% faster.
+- Long prompts prefill faster with speculative decoding on a DFlash, DFly2
+  or gemma-4 assistant drafter.
 - Requires mlx-kquant 0.5.16.
 
 ### Fixed

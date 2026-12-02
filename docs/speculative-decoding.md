@@ -208,8 +208,10 @@ one that `--draft-gguf` names streams the experts.
 has the lines each case prints.
 
 Hy4-flash drafts with its DFly2 drafter, a `dflash` GGUF passed with
-`--draft-gguf`. Its three layers read the cached keys of three of the
-target's layers, each through the keys that layer's indexer picked. A
+`--draft-gguf`. `gmlx serve` also pairs one it finds in the model's own
+folder; `gmlx run` takes it from `--draft-gguf` only. Its three layers
+read the cached keys of three of the target's layers, each through the
+keys that layer's indexer picked. A
 round drafts up to 5 tokens and ends the block where the product of their
 pick probabilities falls under 0.3, so the target verifies fewer rows
 where drafts are unlikely to hold. Code output gains the most, about a
