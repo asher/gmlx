@@ -133,9 +133,16 @@ def wire_skip(shards, segment: Segment) -> list[str]:
 
 
 def held_bytes(shards, segment: Segment) -> int:
-    """The bytes of the tensors of ``shards`` that ``segment`` reads. Reads
+    """The bytes of the tensors of ``shards`` that ``segment``'s load holds:
+    those it reads, less the lookup tables it reads from the file, by the
+    rule a whole load follows (``table_pread.deferred_tables``). Reads
     only the headers."""
     from gmlx.load.headerscan import scan_gguf
+    from gmlx.stream.table_pread import deferred_tables
 
-    return sum(int(t.nbytes) for s in shards for t in scan_gguf(s, array_limit=0).tensors
-               if segment.holds(t.name))
+    shards = list(shards)
+    scans = [scan_gguf(s, array_limit=0) for s in shards]
+    arch = scans[0].kv.get("general.architecture") if scans else None
+    unheld = deferred_tables(shards, arch, holds=segment.holds) if arch else {}
+    return sum(int(t.nbytes) for h in scans for t in h.tensors
+               if segment.holds(t.name) and t.name not in unheld)

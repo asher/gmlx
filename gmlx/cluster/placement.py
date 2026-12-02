@@ -491,10 +491,14 @@ def layer_costs_of(gguf_path: str, spec: ClusterSpec, *, ctx: int, width: int = 
                    env: dict | None = None, priced=None) -> LayerCosts:
     """The costs of a GGUF's layers: tensor bytes from the headers of
     every shard, KV from ``capacity.boot_costs`` under ``env``, and the
-    prefill transient at ``ctx`` for ``width`` rows."""
+    prefill transient at ``ctx`` for ``width`` rows. A lookup table a
+    segment's load reads from the file is held by no node."""
+    import sys
+
     from gmlx.commands.tool_preflight import _shards
     from gmlx.load.headerscan import scan_gguf
     from gmlx.serve import capacity
+    from gmlx.stream.table_pread import deferred_tables
 
     from .segment import _matches
 
@@ -502,8 +506,20 @@ def layer_costs_of(gguf_path: str, spec: ClusterSpec, *, ctx: int, width: int = 
     weights = [0] * n
     head = shared = extra = 0
     edge = tuple(spec.embed_tensors) + tuple(spec.head_tensors)
-    for shard in _shards(gguf_path):
-        for t in scan_gguf(shard, array_limit=0).tensors:
+    shards = list(_shards(gguf_path))
+    scans = [scan_gguf(shard, array_limit=0) for shard in shards]
+    arch = scans[0].kv.get("general.architecture") if scans else None
+    # A load defers its tables when the rest of it is under the node's
+    # stream budget, and an offer's room sits under that budget: every
+    # range that fits its node reads them from the file, and one that
+    # does not fits neither way. The node's LOAD prices them by its own
+    # budget (segment.held_bytes).
+    unheld = (deferred_tables(shards, arch, budget=sys.maxsize, latched=False, env=env,
+                              holds=lambda name: True) if arch else {})
+    for h in scans:
+        for t in h.tensors:
+            if t.name in unheld:
+                continue
             b = block_of(t.name)
             if b is not None:
                 # Each charge matches Segment.holds: an extra tensor on every

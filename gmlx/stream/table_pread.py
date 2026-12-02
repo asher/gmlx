@@ -260,8 +260,8 @@ def oversize_tables(shards: list[str], arch: str | None,
 
 def deferred_tables(shards: list[str], arch: str | None,
                     cap: int | None = None, *, budget: int | None = None,
-                    latched: bool | None = None,
-                    env=None) -> dict[str, TableSource]:
+                    latched: bool | None = None, env=None,
+                    holds=None) -> dict[str, TableSource]:
     """Streamable tables of ``arch`` in ``shards`` that a load reads from
     the file, as wire name -> source: the oversize ones, and, on an arch
     that reads its tables ahead (``table_stream.tables_read_ahead``), all
@@ -270,13 +270,18 @@ def deferred_tables(shards: list[str], arch: str | None,
     model loads with its experts resident. Under a stream flag
     (``latched``, read from the latch when None) the install's ladder
     streams the tables instead. ``budget`` defaults to the device stream
-    budget. A function of the files, the build and the budget: the wire
-    load calls it for the skip list, the model install for the
-    sources."""
+    budget. ``holds``, a test on tensor names, is a load of part of the
+    file (a split model's segment): its tables and the bytes it reads
+    stand for the file's. A function of the files, the build and the
+    budget: the wire load calls it for the skip list, the model install
+    for the sources."""
     from .table_stream import latched as table_latch
     from .table_stream import tables_read_ahead, unflagged_tables_stream
 
     sources, held = _table_sources(shards, arch, cap)
+    if holds is not None:
+        sources = {n: s for n, s in sources.items() if holds(n)}
+        held &= sources.keys()
     if not sources:
         return {}
     if latched is None:
@@ -289,12 +294,23 @@ def deferred_tables(shards: list[str], arch: str | None,
             budget = stream_budget_bytes()
         from gmlx.load.discovery import text_tensor_bytes
 
-        text = text_tensor_bytes(shards[0]) if shards else None
+        if holds is None:
+            text = text_tensor_bytes(shards[0]) if shards else None
+        else:
+            text = _held_bytes(shards, holds)
         tbytes = sum(s.nbytes for s in sources.values())
         if text and unflagged_tables_stream(shards[0], text, tbytes, budget,
                                             env):
             return sources
     return {n: s for n, s in sources.items() if n in held}
+
+
+def _held_bytes(shards: list[str], holds) -> int:
+    """Bytes of the tensors of ``shards`` whose names pass ``holds``."""
+    from gmlx.load.headerscan import scan_gguf
+
+    return sum(int(t.nbytes) for shard in shards
+               for t in scan_gguf(shard, array_limit=0).tensors if holds(t.name))
 
 
 def oversize_names(path: str, cap: int | None = None) -> list[str]:

@@ -306,6 +306,74 @@ def test_a_gguf_is_priced_from_its_header(llama):
     assert split_plan.kind == "split" and split_plan.nodes == ("alpha", "beta")
 
 
+LAYER, EDGE, TABLE = 32 * 32 * 4, 8 * 32 * 4, 256 * 32
+
+
+@pytest.fixture
+def engram_gguf(tmp_path):
+    """A Hy4-flash header: four layers, the embedding and head, and an
+    engram table."""
+    gguf = pytest.importorskip("gguf")
+    import numpy as np
+
+    path = str(tmp_path / "engram.gguf")
+    w = gguf.GGUFWriter(path, "hy_v4_flash")
+    for i in range(4):
+        w.add_tensor(f"blk.{i}.ffn_up.weight", np.zeros((32, 32), np.float32))
+    w.add_tensor("token_embd.weight", np.zeros((8, 32), np.float32))
+    w.add_tensor("output.weight", np.zeros((8, 32), np.float32))
+    w.add_tensor("per_layer_token_embd.weight", np.zeros((256, 32), np.int8),
+                 raw_dtype=gguf.GGMLQuantizationType.I8)
+    w.write_header_to_file()
+    w.write_kv_data_to_file()
+    w.write_tensors_to_file()
+    w.close()
+    return path
+
+
+def test_an_engram_table_a_segment_reads_from_the_file_is_held_by_no_mac(engram_gguf,
+                                                                        monkeypatch):
+    """A load reads its engram table from the file when the rest of what it
+    holds is under its stream budget. The planner prices each range as such
+    a load (a range that fits its Mac is under that budget), and a
+    segment's load and its Mac's LOAD gate apply the rule to the segment,
+    not to the whole file."""
+    import gmlx.device as device
+    import gmlx.stream.table_stream as ts
+    from gmlx.load import wire
+    from gmlx.stream.table_pread import deferred_tables
+
+    monkeypatch.setenv("GMLX_TABLE_MAX_BUFFER", str(1 << 40))
+    monkeypatch.delenv("GMLX_STREAM_PLE", raising=False)
+    monkeypatch.setattr(ts, "_FOR_MEMORY", set())
+    monkeypatch.setattr(placement, "_per_layer_kv", lambda cfg, costs, n: (((),) * n, ()))
+    spec = _spec(4, (2, 3))
+
+    def priced():
+        return placement.layer_costs_of(engram_gguf, spec, ctx=64,
+                                        priced=({}, None, None, False))
+
+    costs = priced()
+    assert (costs.weights, costs.head_bytes, costs.shared_bytes) == ((LAYER,) * 4, 2 * EDGE, 0)
+    pr = placement._Pricer(costs, 64, 1, None)
+    assert (pr.weights(0, 2, True), pr.weights(2, 4, False)) == (2 * LAYER + 2 * EDGE, 2 * LAYER)
+
+    follower = segment.Segment.of(spec, 2, 4)
+    skip = segment.wire_skip([engram_gguf], follower)
+    # The follower's rest fits the budget, the whole file's does not.
+    monkeypatch.setattr(device, "stream_budget_bytes", lambda: 2 * LAYER)
+    assert deferred_tables([engram_gguf], "hy_v4_flash") == {}
+    assert wire._deferred_table_names([engram_gguf], "hy_v4_flash", skip) == \
+        ["per_layer_token_embd.weight"]
+    assert segment.held_bytes([engram_gguf], follower) == 2 * LAYER
+    monkeypatch.setattr(device, "stream_budget_bytes", lambda: 2 * LAYER - 1)
+    assert wire._deferred_table_names([engram_gguf], "hy_v4_flash", skip) == []
+    assert segment.held_bytes([engram_gguf], follower) == 2 * LAYER + TABLE
+    # GMLX_STREAM_PLE=0 keeps the table resident, on every Mac.
+    monkeypatch.setenv("GMLX_STREAM_PLE", "0")
+    assert priced().shared_bytes == TABLE
+
+
 def test_a_model_type_that_is_not_split_plans_local(llama, monkeypatch):
     import gmlx.cluster.contract as contract
 

@@ -67,7 +67,7 @@ def load_gguf_wire_bytes(
     if shards is None:
         shards = find_split_shards(gguf_path)
     arch = _arch_of(shards, arch)
-    tables = _deferred_table_names(shards, arch)
+    tables = _deferred_table_names(shards, arch, extra_skip)
     skip = sorted(set(tables) | set(extra_skip)) if extra_skip else tables
     arrays: dict[str, mx.array] = {}
     kquant_meta: dict[str, str] = {}
@@ -257,10 +257,12 @@ def _raise_if_oversize(shard: str, skip, err: Exception) -> None:
         f"tensor needs a smaller quant or a machine with more memory") from err
 
 
-def _deferred_table_names(shards: list[str], arch: str | None) -> list[str]:
+def _deferred_table_names(shards: list[str], arch: str | None,
+                          extra_skip=()) -> list[str]:
     """Wire names of the streamable tables the load reads from the file:
     too large for one array, or read there to bring the load under the
-    stream budget."""
+    stream budget. A load that skips ``extra_skip`` prices what it
+    holds."""
     from gmlx.stream.table_pread import deferred_tables
 
     if arch is None:
@@ -268,7 +270,9 @@ def _deferred_table_names(shards: list[str], arch: str | None) -> list[str]:
         arch = scan_gguf(
             shards[0], include_tensors=False, array_limit=0
         ).kv.get("general.architecture")
-    return sorted(deferred_tables(shards, arch))
+    skipped = frozenset(extra_skip)
+    holds = (lambda name: name not in skipped) if skipped else None
+    return sorted(deferred_tables(shards, arch, holds=holds))
 
 
 # Tensor-name remap + layout transforms
