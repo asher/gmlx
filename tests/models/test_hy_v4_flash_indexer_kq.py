@@ -153,6 +153,76 @@ def test_a_prefill_chunk_picks_the_fp32_top_pools(dtype):
         offset += length
 
 
+def _routed(monkeypatch, dtype, limit, length, offset):
+    """The selection of one call of ``length`` rows at ``offset`` with the
+    decode-width route taken up to ``limit`` rows (None: the module's
+    limit), and which routes ran."""
+    if limit is not None:
+        monkeypatch.setattr(flash, "_IDX_KQ_MAX_L", limit)
+    ran = []
+    real_chunk = HyV4FlashIndexer._select_chunk
+    score, select = flash._kq_indexer_kernels()
+
+    def chunk(self, *a, **kw):
+        ran.append("chunk")
+        return real_chunk(self, *a, **kw)
+
+    def decode(*a, **kw):
+        ran.append("decode")
+        return score(*a, **kw)
+
+    monkeypatch.setattr(HyV4FlashIndexer, "_select_chunk", chunk)
+    monkeypatch.setattr(flash, "_kq_indexer_kernels", lambda: (decode, select))
+    idx = _indexer(dtype)
+    pool = flash.DS4PoolingCache(KPOOL, lookback=False)
+    mx.random.seed(11)
+    # Ahead of the call the selection does not bind: no route runs.
+    assert idx(mx.random.normal((1, offset, HIDDEN)).astype(dtype),
+               mx.random.normal((1, offset, RANK)).astype(dtype),
+               pool, 0) is None
+    ran.clear()
+    x = mx.random.normal((1, length, HIDDEN)).astype(dtype)
+    qr = mx.random.normal((1, length, RANK)).astype(dtype)
+    sel = idx(x, qr, pool, offset)
+    mx.eval(sel)
+    monkeypatch.undo()
+    return np.array(sel)[0], ran, int(pool.pooled.shape[1])
+
+
+@pytest.mark.parametrize("dtype", [mx.bfloat16, mx.float16])
+@pytest.mark.parametrize("length,offset", [(6, 2043), (8, 2041), (8, 2042),
+                                           (8, 2043)])
+def test_a_verify_block_picks_what_the_chunk_route_picks(
+        monkeypatch, dtype, length, offset):
+    """A verify block whose first rows see fewer pools than they pick
+    (offsets 2041 to 2043) takes the decode-width route, and picks what
+    the chunk route picks: every pool a row sees on both, and the same set
+    on the rows that see more."""
+    if (mx.default_device().type != mx.DeviceType.gpu
+            or flash._kq_indexer_kernels() is None
+            or flash._kq_indexer_chunk_kernel() is None):
+        pytest.skip("kq indexer kernels unavailable")
+    got, ran, n_pool = _routed(monkeypatch, dtype, None, length, offset)
+    want, ran_chunk, _ = _routed(monkeypatch, dtype, 4, length, offset)
+    assert ran == ["decode"] and ran_chunk == ["chunk"]
+    assert got.shape == want.shape == (length, SELECT)
+    short = 0
+    for j in range(length):
+        visible = (offset + j) // KPOOL
+        g, w = got[j], want[j]
+        assert len(set(g.tolist())) == SELECT, j
+        assert g.min() >= 0 and g.max() < n_pool, j
+        assert set(g[g < visible].tolist()) == set(w[w < visible].tolist()), j
+        if visible < SELECT:
+            # Every pool the row sees, and the rest of the list one it
+            # cannot see, which the attention masks.
+            short += 1
+            assert sorted(g[g < visible].tolist()) == list(range(visible)), j
+        else:
+            assert sorted(g.tolist()) == sorted(w.tolist()), j
+    assert short == max(0, 4 * SELECT - offset)
+
+
 def test_the_switch_restores_the_fp32_selection(monkeypatch):
     if (mx.default_device().type != mx.DeviceType.gpu
             or flash._kq_indexer_kernels() is None):
