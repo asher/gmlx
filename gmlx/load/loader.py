@@ -1704,7 +1704,7 @@ _DSA_WARM_TYPES = ("deepseek_v4", "deepseek_v4_vl")
 _ROUTER_WARM_TYPES = ("hy_v4", "hy_v4_flash", "hy_v4_vl", "hy_v4_flash_vl")
 
 
-def warm_kernels(model, model_type, act_dtype, log) -> int:
+def warm_family_kernels(model, model_type, act_dtype, log) -> int:
     """Build the kernels of ``model_type``'s family that load warms, after
     the install: every loader (text, vision, MTP target) calls this once.
     Returns the count built; 0 for a type with no warm."""
@@ -2179,7 +2179,7 @@ def load_model(
             f"layers, b/a matvecs concatenated on {counts['gdn_ba_cat']}")
     if n_fused_gemv:
         _log(f"[install] gemv row fusion on {n_fused_gemv} projection pairs")
-    warm_kernels(model, config.get("model_type"), act_dtype, _log)
+    warm_family_kernels(model, config.get("model_type"), act_dtype, _log)
 
     # 8. tokenizer (synthesized from GGUF metadata), wrapped with the full EOS
     #    set so generation stops on turn-end tokens (e.g. gemma-4 <turn|>).

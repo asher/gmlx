@@ -4,6 +4,8 @@ bf16 target; the compiled attention weights of both DFly2 drafters
 within a few float32 ulps of their ops."""
 from __future__ import annotations
 
+import os
+
 import mlx.core as mx
 import mlx.nn as nn
 import numpy as np
@@ -18,8 +20,9 @@ from test_hy_v4_flash_dfly2 import READS, _drafter, _lm, _prefill, _prompt, _tar
 
 @pytest.fixture(autouse=True)
 def _on_gpu():
-    if not mx.metal.is_available() or draft_kernels._kernels() is None:
-        pytest.skip("Metal kernels unavailable")
+    if (os.environ.get("KQUANT_FORCE_CPU") or not mx.metal.is_available()
+            or draft_kernels._kernels() is None):
+        pytest.skip("needs the GPU")
     prev = mx.default_device()
     mx.set_default_device(mx.gpu)
     yield
@@ -40,8 +43,9 @@ def _bf16(module):
 
 def _bound(n=41):
     """A bf16 target prefilled with ``n`` tokens (past the key budget of
-    8 pools of 4), a drafter bound to it, and the cache, which the caller
-    holds: the drafter keeps only weak references to it."""
+    8 keys in 2 pools of 4, so the indexer picks 1 pool), a drafter bound
+    to it, and the cache, which the caller holds: the drafter keeps only
+    weak references to it."""
     lm = _bf16(_lm())
     drafter = _bf16(_drafter(lm.args))
     drafter.bind(_target(lm))
@@ -70,12 +74,14 @@ def _ops(monkeypatch, fn):
         monkeypatch.delenv("GMLX_HY4_DRAFT_KERNELS")
 
 
-def test_the_context_is_the_ops_context(monkeypatch):
+@pytest.mark.parametrize("n", [41, 42, 43, 44])
+def test_the_context_is_the_ops_context(monkeypatch, n):
     # The selection the target made, at the anchor as an int and as the
     # array a counted draft passes; then picks past the row's group, a
     # pick of -1 (a wrapped row, as mx.take reads it) and the group's own
-    # pool.
-    lm, drafter, cache = _bound()
+    # pool. The row before the anchor at each place in its group of 4, so
+    # the group keeps 1 to 4 of its rows.
+    lm, drafter, cache = _bound(n)
     rank = lm.args.kv_lora_rank
     anchor = drafter._anchor()
     for i, layer in enumerate(READS):

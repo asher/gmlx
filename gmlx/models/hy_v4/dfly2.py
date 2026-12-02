@@ -110,9 +110,9 @@ def _weights(qk, pp, bias, sink, scale: float) -> mx.array:
     """The attention weights of the float32 scores ``qk + pp``, scaled and
     biased, against the heads' sinks. On the GPU the chain is compiled:
     three dispatches for the ops' seven. Its sum with the sinks, fused
-    with the weights, parts from the ops by a few float32 ulps where a
-    sink tops a row's scores; a draft's tokens can move, the target's
-    output cannot. The ops elsewhere."""
+    with the weights, parts from the ops by up to 15 float32 ulps where a
+    sink tops a row's scores; a draft's tokens can move; each still passes
+    the target's verify. The ops elsewhere."""
     if mx.default_device() != mx.gpu:
         return _weights_ops(qk, pp, bias, sink, scale)
     return _weights_fused(qk, pp, bias, sink, scale)

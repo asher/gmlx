@@ -67,6 +67,7 @@ _CONTEXT = """
         }
 """
 
+
 @functools.cache
 def _kernels():
     if mx.default_device() != mx.gpu or not mx.metal.is_available():
