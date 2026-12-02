@@ -10,6 +10,8 @@ adhere to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 - SenseNova-Loop-9B GGUFs run, with image input, speculative decoding on
   its MTP head and LoRA adapters.
+- Two Macs joined by a Thunderbolt cable and paired with `gmlx cluster pair`
+  split a model too big for one of them, and `gmlx serve` runs it.
 
 ### Changed
 
