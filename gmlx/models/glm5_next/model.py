@@ -59,6 +59,7 @@ from gmlx.cache.attention import (
     create_ssm_mask,
     scaled_dot_product_attention,
 )
+from gmlx.cache.kv_append import root_values
 from gmlx.cache.kv_cache import ArraysCache, CacheList, KVCache
 from gmlx.models.deepseek_v4.cache import DS4PoolingCache
 from gmlx.models.deepseek_v4.hyper_connection import (
@@ -934,11 +935,9 @@ class Glm5NextMLAAttention(nn.Module):
             # values) contract without storing anything for V.
             values = mx.zeros(latent.shape[:-1] + (0,), dtype=latent.dtype)
             latent_all, _ = kv_cache.update_and_fetch(latent, values)
-            # Re-root the slot to a fresh constant so the chain stays depth-1.
-            # A quantized cache holds a packed tuple there, left as is.
-            v = kv_cache.values
-            if v is not None and not isinstance(v, tuple) and v.shape[-1] == 0:
-                kv_cache.values = mx.zeros(v.shape, dtype=v.dtype)
+            # Re-root the slot so its writes do not chain, keeping the
+            # append in place. A quantized cache's packed tuple is left as is.
+            root_values(kv_cache)
         else:
             latent_all = latent
 

@@ -1171,3 +1171,54 @@ def test_an_apc_restore_decodes_as_the_cache_it_stored(tmp_path, tier):
     assert len(got) == len(want)
     for x, y in zip(got, want):
         assert x.shape == y.shape and np.array_equal(x, y)
+
+
+def test_a_decode_step_appends_the_latent_cache_in_place(monkeypatch):
+    # The latent cache's value slot has zero width. Re-rooting it keeps the
+    # append handle, so each decode step writes its latent row in place
+    # (two in-place appends a full-attention layer), with the logits and
+    # caches the slot rebound to fresh zeros gave, bit for bit. On the
+    # CPU, for exact fp32.
+    from types import SimpleNamespace
+
+    from gmlx.cache import kv_append
+
+    calls = []
+    real = kv_append._kq.kv_append
+
+    def spy(buf, x, offset):
+        calls.append(offset)
+        return real(buf, x, offset)
+
+    def fresh_zeros(cache):
+        v = cache.values
+        if v is not None and not isinstance(v, tuple) and v.shape[-1] == 0:
+            cache.values = mx.zeros(v.shape, dtype=v.dtype)
+
+    monkeypatch.setattr(kv_append, "_kq", SimpleNamespace(kv_append=spy))
+    args = _tiny_args()
+    n_full = sum(t == "full_attention" for t in args.layer_types)
+    toks = [int(v) for v in
+            np.random.default_rng(4).integers(0, args.vocab_size, 20)]
+    prev = mx.default_device()
+    mx.set_default_device(mx.cpu)
+    try:
+        model = _random_model(args)
+
+        def run():
+            cache = model.make_cache()
+            mx.eval(model(mx.array([toks[:12]]), cache=cache))
+            calls.clear()
+            logits = [np.array(model(mx.array([[t]]), cache=cache))
+                      for t in toks[12:]]
+            return logits + _glm5_held(cache), len(calls)
+
+        got, appends = run()
+        monkeypatch.setattr(glm5_model, "root_values", fresh_zeros)
+        want, appends_fresh = run()
+    finally:
+        mx.set_default_device(prev)
+    assert appends == 2 * n_full * len(toks[12:]) and appends_fresh == 0
+    assert len(got) == len(want)
+    for x, y in zip(got, want):
+        assert x.shape == y.shape and np.array_equal(x, y)
