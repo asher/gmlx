@@ -950,11 +950,6 @@ class DS4BatchPoolingCache(_BaseCache):
         return mask
 
     @property
-    def stored_arrays(self):
-        """As on DS4PoolingCache: the remainder buffers and the pool."""
-        return (self.buf_kv, self.buf_gate, self.pooled)
-
-    @property
     def state(self):
         return (self.buf_kv, self.buf_gate, self.pooled,
                 self._prev_kv, self._prev_gate)
