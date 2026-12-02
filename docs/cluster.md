@@ -195,18 +195,21 @@ be made refuses the load with the reason.
 A model splits only when gmlx can cut its architecture into runs of
 layers. These GGUF architectures split: `deepseek2`, `deepseek4`,
 `deepseek41`, `ernie4_5-moe`, `falcon-h1`, `gemma`, `gemma2`, `gemma3`,
-`glm4`, `glm4moe`, `glm5-next`, `glm5next`, `gpt-oss`, `granite`,
-`granitehybrid`, `hunyuan-moe`, `hy_v3`, `hy_v4`, `hy_v4_flash`, `hyv4`,
-`lfm3`, `llama`, `minimax-m2`, `minimax-m3`, `mistral3`,
-`nemotron_h_moe`, `phi3`, `qwen2`, `qwen2moe`, `qwen3`, `qwen3moe`,
-`qwen35`, `qwen35moe`, `qwen3next`, `qwen3vl`, `qwen3vlmoe`, `seed_oss`
-and `smollm3`. A split DeepSeek-V4, DeepSeek-V4.1, Hy4 or Hy4-flash
-model runs text only, and an LFM3 decision model is not split. A
-DeepSeek-V4.1 model cuts only where the next run starts at a layer that
-publishes the compressed KV later layers read: in DeepSeek-V4.1 Flash,
-at layer 2, 8, 14 or 20, counting from 0. A model of another
-architecture loads here as it does with no Mac paired, and one line says
-why; under `always` its load is refused with the reason.
+`gemma4`, `glm4`, `glm4moe`, `glm5-next`, `glm5next`, `gpt-oss`,
+`granite`, `granitehybrid`, `hunyuan-moe`, `hy_v3`, `hy_v4`,
+`hy_v4_flash`, `hyv4`, `kimi-k3`, `lfm3`, `llama`, `minimax-m2`,
+`minimax-m3`, `mistral3`, `nemotron_h_moe`, `phi3`, `qwen2`, `qwen2moe`,
+`qwen3`, `qwen3moe`, `qwen35`, `qwen35moe`, `qwen3next`, `qwen3vl`,
+`qwen3vlmoe`, `seed_oss` and `smollm3`. A split DeepSeek-V4,
+DeepSeek-V4.1, Hy4 or Hy4-flash model runs text only, and an LFM3
+decision model is not split. A DeepSeek-V4.1 model cuts only where the
+next run starts at a layer that publishes the compressed KV later layers
+read: in DeepSeek-V4.1 Flash, at layer 2, 8, 14 or 20, counting from 0.
+Gemma 4 E2B and E4B, whose last layers reuse the KV of earlier ones, cut
+only before those earlier layers: E2B at layers 1 to 13, E4B at 1 to 22.
+A model of another architecture loads here as it does with no Mac
+paired, and one line says why; under `always` its load is refused with
+the reason.
 
 Each paired Mac reads its own copy of the GGUF. It looks for the file by
 name in its `push_dir`, its `model_dirs` and the folder of each model in

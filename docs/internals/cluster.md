@@ -416,7 +416,23 @@ only on a layer that holds a cache, with one before it. Pruning keeps
 the kinds on the trunk, as they are read from the layer modules. The
 Qwen3.5 trunk of the vision path re-runs the whole trunk a row at a
 time, and is refused; the text path's trunk splits. glm4, qwen2_moe and
-hy_v3 are plain loops that cut at any layer.
+hy_v3 are plain loops that cut at any layer. kimi_k3 is a hybrid of KDA
+and MLA layers whose residual every `attn_res_block_size`-th layer
+banks: each layer mixes the bank into its residual before its attention
+and its FFN, and the end does before the norm. The bank crosses as
+carry, stacked, and each segment makes the normed copies the scores read
+from it again, as the trunk makes them.
+
+The Gemma 4 text trunk's last `num_kv_shared_layers` layers write no KV:
+each reads the KV that the last layer of its type before them wrote in
+the same forward. A cut lands at or before the first of those sources,
+so the last segment holds them and every KV-shared layer, and a
+segment's cache list holds only its layers that write KV (`cache_count`).
+On E2B the cuts are 1 to 13 and on E4B 1 to 22; 26B-A4B and 31B share no
+KV and cut at any layer. The per-layer inputs of E2B and E4B cross as
+carry, and only the coordinator reads their tables. A split Gemma 4
+trunk refuses a caller mask, token types, hidden-state and shared-KV
+captures, and `logits_to_keep`.
 
 The wide adapters run trunks whose residual is `hc_mult` streams from
 the embedding to the head: deepseek_v4, hy_v4, hy_v4_flash and
@@ -580,17 +596,23 @@ every layer here. `Split.uninstall` gives both their classes back.
 `Hop.run` evaluates the hidden state and the carry, sends them in one
 FORWARD with the handle of the request's stand-in (a stand-in's first
 use makes its caches with one `CACHE_MAKE`), and checks the reply: one
-float hidden state of the sent shape and only the segment's carry roles.
-Anything else closes the link. The phase of the calling thread, else
-prefill for more than one column, sets the follower's caps. The last
-follower returns every column, and `end` runs on the shape the whole
-model's trunk runs it on: at more than one row, a norm of the last
-columns alone is not bit for bit the norm of all of them, so no column
-is cut before it. FORWARD's `aux` (the last columns only) stays in the
-protocol, unused by the coordinator. A trunk that takes `keep_last`
-itself cuts where it chooses, before its norm in the Gemma 4 text trunk,
-so a family with such a trunk is split only with an adapter that cuts in
-that order; the conformance tests fail for one registered without it.
+float hidden state of the sent shape, or of the kept columns (below),
+and only the segment's carry roles. Anything else closes the link. The
+phase of the calling thread, else prefill for more than one column, sets
+the follower's caps. The last follower returns the columns the whole
+model's trunk reaches its norm with, and `end` runs on that shape: at
+more than one row, a norm of the last columns alone is not bit for bit
+the norm of all of them, so no column is cut before it. FORWARD's `aux`
+(the last columns only) stays in the protocol, unused by the
+coordinator. A trunk that takes `keep_last` itself cuts where it
+chooses, before its norm in the Gemma 4 text trunk, so a family with
+such a trunk is split only with an adapter that cuts in that order
+(`trunk_order`); the conformance tests fail for one registered without
+it. Gemma 4's adapter takes `keep_last` in `begin` and carries it. The
+last segment, which holds the last layer that writes KV, writes the
+caches from every column and runs the layers after it on the kept
+columns, as the trunk does, and `Hop.run` on the last hop takes a reply
+of the kept columns.
 
 A link error, a status after which the follower closes the link, and
 `E_NOT_FOUND` or `E_STALE` on a FORWARD or on a cache op on a request's

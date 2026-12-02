@@ -12,7 +12,9 @@ whole model's forward, and leaves its ``__call__`` untouched:
   module and name, so the engine's probes of the trunk read as before.
   The last follower returns every column and ``end`` runs on the shape the
   whole model's trunk runs it on: a norm of fewer columns is not bit for
-  bit the same at more than one row, so no column is cut before it.
+  bit the same at more than one row, so no column is cut before it. Under
+  an adapter in the trunk's order (``trunk_order``) the last follower may
+  return only the ``keep_last`` columns, where the trunk cuts them.
 - The model's class becomes a subclass whose ``make_cache`` gives the local
   layers' caches and one ``RemoteSegmentCache`` per remote segment, and
   whose ``fused_greedy_decode``, where the model has one, is None, as that
@@ -58,9 +60,10 @@ class Split:
     # The forward.
 
     def forward(self, trunk, args, kwargs):
-        # A trunk that takes keep_last gets its columns cut after ``end``.
-        keep = kwargs.pop("keep_last", None)
+        # A trunk that takes keep_last gets its columns cut after ``end``,
+        # or where the trunk cuts them under an adapter in its order.
         adapter = self.adapter
+        keep = None if adapter.trunk_order else kwargs.pop("keep_last", None)
         inputs, cache, kw = adapter.bind(trunk, args, kwargs)
         with memory.bound(self):
             out = self._run(trunk, adapter, inputs, cache, kw)
@@ -82,6 +85,7 @@ class Split:
         aux = adapter.local_aux(trunk, h, local, 0, c, carry)
         h, carry = adapter.layers(trunk, h, local, 0, c, aux, carry)
         phase = _phase(h)
+        kept = int(kw.get("keep_last") or 0) if adapter.trunk_order else 0
         for hop, rc in zip(self.hops, remote):
             if rc is not None:
                 if not isinstance(rc, RemoteSegmentCache):
@@ -93,7 +97,7 @@ class Split:
                     raise ValueError(f"a cache of another segment for layers "
                                      f"{hop.start}-{hop.end}")
             h, carry = hop.run(h, carry, rc, carry_roles=self.spec.carry_roles,
-                               phase=phase)
+                               phase=phase, kept=kept if hop is self.hops[-1] else 0)
         return adapter.end(trunk, h, carry, kw)
 
     def make_cache(self) -> list:

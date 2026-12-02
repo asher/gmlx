@@ -124,12 +124,14 @@ class Hop(SegmentRef):
 
     # The forward.
 
-    def run(self, h, carry: dict, cache, *, carry_roles=(), phase: str | None = None):
+    def run(self, h, carry: dict, cache, *, carry_roles=(), phase: str | None = None,
+            kept: int = 0):
         """Run the segment's layers on ``h`` and ``carry`` against ``cache``,
         the request's stand-in for this segment, or no caches for None.
-        Returns the hidden state, every column of it, and the carry.
-        ``phase`` (``prefill`` or ``decode``) sets the follower's command
-        buffer caps for the run."""
+        Returns the hidden state, every column of it or, for a non-zero
+        ``kept``, the last ``kept`` where the segment's trunk cuts them,
+        and the carry. ``phase`` (``prefill`` or ``decode``) sets the
+        follower's command buffer caps for the run."""
         import mlx.core as mx
 
         t0 = time.perf_counter_ns()
@@ -150,7 +152,7 @@ class Hop(SegmentRef):
             self._failed(e, request=True)
             raise
         t_reply = time.perf_counter_ns()
-        out, out_carry = self._outputs(reply, h, carry_roles)
+        out, out_carry = self._outputs(reply, h, carry_roles, kept)
         self.ledger.record(phase or "decode", stage_of(
             t0_ns=t0, t_eval_ns=t_eval, t_ser_ns=t_ser, t_sent_ns=t_sent, t_reply_ns=t_reply,
             t_done_ns=time.perf_counter_ns(), stats=reply.stats,
@@ -165,16 +167,20 @@ class Hop(SegmentRef):
             self.cache_bytes = int(reply.stats.cache_bytes)
         return out, out_carry
 
-    def _outputs(self, reply, h, carry_roles):
+    def _outputs(self, reply, h, carry_roles, kept=0):
         """The hidden state and carry of a FORWARD's reply: one hidden state
-        of the sent shape and the carry roles of the segment. Anything else
-        closes the link."""
-        want = tuple(h.shape)
+        of the sent shape, or of its last ``kept`` columns, and the carry
+        roles of the segment. Anything else closes the link."""
+        want = {tuple(h.shape)}
+        if 0 < kept < h.shape[1]:
+            want.add((h.shape[0], kept, *h.shape[2:]))
         hidden = [t for t in reply.tensors if t.role == protocol.ROLE_HIDDEN]
         bad = None
-        if len(hidden) != 1 or tuple(hidden[0].shape) != want or hidden[0].dtype not in _FLOATS:
+        if len(hidden) != 1 or tuple(hidden[0].shape) not in want \
+                or hidden[0].dtype not in _FLOATS:
             got = [tuple(t.shape) for t in hidden]
-            bad = f"a FORWARD reply's hidden state is {got}, not one float of shape {want}"
+            bad = (f"a FORWARD reply's hidden state is {got}, not one float of shape "
+                   f"{' or '.join(map(str, sorted(want)))}")
         carry: dict = {}
         for t in reply.tensors:
             if bad is not None or t.role == protocol.ROLE_HIDDEN:

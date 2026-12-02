@@ -73,6 +73,13 @@ CONFIGS = {
     "gemma": _cfg("gemma"),
     "gpt_oss": _cfg("gpt_oss", num_local_experts=4, num_experts_per_tok=2,
                     sliding_window=4),
+    # Sliding, sliding, full, sliding, then two KV-shared layers: 4 reads
+    # layer 3's KV and 5 reads layer 2's, so the cuts are 1 and 2. Per-layer
+    # inputs on every layer.
+    "gemma4_text": _cfg("gemma4_text", num_hidden_layers=6, global_head_dim=16,
+                        num_kv_shared_layers=2, sliding_window=4, sliding_window_pattern=3,
+                        hidden_size_per_layer_input=8, vocab_size_per_layer_input=64,
+                        tie_word_embeddings=True),
     "glm4": _cfg("glm4", attention_bias=False, partial_rotary_factor=0.5),
     "qwen2_moe": _cfg("qwen2_moe", num_experts_per_tok=2, num_experts=4,
                       moe_intermediate_size=16, shared_expert_intermediate_size=16),
@@ -110,6 +117,14 @@ CONFIGS = {
                        n_routed_experts=4, n_shared_experts=1, topk_group=1,
                        num_experts_per_tok=2, norm_topk_prob=True,
                        routed_scaling_factor=1.0),
+    # KDA, MLA, KDA, MLA; layers 0 and 2 bank their inputs.
+    "kimi_k3": _cfg("kimi_k3", num_key_value_heads=1,
+                    layer_types=["linear_attention", "full_attention"] * 2, kda_head_dim=8,
+                    ssm_conv_kernel=4, kda_gate_lower_bound=-5.0, q_lora_rank=16,
+                    kv_lora_rank=16, qk_nope_head_dim=8, qk_rope_head_dim=8, v_head_dim=8,
+                    num_experts=4, num_experts_per_tok=2, moe_intermediate_size=16,
+                    num_shared_experts=1, first_k_dense_replace=1, routed_expert_hidden_size=16,
+                    has_routed_norm=True, attn_res_block_size=2),
     "lfm3": _cfg("lfm3", layer_types=["conv", "sliding_attention", "full_attention", "conv"],
                  sliding_window=4, conv_L_cache=3),
     # Wide residuals of four streams. A window of 4 rotates in the prompt; a
@@ -178,10 +193,12 @@ CONFIGS = {
 F32 = {"deepseek_v3", "ernie4_5_moe", "glm4_moe", "gpt_oss", "hunyuan", "minimax",
        "minimax_m3", "qwen3_moe", "qwen2_moe", "hy_v3", "qwen3_5_moe", "qwen3_next",
        "granitemoehybrid", "nemotron_h", "deepseek_v4", "hy_v4", "hy_v4_flash", "glm5_next",
-       "deepseek_v41"}
-# Families whose hyper-connection and routing tables start at zero: random
-# values make every stream and expert differ.
+       "deepseek_v41", "kimi_k3"}
+# The families whose residual is several streams.
 WIDE = {"deepseek_v4", "hy_v4", "hy_v4_flash", "glm5_next", "deepseek_v41"}
+# Families whose hyper-connection, routing or residual-score tables start
+# at zero: random values make every stream, expert and banked layer differ.
+ZEROS = WIDE | {"kimi_k3"}
 
 
 def dtype(model_type):
@@ -203,7 +220,7 @@ def build(model_type):
     mx.random.seed(7)
     model, _ = build_model(CONFIGS[model_type])
     model.set_dtype(dtype(model_type))
-    if model_type in WIDE:
+    if model_type in ZEROS:
         _fill_zeros(model)
     mx.eval(model.parameters())
     return model

@@ -41,8 +41,8 @@ P3 = [14, 27, 4, 55, 9]
 BATCHED = sorted(set(CONFIGS) - {"minimax_m3"} - WIDE)
 MERGED = ["deepseek_v4", "deepseek_v41", "glm5_next", "hy_v4"]
 # Families whose trunk takes keep_last itself and whose adapter cuts the
-# columns in the trunk's own order. None yet: the split cuts after ``end``.
-TRUNK_ORDER: frozenset = frozenset()
+# columns in the trunk's own order.
+TRUNK_ORDER = frozenset({"gemma4_text"})
 
 
 def _dtypes(fam):
@@ -227,7 +227,7 @@ def test_a_family_whose_trunk_cuts_its_own_columns_is_split_only_in_that_order(f
     ad = contract.adapter_for(fam)
     if not _takes_keep_last(ad.trunk_of(build(fam))):
         return
-    assert fam in TRUNK_ORDER, (
+    assert fam in TRUNK_ORDER and ad.trunk_order, (
         f"{fam}'s trunk takes keep_last: its adapter must cut the columns in the "
         "trunk's order, then list it in TRUNK_ORDER")
     assert fam in BATCHED, f"{fam} needs the kept-column cases at three rows"

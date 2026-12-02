@@ -417,6 +417,37 @@ def test_a_split_wide_trunk_refuses_what_does_not_cross_a_cut(model_type, kw, wh
         adapter.begin(trunk, inputs, cache, bound)
 
 
+def test_gemma4_cuts_where_every_kv_shared_layer_runs_with_its_source():
+    """Layers 4 and 5 write no KV: 4 reads layer 3's and 5 layer 2's, in
+    the same forward. A cut lands at or before layer 2, so the last
+    segment holds both sources and every KV-shared layer, and caches for
+    its layers up to 3 only."""
+    ref = build("gemma4_text")
+    adapter = contract.adapter_for("gemma4_text")
+    trunk = adapter.trunk_of(ref)
+    assert list(trunk.previous_kvs[4:]) == [3, 2]
+    assert adapter.spec(trunk).cuts == (1, 2)
+    assert [adapter.cache_count(trunk, s, 6) for s in (1, 2)] == [3, 2]
+    assert len(adapter.make_cache(ref, 2, 6)) == 2
+
+
+@pytest.mark.parametrize("kw,what", [
+    ({"mask": mx.zeros((2, 2))}, "builds its own masks"),
+    ({"mm_token_type_ids": mx.zeros((1, 2), mx.int32)}, "text only"),
+    ({"hidden_sink": []}, "captures no hidden states"),
+    ({"shared_kv_sink": {}}, "captures no hidden states"),
+    ({"skip_final_norm": True}, "captures no hidden states"),
+    ({"logits_to_keep": 1}, "keep_last only"),
+])
+def test_a_split_gemma4_trunk_refuses_what_does_not_cross_a_cut(kw, what):
+    ref = build("gemma4_text")
+    adapter = contract.adapter_for("gemma4_text")
+    trunk = adapter.trunk_of(ref)
+    inputs, cache, bound = adapter.bind(trunk, (mx.array([[1, 2]]),), kw)
+    with pytest.raises(ValueError, match=what):
+        adapter.begin(trunk, inputs, cache, bound)
+
+
 def test_deepseek_v41_cuts_where_every_stream_read_after_the_cut_is_published_after_it():
     """Layers 3 and 5 read the streams of sources 2 and 4, and layer 1
     holds the engram history. On DeepSeek-V4.1 Flash's 40 layers

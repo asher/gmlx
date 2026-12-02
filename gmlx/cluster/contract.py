@@ -15,8 +15,10 @@ four parts:
 
 ``carry`` holds values other than the hidden state that cross a cut, by
 the role names in ``ClusterSpec.carry_roles``: the token ids, key picks
-or n-gram rows a wide-residual family's later layers read. hunyuan's
-shared KV resets at the cuts its adapter allows, so it has none.
+or n-gram rows a wide-residual family's later layers read, Gemma 4's
+per-layer inputs and kept-column count, Kimi-K3's residual bank.
+hunyuan's shared KV resets at the cuts its adapter allows, so it has
+none.
 
 The registry maps a ``model_type`` to its adapter. ``families.py``
 registers them and lists every other model type with the reason it is
@@ -93,6 +95,11 @@ class SegmentAdapter:
     # another class is refused, so a model rewrite cannot run a stale
     # adapter.
     trunk_classes: tuple[str, ...] = ()
+    # True for a trunk that takes keep_last and cuts the columns itself:
+    # the split passes keep_last to ``begin``, and the last segment may
+    # return only the kept columns. Otherwise the coordinator cuts them
+    # after ``end``.
+    trunk_order = False
 
     def trunk_of(self, owner):
         return getattr(owner, self.trunk_attr)

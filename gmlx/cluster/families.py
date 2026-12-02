@@ -50,6 +50,144 @@ class _Gemma3Loop(TypedMaskLoop):
         return h
 
 
+class _Gemma4Loop(LayerLoop):
+    """The Gemma 4 text trunk. Its last layers write no KV: each reads the
+    KV that the last layer of its type before them wrote in the same
+    forward, so a cut lands at or before the first of those sources, and
+    every KV-shared layer runs in the last segment. The per-layer inputs
+    cross as carry, and keep_last as a role: the last KV-writing layer
+    writes from every column and the layers after it run on the kept
+    ones, in the last segment, as the trunk runs them."""
+
+    trunk_order = True
+    _EMBED = ("token_embd.weight", "per_layer_token_embd.weight",
+              "per_layer_model_proj.weight", "per_layer_proj_norm.weight")
+    _HEAD = ("embed_tokens", "norm", "embed_tokens_per_layer",
+             "per_layer_model_projection", "per_layer_projection_norm")
+
+    def spec(self, trunk) -> ClusterSpec:
+        n = len(trunk.layers)
+        cuts = tuple(c for c in range(self.min_head_layers, n) if self.cut_ok(trunk, c))
+        return ClusterSpec(n_layers=n, cuts=cuts, min_head_layers=self.min_head_layers,
+                           carry_roles=("per_layer_inputs", "keep_last"),
+                           embed_tensors=self._EMBED)
+
+    def cut_ok(self, trunk, c):
+        sources = trunk.previous_kvs[trunk.first_kv_shared_layer_idx:]
+        return not sources or c <= min(sources)
+
+    def cache_count(self, trunk, start, end):
+        return max(0, min(end, trunk.first_kv_shared_layer_idx) - start)
+
+    def make_cache(self, owner, start, end):
+        # LanguageModel.make_cache reads the config alone, and gives the
+        # KV-writing layers' caches; the split's model class makes its own.
+        mod = trunk_module(self.trunk_of(owner), self.trunk_classes)
+        return mod.LanguageModel.make_cache(owner)[start:end]
+
+    def head_modules(self, owner):
+        trunk = self.trunk_of(owner)
+        return [(trunk, name) for name in self._HEAD]
+
+    def _caches(self, trunk, cache_seg, start, end):
+        """One entry per layer: the segment's caches, then None for the
+        KV-shared layers."""
+        n = self.cache_count(trunk, start, end)
+        if cache_seg is None:
+            return [None] * (end - start)
+        if len(cache_seg) != n:
+            raise ValueError(f"segment [{start}, {end}) got {len(cache_seg)} caches, not {n}")
+        return list(cache_seg) + [None] * (end - start - n)
+
+    def begin(self, trunk, inputs, cache, kw):
+        if kw.get("mask") is not None:
+            raise ValueError("a split Gemma 4 trunk builds its own masks; it takes none "
+                             "from the caller")
+        if kw.get("mm_token_type_ids") is not None or kw.get("token_type_ids") is not None:
+            raise ValueError("a split Gemma 4 trunk runs text only")
+        if (kw.get("capture_layer_ids") or kw.get("hidden_sink") is not None
+                or kw.get("shared_kv_sink") is not None
+                or (kw.get("kwargs") or {}).get("skip_final_norm")):
+            raise ValueError("a split Gemma 4 trunk captures no hidden states or shared KV")
+        if kw.get("logits_to_keep"):
+            raise ValueError("a split Gemma 4 trunk keeps columns by keep_last only")
+        emb = kw.get("inputs_embeds")
+        h = trunk.embed_tokens(inputs) * trunk.embed_scale if emb is None else emb
+        carry = {}
+        if trunk.hidden_size_per_layer_input:
+            mod = trunk_module(trunk, self.trunk_classes)
+            ple = kw.get("per_layer_inputs")
+            if inputs is not None and ple is None:
+                ple = trunk.get_per_layer_inputs(inputs)
+            elif ple is not None and ple.shape[1] != h.shape[1]:
+                offset = next((mod._cache_columns(c) for c in (cache or [])
+                               if c is not None and hasattr(c, "offset")), 0)
+                first = min(offset, max(ple.shape[1] - h.shape[1], 0))
+                ple = ple[:, first:first + h.shape[1]]
+            if ple is not None or inputs is not None:
+                carry["per_layer_inputs"] = trunk.project_per_layer_inputs(h, ple)
+        if kw.get("keep_last"):
+            carry["keep_last"] = mx.array([int(kw["keep_last"])], mx.int32)
+        return h, carry
+
+    def local_aux(self, trunk, h, cache_seg, start, end, carry):
+        """The mask of each layer type, from the segment's first cache of
+        that type, as ``_make_masks`` builds it from the stack's first."""
+        mod = trunk_module(trunk, self.trunk_classes)
+        types = trunk.config.layer_types
+        masks: dict = {}
+        for i, c in zip(range(start, end), self._caches(trunk, cache_seg, start, end)):
+            t = types[i]
+            if t in masks:
+                continue
+            if t == "full_attention":
+                masks[t] = mod.create_attention_mask(
+                    h, c, return_array=getattr(c, "left_padding", None) is not None)
+            else:
+                masks[t] = mod.create_attention_mask(
+                    h, c, window_size=trunk.window_size,
+                    return_array=h.shape[1] > 1 and c is not None and mod._cache_has_prefix(c))
+        return masks
+
+    def layers(self, trunk, h, cache_seg, start, end, aux, carry):
+        caches = self._caches(trunk, cache_seg, start, end)
+        first = trunk.first_kv_shared_layer_idx
+        ple = carry.get("per_layer_inputs")
+        keep = int(carry["keep_last"][0].item()) if "keep_last" in carry else 0
+        masks = [aux[trunk.config.layer_types[i]] for i in range(start, end)]
+        # The trunk's first kept-column layer, read where the last
+        # KV-writing layer is held: the last segment.
+        kept_from = None
+        if keep and start <= first - 1 < end:
+            view = [None] * first
+            view[first - 1] = caches[first - 1 - start]
+            kept_from = trunk._kept_from(h, view, keep)
+        shift = 0 if kept_from is None else h.shape[1] - keep
+        if kept_from is not None:
+            masks = trunk._kept_masks(masks, kept_from - start, keep)
+        shared: dict = {}
+        for i, c, m in zip(range(start, end), caches, masks):
+            kvs, offset = shared.get(trunk.previous_kvs[i], (None, None))
+            pli = None if ple is None else ple[:, :, i, :]
+            kept = {}
+            if kept_from is not None and i >= kept_from:
+                if i < first:
+                    kept = {"keep_last": keep}
+                else:
+                    if i == kept_from:
+                        h = h[:, -keep:, :]
+                    offset = offset + shift
+                if pli is not None:
+                    pli = pli[:, -keep:, :]
+            h, kvs, offset = trunk.layers[i](h, m, c, per_layer_input=pli, shared_kv=kvs,
+                                             offset=offset, window=trunk.window_size, **kept)
+            shared[i] = (kvs, offset)
+        if end == len(trunk.layers):
+            # The coordinator's end reads no per-layer inputs.
+            carry = {k: v for k, v in carry.items() if k != "per_layer_inputs"}
+        return h, carry
+
+
 class _HunyuanLoop(PlainLoop):
     """Cross-layer attention: a layer reuses the KV of the first layer of
     its group of ``cla_share_factor``. A cut inside a group would carry
@@ -321,6 +459,56 @@ def _falcon_cache(owner, trunk, kind):
     return CacheList(ArraysCache(size=2), KVCache())
 
 
+class _KimiK3Loop(_HybridLoop):
+    """KDA and MLA layers whose residual mixes in a bank of earlier layers'
+    inputs: every ``attn_res_block_size``-th layer banks its input, and each
+    layer mixes the bank before its attention and its FFN, the end before
+    the norm. The bank crosses as carry, stacked; the normed copies the
+    scores read are made again from it, as the trunk makes them."""
+
+    def spec(self, trunk) -> ClusterSpec:
+        n = len(trunk.layers)
+        cuts = tuple(c for c in range(self.min_head_layers, n) if self.cut_ok(trunk, c))
+        return ClusterSpec(n_layers=n, cuts=cuts, min_head_layers=self.min_head_layers,
+                           carry_roles=("bank",))
+
+    def mask(self, mod, trunk, kind, h, c):
+        if kind == FULL:
+            return mod.create_attention_mask(h, c, return_array=True)
+        return super().mask(mod, trunk, kind, h, c)
+
+    def _mixer(self, trunk, carry):
+        mod = trunk_module(trunk, self.trunk_classes)
+        mixer = mod._ResidualMixer(trunk.args.rms_norm_eps,
+                                   enabled=trunk.args.attn_res_block_size > 0 and mod._ATTNRES)
+        bank = carry.get("bank")
+        if bank is not None:
+            mixer.raw = [bank[i] for i in range(bank.shape[0])]
+            mixer.normed = [mixer._rms(r) for r in mixer.raw]
+        return mixer
+
+    def layers(self, trunk, h, cache_seg, start, end, aux, carry):
+        mixer = self._mixer(trunk, carry)
+        for i, c in self.pairs(trunk, cache_seg, start, end):
+            h = trunk.layers[i](h, mixer, mask=aux[self.kind(trunk, i)], cache=c)
+        if not mixer.raw:
+            return h, carry
+        return h, {**carry, "bank": mx.stack(mixer.raw)}
+
+    def end(self, trunk, h, carry, kw):
+        score = getattr(trunk, "output_res_score", None)
+        if score is not None:
+            h = self._mixer(trunk, carry).mix(h, score)
+        return trunk.norm(h)
+
+
+def _kimi_cache(owner, trunk, kind):
+    from gmlx.cache.kv_cache import ArraysCache, KVCache
+
+    # Model.make_cache: the KDA layers hold conv and recurrent state.
+    return ArraysCache(size=4) if kind == SSM else KVCache()
+
+
 class _ScaledHybridLoop(_HybridLoop):
     def __init__(self, *trunk_classes, factor, **kw):
         super().__init__(*trunk_classes, **kw)
@@ -351,6 +539,8 @@ def _hybrid() -> dict:
         "lfm3": _Lfm3Loop(
             "lfm3.model.Lfm3Model", kinds=_lfm3_kind, caches=_lfm3_cache,
             window=lambda t: t.sliding_window),
+        "kimi_k3": _KimiK3Loop("kimi_k3.KimiK3Model", embeddings=False, kinds=_linear_kind,
+                               caches=_kimi_cache),
     }
 
 
@@ -821,6 +1011,7 @@ def _register_all() -> None:
             sliding=lambda t, i: t.layer_types[i] != "full_attention",
             window=lambda t: t.window_size,
             cache_window=lambda o: o.args.sliding_window),
+        "gemma4_text": _Gemma4Loop("gemma4.language.Gemma4TextModel"),
     }
     for model_type, adapter in {**plain, **typed, **_hybrid(), **_wide()}.items():
         register(model_type, adapter)
@@ -835,9 +1026,6 @@ _UNREAD = "not yet read; refused until an adapter passes conformance"
 # not split. A model of one of these types loads on one Mac as it does
 # without a cluster.
 UNSUPPORTED: dict[str, str] = {
-    "gemma4_text": "layers share KV across the stack, which limits the cuts: "
-                   "its adapter comes later",
-    "kimi_k3": "banked residuals would cross the cuts: its adapter comes later",
     "gemma3n": _UNREAD,
     "qwen4_exp": _UNREAD,
     "sensenova_loop": _UNREAD,
