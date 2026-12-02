@@ -690,6 +690,9 @@ def test_the_loader_refuses_a_file_that_does_not_fill_the_drafter(tmp_path):
     lm = _lm(kv_lora_rank=32)
     arrays = _file_arrays(lm.args, _config(lm.args))
     del arrays["corr.attn_kv.weight"], arrays["corr.block_gate.weight"]
+    # Both of layer 0's absorbed projections come from its kv_b, which the
+    # message names once.
+    del arrays["blk.0.attn_kv_b.weight"]
     arrays["blk.0.attn_gate.weight"] = arrays["blk.0.attn_gate.weight"][:-1]
     # A quantized tensor is checked by the file's own shape: one of the
     # right shape passes, one a row long fails.
@@ -699,7 +702,9 @@ def test_the_loader_refuses_a_file_that_does_not_fill_the_drafter(tmp_path):
     with pytest.raises(ValueError) as err:
         _load_file(tmp_path, lm, arrays, q8=q8)
     msg = str(err.value)
-    assert "missing corr.block_gate.weight, corr.attn_kv.weight;" in msg
+    assert ("missing corr.block_gate.weight, corr.attn_kv.weight, "
+            "blk.0.attn_kv_b.weight;") in msg
+    assert msg.count("blk.0.attn_kv_b.weight") == 1
     inter, H = _config(lm.args).moe_intermediate_size, lm.args.hidden_size
     assert ("misshapen blk.0.attn_gate.weight" in msg
             and f"{up} [{inter + 1}, {H}] where the drafter takes "

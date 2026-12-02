@@ -569,8 +569,10 @@ def check_weights(drafter, weights: dict, kquant_meta: dict, *, path: str,
 
     params = dict(tree_flatten(drafter.parameters()))
     names = file_names or {}
-    missing = [f"{names.get(k, k)}" for k in sorted(params)
-               if k not in weights]
+    # Two parameters can come from one file tensor (embed_q and
+    # unembed_out from attn_kv_b): the tensor is named once.
+    missing = list(dict.fromkeys(
+        names.get(k, k) for k in sorted(params) if k not in weights))
     wrong = []
     for k in sorted(params):
         w = weights.get(k)
