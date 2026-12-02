@@ -306,9 +306,10 @@ class _Segments:
         snapshots or the idle entries make the room, or the busy segments
         cannot. The snapshots count first, as the eviction takes them
         first. Another load's build in flight is not counted: it lands
-        busy or idle, which the walk cannot tell, and the eviction and the
-        measure under the build lock count it once it is in. The load of
-        the same entry takes it then."""
+        busy or idle, which the walk cannot tell. Once it is in, only the
+        measure under the build lock (``_drain_measured``) drains for it,
+        counting it busy or idle as it is; the eviction takes it only when
+        it is idle. The load of the same entry takes it then."""
         held = self._resident_bytes() - self._building - self._ready_snaps()
         count = len(self._entries)
 
