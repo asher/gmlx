@@ -67,6 +67,10 @@ _CODESIGN = "/usr/bin/codesign"
 # Seconds one codesign call may take; one that takes longer is a signing
 # failure, so a codesign that does not return never holds the launch.
 _CODESIGN_TIMEOUT = 60
+# A failed signing is tried again this long after it, as after a change:
+# a failure that passes (codesign killed or busy, a copy that did not run
+# once) heals within a day, and one that stays costs one try a day.
+_RETRY_S = 24 * 3600
 # A staging bundle older than this was left by a launch killed while it
 # signed (four codesign calls at most), and the next signing removes it.
 _STAGE_STALE_S = 600
@@ -418,6 +422,15 @@ def _sign_bundle(exe: Path, scripts: list[Path]) -> str | None:
     return f"it does not verify after signing ({why})"
 
 
+def _gmlx_version() -> str:
+    try:
+        import gmlx
+
+        return str(gmlx.__version__)
+    except Exception:  # noqa: BLE001 - no version, no change seen
+        return "unknown"
+
+
 def _codesign_id() -> str:
     """Which codesign signs. A new one, as a macOS update brings, is tried
     on a bundle that the last one did not sign."""
@@ -527,8 +540,9 @@ def menubar_bundle() -> str | None:
     own signature, with one line; when that copy does not run either,
     this gives None, and the caller runs python. A stamp beside the
     bundle records the failure, and later launches take its outcome
-    without signing until codesign, the stub, the plist or the
-    trampoline changes, or the service is installed again."""
+    without signing until codesign, gmlx, the stub, the plist or the
+    trampoline changes, the service is installed again, or _RETRY_S
+    passes."""
     global _VERIFY_LOGGED
 
     if sys.platform != "darwin":
@@ -561,12 +575,13 @@ def menubar_bundle() -> str | None:
         except OSError:
             same = False
         if copied or not same:
-            key = f"{want} {_codesign_id()}"
+            key = f"{want} {_codesign_id()} {_gmlx_version()}"
             try:
                 last = unsigned.read_text().split("\n", 2)
+                fresh = time.time() - unsigned.stat().st_mtime < _RETRY_S
             except OSError:
-                last = []
-            if len(last) == 3 and last[0] == key:
+                last, fresh = [], False
+            if len(last) == 3 and last[0] == key and fresh:
                 runs, why = last[1] == "runs", last[2]
             else:
                 why = _sign_in_stage(exe, script)

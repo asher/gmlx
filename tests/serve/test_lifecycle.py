@@ -12,6 +12,7 @@ import subprocess
 import plistlib
 import signal
 import sys
+import time
 
 import pytest
 
@@ -626,8 +627,9 @@ def test_a_bundle_that_does_not_verify_is_logged_once(monkeypatch, tmp_path, cap
 def test_a_bundle_that_did_not_sign_is_signed_again_once_something_changed(monkeypatch,
                                                                              tmp_path):
     """A launch whose signing failed stamps the failure, and later launches
-    take its outcome without signing, until codesign, the stub, the plist
-    or the trampoline changes, or the service is installed again."""
+    take its outcome without signing, until codesign, gmlx, the stub, the
+    plist or the trampoline changes, the service is installed again, or a
+    day passes."""
     if sys.platform != "darwin":
         pytest.skip("bundle is macOS-only")
     src, tool = tmp_path / "python-stub", tmp_path / "codesign"
@@ -654,6 +656,12 @@ def test_a_bundle_that_did_not_sign_is_signed_again_once_something_changed(monke
     src.write_bytes(b"stub v2, from a new interpreter")
     assert launch() == signs and launch() == []
     tool.write_text("codesign v2, from a macOS update")
+    assert launch() == signs and launch() == []
+    monkeypatch.setattr(lc.procname, "_gmlx_version", lambda: "an upgrade")
+    assert launch() == signs and launch() == []
+    stamp = lc.procname._app_dir() / "gmlx.app.unsigned"
+    day = time.time() - lc.procname._RETRY_S - 60
+    os.utime(stamp, (day, day))
     assert launch() == signs and launch() == []
     monkeypatch.setattr(lc.procname, "_INFO_PLIST", lc.procname._INFO_PLIST.replace(
         "  <key>LSUIElement</key>", "  <key>GmlxNext</key><string>1</string>\n"
