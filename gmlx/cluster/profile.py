@@ -34,7 +34,8 @@ refused.
 a follower's from the compute time its replies report, this Mac's from
 the time before its first hop, which holds its layers, the embedding and,
 in decode, the last step's head, taken out by its bytes
-(:func:`head_layers`).
+(:func:`head_layers`). The split's first prefill stage, which runs cold,
+is left out.
 """
 from __future__ import annotations
 
@@ -160,11 +161,15 @@ def load(home, identity: str | None) -> dict | None:
                                f"the plan is made without them: {e}")
         return None
     try:
-        raw = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, UnicodeDecodeError, ValueError) as e:
+        return _parsed(path, identity, json.loads(path.read_text(encoding="utf-8")))
+    except Exception as e:  # noqa: BLE001 - any file the reader cannot take is none
         _say_once(path, f"cluster: the profile {path} cannot be read, so the plan is made "
                         f"without it: {e}")
         return None
+
+
+def _parsed(path: Path, identity: str, raw) -> dict | None:
+    """The profile ``raw`` read from ``path``, as :func:`load` gives it."""
     if not isinstance(raw, dict) or raw.get("version") != VERSION:
         _say_once(path, f"cluster: the profile {path} is not of version {VERSION}, so the "
                         "plan is made without it")
@@ -231,31 +236,40 @@ def _median(values) -> float | None:
 
 
 # A prefill fit needs this many stages, the largest of at least this many
-# times the smallest's tokens; else it reads the token-weighted mean.
+# times the smallest's tokens; else it reads the token-weighted mean. It
+# reads at most the last FIT_MOST of them.
 FIT_STAGES = 3
 FIT_SPAN = 4.0
+FIT_MOST = 256
 
 
 def prefill_fit(points) -> tuple:
     """``(fixed, per_token)`` seconds of a prefill stage from ``(tokens,
-    seconds)`` points: the least-squares line ``fixed + per_token *
-    tokens``. Too few points or too narrow a token range, or a line with a
-    term below 0, takes fixed 0 and the token-weighted mean (the seconds
-    over the tokens). ``(None, None)`` without points."""
-    pts = [(float(x), float(y)) for x, y in points if x > 0 and y > 0]
+    seconds)`` points, the last ``FIT_MOST`` of them: the Theil-Sen line
+    ``fixed + per_token * tokens`` (the median slope over pairs of points,
+    then the median intercept), so a few slow stages do not move it. Too
+    few points or too narrow a token range, or a line with a term below 0,
+    takes fixed 0 and the token-weighted mean (the seconds over the
+    tokens). ``(None, None)`` without points."""
+    pts = [(float(x), float(y)) for x, y in points if x > 0 and y > 0][-FIT_MOST:]
     if not pts:
         return None, None
     xs = [x for x, _ in pts]
     mean = sum(y for _, y in pts) / sum(xs)
     if len(pts) < FIT_STAGES or max(xs) < FIT_SPAN * min(xs):
         return 0.0, mean
-    mx, my = sum(xs) / len(pts), sum(y for _, y in pts) / len(pts)
-    sxx = sum((x - mx) ** 2 for x in xs)
-    per = sum((x - mx) * (y - my) for x, y in pts) / sxx
-    fixed = my - per * mx
+    per = statistics.median((y2 - y1) / (x2 - x1) for i, (x1, y1) in enumerate(pts)
+                            for x2, y2 in pts[i + 1:] if x2 != x1)
+    fixed = statistics.median(y - per * x for x, y in pts)
     if per <= 0 or fixed < 0:
         return 0.0, mean
     return fixed, per
+
+
+def _prefill_stages(ledger, since: int) -> list:
+    """The prefill stages recorded after stage number ``since``, without
+    the split's first, which runs cold."""
+    return ledger.stages("prefill", max(int(since), ledger.first("prefill")))
 
 
 def _node_times(ledger, pick, layers: int, head: float = 0.0, since: int = 0) -> dict:
@@ -263,28 +277,31 @@ def _node_times(ledger, pick, layers: int, head: float = 0.0, since: int = 0) ->
     part and a part per token (:func:`prefill_fit`), of the layers whose
     time ``pick`` reads from each stage recorded after stage number
     ``since``; a decode step's time also holds ``head`` layers' worth of
-    the head. ``prefill_tokens`` is the prefill stages' tokens."""
+    the head. ``prefill_median_tokens`` and ``prefill_median_s`` are the
+    prefill stages' median tokens and median seconds per layer."""
     layers = max(1, int(layers))
     dec = [pick(s) / (layers + head) / 1e6 for s in ledger.stages("decode", since)
            if pick(s) > 0]
-    pre = [(s.tokens, pick(s) / layers / 1e6) for s in ledger.stages("prefill", since)
+    pre = [(s.tokens, pick(s) / layers / 1e6) for s in _prefill_stages(ledger, since)
            if pick(s) > 0 and s.tokens > 0]
     fixed, per = prefill_fit(pre)
     out = node_entry(decode_layer_s=_median(dec), prefill_layer_s=per, prefill_fixed_s=fixed,
                      decode_samples=len(dec), prefill_samples=len(pre))
-    out["prefill_tokens"] = sum(x for x, _ in pre)
+    out["prefill_median_tokens"] = _median(x for x, _ in pre)
+    out["prefill_median_s"] = _median(y for _, y in pre)
     return out
 
 
 def _link_times(ledger, since: int = 0) -> dict:
     """The decode stages' wire time as the round trip, and the prefill
     stages' bytes over their wire time past it as the rate, of the stages
-    recorded after stage number ``since``."""
+    recorded after stage number ``since`` (the split's first prefill
+    stage left out)."""
     decode = ledger.stages("decode", since)
     rtt_us = _median(s.wire_us for s in decode)
     rates = []
     if rtt_us is not None:
-        for s in ledger.stages("prefill", since):
+        for s in _prefill_stages(ledger, since):
             extra = s.wire_us - rtt_us
             if extra > 0 and s.bytes_out + s.bytes_in > 0:
                 rates.append((s.bytes_out + s.bytes_in) / (extra / 1e6))
@@ -305,8 +322,9 @@ def head_layers(costs, end: int) -> float:
 def measure(split, since: int = 0) -> dict:
     """``{"nodes": ..., "links": ...}`` of a split as its hops' stage
     ledgers hold them, in the profile's form, without node ids: the stages
-    recorded after stage number ``since``. This Mac's decode time takes out
-    the head by ``split.head_layers``, set when the split was installed."""
+    recorded after stage number ``since``, without the split's first
+    prefill stage, which runs cold. This Mac's decode time takes out the
+    head by ``split.head_layers``, set when the split was installed."""
     hops = list(split.hops)
     nodes: dict = {}
     links: dict = {}
@@ -417,11 +435,12 @@ def planner_profile(doc: dict | None, offers, costs=None, chunk: int | None = No
     (:func:`gmlx.cluster.prior.layer_times`) times the median of the timed
     Macs' measured over estimated time, a prefill time priced as one
     ``chunk``-token chunk (the planner's default chunk when None), and a
-    Mac filled for decode takes the covered peers' median hop. A phase it times for no Mac stays
-    untimed, since nothing scales its estimates to the measured ones. With
-    no Mac covered, the estimates alone are read, and only when the Macs'
-    chips differ by name. Estimates that fail to compute are left out,
-    with one line. None when neither gives a time."""
+    Mac filled for decode takes the covered peers' median hop. A phase it
+    times for no Mac stays untimed, since nothing scales its estimates to
+    the measured ones. With no Mac covered, the estimates alone are read,
+    and only when two Macs' estimates differ. Estimates that fail to
+    compute are left out, with one line. None when neither gives a
+    time."""
     from . import prior
     from .placement import CHUNK, Profile
 
@@ -445,12 +464,12 @@ def planner_profile(doc: dict | None, offers, costs=None, chunk: int | None = No
     source = "profile"
     covered = set(layer_s)
     est = None
-    if costs is not None and (covered or len({o.chip for o in offers}) > 1):
+    if costs is not None:
         try:
             est = prior.layer_times(offers, costs)
         except Exception as e:  # noqa: BLE001 - the plan is made without them
             _say_prior(e)
-    if est is not None:
+    if est is not None and (covered or len({est[o.name] for o in offers}) > 1):
         hop = statistics.median(hop_s.values()) if hop_s else 0.0
         filled = False
         for i, got in enumerate((layer_s, prefill_s)):

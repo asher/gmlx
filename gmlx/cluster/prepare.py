@@ -234,10 +234,11 @@ class Splits:
         # The makes that claim a file, by its identity.
         self._claims: dict[str, list] = {}
         self._said: set = set()
-        # Pins set at run time, by the file's real path, and the files
-        # whose pin keeps its splits from learning.
+        # Pins set at run time, by the file's real path, the files whose
+        # pin keeps its splits from learning, and those a bench pinned.
         self._pins: dict[str, Pins] = {}
         self._quiet: set[str] = set()
+        self._benched: set[str] = set()
 
     # The settings.
 
@@ -284,19 +285,24 @@ class Splits:
 
     # Pins set at run time.
 
-    def pin(self, model_path, pins: Pins | None, *, learn: bool = True) -> None:
+    def pin(self, model_path, pins: Pins | None, *, learn: bool = True,
+            bench: bool = False) -> None:
         """Fix the Macs and cuts of the next loads of ``model_path``, or
         drop its pin for None. With ``learn`` false, the splits made at
-        the pin do not save what they measure."""
+        the pin do not save what they measure; ``bench`` marks the pin of
+        a bench's arm."""
         key = os.path.realpath(str(model_path))
         with self._lock:
             self._quiet.discard(key)
+            self._benched.discard(key)
             if pins is None:
                 self._pins.pop(key, None)
                 return
             self._pins[key] = pins
             if not learn:
                 self._quiet.add(key)
+            if bench:
+                self._benched.add(key)
 
     def pinned(self, model_path) -> Pins | None:
         return self.pin_state(model_path)[0]
@@ -307,6 +313,12 @@ class Splits:
         key = os.path.realpath(str(model_path))
         with self._lock:
             return self._pins.get(key), key not in self._quiet
+
+    def bench_pinned(self, model_path) -> bool:
+        """Whether the pin of ``model_path`` is a bench arm's."""
+        key = os.path.realpath(str(model_path))
+        with self._lock:
+            return key in self._pins and key in self._benched
 
     def pins_view(self) -> list:
         """Each pin set at run time: the file's name, its Macs and cuts."""

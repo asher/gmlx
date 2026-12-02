@@ -3,16 +3,20 @@
 The bench is a client of the server on this Mac. It reads each paired
 Mac's round trip from ``repeat`` checks of ``GET /v1/cluster?check=1``,
 then runs each arm of its sweep: it pins the arm's Macs and cuts
-(``POST /v1/cluster/pin``, with the pin it set last as ``expect`` and
-``learn`` false), which unloads the model so its next request loads it
-there, sends one warm request and ``repeat`` timed ones to
-``/v1/completions``, and reads the split's stage ledger
+(``POST /v1/cluster/pin``, with the pin it set last as ``expect``,
+``learn`` false and ``bench`` true), which unloads the model so its next
+request loads it there, sends one warm request and ``repeat`` timed ones
+to ``/v1/completions``, and reads the split's stage ledger
 (``GET /v1/cluster/ledger``) from the stage number it read after the
 warm request: each Mac's layer times and each link's rate. A pin
 answered busy is sent again until the model unloads, for at most
 ``restore_wait`` seconds. At the end it puts back the file's pin from
 before, unless another client changed the pin meanwhile, and says how
-that went in ``meta.restore``.
+that went in ``meta.restore``. A pin whose answer never came (a client
+timeout, Ctrl-C) is settled from the plan route's ``pin``: the pin sent
+counts as set, the one the bench set before as not set, and any other as
+another client's. A bench does not start while the file's pin is another
+bench's arm.
 
 - ``--sweep cuts`` runs one arm per cut list of ``--cuts``, or, without
   it, the planner's cut and up to ``AUTO_ARMS`` more that fit, spread over
@@ -30,8 +34,8 @@ with its error and left out of the medians. The JSON has the top level of
 ``bench/serve-bench.py``: ``meta``, ``config``, ``models`` and ``results``
 (one entry per arm). ``--save-profile`` writes the measured times as the
 model's profile (``gmlx.cluster.profile``), which the planner reads at the
-next load: each Mac's prefill time is the line fit over the arms' stages
-(``profile.prefill_fit``), a fixed part and a part per token.
+next load: each Mac's prefill time is the line fit over the arms' median
+stages (``profile.prefill_fit``), a fixed part and a part per token.
 """
 from __future__ import annotations
 
@@ -389,39 +393,77 @@ def _split_of(ledger: dict, model: str, file: str) -> dict | None:
 
 
 def _pin_of(pin) -> dict | None:
-    """A pin as the routes show it, without ``learn`` (which ``expect``
-    does not compare)."""
+    """A pin as the routes show it, without ``learn`` and ``bench``
+    (which ``expect`` does not compare)."""
     if not isinstance(pin, dict):
         return None
     return {"nodes": list(pin.get("nodes") or ()), "cuts": list(pin.get("cuts") or ())}
 
 
+def _pin_text(pin) -> str:
+    if not pin:
+        return "no pin"
+    return f"nodes {pin.get('nodes') or []} and cuts {pin.get('cuts') or []}"
+
+
 class _Pinner:
     """The pins the bench sets, each sent with the pin it set last as
     ``expect``; ``last`` is that pin, and ``moved`` whether the bench set
-    any."""
+    any. A pin whose answer never came is ``unsure`` until :meth:`settle`
+    reads the server's pin."""
 
     def __init__(self, api, model: str, before, *, wait: float, say):
         self.api, self.model = api, model
         self.last = _pin_of(before)
         self.moved = False
+        self.unsure = False
+        self.sent = None
         self.wait = float(wait)
         self.say = say
 
     def body(self, pin, extra=None) -> dict:
         return {"model": self.model, **(pin or {}), **(extra or {}), "expect": self.last}
 
+    def _post(self, pin, extra) -> dict:
+        try:
+            got = self.api.post("/v1/cluster/pin", self.body(pin, extra))
+        except ApiError:
+            raise
+        except BaseException:
+            # No answer came, so the server may hold the pin or not.
+            self.unsure, self.sent = True, _pin_of(pin)
+            raise
+        self.unsure = False
+        return got
+
     def send(self, pin, extra=None) -> dict:
         """Set ``pin`` and send it again while the model is busy, for at
         most ``wait`` seconds. ApiError 409 with the server's pin when
         another client changed it."""
-        got = self.api.post("/v1/cluster/pin", self.body(pin, extra))
+        got = self._post(pin, extra)
         self.last, self.moved = _pin_of(got.get("pin")), True
         until = time.monotonic() + self.wait
         while got.get("busy") and time.monotonic() < until:
             time.sleep(_RETRY_S)
-            got = self.api.post("/v1/cluster/pin", self.body(pin, extra))
+            got = self._post(pin, extra)
         return got
+
+    def settle(self) -> str | None:
+        """After a pin whose answer never came, read the server's pin from
+        the plan route: the pin sent counts as set, the pin set last means
+        it was not. Anything else is another client's, whose text it
+        returns; else None."""
+        if not self.unsure:
+            return None
+        now = _pin_of(_plan(self.api, self.model).get("pin"))
+        self.unsure = False
+        if now == self.sent:
+            self.moved = self.moved or now != self.last
+            self.last = now
+            return None
+        if now == self.last:
+            return None
+        return _pin_text(now)
 
 
 def _changed(e: ApiError) -> str | None:
@@ -429,10 +471,7 @@ def _changed(e: ApiError) -> str | None:
     changed, else None."""
     if e.status != 409 or "pin" not in e.body:
         return None
-    pin = e.body.get("pin")
-    if not pin:
-        return "no pin"
-    return f"nodes {pin.get('nodes') or []} and cuts {pin.get('cuts') or []}"
+    return _pin_text(e.body.get("pin"))
 
 
 def _restore_command(api, model: str, before) -> str:
@@ -446,20 +485,41 @@ def _restore(pinner: _Pinner, before, say) -> str:
     """Put back the pin from before the bench: ``done``; ``changed`` when
     another client changed the pin, which is left; ``busy`` when the model
     stayed in use past the wait, with a line that gives the command to
-    send once its requests end."""
+    send once its requests end. A pin whose answer never came is settled
+    first (:meth:`_Pinner.settle`), and so is the restore's own."""
     model, api = pinner.model, pinner.api
+
+    def changed(now: str) -> str:
+        say(f"the pin of {model} was changed while the bench ran ({now}); it is left as it is")
+        return "changed"
+
     try:
+        now = pinner.settle()
+        if now is not None:
+            return changed(now)
+        if not pinner.moved:
+            return "done"
         got = pinner.send(before)
     except ApiError as e:
         now = _changed(e)
         if now is None:
             raise
-        say(f"the pin of {model} was changed while the bench ran ({now}); it is left as it is")
-        return "changed"
+        return changed(now)
     except KeyboardInterrupt:
         say(f"the pin of {model} may not be put back; to put it back: "
             f"{_restore_command(api, model, before)}")
         raise
+    except BenchError:
+        if not pinner.unsure:
+            raise
+        now = pinner.settle()
+        if now is not None:
+            return changed(now)
+        if pinner.last != _pin_of(before):
+            say(f"the pin of {model} was not put back; to put it back: "
+                f"{_restore_command(api, model, before)}")
+            raise
+        return "done"
     if got.get("busy"):
         say(f"{model} is still in use, so it keeps the bench's placement until it unloads; "
             f"once its requests end, put the pin back with: "
@@ -498,15 +558,26 @@ def run_arm(api, model: str, file: str, arm: Arm, *, max_tokens: int, repeat: in
     if arm.pin:
         if pinner is None:
             pinner = _Pinner(api, model, None, wait=RESTORE_WAIT_S, say=say)
+        pin = {"nodes": list(arm.nodes), "cuts": list(arm.cuts)}
         try:
-            got = pinner.send({"nodes": list(arm.nodes), "cuts": list(arm.cuts)},
-                              {"learn": False})
+            got = pinner.send(pin, {"learn": False, "bench": True})
         except ApiError as e:
             now = _changed(e)
             if now is None:
                 raise
             raise BenchError(f"the pin of {model} was changed while the bench ran ({now}); "
                              "the bench stops") from None
+        except BenchError:
+            # No answer came: the server's pin says whether it was set.
+            if not pinner.unsure:
+                raise
+            now = pinner.settle()
+            if now is not None:
+                raise BenchError(f"the pin of {model} was changed while the bench ran "
+                                 f"({now}); the bench stops") from None
+            if pinner.last != pin:
+                raise
+            got = {"pin": pin}
         if got.get("busy"):
             raise BenchError(f"{model} stayed in use by other requests, so the arm's pin "
                              "could not load it; run the bench while nothing else uses it")
@@ -569,6 +640,10 @@ def bench(api, model: str, *, sweep: str = "cuts", cuts=(), steps=(), prompt_tok
     file = os.path.basename(base["path"])
     # The pin of this very file, as the plan route reads it.
     before = base.get("pin") or None
+    if isinstance(before, dict) and before.get("bench"):
+        raise BenchError(f"another bench is running on {model} (its arm's pin is "
+                         f"{_pin_text(before)}); run this one once it ends, or if none runs, "
+                         f"drop the pin with: {_restore_command(api, model, None)}")
     say(f"links: {repeat} checks of each paired Mac")
     links = measure_links(api, repeat)
     arms, skipped = plan_arms(api, model, base, me, links, sweep=sweep, cuts=cuts, steps=steps,
@@ -592,7 +667,7 @@ def bench(api, model: str, *, sweep: str = "cuts", cuts=(), steps=(), prompt_tok
             results[arm.key] = run_arm(api, model, file, arm, max_tokens=max_tokens,
                                        repeat=repeat, pinner=pinner, say=say)
     finally:
-        if pinner.moved:
+        if pinner.moved or pinner.unsure:
             restored = _restore(pinner, before, say)
     meta = {"timestamp": time.strftime("%Y-%m-%d %H:%M:%S"), "partial": False,
             "gmlx": __version__, "url": getattr(api, "root", None), "node": me,
@@ -611,23 +686,21 @@ def bench(api, model: str, *, sweep: str = "cuts", cuts=(), steps=(), prompt_tok
 
 def _prefill_points(rows) -> list:
     """Each arm's ``(tokens, seconds)`` prefill point of one Mac: its
-    stages' mean tokens and its own line there, which lies on the line
-    of all the stages."""
+    stages' median tokens and median seconds per layer, so a slow stage
+    does not move it."""
     out = []
     for n in rows:
-        per, count = n.get("prefill_layer_s"), n.get("prefill_samples") or 0
-        tokens = n.get("prefill_tokens") or 0
-        if per is None or count <= 0 or tokens <= 0:
-            continue
-        x = tokens / count
-        out.append((x, (n.get("prefill_fixed_s") or 0.0) + per * x))
+        x, y = n.get("prefill_median_tokens"), n.get("prefill_median_s")
+        if all(isinstance(v, (int, float)) and not isinstance(v, bool) and v > 0
+               for v in (x, y)):
+            out.append((x, y))
     return out
 
 
 def profile_doc(doc: dict, *, chip: str | None = None) -> dict:
     """The profile a bench document measured: each Mac's decode layer
     time, the median over the arms; its prefill time, the line fit over
-    each arm's stages at their mean tokens (``profile.prefill_fit``); and
+    each arm's median stage (``profile.prefill_fit``); and
     each link's round trip and rate. ``chip`` names this Mac's chip."""
     from .profile import TRANSPORT, node_entry, prefill_fit, stamp
 

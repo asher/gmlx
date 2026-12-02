@@ -295,7 +295,7 @@ def gguf_identity(path: str) -> str:
     return h.hexdigest()
 
 
-# The identities read by file_identity, by real path: (size, mtime, identity).
+# The identities read by file_identity, by what each shard's stat says.
 # Read and evicted under _KNOWN_LOCK: the listener's threads read them too.
 _KNOWN: dict = {}
 _KNOWN_MOST = 64
@@ -303,27 +303,31 @@ _KNOWN_LOCK = threading.Lock()
 
 
 def file_identity(path: str) -> str | None:
-    """``gguf_identity`` of ``path``, read again only when the file's real
-    path, size or modification time changed since the last read; None for
-    a file that cannot be read."""
+    """``gguf_identity`` of ``path``, its shards found by name beside the
+    path as given (a link's folder, not its target's), read again only
+    when a shard's device, inode, size, modification or change time moved
+    since the last read; None for a file that cannot be read."""
+    from gmlx.load.preflight import find_split_shards
+
     try:
-        real = os.path.realpath(str(path))
-        st = os.stat(real)
-    except OSError:
+        shards = find_split_shards(str(path))
+        key = tuple((st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns)
+                    for st in map(os.stat, shards))
+    except (OSError, ValueError):
         return None
     with _KNOWN_LOCK:
-        known = _KNOWN.get(real)
-    if known is not None and known[:2] == (st.st_size, st.st_mtime_ns):
-        return known[2]
+        known = _KNOWN.get(key)
+    if known is not None:
+        return known
     try:
-        got = gguf_identity(real)
+        got = gguf_identity(str(path))
     except Exception:  # noqa: BLE001 - a file that is no GGUF has none
         return None
     with _KNOWN_LOCK:
-        _KNOWN.pop(real, None)
+        _KNOWN.pop(key, None)
         while len(_KNOWN) >= _KNOWN_MOST:
             _KNOWN.pop(next(iter(_KNOWN)))
-        _KNOWN[real] = (st.st_size, st.st_mtime_ns, got)
+        _KNOWN[key] = got
     return got
 
 

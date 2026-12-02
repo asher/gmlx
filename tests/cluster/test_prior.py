@@ -1,8 +1,8 @@
 """The chip estimates a split plans from before a profile measures its
 Macs: each chip's rates, a slower Mac's smaller share, Macs of one chip
-planned as before, a chip the estimates do not know, pins and ``never``
-over the estimates, a profile's gaps filled from the chips, and what a
-decode step reads of a GGUF. CPU only."""
+planned as before and a binned one taking less, a chip the estimates do
+not know, pins and ``never`` over the estimates, a profile's gaps filled
+from the chips, and what a decode step reads of a GGUF. CPU only."""
 from __future__ import annotations
 
 import subprocess
@@ -87,12 +87,19 @@ def test_a_faster_peer_is_the_thin_coordinators_other_mac():
 def test_macs_of_one_chip_plan_as_without_estimates():
     same = [_mac("alpha", "Apple M2 Pro", local=True), _mac("beta", "Apple M2 Pro")]
     assert profile.planner_profile(None, same, _costs()) is None
-    # Chips of one name plan as one chip, whatever cores each reports, so
-    # a Mac whose count is missing (the full part's) ties with its twin.
-    for cores in ((30, 40), (32, 0)):
-        binned = [_mac("alpha", "Apple M4 Max", cores=cores[0], local=True),
-                  _mac("beta", "Apple M4 Max", cores=cores[1])]
-        assert profile.planner_profile(None, binned, _costs()) is None
+    # A Mac whose count is missing reads as the full part, so it ties with
+    # its twin that reports the full part's cores.
+    twins = [_mac("alpha", "Apple M3 Max", cores=40, local=True),
+             _mac("beta", "Apple M3 Max", cores=0)]
+    assert profile.planner_profile(None, twins, _costs()) is None
+    assert _plan(twins).cuts == _plan(twins, profile=None).cuts == (6,)
+
+
+def test_a_binned_mac_of_one_chip_name_gets_the_smaller_share():
+    for chip, cores in (("Apple M3 Max", 30), ("Apple M4 Max", 32)):
+        binned = [_mac("alpha", chip, cores=cores, local=True), _mac("beta", chip, cores=40)]
+        assert _plan(binned, profile=None).cuts == (6,)
+        assert _plan(binned).cuts == (2,), chip
 
 
 def test_a_mac_of_a_chip_the_estimates_do_not_know_leaves_them_out():

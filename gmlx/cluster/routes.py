@@ -20,7 +20,8 @@ every route but ``/health`` is:
   ``expect``, the pin the caller takes to be the file's now (null for
   none), makes the change only if it is: else 409 with the pin it has.
   ``learn: false`` keeps the splits made at the pin from saving what they
-  measure (``gmlx.cluster.profile``).
+  measure (``gmlx.cluster.profile``); ``bench: true`` marks a bench arm's
+  pin, which a pin shows.
 - ``GET /v1/cluster/ledger``: the stage ledger of each hop of each split
   (``gmlx.cluster.ledger``), and each split's Mac layer times and link
   rates as a profile holds them (``measured``, ``gmlx.cluster.profile``).
@@ -70,12 +71,14 @@ def _hop_view(hop, *, ledger: bool) -> dict:
     return view
 
 
-def _pin_doc(pins, learn: bool = True) -> dict | None:
+def _pin_doc(pins, learn: bool = True, bench: bool = False) -> dict | None:
     if pins is None:
         return None
     doc = {"nodes": list(pins.nodes), "cuts": list(pins.cuts)}
     if not learn:
         doc["learn"] = False
+    if bench:
+        doc["bench"] = True
     return doc
 
 
@@ -235,8 +238,8 @@ def plan(body: dict) -> dict:
     nodes, cuts = _pin_fields(body)
     # With neither in the body, a pin set at run time plans as the next
     # load runs.
-    current, learn = (node.splits.pin_state(path) if node is not None
-                      and node.splits is not None else (None, True))
+    splits = node.splits if node is not None else None
+    current, learn = splits.pin_state(path) if splits is not None else (None, True)
     pinned = current if nodes is None and cuts is None else None
     if pinned is not None:
         nodes, cuts = list(pinned.nodes), list(pinned.cuts)
@@ -244,7 +247,7 @@ def plan(body: dict) -> dict:
                    width=_int_or_none(body, "width"), nodes=nodes, cuts=cuts,
                    flags=("nodes", "cuts"))
     doc["pinned"] = pinned is not None
-    doc["pin"] = _pin_doc(current, learn)
+    doc["pin"] = _pin_doc(current, learn, splits is not None and splits.bench_pinned(path))
     return doc
 
 
@@ -291,9 +294,10 @@ def pin(body: dict) -> dict:
     if (getattr(setting, "split", None) or node.ccfg.split) == "never":
         raise Refused(f"{model} is cluster: never, so no pin applies to it")
     pins, _forced = plan_pins(*_pin_fields(body), None, flags=("nodes", "cuts"))
-    learn = body.get("learn", True)
-    if not isinstance(learn, bool):
-        raise ValueError(f"learn is true or false, got {learn!r}")
+    learn, bench = body.get("learn", True), body.get("bench", False)
+    for k, v in (("learn", learn), ("bench", bench)):
+        if not isinstance(v, bool):
+            raise ValueError(f"{k} is true or false, got {v!r}")
     expects, expected = _expected(body)
     check_pinned_nodes(pins, node.name, node.home.peers())
     if pins is not None:
@@ -303,8 +307,8 @@ def pin(body: dict) -> dict:
         if expects and now != expected:
             raise PinChanged(f"the pin of {model} is not the one expected: it is "
                              f"{_pin_text(now) if now is not None else 'none'}",
-                             _pin_doc(now, now_learn))
-        node.splits.pin(path, pins, learn=learn)
+                             _pin_doc(now, now_learn, node.splits.bench_pinned(path)))
+        node.splits.pin(path, pins, learn=learn, bench=bench)
     busy = False
     evicted = False
     try:

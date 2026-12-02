@@ -918,19 +918,15 @@ def resolve_in(dirs) -> Callable[[str, str], str | None]:
     """A resolver for :class:`Hosting`: the file named ``name`` in one of
     ``dirs`` whose identity is ``identity``, or None. A name with a path
     in it is never looked up."""
-    from .identity import gguf_identity
+    from .identity import file_identity
 
     def resolve(identity: str, name: str) -> str | None:
         if not name or os.path.basename(name) != name or name in (".", ".."):
             return None
         for d in dirs:
             path = os.path.join(str(d), name)
-            if os.path.isfile(path):
-                try:
-                    if gguf_identity(path) == identity:
-                        return path
-                except (OSError, ValueError):
-                    continue
+            if os.path.isfile(path) and file_identity(path) == identity:
+                return path
         return None
     return resolve
 
@@ -1132,7 +1128,8 @@ class Hosting:
             if e.kind in _WORKER_KINDS or e.kind == SEGMENT_KIND or e.draining:
                 continue
             theirs = os.path.realpath(str(e.model_path))
-            if theirs != real and (_file_size(theirs) != size or file_identity(theirs) != identity):
+            if theirs != real and (_file_size(theirs) != size
+                                   or file_identity(str(e.model_path)) != identity):
                 continue
             return (f"coordinates a split of {name}" if e.split is not None
                     else f"serves {name} whole")

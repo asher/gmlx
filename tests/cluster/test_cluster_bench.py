@@ -111,7 +111,7 @@ def test_a_cut_sweep_pins_each_arm_and_puts_the_pin_back(s):
 
 def _arm_pin(cut, before):
     return {"model": "tiny", "nodes": ["alpha", "beta"], "cuts": [cut], "learn": False,
-            "expect": None if before is None else {"nodes": ["alpha", "beta"],
+            "bench": True, "expect": None if before is None else {"nodes": ["alpha", "beta"],
                                                    "cuts": [before]}}
 
 
@@ -197,14 +197,17 @@ def test_a_saved_bench_profile_is_the_plan_the_server_makes(s):
 
 
 def test_a_saved_bench_profile_fits_one_line_over_the_arms_prefill():
-    # Each arm of a step sweep is one length, so each reads as its
-    # token-weighted mean; the profile fits the line through the arms.
+    # Each arm of a step sweep is one length, and its point is its median
+    # stage, which one slow stage of the arm does not move (its mean does);
+    # the profile fits the line through the arms.
     fixed, per = 2e-3, 1e-6
 
     def arm(x):
-        node = profile.node_entry(prefill_layer_s=fixed / x + per, prefill_fixed_s=0.0,
+        slow_mean = (fixed + per * x) * 4 / x
+        node = profile.node_entry(prefill_layer_s=slow_mean, prefill_fixed_s=0.0,
                                   prefill_samples=2)
-        return {"measured": {"nodes": {"alpha": {**node, "prefill_tokens": 2 * x}},
+        return {"measured": {"nodes": {"alpha": {**node, "prefill_median_tokens": x,
+                                                 "prefill_median_s": fixed + per * x}},
                              "links": {}}}
 
     doc = {"meta": {"node": "alpha", "node_id": "n1", "links": {}, "best": {}},
@@ -411,6 +414,137 @@ def test_ctrl_c_mid_arm_puts_the_pin_back(s):
     assert api.posts[-1] == ("/v1/cluster/pin", {
         "model": "tiny", "expect": {"nodes": ["alpha", "beta"], "cuts": [2]}})
     assert _pins(s) == []
+
+
+class _Lost(_Hooked):
+    """The answer to the first pin ``match(body)`` picks never comes:
+    ``exc`` is raised after the server took the pin, or before it reached
+    the server with ``sent`` false; ``meanwhile`` runs in between."""
+
+    def __init__(self, s, match, exc, *, sent=True, meanwhile=None):
+        super().__init__(s)
+        self.match, self.exc, self.sent, self.meanwhile = match, exc, sent, meanwhile
+        self.lost = False
+
+    def post(self, path, body):
+        lose = path == "/v1/cluster/pin" and not self.lost and self.match(body)
+        self.lost = self.lost or lose
+        if lose and not self.sent:
+            raise self.exc
+        got = super().post(path, body)
+        if lose:
+            if self.meanwhile is not None:
+                self.meanwhile()
+            raise self.exc
+        return got
+
+
+def _cuts(cut):
+    return lambda body: body.get("cuts") == [cut]
+
+
+TIMED_OUT = B.TimedOut("POST /v1/cluster/pin: no answer in 600 s")
+
+
+@pytest.mark.parametrize("exc, sent", [(KeyboardInterrupt(), True), (TIMED_OUT, True),
+                                       (TIMED_OUT, False)],
+                         ids=["ctrl-c", "timeout", "never-sent"])
+def test_a_first_arm_pin_whose_answer_is_lost_is_settled_from_the_servers_pin(s, exc, sent):
+    """Ctrl-C or the client's timeout while the server unloads the model:
+    the pin it took is the bench's, put back at the end; one it never got
+    leaves nothing to put back."""
+    api = _Lost(s, _cuts(1), exc, sent=sent)
+    said: list = []
+    if isinstance(exc, KeyboardInterrupt) or not sent:
+        with pytest.raises(type(exc)):
+            B.bench(api, "tiny", cuts=((1,), (2,)), repeat=1, log=said.append)
+    else:
+        doc = B.bench(api, "tiny", cuts=((1,), (2,)), repeat=1, log=said.append)
+        assert doc["meta"]["restore"] == "done" and list(doc["results"]) == [
+            "alpha,beta|1", "alpha,beta|2"]
+        assert all("error" not in r for r in doc["results"].values())
+    assert _pins(s) == []
+    assert not [ln for ln in said if "changed" in ln], said
+    if not sent:
+        # The server never had a pin of the bench, so none was put back.
+        assert not [b for p, b in api.posts if p == "/v1/cluster/pin"]
+
+
+def test_a_later_arm_pin_whose_answer_is_lost_is_put_back(s):
+    said: list = []
+    with pytest.raises(KeyboardInterrupt):
+        B.bench(_Lost(s, _cuts(2), KeyboardInterrupt()), "tiny", cuts=((1,), (2,)), repeat=1,
+                log=said.append)
+    assert _pins(s) == []
+    assert not [ln for ln in said if "changed" in ln], said
+
+
+def test_a_pin_another_client_sets_while_an_answer_is_lost_is_left(s):
+    def user():
+        _pin(s, "tiny", nodes=["alpha", "beta"], cuts=[3])
+
+    with pytest.raises(B.BenchError, match="was changed while the bench ran"):
+        B.bench(_Lost(s, _cuts(1), TIMED_OUT, meanwhile=user), "tiny", cuts=((1,), (2,)),
+                repeat=1)
+    assert _pins(s) == [{"file": "tiny.gguf", "nodes": ["alpha", "beta"], "cuts": [3]}]
+
+
+@pytest.mark.parametrize("sent", [True, False], ids=["taken", "never-sent"])
+def test_a_put_back_whose_answer_is_lost_is_settled_from_the_servers_pin(s, sent):
+    said: list = []
+    api = _Lost(s, lambda body: "nodes" not in body, TIMED_OUT, sent=sent)
+    if sent:
+        doc = B.bench(api, "tiny", cuts=((1,),), repeat=1, log=said.append)
+        assert doc["meta"]["restore"] == "done" and _pins(s) == []
+    else:
+        with pytest.raises(B.TimedOut):
+            B.bench(api, "tiny", cuts=((1,),), repeat=1, log=said.append)
+        (line,) = [ln for ln in said if "was not put back" in ln]
+        assert "curl -X POST" in line and _pins(s) == [
+            {"file": "tiny.gguf", "nodes": ["alpha", "beta"], "cuts": [1]}]
+
+
+def test_a_bench_does_not_start_inside_another_benchs_arm(s):
+    """Bench B starts while bench A's first arm is pinned; A then runs to
+    its end and puts its pin back."""
+    refused: list = []
+
+    def b_starts(n):
+        if n == 0:
+            plan = s.client.post("/v1/cluster/plan", headers=AUTH, json={"model": "tiny"})
+            assert plan.json()["pin"] == {"nodes": ["alpha", "beta"], "cuts": [1],
+                                          "learn": False, "bench": True}
+            with pytest.raises(B.BenchError) as e:
+                B.bench(_Hooked(s), "tiny", cuts=((2,),), repeat=1)
+            refused.append(str(e.value))
+
+    doc = B.bench(_Hooked(s, hook=b_starts), "tiny", cuts=((1,), (3,)), repeat=1)
+    assert doc["meta"]["restore"] == "done" and _pins(s) == []
+    (why,) = refused
+    assert why.startswith("another bench is running on tiny (its arm's pin is nodes "
+                          "['alpha', 'beta'] and cuts [1])")
+    assert "drop the pin with: curl -X POST" in why and '{"model": "tiny"}' in why
+
+
+def test_a_busy_pin_is_sent_again_until_the_wait_ends(monkeypatch):
+    """A model that stays in use: the pin is sent every _RETRY_S seconds
+    and no more once ``wait`` has passed."""
+    now = [0.0]
+
+    class Busy:
+        posts = 0
+
+        def post(self, path, body):
+            Busy.posts += 1
+            return {"busy": True, "pin": {"nodes": ["alpha", "beta"], "cuts": [1]}}
+
+    from types import SimpleNamespace
+
+    monkeypatch.setattr(B, "time", SimpleNamespace(
+        monotonic=lambda: now[0], sleep=lambda dt: now.__setitem__(0, now[0] + dt)))
+    pinner = B._Pinner(Busy(), "tiny", None, wait=1.0, say=lambda line: None)
+    assert pinner.send({"nodes": ["alpha", "beta"], "cuts": [1]})["busy"]
+    assert now[0] == pytest.approx(1.0) and Busy.posts == 1 + round(1.0 / B._RETRY_S)
 
 
 def test_a_model_in_use_is_pinned_once_its_requests_end(s):

@@ -131,22 +131,27 @@ FIXED = {"alpha": 2e-3, "beta": 1e-5}
 PER = {"alpha": 1e-6, "beta": 3e-6}
 
 
-def _prefill_stages(tokens):
-    return [("prefill", t, FIXED["alpha"] + PER["alpha"] * t, FIXED["beta"] + PER["beta"] * t)
-            for t in tokens]
+def _prefill_stages(tokens, slow: float = 1.0):
+    return [("prefill", t, slow * (FIXED["alpha"] + PER["alpha"] * t),
+             slow * (FIXED["beta"] + PER["beta"] * t)) for t in tokens]
+
+
+# A split's first prefill runs cold, and no profile reads it.
+COLD = _prefill_stages((2048,), slow=50.0)
 
 
 def test_a_prefill_chunk_is_priced_from_a_line_fit_over_short_and_long_stages():
     # Mostly short prompts: per token alone, alpha's fixed cost would read
     # as the slower prefill.
-    stages = [("decode", 1, 2e-3, 2e-3)] * 3 + _prefill_stages((16, 24, 32, 32, 48, 64, 64,
-                                                                2048))
+    stages = COLD + [("decode", 1, 2e-3, 2e-3)] * 3 + _prefill_stages(
+        (16, 24, 32, 32, 48, 64, 64, 2048))
     got = profile.measure(_split_of_stages(4, stages))
     for name in ("alpha", "beta"):
         n = got["nodes"][name]
         assert n["prefill_fixed_s"] == pytest.approx(FIXED[name])
         assert n["prefill_layer_s"] == pytest.approx(PER[name])
-        assert (n["prefill_samples"], n["prefill_tokens"]) == (8, 2328)
+        assert (n["prefill_samples"], n["prefill_median_tokens"]) == (8, 40)
+        assert n["prefill_median_s"] == pytest.approx(FIXED[name] + PER[name] * 40)
     doc = {"nodes": {}, "links": {}}
     assert profile.merge(doc, got, ids={}, chips={}, keep=64)
     measured = profile.planner_profile(doc, OFFERS, COSTS, 2048)
@@ -155,17 +160,40 @@ def test_a_prefill_chunk_is_priced_from_a_line_fit_over_short_and_long_stages():
     assert plan.cuts == _plan(true, objective="prefill").cuts == (6,)
     chunk = {n: FIXED[n] + 2048 * PER[n] for n in FIXED}
     assert plan.est_prefill_s == pytest.approx(6 * chunk["alpha"] + 2 * chunk["beta"])
-    # Too narrow a token range reads the token-weighted mean.
-    narrow = profile.measure(_split_of_stages(4, _prefill_stages((32, 48, 64, 100))))
+    # Too narrow a token range reads the token-weighted mean, and so do two
+    # stages.
+    narrow = profile.measure(_split_of_stages(4, COLD + _prefill_stages((32, 48, 64, 100))))
     a = narrow["nodes"]["alpha"]
     assert a["prefill_fixed_s"] == 0.0
     assert a["prefill_layer_s"] == pytest.approx(
         (4 * FIXED["alpha"] + PER["alpha"] * 244) / 244)
+    two = [(x, FIXED["alpha"] + PER["alpha"] * x) for x in (64, 2048)]
+    assert profile.prefill_fit(two) == (0.0, pytest.approx(sum(y for _, y in two) / 2112))
     # So does a line with a term below 0.
     for line in ((-1e-4, 1e-6), (1e-3, -1e-7)):
         pts = [(x, line[0] + line[1] * x) for x in (200, 400, 800, 1600)]
         assert profile.prefill_fit(pts) == (0.0, pytest.approx(
             sum(y for _, y in pts) / sum(x for x, _ in pts)))
+
+
+@pytest.mark.parametrize("factor", [2, 5, 20])
+def test_one_slow_stage_in_ten_moves_the_chunk_price_under_ten_percent(factor):
+    """A chat session's prefills, a long first prompt then shorter turns,
+    and a bench's four lengths three times: one stage, first or in the
+    middle, runs ``factor`` times slower."""
+    true = FIXED["alpha"] + PER["alpha"] * 2048
+    for xs in ([1800, 2048, 2048, 1500, 400, 900, 2048, 250, 700, 1200],
+               [256, 512, 1024, 2048] * 3):
+        for slow in (0, len(xs) // 2):
+            ys = [FIXED["alpha"] + PER["alpha"] * x for x in xs]
+            ys[slow] *= factor
+            fixed, per = profile.prefill_fit(zip(xs, ys))
+            assert abs((fixed + per * 2048) / true - 1) < 0.10, (xs[slow], factor)
+    # The cold first stage of a split and one slow stage after it.
+    stages = COLD + _prefill_stages((1800, 2048, 2048, 1500)) + _prefill_stages(
+        (400,), slow=factor) + _prefill_stages((900, 2048, 250, 700, 1200))
+    a = profile.measure(_split_of_stages(4, stages))["nodes"]["alpha"]
+    assert abs((a["prefill_fixed_s"] + a["prefill_layer_s"] * 2048) / true - 1) < 0.10
 
 
 def test_a_profile_saved_without_the_fixed_part_loads_and_plans(tmp_path):

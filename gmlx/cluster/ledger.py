@@ -21,7 +21,8 @@ times in microseconds on this Mac's monotonic clock and the follower's:
   request in the forward.
 
 A :class:`HopLedger` keeps the last ``KEEP`` stages of each phase
-(``prefill`` and ``decode``) and gives their count, p50 and p95. Each
+(``prefill`` and ``decode``) and gives their count, p50 and p95, and the
+number of each phase's first stage. Each
 stage takes the next number of one count over the process (:func:`seq`),
 so a reader can take only the stages recorded after a number it read
 before. With ``GMLX_CLUSTER_LOG`` set to a file path, every stage is also
@@ -132,13 +133,23 @@ class HopLedger:
         # Each phase's kept stages as (number, stage), oldest first.
         self._stages = {p: deque(maxlen=int(keep)) for p in PHASES}
         self._counts = dict.fromkeys(PHASES, 0)
+        # The number of each phase's first stage.
+        self._first = dict.fromkeys(PHASES, 0)
 
     def record(self, phase: str, stage: Stage) -> None:
         phase = phase if phase in PHASES else "decode"
         with self._lock:
-            self._stages[phase].append((_next_seq(), stage))
+            n = _next_seq()
+            self._stages[phase].append((n, stage))
             self._counts[phase] += 1
+            self._first[phase] = self._first[phase] or n
         _SINK.write(self, phase, stage)
+
+    def first(self, phase: str) -> int:
+        """The number of the first stage of ``phase`` this hop recorded;
+        0 before any."""
+        with self._lock:
+            return self._first.get(phase, 0)
 
     def stages(self, phase: str, since: int = 0) -> list:
         """The kept stages of ``phase`` recorded after stage number

@@ -8,6 +8,7 @@ from __future__ import annotations
 import json
 import logging
 import os
+import statistics
 
 import pytest
 
@@ -61,7 +62,9 @@ def test_a_missing_unreadable_or_foreign_profile_is_no_profile(tmp_path, caplog)
     for body, why in (("{not json", "cannot be read"),
                       (json.dumps({"version": 99, "identity": IDENT}), "not of version"),
                       (json.dumps({"version": profile.VERSION, "identity": "cd" * 32}),
-                       "for another file")):
+                       "for another file"),
+                      # Past the JSON reader's depth.
+                      ("[" * 200000 + "]" * 200000, "cannot be read")):
         caplog.clear()
         path.write_text(body)
         assert profile.load(home, IDENT) is None
@@ -173,7 +176,8 @@ def test_a_split_measures_each_macs_layer_times_and_its_link(macs, gguf):
                                                                 nodes=("alpha", "beta"),
                                                                 cuts=(1,))))
     split = entry.split
-    drive(split.owner, split.owner.make_cache())
+    for _ in range(2):
+        drive(split.owner, split.owner.make_cache())
     got = profile.measure(split)
     assert set(got["nodes"]) == {"alpha", "beta"} and set(got["links"]) == {"beta"}
     (hop,) = split.hops
@@ -186,18 +190,19 @@ def test_a_split_measures_each_macs_layer_times_and_its_link(macs, gguf):
     for name, pick, layers, extra in (("alpha", "local_us", 1, head),
                                       ("beta", "follower_compute_us", 3, 0)):
         n = got["nodes"][name]
-        assert (n["decode_samples"], n["prefill_samples"]) == (2, 1)
-        dec = sorted(getattr(s, pick) for s in hop.ledger.stages("decode"))
-        assert n["decode_layer_s"] == pytest.approx((dec[0] + dec[1]) / 2 / (layers + extra)
+        # The split's first prefill stage runs cold and is left out.
+        assert (n["decode_samples"], n["prefill_samples"]) == (4, 1)
+        dec = [getattr(s, pick) for s in hop.ledger.stages("decode")]
+        assert n["decode_layer_s"] == pytest.approx(statistics.median(dec) / (layers + extra)
                                                     / 1e6)
-        (pre,) = hop.ledger.stages("prefill")
+        _cold, pre = hop.ledger.stages("prefill")
         # The prompt's seven tokens went through each layer.
         assert pre.tokens == 7
         assert n["prefill_layer_s"] == pytest.approx(getattr(pre, pick) / layers / 7 / 1e6)
     link = got["links"]["beta"]["tcp"]
-    wires = sorted(s.wire_us for s in hop.ledger.stages("decode"))
-    assert link["rtt_s"] == pytest.approx((wires[0] + wires[1]) / 2 / 1e6)
-    assert link["samples"] == 2
+    wires = [s.wire_us for s in hop.ledger.stages("decode")]
+    assert link["rtt_s"] == pytest.approx(statistics.median(wires) / 1e6)
+    assert link["samples"] == 4
 
 
 # Learning from served traffic.
@@ -225,7 +230,8 @@ def test_a_split_learns_its_times_when_it_closes_and_the_next_load_plans_from_th
     assert doc["source"] == "served" and doc["file"] == "tiny.gguf" and doc["n_layers"] == 4
     ids = {"alpha": alpha.node.home.node_id(), "beta": beta.node.home.node_id()}
     for name in ("alpha", "beta"):
-        measured = {k: v for k, v in got["nodes"][name].items() if k != "prefill_tokens"}
+        measured = {k: v for k, v in got["nodes"][name].items()
+                    if k not in ("prefill_median_tokens", "prefill_median_s")}
         assert doc["nodes"][name] == {**measured, "node_id": ids[name], "chip": "Apple M1"}
     assert doc["links"] == got["links"]
     # The next load reads it: every Mac has a time, gamma's from its chip.
@@ -410,6 +416,13 @@ def test_a_time_past_any_mac_is_dropped_and_never_fails_a_load(macs, gguf, tmp_p
     assert got["nodes"]["alpha"] == profile.node_entry()
     assert got["nodes"]["beta"]["decode_layer_s"] == 2e-3
     assert got["links"]["beta"]["tcp"] == {"rtt_s": None, "bytes_per_s": None, "samples": 0}
+    # An integer of any length, past what a float holds.
+    huge = "1" + "0" * 400
+    profile.save(home, IDENT, _doc(alpha={"decode_layer_s": 2e-3, "prefill_layer_s": 7}))
+    path = profile.path_for(home, IDENT)
+    path.write_text(path.read_text().replace('"prefill_layer_s": 7', f'"prefill_layer_s": {huge}'))
+    got = profile.load(home, IDENT)["nodes"]["alpha"]
+    assert (got["decode_layer_s"], got["prefill_layer_s"]) == (2e-3, None)
     doc = _doc(alpha={"node_id": alpha.node.home.node_id(), "decode_layer_s": 4e-3},
                beta={"node_id": beta.node.home.node_id(), "decode_layer_s": 1e300})
     profile.save(alpha.node.home, gguf[1], doc)
@@ -475,6 +488,60 @@ def test_the_plan_reads_a_files_identity_once_while_it_is_unchanged(macs, gguf, 
         doc = cli.plan_doc("tiny", gguf[0], None, ccfg, macs[0].node.home)
         assert doc["identity"] == gguf[1]
     assert len(reads) == 1
+
+
+def _split_gguf_of_links(tmp_path):
+    """A two-shard GGUF whose shards are links into a store of blobs, as a
+    Hugging Face cache holds one: the first shard's path, and the blobs."""
+    import numpy as np
+    from gguf import GGUFWriter
+
+    blobs, snap = tmp_path / "blobs", tmp_path / "snapshots" / "rev"
+    blobs.mkdir()
+    snap.mkdir(parents=True)
+    for i in (1, 2):
+        w = GGUFWriter(str(blobs / f"etag{i}"), "llama")
+        w.add_uint32("llama.block_count", 1)
+        w.add_tensor(f"t{i}", np.full((4, 4), float(i), dtype=np.float32))
+        w.write_header_to_file()
+        w.write_kv_data_to_file()
+        w.write_tensors_to_file()
+        w.close()
+        (snap / f"m-0000{i}-of-00002.gguf").symlink_to(blobs / f"etag{i}")
+    return str(snap / "m-00001-of-00002.gguf"), blobs
+
+
+def test_a_split_gguf_of_links_has_the_identity_of_its_shards(tmp_path, monkeypatch):
+    """Its shards are found by name beside the path the config gives, so
+    the plan, the make and a follower's lookup read one identity."""
+    from gmlx.cluster import identity
+    from gmlx.cluster.host import resolve_in
+
+    monkeypatch.setattr(identity, "_KNOWN", {})
+    first, _blobs = _split_gguf_of_links(tmp_path)
+    got = identity.file_identity(first)
+    assert got == identity.gguf_identity(first) != identity.gguf_identity(
+        os.path.realpath(first))
+    assert resolve_in([os.path.dirname(first)])(got, os.path.basename(first)) == first
+
+
+def test_a_rewritten_later_shard_changes_the_identity(tmp_path, monkeypatch):
+    """The second shard rewritten in place at its size, its modification
+    time put back."""
+    from gmlx.cluster import identity
+
+    monkeypatch.setattr(identity, "_KNOWN", {})
+    first, blobs = _split_gguf_of_links(tmp_path)
+    before = identity.file_identity(first)
+    second = blobs / "etag2"
+    st = second.stat()
+    body = bytearray(second.read_bytes())
+    body[-4:] = b"\x00\x00\x10\x41"
+    with open(second, "r+b") as f:
+        f.write(body)
+    os.utime(second, ns=(st.st_atime_ns, st.st_mtime_ns))
+    assert (second.stat().st_size, second.stat().st_mtime_ns) == (st.st_size, st.st_mtime_ns)
+    assert identity.file_identity(first) == identity.gguf_identity(first) != before
 
 
 def test_a_profile_is_written_whole_or_not_at_all(tmp_path, monkeypatch):
@@ -568,6 +635,8 @@ def test_a_links_rate_is_the_prefill_bytes_over_the_wire_time_past_its_round_tri
                           tokens=1)
 
     led = L.HopLedger("beta", 1, 2)
+    # The split's first prefill stage runs cold and is left out.
+    led.record("prefill", stage(9000, 10**6))
     for wire in (90, 100, 110):
         led.record("decode", stage(wire, 64))
     led.record("prefill", stage(1100, 10**6))

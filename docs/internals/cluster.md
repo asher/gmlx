@@ -381,7 +381,8 @@ GGUF's trunk (400). Only then, under one lock of the routes, does it
 compare `expect`, when the body has it, with the file's pin (409 with
 `pin`, the pin it has, on a mismatch), store the pin in `Splits` by the
 file's real path, with `learn` (false keeps the splits made at the pin
-from learning), and evict the model unless a request holds it; the
+from learning) and `bench` (true marks a bench arm's pin, which `pin`
+shows), and evict the model unless a request holds it; the
 evict leaves the model's keep mark (`evict(keep_mark=True)`), as the
 model loads again at the pin. The ledger route reads the summaries on a
 worker thread; `?since=N` limits them and `measured` to the stages
@@ -742,7 +743,13 @@ the coordinator's values by name (`SegmentAdapter.settings`; Kimi-K3's
 `GMLX_KIMI_ATTNRES`, read once at import). Speed seams such as
 `GMLX_K3_MOE_MIX` are not carried. The follower looks in its
 model folders for a file of that basename and identity, and answers
-`E_NOT_FOUND` when it has none. A range that is no segment of the model,
+`E_NOT_FOUND` when it has none. Every identity, the coordinator's (the
+make, the plan, the profile it reads) and the follower's, is
+`identity.file_identity`: the shards of a split GGUF are found by name
+beside the path as given, before any link is followed, so a Hugging Face
+cache's links into its blob store hash every shard; it is read again
+when any shard's device, inode, size, modification or change time
+moves. A range that is no segment of the model,
 or one that holds layer 0, is `E_REFUSED`, and so is a LOAD whose
 settings differ from the follower's own, with a message naming both
 values. While the pool builds the
@@ -1185,10 +1192,11 @@ each came from; `links` holds by Mac
 name and transport `rtt_s`, `bytes_per_s` and `samples`; `best` holds the
 arms a bench found fastest, which the planner does not read.
 
-- `load` returns None for a file that is missing, unreadable, of another
-  `version` or for another `identity`, and logs each such file once per
-  change. A field of the wrong kind is dropped; a time is a finite number
-  above zero.
+- `load` returns None for a file that is missing, of another `version`
+  or for another `identity`, or that fails to read or parse in any way
+  (nested past the JSON reader's depth, say), and logs each such file
+  once per change. A field of the wrong kind is dropped; a time is a
+  finite number above zero.
 - `planner_profile(doc, offers, costs, chunk)` covers a Mac whose entry
   has a decode time and whose `node_id` matches the offer's, or where
   either side names none, and reads its prefill times beside it. Each
@@ -1200,9 +1208,10 @@ arms a bench found fastest, which the planner does not read.
   for decode takes the median hop of the covered peers. A phase the
   profile times for no Mac stays untimed (nothing scales its estimates),
   so a profile without prefill times plans for decode. With no Mac
-  covered the estimates alone are read, and only when two Macs' chips
-  differ by name, so Macs of one chip plan as they did without a
-  profile, whatever cores each reports. A Mac whose chip the estimates
+  covered the estimates alone are read, and only when two Macs'
+  estimates differ, so Macs of one chip and core count plan as they did
+  without a profile, and a binned Max takes fewer layers than the full
+  part. A Mac whose chip the estimates
   do not know leaves them out, as does an error in them (one line): an
   order with a Mac the profile does not cover then has no times
   (`_Pricer.times` is None), and the planner ranks as without a profile
@@ -1240,16 +1249,21 @@ arms a bench found fastest, which the planner does not read.
   `Prepared.install` sets. The embedding's row lookup and sampling stay
   in it. A decode time is the median per step. A prefill time is a line
   over the prefill stages, `prefill_fixed_s` plus `prefill_layer_s` per
-  token, fit by least squares (`prefill_fit`); with fewer than
+  token, the Theil-Sen line of the last `FIT_MOST` (256) stages
+  (`prefill_fit`: the median slope over pairs of stages, then the median
+  intercept), so a few slow stages do not move it; with fewer than
   `FIT_STAGES` (3) stages, the largest under `FIT_SPAN` (4) times the
   smallest's tokens, or a term of the line below 0, it is fixed 0 and the
   token-weighted mean (the stages' time over their tokens). A stage's
   fixed cost spread over a short stage's few tokens would otherwise read
-  as a slow per-token rate. A link's `rtt_s` is the median decode
-  `wire_us`, and its rate the
-  prefill bytes over the wire time past it. `measure(split, since)`
-  reads only the stages numbered after `since`. `GET
-  /v1/cluster/ledger` answers it as each split's `measured`.
+  as a slow per-token rate. The split's first prefill stage, which runs
+  cold, is left out of every time (`HopLedger.first`). A node's row also
+  holds `prefill_median_tokens` and `prefill_median_s`, the prefill
+  stages' medians, which the profile does not save. A link's `rtt_s` is
+  the median decode `wire_us`, and its rate the prefill bytes over the
+  wire time past it. `measure(split, since)` reads only the stages
+  numbered after `since`. `GET /v1/cluster/ledger` answers it as each
+  split's `measured`.
 - A split learns when it closes: `Split.close` unloads the remote
   segments, then calls `Split.on_close`, which `Prepared.install` sets to
   `Splits.learn`. It measures the split and folds the result into the
@@ -1270,12 +1284,20 @@ arms a bench found fastest, which the planner does not read.
   time is at most `_MOST_S` (60 s) and a rate at most 1e13 bytes a
   second, or it is dropped at load; a profiles folder that cannot be
   read is no profile, with one line per folder.
-- `gmlx cluster bench` is a client of the server on this Mac. Each arm
+- `gmlx cluster bench` is a client of the server on this Mac. It does
+  not start while the file's pin is a bench arm's (`bench` true), and
+  says how to drop that pin if no bench runs. Each arm
   is pinned through the pin route with `expect` (the pin the bench set
-  last, or the file's pin from the plan route at the start) and `learn`
-  false, sent again while it is answered busy for at most
-  `--restore-wait`; a 409 for a changed pin stops the bench and leaves
-  that pin. The arm runs a warm request, reads the ledger's `seq` once it
+  last, or the file's pin from the plan route at the start), `learn`
+  false and `bench` true, sent again while it is answered busy for at
+  most `--restore-wait`; a 409 for a changed pin stops the bench and
+  leaves that pin. A pin whose answer never comes (a client timeout or
+  Ctrl-C) is settled from the plan route's `pin`
+  (`_Pinner.settle`): the pin sent counts as set and the bench goes on
+  (a timeout) or puts it back (Ctrl-C), the pin set last means it was
+  not set, and any other is another client's, which stops the bench and
+  is left. The put-back settles its own lost answer the same way. The
+  arm runs a warm request, reads the ledger's `seq` once it
   stops moving, runs the timed ones, each prompt led by a nonce so no
   prefix cache holds it, and reads the ledger route `?since=` that
   number, so the warm request is never measured. A request whose stream
@@ -1290,8 +1312,8 @@ arms a bench found fastest, which the planner does not read.
   the server's step (the plan route's `chunk`), as such a prompt runs as
   more than one chunk. `--save-profile` writes each Mac's decode time
   as the median over the arms and its prefill time as the line fit over
-  one point per arm (the arm's stages' mean tokens and its own line
-  there), and
+  one point per arm (its prefill stages' median tokens and median
+  time), and
   refuses a server whose node id is not this Mac's; `--out` is written
   either way. Its JSON has the top level of `bench/serve-bench.py`.
 
