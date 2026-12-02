@@ -10,7 +10,8 @@ whole model's forward, and leaves its ``__call__`` untouched:
   adapter's ``begin``, the local layers, then one :meth:`Hop.run` per
   remote segment in order, then ``end``. Each segment gets the adapter's
   ``carry_for`` its range, and ``merge_carry`` joins what it returns to
-  the carry held here. It keeps the trunk's signature, module and name,
+  the carry held here; a follower's carry that is not what its segment
+  makes closes that link. It keeps the trunk's signature, module and name,
   so the engine's probes of the trunk read as before.
   The last follower returns every column and ``end`` runs on the shape the
   whole model's trunk runs it on: a norm of fewer columns is not bit for
@@ -34,6 +35,7 @@ import threading
 
 from . import memory
 from .cache import RemoteSegmentCache
+from .errors import ClusterProtocolError
 from .placement import KIND_SPLIT
 
 _log = logging.getLogger(__name__)
@@ -88,7 +90,7 @@ class Split:
         given = adapter.carry_for(trunk, carry, 0, c)
         aux = adapter.local_aux(trunk, h, local, 0, c, given)
         h, back = adapter.layers(trunk, h, local, 0, c, aux, given)
-        carry = adapter.merge_carry(trunk, carry, back)
+        carry = adapter.merge_carry(trunk, carry, back, 0, c)
         phase = _phase(h)
         for hop, rc in zip(self.hops, remote):
             if rc is not None:
@@ -102,7 +104,10 @@ class Split:
                                      f"{hop.start}-{hop.end}")
             given = adapter.carry_for(trunk, carry, hop.start, hop.end)
             h, back = hop.run(h, given, rc, carry_roles=self.spec.carry_roles, phase=phase)
-            carry = adapter.merge_carry(trunk, carry, back)
+            try:
+                carry = adapter.merge_carry(trunk, carry, back, hop.start, hop.end)
+            except ClusterProtocolError as e:
+                raise hop.bad_reply(str(e)) from None
         return adapter.end(trunk, h, carry, kw)
 
     def make_cache(self) -> list:

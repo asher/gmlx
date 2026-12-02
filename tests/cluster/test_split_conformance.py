@@ -9,6 +9,7 @@ its segment in this process, behind a loopback link."""
 from __future__ import annotations
 
 import importlib
+import threading
 import types
 from types import SimpleNamespace
 
@@ -223,6 +224,32 @@ def test_a_kimi_k3_follower_whose_attnres_setting_differs_refuses_the_load(
         link.bye()
 
 
+def test_a_kimi_k3_reply_with_the_whole_bank_closes_the_link(split_env, monkeypatch):
+    """A follower of an earlier build sends back the whole bank, here
+    under GMLX_CLUSTER_ALLOW_SKEW: the coordinator closes that link and
+    names both counts, where it would mix the held entries in twice."""
+    from gmlx.cluster.errors import ClusterProtocolError
+
+    monkeypatch.setitem(CONFIGS, "kimi_k3", {**CONFIGS["kimi_k3"], **KIMI8})
+    env = split_env("kimi_k3", (4,), mx.float32)
+    cls = type(contract.adapter_for("kimi_k3"))
+    main = threading.main_thread()
+    layers = cls.layers
+
+    def earlier(self, trunk, h, cache_seg, start, end, aux, carry):
+        if threading.current_thread() is main:
+            return layers(self, trunk, h, cache_seg, start, end, aux, carry)
+        mixer = self._mixer(trunk, carry)
+        for i, c in self.pairs(trunk, cache_seg, start, end):
+            h = trunk.layers[i](h, mixer, mask=aux[self.kind(trunk, i)], cache=c)
+        return h, {**carry, "bank": mx.stack(mixer.raw)}
+    monkeypatch.setattr(cls, "layers", earlier)
+    with pytest.raises(ClusterProtocolError,
+                       match="a reply for layers 4-8 carries 3 bank entries, not 1"):
+        _join_filter(env.head)
+    assert env.split.hops[0].link.closed
+
+
 @pytest.mark.parametrize("shape", sorted(GEMMA4_SHAPES))
 def test_a_gemma4_segment_is_sent_only_its_own_per_layer_inputs(split_env, monkeypatch, shape):
     """Cuts 4 and 9: each follower is sent the per-layer inputs of its own
@@ -235,6 +262,26 @@ def test_a_gemma4_segment_is_sent_only_its_own_per_layer_inputs(split_env, monke
     n = cfg["num_hidden_layers"]
     assert _token_bytes(env) == [(row + 5 * per, row), (row + (n - 9) * per, row)]
     _same(_join_filter(env.ref), _join_filter(env.head), "batch")
+
+
+def test_a_gemma4_request_with_every_layers_inputs_closes_the_link(
+        split_env, monkeypatch, caplog):
+    """A coordinator of an earlier build sends every layer's per-layer
+    inputs: the follower closes the link and names both counts, where its
+    layers would read other layers' inputs."""
+    from gmlx.cluster.errors import ClusterLinkError
+
+    cfg = {**CONFIGS["gemma4_text"], **GEMMA4_SHAPES["e2b"]}
+    monkeypatch.setitem(CONFIGS, "gemma4_text", cfg)
+    env = split_env("gemma4_text", (9,), mx.float32)
+    cls = type(contract.adapter_for("gemma4_text"))
+    carry_for = cls.carry_for
+    monkeypatch.setattr(cls, "carry_for", lambda self, trunk, carry, start, end: (
+        carry if start else carry_for(self, trunk, carry, start, end)))
+    with pytest.raises(ClusterLinkError):
+        _join_filter(env.head)
+    assert ("a request for layers 9-35 carries the per-layer inputs of 35 layers, "
+            "not 26") in caplog.text
 
 
 def merged_rows(model, step=_step):

@@ -188,10 +188,15 @@ class Hop(SegmentRef):
                 continue
             carry[carry_roles[i]] = t.to_mx()
         if bad is not None:
-            self.link.close(bad)
-            self.broken = self.broken or f"{self.peer}: {bad}"
-            raise ClusterProtocolError(f"{self.peer}: {bad}", peer=self.peer)
+            raise self.bad_reply(bad)
         return hidden[0].to_mx(), carry
+
+    def bad_reply(self, why: str) -> ClusterProtocolError:
+        """Close the link over a reply that is not what the segment makes,
+        and return the error to raise."""
+        self.link.close(why)
+        self.broken = self.broken or f"{self.peer}: {why}"
+        return ClusterProtocolError(f"{self.peer}: {why}", peer=self.peer)
 
     def _failed(self, e: Exception, *, request: bool = False) -> None:
         """``request``: the op ran on a request's cache, which the follower

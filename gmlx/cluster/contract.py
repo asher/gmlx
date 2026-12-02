@@ -136,10 +136,11 @@ class SegmentAdapter:
         the family gives a segment only the part it reads."""
         return carry
 
-    def merge_carry(self, trunk, carry, back) -> dict:
-        """The carry after a segment, from ``carry``, the one held before
-        it, and ``back``, the one it returned: ``back``, unless the family
-        has a segment return only what it made."""
+    def merge_carry(self, trunk, carry, back, start, end) -> dict:
+        """The carry after segment ``[start, end)``, from ``carry``, the one
+        held before it, and ``back``, the one it returned: ``back``, unless
+        the family has a segment return only what it made. A reply whose
+        carry is not what the segment makes raises ClusterProtocolError."""
         return back
 
     def hidden_dims(self, owner) -> tuple[int, int | None]:
@@ -198,7 +199,7 @@ class SegmentAdapter:
             given = self.carry_for(trunk, carry, start, end)
             aux = self.local_aux(seg_trunk, h, cache_seg, start, end, given)
             h, back = self.layers(seg_trunk, h, cache_seg, start, end, aux, given)
-            carry = self.merge_carry(trunk, carry, back)
+            carry = self.merge_carry(trunk, carry, back, start, end)
         return self.end(trunk, h, carry, kw)
 
 

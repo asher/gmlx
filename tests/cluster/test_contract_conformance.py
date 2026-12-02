@@ -64,7 +64,7 @@ def _install(adapter, owners, bounds):
                 # Hop.run takes only a reply of the shape it sent.
                 assert h.shape == sent, (h.shape, sent)
                 h, back = _wire(h, back, roles)
-            carry = adapter.merge_carry(self, carry, back)
+            carry = adapter.merge_carry(self, carry, back, s, e)
         return adapter.end(self, h, carry, kw)
 
     head.__class__ = type(base.__name__, (base,), {"__call__": __call__})

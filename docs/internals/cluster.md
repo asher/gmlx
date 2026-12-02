@@ -423,7 +423,9 @@ and its FFN, and the end does before the norm. The bank crosses as
 carry, stacked, and each segment makes the normed copies the scores read
 from it again, as the trunk makes them. A follower is sent the whole
 bank and sends back only the entries its layers banked, which the
-coordinator adds to the bank it holds (`merge_carry`).
+coordinator adds to the bank it holds (`merge_carry`). A reply with
+another count of entries closes that link with a `ClusterProtocolError`
+that names both counts.
 
 The Gemma 4 text trunk's last `num_kv_shared_layers` layers write no KV:
 each reads the KV that the last layer of its type before them wrote in
@@ -433,8 +435,10 @@ segment's cache list holds only its layers that write KV (`cache_count`).
 On E2B the cuts are 1 to 13 and on E4B 1 to 22; 26B-A4B and 31B share no
 KV and cut at any layer. The per-layer inputs of E2B and E4B cross as
 carry, and only the coordinator reads their tables. Each segment is
-sent the inputs of its own layers (`carry_for`) and sends none back. A
-split Gemma 4 trunk refuses a caller mask, token types, hidden-state and
+sent the inputs of its own layers (`carry_for`) and sends none back; a
+request whose inputs are of another count of layers closes the link
+with a `ClusterProtocolError` that names both counts. A split Gemma 4
+trunk refuses a caller mask, token types, hidden-state and
 shared-KV captures, and `logits_to_keep`.
 
 The wide adapters run trunks whose residual is `hc_mult` streams from

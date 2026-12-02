@@ -24,7 +24,7 @@ from .contract import (
     segment_caches,
     trunk_module,
 )
-from .errors import ClusterRefusal
+from .errors import ClusterProtocolError, ClusterRefusal
 
 # A recurrent layer (gated delta, Mamba, short conv), and a layer that
 # holds no cache.
@@ -156,6 +156,11 @@ class _Gemma4Loop(LayerLoop):
         caches = self._caches(trunk, cache_seg, start, end)
         first = trunk.first_kv_shared_layer_idx
         ple = carry.get("per_layer_inputs")
+        if ple is not None and ple.shape[2] != end - start:
+            # A coordinator of another build sends every layer's.
+            raise ClusterProtocolError(
+                f"a request for layers {start}-{end} carries the per-layer inputs of "
+                f"{ple.shape[2]} layers, not {end - start}")
         keep = int(carry["keep_last"][0].item()) if "keep_last" in carry else 0
         masks = [aux[trunk.config.layer_types[i]] for i in range(start, end)]
         # The trunk's first kept-column layer, read where the last
@@ -203,7 +208,7 @@ class _Gemma4Loop(LayerLoop):
             return carry
         return {**carry, "per_layer_inputs": ple[:, :, start:end]}
 
-    def merge_carry(self, trunk, carry, back):
+    def merge_carry(self, trunk, carry, back, start, end):
         if "per_layer_inputs" not in carry:
             return back
         return {**back, "per_layer_inputs": carry["per_layer_inputs"]}
@@ -532,11 +537,26 @@ class _KimiK3Loop(_HybridLoop):
             back["bank"] = mx.stack(mixer.raw[held:])
         return h, back
 
-    def merge_carry(self, trunk, carry, back):
-        banks = [b for b in (carry.get("bank"), back.get("bank")) if b is not None]
+    def merge_carry(self, trunk, carry, back, start, end):
+        made = back.get("bank")
+        got = 0 if made is None else made.shape[0]
+        want = self._banked(trunk, start, end)
+        if got != want:
+            # A follower of another build sends back the whole bank.
+            raise ClusterProtocolError(f"a reply for layers {start}-{end} carries {got} "
+                                       f"bank entries, not {want}")
+        banks = [b for b in (carry.get("bank"), made) if b is not None]
         if not banks:
             return back
         return {**back, "bank": banks[0] if len(banks) == 1 else mx.concatenate(banks)}
+
+    def _banked(self, trunk, start, end) -> int:
+        """How many bank entries layers ``[start, end)`` make, as each
+        layer's ``banked`` and the mixer's switch say."""
+        size = trunk.args.attn_res_block_size
+        if size <= 0 or not trunk_module(trunk, self.trunk_classes)._ATTNRES:
+            return 0
+        return sum(1 for i in range(start, end) if i % size == 0)
 
     def end(self, trunk, h, carry, kw):
         score = getattr(trunk, "output_res_score", None)
