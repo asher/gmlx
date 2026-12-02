@@ -616,7 +616,8 @@ class HyV4FlashIndexer(nn.Module):
             object.__setattr__(self, "_w_scaled", held)
         if L > 1 and row_kernels.router_eligible(x, held[2],
                                                  "GMLX_HY4_IDX_W_ROWS"):
-            # A verify block's head weights on the router's row kernel. MLX
+            # The head weights of a call of 2 to 8 rows (a verify block, or
+            # a short prefill chunk) on the router's row kernel. MLX
             # takes a fp32 matmul of 2 to 8 rows to its tensor-op gemm,
             # about 7x the time here and short of fp32; the kernel sums in
             # fp32, as the one-row gemv of a decode step does.

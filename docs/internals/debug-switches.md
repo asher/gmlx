@@ -288,7 +288,7 @@ fusions.
 | `GMLX_INKLING2_SKINNY_ROUTER=0` | Compute Inkling 2 router logits at 2 to 16 rows with MLX's matmul, which rounds its float32 inputs, instead of the float32 skinny kernel. |
 | `GMLX_HY4_KQ_ROUTER=0` | Run a Hy4-flash decode step's expert routing as an op chain instead of one mlx-kquant dispatch. |
 | `GMLX_HY4_ROUTER_SPLIT=0` | Compute Hy4-flash router logits at decode widths with the stock matmul instead of the split-sum kernel. |
-| `GMLX_HY4_IDX_W_ROWS=0` | Compute the indexer head weights of a Hy4-flash verify block (2 to 8 rows) with the stock matmul instead of the split-sum kernel. Picks can differ in rounding. |
+| `GMLX_HY4_IDX_W_ROWS=0` | Compute the indexer head weights of a Hy4-flash call of 2 to 8 rows (a verify block, or a short prefill chunk) with the stock matmul instead of the split-sum kernel. Picks can differ in rounding. |
 | `GMLX_HY4_IMAGE_POS_1D=1` | Rotate Hy4-flash image slots at their slot index, as llama.cpp does, instead of the reference's (t, h, w) positions. |
 | `GMLX_CB_PHASE=0` | Disable the per-phase command-buffer caps (same output, slower decode). `MLX_MAX_OPS_PER_BUFFER` or `MLX_MAX_MB_PER_BUFFER` set by hand holds in every phase. |
 | `GMLX_CB_FINE_DECODE=1` | Decode a model in memory on 50 ops per command buffer instead of 400, both with no size cap. Prefill and streamed models keep their caps. |

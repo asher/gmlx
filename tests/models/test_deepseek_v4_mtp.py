@@ -470,6 +470,93 @@ def test_pooling_cache_trim_window_recompletion():
     run(3, 2)
 
 
+def _pool_feed(cache, kv, gate, lookback):
+    """One update through the cache and the compressor stand-in, which
+    drops the prepended lookback window's row as the real one does."""
+    r_kv, _, _ = cache.accumulate_windows(kv, gate, 0)
+    if lookback and r_kv.shape[1]:
+        r_kv = r_kv[:, cache.ratio:]
+    if r_kv.shape[1]:
+        cache.update_and_fetch(_pool_px(r_kv, cache.ratio))
+
+
+def _pool_view(cache):
+    """Everything a read of the cache or its next update depends on."""
+    rem, plen = cache.remainder, cache._plen
+    view = [rem, plen]
+    if plen:
+        view.append(cache.pooled_rows)
+    if rem:
+        view += [cache.buf_kv[:, :rem], cache.buf_gate[:, :rem]]
+    if cache._prev_kv is not None:
+        view += [cache._prev_kv, cache._prev_gate]
+    return view
+
+
+def _same(a, b):
+    return len(a) == len(b) and all(
+        x == y if isinstance(x, int) else
+        (x.shape == y.shape and mx.array_equal(x, y).item())
+        for x, y in zip(a, b))
+
+
+@pytest.mark.parametrize("lookback", [True, False])
+@pytest.mark.parametrize("width", [2, 3, 6])
+def test_pooling_cache_trims_of_one_update_add_up(lookback, width):
+    # A speculative rollback, then a second one to a shorter prefix (a stop
+    # inside the block after the rows were trimmed to the walk's count): the
+    # two trims land where one trim of their sum lands, and where a cache
+    # fed only the kept rows stands, at every remainder before the update.
+    # A second trim past what the first left in the buffer took the undo
+    # log the first had consumed, and was refused.
+    from gmlx.models.deepseek_v4.cache import DS4PoolingCache
+
+    ratio, D, G = 4, 8, 2
+    mx.random.seed(23)
+    for pre_count in range(2 * ratio):
+        pre = mx.random.normal((1, pre_count, D))
+        pre_g = mx.random.normal((1, pre_count, G))
+        upd = mx.random.normal((1, width, D))
+        upd_g = mx.random.normal((1, width, G))
+        after = mx.random.normal((1, 5, D))
+        after_g = mx.random.normal((1, 5, G))
+
+        def fed(rows):
+            c = DS4PoolingCache(ratio, lookback=lookback)
+            for i in range(pre_count):
+                _pool_feed(c, pre[:, i:i + 1], pre_g[:, i:i + 1], lookback)
+            if rows:
+                _pool_feed(c, upd[:, :rows], upd_g[:, :rows], lookback)
+            return c
+
+        for first in range(width):
+            for second in range(1, width - first):
+                kept = width - first - second
+                where = (f"pre {pre_count} width {width} trims {first} then "
+                         f"{second}")
+                twice = fed(width)
+                assert twice._can_trim(first), where
+                assert twice.trim(first) == first, where
+                assert twice._can_trim(second), where
+                assert twice.trim(second) == second, where
+                once = fed(width)
+                assert once.trim(first + second) == first + second, where
+                control = DS4PoolingCache(ratio, lookback=lookback)
+                for i in range(pre_count):
+                    _pool_feed(control, pre[:, i:i + 1], pre_g[:, i:i + 1],
+                               lookback)
+                for i in range(kept):
+                    _pool_feed(control, upd[:, i:i + 1], upd_g[:, i:i + 1],
+                               lookback)
+                assert _same(_pool_view(twice), _pool_view(once)), where
+                assert _same(_pool_view(twice), _pool_view(control)), where
+                # The next verify lands on the same state: rows the trims
+                # left above the watermark are never read.
+                for c in (twice, control):
+                    _pool_feed(c, after, after_g, lookback)
+                assert _same(_pool_view(twice), _pool_view(control)), where
+
+
 def test_draft_block_s3_rollout_restores_drafter_kv():
     # The block-3 rollout forward must leave no trace in the drafter KV:
     # the accept hook re-writes the position teacher-forced next round.

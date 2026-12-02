@@ -212,12 +212,12 @@ Hy4-flash drafts with its DFly2 drafter, a `dflash` GGUF passed with
 `gmlx run`, also pairs one found in the model's folder or its `MTP/`
 folder; a `.gguf` path drafts only with `--draft-gguf`. Its three layers
 read the cached keys of three of the target's layers, each through the
-keys that layer's indexer picked. A round drafts up to 5 tokens and ends the block where the product of their
-pick probabilities falls under 0.3, so the target verifies fewer rows
-where drafts are unlikely to hold. Code output gains the most, about a
-third faster on an M5 Ultra at the model's sampler settings. Chat gains a
-little, and agent harness turns decode a little slower than without the
-drafter.
+keys that layer's indexer picked. A round drafts up to 5 tokens and ends
+the block where the product of their pick probabilities falls under 0.3,
+so the target verifies fewer rows where drafts are unlikely to hold.
+Code output gains the most, about a third faster on an M5 Ultra at the
+model's sampler settings. Chat gains a little, and agent harness turns
+decode a little slower than without the drafter.
 
 ## Context copy
 

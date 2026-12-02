@@ -121,6 +121,10 @@ class DS4PoolingCache(_BaseCache):
         self._pbuf = None
         self._plen = 0
         self._undo = None
+        # Rows of the undo's update still applied: a trim moves it down and
+        # keeps the undo, so a second trim on the same update replays the
+        # pre-update state to a shorter prefix.
+        self._undo_rows = 0
 
         # Cross-call linkage for the ratio-4 overlap compressor: the raw
         # kv/gate projections of the last COMPLETED window. accumulate_windows
@@ -264,6 +268,7 @@ class DS4PoolingCache(_BaseCache):
                 self._prev_kv,
                 self._prev_gate,
             )
+            self._undo_rows = L
         else:
             self._undo = None
 
@@ -585,7 +590,7 @@ class DS4PoolingCache(_BaseCache):
         undo = self._undo
         if undo is None:
             return False
-        k = undo[4].shape[1] - n
+        k = self._undo_rows - n
         if k < 0:
             return False
         if undo[2] + k < self.ratio:
@@ -597,17 +602,26 @@ class DS4PoolingCache(_BaseCache):
         return len(undo) >= 9
 
     def trim(self, n):
+        """Drop the last ``n`` rows. Within the update the undo log holds,
+        a trim keeps the log: a later trim of the same update lands where
+        one trim of the sum would (a speculative rollback at an assumed
+        accept, then one to the real count)."""
         if n <= self.remainder:
             self.remainder -= n
-            self._undo = None
+            # Rows of the open group only: the state is the update replayed
+            # to a shorter prefix, so the log still undoes it.
+            if self._undo is not None and n <= self._undo_rows:
+                self._undo_rows -= n
+            else:
+                self._undo = None
             return n
         if not self._can_undo(n):
             return 0
         undo = self._undo
         buf_kv, buf_gate, rem_prev, plen_prev, kv, gate = undo[:6]
         prev_kv_s, prev_gate_s = undo[6], undo[7]
-        self._undo = None
-        k = kv.shape[1] - n
+        k = self._undo_rows - n
+        self._undo_rows = k
         total = rem_prev + k
         if total < self.ratio:
             self._plen = plen_prev
@@ -619,9 +633,10 @@ class DS4PoolingCache(_BaseCache):
                 self.buf_gate[:, :rem_prev] = buf_gate
             if k > 0:
                 # Replay the confirmed prefix; it stays in the buffer, so no
-                # window is recompressed.
+                # window is recompressed. The replay logs itself: the
+                # update's own log goes back.
                 self.accumulate_windows(kv[:, :k], gate[:, :k], 0)
-                self._undo = None
+                self._undo, self._undo_rows = undo, k
             return n
         # The confirmed prefix re-completes w window(s). Their pooled rows
         # are exactly the first w rows the original update appended
