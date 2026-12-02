@@ -251,6 +251,9 @@ def ssm_update(
         # entries, so a state size off a multiple of 32 drops the rest from
         # the output and the new state. The scan takes those.
         or B.shape[-1] % 32 != 0
+        # gmlx: the kernel takes no lengths, so a row that has ended still
+        # advances its state. The scan keeps it.
+        or lengths is not None
     ):
         return ssm_attn(
             hidden_states,

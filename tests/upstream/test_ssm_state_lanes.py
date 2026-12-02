@@ -1,7 +1,9 @@
 """The copied mlx-lm and mlx-vlm SSM one-step update on the GPU. Its kernel
 gives each of 32 lanes state_size / 32 state entries, so a state size off
 a multiple of 32 left the rest out of the output and the new state. Those
-sizes take the scan; multiples of 32 keep the kernel."""
+sizes take the scan; multiples of 32 keep the kernel. The kernel takes no
+row lengths, so a step of a right-padded prefill, where a row that has
+ended has length 0, takes the scan too."""
 from __future__ import annotations
 
 import importlib
@@ -51,8 +53,25 @@ def test_a_state_on_the_lanes_keeps_the_kernel(copy, monkeypatch):
     monkeypatch.setattr(ssm, "ssm_update_kernel",
                         lambda *a, **k: calls.append(1) or kernel(*a, **k))
     args = _step(128)
-    y, _ = ssm.ssm_update(*args)
+    y, state = ssm.ssm_update(*args, lengths=None)
     ry, _ = ssm.ssm_attn(*args)
-    mx.eval(y, ry)
+    ky, kstate = kernel(*args, (0.001, 100.0))     # ssm_update's step limit
+    mx.eval(y, state, ry, ky, kstate)
     assert calls == [1]
+    assert mx.array_equal(y, ky) and mx.array_equal(state, kstate)
     np.testing.assert_allclose(np.array(y), np.array(ry), rtol=1e-4, atol=1e-4)
+
+
+@pytest.mark.parametrize("copy", _COPIES)
+def test_a_step_with_row_lengths_holds_the_state_of_a_row_that_has_ended(copy):
+    """A step of a right-padded prefill: row 0 runs its last column, row 1
+    ended before the step. On the kernel row 1's state advanced."""
+    ssm = importlib.import_module(copy)
+    args = _step(32)
+    lengths = mx.array([1, 0])
+    mask = mx.array([[True], [False]])
+    y, state = ssm.ssm_update(*args, mask=mask, lengths=lengths)
+    ry, rstate = ssm.ssm_attn(*args, mask=mask, lengths=lengths)
+    mx.eval(y, state, ry, rstate)
+    assert mx.array_equal(state[1], args[-1][1])
+    assert mx.array_equal(y, ry) and mx.array_equal(state, rstate)
