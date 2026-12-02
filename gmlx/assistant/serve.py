@@ -671,7 +671,7 @@ def _build_state(cfg) -> _AssistantState:
     if state.memories:
         # Also when a stop lands during a model load (exit_join.at_exit).
         from gmlx.serve.exit_join import at_exit
-        at_exit(state.close_memories)
+        at_exit(state.close_memories, first=True)
     return state
 
 

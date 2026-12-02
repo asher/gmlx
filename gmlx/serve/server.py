@@ -71,7 +71,7 @@ from gmlx.envflags import env_bool
 # its loads register (atexit runs the last registered first).
 from gmlx.serve import exit_join  # noqa: F401
 
-NO_CONFIG_LINE =("No gmlx config yet. Run gmlx init to create ~/.config/gmlx/gmlx.yaml, "
+NO_CONFIG_LINE = ("No gmlx config yet. Run gmlx init to create ~/.config/gmlx/gmlx.yaml, "
                   "or serve one model with gmlx serve <file.gguf>.")
 
 
@@ -3652,14 +3652,14 @@ def _serve_uvicorn(app, **kwargs) -> None:
     """uvicorn.run, with a stop's SIGTERM (gmlx serve stop) exiting through
     atexit as Ctrl-C does, so the workers stop and the caches flush before
     the exit (gmlx.serve.exit_join.exit_on_sigterm). However the serve
-    ends, with a model still loading the process ends at once once the
-    ready workers stop (gmlx.serve.exit_join.end_if_loading)."""
+    ends, with a model still loading in the background the process ends
+    once the ready workers stop (gmlx.serve.exit_join.end_if_loading)."""
     import uvicorn
 
     from .exit_join import end_if_loading, exit_on_sigterm
 
     exit_on_sigterm()
-    code = 1
+    code, error = 1, None
     try:
         uvicorn.run(app, **kwargs)
         code = 0  # Ctrl-C: uvicorn takes it and returns
@@ -3667,8 +3667,11 @@ def _serve_uvicorn(app, **kwargs) -> None:
         code = (e.code if isinstance(e.code, int)
                 else 0 if e.code is None else 1)
         raise
+    except BaseException as e:
+        error = e
+        raise
     finally:
-        end_if_loading(code)
+        end_if_loading(code, error)
 
 
 def _print_models(models: dict) -> None:

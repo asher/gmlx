@@ -442,12 +442,14 @@ poll never crashes, since the thread then wakes before the GIL state is torn dow
   join waits up to 10 s, and the joins take at most 12 s of serve stop's 15 s; a worker not
   joined is logged by name and the exit goes on, and a second Ctrl-C during a join leaves the
   hook, and the exit goes on. A load does not stop, so when the serve ends with a worker
-  still loading, `end_if_loading` stops the ready workers, runs the hooks registered with
-  `at_exit` (the assistant's queued memory writes, a streamed model's page cache release) and
-  ends the process with `os._exit` within 14 s, ahead of Python's wait for queued thread pool
-  work and of the finalization. Any other exit that leaves a worker running ends the same way
-  from the last atexit hook, registered when `exit_join` is imported, with the serve's exit
-  status.
+  still loading in the background (a preload or a keep-warm load), `end_if_loading` stops the
+  ready workers, runs the hooks registered with `at_exit` (the assistant's queued memory
+  writes first, then a streamed model's page cache release) and ends the process with
+  `os._exit` within 14 s, ahead of Python's wait for queued thread pool work and of the
+  finalization. That end comes after uvicorn's graceful shutdown, which waits, as before, for
+  every open request, one waiting on an on-demand load or a long stream included, until serve
+  stop's SIGKILL at 15 s. Any other exit that leaves a worker running ends from the last
+  atexit hook, registered when `exit_join` is imported, with the serve's exit status.
 - Test: `tests/serve/test_exit_join.py` starts a generation worker that runs a compiled
   function and waits for requests, and holds that the exit hook stops and joins it
   (`test_the_generation_worker_is_stopped_and_joined_at_exit`), that a stuck worker is logged
@@ -456,8 +458,10 @@ poll never crashes, since the thread then wakes before the GIL state is torn dow
   a ready worker stops before the hooks its load registered
   (`test_a_ready_worker_stops_before_the_hooks_its_load_registered`), that a SIGTERM stop
   exits through atexit (`test_a_sigterm_stop_exits_through_atexit`), that a SIGTERM during a
-  load stops the ready worker, runs the `at_exit` hooks and ends with 143 inside 15 s past a
-  thread pool's queued work
-  (`test_a_sigterm_during_a_load_ends_inside_serve_stops_wait`), and that an exit leaving a
+  background load stops the ready worker, runs the `at_exit` hooks in order and ends with 143
+  before a thread pool's queued work drains
+  (`test_a_sigterm_during_a_load_ends_before_queued_work_drains`), that an error that ends the
+  serve during a load is logged with its traceback
+  (`test_an_error_that_ends_the_serve_during_a_load_is_logged`), and that an exit leaving a
   worker running ends from the last hook with the serve's status
   (`test_an_exit_that_leaves_a_worker_running_ends_before_finalizing`).

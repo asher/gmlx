@@ -16,15 +16,19 @@ there, and the workers after it are not stopped: on a server with several
 models, that is the way to leave at once.
 
 A worker still loading a model cannot be stopped, and a load can run far
-past the joins. When the serve ends with one loading (a stop's SIGTERM,
-Ctrl-C), ``end_if_loading`` stops the ready workers, runs the exit hooks
-registered with ``at_exit`` and ends the process, all within 14 s: Python's
-own exit would first wait for every thread pool's queued work, then
-finalize with the loader alive. The other exit hooks do not run then; they
-stop threads and print diagnostics, which the process end makes moot. Any
-other exit that leaves a worker running ends the same way, from the last
-exit hook, after every hook registered since, so the finalization never
-runs with the worker's thread alive.
+past the joins. When the serve ends with one loading in the background (a
+preload or a keep-warm load) on a stop's SIGTERM or Ctrl-C,
+``end_if_loading`` stops the ready workers, runs the exit hooks registered
+with ``at_exit`` and ends the process, all within 14 s: Python's own exit
+would first wait for every thread pool's queued work, then finalize with
+the loader alive. The other exit hooks do not run then; they stop threads
+and print diagnostics, which the process end makes moot. That end comes
+after uvicorn's graceful shutdown, which waits, as before, for every open
+request, one waiting on an on-demand load or a long stream included, until
+serve stop ends the process with SIGKILL at 15 s. Any other exit that
+leaves a worker running ends from the last exit hook, after every hook
+registered since, so the finalization never runs with the worker's thread
+alive.
 """
 
 from __future__ import annotations
@@ -54,7 +58,8 @@ _exiting = False
 # with then: the serve's, else a failure.
 _left = False
 _code = 1
-# The exit hooks that run as well when the serve ends with a model loading.
+# The exit hooks that run as well when the serve ends with a model
+# loading, as (first, hook).
 _also: list = []
 
 
@@ -91,12 +96,14 @@ def run_first() -> None:
             atexit.register(_stop_all)
 
 
-def at_exit(fn) -> None:
+def at_exit(fn, *, first: bool = False) -> None:
     """Register ``fn`` with atexit, to run as well when the serve ends with
     a model still loading (``end_if_loading``): an exit hook whose work a
-    user would miss, such as writes still queued."""
+    user would miss, such as writes still queued. There the ``first`` hooks
+    run ahead of the others, in the order registered: writes of user data
+    come before work that only saves time later."""
     atexit.register(fn)
-    _also.append(fn)
+    _also.append((first, fn))
 
 
 def exiting() -> bool:
@@ -120,24 +127,31 @@ def exit_on_sigterm() -> None:
     signal.signal(signal.SIGTERM, _exit)
 
 
-def end_if_loading(code: int) -> None:
-    """The serve ends with exit status ``code``. If a worker is still
-    loading, stop the ready ones, run the ``at_exit`` hooks and end the
-    process with ``code`` within ``_END_S``, skipping the thread pool joins,
-    the other exit hooks and the finalization."""
+def end_if_loading(code: int, error: BaseException | None = None) -> None:
+    """The serve ends with exit status ``code``, on ``error`` if one left
+    it. If a worker is still loading, log the error, stop the ready workers,
+    run the ``at_exit`` hooks and end the process with ``code`` within
+    ``_END_S``, skipping the thread pool joins, the other exit hooks and
+    the finalization."""
     global _code
     _code = code
     with _lock:
         refs = [loading() for _, loading in _stops]
     if not any(fn is not None and fn() for fn in refs):
         return
+    if error is not None:
+        # The process ends before Python could print it.
+        _log.error("the server stopped on an error with a model loading",
+                   exc_info=error)
     # A hook that outlasts the budget is cut short with the process.
     timer = threading.Timer(_END_S, _end, (code,))
     timer.daemon = True
     timer.start()
     try:
         _stop_all()
-        for fn in reversed(_also):
+        hooks = ([fn for first, fn in _also if first]
+                 + [fn for first, fn in reversed(_also) if not first])
+        for fn in hooks:
             try:
                 fn()
             except Exception:  # noqa: BLE001
@@ -157,10 +171,10 @@ def _stop_all() -> None:
         for stop_ref, loading_ref in refs:
             stop, loading = stop_ref(), loading_ref()
             if stop is not None:
-                # A load does not stop, so its join is not waited on.
-                wait = (0.0 if loading is not None and loading()
-                        else max(0.0, min(_JOIN_S, end - time.monotonic())))
                 try:
+                    # A load does not stop, so its join is not waited on.
+                    wait = (0.0 if loading is not None and loading() else
+                            max(0.0, min(_JOIN_S, end - time.monotonic())))
                     if stop(timeout=wait) is False:
                         _left = True
                 except Exception:  # noqa: BLE001
