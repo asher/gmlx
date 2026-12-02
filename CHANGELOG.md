@@ -46,6 +46,7 @@ adhere to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   run the same attention kernel whatever ran first in the process.
 - Mamba-2 layers with a state size off a multiple of 32 decode right on the
   GPU, where the decode step dropped part of the state.
+- DeepSeek-V4.1 decodes right when two or more requests run at once.
 - Gated delta and RWKV-7 layers with a head dim off a multiple of 32 decode
   and verify right on the GPU, where the step kernels dropped part of a head.
 - Two models served at once keep their own command buffer caps, and one
