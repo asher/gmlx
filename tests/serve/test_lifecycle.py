@@ -452,8 +452,10 @@ def test_the_bundle_is_signed_with_the_system_codesign(monkeypatch, tmp_path):
     monkeypatch.setattr(lc.procname.subprocess, "run", run)
     assert lc.procname.menubar_bundle() is not None
     assert lc.procname.agent_trampoline() is not None
-    # The bundle signed and checked, then the trampoline signed.
-    assert [a[1] for a in signed] == ["-s", "--verify", "-s"]
+    # The trampoline signed, then the bundle, then the bundle checked; the
+    # trampoline was in the bundle already, so nothing is signed after.
+    assert [a[1] for a in signed] == ["-s", "-s", "--verify"]
+    assert signed[0][-1].endswith("Contents/MacOS/gmlx-agent")
     assert all(argv[0] == "/usr/bin/codesign" for argv in signed)
 
 
@@ -487,6 +489,44 @@ def test_a_bundle_whose_plist_changed_alone_is_signed_again(monkeypatch, real_st
     assert lc.procname.menubar_bundle() == exe
     got = _codesign_verify(exe)
     assert got.returncode == 0, got.stderr
+
+
+def test_the_bundle_verifies_with_the_service_trampoline_in_it(monkeypatch, real_stub):
+    """`gmlx service` names the trampoline in the bundle. The bundle's one
+    seal holds it, so the bundle verifies with it in, and a trampoline
+    that changed, as when the venv's python moved, signs the bundle
+    again."""
+    exe = lc.procname.menubar_bundle()
+    tramp = lc.procname.agent_trampoline()
+    assert tramp is not None and lc.procname.menubar_bundle() == exe
+    got = _codesign_verify(exe)
+    assert got.returncode == 0, got.stderr
+    monkeypatch.setattr(lc.procname, "stable_executable", lambda: "/opt/other/python3")
+    assert lc.procname.agent_trampoline() == tramp
+    assert 'PY="/opt/other/python3"' in open(tramp).read()
+    got = _codesign_verify(exe)
+    assert got.returncode == 0, got.stderr
+
+
+def test_a_mac_without_codesign_runs_the_bundle_unsigned(monkeypatch, tmp_path, caplog):
+    """Attribution works unsigned on current macOS, so a Mac with no
+    codesign gets the bundle on every launch, and one line says why it is
+    not signed."""
+    if sys.platform != "darwin":
+        pytest.skip("bundle is macOS-only")
+    src = tmp_path / "python-stub"
+    src.write_bytes(b"stub v1")
+    missing = str(tmp_path / "no-codesign")
+    monkeypatch.setattr(lc.procname, "_stub_path", lambda: str(src))
+    monkeypatch.setattr(lc.procname, "_CODESIGN", missing)
+    monkeypatch.setattr(lc.procname, "_VERIFY_LOGGED", False)
+    caplog.set_level("WARNING", logger="gmlx.serve.procname")
+    got = [lc.procname.menubar_bundle() for _ in range(3)]
+    assert got[0] is not None and got == [got[0]] * 3
+    assert lc.procname.agent_trampoline() is not None
+    assert [r.getMessage() for r in caplog.records] == [
+        f"{missing} is missing, so the gmlx.app bundle runs unsigned; macOS may not name "
+        "gmlx in its prompts"]
 
 
 def test_the_bundle_executable_has_its_own_lc_uuid(real_stub):
@@ -538,7 +578,7 @@ def test_a_bundle_that_does_not_verify_is_logged_once(monkeypatch, tmp_path, cap
     caplog.set_level("WARNING", logger="gmlx.serve.procname")
     assert lc.procname.menubar_bundle() is not None
     assert lc.procname.menubar_bundle() is not None
-    assert calls == ["-s", "--verify", "-s", "--verify"]
+    assert calls == ["-s", "-s", "--verify", "-s", "-s", "--verify"]
     assert [r.getMessage() for r in caplog.records] == [
         "the gmlx.app bundle does not verify after signing (gmlx: invalid Info.plist); "
         "macOS may not name gmlx in its prompts"]
@@ -1516,7 +1556,8 @@ def test_agent_trampoline_execs_bundle_binary_first(monkeypatch, tmp_path):
     signed = []
     monkeypatch.setattr(
         lc.procname.subprocess, "run",
-        lambda argv, **kw: signed.append(list(argv)) or None)
+        lambda argv, **kw: signed.append(list(argv))
+        or subprocess.CompletedProcess(argv, 0, "", ""))
 
     tramp = lc.procname.agent_trampoline()
     assert tramp is not None and tramp.endswith("gmlx-agent")

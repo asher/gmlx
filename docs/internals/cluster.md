@@ -323,13 +323,16 @@ Info.plist (`gmlx/serve/procname.py`) carries
 Its executable, a copy of the interpreter stub, takes its own LC_UUID
 (`procname.own_uuid`, a UUID5 of a fixed namespace, the bundle id and the
 slice's CPU type), since TN3179 warns that the permission may misbehave
-for a main executable whose UUID other programs share. The executable is
-signed again whenever the plist or the executable changed since its
-last signature (the `gmlx.app.signed` stamp beside the bundle), since
-the signature binds the plist, then checked with `codesign --verify`; a
-failure is logged once. Each new signature has a new CDHash, so the
-TCC grants keyed to it (microphone, notifications) are asked for once
-more.
+for a main executable whose UUID other programs share. The launchd
+agents' trampoline, `Contents/MacOS/gmlx-agent`, is written before the
+bundle is signed, and signed first, so the bundle's one seal holds it.
+The bundle is signed again whenever the plist, the executable or the
+trampoline changed since its last signature (the `gmlx.app.signed`
+stamp beside the bundle holds a hash of each), since the signature binds
+all three, then checked with `codesign --verify`; a failure is logged
+once. Where `/usr/bin/codesign` is missing, the bundle runs unsigned and
+one line says so. Each new signature has a new CDHash, so the TCC grants
+keyed to it (microphone, notifications) are asked for once more.
 
 The tests stub the prompt for the whole directory (`conftest.py`) and
 read canned `ifconfig` output and stand-in sockets and bundles.

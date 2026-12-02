@@ -3,8 +3,9 @@
 A venv interpreter resolves to the framework Python.app stub, so backgrounded
 processes show up as "Python" in ps / Activity Monitor, and the menu bar's
 notification-permission prompt is attributed to "Python" too. The fix is a
-copy (not a symlink - execve resolves symlinks before setting the kernel proc
-name) of the ~50 KB interpreter stub under a `gmlx` filename. Framework
+copy of the ~50 KB interpreter stub under a `gmlx` filename, and not a
+symlink, since execve resolves symlinks before it sets the kernel's process
+name. Framework
 builds (Homebrew, python.org) link their runtime by absolute path so the copy
 runs from anywhere; python-build-standalone builds (uv-managed pythons) link
 `@executable_path/../lib/libpythonX.Y.dylib`, which :func:`_copy_stub`
@@ -16,17 +17,20 @@ so it never leaks to grandchildren (MCP tool servers, launchd agents, ...).
 
 The menu bar additionally runs from a minimal app bundle: notification
 attribution follows NSBundle.mainBundle of the running executable, so a bare
-renamed stub still reports the interpreter's bundle. The bundle is re-signed
-ad-hoc best-effort; every helper degrades to ``None`` (caller falls back to
-``sys.executable``) rather than raising into the serve path.
+renamed stub still reports the interpreter's bundle. The bundle, with the
+launchd agents' trampoline in it, is signed ad hoc, best effort, and runs
+unsigned where codesign is missing; every helper degrades to ``None``
+(caller falls back to ``sys.executable``) rather than raising into the serve
+path.
 
 TCC (microphone, notifications) keys its grants to the binary's code
 signature, and an ad-hoc signature is a per-binary hash: rewriting the copy
 on every launch would silently revoke the user's grants on every restart.
-Hence the sidecar stamp in :func:`_copy_stub` - the copy is only rewritten
-when the source stub itself changed (interpreter upgrade), which necessarily
-re-prompts - and the bundle's signature stamp in :func:`menubar_bundle`,
-which signs again only when the Info.plist or the executable changed.
+Hence the sidecar stamp in :func:`_copy_stub`, by which the copy is rewritten
+only when the source stub itself changed (an interpreter upgrade, which has
+to prompt again), and the bundle's signature stamp in :func:`menubar_bundle`,
+which signs again only when the Info.plist, the executable or the
+trampoline changed.
 """
 from __future__ import annotations
 
@@ -373,15 +377,29 @@ def _set_own_uuid(exe: Path) -> bool:
     return changed
 
 
-def _sign_bundle(exe: Path, stamp: Path, want: str) -> None:
-    """Sign ``exe`` ad hoc under the bundle id, check that it verifies,
-    and record ``want`` in ``stamp`` once it does. Attribution still
-    works unsigned on current macOS, so a failure is logged once and the
-    bundle runs as it is."""
+def _sign_bundle(exe: Path, script: Path, stamp: Path, want: str) -> None:
+    """Sign the trampoline ``script`` and then the bundle of ``exe`` ad
+    hoc under the bundle id, so the bundle's seal holds the trampoline as
+    signed; check that it verifies, and record ``want`` in ``stamp`` once
+    it does. Attribution still works unsigned on current macOS, so a
+    codesign that is missing or fails is logged once and the bundle runs
+    as it is."""
     global _VERIFY_LOGGED
 
-    subprocess.run([_CODESIGN, "-s", "-", "-f", "--identifier", BUNDLE_ID, str(exe)],
-                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
+    try:
+        # codesign seals the bundle's MacOS/ siblings as nested code, which
+        # must be signed first. A script's signature lives in its xattrs,
+        # so this never touches the exe's TCC-keyed CDHash.
+        for argv in ([_CODESIGN, "-s", "-", "-f", str(script)],
+                     [_CODESIGN, "-s", "-", "-f", "--identifier", BUNDLE_ID, str(exe)]):
+            subprocess.run(argv, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                           check=False)
+    except FileNotFoundError:
+        if not _VERIFY_LOGGED:
+            _VERIFY_LOGGED = True
+            _log.warning("%s is missing, so the %s.app bundle runs unsigned; macOS may not "
+                         "name gmlx in its prompts", _CODESIGN, PROC_NAME)
+        return
     try:
         done = subprocess.run([_CODESIGN, "--verify", str(exe)], capture_output=True,
                               text=True, check=False)
@@ -398,15 +416,32 @@ def _sign_bundle(exe: Path, stamp: Path, want: str) -> None:
                      "not name gmlx in its prompts", PROC_NAME, why)
 
 
+def _trampoline_body(exe: str) -> str:
+    """The sh script of :func:`agent_trampoline` for the bundle binary
+    ``exe``."""
+    py = stable_executable()
+    return ('#!/bin/sh\n'
+            f'BIN="{exe}"\n'
+            f'PY="{py}"\n'
+            'export PYTHONEXECUTABLE="$PY"\n'
+            'if "$BIN" -c "" 2>/dev/null; then\n'
+            '    export GMLX_LAUNCHD_REEXEC=1\n'
+            '    exec "$BIN" -P -m gmlx "$@"\n'
+            'fi\n'
+            'exec "$PY" -P -m gmlx "$@"\n')
+
+
 def menubar_bundle() -> str | None:
     """Executable path inside a minimal gmlx.app bundle (so notification
     prompts read "gmlx"), or None. Spawn with :func:`child_env`.
 
-    The executable takes its own LC_UUID, and is signed again whenever the
-    bundle's Info.plist or executable changed since its last signature, by
-    a stamp beside the bundle: the signature binds both, so a bundle whose
-    plist changed alone would not verify. A new signature has a new
-    CDHash, so the TCC grants keyed to it are asked for once more."""
+    The executable takes its own LC_UUID. Beside it lies the launchd
+    agents' trampoline (:func:`agent_trampoline`). The bundle is signed
+    again whenever its Info.plist, executable or trampoline changed since
+    its last signature, by a stamp beside the bundle: the signature binds
+    all three, so a bundle where one changed alone would not verify. A new
+    signature has a new CDHash, so the TCC grants keyed to it are asked
+    for once more."""
     if sys.platform != "darwin":
         return None
     try:
@@ -425,14 +460,25 @@ def menubar_bundle() -> str | None:
         signed = base / f"{PROC_NAME}.app.signed"
         copied = _copy_stub(exe, stamp=src)
         patched = _set_own_uuid(exe)
+        # The trampoline is written before the bundle is signed, so the
+        # bundle's seal holds it.
+        script = exe.parent / f"{PROC_NAME}-agent"
+        body = _trampoline_body(str(exe))
+        try:
+            wrote = script.read_text() != body
+        except OSError:
+            wrote = True
+        if wrote:
+            _atomic_write(script, body, mode=0o755)
         want = (hashlib.sha256(_INFO_PLIST.encode()).hexdigest() + " "
-                + (src.read_text() if src.exists() else ""))
+                + (src.read_text() if src.exists() else "") + " "
+                + hashlib.sha256(body.encode()).hexdigest())
         try:
             same = signed.read_text() == want
         except OSError:
             same = False
-        if copied or patched or not same:
-            _sign_bundle(exe, signed, want)
+        if copied or patched or wrote or not same:
+            _sign_bundle(exe, script, signed, want)
         _retire_cache_bundle()
         return str(exe)
     except OSError:
@@ -441,8 +487,10 @@ def menubar_bundle() -> str | None:
 
 def agent_trampoline() -> str | None:
     """A signed sh trampoline inside gmlx.app that execs the bundle binary
-    with the plist's arguments - launchd agents point their ProgramArguments
-    here, or None (non-macOS / failure). Two attribution systems key on two
+    with the plist's arguments, which launchd agents name in their
+    ProgramArguments; None on other systems or on a failure. It is
+    written and signed with the bundle (:func:`menubar_bundle`), so the
+    bundle's one seal holds it. Two attribution systems key on two
     different things, and the trampoline is what satisfies both:
 
     - Login Items (BTM) names an agent after the plist's executable. The
@@ -452,7 +500,7 @@ def agent_trampoline() -> str | None:
       platform binary and passes through; whatever comes next is what the
       microphone/Accessibility prompts name forever (exec'ing the bundle
       binary afterwards is too late). So the script must exec the bundle
-      binary directly, not the venv python - a python in the middle makes
+      binary directly, not the venv python: a python in the middle makes
       every prompt say "python3.12".
 
     The stale-copy hazard (interpreter swap -> dyld abort -> KeepAlive
@@ -464,33 +512,8 @@ def agent_trampoline() -> str | None:
     exe = menubar_bundle()
     if exe is None:
         return None
-    try:
-        script = Path(exe).parent / f"{PROC_NAME}-agent"
-        py = stable_executable()
-        body = ('#!/bin/sh\n'
-                f'BIN="{exe}"\n'
-                f'PY="{py}"\n'
-                'export PYTHONEXECUTABLE="$PY"\n'
-                'if "$BIN" -c "" 2>/dev/null; then\n'
-                '    export GMLX_LAUNCHD_REEXEC=1\n'
-                '    exec "$BIN" -P -m gmlx "$@"\n'
-                'fi\n'
-                'exec "$PY" -P -m gmlx "$@"\n')
-        try:
-            if script.read_text() == body:
-                return str(script)
-        except OSError:
-            pass
-        _atomic_write(script, body, mode=0o755)
-        # The bundle exe's codesign treats MacOS/ siblings as subcomponents
-        # and requires them signed; a script signature lives in xattrs, so
-        # this never touches the exe's TCC-keyed CDHash.
-        subprocess.run([_CODESIGN, "-s", "-", "-f", str(script)],
-                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                       check=False)
-        return str(script)
-    except OSError:
-        return None
+    script = Path(exe).parent / f"{PROC_NAME}-agent"
+    return str(script) if script.is_file() else None
 
 
 def _retire_cache_bundle() -> None:
