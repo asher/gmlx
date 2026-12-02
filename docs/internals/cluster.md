@@ -884,7 +884,16 @@ coordinator planned for that range. `rope`, when the model has
 unsplit load does, refuses options the architecture does not take with
 `E_REFUSED`, and keys the pool entry by them, so layers under other
 options are another segment. The coordinator prices the split's KV at
-the context the options give. The follower looks in its model
+the context the options give. `msa`, for an architecture whose MSA
+indexer may come from a sidecar GGUF (`loader._INDEXER_SIDECAR_ARCHS`),
+says how the coordinator's load runs its sparse attention
+(`hop.msa_block`): `dense` under `GMLX_MSA_DISABLE=1`, and the identity
+and file name of the indexer sidecar it merges, which
+`GMLX_INDEXER_SIDECAR` may name, or none. Each Mac's load merges the
+sidecar beside its own copy under its own settings, and the identity
+covers the model alone, so the follower works out the same for its copy
+and refuses a LOAD whose `msa` differs with `E_REFUSED`, naming both:
+one split runs one attention on every Mac. The follower looks in its model
 folders for a file of that basename and identity, and answers
 `E_NOT_FOUND` when it has none. A range that is no segment of the model,
 or one that holds layer 0, is `E_REFUSED`. While the pool builds the

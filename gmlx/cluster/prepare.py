@@ -673,8 +673,10 @@ class Splits:
         """Load each remote placement of ``plan`` on its Mac's link, in
         parallel. None when every one loaded, with the hops on ``prep``;
         else ``(peer, error)`` of the first that failed, with every hop
-        that loaded unloaded and every link closed."""
-        from .hop import load, rope_block
+        that loaded unloaded and every link closed. Raises ClusterRefusal,
+        with every link closed, when this Mac cannot read the indexer
+        sidecar its own load would merge."""
+        from .hop import load, msa_block, rope_block
 
         remote = plan.placements[1:]
         out: list = [None] * len(remote)
@@ -682,12 +684,19 @@ class Splits:
         name = os.path.basename(prep.model_path)
         vlm = prep.vision.load_meta() if prep.vision is not None else None
         rope = rope_block(prep.rope)
+        try:
+            # This Mac's segment merges its own indexer sidecar: each
+            # follower's must merge the same, under the same settings.
+            msa = msa_block(prep.model_path)
+        except (OSError, ValueError) as e:
+            _bye(links.values())
+            raise ClusterRefusal(f"the indexer sidecar of {name}: {e}") from None
 
         def one(i, p):
             try:
                 out[i] = load(links[p.node], identity=prep.identity, file=name,
                               start=p.start, end=p.end, kv_bytes=int(p.kv_bytes), vlm=vlm,
-                              rope=rope)
+                              rope=rope, msa=msa)
             except Exception as e:  # noqa: BLE001 - that Mac is left out of the plan
                 errors[i] = e
         threads = [threading.Thread(target=one, args=(i, p), daemon=True,

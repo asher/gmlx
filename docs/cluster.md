@@ -304,6 +304,13 @@ config of the vision split, the layers each paired Mac loads, and the
 context its KV room is priced at. A paired Mac refuses options its copy
 of gmlx cannot apply to that architecture, as a load on one Mac does.
 
+A MiniMax M3 split runs one sparse attention on every Mac. Each Mac
+merges the indexer sidecar file beside its own copy of the model, or
+the one `GMLX_INDEXER_SIDECAR` names, and `GMLX_MSA_DISABLE=1` runs it
+dense. A paired Mac whose sidecar or settings differ from the
+coordinating Mac's refuses its layers, naming both, and is left out of
+the split.
+
 When a paired Mac does not answer, it is left out of the split, and the
 next split tries it again after a wait that starts at 1 s and doubles
 each time it fails again, up to 30 s.

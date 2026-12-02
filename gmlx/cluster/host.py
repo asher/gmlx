@@ -1071,6 +1071,7 @@ class Hosting:
         identity, name, start, end, kv_bytes = _load_meta(req.meta or {})
         vlm = _vlm_meta(req.meta or {})
         rope = _rope_meta(req.meta or {})
+        msa = _msa_meta(req.meta or {})
         kind = None if vlm is None else vlm["model_type"]
         want = (identity, start, end, kind, _variant(vlm, rope))
         link = self._link(s)
@@ -1096,6 +1097,7 @@ class Hosting:
         coordinates = self._coordinates(s, identity, path)
         if coordinates is not None:
             raise SegmentOpError(Status.E_COORDINATOR, coordinates)
+        _check_msa(path, name, msa)
         spec = _spec(path, identity, start, end, kv_bytes, vlm=vlm, rope=rope)
         entry = self._acquire(s, req, spec)
         try:
@@ -1451,6 +1453,56 @@ def _rope_meta(meta: dict) -> dict | None:
     except (TypeError, ValueError) as e:
         raise SegmentOpError(Status.E_REFUSED, f"the LOAD's rope options: {e}") from None
     return dict(rope)
+
+
+def _msa_meta(meta: dict) -> dict | None:
+    """A LOAD's ``msa`` (``hop.msa_block``): how the coordinator's load
+    runs the sparse attention of a model whose indexer may come from a
+    sidecar, or None."""
+    msa = meta.get("msa")
+    if msa is None:
+        return None
+    if not (isinstance(msa, dict) and set(msa) == {"dense", "sidecar", "file"}
+            and isinstance(msa["dense"], bool)
+            and (msa["sidecar"] is None or (isinstance(msa["sidecar"], str)
+                                            and _HEX64.fullmatch(msa["sidecar"])))
+            and (msa["file"] is None) == (msa["sidecar"] is None)
+            and (msa["file"] is None or isinstance(msa["file"], str))):
+        raise SegmentOpError(Status.E_PROTO, (
+            "a LOAD's msa names whether its attention runs dense and the identity and file "
+            "name of its indexer sidecar"))
+    return dict(msa)
+
+
+def _msa_words(msa: dict | None) -> str:
+    if msa is None:
+        return "no MSA settings"
+    if msa["dense"]:
+        return "dense attention (GMLX_MSA_DISABLE=1)"
+    if msa["sidecar"] is None:
+        return "no indexer sidecar"
+    return f"the indexer sidecar {msa['file']} ({msa['sidecar'][:12]})"
+
+
+def _check_msa(path: str, name: str, theirs: dict | None) -> None:
+    """Refuse a LOAD whose coordinator runs the sparse attention of the
+    model other than a load of this Mac's copy at ``path`` would: another
+    indexer sidecar, or none, or dense where this one is not. Each Mac
+    merges the sidecar it finds beside its own copy, under its own
+    GMLX_INDEXER_SIDECAR and GMLX_MSA_DISABLE, and one split must run one
+    attention on every Mac."""
+    from .hop import msa_block
+
+    try:
+        mine = msa_block(path)
+    except (OSError, ValueError) as e:
+        raise SegmentOpError(Status.E_REFUSED, (
+            f"the indexer sidecar of {name} on this Mac: {e}")) from None
+    if mine != theirs:
+        raise SegmentOpError(Status.E_REFUSED, (
+            f"the coordinator runs {name} with {_msa_words(theirs)}, and this Mac would run "
+            f"it with {_msa_words(mine)}: give both the same indexer sidecar beside the model "
+            "and the same GMLX_INDEXER_SIDECAR and GMLX_MSA_DISABLE"))
 
 
 def _override(rope: dict | None):
