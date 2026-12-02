@@ -608,11 +608,21 @@ class HyV4FlashIndexer(nn.Module):
         proj = self.weights_proj.weight
         held = self._w_scaled
         if held is None or held[0] is not proj:
-            # The scale folded into the transposed weight once.
-            held = (proj, (proj.astype(mx.float32) * self._w_scale).T)
+            # The scale folded into the weight once: its rows, and
+            # transposed for the matmul.
+            rows = proj.astype(mx.float32) * self._w_scale
+            held = (proj, rows.T, rows)
             # Not a parameter: kept out of the module's own dict.
             object.__setattr__(self, "_w_scaled", held)
-        w = x.astype(mx.float32) @ held[1]
+        if L > 1 and row_kernels.router_eligible(x, held[2],
+                                                 "GMLX_HY4_IDX_W_ROWS"):
+            # A verify block's head weights on the router's row kernel. MLX
+            # takes a fp32 matmul of 2 to 8 rows to its tensor-op gemm,
+            # about 7x the time here and short of fp32; the kernel sums in
+            # fp32, as the one-row gemv of a decode step does.
+            w = row_kernels.router_logits(x, held[2])
+        else:
+            w = x.astype(mx.float32) @ held[1]
         if chunk is not None:
             return self._select_chunk(chunk, select, q, w, pooled, offset)
         if L == 1:

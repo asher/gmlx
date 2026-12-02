@@ -21,9 +21,9 @@ SELECT = TOPK // KPOOL - 1
 HIDDEN, RANK = 64, 32
 
 
-def _args() -> ModelArgs:
+def _args(hidden: int = HIDDEN) -> ModelArgs:
     return ModelArgs(
-        model_type="hy_v4_flash", vocab_size=32, hidden_size=HIDDEN,
+        model_type="hy_v4_flash", vocab_size=32, hidden_size=hidden,
         intermediate_size=8, moe_intermediate_size=8, num_hidden_layers=1,
         num_attention_heads=[2], q_lora_rank=RANK, kv_lora_rank=8,
         qk_nope_head_dim=4, qk_rope_head_dim=64, v_head_dim=4,
@@ -39,9 +39,9 @@ def _args() -> ModelArgs:
         engram_table_rows=0)
 
 
-def _indexer(dtype) -> HyV4FlashIndexer:
+def _indexer(dtype, hidden: int = HIDDEN) -> HyV4FlashIndexer:
     mx.random.seed(3)
-    idx = HyV4FlashIndexer(_args(), 1e7)
+    idx = HyV4FlashIndexer(_args(hidden), 1e7)
     upd = []
     for k, v in tree_flatten(idx.parameters()):
         keep32 = k in ("weights_proj.weight", "ape")
@@ -52,21 +52,26 @@ def _indexer(dtype) -> HyV4FlashIndexer:
     return idx
 
 
-def _ref_scores(idx, x, qr, pooled, offset):
-    """fp64 scores [L, P] of the queries the indexer builds from ``qr``."""
+def _ref_scores(idx, x, qr, pooled, offset, exact_w=False):
+    """fp64 scores [L, P] of the queries the indexer builds from ``qr``;
+    ``exact_w`` takes the head weights in fp64 too."""
     B, L, _ = x.shape
     q = idx.wq_b(qr).reshape(B, L, idx.n_heads, idx.head_dim)
     q = q.transpose(0, 2, 1, 3)
     nope, pe = mx.split(q, [idx.nope_head_dim], axis=-1)
     q = mx.concatenate([nope, idx.rope(pe, offset)], axis=-1)
-    # The head weights as the route forms them: a fp32 matmul of several
-    # rows runs at reduced precision on a tensor-op GPU, and the two
-    # groupings of the scale then round apart by more than a 16-bit score.
-    w = x.astype(mx.float32) @ (
-        idx.weights_proj.weight.astype(mx.float32) * idx._w_scale).T
+    # The head weights as the route forms them at HIDDEN, too narrow for
+    # the row kernel: a fp32 matmul of several rows runs at reduced
+    # precision on a tensor-op GPU, and the two groupings of the scale
+    # then round apart by more than a 16-bit score.
+    wt = (idx.weights_proj.weight.astype(mx.float32) * idx._w_scale).T
     qf = np.array(q.astype(mx.float32))[0].astype(np.float64)
     kf = np.array(pooled.astype(mx.float32))[0].astype(np.float64)
-    wf = np.array(w)[0].astype(np.float64)
+    if exact_w:
+        wf = (np.array(x.astype(mx.float32))[0].astype(np.float64)
+              @ np.array(wt).astype(np.float64))
+    else:
+        wf = np.array(x.astype(mx.float32) @ wt)[0].astype(np.float64)
     dots = np.maximum(np.einsum("hjd,pd->hjp", qf, kf), 0.0)
     return np.einsum("jh,hjp->jp", wf, dots)
 
@@ -151,6 +156,57 @@ def test_a_prefill_chunk_picks_the_fp32_top_pools(dtype):
             clear = np.flatnonzero(row > thr + tol)
             assert np.isin(clear, picks).all(), j
         offset += length
+
+
+@pytest.mark.parametrize("dtype", [mx.bfloat16, mx.float16])
+def test_a_verify_block_takes_its_head_weights_in_fp32(monkeypatch, dtype):
+    """At 2 to 8 rows the head weights run on the router's row kernel, in
+    fp32 (a fp32 matmul of a few rows runs short of it on a tensor-op
+    GPU), and the picks are the fp64 top pools. One row keeps the matmul,
+    a one-row gemv, and GMLX_HY4_IDX_W_ROWS=0 keeps it everywhere."""
+    if (mx.default_device().type != mx.DeviceType.gpu
+            or flash._kq_indexer_kernels() is None
+            or flash.row_kernels._router_kernel() is None):
+        pytest.skip("kq indexer kernels unavailable")
+    hidden = 512
+    calls = []
+    real = flash.row_kernels.router_logits
+
+    def spy(x, w):
+        calls.append(int(x.shape[1]))
+        return real(x, w)
+
+    monkeypatch.setattr(flash.row_kernels, "router_logits", spy)
+    idx = _indexer(dtype, hidden)
+    pool = flash.DS4PoolingCache(KPOOL, lookback=False)
+    mx.random.seed(13)
+    n0 = 3 * TOPK + 2
+    idx(mx.random.normal((1, n0, hidden)).astype(dtype),
+        mx.random.normal((1, n0, RANK)).astype(dtype), pool, 0)
+    offset = n0
+    for length in (1, 2, 5, 8):
+        calls.clear()
+        x = mx.random.normal((1, length, hidden)).astype(dtype)
+        qr = mx.random.normal((1, length, RANK)).astype(dtype)
+        sel = idx(x, qr, pool, offset)
+        mx.eval(sel)
+        assert calls == ([] if length == 1 else [length])
+        ref = _ref_scores(idx, x, qr, pool.pooled, offset, exact_w=True)
+        got = np.array(sel)[0]
+        for j in range(length):
+            visible = (offset + j) // KPOOL
+            row = ref[j, :visible]
+            thr = np.partition(row, -SELECT)[-SELECT]
+            tol = abs(thr) * 2.0 ** -9 + 1e-4
+            assert row[got[j]].min() >= thr - tol, (length, j)
+            assert np.isin(np.flatnonzero(row > thr + tol), got[j]).all()
+        offset += length
+    monkeypatch.setenv("GMLX_HY4_IDX_W_ROWS", "0")
+    calls.clear()
+    sel = idx(mx.random.normal((1, 4, hidden)).astype(dtype),
+              mx.random.normal((1, 4, RANK)).astype(dtype), pool, offset)
+    mx.eval(sel)
+    assert calls == []
 
 
 def _routed(monkeypatch, dtype, limit, length, offset):

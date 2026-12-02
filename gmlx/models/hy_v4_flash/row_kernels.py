@@ -274,9 +274,11 @@ def _router_kernel():
     )
 
 
-def router_eligible(x: mx.array, weight: mx.array) -> bool:
+def router_eligible(x: mx.array, weight: mx.array,
+                    switch: str = "GMLX_HY4_ROUTER_SPLIT") -> bool:
     """A decode-width call on the GPU: 16-bit rows against an fp32 gate
-    whose width splits into 64 runs of whole float4s."""
+    whose width splits into 64 runs of whole float4s. ``switch`` names
+    the caller's kill switch."""
     return (
         x.size // x.shape[-1] <= MAX_ROWS
         and x.dtype in (mx.float16, mx.bfloat16)
@@ -285,7 +287,7 @@ def router_eligible(x: mx.array, weight: mx.array) -> bool:
         and weight.shape[1] == x.shape[-1]
         and weight.shape[1] % (ROUTER_THREADS * 4) == 0
         and mx.default_device() == mx.gpu
-        and env_bool("GMLX_HY4_ROUTER_SPLIT", True)
+        and env_bool(switch, True)
         and _router_kernel() is not None
     )
 

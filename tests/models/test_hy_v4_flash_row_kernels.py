@@ -122,5 +122,9 @@ def test_router_logits_are_the_fp32_products(dtype, rows, monkeypatch):
     assert not row_kernels.router_eligible(wide, w)
     assert not row_kernels.router_eligible(x[..., :500], w[:, :500])
     assert not row_kernels.router_eligible(x.astype(mx.float32), w)
+    # A caller's own switch: the indexer's head weights keep theirs.
     monkeypatch.setenv("GMLX_HY4_ROUTER_SPLIT", "0")
     assert not row_kernels.router_eligible(x, w)
+    assert row_kernels.router_eligible(x, w, "GMLX_HY4_IDX_W_ROWS")
+    monkeypatch.setenv("GMLX_HY4_IDX_W_ROWS", "0")
+    assert not row_kernels.router_eligible(x, w, "GMLX_HY4_IDX_W_ROWS")
