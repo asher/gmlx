@@ -893,7 +893,9 @@ and file name of the indexer sidecar it merges, which
 sidecar beside its own copy under its own settings, and the identity
 covers the model alone, so the follower works out the same for its copy
 and refuses a LOAD whose `msa` differs with `E_REFUSED`, naming both:
-one split runs one attention on every Mac. The follower looks in its model
+one split runs one attention on every Mac. A LOAD with no `msa` is of a
+model that takes no sidecar, as linked Macs run the same source, so the
+follower reads nothing for it. The follower looks in its model
 folders for a file of that basename and identity, and answers
 `E_NOT_FOUND` when it has none. A range that is no segment of the model,
 or one that holds layer 0, is `E_REFUSED`. While the pool builds the

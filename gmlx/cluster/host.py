@@ -1490,9 +1490,15 @@ def _check_msa(path: str, name: str, theirs: dict | None) -> None:
     indexer sidecar, or none, or dense where this one is not. Each Mac
     merges the sidecar it finds beside its own copy, under its own
     GMLX_INDEXER_SIDECAR and GMLX_MSA_DISABLE, and one split must run one
-    attention on every Mac."""
+    attention on every Mac. A LOAD with no ``msa`` reads nothing here."""
     from .hop import msa_block
 
+    if theirs is None:
+        # Linked Macs run the same gmlx source (identity.version_refusal),
+        # whose coordinator sends msa for each architecture that may take
+        # a sidecar, and the identity is of the same GGUF: this copy takes
+        # none either.
+        return
     try:
         mine = msa_block(path)
     except (OSError, ValueError) as e:
