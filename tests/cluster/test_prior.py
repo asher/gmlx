@@ -101,6 +101,29 @@ def test_a_mac_of_a_chip_the_estimates_do_not_know_leaves_them_out():
     assert _plan(offers).cuts == (6,)
 
 
+def test_a_split_order_the_profile_does_not_time_leaves_every_order_untimed():
+    # No Mac holds the whole model. The profile times alpha and gamma,
+    # gamma very slow; nothing times beta, whose chip is unknown.
+    offers = [_mac("alpha", "Apple M1", local=True), _mac("beta", ""),
+              _mac("gamma", "Apple M1")]
+    doc = {"nodes": {"alpha": profile.node_entry(decode_layer_s=4e-3),
+                     "gamma": profile.node_entry(decode_layer_s=1.0)}, "links": {}}
+    got = profile.planner_profile(doc, offers, _costs())
+    assert set(got.layer_s) == {"alpha", "gamma"}
+    plain, timed = _plan(offers, profile=None), _plan(offers, profile=got)
+    assert (timed.nodes, timed.cuts) == (plain.nodes, plain.cuts) == (("alpha", "beta"), (6,))
+    assert timed.est_token_s is None and timed.est_prefill_s is None
+    assert any("does not time every Mac" in r for r in timed.reasons), timed.reasons
+    # The order taken is one the profile times, yet the times ranked
+    # nothing, so the plan shows no estimate.
+    doc["nodes"]["beta"] = doc["nodes"].pop("gamma")
+    offers = [_mac("alpha", "Apple M1", local=True), _mac("beta", "Apple M1"),
+              _mac("gamma", "")]
+    timed = _plan(offers, profile=profile.planner_profile(doc, offers, _costs()))
+    assert (timed.nodes, timed.cuts) == (("alpha", "beta"), (6,))
+    assert timed.est_token_s is None and timed.est_prefill_s is None
+
+
 def test_pins_and_never_win_over_the_estimates():
     offers = [_mac("alpha", "Apple M1", local=True), _mac("beta", "Apple M5 Max")]
     assert _plan(offers, pins=Pins(cuts=(5,))).cuts == (5,)
