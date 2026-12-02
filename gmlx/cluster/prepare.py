@@ -49,10 +49,14 @@ import os
 import threading
 import time
 from dataclasses import dataclass, field
+from typing import TYPE_CHECKING
 
 from .errors import (ClusterError, ClusterRefusal, ClusterRemoteError, NeedsPeers,
                      SplitYielded, Status)
 from .placement import KIND_SPLIT, Offer, Pins, Plan, Priced
+
+if TYPE_CHECKING:
+    from .vision import VisionSplit
 
 _log = logging.getLogger(__name__)
 
@@ -148,7 +152,7 @@ class Prepared:
     # The mmproj the split keeps on this Mac, and once priced, its
     # container's type and config (gmlx.cluster.vision.VisionSplit).
     mmproj: str | None = None
-    vision: object = None
+    vision: VisionSplit | None = None
 
     @property
     def ready(self) -> bool:

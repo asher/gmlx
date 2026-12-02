@@ -6424,8 +6424,9 @@ def load_vlm_model(
 
         owner, seg_adapter = segment_owner(model, model_type, vlm_config or config, segment)
 
-        def before_load():
+        def prune() -> None:
             seg_adapter.prune(owner, segment)
+        before_load = prune
     n_unpacked = unpack_unswappable_tower_weights(model, hf_weights, vis_kqmeta)
     hf_kquant_meta.update(vis_kqmeta)
     n_mapped = sum(1 for k in vis_weights if not k.endswith(".scales"))
@@ -6583,7 +6584,7 @@ def load_vlm_segment(gguf_path: str, config: dict, segment, *, zero_copy: bool =
     from .populate import maybe_populate_for_load, wait_for
 
     _log = loadlog.verbose_print
-    model_type = config.get("model_type")
+    model_type = str(config["model_type"])
     loadlog.stage("reading gguf metadata")
     pf = preflight(gguf_path)
     llm_arch = pf.arch

@@ -136,7 +136,7 @@ def vision_split(model_path: str, mmproj_path: str) -> VisionSplit | None:
     from gmlx.load.vlm import UnsupportedVLMError
 
     model_type, text_type = resolve(model_path, mmproj_path)
-    if not covered(model_type, text_type):
+    if model_type is None or not covered(model_type, text_type):
         return None
     try:
         config = _config(model_path, mmproj_path, model_type)
