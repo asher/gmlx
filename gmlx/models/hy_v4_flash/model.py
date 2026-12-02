@@ -1340,15 +1340,25 @@ class HyV4FlashModel(nn.Module):
         chunk finds the rows of its first engram layer read."""
         object.__setattr__(self, "_rows_plan", (int(n), next_ids))
 
-    def _hold_rows_ahead(self, inputs: mx.array, history: mx.array) -> None:
+    def rows_ahead(self, inputs: mx.array, history: mx.array):
+        """The row ids of the planned call after this one, which runs
+        ``inputs`` and leaves ``history``, or None. Takes the plan."""
         plan = self.__dict__.pop("_rows_plan", None)
         if plan is None:
-            return
+            return None
         n, next_ids = plan
+        if inputs.shape[1] != n or next_ids.shape[0] != inputs.shape[0]:
+            return None
+        return self.engram_hash(next_ids, history)[0]
+
+    def _hold_rows_ahead(self, inputs: mx.array, history: mx.array) -> None:
         hold = getattr(self.engram_embed, "hold_ahead", None)
-        if (hold is not None and inputs.shape[1] == n
-                and next_ids.shape[0] == inputs.shape[0]):
-            hold(self.engram_hash(next_ids, history)[0])
+        if hold is None:
+            self.__dict__.pop("_rows_plan", None)
+            return
+        ahead = self.rows_ahead(inputs, history)
+        if ahead is not None:
+            hold(ahead)
 
     def __call__(
         self,

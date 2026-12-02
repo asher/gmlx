@@ -496,8 +496,10 @@ class _HyV4FlashLoop(_WideLoop):
     """Engram layers read n-gram table rows hashed from the token ids and
     a token history held on the first engram layer's cache. The history
     stays on the coordinator: a cut lands after the first engram layer.
-    The row ids and the live mask ride as carry, and each segment reads its
-    engram layers' rows from the table, which every segment holds."""
+    The row ids, the live mask and a prefill chunk's ids of the next chunk
+    ride as carry. Each segment reads its own engram layers' rows from the
+    table, which every segment holds, then holds the next chunk's, in the
+    whole model's order."""
 
     def cut_ok(self, trunk, c):
         ids = trunk.args.engram_layer_ids
@@ -514,19 +516,35 @@ class _HyV4FlashLoop(_WideLoop):
             row_ids, live, history = trunk.engram_hash(inputs, None if slot is None else slot[0])
             if slot is not None:
                 slot[0] = history
-            pf = getattr(trunk.engram_embed, "prefetch", None)
-            if pf is not None:
-                pf(row_ids)
-            trunk._hold_rows_ahead(inputs, history)
             carry = {"engram_ids": row_ids, "engram_live": live}
+            # A node's table may hold rows ahead where this one does not.
+            ahead = trunk.rows_ahead(inputs, history)
+            if ahead is not None:
+                carry["engram_ahead"] = ahead
         return self.widen(trunk, kw, inputs), carry
 
     def local_aux(self, trunk, h, cache_seg, start, end, carry):
-        if "engram_ids" not in carry or not any(trunk.layers[i].engram is not None
-                                                for i in range(start, end)):
+        """This segment's engram rows by slot, read as the whole model
+        reads them: started, then the next chunk's held behind them."""
+        ids = carry.get("engram_ids")
+        slots = [trunk.layers[i].engram_slot for i in range(start, end)
+                 if trunk.layers[i].engram is not None]
+        if ids is None or not slots:
             return None
-        mod = trunk_module(trunk, self.trunk_classes)
-        return mod._slot_rows(trunk.engram_embed, carry["engram_ids"])
+        pick = mx.array(slots)
+        mine = mx.take(ids, pick, axis=2)
+        table = trunk.engram_embed
+        pf = getattr(table, "prefetch", None)
+        if pf is not None:
+            pf(mine)
+        rows = None
+        if carry.get("engram_live") is not None:
+            mod = trunk_module(trunk, self.trunk_classes)
+            rows = dict(zip(slots, mod._slot_rows(table, mine)))
+        hold, ahead = getattr(table, "hold_ahead", None), carry.get("engram_ahead")
+        if hold is not None and ahead is not None:
+            hold(mx.take(ahead, pick, axis=2))
+        return rows
 
     def layers(self, trunk, h, cache_seg, start, end, aux, carry):
         live = carry.get("engram_live")
@@ -749,7 +767,7 @@ def _wide() -> dict:
                                        carry=("input_ids",), head_tensors=_HC_HEAD),
         "hy_v4": _HyV4Loop("hy_v4.model.HyV4Model", carry=("top_k",), head_tensors=_HC_HEAD),
         "hy_v4_flash": _HyV4FlashLoop("hy_v4_flash.model.HyV4FlashModel",
-                                      carry=("engram_ids", "engram_live"),
+                                      carry=("engram_ids", "engram_live", "engram_ahead"),
                                       head_tensors=_HC_HEAD),
         "glm5_next": _Glm5NextLoop("glm5_next.model.Glm5NextModel"),
         "deepseek_v41": _DeepseekV41Loop("deepseek_v41.model.DeepseekV41Model",

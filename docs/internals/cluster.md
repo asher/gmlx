@@ -427,10 +427,12 @@ into its first collapse; a segment applies it before the cut, with the
 same bits. What a later layer reads besides the hidden state crosses as
 carry, a float, integer or bool tensor per role: the token ids that deepseek_v4's hash-routed layers route by,
 the key picks hy_v4's layers without an indexer reuse from the indexer
-layer before them, and hy_v4_flash's engram row ids and live mask.
-hy_v4_flash keeps the token history on its first engram layer, so its
-cuts come after that layer; every segment reads the n-gram table, and
-the others cut at any layer. A split Hy4 or Hy4-flash trunk refuses
+layer before them, and hy_v4_flash's engram row ids, live mask and,
+in a chunked prefill, the next chunk's row ids. hy_v4_flash keeps the
+token history on its first engram layer, so its cuts come after that
+layer; each segment reads its own engram layers' rows from the n-gram
+table and then holds the next chunk's, as the whole model does, and the
+others cut at any layer. A split Hy4 or Hy4-flash trunk refuses
 image positions, a split DeepSeek-V4 trunk refuses image spans and
 layer captures, and a split GLM-5 Next trunk refuses the delta-state
 rollback. deepseek_v4 and glm5_next caches have no batch form, so the

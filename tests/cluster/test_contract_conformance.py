@@ -321,6 +321,59 @@ def test_hy_v4_flash_cuts_after_the_layer_that_holds_the_engram_history():
     assert adapter.spec(trunk).cuts == (2, 3)
 
 
+class _ReadAheadTable:
+    """Keeps the file-backed table's read-ahead contract on ``table``: one
+    held set, which the next rows_by_slot takes or drops. Counts the reads
+    that find their rows held, and the slots each read asks for."""
+
+    def __init__(self, table):
+        self.table, self.held, self.hits, self.widths = table, None, 0, []
+        object.__setattr__(table, "rows_by_slot", self.rows_by_slot)
+        object.__setattr__(table, "hold_ahead", self.hold_ahead)
+
+    def rows_by_slot(self, x):
+        held, self.held = self.held, None
+        if held is not None and held.shape == x.shape and mx.array_equal(held, x).item():
+            self.hits += 1
+        self.widths.append(x.shape[2])
+        every = self.table(x)
+        return [every[:, :, s] for s in range(x.shape[2])]
+
+    def hold_ahead(self, x):
+        self.held = x
+
+
+def test_a_split_hy_v4_flash_reads_its_own_table_rows_held_by_the_chunk_before():
+    """In a chunked prefill each segment reads its own engram layers' rows,
+    which the chunk before held for it, as the whole model reads them."""
+    fam = "hy_v4_flash"
+    ref = build(fam)
+    adapter = contract.adapter_for(fam)
+    n = adapter.spec(adapter.trunk_of(ref)).n_layers
+    chunks = [[5, 9, 30, 41], [7, 60, 12, 3], [8, 22, 17, 50]]
+
+    def prefill(model, caches):
+        out = []
+        for i, chunk in enumerate(chunks):
+            if i + 1 < len(chunks):
+                model.table_rows_ahead(mx.array([chunks[i + 1]]), len(chunk))
+            out.append(model(mx.array([chunk]), cache=caches))
+            mx.eval(out[-1])
+        return out
+
+    whole = copy(ref, fam)
+    whole_table = _ReadAheadTable(whole.model.engram_embed)
+    want = prefill(whole, kv_cache.make_prompt_cache(whole))
+    owners, bounds, caches = _segments(ref, adapter, fam, (2,), n)
+    tables = [_ReadAheadTable(owner.model.engram_embed) for owner in owners]
+    _install(adapter, owners, bounds)
+    got = prefill(owners[0], caches)
+    assert all(u.dtype == v.dtype and mx.array_equal(u, v) for u, v in zip(want, got))
+    assert (whole_table.hits, whole_table.widths) == (2, [2, 2, 2])
+    # Layer 1 reads slot 0 on the coordinator, layer 3 slot 1 after the cut.
+    assert [(t.hits, t.widths) for t in tables] == [(2, [1, 1, 1])] * 2
+
+
 def test_hy_v4_reuses_the_key_picks_of_the_indexer_layer_across_a_cut():
     """Layer 2 has no indexer: at cut 2 its picks come from layer 1 over
     the wire."""
