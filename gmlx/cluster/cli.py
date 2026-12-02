@@ -1027,11 +1027,15 @@ def _cmd_push(argv, prog: str) -> int:
     if a.verify_only:
         print(f"{peer.name} does not hold {name}"
               + (f"; a push resumes {_size(resumed)} in" if resumed else ""))
-        need, free, reserve = (_count(got.get(k)) for k in ("need", "free", "reserve"))
-        if None not in (need, free, reserve) and need + reserve > free:
+        need, others, free, reserve = (_count(got.get(k)) for k in
+                                       ("need", "others", "free", "reserve"))
+        others = others or 0
+        if None not in (need, free, reserve) and need + others + reserve > free:
             print(f"{peer.name} has {_size(free)} free in {shown(got.get('folder'))}, short of "
-                  f"the {_size(need + reserve)} a push needs with cluster.push_reserve_gb "
-                  "there")
+                  f"the {_size(need + others + reserve)} a push needs with "
+                  "cluster.push_reserve_gb there"
+                  + (f", {_size(others)} of it for the other pushes to that disk"
+                     if others else ""))
         return 1
     print(f"sent {name} to {peer.name}: {_size(got['sent'])}"
           + (f", after {_size(resumed)} kept from an earlier push" if resumed else "")

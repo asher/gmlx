@@ -439,25 +439,35 @@ folder and with `O_NOFOLLOW`. FILE_STAT refuses, with `E_REFUSED`, a name
 with a folder in it or a character that does not print, one that does
 not end in `.gguf`, one whose canonical path (`safe_path.canonical`),
 or its part file's, lies outside the folder, and names that are not one
-GGUF's files. Each other `server.model_dirs` entry is looked in first,
-as a configured bare path is resolved: one that holds any of the names
-answers `have` with its path when it holds the GGUF with the identity
-sent, and is refused otherwise, so a pushed file never changes what a
-configured name loads. In the push folder, a name that holds a file of
-another size, or a set of the sizes sent with another identity, is
-refused, since a push never overwrites; a set with the identity sent is
-answered `have`, nothing is sent, and a part file left by a push that
-stopped between its hard link and its unlink, which is the named file or
-holds the same GGUF, is removed with its record. Some of the files
-holding their names is refused unless the record of this GGUF says a
-push placed them. Otherwise the disk must hold the bytes still to come,
-the bytes the other links' pushes to that disk have still to come, and
-`cluster.push_reserve_gb`, checked and the push listed under one lock,
-else `E_NO_ROOM` with the numbers; a second link pushing the same name
-gets `E_BUSY`. Refusals name the file and never its folder; an OSError
-sends its reason and the file's base name. FILE_STAT runs on a thread
-while the connection's thread sends CONTINUE frames, as FILE_END does,
-since reading a part back takes a while.
+GGUF's files, the shard pattern matched in any case. A push holds the
+folded name (`safe_path.folded`) of each of its files from before it
+looks at the folder until its push ends, all or none under one lock,
+and a link that names one another link holds gets `E_BUSY`. Another
+`server.model_dirs` entry that holds the GGUF with the identity sent
+under the names sent answers `have` with its path. A push that would
+change what a bare path loads is refused (`Receiver._shadowed`): for
+each model folder the placed file lies in, its path from that folder
+is resolved by `config.resolve_path` over `model_dirs` and then the
+working folder, as the server resolves it, and once placed it would
+load the pushed file unless a folder listed before that one holds the
+same path; a path that loads nothing now may load it. In the push
+folder, a name that holds a file of another size, or a set of the sizes
+sent with another identity, is refused, since a push never overwrites;
+a set with the identity sent is answered `have`, nothing is sent, and
+the part files a push of it left are removed with its record: each one
+the record of this GGUF lists, and else one that is the named file or
+holds the same GGUF, which a push that stopped between its hard link
+and its unlink leaves. Some of the files holding their names is refused
+unless the record of this GGUF says a push placed them. Otherwise the
+disk must hold the bytes still to come, the bytes the other links'
+pushes to that disk have still to come, and `cluster.push_reserve_gb`,
+checked and the push listed under one lock, else `E_NO_ROOM` with the
+numbers; a FILE_STAT with `check` (`--verify-only`) answers those
+numbers and writes nothing. Refusals name the file and never its
+folder; an OSError sends its reason and the file's base name. FILE_STAT
+runs on a thread while the connection's thread sends a CONTINUE in
+state `writing` every 2 s that carries the bytes read back so far, so
+the sender's stall clock sees a read-back of any length move.
 
 Data goes to `NAME.part`. `FIRST.part.json` records the identity, the
 block size (`push.CHUNK` when the push started) and, for each file, the
@@ -475,14 +485,19 @@ the record keeps what reached the disk. FILE_END runs on a thread while
 the connection's thread sends a CONTINUE in state `writing` every 2 s:
 the identity of the parts, read through the descriptors the receiver
 wrote (`/dev/fd`), with the files that held their names already, must
-be the one sent, else the parts and the record are removed. A name that
-appeared in another `model_dirs` entry during the push is refused and
-the parts kept. Each part then takes its name with a hard link of the
-part name itself, never what a link there points to, which fails on a
-name that exists; on a volume without hard links, `renameatx_np` with
-`RENAME_EXCL`. The name must then be the file the receiver wrote, by
-`fstat`, else it is removed and the push refused; a name that appeared
-during the push is refused and the part kept.
+be the one sent, else the parts and the record are removed. A push
+that a file which appeared during it makes change what a bare path
+loads is refused and the parts kept. Each part then takes its name with
+a hard link of the part name itself, never what a link there points to,
+which fails on a name that exists; on a volume without hard links,
+`renameatx_np` with `RENAME_EXCL`; on one without that either (exFAT),
+a look that the name is free and a plain rename, so a file that takes
+the name between the two is replaced. The name must then be the file
+the receiver wrote, by `fstat`, else it is removed and the push refused;
+a name that appeared during the push is refused and the part kept.
+`push.unfinished`, which `gmlx cluster status` lists, skips the
+AppleDouble `._NAME.part` files that macOS writes on exFAT, FAT and SMB
+volumes.
 
 A follower looks a LOAD's file up in the push folder first
 (`segment_dirs`), so a pushed file serves the next split. When a Mac

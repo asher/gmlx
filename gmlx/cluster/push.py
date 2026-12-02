@@ -16,10 +16,10 @@ rules:
 - A file keeps the sender's base name, which must end in ``.gguf``. A
   name with a folder in it, or one that resolves outside the push
   folder, is refused, and so is a list of names that is not one GGUF's.
-- A name a file in any of this Mac's ``model_dirs`` holds, where a
-  configured bare path would find it, makes the push a no-op when that
-  file is the same GGUF and refuses it when it is another, so a pushed
-  file never changes what a configured name loads.
+- A model folder of this Mac (``model_dirs``) that holds the same GGUF
+  under the names sent makes the push a no-op. A push that would change
+  what a bare path loads, as ``gmlx.config.resolve_path`` finds it over
+  ``model_dirs`` and the working folder, is refused.
 - Before the first byte, the disk must hold the bytes still to come, the
   bytes the other pushes to that disk have still to come, and
   ``cluster.push_reserve_gb`` more; else the push is refused with the
@@ -158,9 +158,11 @@ def check_names(names: list[str], folder: str) -> None:
             if not path_inside(canonical(os.path.join(folder, n)), home):
                 raise PushError(Status.E_REFUSED,
                                 f"{shown(n)} resolves outside the push folder")
-    m = SPLIT_SHARD_RE.search(names[0])
+    # In any case: on a volume that ignores case, a name that differs from
+    # a shard's in case only is that shard's file.
+    m = re.compile(SPLIT_SHARD_RE.pattern, re.IGNORECASE).search(names[0])
     total = int(m.group(2)) if m else 1
-    want = ([names[0][:m.start()] + f"-{i:05d}-of-{total:05d}.gguf"
+    want = ([names[0][:m.start(1)] + f"{i:05d}" + names[0][m.end(1):]
              for i in range(1, total + 1)] if m and total <= MAX_FILES else names[:1])
     if names != want:
         listed = ", ".join(shown(n) for n in names[:3]) + (", ..." if len(names) > 3 else "")
@@ -174,7 +176,7 @@ class _Push:
     """One link's push in progress: the files of one GGUF, each one's
     part file open, and how far each is written and synced."""
 
-    key: tuple
+    keys: tuple        # the name each file holds while it is received
     folder: str
     dir_fd: int
     identity: str
@@ -274,8 +276,59 @@ def _rename_excl(src: str, dst: str, dir_fd: int) -> None:
         raise OSError(err, os.strerror(err), dst)
 
 
+def _place_by_rename(part: str, name: str, dir_fd: int) -> None:
+    """Rename ``part`` to ``name`` in the folder ``dir_fd``, never over a
+    file that is there before the rename starts: :func:`_rename_excl`,
+    and on a volume that has no such rename (exFAT), a look that the
+    name is free and a plain rename. FileExistsError when it is taken."""
+    try:
+        _rename_excl(part, name, dir_fd)
+        return
+    except OSError as e:
+        if e.errno not in (errno.ENOTSUP, errno.EOPNOTSUPP, errno.EINVAL):
+            raise
+    try:
+        os.stat(name, dir_fd=dir_fd, follow_symlinks=False)
+    except FileNotFoundError:
+        os.rename(part, name, src_dir_fd=dir_fd, dst_dir_fd=dir_fd)
+        return
+    raise FileExistsError(errno.EEXIST, os.strerror(errno.EEXIST), name)
+
+
 def _same_file(a: os.stat_result, b: os.stat_result) -> bool:
     return (a.st_dev, a.st_ino) == (b.st_dev, b.st_ino)
+
+
+def _recorded(rec: dict | None, identity: str, files: list) -> bool:
+    """Whether ``rec`` is the record of a push of this GGUF and these
+    files, in order, with their sizes."""
+    return (rec is not None and rec.get("identity") == identity
+            and _count(rec.get("block")) and rec["block"] > 0
+            and isinstance(rec.get("files"), list)
+            and [(r.get("name"), r.get("size")) if isinstance(r, dict) else None
+                 for r in rec["files"]] == [(f.name, f.size) for f in files])
+
+
+def _same_path(a: str, b: str) -> bool:
+    """Whether two paths name one file: the same file when both exist,
+    else the same path."""
+    try:
+        return os.path.samefile(a, b)
+    except OSError:
+        return os.path.abspath(a) == os.path.abspath(b)
+
+
+class _Count:
+    """The bytes a FILE_STAT has read back so far, which its CONTINUE
+    frames carry, so the sender's stall clock sees the read-back move."""
+
+    __slots__ = ("n",)
+
+    def __init__(self):
+        self.n = 0
+
+    def add(self, n: int) -> None:
+        self.n += n
 
 
 def _fd_path(fd: int) -> str:
@@ -295,7 +348,9 @@ def unfinished(folder: str | None) -> list[dict]:
     except OSError:
         names = []
     for name in names:
-        if not name.endswith(PART):
+        # "._NAME.part" is the AppleDouble file of a part, which macOS
+        # writes beside it on exFAT, FAT and SMB volumes.
+        if not name.endswith(PART) or name.startswith("._"):
             continue
         try:
             st = os.stat(os.path.join(folder, name), follow_symlinks=False)
@@ -367,8 +422,9 @@ class Receiver:
         stay for the next push of the same GGUF."""
         with self._lock:
             push = self._pushes.pop(s, None)
-            if push is not None and self._busy.get(push.key) is s:
-                del self._busy[push.key]
+            for key in push.keys if push is not None else ():
+                if self._busy.get(key) is s:
+                    del self._busy[key]
         if push is not None:
             push.close()
 
@@ -387,63 +443,75 @@ class Receiver:
                                               "cluster.push_dir or server.model_dirs there")
         check_names([f.name for f in files], folder)
         shown_folder = tilde(folder)
-        # A push holds its name from before it looks at the folder until
-        # its link's push ends, so no two links write one name.
-        key = (folder, folded(files[0].name))
+        # A push holds the name of each of its files from before it looks
+        # at the folder until its link's push ends, so no two links write
+        # one name, in any case.
+        keys = tuple((folder, folded(f.name)) for f in files)
         if not check:
-            self._claim(s, key, files[0].name)
+            self._claim(s, keys, files)
         out = None
+        read = _Count()
         try:
-            # Reading a part back takes a while: CONTINUE frames keep the
-            # sender's request alive.
+            # Reading a part back takes a while: CONTINUE frames that carry
+            # the bytes read back so far keep the sender's request alive.
             out = self._while_writing(
-                s, req, sum(f.size for f in files),
-                lambda: self._stat_in(s, req, key, folder, shown_folder, identity, files,
-                                      check))
+                s, req, lambda: read.n,
+                lambda: self._stat_in(s, req, keys, folder, shown_folder, identity, files,
+                                      check, read))
         finally:
             if not check and not isinstance(out, _Push):
-                self._release(s, key)
+                self._release(s, keys)
         if isinstance(out, _Push):
             return req.reply(meta={"have": False, "offsets": list(out.written),
                                    "folder": shown_folder})
         return out
 
-    def _claim(self, s, key: tuple, name: str) -> None:
+    def _claim(self, s, keys: tuple, files: list) -> None:
+        """Claim the name of each file for ``s``'s link, all or none."""
         with self._lock:
-            other = self._busy.get(key)
-            if other is not None and other is not s:
-                raise PushError(Status.E_BUSY, f"{name} is being received from {other.name}")
-            self._busy[key] = s
+            for key, f in zip(keys, files):
+                other = self._busy.get(key)
+                if other is not None and other is not s:
+                    raise PushError(Status.E_BUSY,
+                                    f"{f.name} is being received from {other.name}")
+            for key in keys:
+                self._busy[key] = s
 
-    def _release(self, s, key: tuple) -> None:
+    def _release(self, s, keys: tuple) -> None:
         with self._lock:
-            if self._busy.get(key) is s:
-                del self._busy[key]
+            for key in keys:
+                if self._busy.get(key) is s:
+                    del self._busy[key]
 
-    def _stat_in(self, s, req, key, folder, shown_folder, identity, files, check):
+    def _stat_in(self, s, req, keys, folder, shown_folder, identity, files, check, read):
         """The push :meth:`_stat` starts, or its reply when it starts none."""
         from gmlx.safe_path import tilde
 
-        there = self._elsewhere(folder, identity, files)
+        there = self._held(folder, identity, files)
         if there is not None:
             return req.reply(meta={"have": True, "path": tilde(there)})
+        self._refuse_shadow(folder, files, during=False)
         if check and not os.path.isdir(folder):
             return req.reply(meta={"have": False, "offsets": [0] * len(files),
                                    "need": sum(f.size for f in files), "free": None,
-                                   "reserve": self.reserve, "folder": shown_folder})
+                                   "others": 0, "reserve": self.reserve,
+                                   "folder": shown_folder})
         os.makedirs(folder, exist_ok=True)
         dir_fd = os.open(folder, os.O_RDONLY | os.O_DIRECTORY | os.O_CLOEXEC)
         push = None
         try:
-            final, offsets, block, sums = self._where(dir_fd, folder, identity, files, check)
+            final, offsets, block, sums = self._where(dir_fd, folder, identity, files, check,
+                                                      read)
             if all(final):
                 return req.reply(meta={"have": True,
                                        "path": os.path.join(shown_folder, files[0].name)})
             need = sum(f.size - off for f, off in zip(files, offsets))
             if check:
-                return req.reply(meta={"have": False, "offsets": offsets, "need": need,
-                                       "free": self._free(folder), "reserve": self.reserve,
-                                       "folder": shown_folder})
+                return req.reply(meta={
+                    "have": False, "offsets": offsets, "need": need,
+                    "free": self._free(folder),
+                    "others": self._in_flight(s, os.fstat(dir_fd).st_dev),
+                    "reserve": self.reserve, "folder": shown_folder})
             with self._room:
                 free = self._free(folder)
                 others = self._in_flight(s, os.fstat(dir_fd).st_dev)
@@ -456,7 +524,7 @@ class Receiver:
                            "to come" if others else "")
                         + f" and {size_text(self.reserve)} kept free "
                         f"(cluster.push_reserve_gb), and the disk has {size_text(free)} free"))
-                push = self._open(s, key, dir_fd, identity, files, final, offsets, block,
+                push = self._open(s, keys, dir_fd, identity, files, final, offsets, block,
                                   sums)
         finally:
             if push is None:             # else the push holds the folder open
@@ -470,11 +538,9 @@ class Receiver:
             pushes = [p for k, p in self._pushes.items() if k is not s]
         return sum(p.left() for p in pushes if p.dev == dev)
 
-    def _elsewhere(self, folder: str, identity: str, files: list) -> str | None:
-        """The path of the GGUF that a configured bare path of these names
-        finds in a model folder of this Mac other than the push folder,
-        when it is this GGUF; None when no such folder holds any of the
-        names. Refuses when one holds another file."""
+    def _held(self, folder: str, identity: str, files: list) -> str | None:
+        """The path of this GGUF in a model folder of this Mac other than
+        the push folder, under the names sent, or None."""
         from .identity import shards_identity
 
         try:
@@ -488,34 +554,78 @@ class Receiver:
                 continue
             if home is not None and _same_file(st, home):
                 continue
-            held = [f.name for f in files if os.path.lexists(os.path.join(d, f.name))]
-            if not held:
-                continue
             paths = [os.path.join(d, f.name) for f in files]
-            same = False
-            if len(held) == len(files):
-                try:
-                    same = (all(os.stat(p).st_size == f.size for p, f in zip(paths, files))
-                            and shards_identity(paths) == identity)
-                except Exception:  # noqa: BLE001 - a file that is no GGUF is another file
-                    same = False
-            if same:
-                return paths[0]
-            _log.warning("cluster: a push of %s is refused: %s is another file of that name",
-                         files[0].name, os.path.join(d, held[0]))
-            raise PushError(Status.E_REFUSED, (
-                f"{held[0]} on {self.listener.name} is another file in one of its "
-                "model_dirs; a push never takes a name a model there loads: remove or rename "
-                "it there first"))
+            try:
+                if (all(os.stat(p).st_size == f.size for p, f in zip(paths, files))
+                        and shards_identity(paths) == identity):
+                    return paths[0]
+            except Exception:  # noqa: BLE001 - a file missing or no GGUF is not this one
+                continue
         return None
 
-    def _where(self, dir_fd: int, folder: str, identity: str, files: list, check: bool):
+    def _shadowed(self, folder: str, files: list) -> tuple[str, str, bool] | None:
+        """``(bare path, file, in_dirs)``: a bare path that loads ``file``
+        now, found in ``model_dirs`` (``in_dirs``) or else in the working
+        folder, as :func:`gmlx.config.resolve_path` finds it for the
+        server, and would load a file of this push once placed in
+        ``folder``. None when placing them changes what no bare path
+        loads. A placed file is reached through each model folder it lies
+        in, by its path from there, and loads where no folder listed
+        before that one holds the same path."""
+        from gmlx.config import ConfigError, resolve_path
+
+        roots = list(self.model_dirs)
+        home = os.path.realpath(folder)
+        for f in files:
+            placed = os.path.join(home, f.name)
+            for k, root in enumerate(roots):
+                rel = os.path.relpath(placed, os.path.realpath(root))
+                if rel == os.pardir or rel.startswith(os.pardir + os.sep):
+                    continue
+                try:
+                    now = resolve_path(rel, roots)
+                except ConfigError:
+                    continue             # it loads nothing now
+                try:
+                    then = resolve_path(rel, roots[:k], cwd=False)
+                except ConfigError:
+                    then = placed
+                if not _same_path(now, then):
+                    try:
+                        resolve_path(rel, roots, cwd=False)
+                        in_dirs = True
+                    except ConfigError:
+                        in_dirs = False
+                    return rel, now, in_dirs
+        return None
+
+    def _refuse_shadow(self, folder: str, files: list, *, during: bool) -> None:
+        """Refuse a push that would change what a bare path loads, naming
+        the file and never its folder."""
+        got = self._shadowed(folder, files)
+        if got is None:
+            return
+        rel, now, in_dirs = got
+        name, me = os.path.basename(rel), self.listener.name
+        where = "one of its model_dirs" if in_dirs else "the folder its server runs in"
+        _log.warning("cluster: a push of %s is refused: the bare path %s loads %s",
+                     files[0].name, rel, now)
+        if during:
+            raise PushError(Status.E_REFUSED, (
+                f"{name} appeared in {where} on {me} during the push; a push never changes "
+                f"what a bare path loads, so the copy received stays in {files[0].name}{PART}"))
+        raise PushError(Status.E_REFUSED, (
+            f"{name} on {me} is another file in {where}, which a bare path loads; a push "
+            "never changes what a bare path loads: remove or rename it there first"))
+
+    def _where(self, dir_fd: int, folder: str, identity: str, files: list, check: bool,
+               read: _Count):
         """``(final, offsets, block, sums)``: whether each file holds its
         name already, the byte to send it from, the bytes each CRC-32 of
         the record covers, and the CRC-32s each resumed part keeps. Each
-        part is read back against its record. Refuses a name that holds
-        another file, and a GGUF some of whose files hold their names
-        though no push of it placed them."""
+        part is read back against its record, counted into ``read``.
+        Refuses a name that holds another file, and a GGUF some of whose
+        files hold their names though no push of it placed them."""
         from .identity import shards_identity
 
         me = self.listener.name
@@ -545,19 +655,15 @@ class Receiver:
                 self._tidy(dir_fd, folder, identity, files)
             return final, [f.size for f in files], CHUNK, [None] * len(files)
         rec = self._record(folder, files[0].name)
-        kept = (rec is not None and rec.get("identity") == identity
-                and _count(rec.get("block")) and rec["block"] > 0
-                and isinstance(rec.get("files"), list)
-                and [(r.get("name"), r.get("size")) if isinstance(r, dict) else None
-                     for r in rec["files"]] == [(f.name, f.size) for f in files])
+        kept = rec if rec is not None and _recorded(rec, identity, files) else None
         for i, f in enumerate(files):
             # A file placed by a push of this GGUF that stopped before
             # placing the rest; any other is not this push's to keep.
-            if final[i] and not (kept and rec["files"][i].get("verified") == f.size):
+            if final[i] and not (kept and kept["files"][i].get("verified") == f.size):
                 raise PushError(Status.E_REFUSED, (
                     f"{f.name} on {me} was there before this push, and the other files of "
                     f"its GGUF are not; {_NEVER}: remove or rename it there first"))
-        block = rec["block"] if kept else CHUNK
+        block = kept["block"] if kept else CHUNK
         offsets: list = []
         sums: list = []
         for i, f in enumerate(files):
@@ -565,7 +671,7 @@ class Receiver:
                 offsets.append(f.size)
                 sums.append(None)
                 continue
-            got = rec["files"][i] if kept else {}
+            got = kept["files"][i] if kept else {}
             verified, crcs = got.get("verified"), got.get("crcs")
             try:
                 length = os.stat(f.name + PART, dir_fd=dir_fd, follow_symlinks=False).st_size
@@ -578,17 +684,18 @@ class Receiver:
                 offsets.append(0)
                 sums.append([])
                 continue
-            good, kept_crcs = self._read_back(dir_fd, f.name + PART, verified, block, crcs)
+            good, kept_crcs = self._read_back(dir_fd, f.name + PART, verified, block, crcs,
+                                              read.add)
             offsets.append(good)
             sums.append(kept_crcs)
         return final, offsets, block, sums
 
     @staticmethod
     def _read_back(dir_fd: int, part: str, verified: int, block: int,
-                   crcs: list) -> tuple[int, list]:
+                   crcs: list, seen: Callable[[int], None]) -> tuple[int, list]:
         """``(length, crcs)``: the bytes of ``part`` before its first block
         whose CRC-32 is not the recorded one, and the CRC-32s of the blocks
-        before it."""
+        before it. ``seen(n)`` runs after each ``n`` bytes read."""
         try:
             fd = os.open(part, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC,
                          dir_fd=dir_fd)
@@ -607,6 +714,7 @@ class Receiver:
                         return at, crcs[:k]
                     crc = zlib.crc32(data, crc)
                     got += len(data)
+                    seen(len(data))
                 if crc != want:
                     return at, crcs[:k]
                 at += n
@@ -615,11 +723,15 @@ class Receiver:
             os.close(fd)
 
     def _tidy(self, dir_fd: int, folder: str, identity: str, files: list) -> None:
-        """For a GGUF whose files hold their names: remove each part file
-        that is the file now named, or holds the same GGUF in its place,
-        which a push that stopped between the two leaves, and the record."""
+        """For a GGUF whose files hold their names: remove each part file a
+        push of it left, and the record. A part is such a push's when the
+        record of this GGUF lists its file, whatever it holds, and else
+        when it is the file now named or holds the same GGUF in its place,
+        which a push that stopped between the two leaves."""
         from .identity import shards_identity
 
+        rec = self._record(folder, files[0].name)
+        ours = _recorded(rec, identity, files)
         for f in files:
             try:
                 pst = os.stat(f.name + PART, dir_fd=dir_fd, follow_symlinks=False)
@@ -627,7 +739,8 @@ class Receiver:
                 continue
             if not stat.S_ISREG(pst.st_mode):
                 continue
-            same = _same_file(pst, os.stat(f.name, dir_fd=dir_fd, follow_symlinks=False))
+            same = ours or _same_file(pst, os.stat(f.name, dir_fd=dir_fd,
+                                                   follow_symlinks=False))
             if not same and pst.st_size == f.size:
                 paths = [os.path.join(folder, g.name + PART if g is f else g.name)
                          for g in files]
@@ -637,7 +750,6 @@ class Receiver:
                     same = False
             if same:
                 os.unlink(f.name + PART, dir_fd=dir_fd)
-        rec = self._record(folder, files[0].name)
         if rec is not None and rec.get("identity") == identity:
             with contextlib.suppress(FileNotFoundError):
                 os.unlink(files[0].name + RECORD, dir_fd=dir_fd)
@@ -760,12 +872,14 @@ class Receiver:
                 raise PushError(Status.E_PROTO,
                                 f"FILE_END with {got} of {f.size} bytes of {f.name} received")
         total = sum(f.size for f in push.files)
-        path = self._while_writing(s, req, total, lambda: self._finish(s, push))
+        path = self._while_writing(s, req, lambda: total, lambda: self._finish(s, push))
         return req.reply(meta={"path": path, "bytes": total})
 
-    def _while_writing(self, s, req: Frame, nbytes: int, fn: Callable[[], Any]) -> Any:
+    def _while_writing(self, s, req: Frame, nbytes: Callable[[], int],
+                       fn: Callable[[], Any]) -> Any:
         """``fn()``, run on a thread of its own while this one sends a
-        CONTINUE in state writing every CONTINUE_EVERY_S."""
+        CONTINUE in state writing every CONTINUE_EVERY_S, with the byte
+        count ``nbytes()`` gives then."""
         done = threading.Event()
         box: dict = {}
 
@@ -781,7 +895,7 @@ class Receiver:
         stall = self.listener.timeouts.timeout_s
         try:
             while not done.wait(CONTINUE_EVERY_S):
-                s.conn.send(protocol.continue_frame(req, protocol.STATE_WRITING, nbytes),
+                s.conn.send(protocol.continue_frame(req, protocol.STATE_WRITING, nbytes()),
                             deadline=None, stall_s=stall)
         except BaseException:
             done.wait()
@@ -817,15 +931,7 @@ class Receiver:
                 f"the copy of {first} received does not have the identity sent, and was "
                 "removed" + (f"; {', '.join(kept)}, there before the push, is kept"
                              if kept else "")))
-        try:
-            elsewhere = self._elsewhere(push.folder, push.identity, push.files) is not None
-        except PushError:
-            elsewhere = True
-        if elsewhere:
-            raise PushError(Status.E_REFUSED, (
-                f"{first} appeared in one of the model_dirs of {self.listener.name} during the "
-                f"push; a push never takes a name a model there loads, so the copy received "
-                f"stays in {first}{PART}"))
+        self._refuse_shadow(push.folder, push.files, during=True)
         for i, fin in enumerate(push.final):
             if not fin:
                 self._place(push, i)
@@ -854,7 +960,7 @@ class Receiver:
             # A volume without hard links: a rename that keeps a file.
             linked = False
             try:
-                _rename_excl(part, name, fd)
+                _place_by_rename(part, name, fd)
             except FileExistsError:
                 raise appeared from None
         if not _same_file(os.stat(name, dir_fd=fd, follow_symlinks=False), mine):
@@ -886,8 +992,9 @@ def send(link, path: str, *, check: bool = False,
     sent), ``sent`` (the bytes sent), ``resumed`` (the bytes the peer had
     kept from an earlier push) and ``path`` (where it is on the peer).
     With ``check`` nothing is written: ``have``, and else ``need``,
-    ``free`` and ``reserve``, the bytes a push needs, the peer has free
-    and keeps free. ``on_progress(sent, total)`` runs after each chunk.
+    ``others``, ``free`` and ``reserve``: the bytes this push needs, the
+    bytes the other pushes to that disk have still to come, and the
+    bytes the peer has free and keeps free. ``on_progress(sent, total)`` runs after each chunk.
     Raises ClusterError for a refusal or a link failure, OSError for a
     file that cannot be read."""
     from gmlx.load.preflight import find_split_shards
@@ -912,8 +1019,8 @@ def send(link, path: str, *, check: bool = False,
     resumed = sum(offsets)
     if check:
         return {"have": False, "resumed": resumed, "need": got.get("need"),
-                "free": got.get("free"), "reserve": got.get("reserve"),
-                "folder": got.get("folder")}
+                "others": got.get("others"), "free": got.get("free"),
+                "reserve": got.get("reserve"), "folder": got.get("folder")}
     total = sum(f.size for f in files) - resumed
     buf = memoryview(bytearray(max(1, min(CHUNK, total))))
     sent = 0

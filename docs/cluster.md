@@ -154,12 +154,15 @@ command again: the other Mac reads the part back against those CRC-32s
 and resumes from its first damaged block. `gmlx cluster status` there
 lists the part files of pushes that did not finish. The file takes its
 name once its tensor table, size and sampled data match the copy on
-this Mac. A push never overwrites a file: when the other Mac holds the
-same GGUF, in the push folder or any of its `model_dirs`, nothing is
-sent, and when a file of that name there holds another one, the push is
-refused, so remove or rename it there first. A pushed file so never
-changes what a model the other Mac's config names by file loads.
-`--verify-only` says whether the other Mac holds the GGUF and sends
+this Mac. When the other Mac holds the same GGUF, in the push folder or
+any of its `model_dirs`, nothing is sent. A push never overwrites a
+file: when a file of that name in the push folder holds another GGUF,
+the push is refused. Nor does a push change what a model the other
+Mac's config names by a file name or a path under `model_dirs` loads:
+when that name finds another file there now, in a folder after the push
+folder or in the folder its server runs in, the push is refused. Remove
+or rename that file there first. `--verify-only` says whether the other
+Mac holds the GGUF and whether its disk has room for it, and sends
 nothing.
 
 ## Versions
