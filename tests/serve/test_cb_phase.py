@@ -28,7 +28,22 @@ def fake_kq(monkeypatch):
         monkeypatch.delenv(k)
     for k in ("GMLX_CB_FINE_DECODE", "GMLX_SPEC_CB_FINE", "GMLX_CB_BESIDE_MB"):
         monkeypatch.delenv(k, raising=False)
+    _room(monkeypatch, ROOMY)
     return cb_fake.install(monkeypatch, cb_phase)
+
+
+GIB = 1 << 30
+# Free memory enough for any size cap of a prefill beside a decode.
+ROOMY = 1 << 40
+
+
+def _room(monkeypatch, nbytes):
+    """This Mac's free working set reads ``nbytes``, or cannot be read for
+    None. A score transient cap of 2 GB."""
+    import gmlx.gen.prefill_decay as pd
+
+    monkeypatch.setenv("GMLX_PREFILL_SCORE_CAP_GB", "2")
+    monkeypatch.setattr(pd, "_headroom_bytes", lambda: nbytes)
 
 
 @pytest.fixture(params=_HOLDS)
@@ -338,9 +353,11 @@ _COLLECTED_IN_THE_LOCK = textwrap.dedent(
     import threading
 
     import cb_fake
+    import gmlx.gen.prefill_decay as pd
     import gmlx.serve.cb_phase as cb_phase
 
     cb_phase._state["kq"] = cb_fake.FakeCaps()
+    pd._headroom_bytes = lambda: float(1 << 40)
     gc.disable()
     finalized = []
 
@@ -541,6 +558,80 @@ def test_the_beside_switch_sets_the_size_cap_at_each_prefill_step(
     finally:
         done.set()
         other.join(timeout=60)
+        cb_phase.clear_thread()
+
+
+def test_a_prefill_beside_a_decode_takes_the_size_cap_its_free_memory_prices(
+        monkeypatch, fake_kq):
+    """Beside a decode, a prefill of a model in RAM takes the largest size
+    cap, from its top down by halves to 128 MB, whose transient, ten times
+    the cap, fits half the free working set less the score transient cap,
+    and FINE when none fits. It is read at each step: the cap steps down
+    as the free memory falls and back up as memory frees. A headroom that
+    cannot be read keeps the top, and GMLX_CB_BESIDE_MB sets the top."""
+    import gmlx.serve.cb_phase as cb_phase
+
+    decoding, done = threading.Event(), threading.Event()
+
+    def engine():
+        cb_phase.flip("decode", _model(False))
+        decoding.set()
+        done.wait(timeout=60)
+        cb_phase.clear_thread()
+
+    ops = cb_phase.RAM_DECODE[0]
+    # (GMLX_CB_BESIDE_MB, free GiB, caps). Half the free less the 2 GB
+    # score cap holds 31 GiB at 64 free, 14 at 30, 3.07 at 8, 2.57 at 7
+    # and 1.07 at 4.
+    steps = [(None, 64, (ops, 2048)), (None, 30, (ops, 1024)),
+             (None, 8, (ops, 256)), (None, 4, cb_phase.FINE),
+             (None, 30, (ops, 1024)), (None, None, (ops, 2048)),
+             ("4096", 100, (ops, 4096)), ("300", 7, (ops, 256))]
+    other = threading.Thread(target=engine)
+    other.start()
+    try:
+        assert decoding.wait(timeout=60)
+        model, seen = _model(False), []
+        for top, free, _caps in steps:
+            if top is None:
+                monkeypatch.delenv("GMLX_CB_BESIDE_MB", raising=False)
+            else:
+                monkeypatch.setenv("GMLX_CB_BESIDE_MB", top)
+            _room(monkeypatch, None if free is None else free * GIB)
+            cb_phase.flip("prefill", model)
+            seen.append(fake_kq.get_cb_caps())
+        assert seen == [caps for _top, _free, caps in steps]
+    finally:
+        done.set()
+        other.join(timeout=60)
+        cb_phase.clear_thread()
+
+
+def test_a_segment_prefill_beside_a_decode_takes_the_cap_this_macs_memory_prices(
+        monkeypatch, fake_kq):
+    """A follower runs the prefill ops of another Mac's request on the
+    thread of the segment it hosts. Beside a decode on the follower, each
+    op takes the size cap the follower's own free memory prices, as a
+    local prefill does."""
+    import gmlx.serve.cb_phase as cb_phase
+    from gmlx.cluster.host import SegmentHost, SegmentSpec
+    from gmlx.cluster.segment import Segment
+
+    host = SegmentHost(SegmentSpec(
+        path="/m.gguf", identity="ab" * 32, segment=Segment(2, 4, 4),
+        model_type="llama", weight_bytes=0, kv_bytes=0,
+        loader=lambda spec: (_model(False), None)))
+    ops = cb_phase.RAM_DECODE[0]
+    cb_phase.flip("decode", _model(False))
+    try:
+        host.load()
+        seen = []
+        for free in (64, 8, 4):
+            _room(monkeypatch, free * GIB)
+            seen.append(host.call(fake_kq.get_cb_caps, phase="prefill"))
+        assert seen == [(ops, 2048), (ops, 256), cb_phase.FINE]
+    finally:
+        host.stop()
         cb_phase.clear_thread()
 
 
