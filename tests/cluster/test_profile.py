@@ -348,6 +348,30 @@ def test_a_models_optimize_setting_chooses_what_its_cuts_favor(macs, gguf, monke
     assert got["plan"]["nodes"] == ["alpha", "beta"] and got["plan"]["objective"] == "prefill"
 
 
+def test_a_make_and_the_plan_command_price_the_profile_at_the_plans_chunk(macs, gguf,
+                                                                          monkeypatch):
+    import functools
+
+    alpha = macs[0]
+    seen = []
+    real = profile.planner_profile
+
+    @functools.wraps(real)
+    def spy(doc, offers, costs=None, chunk=None):
+        seen.append(chunk)
+        return real(doc, offers, costs, chunk)
+
+    monkeypatch.setattr(profile, "planner_profile", spy)
+    monkeypatch.setenv("PREFILL_STEP_SIZE", "512")
+    entry = alpha.acquire(gguf[0], ALWAYS)
+    assert entry.split.plan.chunk == 512 and seen and set(seen) == {512}
+    _close(alpha, gguf[0], entry)
+    got = cli.plan_doc("tiny", gguf[0], ModelClusterCfg(split="always"),
+                       ClusterCfg(name="alpha", port=alpha.node.listener.port), alpha.node.home,
+                       step=4096)
+    assert got["plan"]["chunk"] == 4096 and seen[-1] == 4096
+
+
 # What no profile may do: fail a load, or rank Macs it does not time.
 
 def test_an_unreadable_profiles_folder_is_no_profile_said_once(tmp_path, caplog, macs, gguf):
