@@ -81,15 +81,19 @@ def _private_basetemp(config) -> None:
     os.environ.setdefault("GMLX_PYTEST_OUTER", "1")
 
 
-def _private_cache(config) -> None:
+def _private_cache() -> None:
     """Give the run a cache folder of its own, so no test, and no process
     a test starts, writes the cache folder of the user running the suite:
     the header-meta cache, the prefix store and every other gmlx cache
     follow XDG_CACHE_HOME. Under /tmp, as the socket paths in it must stay
-    short."""
+    short. It is removed at exit after every writer a test leaves for the
+    exit, such as the chat's prompt history, since exit handlers run last
+    to first."""
+    import atexit
+
     root = os.path.realpath(tempfile.mkdtemp(prefix="gmlx-xc-", dir="/tmp"))
     os.environ["XDG_CACHE_HOME"] = root
-    config.add_cleanup(lambda: shutil.rmtree(root, ignore_errors=True))
+    atexit.register(shutil.rmtree, root, True)
 
 
 def pytest_configure(config):
@@ -118,7 +122,7 @@ def pytest_configure(config):
     hf_cache_guard.install(os.environ)
     # After the guard, which keeps guarding the Hugging Face cache that the
     # user's own XDG_CACHE_HOME names.
-    _private_cache(config)
+    _private_cache()
 
     # gmlx first, as the console entry point does. The import loads no MLX.
     import gmlx  # noqa: F401

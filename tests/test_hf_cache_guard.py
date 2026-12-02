@@ -1,13 +1,50 @@
 """The suite's guard against writes to the user's Hugging Face cache
-(hf_cache_guard.py), checked on a guarded folder under tmp_path."""
+(hf_cache_guard.py), checked on a guarded folder under tmp_path, and the
+run's own cache folder (conftest.py)."""
 from __future__ import annotations
 
 import os
 import shutil
+import subprocess
+import sys
+from pathlib import Path
 
 import pytest
 
 import hf_cache_guard
+
+_TESTS = Path(__file__).resolve().parent
+
+_EXIT_WRITER = """
+import atexit, os, pathlib
+
+def test_a_writer_left_for_the_exit():
+    cache = pathlib.Path(os.environ["XDG_CACHE_HOME"])
+    pathlib.Path(os.environ["GMLX_TEST_SEEN"]).write_text(str(cache))
+    atexit.register(lambda: (cache / "gmlx").mkdir(parents=True, exist_ok=True))
+"""
+
+
+def test_the_runs_cache_folder_is_gone_after_a_writer_left_for_the_exit(tmp_path):
+    """A test may leave a writer that runs at exit, as the chat's prompt
+    history does. The run's own cache folder goes after it, so a run
+    leaves none behind. Runs a fresh pytest process with the suite's
+    conftest as its plugin."""
+    (tmp_path / "test_inner.py").write_text(_EXIT_WRITER)
+    seen = tmp_path / "seen"
+    env = {k: v for k, v in os.environ.items() if not k.startswith("PYTEST_")}
+    env["PYTHONPATH"] = os.pathsep.join(
+        p for p in (str(_TESTS), os.environ.get("PYTHONPATH")) if p)
+    env["GMLX_TEST_SEEN"] = str(seen)
+    r = subprocess.run(
+        [sys.executable, "-m", "pytest", "-q", "-p", "no:cacheprovider",
+         "-p", "conftest", "--basetemp", str(tmp_path / "inner-tmp"),
+         "test_inner.py"],
+        cwd=tmp_path, env=env, capture_output=True, text=True, timeout=300)
+    assert r.returncode == 0, r.stdout[-2000:]
+    cache = seen.read_text()
+    assert cache != os.environ["XDG_CACHE_HOME"]
+    assert not os.path.exists(cache)
 
 
 @pytest.fixture
