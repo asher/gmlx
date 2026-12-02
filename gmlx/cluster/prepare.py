@@ -493,13 +493,13 @@ class Splits:
                 if got is not None:
                     links[peer.name], offer = got
                     offers.append(offer)
+            objective = placement.objective_of(prep.setting, self.ccfg, prep.env)
             plan = placement.plan_priced(prep.priced, offers, policy=prep.policy,
                                          pins=prep.pins,
                                          profile=profiles.planner_profile(
-                                             saved, offers, prep.priced.costs),
-                                         short=short,
-                                         **placement.objective_of(prep.setting, self.ccfg,
-                                                                  prep.env))
+                                             saved, offers, prep.priced.costs,
+                                             objective["chunk"]),
+                                         short=short, **objective)
             if plan.kind != KIND_SPLIT or not plan.fits:
                 _bye(links.values())
                 prep.declined = "; ".join(plan.reasons) or "no split fits"

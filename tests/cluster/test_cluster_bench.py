@@ -144,6 +144,23 @@ def test_a_step_sweep_pins_once_and_runs_each_prompt_length(s):
     assert len(api.prompts[2].split()) > len(api.prompts[0].split())
 
 
+def test_a_step_sweep_says_which_prompts_run_past_the_servers_step(s, monkeypatch):
+    lines: list = []
+    monkeypatch.setenv("PREFILL_STEP_SIZE", "32")
+    doc = B.bench(_Api(s), "tiny", sweep="prefill-step", steps=(16, 64, 96), cuts=((2,),),
+                  repeat=1, log=lines.append)
+    assert doc["config"]["prefill_step"] == 32
+    said = [ln for ln in lines if "prefill step" in ln]
+    assert said == ["the server's prefill step is 32 tokens, so prompts of 64, 96 tokens run "
+                    "as more than one chunk; a server started with a larger "
+                    "server.prefill_step_size measures larger chunks"]
+    monkeypatch.delenv("PREFILL_STEP_SIZE")
+    lines.clear()
+    B.bench(_Api(s), "tiny", sweep="prefill-step", steps=(16, 64), cuts=((2,),), repeat=1,
+            log=lines.append)
+    assert not [ln for ln in lines if "prefill step" in ln]
+
+
 def test_cuts_no_split_takes_are_left_out_with_why(s):
     doc = B.bench(_Api(s), "tiny", cuts=((9,), (2,)), repeat=1)
     assert list(doc["results"]) == ["alpha,beta|2"]
@@ -177,6 +194,26 @@ def test_a_saved_bench_profile_is_the_plan_the_server_makes(s):
     plan = s.client.post("/v1/cluster/plan", headers=AUTH,
                          json={"model": "tiny", "nodes": ["alpha", "beta"]}).json()
     assert plan["profile"] == str(path) and plan["plan"]["est_token_s"] > 0
+
+
+def test_a_saved_bench_profile_fits_one_line_over_the_arms_prefill():
+    # Each arm of a step sweep is one length, so each reads as its
+    # token-weighted mean; the profile fits the line through the arms.
+    fixed, per = 2e-3, 1e-6
+
+    def arm(x):
+        node = profile.node_entry(prefill_layer_s=fixed / x + per, prefill_fixed_s=0.0,
+                                  prefill_samples=2)
+        return {"measured": {"nodes": {"alpha": {**node, "prefill_tokens": 2 * x}},
+                             "links": {}}}
+
+    doc = {"meta": {"node": "alpha", "node_id": "n1", "links": {}, "best": {}},
+           "models": [{"file": "tiny.gguf", "model_type": "llama", "n_layers": 8}],
+           "results": {f"step={x}": arm(x) for x in (256, 512, 1024, 2048)}}
+    got = B.profile_doc(doc)["nodes"]["alpha"]
+    assert got["prefill_fixed_s"] == pytest.approx(fixed)
+    assert got["prefill_layer_s"] == pytest.approx(per)
+    assert got["prefill_samples"] == 8
 
 
 # The command and its client.

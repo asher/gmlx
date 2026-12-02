@@ -20,7 +20,9 @@ that went in ``meta.restore``.
 - ``--sweep prefill-step`` runs one arm per prompt length of ``--steps``
   at one placement. A prompt no longer than the server's
   ``prefill_step_size`` is one prefill chunk, so each arm measures a chunk
-  of that size.
+  of that size; the bench says when a length is above the step the plan
+  route reports, since a chunk above it needs a server started with a
+  larger step.
 
 Each prompt starts with a fresh nonce, so no prefix cache holds it. A
 request whose stream reports an error, breaks off or times out is kept
@@ -28,7 +30,8 @@ with its error and left out of the medians. The JSON has the top level of
 ``bench/serve-bench.py``: ``meta``, ``config``, ``models`` and ``results``
 (one entry per arm). ``--save-profile`` writes the measured times as the
 model's profile (``gmlx.cluster.profile``), which the planner reads at the
-next load.
+next load: each Mac's prefill time is the line fit over the arms' stages
+(``profile.prefill_fit``), a fixed part and a part per token.
 """
 from __future__ import annotations
 
@@ -573,6 +576,13 @@ def bench(api, model: str, *, sweep: str = "cuts", cuts=(), steps=(), prompt_tok
     if not arms:
         raise BenchError("no arm of the sweep fits: " +
                          "; ".join(f"{s['cuts']}: {s['why']}" for s in skipped))
+    step = base["plan"].get("chunk")
+    over = [a.prompt_tokens for a in arms if sweep == "prefill-step" and isinstance(step, int)
+            and not isinstance(step, bool) and a.prompt_tokens > step > 0]
+    if over:
+        say(f"the server's prefill step is {step} tokens, so prompts of "
+            f"{', '.join(map(str, over))} tokens run as more than one chunk; a server started "
+            "with a larger server.prefill_step_size measures larger chunks")
     pinner = _Pinner(api, model, before, wait=restore_wait, say=say)
     results: dict = {}
     restored = None
@@ -592,18 +602,34 @@ def bench(api, model: str, *, sweep: str = "cuts", cuts=(), steps=(), prompt_tok
     config = {"model": model, "sweep": sweep, "cuts": [list(c) for c in cuts],
               "steps": [a.prompt_tokens for a in arms] if sweep == "prefill-step" else [],
               "prompt_tokens": prompt_tokens, "max_tokens": max_tokens, "repeat": repeat,
-              "split": base.get("policy")}
+              "split": base.get("policy"), "prefill_step": step}
     models = [{"name": model, "file": file, "path": base["path"],
                "identity": base.get("identity"), "model_type": base.get("model_type"),
                "n_layers": base.get("n_layers"), "cuts": base.get("cuts")}]
     return {"meta": meta, "config": config, "models": models, "results": results}
 
 
+def _prefill_points(rows) -> list:
+    """Each arm's ``(tokens, seconds)`` prefill point of one Mac: its
+    stages' mean tokens and its own line there, which lies on the line
+    of all the stages."""
+    out = []
+    for n in rows:
+        per, count = n.get("prefill_layer_s"), n.get("prefill_samples") or 0
+        tokens = n.get("prefill_tokens") or 0
+        if per is None or count <= 0 or tokens <= 0:
+            continue
+        x = tokens / count
+        out.append((x, (n.get("prefill_fixed_s") or 0.0) + per * x))
+    return out
+
+
 def profile_doc(doc: dict, *, chip: str | None = None) -> dict:
-    """The profile a bench document measured: each Mac's layer times, the
-    median over the arms, and each link's round trip and rate. ``chip``
-    names this Mac's chip."""
-    from .profile import TRANSPORT, node_entry, stamp
+    """The profile a bench document measured: each Mac's decode layer
+    time, the median over the arms; its prefill time, the line fit over
+    each arm's stages at their mean tokens (``profile.prefill_fit``); and
+    each link's round trip and rate. ``chip`` names this Mac's chip."""
+    from .profile import TRANSPORT, node_entry, prefill_fit, stamp
 
     meta, (model,) = doc["meta"], doc["models"]
     arms = [r for r in doc["results"].values() if "error" not in r and r.get("measured")]
@@ -618,11 +644,12 @@ def profile_doc(doc: dict, *, chip: str | None = None) -> dict:
     for name, rows in sorted(per_node.items()):
         row = meta["links"].get(name) or {}
         mine = name == meta["node"]
+        fixed, per = prefill_fit(_prefill_points(rows))
         nodes[name] = node_entry(
             node_id=meta.get("node_id") if mine else row.get("node_id"),
             chip=chip if mine else row.get("chip"),
             decode_layer_s=spread(n.get("decode_layer_s") for n in rows)["median"],
-            prefill_layer_s=spread(n.get("prefill_layer_s") for n in rows)["median"],
+            prefill_layer_s=per, prefill_fixed_s=fixed,
             decode_samples=sum(n.get("decode_samples") or 0 for n in rows),
             prefill_samples=sum(n.get("prefill_samples") or 0 for n in rows))
     links: dict = {}

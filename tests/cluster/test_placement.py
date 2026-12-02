@@ -425,6 +425,19 @@ def test_cluster_plan_prints_the_split_and_why(llama, paired, monkeypatch, capsy
     assert "  - split: always splits it" in out and "  - cuts pinned: 2" in out
 
 
+def test_cluster_plan_prices_the_configs_prefill_step(llama, paired, monkeypatch, capsys,
+                                                     tmp_path):
+    # As a server's start does: the config's step over the process's.
+    cfg, _rooms = paired
+    monkeypatch.setenv("PREFILL_STEP_SIZE", "1024")
+    stepped = tmp_path / "stepped.yaml"
+    stepped.write_text(json.dumps({"cluster": {"name": "alpha"},
+                                   "server": {"prefill_step_size": 4096}}))
+    for path, chunk in ((stepped, 4096), (cfg, 1024)):
+        assert cli.cmd_cluster(["plan", llama, "--json", "--config", str(path)]) == 0
+        assert json.loads(capsys.readouterr().out)["plan"]["chunk"] == chunk
+
+
 def test_cluster_plan_leaves_out_a_mac_that_is_down(llama, paired, monkeypatch, capsys):
     cfg, rooms = paired
     rooms.clear()

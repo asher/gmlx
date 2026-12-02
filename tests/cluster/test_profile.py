@@ -225,8 +225,8 @@ def test_a_split_learns_its_times_when_it_closes_and_the_next_load_plans_from_th
     assert doc["source"] == "served" and doc["file"] == "tiny.gguf" and doc["n_layers"] == 4
     ids = {"alpha": alpha.node.home.node_id(), "beta": beta.node.home.node_id()}
     for name in ("alpha", "beta"):
-        assert doc["nodes"][name] == {**got["nodes"][name], "node_id": ids[name],
-                                      "chip": "Apple M1"}
+        measured = {k: v for k, v in got["nodes"][name].items() if k != "prefill_tokens"}
+        assert doc["nodes"][name] == {**measured, "node_id": ids[name], "chip": "Apple M1"}
     assert doc["links"] == got["links"]
     # The next load reads it: every Mac has a time, gamma's from its chip.
     plan = alpha.acquire(gguf[0], ALWAYS).split.plan

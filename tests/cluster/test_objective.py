@@ -1,7 +1,10 @@
 """What a split's times choose its cuts for: the least decode token time,
 the least prefill chunk time, or their weighted sum; a profile without
 prefill times planning for decode; a Mac without neural accelerators
-taking less of the prefill; the settings that choose. CPU only."""
+taking less of the prefill; a prefill chunk priced from a fixed part and
+a part per token, fit over the stages a split measured; the settings
+that choose, and the chunk a plan outside the server reads from the
+config. CPU only."""
 from __future__ import annotations
 
 import pytest
@@ -101,6 +104,103 @@ def test_a_mac_without_neural_accelerators_takes_less_of_the_prefill():
     assert set(chips.prefill_s) == {"alpha", "beta"}
     assert _plan(chips, offers, objective="decode").cuts == (6,)
     assert _plan(chips, offers, objective="prefill").cuts == (2,)
+
+
+def _split_of_stages(cut: int, stages):
+    """A split of the eight layers over alpha and beta at ``cut`` whose
+    hop recorded ``stages``: ``(phase, tokens, alpha's and beta's seconds
+    per layer)``."""
+    from types import SimpleNamespace
+
+    from gmlx.cluster import ledger as L
+
+    led = L.HopLedger("beta", cut, 8)
+    for phase, tokens, a, b in stages:
+        led.record(phase, L.Stage(local_us=a * cut * 1e6, serialize_us=0, rtt_us=0,
+                                  follower_queue_us=0, follower_compute_us=b * (8 - cut) * 1e6,
+                                  wire_us=0, deserialize_us=0, bytes_out=0, bytes_in=0,
+                                  tokens=tokens))
+    hop = SimpleNamespace(ledger=led, peer="beta", start=cut, end=8)
+    return SimpleNamespace(hops=[hop], plan=SimpleNamespace(nodes=("alpha", "beta")),
+                           head_layers=0.0)
+
+
+# A prefill stage costs alpha far more than beta whatever its tokens, and
+# far less per token: per 2048-token chunk alpha is the faster.
+FIXED = {"alpha": 2e-3, "beta": 1e-5}
+PER = {"alpha": 1e-6, "beta": 3e-6}
+
+
+def _prefill_stages(tokens):
+    return [("prefill", t, FIXED["alpha"] + PER["alpha"] * t, FIXED["beta"] + PER["beta"] * t)
+            for t in tokens]
+
+
+def test_a_prefill_chunk_is_priced_from_a_line_fit_over_short_and_long_stages():
+    # Mostly short prompts: per token alone, alpha's fixed cost would read
+    # as the slower prefill.
+    stages = [("decode", 1, 2e-3, 2e-3)] * 3 + _prefill_stages((16, 24, 32, 32, 48, 64, 64,
+                                                                2048))
+    got = profile.measure(_split_of_stages(4, stages))
+    for name in ("alpha", "beta"):
+        n = got["nodes"][name]
+        assert n["prefill_fixed_s"] == pytest.approx(FIXED[name])
+        assert n["prefill_layer_s"] == pytest.approx(PER[name])
+        assert (n["prefill_samples"], n["prefill_tokens"]) == (8, 2328)
+    doc = {"nodes": {}, "links": {}}
+    assert profile.merge(doc, got, ids={}, chips={}, keep=64)
+    measured = profile.planner_profile(doc, OFFERS, COSTS, 2048)
+    true = Profile(layer_s={"alpha": 2e-3, "beta": 2e-3}, prefill_s=PER, prefill_fixed_s=FIXED)
+    plan = _plan(measured, objective="prefill")
+    assert plan.cuts == _plan(true, objective="prefill").cuts == (6,)
+    chunk = {n: FIXED[n] + 2048 * PER[n] for n in FIXED}
+    assert plan.est_prefill_s == pytest.approx(6 * chunk["alpha"] + 2 * chunk["beta"])
+    # Too narrow a token range reads the token-weighted mean.
+    narrow = profile.measure(_split_of_stages(4, _prefill_stages((32, 48, 64, 100))))
+    a = narrow["nodes"]["alpha"]
+    assert a["prefill_fixed_s"] == 0.0
+    assert a["prefill_layer_s"] == pytest.approx(
+        (4 * FIXED["alpha"] + PER["alpha"] * 244) / 244)
+
+
+def test_a_profile_saved_without_the_fixed_part_loads_and_plans(tmp_path):
+    from gmlx.cluster.pairing import ClusterHome
+
+    home, ident = ClusterHome(tmp_path / "c"), "ab" * 32
+    old = {name: {"node_id": None, "chip": None, "decode_layer_s": TIMED.layer_s[name],
+                  "prefill_layer_s": TIMED.prefill_s[name], "decode_samples": 3,
+                  "prefill_samples": 3} for name in ("alpha", "beta")}
+    profile.save(home, ident, {"file": "tiny.gguf", "model_type": "llama", "n_layers": 8,
+                               "updated": 1.5, "source": "served", "best": {}, "nodes": old,
+                               "links": {}})
+    doc = profile.load(home, ident)
+    assert doc["nodes"]["alpha"]["prefill_fixed_s"] is None
+    got = profile.planner_profile(doc, OFFERS, COSTS, 2048)
+    assert got.prefill_fixed_s == {"alpha": 0.0, "beta": 0.0}
+    plan = _plan(got, objective="prefill")
+    assert plan.cuts == (2,)
+    assert plan.est_prefill_s == pytest.approx(2048 * (2 * 4e-5 + 6 * 1e-5))
+    # A new fixed part folds into the old time as if it had been 0.
+    new = {"nodes": {"alpha": profile.node_entry(prefill_layer_s=4e-5, prefill_fixed_s=1e-3,
+                                                 prefill_samples=1)}, "links": {}}
+    assert profile.merge(doc, new, ids={}, chips={}, keep=64)
+    assert doc["nodes"]["alpha"]["prefill_fixed_s"] == pytest.approx(1e-3 / 4)
+
+
+def test_the_chip_estimates_scale_by_a_measured_chunk_with_its_fixed_part():
+    offers = [Offer("alpha", int(6.5 * GB), local=True, chip="Apple M4 Max"),
+              Offer("beta", int(6.5 * GB), chip="Apple M5 Pro")]
+    est = prior.layer_times(offers, COSTS)
+    doc = {"nodes": {"alpha": profile.node_entry(decode_layer_s=2e-3,
+                                                 prefill_layer_s=est["alpha"][1],
+                                                 prefill_fixed_s=512 * est["alpha"][1])},
+           "links": {}}
+    # A 512-token chunk of alpha takes twice its estimate, a 2048-token
+    # one a quarter more; beta is filled at the same ratio.
+    for chunk, ratio in ((512, 2.0), (2048, 1.25)):
+        got = profile.planner_profile(doc, offers, COSTS, chunk)
+        assert got.prefill_s["beta"] == pytest.approx(ratio * est["beta"][1])
+        assert got.prefill_fixed_s == {"alpha": 512 * est["alpha"][1]}
 
 
 def test_an_objective_or_weight_out_of_range_is_refused():

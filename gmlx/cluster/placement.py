@@ -121,14 +121,16 @@ class Pins:
 @dataclass(frozen=True)
 class Profile:
     """Times by node name: seconds per layer per decode token
-    (``layer_s``), seconds per layer per prefill token (``prefill_s``),
-    and the round trip of one hop to the node. ``source`` names where
-    they came from, for the plan's reason."""
+    (``layer_s``), seconds per layer per prefill token (``prefill_s``)
+    and per prefill chunk whatever its tokens (``prefill_fixed_s``, 0 when
+    absent), and the round trip of one hop to the node. ``source`` names
+    where they came from, for the plan's reason."""
 
     layer_s: Mapping[str, float] = field(default_factory=dict)
     hop_s: Mapping[str, float] = field(default_factory=dict)
     source: str = "profile"
     prefill_s: Mapping[str, float] = field(default_factory=dict)
+    prefill_fixed_s: Mapping[str, float] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -260,7 +262,8 @@ class _Pricer:
         if phase == "decode":
             per = [float(p.layer_s[o.name]) for o in order]
         else:
-            per = [float(p.prefill_s[o.name]) * self.chunk for o in order]
+            per = [float(p.prefill_fixed_s.get(o.name, 0.0))
+                   + float(p.prefill_s[o.name]) * self.chunk for o in order]
         return per, [float(p.hop_s.get(o.name, 0.0)) for o in order]
 
     def times(self, order: Sequence[Offer], phase: str | None = None):
@@ -279,6 +282,9 @@ class _Pricer:
         (dp, dh), (pp, ph) = self._phase(order, "decode"), self._phase(order, "prefill")
         d0, p0 = dp[0] * self.n, pp[0] * self.n
         if d0 <= 0 or p0 <= 0:
+            # Only a Profile made by hand gets here: planner_profile's
+            # times are all above 0 (load, measure and the estimates drop
+            # the rest).
             return self.times(order, "decode")
         w = self.weight
         mix = [((1 - w) * a / d0 + w * b / p0) * _SCALE for a, b in zip(dp, pp)]
@@ -799,28 +805,38 @@ def plan_priced(priced: Priced, offers: Sequence[Offer], *, policy: str = "auto"
                       policy=policy, pins=pins, profile=profile, short=short, **objective)
 
 
-def prefill_chunk(env: Mapping | None = None) -> int:
-    """The prefill chunk a plan prices: ``PREFILL_STEP_SIZE`` from ``env``
-    or the process, else the server's default step."""
+def _step(raw) -> int | None:
+    raw = str(raw if raw is not None else "").strip()
+    return int(raw) if raw.isdigit() and int(raw) > 0 else None
+
+
+def prefill_chunk(env: Mapping | None = None, step: int | None = None) -> int:
+    """The prefill chunk a plan prices: ``PREFILL_STEP_SIZE`` from ``env``,
+    else the config's ``server.prefill_step_size`` (``step``), which a
+    server's start puts over the process's, else the process's, else the
+    server's default step."""
     import os
 
-    for src in (env or {}, os.environ):
-        raw = str(src.get("PREFILL_STEP_SIZE") or "").strip()
-        if raw.isdigit() and int(raw) > 0:
-            return int(raw)
+    for raw in ((env or {}).get("PREFILL_STEP_SIZE"), step,
+                os.environ.get("PREFILL_STEP_SIZE")):
+        got = _step(raw)
+        if got is not None:
+            return got
     return CHUNK
 
 
-def objective_of(setting, ccfg, env: Mapping | None = None) -> dict:
+def objective_of(setting, ccfg, env: Mapping | None = None, step: int | None = None) -> dict:
     """The ``objective``, ``prefill_weight`` and ``chunk`` a plan takes: a
-    model's ``cluster`` setting over the ``cluster`` block's."""
+    model's ``cluster`` setting over the ``cluster`` block's. ``step`` is
+    the config's ``server.prefill_step_size``, for a plan made outside the
+    server (:func:`prefill_chunk`)."""
     objective = getattr(setting, "optimize", None) or getattr(ccfg, "optimize", None)
     weight = getattr(setting, "prefill_weight", None)
     if weight is None:
         weight = getattr(ccfg, "prefill_weight", None)
     return {"objective": objective or "balanced",
             "prefill_weight": PREFILL_WEIGHT if weight is None else float(weight),
-            "chunk": prefill_chunk(env)}
+            "chunk": prefill_chunk(env, step)}
 
 
 def plan_for(gguf_path: str, offers: Sequence[Offer], *, ctx: int | None = None,

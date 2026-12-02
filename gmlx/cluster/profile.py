@@ -11,9 +11,10 @@ its ledgers measured into it when it closes (:func:`learn`), and
   ``updated`` (seconds since the epoch) and ``source``;
 - ``nodes``: by Mac name, its ``node_id`` and ``chip``, and per phase
   ``decode_layer_s`` (seconds per layer per decode step),
-  ``prefill_layer_s`` (seconds per layer per prefill token) and the
-  stages each was measured from (``decode_samples``,
-  ``prefill_samples``);
+  ``prefill_layer_s`` (seconds per layer per prefill token),
+  ``prefill_fixed_s`` (seconds per layer per prefill stage, whatever its
+  tokens; absent reads as 0) and the stages each was measured from
+  (``decode_samples``, ``prefill_samples``);
 - ``links``: by Mac name and transport, ``rtt_s`` (a small frame's round
   trip on the wire), ``bytes_per_s`` (the rate of a large one) and
   ``samples``;
@@ -55,6 +56,7 @@ TRANSPORT = "tcp"
 _IDENTITY = re.compile(r"[0-9a-f]{64}")
 _NODE_TIMES = ("decode_layer_s", "prefill_layer_s")
 _NODE_COUNTS = ("decode_samples", "prefill_samples")
+_FIXED = "prefill_fixed_s"
 _LINK_TIMES = ("rtt_s", "bytes_per_s")
 
 __all__ = ["TRANSPORT", "VERSION", "head_layers", "learn", "load", "measure", "merge",
@@ -82,16 +84,16 @@ _MOST_S = 60.0
 _MOST_RATE = 1e13
 
 
-def _num(v, most: float = _MOST_S) -> float | None:
-    """A time or a rate: a finite number above 0 and at most ``most``,
-    else None."""
+def _num(v, most: float = _MOST_S, *, zero: bool = False) -> float | None:
+    """A time or a rate: a finite number above 0 (or 0 with ``zero``) and
+    at most ``most``, else None."""
     if isinstance(v, bool) or not isinstance(v, (int, float)):
         return None
     try:
         v = float(v)
     except OverflowError:
         return None
-    return v if math.isfinite(v) and 0 < v <= most else None
+    return v if math.isfinite(v) and (0 < v or zero and v == 0) and v <= most else None
 
 
 def _count(v) -> int:
@@ -112,6 +114,7 @@ def _clean_node(raw) -> dict | None:
                  "chip": (peer_text(chip) or None) if chip is not None else None}
     for k in _NODE_TIMES:
         out[k] = _num(raw.get(k))
+    out[_FIXED] = _num(raw.get(_FIXED), zero=True)
     for k in _NODE_COUNTS:
         out[k] = _count(raw.get(k))
     return out
@@ -213,11 +216,11 @@ def save(home, identity: str, doc: dict) -> Path:
 
 
 def node_entry(*, node_id=None, chip=None, decode_layer_s=None, prefill_layer_s=None,
-               decode_samples=0, prefill_samples=0) -> dict:
+               prefill_fixed_s=None, decode_samples=0, prefill_samples=0) -> dict:
     """One Mac's entry of ``nodes``."""
     return {"node_id": node_id, "chip": chip, "decode_layer_s": decode_layer_s,
-            "prefill_layer_s": prefill_layer_s, "decode_samples": int(decode_samples),
-            "prefill_samples": int(prefill_samples)}
+            "prefill_layer_s": prefill_layer_s, _FIXED: prefill_fixed_s,
+            "decode_samples": int(decode_samples), "prefill_samples": int(prefill_samples)}
 
 
 # What a split's stage ledgers say.
@@ -227,18 +230,50 @@ def _median(values) -> float | None:
     return statistics.median(vals) if vals else None
 
 
+# A prefill fit needs this many stages, the largest of at least this many
+# times the smallest's tokens; else it reads the token-weighted mean.
+FIT_STAGES = 3
+FIT_SPAN = 4.0
+
+
+def prefill_fit(points) -> tuple:
+    """``(fixed, per_token)`` seconds of a prefill stage from ``(tokens,
+    seconds)`` points: the least-squares line ``fixed + per_token *
+    tokens``. Too few points or too narrow a token range, or a line with a
+    term below 0, takes fixed 0 and the token-weighted mean (the seconds
+    over the tokens). ``(None, None)`` without points."""
+    pts = [(float(x), float(y)) for x, y in points if x > 0 and y > 0]
+    if not pts:
+        return None, None
+    xs = [x for x, _ in pts]
+    mean = sum(y for _, y in pts) / sum(xs)
+    if len(pts) < FIT_STAGES or max(xs) < FIT_SPAN * min(xs):
+        return 0.0, mean
+    mx, my = sum(xs) / len(pts), sum(y for _, y in pts) / len(pts)
+    sxx = sum((x - mx) ** 2 for x in xs)
+    per = sum((x - mx) * (y - my) for x, y in pts) / sxx
+    fixed = my - per * mx
+    if per <= 0 or fixed < 0:
+        return 0.0, mean
+    return fixed, per
+
+
 def _node_times(ledger, pick, layers: int, head: float = 0.0, since: int = 0) -> dict:
-    """Seconds per layer per decode step and per prefill token of the
-    layers whose time ``pick`` reads from each stage recorded after stage
-    number ``since``; a decode step's time also holds ``head`` layers'
-    worth of the head."""
+    """Seconds per layer per decode step, and per prefill stage as a fixed
+    part and a part per token (:func:`prefill_fit`), of the layers whose
+    time ``pick`` reads from each stage recorded after stage number
+    ``since``; a decode step's time also holds ``head`` layers' worth of
+    the head. ``prefill_tokens`` is the prefill stages' tokens."""
     layers = max(1, int(layers))
     dec = [pick(s) / (layers + head) / 1e6 for s in ledger.stages("decode", since)
            if pick(s) > 0]
-    pre = [pick(s) / layers / s.tokens / 1e6 for s in ledger.stages("prefill", since)
+    pre = [(s.tokens, pick(s) / layers / 1e6) for s in ledger.stages("prefill", since)
            if pick(s) > 0 and s.tokens > 0]
-    return node_entry(decode_layer_s=_median(dec), prefill_layer_s=_median(pre),
-                      decode_samples=len(dec), prefill_samples=len(pre))
+    fixed, per = prefill_fit(pre)
+    out = node_entry(decode_layer_s=_median(dec), prefill_layer_s=per, prefill_fixed_s=fixed,
+                     decode_samples=len(dec), prefill_samples=len(pre))
+    out["prefill_tokens"] = sum(x for x, _ in pre)
+    return out
 
 
 def _link_times(ledger, since: int = 0) -> dict:
@@ -321,6 +356,12 @@ def merge(doc: dict, got: dict, *, ids: dict, chips: dict, keep: int) -> bool:
             links.pop(name, None)
         out = dict(old, node_id=nid or old.get("node_id"),
                    chip=chips.get(name) or old.get("chip"))
+        # A prefill time saved without its fixed part has a fixed part of 0.
+        was = old.get(_FIXED)
+        if was is None and old.get("prefill_layer_s") is not None:
+            was = 0.0
+        out[_FIXED], _ = _fold(was, old.get("prefill_samples") or 0, new.get(_FIXED),
+                               new.get("prefill_samples") or 0, keep)
         for t, n in zip(_NODE_TIMES, _NODE_COUNTS):
             out[t], out[n] = _fold(old.get(t), old.get(n) or 0, new.get(t), new.get(n) or 0,
                                    keep)
@@ -367,25 +408,28 @@ def _covers(entry: dict | None, offer) -> bool:
     return not theirs or not offer.node_id or theirs == offer.node_id
 
 
-def planner_profile(doc: dict | None, offers, costs=None):
+def planner_profile(doc: dict | None, offers, costs=None, chunk: int | None = None):
     """The planner's :class:`gmlx.cluster.placement.Profile` of the Macs
     of ``offers``: each Mac the saved profile ``doc`` covers by its decode
     and prefill layer times, and its link's round trip as its hop. With
     ``costs`` (the model's LayerCosts), a phase the profile times for some
     Macs fills the rest from their chips' estimates
     (:func:`gmlx.cluster.prior.layer_times`) times the median of the timed
-    Macs' measured over estimated time, and a Mac filled for decode takes
-    the covered peers' median hop. A phase it times for no Mac stays
+    Macs' measured over estimated time, a prefill time priced as one
+    ``chunk``-token chunk (the planner's default chunk when None), and a
+    Mac filled for decode takes the covered peers' median hop. A phase it times for no Mac stays
     untimed, since nothing scales its estimates to the measured ones. With
     no Mac covered, the estimates alone are read, and only when the Macs'
     chips differ by name. Estimates that fail to compute are left out,
     with one line. None when neither gives a time."""
     from . import prior
-    from .placement import Profile
+    from .placement import CHUNK, Profile
 
     offers = list(offers)
+    chunk = max(1, int(chunk or CHUNK))
     layer_s: dict = {}
     prefill_s: dict = {}
+    fixed_s: dict = {}
     hop_s: dict = {}
     for o in offers if doc else ():
         entry = doc["nodes"].get(o.name)
@@ -394,6 +438,7 @@ def planner_profile(doc: dict | None, offers, costs=None):
         layer_s[o.name] = entry["decode_layer_s"]
         if entry.get("prefill_layer_s") is not None:
             prefill_s[o.name] = entry["prefill_layer_s"]
+            fixed_s[o.name] = entry.get(_FIXED) or 0.0
         link = (doc["links"].get(o.name) or {}).get(TRANSPORT) or {}
         if not o.local and link.get("rtt_s") is not None:
             hop_s[o.name] = link["rtt_s"]
@@ -411,7 +456,10 @@ def planner_profile(doc: dict | None, offers, costs=None):
         for i, got in enumerate((layer_s, prefill_s)):
             if covered and not got:
                 continue
-            scale = statistics.median(got[n] / est[n][i] for n in got) if got else 1.0
+            # A prefill time is a chunk's: its fixed part and its tokens.
+            scale = statistics.median(
+                (got[n] + (fixed_s[n] / chunk if i else 0.0)) / est[n][i]
+                for n in got) if got else 1.0
             for o in offers:
                 if o.name not in got:
                     got[o.name] = est[o.name][i] * scale
@@ -421,8 +469,8 @@ def planner_profile(doc: dict | None, offers, costs=None):
                 hop_s[o.name] = hop
         if filled:
             source = "profile and the chip estimates" if covered else "chip estimates"
-    return Profile(layer_s=layer_s, hop_s=hop_s, source=source,
-                   prefill_s=prefill_s) if layer_s else None
+    return Profile(layer_s=layer_s, hop_s=hop_s, source=source, prefill_s=prefill_s,
+                   prefill_fixed_s=fixed_s) if layer_s else None
 
 
 _PRIOR_SAID: set = set()

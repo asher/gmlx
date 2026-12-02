@@ -1147,10 +1147,13 @@ prices a split coordinator's capacity table.
 - The objective (`objective`, `prefill_weight`, `chunk`; the
   `optimize` and `prefill_weight` settings through `objective_of`, a
   model's over the `cluster` block's, and `chunk` from
-  `PREFILL_STEP_SIZE` in the build's env or the process, else 2048) says
-  what the times are summed for. `decode`: a decode token, each layer's
-  `layer_s` and each hop's round trip. `prefill`: a prefill chunk, each
-  layer's `prefill_s` times `chunk` and each hop's round trip.
+  `PREFILL_STEP_SIZE` in the build's env, else the config's
+  `server.prefill_step_size` when planned outside the server (`gmlx
+  cluster plan`; a server's start puts it over the process's), else the
+  process's, else 2048) says what the times are summed for. `decode`: a
+  decode token, each layer's `layer_s` and each hop's round trip.
+  `prefill`: a prefill chunk, each layer's `prefill_fixed_s` plus its
+  `prefill_s` times `chunk`, and each hop's round trip.
   `balanced`: `1 - prefill_weight` times the decode sum over its value
   with every layer on this Mac, plus `prefill_weight` times the prefill
   sum over its own, in integer units of 1e-12, so neither phase's scale
@@ -1176,7 +1179,9 @@ A profile is `profiles/<identity>.json` in the cluster folder, one per
 GGUF identity, written whole through a temporary file with sorted keys.
 `nodes` holds by Mac name its `node_id`, `chip`, `decode_layer_s`
 (seconds per layer per decode step), `prefill_layer_s` (seconds per layer
-per prefill token) and the stages each came from; `links` holds by Mac
+per prefill token), `prefill_fixed_s` (seconds per layer per prefill
+stage whatever its tokens; a profile without it reads 0) and the stages
+each came from; `links` holds by Mac
 name and transport `rtt_s`, `bytes_per_s` and `samples`; `best` holds the
 arms a bench found fastest, which the planner does not read.
 
@@ -1184,12 +1189,14 @@ arms a bench found fastest, which the planner does not read.
   `version` or for another `identity`, and logs each such file once per
   change. A field of the wrong kind is dropped; a time is a finite number
   above zero.
-- `planner_profile(doc, offers, costs)` covers a Mac whose entry has a
-  decode time and whose `node_id` matches the offer's, or where either
-  side names none, and reads its prefill time beside it. Each peer's hop
-  is its link's `rtt_s`. With the model's `LayerCosts`, a phase timed for
-  some Macs fills the rest with their chips' estimates times the median,
-  over the timed Macs, of measured over estimated time, and a Mac filled
+- `planner_profile(doc, offers, costs, chunk)` covers a Mac whose entry
+  has a decode time and whose `node_id` matches the offer's, or where
+  either side names none, and reads its prefill times beside it. Each
+  peer's hop is its link's `rtt_s`. With the model's `LayerCosts`, a
+  phase timed for some Macs fills the rest with their chips' estimates
+  times the median, over the timed Macs, of measured over estimated time
+  (for prefill, a `chunk`-token chunk's: the fixed part plus the tokens'),
+  and a Mac filled
   for decode takes the median hop of the covered peers. A phase the
   profile times for no Mac stays untimed (nothing scales its estimates),
   so a profile without prefill times plans for decode. With no Mac
@@ -1231,8 +1238,15 @@ arms a bench found fastest, which the planner does not read.
   layers plus `Split.head_layers`: `head_step_bytes` over the mean step
   bytes of this Mac's layers (`head_layers(costs, end)`), which
   `Prepared.install` sets. The embedding's row lookup and sampling stay
-  in it. A decode time is per step; a prefill time is per token. A
-  link's `rtt_s` is the median decode `wire_us`, and its rate the
+  in it. A decode time is the median per step. A prefill time is a line
+  over the prefill stages, `prefill_fixed_s` plus `prefill_layer_s` per
+  token, fit by least squares (`prefill_fit`); with fewer than
+  `FIT_STAGES` (3) stages, the largest under `FIT_SPAN` (4) times the
+  smallest's tokens, or a term of the line below 0, it is fixed 0 and the
+  token-weighted mean (the stages' time over their tokens). A stage's
+  fixed cost spread over a short stage's few tokens would otherwise read
+  as a slow per-token rate. A link's `rtt_s` is the median decode
+  `wire_us`, and its rate the
   prefill bytes over the wire time past it. `measure(split, since)`
   reads only the stages numbered after `since`. `GET
   /v1/cluster/ledger` answers it as each split's `measured`.
@@ -1242,7 +1256,8 @@ arms a bench found fastest, which the planner does not read.
   saved profile (`profile.learn`, under one lock, through `merge`): by
   Mac name, each time a mean weighted by stages, the saved side weighing
   at most `HopLedger.KEEP` stages so the profile follows the Macs as they
-  run now; a Mac whose saved node id is another's starts over; node ids
+  run now (a saved prefill time without `prefill_fixed_s` folds as fixed
+  0); a Mac whose saved node id is another's starts over; node ids
   come from this Mac's and the peer records, chips from the offers the
   split was planned over; a Mac whose node id changed loses its links
   too. A split that measured no stage writes nothing; a profile that
@@ -1271,7 +1286,12 @@ arms a bench found fastest, which the planner does not read.
   from the planner's. At the end the file's old pin is put back with
   `expect`: `meta.restore` is `done`, `changed` (another client's pin is
   left) or `busy` (the line gives the command); the command exits 1
-  unless `done`. `--save-profile` writes the median over the arms, and
+  unless `done`. A prefill-step sweep says when a prompt length is above
+  the server's step (the plan route's `chunk`), as such a prompt runs as
+  more than one chunk. `--save-profile` writes each Mac's decode time
+  as the median over the arms and its prefill time as the line fit over
+  one point per arm (the arm's stages' mean tokens and its own line
+  there), and
   refuses a server whose node id is not this Mac's; `--out` is written
   either way. Its JSON has the top level of `bench/serve-bench.py`.
 

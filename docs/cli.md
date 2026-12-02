@@ -1874,9 +1874,12 @@ which it does not count, and the timed ones. A request whose stream
 fails is kept in the results with its error and left out of the medians.
 It prints each arm's time to the first token, prefill and decode rates,
 and puts back the pin the model had. Run it while nothing else uses the
-model. It exits with status 1 when the old pin could not be put back
-(the printed command does it) or the profile could not be saved; the
-`--out` file is written either way.
+model. A prefill-step sweep measures chunks up to the server's
+`prefill_step_size` and says when a prompt length is above it; measuring
+larger chunks needs a server started with a larger
+`server.prefill_step_size`. It exits with status 1 when the old pin could
+not be put back (the printed command does it) or the profile could not be
+saved; the `--out` file is written either way.
 
 | Flag | Default | Meaning |
 |------|---------|---------|

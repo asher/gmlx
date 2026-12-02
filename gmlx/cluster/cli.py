@@ -664,12 +664,13 @@ def check_pinned_nodes(pins, me: str, peers) -> list:
 
 
 def plan_doc(model: str, path: str, setting, ccfg, home, *, ctx=None, width=None,
-             nodes=None, cuts=None, flags=("--nodes", "--cuts")) -> dict:
+             nodes=None, cuts=None, flags=("--nodes", "--cuts"), step=None) -> dict:
     """The plan of the GGUF at ``path`` (named ``model``), with its facts,
     its identity, the saved profile it read (``gmlx.cluster.profile``), the
-    state of each paired Mac it reached and the Macs it left out.
-    Raises PinError for a malformed pin, and ClusterError, PairingError or
-    ValueError when the model cannot be planned."""
+    state of each paired Mac it reached and the Macs it left out. ``step``
+    is the config's ``server.prefill_step_size`` when planned outside the
+    server. Raises PinError for a malformed pin, and ClusterError,
+    PairingError or ValueError when the model cannot be planned."""
     from . import placement
     from . import profile as profiles
     from .identity import chip, file_identity, gpu_cores
@@ -696,9 +697,10 @@ def plan_doc(model: str, path: str, setting, ccfg, home, *, ctx=None, width=None
     identity = file_identity(path)
     saved = profiles.load(home, identity)
     priced = placement.price_for(path, ctx=ctx, width=width)
-    timed = profiles.planner_profile(saved, offers, priced.costs)
+    objective = placement.objective_of(setting, ccfg, step=step)
+    timed = profiles.planner_profile(saved, offers, priced.costs, objective["chunk"])
     plan = placement.plan_priced(priced, offers, policy=policy, pins=pins, profile=timed,
-                                 **placement.objective_of(setting, ccfg))
+                                 **objective)
     return {"model": model, **priced.facts, "path": path, "identity": identity,
             "profile": str(profiles.path_for(home, identity)) if saved else None,
             "profile_unused": _unused(saved, timed, plan),
@@ -789,7 +791,8 @@ def _cmd_plan(argv, prog: str) -> int:
         return 1
     try:
         doc = plan_doc(a.model, path, setting, ccfg, ClusterHome(), ctx=a.ctx,
-                       width=a.width, nodes=a.nodes, cuts=a.cuts)
+                       width=a.width, nodes=a.nodes, cuts=a.cuts,
+                       step=getattr(_cfg, "prefill_step_size", None))
     except PinError as e:
         print(f"error: {e}", file=sys.stderr)
         return 2
@@ -877,7 +880,9 @@ def _cmd_bench(argv, prog: str) -> int:
     ap.add_argument("--steps", default=None, metavar="LIST",
                     help="The prompt tokens of each arm of --sweep prefill-step (default: "
                          f"{','.join(map(str, DEFAULT_STEPS))}). A prompt no longer than the "
-                         "server's prefill_step_size is one prefill chunk.")
+                         "server's prefill_step_size is one prefill chunk; measuring chunks "
+                         "above it needs a server started with a larger "
+                         "server.prefill_step_size.")
     ap.add_argument("--prompt-tokens", type=int, default=512, metavar="N",
                     help="About how many tokens each prompt of a cut sweep has (default: 512).")
     ap.add_argument("--max-tokens", type=int, default=64, metavar="N",
