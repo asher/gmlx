@@ -177,6 +177,31 @@ def test_an_explicit_drafter_keeps_the_model_on_one_mac(macs, short, caplog):
             "keeps it on one Mac") in caplog.text
 
 
+@pytest.mark.parametrize("split", ["auto", "always"])
+def test_a_decision_model_stays_on_one_mac(macs, short, tmp_path, caplog, split):
+    """A d1 decision model's forward runs every layer itself, outside the
+    trunk a split installs: under auto it loads here with one line saying
+    why, under always its load is refused with the reason."""
+    from tests.lfm3_header import write_lfm3_header
+
+    m = macs
+    caplog.set_level(logging.INFO)
+    path = write_lfm3_header(tmp_path / "d1.gguf", templates=("systemone",), causal=False,
+                             decision="lfm3-d1")
+    why = "a decision model runs its decision forward on one Mac"
+    spec = Spec(cluster=ModelClusterCfg(split=split))
+    if split == "always":
+        with pytest.raises(ClusterRefusal, match=f"^cluster: always cannot split d1.gguf: {why}$"):
+            m.alpha.acquire(path, spec)
+        assert m.alpha.loads == []
+        return
+    entry = m.alpha.acquire(path, spec)
+    assert entry.split is None and segments(m.beta) == [] and m.alpha.loads[-1].path == path
+    lines = [r.getMessage() for r in caplog.records if "is not split" in r.getMessage()]
+    assert lines == [f"cluster: d1.gguf is not split ({why}); it loads as it does without a "
+                     "cluster"]
+
+
 @pytest.fixture
 def mmproj(tmp_path):
     path = tmp_path / "mmproj-tiny.gguf"

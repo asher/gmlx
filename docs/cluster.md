@@ -201,9 +201,9 @@ layers. These GGUF architectures split: `deepseek2`, `deepseek4`,
 `nemotron_h_moe`, `phi3`, `qwen2`, `qwen2moe`, `qwen3`, `qwen3moe`,
 `qwen35`, `qwen35moe`, `qwen3next`, `qwen3vl`, `qwen3vlmoe`, `seed_oss`
 and `smollm3`. A split DeepSeek-V4, Hy4 or Hy4-flash model runs text
-only. A model of another architecture loads here as it does with no Mac
-paired, and one line says why; under `always` its load is refused with
-the reason.
+only, and an LFM3 decision model is not split. A model of another
+architecture loads here as it does with no Mac paired, and one line says
+why; under `always` its load is refused with the reason.
 
 Each paired Mac reads its own copy of the GGUF. It looks for the file by
 name in its `push_dir`, its `model_dirs` and the folder of each model in

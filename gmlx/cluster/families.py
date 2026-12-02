@@ -274,6 +274,11 @@ class _Lfm3Loop(_HybridLoop):
     """Short conv, sliding and full attention layers. A wide prefill chunk
     evaluates each layer as it ends, as the trunk does."""
 
+    def check(self, owner):
+        super().check(owner)
+        if self.trunk_of(owner).args.decision:
+            raise ClusterRefusal("a decision model runs its decision forward on one Mac")
+
     def begin(self, trunk, inputs, cache, kw):
         if trunk.args.decision:
             from gmlx.load.decision import DecisionModelOnly
