@@ -105,10 +105,10 @@ def _node_name(text: str | None, flag: str) -> str | None:
     return name
 
 
-def _add_config(ap) -> None:
+def _add_config(ap, help: str | None = None) -> None:
     ap.add_argument("--config", default=None, metavar="FILE",
-                    help="Config whose cluster block to use (default: the bare-start "
-                         "search path).")
+                    help=help or "Config whose cluster block to use (default: the "
+                                 "bare-start search path).")
 
 
 # status
@@ -672,7 +672,7 @@ def plan_doc(model: str, path: str, setting, ccfg, home, *, ctx=None, width=None
     ValueError when the model cannot be planned."""
     from . import placement
     from . import profile as profiles
-    from .identity import chip, gguf_identity, gpu_cores
+    from .identity import chip, file_identity, gpu_cores
 
     pins, forced = plan_pins(nodes, cuts, setting, flags=flags)
     policy = forced or (setting.split if setting is not None and setting.split else
@@ -693,10 +693,7 @@ def plan_doc(model: str, path: str, setting, ccfg, home, *, ctx=None, width=None
                            (f"down ({r['detail']})" if not r["up"] else "it reports no RAM"))
         else:
             offers.append(offer)
-    try:
-        identity = gguf_identity(path)
-    except (OSError, ValueError):
-        identity = None
+    identity = file_identity(path)
     saved = profiles.load(home, identity)
     priced = placement.price_for(path, ctx=ctx, width=width)
     timed = profiles.planner_profile(saved, offers, priced.costs)
@@ -704,7 +701,23 @@ def plan_doc(model: str, path: str, setting, ccfg, home, *, ctx=None, width=None
                                  **placement.objective_of(setting, ccfg))
     return {"model": model, **priced.facts, "path": path, "identity": identity,
             "profile": str(profiles.path_for(home, identity)) if saved else None,
+            "profile_unused": _unused(saved, timed, plan),
             "policy": policy, "plan": plan.to_json(), "peers": rows, "skipped": skipped}
+
+
+def _unused(saved, timed, plan) -> str | None:
+    """Why the plan did not read the saved profile, or None."""
+    from .placement import KIND_SPLIT
+
+    if saved is None:
+        return None
+    if timed is None or timed.source == "chip estimates":
+        return "it times none of these Macs by their node ids"
+    if plan.kind != KIND_SPLIT:
+        return "the model stays on this Mac"
+    if plan.est_token_s is None:
+        return "it does not time every Mac a split here could use"
+    return None
 
 
 def _print_plan(doc: dict) -> None:
@@ -731,7 +744,8 @@ def _print_plan(doc: dict) -> None:
     if plan["est_token_s"] is not None:
         print(f"estimated token time {plan['est_token_s'] * 1e3:.1f} ms")
     if doc.get("profile"):
-        print(f"profile {doc['profile']}")
+        unused = doc.get("profile_unused")
+        print(f"profile {doc['profile']}" + (f" (not used: {unused})" if unused else ""))
     print("why:")
     for line in doc["skipped"] + plan["reasons"]:
         print(f"  - {line}")
@@ -834,6 +848,9 @@ def _print_bench(doc: dict) -> None:
     for key, r in doc["results"].items():
         if r.get("error"):
             print(f"{key}: {r['error']}")
+        elif r.get("failed"):
+            print(f"{key}: {r['failed']} of {len(r['requests'])} requests failed and are "
+                  "left out")
     for s in doc["meta"]["skipped"]:
         print(f"left out {s['cuts']}: {s['why']}")
     for name, best in doc["meta"]["best"].items():
@@ -843,9 +860,11 @@ def _print_bench(doc: dict) -> None:
 
 
 def _cmd_bench(argv, prog: str) -> int:
-    from .bench import DEFAULT_STEPS, SWEEPS
+    from .bench import DEFAULT_STEPS, RESTORE_WAIT_S, SWEEPS
 
-    ap = argparse.ArgumentParser(prog=prog, description=_ACTION_DESC["bench"] + ".")
+    ap = argparse.ArgumentParser(
+        prog=prog, description=_ACTION_DESC["bench"] + ". Each arm pins a placement and "
+        "loads the model there, which may unload other models no request is using.")
     ap.add_argument("model", metavar="MODEL", help="A model id of the running server's config.")
     ap.add_argument("--sweep", choices=SWEEPS, default="cuts",
                     help="cuts: one arm per cut list; prefill-step: one arm per prompt length "
@@ -862,7 +881,9 @@ def _cmd_bench(argv, prog: str) -> int:
     ap.add_argument("--prompt-tokens", type=int, default=512, metavar="N",
                     help="About how many tokens each prompt of a cut sweep has (default: 512).")
     ap.add_argument("--max-tokens", type=int, default=64, metavar="N",
-                    help="Tokens each request generates (default: 64).")
+                    help="Most tokens each request generates (default: 64). A request may "
+                         "end sooner at the end of its text unless the server runs with "
+                         "--ignore-eos; each request's count is in the results.")
     ap.add_argument("--repeat", type=int, default=3, metavar="N",
                     help="Timed requests per arm, and status checks for the round trips "
                          "(default: 3).")
@@ -875,8 +896,15 @@ def _cmd_bench(argv, prog: str) -> int:
                     help="The server's base URL (default: the running server, else the "
                          "config's host and port).")
     ap.add_argument("--api-key", default=None, metavar="KEY",
-                    help="The server's API key (default: GMLX_API_KEY, else the config's).")
-    _add_config(ap)
+                    help="The server's API key (default: GMLX_API_KEY, else the config's). "
+                         "A key on the command line shows in the process list; prefer "
+                         "GMLX_API_KEY.")
+    ap.add_argument("--restore-wait", type=float, default=RESTORE_WAIT_S, metavar="S",
+                    help="Seconds to send a pin again while the model is still in use, "
+                         f"for each arm and to put the old pin back (default: "
+                         f"{RESTORE_WAIT_S:g}).")
+    _add_config(ap, "Config whose host, port and API key find the server (default: the "
+                    "running server, else the bare-start search path).")
     a = ap.parse_args(argv)
     try:
         cuts = tuple(_rising(c, "--cuts") for c in a.cuts or ())
@@ -885,6 +913,9 @@ def _cmd_bench(argv, prog: str) -> int:
                         ("--repeat", a.repeat)):
             if v < 1:
                 raise PinError(f"{flag}: expected a positive number, got {v}")
+        if not 0 <= a.restore_wait < float("inf"):
+            raise PinError(f"--restore-wait: expected seconds of 0 or more, got "
+                           f"{a.restore_wait:g}")
         if a.sweep == "prefill-step" and len(cuts) > 1:
             raise PinError("--sweep prefill-step runs at one placement: give --cuts once")
     except PinError as e:
@@ -901,28 +932,40 @@ def _cmd_bench(argv, prog: str) -> int:
     try:
         doc = bench(api, a.model, sweep=a.sweep, cuts=cuts, steps=steps,
                     prompt_tokens=a.prompt_tokens, max_tokens=a.max_tokens, repeat=a.repeat,
-                    log=lambda line: print(line, file=sys.stderr))
-        if a.save_profile:
+                    restore_wait=a.restore_wait, log=lambda line: print(line, file=sys.stderr))
+    except (BenchError, PairingError, OSError, ValueError) as e:
+        print(f"error: {e}", file=sys.stderr)
+        return 1
+    rc = 0 if doc["meta"].get("restore") == "done" else 1
+    if a.save_profile:
+        try:
             home = ClusterHome()
             identity = doc["models"][0]["identity"]
             if doc["meta"]["node_id"] != home.node_id():
                 raise BenchError(f"the server at {root} is another Mac, "
                                  f"{doc['meta']['node']}; run the bench on the Mac that "
                                  "serves to save its profile")
+            if not identity:
+                raise BenchError("the server could not read the model's file, so its profile "
+                                 "has no name to be saved under")
             doc["meta"]["profile"] = str(profiles.save(home, identity,
                                                        profile_doc(doc, chip=chip())))
-        if a.out:
-            import os
+        except (BenchError, PairingError, OSError, ValueError) as e:
+            print(f"error: the profile was not saved: {e}", file=sys.stderr)
+            rc = 1
+    if a.out:
+        import os
 
-            tmp = f"{a.out}.tmp"
+        tmp = f"{a.out}.tmp"
+        try:
             with open(tmp, "w", encoding="utf-8") as f:
                 json.dump(doc, f, indent=2)
             os.replace(tmp, a.out)
-    except (BenchError, PairingError, OSError, ValueError) as e:
-        print(f"error: {e}", file=sys.stderr)
-        return 1
+        except OSError as e:
+            print(f"error: {a.out} was not written: {e}", file=sys.stderr)
+            rc = 1
     _print_bench(doc)
-    return 0
+    return rc
 
 
 HANDLERS = {"status": _cmd_status, "pair": _cmd_pair, "remove": _cmd_remove, "plan": _cmd_plan,

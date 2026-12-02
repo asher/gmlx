@@ -156,3 +156,63 @@ def test_a_split_records_a_stage_per_forward_in_its_phase(make_node, gguf, no_lo
     finally:
         alpha.close()
         beta.close()
+
+
+def test_a_reader_takes_only_the_stages_after_a_number_it_read(no_log):
+    led = L.HopLedger("beta", 2, 4, keep=8)
+    led.record("prefill", _stage())
+    led.record("decode", _stage())
+    mark = L.seq()
+    other = L.HopLedger("gamma", 0, 2)
+    other.record("decode", _stage())
+    led.record("decode", _stage(t_done_ns=29500))
+    assert L.seq() == mark + 2
+    got = led.summary(mark)
+    assert (got["prefill"]["count"], got["decode"]["count"]) == (0, 1)
+    assert got["decode"]["deserialize_us"]["p50"] == 2.0
+    assert len(led.stages("decode", mark)) == 1 and len(led.stages("decode")) == 2
+    # Without a number, count is every stage recorded, as before.
+    assert led.summary()["decode"]["count"] == 2
+
+
+def test_a_log_file_of_another_header_is_left_and_the_rows_go_beside_it(no_log, tmp_path,
+                                                                         monkeypatch):
+    led = L.HopLedger("beta", 2, 4, model="tiny.gguf")
+    theirs = tmp_path / "a.csv"
+    theirs.write_text("time,other,columns\n1,2,3\n")
+    (tmp_path / "a.csv.1").write_bytes(b"\xff\xfe not ours\n")
+    monkeypatch.setenv(L.ENV_LOG, str(theirs))
+    led.record("decode", _stage())
+    monkeypatch.delenv(L.ENV_LOG)
+    led.record("decode", _stage())
+    assert theirs.read_text() == "time,other,columns\n1,2,3\n"
+    rows = list(csv.reader((tmp_path / "a.csv.2").open()))
+    assert rows[0] == list(L._Sink.HEADER) and len(rows) == 2
+    # A file of this header takes more rows.
+    monkeypatch.setenv(L.ENV_LOG, str(tmp_path / "a.csv.2"))
+    led.record("decode", _stage())
+    monkeypatch.delenv(L.ENV_LOG)
+    led.record("decode", _stage())
+    assert len(list(csv.reader((tmp_path / "a.csv.2").open()))) == 3
+
+
+def test_a_stage_counts_the_tokens_of_every_row_and_not_the_residual_streams(no_log):
+    import mlx.core as mx
+
+    from gmlx.cluster import hop
+    from gmlx.cluster import protocol as P
+
+    class Echo:
+        peer, draining, on_evicted = "beta", False, None
+
+        def request(self, op, *, tensors=(), **kw):
+            return P.Frame(op=op | P.REPLY, tensors=list(tensors), meta={})
+
+        def close(self, reason=None):
+            pass
+
+    for shape, tokens in (((2, 7, 8), 14), ((1, 3, 4, 8), 3), ((3, 1, 8), 3)):
+        seg = hop.Hop(Echo(), 1, 2, 4)
+        seg.run(mx.zeros(shape, mx.float16), {}, None, phase="prefill")
+        (stage,) = seg.ledger.stages("prefill")
+        assert stage.tokens == tokens, shape

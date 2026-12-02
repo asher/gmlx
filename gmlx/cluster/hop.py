@@ -76,6 +76,15 @@ def load(link, *, identity: str, file: str, start: int, end: int, kv_bytes: int,
     return Hop(link, reply.model, start, end, file=file)
 
 
+def _tokens(h) -> int:
+    """The tokens a hidden state carries: its batch rows times its
+    columns. A wide-residual family's streams (a fourth axis) are one
+    token's."""
+    if h.ndim >= 3:
+        return int(h.shape[0]) * int(h.shape[1])
+    return int(h.shape[0]) if h.ndim == 2 else 0
+
+
 def _prefix_op(op: int, meta: dict) -> bool:
     """An op of the prefix cache, which may name a snapshot the follower
     dropped for room: a snapshot or a reserved copy, a reserve, a merge."""
@@ -159,7 +168,7 @@ class Hop(SegmentRef):
             t_done_ns=time.perf_counter_ns(), stats=reply.stats,
             bytes_out=sum(t.nbytes for t in tensors),
             bytes_in=sum(t.nbytes for t in reply.tensors),
-            tokens=h.size // max(1, h.shape[-1]) if h.ndim else 0))
+            tokens=_tokens(h)))
         meta = reply.meta or {}
         if cache is not None:
             cache._note(meta)

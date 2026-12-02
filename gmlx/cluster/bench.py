@@ -3,30 +3,39 @@
 The bench is a client of the server on this Mac. It reads each paired
 Mac's round trip from ``repeat`` checks of ``GET /v1/cluster?check=1``,
 then runs each arm of its sweep: it pins the arm's Macs and cuts
-(``POST /v1/cluster/pin``), which reloads the model so at its next
-request, sends one warm request and ``repeat`` timed ones to
+(``POST /v1/cluster/pin``, with the pin it set last as ``expect`` and
+``learn`` false), which unloads the model so its next request loads it
+there, sends one warm request and ``repeat`` timed ones to
 ``/v1/completions``, and reads the split's stage ledger
-(``GET /v1/cluster/ledger``): each Mac's layer times and each link's rate.
-At the end it puts back the pin the model had, or drops its own.
+(``GET /v1/cluster/ledger``) from the stage number it read after the
+warm request: each Mac's layer times and each link's rate. A pin
+answered busy is sent again until the model unloads, for at most
+``restore_wait`` seconds. At the end it puts back the file's pin from
+before, unless another client changed the pin meanwhile, and says how
+that went in ``meta.restore``.
 
 - ``--sweep cuts`` runs one arm per cut list of ``--cuts``, or, without
-  it, the planner's cut and up to ``AUTO_ARMS`` legal cuts that fit, over
-  this Mac and one paired Mac.
+  it, the planner's cut and up to ``AUTO_ARMS`` more that fit, spread over
+  the legal cuts that fit, over this Mac and one paired Mac.
 - ``--sweep prefill-step`` runs one arm per prompt length of ``--steps``
   at one placement. A prompt no longer than the server's
   ``prefill_step_size`` is one prefill chunk, so each arm measures a chunk
   of that size.
 
-Each prompt starts with a fresh nonce, so no prefix cache holds it. The
-JSON has the top level of ``bench/serve-bench.py``: ``meta``, ``config``,
-``models`` and ``results`` (one entry per arm). ``--save-profile`` writes
-the measured times as the model's profile (``gmlx.cluster.profile``),
-which the planner reads at the next load.
+Each prompt starts with a fresh nonce, so no prefix cache holds it. A
+request whose stream reports an error, breaks off or times out is kept
+with its error and left out of the medians. The JSON has the top level of
+``bench/serve-bench.py``: ``meta``, ``config``, ``models`` and ``results``
+(one entry per arm). ``--save-profile`` writes the measured times as the
+model's profile (``gmlx.cluster.profile``), which the planner reads at the
+next load.
 """
 from __future__ import annotations
 
+import http.client
 import json
 import os
+import shlex
 import statistics
 import time
 import urllib.error
@@ -36,25 +45,46 @@ from dataclasses import dataclass
 
 SWEEPS = ("cuts", "prefill-step")
 DEFAULT_STEPS = (256, 512, 1024, 2048)
-# The arms a cut sweep with no --cuts runs at most, and the legal cuts it
-# checks for them.
+# The arms a cut sweep with no --cuts runs besides the planner's cut, and
+# the legal cuts it checks when the planner's cut does not fit.
 AUTO_ARMS = 5
 AUTO_TRIES = 9
+# Seconds a pin answered busy is sent again until the model unloads.
+RESTORE_WAIT_S = 120.0
+_RETRY_S = 0.25
 
-__all__ = ["AUTO_ARMS", "DEFAULT_STEPS", "SWEEPS", "Api", "Arm", "BenchError", "bench",
-           "profile_doc", "request_row", "spread"]
+__all__ = ["AUTO_ARMS", "DEFAULT_STEPS", "RESTORE_WAIT_S", "SWEEPS", "Api", "ApiError", "Arm",
+           "BenchError", "RequestError", "bench", "profile_doc", "request_row", "spread"]
 
 
 class BenchError(RuntimeError):
     """A bench that cannot run, and why."""
 
 
-def _said(e: urllib.error.HTTPError) -> str:
+class ApiError(BenchError):
+    """An HTTP error answer: its status and its JSON body."""
+
+    def __init__(self, message: str, status: int, body: dict | None = None):
+        super().__init__(message)
+        self.status = int(status)
+        self.body = body if isinstance(body, dict) else {}
+
+
+class TimedOut(BenchError):
+    """A request the server did not answer within the client's timeout."""
+
+
+class RequestError(BenchError):
+    """One timed request that failed: its stream reported an error, broke
+    off or timed out. The arm keeps it and goes on."""
+
+
+def _said(e: urllib.error.HTTPError) -> tuple[str, dict]:
     try:
         body = json.loads(e.read() or b"{}")
-        return str(body["error"]["message"])
+        return str(body["error"]["message"]), body
     except (OSError, ValueError, KeyError, TypeError):
-        return e.reason if isinstance(e.reason, str) else str(e)
+        return (e.reason if isinstance(e.reason, str) else str(e)), {}
 
 
 class Api:
@@ -77,22 +107,39 @@ class Api:
         try:
             return urllib.request.urlopen(req, timeout=self.timeout)  # noqa: S310
         except urllib.error.HTTPError as e:
-            raise BenchError(f"{method} {path}: HTTP {e.code}: {_said(e)}") from None
+            message, doc = _said(e)
+            raise ApiError(f"{method} {path}: HTTP {e.code}: {message}", e.code, doc) from None
+        except TimeoutError:
+            raise TimedOut(f"{method} {path}: no answer in {self.timeout:g} s") from None
         except (urllib.error.URLError, OSError) as e:
-            raise BenchError(f"no gmlx server answers at {self.root} "
-                             f"({getattr(e, 'reason', e)})") from None
+            why = getattr(e, "reason", e)
+            if isinstance(why, TimeoutError):
+                raise TimedOut(f"{method} {path}: no answer in {self.timeout:g} s") from None
+            raise BenchError(f"no gmlx server answers at {self.root} ({why})") from None
+
+    def _json(self, method: str, path: str, body=None) -> dict:
+        try:
+            with self._open(method, path, body) as r:
+                doc = json.loads(r.read())
+        except TimeoutError:
+            raise TimedOut(f"{method} {path}: no answer in {self.timeout:g} s") from None
+        except (http.client.HTTPException, OSError, ValueError) as e:
+            raise BenchError(f"{method} {path}: the answer broke off ({e!r})") from None
+        if not isinstance(doc, dict):
+            raise BenchError(f"{method} {path}: the answer is not a JSON object")
+        return doc
 
     def get(self, path: str) -> dict:
-        with self._open("GET", path) as r:
-            return json.loads(r.read())
+        return self._json("GET", path)
 
     def post(self, path: str, body: dict) -> dict:
-        with self._open("POST", path, body) as r:
-            return json.loads(r.read())
+        return self._json("POST", path, body)
 
     def complete(self, model: str, prompt: str, max_tokens: int) -> dict:
         """One streamed completion at temperature 0, timed: see
-        :func:`request_row`."""
+        :func:`request_row`. RequestError for a stream that reports an
+        error, sends a line that is not JSON, ends before ``[DONE]`` or
+        times out."""
         body = {"model": model, "prompt": prompt, "max_tokens": int(max_tokens),
                 "temperature": 0.0, "stream": True,
                 "stream_options": {"include_usage": True}}
@@ -100,25 +147,50 @@ class Api:
         first = last = None
         pieces = 0
         usage: dict = {}
-        with self._open("POST", "/v1/completions", body) as r:
-            for raw in r:
-                line = raw.decode("utf-8", "replace").strip()
-                if not line.startswith("data:"):
-                    continue
-                data = line[5:].strip()
-                if data == "[DONE]":
-                    break
-                try:
-                    obj = json.loads(data)
-                except ValueError:
-                    continue
-                if isinstance(obj.get("usage"), dict):
-                    usage = obj["usage"]
-                if any(isinstance(c, dict) and c.get("text") for c in obj.get("choices") or ()):
-                    now = self.clock()
-                    first = now if first is None else first
-                    last = now
-                    pieces += 1
+        done = False
+        try:
+            r = self._open("POST", "/v1/completions", body)
+        except ApiError as e:
+            if e.status < 500:
+                raise
+            raise RequestError(str(e)) from None
+        except TimedOut as e:
+            raise RequestError(str(e)) from None
+        try:
+            with r:
+                for raw in r:
+                    line = raw.decode("utf-8", "replace").strip()
+                    if not line.startswith("data:"):
+                        continue
+                    data = line[5:].strip()
+                    if data == "[DONE]":
+                        done = True
+                        break
+                    try:
+                        obj = json.loads(data)
+                    except ValueError:
+                        raise RequestError(f"the stream sent a line that is not JSON: "
+                                           f"{data[:80]!r}") from None
+                    if not isinstance(obj, dict):
+                        raise RequestError(f"the stream sent {data[:80]!r}")
+                    if obj.get("error") is not None:
+                        err = obj["error"]
+                        msg = err.get("message") if isinstance(err, dict) else err
+                        raise RequestError(f"the stream reported an error: {msg}")
+                    if isinstance(obj.get("usage"), dict):
+                        usage = obj["usage"]
+                    if any(isinstance(c, dict) and c.get("text")
+                           for c in obj.get("choices") or ()):
+                        now = self.clock()
+                        first = now if first is None else first
+                        last = now
+                        pieces += 1
+        except TimeoutError:
+            raise RequestError(f"the stream sent nothing for {self.timeout:g} s") from None
+        except (http.client.HTTPException, OSError) as e:
+            raise RequestError(f"the stream broke off: {e!r}") from None
+        if not done:
+            raise RequestError("the stream ended before [DONE]")
         end = self.clock()
         return request_row(ttft_s=None if first is None else first - t0,
                            decode_s=None if first is None else last - first, wall_s=end - t0,
@@ -135,6 +207,10 @@ def request_row(*, ttft_s, decode_s, wall_s, prompt_tokens, completion_tokens) -
             "prompt_tokens": prompt_tokens, "completion_tokens": n,
             "prefill_tok_s": (prompt_tokens / ttft_s if prompt_tokens and ttft_s else None),
             "decode_tok_s": ((n - 1) / decode_s if n > 1 and decode_s else None)}
+
+
+def _rows_ok(rows) -> list:
+    return [r for r in rows if "error" not in r]
 
 
 def spread(values) -> dict:
@@ -213,6 +289,36 @@ def _spaced(legal, k: int) -> list:
     return sorted({legal[round(i * (len(legal) - 1) / (k - 1))] for i in range(k)})
 
 
+def _fitting(api, model: str, nodes, legal, at: int) -> list:
+    """The legal cuts of a two-Mac split over ``nodes`` that fit, from
+    ``legal[at]``, which fits: a run of the legal cuts, since the more
+    layers this Mac holds, the fewer the other does. Found by bisection,
+    with one plan per probe."""
+    def fits(i: int) -> bool:
+        try:
+            plan = _plan(api, model, nodes=nodes, cuts=(legal[i],))["plan"]
+        except ApiError:
+            return False
+        return plan["kind"] == "split" and bool(plan["fits"])
+
+    lo, hi = 0, at
+    while lo < hi:
+        mid = (lo + hi) // 2
+        if fits(mid):
+            hi = mid
+        else:
+            lo = mid + 1
+    first = lo
+    lo, hi = at, len(legal) - 1
+    while lo < hi:
+        mid = (lo + hi + 1) // 2
+        if fits(mid):
+            lo = mid
+        else:
+            hi = mid - 1
+    return list(legal[first:lo + 1])
+
+
 def plan_arms(api, model: str, base: dict, me: str, links: dict, *, sweep: str, cuts=(),
               steps=(), prompt_tokens: int = 512) -> tuple[list, list]:
     """The arms of the sweep, and the cut lists left out with why."""
@@ -242,15 +348,22 @@ def plan_arms(api, model: str, base: dict, me: str, links: dict, *, sweep: str, 
             cands = [tuple(plan["cuts"])]
             nodes = tuple(plan["nodes"])
         else:
+            legal = list(base.get("cuts") or ())
             own = _plan(api, model, nodes=nodes)["plan"]
-            first = [tuple(own["cuts"])] if own["kind"] == "split" and own["fits"] else []
-            cands = first + [(c,) for c in _spaced(base.get("cuts") or (), AUTO_TRIES)]
+            if own["kind"] == "split" and own["fits"] and len(own["cuts"]) == 1 \
+                    and own["cuts"][0] in legal:
+                c0 = own["cuts"][0]
+                rest = [c for c in _fitting(api, model, nodes, legal, legal.index(c0))
+                        if c != c0]
+                cands = [(c0,)] + [(c,) for c in _spaced(rest, AUTO_ARMS)]
+            else:
+                cands = [(c,) for c in _spaced(legal, AUTO_TRIES)]
     arms: list = []
     seen: set = set()
     for c in cands:
         try:
             plan = _plan(api, model, nodes=nodes, cuts=c)["plan"]
-        except BenchError as e:
+        except ApiError as e:
             skipped.append({"cuts": list(c), "why": str(e)})
             continue
         if plan["kind"] != "split" or not plan["fits"]:
@@ -261,32 +374,150 @@ def plan_arms(api, model: str, base: dict, me: str, links: dict, *, sweep: str, 
             continue
         seen.add(key)
         arms.append(Arm(key, tuple(plan["nodes"]), tuple(plan["cuts"]), int(prompt_tokens)))
-        if not cuts and len(arms) >= AUTO_ARMS:
+        if not cuts and len(arms) > AUTO_ARMS:
             break
     return arms, skipped
 
 
-def _split_of(ledger: dict, file: str) -> dict | None:
-    return next((s for s in ledger.get("splits") or () if s.get("file") == file), None)
+def _split_of(ledger: dict, model: str, file: str) -> dict | None:
+    splits = list(ledger.get("splits") or ())
+    return next((s for s in splits if s.get("model") == model),
+                next((s for s in splits if s.get("file") == file), None))
 
 
-def run_arm(api, model: str, file: str, arm: Arm, *, max_tokens: int, repeat: int) -> dict:
+def _pin_of(pin) -> dict | None:
+    """A pin as the routes show it, without ``learn`` (which ``expect``
+    does not compare)."""
+    if not isinstance(pin, dict):
+        return None
+    return {"nodes": list(pin.get("nodes") or ()), "cuts": list(pin.get("cuts") or ())}
+
+
+class _Pinner:
+    """The pins the bench sets, each sent with the pin it set last as
+    ``expect``; ``last`` is that pin, and ``moved`` whether the bench set
+    any."""
+
+    def __init__(self, api, model: str, before, *, wait: float, say):
+        self.api, self.model = api, model
+        self.last = _pin_of(before)
+        self.moved = False
+        self.wait = float(wait)
+        self.say = say
+
+    def body(self, pin, extra=None) -> dict:
+        return {"model": self.model, **(pin or {}), **(extra or {}), "expect": self.last}
+
+    def send(self, pin, extra=None) -> dict:
+        """Set ``pin`` and send it again while the model is busy, for at
+        most ``wait`` seconds. ApiError 409 with the server's pin when
+        another client changed it."""
+        got = self.api.post("/v1/cluster/pin", self.body(pin, extra))
+        self.last, self.moved = _pin_of(got.get("pin")), True
+        until = time.monotonic() + self.wait
+        while got.get("busy") and time.monotonic() < until:
+            time.sleep(_RETRY_S)
+            got = self.api.post("/v1/cluster/pin", self.body(pin, extra))
+        return got
+
+
+def _changed(e: ApiError) -> str | None:
+    """The server's pin text when ``e`` refused a pin another client
+    changed, else None."""
+    if e.status != 409 or "pin" not in e.body:
+        return None
+    pin = e.body.get("pin")
+    if not pin:
+        return "no pin"
+    return f"nodes {pin.get('nodes') or []} and cuts {pin.get('cuts') or []}"
+
+
+def _restore_command(api, model: str, before) -> str:
+    body = json.dumps({"model": model, **(before or {})})
+    key = ' -H "Authorization: Bearer $GMLX_API_KEY"' if getattr(api, "key", None) else ""
+    return (f"curl -X POST{key} -H 'Content-Type: application/json' -d {shlex.quote(body)} "
+            f"{getattr(api, 'root', '')}/v1/cluster/pin")
+
+
+def _restore(pinner: _Pinner, before, say) -> str:
+    """Put back the pin from before the bench: ``done``; ``changed`` when
+    another client changed the pin, which is left; ``busy`` when the model
+    stayed in use past the wait, with a line that gives the command to
+    send once its requests end."""
+    model, api = pinner.model, pinner.api
+    try:
+        got = pinner.send(before)
+    except ApiError as e:
+        now = _changed(e)
+        if now is None:
+            raise
+        say(f"the pin of {model} was changed while the bench ran ({now}); it is left as it is")
+        return "changed"
+    except KeyboardInterrupt:
+        say(f"the pin of {model} may not be put back; to put it back: "
+            f"{_restore_command(api, model, before)}")
+        raise
+    if got.get("busy"):
+        say(f"{model} is still in use, so it keeps the bench's placement until it unloads; "
+            f"once its requests end, put the pin back with: "
+            f"{_restore_command(api, model, before)}")
+        return "busy"
+    return "done"
+
+
+def _quiet_seq(api, *, tries: int = 20) -> int:
+    """The ledger's last stage number once it stops moving, so stages of
+    the request before land below it."""
+    last = int(api.get("/v1/cluster/ledger").get("seq") or 0)
+    for _ in range(tries):
+        time.sleep(_RETRY_S)
+        now = int(api.get("/v1/cluster/ledger").get("seq") or 0)
+        if now == last:
+            break
+        last = now
+    return last
+
+
+def _request(api, model: str, prompt: str, max_tokens: int, say) -> dict:
+    try:
+        return api.complete(model, prompt, max_tokens)
+    except RequestError as e:
+        say(f"a request failed: {e}")
+        return {"error": str(e)}
+
+
+def run_arm(api, model: str, file: str, arm: Arm, *, max_tokens: int, repeat: int,
+            pinner: _Pinner | None = None, say=None) -> dict:
     """Pin the arm's placement, load the model at it with a warm request,
-    time ``repeat`` requests and read the split's ledger."""
+    time ``repeat`` requests and read the split's ledger from the stage
+    after the warm request."""
+    say = say or (lambda line: None)
     if arm.pin:
-        pinned = api.post("/v1/cluster/pin", {"model": model, "nodes": list(arm.nodes),
-                                              "cuts": list(arm.cuts)})
-        if pinned.get("busy"):
-            raise BenchError(f"{model} is in use by other requests, so the pin applies only "
-                             "once it unloads; run the bench while nothing else uses it")
-    warm = api.complete(model, prompt_of(arm.prompt_tokens), max_tokens)
-    rows = [api.complete(model, prompt_of(arm.prompt_tokens), max_tokens)
+        if pinner is None:
+            pinner = _Pinner(api, model, None, wait=RESTORE_WAIT_S, say=say)
+        try:
+            got = pinner.send({"nodes": list(arm.nodes), "cuts": list(arm.cuts)},
+                              {"learn": False})
+        except ApiError as e:
+            now = _changed(e)
+            if now is None:
+                raise
+            raise BenchError(f"the pin of {model} was changed while the bench ran ({now}); "
+                             "the bench stops") from None
+        if got.get("busy"):
+            raise BenchError(f"{model} stayed in use by other requests, so the arm's pin "
+                             "could not load it; run the bench while nothing else uses it")
+    warm = _request(api, model, prompt_of(arm.prompt_tokens), max_tokens, say)
+    since = _quiet_seq(api)
+    rows = [_request(api, model, prompt_of(arm.prompt_tokens), max_tokens, say)
             for _ in range(max(1, int(repeat)))]
+    ok = _rows_ok(rows)
     out: dict = {"nodes": list(arm.nodes), "cuts": list(arm.cuts),
-                 "prompt_tokens": arm.prompt_tokens, "warm": warm, "requests": rows}
-    for k in ("ttft_s", "prefill_tok_s", "decode_tok_s"):
-        out[k] = spread(r[k] for r in rows)
-    split = _split_of(api.get("/v1/cluster/ledger"), file)
+                 "prompt_tokens": arm.prompt_tokens, "warm": warm, "requests": rows,
+                 "failed": len(rows) - len(ok), "since": since}
+    for k in ("ttft_s", "prefill_tok_s", "decode_tok_s", "completion_tokens"):
+        out[k] = spread(r[k] for r in ok)
+    split = _split_of(api.get(f"/v1/cluster/ledger?since={since}"), model, file)
     if split is None:
         out["error"] = f"{model} is not split on the server"
         return out
@@ -294,6 +525,8 @@ def run_arm(api, model: str, file: str, arm: Arm, *, max_tokens: int, repeat: in
     if (tuple(split["nodes"]), tuple(split["cuts"])) != (arm.nodes, arm.cuts):
         out["error"] = (f"{model} is split over {', '.join(split['nodes'])} at "
                         f"{split['cuts']}, not at the arm's placement")
+    elif not ok:
+        out["error"] = "every timed request failed"
     out["hops"] = split.get("hops") or []
     out["measured"] = split.get("measured") or {"nodes": {}, "links": {}}
     return out
@@ -315,7 +548,8 @@ def best_of(results: dict) -> dict:
 
 
 def bench(api, model: str, *, sweep: str = "cuts", cuts=(), steps=(), prompt_tokens: int = 512,
-          max_tokens: int = 64, repeat: int = 3, log=None) -> dict:
+          max_tokens: int = 64, repeat: int = 3, restore_wait: float = RESTORE_WAIT_S,
+          log=None) -> dict:
     """Run the sweep on the server ``api`` reaches and return its document:
     ``meta``, ``config``, ``models`` and ``results``. Raises BenchError
     when it cannot run."""
@@ -330,8 +564,8 @@ def bench(api, model: str, *, sweep: str = "cuts", cuts=(), steps=(), prompt_tok
     me = status["name"]
     base = _plan(api, model)
     file = os.path.basename(base["path"])
-    before = next(({"nodes": p["nodes"], "cuts": p["cuts"]} for p in status.get("pins") or ()
-                   if p.get("file") == file), None)
+    # The pin of this very file, as the plan route reads it.
+    before = base.get("pin") or None
     say(f"links: {repeat} checks of each paired Mac")
     links = measure_links(api, repeat)
     arms, skipped = plan_arms(api, model, base, me, links, sweep=sweep, cuts=cuts, steps=steps,
@@ -339,18 +573,22 @@ def bench(api, model: str, *, sweep: str = "cuts", cuts=(), steps=(), prompt_tok
     if not arms:
         raise BenchError("no arm of the sweep fits: " +
                          "; ".join(f"{s['cuts']}: {s['why']}" for s in skipped))
+    pinner = _Pinner(api, model, before, wait=restore_wait, say=say)
     results: dict = {}
+    restored = None
     try:
         for arm in arms:
             say(f"arm {arm.key}: {arm.prompt_tokens} prompt tokens, {repeat} requests")
             results[arm.key] = run_arm(api, model, file, arm, max_tokens=max_tokens,
-                                       repeat=repeat)
+                                       repeat=repeat, pinner=pinner, say=say)
     finally:
-        api.post("/v1/cluster/pin", {"model": model, **(before or {})})
+        if pinner.moved:
+            restored = _restore(pinner, before, say)
     meta = {"timestamp": time.strftime("%Y-%m-%d %H:%M:%S"), "partial": False,
             "gmlx": __version__, "url": getattr(api, "root", None), "node": me,
             "node_id": status.get("node_id"), "links": links, "skipped": skipped,
-            "pin_restored": before, "best": best_of(results), "profile": None}
+            "pin_restored": before, "restore": restored or "done",
+            "best": best_of(results), "profile": None}
     config = {"model": model, "sweep": sweep, "cuts": [list(c) for c in cuts],
               "steps": [a.prompt_tokens for a in arms] if sweep == "prefill-step" else [],
               "prompt_tokens": prompt_tokens, "max_tokens": max_tokens, "repeat": repeat,

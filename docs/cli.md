@@ -1868,25 +1868,31 @@ for its room and reads only the GGUF's header.
 
 `bench MODEL` measures a split model on the server running on this Mac,
 as [Tune a split](cluster.md#tune-a-split) describes. Each arm pins a
-placement through `POST /v1/cluster/pin`, which reloads the model, then
-sends a warm request and the timed ones. It prints each arm's time to the
-first token, prefill and decode rates, and puts back the pin the model
-had. Run it while nothing else uses the model.
+placement through `POST /v1/cluster/pin`, which reloads the model and
+may unload other models no request is using, then sends a warm request,
+which it does not count, and the timed ones. A request whose stream
+fails is kept in the results with its error and left out of the medians.
+It prints each arm's time to the first token, prefill and decode rates,
+and puts back the pin the model had. Run it while nothing else uses the
+model. It exits with status 1 when the old pin could not be put back
+(the printed command does it) or the profile could not be saved; the
+`--out` file is written either way.
 
 | Flag | Default | Meaning |
 |------|---------|---------|
 | `MODEL`, positional | None | A model id of the running server's config. |
 | `--sweep cuts\|prefill-step` | `cuts` | `cuts`: one arm per cut list. `prefill-step`: one arm per prompt length of `--steps`, at one placement. |
-| `--cuts LIST` | The planner's cut and up to 5 more that fit | The cuts of one arm, such as `40` or `30,60`. Repeat the flag for more arms. With `--sweep prefill-step`, the one placement every arm runs at. |
+| `--cuts LIST` | The planner's cut and up to 5 more, spread over the cuts that fit | The cuts of one arm, such as `40` or `30,60`. Repeat the flag for more arms. With `--sweep prefill-step`, the one placement every arm runs at. |
 | `--steps LIST` | `256,512,1024,2048` | Each arm's prompt tokens, for `--sweep prefill-step`. A prompt up to [`prefill_step_size`](config.md#serverprefill_step_size) is one chunk. |
 | `--prompt-tokens N` | `512` | About how many tokens each prompt of a cut sweep has. |
-| `--max-tokens N` | `64` | Tokens each request generates. |
+| `--max-tokens N` | `64` | Most tokens each request generates. A request ends sooner at the end of its text unless the server runs with `--ignore-eos`; the results hold each request's count. |
 | `--repeat N` | `3` | Timed requests per arm, and checks of each paired Mac's round trip. |
 | `--out FILE` | None | Write the results as JSON, with the top level of `bench/serve-bench.py`: `meta`, `config`, `models` and `results`. |
 | `--save-profile` | Off | Save the measured times as the model's profile, which the planner reads at its next load. |
 | `--url URL` | The running server, else the config's host and port | The server's base URL. |
-| `--api-key KEY` | `GMLX_API_KEY`, else the config's `server.api_key` | The server's API key. |
-| `--config FILE` | The first default location | Read the server's address and key from this config. |
+| `--api-key KEY` | `GMLX_API_KEY`, else the config's `server.api_key` | The server's API key. A key given here shows in the process list, so prefer `GMLX_API_KEY`. |
+| `--restore-wait S` | `120` | Seconds to send a pin again while the model is still in use, for each arm and to put the old pin back. |
+| `--config FILE` | The running server, else the first default location | Read the server's address and key from this config. |
 
 ## gmlx doctor
 

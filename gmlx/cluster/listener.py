@@ -276,6 +276,8 @@ class Listener:
                 self._close_sockets()
                 if not self._bind(fresh, retry):
                     return False
+        # The chip and GPU cores STAT reports, read here, not on its path.
+        identity.warm()
         self.active = True
         self._stop.clear()
         for sock in self._sockets:

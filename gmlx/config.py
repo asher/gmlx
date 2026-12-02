@@ -17,7 +17,7 @@ Shape (see ``docs/config.md`` for the full reference)::
     talk:      {model, voice, speed, system, language, max_tokens, mode, wake_word, wake_threshold, vad, input_device, output_device, chime, brain, push_to_talk_modifier}
     launch:    {container: {enabled, mount_cwd, mounts, volumes, forward, network, cpus, memory, ssh_agent, env, open_browser, paste_copy_max, clients}}
     assistant: {max_tool_rounds, tool_timeout_s, mcp, memory}   # shared tool-loop assistant
-    cluster:   {enabled, name, port, bind, discover, transport, split, optimize, prefill_weight, reserve_gb, timeout_s, forward_timeout_s, load_queue_timeout_s, load_timeout_s, drain_wait_s, push_dir, push_reserve_gb}
+    cluster:   {enabled, name, port, bind, discover, transport, split, optimize, prefill_weight, learn, reserve_gb, timeout_s, forward_timeout_s, load_queue_timeout_s, load_timeout_s, drain_wait_s, push_dir, push_reserve_gb}
     theme:     <name>                             # chat default theme (--theme overrides)
     themes:    {<name>: {<slot>: {bold, dim, italic, underline, fg16, rgb}, extends, code_theme, ptk_toolbar}}
 
@@ -223,7 +223,7 @@ _MEMORY_KEYS = frozenset({"enabled", "path", "top_k", "extract",
 _ASSISTANT_ALIAS_KEYS = frozenset({"model", "memory", "mcp"})
 _CLUSTER_KEYS = frozenset({"enabled", "name", "port", "bind", "discover",
                            "transport", "split", "optimize", "prefill_weight",
-                           "reserve_gb", "timeout_s",
+                           "learn", "reserve_gb", "timeout_s",
                            "forward_timeout_s", "load_queue_timeout_s",
                            "load_timeout_s", "drain_wait_s", "push_dir",
                            "push_reserve_gb"})
@@ -1093,6 +1093,8 @@ class ClusterCfg:
     # prefill, and the share of prefill in balanced.
     optimize: str = "balanced"
     prefill_weight: float = 0.5
+    # Whether a split saves the times it measured when it closes.
+    learn: bool = True
     reserve_gb: float = 0.0
     timeout_s: float = 60.0
     forward_timeout_s: float = 300.0
@@ -2827,6 +2829,9 @@ def _parse_cluster(raw) -> ClusterCfg:
     discover = get("discover")
     if not isinstance(discover, bool):
         raise ConfigError(f"cluster.discover: expected true or false, got {discover!r}")
+    learn = get("learn")
+    if not isinstance(learn, bool):
+        raise ConfigError(f"cluster.learn: expected true or false, got {learn!r}")
     push_dir = raw.get("push_dir")
     return ClusterCfg(
         enabled=enabled, name=name, port=port, bind=bind, discover=discover,
@@ -2834,7 +2839,7 @@ def _parse_cluster(raw) -> ClusterCfg:
         split=_cluster_split(get("split"), "cluster.split"),
         optimize=_cluster_optimize(get("optimize"), "cluster.optimize"),
         prefill_weight=_prefill_weight(get("prefill_weight"), "cluster.prefill_weight"),
-        reserve_gb=num("reserve_gb"), timeout_s=num("timeout_s", positive=True),
+        learn=learn, reserve_gb=num("reserve_gb"), timeout_s=num("timeout_s", positive=True),
         forward_timeout_s=num("forward_timeout_s", positive=True),
         load_queue_timeout_s=num("load_queue_timeout_s", positive=True),
         load_timeout_s=num("load_timeout_s", positive=True),

@@ -39,10 +39,13 @@ def test_a_chip_names_its_bandwidth_and_gpu_rate():
     m1 = prior.rates("Apple M1")
     assert m1 == prior.Rates(68.25e9, pytest.approx(8 * 0.33e12))
     # The cores a Mac reports are its rate; from M3 on a Max of fewer
-    # cores than the full part has less bandwidth, before it the same.
+    # cores than the full part has less bandwidth, before it the same:
+    # the published figure where the table has one, else in proportion.
     assert prior.rates("Apple M3 Pro", 14).ops_per_s == pytest.approx(14 * 0.41e12)
     assert prior.rates("Apple M3 Pro", 14).bytes_per_s == 150e9
-    assert prior.rates("Apple M4 Max", 32).bytes_per_s == pytest.approx(546e9 * 32 / 40)
+    assert prior.rates("Apple M4 Max", 32).bytes_per_s == 410e9
+    assert prior.rates("Apple M3 Max", 30).bytes_per_s == 300e9
+    assert prior.rates("Apple M5 Max", 32).bytes_per_s == pytest.approx(614e9 * 32 / 40)
     assert prior.rates("Apple M2 Max", 30).bytes_per_s == 400e9
     # From M5 on the GPU cores carry neural accelerators.
     m4, m5 = prior.rates("Apple M4 Pro", 20), prior.rates("Apple M5 Pro", 20)
@@ -84,10 +87,12 @@ def test_a_faster_peer_is_the_thin_coordinators_other_mac():
 def test_macs_of_one_chip_plan_as_without_estimates():
     same = [_mac("alpha", "Apple M2 Pro", local=True), _mac("beta", "Apple M2 Pro")]
     assert profile.planner_profile(None, same, _costs()) is None
-    # Binned parts of one chip are not the same Mac.
-    binned = [_mac("alpha", "Apple M3 Max", cores=30, local=True),
-              _mac("beta", "Apple M3 Max", cores=40)]
-    assert profile.planner_profile(None, binned, _costs()) is not None
+    # Chips of one name plan as one chip, whatever cores each reports, so
+    # a Mac whose count is missing (the full part's) ties with its twin.
+    for cores in ((30, 40), (32, 0)):
+        binned = [_mac("alpha", "Apple M4 Max", cores=cores[0], local=True),
+                  _mac("beta", "Apple M4 Max", cores=cores[1])]
+        assert profile.planner_profile(None, binned, _costs()) is None
 
 
 def test_a_mac_of_a_chip_the_estimates_do_not_know_leaves_them_out():
@@ -188,3 +193,69 @@ def test_stat_names_the_gpu_cores_beside_the_chip(nodes):
     finally:
         link.bye()
     assert (meta["chip"], meta["gpu_cores"]) == ("Apple M1", 8)
+
+
+# What a chip name, a core count or a failure can do to the estimates.
+
+_REAL_CHIP, _REAL_CORES, _REAL_WARM = identity.chip, identity.gpu_cores, identity.warm
+
+
+def test_only_a_whole_chip_name_reads_as_a_chip():
+    for chip in ("Apple M5 Maxi", "Apple M5 Max (x)", "Apple M" + "9" * 5000, "Apple M123",
+                 "Apple M0", "Apple M5  Max", "Intel M5", "", None, 5):
+        assert prior.rates(chip) is None, chip
+    assert prior.rates(" Apple M5 Max\n") == prior.rates("Apple M5 Max")
+    assert prior.rates("Apple M15 Ultra") == prior.rates("Apple M5 Ultra")
+    # A core count no Mac has reads as the full part's.
+    for cores in (10**400, 10**6, 513, -4, True, "40"):
+        assert prior.rates("Apple M5 Max", cores) == prior.rates("Apple M5 Max"), cores
+
+
+def test_estimates_that_fail_are_left_out_with_one_line(monkeypatch, caplog):
+    import logging
+
+    def broken(offers, costs):
+        raise OverflowError("int too large to convert to float")
+    monkeypatch.setattr(prior, "layer_times", broken)
+    caplog.set_level(logging.WARNING, logger=profile.__name__)
+    offers = [_mac("alpha", "Apple M1", local=True), _mac("beta", "Apple M5 Max")]
+    for _ in range(2):
+        assert profile.planner_profile(None, offers, _costs()) is None
+        assert _plan(offers).cuts == (6,)
+    lines = [r.getMessage() for r in caplog.records if "chip estimates failed" in r.getMessage()]
+    assert len(lines) == 1 and "int too large" in lines[0], lines
+
+
+def test_the_core_count_is_read_at_start_and_a_failed_read_is_not_kept(monkeypatch,
+                                                                         make_node):
+    import threading
+
+    reads = []
+    answers = iter([0, 40])
+    monkeypatch.setattr(identity, "read_gpu_cores", lambda: reads.append(1) or next(answers))
+    monkeypatch.setattr(identity, "_sysctl", lambda name: "Apple M4 Max")
+    monkeypatch.setattr(identity, "_HW", {})
+    monkeypatch.setattr(identity, "_WARMED", threading.Event())
+    # A read that fails at start is not kept, and the STAT and load paths
+    # do not read again.
+    _REAL_WARM()
+    assert (_REAL_CORES(), _REAL_CHIP(), len(reads)) == (0, "Apple M4 Max", 1)
+    # The next start reads it, and from then on it is kept.
+    _REAL_WARM()
+    assert (_REAL_CORES(), _REAL_CORES(), len(reads)) == (40, 40, 2)
+    # A listener's start is that read.
+    calls = []
+    monkeypatch.setattr(identity, "warm", lambda: calls.append(1))
+    make_node("alpha").listen()
+    assert calls == [1]
+
+
+def test_an_ioreg_answer_that_does_not_decode_or_is_absurd_is_no_count(monkeypatch):
+    def undecodable(*a, **k):
+        raise UnicodeDecodeError("utf-8", b"\xff", 0, 1, "invalid start byte")
+    monkeypatch.setattr(subprocess, "run", undecodable)
+    assert identity.read_gpu_cores() == 0
+    assert identity._sysctl("machdep.cpu.brand_string") == ""
+    out = subprocess.CompletedProcess([], 0, '  | "gpu-core-count" = 99999\n', "")
+    monkeypatch.setattr(subprocess, "run", lambda *a, **k: out)
+    assert identity.read_gpu_cores() == 0

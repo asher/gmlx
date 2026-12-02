@@ -10,15 +10,22 @@ every route but ``/health`` is:
   ``gmlx cluster plan --json`` prints it. The body names ``model`` and may
   set ``ctx``, ``width``, ``nodes`` and ``cuts``; with neither of the last
   two, a pin set at run time plans as the next load runs (``pinned``).
+  ``pin`` is the file's pin set at run time, or null.
 - ``POST /v1/cluster/pin``: fix the Macs, the cuts or both of a configured
   model's next loads, which then split as under ``cluster: always``, and
   unload the model so the next request loads it so. A body with no
   ``nodes`` and no ``cuts`` drops the pin. A pin every load would refuse
   is refused before anything changes: 400 for cuts the model does not
   take, 409 for a model that a setting or its type keeps on one Mac.
+  ``expect``, the pin the caller takes to be the file's now (null for
+  none), makes the change only if it is: else 409 with the pin it has.
+  ``learn: false`` keeps the splits made at the pin from saving what they
+  measure (``gmlx.cluster.profile``).
 - ``GET /v1/cluster/ledger``: the stage ledger of each hop of each split
   (``gmlx.cluster.ledger``), and each split's Mac layer times and link
   rates as a profile holds them (``measured``, ``gmlx.cluster.profile``).
+  ``seq`` is the number of the last stage recorded; with ``?since=N`` the
+  summaries and ``measured`` read only the stages after stage N.
 
 The ``cluster`` section of ``/v1/metrics`` is :func:`node_view`, present
 while the cluster runs.
@@ -29,11 +36,14 @@ import asyncio
 import importlib
 import logging
 import os
+import threading
 
 _log = logging.getLogger(__name__)
 
 _APP = "gmlx._vendor.mlx_vlm.server.app"
 _FLAG = "_gmlx_cluster_route"
+# Held from a pin's check of ``expect`` until it is stored.
+_PIN_LOCK = threading.Lock()
 
 __all__ = ["install", "ledger_view", "node_view", "split_view"]
 
@@ -58,6 +68,15 @@ def _hop_view(hop, *, ledger: bool) -> dict:
     if ledger:
         view["ledger"] = hop.ledger.summary()
     return view
+
+
+def _pin_doc(pins, learn: bool = True) -> dict | None:
+    if pins is None:
+        return None
+    doc = {"nodes": list(pins.nodes), "cuts": list(pins.cuts)}
+    if not learn:
+        doc["learn"] = False
+    return doc
 
 
 def split_view(entry, *, ledger: bool = True) -> dict:
@@ -95,28 +114,31 @@ def node_view(node) -> dict:
     return view
 
 
-def ledger_view(node) -> dict:
+def ledger_view(node, since: int = 0) -> dict:
     """The stage ledger of each hop of each split this Mac coordinates,
-    and what it says of each Mac and link."""
+    and what it says of each Mac and link, from the stages recorded after
+    stage number ``since``; ``seq`` is the number of the last one."""
+    from .ledger import seq
     from .profile import measure
 
+    last = seq()
     out = []
     for e in _entries(node):
         view = split_view(e, ledger=False)
         view["hops"] = [{"peer": str(h.peer), "start": h.start, "end": h.end,
-                         **h.ledger.summary()} for h in e.split.hops]
-        view["measured"] = measure(e.split)
+                         **h.ledger.summary(since)} for h in e.split.hops]
+        view["measured"] = measure(e.split, since)
         out.append(view)
-    return {"splits": out}
+    return {"seq": last, "splits": out}
 
 
 # The routes.
 
-def _error(status: int, message: str, err_type: str = "invalid_request_error"):
+def _error(status: int, message: str, err_type: str = "invalid_request_error", **extra):
     from fastapi.responses import JSONResponse
 
     return JSONResponse(status_code=status,
-                        content={"error": {"message": message, "type": err_type}})
+                        content={"error": {"message": message, "type": err_type}, **extra})
 
 
 def _authed(request) -> None:
@@ -213,19 +235,45 @@ def plan(body: dict) -> dict:
     nodes, cuts = _pin_fields(body)
     # With neither in the body, a pin set at run time plans as the next
     # load runs.
-    pinned = (node.splits.pinned(path) if nodes is None and cuts is None and node is not None
-              and node.splits is not None else None)
+    current, learn = (node.splits.pin_state(path) if node is not None
+                      and node.splits is not None else (None, True))
+    pinned = current if nodes is None and cuts is None else None
     if pinned is not None:
         nodes, cuts = list(pinned.nodes), list(pinned.cuts)
     doc = plan_doc(model, path, setting, ccfg, home, ctx=_int_or_none(body, "ctx"),
                    width=_int_or_none(body, "width"), nodes=nodes, cuts=cuts,
                    flags=("nodes", "cuts"))
     doc["pinned"] = pinned is not None
+    doc["pin"] = _pin_doc(current, learn)
     return doc
 
 
 class Refused(Exception):
     """A request the cluster's state cannot take (409)."""
+
+
+class PinChanged(Refused):
+    """A pin whose ``expect`` is not the file's pin now (409), which
+    ``pin`` holds."""
+
+    def __init__(self, message: str, pin):
+        super().__init__(message)
+        self.pin = pin
+
+
+def _expected(body: dict):
+    """``(whether the body has expect, the pin it expects)``."""
+    from .cli import PinError, plan_pins
+
+    if "expect" not in body:
+        return False, None
+    v = body["expect"]
+    if v is None:
+        return True, None
+    if not isinstance(v, dict):
+        raise PinError(f"expect is a pin or null, got {v!r}")
+    pins, _forced = plan_pins(*_pin_fields(v), None, flags=("expect.nodes", "expect.cuts"))
+    return True, pins
 
 
 def pin(body: dict) -> dict:
@@ -243,10 +291,20 @@ def pin(body: dict) -> dict:
     if (getattr(setting, "split", None) or node.ccfg.split) == "never":
         raise Refused(f"{model} is cluster: never, so no pin applies to it")
     pins, _forced = plan_pins(*_pin_fields(body), None, flags=("nodes", "cuts"))
+    learn = body.get("learn", True)
+    if not isinstance(learn, bool):
+        raise ValueError(f"learn is true or false, got {learn!r}")
+    expects, expected = _expected(body)
     check_pinned_nodes(pins, node.name, node.home.peers())
     if pins is not None:
         _check_pin(model, path, rm, pins)
-    node.splits.pin(path, pins)
+    with _PIN_LOCK:
+        now, now_learn = node.splits.pin_state(path)
+        if expects and now != expected:
+            raise PinChanged(f"the pin of {model} is not the one expected: it is "
+                             f"{_pin_text(now) if now is not None else 'none'}",
+                             _pin_doc(now, now_learn))
+        node.splits.pin(path, pins, learn=learn)
     busy = False
     evicted = False
     try:
@@ -303,13 +361,13 @@ def _pin_text(pins) -> str:
     return "; ".join(parts)
 
 
-def ledger() -> dict:
+def ledger(since: int = 0) -> dict:
     """``GET /v1/cluster/ledger``."""
     node, off, _cfg = _state()
     if node is None or node.reason() is not None:
         return {"enabled": False, "reason": off if node is None else node.reason(),
                 "splits": []}
-    return {"enabled": True, **ledger_view(node)}
+    return {"enabled": True, **ledger_view(node, since)}
 
 
 def install(app) -> None:
@@ -325,6 +383,8 @@ def install(app) -> None:
             return fn(*args)
         except PinError as e:
             return _error(400, str(e))
+        except PinChanged as e:
+            return _error(409, str(e), "conflict", pin=e.pin)
         except Refused as e:
             return _error(409, str(e), "conflict")
         except LookupError as e:
@@ -357,8 +417,11 @@ def install(app) -> None:
 
     async def cluster_ledger(request: Request):
         _authed(request)
+        raw = request.query_params.get("since", "0")
+        if not (raw.isascii() and raw.isdigit() and len(raw) <= 19):
+            return _error(400, f"since is a stage number, got {raw[:40]!r}")
         # The percentiles sort up to KEEP stages per field, hop and phase.
-        return await asyncio.to_thread(run, ledger)
+        return await asyncio.to_thread(run, ledger, int(raw))
 
     for path, method, fn in (("/v1/cluster", "GET", cluster_status),
                              ("/v1/cluster/plan", "POST", cluster_plan),

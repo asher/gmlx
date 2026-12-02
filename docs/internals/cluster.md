@@ -371,16 +371,21 @@ which read the node, why the cluster is off and the config through
 `patches.cluster.state()`, whether the cluster runs or not. `GET
 /v1/cluster` is `cli.status_doc` with the node's view over it, and
 reaches the peers only with `?check=1`. `POST /v1/cluster/plan` is
-`cli.plan_doc` for a configured model id. `POST /v1/cluster/pin` checks
-the pin as `plan --nodes --cuts` does, then what no run time changes and
-every load would refuse: a setting `kept_here` names under `always`
-(409, with the setting), a model whose type no adapter splits or that
-has no legal cut (409), and cuts `segment.split` refuses for the
-GGUF's trunk (400). Only then does it store the pin in `Splits` by the
-file's real path, and evict the model unless a request holds it; the
+`cli.plan_doc` for a configured model id, with `pin`, the run-time pin
+of that very file (by its real path) or null. `POST /v1/cluster/pin`
+checks the pin as `plan --nodes --cuts` does, then what no run time
+changes and every load would refuse: a setting `kept_here` names under
+`always` (409, with the setting), a model whose type no adapter splits
+or that has no legal cut (409), and cuts `segment.split` refuses for the
+GGUF's trunk (400). Only then, under one lock of the routes, does it
+compare `expect`, when the body has it, with the file's pin (409 with
+`pin`, the pin it has, on a mismatch), store the pin in `Splits` by the
+file's real path, with `learn` (false keeps the splits made at the pin
+from learning), and evict the model unless a request holds it; the
 evict leaves the model's keep mark (`evict(keep_mark=True)`), as the
 model loads again at the pin. The ledger route reads the summaries on a
-worker thread.
+worker thread; `?since=N` limits them and `measured` to the stages
+numbered after N, and `seq` is the number of the last stage.
 `Splits.prepare` reads a stored pin before the model's own pins and
 makes the split as under `always`. The runtime snapshot adds the node's
 view as `cluster`. A launch session socket refuses the four routes, as
@@ -685,18 +690,23 @@ block of each FORWARD reply carries `t_recv_ns`, `t_send_ns`,
 differences are used, so the two clocks need not agree. `wire_us` is
 `rtt_us` less `t_send_ns - t_recv_ns`. A request's first forward makes
 its caches with a `CACHE_MAKE` between the tensors and the send, which
-no field counts. `tokens` is the rows of the hidden state sent, so a
-prefill stage's times read per token.
+no field counts. `tokens` is the hidden state's batch rows times its
+columns (a wide-residual family's streams are one token's), so a prefill
+stage's times read per token.
 
 The ledger keeps the last `KEEP` (1024) stages of each phase in a deque
 and counts every one; a phase other than `prefill` counts as `decode`.
-`summary()` gives the nearest-rank p50 and p95 of each field, from one
-tuple per kept stage, and `stages(phase)` the kept stages themselves. The sink
-of `GMLX_CLUSTER_LOG` opens the file at the first stage after the
-variable is set, writes the header to a new or empty file, flushes each
-row, and follows the variable when it changes or goes. A file that
-cannot be written logs one warning and is left until the variable
-changes.
+Each stage takes the next number of one count over the process
+(`ledger.seq()` reads the last). `summary(since)` gives the nearest-rank
+p50 and p95 of each field, from one tuple per kept stage numbered after
+`since` (0: all, with `count` every stage recorded), and
+`stages(phase, since)` the kept stages themselves. The sink of
+`GMLX_CLUSTER_LOG` opens the file at the first stage after the variable
+is set, writes the header to a new or empty file, flushes each row, and
+follows the variable when it changes or goes. A file whose first line is
+another header is left alone: the rows go to the first of `FILE.1`,
+`FILE.2` and on that is empty or has this header. A file that cannot be
+written logs one warning and is left until the variable changes.
 
 ## Segments hosted here
 
@@ -1123,7 +1133,10 @@ prices a split coordinator's capacity table.
   (Profiles, below), by the objective; the most layers on this
   Mac, then on each Mac in turn; then the node names. For each order of
   the Macs a search over the legal cuts finds the best cuts, so the plan
-  depends only on its inputs.
+  depends only on its inputs. Times rank only when every order of that
+  many Macs that fits (every Mac that fits the whole model, for a thin
+  coordinator) has them; else each order is ranked as without a profile,
+  the plan has no estimates and its reason says the profile is not read.
 - A split always has two Macs or more: this Mac first, holding layer 0,
   and at least one paired Mac. `nodes` names this Mac too, so one name is
   refused by the config, by `gmlx cluster plan --nodes` and by
@@ -1180,25 +1193,32 @@ arms a bench found fastest, which the planner does not read.
   for decode takes the median hop of the covered peers. A phase the
   profile times for no Mac stays untimed (nothing scales its estimates),
   so a profile without prefill times plans for decode. With no Mac
-  covered the estimates alone are read, and only when two Macs'
-  estimates differ, so Macs of one chip plan as they did without a
-  profile. A Mac whose chip
-  the estimates do not know leaves them out: a Mac the profile does not
-  cover then leaves the plan without times (`_Pricer.times` is None).
-  `Profile.source` names what the times came from in the plan's reason.
+  covered the estimates alone are read, and only when two Macs' chips
+  differ by name, so Macs of one chip plan as they did without a
+  profile, whatever cores each reports. A Mac whose chip the estimates
+  do not know leaves them out, as does an error in them (one line): an
+  order with a Mac the profile does not cover then has no times
+  (`_Pricer.times` is None), and the planner ranks as without a profile
+  (the order, above). `Profile.source` names what the times came from in
+  the plan's reason. `gmlx cluster plan` and the plan route say in
+  `profile_unused` why a saved profile was not read.
 - `prior.py` holds the chip estimates. `rates(chip, gpu_cores)` parses
-  `Apple M<gen>[ Pro| Max| Ultra]` into memory bandwidth and GPU
-  operations per second from a table of published figures: the full
-  part's bandwidth and cores per generation and tier, a Max of fewer
-  cores than the full part from M3 on scaled by its cores, a core's FP16
+  the whole brand string `Apple M<gen>[ Pro| Max| Ultra]`, a generation
+  of one or two digits, into memory bandwidth and GPU operations per
+  second from a table of published figures, each row's source in a
+  comment: the full part's bandwidth and cores per generation and tier,
+  a Max of fewer cores than the full part from M3 on at its published
+  bandwidth (`_BINNED_MAX`) or else scaled by its cores, a core's FP16
   rate per generation, times `NAX_GAIN` from `NAX_FROM` (M5) on, whose
   GPU cores carry neural accelerators. A later generation reads as the
   latest in the table. `layer_times(offers, costs)` is the mean layer's
   step bytes over the bandwidth (decode) and twice its step parameters
   over the GPU rate (prefill, per token). A Mac reports `chip` in STAT
-  (and HELLO) and `gpu_cores` in STAT, from `ioreg`'s `gpu-core-count`;
-  an Offer carries both, 0 cores when a Mac reports none (the full
-  part's).
+  (and HELLO) and `gpu_cores` in STAT, from `ioreg`'s `gpu-core-count`,
+  both read once when the listener starts (`identity.warm`), not on the
+  STAT or load paths; a read that fails is not kept. An Offer carries
+  both, the chip as `peer_text` shows it and 0 cores for a count that is
+  not an int from 1 to 512 (the full part's).
 - `LayerCosts.step_bytes` is what a decode step reads of each layer: a
   routed expert tensor (`*_exps`, three dimensions) at the share a token
   picks, the config's top-k over its experts, every other tensor whole.
@@ -1213,8 +1233,9 @@ arms a bench found fastest, which the planner does not read.
   `Prepared.install` sets. The embedding's row lookup and sampling stay
   in it. A decode time is per step; a prefill time is per token. A
   link's `rtt_s` is the median decode `wire_us`, and its rate the
-  prefill bytes over the wire time past it. `GET /v1/cluster/ledger`
-  answers it as each split's `measured`.
+  prefill bytes over the wire time past it. `measure(split, since)`
+  reads only the stages numbered after `since`. `GET
+  /v1/cluster/ledger` answers it as each split's `measured`.
 - A split learns when it closes: `Split.close` unloads the remote
   segments, then calls `Split.on_close`, which `Prepared.install` sets to
   `Splits.learn`. It measures the split and folds the result into the
@@ -1223,17 +1244,36 @@ arms a bench found fastest, which the planner does not read.
   at most `HopLedger.KEEP` stages so the profile follows the Macs as they
   run now; a Mac whose saved node id is another's starts over; node ids
   come from this Mac's and the peer records, chips from the offers the
-  split was planned over. A split that measured no stage writes nothing;
-  a profile that cannot be read is started over. A write that fails is
-  logged once per model and the close goes on. `source` becomes
-  `served`. The next load reads the file again.
+  split was planned over; a Mac whose node id changed loses its links
+  too. A split that measured no stage writes nothing; a profile that
+  cannot be read is started over. A failure anywhere in it, the measure
+  and the peer lookups too, is logged once per model and the close goes
+  on. `source` becomes `served`. The next load reads the file again. A
+  split made at a pin set with `learn` false, or with `cluster.learn`
+  false, does not learn. `save` writes a temporary file, syncs it and
+  renames it over the profile, and removes it when the write fails. A
+  time is at most `_MOST_S` (60 s) and a rate at most 1e13 bytes a
+  second, or it is dropped at load; a profiles folder that cannot be
+  read is no profile, with one line per folder.
 - `gmlx cluster bench` is a client of the server on this Mac. Each arm
-  is pinned through the pin route, run with a warm request and the timed
-  ones, each prompt led by a nonce so no prefix cache holds it, and read
-  from the ledger route; the pin the model had is put back at the end.
-  `--save-profile` writes the median over the arms, and refuses a server
-  whose node id is not this Mac's. Its JSON has the top level of
-  `bench/serve-bench.py`.
+  is pinned through the pin route with `expect` (the pin the bench set
+  last, or the file's pin from the plan route at the start) and `learn`
+  false, sent again while it is answered busy for at most
+  `--restore-wait`; a 409 for a changed pin stops the bench and leaves
+  that pin. The arm runs a warm request, reads the ledger's `seq` once it
+  stops moving, runs the timed ones, each prompt led by a nonce so no
+  prefix cache holds it, and reads the ledger route `?since=` that
+  number, so the warm request is never measured. A request whose stream
+  reports an error, sends a line that is not JSON, ends before `[DONE]`
+  or times out is kept with its error and left out of the medians. The
+  sweep with no `--cuts` runs the planner's cut and up to `AUTO_ARMS` (5)
+  more, spread over the run of legal cuts that fit, found by bisection
+  from the planner's. At the end the file's old pin is put back with
+  `expect`: `meta.restore` is `done`, `changed` (another client's pin is
+  left) or `busy` (the line gives the command); the command exits 1
+  unless `done`. `--save-profile` writes the median over the arms, and
+  refuses a server whose node id is not this Mac's; `--out` is written
+  either way. Its JSON has the top level of `bench/serve-bench.py`.
 
 `tests/cluster/test_profile.py`, `tests/cluster/test_prior.py` and
 `tests/cluster/test_cluster_bench.py` cover them.

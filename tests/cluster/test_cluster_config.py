@@ -99,6 +99,7 @@ def test_pins_under_a_server_never_are_refused():
     ({"reserve_gb": -1}, "at least 0"),
     ({"enabled": "yes"}, "true or false"),
     ({"discover": 1}, "true or false"),
+    ({"learn": "no"}, "cluster.learn: expected true or false"),
     ({"bind": ""}, "thunderbolt"),
     ({"bind": "0.0.0.0"}, "every network"),
     ({"bind": "::"}, "every network"),
@@ -118,12 +119,14 @@ def test_the_cluster_block_parses():
         "enabled": True, "name": "studio", "port": 9000, "bind": "loopback",
         "discover": False, "split": "always", "reserve_gb": 4, "timeout_s": 30,
         "forward_timeout_s": 120, "load_queue_timeout_s": 900, "drain_wait_s": 0,
-        "load_timeout_s": 7200, "push_dir": "/models", "push_reserve_gb": 50}})
+        "load_timeout_s": 7200, "push_dir": "/models", "push_reserve_gb": 50,
+        "learn": False}})
     assert cfg.cluster == ClusterCfg(
         enabled=True, name="studio", port=9000, bind="loopback", discover=False,
         split="always", reserve_gb=4.0, timeout_s=30.0, forward_timeout_s=120.0,
         load_queue_timeout_s=900.0, drain_wait_s=0.0, load_timeout_s=7200.0,
-        push_dir="/models", push_reserve_gb=50.0)
+        push_dir="/models", push_reserve_gb=50.0, learn=False)
+    assert ClusterCfg().learn is True
 
 
 def test_the_load_cap_defaults_to_an_hour():

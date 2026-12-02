@@ -268,13 +268,15 @@ def test_learning_folds_new_times_into_the_saved_ones():
                                                 decode_samples=5),
                      "gamma": profile.node_entry(node_id="n3", decode_layer_s=1e-3,
                                                  decode_samples=500)},
-           "links": {"beta": {"tcp": {"rtt_s": 4e-4, "bytes_per_s": 1e9, "samples": 2}}}}
+           "links": {"beta": {"tcp": {"rtt_s": 4e-4, "bytes_per_s": 1e9, "samples": 2}},
+                     "gamma": {"tcp": {"rtt_s": 4e-4, "bytes_per_s": 1e9, "samples": 2}}}}
     got = {"nodes": {"alpha": profile.node_entry(decode_layer_s=1e-3, decode_samples=1,
                                                  prefill_layer_s=2e-5, prefill_samples=2),
                      "beta": profile.node_entry(decode_layer_s=2e-3, decode_samples=4),
                      "gamma": profile.node_entry(decode_layer_s=3e-3, decode_samples=8),
                      "delta": profile.node_entry()},
-           "links": {"beta": {"tcp": {"rtt_s": 1e-4, "bytes_per_s": None, "samples": 2}}}}
+           "links": {"beta": {"tcp": {"rtt_s": 1e-4, "bytes_per_s": None, "samples": 2}},
+                     "gamma": {"tcp": {"rtt_s": 1e-4, "bytes_per_s": None, "samples": 2}}}}
     ids = {"alpha": "n1", "beta": "n9", "gamma": "n3", "delta": "n4"}
     assert profile.merge(doc, got, ids=ids, chips={"alpha": "Apple M2"}, keep=keep)
     a = doc["nodes"]["alpha"]
@@ -290,8 +292,10 @@ def test_learning_folds_new_times_into_the_saved_ones():
     assert g["decode_samples"] == keep
     # A Mac with no stage measured is not written.
     assert "delta" not in doc["nodes"]
-    assert doc["links"]["beta"]["tcp"] == {"rtt_s": pytest.approx(2.5e-4),
-                                           "bytes_per_s": 1e9, "samples": 4}
+    assert doc["links"]["gamma"]["tcp"] == {"rtt_s": pytest.approx(2.5e-4),
+                                            "bytes_per_s": 1e9, "samples": 4}
+    # beta's link was another Mac's: it starts over too.
+    assert doc["links"]["beta"]["tcp"] == {"rtt_s": 1e-4, "bytes_per_s": None, "samples": 2}
     assert not profile.merge(doc, {"nodes": {"delta": profile.node_entry()}, "links": {}},
                              ids=ids, chips={}, keep=keep)
 
@@ -342,3 +346,208 @@ def test_a_models_optimize_setting_chooses_what_its_cuts_favor(macs, gguf, monke
     ccfg = ClusterCfg(name="alpha", port=alpha.node.listener.port, optimize="prefill")
     got = cli.plan_doc("tiny", gguf[0], ModelClusterCfg(split="always"), ccfg, alpha.node.home)
     assert got["plan"]["nodes"] == ["alpha", "beta"] and got["plan"]["objective"] == "prefill"
+
+
+# What no profile may do: fail a load, or rank Macs it does not time.
+
+def test_an_unreadable_profiles_folder_is_no_profile_said_once(tmp_path, caplog, macs, gguf):
+    home = ClusterHome(tmp_path / "c")
+    profile.save(home, IDENT, _doc())
+    caplog.set_level(logging.WARNING, logger=profile.__name__)
+    folder = tmp_path / "c" / "profiles"
+    os.chmod(folder, 0)
+    try:
+        assert profile.load(home, IDENT) is None
+        assert profile.load(home, "cd" * 32) is None
+    finally:
+        os.chmod(folder, 0o755)
+    lines = [r.getMessage() for r in caplog.records if r.name == profile.__name__]
+    assert len(lines) == 1 and "cannot be read" in lines[0], lines
+    # A load plans as without it.
+    alpha = macs[0]
+    profile.save(alpha.node.home, gguf[1], _doc())
+    mine = alpha.node.home.path / "profiles"
+    os.chmod(mine, 0)
+    try:
+        plan = alpha.acquire(gguf[0], ALWAYS).split.plan
+    finally:
+        os.chmod(mine, 0o755)
+    assert plan.nodes == ("alpha", "beta")
+
+
+def test_a_time_past_any_mac_is_dropped_and_never_fails_a_load(macs, gguf, tmp_path):
+    alpha, beta, _gamma = macs
+    home = ClusterHome(tmp_path / "c")
+    doc = _doc(alpha={"decode_layer_s": 61.0, "prefill_layer_s": 1e300},
+               beta={"decode_layer_s": 2e-3})
+    doc["links"] = {"beta": {"tcp": {"rtt_s": 1e300, "bytes_per_s": 1e14}}}
+    profile.save(home, IDENT, doc)
+    got = profile.load(home, IDENT)
+    assert got["nodes"]["alpha"] == profile.node_entry()
+    assert got["nodes"]["beta"]["decode_layer_s"] == 2e-3
+    assert got["links"]["beta"]["tcp"] == {"rtt_s": None, "bytes_per_s": None, "samples": 0}
+    doc = _doc(alpha={"node_id": alpha.node.home.node_id(), "decode_layer_s": 4e-3},
+               beta={"node_id": beta.node.home.node_id(), "decode_layer_s": 1e300})
+    profile.save(alpha.node.home, gguf[1], doc)
+    assert alpha.acquire(gguf[0], ALWAYS).split.plan.kind == "split"
+
+
+def test_a_profile_that_times_some_macs_plans_as_without_one(macs, gguf):
+    """The profile covers alpha and gamma and says gamma is very slow;
+    beta, which fits as well, has no time, so no order is ranked by
+    times."""
+    alpha, beta, gamma = macs
+    first = alpha.acquire(gguf[0], ALWAYS)
+    plain = first.split.plan
+    assert alpha.pool.evict(gguf[0]) and first.gone.wait(60)
+    doc = _doc(alpha={"node_id": alpha.node.home.node_id(), "decode_layer_s": 4e-3},
+               gamma={"node_id": gamma.node.home.node_id(), "decode_layer_s": 1.0})
+    path = profile.save(alpha.node.home, gguf[1], doc)
+    # beta reports no chip, so no estimate fills its time.
+    host = beta.node.listener
+    stock = host.stat_provider
+    host.stat_provider = lambda: ({**stock()[0], "chip": ""}, stock()[1])
+    timed = alpha.acquire(gguf[0], ALWAYS).split.plan
+    assert (timed.nodes, timed.cuts) == (plain.nodes, plain.cuts) == (("alpha", "beta"), (1,))
+    assert timed.est_token_s is None
+    assert any("does not time every Mac" in r for r in timed.reasons), timed.reasons
+    doc = cli.plan_doc("tiny", gguf[0], ModelClusterCfg(split="always"),
+                       ClusterCfg(name="alpha", port=alpha.node.listener.port), alpha.node.home)
+    assert doc["profile"] == str(path)
+    assert doc["profile_unused"] == "it does not time every Mac a split here could use"
+
+
+def test_the_plan_says_when_a_saved_profile_is_not_used(macs, gguf, capsys):
+    alpha = macs[0]
+    ccfg = ClusterCfg(name="alpha", port=alpha.node.listener.port)
+    path = _save(macs, gguf, gamma_id="ff" * 16)
+    doc = cli.plan_doc("tiny", gguf[0], ModelClusterCfg(split="always"), ccfg,
+                       alpha.node.home)
+    assert doc["profile_unused"] is None and doc["plan"]["est_token_s"] is not None
+    # Every node id another's: the profile times none of these Macs.
+    profile.save(alpha.node.home, gguf[1], _doc(alpha={"node_id": "ee" * 16,
+                                                       "decode_layer_s": 4e-3}))
+    doc = cli.plan_doc("tiny", gguf[0], ModelClusterCfg(split="always"), ccfg,
+                       alpha.node.home)
+    assert doc["profile"] == str(path)
+    assert doc["profile_unused"] == "it times none of these Macs by their node ids"
+    cli._print_plan(doc)
+    assert f"profile {path} (not used: it times none" in capsys.readouterr().out
+    _save(macs, gguf)
+    doc = cli.plan_doc("tiny", gguf[0], None, ccfg, alpha.node.home)
+    assert doc["plan"]["kind"] == "local"
+    assert doc["profile_unused"] == "the model stays on this Mac"
+
+
+def test_the_plan_reads_a_files_identity_once_while_it_is_unchanged(macs, gguf, monkeypatch):
+    from gmlx.cluster import identity
+
+    reads = []
+    real = identity.gguf_identity
+    monkeypatch.setattr(identity, "_KNOWN", {})
+    monkeypatch.setattr(identity, "gguf_identity", lambda p: reads.append(p) or real(p))
+    ccfg = ClusterCfg(name="alpha", port=macs[0].node.listener.port)
+    for _ in range(3):
+        doc = cli.plan_doc("tiny", gguf[0], None, ccfg, macs[0].node.home)
+        assert doc["identity"] == gguf[1]
+    assert len(reads) == 1
+
+
+def test_a_profile_is_written_whole_or_not_at_all(tmp_path, monkeypatch):
+    home = ClusterHome(tmp_path / "c")
+    path = profile.save(home, IDENT, _doc(alpha={"decode_layer_s": 2e-3}))
+    before = path.read_text()
+    synced = []
+    real_fsync = os.fsync
+    monkeypatch.setattr(os, "fsync", lambda fd: synced.append(fd) or real_fsync(fd))
+    profile.save(home, IDENT, _doc(alpha={"decode_layer_s": 3e-3}))
+    assert synced
+
+    def refuse(src, dst):
+        raise OSError("disk full")
+    monkeypatch.setattr(os, "replace", refuse)
+    with pytest.raises(OSError, match="disk full"):
+        profile.save(home, IDENT, _doc(alpha={"decode_layer_s": 9e-3}))
+    assert sorted(p.name for p in path.parent.iterdir()) == [path.name]
+    assert path.read_text() != before and "0.003" in path.read_text()
+
+
+def test_a_peers_chip_is_kept_short_and_printable(macs, gguf, tmp_path):
+    from gmlx.cluster.identity import peer_text
+    from gmlx.cluster.placement import peer_offer
+
+    raw = "Apple M1\n\x1b[31m" + "x" * 20000
+    assert peer_offer("beta", {"offer_bytes": 1, "chip": raw}).chip == peer_text(raw)
+    for cores, kept in ((10**400, 0), (10**6, 0), (513, 0), (True, 0), (512, 512), (40, 40)):
+        assert peer_offer("beta", {"offer_bytes": 1, "gpu_cores": cores}).gpu_cores == kept
+    # A chip saved long or with escapes reads back shown.
+    home = ClusterHome(tmp_path / "c")
+    profile.save(home, IDENT, _doc(beta={"chip": raw, "decode_layer_s": 2e-3}))
+    chip = profile.load(home, IDENT)["nodes"]["beta"]["chip"]
+    assert chip == peer_text(raw) and len(chip) <= 200 and chip.isprintable()
+    # A peer that says so plans and learns as a short chip.
+    alpha, beta, _gamma = macs
+    host = beta.node.listener
+    stock = host.stat_provider
+    host.stat_provider = lambda: ({**stock()[0], "chip": raw, "gpu_cores": 10**400},
+                                  stock()[1])
+    entry = alpha.acquire(gguf[0], PINNED)
+    drive(entry.split.owner, entry.split.owner.make_cache())
+    _close(alpha, gguf[0], entry)
+    saved = profile.load(alpha.node.home, gguf[1])
+    assert saved["nodes"]["beta"]["chip"] == peer_text(raw)
+
+
+def test_learning_is_off_with_cluster_learn_false(macs, gguf, monkeypatch):
+    alpha = macs[0]
+    monkeypatch.setattr(alpha.splits, "ccfg",
+                        ClusterCfg(name="alpha", port=alpha.node.listener.port, learn=False))
+    entry = alpha.acquire(gguf[0], PINNED)
+    drive(entry.split.owner, entry.split.owner.make_cache())
+    _close(alpha, gguf[0], entry)
+    assert profile.load(alpha.node.home, gguf[1]) is None
+
+
+def test_a_failure_while_learning_leaves_the_close_as_it_was(macs, gguf, monkeypatch,
+                                                            caplog):
+    from split_macs import segments
+
+    alpha, beta, _gamma = macs
+    caplog.set_level(logging.WARNING, logger="gmlx.cluster.prepare")
+
+    def broken(*a, **k):
+        raise KeyError("a peer record")
+    for where, name in ((profile, "measure"), (alpha.node.home, "find")):
+        with monkeypatch.context() as m:
+            m.setattr(where, name, broken)
+            entry = alpha.acquire(gguf[0], PINNED)
+            drive(entry.split.owner, entry.split.owner.make_cache())
+            _close(alpha, gguf[0], entry)
+        beta.node.settle()
+        assert segments(beta) == []
+    lines = [r.getMessage() for r in caplog.records if "a peer record" in r.getMessage()]
+    assert len(lines) == 1 and "tiny.gguf" in lines[0], lines
+    assert profile.load(alpha.node.home, gguf[1]) is None
+
+
+def test_a_links_rate_is_the_prefill_bytes_over_the_wire_time_past_its_round_trip():
+    from gmlx.cluster import ledger as L
+    from gmlx.cluster.protocol import Stats
+
+    def stage(wire_us: int, nbytes: int):
+        # The follower holds each request 1 us; the rest of the round trip
+        # is the wire's.
+        return L.stage_of(t0_ns=0, t_eval_ns=0, t_ser_ns=0, t_sent_ns=0,
+                          t_reply_ns=(wire_us + 1) * 1000, t_done_ns=(wire_us + 1) * 1000,
+                          bytes_out=nbytes // 2, bytes_in=nbytes // 2,
+                          stats=Stats(t_recv_ns=0, t_send_ns=1000, queue_ns=0, compute_ns=0),
+                          tokens=1)
+
+    led = L.HopLedger("beta", 1, 2)
+    for wire in (90, 100, 110):
+        led.record("decode", stage(wire, 64))
+    led.record("prefill", stage(1100, 10**6))
+    got = profile._link_times(led)
+    assert got["rtt_s"] == pytest.approx(100e-6) and got["samples"] == 3
+    # A megabyte over the millisecond past the 100 us round trip.
+    assert got["bytes_per_s"] == pytest.approx(1e9)

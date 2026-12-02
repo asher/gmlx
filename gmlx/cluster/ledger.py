@@ -21,9 +21,12 @@ times in microseconds on this Mac's monotonic clock and the follower's:
   request in the forward.
 
 A :class:`HopLedger` keeps the last ``KEEP`` stages of each phase
-(``prefill`` and ``decode``) and gives their count, p50 and p95. With
-``GMLX_CLUSTER_LOG`` set to a file path, every stage is also appended to
-that file as a CSV row.
+(``prefill`` and ``decode``) and gives their count, p50 and p95. Each
+stage takes the next number of one count over the process (:func:`seq`),
+so a reader can take only the stages recorded after a number it read
+before. With ``GMLX_CLUSTER_LOG`` set to a file path, every stage is also
+appended to that file as a CSV row; a file whose header is another's is
+left alone and the rows go to a new file beside it.
 """
 from __future__ import annotations
 
@@ -45,8 +48,25 @@ PHASES = ("prefill", "decode")
 # The stages kept per hop and phase for the percentiles.
 KEEP = 1024
 
-__all__ = ["ENV_LOG", "FIELDS", "KEEP", "PHASES", "HopLedger", "Stage", "percentile",
+__all__ = ["ENV_LOG", "FIELDS", "KEEP", "PHASES", "HopLedger", "Stage", "percentile", "seq",
            "stage_of"]
+
+# The number of the last stage recorded in this process, over every hop.
+_SEQ_LOCK = threading.Lock()
+_SEQ = [0]
+
+
+def seq() -> int:
+    """The number of the last stage recorded in this process; 0 before
+    any."""
+    with _SEQ_LOCK:
+        return _SEQ[0]
+
+
+def _next_seq() -> int:
+    with _SEQ_LOCK:
+        _SEQ[0] += 1
+        return _SEQ[0]
 
 
 @dataclass(frozen=True)
@@ -109,27 +129,30 @@ class HopLedger:
         self.start, self.end = int(start), int(end)
         self.model = model
         self._lock = threading.Lock()
+        # Each phase's kept stages as (number, stage), oldest first.
         self._stages = {p: deque(maxlen=int(keep)) for p in PHASES}
         self._counts = dict.fromkeys(PHASES, 0)
 
     def record(self, phase: str, stage: Stage) -> None:
         phase = phase if phase in PHASES else "decode"
         with self._lock:
-            self._stages[phase].append(stage)
+            self._stages[phase].append((_next_seq(), stage))
             self._counts[phase] += 1
         _SINK.write(self, phase, stage)
 
-    def stages(self, phase: str) -> list:
-        """The kept stages of ``phase``, oldest first."""
+    def stages(self, phase: str, since: int = 0) -> list:
+        """The kept stages of ``phase`` recorded after stage number
+        ``since``, oldest first."""
         with self._lock:
-            return list(self._stages.get(phase, ()))
+            return [s for n, s in self._stages.get(phase, ()) if n > since]
 
-    def summary(self) -> dict:
-        """Per phase: ``count`` (every stage recorded), ``kept`` (the last
-        stages the percentiles read) and each field's ``p50`` and ``p95``."""
+    def summary(self, since: int = 0) -> dict:
+        """Per phase: ``count`` (every stage recorded, or with ``since``
+        the kept ones after it), ``kept`` (the stages the percentiles read)
+        and each field's ``p50`` and ``p95``."""
         with self._lock:
-            kept = {p: list(s) for p, s in self._stages.items()}
-            counts = dict(self._counts)
+            kept = {p: [s for n, s in rows if n > since] for p, rows in self._stages.items()}
+            counts = dict(self._counts) if not since else {p: len(r) for p, r in kept.items()}
         out: dict = {}
         for phase in PHASES:
             rows = kept[phase]
@@ -180,8 +203,9 @@ class _Sink:
 
     def _open_locked(self, path: str) -> None:
         self._close_locked()
-        new = not os.path.exists(path) or os.path.getsize(path) == 0
-        self._file = open(path, "a", newline="", encoding="utf-8")
+        target = _own_file(path, self.HEADER)
+        new = not os.path.exists(target) or os.path.getsize(target) == 0
+        self._file = open(target, "a", newline="", encoding="utf-8")
         self._writer = csv.writer(self._file)
         self._path = path
         self._failed = None
@@ -195,6 +219,23 @@ class _Sink:
             except OSError:
                 pass
         self._file = self._writer = self._path = None
+
+
+def _own_file(path: str, header: tuple) -> str:
+    """``path``, unless it holds rows under another header: then the first
+    of ``path.1``, ``path.2`` and so on that is empty or has this one."""
+    want = ",".join(header)
+    candidate, n = path, 0
+    while True:
+        try:
+            with open(candidate, encoding="utf-8", errors="replace", newline="") as f:
+                first = f.readline().rstrip("\r\n")
+        except FileNotFoundError:
+            return candidate
+        if not first or first == want:
+            return candidate
+        n += 1
+        candidate = f"{path}.{n}"
 
 
 _SINK = _Sink()

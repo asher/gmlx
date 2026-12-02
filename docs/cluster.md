@@ -130,22 +130,32 @@ gmlx cluster bench big --sweep prefill-step --steps 512,1024,2048
 ```
 
 Each arm pins a placement, reloads the model at it and times its
-requests. The bench prints each arm's time to the first token and its
-prefill and decode rates, then puts back the pin the model had. Run it
-while nothing else uses the model.
+requests, after one warm request it does not count. Loading the model
+may unload other models no request is using. The bench prints each arm's
+time to the first token and its prefill and decode rates, then puts back
+the pin the model had. Run it while nothing else uses the model: a pin
+waits for the model's requests to end, for at most `--restore-wait`
+seconds, and when another client changes the pin during the bench, the
+bench stops and leaves that pin. If the old pin cannot be put back, the
+bench prints the command that does it and exits with status 1. A request
+ends at the end of its text or at `--max-tokens`; run the server with
+`--ignore-eos` to time every request at the same length.
 
 With `--save-profile` it writes each Mac's layer times and each link's
 round trip and rate to the model's profile, in `profiles/` beside the
 pairing keys. The planner reads it at the model's next load, and
-`gmlx cluster plan` names it: a faster Mac gets more layers. A profile
-belongs to the GGUF's contents, so a renamed file keeps it. One that
-cannot be read is skipped with one line, and the plan is made without
-it. Delete the file to plan without it. Pins and `cluster: never` win
-over any profile.
+`gmlx cluster plan` names it, and says when the plan does not use it and
+why: a faster Mac gets more layers. A profile belongs to the GGUF's
+contents, so a renamed file keeps it. One that cannot be read is skipped
+with one line, and the plan is made without it. A profile that does not
+time every Mac a split could use is not read for that plan. Pins and
+`cluster: never` win over any profile.
 
 Served requests tune it too: when a split model unloads, the times its
 requests measured are folded into its profile, and the next load plans
-from them. Before a model has a profile, the planner gives a Mac of a
+from them; the bench's own arms are not. To plan without a profile, set
+[`learn: false`](config.md#clusterlearn) in the `cluster` block and
+delete the file. Before a model has a profile, the planner gives a Mac of a
 slower chip fewer layers, from the chip's memory bandwidth and GPU cores.
 
 A profile times prompts and tokens apart, and a Mac can be fast at one

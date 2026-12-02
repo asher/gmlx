@@ -140,6 +140,9 @@ class Prepared:
     taken: bool = False
     # The offers the plan was made over.
     offers: list = field(default_factory=list)
+    # Whether the split saves what it measured when it closes: false under
+    # a pin set with learn false.
+    learn: bool = True
 
     @property
     def ready(self) -> bool:
@@ -231,8 +234,10 @@ class Splits:
         # The makes that claim a file, by its identity.
         self._claims: dict[str, list] = {}
         self._said: set = set()
-        # Pins set at run time, by the file's real path.
+        # Pins set at run time, by the file's real path, and the files
+        # whose pin keeps its splits from learning.
         self._pins: dict[str, Pins] = {}
+        self._quiet: set[str] = set()
 
     # The settings.
 
@@ -247,7 +252,7 @@ class Splits:
         policy = (getattr(setting, "split", None) or self.ccfg.split or "auto")
         if policy == "never":
             return None
-        pinned = self.pinned(model_path)
+        pinned, learn = self.pin_state(model_path)
         if pinned is not None:
             policy = "always"
         why, drop_vision = kept_here(spec, env, policy)
@@ -261,7 +266,7 @@ class Splits:
             return None
         prep = Prepared(self, str(model_path), policy,
                         pinned if pinned is not None else Pins.of(setting), setting,
-                        drop_vision=drop_vision, env=split_env(env, spec))
+                        drop_vision=drop_vision, env=split_env(env, spec), learn=learn)
         if policy == "always":
             try:
                 self.make(prep, None)
@@ -279,19 +284,29 @@ class Splits:
 
     # Pins set at run time.
 
-    def pin(self, model_path, pins: Pins | None) -> None:
+    def pin(self, model_path, pins: Pins | None, *, learn: bool = True) -> None:
         """Fix the Macs and cuts of the next loads of ``model_path``, or
-        drop its pin for None."""
+        drop its pin for None. With ``learn`` false, the splits made at
+        the pin do not save what they measure."""
         key = os.path.realpath(str(model_path))
         with self._lock:
+            self._quiet.discard(key)
             if pins is None:
                 self._pins.pop(key, None)
-            else:
-                self._pins[key] = pins
+                return
+            self._pins[key] = pins
+            if not learn:
+                self._quiet.add(key)
 
     def pinned(self, model_path) -> Pins | None:
+        return self.pin_state(model_path)[0]
+
+    def pin_state(self, model_path) -> tuple[Pins | None, bool]:
+        """The pin of ``model_path`` set at run time, or None, and whether
+        the splits made at it learn."""
+        key = os.path.realpath(str(model_path))
         with self._lock:
-            return self._pins.get(os.path.realpath(str(model_path)))
+            return self._pins.get(key), key not in self._quiet
 
     def pins_view(self) -> list:
         """Each pin set at run time: the file's name, its Macs and cuts."""
@@ -314,22 +329,25 @@ class Splits:
     def learn(self, prep: Prepared, split) -> None:
         """Fold the times ``split``'s ledgers measured into the saved
         profile of its file (``gmlx.cluster.profile.learn``), which the
-        next load plans from. A profile that cannot be written is logged
-        once per model."""
+        next load plans from, unless ``cluster.learn`` is false or the
+        split was made at a pin set with learn false. A profile that
+        cannot be written is logged once per model."""
         from . import ledger
         from . import profile as profiles
 
-        got = profiles.measure(split)
-        ids = {self.name: self.node_id}
-        for name in got["nodes"]:
-            rec = self.home.find(name) if name != self.name else None
-            if rec is not None:
-                ids[name] = rec.node_id
-        chips = {o.name: o.chip for o in prep.offers if o.chip}
+        if not prep.learn or not getattr(self.ccfg, "learn", True):
+            return
         try:
+            got = profiles.measure(split)
+            ids = {self.name: self.node_id}
+            for name in got["nodes"]:
+                rec = self.home.find(name) if name != self.name else None
+                if rec is not None:
+                    ids[name] = rec.node_id
+            chips = {o.name: o.chip for o in prep.offers if o.chip}
             profiles.learn(self.home, prep.identity, got, ids=ids, chips=chips,
                            facts=prep.priced.facts, keep=ledger.KEEP)
-        except (OSError, ValueError) as e:
+        except Exception as e:  # noqa: BLE001 - the split closes
             self._say_once(prep.model_path, "learn",
                            f"cluster: the profile of {os.path.basename(prep.model_path)} "
                            f"was not saved: {e}", logging.WARNING)
@@ -407,7 +425,7 @@ class Splits:
         coordinates the model. With no paired Mac up it neither prices
         the model nor claims the file."""
         from . import placement
-        from .identity import gguf_identity
+        from .identity import file_identity, gguf_identity
 
         if prep.tried:
             return
@@ -416,7 +434,9 @@ class Splits:
         prep.tried = True
         name = os.path.basename(prep.model_path)
         skipped: list[str] = []
-        prep.identity = gguf_identity(prep.model_path)
+        # Read again only when the file changed; a file that cannot be
+        # read raises as it did.
+        prep.identity = file_identity(prep.model_path) or gguf_identity(prep.model_path)
         self._begin(prep)
         try:
             if prep.priced is None:

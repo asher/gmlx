@@ -31,6 +31,8 @@ from .protocol import PROTO
 SKEW_ENV = "GMLX_CLUSTER_ALLOW_SKEW"
 PROBES = 16
 PROBE_BYTES = 64 << 10
+# The most GPU cores a Mac reports; a count above it is dropped.
+GPU_CORES_MOST = 512
 
 
 @functools.lru_cache(maxsize=1)
@@ -73,15 +75,17 @@ def versions() -> dict:
 def _sysctl(name: str) -> str:
     try:
         out = subprocess.run(["/usr/sbin/sysctl", "-n", name], capture_output=True,
-                             text=True, timeout=5)
-    except (OSError, subprocess.SubprocessError):
+                             text=True, errors="replace", timeout=5)
+    except (OSError, ValueError, subprocess.SubprocessError):
         return ""
     return out.stdout.strip() if out.returncode == 0 else ""
 
 
-@functools.lru_cache(maxsize=1)
-def chip() -> str:
-    return _sysctl("machdep.cpu.brand_string") or "unknown"
+def clean_cores(value) -> int:
+    """``value`` as a GPU core count: an int from 1 to ``GPU_CORES_MOST``,
+    else 0 (not known)."""
+    ok = isinstance(value, int) and not isinstance(value, bool)
+    return value if ok and 1 <= value <= GPU_CORES_MOST else 0
 
 
 def read_gpu_cores() -> int:
@@ -89,16 +93,51 @@ def read_gpu_cores() -> int:
     say."""
     try:
         out = subprocess.run(["/usr/sbin/ioreg", "-rc", "AGXAccelerator", "-d", "1"],
-                             capture_output=True, text=True, timeout=5)
-    except (OSError, subprocess.SubprocessError):
+                             capture_output=True, text=True, errors="replace", timeout=5)
+    except (OSError, ValueError, subprocess.SubprocessError):
         return 0
-    m = re.search(r'"gpu-core-count"\s*=\s*(\d+)', out.stdout or "")
-    return int(m.group(1)) if out.returncode == 0 and m else 0
+    m = re.search(r'"gpu-core-count"\s*=\s*(\d{1,4})\b', out.stdout or "")
+    return clean_cores(int(m.group(1))) if out.returncode == 0 and m else 0
 
 
-@functools.lru_cache(maxsize=1)
+# The chip and GPU core count once a read gave them. A read that fails is
+# not kept: after warm() it is tried again only by the next warm(), so the
+# STAT and load paths never run sysctl or ioreg.
+_HW_LOCK = threading.Lock()
+_HW: dict = {}
+_WARMED = threading.Event()
+_HW_READS = {"chip": (lambda: _sysctl("machdep.cpu.brand_string"), ""),
+             "gpu_cores": (lambda: read_gpu_cores(), 0)}
+
+
+def _hw(key: str, *, read: bool):
+    with _HW_LOCK:
+        if key in _HW:
+            return _HW[key]
+    fn, failed = _HW_READS[key]
+    if not read:
+        return failed
+    got = fn()
+    if got != failed:
+        with _HW_LOCK:
+            got = _HW.setdefault(key, got)
+    return got
+
+
+def warm() -> None:
+    """Read this Mac's chip and GPU core count now, at serve start."""
+    for key in _HW_READS:
+        _hw(key, read=True)
+    _WARMED.set()
+
+
+def chip() -> str:
+    return _hw("chip", read=not _WARMED.is_set()) or "unknown"
+
+
 def gpu_cores() -> int:
-    return read_gpu_cores()
+    """This Mac's GPU core count, 0 when it is not known."""
+    return _hw("gpu_cores", read=not _WARMED.is_set())
 
 
 def ram_bytes() -> int:

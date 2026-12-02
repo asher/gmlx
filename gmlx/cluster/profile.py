@@ -42,6 +42,7 @@ import logging
 import math
 import os
 import re
+import stat
 import statistics
 import threading
 import time
@@ -75,12 +76,22 @@ def path_for(home, identity: str) -> Path | None:
     return Path(home.path) / "profiles" / f"{identity}.json"
 
 
-def _num(v) -> float | None:
-    """A time or a rate: a finite number above 0, else None."""
+# The most a saved time (seconds) or rate (bytes per second) may be; a
+# value past it is no value.
+_MOST_S = 60.0
+_MOST_RATE = 1e13
+
+
+def _num(v, most: float = _MOST_S) -> float | None:
+    """A time or a rate: a finite number above 0 and at most ``most``,
+    else None."""
     if isinstance(v, bool) or not isinstance(v, (int, float)):
         return None
-    v = float(v)
-    return v if math.isfinite(v) and v > 0 else None
+    try:
+        v = float(v)
+    except OverflowError:
+        return None
+    return v if math.isfinite(v) and 0 < v <= most else None
 
 
 def _count(v) -> int:
@@ -94,7 +105,11 @@ def _text(v) -> str | None:
 def _clean_node(raw) -> dict | None:
     if not isinstance(raw, dict):
         return None
-    out: dict = {"node_id": _text(raw.get("node_id")), "chip": _text(raw.get("chip"))}
+    from .identity import peer_text
+
+    chip = _text(raw.get("chip"))
+    out: dict = {"node_id": _text(raw.get("node_id")),
+                 "chip": (peer_text(chip) or None) if chip is not None else None}
     for k in _NODE_TIMES:
         out[k] = _num(raw.get(k))
     for k in _NODE_COUNTS:
@@ -105,7 +120,8 @@ def _clean_node(raw) -> dict | None:
 def _clean_link(raw) -> dict | None:
     if not isinstance(raw, dict):
         return None
-    out: dict = {k: _num(raw.get(k)) for k in _LINK_TIMES}
+    out: dict = {"rtt_s": _num(raw.get("rtt_s")),
+                 "bytes_per_s": _num(raw.get("bytes_per_s"), _MOST_RATE)}
     out["samples"] = _count(raw.get("samples"))
     return out
 
@@ -128,7 +144,17 @@ def load(home, identity: str | None) -> dict | None:
     unreadable, of another version or for another file, which is logged
     once and planned as none."""
     path = path_for(home, identity) if identity else None
-    if path is None or not path.is_file():
+    if path is None:
+        return None
+    try:
+        if not stat.S_ISREG(path.stat().st_mode):
+            return None
+    except FileNotFoundError:
+        return None
+    except OSError as e:
+        # A folder that cannot be read: no profile, said once per folder.
+        _say_once(path.parent, f"cluster: the profiles in {path.parent} cannot be read, so "
+                               f"the plan is made without them: {e}")
         return None
     try:
         raw = json.loads(path.read_text(encoding="utf-8"))
@@ -171,8 +197,18 @@ def save(home, identity: str, doc: dict) -> Path:
     path.parent.mkdir(parents=True, exist_ok=True)
     body = {**doc, "version": VERSION, "identity": identity}
     tmp = path.with_name(f".{path.name}.{os.getpid()}.{threading.get_ident()}")
-    tmp.write_text(json.dumps(body, indent=2, sort_keys=True) + "\n", encoding="utf-8")
-    os.replace(tmp, path)
+    try:
+        with open(tmp, "w", encoding="utf-8") as f:
+            f.write(json.dumps(body, indent=2, sort_keys=True) + "\n")
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp, path)
+    except BaseException:
+        try:
+            tmp.unlink()
+        except OSError:
+            pass
+        raise
     return path
 
 
@@ -191,30 +227,34 @@ def _median(values) -> float | None:
     return statistics.median(vals) if vals else None
 
 
-def _node_times(ledger, pick, layers: int, head: float = 0.0) -> dict:
+def _node_times(ledger, pick, layers: int, head: float = 0.0, since: int = 0) -> dict:
     """Seconds per layer per decode step and per prefill token of the
-    layers whose time ``pick`` reads from each stage; a decode step's time
-    also holds ``head`` layers' worth of the head."""
+    layers whose time ``pick`` reads from each stage recorded after stage
+    number ``since``; a decode step's time also holds ``head`` layers'
+    worth of the head."""
     layers = max(1, int(layers))
-    dec = [pick(s) / (layers + head) / 1e6 for s in ledger.stages("decode") if pick(s) > 0]
-    pre = [pick(s) / layers / s.tokens / 1e6 for s in ledger.stages("prefill")
+    dec = [pick(s) / (layers + head) / 1e6 for s in ledger.stages("decode", since)
+           if pick(s) > 0]
+    pre = [pick(s) / layers / s.tokens / 1e6 for s in ledger.stages("prefill", since)
            if pick(s) > 0 and s.tokens > 0]
     return node_entry(decode_layer_s=_median(dec), prefill_layer_s=_median(pre),
                       decode_samples=len(dec), prefill_samples=len(pre))
 
 
-def _link_times(ledger) -> dict:
+def _link_times(ledger, since: int = 0) -> dict:
     """The decode stages' wire time as the round trip, and the prefill
-    stages' bytes over their wire time past it as the rate."""
-    rtt_us = _median(s.wire_us for s in ledger.stages("decode"))
+    stages' bytes over their wire time past it as the rate, of the stages
+    recorded after stage number ``since``."""
+    decode = ledger.stages("decode", since)
+    rtt_us = _median(s.wire_us for s in decode)
     rates = []
     if rtt_us is not None:
-        for s in ledger.stages("prefill"):
+        for s in ledger.stages("prefill", since):
             extra = s.wire_us - rtt_us
             if extra > 0 and s.bytes_out + s.bytes_in > 0:
                 rates.append((s.bytes_out + s.bytes_in) / (extra / 1e6))
     return {"rtt_s": None if rtt_us is None else rtt_us / 1e6, "bytes_per_s": _median(rates),
-            "samples": len(ledger.stages("decode"))}
+            "samples": len(decode)}
 
 
 def head_layers(costs, end: int) -> float:
@@ -227,11 +267,11 @@ def head_layers(costs, end: int) -> float:
     return float(head) / mean if mean > 0 and head > 0 else 0.0
 
 
-def measure(split) -> dict:
+def measure(split, since: int = 0) -> dict:
     """``{"nodes": ..., "links": ...}`` of a split as its hops' stage
-    ledgers hold them, in the profile's form, without node ids. This Mac's
-    decode time takes out the head by ``split.head_layers``, set when the
-    split was installed."""
+    ledgers hold them, in the profile's form, without node ids: the stages
+    recorded after stage number ``since``. This Mac's decode time takes out
+    the head by ``split.head_layers``, set when the split was installed."""
     hops = list(split.hops)
     nodes: dict = {}
     links: dict = {}
@@ -239,12 +279,12 @@ def measure(split) -> dict:
         first = hops[0]
         head = float(getattr(split, "head_layers", 0.0) or 0.0)
         nodes[split.plan.nodes[0]] = _node_times(first.ledger, lambda s: s.local_us,
-                                                 first.start, head)
+                                                 first.start, head, since)
     for hop in hops:
         peer = str(hop.peer)
         nodes[peer] = _node_times(hop.ledger, lambda s: s.follower_compute_us,
-                                  hop.end - hop.start)
-        links[peer] = {getattr(hop, "transport", TRANSPORT): _link_times(hop.ledger)}
+                                  hop.end - hop.start, since=since)
+        links[peer] = {getattr(hop, "transport", TRANSPORT): _link_times(hop.ledger, since)}
     return {"nodes": nodes, "links": links}
 
 
@@ -276,7 +316,9 @@ def merge(doc: dict, got: dict, *, ids: dict, chips: dict, keep: int) -> bool:
         nid = ids.get(name) or None
         old = nodes.get(name) or node_entry()
         if old.get("node_id") and nid and old["node_id"] != nid:
+            # Another Mac under this name: its times and links start over.
             old = node_entry()
+            links.pop(name, None)
         out = dict(old, node_id=nid or old.get("node_id"),
                    chip=chips.get(name) or old.get("chip"))
         for t, n in zip(_NODE_TIMES, _NODE_COUNTS):
@@ -335,8 +377,9 @@ def planner_profile(doc: dict | None, offers, costs=None):
     Macs' measured over estimated time, and a Mac filled for decode takes
     the covered peers' median hop. A phase it times for no Mac stays
     untimed, since nothing scales its estimates to the measured ones. With
-    no Mac covered, the estimates alone are read, and only when the chips
-    differ. None when neither gives a time."""
+    no Mac covered, the estimates alone are read, and only when the Macs'
+    chips differ by name. Estimates that fail to compute are left out,
+    with one line. None when neither gives a time."""
     from . import prior
     from .placement import Profile
 
@@ -356,8 +399,13 @@ def planner_profile(doc: dict | None, offers, costs=None):
             hop_s[o.name] = link["rtt_s"]
     source = "profile"
     covered = set(layer_s)
-    est = prior.layer_times(offers, costs) if costs is not None else None
-    if est is not None and (covered or len({est[o.name] for o in offers}) > 1):
+    est = None
+    if costs is not None and (covered or len({o.chip for o in offers}) > 1):
+        try:
+            est = prior.layer_times(offers, costs)
+        except Exception as e:  # noqa: BLE001 - the plan is made without them
+            _say_prior(e)
+    if est is not None:
         hop = statistics.median(hop_s.values()) if hop_s else 0.0
         filled = False
         for i, got in enumerate((layer_s, prefill_s)):
@@ -375,6 +423,21 @@ def planner_profile(doc: dict | None, offers, costs=None):
             source = "profile and the chip estimates" if covered else "chip estimates"
     return Profile(layer_s=layer_s, hop_s=hop_s, source=source,
                    prefill_s=prefill_s) if layer_s else None
+
+
+_PRIOR_SAID: set = set()
+
+
+def _say_prior(e: Exception) -> None:
+    from .identity import shown
+
+    line = ("cluster: the chip estimates failed, so the plan is made without them: "
+            + shown(repr(e)))
+    with _SAID_LOCK:
+        if line in _PRIOR_SAID:
+            return
+        _PRIOR_SAID.add(line)
+    _log.warning(line)
 
 
 def stamp() -> float:

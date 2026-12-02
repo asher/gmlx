@@ -51,8 +51,8 @@ class _Api:
         self.posts.append((path, body))
         r = self.s.client.post(path, headers=AUTH, json=body)
         if r.status_code != 200:
-            raise B.BenchError(f"POST {path}: HTTP {r.status_code}: "
-                               f"{r.json()['error']['message']}")
+            raise B.ApiError(f"POST {path}: HTTP {r.status_code}: "
+                             f"{r.json()['error']['message']}", r.status_code, r.json())
         return r.json()
 
     def complete(self, model, prompt, max_tokens):
@@ -86,16 +86,18 @@ def test_a_cut_sweep_pins_each_arm_and_puts_the_pin_back(s):
         assert len(arm["requests"]) == 2 and arm["decode_tok_s"]["n"] == 2
         (hop,) = arm["hops"]
         assert (hop["start"], hop["end"]) == (arm["cuts"][0], 4)
-        # The warm request and the two timed ones.
-        assert hop["prefill"]["count"] == 3 and hop["decode"]["count"] == 6
+        # The two timed requests, not the warm one.
+        assert hop["prefill"]["count"] == 2 and hop["decode"]["count"] == 4
         nodes = arm["measured"]["nodes"]
         assert set(nodes) == {"alpha", "beta"}
         assert all(n["decode_layer_s"] > 0 and n["prefill_layer_s"] > 0 for n in nodes.values())
         assert arm["measured"]["links"]["beta"]["tcp"]["rtt_s"] > 0
+    # Each pin expects the one before it and keeps its split from learning.
     pins = [b for p, b in api.posts if p == "/v1/cluster/pin"]
-    assert pins == [{"model": "tiny", "nodes": ["alpha", "beta"], "cuts": [c]}
-                    for c in (1, 2, 3)] + [{"model": "tiny"}]
+    assert pins == [_arm_pin(c, before) for c, before in ((1, None), (2, 1), (3, 2))] + [
+        {"model": "tiny", "expect": {"nodes": ["alpha", "beta"], "cuts": [3]}}]
     assert _pins(s) == []
+    assert doc["meta"]["restore"] == "done"
     # Each prompt is new to the prefix cache.
     assert len(set(api.prompts)) == len(api.prompts) == 9
     meta = doc["meta"]
@@ -105,6 +107,12 @@ def test_a_cut_sweep_pins_each_arm_and_puts_the_pin_back(s):
     assert doc["models"][0]["identity"] == gguf_id(s) and doc["models"][0]["n_layers"] == 4
     assert doc["config"]["sweep"] == "cuts" and doc["config"]["repeat"] == 2
     json.dumps(doc)
+
+
+def _arm_pin(cut, before):
+    return {"model": "tiny", "nodes": ["alpha", "beta"], "cuts": [cut], "learn": False,
+            "expect": None if before is None else {"nodes": ["alpha", "beta"],
+                                                   "cuts": [before]}}
 
 
 def gguf_id(s):
@@ -130,8 +138,8 @@ def test_a_step_sweep_pins_once_and_runs_each_prompt_length(s):
     assert [r["prompt_tokens"] for r in doc["results"].values()] == [16, 64]
     assert all(r["placed"]["cuts"] == [2] for r in doc["results"].values())
     pins = [b for p, b in api.posts if p == "/v1/cluster/pin"]
-    assert pins == [{"model": "tiny", "nodes": ["alpha", "beta"], "cuts": [2]},
-                    {"model": "tiny"}]
+    assert pins == [_arm_pin(2, None),
+                    {"model": "tiny", "expect": {"nodes": ["alpha", "beta"], "cuts": [2]}}]
     assert doc["config"]["steps"] == [16, 64]
     assert len(api.prompts[2].split()) > len(api.prompts[0].split())
 
@@ -261,3 +269,337 @@ def test_save_profile_needs_the_server_on_this_mac(monkeypatch, tmp_path, capsys
     assert cli.cmd_cluster(["bench", "tiny", "--url", "http://x", "--save-profile",
                             "--config", _config(tmp_path)]) == 1
     assert "is another Mac, studio" in capsys.readouterr().err
+
+
+# The pin the bench puts back, and whose pin it changes.
+
+def _reconfig(s, monkeypatch, models: dict):
+    from gmlx.config import build_config
+    from gmlx.serve import bridge_vlm as serving
+    from gmlx.serve.patches import cluster as sc
+
+    cfg = build_config({"models": {"tiny": {"path": s.path}, **models}})
+    serving.clear_resolved_models()
+    serving.register_resolved_models(cfg)
+    monkeypatch.setattr(sc, "_CFG", cfg)
+
+
+def _pin(s, model, **kw):
+    r = s.client.post("/v1/cluster/pin", headers=AUTH, json={"model": model, **kw})
+    assert r.status_code == 200, r.text
+    return r.json()
+
+
+class _Hooked(_Api):
+    """``hook(n)`` runs before the n-th request (0-based); ``model`` and
+    ``path`` name the configured model the bench runs."""
+
+    def __init__(self, s, model="tiny", path=None, hook=None):
+        super().__init__(s)
+        self.model, self.path, self.hook, self.n = model, path or s.path, hook, 0
+
+    def complete(self, model, prompt, max_tokens):
+        assert model == self.model
+        n, self.n = self.n, self.n + 1
+        if self.hook is not None:
+            self.hook(n)
+        entry = self.s.alpha.acquire(self.path, Spec())
+        if entry.split is not None:
+            drive(entry.split.owner, entry.split.owner.make_cache())
+        return B.request_row(ttft_s=0.01, decode_s=0.02, wall_s=0.03, prompt_tokens=7,
+                             completion_tokens=3)
+
+
+def test_the_pin_put_back_is_the_files_own_by_its_real_path(s, monkeypatch, tmp_path):
+    import os
+    import shutil
+
+    # A model configured through a symlink: the pin is the real file's.
+    link = os.path.join(os.path.dirname(s.path), "linked-name.gguf")
+    os.symlink(s.path, link)
+    other = tmp_path / "tiny.gguf"
+    shutil.copyfile(s.path, other)
+    try:
+        _reconfig(s, monkeypatch, {"linked": {"path": link}, "other": {"path": str(other)}})
+        _pin(s, "linked", nodes=["alpha", "beta"], cuts=[2])
+        before = _pins(s)
+        doc = B.bench(_Hooked(s, "linked", link), "linked", cuts=((1,),), repeat=1)
+        assert doc["meta"]["pin_restored"] == {"nodes": ["alpha", "beta"], "cuts": [2]}
+        assert _pins(s) == before
+        # Another file of the same name keeps its pin to itself.
+        _pin(s, "tiny")
+        _pin(s, "other", nodes=["alpha", "beta"], cuts=[3])
+        doc = B.bench(_Hooked(s), "tiny", cuts=((1,),), repeat=1)
+        assert doc["meta"]["pin_restored"] is None
+        assert s.node.splits.pinned(s.path) is None
+        assert s.node.splits.pinned(str(other)).cuts == (3,)
+    finally:
+        os.unlink(link)
+
+
+def test_a_pin_another_client_sets_during_the_bench_is_left(s):
+    def user(n):
+        if n == 0:
+            _pin(s, "tiny", nodes=["alpha", "beta"], cuts=[3])
+
+    said = []
+    with pytest.raises(B.BenchError, match="was changed while the bench ran"):
+        B.bench(_Hooked(s, hook=user), "tiny", cuts=((1,), (2,)), repeat=1, log=said.append)
+    assert _pins(s) == [{"file": "tiny.gguf", "nodes": ["alpha", "beta"], "cuts": [3]}]
+    assert any("it is left as it is" in line for line in said), said
+
+
+def test_a_bench_inside_another_leaves_the_pin_the_other_left(s):
+    """Bench A has pinned its arm when bench B starts; A puts its old pin
+    back while B runs, so B's restore finds a pin it did not set."""
+    _pin(s, "tiny", nodes=["alpha", "beta"], cuts=[1])
+
+    def a_ends(n):
+        if n == 0:
+            _pin(s, "tiny")
+
+    doc = B.bench(_Hooked(s, hook=a_ends), "tiny", cuts=((2,),), repeat=1)
+    assert doc["meta"]["restore"] == "changed"
+    assert _pins(s) == []
+
+
+def test_ctrl_c_mid_arm_puts_the_pin_back(s):
+    def hook(n):
+        if n == 3:
+            raise KeyboardInterrupt
+
+    api = _Hooked(s, hook=hook)
+    with pytest.raises(KeyboardInterrupt):
+        B.bench(api, "tiny", cuts=((1,), (2,)), repeat=1)
+    assert api.posts[-1] == ("/v1/cluster/pin", {
+        "model": "tiny", "expect": {"nodes": ["alpha", "beta"], "cuts": [2]}})
+    assert _pins(s) == []
+
+
+def test_a_model_in_use_is_pinned_once_its_requests_end(s):
+    """A request that holds the model when the next arm pins it, as one
+    whose [DONE] came before its release: the pin is sent again until the
+    model unloads, and the arm runs at its own placement."""
+    held = []
+
+    def hold(n):
+        if n == 1:      # the first arm's timed request holds the model a while
+            held.append(s.alpha.pool.acquire(s.path, None, "auto", build_spec=Spec()))
+            threading.Timer(1.0, lambda: s.alpha.pool.release(held[0])).start()
+
+    api = _Hooked(s, hook=hold)
+    doc = B.bench(api, "tiny", cuts=((1,), (2,)), repeat=1, restore_wait=30)
+    assert doc["meta"]["restore"] == "done"
+    second = [b for p, b in api.posts if p == "/v1/cluster/pin" and b.get("cuts") == [2]]
+    assert len(second) >= 2, second
+    # Sent again, the pin expects itself.
+    assert second[-1]["expect"] == {"nodes": ["alpha", "beta"], "cuts": [2]}
+    r = doc["results"]["alpha,beta|2"]
+    assert "error" not in r and r["placed"]["cuts"] == [2]
+
+
+def test_a_put_back_the_model_holds_past_the_wait_gives_the_command(s, capsys,
+                                                                     monkeypatch, tmp_path):
+    held = []
+
+    def hold(n):
+        if n == 1:      # the last timed request holds the model
+            held.append(s.alpha.pool.acquire(s.path, None, "auto", build_spec=Spec()))
+
+    said = []
+    try:
+        doc = B.bench(_Hooked(s, hook=hold), "tiny", cuts=((1,),), repeat=1,
+                      restore_wait=0.3, log=said.append)
+    finally:
+        for e in held:
+            s.alpha.pool.release(e)
+    assert doc["meta"]["restore"] == "busy"
+    (line,) = [ln for ln in said if "still in use" in ln]
+    assert "curl -X POST" in line and "/v1/cluster/pin" in line and '"model": "tiny"' in line
+    # The old pin is stored; only the unload waits.
+    assert _pins(s) == []
+    # The command exits 1 unless the pin was put back.
+    monkeypatch.setattr(B, "bench", lambda *a, **k: doc)
+    out = tmp_path / "b.json"
+    assert cli.cmd_cluster(["bench", "tiny", "--url", "http://x", "--out", str(out),
+                            "--config", _config(tmp_path)]) == 1
+    assert json.loads(out.read_text())["meta"]["restore"] == "busy"
+
+
+def test_a_busy_arm_pin_past_the_wait_stops_the_bench(s):
+    held = [s.alpha.pool.acquire(s.path, None, "auto", build_spec=Spec())]
+    try:
+        with pytest.raises(B.BenchError, match="stayed in use"):
+            B.bench(_Hooked(s), "tiny", cuts=((1,),), repeat=1, restore_wait=0.3)
+    finally:
+        s.alpha.pool.release(held[0])
+    assert _pins(s) == []
+
+
+# What each arm measures.
+
+def test_each_step_arm_reads_only_its_own_timed_stages(s):
+    doc = B.bench(_Hooked(s), "tiny", sweep="prefill-step", steps=(16, 32, 64), cuts=((2,),),
+                  repeat=1)
+    counts = [r["hops"][0]["prefill"]["count"] for r in doc["results"].values()]
+    samples = [r["measured"]["nodes"]["beta"]["prefill_samples"]
+               for r in doc["results"].values()]
+    saved = B.profile_doc(doc, chip="Apple M1")
+    assert (counts, samples, saved["nodes"]["beta"]["prefill_samples"]) == (
+        [1, 1, 1], [1, 1, 1], 3)
+
+
+def test_a_failed_request_is_kept_and_left_out_of_the_medians(s):
+    class Flaky(_Hooked):
+        def complete(self, model, prompt, max_tokens):
+            if self.n == 2:
+                self.n += 1
+                raise B.RequestError("the stream reported an error: the link broke")
+            return super().complete(model, prompt, max_tokens)
+
+    said = []
+    doc = B.bench(Flaky(s), "tiny", cuts=((2,),), repeat=3, log=said.append)
+    r = doc["results"]["alpha,beta|2"]
+    assert r["failed"] == 1 and r["requests"][1] == {
+        "error": "the stream reported an error: the link broke"}
+    assert r["decode_tok_s"]["n"] == 2 and "error" not in r
+    assert any("the link broke" in line for line in said)
+
+
+def test_an_arm_split_elsewhere_than_its_placement_is_an_error(s):
+    _pin(s, "tiny", nodes=["alpha", "beta"], cuts=[2])
+    api = _Hooked(s)
+    arm = B.Arm("alpha,beta|1", ("alpha", "beta"), (1,), 16, pin=False)
+    r = B.run_arm(api, "tiny", "tiny.gguf", arm, max_tokens=3, repeat=1)
+    assert r["placed"] == {"nodes": ["alpha", "beta"], "cuts": [2]}
+    assert "not at the arm's placement" in r["error"]
+    assert B.best_of({"x": r}) == {}
+
+
+def test_a_status_round_trip_in_milliseconds_is_kept_in_seconds():
+    class Status:
+        def get(self, path):
+            return {"peers": [{"name": "beta", "up": True, "rtt_ms": 2.0, "node_id": "n"},
+                              {"name": "gamma", "up": False, "detail": "down"}]}
+
+    links = B.measure_links(Status(), 2)
+    assert links["beta"]["rtt_s"] == {"median": 0.002, "min": 0.002, "max": 0.002, "n": 2}
+    assert links["gamma"]["up"] is False
+
+
+class _PlanApi:
+    """Every legal cut of a 64-layer model fits from ``lo`` to ``hi``; the
+    planner's own cut is 20."""
+
+    def __init__(self, lo=1, hi=63):
+        self.lo, self.hi, self.plans = lo, hi, 0
+
+    def post(self, path, body):
+        assert path == "/v1/cluster/plan"
+        self.plans += 1
+        cuts = list(body.get("cuts") or [20])
+        fits = all(self.lo <= c <= self.hi for c in cuts)
+        return {"plan": {"kind": "split", "fits": fits, "nodes": ["alpha", "beta"],
+                         "cuts": cuts, "reasons": ["it fits" if fits else "beta is short"]}}
+
+
+def _auto(api):
+    base = {"plan": {"kind": "local", "fits": True, "nodes": ["alpha"], "cuts": [],
+                     "reasons": []}, "cuts": list(range(1, 64))}
+    arms, skipped = B.plan_arms(api, "big", base, "alpha", {"beta": {"up": True}},
+                                sweep="cuts")
+    return [a.cuts[0] for a in arms], skipped
+
+
+def test_the_sweep_runs_the_planners_cut_and_five_more_over_the_cuts_that_fit():
+    cuts, skipped = _auto(_PlanApi())
+    assert cuts == [20, 1, 16, 32, 48, 63] and skipped == []
+    api = _PlanApi(12, 40)
+    cuts, skipped = _auto(api)
+    assert cuts[0] == 20 and len(cuts) == 6 and (min(cuts), max(cuts)) == (12, 40)
+    assert skipped == [] and api.plans < 30
+
+
+# The client.
+
+@pytest.fixture
+def stream(request):
+    """A server whose /v1/completions stream is ``request.param``: 'error'
+    sends a text then an error event, 'drop' a text then closes without the
+    last chunk, 'junk' a line that is not JSON, 'slow' nothing for a
+    second."""
+    mode = request.param
+
+    class Handler(http.server.BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+
+        def log_message(self, *a):
+            pass
+
+        def do_POST(self):
+            self.rfile.read(int(self.headers["Content-Length"]))
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream")
+            self.send_header("Transfer-Encoding", "chunked")
+            self.end_headers()
+
+            def chunk(text):
+                data = text.encode()
+                self.wfile.write(f"{len(data):x}\r\n".encode() + data + b"\r\n")
+                self.wfile.flush()
+
+            if mode == "slow":
+                time.sleep(1.0)
+            chunk('data: {"choices": [{"text": "a"}]}\n\n')
+            if mode == "error":
+                chunk('data: {"error": {"message": "the link broke"}}\n\n')
+            elif mode == "junk":
+                chunk("data: {not json\n\n")
+            if mode != "drop":
+                chunk("data: [DONE]\n\n")
+                self.wfile.write(b"0\r\n\r\n")
+            self.wfile.flush()
+            self.close_connection = True
+
+    srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    try:
+        yield f"http://127.0.0.1:{srv.server_address[1]}"
+    finally:
+        srv.shutdown()
+        srv.server_close()
+
+
+@pytest.mark.parametrize("stream, why", [
+    ("error", "the stream reported an error: the link broke"),
+    ("drop", "the stream"),
+    ("junk", "not JSON"),
+    ("slow", "0.3 s"),
+], indirect=["stream"])
+def test_a_stream_that_fails_fails_its_request(stream, why):
+    api = B.Api(stream, None, timeout=0.3)
+    with pytest.raises(B.RequestError, match=why):
+        api.complete("tiny", B.prompt_of(16), 4)
+
+
+def test_a_refused_profile_save_still_writes_the_results(monkeypatch, tmp_path, capsys):
+    monkeypatch.setenv("XDG_DATA_HOME", str(tmp_path))
+    doc = {"meta": {"node_id": "f" * 32, "node": "studio", "profile": None, "skipped": [],
+                    "best": {}, "restore": "done", "links": {}},
+           "models": [{"identity": "ab" * 32, "file": "tiny.gguf", "model_type": "llama",
+                       "n_layers": 4}], "results": {}, "config": {}}
+    monkeypatch.setattr(B, "bench", lambda *a, **k: doc)
+    out = tmp_path / "bench.json"
+    argv = ["bench", "tiny", "--url", "http://x", "--save-profile", "--out", str(out),
+            "--config", _config(tmp_path)]
+    assert cli.cmd_cluster(argv) == 1
+    assert out.exists() and "the profile was not saved" in capsys.readouterr().err
+    # A server that could not read the file gives no identity to save under.
+    doc["meta"]["node_id"] = ClusterHome().node_id()
+    doc["models"][0]["identity"] = None
+    out.unlink()
+    assert cli.cmd_cluster(argv) == 1
+    assert out.exists() and "no name to be saved under" in capsys.readouterr().err
+    # Saved, it exits 0.
+    doc["models"][0]["identity"] = "ab" * 32
+    assert cli.cmd_cluster(argv) == 0

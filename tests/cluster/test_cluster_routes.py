@@ -292,13 +292,13 @@ def test_the_ledger_and_the_metrics_show_each_hops_stages(served, monkeypatch):
     on_loop = []
     summary = HopLedger.summary
 
-    def spy(self):
+    def spy(self, *a):
         try:
             asyncio.get_running_loop()
             on_loop.append(True)
         except RuntimeError:
             on_loop.append(False)
-        return summary(self)
+        return summary(self, *a)
 
     monkeypatch.setattr(HopLedger, "summary", spy)
     got = s.client.get("/v1/cluster/ledger", headers=AUTH).json()
@@ -319,3 +319,77 @@ def test_the_ledger_and_the_metrics_show_each_hops_stages(served, monkeypatch):
     assert 'gmlx_cluster_listening 1' in text
     assert any(line.startswith("gmlx_cluster_splits_hops_ledger_decode_count{")
                and line.endswith(" 2") for line in text.splitlines())
+
+
+def _post(s, path, **body):
+    return s.client.post(path, headers=AUTH, json=body)
+
+
+def test_a_pin_with_expect_changes_only_the_pin_it_expects(served):
+    s = served
+    first = {"nodes": ["alpha", "beta"], "cuts": [2]}
+    assert _post(s, "/v1/cluster/pin", model="tiny", expect=None, **first).status_code == 200
+    # The plan route names the file's pin; a client that read it can
+    # change it.
+    assert _post(s, "/v1/cluster/plan", model="tiny").json()["pin"] == first
+    r = _post(s, "/v1/cluster/pin", model="tiny", cuts=[1], expect={"cuts": [3]})
+    assert r.status_code == 409, r.text
+    assert r.json()["pin"] == first and "not the one expected" in r.json()["error"]["message"]
+    assert s.node.splits.pinned(s.path).cuts == (2,)
+    r = _post(s, "/v1/cluster/pin", model="tiny", expect=None)
+    assert r.status_code == 409 and r.json()["pin"] == first
+    r = _post(s, "/v1/cluster/pin", model="tiny", cuts=[1], expect=first)
+    assert r.status_code == 200, r.text
+    assert s.node.splits.pinned(s.path).cuts == (1,)
+    # Without expect, a pin changes whatever pin there is, as before.
+    assert _post(s, "/v1/cluster/pin", model="tiny").status_code == 200
+    assert s.node.splits.pinned(s.path) is None
+    for bad in ({"expect": 3}, {"expect": {"cuts": "x"}}, {"learn": "no"}):
+        assert _post(s, "/v1/cluster/pin", model="tiny", cuts=[1], **bad).status_code == 400
+    assert s.node.splits.pinned(s.path) is None
+
+
+def test_a_pin_set_with_learn_false_keeps_its_splits_from_learning(served):
+    from gmlx.cluster import profile
+
+    s = served
+    home = s.alpha.node.home
+    ident = gguf_identity(s.path)
+    r = _post(s, "/v1/cluster/pin", model="tiny", cuts=[2], learn=False)
+    assert r.status_code == 200, r.text
+    assert _post(s, "/v1/cluster/plan", model="tiny").json()["pin"] == {
+        "nodes": [], "cuts": [2], "learn": False}
+    from gmlx.serve.residency_teardown import wait_split_closes
+
+    entry = s.alpha.acquire(s.path, Spec())
+    assert entry.split is not None
+    drive(entry.split.owner, entry.split.owner.make_cache())
+    assert s.alpha.pool.evict(s.path) and entry.gone.wait(60) and wait_split_closes(60)
+    assert profile.load(home, ident) is None
+    # A pin set again without it learns.
+    assert _post(s, "/v1/cluster/pin", model="tiny", cuts=[2]).status_code == 200
+    entry = s.alpha.acquire(s.path, Spec())
+    drive(entry.split.owner, entry.split.owner.make_cache())
+    assert s.alpha.pool.evict(s.path) and entry.gone.wait(60) and wait_split_closes(60)
+    assert profile.load(home, ident) is not None
+
+
+def test_the_ledger_reads_only_the_stages_after_a_number(served):
+    s = served
+    entry = s.alpha.acquire(s.path, Spec(cluster=ALWAYS))
+    drive(entry.split.owner, entry.split.owner.make_cache())
+    first = s.client.get("/v1/cluster/ledger", headers=AUTH).json()
+    (hop,) = first["splits"][0]["hops"]
+    assert first["seq"] > 0 and hop["decode"]["count"] == 2
+    drive(entry.split.owner, entry.split.owner.make_cache())
+    after = s.client.get(f"/v1/cluster/ledger?since={first['seq']}", headers=AUTH).json()
+    (split,) = after["splits"]
+    assert split["hops"][0]["prefill"]["count"] == 1 and split["hops"][0]["decode"]["count"] == 2
+    assert split["measured"]["nodes"]["beta"]["decode_samples"] == 2
+    assert after["seq"] > first["seq"]
+    late = s.client.get(f"/v1/cluster/ledger?since={after['seq']}", headers=AUTH).json()
+    assert late["splits"][0]["hops"][0]["decode"]["count"] == 0
+    assert late["splits"][0]["measured"]["nodes"]["beta"]["decode_samples"] == 0
+    for bad in ("x", "-1", "1.5", "9" * 40):
+        r = s.client.get(f"/v1/cluster/ledger?since={bad}", headers=AUTH)
+        assert r.status_code == 400, bad
