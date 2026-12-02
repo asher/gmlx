@@ -21,8 +21,10 @@ rules:
   what a bare path loads, as ``gmlx.config.resolve_path`` finds it over
   ``model_dirs`` and the working folder, is refused. So is one after
   which a model id the server's ``discover`` scans give now would load
-  the pushed file, checked by the same scans once every byte is in;
-  an id that is only renamed or gone is not refused.
+  another file or pair with another one (mmproj, drafter, encoder,
+  VAE), checked by the same scans once every byte is in, and one whose
+  scan fails, as on a header that does not classify; an id that is only
+  renamed or gone is not refused.
 - Before the first byte, the disk must hold the bytes still to come, the
   bytes the other pushes to that disk have still to come, and
   ``cluster.push_reserve_gb`` more; else the push is refused with the
@@ -340,6 +342,22 @@ def _fd_path(fd: int) -> str:
     return f"/dev/fd/{fd}"
 
 
+def _real(v):
+    """``v`` as a real path when it is an absolute one, else as it is: a
+    model id, or None."""
+    v = os.fspath(v) if isinstance(v, os.PathLike) else v
+    return os.path.realpath(v) if isinstance(v, str) and os.path.isabs(v) else v
+
+
+_ABSOLUTE = re.compile(r"(?<![\w.~])/(?:[^\s/:'\",()]+/)*([^\s/:'\",()]+)")
+
+
+def _bare(text: str) -> str:
+    """``text`` with each absolute path cut to its last name, so a
+    refusal names no folder of this Mac."""
+    return _ABSOLUTE.sub(r"\1", text)
+
+
 def unfinished(folder: str | None) -> list[dict]:
     """The part files of pushes that did not finish in ``folder``: each
     one's ``name``, ``path`` and ``bytes``, by name. A push of the same
@@ -379,17 +397,18 @@ class Receiver:
     FILE_STAT, FILE_DATA and FILE_END. ``folder`` is the push folder, None
     when this Mac has none, ``reserve_bytes`` the free disk space a push
     must leave, and ``model_dirs`` the folders a configured bare path is
-    found in. ``config``, the server's config, gives the ``discover``
-    scans whose model ids a push may not take; None checks no id.
-    ``free(folder)`` gives the free disk space, for tests."""
+    found in. ``config``, the server's config or a call that gives it as
+    its last reload left it, gives the ``discover`` scans whose model ids
+    a push may not take, and the model folders in place of
+    ``model_dirs``; None checks no id. ``free(folder)`` gives the free
+    disk space, for tests."""
 
     def __init__(self, listener, folder: str | None, reserve_bytes: int, *,
                  model_dirs=(), config=None, free: Callable[[str], int] | None = None):
         self.listener = listener
         self.folder = folder
         self.reserve = max(0, int(reserve_bytes))
-        self.model_dirs = [os.path.abspath(os.path.expanduser(os.path.expandvars(str(d))))
-                           for d in model_dirs or () if d]
+        self._model_dirs = model_dirs
         self.config = config
         self._free = free or _free_bytes
         self._lock = threading.Lock()
@@ -401,6 +420,19 @@ class Receiver:
         for op in (Op.FILE_STAT, Op.FILE_DATA, Op.FILE_END):
             listener.handle(op, self._serve)
         listener.on_session_end(self._drop)
+
+    def _config(self):
+        """The server's config now, or None."""
+        return self.config() if callable(self.config) else self.config
+
+    @property
+    def model_dirs(self) -> list[str]:
+        """The model folders of the server's config now, else the ones
+        given, each spelled absolute."""
+        cfg = self._config()
+        dirs = getattr(cfg, "model_dirs", None) if cfg is not None else None
+        return [os.path.abspath(os.path.expanduser(os.path.expandvars(str(d))))
+                for d in (self._model_dirs if dirs is None else dirs) or () if d]
 
     def _serve(self, s, req: Frame) -> Frame:
         op = protocol.op_name(req.op)
@@ -585,18 +617,21 @@ class Receiver:
         server, and would load a file of this push once placed in
         ``folder``. None when placing them changes what no bare path
         loads. A placed file is reached through each model folder it lies
-        in, by its path from there, and loads where no folder listed
-        before that one holds the same path."""
+        in, by its spelling or by file identity, by its path from there,
+        and loads where no folder listed before that one holds the same
+        path."""
         from gmlx.config import ConfigError, resolve_path
+        from gmlx.load.discovery import parts_below
 
         roots = list(self.model_dirs)
         home = os.path.realpath(folder)
         for f in files:
             placed = os.path.join(home, f.name)
             for k, root in enumerate(roots):
-                rel = os.path.relpath(placed, os.path.realpath(root))
-                if rel == os.pardir or rel.startswith(os.pardir + os.sep):
+                parts = parts_below(placed, root)
+                if parts is None:
                     continue
+                rel = os.path.join(*parts)
                 try:
                     now = resolve_path(rel, roots)
                 except ConfigError:
@@ -633,47 +668,75 @@ class Receiver:
             f"{name} on {me} is another file in {where}, which a bare path loads; a push "
             "never changes what a bare path loads: remove or rename it there first"))
 
-    def _takeover(self, push: _Push) -> tuple[str, str] | None:
-        """``(id, path)``: a model id the config's discover scans give now,
-        with the file it loads now, that the same scans would give the
-        pushed file once it holds its name; None when there is none. The
-        pushed file is listed under its name and read from its part."""
-        if self.config is None:
+    def _takeover(self, push: _Push) -> tuple[str, str, str | None] | None:
+        """``(id, part, now)``: a model id the discover scans of the
+        server's config give now whose files would change once the pushed
+        file holds its name: ``part`` names the one that changes ("model",
+        or the mmproj, drafter, encoder or VAE it pairs with) and ``now``
+        what it is now. None when no id's files change; an id the scans no
+        longer give, renamed or gone, changes none. The pushed file is
+        listed under its name and read from its part, and the scans print
+        nothing."""
+        cfg = self._config()
+        if cfg is None:
             return None
         from gmlx.load import discovery
 
-        base = discovery.before_discovery(self.config)
+        base = discovery.before_discovery(cfg)
         if not getattr(base, "discover", None):
             return None
         first = os.path.realpath(os.path.join(push.folder, push.files[0].name))
 
-        def ids(extra) -> dict:
+        def files(extra) -> dict:
             images: list = []
-            found = discovery.discovered_models(base, images=images, extra=extra)
-            return {m.id: os.path.realpath(str(m.path)) for m in (*found, *images)}
+            with discovery.quiet():
+                found = discovery.discovered_models(base, images=images, extra=extra,
+                                                    raises=True)
+            out = {m.id: {"model": m.path, "mmproj": m.mmproj, "drafter": m.draft_gguf}
+                   for m in found}
+            out.update({im.id: {"model": im.path, "encoder": im.encoder, "VAE": im.vae,
+                                "encoder's mmproj": im.encoder_mmproj} for im in images})
+            return {mid: {k: _real(v) for k, v in got.items()} for mid, got in out.items()}
 
-        now = ids(None)
-        then = ids({first: _fd_path(push.fds[0])})
-        return next(((mid, now[mid]) for mid in sorted(now)
-                     if now[mid] != first and then.get(mid) == first), None)
+        now = files(None)
+        then = files({first: _fd_path(push.fds[0])})
+        for mid in sorted(set(now) & set(then)):
+            for part, was in now[mid].items():
+                if then[mid][part] != was:
+                    return mid, part, was
+        return None
 
     def _refuse_takeover(self, push: _Push) -> None:
-        """Refuse a push that would take a model id (:meth:`_takeover`),
-        naming the id and the file it loads now; the copy received stays
-        in its part."""
+        """Refuse a push that would change the files of a model id
+        (:meth:`_takeover`), naming the id and what it loads now, or whose
+        scans fail, naming the error; the copy received stays in its
+        part."""
         from gmlx.safe_path import tilde
 
-        got = self._takeover(push)
+        first = push.files[0].name
+        stays = (f"a push never makes a model id load another file, so the copy received "
+                 f"stays in {first}{PART}")
+        try:
+            got = self._takeover(push)
+        except Exception as e:  # noqa: BLE001 - refused, never taken unchecked
+            _log.warning("cluster: a push of %s is refused: the discover scan failed",
+                         first, exc_info=True)
+            raise PushError(Status.E_REFUSED, (
+                f"the discover scan on {self.listener.name} with {first} in place failed "
+                f"({_bare(f'{type(e).__name__}: {e}')}); {stays}")) from None
         if got is None:
             return
-        mid, now = got
-        first = push.files[0].name
-        _log.warning("cluster: a push of %s is refused: the model id %s, which loads %s, would "
-                     "load it once it is in place", first, mid, now)
+        mid, part, now = got
+        _log.warning("cluster: a push of %s is refused: the %s of the model id %s, %s now, "
+                     "would change", first, part, mid, now)
+        if part == "model":
+            raise PushError(Status.E_REFUSED, (
+                f"{first} would take the model id {mid} on {self.listener.name}, which loads "
+                f"{tilde(now)} now, at the next reload or restart; {stays}"))
         raise PushError(Status.E_REFUSED, (
-            f"{first} would take the model id {mid} on {self.listener.name}, which loads "
-            f"{tilde(now)} now, at the next reload or restart; a push never makes a model id "
-            f"load another file, so the copy received stays in {first}{PART}"))
+            f"{first} would change the {part} of the model id {mid} on {self.listener.name}, "
+            f"which is {tilde(now) if now else 'none'} now, at the next reload or restart; "
+            f"{stays}"))
 
     def _where(self, dir_fd: int, folder: str, identity: str, files: list, check: bool,
                read: _Count):

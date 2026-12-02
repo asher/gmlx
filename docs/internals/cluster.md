@@ -499,15 +499,24 @@ the identity of the parts, read through the descriptors the receiver
 wrote (`/dev/fd`), with the files that held their names already, must
 be the one sent, else the parts and the record are removed. A push
 that a file which appeared during it makes change what a bare path
-loads is refused and the parts kept. So is one that would take a model
-id (`Receiver._takeover`): the server's config before discovery
-(`discovery.before_discovery`, which `merge_discovered` and a start
-with `--models-dir` keep) is scanned with `discovered_models` as it is
-and again with the first file listed under its name and read from its
-part (`scan_dirs(extra=...)`), and an id of the first scan whose path
-is the pushed file in the second is refused, naming that id and the
-file it loads now. An id renamed or gone is taken, as copying the file
-by hand does it. Each part then takes its name with
+loads is refused and the parts kept. So is one that would change the
+files of a model id (`Receiver._takeover`): the server's config as its
+last reload left it (`bridge_vlm.server_config`, read at each FILE_END),
+before discovery (`discovery.before_discovery`, which `merge_discovered`
+and a start with `--models-dir` keep), is scanned with
+`discovered_models` as it is and again with the first file listed under
+its name and read from its part (`scan_dirs(extra=...)`): the header,
+and the weights the image pairing reads. Both scans print nothing
+(`discovery.quiet`). An id of both scans whose model, mmproj or drafter,
+or for an image model its DiT, encoder, VAE or encoder mmproj, differs
+is refused, naming the id and what it has now. An id renamed or gone is
+taken, as copying the file by hand does it. A scan that raises refuses
+the push, naming the error with each path cut to its file name, and so
+does a pushed header that does not classify, which a scan without the
+part skips. The push folder lies under a model folder by its real path
+or by file identity (`discovery.parts_below`), so a folder named in
+another case on a volume that ignores case is one folder, for this rule
+and for the bare paths. Each part then takes its name with
 a hard link of the part name itself, never what a link there points to,
 which fails on a name that exists; on a volume without hard links,
 `renameatx_np` with `RENAME_EXCL`; on one without that either (exFAT),

@@ -627,6 +627,229 @@ def test_a_push_that_only_renames_discovered_ids_is_taken(pushing, tmp_path, cas
     assert (p.folder / name).read_bytes() == Path(src).read_bytes()
 
 
+def _headed(path, arch: str, kv=None, *, seed: int = 0, tensors=None, gtype=None) -> str:
+    """A GGUF of ``arch`` with the keys ``kv`` and ``tensors`` (one of
+    random values from ``seed`` when None)."""
+    import gguf
+
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    w = gguf.GGUFWriter(str(path), arch)
+    if gtype:
+        w.add_type(gtype)
+    for k, v in (kv or {}).items():
+        (w.add_uint32 if isinstance(v, int) else w.add_string)(k, v)
+    if tensors is None:
+        tensors = {"token_embd.weight":
+                   np.random.default_rng(seed).standard_normal((64, 4)).astype(np.float32)}
+    for name, arr in tensors.items():
+        w.add_tensor(name, arr)
+    w.write_header_to_file()
+    w.write_kv_data_to_file()
+    w.write_tensors_to_file()
+    w.close()
+    return str(path)
+
+
+def _muse(path, seed: int = 0) -> str:
+    return _headed(path, "muse-glimmer", {"muse-glimmer.embedding_length": 6656}, seed=seed)
+
+
+def _dflash(path, seed: int) -> str:
+    return _headed(path, "dflash", {"dflash.embedding_length": 6656}, seed=seed)
+
+
+def _served_by(p, dirs, **kw):
+    """beta's config, discovering ``dirs`` as its server holds it, with a
+    receiver that reads it."""
+    from gmlx.config import DiscoverSpec, ServerCfg
+    from gmlx.load import discovery
+
+    p.folder.mkdir(exist_ok=True)
+    cfg = ServerCfg(model_dirs=[str(d) for d in dirs], discover=[DiscoverSpec()])
+    discovery.merge_discovered(cfg)
+    push.Receiver(p.b.listener, str(p.folder), 0, model_dirs=cfg.model_dirs,
+                  config=kw.get("config", cfg))
+    return cfg
+
+
+_STAYS = "a push never makes a model id load another file, so the copy received stays in "
+
+
+@pytest.mark.parametrize("part", ["mmproj", "drafter"])
+def test_a_push_never_changes_a_file_a_discovered_model_id_pairs_with(pushing, tmp_path, part,
+                                                                      capsys):
+    """foo-q4 pairs with the mmproj, or the drafter, beside it. A pushed
+    one whose name sorts first would pair in its place: the push is
+    refused with the id and the file it pairs with now, and the scans
+    that tell print nothing."""
+    p = pushing
+    if part == "mmproj":
+        _gguf(p.folder / "Foo-Q4_K_M.gguf", 1)
+        there = _gguf(p.folder / "mmproj-F16.gguf", 2)
+        src, mid = _gguf(p.src / "mmproj-BF16.gguf", 3), "foo-q4"
+    else:
+        _muse(p.folder / "Muse-Glimmer-30B-Q4_K_M.gguf")
+        there = _dflash(p.folder / "dflash-Muse-Glimmer-30B-Q8_0.gguf", 2)
+        src, mid = _dflash(p.src / "dflash-Muse-Glimmer-30B-BF16.gguf", 3), "muse-glimmer-30b-q4"
+    cfg = _served_by(p, [p.folder])
+    m = cfg.models[mid]
+    assert os.path.realpath(m.mmproj if part == "mmproj" else m.draft_gguf) == \
+        os.path.realpath(there)
+    capsys.readouterr()
+    name = os.path.basename(src)
+    with pytest.raises(ClusterRemoteError) as e:
+        _send(p, src)
+    assert (e.value.status, e.value.message) == (Status.E_REFUSED, (
+        f"beta: {name} would change the {part} of the model id {mid} on beta, which is "
+        f"{tilde(os.path.realpath(there))} now, at the next reload or restart; {_STAYS}"
+        f"{name}.part"))
+    assert "[discover]" not in capsys.readouterr().err
+
+
+def test_the_scans_of_a_push_that_is_taken_print_nothing(pushing, capsys):
+    """A model pushed beside a model and its drafter takes no id, and the
+    scans that tell, which pair the drafter again, print nothing."""
+    p = pushing
+    _muse(p.folder / "Muse-Glimmer-30B-Q4_K_M.gguf")
+    _dflash(p.folder / "dflash-Muse-Glimmer-30B-Q8_0.gguf", 2)
+    _served_by(p, [p.folder])
+    assert "[discover] faster replies paired" in capsys.readouterr().err
+    src = _gguf(p.src / "Bar-Q8_0.gguf", 9)
+    assert _send(p, src)["sent"] == os.path.getsize(src)
+    assert "[discover]" not in capsys.readouterr().err
+
+
+def test_a_pushed_gguf_whose_header_does_not_classify_is_refused(pushing):
+    """A pushed GGUF whose header holds a value of the wrong type: the
+    scan with it in place refuses it, naming the error, and the copy
+    received stays in its part."""
+    p = pushing
+    _gguf(p.folder / "Foo-Q4_K_M.gguf", 1)
+    _served_by(p, [p.folder])
+    src = _headed(p.src / "Bad-Q4_K_M.gguf", "llama", {"llama.nextn_predict_layers": "x"}, seed=9)
+    with pytest.raises(ClusterRemoteError) as e:
+        _send(p, src)
+    assert e.value.status == Status.E_REFUSED
+    assert e.value.message.startswith(
+        "beta: the discover scan on beta with Bad-Q4_K_M.gguf in place failed (ValueError: "
+        "Bad-Q4_K_M.gguf: its header does not classify: ")
+    assert e.value.message.endswith(f"); {_STAYS}Bad-Q4_K_M.gguf.part")
+    assert sorted(os.listdir(p.folder)) == [
+        "Bad-Q4_K_M.gguf.part", "Bad-Q4_K_M.gguf.part.json", "Foo-Q4_K_M.gguf"]
+
+
+@pytest.mark.parametrize("rule", ["model id", "bare path"])
+def test_a_model_folder_named_in_another_case_is_the_push_folder(pushing, tmp_path, rule):
+    """The push folder is pushed, and the first model folder PUSHED, one
+    folder on a volume that ignores case. A later folder holds the split
+    Foo-Q4_K_M of the id foo-q4, or big.gguf that a bare path loads: a
+    push that would take either is refused."""
+    p = pushing
+    p.folder.mkdir()
+    upper = tmp_path / "PUSHED"
+    if not upper.is_dir():
+        pytest.skip("a volume that tells case apart")
+    m2 = tmp_path / "m2"
+    with pytest.raises(ClusterRemoteError) as e:
+        if rule == "model id":
+            first = _gguf(m2 / "Foo-Q4_K_M-00001-of-00002.gguf", 1)
+            _gguf(m2 / "Foo-Q4_K_M-00002-of-00002.gguf", 2)
+            cfg = _served_by(p, [upper, m2])
+            assert os.path.realpath(cfg.models["foo-q4"].path) == os.path.realpath(first)
+            _send(p, _gguf(p.src / "Foo-Q4_K_M.gguf", 9))
+        else:
+            _gguf(m2 / "big.gguf", 2)
+            push.Receiver(p.b.listener, str(p.folder), 0, model_dirs=[str(upper), str(m2)])
+            _send(p, _gguf(p.src / "big.gguf", 1))
+    assert (e.value.status, e.value.message) == (Status.E_REFUSED, "beta: " + (
+        f"Foo-Q4_K_M.gguf would take the model id foo-q4 on beta, which loads "
+        f"{tilde(os.path.realpath(first))} now, at the next reload or restart; {_STAYS}"
+        "Foo-Q4_K_M.gguf.part" if rule == "model id" else
+        "big.gguf on beta is another file in one of its model_dirs, which a bare path loads; "
+        "a push never changes what a bare path loads: remove or rename it there first"))
+
+
+def test_a_push_never_takes_a_discovered_image_model_id(pushing, tmp_path, monkeypatch):
+    """A split DiT, its encoder and its VAE in m2 make an image model id.
+    A DiT of the same name, whole, pushed into the push folder, which the
+    scan reads first, would take it: its weights are read from its part,
+    and the push is refused."""
+    import mlx.core as mx
+
+    from gmlx.image import catalog
+    from gmlx.image import text_encoder as te
+
+    p = pushing
+    norm = np.random.default_rng(0).standard_normal(64).astype(np.float32)
+    row = te.IdentityTensor("blk.0.attn_norm.weight", "x", te._bf16_digest(mx.array(norm)))
+    monkeypatch.setitem(te.ENCODERS, "z_image", te.EncoderSpec(
+        name="tiny", arch="qwen3", model_type="qwen3", hidden=64, layers=4, tap_layers=(3,),
+        template="{}", identity=(row,)))
+
+    def dit_identity(path):
+        """Any lumina2 file is a Z-Image DiT, read by offset as the
+        fingerprint reads one: the part's path shares the receiver's
+        file offset."""
+        try:
+            fd = os.open(path, os.O_RDONLY)
+        except OSError:
+            return None
+        try:
+            head = os.pread(fd, 4096, 0)
+        finally:
+            os.close(fd)
+        return ("z_image", "turbo") if b"lumina2" in head else None
+
+    monkeypatch.setattr(catalog, "dit_identity", dit_identity)
+    m2 = tmp_path / "m2"
+    _headed(m2 / "enc.gguf", "qwen3", {"qwen3.embedding_length": 64, "qwen3.block_count": 4},
+            tensors={"blk.0.attn_norm.weight": norm,
+                     "blk.0.attn_q.weight": np.zeros((64, 64), np.float32)})
+    _headed(m2 / "vae.gguf", "autoencoder", {"gmlx.vae.family": "z_image",
+                                             "gmlx.vae.source_sha256": "ab" * 32},
+            gtype="vae", tensors={"decoder.conv_in.weight": np.zeros((4, 4), np.float32)})
+    dit = _headed(m2 / "Z-Image-00001-of-00002.gguf", "lumina2", seed=1)
+    _headed(m2 / "Z-Image-00002-of-00002.gguf", "lumina2", seed=3)
+    cfg = _served_by(p, [p.folder, m2])
+    [iid] = [k for k, im in cfg.image_models.items()
+             if os.path.realpath(im.path) == os.path.realpath(dit)]
+    with pytest.raises(ClusterRemoteError) as e:
+        _send(p, _headed(p.src / "Z-Image.gguf", "lumina2", seed=2))
+    assert (e.value.status, e.value.message) == (Status.E_REFUSED, (
+        f"beta: Z-Image.gguf would take the model id {iid} on beta, which loads "
+        f"{tilde(os.path.realpath(dit))} now, at the next reload or restart; {_STAYS}"
+        "Z-Image.gguf.part"))
+
+
+def test_the_takeover_reads_the_config_a_reload_left(pushing, tmp_path, monkeypatch):
+    """The server starts discovering the push folder alone, and a reload
+    adds m2, which holds the split Foo-Q4_K_M of the id foo-q4. The
+    receiver reads the config the reload left, so a push of
+    Foo-Q4_K_M.gguf is refused."""
+    from gmlx.config import DiscoverSpec, ServerCfg
+    from gmlx.load import discovery
+    from gmlx.serve import bridge_vlm
+    from gmlx.serve.patches.cluster import _live_config
+
+    p = pushing
+    m2 = tmp_path / "m2"
+    first = _gguf(m2 / "Foo-Q4_K_M-00001-of-00002.gguf", 1)
+    _gguf(m2 / "Foo-Q4_K_M-00002-of-00002.gguf", 2)
+    started = ServerCfg(model_dirs=[str(p.folder)], discover=[DiscoverSpec()])
+    monkeypatch.setattr(bridge_vlm, "_SERVER_CFG", started)
+    _served_by(p, [p.folder], config=_live_config(started))
+    reloaded = ServerCfg(model_dirs=[str(p.folder), str(m2)], discover=[DiscoverSpec()])
+    discovery.merge_discovered(reloaded)
+    monkeypatch.setattr(bridge_vlm, "_SERVER_CFG", reloaded)
+    with pytest.raises(ClusterRemoteError) as e:
+        _send(p, _gguf(p.src / "Foo-Q4_K_M.gguf", 9))
+    assert (e.value.status, e.value.message) == (Status.E_REFUSED, (
+        f"beta: Foo-Q4_K_M.gguf would take the model id foo-q4 on beta, which loads "
+        f"{tilde(os.path.realpath(first))} now, at the next reload or restart; {_STAYS}"
+        "Foo-Q4_K_M.gguf.part"))
+
+
 def test_two_pushes_at_once_keep_the_reserve(pushing):
     """Each push alone fits with the reserve kept; while one is under way,
     a second counts the bytes the first has still to come."""
