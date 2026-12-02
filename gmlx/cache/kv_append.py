@@ -103,14 +103,13 @@ def _empty(shape, dtype) -> mx.array:
 
 
 def root_values(cache) -> None:
-    """Rebind a value slot of zero width, as a cache that stores keys alone
-    holds, to an evaluated array of its shape, behind a handle of its own
-    since a ring writes through the handle it holds. Nothing evaluates the
-    write into the slot then; left bound, each step's write would chain
-    on the last until the step-block eval. Keeps the append in place."""
+    """Rebind a zero-width value slot to an evaluated array of its shape, and
+    the append handle with it, so no unread write chains behind the slot
+    until the step-block eval and the keys still append in place."""
     v = cache.values
     if not isinstance(v, mx.array) or v.shape[-1] != 0:
         return
+    # A handle of its own: a ring writes through the handle it holds.
     r = _empty(v.shape, v.dtype).__copy__()
     cache.values = r
     own = getattr(cache, "_kv_own", None)

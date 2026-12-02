@@ -149,11 +149,9 @@ def _zero_values(B: int, L: int, dtype) -> mx.array:
 
 
 def _keep_writes(kv_cache, idx_cache) -> None:
-    """Hang the indexer's key write, which no step reads below the
-    selection width, on the keys of ``kv_cache``, which the next step
-    reads, so it is evaluated a step later. Unread, its graph grows with
-    every step until the step-block eval. The value slots hang nothing:
-    each update's write into them is dropped (``root_values``)."""
+    """Below the selection width no step reads the indexer's key write, so
+    hang it on the keys of ``kv_cache``, which the next step reads, before
+    it chains to the step-block eval."""
     if idx_cache is not None and idx_cache.keys is not None:
         depends_keys(kv_cache, [idx_cache.keys])
 

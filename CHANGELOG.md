@@ -41,6 +41,8 @@ adhere to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 - gmlx is now licensed under the Apache License 2.0 instead of the Business
   Source License 1.1.
+- DeepSeek-V4, DeepSeek-V4.1 and GLM-5.3-Flash prompts already in the disk
+  prompt cache (`APC_DISK_PATH`) miss once after the upgrade.
 - Qwen3.8-Flash-Next verify steps take less GPU time.
 - Qwen3.8-Flash-Next drafts faster with its DFlash 2 drafter, which attends
   over its key ring in place instead of copying the rows it reads.

@@ -186,14 +186,9 @@ def _zero_values(B: int, L: int, dtype) -> mx.array:
 
 
 def _keep_writes(kv_cache, pool_cache) -> None:
-    """Hang the indexer's pool writes on a step whose indexer did not score
-    the pool (below the selection width; on the released model, every
-    pooled row's pooling up to 2048 keys) on the keys the next step reads,
-    so they are evaluated a step later. Unread, their graph grows until
-    the step-block eval. A step that scored the pool hangs nothing: it is
-    read, and holding its buffers a step longer could make the next step's
-    pool write copy the whole pool. The value slot hangs nothing either:
-    each update's write into it is dropped (``root_values``)."""
+    """Below the selection width no step reads the indexer's pool writes, so
+    hang them on the keys the next step reads, before they chain to the
+    step-block eval. A step that scored the pool is read and hangs nothing."""
     deps = []
     for v in pool_cache.stored_arrays:
         if isinstance(v, (tuple, list)):
