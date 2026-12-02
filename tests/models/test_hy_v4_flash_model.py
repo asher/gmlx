@@ -359,6 +359,49 @@ def test_a_step_leaves_no_cache_write_to_grow_unevaluated(monkeypatch, rows):
     assert values0[-1] > max(values0[:half]), values0
 
 
+@pytest.mark.parametrize("rows", [1, 3])
+def test_a_step_that_scores_the_pool_hangs_only_the_value_slot(
+        monkeypatch, rows):
+    # Past the selection width the indexer scores its pool every step, so
+    # the pool's writes are read: hanging them would only hold each pool
+    # buffer a step longer, and the next step's pool write could then copy
+    # the whole pool. The value slot still hangs, and below the width the
+    # pool does too.
+    import gmlx.models.hy_v4_flash.model as hf
+
+    hung = []
+    real = hf.depends_keys
+
+    def spy(cache, deps):
+        hung.append({id(d) for d in deps})
+        return real(cache, deps)
+
+    monkeypatch.setattr(hf, "depends_keys", spy)
+    model = _model()
+    topk = model.args.index_topk
+    ids = [int(v) for v in np.random.default_rng(6).integers(0, VOCAB, 40)]
+    cache = model.make_cache()
+    mx.eval(model(mx.array([ids[:2]]), cache), [c.state for c in cache])
+    a, below, past = 2, 0, 0
+    while a + rows <= 26:
+        hung.clear()
+        mx.eval(model(mx.array([ids[a:a + rows]]), cache))
+        deps = set().union(*hung)
+        parts = [split_cache(c) for c in cache]
+        pool = {id(t) for _, p in parts if p is not None
+                for t in p.stored_arrays if t is not None}
+        values = {id(kv.values) for kv, _ in parts}
+        assert pool and values <= deps
+        if a + rows <= topk:
+            assert pool <= deps
+            below += 1
+        else:
+            assert not pool & deps
+            past += 1
+        a += rows
+    assert below and past
+
+
 def test_a_sliding_window_layer_holds_its_window_alone(monkeypatch):
     model = _model()
     ids = [int(v) for v in np.random.default_rng(4).integers(0, VOCAB, 41)]

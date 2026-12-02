@@ -199,8 +199,11 @@ def _keep_writes(kv_cache, pool_cache) -> None:
     """Hang the cache writes a step does not read on the keys the next
     step reads, so each is evaluated a step later. Unread, a write's graph
     grows until the step-block eval: the value slot, which holds nothing,
-    and the indexer's pool, which nothing reads below the selection width
-    (on the released model, every pooled row's pooling up to 2048 keys)."""
+    and the indexer's pool on a step whose indexer did not score it (below
+    the selection width; on the released model, every pooled row's pooling
+    up to 2048 keys). ``pool_cache`` is None on a step that scored the
+    pool: it is read, and holding its buffers a step longer could make the
+    next step's pool write copy the whole pool."""
     deps = []
     for v in (kv_cache.values,) + (
             () if pool_cache is None else pool_cache.stored_arrays):
@@ -1107,14 +1110,17 @@ class HyV4FlashAttention(nn.Module):
         S = kv.shape[2]
 
         sel = None
+        scored = False
         if self.indexer is not None:
             sel = self.indexer(x, qr, pool_cache, offset, pos)
+            # The indexer returns a selection only from a score of its pool.
+            scored = sel is not None
             if self.keep_sel:
                 object.__setattr__(self, "last_sel", sel)
             if _sparse_disabled():
                 sel = None
         if kv_cache is not None:
-            _keep_writes(kv_cache, pool_cache)
+            _keep_writes(kv_cache, None if scored else pool_cache)
 
         out = None
         if L <= _GATHER_MAX_L:
