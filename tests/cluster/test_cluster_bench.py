@@ -536,6 +536,7 @@ def test_a_busy_pin_is_sent_again_until_the_wait_ends(monkeypatch):
 
         def post(self, path, body):
             Busy.posts += 1
+            assert Busy.posts < 100, "the pin is still sent past the wait"
             return {"busy": True, "pin": {"nodes": ["alpha", "beta"], "cuts": [1]}}
 
     from types import SimpleNamespace
