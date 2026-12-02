@@ -698,3 +698,59 @@ def test_a_cancelled_request_hands_its_turn_to_the_one_waiting(monkeypatch):
     (alone_b,), _ = _requests(lm, [b], 6)
     (cut_a, got_b), widest = _requests(lm, [a, b], 6, cancel_at=5)
     assert len(cut_a) < 6 and got_b == alone_b and widest == 1
+
+
+def _held(cache):
+    """What the caches hold, as numpy arrays: the keys of a key cache and
+    the whole state of a pool or the token history, and the widths of the
+    value slots."""
+    from gmlx.cache.kv_cache import KVCache, RotatingKVCache
+
+    held, widths = [], set()
+    for entry in cache:
+        for c in getattr(entry, "caches", None) or (entry,):
+            if isinstance(c, (KVCache, RotatingKVCache)):
+                held.append(np.array(c.state[0]))
+                widths.add(c.values.shape[-1])
+            else:
+                held += [np.array(x) for _, x in tree_flatten(c.state)
+                         if isinstance(x, mx.array)]
+    return held, widths
+
+
+def _resume(model, cache, ids, rows=1):
+    """The logits of steps of ``rows`` tokens over ``ids`` from ``cache``,
+    then what the caches hold (``_held``)."""
+    logits = [np.array(model(mx.array([ids[a:a + rows]]), cache))
+              for a in range(0, len(ids), rows)]
+    held, widths = _held(cache)
+    return logits + held, widths
+
+
+def test_an_apc_restore_decodes_as_the_cache_it_stored():
+    # The memory store's clone of the indexer pools keeps their disjoint
+    # windows (no lookback); a suffix chunk and steps past the selection
+    # width then give the logits and caches of the cache it stored, bit
+    # for bit.
+    from gmlx._vendor.mlx_vlm import apc
+    from gmlx.cache.apc_pooling import install_pooling_apc_support
+
+    install_pooling_apc_support()
+    ids = [int(v) for v in np.random.default_rng(8).integers(0, VOCAB, 28)]
+    model = _model()
+    cache = model.make_cache()
+    mx.eval(model(mx.array([ids[:12]]), cache))
+    memory = apc._clone_prompt_cache_for_apc(cache)
+    pools = [split_cache(c)[1] for c in memory]
+    assert any(p is not None for p in pools)
+    assert all(p.lookback is False for p in pools if p is not None)
+
+    def resume(c):
+        chunk, _ = _resume(model, c, ids[12:16], rows=4)
+        steps, _ = _resume(model, c, ids[16:])
+        return chunk + steps
+
+    got, want = resume(memory), resume(cache)
+    assert len(got) == len(want)
+    for x, y in zip(got, want):
+        assert x.shape == y.shape and np.array_equal(x, y)

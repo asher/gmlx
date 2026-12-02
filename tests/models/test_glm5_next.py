@@ -1109,3 +1109,65 @@ def test_affine_kv_quantizes_the_mla_latent():
         assert bool(mx.isfinite(got).all())
         assert float(mx.abs(got - want).max()) < 0.05
 
+
+
+def _glm5_held(cache):
+    """What the caches hold, as numpy arrays: the latent keys and the
+    whole state of every other cache."""
+    from mlx.utils import tree_flatten
+
+    from gmlx.cache.kv_cache import KVCache
+
+    held = []
+    for entry in cache:
+        for c in getattr(entry, "caches", None) or (entry,):
+            if isinstance(c, KVCache):
+                held.append(np.array(c.state[0]))
+            else:
+                held += [np.array(x) for _, x in tree_flatten(c.state)
+                         if isinstance(x, mx.array)]
+    return held
+
+
+@pytest.mark.parametrize("tier", ["memory", "disk"])
+def test_an_apc_restore_decodes_as_the_cache_it_stored(tmp_path, tier):
+    # The indexer pool takes disjoint windows (no lookback). The restore
+    # keeps that, so steps past the selection width give the logits and
+    # caches of the cache it stored, bit for bit.
+    from gmlx._vendor.mlx_vlm import apc
+    from gmlx.cache.apc_pooling import install_pooling_apc_support
+
+    install_pooling_apc_support()
+    args = _tiny_args()
+    model = _random_model(args)
+    toks = [int(v) for v in
+            np.random.default_rng(9).integers(0, args.vocab_size, 32)]
+    cache = model.make_cache()
+    mx.eval(model(mx.array([toks[:14]]), cache=cache))
+    if tier == "memory":
+        restored = apc._clone_prompt_cache_for_apc(cache)
+    else:
+        store = apc.DiskBlockStore(tmp_path, namespace="t")
+        try:
+            store._write_exact_cache_snapshot(
+                store.dir / f"exact_{3:032x}{store.SUFFIX}",
+                apc._DiskExactCacheSnapshot(
+                    cache_hash=3, token_ids=tuple(toks[:14]), extra_hash=0,
+                    prompt_cache=cache))
+            _ids, _extra, restored = store.load_exact_cache(3)
+        finally:
+            stop = getattr(store, "close", None) or getattr(store, "stop", None)
+            if callable(stop):
+                stop()
+    pools = [c for e in restored for c in getattr(e, "caches", ())
+             if isinstance(c, DS4PoolingCache)]
+    assert pools and all(p.lookback is False for p in pools)
+
+    def resume(c):
+        logits = [np.array(model(mx.array([[t]]), cache=c)) for t in toks[14:]]
+        return logits + _glm5_held(c)
+
+    got, want = resume(restored), resume(cache)
+    assert len(got) == len(want)
+    for x, y in zip(got, want):
+        assert x.shape == y.shape and np.array_equal(x, y)

@@ -81,7 +81,7 @@ def install_pooling_apc_support() -> None:
                 min_capacity_tokens=min_capacity_tokens,
                 eval_targets=eval_targets,
             )
-        out = DS4PoolingCache(c.ratio)
+        out = DS4PoolingCache(c.ratio, lookback=c.lookback)
         out.quantizable = c.quantizable
         out._qbits = c._qbits
         out._qgroup = c._qgroup
@@ -130,6 +130,7 @@ def install_pooling_apc_support() -> None:
             return ok
         metadata[f"{prefix}_kind"] = "kq_pooling"
         metadata[f"{prefix}_ratio"] = str(int(c.ratio))
+        metadata[f"{prefix}_lookback"] = "1" if c.lookback else "0"
         metadata[f"{prefix}_remainder"] = str(int(c.remainder))
         metadata[f"{prefix}_plen"] = str(int(c._plen))
         metadata[f"{prefix}_qbits"] = str(int(c._qbits or 0))
@@ -196,7 +197,13 @@ def install_pooling_apc_support() -> None:
             qgroup = int(metadata.get(f"{prefix}_qgroup", "64"))
         except (KeyError, TypeError, ValueError):
             return None
-        out = DS4PoolingCache(ratio)
+        # Lookback holds only at ratio 4. A ratio-4 shard written before
+        # the flag does not say which form its pool took (the disjoint
+        # pools of hy_v4_flash and glm5_next take none), so it is a miss.
+        lookback = metadata.get(f"{prefix}_lookback")
+        if lookback is None and ratio == 4:
+            return None
+        out = DS4PoolingCache(ratio, lookback=lookback == "1")
         out.quantizable = metadata.get(f"{prefix}_quantizable", "1") != "0"
         fp4 = metadata.get(f"{prefix}_fp4", "")
         if qbits:
