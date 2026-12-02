@@ -68,7 +68,7 @@ _CODESIGN = "/usr/bin/codesign"
 # failure, so a codesign that does not return never holds the launch.
 _CODESIGN_TIMEOUT = 60
 # A staging bundle older than this was left by a launch killed while it
-# signed (three codesign calls at most), and the next signing removes it.
+# signed (four codesign calls at most), and the next signing removes it.
 _STAGE_STALE_S = 600
 # The namespace of the bundle executable's own LC_UUID. The copied stub
 # would otherwise share the interpreter's, and macOS's Local Network
