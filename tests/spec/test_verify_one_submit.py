@@ -12,6 +12,8 @@ from test_dflash2_drafter import SEED
 from test_early_draft import _plain_rounds, _run, _same  # noqa: F401
 
 kq = pytest.importorskip("mlx_kquant")
+# The context the round loop enters, before a test wraps it.
+_NOW = vs.now
 
 pytestmark = pytest.mark.skipif(
     not hasattr(kq, "cb_commit_mark") or mx.default_device() != mx.gpu,
@@ -212,7 +214,12 @@ def test_the_round_submits_resolve_per_model_and_drafter(monkeypatch):
     verify waits for the row cut; Hy4's goes ahead of it as before (2 on
     the confidence cut, else 1 with the one submission). Every other
     pairing resolves as before: Hy4-flash or Hy4 with a drafter that does
-    not ask, qwen4_exp with a drafter without levers."""
+    not ask, qwen4_exp with a drafter without levers. No drafter streams
+    its verify (GMLX_SPEC_VERIFY_STREAM); 1 streams it on every model that
+    goes as one submission, and those are the models listed here."""
+    import pathlib
+
+    import gmlx
     import gmlx.spec.speculative as sp
     from test_hy_v4_dfly2 import _drafter as hy4_drafter
     from test_hy_v4_dfly2 import _lm as hy4_lm
@@ -220,51 +227,67 @@ def test_the_round_submits_resolve_per_model_and_drafter(monkeypatch):
     from test_hy_v4_flash_dfly2 import _lm as flash_lm
     from test_qwen4exp_gdn_verify_v2 import _lm as q4_lm
 
+    # The model modules with the verify's layer hook: a new one is pinned
+    # below before it goes in one submission.
+    models = pathlib.Path(gmlx.__file__).parent / "models"
+    slots = sorted(p.parent.name for p in models.glob("*/model.py")
+                   if "\n_VERIFY_LAYER_HOOK = None" in p.read_text())
+    assert slots == ["hy_v4", "hy_v4_flash", "qwen4_exp"]
+
     monkeypatch.setattr(vs, "_ON", True)
     monkeypatch.setattr(vs, "_MARKS", None)
-    for name in ("_VERIFY_AHEAD", "_DRAFT_ONE_BUFFER", "_BEHIND_ONE_BUFFER"):
+    for name in ("_VERIFY_AHEAD", "_DRAFT_ONE_BUFFER", "_BEHIND_ONE_BUFFER",
+                 "_VERIFY_STREAM"):
         monkeypatch.setattr(sp, name, -1)
     monkeypatch.setattr(sp, "_ROUND_GATE", 0.0)
 
     def resolve(lm, drafter):
         one, marks, ahead = sp._verify_submit_settings(lm, drafter)
         levers = getattr(drafter, "round_levers", frozenset())
-        return (one, marks, ahead) + sp._draft_submits(levers, one)
+        return ((one, marks, ahead) + sp._draft_submits(levers, one)
+                + (sp._verify_stream(levers, one),))
 
     class Plain:
         pass
 
-    lm = flash_lm()
-    assert resolve(lm, flash_drafter(lm.args)) == (
-        True, frozenset({1, 2, 4, 8, 16, 32}), 0, True, True)
+    flash = flash_lm()
+    assert resolve(flash, flash_drafter(flash.args)) == (
+        True, frozenset({1, 2, 4, 8, 16, 32}), 0, True, True, False)
     # With a confidence cut (full Hy4's ahead_draft, which alone resolves
     # to 2), the drafter's verify_ahead 0 still holds the verify for the
     # cut. The Hy4-flash drafter loads no confidence head today.
     from gmlx.models.hy_v4_flash.dfly2 import HyV4FlashDFly2Drafter
 
     conf = type("Conf", (HyV4FlashDFly2Drafter,), {"draft_rows_cost": True})
-    drafter = flash_drafter(lm.args, cls=conf)
+    drafter = flash_drafter(flash.args, cls=conf)
     assert "ahead_draft" in drafter.round_levers
-    assert resolve(lm, drafter) == (
-        True, frozenset({1, 2, 4, 8, 16, 32}), 0, True, True)
-    assert resolve(lm, Plain()) == (
-        False, frozenset({1, 12}), 0, False, False)
-    lm = hy4_lm()
-    drafter = hy4_drafter(lm.args)
+    assert resolve(flash, drafter) == (
+        True, frozenset({1, 2, 4, 8, 16, 32}), 0, True, True, False)
+    assert resolve(flash, Plain()) == (
+        False, frozenset({1, 12}), 0, False, False, False)
+    hy4 = hy4_lm()
+    drafter = hy4_drafter(hy4.args)
     assert "ahead_draft" not in drafter.round_levers
     hy4_marks = frozenset({1, 2, 4, 8, 16, 32, 64})
-    assert resolve(lm, drafter) == (True, hy4_marks, 1, True, True)
+    assert resolve(hy4, drafter) == (True, hy4_marks, 1, True, True, False)
     from gmlx.models.hy_v4.dfly2 import HyV4DFly2Drafter
 
     conf = type("Conf", (HyV4DFly2Drafter,), {"draft_rows_cost": True})
-    drafter = hy4_drafter(lm.args, cls=conf)
+    drafter = hy4_drafter(hy4.args, cls=conf)
     assert "ahead_draft" in drafter.round_levers
-    assert resolve(lm, drafter) == (True, hy4_marks, 2, True, True)
-    assert resolve(lm, Plain()) == (
-        False, frozenset({1, 12}), 0, False, False)
-    lm, _ = q4_lm(True)
-    assert resolve(lm, Plain()) == (
-        True, frozenset({1, 12}), 1, False, False)
+    assert resolve(hy4, drafter) == (True, hy4_marks, 2, True, True, False)
+    assert resolve(hy4, Plain()) == (
+        False, frozenset({1, 12}), 0, False, False, False)
+    q4, _ = q4_lm(True)
+    assert resolve(q4, Plain()) == (
+        True, frozenset({1, 12}), 1, False, False, False)
+
+    pairs = [(flash, flash_drafter(flash.args)), (hy4, hy4_drafter(hy4.args)),
+             (q4, Plain()), (flash, Plain()), (hy4, Plain())]
+    for value, want in (("1", [True, True, True, False, False]),
+                        ("0", [False] * 5)):
+        monkeypatch.setattr(sp, "_VERIFY_STREAM", int(value))
+        assert [resolve(lm, d)[-1] for lm, d in pairs] == want, value
 
 
 def test_overlapping_marks_put_the_hook_back(monkeypatch):
@@ -428,6 +451,80 @@ def test_a_counted_block_behind_one_submit_goes_as_one_buffer(
     # both runs.
     assert len(lifted) - len(plain) == stats2["counted"]
     assert all(c == cb_phase._WHOLE for c in lifted)
+    assert kq.get_cb_caps() == caps
+    assert (toks2, acc2, lens2) == (toks, acc, lens)
+    assert len(want) == len(got)
+    for x, y in zip(want, got):
+        assert x.shape == y.shape and np.array_equal(x, y)
+
+
+def _stream_run(monkeypatch, family, stream, sampled):
+    """Counted DFly2 rounds on the tiny Hy4 or Hy4-flash target, the
+    verify in one submission at marks 1 and 2, at a row floor whose cuts
+    miss, the verifies submitted at once streamed at their marks
+    (GMLX_SPEC_VERIFY_STREAM) or not. Returns the tokens, the drafter's
+    lengths, the target's cache states, the round counters, the stream
+    flag of each verify built to be submitted at once, and the streamed
+    marks."""
+    import importlib
+
+    import numpy as np
+    from mlx.utils import tree_flatten
+
+    import gmlx.spec.speculative as sp
+    from test_hy_v4_flash_dfly2 import _sampler
+
+    t = importlib.import_module(f"test_{family}_dfly2")
+    model = importlib.import_module(f"gmlx.models.{family}.model")
+    monkeypatch.setattr(model, "_VERIFY_LAYER_HOOK", None, raising=False)
+    monkeypatch.setattr(vs, "_ON", True)
+    monkeypatch.setattr(vs, "_MARKS", frozenset({1, 2}))
+    monkeypatch.setattr(sp, "_ACCEPT_COUNTED", True)
+    monkeypatch.setattr(sp, "_VERIFY_STREAM", 1 if stream else 0)
+    stats = dict.fromkeys(sp._assume_stats, 0)
+    monkeypatch.setattr(sp, "_assume_stats", stats)
+    built = []
+    monkeypatch.setattr(vs, "now", lambda stream=False: (
+        built.append(stream), _NOW(stream))[1])
+    lm = t._lm(seed=t.GREEDY_SEED)
+    drafter = t._drafter(lm.args)
+    drafter.row_floor = 0.05
+    target = t._target(lm)
+    drafter.reset(target)
+    cache = lm.make_cache()
+    mx.random.seed(17)
+    streamed = vs._state["streamed"]
+    toks = list(sp.stream_speculative(
+        target, drafter, t._prompt(lm), prompt_cache=cache,
+        max_tokens=t.N_GEN, sampler=_sampler() if sampled else None,
+        draft_block_size=t.BLOCK, prefill_chunk=t.PREFILL_CHUNK))
+    states = [np.array(a.astype(mx.float32))
+              for _, a in tree_flatten([c.state for c in cache])
+              if isinstance(a, mx.array)]
+    return (toks, list(drafter.accept_lens), list(drafter.draft_lens),
+            states, stats, built, vs._state["streamed"] - streamed)
+
+
+@pytest.mark.parametrize("family", ["hy_v4", "hy_v4_flash"])
+@pytest.mark.parametrize("sampled", [False, True])
+def test_a_streamed_verify_keeps_the_rounds(monkeypatch, family, sampled):
+    """GMLX_SPEC_VERIFY_STREAM: each verify the round submits at once (the
+    rebuild after a missed cut, a round with no cut pending) goes to the
+    GPU at both its marks as it is built, and no other verify does. The
+    tokens, the drafter's lengths, the round counters and the target's
+    cache states equal those of the verify in one submit at the end,
+    greedy and sampled, on Hy4 and Hy4-flash."""
+    import numpy as np
+
+    caps = kq.get_cb_caps()
+    toks, acc, lens, want, stats, built, n = _stream_run(
+        monkeypatch, family, False, sampled)
+    toks2, acc2, lens2, got, stats2, built2, n2 = _stream_run(
+        monkeypatch, family, True, sampled)
+    assert n == 0 and not any(built)
+    assert len(built2) == len(built) and all(built2)
+    assert n2 == 2 * len(built2) > 0
+    assert stats2 == stats and stats["counted"] > 0
     assert kq.get_cb_caps() == caps
     assert (toks2, acc2, lens2) == (toks, acc, lens)
     assert len(want) == len(got)

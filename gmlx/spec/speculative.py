@@ -436,6 +436,13 @@ _DRAFT_ONE_BUFFER = env_int("GMLX_SPEC_DRAFT_ONE_BUFFER", -1)
 # as one submission (verify_submit); 1: wherever the draft goes as one
 # buffer; 0: off.
 _BEHIND_ONE_BUFFER = env_int("GMLX_SPEC_BEHIND_ONE_BUFFER", -1)
+# A B=1 verify in one submission that the round submits at once (built
+# with the GPU idle after a missed row cut, or with no cut pending) goes to
+# the GPU at each of its marks as it is built, one buffer a mark, so the GPU
+# starts on its first layers while the host builds the rest. Same bits.
+# Unset (-1): on where the drafter asks for it (verify_stream in its round
+# levers), else off.
+_VERIFY_STREAM = env_int("GMLX_SPEC_VERIFY_STREAM", -1)
 
 
 def _verify_submit_settings(lm, drafter) -> tuple[bool, frozenset, int]:
@@ -470,6 +477,14 @@ def _draft_submits(levers: frozenset, one_submit: bool) -> tuple[bool, bool]:
     behind = draft and (_BEHIND_ONE_BUFFER > 0
                         or (_BEHIND_ONE_BUFFER < 0 and one_submit))
     return draft, behind
+
+
+def _verify_stream(levers: frozenset, one_submit: bool) -> bool:
+    """Whether a verify the round submits at once goes to the GPU at its
+    marks as it is built (GMLX_SPEC_VERIFY_STREAM), for the drafter's round
+    ``levers`` and a verify in one submission or not."""
+    return one_submit and (_VERIFY_STREAM > 0 if _VERIFY_STREAM >= 0
+                           else "verify_stream" in levers)
 # With the commit and next draft submitted behind a verify (assumed or
 # counted accept) and the next round's verify going ahead of its row cut,
 # that verify is built while the GPU runs this one and submitted as soon as
@@ -1702,6 +1717,7 @@ def _owned_decode_rounds(
                       else int(_ahead_lever))
     _verify_marks = ((lambda: _verify_submit.marks(lm, _marks_set))
                      if _one_submit else contextlib.nullcontext)
+    _stream = _verify_stream(_levers, _one_submit)
 
     _reuse_rows = (getattr(lm, "reuse_verify_rows", None)
                    if _REUSE_ROWS else None)
@@ -1716,10 +1732,12 @@ def _owned_decode_rounds(
                       now: bool = False):
         """``first`` is the round's bonus as a [1, 1] array not yet read.
         ``now``: the caller submits this verify at once and never drops it
-        unevaluated."""
+        unevaluated, so its marks may submit it as it is built
+        (GMLX_SPEC_VERIFY_STREAM)."""
         with mx.stream(generation_stream), lora_rows.published([row_uid]), \
                 _verify_marks(), \
-                (_verify_submit.now() if now else contextlib.nullcontext()):
+                (_verify_submit.now(stream=_stream) if now
+                 else contextlib.nullcontext()):
             verify_input = mx.concatenate(
                 [mx.array([[b]], dtype=token_dtype) if first is None
                  else first, drafts], axis=1)

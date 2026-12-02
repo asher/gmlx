@@ -18,6 +18,13 @@ A module that also sets ``_VERIFY_ON_REQUEST`` (hy_v4_flash) takes the
 lever only where the drafter asks for it (``verify_one_submit`` in its
 round levers). Where ``GMLX_SPEC_VERIFY_MARKS`` is unset the marks are the
 drafter's ``verify_marks``, else 1 and 12.
+
+A verify its caller submits at once (``now``) may also go to the GPU as it
+is built (``now(stream=True)``, the round loop's
+``GMLX_SPEC_VERIFY_STREAM``): each mark submits the layers built before it
+as one buffer, so the GPU runs them while the host builds the rest. A
+model calls the hook only where its verify may be evaluated there
+(qwen4_exp not while a bound session takes its records).
 """
 
 from __future__ import annotations
@@ -53,7 +60,8 @@ _DEFAULT_MARKS = frozenset({1, 12})
 _MARKS = (None if os.environ.get("GMLX_SPEC_VERIFY_MARKS") is None
           else _parse_marks(os.environ["GMLX_SPEC_VERIFY_MARKS"]))
 
-_state = {"kq": None, "made": 0, "submits": 0, "plain": 0}
+_state = {"kq": None, "made": 0, "submits": 0, "plain": 0, "streamed": 0}
+_tl = threading.local()
 
 
 def _kq():
@@ -102,10 +110,15 @@ def marks_for(asked: frozenset | None = None) -> frozenset:
 
 def _hook_for(which: frozenset):
     def hook(li: int, h: mx.array) -> mx.array:
-        if li in which:
-            _state["made"] += 1
-            return _state["kq"].cb_commit_mark(h)
-        return h
+        if li not in which:
+            return h
+        _state["made"] += 1
+        if getattr(_tl, "stream", False):
+            # The layers built so far go to the GPU now, as one buffer.
+            _state["streamed"] += 1
+            submit(h)
+            return h
+        return _state["kq"].cb_commit_mark(h)
     return hook
 
 
@@ -160,21 +173,23 @@ def submit(*arrays) -> None:
         _state["submits"] += 1
 
 
-_tl = threading.local()
-
-
 class now:
     """The verify built inside is submitted by its caller at once and is
     never dropped unevaluated. A model may then run parts of it as they
-    are built (qwen4_exp ``GMLX_SPEC_VERIFY_BOUND``)."""
+    are built (qwen4_exp ``GMLX_SPEC_VERIFY_BOUND``). ``stream``: inside
+    ``marks``, each mark submits the layers built before it."""
+
+    def __init__(self, stream: bool = False):
+        self.stream = bool(stream)
 
     def __enter__(self):
-        self.prev = getattr(_tl, "now", False)
-        _tl.now = True
+        self.prev = (getattr(_tl, "now", False),
+                     getattr(_tl, "stream", False))
+        _tl.now, _tl.stream = True, self.stream
         return self
 
     def __exit__(self, *exc):
-        _tl.now = self.prev
+        _tl.now, _tl.stream = self.prev
         return False
 
 

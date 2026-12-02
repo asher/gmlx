@@ -96,7 +96,7 @@ _GATHER_TILE = 256
 
 # Slot for the speculative round loop (gmlx.spec.verify_submit): called as
 # hook(layer index, array) ahead of each layer of a verify forward and
-# returns the array, which it may pass through a kq commit mark.
+# returns the array, which it may pass through a kq commit mark or submit.
 _VERIFY_LAYER_HOOK = None
 # The verify goes in one submission only where the drafter asks for it
 # (DFly2), at the drafter's marks: the round loop's other drafters keep

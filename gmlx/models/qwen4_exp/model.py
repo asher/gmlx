@@ -3239,7 +3239,7 @@ def _layer_has_lora(layer) -> bool:
 
 # Slot for the speculative round loop (gmlx.spec.verify_submit): called as
 # hook(layer index, stream) ahead of each layer of a verify forward and
-# returns the stream, which it may pass through a kq commit mark.
+# returns the stream, which it may pass through a kq commit mark or submit.
 _VERIFY_LAYER_HOOK = None
 
 _VERIFY_FUSED = None
@@ -4449,8 +4449,9 @@ class Qwen4ExpModel(nn.Module):
                     _vb.prepare(_bound_prepare, self, cache, h, vb)
             if (_VERIFY_LAYER_HOOK is not None and gdn_sink is not None
                     and not (vb is not None and vb.live)):
-                # Not under a bound verify: a mark is a lazy node, and the
-                # session sets its own boundaries.
+                # Not under a bound verify: a mark is a lazy node, the
+                # session sets its own boundaries, and a streamed mark's
+                # submit would read the session's open buffer.
                 h = _VERIFY_LAYER_HOOK(li, h)
             if (gdn_sink is not None and layer.is_linear and mask is None
                     and B == 1 and "ple" in layer and _verify_fused()
