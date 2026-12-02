@@ -244,6 +244,15 @@ def _row_view(cache: Any):
     return None
 
 
+def extracts_rows(cache: Any) -> bool:
+    """Whether ``cache.extract`` takes a row: it has one, and so does each
+    member of a cache list (whose extract asks its members)."""
+    if not callable(getattr(cache, "extract", None)):
+        return False
+    members = getattr(cache, "caches", None)
+    return members is None or all(extracts_rows(m) for m in members)
+
+
 def _row_snapshot(prompt_cache: list[Any], row: int, *,
                   lazy: bool) -> list[Any] | None:
     """``row_snapshot``; with ``lazy`` nothing is copied yet, for a caller
@@ -255,19 +264,18 @@ def _row_snapshot(prompt_cache: list[Any], row: int, *,
     snaps: list[Any] = []
     for cache in prompt_cache:
         extract = getattr(cache, "extract", None)
+        if callable(extract) and not extracts_rows(cache):
+            # CacheList.extract delegates to sub-caches, and single-row
+            # sub-caches (e.g. RotatingKVCache in an unbatched deepseek4
+            # stack) don't implement it. Row 0 of a single-row stack is
+            # the whole stack; any other row doesn't exist.
+            if row != 0:
+                return None
+            extract = None
         if lazy and callable(extract):
             extract = _row_view(cache) or extract
         if callable(extract):
-            try:
-                snap = extract(row)
-            except AttributeError:
-                # CacheList.extract delegates to sub-caches, and single-row
-                # sub-caches (e.g. RotatingKVCache in an unbatched deepseek4
-                # stack) don't implement it. Row 0 of a single-row stack is
-                # the whole stack; any other row doesn't exist.
-                if row != 0:
-                    return None
-                snap = _clone_row_faithful(cache, [] if lazy else None)
+            snap = extract(row)
         else:
             # Already single-row (B=1 without a batch wrapper); clone so the
             # stored copy is decoupled from the live decode cache.

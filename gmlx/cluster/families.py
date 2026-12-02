@@ -280,10 +280,6 @@ class _Lfm3Loop(_HybridLoop):
             raise ClusterRefusal("a decision model runs its decision forward on one Mac")
 
     def begin(self, trunk, inputs, cache, kw):
-        if trunk.args.decision:
-            from gmlx.load.decision import DecisionModelOnly
-
-            raise DecisionModelOnly()
         if kw.get("hidden_sink") is not None:
             raise ValueError("a split LFM3 trunk captures no layer inputs")
         return super().begin(trunk, inputs, cache, kw)

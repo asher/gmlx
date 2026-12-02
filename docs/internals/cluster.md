@@ -421,10 +421,10 @@ hy_v3 are plain loops that cut at any layer.
 The wide adapters run trunks whose residual is `hc_mult` streams from
 the embedding to the head: deepseek_v4, hy_v4, hy_v4_flash and
 glm5_next. Their spec has `hidden_rank` 4, so the hidden state crosses
-as `[B, L, hc, D]`, and the head reads the `output_hc_*` collapse
-tensors. A layer may hand its last expand to the next layer to fold
-into its first collapse; a segment applies it before the cut, with the
-same bits. What a later layer reads besides the hidden state crosses as
+as `[B, L, hc, D]`. The head of the first three reads the `output_hc_*`
+collapse tensors; glm5_next's takes the streams' mean. A layer may hand
+its last expand to the next layer to fold into its first collapse; a
+segment applies it before the cut, with the same bits. What a later layer reads besides the hidden state crosses as
 carry, a float, integer or bool tensor per role: the token ids that deepseek_v4's hash-routed layers route by,
 the key picks hy_v4's layers without an indexer reuse from the indexer
 layer before them, and hy_v4_flash's engram row ids, live mask and,
@@ -435,11 +435,11 @@ table and then holds the next chunk's, as the whole model does, and the
 others cut at any layer. A split Hy4 or Hy4-flash trunk refuses
 image positions, a split DeepSeek-V4 trunk refuses image spans and
 layer captures, and a split GLM-5 Next trunk refuses the delta-state
-rollback. deepseek_v4 and glm5_next caches have no batch form, so the
-engine prefills their rows one at a time and merges them; hy_v4 is not
-batched. deepseek_v41's source layers publish compressed KV, index
-keys, top-k picks and candidates that its compressed layers read within
-one forward, so a cut lands where every stream a later layer reads is
+rollback. deepseek_v4, glm5_next and hy_v4 caches have no batch form,
+so the engine prefills their rows one at a time and merges them; the
+server decodes hy_v4_flash one request at a time. deepseek_v41's source
+layers publish compressed KV, index keys, top-k picks and candidates
+that its compressed layers read within one forward, so a cut lands where every stream a later layer reads is
 published again at or after the cut, and after its first engram layer,
 which keeps the token history. In DeepSeek-V4.1 Flash's 40 layers
 the cuts are 2, 8, 14 and 20. Each segment starts fresh streams; the

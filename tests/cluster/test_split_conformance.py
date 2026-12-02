@@ -347,3 +347,15 @@ def test_a_prefix_copy_of_one_row_restores_as_the_whole_model(split_env, fam, cu
 
     _same(run(env.ref), run(env.head), "restored")
 
+
+def test_a_hidden_state_with_another_stream_count_is_a_protocol_error(split_env):
+    from gmlx.cluster import protocol
+    from gmlx.cluster.errors import ClusterRemoteError, Status
+
+    env = split_env("hy_v4", 2, mx.bfloat16)
+    args = contract.adapter_for("hy_v4").trunk_of(env.ref).args
+    h = mx.zeros((1, 3, args.hc_mult - 1, args.hidden_size), mx.bfloat16)
+    with pytest.raises(ClusterRemoteError) as e:
+        env.link.request(protocol.Op.FORWARD, model=env.split.hops[0].model_id,
+                         tensors=[protocol.Tensor.from_mx(h, protocol.ROLE_HIDDEN)])
+    assert e.value.status == Status.E_PROTO and "4 streams" in str(e.value)

@@ -750,12 +750,16 @@ def _forward_inputs(tensors: list, spec) -> tuple[Any, dict]:
 
 def _check_hidden(h, spec, trunk) -> None:
     """A hidden state of the trunk's rank and width, with rows and
-    columns."""
-    width = getattr(getattr(trunk, "args", None), "hidden_size", None)
+    columns, and a wide trunk's streams."""
+    args = getattr(trunk, "args", None)
+    width = getattr(args, "hidden_size", None)
+    streams = getattr(args, "hc_mult", None) if spec.hidden_rank == 4 else None
     if h.ndim != spec.hidden_rank or 0 in h.shape[:2] or (
-            isinstance(width, int) and h.shape[-1] != width):
+            isinstance(width, int) and h.shape[-1] != width) or (
+            isinstance(streams, int) and h.shape[2] != streams):
         want = f"rank {spec.hidden_rank}" + (f", width {width}" if isinstance(width, int)
                                              else "")
+        want += f", {streams} streams" if isinstance(streams, int) else ""
         raise SegmentOpError(Status.E_PROTO, f"a hidden state of shape {tuple(h.shape)}; "
                                              f"this segment takes {want}")
 
@@ -763,13 +767,12 @@ def _check_hidden(h, spec, trunk) -> None:
 def _extract(cache, row: int):
     """Row ``row`` of one layer, as a prefix snapshot takes it: a single-row
     layer with no extract of its own gives a copy of itself."""
-    try:
-        return cache.extract(row)
-    except AttributeError:
-        if row != 0:
-            raise
-    from gmlx.cache.snapshot import _clone_row_faithful
+    from gmlx.cache.snapshot import _clone_row_faithful, extracts_rows
 
+    if extracts_rows(cache):
+        return cache.extract(row)
+    if row != 0:
+        raise SegmentOpError(Status.E_PROTO, f"row {row} of a layer that holds one row")
     return _clone_row_faithful(cache)
 
 
