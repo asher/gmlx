@@ -28,6 +28,11 @@ place, the peers' segments unload. When this Mac's share no longer fits
 either, the model unloads, with one line naming both, and its next
 request loads it.
 
+A request for the model from the close on waits for the re-home to end,
+with no lock held, and takes what it leaves: the whole entry, the split
+formed again, or, when the model unloaded, its own cold load. A request
+for another model does not wait for it.
+
 A question that finds the whole model short, or a re-home that ends
 split, doubles that model's wait, counted from the later of its last
 request and that try, up to ``REHOME_BACKOFF_MAX_S``. One that ends whole,
@@ -37,7 +42,9 @@ runs on.
 """
 from __future__ import annotations
 
+import math
 import os
+import threading
 from dataclasses import dataclass
 from typing import Any
 
@@ -46,7 +53,8 @@ from gmlx.cluster.errors import NeedsPeers
 from .capacity import _defer
 from .residency_footprint import _plain_footprint, text_adapter_bytes
 from .residency_teardown import close_split_soon
-from .residency_types import _Entry, _log, rehoming, rehoming_load, rehoming_whole
+from .residency_types import (_Entry, _log, _Rehoming, rehoming, rehoming_load,
+                              rehoming_whole)
 
 # The longest a model whose re-homes end split waits between tries.
 REHOME_BACKOFF_MAX_S = 3600.0
@@ -71,12 +79,14 @@ class _Rebuild:
 class _Run:
     """One re-home, on the thread that runs it (``rehoming``): the split
     entry it closed, the split formed again over the segments it kept
-    (``Prepared.again``), and whether that split builds now."""
+    (``Prepared.again``), whether that split builds now, and the event
+    its end sets, which the requests for the model wait on."""
 
     def __init__(self, entry: _Entry):
         self.entry = entry
         self.kept = None
         self.forming = False
+        self.done = threading.Event()
 
 
 class _Rehome:
@@ -172,6 +182,28 @@ class _Rehome:
         gate = _plain_footprint(path, file_bytes, r.env) + text_adapter_bytes(r.build_spec)
         return self._gate_short(gate, path, freeing=mine, ask=True) is None
 
+    def _rehome_pending(self, key) -> None:
+        """Under _lock, at an acquire's lookup that found no entry of
+        ``key``: while a re-home of that key runs on another thread, raise
+        _Rehoming, which the acquire waits out with no lock held before it
+        looks again. The re-home's own loads pass."""
+        done = self._rehomes.get(key)
+        if done is None:
+            return
+        run = rehoming.get()
+        if run is not None and run.entry.cache_key == key:
+            return
+        raise _Rehoming(done)
+
+    def _rehome_over(self, run: _Run) -> None:
+        """The re-home ``run`` ends: the requests waiting for it look
+        again."""
+        key = run.entry.cache_key
+        with self._lock:
+            if self._rehomes.get(key) is run.done:
+                del self._rehomes[key]
+        run.done.set()
+
     def _rehome_room(self, incoming: int, model_path) -> None:
         """Under _lock, before a cold load takes room: a re-home's load
         (``rehoming_load``) takes it from nothing. A whole load that the
@@ -251,8 +283,12 @@ class _Rehome:
                         ttl = entry.ttl
                         hops = self._rehome_keep(entry)
                         self._detach(entry, torn)
+                        # The split formed again claims the file before
+                        # the lock drops, and the requests for the model
+                        # wait for the re-home from here.
+                        run.kept = r.prep.again(hops)
+                        self._rehomes[key] = run.done
                         self._publish()
-                    run.kept = r.prep.again(hops)
                 finally:
                     self._teardown_all(torn, released)
             _log.warning("cluster: %s fits this Mac whole now: its split is closed and it "
@@ -269,11 +305,14 @@ class _Rehome:
                     return True
         finally:
             rehoming.reset(token)
-            if run.kept is not None and not run.kept.taken:
-                # The whole entry is in place, or the split did not form
-                # again: the peers' segments unload, as a split's close
-                # unloads them.
-                close_split_soon(run.kept)
+            try:
+                if run.kept is not None and not run.kept.taken:
+                    # The whole entry is in place, or the split did not
+                    # form again: the peers' segments unload, as a
+                    # split's close unloads them.
+                    close_split_soon(run.kept)
+            finally:
+                self._rehome_over(run)
         try:
             with self._lock:
                 if got.split is None:
@@ -306,9 +345,18 @@ class _Rehome:
                 return self.acquire(kept.model_path, r.adapter_path, r.model_kind, **again)
             except Exception as e:  # noqa: BLE001 - the model unloads; its request loads it
                 short = getattr(e, "short_bytes", None)
-                why = (f"this Mac's share, {share / 1e9:.1f} GB, is {short / 1e9:.1f} GB "
+                why = (f"this Mac's share of {_amount(share)} is {_amount(short, up=True)} "
                        "short of the room free now" if short
-                       else f"this Mac's share, {share / 1e9:.1f} GB, did not load: {e}")
-        _log.warning("cluster: %s did not load whole (%s), and its split did not form again "
-                     "(%s); it unloads, and its next request loads it", name, whole, why)
+                       else f"this Mac's share of {_amount(share)} did not load: {e}")
+        _log.warning("cluster: %s did not load whole: %s; its split did not form again: %s; "
+                     "it unloads, and its next request loads it", name, whole, why)
         return None
+
+
+def _amount(n: float, *, up: bool = False) -> str:
+    """``n`` bytes in GB to one decimal, or in whole MB below 0.1 GB,
+    rounded up with ``up``."""
+    if n >= 1e8:
+        return f"{n / 1e9:.1f} GB"
+    mb = n / 1e6
+    return f"{math.ceil(mb) if up else round(mb)} MB"

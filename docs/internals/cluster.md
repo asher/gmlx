@@ -908,7 +908,10 @@ the walk empties the pool for fits, as the eviction loads it alone over
 the budget. Among busy segments the least recently used is the one busy
 the longest. Each busy segment it needs is marked draining. When the
 busy segments cannot make the room either, none is marked, and the load
-goes on as it does today. A segment's load never drains another.
+goes on as it does today. A segment's load never drains another. A
+build in flight of the same entry key is not counted in the walk
+(`_building_key`): the load takes that entry once it is in, so two
+requests for one model drain nothing for a second copy.
 
 - Every reply on a draining segment's links carries `DRAINING` until its
   teardown ends: the replies to its ops, PING, STAT and the refusals. A
@@ -1298,8 +1301,19 @@ cluster, for a worker kind and for a segment).
   the pool's lock, the split's hops are taken out of its `Split`
   (`_rehome_keep`), and the entry is detached and torn down with no
   UNLOAD sent. The hops go into the split formed again
-  (`Prepared.again`), which claims the file and has started its build,
-  so every LOAD of the file is answered `E_COORDINATOR` meanwhile.
+  (`Prepared.again`), which claims the file with its build started in
+  one hold of the claims' lock, before the pool's lock drops, so every
+  LOAD of the file is answered `E_COORDINATOR` meanwhile and none makes
+  it give way.
+- In the same hold the entry key goes into `_rehomes` with the run's
+  event, which the re-home's end sets on every path (`_rehome_over`).
+  An acquire of that key from another thread that finds no entry, at
+  the first lookup or under the build lock, raises `_Rehoming`
+  (`_rehome_pending`); `acquire` waits on the event with no lock held
+  and no limit of its own, then looks again, and takes the whole entry,
+  the split formed again, or, when the model unloaded, its own cold
+  load. The re-home's own loads pass, and an acquire of another key
+  never waits.
 - The reaper's thread then acquires the model whole with the stored
   arguments and the entry's live TTL, under `rehoming` (`_Run`). That
   load takes room from nothing (`rehoming_whole`): `_prepare_split`

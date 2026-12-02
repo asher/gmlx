@@ -322,7 +322,9 @@ changed, which stays until it unloads. When the model does not fit yet,
 the split stays and the next try waits twice as long, up to an hour. A
 re-home never unloads or slows another model, and when the whole model
 no longer fits by the time it loads, the split stays, and the next try
-waits twice as long too. The time the split sat idle counts toward the model's
+waits twice as long too. A request for the model while it loads waits
+for that load and is then served by the whole model or by the split.
+The time the split sat idle counts toward the model's
 [`ttl_s`](config.md#modelsttl_s), so the re-home never keeps a model
 loaded longer. Set `rehome_idle_s: 0` to keep a split until it unloads.
 

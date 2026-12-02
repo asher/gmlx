@@ -229,14 +229,14 @@ class Prepared:
     def again(self, hops) -> "Prepared":
         """The split of this template formed again over ``hops``, the
         remote segments of the split it built, still loaded: its plan,
-        cuts and peers, with no new LOAD. It claims the file and has
-        started its build, so every LOAD of the file is answered
-        E_COORDINATOR until it closes."""
+        cuts and peers, with no new LOAD. It claims the file with its
+        build started, in one hold of the claims' lock, so every LOAD of
+        the file is answered E_COORDINATOR until it closes and none makes
+        it give way."""
         prep = dataclasses.replace(self, hops=list(hops), split=None, taken=False,
                                    claimed=False, building=False, yielded=None, tried=True,
                                    declined=None, coordinator=None)
-        self.splits._begin(prep)
-        prep.building = True
+        self.splits._begin(prep, building=True)
         return prep
 
     def close(self) -> None:
@@ -392,10 +392,12 @@ class Splits:
                 raise SplitYielded(prep.yielded)
             prep.building = True
 
-    def _begin(self, prep: Prepared) -> None:
+    def _begin(self, prep: Prepared, *, building: bool = False) -> None:
         with self._lock:
             self._claims.setdefault(prep.identity, []).append(prep)
             prep.claimed = True
+            if building:
+                prep.building = True
 
     def _end(self, prep: Prepared) -> None:
         with self._lock:

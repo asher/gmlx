@@ -156,6 +156,15 @@ class _Drained(Exception):
         self.why = why
 
 
+class _Rehoming(Exception):
+    """An acquire met a re-home of its key running on another thread: it
+    waits on ``done`` with no lock held and tries again."""
+
+    def __init__(self, done: threading.Event):
+        super().__init__("the model is re-homing")
+        self.done = done
+
+
 class _DrainWait(Exception):
     """A measure of a load of this Mac's own found the room that peer
     snapshots and busy segments hold: the snapshots ``taken`` are coming

@@ -23,6 +23,7 @@ from .residency_types import (IMAGE_KIND, SEGMENT_KIND, STORE, VIDEO_KIND,
                               ModelBusyError, _STOCK_IMAGE_KINDS,
                               _WORKER_KINDS, _WORKER_ORDER, _Drained,
                               _DrainWait, _Entry, _Figures, _Ledger, _log,
+                              _Rehoming,
                               _mine, _victim_order, building_split,
                               drained_raises, profile_label, rehoming)
 from .residency_workers import _holds_worker
@@ -73,9 +74,10 @@ class _PoolCore:
         self._build_lock = threading.Lock()
         self._clock = 0
         # The footprint of the cold build in flight, counted resident from
-        # its room check to its insert, and the model it loads.
+        # its room check to its insert, the model it loads and its key.
         self._building = 0
         self._loading: str | None = None
+        self._building_key: tuple | None = None
         # A turn that waits for a chat model in use to go idle waits here;
         # release() notifies it.
         self._idle = threading.Condition(self._lock)
@@ -113,6 +115,9 @@ class _PoolCore:
         # short or ended split again, which double its wait, and the time
         # of the last (``rehome_idle``).
         self._rehome_misses: dict = {}
+        # By entry key, the re-homes running, each with the event its end
+        # sets (``_rehome_pending``).
+        self._rehomes: dict = {}
 
     # public
     def acquire(self, model_path, adapter_path, model_kind, *,
@@ -126,24 +131,31 @@ class _PoolCore:
         It is the retryable ``DrainDeferred``, on an event loop or off it.
         Where ``drained_raises`` is set, the caller holds nothing: it gets
         ``_Drained``, waits for the teardown and builds fresh. A draining
-        segment is refused (``SegmentNoRoom``)."""
-        try:
-            return self._acquire(model_path, adapter_path, model_kind, ttl=ttl,
-                                 cache_key_extra=cache_key_extra, env=env,
-                                 build_spec=build_spec, loaded_as=loaded_as)
-        except _Drained as d:
-            self._hit("drained")
-            if drained_raises.get():
-                raise
-            name = os.path.basename(str(model_path))
-            if d.why:
+        segment is refused (``SegmentNoRoom``). An acquire of a model
+        whose re-home runs waits for that re-home to end, with no lock
+        held and no limit of its own, and looks again
+        (``_rehome_pending``)."""
+        while True:
+            try:
+                return self._acquire(model_path, adapter_path, model_kind, ttl=ttl,
+                                     cache_key_extra=cache_key_extra, env=env,
+                                     build_spec=build_spec, loaded_as=loaded_as)
+            except _Rehoming as r:
+                self._hit("rehome-wait")
+                r.done.wait()
+            except _Drained as d:
+                self._hit("drained")
+                if drained_raises.get():
+                    raise
+                name = os.path.basename(str(model_path))
+                if d.why:
+                    raise DrainDeferred(
+                        f"model load deferred: {name} is torn down: a hop of its split "
+                        f"broke ({d.why}). Retry: the next load plans the split "
+                        "again.") from None
                 raise DrainDeferred(
-                    f"model load deferred: {name} is torn down: a hop of its split "
-                    f"broke ({d.why}). Retry: the next load plans the split "
-                    "again.") from None
-            raise DrainDeferred(
-                f"model load deferred: {name} is draining for a load on another "
-                "Mac it is split across. Retry when it is unloaded.") from None
+                    f"model load deferred: {name} is draining for a load on another "
+                    "Mac it is split across. Retry when it is unloaded.") from None
 
     def _acquire(self, model_path, adapter_path, model_kind, *,
                  ttl=None, cache_key_extra=(), env=None, build_spec=None,
@@ -157,7 +169,7 @@ class _PoolCore:
         # pooled get_cached_model wraps it in a _BusyHold).
         # Fast path: already resident - never blocks on a cold build. A
         # segment whose thread has ended goes on the cold path, which
-        # takes it out.
+        # takes it out. A model whose re-home runs waits for it.
         with self._lock:
             entry = self._entries.get(cache_key)
             if entry is not None and not _dead_segment(entry):
@@ -168,6 +180,7 @@ class _PoolCore:
                 entry.busy += 1
                 self._publish()
                 return entry
+            self._rehome_pending(cache_key)
         if model_kind in _STOCK_IMAGE_KINDS:
             raise ValueError(f"model kind {model_kind!r} loads mlx-vlm's own "
                              f"image pipelines; gmlx loads {IMAGE_KIND!r}")
@@ -320,7 +333,7 @@ class _PoolCore:
         if model_kind != SEGMENT_KIND:
             with self._lock:
                 self._rehome_room(incoming, model_path)
-            self._drain_wait(incoming, model_path, drained)
+            self._drain_wait(incoming, model_path, drained, cache_key)
         # A worker entry busy when the worker reservations are decided
         # can be idle at the eviction. Its release would queue on its
         # worker behind a reservation that waits on the build lock, so
@@ -352,6 +365,7 @@ class _PoolCore:
                             entry.busy += 1
                             self._publish()
                             return entry
+                        self._rehome_pending(cache_key)
                         if model_kind != SEGMENT_KIND:
                             self._rehome_room(incoming, model_path)
                         missing = frozenset(
@@ -375,6 +389,7 @@ class _PoolCore:
                         # The build's room, in the hold that found it, so
                         # a LoRA turn cannot take it before the insert.
                         self._building = incoming
+                        self._building_key = cache_key
                         self._loading = (loaded_as or
                                          os.path.basename(str(model_path)))
                         self._publish()
