@@ -295,7 +295,7 @@ class _Segments:
                     self._mark_split_draining(e, _FOLLOWER_DRAINS)
         entry.split.watch_draining(drains)
 
-    def _drain_for(self, incoming: int, key=None) -> list:
+    def _drain_for(self, incoming: int) -> list:
         """Under _lock: the busy segments a load of ``incoming`` bytes must
         drain, each marked ``draining``. The walk is the evictors': the
         idle entries ``_evict_for_room`` takes, in its order, under the
@@ -305,11 +305,11 @@ class _Segments:
         the load fits. Empty, with none marked, when the landed peer
         snapshots or the idle entries make the room, or the busy segments
         cannot. The snapshots count first, as the eviction takes them
-        first. A build in flight of the same entry ``key`` is not counted:
-        the load takes that entry once it is in."""
-        held = self._resident_bytes() - self._ready_snaps()
-        if key is not None and self._building_key == key:
-            held -= self._building
+        first. Another load's build in flight is not counted: it lands
+        busy or idle, which the walk cannot tell, and the eviction and the
+        measure under the build lock count it once it is in. The load of
+        the same entry takes it then."""
+        held = self._resident_bytes() - self._building - self._ready_snaps()
         count = len(self._entries)
 
         def fits() -> bool:
@@ -372,7 +372,7 @@ class _Segments:
                           len(new), why, _names(new))
             return drain
 
-    def _drain_wait(self, incoming: int, model_path, drained: list, key=None) -> None:
+    def _drain_wait(self, incoming: int, model_path, drained: list) -> None:
         """Drain the busy segments a load of ``incoming`` bytes needs the
         room of, and wait for their teardowns with no lock held, up to
         ``drain_wait_s``, the load's deadline. Past it the load takes the
@@ -382,12 +382,12 @@ class _Segments:
         holds in ``_drain_held``, one hold for all the attempts, which
         the caller lets go with ``_drain_done``; a wait that raises lets
         go of one it set itself. A re-home's load drains nothing
-        (``_rehome_room``), and a build in flight of the same entry ``key``
-        counts no bytes against it."""
+        (``_rehome_room``), and a build in flight counts no bytes against
+        it (``_drain_for``)."""
         if rehoming_load():
             return
         with self._lock:
-            drain = self._drain_for(incoming, key)
+            drain = self._drain_for(incoming)
             if not drain:
                 return
             mine = not drained[0]

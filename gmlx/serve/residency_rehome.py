@@ -255,6 +255,7 @@ class _Rehome:
         name = os.path.basename(str(path))
         r = entry.rebuild
         run = _Run(entry)
+        got = None
         released: list = []
         torn: list = []
         # The entry's unload keeps its misses (``_detach``).
@@ -303,17 +304,6 @@ class _Rehome:
                     with self._lock:
                         self._rehome_misses.pop(key, None)
                     return True
-        finally:
-            rehoming.reset(token)
-            try:
-                if run.kept is not None and not run.kept.taken:
-                    # The whole entry is in place, or the split did not
-                    # form again: the peers' segments unload, as a
-                    # split's close unloads them.
-                    close_split_soon(run.kept)
-            finally:
-                self._rehome_over(run)
-        try:
             with self._lock:
                 if got.split is None:
                     self._rehome_misses.pop(key, None)
@@ -325,9 +315,22 @@ class _Rehome:
             else:
                 _log.warning("cluster: %s is split again: the whole model did not fit at "
                              "its load; the next try waits %.0f s idle", name, wait)
+            return True
         finally:
-            self.release(got)
-        return True
+            rehoming.reset(token)
+            try:
+                try:
+                    if run.kept is not None and not run.kept.taken:
+                        # The whole entry is in place, or the split did
+                        # not form again: the peers' segments unload, as
+                        # a split's close unloads them.
+                        close_split_soon(run.kept)
+                finally:
+                    self._rehome_over(run)
+            finally:
+                # The re-home's own hold, on every exit.
+                if got is not None:
+                    self.release(got)
 
     def _rehome_again(self, run: _Run, r: _Rebuild, again: dict, name: str, whole):
         """The whole load failed (``whole``): form the split again with its

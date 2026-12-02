@@ -74,10 +74,9 @@ class _PoolCore:
         self._build_lock = threading.Lock()
         self._clock = 0
         # The footprint of the cold build in flight, counted resident from
-        # its room check to its insert, the model it loads and its key.
+        # its room check to its insert, and the model it loads.
         self._building = 0
         self._loading: str | None = None
-        self._building_key: tuple | None = None
         # A turn that waits for a chat model in use to go idle waits here;
         # release() notifies it.
         self._idle = threading.Condition(self._lock)
@@ -333,7 +332,7 @@ class _PoolCore:
         if model_kind != SEGMENT_KIND:
             with self._lock:
                 self._rehome_room(incoming, model_path)
-            self._drain_wait(incoming, model_path, drained, cache_key)
+            self._drain_wait(incoming, model_path, drained)
         # A worker entry busy when the worker reservations are decided
         # can be idle at the eviction. Its release would queue on its
         # worker behind a reservation that waits on the build lock, so
@@ -389,7 +388,6 @@ class _PoolCore:
                         # The build's room, in the hold that found it, so
                         # a LoRA turn cannot take it before the insert.
                         self._building = incoming
-                        self._building_key = cache_key
                         self._loading = (loaded_as or
                                          os.path.basename(str(model_path)))
                         self._publish()

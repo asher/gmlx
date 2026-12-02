@@ -925,10 +925,13 @@ the walk empties the pool for fits, as the eviction loads it alone over
 the budget. Among busy segments the least recently used is the one busy
 the longest. Each busy segment it needs is marked draining. When the
 busy segments cannot make the room either, none is marked, and the load
-goes on as it does today. A segment's load never drains another. A
-build in flight of the same entry key is not counted in the walk
-(`_building_key`): the load takes that entry once it is in, so two
-requests for one model drain nothing for a second copy.
+goes on as it does today. A segment's load never drains another.
+Another load's build in flight is not counted in the walk: it lands
+busy or idle, which the walk cannot tell, and the eviction and the
+measure under the build lock count it once it is in. So two requests
+for one model drain nothing for a second copy, and a load beside a
+build that lands idle, as a warm-up's does, drains nothing that the
+eviction of that entry would make room for.
 
 - Every reply on a draining segment's links carries `DRAINING` until its
   teardown ends: the replies to its ops, PING, STAT and the refusals. A

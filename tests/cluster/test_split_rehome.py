@@ -1017,6 +1017,111 @@ def test_two_requests_for_one_model_drain_nothing_for_a_second_copy(make_node, g
         m.beta.close()
 
 
+def test_a_load_beside_a_build_that_lands_idle_drains_no_segment(make_node, gguf, monkeypatch,
+                                                                gate, caplog):
+    """A load of another model that ends at once, as a warm-up's, builds
+    when a request for the model walks the room beside a busy segment
+    beta placed on alpha. The walk counts no build in flight: the other
+    model lands idle, the eviction can take it, and no segment drains."""
+    caplog.set_level(logging.INFO)
+    m, theirs, held = _beside_a_segment(make_node, gguf, monkeypatch, zed=1.0)
+    try:
+        m.short["now"] = False
+        req = _Request(m)
+        gate["then"][m.zed] = req.start
+        m.alpha.acquire(m.zed, Spec())
+        got = req.served()
+        assert got.model_path == m.path and got.split is None
+        assert not theirs.draining and "draining" not in caplog.text
+    finally:
+        m.alpha.pool.release(held)
+        m.alpha.close()
+        m.beta.close()
+
+
+def test_a_load_that_passed_the_first_lookup_before_the_split_waits_for_its_rehome(macs,
+                                                                                   gate):
+    """A load not counted in flight, as a warm-up's, passes the first
+    lookup before the model is loaded and stalls before the build lock.
+    A request loads the model split meanwhile, which goes idle and
+    re-homes. The stalled load finds the re-home at the build lock: it
+    waits for it, builds no copy of its own and takes the whole model."""
+    m = macs
+    pool = m.alpha.pool
+    builds: list = []
+    real_build = pool._build
+
+    def build(*a, **k):
+        builds.append(threading.current_thread().name)
+        return real_build(*a, **k)
+
+    pool._build = build
+    go, past, parked = threading.Event(), threading.Event(), threading.Event()
+    real_prepare = pool._prepare_split
+
+    def prepare(*a, **k):
+        if threading.current_thread().name == "warm":
+            past.set()
+            assert go.wait(60)
+        return real_prepare(*a, **k)
+
+    def seam(name):
+        if name == "rehome-wait" and threading.current_thread().name == "warm":
+            parked.set()
+
+    pool._prepare_split = prepare
+    pool._seam = seam
+    box: dict = {}
+
+    def warm_up():
+        try:
+            box["got"] = m.alpha.acquire(m.path, Spec(cluster=PINNED))
+        except Exception as e:  # noqa: BLE001 - the test reads it
+            box["error"] = e
+        finally:
+            parked.set()
+
+    warm = threading.Thread(target=warm_up, name="warm", daemon=True)
+    warm.start()
+    assert past.wait(60)
+    _split(m)
+    m.short["now"] = False
+
+    def let_it_go():
+        go.set()
+        assert parked.wait(60)
+
+    _before_the_whole_load(m, let_it_go)
+    m.clock[0] += IDLE
+    assert pool.rehome_idle() == [m.path]
+    warm.join(60)
+    assert not warm.is_alive() and "error" not in box
+    (whole,) = _chat(m.alpha, m.path)
+    assert box["got"] is whole and whole.split is None and "warm" not in builds
+
+
+def test_a_close_that_raises_still_lets_go_of_the_rehomes_hold(macs, gate, monkeypatch):
+    """The close of the peers' segments raises at the re-home's end: the
+    whole entry is in place, the re-home holds it no more, and the model
+    is no longer re-homing."""
+    m = macs
+    _split(m)
+    m.short["now"] = False
+    real = residency_rehome.close_split_soon
+
+    def close_soon(kept):
+        real(kept)
+        raise RuntimeError("can't start new thread")
+
+    monkeypatch.setattr(residency_rehome, "close_split_soon", close_soon)
+    m.clock[0] += IDLE
+    with pytest.raises(RuntimeError):
+        m.alpha.pool.rehome_idle()
+    (whole,) = _chat(m.alpha, m.path)
+    assert whole.split is None and (whole.busy, whole.retained) == (0, 0)
+    assert m.alpha.pool._rehomes == {}
+
+
 def test_a_request_for_another_model_does_not_wait_for_the_rehome(macs, gate, monkeypatch):
     """While a re-home runs, past its whole load, a request for another
     model loads it and is served."""
