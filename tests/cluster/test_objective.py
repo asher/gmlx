@@ -161,6 +161,11 @@ def test_a_prefill_chunk_is_priced_from_a_line_fit_over_short_and_long_stages():
     assert a["prefill_fixed_s"] == 0.0
     assert a["prefill_layer_s"] == pytest.approx(
         (4 * FIXED["alpha"] + PER["alpha"] * 244) / 244)
+    # So does a line with a term below 0.
+    for line in ((-1e-4, 1e-6), (1e-3, -1e-7)):
+        pts = [(x, line[0] + line[1] * x) for x in (200, 400, 800, 1600)]
+        assert profile.prefill_fit(pts) == (0.0, pytest.approx(
+            sum(y for _, y in pts) / sum(x for x, _ in pts)))
 
 
 def test_a_profile_saved_without_the_fixed_part_loads_and_plans(tmp_path):
