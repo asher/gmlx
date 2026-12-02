@@ -1490,7 +1490,9 @@ def _check_msa(path: str, name: str, theirs: dict | None) -> None:
     indexer sidecar, or none, or dense where this one is not. Each Mac
     merges the sidecar it finds beside its own copy, under its own
     GMLX_INDEXER_SIDECAR and GMLX_MSA_DISABLE, and one split must run one
-    attention on every Mac. A LOAD with no ``msa`` reads nothing here."""
+    attention on every Mac. The sidecar goes by its identity: each Mac
+    may name its copy as it likes, and the names show only in the
+    refusal. A LOAD with no ``msa`` reads nothing here."""
     from .hop import msa_block
 
     if theirs is None:
@@ -1504,7 +1506,11 @@ def _check_msa(path: str, name: str, theirs: dict | None) -> None:
     except (OSError, ValueError) as e:
         raise SegmentOpError(Status.E_REFUSED, (
             f"the indexer sidecar of {name} on this Mac: {e}")) from None
-    if mine != theirs:
+
+    def runs(msa: dict | None):
+        return None if msa is None else (msa["dense"], msa["sidecar"])
+
+    if runs(mine) != runs(theirs):
         raise SegmentOpError(Status.E_REFUSED, (
             f"the coordinator runs {name} with {_msa_words(theirs)}, and this Mac would run "
             f"it with {_msa_words(mine)}: give both the same indexer sidecar beside the model "
