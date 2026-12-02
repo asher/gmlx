@@ -37,6 +37,7 @@ import mlx.nn as nn
 
 from . import model as hy
 from . import positions as rope_positions
+from gmlx.cache.kv_append import root_values
 from gmlx.cache.kv_cache import (
     MTP_UNDO_WIDTH,
     ArraysCache,
@@ -223,6 +224,11 @@ class HyV4FlashSpecHooks:
                     f"hy_v4_flash MTP rollback: {type(leaf).__name__}.trim"
                     f"({rejected}) refused after is_trimmable(); the cache "
                     "state is now inconsistent")
+            # A ring's trim restores the value slot from before the verify,
+            # which holds the last trim's write, and replays the kept rows
+            # into it; nothing reads the slot, so drop that write too.
+            if hasattr(leaf, "values"):
+                root_values(leaf)
         slot = self.model._history_slot(prompt_cache)
         if slot is not None and gdn_states:
             history, tokens, walk = gdn_states[0]
