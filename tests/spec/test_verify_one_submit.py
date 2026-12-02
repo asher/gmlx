@@ -107,6 +107,58 @@ def test_marks_on_the_qwen4_exp_verify(monkeypatch, fused):
         assert x.shape == y.shape and np.array_equal(x, y)
 
 
+def test_marks_on_the_hy4_flash_verify(monkeypatch):
+    """The layer hook puts the marks in a Hy4-flash verify, ahead of the
+    first layer and of a layer that reads the last one's pending output;
+    hiddens and cache states equal the unmarked ones."""
+    import numpy as np
+    from mlx.utils import tree_flatten
+
+    import gmlx.models.hy_v4_flash.model as hf
+    from test_hy_v4_flash_dfly2 import _lm
+    from test_hy_v4_flash_model import VOCAB
+    monkeypatch.setattr(vs, "_ON", True)
+    monkeypatch.setattr(vs, "_MARKS", frozenset({0, 3}))
+    caps = kq.get_cb_caps()
+    widths = (6, 3, 2, 6, 1)
+
+    def walk(marked):
+        lm = _lm()
+        # The slot is taken only where the drafter asks for it.
+        assert vs.enabled(lm, True) and not vs.enabled(lm)
+        mx.random.seed(5)
+        cache = lm.make_cache()
+        mx.eval(lm(mx.random.randint(0, VOCAB, (1, 9)), cache=cache).logits)
+        out = []
+        for S in widths:
+            block = mx.random.randint(0, VOCAB, (1, S))
+            if marked:
+                with vs.marks(lm):
+                    hid = lm(block, cache=cache,
+                             return_hidden=True).hidden_states[-1]
+                assert hf._VERIFY_LAYER_HOOK is None
+                vs.submit(hid)
+            else:
+                hid = lm(block, cache=cache,
+                         return_hidden=True).hidden_states[-1]
+            mx.eval(hid, [c.state for c in cache])
+            out.append(np.array(hid.astype(mx.float32)))
+        out.extend(np.array(a.astype(mx.float32))
+                   for _, a in tree_flatten([c.state for c in cache])
+                   if isinstance(a, mx.array))
+        return out
+
+    want = walk(False)
+    made, n = vs._state["made"], kq.cb_commit_marks()
+    got = walk(True)
+    assert vs._state["made"] - made == 2 * len(widths)
+    assert kq.cb_commit_marks() - n == 2 * len(widths)
+    assert kq.get_cb_caps() == caps
+    assert len(want) == len(got)
+    for x, y in zip(want, got):
+        assert x.shape == y.shape and np.array_equal(x, y)
+
+
 @pytest.mark.parametrize("stop", [1, 2, 4, 7])
 @pytest.mark.parametrize("early", [False, True])
 def test_a_stop_inside_a_round(monkeypatch, stop, early):
@@ -142,6 +194,14 @@ def test_the_lever_is_on_by_default_and_needs_the_slot(monkeypatch):
     assert vs._parse_marks("1, 12,x,") == frozenset({1, 12})
 
 
+def test_the_marks_are_the_switch_s_then_the_drafter_s(monkeypatch):
+    monkeypatch.setattr(vs, "_MARKS", None)
+    assert vs.marks_for() == frozenset({1, 12})
+    assert vs.marks_for(frozenset({1, 2, 4})) == frozenset({1, 2, 4})
+    monkeypatch.setattr(vs, "_MARKS", frozenset({3}))
+    assert vs.marks_for(frozenset({1, 2, 4})) == frozenset({3})
+
+
 def test_overlapping_marks_put_the_hook_back(monkeypatch):
     # Two engines of one model module build verifies on two threads at
     # once: the hook stays while either builds and goes when both are out.
@@ -154,8 +214,10 @@ def test_overlapping_marks_put_the_hook_back(monkeypatch):
     lm = type("LM", (), {"__module__": mod.__name__})()
     a, b = vs.marks(lm), vs.marks(lm)
     a.__enter__()
+    hook = mod._VERIFY_LAYER_HOOK
+    assert hook is not None
     b.__enter__()
     a.__exit__(None, None, None)
-    assert mod._VERIFY_LAYER_HOOK is vs._hook
+    assert mod._VERIFY_LAYER_HOOK is hook
     b.__exit__(None, None, None)
     assert mod._VERIFY_LAYER_HOOK is None

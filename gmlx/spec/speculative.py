@@ -349,9 +349,11 @@ _ACCEPT_COUNTED = env_bool("GMLX_SPEC_ACCEPT_COUNTED", True)
 # The verify of a B=1 round is submitted whole before the draft's row cut is
 # read, so the host does not wait for the draft: 1 after a round whose cut
 # kept every row, 2 every round. A cut that then keeps fewer rows is not
-# applied to that round, which verifies the whole block. Unset (-1): 2
-# where the drafter asks for ahead_draft (drafter round_levers), else 1
-# where the verify goes as one submission (verify_submit), 0 elsewhere.
+# applied to that round, which verifies the whole block. Unset (-1): the
+# drafter's verify_ahead where the verify goes as one submission and the
+# drafter gives one, else 2 where the drafter asks for ahead_draft (drafter
+# round_levers), else 1 where the verify goes as one submission
+# (verify_submit), 0 elsewhere.
 _VERIFY_AHEAD = env_int("GMLX_SPEC_VERIFY_AHEAD", -1)
 # With VERIFY_AHEAD=2: the verify that goes ahead of its row cut runs the
 # rows the cut is expected to keep in place of the whole block. N >= 1: the
@@ -377,6 +379,28 @@ _CUT_PREDICT = env_int("GMLX_SPEC_CUT_PREDICT", -1)
 # through it, and the host builds the verify while the GPU drafts. Unset
 # (-1): on where the drafter asks for it, else off.
 _DRAFT_ONE_BUFFER = env_int("GMLX_SPEC_DRAFT_ONE_BUFFER", -1)
+
+
+def _verify_submit_settings(lm, drafter) -> tuple[bool, frozenset, int]:
+    """For ``lm`` with ``drafter``: whether the verify goes as one
+    submission (verify_submit), its marks, and how far it goes ahead of the
+    row cut (GMLX_SPEC_VERIFY_AHEAD). Where a switch is unset the drafter
+    decides: ``verify_one_submit`` in its round levers asks for the one
+    submission on a model that takes it only on request, ``verify_marks``
+    gives the marks and ``verify_ahead`` the distance with the one
+    submission."""
+    levers = getattr(drafter, "round_levers", frozenset())
+    one = (_verify_submit.enabled(lm, "verify_one_submit" in levers)
+           and _ROUND_GATE <= 0)
+    marks = _verify_submit.marks_for(getattr(drafter, "verify_marks", None))
+    asked = getattr(drafter, "verify_ahead", None)
+    if _VERIFY_AHEAD >= 0:
+        ahead = _VERIFY_AHEAD
+    elif one and asked is not None:
+        ahead = asked
+    else:
+        ahead = 2 if "ahead_draft" in levers else int(one)
+    return one, marks, ahead
 # With the commit and next draft submitted behind a verify (assumed or
 # counted accept) and the next round's verify going ahead of its row cut,
 # that verify is built while the GPU runs this one and submitted as soon as
@@ -1601,18 +1625,14 @@ def _owned_decode_rounds(
     # The drafts the last deferred cut kept (GMLX_SPEC_CUT_PREDICT).
     _last_cut = None
 
-    # One submission for the verify (GMLX_SPEC_VERIFY_ONE_SUBMIT): the graph
-    # carries its command buffer boundaries and one async_eval submits it.
-    _one_submit = _verify_submit.enabled(lm) and _ROUND_GATE <= 0
     # Round levers the drafter turns on where their switch is unset.
     _levers = getattr(drafter, "round_levers", frozenset())
     _ahead_lever = "ahead_draft" in _levers
-    _ahead = (_VERIFY_AHEAD if _VERIFY_AHEAD >= 0
-              else 2 if _ahead_lever else int(_one_submit))
+    _one_submit, _marks_set, _ahead = _verify_submit_settings(lm, drafter)
     _ahead_predict = (_AHEAD_PREDICT if _AHEAD_PREDICT >= 0
                       else int(_ahead_lever))
-    _verify_marks = ((lambda: _verify_submit.marks(lm)) if _one_submit
-                     else contextlib.nullcontext)
+    _verify_marks = ((lambda: _verify_submit.marks(lm, _marks_set))
+                     if _one_submit else contextlib.nullcontext)
 
     _reuse_rows = (getattr(lm, "reuse_verify_rows", None)
                    if _REUSE_ROWS else None)

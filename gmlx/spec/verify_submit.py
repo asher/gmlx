@@ -13,7 +13,11 @@ buffer, so the submit returns as soon as it is encoded.
 
 Only the boundaries move: the primitives, their order and their bits are
 those of the stock caps. Needs a kq build with ``cb_commit_mark`` and a
-model module with a ``_VERIFY_LAYER_HOOK`` slot (qwen4_exp).
+model module with a ``_VERIFY_LAYER_HOOK`` slot (qwen4_exp, hy_v4_flash).
+A module that also sets ``_VERIFY_ON_REQUEST`` (hy_v4_flash) takes the
+lever only where the drafter asks for it (``verify_one_submit`` in its
+round levers). Where ``GMLX_SPEC_VERIFY_MARKS`` is unset the marks are the
+drafter's ``verify_marks``, else 1 and 12.
 """
 
 from __future__ import annotations
@@ -44,7 +48,10 @@ def _parse_marks(text: str) -> frozenset[int]:
 # A layer runs about 15 times longer on the GPU than its encode takes on
 # the host, so one layer in the first buffer and eleven in the second keep
 # committed work ahead of the GPU while the last buffer is encoded.
-_MARKS = _parse_marks(os.environ.get("GMLX_SPEC_VERIFY_MARKS", "1,12"))
+_DEFAULT_MARKS = frozenset({1, 12})
+# GMLX_SPEC_VERIFY_MARKS, or None where it is unset.
+_MARKS = (None if os.environ.get("GMLX_SPEC_VERIFY_MARKS") is None
+          else _parse_marks(os.environ["GMLX_SPEC_VERIFY_MARKS"]))
 
 _state = {"kq": None, "made": 0, "submits": 0, "plain": 0}
 
@@ -74,17 +81,32 @@ def _module(lm):
     return None
 
 
-def enabled(lm) -> bool:
-    """The lever is on and this build and model can take it."""
-    return bool(_ON and _MARKS and _kq() and _module(lm) is not None
+def enabled(lm, asked: bool = False) -> bool:
+    """The lever is on and this build and model can take it. ``asked``:
+    the drafter asks for it, which a module with ``_VERIFY_ON_REQUEST``
+    needs."""
+    mod = _module(lm)
+    return bool(_ON and (_MARKS is None or _MARKS) and _kq()
+                and mod is not None
+                and (asked or not getattr(mod, "_VERIFY_ON_REQUEST", False))
                 and mx.default_device() == mx.gpu)
 
 
-def _hook(li: int, h: mx.array) -> mx.array:
-    if li in _MARKS:
-        _state["made"] += 1
-        return _state["kq"].cb_commit_mark(h)
-    return h
+def marks_for(asked: frozenset | None = None) -> frozenset:
+    """The marks: GMLX_SPEC_VERIFY_MARKS, else the drafter's (``asked``),
+    else 1 and 12."""
+    if _MARKS is not None:
+        return _MARKS
+    return frozenset(asked) if asked else _DEFAULT_MARKS
+
+
+def _hook_for(which: frozenset):
+    def hook(li: int, h: mx.array) -> mx.array:
+        if li in which:
+            _state["made"] += 1
+            return _state["kq"].cb_commit_mark(h)
+        return h
+    return hook
 
 
 # Per model module: the verifies building inside ``marks`` and the hook
@@ -95,14 +117,17 @@ _marks_users: dict = {}
 
 
 @contextlib.contextmanager
-def marks(lm):
-    """Verify graphs built inside carry the boundaries."""
+def marks(lm, which: frozenset | None = None):
+    """Verify graphs built inside carry the boundaries ahead of the layers
+    in ``which`` (marks_for's when None). Overlapping users of one module
+    share the first one's."""
     mod = _module(lm)
     with _marks_lock:
         n, prev = _marks_users.get(mod, (0, None))
         if n == 0:
             prev = mod._VERIFY_LAYER_HOOK
-            mod._VERIFY_LAYER_HOOK = _hook
+            mod._VERIFY_LAYER_HOOK = _hook_for(
+                marks_for() if which is None else which)
         _marks_users[mod] = (n + 1, prev)
     try:
         yield

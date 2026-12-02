@@ -94,6 +94,15 @@ _POOL_DTYPE = mx.float16
 # gathered keys at a time.
 _GATHER_TILE = 256
 
+# Slot for the speculative round loop (gmlx.spec.verify_submit): called as
+# hook(layer index, array) ahead of each layer of a verify forward and
+# returns the array, which it may pass through a kq commit mark.
+_VERIFY_LAYER_HOOK = None
+# The verify goes in one submission only where the drafter asks for it
+# (DFly2), at the drafter's marks: the round loop's other drafters keep
+# the stock caps.
+_VERIFY_ON_REQUEST = True
+
 
 def ensure_registered() -> None:
     """Register the deepseek_v4 companions this module borrows from."""
@@ -1432,7 +1441,14 @@ class HyV4FlashModel(nn.Module):
 
         pending = prev = None
         tap = self.layer_tap
+        hook = _VERIFY_LAYER_HOOK
         for i, (layer, layer_cache) in enumerate(zip(self.layers, cache)):
+            if hook is not None:
+                # The layer reads the last one's pending output first.
+                if pending is not None:
+                    pending = (hook(i, pending[0]),) + tuple(pending[1:])
+                else:
+                    h = hook(i, h)
             if layer.engram is not None and live is not None:
                 if pending is not None:
                     h, pending = prev.close(pending), None
