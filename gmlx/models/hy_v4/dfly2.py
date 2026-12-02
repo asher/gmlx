@@ -87,6 +87,16 @@ def _cache_offset(entry) -> int:
     return int(cache.offset)
 
 
+def _last_keys(anchor, width: int) -> mx.array:
+    """Positions [width] of the last ``width`` keys before ``anchor`` (an
+    int, or an int32 array a counted draft has not read), from 0 while
+    there are fewer."""
+    if isinstance(anchor, mx.array):
+        return mx.maximum(anchor - width, 0) + mx.arange(width, dtype=mx.int32)
+    start = max(0, anchor - width)
+    return mx.arange(start, start + width, dtype=mx.int32)
+
+
 class DFly2Attention(nn.Module):
     """Gated absorbed MLA with sinks over a context of target key rows
     plus the block's own rows. Names follow ``hy.HyV4Attention``."""
@@ -330,16 +340,18 @@ class HyV4DFly2Drafter(nn.Module):
         idx_read = self._reads.get(self.config.index_layers[layer])
         if idx_read is not None and idx_read[1] is not None:
             _, top_k, end = idx_read
-            rows = int(top_k.shape[2])
+            rows = self._sel_rows(top_k)
             row = anchor - 1 - (end - rows)
-            if 0 <= row < rows:
+            if isinstance(row, mx.array):
+                # A counted draft: counted_ok saw a row for every count.
+                sel = mx.take(top_k[0, 0], row, axis=0).astype(mx.int32)
+            elif 0 <= row < rows:
                 sel = top_k[0, 0, row].astype(mx.int32)
         if sel is None:
             # Every key while the cache is within the budget (the
             # indexer's selection is the identity there), else the last
             # ``width`` keys.
-            start = max(0, anchor - width)
-            sel = mx.arange(start, start + width, dtype=mx.int32)
+            sel = _last_keys(anchor, width)
         keep = sel < anchor
         lat, pe = target_rows(entry, mx.where(keep, sel, 0), rank)
         bias = mx.where(keep, 0.0, _NEG).astype(mx.float32)
@@ -347,6 +359,11 @@ class HyV4DFly2Drafter(nn.Module):
 
     def _anchor(self) -> int:
         return _cache_offset(self._entry(self.config.kv_layers[0]))
+
+    @staticmethod
+    def _sel_rows(sel: mx.array) -> int:
+        """Rows of the last call in a tapped selection [B, 1, L, k]."""
+        return int(sel.shape[2])
 
     # --- draft --------------------------------------------------------------
 
@@ -415,6 +432,8 @@ class HyV4DFly2Drafter(nn.Module):
         stash: Optional[DraftStash] = None,
         defer_cut: bool = False,
         probe_next: bool = False,
+        lazy_bonus: bool = False,
+        counted=None,
     ) -> mx.array:
         """One round: the block through the layers, then the corrected
         head over the first ``block_size - 1`` draft rows, cut at the
@@ -422,8 +441,17 @@ class HyV4DFly2Drafter(nn.Module):
         unevaluated and leaves the cut to the caller (``pending_row_cut``,
         ``apply_row_cut``). ``probe_next`` scores the row past the block on
         the confidence head, so a deferred cut's count reads one more when
-        that row would have held too."""
-        del cache
+        that row would have held too.
+
+        The block never reads the bonus on the host, so ``lazy_bonus`` (an
+        array not yet read) needs nothing. ``counted`` is ``(dead, most)``:
+        the target's caches still hold the last verify's ``most + 1`` rows,
+        of which the last ``dead`` (an array not read here) are rejected
+        and rolled back once the count is known (``counted_ok``). The
+        anchor sits ``dead`` rows before the cache's end, and the context
+        masks the rows past it: the block a draft after the rollback
+        makes."""
+        del cache, lazy_bonus
         object.__setattr__(self, "_pending_cut", None)
         if stash is not None:
             stash.cut = None
@@ -437,6 +465,10 @@ class HyV4DFly2Drafter(nn.Module):
         else:
             anchor_tok = mx.array([int(last_bonus)], dtype=mx.int32)
         anchor = self._anchor()
+        if counted is not None:
+            dead = counted[0]
+            anchor = anchor - (dead.astype(mx.int32)
+                               if isinstance(dead, mx.array) else int(dead))
         ctxs = [self._context(i, anchor) for i in range(len(self.layers))]
         h = self.block_hidden(anchor_tok, hidden, ctxs,
                               anchor + self._rope_delta())
@@ -525,6 +557,49 @@ class HyV4DFly2Drafter(nn.Module):
 
     def discard_block(self) -> None:
         object.__setattr__(self, "_pending_cut", None)
+
+    # --- commit -------------------------------------------------------------
+    # The drafter holds no context of its own: the target's caches are its
+    # context, and the target's rollback is its trim. So the commit, its
+    # undo and its trim have nothing to do, and the next block can be
+    # drafted before the round's count is read (draft_block's counted).
+
+    supports_lazy_bonus = True
+
+    def accept_verified_tokens(self, *args, **kwargs) -> None:
+        return None
+
+    def accept_mark(self, rows: int):
+        return ()
+
+    def accept_undo(self, mark) -> None:
+        return None
+
+    def accept_trim(self, mark, dead: int):
+        return mark
+
+    def note_bonus(self, token) -> bool:
+        return True
+
+    def counted_ok(self, block: int, most: int, ahead: int = 0) -> bool:
+        """Whether a ``draft_block(counted=(dead, most))`` of ``block`` rows
+        can run before the rollback: the last call of every tapped
+        selection is the verify of ``most + 1`` rows ending at the cache's
+        end, so the row before any anchor the count leaves is in it."""
+        del ahead
+        if not 2 <= int(block) <= int(self.config.native_block_size):
+            return False
+        end = self._anchor()
+        if end < int(most) + 1:
+            return False
+        for layer in self.config.index_layers:
+            read = self._reads.get(layer)
+            if read is None:
+                return False
+            if read[1] is not None and (
+                    read[2] != end or self._sel_rows(read[1]) != int(most) + 1):
+                return False
+        return True
 
 
 def _trim_stash(stash: Optional[DraftStash], n: int) -> None:

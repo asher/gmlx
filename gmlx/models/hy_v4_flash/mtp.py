@@ -154,6 +154,11 @@ class HyV4FlashSpecHooks:
     # Widest verify the rollback can undo: the pooling caches and the
     # rotating stash keep an undo log only up to this width.
     spec_rollback_width = MTP_UNDO_WIDTH
+    # rollback_speculative_cache may run again on one verify with a shorter
+    # prefix and the width the first call kept: the window watermark, the
+    # latent offset and the pool trims add up, and the token history and
+    # the walk are rebuilt from the sink.
+    speculative_rollback_repeatable = True
 
     def _head(self, out: mx.array) -> mx.array:
         if self.lm_head is None:

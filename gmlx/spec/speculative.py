@@ -2077,8 +2077,6 @@ def _owned_decode_rounds(
                         _span("cm")
                         with mx.stream(generation_stream):
                             nxt_hidden = verify.hidden[:, bs - 1:bs, :]
-                            if _has_draft_hidden:
-                                nxt_hidden = _draft_hidden_fn(nxt_hidden)
                             if counted:
                                 if stoch:
                                     ok = w_graph[0]
@@ -2091,11 +2089,31 @@ def _owned_decode_rounds(
                                 n_ok = mx.cumprod(ok.astype(mx.int32)).sum()
                                 w_bonus = mx.take(nxt, n_ok)
                                 counted = ((bs - 1) - n_ok, bs - 1)
+                                # The row the bonus was drawn from, for a
+                                # drafter that reads the target's hidden.
+                                nxt_hidden = mx.take(verify.hidden,
+                                                     n_ok.reshape(1), axis=1)
+                            if _has_draft_hidden:
+                                nxt_hidden = _draft_hidden_fn(nxt_hidden)
                         if nbs > 1 and (counted or _ASSUME_ACCEPT):
+                            probe = {}
+                            if counted and _ahead_draft:
+                                if keep_late is not None:
+                                    # This round's cut, which the plain
+                                    # order reads before its next draft.
+                                    # Its block ran ahead of the verify:
+                                    # no wait on the verify.
+                                    pred_cut[0] = max(1, int(keep_late.item()))
+                                if pred_cut[0] is not None:
+                                    # As the plain order drafts: the rows
+                                    # the verify ahead of the cut is
+                                    # expected to run, scored one past.
+                                    nbs = _ahead_rows(nbs - 1) + 1
+                                    probe = {"probe_next": True}
                             pre = _draft_block(
                                 w_bonus, nxt_hidden, None, nbs, draft_sampler,
                                 token_dtype, **draft_kwargs, **_cut_kwargs,
-                                lazy_bonus=True,
+                                lazy_bonus=True, **probe,
                                 **({"counted": counted} if counted else {}))
                             _span("dr")
                     built = None

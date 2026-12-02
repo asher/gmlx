@@ -363,11 +363,19 @@ class HyV4FlashDFly2Drafter(base.HyV4DFly2Drafter):
         if read is None or read[1] is None:
             return None
         _, sel, end = read
-        rows = int(sel.shape[1])
+        rows = self._sel_rows(sel)
         row = anchor - 1 - (end - rows)
+        if isinstance(row, mx.array):
+            # A counted draft: counted_ok saw a row for every count.
+            return mx.take(sel[0], row, axis=0).astype(mx.int32)
         if not 0 <= row < rows:
             return None
         return sel[0, row].astype(mx.int32)
+
+    @staticmethod
+    def _sel_rows(sel: mx.array) -> int:
+        """Rows of the last call in a tapped selection [B, L, select_k]."""
+        return int(sel.shape[1])
 
     def _keys(self, sel, anchor: int):
         """Key positions [top_k] and their keep mask for the row before
@@ -377,8 +385,7 @@ class HyV4FlashDFly2Drafter(base.HyV4DFly2Drafter):
         ``top_k``."""
         width = int(self.config.top_k)
         if sel is None:
-            start = max(0, anchor - width)
-            pos = mx.arange(start, start + width, dtype=mx.int32)
+            pos = base._last_keys(anchor, width)
             return pos, pos < anchor
         r = self._kpool
         q = anchor - 1

@@ -110,15 +110,50 @@ def _greedy_reference(lm, prompt, n_gen):
     return out, gaps
 
 
-def _spec_decode(lm, drafter, prompt, n_gen, block=BLOCK):
+def _spec_decode(lm, drafter, prompt, n_gen, block=BLOCK, sampler=None):
     from gmlx.spec.speculative import stream_speculative
 
     target = _target(lm)
     drafter.reset(target)
     return list(stream_speculative(
         target, drafter, prompt, prompt_cache=lm.make_cache(),
-        max_tokens=n_gen, sampler=None, draft_block_size=block,
+        max_tokens=n_gen, sampler=sampler, draft_block_size=block,
         prefill_chunk=PREFILL_CHUNK))
+
+
+def _sampler(temp=0.9):
+    """The serve sampler at the spec settings, annotated so the walk
+    accepts stochastically."""
+    from gmlx._vendor.mlx_lm.sample_utils import make_sampler
+    from gmlx.spec.speculative import annotate_sampling_params
+
+    sampler = make_sampler(temp=temp, top_p=1.0)
+    annotate_sampling_params(sampler, temp=temp, top_p=1.0, top_k=0,
+                             min_p=0.0)
+    return sampler
+
+
+def _counted_run(monkeypatch, on):
+    """Turns the counted round on or off (GMLX_SPEC_ACCEPT_COUNTED) and
+    returns the engine's fresh round counters."""
+    import gmlx.spec.speculative as sp
+
+    monkeypatch.setattr(sp, "_ACCEPT_COUNTED", on)
+    stats = dict.fromkeys(sp._assume_stats, 0)
+    monkeypatch.setattr(sp, "_assume_stats", stats)
+    return stats
+
+
+def _refusals(drafter):
+    """The counted_ok calls ``drafter`` refused."""
+    refused = []
+    ok = drafter.counted_ok
+
+    def counted_ok(*a):
+        return ok(*a) or refused.append(a)
+
+    object.__setattr__(drafter, "counted_ok", counted_ok)
+    return refused
 
 
 class _OracleDrafter(HyV4FlashDFly2Drafter):
@@ -136,7 +171,10 @@ class _OracleDrafter(HyV4FlashDFly2Drafter):
         tok = super().draft_block(last_bonus, hidden, cache, block_size,
                                   sampler, token_dtype, greedy, stash, **kw)
         n = int(tok.shape[1])
-        pos = self._anchor() - self._prompt_len + 1
+        # A counted block is drafted before the rollback of its dead rows.
+        counted = kw.get("counted")
+        dead = int(counted[0].item()) if counted is not None else 0
+        pos = self._anchor() - dead - self._prompt_len + 1
         window = self._script[pos:pos + n]
         if len(window) == n:
             vocab = int(self.config.text.vocab_size)
@@ -194,6 +232,120 @@ def test_a_row_floor_cuts_blocks_and_keeps_the_greedy_tokens():
 
     assert _spec_decode(lm, drafter, prompt, N_GEN) == ref
     assert 1 <= min(drafter.draft_lens) < BLOCK - 1
+
+
+@pytest.mark.parametrize("floor", [0.0, 0.05])
+@pytest.mark.parametrize("prompt_len", [3, 41])
+@pytest.mark.parametrize("on", [True, False])
+def test_counted_rounds_give_the_plain_tokens_through_rejections(
+        monkeypatch, on, prompt_len, floor):
+    # The next block is drafted before the walk is read, at the anchor the
+    # accepted count leaves, with the cut deferred or none. Its kill switch
+    # drafts after the rollback. Both emit the plain greedy tokens.
+    stats = _counted_run(monkeypatch, on)
+    lm = _lm(seed=GREEDY_SEED)
+    drafter = _drafter(lm.args)
+    drafter.row_floor = floor
+    refused = _refusals(drafter)
+    prompt = _prompt(lm, prompt_len)
+    ref, _ = _greedy_reference(lm, prompt, N_GEN)
+
+    assert _spec_decode(lm, drafter, prompt, N_GEN) == ref
+    assert any(a == 0 for a in drafter.accept_lens)
+    assert (stats["counted"] > 0) == on and not refused
+    if floor:
+        assert 1 <= min(drafter.draft_lens) < BLOCK - 1
+
+
+@pytest.mark.parametrize("floor", [0.0, 0.05])
+def test_a_counted_block_drafts_from_the_plain_order_s_inputs(monkeypatch,
+                                                               floor):
+    # Greedy rounds run alike in both orders, so each block takes the same
+    # anchor token, anchor position and target hidden row: a counted block
+    # before the rollback, the plain one after it.
+    lm = _lm(seed=GREEDY_SEED)
+    prompt = _prompt(lm)
+    runs = []
+    for on in (False, True):
+        stats = _counted_run(monkeypatch, on)
+        drafter = _drafter(lm.args)
+        drafter.row_floor = floor
+        seen = []
+        draft = drafter.draft_block
+
+        def draft_block(bonus, hidden, *a, _draft=draft, _seen=seen,
+                        _drafter=drafter, **kw):
+            counted = kw.get("counted")
+            dead = int(counted[0].item()) if counted is not None else 0
+            _seen.append((int(mx.array(bonus).reshape(-1)[0].item()),
+                          _drafter._anchor() - dead,
+                          np.array(hidden.astype(mx.float32)).reshape(-1)))
+            return _draft(bonus, hidden, *a, **kw)
+
+        object.__setattr__(drafter, "draft_block", draft_block)
+        _spec_decode(lm, drafter, prompt, N_GEN)
+        runs.append((seen, stats["counted"], list(drafter.accept_lens)))
+    (plain, none, accepts), (counted, some, _) = runs
+    assert none == 0 and some > 0 and min(accepts) < BLOCK - 1
+    assert len(counted) == len(plain)
+    for i, (want, got) in enumerate(zip(plain, counted)):
+        assert got[:2] == want[:2], f"round {i}"
+        assert np.array_equal(got[2], want[2]), f"round {i}"
+
+
+@pytest.mark.parametrize("floor", [0.0, 0.05])
+def test_sampled_counted_rounds_draw_what_the_kill_switch_draws(
+        monkeypatch, floor):
+    # Same seed, same tokens: the counted order draws the walk's numbers
+    # and then the next block's, as the plain order does, so the sampled
+    # output keeps its distribution.
+    lm = _lm(seed=GREEDY_SEED)
+    prompt = _prompt(lm)
+    runs = []
+    for on in (False, True):
+        stats = _counted_run(monkeypatch, on)
+        drafter = _drafter(lm.args)
+        drafter.row_floor = floor
+        mx.random.seed(17)
+        toks = _spec_decode(lm, drafter, prompt, N_GEN, sampler=_sampler())
+        runs.append((toks, stats["counted"], list(drafter.accept_lens)))
+    (plain, none, accepts), (counted, some, _) = runs
+    assert counted == plain
+    assert none == 0 and some > 0
+    assert min(accepts) < BLOCK - 1
+
+
+@pytest.mark.parametrize("floor", [0.0, 0.05])
+def test_counted_rounds_write_the_read_layers_keys_in_place(monkeypatch,
+                                                             floor):
+    # A counted block takes the keys of the layers it reads (33, 37 and 41
+    # in the released file) before the rollback. It is evaluated before
+    # the next verify writes them, so that write still takes the buffer
+    # and no round copies a whole layer.
+    stats = _counted_run(monkeypatch, True)
+    lm = _lm(seed=GREEDY_SEED)
+    drafter = _drafter(lm.args)
+    drafter.row_floor = floor
+    seen = {layer: [] for layer in READS}
+    draft = drafter.draft_block
+
+    def draft_block(*a, **kw):
+        for layer in READS:
+            keys = split_cache(drafter._entry(layer))[0].keys
+            view = np.asarray(keys)
+            seen[layer].append((keys.shape[2],
+                                view.__array_interface__["data"][0]))
+            del view, keys
+        return draft(*a, **kw)
+
+    object.__setattr__(drafter, "draft_block", draft_block)
+    _spec_decode(lm, drafter, _prompt(lm), N_GEN)
+    assert stats["counted"] > 0 and min(drafter.accept_lens) < BLOCK - 1
+    for layer, rows in seen.items():
+        for i, ((cap, at), (cap_next, at_next)) in enumerate(
+                zip(rows, rows[1:])):
+            if cap == cap_next:
+                assert at == at_next, f"layer {layer} copied in round {i + 1}"
 
 
 @pytest.mark.parametrize("anchor", [9, 12, 13, 16, 30])
@@ -257,6 +409,85 @@ def test_a_rejected_six_row_verify_leaves_the_caches_of_the_accepted_prefix(
     logits_b = lm(nxt, cache=cache_b).logits
 
     assert float(mx.abs(logits_a - logits_b).max()) < 2e-3
+
+
+def _cache_view(cache):
+    """What a read of the caches depends on, leaf by leaf: each layer's
+    rows up to its watermark, the pools' groups and open rows, the token
+    history."""
+    from gmlx.cache.kv_cache import ArraysCache
+    from gmlx.models.deepseek_v4.cache import DS4PoolingCache
+
+    view = []
+    for entry in cache:
+        for leaf in getattr(entry, "caches", None) or (entry,):
+            if isinstance(leaf, DS4PoolingCache):
+                rem = leaf.remainder
+                view += [type(leaf).__name__, rem, leaf._plen]
+                if leaf._plen:
+                    view.append(leaf.pooled_rows)
+                if rem:
+                    view += [leaf.buf_kv[:, :rem], leaf.buf_gate[:, :rem]]
+            elif isinstance(leaf, ArraysCache):
+                view += [x for x in leaf.state if x is not None]
+            else:
+                n = getattr(leaf, "_idx", leaf.offset)
+                view += [type(leaf).__name__, int(leaf.offset), int(n),
+                         leaf.keys[..., :n, :], leaf.values[..., :n, :]]
+    return view
+
+
+def _views_equal(a, b):
+    return len(a) == len(b) and all(
+        x == y if not isinstance(x, mx.array) else
+        isinstance(y, mx.array) and x.shape == y.shape
+        and bool(mx.array_equal(x, y).item())
+        for x, y in zip(a, b))
+
+
+@pytest.mark.parametrize("width", [2, 3, BLOCK])
+@pytest.mark.parametrize("prompt_len", [9, 14])
+def test_a_second_rollback_of_one_verify_lands_where_one_rollback_does(
+        prompt_len, width):
+    # A counted round rolls back to the walk's count; a stop inside the
+    # block then rolls back again, to the delivered rows, with the width
+    # the first left. Window, latent, pool and token history land where one
+    # rollback to that count lands, bit for bit, and so does the next call.
+    from types import SimpleNamespace
+
+    from gmlx.spec.helpers import _buffer_mtp_target_cache
+
+    lm = _lm()
+    assert lm.speculative_rollback_repeatable
+    vocab = lm.args.vocab_size
+    mx.random.seed(1)
+    prompt = mx.random.randint(0, vocab, (1, prompt_len))
+    block = mx.random.randint(0, vocab, (1, width))
+    nxt = mx.random.randint(0, vocab, (1, 3))
+    drafter = SimpleNamespace(config=SimpleNamespace(block_size=BLOCK))
+
+    def run(counts):
+        cache = lm.make_cache()
+        _prefill(lm, prompt, cache)
+        # The window layers as the rounds hold them.
+        _buffer_mtp_target_cache(cache, drafter, BLOCK)
+        _, _, sink = lm.speculative_verify_hidden(block, cache)
+        w = width
+        for kept in counts:
+            lm.rollback_speculative_cache(cache, sink, kept, w)
+            w = kept + 1
+        view = _cache_view(cache)
+        return view, [lm(nxt, cache=cache).logits,
+                      lm(nxt[:, :1], cache=cache).logits]
+
+    once = {kept: run([kept]) for kept in range(width - 1)}
+    for first in range(width):
+        for kept in range(first):
+            view, logits = run([first, kept])
+            where = f"rollback to {first} then {kept} of {width}"
+            assert _views_equal(view, once[kept][0]), where
+            for got, ref in zip(logits, once[kept][1]):
+                assert bool(mx.array_equal(got, ref).item()), where
 
 
 @pytest.mark.parametrize("accepted", [0, 2, 5])

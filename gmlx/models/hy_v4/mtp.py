@@ -45,6 +45,11 @@ class HyV4SpecHooks:
     engine carries is the trunk's output after its final norm, the row the
     head reads and DFly2's fusion takes."""
 
+    # rollback_speculative_cache may run again on one verify with a shorter
+    # prefix and the width the first call kept: every leaf trims by offset,
+    # so the trims add up.
+    speculative_rollback_repeatable = True
+
     def _head(self, out: mx.array) -> mx.array:
         if self.lm_head is None:
             return self.model.embed_tokens.as_linear(out)
