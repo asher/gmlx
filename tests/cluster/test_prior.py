@@ -51,6 +51,11 @@ def test_a_chip_names_its_bandwidth_and_gpu_rate():
     assert prior.rates("Apple M7 Ultra") == prior.rates("Apple M5 Ultra")
     for chip in ("Intel(R) Core(TM) i9", "unknown", "", None, "Apple M0"):
         assert prior.rates(chip) is None
+    # A layer's decode time is its step bytes over the bandwidth; its
+    # prefill time per token two operations per parameter over the GPU.
+    got = prior.layer_times([_mac("alpha", "Apple M1", local=True)], _costs())
+    assert got == {"alpha": (pytest.approx(GB / 68.25e9),
+                             pytest.approx(2 * 2 * GB / (8 * 0.33e12)))}
 
 
 def test_a_slower_mac_gets_the_smaller_share_before_any_profile():

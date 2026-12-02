@@ -309,3 +309,8 @@ def test_a_split_plans_over_the_chips_its_macs_report(macs, gguf):
     host.stat_provider = faster
     plan = alpha.acquire(gguf[0], ALWAYS).split.plan
     assert plan.nodes == ("alpha", "gamma") and plan.est_token_s is not None
+    # `gmlx cluster plan` reads the same chips.
+    doc = cli.plan_doc("tiny", gguf[0], ModelClusterCfg(split="always"),
+                       ClusterCfg(name="alpha", port=alpha.node.listener.port), alpha.node.home)
+    assert doc["plan"]["nodes"] == ["alpha", "gamma"] and doc["profile"] is None
+    assert [r["gpu_cores"] for r in doc["peers"]] == [8, 40]
