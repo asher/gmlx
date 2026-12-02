@@ -769,10 +769,12 @@ def resolve_speculative(args, gguf_path: str) -> tuple[bool, str]:
     Precedence: --no-speculative/--no-mtp (off) > --native-mtp (the head; drops a
     configured draft_gguf) > explicit --speculative/--mtp or --draft-gguf (on) >
     auto, which a config entry's draft_gguf under ``speculative: auto`` takes
-    too. Auto enables MTP iff the GGUF has a native head, or a companion
-    drafter for a companion-only family, and no hard-incompatible flag
-    (--mmproj/--adapter/--stream-cpu/--moe-*) is set; sampler flags the MTP
-    walk can't honor are dropped with a warning at generation (--no-mtp honors
+    too. Auto enables MTP iff the load has a drafter to take and no
+    hard-incompatible flag (--mmproj/--adapter/--stream-cpu/--moe-*) is set:
+    for a companion-only family (``_companion_only``) only its companion
+    drafter, never the head its header may declare; else a native head, or
+    the companion ``_companion_drafter`` finds. Sampler flags the MTP walk
+    can't honor are dropped with a warning at generation (--no-mtp honors
     them via plain decoding), not deferred. The note is empty when the user was
     explicit."""
     if getattr(args, "no_speculative", False):
@@ -804,10 +806,14 @@ def resolve_speculative(args, gguf_path: str) -> tuple[bool, str]:
         return False, ""
     if auto_draft:
         return True, ""
-    if not _has_native_mtp_head(gguf_path):
+    head = _has_native_mtp_head(gguf_path)
+    if not head or _companion_only(gguf_path):
+        # A companion-only family's load takes its companion and never the
+        # head its header declares (DeepSeek-V4 declares one), so with no
+        # companion auto stays off and the model loads plain.
         companion = _companion_drafter(gguf_path)
         if companion is None:
-            return False, ""
+            return False, (_no_companion_note(gguf_path) if head else "")
         return True, (
             f"[mtp] companion MTP drafter detected "
             f"({os.path.basename(companion)}) -> speculative decoding on "
@@ -830,8 +836,15 @@ def apply_native_mtp(args, gguf_path: str) -> None:
               file=sys.stderr)
         raise SystemExit(2)
     if getattr(args, "draft_gguf", None):
-        print(f"[mtp] --native-mtp: using the head; companion drafter "
-              f"{os.path.basename(args.draft_gguf)} not loaded")
+        if _companion_only(gguf_path):
+            # The load of this family takes the companion it finds and
+            # never the head its header declares.
+            print(f"[mtp] --native-mtp: {os.path.basename(args.draft_gguf)} "
+                  "dropped; this model drafts only with the companion drafter "
+                  "its load finds, never a head")
+        else:
+            print(f"[mtp] --native-mtp: using the head; companion drafter "
+                  f"{os.path.basename(args.draft_gguf)} not loaded")
         args.draft_gguf = None
     args.speculative = True
 
@@ -870,6 +883,34 @@ def _companion_drafter(gguf_path: str) -> str | None:
         return None
 
 
+def _companion_only(gguf_path: str) -> bool:
+    """Whether the GGUF is of a family whose MTP load always takes a
+    companion drafter (``MTP_COMPANION_AUTO_MODEL_TYPES``) and refuses
+    without one, whatever head its header declares. Header-cache peek."""
+    try:
+        import gmlx.load.arch_table as arch_table
+        from gmlx.load.discovery import header_model_type
+
+        return (header_model_type(gguf_path)
+                in arch_table.MTP_COMPANION_AUTO_MODEL_TYPES)
+    except Exception:
+        return False
+
+
+def _no_companion_note(gguf_path: str) -> str:
+    """The line that says why auto MTP is off for a companion-only family
+    that declares a head and has no companion drafter."""
+    try:
+        from gmlx.load.discovery import header_model_type
+
+        family = header_model_type(gguf_path) or "this model"
+    except Exception:
+        family = "this model"
+    return (f"[mtp] {family} drafts only with a companion drafter GGUF and "
+            "none was found beside the model or in an MTP folder -> "
+            "speculative decoding off (--draft-gguf <path> to use one)")
+
+
 def _images_draft(args) -> bool:
     """Whether a drafted run takes this run's images as prompt rows: the
     family places image rows at plain positions
@@ -888,29 +929,55 @@ def _images_draft(args) -> bool:
             in arch_table.IMAGE_ROW_DRAFT_MODEL_TYPES)
 
 
-def _vlm_mtp_drafter_available(args) -> bool:
+def _media_drafts(args) -> bool:
+    """Whether a --mmproj run's media let it take the drafted path: no image
+    unless the family drafts on images (``_images_draft``), and no audio
+    unless a speech encoder hears it (``speech_prompt``)."""
+    images, audios = _media_inputs(args)
+    hears = not audios or is_speech_encoder(args.mmproj)
+    return hears and (not images or _images_draft(args))
+
+
+def _vlm_mtp_decision(args) -> tuple[bool, str]:
     """Whether a ``--mmproj`` (VLM) load should also build an MTP drafter so
-    text-only requests take the fast path (image/audio requests stay on plain VLM).
+    text-only requests take the fast path (image/audio requests stay on plain
+    VLM), plus the line to print when auto leaves it out, as
+    :func:`resolve_speculative` returns one.
 
     A drafter is available from a ``--draft-gguf`` companion (gemma4
     assistant, DFlash/DFlash2, qwen4exp-mtp), a native MTP head in the LLM
     GGUF (qwen3.5/3.6 ``nextn``), or an autodetected companion for a
-    companion-only family (same auto domain as the text path). ``--no-mtp`` /
+    companion-only family (same auto domain as the text path). Under auto a
+    companion-only family counts only its companion, as its load never takes
+    the head its header declares, and a header that declares one gets the
+    ``_no_companion_note``; an explicit --speculative keeps the load and its
+    refusal. ``--no-mtp`` /
     config ``speculative: false`` opts out. Unlike :func:`resolve_speculative`,
     ``--mmproj`` is expected here (it's the VLM path), not a blocker - the
     adapter/cpu*/offload conflicts are already rejected before dispatch, so
     only the drafter source and the on/off toggle matter."""
     if getattr(args, "no_speculative", False):
-        return False
+        return False, ""
     if getattr(args, "native_mtp", False):
         apply_native_mtp(args, args.gguf)
-        return True
+        return True, ""
     if getattr(args, "speculative", None) is False:
-        return False  # explicit config opt-out
+        return False, ""  # explicit config opt-out
     if getattr(args, "draft_gguf", None):
-        return True  # companion drafter
+        return True, ""  # companion drafter
+    if (getattr(args, "speculative", None) is None
+            and _companion_only(args.gguf)):
+        if _companion_drafter(args.gguf) is not None:
+            return True, ""
+        return False, (_no_companion_note(args.gguf)
+                       if _has_native_mtp_head(args.gguf) else "")
     return (_has_native_mtp_head(args.gguf)
-            or _companion_drafter(args.gguf) is not None)
+            or _companion_drafter(args.gguf) is not None), ""
+
+
+def _vlm_mtp_drafter_available(args) -> bool:
+    """The verdict of :func:`_vlm_mtp_decision`."""
+    return _vlm_mtp_decision(args)[0]
 
 
 def _build_parser(prog: str = "gmlx run") -> argparse.ArgumentParser:
@@ -2871,12 +2938,7 @@ def _run_mode(args) -> str:
     if getattr(args, "mmproj", None):
         if getattr(args, "speech_out", None):
             return "speech"
-        images, audios = _media_inputs(args)
-        # A speech encoder's clips become prompt rows the drafted path
-        # prefills too (speech_prompt).
-        hears = not audios or is_speech_encoder(args.mmproj)
-        if (hears and (not images or _images_draft(args))
-                and _vlm_mtp_drafter_available(args)):
+        if _media_drafts(args) and _vlm_mtp_drafter_available(args):
             return "vlm_mtp"
         return "vlm"
     if getattr(args, "bench_depths", ""):
@@ -3236,7 +3298,8 @@ def _main(argv: list[str] | None, prog: str | None) -> int:
         mode = _run_mode(args)
         if mode == "vlm_mtp":
             if (not getattr(args, "draft_gguf", None)
-                    and not _has_native_mtp_head(args.gguf)):
+                    and (_companion_only(args.gguf)
+                         or not _has_native_mtp_head(args.gguf))):
                 companion = _companion_drafter(args.gguf)
                 if companion:
                     print(f"[mtp] companion MTP drafter detected: "
@@ -3247,6 +3310,12 @@ def _main(argv: list[str] | None, prog: str | None) -> int:
 
             return speech_run.run(args)
         if mode == "vlm":
+            # Why auto left the drafter out, only for media a drafter
+            # would take: an image run of a family that drafts on none
+            # decodes plain with or without one.
+            note = _vlm_mtp_decision(args)[1] if _media_drafts(args) else ""
+            if note:
+                print(note)
             return _run_vlm(args)
         if mode == "bench_depths":
             return _run_bench_depths(args)

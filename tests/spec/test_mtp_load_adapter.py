@@ -132,6 +132,31 @@ def test_an_adapter_after_the_table_wrap_refuses(fake_load):
         modules.install_lora_adapter(trunk, _plan())
 
 
+@pytest.mark.parametrize("model_type", ["qwen3_5_moe", "deepseek_v4"])
+def test_a_load_with_a_named_drafter_says_the_head_could_draft(
+        fake_load, monkeypatch, capsys, model_type):
+    # The faked target declares a head; a verbose load prints the line
+    # before it loads the drafter. DeepSeek-V4 never drafts with the head
+    # its header declares, so its load does not point at --native-mtp.
+    import gmlx.load.config_synth as config_synth
+
+    ml, _trunk, _order = fake_load
+    monkeypatch.setattr(config_synth, "synthesize_config", lambda meta, shapes: {
+        "model_type": model_type, "mtp_num_hidden_layers": 1})
+
+    def stop(*a, **k):
+        raise RuntimeError("drafter load")
+
+    monkeypatch.setattr(ml, "_load_assistant_drafter", stop)
+    with pytest.raises(RuntimeError, match="drafter load"):
+        ml.load_mtp_model("/m/t.gguf",
+                          draft_gguf_path="/m/Qwen3.6-35B-A3B-DFlash-Q8_0.gguf",
+                          verbose=True)
+    hint = ("[mtp] native MTP head present; using external drafter "
+            "Qwen3.6-35B-A3B-DFlash-Q8_0.gguf (pass --native-mtp to use the head)")
+    assert (hint in capsys.readouterr().out) is (model_type == "qwen3_5_moe")
+
+
 def test_the_cli_hook_installs_the_adapter_once(monkeypatch):
     import gmlx.commands.cli as cli
     import gmlx.load.discovery as discovery
