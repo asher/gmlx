@@ -1674,7 +1674,8 @@ class DeepseekV41Model(PipelineMixin, nn.Module):
         last row, and each layer before it one window more. Once a chunk
         has run the tail, those layers hold only that, so a later chunk
         of more than one row runs the tail too, even one that starts in
-        the last window. (ds4 decoder suffix)"""
+        the last window or one narrow enough for the fused route, which
+        it then leaves. (ds4 decoder suffix)"""
         end = getattr(entry, "_gmlx_prefill_end", None)
         if end is None:
             return None
@@ -1685,10 +1686,11 @@ class DeepseekV41Model(PipelineMixin, nn.Module):
             entry._gmlx_prefill_tail_ran = None
         hist = (self.args.sliding_window or 0) - 1
         sources = self.args.kv_source_layers
+        must = ran and L > 1
         if (
-            fused or B != 1 or hist <= 0 or not sources
+            (fused and not must) or B != 1 or hist <= 0 or not sources
             or offset + L > end
-            or (end - 1 - hist <= offset and not (ran and L > 1))
+            or (end - 1 - hist <= offset and not must)
             or not _prefill_tail_on()
         ):
             return None
@@ -1812,6 +1814,8 @@ class DeepseekV41Model(PipelineMixin, nn.Module):
         )
         L = h.shape[1]
         tail = self._tail_plan(cache[0], offset, L, h.shape[0], fused)
+        if tail is not None:
+            fused = False
         n_layers = len(self.layers)
         self._limit_feeder_pass(tail, offset, L)
         for idx, layer in enumerate(self.layers):
