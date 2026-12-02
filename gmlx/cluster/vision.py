@@ -156,11 +156,11 @@ def _config(model_path: str, mmproj_path: str, model_type: str) -> dict:
     synthesizes it from: the first shard's keys, every shard's tensor
     shapes, an indexer sidecar's keys and shapes, and the mmproj's."""
     from gmlx.commands.tool_preflight import _shards
-    from gmlx.load.headerscan import scan_gguf
+    from gmlx.load.headerscan import scan_gguf, scan_shards
     from gmlx.load.loader import _resolve_indexer_sidecar
     from gmlx.load.vlm import synthesize_vlm_config
 
-    scans = [scan_gguf(p, include_tensors=True, array_limit=_ALL) for p in _shards(model_path)]
+    scans = scan_shards(_shards(model_path), array_limit=_ALL)
     kv = dict(scans[0].kv)
     shapes: dict = {}
     for scan in scans:
