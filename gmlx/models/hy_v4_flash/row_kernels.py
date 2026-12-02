@@ -14,7 +14,7 @@ one dispatch here. Both repeat the arithmetic of ``mx.fast.rms_norm`` and
 The router's logits (``router_logits``: the MoE gates of Hy4-flash, its
 DFly2 drafter and Hy4, and the Hy4-flash indexer's head weights) have a
 one-row kernel and a rows kernel that reads the gate once for a call of
-a few rows, taken by the gate's expert count (``rows_kernel_rows``);
+a few rows, taken by the gate's shape (``rows_kernel_rows``);
 ``GMLX_HY4_ROUTER_ROWS=0`` keeps every call on the one-row kernel. The
 row list of the indexer's picked pools has one too (``picked_rows``);
 ``GMLX_HY4_PICKED_KERNEL=0`` restores its ops.
@@ -412,17 +412,26 @@ def picked_rows(sel: mx.array, own: mx.array, r: int) -> mx.array:
     )[0]
 
 
-def rows_kernel_rows(experts: int) -> int:
-    """The most rows a call against a gate of ``experts`` rows takes to the
-    rows kernel; 1 for none. The rows kernel runs a threadgroup an expert
-    over every row, the one-row kernel a threadgroup an expert and row.
-    Timed against each other at 2 to 8 rows (M5 Ultra, op-level chains):
-    the rows kernel is ahead at every width at 512 experts; at 128 and 256
-    it is ahead at 2 rows, level at 3, and behind from 6 and 4 rows; at 16
-    it is behind at every width. Counts between 16 and 128 are untimed and
-    keep the one-row kernel."""
+def rows_kernel_rows(experts: int, width: int) -> int:
+    """The most rows a call against a gate of ``experts`` rows ``width``
+    wide takes to the rows kernel; 1 for none. The rows kernel runs a
+    threadgroup an expert over every row, the one-row kernel a threadgroup
+    an expert and row. Timed against each other at 2 to 8 rows (M5 Ultra,
+    op-level chains), by class:
+
+    - 512 experts, 3072 wide (the Hy4-flash gate): ahead at every count.
+    - 256 experts, 6144 wide (the Hy4 gate): ahead at 2 rows, level at 3,
+      behind from 4.
+    - 128 experts, 3072 wide (the Hy4-flash drafter's gate): ahead at 2
+      rows, level at 3 to 5, behind from 6.
+    - 16 experts, 3072 wide (the Hy4-flash indexer's head weights): behind
+      at every count.
+
+    512 experts or more past 3072 wide take 2 rows, the count ahead at both
+    widths timed. Counts between 16 and 128 are untimed and keep the
+    one-row kernel."""
     if experts >= 512:
-        return MAX_ROWS
+        return MAX_ROWS if width <= 3072 else 2
     return 2 if experts >= 128 else 1
 
 
@@ -459,8 +468,10 @@ def warm_router_rows(model, dtype) -> int:
     (``rows_kernel_rows``) for ``dtype`` rows, at load. Each width is its
     own kernel, about 30 ms to build where the Metal compiler has not
     cached it, which would land on that width's first verify. Returns
-    the widths built; a failure builds no more (a warm only)."""
+    the widths built. A failure builds no more and logs one line: the
+    widths left build on their first call."""
     if (not env_bool("GMLX_HY4_ROUTER_ROWS", True)
+            or not env_bool("GMLX_HY4_ROUTER_SPLIT", True)
             or dtype not in (mx.float16, mx.bfloat16)
             or mx.default_device() != mx.gpu
             or _router_rows_kernel() is None):
@@ -471,23 +482,28 @@ def warm_router_rows(model, dtype) -> int:
     try:
         for E, K in sorted(_router_gates(model)):
             w = mx.zeros((E, K), dtype=mx.float32)
-            for rows in range(2, rows_kernel_rows(E) + 1):
+            for rows in range(2, rows_kernel_rows(E, K) + 1):
                 out = _router_rows(mx.zeros((rows, K), dtype=dtype), w)
                 guard.eval(out, site="hy4-router-warm", owner="scratch")
                 n += 1
-    except Exception:  # noqa: BLE001, S110 - warm only; calls build on demand
-        pass
+    except Exception as e:  # noqa: BLE001 - a warm only
+        from gmlx.load import loadlog
+
+        first = (str(e).strip().splitlines() or [""])[0][:200]
+        loadlog.warn(
+            f"[warm] router rows kernels: build failed after {n} "
+            f"({type(e).__name__}: {first}); the rest build on first use")
     return n
 
 
 def router_logits(x: mx.array, weight: mx.array) -> mx.array:
     """``x`` [..., K] against the gate ``weight`` [E, K] -> fp32 logits
     [..., E], the sums of ``x.astype(float32) @ weight.T`` in another
-    order. 2 to ``rows_kernel_rows(E)`` rows read the gate once (the rows
+    order. 2 to ``rows_kernel_rows(E, K)`` rows read the gate once (the rows
     kernel), others once a row in one dispatch; the bits are the same."""
     E, K = weight.shape
     rows = x.size // K
-    if (1 < rows <= min(MAX_ROWS, rows_kernel_rows(E))
+    if (1 < rows <= min(MAX_ROWS, rows_kernel_rows(E, K))
             and env_bool("GMLX_HY4_ROUTER_ROWS", True)):
         return _router_rows(x, weight)
     return _router_kernel()(

@@ -31,6 +31,7 @@ from transformers.image_processing_utils import ImageProcessingMixin
 
 from . import loadlog, rope_scaling, rope_swap
 from .config_synth import synthesize_config
+from .dtypes import activation_dtype
 from gmlx.upstream.gdn_patches import require_tiled_gdn
 from .gguf_meta import first_nonzero_int, read_int
 from .loader import (
@@ -40,6 +41,7 @@ from .loader import (
     float_dtype_rules,
     install_view_rebinds,
     materialize_module_arrays,
+    warm_router_kernels,
     weights_source_key,
 )
 from .mtp_target import _vlm_spec_language_model
@@ -6464,6 +6466,8 @@ def load_vlm_model(
     # views on this thread's stream, and the server loads on one thread
     # and generates on another.
     materialize_module_arrays(model)
+    if model_type in (HY4FLASH_VISION, HY4_VISION):
+        warm_router_kernels(model, activation_dtype(model_type), _log)
 
     # 5. processor (image preprocessing + tokenizer + chat template). Synthesized
     #    from the two GGUFs by default (the LLM GGUF carries the tokenizer + chat

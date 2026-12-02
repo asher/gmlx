@@ -1695,6 +1695,20 @@ def merge_indexer_sidecar(gguf_path, arch, arrays, kquant_meta, meta,
             f"{os.path.basename(sidecar)}")
 
 
+def warm_router_kernels(model, act_dtype, log) -> int:
+    """Build the router rows kernels of a Hy4 or Hy4-flash model at load:
+    each width of a verify block is its own kernel, which would otherwise
+    build on that width's first request."""
+    from gmlx.models.hy_v4_flash.row_kernels import warm_router_rows
+
+    t_warm = time.perf_counter()
+    n_warm = warm_router_rows(model, act_dtype)
+    if n_warm:
+        log(f"[warm] {n_warm} router rows kernels compiled "
+            f"({time.perf_counter() - t_warm:.2f}s)")
+    return n_warm
+
+
 # Public load entry point
 
 
@@ -2161,18 +2175,9 @@ def load_model(
                 f"[warm] {n_warm} dsa indexer kernel pipelines compiled "
                 f"({time.perf_counter() - t_warm:.2f}s)"
             )
-    if config.get("model_type") in ("hy_v4", "hy_v4_vl", "hy_v4_flash",
-                                    "hy_v4_flash_vl"):
-        # Each width of a verify block is its own router kernel.
-        from gmlx.models.hy_v4_flash.row_kernels import warm_router_rows
-
-        t_warm = time.perf_counter()
-        n_warm = warm_router_rows(model, act_dtype)
-        if n_warm:
-            _log(
-                f"[warm] {n_warm} router rows kernels compiled "
-                f"({time.perf_counter() - t_warm:.2f}s)"
-            )
+    # A text load of a Hy4 GGUF; load_vlm_model warms its vision types.
+    if config.get("model_type") in ("hy_v4", "hy_v4_flash"):
+        warm_router_kernels(model, act_dtype, _log)
 
     # 8. tokenizer (synthesized from GGUF metadata), wrapped with the full EOS
     #    set so generation stops on turn-end tokens (e.g. gemma-4 <turn|>).

@@ -217,8 +217,8 @@ def _count_rows_kernel(monkeypatch):
 
 
 @pytest.mark.parametrize("experts,width,most", [
-    (512, 3072, 8), (256, 6144, 2), (128, 3072, 2), (16, 3072, 1),
-    (64, 3072, 1)])
+    (512, 3072, 8), (512, 6144, 2), (256, 6144, 2), (128, 3072, 2),
+    (16, 3072, 1), (64, 3072, 1)])
 def test_a_gate_takes_the_rows_kernel_where_it_was_timed_ahead(
         experts, width, most, monkeypatch):
     # 2 to ``most`` rows take the rows kernel; more, one row, or a call of
@@ -226,7 +226,7 @@ def test_a_gate_takes_the_rows_kernel_where_it_was_timed_ahead(
     if not _gpu():
         pytest.skip("Metal row kernels unavailable")
     calls = _count_rows_kernel(monkeypatch)
-    assert row_kernels.rows_kernel_rows(experts) == most
+    assert row_kernels.rows_kernel_rows(experts, width) == most
     w = mx.zeros((experts, width))
     for rows in range(1, row_kernels.MAX_ROWS + 2):
         mx.eval(row_kernels.router_logits(
@@ -238,7 +238,7 @@ def test_a_call_past_max_rows_keeps_the_one_row_kernel(monkeypatch):
     if not _gpu():
         pytest.skip("Metal row kernels unavailable")
     calls = _count_rows_kernel(monkeypatch)
-    monkeypatch.setattr(row_kernels, "rows_kernel_rows", lambda e: 64)
+    monkeypatch.setattr(row_kernels, "rows_kernel_rows", lambda e, k: 64)
     w = mx.zeros((512, 3072))
     mx.eval(row_kernels.router_logits(
         mx.zeros((1, row_kernels.MAX_ROWS + 1, 3072), dtype=mx.bfloat16), w))
@@ -255,17 +255,110 @@ class _Gate(nn.Module):
 def test_the_load_builds_each_width_a_gate_takes(monkeypatch):
     # Every rows-kernel width of each gate shape once, for the rows'
     # dtype; a gate the rows kernel never takes and a wide fp32 linear
-    # with no correction bias build none.
+    # with no correction bias build none. Either router switch off builds
+    # none.
     if not _gpu():
         pytest.skip("Metal row kernels unavailable")
     calls = _count_rows_kernel(monkeypatch)
     model = nn.Module()
-    model.layers = [_Gate(512, 3072), _Gate(512, 3072), _Gate(128, 3072),
-                    _Gate(16, 3072)]
+    model.layers = [_Gate(512, 3072), _Gate(512, 3072), _Gate(512, 6144),
+                    _Gate(128, 3072), _Gate(16, 3072)]
     model.proj = nn.Linear(3072, 1024, bias=False)
-    assert row_kernels.warm_router_rows(model, mx.bfloat16) == 8
-    assert sorted(calls) == [2, 2, 3, 4, 5, 6, 7, 8]
+    assert row_kernels.warm_router_rows(model, mx.bfloat16) == 9
+    assert sorted(calls) == [2, 2, 2, 3, 4, 5, 6, 7, 8]
     assert row_kernels.warm_router_rows(model, mx.float32) == 0
-    monkeypatch.setenv("GMLX_HY4_ROUTER_ROWS", "0")
-    assert row_kernels.warm_router_rows(model, mx.bfloat16) == 0
-    assert len(calls) == 8
+    for switch in ("GMLX_HY4_ROUTER_ROWS", "GMLX_HY4_ROUTER_SPLIT"):
+        with monkeypatch.context() as m:
+            m.setenv(switch, "0")
+            assert row_kernels.warm_router_rows(model, mx.bfloat16) == 0
+    assert len(calls) == 9
+
+
+def test_a_failed_build_logs_one_line_at_load(monkeypatch, capsys):
+    # The widths before the failure are built, the rest are left to their
+    # first call, and the load says so in one line.
+    if not _gpu():
+        pytest.skip("Metal row kernels unavailable")
+    built, real = [], row_kernels._router_rows
+
+    def fails_third(x, w):
+        if len(built) == 2:
+            raise RuntimeError("Unable to build metal library\nline two")
+        built.append(x.size // x.shape[-1])
+        return real(x, w)
+    monkeypatch.setattr(row_kernels, "_router_rows", fails_third)
+    model = nn.Module()
+    model.layers = [_Gate(512, 3072)]
+    capsys.readouterr()
+    assert row_kernels.warm_router_rows(model, mx.bfloat16) == 2
+    err = capsys.readouterr().err.splitlines()
+    assert len(err) == 1, err
+    assert "Unable to build metal library" in err[0] and "after 2" in err[0]
+
+
+class _Stop(Exception):
+    """Raised at the warm: the load reached it."""
+
+
+def _hy4_ggufs(tmp_path, arch):
+    """A text GGUF of ``arch`` and an mmproj for it, one tensor each; the
+    loads below stand in for the config synthesis and the model build."""
+    gguf = pytest.importorskip("gguf")
+    f32 = gguf.GGMLQuantizationType.F32
+    text = str(tmp_path / f"{arch}.gguf")
+    mmproj = str(tmp_path / "mmproj.gguf")
+    proj = {"hy_v4_flash": "hy_v4_flash", "hy_v4": "hy_v4_vl"}[arch]
+    for path, kind, name in ((text, arch, "token_embd.weight"),
+                             (mmproj, "clip", "v.post_ln.weight")):
+        w = gguf.GGUFWriter(path, kind)
+        if kind == "clip":
+            w.add_string("clip.vision.projector_type", proj)
+        w.add_tensor(name, np.zeros((4, 8), np.float32), raw_dtype=f32)
+        w.write_header_to_file()
+        w.write_kv_data_to_file()
+        w.write_tensors_to_file()
+        w.close()
+    return text, mmproj
+
+
+@pytest.mark.parametrize("arch,via,model_type", [
+    ("hy_v4_flash", "load_model", "hy_v4_flash"),
+    ("hy_v4", "load_model", "hy_v4"),
+    ("hy_v4_flash", "load_vlm_model", "hy_v4_flash_vl"),
+    ("hy_v4", "load_vlm_model", "hy_v4_vl"),
+])
+def test_a_load_builds_the_router_kernels_of_the_model_it_built(
+        tmp_path, monkeypatch, arch, via, model_type):
+    # The text load and the vision load (--mmproj) of Hy4 and Hy4-flash
+    # each build the rows kernels for the model they built, at its
+    # activation dtype, before the tokenizer.
+    import gmlx.load.loader as loader
+    import gmlx.load.vlm as vlm
+    from gmlx.load.dtypes import activation_dtype
+
+    shell, warmed = nn.Module(), []
+
+    def warm(model, dtype):
+        warmed.append((model, dtype))
+        raise _Stop
+
+    def stop(*_a, **_k):
+        raise _Stop
+
+    built = lambda cfg, **k: (shell, dict(cfg))  # noqa: E731
+    monkeypatch.setattr(row_kernels, "warm_router_rows", warm)
+    monkeypatch.setattr("gmlx.load.config_synth.synthesize_config",
+                        lambda *a, **k: {"model_type": model_type})
+    monkeypatch.setattr(loader, "build_model", built)
+    monkeypatch.setattr(vlm, "build_vlm_model", built)
+    monkeypatch.setattr(vlm, "synthesize_vlm_config", lambda *a, **k: {
+        "model_type": model_type, "text_config": {}})
+    monkeypatch.setattr("gmlx.load.tokenizer.load_tokenizer_from_gguf", stop)
+    text, mmproj = _hy4_ggufs(tmp_path, arch)
+    with pytest.raises(_Stop):
+        if via == "load_model":
+            loader.load_model(text)
+        else:
+            vlm.load_vlm_model(text, mmproj)
+    assert len(warmed) == 1 and warmed[0][0] is shell
+    assert warmed[0][1] == activation_dtype(model_type)
