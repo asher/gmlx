@@ -3247,9 +3247,11 @@ def install_lora_adapter(model: nn.Module, plan,
     if q4 is not None:
         # Recorded verify graphs were taken over the unwrapped modules.
         q4.invalidate_verify_compile()
-    ink = sys.modules.get("gmlx.models.inkling2.records")
-    if ink is not None:
-        ink.invalidate()
+    for name in ("gmlx.models.inkling2.records",
+                 "gmlx.models.hy_v4_flash.records"):
+        recs = sys.modules.get(name)
+        if recs is not None:
+            recs.invalidate()
 
     targets = dict(plan.modules)   # module_path -> LoraModule
     wrapped: set[str] = set()

@@ -159,8 +159,10 @@ def _consts(theta: float, eps: float) -> mx.array:
     return out
 
 
-def _positions(offset: int, L: int) -> mx.array:
-    return mx.array([offset + j for j in range(L)], dtype=mx.int32)
+def _positions(at, L: int) -> mx.array:
+    if isinstance(at, mx.array):
+        return at
+    return mx.array([at + j for j in range(L)], dtype=mx.int32)
 
 
 def eligible(x: mx.array, norm, rope, latent: int, rope_dims: int) -> bool:
@@ -182,13 +184,14 @@ def eligible(x: mx.array, norm, rope, latent: int, rope_dims: int) -> bool:
     )
 
 
-def kv_row(compressed, norm, rope, offset: int) -> mx.array:
+def kv_row(compressed, norm, rope, at) -> mx.array:
     """``compressed`` [B, L, 512 + 64] -> the key rows [B, 1, L, 576]: the
-    latent through ``norm``, the rope half rotated at ``offset`` on."""
+    latent through ``norm``, the rope half rotated at ``at``, the first
+    row's position or the rows' positions (int32 [L])."""
     B, L, W = compressed.shape
     kernel = _kernels()[0]
     return kernel(
-        inputs=[compressed, norm.weight, _positions(offset, L),
+        inputs=[compressed, norm.weight, _positions(at, L),
                 _consts(float(rope.base), float(norm.eps))],
         template=[
             ("T", compressed.dtype),
@@ -204,14 +207,15 @@ def kv_row(compressed, norm, rope, offset: int) -> mx.array:
     )[0]
 
 
-def q_row(emb, q_flat, rope, offset: int) -> mx.array:
+def q_row(emb, q_flat, rope, at) -> mx.array:
     """The query rows [B, H, L, 576]: ``emb`` [B, H, L, 512] beside the
-    rope half of ``q_flat`` [B, L, H * QD], rotated at ``offset`` on."""
+    rope half of ``q_flat`` [B, L, H * QD], rotated at ``at`` as in
+    ``kv_row``."""
     B, H, L, R = emb.shape
     qd = q_flat.shape[-1] // H
     kernel = _kernels()[1]
     return kernel(
-        inputs=[emb, q_flat, _positions(offset, L),
+        inputs=[emb, q_flat, _positions(at, L),
                 _consts(float(rope.base), 0.0)],
         template=[
             ("T", emb.dtype),

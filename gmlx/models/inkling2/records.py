@@ -27,7 +27,13 @@ the host build bounds the step.
 import mlx.core as mx
 
 from gmlx.envflags import env_bool, env_int
-from gmlx.models.kq_levers import RecordTable, lever_cache_on
+from gmlx.models.kq_levers import (
+    RecordTable,
+    has_lora,
+    module_leaves,
+    record_graph,
+    replay_graph,
+)
 
 # Visits wider than this run plain: a prefill chunk's shapes rarely repeat.
 MAX_ROWS = 16
@@ -77,34 +83,6 @@ def _max_handles() -> int:
     return _MAX[0]
 
 
-def _leaves(node, out: list) -> list:
-    """``(container, key, value)`` for every array and module under
-    ``node``: what a record froze."""
-    import mlx.nn as nn
-
-    items = (node.items() if isinstance(node, dict)
-             else enumerate(node) if isinstance(node, (list, tuple)) else ())
-    for k, v in items:
-        if isinstance(v, mx.array):
-            out.append((node, k, v))
-        elif isinstance(v, (dict, list, tuple)):
-            if isinstance(v, nn.Module):
-                out.append((node, k, v))
-            _leaves(v, out)
-    return out
-
-
-def _has_lora(layer) -> bool:
-    from gmlx.load.modules import LoRAKQuantEmbedding, LoRAKQuantLinear
-
-    for m in layer.modules():
-        if isinstance(m, (LoRAKQuantLinear, LoRAKQuantEmbedding)):
-            return True
-        if getattr(m, "_kq_lora", None) is not None:
-            return True
-    return False
-
-
 def _release(table: dict) -> None:
     import mlx_kquant as kq
 
@@ -124,7 +102,7 @@ def _table(layer) -> dict:
             or not all(d[k] is v for d, k, v in recs[2])):
         if recs is not None:
             _release(recs[1])
-        recs = (_EPOCH[0], RecordTable(_release), _leaves(layer, []))
+        recs = (_EPOCH[0], RecordTable(_release), module_leaves(layer, []))
         object.__setattr__(layer, "_ink_records", recs)
     return recs[1]
 
@@ -145,49 +123,7 @@ def _usable(layer, h, conv_cache, kv_cache, pad_mask) -> bool:
 
 
 def _record(inputs: list, outputs: list):
-    """(handle, picked inputs, output refs): the graph from ``inputs`` to
-    ``outputs`` with the inputs it does not read left out. An output that
-    is an input is passed through. None where kq refuses the graph."""
-    import mlx_kquant as kq
-
-    ins = {id(a): i for i, a in enumerate(inputs)}
-    if len(ins) != len(inputs):
-        return None
-    outs: list = []
-    refs = []
-    for a in outputs:
-        if id(a) in ins:
-            refs.append((0, ins[id(a)]))
-            continue
-        j = next((j for j, o in enumerate(outs) if o is a), len(outs))
-        if j == len(outs):
-            outs.append(a)
-        refs.append((1, j))
-    # Direct replay needs the cache of KQ_* reads.
-    lever_cache_on()
-    try:
-        probe = kq.fuse_graph(inputs, outs)
-        used = kq.fused_info(probe)[2]
-        kq.fuse_release(probe)
-        pick = [i for i, u in enumerate(used) if u or i == 0]
-        # Barrier groups: fewer barriers than the walk's order, same bits.
-        handle = kq.fuse_graph([inputs[i] for i in pick], outs, direct=True,
-                               level=2)
-    except (ValueError, RuntimeError, TypeError):
-        return None
-    if (DIRECT_ONLY[0]
-            and kq.fused_direct_info(handle).get("state") == "refused"):
-        kq.fuse_release(handle)
-        return None
-    return handle, pick, refs
-
-
-def _replay(rec, inputs: list) -> list:
-    import mlx_kquant as kq
-
-    handle, pick, refs = rec
-    res = kq.fused_call(handle, [inputs[i] for i in pick])
-    return [(inputs if kind == 0 else res)[i] for kind, i in refs]
+    return record_graph(inputs, outputs, DIRECT_ONLY[0])
 
 
 def _windows(sink, n: int) -> list:
@@ -215,7 +151,7 @@ def visit(layer, h, ip, blocks, conv_cache, kv_cache, pad_mask, positions,
            tuple((a.shape, a.dtype) for a in a_in + cut))
     rec = table.get(key)
     if rec is None:
-        table[key] = "plain" if _has_lora(layer) else False
+        table[key] = "plain" if has_lora(layer) else False
         STATS["plain"] += 1
         return None
     if rec == "plain":
@@ -267,7 +203,7 @@ def visit(layer, h, ip, blocks, conv_cache, kv_cache, pad_mask, positions,
         return out
     _, _, ra, rb, n_pushed, att_key = rec
     STATS["replayed"] += 1
-    a = _replay(ra, a_in)
+    a = replay_graph(ra, a_in)
     q, k, v, r, sink, gate, c0, c1 = a[:8]
     conv_cache[0], conv_cache[1] = c0, c1
     if windows:
@@ -282,7 +218,7 @@ def visit(layer, h, ip, blocks, conv_cache, kv_cache, pad_mask, positions,
         return out
     b_in = [h, att, gate, *blocks, *msgs[3:], conv_cache[2], conv_cache[3],
             *cut]
-    b = _replay(rb, b_in)
+    b = replay_graph(rb, b_in)
     out, c2, c3 = b[:3]
     conv_cache[2], conv_cache[3] = c2, c3
     blocks.extend(b[3:3 + n_pushed])
