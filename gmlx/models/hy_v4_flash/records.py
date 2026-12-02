@@ -26,7 +26,6 @@ Off by default; ``GMLX_HY4_RECORDS=1`` turns it on.
 """
 
 import operator
-import weakref
 
 import mlx.core as mx
 
@@ -67,11 +66,11 @@ LEVEL = 1
 # Handles kq has replayed as Metal calls: checked once after their first
 # replay, for a refusal that comes then.
 _CHECKED: set = set()
-# The models holding records, for invalidate(block=True).
-_MODELS: list = []
 
 
 def enabled() -> bool:
+    """The switch: calls go to ``run``, which turns them back while
+    records are blocked."""
     if _ON[0] is None:
         on = env_bool("GMLX_HY4_RECORDS", False)
         if on:
@@ -79,24 +78,19 @@ def enabled() -> bool:
 
             on = hasattr(kq, "fuse_graph") and hasattr(kq, "env_cache")
         _ON[0] = on
-    return _ON[0] and not _BLOCKED[0]
+    return _ON[0]
 
 
 def invalidate(block: bool = False) -> None:
     """Drop every record: a module was replaced or wrapped (a LoRA
     install). ``block`` also turns records off for the process (weights
-    swapped around each layer call) and releases them now; otherwise a
-    model's records go at its next call."""
+    swapped around each layer call). A model's records go at its next
+    call, on the thread that runs it: a replay in flight on another
+    thread keeps its record. A call in progress builds the rest of its
+    walk plain."""
     _EPOCH[0] += 1
     if block:
         _BLOCKED[0] = True
-        for ref in _MODELS:
-            model = ref()
-            recs = None if model is None else vars(model).pop(
-                "_hy4_records", None)
-            if recs is not None:
-                _release(recs[1])
-        _MODELS.clear()
 
 
 def _max_handles() -> int:
@@ -164,9 +158,6 @@ def _table(model):
             or not _same(recs[2])):
         if recs is not None:
             _release(recs[1])
-        else:
-            _MODELS[:] = [r for r in _MODELS if r() is not None]
-            _MODELS.append(weakref.ref(model))
         dicts = [d for layer in layers for d in control_dicts(layer.mlp)]
         recs = (_EPOCH[0], RecordTable(_release), _leaves(layers), layers,
                 dicts)
@@ -220,7 +211,11 @@ def _refused(kq, segs: dict, name, rec) -> bool:
 def _segment(segs: dict, name, ins: list, build, epoch: int) -> list:
     """The outputs of segment ``name`` on ``ins``: its record's replay,
     else ``build(*ins)``, recorded where the layout has no record of it
-    yet and no invalidate came since the call began (``epoch``)."""
+    yet. Built alone once an invalidate came since the call began
+    (``epoch``)."""
+    if epoch != _EPOCH[0]:
+        STATS["built"] += 1
+        return build(*ins)
     rec = segs.get(name)
     if isinstance(rec, tuple):
         if rec[0] not in _CHECKED and DIRECT_ONLY[0]:
@@ -232,7 +227,7 @@ def _segment(segs: dict, name, ins: list, build, epoch: int) -> list:
         STATS["replayed"] += 1
         return replay_graph(rec, ins)
     outs = build(*ins)
-    if rec is None and epoch == _EPOCH[0]:
+    if rec is None:
         made = None
         if _HELD[0] < _max_handles():
             made = record_graph(ins, outs, DIRECT_ONLY[0], LEVEL)
@@ -250,7 +245,13 @@ def _segment(segs: dict, name, ins: list, build, epoch: int) -> list:
 def run(model, h, cache, rows, live):
     """The trunk's output (``HyV4FlashModel.run_layers``) for a call on
     the streams ``h`` through records, or None where the plain walk must
-    run; nothing is built then."""
+    run; nothing is built then. While records are blocked the model's
+    own go here, on the thread that runs it."""
+    if _BLOCKED[0]:
+        recs = vars(model).pop("_hy4_records", None)
+        if recs is not None:
+            _release(recs[1])
+        return None
     if (h.shape[0] != 1 or not MIN_ROWS <= h.shape[1] <= MAX_ROWS
             or model.training):
         return None

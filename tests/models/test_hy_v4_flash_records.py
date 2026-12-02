@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import gc
 import sys
+import threading
 
 import mlx.core as mx
 import mlx.nn as nn
@@ -95,7 +96,6 @@ def recs(monkeypatch):
     monkeypatch.setattr(records, "_ON", [False])
     monkeypatch.setattr(records, "_HELD", [0])
     monkeypatch.setattr(records, "_CHECKED", set())
-    monkeypatch.setattr(records, "_MODELS", [])
     monkeypatch.setattr(records, "STATS", dict.fromkeys(records.STATS, 0))
     monkeypatch.setattr(hm, "_VERIFY_LAYER_HOOK", None)
 
@@ -434,49 +434,121 @@ def test_with_a_lora_installed_the_steps_run_plain(recs):
         np.testing.assert_array_equal(p, g)
 
 
-def test_a_weight_swap_inside_a_call_frees_the_records_at_once(
-        recs, monkeypatch):
-    """Streamed experts swap a layer's weights inside its call
-    (feeder_common.swapped_weights), here in the call that records: the
-    records go at once, none is made after the swap, and the calls after
-    run plain."""
+def _swap_alone(monkeypatch):
+    """feeder_common.swapped_weights; the block it sets on the other
+    recorded models of the process undone with the test."""
     from gmlx.stream.feeder_common import swapped_weights
 
-    # The swap blocks the other recorded models of the process too.
     ink = sys.modules.get("gmlx.models.inkling2.records")
     if ink is not None:
         monkeypatch.setattr(ink, "_BLOCKED", [False])
     q4 = sys.modules.get("gmlx.models.qwen4_exp.model")
     if q4 is not None:
         monkeypatch.setattr(q4, "_VERIFY_BLOCKED", True)
+    return swapped_weights
+
+
+@pytest.mark.parametrize("at", [23, 26], ids=["recording", "replaying"])
+def test_a_weight_swap_inside_a_call_turns_the_records_off(
+        recs, monkeypatch, at):
+    """Streamed experts swap a layer's weights inside its call
+    (feeder_common.swapped_weights), here at layer 3 of the call that
+    records or of one that replays: the rest of that call is built, none
+    recorded or replayed, the model's next call releases its records, and
+    the calls after run plain."""
+    swapped_weights = _swap_alone(monkeypatch)
     ids = _ids(12, 35)
     seen = []
 
     def swap(i, h):
         if i == 3:
-            seen.append(recs.STATS["recorded"])
+            seen.append((recs.STATS["recorded"], recs.STATS["replayed"],
+                         recs._HELD[0]))
             with swapped_weights({}, {}):
-                seen.append(recs._HELD[0])
+                pass
         return h
 
     def run(on: bool):
         model = _model()
         recs.on(on)
         cache = _start(model, ids, 20)
-        logits = [_step(model, cache, ids, 20, 3)]
+        logits = [_step(model, cache, ids, a, 3) for a in range(20, at, 3)]
         hm._VERIFY_LAYER_HOOK = swap
-        logits.append(_step(model, cache, ids, 23, 3))
+        logits.append(_step(model, cache, ids, at, 3))
         hm._VERIFY_LAYER_HOOK = None
-        logits += [_step(model, cache, ids, a, 3) for a in (26, 29, 32)]
-        return logits, model
+        held = recs._HELD[0]
+        logits += [_step(model, cache, ids, a, 3)
+                   for a in range(at + 3, 33, 3)]
+        return logits, model, held
 
-    plain, _ = run(False)
+    plain, _, _ = run(False)
     recs._BLOCKED[0] = False
     seen.clear()
-    got, model = run(True)
-    made, held = seen
-    assert made > 0 and held == 0
-    assert recs.STATS["recorded"] == made and recs.STATS["replayed"] == 0
+    got, model, held = run(True)
+    [(recorded, replayed, at_swap)] = seen
+    assert recorded > 0 and (replayed > 0) == (at == 26)
+    assert recs.STATS["recorded"] == recorded
+    assert recs.STATS["replayed"] == replayed
+    assert held == at_swap > 0
     assert recs._HELD[0] == 0 and "_hy4_records" not in vars(model.model)
     for p, g in zip(plain, got):
+        np.testing.assert_array_equal(p, g)
+
+
+def test_a_swap_on_another_thread_leaves_a_replay_in_flight_alone(
+        recs, monkeypatch):
+    """A worker's swap blocks the records for the process while a model
+    on another thread has read a record and not yet replayed it: that
+    replay runs on its record, the rest of the call is built, and the
+    model's next call releases its records. The model runs on its own
+    thread, on the engine's thread-local stream, as a served one does."""
+    from gmlx._vendor.mlx_lm.generate import generation_stream
+
+    swapped_weights = _swap_alone(monkeypatch)
+    model = _model()
+    ids = _ids(13, 35)
+    recs.on(False)
+    plain = _decode(model, ids, 20, 3)[0]
+    recs.on(True)
+    real = records.replay_graph
+    pause = [False]
+    reached, swapped = threading.Event(), threading.Event()
+
+    def paused(rec, ins):
+        if pause[0]:
+            pause[0] = False
+            reached.set()
+            swapped.wait(60)
+        return real(rec, ins)
+
+    monkeypatch.setattr(records, "replay_graph", paused)
+    out: dict = {}
+
+    def work():
+        try:
+            with mx.stream(generation_stream):
+                cache = _start(model, ids, 20)
+                got = [_step(model, cache, ids, a, 3) for a in (20, 23, 26)]
+                out["before"] = (recs.STATS["replayed"], recs._HELD[0])
+                pause[0] = True
+                got.append(_step(model, cache, ids, 29, 3))
+                out["after"] = (recs.STATS["replayed"], recs._HELD[0])
+                got.append(_step(model, cache, ids, 32, 3))
+                out["logits"] = got
+        except Exception as e:  # noqa: BLE001 (the test reads it)
+            out["error"] = e
+            reached.set()
+
+    worker = threading.Thread(target=work)
+    worker.start()
+    assert reached.wait(60)
+    with swapped_weights({}, {}):
+        pass
+    swapped.set()
+    worker.join(60)
+    assert "error" not in out, out.get("error")
+    replayed, held = out["before"]
+    assert held > 0 and out["after"] == (replayed + 1, held)
+    assert recs._HELD[0] == 0 and "_hy4_records" not in vars(model.model)
+    for p, g in zip(plain, out["logits"]):
         np.testing.assert_array_equal(p, g)
