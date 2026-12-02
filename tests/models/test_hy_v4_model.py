@@ -311,9 +311,13 @@ def test_empty_value_slots_give_the_logits_and_keys_of_a_zero_column(
         assert x.shape == y.shape and np.array_equal(x, y)
 
 
-def test_an_apc_round_trip_decodes_as_the_cache_it_stored():
-    # The memory store clones the empty value slots; the restore decodes as
-    # the cache it stored, bit for bit. On the CPU, for exact fp32.
+@pytest.mark.parametrize("tier", ["memory", "disk"])
+def test_an_apc_round_trip_decodes_as_the_cache_it_stored(tmp_path, tier):
+    # The memory store clones the empty value slots and the disk store
+    # spills them to its metadata; the restore decodes as the cache it
+    # stored, bit for bit. On the CPU, for exact fp32.
+    from helpers import apc_disk_restore
+
     from gmlx._vendor.mlx_vlm import apc
     from gmlx.cache.apc_pooling import install_pooling_apc_support
 
@@ -326,14 +330,48 @@ def test_an_apc_round_trip_decodes_as_the_cache_it_stored():
         model = _model()
         cache = model.make_cache()
         mx.eval(model(mx.array([ids[:12]]), cache=cache))
-        memory = apc._clone_prompt_cache_for_apc(cache)
-        got, got_widths = _resume(model, memory, ids[12:])
+        restored = (apc._clone_prompt_cache_for_apc(cache) if tier == "memory"
+                    else apc_disk_restore(tmp_path, cache, ids[:12]))
+        got, got_widths = _resume(model, restored, ids[12:])
         want, widths = _resume(model, cache, ids[12:])
     finally:
         mx.set_default_device(prev)
     assert widths == {0} and got_widths == {0} and len(got) == len(want)
     for x, y in zip(got, want):
         assert x.shape == y.shape and np.array_equal(x, y)
+
+
+@pytest.mark.parametrize("module,qualname", [
+    ("collections", "OrderedDict"),
+    ("gmlx.models.hy_v4.model", "ModelArgs"),
+])
+def test_a_disk_shard_naming_another_class_is_a_miss(tmp_path, module,
+                                                      qualname):
+    # A shard names the class each entry loads as. One that names a class
+    # outside gmlx, or a gmlx class that is not a cache, loads nothing.
+    from helpers import apc_disk_restore
+
+    from gmlx.cache.apc_pooling import install_pooling_apc_support
+
+    install_pooling_apc_support()
+
+    def rename(prefix, metadata):
+        if metadata.get(f"{prefix}_qualname") == "HyV4KVCache":
+            metadata[f"{prefix}_module"] = module
+            metadata[f"{prefix}_qualname"] = qualname
+
+    prev = mx.default_device()
+    mx.set_default_device(mx.cpu)
+    try:
+        mx.random.seed(3)
+        model = _model()
+        cache = model.make_cache()
+        mx.eval(model(mx.array([[1, 2, 3, 4, 5]]), cache=cache))
+        assert apc_disk_restore(tmp_path / "a", cache, [1, 2, 3, 4, 5])
+        assert apc_disk_restore(tmp_path / "b", cache, [1, 2, 3, 4, 5],
+                                rename) is None
+    finally:
+        mx.set_default_device(prev)
 
 
 def test_a_second_request_joins_the_decode_batch_and_both_decode_as_alone(

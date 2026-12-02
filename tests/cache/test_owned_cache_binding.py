@@ -257,12 +257,26 @@ def test_the_checkpoint_resolver_takes_every_spelling_of_an_owned_class():
     assert _no_stock_modules()
 
 
+def test_the_checkpoint_resolver_takes_a_model_cache_class():
+    """A model's own cache class, which lives in its model module."""
+    resolve = _mod("gmlx._vendor.mlx_vlm.apc")._resolve_checkpoint_class
+    hy4 = _mod("gmlx.models.hy_v4.model")
+    flash = _mod("gmlx.models.hy_v4_flash.model")
+    assert resolve(hy4.__name__, "HyV4KVCache") is hy4.HyV4KVCache
+    assert resolve(flash.__name__, "HyV4FlashKVCache") is flash.HyV4FlashKVCache
+    assert _no_stock_modules()
+
+
 def test_the_checkpoint_resolver_refuses_the_rest():
+    """A shard names the class it loads: nothing but a gmlx cache class."""
     resolve = _mod("gmlx._vendor.mlx_vlm.apc")._resolve_checkpoint_class
     assert resolve(KV, "create_causal_mask") is None
     assert resolve(KV, "f.<locals>.C") is None
-    assert resolve("gmlx.cache.kvarn_cache", "KVarNKVCache") is None
+    assert resolve("collections", "OrderedDict") is None
     assert resolve("gmlx.cache.kv_policy", "KvQuantPolicy") is None
+    assert resolve("gmlx.models.hy_v4.model", "ModelArgs") is None
+    assert resolve("gmlx._vendor.mlx_vlm.apc", "DiskBlockStore") is None
+    assert resolve("gmlx.serve.memory", "GIB") is None
     assert resolve(_stock(LM_CACHE_PATH), "KVCache") is None
     assert resolve(_stock("gmlx._vendor.mlx_vlm.no_such_module"), "C") is None
     assert resolve("gmlx._vendor", "C") is None

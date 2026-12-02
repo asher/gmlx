@@ -957,6 +957,11 @@ def _decode_checkpoint_tree(structure: dict, load_array) -> Any:
 _COPY_PREFIX = "gmlx._vendor.mlx_vlm."
 _STOCK_PREFIX = "mlx_vlm."  # gmlx: stock-name
 _OWNED_CACHE_MODULE = "gmlx.cache.kv_cache"
+# gmlx: a model's own cache class (HyV4KVCache) lives in its model module,
+# so the resolver also reads the modules under gmlx.cache and gmlx.models.
+# A shard names the class it loads, so only a subclass of the cache base
+# loads from one.
+_GMLX_CACHE_PREFIXES = ("gmlx.cache.", "gmlx.models.")
 
 
 def _resolve_checkpoint_class(module_name: str, qualname: str) -> Optional[type]:
@@ -964,16 +969,22 @@ def _resolve_checkpoint_class(module_name: str, qualname: str) -> Optional[type]
     if module_name.startswith(_STOCK_PREFIX):
         module_name = _COPY_PREFIX + module_name[len(_STOCK_PREFIX):]
     if not (
-        module_name == _OWNED_CACHE_MODULE or module_name.startswith(_COPY_PREFIX)
+        module_name == _OWNED_CACHE_MODULE
+        or module_name.startswith(_COPY_PREFIX)
+        or module_name.startswith(_GMLX_CACHE_PREFIXES)
     ) or "<locals>" in qualname:
         return None
     try:
         value: Any = importlib.import_module(module_name)
         for part in qualname.split("."):
             value = getattr(value, part)
-        return value if isinstance(value, type) else None
     except (ImportError, AttributeError):
         return None
+    from .models.cache import _BaseCache
+
+    if isinstance(value, type) and issubclass(value, _BaseCache):
+        return value
+    return None
 
 
 def _safetensors_dtype_info(dtype: str):

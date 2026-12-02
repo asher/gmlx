@@ -754,11 +754,14 @@ def test_a_cancelled_request_hands_its_turn_to_the_one_waiting(monkeypatch):
     assert len(cut_a) < 6 and got_b == alone_b and widest == 1
 
 
-def test_an_apc_restore_decodes_as_the_cache_it_stored():
-    # The memory store's clone of the indexer pools keeps their disjoint
+@pytest.mark.parametrize("tier", ["memory", "disk"])
+def test_an_apc_restore_decodes_as_the_cache_it_stored(tmp_path, tier):
+    # Either store's restore of the indexer pools keeps their disjoint
     # windows (no lookback); a suffix chunk and steps past the selection
     # width then give the logits and caches of the cache it stored, bit
     # for bit.
+    from helpers import apc_disk_restore
+
     from gmlx._vendor.mlx_vlm import apc
     from gmlx.cache.apc_pooling import install_pooling_apc_support
 
@@ -767,7 +770,8 @@ def test_an_apc_restore_decodes_as_the_cache_it_stored():
     model = _model()
     cache = model.make_cache()
     mx.eval(model(mx.array([ids[:12]]), cache))
-    memory = apc._clone_prompt_cache_for_apc(cache)
+    memory = (apc._clone_prompt_cache_for_apc(cache) if tier == "memory"
+              else apc_disk_restore(tmp_path, cache, ids[:12]))
     pools = [split_cache(c)[1] for c in memory]
     assert any(p is not None for p in pools)
     assert all(p.lookback is False for p in pools if p is not None)

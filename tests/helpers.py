@@ -235,3 +235,33 @@ def require_arch(gguf_index: dict, arch: str) -> str:
     if not paths:
         pytest.skip(f"no {arch!r} GGUF under KQUANT_TEST_GGUF_DIR (have: {sorted(gguf_index)})")
     return paths[0]
+
+
+def apc_disk_restore(tmp_path, prompt_cache, token_ids, edit=None):
+    """Write ``prompt_cache`` to an APC disk shard and load it back: the
+    restored caches, or None when the store misses. ``edit(prefix,
+    metadata)`` changes each entry's metadata as it is written."""
+    from gmlx._vendor.mlx_vlm import apc
+
+    store = apc.DiskBlockStore(tmp_path, namespace="t")
+    if edit is not None:
+        snap = store._snapshot_exact_cache_entry
+
+        def edited(c, prefix, arrays, metadata):
+            ok = snap(c, prefix, arrays, metadata)
+            edit(prefix, metadata)
+            return ok
+
+        store._snapshot_exact_cache_entry = edited
+    try:
+        store._write_exact_cache_snapshot(
+            store.dir / f"exact_{9:032x}{store.SUFFIX}",
+            apc._DiskExactCacheSnapshot(
+                cache_hash=9, token_ids=tuple(token_ids), extra_hash=0,
+                prompt_cache=prompt_cache))
+        loaded = store.load_exact_cache(9)
+    finally:
+        stop = getattr(store, "close", None) or getattr(store, "stop", None)
+        if callable(stop):
+            stop()
+    return None if loaded is None else loaded[2]
