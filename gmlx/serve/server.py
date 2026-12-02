@@ -3505,7 +3505,8 @@ def _serve(cfg: ServerCfg, a, reload_fn) -> int:
         install_ignore_eos()
         print("[server] ignore-eos: decode runs to max_tokens (EOS suppressed)")
 
-    import uvicorn
+    # Imported ahead of the freeze, so its modules are frozen with the rest.
+    import uvicorn  # noqa: F401
 
     _freeze_startup_heap()
     # The service loads start after the freeze, so no service model is
@@ -3628,19 +3629,32 @@ def _serve(cfg: ServerCfg, a, reload_fn) -> int:
     prepare_session_sockets(host, port)
 
     loop = "uvloop" if _has_uvloop() else "auto"
-    uvicorn.run("gmlx._vendor.mlx_vlm.server:app", host=host, port=port, workers=1,
-                server_header=False, loop=loop,
-                # The host guard of a loopback bind reads the socket peer,
-                # which X-Forwarded-For from a local proxy must not replace.
-                proxy_headers=host not in _LOOPBACK,
-                # log_level re-levels uvicorn's own loggers after the
-                # dictConfig; the config itself carries the level to the
-                # gmlx/mlx_vlm loggers, so the flag governs the whole server
-                # while the timestamped formatters and noise filters stay.
-                log_level=getattr(a, "log_level", None),
-                log_config=patches.uvicorn_log_config(
-                    getattr(a, "log_level", None)))
+    _serve_uvicorn("gmlx._vendor.mlx_vlm.server:app", host=host, port=port,
+                   workers=1, server_header=False, loop=loop,
+                   # The host guard of a loopback bind reads the socket peer,
+                   # which X-Forwarded-For from a local proxy must not replace.
+                   proxy_headers=host not in _LOOPBACK,
+                   # log_level re-levels uvicorn's own loggers after the
+                   # dictConfig; the config itself carries the level to the
+                   # gmlx/mlx_vlm loggers, so the flag governs the whole
+                   # server while the timestamped formatters and noise
+                   # filters stay.
+                   log_level=getattr(a, "log_level", None),
+                   log_config=patches.uvicorn_log_config(
+                       getattr(a, "log_level", None)))
     return 0
+
+
+def _serve_uvicorn(app, **kwargs) -> None:
+    """uvicorn.run, with a stop's SIGTERM (gmlx serve stop) exiting through
+    atexit as Ctrl-C does, so the workers stop and the caches flush before
+    the exit (gmlx.serve.exit_join.exit_on_sigterm)."""
+    import uvicorn
+
+    from .exit_join import exit_on_sigterm
+
+    exit_on_sigterm()
+    uvicorn.run(app, **kwargs)
 
 
 def _print_models(models: dict) -> None:

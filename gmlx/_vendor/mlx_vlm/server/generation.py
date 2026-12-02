@@ -1086,11 +1086,13 @@ class ResponseGenerator:
         self._thread.start()
         # gmlx: the worker ends before the interpreter finalizes, or MLX's
         # per-thread compile cache crashes the exit (gmlx.serve.exit_join).
-        # Its shutdown in _run then runs at every exit, not only on unload:
-        # the held prompt cache stores (block copies into the APC pool) and
-        # the APC close, which with a disk tier drains the disk writer's
-        # queue, so blocks queued for disk are written before the exit, and
-        # without one does nothing.
+        # Its shutdown in _run then runs at every exit that runs atexit
+        # (Ctrl-C, and gmlx serve stop's SIGTERM; not a SIGKILL), not only
+        # on unload: the held prompt cache stores (block copies into the APC
+        # pool) and the APC close, which with a disk tier drains the disk
+        # writer's queue, so blocks queued for disk are written before the
+        # exit, and without one does nothing. A worker still busy when the
+        # join times out is left behind, and the exit can cut those short.
         from gmlx.serve.exit_join import stop_at_exit
 
         stop_at_exit(self.stop_and_join)
@@ -1108,7 +1110,13 @@ class ResponseGenerator:
         self.requests.put(None)
         self._thread.join(timeout=timeout)
         if self._thread.is_alive():
+            from gmlx.serve.exit_join import exiting
+
+            # gmlx: at exit the process does not wait for the worker.
             logger.warning(
+                "%s not joined after %g s at exit; exiting without it, so "
+                "its prompt cache stores and APC disk writes may not "
+                "finish." if exiting() else
                 "%s still draining in-flight requests after %g s; "
                 "letting it finish in the background.",
                 self._thread.name,
@@ -2046,6 +2054,11 @@ class ResponseGenerator:
             logger.exception("Error loading model in generation thread: %s", e)
             return
 
+        # gmlx: the load registered its own exit hooks (a stream's feeder
+        # and prefetcher closes); stopping this worker comes before them.
+        from gmlx.serve.exit_join import run_first
+
+        run_first()
         self._ready.set()
 
         # Diffusion models cannot run through the AR batch generator.

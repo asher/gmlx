@@ -56,6 +56,10 @@ adhere to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 - Unloading a Qwen3.8-Flash-Next or Inkling-2-Mini model frees its recorded
   layer graphs, which kept the model's weights in memory.
+- A server no longer crashes (SIGSEGV) after a clean shutdown, which Hy4-flash
+  with its DFly2 drafter did on about one stop in three.
+- `gmlx serve stop` writes the prompt cache blocks queued for disk before the
+  server exits, as Ctrl-C does, where it dropped them.
 
 ## [0.5.8] - 2026-11-25
 

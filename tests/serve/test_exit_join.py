@@ -1,16 +1,20 @@
 """The serve worker is stopped and joined at interpreter exit, ahead of the
 finalization: a thread that ran a compiled MLX function and is still alive
-then crashes the exit when it ends (docs/upstream-defects.md). No model is
-loaded."""
+then crashes the exit when it ends (docs/upstream-defects.md). A stop's
+SIGTERM exits through atexit. No model is loaded."""
 
 from __future__ import annotations
 
 import gc
 import importlib
 import logging
+import os
 import signal
+import subprocess
+import sys
 import threading
 import time
+from pathlib import Path
 
 import mlx.core as mx
 import pytest
@@ -20,15 +24,21 @@ from gmlx.serve import exit_join
 pytest.importorskip("gmlx._vendor.mlx_vlm")
 
 _GEN = importlib.import_module("gmlx._vendor.mlx_vlm.server.generation")
+ROOT = str(Path(__file__).resolve().parents[2])
 
 
 @pytest.fixture
 def hooks(monkeypatch):
-    """The exit hooks registered, in place of atexit's."""
+    """The exit hooks registered, in place of atexit's, in order."""
     seen = []
     monkeypatch.setattr(exit_join.atexit, "register", seen.append)
+    monkeypatch.setattr(
+        exit_join.atexit, "unregister",
+        lambda fn: seen.__setitem__(slice(None),
+                                    [h for h in seen if h is not fn]))
     monkeypatch.setattr(exit_join, "_stops", [])
     monkeypatch.setattr(exit_join, "_hooked", False)
+    monkeypatch.setattr(exit_join, "_exiting", False)
     return seen
 
 
@@ -72,7 +82,7 @@ def test_a_stuck_worker_is_logged_and_a_second_ctrl_c_ends_the_join(
             "gmlx-generation model still draining in-flight requests after "
             "0.1 s; letting it finish in the background."]
         later = []
-        exit_join.stop_at_exit(lambda: later.append(1))
+        exit_join.stop_at_exit(lambda timeout: later.append(1))
         threading.Timer(0.3, signal.pthread_kill,
                         (threading.main_thread().ident, signal.SIGINT)).start()
         t0 = time.monotonic()
@@ -85,6 +95,41 @@ def test_a_stuck_worker_is_logged_and_a_second_ctrl_c_ends_the_join(
         rg._thread.join(5)
 
 
+def test_the_exit_joins_end_at_their_total_and_name_each_worker_left(
+        monkeypatch, hooks, caplog):
+    # Workers stuck in a request: each gets its join or what is left of
+    # the exit's total, none once that is spent, and each one not joined
+    # is logged by name, so a stop's exit ends before serve stop's SIGKILL.
+    monkeypatch.setattr(exit_join, "_JOIN_S", 0.4)
+    monkeypatch.setattr(exit_join, "_EXIT_JOIN_S", 0.6)
+    release = threading.Event()
+    monkeypatch.setattr(_GEN.ResponseGenerator, "_run",
+                        lambda self: release.wait(30))
+    gens = [_GEN.ResponseGenerator(f"m{i}") for i in range(3)]
+    try:
+        assert hooks == [exit_join._stop_all]
+        t0 = time.monotonic()
+        with caplog.at_level(logging.WARNING):
+            hooks[0]()
+        took = time.monotonic() - t0
+        assert 0.55 <= took < 0.95, took
+        msgs = [r.getMessage() for r in caplog.records
+                if r.name == _GEN.logger.name]
+        assert len(msgs) == 3, msgs
+        tail = (" s at exit; exiting without it, so its prompt cache stores "
+                "and APC disk writes may not finish.")
+        waits = []
+        for i, m in enumerate(msgs):
+            head = f"gmlx-generation m{i} not joined after "
+            assert m.startswith(head) and m.endswith(tail), m
+            waits.append(float(m[len(head):-len(tail)]))
+        assert waits[0] == 0.4 and 0 < waits[1] <= 0.2 and waits[2] < 0.01
+    finally:
+        release.set()
+        for g in gens:
+            g._thread.join(5)
+
+
 def test_the_exit_hook_stops_each_live_worker_once(hooks):
     calls = []
 
@@ -92,15 +137,100 @@ def test_the_exit_hook_stops_each_live_worker_once(hooks):
         def __init__(self, name):
             self.name = name
 
-        def stop(self):
+        def stop(self, timeout):
             calls.append(self.name)
 
-    kept, dropped = Worker("kept"), Worker("dropped")
+    kept, dropped, late = Worker("kept"), Worker("dropped"), Worker("late")
     exit_join.stop_at_exit(kept.stop)
     exit_join.stop_at_exit(dropped.stop)
     del dropped
     gc.collect()
+    # A registration drops the references of workers gone since.
+    exit_join.stop_at_exit(late.stop)
+    assert len(exit_join._stops) == 2
     assert hooks == [exit_join._stop_all]
     hooks[0]()
     hooks[0]()
-    assert calls == ["kept"]
+    assert calls == ["kept", "late"]
+
+
+def test_a_ready_worker_stops_before_the_hooks_its_load_registered(
+        monkeypatch, hooks):
+    # A stream's load registers exit hooks of its own (the feeder's and the
+    # prefetcher's closes). atexit runs the last registered first, so once
+    # the load is done the worker's stop moves behind them, or they would
+    # close under a worker still running.
+    def feeder_close():
+        pass
+
+    # A real load outlasts the constructor, which registers the stop.
+    built = threading.Event()
+
+    def load(self):
+        assert built.wait(10)
+        exit_join.atexit.register(feeder_close)
+
+    monkeypatch.setattr(_GEN.ResponseGenerator, "_initialize_model", load)
+    monkeypatch.setattr(_GEN, "is_diffusion_model", lambda model: True)
+    monkeypatch.setattr(_GEN.ResponseGenerator, "_run_diffusion",
+                        lambda self: None)
+    rg = _GEN.ResponseGenerator("model")
+    built.set()
+    try:
+        assert rg._ready.wait(10)
+        rg._thread.join(10)
+        assert hooks == [feeder_close, exit_join._stop_all]
+    finally:
+        rg.stop_and_join(timeout=5)
+
+
+_SIGTERM_CHILD = """\
+import atexit
+import sys
+from pathlib import Path
+
+from gmlx.serve.server import _serve_uvicorn
+
+out = Path(sys.argv[1])
+atexit.register(lambda: (out / "atexit").write_text("ran"))
+
+
+async def app(scope, receive, send):
+    while True:
+        msg = await receive()
+        if msg["type"] == "lifespan.startup":
+            (out / "ready").write_text("")
+            await send({"type": "lifespan.startup.complete"})
+        elif msg["type"] == "lifespan.shutdown":
+            await send({"type": "lifespan.shutdown.complete"})
+            return
+
+
+_serve_uvicorn(app, host="127.0.0.1", port=0, log_level="warning")
+"""
+
+
+def test_a_sigterm_stop_exits_through_atexit(tmp_path):
+    # gmlx serve stop sends SIGTERM. uvicorn shuts down, then raises the
+    # signal again under the handler it found: the serve's must exit
+    # through atexit (the workers' stops, the cache flushes), where the
+    # default handler would end the process before it.
+    env = dict(os.environ)
+    env["PYTHONPATH"] = ROOT + os.pathsep + env.get("PYTHONPATH", "")
+    proc = subprocess.Popen(
+        [sys.executable, "-c", _SIGTERM_CHILD, str(tmp_path)], env=env,
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    try:
+        deadline = time.monotonic() + 30
+        while not (tmp_path / "ready").exists():
+            assert proc.poll() is None, proc.communicate()[1].decode()[-800:]
+            assert time.monotonic() < deadline
+            time.sleep(0.05)
+        proc.send_signal(signal.SIGTERM)
+        _, err = proc.communicate(timeout=30)
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait()
+    assert proc.returncode == 128 + signal.SIGTERM, err.decode()[-800:]
+    assert (tmp_path / "atexit").read_text() == "ran"

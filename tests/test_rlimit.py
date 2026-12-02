@@ -33,7 +33,7 @@ def test_the_server_raises_its_limit_before_it_serves():
     lines = {ast.unparse(n.func): n.lineno for n in ast.walk(tree)
              if isinstance(n, ast.Call)}
     assert "raise_nofile_limit" in lines
-    assert lines["raise_nofile_limit"] < lines["uvicorn.run"]
+    assert lines["raise_nofile_limit"] < lines["_serve_uvicorn"]
 
 
 def test_the_limit_in_effect_is_returned_and_a_low_one_warns():

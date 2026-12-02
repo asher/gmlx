@@ -2470,8 +2470,9 @@ def _stub_serving_stack(monkeypatch):
     """Stub every install/registration _serve performs, plus uvicorn.run, so the
     policy logic runs without touching mlx-vlm state or binding a port.
     Returns the call-recorder dict; ``calls["order"]`` lists the patch
-    install, the heap freeze, the signal handler and the preload in the
-    order they ran. The freeze is stubbed so no test freezes its heap."""
+    install, the heap freeze, the SIGHUP handler, the preload and the
+    SIGTERM handler in the order they ran. The freeze is stubbed so no test
+    freezes its heap."""
     import signal
 
     import uvicorn
@@ -2502,9 +2503,17 @@ def _stub_serving_stack(monkeypatch):
                          calls.__setitem__("preload_retain", retain)))
     monkeypatch.setattr(uvicorn, "run",
                         lambda *a, **kw: calls.__setitem__("uvicorn", kw))
-    monkeypatch.setattr(signal, "signal",
-                        lambda num, fn: (order.append("signal"),
-                                         calls.__setitem__("signal", (num, fn))))
+    sigterm = signal.SIGTERM
+
+    def on_signal(num, fn):
+        if num == sigterm:
+            order.append("sigterm")
+            calls["sigterm"] = fn
+        else:
+            order.append("signal")
+            calls["signal"] = (num, fn)
+
+    monkeypatch.setattr(signal, "signal", on_signal)
     # The boot stamp writes the runfile of the port, which can be the
     # runfile of a real server on 127.0.0.1:8080.
     import gmlx.serve.lifecycle as lifecycle_mod
@@ -2526,7 +2535,8 @@ def test_serve_freezes_the_startup_heap_before_any_load(monkeypatch):
     monkeypatch.setattr(srv, "_warm_service_models",
                         lambda cfg: order.append("warm"))
     assert srv._serve(_one_model_cfg(), _ns(), lambda: {}) == 0
-    assert order == ["patches", "freeze", "warm", "signal", "preload_warm"]
+    assert order == ["patches", "freeze", "warm", "signal", "preload_warm",
+                     "sigterm"]
 
 
 def test_serve_warms_the_services_after_the_freeze_with_no_preload(
@@ -2549,7 +2559,7 @@ def test_serve_warms_the_services_after_the_freeze_with_no_preload(
     assert srv._serve(cfg, _ns(), None) == 0
     assert "preload_warm" not in calls
     assert order == ["patches", "freeze", "warm", ("prewarm", str(folder)),
-                     "signal"]
+                     "signal", "sigterm"]
 
 
 def test_a_cycle_made_after_the_startup_freeze_is_collected(frozen_startup_heap):

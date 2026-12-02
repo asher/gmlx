@@ -277,7 +277,7 @@ def test_overlapping_marks_put_the_hook_back(monkeypatch):
 
 
 def _behind_run(monkeypatch, behind, floor, sampled, real, clear=None,
-                settle=False):
+                settle=None):
     """Counted DFly2 rounds on the tiny Hy4-flash target behind a verify in
     one submission, the next block one buffer (``behind``) or cut into the
     stock buffers. ``real`` is cb_phase.one_buffer as imported, which the
@@ -287,10 +287,13 @@ def _behind_run(monkeypatch, behind, floor, sampled, real, clear=None,
     rounds with the clear a served prompt's last chunk leaves for the GPU's
     next work (gmlx.gen.deferred_clear) pending, and notes
     each round's clear booking and each clear in order: ("book", due, held,
-    the cache bytes with the GPU idle) and ("end", held after) around a
-    booking, ("clear", the cache bytes before it) for a clear. ``settle``:
-    after the first round's booking, another request's prefill chunk runs
-    the deferred clear (gmlx.gen.deferred_clear.run). Returns the tokens,
+    the cache bytes with the GPU idle, active plus cache bytes) and ("end",
+    held after) around a booking, ("clear", the cache bytes before it,
+    active plus cache bytes) for a clear. ``settle``: "run", after the
+    first round's booking another request's prefill chunk runs the
+    deferred clear (gmlx.gen.deferred_clear.run); "settled", after the
+    second due booking other code clears the cache and settles it
+    (deferred_clear.settled), with no clear noted. Returns the tokens,
     the drafter's lengths, the target's cache states, the round counters,
     those caps and those notes."""
     import contextlib
@@ -325,15 +328,22 @@ def _behind_run(monkeypatch, behind, floor, sampled, real, clear=None,
     if clear is not None:
         book, clear_now = sp._book_clear, dc.clear_now
 
+        def held_bytes():
+            return mx.get_active_memory() + mx.get_cache_memory()
+
         def book_spy(held, due):
             mx.synchronize(sp.generation_stream)
             mx.synchronize()
             notes.append(("book", due, held is not None,
-                          mx.get_cache_memory()))
+                          mx.get_cache_memory(), held_bytes()))
             out = book(held, due)
             notes.append(("end", out is not None))
-            if settle and sum(n[0] == "end" for n in notes) == 1:
+            if settle == "run" and sum(n[0] == "end" for n in notes) == 1:
                 dc.run()
+            elif settle == "settled" and due and sum(
+                    n[0] == "book" and n[1] for n in notes) == 2:
+                mx.clear_cache()
+                dc.settled()
             return out
 
         monkeypatch.setattr(sp, "_CLEAR_TOKENS", 8)
@@ -341,7 +351,8 @@ def _behind_run(monkeypatch, behind, floor, sampled, real, clear=None,
         monkeypatch.setattr(sp, "_KEEP_BUFFERS", False)
         monkeypatch.setattr(sp, "_book_clear", book_spy)
         monkeypatch.setattr(dc, "clear_now", lambda: (
-            notes.append(("clear", mx.get_cache_memory())), clear_now()))
+            notes.append(("clear", mx.get_cache_memory(), held_bytes())),
+            clear_now()))
     lm = _lm(seed=GREEDY_SEED)
     assert vs.enabled(lm, True)                 # the drafter asks for it
     drafter = _drafter(lm.args)
@@ -438,24 +449,25 @@ def test_a_clear_in_flight_keeps_the_count_and_the_cache_bound(
     the end of the request; the first round's, which settles the clear the
     prefill left, too. The same rounds book a clear as with the clear
     at the round's end, the run clears as often, tokens and cache states are
-    the same, and the allocator's cache never holds more than its peak with
-    the clear at the round's end plus one round's working set."""
+    the same, and neither the allocator's cache nor the memory in use plus
+    the cache passes its peak with the clear at the round's end plus one
+    round's working set."""
+    import gc
+
     import numpy as np
 
     from gmlx.serve import cb_phase
 
     real = cb_phase.one_buffer
-    mx.reset_peak_memory()
+    gc.collect()
     toks, acc, lens, want, _, _, at_end = _behind_run(
         monkeypatch, behind, 0.05, sampled, real, clear=False)
-    peak_at_end = mx.get_peak_memory()
     # The second run spies on the stock booking and clear, not on the
-    # first run's spies.
+    # first run's spies, and starts with the first run's arrays freed.
     monkeypatch.undo()
-    mx.reset_peak_memory()
+    gc.collect()
     toks2, acc2, lens2, got, stats, _, in_flight = _behind_run(
         monkeypatch, behind, 0.05, sampled, real, clear=True)
-    peak_in_flight = mx.get_peak_memory()
     # At a row floor of 0.05 some cuts miss: those verifies are rebuilt
     # under the marks between the clear's spots.
     assert stats["cut_miss"] > 0
@@ -493,37 +505,52 @@ def test_a_clear_in_flight_keeps_the_count_and_the_cache_bound(
     # One round's working set: with the clear at the round's end, the round
     # after a due one starts from an empty cache, so its booking reads the
     # buffers that round freed.
-    def peak(notes):
-        return max(n[-1] for n in notes if n[0] in ("book", "clear"))
+    def peak(notes, at):
+        return max(n[at] for n in notes if n[0] in ("book", "clear"))
 
     work = max(a[i + 1]["cache"] for i in range(len(a) - 1) if a[i]["due"])
     assert work > 0
-    assert peak(in_flight) <= peak(at_end) + work, (
-        peak(in_flight), peak(at_end), work)
-    # MLX's peak of memory in use over each run, with the same bound.
-    assert peak_in_flight <= peak_at_end + work, (
-        peak_in_flight, peak_at_end, work)
+    assert peak(in_flight, -2) <= peak(at_end, -2) + work, (
+        peak(in_flight, -2), peak(at_end, -2), work)
+    # The memory in use plus the cache at the same points, with the same
+    # bound (MLX's own peak leaves the cache out).
+    assert peak(in_flight, -1) <= peak(at_end, -1) + work, (
+        peak(in_flight, -1), peak(at_end, -1), work)
 
 
+@pytest.mark.parametrize("settle", ["run", "settled"])
 @pytest.mark.parametrize("behind", [False, True])
 def test_a_held_clear_another_prefill_settled_is_dropped(monkeypatch,
-                                                         behind):
-    """GMLX_SPEC_CLEAR_IN_FLIGHT: when another request's prefill chunk runs
-    the deferred clear between the first round's booking and the second
-    round, that clear settles the one the first round held, and the second
-    round does not clear again. The run clears as often as with the clear
-    at the round's end, where the first round settled it already."""
+                                                         behind, settle):
+    """GMLX_SPEC_CLEAR_IN_FLIGHT: a clear that runs after a round's booking
+    and before the round after it settles the one the round held, and the
+    next round does not clear again. "run": another request's prefill chunk
+    runs the deferred clear after the first round's booking, and the run
+    clears as often as with the clear at the round's end, where the first
+    round settled it already. "settled": other code clears the cache and
+    settles it (deferred_clear.settled) after the second due booking, a
+    clear the notes do not count, so the run clears once less than with
+    the clear at the round's end."""
     from gmlx.serve import cb_phase
 
     real = cb_phase.one_buffer
     *_, at_end = _behind_run(monkeypatch, behind, 0.0, False, real,
-                             clear=False, settle=True)
+                             clear=False, settle=settle)
     monkeypatch.undo()
     *_, in_flight = _behind_run(monkeypatch, behind, 0.0, False, real,
-                                clear=True, settle=True)
+                                clear=True, settle=settle)
     _, a = _clear_rounds(at_end)
     _, b = _clear_rounds(in_flight)
-    assert a[0]["inside"] == 1 and not a[0]["after"]
-    assert b[0]["out"] and b[0]["after"] == 1 and not b[1]["held"]
-    assert (sum(r["inside"] + r["after"] for r in b)
-            == sum(r["inside"] + r["after"] for r in a))
+    total_a = sum(r["inside"] + r["after"] for r in a)
+    total_b = sum(r["inside"] + r["after"] for r in b)
+    if settle == "run":
+        assert a[0]["inside"] == 1 and not a[0]["after"]
+        assert b[0]["out"] and b[0]["after"] == 1 and not b[1]["held"]
+        assert total_b == total_a
+        return
+    k = [i for i, r in enumerate(b) if r["due"]][1]
+    assert [r["due"] for r in b] == [r["due"] for r in a]
+    assert a[k]["inside"] == 1 and not a[k]["after"]
+    assert b[k]["out"] and not b[k]["after"]
+    assert k + 1 == len(b) or not b[k + 1]["held"]
+    assert total_b == total_a - 1
