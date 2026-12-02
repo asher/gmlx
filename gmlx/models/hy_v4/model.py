@@ -433,6 +433,48 @@ class IndependentHyperConnection(nn.Module):
                + post[..., None] * y.astype(mx.float32)[..., None, :])
         return out.astype(residual.dtype)
 
+    def expand_head(self, y: mx.array, residual: mx.array, post: mx.array,
+                    head: HyperHead, norm: nn.RMSNorm) -> mx.array:
+        """``norm(head(self.expand(y, residual, post)))``: the trunk's last
+        expand, then the head's mix of the streams and the final norm. The
+        head's mix is a collapse with no post gate, so where the kernels
+        apply it is ``expand_pre_norm``'s dispatches with the head's mix
+        padded to 2*hc rows, and the norm folds into the collapse's
+        rounding as there (not the ops' bits). GMLX_HY4_HEAD_KERNEL=0
+        takes the ops."""
+        w = norm.weight
+        if (not self.training and not head.training
+                and y.dtype == residual.dtype == w.dtype
+                and head.hc_mult == self.hc_mult
+                and head.norm_eps == norm.eps
+                and env_bool("GMLX_HY4_HEAD_KERNEL", True)
+                and ihc_kernels.eligible(residual, head.hc_mult, head.fn)):
+            fn_t, scale, base = _head_mix(head)
+            return ihc_kernels.expand_front_collapse(
+                y, residual, post, fn_t, scale, base, w, head.hc_eps,
+                head.norm_eps, 1.0)[1]
+        return norm(head(self.expand(y, residual, post)))
+
+
+def _head_mix(head: HyperHead):
+    """The head's mix as the iHC kernels read it: ``fn`` [hc, hc*D] with
+    hc rows of zeros below, transposed, and ``scale`` and ``base`` padded
+    to match. The padded post gates come out unread. Built once and kept
+    while ``fn`` is the same array."""
+    got = vars(head).get("_ihc_mix")
+    if got is None or got[0] is not head.fn:
+        hc = head.hc_mult
+        fn_t = mx.contiguous(
+            mx.concatenate([head.fn, mx.zeros_like(head.fn)]).T)
+        scale = mx.concatenate([head.scale.reshape(-1)[:1].astype(
+            mx.float32), mx.ones((1,), dtype=mx.float32)])
+        base = mx.concatenate([head.base.astype(mx.float32),
+                               mx.zeros((hc,), dtype=mx.float32)])
+        mx.eval(fn_t, scale, base)
+        got = (head.fn, fn_t, scale, base)
+        object.__setattr__(head, "_ihc_mix", got)
+    return got[1:]
+
 
 # Rows up to which the indexer's float32 weights projection runs as one
 # matrix-vector product a row, joined, as it does at one row: the same bits

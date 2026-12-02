@@ -43,6 +43,7 @@ import mlx.nn as nn
 
 from . import draft_kernels
 from . import model as hy
+from . import norm_kernels
 from . import positions as rope_positions
 from gmlx._vendor.mlx_lm.models.mla import MultiLinear
 from gmlx.cache.kv_cache import ArraysCache
@@ -116,7 +117,11 @@ class FlashDFly2Attention(base.DFly2Attention):
         self.post_norm = nn.RMSNorm(args.hidden_size, eps=args.rms_norm_eps)
 
     def __call__(self, x, ctx, rope, offset, causal):
-        return self.post_norm(super().__call__(x, ctx, rope, offset, causal))
+        return self.post_norm(self.unnormed(x, ctx, rope, offset, causal))
+
+    def unnormed(self, x, ctx, rope, offset, causal):
+        """The output before ``post_norm``."""
+        return super().__call__(x, ctx, rope, offset, causal)
 
 
 class FlashDFly2Layer(nn.Module):
@@ -134,10 +139,13 @@ class FlashDFly2Layer(nn.Module):
         self.ffn_post_norm = nn.RMSNorm(hidden, eps=eps)
 
     def __call__(self, h, ctx, rope, offset, causal):
-        h = h + self.self_attn(self.input_layernorm(h), ctx, rope, offset,
-                               causal)
-        return h + self.ffn_post_norm(
-            self.mlp(self.post_attention_layernorm(h)))
+        # Each residual add, and the MoE's shared add, in its norm's
+        # dispatch (norm_kernels.add_norm, the ops' bits).
+        attn = self.self_attn
+        a = attn.unnormed(self.input_layernorm(h), ctx, rope, offset, causal)
+        h = norm_kernels.add_norm(attn.post_norm, a, resid=h)
+        return hy.ffn_out(self.mlp, self.ffn_post_norm,
+                          self.post_attention_layernorm(h), resid=h)
 
 
 def _f32(x: mx.array) -> mx.array:

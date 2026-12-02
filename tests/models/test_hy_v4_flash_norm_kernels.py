@@ -1,0 +1,262 @@
+"""Hy4-flash's norm kernels against the ops they replace: the add-norm
+kernel (a MoE block's shared add, and the DFly2 drafter's residual adds,
+in the norm's dispatch) bit for bit, and the trunk's last expand with the
+head's mix and the final norm in the iHC dispatches, which fold the norm
+into one rounding: no further from a float64 reference than the ops."""
+from __future__ import annotations
+
+import mlx.core as mx
+import mlx.nn as nn
+import numpy as np
+import pytest
+
+from gmlx.models.deepseek_v4.hyper_connection import HyperHead
+from gmlx.models.hy_v4 import ihc_kernels
+from gmlx.models.hy_v4 import model as hy4
+from gmlx.models.hy_v4.model import IndependentHyperConnection
+from gmlx.models.hy_v4_flash import model as hm
+from gmlx.models.hy_v4_flash import norm_kernels
+from test_hy_v4_flash_draft_kernels import READS, _bound
+from test_hy_v4_flash_records import VOCAB, _model
+from test_hy_v4_ihc_kernels import _args
+
+HC, EPS, NEPS, MAG = 4, 1e-6, 1e-5, 2.0
+
+
+@pytest.fixture(autouse=True)
+def _on_gpu():
+    if not mx.metal.is_available() or norm_kernels._kernel(False,
+                                                           False) is None:
+        pytest.skip("Metal kernels unavailable")
+    prev = mx.default_device()
+    mx.set_default_device(mx.gpu)
+    yield
+    mx.set_default_device(prev)
+
+
+def _u(a) -> np.ndarray:
+    return np.array(a.view(mx.uint16))
+
+
+def _norm(d, dtype, eps=NEPS):
+    norm = nn.RMSNorm(d, eps=eps)
+    norm.weight = mx.random.uniform(0.5, 1.5, (d,)).astype(dtype)
+    norm.eval()
+    return norm
+
+
+def _spy_kernel(monkeypatch):
+    """Counts the calls that take the kernel."""
+    took = []
+    real = norm_kernels._eligible
+
+    def spy(*a):
+        ok = real(*a)
+        took.append(ok)
+        return ok
+    monkeypatch.setattr(norm_kernels, "_eligible", spy)
+    return took
+
+
+@pytest.mark.parametrize("dtype", [mx.bfloat16, mx.float16])
+@pytest.mark.parametrize("d,rows", [
+    *((3072, n) for n in (1, 2, 3, 4, 5, 6, 7, 8, 33, 512)),
+    (4096, 6), (1000, 6), (30, 6)])
+def test_add_norm_gives_the_ops_bits(dtype, d, rows):
+    # The deployed width at a decode step, each verify and draft block
+    # width, and prefill chunks; the widest one threadgroup takes, widths
+    # whose last thread holds part of a run of four. The MoE block's
+    # routed and shared outputs, the drafter's residual, at a few eps,
+    # against mx.fast.rms_norm and the add ops.
+    mx.random.seed(d + rows)
+    a = (mx.random.normal((1, rows, d)) * 0.7).astype(dtype)
+    b = (mx.random.normal((1, rows, d)) * 0.3).astype(dtype)
+    r = (mx.random.normal((1, rows, d)) * 2.0).astype(dtype)
+    for eps in (1e-5, 1e-6):
+        norm = _norm(d, dtype, eps)
+        w = norm.weight
+
+        def rms(x, w=w, eps=eps):
+            return mx.fast.rms_norm(x, w, eps)
+
+        for got, want in (
+                (norm_kernels.add_norm(norm, a, b), rms(a + b)),
+                (norm_kernels.add_norm(norm, a, b, resid=r), r + rms(a + b)),
+                (norm_kernels.add_norm(norm, a, resid=r), r + rms(a))):
+            assert got.shape == want.shape and got.dtype == want.dtype
+            np.testing.assert_array_equal(_u(got), _u(want))
+
+
+def test_add_norm_takes_the_ops_off_its_terms(monkeypatch):
+    # The switch, a float32 weight (a norm the loader kept wide), unlike
+    # shapes, a width past one threadgroup, a training norm.
+    took = _spy_kernel(monkeypatch)
+    a = mx.random.normal((1, 2, 64)).astype(mx.bfloat16)
+    norm = _norm(64, mx.bfloat16)
+    norm_kernels.add_norm(norm, a, a)
+    assert took == [True]
+    monkeypatch.setenv("GMLX_HY4_ADD_NORM", "0")
+    norm_kernels.add_norm(norm, a, a)
+    monkeypatch.delenv("GMLX_HY4_ADD_NORM")
+    norm_kernels.add_norm(_norm(64, mx.float32), a, a)
+    norm_kernels.add_norm(norm, a, a[:, :1])
+    wide = mx.zeros((1, 1, 4100), dtype=mx.bfloat16)
+    norm_kernels.add_norm(_norm(4100, mx.bfloat16), wide, wide)
+    norm.train()
+    norm_kernels.add_norm(norm, a, a)
+    assert took == [True, False, False, False, False, False]
+
+
+def _head(d, seed=5):
+    mx.random.seed(seed)
+    args = _args(hidden_size=d)
+    hc = IndependentHyperConnection(args)
+    hc.fn = mx.random.normal((2 * HC, HC * d)) * 0.02
+    hc.base = mx.random.normal((2 * HC,)) * 0.1
+    hc.scale = mx.random.uniform(0.5, 1.5, (2,))
+    head = HyperHead(args)
+    head.fn = mx.random.normal((HC, HC * d)) * 0.02
+    head.base = mx.random.normal((HC,)) * 0.1
+    head.scale = mx.random.uniform(0.5, 1.5, (1,))
+    norm = _norm(d, mx.bfloat16)
+    mx.eval(hc.parameters(), head.parameters(), norm.parameters())
+    hc.eval()
+    head.eval()
+    return hc, head, norm
+
+
+def _head_reference(h, head, w):
+    """The head's mix and the final norm in float64 on streams ``h``."""
+    y = np.array(h.astype(mx.float32)).astype(np.float64)
+    flat = y.reshape(*y.shape[:-2], -1)
+    z = flat / np.sqrt((flat ** 2).mean(-1, keepdims=True) + NEPS)
+    m = z @ np.array(head.fn).astype(np.float64).T
+    pre = 1 / (1 + np.exp(-(m * float(head.scale[0])
+                            + np.array(head.base).astype(np.float64)))) + EPS
+    c = (pre[..., None] * y).sum(-2)
+    c = c / np.sqrt((c ** 2).mean(-1, keepdims=True) + NEPS)
+    return c * np.array(w.astype(mx.float32)).astype(np.float64)
+
+
+@pytest.mark.parametrize("rows", [1, 6, 40])
+@pytest.mark.parametrize("d", [512, 64])
+def test_the_close_with_the_head_is_no_worse_than_the_ops(rows, d):
+    # A few rows staged and a prefill chunk's in one dispatch (512), and a
+    # width the staged form does not tile (64).
+    hc, head, norm = _head(d)
+    resid = (mx.random.normal((1, rows, HC, d)) * 0.5).astype(mx.bfloat16)
+    y = (mx.random.normal((1, rows, d)) * 0.5).astype(mx.bfloat16)
+    post = mx.random.uniform(0.1, 2.0, (1, rows, HC))
+    if not ihc_kernels.eligible(resid, HC, head.fn):
+        pytest.skip("fused iHC route unavailable on this device")
+    got = hc.expand_head(y, resid, post, head, norm)
+    h = hc.expand(y, resid, post)
+    ops = norm(head(h))
+    mx.eval(got, h, ops)
+    assert got.shape == ops.shape and got.dtype == ops.dtype
+    ref = _head_reference(h, head, norm.weight)
+    k_err = np.abs(np.array(got.astype(mx.float32)) - ref).max()
+    o_err = np.abs(np.array(ops.astype(mx.float32)) - ref).max()
+    assert k_err <= o_err * 1.5 + 1e-3, (k_err, o_err)
+
+
+def test_the_head_switch_and_its_terms_take_the_ops(monkeypatch):
+    hc, head, norm = _head(512)
+    resid = (mx.random.normal((1, 3, HC, 512)) * 0.5).astype(mx.bfloat16)
+    y = (mx.random.normal((1, 3, 512)) * 0.5).astype(mx.bfloat16)
+    post = mx.random.uniform(0.1, 2.0, (1, 3, HC))
+    calls = []
+    real = ihc_kernels.expand_front_collapse
+    monkeypatch.setattr(ihc_kernels, "expand_front_collapse",
+                        lambda *a: (calls.append(a), real(*a))[1])
+    hc.expand_head(y, resid, post, head, norm)
+    assert len(calls) == 1
+    # The head's mix padded with zero rows, its post half unread.
+    fn_t, scale, base = calls[0][3:6]
+    assert fn_t.shape == (HC * 512, 2 * HC)
+    assert np.array_equal(np.array(fn_t[:, :HC]), np.array(head.fn.T))
+    assert not np.array(fn_t[:, HC:]).any()
+    assert float(scale[0]) == float(head.scale[0])
+    np.testing.assert_array_equal(np.array(base[:HC]), np.array(head.base))
+    # The switch; a float32 final norm (its output float32 on the ops);
+    # a final norm at another eps than the head's mix.
+    for env, other in ((True, norm), (False, _norm(512, mx.float32)),
+                       (False, _norm(512, mx.bfloat16, eps=1e-6))):
+        if env:
+            monkeypatch.setenv("GMLX_HY4_HEAD_KERNEL", "0")
+        got = hc.expand_head(y, resid, post, head, other)
+        monkeypatch.delenv("GMLX_HY4_HEAD_KERNEL", raising=False)
+        want = other(head(hc.expand(y, resid, post)))
+        assert len(calls) == 1
+        assert got.dtype == want.dtype
+        np.testing.assert_array_equal(np.array(got.astype(mx.float32)),
+                                      np.array(want.astype(mx.float32)))
+
+
+def test_the_head_mix_follows_its_arrays():
+    hc, head, _ = _head(64)
+    first = hy4._head_mix(head)
+    assert hy4._head_mix(head)[0] is first[0]
+    head.fn = head.fn * 2
+    again = hy4._head_mix(head)
+    assert again[0] is not first[0]
+    np.testing.assert_array_equal(np.array(again[0][:, :HC]),
+                                  np.array(head.fn.T))
+
+
+def _forward(model, ids):
+    cache = model.make_cache()
+    out = model(mx.array([ids[:12]]), cache)
+    outs = [out]
+    for a in range(12, len(ids), 3):
+        outs.append(model(mx.array([ids[a:a + 3]]), cache))
+    mx.eval(outs)
+    return [np.array(o.astype(mx.float32)) for o in outs]
+
+
+def test_the_trunk_adds_each_moe_in_its_norm_and_ends_in_the_head(
+        monkeypatch):
+    model = _model()
+    ids = [int(v) for v in np.random.default_rng(5).integers(0, VOCAB - 1,
+                                                              18)]
+    layers = model.model.layers
+    moe = sum(isinstance(layer.mlp, hm.HyV4FlashMoE) for layer in layers)
+    took = _spy_kernel(monkeypatch)
+    heads = []
+    real = IndependentHyperConnection.expand_head
+    monkeypatch.setattr(IndependentHyperConnection, "expand_head",
+                        lambda *a: (heads.append(1), real(*a))[1])
+    got = _forward(model, ids)
+    # A prefill chunk and two verify blocks: each MoE layer's norm takes
+    # the kernel, and each call ends in the head's close.
+    assert took == [True] * (3 * moe) and len(heads) == 3
+    monkeypatch.setenv("GMLX_HY4_ADD_NORM", "0")
+    want = _forward(model, ids)
+    for g, w in zip(got, want):
+        assert np.isfinite(g).all()
+        np.testing.assert_array_equal(g, w)
+
+
+def test_a_draft_block_adds_in_its_norms(monkeypatch):
+    lm, drafter, cache = _bound()
+    # In eval mode, as the loader leaves a drafter; a training norm takes
+    # the ops.
+    drafter.eval()
+    took = _spy_kernel(monkeypatch)
+    mx.random.seed(4)
+    h_prev = mx.random.normal((1, 1, lm.args.hidden_size)).astype(
+        mx.bfloat16)
+    anchor_tok = mx.array([5], dtype=mx.int32)
+
+    def block():
+        anchor = drafter._anchor()
+        ctxs = [drafter._context(i, anchor) for i in range(len(READS))]
+        h = drafter.block_hidden(anchor_tok, h_prev, ctxs, anchor)
+        mx.eval(h)
+        return np.array(h.astype(mx.float32))
+
+    got = block()
+    # The attention's residual add and the MoE's two adds, each layer.
+    assert took == [True] * (2 * len(READS))
+    monkeypatch.setenv("GMLX_HY4_ADD_NORM", "0")
+    np.testing.assert_array_equal(got, block())

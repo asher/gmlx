@@ -334,9 +334,10 @@ def _walk(model, hm, segs, cache, at, h, rows, live, epoch):
             tap(i, cache[i], layer.self_attn)
         carry = (raw, x, mid, post)
     last = layers[-1]
-    h = _segment(segs, ("close", len(layers) - 1), list(carry),
-                 lambda *c: [last.close(_tail(last, *c))], epoch)[0]
-    return model.norm(model.hc_head(h))
+    return _segment(
+        segs, ("close", len(layers) - 1), list(carry),
+        lambda *c: [last.close_head(_tail(last, *c), model.hc_head,
+                                    model.norm)], epoch)[0]
 
 
 def stats(model) -> dict:

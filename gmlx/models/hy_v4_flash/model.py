@@ -65,6 +65,7 @@ from gmlx.models.deepseek_v4.model import (
 )
 from gmlx.models.deepseek_v41.model import EngramTable
 from gmlx.models.hy_v4_flash import positions as rope_positions
+from gmlx.models.hy_v4_flash import norm_kernels
 from gmlx.models.hy_v4_flash import records as _records
 from gmlx.models.hy_v4_flash import row_kernels
 from gmlx.models.hy_v4.model import (
@@ -1390,6 +1391,11 @@ class HyV4FlashMoE(nn.Module):
         self.switch_mlp._kq_fused_pairs = _fused_pairs(args)
 
     def __call__(self, x: mx.array) -> mx.array:
+        y, shared = self.parts(x)
+        return y + shared
+
+    def parts(self, x: mx.array):
+        """The routed experts' output and the shared expert's, unadded."""
         inds, scores = self.gate(x)
         xr = self.routed_down(x) if "routed_down" in self else x
         if getattr(self.switch_mlp, "_kq_mix_scores", False):
@@ -1400,7 +1406,18 @@ class HyV4FlashMoE(nn.Module):
                 y = (y * scores[..., None].astype(y.dtype)).sum(-2)
         if "routed_up" in self:
             y = self.routed_up(y)
-        return y + self.shared_experts(x)
+        return y, self.shared_experts(x)
+
+
+def ffn_out(mlp, norm, x: mx.array, resid=None) -> mx.array:
+    """``[resid +] norm(mlp(x))``; a ``HyV4FlashMoE`` (its own call, not a
+    swapped one) adds its routed and shared outputs in the norm's
+    dispatch, with the ops' bits (``norm_kernels.add_norm``)."""
+    if type(mlp).__call__ is HyV4FlashMoE.__call__:
+        return norm_kernels.add_norm(norm, *mlp.parts(x), resid=resid)
+    if resid is None:
+        return norm(mlp(x))
+    return norm_kernels.add_norm(norm, mlp(x), resid=resid)
 
 
 # Trunk
@@ -1448,11 +1465,16 @@ class HyV4FlashDecoderLayer(nn.Module):
         and ``post`` of the attention's mix."""
         h, x, post = self.ffn_hc.expand_pre_norm(
             a, h, post, self.post_attention_layernorm)
-        return self.ffn_post_norm(self.mlp(x)), h, post
+        return ffn_out(self.mlp, self.ffn_post_norm, x), h, post
 
     def close(self, pending) -> mx.array:
         """The streams after a ``body``'s last expand."""
         return self.ffn_hc.expand(*pending)
+
+    def close_head(self, pending, head, norm) -> mx.array:
+        """``norm(head(self.close(pending)))``: the trunk's output, the
+        head's mix in the close's dispatches where the kernels apply."""
+        return self.ffn_hc.expand_head(*pending, head, norm)
 
 
 class HyV4FlashModel(nn.Module):
@@ -1595,8 +1617,7 @@ class HyV4FlashModel(nn.Module):
             if tap is not None:
                 tap(i, layer_cache, layer.self_attn)
         if pending is not None:
-            h = prev.close(pending)
-
+            return prev.close_head(pending, self.hc_head, self.norm)
         return self.norm(self.hc_head(h))
 
 
