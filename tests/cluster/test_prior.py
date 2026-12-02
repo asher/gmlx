@@ -67,7 +67,7 @@ def test_a_slower_mac_gets_the_smaller_share_before_any_profile():
     assert timed.cuts == (2,)
     d = prior.layer_times(slow_here, _costs())
     assert timed.est_token_s == pytest.approx(2 * d["alpha"][0] + 6 * d["beta"][0])
-    assert any("token time from the chip estimates" in r for r in timed.reasons)
+    assert any("from the chip estimates" in r for r in timed.reasons)
     # The faster Mac coordinating keeps the most layers, as without them.
     fast_here = [_mac("alpha", "Apple M5 Max", local=True), _mac("beta", "Apple M1")]
     assert _plan(fast_here).cuts == (6,)

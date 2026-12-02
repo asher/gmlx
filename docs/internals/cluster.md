@@ -1118,9 +1118,9 @@ prices a split coordinator's capacity table.
   is the `offer_bytes` its STAT quotes, or, when it quotes none, the
   budget of a Mac of its RAM, marked estimated.
 - The order: no split when it fits here (`auto`); a thin coordinator when
-  one Mac fits the whole model; the fewest Macs; the least token time
-  from a profile's per-node layer and hop times, or the chip estimates
-  (Profiles, below); the most layers on this
+  one Mac fits the whole model; the fewest Macs; the least time from a
+  profile's per-node layer and hop times, or the chip estimates
+  (Profiles, below), by the objective; the most layers on this
   Mac, then on each Mac in turn; then the node names. For each order of
   the Macs a search over the legal cuts finds the best cuts, so the plan
   depends only on its inputs.
@@ -1131,6 +1131,21 @@ prices a split coordinator's capacity table.
 - `pins` fix the Macs (this Mac first), the cuts, or both. A pinned plan
   that does not fit is returned with `fits` false and the Mac that is
   short.
+- The objective (`objective`, `prefill_weight`, `chunk`; the
+  `optimize` and `prefill_weight` settings through `objective_of`, a
+  model's over the `cluster` block's, and `chunk` from
+  `PREFILL_STEP_SIZE` in the build's env or the process, else 2048) says
+  what the times are summed for. `decode`: a decode token, each layer's
+  `layer_s` and each hop's round trip. `prefill`: a prefill chunk, each
+  layer's `prefill_s` times `chunk` and each hop's round trip.
+  `balanced`: `1 - prefill_weight` times the decode sum over its value
+  with every layer on this Mac, plus `prefill_weight` times the prefill
+  sum over its own, in integer units of 1e-12, so neither phase's scale
+  outweighs the other. A profile without a prefill time for every Mac it
+  times plans for decode, with a reason that says so. `est_token_s` is
+  always the decode token's time and `est_prefill_s` the chunk's, None
+  without prefill times; the plan's JSON names its `objective` and
+  `chunk`.
 
 A coordinator plans with the saved profile of the GGUF it splits and
 the chip estimates (`profile.load`, then `profile.planner_profile` of the
@@ -1158,12 +1173,16 @@ arms a bench found fastest, which the planner does not read.
   above zero.
 - `planner_profile(doc, offers, costs)` covers a Mac whose entry has a
   decode time and whose `node_id` matches the offer's, or where either
-  side names none. Each peer's hop is its link's `rtt_s`. With the
-  model's `LayerCosts`, a Mac it does not cover takes its chip's estimate
-  times the median, over the covered Macs, of measured over estimated
-  time, and the median hop of the covered peers; with no Mac covered the
-  estimates alone are read, and only when two Macs' estimates differ, so
-  Macs of one chip plan as they did without a profile. A Mac whose chip
+  side names none, and reads its prefill time beside it. Each peer's hop
+  is its link's `rtt_s`. With the model's `LayerCosts`, a phase timed for
+  some Macs fills the rest with their chips' estimates times the median,
+  over the timed Macs, of measured over estimated time, and a Mac filled
+  for decode takes the median hop of the covered peers. A phase the
+  profile times for no Mac stays untimed (nothing scales its estimates),
+  so a profile without prefill times plans for decode. With no Mac
+  covered the estimates alone are read, and only when two Macs'
+  estimates differ, so Macs of one chip plan as they did without a
+  profile. A Mac whose chip
   the estimates do not know leaves them out: a Mac the profile does not
   cover then leaves the plan without times (`_Pricer.times` is None).
   `Profile.source` names what the times came from in the plan's reason.

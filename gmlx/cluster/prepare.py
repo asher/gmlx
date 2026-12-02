@@ -477,7 +477,9 @@ class Splits:
                                          pins=prep.pins,
                                          profile=profiles.planner_profile(
                                              saved, offers, prep.priced.costs),
-                                         short=short)
+                                         short=short,
+                                         **placement.objective_of(prep.setting, self.ccfg,
+                                                                  prep.env))
             if plan.kind != KIND_SPLIT or not plan.fits:
                 _bye(links.values())
                 prep.declined = "; ".join(plan.reasons) or "no split fits"

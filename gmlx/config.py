@@ -17,7 +17,7 @@ Shape (see ``docs/config.md`` for the full reference)::
     talk:      {model, voice, speed, system, language, max_tokens, mode, wake_word, wake_threshold, vad, input_device, output_device, chime, brain, push_to_talk_modifier}
     launch:    {container: {enabled, mount_cwd, mounts, volumes, forward, network, cpus, memory, ssh_agent, env, open_browser, paste_copy_max, clients}}
     assistant: {max_tool_rounds, tool_timeout_s, mcp, memory}   # shared tool-loop assistant
-    cluster:   {enabled, name, port, bind, discover, transport, split, reserve_gb, timeout_s, forward_timeout_s, load_queue_timeout_s, load_timeout_s, drain_wait_s, push_dir, push_reserve_gb}
+    cluster:   {enabled, name, port, bind, discover, transport, split, optimize, prefill_weight, reserve_gb, timeout_s, forward_timeout_s, load_queue_timeout_s, load_timeout_s, drain_wait_s, push_dir, push_reserve_gb}
     theme:     <name>                             # chat default theme (--theme overrides)
     themes:    {<name>: {<slot>: {bold, dim, italic, underline, fg16, rgb}, extends, code_theme, ptk_toolbar}}
 
@@ -222,12 +222,16 @@ _MEMORY_KEYS = frozenset({"enabled", "path", "top_k", "extract",
                           "ttl_days", "max_items"})
 _ASSISTANT_ALIAS_KEYS = frozenset({"model", "memory", "mcp"})
 _CLUSTER_KEYS = frozenset({"enabled", "name", "port", "bind", "discover",
-                           "transport", "split", "reserve_gb", "timeout_s",
+                           "transport", "split", "optimize", "prefill_weight",
+                           "reserve_gb", "timeout_s",
                            "forward_timeout_s", "load_queue_timeout_s",
                            "load_timeout_s", "drain_wait_s", "push_dir",
                            "push_reserve_gb"})
-_MODEL_CLUSTER_KEYS = frozenset({"split", "nodes", "cuts", "ctx", "width"})
+_MODEL_CLUSTER_KEYS = frozenset({"split", "nodes", "cuts", "ctx", "width", "optimize",
+                                 "prefill_weight"})
 CLUSTER_SPLITS = ("auto", "never", "always")
+# What a split's profile times choose its cuts for (gmlx.cluster.placement).
+CLUSTER_OPTIMIZE = ("balanced", "decode", "prefill")
 CLUSTER_TRANSPORTS = ("tcp",)
 CLUSTER_PORT = 8790
 TALK_MODES = ("wake", "vad", "ptt", "text")
@@ -1045,13 +1049,17 @@ class LaunchCfg:
 class ModelClusterCfg:
     """A model's ``cluster:`` setting. ``split`` is auto, never or always,
     None for ``cluster.split``; ``nodes`` and ``cuts`` pin the placement;
-    ``ctx`` and ``width`` size the KV the plan reserves."""
+    ``ctx`` and ``width`` size the KV the plan reserves; ``optimize`` and
+    ``prefill_weight``, None for the ``cluster`` block's, set what the
+    cuts are chosen for."""
     split: str | None = None
     # The Macs by name, this Mac first and at least one paired Mac after it.
     nodes: tuple = ()
     cuts: tuple = ()
     ctx: int | None = None
     width: int | None = None
+    optimize: str | None = None
+    prefill_weight: float | None = None
 
     def is_default(self) -> bool:
         return self == ModelClusterCfg()
@@ -1081,6 +1089,10 @@ class ClusterCfg:
     discover: bool = True
     transport: str = "tcp"
     split: str = "auto"
+    # What a split's profile times choose its cuts for: balanced, decode or
+    # prefill, and the share of prefill in balanced.
+    optimize: str = "balanced"
+    prefill_weight: float = 0.5
     reserve_gb: float = 0.0
     timeout_s: float = 60.0
     forward_timeout_s: float = 300.0
@@ -2692,7 +2704,8 @@ def _positive_int(value, where: str) -> int:
 
 def _normalize_model_cluster(value, where: str = "model"):
     """A model's ``cluster`` key: auto, never, always, or a mapping of
-    ``split``, ``nodes``, ``cuts``, ``ctx`` and ``width``. None when absent.
+    ``split``, ``nodes``, ``cuts``, ``ctx``, ``width``, ``optimize`` and
+    ``prefill_weight``. None when absent.
     YAML reads ``off`` and ``false`` as False, which means never."""
     if value is None:
         return None
@@ -2742,11 +2755,30 @@ def _normalize_model_cluster(value, where: str = "model"):
         raise ConfigError(f"{key}.nodes: a node is named twice in {list(nodes)}")
     ctx = value.get("ctx")
     width = value.get("width")
+    optimize = value.get("optimize")
+    weight = value.get("prefill_weight")
     out = ModelClusterCfg(
         split=split, nodes=nodes, cuts=cuts,
         ctx=None if ctx is None else _positive_int(ctx, f"{key}.ctx"),
-        width=None if width is None else _positive_int(width, f"{key}.width"))
+        width=None if width is None else _positive_int(width, f"{key}.width"),
+        optimize=None if optimize is None else _cluster_optimize(optimize, f"{key}.optimize"),
+        prefill_weight=None if weight is None else _prefill_weight(weight,
+                                                                   f"{key}.prefill_weight"))
     return None if out.is_default() else out
+
+
+def _cluster_optimize(value, key: str) -> str:
+    v = str(value).strip().lower()
+    if v not in CLUSTER_OPTIMIZE:
+        raise ConfigError(f"{key}: expected {', '.join(CLUSTER_OPTIMIZE)}, got {value!r}")
+    return v
+
+
+def _prefill_weight(value, key: str) -> float:
+    if isinstance(value, bool) or not isinstance(value, (int, float)) \
+            or not 0 <= float(value) <= 1:
+        raise ConfigError(f"{key}: expected a number from 0 to 1, got {value!r}")
+    return float(value)
 
 
 def _parse_cluster(raw) -> ClusterCfg:
@@ -2800,6 +2832,8 @@ def _parse_cluster(raw) -> ClusterCfg:
         enabled=enabled, name=name, port=port, bind=bind, discover=discover,
         transport=transport,
         split=_cluster_split(get("split"), "cluster.split"),
+        optimize=_cluster_optimize(get("optimize"), "cluster.optimize"),
+        prefill_weight=_prefill_weight(get("prefill_weight"), "cluster.prefill_weight"),
         reserve_gb=num("reserve_gb"), timeout_s=num("timeout_s", positive=True),
         forward_timeout_s=num("forward_timeout_s", positive=True),
         load_queue_timeout_s=num("load_queue_timeout_s", positive=True),

@@ -15,10 +15,12 @@ The preference order:
    keeps the embedding, the head and the fewest layers it may, and that
    Mac holds every other layer.
 3. The fewest Macs.
-4. The least estimated token time, from a profile's per-node layer times
-   and, for a Mac it does not cover, the chip estimates
-   (``gmlx.cluster.prior``). Without a profile, Macs of one chip tie
-   here, as do Macs of a chip the estimates do not know.
+4. The least estimated time, from a profile's per-node layer times and,
+   for a Mac it does not cover, the chip estimates (``gmlx.cluster.prior``):
+   by ``objective``, the time of a decode token, of a prefill chunk, or
+   (``balanced``) their weighted sum, each over its time on this Mac
+   alone. Without a profile, Macs of one chip tie here, as do Macs of a
+   chip the estimates do not know.
 5. The most layers on the coordinator, then on each Mac in turn.
 
 Ties after that break on the node names, so the same inputs always give
@@ -40,6 +42,13 @@ KIND_SPLIT = "split"
 # "replica"; no plan has it yet.
 KINDS = (KIND_LOCAL, KIND_SPLIT)
 POLICIES = ("auto", "never", "always")
+# What the times choose the cuts for, and the prefill share of balanced.
+OBJECTIVES = ("balanced", "decode", "prefill")
+PREFILL_WEIGHT = 0.5
+# The prefill chunk a plan prices when the server's step is not set.
+CHUNK = 2048
+# Balanced costs are fractions of this Mac's time alone, as integers.
+_SCALE = 10**12
 
 
 @dataclass(frozen=True)
@@ -111,13 +120,15 @@ class Pins:
 
 @dataclass(frozen=True)
 class Profile:
-    """Decode times by node name: seconds per layer per token, and the
-    round trip of one hop to the node. ``source`` names where they came
-    from, for the plan's reason."""
+    """Times by node name: seconds per layer per decode token
+    (``layer_s``), seconds per layer per prefill token (``prefill_s``),
+    and the round trip of one hop to the node. ``source`` names where
+    they came from, for the plan's reason."""
 
     layer_s: Mapping[str, float] = field(default_factory=dict)
     hop_s: Mapping[str, float] = field(default_factory=dict)
     source: str = "profile"
+    prefill_s: Mapping[str, float] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)
@@ -159,6 +170,11 @@ class Plan:
     thin: bool = False
     est_token_s: float | None = None
     reasons: tuple[str, ...] = ()
+    # The estimated time of one prefill chunk of ``chunk`` tokens, and
+    # what the cuts were chosen for.
+    est_prefill_s: float | None = None
+    objective: str = "decode"
+    chunk: int = CHUNK
 
     def __post_init__(self):
         if self.kind == KIND_SPLIT and (len(self.placements) < 2
@@ -182,6 +198,8 @@ class Plan:
         return {"kind": self.kind, "fits": self.fits, "thin": self.thin,
                 "ctx": self.ctx, "width": self.width, "nodes": list(self.nodes),
                 "cuts": list(self.cuts), "est_token_s": self.est_token_s,
+                "est_prefill_s": self.est_prefill_s, "objective": self.objective,
+                "chunk": self.chunk,
                 "placements": [p.to_json() for p in self.placements],
                 "reasons": list(self.reasons)}
 
@@ -198,11 +216,19 @@ def _span(layers) -> str:
 class _Pricer:
     """Bytes and times of layer ranges, from prefix sums."""
 
-    def __init__(self, costs: LayerCosts, ctx: int, width: int, profile: Profile | None):
+    def __init__(self, costs: LayerCosts, ctx: int, width: int, profile: Profile | None,
+                 objective: str = "decode", weight: float = PREFILL_WEIGHT,
+                 chunk: int = CHUNK):
         from gmlx.serve.mem_preflight import span_tokens
 
         n = costs.n_layers
         self.costs, self.n, self.profile = costs, n, profile
+        self.weight, self.chunk = float(weight), max(1, int(chunk))
+        # A profile without a prefill time for every Mac it times plans for
+        # decode.
+        self.prefill = profile is not None and bool(profile.layer_s) and all(
+            k in profile.prefill_s for k in profile.layer_s)
+        self.objective = objective if self.prefill else "decode"
         self.w = [0] * (n + 1)
         self.k = [0.0] * (n + 1)
         for i in range(n):
@@ -227,14 +253,37 @@ class _Pricer:
     def fits(self, offer: Offer, a: int, b: int, coordinator: bool) -> bool:
         return self.place(offer, a, b, coordinator).fits
 
-    def times(self, order: Sequence[Offer]):
-        """Nanoseconds per layer and per hop for each node of ``order``, or
-        None when the profile does not cover every node."""
+    def _phase(self, order: Sequence[Offer], phase: str):
+        """Seconds per layer and per hop of each node of ``order`` for one
+        decode token or one prefill chunk."""
+        p = self.profile
+        if phase == "decode":
+            per = [float(p.layer_s[o.name]) for o in order]
+        else:
+            per = [float(p.prefill_s[o.name]) * self.chunk for o in order]
+        return per, [float(p.hop_s.get(o.name, 0.0)) for o in order]
+
+    def times(self, order: Sequence[Offer], phase: str | None = None):
+        """Integer costs per layer and per hop for each node of ``order``:
+        nanoseconds of a decode token or of a prefill chunk, or under
+        ``balanced`` their weighted sum, each over its time with every
+        layer on ``order[0]``. None when the profile does not cover every
+        node."""
         p = self.profile
         if p is None or any(o.name not in p.layer_s for o in order):
             return None
-        return ([round(float(p.layer_s[o.name]) * 1e9) for o in order],
-                [round(float(p.hop_s.get(o.name, 0.0)) * 1e9) for o in order])
+        mode = phase or self.objective
+        if mode != "balanced":
+            per, hop = self._phase(order, mode)
+            return [round(x * 1e9) for x in per], [round(x * 1e9) for x in hop]
+        (dp, dh), (pp, ph) = self._phase(order, "decode"), self._phase(order, "prefill")
+        d0, p0 = dp[0] * self.n, pp[0] * self.n
+        if d0 <= 0 or p0 <= 0:
+            return self.times(order, "decode")
+        w = self.weight
+        mix = [((1 - w) * a / d0 + w * b / p0) * _SCALE for a, b in zip(dp, pp)]
+        hops = [((1 - w) * a / d0 + w * b / p0) * _SCALE for a, b in zip(dh, ph)]
+        return [round(x) for x in mix], [round(x) for x in hops]
 
 
 def _token_ns(times, order_len: int, bounds) -> int:
@@ -292,11 +341,31 @@ def _placements(pr: _Pricer, order: Sequence[Offer], cuts: Sequence[int]):
     return tuple(pr.place(o, a, b, j == 0) for j, (o, (a, b)) in enumerate(zip(order, bounds)))
 
 
-def _est(pr: _Pricer, order, cuts) -> float | None:
-    times = pr.times(order)
+def _est(pr: _Pricer, order, cuts, phase: str = "decode") -> float | None:
+    if phase == "prefill" and not pr.prefill:
+        return None
+    times = pr.times(order, phase)
     if times is None:
         return None
     return _token_ns(times, len(order), list(zip((0, *cuts), (*cuts, pr.n)))) / 1e9
+
+
+def _split_plan(pr: _Pricer, order, cuts, ctx, width, fits, reasons, *, thin=False) -> Plan:
+    return Plan(KIND_SPLIT, _placements(pr, order, cuts), ctx, width, fits, thin=thin,
+                est_token_s=_est(pr, order, cuts), reasons=tuple(reasons),
+                est_prefill_s=_est(pr, order, cuts, "prefill"), objective=pr.objective,
+                chunk=pr.chunk)
+
+
+def _chose(pr: _Pricer) -> str:
+    """What the cuts were chosen for, for the plan's reason."""
+    chunk = f"prefill time per {pr.chunk}-token chunk"
+    if pr.objective == "prefill":
+        return f"the least estimated {chunk}"
+    if pr.objective == "balanced":
+        return (f"the least sum of token time and {chunk}, each over its time on this "
+                f"Mac alone, weighted {1 - pr.weight:g} and {pr.weight:g}")
+    return "the least estimated token time"
 
 
 def _room_notes(offers: Sequence[Offer]) -> list[str]:
@@ -306,16 +375,26 @@ def _room_notes(offers: Sequence[Offer]) -> list[str]:
 
 def plan_split(layer_costs: LayerCosts, spec: ClusterSpec, offers: Sequence[Offer], *,
                ctx: int, width: int = 1, policy: str = "auto", pins: Pins | None = None,
-               profile: Profile | None = None, short: str | None = None) -> Plan:
+               profile: Profile | None = None, short: str | None = None,
+               objective: str = "balanced", prefill_weight: float = PREFILL_WEIGHT,
+               chunk: int = CHUNK) -> Plan:
     """The plan for a model of ``layer_costs`` cut as ``spec`` allows,
     over ``offers`` (this Mac's is the one marked ``local``), with KV for
     ``width`` requests of ``ctx`` tokens. ``policy`` is the model's split
     setting. ``pins`` fix the Macs, the cuts or both. ``short``, under
     ``auto``, says why a load of the whole model on this Mac fell short
     as its build measured it: the plan splits it whatever the priced fit
-    says."""
+    says. ``objective`` is what the profile's times choose the cuts for:
+    ``decode`` the least token time, ``prefill`` the least time of a
+    ``chunk``-token prefill chunk, ``balanced`` their sum weighted
+    ``prefill_weight`` for prefill. A profile without prefill times plans
+    for decode."""
     if policy not in POLICIES:
         raise ValueError(f"split policy {policy!r} is not one of {', '.join(POLICIES)}")
+    if objective not in OBJECTIVES:
+        raise ValueError(f"objective {objective!r} is not one of {', '.join(OBJECTIVES)}")
+    if not 0.0 <= float(prefill_weight) <= 1.0:
+        raise ValueError(f"prefill weight {prefill_weight!r} is not between 0 and 1")
     if layer_costs.n_layers != spec.n_layers:
         raise ValueError(f"costs for {layer_costs.n_layers} layers, and the model has "
                          f"{spec.n_layers}")
@@ -332,13 +411,14 @@ def plan_split(layer_costs: LayerCosts, spec: ClusterSpec, offers: Sequence[Offe
     if len({o.name for o in offers}) != len(offers):
         raise ValueError("two offers carry the same name")
     ctx, width = int(ctx), max(1, int(width))
-    pr = _Pricer(layer_costs, ctx, width, profile)
+    pr = _Pricer(layer_costs, ctx, width, profile, objective, prefill_weight, chunk)
     n = spec.n_layers
     whole = pr.place(me, 0, n, True)
     at = f"at {ctx} tokens x {width}"
 
     def local(fits: bool, *why: str) -> Plan:
-        return Plan(KIND_LOCAL, (whole,), ctx, width, fits, reasons=tuple(why))
+        return Plan(KIND_LOCAL, (whole,), ctx, width, fits, reasons=tuple(why),
+                    objective=pr.objective, chunk=pr.chunk)
 
     if policy == "never":
         return local(whole.fits, "split: never keeps the model on this Mac")
@@ -389,12 +469,10 @@ def plan_split(layer_costs: LayerCosts, spec: ClusterSpec, offers: Sequence[Offe
                 return ((0, _token_ns(t, 2, [(0, c0), (c0, n)])) if t else (1, 0), p.name)
 
             peer = min(cands, key=thin_rank)
-            placed = _placements(pr, (me, peer), (c0,))
             reasons.append(
                 f"{peer.name} fits the whole model: a thin coordinator, this Mac keeps the "
                 f"embedding, the head and {_span((0, c0))}; {peer.name} holds the rest")
-            return Plan(KIND_SPLIT, placed, ctx, width, True, thin=True,
-                        est_token_s=_est(pr, (me, peer), (c0,)), reasons=tuple(reasons))
+            return _split_plan(pr, (me, peer), (c0,), ctx, width, True, reasons, thin=True)
 
     if pins.cuts:
         counts = [len(pins.cuts) + 1]
@@ -415,10 +493,9 @@ def plan_split(layer_costs: LayerCosts, spec: ClusterSpec, offers: Sequence[Offe
                     if orders is not None:     # nodes and cuts both pinned
                         why = [f"{p.node} needs {_gb(p.need_bytes)} for {_span((p.start, p.end))} "
                                f"and offers {_gb(p.room_bytes)}" for p in placed if not p.fits]
-                        return Plan(KIND_SPLIT, placed, ctx, width, False,
-                                    est_token_s=_est(pr, full, pins.cuts),
-                                    reasons=tuple(reasons + ["the pinned plan does not fit: "
-                                                             + "; ".join(why)]))
+                        return _split_plan(pr, full, pins.cuts, ctx, width, False,
+                                           reasons + ["the pinned plan does not fit: "
+                                                      + "; ".join(why)])
                     continue
                 t = pr.times(full)
                 rank = ((0, _token_ns(t, k, list(zip((0, *pins.cuts), (*pins.cuts, n)))))
@@ -436,12 +513,14 @@ def plan_split(layer_costs: LayerCosts, spec: ClusterSpec, offers: Sequence[Offe
             if orders is None:
                 reasons.append(f"the fewest Macs that hold it: {k}")
             if profile is not None and pr.times(full) is not None:
-                reasons.append("cuts chosen for the least estimated token time from the "
-                               f"{profile.source}, then the most layers on this Mac")
+                reasons.append(f"cuts chosen for {_chose(pr)} from the {profile.source}, "
+                               "then the most layers on this Mac")
+                if pr.objective != objective:
+                    reasons.append(f"the {profile.source} has no prefill time for every Mac, "
+                                   f"so the cuts are chosen for decode, not {objective}")
             elif not pins.cuts:
                 reasons.append("no profile covers these Macs: the most layers on this Mac")
-            return Plan(KIND_SPLIT, _placements(pr, full, cuts), ctx, width, True,
-                        est_token_s=_est(pr, full, cuts), reasons=tuple(reasons))
+            return _split_plan(pr, full, cuts, ctx, width, True, reasons)
     rooms = ", ".join(f"{o.name} {_gb(o.room_bytes)}" for o in (me, *peers))
     return local(whole.fits, *reasons, f"no split over the paired Macs holds it {at} "
                  f"(rooms: {rooms}; the model needs {_gb(whole.need_bytes)})")
@@ -682,15 +761,40 @@ def price_for(gguf_path: str, *, ctx: int | None = None, width: int | None = Non
 
 def plan_priced(priced: Priced, offers: Sequence[Offer], *, policy: str = "auto",
                 pins: Pins | None = None, profile: Profile | None = None,
-                short: str | None = None) -> Plan:
-    """:func:`plan_split` of a priced GGUF. A model type a cluster does
-    not split plans local, with the reason."""
+                short: str | None = None, **objective) -> Plan:
+    """:func:`plan_split` of a priced GGUF; ``objective`` passes its
+    ``objective``, ``prefill_weight`` and ``chunk``. A model type a
+    cluster does not split plans local, with the reason."""
     if priced.refusal is not None:
         plan = plan_split(priced.costs, priced.spec, offers, ctx=priced.ctx,
                           width=priced.width, policy="never")
         return replace(plan, reasons=(priced.refusal,))
     return plan_split(priced.costs, priced.spec, offers, ctx=priced.ctx, width=priced.width,
-                      policy=policy, pins=pins, profile=profile, short=short)
+                      policy=policy, pins=pins, profile=profile, short=short, **objective)
+
+
+def prefill_chunk(env: Mapping | None = None) -> int:
+    """The prefill chunk a plan prices: ``PREFILL_STEP_SIZE`` from ``env``
+    or the process, else the server's default step."""
+    import os
+
+    for src in (env or {}, os.environ):
+        raw = str(src.get("PREFILL_STEP_SIZE") or "").strip()
+        if raw.isdigit() and int(raw) > 0:
+            return int(raw)
+    return CHUNK
+
+
+def objective_of(setting, ccfg, env: Mapping | None = None) -> dict:
+    """The ``objective``, ``prefill_weight`` and ``chunk`` a plan takes: a
+    model's ``cluster`` setting over the ``cluster`` block's."""
+    objective = getattr(setting, "optimize", None) or getattr(ccfg, "optimize", None)
+    weight = getattr(setting, "prefill_weight", None)
+    if weight is None:
+        weight = getattr(ccfg, "prefill_weight", None)
+    return {"objective": objective or "balanced",
+            "prefill_weight": PREFILL_WEIGHT if weight is None else float(weight),
+            "chunk": prefill_chunk(env)}
 
 
 def plan_for(gguf_path: str, offers: Sequence[Offer], *, ctx: int | None = None,

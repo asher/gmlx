@@ -700,7 +700,8 @@ def plan_doc(model: str, path: str, setting, ccfg, home, *, ctx=None, width=None
     saved = profiles.load(home, identity)
     priced = placement.price_for(path, ctx=ctx, width=width)
     timed = profiles.planner_profile(saved, offers, priced.costs)
-    plan = placement.plan_priced(priced, offers, policy=policy, pins=pins, profile=timed)
+    plan = placement.plan_priced(priced, offers, policy=policy, pins=pins, profile=timed,
+                                 **placement.objective_of(setting, ccfg))
     return {"model": model, **priced.facts, "path": path, "identity": identity,
             "profile": str(profiles.path_for(home, identity)) if saved else None,
             "policy": policy, "plan": plan.to_json(), "peers": rows, "skipped": skipped}

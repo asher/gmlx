@@ -328,39 +328,53 @@ def _covers(entry: dict | None, offer) -> bool:
 def planner_profile(doc: dict | None, offers, costs=None):
     """The planner's :class:`gmlx.cluster.placement.Profile` of the Macs
     of ``offers``: each Mac the saved profile ``doc`` covers by its decode
-    layer time, and its link's round trip as its hop. With ``costs`` (the
-    model's LayerCosts), each other Mac takes its chip's estimate
-    (:func:`gmlx.cluster.prior.layer_times`) times the median of the
-    covered Macs' measured over estimated times, and their median hop;
-    with no Mac covered, the estimates are read only when the chips
+    and prefill layer times, and its link's round trip as its hop. With
+    ``costs`` (the model's LayerCosts), a phase the profile times for some
+    Macs fills the rest from their chips' estimates
+    (:func:`gmlx.cluster.prior.layer_times`) times the median of the timed
+    Macs' measured over estimated time, and a Mac filled for decode takes
+    the covered peers' median hop. A phase it times for no Mac stays
+    untimed, since nothing scales its estimates to the measured ones. With
+    no Mac covered, the estimates alone are read, and only when the chips
     differ. None when neither gives a time."""
     from . import prior
     from .placement import Profile
 
     offers = list(offers)
     layer_s: dict = {}
+    prefill_s: dict = {}
     hop_s: dict = {}
     for o in offers if doc else ():
         entry = doc["nodes"].get(o.name)
         if not _covers(entry, o) or entry.get("decode_layer_s") is None:
             continue
         layer_s[o.name] = entry["decode_layer_s"]
+        if entry.get("prefill_layer_s") is not None:
+            prefill_s[o.name] = entry["prefill_layer_s"]
         link = (doc["links"].get(o.name) or {}).get(TRANSPORT) or {}
         if not o.local and link.get("rtt_s") is not None:
             hop_s[o.name] = link["rtt_s"]
     source = "profile"
+    covered = set(layer_s)
     est = prior.layer_times(offers, costs) if costs is not None else None
-    rest = [o for o in offers if o.name not in layer_s]
-    if est is not None and rest and (layer_s or len({est[o.name] for o in offers}) > 1):
-        scale = statistics.median(layer_s[n] / est[n][0] for n in layer_s) if layer_s else 1.0
+    if est is not None and (covered or len({est[o.name] for o in offers}) > 1):
         hop = statistics.median(hop_s.values()) if hop_s else 0.0
-        for o in rest:
-            layer_s[o.name] = est[o.name][0] * scale
-            if not o.local and hop > 0:
+        filled = False
+        for i, got in enumerate((layer_s, prefill_s)):
+            if covered and not got:
+                continue
+            scale = statistics.median(got[n] / est[n][i] for n in got) if got else 1.0
+            for o in offers:
+                if o.name not in got:
+                    got[o.name] = est[o.name][i] * scale
+                    filled = True
+        for o in offers:
+            if o.name not in covered and not o.local and hop > 0:
                 hop_s[o.name] = hop
-        source = "profile and the chip estimates" if len(rest) < len(offers) \
-            else "chip estimates"
-    return Profile(layer_s=layer_s, hop_s=hop_s, source=source) if layer_s else None
+        if filled:
+            source = "profile and the chip estimates" if covered else "chip estimates"
+    return Profile(layer_s=layer_s, hop_s=hop_s, source=source,
+                   prefill_s=prefill_s) if layer_s else None
 
 
 def stamp() -> float:

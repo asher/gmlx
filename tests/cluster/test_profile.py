@@ -314,3 +314,31 @@ def test_a_split_plans_over_the_chips_its_macs_report(macs, gguf):
                        ClusterCfg(name="alpha", port=alpha.node.listener.port), alpha.node.home)
     assert doc["plan"]["nodes"] == ["alpha", "gamma"] and doc["profile"] is None
     assert [r["gpu_cores"] for r in doc["peers"]] == [8, 40]
+
+
+def test_a_models_optimize_setting_chooses_what_its_cuts_favor(macs, gguf, monkeypatch):
+    """beta prefills fastest and gamma decodes fastest; either holds the
+    whole model, so the setting picks the thin coordinator's other Mac."""
+    monkeypatch.delenv("PREFILL_STEP_SIZE", raising=False)
+    alpha, beta, gamma = macs
+    doc = _doc(alpha={"node_id": alpha.node.home.node_id(), "decode_layer_s": 4e-3,
+                      "prefill_layer_s": 4e-5},
+               beta={"node_id": beta.node.home.node_id(), "decode_layer_s": 3e-3,
+                     "prefill_layer_s": 1e-5},
+               gamma={"node_id": gamma.node.home.node_id(), "decode_layer_s": 1e-3,
+                      "prefill_layer_s": 8e-5})
+    doc["links"] = {"beta": {"tcp": {"rtt_s": 2e-4}}, "gamma": {"tcp": {"rtt_s": 5e-4}}}
+    profile.save(alpha.node.home, gguf[1], doc)
+    for optimize, peer in (("decode", "gamma"), ("prefill", "beta")):
+        entry = alpha.acquire(gguf[0], Spec(cluster=ModelClusterCfg(split="always",
+                                                                    optimize=optimize)))
+        plan = entry.split.plan
+        assert (plan.nodes, plan.objective) == (("alpha", peer), optimize)
+        assert plan.est_prefill_s == pytest.approx(
+            2048 * (4e-5 + 3 * doc["nodes"][peer]["prefill_layer_s"])
+            + doc["links"][peer]["tcp"]["rtt_s"])
+        _close(alpha, gguf[0], entry)
+    # The cluster block's setting, in `gmlx cluster plan` too.
+    ccfg = ClusterCfg(name="alpha", port=alpha.node.listener.port, optimize="prefill")
+    got = cli.plan_doc("tiny", gguf[0], ModelClusterCfg(split="always"), ccfg, alpha.node.home)
+    assert got["plan"]["nodes"] == ["alpha", "beta"] and got["plan"]["objective"] == "prefill"

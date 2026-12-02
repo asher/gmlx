@@ -1052,6 +1052,8 @@ models:
 | <a id="clusterdiscover"></a>`discover` | `true` | Offer this Mac on the Thunderbolt bridge while `gmlx cluster pair` waits, so the other Mac finds it without an address |
 | <a id="clustertransport"></a>`transport` | `tcp` | How tensors cross the cable. `tcp` is the only one so far. |
 | <a id="clustersplit"></a>`split` | `auto` | The default of every model's `cluster` key |
+| <a id="clusteroptimize"></a>`optimize` | `balanced` | What a split model's cuts favor, from its profile's times: `decode` for the fastest tokens, `prefill` for the fastest prompts, `balanced` for both |
+| <a id="clusterprefill_weight"></a>`prefill_weight` | `0.5` | The share of prompt time in `balanced`, from `0`, as `decode`, to `1`, as `prefill` |
 | <a id="clusterreserve_gb"></a>`reserve_gb` | `0` | Memory this Mac keeps back from what it offers to the other Macs |
 | <a id="clustertimeout_s"></a>`timeout_s` | `60` | Seconds a cache request may take, and seconds without progress before a model load or file transfer fails |
 | <a id="clusterforward_timeout_s"></a>`forward_timeout_s` | `300` | Most seconds one forward pass on another Mac may take |
@@ -1077,6 +1079,8 @@ of these keys:
 | <a id="modelsclustercuts"></a>`cuts` | the plan's | The layer each Mac after the first starts at, in rising order |
 | <a id="modelsclusterctx"></a>`ctx` | the model's context | Context length the plan reserves KV for |
 | <a id="modelsclusterwidth"></a>`width` | `1` | Requests at once the plan reserves KV for |
+| <a id="modelsclusteroptimize"></a>`optimize` | `cluster.optimize` | What this model's cuts favor: `decode`, `prefill` or `balanced` |
+| <a id="modelsclusterprefill_weight"></a>`prefill_weight` | `cluster.prefill_weight` | The share of prompt time in `balanced` for this model |
 
 `cluster: false` means `never`. `nodes` and `cuts` under `split: never`
 are an error, and with both set there is one cut fewer than nodes. When

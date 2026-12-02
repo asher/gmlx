@@ -148,6 +148,13 @@ requests measured are folded into its profile, and the next load plans
 from them. Before a model has a profile, the planner gives a Mac of a
 slower chip fewer layers, from the chip's memory bandwidth and GPU cores.
 
+A profile times prompts and tokens apart, and a Mac can be fast at one
+and slow at the other: one without neural accelerators in its GPU falls
+further behind on prompts. `optimize` in the `cluster` block, or in a
+model's `cluster` key, picks what the cuts favor: `decode` for token
+speed, `prefill` for prompt speed, or `balanced`, the default, for both
+([config](config.md#clusteroptimize)).
+
 ## Versions
 
 Every Mac in a cluster runs the same releases of gmlx, mlx-kquant and
