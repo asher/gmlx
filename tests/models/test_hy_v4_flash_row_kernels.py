@@ -163,6 +163,8 @@ def test_picked_rows_are_the_ops_rows(batch, length, picks, monkeypatch):
     assert got.dtype == mx.int32
     np.testing.assert_array_equal(np.array(got), np.array(want))
     assert not row_kernels.picked_eligible(sel.astype(mx.uint32), own)
+    # No picks: no kernel launch of zero threads.
+    assert not row_kernels.picked_eligible(sel[..., :0], own)
     monkeypatch.setenv("GMLX_HY4_PICKED_KERNEL", "0")
     assert not row_kernels.picked_eligible(sel, own)
 

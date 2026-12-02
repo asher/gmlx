@@ -554,6 +554,79 @@ def test_a_verify_block_s_positions_are_each_layer_s(window, picks):
                     assert got[1] is None
 
 
+def _old_step(attn, q, kv, sel, offset: int, base: int):
+    """The kernel call of a verify step with the masks and pool groups
+    each layer built for itself (``_layer_positions``) and the picked rows
+    from ops."""
+    kernel = hf._kq_tail_kernel("sdpa_sparse_decode")
+    B, _, L, _ = q.shape
+    r = attn.kpool
+    if attn.window:
+        start = max(0, offset + 1 - attn.window)
+    elif sel is not None:
+        start = offset // r * r
+    else:
+        start = 0
+    start = max(start, base)
+    lo = start - base
+    win = kv[:, :, lo:]
+    mask, own = _layer_positions(offset, L, start, kv.shape[2] - lo,
+                                 attn.window, r, sel is not None)
+    if sel is not None:
+        pos = (sel[..., None] * r + mx.arange(r)).reshape(B, L, -1)
+        seen = mx.broadcast_to((sel < own)[..., None],
+                               sel.shape + (r,)).reshape(B, L, -1)
+        idx, pool = mx.where(seen, pos, -1).astype(mx.int32), kv[:, 0]
+    else:
+        idx, pool = mx.full((B, L, 1), -1, dtype=mx.int32), win[:, 0, :1]
+    return kernel(q, win, pool, idx, attn.scale,
+                  sinks=attn.sinks.astype(q.dtype), win_mask=mask,
+                  score_tail=64)
+
+
+@pytest.mark.parametrize("L", [2, 5])
+def test_a_verify_step_reads_the_rows_its_positions_name(L):
+    # _step_raw's use of the shared positions on kq's kernel, at the
+    # released latent and rope widths: a rolled window layer (its cache
+    # starts past 0, its window past that), a sparse layer past the key
+    # budget and one with no picks. Bits against the kernel given each
+    # layer's own masks.
+    if not mx.metal.is_available():
+        pytest.skip("no Metal device")
+    mx.set_default_device(mx.gpu)
+    model = _model(kv_lora_rank=512, qk_rope_head_dim=64)
+    kernel = hf._kq_tail_kernel("sdpa_sparse_decode")
+    win_at = model.layers[SWA.index(True)].self_attn
+    sparse_at = model.layers[0].self_attn
+    assert win_at.window and not sparse_at.window
+    if not sparse_at._kq_ok(kernel, mx.zeros((1,), dtype=mx.bfloat16)):
+        pytest.skip("kq's sparse decode kernel is unavailable")
+    rng = np.random.default_rng(L)
+
+    def step(attn, offset, base, picks):
+        rows = offset + L - base
+        q = mx.random.normal((1, attn.num_heads, L, 576)).astype(mx.bfloat16)
+        kv = mx.random.normal((1, 1, rows, 576)).astype(mx.bfloat16)
+        sel = None
+        if picks:
+            own = (offset + np.arange(L)) // attn.kpool
+            s = rng.integers(0, own.max() + 3, (1, L, 8))
+            s[..., 0], s[..., -1] = own - 1, own
+            sel = mx.array(s.astype(np.int32))
+        got = attn._step_raw(q, kv, sel, offset, base)
+        want = _old_step(attn, q, kv, sel, offset, base)
+        np.testing.assert_array_equal(np.array(got.view(mx.uint16)),
+                                      np.array(want.view(mx.uint16)))
+
+    hf._step_positions.cache_clear()
+    # No window and no picks: built for the call, never held.
+    step(sparse_at, 20, 0, False)
+    assert hf._step_positions.cache_info().currsize == 0
+    step(win_at, 41, 33, False)
+    assert hf._step_positions.cache_info().currsize == 1
+    step(sparse_at, 46, 0, True)
+
+
 def test_the_kernel_s_sinks_follow_a_weight_load():
     model = _model()
     attn = model.layers[0].self_attn
@@ -561,6 +634,8 @@ def test_the_kernel_s_sinks_follow_a_weight_load():
         return np.array(a.view(mx.uint16))
 
     first = attn._sinks_as(mx.bfloat16)
+    # Held evaluated: no thread holds a lazy cast.
+    assert _pending_nodes([first]) == 0
     np.testing.assert_array_equal(bits(first),
                                   bits(attn.sinks.astype(mx.bfloat16)))
     assert attn._sinks_as(mx.bfloat16) is first

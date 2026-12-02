@@ -379,9 +379,10 @@ def _picked_kernel():
 
 
 def picked_eligible(sel: mx.array, own: mx.array) -> bool:
-    """int32 picks [B, L, K] and groups [1, L, 1] on the GPU."""
+    """int32 picks [B, L, K], not empty, and groups [1, L, 1] on the GPU."""
     return (
         sel.ndim == 3
+        and sel.size > 0
         and sel.dtype == mx.int32
         and own.dtype == mx.int32
         and own.size == sel.shape[1]

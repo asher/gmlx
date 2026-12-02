@@ -180,15 +180,16 @@ def _row_offsets(r: int) -> mx.array:
     return out
 
 
-@functools.lru_cache(maxsize=16)
-def _step_positions(offset: int, L: int, start: int, n: int, window: int,
-                    r: int, picks: bool):
+def _positions(offset: int, L: int, start: int, n: int, window: int,
+               r: int, picks: bool):
     """``(win_mask, own)`` of a call of ``L`` > 1 rows on the sparse decode
     kernel from ``offset``: the mask [L, n] of the ``n`` cache rows from
     position ``start`` each row reads, and with ``picks`` the pool group
-    of each row's own position [1, L, 1] (int32). They depend on the
-    call's offset and the layer's kind alone, so every layer of a kind in
-    a verify block shares one pair, built here on the host."""
+    of each row's own position [1, L, 1] (int32), built on the host. They
+    depend on the call's offset, the rows it reads (``start``, ``n``) and
+    the layer's window, pool size and picks alone, so the layers of a kind
+    that read the same rows in a verify block share one pair
+    (``_step_positions``)."""
     q_pos = offset + np.arange(L, dtype=np.int64)
     key_pos = start + np.arange(n, dtype=np.int64)
     mask = key_pos[None, :] <= q_pos[:, None]
@@ -200,6 +201,12 @@ def _step_positions(offset: int, L: int, start: int, n: int, window: int,
     if picks:
         own = mx.array((q_pos // r).astype(np.int32).reshape(1, L, 1))
     return mx.array(mask), own
+
+
+# A layer with no window and no picks masks every cache row, so its pair
+# is built each call and never held: 16 of them would pin [L, cache]
+# masks, about 128 MB at 1M context.
+_step_positions = functools.lru_cache(maxsize=16)(_positions)
 
 
 def _zero_values(B: int, L: int, dtype) -> mx.array:
@@ -935,7 +942,8 @@ class HyV4FlashAttention(nn.Module):
         win = kv[:, :, lo:] if lo else kv
         win_mask = own = None
         if L > 1:
-            win_mask, own = _step_positions(
+            held = self.window or sel is not None
+            win_mask, own = (_step_positions if held else _positions)(
                 offset, L, start, rows - lo, self.window, r, sel is not None)
         if sel is not None:
             pool = kv[:, 0]
@@ -958,7 +966,10 @@ class HyV4FlashAttention(nn.Module):
         once a weight load rather than once a call."""
         held = self._sinks_held
         if held is None or held[0] is not self.sinks or held[1].dtype != dtype:
-            held = (self.sinks, self.sinks.astype(dtype))
+            cast = self.sinks.astype(dtype)
+            # Evaluated here, so no thread holds the cast as a lazy node.
+            mx.eval(cast)
+            held = (self.sinks, cast)
             # Not a parameter: kept out of the module's own dict.
             object.__setattr__(self, "_sinks_held", held)
         return held[1]
