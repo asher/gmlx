@@ -65,6 +65,7 @@ from gmlx.models.deepseek_v4.model import (
 )
 from gmlx.models.deepseek_v41.model import EngramTable
 from gmlx.models.hy_v4_flash import positions as rope_positions
+from gmlx.models.hy_v4_flash import engram_kernels
 from gmlx.models.hy_v4_flash import norm_kernels
 from gmlx.models.hy_v4_flash import records as _records
 from gmlx.models.hy_v4_flash import row_kernels
@@ -504,10 +505,21 @@ class Engram(nn.Module):
         """``h`` [B, L, hc, D], ``rows`` [B, L, cols, head_dim], ``live``
         [B, L] bool: False where the token takes no engram write."""
         B, L = rows.shape[0], rows.shape[1]
+        # The kernels have no backward, so training takes the ops.
+        fast = not self.training
+        r = (engram_kernels.lookup(rows, self.lookup_norm, ENGRAM_EPS)
+             if fast else None)
+        if r is None:
+            r = mx.fast.rms_norm(rows.astype(mx.float32), None, ENGRAM_EPS)
+            r = (r * self.lookup_norm).reshape(B, L, -1).astype(rows.dtype)
+        kv = self.wkv(r)
+        out = engram_kernels.write(self, h, kv, live, ENGRAM_EPS) if fast else None
+        return self._write(h, kv, live) if out is None else out
+
+    def _write(self, h: mx.array, kv: mx.array, live: mx.array) -> mx.array:
+        """The write to the streams from the projection ``kv``, op by op."""
+        B, L = kv.shape[0], kv.shape[1]
         hc, d = self.hc_mult, self.hidden_size
-        r = mx.fast.rms_norm(rows.astype(mx.float32), None, ENGRAM_EPS)
-        r = r * self.lookup_norm
-        kv = self.wkv(r.reshape(B, L, -1).astype(rows.dtype))
         kv = kv.astype(mx.float32).reshape(B, L, hc + 1, d) + self.kv_bias
         key = kv[:, :, :hc]
         value = kv[:, :, hc]
