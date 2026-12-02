@@ -42,7 +42,7 @@ from gmlx._vendor.mlx_lm.models.rope_utils import initialize_rope
 from gmlx._vendor.mlx_lm.models.switch_layers import SwitchGLU
 
 import gmlx.gen.prefill_decay as _prefill_decay
-from gmlx.cache.kv_append import depends_keys
+from gmlx.cache.kv_append import depends_keys, root_values
 from gmlx.cache.kv_cache import (
     MTP_UNDO_WIDTH,
     ArraysCache,
@@ -179,34 +179,23 @@ def _row_offsets(r: int) -> mx.array:
     return out
 
 
-@functools.cache
-def _zero_values_const(B: int, L: int, dtype) -> mx.array:
-    out = mx.zeros((B, 1, L, 1), dtype=dtype)
-    mx.eval(out)
-    return out
-
-
 def _zero_values(B: int, L: int, dtype) -> mx.array:
-    """What the unused value slot of a cache takes. A decode step gets one
-    evaluated constant behind a fresh handle, since a cache may keep the
-    array it is handed and write into it; a chunk gets its own zeros."""
-    if L > _GATHER_MAX_L:
-        return mx.zeros((B, 1, L, 1), dtype=dtype)
-    return _zero_values_const(B, L, dtype).__copy__()
+    """What the value slot of a cache that stores keys alone takes: rows of
+    zero width. ``root_values`` drops the write after each update."""
+    return mx.zeros((B, 1, L, 0), dtype=dtype)
 
 
 def _keep_writes(kv_cache, pool_cache) -> None:
-    """Hang the cache writes a step does not read on the keys the next
-    step reads, so each is evaluated a step later. Unread, a write's graph
-    grows until the step-block eval: the value slot, which holds nothing,
-    and the indexer's pool on a step whose indexer did not score it (below
-    the selection width; on the released model, every pooled row's pooling
-    up to 2048 keys). ``pool_cache`` is None on a step that scored the
-    pool: it is read, and holding its buffers a step longer could make the
-    next step's pool write copy the whole pool."""
+    """Hang the indexer's pool writes on a step whose indexer did not score
+    the pool (below the selection width; on the released model, every
+    pooled row's pooling up to 2048 keys) on the keys the next step reads,
+    so they are evaluated a step later. Unread, their graph grows until
+    the step-block eval. A step that scored the pool hangs nothing: it is
+    read, and holding its buffers a step longer could make the next step's
+    pool write copy the whole pool. The value slot hangs nothing either:
+    each update's write into it is dropped (``root_values``)."""
     deps = []
-    for v in (kv_cache.values,) + (
-            () if pool_cache is None else pool_cache.stored_arrays):
+    for v in pool_cache.stored_arrays:
         if isinstance(v, (tuple, list)):
             deps.extend(v)
         elif v is not None:
@@ -1106,6 +1095,7 @@ class HyV4FlashAttention(nn.Module):
         if kv_cache is not None:
             kv, _ = kv_cache.update_and_fetch(
                 kv, _zero_values(B, L, kv.dtype))
+            root_values(kv_cache)
             base = kv_cache.offset - kv.shape[2]
         S = kv.shape[2]
 
@@ -1122,8 +1112,8 @@ class HyV4FlashAttention(nn.Module):
                 object.__setattr__(self, "last_sel", sel)
             if _sparse_disabled():
                 sel = None
-        if kv_cache is not None:
-            _keep_writes(kv_cache, None if scored else pool_cache)
+        if kv_cache is not None and pool_cache is not None and not scored:
+            _keep_writes(kv_cache, pool_cache)
 
         out = None
         if L <= _GATHER_MAX_L:

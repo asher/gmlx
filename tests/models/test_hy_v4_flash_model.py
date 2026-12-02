@@ -335,9 +335,10 @@ def _decode_pending(model, rows):
 def test_a_step_leaves_no_cache_write_to_grow_unevaluated(monkeypatch, rows):
     # Below the selection width no step reads the indexer's pool, and no
     # step reads a value slot. Evaluating only each step's logits, as a
-    # decode loop does, must still evaluate those writes a step later, or
-    # their graph grows with every step until the next full eval. A step
-    # of 3 rows is a verify block's form.
+    # decode loop does, must leave neither write's graph growing with
+    # every step until the next full eval: the value slots drop their
+    # write, and the pool is evaluated a step later. A step of 3 rows is a
+    # verify block's form.
     import gmlx.models.hy_v4_flash.model as hf
 
     model = _model(index_topk=64)
@@ -346,27 +347,25 @@ def test_a_step_leaves_no_cache_write_to_grow_unevaluated(monkeypatch, rows):
     # A pooled row lands every 4 keys, so the count cycles; it must not
     # climb.
     assert max(pools[half:]) <= max(pools[:half]), pools
-    assert max(values[half:]) <= max(values[:half]), values
-    # The path that leaves the writes to the full eval: same logits, same
+    assert set(values) == {0}, values
+    # The path that leaves the pool to the full eval: same logits, same
     # cache state, bit for bit.
     monkeypatch.setattr(hf, "_keep_writes", lambda *a: None)
     logits0, pools0, values0, state0 = _decode_pending(model, rows)
     assert len(logits0) == len(logits) and len(state0) == len(state)
     for x, y in zip(logits + state, logits0 + state0):
         assert x.shape == y.shape and np.array_equal(x, y)
-    # That path does leave them growing.
+    # That path does leave it growing.
     assert pools0[-1] > max(pools0[:half]), pools0
-    assert values0[-1] > max(values0[:half]), values0
 
 
 @pytest.mark.parametrize("rows", [1, 3])
-def test_a_step_that_scores_the_pool_hangs_only_the_value_slot(
-        monkeypatch, rows):
+def test_a_step_that_scores_the_pool_hangs_nothing(monkeypatch, rows):
     # Past the selection width the indexer scores its pool every step, so
     # the pool's writes are read: hanging them would only hold each pool
     # buffer a step longer, and the next step's pool write could then copy
-    # the whole pool. The value slot still hangs, and below the width the
-    # pool does too.
+    # the whole pool. Below the width the pool hangs, and the value slot
+    # never does: its write is dropped.
     import gmlx.models.hy_v4_flash.model as hf
 
     hung = []
@@ -390,16 +389,71 @@ def test_a_step_that_scores_the_pool_hangs_only_the_value_slot(
         parts = [split_cache(c) for c in cache]
         pool = {id(t) for _, p in parts if p is not None
                 for t in p.stored_arrays if t is not None}
-        values = {id(kv.values) for kv, _ in parts}
-        assert pool and values <= deps
+        assert pool
         if a + rows <= topk:
-            assert pool <= deps
+            assert deps == pool
             below += 1
         else:
-            assert not pool & deps
+            assert not hung
             past += 1
         a += rows
     assert below and past
+
+
+def _held(cache):
+    """What the caches hold, as numpy arrays: the keys of a key cache and
+    the whole state of a pool or the token history, and the widths of the
+    value slots."""
+    from gmlx.cache.kv_cache import KVCache, RotatingKVCache
+
+    held, widths = [], set()
+    for entry in cache:
+        for c in getattr(entry, "caches", None) or (entry,):
+            if isinstance(c, (KVCache, RotatingKVCache)):
+                held.append(np.array(c.state[0]))
+                widths.add(c.values.shape[-1])
+            else:
+                held += [np.array(x) for _, x in tree_flatten(c.state)
+                         if isinstance(x, mx.array)]
+    return held, widths
+
+
+def _resume(model, cache, ids, rows=1):
+    """The logits of steps of ``rows`` tokens over ``ids`` from ``cache``,
+    then what the caches hold (``_held``)."""
+    logits = [np.array(model(mx.array([ids[a:a + rows]]), cache))
+              for a in range(0, len(ids), rows)]
+    held, widths = _held(cache)
+    return logits + held, widths
+
+
+@pytest.mark.parametrize("rows", [1, 3])
+def test_empty_value_slots_give_the_logits_and_caches_of_a_zero_column(
+        monkeypatch, rows):
+    # Nothing reads a value slot. Zero width gives the logits and caches
+    # the one zero column the slots held before gave, bit for bit, through
+    # a prefill chunk wider than a verify block and steps past the
+    # selection width and around the sliding window.
+    import gmlx.models.hy_v4_flash.model as hf
+
+    ids = [int(v) for v in np.random.default_rng(7).integers(0, VOCAB, 40)]
+
+    def run(model):
+        cache = model.make_cache()
+        first = np.array(model(mx.array([ids[:12]]), cache))
+        got, widths = _resume(model, cache, ids[12:12 + 8 * rows], rows)
+        return [first] + got, widths
+
+    model = _model()
+    got, widths = run(model)
+    monkeypatch.setattr(
+        hf, "_zero_values",
+        lambda B, L, dtype: mx.zeros((B, 1, L, 1), dtype=dtype))
+    want, widths1 = run(model)
+    assert widths == {0} and widths1 == {1}
+    assert len(got) == len(want)
+    for x, y in zip(got, want):
+        assert x.shape == y.shape and np.array_equal(x, y)
 
 
 def test_with_sparse_attention_off_the_pool_still_evaluates_a_step_later(
@@ -698,33 +752,6 @@ def test_a_cancelled_request_hands_its_turn_to_the_one_waiting(monkeypatch):
     (alone_b,), _ = _requests(lm, [b], 6)
     (cut_a, got_b), widest = _requests(lm, [a, b], 6, cancel_at=5)
     assert len(cut_a) < 6 and got_b == alone_b and widest == 1
-
-
-def _held(cache):
-    """What the caches hold, as numpy arrays: the keys of a key cache and
-    the whole state of a pool or the token history, and the widths of the
-    value slots."""
-    from gmlx.cache.kv_cache import KVCache, RotatingKVCache
-
-    held, widths = [], set()
-    for entry in cache:
-        for c in getattr(entry, "caches", None) or (entry,):
-            if isinstance(c, (KVCache, RotatingKVCache)):
-                held.append(np.array(c.state[0]))
-                widths.add(c.values.shape[-1])
-            else:
-                held += [np.array(x) for _, x in tree_flatten(c.state)
-                         if isinstance(x, mx.array)]
-    return held, widths
-
-
-def _resume(model, cache, ids, rows=1):
-    """The logits of steps of ``rows`` tokens over ``ids`` from ``cache``,
-    then what the caches hold (``_held``)."""
-    logits = [np.array(model(mx.array([ids[a:a + rows]]), cache))
-              for a in range(0, len(ids), rows)]
-    held, widths = _held(cache)
-    return logits + held, widths
 
 
 def test_an_apc_restore_decodes_as_the_cache_it_stored():

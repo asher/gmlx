@@ -54,7 +54,7 @@ from gmlx._vendor.mlx_lm.models.switch_layers import SwitchGLU
 from gmlx.cache import refusals
 from gmlx.envflags import env_bool, env_int
 from gmlx.cache.attention import create_attention_mask
-from gmlx.cache.kv_append import depends_keys
+from gmlx.cache.kv_append import depends_keys, root_values
 from gmlx.cache.kv_cache import ArraysCache, CacheList, KVCache
 from gmlx.models.deepseek_v4.hyper_connection import HyperHead
 from gmlx.models.hy_v4_flash import positions as rope_positions
@@ -120,9 +120,6 @@ def sparse_kq_ready(kv_lora_rank, rope_head_dim) -> bool:
             and env_bool("GMLX_HY4_SPARSE_KQ", True))
 
 
-# Queries per call that reuse one evaluated zero value slot: a decode step,
-# or a speculative verify block.
-_KQ_MAX_L = 8
 # Queries per call of kq's sparse decode kernel (its limit). A longer prefill
 # chunk runs in blocks of this many.
 _KQ_BLOCK = 4096
@@ -145,32 +142,20 @@ def _no_window(L: int) -> mx.array:
     return out
 
 
-@functools.cache
-def _zero_values_const(B: int, L: int, dtype) -> mx.array:
-    out = mx.zeros((B, 1, L, 1), dtype=dtype)
-    mx.eval(out)
-    return out
-
-
 def _zero_values(B: int, L: int, dtype) -> mx.array:
-    """What the unused value slot of a cache takes. A decode step gets one
-    evaluated constant behind a fresh handle, since a cache may keep the
-    array it is handed and write into it; a chunk gets its own zeros."""
-    if L > _KQ_MAX_L:
-        return mx.zeros((B, 1, L, 1), dtype=dtype)
-    return _zero_values_const(B, L, dtype).__copy__()
+    """What the value slot of a cache that stores keys alone takes: rows of
+    zero width. ``root_values`` drops the write after each update."""
+    return mx.zeros((B, 1, L, 0), dtype=dtype)
 
 
 def _keep_writes(kv_cache, idx_cache) -> None:
-    """Hang the cache writes no step reads on the keys of ``kv_cache``,
-    which the next step reads, so each is evaluated a step later. Unread,
-    a write's graph grows with every step until the step-block eval: the
-    value slot, which holds zeros, and the indexer cache write when the
-    selection goes unused."""
-    deps = [kv_cache.values]
+    """Hang the indexer's key write, which no step reads below the
+    selection width, on the keys of ``kv_cache``, which the next step
+    reads, so it is evaluated a step later. Unread, its graph grows with
+    every step until the step-block eval. The value slots hang nothing:
+    each update's write into them is dropped (``root_values``)."""
     if idx_cache is not None and idx_cache.keys is not None:
-        deps += [idx_cache.keys, idx_cache.values]
-    depends_keys(kv_cache, deps)
+        depends_keys(kv_cache, [idx_cache.keys])
 
 
 @functools.partial(mx.compile, shapeless=True)
@@ -258,8 +243,8 @@ class HyV4KVCache(KVCache):
     """MLA key rows that refuse ``--kv-bits``.
 
     Each key row is the latent then its rope half (``split_rows``), so
-    kq's sparse attention reads the rows in place; the value slot holds
-    one zero column. The rows append in place: a slice write copies the
+    kq's sparse attention reads the rows in place; the value slot has zero
+    width. The rows append in place: a slice write copies the
     whole buffer whenever the step before still holds it, which is every
     step of a pipelined decode (gmlx/cache/kv_append.py).
 
@@ -514,7 +499,8 @@ class HyV4Indexer(nn.Module):
         k = self._rope_tail(k, offset, pos)
 
         if cache is not None:
-            k, _ = cache.update_and_fetch(k, mx.zeros([B, 1, L, 0], k.dtype))
+            k, _ = cache.update_and_fetch(k, _zero_values(B, L, k.dtype))
+            root_values(cache)
         if k.shape[2] <= self.index_topk:
             return None
 
@@ -794,6 +780,7 @@ class HyV4Attention(nn.Module):
         if kv_cache is not None:
             kv, _ = kv_cache.update_and_fetch(
                 kv, _zero_values(B, L, kv.dtype))
+            root_values(kv_cache)
 
         if self.indexer is not None:
             top_k = self.indexer(x, qr, mask, cache=idx_cache, pos=pos)
