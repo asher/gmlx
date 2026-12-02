@@ -164,19 +164,22 @@ def _peak(fn) -> int:
     "array of arrays count", "tensor count"])
 def test_a_count_past_the_end_of_the_file_is_refused_before_any_walk(tmp_path, case):
     """A count or a length of 2^62 is refused as soon as it is read, over
-    a tiny file or an 8 MiB tail of zeros alike, holding next to nothing."""
-    heads = {
-        "kv count": _head(BIG, _s("general.architecture") + struct.pack("<I", 8) + _s("llama")),
-        "string length": _head(1, _s("abc") + struct.pack("<IQ", 8, BIG) + b"xyz"),
-        "u8 array count": _head(1, _array("abc", 0, BIG)),
-        "string array count": _head(1, _array("abc", 8, BIG)),
-        "array of arrays count": _head(1, _array("abc", 9, BIG)),
-        "tensor count": _head(0, n_tensors=BIG),
+    a tiny file or an 8 MiB tail of zeros alike, holding next to nothing:
+    the refusal names the bytes that count needs at the least."""
+    heads = {   # the header, and the fewest bytes each element of its count takes
+        "kv count": (_head(BIG, _s("general.architecture") + struct.pack("<I", 8)
+                           + _s("llama")), 13),
+        "string length": (_head(1, _s("abc") + struct.pack("<IQ", 8, BIG) + b"xyz"), 1),
+        "u8 array count": (_head(1, _array("abc", 0, BIG)), 1),
+        "string array count": (_head(1, _array("abc", 8, BIG)), 8),
+        "array of arrays count": (_head(1, _array("abc", 9, BIG)), 12),
+        "tensor count": (_head(0, n_tensors=BIG), 24),
     }
-    p = _file(tmp_path / "crafted.gguf", heads[case], 8 * MiB)
+    head, least = heads[case]
+    p = _file(tmp_path / "crafted.gguf", head, 8 * MiB)
 
     def scan():
-        with pytest.raises(ValueError, match="past the end of the file"):
+        with pytest.raises(ValueError, match=f"needs {least * BIG} bytes, past the end of the file"):
             scan_gguf(p)
     assert _peak(scan) < MiB
 
