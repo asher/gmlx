@@ -41,6 +41,7 @@ from typing import Any, List
 import mlx.core as mx
 import mlx.nn as nn
 
+from . import draft_kernels
 from . import model as hy
 from . import positions as rope_positions
 from gmlx._vendor.mlx_lm.models.mla import MultiLinear
@@ -406,8 +407,13 @@ class HyV4FlashDFly2Drafter(base.HyV4DFly2Drafter):
     def _context(self, layer: int, anchor: int):
         rank = int(self.config.text.kv_lora_rank)
         entry = self._entry(self.config.kv_layers[layer])
-        pos, keep = self._keys(
-            self._picked(self.config.index_layers[layer], anchor), anchor)
+        sel = self._picked(self.config.index_layers[layer], anchor)
+        if sel is not None:
+            keys = hy.split_cache(entry)[0].keys
+            if draft_kernels.context_eligible(keys, sel, rank):
+                return draft_kernels.context(keys, sel, anchor, self._kpool,
+                                             rank)
+        pos, keep = self._keys(sel, anchor)
         keep = keep & (pos < anchor)
         lat, pe = base.target_rows(entry, mx.where(keep, pos, 0), rank)
         bias = mx.where(keep, 0.0, _NEG).astype(mx.float32)

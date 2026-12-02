@@ -97,6 +97,27 @@ def _last_keys(anchor, width: int) -> mx.array:
     return mx.arange(start, start + width, dtype=mx.int32)
 
 
+def _weights_ops(qk, pp, bias, sink, scale):
+    s = (qk + pp) * scale + bias
+    total = mx.logaddexp(mx.logsumexp(s, axis=-1, keepdims=True), sink)
+    return mx.exp(s - total)
+
+
+_weights_fused = mx.compile(_weights_ops)
+
+
+def _weights(qk, pp, bias, sink, scale: float) -> mx.array:
+    """The attention weights of the float32 scores ``qk + pp``, scaled and
+    biased, against the heads' sinks. On the GPU the chain is compiled:
+    three dispatches for the ops' seven. Its sum with the sinks, fused
+    with the weights, parts from the ops by a few float32 ulps where a
+    sink tops a row's scores; a draft's tokens can move, the target's
+    output cannot. The ops elsewhere."""
+    if mx.default_device() != mx.gpu:
+        return _weights_ops(qk, pp, bias, sink, scale)
+    return _weights_fused(qk, pp, bias, sink, scale)
+
+
 class DFly2Attention(nn.Module):
     """Gated absorbed MLA with sinks over a context of target key rows
     plus the block's own rows. Names follow ``hy.HyV4Attention``."""
@@ -146,18 +167,16 @@ class DFly2Attention(nn.Module):
         pes = mx.concatenate(
             [c_pe.astype(mx.float32), pe.astype(mx.float32)], axis=2)
         qa = self.embed_q(q_nope).astype(mx.float32)
-        s = (qa @ keys.swapaxes(-1, -2)
-             + q_pe.astype(mx.float32) @ pes.swapaxes(-1, -2)) * self.scale
         k = int(c_bias.shape[0])
         bias = mx.concatenate(
             [mx.broadcast_to(c_bias[None], (n, k)), causal], axis=1)
-        s = s + bias
         sink = self.sinks.astype(mx.float32).reshape(1, -1, 1, 1)
-        total = mx.logaddexp(mx.logsumexp(s, axis=-1, keepdims=True), sink)
-        o = (mx.exp(s - total) @ keys).astype(x.dtype)
+        p = _weights(qa @ keys.swapaxes(-1, -2),
+                     q_pe.astype(mx.float32) @ pes.swapaxes(-1, -2),
+                     bias, sink, self.scale)
+        o = (p @ keys).astype(x.dtype)
         o = self.unembed_out(o).transpose(0, 2, 1, 3).reshape(B, n, -1)
-        o = o * mx.sigmoid(self.attn_gate(x)).astype(o.dtype)
-        return self.o_proj(o)
+        return self.o_proj(hy._output_gate(o, self.attn_gate(x)))
 
 
 class DFly2Layer(nn.Module):
