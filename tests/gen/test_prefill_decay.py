@@ -1220,9 +1220,10 @@ def test_a_split_prefill_beside_a_decode_prices_its_score_cap_from_this_macs_roo
     caps read the least room of its Macs, but the size cap of a prefill
     beside a decode sizes the buffers of a thread here: its score cap
     follows this Mac's room, as its own budget does."""
-    _hcap(monkeypatch, room=44 * GIB, legacy=1.0 * GB)
+    _hcap(monkeypatch, room=52 * GIB, legacy=1.0 * GB)
     # A follower with 4 GiB free: the split's floor.
     monkeypatch.setattr(pd, "cluster_floor", lambda room: min(room, 4 * GIB))
     assert pd._body_cap_bytes() == 2 * GIB
-    # Half of (44 less an 8 GiB score cap) holds 18 GiB: 1024 MB, not 2048.
+    # Half of (52 less an 8 GiB score cap) holds 22 GiB: 1024 MB, not the
+    # 2048 that half of (52 less 2) would hold at 24 GiB.
     assert pd.beside_cap_mb(2048) == 1024
