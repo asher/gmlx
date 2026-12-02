@@ -718,9 +718,10 @@ coordinator's next LOAD builds the range afresh.
 A LOAD's meta names the GGUF's `identity` (64 hex), the `file` to look
 for, the range `start` and `end`, and `kv_bytes`, the KV room the
 coordinator planned for that range. For a family whose forward a
-setting of the process changes, it also has `settings`, the
-coordinator's values by name (`SegmentAdapter.settings`; Kimi-K3's
-`GMLX_KIMI_ATTNRES`, read once at import). The follower looks in its
+setting of the process changes beyond rounding, it also has `settings`,
+the coordinator's values by name (`SegmentAdapter.settings`; Kimi-K3's
+`GMLX_KIMI_ATTNRES`, read once at import). Speed seams such as
+`GMLX_K3_MOE_MIX` are not carried. The follower looks in its
 model folders for a file of that basename and identity, and answers
 `E_NOT_FOUND` when it has none. A range that is no segment of the model,
 or one that holds layer 0, is `E_REFUSED`, and so is a LOAD whose

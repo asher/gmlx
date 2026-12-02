@@ -502,6 +502,7 @@ class _KimiK3Loop(_HybridLoop):
 
     def settings(self) -> dict[str, str]:
         # Read once at import, in each process: both ends must mix alike.
+        # GMLX_K3_MOE_MIX only picks where the expert sum runs.
         from gmlx.models import kimi_k3
 
         return {"GMLX_KIMI_ATTNRES": "1" if kimi_k3._ATTNRES else "0"}

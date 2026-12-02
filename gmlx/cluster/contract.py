@@ -156,9 +156,10 @@ class SegmentAdapter:
         return width, streams
 
     def settings(self) -> dict[str, str]:
-        """The settings of this process that change the family's forward,
-        by name, as their effective values. The coordinator sends its own
-        in LOAD, and a follower whose own differ refuses it."""
+        """The settings of this process that change what the family's
+        forward computes beyond rounding, by name, as their effective
+        values. The coordinator sends its own in LOAD, and a follower whose
+        own differ refuses it. A speed seam is none of them."""
         return {}
 
     def make_cache(self, owner, start, end) -> list:
