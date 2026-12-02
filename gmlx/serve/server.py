@@ -67,8 +67,11 @@ from gmlx.config import (
     table_env,
 )
 from gmlx.envflags import env_bool
+# Imported first, so its last exit hook runs after the hooks the serve and
+# its loads register (atexit runs the last registered first).
+from gmlx.serve import exit_join  # noqa: F401
 
-NO_CONFIG_LINE = ("No gmlx config yet. Run gmlx init to create ~/.config/gmlx/gmlx.yaml, "
+NO_CONFIG_LINE =("No gmlx config yet. Run gmlx init to create ~/.config/gmlx/gmlx.yaml, "
                   "or serve one model with gmlx serve <file.gguf>.")
 
 
@@ -3648,13 +3651,24 @@ def _serve(cfg: ServerCfg, a, reload_fn) -> int:
 def _serve_uvicorn(app, **kwargs) -> None:
     """uvicorn.run, with a stop's SIGTERM (gmlx serve stop) exiting through
     atexit as Ctrl-C does, so the workers stop and the caches flush before
-    the exit (gmlx.serve.exit_join.exit_on_sigterm)."""
+    the exit (gmlx.serve.exit_join.exit_on_sigterm). However the serve
+    ends, with a model still loading the process ends at once once the
+    ready workers stop (gmlx.serve.exit_join.end_if_loading)."""
     import uvicorn
 
-    from .exit_join import exit_on_sigterm
+    from .exit_join import end_if_loading, exit_on_sigterm
 
     exit_on_sigterm()
-    uvicorn.run(app, **kwargs)
+    code = 1
+    try:
+        uvicorn.run(app, **kwargs)
+        code = 0  # Ctrl-C: uvicorn takes it and returns
+    except SystemExit as e:  # a stop's SIGTERM, or a failed startup
+        code = (e.code if isinstance(e.code, int)
+                else 0 if e.code is None else 1)
+        raise
+    finally:
+        end_if_loading(code)
 
 
 def _print_models(models: dict) -> None:

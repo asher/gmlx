@@ -39,6 +39,8 @@ def hooks(monkeypatch):
     monkeypatch.setattr(exit_join, "_stops", [])
     monkeypatch.setattr(exit_join, "_hooked", False)
     monkeypatch.setattr(exit_join, "_exiting", False)
+    monkeypatch.setattr(exit_join, "_left", False)
+    monkeypatch.setattr(exit_join, "_code", 1)
     return seen
 
 
@@ -71,7 +73,7 @@ def test_a_stuck_worker_is_logged_and_a_second_ctrl_c_ends_the_join(
     # atexit goes on to the finalization.
     release = threading.Event()
     monkeypatch.setattr(_GEN.ResponseGenerator, "_run",
-                        lambda self: release.wait(30))
+                        lambda self: (self._ready.set(), release.wait(30)))
     rg = _GEN.ResponseGenerator("model")
     prior = signal.signal(signal.SIGINT, signal.default_int_handler)
     try:
@@ -104,7 +106,7 @@ def test_the_exit_joins_end_at_their_total_and_name_each_worker_left(
     monkeypatch.setattr(exit_join, "_EXIT_JOIN_S", 0.6)
     release = threading.Event()
     monkeypatch.setattr(_GEN.ResponseGenerator, "_run",
-                        lambda self: release.wait(30))
+                        lambda self: (self._ready.set(), release.wait(30)))
     gens = [_GEN.ResponseGenerator(f"m{i}") for i in range(3)]
     try:
         assert hooks == [exit_join._stop_all]
@@ -215,11 +217,7 @@ def test_a_sigterm_stop_exits_through_atexit(tmp_path):
     # signal again under the handler it found: the serve's must exit
     # through atexit (the workers' stops, the cache flushes), where the
     # default handler would end the process before it.
-    env = dict(os.environ)
-    env["PYTHONPATH"] = ROOT + os.pathsep + env.get("PYTHONPATH", "")
-    proc = subprocess.Popen(
-        [sys.executable, "-c", _SIGTERM_CHILD, str(tmp_path)], env=env,
-        stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    proc = _child(_SIGTERM_CHILD, tmp_path)
     try:
         deadline = time.monotonic() + 30
         while not (tmp_path / "ready").exists():
@@ -234,3 +232,145 @@ def test_a_sigterm_stop_exits_through_atexit(tmp_path):
             proc.wait()
     assert proc.returncode == 128 + signal.SIGTERM, err.decode()[-800:]
     assert (tmp_path / "atexit").read_text() == "ran"
+
+
+_LOADING_CHILD = """\
+import importlib
+import sys
+import time
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+
+import mlx.core as mx
+
+from gmlx.serve import exit_join
+from gmlx.serve.server import _serve_uvicorn
+
+gen = importlib.import_module("gmlx._vendor.mlx_vlm.server.generation")
+out = Path(sys.argv[1])
+
+
+def run(self):
+    if self.model_path == "loading":
+        # A load that holds a compile cache and does not end.
+        double = mx.compile(lambda x: x * 2 + 1)
+        mx.eval(double(mx.ones(4)))
+        while True:
+            time.sleep(0.5)
+    self._ready.set()
+    while self.requests.get() is not None or not self._stop:
+        pass
+    (out / "stopped").write_text("")
+
+
+gen.ResponseGenerator._run = run
+ready = gen.ResponseGenerator("ready")
+loading = gen.ResponseGenerator("loading")
+assert ready._ready.wait(10)
+# Work a user would miss, such as the assistant's queued memory writes.
+exit_join.at_exit(lambda: (out / "at_exit").write_text(""))
+# Queued work that Python's exit waits for before the atexit hooks.
+pool = ThreadPoolExecutor(1)
+for _ in range(60):
+    pool.submit(time.sleep, 0.5)
+
+
+async def app(scope, receive, send):
+    while True:
+        msg = await receive()
+        if msg["type"] == "lifespan.startup":
+            (out / "ready").write_text("")
+            await send({"type": "lifespan.startup.complete"})
+        elif msg["type"] == "lifespan.shutdown":
+            await send({"type": "lifespan.shutdown.complete"})
+            return
+
+
+_serve_uvicorn(app, host="127.0.0.1", port=0, log_level="warning")
+"""
+
+
+def _child(code, tmp_path):
+    env = dict(os.environ)
+    env["PYTHONPATH"] = ROOT + os.pathsep + env.get("PYTHONPATH", "")
+    return subprocess.Popen(
+        [sys.executable, "-c", code, str(tmp_path)], env=env,
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+
+
+def test_a_sigterm_during_a_load_ends_inside_serve_stops_wait(tmp_path):
+    # A stop during a model load: the ready worker still stops (its held
+    # stores and APC drain) and the at_exit hooks run, and the process ends
+    # with 143 well inside serve stop's 15 s, without waiting for a thread
+    # pool's queued work or finalizing with the loader alive.
+    proc = _child(_LOADING_CHILD, tmp_path)
+    try:
+        deadline = time.monotonic() + 30
+        while not (tmp_path / "ready").exists():
+            assert proc.poll() is None, proc.communicate()[1].decode()[-800:]
+            assert time.monotonic() < deadline
+            time.sleep(0.05)
+        t0 = time.monotonic()
+        proc.send_signal(signal.SIGTERM)
+        _, err = proc.communicate(timeout=60)
+        took = time.monotonic() - t0
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait()
+    err = err.decode()
+    assert proc.returncode == 128 + signal.SIGTERM, err[-800:]
+    assert took < 15, took
+    assert (tmp_path / "stopped").exists()
+    assert (tmp_path / "at_exit").exists()
+    assert ("gmlx-generation loading still loading its model at exit; "
+            "exiting without it.") in err
+
+
+_LAST_HOOK_CHILD = """\
+import atexit
+import importlib
+import sys
+import threading
+from pathlib import Path
+
+out = Path(sys.argv[1])
+atexit.register(lambda: (out / "earlier").write_text(""))
+from gmlx.serve import exit_join
+
+gen = importlib.import_module("gmlx._vendor.mlx_vlm.server.generation")
+atexit.register(lambda: (out / "later").write_text(""))
+exit_join._JOIN_S = 0.2
+
+
+def run(self):
+    self._ready.set()
+    threading.Event().wait()  # a request that does not end
+
+
+gen.ResponseGenerator._run = run
+worker = gen.ResponseGenerator("stuck")
+assert worker._ready.wait(10)
+exit_join.end_if_loading(5)
+sys.exit(5)
+"""
+
+
+def test_an_exit_that_leaves_a_worker_running_ends_before_finalizing(
+        tmp_path):
+    # A worker whose join ran out is still running: the exit ends from the
+    # hook registered at exit_join's import, after the hooks registered
+    # since and with the serve's status, so the finalization never runs
+    # with its thread alive.
+    proc = _child(_LAST_HOOK_CHILD, tmp_path)
+    try:
+        _, err = proc.communicate(timeout=60)
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait()
+    err = err.decode()
+    assert proc.returncode == 5, err[-800:]
+    assert "gmlx-generation stuck not joined after 0.2 s at exit" in err
+    assert (tmp_path / "later").exists()
+    assert not (tmp_path / "earlier").exists()

@@ -1095,7 +1095,7 @@ class ResponseGenerator:
         # join times out is left behind, and the exit can cut those short.
         from gmlx.serve.exit_join import stop_at_exit
 
-        stop_at_exit(self.stop_and_join)
+        stop_at_exit(self.stop_and_join, self.loading)
 
     def _effective_prefill_step_size(self) -> int:
         prefill_step_size = getattr(self, "prefill_step_size", None)
@@ -1105,13 +1105,23 @@ class ResponseGenerator:
             else int(prefill_step_size)
         )
 
-    def stop_and_join(self, timeout: float = 10.0):
+    def loading(self) -> bool:
+        """gmlx: whether the worker is still loading its model."""
+        return self._thread.is_alive() and not self._ready.is_set()
+
+    def stop_and_join(self, timeout: float = 10.0) -> bool:
+        """Stop the worker and join its thread for up to ``timeout`` s.
+        gmlx: returns whether the thread has ended."""
         self._stop = True
         self.requests.put(None)
+        from gmlx.serve.exit_join import exiting
+
+        if exiting() and self.loading():
+            logger.warning("%s still loading its model at exit; exiting "
+                           "without it.", self._thread.name)
+            return False
         self._thread.join(timeout=timeout)
         if self._thread.is_alive():
-            from gmlx.serve.exit_join import exiting
-
             # gmlx: at exit the process does not wait for the worker.
             logger.warning(
                 "%s not joined after %g s at exit; exiting without it, so "
@@ -1122,6 +1132,8 @@ class ResponseGenerator:
                 self._thread.name,
                 timeout,
             )
+            return False
+        return True
 
     def wait_until_ready(self, timeout: Optional[float] = None):
         if not self._ready.wait(timeout):

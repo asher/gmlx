@@ -8,48 +8,73 @@ after the interpreter is gone, and that emptying then crashes the process
 A worker registered here is stopped at exit, ahead of the finalization, so
 its thread ends while Python still runs.
 
-The workers stop one after another, each joined for up to 10 s and all of
-them for up to 12 s, so a stop's exit stays inside gmlx serve stop's 15 s
-before its SIGKILL: a later worker gets what is left, and none once it is
-spent. A worker not joined is logged by name, and the exit goes on without
-it. A second Ctrl-C during a join ends the exit hook there, and the workers
-after it are not stopped: on a server with several models, that is the way
-to leave at once.
+The workers stop one after another, each joined for up to 10 s, and the
+joins take at most 12 s of gmlx serve stop's 15 s before its SIGKILL: a
+later worker gets what is left, and none once it is spent. A worker not
+joined is logged by name. A second Ctrl-C during a join ends the exit hook
+there, and the workers after it are not stopped: on a server with several
+models, that is the way to leave at once.
+
+A worker still loading a model cannot be stopped, and a load can run far
+past the joins. When the serve ends with one loading (a stop's SIGTERM,
+Ctrl-C), ``end_if_loading`` stops the ready workers, runs the exit hooks
+registered with ``at_exit`` and ends the process, all within 14 s: Python's
+own exit would first wait for every thread pool's queued work, then
+finalize with the loader alive. The other exit hooks do not run then; they
+stop threads and print diagnostics, which the process end makes moot. Any
+other exit that leaves a worker running ends the same way, from the last
+exit hook, after every hook registered since, so the finalization never
+runs with the worker's thread alive.
 """
 
 from __future__ import annotations
 
 import atexit
 import logging
+import os
+import sys
 import threading
 import time
 import weakref
 
 _log = logging.getLogger(__name__)
 
-# The longest join of one worker at exit, and of all of them.
+# The longest join of one worker at exit, and of all of them, and the
+# longest end of the serve with a model still loading.
 _JOIN_S = 10.0
 _EXIT_JOIN_S = 12.0
+_END_S = 14.0
 
 _lock = threading.Lock()
-# Weak references to the stop methods registered, in order.
+# Weak references to the (stop, loading) methods registered, in order.
 _stops: list = []
 _hooked = False
 _exiting = False
+# Whether the exit left a worker running, and the status the process ends
+# with then: the serve's, else a failure.
+_left = False
+_code = 1
+# The exit hooks that run as well when the serve ends with a model loading.
+_also: list = []
 
 
-def stop_at_exit(stop) -> None:
+def _weak(fn):
+    if fn is None:
+        return lambda: None
+    return weakref.WeakMethod(fn) if hasattr(fn, "__self__") else (lambda: fn)
+
+
+def stop_at_exit(stop, loading=None) -> None:
     """Call ``stop(timeout=...)`` at interpreter exit: a bound method that
     stops its worker, joins the worker's thread for up to ``timeout``
-    seconds and logs the worker by name if it is still running. Held
-    weakly, so a worker dropped before then is not kept alive or stopped
-    again."""
+    seconds, logs the worker by name if it is still running and returns
+    False then. ``loading()`` tells whether the worker is still loading its
+    model. Held weakly, so a worker dropped before then is not kept alive
+    or stopped again."""
     global _hooked
-    ref = (weakref.WeakMethod(stop) if hasattr(stop, "__self__")
-           else (lambda: stop))
     with _lock:
-        _stops[:] = [r for r in _stops if r() is not None]
-        _stops.append(ref)
+        _stops[:] = [r for r in _stops if r[0]() is not None]
+        _stops.append((_weak(stop), _weak(loading)))
         if not _hooked:
             atexit.register(_stop_all)
             _hooked = True
@@ -64,6 +89,14 @@ def run_first() -> None:
         if _hooked:
             atexit.unregister(_stop_all)
             atexit.register(_stop_all)
+
+
+def at_exit(fn) -> None:
+    """Register ``fn`` with atexit, to run as well when the serve ends with
+    a model still loading (``end_if_loading``): an exit hook whose work a
+    user would miss, such as writes still queued."""
+    atexit.register(fn)
+    _also.append(fn)
 
 
 def exiting() -> bool:
@@ -87,17 +120,75 @@ def exit_on_sigterm() -> None:
     signal.signal(signal.SIGTERM, _exit)
 
 
+def end_if_loading(code: int) -> None:
+    """The serve ends with exit status ``code``. If a worker is still
+    loading, stop the ready ones, run the ``at_exit`` hooks and end the
+    process with ``code`` within ``_END_S``, skipping the thread pool joins,
+    the other exit hooks and the finalization."""
+    global _code
+    _code = code
+    with _lock:
+        refs = [loading() for _, loading in _stops]
+    if not any(fn is not None and fn() for fn in refs):
+        return
+    # A hook that outlasts the budget is cut short with the process.
+    timer = threading.Timer(_END_S, _end, (code,))
+    timer.daemon = True
+    timer.start()
+    try:
+        _stop_all()
+        for fn in reversed(_also):
+            try:
+                fn()
+            except Exception:  # noqa: BLE001
+                _log.exception("an exit hook failed")
+    finally:
+        _end(code)
+
+
 def _stop_all() -> None:
-    global _exiting
+    global _exiting, _left
     _exiting = True
     with _lock:
         refs, _stops[:] = list(_stops), []
     end = time.monotonic() + _EXIT_JOIN_S
-    for ref in refs:
-        stop = ref()
-        if stop is None:
-            continue
-        try:
-            stop(timeout=max(0.0, min(_JOIN_S, end - time.monotonic())))
-        except Exception:  # noqa: BLE001
-            _log.exception("stopping a worker at exit failed")
+    stopped = 0
+    try:
+        for stop_ref, loading_ref in refs:
+            stop, loading = stop_ref(), loading_ref()
+            if stop is not None:
+                # A load does not stop, so its join is not waited on.
+                wait = (0.0 if loading is not None and loading()
+                        else max(0.0, min(_JOIN_S, end - time.monotonic())))
+                try:
+                    if stop(timeout=wait) is False:
+                        _left = True
+                except Exception:  # noqa: BLE001
+                    _left = True
+                    _log.exception("stopping a worker at exit failed")
+            stopped += 1
+    finally:
+        if stopped < len(refs):
+            _left = True
+
+
+def _end(code: int) -> None:
+    """Flush the logs and the standard streams and end the process with
+    ``code``, with no thread pool join, atexit hook or finalization."""
+    try:
+        logging.shutdown()
+        for stream in (sys.stdout, sys.stderr):
+            if stream is not None:
+                stream.flush()
+    finally:
+        os._exit(code)
+
+
+def _last() -> None:
+    # Registered at import, so it runs after the hooks registered since:
+    # the workers' stops and what their loads registered.
+    if _left:
+        _end(_code)
+
+
+atexit.register(_last)

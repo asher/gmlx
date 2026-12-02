@@ -15,7 +15,6 @@ left alone: their remnant is exactly what makes the next load warm.
 
 from __future__ import annotations
 
-import atexit
 import ctypes
 import os
 import sys
@@ -175,7 +174,9 @@ def register_streaming_release(paths) -> None:
     if group not in _groups:
         _groups.append(group)
     if not _hook_installed:
-        atexit.register(_exit_sweep)
+        # Also when a serve stop lands during a model load.
+        from gmlx.serve.exit_join import at_exit
+        at_exit(_exit_sweep)
         _hook_installed = True
 
 

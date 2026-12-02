@@ -439,10 +439,25 @@ poll never crashes, since the thread then wakes before the GIL state is torn dow
   `gmlx/_vendor/mlx_vlm/server/generation.py` registers its `stop_and_join`, so its worker
   returns and its thread is joined, and the cache is emptied, while Python still runs. The
   serve's SIGTERM handler (`exit_on_sigterm`) takes `gmlx serve stop` through atexit too. A
-  join waits up to 10 s and all of them up to 12 s, inside serve stop's 15 s; a worker not
+  join waits up to 10 s, and the joins take at most 12 s of serve stop's 15 s; a worker not
   joined is logged by name and the exit goes on, and a second Ctrl-C during a join leaves the
-  hook, and the exit goes on. A worker still running when its join ends can still crash the
-  exit.
+  hook, and the exit goes on. A load does not stop, so when the serve ends with a worker
+  still loading, `end_if_loading` stops the ready workers, runs the hooks registered with
+  `at_exit` (the assistant's queued memory writes, a streamed model's page cache release) and
+  ends the process with `os._exit` within 14 s, ahead of Python's wait for queued thread pool
+  work and of the finalization. Any other exit that leaves a worker running ends the same way
+  from the last atexit hook, registered when `exit_join` is imported, with the serve's exit
+  status.
 - Test: `tests/serve/test_exit_join.py` starts a generation worker that runs a compiled
-  function and waits for requests, and holds that the exit hook stops and joins it, and that
-  a stuck worker is logged by name and a Ctrl-C during the join ends it.
+  function and waits for requests, and holds that the exit hook stops and joins it
+  (`test_the_generation_worker_is_stopped_and_joined_at_exit`), that a stuck worker is logged
+  by name and a Ctrl-C during the join ends it, that the joins end at their total and name
+  each worker left (`test_the_exit_joins_end_at_their_total_and_name_each_worker_left`), that
+  a ready worker stops before the hooks its load registered
+  (`test_a_ready_worker_stops_before_the_hooks_its_load_registered`), that a SIGTERM stop
+  exits through atexit (`test_a_sigterm_stop_exits_through_atexit`), that a SIGTERM during a
+  load stops the ready worker, runs the `at_exit` hooks and ends with 143 inside 15 s past a
+  thread pool's queued work
+  (`test_a_sigterm_during_a_load_ends_inside_serve_stops_wait`), and that an exit leaving a
+  worker running ends from the last hook with the serve's status
+  (`test_an_exit_that_leaves_a_worker_running_ends_before_finalizing`).
