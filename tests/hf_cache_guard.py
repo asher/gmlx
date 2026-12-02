@@ -16,6 +16,8 @@ import sys
 
 # The guarded folders, each ending in a separator.
 ROOTS: tuple = ()
+# The environment the guarded folders were found from, as the run started.
+STARTED: dict = {}
 # (event, path) of each refused write, until a test's check takes them.
 WRITES: list = []
 
@@ -75,8 +77,9 @@ def _hook(event, args):
 
 def install(environ) -> None:
     """Guard the caches ``environ`` names, once per process."""
-    global ROOTS, _installed
+    global ROOTS, STARTED, _installed
     ROOTS = roots(environ)
+    STARTED = dict(environ)
     if not _installed:
         sys.addaudithook(_hook)
         _installed = True

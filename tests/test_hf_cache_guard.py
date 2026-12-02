@@ -24,9 +24,15 @@ def guarded(monkeypatch, tmp_path):
 
 
 def test_the_guard_is_on_for_the_users_cache():
-    home = os.path.expanduser(os.environ.get("HF_HOME")
-                              or "~/.cache/huggingface")
+    """The guard covers the cache that the environment the run started in
+    names, before the suite moved XDG_CACHE_HOME to a folder of its own
+    (conftest.py): HF_HOME, by default in the user's cache folder."""
+    env = hf_cache_guard.STARTED
+    home = os.path.expanduser(env.get("HF_HOME") or os.path.join(
+        env.get("XDG_CACHE_HOME") or "~/.cache", "huggingface"))
     assert os.path.realpath(home) + os.sep in hf_cache_guard.ROOTS
+    private = os.path.realpath(os.environ["XDG_CACHE_HOME"]) + os.sep
+    assert not any(r.startswith(private) for r in hf_cache_guard.ROOTS)
 
 
 @pytest.mark.parametrize("write", [

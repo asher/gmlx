@@ -1676,6 +1676,15 @@ def test_header_meta_invalidates_on_mtime_size_change(_hm, tmp_path):
     assert _hm["n"] == 2
 
 
+def test_no_test_writes_the_header_cache_of_the_user_running_the_suite():
+    """The suite runs with a cache folder of its own (conftest.py), so the
+    header-meta cache that every scan of a test writes lands there, out of
+    the home folder of the user running it."""
+    home = os.path.realpath(os.path.expanduser("~"))
+    got = os.path.realpath(disc._header_cache_path())
+    assert not (got + os.sep).startswith(home + os.sep), got
+
+
 def test_header_meta_unreadable_is_silent_none(monkeypatch, tmp_path, capsys):
     monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / "xdg"))
     monkeypatch.setattr(disc, "_HEADER_MEMO", {})

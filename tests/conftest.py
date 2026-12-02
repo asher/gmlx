@@ -81,6 +81,17 @@ def _private_basetemp(config) -> None:
     os.environ.setdefault("GMLX_PYTEST_OUTER", "1")
 
 
+def _private_cache(config) -> None:
+    """Give the run a cache folder of its own, so no test, and no process
+    a test starts, writes the cache folder of the user running the suite:
+    the header-meta cache, the prefix store and every other gmlx cache
+    follow XDG_CACHE_HOME. Under /tmp, as the socket paths in it must stay
+    short."""
+    root = os.path.realpath(tempfile.mkdtemp(prefix="gmlx-xc-", dir="/tmp"))
+    os.environ["XDG_CACHE_HOME"] = root
+    config.add_cleanup(lambda: shutil.rmtree(root, ignore_errors=True))
+
+
 def pytest_configure(config):
     _private_basetemp(config)
     # Every test sees the CI runner unless it declares a Mac with
@@ -105,6 +116,9 @@ def pytest_configure(config):
     import hf_cache_guard
 
     hf_cache_guard.install(os.environ)
+    # After the guard, which keeps guarding the Hugging Face cache that the
+    # user's own XDG_CACHE_HOME names.
+    _private_cache(config)
 
     # gmlx first, as the console entry point does. The import loads no MLX.
     import gmlx  # noqa: F401
