@@ -43,6 +43,7 @@ from gmlx.load.loader import (
     materialize_module_arrays,
     model_is_moe,
     print_inventory,
+    warm_kernels,
     weights_source_key,
 )
 from gmlx.load.mtp_target import (
@@ -2801,6 +2802,9 @@ def load_mtp_model(
     tokenizer = TokenizerWrapper(raw_tokenizer, eos_token_ids=eos_ids)
 
     materialize_module_arrays(model, drafter)
+    # The text target's kernel warms, as load_model's (load_vlm_mtp_model
+    # gets them from load_vlm_model).
+    warm_kernels(model, _mt, activation_dtype(_mt), _log)
     if before_wire is not None:
         loadlog.stage("applying adapter")
         before_wire(model.language_model, config)

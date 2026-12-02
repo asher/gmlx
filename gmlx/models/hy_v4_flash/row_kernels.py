@@ -486,7 +486,7 @@ def warm_router_rows(model, dtype) -> int:
                 out = _router_rows(mx.zeros((rows, K), dtype=dtype), w)
                 guard.eval(out, site="hy4-router-warm", owner="scratch")
                 n += 1
-    except Exception as e:  # noqa: BLE001 - a warm only
+    except Exception as e:  # a warm only: calls build on demand
         from gmlx.load import loadlog
 
         first = (str(e).strip().splitlines() or [""])[0][:200]

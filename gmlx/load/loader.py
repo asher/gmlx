@@ -1695,16 +1695,32 @@ def merge_indexer_sidecar(gguf_path, arch, arrays, kquant_meta, meta,
             f"{os.path.basename(sidecar)}")
 
 
-def warm_router_kernels(model, act_dtype, log) -> int:
-    """Build the router rows kernels of a Hy4 or Hy4-flash model at load:
-    each width of a verify block is its own kernel, which would otherwise
-    build on that width's first request."""
-    from gmlx.models.hy_v4_flash.row_kernels import warm_router_rows
+# The load-time kernel warms by model type, text and vision: each builds
+# kernels of its family that would otherwise build on the first request.
+# V4.1 runs other variants of the dsa kernels (causal prefill, the
+# candidate-set decode), so the DeepSeek-V4 warm set would not cover it.
+_DSA_WARM_TYPES = ("deepseek_v4", "deepseek_v4_vl")
+# Each width of a verify block is its own router kernel.
+_ROUTER_WARM_TYPES = ("hy_v4", "hy_v4_flash", "hy_v4_vl", "hy_v4_flash_vl")
 
+
+def warm_kernels(model, model_type, act_dtype, log) -> int:
+    """Build the kernels of ``model_type``'s family that load warms, after
+    the install: every loader (text, vision, MTP target) calls this once.
+    Returns the count built; 0 for a type with no warm."""
     t_warm = time.perf_counter()
-    n_warm = warm_router_rows(model, act_dtype)
+    if model_type in _DSA_WARM_TYPES:
+        from gmlx.models.deepseek_v4.model import warm_kernel_pipelines
+
+        n_warm, what = warm_kernel_pipelines(), "dsa indexer kernel pipelines"
+    elif model_type in _ROUTER_WARM_TYPES:
+        from gmlx.models.hy_v4_flash.row_kernels import warm_router_rows
+
+        n_warm, what = warm_router_rows(model, act_dtype), "router rows kernels"
+    else:
+        return 0
     if n_warm:
-        log(f"[warm] {n_warm} router rows kernels compiled "
+        log(f"[warm] {n_warm} {what} compiled "
             f"({time.perf_counter() - t_warm:.2f}s)")
     return n_warm
 
@@ -2163,21 +2179,7 @@ def load_model(
             f"layers, b/a matvecs concatenated on {counts['gdn_ba_cat']}")
     if n_fused_gemv:
         _log(f"[install] gemv row fusion on {n_fused_gemv} projection pairs")
-    if config.get("model_type") in ("deepseek_v4", "deepseek_v4_vl"):
-        # V4.1 runs other variants of these kernels (causal prefill, the
-        # candidate-set decode), so this warm set would not cover it.
-        from gmlx.models.deepseek_v4.model import warm_kernel_pipelines
-
-        t_warm = time.perf_counter()
-        n_warm = warm_kernel_pipelines()
-        if n_warm:
-            _log(
-                f"[warm] {n_warm} dsa indexer kernel pipelines compiled "
-                f"({time.perf_counter() - t_warm:.2f}s)"
-            )
-    # A text load of a Hy4 GGUF; load_vlm_model warms its vision types.
-    if config.get("model_type") in ("hy_v4", "hy_v4_flash"):
-        warm_router_kernels(model, act_dtype, _log)
+    warm_kernels(model, config.get("model_type"), act_dtype, _log)
 
     # 8. tokenizer (synthesized from GGUF metadata), wrapped with the full EOS
     #    set so generation stops on turn-end tokens (e.g. gemma-4 <turn|>).
