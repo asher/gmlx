@@ -185,6 +185,8 @@ class SegmentHost:
         self.spec = spec
         self.model: Any = None
         self.adapter: Any = None
+        # (width, streams) of the hidden state, from the model's config.
+        self.dims: tuple[int, int | None] | None = None
         self.held: dict[int, _Held] = {}
         self.live = 0
         self.handles = 0
@@ -340,11 +342,17 @@ class SegmentHost:
         self.call(self._load, phase="load")
 
     def _load(self) -> None:
+        model, adapter = self._build()
+        # The hidden state every FORWARD is checked against, read here so a
+        # model whose config gives none is refused at its LOAD.
+        self.dims = adapter.hidden_dims(model)
+        self.model, self.adapter = model, adapter
+
+    def _build(self):
         spec = self.spec
         spec.progress.state = protocol.STATE_LOADING
         if spec.loader is not None:
-            self.model, self.adapter = spec.loader(spec)
-            return
+            return spec.loader(spec)
         from gmlx.load.loader import load_model
 
         from .contract import adapter_for
@@ -363,7 +371,7 @@ class SegmentHost:
         adapter = adapter_for(str(config.get("model_type") or spec.model_type))
         if adapter is None:
             raise ClusterRefusal(f"{spec.model_type} is not split")
-        self.model, self.adapter = model, adapter
+        return model, adapter
 
     # The ops, each on the segment's thread.
 
@@ -403,7 +411,7 @@ class SegmentHost:
         trunk = self.adapter.trunk_of(self.model)
         spec = self._cluster_spec(trunk)
         h, carry = _forward_inputs(tensors, spec)
-        _check_hidden(h, spec, trunk)
+        _check_hidden(h, spec, self.dims)
         held = None
         if handle:
             held = self.held.get(handle)
@@ -748,18 +756,14 @@ def _forward_inputs(tensors: list, spec) -> tuple[Any, dict]:
     return hidden[0].to_mx(), carry
 
 
-def _check_hidden(h, spec, trunk) -> None:
-    """A hidden state of the trunk's rank and width, with rows and
-    columns, and a wide trunk's streams."""
-    args = getattr(trunk, "args", None)
-    width = getattr(args, "hidden_size", None)
-    streams = getattr(args, "hc_mult", None) if spec.hidden_rank == 4 else None
-    if h.ndim != spec.hidden_rank or 0 in h.shape[:2] or (
-            isinstance(width, int) and h.shape[-1] != width) or (
-            isinstance(streams, int) and h.shape[2] != streams):
-        want = f"rank {spec.hidden_rank}" + (f", width {width}" if isinstance(width, int)
-                                             else "")
-        want += f", {streams} streams" if isinstance(streams, int) else ""
+def _check_hidden(h, spec, dims) -> None:
+    """A hidden state of the trunk's rank, with rows and columns, and of
+    ``dims``, the model's width and a wide trunk's streams."""
+    width, streams = dims
+    if h.ndim != spec.hidden_rank or 0 in h.shape[:2] or h.shape[-1] != width or (
+            streams is not None and h.shape[2] != streams):
+        want = f"rank {spec.hidden_rank}, width {width}"
+        want += f", {streams} streams" if streams is not None else ""
         raise SegmentOpError(Status.E_PROTO, f"a hidden state of shape {tuple(h.shape)}; "
                                              f"this segment takes {want}")
 

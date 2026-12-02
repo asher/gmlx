@@ -34,6 +34,10 @@ class _Layers:
     def make_cache(owner, start, end):
         return [KVCache() for _ in range(start, end)]
 
+    @staticmethod
+    def hidden_dims(owner):
+        return 32, None
+
 
 def _spec(path, weight_gb, kv_gb=0.0, start=2, end=4, load=None):
     loads = []

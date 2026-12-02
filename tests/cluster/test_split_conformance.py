@@ -412,3 +412,54 @@ def test_a_hidden_state_with_another_stream_count_is_a_protocol_error(split_env)
         env.link.request(protocol.Op.FORWARD, model=env.split.hops[0].model_id,
                          tensors=[protocol.Tensor.from_mx(h, protocol.ROLE_HIDDEN)])
     assert e.value.status == Status.E_PROTO and "4 streams" in str(e.value)
+
+
+def _follower(fam, edit=lambda model: None):
+    """The host of a tiny model's layers from its first cut, ``edit``
+    applied to the model it loads."""
+    from gmlx.cluster.host import SegmentHost
+
+    ref = build(fam)
+    adapter = contract.adapter_for(fam)
+    spec = adapter.spec(adapter.trunk_of(ref))
+    seg = Segment(spec.cuts[0], spec.n_layers, spec.n_layers)
+
+    def load(s):
+        t = copy(ref, fam)
+        adapter.prune(t, seg)
+        edit(t)
+        return t, adapter
+    return SegmentHost(SegmentSpec(path="/m.gguf", identity=IDENT, segment=seg, model_type=fam,
+                                   weight_bytes=0, kv_bytes=0, loader=load))
+
+
+@pytest.mark.parametrize("fam", sorted(CONFIGS))
+def test_a_follower_refuses_a_hidden_state_of_another_width(fam):
+    """Every family's follower reads the width from the model's config,
+    and a wide one its stream count."""
+    from gmlx.cluster import protocol
+    from gmlx.cluster.errors import Status
+    from gmlx.cluster.host import SegmentOpError
+
+    host = _follower(fam)
+    try:
+        host.load()
+        width, streams = CONFIGS[fam]["hidden_size"], CONFIGS[fam].get("hc_mult")
+        shape = (1, 2, width + 1) if streams is None else (1, 2, streams, width + 1)
+        h = protocol.Tensor.from_mx(mx.zeros(shape, mx.float32), protocol.ROLE_HIDDEN)
+        with pytest.raises(SegmentOpError) as e:
+            host.call(lambda: host.forward(0, [h]))
+        assert e.value.status == Status.E_PROTO and f"width {width}" in e.value.message
+    finally:
+        host.stop()
+
+
+def test_a_model_whose_config_gives_no_width_is_refused_at_its_load():
+    from gmlx.cluster.errors import ClusterRefusal
+
+    host = _follower("llama", lambda model: setattr(model.args, "hidden_size", None))
+    try:
+        with pytest.raises(ClusterRefusal, match="gives no hidden width"):
+            host.load()
+    finally:
+        host.stop()

@@ -142,6 +142,19 @@ class SegmentAdapter:
         has a segment return only what it made."""
         return back
 
+    def hidden_dims(self, owner) -> tuple[int, int | None]:
+        """``(width, streams)`` of the hidden state that crosses a cut, from
+        the model's config; ``streams`` for a wide trunk, else None.
+        Raises ClusterRefusal when the config gives none."""
+        trunk = self.trunk_of(owner)
+        wide = self.spec(trunk).hidden_rank == 4
+        width = _config_value(trunk, owner, "hidden_size")
+        streams = _config_value(trunk, owner, "hc_mult") if wide else None
+        if not isinstance(width, int) or (wide and not isinstance(streams, int)):
+            raise ClusterRefusal(f"the config of {type(owner).__name__} gives no hidden "
+                                 f"{'width and stream count' if wide else 'width'}")
+        return width, streams
+
     def make_cache(self, owner, start, end) -> list:
         raise NotImplementedError
 
@@ -180,6 +193,22 @@ class SegmentAdapter:
             h, back = self.layers(seg_trunk, h, cache_seg, start, end, aux, given)
             carry = self.merge_carry(trunk, carry, back)
         return self.end(trunk, h, carry, kw)
+
+
+def _config_value(trunk, owner, name):
+    """``name`` from the config of ``trunk`` or else ``owner`` (``args`` or
+    ``config``, or its text config), or None."""
+    def get(c, key):
+        return c.get(key) if isinstance(c, dict) else getattr(c, key, None)
+
+    for obj in (trunk, owner):
+        for attr in ("args", "config"):
+            cfg = getattr(obj, attr, None)
+            for c in (cfg, None if cfg is None else get(cfg, "text_config")):
+                value = None if c is None else get(c, name)
+                if value is not None:
+                    return value
+    return None
 
 
 def _known_class(trunk, names):

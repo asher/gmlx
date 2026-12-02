@@ -77,6 +77,14 @@ class _Marked:
         self._kq_streaming = streamed
 
 
+class _Width:
+    """A segment adapter that gives only the hidden state's dims."""
+
+    @staticmethod
+    def hidden_dims(owner):
+        return 32, None
+
+
 @pytest.fixture
 def phases(monkeypatch):
     """cb_phase live on the real caps: global caps of GLOBAL, prefill on
@@ -172,7 +180,7 @@ def test_a_segment_with_a_row_in_flight_is_a_decode_beside_a_local_prefill(phase
     host = SegmentHost(SegmentSpec(
         path="/m.gguf", identity="ab" * 32, segment=Segment(2, 4, 4),
         model_type="llama", weight_bytes=0, kv_bytes=0,
-        loader=lambda spec: (_Marked(False), None)))
+        loader=lambda spec: (_Marked(False), _Width())))
     in_op, flipped, op_done, checked, freed = (threading.Event() for _ in range(5))
 
     def decode():

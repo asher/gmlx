@@ -49,6 +49,10 @@ class _Layers:
     def make_cache(owner, start, end):
         return [KVCache() for _ in range(start, end)]
 
+    @staticmethod
+    def hidden_dims(owner):
+        return 32, None
+
 
 def _stub_segment(pool, path, gb=4.0, teardown=None):
     seen: list = []
