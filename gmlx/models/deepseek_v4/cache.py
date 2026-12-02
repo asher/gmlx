@@ -604,8 +604,8 @@ class DS4PoolingCache(_BaseCache):
     def trim(self, n):
         """Drop the last ``n`` rows. Within the update the undo log holds,
         a trim keeps the log: a later trim of the same update lands where
-        one trim of the sum would (a speculative rollback at an assumed
-        accept, then one to the real count)."""
+        one trim of the sum would (a counted round's rollback to the walk's
+        count, then a stop's rollback to the rows delivered)."""
         if n <= self.remainder:
             self.remainder -= n
             # Rows of the open group only: the state is the update replayed

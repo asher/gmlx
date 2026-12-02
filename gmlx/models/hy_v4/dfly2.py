@@ -472,7 +472,14 @@ class HyV4DFly2Drafter(nn.Module):
         ctxs = [self._context(i, anchor) for i in range(len(self.layers))]
         h = self.block_hidden(anchor_tok, hidden, ctxs,
                               anchor + self._rope_delta())
-        mx.async_eval(h)
+        if counted is None:
+            # Drafted with the GPU idle: the block's hidden runs while the
+            # host builds the chain. A counted block is drafted behind the
+            # verify still in flight, and a submit here would wait in MLX's
+            # hold on in-flight command buffers until the verify drains,
+            # leaving the chain's build after it. There the whole block is
+            # built first and goes in one submit.
+            mx.async_eval(h)
         vocab = int(self.config.text.vocab_size)
         floor, on_conf = self._cut_floor(
             not greedy and stash is not None
