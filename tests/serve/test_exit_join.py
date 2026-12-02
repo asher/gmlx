@@ -88,11 +88,12 @@ def test_a_stuck_worker_is_logged_and_a_second_ctrl_c_ends_the_join(
         exit_join.stop_at_exit(lambda timeout: later.append(1))
         threading.Timer(0.3, signal.pthread_kill,
                         (threading.main_thread().ident, signal.SIGINT)).start()
-        # The Ctrl-C comes during the join: the hook ends there, so the
-        # worker after it is not stopped.
+        # The Ctrl-C comes during the join: the hook ends there, well before
+        # the join's timeout, so the worker after it is not stopped.
+        t0 = time.monotonic()
         with pytest.raises(KeyboardInterrupt):
             hooks[0]()
-        assert not later
+        assert time.monotonic() - t0 < exit_join._JOIN_S / 2 and not later
     finally:
         signal.signal(signal.SIGINT, prior)
         release.set()

@@ -630,6 +630,12 @@ def _requests(lm, prompts, n, join_at=3, cancel_at=None):
                 for p in prompts[1:]:
                     insert(p)
             if step == cancel_at:
+                # The others are still queued, not admitted.
+                waiting = [seq[0] for seq in gen._unprocessed_sequences]
+                batch = gen._generation_batch
+                running = batch.uids if batch is not None else []
+                assert all(u in waiting and u not in running
+                           for u in uids[1:])
                 assert gen.remove(uids[0])
     finally:
         gen.close()
