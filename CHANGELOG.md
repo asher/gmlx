@@ -57,6 +57,8 @@ adhere to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   Ultra, and a near-tied token can differ from earlier releases on M5 GPUs.
 - Llama 3 class models (head dim 128, grouped-query attention) decode faster
   at long context, alone or in a batch.
+- A prompt that prefills while another model decodes takes less memory when
+  free memory is short, and that decode runs slower then.
 - gmlx requires mlx 0.32.5 and mlx-kquant 0.6.0.
 
 ### Fixed
