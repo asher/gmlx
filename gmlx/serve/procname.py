@@ -18,10 +18,13 @@ so it never leaks to grandchildren (MCP tool servers, launchd agents, ...).
 The menu bar additionally runs from a minimal app bundle: notification
 attribution follows NSBundle.mainBundle of the running executable, so a bare
 renamed stub still reports the interpreter's bundle. The bundle, with the
-launchd agents' trampoline in it, is signed ad hoc, best effort; where
+launchd agents' trampoline in it, is signed ad hoc, best effort, in a
+staging copy whose signed files are then renamed into place; where
 codesign is missing or fails, it runs the stub as copied, under the stub's
-own signature. Every helper degrades to ``None`` (caller falls back to
-``sys.executable``) rather than raising into the serve path.
+own signature, and a stamp keeps later launches from signing again until
+codesign or the stub changes or the service is installed again. Every
+helper degrades to ``None`` (caller falls back to ``sys.executable``)
+rather than raising into the serve path.
 
 TCC (microphone, notifications) keys its grants to the binary's code
 signature, and an ad-hoc signature is a per-binary hash: rewriting the copy
@@ -41,10 +44,12 @@ import contextvars
 import hashlib
 import logging
 import os
+import shutil
 import struct
 import subprocess
 import sys
 import tempfile
+import time
 import uuid
 from pathlib import Path
 
@@ -59,6 +64,12 @@ SERVICE = "_gmlx._tcp"
 # lie in a share that a container client writes, and launch signs the
 # menu bar bundle when it starts a server.
 _CODESIGN = "/usr/bin/codesign"
+# Seconds one codesign call may take; one that takes longer is a signing
+# failure, so a codesign that does not return never holds the launch.
+_CODESIGN_TIMEOUT = 60
+# A staging bundle older than this was left by a launch killed while it
+# signed (three codesign calls at most), and the next signing removes it.
+_STAGE_STALE_S = 600
 # The namespace of the bundle executable's own LC_UUID. The copied stub
 # would otherwise share the interpreter's, and macOS's Local Network
 # privacy tells programs apart by it (Apple TN3179). Fixed, so the UUID
@@ -379,29 +390,93 @@ def _set_own_uuid(exe: Path) -> bool:
     return changed
 
 
-def _sign_bundle(exe: Path, script: Path | None) -> str | None:
-    """Sign the trampoline ``script``, when there is one, and then the
-    bundle of ``exe`` ad hoc under the bundle id, so the bundle's seal
-    holds the trampoline as signed, and check that it verifies. Returns
-    None once it does, else why not."""
+def _sign_bundle(exe: Path, scripts: list[Path]) -> str | None:
+    """Sign each trampoline in ``scripts``, and then the bundle of ``exe``
+    ad hoc under the bundle id, so the bundle's seal holds its trampoline
+    as signed, and check that it verifies. Each call has
+    :data:`_CODESIGN_TIMEOUT` seconds. Returns None once it verifies, else
+    why not."""
     try:
         # codesign seals the bundle's MacOS/ siblings as nested code, which
         # must be signed first. A script's signature lives in its xattrs,
         # so this never touches the exe's TCC-keyed CDHash.
-        for argv in ([[_CODESIGN, "-s", "-", "-f", str(script)]] if script else []) + [
+        for argv in [[_CODESIGN, "-s", "-", "-f", str(s)] for s in scripts] + [
                 [_CODESIGN, "-s", "-", "-f", "--identifier", BUNDLE_ID, str(exe)]]:
             subprocess.run(argv, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                           check=False)
+                           timeout=_CODESIGN_TIMEOUT, check=False)
         done = subprocess.run([_CODESIGN, "--verify", str(exe)], capture_output=True,
-                              text=True, check=False)
+                              text=True, timeout=_CODESIGN_TIMEOUT, check=False)
     except FileNotFoundError:
         return f"{_CODESIGN} is missing"
+    except subprocess.TimeoutExpired:
+        return f"{_CODESIGN} did not finish in {_CODESIGN_TIMEOUT} s"
     except Exception as e:  # noqa: BLE001 - signing is best effort, never a failure
         return str(e)
     if done.returncode == 0:
         return None
     why = " ".join((done.stderr or done.stdout or "").split()) or "no reason given"
     return f"it does not verify after signing ({why})"
+
+
+def _codesign_id() -> str:
+    """Which codesign signs. A new one, as a macOS update brings, is tried
+    on a bundle that the last one did not sign."""
+    try:
+        st = os.stat(_CODESIGN)
+    except OSError:
+        return f"{_CODESIGN} missing"
+    return f"{_CODESIGN} {st.st_ino} {st.st_size} {st.st_mtime_ns}"
+
+
+def _sign_in_stage(exe: Path, script: bytes | None) -> str | None:
+    """Build the bundle of ``exe`` again in a staging folder beside it,
+    from the stub, the plist and the trampoline ``script`` when there is
+    one; give its executable its own LC_UUID; sign it; and rename its seal
+    and then its executable into the bundle. The patch breaks the stub's
+    own signature, and macOS kills a patched executable that awaits its
+    signature at exec, so the live path holds only the stub as copied or
+    the signed copy. The bundle's own trampoline is signed in place, as
+    the same text signs the same, and its text is never written here: a
+    service install that writes a new one while this signs keeps it, and
+    the next launch signs the bundle again. Returns None once signed, else
+    why not."""
+    contents = exe.parent.parent
+    base = contents.parent.parent
+    now = time.time()
+    for old in base.glob(f"{PROC_NAME}.app.stage.*"):
+        with contextlib.suppress(OSError):
+            if now - old.stat().st_mtime > _STAGE_STALE_S:
+                shutil.rmtree(old, ignore_errors=True)
+    stage = Path(tempfile.mkdtemp(dir=str(base), prefix=f"{PROC_NAME}.app.stage."))
+    try:
+        staged = stage / contents.parent.name / "Contents"
+        bin_ = staged / "MacOS" / exe.name
+        bin_.parent.mkdir(parents=True)
+        (staged / "Info.plist").write_text(_INFO_PLIST)
+        src = _stub_path()
+        shutil.copyfile(src, bin_)
+        bin_.chmod(0o755)
+        _link_runtime_lib(bin_, src)
+        tramp = None
+        if script is not None:
+            tramp = bin_.parent / f"{PROC_NAME}-agent"
+            tramp.write_bytes(script)
+            tramp.chmod(0o755)
+        _set_own_uuid(bin_)
+        why = _sign_bundle(bin_, [tramp, exe.parent / tramp.name] if tramp else [])
+        if why is not None:
+            return why
+        # The seal goes first: the stub as copied runs under its own
+        # signature whatever seal sits beside it.
+        seal = staged / "_CodeSignature"
+        if seal.is_dir():
+            (contents / "_CodeSignature").mkdir(exist_ok=True)
+            for f in seal.iterdir():
+                os.replace(f, contents / "_CodeSignature" / f.name)
+        os.replace(bin_, exe)
+        return None
+    finally:
+        shutil.rmtree(stage, ignore_errors=True)
 
 
 def _runs(exe: Path) -> bool:
@@ -446,11 +521,14 @@ def menubar_bundle() -> str | None:
     and writes none (:func:`agent_trampoline` does). A new signature has
     a new CDHash, so the TCC grants keyed to it are asked for once more.
 
-    The executable takes its own LC_UUID only when it is signed next, as
-    the patch breaks the stub's own signature. Where codesign is missing
-    or fails, the executable is the stub as copied, under its own
-    signature, with one line; when that copy does not run either, this
-    gives None, and the caller runs python."""
+    The executable takes its own LC_UUID in a staging copy that is signed
+    and then renamed into place (:func:`_sign_in_stage`). Where codesign
+    is missing or fails, the executable is the stub as copied, under its
+    own signature, with one line; when that copy does not run either,
+    this gives None, and the caller runs python. A stamp beside the
+    bundle records the failure, and later launches take its outcome
+    without signing until codesign, the stub, the plist or the
+    trampoline changes, or the service is installed again."""
     global _VERIFY_LOGGED
 
     if sys.platform != "darwin":
@@ -469,12 +547,13 @@ def menubar_bundle() -> str | None:
         # Contents/MacOS.
         src = base / f"{PROC_NAME}.app.src"
         signed = base / f"{PROC_NAME}.app.signed"
+        unsigned = base / f"{PROC_NAME}.app.unsigned"
         copied = _copy_stub(exe, stamp=src)
-        script = exe.parent / f"{PROC_NAME}-agent"
         try:
-            tramp = hashlib.sha256(script.read_bytes()).hexdigest()
+            script = (exe.parent / f"{PROC_NAME}-agent").read_bytes()
         except FileNotFoundError:
-            tramp = "none"
+            script = None
+        tramp = hashlib.sha256(script).hexdigest() if script is not None else "none"
         want = (hashlib.sha256(_INFO_PLIST.encode()).hexdigest() + " "
                 + (src.read_text() if src.exists() else "") + " " + tramp)
         try:
@@ -482,21 +561,33 @@ def menubar_bundle() -> str | None:
         except OSError:
             same = False
         if copied or not same:
-            _set_own_uuid(exe)
-            why = _sign_bundle(exe, script if tramp != "none" else None)
-            if why is None:
-                _atomic_write(signed, want)
+            key = f"{want} {_codesign_id()}"
+            try:
+                last = unsigned.read_text().split("\n", 2)
+            except OSError:
+                last = []
+            if len(last) == 3 and last[0] == key:
+                runs, why = last[1] == "runs", last[2]
             else:
-                # The patched executable is killed at exec unsigned: the
-                # stub as copied runs under its own signature.
-                signed.unlink(missing_ok=True)
-                _atomic_write(exe, Path(_stub_path()).read_bytes(), mode=0o755)
+                why = _sign_in_stage(exe, script)
+                if why is None:
+                    unsigned.unlink(missing_ok=True)
+                    _atomic_write(signed, want)
+                else:
+                    signed.unlink(missing_ok=True)
+                    if not copied:
+                        # A copy signed before, under the plist or the
+                        # trampoline it had then.
+                        _atomic_write(exe, Path(_stub_path()).read_bytes(), mode=0o755)
+                    runs = _runs(exe)
+                    _atomic_write(unsigned, f"{key}\n{'runs' if runs else 'fails'}\n{why}")
+            if why is not None:
                 if not _VERIFY_LOGGED:
                     _VERIFY_LOGGED = True
                     _log.warning("the %s.app bundle is not signed: %s; it runs the "
                                  "interpreter as copied, and macOS may not name gmlx in "
                                  "its prompts", PROC_NAME, why)
-                if not _runs(exe):
+                if not runs:
                     return None
         _retire_cache_bundle()
         return str(exe)
@@ -546,6 +637,9 @@ def agent_trampoline() -> str | None:
             _atomic_write(script, body, mode=0o755)
     except OSError:
         return None
+    # An install tries to sign again where an earlier launch could not.
+    with contextlib.suppress(OSError):
+        (_app_dir() / f"{PROC_NAME}.app.unsigned").unlink(missing_ok=True)
     if menubar_bundle() is None:
         return None
     return str(script) if script.is_file() else None
@@ -555,7 +649,6 @@ def _retire_cache_bundle() -> None:
     """Remove the pre-relocation bundle from the cache dir (best-effort) so
     stale launch paths die cleanly instead of running old copies; TCC keys
     on the bundle id + CDHash, so grants follow the relocated bundle."""
-    import shutil
     old = _proc_dir() / f"{PROC_NAME}.app"
     if old.exists():
         shutil.rmtree(old, ignore_errors=True)

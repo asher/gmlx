@@ -327,21 +327,33 @@ for a main executable whose UUID other programs share. The launchd
 agents' trampoline, `Contents/MacOS/gmlx-agent`, is written only by the
 service install and its reinstall (`agent_trampoline`), with the
 interpreter of the venv that installs it. `menubar_bundle`, which every
-menu bar launch calls, writes none: it signs the trampoline on disk
-first, when there is one, and then the bundle, so the bundle's one seal
-holds it. The bundle is signed again whenever the plist, the stub or the
-trampoline file changed since its last signature (the `gmlx.app.signed`
-stamp beside the bundle holds a hash of each), since the signature binds
-all three, then checked with `codesign --verify`. A menu bar raised from
-another venv thus changes neither the trampoline nor the signature. The
-UUID is patched only right before a signature, since the patch breaks
-the stub's own signature and an unsigned patched executable is killed
-at exec. Where `/usr/bin/codesign` is missing, or signing or the check
-fails, the stamp is removed and the stub copy is put back as it is,
-whose own signature holds, with one line; when that copy does not run
-`-c ""` either, `menubar_bundle` gives None and the caller runs python.
-Each new signature has a new CDHash, so the TCC grants keyed to it
-(microphone, notifications) are asked for once more.
+menu bar launch calls, writes none. The bundle is signed again whenever
+the plist, the stub or the trampoline file changed since its last
+signature (the `gmlx.app.signed` stamp beside the bundle holds a hash of
+each), since the signature binds all three. `_sign_in_stage` builds the
+bundle again in a `gmlx.app.stage.*` folder beside it, from the stub,
+the plist and the trampoline's text; patches the staged executable's
+UUID; signs the staged trampoline, the bundle's own trampoline in place
+(the same text signs to the same CDHash) and then the staged bundle;
+checks it with `codesign --verify`; and renames the staged seal and then
+the staged executable into the bundle. The patch breaks the stub's own
+signature, and macOS kills a patched executable that awaits its
+signature at exec, so the live path only ever holds the stub as copied
+or the signed copy, and a launch killed while it signs leaves a bundle
+that runs; the next signing removes a stage older than ten minutes. A menu bar raised from another venv changes neither the
+trampoline nor the signature. Each codesign call has 60 s, and one
+that runs longer is a signing failure. Where `/usr/bin/codesign` is
+missing, or signing or the check fails, the signed stamp is removed and
+the stub copy is put back as it is, whose own signature holds, with one
+line; when that copy does not run `-c ""` either, `menubar_bundle`
+gives None and the caller runs python. The `gmlx.app.unsigned` stamp
+records the failure, keyed on the signed stamp's hashes and the
+codesign file's identity, with whether the copy ran: later launches
+take that outcome without signing until codesign, the stub, the plist
+or the trampoline changes, and `agent_trampoline` removes it, so a
+service install tries again. Each new signature has a new CDHash, so
+the TCC grants keyed to it (microphone, notifications) are asked for
+once more.
 
 The tests stub the prompt for the whole directory (`conftest.py`) and
 read canned `ifconfig` output and stand-in sockets and bundles.

@@ -451,12 +451,14 @@ def test_the_bundle_is_signed_with_the_system_codesign(monkeypatch, tmp_path):
         return subprocess.CompletedProcess(argv, 0, "", "")
 
     monkeypatch.setattr(lc.procname.subprocess, "run", run)
-    assert lc.procname.agent_trampoline() is not None
+    tramp = lc.procname.agent_trampoline()
+    assert tramp is not None
     assert lc.procname.menubar_bundle() is not None
-    # The trampoline signed, then the bundle, then the bundle checked; the
-    # trampoline was in the bundle already, so nothing is signed after.
-    assert [a[1] for a in signed] == ["-s", "-s", "--verify"]
-    assert signed[0][-1].endswith("Contents/MacOS/gmlx-agent")
+    # The staged trampoline signed, then the bundle's own in place, then
+    # the staged bundle, then the staged bundle checked; the trampoline was
+    # in the bundle already, so nothing is signed after.
+    assert [a[1] for a in signed] == ["-s", "-s", "-s", "--verify"]
+    assert signed[0][-1].endswith("Contents/MacOS/gmlx-agent") and signed[1][-1] == tramp
     assert all(argv[0] == "/usr/bin/codesign" for argv in signed)
 
 
@@ -612,12 +614,118 @@ def test_a_bundle_that_does_not_verify_is_logged_once(monkeypatch, tmp_path, cap
     caplog.set_level("WARNING", logger="gmlx.serve.procname")
     assert lc.procname.menubar_bundle() is not None
     assert lc.procname.menubar_bundle() is not None
-    # Each launch signs again, and runs the stub copy it put back.
-    assert calls == ["-s", "--verify", "-c", "-s", "--verify", "-c"]
+    # The first launch signs and runs the stub copy it kept; the second
+    # takes the failure's stamp and runs nothing.
+    assert calls == ["-s", "--verify", "-c"]
     assert [r.getMessage() for r in caplog.records] == [
         "the gmlx.app bundle is not signed: it does not verify after signing (gmlx: invalid "
         "Info.plist); it runs the interpreter as copied, and macOS may not name gmlx in its "
         "prompts"]
+
+
+def test_a_bundle_that_did_not_sign_is_signed_again_once_something_changed(monkeypatch,
+                                                                             tmp_path):
+    """A launch whose signing failed stamps the failure, and later launches
+    take its outcome without signing, until codesign, the stub, the plist
+    or the trampoline changes, or the service is installed again."""
+    if sys.platform != "darwin":
+        pytest.skip("bundle is macOS-only")
+    src, tool = tmp_path / "python-stub", tmp_path / "codesign"
+    src.write_bytes(b"stub v1")
+    tool.write_text("codesign v1")
+    monkeypatch.setattr(lc.procname, "_stub_path", lambda: str(src))
+    monkeypatch.setattr(lc.procname, "_CODESIGN", str(tool))
+    monkeypatch.setattr(lc.procname, "_VERIFY_LOGGED", True)
+    calls = []
+
+    def run(argv, **kw):
+        calls.append(argv[1])
+        return subprocess.CompletedProcess(argv, int(argv[1] == "--verify"), "", "")
+
+    monkeypatch.setattr(lc.procname.subprocess, "run", run)
+
+    def launch(step=lc.procname.menubar_bundle):
+        calls.clear()
+        assert step() is not None
+        return list(calls)
+
+    signs = ["-s", "--verify", "-c"]
+    assert launch() == signs and launch() == []
+    src.write_bytes(b"stub v2, from a new interpreter")
+    assert launch() == signs and launch() == []
+    tool.write_text("codesign v2, from a macOS update")
+    assert launch() == signs and launch() == []
+    monkeypatch.setattr(lc.procname, "_INFO_PLIST", lc.procname._INFO_PLIST.replace(
+        "  <key>LSUIElement</key>", "  <key>GmlxNext</key><string>1</string>\n"
+                                    "  <key>LSUIElement</key>"))
+    assert launch() == signs and launch() == []
+    # An install writes the trampoline, and one that writes the same text
+    # tries again too.
+    with_trampoline = ["-s", "-s", "-s", "--verify", "-c"]
+    assert launch(lc.procname.agent_trampoline) == with_trampoline
+    assert launch(lc.procname.agent_trampoline) == with_trampoline
+    assert launch() == []
+
+
+def test_a_launch_never_finds_a_patched_executable_awaiting_its_signature(monkeypatch,
+                                                                         tmp_path, real_stub):
+    """The executable takes its own LC_UUID, which breaks the stub's own
+    signature, in a staging copy beside the bundle, and only the signed
+    copy is renamed into place. A launch that runs the bundle while
+    another signs it, or after a launch killed while it signed, runs the
+    stub as copied or the signed copy, never a patched one that macOS
+    kills at exec. The next signing removes a stage such a launch left."""
+    import stat
+    from pathlib import Path
+
+    exe, stub = lc.procname._bundle_exe(), lc.procname._stub_path()
+    base = lc.procname._app_dir()
+    left = base / "gmlx.app.stage.left"
+    (left / "gmlx.app").mkdir(parents=True)
+    os.utime(left, (1, 1))
+    log, tool = tmp_path / "codesign.log", tmp_path / "codesign"
+    tool.write_text("#!/bin/sh\n"
+                    f'if cmp -s "{exe}" "{stub}"; then echo stub; else echo other; fi >> "{log}"\n'
+                    f'echo "$@" >> "{log}"\n'
+                    "exit 1\n")
+    tool.chmod(tool.stat().st_mode | stat.S_IXUSR)
+    monkeypatch.setattr(lc.procname, "_CODESIGN", str(tool))
+    monkeypatch.setattr(lc.procname, "_VERIFY_LOGGED", True)
+    assert lc.procname.menubar_bundle() == str(exe)
+    seen = log.read_text().splitlines()
+    assert seen[0::2] == ["stub", "stub"] and not any(str(exe) in argv for argv in seen[1::2])
+    assert exe.read_bytes() == Path(stub).read_bytes()
+    assert not list(base.glob("gmlx.app.stage.*"))
+    # The system's codesign signs, and the signed copy takes the live path.
+    monkeypatch.setattr(lc.procname, "_CODESIGN", "/usr/bin/codesign")
+    assert lc.procname.menubar_bundle() == str(exe)
+    assert exe.read_bytes() != Path(stub).read_bytes()
+    got = _codesign_verify(str(exe))
+    assert got.returncode == 0, got.stderr
+    assert not list(base.glob("gmlx.app.stage.*"))
+
+
+def test_a_codesign_that_does_not_finish_is_a_signing_failure(monkeypatch, tmp_path, caplog,
+                                                              real_stub):
+    """Each codesign call has a time limit. One that runs past it is
+    stopped, and the bundle runs the stub as copied, as where codesign
+    fails, with one line that says so."""
+    import stat
+    from pathlib import Path
+
+    tool = tmp_path / "codesign"
+    tool.write_text("#!/bin/sh\nexec sleep 600\n")
+    tool.chmod(tool.stat().st_mode | stat.S_IXUSR)
+    monkeypatch.setattr(lc.procname, "_CODESIGN", str(tool))
+    monkeypatch.setattr(lc.procname, "_CODESIGN_TIMEOUT", 2)
+    monkeypatch.setattr(lc.procname, "_VERIFY_LOGGED", False)
+    caplog.set_level("WARNING", logger="gmlx.serve.procname")
+    exe = lc.procname.menubar_bundle()
+    assert exe is not None
+    assert Path(exe).read_bytes() == Path(lc.procname._stub_path()).read_bytes()
+    assert [r.getMessage() for r in caplog.records] == [
+        f"the gmlx.app bundle is not signed: {tool} did not finish in 2 s; it runs the "
+        "interpreter as copied, and macOS may not name gmlx in its prompts"]
 
 
 def test_a_bundle_whose_copy_does_not_run_either_gives_none(monkeypatch, tmp_path):
