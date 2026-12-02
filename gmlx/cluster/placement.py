@@ -583,9 +583,10 @@ class Priced:
 
 
 def price_for(gguf_path: str, *, ctx: int | None = None, width: int | None = None,
-              env: dict | None = None, vision=None) -> Priced:
+              env: dict | None = None, vision=None, rope=None) -> Priced:
     """Price ``gguf_path`` for a plan. ``ctx`` defaults to the model's
-    context, ``width`` to 1. ``vision`` (``gmlx.cluster.vision.VisionSplit``)
+    context, under the rope options ``rope`` (a RopeOverride) when given,
+    ``width`` to 1. ``vision`` (``gmlx.cluster.vision.VisionSplit``)
     prices the split of the container's language model: its spec, and the
     mmproj's bytes on the coordinator beside the embedding and the head."""
     from gmlx.serve import capacity
@@ -596,7 +597,7 @@ def price_for(gguf_path: str, *, ctx: int | None = None, width: int | None = Non
     cfg = priced[0] if priced else None
     width = max(1, int(width or 1))
     if ctx is None:
-        ctx = capacity.effective_context_length(gguf_path) or 4096
+        ctx = capacity.effective_context_length(gguf_path, rope) or 4096
     facts: dict = {"path": gguf_path, "model_type": (cfg or {}).get("model_type")}
     try:
         if vision is not None:
@@ -639,12 +640,14 @@ def plan_priced(priced: Priced, offers: Sequence[Offer], *, policy: str = "auto"
 
 def plan_for(gguf_path: str, offers: Sequence[Offer], *, ctx: int | None = None,
              width: int | None = None, policy: str = "auto", pins: Pins | None = None,
-             profile: Profile | None = None, env: dict | None = None) -> tuple[Plan, dict]:
+             profile: Profile | None = None, env: dict | None = None, vision=None,
+             rope=None) -> tuple[Plan, dict]:
     """Price ``gguf_path`` and plan it over ``offers``. Returns the plan
     and the model facts it was made from (``model_type``, ``n_layers``,
     ``cuts``). A model type a cluster does not split plans local, with
-    the reason. ``ctx`` defaults to the model's context, ``width`` to 1."""
-    priced = price_for(gguf_path, ctx=ctx, width=width, env=env)
+    the reason. ``ctx``, ``width``, ``vision`` and ``rope`` are
+    :func:`price_for`'s."""
+    priced = price_for(gguf_path, ctx=ctx, width=width, env=env, vision=vision, rope=rope)
     return plan_priced(priced, offers, policy=policy, pins=pins, profile=profile), priced.facts
 
 

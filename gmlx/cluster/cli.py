@@ -590,8 +590,9 @@ def _cmd_remove(argv, prog: str) -> int:
 # plan
 
 def _model_arg(raw: str, config: str | None):
-    """``(path, cluster setting)`` of a MODEL argument: a GGUF path, or a
-    model id or alias of the config. ``(None, None)`` when it is neither."""
+    """``(path, resolved model)`` of a MODEL argument: a GGUF path, or a
+    model id or alias of the config. The resolved model is None for a
+    path; ``(None, None)`` when it is neither."""
     import os
 
     from gmlx.config import load_cli_config, resolve_cli_model
@@ -603,7 +604,7 @@ def _model_arg(raw: str, config: str | None):
     rm = resolve_cli_model(raw, cfg) if cfg is not None else None
     if rm is None:
         return None, None
-    return rm.path, rm.cluster
+    return rm.path, rm
 
 
 def _csv(text: str | None) -> list[str]:
@@ -665,14 +666,46 @@ def check_pinned_nodes(pins, me: str, peers) -> list:
     return [p for p in peers if p.name in pins.nodes]
 
 
-def plan_doc(model: str, path: str, setting, ccfg, home, *, ctx=None, width=None,
-             nodes=None, cuts=None, flags=("--nodes", "--cuts")) -> dict:
-    """The plan of the GGUF at ``path`` (named ``model``), with its facts,
-    the state of each paired Mac it reached and the Macs it left out.
-    Raises PinError for a malformed pin, and ClusterError, PairingError or
-    ValueError when the model cannot be planned."""
-    from . import placement
+def _plan_vision(path: str, rm):
+    """The vision a split of the model ``rm`` keeps, as its build makes
+    it under its rope options, or None: no mmproj, or one no split
+    covers. Raises ClusterRefusal when the pair's split cannot be built."""
+    import os
 
+    from gmlx.load.rope_scaling import override_scope
+
+    from .errors import ClusterError, ClusterRefusal
+    from .vision import splits_with, vision_split
+
+    mmproj = getattr(rm, "mmproj", None)
+    if not mmproj or not splits_with(path, str(mmproj)):
+        return None
+    try:
+        with override_scope(getattr(rm, "rope_scaling", None)):
+            return vision_split(path, str(mmproj))
+    except ClusterError:
+        raise
+    except Exception as e:  # noqa: BLE001 - as the build takes it
+        raise ClusterRefusal(f"the config of {os.path.basename(path)} with "
+                             f"{os.path.basename(str(mmproj))} cannot be built: {e}") from None
+
+
+def plan_doc(model: str, path: str, rm, ccfg, home, *, ctx=None, width=None,
+             nodes=None, cuts=None, flags=("--nodes", "--cuts")) -> dict:
+    """The plan of the GGUF at ``path`` (named ``model``, the config's
+    model ``rm`` or None), with its facts, the state of each paired Mac it
+    reached and the Macs it left out. It is priced as the build prices it:
+    under the model's rope options, and with the vision of its mmproj when
+    a split keeps it. Raises PinError for a malformed pin, and
+    ClusterError, PairingError or ValueError when the model cannot be
+    planned."""
+    import os
+
+    from . import placement
+    from .errors import ClusterRefusal
+
+    setting = getattr(rm, "cluster", None)
+    rope = getattr(rm, "rope_scaling", None)
     pins, forced = plan_pins(nodes, cuts, setting, flags=flags)
     policy = forced or (setting.split if setting is not None and setting.split else
                         ccfg.split)
@@ -695,8 +728,26 @@ def plan_doc(model: str, path: str, setting, ccfg, home, *, ctx=None, width=None
     if ccfg.coordinate == "never":
         skipped.insert(0, "this Mac does not coordinate a split (cluster.coordinate: never): "
                           "a server here loads the model as it does without a cluster")
+    # Under always, an mmproj the folder scan paired whose vision does not
+    # split leaves the model split without it, as its build does.
+    without = policy == "always" and bool(getattr(rm, "mmproj_paired", False))
+    try:
+        vision = _plan_vision(path, rm)
+    except ClusterRefusal as e:
+        if not without:
+            raise
+        vision = None
+        skipped.append(f"{e}; cluster: always splits it without its mmproj")
     plan, facts = placement.plan_for(path, offers, ctx=ctx, width=width, policy=policy,
-                                     pins=pins)
+                                     pins=pins, vision=vision, rope=rope)
+    if vision is not None and without and not (plan.kind == placement.KIND_SPLIT
+                                               and plan.fits):
+        why = "; ".join(plan.reasons) or "no split fits"
+        skipped.append(f"it does not split with the vision of "
+                       f"{os.path.basename(vision.mmproj)} ({why}); cluster: always splits "
+                       "it without its mmproj")
+        plan, facts = placement.plan_for(path, offers, ctx=ctx, width=width, policy=policy,
+                                         pins=pins, rope=rope)
     return {"model": model, **facts, "path": path, "policy": policy, "plan": plan.to_json(),
             "peers": rows, "skipped": skipped}
 
@@ -756,8 +807,8 @@ def _cmd_plan(argv, prog: str) -> int:
 
     _cfg, ccfg = _settings(a.config)
     try:
-        path, setting = _model_arg(a.model, a.config)
-        plan_pins(a.nodes, a.cuts, setting)
+        path, rm = _model_arg(a.model, a.config)
+        plan_pins(a.nodes, a.cuts, getattr(rm, "cluster", None))
     except (ConfigError, ValueError) as e:
         print(f"error: {e}", file=sys.stderr)
         return 2
@@ -766,7 +817,7 @@ def _cmd_plan(argv, prog: str) -> int:
               file=sys.stderr)
         return 1
     try:
-        doc = plan_doc(a.model, path, setting, ccfg, ClusterHome(), ctx=a.ctx,
+        doc = plan_doc(a.model, path, rm, ccfg, ClusterHome(), ctx=a.ctx,
                        width=a.width, nodes=a.nodes, cuts=a.cuts)
     except PinError as e:
         print(f"error: {e}", file=sys.stderr)

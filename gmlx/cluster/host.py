@@ -121,7 +121,9 @@ class SegmentSpec:
     ``kv_bytes`` of KV room the LOAD names. The pool prices it at the two
     summed. ``loader(spec)`` returns ``(model, adapter)``; None reads the
     GGUF. ``vlm``, the LOAD's (``gmlx.cluster.vision``), makes the layers
-    those of a container's language model, built from its config."""
+    those of a container's language model, built from its config.
+    ``rope``, the LOAD's rope options (``gmlx.cluster.hop.rope_block``),
+    rotates them as an unsplit load under those options does."""
 
     path: str
     identity: str
@@ -132,11 +134,24 @@ class SegmentSpec:
     progress: Progress = field(default_factory=Progress)
     loader: Callable[["SegmentSpec"], tuple] | None = None
     vlm: dict | None = None
+    rope: dict | None = None
 
     @property
     def kind(self) -> str | None:
         """The container type of a VLM's layers, None for a text model's."""
         return None if self.vlm is None else self.vlm["model_type"]
+
+    @property
+    def override(self):
+        """The rope options as a RopeOverride, or None."""
+        return _override(self.rope)
+
+    @property
+    def variant(self) -> str | None:
+        """A key of the carried config and rope options, or None with
+        neither: layers built from another config or rotated under other
+        options are another model."""
+        return _variant(self.vlm, self.rope)
 
     @property
     def start(self) -> int:
@@ -367,7 +382,8 @@ class SegmentHost:
                       time.monotonic() - t0)
             return
         model, config, _tok = load_model(spec.path, segment=spec.segment,
-                                         on_read=spec.progress.add)
+                                         on_read=spec.progress.add,
+                                         rope_override=spec.override)
         # The LOAD's CONTINUE frames show no progress while the count
         # stands still, so the time it stood still at the end is logged.
         now = time.monotonic()
@@ -1054,11 +1070,13 @@ class Hosting:
     def _load(self, s, req: Frame) -> Frame:
         identity, name, start, end, kv_bytes = _load_meta(req.meta or {})
         vlm = _vlm_meta(req.meta or {})
+        rope = _rope_meta(req.meta or {})
         kind = None if vlm is None else vlm["model_type"]
+        want = (identity, start, end, kind, _variant(vlm, rope))
         link = self._link(s)
         for mid, entry in link.models.items():
             spec = entry.segment.spec
-            if (spec.identity, spec.start, spec.end, spec.kind) != (identity, start, end, kind):
+            if (spec.identity, spec.start, spec.end, spec.kind, spec.variant) != want:
                 # A session's end frees every segment of its link: one link
                 # carries one split model's range.
                 raise SegmentOpError(Status.E_PROTO, (
@@ -1078,7 +1096,7 @@ class Hosting:
         coordinates = self._coordinates(s, identity, path)
         if coordinates is not None:
             raise SegmentOpError(Status.E_COORDINATOR, coordinates)
-        spec = _spec(path, identity, start, end, kv_bytes, vlm=vlm)
+        spec = _spec(path, identity, start, end, kv_bytes, vlm=vlm, rope=rope)
         entry = self._acquire(s, req, spec)
         try:
             mid = link.next_model
@@ -1142,8 +1160,10 @@ class Hosting:
         def run() -> None:
             try:
                 # A VLM's layers are another model than the text model's
-                # of the same range: they key apart.
-                extra = (spec.start, spec.end) + (() if spec.kind is None else (spec.kind,))
+                # of the same range, and so are layers of another carried
+                # config or rope: they key apart.
+                extra = (spec.start, spec.end) + (() if spec.kind is None else (spec.kind,)) \
+                    + (() if spec.variant is None else (spec.variant,))
                 box["entry"] = self.pool.acquire(
                     spec.path, None, SEGMENT_KIND, cache_key_extra=extra, build_spec=spec)
             except BaseException as e:  # noqa: BLE001 - to the LOAD
@@ -1417,36 +1437,121 @@ def _vlm_meta(meta: dict) -> dict | None:
     return {"model_type": kind, "config": config}
 
 
+def _rope_meta(meta: dict) -> dict | None:
+    """A LOAD's ``rope``: the rope options of the load, in the keys of a
+    config's ``rope_scaling`` block, or None. Options that are not valid
+    ones are refused."""
+    rope = meta.get("rope")
+    if rope is None:
+        return None
+    if not isinstance(rope, dict) or not rope:
+        raise SegmentOpError(Status.E_PROTO, "a LOAD's rope is a mapping of rope options")
+    try:
+        _override(rope)
+    except (TypeError, ValueError) as e:
+        raise SegmentOpError(Status.E_REFUSED, f"the LOAD's rope options: {e}") from None
+    return dict(rope)
+
+
+def _override(rope: dict | None):
+    from gmlx.load.rope_scaling import RopeOverride
+
+    return None if rope is None else RopeOverride.from_config(rope)
+
+
+def _variant(vlm: dict | None, rope: dict | None) -> str | None:
+    if vlm is None and rope is None:
+        return None
+    import hashlib
+    import json
+
+    text = json.dumps({"vlm": vlm and vlm["config"], "rope": rope}, sort_keys=True)
+    return hashlib.sha256(text.encode()).hexdigest()[:16]
+
+
+# The text config's fields that fix the shapes of a language model's
+# layers, which a carried config and this Mac's copy of the GGUF agree on.
+_GEOMETRY = ("hidden_size", "num_hidden_layers", "num_attention_heads",
+             "num_key_value_heads", "vocab_size")
+
+
+def _check_carried(path: str, vlm: dict, rope: dict | None) -> None:
+    """Refuse a carried config whose text config this Mac's copy of the
+    GGUF does not make: another geometry, or another rope than the LOAD's
+    options give here."""
+    from gmlx.commands.tool_preflight import _synth_config
+    from gmlx.load import rope_scaling as rs
+
+    from .vision import text_config_of
+
+    text = text_config_of(vlm["config"])
+    if not isinstance(text, dict):
+        raise ValueError(f"the {vlm['model_type']} config of the LOAD has no text config")
+    own = _synth_config(path) or {}
+    for key in _GEOMETRY:
+        theirs, mine = text.get(key), own.get(key)
+        if theirs is not None and mine is not None and theirs != mine:
+            raise ValueError(f"the {vlm['model_type']} config of the LOAD has {key} "
+                             f"{theirs!r}, and this Mac's copy of the GGUF has {mine!r}")
+    want = rs.resolve_file(path, _override(rope)).identity()
+    if rs.from_config(text).identity() != want:
+        raise ValueError(f"the {vlm['model_type']} config of the LOAD rotates as "
+                         f"{rs.from_config(text).describe()}, and its rope options give "
+                         f"{rs.resolve_file(path, _override(rope)).describe()} here")
+
+
 def _spec(path: str, identity: str, start: int, end: int, kv_bytes: int, *,
-          vlm: dict | None = None) -> SegmentSpec:
+          vlm: dict | None = None, rope: dict | None = None) -> SegmentSpec:
     """The spec of layers ``[start, end)`` of the GGUF at ``path``, from its
-    headers, or with ``vlm`` of the language model its config builds. A
-    range that is no segment of it, or one that holds layer 0, which stays
-    on the coordinator, is refused."""
+    headers, or with ``vlm`` of the language model its config builds, under
+    the rope options ``rope``. A range that is no segment of it, one that
+    holds layer 0, which stays on the coordinator, a carried config this
+    copy of the GGUF does not make, and options its architecture does not
+    take are refused."""
     from gmlx.commands.tool_preflight import _shards
+    from gmlx.load import rope_scaling as rs
 
     from .placement import model_spec
-    from .segment import held_bytes
+    from .segment import _ranges, held_bytes
 
     try:
+        if rope is not None:
+            rs.require_wired(_arch(path), _override(rope))
         if vlm is not None:
             from .vision import VisionSplit, spec_of
 
             try:
+                _check_carried(path, vlm, rope)
                 model_type, cspec = spec_of(VisionSplit("", vlm["model_type"], vlm["config"]))
-            except (KeyError, TypeError, AttributeError) as e:
+            except (ClusterRefusal, ValueError):
+                raise
+            except Exception as e:  # noqa: BLE001 - a config that does not build
                 raise ValueError(f"the {vlm['model_type']} config of the LOAD does not "
                                  f"build: {e!r}") from None
         else:
             model_type, cspec = model_spec(path)
         seg = Segment.of(cspec, start, end)
-    except (ClusterRefusal, ValueError) as e:
+        if seg.on_coordinator:
+            raise SegmentOpError(Status.E_REFUSED, "layer 0 stays on the coordinator")
+        # A range that starts or ends inside the layers a split keeps
+        # together, a VLM's deepstack layers among them, is no segment.
+        if start not in cspec.cuts or (end != cspec.n_layers and end not in cspec.cuts):
+            raise ValueError(f"layers {start}-{end} are no segment of this model: its "
+                             f"cuts are {_ranges(cspec.cuts)}")
+    except (ClusterRefusal, ValueError, NotImplementedError) as e:
         raise SegmentOpError(Status.E_REFUSED, str(e)) from None
-    if seg.on_coordinator:
-        raise SegmentOpError(Status.E_REFUSED, "layer 0 stays on the coordinator")
     return SegmentSpec(path=path, identity=identity, segment=seg, model_type=model_type,
                        weight_bytes=held_bytes(_shards(path), seg), kv_bytes=kv_bytes,
-                       vlm=vlm)
+                       vlm=vlm, rope=rope)
+
+
+def _arch(path: str) -> str:
+    """The architecture the header of the GGUF at ``path`` names."""
+    from gmlx.commands.tool_preflight import _shards
+    from gmlx.load.headerscan import scan_gguf
+
+    return str(scan_gguf(_shards(path)[0], include_tensors=False).kv.get(
+        "general.architecture") or "")
 
 
 def _refusal(error: BaseException, spec: SegmentSpec) -> SegmentOpError:
@@ -1458,7 +1563,7 @@ def _refusal(error: BaseException, spec: SegmentSpec) -> SegmentOpError:
     what = f"layers {spec.start}-{spec.end} of {os.path.basename(spec.path)}"
     if isinstance(error, (SegmentNoRoom, LoadDeferred)):
         return SegmentOpError(Status.E_NO_ROOM, f"{what}: {error}")
-    if isinstance(error, ClusterRefusal):
+    if isinstance(error, (ClusterRefusal, NotImplementedError)):
         return SegmentOpError(Status.E_REFUSED, f"{what}: {error}")
     _log.warning("cluster: the load of %s failed", what, exc_info=error)
     return SegmentOpError(Status.E_INTERNAL, f"{what} did not load: {error}")

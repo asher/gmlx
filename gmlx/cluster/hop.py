@@ -52,18 +52,34 @@ _DISAGREE = frozenset({Status.E_NOT_FOUND, Status.E_STALE})
 _FLOATS = (protocol.Dtype.FLOAT16, protocol.Dtype.FLOAT32, protocol.Dtype.BFLOAT16)
 
 
+def rope_block(override) -> dict | None:
+    """The rope options of a load (a RopeOverride) as a LOAD carries them,
+    in the keys of a config's ``rope_scaling`` block, or None for none."""
+    if override is None or override.is_empty():
+        return None
+    from gmlx.load.rope_scaling import RopeOverride
+
+    out = {key: getattr(override, name) for key, name in RopeOverride._CONFIG_KEYS.items()
+           if getattr(override, name) is not None}
+    return out or None
+
+
 def load(link, *, identity: str, file: str, start: int, end: int, kv_bytes: int,
-         on_continue=None, vlm: dict | None = None) -> "Hop":
+         on_continue=None, vlm: dict | None = None, rope: dict | None = None) -> "Hop":
     """Load layers ``[start, end)`` of the GGUF of ``identity``, which the
     follower finds by its basename ``file``, on ``link``'s follower with
     ``kv_bytes`` of KV room, and return its hop. ``vlm``
     (``gmlx.cluster.vision.VisionSplit.load_meta``) names the container
-    whose language model the layers belong to, and its config. Raises
-    what the LOAD raises; a reply for another range closes the link."""
+    whose language model the layers belong to, and its config. ``rope``
+    (:func:`rope_block`) is the load's rope options, which the follower
+    applies as an unsplit load does. Raises what the LOAD raises; a reply
+    for another range closes the link."""
     req = {"identity": identity, "file": file, "start": int(start), "end": int(end),
            "kv_bytes": int(kv_bytes)}
     if vlm is not None:
         req["vlm"] = vlm
+    if rope is not None:
+        req["rope"] = rope
     reply = link.request(Op.LOAD, meta=req, on_continue=on_continue)
     meta = reply.meta or {}
     if not reply.model or (meta.get("start"), meta.get("end")) != (int(start), int(end)):

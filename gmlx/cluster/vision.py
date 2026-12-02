@@ -203,11 +203,37 @@ def segment_owner(container, model_type: str, config: dict, segment):
 
 
 def spec_of(vision: VisionSplit) -> tuple[str, ClusterSpec]:
-    """``(text model type, ClusterSpec)`` of a split's language model."""
-    _container, owner = skeleton(vision.config)
+    """``(text model type, ClusterSpec)`` of a split's language model.
+    Raises ClusterRefusal when the built tower's deepstack layers are
+    not the ones the config names, which the least head layers count."""
+    container, owner = skeleton(vision.config)
     adapter = vision_adapter(vision.model_type, vision.config)
     adapter.check(owner)
+    built = _built_deepstack(container, vision.model_type)
+    named = _deepstack_count((vision.config.get("thinker_config") or {})
+                             if vision.model_type == QWEN3_OMNI else vision.config)
+    if built is not None and built != named:
+        raise ClusterRefusal(f"the {vision.model_type} tower takes {built} deepstack "
+                             f"layers, and its config names {named}")
     return vision.model_type, adapter.spec(adapter.trunk_of(owner))
+
+
+def _built_deepstack(container, model_type: str) -> int | None:
+    """How many deepstack layers the built tower feeds, or None for a
+    tower that feeds none."""
+    if model_type not in (QWEN3_VL, QWEN3_OMNI):
+        return None
+    holder = container.thinker if model_type == QWEN3_OMNI else container
+    idx = getattr(getattr(holder, "vision_tower", None), "deepstack_visual_indexes", None)
+    return None if idx is None else len(idx)
+
+
+def text_config_of(config: dict):
+    """The text config of a container's config: under the thinker for
+    Qwen3-Omni."""
+    thinker = config.get("thinker_config")
+    return (thinker.get("text_config") if isinstance(thinker, dict)
+            else config.get("text_config"))
 
 
 def mmproj_bytes(mmproj_path: str) -> int:

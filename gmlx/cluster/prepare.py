@@ -153,6 +153,11 @@ class Prepared:
     # container's type and config (gmlx.cluster.vision.VisionSplit).
     mmproj: str | None = None
     vision: VisionSplit | None = None
+    # Whether the folder scan paired the mmproj, not the user.
+    paired: bool = False
+    # The load's rope options (a RopeOverride), which the config of a
+    # split's vision, its price and each remote segment's LOAD carry.
+    rope: object = None
 
     @property
     def ready(self) -> bool:
@@ -280,7 +285,9 @@ class Splits:
         prep = Prepared(self, str(model_path), policy,
                         pinned if pinned is not None else Pins.of(setting), setting,
                         drop_vision=drop_vision, env=split_env(env, spec),
-                        mmproj=None if drop_vision or not mmproj else str(mmproj))
+                        mmproj=None if drop_vision or not mmproj else str(mmproj),
+                        paired=bool(getattr(spec, "mmproj_paired", False)),
+                        rope=getattr(spec, "rope_scaling", None))
         if policy == "always":
             try:
                 self.make(prep, None)
@@ -400,7 +407,6 @@ class Splits:
         ``always`` for a split that cannot be made, unless another Mac
         coordinates the model. With no paired Mac up it neither prices
         the model nor claims the file."""
-        from . import placement
         from .identity import gguf_identity
 
         if prep.tried:
@@ -416,25 +422,10 @@ class Splits:
         skipped: list[str] = []
         prep.identity = gguf_identity(prep.model_path)
         self._begin(prep)
-        try:
-            if prep.priced is None:
-                s = prep.setting
-                if prep.mmproj is not None and prep.vision is None:
-                    from .vision import vision_split
-
-                    prep.vision = vision_split(prep.model_path, prep.mmproj)
-                    if prep.vision is None:
-                        raise ClusterRefusal(f"no split keeps the vision of "
-                                             f"{os.path.basename(prep.mmproj)}")
-                prep.priced = placement.price_for(prep.model_path, ctx=getattr(s, "ctx", None),
-                                                  width=getattr(s, "width", None),
-                                                  env=prep.env, vision=prep.vision)
-            if prep.priced.refusal is not None:
-                prep.declined = prep.priced.refusal
-            else:
-                self._plan_and_load(prep, short, skipped)
-        except ClusterError as e:
-            prep.declined = str(e)
+        self._price_and_load(prep, short, skipped)
+        if not prep.ready and prep.coordinator is None and self._without_vision(prep, skipped):
+            skipped = []
+            self._price_and_load(prep, short, skipped)
         if prep.ready:
             _log.warning("cluster: %s is split over %s, cut at layer%s %s", name,
                          ", ".join(prep.plan.nodes), "" if len(prep.plan.cuts) == 1 else "s",
@@ -451,6 +442,72 @@ class Splits:
             return
         prep.declined = "; ".join([*skipped, prep.declined or "no split fits"])
         self._not_split(prep)
+
+    def _price_and_load(self, prep: Prepared, short: str | None, skipped: list) -> None:
+        """Price ``prep`` once, then plan and load its split; leaves
+        ``prep.declined`` set when it cannot be made."""
+        try:
+            if prep.priced is None:
+                self._price(prep)
+            if prep.priced.refusal is not None:
+                prep.declined = prep.priced.refusal
+            else:
+                self._plan_and_load(prep, short, skipped)
+        except ClusterError as e:
+            prep.declined = str(e)
+
+    def _price(self, prep: Prepared) -> None:
+        """Price ``prep`` under its rope options, with the vision of its
+        mmproj when it keeps one. Raises ClusterRefusal for a pair whose
+        split cannot be built, whatever failed in its config or its spec."""
+        from gmlx.load.rope_scaling import override_scope
+
+        from . import placement
+
+        s = prep.setting
+        mm = os.path.basename(prep.mmproj) if prep.mmproj is not None else None
+        if prep.mmproj is not None and prep.vision is None:
+            from .vision import vision_split
+
+            try:
+                # The rope options reach the text config the vision's
+                # container is built from, as an unsplit load's do.
+                with override_scope(prep.rope):
+                    prep.vision = vision_split(prep.model_path, prep.mmproj)
+            except ClusterError:
+                raise
+            except Exception as e:  # noqa: BLE001 - any failure keeps the split out
+                raise ClusterRefusal(f"the config of {os.path.basename(prep.model_path)} "
+                                     f"with {mm} cannot be built: {e}") from None
+            if prep.vision is None:
+                raise ClusterRefusal(f"no split keeps the vision of {mm}")
+        try:
+            prep.priced = placement.price_for(prep.model_path, ctx=getattr(s, "ctx", None),
+                                              width=getattr(s, "width", None), env=prep.env,
+                                              vision=prep.vision, rope=prep.rope)
+        except ClusterError:
+            raise
+        except Exception as e:  # noqa: BLE001 - as for the config
+            if prep.vision is None:
+                raise
+            raise ClusterRefusal(f"the language model of {os.path.basename(prep.model_path)} "
+                                 f"with {mm} cannot be split: {e}") from None
+
+    def _without_vision(self, prep: Prepared, skipped: list) -> bool:
+        """Under ``always``, a model whose mmproj the folder scan paired and
+        whose split with that vision cannot be made splits without it, as
+        ``always`` split such a model before its vision could be split:
+        with one line naming why, this resets ``prep`` to the text split
+        and returns True. Never for an mmproj the user named."""
+        if prep.policy != "always" or not prep.paired or prep.mmproj is None:
+            return False
+        _log.warning("cluster: %s does not split with the vision of %s (%s); cluster: always "
+                     "splits it without its mmproj", os.path.basename(prep.model_path),
+                     os.path.basename(prep.mmproj),
+                     "; ".join([*skipped, prep.declined or "no split fits"]))
+        prep.mmproj = prep.vision = prep.priced = prep.declined = None
+        prep.drop_vision = True
+        return True
 
     def _never(self, prep: Prepared, short: str | None) -> None:
         """Under ``cluster.coordinate: never``: no split, under ``always``
@@ -592,18 +649,20 @@ class Splits:
         parallel. None when every one loaded, with the hops on ``prep``;
         else ``(peer, error)`` of the first that failed, with every hop
         that loaded unloaded and every link closed."""
-        from .hop import load
+        from .hop import load, rope_block
 
         remote = plan.placements[1:]
         out: list = [None] * len(remote)
         errors: list = [None] * len(remote)
         name = os.path.basename(prep.model_path)
         vlm = prep.vision.load_meta() if prep.vision is not None else None
+        rope = rope_block(prep.rope)
 
         def one(i, p):
             try:
                 out[i] = load(links[p.node], identity=prep.identity, file=name,
-                              start=p.start, end=p.end, kv_bytes=int(p.kv_bytes), vlm=vlm)
+                              start=p.start, end=p.end, kv_bytes=int(p.kv_bytes), vlm=vlm,
+                              rope=rope)
             except Exception as e:  # noqa: BLE001 - that Mac is left out of the plan
                 errors[i] = e
         threads = [threading.Thread(target=one, args=(i, p), daemon=True,

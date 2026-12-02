@@ -43,6 +43,7 @@ class Spec:
     mmproj: str | None = None
     mmproj_paired: bool = False
     chat_template: str | None = None
+    rope_scaling: object = None
     loads: list = field(default_factory=list)
 
     def effective_adapters(self):
@@ -71,9 +72,13 @@ class Mac:
             # leaves out the one its folder paired.
             mmproj = (None if split is None or split.drop_vision
                       else getattr(spec, "mmproj", None))
-            model = (bridge_vlm.load_serveable_model(model_path, mmproj_path=mmproj,
-                                                     split=split)[0]
-                     if split is not None else f"M:{model_path}")
+            # The rope options reach the load as the serve bridge passes
+            # them.
+            rope = getattr(spec, "rope_scaling", None)
+            model = (bridge_vlm.load_serveable_model(
+                model_path, mmproj_path=mmproj, split=split,
+                **({"rope_override": rope} if rope is not None else {}))[0]
+                if split is not None else f"M:{model_path}")
             load.model = model
             self.proxy.apc_manager = f"APC:{model_path}"
             self.proxy.response_generator = f"RG:{model_path}"

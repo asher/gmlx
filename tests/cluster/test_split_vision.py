@@ -8,7 +8,8 @@ the container config its LOAD carries, and the coordinator's VLM load of
 its own segment. The follower has no copy of the mmproj. The MiniMax M3
 container runs its tower in memory. Qwen3-Omni, Kimi K2.5 and Llava have
 no tiny tower here, so they split at the language model's boundary, given
-the embeddings and the positions an image builds. CPU only: the link is
+the embeddings and the positions an image builds, and for Qwen3-Omni an
+audio clip too. CPU only: the link is
 loopback and every GGUF is minted for the test."""
 from __future__ import annotations
 
@@ -229,7 +230,7 @@ def _minimax():
     return {"model_type": vision.MINIMAX_M3}, model, turn
 
 
-def _omni():
+def _omni_model():
     from gmlx.load.vlm import build_vlm_model, synthesize_vlm_config
     from test_vlm_text_rope import _omni_pair
 
@@ -239,24 +240,39 @@ def _omni():
                                                          dict(shapes), mm)))
     mx.random.seed(11)
     model, _ = build_vlm_model(json.loads(json.dumps(config)))
-    model = _float32(model)
-    hid = config["thinker_config"]["text_config"]["hidden_size"]
+    return config, _float32(model), config["thinker_config"]["text_config"]["hidden_size"]
+
+
+def _omni_turn(emb, pos, nxt):
+    def turn(m, caches):
+        lm = vision.owner_of(m, vision.QWEN3_OMNI)
+        out = [lm(mx.array([[1] * emb.shape[1]]), inputs_embeds=emb, cache=caches,
+                  position_ids=pos).logits]
+        for i, tok in enumerate((12, 13)):
+            p = mx.full((3, 1, 1), nxt + i, mx.int32)
+            out.append(lm(mx.array([[tok]]), cache=caches, position_ids=p).logits)
+        return out
+    return turn
+
+
+def _omni():
+    config, model, hid = _omni_model()
     emb = mx.random.normal((1, 9, hid), key=mx.random.key(12))
     # An image of 2 x 3 merged tokens after three text tokens.
     t = [0, 1, 2, 3, 3, 3, 3, 3, 3]
     h = [0, 1, 2, 3, 3, 3, 4, 4, 4]
     w = [0, 1, 2, 3, 4, 5, 3, 4, 5]
-    pos = mx.array([[t], [h], [w]], mx.int32)
+    return config, model, _omni_turn(emb, mx.array([[t], [h], [w]], mx.int32), 6)
 
-    def turn(m, caches):
-        lm = vision.owner_of(m, vision.QWEN3_OMNI)
-        out = [lm(mx.array([[1] * 9]), inputs_embeds=emb, cache=caches,
-                  position_ids=pos).logits]
-        for i, tok in enumerate((12, 13)):
-            p = mx.full((3, 1, 1), 6 + i, mx.int32)
-            out.append(lm(mx.array([[tok]]), cache=caches, position_ids=p).logits)
-        return out
-    return config, model, turn
+
+def _omni_audio():
+    """An audio clip of six tokens after three text tokens: the audio tower's
+    embeddings take one position each, the same on the three axes, and
+    feed no deepstack layer."""
+    config, model, hid = _omni_model()
+    emb = mx.random.normal((1, 9, hid), key=mx.random.key(16))
+    pos = mx.broadcast_to(mx.arange(9, dtype=mx.int32)[None, None], (3, 1, 9))
+    return config, model, _omni_turn(emb, pos, 9)
 
 
 def _kimi():
@@ -300,8 +316,11 @@ def _embeds_turn(hid):
     return turn
 
 
+# Qwen3-Omni's audio has no tiny tower here: its turn gives the language
+# model the embeddings and the positions an audio clip builds.
 _IN_MEMORY = {vision.MINIMAX_M3: _minimax, vision.QWEN3_OMNI: _omni,
-              vision.KIMI_K25: _kimi, vision.LLAVA: _llava}
+              "qwen3_omni_moe-audio": _omni_audio, vision.KIMI_K25: _kimi,
+              vision.LLAVA: _llava}
 
 
 def _copy(make):
@@ -318,11 +337,12 @@ def _copy(make):
     return ref, twin
 
 
-@pytest.mark.parametrize("kind", sorted(_IN_MEMORY))
+@pytest.mark.parametrize("case", sorted(_IN_MEMORY))
 def test_a_language_model_split_at_its_boundary_runs_as_the_whole_model(
-        nodes, monkeypatch, kind):
-    make = _IN_MEMORY[kind]
+        nodes, monkeypatch, case):
+    make = _IN_MEMORY[case]
     config, ref, turn = make()
+    kind = config["model_type"]
     adapter = vision.vision_adapter(kind, config)
     owner = vision.owner_of(ref, kind)
     adapter.check(owner)
@@ -334,8 +354,8 @@ def test_a_language_model_split_at_its_boundary_runs_as_the_whole_model(
     adapter.prune(vision.owner_of(tail, kind), Segment(cut, n, n))
     carried = {"model_type": kind, "config": config}
 
-    def spec(path, identity, start, end, kv, *, vlm=None):
-        assert vlm == carried
+    def spec(path, identity, start, end, kv, *, vlm=None, rope=None):
+        assert vlm == carried and rope is None
         return SegmentSpec(path=path, identity=identity, segment=Segment(start, end, n),
                            model_type=kind, weight_bytes=1 << 20, kv_bytes=kv, vlm=vlm,
                            loader=lambda s: (vision.owner_of(tail, kind), adapter))

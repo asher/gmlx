@@ -202,7 +202,6 @@ def plan(body: dict) -> dict:
 
     node, _off, cfg = _state()
     model, path, rm = _model(body)
-    setting = getattr(rm, "cluster", None)
     ccfg = node.ccfg if node is not None else _settings(cfg)
     home = node.home if node is not None else ClusterHome()
     nodes, cuts = _pin_fields(body)
@@ -212,7 +211,7 @@ def plan(body: dict) -> dict:
               and node.splits is not None else None)
     if pinned is not None:
         nodes, cuts = list(pinned.nodes), list(pinned.cuts)
-    doc = plan_doc(model, path, setting, ccfg, home, ctx=_int_or_none(body, "ctx"),
+    doc = plan_doc(model, path, rm, ccfg, home, ctx=_int_or_none(body, "ctx"),
                    width=_int_or_none(body, "width"), nodes=nodes, cuts=cuts,
                    flags=("nodes", "cuts"))
     doc["pinned"] = pinned is not None
@@ -280,18 +279,27 @@ def _check_pin(model: str, path: str, rm, pins) -> None:
         raise Refused(f"a pin cannot split {model}: {why} keeps it on one Mac; remove that "
                       "setting first")
     mmproj = None if drop_vision else getattr(rm, "mmproj", None)
-    try:
-        if mmproj:
-            from .vision import spec_of, vision_split
-
-            vision = vision_split(path, str(mmproj))
-            if vision is None:
-                raise ClusterRefusal(f"no split keeps the vision of {os.path.basename(mmproj)}")
-            _model_type, spec = spec_of(vision)
-        else:
+    spec = None
+    if mmproj:
+        try:
+            spec = _vision_spec(path, str(mmproj))
+            if pins.cuts:
+                split(spec, pins.cuts)
+        except (ClusterRefusal, ValueError) as e:
+            # A pin splits as cluster: always does: a model whose mmproj
+            # the folder scan paired splits without it when its vision
+            # does not split.
+            if getattr(rm, "mmproj_paired", False):
+                spec = None
+            elif isinstance(e, ValueError):
+                raise PinError(f"cuts: {e}") from None
+            else:
+                raise Refused(f"a pin cannot split {model}: {e}") from None
+    if spec is None:
+        try:
             _model_type, spec = model_spec(path)
-    except ClusterRefusal as e:
-        raise Refused(f"a pin cannot split {model}: {e}") from None
+        except ClusterRefusal as e:
+            raise Refused(f"a pin cannot split {model}: {e}") from None
     if not spec.cuts:
         raise Refused(f"a pin cannot split {model}: it has no legal cut")
     if pins.cuts:
@@ -299,6 +307,25 @@ def _check_pin(model: str, path: str, rm, pins) -> None:
             split(spec, pins.cuts)
         except ValueError as e:
             raise PinError(f"cuts: {e}") from None
+
+
+def _vision_spec(path: str, mmproj: str):
+    """The ClusterSpec of the language model a split of ``path`` with the
+    vision of ``mmproj`` runs. Raises ClusterRefusal when no split keeps
+    that vision or its split cannot be built."""
+    from .errors import ClusterError, ClusterRefusal
+    from .vision import spec_of, vision_split
+
+    try:
+        vision = vision_split(path, mmproj)
+        if vision is None:
+            raise ClusterRefusal(f"no split keeps the vision of {os.path.basename(mmproj)}")
+        return spec_of(vision)[1]
+    except ClusterError:
+        raise
+    except Exception as e:  # noqa: BLE001 - as a build takes it
+        raise ClusterRefusal(f"the config of {os.path.basename(path)} with "
+                             f"{os.path.basename(mmproj)} cannot be built: {e}") from None
 
 
 def _pin_text(pins) -> str:

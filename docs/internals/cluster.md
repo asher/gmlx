@@ -468,7 +468,17 @@ types of its pair: `qwen3_vl`, `qwen3_omni_moe`, `kimi_k25`,
 - A follower builds the container from the carried config,
   prunes its towers and the other layers, and reads only its layers of
   the text GGUF (`load_vlm_segment`). It needs no copy of the mmproj.
-  Its pool entry is keyed by the range and the container type.
+  Its pool entry is keyed by the range, the container type and a hash
+  of the carried config.
+- Before it builds, the follower checks the carried text config against
+  its own copy of the GGUF: the hidden size, the layer count, the heads,
+  the KV heads and the vocabulary, and the rope the LOAD's options give
+  there. A mismatch, a config that does not build, or a tower whose
+  deepstack layers are not the ones the config names is `E_REFUSED`.
+- Under `always`, or a pin, a pair whose mmproj the folder scan paired
+  and whose vision split cannot be made (`Splits._without_vision`) is
+  priced and made again without the mmproj, as before vision could
+  split. `plan_doc` and `routes._check_pin` follow the same rule.
 - The image rows are built on the coordinator, into the input
   embeddings. Qwen3-VL and Qwen3-Omni rotate by three-axis positions
   that the image's grid sets: they cross each cut as a float32 carry
@@ -675,7 +685,13 @@ coordinator's next LOAD builds the range afresh.
 
 A LOAD's meta names the GGUF's `identity` (64 hex), the `file` to look
 for, the range `start` and `end`, and `kv_bytes`, the KV room the
-coordinator planned for that range. The follower looks in its model
+coordinator planned for that range. `rope`, when the model has
+`rope_scaling:` options, carries them in that block's keys
+(`hop.rope_block`): the follower loads its layers under them, as an
+unsplit load does, refuses options the architecture does not take with
+`E_REFUSED`, and keys the pool entry by them, so layers under other
+options are another segment. The coordinator prices the split's KV at
+the context the options give. The follower looks in its model
 folders for a file of that basename and identity, and answers
 `E_NOT_FOUND` when it has none. A range that is no segment of the model,
 or one that holds layer 0, is `E_REFUSED`. While the pool builds the
