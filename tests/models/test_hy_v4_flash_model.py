@@ -608,9 +608,10 @@ def _serve_generator(lm, n):
                              sampler=lambda x: mx.argmax(x, axis=-1))
 
 
-def _requests(lm, prompts, n, join_at=3):
+def _requests(lm, prompts, n, join_at=3, cancel_at=None):
     """Each request's tokens, ``prompts[0]`` first and the rest arriving at
-    step ``join_at``, and the widest decode batch."""
+    step ``join_at``, and the widest decode batch. ``cancel_at``: the step
+    after which the first request is cancelled."""
     gen = _serve_generator(lm, n)
     uids, out, widest, step = [], {}, 0, 0
 
@@ -628,9 +629,11 @@ def _requests(lm, prompts, n, join_at=3):
             if step == join_at:
                 for p in prompts[1:]:
                     insert(p)
+            if step == cancel_at:
+                assert gen.remove(uids[0])
     finally:
         gen.close()
-    return [out[u] for u in uids], widest
+    return [out.get(u, []) for u in uids], widest
 
 
 def test_a_second_request_waits_for_the_first_and_both_decode_as_alone(
@@ -669,3 +672,23 @@ def test_a_second_request_waits_for_the_first_and_both_decode_as_alone(
     finally:
         flash.close()
         hy4.close()
+
+
+def test_a_cancelled_request_hands_its_turn_to_the_one_waiting(monkeypatch):
+    # The second request waits behind the first; cancelling the first must
+    # admit it, or a user who stops a long answer strands the next request.
+    import importlib
+
+    from gmlx.models.vlm_text_only import TextOnlyModel
+    from gmlx.spec import engine
+
+    ar = importlib.import_module("gmlx._vendor.mlx_vlm.generate.ar")
+    monkeypatch.delenv("GMLX_DECODE_BATCH", raising=False)
+    monkeypatch.setattr(ar.BatchGenerator, "__init__",
+                        ar.BatchGenerator.__init__)
+    engine._install_apc_manager_stash()
+    lm = TextOnlyModel(_model()).language_model
+    a, b = [3, 9, 4, 7, 1], [5, 2, 8]
+    (alone_b,), _ = _requests(lm, [b], 6)
+    (cut_a, got_b), widest = _requests(lm, [a, b], 6, cancel_at=5)
+    assert len(cut_a) < 6 and got_b == alone_b and widest == 1
