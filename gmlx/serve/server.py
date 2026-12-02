@@ -2984,7 +2984,7 @@ def _discovery_cfg(dirs: list, a) -> ServerCfg:
     specs = [DiscoverSpec(dir=d, recursive=a.recursive) for d in dirs]
     images: list = []
     models = discovery.scan_dirs(specs, dirs, images=images)
-    return ServerCfg(
+    cfg = ServerCfg(
         host=a.host or "127.0.0.1",
         port=a.port or 8080,
         model_dirs=list(dirs),
@@ -2995,6 +2995,10 @@ def _discovery_cfg(dirs: list, a) -> ServerCfg:
         models={m.id: m for m in models},
         image_models={im.id: im for im in images},
     )
+    # A restart scans the folders again: as a config whose discover
+    # entries are these folders, with no model of its own.
+    discovery.keep_before_discovery(cfg, ServerCfg(model_dirs=list(dirs), discover=specs))
+    return cfg
 
 
 def _single_model_cfg(a) -> ServerCfg:

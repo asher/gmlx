@@ -324,15 +324,24 @@ Its executable, a copy of the interpreter stub, takes its own LC_UUID
 (`procname.own_uuid`, a UUID5 of a fixed namespace, the bundle id and the
 slice's CPU type), since TN3179 warns that the permission may misbehave
 for a main executable whose UUID other programs share. The launchd
-agents' trampoline, `Contents/MacOS/gmlx-agent`, is written before the
-bundle is signed, and signed first, so the bundle's one seal holds it.
-The bundle is signed again whenever the plist, the executable or the
-trampoline changed since its last signature (the `gmlx.app.signed`
+agents' trampoline, `Contents/MacOS/gmlx-agent`, is written only by the
+service install and its reinstall (`agent_trampoline`), with the
+interpreter of the venv that installs it. `menubar_bundle`, which every
+menu bar launch calls, writes none: it signs the trampoline on disk
+first, when there is one, and then the bundle, so the bundle's one seal
+holds it. The bundle is signed again whenever the plist, the stub or the
+trampoline file changed since its last signature (the `gmlx.app.signed`
 stamp beside the bundle holds a hash of each), since the signature binds
-all three, then checked with `codesign --verify`; a failure is logged
-once. Where `/usr/bin/codesign` is missing, the bundle runs unsigned and
-one line says so. Each new signature has a new CDHash, so the TCC grants
-keyed to it (microphone, notifications) are asked for once more.
+all three, then checked with `codesign --verify`. A menu bar raised from
+another venv thus changes neither the trampoline nor the signature. The
+UUID is patched only right before a signature, since the patch breaks
+the stub's own signature and an unsigned patched executable is killed
+at exec. Where `/usr/bin/codesign` is missing, or signing or the check
+fails, the stamp is removed and the stub copy is put back as it is,
+whose own signature holds, with one line; when that copy does not run
+`-c ""` either, `menubar_bundle` gives None and the caller runs python.
+Each new signature has a new CDHash, so the TCC grants keyed to it
+(microphone, notifications) are asked for once more.
 
 The tests stub the prompt for the whole directory (`conftest.py`) and
 read canned `ifconfig` output and stand-in sockets and bundles.
@@ -490,7 +499,15 @@ the identity of the parts, read through the descriptors the receiver
 wrote (`/dev/fd`), with the files that held their names already, must
 be the one sent, else the parts and the record are removed. A push
 that a file which appeared during it makes change what a bare path
-loads is refused and the parts kept. Each part then takes its name with
+loads is refused and the parts kept. So is one that would take a model
+id (`Receiver._takeover`): the server's config before discovery
+(`discovery.before_discovery`, which `merge_discovered` and a start
+with `--models-dir` keep) is scanned with `discovered_models` as it is
+and again with the first file listed under its name and read from its
+part (`scan_dirs(extra=...)`), and an id of the first scan whose path
+is the pushed file in the second is refused, naming that id and the
+file it loads now. An id renamed or gone is taken, as copying the file
+by hand does it. Each part then takes its name with
 a hard link of the part name itself, never what a link there points to,
 which fails on a name that exists; on a volume without hard links,
 `renameatx_np` with `RENAME_EXCL`; on one without that either (exFAT),
@@ -500,7 +517,7 @@ the receiver wrote, by `fstat`, else it is removed and the push refused;
 a name that appeared during the push is refused and the part kept.
 `push.unfinished`, which `gmlx cluster status` lists, skips the
 AppleDouble `._NAME.part` files that macOS writes on exFAT, FAT and SMB
-volumes.
+volumes, told by their magic number `0x00051607`.
 
 A follower looks a LOAD's file up in the push folder first
 (`segment_dirs`), so a pushed file serves the next split. When a Mac

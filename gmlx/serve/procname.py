@@ -18,10 +18,10 @@ so it never leaks to grandchildren (MCP tool servers, launchd agents, ...).
 The menu bar additionally runs from a minimal app bundle: notification
 attribution follows NSBundle.mainBundle of the running executable, so a bare
 renamed stub still reports the interpreter's bundle. The bundle, with the
-launchd agents' trampoline in it, is signed ad hoc, best effort, and runs
-unsigned where codesign is missing; every helper degrades to ``None``
-(caller falls back to ``sys.executable``) rather than raising into the serve
-path.
+launchd agents' trampoline in it, is signed ad hoc, best effort; where
+codesign is missing or fails, it runs the stub as copied, under the stub's
+own signature. Every helper degrades to ``None`` (caller falls back to
+``sys.executable``) rather than raising into the serve path.
 
 TCC (microphone, notifications) keys its grants to the binary's code
 signature, and an ad-hoc signature is a per-binary hash: rewriting the copy
@@ -30,7 +30,9 @@ Hence the sidecar stamp in :func:`_copy_stub`, by which the copy is rewritten
 only when the source stub itself changed (an interpreter upgrade, which has
 to prompt again), and the bundle's signature stamp in :func:`menubar_bundle`,
 which signs again only when the Info.plist, the executable or the
-trampoline changed.
+trampoline changed. Only the service install writes the trampoline
+(:func:`agent_trampoline`), so the menu bar raised from another venv
+leaves it and the signature as they are.
 """
 from __future__ import annotations
 
@@ -377,48 +379,46 @@ def _set_own_uuid(exe: Path) -> bool:
     return changed
 
 
-def _sign_bundle(exe: Path, script: Path, stamp: Path, want: str) -> None:
-    """Sign the trampoline ``script`` and then the bundle of ``exe`` ad
-    hoc under the bundle id, so the bundle's seal holds the trampoline as
-    signed; check that it verifies, and record ``want`` in ``stamp`` once
-    it does. Attribution still works unsigned on current macOS, so a
-    codesign that is missing or fails is logged once and the bundle runs
-    as it is."""
-    global _VERIFY_LOGGED
-
+def _sign_bundle(exe: Path, script: Path | None) -> str | None:
+    """Sign the trampoline ``script``, when there is one, and then the
+    bundle of ``exe`` ad hoc under the bundle id, so the bundle's seal
+    holds the trampoline as signed, and check that it verifies. Returns
+    None once it does, else why not."""
     try:
         # codesign seals the bundle's MacOS/ siblings as nested code, which
         # must be signed first. A script's signature lives in its xattrs,
         # so this never touches the exe's TCC-keyed CDHash.
-        for argv in ([_CODESIGN, "-s", "-", "-f", str(script)],
-                     [_CODESIGN, "-s", "-", "-f", "--identifier", BUNDLE_ID, str(exe)]):
+        for argv in ([[_CODESIGN, "-s", "-", "-f", str(script)]] if script else []) + [
+                [_CODESIGN, "-s", "-", "-f", "--identifier", BUNDLE_ID, str(exe)]]:
             subprocess.run(argv, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                            check=False)
-    except FileNotFoundError:
-        if not _VERIFY_LOGGED:
-            _VERIFY_LOGGED = True
-            _log.warning("%s is missing, so the %s.app bundle runs unsigned; macOS may not "
-                         "name gmlx in its prompts", _CODESIGN, PROC_NAME)
-        return
-    try:
         done = subprocess.run([_CODESIGN, "--verify", str(exe)], capture_output=True,
                               text=True, check=False)
-        why = " ".join((done.stderr or done.stdout or "").split()) or "no reason given"
-        ok = done.returncode == 0
-    except Exception as e:  # noqa: BLE001 - the check is advice, never a failure
-        ok, why = False, str(e)
-    if ok:
-        _atomic_write(stamp, want)
-        return
-    if not _VERIFY_LOGGED:
-        _VERIFY_LOGGED = True
-        _log.warning("the %s.app bundle does not verify after signing (%s); macOS may "
-                     "not name gmlx in its prompts", PROC_NAME, why)
+    except FileNotFoundError:
+        return f"{_CODESIGN} is missing"
+    except Exception as e:  # noqa: BLE001 - signing is best effort, never a failure
+        return str(e)
+    if done.returncode == 0:
+        return None
+    why = " ".join((done.stderr or done.stdout or "").split()) or "no reason given"
+    return f"it does not verify after signing ({why})"
+
+
+def _runs(exe: Path) -> bool:
+    """Whether ``exe`` starts and exits 0 on an empty program, as a child
+    with :func:`child_env`."""
+    try:
+        done = subprocess.run([str(exe), "-c", ""], env=child_env(), stdin=subprocess.DEVNULL,
+                              stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                              timeout=60, check=False)
+    except (OSError, subprocess.SubprocessError):
+        return False
+    return done.returncode == 0
 
 
 def _trampoline_body(exe: str) -> str:
     """The sh script of :func:`agent_trampoline` for the bundle binary
-    ``exe``."""
+    ``exe``, with this venv's interpreter as the fallback."""
     py = stable_executable()
     return ('#!/bin/sh\n'
             f'BIN="{exe}"\n'
@@ -431,54 +431,73 @@ def _trampoline_body(exe: str) -> str:
             'exec "$PY" -P -m gmlx "$@"\n')
 
 
+def _bundle_exe() -> Path:
+    return _app_dir() / f"{PROC_NAME}.app" / "Contents" / "MacOS" / PROC_NAME
+
+
 def menubar_bundle() -> str | None:
     """Executable path inside a minimal gmlx.app bundle (so notification
     prompts read "gmlx"), or None. Spawn with :func:`child_env`.
 
-    The executable takes its own LC_UUID. Beside it lies the launchd
-    agents' trampoline (:func:`agent_trampoline`). The bundle is signed
-    again whenever its Info.plist, executable or trampoline changed since
-    its last signature, by a stamp beside the bundle: the signature binds
-    all three, so a bundle where one changed alone would not verify. A new
-    signature has a new CDHash, so the TCC grants keyed to it are asked
-    for once more."""
+    The bundle is signed again whenever its Info.plist, executable or
+    trampoline changed since its last signature, by a stamp beside the
+    bundle: the signature binds all three, so a bundle where one changed
+    alone would not verify. It seals the trampoline on disk as it is,
+    and writes none (:func:`agent_trampoline` does). A new signature has
+    a new CDHash, so the TCC grants keyed to it are asked for once more.
+
+    The executable takes its own LC_UUID only when it is signed next, as
+    the patch breaks the stub's own signature. Where codesign is missing
+    or fails, the executable is the stub as copied, under its own
+    signature, with one line; when that copy does not run either, this
+    gives None, and the caller runs python."""
+    global _VERIFY_LOGGED
+
     if sys.platform != "darwin":
         return None
     try:
-        base = _app_dir()
-        contents = base / f"{PROC_NAME}.app" / "Contents"
+        exe = _bundle_exe()
+        contents = exe.parent.parent
+        base = contents.parent.parent
         plist = contents / "Info.plist"
         if not plist.exists() or plist.read_text() != _INFO_PLIST:
             # Atomic write: an interrupted write must not leave a truncated
             # Info.plist for a later launch to read.
             _atomic_write(plist, _INFO_PLIST, mode=0o644)
-        exe = contents / "MacOS" / PROC_NAME
         # Stamps outside the bundle: codesign seals the bundle's
         # subcomponents and refuses to sign with a foreign file in
         # Contents/MacOS.
         src = base / f"{PROC_NAME}.app.src"
         signed = base / f"{PROC_NAME}.app.signed"
         copied = _copy_stub(exe, stamp=src)
-        patched = _set_own_uuid(exe)
-        # The trampoline is written before the bundle is signed, so the
-        # bundle's seal holds it.
         script = exe.parent / f"{PROC_NAME}-agent"
-        body = _trampoline_body(str(exe))
         try:
-            wrote = script.read_text() != body
-        except OSError:
-            wrote = True
-        if wrote:
-            _atomic_write(script, body, mode=0o755)
+            tramp = hashlib.sha256(script.read_bytes()).hexdigest()
+        except FileNotFoundError:
+            tramp = "none"
         want = (hashlib.sha256(_INFO_PLIST.encode()).hexdigest() + " "
-                + (src.read_text() if src.exists() else "") + " "
-                + hashlib.sha256(body.encode()).hexdigest())
+                + (src.read_text() if src.exists() else "") + " " + tramp)
         try:
             same = signed.read_text() == want
         except OSError:
             same = False
-        if copied or patched or wrote or not same:
-            _sign_bundle(exe, script, signed, want)
+        if copied or not same:
+            _set_own_uuid(exe)
+            why = _sign_bundle(exe, script if tramp != "none" else None)
+            if why is None:
+                _atomic_write(signed, want)
+            else:
+                # The patched executable is killed at exec unsigned: the
+                # stub as copied runs under its own signature.
+                signed.unlink(missing_ok=True)
+                _atomic_write(exe, Path(_stub_path()).read_bytes(), mode=0o755)
+                if not _VERIFY_LOGGED:
+                    _VERIFY_LOGGED = True
+                    _log.warning("the %s.app bundle is not signed: %s; it runs the "
+                                 "interpreter as copied, and macOS may not name gmlx in "
+                                 "its prompts", PROC_NAME, why)
+                if not _runs(exe):
+                    return None
         _retire_cache_bundle()
         return str(exe)
     except OSError:
@@ -489,8 +508,8 @@ def agent_trampoline() -> str | None:
     """A signed sh trampoline inside gmlx.app that execs the bundle binary
     with the plist's arguments, which launchd agents name in their
     ProgramArguments; None on other systems or on a failure. It is
-    written and signed with the bundle (:func:`menubar_bundle`), so the
-    bundle's one seal holds it. Two attribution systems key on two
+    written into the bundle, which :func:`menubar_bundle` then signs, so
+    the bundle's one seal holds it. Two attribution systems key on two
     different things, and the trampoline is what satisfies both:
 
     - Login Items (BTM) names an agent after the plist's executable. The
@@ -508,11 +527,27 @@ def agent_trampoline() -> str | None:
     the script falls back to the venv python, which boots attributed as
     python for that one session while its entry point refreshes the bundle
     for the next launch (procname.launchd_reexec). The happy path sets the
-    reexec guard itself - it is already running the right binary."""
-    exe = menubar_bundle()
-    if exe is None:
+    reexec guard itself - it is already running the right binary.
+
+    Only the service install calls this, so only it and its reinstall
+    write the trampoline; the menu bar raised from another venv calls
+    :func:`menubar_bundle` alone, which seals the trampoline as it is."""
+    if sys.platform != "darwin":
         return None
-    script = Path(exe).parent / f"{PROC_NAME}-agent"
+    try:
+        exe = _bundle_exe()
+        script = exe.parent / f"{PROC_NAME}-agent"
+        body = _trampoline_body(str(exe))
+        try:
+            same = script.read_text() == body
+        except OSError:
+            same = False
+        if not same:
+            _atomic_write(script, body, mode=0o755)
+    except OSError:
+        return None
+    if menubar_bundle() is None:
+        return None
     return str(script) if script.is_file() else None
 
 

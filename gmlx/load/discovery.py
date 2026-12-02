@@ -335,23 +335,26 @@ def _probe_dflash_container(path: str, kv) -> str | None:
     return _arch_table.dflash_container(names)
 
 
-def classify_gguf(path: str) -> ClassifiedGguf | None:
+def classify_gguf(path: str, *, header: str | None = None) -> ClassifiedGguf | None:
     """Read ``path``'s header and classify it. ``None`` if it can't be opened/read
-    as a GGUF (skipped by the scanner). Cheap on multi-GB files - header only."""
+    as a GGUF (skipped by the scanner). Cheap on multi-GB files - header only.
+    ``header`` is another path to read the file from, for a file classified
+    under a name it does not hold yet."""
     from .headerscan import scan_gguf
+    src = header or path
     try:
-        kv = scan_gguf(path, include_tensors=False).kv
+        kv = scan_gguf(src, include_tensors=False).kv
     except Exception as e:                       # not a GGUF / unreadable
         print(f"[discover] skipping {path}: {e}", file=sys.stderr)
         return None
     c = _classify_meta(kv, basename=os.path.basename(path), path=path,
-                       mtp_only=_probe_mtp_only(path, kv),
-                       container=_probe_dflash_container(path, kv))
+                       mtp_only=_probe_mtp_only(src, kv),
+                       container=_probe_dflash_container(src, kv))
     if c.kind == "model" and c.arch is None:
         # Some DiT GGUFs carry no arch; their tensors tell.
         from gmlx.image.preflight import classify as image_kind
         try:
-            dit = image_kind(path) == "image_dit"
+            dit = image_kind(src) == "image_dit"
         except Exception:                        # noqa: BLE001 - stays a model
             dit = False
         if dit:
@@ -859,8 +862,10 @@ def _id_codecs(filename: str) -> tuple[str, str]:
 
 
 # Directory scan
-def _iter_gguf_files(root: str, recursive: bool):
-    """Yield canonical *.gguf paths under ``root`` (first shard only), sorted."""
+def _iter_gguf_files(root: str, recursive: bool, extra=()):
+    """Yield canonical *.gguf paths under ``root`` (first shard only), sorted.
+    ``extra`` are paths listed as if present, each where it lies under
+    ``root``, spelled from it."""
     root = os.path.abspath(os.path.expanduser(os.path.expandvars(root)))
     if not os.path.isdir(root):
         print(f"[discover] not a directory: {root}", file=sys.stderr)
@@ -879,6 +884,17 @@ def _iter_gguf_files(root: str, recursive: bool):
             # unreadable dir is skipped with a note, it must not abort serve/init.
             print(f"[discover] cannot read {root}: {e.strerror}", file=sys.stderr)
             return
+    if extra:
+        real = os.path.realpath(root)
+        for p in extra:
+            rel = os.path.relpath(os.path.realpath(p), real)
+            parts = rel.split(os.sep)
+            if rel.startswith(os.pardir) or (len(parts) > 1 and not recursive) or any(
+                    d.startswith(".gmlx-pull-") for d in parts[:-1]):
+                continue
+            listed = os.path.join(root, rel)
+            if listed not in found:
+                found.append(listed)
     for p in sorted(found):
         if not p.lower().endswith(".gguf"):
             continue
@@ -887,14 +903,15 @@ def _iter_gguf_files(root: str, recursive: bool):
         yield p
 
 
-def discovered_models(cfg, *, progress=False, images=None) -> list[ModelCfg]:
+def discovered_models(cfg, *, progress=False, images=None, extra=None) -> list[ModelCfg]:
     """The models the config's ``discover`` scans find beyond ``cfg.models``.
 
     Configured entries win: the scan skips their ids and their resolved paths.
     A scan that fails prints one warning and finds nothing, so a flaky folder
     never stops the caller. ``images``, when a list, receives the image
     models the scans pair (see :func:`scan_dirs`) beyond
-    ``cfg.image_models``."""
+    ``cfg.image_models``. ``extra`` lists files as if present (see
+    :func:`scan_dirs`)."""
     if not cfg.discover:
         return []
     from gmlx.config import ConfigError, resolve_path
@@ -937,15 +954,33 @@ def discovered_models(cfg, *, progress=False, images=None) -> list[ModelCfg]:
                                     | set(cfg.video_models)),
                          known_paths=known_paths, progress=progress,
                          images=images, encoder_ids=encoder_ids,
-                         tower_ids=tower_ids, named_drafters=named)
+                         tower_ids=tower_ids, named_drafters=named, extra=extra)
     except Exception as e:                       # noqa: BLE001 - a flaky scan dir
         print(f"warning: discover scan failed: {e}", file=sys.stderr)
         return []
 
 
+def before_discovery(cfg):
+    """``cfg`` as its file or flags give it, before :func:`merge_discovered`
+    added the models its scans found: the config a reload or a restart
+    scans again (:func:`keep_before_discovery`)."""
+    return getattr(cfg, "_before_discovery", cfg)
+
+
+def keep_before_discovery(cfg, base) -> None:
+    """Keep ``base``, ``cfg`` before the models its scans found were added,
+    for :func:`before_discovery`."""
+    setattr(cfg, "_before_discovery", base)
+
+
 def merge_discovered(cfg, *, progress=False) -> list[ModelCfg]:
     """Add :func:`discovered_models` to ``cfg.models``, and the image models
     the scans pair to ``cfg.image_models``, and return the chat models."""
+    import copy
+
+    base = copy.copy(cfg)
+    base.models, base.image_models = dict(cfg.models), dict(cfg.image_models)
+    keep_before_discovery(cfg, base)
     images: list = []
     found = discovered_models(cfg, progress=progress, images=images)
     for m in found:
@@ -969,6 +1004,7 @@ def scan_dirs(
     encoder_ids=None,
     tower_ids=None,
     named_drafters=None,
+    extra=None,
 ) -> list[ModelCfg]:
     """Discover servable models from ``specs`` (each a :class:`config.DiscoverSpec`).
 
@@ -1003,7 +1039,11 @@ def scan_dirs(
     ``tower_ids`` are the configured ones with an ``mmproj``.
     ``named_drafters`` are the resolved drafter paths that configured
     entries name, for a caller that passes no ``known_models``: the scan
-    tells the user to configure none of them."""
+    tells the user to configure none of them.
+    ``extra`` maps a path to the file to read its header from: each is
+    listed as if present at that path, in every root it lies under, and
+    classified from the other file (a file not under its name yet)."""
+    extra = {os.path.abspath(p): src for p, src in (extra or {}).items()}
     known_paths = {os.path.abspath(os.path.expanduser(p)) for p in known_paths}
     named_drafters = {os.path.abspath(os.path.expanduser(p))
                       for p in named_drafters or ()}
@@ -1025,13 +1065,20 @@ def scan_dirs(
             if progress:
                 print(f"[discover] scanning {root} ...", file=sys.stderr)
             paths = []
-            for p in _iter_gguf_files(root, spec.recursive):
+            heads = {}
+            for p in _iter_gguf_files(root, spec.recursive, extra):
                 ap = os.path.abspath(p)
                 if ap in known_paths or ap in seen:
                     continue
                 seen.add(ap)
                 paths.append(p)
-            classified = [c for c in _classify_each(paths, progress=progress) if c]
+                head = extra.get(ap) or next(
+                    (src for e, src in extra.items()
+                     if os.path.realpath(e) == os.path.realpath(ap)), None)
+                if head:
+                    heads[p] = head
+            classified = [c for c in _classify_each(paths, progress=progress, heads=heads)
+                          if c]
             skipped += len(paths) - len(classified)
             every += classified
             _emit_dir(classified, spec, used_ids, out,
@@ -1313,9 +1360,10 @@ def scan_hf_cache(*, known_ids=frozenset(), known_refs=frozenset(),
     return out
 
 
-def _classify_each(paths, *, progress):
+def _classify_each(paths, *, progress, heads=None):
     """Classify each GGUF in turn, reporting per-file progress to stderr when
-    ``progress`` is set (header reads on a large directory are otherwise silent)."""
+    ``progress`` is set (header reads on a large directory are otherwise silent).
+    ``heads`` maps a path to the file its header is read from."""
     n = len(paths)
     if progress:
         print(f"[discover] {n} GGUF file{plural_s(n)} to inspect",
@@ -1323,7 +1371,8 @@ def _classify_each(paths, *, progress):
     for i, p in enumerate(paths, 1):
         if progress:
             print(f"[discover]   ({i}/{n}) {os.path.basename(p)}", file=sys.stderr)
-        yield classify_gguf(p)
+        head = (heads or {}).get(p)
+        yield classify_gguf(p, header=head) if head else classify_gguf(p)
 
 
 # Memory fit - a model whose weights exceed the stream budget cannot run

@@ -161,8 +161,11 @@ the push is refused. Nor does a push change what a model the other
 Mac's config names by a file name or a path under `model_dirs` loads:
 when that name finds another file there now, in a folder after the push
 folder or in the folder its server runs in, the push is refused. Remove
-or rename that file there first. `--verify-only` says whether the other
-Mac holds the GGUF and whether its disk has room for it, and sends
+or rename that file there first. A push never makes an existing model
+name or id load another file, though adding a file can rename the ids
+that discovery gives, as copying it by hand does. `--verify-only` says
+whether the other Mac holds the GGUF and whether its disk has room for
+it, and sends
 nothing.
 
 ## Versions

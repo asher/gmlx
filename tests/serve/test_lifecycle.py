@@ -418,6 +418,7 @@ def test_menubar_bundle_relocates_to_app_support(monkeypatch, tmp_path):
     src = tmp_path / "python-stub"
     src.write_bytes(b"stub v1")
     monkeypatch.setattr(lc.procname, "_stub_path", lambda: str(src))
+    monkeypatch.setattr(lc.procname, "_sign_bundle", lambda exe, script: None)
     old = lc.procname._proc_dir() / "gmlx.app" / "Contents" / "MacOS"
     old.mkdir(parents=True)
     (old / "gmlx").write_bytes(b"old copy")
@@ -450,8 +451,8 @@ def test_the_bundle_is_signed_with_the_system_codesign(monkeypatch, tmp_path):
         return subprocess.CompletedProcess(argv, 0, "", "")
 
     monkeypatch.setattr(lc.procname.subprocess, "run", run)
-    assert lc.procname.menubar_bundle() is not None
     assert lc.procname.agent_trampoline() is not None
+    assert lc.procname.menubar_bundle() is not None
     # The trampoline signed, then the bundle, then the bundle checked; the
     # trampoline was in the bundle already, so nothing is signed after.
     assert [a[1] for a in signed] == ["-s", "-s", "--verify"]
@@ -508,25 +509,58 @@ def test_the_bundle_verifies_with_the_service_trampoline_in_it(monkeypatch, real
     assert got.returncode == 0, got.stderr
 
 
-def test_a_mac_without_codesign_runs_the_bundle_unsigned(monkeypatch, tmp_path, caplog):
-    """Attribution works unsigned on current macOS, so a Mac with no
-    codesign gets the bundle on every launch, and one line says why it is
-    not signed."""
-    if sys.platform != "darwin":
-        pytest.skip("bundle is macOS-only")
-    src = tmp_path / "python-stub"
-    src.write_bytes(b"stub v1")
-    missing = str(tmp_path / "no-codesign")
-    monkeypatch.setattr(lc.procname, "_stub_path", lambda: str(src))
-    monkeypatch.setattr(lc.procname, "_CODESIGN", missing)
+def _cdhash(exe):
+    done = subprocess.run(["/usr/bin/codesign", "-dvvv", exe], capture_output=True, text=True,
+                          check=False)
+    return next(ln.split("=", 1)[1] for ln in (done.stderr + done.stdout).splitlines()
+                if ln.startswith("CDHash="))
+
+
+def test_the_menu_bar_from_another_venv_keeps_the_trampoline_and_the_signature(
+        monkeypatch, real_stub):
+    """The menu bar writes no trampoline; the service install does. A menu
+    bar raised from another venv leaves the service's trampoline, so its
+    agents keep their venv, and the signature, so the TCC grants hold."""
+    from pathlib import Path
+
+    exe = lc.procname.menubar_bundle()
+    script = Path(exe).parent / "gmlx-agent"
+    assert not script.exists()
+    assert lc.procname.agent_trampoline() == str(script)
+    body, cdhash = script.read_text(), _cdhash(exe)
+    monkeypatch.setattr(lc.procname, "stable_executable", lambda: "/opt/other/python3")
+    assert lc.procname.menubar_bundle() == exe
+    assert script.read_text() == body and 'PY="/opt/other/python3"' not in body
+    assert _cdhash(exe) == cdhash and _codesign_verify(exe).returncode == 0
+
+
+@pytest.mark.parametrize("codesign", ["missing", "failing"])
+def test_a_mac_whose_codesign_does_not_sign_runs_the_bundle(monkeypatch, tmp_path, caplog,
+                                                            real_stub, codesign):
+    """Where codesign is missing or fails, the bundle runs the stub as
+    copied, under its own signature, on every launch, a service's agents'
+    too, and one line says why it is not signed."""
+    import stat
+
+    tool = tmp_path / "codesign"
+    if codesign == "failing":
+        tool.write_text("#!/bin/sh\nexit 1\n")
+        tool.chmod(tool.stat().st_mode | stat.S_IXUSR)
+    monkeypatch.setattr(lc.procname, "_CODESIGN", str(tool))
     monkeypatch.setattr(lc.procname, "_VERIFY_LOGGED", False)
     caplog.set_level("WARNING", logger="gmlx.serve.procname")
-    got = [lc.procname.menubar_bundle() for _ in range(3)]
-    assert got[0] is not None and got == [got[0]] * 3
+    got = [lc.procname.menubar_bundle() for _ in range(2)]
+    assert got[0] is not None and got == [got[0]] * 2
     assert lc.procname.agent_trampoline() is not None
+    for exe in (got[0], lc.procname.menubar_bundle()):
+        ran = subprocess.run([exe, "-c", ""], env=lc.procname.child_env(), timeout=60,
+                             check=False)
+        assert ran.returncode == 0
+    why = (f"{tool} is missing" if codesign == "missing"
+           else "it does not verify after signing (no reason given)")
     assert [r.getMessage() for r in caplog.records] == [
-        f"{missing} is missing, so the gmlx.app bundle runs unsigned; macOS may not name "
-        "gmlx in its prompts"]
+        f"the gmlx.app bundle is not signed: {why}; it runs the interpreter as copied, "
+        "and macOS may not name gmlx in its prompts"]
 
 
 def test_the_bundle_executable_has_its_own_lc_uuid(real_stub):
@@ -578,10 +612,32 @@ def test_a_bundle_that_does_not_verify_is_logged_once(monkeypatch, tmp_path, cap
     caplog.set_level("WARNING", logger="gmlx.serve.procname")
     assert lc.procname.menubar_bundle() is not None
     assert lc.procname.menubar_bundle() is not None
-    assert calls == ["-s", "-s", "--verify", "-s", "-s", "--verify"]
+    # Each launch signs again, and runs the stub copy it put back.
+    assert calls == ["-s", "--verify", "-c", "-s", "--verify", "-c"]
     assert [r.getMessage() for r in caplog.records] == [
-        "the gmlx.app bundle does not verify after signing (gmlx: invalid Info.plist); "
-        "macOS may not name gmlx in its prompts"]
+        "the gmlx.app bundle is not signed: it does not verify after signing (gmlx: invalid "
+        "Info.plist); it runs the interpreter as copied, and macOS may not name gmlx in its "
+        "prompts"]
+
+
+def test_a_bundle_whose_copy_does_not_run_either_gives_none(monkeypatch, tmp_path):
+    """Unsigned, the bundle runs the stub as copied; when that copy does
+    not run either, the bundle gives None and its caller runs python."""
+    if sys.platform != "darwin":
+        pytest.skip("bundle is macOS-only")
+    src = tmp_path / "python-stub"
+    src.write_bytes(b"stub v1")
+    monkeypatch.setattr(lc.procname, "_stub_path", lambda: str(src))
+    monkeypatch.setattr(lc.procname, "_VERIFY_LOGGED", True)
+
+    def run(argv, **kw):
+        if argv[1] == "-s":
+            raise FileNotFoundError(argv[0])
+        return subprocess.CompletedProcess(argv, -9, "", "")
+
+    monkeypatch.setattr(lc.procname.subprocess, "run", run)
+    assert lc.procname.menubar_bundle() is None
+    assert lc.procname._bundle_exe().read_bytes() == b"stub v1"
 
 
 # start_background: happy path bakes host/port + writes a `running` runfile

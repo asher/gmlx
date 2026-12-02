@@ -568,6 +568,65 @@ def test_a_push_never_changes_a_bare_path_the_working_folder_answers(pushing, tm
     assert not p.folder.exists()
 
 
+def _discovering(p, tmp_path, files: dict):
+    """beta's config, which discovers the models of the push folder and
+    then of m2, as its server holds it: ``files`` ({path: seed}) in place
+    and the models its scan found merged in."""
+    from gmlx.config import DiscoverSpec, ServerCfg
+    from gmlx.load import discovery
+
+    for path, seed in files.items():
+        _gguf(path, seed)
+    p.folder.mkdir(exist_ok=True)
+    cfg = ServerCfg(model_dirs=[str(p.folder), str(tmp_path / "m2")],
+                    discover=[DiscoverSpec()])
+    discovery.merge_discovered(cfg)
+    return cfg
+
+
+def test_a_push_never_gives_a_discovered_model_id_to_the_pushed_file(pushing, tmp_path):
+    """The discover scan reads the push folder first. A pushed
+    Foo-Q4_K_M.gguf would take the id foo-q4, which loads the split
+    Foo-Q4_K_M of a later model folder now: the push is refused with that
+    id and file, and the copy received stays in its part."""
+    p = pushing
+    m2 = tmp_path / "m2"
+    first = m2 / "Foo-Q4_K_M-00001-of-00002.gguf"
+    cfg = _discovering(p, tmp_path, {first: 1, m2 / "Foo-Q4_K_M-00002-of-00002.gguf": 2})
+    assert os.path.realpath(cfg.models["foo-q4"].path) == os.path.realpath(first)
+    push.Receiver(p.b.listener, str(p.folder), 0, model_dirs=cfg.model_dirs, config=cfg)
+    with pytest.raises(ClusterRemoteError) as e:
+        _send(p, _gguf(p.src / "Foo-Q4_K_M.gguf", 9))
+    assert (e.value.status, e.value.message) == (Status.E_REFUSED, (
+        "beta: Foo-Q4_K_M.gguf would take the model id foo-q4 on beta, which loads "
+        f"{tilde(os.path.realpath(first))} now, at the next reload or restart; a push never "
+        "makes a model id load another file, so the copy received stays in "
+        "Foo-Q4_K_M.gguf.part"))
+    assert sorted(os.listdir(p.folder)) == ["Foo-Q4_K_M.gguf.part", "Foo-Q4_K_M.gguf.part.json"]
+
+
+@pytest.mark.parametrize("case", ["second quant", "no config"])
+def test_a_push_that_only_renames_discovered_ids_is_taken(pushing, tmp_path, case):
+    """A second quant beside a discovered first renames the first's id
+    from foo-q4 to foo-q4-k-m, as copying it by hand does, and takes no
+    id: the push lands. A receiver given no config checks no id."""
+    p = pushing
+    m2 = tmp_path / "m2"
+    if case == "second quant":
+        cfg = _discovering(p, tmp_path, {p.folder / "Foo-Q4_K_M.gguf": 1})
+        name = "Foo-Q4_K_S.gguf"
+    else:
+        cfg = _discovering(p, tmp_path, {m2 / "Foo-Q4_K_M-00001-of-00002.gguf": 1,
+                                         m2 / "Foo-Q4_K_M-00002-of-00002.gguf": 2})
+        name = "Foo-Q4_K_M.gguf"
+    assert "foo-q4" in cfg.models
+    push.Receiver(p.b.listener, str(p.folder), 0, model_dirs=cfg.model_dirs,
+                  **({"config": cfg} if case == "second quant" else {}))
+    src = _gguf(p.src / name, 9)
+    assert _send(p, src)["sent"] == os.path.getsize(src)
+    assert (p.folder / name).read_bytes() == Path(src).read_bytes()
+
+
 def test_two_pushes_at_once_keep_the_reserve(pushing):
     """Each push alone fits with the reserve kept; while one is under way,
     a second counts the bytes the first has still to come."""
@@ -855,14 +914,18 @@ def test_status_lists_the_pushes_that_did_not_finish(pushing, monkeypatch, tmp_p
     with pytest.raises(_Stop):
         _send(p, src, on_progress=_stop_after(3 * CHUNK))
     # The AppleDouble file macOS writes beside the part on exFAT, FAT and
-    # SMB volumes is no push.
-    (p.folder / "._tiny.gguf.part").write_bytes(b"\x00\x05\x16\x07")
+    # SMB volumes is no push, told by its magic; a part whose name starts
+    # the same way is one.
+    (p.folder / "._tiny.gguf.part").write_bytes(b"\x00\x05\x16\x07" + bytes(28))
+    (p.folder / "._x.gguf.part").write_bytes(b"GGUF" + bytes(4))
     cfg = tmp_path / "gmlx.yaml"
     cfg.write_text(json.dumps({"cluster": {"name": "beta", "push_dir": str(p.folder)}}))
     shown = tilde(str(p.folder / "tiny.gguf.part"))
     assert cli.cmd_cluster(["status", "--offline", "--json", "--config", str(cfg)]) == 0
     assert json.loads(capsys.readouterr().out)["unfinished_pushes"] == [
+        {"name": "._x.gguf.part", "path": tilde(str(p.folder / "._x.gguf.part")), "bytes": 8},
         {"name": "tiny.gguf.part", "path": shown, "bytes": 3 * CHUNK}]
+    (p.folder / "._x.gguf.part").unlink()
     assert cli.cmd_cluster(["status", "--offline", "--config", str(cfg)]) == 0
     assert ("Pushes to this Mac that did not finish (a push of the same GGUF resumes one; "
             f"remove its part file to give it up):\n  {shown}  {3 * CHUNK} bytes\n"

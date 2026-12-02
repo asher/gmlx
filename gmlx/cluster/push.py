@@ -19,7 +19,10 @@ rules:
 - A model folder of this Mac (``model_dirs``) that holds the same GGUF
   under the names sent makes the push a no-op. A push that would change
   what a bare path loads, as ``gmlx.config.resolve_path`` finds it over
-  ``model_dirs`` and the working folder, is refused.
+  ``model_dirs`` and the working folder, is refused. So is one after
+  which a model id the server's ``discover`` scans give now would load
+  the pushed file, checked by the same scans once every byte is in;
+  an id that is only renamed or gone is not refused.
 - Before the first byte, the disk must hold the bytes still to come, the
   bytes the other pushes to that disk have still to come, and
   ``cluster.push_reserve_gb`` more; else the push is refused with the
@@ -74,6 +77,7 @@ _TMP = ".tmp"
 _IDENTITY = re.compile(r"[0-9a-f]{64}")
 _U63 = (1 << 63) - 1
 _NEVER = "a push never overwrites a file"
+_APPLE_DOUBLE = b"\x00\x05\x16\x07"
 
 
 def push_folder(cfg) -> str | None:
@@ -348,18 +352,26 @@ def unfinished(folder: str | None) -> list[dict]:
     except OSError:
         names = []
     for name in names:
-        # "._NAME.part" is the AppleDouble file of a part, which macOS
-        # writes beside it on exFAT, FAT and SMB volumes.
-        if not name.endswith(PART) or name.startswith("._"):
+        if not name.endswith(PART):
             continue
+        path = os.path.join(folder, name)
         try:
-            st = os.stat(os.path.join(folder, name), follow_symlinks=False)
+            st = os.stat(path, follow_symlinks=False)
         except OSError:
             continue
-        if stat.S_ISREG(st.st_mode):
-            out.append({"name": name, "path": tilde(os.path.join(folder, name)),
-                        "bytes": st.st_size})
+        if stat.S_ISREG(st.st_mode) and not _apple_double(path):
+            out.append({"name": name, "path": tilde(path), "bytes": st.st_size})
     return out
+
+
+def _apple_double(path: str) -> bool:
+    """Whether ``path`` is an AppleDouble file, as macOS writes beside a
+    file on exFAT, FAT and SMB volumes (``._NAME``), by its magic."""
+    try:
+        with open(path, "rb") as f:
+            return f.read(4) == _APPLE_DOUBLE
+    except OSError:
+        return False
 
 
 class Receiver:
@@ -367,15 +379,18 @@ class Receiver:
     FILE_STAT, FILE_DATA and FILE_END. ``folder`` is the push folder, None
     when this Mac has none, ``reserve_bytes`` the free disk space a push
     must leave, and ``model_dirs`` the folders a configured bare path is
-    found in. ``free(folder)`` gives the free disk space, for tests."""
+    found in. ``config``, the server's config, gives the ``discover``
+    scans whose model ids a push may not take; None checks no id.
+    ``free(folder)`` gives the free disk space, for tests."""
 
     def __init__(self, listener, folder: str | None, reserve_bytes: int, *,
-                 model_dirs=(), free: Callable[[str], int] | None = None):
+                 model_dirs=(), config=None, free: Callable[[str], int] | None = None):
         self.listener = listener
         self.folder = folder
         self.reserve = max(0, int(reserve_bytes))
         self.model_dirs = [os.path.abspath(os.path.expanduser(os.path.expandvars(str(d))))
                            for d in model_dirs or () if d]
+        self.config = config
         self._free = free or _free_bytes
         self._lock = threading.Lock()
         # Held from a push's look at the free space until it is listed in
@@ -617,6 +632,48 @@ class Receiver:
         raise PushError(Status.E_REFUSED, (
             f"{name} on {me} is another file in {where}, which a bare path loads; a push "
             "never changes what a bare path loads: remove or rename it there first"))
+
+    def _takeover(self, push: _Push) -> tuple[str, str] | None:
+        """``(id, path)``: a model id the config's discover scans give now,
+        with the file it loads now, that the same scans would give the
+        pushed file once it holds its name; None when there is none. The
+        pushed file is listed under its name and read from its part."""
+        if self.config is None:
+            return None
+        from gmlx.load import discovery
+
+        base = discovery.before_discovery(self.config)
+        if not getattr(base, "discover", None):
+            return None
+        first = os.path.realpath(os.path.join(push.folder, push.files[0].name))
+
+        def ids(extra) -> dict:
+            images: list = []
+            found = discovery.discovered_models(base, images=images, extra=extra)
+            return {m.id: os.path.realpath(str(m.path)) for m in (*found, *images)}
+
+        now = ids(None)
+        then = ids({first: _fd_path(push.fds[0])})
+        return next(((mid, now[mid]) for mid in sorted(now)
+                     if now[mid] != first and then.get(mid) == first), None)
+
+    def _refuse_takeover(self, push: _Push) -> None:
+        """Refuse a push that would take a model id (:meth:`_takeover`),
+        naming the id and the file it loads now; the copy received stays
+        in its part."""
+        from gmlx.safe_path import tilde
+
+        got = self._takeover(push)
+        if got is None:
+            return
+        mid, now = got
+        first = push.files[0].name
+        _log.warning("cluster: a push of %s is refused: the model id %s, which loads %s, would "
+                     "load it once it is in place", first, mid, now)
+        raise PushError(Status.E_REFUSED, (
+            f"{first} would take the model id {mid} on {self.listener.name}, which loads "
+            f"{tilde(now)} now, at the next reload or restart; a push never makes a model id "
+            f"load another file, so the copy received stays in {first}{PART}"))
 
     def _where(self, dir_fd: int, folder: str, identity: str, files: list, check: bool,
                read: _Count):
@@ -932,6 +989,8 @@ class Receiver:
                 "removed" + (f"; {', '.join(kept)}, there before the push, is kept"
                              if kept else "")))
         self._refuse_shadow(push.folder, push.files, during=True)
+        if not push.final[0]:
+            self._refuse_takeover(push)
         for i, fin in enumerate(push.final):
             if not fin:
                 self._place(push, i)

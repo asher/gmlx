@@ -257,7 +257,7 @@ def start_cluster(cfg, pool, *, model_paths=(), home=None, addresses=None,
     hosting = Hosting(lst, pool, resolve_in(segment_dirs(cfg, model_paths)),
                       coordinate=ccfg.coordinate)
     Receiver(lst, push_folder(cfg), int(ccfg.push_reserve_gb * GB),
-             model_dirs=getattr(cfg, "model_dirs", None) or ())
+             model_dirs=getattr(cfg, "model_dirs", None) or (), config=cfg)
     node = ServeNode(lst, hosting, pool=pool, home=home, ccfg=ccfg, name=name)
     # Quiet on a taken port, which this function says itself.
     if lst.start(retry=True):
