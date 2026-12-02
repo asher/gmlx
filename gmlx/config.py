@@ -17,7 +17,7 @@ Shape (see ``docs/config.md`` for the full reference)::
     talk:      {model, voice, speed, system, language, max_tokens, mode, wake_word, wake_threshold, vad, input_device, output_device, chime, brain, push_to_talk_modifier}
     launch:    {container: {enabled, mount_cwd, mounts, volumes, forward, network, cpus, memory, ssh_agent, env, open_browser, paste_copy_max, clients}}
     assistant: {max_tool_rounds, tool_timeout_s, mcp, memory}   # shared tool-loop assistant
-    cluster:   {enabled, name, port, bind, discover, transport, split, reserve_gb, timeout_s, forward_timeout_s, load_queue_timeout_s, load_timeout_s, drain_wait_s, push_dir, push_reserve_gb}
+    cluster:   {enabled, name, port, bind, discover, transport, coordinate, split, reserve_gb, timeout_s, forward_timeout_s, load_queue_timeout_s, load_timeout_s, drain_wait_s, rehome_idle_s, push_dir, push_reserve_gb}
     theme:     <name>                             # chat default theme (--theme overrides)
     themes:    {<name>: {<slot>: {bold, dim, italic, underline, fg16, rgb}, extends, code_theme, ptk_toolbar}}
 
@@ -224,8 +224,8 @@ _ASSISTANT_ALIAS_KEYS = frozenset({"model", "memory", "mcp"})
 _CLUSTER_KEYS = frozenset({"enabled", "name", "port", "bind", "discover",
                            "transport", "coordinate", "split", "reserve_gb", "timeout_s",
                            "forward_timeout_s", "load_queue_timeout_s",
-                           "load_timeout_s", "drain_wait_s", "push_dir",
-                           "push_reserve_gb"})
+                           "load_timeout_s", "drain_wait_s", "rehome_idle_s",
+                           "push_dir", "push_reserve_gb"})
 _MODEL_CLUSTER_KEYS = frozenset({"split", "nodes", "cuts", "ctx", "width"})
 CLUSTER_SPLITS = ("auto", "never", "always")
 CLUSTER_COORDINATE = ("auto", "never")
@@ -1091,6 +1091,9 @@ class ClusterCfg:
     # Most seconds a model load or a file transfer may take in all.
     load_timeout_s: float = 3600.0
     drain_wait_s: float = 120.0
+    # Seconds a split model sits idle before it loads whole here once it
+    # fits; 0 keeps it split until it unloads.
+    rehome_idle_s: float = 300.0
     push_dir: str | None = None      # None: the first server.model_dirs entry
     push_reserve_gb: float = 20.0
 
@@ -2811,7 +2814,7 @@ def _parse_cluster(raw) -> ClusterCfg:
         forward_timeout_s=num("forward_timeout_s", positive=True),
         load_queue_timeout_s=num("load_queue_timeout_s", positive=True),
         load_timeout_s=num("load_timeout_s", positive=True),
-        drain_wait_s=num("drain_wait_s"),
+        drain_wait_s=num("drain_wait_s"), rehome_idle_s=num("rehome_idle_s"),
         push_dir=None if push_dir is None else str(push_dir),
         push_reserve_gb=num("push_reserve_gb"))
 

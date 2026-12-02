@@ -17,6 +17,7 @@ from .residency_footprint import (_decode_feeder_of, _gguf_footprint_bytes,
                                   _plain_footprint, _prefill_feeder_of,
                                   _ring_room, _streaming_footprint,
                                   text_adapter_bytes)
+from .residency_rehome import _Rebuild
 from .residency_segment import _dead_segment, _names
 from .residency_types import (IMAGE_KIND, SEGMENT_KIND, STORE, VIDEO_KIND,
                               ModelBusyError, _STOCK_IMAGE_KINDS,
@@ -108,6 +109,9 @@ class _PoolCore:
         # This Mac's side of the splits it coordinates
         # (gmlx.cluster.prepare.Splits), set while the cluster runs.
         self.splits = None
+        # The re-homes of each model that ended split again in a row,
+        # which double its idle wait (``rehome_idle``).
+        self._rehome_misses: dict = {}
 
     # public
     def acquire(self, model_path, adapter_path, model_kind, *,
@@ -405,6 +409,11 @@ class _PoolCore:
                         raise
                     if entry.split is not None:
                         self._watch_split(entry)
+                        # Its acquire, which loads it whole once it fits.
+                        entry.rebuild = _Rebuild(
+                            adapter_path=adapter_path, model_kind=model_kind,
+                            extra=tuple(cache_key[3:]), ttl=ttl, env=env,
+                            build_spec=build_spec, loaded_as=loaded_as)
                     with self._lock:
                         self._hit("insert")
                         entry.lora = lora

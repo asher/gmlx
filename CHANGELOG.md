@@ -16,6 +16,8 @@ adhere to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   MiniMax M3, Pixtral and Llava: the Mac that coordinates runs the tower.
 - `cluster.coordinate: never` keeps a Mac from splitting its own models,
   while it still holds layers for the other Macs.
+- A model split while memory was short loads whole on its Mac once it fits
+  there again and has sat idle for `cluster.rehome_idle_s` (300 s).
 
 ### Changed
 

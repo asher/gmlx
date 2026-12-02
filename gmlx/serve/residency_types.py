@@ -119,6 +119,10 @@ class SegmentNoRoom(RuntimeError):
 # read by its build on the acquiring thread.
 building_split: ContextVar[Any] = ContextVar("gmlx_building_split", default=None)
 
+# Set on the thread that loads a split model whole once it fits: a whole
+# load the measure defers makes the split again instead.
+rehoming: ContextVar[bool] = ContextVar("gmlx_rehoming", default=False)
+
 # Set where the caller waits for a draining entry itself, on a thread of
 # its own: an acquire that meets one raises _Drained to it.
 drained_raises: ContextVar[bool] = ContextVar("gmlx_drained_raises",
@@ -263,6 +267,9 @@ class _Entry:
     # A split model's Split (gmlx.cluster.coordinator): its layers on the
     # followers, whose bytes are theirs to price.
     split: Any = None
+    # A split model's acquire, which loads it whole once it fits
+    # (``_Rebuild``).
+    rebuild: Any = None
     # A segment's prefix-cache bytes held for its peer: snapshots and the
     # prefix entries cloned from them, until each runs as a request's
     # cache, which its KV room prices.

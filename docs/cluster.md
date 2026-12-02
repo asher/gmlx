@@ -242,6 +242,18 @@ layers it can and the line says so. A request sent to that Mac instead
 loads the model there whole, with nothing sent across the cable, once
 the requests on this Mac's split finish.
 
+A model that split because memory was short, for example while another
+app held it, loads whole on this Mac once it fits here again. When the
+server has no request in flight and the split has had none for
+[`cluster.rehome_idle_s`](config.md#clusterrehome_idle_s) seconds, 300
+by default, the split closes and the model loads here whole, with a line
+saying so. This needs room for the whole model now, without unloading
+any other model, and it does not happen under `always` or for a model
+pinned with `POST /v1/cluster/pin`. If the memory runs short again during
+that load, the model splits again instead of waiting, and the next try
+waits twice as long. Set `rehome_idle_s: 0` to keep a split until it
+unloads.
+
 A split stops taking new requests when its link breaks or a paired Mac
 needs the memory of its layers for a load of its own. It unloads once its
 last request ends, and the next request plans the split again. A server

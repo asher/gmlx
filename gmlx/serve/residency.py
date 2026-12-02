@@ -106,6 +106,7 @@ from .residency_pool import (  # noqa: F401 - re-exported
     _default_lora_figures,
     _PoolCore,
 )
+from .residency_rehome import _Rehome
 from .residency_segment import _Segments
 
 _log = logging.getLogger(__name__)
@@ -325,7 +326,7 @@ class _RuntimeProxy:
 
 
 class _ResidencyPool(_PoolCore, _LoraTurn, _Workers, _Teardown, _ChatBuild,
-                     _Segments):
+                     _Segments, _Rehome):
     """Pinned + LRU pool of resident models, backed by stock load/teardown."""
 
 
@@ -705,6 +706,8 @@ def install_gguf_residency_pool(budget_bytes=None, max_models=None, pinned=None)
                 time.sleep(tick)
                 try:
                     pool.reap_idle()
+                    # A split model loads whole once it fits again.
+                    pool.rehome_idle()
                 except Exception as exc:  # never let the reaper kill its thread
                     _log.error("TTL reaper error: %s", exc)
 
