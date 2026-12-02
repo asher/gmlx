@@ -418,6 +418,27 @@ Qwen3.5 trunk of the vision path re-runs the whole trunk a row at a
 time, and is refused; the text path's trunk splits. glm4, qwen2_moe and
 hy_v3 are plain loops that cut at any layer.
 
+The wide adapters run trunks whose residual is `hc_mult` streams from
+the embedding to the head: deepseek_v4, hy_v4, hy_v4_flash and
+glm5_next. Their spec has `hidden_rank` 4, so the hidden state crosses
+as `[B, L, hc, D]`, and the head reads the `output_hc_*` collapse
+tensors. A layer may hand its last expand to the next layer to fold
+into its first collapse; a segment applies it before the cut, with the
+same bits. What a later layer reads besides the hidden state crosses as
+carry, a float, integer or bool tensor per role: the token ids that deepseek_v4's hash-routed layers route by,
+the key picks hy_v4's layers without an indexer reuse from the indexer
+layer before them, and hy_v4_flash's engram row ids and live mask.
+hy_v4_flash keeps the token history on its first engram layer, so its
+cuts come after that layer; every segment reads the n-gram table, and
+the others cut at any layer. A split Hy4 or Hy4-flash trunk refuses
+image positions, a split DeepSeek-V4 trunk refuses image spans and
+layer captures, and a split GLM-5 Next trunk refuses the delta-state
+rollback. deepseek_v4 and glm5_next caches have no batch form, so the
+engine prefills their rows one at a time and merges them; hy_v4 is not
+batched. deepseek_v41 stays in `UNSUPPORTED`: its source layers hand
+compressed KV caches to later layers, and its prompt tail runs fewer
+rows in its last layers.
+
 `tests/cluster/test_contract_conformance.py` runs each registered family
 as a tiny model with random weights. For every legal cut, each segment
 runs on its own pruned copy, the hidden state crosses the frame codec,

@@ -13,9 +13,10 @@ four parts:
 - ``layers``: the layers of one contiguous range ``[start, end)``.
 - ``end``: the final norm, on the coordinator.
 
-``carry`` holds values other than the hidden state that cross a cut. No
-family registered here has one: hunyuan's shared KV resets at the cuts
-its adapter allows.
+``carry`` holds values other than the hidden state that cross a cut, by
+the role names in ``ClusterSpec.carry_roles``: the token ids, key picks
+or n-gram rows a wide-residual family's later layers read. hunyuan's
+shared KV resets at the cuts its adapter allows, so it has none.
 
 The registry maps a ``model_type`` to its adapter. ``families.py``
 registers them and lists every other model type with the reason it is

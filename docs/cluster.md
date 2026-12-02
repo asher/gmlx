@@ -193,14 +193,17 @@ Under `always` a model splits even when it fits, and a split that cannot
 be made refuses the load with the reason.
 
 A model splits only when gmlx can cut its architecture into runs of
-layers. These GGUF architectures split: `deepseek2`, `ernie4_5-moe`,
-`falcon-h1`, `gemma`, `gemma2`, `gemma3`, `glm4`, `glm4moe`, `gpt-oss`,
-`granite`, `granitehybrid`, `hunyuan-moe`, `hy_v3`, `lfm3`, `llama`,
-`minimax-m2`, `minimax-m3`, `mistral3`, `nemotron_h_moe`, `phi3`,
-`qwen2`, `qwen2moe`, `qwen3`, `qwen3moe`, `qwen35`, `qwen35moe`,
-`qwen3next`, `qwen3vl`, `qwen3vlmoe`, `seed_oss` and `smollm3`. A model
-of another architecture loads here as it does with no Mac paired, and
-one line says why; under `always` its load is refused with the reason.
+layers. These GGUF architectures split: `deepseek2`, `deepseek4`,
+`ernie4_5-moe`, `falcon-h1`, `gemma`, `gemma2`, `gemma3`, `glm4`,
+`glm4moe`, `glm5-next`, `glm5next`, `gpt-oss`, `granite`,
+`granitehybrid`, `hunyuan-moe`, `hy_v3`, `hy_v4`, `hy_v4_flash`, `hyv4`,
+`lfm3`, `llama`, `minimax-m2`, `minimax-m3`, `mistral3`,
+`nemotron_h_moe`, `phi3`, `qwen2`, `qwen2moe`, `qwen3`, `qwen3moe`,
+`qwen35`, `qwen35moe`, `qwen3next`, `qwen3vl`, `qwen3vlmoe`, `seed_oss`
+and `smollm3`. A split DeepSeek-V4, Hy4 or Hy4-flash model runs text
+only. A model of another architecture loads here as it does with no Mac
+paired, and one line says why; under `always` its load is refused with
+the reason.
 
 Each paired Mac reads its own copy of the GGUF. It looks for the file by
 name in its `push_dir`, its `model_dirs` and the folder of each model in

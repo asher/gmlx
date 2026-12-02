@@ -14,6 +14,9 @@ _BASE = {"hidden_size": 32, "num_hidden_layers": 4, "intermediate_size": 64,
 _MIXED = ["sliding_attention", "full_attention", "full_attention", "sliding_attention"]
 _GDN = {"linear_num_value_heads": 4, "linear_num_key_heads": 2, "linear_key_head_dim": 8,
         "linear_value_head_dim": 8, "linear_conv_kernel_dim": 4, "full_attention_interval": 2}
+# Engram buckets of two tables of four columns each, tiling one table.
+_PRIMES = [11, 13, 17, 19, 23, 29, 31, 37]
+_OFFSETS = [sum(_PRIMES[:i]) for i in range(len(_PRIMES))]
 
 
 def _cfg(model_type, **kw):
@@ -108,23 +111,84 @@ CONFIGS = {
                        routed_scaling_factor=1.0),
     "lfm3": _cfg("lfm3", layer_types=["conv", "sliding_attention", "full_attention", "conv"],
                  sliding_window=4, conv_L_cache=3),
+    # Wide residuals of four streams. A window of 4 rotates in the prompt; a
+    # top-k of 1 over pools of 4 tokens takes the sparse path by the prompt's
+    # end. Layers 0 to 2 route by token id.
+    "deepseek_v4": _cfg("deepseek_v4", num_key_value_heads=1, head_dim=16, q_lora_rank=16,
+                        o_lora_rank=8, o_groups=2, qk_rope_head_dim=8, sliding_window=4,
+                        index_n_heads=2, index_head_dim=16, index_topk=1,
+                        compress_ratios=[0, 4, 128, 4], compress_rope_theta=160000.0,
+                        hc_mult=4, hc_sinkhorn_iters=5, hc_eps=1e-5, swiglu_limit=10.0,
+                        n_routed_experts=4, num_experts_per_tok=2, moe_intermediate_size=16,
+                        n_shared_experts=1, routed_scaling_factor=1.5, norm_topk_prob=True,
+                        num_hash_layers=3, scoring_func="sqrtsoftplus"),
+    # Layer 2 has no indexer and reuses layer 1's picks.
+    "hy_v4": _cfg("hy_v4", num_key_value_heads=1, q_lora_rank=16, kv_lora_rank=16,
+                  qk_nope_head_dim=8, qk_rope_head_dim=8, v_head_dim=8, index_n_heads=2,
+                  index_head_dim=16, index_topk=4, index_is_full=[1, 1, 0, 1],
+                  n_routed_experts=4, num_experts_per_tok=2, moe_intermediate_size=16,
+                  n_shared_experts=1, first_k_dense_replace=1, routed_scaling_factor=2.0,
+                  swiglu_limit=10.0, hc_mult=4, hc_eps=1e-6, hc_magnitude=2.0,
+                  rope_theta=1e7),
+    # Sliding layers 1 and 3; engram layers 1 and 3, the history on 1.
+    "hy_v4_flash": _cfg("hy_v4_flash", num_attention_heads=[2, 4, 2, 4], q_lora_rank=16,
+                        kv_lora_rank=16, qk_nope_head_dim=8, qk_rope_head_dim=8, v_head_dim=8,
+                        n_routed_experts=4, num_experts_per_tok=2, moe_intermediate_size=16,
+                        n_shared_experts=1, first_k_dense_replace=1, hc_mult=4, hc_eps=1e-6,
+                        hc_magnitude=2.0, sliding_window=4,
+                        sliding_window_pattern=[False, True, False, True], rope_theta=1e7,
+                        rope_theta_swa=1e4, moe_latent_size=16, index_n_heads=2,
+                        index_head_dim=16, index_topk=2, index_kpool=2,
+                        index_types=[True, False, True, False], routed_scaling_factor=2.0,
+                        swiglu_limit=10.0, engram_layer_ids=[1, 3], engram_max_ngram_size=3,
+                        engram_n_heads=2, engram_head_dim=8,
+                        engram_multipliers=[(1 << 62) + 12345, 39690085502883, 24229915018165,
+                                            19457948045719, (1 << 63) + 99, 84779352922315],
+                        engram_primes=_PRIMES, engram_offsets=_OFFSETS, engram_pad_id=63,
+                        engram_token_map=[(7 * i + 3) % 64 for i in range(64)],
+                        engram_table_rows=sum(_PRIMES)),
+    # Gated delta, two MLA layers, gated delta: some segments hold no MLA.
+    "glm5_next": _cfg("glm5_next", num_key_value_heads=1,
+                      layer_types=["linear_attention", "full_attention", "full_attention",
+                                   "linear_attention"],
+                      kda_head_dim=8, q_lora_rank=16, kv_lora_rank=16, qk_nope_head_dim=8,
+                      v_head_dim=8, index_n_heads=2, index_head_dim=8, index_topk=2,
+                      index_kpool=2, n_routed_experts=4, num_experts_per_tok=2,
+                      moe_intermediate_size=16, n_shared_experts=1, first_k_dense_replace=1,
+                      routed_scaling_factor=2.5, hc_mult=4, hc_sinkhorn_iters=5),
 }
 
 # GatherMM runs float32 only on the CPU, so the MoE families run float32;
 # the dense ones run bfloat16, the served activation dtype.
 F32 = {"deepseek_v3", "ernie4_5_moe", "glm4_moe", "gpt_oss", "hunyuan", "minimax",
        "minimax_m3", "qwen3_moe", "qwen2_moe", "hy_v3", "qwen3_5_moe", "qwen3_next",
-       "granitemoehybrid", "nemotron_h"}
+       "granitemoehybrid", "nemotron_h", "deepseek_v4", "hy_v4", "hy_v4_flash", "glm5_next"}
+# Families whose hyper-connection and routing tables start at zero: random
+# values make every stream and expert differ.
+WIDE = {"deepseek_v4", "hy_v4", "hy_v4_flash", "glm5_next"}
 
 
 def dtype(model_type):
     return mx.float32 if model_type in F32 else mx.bfloat16
 
 
+def _fill_zeros(model):
+    new = []
+    for k, v in tree_flatten(model.parameters()):
+        if v.dtype == mx.float32 and not mx.any(v).item():
+            v = mx.random.normal(v.shape) * 0.02
+        elif k.endswith("tid2eid"):
+            v = mx.random.randint(0, 4, v.shape).astype(v.dtype)
+        new.append((k, v))
+    model.load_weights(new)
+
+
 def build(model_type):
     mx.random.seed(7)
     model, _ = build_model(CONFIGS[model_type])
     model.set_dtype(dtype(model_type))
+    if model_type in WIDE:
+        _fill_zeros(model)
     mx.eval(model.parameters())
     return model
 

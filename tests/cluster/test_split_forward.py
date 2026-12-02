@@ -265,6 +265,23 @@ def test_a_forward_reply_that_is_not_the_segments_output_closes_the_link(what):
     assert out.shape == h.shape and carry == {} and ok.broken is None
 
 
+def test_a_forward_reply_carries_token_ids_and_a_mask_of_its_roles():
+    """A wide-residual family's carry holds integers and bools; a byte
+    tensor is no carry."""
+    h = mx.zeros((1, 3, 4, 8), mx.float16)
+    good = P.Tensor.from_mx(h, P.ROLE_HIDDEN)
+    ids, live = mx.array([[1, 2, 3]], mx.int32), mx.array([[True, False, True]])
+    seg = hop.Hop(_Reply([good, P.Tensor.from_mx(ids, P.ROLE_CARRY),
+                          P.Tensor.from_mx(live, P.ROLE_CARRY + 1)]), 1, 2, 4)
+    out, carry = seg.run(h, {"ids": ids, "live": live}, None, carry_roles=("ids", "live"))
+    assert out.shape == h.shape and carry["ids"].dtype == mx.int32
+    assert mx.array_equal(carry["ids"], ids) and mx.array_equal(carry["live"], live)
+    link = _Reply([good, P.Tensor.from_mx(ids.astype(mx.uint8), P.ROLE_CARRY)])
+    with pytest.raises(ClusterProtocolError):
+        hop.Hop(link, 1, 2, 4).run(h, {}, None, carry_roles=("ids",))
+    assert link.closed_with
+
+
 def test_a_snapshot_the_follower_drops_leaves_the_prefix_cache_as_the_drop_is_named(
         follower):
     f = follower

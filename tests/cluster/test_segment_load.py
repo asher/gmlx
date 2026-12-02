@@ -61,11 +61,16 @@ def test_split_takes_only_legal_rising_cuts():
 # Every registered family: sanitize and prune on a segment's weights.
 
 _LAYER = re.compile(r"(?:^|\.)layers\.(\d+)\.")
+# Tensors outside the blocks that every segment reads: the n-gram table
+# each segment's engram layers read their rows from.
+_EVERY = {"hy_v4_flash": ("model.engram_embed.",)}
 
 
-def _in(seg, key):
+def _in(seg, key, model_type=""):
     m = _LAYER.search(key)
-    return seg.start <= int(m.group(1)) < seg.end if m else seg.on_coordinator
+    if m:
+        return seg.start <= int(m.group(1)) < seg.end
+    return seg.on_coordinator or key.startswith(_EVERY.get(model_type, ()))
 
 
 @pytest.mark.parametrize("model_type", sorted(CONFIGS))
@@ -84,13 +89,14 @@ def test_segment_skeletons_union_to_the_model(model_type):
     seen: dict = {}
     for seg in split(spec, cuts):
         owner, _ = build_model(CONFIGS[model_type])
-        weights = {k: v for k, v in full.items() if _in(seg, k)}
+        weights = {k: v for k, v in full.items() if _in(seg, k, model_type)}
         if hasattr(owner, "sanitize"):
             weights = owner.sanitize(weights)
         adapter.prune(owner, seg)
         owner.load_weights(list(weights.items()), strict=True)
         got = dict(tree_flatten(owner.parameters()))
-        assert not got.keys() & seen.keys()
+        every = {k for k in got if k.startswith(_EVERY.get(model_type, ()))}
+        assert not (got.keys() - every) & seen.keys()
         seen.update(got)
     assert seen.keys() == full.keys() == want.keys()
     assert all(seen[k].dtype == want[k].dtype and mx.array_equal(seen[k], want[k])

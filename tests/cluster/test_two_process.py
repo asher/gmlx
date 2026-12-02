@@ -39,6 +39,7 @@ from gmlx.config import ModelClusterCfg
 from gmlx.load.loader import load_model
 from split_macs import Mac, Spec, pair_both, segments, wont_fit
 from test_loader_api import _mint_tiny_llama
+from test_split_conformance import merged_rows
 
 pytestmark = pytest.mark.host_gb(64)
 
@@ -132,6 +133,77 @@ def _mint_qwen35(path, layers=4):
     w.write_kv_data_to_file()
     w.write_tensors_to_file()
     w.close()
+
+
+def _mint_deepseek4(path):
+    """A DeepSeek-V4 GGUF of float32 tensors, four layers of a residual of
+    four streams: a window layer, two pooled layers between which the
+    sparse path engages, and token-id routing in layers 0 to 2. Each
+    tensor's name is its parameter's under the loader's own name map."""
+    import re
+
+    from gguf import GGUFWriter
+    from mlx.utils import tree_flatten
+    from tokenizers import pre_tokenizers
+
+    from gmlx.load import remap
+    from gmlx.load.config_synth import synthesize_config
+    from gmlx.load.loader import build_model
+    from test_config_synth import _deepseek4_meta
+
+    toks = ["<s>", "</s>", "<pad>", *sorted(pre_tokenizers.ByteLevel.alphabet()), "He", "wo"]
+    arch = "deepseek4"
+    meta = {k: v for k, v in _deepseek4_meta().items() if not k.startswith("tokenizer.")}
+    meta.update({f"{arch}.block_count": 4, f"{arch}.attention.compress_ratios": [0, 4, 128, 4, 0],
+                 f"{arch}.attention.sliding_window": 4, f"{arch}.attention.indexer.top_k": 1,
+                 f"{arch}.hash_layer_count": 3, f"{arch}.vocab_size": len(toks),
+                 f"{arch}.swiglu_clamp_exp": [10.0] * 5})
+    cfg = synthesize_config(meta, tensor_shapes={"output.weight": [64, len(toks)]})
+    mx.random.seed(3)
+    model, _ = build_model(cfg)
+    names = {"model.embed_tokens.weight": "token_embd.weight",
+             "model.norm.weight": "output_norm.weight", "lm_head.weight": "output.weight"}
+    rules = []
+    for pat, target, how in remap.ARCH_PRIORITY_OVERRIDES["DEEPSEEK4"]:
+        name = pat.pattern[1:-1].replace(r"(\d+)", "{bid}").replace("\\.", ".")
+        if target and how == "passthrough" and not set(name) & set("()[]|?*+\\^$"):
+            rules.append((re.compile(re.escape(target).replace(r"\{bid\}", r"(?P<bid>\d+)")
+                                     + "$"), name))
+    w = GGUFWriter(path, arch)
+    for k, v in meta.items():
+        if k == "general.architecture":
+            continue
+        add = (w.add_bool if isinstance(v, bool) else w.add_uint32 if isinstance(v, int)
+               else w.add_float32 if isinstance(v, float)
+               else w.add_string if isinstance(v, str) else w.add_array)
+        add(k, v)
+    w.add_string("tokenizer.ggml.model", "gpt2")
+    w.add_string("tokenizer.ggml.pre", "qwen2")
+    w.add_array("tokenizer.ggml.tokens", toks)
+    w.add_array("tokenizer.ggml.merges", ["H e", "w o"])
+    w.add_array("tokenizer.ggml.token_type", [3, 3, 3] + [1] * (len(toks) - 3))
+    w.add_uint32("tokenizer.ggml.bos_token_id", 0)
+    w.add_uint32("tokenizer.ggml.eos_token_id", 1)
+    for k, v in tree_flatten(model.parameters()):
+        # Random hyper-connection, router and sink tables, which start at 0.
+        if k.endswith("tid2eid"):
+            v = mx.random.randint(0, cfg["n_routed_experts"], v.shape).astype(v.dtype)
+        elif v.dtype == mx.float32 and not mx.any(v).item():
+            v = mx.random.normal(v.shape) * 0.02
+        name = names.get(k) or next(n.format(**m.groupdict()) for rx, n in rules
+                                    if (m := rx.match(k)))
+        w.add_tensor(name, np.array(v))
+    w.write_header_to_file()
+    w.write_kv_data_to_file()
+    w.write_tensors_to_file()
+    w.close()
+
+
+@pytest.fixture(scope="module")
+def deepseek4_gguf(tmp_path_factory):
+    path = tmp_path_factory.mktemp("two-ds4") / "tiny.gguf"
+    _mint_deepseek4(str(path))
+    return str(path)
 
 
 @pytest.fixture(scope="module")
@@ -255,6 +327,44 @@ def test_a_follower_in_its_own_process_runs_a_hybrid_split_as_the_whole_model(
         whole, _, _ = load_model(path)
         _same(_one_row(whole), _one_row(split.owner), "one row")
         _same(_three_rows(whole), _three_rows(split.owner), "three rows")
+        _same(_restored(whole), _restored(split.owner), "restored")
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait(30)
+        proc.stdout.close()
+        proc.stdin.close()
+        if alpha is not None:
+            alpha.close()
+
+
+def test_a_follower_in_its_own_process_runs_a_wide_residual_split_as_the_whole_model(
+        make_node, deepseek4_gguf, tmp_path, monkeypatch):
+    """Layers 2-4 on the follower: the hidden state crosses as four
+    streams, and the token ids ride with it for the layer that routes by
+    them. Three rows prefill one at a time and merge, as the engine runs
+    a model with pooled caches."""
+    # Both processes run float32: the expert matmul on the CPU takes no other.
+    monkeypatch.setenv("GMLX_ACTIVATION_DTYPE", "float32")
+    path = deepseek4_gguf
+    folder = os.path.dirname(path)
+    a, b = make_node("alpha"), make_node("beta")
+    pair_both(a, b)
+    b.listener.stop()
+    b.listener = None
+    proc, port = _child(tmp_path, b.home, folder, "0")
+    alpha = None
+    try:
+        a.home.update_address(a.home.find("beta").node_id, LOOPBACK, port)
+        alpha = Mac(a, [folder])
+        split = alpha.acquire(path, Spec(cluster=ALWAYS)).split
+        assert split is not None and split.plan.nodes == ("alpha", "beta")
+        assert type(split.trunk).__name__ == "DeepseekV4Model"
+        assert split.spec.hidden_rank == 4 and split.spec.carry_roles == ("input_ids",)
+        assert split.trunk.args.num_hash_layers == 3
+        whole, _, _ = load_model(path)
+        _same(_one_row(whole), _one_row(split.owner), "one row")
+        _same(merged_rows(whole, _step), merged_rows(split.owner, _step), "three rows")
         _same(_restored(whole), _restored(split.owner), "restored")
     finally:
         if proc.poll() is None:

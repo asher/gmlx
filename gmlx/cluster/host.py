@@ -562,7 +562,7 @@ class SegmentHost:
             self._filter(target, meta)
         elif op == Op.CACHE_EXTRACT:
             row = _row(meta.get("row"), "row", target)
-            caches = [c.extract(row) for c in target.caches]
+            caches = [_extract(c, row) for c in target.caches]
             _eval(caches)
             return self._made(new, _Held(caches))
         elif op == Op.CACHE_CLONE:
@@ -719,6 +719,9 @@ def _clonable(caches) -> bool:
 
 
 _FLOATS = (protocol.Dtype.FLOAT16, protocol.Dtype.FLOAT32, protocol.Dtype.BFLOAT16)
+# A carry holds floats, token ids, key picks or a mask.
+_CARRY = _FLOATS + (protocol.Dtype.INT32, protocol.Dtype.INT64, protocol.Dtype.UINT32,
+                    protocol.Dtype.BOOL)
 
 
 def _forward_inputs(tensors: list, spec) -> tuple[Any, dict]:
@@ -736,8 +739,9 @@ def _forward_inputs(tensors: list, spec) -> tuple[Any, dict]:
         if not 0 <= i < len(spec.carry_roles) or spec.carry_roles[i] in carry:
             raise SegmentOpError(Status.E_PROTO, f"a FORWARD tensor of role {t.role:#x}, "
                                                  "which this segment does not take")
-        if t.dtype not in _FLOATS:
-            raise SegmentOpError(Status.E_PROTO, "a carry tensor is a float")
+        if t.dtype not in _CARRY:
+            raise SegmentOpError(Status.E_PROTO, "a carry tensor is a float, an integer "
+                                                 "or a bool")
         carry[spec.carry_roles[i]] = t.to_mx()
     if hidden[0].dtype not in _FLOATS:
         raise SegmentOpError(Status.E_PROTO, "the hidden state is a float")
@@ -754,6 +758,19 @@ def _check_hidden(h, spec, trunk) -> None:
                                              else "")
         raise SegmentOpError(Status.E_PROTO, f"a hidden state of shape {tuple(h.shape)}; "
                                              f"this segment takes {want}")
+
+
+def _extract(cache, row: int):
+    """Row ``row`` of one layer, as a prefix snapshot takes it: a single-row
+    layer with no extract of its own gives a copy of itself."""
+    try:
+        return cache.extract(row)
+    except AttributeError:
+        if row != 0:
+            raise
+    from gmlx.cache.snapshot import _clone_row_faithful
+
+    return _clone_row_faithful(cache)
 
 
 def _eval(caches) -> None:

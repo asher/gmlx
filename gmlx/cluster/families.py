@@ -15,6 +15,7 @@ import mlx.core as mx
 from .contract import (
     FULL,
     SLIDING,
+    ClusterSpec,
     LayerLoop,
     PlainLoop,
     TypedMaskLoop,
@@ -352,6 +353,265 @@ def _hybrid() -> dict:
     }
 
 
+_HC_HEAD = ("output_norm.*", "output.weight", "output_hc_*")
+
+
+class _WideLoop(LayerLoop):
+    """A residual of ``hc_mult`` streams, [B, L, hc, D], from the embedding
+    to the end: ``begin`` widens the embedding, ``end`` collapses the
+    streams. A layer may hand its last expand to the next layer, which folds
+    it into its first collapse; a segment applies it before the cut, which
+    the trunk's kernels give the same bits as folding it."""
+
+    def __init__(self, *trunk_classes, carry=(), head_tensors=ClusterSpec.head_tensors, **kw):
+        super().__init__(*trunk_classes, **kw)
+        self.carry_roles = tuple(carry)
+        self.head_tensors = tuple(head_tensors)
+
+    def spec(self, trunk) -> ClusterSpec:
+        n = len(trunk.layers)
+        cuts = tuple(c for c in range(self.min_head_layers, n) if self.cut_ok(trunk, c))
+        return ClusterSpec(n_layers=n, cuts=cuts, min_head_layers=self.min_head_layers,
+                           hidden_rank=4, carry_roles=self.carry_roles,
+                           head_tensors=self.head_tensors)
+
+    def widen(self, trunk, kw, inputs):
+        emb = kw.get("input_embeddings")
+        h = trunk.embed_tokens(inputs) if emb is None else emb
+        B, L, D = h.shape
+        return mx.contiguous(mx.broadcast_to(h[:, :, None, :], (B, L, trunk.args.hc_mult, D)))
+
+    def head_modules(self, owner):
+        trunk = self.trunk_of(owner)
+        extra = [(trunk, "hc_head")] if "hc_head" in trunk else []
+        return [(trunk, "embed_tokens"), (trunk, "norm"), *extra, (owner, "lm_head")]
+
+
+def _pool(ratio, lookback=True, quantizable=True):
+    from gmlx.models.deepseek_v4.cache import DS4PoolingCache
+
+    pool = DS4PoolingCache(ratio, lookback=lookback)
+    if not quantizable:
+        pool.quantizable = False
+    return pool
+
+
+class _DeepseekV4Loop(_WideLoop):
+    """Every layer routes by token id (hash routing), so the ids ride as
+    carry. One sliding-window mask from the segment's first window cache:
+    every layer holds one, all at the same offset."""
+
+    def begin(self, trunk, inputs, cache, kw):
+        if kw.get("image_spans"):
+            raise ValueError("a split DeepSeek-V4 trunk runs text only")
+        if kw.get("capture_layers") is not None:
+            raise ValueError("a split DeepSeek-V4 trunk captures no layer outputs")
+        return self.widen(trunk, kw, inputs), {"input_ids": inputs}
+
+    def local_aux(self, trunk, h, cache_seg, start, end, carry):
+        from gmlx.cache.kv_cache import CacheList
+
+        c = segment_caches(cache_seg, start, end)[0]
+        c = c[0] if isinstance(c, CacheList) else c
+        mod = trunk_module(trunk, self.trunk_classes)
+        return mod.create_attention_mask(h[:, :, 0, :], c, window_size=trunk.args.sliding_window,
+                                         return_array=True)
+
+    def layers(self, trunk, h, cache_seg, start, end, aux, carry):
+        mod = trunk_module(trunk, self.trunk_classes)
+        caches = segment_caches(cache_seg, start, end)
+        pending = None
+        for i, c in zip(range(start, end), caches):
+            h, pending = trunk.layers[i](h, aux, c, carry["input_ids"], carry=pending,
+                                         carry_mode=True)
+        if pending is not None:
+            h = mod.hc_expand_m1(*pending)
+        mod._materialize_cache_arrays(caches)
+        return h, carry
+
+    def end(self, trunk, h, carry, kw):
+        out = trunk.norm(trunk.hc_head(h))
+        return (out, h) if kw.get("return_raw_hidden") else out
+
+    def layer_cache(self, owner, trunk, i):
+        from gmlx.cache.kv_cache import CacheList, RotatingKVCache
+
+        # Model.make_cache, from the args: a pruned layer has no attention.
+        window = RotatingKVCache(max_size=trunk.args.sliding_window)
+        ratio = trunk.args.compress_ratios[i]
+        if ratio == 0:
+            return window
+        if ratio == 128:
+            return CacheList(window, _pool(ratio))
+        return CacheList(window, _pool(ratio), _pool(ratio, quantizable=False))
+
+
+class _HyV4Loop(_WideLoop):
+    """A layer without an indexer reuses the key picks of the indexer
+    layer before it, so the picks ride as carry. One mask from the
+    segment's first latent cache."""
+
+    def begin(self, trunk, inputs, cache, kw):
+        mod = trunk_module(trunk, self.trunk_classes)
+        if kw.get("slot_kinds") is not None or mod.rope_positions.active(
+                mod.positions_slot(cache)):
+            raise ValueError("a split HY4 trunk runs text only: image positions do not "
+                             "cross a cut")
+        return self.widen(trunk, kw, inputs), {}
+
+    def local_aux(self, trunk, h, cache_seg, start, end, carry):
+        mod = trunk_module(trunk, self.trunk_classes)
+        latent, _ = mod.split_cache(segment_caches(cache_seg, start, end)[0])
+        return mod.create_attention_mask(h[:, :, 0, :], latent, return_array=True)
+
+    def layers(self, trunk, h, cache_seg, start, end, aux, carry):
+        top_k = carry.get("top_k")
+        pending = prev = None
+        for i, c in zip(range(start, end), segment_caches(cache_seg, start, end)):
+            prev = trunk.layers[i]
+            pending, top_k = prev.body(h, pending, aux, c, top_k=top_k)
+        if pending is not None:
+            h = prev.close(pending)
+        return h, {} if top_k is None else {"top_k": top_k}
+
+    def end(self, trunk, h, carry, kw):
+        return trunk.norm(trunk.hc_head(h))
+
+    def layer_cache(self, owner, trunk, i):
+        from gmlx.cache.kv_cache import CacheList, KVCache
+        from gmlx.models.hy_v4.model import HyV4KVCache
+
+        a = trunk.args
+        if a.index_topk and (not a.index_is_full or a.index_is_full[i]):
+            return CacheList(HyV4KVCache(), KVCache())
+        return HyV4KVCache()
+
+
+class _HyV4FlashLoop(_WideLoop):
+    """Engram layers read n-gram table rows hashed from the token ids and
+    a token history held on the first engram layer's cache. The history
+    stays on the coordinator: a cut lands after the first engram layer.
+    The row ids and the live mask ride as carry, and each segment reads its
+    engram layers' rows from the table, which every segment holds."""
+
+    def cut_ok(self, trunk, c):
+        ids = trunk.args.engram_layer_ids
+        return not ids or c > ids[0]
+
+    def begin(self, trunk, inputs, cache, kw):
+        mod = trunk_module(trunk, self.trunk_classes)
+        slot = trunk._history_slot(cache)
+        if kw.get("slot_kinds") is not None or mod.rope_positions.active(slot):
+            raise ValueError("a split HY4-Flash trunk runs text only: image positions do not "
+                             "cross a cut")
+        carry = {}
+        if trunk.engram_hash is not None:
+            row_ids, live, history = trunk.engram_hash(inputs, None if slot is None else slot[0])
+            if slot is not None:
+                slot[0] = history
+            pf = getattr(trunk.engram_embed, "prefetch", None)
+            if pf is not None:
+                pf(row_ids)
+            trunk._hold_rows_ahead(inputs, history)
+            carry = {"engram_ids": row_ids, "engram_live": live}
+        return self.widen(trunk, kw, inputs), carry
+
+    def local_aux(self, trunk, h, cache_seg, start, end, carry):
+        if "engram_ids" not in carry or not any(trunk.layers[i].engram is not None
+                                                for i in range(start, end)):
+            return None
+        mod = trunk_module(trunk, self.trunk_classes)
+        return mod._slot_rows(trunk.engram_embed, carry["engram_ids"])
+
+    def layers(self, trunk, h, cache_seg, start, end, aux, carry):
+        live = carry.get("engram_live")
+        pending = prev = None
+        for i, c in zip(range(start, end), segment_caches(cache_seg, start, end)):
+            layer = trunk.layers[i]
+            if layer.engram is not None and live is not None:
+                if pending is not None:
+                    h, pending = prev.close(pending), None
+                h = layer.engram(h, aux[layer.engram_slot], live)
+            pending, prev = layer.body(h, pending, c, None), layer
+        if pending is not None:
+            h = prev.close(pending)
+        return h, carry
+
+    def end(self, trunk, h, carry, kw):
+        return trunk.norm(trunk.hc_head(h))
+
+    def make_cache(self, owner, start, end):
+        # Model.make_cache reads the args alone, so a pruned model makes
+        # the whole list; the split's model class makes its own.
+        mod = trunk_module(self.trunk_of(owner), self.trunk_classes)
+        return mod.Model.make_cache(owner)[start:end]
+
+
+class _Glm5NextLoop(_WideLoop):
+    """Gated delta layers beside MLA layers on a wide residual: an SSM mask
+    from the segment's first recurrent cache, an attention mask from its
+    first MLA layer's KV cache, as the trunk builds them from the first of
+    the stack. The final collapse is the streams' mean."""
+
+    def kind(self, trunk, i):
+        return SSM if trunk.args.layer_types[i] == "linear_attention" else FULL
+
+    def begin(self, trunk, inputs, cache, kw):
+        if kw.get("gdn_sink") is not None:
+            raise ValueError("a split GLM-5 Next trunk keeps no delta states for a rollback")
+        return self.widen(trunk, kw, inputs), {}
+
+    def local_aux(self, trunk, h, cache_seg, start, end, carry):
+        mod = trunk_module(trunk, self.trunk_classes)
+        first: dict = {}
+        for i, c in zip(range(start, end), segment_caches(cache_seg, start, end)):
+            first.setdefault(self.kind(trunk, i), c)
+        h0 = h[:, :, 0, :]
+        aux = {}
+        if SSM in first:
+            aux[SSM] = mod.create_ssm_mask(h0, first[SSM])
+        if FULL in first:
+            c = first[FULL]
+            aux[FULL] = mod.create_attention_mask(h0, None if c is None else c[0],
+                                                  return_array=True)
+        return aux
+
+    def layers(self, trunk, h, cache_seg, start, end, aux, carry):
+        mod = trunk_module(trunk, self.trunk_classes)
+        pending = None
+        for i, c in zip(range(start, end), segment_caches(cache_seg, start, end)):
+            h, pending = trunk.layers[i](h, aux[self.kind(trunk, i)], c, carry=pending,
+                                         carry_mode=True)
+        if pending is not None:
+            h = mod.hc_expand_m1(*pending)
+        return h, carry
+
+    def end(self, trunk, h, carry, kw):
+        collapsed = h.astype(mx.float32).mean(axis=2).astype(h.dtype)
+        out = trunk.norm(collapsed)
+        return (out, collapsed) if kw.get("return_raw_hidden") else out
+
+    def layer_cache(self, owner, trunk, i):
+        from gmlx.cache.kv_cache import ArraysCache, CacheList, KVCache
+
+        if self.kind(trunk, i) == SSM:
+            return ArraysCache(size=4)
+        return CacheList(KVCache(), _pool(trunk.args.index_kpool, lookback=False,
+                                          quantizable=False))
+
+
+def _wide() -> dict:
+    return {
+        "deepseek_v4": _DeepseekV4Loop("deepseek_v4.model.DeepseekV4Model",
+                                       carry=("input_ids",), head_tensors=_HC_HEAD),
+        "hy_v4": _HyV4Loop("hy_v4.model.HyV4Model", carry=("top_k",), head_tensors=_HC_HEAD),
+        "hy_v4_flash": _HyV4FlashLoop("hy_v4_flash.model.HyV4FlashModel",
+                                      carry=("engram_ids", "engram_live"),
+                                      head_tensors=_HC_HEAD),
+        "glm5_next": _Glm5NextLoop("glm5_next.model.Glm5NextModel"),
+    }
+
+
 def _register_all() -> None:
     plain = {
         "qwen3": PlainLoop("qwen3.Qwen3Model"),
@@ -403,25 +663,21 @@ def _register_all() -> None:
             window=lambda t: t.window_size,
             cache_window=lambda o: o.args.sliding_window),
     }
-    for model_type, adapter in {**plain, **typed, **_hybrid()}.items():
+    for model_type, adapter in {**plain, **typed, **_hybrid(), **_wide()}.items():
         register(model_type, adapter)
 
 
 _register_all()
 
 
-_WIDE = "a residual wider than one hidden state: the wide-residual adapter comes later"
 _UNREAD = "not yet read; refused until an adapter passes conformance"
 
 # Every other model type in gmlx/load/arch_table.py, with the reason it is
 # not split. A model of one of these types loads on one Mac as it does
 # without a cluster.
 UNSUPPORTED: dict[str, str] = {
-    "deepseek_v4": _WIDE,
-    "deepseek_v41": _WIDE,
-    "hy_v4": _WIDE,
-    "hy_v4_flash": _WIDE,
-    "glm5_next": _WIDE,
+    "deepseek_v41": "its source layers hand their compressed KV caches to the layers "
+                    "after them, and its prompt tail runs fewer rows in its last layers",
     "gemma4_text": "layers share KV across the stack, which limits the cuts: "
                    "its adapter comes later",
     "kimi_k3": "banked residuals would cross the cuts: its adapter comes later",

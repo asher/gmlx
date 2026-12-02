@@ -24,7 +24,7 @@ from gmlx.cluster.placement import KIND_SPLIT, Placement, Plan
 from gmlx.cluster.segment import Segment
 from gmlx.models.vlm_text_only import Model as TextModel
 from test_residency import make_pool
-from tiny_families import CONFIGS, F32, build, copy
+from tiny_families import CONFIGS, F32, WIDE, build, copy
 
 pytestmark = pytest.mark.host_gb(64)
 
@@ -34,8 +34,11 @@ P1 = [5, 9, 30, 41, 7, 60, 12]
 P2 = [3, 8, 22, 17, 50, 2, 33]
 P3 = [14, 27, 4, 55, 9]
 # MiniMax M3's sparse attention selects blocks per row from its own cache
-# state and takes one row at a time.
-BATCHED = sorted(set(CONFIGS) - {"minimax_m3"})
+# state and takes one row at a time. The wide families' caches have no
+# batch form: the engine prefills their rows one at a time and merges
+# them (MERGED), or never batches them (HY4's latent cache).
+BATCHED = sorted(set(CONFIGS) - {"minimax_m3"} - WIDE)
+MERGED = ["deepseek_v4", "glm5_next"]
 # Families whose trunk takes keep_last itself and whose adapter cuts the
 # columns in the trunk's own order. None yet: the split cuts after ``end``.
 TRUNK_ORDER: frozenset = frozenset()
@@ -156,6 +159,40 @@ def test_a_batch_with_a_join_and_a_filter_runs_as_the_whole_model(split_env, fam
 
     _same(run(env.ref), run(env.head), "batch")
     assert memory.bound_split() is None
+
+
+def merged_rows(model, step=_step):
+    """Rows prefilled one at a time and merged into a batch, as the engine
+    runs a model whose caches have no batch form, then a row joined and
+    rows filtered out."""
+    def prefill(p):
+        c = model.make_cache()
+        return c, step(model, [p], c)
+
+    main, first = prefill(P1)
+    second, out = prefill(P3)
+    outs = [first, out]
+    main = ar._extend_cache(main, second)
+    for toks in ([[11], [19]], [[40], [6]]):
+        outs.append(step(model, toks, main))
+    new, out = prefill(P2)
+    outs.append(out)
+    main = ar._extend_cache(main, new)
+    for toks in ([[7], [8], [9]], [[21], [22], [23]]):
+        outs.append(step(model, toks, main))
+    keep = mx.array([0, 2], mx.int32)
+    for c in main:
+        c.filter(keep)
+    for toks in ([[31], [32]], [[41], [42]]):
+        outs.append(step(model, toks, main))
+    return outs
+
+
+@pytest.mark.parametrize("fam", MERGED)
+def test_rows_prefilled_one_at_a_time_and_merged_run_as_the_whole_model(split_env, fam):
+    # Cut 2 puts pooled layers on both sides.
+    env = split_env(fam, 2, mx.float32)
+    _same(merged_rows(env.ref), merged_rows(env.head), "merged")
 
 
 @pytest.mark.parametrize("fam,cut,dt", _cases(every_cut=False, keeps=True))

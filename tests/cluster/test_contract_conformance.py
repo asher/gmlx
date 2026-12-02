@@ -14,19 +14,23 @@ from gmlx.cache import kv_cache
 from gmlx.cluster import contract, protocol
 from gmlx.cluster.contract import PrunedLayer, PrunedModule
 from gmlx.cluster.segment import Segment
-from tiny_families import CONFIGS, build, copy
+from tiny_families import CONFIGS, WIDE, build, copy
 
 PROMPT = [[5, 9, 30, 41, 7, 60, 12], [3, 8, 22, 17, 50, 2, 33]]
 DECODE = [[[11], [19]], [[40], [6]]]
 LEFT_PAD = [2, 0]
 
 
-def _wire(h):
-    """The hidden state through the frame codec, as a FORWARD carries it."""
-    frame = protocol.Frame(op=protocol.Op.FORWARD,
-                           tensors=[protocol.Tensor.from_mx(h, protocol.ROLE_HIDDEN)])
-    (t,) = protocol.decode(protocol.to_bytes(frame)).tensors
-    return t.to_mx()
+def _wire(h, carry, roles):
+    """The hidden state and the carry through the frame codec, as a
+    FORWARD carries them."""
+    tensors = [protocol.Tensor.from_mx(h, protocol.ROLE_HIDDEN)]
+    tensors += [protocol.Tensor.from_mx(carry[r], protocol.ROLE_CARRY + i)
+                for i, r in enumerate(roles) if r in carry]
+    assert set(carry) <= set(roles)
+    frame = protocol.Frame(op=protocol.Op.FORWARD, tensors=tensors)
+    got = protocol.decode(protocol.to_bytes(frame)).tensors
+    return got[0].to_mx(), {roles[t.role - protocol.ROLE_CARRY]: t.to_mx() for t in got[1:]}
 
 
 def _install(adapter, owners, bounds):
@@ -35,6 +39,7 @@ def _install(adapter, owners, bounds):
     codec, then ``end``. The model's own ``__call__`` runs the head."""
     head = adapter.trunk_of(owners[0])
     base = type(head)
+    roles = adapter.spec(head).carry_roles
     # Where each segment's caches sit in the cache list: a family whose
     # list skips the layers that hold none counts only the others.
     at = [adapter.cache_count(head, 0, b) for b in (0, *(e for _, e in bounds))]
@@ -46,12 +51,12 @@ def _install(adapter, owners, bounds):
             trunk = adapter.trunk_of(owner)
             seg = None if cache is None else cache[at[j]:at[j + 1]]
             if s:
-                h = _wire(h)
+                h, carry = _wire(h, carry, roles)
             aux = adapter.local_aux(trunk, h, seg, s, e, carry)
             h, carry = adapter.layers(trunk, h, seg, s, e, aux, carry)
             mx.eval(h)
             if s:
-                h = _wire(h)
+                h, carry = _wire(h, carry, roles)
         return adapter.end(self, h, carry, kw)
 
     head.__class__ = type(base.__name__, (base,), {"__call__": __call__})
@@ -152,7 +157,10 @@ def _check_split(ref, adapter, model_type, cuts, n, batch):
     want_caches = kv_cache.make_prompt_cache(base)
     owners, bounds, got_caches = _segments(ref, adapter, model_type, cuts, n)
     _same_caches(want_caches, got_caches)
-    if batch:
+    # The engine never makes batch caches of a wide family: it prefills
+    # one row at a time and merges. Two rows of one length run on the
+    # model's own caches.
+    if batch and model_type not in WIDE:
         want_caches = [_to_batch(c) for c in want_caches]
         got_caches = [_to_batch(c) for c in got_caches]
 
@@ -300,3 +308,54 @@ def test_a_split_minimax_m3_refuses_a_caller_mask():
     with pytest.raises(ValueError, match="builds its own mask"):
         adapter.begin(adapter.trunk_of(ref), mx.array([[1, 2]]), None,
                       {"mask": mx.zeros((2, 2)), "input_embeddings": None})
+
+
+def test_hy_v4_flash_cuts_after_the_layer_that_holds_the_engram_history():
+    """The n-gram hash reads a history held on the first engram layer's
+    cache, which the coordinator reads at the start of each forward."""
+    adapter = contract.adapter_for("hy_v4_flash")
+    trunk = adapter.trunk_of(build("hy_v4_flash"))
+    assert trunk.args.engram_layer_ids == [1, 3]
+    assert adapter.spec(trunk).cuts == (2, 3)
+
+
+def test_hy_v4_reuses_the_key_picks_of_the_indexer_layer_across_a_cut():
+    """Layer 2 has no indexer: at cut 2 its picks come from layer 1 over
+    the wire."""
+    ref = build("hy_v4")
+    adapter = contract.adapter_for("hy_v4")
+    trunk = adapter.trunk_of(ref)
+    assert [layer.self_attn.indexer is None for layer in trunk.layers] == \
+        [False, False, True, False]
+    spec = adapter.spec(trunk)
+    assert spec.cuts == (1, 2, 3) and spec.carry_roles == ("top_k",)
+    assert spec.hidden_rank == 4
+
+
+@pytest.mark.parametrize("model_type", ["deepseek_v4", "glm5_next"])
+def test_a_split_trunk_returns_the_raw_hidden_state_as_the_whole_trunk(model_type):
+    ref = build(model_type)
+    adapter = contract.adapter_for(model_type)
+    spec = adapter.spec(adapter.trunk_of(ref))
+    want = adapter.trunk_of(copy(ref, model_type))(mx.array(PROMPT), return_raw_hidden=True)
+    owners, bounds, _ = _segments(ref, adapter, model_type, (2,), spec.n_layers)
+    _install(adapter, owners, bounds)
+    got = adapter.trunk_of(owners[0])(mx.array(PROMPT), return_raw_hidden=True)
+    for u, v in zip(want, got):
+        assert u.dtype == v.dtype and mx.array_equal(u, v)
+
+
+@pytest.mark.parametrize("model_type,kw,what", [
+    ("deepseek_v4", {"image_spans": [(0, 2)]}, "text only"),
+    ("deepseek_v4", {"capture_layers": (1,)}, "captures no layer outputs"),
+    ("hy_v4", {"slot_kinds": [0, 0]}, "text only"),
+    ("hy_v4_flash", {"slot_kinds": [0, 0]}, "text only"),
+    ("glm5_next", {"gdn_sink": []}, "rollback"),
+])
+def test_a_split_wide_trunk_refuses_what_does_not_cross_a_cut(model_type, kw, what):
+    ref = build(model_type)
+    adapter = contract.adapter_for(model_type)
+    trunk = adapter.trunk_of(ref)
+    inputs, cache, bound = adapter.bind(trunk, (mx.array([[1, 2]]),), kw)
+    with pytest.raises(ValueError, match=what):
+        adapter.begin(trunk, inputs, cache, bound)

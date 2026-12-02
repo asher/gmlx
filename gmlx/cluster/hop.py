@@ -50,6 +50,9 @@ _log = logging.getLogger(__name__)
 # leaves the split broken.
 _DISAGREE = frozenset({Status.E_NOT_FOUND, Status.E_STALE})
 _FLOATS = (protocol.Dtype.FLOAT16, protocol.Dtype.FLOAT32, protocol.Dtype.BFLOAT16)
+# A carry holds floats, token ids, key picks or a mask.
+_CARRY = _FLOATS + (protocol.Dtype.INT32, protocol.Dtype.INT64, protocol.Dtype.UINT32,
+                    protocol.Dtype.BOOL)
 
 
 def load(link, *, identity: str, file: str, start: int, end: int, kv_bytes: int,
@@ -177,7 +180,7 @@ class Hop(SegmentRef):
             if bad is not None or t.role == protocol.ROLE_HIDDEN:
                 continue
             i = t.role - protocol.ROLE_CARRY
-            if not 0 <= i < len(carry_roles) or carry_roles[i] in carry or t.dtype not in _FLOATS:
+            if not 0 <= i < len(carry_roles) or carry_roles[i] in carry or t.dtype not in _CARRY:
                 bad = f"a FORWARD reply's tensor of role {t.role:#x} is no carry of the segment"
                 continue
             carry[carry_roles[i]] = t.to_mx()
