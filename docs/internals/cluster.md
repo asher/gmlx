@@ -455,15 +455,16 @@ rollback. deepseek_v4, glm5_next and hy_v4 caches have no batch form,
 so the engine prefills their rows one at a time and merges them; the
 server decodes hy_v4_flash one request at a time. deepseek_v41's source
 layers publish compressed KV, index keys, top-k picks and candidates
-that its compressed layers read within one forward, so a cut lands where every stream a later layer reads is
-published again at or after the cut, and after its first engram layer,
-which keeps the token history. In DeepSeek-V4.1 Flash's 40 layers
-the cuts are 2, 8, 14 and 20. Each segment starts fresh streams; the
-collapse weights of the last sublayer, the token ids and the engram
-row ids cross as carry. A split disarms the prompt tail, which runs
-fewer rows in the layers after the last source, and runs every row as
-the whole model does with the tail off; the step after the prompt
-equals the armed whole's. A split DeepSeek-V4.1 trunk refuses image
+that its compressed layers read within one forward, so a cut lands
+where every stream a later layer reads is published again at or after
+the cut, and after its first engram layer, which keeps the token
+history. In DeepSeek-V4.1 Flash's 40 layers the cuts are 2, 8, 14 and
+20. Each segment starts fresh streams; the collapse weights of the last
+sublayer, the token ids and the engram row ids cross as carry. A split
+disarms the prompt tail, which runs fewer rows in the layers after the
+last source, and runs every row: its prefill, caches and later steps
+equal the whole model's with the tail off, and differ from the armed
+whole's by rounding. A split DeepSeek-V4.1 trunk refuses image
 positions.
 
 `tests/cluster/test_contract_conformance.py` runs each registered family
