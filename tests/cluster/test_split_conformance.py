@@ -202,6 +202,26 @@ def test_a_kimi_k3_follower_sends_back_only_the_bank_entries_it_made(split_env, 
     _same(_join_filter(env.ref), _join_filter(env.head), "batch")
 
 
+# What a token crosses a hop as at two bytes a value, the served dtype
+# (the hop test below runs these families at float32 only): the hidden
+# state at the dtype, the carry's ids, pre_mix and row ids at their own
+# widths.
+_WIRE_AT_2 = {
+    "gemma4_text": contract.HopWire(each=32 * 2, out_layer=(8 * 2,) * 6),
+    "kimi_k3": contract.HopWire(each=32 * 2, out_before=(64, 0, 64, 0),
+                                back_layer=(64, 0, 64, 0)),
+    "deepseek_v4": contract.HopWire(each=32 * 4 * 2 + 4),
+    "deepseek_v41": contract.HopWire(each=32 * 4 * 2 + 4 + 4 * 4 + 12 * 8),
+    "hy_v4": contract.HopWire(each=32 * 4 * 2 + 4 * 4),
+    "hy_v4_flash": contract.HopWire(each=32 * 4 * 2 + 8 * 8 + 1),
+}
+
+
+@pytest.mark.parametrize("fam", sorted(_WIRE_AT_2))
+def test_a_hop_at_two_bytes_a_value_carries_each_part_at_its_own_width(fam):
+    assert contract.adapter_for(fam).hop_wire(build(fam), 2) == _WIRE_AT_2[fam]
+
+
 def _priced_cases():
     out = [pytest.param(fam, cut, dt, id=f"{fam}-cut{cut}-{str(dt).split('.')[-1]}")
            for fam in sorted(CONFIGS) for cut in _cuts(fam) for dt in _dtypes(fam)]
