@@ -119,16 +119,19 @@ _ARRAY = 9
 # What a scan walks and holds stays bounded by the file, whatever its
 # header claims. A count or a length whose smallest encoding runs past
 # the bytes left is refused before any walk; an array over the limit is
-# walked without a list; arrays nest at most _MAX_DEPTH deep (real GGUFs
-# hold no array inside another); and the keys, values and tensor entries
-# the scan holds stay under _MAX_HELD bytes, each value charged its bytes
-# and _EACH more for its object. A scan that reads arrays longer than
-# _LIMIT, a whole tokenizer, may hold up to _MAX_HELD_LONG: a 262k-token
-# vocabulary with its scores and types charges about 80 MiB.
+# walked without a list; and arrays nest at most _MAX_DEPTH deep (real
+# GGUFs hold no array inside another). The keys, values and tensor
+# entries a scan holds, each value charged its bytes and _EACH more for
+# its object, are priced against the memory free when it holds them
+# (_Header.hold): the free, purgeable and file-backed pages the kernel
+# hands back without swapping anyone, less _RESERVE for the rest of the
+# process. A scan that holds less than _UNPRICED reads no figure: a real
+# header's keys and tensor table hold under 1 MiB, and a whole 262k-token
+# vocabulary with its merges about 80 MiB.
 _LIMIT = 2048
 _MAX_DEPTH = 4
-_MAX_HELD = 64 << 20
-_MAX_HELD_LONG = 512 << 20
+_UNPRICED = 16 << 20
+_RESERVE = 1 << 30
 _EACH = 64
 _TENSOR_EACH = 256
 # The smallest encodings: a key/value pair (an empty key and a u8), a
@@ -168,14 +171,36 @@ class HeaderScan:
     truncated: bool
 
 
+def _free_memory() -> int | None:
+    """The memory the kernel hands back without swapping anyone, or None
+    when it cannot be read."""
+    try:
+        from gmlx.stream.budget import reclaimable_ram_bytes
+
+        return reclaimable_ram_bytes()
+    except Exception:  # noqa: BLE001 - no figure, no price
+        return None
+
+
+def _mib(n: int, up: bool) -> str:
+    """``n`` bytes in MiB, rounded up when ``up`` and down otherwise."""
+    tenths = -(-n * 10 // (1 << 20)) if up else n * 10 // (1 << 20)
+    return f"{tenths / 10:.1f} MiB"
+
+
 class _Header:
     """The bytes of one header, ``whole`` when they are the whole file, and
-    the bytes its scan holds so far, up to ``cap``."""
+    the bytes its scan holds so far."""
 
-    def __init__(self, buf, path: str, whole: bool, cap: int = _MAX_HELD):
-        self.buf, self.path, self.whole, self.cap = buf, path, whole, cap
+    def __init__(self, buf, path: str, whole: bool):
+        self.buf, self.path, self.whole = buf, path, whole
         self.end = len(buf)
         self.held = 0
+        # What the scan may hold: _UNPRICED until it reads the memory free,
+        # then what it held at that reading and the memory free less
+        # _RESERVE ((held, free) of the reading in ``priced``).
+        self.room = _UNPRICED
+        self.priced: tuple[int, int] | None = None
 
     def need(self, off: int, n: int, what: str) -> None:
         if n > self.end - off:
@@ -184,10 +209,28 @@ class _Header:
                              f"the end of {where}")
 
     def hold(self, n: int) -> None:
+        """Count ``n`` more bytes held. The first time the scan holds past
+        _UNPRICED, read the memory free, once: what the scan held until
+        then is its own, and what it holds past that must fit in the
+        memory free less _RESERVE. No figure, no price."""
+        before = self.held
         self.held += n
-        if self.held > self.cap:
-            raise ValueError(f"{self.path}: the header holds more than "
-                             f"{self.cap >> 20} MiB of keys, values and tensor entries")
+        if self.held <= self.room:
+            return
+        if self.priced is None:
+            free = _free_memory()
+            if free is None:
+                self.room = float("inf")
+                return
+            self.priced = (before, free)
+            self.room = before + free - _RESERVE
+            if self.held <= self.room:
+                return
+        had, free = self.priced
+        raise ValueError(
+            f"{self.path}: the header needs at least {_mib(self.held, True)} of memory for "
+            f"its keys, values and tensor entries, and {_mib(free, False)} is free beside "
+            f"the {_mib(had, False)} the scan held, {_mib(_RESERVE, False)} of which stays free")
 
     def unpack(self, fmt: str, off: int, what: str) -> tuple:
         self.need(off, struct.calcsize(fmt), what)
@@ -292,7 +335,7 @@ def scan_bytes(buf: bytes, path: str, size: int, *,
 def _scan(buf, path, size, include_tensors, limit, *, whole: bool) -> HeaderScan:
     if buf[:4] != _MAGIC:
         raise ValueError(f"{path}: not a GGUF (bad magic)")
-    h = _Header(buf, path, whole, _MAX_HELD if limit <= _LIMIT else _MAX_HELD_LONG)
+    h = _Header(buf, path, whole)
     version, n_tensors, n_kv = h.unpack("<IQQ", 4, "the header")
     if version < 2:
         raise ValueError(f"{path}: GGUF v{version} not supported")

@@ -222,13 +222,40 @@ def test_arrays_nest_up_to_the_cap(tmp_path):
             scan_gguf(p, include_tensors=False, array_limit=limit)
 
 
-def test_what_a_scan_holds_is_capped_higher_when_it_reads_whole_arrays(tmp_path, monkeypatch):
-    """2000 strings of 1000 bytes: over the default cap they are refused;
-    a scan that asks for whole arrays, as a tokenizer read does, has the
-    higher cap and reads them."""
-    monkeypatch.setattr(headerscan, "_MAX_HELD", MiB, raising=False)
-    monkeypatch.setattr(headerscan, "_MAX_HELD_LONG", 8 * MiB, raising=False)
-    p = _file(tmp_path / "m.gguf", _head(1, _array("strs", 8, 2000, _s("x" * 1000) * 2000)))
-    with pytest.raises(ValueError, match="holds more than 1 MiB"):
-        scan_gguf(p, include_tensors=False)
-    assert len(scan_gguf(p, include_tensors=False, array_limit=1 << 62).kv["strs"]) == 2000
+def _free(monkeypatch, beyond_reserve: int) -> None:
+    """The memory free reads ``beyond_reserve`` bytes past the reserve."""
+    monkeypatch.setattr(headerscan, "_free_memory",
+                        lambda: headerscan._RESERVE + beyond_reserve, raising=False)
+
+
+def test_a_header_that_holds_past_the_memory_free_is_refused_naming_both(tmp_path, monkeypatch):
+    """A tensor table of 350k nameless entries, each the smallest the file
+    can hold, with 8 MiB free past the reserve: the scan reads the memory
+    free once it holds 16 MiB, just under which it held 15.9 MiB, and
+    stops at the 24 MiB that leaves."""
+    _free(monkeypatch, 8 * MiB)
+    p = _file(tmp_path / "crafted.gguf", _head(0, n_tensors=(8 * MiB) // 24), 8 * MiB)
+    with pytest.raises(ValueError, match=(
+            r"needs at least 24\.0 MiB of memory for its keys, values and tensor entries, "
+            r"and 1032\.0 MiB is free beside the 15\.9 MiB the scan held, 1024\.0 MiB of "
+            r"which stays free")):
+        scan_gguf(p)
+
+
+def test_a_whole_tokenizer_is_read_when_the_memory_free_holds_it(tmp_path, monkeypatch):
+    """A 262k-token vocabulary with its scores, types and 500k merges, the
+    size of a large real one, about 80 MiB held when read whole, as a
+    tokenizer read does: it reads with 200 MiB free past the reserve."""
+    _free(monkeypatch, 200 * MiB)
+    tokens, merges = 262_144, 500_000
+    body = b"".join([
+        _s("general.architecture") + struct.pack("<I", 8) + _s("llama"),
+        _array("tokenizer.ggml.tokens", 8, tokens, b"".join(_s(f"tok{i}") for i in range(tokens))),
+        _array("tokenizer.ggml.scores", 6, tokens, bytes(4 * tokens)),
+        _array("tokenizer.ggml.token_type", 5, tokens, struct.pack("<i", 1) * tokens),
+        _array("tokenizer.ggml.merges", 8, merges,
+               b"".join(_s(f"tok{i} tok{i + 1}") for i in range(merges)))])
+    p = _file(tmp_path / "vocab.gguf", _head(5, body))
+    kv = scan_gguf(p, include_tensors=False, array_limit=1 << 62).kv
+    assert (len(kv["tokenizer.ggml.tokens"]), len(kv["tokenizer.ggml.merges"])) == (tokens, merges)
+    assert kv["tokenizer.ggml.merges"][-1] == f"tok{merges - 1} tok{merges}"
