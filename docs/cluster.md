@@ -309,7 +309,8 @@ merges the indexer sidecar file beside its own copy of the model, or
 the one `GMLX_INDEXER_SIDECAR` names, and `GMLX_MSA_DISABLE=1` runs it
 dense. A paired Mac whose sidecar or settings differ from the
 coordinating Mac's refuses its layers, naming both, and is left out of
-the split.
+the split. A copy of the same sidecar under another file name is the
+same sidecar.
 
 When a paired Mac does not answer, it is left out of the split, and the
 next split tries it again after a wait that starts at 1 s and doubles
