@@ -337,16 +337,22 @@ def _probe_dflash_container(path: str, kv) -> str | None:
 
 def classify_gguf(path: str) -> ClassifiedGguf | None:
     """Read ``path``'s header and classify it. ``None`` if it can't be opened/read
-    as a GGUF (skipped by the scanner). Cheap on multi-GB files - header only."""
+    as a GGUF, or its header does not classify, as a value of the wrong type
+    (skipped by the scanner, with one line). Cheap on multi-GB files - header only."""
     from .headerscan import scan_gguf
     try:
         kv = scan_gguf(path, include_tensors=False).kv
     except Exception as e:                       # not a GGUF / unreadable
         print(f"[discover] skipping {path}: {e}", file=sys.stderr)
         return None
-    c = _classify_meta(kv, basename=os.path.basename(path), path=path,
-                       mtp_only=_probe_mtp_only(path, kv),
-                       container=_probe_dflash_container(path, kv))
+    try:
+        c = _classify_meta(kv, basename=os.path.basename(path), path=path,
+                           mtp_only=_probe_mtp_only(path, kv),
+                           container=_probe_dflash_container(path, kv))
+    except Exception as e:                       # noqa: BLE001 - one odd header
+        print(f"[discover] skipping {path}: its header does not classify: {e}",
+              file=sys.stderr)
+        return None
     if c.kind == "model" and c.arch is None:
         # Some DiT GGUFs carry no arch; their tensors tell.
         from gmlx.image.preflight import classify as image_kind

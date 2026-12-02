@@ -2426,3 +2426,29 @@ def test_header_cache_keeps_the_speech_checkpoint(tmp_path, monkeypatch):
     monkeypatch.setattr(disc, "_HEADER_MEMO", {})
     disc.header_meta(p)
     assert len(reads) == 2
+
+
+def _llama(path, **strings):
+    """A small llama GGUF with one tensor and the given string values."""
+    import numpy as np
+    from gguf import GGUFWriter
+
+    w = GGUFWriter(str(path), "llama")
+    for key, value in strings.items():
+        w.add_string(key, value)
+    w.add_tensor("blk.0.attn_q.weight", np.zeros(64, dtype=np.float32))
+    w.write_header_to_file()
+    w.write_kv_data_to_file()
+    w.write_tensors_to_file()
+    w.close()
+
+
+def test_a_gguf_whose_header_does_not_classify_hides_no_other_model(tmp_path, capsys):
+    """One GGUF of a folder holds a value of the wrong type, as a broken
+    converter writes it: the scan skips that file with one line naming it,
+    and the other models stay discovered."""
+    _llama(tmp_path / "Good-Q4_K_M.gguf")
+    _llama(tmp_path / "Bad-Q4_K_M.gguf", **{"llama.nextn_predict_layers": "x"})
+    assert [m.id for m in _scan(tmp_path)] == ["good-q4"]
+    lines = [ln for ln in capsys.readouterr().err.splitlines() if "Bad-Q4_K_M" in ln]
+    assert len(lines) == 1 and "Bad-Q4_K_M.gguf: its header does not classify: " in lines[0]
