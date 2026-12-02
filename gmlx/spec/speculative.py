@@ -412,6 +412,18 @@ def _verify_submit_settings(lm, drafter) -> tuple[bool, frozenset, int]:
     else:
         ahead = 2 if "ahead_draft" in levers else int(one)
     return one, marks, ahead
+
+
+def _draft_submits(levers: frozenset, one_submit: bool) -> tuple[bool, bool]:
+    """Whether the draft goes as one buffer (GMLX_SPEC_DRAFT_ONE_BUFFER),
+    and whether the block drafted behind a verify in flight does too
+    (GMLX_SPEC_BEHIND_ONE_BUFFER), for the drafter's round ``levers`` and a
+    verify in one submission or not."""
+    draft = (_DRAFT_ONE_BUFFER > 0 if _DRAFT_ONE_BUFFER >= 0
+             else "draft_one_buffer" in levers)
+    behind = draft and (_BEHIND_ONE_BUFFER > 0
+                        or (_BEHIND_ONE_BUFFER < 0 and one_submit))
+    return draft, behind
 # With the commit and next draft submitted behind a verify (assumed or
 # counted accept) and the next round's verify going ahead of its row cut,
 # that verify is built while the GPU runs this one and submitted as soon as
@@ -1744,14 +1756,12 @@ def _owned_decode_rounds(
                  and callable(getattr(drafter, "pending_row_cut_array", None)))
     _cut_predict = (_CUT_PREDICT > 0 if _CUT_PREDICT >= 0
                     else "cut_predict" in _levers)
-    if (_DRAFT_ONE_BUFFER > 0 if _DRAFT_ONE_BUFFER >= 0
-            else "draft_one_buffer" in _levers):
+    _draft_one, _behind_one = _draft_submits(_levers, _one_submit)
+    if _draft_one:
         from gmlx.serve.cb_phase import one_buffer as _draft_submit
     else:
         _draft_submit = contextlib.nullcontext
-    _behind_submit = (_draft_submit if _BEHIND_ONE_BUFFER > 0
-                      or (_BEHIND_ONE_BUFFER < 0 and _one_submit)
-                      else contextlib.nullcontext)
+    _behind_submit = _draft_submit if _behind_one else contextlib.nullcontext
     _ahead_draft = ((_AHEAD_DRAFT > 0 if _AHEAD_DRAFT >= 0 else _ahead_lever)
                     and _ahead_ok and _ahead >= 2 and _ahead_predict > 0
                     and getattr(drafter, "draft_rows_cost", False))

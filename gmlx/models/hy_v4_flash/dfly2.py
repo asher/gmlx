@@ -256,6 +256,23 @@ class HyV4FlashDFly2Drafter(base.HyV4DFly2Drafter):
     engine). The round, the row cut and the stash follow full Hy4's; the
     layers, the context and the correction are Hy4-flash's."""
 
+    # The verify in one submission (verify_submit) has its command buffer
+    # boundaries ahead of these target layers: the buffers double in
+    # length, so the GPU starts on the first layer while the host encodes
+    # the rest.
+    verify_marks = frozenset({1, 2, 4, 8, 16, 32})
+    # That verify waits for the round's row cut (GMLX_SPEC_VERIFY_AHEAD 0).
+    verify_ahead = 0
+
+    @property
+    def round_levers(self) -> frozenset:
+        """Full Hy4's levers, and the verify in one submission at
+        ``verify_marks`` (verify_one_submit), which the Hy4-flash target
+        takes only where the drafter asks for it. The block drafted behind
+        that verify then goes as one buffer too
+        (GMLX_SPEC_BEHIND_ONE_BUFFER)."""
+        return super().round_levers | {"verify_one_submit"}
+
     def __init__(self, config: HyV4FlashDFly2Config):
         nn.Module.__init__(self)
         self.config = config

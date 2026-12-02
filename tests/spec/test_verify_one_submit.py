@@ -202,6 +202,49 @@ def test_the_marks_are_the_switch_s_then_the_drafter_s(monkeypatch):
     assert vs.marks_for(frozenset({1, 2, 4})) == frozenset({3})
 
 
+def test_the_round_submits_resolve_per_model_and_drafter(monkeypatch):
+    """With the switches unset, the Hy4-flash DFly2 drafter puts the
+    verify in one submission at its marks, not ahead of the row cut, with
+    the draft and the block drafted behind that verify as one buffer each.
+    Every other pairing resolves as before: Hy4-flash with a drafter that
+    does not ask, Hy4 with its DFly2 drafter, qwen4_exp with a drafter
+    without levers."""
+    import gmlx.spec.speculative as sp
+    from test_hy_v4_dfly2 import _drafter as hy4_drafter
+    from test_hy_v4_dfly2 import _lm as hy4_lm
+    from test_hy_v4_flash_dfly2 import _drafter as flash_drafter
+    from test_hy_v4_flash_dfly2 import _lm as flash_lm
+    from test_qwen4exp_gdn_verify_v2 import _lm as q4_lm
+
+    monkeypatch.setattr(vs, "_ON", True)
+    monkeypatch.setattr(vs, "_MARKS", None)
+    for name in ("_VERIFY_AHEAD", "_DRAFT_ONE_BUFFER", "_BEHIND_ONE_BUFFER"):
+        monkeypatch.setattr(sp, name, -1)
+    monkeypatch.setattr(sp, "_ROUND_GATE", 0.0)
+
+    def resolve(lm, drafter):
+        one, marks, ahead = sp._verify_submit_settings(lm, drafter)
+        levers = getattr(drafter, "round_levers", frozenset())
+        return (one, marks, ahead) + sp._draft_submits(levers, one)
+
+    class Plain:
+        pass
+
+    lm = flash_lm()
+    assert resolve(lm, flash_drafter(lm.args)) == (
+        True, frozenset({1, 2, 4, 8, 16, 32}), 0, True, True)
+    assert resolve(lm, Plain()) == (
+        False, frozenset({1, 12}), 0, False, False)
+    lm = hy4_lm()
+    drafter = hy4_drafter(lm.args)
+    assert "ahead_draft" not in drafter.round_levers
+    assert resolve(lm, drafter) == (
+        False, frozenset({1, 12}), 0, True, False)
+    lm, _ = q4_lm(True)
+    assert resolve(lm, Plain()) == (
+        True, frozenset({1, 12}), 1, False, False)
+
+
 def test_overlapping_marks_put_the_hook_back(monkeypatch):
     # Two engines of one model module build verifies on two threads at
     # once: the hook stays while either builds and goes when both are out.
@@ -242,7 +285,6 @@ def _behind_run(monkeypatch, behind, floor, sampled, real):
                                         PREFILL_CHUNK, _drafter, _lm,
                                         _prompt, _sampler, _target)
     monkeypatch.setattr(hf, "_VERIFY_LAYER_HOOK", None, raising=False)
-    monkeypatch.setattr(hf, "_VERIFY_ON_REQUEST", False)
     monkeypatch.setattr(vs, "_ON", True)
     monkeypatch.setattr(vs, "_MARKS", frozenset({1, 2}))
     monkeypatch.setattr(sp, "_ACCEPT_COUNTED", True)
@@ -259,7 +301,7 @@ def _behind_run(monkeypatch, behind, floor, sampled, real):
 
     monkeypatch.setattr(cbp, "one_buffer", spy)
     lm = _lm(seed=GREEDY_SEED)
-    assert vs.enabled(lm)
+    assert vs.enabled(lm, True)                 # the drafter asks for it
     drafter = _drafter(lm.args)
     drafter.row_floor = floor
     prompt = _prompt(lm)
