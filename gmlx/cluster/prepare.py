@@ -268,7 +268,8 @@ class Splits:
             policy = "always"
         why, drop_vision = kept_here(spec, env, policy, model_path)
         if why is not None:
-            if policy == "always":
+            # A Mac that coordinates no split refuses no load for it.
+            if policy == "always" and self.ccfg.coordinate != "never":
                 raise ClusterRefusal(
                     f"cluster: always cannot split {os.path.basename(model_path)}: {why} "
                     "keeps it on one Mac; remove that setting or set cluster: auto")

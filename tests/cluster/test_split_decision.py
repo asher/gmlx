@@ -535,6 +535,16 @@ def test_a_mac_that_never_coordinates_takes_no_split_under_always(macs, caplog):
     assert f"cluster: tiny.gguf is cluster: always, and {NEVER}" in caplog.text
 
 
+def test_a_mac_that_never_coordinates_refuses_no_always_load_a_setting_keeps_whole(macs):
+    m = macs
+    always = Spec(cluster=ModelClusterCfg(split="always"), speculative=True)
+    with pytest.raises(ClusterRefusal, match="speculative: true keeps it on one Mac"):
+        m.alpha.acquire(m.path, always)
+    _never(m.alpha)
+    entry = m.alpha.acquire(m.path, always)
+    assert entry.split is None and segments(m.beta) == []
+
+
 def test_with_every_mac_set_to_never_the_line_names_none(macs, short, caplog):
     m = macs
     caplog.set_level(logging.INFO)
