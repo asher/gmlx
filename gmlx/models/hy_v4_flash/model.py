@@ -1409,11 +1409,16 @@ class HyV4FlashMoE(nn.Module):
         return y, self.shared_experts(x)
 
 
+# The MoE block's own call as defined here: a call wrapped or replaced
+# later, on the class or a subclass, is not this one and runs whole.
+_MOE_CALL = HyV4FlashMoE.__call__
+
+
 def ffn_out(mlp, norm, x: mx.array, resid=None) -> mx.array:
     """``[resid +] norm(mlp(x))``; a ``HyV4FlashMoE`` (its own call, not a
     swapped one) adds its routed and shared outputs in the norm's
     dispatch, with the ops' bits (``norm_kernels.add_norm``)."""
-    if type(mlp).__call__ is HyV4FlashMoE.__call__:
+    if type(mlp).__call__ is _MOE_CALL:
         return norm_kernels.add_norm(norm, *mlp.parts(x), resid=resid)
     if resid is None:
         return norm(mlp(x))

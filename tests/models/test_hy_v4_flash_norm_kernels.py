@@ -178,14 +178,17 @@ def test_the_head_switch_and_its_terms_take_the_ops(monkeypatch):
     assert not np.array(fn_t[:, HC:]).any()
     assert float(scale[0]) == float(head.scale[0])
     np.testing.assert_array_equal(np.array(base[:HC]), np.array(head.base))
-    # The switch; a float32 final norm (its output float32 on the ops);
-    # a final norm at another eps than the head's mix.
-    for env, other in ((True, norm), (False, _norm(512, mx.float32)),
-                       (False, _norm(512, mx.bfloat16, eps=1e-6))):
+    # The switch and the iHC fuse switch; a float32 final norm (its output
+    # float32 on the ops); a final norm at another eps than the head's mix.
+    for env, other in (("GMLX_HY4_HEAD_KERNEL", norm),
+                       ("GMLX_HY4_IHC_FUSE", norm),
+                       (None, _norm(512, mx.float32)),
+                       (None, _norm(512, mx.bfloat16, eps=1e-6))):
         if env:
-            monkeypatch.setenv("GMLX_HY4_HEAD_KERNEL", "0")
+            monkeypatch.setenv(env, "0")
         got = hc.expand_head(y, resid, post, head, other)
-        monkeypatch.delenv("GMLX_HY4_HEAD_KERNEL", raising=False)
+        if env:
+            monkeypatch.delenv(env)
         want = other(head(hc.expand(y, resid, post)))
         assert len(calls) == 1
         assert got.dtype == want.dtype
@@ -237,11 +240,31 @@ def test_the_trunk_adds_each_moe_in_its_norm_and_ends_in_the_head(
         np.testing.assert_array_equal(g, w)
 
 
+def test_a_wrapped_moe_call_runs_whole(monkeypatch):
+    # A wrap of the MoE block's call on the class (a spy, a LoRA hook) is
+    # not the block's own call: the trunk runs it and norms its output.
+    model = _model()
+    ids = [int(v) for v in np.random.default_rng(6).integers(0, VOCAB - 1,
+                                                              15)]
+    moe = sum(isinstance(layer.mlp, hm.HyV4FlashMoE)
+              for layer in model.model.layers)
+    want = _forward(model, ids)
+    took = _spy_kernel(monkeypatch)
+    calls = []
+    real = hm.HyV4FlashMoE.__call__
+
+    def wrapped(self, x):
+        calls.append(1)
+        return real(self, x)
+    monkeypatch.setattr(hm.HyV4FlashMoE, "__call__", wrapped)
+    got = _forward(model, ids)
+    assert len(calls) == 2 * moe and took == []
+    for g, w in zip(got, want):
+        np.testing.assert_array_equal(g, w)
+
+
 def test_a_draft_block_adds_in_its_norms(monkeypatch):
     lm, drafter, cache = _bound()
-    # In eval mode, as the loader leaves a drafter; a training norm takes
-    # the ops.
-    drafter.eval()
     took = _spy_kernel(monkeypatch)
     mx.random.seed(4)
     h_prev = mx.random.normal((1, 1, lm.args.hidden_size)).astype(

@@ -1,8 +1,8 @@
 """The Hy4-flash DFly2 context kernel against the ops path it replaces
 (the context rows and bias) and a whole block, bit for bit, on a tiny
 bf16 target; the compiled attention weights of both DFly2 drafters
-within a few float32 ulps of their ops, the Hy4-flash correction's
-reads among them."""
+against their ops (up to 15 float32 ulps where a sink tops a row's
+scores), the Hy4-flash correction's reads among them."""
 from __future__ import annotations
 
 import os
@@ -46,9 +46,13 @@ def _bound(n=41):
     """A bf16 target prefilled with ``n`` tokens (past the key budget of
     8 keys in 2 pools of 4, so the indexer picks 1 pool), a drafter bound
     to it, and the cache, which the caller holds: the drafter keeps only
-    weak references to it."""
+    weak references to it. Both in eval mode, as the loader leaves them,
+    so the paths a training module keeps off (the router's row kernels,
+    the norm kernels) run."""
     lm = _bf16(_lm())
     drafter = _bf16(_drafter(lm.args))
+    lm.eval()
+    drafter.eval()
     drafter.bind(_target(lm))
     cache = lm.make_cache()
     _prefill(lm, _prompt(lm, n), cache)

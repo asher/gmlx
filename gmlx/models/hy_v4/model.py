@@ -440,14 +440,15 @@ class IndependentHyperConnection(nn.Module):
         head's mix is a collapse with no post gate, so where the kernels
         apply it is ``expand_pre_norm``'s dispatches with the head's mix
         padded to 2*hc rows, and the norm folds into the collapse's
-        rounding as there (not the ops' bits). GMLX_HY4_HEAD_KERNEL=0
-        takes the ops."""
+        rounding as there (not the ops' bits). GMLX_HY4_HEAD_KERNEL=0, or
+        GMLX_HY4_IHC_FUSE=0 as for ``expand_pre_norm``, takes the ops."""
         w = norm.weight
         if (not self.training and not head.training
                 and y.dtype == residual.dtype == w.dtype
                 and head.hc_mult == self.hc_mult
                 and head.norm_eps == norm.eps
                 and env_bool("GMLX_HY4_HEAD_KERNEL", True)
+                and os.environ.get("GMLX_HY4_IHC_FUSE", "1") != "0"
                 and ihc_kernels.eligible(residual, head.hc_mult, head.fn)):
             fn_t, scale, base = _head_mix(head)
             return ihc_kernels.expand_front_collapse(

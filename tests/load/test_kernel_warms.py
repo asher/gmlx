@@ -139,8 +139,8 @@ def test_a_load_warms_the_kernels_of_the_model_it_built(
     "deepseek_v41", "deepseek_v41_vl", "qwen3", "gemma4", None])
 def test_types_without_a_warm_build_none(monkeypatch, model_type):
     warmed = _spy_warms(monkeypatch)
-    assert loader.warm_family_kernels(nn.Module(), model_type, mx.bfloat16,
-                               print) == 0
+    assert loader.warm_family_kernels(nn.Module(), model_type,
+                                      mx.bfloat16, print) == 0
     assert warmed == []
 
 
@@ -149,7 +149,7 @@ def test_the_warm_logs_what_it_built(monkeypatch):
 
     monkeypatch.setattr(row_kernels, "warm_router_rows", lambda m, d: 9)
     lines = []
-    assert loader.warm_family_kernels(nn.Module(), "hy_v4_flash", mx.bfloat16,
-                               lines.append) == 9
+    assert loader.warm_family_kernels(nn.Module(), "hy_v4_flash",
+                                      mx.bfloat16, lines.append) == 9
     assert len(lines) == 1 and lines[0].startswith(
         "[warm] 9 router rows kernels compiled")
