@@ -157,14 +157,15 @@ def bundle_of(path: str) -> str | None:
 def app_of(path: str) -> tuple[str, str | None]:
     """(name, bundle id) of the app an executable belongs to: the bundle's
     display name, or the executable's own name outside a bundle, as the
-    Local Network list shows it."""
+    Local Network list shows it. A bundle whose Info.plist cannot be read
+    is named after its folder. Never raises."""
     bundle = bundle_of(path)
     if bundle is None:
         return os.path.basename(path), None
     try:
         with open(os.path.join(bundle, "Contents", "Info.plist"), "rb") as f:
             info = plistlib.load(f)
-    except (OSError, ValueError, plistlib.InvalidFileException):
+    except Exception:  # noqa: BLE001 - a damaged plist raises the parser's own errors
         info = {}
     if not isinstance(info, dict):
         info = {}
@@ -176,9 +177,17 @@ def app_of(path: str) -> tuple[str, str | None]:
 
 def holder(pid: int | None = None) -> Holder:
     """The app that holds the Local Network permission of ``pid`` (this
-    process by default), or why the process needs none."""
+    process by default), or why the process needs none. A holder that
+    cannot be told is ``Holder()``: this never raises."""
     if sys.platform != "darwin":
         return Holder()
+    try:
+        return _holder(pid)
+    except Exception:  # noqa: BLE001 - a hint, never a failure of its command
+        return Holder()
+
+
+def _holder(pid: int | None) -> Holder:
     pid = os.getpid() if pid is None else pid
     if pid == os.getpid() and os.geteuid() == 0:
         return Holder(exempt="runs as root")

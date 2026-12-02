@@ -444,12 +444,104 @@ def test_the_bundle_is_signed_with_the_system_codesign(monkeypatch, tmp_path):
     src.write_bytes(b"stub v1")
     monkeypatch.setattr(lc.procname, "_stub_path", lambda: str(src))
     signed = []
-    monkeypatch.setattr(lc.procname.subprocess, "run",
-                        lambda argv, **kw: signed.append(list(argv)))
+
+    def run(argv, **kw):
+        signed.append(list(argv))
+        return subprocess.CompletedProcess(argv, 0, "", "")
+
+    monkeypatch.setattr(lc.procname.subprocess, "run", run)
     assert lc.procname.menubar_bundle() is not None
     assert lc.procname.agent_trampoline() is not None
-    assert len(signed) == 2
+    # The bundle signed and checked, then the trampoline signed.
+    assert [a[1] for a in signed] == ["-s", "--verify", "-s"]
     assert all(argv[0] == "/usr/bin/codesign" for argv in signed)
+
+
+def _codesign_verify(exe):
+    return subprocess.run(["/usr/bin/codesign", "--verify", exe], capture_output=True,
+                          text=True, check=False)
+
+
+@pytest.fixture
+def real_stub():
+    """The bundle built from this interpreter's own stub, signed by the
+    system's codesign, in the test's home folder."""
+    if sys.platform != "darwin" or not os.path.exists("/usr/bin/codesign"):
+        pytest.skip("the bundle is signed on macOS only")
+
+
+def test_a_bundle_whose_plist_changed_alone_is_signed_again(monkeypatch, real_stub):
+    """The signature binds Info.plist: a release that changes the plist and
+    not the stub signs the bundle again, or it would not verify. A launch
+    that changes nothing leaves the signature as it is."""
+    from pathlib import Path
+
+    exe = lc.procname.menubar_bundle()
+    assert exe is not None and _codesign_verify(exe).returncode == 0
+    before = Path(exe).read_bytes()
+    assert lc.procname.menubar_bundle() == exe
+    assert Path(exe).read_bytes() == before
+    monkeypatch.setattr(lc.procname, "_INFO_PLIST", lc.procname._INFO_PLIST.replace(
+        "  <key>LSUIElement</key>", "  <key>GmlxNext</key><string>1</string>\n"
+                                    "  <key>LSUIElement</key>"))
+    assert lc.procname.menubar_bundle() == exe
+    got = _codesign_verify(exe)
+    assert got.returncode == 0, got.stderr
+
+
+def test_the_bundle_executable_has_its_own_lc_uuid(real_stub):
+    """TN3179: a main executable that shares its LC_UUID with other
+    programs may confuse the Local Network permission. The copied stub
+    takes one of its own, the same for every copy."""
+    import shutil
+    from pathlib import Path
+
+    if shutil.which("otool") is None:
+        pytest.skip("otool is not installed")
+
+    def uuids(path):
+        done = subprocess.run(["otool", "-l", path], capture_output=True, text=True,
+                              check=False)
+        if done.returncode != 0:
+            pytest.skip("otool does not run here")
+        lines = done.stdout.splitlines()
+        return [lines[i + 2].split()[-1] for i, line in enumerate(lines)
+                if line.split()[-1:] == ["LC_UUID"]]
+
+    exe = lc.procname.menubar_bundle()
+    mine, stub = uuids(exe), uuids(lc.procname._stub_path())
+    want = [str(lc.procname.own_uuid(cpu, sub)).upper()
+            for _at, cpu, sub in lc.procname._macho_uuids(Path(exe).read_bytes())]
+    assert mine and mine == want and not set(mine) & set(stub)
+    # A copy made again, as an interpreter upgrade makes, takes the same.
+    (lc.procname._app_dir() / "gmlx.app.src").unlink()
+    assert lc.procname.menubar_bundle() == exe
+    assert uuids(exe) == mine and _codesign_verify(exe).returncode == 0
+
+
+def test_a_bundle_that_does_not_verify_is_logged_once(monkeypatch, tmp_path, caplog):
+    if sys.platform != "darwin":
+        pytest.skip("bundle is macOS-only")
+    src = tmp_path / "python-stub"
+    src.write_bytes(b"stub v1")
+    monkeypatch.setattr(lc.procname, "_stub_path", lambda: str(src))
+    monkeypatch.setattr(lc.procname, "_VERIFY_LOGGED", False)
+    calls = []
+
+    def run(argv, **kw):
+        calls.append(argv[1])
+        bad = argv[1] == "--verify"
+        return subprocess.CompletedProcess(argv, int(bad), "",
+                                           "gmlx: invalid Info.plist" if bad else "")
+
+    monkeypatch.setattr(lc.procname.subprocess, "run", run)
+    caplog.set_level("WARNING", logger="gmlx.serve.procname")
+    assert lc.procname.menubar_bundle() is not None
+    assert lc.procname.menubar_bundle() is not None
+    assert calls == ["-s", "--verify", "-s", "--verify"]
+    assert [r.getMessage() for r in caplog.records] == [
+        "the gmlx.app bundle does not verify after signing (gmlx: invalid Info.plist); "
+        "macOS may not name gmlx in its prompts"]
 
 
 # start_background: happy path bakes host/port + writes a `running` runfile

@@ -148,6 +148,39 @@ def test_a_command_that_needs_no_permission_says_why(tmp_path, monkeypatch, on_m
     assert localnet.holder() == want
 
 
+@pytest.mark.parametrize("plist", [b"<?xml version='1.0'?><plist><dict><key>CFBundleName",
+                                   b"bplist00\xff\xff", b"\x00\x01"],
+                         ids=["truncated-xml", "bad-binary", "garbage"])
+def test_a_damaged_info_plist_names_the_app_after_its_folder(tmp_path, on_mac, plist):
+    """A malformed Info.plist raises the XML parser's own errors; the app
+    is then named after its bundle, and neither the holder nor the
+    doctor raises."""
+    exe = _app(tmp_path, "Broken", "org.example.broken")
+    with open(tmp_path / "Broken.app" / "Contents" / "Info.plist", "wb") as f:
+        f.write(plist)
+    assert localnet.app_of(exe) == ("Broken", None)
+    on_mac["chain"] = ["/usr/bin/python3", exe]
+    on_mac["responsible"] = exe
+    assert localnet.holder() == Holder(app="Broken")
+
+
+def test_the_holder_and_the_doctor_never_raise(tmp_path, monkeypatch, on_mac):
+    from gmlx.cluster import pairing
+
+    def fail(pid):
+        raise RuntimeError("the call failed")
+
+    monkeypatch.setattr(localnet, "_ancestry", fail)
+    assert localnet.holder() == Holder()
+    monkeypatch.setattr(discovery, "thunderbolt_bridge", lambda: "bridge0")
+    monkeypatch.setattr(discovery, "interface_addrs", fail)
+    home = pairing.ClusterHome(tmp_path)
+    home.add_peer(pairing.PeerRecord(node_id="n1", name="studio", key="00"))
+    c = check_cluster(build_config({}), home)
+    assert (c["status"], c["detail"]) == ("WARN",
+                                          "the cluster could not be checked: the call failed")
+
+
 def test_the_hint_names_the_app_and_where_to_turn_it_on():
     assert localnet.hint(Holder(app="iTerm2")) == (
         "hint: macOS Local Network permission may be off for iTerm2 on this Mac or for the "
@@ -202,7 +235,8 @@ def test_pairing_raises_the_prompt_and_a_failed_one_stays_up_for_it(pairing_cli,
     assert s["prompts"] == 2 and len(s["pauses"]) == 1
 
 
-@pytest.mark.parametrize("host", ["127.0.0.1", "::1", "localhost"])
+@pytest.mark.parametrize("host", ["127.0.0.1", "::1", "localhost", "localhost.",
+                                  "::ffff:127.0.0.1"])
 def test_pairing_over_loopback_raises_no_prompt(pairing_cli, host):
     s = pairing_cli
     assert cli.cmd_cluster(["pair", "K7QD2MX9PT", "--host", host, "--config",

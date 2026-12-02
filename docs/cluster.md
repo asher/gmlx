@@ -61,7 +61,9 @@ is the terminal app a command runs in, such as iTerm2, and gmlx for the
 server of `gmlx service`. `gmlx cluster pair` makes macOS ask as the
 pairing starts, so the prompt shows then rather than at a split's first
 request; a pairing that fails stays up a few seconds so the prompt can
-show. `gmlx doctor` names the app that holds the permission.
+show. `gmlx doctor` names the app that holds the permission. The release
+that adds the cluster signs the menu bar app again, so macOS asks once
+more for the microphone and notification permissions it gave it.
 
 When a Mac takes the connection over a link-local address, such as the
 Thunderbolt Bridge's, and never answers, `pair` and `status` add a hint
@@ -141,17 +143,22 @@ The file keeps its name and goes into the other Mac's
 `model_dirs` folder. A split GGUF sends every shard. The other Mac
 writes nothing outside that folder and refuses a name with a folder in
 it or one that is not a `.gguf`. Before it takes a byte, it checks that
-its disk holds the file and
-[`push_reserve_gb`](config.md#clusterpush_reserve_gb) more, and refuses
-with both numbers when it does not.
+its disk holds the file, what the other pushes to that disk have still
+to send, and [`push_reserve_gb`](config.md#clusterpush_reserve_gb) more,
+and refuses with the numbers when it does not.
 
 The data lands in `NAME.part`, with `NAME.part.json` beside it recording
-how much reached the disk. A push that stops, from a dropped cable or
-Ctrl-C, resumes from there when you run the same command again. The file
-takes its name once its tensor table, size and sampled data match the
-copy on this Mac. A push never overwrites a file: when the other Mac
-holds the same GGUF, nothing is sent, and when a file of that name holds
-another one, the push is refused, so remove or rename it there first.
+how much reached the disk and a CRC-32 of each 64 MiB of it. A push that
+stops, from a dropped cable or Ctrl-C, resumes when you run the same
+command again: the other Mac reads the part back against those CRC-32s
+and resumes from its first damaged block. `gmlx cluster status` there
+lists the part files of pushes that did not finish. The file takes its
+name once its tensor table, size and sampled data match the copy on
+this Mac. A push never overwrites a file: when the other Mac holds the
+same GGUF, in the push folder or any of its `model_dirs`, nothing is
+sent, and when a file of that name there holds another one, the push is
+refused, so remove or rename it there first. A pushed file so never
+changes what a model the other Mac's config names by file loads.
 `--verify-only` says whether the other Mac holds the GGUF and sends
 nothing.
 

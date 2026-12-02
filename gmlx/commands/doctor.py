@@ -1080,7 +1080,15 @@ def check_disk(cfg) -> dict:
 def check_cluster(cfg, home=None):
     """Paired Macs, the peer store's mode and the Thunderbolt bridge, from
     this Mac's records only. None when no peer is paired and the config
-    leaves the cluster at its defaults."""
+    leaves the cluster at its defaults. Never raises: a check that fails
+    is a WARN naming why."""
+    try:
+        return _check_cluster(cfg, home)
+    except Exception as e:  # noqa: BLE001 - one check never ends the doctor
+        return _check("cluster", "WARN", f"the cluster could not be checked: {e}")
+
+
+def _check_cluster(cfg, home):
     import gmlx.cluster as cluster
     from gmlx.cluster import discovery
     from gmlx.cluster.pairing import ClusterHome, PairingError

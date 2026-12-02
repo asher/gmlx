@@ -1837,9 +1837,11 @@ nothing takes the code, so press Ctrl-C and run `pair` again with
 | `--config FILE` | The first default location | Read the cluster block from this config. |
 
 `status` prints this Mac's name, whether the cluster is on and why, the
-Thunderbolt bridge and its addresses, and for each paired Mac whether it
-answers, with its round trip, chip, RAM and gmlx version. A paired Mac
-answers only while a gmlx process there holds the cluster port.
+Thunderbolt bridge and its addresses, the part files of pushes to this
+Mac that did not finish, with their sizes, and for each paired Mac
+whether it answers, with its round trip, chip, RAM and gmlx version. A
+paired Mac answers only while a gmlx process there holds the cluster
+port.
 
 | Flag | Default | Meaning |
 |------|---------|---------|

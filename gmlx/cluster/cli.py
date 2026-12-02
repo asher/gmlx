@@ -78,12 +78,14 @@ def _loopback(host) -> bool:
     text = str(host).strip()
     text = (text[1:-1] if text.startswith("[") and text.endswith("]") else text)
     text = text.split("%", 1)[0].lower()
-    if text in ("loopback", "localhost", "lo0"):
+    if text.rstrip(".") in ("loopback", "localhost", "lo0"):
         return True
     try:
-        return ipaddress.ip_address(text).is_loopback
+        ip = ipaddress.ip_address(text)
     except ValueError:
         return False
+    mapped = getattr(ip, "ipv4_mapped", None)
+    return (mapped or ip).is_loopback
 
 
 def _link_local(host: str | None) -> bool:
@@ -165,12 +167,14 @@ def _peer_state(peer, home, ccfg, mine) -> dict:
     return row
 
 
-def status_doc(ccfg, home, *, check: bool = True) -> dict:
+def status_doc(ccfg, home, *, check: bool = True, push_dir: str | None = None) -> dict:
     """This Mac's cluster settings, its Thunderbolt Bridge and each paired
-    Mac, reached for its state when ``check``. Raises PairingError for a
+    Mac, reached for its state when ``check``, and the part files of the
+    pushes to ``push_dir`` that did not finish. Raises PairingError for a
     pairing store that cannot be read."""
     from . import enabled, off_by_env
     from .discovery import interface_addrs, thunderbolt_bridge
+    from .push import unfinished
 
     peers = home.peers()
     bridge = thunderbolt_bridge()
@@ -189,7 +193,7 @@ def status_doc(ccfg, home, *, check: bool = True) -> dict:
             "bridge_up": bool(baddrs and baddrs.up),
             "bridge_addresses": list((baddrs.ipv4 + baddrs.ipv6_link_local) if baddrs
                                      else ()),
-            "peers": rows}
+            "peers": rows, "unfinished_pushes": unfinished(push_dir)}
 
 
 def _cmd_status(argv, prog: str) -> int:
@@ -200,10 +204,12 @@ def _cmd_status(argv, prog: str) -> int:
                     help="Read this Mac's records only; do not connect to the peers.")
     a = ap.parse_args(argv)
     from .pairing import ClusterHome, PairingError
+    from .push import push_folder, size_text
 
-    _cfg, ccfg = _settings(a.config)
+    cfg, ccfg = _settings(a.config)
     try:
-        doc = status_doc(ccfg, ClusterHome(), check=not a.offline)
+        doc = status_doc(ccfg, ClusterHome(), check=not a.offline,
+                         push_dir=push_folder(cfg) if cfg is not None else None)
     except PairingError as e:
         print(f"error: {e}", file=sys.stderr)
         return 1
@@ -220,6 +226,12 @@ def _cmd_status(argv, prog: str) -> int:
         print(f"Thunderbolt bridge {bridge}: {'up' if doc['bridge_up'] else 'down'}, {addrs}")
     else:
         print("Thunderbolt bridge: none on this Mac")
+    parts = doc["unfinished_pushes"]
+    if parts:
+        print("Pushes to this Mac that did not finish (a push of the same GGUF resumes "
+              "one; remove its part file to give it up):")
+        for p in parts:
+            print(f"  {p['path']}  {size_text(p['bytes'])}")
     if not rows:
         print("No paired Macs. Run `gmlx cluster pair` here and `gmlx cluster pair CODE` "
               "on the other Mac.")

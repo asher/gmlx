@@ -25,17 +25,24 @@ signature, and an ad-hoc signature is a per-binary hash: rewriting the copy
 on every launch would silently revoke the user's grants on every restart.
 Hence the sidecar stamp in :func:`_copy_stub` - the copy is only rewritten
 when the source stub itself changed (interpreter upgrade), which necessarily
-re-prompts.
+re-prompts - and the bundle's signature stamp in :func:`menubar_bundle`,
+which signs again only when the Info.plist or the executable changed.
 """
 from __future__ import annotations
 
 import contextlib
 import contextvars
+import hashlib
+import logging
 import os
+import struct
 import subprocess
 import sys
 import tempfile
+import uuid
 from pathlib import Path
+
+_log = logging.getLogger(__name__)
 
 PROC_NAME = "gmlx"
 BUNDLE_ID = "org.gmlx.commands.menubar"
@@ -46,6 +53,14 @@ SERVICE = "_gmlx._tcp"
 # lie in a share that a container client writes, and launch signs the
 # menu bar bundle when it starts a server.
 _CODESIGN = "/usr/bin/codesign"
+# The namespace of the bundle executable's own LC_UUID. The copied stub
+# would otherwise share the interpreter's, and macOS's Local Network
+# privacy tells programs apart by it (Apple TN3179). Fixed, so the UUID
+# stays the same across copies and releases.
+_UUID_NS = uuid.UUID("5d7a1f5e-3c2b-5e0a-9a41-6b0f6c7d8e21")
+_LC_UUID = 0x1B
+# Whether a bundle that did not verify after signing was logged.
+_VERIFY_LOGGED = False
 
 _INFO_PLIST = f"""<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -303,9 +318,95 @@ def named_python() -> str | None:
         return None
 
 
+def _macho_uuids(data) -> list[tuple[int, int, int]]:
+    """``(offset, cputype, cpusubtype)`` of the LC_UUID of each slice of the
+    Mach-O image ``data``, thin or universal; empty for what is no
+    Mach-O."""
+    out = []
+    magic = struct.unpack_from(">I", data, 0)[0] if len(data) >= 8 else 0
+    if magic in (0xCAFEBABE, 0xCAFEBABF):
+        n = struct.unpack_from(">I", data, 4)[0]
+        wide = magic == 0xCAFEBABF
+        size = 32 if wide else 20
+        bases = [struct.unpack_from(">Q" if wide else ">I", data, 8 + k * size + 8)[0]
+                 for k in range(min(n, 64)) if 8 + (k + 1) * size <= len(data)]
+    else:
+        bases = [0]
+    for base in bases:
+        if base + 32 > len(data):
+            continue
+        head = struct.unpack_from("<I", data, base)[0]
+        if head not in (0xFEEDFACF, 0xFEEDFACE):
+            continue
+        cpu, sub, _kind, ncmds, _size = struct.unpack_from("<iiIII", data, base + 4)
+        at = base + (32 if head == 0xFEEDFACF else 28)
+        for _ in range(ncmds):
+            if at + 8 > len(data):
+                break
+            cmd, cmdsize = struct.unpack_from("<II", data, at)
+            if cmd == _LC_UUID and cmdsize >= 24 and at + 24 <= len(data):
+                out.append((at + 8, cpu, sub))
+                break
+            if cmdsize < 8:
+                break
+            at += cmdsize
+    return out
+
+
+def own_uuid(cputype: int, cpusubtype: int) -> uuid.UUID:
+    """The LC_UUID the bundle executable's slice of that CPU takes."""
+    return uuid.uuid5(_UUID_NS, f"{BUNDLE_ID} {cputype} {cpusubtype}")
+
+
+def _set_own_uuid(exe: Path) -> bool:
+    """Give each slice of ``exe`` its own LC_UUID (:func:`own_uuid`).
+    Returns True when the file was rewritten."""
+    data = bytearray(exe.read_bytes())
+    changed = False
+    for at, cpu, sub in _macho_uuids(data):
+        want = own_uuid(cpu, sub).bytes
+        if bytes(data[at:at + 16]) != want:
+            data[at:at + 16] = want
+            changed = True
+    if changed:
+        _atomic_write(exe, bytes(data), mode=0o755)
+    return changed
+
+
+def _sign_bundle(exe: Path, stamp: Path, want: str) -> None:
+    """Sign ``exe`` ad hoc under the bundle id, check that it verifies,
+    and record ``want`` in ``stamp`` once it does. Attribution still
+    works unsigned on current macOS, so a failure is logged once and the
+    bundle runs as it is."""
+    global _VERIFY_LOGGED
+
+    subprocess.run([_CODESIGN, "-s", "-", "-f", "--identifier", BUNDLE_ID, str(exe)],
+                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False)
+    try:
+        done = subprocess.run([_CODESIGN, "--verify", str(exe)], capture_output=True,
+                              text=True, check=False)
+        why = " ".join((done.stderr or done.stdout or "").split()) or "no reason given"
+        ok = done.returncode == 0
+    except Exception as e:  # noqa: BLE001 - the check is advice, never a failure
+        ok, why = False, str(e)
+    if ok:
+        _atomic_write(stamp, want)
+        return
+    if not _VERIFY_LOGGED:
+        _VERIFY_LOGGED = True
+        _log.warning("the %s.app bundle does not verify after signing (%s); macOS may "
+                     "not name gmlx in its prompts", PROC_NAME, why)
+
+
 def menubar_bundle() -> str | None:
     """Executable path inside a minimal gmlx.app bundle (so notification
-    prompts read "gmlx"), or None. Spawn with :func:`child_env`."""
+    prompts read "gmlx"), or None. Spawn with :func:`child_env`.
+
+    The executable takes its own LC_UUID, and is signed again whenever the
+    bundle's Info.plist or executable changed since its last signature, by
+    a stamp beside the bundle: the signature binds both, so a bundle whose
+    plist changed alone would not verify. A new signature has a new
+    CDHash, so the TCC grants keyed to it are asked for once more."""
     if sys.platform != "darwin":
         return None
     try:
@@ -317,16 +418,21 @@ def menubar_bundle() -> str | None:
             # Info.plist for a later launch to read.
             _atomic_write(plist, _INFO_PLIST, mode=0o644)
         exe = contents / "MacOS" / PROC_NAME
-        # Stamp outside the bundle: codesign seals the bundle's subcomponents
-        # and refuses to sign with a foreign file in Contents/MacOS.
-        if _copy_stub(exe, stamp=base / f"{PROC_NAME}.app.src"):
-            # Ad-hoc signature matching the bundle id; attribution still works
-            # unsigned on current macOS, so failure is fine.
-            subprocess.run(
-                [_CODESIGN, "-s", "-", "-f", "--identifier", BUNDLE_ID,
-                 str(exe)],
-                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                check=False)
+        # Stamps outside the bundle: codesign seals the bundle's
+        # subcomponents and refuses to sign with a foreign file in
+        # Contents/MacOS.
+        src = base / f"{PROC_NAME}.app.src"
+        signed = base / f"{PROC_NAME}.app.signed"
+        copied = _copy_stub(exe, stamp=src)
+        patched = _set_own_uuid(exe)
+        want = (hashlib.sha256(_INFO_PLIST.encode()).hexdigest() + " "
+                + (src.read_text() if src.exists() else ""))
+        try:
+            same = signed.read_text() == want
+        except OSError:
+            same = False
+        if copied or patched or not same:
+            _sign_bundle(exe, signed, want)
         _retire_cache_bundle()
         return str(exe)
     except OSError:

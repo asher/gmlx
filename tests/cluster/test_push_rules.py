@@ -140,7 +140,7 @@ def test_a_split_gguf_sends_every_shard(pushing):
     (["tiny\n.gguf"], "'tiny\\\\n.gguf' is not a file name; a push names a file, with no "
                       "folder"),
     (["tiny.bin"], "tiny.bin is not a GGUF; a push sends .gguf files only"),
-    (["out.gguf"], "out.gguf resolves outside {folder}"),
+    (["out.gguf"], "out.gguf resolves outside the push folder"),
     (["big-00002-of-00002.gguf", "big-00001-of-00002.gguf"],
      "the files named (big-00002-of-00002.gguf, big-00001-of-00002.gguf) are not one "
      "GGUF's: its one file, or every shard of a split one in order"),
@@ -173,9 +173,8 @@ def test_a_push_short_of_disk_space_is_refused_with_both_numbers(pushing):
         _send(p, src)
     assert e.value.status == Status.E_NO_ROOM
     assert e.value.message == (
-        f"beta: no room for tiny.gguf in {tilde(str(p.folder))}: it needs 20.0 GB, {size} "
-        f"bytes still to come and 20.0 GB kept free (cluster.push_reserve_gb), and the disk "
-        f"has 20.0 GB free")
+        f"beta: no room for tiny.gguf: it needs 20.0 GB, {size} bytes still to come and "
+        f"20.0 GB kept free (cluster.push_reserve_gb), and the disk has 20.0 GB free")
     assert os.listdir(p.folder) == []
     free["bytes"] += 1
     assert _send(p, src)["sent"] == size
@@ -189,10 +188,12 @@ def test_a_push_resumes_from_the_verified_length_of_its_part_file(pushing):
         _send(p, src, on_progress=_stop_after(3 * CHUNK))
     part = p.folder / "tiny.gguf.part"
     record = json.loads((p.folder / "tiny.gguf.part.json").read_text())
-    # Three chunks written, two of them synced and recorded.
+    # Three chunks written, two of them synced and recorded with their
+    # CRC-32s.
     assert part.read_bytes() == data[:3 * CHUNK]
-    assert record == {"identity": gguf_identity(src), "files": [
-        {"name": "tiny.gguf", "size": size, "verified": 2 * CHUNK}]}
+    assert record == {"identity": gguf_identity(src), "block": CHUNK, "files": [
+        {"name": "tiny.gguf", "size": size, "verified": 2 * CHUNK,
+         "crcs": [push.zlib.crc32(data[k * CHUNK:(k + 1) * CHUNK]) for k in (0, 1)]}]}
     sent = []
     got = _send(p, src, on_progress=lambda n, total: sent.append((n, total)))
     assert (got["resumed"], got["sent"]) == (2 * CHUNK, size - 2 * CHUNK)
@@ -246,7 +247,6 @@ def test_a_push_never_overwrites_a_file(pushing, there):
         return
     with pytest.raises(ClusterRemoteError) as e:
         _send(p, src, on_progress=progress)
-    folder = tilde(str(p.folder))
     assert e.value.status == Status.E_REFUSED
     assert e.value.message == "beta: " + {
         "other-gguf": "tiny.gguf on beta is another file of the same size; a push never "
@@ -254,8 +254,8 @@ def test_a_push_never_overwrites_a_file(pushing, there):
         "other-size": f"tiny.gguf on beta is another file ({len(old_bytes)} bytes, {size} "
                       "bytes sent); a push never overwrites a file: remove or rename it "
                       "there first",
-        "appears": f"tiny.gguf appeared in {folder} during the push; a push never "
-                   "overwrites a file, so the copy received stays in tiny.gguf.part"}[there]
+        "appears": "tiny.gguf appeared on beta during the push; a push never overwrites a "
+                   "file, so the copy received stays in tiny.gguf.part"}[there]
     assert dest.read_bytes() == old_bytes
     if there == "appears":
         assert (p.folder / "tiny.gguf.part").read_bytes() == Path(src).read_bytes()
@@ -323,7 +323,7 @@ def test_the_identity_check_at_the_end_keeps_the_push_alive(pushing, monkeypatch
     said = []
 
     def held(paths):
-        if any(str(x).endswith(".part") for x in paths):
+        if any(str(x).startswith("/dev/fd/") for x in paths):
             assert heard.wait(60)        # a CONTINUE reached the sender first
         return real(paths)
 
@@ -377,3 +377,305 @@ def test_the_push_command_sends_says_where_and_verifies(pushing, monkeypatch, tm
     p.b.settle()
     assert capsys.readouterr().out == (
         f"beta holds tiny.gguf already, at {where}; nothing was sent\n")
+
+
+# What a push may not change, and what it keeps through a failure.
+
+@pytest.mark.parametrize("there", ["same-gguf", "other-gguf", "appears"])
+def test_a_pushed_name_never_changes_what_a_configured_name_loads(pushing, tmp_path, there):
+    """The push folder is the first of the model_dirs, and a later one
+    holds big.gguf: a configured bare path finds that one, and a push of
+    big.gguf never changes it."""
+    from gmlx.config import resolve_path
+
+    p = pushing
+    m2 = tmp_path / "m2"
+    dirs = [str(p.folder), str(m2)]
+    push.Receiver(p.b.listener, str(p.folder), 0, model_dirs=dirs)
+    src = _gguf(p.src / "big.gguf", 1)
+    held = m2 / "big.gguf"
+    old = Path(src).read_bytes() if there == "same-gguf" else Path(
+        _gguf(p.src / "o" / "big.gguf", 2)).read_bytes()
+    progress = None
+    if there == "appears":
+        def progress(sent, total):
+            if sent == total:            # before FILE_END
+                held.write_bytes(old)
+        m2.mkdir()
+    else:
+        _gguf(held, 1 if there == "same-gguf" else 2)
+    if there == "same-gguf":
+        assert _send(p, src) == {"have": True, "sent": 0, "resumed": 0,
+                                 "path": tilde(str(held))}
+        assert not p.folder.exists()
+    else:
+        with pytest.raises(ClusterRemoteError) as e:
+            _send(p, src, on_progress=progress)
+        assert e.value.status == Status.E_REFUSED
+        assert e.value.message == "beta: " + {
+            "other-gguf": "big.gguf on beta is another file in one of its model_dirs; a push "
+                          "never takes a name a model there loads: remove or rename it there "
+                          "first",
+            "appears": "big.gguf appeared in one of the model_dirs of beta during the push; "
+                       "a push never takes a name a model there loads, so the copy received "
+                       "stays in big.gguf.part"}[there]
+        want = ["big.gguf.part", "big.gguf.part.json"] if there == "appears" else None
+        assert (sorted(os.listdir(p.folder)) if p.folder.exists() else None) == want
+    assert held.read_bytes() == old
+    assert resolve_path("big.gguf", dirs) == str(held)
+
+
+def test_two_pushes_at_once_keep_the_reserve(pushing):
+    """Each push alone fits with the reserve kept; while one is under way,
+    a second counts the bytes the first has still to come."""
+    p = pushing
+    a, b = _gguf(p.src / "a.gguf", 1), _gguf(p.src / "b.gguf", 2)
+    size = os.path.getsize(a)
+    reserve = 4 * size
+    base = reserve + size + size // 2
+
+    def used() -> int:
+        return sum(os.path.getsize(p.folder / n) for n in os.listdir(p.folder)
+                   if n.endswith((".gguf", ".part"))) if p.folder.exists() else 0
+
+    push.Receiver(p.b.listener, str(p.folder), reserve, free=lambda _folder: base - used())
+    midway, go, box = threading.Event(), threading.Event(), {}
+
+    def progress(sent, _total):
+        if sent == CHUNK:
+            midway.set()
+            assert go.wait(60)
+
+    def first():
+        box["got"] = _send(p, a, on_progress=progress)
+
+    t = threading.Thread(target=first)
+    t.start()
+    try:
+        assert midway.wait(60)
+        link = p.a.link_to(p.b)
+        try:
+            with pytest.raises(ClusterRemoteError) as e:
+                push.send(link, b)
+        finally:
+            link.bye()
+    finally:
+        go.set()
+        t.join(60)
+    assert e.value.status == Status.E_NO_ROOM
+    assert e.value.message == (
+        f"beta: no room for b.gguf: it needs {2 * size - CHUNK + reserve} bytes, {size} bytes "
+        f"still to come, {size - CHUNK} bytes the other pushes to that disk have still to "
+        f"come and {reserve} bytes kept free (cluster.push_reserve_gb), and the disk has "
+        f"{base - CHUNK} bytes free")
+    assert box["got"]["sent"] == size
+    assert sorted(os.listdir(p.folder)) == ["a.gguf"]
+    assert base - used() >= reserve
+
+
+@pytest.mark.parametrize("block", [1, 3])
+def test_a_resumed_part_is_read_back_and_resumes_from_its_first_damaged_block(pushing, block):
+    """A byte of the recorded part changed on the disk, which the sampled
+    identity at the end may miss: the resume reads the part back against
+    its CRC-32s and sends again from the block that holds it."""
+    p = pushing
+    src = _gguf(p.src / "tiny.gguf", 1)
+    data, size = Path(src).read_bytes(), os.path.getsize(src)
+    with pytest.raises(_Stop):
+        _send(p, src, on_progress=_stop_after(5 * CHUNK))
+    part = p.folder / "tiny.gguf.part"
+    assert json.loads((p.folder / "tiny.gguf.part.json").read_text())["files"][0][
+        "verified"] == 4 * CHUNK
+    at = block * CHUNK + 100
+    with open(part, "r+b") as f:
+        f.seek(at)
+        f.write(bytes([data[at] ^ 0xFF]))
+    got = _send(p, src)
+    assert (got["resumed"], got["sent"]) == (block * CHUNK, size - block * CHUNK)
+    assert (p.folder / "tiny.gguf").read_bytes() == data
+    assert sorted(os.listdir(p.folder)) == ["tiny.gguf"]
+
+
+@pytest.mark.parametrize("volume", ["hard links", "no hard links"])
+def test_a_part_replaced_before_it_takes_its_name_is_refused(pushing, tmp_path, monkeypatch,
+                                                             volume):
+    """A local process swaps NAME.part for a link to a file outside the
+    folder after the identity check: the name never takes that file."""
+    p = pushing
+    if volume == "no hard links":
+        def no_link(*a, **k):
+            raise OSError(push.errno.ENOTSUP, "Operation not supported")
+        monkeypatch.setattr(push.os, "link", no_link)
+    src = _gguf(p.src / "tiny.gguf", 1)
+    outside = tmp_path / "outside.txt"
+    outside.write_text("not a model\n")
+    real = push.Receiver._place
+
+    def swap(self, push_, i):
+        part = os.path.join(push_.folder, push_.files[i].name + push.PART)
+        os.unlink(part)
+        os.symlink(str(outside), part)
+        return real(self, push_, i)
+
+    monkeypatch.setattr(push.Receiver, "_place", swap)
+    with pytest.raises(ClusterRemoteError) as e:
+        _send(p, src)
+    assert (e.value.status, e.value.message) == (Status.E_REFUSED, (
+        "beta: tiny.gguf.part on beta was replaced during the push, so tiny.gguf was not "
+        "given to it; push it again"))
+    assert not os.path.lexists(p.folder / "tiny.gguf")
+    assert outside.read_text() == "not a model\n" and os.stat(outside).st_nlink == 1
+
+
+@pytest.mark.parametrize("there", ["free", "appears"])
+def test_a_volume_without_hard_links_renames_a_part_never_over_a_file(pushing, monkeypatch,
+                                                                      there):
+    p = pushing
+
+    def no_link(*a, **k):
+        raise OSError(push.errno.ENOTSUP, "Operation not supported")
+
+    monkeypatch.setattr(push.os, "link", no_link)
+    src = _gguf(p.src / "tiny.gguf", 1)
+    dest = p.folder / "tiny.gguf"
+    if there == "free":
+        assert _send(p, src)["sent"] == os.path.getsize(src)
+        assert dest.read_bytes() == Path(src).read_bytes()
+        assert sorted(os.listdir(p.folder)) == ["tiny.gguf"]
+        return
+
+    def progress(sent, total):
+        if sent == total:
+            dest.write_bytes(b"there first")
+    with pytest.raises(ClusterRemoteError) as e:
+        _send(p, src, on_progress=progress)
+    assert e.value.message == (
+        "beta: tiny.gguf appeared on beta during the push; a push never overwrites a file, "
+        "so the copy received stays in tiny.gguf.part")
+    assert dest.read_bytes() == b"there first"
+    assert (p.folder / "tiny.gguf.part").read_bytes() == Path(src).read_bytes()
+
+
+def test_a_file_data_larger_than_a_chunk_is_refused(pushing):
+    p = pushing
+    src = _gguf(p.src / "tiny.gguf", 1)
+    data = np.frombuffer(Path(src).read_bytes(), dtype=np.uint8)
+    link = p.a.link_to(p.b)
+    try:
+        link.request(P.Op.FILE_STAT, meta={"identity": gguf_identity(src), "files": [
+            {"name": "tiny.gguf", "size": data.size}]})
+        chunk = data[:2 * CHUNK]
+        with pytest.raises(ClusterRemoteError) as e:
+            link.request(P.Op.FILE_DATA, meta={"file": 0, "offset": 0,
+                                               "crc32": push.zlib.crc32(chunk)},
+                         tensors=[P.Tensor.from_numpy(chunk, P.ROLE_FILE)])
+    finally:
+        link.bye()
+        p.b.settle()
+    assert (e.value.status, e.value.message) == (Status.E_PROTO, (
+        f"beta: FILE_DATA of {2 * CHUNK} bytes, more than one chunk ({CHUNK} bytes)"))
+    assert (p.folder / "tiny.gguf.part").stat().st_size == 0
+
+
+def test_a_shard_there_before_the_push_is_refused_at_once(pushing):
+    """A shard of the same name and size but other bytes: refused before
+    a byte is sent, each time, not after sending every shard."""
+    p = pushing
+    names = [f"big-{i:05d}-of-00002.gguf" for i in (1, 2)]
+    shards = [_gguf(p.src / n, i) for i, n in enumerate(names)]
+    other = Path(_gguf(p.src / "o" / names[1], 7)).read_bytes()
+    p.folder.mkdir()
+    (p.folder / names[1]).write_bytes(other)
+    for _ in range(2):
+        sent = []
+        with pytest.raises(ClusterRemoteError) as e:
+            _send(p, shards[0], on_progress=lambda n, total: sent.append(n))
+        assert (e.value.status, e.value.message) == (Status.E_REFUSED, (
+            f"beta: {names[1]} on beta was there before this push, and the other files of "
+            "its GGUF are not; a push never overwrites a file: remove or rename it there "
+            "first"))
+        assert sent == [] and os.listdir(p.folder) == [names[1]]
+    assert (p.folder / names[1]).read_bytes() == other
+
+
+def test_a_push_stopped_between_placing_its_shards_resumes_and_places_the_rest(
+        pushing, monkeypatch):
+    p = pushing
+    names = [f"big-{i:05d}-of-00002.gguf" for i in (1, 2)]
+    shards = [_gguf(p.src / n, i) for i, n in enumerate(names)]
+    real = push.Receiver._place
+
+    def stop_at_the_second(self, push_, i):
+        if i == 1:
+            raise OSError(push.errno.EIO, "Input/output error")
+        return real(self, push_, i)
+
+    monkeypatch.setattr(push.Receiver, "_place", stop_at_the_second)
+    with pytest.raises(ClusterRemoteError) as e:
+        _send(p, shards[0])
+    assert e.value.message == "beta: FILE_END failed: Input/output error"
+    assert sorted(os.listdir(p.folder)) == sorted([names[0], names[1] + push.PART,
+                                                   names[0] + push.RECORD])
+    monkeypatch.setattr(push.Receiver, "_place", real)
+    total = sum(map(os.path.getsize, shards))
+    assert _send(p, shards[0]) == {"have": False, "sent": 0, "resumed": total,
+                                   "path": os.path.join(tilde(str(p.folder)), names[0])}
+    assert sorted(os.listdir(p.folder)) == names
+    for n, s in zip(names, shards):
+        assert (p.folder / n).read_bytes() == Path(s).read_bytes()
+
+
+@pytest.mark.parametrize("left", ["same-file", "same-gguf", "other-gguf"])
+def test_a_part_left_beside_its_placed_file_is_removed(pushing, left):
+    """A push that stopped between the hard link and the unlink leaves the
+    part beside the file; the next push of that GGUF removes it, and its
+    record, and keeps a part of another GGUF."""
+    import shutil
+
+    p = pushing
+    src = _gguf(p.src / "tiny.gguf", 1)
+    _send(p, src)
+    dest, part = p.folder / "tiny.gguf", p.folder / "tiny.gguf.part"
+    if left == "same-file":
+        os.link(dest, part)
+    elif left == "same-gguf":
+        shutil.copyfile(dest, part)
+    else:
+        _gguf(part, 2)
+    (p.folder / "tiny.gguf.part.json").write_text(json.dumps(
+        {"identity": gguf_identity(src), "block": CHUNK, "files": []}))
+    assert _send(p, src)["have"] is True
+    want = ["tiny.gguf"] if left != "other-gguf" else ["tiny.gguf", "tiny.gguf.part"]
+    assert sorted(os.listdir(p.folder)) == want
+    assert dest.read_bytes() == Path(src).read_bytes()
+
+
+def test_status_lists_the_pushes_that_did_not_finish(pushing, monkeypatch, tmp_path, capsys):
+    from gmlx.cluster import discovery
+
+    p = pushing
+    monkeypatch.setattr(pairing, "default_home", lambda: p.b.home.path)
+    monkeypatch.setattr(discovery, "thunderbolt_bridge", lambda: None)
+    src = _gguf(p.src / "tiny.gguf", 1)
+    with pytest.raises(_Stop):
+        _send(p, src, on_progress=_stop_after(3 * CHUNK))
+    cfg = tmp_path / "gmlx.yaml"
+    cfg.write_text(json.dumps({"cluster": {"name": "beta", "push_dir": str(p.folder)}}))
+    shown = tilde(str(p.folder / "tiny.gguf.part"))
+    assert cli.cmd_cluster(["status", "--offline", "--json", "--config", str(cfg)]) == 0
+    assert json.loads(capsys.readouterr().out)["unfinished_pushes"] == [
+        {"name": "tiny.gguf.part", "path": shown, "bytes": 3 * CHUNK}]
+    assert cli.cmd_cluster(["status", "--offline", "--config", str(cfg)]) == 0
+    assert ("Pushes to this Mac that did not finish (a push of the same GGUF resumes one; "
+            f"remove its part file to give it up):\n  {shown}  {3 * CHUNK} bytes\n"
+            ) in capsys.readouterr().out
+
+
+def test_a_failure_names_the_file_and_not_its_folder(pushing, tmp_path):
+    p = pushing
+    blocker = tmp_path / "blocker"
+    blocker.write_text("a file where the push folder's parent should be")
+    push.Receiver(p.b.listener, str(blocker / "pushed"), 0)
+    e = _stat(p, ["tiny.gguf"])
+    assert (e.status, e.message) == (Status.E_INTERNAL,
+                                     "beta: FILE_STAT failed: Not a directory: pushed")

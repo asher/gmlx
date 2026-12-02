@@ -108,7 +108,8 @@ def main(argv=None) -> int:
     if a.push_dir:
         from gmlx.cluster.push import GB, Receiver
 
-        Receiver(lst, os.path.abspath(a.push_dir), int(a.push_reserve_gb * GB))
+        Receiver(lst, os.path.abspath(a.push_dir), int(a.push_reserve_gb * GB),
+                 model_dirs=a.dir)
     if not lst.start():
         print(f"error: {lst.refusal or 'the listener did not start'}", file=sys.stderr)
         hosting.close()

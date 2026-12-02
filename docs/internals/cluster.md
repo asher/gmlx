@@ -316,9 +316,20 @@ permission and exits at once.
 with `ctypes`; without it, the outermost process of the parent chain),
 read as the outermost `.app` bundle its executable lies in. A process
 run as root, one with `sshd` among its parents, and one in Terminal
-need none. The menu bar app's Info.plist (`gmlx/serve/procname.py`)
-carries `NSLocalNetworkUsageDescription` and `NSBonjourServices`
-(`_gmlx._tcp`).
+need none; `holder` and `app_of` never raise, and a bundle whose
+Info.plist cannot be read is named after its folder. The menu bar app's
+Info.plist (`gmlx/serve/procname.py`) carries
+`NSLocalNetworkUsageDescription` and `NSBonjourServices` (`_gmlx._tcp`).
+Its executable, a copy of the interpreter stub, takes its own LC_UUID
+(`procname.own_uuid`, a UUID5 of a fixed namespace, the bundle id and the
+slice's CPU type), since TN3179 warns that the permission may misbehave
+for a main executable whose UUID other programs share. The executable is
+signed again whenever the plist or the executable changed since its
+last signature (the `gmlx.app.signed` stamp beside the bundle), since
+the signature binds the plist, then checked with `codesign --verify`; a
+failure is logged once. Each new signature has a new CDHash, so the
+TCC grants keyed to it (microphone, notifications) are asked for once
+more.
 
 The tests stub the prompt for the whole directory (`conftest.py`) and
 read canned `ifconfig` output and stand-in sockets and bundles.
@@ -428,28 +439,50 @@ folder and with `O_NOFOLLOW`. FILE_STAT refuses, with `E_REFUSED`, a name
 with a folder in it or a character that does not print, one that does
 not end in `.gguf`, one whose canonical path (`safe_path.canonical`),
 or its part file's, lies outside the folder, and names that are not one
-GGUF's files. A name that holds a file of another size, or a set of the
-sizes sent with another identity, is refused, since a push never
-overwrites; a set with the identity sent is answered `have`, and nothing
-is sent. Otherwise the disk must hold the bytes still to come plus
-`cluster.push_reserve_gb`, else `E_NO_ROOM` with both numbers, and a
-second link pushing the same name gets `E_BUSY`.
+GGUF's files. Each other `server.model_dirs` entry is looked in first,
+as a configured bare path is resolved: one that holds any of the names
+answers `have` with its path when it holds the GGUF with the identity
+sent, and is refused otherwise, so a pushed file never changes what a
+configured name loads. In the push folder, a name that holds a file of
+another size, or a set of the sizes sent with another identity, is
+refused, since a push never overwrites; a set with the identity sent is
+answered `have`, nothing is sent, and a part file left by a push that
+stopped between its hard link and its unlink, which is the named file or
+holds the same GGUF, is removed with its record. Some of the files
+holding their names is refused unless the record of this GGUF says a
+push placed them. Otherwise the disk must hold the bytes still to come,
+the bytes the other links' pushes to that disk have still to come, and
+`cluster.push_reserve_gb`, checked and the push listed under one lock,
+else `E_NO_ROOM` with the numbers; a second link pushing the same name
+gets `E_BUSY`. Refusals name the file and never its folder; an OSError
+sends its reason and the file's base name. FILE_STAT runs on a thread
+while the connection's thread sends CONTINUE frames, as FILE_END does,
+since reading a part back takes a while.
 
-Data goes to `NAME.part`. `FIRST.part.json` records the identity and,
-for each file, the length that reached the disk: the part is synced
-every `push.SYNC_EVERY` (1 GiB) and at its end, and only then is the
-record replaced, so it never runs ahead of the data. A FILE_STAT of the
-same files and identity resumes each part from its recorded length and
-cuts what lies past it; any other record starts the parts over. A chunk
-out of order, past its file's end or with a CRC-32 that does not match
-is `E_PROTO`, which closes the link; the record keeps what reached the
-disk. FILE_END runs on a thread while the connection's thread sends a
-CONTINUE in state `writing` every 2 s: the identity of the parts, with
-the files that held their names already, must be the one sent, else
-the parts and the record are removed. Each part then takes its name
-with a hard link, which fails on a name that exists, and loses its part
-name; on a volume without hard links, a rename once the name is free. A
-name that appeared during the push is refused and the part kept.
+Data goes to `NAME.part`. `FIRST.part.json` records the identity, the
+block size (`push.CHUNK` when the push started) and, for each file, the
+length that reached the disk and the CRC-32 of each block of it, the
+last one partial: the part is synced with `F_FULLFSYNC` every
+`push.SYNC_EVERY` (1 GiB) and at its end, and only then is the record
+written to a temporary name, synced, renamed over the old one and its
+folder synced, so it never runs ahead of the data. A FILE_STAT of the
+same files and identity reads each part back against its CRC-32s,
+resumes it from the start of its first block that does not match, and
+cuts what lies past it; any other record starts the parts over. A
+chunk larger than `push.CHUNK`, out of order, past its file's end or
+with a CRC-32 that does not match is `E_PROTO`, which closes the link;
+the record keeps what reached the disk. FILE_END runs on a thread while
+the connection's thread sends a CONTINUE in state `writing` every 2 s:
+the identity of the parts, read through the descriptors the receiver
+wrote (`/dev/fd`), with the files that held their names already, must
+be the one sent, else the parts and the record are removed. A name that
+appeared in another `model_dirs` entry during the push is refused and
+the parts kept. Each part then takes its name with a hard link of the
+part name itself, never what a link there points to, which fails on a
+name that exists; on a volume without hard links, `renameatx_np` with
+`RENAME_EXCL`. The name must then be the file the receiver wrote, by
+`fstat`, else it is removed and the push refused; a name that appeared
+during the push is refused and the part kept.
 
 A follower looks a LOAD's file up in the push folder first
 (`segment_dirs`), so a pushed file serves the next split. When a Mac
