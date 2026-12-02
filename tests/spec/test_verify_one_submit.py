@@ -272,7 +272,9 @@ def _behind_run(monkeypatch, behind, floor, sampled, real, clear=None):
     stock buffers. ``real`` is cb_phase.one_buffer as imported, which the
     run wraps to note the caps each one-buffer submit of the draft ran
     under. ``clear`` (a bool) clears the cache every 8 tokens, in the next
-    round with its work in flight (True) or at the round's end, and notes
+    round with its work in flight (True) or at the round's end, starts the
+    rounds with the clear a served prompt's last chunk leaves for the GPU's
+    next work (gmlx.gen.deferred_clear) pending, and notes
     each round's clear booking and each clear in order: ("book", due, held,
     the cache bytes with the GPU idle) and ("end", held after) around a
     booking, ("clear", the cache bytes before it) for a clear. Returns the
@@ -334,10 +336,15 @@ def _behind_run(monkeypatch, behind, floor, sampled, real, clear=None):
     cache = lm.make_cache()
     mx.random.seed(17)
     submits = vs._state["submits"]
-    toks = list(sp.stream_speculative(
+    it = sp.stream_speculative(
         target, drafter, prompt, prompt_cache=cache, max_tokens=N_GEN,
         sampler=_sampler() if sampled else None, draft_block_size=BLOCK,
-        prefill_chunk=PREFILL_CHUNK))
+        prefill_chunk=PREFILL_CHUNK)
+    toks = [next(it)]                           # the prefill's token
+    if clear is not None:
+        monkeypatch.setattr(dc, "_ENABLED", True)
+        dc.at_chunk_end()
+    toks.extend(it)
     assert vs._state["submits"] > submits      # the verify went in one
     states = [np.array(a.astype(mx.float32))
               for _, a in tree_flatten([c.state for c in cache])
@@ -408,7 +415,8 @@ def test_a_clear_in_flight_keeps_the_count_and_the_cache_bound(
     """GMLX_SPEC_CLEAR_IN_FLIGHT: a clear booked at a round's end runs in
     the next round with that round's work on the GPU (before the block
     drafted behind the verify, in the stock buffers or as one buffer), or at
-    the end of the request. The same rounds book a clear as with the clear
+    the end of the request; the first round's, which settles the clear the
+    prefill left, too. The same rounds book a clear as with the clear
     at the round's end, the run clears as often, tokens and cache states are
     the same, and the allocator's cache never holds more than its peak with
     the clear at the round's end plus one round's working set."""
@@ -429,6 +437,10 @@ def test_a_clear_in_flight_keeps_the_count_and_the_cache_bound(
         assert x.shape == y.shape and np.array_equal(x, y)
     pre, a = _clear_rounds(at_end)
     pre2, b = _clear_rounds(in_flight)
+    # The first round settles the clear the prefill left: inside its booking
+    # at the round's end, held for the second round in flight.
+    assert a[0]["due"] and a[0]["inside"] == 1 and not a[0]["out"]
+    assert b[0]["due"] and b[0]["out"] and not b[0]["inside"]
     assert [r["due"] for r in b] == [r["due"] for r in a]
     assert sum(r["due"] for r in a) >= 2
     assert pre2 == pre

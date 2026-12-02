@@ -8,6 +8,11 @@ first decode round (the last chunk), while the GPU runs what was submitted.
 The buffers are held for those few milliseconds more and no longer.
 
 ``GMLX_SPEC_CLEAR_AFTER_SUBMIT=0`` clears at the chunk's end.
+
+A finished speculative batch's release may also hold its clear for the end
+of the serve step (``GMLX_SPEC_CLEAR_IN_FLIGHT``, gmlx.spec.admission), so
+the step's responses go out first. A prefill in the same step runs it
+before it allocates.
 """
 import mlx.core as mx
 
@@ -15,6 +20,8 @@ from gmlx.envflags import env_bool
 
 _ENABLED = None
 _pending = False
+# A release clear held for the end of the serve step.
+_step_end = False
 
 
 def enabled() -> bool:
@@ -59,3 +66,26 @@ def run() -> None:
     """Run a deferred clear, if one is waiting."""
     if _pending:
         clear_now()
+
+
+def hold_to_step_end() -> bool:
+    """Hold a clear for the end of the serve step. False where one is
+    held already."""
+    global _step_end
+    if _step_end:
+        return False
+    _step_end = True
+    return True
+
+
+def step_end_held() -> bool:
+    return _step_end
+
+
+def run_step_end() -> None:
+    """Run the clear held for the end of the serve step, if one is."""
+    global _step_end
+    if _step_end:
+        _step_end = False
+        mx.clear_cache()
+        settled()

@@ -3722,6 +3722,13 @@ class BatchGenerator:
         if len(self._generation_batch) >= self.completion_batch_size:
             return prompt_responses, generation_responses
 
+        if self._prompt_batch is not None or self._unprocessed_sequences:
+            # gmlx: a release clear held for the step's end
+            # (GMLX_SPEC_CLEAR_IN_FLIGHT) runs before a prefill allocates.
+            from gmlx.gen import deferred_clear as _deferred_clear
+
+            _deferred_clear.run_step_end()
+
         try:
             return self._prefill_arm(prompt_responses, generation_responses)
         except BaseException as e:

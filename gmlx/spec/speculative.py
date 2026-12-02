@@ -329,21 +329,23 @@ _CLEAR_TOKENS = 256
 # round's end, where the GPU has only the next block left to run: before
 # the next block drafted behind the verify when that block goes in the
 # stock buffers (the host then waits in MLX's hold for the verify), else
-# before the round's one sync. The count is the same: a clear booked at a
-# round's end runs in the next round, or at the end of the request. A clear
-# frees only cached buffers: MLX holds each buffer the work in flight uses
-# in its command buffer until that completes. 0 clears at the round's end.
+# before the round's one sync. The first round's, which settles the clear
+# the last prefill chunk left for the GPU's next work, runs in the second
+# round the same way. The count is the same: a clear booked at a round's
+# end runs in the next round, or at the end of the request. A clear frees
+# only cached buffers: MLX holds each buffer the work in flight uses in its
+# command buffer until that completes. 0 clears at the round's end. The
+# serve's release of a finished speculative batch reads it too
+# (gmlx.spec.admission).
 _CLEAR_IN_FLIGHT = env_bool("GMLX_SPEC_CLEAR_IN_FLIGHT", False)
 
 
 def _book_clear(held: bool, due: bool) -> bool:
     """The token-count clear at a round's end. A clear the last round held
     for this round's work in flight runs here when this round had none. A
-    due clear is held for the next round (GMLX_SPEC_CLEAR_IN_FLIGHT),
-    unless it settles the last prefill chunk's. Returns whether one is
-    held."""
-    if held or (due and not (_CLEAR_IN_FLIGHT
-                             and not deferred_clear.pending())):
+    due clear is held for the next round (GMLX_SPEC_CLEAR_IN_FLIGHT).
+    Returns whether one is held."""
+    if held or (due and not _CLEAR_IN_FLIGHT):
         deferred_clear.clear_now()
         return False
     return due
@@ -1843,7 +1845,8 @@ def _owned_decode_rounds(
         _pre_parts.clear()
     _prev_end = time.perf_counter()
     # The last prefill chunk's clear, when it was left for the GPU's next
-    # work, runs at the first round's end.
+    # work, runs at the first round's end (in the second round with
+    # GMLX_SPEC_CLEAR_IN_FLIGHT).
     _last_clear = (emitted - _CLEAR_TOKENS if deferred_clear.pending()
                    else emitted)
     _clear_held = False

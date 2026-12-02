@@ -721,3 +721,78 @@ def test_a_batch_that_starts_its_own_rounds_sends_its_first_token_at_once(
     _, responses = gen._prefill_arm([], [done])
     assert [(r.uid, r.token) for r in responses] == [(9, 7)] + sent
     assert gen._generation_batch is batch and batch._sent_first == bool(sent)
+
+
+@pytest.mark.parametrize("in_flight", [False, True])
+def test_the_release_clear_waits_for_the_steps_responses(monkeypatch,
+                                                          in_flight):
+    # GMLX_SPEC_CLEAR_IN_FLIGHT: a batch that finishes in a serve step
+    # leaves its allocator clear for the step's end. The step's responses,
+    # the final token among them, are queued first, and the clear runs
+    # ahead of the request's close and store queued there before it. Off,
+    # the release clears before the final token is queued.
+    import importlib
+    from types import SimpleNamespace
+
+    import gmlx.spec.speculative as sp
+    from gmlx._vendor.mlx_vlm.generate import ar
+    from gmlx.gen import deferred_clear
+
+    gen_mod = importlib.import_module("gmlx._vendor.mlx_vlm.server.generation")
+    install_continuous_batch_admission()
+    monkeypatch.setattr(sp, "_CLEAR_IN_FLIGHT", in_flight)
+    monkeypatch.delenv("GMLX_SPEC_KEEP_BUFFERS", raising=False)
+    monkeypatch.setattr(gen_mod, "_FIRST_YIELD_S", 0.0)
+    order = []
+    monkeypatch.setattr(mx, "clear_cache", lambda: order.append("clear"))
+
+    def fake_rounds(model, draft_model, prompt_cache, hidden, **kw):
+        yield [11], None
+        yield [12], None
+
+    monkeypatch.setattr(ar, "run_speculative_server_rounds", fake_rounds)
+    batch = _make_batch(ar, max_tokens=3)
+    batch.next()                                # first token
+    batch.next()                                # 11
+
+    def body(self, batch_gen, active, gen_kwargs=None):
+        sp.step_end_queue().append(lambda: order.append("store"))
+        order.extend((r.token, r.finish_reason) for r in batch.next())
+
+    monkeypatch.setattr(gen_mod.ResponseGenerator, "_step_body", body)
+    gen_mod.ResponseGenerator._step(SimpleNamespace(), None, {})
+    assert getattr(batch, _RELEASED_FLAG, False)
+    final = (12, "length")
+    assert order == ([final, "clear", "store"] if in_flight
+                     else ["clear", final, "store"])
+    assert not deferred_clear.step_end_held()
+
+
+@pytest.mark.parametrize("prefill", [False, True])
+def test_a_prefill_runs_the_release_clear_before_it_allocates(monkeypatch,
+                                                               prefill):
+    # A release clear held for the step's end runs before a prefill in the
+    # same step, which then allocates into a cleared cache as before. With
+    # nothing to prefill it waits for the step's end.
+    from types import SimpleNamespace
+
+    from gmlx._vendor.mlx_vlm.generate import ar
+    from gmlx.gen import deferred_clear
+
+    order = []
+    monkeypatch.setattr(mx, "clear_cache", lambda: order.append("clear"))
+    gen = object.__new__(ar.BatchGenerator)
+    gen._generation_batch = []
+    gen.completion_batch_size = 4
+    gen._prompt_batch = SimpleNamespace() if prefill else None
+    gen._unprocessed_sequences = []
+    gen._prefill_arm = lambda p, g: (order.append("prefill"), (p, g))[1]
+    assert deferred_clear.hold_to_step_end()
+    try:
+        gen._next_after_decode(False, False, [])
+    finally:
+        held = deferred_clear.step_end_held()
+        deferred_clear.run_step_end()
+    assert order[:2] == (["clear", "prefill"] if prefill
+                         else ["prefill", "clear"])
+    assert held is not prefill
