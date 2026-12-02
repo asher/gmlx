@@ -190,6 +190,8 @@ def test_an_async_checkpoint_store_runs_before_the_chunk_wait(
     import gmlx.spec.mtp_prefill as mtp_prefill
 
     monkeypatch.setattr(mtp_prefill, "_CKPT_ASYNC", on)
+    # Off, the chunk waits as one that ends at a checkpoint does.
+    monkeypatch.setattr(mtp_prefill, "_QUIET_CHUNKS", False)
     order = []
 
     @contextmanager
@@ -218,6 +220,43 @@ def test_an_async_checkpoint_store_runs_before_the_chunk_wait(
     assert order[at:at + len(want)] == want
     if on:
         assert "eval" not in order[at + len(want):]
+
+
+@pytest.mark.parametrize("quiet,checkpoint,want", [
+    (True, None, "submit"), (False, None, "eval"), (True, 2, "eval")])
+def test_a_chunk_nothing_reads_back_goes_without_a_wait(
+        ar, monkeypatch, quiet, checkpoint, want):
+    # A chunk with prompt columns after it, no checkpoint at its end and no
+    # row ending in it is submitted as the stock prompt step submits it, so
+    # the host builds the next chunk while the GPU runs this one. A chunk
+    # that ends at a checkpoint still waits for its forward before the
+    # store, and GMLX_SPEC_QUIET_CHUNKS=0 makes every chunk wait.
+    import gmlx.spec.mtp_prefill as mtp_prefill
+
+    monkeypatch.setattr(mtp_prefill, "_CKPT_ASYNC", False)
+    monkeypatch.setattr(mtp_prefill, "_QUIET_CHUNKS", quiet)
+    monkeypatch.setenv("PREFILL_STEP_SIZE", "4")
+    monkeypatch.setenv("GMLX_PREFILL_MIN_TAIL", "0")
+    order = []
+    real_eval, real_submit = mx.eval, mx.async_eval
+    monkeypatch.setattr(
+        mx, "eval", lambda *a, **k: order.append("eval") or real_eval(*a, **k))
+    monkeypatch.setattr(
+        mx, "async_eval",
+        lambda *a, **k: order.append("submit") or real_submit(*a, **k))
+    rows = [list(range(1, 9))]
+    batch = ar.PromptProcessingBatch(
+        _Model(), [0], rows, [4], _embeds(rows, 8), {},
+        warm_cache=[BatchKVCache(left_padding=[0])],
+        apc_coordinator=_Coordinator(), suffix_lens=[8],
+        draft_model=object(), draft_kind="mtp")
+    batch._next_apc_checkpoint_column = lambda: checkpoint
+    batch._store_apc_exact_checkpoints = lambda: order.append("store")
+    assert batch.prompt_step() == (checkpoint or 4)
+    at = order.index("store")
+    assert order[at - 1] == want
+    if want == "submit":
+        assert "eval" not in order
 
 
 def test_mrope_position_ids_slice_on_the_sequence_axis(ar, monkeypatch):

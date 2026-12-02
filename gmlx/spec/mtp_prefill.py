@@ -117,6 +117,10 @@ _L0_AFTER_FIRST = env_bool("GMLX_SPEC_L0_AFTER_FIRST", True)
 # them. Off: it runs after that wait and waits for its copies.
 _CKPT_ASYNC = env_bool("GMLX_SPEC_CKPT_ASYNC", False)
 
+# GMLX_SPEC_QUIET_CHUNKS=0: every prefill chunk waits for its forward, as
+# before quiet chunks were submitted without a wait.
+_QUIET_CHUNKS = env_bool("GMLX_SPEC_QUIET_CHUNKS", True)
+
 
 def _last_in_chunk_ok(batch) -> bool:
     """Whether this prompt batch's last chunk may run the last token: one
@@ -943,12 +947,21 @@ def install_full_prompt_mtp_prefill() -> None:
         # its copies queue behind this chunk's forward, and the host builds
         # them while the GPU runs the forward's tail. The hidden the drafter
         # reads is submitted first, so its build is not left to that wait.
+        # A chunk that ends at no checkpoint, runs neither the prompt's last
+        # column nor a row's end and streams no seed has nothing read back
+        # before the next chunk: it is submitted as the stock prompt step
+        # submits, so the host builds the next chunk while the GPU runs it.
+        quiet = not (last_in or finished or streamed
+                     or (checkpoint_col is not None
+                         and start + nb >= checkpoint_col))
         if _CKPT_ASYNC:
             from gmlx.serve.cb_phase import one_buffer
             with one_buffer():
                 mx.async_eval([chunk_hidden] + last_arrays
                               + [self._finished_prompt_logits[i]
                                  for i in finished])
+        elif quiet and _QUIET_CHUNKS:
+            mx.async_eval([c.state for c in self.prompt_cache] + [chunk_hidden])
         else:
             mx.eval([c.state for c in self.prompt_cache] + [chunk_hidden]
                     + last_arrays
