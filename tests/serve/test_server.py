@@ -1453,6 +1453,72 @@ def test_sync_drops_the_mark_of_a_moe_that_its_table_brings_under(
         "    speculative: auto\n")
 
 
+@pytest.mark.parametrize("held", [
+    "", "    draft_gguf: {mine}\n", "    speculative: false\n"])
+def test_sync_add_companions_gives_a_quant_the_drafter_its_load_finds(
+        monkeypatch, tmp_path, capsys, held):
+    """A Flash-Next quant in its own folder, configured before a scan of
+    that folder paired the NextN sidecar in the repo's MTP/: sync-models
+    --add-companions over the folder adds the drafter `gmlx run` on the
+    quant drafts with. Without the flag the plan names it in a hint and
+    writes nothing. A drafter key, or speculative: false, keeps the entry
+    as it is."""
+    import numpy as np
+    from gguf import GGUFWriter
+
+    from gmlx.config import env_for, load_config, resolve_model
+
+    def gguf(path, kv, tensors):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        w = GGUFWriter(str(path), "qwen4exp")
+        for key, value in kv.items():
+            w.add_uint32(f"qwen4exp.{key}", value)
+        for name in tensors:
+            w.add_tensor(name, np.zeros(64, dtype=np.float32))
+        w.write_header_to_file()
+        w.write_kv_data_to_file()
+        w.write_tensors_to_file()
+        w.close()
+        return str(path)
+
+    def sidecar(path):
+        return gguf(path, {"block_count": 3, "embedding_length": 4096,
+                           "nextn_predict_layers": 1}, ("blk.2.nextn.eh_proj.weight",))
+
+    monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / "xdg"))
+    repo = tmp_path / "unsloth__Qwen3.8-Flash-Next-GGUF"
+    quant = repo / "UD-IQ4_XS"
+    gguf(quant / "Qwen3.8-Flash-Next-UD-IQ4_XS.gguf",
+         {"block_count": 2, "embedding_length": 4096},
+         ("token_embd.weight", "blk.0.attn_q.weight"))
+    mtp = sidecar(repo / "MTP" / "mtp-Qwen3.8-Flash-Next-Q4_K_M.gguf")
+    mine = sidecar(tmp_path / "mine" / "my-drafter.gguf")
+    cfg_path = tmp_path / "cfg.yaml"
+    cfg_path.write_text(f"server:\n  model_dirs:\n    - {quant}\nmodels:\n  fn:\n"
+                        f"    path: Qwen3.8-Flash-Next-UD-IQ4_XS.gguf\n"
+                        + held.format(mine=mine))
+    before = cfg_path.read_text()
+    assert srv._cmd_sync(["--config", str(cfg_path), "--no-reload"]) == 0
+    out = capsys.readouterr().out
+    assert "already in sync" in out
+    assert out.count(f"  hint:    fn  (drafter {mtp} pairs with it; "
+                     "--add-companions adds it)") == (0 if held else 1)
+    assert cfg_path.read_text() == before
+    assert srv._cmd_sync(["--config", str(cfg_path), "--add-companions",
+                          "--no-reload"]) == 0
+    out = capsys.readouterr().out
+    if held:
+        assert "already in sync" in out and "hint:" not in out
+        assert cfg_path.read_text() == before
+        return
+    assert f"  update:  fn  (draft_gguf: {mtp})" in out
+    cfg = load_config(str(cfg_path))
+    assert (cfg.models["fn"].draft_gguf, cfg.models["fn"].speculative_auto) == (
+        mtp, True)
+    env = env_for(resolve_model("fn", cfg))
+    assert (env["MLX_VLM_GGUF_SPECULATIVE"], env["MLX_VLM_GGUF_DRAFT"]) == ("1", mtp)
+
+
 @pytest.mark.parametrize("marked,whole,keep_table", [
     (True, False, False), (False, False, False), (True, True, False),
     (True, True, True)])

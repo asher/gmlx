@@ -80,6 +80,12 @@ adhere to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   without speculative decoding. Run and chat exited, and serve loaded it twice.
 - `--speculative` or `--native-mtp` on DeepSeek-V4 with no companion drafter
   refuses at once, where it first read the whole file or built the whole VLM.
+- `gmlx serve` and `sync-models --add-companions` give a model the drafter
+  `gmlx run` finds outside the scanned folder, where serve ran the model plain.
+- Hugging Face cache configs name each GGUF by `hf:` ref, where a model in a
+  subfolder never loaded and sync-models removed it, and a prune lost its drafter.
+- `gmlx validate` and a `discover` scan take a `qwen4exp-mtp` drafter GGUF as
+  a drafter, where they called its arch unsupported.
 
 ## [0.5.8] - 2026-11-25
 
