@@ -1813,6 +1813,7 @@ gmlx cluster pair K7QD2MX9PT       # on the second Mac
 gmlx cluster status
 gmlx cluster remove studio
 gmlx cluster plan big
+gmlx cluster bench big --save-profile
 ```
 
 `pair` without a code prints a code, offers this Mac on the Thunderbolt
@@ -1864,6 +1865,28 @@ for its room and reads only the GGUF's header.
 | `--cuts 40,62` | The plan's | Pin the layer each Mac after the first starts at, and plan a split even when the model fits here. |
 | `--json` | Off | Emit JSON. |
 | `--config FILE` | The first default location | Read the cluster block and the model from this config. |
+
+`bench MODEL` measures a split model on the server running on this Mac,
+as [Tune a split](cluster.md#tune-a-split) describes. Each arm pins a
+placement through `POST /v1/cluster/pin`, which reloads the model, then
+sends a warm request and the timed ones. It prints each arm's time to the
+first token, prefill and decode rates, and puts back the pin the model
+had. Run it while nothing else uses the model.
+
+| Flag | Default | Meaning |
+|------|---------|---------|
+| `MODEL`, positional | None | A model id of the running server's config. |
+| `--sweep cuts\|prefill-step` | `cuts` | `cuts`: one arm per cut list. `prefill-step`: one arm per prompt length of `--steps`, at one placement. |
+| `--cuts LIST` | The planner's cut and up to 5 more that fit | The cuts of one arm, such as `40` or `30,60`. Repeat the flag for more arms. With `--sweep prefill-step`, the one placement every arm runs at. |
+| `--steps LIST` | `256,512,1024,2048` | Each arm's prompt tokens, for `--sweep prefill-step`. A prompt up to [`prefill_step_size`](config.md#serverprefill_step_size) is one chunk. |
+| `--prompt-tokens N` | `512` | About how many tokens each prompt of a cut sweep has. |
+| `--max-tokens N` | `64` | Tokens each request generates. |
+| `--repeat N` | `3` | Timed requests per arm, and checks of each paired Mac's round trip. |
+| `--out FILE` | None | Write the results as JSON, with the top level of `bench/serve-bench.py`: `meta`, `config`, `models` and `results`. |
+| `--save-profile` | Off | Save the measured times as the model's profile, which the planner reads at its next load. |
+| `--url URL` | The running server, else the config's host and port | The server's base URL. |
+| `--api-key KEY` | `GMLX_API_KEY`, else the config's `server.api_key` | The server's API key. |
+| `--config FILE` | The first default location | Read the server's address and key from this config. |
 
 ## gmlx doctor
 

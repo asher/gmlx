@@ -307,6 +307,11 @@ def test_the_ledger_and_the_metrics_show_each_hops_stages(served, monkeypatch):
     (hop,) = split["hops"]
     assert hop["peer"] == "beta" and hop["prefill"]["count"] == 1
     assert hop["decode"]["count"] == 2 and hop["decode"]["rtt_us"]["p50"] > 0
+    # What the stages say of each Mac and the link, as a profile holds it.
+    measured = split["measured"]
+    assert set(measured["nodes"]) == {"alpha", "beta"}
+    assert measured["nodes"]["beta"]["decode_samples"] == 2
+    assert measured["links"]["beta"]["tcp"]["rtt_s"] > 0
     metrics = s.client.get("/v1/metrics", headers=AUTH).json()["server"]["cluster"]
     (msplit,) = metrics["splits"]
     assert msplit["hops"][0]["ledger"]["decode"]["count"] == 2

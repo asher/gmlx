@@ -17,7 +17,8 @@ every route but ``/health`` is:
   is refused before anything changes: 400 for cuts the model does not
   take, 409 for a model that a setting or its type keeps on one Mac.
 - ``GET /v1/cluster/ledger``: the stage ledger of each hop of each split
-  (``gmlx.cluster.ledger``).
+  (``gmlx.cluster.ledger``), and each split's Mac layer times and link
+  rates as a profile holds them (``measured``, ``gmlx.cluster.profile``).
 
 The ``cluster`` section of ``/v1/metrics`` is :func:`node_view`, present
 while the cluster runs.
@@ -95,12 +96,16 @@ def node_view(node) -> dict:
 
 
 def ledger_view(node) -> dict:
-    """The stage ledger of each hop of each split this Mac coordinates."""
+    """The stage ledger of each hop of each split this Mac coordinates,
+    and what it says of each Mac and link."""
+    from .profile import measure
+
     out = []
     for e in _entries(node):
         view = split_view(e, ledger=False)
         view["hops"] = [{"peer": str(h.peer), "start": h.start, "end": h.end,
                          **h.ledger.summary()} for h in e.split.hops]
+        view["measured"] = measure(e.split)
         out.append(view)
     return {"splits": out}
 

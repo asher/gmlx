@@ -16,7 +16,9 @@ times in microseconds on this Mac's monotonic clock and the follower's:
   receipt to the reply's send, so the frames' writing, reading and trip
   on the link both ways;
 - ``deserialize_us``: making arrays of the reply's tensors;
-- ``bytes_out`` and ``bytes_in``: the tensor bytes sent and received.
+- ``bytes_out`` and ``bytes_in``: the tensor bytes sent and received;
+- ``tokens``: the rows of the hidden state sent, the tokens of every
+  request in the forward.
 
 A :class:`HopLedger` keeps the last ``KEEP`` stages of each phase
 (``prefill`` and ``decode``) and gives their count, p50 and p95. With
@@ -60,17 +62,18 @@ class Stage:
     deserialize_us: float
     bytes_out: int
     bytes_in: int
+    tokens: int = 0
 
 
 FIELDS = tuple(f.name for f in fields(Stage))
 
 
 def stage_of(*, t0_ns: int, t_eval_ns: int, t_ser_ns: int, t_sent_ns: int, t_reply_ns: int,
-             t_done_ns: int, stats, bytes_out: int, bytes_in: int) -> Stage:
+             t_done_ns: int, stats, bytes_out: int, bytes_in: int, tokens: int = 0) -> Stage:
     """The stage of one hop from this Mac's clock at its start (``t0_ns``),
     after the evaluation, after the tensors are made, at the send, at the
-    reply and at the end, and the reply's stats block (None when the
-    follower sent none)."""
+    reply and at the end, the reply's stats block (None when the follower
+    sent none), and the rows of the hidden state sent."""
     rtt_ns = t_reply_ns - t_sent_ns
     if stats is not None:
         there_ns = max(0, int(stats.t_send_ns) - int(stats.t_recv_ns))
@@ -84,7 +87,7 @@ def stage_of(*, t0_ns: int, t_eval_ns: int, t_ser_ns: int, t_sent_ns: int, t_rep
                  follower_compute_us=compute_ns / 1e3,
                  wire_us=max(0, rtt_ns - there_ns) / 1e3,
                  deserialize_us=(t_done_ns - t_reply_ns) / 1e3,
-                 bytes_out=int(bytes_out), bytes_in=int(bytes_in))
+                 bytes_out=int(bytes_out), bytes_in=int(bytes_in), tokens=int(tokens))
 
 
 def percentile(values, q: float) -> float | None:
@@ -115,6 +118,11 @@ class HopLedger:
             self._stages[phase].append(stage)
             self._counts[phase] += 1
         _SINK.write(self, phase, stage)
+
+    def stages(self, phase: str) -> list:
+        """The kept stages of ``phase``, oldest first."""
+        with self._lock:
+            return list(self._stages.get(phase, ()))
 
     def summary(self) -> dict:
         """Per phase: ``count`` (every stage recorded), ``kept`` (the last

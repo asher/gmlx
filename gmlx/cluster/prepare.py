@@ -426,9 +426,11 @@ class Splits:
 
     def _plan_and_load(self, prep: Prepared, short: str | None, skipped: list) -> None:
         from . import placement
+        from . import profile as profiles
 
         peers = self._up(prep.pins, skipped)
         local = Offer(self.name, placement.local_room_bytes(), local=True, node_id=self.node_id)
+        saved = profiles.load(self.home, prep.identity)
         while True:
             links: dict = {}
             offers = [local]
@@ -438,7 +440,9 @@ class Splits:
                     links[peer.name], offer = got
                     offers.append(offer)
             plan = placement.plan_priced(prep.priced, offers, policy=prep.policy,
-                                         pins=prep.pins, short=short)
+                                         pins=prep.pins,
+                                         profile=profiles.planner_profile(saved, offers),
+                                         short=short)
             if plan.kind != KIND_SPLIT or not plan.fits:
                 _bye(links.values())
                 prep.declined = "; ".join(plan.reasons) or "no split fits"

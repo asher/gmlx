@@ -104,7 +104,9 @@ order:
 1. One Mac that fits the whole model: this Mac keeps the embedding, the
    output head and the fewest layers it may, and that Mac holds the rest.
 2. The fewest Macs.
-3. The most layers on this Mac.
+3. With a [profile](#tune-a-split) of the model, the least estimated
+   token time.
+4. The most layers on this Mac.
 
 The KV of each layer is priced at the model's context, or at `--ctx`, for
 one request at a time, or `--width`. A paired Mac whose server is not
@@ -115,6 +117,31 @@ models it holds that no request is using; a model there with
 pin the Macs and the cuts as a model's
 [`cluster`](config.md#modelscluster) key does, and plan a split even for
 a model that fits here.
+
+## Tune a split
+
+`gmlx cluster bench` measures a split model on the server running on
+this Mac, and saves what it measured as the model's profile:
+
+```sh
+gmlx cluster bench big --save-profile
+gmlx cluster bench big --cuts 30 --cuts 40 --out bench.json
+gmlx cluster bench big --sweep prefill-step --steps 512,1024,2048
+```
+
+Each arm pins a placement, reloads the model at it and times its
+requests. The bench prints each arm's time to the first token and its
+prefill and decode rates, then puts back the pin the model had. Run it
+while nothing else uses the model.
+
+With `--save-profile` it writes each Mac's layer times and each link's
+round trip and rate to the model's profile, in `profiles/` beside the
+pairing keys. The planner reads it at the model's next load, and
+`gmlx cluster plan` names it: a faster Mac gets more layers. A profile
+belongs to the GGUF's contents, so a renamed file keeps it. One that
+cannot be read is skipped with one line, and the plan is made without
+it. Delete the file to plan without it. Pins and `cluster: never` win
+over any profile.
 
 ## Versions
 
@@ -296,13 +323,16 @@ microseconds and bytes:
 | `wire_us` | The round trip less the other Mac's time from the request to the reply |
 | `deserialize_us` | The reply's tensors made into the hidden state |
 | `bytes_out`, `bytes_in` | The tensors sent and received |
+| `tokens` | The tokens the hidden state sent holds |
 
 The ledger gives the count of the forwards of each phase, and the p50
 and p95 of each field over the last 1024. The `cluster` section of
 [`/v1/metrics`](capacity.md#live-metrics) carries the same figures, which
 Prometheus reads as `gmlx_cluster_*` series. With
 [`GMLX_CLUSTER_LOG`](env-vars.md#server) set to a file path, each
-forward appends its stages to that file as a CSV row.
+forward appends its stages to that file as a CSV row. The ledger route
+also answers each split's `measured`: each Mac's layer times and each
+link's round trip and rate, as a [profile](#tune-a-split) holds them.
 
 ## Security
 

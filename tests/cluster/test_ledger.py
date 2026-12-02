@@ -146,6 +146,9 @@ def test_a_split_records_a_stage_per_forward_in_its_phase(make_node, gguf, no_lo
         # one at each decode step.
         assert pre["bytes_out"]["p50"] == 7 * dec["bytes_out"]["p50"] > 0
         assert pre["bytes_in"] == pre["bytes_out"] and dec["bytes_in"] == dec["bytes_out"]
+        # The tokens of the hidden state sent: the prompt's, then one.
+        assert (pre["tokens"]["p50"], dec["tokens"]["p95"]) == (7, 1)
+        assert [s.tokens for s in h.ledger.stages("decode")] == [1, 1]
         for phase in (pre, dec):
             assert phase["wire_us"]["p95"] <= phase["rtt_us"]["p95"]
             assert phase["follower_compute_us"]["p50"] > 0

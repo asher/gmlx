@@ -28,6 +28,8 @@ peer store.
 | `placement.py` | `plan_split` and `plan_for`: which Mac holds which layers, and why |
 | `prepare.py` | `Splits` and `Prepared`: a cold load's split from its settings check to its remote segments, the back-off of a Mac and the one-coordinator claim |
 | `cli.py` | `gmlx cluster`, and the status and plan documents its routes answer too |
+| `bench.py` | `gmlx cluster bench`: a client of the running server that pins each arm of a sweep and reads its ledger |
+| `profile.py` | Saved profiles: each Mac's layer times and each link's rate per model, what a split's ledgers measure, and what the planner reads |
 | `ledger.py` | `HopLedger` and `stage_of`: each hop's stage times, their p50 and p95 per phase, and the CSV of `GMLX_CLUSTER_LOG` |
 | `routes.py` | The cluster's routes on a serving Mac, and the `cluster` section of `/v1/metrics` |
 | `_testnode.py` | A cluster node in a process of its own, for tests |
@@ -682,12 +684,13 @@ block of each FORWARD reply carries `t_recv_ns`, `t_send_ns`,
 differences are used, so the two clocks need not agree. `wire_us` is
 `rtt_us` less `t_send_ns - t_recv_ns`. A request's first forward makes
 its caches with a `CACHE_MAKE` between the tensors and the send, which
-no field counts.
+no field counts. `tokens` is the rows of the hidden state sent, so a
+prefill stage's times read per token.
 
 The ledger keeps the last `KEEP` (1024) stages of each phase in a deque
 and counts every one; a phase other than `prefill` counts as `decode`.
 `summary()` gives the nearest-rank p50 and p95 of each field, from one
-tuple per kept stage. The sink
+tuple per kept stage, and `stages(phase)` the kept stages themselves. The sink
 of `GMLX_CLUSTER_LOG` opens the file at the first stage after the
 variable is set, writes the header to a new or empty file, flushes each
 row, and follows the variable when it changes or goes. A file that
@@ -1127,9 +1130,52 @@ prices a split coordinator's capacity table.
   that does not fit is returned with `fits` false and the Mac that is
   short.
 
+A coordinator plans with the saved profile of the GGUF it splits
+(`profile.load`, then `profile.planner_profile` of the offers), at each
+make and in `gmlx cluster plan` and the plan route, which name the
+profile they read.
+
 `tests/cluster/test_placement.py` covers each step of the order, unequal
 Macs both ways round, four Macs, legal cuts, pins, a profile, determinism
 over shuffled offers, pricing from a tiny GGUF, and `gmlx cluster plan`.
+
+## Profiles
+
+A profile is `profiles/<identity>.json` in the cluster folder, one per
+GGUF identity, written whole through a temporary file with sorted keys.
+`nodes` holds by Mac name its `node_id`, `chip`, `decode_layer_s`
+(seconds per layer per decode step), `prefill_layer_s` (seconds per layer
+per prefill token) and the stages each came from; `links` holds by Mac
+name and transport `rtt_s`, `bytes_per_s` and `samples`; `best` holds the
+arms a bench found fastest, which the planner does not read.
+
+- `load` returns None for a file that is missing, unreadable, of another
+  `version` or for another `identity`, and logs each such file once per
+  change. A field of the wrong kind is dropped; a time is a finite number
+  above zero.
+- `planner_profile` covers a Mac whose entry has a decode time and whose
+  `node_id` matches the offer's, or where either side names none. A Mac
+  the profile does not cover leaves the plan without times
+  (`_Pricer.times` is None), so the plan is made as without a profile.
+  Each peer's hop is its link's `rtt_s`.
+- `measure(split)` reads the hops' ledgers: a follower's time is its
+  replies' `follower_compute_us`, this Mac's the first hop's `local_us`
+  over the layers before it, which also holds the embedding and, in
+  decode, any of the last step's head still running. A decode time is
+  per step; a prefill time is per token. A link's `rtt_s` is the median
+  decode `wire_us`, and its rate the prefill bytes over the wire time
+  past it. `GET /v1/cluster/ledger` answers it as each split's
+  `measured`.
+- `gmlx cluster bench` is a client of the server on this Mac. Each arm
+  is pinned through the pin route, run with a warm request and the timed
+  ones, each prompt led by a nonce so no prefix cache holds it, and read
+  from the ledger route; the pin the model had is put back at the end.
+  `--save-profile` writes the median over the arms, and refuses a server
+  whose node id is not this Mac's. Its JSON has the top level of
+  `bench/serve-bench.py`.
+
+`tests/cluster/test_profile.py` and `tests/cluster/test_cluster_bench.py`
+cover them.
 
 ## Pool integration
 

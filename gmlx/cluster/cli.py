@@ -1,4 +1,5 @@
-"""``gmlx cluster``: pair Macs, show them, remove them, and plan a split."""
+"""``gmlx cluster``: pair Macs, show them, remove them, plan a split and
+measure one."""
 from __future__ import annotations
 
 import argparse
@@ -8,12 +9,13 @@ import time
 
 from gmlx.textfmt import plural_s as _s
 
-ACTIONS = ("status", "pair", "remove", "plan")
+ACTIONS = ("status", "pair", "remove", "plan", "bench")
 _ACTION_DESC = {
     "status": "show this Mac's cluster settings and its paired Macs",
     "pair": "print a pairing code, or pair with the Mac that printed one",
     "remove": "forget a paired Mac",
     "plan": "show which layers of a model go to which Mac, and why",
+    "bench": "measure a split model on the running server, and save its profile",
 }
 
 
@@ -663,10 +665,13 @@ def check_pinned_nodes(pins, me: str, peers) -> list:
 def plan_doc(model: str, path: str, setting, ccfg, home, *, ctx=None, width=None,
              nodes=None, cuts=None, flags=("--nodes", "--cuts")) -> dict:
     """The plan of the GGUF at ``path`` (named ``model``), with its facts,
-    the state of each paired Mac it reached and the Macs it left out.
+    its identity, the saved profile it read (``gmlx.cluster.profile``), the
+    state of each paired Mac it reached and the Macs it left out.
     Raises PinError for a malformed pin, and ClusterError, PairingError or
     ValueError when the model cannot be planned."""
     from . import placement
+    from . import profile as profiles
+    from .identity import gguf_identity
 
     pins, forced = plan_pins(nodes, cuts, setting, flags=flags)
     policy = forced or (setting.split if setting is not None and setting.split else
@@ -687,10 +692,16 @@ def plan_doc(model: str, path: str, setting, ccfg, home, *, ctx=None, width=None
                            (f"down ({r['detail']})" if not r["up"] else "it reports no RAM"))
         else:
             offers.append(offer)
+    try:
+        identity = gguf_identity(path)
+    except (OSError, ValueError):
+        identity = None
+    saved = profiles.load(home, identity)
     plan, facts = placement.plan_for(path, offers, ctx=ctx, width=width, policy=policy,
-                                     pins=pins)
-    return {"model": model, **facts, "path": path, "policy": policy, "plan": plan.to_json(),
-            "peers": rows, "skipped": skipped}
+                                     pins=pins, profile=profiles.planner_profile(saved, offers))
+    return {"model": model, **facts, "path": path, "identity": identity,
+            "profile": str(profiles.path_for(home, identity)) if saved else None,
+            "policy": policy, "plan": plan.to_json(), "peers": rows, "skipped": skipped}
 
 
 def _print_plan(doc: dict) -> None:
@@ -716,6 +727,8 @@ def _print_plan(doc: dict) -> None:
               f"of {room}")
     if plan["est_token_s"] is not None:
         print(f"estimated token time {plan['est_token_s'] * 1e3:.1f} ms")
+    if doc.get("profile"):
+        print(f"profile {doc['profile']}")
     print("why:")
     for line in doc["skipped"] + plan["reasons"]:
         print(f"  - {line}")
@@ -773,7 +786,144 @@ def _cmd_plan(argv, prog: str) -> int:
     return 0
 
 
-HANDLERS = {"status": _cmd_status, "pair": _cmd_pair, "remove": _cmd_remove, "plan": _cmd_plan}
+# bench
+
+def _rising(text: str, flag: str) -> tuple:
+    """A comma-separated list of positive rising layer or token counts."""
+    try:
+        vals = tuple(int(t) for t in _csv(text))
+    except ValueError:
+        raise PinError(f"{flag}: expected numbers, got {text!r}") from None
+    if not vals or any(v <= 0 for v in vals) or any(b <= a for a, b in zip(vals, vals[1:])):
+        raise PinError(f"{flag}: expected positive rising numbers, got {text!r}")
+    return vals
+
+
+def _server(a, cfg) -> tuple[str, str | None]:
+    """The base URL and API key of the server the bench measures."""
+    import os
+
+    key = a.api_key or os.environ.get("GMLX_API_KEY") or getattr(cfg, "api_key", None)
+    if a.url:
+        root = a.url.rstrip("/")
+        return (root[:-len("/v1")] if root.endswith("/v1") else root), key
+    if cfg is not None and a.config:
+        host, port = cfg.host, cfg.port
+    else:
+        from gmlx.serve import lifecycle
+
+        host, port = lifecycle.auto_target(None, None)
+    host = "127.0.0.1" if host in ("", "0.0.0.0", "::") else host
+    return f"http://{f'[{host}]' if ':' in host else host}:{port}", key
+
+
+def _print_bench(doc: dict) -> None:
+    rows = [("arm", "TTFT s", "prefill tok/s", "decode tok/s")]
+    for key, r in doc["results"].items():
+        def med(field, fmt):
+            v = r[field]["median"]
+            return "-" if v is None else format(v, fmt)
+        rows.append((key, med("ttft_s", ".3f"), med("prefill_tok_s", ".1f"),
+                     med("decode_tok_s", ".1f")))
+    widths = [max(len(row[i]) for row in rows) for i in range(4)]
+    for row in rows:
+        print("  ".join(c.ljust(w) for c, w in zip(row, widths)).rstrip())
+    for key, r in doc["results"].items():
+        if r.get("error"):
+            print(f"{key}: {r['error']}")
+    for s in doc["meta"]["skipped"]:
+        print(f"left out {s['cuts']}: {s['why']}")
+    for name, best in doc["meta"]["best"].items():
+        print(f"best {name}: {best['arm']}")
+    if doc["meta"]["profile"]:
+        print(f"profile {doc['meta']['profile']}")
+
+
+def _cmd_bench(argv, prog: str) -> int:
+    from .bench import DEFAULT_STEPS, SWEEPS
+
+    ap = argparse.ArgumentParser(prog=prog, description=_ACTION_DESC["bench"] + ".")
+    ap.add_argument("model", metavar="MODEL", help="A model id of the running server's config.")
+    ap.add_argument("--sweep", choices=SWEEPS, default="cuts",
+                    help="cuts: one arm per cut list; prefill-step: one arm per prompt length "
+                         "of --steps, at one placement (default: cuts).")
+    ap.add_argument("--cuts", action="append", default=None, metavar="LIST",
+                    help="The cuts of one arm, such as 40 or 30,60; repeat the flag for more "
+                         "arms. Default: the planner's cut and up to 5 more that fit, over "
+                         "this Mac and one paired Mac. With --sweep prefill-step, the "
+                         "placement each step runs at.")
+    ap.add_argument("--steps", default=None, metavar="LIST",
+                    help="The prompt tokens of each arm of --sweep prefill-step (default: "
+                         f"{','.join(map(str, DEFAULT_STEPS))}). A prompt no longer than the "
+                         "server's prefill_step_size is one prefill chunk.")
+    ap.add_argument("--prompt-tokens", type=int, default=512, metavar="N",
+                    help="About how many tokens each prompt of a cut sweep has (default: 512).")
+    ap.add_argument("--max-tokens", type=int, default=64, metavar="N",
+                    help="Tokens each request generates (default: 64).")
+    ap.add_argument("--repeat", type=int, default=3, metavar="N",
+                    help="Timed requests per arm, and status checks for the round trips "
+                         "(default: 3).")
+    ap.add_argument("--out", default=None, metavar="FILE",
+                    help="Write the results to FILE as JSON.")
+    ap.add_argument("--save-profile", action="store_true",
+                    help="Save the measured times as the model's profile, which the "
+                         "planner reads at its next load.")
+    ap.add_argument("--url", default=None, metavar="URL",
+                    help="The server's base URL (default: the running server, else the "
+                         "config's host and port).")
+    ap.add_argument("--api-key", default=None, metavar="KEY",
+                    help="The server's API key (default: GMLX_API_KEY, else the config's).")
+    _add_config(ap)
+    a = ap.parse_args(argv)
+    try:
+        cuts = tuple(_rising(c, "--cuts") for c in a.cuts or ())
+        steps = _rising(a.steps, "--steps") if a.steps is not None else ()
+        for flag, v in (("--prompt-tokens", a.prompt_tokens), ("--max-tokens", a.max_tokens),
+                        ("--repeat", a.repeat)):
+            if v < 1:
+                raise PinError(f"{flag}: expected a positive number, got {v}")
+        if a.sweep == "prefill-step" and len(cuts) > 1:
+            raise PinError("--sweep prefill-step runs at one placement: give --cuts once")
+    except PinError as e:
+        print(f"error: {e}", file=sys.stderr)
+        return 2
+    cfg, _ccfg = _settings(a.config)
+    from . import profile as profiles
+    from .bench import Api, BenchError, bench, profile_doc
+    from .identity import chip
+    from .pairing import ClusterHome, PairingError
+
+    root, key = _server(a, cfg)
+    api = Api(root, key)
+    try:
+        doc = bench(api, a.model, sweep=a.sweep, cuts=cuts, steps=steps,
+                    prompt_tokens=a.prompt_tokens, max_tokens=a.max_tokens, repeat=a.repeat,
+                    log=lambda line: print(line, file=sys.stderr))
+        if a.save_profile:
+            home = ClusterHome()
+            identity = doc["models"][0]["identity"]
+            if doc["meta"]["node_id"] != home.node_id():
+                raise BenchError(f"the server at {root} is another Mac, "
+                                 f"{doc['meta']['node']}; run the bench on the Mac that "
+                                 "serves to save its profile")
+            doc["meta"]["profile"] = str(profiles.save(home, identity,
+                                                       profile_doc(doc, chip=chip())))
+        if a.out:
+            import os
+
+            tmp = f"{a.out}.tmp"
+            with open(tmp, "w", encoding="utf-8") as f:
+                json.dump(doc, f, indent=2)
+            os.replace(tmp, a.out)
+    except (BenchError, PairingError, OSError, ValueError) as e:
+        print(f"error: {e}", file=sys.stderr)
+        return 1
+    _print_bench(doc)
+    return 0
+
+
+HANDLERS = {"status": _cmd_status, "pair": _cmd_pair, "remove": _cmd_remove, "plan": _cmd_plan,
+            "bench": _cmd_bench}
 
 
 def _print_help(prog: str) -> None:

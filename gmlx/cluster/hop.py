@@ -158,7 +158,8 @@ class Hop(SegmentRef):
             t0_ns=t0, t_eval_ns=t_eval, t_ser_ns=t_ser, t_sent_ns=t_sent, t_reply_ns=t_reply,
             t_done_ns=time.perf_counter_ns(), stats=reply.stats,
             bytes_out=sum(t.nbytes for t in tensors),
-            bytes_in=sum(t.nbytes for t in reply.tensors)))
+            bytes_in=sum(t.nbytes for t in reply.tensors),
+            tokens=h.size // max(1, h.shape[-1]) if h.ndim else 0))
         meta = reply.meta or {}
         if cache is not None:
             cache._note(meta)
