@@ -1695,6 +1695,7 @@ def _load_plain_dflash_drafter(
 _DFLASH2_ROW_FLOOR = {
     "qwen4_exp": 0.3,
     "hy_v4": 0.3,
+    "hy_v4_flash": 0.3,
 }
 
 

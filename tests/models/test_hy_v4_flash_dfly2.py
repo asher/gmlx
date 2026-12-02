@@ -644,7 +644,7 @@ def test_the_loader_builds_binds_and_drafts_from_a_dflash_gguf(tmp_path):
     assert lm.model.layer_tap == drafter._tap
     assert all(lm.model.layers[i].self_attn.keep_sel for i in READS)
     assert drafter.mtp_width_limit == 1
-    assert drafter.row_floor == _dflash2_row_floor("hy_v4_flash")
+    assert drafter.row_floor == _dflash2_row_floor("hy_v4_flash") > 0
 
     # The quantized kv_b splits as its dequantized rows.
     qt = gguf.GGMLQuantizationType.Q8_0
@@ -658,6 +658,9 @@ def test_the_loader_builds_binds_and_drafts_from_a_dflash_gguf(tmp_path):
     cache = lm.make_cache()
     _prefill(lm, _prompt(lm, 9), cache)
     drafter.reset(target)
+    # A random drafter's picks fall under any row floor: the cut is off so
+    # the whole block drafts.
+    drafter.row_floor = 0.0
     toks = drafter.draft_block(3, mx.zeros((1, args.hidden_size)), None,
                                BLOCK, None, greedy=True)
     assert toks.shape == (1, BLOCK - 1)
