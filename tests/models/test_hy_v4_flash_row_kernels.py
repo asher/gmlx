@@ -128,3 +128,41 @@ def test_router_logits_are_the_fp32_products(dtype, rows, monkeypatch):
     assert row_kernels.router_eligible(x, w, "GMLX_HY4_IDX_W_ROWS")
     monkeypatch.setenv("GMLX_HY4_IDX_W_ROWS", "0")
     assert not row_kernels.router_eligible(x, w, "GMLX_HY4_IDX_W_ROWS")
+
+
+def _ops_picked(sel, own, r):
+    B, L, _ = sel.shape
+    pos = (sel[..., None] * r + mx.arange(r)).reshape(B, L, -1)
+    seen = mx.broadcast_to(
+        (sel < own)[..., None], sel.shape + (r,)).reshape(B, L, -1)
+    return mx.where(seen, pos, -1).astype(mx.int32)
+
+
+@pytest.mark.parametrize("batch,length,picks", [
+    (1, 2, 511),     # a verify block at the released model's selection
+    (1, 8, 511),
+    (2, 5, 7),
+    (1, 300, 7),     # a prefill chunk
+])
+def test_picked_rows_are_the_ops_rows(batch, length, picks, monkeypatch):
+    if not _gpu():
+        pytest.skip("Metal row kernels unavailable")
+    r, offset = 4, 4093
+    rng = np.random.default_rng(length)
+    own = ((offset + np.arange(length)) // r).astype(np.int32)
+    # Picks on both sides of each row's group, its edge among them.
+    sel = rng.integers(0, own.max() + 3, (batch, length, picks))
+    sel[..., 0] = own - 1
+    sel[..., -1] = own
+    sel = mx.array(sel.astype(np.int32))
+    own = mx.array(own.reshape(1, length, 1))
+    assert row_kernels.picked_eligible(sel, own)
+    got = row_kernels.picked_rows(sel, own, r)
+    want = _ops_picked(sel, own, r)
+    assert got.shape == want.shape == (batch, length, picks * r)
+    assert got.dtype == mx.int32
+    np.testing.assert_array_equal(np.array(got), np.array(want))
+    assert not row_kernels.picked_eligible(sel.astype(mx.uint32), own)
+    monkeypatch.setenv("GMLX_HY4_PICKED_KERNEL", "0")
+    assert not row_kernels.picked_eligible(sel, own)
+

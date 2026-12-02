@@ -180,6 +180,28 @@ def _row_offsets(r: int) -> mx.array:
     return out
 
 
+@functools.lru_cache(maxsize=16)
+def _step_positions(offset: int, L: int, start: int, n: int, window: int,
+                    r: int, picks: bool):
+    """``(win_mask, own)`` of a call of ``L`` > 1 rows on the sparse decode
+    kernel from ``offset``: the mask [L, n] of the ``n`` cache rows from
+    position ``start`` each row reads, and with ``picks`` the pool group
+    of each row's own position [1, L, 1] (int32). They depend on the
+    call's offset and the layer's kind alone, so every layer of a kind in
+    a verify block shares one pair, built here on the host."""
+    q_pos = offset + np.arange(L, dtype=np.int64)
+    key_pos = start + np.arange(n, dtype=np.int64)
+    mask = key_pos[None, :] <= q_pos[:, None]
+    if window:
+        mask &= key_pos[None, :] >= (q_pos - window + 1)[:, None]
+    elif picks:
+        mask &= key_pos[None, :] >= (q_pos // r * r)[:, None]
+    own = None
+    if picks:
+        own = mx.array((q_pos // r).astype(np.int32).reshape(1, L, 1))
+    return mx.array(mask), own
+
+
 def _zero_values(B: int, L: int, dtype) -> mx.array:
     """What the value slot of a cache that stores keys alone takes: rows of
     zero width. ``root_values`` drops the write after each update."""
@@ -763,6 +785,7 @@ class HyV4FlashAttention(nn.Module):
     """
 
     keep_sel = False
+    _sinks_held = None
 
     def __init__(self, args: ModelArgs, layer_idx: int):
         super().__init__()
@@ -869,11 +892,13 @@ class HyV4FlashAttention(nn.Module):
                 and mx.default_device().type == mx.DeviceType.gpu
                 and env_bool("GMLX_HY4_SPARSE_KQ", True))
 
-    def _picked_rows(self, sel, q_pos, B: int, L: int):
+    def _picked_rows(self, sel, own, B: int, L: int):
         """Row list [B, L, select_k * kpool] of the picked pools that end
-        before each query's group; -1 for a pool the query cannot see."""
+        before each query's group ``own`` [1, L, 1]; -1 for a pool the
+        query cannot see."""
         r = self.kpool
-        own = (q_pos // r)[None, :, None]
+        if row_kernels.picked_eligible(sel, own):
+            return row_kernels.picked_rows(sel, own, r)
         pos = (sel[..., None] * r + mx.arange(r)).reshape(B, L, -1)
         seen = mx.broadcast_to(
             (sel < own)[..., None], sel.shape + (r,)).reshape(B, L, -1)
@@ -897,27 +922,21 @@ class HyV4FlashAttention(nn.Module):
         B, H, L, _ = q.shape
         rows = kv.shape[2]
         r = self.kpool
-        q_pos = offset + mx.arange(L)
         # Window rows every query may read, from the first query's bound.
-        low = None
         if self.window:
             start = max(0, offset + 1 - self.window)
-            low = q_pos - self.window + 1
         elif sel is not None:
             start = offset // r * r
-            low = q_pos // r * r
         else:
             start = 0
         # A cache that rolls may hold less than the window after a restore.
         start = max(start, base)
         lo = start - base
         win = kv[:, :, lo:] if lo else kv
-        win_mask = None
+        win_mask = own = None
         if L > 1:
-            key_pos = start + mx.arange(rows - lo)
-            win_mask = key_pos <= q_pos[:, None]
-            if low is not None:
-                win_mask = win_mask & (key_pos >= low[:, None])
+            win_mask, own = _step_positions(
+                offset, L, start, rows - lo, self.window, r, sel is not None)
         if sel is not None:
             pool = kv[:, 0]
             if L == 1:
@@ -925,13 +944,24 @@ class HyV4FlashAttention(nn.Module):
                 # picks, so every picked pool ends before its group.
                 idx = (sel[..., None] * r + _row_offsets(r)).reshape(B, 1, -1)
             else:
-                idx = self._picked_rows(sel, q_pos, B, L)
+                idx = self._picked_rows(sel, own, B, L)
             idx = idx.astype(mx.int32)
         else:
             pool = win[:, 0, :1]
             idx = _no_rows(B, L)
-        return kernel(q, win, pool, idx, self.scale, sinks=self.sinks,
-                      win_mask=win_mask, score_tail=64)
+        return kernel(q, win, pool, idx, self.scale,
+                      sinks=self._sinks_as(q.dtype), win_mask=win_mask,
+                      score_tail=64)
+
+    def _sinks_as(self, dtype) -> mx.array:
+        """The sinks in ``dtype``, the type the kernel casts them to, cast
+        once a weight load rather than once a call."""
+        held = self._sinks_held
+        if held is None or held[0] is not self.sinks or held[1].dtype != dtype:
+            held = (self.sinks, self.sinks.astype(dtype))
+            # Not a parameter: kept out of the module's own dict.
+            object.__setattr__(self, "_sinks_held", held)
+        return held[1]
 
     def _sparse_prefill_kq(self, q_nope, q_pe, kv, sel, offset: int):
         """The chunk on kq's sparse prefill kernel, which reads each
@@ -950,11 +980,11 @@ class HyV4FlashAttention(nn.Module):
         tail = (own * r + mx.arange(r - 1))
         tail = mx.broadcast_to(tail, (B, L, r - 1))
         idx = mx.concatenate(
-            [self._picked_rows(sel, q_pos, B, L),
+            [self._picked_rows(sel, own, B, L),
              mx.where(tail < q_pos[None, :, None], tail, -1)],
             axis=-1).astype(mx.int32)
         out = kernel(q, kv, kv[:, 0], idx, self.scale, 1,
-                     sinks=self.sinks, score_tail=64)
+                     sinks=self._sinks_as(q.dtype), score_tail=64)
         return self.unembed_out(out)
 
     def _sparse_prefill(self, q_nope, q_pe, latent, k_pe, sel, offset: int):

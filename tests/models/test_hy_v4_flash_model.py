@@ -8,6 +8,7 @@ import numpy as np
 import pytest
 from mlx.utils import tree_flatten
 
+import gmlx.models.hy_v4_flash.model as hf
 from gmlx.models.hy_v4_flash.model import (
     EngramHash,
     Model,
@@ -506,6 +507,69 @@ def test_the_selection_binds_past_the_key_budget():
     short = _logits(model, ids[:8], [8])
     assert mx.allclose(short, dense[:, :8], atol=1e-4, rtol=1e-4).item()
     assert mx.allclose(short, sparse[:, :8], atol=1e-4, rtol=1e-4).item()
+
+
+def _layer_positions(offset, L, start, n, window, r, picks):
+    """The window mask and pool groups as each layer built them."""
+    q_pos = offset + mx.arange(L)
+    key_pos = start + mx.arange(n)
+    mask = key_pos <= q_pos[:, None]
+    if window:
+        mask = mask & (key_pos >= (q_pos - window + 1)[:, None])
+    elif picks:
+        mask = mask & (key_pos >= (q_pos // r * r)[:, None])
+    own = (q_pos // r)[None, :, None] if picks else None
+    return mask, own
+
+
+@pytest.mark.parametrize("window,picks", [(512, False), (6, False),
+                                          (0, True), (0, False)])
+def test_a_verify_block_s_positions_are_each_layer_s(window, picks):
+    # One pair a call for every layer of a kind: the values each layer
+    # computed for itself, across window edges, pool group edges and a
+    # rolled cache's restore.
+    r = 4
+    for offset in (1, 3, 4, 7, 511, 512, 513, 1027, 16381):
+        for L in (2, 5, 8):
+            if window:
+                first = max(0, offset + 1 - window)
+            elif picks:
+                first = offset // r * r
+            else:
+                first = 0
+            for base in sorted({0, first, max(0, first - 3), first + 1}):
+                start = max(first, base)
+                n = offset + L - start
+                got = hf._step_positions(offset, L, start, n, window, r,
+                                         picks)
+                want = _layer_positions(offset, L, start, n, window, r, picks)
+                assert got[0].dtype == mx.bool_ and got[0].shape == (L, n)
+                np.testing.assert_array_equal(np.array(got[0]),
+                                              np.array(want[0]))
+                if picks:
+                    assert got[1].dtype == mx.int32
+                    np.testing.assert_array_equal(np.array(got[1]),
+                                                  np.array(want[1]))
+                else:
+                    assert got[1] is None
+
+
+def test_the_kernel_s_sinks_follow_a_weight_load():
+    model = _model()
+    attn = model.layers[0].self_attn
+    def bits(a):
+        return np.array(a.view(mx.uint16))
+
+    first = attn._sinks_as(mx.bfloat16)
+    np.testing.assert_array_equal(bits(first),
+                                  bits(attn.sinks.astype(mx.bfloat16)))
+    assert attn._sinks_as(mx.bfloat16) is first
+    model.load_weights([("model.layers.0.self_attn.sinks",
+                         attn.sinks + 1.0)], strict=False)
+    np.testing.assert_array_equal(bits(attn._sinks_as(mx.bfloat16)),
+                                  bits(attn.sinks.astype(mx.bfloat16)))
+    assert not any("_sinks_held" in k
+                   for k, _ in tree_flatten(model.parameters()))
 
 
 def test_sparse_keys_are_the_reference_set():

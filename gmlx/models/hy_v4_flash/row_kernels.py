@@ -10,6 +10,10 @@ one dispatch here. Both repeat the arithmetic of ``mx.fast.rms_norm`` and
 ``tests/models/test_hy_v4_flash_row_kernels.py`` holds them to that.
 
 ``GMLX_HY4_ROW_KERNEL=0`` restores the ops path.
+
+The router's logits and the row list of the indexer's picked pools have
+a kernel each too (``router_logits``, ``picked_rows``);
+``GMLX_HY4_PICKED_KERNEL=0`` restores the picked rows' ops.
 """
 
 import ctypes
@@ -294,6 +298,66 @@ def router_eligible(x: mx.array, weight: mx.array,
         and env_bool(switch, True)
         and _router_kernel() is not None
     )
+
+
+# The rows of the picked pools a call reads: thread per row, the pool's
+# first row plus the row's place in it, or -1 for a pool that ends at or
+# after the query's own group. One dispatch for the ops path's five
+# (multiply, add, compare, broadcast, select).
+_PICKED_ROWS = """
+        uint gid = thread_position_in_grid.x;
+        uint L = uint(sel_shape[1]);
+        uint K = uint(sel_shape[2]);
+        uint p = gid / R;
+        if (p >= uint(sel_shape[0]) * L * K) {
+            return;
+        }
+        int s = sel[p];
+        int l = int((p / K) % L);
+        out[gid] = s < own[l] ? s * R + int(gid % R) : -1;
+"""
+
+
+@functools.cache
+def _picked_kernel():
+    if mx.default_device() != mx.gpu or not mx.metal.is_available():
+        return None
+    return mx.fast.metal_kernel(
+        name="hy4_flash_picked_rows",
+        input_names=["sel", "own"],
+        output_names=["out"],
+        source=_PICKED_ROWS,
+        ensure_row_contiguous=True,
+    )
+
+
+def picked_eligible(sel: mx.array, own: mx.array) -> bool:
+    """int32 picks [B, L, K] and groups [1, L, 1] on the GPU."""
+    return (
+        sel.ndim == 3
+        and sel.dtype == mx.int32
+        and own.dtype == mx.int32
+        and own.size == sel.shape[1]
+        and mx.default_device() == mx.gpu
+        and env_bool("GMLX_HY4_PICKED_KERNEL", True)
+        and _picked_kernel() is not None
+    )
+
+
+def picked_rows(sel: mx.array, own: mx.array, r: int) -> mx.array:
+    """The rows [B, L, K * r] of the pools ``sel`` [B, L, K] picks: pool
+    ``s`` gives rows ``s * r`` to ``s * r + r - 1`` where ``s`` is below
+    the query's group ``own`` [1, L, 1], else -1s. The ops path's values."""
+    B, L, K = sel.shape
+    n = B * L * K * r
+    return _picked_kernel()(
+        inputs=[sel, own.reshape(L)],
+        template=[("R", r)],
+        grid=(n, 1, 1),
+        threadgroup=(min(256, n), 1, 1),
+        output_shapes=[(B, L, K * r)],
+        output_dtypes=[mx.int32],
+    )[0]
 
 
 def router_logits(x: mx.array, weight: mx.array) -> mx.array:
