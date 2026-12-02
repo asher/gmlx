@@ -348,6 +348,6 @@ def test_image_pull_reuses_a_krea2_file_on_disk_under_a_shared_label(
     kv = dict(load_json(TURBO)["kv"], **{"general.architecture": arch})
     monkeypatch.setattr(catalog, "_kv", lambda path: kv)
     monkeypatch.setattr(catalog, "_view",
-                        lambda path: fixture_view(TURBO, kv=kv))
+                        lambda path, shards=None: fixture_view(TURBO, kv=kv))
     (got,) = catalog.classify("krea-2-turbo.gguf")
     assert (got.role, got.family) == ("dit", "krea2")
