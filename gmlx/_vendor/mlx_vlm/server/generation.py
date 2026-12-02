@@ -1081,8 +1081,19 @@ class ResponseGenerator:
         # gmlx: requests inside generate() that are not queued yet.
         self._kq_arriving = 0
         self._kq_arriving_lock = Lock()
-        self._thread = Thread(target=self._run, daemon=True)
+        self._thread = Thread(target=self._run, daemon=True,
+                              name=f"gmlx-generation {model_path}")
         self._thread.start()
+        # gmlx: the worker ends before the interpreter finalizes, or MLX's
+        # per-thread compile cache crashes the exit (gmlx.serve.exit_join).
+        # Its shutdown in _run then runs at every exit, not only on unload:
+        # the held prompt cache stores (block copies into the APC pool) and
+        # the APC close, which with a disk tier drains the disk writer's
+        # queue, so blocks queued for disk are written before the exit, and
+        # without one does nothing.
+        from gmlx.serve.exit_join import stop_at_exit
+
+        stop_at_exit(self.stop_and_join)
 
     def _effective_prefill_step_size(self) -> int:
         prefill_step_size = getattr(self, "prefill_step_size", None)
@@ -1097,9 +1108,11 @@ class ResponseGenerator:
         self.requests.put(None)
         self._thread.join(timeout=timeout)
         if self._thread.is_alive():
-            logger.info(
-                "Generation thread still draining in-flight requests; "
-                "letting it finish in the background."
+            logger.warning(
+                "%s still draining in-flight requests after %g s; "
+                "letting it finish in the background.",
+                self._thread.name,
+                timeout,
             )
 
     def wait_until_ready(self, timeout: Optional[float] = None):

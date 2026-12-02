@@ -370,3 +370,41 @@ python -c "import torch.distributed.elastic.multiprocessing"
   any command runs.
 - Test: `test_a_command_prints_no_torch_redirect_note` in `tests/commands/test_cli_quiet.py`
   runs a command in a child process where torch is installed and reads its output.
+
+## A thread that ran `mx.compile` crashes the exit when it ends after finalization
+
+- Dependency: mlx 0.32.3 with Python 3.12, macOS. Seen on the serve path only.
+- Affected: a daemon thread that ran a function from `mx.compile` and is still alive when the
+  interpreter finalizes. The serve's generation worker is one: it compiles through the model
+  code and then waits for requests with a timeout.
+- What goes wrong: MLX keeps one compile cache per thread, whose entries hold Python objects,
+  and empties it under the GIL as the thread ends. A daemon thread that wakes after
+  `Py_FinalizeEx` has returned exits inside its next take of the GIL; the thread's own exit
+  then destroys the cache, whose entry asks for the GIL through `PyGILState_Ensure`, and that
+  builds a thread state on an interpreter that is gone. The process dies with SIGSEGV (exit
+  code -11) after a clean shutdown, once its last log line is written. Nothing is lost, but a
+  supervisor reads the exit as a crash.
+- When it shows: only while the process's own teardown after the interpreter (library
+  destructors, the release of a large model's memory) lasts longer than the thread's wait, so
+  in a large server and not in a small script: 30 runs of a small script with such a thread
+  exited cleanly. Servers of Hy4-flash with its DFly2 drafter on an M5 Ultra ended this way on
+  about one shutdown in three. The crash report reads, from the faulting thread up:
+  `new_threadstate`, `PyGILState_Ensure`, `CompileCache::CacheEntry::~CacheEntry`, the
+  thread-local cleanup of `_pthread_exit`, `PyThread_exit_thread`, `take_gil`, a timed lock
+  acquire.
+- Smallest repro: a script whose daemon thread runs a compiled function, then polls a queue
+  with a 0.5 s timeout, and whose main thread registers libc's `pause` with the C `atexit`
+  and sets `signal.alarm(2)`. The pause holds the process open after the interpreter has
+  finalized, so the thread wakes there. It ended with SIGSEGV on 3 runs of 3 and the stack
+  above; with the worker registered through `stop_at_exit` it ended with SIGALRM on 3 of 3. A
+  1 ms poll never crashes, since the thread then wakes before the GIL state is torn down.
+
+- Guard: `stop_at_exit` in `gmlx/serve/exit_join.py` calls registered stop methods from an
+  `atexit` hook, which runs before the interpreter finalizes. `ResponseGenerator` in
+  `gmlx/_vendor/mlx_vlm/server/generation.py` registers its `stop_and_join`, so its worker
+  returns and its thread is joined, and the cache is emptied, while Python still runs. If
+  the join times out after 10 s, one log line names the thread and the exit goes on; a second
+  Ctrl-C during the join leaves the hook, and the exit goes on.
+- Test: `tests/serve/test_exit_join.py` starts a generation worker that runs a compiled
+  function and waits for requests, and holds that the exit hook stops and joins it, and that
+  a stuck worker is logged by name and a Ctrl-C during the join ends it.
