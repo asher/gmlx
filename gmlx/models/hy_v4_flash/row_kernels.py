@@ -269,6 +269,40 @@ _ROUTER_LOGITS = """
 """
 
 
+# The same sums for a call of up to MAX_ROWS rows: a threadgroup holds its
+# 64th of an expert row in registers and runs every row against it, so
+# the gate is read once a call rather than once a row. Each sum keeps the
+# one-row kernel's order, so the logits keep its bits.
+_ROUTER_LOGITS_ROWS = """
+        uint tid = thread_index_in_threadgroup;
+        uint e = threadgroup_position_in_grid.x;
+        constexpr uint CH = K / 64;
+        const device float* wr = w + e * K + tid * CH;
+        float4 wv[CH / 4];
+        for (uint i = 0; i < CH; i += 4) {
+            wv[i / 4] = *(const device packed_float4*)(wr + i);
+        }
+        threadgroup float part[ROWS][2];
+        for (uint t = 0; t < ROWS; t++) {
+            const device T* xr = x + t * K + tid * CH;
+            float acc = 0;
+            for (uint i = 0; i < CH; i += 4) {
+                float4 v = wv[i / 4];
+                acc += v.x * float(xr[i]) + v.y * float(xr[i + 1])
+                    + v.z * float(xr[i + 2]) + v.w * float(xr[i + 3]);
+            }
+            acc = simd_sum(acc);
+            if (thread_index_in_simdgroup == 0) {
+                part[t][simdgroup_index_in_threadgroup] = acc;
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (tid < ROWS) {
+            out[tid * E + e] = part[tid][0] + part[tid][1];
+        }
+"""
+
+
 @functools.cache
 def _router_kernel():
     if mx.default_device() != mx.gpu or not mx.metal.is_available():
@@ -278,6 +312,19 @@ def _router_kernel():
         input_names=["w", "x"],
         output_names=["out"],
         source=_ROUTER_LOGITS,
+        ensure_row_contiguous=True,
+    )
+
+
+@functools.cache
+def _router_rows_kernel():
+    if mx.default_device() != mx.gpu or not mx.metal.is_available():
+        return None
+    return mx.fast.metal_kernel(
+        name="hy4_flash_router_logits_rows",
+        input_names=["w", "x"],
+        output_names=["out"],
+        source=_ROUTER_LOGITS_ROWS,
         ensure_row_contiguous=True,
     )
 
@@ -366,6 +413,15 @@ def router_logits(x: mx.array, weight: mx.array) -> mx.array:
     order."""
     E, K = weight.shape
     rows = x.size // K
+    if rows > 1 and env_bool("GMLX_HY4_ROUTER_ROWS", True):
+        return _router_rows_kernel()(
+            inputs=[weight, x],
+            template=[("T", x.dtype), ("E", E), ("K", K), ("ROWS", rows)],
+            grid=(E * ROUTER_THREADS, 1, 1),
+            threadgroup=(ROUTER_THREADS, 1, 1),
+            output_shapes=[x.shape[:-1] + (E,)],
+            output_dtypes=[mx.float32],
+        )[0]
     return _router_kernel()(
         inputs=[weight, x],
         template=[("T", x.dtype), ("E", E), ("K", K)],

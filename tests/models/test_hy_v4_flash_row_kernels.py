@@ -166,3 +166,27 @@ def test_picked_rows_are_the_ops_rows(batch, length, picks, monkeypatch):
     monkeypatch.setenv("GMLX_HY4_PICKED_KERNEL", "0")
     assert not row_kernels.picked_eligible(sel, own)
 
+
+@pytest.mark.parametrize("dtype", [mx.bfloat16, mx.float16])
+@pytest.mark.parametrize("experts,width", [(512, 3072), (24, 512)])
+def test_a_verify_block_s_router_logits_are_each_row_s_bits(
+        dtype, experts, width, monkeypatch):
+    # The gate read once for every row of the block, each row's sums in
+    # the one-row kernel's order: its bits, row by row.
+    if not _gpu():
+        pytest.skip("Metal row kernels unavailable")
+    mx.random.seed(9)
+    w = mx.random.normal((experts, width)) * 0.05
+    for rows in range(2, row_kernels.MAX_ROWS + 1):
+        x = mx.random.normal((1, rows, width)).astype(dtype)
+        got = row_kernels.router_logits(x, w)
+        want = mx.concatenate(
+            [row_kernels.router_logits(x[:, j:j + 1], w)
+             for j in range(rows)], axis=1)
+        assert got.shape == want.shape == (1, rows, experts)
+        np.testing.assert_array_equal(np.array(got.view(mx.uint32)),
+                                      np.array(want.view(mx.uint32)))
+    monkeypatch.setenv("GMLX_HY4_ROUTER_ROWS", "0")
+    np.testing.assert_array_equal(
+        np.array(row_kernels.router_logits(x, w).view(mx.uint32)),
+        np.array(want.view(mx.uint32)))
