@@ -436,22 +436,26 @@ def plan_split(layer_costs: LayerCosts, spec: ClusterSpec, offers: Sequence[Offe
 
 def _per_layer_kv(cfg: dict, costs, n_layers: int):
     """Each layer's KV cost entries, and the entries no one layer owns.
-    The entries follow the config's cache geometry, one geometry entry
-    per layer for a model a cluster splits; a stack of another shape is
-    charged evenly."""
+    The entries follow the config's cache geometry: one geometry entry per
+    layer that holds a cache, and none for a block that holds none (a
+    Nemotron-H MLP or MoE block). A stack of another shape is charged
+    evenly."""
     from types import SimpleNamespace
 
-    from gmlx.serve.mem_preflight import _lm_config, config_geometry
+    from gmlx.serve.mem_preflight import _config_kinds, _lm_config, config_geometry
 
     costs = list(costs or ())
     try:
-        geo = config_geometry(_lm_config(SimpleNamespace(config=cfg)))
+        lm = _lm_config(SimpleNamespace(config=cfg))
+        geo = config_geometry(lm)
+        holds = [k is not None for k in _config_kinds(lm, n_layers)]
     except Exception:
         geo = None
-    if geo and len(geo) == n_layers:
-        per, i = [], 0
-        for g in geo:
-            k = int(bool(g.attn)) + int(bool(g.state)) + int(bool(g.pool))
+    if geo and len(holds) == n_layers and sum(holds) == len(geo):
+        per, i, entries = [], 0, iter(geo)
+        for held in holds:
+            g = next(entries) if held else None
+            k = 0 if g is None else int(bool(g.attn)) + int(bool(g.state)) + int(bool(g.pool))
             per.append(tuple(costs[i:i + k]))
             i += k
         if i <= len(costs):

@@ -141,6 +141,21 @@ def test_overhead_and_spread_kv_are_charged_to_every_node():
         assert p.need_bytes == p.weight_bytes + p.kv_bytes + 4 * GB
 
 
+def test_a_nemotron_h_plan_charges_each_segment_for_the_cache_layers_it_holds():
+    """M*-EM*: the MLP and MoE blocks hold no cache, so the four cache
+    entries go to layers 0, 1, 4 and 5, and none is spread by layer share."""
+    from tiny_families import CONFIGS
+
+    entries = [(None, 1.0), (None, 2.0), (None, 4.0), (None, 8.0)]
+    per, spread = placement._per_layer_kv(dict(CONFIGS["nemotron_h"]), entries, 6)
+    assert per == (((None, 1.0),), ((None, 2.0),), (), (), ((None, 4.0),), ((None, 8.0),))
+    assert spread == ()
+    costs = LayerCosts(weights=(GB,) * 6, kv=per, head_bytes=GB, spread_kv=spread)
+    plan = _plan([_me(100), _peer("beta", 100)], costs=costs, spec=_spec(6, (1, 4, 5)),
+                 policy="always", pins=Pins(("alpha", "beta"), (4,)))
+    assert [p.kv_bytes for p in plan.placements] == [3000, 12000]
+
+
 # Pins, profiles and determinism.
 
 def test_pins_fix_the_macs_and_the_cuts():
