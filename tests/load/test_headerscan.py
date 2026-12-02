@@ -344,6 +344,12 @@ def _crafted(case: str, size: int) -> tuple[bytes, dict]:
         n = size // (31 + 2048)
         vals = struct.pack("<2048b", *([-100] * 2048))
         return _head(n, b"".join(_array(f"b{i:06d}", 1, 2048, vals) for i in range(n))), {}
+    if case == "arrays of 2048 chains to an empty string array":
+        # Each element an array of one array of one empty string array.
+        chain = struct.pack("<IQ", 9, 1) * 2 + struct.pack("<IQ", 8, 0)
+        n = size // (31 + 2048 * len(chain))
+        return _head(n, b"".join(_array(f"c{i:06d}", 9, 2048, chain * 2048)
+                                 for i in range(n))), {}
     n = size // 52
     return _head(0, b"".join(_s(f"blk.{i:07d}.w") + struct.pack("<I4QIQ", 4, 256, 1, 1, 1, 43,
                                                                   i * 1024)
@@ -352,6 +358,7 @@ def _crafted(case: str, size: int) -> tuple[bytes, dict]:
 
 @pytest.mark.parametrize("case", ["keys of u64 values", "arrays of 2048 empty u8 arrays",
                                   "arrays of 2048 wide strings", "i8 arrays of 2048",
+                                  "arrays of 2048 chains to an empty string array",
                                   "type-43 tensor entries"])
 def test_a_scan_holds_no_more_than_it_charged(tmp_path, monkeypatch, case):
     """What a scan of a 1 MiB crafted header holds at most, traced, stays
