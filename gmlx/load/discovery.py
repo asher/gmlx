@@ -81,8 +81,10 @@ def as_if(extra: dict):
     """The companion searches run in this block, on this thread, list each
     path of ``extra`` in its folder and read its header from the file the
     path maps to, as :func:`scan_dirs` lists its ``extra``. A path is
-    known by its folder's real path (:func:`_placed`), so a search that
-    reaches the folder through a link lists it too."""
+    known by its folder, matched as :func:`parts_below` matches one: by
+    its real path (:func:`_placed`), so a search that reaches the folder
+    through a link lists it too, or by file identity, as the folder named
+    in another case on a volume that ignores case."""
     token = _AS_IF.set({_placed(p): src for p, src in (extra or {}).items()})
     try:
         yield
@@ -95,6 +97,42 @@ def _placed(path: str) -> str:
     :func:`as_if` knows a file that is not in its folder yet."""
     ap = os.path.abspath(os.path.expanduser(path))
     return os.path.join(os.path.realpath(os.path.dirname(ap)), os.path.basename(ap))
+
+
+def _same_folder(a: str, b: str) -> bool:
+    """Whether the real paths ``a`` and ``b`` name one folder: the same
+    path, or one file identity."""
+    if a == b:
+        return True
+    try:
+        return os.path.samestat(os.stat(a), os.stat(b))
+    except OSError:
+        return False
+
+
+def _as_if_names(folder: str) -> list[str]:
+    """The names ``as_if`` lists in ``folder``."""
+    extra = _AS_IF.get()
+    if not extra:
+        return []
+    here = os.path.realpath(folder)
+    return [os.path.basename(p) for p in extra if _same_folder(os.path.dirname(p), here)]
+
+
+def _as_if_src(path: str) -> str | None:
+    """The file ``as_if`` reads ``path`` from, or None when it lists no such
+    path."""
+    extra = _AS_IF.get()
+    if not extra:
+        return None
+    placed = _placed(path)
+    if placed in extra:
+        return extra[placed]
+    folder, name = os.path.split(placed)
+    for p, src in extra.items():
+        if os.path.basename(p) == name and _same_folder(os.path.dirname(p), folder):
+            return src
+    return None
 
 
 @contextlib.contextmanager
@@ -152,12 +190,9 @@ def _names(folder: str, *, looked: bool = True) -> list[str] | None:
         if not (looked and e.errno in (errno.ENOENT, errno.ENOTDIR)):
             _unlisted(folder, e)
         names = None
-    extra = _AS_IF.get()
-    if extra:
-        here = os.path.realpath(folder)
-        added = [os.path.basename(p) for p in extra if os.path.dirname(p) == here]
-        if added:
-            names = list(dict.fromkeys((names or []) + added))
+    added = _as_if_names(folder)
+    if added:
+        names = list(dict.fromkeys((names or []) + added))
     return None if names is None else sorted(names)
 
 # Assistant-shape drafter arches (a separate GGUF that drafts for a target whose
@@ -627,8 +662,7 @@ def header_meta(path: str) -> dict | None:
     given path suffices. A path ``as_if`` lists reads from its file,
     uncached; a file that cannot be read is recorded (``recording``)."""
     ap = os.path.abspath(os.path.expanduser(path))
-    extra = _AS_IF.get()
-    src = extra.get(_placed(ap)) if extra else None
+    src = _as_if_src(ap)
     if src is not None:
         try:
             return _meta_of(*_read_header(ap, src))
@@ -1508,10 +1542,9 @@ def embedder_mmproj_beside(path: str) -> str | None:
         return None
     folder = os.path.dirname(ap)
     found = []
-    extra = _AS_IF.get() or {}
     for name in _names(folder, looked=False) or []:
         fp = os.path.join(folder, name)
-        src = extra.get(_placed(fp)) if extra else None
+        src = _as_if_src(fp)
         if not name.lower().endswith(".gguf") or fp == ap or not (src or os.path.isfile(fp)):
             continue
         c = classify_gguf(fp, header=src) if src else classify_gguf(fp)

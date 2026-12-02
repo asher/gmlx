@@ -887,44 +887,34 @@ def test_a_push_never_changes_a_file_the_load_of_a_named_model_finds(pushing, pa
     assert not (p.folder / name).exists()
 
 
-@pytest.mark.parametrize("named", [False, True], ids=["discovered", "named"])
-@pytest.mark.parametrize("part", ["drafter", "speech companion", "nothing"])
-def test_a_push_into_a_model_folder_reached_through_a_link_is_checked_the_same(
-        pushing, tmp_path, part, named):
-    """model_dirs names the model folder through a link, as a folder on
-    another volume or /tmp on macOS is named, and the push folder is that
-    folder by the same spelling. A second drafter or speech companion
-    pushed beside a discovered or a named model is refused, as when the
-    folder is named by its real path; a push that changes no load is
-    taken."""
-    from gmlx.config import DiscoverSpec, ModelCfg, ServerCfg
-    from gmlx.load import discovery
-
-    p = pushing
-    p.folder.mkdir()
-    link = tmp_path / "models"
-    os.symlink(p.folder, link)
-    kw = {}
+def _beside(p, part):
+    """``(model, file its load takes beside it now, file pushed, named
+    options)`` in beta's model folder for ``part``: a DeepSeek V4 drafter
+    in MTP/, a Granite Switch speech companion, or "nothing", a model
+    pushed beside Granite Switch that changes no load."""
     if part == "drafter":
         target = _ds4(p.folder / "DeepSeek-V4-Flash-Q4_K_M.gguf")
         there = _dspark(p.folder / "MTP" / "DeepSeek-V4-Flash-DSpark-Q8_0.gguf", 1)
         src = _dspark(p.src / "DeepSeek-V4-Flash-DSpark-BF16.gguf", 2)
-        kw = {"speculative": True}
-    else:
-        target = _headed(p.folder / "Granite-Switch-Q4_K_M.gguf", "graniteswitch",
-                         {"graniteswitch.embedding_length": 64})
-        there = _headed(p.folder / "granite-speech-ctc-Q8_0.gguf", "granite-speech5-ctc", seed=1)
-        src = (_gguf(p.src / "Bar-Q8_0.gguf", 3) if part == "nothing" else
-               _headed(p.src / "granite-speech-ctc-BF16.gguf", "granite-speech5-ctc", seed=2))
-    cfg = ServerCfg(model_dirs=[str(link)],
-                    models={"m": ModelCfg(id="m", path=str(link / os.path.basename(target)),
-                                          **kw)} if named else {},
-                    discover=[] if named else [DiscoverSpec()])
+        return target, there, src, {"speculative": True}
+    target = _headed(p.folder / "Granite-Switch-Q4_K_M.gguf", "graniteswitch",
+                     {"graniteswitch.embedding_length": 64})
+    there = _headed(p.folder / "granite-speech-ctc-Q8_0.gguf", "granite-speech5-ctc", seed=1)
+    src = (_gguf(p.src / "Bar-Q8_0.gguf", 3) if part == "nothing" else
+           _headed(p.src / "granite-speech-ctc-BF16.gguf", "granite-speech5-ctc", seed=2))
+    return target, there, src, {}
+
+
+def _push_beside(p, cfg, part, target, there, src) -> None:
+    """Push ``src`` to beta serving ``cfg``, into its push folder: refused
+    with ``there``, the file the load of the model at ``target`` takes
+    now, or taken for ``part`` "nothing"."""
+    from gmlx.load import discovery
+
     with discovery.quiet():
         discovery.merge_discovered(cfg)
     [mid] = [k for k, m in cfg.models.items()
              if os.path.realpath(m.path) == os.path.realpath(target)]
-    assert push.push_folder(cfg) == str(link)
     push.Receiver(p.b.listener, push.push_folder(cfg), 0, model_dirs=cfg.model_dirs,
                   config=cfg)
     name = os.path.basename(src)
@@ -939,6 +929,56 @@ def test_a_push_into_a_model_folder_reached_through_a_link_is_checked_the_same(
         f"{tilde(os.path.realpath(there))} now, at the next reload or restart; {_STAYS}"
         f"{name}.part"))
     assert not (p.folder / name).exists()
+
+
+@pytest.mark.parametrize("named", [False, True], ids=["discovered", "named"])
+@pytest.mark.parametrize("part", ["drafter", "speech companion", "nothing"])
+def test_a_push_into_a_model_folder_reached_through_a_link_is_checked_the_same(
+        pushing, tmp_path, part, named):
+    """model_dirs names the model folder through a link, as a folder on
+    another volume or /tmp on macOS is named, and the push folder is that
+    folder by the same spelling. A second drafter or speech companion
+    pushed beside a discovered or a named model is refused, as when the
+    folder is named by its real path; a push that changes no load is
+    taken."""
+    from gmlx.config import DiscoverSpec, ModelCfg, ServerCfg
+
+    p = pushing
+    p.folder.mkdir()
+    link = tmp_path / "models"
+    os.symlink(p.folder, link)
+    target, there, src, kw = _beside(p, part)
+    cfg = ServerCfg(model_dirs=[str(link)],
+                    models={"m": ModelCfg(id="m", path=str(link / os.path.basename(target)),
+                                          **kw)} if named else {},
+                    discover=[] if named else [DiscoverSpec()])
+    assert push.push_folder(cfg) == str(link)
+    _push_beside(p, cfg, part, target, there, src)
+
+
+@pytest.mark.parametrize("named", [False, True], ids=["discovered", "named"])
+@pytest.mark.parametrize("part", ["drafter", "speech companion", "nothing"])
+def test_a_push_into_a_model_folder_named_in_another_case_is_checked_the_same(
+        pushing, tmp_path, part, named):
+    """model_dirs names the model folder pushed, and cluster.push_dir
+    PUSHED, one folder on a volume that ignores case. A second drafter or
+    speech companion pushed beside a discovered or a named model is
+    refused, as when both name it alike; a push that changes no load is
+    taken."""
+    from gmlx.config import DiscoverSpec, ModelCfg, ServerCfg
+
+    p = pushing
+    p.folder.mkdir()
+    upper = tmp_path / "PUSHED"
+    if not upper.is_dir():
+        pytest.skip("a volume that tells case apart")
+    target, there, src, kw = _beside(p, part)
+    cfg = ServerCfg(model_dirs=[str(p.folder)],
+                    models={"m": ModelCfg(id="m", path=target, **kw)} if named else {},
+                    discover=[] if named else [DiscoverSpec()],
+                    cluster=ClusterCfg(push_dir=str(upper)))
+    assert push.push_folder(cfg) == str(upper)
+    _push_beside(p, cfg, part, target, there, src)
 
 
 def test_a_push_beside_the_embeddings_model_reached_through_a_link_keeps_its_projector(
