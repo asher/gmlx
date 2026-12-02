@@ -15,6 +15,8 @@ from gmlx.models.hy_v4_flash import row_kernels
 
 LATENT, ROPE = row_kernels.LATENT, row_kernels.ROPE
 HEADS, NOPE = 16, 128
+# The indexer's head: 64 values beside its 64-wide rope half.
+IDX_DIM = 128
 
 
 def _gpu() -> bool:
@@ -78,6 +80,65 @@ def test_the_rows_carry_the_ops_bits(dtype, theta, batch, length,
         want = _ops_q(emb, q_flat, rope, offset)
         assert got.shape == want.shape and got.dtype == dtype
         np.testing.assert_array_equal(_bits(got), _bits(want))
+
+
+def _ops_idx_q(q_lin, rope, offset, heads, out_dtype):
+    B, L, _ = q_lin.shape
+    q = q_lin.reshape(B, L, heads, -1).transpose(0, 2, 1, 3)
+    nope, pe = mx.split(q, [q.shape[-1] - ROPE], axis=-1)
+    q = mx.concatenate([nope, rope(pe, offset)], axis=-1)
+    return q.astype(out_dtype)
+
+
+@pytest.mark.parametrize("dtype,out", [(mx.bfloat16, mx.float16),
+                                       (mx.float16, mx.float16),
+                                       (mx.bfloat16, mx.bfloat16)])
+@pytest.mark.parametrize("batch,length", [(1, 1), (1, 3), (2, 6), (1, 8)])
+@pytest.mark.parametrize("traditional", [True, False])
+def test_the_indexer_query_carries_the_ops_bits(dtype, out, batch, length,
+                                                traditional):
+    # The indexer's 16 heads of 128 (64 rotated) from its projection, in
+    # the pool's type as the kq score reads it: the rope rounds to the
+    # projection's type before the cast, as on the ops.
+    if not _gpu():
+        pytest.skip("Metal row kernels unavailable")
+    mx.random.seed(12)
+    rope = nn.RoPE(ROPE, traditional=traditional, base=1e7)
+    for offset in (0, 7, 16385, 1048577):
+        q_lin = (mx.random.normal((batch, length, HEADS * IDX_DIM)) * 4
+                 ).astype(dtype)
+        assert row_kernels.idx_q_eligible(q_lin, rope, HEADS, IDX_DIM, out)
+        got = row_kernels.idx_q(q_lin, rope, offset, HEADS, out)
+        want = _ops_idx_q(q_lin, rope, offset, HEADS, out)
+        assert got.shape == want.shape and got.dtype == out
+        np.testing.assert_array_equal(_bits(got), _bits(want))
+
+
+def test_the_indexer_query_leaves_other_shapes_to_the_ops(monkeypatch):
+    if not _gpu():
+        pytest.skip("Metal row kernels unavailable")
+    rope = nn.RoPE(ROPE, traditional=True, base=1e7)
+    x = mx.zeros((1, 3, HEADS * IDX_DIM), dtype=mx.bfloat16)
+    assert row_kernels.idx_q_eligible(x, rope, HEADS, IDX_DIM, mx.float16)
+    # A prefill chunk, fp32 rows or query, another rope width, a scaled
+    # rope, a head no wider than its rope half.
+    wide = mx.zeros((1, row_kernels.MAX_ROWS + 1, HEADS * IDX_DIM),
+                    dtype=mx.bfloat16)
+    assert not row_kernels.idx_q_eligible(wide, rope, HEADS, IDX_DIM,
+                                          mx.float16)
+    assert not row_kernels.idx_q_eligible(x.astype(mx.float32), rope, HEADS,
+                                          IDX_DIM, mx.float16)
+    assert not row_kernels.idx_q_eligible(x, rope, HEADS, IDX_DIM, mx.float32)
+    assert not row_kernels.idx_q_eligible(
+        x, nn.RoPE(32, traditional=True, base=1e7), HEADS, IDX_DIM, mx.float16)
+    assert not row_kernels.idx_q_eligible(
+        x, nn.RoPE(ROPE, traditional=True, base=1e7, scale=0.5), HEADS,
+        IDX_DIM, mx.float16)
+    assert not row_kernels.idx_q_eligible(
+        mx.zeros((1, 3, HEADS * ROPE), dtype=mx.bfloat16), rope, HEADS,
+        ROPE, mx.float16)
+    monkeypatch.setenv("GMLX_HY4_IDX_Q_KERNEL", "0")
+    assert not row_kernels.idx_q_eligible(x, rope, HEADS, IDX_DIM, mx.float16)
 
 
 def test_the_kernels_leave_other_shapes_to_the_ops(monkeypatch):

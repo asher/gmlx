@@ -650,18 +650,11 @@ class HyV4FlashIndexer(nn.Module):
         pool's 16-bit type, so pools tied in 16 bits at the threshold are
         taken lowest index first where the ops path orders them in fp32.
         None where the kernels do not apply."""
-        kernels = _kq_indexer_kernels()
         B, H, L, D = q.shape
-        chunk = None
-        if L > _IDX_KQ_MAX_L:
-            chunk = _kq_indexer_chunk_kernel()
-        if (kernels is None or (L > _IDX_KQ_MAX_L and chunk is None)
-                or pooled.dtype not in (mx.float16, mx.bfloat16)
-                or q.dtype not in (mx.float16, mx.bfloat16)
-                or mx.default_device().type != mx.DeviceType.gpu
-                or not env_bool("GMLX_HY4_IDX_KQ", True)):
+        kernels = self._kq_kernels(L, pooled)
+        if kernels is None or q.dtype not in (mx.float16, mx.bfloat16):
             return None
-        score, select = kernels
+        score, select, chunk = kernels
         proj = self.weights_proj.weight
         held = self._w_scaled
         if held is None or held[0] is not proj:
@@ -691,8 +684,24 @@ class HyV4FlashIndexer(nn.Module):
             # Row p is visible to query j when p < (offset + j) // kpool.
             keys, q_offset = pooled, offset - 1
         scores = score(q.astype(keys.dtype), keys, w, q_offset, self.kpool)
+        # Pool ordinals fit in 31 bits: the same bits as int32, no copy.
         sel = select(scores, self.select_k)[:, 0]
-        return mx.stop_gradient(sel.astype(mx.int32))
+        return mx.stop_gradient(sel.view(mx.int32))
+
+    def _kq_kernels(self, L: int, pooled):
+        """``(score, select, chunk)``: kq's kernels for a call of ``L``
+        rows on ``pooled``, the chunk score None up to 8 rows; None where
+        they do not apply."""
+        kernels = _kq_indexer_kernels()
+        chunk = None
+        if L > _IDX_KQ_MAX_L:
+            chunk = _kq_indexer_chunk_kernel()
+        if (kernels is None or (L > _IDX_KQ_MAX_L and chunk is None)
+                or pooled.dtype not in (mx.float16, mx.bfloat16)
+                or mx.default_device().type != mx.DeviceType.gpu
+                or not env_bool("GMLX_HY4_IDX_KQ", True)):
+            return None
+        return (*kernels, chunk)
 
     def _select_chunk(self, score, select, q, w, pooled, offset: int):
         """A prefill chunk's selection. The score kernel works in tiles of
@@ -746,17 +755,30 @@ class HyV4FlashIndexer(nn.Module):
         if pooled.shape[1] < self.select_k:
             return None
 
-        q = self.wq_b(qr).reshape(B, L, self.n_heads, self.head_dim)
-        q = q.transpose(0, 2, 1, 3)
-        nope, pe = mx.split(q, [self.nope_head_dim], axis=-1)
-        if pos is None or pos.start is not None:
-            pe = self.rope(pe, offset if pos is None else pos.start)
+        q_lin = self.wq_b(qr)
+        at = offset if pos is None else pos.start
+        on_kq = (self.n_heads == 16 and self.head_dim == 128
+                 and self.kpool > 1 and self.select_k == 511
+                 and "weight" in self.weights_proj
+                 and self._kq_kernels(L, pooled) is not None)
+        if (on_kq and at is not None and row_kernels.idx_q_eligible(
+                q_lin, self.rope, self.n_heads, self.head_dim,
+                pooled.dtype)):
+            # The rope, the join and the cast to the pool's type the kq
+            # score reads, in one dispatch with the ops' bits.
+            q = row_kernels.idx_q(q_lin, self.rope, at, self.n_heads,
+                                  pooled.dtype)
         else:
-            pe = rope_at(pe, pos.rows, self.rope_theta)
-        q = mx.concatenate([nope, pe], axis=-1)
+            q = q_lin.reshape(B, L, self.n_heads, self.head_dim)
+            q = q.transpose(0, 2, 1, 3)
+            nope, pe = mx.split(q, [self.nope_head_dim], axis=-1)
+            if at is not None:
+                pe = self.rope(pe, at)
+            else:
+                pe = rope_at(pe, pos.rows, self.rope_theta)
+            q = mx.concatenate([nope, pe], axis=-1)
 
-        if (self.n_heads == 16 and self.head_dim == 128 and self.kpool > 1
-                and self.select_k == 511 and "weight" in self.weights_proj):
+        if on_kq:
             sel = self._select_kq(q, x, pooled, offset)
             if sel is not None:
                 return sel

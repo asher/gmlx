@@ -91,9 +91,10 @@ def _spy(monkeypatch):
 def test_the_engram_gives_the_ops_bits(monkeypatch, dtype, d, heads, hd,
                                        rows_n):
     # The deployed width at a decode step, verify widths, a short prefill
-    # chunk, 512 rows and a whole default prefill chunk (2048); a width whose last thread holds part of a run of four, the
-    # widest one threadgroup takes and the narrowest past 1024; head
-    # widths of whole and partial runs; live and masked tokens.
+    # chunk, 512 rows and a whole default prefill chunk (2048); a width
+    # whose last thread holds part of a run of four, the widest one
+    # threadgroup takes and the narrowest past 1024; head widths of whole
+    # and partial runs; live and masked tokens.
     e = _engram(d, heads, hd, dtype)
     h, rows, live = _inputs(e, rows_n, dtype)
     took = _spy(monkeypatch)

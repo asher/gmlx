@@ -9,7 +9,9 @@ one dispatch here. Both repeat the arithmetic of ``mx.fast.rms_norm`` and
 ``mx.fast.rope`` step for step, so the rows carry the ops path's bits;
 ``tests/models/test_hy_v4_flash_row_kernels.py`` holds them to that.
 
-``GMLX_HY4_ROW_KERNEL=0`` restores the ops path.
+``GMLX_HY4_ROW_KERNEL=0`` restores the ops path. The indexer's query
+(``idx_q``: the rope, the join and the cast to the pool's type) is one
+dispatch the same way; ``GMLX_HY4_IDX_Q_KERNEL=0`` restores its ops.
 
 The router's logits (``router_logits``: the MoE gates of Hy4-flash, its
 DFly2 drafter and Hy4, and the Hy4-flash indexer's head weights) have a
@@ -125,6 +127,99 @@ _Q_ROW = """
         orow[R + i1] = static_cast<T>(x1 * costheta - x2 * sintheta);
         orow[R + i2] = static_cast<T>(x1 * sintheta + x2 * costheta);
 """
+
+# The indexer's query: its projection's heads [B, L, H, R + P] to
+# [B, H, L, R + P], the rope half rotated in the projection's type, all in
+# the pool's type OT, as the ops path's rope, join and cast leave it.
+_IDX_Q = """
+        uint gid = thread_position_in_grid.x;
+        uint row = gid / 32;
+        uint t   = gid % 32;
+        uint l = row % L;
+        uint h = (row / L) % H;
+        uint b = row / (L * H);
+
+        constexpr int W = R + P;
+        const device T* qr = q_in + ((b * L + l) * H + h) * W;
+        device OT* orow = out + row * W;
+
+        for (uint i = t; i < R; i += 32) {
+            orow[i] = static_cast<OT>(qr[i]);
+        }
+
+        float d = static_cast<float>(t) / static_cast<float>(P / 2);
+        float inv_freq = metal::exp2(-d * consts[0]);
+        float theta = static_cast<float>(pos[l]) * inv_freq;
+        float costheta = metal::fast::cos(theta);
+        float sintheta = metal::fast::sin(theta);
+        uint i1 = TRAD ? 2 * t : t;
+        uint i2 = TRAD ? 2 * t + 1 : t + P / 2;
+        float x1 = static_cast<float>(qr[R + i1]);
+        float x2 = static_cast<float>(qr[R + i2]);
+        orow[R + i1] = static_cast<OT>(
+            static_cast<T>(x1 * costheta - x2 * sintheta));
+        orow[R + i2] = static_cast<OT>(
+            static_cast<T>(x1 * sintheta + x2 * costheta));
+"""
+
+
+@functools.cache
+def _idx_q_kernel():
+    if mx.default_device() != mx.gpu or not mx.metal.is_available():
+        return None
+    return mx.fast.metal_kernel(
+        name="hy4_flash_idx_q",
+        input_names=["q_in", "pos", "consts"],
+        output_names=["out"],
+        source=_IDX_Q,
+        ensure_row_contiguous=True,
+    )
+
+
+def idx_q_eligible(q_lin: mx.array, rope, heads: int, head_dim: int,
+                   out_dtype) -> bool:
+    """A decode-width projection [B, L, heads * head_dim] in a 16-bit type
+    whose rope half is ``ROPE`` wide under a plain rope, to a 16-bit
+    query, on the GPU."""
+    return (
+        q_lin.ndim == 3
+        and q_lin.shape[1] <= MAX_ROWS
+        and q_lin.shape[2] == heads * head_dim
+        and head_dim > ROPE
+        and q_lin.dtype in (mx.float16, mx.bfloat16)
+        and out_dtype in (mx.float16, mx.bfloat16)
+        and type(rope) is nn.RoPE
+        and rope.dims == ROPE
+        and rope.scale == 1.0
+        and mx.default_device() == mx.gpu
+        and env_bool("GMLX_HY4_IDX_Q_KERNEL", True)
+        and _idx_q_kernel() is not None
+    )
+
+
+def idx_q(q_lin: mx.array, rope, at, heads: int, out_dtype) -> mx.array:
+    """The indexer's query [B, heads, L, head_dim] in ``out_dtype`` from its
+    projection ``q_lin`` [B, L, heads * head_dim]: the trailing ``ROPE``
+    values of each head rotated at ``at`` as in ``kv_row``, in
+    ``q_lin``'s type, then cast."""
+    B, L, N = q_lin.shape
+    D = N // heads
+    return _idx_q_kernel()(
+        inputs=[q_lin, _positions(at, L), _consts(float(rope.base), 0.0)],
+        template=[
+            ("T", q_lin.dtype),
+            ("OT", out_dtype),
+            ("R", D - ROPE),
+            ("P", ROPE),
+            ("H", heads),
+            ("L", L),
+            ("TRAD", bool(rope.traditional)),
+        ],
+        grid=(B * heads * L * 32, 1, 1),
+        threadgroup=(32, 1, 1),
+        output_shapes=[(B, heads, L, D)],
+        output_dtypes=[out_dtype],
+    )[0]
 
 
 @functools.cache

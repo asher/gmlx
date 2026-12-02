@@ -297,3 +297,45 @@ def test_the_switch_restores_the_fp32_selection(monkeypatch):
     want = np.argpartition(-ref, SELECT - 1)[:SELECT]
     # fp32 against fp64 can part on a tie: allow one pool.
     assert len(set(np.array(sel)[0, 0].tolist()) ^ set(want.tolist())) <= 2
+
+
+@pytest.mark.parametrize("dtype", [mx.bfloat16, mx.float16])
+def test_a_decode_width_query_takes_one_dispatch_with_the_same_picks(
+        monkeypatch, dtype):
+    """At 1 to 8 rows on the kq route the query's rope, join and cast run
+    as one kernel (row_kernels.idx_q) and the picks are those of the ops'
+    query, bit for bit; GMLX_HY4_IDX_Q_KERNEL=0 keeps the ops."""
+    if (mx.default_device().type != mx.DeviceType.gpu
+            or flash._kq_indexer_kernels() is None
+            or flash.row_kernels._idx_q_kernel() is None):
+        pytest.skip("kq indexer kernels unavailable")
+    took = []
+    real = flash.row_kernels.idx_q
+
+    def spy(*a, **kw):
+        took.append(int(a[0].shape[1]))
+        return real(*a, **kw)
+
+    monkeypatch.setattr(flash.row_kernels, "idx_q", spy)
+    idx = _indexer(dtype)
+    pools = []
+    for _ in range(2):
+        mx.random.seed(15)
+        n0 = TOPK + 401
+        pool = flash.DS4PoolingCache(KPOOL, lookback=False)
+        idx(mx.random.normal((1, n0, HIDDEN)).astype(dtype),
+            mx.random.normal((1, n0, RANK)).astype(dtype), pool, 0)
+        pools.append(pool)
+    offset = n0
+    for length in (1, 3, 8):
+        took.clear()
+        x = mx.random.normal((1, length, HIDDEN)).astype(dtype)
+        qr = mx.random.normal((1, length, RANK)).astype(dtype)
+        got = idx(x, qr, pools[0], offset)
+        monkeypatch.setenv("GMLX_HY4_IDX_Q_KERNEL", "0")
+        want = idx(x, qr, pools[1], offset)
+        monkeypatch.delenv("GMLX_HY4_IDX_Q_KERNEL")
+        assert took == [length]
+        assert got.dtype == want.dtype == mx.int32
+        np.testing.assert_array_equal(np.array(got), np.array(want))
+        offset += length
