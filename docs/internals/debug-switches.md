@@ -65,26 +65,26 @@ is already running does not see a variable you export later.
 | `GMLX_Q4_PLE_EARLY=0` | Read the lookup-table rows of a Flash-Next verify or prefill chunk with the layer that uses them, not ahead of it. Output is the same either way. |
 | `GMLX_SPEC_CB_FINE=0` | Run speculative rounds of a model in memory on the plain decode caps, 400 ops per command buffer. The default is 50 ops for the rounds only. |
 | `GMLX_SPEC_KEEP_BUFFERS=1` | Skip the allocator clears at prefill end, every 256 round tokens and at release. Kept buffers go back at idle under memory pressure and before a load. |
-| `GMLX_SPEC_CLEAR_IN_FLIGHT=1` | Run the allocator clear due every 256 round tokens, and the first round's, in the next round while the GPU runs its work, not at the end of the round. A finished speculative batch clears after the step's responses are queued, not before, except when the same step prefills: the clear then runs before that prefill, so before the final token, as with this off. The same clears run; a held round clear is not run again once any clear has run after its booking: another request's prefill, the step-end release clear, or the post-prefill store's clear. |
+| `GMLX_SPEC_CLEAR_IN_FLIGHT=1` | Run a speculative round's allocator clear in the next round while the GPU works, not at the round's end, and a finished batch's after its last token is queued. |
 | `GMLX_SPEC_CLEAR_AFTER_SUBMIT=0` | Clear the allocator's cache at the end of each speculative prefill chunk, not after the next GPU submit. Same output. |
 | `GMLX_SPEC_LAST_IN_CHUNK` | `0` runs a speculative prompt's last token as a one-row forward after its last chunk, `1` puts it in the chunk on any target. Default: on for Flash-Next. |
 | `GMLX_SPEC_L0_AFTER_FIRST=0` | With the last token in the chunk: store a new prompt's speculative prompt cache entry before its first token goes out, not after. |
 | `GMLX_SPEC_FIRST_IN_PREFILL_STEP=0` | A speculative request with no other request decoding or waiting sends its first token from the step after the one that finished its prefill. |
 | `GMLX_SPEC_CKPT_ASYNC=1` | A speculative prefill stores its checkpoint before the chunk's final wait and does not wait for the copies. Memory-only caches, Flash-Next layers. |
-| `GMLX_SPEC_QUIET_CHUNKS=0` | A speculative prefill chunk that ends at no checkpoint, row end or last column and streams no drafter seed waits for its forward. By default it is submitted without a wait, as a plain prefill chunk is; the other chunks wait either way. No effect with `GMLX_SPEC_CKPT_ASYNC=1`. Same output. |
-| `GMLX_SPEC_SKIP_UNREAD_HIDDEN=0` | A drafter that reads only the newest chunk's hidden (DFly2, the gemma-4 assistant) has the hidden computed for every speculative prefill chunk. By default a chunk ahead of the last evaluates only the cache, as a plain prefill chunk does. Same output. |
-| `GMLX_SERVE_FIRST_YIELD_US=N` | After a step that queued a request's first token, the worker waits N microseconds so the token reaches the client first (200). With `GMLX_SPEC_CLEAR_IN_FLIGHT`, the release clear held for a step's end waits the same, so a final token goes out first, unless the step already waited for a first token. `0` turns it off. |
+| `GMLX_SPEC_QUIET_CHUNKS=0` | Make a speculative prefill chunk that ends at no checkpoint, row end or last column and seeds no drafter wait for its forward. Same output. |
+| `GMLX_SPEC_SKIP_UNREAD_HIDDEN=0` | Compute the hidden of every speculative prefill chunk for a drafter that reads only the newest chunk's (DFly2, the gemma-4 assistant). Same output. |
+| `GMLX_SERVE_FIRST_YIELD_US=N` | After a step that queued a request's first token, the worker waits N microseconds so the token reaches the client first (200). `0` turns it off. |
 | `GMLX_SPEC_DRAFT_EARLY=1` | Commit a B=1 speculative round and submit the next draft before its tokens go out. Same tokens; a stop inside a round is undone. |
-| `GMLX_SPEC_VERIFY_ONE_SUBMIT=0` | Submit a B=1 Flash-Next verify, or a Hy4-flash verify under DFly2, under the decode command buffer caps, not as one submission whose buffer ends are kq marks. Same bits. On Hy4-flash, `1` cannot force the one submission for a drafter that does not ask for it; the switch only turns it off. |
+| `GMLX_SPEC_VERIFY_ONE_SUBMIT=0` | Submit a B=1 Flash-Next verify, or a Hy4-flash DFly2 verify, under the decode command buffer caps, not as one submission ending buffers at kq marks. Same bits. |
 | `GMLX_SPEC_VERIFY_MARKS=1,12` | Layers ahead of which the one-submit verify ends a command buffer; the rest is one buffer. Default 1,12; 1,2,4,8,16,32 for Hy4-flash DFly2. |
 | `GMLX_SPEC_ASSUME_ACCEPT=1` | B=1 round submits its commit and next draft behind the verify as if all drafts pass; a miss or a stop is undone. Same bits. |
 | `GMLX_SPEC_REUSE_ROWS=1` | A verify rebuilt after a missed deferred row cut takes the table rows the whole block read (model reuse_verify_rows). Same bits. |
-| `GMLX_SPEC_ACCEPT_COUNTED=0` | Read a B=1 round's accepted count on the host before its commit and next draft go out. On, a DFlash 2 draft on Flash-Next and a DFly2 draft on Hy4 or Hy4-flash read it on the GPU. |
+| `GMLX_SPEC_ACCEPT_COUNTED=0` | Read a B=1 round's accepted count on the host before its commit and next draft go out. On, DFlash 2 on Flash-Next and DFly2 on Hy4 models read it on the GPU. |
 | `GMLX_DFLASH_COUNTED_F32=0` | A counted draft (GMLX_SPEC_ACCEPT_COUNTED) keeps the ring's stored dtype in its attention in place of float32. |
 | `GMLX_DFLASH_COUNTED_GATHER=0` | A counted draft masks the ring buffer rows (stock attention), not reading them by row index in the plain key order or in place. |
 | `GMLX_DFLASH_COUNTED_IN_PLACE=0` | A counted draft gathers its ring rows and joins the block, not reading the ring in place within bounds the GPU holds. Rounding differs. |
 | `GMLX_DFLASH_COUNTED_ONE_TAKE=0` | A counted round the in-place layout does not fit gathers the ring rows and joins the block, not one take. Same bits on the GPU. |
-| `GMLX_SPEC_VERIFY_AHEAD=N` | Submit a B=1 verify before the row cut is read: 1 after a whole round, 2 always, 0 never. Default 0 for a Hy4-flash DFly2 verify in one submission, else 2 on a DFly2 confidence cut, 1 for one submission, else 0. |
+| `GMLX_SPEC_VERIFY_AHEAD=N` | Submit a B=1 verify before the row cut is read: 1 after a whole round, 2 always, 0 never. The default depends on the drafter, as below the table. |
 | `GMLX_SPEC_VERIFY_PREBUILT=N` | With a counted commit and VERIFY_AHEAD=2: the next verify is built ahead for the N likeliest accept counts; the others are dropped. |
 | `GMLX_SPEC_APC_LONGER=1` | A prompt both prefix cache levels hold restores the longer record; a DFlash request keeps its last hidden rows to seed that turn. |
 | `GMLX_SPEC_PREBUILT_LATE_ROWS=1` | A verify built ahead for a count other than the full accept reads its table rows when it is taken up; `2` holds every build. Same bits. |
@@ -92,14 +92,14 @@ is already running does not see a variable you export later.
 | `GMLX_SPEC_AHEAD_DRAFT=0` | With AHEAD_PREDICT on, a Hy4 DFly2 drafter drafts every row of its block, not only the rows that verify runs and the confidence of one more. |
 | `GMLX_SPEC_CUT_PREDICT=0` | A deferred cut builds the verify during the draft only after a round that kept every row, not at the last cut's width. On for Hy4 DFly2. |
 | `GMLX_SPEC_DRAFT_ONE_BUFFER=0` | A B=1 draft is submitted under the decode command buffer caps, not as one buffer a submission. On for Hy4 DFly2. Same bits. |
-| `GMLX_SPEC_BEHIND_ONE_BUFFER=0` | The block a counted round drafts behind its verify is submitted under the decode command buffer caps, not as one buffer. On where the draft is one buffer and the verify one submission (Hy4-flash DFly2); `1` wherever the draft is one buffer. Same bits. |
+| `GMLX_SPEC_BEHIND_ONE_BUFFER=0` | Submit the block a counted round drafts behind its verify under the decode command buffer caps, not as one buffer. Same bits. |
 | `GMLX_SPEC_RETIRE_AFTER_FINAL=0` | Close a B=1 speculative request's round loop and retire its KV into the prompt cache before its last token is sent, not after. |
 | `GMLX_SPEC_STORE_WHEN_IDLE=0` | Store a finished speculative request in the prompt cache at once, not when the worker is idle or the next request's first token is out. |
 | `GMLX_SPEC_STORE_IDLE_MS=N` | Idle time with no request on its way before a held prompt cache store runs (5). |
 | `GMLX_DFLASH_COUNTED_SHORT=0` | A ring shorter than the window takes the plain draft, not the counted one with its dead rows masked. The two differ in rounding only. |
 | `GMLX_DFLASH_RING_SLACK=N` | Spare rows of the DFlash ring past its window (512, at least 16): more rows, fewer compactions, which a commit ahead cannot take back. |
 | `GMLX_SPEC_DEFER_CUT=0` | A DFlash 2 or Hy4 DFly2 drafter cuts its draft rows before it returns. The target then verifies the cut rows only, so output differs in rounding. |
-| `GMLX_DFLASH_ROW_FLOOR=P` | Cut a DFlash 2 or DFly2 draft where the product of its untempered pick probabilities falls under P. The first draft stays. 0.3 on Flash-Next, Hy4 and Hy4-flash, `0` off. |
+| `GMLX_DFLASH_ROW_FLOOR=P` | Cut a DFlash 2 or DFly2 draft where the product of its untempered pick probabilities falls under P. The first draft stays. 0.3 on Flash-Next and Hy4 models. |
 | `GMLX_DFLY2_CONF_FLOOR=P` | Cut a Hy4 DFly2 draft where the product of its confidence head's chances falls under P (the confidence cut). 0.5; `0` or no head cuts at the row floor. |
 | `GMLX_DFLASH_RING_IN_PLACE=0` | DFlash draft attention copies the ring buffer per layer, not reading it in place. |
 | `GMLX_DFLASH_QMM_MULTI=0` | Run each DFlash draft projection that shares an input (q/k/v, gate/up) as its own dispatch, not one per codec. |
@@ -152,6 +152,23 @@ is already running does not see a variable you export later.
 | `GMLX_MTP_RESUME=0` | Keep speculation off on a batch that grew past the width cap, instead of turning it back on when the batch shrinks within the cap. |
 | `GMLX_MTP_MIXED` | `1` runs a batch past the width cap as a [mixed batch](speculative-batching.md#mixed-batches), `auto` does except on MoE targets. Default `0`, plain decode. |
 | `GMLX_MTP_MIXED_BLOCK=N` | Verify blocks of N positions in a mixed batch round, instead of the size picked from the batch width. |
+
+With `GMLX_SPEC_CLEAR_IN_FLIGHT=1` the same clears run as with it off. A
+finished batch's clear still runs before a prefill in the same step, so
+before its final token, and a held round clear is dropped once another
+clear has run after it was booked: another request's prefill, the step-end
+release clear, or the post-prefill store's clear. That release clear waits
+`GMLX_SERVE_FIRST_YIELD_US` first, so a final token goes out first, unless
+the step already waited for a first token.
+
+`GMLX_SPEC_QUIET_CHUNKS=0` has no effect with `GMLX_SPEC_CKPT_ASYNC=1`. On
+Hy4-flash, `GMLX_SPEC_VERIFY_ONE_SUBMIT=1` cannot force the one submission
+for a drafter that does not ask for it. `GMLX_SPEC_VERIFY_AHEAD` defaults to
+0 for a Hy4-flash DFly2 verify in one submission, else to 2 on a DFly2
+confidence cut, 1 for one submission and 0 otherwise.
+`GMLX_SPEC_BEHIND_ONE_BUFFER` is on where the draft is one buffer and the
+verify one submission (Hy4-flash DFly2), and `1` turns it on wherever the
+draft is one buffer. `GMLX_DFLASH_ROW_FLOOR=0` turns the draft cut off.
 
 ## Prompt cache
 
@@ -290,7 +307,7 @@ fusions.
 | `GMLX_INKLING2_SKINNY_ROUTER=0` | Compute Inkling 2 router logits at 2 to 16 rows with MLX's matmul, which rounds its float32 inputs, instead of the float32 skinny kernel. |
 | `GMLX_HY4_KQ_ROUTER=0` | Run a Hy4-flash decode step's expert routing as an op chain instead of one mlx-kquant dispatch. |
 | `GMLX_HY4_ROUTER_SPLIT=0` | Compute Hy4-flash router logits at decode widths with the stock matmul instead of the split-sum kernel. |
-| `GMLX_HY4_IDX_W_ROWS=0` | Compute the indexer head weights of a Hy4-flash call of 2 to 8 rows (a verify block, or a short prefill chunk) with the stock matmul instead of the split-sum kernel. Picks can differ in rounding. |
+| `GMLX_HY4_IDX_W_ROWS=0` | Compute the indexer head weights of a Hy4-flash call of 2 to 8 rows with the stock matmul, not the split-sum kernel. Picks can differ in rounding. |
 | `GMLX_HY4_IMAGE_POS_1D=1` | Rotate Hy4-flash image slots at their slot index, as llama.cpp does, instead of the reference's (t, h, w) positions. |
 | `GMLX_CB_PHASE=0` | Disable the per-phase command-buffer caps (same output, slower decode). `MLX_MAX_OPS_PER_BUFFER` or `MLX_MAX_MB_PER_BUFFER` set by hand holds in every phase. |
 | `GMLX_CB_FINE_DECODE=1` | Decode a model in memory on 50 ops per command buffer instead of 400, both with no size cap. Prefill and streamed models keep their caps. |
