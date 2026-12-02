@@ -152,6 +152,18 @@ def _zero_values(B: int, L: int, dtype) -> mx.array:
     return _zero_values_const(B, L, dtype).__copy__()
 
 
+def _keep_writes(kv_cache, idx_cache) -> None:
+    """Hang the cache writes no step reads on the keys of ``kv_cache``,
+    which the next step reads, so each is evaluated a step later. Unread,
+    a write's graph grows with every step until the step-block eval: the
+    value slot, which holds zeros, and the indexer cache write when the
+    selection goes unused."""
+    deps = [kv_cache.values]
+    if idx_cache is not None and idx_cache.keys is not None:
+        deps += [idx_cache.keys, idx_cache.values]
+    depends_keys(kv_cache, deps)
+
+
 @functools.partial(mx.compile, shapeless=True)
 def _output_gate_fused(out: mx.array, gate: mx.array) -> mx.array:
     return out * mx.sigmoid(gate).astype(out.dtype)
@@ -784,11 +796,8 @@ class HyV4Attention(nn.Module):
             # whole point of the comparison.
             top_k = None
 
-        # Keep the indexer cache write on the graph even when the selection
-        # goes unused, so the graph does not grow across steps.
-        if kv_cache is not None and idx_cache is not None \
-                and idx_cache.keys is not None:
-            depends_keys(kv_cache, (idx_cache.keys, idx_cache.values))
+        if kv_cache is not None:
+            _keep_writes(kv_cache, idx_cache)
 
         if mask_ok and self._kq_ok(kv):
             out = self._step_kq(q_nope, q_pe, kv, top_k, mask, q=q_rows)

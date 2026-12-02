@@ -195,6 +195,69 @@ def test_forced_dense_still_writes_the_indexer_cache(monkeypatch):
             assert idx is not None and idx.offset == 6
 
 
+def _pending_nodes(arrays) -> int:
+    """Primitive nodes not yet evaluated behind ``arrays``."""
+    import io
+
+    f = io.StringIO()
+    mx.export_to_dot(f, *arrays)
+    return f.getvalue().count("shape=rectangle")
+
+
+def _decode_pending(model, rows):
+    """A prefill, then steps of ``rows`` tokens with only the logits
+    evaluated, as a decode loop does. Returns each step's logits, the
+    pending nodes behind the indexer caches and the value slots after each
+    step, and the cache state at the end."""
+    from mlx.utils import tree_flatten
+
+    ids = [int(v) for v in np.random.default_rng(5).integers(0, 32, 64)]
+    cache = model.make_cache()
+    mx.eval(model(mx.array([ids[:5]]), cache=cache), [c.state for c in cache])
+    logits, idx, values, a = [], [], [], 5
+    for _ in range(24 // rows):
+        out = model(mx.array([ids[a:a + rows]]), cache=cache)
+        mx.eval(out)
+        logits.append(np.array(out))
+        a += rows
+        parts = [hy_v4_model.split_cache(c) for c in cache]
+        idx.append(_pending_nodes(
+            [t for _, i in parts if i is not None for t in (i.keys, i.values)]))
+        values.append(_pending_nodes([kv.values for kv, _ in parts]))
+    state = [np.array(x) for _, x in tree_flatten([c.state for c in cache])
+             if isinstance(x, mx.array)]
+    return logits, idx, values, state
+
+
+@pytest.mark.parametrize("rows", [1, 3])
+def test_a_step_leaves_no_cache_write_to_grow_unevaluated(monkeypatch, rows):
+    # No step reads a value slot, nor the indexer cache below the selection
+    # width. Evaluating only each step's logits, as a decode loop does,
+    # must still evaluate those writes a step later, or their graph grows
+    # with every step until the next full eval. A step of 3 rows is a
+    # verify block's form. On the CPU, for exact fp32.
+    prev = mx.default_device()
+    mx.set_default_device(mx.cpu)
+    try:
+        mx.random.seed(3)
+        model = _model(index_topk=64)
+        logits, idx, values, state = _decode_pending(model, rows)
+        half = len(values) // 2
+        assert max(idx[half:]) <= max(idx[:half]), idx
+        assert max(values[half:]) <= max(values[:half]), values
+        # The path that leaves the writes to the full eval: same logits,
+        # same cache state, bit for bit, and growing graphs.
+        monkeypatch.setattr(hy_v4_model, "_keep_writes", lambda *a: None)
+        logits0, idx0, values0, state0 = _decode_pending(model, rows)
+    finally:
+        mx.set_default_device(prev)
+    assert len(logits0) == len(logits) and len(state0) == len(state)
+    for x, y in zip(logits + state, logits0 + state0):
+        assert x.shape == y.shape and np.array_equal(x, y)
+    assert idx0[-1] > max(idx0[:half]), idx0
+    assert values0[-1] > max(values0[:half]), values0
+
+
 def test_split_cache_handles_every_entry_shape():
     from gmlx._vendor.mlx_lm.models.cache import CacheList, KVCache
 
