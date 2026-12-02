@@ -340,15 +340,28 @@ _CLEAR_TOKENS = 256
 _CLEAR_IN_FLIGHT = env_bool("GMLX_SPEC_CLEAR_IN_FLIGHT", False)
 
 
-def _book_clear(held: bool, due: bool) -> bool:
+def _book_clear(held: int | None, due: bool) -> int | None:
     """The token-count clear at a round's end. A clear the last round held
     for this round's work in flight runs here when this round had none. A
     due clear is held for the next round (GMLX_SPEC_CLEAR_IN_FLIGHT).
-    Returns whether one is held."""
-    if held or (due and not _CLEAR_IN_FLIGHT):
+    Returns the held clear's mark (_run_held_clear), or None."""
+    if held is not None and _run_held_clear(held):
+        return None
+    if due and not _CLEAR_IN_FLIGHT:
         deferred_clear.clear_now()
+        return None
+    return deferred_clear.clears() if due else None
+
+
+def _run_held_clear(mark: int) -> bool:
+    """Run a clear held from the round that booked it, ``mark`` the clear
+    count then. A clear since, such as another request's prefill chunk
+    settling the deferred clear, released what it would: it is dropped.
+    Returns whether it ran."""
+    if deferred_clear.clears() != mark:
         return False
-    return due
+    deferred_clear.clear_now()
+    return True
 # A B=1 round commits itself and submits the next draft before it yields its
 # tokens, so the GPU drafts while the consumer runs. A consumer that stops
 # inside the round has the commit taken back (accept_mark, accept_undo).
@@ -1849,7 +1862,7 @@ def _owned_decode_rounds(
     # GMLX_SPEC_CLEAR_IN_FLIGHT).
     _last_clear = (emitted - _CLEAR_TOKENS if deferred_clear.pending()
                    else emitted)
-    _clear_held = False
+    _clear_held = None
     _mem_seen = [0, 0]
     forced_queue: list[int] = []
     try:
@@ -2184,12 +2197,12 @@ def _owned_decode_rounds(
                                     # expected to run, scored one past.
                                     nbs = _ahead_rows(nbs - 1) + 1
                                     probe = {"probe_next": True}
-                            if _clear_held and _behind_capped:
+                            if _clear_held is not None and _behind_capped:
                                 # The clear the last round booked, while the
                                 # GPU runs the verify: the block's submit
                                 # below waits for it in MLX's hold.
-                                deferred_clear.clear_now()
-                                _clear_held = False
+                                _run_held_clear(_clear_held)
+                                _clear_held = None
                                 _span("cl")
                             with _behind_submit():
                                 pre = _draft_block(
@@ -2244,11 +2257,11 @@ def _owned_decode_rounds(
                                 # for the next one.
                                 _cache_restore(base)
                                 base = _cache_snapshot(prompt_cache)
-                    if _clear_held:
+                    if _clear_held is not None:
                         # The clear the last round booked, while the GPU runs
                         # what this round submitted.
-                        deferred_clear.clear_now()
-                        _clear_held = False
+                        _run_held_clear(_clear_held)
+                        _clear_held = None
                         _span("cl")
                     mx.eval(*w_graph)                         # the one sync
                     _span("sy")
@@ -2636,9 +2649,9 @@ def _owned_decode_rounds(
             _prev_end = time.perf_counter()
 
     finally:
-        if _clear_held:
+        if _clear_held is not None:
             # Booked in the last round: no round came to run it.
-            deferred_clear.clear_now()
+            _run_held_clear(_clear_held)
         _drop_prebuilt()
         _walk_report()
         if _assume_ok or _ahead_ok:
@@ -3337,14 +3350,26 @@ def step_end_queue() -> list | None:
     return getattr(_step_end, "jobs", None)
 
 
-def run_step_end() -> None:
-    """Run the jobs the current serve step queued. Never raises."""
+def run_step_end(yielded: bool = False) -> None:
+    """Run the jobs the current serve step queued. ``yielded``: the step
+    already slept for a first token it queued (GMLX_SERVE_FIRST_YIELD_US),
+    so a job need not yield again (step_end_yielded). Never raises."""
     jobs, _step_end.jobs = getattr(_step_end, "jobs", None), None
-    for job in jobs or ():
-        try:
-            job()
-        except Exception:  # noqa: BLE001
-            _log.exception("step end job failed")
+    _step_end.yielded = yielded
+    try:
+        for job in jobs or ():
+            try:
+                job()
+            except Exception:  # noqa: BLE001
+                _log.exception("step end job failed")
+    finally:
+        _step_end.yielded = False
+
+
+def step_end_yielded() -> bool:
+    """True inside run_step_end when the step already yielded the GIL to
+    the thread that sends its responses."""
+    return getattr(_step_end, "yielded", False)
 
 # GMLX_SPEC_STORE_WHEN_IDLE (on; 0 off), with GMLX_SPEC_RETIRE_AFTER_FINAL on:
 # the store of a request's retire is held, so a request that arrives

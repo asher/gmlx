@@ -20,6 +20,8 @@ from gmlx.envflags import env_bool
 
 _ENABLED = None
 _pending = False
+# Clears run or settled, in the process (clears).
+_clears = 0
 # A release clear held for the end of the serve step.
 _step_end = False
 
@@ -34,12 +36,13 @@ def enabled() -> bool:
 def clear_now() -> None:
     """Book what the process holds, clear the cache, and settle a deferred
     clear."""
-    global _pending
+    global _pending, _clears
     from gmlx.serve.capacity import note_own_before_clear
 
     _pending = False
     note_own_before_clear()
     mx.clear_cache()
+    _clears += 1
 
 
 def at_chunk_end() -> None:
@@ -54,12 +57,19 @@ def at_chunk_end() -> None:
 
 def settled() -> None:
     """The cache was cleared by other code: nothing is left to run."""
-    global _pending
+    global _pending, _clears
     _pending = False
+    _clears += 1
 
 
 def pending() -> bool:
     return _pending
+
+
+def clears() -> int:
+    """The count of clears run or settled so far: a clear held from one
+    point is spent once it has moved."""
+    return _clears
 
 
 def run() -> None:
@@ -70,7 +80,9 @@ def run() -> None:
 
 def hold_to_step_end() -> bool:
     """Hold a clear for the end of the serve step. False where one is
-    held already."""
+    held already. The hold is process-wide and the step-end queues are per
+    worker thread: with two engines, whichever step end or prefill comes
+    first runs the one clear, which frees every thread's cached buffers."""
     global _step_end
     if _step_end:
         return False

@@ -2418,12 +2418,13 @@ class ResponseGenerator:
             spec = sys.modules.get("gmlx.spec.speculative")
             # A first token this step queued goes out to its client before
             # the worker runs more Python (GMLX_SERVE_FIRST_YIELD_US).
-            if _FIRST_YIELD_S and any(
+            yielded = bool(_FIRST_YIELD_S) and any(
                 info.get("kq_first_step") == step for info in active.values()
-            ):
+            )
+            if yielded:
                 time.sleep(_FIRST_YIELD_S)
             if spec is not None:
-                spec.run_step_end()
+                spec.run_step_end(yielded)
             # A held store runs a step after every row's first token, so
             # the first token goes out before it.
             if (spec is not None and spec.has_held_stores() and active

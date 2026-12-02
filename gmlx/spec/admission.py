@@ -44,9 +44,12 @@ def _release_clear() -> None:
 
 
 def _step_end_clear() -> None:
-    if deferred_clear.step_end_held():
+    from gmlx.spec import speculative as spec
+
+    if deferred_clear.step_end_held() and not spec.step_end_yielded():
         # mx.clear_cache holds the GIL: the thread that sends the step's
-        # responses takes it first (GMLX_SERVE_FIRST_YIELD_US).
+        # responses takes it first (GMLX_SERVE_FIRST_YIELD_US), unless the
+        # step already yielded for a first token.
         gen = sys.modules.get("gmlx._vendor.mlx_vlm.server.generation")
         wait = getattr(gen, "_FIRST_YIELD_S", 0.0)
         if wait:
@@ -221,6 +224,11 @@ def install_continuous_batch_admission() -> None:
 
     # 3. Auto-promote buffered batches when current is done
     def _len_with_promotion(self):
+        """A release an abort raced (_release_heavy_state) is retried here.
+        With GMLX_SPEC_CLEAR_IN_FLIGHT its clear then waits for the step's
+        end, so a buffered batch promoted below runs its decode round beside
+        the released batch's cache, reusing those buffers: the bound is
+        today's peak plus one round's working set."""
         if getattr(self, _RELEASE_PENDING_FLAG, False) and _orig_len(self) == 0:
             _release_heavy_state(self)
         active = _orig_len(self)

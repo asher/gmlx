@@ -233,6 +233,16 @@ def test_the_round_submits_resolve_per_model_and_drafter(monkeypatch):
     lm = flash_lm()
     assert resolve(lm, flash_drafter(lm.args)) == (
         True, frozenset({1, 2, 4, 8, 16, 32}), 0, True, True)
+    # With a confidence cut (full Hy4's ahead_draft, which alone resolves
+    # to 2), the drafter's verify_ahead 0 still holds the verify for the
+    # cut. The Hy4-flash drafter loads no confidence head today.
+    from gmlx.models.hy_v4_flash.dfly2 import HyV4FlashDFly2Drafter
+
+    conf = type("Conf", (HyV4FlashDFly2Drafter,), {"draft_rows_cost": True})
+    drafter = flash_drafter(lm.args, cls=conf)
+    assert "ahead_draft" in drafter.round_levers
+    assert resolve(lm, drafter) == (
+        True, frozenset({1, 2, 4, 8, 16, 32}), 0, True, True)
     assert resolve(lm, Plain()) == (
         False, frozenset({1, 12}), 0, False, False)
     lm = hy4_lm()
@@ -266,7 +276,8 @@ def test_overlapping_marks_put_the_hook_back(monkeypatch):
     assert mod._VERIFY_LAYER_HOOK is None
 
 
-def _behind_run(monkeypatch, behind, floor, sampled, real, clear=None):
+def _behind_run(monkeypatch, behind, floor, sampled, real, clear=None,
+                settle=False):
     """Counted DFly2 rounds on the tiny Hy4-flash target behind a verify in
     one submission, the next block one buffer (``behind``) or cut into the
     stock buffers. ``real`` is cb_phase.one_buffer as imported, which the
@@ -277,9 +288,11 @@ def _behind_run(monkeypatch, behind, floor, sampled, real, clear=None):
     next work (gmlx.gen.deferred_clear) pending, and notes
     each round's clear booking and each clear in order: ("book", due, held,
     the cache bytes with the GPU idle) and ("end", held after) around a
-    booking, ("clear", the cache bytes before it) for a clear. Returns the
-    tokens, the drafter's lengths, the target's cache states, the round
-    counters, those caps and those notes."""
+    booking, ("clear", the cache bytes before it) for a clear. ``settle``:
+    after the first round's booking, another request's prefill chunk runs
+    the deferred clear (gmlx.gen.deferred_clear.run). Returns the tokens,
+    the drafter's lengths, the target's cache states, the round counters,
+    those caps and those notes."""
     import contextlib
 
     import numpy as np
@@ -315,9 +328,12 @@ def _behind_run(monkeypatch, behind, floor, sampled, real, clear=None):
         def book_spy(held, due):
             mx.synchronize(sp.generation_stream)
             mx.synchronize()
-            notes.append(("book", due, held, mx.get_cache_memory()))
+            notes.append(("book", due, held is not None,
+                          mx.get_cache_memory()))
             out = book(held, due)
-            notes.append(("end", out))
+            notes.append(("end", out is not None))
+            if settle and sum(n[0] == "end" for n in notes) == 1:
+                dc.run()
             return out
 
         monkeypatch.setattr(sp, "_CLEAR_TOKENS", 8)
@@ -374,6 +390,10 @@ def test_a_counted_block_behind_one_submit_goes_as_one_buffer(
     toks2, acc2, lens2, got, stats2, lifted, _ = _behind_run(
         monkeypatch, True, floor, sampled, real)
     assert stats["counted"] > 0 and stats2["counted"] == stats["counted"]
+    # Above a floor of 0, cuts the counted round missed: their verifies
+    # rebuilt under the marks. At 0 the cut keeps every row.
+    assert (stats2["cut_miss"] > 0) == (floor > 0)
+    assert stats2["cut_miss"] == stats["cut_miss"]
     assert min(acc) < BLOCK - 1                 # rounds with rejected rows
     # One more one-buffer submit for each counted block, every one of them
     # under the lifted caps; the plain order's first blocks take theirs in
@@ -425,13 +445,20 @@ def test_a_clear_in_flight_keeps_the_count_and_the_cache_bound(
     from gmlx.serve import cb_phase
 
     real = cb_phase.one_buffer
+    mx.reset_peak_memory()
     toks, acc, lens, want, _, _, at_end = _behind_run(
-        monkeypatch, behind, 0.0, sampled, real, clear=False)
+        monkeypatch, behind, 0.05, sampled, real, clear=False)
+    peak_at_end = mx.get_peak_memory()
     # The second run spies on the stock booking and clear, not on the
     # first run's spies.
     monkeypatch.undo()
-    toks2, acc2, lens2, got, _, _, in_flight = _behind_run(
-        monkeypatch, behind, 0.0, sampled, real, clear=True)
+    mx.reset_peak_memory()
+    toks2, acc2, lens2, got, stats, _, in_flight = _behind_run(
+        monkeypatch, behind, 0.05, sampled, real, clear=True)
+    peak_in_flight = mx.get_peak_memory()
+    # At a row floor of 0.05 some cuts miss: those verifies are rebuilt
+    # under the marks between the clear's spots.
+    assert stats["cut_miss"] > 0
     assert (toks2, acc2, lens2) == (toks, acc, lens)
     for x, y in zip(want, got):
         assert x.shape == y.shape and np.array_equal(x, y)
@@ -473,3 +500,30 @@ def test_a_clear_in_flight_keeps_the_count_and_the_cache_bound(
     assert work > 0
     assert peak(in_flight) <= peak(at_end) + work, (
         peak(in_flight), peak(at_end), work)
+    # MLX's peak of memory in use over each run, with the same bound.
+    assert peak_in_flight <= peak_at_end + work, (
+        peak_in_flight, peak_at_end, work)
+
+
+@pytest.mark.parametrize("behind", [False, True])
+def test_a_held_clear_another_prefill_settled_is_dropped(monkeypatch,
+                                                         behind):
+    """GMLX_SPEC_CLEAR_IN_FLIGHT: when another request's prefill chunk runs
+    the deferred clear between the first round's booking and the second
+    round, that clear settles the one the first round held, and the second
+    round does not clear again. The run clears as often as with the clear
+    at the round's end, where the first round settled it already."""
+    from gmlx.serve import cb_phase
+
+    real = cb_phase.one_buffer
+    *_, at_end = _behind_run(monkeypatch, behind, 0.0, False, real,
+                             clear=False, settle=True)
+    monkeypatch.undo()
+    *_, in_flight = _behind_run(monkeypatch, behind, 0.0, False, real,
+                                clear=True, settle=True)
+    _, a = _clear_rounds(at_end)
+    _, b = _clear_rounds(in_flight)
+    assert a[0]["inside"] == 1 and not a[0]["after"]
+    assert b[0]["out"] and b[0]["after"] == 1 and not b[1]["held"]
+    assert (sum(r["inside"] + r["after"] for r in b)
+            == sum(r["inside"] + r["after"] for r in a))

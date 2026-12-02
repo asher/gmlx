@@ -12,6 +12,7 @@ the wired ceiling.
 """
 from __future__ import annotations
 
+import threading
 import weakref
 
 import pytest
@@ -723,14 +724,18 @@ def test_a_batch_that_starts_its_own_rounds_sends_its_first_token_at_once(
     assert gen._generation_batch is batch and batch._sent_first == bool(sent)
 
 
+@pytest.mark.parametrize("first", [False, True])
 @pytest.mark.parametrize("in_flight", [False, True])
 def test_the_release_clear_waits_for_the_steps_responses(monkeypatch,
-                                                          in_flight):
+                                                          in_flight, first):
     # GMLX_SPEC_CLEAR_IN_FLIGHT: a batch that finishes in a serve step
     # leaves its allocator clear for the step's end. The step's responses,
-    # the final token among them, are queued first, and the clear runs
-    # ahead of the request's close and store queued there before it. Off,
-    # the release clears before the final token is queued.
+    # the final token among them, are queued first, the worker yields the
+    # GIL once (GMLX_SERVE_FIRST_YIELD_US), and the clear runs ahead of the
+    # request's close and store queued there before it. A step that queued
+    # another request's first token has yielded already, so the clear does
+    # not yield again. Off, the release clears before the final token is
+    # queued.
     import importlib
     from types import SimpleNamespace
 
@@ -742,8 +747,12 @@ def test_the_release_clear_waits_for_the_steps_responses(monkeypatch,
     install_continuous_batch_admission()
     monkeypatch.setattr(sp, "_CLEAR_IN_FLIGHT", in_flight)
     monkeypatch.delenv("GMLX_SPEC_KEEP_BUFFERS", raising=False)
-    monkeypatch.setattr(gen_mod, "_FIRST_YIELD_S", 0.0)
     order = []
+    monkeypatch.setattr(gen_mod, "_FIRST_YIELD_S", 2e-4)
+    # time.sleep is the module's: only this thread's sleeps are noted.
+    me, sleep = threading.get_ident(), gen_mod.time.sleep
+    monkeypatch.setattr(gen_mod.time, "sleep", lambda s: (
+        order.append("yield") if threading.get_ident() == me else sleep(s)))
     monkeypatch.setattr(mx, "clear_cache", lambda: order.append("clear"))
 
     def fake_rounds(model, draft_model, prompt_cache, hidden, **kw):
@@ -760,11 +769,13 @@ def test_the_release_clear_waits_for_the_steps_responses(monkeypatch,
         order.extend((r.token, r.finish_reason) for r in batch.next())
 
     monkeypatch.setattr(gen_mod.ResponseGenerator, "_step_body", body)
-    gen_mod.ResponseGenerator._step(SimpleNamespace(), None, {})
+    # The step numbers from 1: another request's first token this step.
+    active = {7: {"kq_first_step": 1 if first else 0}}
+    gen_mod.ResponseGenerator._step(SimpleNamespace(), None, active)
     assert getattr(batch, _RELEASED_FLAG, False)
     final = (12, "length")
-    assert order == ([final, "clear", "store"] if in_flight
-                     else ["clear", final, "store"])
+    assert order == ([final, "yield", "clear", "store"] if in_flight
+                     else ["clear", final] + ["yield"] * first + ["store"])
     assert not deferred_clear.step_end_held()
 
 
