@@ -1270,12 +1270,15 @@ arms a bench found fastest, which the planner does not read.
   intercept), so a few slow stages do not move it; with fewer than
   `FIT_STAGES` (3) stages, the largest under `FIT_SPAN` (4) times the
   smallest's tokens, or a term of the line below 0, it is fixed 0 and the
-  token-weighted mean (the stages' time over their tokens). A stage's
-  fixed cost spread over a short stage's few tokens would otherwise read
-  as a slow per-token rate. The split's first prefill stage, which runs
-  cold, is left out of every time (`HopLedger.first`). A node's row also
-  holds `prefill_median_tokens` and `prefill_median_s`, the prefill
-  stages' medians, which the profile does not save. A link's `rtt_s` is
+  median stage rate (each stage's time over its tokens), which one slow
+  stage of three moves no further than the other stages' rates. A
+  stage's fixed cost spread over a short stage's few tokens would
+  otherwise read as a slow per-token rate. The split's first prefill
+  stage, which runs cold, is left out of every time (`HopLedger.first`).
+  A node's `prefill_samples` counts the stages the fit read, so a fold
+  weighs the fit by them. A node's row also holds
+  `prefill_median_tokens` and `prefill_median_s`, the prefill stages'
+  medians, which the profile does not save. A link's `rtt_s` is
   the median decode `wire_us`, and its rate the prefill bytes over the
   wire time past it. `measure(split, since)` reads only the stages
   numbered after `since`. `GET /v1/cluster/ledger` answers it as each

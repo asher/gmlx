@@ -236,7 +236,7 @@ def _median(values) -> float | None:
 
 
 # A prefill fit needs this many stages, the largest of at least this many
-# times the smallest's tokens; else it reads the token-weighted mean. It
+# times the smallest's tokens; else it reads the median stage rate. It
 # reads at most the last FIT_MOST of them.
 FIT_STAGES = 3
 FIT_SPAN = 4.0
@@ -249,20 +249,21 @@ def prefill_fit(points) -> tuple:
     ``fixed + per_token * tokens`` (the median slope over pairs of points,
     then the median intercept), so a few slow stages do not move it. Too
     few points or too narrow a token range, or a line with a term below 0,
-    takes fixed 0 and the token-weighted mean (the seconds over the
-    tokens). ``(None, None)`` without points."""
+    takes fixed 0 and the median stage rate (each stage's seconds over its
+    tokens), which one slow stage of three moves no further than the
+    others' rates. ``(None, None)`` without points."""
     pts = [(float(x), float(y)) for x, y in points if x > 0 and y > 0][-FIT_MOST:]
     if not pts:
         return None, None
     xs = [x for x, _ in pts]
-    mean = sum(y for _, y in pts) / sum(xs)
+    rate = statistics.median(y / x for x, y in pts)
     if len(pts) < FIT_STAGES or max(xs) < FIT_SPAN * min(xs):
-        return 0.0, mean
+        return 0.0, rate
     per = statistics.median((y2 - y1) / (x2 - x1) for i, (x1, y1) in enumerate(pts)
                             for x2, y2 in pts[i + 1:] if x2 != x1)
     fixed = statistics.median(y - per * x for x, y in pts)
     if per <= 0 or fixed < 0:
-        return 0.0, mean
+        return 0.0, rate
     return fixed, per
 
 
@@ -285,8 +286,9 @@ def _node_times(ledger, pick, layers: int, head: float = 0.0, since: int = 0) ->
     pre = [(s.tokens, pick(s) / layers / 1e6) for s in _prefill_stages(ledger, since)
            if pick(s) > 0 and s.tokens > 0]
     fixed, per = prefill_fit(pre)
+    # The stages the fit read, so a fold weighs it by them.
     out = node_entry(decode_layer_s=_median(dec), prefill_layer_s=per, prefill_fixed_s=fixed,
-                     decode_samples=len(dec), prefill_samples=len(pre))
+                     decode_samples=len(dec), prefill_samples=min(len(pre), FIT_MOST))
     out["prefill_median_tokens"] = _median(x for x, _ in pre)
     out["prefill_median_s"] = _median(y for _, y in pre)
     return out

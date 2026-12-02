@@ -160,20 +160,60 @@ def test_a_prefill_chunk_is_priced_from_a_line_fit_over_short_and_long_stages():
     assert plan.cuts == _plan(true, objective="prefill").cuts == (6,)
     chunk = {n: FIXED[n] + 2048 * PER[n] for n in FIXED}
     assert plan.est_prefill_s == pytest.approx(6 * chunk["alpha"] + 2 * chunk["beta"])
-    # Too narrow a token range reads the token-weighted mean, and so do two
+    # Too narrow a token range reads the median stage rate, and so do two
     # stages.
     narrow = profile.measure(_split_of_stages(4, COLD + _prefill_stages((32, 48, 64, 100))))
     a = narrow["nodes"]["alpha"]
     assert a["prefill_fixed_s"] == 0.0
     assert a["prefill_layer_s"] == pytest.approx(
-        (4 * FIXED["alpha"] + PER["alpha"] * 244) / 244)
+        PER["alpha"] + FIXED["alpha"] * (1 / 48 + 1 / 64) / 2)
     two = [(x, FIXED["alpha"] + PER["alpha"] * x) for x in (64, 2048)]
-    assert profile.prefill_fit(two) == (0.0, pytest.approx(sum(y for _, y in two) / 2112))
+    assert profile.prefill_fit(two) == (0.0, pytest.approx(
+        PER["alpha"] + FIXED["alpha"] * (1 / 64 + 1 / 2048) / 2))
     # So does a line with a term below 0.
     for line in ((-1e-4, 1e-6), (1e-3, -1e-7)):
         pts = [(x, line[0] + line[1] * x) for x in (200, 400, 800, 1600)]
         assert profile.prefill_fit(pts) == (0.0, pytest.approx(
-            sum(y for _, y in pts) / sum(x for x, _ in pts)))
+            line[1] + line[0] * (1 / 400 + 1 / 800) / 2))
+
+
+@pytest.mark.parametrize("n", [3, 4, 5])
+@pytest.mark.parametrize("slow", ["shortest", "longest"])
+@pytest.mark.parametrize("factor", [2, 5, 20])
+def test_one_slow_stage_of_a_few_moves_the_chunk_price_no_further_than_the_others(
+        n, slow, factor):
+    """Three to five stages, the shortest or the longest ``factor`` times
+    slower: the price of a 2048-token chunk stays within the other stages'
+    rates, and five stages read the line."""
+    fixed, per = 5e-5, 1e-6
+    xs = {3: (250, 900, 2048), 4: (250, 700, 1200, 2048),
+          5: (250, 700, 900, 1500, 2048)}[n]
+    # Three stages already read the line.
+    assert profile.prefill_fit((x, fixed + per * x) for x in xs) == (
+        pytest.approx(fixed), pytest.approx(per))
+    at = 0 if slow == "shortest" else n - 1
+    ys = [(fixed + per * x) * (factor if i == at else 1) for i, x in enumerate(xs)]
+    f, p = profile.prefill_fit(zip(xs, ys))
+    got, true = f + p * 2048, fixed + per * 2048
+    most = max(y / x for i, (x, y) in enumerate(zip(xs, ys)) if i != at) * 2048
+    assert 0.9 * true <= got <= most, (got / true, most / true)
+    if n == 5:
+        assert got == pytest.approx(true)
+
+
+def test_a_node_row_counts_the_stages_its_prefill_fit_read():
+    """More stages than the fit reads: the row counts the last FIT_MOST,
+    so folding it weighs the fit by them."""
+    many = profile.FIT_MOST + 44
+    stages = COLD + _prefill_stages([256, 512, 1024, 2048] * (many // 4))
+    got = profile.measure(_split_of_stages(4, stages))
+    assert got["nodes"]["alpha"]["prefill_samples"] == profile.FIT_MOST
+    doc = {"nodes": {"alpha": profile.node_entry(decode_layer_s=2e-3, prefill_layer_s=PER[
+        "alpha"] * 3, prefill_fixed_s=0.0, prefill_samples=profile.FIT_MOST)}, "links": {}}
+    assert profile.merge(doc, got, ids={}, chips={}, keep=4 * profile.FIT_MOST)
+    a = doc["nodes"]["alpha"]
+    assert a["prefill_samples"] == 2 * profile.FIT_MOST
+    assert a["prefill_layer_s"] == pytest.approx(2 * PER["alpha"])
 
 
 @pytest.mark.parametrize("factor", [2, 5, 20])
