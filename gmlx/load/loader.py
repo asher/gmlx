@@ -1649,20 +1649,32 @@ _INDEXER_SIDECAR_ARCHS = frozenset({"minimax-m3"})
 def _resolve_indexer_sidecar(
     gguf_path: str, arch: str | None, tensor_shapes: dict
 ) -> str | None:
-    """Path of the MSA indexer sidecar GGUF to merge, or None.
+    """Path of the MSA indexer sidecar GGUF to merge, or None
+    (:func:`indexer_sidecar`), with a warning when there is none or more
+    than one."""
+    return indexer_sidecar(gguf_path, arch, tensor_shapes, warn=loadlog.warn)
+
+
+def indexer_sidecar(gguf_path: str, arch: str | None, tensor_names, *,
+                    warn=None) -> str | None:
+    """Path of the MSA indexer sidecar GGUF a load of ``gguf_path`` merges,
+    or None.
 
     Only fires for ``_INDEXER_SIDECAR_ARCHS`` models whose GGUF lacks the
-    indexer tensors (either spelling). ``GMLX_INDEXER_SIDECAR`` overrides
-    discovery - a path, or ``0``/``off``/``none`` to disable; otherwise the
-    model's directory is scanned for ``*indexer*.gguf``. A sidecar-less
-    indexless model loads dense with a one-time quality warning.
-    ``GMLX_MSA_DISABLE=1`` skips the sidecar (and the warning) entirely.
+    indexer tensors (either spelling) among ``tensor_names``.
+    ``GMLX_INDEXER_SIDECAR`` overrides discovery - a path, or
+    ``0``/``off``/``none`` to disable; otherwise the model's directory is
+    scanned for ``*indexer*.gguf`` (:func:`discovery.indexer_sidecars`) and
+    the first taken. A sidecar-less indexless model loads dense with a
+    one-time quality warning through ``warn``, which also hears of more
+    than one sidecar. ``GMLX_MSA_DISABLE=1`` skips the sidecar (and the
+    warning) entirely.
     """
     if arch not in _INDEXER_SIDECAR_ARCHS:
         return None
     if os.environ.get("GMLX_MSA_DISABLE", "") == "1":
         return None  # MSA off: sanitize would drop the merged tensors anyway
-    if any(".indexer." in n or ".index_q_proj." in n for n in tensor_shapes):
+    if any(".indexer." in n or ".index_q_proj." in n for n in tensor_names):
         return None  # native MSA GGUF - nothing to merge
     env = os.environ.get("GMLX_INDEXER_SIDECAR")
     if env is not None:
@@ -1672,22 +1684,23 @@ def _resolve_indexer_sidecar(
         if not os.path.isfile(p):
             raise FileNotFoundError(f"GMLX_INDEXER_SIDECAR not found: {p}")
         return p
-    import glob
+    from gmlx.load.discovery import indexer_sidecars
 
     model_dir = os.path.dirname(os.path.abspath(gguf_path))
-    cand = sorted(glob.glob(os.path.join(model_dir, "*indexer*.gguf")))
+    cand = indexer_sidecars(model_dir)
     if not cand:
-        loadlog.warn(
-            f"{arch}: no MSA indexer tensors in the GGUF and no "
-            "*indexer*.gguf sidecar next to it - running DENSE attention. "
-            "The model is trained with sparse attention; dense output "
-            "degrades at long context (reasoning loops). Use an MSA-converted "
-            "GGUF or place an indexer sidecar beside the model "
-            "(GMLX_INDEXER_SIDECAR overrides discovery)."
-        )
+        if warn is not None:
+            warn(
+                f"{arch}: no MSA indexer tensors in the GGUF and no "
+                "*indexer*.gguf sidecar next to it - running DENSE attention. "
+                "The model is trained with sparse attention; dense output "
+                "degrades at long context (reasoning loops). Use an MSA-converted "
+                "GGUF or place an indexer sidecar beside the model "
+                "(GMLX_INDEXER_SIDECAR overrides discovery)."
+            )
         return None
-    if len(cand) > 1:
-        loadlog.warn(
+    if len(cand) > 1 and warn is not None:
+        warn(
             f"multiple indexer sidecars in {model_dir}; using {cand[0]} "
             "(set GMLX_INDEXER_SIDECAR to pick)"
         )

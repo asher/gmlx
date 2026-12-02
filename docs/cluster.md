@@ -162,12 +162,17 @@ Mac's config names by a file name or a path under `model_dirs` loads:
 when that name finds another file there now, in a folder after the push
 folder or in the folder its server runs in, the push is refused. Remove
 or rename that file there first. A push never makes an existing model
-name or id load another file, nor pair it with another projector,
-drafter, encoder or VAE in place of the one it pairs with now, though
-adding a file can rename the ids that discovery gives, as copying it by
-hand does. A projector or drafter for a model that has none yet is
-taken, so a model and then its projector can be pushed in that order.
-A file whose header the other Mac cannot read is refused too.
+name or id load another file, nor make its load open another
+projector, speech encoder, drafter, speech companion, indexer sidecar,
+encoder or VAE in place of the one it opens now, as when a load finds
+a drafter in an `MTP/` folder, though adding a file can rename the ids
+that discovery gives, as copying it by hand does. A projector or
+drafter for a model whose load finds none yet is taken, so a model and
+then its projector can be pushed in that order. A file whose header
+the other Mac cannot read is refused too, and so is a push while a
+folder or a file in the other Mac's model folders cannot be read; fix
+or remove it there and send the same file again, which resumes the
+copy received.
 `--verify-only` says
 whether the other Mac holds the GGUF and whether its disk has room for
 it, and sends

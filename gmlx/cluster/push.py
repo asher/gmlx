@@ -21,11 +21,13 @@ rules:
   what a bare path loads, as ``gmlx.config.resolve_path`` finds it over
   ``model_dirs`` and the working folder, is refused. So is one after
   which a model id the server's ``discover`` scans give now would load
-  another file, or pair with another one in place of the mmproj,
-  drafter, encoder or VAE it pairs with now, checked by the same scans
-  once every byte is in, and one whose scan fails, as on a header that
-  does not classify. An id that is only renamed or gone, or that gains
-  an mmproj or drafter it has none of now, is not refused.
+  another file, or open another one in place of a file its load opens
+  now beside it (mmproj or speech encoder, drafter, speech companion,
+  indexer sidecar, encoder, VAE), each found as its load finds it,
+  checked once every byte is in; and one whose scan fails or cannot
+  read a folder or a file it lists. An id that is only renamed or gone,
+  or whose load would find a file where it finds none now, is not
+  refused.
 - Before the first byte, the disk must hold the bytes still to come, the
   bytes the other pushes to that disk have still to come, and
   ``cluster.push_reserve_gb`` more; else the push is refused with the
@@ -393,6 +395,74 @@ def _apple_double(path: str) -> bool:
         return False
 
 
+class _Unread(Exception):
+    """A folder or a file the takeover's scans or searches could not read."""
+
+    def __init__(self, path: str, error: OSError):
+        super().__init__(path, error)
+        self.path, self.error = path, error
+
+
+# The id the takeover gives the server's embeddings model.
+_EMBEDDINGS = "server.embeddings"
+
+
+def _files_of(m, cfg) -> dict:
+    """The files a load of the discovered model ``m`` opens, real paths
+    or None: a chat model's (:func:`_load_files`), or an image model's
+    model, text encoder, VAE and encoder's projector."""
+    if hasattr(m, "vae"):
+        got = {"model": m.path, "encoder": m.encoder, "VAE": m.vae,
+               "encoder's mmproj": m.encoder_mmproj}
+    else:
+        got = _load_files(m, cfg)
+    return {k: _real(v) for k, v in got.items()}
+
+
+def _load_files(m, cfg) -> dict:
+    """The files a load of the discovered chat model ``m`` opens, each
+    found by the function the load finds it with: the model; its
+    projector, or the speech encoder serve pairs beside it
+    (``find_speech_encoder``); its drafter, the one named or, when it
+    drafts, the one its load finds (``companion_drafter``); its speech
+    companion (``asr.companion_path``); and its MSA indexer sidecar
+    (``loader.indexer_sidecar``)."""
+    from gmlx import asr
+    from gmlx.load import discovery, loader
+    from gmlx.load.config_synth import GGUF_ARCH_TO_MODEL_TYPE
+
+    arch = (discovery.header_meta(m.path) or {}).get("arch")
+    mmproj = m.mmproj
+    if mmproj is None and getattr(cfg, "family_defaults", True):
+        mmproj = discovery.find_speech_encoder(m.path)
+    drafter = m.draft_gguf
+    if drafter is None and m.speculative:
+        drafter = discovery.companion_drafter(GGUF_ARCH_TO_MODEL_TYPE.get(arch or ""), m.path)
+    explicit = m.asr if isinstance(m.asr, str) else None
+    names: list = []
+    if arch in loader._INDEXER_SIDECAR_ARCHS:
+        from gmlx.commands.tool_preflight import _shards
+        from gmlx.load.headerscan import scan_shards
+
+        names = [t.name for s in scan_shards(_shards(m.path), array_limit=0) for t in s.tensors]
+    return {"model": m.path, "mmproj": mmproj, "drafter": drafter,
+            "speech companion": asr.companion_path(m.path, explicit, m.asr is False),
+            "indexer sidecar": loader.indexer_sidecar(m.path, arch, names)}
+
+
+def _embeddings_files(cfg) -> dict:
+    """``{_EMBEDDINGS: {"mmproj": file}}`` for a GGUF embeddings model whose
+    projector the server pairs at its start (``server.embeddings_mmproj``
+    unset), as its start pairs it; else ``{}``."""
+    path = getattr(cfg, "embeddings", None)
+    if (not isinstance(path, str) or not path.endswith(".gguf")
+            or getattr(cfg, "embeddings_mmproj", None) is not None or not os.path.isfile(path)):
+        return {}
+    from gmlx.serve.embeddings import _paired_mmproj
+
+    return {_EMBEDDINGS: {"mmproj": _real(_paired_mmproj(path, cfg.model_dirs)[0])}}
+
+
 class Receiver:
     """Takes the files paired Macs push to this one, served on ``listener``:
     FILE_STAT, FILE_DATA and FILE_END. ``folder`` is the push folder, None
@@ -671,14 +741,16 @@ class Receiver:
 
     def _takeover(self, push: _Push) -> tuple[str, str, str] | None:
         """``(id, part, now)``: a model id the discover scans of the
-        server's config give now whose files would change once the pushed
-        file holds its name: ``part`` names the one that changes ("model",
-        or the mmproj, drafter, encoder or VAE it pairs with) and ``now``
-        what it is now. None when no id's files change; an id the scans no
-        longer give, renamed or gone, changes none, and a file of a kind
-        an id pairs with none of now, as a projector pushed after its
-        model, is no change. The pushed file is listed under its name and
-        read from its part, and the scans print nothing."""
+        server's config give now one of whose files would change once the
+        pushed files hold their names: ``part`` names it ("model", or a
+        file a load of the id opens beside it, :func:`_load_files`) and
+        ``now`` what it is now. None when none changes; an id the scans no
+        longer give changes none, and a part a load of an id finds nothing
+        for now, as a projector pushed after its model, is no change. The
+        pushed files are listed under their names and read from their
+        parts, the searches of a load see them there, and the scans print
+        nothing. Raises :class:`_Unread` for a folder or a file the scans
+        or the searches could not read."""
         cfg = self._config()
         if cfg is None:
             return None
@@ -687,45 +759,83 @@ class Receiver:
         base = discovery.before_discovery(cfg)
         if not getattr(base, "discover", None):
             return None
-        first = os.path.realpath(os.path.join(push.folder, push.files[0].name))
+        extra = {os.path.realpath(os.path.join(push.folder, f.name)): _fd_path(fd)
+                 for f, fin, fd in zip(push.files, push.final, push.fds) if not fin}
 
-        def files(extra) -> dict:
+        def found(extra) -> dict:
             images: list = []
-            with discovery.quiet():
-                found = discovery.discovered_models(base, images=images, extra=extra,
-                                                    raises=True)
-            out = {m.id: {"model": m.path, "mmproj": m.mmproj, "drafter": m.draft_gguf}
-                   for m in found}
-            out.update({im.id: {"model": im.path, "encoder": im.encoder, "VAE": im.vae,
-                                "encoder's mmproj": im.encoder_mmproj} for im in images})
-            return {mid: {k: _real(v) for k, v in got.items()} for mid, got in out.items()}
+            chat = discovery.discovered_models(base, images=images, extra=extra, raises=True)
+            out: dict = {m.id: m for m in chat}
+            out.update({im.id: im for im in images})
+            return out
 
-        now = files(None)
-        then = files({first: _fd_path(push.fds[0])})
-        for mid in sorted(set(now) & set(then)):
-            for part, was in now[mid].items():
-                if was is not None and then[mid][part] != was:
-                    return mid, part, was
+        with discovery.recording() as met, discovery.quiet():
+            now = found(None)
+            was = {mid: _files_of(m, base) for mid, m in now.items()}
+            was.update(_embeddings_files(cfg))
+            with discovery.as_if(extra):
+                then = found(extra)
+                same = {mid: m for mid, m in then.items()
+                        if mid in now and _real(m.path) == was[mid]["model"]}
+                got = {mid: _files_of(m, base) for mid, m in same.items()}
+                got.update(_embeddings_files(cfg))
+        if met:
+            raise _Unread(*met[0])
+        # An id given both times whose model changed has no files in got.
+        for mid in sorted(set(was) & (set(then) | set(got))):
+            for part, file in was[mid].items():
+                if file is not None and got.get(mid, {}).get(part) != file:
+                    return mid, part, file
         return None
+
+    def _shown(self, path: str) -> str:
+        """``path`` from the discover folder it lies in, under that
+        folder's name, or with ``~`` for home outside them."""
+        from gmlx.load import discovery
+        from gmlx.safe_path import tilde
+
+        cfg = self._config()
+        base = discovery.before_discovery(cfg) if cfg is not None else None
+        for spec in getattr(base, "discover", None) or ():
+            for root in [spec.dir] if spec.dir else list(base.model_dirs):
+                root = os.path.abspath(os.path.expanduser(root))
+                parts = discovery.parts_below(path, root)
+                if parts is not None:
+                    return os.path.join(os.path.basename(root),
+                                        *[p for p in parts if p != os.curdir])
+        return tilde(path)
 
     def _refuse_takeover(self, push: _Push) -> None:
         """Refuse a push that would change the files of a model id
         (:meth:`_takeover`), naming the id and what it loads now, or whose
-        scans fail, naming the error; the copy received stays in its
-        part."""
+        scans fail, naming the folder or the error; the copy received
+        stays in its part, and the same push sent again resumes it."""
         from gmlx.safe_path import tilde
 
-        first = push.files[0].name
+        first, me = push.files[0].name, self.listener.name
         stays = (f"a push never makes a model id load another file, so the copy received "
                  f"stays in {first}{PART}")
+        again = (f"fix or remove it and send {first} again, which resumes the copy kept in "
+                 f"{first}{PART}")
         try:
             got = self._takeover(push)
+        except _Unread as e:
+            where, err = self._shown(e.path), e.error
+            _log.warning("cluster: a push of %s is refused: the discover scan cannot read %s: %s",
+                         first, where, err)
+            raise PushError(Status.E_REFUSED, (
+                f"the discover scan on {me} with {first} in place cannot read {where} "
+                f"({err.strerror or type(err).__name__}): {again}")) from None
         except Exception as e:  # noqa: BLE001 - refused, never taken unchecked
             _log.warning("cluster: a push of %s is refused: the discover scan failed",
                          first, exc_info=True)
+            name = getattr(e, "filename", None)
+            where = (f" in {self._shown(os.path.dirname(name))}"
+                     if isinstance(name, str) and os.path.isabs(name) else "")
             raise PushError(Status.E_REFUSED, (
-                f"the discover scan on {self.listener.name} with {first} in place failed "
-                f"({_bare(f'{type(e).__name__}: {e}')}); {stays}")) from None
+                f"the discover scan on {me} with {first} in place failed{where} "
+                f"({_bare(f'{type(e).__name__}: {e}')}): fix or remove what fails and send "
+                f"{first} again, which resumes the copy kept in {first}{PART}")) from None
         if got is None:
             return
         mid, part, now = got
@@ -733,12 +843,12 @@ class Receiver:
                      "would change", first, part, mid, now)
         if part == "model":
             raise PushError(Status.E_REFUSED, (
-                f"{first} would take the model id {mid} on {self.listener.name}, which loads "
+                f"{first} would take the model id {mid} on {me}, which loads "
                 f"{tilde(now)} now, at the next reload or restart; {stays}"))
+        whose = "the embeddings model" if mid == _EMBEDDINGS else f"the model id {mid}"
         raise PushError(Status.E_REFUSED, (
-            f"{first} would change the {part} of the model id {mid} on {self.listener.name}, "
-            f"which is {tilde(now)} now, at the next reload or restart; "
-            f"{stays}"))
+            f"{first} would change the {part} of {whose} on {me}, which is {tilde(now)} now, "
+            f"at the next reload or restart; {stays}"))
 
     def _where(self, dir_fd: int, folder: str, identity: str, files: list, check: bool,
                read: _Count):

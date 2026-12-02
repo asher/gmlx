@@ -28,6 +28,8 @@ from __future__ import annotations
 
 import contextlib
 import contextvars
+import errno
+import fnmatch
 import os
 import re
 import sys
@@ -63,6 +65,66 @@ def _say(*args, **kw) -> None:
     """``print``, unless a ``quiet`` block runs."""
     if not _QUIET.get():
         print(*args, **kw)
+
+
+# Set while the companion searches see files as if in place (``as_if``):
+# their paths, and the file each header is read from.
+_AS_IF: contextvars.ContextVar[dict | None] = contextvars.ContextVar(
+    "gmlx_discover_as_if", default=None)
+# Set while the scans and searches record the errors they meet (``recording``).
+_MET: contextvars.ContextVar[list | None] = contextvars.ContextVar(
+    "gmlx_discover_met", default=None)
+
+
+@contextlib.contextmanager
+def as_if(extra: dict):
+    """The companion searches run in this block, on this thread, list each
+    path of ``extra`` in its folder and read its header from the file the
+    path maps to, as :func:`scan_dirs` lists its ``extra``."""
+    token = _AS_IF.set({os.path.abspath(p): src for p, src in (extra or {}).items()})
+    try:
+        yield
+    finally:
+        _AS_IF.reset(token)
+
+
+@contextlib.contextmanager
+def recording():
+    """Yield a list that receives ``(path, OSError)`` for each error that
+    the scans and companion searches run in this block, on this thread,
+    meet in a folder or a file they list, which they skip as ever. A
+    search that looks into a folder that is not there meets none."""
+    met: list = []
+    token = _MET.set(met)
+    try:
+        yield met
+    finally:
+        _MET.reset(token)
+
+
+def _met(path, e: OSError) -> None:
+    met = _MET.get()
+    if met is not None:
+        met.append((os.fspath(path), e))
+
+
+def _names(folder: str, *, looked: bool = True) -> list[str] | None:
+    """The sorted names in ``folder``, with those ``as_if`` lists there, or
+    None when it cannot be read. The error is recorded (``recording``),
+    unless the folder is not there and a search only ``looked`` into it."""
+    try:
+        names = os.listdir(folder)
+    except OSError as e:
+        if not (looked and e.errno in (errno.ENOENT, errno.ENOTDIR)):
+            _met(folder, e)
+        names = None
+    extra = _AS_IF.get()
+    if extra:
+        here = os.path.abspath(folder)
+        added = [os.path.basename(p) for p in extra if os.path.dirname(p) == here]
+        if added:
+            names = list(dict.fromkeys((names or []) + added))
+    return None if names is None else sorted(names)
 
 # Assistant-shape drafter arches (a separate GGUF that drafts for a target whose
 # hidden size it carries as a "backbone" field). The set is the fast path; the
@@ -324,7 +386,7 @@ def _image_dit_arch(arch: str | None) -> bool:
     return arch in image_arches()
 
 
-def _probe_mtp_only(path: str, kv) -> bool:
+def _probe_mtp_only(path: str, kv, strict: bool = False) -> bool:
     """True when ``path`` is a NextN/MTP sidecar (llama.cpp ``mtp-*.gguf``,
     e.g. nemotron_h_moe): it carries the SAME arch + metadata as its base
     model, differing only in the tensor table (nextn block, no trunk). Probe
@@ -339,12 +401,14 @@ def _probe_mtp_only(path: str, kv) -> bool:
     try:
         names = {t.name for t in scan_gguf(path, include_tensors=True).tensors}
     except Exception:
+        if strict:
+            raise
         return False
     return (any(".nextn." in n for n in names)
             and not any(n.startswith("blk.0.") for n in names))
 
 
-def _probe_dflash_container(path: str, kv) -> str | None:
+def _probe_dflash_container(path: str, kv, strict: bool = False) -> str | None:
     """The container of a ``dflash`` drafter, read off its tensor table.
     Other files keep a header-only read."""
     if read_string(kv, "general.architecture") != "dflash":
@@ -353,16 +417,25 @@ def _probe_dflash_container(path: str, kv) -> str | None:
     try:
         names = [t.name for t in scan_gguf(path, include_tensors=True).tensors]
     except Exception:
+        if strict:
+            raise
         return None
     return _arch_table.dflash_container(names)
+
+
+def _why(e: Exception, src: str) -> str:
+    """``e``'s words without the path of ``src`` it starts with."""
+    text = str(e)
+    return text[len(src) + 2:] if text.startswith(f"{src}: ") else text
 
 
 def classify_gguf(path: str, *, header: str | None = None,
                   strict: bool = False) -> ClassifiedGguf | None:
     """Read ``path``'s header and classify it. ``None`` if it can't be opened/read
     as a GGUF, or its header does not classify, as a value of the wrong type
-    (skipped by the scanner, with one line), which raises a ValueError
-    naming the file instead with ``strict``. Cheap on multi-GB files - header only.
+    (skipped by the scanner, with one line). With ``strict`` either raises a
+    ValueError naming the file instead, a scan the memory free cannot hold
+    included. Cheap on multi-GB files - header only.
     ``header`` is another path to read the file from, for a file classified
     under a name it does not hold yet."""
     from .headerscan import scan_gguf
@@ -370,16 +443,21 @@ def classify_gguf(path: str, *, header: str | None = None,
     try:
         kv = scan_gguf(src, include_tensors=False).kv
     except Exception as e:                       # not a GGUF / unreadable
+        if strict:
+            raise ValueError(f"{os.path.basename(path)}: its header cannot be read: "
+                             f"{_why(e, src)}") from e
+        if isinstance(e, OSError):
+            _met(path, e)
         _say(f"[discover] skipping {path}: {e}", file=sys.stderr)
         return None
     try:
         c = _classify_meta(kv, basename=os.path.basename(path), path=path,
-                           mtp_only=_probe_mtp_only(src, kv),
-                           container=_probe_dflash_container(src, kv))
+                           mtp_only=_probe_mtp_only(src, kv, strict),
+                           container=_probe_dflash_container(src, kv, strict))
     except Exception as e:                       # noqa: BLE001 - one odd header
         if strict:
             raise ValueError(f"{os.path.basename(path)}: its header does not classify: "
-                             f"{e}") from e
+                             f"{_why(e, src)}") from e
         _say(f"[discover] skipping {path}: its header does not classify: {e}",
              file=sys.stderr)
         return None
@@ -388,7 +466,10 @@ def classify_gguf(path: str, *, header: str | None = None,
         from gmlx.image.preflight import classify as image_kind
         try:
             dit = image_kind(src) == "image_dit"
-        except Exception:                        # noqa: BLE001 - stays a model
+        except Exception as e:                   # noqa: BLE001 - stays a model
+            if strict:
+                raise ValueError(f"{os.path.basename(path)}: its tensor table cannot be "
+                                 f"read: {_why(e, src)}") from e
             dit = False
         if dit:
             return ClassifiedGguf(c.path, "image-dit", None, False, c.quant,
@@ -477,14 +558,24 @@ def _read_sampling(kv) -> dict:
     return out
 
 
-def _read_header(path: str) -> tuple:
-    """The slow path behind :func:`header_meta`: open the GGUF and return
-    ``(ClassifiedGguf, general.name, sampling)``. Raises when unreadable."""
+def _read_header(path: str, src: str | None = None) -> tuple:
+    """The slow path behind :func:`header_meta`: open the GGUF (from
+    ``src`` when given) and return ``(ClassifiedGguf, general.name,
+    sampling)``. Raises when unreadable."""
     from .headerscan import scan_gguf
-    kv = scan_gguf(path, include_tensors=False).kv
+    src = src or path
+    kv = scan_gguf(src, include_tensors=False).kv
     c = _classify_meta(kv, basename=os.path.basename(path), path=path,
-                       mtp_only=_probe_mtp_only(path, kv))
+                       mtp_only=_probe_mtp_only(src, kv))
     return c, read_string(kv, "general.name"), _read_sampling(kv)
+
+
+def _meta_of(c, name, sampling) -> dict:
+    return {"arch": c.arch, "name": name, "kind": c.kind, "mtp": c.mtp,
+            "sampling": sampling, "drafter_kind": c.drafter_kind,
+            "declared": list(c.declared),
+            "speech_checkpoint": c.speech_checkpoint,
+            "decision": c.decision}
 
 
 _HEADER_CACHE_V = 7
@@ -499,13 +590,21 @@ def header_meta(path: str) -> dict | None:
     this is **silent** on failure - registration over a config that references a
     not-yet-pulled file must not spam stderr. A sharded model's configured path
     is its first shard, which carries the full KV block, so a plain read of the
-    given path suffices."""
+    given path suffices. A path ``as_if`` lists reads from its file,
+    uncached; a file that cannot be read is recorded (``recording``)."""
     ap = os.path.abspath(os.path.expanduser(path))
+    src = (_AS_IF.get() or {}).get(ap)
+    if src is not None:
+        try:
+            return _meta_of(*_read_header(ap, src))
+        except Exception:                        # noqa: BLE001 - as header_meta
+            return None
     if ap in _HEADER_MEMO:
         return _HEADER_MEMO[ap]
     try:
         st = os.stat(ap)
-    except OSError:
+    except OSError as e:
+        _met(ap, e)
         return None                              # not memoized: it may appear later
     disk = _load_header_cache()
     ent = disk.get(ap)
@@ -519,14 +618,13 @@ def header_meta(path: str) -> dict | None:
         return meta
     try:
         c, name, sampling = _read_header(ap)
+    except OSError as e:
+        _met(ap, e)
+        return None                              # not memoized: it may pass
     except Exception:
         _HEADER_MEMO[ap] = None                  # unreadable-as-GGUF is stable
         return None
-    meta = {"arch": c.arch, "name": name, "kind": c.kind, "mtp": c.mtp,
-            "sampling": sampling, "drafter_kind": c.drafter_kind,
-            "declared": list(c.declared),
-            "speech_checkpoint": c.speech_checkpoint,
-            "decision": c.decision}
+    meta = _meta_of(c, name, sampling)
     _HEADER_MEMO[ap] = meta
     disk[ap] = {"mtime": int(st.st_mtime), "size": st.st_size,
                 "v": _HEADER_CACHE_V, **meta}
@@ -580,9 +678,8 @@ def _pick_drafter(folders, arches: tuple, ap: str) -> str | None:
     win, then earlier folders, then the lexically first name."""
     best: tuple[int, str] | None = None
     for folder in dict.fromkeys(folders):
-        try:
-            names = sorted(os.listdir(folder))
-        except OSError:
+        names = _names(folder)
+        if names is None:
             continue
         for name in names:
             if not name.endswith(".gguf"):
@@ -643,6 +740,25 @@ def find_headless_drafter(
     return find_sibling_drafter(path, arches)
 
 
+def companion_drafter(model_type: str | None, path: str) -> str | None:
+    """The drafter GGUF a load of the model at ``path``, of ``model_type``,
+    takes when no drafter is named, or None: for a companion-only family
+    (``MTP_COMPANION_AUTO_MODEL_TYPES``) the one :func:`find_mtp_companion`
+    finds, for another one with drafter arches the one
+    :func:`find_headless_drafter` finds."""
+    if model_type not in _arch_table.MTP_COMPANION_AUTO_MODEL_TYPES:
+        arches = _arch_table.drafter_arches(model_type) if model_type else ()
+        return find_headless_drafter(path, arches) if arches else None
+    return find_mtp_companion(path, _arch_table.drafter_arches(model_type))
+
+
+def indexer_sidecars(folder: str) -> list[str]:
+    """The ``*indexer*.gguf`` files in ``folder``, sorted: the MSA indexer
+    sidecars a load of a model there chooses from (the first)."""
+    return [os.path.join(folder, n) for n in _names(folder, looked=False) or []
+            if not n.startswith(".") and fnmatch.fnmatch(n, "*indexer*.gguf")]
+
+
 def find_asr_companion(path: str) -> str | None:
     """The speech companion GGUF of the text model at ``path``, or None: one
     in the model's own folder, else one in a sibling repo folder named for
@@ -654,9 +770,8 @@ def find_asr_companion(path: str) -> str | None:
         return None
     ap = os.path.abspath(os.path.expanduser(path))
     for folder in [os.path.dirname(ap)] + _asr_repo_folders(ap, repo):
-        try:
-            names = sorted(os.listdir(folder))
-        except OSError:
+        names = _names(folder)
+        if names is None:
             continue
         for name in names:
             p = os.path.join(folder, name)
@@ -730,6 +845,9 @@ def find_speech_encoder(path: str) -> str | None:
         return None
     ap = os.path.abspath(os.path.expanduser(path))
     folder = os.path.dirname(ap)
+    if _AS_IF.get() or _MET.get() is not None:
+        names = _names(folder, looked=False)
+        return None if names is None else _speech_encoder_in(folder, names, ap, want)
     try:
         # Serve resolves a model per request: scan the folder once per change.
         key = (ap, os.stat(folder).st_mtime_ns)
@@ -764,24 +882,13 @@ def _asr_repo_folders(ap: str, repo: str) -> list:
         if parts[i].startswith("models--"):
             root = os.sep.join(parts[:i])
             out = []
-            try:
-                dirs = sorted(os.listdir(root))
-            except OSError:
-                return []
-            for d in dirs:
+            for d in _names(root) or []:
                 if d.startswith("models--") and d.lower().endswith("--" + repo.lower()):
                     snaps = os.path.join(root, d, "snapshots")
-                    try:
-                        out += [os.path.join(snaps, r) for r in sorted(os.listdir(snaps))]
-                    except OSError:
-                        continue
+                    out += [os.path.join(snaps, r) for r in _names(snaps) or []]
             return out
     base = os.path.dirname(os.path.dirname(ap))
-    try:
-        dirs = sorted(os.listdir(base))
-    except OSError:
-        return []
-    return [os.path.join(base, d) for d in dirs
+    return [os.path.join(base, d) for d in _names(base) or []
             if d.lower() == repo.lower() or d.lower().endswith("__" + repo.lower())]
 
 
@@ -793,11 +900,7 @@ def _sibling_drafter_folders(ap: str) -> list:
             out = []
             for repo in _marked_repo_names(parts[i]):
                 snaps = os.path.join(root, repo, "snapshots")
-                try:
-                    revs = sorted(os.listdir(snaps))
-                except OSError:
-                    continue
-                out += [os.path.join(snaps, r) for r in revs]
+                out += [os.path.join(snaps, r) for r in _names(snaps) or []]
             return out
     parent = os.path.dirname(ap)
     return [os.path.join(os.path.dirname(parent), repo)
@@ -930,11 +1033,15 @@ def _iter_gguf_files(root: str, recursive: bool, extra=None, heads=None):
     and that file."""
     root = os.path.abspath(os.path.expanduser(os.path.expandvars(root)))
     if not os.path.isdir(root):
+        try:
+            os.listdir(root)
+        except OSError as e:
+            _met(root, e)
         _say(f"[discover] not a directory: {root}", file=sys.stderr)
         return
     found = []
     if recursive:
-        for dirpath, dirs, files in os.walk(root):
+        for dirpath, dirs, files in os.walk(root, onerror=lambda e: _met(e.filename, e)):
             # A video pull's staging folders hold unchecked downloads.
             dirs[:] = [d for d in dirs if not d.startswith(".gmlx-pull-")]
             found += [os.path.join(dirpath, f) for f in files]
@@ -944,6 +1051,7 @@ def _iter_gguf_files(root: str, recursive: bool, extra=None, heads=None):
         except OSError as e:
             # Mirror the recursive branch (os.walk swallows errors): an
             # unreadable dir is skipped with a note, it must not abort serve/init.
+            _met(root, e)
             _say(f"[discover] cannot read {root}: {e.strerror}", file=sys.stderr)
             return
     if extra:
@@ -1183,11 +1291,26 @@ def _pair_images(classified, chat, used_ids: set, images,
     def read(path: str) -> str:
         return sources.get(path, path)
 
+    def shards(path: str) -> list | None:
+        """The file of each shard of a split DiT a shard of which is
+        listed before it holds its name, as ``sources`` maps them, so its
+        identity reads all of them; None for any other."""
+        folder, base = os.path.split(path)
+        try:
+            paths = [os.path.join(folder, n) for n in _shard_names(base)]
+        except ValueError:
+            return None
+        if len(paths) < 2 or not any(p in sources for p in paths):
+            return None
+        return [read(p) for p in paths]
+
     dits = []
     for c in classified:
         if c.kind != "image-dit":
             continue
-        got = catalog.dit_identity(read(c.path))
+        parts = shards(c.path)
+        got = (catalog.dit_identity(read(c.path), shards=parts) if parts
+               else catalog.dit_identity(read(c.path)))
         if got is None:
             _say(f"[discover] skip (an image GGUF gmlx does not load): "
                  f"{c.path}", file=sys.stderr)
@@ -1343,15 +1466,17 @@ def embedder_mmproj_beside(path: str) -> str | None:
         return None
     folder = os.path.dirname(ap)
     found = []
-    for name in sorted(os.listdir(folder)):
+    extra = _AS_IF.get() or {}
+    for name in _names(folder, looked=False) or []:
         fp = os.path.join(folder, name)
-        if not name.lower().endswith(".gguf") or fp == ap or not os.path.isfile(fp):
+        src = extra.get(fp)
+        if not name.lower().endswith(".gguf") or fp == ap or not (src or os.path.isfile(fp)):
             continue
-        c = classify_gguf(fp)
+        c = classify_gguf(fp, header=src) if src else classify_gguf(fp)
         if c is None or c.kind != "mmproj":
             continue
         try:
-            kv = scan_gguf(fp, include_tensors=False).kv
+            kv = scan_gguf(src or fp, include_tensors=False).kv
         except Exception:                   # noqa: BLE001 (an unreadable file)
             continue
         if mmproj_mismatch(kv, int(width)) is None:

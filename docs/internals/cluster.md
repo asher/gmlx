@@ -518,16 +518,35 @@ before discovery (`discovery.before_discovery`, which `merge_discovered`
 and a start with `--models-dir` keep), is scanned with
 `discovered_models` as it is and again with the first file listed under
 its name and read from its part (`scan_dirs(extra=...)`): the header,
-and the weights the image pairing reads. Both scans print nothing
-(`discovery.quiet`). An id of both scans whose model, mmproj or drafter,
-or for an image model its DiT, encoder, VAE or encoder mmproj, differs
-from one it has now is refused, naming the id and what it has now. A
-file of a kind the id pairs with none of now is no swap, so a projector
-or drafter pushed after its model is taken. An id renamed or gone is
-taken, as copying the file by hand does it. A scan that raises refuses
-the push, naming the error with each path cut to its file name, and so
-does a pushed header that does not classify, which a scan without the
-part skips. The push folder lies under a model folder by its real path
+and the weights the image pairing reads, every shard of a split DiT.
+Both scans print nothing (`discovery.quiet`). For each id the files its
+load opens are found by the functions the load finds them with
+(`push._load_files`): the model; its mmproj, or the speech encoder
+serve pairs (`find_speech_encoder`); its drafter, the one named or,
+when it drafts, the one its load finds (`discovery.companion_drafter`,
+the same call as `mtp_load._resolve_companion_drafter`); its speech
+companion (`asr.companion_path`); and its MSA indexer sidecar
+(`loader.indexer_sidecar`). The second pass runs under
+`discovery.as_if`, so those searches list the parts under their names
+and read their headers from them. A GGUF embeddings model whose mmproj
+the server pairs at its start counts its mmproj
+(`embeddings._paired_mmproj`). For an image model the files are its
+DiT, encoder, VAE and encoder mmproj. An id of both scans one of whose
+files differs from the one its load opens now is refused, naming the
+id and that file. A file for which the load finds nothing now is no
+swap, so a projector or drafter pushed after its model is taken. An id
+renamed or gone is taken, as copying the file by hand does it. Both
+passes run under `discovery.recording`, which collects each OSError the
+scans and searches meet and skip: a discover root gone or unreadable, a
+folder `os.walk` cannot list, a file or a link to nothing whose header
+cannot be read. Any one refuses the push, naming the path from its
+discover root (`Receiver._shown`), while a scan without the recording
+skips them as before. A scan that raises refuses the push, naming the
+error with each path cut to its file name, and so does a pushed header
+that does not classify or that the memory free cannot hold
+(`classify_gguf(strict=True)`), which a scan without the part skips.
+Either refusal says that the same push sent again resumes the copy
+kept in its part. The push folder lies under a model folder by its real path
 or by file identity (`discovery.parts_below`), so a folder named in
 another case on a volume that ignores case is one folder, for this rule
 and for the bare paths. Each part then takes its name with
