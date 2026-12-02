@@ -443,10 +443,11 @@ class HyV4DFly2Drafter(nn.Module):
         the confidence head, so a deferred cut's count reads one more when
         that row would have held too.
 
-        The block never reads the bonus on the host. ``lazy_bonus`` (an
-        array not yet read) is a block drafted behind the verify still in
-        flight: it is built whole and goes to the GPU in one submit at the
-        end. ``counted`` is ``(dead, most)``:
+        The block never reads the bonus on the host. ``lazy_bonus`` marks
+        a block drafted behind a verify still in flight, with
+        ``last_bonus`` an array not yet read: the block is built whole and
+        goes to the GPU in one submit at the end. ``counted`` is
+        ``(dead, most)``:
         the target's caches still hold the last verify's ``most + 1`` rows,
         of which the last ``dead`` (an array not read here) are rejected
         and rolled back once the count is known (``counted_ok``). The

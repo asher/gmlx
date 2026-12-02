@@ -221,3 +221,94 @@ def test_overlapping_marks_put_the_hook_back(monkeypatch):
     assert mod._VERIFY_LAYER_HOOK is hook
     b.__exit__(None, None, None)
     assert mod._VERIFY_LAYER_HOOK is None
+
+
+def _behind_run(monkeypatch, behind, floor, sampled, real):
+    """Counted DFly2 rounds on the tiny Hy4-flash target behind a verify in
+    one submission, the next block one buffer (``behind``) or cut into the
+    stock buffers. ``real`` is cb_phase.one_buffer as imported, which the
+    run wraps to note the caps each one-buffer submit of the draft ran
+    under. Returns the tokens, the drafter's lengths, the target's cache
+    states, the round counters and those caps."""
+    import contextlib
+
+    import numpy as np
+    from mlx.utils import tree_flatten
+
+    import gmlx.models.hy_v4_flash.model as hf
+    import gmlx.serve.cb_phase as cbp
+    import gmlx.spec.speculative as sp
+    from test_hy_v4_flash_dfly2 import (BLOCK, GREEDY_SEED, N_GEN,
+                                        PREFILL_CHUNK, _drafter, _lm,
+                                        _prompt, _sampler, _target)
+    monkeypatch.setattr(hf, "_VERIFY_LAYER_HOOK", None, raising=False)
+    monkeypatch.setattr(hf, "_VERIFY_ON_REQUEST", False)
+    monkeypatch.setattr(vs, "_ON", True)
+    monkeypatch.setattr(vs, "_MARKS", frozenset({1, 2}))
+    monkeypatch.setattr(sp, "_ACCEPT_COUNTED", True)
+    monkeypatch.setattr(sp, "_BEHIND_ONE_BUFFER", -1 if behind else 0)
+    stats = dict.fromkeys(sp._assume_stats, 0)
+    monkeypatch.setattr(sp, "_assume_stats", stats)
+    seen = []
+
+    @contextlib.contextmanager
+    def spy():
+        with real():
+            seen.append(tuple(kq.get_cb_caps()))
+            yield
+
+    monkeypatch.setattr(cbp, "one_buffer", spy)
+    lm = _lm(seed=GREEDY_SEED)
+    assert vs.enabled(lm)
+    drafter = _drafter(lm.args)
+    drafter.row_floor = floor
+    prompt = _prompt(lm)
+    target = _target(lm)
+    drafter.reset(target)
+    cache = lm.make_cache()
+    mx.random.seed(17)
+    submits = vs._state["submits"]
+    toks = list(sp.stream_speculative(
+        target, drafter, prompt, prompt_cache=cache, max_tokens=N_GEN,
+        sampler=_sampler() if sampled else None, draft_block_size=BLOCK,
+        prefill_chunk=PREFILL_CHUNK))
+    assert vs._state["submits"] > submits      # the verify went in one
+    states = [np.array(a.astype(mx.float32))
+              for _, a in tree_flatten([c.state for c in cache])
+              if isinstance(a, mx.array)]
+    return (toks, list(drafter.accept_lens), list(drafter.draft_lens),
+            states, stats, seen)
+
+
+@pytest.mark.parametrize("floor", [0.0, 0.05])
+@pytest.mark.parametrize("sampled", [False, True])
+def test_a_counted_block_behind_one_submit_goes_as_one_buffer(
+        monkeypatch, floor, sampled):
+    """Behind a verify in one submission, the counted round's next block
+    goes to the GPU as one buffer (GMLX_SPEC_BEHIND_ONE_BUFFER): each such
+    submit runs under the lifted caps, and the tokens, the drafter's
+    lengths and the target's cache states equal those of the block cut into
+    the stock buffers, greedy and sampled, at a row floor of 0 and above."""
+    import numpy as np
+
+    from gmlx.serve import cb_phase
+    from test_hy_v4_flash_dfly2 import BLOCK
+
+    caps = kq.get_cb_caps()
+    real = cb_phase.one_buffer
+    toks, acc, lens, want, stats, plain = _behind_run(
+        monkeypatch, False, floor, sampled, real)
+    toks2, acc2, lens2, got, stats2, lifted = _behind_run(
+        monkeypatch, True, floor, sampled, real)
+    assert stats["counted"] > 0 and stats2["counted"] == stats["counted"]
+    assert min(acc) < BLOCK - 1                 # rounds with rejected rows
+    # One more one-buffer submit for each counted block, every one of them
+    # under the lifted caps; the plain order's first blocks take theirs in
+    # both runs.
+    assert len(lifted) - len(plain) == stats2["counted"]
+    assert all(c == cb_phase._WHOLE for c in lifted)
+    assert kq.get_cb_caps() == caps
+    assert (toks2, acc2, lens2) == (toks, acc, lens)
+    assert len(want) == len(got)
+    for x, y in zip(want, got):
+        assert x.shape == y.shape and np.array_equal(x, y)

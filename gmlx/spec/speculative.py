@@ -379,6 +379,17 @@ _CUT_PREDICT = env_int("GMLX_SPEC_CUT_PREDICT", -1)
 # through it, and the host builds the verify while the GPU drafts. Unset
 # (-1): on where the drafter asks for it, else off.
 _DRAFT_ONE_BUFFER = env_int("GMLX_SPEC_DRAFT_ONE_BUFFER", -1)
+# The same for the next block drafted behind a verify still in flight
+# (counted or assumed accept). Behind a verify in one submission the host
+# reaches that block with the verify still running, so its one buffer is
+# encoded before the GPU needs it, its submit does not wait in MLX's hold
+# for the verify to drain, and the host builds the next verify while the
+# GPU drafts. Behind a verify cut into the stock buffers the host reaches
+# the block late, and one buffer would leave the GPU waiting for its whole
+# encode. Unset (-1): on where the draft goes as one buffer and the verify
+# as one submission (verify_submit); 1: wherever the draft goes as one
+# buffer; 0: off.
+_BEHIND_ONE_BUFFER = env_int("GMLX_SPEC_BEHIND_ONE_BUFFER", -1)
 
 
 def _verify_submit_settings(lm, drafter) -> tuple[bool, frozenset, int]:
@@ -1738,6 +1749,9 @@ def _owned_decode_rounds(
         from gmlx.serve.cb_phase import one_buffer as _draft_submit
     else:
         _draft_submit = contextlib.nullcontext
+    _behind_submit = (_draft_submit if _BEHIND_ONE_BUFFER > 0
+                      or (_BEHIND_ONE_BUFFER < 0 and _one_submit)
+                      else contextlib.nullcontext)
     _ahead_draft = ((_AHEAD_DRAFT > 0 if _AHEAD_DRAFT >= 0 else _ahead_lever)
                     and _ahead_ok and _ahead >= 2 and _ahead_predict > 0
                     and getattr(drafter, "draft_rows_cost", False))
@@ -2130,11 +2144,14 @@ def _owned_decode_rounds(
                                     # expected to run, scored one past.
                                     nbs = _ahead_rows(nbs - 1) + 1
                                     probe = {"probe_next": True}
-                            pre = _draft_block(
-                                w_bonus, nxt_hidden, None, nbs, draft_sampler,
-                                token_dtype, **draft_kwargs, **_cut_kwargs,
-                                lazy_bonus=True, **probe,
-                                **({"counted": counted} if counted else {}))
+                            with _behind_submit():
+                                pre = _draft_block(
+                                    w_bonus, nxt_hidden, None, nbs,
+                                    draft_sampler, token_dtype,
+                                    **draft_kwargs, **_cut_kwargs,
+                                    lazy_bonus=True, **probe,
+                                    **({"counted": counted} if counted
+                                       else {}))
                             _span("dr")
                     built = None
                     if (_VERIFY_PREBUILT and pre is not None and _ahead_ok
