@@ -48,8 +48,10 @@ Qwen3.8-27B prefill in 2048-token chunks peaked over FINE by 0.79 GiB at
 128 MB, 1.78 at 256, 4.18 at 512, 8.82 at 1024, 19.06 at 2048 and 48.46
 with no size cap. At 2048 the decode is fastest, with less than half the
 transients of no size cap. Over 8192 and 32768-token prompts in 512 and
-2048-token chunks, those transients stayed under ten times the cap
-(9.8 at most), and smaller chunks shrank them far less than smaller caps
+2048-token chunks, the transient over FINE was at most 10.18 times the
+cap on Gemma 4 26B-A4B Q6_K (a MoE), 9.8 on Qwen3.8-27B Q4_K_S, 8.19 on
+Qwen3.5-9B Q8_0 (a hybrid) and 6.95 on Qwen3-8B Q8_0, and the pricing
+takes 12. Smaller chunks shrank it far less than smaller caps on the 27B
 at 32768 tokens (15.08 GiB at 2048 MB in 512-token chunks), so the
 pricing steps the cap down and leaves the chunk be.
 
