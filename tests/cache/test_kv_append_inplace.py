@@ -412,8 +412,11 @@ def test_indexer_depends_keeps_the_append_in_place(inplace):
 
 
 def test_a_rooted_empty_value_slot_keeps_the_key_append_in_place(inplace):
-    # A cache that stores keys alone rebinds its zero-width value slot
-    # after each update (Hy4, Hy4-flash); its keys still append in place.
+    # A cache that stores keys alone roots its zero-width value slot after
+    # each update (Hy4, Hy4-flash): no write is left behind the slot, and
+    # its keys still append in place.
+    import io
+
     c, want = owned.KVCache(), []
     for i, n in enumerate((37, 1, 1, 1)):
         k, _ = _rows(n, i)
@@ -422,6 +425,9 @@ def test_a_rooted_empty_value_slot_keeps_the_key_append_in_place(inplace):
         want.append(np.asarray(k))
         if i == 0:
             inplace.clear()
+    dot = io.StringIO()
+    mx.export_to_dot(dot, c.values)
+    assert "shape=rectangle" not in dot.getvalue()
     assert len(inplace) == 6
     assert c.values.shape == (1, H, c.keys.shape[2], 0)
     np.testing.assert_array_equal(np.asarray(c.state[0]),

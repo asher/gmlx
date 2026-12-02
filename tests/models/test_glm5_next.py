@@ -1134,6 +1134,8 @@ def test_an_apc_restore_decodes_as_the_cache_it_stored(tmp_path, tier):
     # The indexer pool takes disjoint windows (no lookback). The restore
     # keeps that, so steps past the selection width give the logits and
     # caches of the cache it stored, bit for bit.
+    from helpers import apc_disk_restore
+
     from gmlx._vendor.mlx_vlm import apc
     from gmlx.cache.apc_pooling import install_pooling_apc_support
 
@@ -1144,21 +1146,8 @@ def test_an_apc_restore_decodes_as_the_cache_it_stored(tmp_path, tier):
             np.random.default_rng(9).integers(0, args.vocab_size, 32)]
     cache = model.make_cache()
     mx.eval(model(mx.array([toks[:14]]), cache=cache))
-    if tier == "memory":
-        restored = apc._clone_prompt_cache_for_apc(cache)
-    else:
-        store = apc.DiskBlockStore(tmp_path, namespace="t")
-        try:
-            store._write_exact_cache_snapshot(
-                store.dir / f"exact_{3:032x}{store.SUFFIX}",
-                apc._DiskExactCacheSnapshot(
-                    cache_hash=3, token_ids=tuple(toks[:14]), extra_hash=0,
-                    prompt_cache=cache))
-            _ids, _extra, restored = store.load_exact_cache(3)
-        finally:
-            stop = getattr(store, "close", None) or getattr(store, "stop", None)
-            if callable(stop):
-                stop()
+    restored = (apc._clone_prompt_cache_for_apc(cache) if tier == "memory"
+                else apc_disk_restore(tmp_path, cache, toks[:14]))
     pools = [c for e in restored for c in getattr(e, "caches", ())
              if isinstance(c, DS4PoolingCache)]
     assert pools and all(p.lookback is False for p in pools)

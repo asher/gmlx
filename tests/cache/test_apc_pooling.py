@@ -309,29 +309,14 @@ def test_disk_exact_roundtrip(tmp_path, mode):
             stop()
 
 
-def _disk_roundtrip(tmp_path, stack, cache_hash=5):
-    from gmlx._vendor.mlx_vlm import apc
-
-    store = apc.DiskBlockStore(tmp_path, namespace="t")
-    try:
-        store._write_exact_cache_snapshot(
-            store.dir / f"exact_{cache_hash:032x}{store.SUFFIX}",
-            apc._DiskExactCacheSnapshot(
-                cache_hash=cache_hash, token_ids=(1, 2, 3), extra_hash=0,
-                prompt_cache=stack))
-        return store.load_exact_cache(cache_hash)
-    finally:
-        stop = getattr(store, "close", None) or getattr(store, "stop", None)
-        if callable(stop):
-            stop()
-
-
 @pytest.mark.parametrize("lookback", [True, False])
 def test_a_restored_pool_keeps_its_lookback(tmp_path, lookback):
     # The disjoint-window pools of hy_v4_flash and glm5_next take no
     # lookback. A restore that turned it on would prepend the last window
     # to each completion and keep its row, so both tiers carry the flag,
     # and the restored pool pools the next windows as the source does.
+    from helpers import apc_disk_restore
+
     from gmlx._vendor.mlx_vlm import apc
 
     mx.random.seed(6)
@@ -340,7 +325,7 @@ def test_a_restored_pool_keeps_its_lookback(tmp_path, lookback):
     memory = apc._clone_cache_entry_for_apc(
         src, min_capacity_tokens=None, eval_targets=targets)
     mx.eval(*targets)
-    _ids, _extra, (disk,) = _disk_roundtrip(tmp_path, [src])
+    (disk,) = apc_disk_restore(tmp_path, [src], [1, 2, 3])
     for c in (memory, disk):
         _same_pool(src, c)
     kv = mx.random.normal((1, 9, D)).astype(mx.float16)
@@ -357,28 +342,23 @@ def test_a_restored_pool_keeps_its_lookback(tmp_path, lookback):
 
 
 def test_a_ratio_4_shard_without_the_lookback_flag_loads_as_a_miss(
-        tmp_path, monkeypatch):
+        tmp_path):
     # A shard written before the flag does not say whether its ratio-4
     # pool took lookback, so it is not restored; other ratios take none
     # and load as before.
-    from gmlx._vendor.mlx_vlm import apc
+    from helpers import apc_disk_restore
 
-    snap = apc.DiskBlockStore._snapshot_exact_cache_entry
-
-    def unflagged(self, c, prefix, arrays, metadata):
-        ok = snap(self, c, prefix, arrays, metadata)
+    def unflagged(prefix, metadata):
         metadata.pop(f"{prefix}_lookback", None)
-        return ok
 
-    monkeypatch.setattr(apc.DiskBlockStore, "_snapshot_exact_cache_entry",
-                        unflagged)
     mx.random.seed(7)
-    assert _disk_roundtrip(tmp_path / "a", [_pool(lookback=False)]) is None
+    assert apc_disk_restore(tmp_path / "a", [_pool(lookback=False)],
+                            [1, 2, 3], unflagged) is None
     wide = DS4PoolingCache(128)
     wide.update_and_fetch(mx.random.normal((1, 3, D)).astype(mx.float16))
-    loaded = _disk_roundtrip(tmp_path / "b", [wide])
+    loaded = apc_disk_restore(tmp_path / "b", [wide], [1, 2, 3], unflagged)
     assert loaded is not None
-    _same_pool(wide, loaded[2][0])
+    _same_pool(wide, loaded[0])
 
 
 def test_disk_roundtrip_zero_width_values(tmp_path):

@@ -374,11 +374,33 @@ def test_a_disk_shard_naming_another_class_is_a_miss(tmp_path, module,
         mx.set_default_device(prev)
 
 
-def test_a_second_request_joins_the_decode_batch_and_both_decode_as_alone(
-        monkeypatch):
-    # Hy4 merges a request into the running decode batch, which reads each
-    # row's empty value slots, and each row decodes as it does alone. On
-    # the CPU, for exact fp32.
+def test_a_joined_decode_batch_keeps_each_rows_value_slots_empty():
+    # A request joins the running decode batch through each cache's merge
+    # and extend, which read the row's value slots; they stay zero wide in
+    # the batch. On the CPU.
+    import importlib
+
+    ar = importlib.import_module("gmlx._vendor.mlx_vlm.generate.ar")
+    prev = mx.default_device()
+    mx.set_default_device(mx.cpu)
+    try:
+        mx.random.seed(3)
+        model = _model()
+        rows = []
+        for p in ([3, 9, 4, 7, 1], [5, 2, 8]):
+            c = model.make_cache()
+            mx.eval(model(mx.array([p]), cache=c))
+            rows.append(c)
+        _, widths = _held(ar._extend_cache(rows[0], rows[1]))
+    finally:
+        mx.set_default_device(prev)
+    assert widths == {0}
+
+
+def test_a_joined_decode_batch_still_decodes_each_row_as_alone(monkeypatch):
+    # A guard, which holds with the one-column value slots too: Hy4 merges
+    # a request into the running decode batch, and each row decodes as it
+    # does alone. On the CPU, for exact fp32.
     import importlib
 
     from gmlx.models.vlm_text_only import TextOnlyModel
