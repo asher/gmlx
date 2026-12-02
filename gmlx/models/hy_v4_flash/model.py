@@ -195,6 +195,23 @@ def _zero_values(B: int, L: int, dtype) -> mx.array:
     return _zero_values_const(B, L, dtype).__copy__()
 
 
+def _keep_writes(kv_cache, pool_cache) -> None:
+    """Hang the cache writes a step does not read on the keys the next
+    step reads, so each is evaluated a step later. Unread, a write's graph
+    grows until the step-block eval: the value slot, which holds nothing,
+    and the indexer's pool, which nothing reads below the selection width
+    (on the released model, every pooled row's pooling up to 2048 keys)."""
+    deps = []
+    for v in (kv_cache.values,) + (
+            () if pool_cache is None else pool_cache.stored_arrays):
+        if isinstance(v, (tuple, list)):
+            deps.extend(v)
+        elif v is not None:
+            deps.append(v)
+    if deps:
+        depends_keys(kv_cache, deps)
+
+
 @functools.cache
 def _no_rows(B: int, L: int) -> mx.array:
     """An index list that names no row, for a decode step with no picked
@@ -1092,16 +1109,12 @@ class HyV4FlashAttention(nn.Module):
         sel = None
         if self.indexer is not None:
             sel = self.indexer(x, qr, pool_cache, offset, pos)
-            if pool_cache is not None and kv_cache is not None:
-                # Keep the pool write on the graph when the selection goes
-                # unused, so the graph does not grow across steps.
-                buf = pool_cache.buf_kv
-                if buf is not None:
-                    depends_keys(kv_cache, (buf, pool_cache.buf_gate))
             if self.keep_sel:
                 object.__setattr__(self, "last_sel", sel)
             if _sparse_disabled():
                 sel = None
+        if kv_cache is not None:
+            _keep_writes(kv_cache, pool_cache)
 
         out = None
         if L <= _GATHER_MAX_L:

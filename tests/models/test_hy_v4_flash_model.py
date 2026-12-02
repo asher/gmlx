@@ -297,6 +297,43 @@ def test_a_deep_prefill_chunk_is_sized_by_the_pooled_scores(monkeypatch):
     assert pd.score_transient_bytes(model, cache, depth) < 0.5e9
 
 
+def _pending_nodes(arrays) -> int:
+    """Primitive nodes not yet evaluated behind ``arrays``."""
+    import io
+
+    f = io.StringIO()
+    mx.export_to_dot(f, *[a for a in arrays if a is not None])
+    return f.getvalue().count("shape=rectangle")
+
+
+@pytest.mark.parametrize("rows", [1, 3])
+def test_a_step_leaves_no_cache_write_to_grow_unevaluated(rows):
+    # Below the selection width no step reads the indexer's pool, and no
+    # step reads a value slot. Evaluating only each step's logits, as a
+    # decode loop does, must still evaluate those writes a step later, or
+    # their graph grows with every step until the next full eval. A step
+    # of 3 rows is a verify block's form.
+    model = _model(index_topk=64)
+    ids = [int(v) for v in np.random.default_rng(5).integers(0, VOCAB, 64)]
+    cache = model.make_cache()
+    mx.eval(model(mx.array([ids[:5]]), cache), [c.state for c in cache])
+    pools, values, a = [], [], 5
+    for _ in range(24 // rows):
+        mx.eval(model(mx.array([ids[a:a + rows]]), cache))
+        a += rows
+        kv = [split_cache(c)[0] for c in cache]
+        pool = [split_cache(c)[1] for c in cache]
+        pools.append(_pending_nodes(
+            [t for p in pool if p is not None for t in p.state]))
+        values.append(_pending_nodes([c.values for c in kv]))
+    assert a <= 64
+    half = len(pools) // 2
+    # A pooled row lands every 4 keys, so the count cycles; it must not
+    # climb.
+    assert max(pools[half:]) <= max(pools[:half]), pools
+    assert max(values[half:]) <= max(values[:half]), values
+
+
 def test_a_sliding_window_layer_holds_its_window_alone(monkeypatch):
     model = _model()
     ids = [int(v) for v in np.random.default_rng(4).integers(0, VOCAB, 41)]

@@ -189,6 +189,13 @@ class DS4PoolingCache(_BaseCache):
         return self._fp4
 
     @property
+    def stored_arrays(self):
+        """The arrays the cache is stored in, for a graph dependency: the
+        remainder buffers and the pooled buffer or its packed parts. None
+        for one not allocated. Builds no graph node."""
+        return (self.buf_kv, self.buf_gate, self._pbuf)
+
+    @property
     def pooled_rows(self):
         """The pooled rows as an array whatever the storage mode."""
         return pool_rows(self.pooled)
@@ -941,6 +948,11 @@ class DS4BatchPoolingCache(_BaseCache):
         causal = pool_idx < (query_pos[..., None] // self.ratio)
         mask = causal & valid
         return mask
+
+    @property
+    def stored_arrays(self):
+        """As on DS4PoolingCache: the remainder buffers and the pool."""
+        return (self.buf_kv, self.buf_gate, self.pooled)
 
     @property
     def state(self):
