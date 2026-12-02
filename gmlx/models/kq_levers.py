@@ -48,12 +48,14 @@ class RecordTable(dict):
             pass
 
 
-def record_graph(inputs: list, outputs: list, direct_only: bool = True):
+def record_graph(inputs: list, outputs: list, direct_only: bool = True,
+                 level: int = 2):
     """(handle, picked inputs, output refs): the graph from ``inputs`` to
     ``outputs`` with the inputs it does not read left out. An output that
     is an input is passed through. None where kq refuses the graph, or
     with ``direct_only`` where kq will not replay it as Metal calls (it
-    would run its primitives one by one, slower than the plain call)."""
+    would run its primitives one by one, slower than the plain call).
+    ``level`` is kq's barrier level (``kq.fuse_graph``)."""
     import mlx_kquant as kq
 
     ins = {id(a): i for i, a in enumerate(inputs)}
@@ -78,7 +80,7 @@ def record_graph(inputs: list, outputs: list, direct_only: bool = True):
         pick = [i for i, u in enumerate(used) if u or i == 0]
         # Barrier groups: fewer barriers than the walk's order, same bits.
         handle = kq.fuse_graph([inputs[i] for i in pick], outs, direct=True,
-                               level=2)
+                               level=level)
     except (ValueError, RuntimeError, TypeError):
         return None
     if (direct_only

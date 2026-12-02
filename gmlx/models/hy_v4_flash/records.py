@@ -57,6 +57,9 @@ STATS = {"recorded": 0, "replayed": 0, "built": 0, "plain": 0}
 # one, slower than the plain build: it is built plain. Tests turn this
 # off to check the records on any kq.
 DIRECT_ONLY = [True]
+# Barrier level of the records (kq.fuse_graph): level 2's regrouping took
+# more GPU time than the plain call at 3 to 6 rows, level 1 less.
+LEVEL = 1
 
 
 def enabled() -> bool:
@@ -188,7 +191,7 @@ def _segment(segs: dict, name, ins: list, build) -> list:
     if rec is None:
         made = None
         if _HELD[0] < _max_handles():
-            made = record_graph(ins, outs, DIRECT_ONLY[0])
+            made = record_graph(ins, outs, DIRECT_ONLY[0], LEVEL)
         if made is None:
             segs[name] = "built"
         else:
