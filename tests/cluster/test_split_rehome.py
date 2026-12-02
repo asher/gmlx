@@ -8,17 +8,18 @@ import dataclasses
 import logging
 import os
 import threading
-import time
 from types import SimpleNamespace
 
+import mlx.core as mx
 import pytest
 
 from gmlx.cluster.identity import gguf_identity
 from gmlx.cluster.placement import Pins
 from gmlx.config import ModelClusterCfg
 from gmlx.serve import capacity, residency_keepalive
-from gmlx.serve.residency_types import SEGMENT_KIND, building_split
-from split_macs import WONT, Mac, Spec, pair_both, segments, split_entry
+from gmlx.serve.residency_teardown import wait_split_closes
+from gmlx.serve.residency_types import SEGMENT_KIND, SegmentNoRoom, building_split, rehoming
+from split_macs import WONT, Mac, Spec, drive, pair_both, segments, split_entry, whole_logits
 from test_loader_api import _mint_tiny_llama
 
 pytestmark = pytest.mark.host_gb(64)
@@ -81,15 +82,20 @@ def _split(m, spec=None):
 def gate(monkeypatch):
     """The measured gate of alpha's own whole build or question: it defers
     (``short_bytes`` short, 3 GB unless set) while ``gate['short']`` and
-    records the bytes each read took as freeing. A split's build, and the
-    segment loads on their own threads, pass."""
-    state = {"short": False, "short_bytes": 3e9, "freeing": []}
+    records the bytes each read took as freeing. A split's build of
+    alpha's share defers so while ``gate['share']``, and the segment loads
+    on their own threads pass."""
+    state = {"short": False, "share": False, "short_bytes": 3e9, "freeing": []}
 
     def check(weight_bytes, model_id, **kw):
         prep = building_split.get()
         if threading.current_thread().name.startswith("gmlx-segment-load"):
             return
         if prep is not None and prep.ready:
+            if state["share"]:
+                e = capacity.LoadDeferred("model load deferred: short")
+                e.short_bytes = state["short_bytes"]
+                raise e
             return
         state["freeing"].append(capacity.freeing_now(kw.get("freeing_bytes", 0)))
         if state["short"]:
@@ -264,6 +270,58 @@ def _chat(mac, path):
     return [e for e in mac.pool._entries.values() if e.model_path == path and e.is_chat]
 
 
+def _taken_at_close(m, entry, then):
+    """The question finds room; ``then()`` runs as the re-home takes
+    ``entry`` out of the pool, before the whole load."""
+    pool = m.alpha.pool
+    real = pool._detach
+
+    def detach(e, torn):
+        real(e, torn)
+        if e is entry:
+            then()
+
+    pool._detach = detach
+
+
+def _before_the_whole_load(m, then):
+    """``then()`` runs once the split has closed, before the whole load,
+    on a thread of its own, as another request's load would."""
+    pool = m.alpha.pool
+    real = pool.acquire
+    ran: list = []
+
+    def acquire(*a, **k):
+        if rehoming.get() is not None and not ran:
+            ran.append(1)
+            t = threading.Thread(target=then)
+            t.start()
+            t.join(60)
+        return real(*a, **k)
+
+    pool.acquire = acquire
+
+
+def _beta_full(m, monkeypatch):
+    """Beta has no room for a segment it does not hold now."""
+    real = m.beta.pool.acquire
+
+    def acquire(path, adapter_path, model_kind, **kw):
+        if model_kind == SEGMENT_KIND:
+            raise SegmentNoRoom("beta's room was taken")
+        return real(path, adapter_path, model_kind, **kw)
+
+    monkeypatch.setattr(m.beta.pool, "acquire", acquire)
+
+
+def _serves(m, entry):
+    """``entry``'s split runs the whole model's forward."""
+    split = entry.split
+    got = drive(split.owner, split.owner.make_cache())
+    for g, w in zip(got, whole_logits(m.path)):
+        assert mx.array_equal(g, w)
+
+
 def test_a_rehome_drains_no_segment_another_mac_placed_here(macs, gate, monkeypatch,
                                                             caplog):
     """The whole load after the question is short at its measure, and a
@@ -296,24 +354,24 @@ def test_a_rehome_drains_no_segment_another_mac_placed_here(macs, gate, monkeypa
 @pytest.mark.parametrize("beta", ["up", "down"])
 def test_a_rehome_unloads_no_other_model(make_node, gguf, monkeypatch, gate, caplog, beta):
     """An idle model loaded between the question and the load leaves no
-    room for the whole model: the model splits again, or with beta down
-    its load defers and its next request loads it. The idle model stays."""
+    room for the whole model: the model splits again over beta's segment,
+    or with beta gone since the close it unloads and its next request
+    loads it. The idle model stays."""
     caplog.set_level(logging.INFO)
     m = _macs(make_node, gguf, monkeypatch, budget_gb=1.6,
               footprints={gguf[0]: 1.0, os.path.join(os.path.dirname(gguf[0]), "zed.gguf"): 0.8})
     try:
-        entry, _seg = _split(m)
+        entry, seg = _split(m)
+        hops = list(entry.split.hops)
         m.short["now"] = False
-        real = m.alpha.pool._rehome_fits
 
-        def fits(e):
-            got = real(e)
+        def taken():
             m.alpha.acquire(m.zed, Spec())
             if beta == "down":
-                m.alpha.splits._down["beta"] = (time.monotonic() + 600, "down", 1.0)
-            return got
+                for h in hops:
+                    h.link.close("beta went down")
 
-        m.alpha.pool._rehome_fits = fits
+        _before_the_whole_load(m, taken)
         m.clock[0] += IDLE
         assert m.alpha.pool.rehome_idle() == [m.path]
         (zed,) = _chat(m.alpha, m.zed)
@@ -321,10 +379,13 @@ def test_a_rehome_unloads_no_other_model(make_node, gguf, monkeypatch, gate, cap
         if beta == "up":
             (again,) = _chat(m.alpha, m.path)
             assert again is not entry and again.split is not None
+            assert segments(m.beta) == [seg]
         else:
             assert _chat(m.alpha, m.path) == []
-            assert ("cluster: tiny.gguf did not load after its split closed (model load "
-                    "deferred: tiny.gguf does not fit beside the models resident here") in caplog.text
+            assert ("cluster: tiny.gguf did not load whole (the whole model does not fit beside "
+                    "the models resident here), and its split did not form again (its segment "
+                    "on beta: its link closed); it unloads, and its next request loads it"
+                    ) in caplog.text
     finally:
         m.alpha.close()
         m.beta.close()
@@ -477,3 +538,237 @@ def test_an_unload_resets_the_wait(macs, gate):
     m.clock[0] += IDLE
     assert m.alpha.pool.rehome_idle() == [m.path]
     assert split_entry(m.alpha, m.path).split is None
+
+
+@pytest.mark.parametrize("pinned", [False, True], ids=["plain", "pinned"])
+def test_a_rehome_whose_whole_load_is_short_forms_the_split_again_over_its_segments(
+        macs, gate, monkeypatch, caplog, pinned):
+    """Memory is taken as the split closes: the whole load is short at its
+    measure, and beta has no room for a segment it does not hold. The
+    split forms again with its old plan over the segment kept loaded on
+    beta, with no new LOAD, and serves the model's next request, a pinned
+    model's too."""
+    m = macs
+    caplog.set_level(logging.INFO)
+    if pinned:
+        m.alpha.pool._pinned_paths.add(m.path)
+    entry, seg = _split(m)
+    m.short["now"] = False
+
+    def taken():
+        gate["short"] = True
+        _beta_full(m, monkeypatch)
+
+    _taken_at_close(m, entry, taken)
+    m.clock[0] += IDLE
+    assert m.alpha.pool.rehome_idle() == [m.path]
+    (again,) = _chat(m.alpha, m.path)
+    assert again is not entry and again.split is not None
+    assert segments(m.beta) == [seg] and not seg.gone.is_set()
+    assert m.alpha.acquire(m.path, Spec(cluster=PINNED)) is again
+    _serves(m, again)
+    assert ("cluster: tiny.gguf is split again: the whole model did not fit at its load; "
+            "the next try waits 600 s idle") in caplog.text
+
+
+def test_a_rehome_whose_share_no_longer_fits_unloads_the_model_and_drains_nothing(
+        macs, gate, caplog):
+    """As the split closes, memory is taken past this Mac's share too, and
+    a busy segment beta placed on alpha would cover it: nothing drains.
+    The model unloads with one line naming both, the segment kept on beta
+    unloads, and the model's next request loads it as a cold load does."""
+    m = macs
+    caplog.set_level(logging.INFO)
+    m.beta.pool._wont_fit = lambda *a, **k: WONT
+    assert m.beta.acquire(m.other, Spec(cluster=PINNED)).split is not None
+    (theirs,) = [s for s in segments(m.alpha) if s.model_path == m.other]
+    held = m.alpha.pool.acquire(m.other, None, SEGMENT_KIND,
+                                cache_key_extra=theirs.cache_key[3:],
+                                build_spec=theirs.segment.spec)
+    try:
+        entry, seg = _split(m)
+        m.short["now"] = False
+        m.alpha.pool.drain_wait_s = 1.0
+        gate["short_bytes"] = 1.0
+        _taken_at_close(m, entry, lambda: gate.update(short=True, share=True))
+        m.clock[0] += IDLE
+        assert m.alpha.pool.rehome_idle() == [m.path]
+        assert _chat(m.alpha, m.path) == []
+        assert not theirs.draining and "draining" not in caplog.text
+        assert seg.gone.wait(60)
+        assert ("cluster: tiny.gguf did not load whole (the whole model is short of the room "
+                "free now: model load deferred: short), and its split did not form again "
+                "(this Mac's share, ") in caplog.text
+        assert ("short of the room free now); it unloads, and its next request loads it"
+                in caplog.text)
+        gate.update(short=False, share=False)
+        assert m.alpha.acquire(m.path, Spec(cluster=PINNED)).split is None
+    finally:
+        m.alpha.pool.release(held)
+
+
+def test_a_moe_rehome_whose_experts_no_longer_fit_forms_the_split_again(macs, gate,
+                                                                       monkeypatch):
+    """As the split closes, a MoE's keep check finds its resident set no
+    longer fits, and beta has no room for a segment it does not hold: the
+    split forms again over the segment kept, and no expert streams."""
+    from gmlx.stream import table_stream
+
+    m = macs
+    entry, seg = _split(m)
+    m.short["now"] = False
+    streamed: list = []
+    monkeypatch.setattr(table_stream, "stream_experts_for_memory",
+                        lambda path, why=None: streamed.append(why))
+    no_room = SimpleNamespace(fits=False, reason="the experts do not fit", unwired_bytes=None,
+                              table_bytes=0, mtp_off=False, settle_bytes=0)
+
+    def taken():
+        monkeypatch.setattr(m.alpha.pool, "_keep_check", lambda *a, **k: (no_room, 0, 0))
+        _beta_full(m, monkeypatch)
+
+    _taken_at_close(m, entry, taken)
+    m.clock[0] += IDLE
+    assert m.alpha.pool.rehome_idle() == [m.path]
+    (again,) = _chat(m.alpha, m.path)
+    assert again.split is not None and segments(m.beta) == [seg]
+    assert [w for w in streamed if w] == []
+    _serves(m, again)
+
+
+def test_a_whole_build_that_fails_after_its_gate_forms_the_split_again(macs, gate,
+                                                                      monkeypatch):
+    """The whole build fails past its gate (its capacity table refuses
+    width 1): the split forms again over the segment kept and serves."""
+    m = macs
+    real = capacity.install_boot_table
+    refuse = {"on": False}
+
+    def table(gguf_path, weight_bytes, model_id, env=None, kv_costs=None):
+        if refuse["on"] and kv_costs is None and gguf_path == m.path:
+            raise RuntimeError(f"model cannot fit at width 1: {model_id}")
+        return real(gguf_path, weight_bytes, model_id, env=env, kv_costs=kv_costs)
+
+    monkeypatch.setattr(capacity, "install_boot_table", table)
+    entry, seg = _split(m)
+    m.short["now"] = False
+    _taken_at_close(m, entry, lambda: refuse.update(on=True))
+    m.clock[0] += IDLE
+    assert m.alpha.pool.rehome_idle() == [m.path]
+    (again,) = _chat(m.alpha, m.path)
+    assert again.split is not None and segments(m.beta) == [seg]
+    _serves(m, again)
+
+
+def test_the_peers_segments_unload_only_once_the_whole_entry_is_in_place(macs, gate,
+                                                                         monkeypatch):
+    """While the whole model builds, the split's segment on beta stays
+    loaded and its link open; once the whole entry is in place it
+    unloads."""
+    m = macs
+    real = capacity.install_boot_table
+    entry, seg = _split(m)
+    hops = list(entry.split.hops)
+    m.short["now"] = False
+    seen: list = []
+
+    def table(gguf_path, weight_bytes, model_id, env=None, kv_costs=None):
+        if kv_costs is None and gguf_path == m.path:
+            assert wait_split_closes(30)
+            seen.append([h.link.closed for h in hops])
+        return real(gguf_path, weight_bytes, model_id, env=env, kv_costs=kv_costs)
+
+    monkeypatch.setattr(capacity, "install_boot_table", table)
+    m.clock[0] += IDLE
+    assert m.alpha.pool.rehome_idle() == [m.path]
+    assert seen == [[False]]
+    assert split_entry(m.alpha, m.path).split is None
+    assert wait_split_closes(30) and all(h.link.closed for h in hops)
+    assert seg.gone.wait(60) and segments(m.beta) == []
+
+
+def test_the_rehomed_entry_takes_the_ttl_its_last_request_set(macs, gate):
+    m = macs
+    t0 = m.clock[0]
+    entry = m.alpha.acquire(m.path, Spec(cluster=PINNED), ttl=900)
+    m.short["now"] = False
+    m.clock[0] = t0 + 10
+    assert m.alpha.acquire(m.path, Spec(cluster=PINNED), ttl=3600) is entry
+    m.clock[0] = t0 + 10 + IDLE
+    assert m.alpha.pool.rehome_idle() == [m.path]
+    (now,) = _chat(m.alpha, m.path)
+    assert now.split is None and now.ttl == 3600
+    m.clock[0] = t0 + 10 + 3599
+    assert m.alpha.pool.reap_idle() == []
+    m.clock[0] = t0 + 10 + 3600
+    assert m.alpha.pool.reap_idle() == [m.path]
+
+
+def test_the_question_waits_for_no_segment_the_governor_took(macs, gate, monkeypatch, caplog):
+    """While segments the memory governor took still tear down, the
+    question waits for none of them and reads the whole model short: the
+    split stays, and its next try waits longer."""
+    m = macs
+    caplog.set_level(logging.INFO)
+    entry, _seg = _split(m)
+    m.short["now"] = False
+    m.alpha.pool.drain_wait_s = 1.0
+    pool = m.alpha.pool
+    monkeypatch.setattr(pool, "shed_segment_bytes", lambda: int(2e9))
+    waits: list = []
+    real = pool._shed_settled
+    monkeypatch.setattr(pool, "_shed_settled", lambda: waits.append(1) or real())
+    m.clock[0] += IDLE
+    assert pool.rehome_idle() == [] and waits == []
+    assert split_entry(m.alpha, m.path) is entry
+    assert ("cluster: tiny.gguf does not fit this Mac whole yet; it stays split, and the "
+            "next try waits 600 s idle") in caplog.text
+
+
+def test_the_question_runs_with_the_build_lock_held_to_the_close(macs, gate):
+    """No build of this process lands between the question's measure and
+    the close."""
+    m = macs
+    pool = m.alpha.pool
+    _split(m)
+    m.short["now"] = False
+    held: list = []
+    real = pool._rehome_fits
+    pool._rehome_fits = lambda e: held.append(pool._build_lock.locked()) or real(e)
+    m.clock[0] += IDLE
+    assert pool.rehome_idle() == [m.path] and held == [True]
+
+
+def test_a_split_rehomes_when_a_reload_removes_the_id_that_built_it(macs, gate):
+    """Two ids load the file under one signature and share the split; a
+    reload removes the id that built it. The other still names it, so it
+    re-homes."""
+    from gmlx.config import build_config
+    from gmlx.serve import bridge_vlm as serving
+
+    m = macs
+    pool = m.alpha.pool
+    cl = {"cuts": [2]}
+
+    def load(mid):
+        _path, spec = serving.resolve_request_model(mid)
+        entry = pool.acquire(m.path, None, "auto", cache_key_extra=spec.load_signature(),
+                             build_spec=spec, loaded_as=mid)
+        pool.release(entry)
+        return entry
+
+    try:
+        serving.register_resolved_models(build_config(
+            {"models": {"a": {"path": m.path, "cluster": cl},
+                        "b": {"path": m.path, "cluster": cl}}}))
+        entry = load("a")
+        assert load("b") is entry and entry.split is not None
+        serving.register_resolved_models(build_config(
+            {"models": {"b": {"path": m.path, "cluster": cl}}}))
+        assert load("b") is entry
+        m.short["now"] = False
+        m.clock[0] += IDLE
+        assert pool.rehome_idle() == [m.path]
+        assert split_entry(m.alpha, m.path).split is None
+    finally:
+        serving.clear_resolved_models()

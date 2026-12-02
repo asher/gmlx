@@ -45,6 +45,7 @@ Mac that coordinates a split of the file or serves it whole
 """
 from __future__ import annotations
 
+import dataclasses
 import logging
 import math
 import os
@@ -217,6 +218,26 @@ class Prepared:
             hop.unload()
         _log.warning("cluster: %s; this Mac loads %s as it does without a cluster",
                      self.declined, name)
+
+    def template(self) -> "Prepared":
+        """This make's plan, price and settings, with no hop, split or
+        claim: what forms the split again (:meth:`again`). Holds nothing
+        of the model it built."""
+        return dataclasses.replace(self, hops=[], split=None, taken=False, claimed=False,
+                                   building=False, yielded=None)
+
+    def again(self, hops) -> "Prepared":
+        """The split of this template formed again over ``hops``, the
+        remote segments of the split it built, still loaded: its plan,
+        cuts and peers, with no new LOAD. It claims the file and has
+        started its build, so every LOAD of the file is answered
+        E_COORDINATOR until it closes."""
+        prep = dataclasses.replace(self, hops=list(hops), split=None, taken=False,
+                                   claimed=False, building=False, yielded=None, tried=True,
+                                   declined=None, coordinator=None)
+        self.splits._begin(prep)
+        prep.building = True
+        return prep
 
     def close(self) -> None:
         """Close every hop no pool entry took, an installed split's too,

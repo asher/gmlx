@@ -242,6 +242,10 @@ class _PoolCore:
                     except _DrainWait as w:
                         self._wait_drain(w, incoming, model_path, drained)
                     except NeedsPeers as w:
+                        if prep is None:
+                            # A re-home's whole load: its split forms
+                            # again from the segments it kept.
+                            raise
                         self._hit("split")
                         t0 = time.monotonic()
                         prep.splits.make(prep, w.short)
@@ -266,10 +270,15 @@ class _PoolCore:
     def _prepare_split(self, model_path, model_kind, build_spec, env):
         """The split a cold load of a chat model may take
         (``gmlx.cluster.prepare.Splits.prepare``), or None: no cluster, a
-        worker kind or a segment."""
+        worker kind or a segment. A re-home's whole load takes none, and
+        the split it forms again is the one it closed, over the segments
+        it kept loaded."""
         splits = self.splits
         if splits is None or model_kind in _WORKER_KINDS or model_kind == SEGMENT_KIND:
             return None
+        run = rehoming.get()
+        if run is not None:
+            return run.kept if run.forming else None
         return splits.prepare(model_path, build_spec, env)
 
     @staticmethod
@@ -415,11 +424,14 @@ class _PoolCore:
                         raise
                     if entry.split is not None:
                         self._watch_split(entry)
-                        # Its acquire, which loads it whole once it fits.
+                        # Its acquire, which loads it whole once it fits,
+                        # and its split's plan and price, which form it
+                        # again when that load fails.
                         entry.rebuild = _Rebuild(
                             adapter_path=adapter_path, model_kind=model_kind,
-                            extra=tuple(cache_key[3:]), ttl=ttl, env=env,
-                            build_spec=build_spec, loaded_as=loaded_as)
+                            extra=tuple(cache_key[3:]), env=env,
+                            build_spec=build_spec, loaded_as=loaded_as,
+                            prep=building_split.get().template())
                     with self._lock:
                         self._hit("insert")
                         entry.lora = lora
@@ -1110,7 +1122,8 @@ class _PoolCore:
         for a teardown after _lock drops. Its bytes count as tearing until
         that teardown ends, so no grant takes them first."""
         del self._entries[entry.cache_key]
-        if entry is not rehoming.get():
+        run = rehoming.get()
+        if run is None or entry is not run.entry:
             # A model that unloads tries a re-home afresh.
             self._rehome_misses.pop(entry.cache_key, None)
         if self._proxy._last_entry is entry:

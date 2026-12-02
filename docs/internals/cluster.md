@@ -1255,30 +1255,54 @@ cluster, for a worker kind and for a segment).
   when the split keeps one.
 - The acquire's `finally` closes the `Prepared`: hops that no installed
   split took are unloaded, and the claim on the file ends.
-- A split entry keeps the acquire that built it (`entry.rebuild`). On
-  the reaper's tick, with no request in flight, `rehome_idle`
-  (`gmlx/serve/residency_rehome.py`) takes each split that has had no
-  request for `cluster.rehome_idle_s`. The live config must still give
-  the id that loaded it (`loaded_as`) the entry's file and load
-  signature (`_live_spec`), else the split stays until it unloads; its
-  setting there must be `auto`, with no pin set at run time. It then
-  asks whether the whole model fits now by the checks its cold load
-  makes, each with the split's bytes read as freed: `_wont_fit`, the
-  pool's byte budget without another eviction, the keep check of a MoE
-  and the measured gate, both with `ask`: judged once, with nothing
-  logged or taken, and the gate leaves the residency keep-alive beating
-  and the kept buffers held. When it fits, the entry is detached and
-  torn down (its hops unload), after the in-flight count and the pin
-  are read again under the pool's lock, and the reaper's thread acquires
-  the model again with the stored arguments, under `rehoming`.
-- That whole load takes room from nothing (`rehoming_whole`): the
-  measured drain takes no snapshot and marks no segment, the budget
-  drain is skipped, and a load the byte budget or count cap does not fit
-  as it stands raises `NeedsPeers` before any eviction (`_rehome_room`),
-  as does a gate that defers. The model splits again rather than wait;
-  when the split cannot form again, the load defers and the next request
-  loads the model. Its insert keeps the split's `last_access` and `seq`
-  (`_rehome_carry`), so the TTL and the LRU order run on.
+- A split entry keeps the acquire that built it (`entry.rebuild`), with
+  its `Prepared`'s plan, price and settings and no hop or model
+  (`Prepared.template`). On the reaper's tick, with no request in
+  flight, `rehome_idle` (`gmlx/serve/residency_rehome.py`) takes each
+  split that has had no request for `cluster.rehome_idle_s`. The live
+  config must still load the entry's file under its load signature by
+  the id that loaded it (`loaded_as`) or any other configured id
+  (`_live_spec`), else the split stays until it unloads; its setting
+  there must be `auto`, with no pin set at run time. The re-home runs on
+  the TTL reaper's thread, so `MLX_VLM_RESIDENT_TTL_DISABLE` turns it
+  off too.
+- The question and the close run in one teardown window, with the build
+  lock held, so no build of this process lands between the measure and
+  the close. The question asks whether the whole model fits now by the
+  checks its cold load makes, each with the split's bytes read as
+  freed: `_wont_fit`, the pool's byte budget without another eviction,
+  the keep check of a MoE and the measured gate, both with `ask`: judged
+  once, with nothing logged, taken or waited for. The gate leaves the
+  residency keep-alive beating and the kept buffers held, and while
+  segments the memory governor took still tear down it reads the model
+  short by their bytes, where a load waits for them (`_shed_settled`).
+  When it fits, the in-flight count and the pin are read again under
+  the pool's lock, the split's hops are taken out of its `Split`
+  (`_rehome_keep`), and the entry is detached and torn down with no
+  UNLOAD sent. The hops go into the split formed again
+  (`Prepared.again`), which claims the file and has started its build,
+  so every LOAD of the file is answered `E_COORDINATOR` meanwhile.
+- The reaper's thread then acquires the model whole with the stored
+  arguments and the entry's live TTL, under `rehoming` (`_Run`). That
+  load takes room from nothing (`rehoming_whole`): `_prepare_split`
+  gives it no split, the measured drain takes no snapshot and marks no
+  segment, the budget drain is skipped, and a load the byte budget or
+  count cap does not fit as it stands raises `NeedsPeers` before any
+  eviction (`_rehome_room`), as do a gate that defers and a keep check
+  that would stream the experts. Its insert keeps the split's
+  `last_access` and `seq` (`_rehome_carry`), so the TTL and the LRU
+  order run on. Once the whole entry is in place, the kept hops unload
+  (`close_split_soon`), as a split's close unloads them.
+- On any failure of the whole load, `NeedsPeers`, a deferral or any
+  other exception, the split forms again (`_rehome_again`): the acquire
+  runs once more with `forming` set, `_prepare_split` gives it the kept
+  `Prepared`, and this Mac's share builds over the hops still loaded,
+  with no new LOAD, so the peers need no new room. That build takes room
+  from nothing too (`rehoming_load`): no drain, no eviction, no
+  streaming. When a kept hop broke, or this Mac's share does not fit
+  either, the kept hops unload and the model unloads, with one warning
+  that names why the whole load failed and the share's bytes and
+  shortfall; its next request loads it as a cold load does.
 - A question that finds the model short, or a re-home that ends split,
   doubles that model's wait, up to an hour (`REHOME_BACKOFF_MAX_S`),
   counted from the later of its last request and that try:

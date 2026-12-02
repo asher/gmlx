@@ -13,7 +13,7 @@ from gmlx.cluster.errors import NeedsPeers, SplitYielded
 
 from .capacity import LoadDeferred
 from .residency_types import (_Entry, _Scratch, _build_scratch, _log,
-                              building_split, rehoming_whole)
+                              building_split, rehoming_load, rehoming_whole)
 
 
 class _ChatBuild:
@@ -32,12 +32,24 @@ class _ChatBuild:
         measured room is room. Past it, it defers as today, and they keep
         draining for its retry. ``freeing`` bytes read as free: those of
         an entry the caller would take out first. ``ask`` measures for a
-        question before a load (``preload_gate``)."""
+        question before a load (``preload_gate``), which waits for
+        nothing: while segments the governor took still tear down, it is
+        short by their bytes."""
         from .capacity import LoadDeferred, freeing_now, preload_gate, say_deferred
 
         # The segments the governor took free their bytes off the build
         # lock; the measure waits for them rather than read them as used.
-        self._shed_settled()
+        if ask:
+            with self._lock:
+                tearing = self.shed_segment_bytes()
+            if tearing > 0:
+                e = LoadDeferred(f"model load deferred: {os.path.basename(str(model_path))}: "
+                                 f"{tearing / 1e9:.1f} GB of segments the memory governor "
+                                 "took still tear down")
+                e.short_bytes = tearing
+                raise e
+        else:
+            self._shed_settled()
         self._hit("measure")
         extra = {"image": True} if image else {}
         if ask:
@@ -280,10 +292,11 @@ class _ChatBuild:
             # takes without them: the acquire makes the split with no lock
             # held, and builds again. A model that can never be resident
             # here, dense or MoE, was split before the eviction
-            # (``_wont_fit``).
+            # (``_wont_fit``). A re-home's whole load never streams the
+            # experts: its split forms again.
             prep = building_split.get()
-            if (for_memory and prep is not None and not prep.tried
-                    and not prep.splits.none_up(prep)):
+            if for_memory and (rehoming_whole() or (
+                    prep is not None and not prep.tried and not prep.splits.none_up(prep))):
                 raise NeedsPeers(f"its resident set does not fit ({for_memory})")
             if for_memory:
                 # Priced and gated as a stream build; the install streams
@@ -316,14 +329,13 @@ class _ChatBuild:
         try:
             self._gate(gate_bytes + adapter_bytes, model_path,
                        streaming=(getattr(build_spec, "stream", None) == "experts"
-                                  or bool(for_memory)), drain=True)
-        except LoadDeferred:
+                                  or bool(for_memory)), drain=True,
+                       quiet=rehoming_whole())
+        except LoadDeferred as e:
             # A split model that loads whole once it fits, which the
-            # measure now defers: it splits again, as it was.
-            prep = building_split.get()
-            if (rehoming_whole() and prep is not None and not prep.tried
-                    and not prep.splits.none_up(prep)):
-                raise NeedsPeers("the whole model is short of the room free now") from None
+            # measure now defers: its split forms again, as it was.
+            if rehoming_whole():
+                raise NeedsPeers(f"the whole model is short of the room free now: {e}") from None
             raise
         guarded = _latch_guarded_wire(
             model_path,
@@ -396,7 +408,9 @@ class _ChatBuild:
                          "the mmproj its folder paired", name)
             build_spec = dataclasses.replace(build_spec, mmproj=None, mmproj_paired=False)
         gate_bytes = int(prep.local.weight_bytes)
-        self._gate(gate_bytes, model_path, drain=True)
+        # A re-home's split formed again takes room from nothing, and its
+        # deferral is the re-home's line.
+        self._gate(gate_bytes, model_path, drain=True, quiet=rehoming_load())
         return self._load_chat(
             cache_key, model_path, adapter_path, model_kind, gate_bytes,
             gate_bytes=gate_bytes, adapter_bytes=0, streamed=0, shares=(0, 0),

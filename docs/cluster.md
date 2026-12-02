@@ -316,11 +316,10 @@ any other model or taking the memory of layers another Mac placed here,
 and it does not happen under `always`, for a model pinned with
 `POST /v1/cluster/pin`, or for a split whose model a config reload has
 changed, which stays until it unloads. When the model does not fit yet,
-the split stays and the next try waits twice as long, up to an hour. If
-the memory runs short again during that load, the model splits again
-instead of waiting, and the next try waits twice as long too; when the
-paired Macs cannot take its layers then, the model unloads and its next
-request loads it. The time the split sat idle counts toward the model's
+the split stays and the next try waits twice as long, up to an hour. A
+re-home never unloads or slows another model, and when the whole model
+no longer fits by the time it loads, the split stays, and the next try
+waits twice as long too. The time the split sat idle counts toward the model's
 [`ttl_s`](config.md#modelsttl_s), so the re-home never keeps a model
 loaded longer. Set `rehome_idle_s: 0` to keep a split until it unloads.
 

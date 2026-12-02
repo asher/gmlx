@@ -120,18 +120,24 @@ class SegmentNoRoom(RuntimeError):
 building_split: ContextVar[Any] = ContextVar("gmlx_building_split", default=None)
 
 # Set on the thread that loads a split model whole once it fits, to the
-# split entry it closed (``residency_rehome``).
+# re-home it runs (``residency_rehome._Run``): the split entry it closed,
+# the split's remote segments it keeps loaded, and whether that split
+# forms again.
 rehoming: ContextVar[Any] = ContextVar("gmlx_rehoming", default=None)
 
 
+def rehoming_load() -> bool:
+    """Whether this thread runs a re-home's load, the whole model's or its
+    split's formed again: either takes room from nothing."""
+    return rehoming.get() is not None
+
+
 def rehoming_whole() -> bool:
-    """Whether this thread runs a re-home's whole load, before its split
-    forms again: it takes room from nothing, and where it would, the split
-    forms again instead."""
-    if rehoming.get() is None:
-        return False
-    prep = building_split.get()
-    return prep is None or not prep.ready
+    """Whether this thread runs a re-home's whole load: where it would
+    take room, split or stream the experts, it raises NeedsPeers instead,
+    and the split forms again from the segments kept loaded."""
+    run = rehoming.get()
+    return run is not None and not run.forming
 
 # Set where the caller waits for a draining entry itself, on a thread of
 # its own: an acquire that meets one raises _Drained to it.
