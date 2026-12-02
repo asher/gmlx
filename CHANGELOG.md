@@ -36,6 +36,8 @@ adhere to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - A chat request with `enable_thinking: false`, as a field or in
   `chat_template_kwargs`, turns thinking off on Hy4 and Kimi, where it still
   reasoned.
+- Hy4 and Hy4-flash files whose FFN runs in float32 under 16-bit streams no
+  longer give garbled output.
 
 ### Changed
 

@@ -424,7 +424,9 @@ class IndependentHyperConnection(nn.Module):
 
     def expand(self, y: mx.array, residual: mx.array, post: mx.array):
         """``y`` [B, L, D] scaled by ``post`` into each residual stream."""
-        if not self.training and ihc_kernels.eligible(residual, self.hc_mult):
+        # The kernel reads the streams in y's type.
+        if (not self.training and y.dtype == residual.dtype
+                and ihc_kernels.eligible(residual, self.hc_mult)):
             return ihc_kernels.expand(y, residual, post)
         out = (residual.astype(mx.float32)
                + post[..., None] * y.astype(mx.float32)[..., None, :])

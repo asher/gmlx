@@ -116,6 +116,23 @@ def test_fused_expand_is_no_worse_than_the_ops_path(hc_and_norm, length):
     assert k_err <= o_err
 
 
+def test_a_float32_sublayer_output_on_bf16_streams_takes_the_ops_path(
+        hc_and_norm):
+    """An FFN left in float32 under bf16 streams: the expand kernel reads
+    the streams in the output's type, so the ops path takes it."""
+    hc, _ = hc_and_norm
+    resid = (mx.random.normal((1, 3, HC, D)) * 0.5).astype(mx.bfloat16)
+    y = mx.random.normal((1, 3, D)) * 0.5
+    post = mx.random.uniform(0.0, 2.0, (1, 3, HC))
+    if not ihc_kernels.eligible(resid, HC):
+        pytest.skip("no Metal device")
+    got = hc.expand(y, resid, post)
+    want = (resid.astype(mx.float32)
+            + post[..., None] * y[..., None, :]).astype(resid.dtype)
+    assert got.dtype == resid.dtype
+    assert mx.array_equal(got, want).item()
+
+
 def test_the_env_flag_returns_the_ops_path(monkeypatch, hc_and_norm):
     hc, norm = hc_and_norm
     x = (mx.random.normal((1, 4, HC, D)) * 0.5).astype(mx.bfloat16)
