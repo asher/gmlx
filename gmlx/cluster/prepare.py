@@ -43,6 +43,7 @@ Mac that coordinates a split of the file or serves it whole
 """
 from __future__ import annotations
 
+import functools
 import logging
 import math
 import os
@@ -137,6 +138,8 @@ class Prepared:
     # The split the load installed, and whether the pool's entry took it.
     split: object = None
     taken: bool = False
+    # The offers the plan was made over.
+    offers: list = field(default_factory=list)
 
     @property
     def ready(self) -> bool:
@@ -171,7 +174,11 @@ class Prepared:
         adapter = adapter_for(self.priced.facts["model_type"])
         if adapter is None:
             raise ClusterRefusal(f"{os.path.basename(self.model_path)} has no cluster adapter")
+        from .profile import head_layers
+
         self.split = coordinator.install(model, adapter, self.plan, self.hops)
+        self.split.head_layers = head_layers(self.priced.costs, self.local.end)
+        self.split.on_close = functools.partial(self.splits.learn, self)
         return self.split
 
     def give_way(self) -> None:
@@ -263,12 +270,12 @@ class Splits:
                 raise
         return prep
 
-    def _say_once(self, model_path, key, line: str) -> None:
+    def _say_once(self, model_path, key, line: str, level: int = logging.INFO) -> None:
         with self._lock:
             if (model_path, key) in self._said:
                 return
             self._said.add((model_path, key))
-        _log.info(line)
+        _log.log(level, line)
 
     # Pins set at run time.
 
@@ -301,6 +308,31 @@ class Splits:
             down = sorted(self._down.items())
         return [{"name": n, "why": why, "retry_in_s": round(max(0.0, until - now), 1)}
                 for n, (until, why, _back) in down if until > now]
+
+    # Learning from served traffic.
+
+    def learn(self, prep: Prepared, split) -> None:
+        """Fold the times ``split``'s ledgers measured into the saved
+        profile of its file (``gmlx.cluster.profile.learn``), which the
+        next load plans from. A profile that cannot be written is logged
+        once per model."""
+        from . import ledger
+        from . import profile as profiles
+
+        got = profiles.measure(split)
+        ids = {self.name: self.node_id}
+        for name in got["nodes"]:
+            rec = self.home.find(name) if name != self.name else None
+            if rec is not None:
+                ids[name] = rec.node_id
+        chips = {o.name: o.chip for o in prep.offers if o.chip}
+        try:
+            profiles.learn(self.home, prep.identity, got, ids=ids, chips=chips,
+                           facts=prep.priced.facts, keep=ledger.KEEP)
+        except (OSError, ValueError) as e:
+            self._say_once(prep.model_path, "learn",
+                           f"cluster: the profile of {os.path.basename(prep.model_path)} "
+                           f"was not saved: {e}", logging.WARNING)
 
     # One coordinator per model.
 
@@ -427,9 +459,11 @@ class Splits:
     def _plan_and_load(self, prep: Prepared, short: str | None, skipped: list) -> None:
         from . import placement
         from . import profile as profiles
+        from .identity import chip, gpu_cores
 
         peers = self._up(prep.pins, skipped)
-        local = Offer(self.name, placement.local_room_bytes(), local=True, node_id=self.node_id)
+        local = Offer(self.name, placement.local_room_bytes(), local=True, node_id=self.node_id,
+                      chip=chip(), gpu_cores=gpu_cores())
         saved = profiles.load(self.home, prep.identity)
         while True:
             links: dict = {}
@@ -441,7 +475,8 @@ class Splits:
                     offers.append(offer)
             plan = placement.plan_priced(prep.priced, offers, policy=prep.policy,
                                          pins=prep.pins,
-                                         profile=profiles.planner_profile(saved, offers),
+                                         profile=profiles.planner_profile(
+                                             saved, offers, prep.priced.costs),
                                          short=short)
             if plan.kind != KIND_SPLIT or not plan.fits:
                 _bye(links.values())
@@ -450,7 +485,7 @@ class Splits:
             _bye(link for n, link in links.items() if n not in plan.nodes[1:])
             failed = self._load(prep, plan, links)
             if failed is None:
-                prep.plan = plan
+                prep.plan, prep.offers = plan, offers
                 return
             peer, err = failed
             if isinstance(err, ClusterRemoteError) and err.status == Status.E_COORDINATOR:

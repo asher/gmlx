@@ -14,8 +14,9 @@ from gmlx.cluster.transport import TcpTransport
 
 @pytest.fixture(autouse=True)
 def _fixed_host(monkeypatch):
-    """HELLO fields that never read this Mac's chip or RAM."""
+    """HELLO and STAT fields that never read this Mac's chip, GPU or RAM."""
     monkeypatch.setattr(identity, "chip", lambda: "Apple M1")
+    monkeypatch.setattr(identity, "gpu_cores", lambda: 8)
     monkeypatch.setattr(identity, "ram_bytes", lambda: 8 << 30)
 
 

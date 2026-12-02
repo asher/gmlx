@@ -15,8 +15,10 @@ The preference order:
    keeps the embedding, the head and the fewest layers it may, and that
    Mac holds every other layer.
 3. The fewest Macs.
-4. The least estimated token time, from a profile's per-node layer times.
-   Without a profile every plan ties here.
+4. The least estimated token time, from a profile's per-node layer times
+   and, for a Mac it does not cover, the chip estimates
+   (``gmlx.cluster.prior``). Without a profile, Macs of one chip tie
+   here, as do Macs of a chip the estimates do not know.
 5. The most layers on the coordinator, then on each Mac in turn.
 
 Ties after that break on the node names, so the same inputs always give
@@ -25,6 +27,7 @@ the same plan. :func:`plan_for` prices a GGUF and plans it.
 from __future__ import annotations
 
 import itertools
+import math
 from dataclasses import dataclass, field, replace
 from typing import Mapping, Sequence
 
@@ -55,6 +58,13 @@ class LayerCosts:
     extra_bytes: int = 0
     spread_kv: tuple = ()
     overhead_bytes: int = 0
+    # What a decode step reads of each layer (its routed experts at the
+    # share a token picks), the parameters a token runs through in each,
+    # and what a step reads of the head: the chip estimates read them
+    # (gmlx.cluster.prior), and so does this Mac's measured layer time.
+    step_bytes: tuple = ()
+    step_params: tuple = ()
+    head_step_bytes: int = 0
 
     def __post_init__(self):
         if len(self.kv) != len(self.weights):
@@ -70,13 +80,16 @@ class LayerCosts:
 class Offer:
     """The room one Mac offers this model, in bytes. ``local`` marks this
     Mac. ``estimated`` marks a room priced from the Mac's RAM, when its
-    server quoted no offer."""
+    server quoted no offer. ``chip`` and ``gpu_cores`` are what the Mac
+    reports of its chip, 0 cores when it reports none."""
 
     name: str
     room_bytes: int
     local: bool = False
     estimated: bool = False
     node_id: str = ""
+    chip: str = ""
+    gpu_cores: int = 0
 
 
 @dataclass(frozen=True)
@@ -99,10 +112,12 @@ class Pins:
 @dataclass(frozen=True)
 class Profile:
     """Decode times by node name: seconds per layer per token, and the
-    round trip of one hop to the node."""
+    round trip of one hop to the node. ``source`` names where they came
+    from, for the plan's reason."""
 
     layer_s: Mapping[str, float] = field(default_factory=dict)
     hop_s: Mapping[str, float] = field(default_factory=dict)
+    source: str = "profile"
 
 
 @dataclass(frozen=True)
@@ -422,7 +437,7 @@ def plan_split(layer_costs: LayerCosts, spec: ClusterSpec, offers: Sequence[Offe
                 reasons.append(f"the fewest Macs that hold it: {k}")
             if profile is not None and pr.times(full) is not None:
                 reasons.append("cuts chosen for the least estimated token time from the "
-                               "profile, then the most layers on this Mac")
+                               f"{profile.source}, then the most layers on this Mac")
             elif not pins.cuts:
                 reasons.append("no profile covers these Macs: the most layers on this Mac")
             return Plan(KIND_SPLIT, _placements(pr, full, cuts), ctx, width, True,
@@ -505,6 +520,10 @@ def layer_costs_of(gguf_path: str, spec: ClusterSpec, *, ctx: int, width: int = 
     n = spec.n_layers
     weights = [0] * n
     head = shared = extra = 0
+    # Each block tensor's (layer, bytes, parameters, experts), and the
+    # bytes of the head and of the embedding a tied head reads.
+    blocks: list = []
+    edges: dict = {}
     edge = tuple(spec.embed_tensors) + tuple(spec.head_tensors)
     shards = list(_shards(gguf_path))
     scans = [scan_gguf(shard, array_limit=0) for shard in shards]
@@ -530,8 +549,12 @@ def layer_costs_of(gguf_path: str, spec: ClusterSpec, *, ctx: int, width: int = 
                     extra += int(t.nbytes)
                 elif b < n:
                     weights[b] += int(t.nbytes)
+                    blocks.append((b, int(t.nbytes), math.prod(t.shape),
+                                   t.shape[2] if "_exps" in t.name and len(t.shape) == 3
+                                   else 0))
             elif _matches(t.name, edge):
                 head += int(t.nbytes)
+                edges[t.name] = int(t.nbytes)
             else:
                 shared += int(t.nbytes)
     priced = priced if priced is not None else capacity.boot_costs(gguf_path, env)
@@ -539,6 +562,14 @@ def layer_costs_of(gguf_path: str, spec: ClusterSpec, *, ctx: int, width: int = 
         raise ValueError(f"the KV cost of {gguf_path} cannot be priced from its header")
     cfg, costs, heads, kv_fp16 = priced
     per, spread = _per_layer_kv(cfg, costs, n)
+    step, params = [0.0] * n, [0.0] * n
+    k = _top_k(cfg)
+    for b, nbytes, elems, experts in blocks:
+        share = min(1.0, k / experts) if k and experts else 1.0
+        step[b] += nbytes * share
+        params[b] += elems * share
+    # A head tied to the embedding is read from it (no output.weight).
+    head_step = edges.get("output.weight", edges.get("token_embd.weight", 0))
     overhead = 0.0
     try:
         from gmlx.gen.prefill_decay import transient_declaration
@@ -547,7 +578,20 @@ def layer_costs_of(gguf_path: str, spec: ClusterSpec, *, ctx: int, width: int = 
                                              kv_fp16=kv_fp16, rows=max(1, int(width)))
     except Exception:
         overhead = 0.0
-    return LayerCosts(tuple(weights), per, head, shared, extra, spread, int(overhead))
+    return LayerCosts(tuple(weights), per, head, shared, extra, spread, int(overhead),
+                      tuple(step), tuple(params), int(head_step))
+
+
+def _top_k(cfg) -> int:
+    """The routed experts a token picks, from the config (or its
+    ``text_config``), or 0."""
+    from gmlx.serve.mem_preflight import _get
+    from gmlx.stream.budget import _TOP_K, _width
+
+    if not cfg:
+        return 0
+    text = _get(cfg, "text_config")
+    return _width(text if text is not None else cfg, *_TOP_K)
 
 
 def local_room_bytes() -> int:
@@ -569,20 +613,25 @@ def local_room_bytes() -> int:
 
 def peer_offer(name: str, stat: Mapping, node_id: str = "") -> Offer | None:
     """A peer's offer from its STAT reply: the ``offer_bytes`` it quotes,
-    else the budget of a Mac of its RAM, marked estimated. None when it
-    reports neither."""
+    else the budget of a Mac of its RAM, marked estimated, with the chip
+    and GPU cores it reports. None when it reports neither room nor
+    RAM."""
     from gmlx.serve import capacity
     from gmlx.serve.memory import admit_reserve_bytes
 
+    chip = stat.get("chip") if isinstance(stat.get("chip"), str) else ""
+    cores = stat.get("gpu_cores")
+    cores = cores if isinstance(cores, int) and not isinstance(cores, bool) and cores > 0 else 0
     quoted = stat.get("offer_bytes")
     if quoted is not None:
-        return Offer(name, max(0, int(quoted)), node_id=node_id)
+        return Offer(name, max(0, int(quoted)), node_id=node_id, chip=chip, gpu_cores=cores)
     ram = stat.get("ram")
     if not ram:
         return None
     ram = float(ram)
     room = capacity.ram_budget_bytes(ram) - admit_reserve_bytes(capacity.working_set_for_ram(ram))
-    return Offer(name, max(0, int(room)), estimated=True, node_id=node_id)
+    return Offer(name, max(0, int(room)), estimated=True, node_id=node_id, chip=chip,
+                 gpu_cores=cores)
 
 
 @dataclass(frozen=True)

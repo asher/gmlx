@@ -143,6 +143,11 @@ cannot be read is skipped with one line, and the plan is made without
 it. Delete the file to plan without it. Pins and `cluster: never` win
 over any profile.
 
+Served requests tune it too: when a split model unloads, the times its
+requests measured are folded into its profile, and the next load plans
+from them. Before a model has a profile, the planner gives a Mac of a
+slower chip fewer layers, from the chip's memory bandwidth and GPU cores.
+
 ## Versions
 
 Every Mac in a cluster runs the same releases of gmlx, mlx-kquant and

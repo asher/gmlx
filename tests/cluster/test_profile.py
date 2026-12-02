@@ -16,6 +16,7 @@ from gmlx.cluster.identity import gguf_identity
 from gmlx.cluster.pairing import ClusterHome
 from gmlx.cluster.placement import Offer, Profile
 from gmlx.config import ClusterCfg, ModelClusterCfg
+from gmlx.load.headerscan import scan_gguf
 from split_macs import Mac, Spec, drive, pair_both
 from test_loader_api import _mint_tiny_llama
 
@@ -176,11 +177,19 @@ def test_a_split_measures_each_macs_layer_times_and_its_link(macs, gguf):
     got = profile.measure(split)
     assert set(got["nodes"]) == {"alpha", "beta"} and set(got["links"]) == {"beta"}
     (hop,) = split.hops
-    for name, pick, layers in (("alpha", "local_us", 1), ("beta", "follower_compute_us", 3)):
+    # alpha's decode step also reads the head, output.weight, in layer 0's
+    # bytes.
+    tensors = {t.name: t.nbytes for t in scan_gguf(gguf[0], array_limit=0).tensors}
+    head = tensors["output.weight"] / sum(n for k, n in tensors.items()
+                                          if k.startswith("blk.0."))
+    assert split.head_layers == pytest.approx(head) and head > 0
+    for name, pick, layers, extra in (("alpha", "local_us", 1, head),
+                                      ("beta", "follower_compute_us", 3, 0)):
         n = got["nodes"][name]
         assert (n["decode_samples"], n["prefill_samples"]) == (2, 1)
         dec = sorted(getattr(s, pick) for s in hop.ledger.stages("decode"))
-        assert n["decode_layer_s"] == pytest.approx((dec[0] + dec[1]) / 2 / layers / 1e6)
+        assert n["decode_layer_s"] == pytest.approx((dec[0] + dec[1]) / 2 / (layers + extra)
+                                                    / 1e6)
         (pre,) = hop.ledger.stages("prefill")
         # The prompt's seven tokens went through each layer.
         assert pre.tokens == 7
@@ -189,3 +198,114 @@ def test_a_split_measures_each_macs_layer_times_and_its_link(macs, gguf):
     wires = sorted(s.wire_us for s in hop.ledger.stages("decode"))
     assert link["rtt_s"] == pytest.approx((wires[0] + wires[1]) / 2 / 1e6)
     assert link["samples"] == 2
+
+
+# Learning from served traffic.
+
+PINNED = Spec(cluster=ModelClusterCfg(split="always", nodes=("alpha", "beta"), cuts=(1,)))
+
+
+def _close(mac, path, entry) -> None:
+    """Evict ``path`` and wait for its split's close, which learns."""
+    from gmlx.serve.residency_teardown import wait_split_closes
+
+    assert mac.pool.evict(path) and entry.gone.wait(60)
+    assert wait_split_closes(60)
+
+
+def test_a_split_learns_its_times_when_it_closes_and_the_next_load_plans_from_them(
+        macs, gguf):
+    alpha, beta, _gamma = macs
+    entry = alpha.acquire(gguf[0], PINNED)
+    split = entry.split
+    drive(split.owner, split.owner.make_cache())
+    got = profile.measure(split)
+    _close(alpha, gguf[0], entry)
+    doc = profile.load(alpha.node.home, gguf[1])
+    assert doc["source"] == "served" and doc["file"] == "tiny.gguf" and doc["n_layers"] == 4
+    ids = {"alpha": alpha.node.home.node_id(), "beta": beta.node.home.node_id()}
+    for name in ("alpha", "beta"):
+        assert doc["nodes"][name] == {**got["nodes"][name], "node_id": ids[name],
+                                      "chip": "Apple M1"}
+    assert doc["links"] == got["links"]
+    # The next load reads it: every Mac has a time, gamma's from its chip.
+    plan = alpha.acquire(gguf[0], ALWAYS).split.plan
+    assert plan.est_token_s is not None
+
+
+def test_a_split_that_ran_nothing_learns_nothing(macs, gguf):
+    alpha = macs[0]
+    _close(alpha, gguf[0], alpha.acquire(gguf[0], PINNED))
+    assert profile.load(alpha.node.home, gguf[1]) is None
+
+
+def test_a_profile_that_cannot_be_written_leaves_the_close_as_it_was(macs, gguf,
+                                                                    monkeypatch, caplog):
+    from split_macs import segments
+
+    alpha, beta, _gamma = macs
+
+    def refuse(*a, **k):
+        raise OSError("read-only")
+    monkeypatch.setattr(profile, "save", refuse)
+    caplog.set_level(logging.WARNING, logger="gmlx.cluster.prepare")
+    for _ in range(2):
+        entry = alpha.acquire(gguf[0], PINNED)
+        drive(entry.split.owner, entry.split.owner.make_cache())
+        _close(alpha, gguf[0], entry)
+        # The follower freed its layers, as an UNLOAD asks.
+        beta.node.settle()
+        assert segments(beta) == []
+    lines = [r.getMessage() for r in caplog.records if "read-only" in r.getMessage()]
+    assert len(lines) == 1 and "tiny.gguf" in lines[0], lines
+
+
+def test_learning_folds_new_times_into_the_saved_ones():
+    keep = 8
+    doc = {"nodes": {"alpha": profile.node_entry(node_id="n1", decode_layer_s=4e-3,
+                                                 decode_samples=3),
+                     "beta": profile.node_entry(node_id="n2", decode_layer_s=9e-3,
+                                                decode_samples=5),
+                     "gamma": profile.node_entry(node_id="n3", decode_layer_s=1e-3,
+                                                 decode_samples=500)},
+           "links": {"beta": {"tcp": {"rtt_s": 4e-4, "bytes_per_s": 1e9, "samples": 2}}}}
+    got = {"nodes": {"alpha": profile.node_entry(decode_layer_s=1e-3, decode_samples=1,
+                                                 prefill_layer_s=2e-5, prefill_samples=2),
+                     "beta": profile.node_entry(decode_layer_s=2e-3, decode_samples=4),
+                     "gamma": profile.node_entry(decode_layer_s=3e-3, decode_samples=8),
+                     "delta": profile.node_entry()},
+           "links": {"beta": {"tcp": {"rtt_s": 1e-4, "bytes_per_s": None, "samples": 2}}}}
+    ids = {"alpha": "n1", "beta": "n9", "gamma": "n3", "delta": "n4"}
+    assert profile.merge(doc, got, ids=ids, chips={"alpha": "Apple M2"}, keep=keep)
+    a = doc["nodes"]["alpha"]
+    assert a["decode_layer_s"] == pytest.approx((3 * 4e-3 + 1e-3) / 4)
+    assert (a["decode_samples"], a["prefill_layer_s"], a["prefill_samples"]) == (4, 2e-5, 2)
+    assert (a["node_id"], a["chip"]) == ("n1", "Apple M2")
+    # Another Mac under beta's name starts over.
+    assert doc["nodes"]["beta"] == profile.node_entry(node_id="n9", decode_layer_s=2e-3,
+                                                      decode_samples=4)
+    # The saved times weigh at most ``keep`` stages.
+    g = doc["nodes"]["gamma"]
+    assert g["decode_layer_s"] == pytest.approx((8 * 1e-3 + 8 * 3e-3) / 16)
+    assert g["decode_samples"] == keep
+    # A Mac with no stage measured is not written.
+    assert "delta" not in doc["nodes"]
+    assert doc["links"]["beta"]["tcp"] == {"rtt_s": pytest.approx(2.5e-4),
+                                           "bytes_per_s": 1e9, "samples": 4}
+    assert not profile.merge(doc, {"nodes": {"delta": profile.node_entry()}, "links": {}},
+                             ids=ids, chips={}, keep=keep)
+
+
+def test_a_split_plans_over_the_chips_its_macs_report(macs, gguf):
+    """Either peer holds the whole model; gamma reports a faster chip, so
+    the thin coordinator's other Mac is gamma, not beta by name."""
+    alpha, _beta, gamma = macs
+    host = gamma.node.listener
+    stock = host.stat_provider
+
+    def faster():
+        extra, stats = stock()
+        return {**extra, "chip": "Apple M5 Max", "gpu_cores": 40}, stats
+    host.stat_provider = faster
+    plan = alpha.acquire(gguf[0], ALWAYS).split.plan
+    assert plan.nodes == ("alpha", "gamma") and plan.est_token_s is not None

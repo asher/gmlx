@@ -84,6 +84,23 @@ def chip() -> str:
     return _sysctl("machdep.cpu.brand_string") or "unknown"
 
 
+def read_gpu_cores() -> int:
+    """The GPU's core count from the IORegistry, or 0 when it does not
+    say."""
+    try:
+        out = subprocess.run(["/usr/sbin/ioreg", "-rc", "AGXAccelerator", "-d", "1"],
+                             capture_output=True, text=True, timeout=5)
+    except (OSError, subprocess.SubprocessError):
+        return 0
+    m = re.search(r'"gpu-core-count"\s*=\s*(\d+)', out.stdout or "")
+    return int(m.group(1)) if out.returncode == 0 and m else 0
+
+
+@functools.lru_cache(maxsize=1)
+def gpu_cores() -> int:
+    return read_gpu_cores()
+
+
 def ram_bytes() -> int:
     try:
         return int(os.sysconf("SC_PHYS_PAGES") * os.sysconf("SC_PAGE_SIZE"))

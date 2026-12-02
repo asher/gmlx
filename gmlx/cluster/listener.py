@@ -846,8 +846,8 @@ class Listener:
     def _stat_reply(self, req: Frame) -> Frame:
         mine = self.mine()
         meta = {"name": self.name, "node_id": mine["node_id"], "chip": mine["chip"],
-                "ram": mine["ram"], "gmlx": mine["gmlx"], "offer_bytes": None,
-                "models": [], "segments": []}
+                "gpu_cores": identity.gpu_cores(), "ram": mine["ram"], "gmlx": mine["gmlx"],
+                "offer_bytes": None, "models": [], "segments": []}
         stats = protocol.Stats()
         if self.stat_provider is not None:
             extra, stats = self.stat_provider()

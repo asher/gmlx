@@ -135,6 +135,7 @@ def _peer_state(peer, home, ccfg, mine) -> dict:
         rtt = link.ping()
         stat = link.stat().meta or {}
         row.update(up=True, rtt_ms=round(rtt * 1e3, 2), chip=_text(stat.get("chip")),
+                   gpu_cores=_count(stat.get("gpu_cores")),
                    ram=_count(stat.get("ram")), gmlx=_text(stat.get("gmlx")),
                    offer_bytes=_count(stat.get("offer_bytes")))
     except ClusterError as e:
@@ -671,7 +672,7 @@ def plan_doc(model: str, path: str, setting, ccfg, home, *, ctx=None, width=None
     ValueError when the model cannot be planned."""
     from . import placement
     from . import profile as profiles
-    from .identity import gguf_identity
+    from .identity import chip, gguf_identity, gpu_cores
 
     pins, forced = plan_pins(nodes, cuts, setting, flags=flags)
     policy = forced or (setting.split if setting is not None and setting.split else
@@ -683,7 +684,7 @@ def plan_doc(model: str, path: str, setting, ccfg, home, *, ctx=None, width=None
     mine = _mine(home, ccfg) if peers else None
     rows = [_peer_state(p, home, ccfg, mine) for p in peers]
     offers = [placement.Offer(me, placement.local_room_bytes(), local=True,
-                              node_id=home.node_id())]
+                              node_id=home.node_id(), chip=chip(), gpu_cores=gpu_cores())]
     skipped = []
     for r in rows:
         offer = placement.peer_offer(r["name"], r, r.get("node_id") or "") if r["up"] else None
@@ -697,9 +698,10 @@ def plan_doc(model: str, path: str, setting, ccfg, home, *, ctx=None, width=None
     except (OSError, ValueError):
         identity = None
     saved = profiles.load(home, identity)
-    plan, facts = placement.plan_for(path, offers, ctx=ctx, width=width, policy=policy,
-                                     pins=pins, profile=profiles.planner_profile(saved, offers))
-    return {"model": model, **facts, "path": path, "identity": identity,
+    priced = placement.price_for(path, ctx=ctx, width=width)
+    timed = profiles.planner_profile(saved, offers, priced.costs)
+    plan = placement.plan_priced(priced, offers, policy=policy, pins=pins, profile=timed)
+    return {"model": model, **priced.facts, "path": path, "identity": identity,
             "profile": str(profiles.path_for(home, identity)) if saved else None,
             "policy": policy, "plan": plan.to_json(), "peers": rows, "skipped": skipped}
 

@@ -3,8 +3,9 @@ and how fast each link carries a hop.
 
 A profile is one JSON file per GGUF, ``profiles/<identity>.json`` in the
 cluster's folder (``$XDG_DATA_HOME/gmlx/cluster``), so a renamed or moved
-file keeps its profile. ``gmlx cluster bench --save-profile`` writes it.
-Its fields:
+file keeps its profile. Each split this Mac coordinates folds the times
+its ledgers measured into it when it closes (:func:`learn`), and
+``gmlx cluster bench --save-profile`` writes it whole. Its fields:
 
 - ``version``, ``identity``, ``file``, ``model_type``, ``n_layers``,
   ``updated`` (seconds since the epoch) and ``source``;
@@ -21,13 +22,18 @@ Its fields:
 The planner reads the times of the Macs it plans over
 (:func:`planner_profile`). A profile that is missing, unreadable, of
 another version or for another file is no profile, and a Mac whose node
-id differs from the one the profile names is not covered by it: the plan
-is made as without one, never refused.
+id differs from the one the profile names is not covered by it. A Mac the
+profile does not cover takes its chip's estimate (:mod:`gmlx.cluster.prior`),
+scaled by how the measured Macs ran against theirs; with no profile the
+chips' estimates alone order Macs of different chips. A Mac of a chip
+the estimates do not know leaves the plan as without either, never
+refused.
 
 :func:`measure` reads the times of a split from its hops' stage ledgers:
 a follower's from the compute time its replies report, this Mac's from
 the time before its first hop, which holds its layers, the embedding and,
-in decode, whatever of the last step's head was still running.
+in decode, the last step's head, taken out by its bytes
+(:func:`head_layers`).
 """
 from __future__ import annotations
 
@@ -50,12 +56,15 @@ _NODE_TIMES = ("decode_layer_s", "prefill_layer_s")
 _NODE_COUNTS = ("decode_samples", "prefill_samples")
 _LINK_TIMES = ("rtt_s", "bytes_per_s")
 
-__all__ = ["TRANSPORT", "VERSION", "load", "measure", "path_for", "planner_profile", "save"]
+__all__ = ["TRANSPORT", "VERSION", "head_layers", "learn", "load", "measure", "merge",
+           "path_for", "planner_profile", "save"]
 
 # The files a warning was logged for, by (path, mtime), so a bad file is
 # named once per change.
 _SAID: set = set()
 _SAID_LOCK = threading.Lock()
+# One learn at a time reads, folds and writes a profile.
+_LEARN_LOCK = threading.Lock()
 
 
 def path_for(home, identity: str) -> Path | None:
@@ -182,11 +191,12 @@ def _median(values) -> float | None:
     return statistics.median(vals) if vals else None
 
 
-def _node_times(ledger, pick, layers: int) -> dict:
+def _node_times(ledger, pick, layers: int, head: float = 0.0) -> dict:
     """Seconds per layer per decode step and per prefill token of the
-    layers whose time ``pick`` reads from each stage."""
+    layers whose time ``pick`` reads from each stage; a decode step's time
+    also holds ``head`` layers' worth of the head."""
     layers = max(1, int(layers))
-    dec = [pick(s) / layers / 1e6 for s in ledger.stages("decode") if pick(s) > 0]
+    dec = [pick(s) / (layers + head) / 1e6 for s in ledger.stages("decode") if pick(s) > 0]
     pre = [pick(s) / layers / s.tokens / 1e6 for s in ledger.stages("prefill")
            if pick(s) > 0 and s.tokens > 0]
     return node_entry(decode_layer_s=_median(dec), prefill_layer_s=_median(pre),
@@ -207,21 +217,101 @@ def _link_times(ledger) -> dict:
             "samples": len(ledger.stages("decode"))}
 
 
+def head_layers(costs, end: int) -> float:
+    """What a decode step reads of the head, in layers of ``[0, end)``:
+    its bytes over their mean step bytes (``LayerCosts.step_bytes``). 0
+    when the costs do not say."""
+    step = tuple(getattr(costs, "step_bytes", ()) or ())[:max(0, int(end))]
+    head = getattr(costs, "head_step_bytes", 0) or 0
+    mean = sum(step) / len(step) if step else 0.0
+    return float(head) / mean if mean > 0 and head > 0 else 0.0
+
+
 def measure(split) -> dict:
     """``{"nodes": ..., "links": ...}`` of a split as its hops' stage
-    ledgers hold them, in the profile's form, without node ids."""
+    ledgers hold them, in the profile's form, without node ids. This Mac's
+    decode time takes out the head by ``split.head_layers``, set when the
+    split was installed."""
     hops = list(split.hops)
     nodes: dict = {}
     links: dict = {}
     if hops:
         first = hops[0]
-        nodes[split.plan.nodes[0]] = _node_times(first.ledger, lambda s: s.local_us, first.start)
+        head = float(getattr(split, "head_layers", 0.0) or 0.0)
+        nodes[split.plan.nodes[0]] = _node_times(first.ledger, lambda s: s.local_us,
+                                                 first.start, head)
     for hop in hops:
         peer = str(hop.peer)
         nodes[peer] = _node_times(hop.ledger, lambda s: s.follower_compute_us,
                                   hop.end - hop.start)
         links[peer] = {getattr(hop, "transport", TRANSPORT): _link_times(hop.ledger)}
     return {"nodes": nodes, "links": links}
+
+
+# Learning from served traffic.
+
+def _fold(old, old_n: int, new, new_n: int, keep: int):
+    """``(time, samples)``: ``new`` measured from ``new_n`` stages folded
+    into ``old``, which weighs at most ``keep`` stages, so the profile
+    follows what the Macs do now."""
+    if new is None or new_n <= 0:
+        return old, old_n
+    if old is None:
+        return new, min(new_n, keep)
+    w = min(old_n, keep)
+    return (old * w + new * new_n) / (w + new_n), min(w + new_n, keep)
+
+
+def merge(doc: dict, got: dict, *, ids: dict, chips: dict, keep: int) -> bool:
+    """Fold the times of :func:`measure` into the profile ``doc`` in
+    place: by Mac name, each with its node id from ``ids`` and its chip
+    from ``chips``. A Mac whose saved node id is another's starts over.
+    True when ``got`` held a measured stage."""
+    nodes = doc.setdefault("nodes", {})
+    links = doc.setdefault("links", {})
+    changed = False
+    for name, new in got.get("nodes", {}).items():
+        if not (new.get("decode_samples") or new.get("prefill_samples")):
+            continue
+        nid = ids.get(name) or None
+        old = nodes.get(name) or node_entry()
+        if old.get("node_id") and nid and old["node_id"] != nid:
+            old = node_entry()
+        out = dict(old, node_id=nid or old.get("node_id"),
+                   chip=chips.get(name) or old.get("chip"))
+        for t, n in zip(_NODE_TIMES, _NODE_COUNTS):
+            out[t], out[n] = _fold(old.get(t), old.get(n) or 0, new.get(t), new.get(n) or 0,
+                                   keep)
+        nodes[name] = out
+        changed = True
+    for name, by_transport in got.get("links", {}).items():
+        for transport, new in by_transport.items():
+            n = new.get("samples") or 0
+            if new.get("rtt_s") is None or n <= 0:
+                continue
+            old = links.setdefault(name, {}).get(transport) or {}
+            had = old.get("samples") or 0
+            rtt, count = _fold(old.get("rtt_s"), had, new["rtt_s"], n, keep)
+            rate, _ = _fold(old.get("bytes_per_s"), had, new.get("bytes_per_s"), n, keep)
+            links[name][transport] = {"rtt_s": rtt, "bytes_per_s": rate, "samples": count}
+            changed = True
+    return changed
+
+
+def learn(home, identity: str, got: dict, *, ids: dict, chips: dict, facts: dict,
+          keep: int) -> Path | None:
+    """Fold a split's measured times into the saved profile of the GGUF of
+    ``identity`` (:func:`merge`), one that cannot be read starting over,
+    and write it. None when nothing was measured. Raises OSError when the
+    file cannot be written."""
+    with _LEARN_LOCK:
+        doc = load(home, identity) or {"best": {}}
+        if not merge(doc, got, ids=ids, chips=chips, keep=keep):
+            return None
+        doc.update(file=os.path.basename(str(facts.get("path") or "")) or None,
+                   model_type=facts.get("model_type"), n_layers=facts.get("n_layers"),
+                   updated=stamp(), source="served")
+        return save(home, identity, doc)
 
 
 # What the planner reads.
@@ -235,18 +325,22 @@ def _covers(entry: dict | None, offer) -> bool:
     return not theirs or not offer.node_id or theirs == offer.node_id
 
 
-def planner_profile(doc: dict | None, offers):
+def planner_profile(doc: dict | None, offers, costs=None):
     """The planner's :class:`gmlx.cluster.placement.Profile` of the Macs
-    of ``offers`` from a saved profile: each covered Mac's decode layer
-    time, and its link's round trip as its hop. None without a profile or
-    a Mac it covers."""
+    of ``offers``: each Mac the saved profile ``doc`` covers by its decode
+    layer time, and its link's round trip as its hop. With ``costs`` (the
+    model's LayerCosts), each other Mac takes its chip's estimate
+    (:func:`gmlx.cluster.prior.layer_times`) times the median of the
+    covered Macs' measured over estimated times, and their median hop;
+    with no Mac covered, the estimates are read only when the chips
+    differ. None when neither gives a time."""
+    from . import prior
     from .placement import Profile
 
-    if not doc:
-        return None
+    offers = list(offers)
     layer_s: dict = {}
     hop_s: dict = {}
-    for o in offers:
+    for o in offers if doc else ():
         entry = doc["nodes"].get(o.name)
         if not _covers(entry, o) or entry.get("decode_layer_s") is None:
             continue
@@ -254,7 +348,19 @@ def planner_profile(doc: dict | None, offers):
         link = (doc["links"].get(o.name) or {}).get(TRANSPORT) or {}
         if not o.local and link.get("rtt_s") is not None:
             hop_s[o.name] = link["rtt_s"]
-    return Profile(layer_s=layer_s, hop_s=hop_s) if layer_s else None
+    source = "profile"
+    est = prior.layer_times(offers, costs) if costs is not None else None
+    rest = [o for o in offers if o.name not in layer_s]
+    if est is not None and rest and (layer_s or len({est[o.name] for o in offers}) > 1):
+        scale = statistics.median(layer_s[n] / est[n][0] for n in layer_s) if layer_s else 1.0
+        hop = statistics.median(hop_s.values()) if hop_s else 0.0
+        for o in rest:
+            layer_s[o.name] = est[o.name][0] * scale
+            if not o.local and hop > 0:
+                hop_s[o.name] = hop
+        source = "profile and the chip estimates" if len(rest) < len(offers) \
+            else "chip estimates"
+    return Profile(layer_s=layer_s, hop_s=hop_s, source=source) if layer_s else None
 
 
 def stamp() -> float:

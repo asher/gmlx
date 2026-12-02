@@ -59,6 +59,10 @@ class Split:
         self.local_end = plan.placements[0].end
         self.local_caches = adapter.cache_count(trunk, 0, self.local_end)
         self.closed = False
+        # What a decode step reads of the head, in this Mac's layers, and
+        # what runs after the close (gmlx.cluster.profile).
+        self.head_layers = 0.0
+        self.on_close = None
         p0 = plan.placements[0]
         self._shares = [_share(p, p0) for p in plan.placements[1:]]
 
@@ -153,11 +157,20 @@ class Split:
     # The end.
 
     def close(self) -> None:
-        """Unload every remote segment and close its link. The model's
+        """Unload every remote segment and close its link, then call
+        ``on_close(split)`` once, whose failure is logged. The model's
         forward fails from then on; the memory hooks leave it out."""
         self.closed = True
-        for hop in self.hops:
-            hop.unload()
+        try:
+            for hop in self.hops:
+                hop.unload()
+        finally:
+            fn, self.on_close = self.on_close, None
+            if fn is not None:
+                try:
+                    fn(self)
+                except Exception:  # noqa: BLE001 - the close goes on
+                    _log.warning("cluster: a split's close hook failed", exc_info=True)
 
     def uninstall(self) -> None:
         """Give the trunk and the model their own classes back."""

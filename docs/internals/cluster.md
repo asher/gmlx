@@ -29,7 +29,8 @@ peer store.
 | `prepare.py` | `Splits` and `Prepared`: a cold load's split from its settings check to its remote segments, the back-off of a Mac and the one-coordinator claim |
 | `cli.py` | `gmlx cluster`, and the status and plan documents its routes answer too |
 | `bench.py` | `gmlx cluster bench`: a client of the running server that pins each arm of a sweep and reads its ledger |
-| `profile.py` | Saved profiles: each Mac's layer times and each link's rate per model, what a split's ledgers measure, and what the planner reads |
+| `profile.py` | Saved profiles: each Mac's layer times and each link's rate per model, what a split's ledgers measure, what a closing split learns, and what the planner reads |
+| `prior.py` | The chip estimates: each chip's memory bandwidth and GPU rate, and a Mac's layer times from them before a profile measures it |
 | `ledger.py` | `HopLedger` and `stage_of`: each hop's stage times, their p50 and p95 per phase, and the CSV of `GMLX_CLUSTER_LOG` |
 | `routes.py` | The cluster's routes on a serving Mac, and the `cluster` section of `/v1/metrics` |
 | `_testnode.py` | A cluster node in a process of its own, for tests |
@@ -1118,7 +1119,8 @@ prices a split coordinator's capacity table.
   budget of a Mac of its RAM, marked estimated.
 - The order: no split when it fits here (`auto`); a thin coordinator when
   one Mac fits the whole model; the fewest Macs; the least token time
-  from a profile's per-node layer and hop times; the most layers on this
+  from a profile's per-node layer and hop times, or the chip estimates
+  (Profiles, below); the most layers on this
   Mac, then on each Mac in turn; then the node names. For each order of
   the Macs a search over the legal cuts finds the best cuts, so the plan
   depends only on its inputs.
@@ -1130,10 +1132,11 @@ prices a split coordinator's capacity table.
   that does not fit is returned with `fits` false and the Mac that is
   short.
 
-A coordinator plans with the saved profile of the GGUF it splits
-(`profile.load`, then `profile.planner_profile` of the offers), at each
-make and in `gmlx cluster plan` and the plan route, which name the
-profile they read.
+A coordinator plans with the saved profile of the GGUF it splits and
+the chip estimates (`profile.load`, then `profile.planner_profile` of the
+offers and the priced costs), at each make and in `gmlx cluster plan` and
+the plan route, which name the profile they read. Each offer carries the
+chip and GPU cores its Mac reports.
 
 `tests/cluster/test_placement.py` covers each step of the order, unequal
 Macs both ways round, four Macs, legal cuts, pins, a profile, determinism
@@ -1153,19 +1156,58 @@ arms a bench found fastest, which the planner does not read.
   `version` or for another `identity`, and logs each such file once per
   change. A field of the wrong kind is dropped; a time is a finite number
   above zero.
-- `planner_profile` covers a Mac whose entry has a decode time and whose
-  `node_id` matches the offer's, or where either side names none. A Mac
-  the profile does not cover leaves the plan without times
-  (`_Pricer.times` is None), so the plan is made as without a profile.
-  Each peer's hop is its link's `rtt_s`.
+- `planner_profile(doc, offers, costs)` covers a Mac whose entry has a
+  decode time and whose `node_id` matches the offer's, or where either
+  side names none. Each peer's hop is its link's `rtt_s`. With the
+  model's `LayerCosts`, a Mac it does not cover takes its chip's estimate
+  times the median, over the covered Macs, of measured over estimated
+  time, and the median hop of the covered peers; with no Mac covered the
+  estimates alone are read, and only when two Macs' estimates differ, so
+  Macs of one chip plan as they did without a profile. A Mac whose chip
+  the estimates do not know leaves them out: a Mac the profile does not
+  cover then leaves the plan without times (`_Pricer.times` is None).
+  `Profile.source` names what the times came from in the plan's reason.
+- `prior.py` holds the chip estimates. `rates(chip, gpu_cores)` parses
+  `Apple M<gen>[ Pro| Max| Ultra]` into memory bandwidth and GPU
+  operations per second from a table of published figures: the full
+  part's bandwidth and cores per generation and tier, a Max of fewer
+  cores than the full part from M3 on scaled by its cores, a core's FP16
+  rate per generation, times `NAX_GAIN` from `NAX_FROM` (M5) on, whose
+  GPU cores carry neural accelerators. A later generation reads as the
+  latest in the table. `layer_times(offers, costs)` is the mean layer's
+  step bytes over the bandwidth (decode) and twice its step parameters
+  over the GPU rate (prefill, per token). A Mac reports `chip` in STAT
+  (and HELLO) and `gpu_cores` in STAT, from `ioreg`'s `gpu-core-count`;
+  an Offer carries both, 0 cores when a Mac reports none (the full
+  part's).
+- `LayerCosts.step_bytes` is what a decode step reads of each layer: a
+  routed expert tensor (`*_exps`, three dimensions) at the share a token
+  picks, the config's top-k over its experts, every other tensor whole.
+  `step_params` counts parameters the same way. `head_step_bytes` is
+  `output.weight`, or `token_embd.weight` when the head is tied to it.
 - `measure(split)` reads the hops' ledgers: a follower's time is its
   replies' `follower_compute_us`, this Mac's the first hop's `local_us`
-  over the layers before it, which also holds the embedding and, in
-  decode, any of the last step's head still running. A decode time is
-  per step; a prefill time is per token. A link's `rtt_s` is the median
-  decode `wire_us`, and its rate the prefill bytes over the wire time
-  past it. `GET /v1/cluster/ledger` answers it as each split's
-  `measured`.
+  over the layers before it. In decode that time also holds the last
+  step's head, so this Mac's decode layer time is `local_us` over the
+  layers plus `Split.head_layers`: `head_step_bytes` over the mean step
+  bytes of this Mac's layers (`head_layers(costs, end)`), which
+  `Prepared.install` sets. The embedding's row lookup and sampling stay
+  in it. A decode time is per step; a prefill time is per token. A
+  link's `rtt_s` is the median decode `wire_us`, and its rate the
+  prefill bytes over the wire time past it. `GET /v1/cluster/ledger`
+  answers it as each split's `measured`.
+- A split learns when it closes: `Split.close` unloads the remote
+  segments, then calls `Split.on_close`, which `Prepared.install` sets to
+  `Splits.learn`. It measures the split and folds the result into the
+  saved profile (`profile.learn`, under one lock, through `merge`): by
+  Mac name, each time a mean weighted by stages, the saved side weighing
+  at most `HopLedger.KEEP` stages so the profile follows the Macs as they
+  run now; a Mac whose saved node id is another's starts over; node ids
+  come from this Mac's and the peer records, chips from the offers the
+  split was planned over. A split that measured no stage writes nothing;
+  a profile that cannot be read is started over. A write that fails is
+  logged once per model and the close goes on. `source` becomes
+  `served`. The next load reads the file again.
 - `gmlx cluster bench` is a client of the server on this Mac. Each arm
   is pinned through the pin route, run with a warm request and the timed
   ones, each prompt led by a nonce so no prefix cache holds it, and read
@@ -1174,8 +1216,8 @@ arms a bench found fastest, which the planner does not read.
   whose node id is not this Mac's. Its JSON has the top level of
   `bench/serve-bench.py`.
 
-`tests/cluster/test_profile.py` and `tests/cluster/test_cluster_bench.py`
-cover them.
+`tests/cluster/test_profile.py`, `tests/cluster/test_prior.py` and
+`tests/cluster/test_cluster_bench.py` cover them.
 
 ## Pool integration
 
