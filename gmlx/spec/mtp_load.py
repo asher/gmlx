@@ -2266,6 +2266,22 @@ def _load_deepseek4_dspark_drafter(
     return drafter
 
 
+def _check_mla_lengths(path: str, meta: dict, pre: str, args) -> None:
+    """A DFly2 drafter attends over the target's cached keys, so its MLA
+    shape is the target's: refuse a file whose lengths, where it records
+    them, differ."""
+    for key, want in (
+            ("attention.kv_lora_rank", args.kv_lora_rank),
+            ("attention.q_lora_rank", args.q_lora_rank),
+            ("rope.dimension_count", args.qk_rope_head_dim),
+            ("attention.key_length_mla",
+             int(args.qk_nope_head_dim) + int(args.qk_rope_head_dim)),
+            ("attention.value_length_mla", args.v_head_dim)):
+        got = read_int(meta, pre + key)
+        if got is not None and got != int(want):
+            raise ValueError(f"{path}: {pre}{key} {got} != target {want}")
+
+
 def _load_hy_v4_dfly2_drafter(
     draft_gguf_path: str,
     target,
@@ -2282,6 +2298,7 @@ def _load_hy_v4_dfly2_drafter(
     from gmlx.models.hy_v4.dfly2 import (
         HyV4DFly2Config,
         HyV4DFly2Drafter,
+        check_weights,
         remap_dfly2_arrays,
     )
     from gmlx.models.hy_v4.model import ModelArgs
@@ -2304,6 +2321,7 @@ def _load_hy_v4_dfly2_drafter(
         raise ValueError(
             f"{draft_gguf_path}: drafter width {hidden} != target "
             f"{args.hidden_size}")
+    _check_mla_lengths(draft_gguf_path, meta, pre, args)
     kv_layers = tuple(int(i) for i in meta.get(pre + "target_kv_layers") or ())
     index_layers = tuple(
         int(i) for i in meta.get(pre + "target_index_layers") or kv_layers)
@@ -2346,9 +2364,12 @@ def _load_hy_v4_dfly2_drafter(
     log(f"[mtp] drafter: hy_v4 dfly2 layers={n_layers} reads={kv_layers} "
         f"block_total={block_total} "
         f"rope={'neox' if split_rope else 'interleaved'}" + cut)
+    sources: dict = {}
     d_weights, d_meta = remap_dfly2_arrays(
         arrays, kquant_meta, args=args, n_layers=n_layers,
-        split_rope=split_rope)
+        split_rope=split_rope, sources=sources)
+    check_weights(drafter, d_weights, d_meta, path=draft_gguf_path,
+                  shapes=shapes, sources=sources)
     _install_and_load(
         drafter,
         d_weights,
@@ -2388,10 +2409,12 @@ def _load_hy_v4_flash_dfly2_drafter(
     and a hidden correction with an attentive read before the target's
     head. The block trains causal (AngelSpec's Hy4 DFly2 recipes), which
     the file's ``dflash.attention.causal`` does not record."""
+    from gmlx.models.hy_v4.dfly2 import check_weights
     from gmlx.models.hy_v4_flash.dfly2 import (
         FP32_KEEP,
         HyV4FlashDFly2Config,
         HyV4FlashDFly2Drafter,
+        file_names,
         remap_flash_dfly2_arrays,
     )
     from gmlx.models.hy_v4_flash.model import ModelArgs
@@ -2416,13 +2439,7 @@ def _load_hy_v4_flash_dfly2_drafter(
         raise ValueError(
             f"{draft_gguf_path}: drafter width {hidden} != target "
             f"{args.hidden_size}")
-    for key, want in (("attention.kv_lora_rank", args.kv_lora_rank),
-                      ("attention.q_lora_rank", args.q_lora_rank),
-                      ("rope.dimension_count", args.qk_rope_head_dim)):
-        got = read_int(meta, pre + key)
-        if got is not None and got != int(want):
-            raise ValueError(f"{draft_gguf_path}: {pre}{key} {got} != "
-                             f"target {want}")
+    _check_mla_lengths(draft_gguf_path, meta, pre, args)
     kv_layers = tuple(int(i) for i in meta.get(pre + "target_kv_layers") or ())
     index_layers = tuple(
         int(i) for i in meta.get(pre + "target_index_layers") or kv_layers)
@@ -2476,9 +2493,13 @@ def _load_hy_v4_flash_dfly2_drafter(
         f"experts={config.n_routed_experts}x{config.num_experts_per_tok} "
         f"block_total={block_total}"
         + (f"; row floor {drafter.row_floor:g}" if drafter.row_floor else ""))
+    sources: dict = {}
     d_weights, d_meta = remap_flash_dfly2_arrays(
         arrays, kquant_meta, args=args, n_layers=n_layers,
-        num_heads=config.num_heads)
+        num_heads=config.num_heads, sources=sources)
+    check_weights(drafter, d_weights, d_meta, path=draft_gguf_path,
+                  shapes=shapes, sources=sources,
+                  file_names=file_names(n_layers))
     _install_and_load(
         drafter,
         d_weights,

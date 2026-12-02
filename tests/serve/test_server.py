@@ -1361,7 +1361,7 @@ def test_sync_add_companions_leaves_a_drafter_out_of_a_held_entry(
 def test_sync_judges_a_discovery_stream_mark_again(monkeypatch, tmp_path, capsys):
     """A model marked over the memory budget by an earlier scan loses the
     mark once it fits, as after raising iogpu.wired_limit_mb; a stream key
-    the user wrote stays."""
+    the user wrote stays. The scan reads the entry's own tables key."""
     from gmlx.config import load_config
     from gmlx.config import ModelCfg as MC
 
@@ -1369,23 +1369,26 @@ def test_sync_judges_a_discovery_stream_mark_again(monkeypatch, tmp_path, capsys
     cfg_path, lib = _sync_config(
         tmp_path,
         "models:\n"
-        f"  big:\n    path: big.gguf\n    pin: true\n    stream: experts  # {note}\n"
+        "  big:\n    path: big.gguf\n    tables: disk\n"
+        f"    pin: true\n    stream: experts  # {note}\n"
         "\n  # mine: hand-tuned\n"
         "  mine:\n    path: mine.gguf\n    stream: experts\n"
         f"  cpu:\n    path: cpu.gguf\n    stream: cpu  # {note}\n")
     for name in ("big", "mine", "cpu"):
         (lib / f"{name}.gguf").write_bytes(b"x")
     monkeypatch.setattr(srv.discovery, "scan_dirs", lambda specs, dirs, **kw: [])
-    seen = []
+    seen, envs = [], []
     fresh = {"stream": "experts", "speculative": False}
 
-    def rescan(p):
+    def rescan(p, env=None):
         seen.append(os.path.basename(p))
+        envs.append(env)
         return dict(fresh)
 
     monkeypatch.setattr(srv.discovery, "rescan_entry", rescan)
     assert srv._cmd_sync(["--config", str(cfg_path)]) == 0
     assert seen == ["big.gguf"]                   # only the marked entry
+    assert envs == [{"GMLX_STREAM_PLE": "disk"}]
     assert "already in sync" in capsys.readouterr().out
     fresh.update(stream=None, speculative=True)
     assert srv._cmd_sync(["--config", str(cfg_path)]) == 0
@@ -1468,7 +1471,8 @@ def test_sync_drops_the_mark_of_a_moe_that_its_table_brings_under(
 @pytest.mark.parametrize("marked,whole,keep_table,own", [
     (True, False, False, None), (False, False, False, None),
     (True, True, False, None), (True, True, True, None),
-    (True, True, True, "auto")])
+    (True, True, True, "auto"), (True, False, True, None),
+    (True, False, True, "auto")])
 def test_the_start_warns_of_a_mark_the_model_fits_without(monkeypatch,
                                                           tmp_path, capsys,
                                                           marked, whole,
@@ -1479,8 +1483,10 @@ def test_the_start_warns_of_a_mark_the_model_fits_without(monkeypatch,
     table is read from the file all the same. ``keep_table``: a shell
     GMLX_STREAM_PLE=0 keeps the table there, and the line says the model
     fits in memory, unless the model's own ``tables`` key (``own``)
-    reads it from the file. A key the user wrote is theirs, and the start
-    says nothing of it."""
+    reads it from the file. Where the model fits only with its table read
+    from the file, the shell's 0 keeps the mark, and the model's own key
+    decides over it. A key the user wrote is theirs, and the start says
+    nothing of it."""
     import ast
     import inspect
     import re
@@ -1513,7 +1519,11 @@ def test_the_start_warns_of_a_mark_the_model_fits_without(monkeypatch,
     line = ("[server] warning: flash-next: a folder scan set stream: "
             f"experts, and the model now {fits}, so its experts stream. Run "
             "gmlx sync-models to keep them in memory.\n")
-    assert capsys.readouterr().err == (line if marked else "")
+    warns = marked and (whole or not keep_table or own is not None)
+    # A mark the model still needs keeps the rescan's own [discover] line.
+    err = capsys.readouterr().err.splitlines(keepends=True)
+    assert "".join(e for e in err if e.startswith("[server]")) == (
+        line if warns else "")
     # A search for the line's fixed opening finds its troubleshooting entry.
     page = Path(__file__).parents[2] / "docs" / "troubleshooting.md"
     spans = [s for h in page.read_text().splitlines() if h.startswith("### ")
@@ -1565,7 +1575,7 @@ def _vlm_library(monkeypatch, lib):
 
     monkeypatch.setattr(srv.discovery, "classify_gguf", classify)
     # The 1017 quant stays over the memory budget.
-    monkeypatch.setattr(srv.discovery, "rescan_entry", lambda p: {
+    monkeypatch.setattr(srv.discovery, "rescan_entry", lambda p, env=None: {
         "stream": "experts", "speculative": False})
 
 
@@ -3657,7 +3667,7 @@ def test_register_downloads_keeps_a_drafter_off_an_entry_that_streams(
     _model, _mm, drafter = _bonsai_library(monkeypatch, lib,
                                            "Flashy-MoE-UD-IQ4_XS.gguf")
     monkeypatch.setattr(srv.discovery, "_over_budget",
-                        lambda c: (200 * 10**9, 100 * 10**9) if c.moe else None)
+                        lambda c, env=None: (200 * 10**9, 100 * 10**9) if c.moe else None)
     moe = lib / _BONSAI_REPO / "Flashy-MoE-UD-IQ4_XS.gguf"
     # Configured and streaming: held back.
     got = srv.register_downloads([str(moe), str(drafter)], str(cfg_path),

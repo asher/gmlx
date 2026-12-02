@@ -554,6 +554,64 @@ _TOP = {
 }
 
 
+def check_weights(drafter, weights: dict, kquant_meta: dict, *, path: str,
+                  shapes: Optional[dict] = None,
+                  sources: Optional[dict] = None,
+                  file_names: Optional[dict] = None) -> None:
+    """Refuse a drafter file that does not fill the drafter: every
+    parameter needs a tensor of its shape, and every tensor a parameter.
+    A quantized tensor is wire bytes, so its rows are checked, and with
+    the file's logical ``shapes`` (GGUF order) and ``sources`` (parameter
+    -> file tensor, from the remap) its whole shape. ``file_names`` names
+    a missing parameter's tensor in the file. Raises ValueError naming
+    each tensor missing, misshapen or left over."""
+    from mlx.utils import tree_flatten
+
+    params = dict(tree_flatten(drafter.parameters()))
+    names = file_names or {}
+    missing = [f"{names.get(k, k)}" for k in sorted(params)
+               if k not in weights]
+    wrong = []
+    for k in sorted(params):
+        w = weights.get(k)
+        if w is None:
+            continue
+        want = tuple(int(x) for x in params[k].shape)
+        src = (sources or {}).get(k)
+        if k in kquant_meta and shapes and src in shapes:
+            got = tuple(int(x) for x in reversed(shapes[src]))
+        elif k in kquant_meta:
+            got = tuple(int(x) for x in w.shape[:-1]) + want[-1:]
+        else:
+            got = tuple(int(x) for x in w.shape)
+        if got != want:
+            wrong.append(f"{src or k} {list(got)} where the drafter takes "
+                         f"{list(want)}")
+    extra = sorted(k for k in weights if k not in params
+                   and not k.endswith((".scales", ".biases")))
+    parts = ([f"missing {', '.join(missing)}"] if missing else []) + (
+        [f"misshapen {'; '.join(wrong)}"] if wrong else []) + (
+        [f"not placed {', '.join(extra)}"] if extra else [])
+    if parts:
+        raise ValueError(f"{path}: the file does not fit the drafter: "
+                         + "; ".join(parts))
+
+
+def split_kv_b(w: mx.array, name: str, heads: int, nope: int, v_dim: int,
+               rank: int) -> tuple:
+    """``(embed_q, unembed_out)`` weights from a kv_b [heads * (nope +
+    v_dim), rank]: per head the nope rows, then the value rows. A kv_b of
+    another shape (MLA lengths that differ from the target's) fails with
+    its shape."""
+    if tuple(w.shape) != (heads * (nope + v_dim), rank):
+        raise ValueError(
+            f"DFly2 remap: {name} is {list(w.shape)}; the target's MLA takes "
+            f"[{heads} heads x ({nope} key + {v_dim} value rows), {rank}]")
+    w = w.reshape(heads, nope + v_dim, rank)
+    return (mx.contiguous(w[:, :nope].swapaxes(1, 2)),
+            mx.contiguous(w[:, nope:]))
+
+
 def rope_rows_split(rope: int) -> mx.array:
     """The interleaved rope rows in NeoX order: the first of each pair,
     then the second."""
@@ -561,11 +619,13 @@ def rope_rows_split(rope: int) -> mx.array:
 
 
 def remap_dfly2_arrays(arrays: dict, kquant_meta: dict, *, args,
-                       n_layers: int, split_rope: bool):
+                       n_layers: int, split_rope: bool,
+                       sources: Optional[dict] = None):
     """Map a ``hy_v4_dfly2`` GGUF onto the drafter's tree. ``kv_b_proj``
     splits into ``embed_q`` / ``unembed_out``; with ``split_rope`` the rope
     rows of ``q_b_proj`` and ``kv_a_proj_with_mqa`` go to NeoX order. The
-    tensor set is closed: an unknown name fails the load."""
+    tensor set is closed: an unknown name fails the load. ``sources``, a
+    dict, takes each placed parameter's file tensor (``check_weights``)."""
     heads = int(args.num_attention_heads)
     nope = int(args.qk_nope_head_dim)
     rope = int(args.qk_rope_head_dim)
@@ -577,6 +637,8 @@ def remap_dfly2_arrays(arrays: dict, kquant_meta: dict, *, args,
 
     def put(target: str, name: str, arr):
         out[target] = arr
+        if sources is not None:
+            sources[target] = name
         codec = kquant_meta.get(name)
         if codec is not None:
             base = name[:-len(".weight")] if name.endswith(".weight") else name
@@ -627,11 +689,9 @@ def remap_dfly2_arrays(arrays: dict, kquant_meta: dict, *, args,
                 w = mx.concatenate([w[:rank], w[rank:][perm]], axis=0)
             put(pre + sub, name, w)
         elif attn == "kv_b_proj.weight":
-            w = arr.reshape(heads, nope + v_dim, rank)
-            out[pre + "self_attn.embed_q.weight"] = mx.contiguous(
-                w[:, :nope].swapaxes(1, 2))
-            out[pre + "self_attn.unembed_out.weight"] = mx.contiguous(
-                w[:, nope:])
+            (out[pre + "self_attn.embed_q.weight"],
+             out[pre + "self_attn.unembed_out.weight"]) = split_kv_b(
+                arr, name, heads, nope, v_dim, rank)
         elif attn == "linear_gate.weight":
             put(pre + "self_attn.attn_gate.weight", name, arr)
         elif attn == "learnable_sink_param":

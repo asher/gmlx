@@ -139,20 +139,23 @@ class FlashDFly2Layer(nn.Module):
             self.mlp(self.post_attention_layernorm(h)))
 
 
+def _f32(x: mx.array) -> mx.array:
+    return x if x.dtype == mx.float32 else x.astype(mx.float32)
+
+
 def _scores(qa, q_pe, lat, pe, scale):
     """Absorbed MLA scores [1, H, n, K] in float32: ``qa`` [1, H, n, R]
     against ``lat`` [1, 1, K, R], ``q_pe`` against ``pe``."""
-    f32 = mx.float32
-    return (qa.astype(f32) @ lat.astype(f32).swapaxes(-1, -2)
-            + q_pe.astype(f32) @ pe.astype(f32).swapaxes(-1, -2)) * scale
+    return (_f32(qa) @ _f32(lat).swapaxes(-1, -2)
+            + _f32(q_pe) @ _f32(pe).swapaxes(-1, -2)) * scale
 
 
 def _read(s, sink, lat):
     """Softmax of ``s`` [1, H, n, K] with a per-head sink in the
     normalizer, applied to ``lat`` [1, 1, K, R]: [1, H, n, R] float32."""
     total = mx.logaddexp(mx.logsumexp(s, axis=-1, keepdims=True),
-                         sink.astype(mx.float32).reshape(1, -1, 1, 1))
-    return mx.exp(s - total) @ lat.astype(mx.float32)
+                         _f32(sink).reshape(1, -1, 1, 1))
+    return mx.exp(s - total) @ _f32(lat)
 
 
 class AttentiveCorrection(nn.Module):
@@ -401,7 +404,11 @@ class HyV4FlashDFly2Drafter(base.HyV4DFly2Drafter):
 
     def block_hidden(self, anchor_tok: mx.array, h_prev: mx.array,
                      ctxs: list, offset) -> mx.array:
-        object.__setattr__(self, "_round", (ctxs[-1], offset))
+        # Every corrected row reads the last layer's context in float32:
+        # one cast a round, not two a row.
+        lat, pe, bias = ctxs[-1]
+        object.__setattr__(self, "_round", ((_f32(lat), _f32(pe), bias),
+                                            offset))
         return super().block_hidden(anchor_tok, h_prev, ctxs, offset)
 
     def chain(self, h: mx.array, anchor_tok: mx.array, n: int, pick,
@@ -493,12 +500,29 @@ _ROOT = {
 FP32_KEEP = ("self_attn.sinks", "mlp.gate.", "attn.sinks", "attn.block_")
 
 
+def file_names(n_layers: int) -> dict:
+    """Drafter parameter -> the dflash file's tensor, to name a missing
+    one."""
+    out = {}
+    for i in range(n_layers):
+        out.update({f"layers.{i}.{v}": f"blk.{i}.{k}" for k, v in _BLK.items()})
+        for leaf in ("embed_q", "unembed_out"):
+            out[f"layers.{i}.self_attn.{leaf}.weight"] = (
+                f"blk.{i}.attn_kv_b.weight")
+    out.update({v: k for k, v in _ROOT.items()})
+    for leaf in ("embed_q", "unembed_out"):
+        out[f"correction.attn.{leaf}.weight"] = "corr.attn_kv_b.weight"
+    return out
+
+
 def remap_flash_dfly2_arrays(arrays: dict, kquant_meta: dict, *, args,
-                             n_layers: int, num_heads: int):
+                             n_layers: int, num_heads: int,
+                             sources: dict | None = None):
     """Map a dfly2 ``dflash`` GGUF onto the drafter's tree. ``attn_kv_b``
     (quantized or not) is dequantized and split into ``embed_q`` /
     ``unembed_out``. The tensor set is closed: an unknown name fails the
-    load."""
+    load. ``sources``, a dict, takes each placed parameter's file tensor
+    (``base.check_weights``)."""
     from gmlx.load.vlm import dequantize_wire
 
     nope = int(args.qk_nope_head_dim)
@@ -509,6 +533,8 @@ def remap_flash_dfly2_arrays(arrays: dict, kquant_meta: dict, *, args,
 
     def put(target: str, name: str):
         out[target] = arrays[name]
+        if sources is not None:
+            sources[target] = name
         codec = kquant_meta.get(name)
         if codec is not None:
             base_name = name[:-len(".weight")]
@@ -522,9 +548,8 @@ def remap_flash_dfly2_arrays(arrays: dict, kquant_meta: dict, *, args,
         if codec is not None:
             w = dequantize_wire(w, arrays[name[:-len(".weight")] + ".scales"],
                                 codec, mx.bfloat16)
-        w = w.reshape(num_heads, nope + v_dim, rank)
-        out[pre + "embed_q.weight"] = mx.contiguous(w[:, :nope].swapaxes(1, 2))
-        out[pre + "unembed_out.weight"] = mx.contiguous(w[:, nope:])
+        out[pre + "embed_q.weight"], out[pre + "unembed_out.weight"] = (
+            base.split_kv_b(w, name, num_heads, nope, v_dim, rank))
 
     for name in arrays:
         if name.endswith((".scales", ".biases")):

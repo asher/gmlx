@@ -14,6 +14,7 @@ from gmlx.models.hy_v4_flash.dfly2 import (
     HyV4FlashDFly2Drafter,
     remap_flash_dfly2_arrays,
 )
+from gmlx.models.hy_v4_flash.model import split_cache
 from gmlx.models.hy_v4_flash.mtp import HyV4FlashSpecLM
 from test_hy_v4_flash_model import _args
 
@@ -300,6 +301,183 @@ def test_a_draft_after_a_rollback_reads_what_a_fresh_prefill_gives(accepted):
     assert float(mx.abs(rows_a - rows_b).max()) < 1e-3
 
 
+def _np_rms(x, w, eps):
+    return x / np.sqrt((x * x).mean(-1, keepdims=True) + eps) * w
+
+
+def _np_rope(x, pos, theta):
+    """Rotation of the interleaved pairs (2i, 2i + 1) of ``x`` at ``pos``."""
+    freqs = theta ** (-np.arange(0, x.shape[-1], 2) / x.shape[-1])
+    c, s = np.cos(pos * freqs), np.sin(pos * freqs)
+    out = np.empty_like(x)
+    out[..., 0::2] = x[..., 0::2] * c - x[..., 1::2] * s
+    out[..., 1::2] = x[..., 0::2] * s + x[..., 1::2] * c
+    return out
+
+
+def _np_softmax_read(s, sink, vals):
+    """Rows of ``s`` [K] read over ``vals`` [K, R], a sink in the sum."""
+    m = max(s.max(), sink)
+    w = np.exp(s - m)
+    return (w @ vals) / (w.sum() + np.exp(sink - m))
+
+
+def _np_corrected_rows(drafter, h, anchor, picks, ctx, offset, theta):
+    """The corrected rows 1..n of a block, written out in NumPy from the
+    paper's attentive correction: each row ``h + swiglu(c) + attn(c)``
+    with ``c = [hidden_norm(h_j); embed_norm(E(prev))]``; the attention
+    an absorbed MLA read of the last draft layer's context with a sink,
+    plus, through a per-head ``tanh(w . c + a[j])`` gate, a read of the
+    block's slots 0..j with their own sink and a bias by distance back.
+    Slot 0's key comes from the anchor, as slot 1's does."""
+    p = {k: np.array(v.astype(mx.float32))
+         for k, v in tree_flatten(drafter.correction.parameters())}
+    a = drafter.correction.attn
+    eps = drafter.config.text.rms_norm_eps
+    heads, nope, rope, rank = a.num_heads, a.nope, a.rope_dim, a.rank
+    scale = (nope + rope) ** -0.5
+    lat_c, pe_c, bias_c = (np.array(x.astype(mx.float32)).reshape(
+        -1, x.shape[-1]) if x.ndim > 1 else np.array(x) for x in ctx)
+    embed = np.array(drafter._embed(
+        mx.arange(drafter.config.text.vocab_size)[None])[0].astype(mx.float32))
+    hn = _np_rms(h, p["hidden_norm.weight"], eps)
+
+    def c_of(j, tok):
+        return np.concatenate(
+            [hn[j], _np_rms(embed[tok], p["embed_norm.weight"], eps)])
+
+    def key(c, pos):
+        kv = p["attn.kv_in.weight"] @ c
+        return (_np_rms(kv[:rank], p["attn.kv_a_layernorm.weight"], eps),
+                _np_rope(kv[rank:], pos, theta))
+
+    prev = [anchor, anchor] + list(picks[:-1])
+    keys = [key(c_of(0, anchor), offset)]
+    rows = []
+    for j in range(1, len(picks) + 1):
+        c = c_of(j, prev[j])
+        keys.append(key(c, offset + j))
+        q = p["attn.q_b_proj.weight"] @ _np_rms(
+            p["attn.q_in.weight"] @ c, p["attn.q_a_layernorm.weight"], eps)
+        q = q.reshape(heads, nope + rope)
+        b_lat = np.stack([k[0] for k in keys])
+        b_pe = np.stack([k[1] for k in keys])
+        o = []
+        for hh in range(heads):
+            qa = p["attn.embed_q.weight"][hh] @ q[hh, :nope]
+            qp = _np_rope(q[hh, nope:], offset + j, theta)
+            s = (lat_c @ qa + pe_c @ qp) * scale + bias_c
+            read = _np_softmax_read(s, p["attn.sinks"][hh], lat_c)
+            s = ((b_lat @ qa + b_pe @ qp) * scale
+                 + p["attn.block_rel_bias"][hh, j - np.arange(j + 1)])
+            gate = np.tanh(p["attn.block_gate.weight"][hh] @ c
+                           + p["attn.block_gate_bias"][hh, j])
+            read = read + gate * _np_softmax_read(
+                s, p["attn.block_sinks"][hh], b_lat)
+            o.append(p["attn.unembed_out.weight"][hh] @ read)
+        attn = p["attn.o_proj.weight"] @ np.concatenate(o)
+        g = p["gate_proj.weight"] @ c
+        ffn = p["down_proj.weight"] @ (
+            g / (1 + np.exp(-g)) * (p["up_proj.weight"] @ c))
+        rows.append(h[j] + ffn + attn)
+    return np.stack(rows)
+
+
+def test_the_corrected_rows_are_the_dense_attentive_correction():
+    lm = _lm()
+    drafter = _drafter(lm.args)
+    drafter.bind(_target(lm))
+    args, H = lm.args, lm.args.hidden_size
+    rank, rope = args.kv_lora_rank, args.qk_rope_head_dim
+    mx.random.seed(5)
+    K, offset = 12, 37
+    ctxs = []
+    for _ in READS:
+        keep = mx.random.uniform(shape=(K,)) < 0.75
+        ctxs.append((mx.random.normal((1, 1, K, rank)),
+                     mx.random.normal((1, 1, K, rope)),
+                     mx.where(keep, 0.0, -1e30).astype(mx.float32)))
+    anchor, picks = 5, [9, 2, 30, 17, 11]
+    h_prev = mx.random.normal((1, 1, H))
+    h = drafter.block_hidden(mx.array([anchor], dtype=mx.int32), h_prev,
+                             ctxs, offset)
+    object.__setattr__(drafter, "_lm_head_fn", lambda x: x)
+    it = iter(picks)
+    rows, toks, _ = drafter.chain(
+        h, mx.array([anchor], dtype=mx.int32), BLOCK - 1,
+        lambda r: mx.array([next(it)], dtype=mx.int32))
+    assert toks.tolist() == picks
+
+    want = _np_corrected_rows(drafter, np.array(h[0]), anchor, picks,
+                              ctxs[-1], offset, args.rope_theta)
+    got = np.array(rows)
+    assert np.abs(got - want).max() / np.abs(want).max() < 1e-4
+
+
+@pytest.mark.parametrize("prompt_len,accepted", [(5, None), (20, None),
+                                                 (17, 2), (22, 0)])
+def test_the_context_keeps_the_keys_the_target_row_before_the_anchor_reads(
+        prompt_len, accepted):
+    # Every cached row carries its position, rows the rollback left past
+    # the anchor included, so the context's kept rows name themselves.
+    lm = _lm()
+    drafter = _drafter(lm.args)
+    drafter.bind(_target(lm))
+    cache = lm.make_cache()
+    _prefill(lm, _prompt(lm, prompt_len), cache)
+    if accepted is not None:
+        mx.random.seed(4)
+        block = mx.random.randint(0, lm.args.vocab_size, (1, BLOCK))
+        _, _, sink = lm.speculative_verify_hidden(block, cache)
+        lm.rollback_speculative_cache(cache, sink, accepted, BLOCK)
+    anchor = drafter._anchor()
+    assert anchor == prompt_len + (0 if accepted is None else accepted + 1)
+    top_k, r = drafter.config.top_k, lm.args.index_kpool
+    for i, (kv_layer, index_layer) in enumerate(zip(
+            drafter.config.kv_layers, drafter.config.index_layers)):
+        kv, _ = split_cache(drafter._entry(kv_layer))
+        rows = kv.keys.shape[2]
+        assert rows > anchor
+        kv.keys = mx.concatenate(
+            [mx.arange(rows, dtype=kv.keys.dtype).reshape(1, 1, rows, 1),
+             kv.keys[..., 1:]], axis=-1)
+        lat, _, bias = drafter._context(i, anchor)
+        kept = sorted(int(x) for x in
+                      np.array(lat[0, 0, :, 0])[np.array(bias) == 0])
+        sel = drafter._picked(index_layer, anchor)
+        if anchor <= top_k:
+            assert sel is None
+            want = list(range(anchor))
+        else:
+            attn = lm.model.layers[index_layer].self_attn
+            tok, keep = attn._sparse_keys(sel[None], anchor - 1, 1)
+            want = sorted(int(x) for x in np.array(tok[0])[np.array(keep[0])])
+            group = (anchor - 1) // r
+            assert want == sorted(
+                [p * r + k for p in np.array(sel).tolist() if p < group
+                 for k in range(r)] + list(range(group * r, anchor)))
+        assert kept == want
+
+
+def test_the_correction_reads_the_context_cast_once_a_round():
+    lm = _lm()
+    drafter = _drafter(lm.args)
+    drafter.bind(_target(lm))
+    args = lm.args
+    mx.random.seed(6)
+    ctxs = [(mx.random.normal((1, 1, 8, args.kv_lora_rank)).astype(mx.bfloat16),
+             mx.random.normal((1, 1, 8, args.qk_rope_head_dim)).astype(
+                 mx.bfloat16),
+             mx.zeros((8,), dtype=mx.float32)) for _ in READS]
+    drafter.block_hidden(mx.array([3], dtype=mx.int32),
+                         mx.random.normal((1, 1, args.hidden_size)), ctxs, 20)
+    (lat, pe, bias), offset = drafter._round
+    assert offset == 20 and lat.dtype == pe.dtype == mx.float32
+    assert mx.array_equal(lat, ctxs[-1][0].astype(mx.float32)).item()
+    assert mx.array_equal(pe, ctxs[-1][1].astype(mx.float32)).item()
+    assert bias is ctxs[-1][2]
+
+
 def _file_arrays(args, config, seed=9):
     """Random tensors under the GGUF's names, in numpy order."""
     H, heads = args.hidden_size, config.num_heads
@@ -388,11 +566,13 @@ def test_the_remap_fills_every_drafter_parameter_and_refuses_strangers():
             args=args, n_layers=len(READS), num_heads=config.num_heads)
 
 
-def _write_dflash(path, args, config, arrays, q8=()):
+def _write_dflash(path, args, config, arrays, q8=(), extra=None):
     import gguf
 
     w = gguf.GGUFWriter(str(path), "dflash")
     pre = "dflash."
+    for key, value in (extra or {}).items():
+        w.add_uint32(pre + key, value)
     w.add_uint32(pre + "block_count", len(config.kv_layers))
     w.add_uint32(pre + "embedding_length", args.hidden_size)
     w.add_uint32(pre + "attention.head_count", config.num_heads)
@@ -486,3 +666,62 @@ def test_the_loader_builds_binds_and_drafts_from_a_dflash_gguf(tmp_path):
         _load_assistant_drafter(
             str(path), target, {**text_config, "model_type": "qwen3"},
             zero_copy=False, log=lambda *a, **k: None)
+
+
+def _load_file(tmp_path, lm, arrays, extra=None, q8=()):
+    from gmlx.spec.mtp_load import _load_assistant_drafter
+
+    args = lm.args
+    path = tmp_path / "Hy4-flash-DFly2.gguf"
+    _write_dflash(path, args, _config(args), arrays, q8=q8, extra=extra)
+    text_config = {"model_type": "hy_v4_flash", **{
+        k: getattr(args, k) for k in args.__dataclass_fields__}}
+    return _load_assistant_drafter(str(path), _target(lm), text_config,
+                                   zero_copy=False, log=lambda *a, **k: None)
+
+
+def test_the_loader_refuses_a_file_that_does_not_fill_the_drafter(tmp_path):
+    # Without the correction's key projection or block gate the drafter
+    # would draft from its random init, and a misshapen tensor from
+    # whatever the load made of it, with nothing said.
+    lm = _lm(kv_lora_rank=32)
+    arrays = _file_arrays(lm.args, _config(lm.args))
+    del arrays["corr.attn_kv.weight"], arrays["corr.block_gate.weight"]
+    arrays["blk.0.attn_gate.weight"] = arrays["blk.0.attn_gate.weight"][:-1]
+    # A quantized tensor is checked by the file's own shape: one of the
+    # right shape passes, one a row long fails.
+    up = "blk.1.ffn_up_shexp.weight"
+    arrays[up] = np.concatenate([arrays[up], arrays[up][:1]])
+    q8 = ("blk.1.attn_kv_b.weight", "blk.0.ffn_gate_shexp.weight", up)
+    with pytest.raises(ValueError) as err:
+        _load_file(tmp_path, lm, arrays, q8=q8)
+    msg = str(err.value)
+    assert "missing corr.block_gate.weight, corr.attn_kv.weight;" in msg
+    inter, H = _config(lm.args).moe_intermediate_size, lm.args.hidden_size
+    assert ("misshapen blk.0.attn_gate.weight" in msg
+            and f"{up} [{inter + 1}, {H}] where the drafter takes "
+                f"[{inter}, {H}]" in msg)
+    assert "ffn_gate_shexp" not in msg
+    # The file as written loads.
+    _file = {k: v for k, v in _file_arrays(
+        lm.args, _config(lm.args)).items()}
+    assert isinstance(_load_file(tmp_path, lm, _file, q8=q8[:2]),
+                      HyV4FlashDFly2Drafter)
+
+
+def test_the_loader_refuses_mla_lengths_other_than_the_target_s(tmp_path):
+    lm = _lm()
+    args = lm.args
+    arrays = _file_arrays(args, _config(args))
+    key = args.qk_nope_head_dim + args.qk_rope_head_dim
+    with pytest.raises(ValueError, match=(
+            rf"dflash.attention.key_length_mla {key + 4} != target {key}")):
+        _load_file(tmp_path, lm, arrays,
+                   extra={"attention.key_length_mla": key + 4})
+    # A file that does not record them fails on its kv_b, by shape.
+    name = "corr.attn_kv_b.weight"
+    arrays[name] = np.concatenate(
+        [arrays[name], arrays[name][:_config(args).num_heads]])
+    with pytest.raises(ValueError, match=r"corr\.attn_kv_b\.weight is .* "
+                       r"the target's MLA takes"):
+        _load_file(tmp_path, lm, arrays)

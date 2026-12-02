@@ -469,10 +469,28 @@ def test_a_neox_target_attends_as_the_file_s_interleaved_order():
     assert float(mx.abs(out[True] - out[False]).max()) < 1e-4
 
 
-@pytest.mark.parametrize("head", [True, False])
-def test_the_loader_builds_binds_and_drafts_from_a_gguf(tmp_path, head):
+def _write_gguf(path, args, arrays):
     import gguf
 
+    w = gguf.GGUFWriter(str(path), "hy_v4_dfly2")
+    pre = "hy_v4_dfly2."
+    w.add_uint32(pre + "block_count", len(READS))
+    w.add_uint32(pre + "embedding_length", args.hidden_size)
+    w.add_uint32(pre + "mask_token_id", MASK)
+    w.add_uint32(pre + "block_size", BLOCK)
+    w.add_uint32(pre + "target_index_top_k", args.index_topk)
+    w.add_array(pre + "target_kv_layers", list(READS))
+    w.add_array(pre + "target_index_layers", list(READS))
+    for name, arr in arrays.items():
+        w.add_tensor(name, np.array(arr))
+    w.write_header_to_file()
+    w.write_kv_data_to_file()
+    w.write_tensors_to_file()
+    w.close()
+
+
+@pytest.mark.parametrize("head", [True, False])
+def test_the_loader_builds_binds_and_drafts_from_a_gguf(tmp_path, head):
     from gmlx.spec.mtp_load import (
         _assistant_kind,
         _dflash2_row_floor,
@@ -484,22 +502,9 @@ def test_the_loader_builds_binds_and_drafts_from_a_gguf(tmp_path, head):
     args = lm.args
     config = _config(args)
     path = tmp_path / "Hy4-DFly2.gguf"
-    w = gguf.GGUFWriter(str(path), "hy_v4_dfly2")
-    pre = "hy_v4_dfly2."
-    w.add_uint32(pre + "block_count", len(READS))
-    w.add_uint32(pre + "embedding_length", args.hidden_size)
-    w.add_uint32(pre + "mask_token_id", MASK)
-    w.add_uint32(pre + "block_size", BLOCK)
-    w.add_uint32(pre + "target_index_top_k", args.index_topk)
-    w.add_array(pre + "target_kv_layers", list(READS))
-    w.add_array(pre + "target_index_layers", list(READS))
-    for name, arr in _file_arrays(args, config).items():
-        if head or "confidence_head" not in name:
-            w.add_tensor(name, np.array(arr))
-    w.write_header_to_file()
-    w.write_kv_data_to_file()
-    w.write_tensors_to_file()
-    w.close()
+    arrays = _file_arrays(args, config)
+    _write_gguf(path, args, {k: v for k, v in arrays.items()
+                             if head or "confidence_head" not in k})
 
     target = _target(lm)
     text_config = {"model_type": "hy_v4", **{
@@ -527,3 +532,38 @@ def test_the_loader_builds_binds_and_drafts_from_a_gguf(tmp_path, head):
     toks = drafter.draft_block(3, mx.zeros((1, args.hidden_size)), None,
                                BLOCK, None, greedy=True, defer_cut=True)
     assert toks.shape == (1, BLOCK - 1) and drafter.row_cut_pending
+
+
+def test_the_loader_refuses_a_file_that_does_not_fill_the_drafter(tmp_path):
+    # A missing tensor would load as the drafter's random init and a
+    # misshapen one as whatever the load made of it; either drafts tokens
+    # the target rejects, with nothing said.
+    from gmlx.spec.mtp_load import _load_assistant_drafter
+
+    lm = _lm()
+    args = lm.args
+    arrays = _file_arrays(args, _config(args))
+    del arrays["model.dfly_layers.hidden_correction.up_proj.weight"]
+    gate = "model.dfly_layers.0.self_attn.linear_gate.weight"
+    arrays[gate] = mx.concatenate([arrays[gate], arrays[gate][:1]])
+    path = tmp_path / "Hy4-DFly2.gguf"
+    _write_gguf(path, args, arrays)
+    text_config = {"model_type": "hy_v4", **{
+        k: getattr(args, k) for k in args.__dataclass_fields__}}
+    with pytest.raises(ValueError) as err:
+        _load_assistant_drafter(str(path), _target(lm), text_config,
+                                zero_copy=False, log=lambda *a, **k: None)
+    msg = str(err.value)
+    assert "missing correction.up_proj.weight" in msg
+    assert f"misshapen {gate}" in msg
+
+
+def test_a_kv_b_of_other_mla_lengths_names_the_shapes():
+    args = _args()
+    arrays = _file_arrays(args, _config(args))
+    name = "model.dfly_layers.1.self_attn.kv_b_proj.weight"
+    arrays[name] = arrays[name][:-args.num_attention_heads]
+    with pytest.raises(ValueError, match=r"kv_b_proj\.weight is .* the "
+                       r"target's MLA takes"):
+        remap_dfly2_arrays(arrays, {}, args=args, n_layers=len(READS),
+                           split_rope=False)

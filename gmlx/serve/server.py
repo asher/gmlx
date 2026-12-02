@@ -64,6 +64,7 @@ from gmlx.config import (
     resolve_model,
     resolve_path,
     speculative_off,
+    table_env,
 )
 from gmlx.envflags import env_bool
 
@@ -699,7 +700,8 @@ def _cmd_sync(argv: list, prog: str = "gmlx sync-models") -> int:
     # memory budget; the budget moves with iogpu.wired_limit_mb, so each
     # sync judges it again.
     restream = stale_stream_marks(                 # id -> {"stream", "speculative"}
-        path, {mc.id: rp for rp, mc in known_models.items()})
+        path, {mc.id: rp for rp, mc in known_models.items()},
+        {mc.id: table_env(mc) for mc in known_models.values()})
     # The scan pairs a drafter only with a resident model, as the entry
     # reads once the key is gone.
     for rp, mc in known_models.items():
@@ -843,15 +845,19 @@ def _hf_cache_readable() -> bool:
         return False
 
 
-def stale_stream_marks(path, path_of: dict) -> dict:
+def stale_stream_marks(path, path_of: dict, env_of: dict | None = None
+                       ) -> dict:
     """The entries of the config at ``path`` whose ``stream:`` key
     discovery wrote and a fresh scan no longer gives: id -> the scan's
     ``stream`` and ``speculative`` values. ``path_of`` maps an id to its
-    resolved model file. Sync drops these keys."""
+    resolved model file, ``env_of`` to its tables key
+    (``config.table_env``), which the scan's table figure reads in place
+    of the shell's. Sync drops these keys."""
     out = {}
     for mid in _marked_stream_ids(path):
         rp = path_of.get(mid)
-        fresh = discovery.rescan_entry(rp) if rp else None
+        fresh = (discovery.rescan_entry(rp, env=(env_of or {}).get(mid))
+                 if rp else None)
         if fresh is not None and fresh["stream"] is None:
             out[mid] = fresh
     return out
@@ -871,17 +877,17 @@ def _warn_stale_stream_marks(cfg, path) -> None:
             path_of[mid] = resolve_path(m.path, cfg.model_dirs)
         except Exception:                              # noqa: BLE001 - advisory
             continue
+    # The decision and the line read each model's own tables key, not the
+    # shell's.
+    env_of = {mid: table_env(m) for mid, m in cfg.models.items()}
     try:
-        stale = sorted(stale_stream_marks(path, path_of))
+        stale = sorted(stale_stream_marks(path, path_of, env_of))
     except Exception:                                  # noqa: BLE001 - advisory
         return
-    from gmlx.config import table_env
-
     from .capacity import deferred_table_bytes
 
     for mid in stale:
-        # Under the model's own tables key, not the shell's.
-        env = table_env(cfg.models[mid])
+        env = env_of[mid]
         fits = ("fits with its table read from the file"
                 if deferred_table_bytes(path_of[mid], env=env)
                 else "fits in memory")
