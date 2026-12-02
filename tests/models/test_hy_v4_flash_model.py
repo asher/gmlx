@@ -579,3 +579,81 @@ def test_the_file_s_tensor_names_fill_the_model_and_nothing_else():
     assert kept == params, (
         f"only in the file: {sorted(kept - params)}; only in the model: "
         f"{sorted(params - kept)}")
+
+
+def _serve_generator(lm, n):
+    """A greedy batch generator of ``n`` tokens a request, built through
+    the serve's init (gmlx.spec.engine)."""
+    import importlib
+    from types import SimpleNamespace
+
+    from gmlx._vendor.mlx_vlm.utils import StoppingCriteria
+
+    ar = importlib.import_module("gmlx._vendor.mlx_vlm.generate.ar")
+    proc = SimpleNamespace(tokenizer=SimpleNamespace(
+        stopping_criteria=StoppingCriteria([], None)))
+    return ar.BatchGenerator(lm, proc, max_tokens=n,
+                             sampler=lambda x: mx.argmax(x, axis=-1))
+
+
+def _requests(lm, prompts, n, join_at=3):
+    """Each request's tokens, ``prompts[0]`` first and the rest arriving at
+    step ``join_at``, and the widest decode batch."""
+    gen = _serve_generator(lm, n)
+    uids, out, widest, step = [], {}, 0, 0
+
+    def insert(p):
+        uids.extend(gen.insert([p], n, prompt_kwargs=[
+            {"inputs_embeds": lm.input_embeds(mx.array([p]))}]))
+    try:
+        insert(prompts[0])
+        while gen.has_work:
+            for r in gen.next()[1]:
+                out.setdefault(r.uid, []).append(int(r.token))
+            if gen._generation_batch is not None:
+                widest = max(widest, len(gen._generation_batch.uids))
+            step += 1
+            if step == join_at:
+                for p in prompts[1:]:
+                    insert(p)
+    finally:
+        gen.close()
+    return [out[u] for u in uids], widest
+
+
+def test_a_second_request_waits_for_the_first_and_both_decode_as_alone(
+        monkeypatch):
+    # The attention and the indexer read one offset per call, so a second
+    # request joining the first's decode batch failed that batch's first
+    # step and took both requests down. The serve decodes Hy4-flash one
+    # request at a time: the second waits, and each decodes as it does
+    # alone.
+    import importlib
+
+    from gmlx.models.vlm_text_only import TextOnlyModel
+    from gmlx.serve.decode_batch import decode_batch
+    from gmlx.spec import engine
+    from tests.models.test_hy_v4_model import _model as hy4_model
+
+    ar = importlib.import_module("gmlx._vendor.mlx_vlm.generate.ar")
+    monkeypatch.delenv("GMLX_DECODE_BATCH", raising=False)
+    monkeypatch.setattr(ar.BatchGenerator, "__init__",
+                        ar.BatchGenerator.__init__)
+    engine._install_apc_manager_stash()
+    lm = TextOnlyModel(_model()).language_model
+    a, b = [3, 9, 4, 7, 1], [5, 2, 8]
+    (alone_a,), _ = _requests(lm, [a], 6)
+    (alone_b,), _ = _requests(lm, [b], 6)
+    both, widest = _requests(lm, [a, b], 6)
+    assert both == [alone_a, alone_b] and widest == 1
+    # The hold is the Hy4-flash generator's own: Hy4's beside it keeps the
+    # serve's width.
+    flash = _serve_generator(lm, 6)
+    hy4 = _serve_generator(TextOnlyModel(hy4_model()).language_model, 6)
+    try:
+        assert (flash.completion_batch_size, flash.prefill_batch_size) == (
+            1, 1)
+        assert hy4.completion_batch_size == decode_batch() > 1
+    finally:
+        flash.close()
+        hy4.close()

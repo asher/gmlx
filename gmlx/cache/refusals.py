@@ -17,6 +17,15 @@ that would drop that state:
 
 ``to_quantized`` stays as each class defines it, so the uniform arm and
 gmlx's safe quantizer keep calling it.
+
+A class whose rows cannot share a batch at all sets ``single_row``. A
+second request's rows would otherwise still join the first's through the
+class's ``merge``, which the decode batch calls in place of ``to_batch``,
+and the batch would fail at its first step. Refusing that ``merge`` would
+fail both requests, and the prompt cache's merge of restored rows
+dispatches on it too. The serve's batch generator instead decodes a model
+with such a layer one request at a time (``decodes_one_row``): a later
+request waits in the queue until the batch is empty.
 """
 
 from __future__ import annotations
@@ -39,3 +48,22 @@ MEMBERS = {
     "preserve_auxiliary_kv_state": True,
     "extract": no_extract,
 }
+
+
+def decodes_one_row(model) -> bool:
+    """Whether a layer cache of ``model`` (the language model the batch
+    generator is given, or a wrapper of one) is of a ``single_row``
+    class."""
+    lm = getattr(model, "language_model", None) or model
+    make = getattr(lm, "make_cache", None)
+    if not callable(make):
+        return False
+    todo = list(make())
+    while todo:
+        c = todo.pop()
+        inner = getattr(c, "caches", None)
+        if isinstance(c, (list, tuple)) or isinstance(inner, (list, tuple)):
+            todo.extend(c if inner is None else inner)
+        elif getattr(type(c), "single_row", False):
+            return True
+    return False

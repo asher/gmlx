@@ -1182,10 +1182,15 @@ class HyV4FlashKVCache(HyV4KVCache):
     every step of a pipelined decode: a copy of the cache per layer per
     token, growing with depth. Rows at or past the offset are never
     handed out, which is what the in-place append needs
-    (gmlx/cache/kv_append.py)."""
+    (gmlx/cache/kv_append.py).
+
+    The attention and the indexer read one offset for the whole call, so
+    rows do not batch: the serve decodes one request at a time
+    (``single_row``, gmlx.cache.refusals)."""
 
     _kv_routed = True
     _kv_grid = True
+    single_row = True
 
 
 def split_cache(cache):

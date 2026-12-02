@@ -60,6 +60,8 @@ adhere to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   with its DFly2 drafter did on about one stop in three.
 - `gmlx serve stop` writes the prompt cache blocks queued for disk before the
   server exits, as Ctrl-C does, where it dropped them.
+- Two concurrent requests to Hy4-flash no longer both fail: the second waits
+  for the first to finish.
 
 ## [0.5.8] - 2026-11-25
 
