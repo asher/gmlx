@@ -11,8 +11,8 @@ root and sigmoid, the value's scale and the masked add to the streams.
 threadgroup a token. Each norm sums as mlx's ``rms_single_row`` does and
 the gate's dot as its ``row_reduce_simple`` does at a width past 1024 (the
 two lay a row out alike there), and every step rounds in float32 as the
-ops do (the gate's terms are kept from fusing into the add that sums
-them), so the streams carry the ops' bits;
+ops do (the gate's terms and the streams' deltas are kept from fusing
+into the adds that take them), so the streams carry the ops' bits;
 ``tests/models/test_hy_v4_flash_engram_kernels.py`` holds it to that.
 
 ``GMLX_HY4_ENGRAM_KERNELS=0`` restores the ops.
@@ -99,14 +99,9 @@ _WRITE = _HEAD + """
         threadgroup float sums[NQ * SIMD_SIZE];
         threadgroup float inv[NQ];
         threadgroup float gates[HC];
-        // A zero the compiler cannot see: the gate's terms pass through it
-        // so each rounds on its own, as the ops round them in a kernel
-        // before their sum's, not fused into the add that sums them.
-        threadgroup uint zero[1];
-        if (lid == 0) {
-            zero[0] = 0;
-        }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
+        // A zero the host passes, which the compiler cannot fold: a
+        // product passed through it rounds on its own, as the ops round
+        // it in a kernel before the add that takes it, not fused into it.
         const uint z = zero[0];
         const size_t kv_at = size_t(gid) * (HC + 1) * D;
         const size_t h_at = size_t(gid) * HC * D;
@@ -178,8 +173,8 @@ _WRITE = _HEAD + """
             if (whole || e < uint(D)) {
                 float sig = (kf[HC][i] * inv[2 * HC]) * pre_gamma[e];
                 for (int j = 0; j < HC; j++) {
-                    float dl = on ? sig * (gates[j] + hc_scale[j * D + e])
-                        : 0.0f;
+                    float dl = on ? as_type<float>(as_type<uint>(
+                        sig * (gates[j] + hc_scale[j * D + e])) ^ z) : 0.0f;
                     out[h_at + j * D + e] = static_cast<T>(hf[j][i] + dl);
                 }
             }
@@ -216,7 +211,7 @@ def _write_kernel():
     return mx.fast.metal_kernel(
         name="hy4_flash_engram_write",
         input_names=["kv", "h", "live", "bias", "gate_w", "pre_gamma",
-                     "hc_scale"],
+                     "hc_scale", "zero"],
         output_names=["out"],
         source=_WRITE,
         ensure_row_contiguous=True,
@@ -224,6 +219,15 @@ def _write_kernel():
 
 
 _ACT = (mx.float16, mx.bfloat16)
+
+
+@functools.cache
+def _zero() -> mx.array:
+    """The write kernel's zero, read from a buffer so the compiler cannot
+    fold it."""
+    z = mx.zeros((1,), dtype=mx.uint32)
+    mx.eval(z)
+    return z
 
 
 def lookup(rows: mx.array, scale: mx.array, eps: float):
@@ -271,7 +275,7 @@ def write(engram, h: mx.array, kv: mx.array, live: mx.array, eps: float):
         return None
     tg = 32 * ((D + 4 * 32 - 1) // (4 * 32))
     return _write_kernel()(
-        inputs=[kv, h, live, *p],
+        inputs=[kv, h, live, *p, _zero()],
         template=[("T", h.dtype), ("D", D), ("HC", hc),
                   ("EPS_BITS", _bits(eps)), ("SCALE_BITS", _bits(D ** -0.5)),
                   ("MIN_BITS", _bits(1e-6))],

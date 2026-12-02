@@ -47,8 +47,8 @@ def _bound(n=41):
     8 keys in 2 pools of 4, so the indexer picks 1 pool), a drafter bound
     to it, and the cache, which the caller holds: the drafter keeps only
     weak references to it. Both in eval mode, as the loader leaves them,
-    so the paths a training module keeps off (the router's row kernels,
-    the norm kernels) run."""
+    so the norm kernels a training module keeps off run (the router's
+    row kernels need a gate width of a multiple of 256, past this one)."""
     lm = _bf16(_lm())
     drafter = _bf16(_drafter(lm.args))
     lm.eval()

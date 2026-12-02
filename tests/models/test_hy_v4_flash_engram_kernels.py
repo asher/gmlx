@@ -86,12 +86,12 @@ def _spy(monkeypatch):
 
 @pytest.mark.parametrize("dtype", [mx.bfloat16, mx.float16])
 @pytest.mark.parametrize("d,heads,hd,rows_n", [
-    *((3072, 8, 96, n) for n in (1, 2, 3, 6, 33)),
+    *((3072, 8, 96, n) for n in (1, 2, 3, 6, 33, 512, 2048)),
     (2000, 2, 30, 5), (4096, 4, 64, 3), (1028, 4, 128, 2)])
 def test_the_engram_gives_the_ops_bits(monkeypatch, dtype, d, heads, hd,
                                        rows_n):
-    # The deployed width at a decode step, verify widths and a prefill
-    # chunk; a width whose last thread holds part of a run of four, the
+    # The deployed width at a decode step, verify widths, a short prefill
+    # chunk, 512 rows and a whole default prefill chunk (2048); a width whose last thread holds part of a run of four, the
     # widest one threadgroup takes and the narrowest past 1024; head
     # widths of whole and partial runs; live and masked tokens.
     e = _engram(d, heads, hd, dtype)
