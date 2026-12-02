@@ -259,7 +259,11 @@ def test_a_mac_that_gave_way_and_loaded_whole_answers_the_coordinators_late_load
     took "is making a split" from it and its whole load ended: the whole
     entry it loaded on giving way does not turn the coordinator away, so
     the lower node id makes the split."""
-    m = macs
+    _gave_way_late(macs, monkeypatch, caplog)
+
+
+def _gave_way_late(m, monkeypatch, caplog):
+    """The race above: ``(lo, hi, hi's whole entry)``."""
     caplog.set_level(logging.INFO)
     lo, hi = _ordered(m)
     wont_fit(monkeypatch, lo, hi)
@@ -284,3 +288,118 @@ def test_a_mac_that_gave_way_and_loaded_whole_answers_the_coordinators_late_load
     _loaded_as_today(hi, whole, caplog,
                      f"cluster: {lo.node.name} is making a split of tiny.gguf{TODAY}")
     assert box["entry"].split is not None and len(segments(hi)) == 1
+    return lo, hi, whole
+
+
+def test_a_third_macs_load_meets_the_whole_entry_made_on_giving_way(make_node, gguf,
+                                                                    monkeypatch, caplog):
+    """The whole entry a Mac loaded on giving way lets only the Mac it gave
+    way to through: a third Mac's LOAD of the file is answered that it
+    serves it whole, so the third loads it as it does without a cluster."""
+    a, b = make_node("alpha"), make_node("beta")
+    pair_both(a, b)
+    folder = os.path.dirname(gguf[0])
+    m = SimpleNamespace(alpha=Mac(a, [folder]), beta=Mac(b, [folder]), path=gguf[0])
+    gamma = None
+    try:
+        lo, hi, whole = _gave_way_late(m, monkeypatch, caplog)
+        assert whole.gave_way_to == lo.splits.node_id
+        c = make_node("gamma")
+        pair_both(c, hi.node)
+        gamma = Mac(c, [folder])
+        wont_fit(monkeypatch, gamma)
+        entry = gamma.acquire(m.path, Spec(cluster=PINNED))
+        _loaded_as_today(gamma, entry, caplog, f"cluster: {hi.node.name} serves tiny.gguf "
+                         f"whole{TODAY}")
+        assert len(segments(hi)) == 1
+    finally:
+        for mac in (gamma, m.alpha, m.beta):
+            if mac is not None:
+                mac.close()
+
+
+def test_the_whole_entry_a_make_gave_way_to_lets_the_coordinators_next_split_through(
+        macs, monkeypatch, caplog):
+    """The higher node id's make has its hops on the lower when the lower's
+    LOAD reaches it: it gives way and loads the model whole. The lower's
+    split later unloads, and its next load meets that whole entry, which
+    lets it through, so it splits again."""
+    from gmlx.serve.residency_teardown import wait_split_closes
+
+    m = macs
+    caplog.set_level(logging.INFO)
+    lo, hi = _ordered(m)
+    wont_fit(monkeypatch, lo, hi)
+    made, go = _hold_after_make(hi, monkeypatch)
+    t, box = _in_thread(lambda: hi.acquire(m.path, Spec(cluster=PINNED)))
+    assert made.wait(60)
+    try:
+        first = lo.acquire(m.path, Spec(cluster=PINNED))
+    finally:
+        go.set()
+        t.join(60)
+    assert "error" not in box, box.get("error")
+    whole = box["entry"]
+    assert whole.split is None and whole.gave_way_to == lo.splits.node_id
+    assert first.split is not None
+    assert lo.pool.evict(m.path) and first.gone.wait(60)
+    assert wait_split_closes(60)
+    again = lo.acquire(m.path, Spec(cluster=PINNED))
+    assert again.split is not None and len(segments(hi)) == 1
+
+
+def _mint_split_of_links(root, monkeypatch) -> str:
+    """The tiny model in three shards, as a Hugging Face cache holds them:
+    links by shard name in a snapshot folder into blobs named by etag.
+    The first shard's path."""
+    import test_loader_api as minter
+
+    real = minter.GGUFWriter
+    out = root / "out"
+    out.mkdir()
+    with monkeypatch.context() as mp:
+        mp.setattr(minter, "GGUFWriter",
+                   lambda path, arch, **kw: real(path, arch, split_max_tensors=16, **kw))
+        _mint_tiny_llama(str(out / "tiny.gguf"), q8_0=True, untied=True, layers=4)
+    shards = sorted(os.listdir(out))
+    assert len(shards) > 1, shards
+    blobs, snap = root / "blobs", root / "snapshots" / "rev"
+    blobs.mkdir()
+    snap.mkdir(parents=True)
+    for i, name in enumerate(shards):
+        os.replace(out / name, blobs / f"etag{i}")
+        (snap / name).symlink_to(blobs / f"etag{i}")
+    return str(snap / shards[0])
+
+
+def test_a_mac_that_serves_a_split_gguf_of_links_whole_is_named_for_another_copy(
+        make_node, tmp_path, monkeypatch, caplog):
+    """alpha serves a split GGUF whole from a snapshot folder of links, and
+    finds another copy of it for beta's LOAD: the identity is read from
+    the shards beside the path it serves, not from its first link's
+    target, so alpha is named."""
+    from gmlx.cluster.identity import file_identity
+
+    served = _mint_split_of_links(tmp_path, monkeypatch)
+    folder = os.path.dirname(served)
+    copy = tmp_path / "copy"
+    copy.mkdir()
+    for name in os.listdir(folder):
+        shutil.copyfile(os.path.join(folder, name), copy / name)
+    name = os.path.basename(served)
+    assert file_identity(served) == file_identity(str(copy / name)) != file_identity(
+        os.path.realpath(served))
+    a, b = make_node("alpha"), make_node("beta")
+    pair_both(a, b)
+    alpha, beta = Mac(a, [str(copy), folder]), Mac(b, [str(copy)])
+    try:
+        caplog.set_level(logging.INFO)
+        assert alpha.acquire(served, Spec()).split is None
+        wont_fit(monkeypatch, beta)
+        entry = beta.acquire(str(copy / name), Spec(cluster=PINNED))
+        _loaded_as_today(beta, entry, caplog, f"cluster: alpha serves {name} whole; this Mac "
+                         f"loads {name} as it does without a cluster")
+        assert segments(alpha) == []
+    finally:
+        alpha.close()
+        beta.close()
