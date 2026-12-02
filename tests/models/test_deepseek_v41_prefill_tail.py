@@ -82,6 +82,33 @@ def test_rearming_at_a_checkpoint_stays_exact():
         assert _same(a, b)
 
 
+_EVERY_CHUNK = {0: 30, 1: 30, 2: 30, 3: 30}
+
+
+@pytest.mark.parametrize("chunks,ends", [
+    ((8, 8, 11, 2), _EVERY_CHUNK),
+    ((8, 8, 10, 3), _EVERY_CHUNK),
+    ((8, 8, 12, 1), _EVERY_CHUNK),
+    ((12, 4, 10, 3), {0: 16, 1: 16, 2: 30, 3: 30}),
+], ids=["last-2", "last-3", "last-1", "checkpoint-4"])
+def test_a_short_chunk_after_the_tail_ran_matches_the_full_pass(chunks, ends):
+    """The serve path arms the end before every chunk. A chunk that starts
+    in the last window (4 rows here) after one that ran the tail meets
+    layers that hold only the rows the end needs, so it runs the tail
+    too, and the result matches the full pass. Seeded: a row the tail
+    runs alone rounds apart from the full pass's, and on some weights
+    that moves a routing choice."""
+    tm = _model_module()
+    mx.random.seed(0)
+    model = tm._randomized(tm.Model(tm._args()))
+    full = _run(model, _PROMPT, chunks)
+    tail = _run(model, _PROMPT, chunks, ends=ends)
+    assert _same(full[1][:, -1], tail[1][:, -1])
+    for a, b in zip(full[2], tail[2]):
+        assert _same(a, b)
+    assert tail[3][0]._gmlx_prefill_end is None
+
+
 def test_armed_chunks_on_a_row_fused_model_match_the_full_pass(monkeypatch):
     """The tail's prep rows reach the fused attention projections: the
     layers past the last kv source run them through a fused model, and the
