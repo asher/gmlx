@@ -62,7 +62,7 @@ _DISTILL_ACTIONS = ("gen", "filter", "cache", "align", "train", "eval", "census"
 _IMAGE_ACTIONS = ("generate", "bench", "pack-vae")
 _VIDEO_ACTIONS = ("generate", "bench", "pull")
 _COMFYUI_ACTIONS = ("install", "uninstall", "status")
-_CLUSTER_ACTIONS = ("status", "pair", "remove", "plan")
+_CLUSTER_ACTIONS = ("status", "pair", "remove", "plan", "push")
 
 
 # A candidate value is typed into the user's command line, and some come from
@@ -196,6 +196,8 @@ def _named_value_candidates(flag: str, words: list[str] = ()) -> list[str]:
             return _dsh_profile_candidates(_container_launch(words), words)
         if flag == "--quant":
             return _quant_candidates(list(words))
+        if flag == "--to" and words and words[0] == "cluster push":
+            return _cluster_peer_candidates()
     except Exception:  # noqa: BLE001 - value candidates are best-effort
         return []
     return []
@@ -549,7 +551,7 @@ def _positional_candidates(verb: str, after_verb: list[str]) -> list[str]:
         return [] if filled else [f"{a}\tcluster action" for a in _CLUSTER_ACTIONS]
     if verb == "cluster remove":
         return [] if filled else _cluster_peer_candidates()
-    if verb == "cluster plan":
+    if verb in ("cluster plan", "cluster push"):
         return [] if filled else ["::files", *_model_candidates(after_verb)]
     if verb in ("image generate", "image bench"):
         # an image_models id of the config, or a DiT GGUF

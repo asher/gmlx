@@ -630,8 +630,13 @@ def test_cluster_completes_actions_flags_and_paired_macs(tmp_path, monkeypatch):
     home = pairing.ClusterHome(tmp_path / "cluster")
     monkeypatch.setattr(pairing, "default_home", lambda: home.path)
     home.add_peer(pairing.PeerRecord(node_id="n1", name="studio", key="00"))
-    assert _vals(completion._complete(["cluster", ""])) == ["status", "pair", "remove", "plan"]
+    assert _vals(completion._complete(["cluster", ""])) == ["status", "pair", "remove", "plan",
+                                                            "push"]
     assert completion._complete(["cluster", "plan", ""])[0] == "::files"
+    assert completion._complete(["cluster", "push", ""])[0] == "::files"
+    assert {"--to", "--verify-only", "--config"} <= set(
+        _vals(completion._complete(["cluster", "push", "--"])))
+    assert _vals(completion._complete(["cluster", "push", "--to", ""])) == ["studio"]
     assert {"--ctx", "--width", "--nodes", "--cuts", "--json"} <= set(
         _vals(completion._complete(["cluster", "plan", "--"])))
     assert {"--json", "--offline", "--config"} <= set(

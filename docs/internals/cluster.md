@@ -30,6 +30,7 @@ peer store.
 | `prepare.py` | `Splits` and `Prepared`: a cold load's split from its settings check to its remote segments, the back-off of a Mac and the one-coordinator claim |
 | `vision.py` | The VLM pairs a split keeps the vision of, their container config, and the adapters of their language models |
 | `cli.py` | `gmlx cluster`, and the status and plan documents its routes answer too |
+| `push.py` | `send` and `Receiver`: `gmlx cluster push`, the files a paired Mac sends and where they land |
 | `ledger.py` | `HopLedger` and `stage_of`: each hop's stage times, their p50 and p95 per phase, and the CSV of `GMLX_CLUSTER_LOG` |
 | `routes.py` | The cluster's routes on a serving Mac, and the `cluster` section of `/v1/metrics` |
 | `_testnode.py` | A cluster node in a process of its own, for tests |
@@ -409,6 +410,51 @@ worker thread.
 makes the split as under `always`. The runtime snapshot adds the node's
 view as `cluster`. A launch session socket refuses the four routes, as
 it does every route outside its list.
+
+## Pushed files
+
+`gmlx cluster push` (`push.send`) sends a GGUF over one link in three
+ops. FILE_STAT names each file, the GGUF's one file or every shard of a
+split one in order, with its size, and the GGUF's identity
+(`identity.shards_identity`). FILE_DATA carries one chunk of
+`push.CHUNK` (64 MiB) of one file at an offset, with its CRC-32, as one
+uint8 tensor of role `ROLE_FILE`. FILE_END has the receiver check what
+it received and give each file its name.
+
+`push.Receiver` takes the three ops on the listener of `gmlx serve`. It
+writes in the push folder only (`push.push_folder`: `cluster.push_dir`,
+else the first `server.model_dirs` entry), through a descriptor of that
+folder and with `O_NOFOLLOW`. FILE_STAT refuses, with `E_REFUSED`, a name
+with a folder in it or a character that does not print, one that does
+not end in `.gguf`, one whose canonical path (`safe_path.canonical`),
+or its part file's, lies outside the folder, and names that are not one
+GGUF's files. A name that holds a file of another size, or a set of the
+sizes sent with another identity, is refused, since a push never
+overwrites; a set with the identity sent is answered `have`, and nothing
+is sent. Otherwise the disk must hold the bytes still to come plus
+`cluster.push_reserve_gb`, else `E_NO_ROOM` with both numbers, and a
+second link pushing the same name gets `E_BUSY`.
+
+Data goes to `NAME.part`. `FIRST.part.json` records the identity and,
+for each file, the length that reached the disk: the part is synced
+every `push.SYNC_EVERY` (1 GiB) and at its end, and only then is the
+record replaced, so it never runs ahead of the data. A FILE_STAT of the
+same files and identity resumes each part from its recorded length and
+cuts what lies past it; any other record starts the parts over. A chunk
+out of order, past its file's end or with a CRC-32 that does not match
+is `E_PROTO`, which closes the link; the record keeps what reached the
+disk. FILE_END runs on a thread while the connection's thread sends a
+CONTINUE in state `writing` every 2 s: the identity of the parts, with
+the files that held their names already, must be the one sent, else
+the parts and the record are removed. Each part then takes its name
+with a hard link, which fails on a name that exists, and loses its part
+name; on a volume without hard links, a rename once the name is free. A
+name that appeared during the push is refused and the part kept.
+
+A follower looks a LOAD's file up in the push folder first
+(`segment_dirs`), so a pushed file serves the next split. When a Mac
+answers a LOAD with `E_NOT_FOUND`, the coordinator's line names the push
+command that copies the file there.
 
 ## Per-architecture contract
 

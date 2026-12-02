@@ -18,11 +18,13 @@ back-off of ``BACKOFF_S`` that doubles at each failure up to
 ``BACKOFF_MAX_S``), plans over their STAT offers and loads each remote
 segment over a link of its own, in parallel. A Mac that answers
 ``E_NO_ROOM``, has no copy of the file, or drops the link is left out and
-the split is planned again without it. A Mac that answers
-``E_COORDINATOR`` coordinates or serves the model itself: this Mac takes
-the path it takes without a cluster and logs which Mac that is. A split
-that cannot be made leaves ``declined`` set, the build takes today's
-path, and the line says why; under ``always`` it is a ``ClusterRefusal``.
+the split is planned again without it; for a Mac with no copy, the line
+names the ``gmlx cluster push`` command that copies it there. A Mac that
+answers ``E_COORDINATOR`` coordinates or serves the model itself: this
+Mac takes the path it takes without a cluster and logs which Mac that
+is. A split that cannot be made leaves ``declined`` set, the build takes
+today's path, and the line says why; under ``always`` it is a
+``ClusterRefusal``.
 
 A pin set at run time (:meth:`Splits.pin`, ``POST /v1/cluster/pin``)
 fixes the Macs, the cuts or both of a model's next loads, which then split
@@ -575,7 +577,7 @@ class Splits:
                 prep.coordinator = peer
                 prep.declined = f"{peer} {said or 'coordinates it'}"
                 return
-            skipped.append(f"{peer} is left out: {err}")
+            skipped.append(f"{peer} is left out: {err}{_push_hint(err, prep.model_path, peer)}")
             peers = [p for p in peers if p.name != peer]
 
     def _peers(self, pins: Pins | None) -> list:
@@ -681,6 +683,16 @@ class Splits:
                 hop.unload()
         _bye(links.values())
         return remote[bad].node, errors[bad]
+
+
+def _push_hint(err, path: str, peer: str) -> str:
+    """For a Mac that holds no copy of the file: the command that copies
+    it there."""
+    import shlex
+
+    if isinstance(err, ClusterRemoteError) and err.status == Status.E_NOT_FOUND:
+        return f"; copy it there with `gmlx cluster push {shlex.quote(path)} --to {peer}`"
+    return ""
 
 
 def _bye(links) -> None:

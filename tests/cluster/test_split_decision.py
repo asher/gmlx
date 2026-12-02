@@ -13,6 +13,7 @@ from __future__ import annotations
 import dataclasses
 import logging
 import os
+import shlex
 import threading
 import time
 from types import SimpleNamespace
@@ -153,7 +154,8 @@ def test_with_no_split_to_make_the_experts_stream_as_today_and_a_line_says_why(
                 "it on one Mac") in caplog.text
         return
     said = {"down": "beta is left out: down (", "no copy": "beta is left out: E_NOT_FOUND: "
-            "beta: no copy of tiny.gguf with that identity on this Mac"}[why]
+            "beta: no copy of tiny.gguf with that identity on this Mac; copy it there with "
+            f"`gmlx cluster push {shlex.quote(m.path)} --to beta`"}[why]
     line = next(r.getMessage() for r in caplog.records
                 if r.getMessage().startswith("cluster: tiny.gguf is not split ("))
     assert said in line and line.endswith("; it loads as it does without a cluster"), line

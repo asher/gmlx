@@ -1,4 +1,5 @@
-"""``gmlx cluster``: pair Macs, show them, remove them, and plan a split."""
+"""``gmlx cluster``: pair Macs, show them, remove them, plan a split, and
+copy a GGUF to one."""
 from __future__ import annotations
 
 import argparse
@@ -8,12 +9,13 @@ import time
 
 from gmlx.textfmt import plural_s as _s
 
-ACTIONS = ("status", "pair", "remove", "plan")
+ACTIONS = ("status", "pair", "remove", "plan", "push")
 _ACTION_DESC = {
     "status": "show this Mac's cluster settings and its paired Macs",
     "pair": "print a pairing code, or pair with the Mac that printed one",
     "remove": "forget a paired Mac",
     "plan": "show which layers of a model go to which Mac, and why",
+    "push": "copy a GGUF to a paired Mac over the cable",
 }
 
 
@@ -887,7 +889,146 @@ def _cmd_plan(argv, prog: str) -> int:
     return 0
 
 
-HANDLERS = {"status": _cmd_status, "pair": _cmd_pair, "remove": _cmd_remove, "plan": _cmd_plan}
+# push
+
+def push_peer(peers, name: str | None):
+    """The paired Mac a push goes to: the one ``name`` names, by name or
+    node id, else the only one. Raises ValueError naming the choices."""
+    if name is not None:
+        peer = next((p for p in peers if name in (p.name, p.node_id)), None)
+        if peer is None:
+            listed = ", ".join(p.name for p in peers) or "none"
+            raise ValueError(f"no paired Mac named {name!r} (paired: {listed})")
+        return peer
+    if not peers:
+        raise ValueError("no Mac is paired; run `gmlx cluster pair` first")
+    if len(peers) > 1:
+        raise ValueError(f"{len(peers)} Macs are paired ({', '.join(p.name for p in peers)}); "
+                         "name one with --to")
+    return peers[0]
+
+
+def _size(n) -> str:
+    from .push import size_text
+
+    return size_text(n)
+
+
+class _Progress:
+    """How much a push has sent, on one line of stderr rewritten at most
+    once a second; nothing when stderr is no terminal."""
+
+    def __init__(self, name: str):
+        self.name = name
+        self.tty = sys.stderr.isatty()
+        self.last = -1.0
+        self.shown = False
+
+    def __call__(self, sent: int, total: int) -> None:
+        now = time.monotonic()
+        if not self.tty or (now - self.last < 1.0 and sent < total):
+            return
+        self.last, self.shown = now, True
+        print(f"\r{self.name}: {_size(sent)} of {_size(total)} sent", end="",
+              file=sys.stderr, flush=True)
+
+    def done(self) -> None:
+        if self.shown:
+            print(file=sys.stderr)
+            self.shown = False
+
+
+def _cmd_push(argv, prog: str) -> int:
+    ap = argparse.ArgumentParser(
+        prog=prog, description=_ACTION_DESC["push"] + ". The other Mac takes it while a gmlx "
+        "server runs there, into its cluster.push_dir, and a push that stopped resumes.")
+    ap.add_argument("model", metavar="MODEL",
+                    help="A GGUF, or a model id of the config. A split GGUF sends each shard.")
+    ap.add_argument("--to", default=None, metavar="NAME",
+                    help="The paired Mac to copy it to (default: the only paired Mac).")
+    ap.add_argument("--verify-only", action="store_true",
+                    help="Say whether that Mac holds the GGUF, with the same identity, and "
+                         "send nothing.")
+    _add_config(ap)
+    a = ap.parse_args(argv)
+    import os
+
+    from gmlx.config import ConfigError
+
+    from .errors import ClusterError, ClusterRemoteError
+    from .identity import shown
+    from .link import Timeouts, open_link
+    from .pairing import ClusterHome, PairingError
+    from .push import send
+    from .transport import TcpTransport
+
+    _cfg, ccfg = _settings(a.config)
+    try:
+        path, _rm = _model_arg(a.model, a.config)
+    except (ConfigError, ValueError) as e:
+        print(f"error: {e}", file=sys.stderr)
+        return 2
+    if path is None or not os.path.isfile(path):
+        print(f"error: {a.model!r} is neither a GGUF nor a model of the config",
+              file=sys.stderr)
+        return 1
+    home = ClusterHome()
+    try:
+        peer = push_peer(home.peers(), a.to)
+    except (PairingError, ValueError) as e:
+        print(f"error: {e}", file=sys.stderr)
+        return 1
+    if not peer.host or not peer.port:
+        print(f"error: {peer.name} has no address on record; pair again", file=sys.stderr)
+        return 1
+    name = os.path.basename(path)
+    try:
+        link = open_link(TcpTransport(), peer.host, peer.port, peer=peer,
+                         mine=_mine(home, ccfg), timeouts=Timeouts.from_cfg(ccfg))
+    except ClusterError as e:
+        print(f"error: {_said(e)}", file=sys.stderr)
+        if _unanswered(e, peer.host):
+            print(_local_network_hint(), file=sys.stderr)
+        elif not isinstance(e, ClusterRemoteError):
+            print(f"hint: {peer.name} takes a push while a gmlx server runs there with the "
+                  "cluster on", file=sys.stderr)
+        return 1
+    progress = _Progress(name)
+    try:
+        got = send(link, path, check=a.verify_only, on_progress=progress)
+    except KeyboardInterrupt:
+        progress.done()
+        link.close("interrupted")
+        print("interrupted; run the same command again to resume", file=sys.stderr)
+        return 130
+    except (ClusterError, OSError) as e:
+        progress.done()
+        print(f"error: {_said(e)}", file=sys.stderr)
+        return 1
+    finally:
+        link.bye()
+    progress.done()
+    resumed = got["resumed"]
+    if got["have"]:
+        print(f"{peer.name} holds {name} already, at {shown(got['path'])}; nothing was sent")
+        return 0
+    if a.verify_only:
+        print(f"{peer.name} does not hold {name}"
+              + (f"; a push resumes {_size(resumed)} in" if resumed else ""))
+        need, free, reserve = (_count(got.get(k)) for k in ("need", "free", "reserve"))
+        if None not in (need, free, reserve) and need + reserve > free:
+            print(f"{peer.name} has {_size(free)} free in {shown(got.get('folder'))}, short of "
+                  f"the {_size(need + reserve)} a push needs with cluster.push_reserve_gb "
+                  "there")
+        return 1
+    print(f"sent {name} to {peer.name}: {_size(got['sent'])}"
+          + (f", after {_size(resumed)} kept from an earlier push" if resumed else "")
+          + f"; it is {shown(got['path'])} there")
+    return 0
+
+
+HANDLERS = {"status": _cmd_status, "pair": _cmd_pair, "remove": _cmd_remove, "plan": _cmd_plan,
+            "push": _cmd_push}
 
 
 def _print_help(prog: str) -> None:

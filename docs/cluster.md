@@ -125,6 +125,36 @@ pin the Macs and the cuts as a model's
 [`cluster`](config.md#modelscluster) key does, and plan a split even for
 a model that fits here.
 
+## Copy a model to another Mac
+
+Each Mac reads its own copy of the GGUF. `gmlx cluster push` copies one
+over the cable to a paired Mac whose gmlx server is running:
+
+```sh
+gmlx cluster push big --to studio
+gmlx cluster push Big-Model-Q4_K_M-00001-of-00003.gguf --to studio
+gmlx cluster push big --to studio --verify-only
+```
+
+The file keeps its name and goes into the other Mac's
+[`push_dir`](config.md#clusterpush_dir), by default its first
+`model_dirs` folder. A split GGUF sends every shard. The other Mac
+writes nothing outside that folder and refuses a name with a folder in
+it or one that is not a `.gguf`. Before it takes a byte, it checks that
+its disk holds the file and
+[`push_reserve_gb`](config.md#clusterpush_reserve_gb) more, and refuses
+with both numbers when it does not.
+
+The data lands in `NAME.part`, with `NAME.part.json` beside it recording
+how much reached the disk. A push that stops, from a dropped cable or
+Ctrl-C, resumes from there when you run the same command again. The file
+takes its name once its tensor table, size and sampled data match the
+copy on this Mac. A push never overwrites a file: when the other Mac
+holds the same GGUF, nothing is sent, and when a file of that name holds
+another one, the push is refused, so remove or rename it there first.
+`--verify-only` says whether the other Mac holds the GGUF and sends
+nothing.
+
 ## Versions
 
 Every Mac in a cluster runs the same releases of gmlx, mlx-kquant and
@@ -205,7 +235,8 @@ memory, in this order:
 4. With no split to make, the model loads as it does with no Mac
    paired, and one line says why: no Mac is paired or each one is left
    out for now, no paired Mac answers, none holds a copy of the file, or
-   no split fits.
+   no split fits. For a Mac with no copy, the line names the
+   `gmlx cluster push` command that copies it there.
 
 Under `always` a model splits even when it fits, and a split that cannot
 be made refuses the load with the reason.

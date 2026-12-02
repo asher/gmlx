@@ -3,7 +3,9 @@ loopback (``gmlx.cluster._testnode``) loads its segment of a minted GGUF
 from the file, and the split's logits equal the whole model's through
 prefill and decode at one row and at three, with a row joined and rows
 filtered. Killing the child fails the next forward with a link error of
-the link's own, not a deadline that ran out, and breaks the split. The
+the link's own, not a deadline that ran out, and breaks the split. A
+GGUF pushed to a child with no copy of it lands in its push folder, and
+the split then loads the child's layers from that copy. The
 child's load line says how long the count its LOAD reports stood still at
 the end of the load, with the populate and without it. A Mac whose split
 has started to build coordinates it whatever the node ids: the other
@@ -28,9 +30,11 @@ import mlx.core as mx
 
 import gmlx
 from gmlx.cluster.errors import ClusterLinkError
+from gmlx.cluster import push
 from gmlx.cluster.identity import gguf_identity
-from gmlx.cluster.link import Timeouts
+from gmlx.cluster.link import Timeouts, open_link
 from gmlx.cluster.listener import LOOPBACK
+from gmlx.cluster.transport import TcpTransport
 from gmlx.config import ModelClusterCfg
 from gmlx.load.loader import load_model
 from split_macs import Mac, Spec, pair_both, segments, wont_fit
@@ -57,7 +61,7 @@ def gguf(tmp_path_factory):
     return str(path), gguf_identity(str(path))
 
 
-def _child(tmp_path, home, folder, warm, *, name="beta", coordinate=False):
+def _child(tmp_path, home, folder, warm, *, name="beta", coordinate=False, takes_push=False):
     env = dict(os.environ, XDG_DATA_HOME=str(tmp_path / "child-data"),
                PYTHONPATH=os.pathsep.join(p for p in (ROOT, os.environ.get("PYTHONPATH"))
                                           if p))
@@ -70,6 +74,8 @@ def _child(tmp_path, home, folder, warm, *, name="beta", coordinate=False):
     # The minted file is in the page cache, which the populate skips.
     populate = ["--read-resident"] if warm is None else []
     makes = ["--coordinate", "--cut", "2"] if coordinate else []
+    if takes_push:
+        makes += ["--push-dir", folder, "--push-reserve-gb", "0"]
     proc = subprocess.Popen(
         [sys.executable, "-m", "gmlx.cluster._testnode", "--home", str(home.path),
          "--name", name, "--dir", folder, *populate, *makes],
@@ -174,6 +180,53 @@ def test_a_follower_in_its_own_process_runs_the_split_as_the_whole_model(
     print(f"segment load, {'populate' if warm is None else 'GMLX_RESIDENCY_WARM=0'}: "
           f"{loaded_s:.2f} s, {nbytes} bytes counted, still for the last {still_s:.2f} s; "
           f"the forward after the kill failed in {took:.2f} s")
+
+
+def test_a_gguf_pushed_to_a_follower_in_its_own_process_serves_its_split(
+        make_node, gguf, tmp_path):
+    """The child has no copy of the file and an empty push folder. The
+    push lands the file there under its name, a second push sends
+    nothing, and the split loads the child's layers from the pushed copy
+    and runs as the whole model."""
+    path = gguf[0]
+    pushed = tmp_path / "pushed"
+    a, b = make_node("alpha"), make_node("beta")
+    pair_both(a, b)
+    b.listener.stop()
+    b.listener = None
+    proc, port = _child(tmp_path, b.home, str(pushed), "0", takes_push=True)
+    alpha = None
+    try:
+        beta = a.home.find("beta")
+        a.home.update_address(beta.node_id, LOOPBACK, port)
+        sent = []
+        for _ in range(2):
+            link = open_link(TcpTransport(), LOOPBACK, port, peer=a.home.find("beta"),
+                             mine=a.mine())
+            try:
+                sent.append(push.send(link, path))
+            finally:
+                link.bye()
+        assert [g["sent"] for g in sent] == [os.path.getsize(path), 0]
+        assert [g["have"] for g in sent] == [False, True]
+        assert os.listdir(pushed) == ["tiny.gguf"]
+        with open(path, "rb") as f, open(pushed / "tiny.gguf", "rb") as g:
+            assert f.read() == g.read()
+        alpha = Mac(a, [os.path.dirname(path)])
+        split = alpha.acquire(path, Spec(cluster=ALWAYS)).split
+        assert split is not None and split.plan.nodes == ("alpha", "beta")
+        whole, _, _ = load_model(path)
+        _same(_one_row(whole), _one_row(split.owner), "one row")
+    finally:
+        if alpha is not None:
+            alpha.close()
+        proc.stdin.close()
+        try:
+            proc.wait(30)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            proc.wait(30)
+        proc.stdout.close()
 
 
 def _hold_in_build(mac, monkeypatch):
