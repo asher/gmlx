@@ -443,15 +443,17 @@ class HyV4DFly2Drafter(nn.Module):
         the confidence head, so a deferred cut's count reads one more when
         that row would have held too.
 
-        The block never reads the bonus on the host, so ``lazy_bonus`` (an
-        array not yet read) needs nothing. ``counted`` is ``(dead, most)``:
+        The block never reads the bonus on the host. ``lazy_bonus`` (an
+        array not yet read) is a block drafted behind the verify still in
+        flight: it is built whole and goes to the GPU in one submit at the
+        end. ``counted`` is ``(dead, most)``:
         the target's caches still hold the last verify's ``most + 1`` rows,
         of which the last ``dead`` (an array not read here) are rejected
         and rolled back once the count is known (``counted_ok``). The
         anchor sits ``dead`` rows before the cache's end, and the context
         masks the rows past it: the block a draft after the rollback
         makes."""
-        del cache, lazy_bonus
+        del cache
         object.__setattr__(self, "_pending_cut", None)
         if stash is not None:
             stash.cut = None
@@ -472,13 +474,13 @@ class HyV4DFly2Drafter(nn.Module):
         ctxs = [self._context(i, anchor) for i in range(len(self.layers))]
         h = self.block_hidden(anchor_tok, hidden, ctxs,
                               anchor + self._rope_delta())
-        if counted is None:
-            # Drafted with the GPU idle: the block's hidden runs while the
-            # host builds the chain. A counted block is drafted behind the
-            # verify still in flight, and a submit here would wait in MLX's
-            # hold on in-flight command buffers until the verify drains,
-            # leaving the chain's build after it. There the whole block is
-            # built first and goes in one submit.
+        if not lazy_bonus:
+            # The block's hidden runs while the host builds the chain.
+            # Behind a verify in flight (lazy_bonus: the counted round and
+            # the assumed accept), a submit here would wait in MLX's hold
+            # on in-flight command buffers until the verify drains, which
+            # leaves the chain's build after it: that block is built whole
+            # and goes in one submit at the end.
             mx.async_eval(h)
         vocab = int(self.config.text.vocab_size)
         floor, on_conf = self._cut_floor(
@@ -500,6 +502,10 @@ class HyV4DFly2Drafter(nn.Module):
                                           probe_next)
         out = toks[None].astype(token_dtype)
         if floor <= 0:
+            if lazy_bonus:
+                # The one submit: the block runs behind the verify, not
+                # at the next round's.
+                mx.async_eval(out)
             return out
         if on_conf:
             # Each row's chance to hold, as the head's log-sigmoid.
