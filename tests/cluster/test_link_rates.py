@@ -1,23 +1,25 @@
 """Each link priced on its own: a peer's transport from the cluster
 settings, its link's round trip and rate read by that transport from the
-profile and the bench, and a prefill chunk's hidden state charged at the
-link's rate. CPU only."""
+profile and the bench, a peer without a rate priced at the median of the
+rated ones on its transport, and what a prefill chunk crosses each hop as
+charged at the link's rate. CPU only."""
 from __future__ import annotations
 
 import dataclasses
+import json
 
 import pytest
 
 from gmlx import config as gcfg
 from gmlx.cluster import bench, placement, profile, transport
-from gmlx.cluster.contract import ClusterSpec
+from gmlx.cluster.contract import ClusterSpec, HopWire
 from gmlx.cluster.placement import LayerCosts, Offer, Profile, plan_split
 from gmlx.config import ConfigError, _parse_cluster
 from gmlx.load.headerscan import scan_gguf
 from test_loader_api import _mint_tiny_llama
 
 GB = 10**9
-COSTS = LayerCosts(weights=(GB,) * 8, kv=((),) * 8, hop_bytes=8192)
+COSTS = LayerCosts(weights=(GB,) * 8, kv=((),) * 8, hop=HopWire(each=8192))
 SPEC = ClusterSpec(n_layers=8, cuts=tuple(range(1, 8)))
 # Either peer holds the whole model: the thin coordinator's other Mac.
 OFFERS = [Offer("alpha", int(2.5 * GB), local=True), Offer("beta", 9 * GB),
@@ -55,23 +57,88 @@ def test_a_prefill_chunk_charges_each_hop_at_its_links_rate():
     decode, prefill = _plan(timed=timed, objective="decode"), _plan(timed=timed,
                                                                     objective="prefill")
     assert (decode.nodes, prefill.nodes) == (("alpha", "beta"), ("alpha", "gamma"))
+    # Balanced weighs the chunk's crossing too.
+    assert _plan(timed=timed, objective="balanced").nodes == ("alpha", "gamma")
     # A decode token pays the round trip; a 2048-token chunk the hidden
     # state out and back too.
     assert decode.est_token_s == pytest.approx(8 * 2e-3 + 2e-4)
     assert prefill.est_prefill_s == pytest.approx(8 * 2048 * 1e-5 + 3e-4
                                                   + 2 * 8192 * 2048 / 4e9)
     assert not any("link rate" in r for r in (*decode.reasons, *prefill.reasons))
-    # Without the hidden state's size or a link's rate, only the round trip
-    # counts, and the plan says which hops have no rate.
-    bare = _plan(dataclasses.replace(COSTS, hop_bytes=0), timed, objective="prefill")
+    # Without what a hop carries, only the round trip counts.
+    bare = _plan(dataclasses.replace(COSTS, hop=HopWire()), timed, objective="prefill")
     assert bare.nodes == ("alpha", "beta")
     assert not any("link rate" in r for r in bare.reasons)
+    # Nor does a missing rate, so no reason names it.
+    bare = _plan(dataclasses.replace(COSTS, hop=HopWire()),
+                 dataclasses.replace(timed, link_bytes_per_s={}), objective="prefill")
+    assert not any("link rate" in r for r in bare.reasons)
+    # A peer with a round trip and no rate takes the median of the rated
+    # peers on its transport; with none there, the plan says it has no
+    # rate and charges only the round trip.
     got = _plan(timed=dataclasses.replace(timed, link_bytes_per_s={"gamma": 4e9}),
                 objective="prefill")
     assert got.nodes == ("alpha", "beta")
-    assert got.est_prefill_s == pytest.approx(8 * 2048 * 1e-5 + 2e-4)
-    assert got.reasons[-1] == ("the profile has no link rate for beta, so a prefill "
-                               "chunk's hop there costs only its round trip")
+    assert got.est_prefill_s == pytest.approx(8 * 2048 * 1e-5 + 2e-4 + 2 * 8192 * 2048 / 4e9)
+    assert not any("link rate" in r for r in got.reasons)
+    for rates, via in (({"gamma": 4e9}, {"beta": "slow"}), ({}, {})):
+        got = _plan(timed=dataclasses.replace(timed, link_bytes_per_s=rates, transport=via),
+                    objective="prefill")
+        assert got.nodes == ("alpha", "beta")
+        assert got.est_prefill_s == pytest.approx(8 * 2048 * 1e-5 + 2e-4)
+        assert got.reasons[-1] == ("the profile has no link rate for beta, so a prefill "
+                                   "chunk's hop there costs only its round trip")
+
+
+def test_a_peer_without_a_rate_does_not_take_the_prefill_for_free():
+    """beta answers sooner, gamma later, and only beta's link is rated:
+    gamma is priced at beta's rate, so the plan is the one both rated
+    give."""
+    timed = Profile(layer_s=dict.fromkeys(NAMES, 2e-3), prefill_s=dict.fromkeys(NAMES, 1e-5),
+                    hop_s={"beta": 2e-4, "gamma": 3e-4})
+    plans = [_plan(timed=dataclasses.replace(timed, link_bytes_per_s=r), objective="prefill")
+             for r in ({"beta": 1e9}, {"beta": 1e9, "gamma": 1e9})]
+    assert plans[0].nodes == plans[1].nodes == ("alpha", "beta")
+    assert plans[0].est_prefill_s == pytest.approx(plans[1].est_prefill_s)
+    assert not any("link rate" in r for r in plans[0].reasons)
+    # The median of three rated peers, for a fourth.
+    four = Profile(layer_s=dict.fromkeys("abcde", 2e-3), hop_s=dict.fromkeys("bcde", 2e-4),
+                   link_bytes_per_s={"b": 1e9, "c": 2e9, "d": 6e9})
+    assert four.rates() == {"b": 1e9, "c": 2e9, "d": 6e9, "e": 2e9}
+
+
+@pytest.mark.parametrize("rate", [0.5, 1e-300, 5e-324, 0, -1, None, "fast", True, 1e14])
+def test_a_profiles_link_rate_under_one_byte_a_second_is_none(tmp_path, rate):
+    """A hand-edited rate the planner cannot price is dropped at load, as
+    any other bad value: the peer is priced at the median of the rated
+    peers on its transport, and every plan's estimate is finite."""
+    import math
+    from types import SimpleNamespace
+
+    home = SimpleNamespace(path=str(tmp_path))
+    ident = "ab" * 32
+    path = profile.path_for(home, ident)
+    path.parent.mkdir(parents=True)
+    nodes = {n: {"decode_layer_s": 2e-3, "prefill_layer_s": 1e-5, "decode_samples": 8,
+                 "prefill_samples": 8} for n in NAMES}
+    links = {"beta": {"tcp": {"rtt_s": 2e-4, "bytes_per_s": rate, "samples": 8}},
+             "gamma": {"tcp": {"rtt_s": 3e-4, "bytes_per_s": 1e9, "samples": 8}}}
+    path.write_text(json.dumps({"version": profile.VERSION, "identity": ident, "nodes": nodes,
+                                "links": links}))
+    doc = profile.load(home, ident)
+    assert doc["links"]["beta"]["tcp"]["bytes_per_s"] is None
+    timed = profile.planner_profile(doc, OFFERS)
+    assert timed.rates() == {"beta": 1e9, "gamma": 1e9}
+    for objective in ("prefill", "balanced", "decode"):
+        p = _plan(timed=timed, objective=objective)
+        assert math.isfinite(p.est_prefill_s) and math.isfinite(p.est_token_s)
+    # A rate of 1 is kept; so is one made by hand under 1, read as none.
+    assert profile._num(1.0, 1e13, least=1.0) == 1.0
+    hand = Profile(layer_s=dict.fromkeys(NAMES, 2e-3), prefill_s=dict.fromkeys(NAMES, 1e-5),
+                   hop_s={"beta": 2e-4, "gamma": 3e-4},
+                   link_bytes_per_s={"beta": 1e-300, "gamma": float("inf")})
+    assert hand.rates() == {}
+    assert math.isfinite(_plan(timed=hand, objective="prefill").est_prefill_s)
 
 
 def test_the_planner_reads_each_peers_link_on_its_transport():
@@ -92,18 +159,54 @@ def test_the_planner_reads_each_peers_link_on_its_transport():
     other = profile.planner_profile(doc, offers,
                                     transport_for=lambda n: "slow" if n == "gamma" else "tcp")
     assert other.hop_s == {"beta": 2e-4, "delta": 2e-4}
+    # A peer timed on its transport without a rate there takes no rate
+    # from another transport's peers.
+    doc["links"]["beta"]["slow"]["bytes_per_s"] = None
+    slow = profile.planner_profile(doc, offers,
+                                   transport_for=lambda n: "slow" if n == "beta" else "tcp")
+    assert slow.transport == {"beta": "slow"}
+    assert slow.rates() == {"gamma": 3e9, "delta": 3e9}
 
 
-def test_a_hop_carries_the_hidden_width_times_its_streams(tmp_path):
-    assert placement._hop_bytes({"hidden_size": 4096}) == 8192
-    assert placement._hop_bytes({"hidden_size": 4096, "hc_mult": 4}) == 4 * 8192
-    assert placement._hop_bytes({"text_config": {"hidden_size": 2048},
-                                 "hidden_size": 99}) == 4096
-    assert placement._hop_bytes({}) == placement._hop_bytes({"hidden_size": True}) == 0
+@pytest.mark.parametrize("choice,size", [("bfloat16", 2), ("float32", 4)])
+def test_a_gguf_is_priced_at_its_adapters_hop_at_this_macs_activation_dtype(
+        tmp_path, monkeypatch, choice, size):
+    from gmlx.load import dtypes
+
+    monkeypatch.setenv(dtypes.ENV_VAR, choice)
     path = str(tmp_path / "tiny.gguf")
     _mint_tiny_llama(path, layers=4)
     width = scan_gguf(path).kv["llama.embedding_length"]
-    assert placement.price_for(path, ctx=64).costs.hop_bytes == 2 * width
+    assert dtypes.activation_dtype("llama").size == size
+    want = HopWire(each=width * size)
+    assert placement.model_spec(path)[1].hop == want
+    assert placement.price_for(path, ctx=64).costs.hop == want
+
+
+# Gemma 4 and Kimi-K3 shaped: per-layer inputs of 8 values, and a bank
+# entry made by layers 0, 3 and 6.
+GEMMA = HopWire(each=64, out_layer=(16,) * 8)
+BANK = tuple(64 if i % 3 == 0 else 0 for i in range(8))
+KIMI = HopWire(each=64, out_before=BANK, back_layer=BANK)
+
+
+@pytest.mark.parametrize("wire,cuts", [(GEMMA, (2, 5)), (GEMMA, (1,)), (KIMI, (2, 5)),
+                                       (KIMI, (2, 4)), (KIMI, (2, 6)), (KIMI, (1,))])
+def test_each_hop_is_charged_for_what_its_layers_carry(wire, cuts):
+    """The cuts pinned over three Macs of one link rate: each hop pays its
+    round trip and what a chunk crosses it as at the rate."""
+    costs = dataclasses.replace(COSTS, hop=wire)
+    timed = Profile(layer_s=dict.fromkeys(NAMES, 2e-3), prefill_s=dict.fromkeys(NAMES, 1e-5),
+                    hop_s={"beta": 2e-4, "gamma": 3e-4},
+                    link_bytes_per_s={"beta": 1e9, "gamma": 1e9})
+    nodes = ("alpha", "beta", "gamma")[:len(cuts) + 1]
+    plan = _plan(costs, timed, objective="prefill",
+                 pins=placement.Pins(nodes=nodes, cuts=cuts))
+    assert plan.cuts == cuts and plan.fits
+    bounds = list(zip(cuts, (*cuts[1:], 8)))
+    hops = sum(timed.hop_s[n] + (wire.sent(a, b) + wire.returned(a, b)) * 2048 / 1e9
+               for n, (a, b) in zip(nodes[1:], bounds))
+    assert plan.est_prefill_s == pytest.approx(8 * 2048 * 1e-5 + hops)
 
 
 def test_the_bench_keeps_each_links_times_under_its_transport():

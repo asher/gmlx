@@ -1160,12 +1160,21 @@ prices a split coordinator's capacity table.
   process's, else 2048) says what the times are summed for. `decode`: a
   decode token, each layer's `layer_s` and each hop's round trip.
   `prefill`: a prefill chunk, each layer's `prefill_fixed_s` plus its
-  `prefill_s` times `chunk`, and each hop's round trip plus the chunk's
-  hidden state out and back at the link's rate
-  (`2 * LayerCosts.hop_bytes * chunk / Profile.link_bytes_per_s`; no
-  rate, no such charge, and a reason names the peers without one).
-  `hop_bytes` is the config's `hidden_size` times its `hc_mult` (a wide
-  residual) at two bytes a value, without a family's carry.
+  `prefill_s` times `chunk`, and each hop's round trip plus what the
+  chunk crosses it as, out and back, at the link's rate
+  (`_Pricer.wire(a, b) * chunk / rate`; no rate, no such charge, and a
+  reason names the peers without one). `LayerCosts.hop` is the
+  adapter's `HopWire` (`SegmentAdapter.hop_wire`, which `model_spec`
+  sets on the spec at this Mac's activation dtype): the hidden state
+  (`hidden_dims`, times `hc_mult` on a wide residual) each way, and the
+  carry by the hop's layers (`carry_wire`): Gemma 4's per-layer inputs
+  of its range out, Kimi-K3's bank entries made before it out and in
+  it back, the token ids (DeepSeek-V4), the ids, `pre_mix` and n-gram
+  row ids (DeepSeek-V4.1), the key picks (HY4, whose layer 0 owns an
+  indexer, once the keys pass `index_topk`) and the row ids and live flag
+  (HY4-Flash) each way. `Profile.rates` is the rate a peer is priced at:
+  its own of at least 1 byte per second, else, with a round trip, the
+  median of the rated peers on its `Profile.transport`.
   `balanced`: `1 - prefill_weight` times the decode sum over its value
   with every layer on this Mac, plus `prefill_weight` times the prefill
   sum over its own, in integer units of 1e-12, so neither phase's scale
@@ -1210,7 +1219,8 @@ arms a bench found fastest, which the planner does not read.
   or for another `identity`, or that fails to read or parse in any way
   (nested past the JSON reader's depth, say), and logs each such file
   once per change. A field of the wrong kind is dropped; a time is a
-  finite number above zero.
+  finite number above zero, and a rate one of at least 1 byte per
+  second.
 - `planner_profile(doc, offers, costs, chunk, transport_for)` covers a
   Mac whose entry has a decode time and whose `node_id` matches the
   offer's, or where either side names none, and reads its prefill times

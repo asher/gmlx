@@ -39,13 +39,34 @@ from .errors import ClusterRefusal
 
 
 @dataclass(frozen=True)
+class HopWire:
+    """The bytes one token crosses a hop of layers ``[a, b)`` as: sent to
+    it, ``each`` plus ``out_before`` of each layer before ``a`` and
+    ``out_layer`` of each layer in the range; sent back, ``each`` plus
+    ``back_layer`` of each layer in the range. A tuple holds one entry per
+    layer, or none for 0."""
+
+    each: int = 0
+    out_before: tuple[int, ...] = ()
+    out_layer: tuple[int, ...] = ()
+    back_layer: tuple[int, ...] = ()
+
+    def sent(self, a: int, b: int) -> int:
+        return self.each + sum(self.out_before[:a]) + sum(self.out_layer[a:b])
+
+    def returned(self, a: int, b: int) -> int:
+        return self.each + sum(self.back_layer[a:b])
+
+
+@dataclass(frozen=True)
 class ClusterSpec:
     """What the planner and the segment loader need to know of a trunk.
 
     ``cuts`` are the legal cut points: a cut at ``c`` ends one segment
     before layer ``c``. The first segment stays on the coordinator and
     holds at least ``min_head_layers`` layers. The tensor patterns are
-    GGUF names, matched with ``fnmatch``.
+    GGUF names, matched with ``fnmatch``. ``hop`` is what a token crosses
+    a hop as, which ``placement.model_spec`` sets.
     """
 
     n_layers: int
@@ -57,6 +78,7 @@ class ClusterSpec:
     embed_tensors: tuple[str, ...] = ("token_embd.weight",)
     head_tensors: tuple[str, ...] = ("output_norm.*", "output.weight")
     segment_extra_tensors: tuple[str, ...] = ()
+    hop: HopWire | None = None
 
 
 class PrunedLayer(nn.Module):
@@ -155,6 +177,19 @@ class SegmentAdapter:
             raise ClusterRefusal(f"the config of {type(owner).__name__} gives no hidden "
                                  f"{'width and stream count' if wide else 'width'}")
         return width, streams
+
+    def hop_wire(self, owner, value_bytes: int) -> HopWire:
+        """What one token crosses a hop as, the hidden state's values
+        (:meth:`hidden_dims`) at ``value_bytes`` each, and the carry
+        (:meth:`carry_wire`). Raises ClusterRefusal as ``hidden_dims``."""
+        width, streams = self.hidden_dims(owner)
+        wire = HopWire(each=width * (streams or 1) * int(value_bytes))
+        return self.carry_wire(self.trunk_of(owner), wire, int(value_bytes))
+
+    def carry_wire(self, trunk, wire: HopWire, value_bytes: int) -> HopWire:
+        """``wire`` and what a token's carry adds to it: none, unless the
+        family's carry crosses a cut."""
+        return wire
 
     def settings(self) -> dict[str, str]:
         """The settings of this process that change what the family's

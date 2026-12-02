@@ -202,6 +202,36 @@ def test_a_kimi_k3_follower_sends_back_only_the_bank_entries_it_made(split_env, 
     _same(_join_filter(env.ref), _join_filter(env.head), "batch")
 
 
+def _priced_cases():
+    out = [pytest.param(fam, cut, dt, id=f"{fam}-cut{cut}-{str(dt).split('.')[-1]}")
+           for fam in sorted(CONFIGS) for cut in _cuts(fam) for dt in _dtypes(fam)]
+    return out + [pytest.param("kimi8", cuts, mx.float32, id=f"kimi8-cuts{cuts}")
+                  for cuts in ((2, 5), (3,), (4, 6))]
+
+
+@pytest.mark.parametrize("fam,cut,dt", _priced_cases())
+def test_each_hop_carries_per_token_what_its_adapter_prices(split_env, monkeypatch, fam,
+                                                            cut, dt):
+    """A seven-token prefill, then a decode token: each hop is sent and
+    sends back, per token, what the adapter's HopWire prices for its
+    layers, the planner's charge at a link's rate, and nothing per
+    frame."""
+    if fam == "kimi8":
+        monkeypatch.setitem(CONFIGS, "kimi_k3", {**CONFIGS["kimi_k3"], **KIMI8})
+        fam = "kimi_k3"
+    env = split_env(fam, cut, dt)
+    wire = contract.adapter_for(fam).hop_wire(env.ref, dt.size)
+    caches = env.head.make_cache()
+    _step(env.head, [P1], caches)
+    _step(env.head, [[11]], caches)
+    for h in env.split.hops:
+        stage = h.ledger.summary()
+        priced = (wire.sent(h.start, h.end), wire.returned(h.start, h.end))
+        for phase, tokens in (("prefill", len(P1)), ("decode", 1)):
+            got = (stage[phase]["bytes_out"]["p50"], stage[phase]["bytes_in"]["p50"])
+            assert got == (tokens * priced[0], tokens * priced[1]), (phase, h.start, h.end)
+
+
 def test_a_kimi_k3_follower_whose_attnres_setting_differs_refuses_the_load(
         split_env, nodes, monkeypatch):
     """The coordinator mixes the residual bank and the follower was started

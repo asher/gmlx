@@ -19,10 +19,11 @@ The preference order:
    for a Mac it does not cover, the chip estimates (``gmlx.cluster.prior``):
    by ``objective``, the time of a decode token, of a prefill chunk, or
    (``balanced``) their weighted sum, each over its time on this Mac
-   alone. A hop costs its link's round trip, and in a prefill chunk the
-   chunk's hidden state out and back at the link's rate. Without a
-   profile, Macs of one chip tie here, as do Macs of a chip the estimates
-   do not know.
+   alone. A hop costs its link's round trip, and in a prefill chunk what
+   the chunk crosses it as out and back (its hidden state and the
+   family's carry for that hop's layers, ``ClusterSpec.hop``) at the
+   link's rate. Without a profile, Macs of one chip tie here, as do Macs
+   of a chip the estimates do not know.
 5. The most layers on the coordinator, then on each Mac in turn.
 
 Ties after that break on the node names, so the same inputs always give
@@ -32,10 +33,11 @@ from __future__ import annotations
 
 import itertools
 import math
+import statistics
 from dataclasses import dataclass, field, replace
 from typing import Mapping, Sequence
 
-from .contract import ClusterSpec
+from .contract import ClusterSpec, HopWire
 from .segment import Segment, block_of, split
 
 KIND_LOCAL = "local"
@@ -49,6 +51,8 @@ OBJECTIVES = ("balanced", "decode", "prefill")
 PREFILL_WEIGHT = 0.5
 # The prefill chunk a plan prices when the server's step is not set.
 CHUNK = 2048
+# A link's transport when the profile names none.
+_TRANSPORT = "tcp"
 # Balanced costs are fractions of this Mac's time alone, as integers.
 _SCALE = 10**12
 
@@ -76,8 +80,8 @@ class LayerCosts:
     step_bytes: tuple = ()
     step_params: tuple = ()
     head_step_bytes: int = 0
-    # What one token's hidden state crosses a cut as, each way.
-    hop_bytes: int = 0
+    # What one token crosses each hop as, out and back, by its layers.
+    hop: HopWire = HopWire()
 
     def __post_init__(self):
         if len(self.kv) != len(self.weights):
@@ -128,8 +132,10 @@ class Profile:
     (``layer_s``), seconds per layer per prefill token (``prefill_s``)
     and per prefill chunk whatever its tokens (``prefill_fixed_s``, 0 when
     absent), the round trip of one hop to the node, and the rate of its
-    link in bytes per second. ``source`` names where they came from, for
-    the plan's reason."""
+    link in bytes per second, a rate under 1 read as none. A node with a
+    round trip and no rate takes the median rate of the rated nodes on its
+    link's ``transport`` (tcp when absent). ``source`` names where they
+    came from, for the plan's reason."""
 
     layer_s: Mapping[str, float] = field(default_factory=dict)
     hop_s: Mapping[str, float] = field(default_factory=dict)
@@ -137,6 +143,23 @@ class Profile:
     prefill_s: Mapping[str, float] = field(default_factory=dict)
     prefill_fixed_s: Mapping[str, float] = field(default_factory=dict)
     link_bytes_per_s: Mapping[str, float] = field(default_factory=dict)
+    transport: Mapping[str, str] = field(default_factory=dict)
+
+    def rates(self) -> dict:
+        """Each timed node's link rate, as the planner reads it."""
+        rated = {n: float(r) for n, r in self.link_bytes_per_s.items()
+                 if isinstance(r, (int, float)) and not isinstance(r, bool)
+                 and math.isfinite(r) and r >= 1.0}
+        via = self.transport
+        out = dict(rated)
+        for name in self.hop_s:
+            if name in out:
+                continue
+            same = [r for n, r in rated.items()
+                    if via.get(n, _TRANSPORT) == via.get(name, _TRANSPORT)]
+            if same:
+                out[name] = statistics.median(same)
+        return out
 
 
 @dataclass(frozen=True)
@@ -244,6 +267,23 @@ class _Pricer:
             self.w[i + 1] = self.w[i] + int(costs.weights[i])
             self.k[i + 1] = self.k[i] + kv * width
         self.spread = sum(bpt * span_tokens(win, ctx) for win, bpt in costs.spread_kv) * width
+        # A hop's bytes per token out and back: a part per layer before
+        # its range and a part per layer in it.
+        hw = costs.hop
+        self.hop_each = 2 * int(hw.each)
+        self.before = [0] * (n + 1)
+        self.inside = [0] * (n + 1)
+        for i in range(n):
+            self.before[i + 1] = self.before[i] + (
+                int(hw.out_before[i]) if i < len(hw.out_before) else 0)
+            self.inside[i + 1] = self.inside[i] + sum(int(t[i]) for t in (
+                hw.out_layer, hw.back_layer) if i < len(t))
+        self.rates = profile.rates() if profile is not None else {}
+
+    def wire(self, a: int, b: int) -> int:
+        """The bytes one token crosses the hop of layers ``[a, b)`` as, out
+        and back (``LayerCosts.hop``)."""
+        return self.hop_each + self.before[a] + self.inside[b] - self.inside[a]
 
     def weights(self, a: int, b: int, coordinator: bool) -> int:
         c = self.costs
@@ -262,36 +302,36 @@ class _Pricer:
         return self.place(offer, a, b, coordinator).fits
 
     def _phase(self, order: Sequence[Offer], phase: str):
-        """Seconds per layer and per hop of each node of ``order`` for one
-        decode token or one prefill chunk."""
+        """Seconds per layer, per hop and per byte a token crosses the hop
+        as of each node of ``order``, for one decode token or one prefill
+        chunk."""
         p = self.profile
         hops = [float(p.hop_s.get(o.name, 0.0)) for o in order]
         if phase == "decode":
-            return [float(p.layer_s[o.name]) for o in order], hops
-        # The chunk's hidden state crosses each hop out and back at its
-        # link's rate, past the round trip.
-        wire = 2.0 * self.costs.hop_bytes * self.chunk
-        for j, o in enumerate(order):
-            rate = float(p.link_bytes_per_s.get(o.name, 0.0))
-            if rate > 0:
-                hops[j] += wire / rate
+            return [float(p.layer_s[o.name]) for o in order], hops, [0.0] * len(order)
+        # The chunk crosses each hop out and back at its link's rate, past
+        # the round trip.
+        per_byte = [self.chunk / self.rates[o.name] if o.name in self.rates else 0.0
+                    for o in order]
         return [float(p.prefill_fixed_s.get(o.name, 0.0))
-                + float(p.prefill_s[o.name]) * self.chunk for o in order], hops
+                + float(p.prefill_s[o.name]) * self.chunk for o in order], hops, per_byte
 
     def times(self, order: Sequence[Offer], phase: str | None = None):
-        """Integer costs per layer and per hop for each node of ``order``:
+        """Costs per layer and per hop for each node of ``order``, integer
         nanoseconds of a decode token or of a prefill chunk, or under
         ``balanced`` their weighted sum, each over its time with every
-        layer on ``order[0]``. None when the profile does not cover every
-        node."""
+        layer on ``order[0]``; and the cost per byte of what a token crosses
+        the hop as (:meth:`wire`). None when the profile does not cover
+        every node."""
         p = self.profile
         if p is None or any(o.name not in p.layer_s for o in order):
             return None
         mode = phase or self.objective
         if mode != "balanced":
-            per, hop = self._phase(order, mode)
-            return [round(x * 1e9) for x in per], [round(x * 1e9) for x in hop]
-        (dp, dh), (pp, ph) = self._phase(order, "decode"), self._phase(order, "prefill")
+            per, hop, per_byte = self._phase(order, mode)
+            return ([round(x * 1e9) for x in per], [round(x * 1e9) for x in hop],
+                    [x * 1e9 for x in per_byte])
+        (dp, dh, _), (pp, ph, pb) = self._phase(order, "decode"), self._phase(order, "prefill")
         d0, p0 = dp[0] * self.n, pp[0] * self.n
         if d0 <= 0 or p0 <= 0:
             # Only a Profile made by hand gets here: planner_profile's
@@ -301,12 +341,19 @@ class _Pricer:
         w = self.weight
         mix = [((1 - w) * a / d0 + w * b / p0) * _SCALE for a, b in zip(dp, pp)]
         hops = [((1 - w) * a / d0 + w * b / p0) * _SCALE for a, b in zip(dh, ph)]
-        return [round(x) for x in mix], [round(x) for x in hops]
+        return [round(x) for x in mix], [round(x) for x in hops], [w * x / p0 * _SCALE
+                                                                    for x in pb]
+
+    def hop_cost(self, times, j: int, a: int, b: int) -> int:
+        """The cost of node ``j``'s hop for layers ``[a, b)`` (0 for the
+        coordinator's range), in the units of ``times``."""
+        if not j:
+            return 0
+        return times[1][j] + (round(times[2][j] * self.wire(a, b)) if times[2][j] else 0)
 
 
-def _token_ns(times, order_len: int, bounds) -> int:
-    per_layer, hop = times
-    return sum((b - a) * per_layer[j] + (hop[j] if j else 0)
+def _token_ns(pr: _Pricer, times, order_len: int, bounds) -> int:
+    return sum((b - a) * times[0][j] + pr.hop_cost(times, j, a, b)
                for j, (a, b) in enumerate(bounds[:order_len]))
 
 
@@ -328,7 +375,7 @@ def _best_cuts(pr: _Pricer, order: Sequence[Offer], legal: Sequence[int], timed:
         out = None
 
         def took(b: int) -> int:
-            return 0 if times is None else (b - a) * times[0][j] + (times[1][j] if j else 0)
+            return 0 if times is None else (b - a) * times[0][j] + pr.hop_cost(times, j, a, b)
 
         if j == k - 1:
             if pr.fits(order[j], a, n, j == 0):
@@ -366,14 +413,14 @@ def _est(pr: _Pricer, order, cuts, phase: str = "decode") -> float | None:
     times = pr.times(order, phase)
     if times is None:
         return None
-    return _token_ns(times, len(order), list(zip((0, *cuts), (*cuts, pr.n)))) / 1e9
+    return _token_ns(pr, times, len(order), list(zip((0, *cuts), (*cuts, pr.n)))) / 1e9
 
 
 def _split_plan(pr: _Pricer, order, cuts, ctx, width, fits, reasons, *, thin=False,
                 timed=True) -> Plan:
     prefill = _est(pr, order, cuts, "prefill") if timed else None
-    unrated = [o.name for o in order[1:] if not pr.profile.link_bytes_per_s.get(o.name)] \
-        if prefill is not None and pr.costs.hop_bytes else []
+    unrated = [o.name for o in order[1:] if o.name not in pr.rates] \
+        if prefill is not None and pr.hop_each else []
     if unrated:
         reasons = [*reasons, f"the {pr.profile.source} has no link rate for "
                    f"{', '.join(unrated)}, so a prefill chunk's hop there costs only its "
@@ -495,7 +542,7 @@ def plan_split(layer_costs: LayerCosts, spec: ClusterSpec, offers: Sequence[Offe
 
             def thin_rank(p):
                 t = pr.times((me, p)) if thin_timed else None
-                return ((0, _token_ns(t, 2, [(0, c0), (c0, n)])) if t else (1, 0), p.name)
+                return ((0, _token_ns(pr, t, 2, [(0, c0), (c0, n)])) if t else (1, 0), p.name)
 
             peer = min(cands, key=thin_rank)
             reasons.append(
@@ -524,7 +571,7 @@ def plan_split(layer_costs: LayerCosts, spec: ClusterSpec, offers: Sequence[Offe
                 return _best_cuts(pr, full, spec.cuts, timed)
             t = pr.times(full) if timed else None
             bounds = list(zip((0, *pins.cuts), (*pins.cuts, n)))
-            return ((0, _token_ns(t, len(full), bounds)) if t else (1, 0)), tuple(pins.cuts)
+            return ((0, _token_ns(pr, t, len(full), bounds)) if t else (1, 0)), tuple(pins.cuts)
 
         found = []
         for order in pool:
@@ -626,8 +673,22 @@ def model_spec(gguf_path: str, cfg: dict | None = None):
     owner, _ = build_model(dict(cfg))
     adapter.check(owner)
     spec = adapter.spec(adapter.trunk_of(owner))
+    spec = replace(spec, hop=_hop_wire(adapter, owner, model_type))
     del owner
     return model_type, spec
+
+
+def _hop_wire(adapter, owner, model_type: str) -> HopWire:
+    """What a token crosses a hop of the model as, at this Mac's
+    activation dtype; nothing when its config gives no hidden width."""
+    from gmlx.load.dtypes import activation_dtype
+
+    from .errors import ClusterRefusal
+
+    try:
+        return adapter.hop_wire(owner, activation_dtype(model_type).size)
+    except ClusterRefusal:
+        return HopWire()
 
 
 def layer_costs_of(gguf_path: str, spec: ClusterSpec, *, ctx: int, width: int = 1,
@@ -707,26 +768,7 @@ def layer_costs_of(gguf_path: str, spec: ClusterSpec, *, ctx: int, width: int = 
     except Exception:
         overhead = 0.0
     return LayerCosts(tuple(weights), per, head, shared, extra, spread, int(overhead),
-                      tuple(step), tuple(params), int(head_step), _hop_bytes(cfg))
-
-
-def _hop_bytes(cfg) -> int:
-    """What one token's hidden state crosses a cut as: its width times its
-    streams (``hc_mult``, a wide residual) at two bytes a value, from the
-    config (or its ``text_config``); 0 when it gives no width."""
-    from gmlx.serve.mem_preflight import _get
-
-    if not cfg:
-        return 0
-    text = _get(cfg, "text_config")
-    width = streams = None
-    for c in (text, cfg):
-        width = width if width is not None else _get(c, "hidden_size")
-        streams = streams if streams is not None else _get(c, "hc_mult")
-    if isinstance(width, bool) or not isinstance(width, int) or width <= 0:
-        return 0
-    wide = isinstance(streams, int) and not isinstance(streams, bool) and streams > 1
-    return 2 * width * (streams if wide else 1)
+                      tuple(step), tuple(params), int(head_step), spec.hop or HopWire())
 
 
 def _top_k(cfg) -> int:

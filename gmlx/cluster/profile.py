@@ -79,22 +79,24 @@ def path_for(home, identity: str) -> Path | None:
     return Path(home.path) / "profiles" / f"{identity}.json"
 
 
-# The most a saved time (seconds) or rate (bytes per second) may be; a
-# value past it is no value.
+# The most a saved time (seconds) or rate (bytes per second) may be, and
+# the least a rate may be; a value past them is no value.
 _MOST_S = 60.0
 _MOST_RATE = 1e13
+_LEAST_RATE = 1.0
 
 
-def _num(v, most: float = _MOST_S, *, zero: bool = False) -> float | None:
-    """A time or a rate: a finite number above 0 (or 0 with ``zero``) and
-    at most ``most``, else None."""
+def _num(v, most: float = _MOST_S, *, zero: bool = False, least: float = 0.0) -> float | None:
+    """A time or a rate: a finite number above 0 (or 0 with ``zero``), at
+    least ``least`` and at most ``most``, else None."""
     if isinstance(v, bool) or not isinstance(v, (int, float)):
         return None
     try:
         v = float(v)
     except OverflowError:
         return None
-    return v if math.isfinite(v) and (0 < v or zero and v == 0) and v <= most else None
+    return v if (math.isfinite(v) and (0 < v or zero and v == 0) and least <= v <= most) \
+        else None
 
 
 def _count(v) -> int:
@@ -125,7 +127,7 @@ def _clean_link(raw) -> dict | None:
     if not isinstance(raw, dict):
         return None
     out: dict = {"rtt_s": _num(raw.get("rtt_s")),
-                 "bytes_per_s": _num(raw.get("bytes_per_s"), _MOST_RATE)}
+                 "bytes_per_s": _num(raw.get("bytes_per_s"), _MOST_RATE, least=_LEAST_RATE)}
     out["samples"] = _count(raw.get("samples"))
     return out
 
@@ -445,7 +447,8 @@ def planner_profile(doc: dict | None, offers, costs=None, chunk: int | None = No
     read, and only when two Macs' estimates differ. Estimates that fail to
     compute are left out, with one line. A peer with a time and no link of
     its own on its transport takes the median round trip and rate of the
-    peers measured on that transport. None when neither gives a
+    peers measured on that transport, and one with a round trip and no
+    rate the median rate (``Profile.rates``). None when neither gives a
     time."""
     from . import prior
     from .placement import CHUNK, Profile
@@ -507,7 +510,10 @@ def planner_profile(doc: dict | None, offers, costs=None, chunk: int | None = No
             if rates:
                 rate[o.name] = statistics.median(rates)
     return Profile(layer_s=layer_s, hop_s=hop_s, source=source, prefill_s=prefill_s,
-                   prefill_fixed_s=fixed_s, link_bytes_per_s=rate) if layer_s else None
+                   prefill_fixed_s=fixed_s, link_bytes_per_s=rate,
+                   transport={o.name: via(o.name) for o in offers
+                              if not o.local and via(o.name) != TRANSPORT}
+                   ) if layer_s else None
 
 
 _PRIOR_SAID: set = set()

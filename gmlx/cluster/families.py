@@ -10,6 +10,9 @@ gains a model type that is in neither list.
 """
 from __future__ import annotations
 
+import math
+from dataclasses import replace
+
 import mlx.core as mx
 
 from .contract import (
@@ -78,6 +81,11 @@ class _Gemma4Loop(LayerLoop):
     def cut_ok(self, trunk, c):
         sources = trunk.previous_kvs[trunk.first_kv_shared_layer_idx:]
         return not sources or c <= min(sources)
+
+    def carry_wire(self, trunk, wire, value_bytes):
+        # A hop is sent its own layers' per-layer inputs.
+        per = trunk.hidden_size_per_layer_input or 0
+        return replace(wire, out_layer=(per * value_bytes,) * len(trunk.layers))
 
     def cache_count(self, trunk, start, end):
         return max(0, min(end, trunk.first_kv_shared_layer_idx) - start)
@@ -556,6 +564,12 @@ class _KimiK3Loop(_HybridLoop):
             return back
         return {**back, "bank": banks[0] if len(banks) == 1 else mx.concatenate(banks)}
 
+    def carry_wire(self, trunk, wire, value_bytes):
+        # A hop is sent the entries banked before it, a hidden state each,
+        # and sends back the ones it banks.
+        bank = tuple(wire.each * self._banked(trunk, i, i + 1) for i in range(len(trunk.layers)))
+        return replace(wire, out_before=bank, back_layer=bank)
+
     def _banked(self, trunk, start, end) -> int:
         """How many bank entries layers ``[start, end)`` make, as each
         layer's ``banked`` and the mixer's switch say."""
@@ -614,6 +628,18 @@ def _hybrid() -> dict:
 
 
 _HC_HEAD = ("output_norm.*", "output.weight", "output_hc_*")
+# A token id, a key pick and an n-gram row id as their carry holds them:
+# int32 or uint32, uint32, int64; an engram live flag is a bool.
+_ID_BYTES = 4
+_PICK_BYTES = 4
+_ROW_BYTES = 8
+
+
+def _engram_bytes(trunk) -> int:
+    """A token's n-gram row ids, ``[modules, cols]`` as the hash's offsets
+    are shaped, or 0 without engram layers."""
+    hashed = getattr(trunk, "engram_hash", None)
+    return 0 if hashed is None else math.prod(hashed._offsets.shape) * _ROW_BYTES
 
 
 class _WideLoop(LayerLoop):
@@ -668,6 +694,9 @@ class _DeepseekV4Loop(_WideLoop):
             raise ValueError("a split DeepSeek-V4 trunk captures no layer outputs")
         return self.widen(trunk, kw, inputs), {"input_ids": inputs}
 
+    def carry_wire(self, trunk, wire, value_bytes):
+        return replace(wire, each=wire.each + _ID_BYTES)
+
     def local_aux(self, trunk, h, cache_seg, start, end, carry):
         from gmlx.cache.kv_cache import CacheList
 
@@ -719,6 +748,13 @@ class _HyV4Loop(_WideLoop):
                              "cross a cut")
         return self.widen(trunk, kw, inputs), {}
 
+    def carry_wire(self, trunk, wire, value_bytes):
+        # Layer 0 owns an indexer (the config refuses one that does not),
+        # so its picks cross every cut, out and back, once the keys pass
+        # index_topk.
+        picks = trunk.args.index_topk * _PICK_BYTES
+        return replace(wire, each=wire.each + picks) if picks else wire
+
     def local_aux(self, trunk, h, cache_seg, start, end, carry):
         mod = trunk_module(trunk, self.trunk_classes)
         latent, _ = mod.split_cache(segment_caches(cache_seg, start, end)[0])
@@ -759,6 +795,12 @@ class _HyV4FlashLoop(_WideLoop):
     def cut_ok(self, trunk, c):
         ids = trunk.args.engram_layer_ids
         return not ids or c > ids[0]
+
+    def carry_wire(self, trunk, wire, value_bytes):
+        # The row ids and the live flag, out and back. A table that holds
+        # the next chunk's rows sends their ids too, which this leaves out.
+        rows = _engram_bytes(trunk)
+        return replace(wire, each=wire.each + (rows + 1 if rows else 0))
 
     def begin(self, trunk, inputs, cache, kw):
         mod = trunk_module(trunk, self.trunk_classes)
@@ -920,6 +962,12 @@ class _DeepseekV41Loop(_WideLoop):
             if (reads & before) - fresh:
                 return False
         return True
+
+    def carry_wire(self, trunk, wire, value_bytes):
+        # The token ids, pre_mix (float32 per stream) and the row ids, out
+        # and back.
+        extra = _ID_BYTES + 4 * trunk.args.hc_mult + _engram_bytes(trunk)
+        return replace(wire, each=wire.each + extra)
 
     def begin(self, trunk, inputs, cache, kw):
         from gmlx.cache.kv_cache import CacheList
