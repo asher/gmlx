@@ -34,6 +34,7 @@ from gmlx.models.kq_levers import (
     record_graph,
     replay_graph,
 )
+from gmlx.stream.moe_experts import control_dicts, controls_on
 
 # Visits wider than this run plain: a prefill chunk's shapes rarely repeat.
 MAX_ROWS = 16
@@ -94,17 +95,19 @@ def _release(table: dict) -> None:
     table.clear()
 
 
-def _table(layer) -> dict:
-    """The layer's records by layout, emptied when the epoch moved or one
-    of the layer's arrays or modules was replaced."""
+def _table(layer):
+    """``(the layer's records by layout, its MoE block's control dicts)``,
+    the records emptied when the epoch moved or one of the layer's arrays
+    or modules was replaced."""
     recs = vars(layer).get("_ink_records")
     if (recs is None or recs[0] != _EPOCH[0]
             or not all(d[k] is v for d, k, v in recs[2])):
         if recs is not None:
             _release(recs[1])
-        recs = (_EPOCH[0], RecordTable(_release), module_leaves(layer, []))
+        recs = (_EPOCH[0], RecordTable(_release), module_leaves(layer, []),
+                control_dicts(layer.mlp))
         object.__setattr__(layer, "_ink_records", recs)
-    return recs[1]
+    return recs[1], recs[3]
 
 
 def _usable(layer, h, conv_cache, kv_cache, pad_mask) -> bool:
@@ -115,11 +118,7 @@ def _usable(layer, h, conv_cache, kv_cache, pad_mask) -> bool:
     if conv_cache.lengths is not None or conv_cache.history_capacity:
         return False
     slots = list(conv_cache.cache)
-    if len(slots) != 4 or not all(isinstance(a, mx.array) for a in slots):
-        return False
-    from gmlx.stream.moe_experts import expert_controls_active
-
-    return not expert_controls_active(layer.mlp)
+    return len(slots) == 4 and all(isinstance(a, mx.array) for a in slots)
 
 
 def _record(inputs: list, outputs: list):
@@ -140,7 +139,11 @@ def visit(layer, h, ip, blocks, conv_cache, kv_cache, pad_mask, positions,
     routes the rows past it from it."""
     if not _usable(layer, h, conv_cache, kv_cache, pad_mask):
         return None
-    table = _table(layer)
+    table, dicts = _table(layer)
+    # Route and expert controls sit on the MoE block or its gate: a record
+    # would freeze the call they hook.
+    if controls_on(dicts):
+        return None
     msgs = [] if messages is None else list(messages)
     full = not layer.is_sliding
     a_in = [h, *blocks, *msgs[:3], conv_cache[0], conv_cache[1]]

@@ -12,18 +12,21 @@ this layer's mix, projections, key row, query rows and the values and
 gates its indexer stores. The rows' positions are an input. At an engram
 layer the record splits in two, the layer before's tail with its expand
 and this layer's front, with the engram plain between them. The last
-layer's tail with the head's mix and norm is one record.
+layer's tail with its expand is one record; the head's mix and norm run
+plain (kq replays their sum only in bound records).
 
 A layout (the row count and type) runs plain on its first use, records
 on its second and replays after that. A record kq will not replay as
-Metal calls (``kq.fused_direct_info``) is built plain each call. Bits
-equal the plain call's. A record keeps the kernels its layout chose when
-it was made; ``invalidate`` drops them.
+Metal calls (``kq.fused_direct_info``), at its making or at its first
+replay, is built plain from then on. Bits equal the plain call's. A
+record keeps the kernels its layout chose when it was made;
+``invalidate`` drops them.
 
 Off by default; ``GMLX_HY4_RECORDS=1`` turns it on.
 """
 
 import operator
+import weakref
 
 import mlx.core as mx
 
@@ -35,6 +38,7 @@ from gmlx.models.kq_levers import (
     record_graph,
     replay_graph,
 )
+from gmlx.stream.moe_experts import control_dicts, controls_on
 
 # Calls wider than this run plain: a prefill chunk's shapes rarely repeat,
 # and the row kernels stop here.
@@ -60,6 +64,11 @@ DIRECT_ONLY = [True]
 # Barrier level of the records (kq.fuse_graph): level 2's regrouping took
 # more GPU time than the plain call at 3 to 6 rows, level 1 less.
 LEVEL = 1
+# Handles kq has replayed as Metal calls: checked once after their first
+# replay, for a refusal that comes then.
+_CHECKED: set = set()
+# The models holding records, for invalidate(block=True).
+_MODELS: list = []
 
 
 def enabled() -> bool:
@@ -76,10 +85,18 @@ def enabled() -> bool:
 def invalidate(block: bool = False) -> None:
     """Drop every record: a module was replaced or wrapped (a LoRA
     install). ``block`` also turns records off for the process (weights
-    swapped around each layer call)."""
+    swapped around each layer call) and releases them now; otherwise a
+    model's records go at its next call."""
     _EPOCH[0] += 1
     if block:
         _BLOCKED[0] = True
+        for ref in _MODELS:
+            model = ref()
+            recs = None if model is None else vars(model).pop(
+                "_hy4_records", None)
+            if recs is not None:
+                _release(recs[1])
+        _MODELS.clear()
 
 
 def _max_handles() -> int:
@@ -100,21 +117,22 @@ def _release(table: dict) -> None:
 def _release_segs(kq, segs: dict) -> None:
     for rec in segs.values():
         if isinstance(rec, tuple):
+            _CHECKED.discard(rec[0])
             kq.fuse_release(rec[0])
             _HELD[0] -= 1
     segs.clear()
 
 
-def _leaves(model):
+def _leaves(layers):
     """What the records freeze, as three tuples (containers, keys,
     values): the layers' arrays and modules but the engrams', which run
-    plain, and the head's mix and norm."""
+    plain. The model is no container here: the table it holds would hold
+    it, and only the cycle collector would free a dropped model."""
     import mlx.nn as nn
 
-    out = [(model, "layers", model.layers), (model, "hc_head", model.hc_head),
-           (model, "norm", model.norm)]
-    for i, layer in enumerate(model.layers):
-        out.append((model.layers, i, layer))
+    out = []
+    for i, layer in enumerate(layers):
+        out.append((layers, i, layer))
         for k, v in layer.items():
             if k == "engram":
                 continue
@@ -124,8 +142,6 @@ def _leaves(model):
                 if isinstance(v, nn.Module):
                     out.append((layer, k, v))
                 module_leaves(v, out)
-    module_leaves(model.hc_head, out)
-    module_leaves(model.norm, out)
     return tuple(zip(*out))
 
 
@@ -138,16 +154,24 @@ def _same(leaves) -> bool:
         return False
 
 
-def _table(model) -> dict:
-    """The model's records by layout, emptied when the epoch moved or an
-    array or module they froze was replaced."""
+def _table(model):
+    """``(records by layout, the MoE blocks' control dicts)``, the
+    records emptied when the epoch moved or an array or module they froze
+    was replaced."""
+    layers = model.layers
     recs = vars(model).get("_hy4_records")
-    if recs is None or recs[0] != _EPOCH[0] or not _same(recs[2]):
+    if (recs is None or recs[0] != _EPOCH[0] or recs[3] is not layers
+            or not _same(recs[2])):
         if recs is not None:
             _release(recs[1])
-        recs = (_EPOCH[0], RecordTable(_release), _leaves(model))
+        else:
+            _MODELS[:] = [r for r in _MODELS if r() is not None]
+            _MODELS.append(weakref.ref(model))
+        dicts = [d for layer in layers for d in control_dicts(layer.mlp)]
+        recs = (_EPOCH[0], RecordTable(_release), _leaves(layers), layers,
+                dicts)
         object.__setattr__(model, "_hy4_records", recs)
-    return recs[1]
+    return recs[1], recs[4]
 
 
 class _Leave(Exception):
@@ -179,16 +203,36 @@ def _front(layer, i: int, h, x, post, at, pending=None) -> list:
     return out
 
 
-def _segment(segs: dict, name, ins: list, build) -> list:
+def _refused(kq, segs: dict, name, rec) -> bool:
+    """Whether kq refused ``rec`` at its first replay; its segment is
+    built plain from then on. A record not replayed yet is not known."""
+    state = kq.fused_direct_info(rec[0]).get("state")
+    if state == "replay":
+        _CHECKED.add(rec[0])
+    elif state == "refused":
+        kq.fuse_release(rec[0])
+        _HELD[0] -= 1
+        segs[name] = "built"
+        return True
+    return False
+
+
+def _segment(segs: dict, name, ins: list, build, epoch: int) -> list:
     """The outputs of segment ``name`` on ``ins``: its record's replay,
     else ``build(*ins)``, recorded where the layout has no record of it
-    yet."""
+    yet and no invalidate came since the call began (``epoch``)."""
     rec = segs.get(name)
     if isinstance(rec, tuple):
+        if rec[0] not in _CHECKED and DIRECT_ONLY[0]:
+            import mlx_kquant as kq
+
+            if _refused(kq, segs, name, rec):
+                STATS["built"] += 1
+                return build(*ins)
         STATS["replayed"] += 1
         return replay_graph(rec, ins)
     outs = build(*ins)
-    if rec is None:
+    if rec is None and epoch == _EPOCH[0]:
         made = None
         if _HELD[0] < _max_handles():
             made = record_graph(ins, outs, DIRECT_ONLY[0], LEVEL)
@@ -211,15 +255,16 @@ def run(model, h, cache, rows, live):
             or model.training):
         return None
     from gmlx.models.hy_v4_flash import model as hm
-    from gmlx.stream.moe_experts import expert_controls_active
 
-    layers = model.layers
-    if any(expert_controls_active(layer.mlp) for layer in layers):
-        return None
     kv0, _ = hm.split_cache(cache[0])
     if kv0 is None:
         return None
-    table = _table(model)
+    table, dicts = _table(model)
+    # Route and expert controls sit on the MoE gate or block: a record
+    # would freeze the call they hook.
+    if controls_on(dicts):
+        return None
+    layers = model.layers
     key = (h.shape[1], h.dtype)
     segs = table.get(key)
     if segs is None:
@@ -234,7 +279,7 @@ def run(model, h, cache, rows, live):
     start = kv0.offset
     at = mx.array([start + j for j in range(h.shape[1])], dtype=mx.int32)
     try:
-        return _walk(model, hm, segs, cache, at, h, rows, live)
+        return _walk(model, hm, segs, cache, at, h, rows, live, _EPOCH[0])
     except _Leave as leave:
         import mlx_kquant as kq
 
@@ -245,7 +290,7 @@ def run(model, h, cache, rows, live):
                                 entered=leave.pending is None)
 
 
-def _walk(model, hm, segs, cache, at, h, rows, live):
+def _walk(model, hm, segs, cache, at, h, rows, live, epoch):
     layers = model.layers
     hook = hm._VERIFY_LAYER_HOOK
     tap = model.layer_tap
@@ -256,7 +301,8 @@ def _walk(model, hm, segs, cache, at, h, rows, live):
         if carry is None or engram:
             if carry is not None:
                 h = _segment(segs, ("close", i - 1), list(carry),
-                             lambda *c, p=prev: [p.close(_tail(p, *c))])[0]
+                             lambda *c, p=prev: [p.close(_tail(p, *c))],
+                             epoch)[0]
             if hook is not None:
                 h = hook(i, h)
             if engram:
@@ -266,7 +312,7 @@ def _walk(model, hm, segs, cache, at, h, rows, live):
                 x, post = layer.attn_hc.pre_norm(h, layer.input_layernorm)
                 return _front(layer, i, h, x, post, at)
 
-            outs = _segment(segs, ("front", i), [h, at], front)
+            outs = _segment(segs, ("front", i), [h, at], front, epoch)
         else:
             def boundary(*c, layer=layer, prev=prev, i=i):
                 pending = _tail(prev, *c[:4])
@@ -274,7 +320,8 @@ def _walk(model, hm, segs, cache, at, h, rows, live):
                     *pending, layer.input_layernorm)
                 return _front(layer, i, h, x, post, c[4], pending)
 
-            outs = _segment(segs, ("boundary", i), [*carry, at], boundary)
+            outs = _segment(segs, ("boundary", i), [*carry, at], boundary,
+                            epoch)
             if hook is not None:
                 # The layers so far, up to this one's rows.
                 outs = outs[:3] + [hook(i, outs[3])] + outs[4:]
@@ -286,20 +333,25 @@ def _walk(model, hm, segs, cache, at, h, rows, live):
             tap(i, cache[i], layer.self_attn)
         carry = (raw, x, mid, post)
     last = layers[-1]
-    return _segment(
-        segs, ("final",), list(carry),
-        lambda *c: [model.norm(model.hc_head(last.close(_tail(last, *c))))],
-    )[0]
+    h = _segment(segs, ("close", len(layers) - 1), list(carry),
+                 lambda *c: [last.close(_tail(last, *c))], epoch)[0]
+    return model.norm(model.hc_head(h))
 
 
 def stats(model) -> dict:
     """Counts of the records under ``model`` and what direct replay made
-    of them: states, the reasons kq refused a record, and the bytes the
-    records hold."""
+    of them: states, the reasons kq refused a record, replays, the calls
+    that ran primitive by primitive (``plain_runs``: a refusal, or inputs
+    laid out unlike the recording's), the replays that took a barrier
+    ahead (``opened``), and bytes: what the records hold themselves
+    (``kept_bytes``), the most one needs of the scratch pool its thread
+    shares (``scratch_max_bytes``), and kq's pools of the process
+    (``pool_bytes``, the scratch in them; counted once)."""
     import mlx_kquant as kq
 
-    out = {"records": 0, "states": {}, "refused": {}, "kept_bytes": 0,
-           "scratch_bytes": 0, "pool_bytes": 0, **STATS}
+    out = {"records": 0, "states": {}, "refused": {}, "replays": 0,
+           "plain_runs": 0, "opened": 0, "kept_bytes": 0,
+           "scratch_max_bytes": 0, "pool_bytes": 0, **STATS}
     recs = vars(model).get("_hy4_records")
     for segs in (recs[1].values() if recs is not None else ()):
         if not isinstance(segs, dict):
@@ -311,8 +363,11 @@ def stats(model) -> dict:
             info = kq.fused_direct_info(rec[0])
             st = info.get("state", "")
             out["states"][st] = out["states"].get(st, 0) + 1
-            for k in ("kept_bytes", "scratch_bytes", "pool_bytes"):
+            for k in ("replays", "plain_runs", "opened", "kept_bytes"):
                 out[k] += int(info.get(k) or 0)
+            out["scratch_max_bytes"] = max(
+                out["scratch_max_bytes"], int(info.get("scratch_bytes") or 0))
+            out["pool_bytes"] = int(info.get("pool_bytes") or 0)
             if st == "refused":
                 why = (info.get("reason", ""),
                        tuple(info.get("primitives", ()) or ()))

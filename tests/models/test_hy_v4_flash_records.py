@@ -10,6 +10,7 @@ between recorded layers.
 from __future__ import annotations
 
 import gc
+import sys
 
 import mlx.core as mx
 import mlx.nn as nn
@@ -93,6 +94,8 @@ def recs(monkeypatch):
     monkeypatch.setattr(records, "_BLOCKED", [False])
     monkeypatch.setattr(records, "_ON", [False])
     monkeypatch.setattr(records, "_HELD", [0])
+    monkeypatch.setattr(records, "_CHECKED", set())
+    monkeypatch.setattr(records, "_MODELS", [])
     monkeypatch.setattr(records, "STATS", dict.fromkeys(records.STATS, 0))
     monkeypatch.setattr(hm, "_VERIFY_LAYER_HOOK", None)
 
@@ -202,6 +205,278 @@ def test_records_go_with_their_epoch_and_their_model(recs):
     assert recs._HELD[0] == 0
     step(6)
     assert recs._HELD[0] == held
-    del model, cache
-    gc.collect()
-    assert recs._HELD[0] == 0
+    # The records hold no reference back to the model: dropping it frees
+    # them without the cycle collector.
+    gc.disable()
+    try:
+        del model, cache
+        assert recs._HELD[0] == 0
+    finally:
+        gc.enable()
+
+
+def _start(model, ids, prompt: int):
+    cache = model.make_cache()
+    mx.eval(model(mx.array([ids[:prompt]]), cache), [c.state for c in cache])
+    return cache
+
+
+def _step(model, cache, ids, a: int, rows: int) -> np.ndarray:
+    out = model(mx.array([ids[a:a + rows]]), cache)
+    mx.eval(out, [c.state for c in cache])
+    return _bits(out)
+
+
+def _segs(model, rows: int):
+    return vars(model.model)["_hy4_records"][1].get((rows, mx.bfloat16))
+
+
+def _ids(seed: int, n: int) -> list:
+    return [int(v) for v in np.random.default_rng(seed).integers(
+        0, VOCAB - 1, n)]
+
+
+def test_a_layer_off_the_row_kernels_past_a_boundary_resumes_with_its_mark(
+        recs):
+    """Layer 3's latent norm in float32 keeps it off the row kernels. The
+    walk finds that inside the boundary record that closes layer 2, and
+    the plain walk takes over at layer 3 from the expand it left pending,
+    layer 3's mark not yet made."""
+    model = _model()
+    attn3 = model.model.layers[3].self_attn
+    attn3.kv_a_layernorm.weight = attn3.kv_a_layernorm.weight.astype(
+        mx.float32)
+    ids = _ids(5, 32)
+    recs.on(False)
+    plain = _decode(model, ids, 20, 3)
+    recs.on(True)
+    got = _decode(model, ids, 20, 3)
+    assert recs.STATS["recorded"] > 0 and recs.STATS["replayed"] == 0
+    assert recs._HELD[0] == 0 and _segs(model, 3) == "plain"
+    assert plain[1] == got[1]
+    for p, g in zip(plain[0] + plain[3], got[0] + got[3]):
+        np.testing.assert_array_equal(p, g)
+
+
+@pytest.mark.parametrize("stream", [False, True])
+def test_records_under_the_verify_marks_give_the_plain_bits(recs, stream):
+    """The one-submit verify's marks (spec/verify_submit.py): a commit
+    boundary ahead of the marked layers, or with ``stream`` a submit of the
+    layers built so far, in the middle of the recorded walk."""
+    from gmlx.spec import verify_submit
+
+    model = _model()
+    if not verify_submit._kq():
+        pytest.skip("kq build without cb_commit_mark")
+    ids = _ids(6, 38)
+
+    def run():
+        cache = _start(model, ids, 20)
+        logits, made = [], dict(verify_submit._state)
+        for a in range(20, len(ids), 3):
+            with verify_submit.marks(model, frozenset({1, 2, 3})), \
+                    verify_submit.now(stream=stream):
+                out = model(mx.array([ids[a:a + 3]]), cache)
+                verify_submit.submit(out)
+            mx.eval(out, [c.state for c in cache])
+            logits.append(_bits(out))
+        return logits, {k: verify_submit._state[k] - made[k]
+                        for k in ("made", "streamed")}
+
+    recs.on(False)
+    plain = run()
+    recs.on(True)
+    got = run()
+    assert recs.STATS["replayed"] > 0
+    assert plain[1] == got[1] and plain[1]["made"] == 3 * 6
+    assert plain[1]["streamed"] == (3 * 6 if stream else 0)
+    for p, g in zip(plain[0], got[0]):
+        np.testing.assert_array_equal(p, g)
+
+
+def test_a_route_control_installed_after_the_records_runs_plain(recs):
+    """Route controls hook the MoE gate (moe_experts._hook_target). Route
+    replay has no weights adapter on Hy4-flash's gate, so the route
+    recorder stands in: installed once records replay, the calls run plain
+    and the recorder sees every MoE layer; cleared, the records replay
+    again."""
+    from gmlx.stream import moe_routes
+
+    ids = _ids(7, 41)
+
+    def run(on: bool):
+        model = _model()
+        recs.on(on)
+        cache = _start(model, ids, 20)
+        logits = [_step(model, cache, ids, a, 3) for a in (20, 23, 26)]
+        replayed = recs.STATS["replayed"]
+        rec = moe_routes.install_moe_route_record(model)
+        logits += [_step(model, cache, ids, a, 3) for a in (29, 32)]
+        routes = rec.take()
+        assert recs.STATS["replayed"] == replayed
+        moe_routes.clear_moe_route_controls(model)
+        logits += [_step(model, cache, ids, a, 3) for a in (35, 38)]
+        return logits, routes, rec.layers
+
+    plain, plain_routes, layers = run(False)
+    recorded = recs.STATS["recorded"]
+    got, routes, _ = run(True)
+    assert recs.STATS["recorded"] > recorded == 0
+    assert recs.STATS["replayed"] > 0
+    assert layers and routes.shape[:3] == (len(layers), 1, 2 * 3)
+    np.testing.assert_array_equal(routes, plain_routes)
+    for p, g in zip(plain, got):
+        np.testing.assert_array_equal(p, g)
+
+
+def test_a_record_kq_refuses_at_its_first_replay_is_built_plain_after(
+        recs, monkeypatch):
+    """kq learns a record's Metal calls at its first replay and may refuse
+    them there. That segment is released and built plain from then on;
+    the others replay. ``stats`` counts kq's pool, which every record
+    reports, once."""
+    import mlx_kquant as kq
+
+    monkeypatch.setattr(records, "DIRECT_ONLY", [True])
+    real = kq.fused_direct_info
+    victim: list = []
+
+    def info(handle):
+        d = dict(real(handle))
+        if handle in victim and d.get("state") == "replay":
+            d.update(state="refused", reason="a primitive ended the encoder")
+        return d
+
+    monkeypatch.setattr(kq, "fused_direct_info", info)
+    model = _model()
+    ids = _ids(8, 38)
+    recs.on(False)
+    plain = _decode(model, ids, 20, 3)
+    recs.on(True)
+    cache = _start(model, ids, 20)
+    got = [_step(model, cache, ids, a, 3) for a in (20, 23)]
+    segs = _segs(model, 3)
+    made = {k: v for k, v in segs.items() if isinstance(v, tuple)}
+    if len(made) < 2:
+        pytest.skip("kq replays too few of the test model's records")
+    name = sorted(made)[0]
+    victim.append(made[name][0])
+    got += [_step(model, cache, ids, a, 3) for a in (26, 29, 32, 35)]
+    assert segs[name] == "built"
+    assert recs._HELD[0] == len(made) - 1
+    assert recs.STATS["replayed"] == 1 + 4 * (len(made) - 1)
+    st = recs.stats(model.model)
+    assert st["records"] == len(made) - 1
+    assert st["states"] == {"replay": len(made) - 1}
+    live = next(v[0] for v in segs.values() if isinstance(v, tuple))
+    assert st["pool_bytes"] == real(live)["pool_bytes"] > 0
+    assert st["replays"] > 0 and "plain_runs" in st and "opened" in st
+    for p, g in zip(plain[0], got):
+        np.testing.assert_array_equal(p, g)
+
+
+def test_a_replaced_weight_drops_the_records(recs):
+    """A weight replaced in place (``update``, a reload) with no
+    invalidate: the records that froze it go at the next call."""
+    ids = _ids(9, 35)
+
+    def run(on: bool):
+        model = _model()
+        recs.on(on)
+        cache = _start(model, ids, 20)
+        logits = [_step(model, cache, ids, a, 3) for a in (20, 23, 26)]
+        held = recs._HELD[0]
+        norm = model.model.layers[1].input_layernorm
+        norm.update({"weight": norm.weight * 2})
+        logits.append(_step(model, cache, ids, 29, 3))
+        dropped = recs._HELD[0]
+        logits.append(_step(model, cache, ids, 32, 3))
+        return logits, held, dropped, recs._HELD[0]
+
+    plain = run(False)
+    got = run(True)
+    assert got[1] > 0 and got[2] == 0 and got[3] == got[1]
+    for p, g in zip(plain[0], got[0]):
+        np.testing.assert_array_equal(p, g)
+
+
+def test_with_a_lora_installed_the_steps_run_plain(recs):
+    """A LoRA install drops the records; with an adapter under a layer the
+    layouts run plain, since a record would freeze the adapter's slots."""
+    from gmlx.load import adapter, modules
+
+    path = "model.layers.1.self_attn.o_proj"
+    mx.random.seed(11)
+    lm = adapter.LoraModule(
+        module_path=path, a=mx.random.normal((2, 32)).astype(mx.bfloat16),
+        b=mx.random.normal((64, 2)).astype(mx.bfloat16), rank=2, scale=0.5)
+    ids = _ids(10, 35)
+
+    def run(on: bool):
+        model = _model()
+        recs.on(on)
+        cache = _start(model, ids, 20)
+        logits = [_step(model, cache, ids, a, 3) for a in (20, 23, 26)]
+        plan = adapter.LoraAdapter(alpha=1.0, arch="hy_v4_flash",
+                                   modules={path: lm})
+        assert modules.install_lora_adapter(model, plan) == 1
+        stats = dict(recs.STATS)
+        logits += [_step(model, cache, ids, a, 3) for a in (29, 32)]
+        return logits, model, stats
+
+    plain, _, _ = run(False)
+    got, model, before = run(True)
+    assert before["replayed"] > 0
+    assert recs.STATS["replayed"] == before["replayed"]
+    assert recs.STATS["recorded"] == before["recorded"]
+    assert recs._HELD[0] == 0 and _segs(model, 3) == "plain"
+    for p, g in zip(plain, got):
+        np.testing.assert_array_equal(p, g)
+
+
+def test_a_weight_swap_inside_a_call_frees_the_records_at_once(
+        recs, monkeypatch):
+    """Streamed experts swap a layer's weights inside its call
+    (feeder_common.swapped_weights), here in the call that records: the
+    records go at once, none is made after the swap, and the calls after
+    run plain."""
+    from gmlx.stream.feeder_common import swapped_weights
+
+    # The swap blocks the other recorded models of the process too.
+    ink = sys.modules.get("gmlx.models.inkling2.records")
+    if ink is not None:
+        monkeypatch.setattr(ink, "_BLOCKED", [False])
+    q4 = sys.modules.get("gmlx.models.qwen4_exp.model")
+    if q4 is not None:
+        monkeypatch.setattr(q4, "_VERIFY_BLOCKED", True)
+    ids = _ids(12, 35)
+    seen = []
+
+    def swap(i, h):
+        if i == 3:
+            seen.append(recs.STATS["recorded"])
+            with swapped_weights({}, {}):
+                seen.append(recs._HELD[0])
+        return h
+
+    def run(on: bool):
+        model = _model()
+        recs.on(on)
+        cache = _start(model, ids, 20)
+        logits = [_step(model, cache, ids, 20, 3)]
+        hm._VERIFY_LAYER_HOOK = swap
+        logits.append(_step(model, cache, ids, 23, 3))
+        hm._VERIFY_LAYER_HOOK = None
+        logits += [_step(model, cache, ids, a, 3) for a in (26, 29, 32)]
+        return logits, model
+
+    plain, _ = run(False)
+    recs._BLOCKED[0] = False
+    seen.clear()
+    got, model = run(True)
+    made, held = seen
+    assert made > 0 and held == 0
+    assert recs.STATS["recorded"] == made and recs.STATS["replayed"] == 0
+    assert recs._HELD[0] == 0 and "_hy4_records" not in vars(model.model)
+    for p, g in zip(plain, got):
+        np.testing.assert_array_equal(p, g)
