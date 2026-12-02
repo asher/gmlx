@@ -177,11 +177,14 @@ def recurrent_state_bytes(c) -> float | None:
 class LayerGeometry:
     """One cache-stack entry: a growing KV region (capped at ``window``
     rows when it rotates), a fixed recurrent state, and the bytes per
-    token of the pools that grow to the full depth beside it."""
+    token of the pools that grow to the full depth beside it. ``elems``
+    is the K and V elements per token of a layer sized apart from the
+    model's other layers, 0 for the model-wide size."""
     attn: bool = True
     window: int | None = None
     state: float = 0.0
     pool: float = 0.0
+    elems: int = 0
 
 
 _POOL_BYTES = 2     # pooled rows are priced fp16, the unpacked bound
@@ -286,9 +289,52 @@ def pool_bytes_per_token(c, layers):
     return out
 
 
+def _first_kv_shared(c, layers):
+    """The first layer that reads another layer's KV (gemma3n, gemma4),
+    or None. The model builds caches only below it."""
+    shared = _get(c, "num_kv_shared_layers")
+    if isinstance(shared, int) and 0 < shared < layers:
+        return layers - shared
+    return None
+
+
+def _layer_kv_elems(c, layers):
+    """Per config layer, the K and V elements one token adds, for a family
+    that sizes its full-attention layers apart: gemma4 runs them at
+    ``global_head_dim``, with ``num_global_key_value_heads`` under
+    ``attention_k_eq_v``, and DiffusionGemma always at both. None when
+    every layer has one size."""
+    wide_dim = _get(c, "global_head_dim")
+    types = _get(c, "layer_types")
+    if not (isinstance(wide_dim, int) and wide_dim > 0
+            and isinstance(types, (list, tuple)) and len(types) == layers):
+        return None
+    heads = _get(c, "num_key_value_heads") or _get(c, "num_attention_heads")
+    dim = _get(c, "head_dim")
+    if not (isinstance(heads, int) and heads > 0
+            and isinstance(dim, int) and dim > 0):
+        return None
+    wide_heads = _get(c, "num_global_key_value_heads")
+    always = str(_get(c, "model_type") or "").startswith("diffusion_gemma")
+    if not ((always or _get(c, "attention_k_eq_v"))
+            and isinstance(wide_heads, int) and wide_heads > 0):
+        wide_heads = heads
+    return [2 * wide_heads * wide_dim if t == "full_attention"
+            else 2 * heads * dim for t in types]
+
+
 def _config_kinds(c, layers):
     """Per config layer: ``kv``, ``state``, ``both``, or None for a block
-    that owns no cache. Read from the family's layout key; a layer type
+    that owns no cache (a KV-shared layer among them)."""
+    kinds = _layout_kinds(c, layers)
+    first = _first_kv_shared(c, layers)
+    if first is not None:
+        kinds = kinds[:first] + [None] * (layers - first)
+    return kinds
+
+
+def _layout_kinds(c, layers):
+    """``_config_kinds`` read from the family's layout key; a layer type
     this cannot name counts as growing KV."""
     types = _get(c, "layer_types")
     if isinstance(types, (list, tuple)) and len(types) == layers:
@@ -333,17 +379,20 @@ def config_geometry(c):
     windows = _layer_windows(c, layers)
     state = recurrent_state_bytes(c)
     pools = pool_bytes_per_token(c, layers)
+    elems = _layer_kv_elems(c, layers) or [0] * layers
     geo = []
     for i, kind in enumerate(kinds):
         if kind is None:
             continue
         if kind == "kv" or state is None:
             pool = pools[i] if kind != "state" else 0.0
-            geo.append(LayerGeometry(True, windows[i], pool=pool))
+            geo.append(LayerGeometry(True, windows[i], pool=pool,
+                                     elems=elems[i]))
         elif kind == "state":
             geo.append(LayerGeometry(False, None, state))
         else:
-            geo.append(LayerGeometry(True, windows[i], state, pools[i]))
+            geo.append(LayerGeometry(True, windows[i], state, pools[i],
+                                     elems[i]))
     return geo
 
 
@@ -378,6 +427,15 @@ def stack_geometry(model, stack):
     real = len(stack) - sum(exempt)
     pools = (pool_bytes_per_token(cfg, layers) if layers == real
              else [0.0] * real)
+    # Layers sized apart map onto the stack through the layers that own a
+    # cache; a stack that does not line up is priced at the widest layer.
+    sized = _layer_kv_elems(cfg, layers) if isinstance(layers, int) else None
+    elems = [0] * real
+    if sized:
+        owners = [j for j, k in enumerate(_config_kinds(cfg, layers))
+                  if k is not None]
+        elems = ([sized[j] for j in owners] if len(owners) == real
+                 else [max(sized)] * real)
     geo = []
     i = -1
     for c, side in zip(stack, exempt):
@@ -417,7 +475,7 @@ def stack_geometry(model, stack):
             geo.append(LayerGeometry(False, None, state))
         else:
             geo.append(LayerGeometry(True, window, state if has_state else 0.0,
-                                     pool))
+                                     pool, elems[i]))
     return geo
 
 
@@ -477,14 +535,15 @@ def kv_layer_costs(model, bytes_per_elem: float = 2.0, per_layer_bpe=None,
             step = per_layer_steps[i] if per_layer_steps is not None else 0
             if w is None and step:
                 w = StepTokens(step)
-            costs.append((w, elems * bpe(i)))
+            costs.append((w, (g.elems or elems) * bpe(i)))
         if g.state:
             costs.append((FixedRows(1), float(g.state)))
         if g.pool:
             costs.append((None, float(g.pool)))
-    for regions in per_layer_regions or ():
+    for i, regions in enumerate(per_layer_regions or ()):
         for rows, region_bpe in regions:
-            costs.append((FixedRows(rows), elems * region_bpe))
+            costs.append((FixedRows(rows),
+                          (geometry[i].elems or elems) * region_bpe))
     return costs
 
 

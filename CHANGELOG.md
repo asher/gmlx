@@ -72,6 +72,8 @@ adhere to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   the model ran on an empty clip.
 - A GGUF whose header holds a value of the wrong type no longer hides every
   model a `discover` folder holds; the scan skips that file and names it.
+- Gemma 4 and Gemma 3n prompts are priced at the memory their cache holds. Long
+  prompts on Gemma 4 12B, 26B and 31B are no longer refused on a Mac with room.
 
 ## [0.5.8] - 2026-11-25
 

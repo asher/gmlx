@@ -800,3 +800,102 @@ def test_qwen4exp_prices_the_indexer_and_block_keys_it_holds():
     assert growing(mp.kv_layer_costs(model)) == per_token
     geometry = mp.stack_geometry(model, stack)
     assert growing(mp.kv_layer_costs(model, geometry=geometry)) == per_token
+
+
+def _gemma4(**over):
+    """A tiny owned Gemma 4 text model in bf16: sliding layers at head_dim
+    16, full layers at global_head_dim 32, the last two layers KV-shared."""
+    import mlx.core as mx
+    from gmlx.models.gemma4 import text
+
+    cfg = dict(model_type="gemma4_text", hidden_size=32, num_hidden_layers=6,
+               intermediate_size=64, num_attention_heads=4, head_dim=16,
+               global_head_dim=32, num_key_value_heads=2, vocab_size=64,
+               vocab_size_per_layer_input=64, hidden_size_per_layer_input=0,
+               num_kv_shared_layers=2, sliding_window=8,
+               sliding_window_pattern=3)
+    cfg.update(over)
+    mx.random.seed(0)
+    model = text.Model(text.ModelArgs.from_dict(cfg))
+    model.set_dtype(mx.bfloat16)
+    mx.eval(model.parameters())
+    return model
+
+
+@pytest.mark.parametrize("over", [
+    {},
+    {"num_kv_shared_layers": 0, "num_key_value_heads": 4,
+     "attention_k_eq_v": True, "num_global_key_value_heads": 1},
+], ids=["kv-shared", "k-eq-v"])
+def test_gemma4_is_priced_at_the_cache_it_builds(over):
+    """Gemma 4 runs its full-attention layers at global_head_dim, at the
+    global KV head count under attention_k_eq_v, and builds no cache for
+    its KV-shared layers. Priced from the config or from the built stack,
+    a prompt costs the bytes its cache holds after it."""
+    import mlx.core as mx
+
+    model = _gemma4(**over)
+    cache = model.make_cache()
+    tokens = 40
+    ids = mx.arange(1, tokens + 1)[None] % 64
+    model(ids[:, :-1], cache=cache)
+    model(ids[:, -1:], cache=cache)
+    held = sum(a.nbytes for c in cache for a in c.state)
+    for geometry in (None, mp.stack_geometry(model, model.make_cache())):
+        costs = mp.kv_layer_costs(model, 2.0, geometry=geometry)
+        assert mp.prompt_kv_bytes(costs, tokens) == held
+
+
+def test_diffusion_gemma_is_priced_at_the_cache_it_builds():
+    """DiffusionGemma's full layers run at the global KV head count whether
+    or not its config keeps attention_k_eq_v."""
+    import mlx.core as mx
+    from gmlx._vendor.mlx_vlm.models.diffusion_gemma import diffusion_gemma as dg
+    from gmlx._vendor.mlx_vlm.models.diffusion_gemma.config import ModelConfig
+
+    text = dict(vocab_size=64, hidden_size=32, intermediate_size=64,
+                moe_intermediate_size=16, num_hidden_layers=6,
+                num_attention_heads=4, num_key_value_heads=4,
+                num_global_key_value_heads=1, head_dim=16, global_head_dim=32,
+                sliding_window=8, num_experts=4, top_k_experts=2,
+                attention_k_eq_v=True, num_kv_shared_layers=0)
+    mx.random.seed(0)
+    model = dg.Model(ModelConfig.from_dict({"text_config": text}))
+    model.set_dtype(mx.bfloat16)
+    mx.eval(model.parameters())
+    cache = model.make_cache()
+    tokens = 40
+    ids = mx.arange(1, tokens + 1)[None] % 64
+    model.model.encoder(ids[:, :-1], cache=cache)
+    model.model.encoder(ids[:, -1:], cache=cache)
+    held = sum(a.nbytes for c in cache for a in c.state)
+    for geometry in (None, mp.stack_geometry(model, model.make_cache())):
+        costs = mp.kv_layer_costs(model, 2.0, geometry=geometry)
+        assert mp.prompt_kv_bytes(costs, tokens) == held
+
+
+_G4 = dict(num_hidden_layers=6, num_attention_heads=4, num_key_value_heads=2,
+           head_dim=16, global_head_dim=32, sliding_window=8,
+           num_kv_shared_layers=2,
+           layer_types=["sliding_attention", "sliding_attention",
+                        "full_attention"] * 2)
+
+
+def test_gemma4_geometry_edges():
+    """A drafter whose every layer reads the target's KV keeps its layers
+    priced; a built stack that does not line up with the config prices
+    every entry at the widest layer; a scheme's fixed rows on a full
+    layer are priced at that layer's width."""
+    from gmlx.cache.kv_cache import KVCache
+
+    drafter = _model(**dict(_G4, num_kv_shared_layers=6))
+    assert len(mp.config_geometry(drafter.config)) == 6
+    model = _model(**_G4)
+    stack = mp.stack_geometry(model, [KVCache() for _ in range(3)])
+    assert [g.elems for g in stack] == [128] * 3
+    geometry = mp.config_geometry(model.config)
+    assert [g.elems for g in geometry] == [64, 64, 128, 64]
+    costs = mp.kv_layer_costs(model, 2.0, geometry=geometry,
+                              per_layer_regions=[((4, 2.0),)] * 4)
+    assert [b for w, b in costs if isinstance(w, mp.FixedRows)] == [
+        128.0, 128.0, 256.0, 128.0]
