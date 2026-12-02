@@ -57,7 +57,9 @@ class _Gemma4Loop(LayerLoop):
     every KV-shared layer runs in the last segment. The per-layer inputs
     cross as carry, and keep_last as a role: the last KV-writing layer
     writes from every column and the layers after it run on the kept
-    ones, in the last segment, as the trunk runs them."""
+    ones, in the last segment, as the trunk runs them. That segment
+    replies at the width it was sent, the kept columns last and zeros
+    before them, and ``end`` cuts them before the norm."""
 
     trunk_order = True
     _EMBED = ("token_embd.weight", "per_layer_token_embd.weight",
@@ -183,9 +185,19 @@ class _Gemma4Loop(LayerLoop):
                                              offset=offset, window=trunk.window_size, **kept)
             shared[i] = (kvs, offset)
         if end == len(trunk.layers):
-            # The coordinator's end reads no per-layer inputs.
-            carry = {k: v for k, v in carry.items() if k != "per_layer_inputs"}
+            # The coordinator's end reads no per-layer inputs, and reads
+            # keep_last only where the columns were cut.
+            drop = {"per_layer_inputs"} | ({"keep_last"} if kept_from is None else set())
+            carry = {k: v for k, v in carry.items() if k not in drop}
+            if kept_from is not None:
+                pad = mx.zeros((h.shape[0], shift, *h.shape[2:]), h.dtype)
+                h = mx.concatenate([pad, h], axis=1)
         return h, carry
+
+    def end(self, trunk, h, carry, kw):
+        if "keep_last" in carry:
+            h = h[:, -int(kw["keep_last"]):, :]
+        return trunk.norm(h)
 
 
 class _HunyuanLoop(PlainLoop):

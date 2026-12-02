@@ -54,10 +54,13 @@ def _install(adapter, owners, bounds):
             seg = None if cache is None else cache[at[j]:at[j + 1]]
             if s:
                 h, carry = _wire(h, carry, roles)
+                sent = h.shape
             aux = adapter.local_aux(trunk, h, seg, s, e, carry)
             h, carry = adapter.layers(trunk, h, seg, s, e, aux, carry)
             mx.eval(h)
             if s:
+                # Hop.run takes only a reply of the shape it sent.
+                assert h.shape == sent, (h.shape, sent)
                 h, carry = _wire(h, carry, roles)
         return adapter.end(self, h, carry, kw)
 

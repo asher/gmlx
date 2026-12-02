@@ -596,23 +596,22 @@ every layer here. `Split.uninstall` gives both their classes back.
 `Hop.run` evaluates the hidden state and the carry, sends them in one
 FORWARD with the handle of the request's stand-in (a stand-in's first
 use makes its caches with one `CACHE_MAKE`), and checks the reply: one
-float hidden state of the sent shape, or of the kept columns (below),
-and only the segment's carry roles. Anything else closes the link. The
-phase of the calling thread, else prefill for more than one column, sets
-the follower's caps. The last follower returns the columns the whole
-model's trunk reaches its norm with, and `end` runs on that shape: at
-more than one row, a norm of the last columns alone is not bit for bit
-the norm of all of them, so no column is cut before it. FORWARD's `aux`
-(the last columns only) stays in the protocol, unused by the
-coordinator. A trunk that takes `keep_last` itself cuts where it
-chooses, before its norm in the Gemma 4 text trunk, so a family with
-such a trunk is split only with an adapter that cuts in that order
-(`trunk_order`); the conformance tests fail for one registered without
-it. Gemma 4's adapter takes `keep_last` in `begin` and carries it. The
-last segment, which holds the last layer that writes KV, writes the
-caches from every column and runs the layers after it on the kept
-columns, as the trunk does, and `Hop.run` on the last hop takes a reply
-of the kept columns.
+float hidden state of the sent shape and only the segment's carry roles.
+Anything else closes the link. The phase of the calling thread, else
+prefill for more than one column, sets the follower's caps. The last
+follower returns every column, and `end` runs on the shape the whole
+model's trunk runs it on: at more than one row, a norm of the last
+columns alone is not bit for bit the norm of all of them, so no column
+is cut before it. FORWARD's `aux` (the last columns only) stays in the
+protocol, unused by the coordinator. A trunk that takes `keep_last`
+itself cuts where it chooses, before its norm in the Gemma 4 text trunk,
+so a family with such a trunk is split only with an adapter that cuts in
+that order (`trunk_order`); the conformance tests fail for one registered
+without it. Gemma 4's adapter takes `keep_last` in `begin` and carries
+it. The last segment, which holds the last layer that writes KV, writes
+the caches from every column and runs the layers after it on the kept
+columns, as the trunk does. Its reply keeps the sent width, the kept
+columns last and zeros before them, and `end` cuts them before the norm.
 
 A link error, a status after which the follower closes the link, and
 `E_NOT_FOUND` or `E_STALE` on a FORWARD or on a cache op on a request's

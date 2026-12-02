@@ -96,9 +96,9 @@ class SegmentAdapter:
     # adapter.
     trunk_classes: tuple[str, ...] = ()
     # True for a trunk that takes keep_last and cuts the columns itself:
-    # the split passes keep_last to ``begin``, and the last segment may
-    # return only the kept columns. Otherwise the coordinator cuts them
-    # after ``end``.
+    # the split passes keep_last to ``begin``, and the adapter cuts them
+    # where the trunk does. Otherwise the coordinator cuts them after
+    # ``end``.
     trunk_order = False
 
     def trunk_of(self, owner):

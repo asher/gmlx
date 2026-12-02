@@ -265,22 +265,6 @@ def test_a_forward_reply_that_is_not_the_segments_output_closes_the_link(what):
     assert out.shape == h.shape and carry == {} and ok.broken is None
 
 
-@pytest.mark.parametrize("kept,ok", [(1, True), (0, False), (2, False)])
-def test_a_reply_of_the_last_columns_stands_only_for_the_count_kept(kept, ok):
-    """The last segment of a trunk that cuts its own columns returns the
-    kept ones; any other width closes the link."""
-    h = mx.zeros((2, 3, 8), mx.float16)
-    link = _Reply([P.Tensor.from_mx(h[:, -1:], P.ROLE_HIDDEN)])
-    seg = hop.Hop(link, 1, 2, 4)
-    if ok:
-        out, _ = seg.run(h, {}, None, kept=kept)
-        assert out.shape == (2, 1, 8) and seg.broken is None
-        return
-    with pytest.raises(ClusterProtocolError):
-        seg.run(h, {}, None, kept=kept)
-    assert link.closed_with
-
-
 def test_a_forward_reply_carries_token_ids_and_a_mask_of_its_roles():
     """A wide-residual family's carry holds integers and bools; a byte
     tensor is no carry."""

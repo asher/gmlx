@@ -12,9 +12,10 @@ whole model's forward, and leaves its ``__call__`` untouched:
   module and name, so the engine's probes of the trunk read as before.
   The last follower returns every column and ``end`` runs on the shape the
   whole model's trunk runs it on: a norm of fewer columns is not bit for
-  bit the same at more than one row, so no column is cut before it. Under
-  an adapter in the trunk's order (``trunk_order``) the last follower may
-  return only the ``keep_last`` columns, where the trunk cuts them.
+  bit the same at more than one row, so no column is cut before it. An
+  adapter in the trunk's order (``trunk_order``) cuts the ``keep_last``
+  columns where the trunk does, and its last segment still replies at
+  the width it was sent.
 - The model's class becomes a subclass whose ``make_cache`` gives the local
   layers' caches and one ``RemoteSegmentCache`` per remote segment, and
   whose ``fused_greedy_decode``, where the model has one, is None, as that
@@ -85,7 +86,6 @@ class Split:
         aux = adapter.local_aux(trunk, h, local, 0, c, carry)
         h, carry = adapter.layers(trunk, h, local, 0, c, aux, carry)
         phase = _phase(h)
-        kept = int(kw.get("keep_last") or 0) if adapter.trunk_order else 0
         for hop, rc in zip(self.hops, remote):
             if rc is not None:
                 if not isinstance(rc, RemoteSegmentCache):
@@ -97,7 +97,7 @@ class Split:
                     raise ValueError(f"a cache of another segment for layers "
                                      f"{hop.start}-{hop.end}")
             h, carry = hop.run(h, carry, rc, carry_roles=self.spec.carry_roles,
-                               phase=phase, kept=kept if hop is self.hops[-1] else 0)
+                               phase=phase)
         return adapter.end(trunk, h, carry, kw)
 
     def make_cache(self) -> list:
