@@ -29,12 +29,15 @@ def test_the_runs_cache_folder_is_gone_after_a_writer_left_for_the_exit(tmp_path
     """A test may leave a writer that runs at exit, as the chat's prompt
     history does. The run's own cache folder goes after it, so a run
     leaves none behind. Runs a fresh pytest process with the suite's
-    conftest as its plugin."""
+    conftest as its plugin, on the gmlx this run imported."""
+    import gmlx
+
     (tmp_path / "test_inner.py").write_text(_EXIT_WRITER)
     seen = tmp_path / "seen"
     env = {k: v for k, v in os.environ.items() if not k.startswith("PYTEST_")}
-    env["PYTHONPATH"] = os.pathsep.join(
-        p for p in (str(_TESTS), os.environ.get("PYTHONPATH")) if p)
+    env["PYTHONPATH"] = os.pathsep.join(p for p in (
+        str(_TESTS), str(Path(gmlx.__file__).resolve().parent.parent),
+        os.environ.get("PYTHONPATH")) if p)
     env["GMLX_TEST_SEEN"] = str(seen)
     r = subprocess.run(
         [sys.executable, "-m", "pytest", "-q", "-p", "no:cacheprovider",
