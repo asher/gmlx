@@ -170,9 +170,10 @@ that discovery gives, as copying it by hand does. A projector or
 drafter for a model whose load finds none yet is taken, so a model and
 then its projector can be pushed in that order. A file whose header
 the other Mac cannot read is refused too, and so is a push while a
-folder or a file in the other Mac's model folders cannot be read; fix
-or remove it there and send the same file again, which resumes the
-copy received.
+folder or a file in the other Mac's model folders that could hold a
+model cannot be read; fix or remove it there and send the same file
+again, which resumes the copy received. A folder the system keeps from
+every app, such as a volume's Spotlight index, never refuses a push.
 `--verify-only` says
 whether the other Mac holds the GGUF and whether its disk has room for
 it, and sends

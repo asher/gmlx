@@ -519,8 +519,11 @@ and a start with `--models-dir` keep), is scanned with
 `discovered_models` as it is and again with the first file listed under
 its name and read from its part (`scan_dirs(extra=...)`): the header,
 and the weights the image pairing reads, every shard of a split DiT.
-Both scans print nothing (`discovery.quiet`). For each id the files its
-load opens are found by the functions the load finds them with
+Both scans print nothing (`discovery.quiet`). Each chat model the config
+names counts as well, with or without discover, its paths and options
+resolved as serve resolves them (`push._named_files`, `resolve_model`);
+one whose file is not there loads nothing and is left out. For each id
+the files its load opens are found by the functions the load finds them with
 (`push._load_files`): the model; its mmproj, or the speech encoder
 serve pairs (`find_speech_encoder`); its drafter, the one named or,
 when it drafts, the one its load finds (`discovery.companion_drafter`,
@@ -537,11 +540,19 @@ id and that file. A file for which the load finds nothing now is no
 swap, so a projector or drafter pushed after its model is taken. An id
 renamed or gone is taken, as copying the file by hand does it. Both
 passes run under `discovery.recording`, which collects each OSError the
-scans and searches meet and skip: a discover root gone or unreadable, a
-folder `os.walk` cannot list, a file or a link to nothing whose header
-cannot be read. Any one refuses the push, naming the path from its
-discover root (`Receiver._shown`), while a scan without the recording
-skips them as before. A scan that raises refuses the push, naming the
+scans and searches meet and skip on an entry that could hold a model
+they find once it reads: a discover root gone or unreadable, a folder
+of this user's that its mode keeps out, a file or a link to nothing
+whose header cannot be read. Any one refuses the push, naming the path
+from its discover root, a link by its own name and a root by its whole
+path (`Receiver._shown`), while a scan without the recording skips them
+as before. An entry that never can hold one is not collected: a folder
+whose name ends in `.gguf`, which a flat scan reads as a file and skips
+(EISDIR) and a recursive one walks, and a folder other than a root that
+this user can never list (`discovery._unlisted`): one the system keeps
+from every process whatever its mode (EPERM, as a volume's
+`.Spotlight-V100`), or one another user owns whose mode keeps this one
+out (EACCES). A scan that raises refuses the push, naming the
 error with each path cut to its file name, and so does a pushed header
 that does not classify or that the memory free cannot hold
 (`classify_gguf(strict=True)`), which a scan without the part skips.

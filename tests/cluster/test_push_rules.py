@@ -846,19 +846,63 @@ def test_a_push_never_changes_a_file_the_load_of_a_model_id_finds(pushing, part)
         f"{name}.part"))
 
 
-_UNREAD = {"a model folder it cannot read": ("m2", "Permission denied"),
+@pytest.mark.parametrize("discover", [True, False], ids=["discovering", "no discover"])
+@pytest.mark.parametrize("part", ["drafter", "speech companion"])
+def test_a_push_never_changes_a_file_the_load_of_a_named_model_finds(pushing, part, discover):
+    """DeepSeek V4 named in the config to draft, with no drafter named, and
+    Granite Switch named in the config: their loads take the companions
+    beside them as a discovered model's do, on a server that discovers
+    and on one that does not. A second one pushed beside the model would
+    be taken in its place: the push is refused with the file the load
+    takes now."""
+    from gmlx.config import DiscoverSpec, ModelCfg, ServerCfg
+    from gmlx.load import discovery
+
+    p = pushing
+    p.folder.mkdir()
+    if part == "drafter":
+        mid, target = "ds4", _ds4(p.folder / "DeepSeek-V4-Flash-Q4_K_M.gguf")
+        there = _dspark(p.folder / "MTP" / "DeepSeek-V4-Flash-DSpark-Q8_0.gguf", 1)
+        src = _dspark(p.src / "DeepSeek-V4-Flash-DSpark-BF16.gguf", 2)
+        named = ModelCfg(id=mid, path=target, speculative=True)
+    else:
+        mid = "granite"
+        target = _headed(p.folder / "Granite-Switch-Q4_K_M.gguf", "graniteswitch",
+                         {"graniteswitch.embedding_length": 64})
+        there = _headed(p.folder / "granite-speech-ctc-Q8_0.gguf", "granite-speech5-ctc", seed=1)
+        src = _headed(p.src / "granite-speech-ctc-BF16.gguf", "granite-speech5-ctc", seed=2)
+        named = ModelCfg(id=mid, path=target)
+    cfg = ServerCfg(model_dirs=[str(p.folder)], models={mid: named},
+                    discover=[DiscoverSpec()] if discover else [])
+    with discovery.quiet():
+        discovery.merge_discovered(cfg)
+    push.Receiver(p.b.listener, str(p.folder), 0, model_dirs=cfg.model_dirs, config=cfg)
+    name = os.path.basename(src)
+    with pytest.raises(ClusterRemoteError) as e:
+        _send(p, src)
+    assert (e.value.status, e.value.message) == (Status.E_REFUSED, (
+        f"beta: {name} would change the {part} of the model id {mid} on beta, which is "
+        f"{tilde(os.path.realpath(there))} now, at the next reload or restart; {_STAYS}"
+        f"{name}.part"))
+    assert not (p.folder / name).exists()
+
+
+# What each state names: from its model folder, or a model folder whole.
+_UNREAD = {"a model folder it cannot read": (None, "Permission denied"),
            "a subfolder it cannot read": ("m2/sub", "Permission denied"),
            "a file it cannot read": ("m2/Bar-Q8_0.gguf", "Permission denied"),
            "a link to nothing": ("m2/Gone-Q8_0.gguf", "No such file or directory"),
-           "a model folder gone": ("m2", "No such file or directory")}
+           "a model folder gone": (None, "No such file or directory"),
+           "a model folder the system keeps": (None, "Operation not permitted")}
 
 
 @pytest.mark.parametrize("state", list(_UNREAD))
 def test_a_scan_that_cannot_read_a_folder_or_a_file_refuses_the_push_until_fixed(
-        pushing, tmp_path, state):
+        pushing, tmp_path, monkeypatch, state):
     """The discover scans skip what they cannot read, the server's own as
     ever, so a push cannot tell which ids it would change: it is refused
-    naming what was not read, from its model folder. Fixed, the same push
+    naming what was not read, from its model folder, a link by its own
+    name and a model folder by its whole path. Fixed, the same push
     resumes the copy kept and lands."""
     from gmlx.config import DiscoverSpec, ServerCfg
     from gmlx.load import discovery
@@ -880,7 +924,18 @@ def test_a_scan_that_cannot_read_a_folder_or_a_file_refuses_the_push_until_fixed
         mode = shut.stat().st_mode
         shut.chmod(0)
     elif state == "a link to nothing":
-        os.symlink(tmp_path / "nowhere.gguf", m2 / "Gone-Q8_0.gguf")
+        os.symlink(m2 / "nowhere.gguf", m2 / "Gone-Q8_0.gguf")
+    elif state == "a model folder the system keeps":
+        # As the privacy settings keep a volume the server was not let read.
+        import errno
+
+        scandir = os.scandir
+
+        def guarded(path="."):
+            if os.fspath(path) == str(m2):
+                raise PermissionError(errno.EPERM, "Operation not permitted", os.fspath(path))
+            return scandir(path)
+        monkeypatch.setattr(os, "scandir", guarded)
     else:
         os.rename(m2, tmp_path / "m2-moved")
     try:
@@ -895,16 +950,75 @@ def test_a_scan_that_cannot_read_a_folder_or_a_file_refuses_the_push_until_fixed
             shut.chmod(mode)
         elif state == "a link to nothing":
             os.unlink(m2 / "Gone-Q8_0.gguf")
+        elif state == "a model folder the system keeps":
+            monkeypatch.undo()
         else:
             os.rename(tmp_path / "m2-moved", m2)
     assert (e.value.status, e.value.message) == (Status.E_REFUSED, (
-        f"beta: the discover scan on beta with Foo-Q4_K_M.gguf in place cannot read {where} "
-        f"({why}): fix or remove it and send Foo-Q4_K_M.gguf again, which resumes the copy "
-        "kept in Foo-Q4_K_M.gguf.part"))
+        f"beta: the discover scan on beta with Foo-Q4_K_M.gguf in place cannot read "
+        f"{where or tilde(str(m2))} ({why}): fix or remove it and send Foo-Q4_K_M.gguf again, "
+        "which resumes the copy kept in Foo-Q4_K_M.gguf.part"))
     assert {m.id for m in skipped} <= ids
     got = _send(p, src)
     assert (got["sent"], got["resumed"]) == (0, os.path.getsize(src))
     assert (p.folder / "Foo-Q4_K_M.gguf").read_bytes() == Path(src).read_bytes()
+
+
+@pytest.mark.parametrize("state", ["a folder named like a GGUF", "a folder the system keeps",
+                                   "a folder another user keeps"])
+def test_a_folder_that_can_never_hold_a_model_found_never_refuses_a_push(
+        pushing, tmp_path, monkeypatch, state):
+    """A pull folder whose name ends in .gguf beside the models, which a
+    flat scan reads as a file and skips and a recursive one walks; a
+    folder the system keeps from every app whatever its mode, as a
+    volume's Spotlight index; and a folder another user owns whose mode
+    keeps this one out, which only its owner can open: no scan of this
+    server ever finds a model in one, so a push beside it is taken, and
+    the scans skip it as before."""
+    import errno
+
+    from gmlx.config import DiscoverSpec, ServerCfg
+    from gmlx.load import discovery
+
+    p = pushing
+    m2 = tmp_path / "m2"
+    p.folder.mkdir()
+    _gguf(p.folder / "Foo-Q4_K_M.gguf", 1)
+    flat = state == "a folder named like a GGUF"
+    if flat:
+        _gguf(p.folder / "org__Repo-27B-Q4_0.gguf" / "Repo-27B-Q4_0.gguf", 2)
+    kept = m2 / (".Spotlight-V100" if state == "a folder the system keeps" else "other")
+    _gguf(kept / "Baz-Q8_0.gguf", 3)
+    mode = kept.stat().st_mode
+    if state == "a folder the system keeps":
+        scandir = os.scandir
+
+        def guarded(path="."):
+            if os.fspath(path) == str(kept):
+                raise PermissionError(errno.EPERM, "Operation not permitted", os.fspath(path))
+            return scandir(path)
+        monkeypatch.setattr(os, "scandir", guarded)
+    elif state == "a folder another user keeps":
+        kept.chmod(0)
+        owner = kept.stat().st_uid
+        monkeypatch.setattr(os, "geteuid", lambda: owner + 1)
+    try:
+        if state == "a folder another user keeps" and os.access(kept, os.R_OK):
+            pytest.skip("a user who reads every folder")
+        cfg = ServerCfg(model_dirs=[str(p.folder), str(m2)],
+                        discover=[DiscoverSpec(recursive=not flat)])
+        with discovery.quiet():
+            discovery.merge_discovered(cfg)
+        ids = set(cfg.models)
+        push.Receiver(p.b.listener, str(p.folder), 0, model_dirs=cfg.model_dirs, config=cfg)
+        got = _send(p, _gguf(p.src / "Bar-Q8_0.gguf", 9))
+        with discovery.quiet():
+            again = discovery.discovered_models(discovery.before_discovery(cfg), images=[])
+    finally:
+        kept.chmod(mode)
+    assert got["sent"] == os.path.getsize(p.src / "Bar-Q8_0.gguf")
+    assert (p.folder / "Bar-Q8_0.gguf").is_file()
+    assert "baz-q8" not in ids and {m.id for m in again} == ids | {"bar-q8"}
 
 
 @pytest.mark.parametrize("rule", ["model id", "bare path"])

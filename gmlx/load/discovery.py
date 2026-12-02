@@ -92,8 +92,13 @@ def as_if(extra: dict):
 def recording():
     """Yield a list that receives ``(path, OSError)`` for each error that
     the scans and companion searches run in this block, on this thread,
-    meet in a folder or a file they list, which they skip as ever. A
-    search that looks into a folder that is not there meets none."""
+    meet in a folder or a file they list, which they skip as ever: each
+    entry that could hold a model they find once it reads. An entry that
+    never can is not recorded: a folder where a GGUF file is read, which
+    no scan or search reads as one (a flat scan never lists what is in
+    it, a recursive one walks it), and a folder other than a scan's root
+    that this user can never list (:func:`_unlisted`). A search that
+    looks into a folder that is not there meets none."""
     met: list = []
     token = _MET.set(met)
     try:
@@ -104,19 +109,39 @@ def recording():
 
 def _met(path, e: OSError) -> None:
     met = _MET.get()
-    if met is not None:
+    if met is not None and e.errno != errno.EISDIR:
         met.append((os.fspath(path), e))
+
+
+def _unlisted(folder, e: OSError) -> None:
+    """Record that ``folder`` cannot be listed (``recording``), unless this
+    user can never list it, so that no scan or search of the server ever
+    finds a model in it: the system keeps it from every process of the
+    user whatever its mode (EPERM: a volume's Spotlight index, a folder
+    the privacy settings guard), or another user owns it and its mode
+    keeps this one out (EACCES), which only its owner can change. A
+    folder of this user's that its mode keeps out is recorded, as chmod
+    opens it."""
+    if e.errno == errno.EPERM:
+        return
+    if e.errno == errno.EACCES:
+        try:
+            if os.stat(folder).st_uid != os.geteuid():
+                return
+        except OSError:
+            pass
+    _met(folder, e)
 
 
 def _names(folder: str, *, looked: bool = True) -> list[str] | None:
     """The sorted names in ``folder``, with those ``as_if`` lists there, or
-    None when it cannot be read. The error is recorded (``recording``),
+    None when it cannot be read. The error is recorded (:func:`_unlisted`),
     unless the folder is not there and a search only ``looked`` into it."""
     try:
         names = os.listdir(folder)
     except OSError as e:
         if not (looked and e.errno in (errno.ENOENT, errno.ENOTDIR)):
-            _met(folder, e)
+            _unlisted(folder, e)
         names = None
     extra = _AS_IF.get()
     if extra:
@@ -1041,7 +1066,14 @@ def _iter_gguf_files(root: str, recursive: bool, extra=None, heads=None):
         return
     found = []
     if recursive:
-        for dirpath, dirs, files in os.walk(root, onerror=lambda e: _met(e.filename, e)):
+        def unlisted(e: OSError) -> None:
+            # The root is a model folder the config names, so it always counts.
+            if os.path.abspath(e.filename) == root:
+                _met(root, e)
+            else:
+                _unlisted(e.filename, e)
+
+        for dirpath, dirs, files in os.walk(root, onerror=unlisted):
             # A video pull's staging folders hold unchecked downloads.
             dirs[:] = [d for d in dirs if not d.startswith(".gmlx-pull-")]
             found += [os.path.join(dirpath, f) for f in files]
