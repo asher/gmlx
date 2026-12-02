@@ -884,6 +884,7 @@ _MSA_CASES = {"another sidecar": ((1, False), (2, False)),
               "a sidecar on the coordinator alone": ((1, False), (None, False)),
               "a sidecar on this Mac alone": ((None, False), (1, False)),
               "dense on the coordinator alone": ((1, True), (1, False)),
+              "dense on the coordinator alone, no sidecar": ((None, True), (None, False)),
               "the same sidecar": ((1, False), (1, False)),
               "dense on both": ((1, True), (2, True))}
 
