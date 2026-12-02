@@ -74,8 +74,11 @@ size cap. beside_cap_mb prices that transient at BESIDE_TRANSIENT_PER_CAP
 times the cap and halves the cap, down to BESIDE_FLOOR_MB, until it fits
 half this Mac's free working set less the score transient cap. When none
 fits, the prefill takes its own prefill caps. It reads this Mac's headroom,
-never a split's floor: the caps size the buffers of a thread here, and the
-thread of a segment on a follower prices its own Mac's room.
+never a split's floor, for the score transient cap too: the caps size the
+buffers of a thread here, and the thread of a segment on a follower prices
+its own Mac's room. Under the wired cap, where the headroom counts MLX's
+buffer cache as used, the pricing reads the cache as room: a step's
+transient goes back to it, and the next step reuses those buffers.
 
 Knobs:
     GMLX_PREFILL_DECAY=0        kill switch, both terms (default on)
@@ -559,12 +562,14 @@ def cap_follows_headroom() -> bool:
             and _NOTED_CACHE_LIMIT is not None)
 
 
-def _body_cap_bytes() -> float:
+def _body_cap_bytes(room: float | None = None) -> float:
     """Body transient cap. Env keeps absolute authority; with
     GMLX_PREFILL_HEADROOM_CAP=1 AND a noted cache limit, the legacy 5% cap is
     raised to min(half the live free working set, the cache limit) -- big
     boxes stop over-decaying, held transients stay recyclable. Without both
-    conditions (or on probe failure) the legacy cap is returned unchanged."""
+    conditions (or on probe failure) the legacy cap is returned unchanged.
+    The free working set is ``room`` when given, else the prefill caps'
+    (``_prefill_room``)."""
     env = _env_cap_bytes()
     if env is not None:
         return env
@@ -572,7 +577,8 @@ def _body_cap_bytes() -> float:
     limit = _NOTED_CACHE_LIMIT
     if not cap_follows_headroom() or limit is None:
         return legacy
-    room = _prefill_room()
+    if room is None:
+        room = _prefill_room()
     if room is None:
         return legacy
     cap = max(legacy, min(_HEADROOM_FRACTION * room, limit))
@@ -1049,17 +1055,34 @@ def beside_transient_bytes(mb: int) -> float:
     return BESIDE_TRANSIENT_PER_CAP * float(mb) * (1 << 20)
 
 
+def _beside_room() -> float | None:
+    """This Mac's free working set for a prefill beside a decode: its
+    headroom, with MLX's buffer cache read as room under the wired cap,
+    where the headroom counts it as used. A step's transient goes back to
+    that cache, and the next step's reuses those buffers."""
+    from gmlx.serve.capacity import cap_applies
+
+    room = _headroom_bytes()
+    if room is None or not cap_applies():
+        return room
+    try:
+        return room + float(mx.get_cache_memory())
+    except Exception:
+        return room
+
+
 def beside_cap_mb(top: int) -> int | None:
     """The buffer size cap, in MB, of a prefill beside a decode: the
     largest of ``top`` and the powers of two under it, down to
     BESIDE_FLOOR_MB, whose transient fits half this Mac's free working set
-    less the score transient cap. None when none fits, and the prefill
-    takes its prefill caps; ``top`` when the headroom cannot be read. Read
-    at each prefill step, from this Mac's headroom alone."""
-    room = _headroom_bytes()
+    (``_beside_room``) less the score transient cap. None when none fits,
+    and the prefill takes its prefill caps; ``top`` when the headroom
+    cannot be read. Read at each prefill step, from this Mac's headroom
+    alone, the score transient cap too."""
+    room = _beside_room()
     if room is None:
         return top
-    budget = _HEADROOM_FRACTION * (room - _body_cap_bytes())
+    budget = _HEADROOM_FRACTION * (room - _body_cap_bytes(room))
     mb = top
     while beside_transient_bytes(mb) > budget:
         if mb <= BESIDE_FLOOR_MB:

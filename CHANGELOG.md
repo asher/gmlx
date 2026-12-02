@@ -31,6 +31,8 @@ adhere to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   goes to the GPU as it is built. `GMLX_SPEC_VERIFY_BOUND=0` turns it off.
 - Llama 3 class models (head dim 128, grouped-query attention) decode faster
   at long context, alone or in a batch.
+- A prompt that prefills while another model decodes takes less memory when
+  free memory is short, and that decode runs slower then.
 
 ### Fixed
 
