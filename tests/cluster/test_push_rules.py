@@ -679,9 +679,9 @@ _STAYS = "a push never makes a model id load another file, so the copy received 
 @pytest.mark.parametrize("part", ["mmproj", "drafter"])
 def test_a_push_never_changes_a_file_a_discovered_model_id_pairs_with(pushing, tmp_path, part,
                                                                       capsys):
-    """foo-q4 pairs with the mmproj, or the drafter, beside it. A pushed
-    one whose name sorts first would pair in its place: the push is
-    refused with the id and the file it pairs with now, and the scans
+    """foo-q4 pairs with the mmproj, or the drafter, beside it. A second
+    one pushed, whose name sorts first, would pair in its place: the push
+    is refused with the id and the file it pairs with now, and the scans
     that tell print nothing."""
     p = pushing
     if part == "mmproj":
@@ -705,6 +705,35 @@ def test_a_push_never_changes_a_file_a_discovered_model_id_pairs_with(pushing, t
         f"{tilde(os.path.realpath(there))} now, at the next reload or restart; {_STAYS}"
         f"{name}.part"))
     assert "[discover]" not in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("part", ["mmproj", "drafter"])
+def test_a_push_that_gives_a_model_id_its_first_mmproj_or_drafter_is_taken(pushing, part):
+    """foo-q4 has no mmproj, or no drafter, yet. One pushed after the model
+    swaps nothing: the push lands, and the next scan pairs the id with
+    it."""
+    from gmlx.config import DiscoverSpec, ServerCfg
+    from gmlx.load import discovery
+
+    p = pushing
+    if part == "mmproj":
+        _gguf(p.folder / "Foo-Q4_K_M.gguf", 1)
+        src, mid = _gguf(p.src / "mmproj-F16.gguf", 3), "foo-q4"
+    else:
+        _muse(p.folder / "Muse-Glimmer-30B-Q4_K_M.gguf")
+        src, mid = _dflash(p.src / "dflash-Muse-Glimmer-30B-Q8_0.gguf", 3), "muse-glimmer-30b-q4"
+
+    def paired(cfg):
+        m = cfg.models[mid]
+        return m.mmproj if part == "mmproj" else m.draft_gguf
+
+    assert paired(_served_by(p, [p.folder])) is None
+    assert _send(p, src)["sent"] == os.path.getsize(src)
+    landed = p.folder / os.path.basename(src)
+    assert landed.read_bytes() == Path(src).read_bytes()
+    cfg = ServerCfg(model_dirs=[str(p.folder)], discover=[DiscoverSpec()])
+    discovery.merge_discovered(cfg)
+    assert os.path.realpath(paired(cfg)) == os.path.realpath(landed)
 
 
 def test_the_scans_of_a_push_that_is_taken_print_nothing(pushing, capsys):

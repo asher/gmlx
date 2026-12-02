@@ -521,9 +521,9 @@ its name and read from its part (`scan_dirs(extra=...)`): the header,
 and the weights the image pairing reads. Both scans print nothing
 (`discovery.quiet`). An id of both scans whose model, mmproj or drafter,
 or for an image model its DiT, encoder, VAE or encoder mmproj, differs
-is refused, naming the id and what it has now, and so is one that would
-gain a file it pairs with none of now, as a projector pushed for a
-model already there. An id renamed or gone is
+from one it has now is refused, naming the id and what it has now. A
+file of a kind the id pairs with none of now is no swap, so a projector
+or drafter pushed after its model is taken. An id renamed or gone is
 taken, as copying the file by hand does it. A scan that raises refuses
 the push, naming the error with each path cut to its file name, and so
 does a pushed header that does not classify, which a scan without the

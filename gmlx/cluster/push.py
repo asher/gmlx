@@ -21,10 +21,11 @@ rules:
   what a bare path loads, as ``gmlx.config.resolve_path`` finds it over
   ``model_dirs`` and the working folder, is refused. So is one after
   which a model id the server's ``discover`` scans give now would load
-  another file or pair with another one (mmproj, drafter, encoder,
-  VAE), checked by the same scans once every byte is in, and one whose
-  scan fails, as on a header that does not classify; an id that is only
-  renamed or gone is not refused.
+  another file, or pair with another one in place of the mmproj,
+  drafter, encoder or VAE it pairs with now, checked by the same scans
+  once every byte is in, and one whose scan fails, as on a header that
+  does not classify. An id that is only renamed or gone, or that gains
+  an mmproj or drafter it has none of now, is not refused.
 - Before the first byte, the disk must hold the bytes still to come, the
   bytes the other pushes to that disk have still to come, and
   ``cluster.push_reserve_gb`` more; else the push is refused with the
@@ -668,15 +669,16 @@ class Receiver:
             f"{name} on {me} is another file in {where}, which a bare path loads; a push "
             "never changes what a bare path loads: remove or rename it there first"))
 
-    def _takeover(self, push: _Push) -> tuple[str, str, str | None] | None:
+    def _takeover(self, push: _Push) -> tuple[str, str, str] | None:
         """``(id, part, now)``: a model id the discover scans of the
         server's config give now whose files would change once the pushed
         file holds its name: ``part`` names the one that changes ("model",
         or the mmproj, drafter, encoder or VAE it pairs with) and ``now``
         what it is now. None when no id's files change; an id the scans no
-        longer give, renamed or gone, changes none. The pushed file is
-        listed under its name and read from its part, and the scans print
-        nothing."""
+        longer give, renamed or gone, changes none, and a file of a kind
+        an id pairs with none of now, as a projector pushed after its
+        model, is no change. The pushed file is listed under its name and
+        read from its part, and the scans print nothing."""
         cfg = self._config()
         if cfg is None:
             return None
@@ -702,7 +704,7 @@ class Receiver:
         then = files({first: _fd_path(push.fds[0])})
         for mid in sorted(set(now) & set(then)):
             for part, was in now[mid].items():
-                if then[mid][part] != was:
+                if was is not None and then[mid][part] != was:
                     return mid, part, was
         return None
 
@@ -735,7 +737,7 @@ class Receiver:
                 f"{tilde(now)} now, at the next reload or restart; {stays}"))
         raise PushError(Status.E_REFUSED, (
             f"{first} would change the {part} of the model id {mid} on {self.listener.name}, "
-            f"which is {tilde(now) if now else 'none'} now, at the next reload or restart; "
+            f"which is {tilde(now)} now, at the next reload or restart; "
             f"{stays}"))
 
     def _where(self, dir_fd: int, folder: str, identity: str, files: list, check: bool,
