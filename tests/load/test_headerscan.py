@@ -290,6 +290,40 @@ def test_the_shards_after_the_first_give_their_tensor_tables_only(tmp_path, monk
     assert scans[0].tensors and scans[1].skipped == {"tokenizer.ggml.tokens": 200_000}
 
 
+def _tensor_table(path, n: int) -> str:
+    """A shard of ``n`` tensor entries and no keys, as a crafted later shard
+    of a split model could hold: each 4 floats at the data's start."""
+    body = b"".join(_s(f"t{i:07d}") + struct.pack("<IQIQ", 1, 4, 0, 0) for i in range(n))
+    return _file(path, _head(0, body, n_tensors=n))
+
+
+@pytest.mark.parametrize("reader", ["shard scans", "image model view"])
+def test_the_shards_of_one_model_share_the_floor_any_scan_may_hold(tmp_path, monkeypatch,
+                                                                   reader):
+    """A split model whose three later shards each hold a tensor table
+    charged about 6 MiB, with the floor at 16 MiB and the memory free short
+    of the reserve: each shard alone reads unpriced, and the scans of the
+    model, whose results are held together, share the floor, so the last
+    shard is refused, naming what the four hold."""
+    from gmlx.image import catalog
+
+    _free(monkeypatch, -512 * MiB)
+    monkeypatch.setattr(headerscan, "_UNPRICED", 16 * MiB)
+    each = (6 * MiB) // (headerscan._TENSOR + headerscan._STR + 4 * 8 + headerscan._DIM + 16)
+    first = _mint(tmp_path / "m-00001-of-00004.gguf")
+    later = [_tensor_table(tmp_path / f"m-0000{k}-of-00004.gguf", each) for k in (2, 3, 4)]
+    for p in later:
+        assert len(scan_gguf(p, array_limit=0).tensors) == each
+    with pytest.raises(ValueError, match=(
+            r"m-00004-of-00004\.gguf: the header and the 3 read before it need at least "
+            r"16\.\d MiB of memory for their keys, values and tensor entries, 16\.0 MiB that "
+            r"any scan may hold and 0\.\d MiB past it, and 512\.0 MiB is free")):
+        if reader == "shard scans":
+            headerscan.scan_shards([first, *later])
+        else:
+            catalog._view(first, [first, *later])
+
+
 def _crafted(case: str, size: int) -> tuple[bytes, dict]:
     """A header of about ``size`` bytes in the shape ``case``, its counts
     true to the bytes it holds, and the scan arguments that read it."""

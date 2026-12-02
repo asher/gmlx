@@ -17,6 +17,8 @@ KVs come back as a plain dict, the shape the ``gguf_meta`` readers and
 
 from __future__ import annotations
 
+import contextlib
+import contextvars
 import mmap
 import os
 import struct
@@ -209,19 +211,60 @@ def _mib(n: int, up: bool) -> str:
     return f"{tenths / 10:.1f} MiB"
 
 
+class _Held:
+    """The bytes the scans of one operation hold so far, the headers they
+    read, and what they may hold: _UNPRICED until they read the memory
+    free, then _UNPRICED and the memory free less _RESERVE ((held, free)
+    at the reading in ``priced``)."""
+
+    def __init__(self):
+        self.held = 0
+        self.headers = 0
+        self.room = _UNPRICED
+        self.priced: tuple[int, int] | None = None
+
+
+# Set while the scans of one operation, whose results are held together,
+# count into one _Held (``held_together``).
+_TOGETHER: contextvars.ContextVar[_Held | None] = contextvars.ContextVar(
+    "gmlx_headerscan_together", default=None)
+
+
+@contextlib.contextmanager
+def held_together():
+    """The scans run in this block, on this thread, count what they hold
+    into one total, as the results of an operation that keeps them all,
+    the shards of one model: they share the floor any scan may hold
+    unpriced, and what they hold past it is priced once against the
+    memory free."""
+    if _TOGETHER.get() is not None:
+        yield
+        return
+    token = _TOGETHER.set(_Held())
+    try:
+        yield
+    finally:
+        _TOGETHER.reset(token)
+
+
 class _Header:
     """The bytes of one header, ``whole`` when they are the whole file, and
-    the bytes its scan holds so far."""
+    what its scan holds (``count``): its own, or that of the scans held
+    together with it."""
 
     def __init__(self, buf, path: str, whole: bool):
         self.buf, self.path, self.whole = buf, path, whole
         self.end = len(buf)
-        self.held = 0
-        # What the scan may hold: _UNPRICED until it reads the memory free,
-        # then _UNPRICED and the memory free less _RESERVE ((held, free) at
-        # the reading in ``priced``).
-        self.room = _UNPRICED
-        self.priced: tuple[int, int] | None = None
+        self.count = _TOGETHER.get() or _Held()
+        self.count.headers += 1
+
+    @property
+    def held(self) -> int:
+        return self.count.held
+
+    @property
+    def priced(self) -> tuple[int, int] | None:
+        return self.count.priced
 
     def need(self, off: int, n: int, what: str) -> None:
         if n > self.end - off:
@@ -230,30 +273,34 @@ class _Header:
                              f"the end of {where}")
 
     def hold(self, n: int) -> None:
-        """Count ``n`` more bytes held. The first time the scan holds past
-        _UNPRICED, read the memory free, once: the scan may hold _UNPRICED
-        of its own, and what it holds past that must fit in the memory free
-        less _RESERVE, however it came to hold it. No figure, no price."""
-        before = self.held
-        self.held += n
-        if self.held <= self.room:
+        """Count ``n`` more bytes held. The first time the scan, with the
+        scans held together with it, holds past _UNPRICED, read the memory
+        free, once: they may hold _UNPRICED in all, and what they hold past
+        that must fit in the memory free less _RESERVE, however they came
+        to hold it. No figure, no price."""
+        c = self.count
+        before = c.held
+        c.held += n
+        if c.held <= c.room:
             return
-        if self.priced is None:
+        if c.priced is None:
             free = _free_memory()
             if free is None:
-                self.room = float("inf")
+                c.room = float("inf")
                 return
-            self.priced = (before, free)
-            self.room = max(before, _UNPRICED) + free - _RESERVE
-            if self.held <= self.room:
+            c.priced = (before, free)
+            c.room = max(before, _UNPRICED) + free - _RESERVE
+            if c.held <= c.room:
                 return
-        free = self.priced[1]
-        floor = self.room - free + _RESERVE
+        free = c.priced[1]
+        floor = c.room - free + _RESERVE
+        what, whose = ("the header needs", "its") if c.headers == 1 else (
+            f"the header and the {c.headers - 1} read before it need", "their")
         raise ValueError(
-            f"{self.path}: the header needs at least {_mib(self.held, True)} of memory for "
-            f"its keys, values and tensor entries, {_mib(floor, False)} that any scan may "
-            f"hold and {_mib(self.held - floor, True)} past it, and {_mib(free, False)} is "
-            f"free, {_mib(_RESERVE, False)} of which stays free")
+            f"{self.path}: {what} at least {_mib(c.held, True)} of memory for {whose} keys, "
+            f"values and tensor entries, {_mib(floor, False)} that any scan may hold and "
+            f"{_mib(c.held - floor, True)} past it, and {_mib(free, False)} is free, "
+            f"{_mib(_RESERVE, False)} of which stays free")
 
     def unpack(self, fmt: str, off: int, what: str) -> tuple:
         self.need(off, struct.calcsize(fmt), what)
@@ -266,7 +313,7 @@ class _Header:
         passing = 3 * n + _DECODE
         self.hold(_STR + 4 * n + passing)
         s = self.buf[off:off + n].decode("utf-8", errors="replace")
-        self.held -= passing
+        self.count.held -= passing
         return s, off + n
 
     def skip_strings(self, off: int, count: int) -> int:
@@ -298,7 +345,7 @@ class _Header:
             a = off + 8
             off = a + unpack(buf, off)[0]
             vals[i] = buf[a:off].decode("utf-8", errors="replace")
-        self.held -= passing
+        self.count.held -= passing
         return vals, off
 
     def array(self, off: int, depth: int) -> tuple[int, int, int]:
@@ -372,7 +419,7 @@ class _Header:
         passing = 3 * n + _DECODE
         self.hold(_TENSOR + _STR + 4 * n + _DIM * n_dims + passing)
         name = buf[a:a + n].decode("utf-8", errors="replace")
-        self.held -= passing
+        self.count.held -= passing
         dims = struct.unpack_from(f"<{n_dims}Q", buf, off)
         off += 8 * n_dims
         ttype, toff = _TENSOR_TAIL.unpack_from(buf, off)
@@ -402,9 +449,11 @@ def scan_shards(paths: list[str], *, array_limit: int = _LIMIT) -> list[HeaderSc
     """The scans of a split model's shards, tensors included: the first
     shard, which holds the model's keys, read with ``array_limit``, and
     the others for their tensor tables, every array skipped. A whole
-    vocabulary is then read once, not once a shard."""
-    return [scan_gguf(p, array_limit=array_limit if i == 0 else 0)
-            for i, p in enumerate(paths)]
+    vocabulary is then read once, not once a shard. The scans are held
+    together (``held_together``)."""
+    with held_together():
+        return [scan_gguf(p, array_limit=array_limit if i == 0 else 0)
+                for i, p in enumerate(paths)]
 
 
 def scan_bytes(buf: bytes, path: str, size: int, *,

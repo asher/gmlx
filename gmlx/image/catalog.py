@@ -612,12 +612,13 @@ def sha256_file(path: str) -> str:
 # its name.
 
 def _view(path: str, shards: list | None = None):
-    from gmlx.load.headerscan import scan_gguf
+    from gmlx.load.headerscan import held_together, scan_gguf
     from gmlx.load.preflight import find_split_shards
 
     from .fingerprint import view_from_scans
 
-    return view_from_scans(scan_gguf(s) for s in (shards or find_split_shards(path)))
+    with held_together():
+        return view_from_scans(scan_gguf(s) for s in (shards or find_split_shards(path)))
 
 
 def _kv(path: str) -> dict:
