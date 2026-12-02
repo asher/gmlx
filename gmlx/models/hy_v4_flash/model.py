@@ -82,9 +82,10 @@ ENGRAM_EPS = 1.1920929e-07
 # Queries per sparse decode call that take the per-query key gather: a
 # decode step, or an MTP verify block.
 _GATHER_MAX_L = 8
-# Queries per call kq's decode-width pool score takes. Longer calls take
-# its chunk score.
-_IDX_KQ_MAX_L = 4
+# Queries per call kq's decode-width pool score takes, its limit: a decode
+# step or a speculative verify block. Longer calls take its chunk score,
+# which pads the queries to 64.
+_IDX_KQ_MAX_L = 8
 # The pool keys are stored in fp16 whatever the model's 16-bit type: the
 # kernel route emits its scores in the key type, and fp16 keeps 11 bits of
 # a score where bf16 keeps 8.

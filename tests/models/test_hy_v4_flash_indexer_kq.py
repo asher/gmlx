@@ -72,7 +72,7 @@ def _ref_scores(idx, x, qr, pooled, offset):
 
 
 @pytest.mark.parametrize("dtype", [mx.bfloat16, mx.float16])
-@pytest.mark.parametrize("length", [1, 3, 4])
+@pytest.mark.parametrize("length", [1, 3, 6, 8])
 def test_the_kernel_route_picks_the_fp32_top_pools(dtype, length):
     if (mx.default_device().type != mx.DeviceType.gpu
             or flash._kq_indexer_kernels() is None):
