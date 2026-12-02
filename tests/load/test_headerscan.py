@@ -235,16 +235,107 @@ def test_a_header_that_holds_past_the_memory_free_is_refused_naming_both(tmp_pat
     """A tensor table of 350k nameless entries, each the smallest the file
     can hold, with 8 MiB free past the reserve and the unpriced floor at
     16 MiB, so the file stays small: the scan reads the memory free once
-    it holds 16 MiB, just under which it held 15.9 MiB, and stops at the
-    24 MiB that leaves."""
+    it holds past 16 MiB and stops at the 24 MiB that leaves, naming
+    what it needs and what is free."""
     _free(monkeypatch, 8 * MiB)
     monkeypatch.setattr(headerscan, "_UNPRICED", 16 * MiB)
     p = _file(tmp_path / "crafted.gguf", _head(0, n_tensors=(8 * MiB) // 24), 8 * MiB)
     with pytest.raises(ValueError, match=(
-            r"needs at least 24\.0 MiB of memory for its keys, values and tensor entries, "
-            r"and 1032\.0 MiB is free beside the 15\.9 MiB the scan held, 1024\.0 MiB of "
-            r"which stays free")):
+            r"needs at least 24\.\d MiB of memory for its keys, values and tensor entries, "
+            r"16\.0 MiB that any scan may hold and 8\.\d MiB past it, and 1032\.0 MiB is free, "
+            r"1024\.0 MiB of which stays free")):
         scan_gguf(p)
+
+
+def _u64_arrays(path, arrays: int, each: int) -> str:
+    body = b"".join(_array(f"a{i}", 10, each, struct.pack(f"<{each}Q", *range(each)))
+                    for i in range(arrays))
+    return _file(path, _head(arrays, body))
+
+
+@pytest.mark.parametrize("free_mib,reads", [(32, True), (2, False)])
+def test_what_a_scan_may_hold_turns_on_its_total_not_on_how_it_grew(tmp_path, monkeypatch,
+                                                                   free_mib, reads):
+    """The same 1.5 million u64 values, about 78 MiB charged, as one array
+    or as 1200 of 1250, read whole past an unpriced floor of 64 MiB: both
+    read with 32 MiB free past the reserve, and both are refused with 2."""
+    _free(monkeypatch, free_mib * MiB)
+    monkeypatch.setattr(headerscan, "_UNPRICED", 64 * MiB)
+    shapes = {"one array": (1, 1_500_000), "1200 arrays": (1200, 1250)}
+    for name, (arrays, each) in shapes.items():
+        p = _u64_arrays(tmp_path / f"{arrays}.gguf", arrays, each)
+        if reads:
+            got = scan_gguf(p, include_tensors=False, array_limit=1 << 62)
+            assert sum(len(v) for v in got.kv.values()) == 1_500_000, name
+        else:
+            with pytest.raises(ValueError, match="that any scan may hold"):
+                scan_gguf(p, include_tensors=False, array_limit=1 << 62)
+
+
+def test_the_shards_after_the_first_give_their_tensor_tables_only(tmp_path, monkeypatch):
+    """A split model whose second shard holds a 200k-string array, as a
+    crafted one could, on a Mac whose memory free is short past a 4 MiB
+    floor: read whole the array is refused, and the shard scans read the
+    first shard whole and the second for its tensor table only, so the
+    array is counted, not built."""
+    _free(monkeypatch, -512 * MiB)
+    monkeypatch.setattr(headerscan, "_UNPRICED", 4 * MiB)
+    first = _mint(tmp_path / "m-00001-of-00002.gguf")
+    second = _file(tmp_path / "m-00002-of-00002.gguf", _head(1, _array(
+        "tokenizer.ggml.tokens", 8, 200_000, _s("a-longer-token") * 200_000)))
+    with pytest.raises(ValueError, match="that any scan may hold"):
+        scan_gguf(second, array_limit=1 << 62)
+    scans = headerscan.scan_shards([first, second], array_limit=1 << 62)
+    assert scans[0].kv == scan_gguf(first, array_limit=1 << 62).kv
+    assert scans[0].tensors and scans[1].skipped == {"tokenizer.ggml.tokens": 200_000}
+
+
+def _crafted(case: str, size: int) -> tuple[bytes, dict]:
+    """A header of about ``size`` bytes in the shape ``case``, its counts
+    true to the bytes it holds, and the scan arguments that read it."""
+    key = lambda i: _s(f"k{i:07d}")  # noqa: E731
+    if case == "keys of u64 values":
+        n = size // 28
+        return _head(n, b"".join(key(i) + struct.pack("<IQ", 10, (1 << 40) + i)
+                                 for i in range(n))), {}
+    if case == "arrays of 2048 empty u8 arrays":
+        n = size // (31 + 2048 * 12)
+        inner = struct.pack("<IQ", 0, 0) * 2048
+        return _head(n, b"".join(_array(f"e{i:06d}", 9, 2048, inner) for i in range(n))), {}
+    if case == "arrays of 2048 wide strings":
+        one = _s("a" * 20 + "\u0100\U00010000")
+        n = size // (31 + 2048 * len(one))
+        return _head(n, b"".join(_array(f"s{i:06d}", 8, 2048, one * 2048) for i in range(n))), {}
+    if case == "i8 arrays of 2048":
+        n = size // (31 + 2048)
+        vals = struct.pack("<2048b", *([-100] * 2048))
+        return _head(n, b"".join(_array(f"b{i:06d}", 1, 2048, vals) for i in range(n))), {}
+    n = size // 52
+    return _head(0, b"".join(_s(f"blk.{i:07d}.w") + struct.pack("<I4QIQ", 4, 256, 1, 1, 1, 43,
+                                                                  i * 1024)
+                             for i in range(n)), n_tensors=n), {"array_limit": 0}
+
+
+@pytest.mark.parametrize("case", ["keys of u64 values", "arrays of 2048 empty u8 arrays",
+                                  "arrays of 2048 wide strings", "i8 arrays of 2048",
+                                  "type-43 tensor entries"])
+def test_a_scan_holds_no_more_than_it_charged(tmp_path, monkeypatch, case):
+    """What a scan of a 1 MiB crafted header holds at most, traced, stays
+    within the most it charged itself, in the shapes that build the most
+    objects a byte: the charges are what the memory free is priced
+    against."""
+    head, kw = _crafted(case, MiB)
+    p = _file(tmp_path / "crafted.gguf", head)
+    most = {"held": 0}
+    real = headerscan._Header.hold
+
+    def hold(self, n):
+        real(self, n)
+        most["held"] = max(most["held"], self.held)
+
+    monkeypatch.setattr(headerscan._Header, "hold", hold)
+    peak = _peak(lambda: scan_gguf(p, **kw))
+    assert 0 < peak <= most["held"], (peak, most["held"])
 
 
 @pytest.mark.parametrize("beyond_reserve", [200 * MiB, -512 * MiB],
@@ -252,7 +343,7 @@ def test_a_header_that_holds_past_the_memory_free_is_refused_naming_both(tmp_pat
 def test_a_whole_tokenizer_is_read_with_the_memory_free_ample_or_short(tmp_path, monkeypatch,
                                                                         beyond_reserve):
     """A 262k-token vocabulary with its scores, types and 500k merges, the
-    size of a large real one, about 80 MiB held when read whole, as a
+    size of a large real one, about 140 MiB charged when read whole, as a
     tokenizer read does: it reads with 200 MiB free past the reserve, and
     with 512 MiB less than the reserve free, as on a Mac a large model
     and other apps fill, since it holds less than the unpriced floor."""

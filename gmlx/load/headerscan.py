@@ -115,27 +115,46 @@ _SCALAR = {
 }
 _STRING = 8
 _ARRAY = 9
+_U64 = struct.Struct("<Q")
+_TENSOR_TAIL = struct.Struct("<IQ")
 
 # What a scan walks and holds stays bounded by the file, whatever its
 # header claims. A count or a length whose smallest encoding runs past
 # the bytes left is refused before any walk; an array over the limit is
 # walked without a list; and arrays nest at most _MAX_DEPTH deep (real
-# GGUFs hold no array inside another). The keys, values and tensor
-# entries a scan holds, each value charged its bytes and _EACH more for
-# its object, are priced against the memory free when it holds them
-# (_Header.hold): the free, purgeable and file-backed pages the kernel
-# hands back without swapping anyone, less _RESERVE for the rest of the
-# process. A scan that holds less than _UNPRICED reads no figure and is
-# never refused, so a real header reads as it always did, on a Mac whose
-# memory free is short too: a real header's keys and tensor table hold
-# under 1 MiB, and a whole 262k-token vocabulary with its merges about
-# 80 MiB, under a third of it.
+# GGUFs hold no array inside another). Every key, value and tensor entry
+# a scan builds is charged before it is built (_Header.hold), and the
+# charges are priced against the memory free when it holds them: the
+# free, purgeable and file-backed pages the kernel hands back without
+# swapping anyone, less _RESERVE for the rest of the process. A scan that
+# holds less than _UNPRICED reads no figure and is never refused, so a
+# real header reads as it always did, on a Mac whose memory free is short
+# too: a real header's keys and tensor table are charged under 2 MiB, and a
+# whole 262k-token vocabulary about 120 MiB, under half of it.
 _LIMIT = 2048
 _MAX_DEPTH = 4
 _UNPRICED = 256 << 20
 _RESERVE = 1 << 30
-_EACH = 64
-_TENSOR_EACH = 256
+# The charges, in bytes: the most the objects take at once, measured with
+# tracemalloc on CPython 3.12 (tests/load/test_headerscan.py measures them
+# again). A string of n UTF-8 bytes keeps _STR + 4n (four bytes a character
+# at worst) and holds 3n + _DECODE more while it decodes (the bytes copy
+# and the wider buffers of the decode). A list or a tuple takes _LIST and
+# 8 a slot; a dict entry _ENTRY with its table's growth; a scalar read in
+# an array _ELEMENT (its object and the slots of the tuple read and of the
+# list); an array walked, not read, _SKIPPED; a tensor entry _TENSOR, _DIM
+# a dimension and its name, with what the type-43 sizing holds beside it;
+# and the scan's own objects _BASE.
+_STR = 64
+_DECODE = 256
+_LIST = 64
+_ENTRY = 72
+_ELEMENT = {"B": 16, "?": 16, "b": 48, "H": 48, "h": 48, "I": 48, "i": 48,
+            "Q": 52, "q": 52, "f": 40, "d": 40}
+_SKIPPED = 128
+_TENSOR = 512
+_DIM = 96
+_BASE = 16384
 # The smallest encodings: a key/value pair (an empty key and a u8), a
 # tensor entry (an empty name and no dims), a string and an array.
 _LEAST_KV = 8 + 4 + 1
@@ -199,8 +218,8 @@ class _Header:
         self.end = len(buf)
         self.held = 0
         # What the scan may hold: _UNPRICED until it reads the memory free,
-        # then what it held at that reading and the memory free less
-        # _RESERVE ((held, free) of the reading in ``priced``).
+        # then _UNPRICED and the memory free less _RESERVE ((held, free) at
+        # the reading in ``priced``).
         self.room = _UNPRICED
         self.priced: tuple[int, int] | None = None
 
@@ -212,9 +231,9 @@ class _Header:
 
     def hold(self, n: int) -> None:
         """Count ``n`` more bytes held. The first time the scan holds past
-        _UNPRICED, read the memory free, once: what the scan held until
-        then is its own, and what it holds past that must fit in the
-        memory free less _RESERVE. No figure, no price."""
+        _UNPRICED, read the memory free, once: the scan may hold _UNPRICED
+        of its own, and what it holds past that must fit in the memory free
+        less _RESERVE, however it came to hold it. No figure, no price."""
         before = self.held
         self.held += n
         if self.held <= self.room:
@@ -225,14 +244,16 @@ class _Header:
                 self.room = float("inf")
                 return
             self.priced = (before, free)
-            self.room = before + free - _RESERVE
+            self.room = max(before, _UNPRICED) + free - _RESERVE
             if self.held <= self.room:
                 return
-        had, free = self.priced
+        free = self.priced[1]
+        floor = self.room - free + _RESERVE
         raise ValueError(
             f"{self.path}: the header needs at least {_mib(self.held, True)} of memory for "
-            f"its keys, values and tensor entries, and {_mib(free, False)} is free beside "
-            f"the {_mib(had, False)} the scan held, {_mib(_RESERVE, False)} of which stays free")
+            f"its keys, values and tensor entries, {_mib(floor, False)} that any scan may "
+            f"hold and {_mib(self.held - floor, True)} past it, and {_mib(free, False)} is "
+            f"free, {_mib(_RESERVE, False)} of which stays free")
 
     def unpack(self, fmt: str, off: int, what: str) -> tuple:
         self.need(off, struct.calcsize(fmt), what)
@@ -240,14 +261,45 @@ class _Header:
 
     def string(self, off: int, what: str) -> tuple[str, int]:
         (n,) = self.unpack("<Q", off, what)
-        self.need(off + 8, n, what)
-        self.hold(n + _EACH)
-        return bytes(self.buf[off + 8:off + 8 + n]).decode("utf-8", errors="replace"), off + 8 + n
+        off += 8
+        self.need(off, n, what)
+        passing = 3 * n + _DECODE
+        self.hold(_STR + 4 * n + passing)
+        s = self.buf[off:off + n].decode("utf-8", errors="replace")
+        self.held -= passing
+        return s, off + n
 
-    def skip_string(self, off: int) -> int:
-        (n,) = self.unpack("<Q", off, "a string")
-        self.need(off + 8, n, "a string")
-        return off + 8 + n
+    def skip_strings(self, off: int, count: int) -> int:
+        """The offset past ``count`` strings at ``off``. The lengths are
+        walked unchecked, and the walk then checked against the bytes
+        left once: the array's count bounds it by the file already."""
+        unpack, buf, start = _U64.unpack_from, self.buf, off
+        try:
+            for _ in range(count):
+                off += 8 + unpack(buf, off)[0]
+        except (struct.error, OverflowError):
+            off = self.end + 1
+        if off > self.end:
+            where = "the file" if self.whole else "the header bytes read"
+            raise HeaderEnds(f"{self.path}: the {count} strings of an array at byte {start} run "
+                             f"past the end of {where}")
+        return off
+
+    def strings(self, off: int, count: int) -> tuple[list, int]:
+        """``count`` strings at ``off`` read whole, charged as one before
+        any is built."""
+        end = self.skip_strings(off, count)
+        text = end - off - 8 * count
+        passing = 3 * text + _DECODE
+        self.hold(_LIST + count * (8 + _STR) + 4 * text + passing)
+        unpack, buf = _U64.unpack_from, self.buf
+        vals = [None] * count
+        for i in range(count):
+            a = off + 8
+            off = a + unpack(buf, off)[0]
+            vals[i] = buf[a:off].decode("utf-8", errors="replace")
+        self.held -= passing
+        return vals, off
 
     def array(self, off: int, depth: int) -> tuple[int, int, int]:
         """``(etype, count, offset)`` of the array at ``off``, the
@@ -268,6 +320,7 @@ class _Header:
         walked, not read, and returns its element count as ``_Skipped``."""
         code = _SCALAR.get(vtype)
         if code is not None:
+            self.hold(_LIST + _ELEMENT[code])
             (v,) = self.unpack("<" + code, off, "a value")
             return v, off + struct.calcsize(code)
         if vtype == _STRING:
@@ -276,17 +329,19 @@ class _Header:
             raise ValueError(f"unknown GGUF value type {vtype}")
         etype, count, off = self.array(off, depth + 1)
         if count > limit:
+            self.hold(_SKIPPED)
             return _Skipped(count), self.skip(off, etype, count, depth + 1)
         ecode = _SCALAR.get(etype)
         if ecode is not None:
-            self.hold(count * _EACH // 2)
+            self.hold(2 * _LIST + count * _ELEMENT[ecode])
             vals = list(struct.unpack_from(f"<{count}{ecode}", self.buf, off))
             return vals, off + count * struct.calcsize(ecode)
-        self.hold(count * 8 + _EACH)
-        vals = []
-        for _ in range(count):
-            v, off = self.value(off, etype, limit, depth + 1)
-            vals.append(v)
+        if etype == _STRING:
+            return self.strings(off, count)
+        self.hold(_LIST + 8 * count)
+        vals = [None] * count
+        for i in range(count):
+            vals[i], off = self.value(off, etype, limit, depth + 1)
         return vals, off
 
     def skip(self, off: int, etype: int, count: int, depth: int) -> int:
@@ -297,13 +352,31 @@ class _Header:
         if code is not None:
             return off + count * struct.calcsize(code)
         if etype == _STRING:
-            for _ in range(count):
-                off = self.skip_string(off)
-            return off
+            return self.skip_strings(off, count)
         for _ in range(count):
             inner, n, off = self.array(off, depth + 1)
             off = self.skip(off, inner, n, depth + 1)
         return off
+
+    def tensor(self, off: int) -> tuple[tuple, int]:
+        """The ``(name, dims, ggml_type, data_offset)`` of the tensor entry
+        at ``off``, charged before it is built, and the offset past it."""
+        buf = self.buf
+        (n,) = self.unpack("<Q", off, "a tensor entry")
+        a = off + 8
+        off = a + n
+        self.need(a, n + 4, "a tensor name")
+        (n_dims,) = struct.unpack_from("<I", buf, off)
+        off += 4
+        self.need(off, 8 * n_dims + 12, "a tensor shape")
+        passing = 3 * n + _DECODE
+        self.hold(_TENSOR + _STR + 4 * n + _DIM * n_dims + passing)
+        name = buf[a:a + n].decode("utf-8", errors="replace")
+        self.held -= passing
+        dims = struct.unpack_from(f"<{n_dims}Q", buf, off)
+        off += 8 * n_dims
+        ttype, toff = _TENSOR_TAIL.unpack_from(buf, off)
+        return (name, dims, ttype, toff), off + 12
 
 
 class _Skipped(int):
@@ -325,6 +398,15 @@ def scan_gguf(path: str, *, include_tensors: bool = True,
             buf.close()
 
 
+def scan_shards(paths: list[str], *, array_limit: int = _LIMIT) -> list[HeaderScan]:
+    """The scans of a split model's shards, tensors included: the first
+    shard, which holds the model's keys, read with ``array_limit``, and
+    the others for their tensor tables, every array skipped. A whole
+    vocabulary is then read once, not once a shard."""
+    return [scan_gguf(p, array_limit=array_limit if i == 0 else 0)
+            for i, p in enumerate(paths)]
+
+
 def scan_bytes(buf: bytes, path: str, size: int, *,
                array_limit: int = _LIMIT) -> HeaderScan:
     """Parse a header prefix already in memory (a remote range read).
@@ -343,12 +425,14 @@ def _scan(buf, path, size, include_tensors, limit, *, whole: bool) -> HeaderScan
         raise ValueError(f"{path}: GGUF v{version} not supported")
     off = 24
 
+    h.hold(_BASE)
     kv: dict = {}
     skipped: dict = {}
     h.need(off, n_kv * _LEAST_KV, f"{n_kv} keys")
     for _ in range(n_kv):
         key, off = h.string(off, "a key")
         (vtype,) = h.unpack("<I", off, "a value type")
+        h.hold(_ENTRY)
         v, off = h.value(off + 4, vtype, limit)
         if isinstance(v, _Skipped):
             skipped[key] = int(v)
@@ -360,19 +444,12 @@ def _scan(buf, path, size, include_tensors, limit, *, whole: bool) -> HeaderScan
     alignment = int(kv.get("general.alignment") or _DEFAULT_ALIGNMENT)
     if include_tensors:
         from gguf.constants import GGML_QUANT_SIZES, GGMLQuantizationType
-        raw = []
         h.need(off, n_tensors * _LEAST_TENSOR, f"{n_tensors} tensor entries")
-        for _ in range(n_tensors):
-            name, off = h.string(off, "a tensor name")
-            (n_dims,) = h.unpack("<I", off, "a tensor entry")
-            off += 4
-            h.need(off, 8 * n_dims, "a tensor shape")
-            h.hold(_TENSOR_EACH + 8 * n_dims)
-            dims = struct.unpack_from(f"<{n_dims}Q", buf, off)
-            off += 8 * n_dims
-            ttype, toff = h.unpack("<IQ", off, "a tensor entry")
-            off += 12
-            raw.append((name, dims, ttype, toff))
+        h.hold(2 * (_LIST + 8 * n_tensors))
+        raw: list = [None] * n_tensors
+        for i in range(n_tensors):
+            raw[i], off = h.tensor(off)
+        tensors = [None] * n_tensors  # type: ignore[list-item]
         data_offset = (off + alignment - 1) // alignment * alignment
         spans = type_43_spans([(r[2], r[3]) for r in raw],
                               size - data_offset if size else None)
@@ -399,8 +476,7 @@ def _scan(buf, path, size, include_tensors, limit, *, whole: bool) -> HeaderScan
                             f"{path}: unknown ggml tensor type {ttype}")
                     tname, (block, tsize) = QUANT_TYPE_FALLBACK[ttype]
             nbytes = n_elems // block * tsize
-            tensors.append(TensorMeta(name, tuple(int(d) for d in dims),
-                                      tname, toff, nbytes))
+            tensors[i] = TensorMeta(name, tuple(int(d) for d in dims), tname, toff, nbytes)
         if tensors:
             expected = data_offset + max(t.offset + t.nbytes for t in tensors)
     else:
