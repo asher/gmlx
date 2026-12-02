@@ -270,6 +270,28 @@ def test_prune_keeps_only_the_segment():
         adapter.prune(copy(ref, "qwen3"), Segment(2, 9, 9))
 
 
+def test_prune_unlinks_a_kept_layer_from_the_pruned_layer_after_it():
+    """A fused Gemma 4 layer points at the next one for its norm handoff.
+    After the prune the coordinator's last layer points at no layer past
+    the cut, and the follower's layers still point at each other."""
+    from gmlx.load.modules import _link_gemma_layers
+
+    mt = "gemma4_text"
+    ref = build(mt)
+    adapter = contract.adapter_for(mt)
+    head, tail = copy(ref, mt), copy(ref, mt)
+    for model in (head, tail):
+        for layer in adapter.trunk_of(model).layers:
+            object.__setattr__(layer, "_kq_fused_gemma_layer", True)
+        _link_gemma_layers(model)
+    adapter.prune(head, Segment(0, 2, 6))
+    adapter.prune(tail, Segment(2, 6, 6))
+    kept, rest = adapter.trunk_of(head).layers, adapter.trunk_of(tail).layers
+    assert kept[0].__dict__.get("_kq_next") is kept[1]
+    assert "_kq_next" not in kept[1].__dict__
+    assert all(rest[i].__dict__.get("_kq_next") is rest[i + 1] for i in (2, 3, 4))
+
+
 def test_hunyuan_cuts_only_at_a_shared_kv_group():
     adapter = contract.adapter_for("hunyuan")
     spec = adapter.spec(adapter.trunk_of(build("hunyuan")))

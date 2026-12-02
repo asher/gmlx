@@ -320,6 +320,13 @@ class LayerLoop(SegmentAdapter):
         for i in range(len(layers)):
             if not segment.start <= i < segment.end:
                 layers[i] = PrunedLayer(i)
+        # A fused layer may point at the next one for its norm handoff
+        # (gmlx.load.modules); past the segment that layer is pruned, and
+        # nothing else holds it.
+        for layer in layers:
+            nxt = layer.__dict__.get("_kq_next")
+            if nxt is not None and not any(nxt is other for other in layers):
+                del layer.__dict__["_kq_next"]
         if segment.start > 0:
             for holder, name in self.head_modules(owner):
                 if name in holder:
