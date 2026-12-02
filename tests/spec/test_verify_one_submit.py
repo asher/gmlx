@@ -107,18 +107,20 @@ def test_marks_on_the_qwen4_exp_verify(monkeypatch, fused):
         assert x.shape == y.shape and np.array_equal(x, y)
 
 
-def test_marks_on_the_hy4_flash_verify(monkeypatch):
-    """The layer hook puts the marks in a Hy4-flash verify, ahead of the
-    first layer and of a layer that reads the last one's pending output;
-    hiddens and cache states equal the unmarked ones."""
+@pytest.mark.parametrize("family", ["hy_v4", "hy_v4_flash"])
+def test_marks_on_the_hy4_verify(monkeypatch, family):
+    """The layer hook puts the marks in a Hy4 or Hy4-flash verify, ahead
+    of the first layer and of a layer that reads the last one's pending
+    output; hiddens and cache states equal the unmarked ones."""
+    import importlib
+
     import numpy as np
     from mlx.utils import tree_flatten
 
-    import gmlx.models.hy_v4_flash.model as hf
-    from test_hy_v4_flash_dfly2 import _lm
-    from test_hy_v4_flash_model import VOCAB
+    hf = importlib.import_module(f"gmlx.models.{family}.model")
+    _lm = importlib.import_module(f"test_{family}_dfly2")._lm
     monkeypatch.setattr(vs, "_ON", True)
-    monkeypatch.setattr(vs, "_MARKS", frozenset({0, 3}))
+    monkeypatch.setattr(vs, "_MARKS", frozenset({0, 2}))
     caps = kq.get_cb_caps()
     widths = (6, 3, 2, 6, 1)
 
@@ -128,10 +130,11 @@ def test_marks_on_the_hy4_flash_verify(monkeypatch):
         assert vs.enabled(lm, True) and not vs.enabled(lm)
         mx.random.seed(5)
         cache = lm.make_cache()
-        mx.eval(lm(mx.random.randint(0, VOCAB, (1, 9)), cache=cache).logits)
+        vocab = lm.args.vocab_size
+        mx.eval(lm(mx.random.randint(0, vocab, (1, 9)), cache=cache).logits)
         out = []
         for S in widths:
-            block = mx.random.randint(0, VOCAB, (1, S))
+            block = mx.random.randint(0, vocab, (1, S))
             if marked:
                 with vs.marks(lm):
                     hid = lm(block, cache=cache,
@@ -203,12 +206,13 @@ def test_the_marks_are_the_switch_s_then_the_drafter_s(monkeypatch):
 
 
 def test_the_round_submits_resolve_per_model_and_drafter(monkeypatch):
-    """With the switches unset, the Hy4-flash DFly2 drafter puts the
-    verify in one submission at its marks, not ahead of the row cut, with
-    the draft and the block drafted behind that verify as one buffer each.
-    Every other pairing resolves as before: Hy4-flash with a drafter that
-    does not ask, Hy4 with its DFly2 drafter, qwen4_exp with a drafter
-    without levers."""
+    """With the switches unset, the Hy4 and Hy4-flash DFly2 drafters put
+    the verify in one submission at their marks, with the draft and the
+    block drafted behind that verify as one buffer each. Hy4-flash's
+    verify waits for the row cut; Hy4's goes ahead of it as before (2 on
+    the confidence cut, else 1 with the one submission). Every other
+    pairing resolves as before: Hy4-flash or Hy4 with a drafter that does
+    not ask, qwen4_exp with a drafter without levers."""
     import gmlx.spec.speculative as sp
     from test_hy_v4_dfly2 import _drafter as hy4_drafter
     from test_hy_v4_dfly2 import _lm as hy4_lm
@@ -248,8 +252,16 @@ def test_the_round_submits_resolve_per_model_and_drafter(monkeypatch):
     lm = hy4_lm()
     drafter = hy4_drafter(lm.args)
     assert "ahead_draft" not in drafter.round_levers
-    assert resolve(lm, drafter) == (
-        False, frozenset({1, 12}), 0, True, False)
+    hy4_marks = frozenset({1, 2, 4, 8, 16, 32, 64})
+    assert resolve(lm, drafter) == (True, hy4_marks, 1, True, True)
+    from gmlx.models.hy_v4.dfly2 import HyV4DFly2Drafter
+
+    conf = type("Conf", (HyV4DFly2Drafter,), {"draft_rows_cost": True})
+    drafter = hy4_drafter(lm.args, cls=conf)
+    assert "ahead_draft" in drafter.round_levers
+    assert resolve(lm, drafter) == (True, hy4_marks, 2, True, True)
+    assert resolve(lm, Plain()) == (
+        False, frozenset({1, 12}), 0, False, False)
     lm, _ = q4_lm(True)
     assert resolve(lm, Plain()) == (
         True, frozenset({1, 12}), 1, False, False)

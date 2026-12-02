@@ -223,6 +223,12 @@ class HyV4DFly2Drafter(nn.Module):
     stochastic_draft = True
     supports_deferred_row_cut = True
     kind_label = "dfly2"
+    # The verify in one submission (verify_submit, which the Hy4 targets
+    # take only where the drafter asks for it) has its command buffer
+    # boundaries ahead of these target layers: the buffers double in
+    # length, so the GPU starts on the first layer while the host encodes
+    # the rest.
+    verify_marks = frozenset({1, 2, 4, 8, 16, 32, 64})
 
     def __init__(self, config: HyV4DFly2Config):
         super().__init__()
@@ -536,10 +542,12 @@ class HyV4DFly2Drafter(nn.Module):
         """Engine round levers this drafter turns on where their switch is
         unset. The draft is GPU bound, so the verify is built during it at
         the width the last cut kept (cut_predict, draft_one_buffer: same
-        output). With the confidence cut, the verify also goes ahead of
-        the cut at that width, and the drafter drafts only those rows and
-        scores one more (ahead_draft)."""
-        levers = {"cut_predict", "draft_one_buffer"}
+        output). The verify goes in one submission at ``verify_marks``
+        (verify_one_submit), and the block drafted behind it as one buffer
+        (GMLX_SPEC_BEHIND_ONE_BUFFER). With the confidence cut, the verify
+        also goes ahead of the cut at that width, and the drafter drafts
+        only those rows and scores one more (ahead_draft)."""
+        levers = {"cut_predict", "draft_one_buffer", "verify_one_submit"}
         if self.draft_rows_cost:
             levers.add("ahead_draft")
         return frozenset(levers)

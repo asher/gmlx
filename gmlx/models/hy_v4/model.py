@@ -72,6 +72,15 @@ from gmlx.models.hy_v4_flash import row_kernels
 # router: decode, and a DFly2 verify of 7 rows at 8 experts.
 _ROUTER_KQ_PAIRS = 64
 
+# Slot for the speculative round loop (gmlx.spec.verify_submit): called as
+# hook(layer index, array) ahead of each layer of a verify forward and
+# returns the array, which it may pass through a kq commit mark.
+_VERIFY_LAYER_HOOK = None
+# The verify goes in one submission only where the drafter asks for it
+# (DFly2), at the drafter's marks: the round loop's other drafters keep
+# the stock caps.
+_VERIFY_ON_REQUEST = True
+
 
 @functools.cache
 def _kq_router_kernel():
@@ -1089,7 +1098,14 @@ class HyV4Model(nn.Module):
         # Each layer's last expand rides in the next layer's first collapse.
         top_k = pending = prev = None
         tap = self.layer_tap
+        hook = _VERIFY_LAYER_HOOK
         for i, (layer, layer_cache) in enumerate(zip(self.layers, cache)):
+            if hook is not None:
+                # The layer reads the last one's pending output first.
+                if pending is not None:
+                    pending = (hook(i, pending[0]),) + tuple(pending[1:])
+                else:
+                    h = hook(i, h)
             pending, top_k = layer.body(h, pending, mask, layer_cache,
                                         top_k=top_k, pos=pos)
             if tap is not None:

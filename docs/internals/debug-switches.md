@@ -75,8 +75,8 @@ is already running does not see a variable you export later.
 | `GMLX_SPEC_SKIP_UNREAD_HIDDEN=0` | Compute the hidden of every speculative prefill chunk for a drafter that reads only the newest chunk's (DFly2, the gemma-4 assistant). Same output. |
 | `GMLX_SERVE_FIRST_YIELD_US=N` | After a step that queued a request's first token, the worker waits N microseconds so the token reaches the client first (200). `0` turns it off. |
 | `GMLX_SPEC_DRAFT_EARLY=1` | Commit a B=1 speculative round and submit the next draft before its tokens go out. Same tokens; a stop inside a round is undone. |
-| `GMLX_SPEC_VERIFY_ONE_SUBMIT=0` | Submit a B=1 Flash-Next verify, or a Hy4-flash DFly2 verify, under the decode command buffer caps, not as one submission ending buffers at kq marks. Same bits. |
-| `GMLX_SPEC_VERIFY_MARKS=1,12` | Layers ahead of which the one-submit verify ends a command buffer; the rest is one buffer. Default 1,12; 1,2,4,8,16,32 for Hy4-flash DFly2. |
+| `GMLX_SPEC_VERIFY_ONE_SUBMIT=0` | Submit a B=1 Flash-Next, Hy4 DFly2 or Hy4-flash DFly2 verify under the decode command buffer caps, not as one submission ending buffers at kq marks. Same bits. |
+| `GMLX_SPEC_VERIFY_MARKS=1,12` | Layers before which the one-submit verify ends a buffer; the rest is one buffer. Default 1,12; on DFly2, 1,2,4,8,16,32,64 (Hy4), 1,2,4,8,16,32 (Hy4-flash). |
 | `GMLX_SPEC_ASSUME_ACCEPT=1` | B=1 round submits its commit and next draft behind the verify as if all drafts pass; a miss or a stop is undone. Same bits. |
 | `GMLX_SPEC_REUSE_ROWS=1` | A verify rebuilt after a missed deferred row cut takes the table rows the whole block read (model reuse_verify_rows). Same bits. |
 | `GMLX_SPEC_ACCEPT_COUNTED=0` | Read a B=1 round's accepted count on the host before its commit and next draft go out. On, DFlash 2 on Flash-Next and DFly2 on Hy4 models read it on the GPU. |
@@ -171,14 +171,14 @@ hidden, a speculative prefill chunk ahead of the last evaluates only the
 cache by default, as a plain prefill chunk does
 (`GMLX_SPEC_SKIP_UNREAD_HIDDEN`).
 
-On Hy4-flash, `GMLX_SPEC_VERIFY_ONE_SUBMIT=1` cannot force the one
+On Hy4 and Hy4-flash, `GMLX_SPEC_VERIFY_ONE_SUBMIT=1` cannot force the one
 submission for a drafter that does not ask for it: the switch only turns it
 off. `GMLX_SPEC_VERIFY_AHEAD` defaults to 0 for a Hy4-flash DFly2 verify in
 one submission, else to 2 on a DFly2 confidence cut, 1 for one submission
 and 0 otherwise. `GMLX_SPEC_BEHIND_ONE_BUFFER` is on where the draft is one
-buffer and the verify one submission (Hy4-flash DFly2), and `1` turns it on
-wherever the draft is one buffer. `GMLX_DFLASH_ROW_FLOOR=0` turns the draft
-cut off.
+buffer and the verify one submission (Hy4 and Hy4-flash DFly2), and `1`
+turns it on wherever the draft is one buffer. `GMLX_DFLASH_ROW_FLOOR=0`
+turns the draft cut off.
 
 ## Prompt cache
 
