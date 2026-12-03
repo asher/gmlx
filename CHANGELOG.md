@@ -79,8 +79,8 @@ adhere to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   and the fit check do, so served text can change.
 - Qwen3-VL image requests that arrive together, reuse a cached prefix or span
   prefill chunks read their own image features, where some read another image's.
-- Under `GMLX_ACTIVATION_DTYPE=float32` kvarn keeps the KV fp16 and auto picks
-  affine at the widths affine has, where a request failed at 256 tokens.
+- Under `GMLX_ACTIVATION_DTYPE=float32` kvarn keeps the KV unquantized and auto
+  picks affine at the widths affine has, where a request failed at 256 tokens.
 - The boot capacity table and the fit check of `gmlx run` and `chat` no longer
   overstate the context Gemma 2, Gemma 3 and Hy4-flash GGUFs fit in memory.
 - A chat model preload that waits on memory at startup is retried for up to

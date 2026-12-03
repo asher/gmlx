@@ -159,8 +159,8 @@ def test_run_kvarn_only_width_under_float32_decodes_fp16(
                     apply_chat_template=False)
     err = capsys.readouterr().err
     assert isinstance(text, str)
-    assert ("warning: --kv-quant-scheme kvarn dropped: float32 activations"
-            in err)
+    assert ("warning: kvarn dropped: float32 activations (kvarn dequantizes "
+            "to float16 or bfloat16); the KV stays unquantized" in err)
     assert ("auto picked kvarn: affine has no 5-bit width" in err) == (
         scheme is None)
 
