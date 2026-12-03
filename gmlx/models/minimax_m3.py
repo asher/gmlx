@@ -169,8 +169,9 @@ class MSAKVCache(KVCache):
     (single indexer key head, shared by all groups), appended in lockstep with
     K/V through ``update_and_fetch_msa`` so ``offset`` covers all three
     streams; ``trim`` therefore trims them together. Quantizing would drop the
-    stream mid-generation, so ``to_quantized`` is refused and the loader is
-    expected to drop ``--kv-bits`` up front (``kv_quant_unsupported``).
+    stream mid-generation, so ``to_quantized`` is refused, and
+    ``kv_quant_unsupported`` keeps the layer fp16 under ``--kv-bits`` while
+    the plain layers quantize.
     """
 
     kv_quant_unsupported = True

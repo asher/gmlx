@@ -58,6 +58,8 @@ from .types import GenerateKwargs, ProcessorLike, Unpack
 
 # gmlx: a join and a finish evaluate each layer's cache as it changes.
 from gmlx.cache.kv_append import eval_cache as _eval_cache
+# gmlx: the batch constructor builds one row of these layers as they are.
+from gmlx.cache.refusals import keeps_own_rows as _keeps_own_rows
 # gmlx: raw f32 logprobs and a bounded top-k for the batch engine.
 from gmlx.gen.logprobs import raw_logprobs, top_logprobs
 from gmlx.serve.tick_guard import is_allocator_refusal as _is_allocator_refusal
@@ -1027,6 +1029,8 @@ def _make_cache(
             lp, group_size=kv_group_size, bits=int(kv_bits)
         )
 
+    one_row = len(left_padding) == 1 and not int(left_padding[0])
+
     def to_batch_cache(c, quantize=True):
         # Caches that ship their own batch-conversion (e.g. MiniMax M3 sparse
         # index-key side cache) know how to build the correct batch cache.
@@ -1059,10 +1063,15 @@ def _make_cache(
             if c.keep > 0:
                 raise ValueError("RotatingKVCache with keep tokens is not supported.")
             return cache.BatchRotatingKVCache(c.max_size, left_padding)
-        elif isinstance(c, cache.CacheList):
-            return cache.CacheList(*(to_batch_cache(sub_c) for sub_c in c.caches))
-        elif isinstance(c, tuple):
-            return cache.CacheList(*(to_batch_cache(sub_c) for sub_c in c))
+        # gmlx: members take the layer's flag, so a list the KV policy holds
+        # fp16 (a member opts out) builds no quantized member. One row of a
+        # list whose member keeps its own rows stays whole, as the single-row
+        # path builds it: a member built alone would split the layer's rows.
+        elif isinstance(c, (cache.CacheList, tuple)):
+            subs = c.caches if isinstance(c, cache.CacheList) else c
+            if one_row and any(_keeps_own_rows(m) for m in subs):
+                return c
+            return cache.CacheList(*(to_batch_cache(m, quantize) for m in subs))
         else:
             raise ValueError(f"{type(c)} does not yet support batching")
 

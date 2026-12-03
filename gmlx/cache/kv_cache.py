@@ -54,10 +54,9 @@ def refuses_padded_merge(c) -> bool:
     members of gmlx.cache.refusals: its rows keep state a padded batch row
     drops, so its merge must be its own. A ``to_batch`` bound on the
     instance counts as one set on the class."""
-    from .refusals import refuse_batch
+    from .refusals import keeps_own_rows
 
-    to_batch = getattr(c, "to_batch", None)
-    return (getattr(to_batch, "__func__", to_batch) is refuse_batch
+    return (keeps_own_rows(c)
             or bool(getattr(c, "preserve_auxiliary_kv_state", False)))
 
 
@@ -78,19 +77,34 @@ def check_padded_merge(cls, caches) -> None:
                 "merge of its own")
 
 
+def opts_out_of_kv_quant(c) -> bool:
+    """Whether a stack entry declares ``kv_quant_unsupported``, itself or
+    through a member of a cache list or tuple. The KV policy holds such a
+    layer fp16 whole (``kv_policy._classify``)."""
+    if getattr(c, "kv_quant_unsupported", False):
+        return True
+    inner = c if isinstance(c, tuple) else getattr(c, "caches", None)
+    return (isinstance(inner, (tuple, list))
+            and any(opts_out_of_kv_quant(m) for m in inner))
+
+
 def kv_policy_flags(caches) -> list[bool]:
     """``should_quantize_kv_layer`` for each entry of a cache stack. An
     entry that sets ``kv_policy_exempt`` (a side cache past the trunk, such
     as Granite Switch's router lanes) never quantizes and does not count,
-    so the last real layer keeps the policy's plain slot."""
+    so the last real layer keeps the policy's plain slot. An entry that
+    opts out (``opts_out_of_kv_quant``) counts, as the policy counts it,
+    and never quantizes: the batch constructor builds it fp16 while the
+    plain layers beside it quantize."""
     exempt = [bool(getattr(c, "kv_policy_exempt", False)) for c in caches]
     n = len(exempt) - sum(exempt)
     out, i = [], 0
-    for e in exempt:
+    for c, e in zip(caches, exempt):
         if e:
             out.append(False)
             continue
-        out.append(should_quantize_kv_layer(i, n))
+        out.append(should_quantize_kv_layer(i, n)
+                   and not opts_out_of_kv_quant(c))
         i += 1
     return out
 

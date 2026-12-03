@@ -69,6 +69,10 @@ adhere to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   decode, where the joined requests ran dense attention and wrote other text.
 - Hy4 serves a request that joins others in decode at long context, where
   every request in flight failed.
+- MiniMax-M3 serves with `--kv-bits`, from a GGUF or an mlx-vlm checkpoint,
+  where every request failed; its sparse attention layers stay fp16.
+- MiniMax-M3, M3.1-Flash, Hy4 and Qwen3.8-Flash-Next serve with
+  `--kv-quant-scheme kvarn`, where every request failed.
 - A chat model preload that waits on memory at startup is retried for up to
   ten minutes, where it gave up and loaded on the first request.
 - Non-streamed chat requests with audio of an unknown format get a 400 that
