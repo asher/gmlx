@@ -43,6 +43,23 @@ def test_resolve_stamps_both_modes(monkeypatch):
     assert pol.pricing_vector() == [1.0625] * 3 + [2.0]
 
 
+def test_auto_kvarn_only_width_under_float32_loads_fp16(kvarn_ops_ok,
+                                                        monkeypatch):
+    """KV_BITS=5 under float32 activations loaded before kvarn declined
+    float32. auto still picks kvarn and the decline keeps the KV fp16,
+    where residency failed."""
+    monkeypatch.setenv("KV_BITS", "5")
+    monkeypatch.setenv("GMLX_ACTIVATION_DTYPE", "float32")
+    monkeypatch.delenv("MLX_VLM_GGUF_SPECULATIVE", raising=False)
+    model = _model()
+    model.config.head_dim = 128
+    rg = _rg(model=model, kv_bits=5.0)
+    pol = skv.resolve_for_load(rg, "m")
+    assert rg.kv_quant_scheme == "kvarn" and "no 5-bit" in pol.auto
+    for p in (pol.single, pol.batched):
+        assert p.verdict == "dropped" and "float32 activations" in p.reason
+
+
 def test_kvarn_resolve_prices_record_and_regions(kvarn_ops_ok, monkeypatch):
     from gmlx.cache.kv_policy import kvarn_fixed_tokens
 

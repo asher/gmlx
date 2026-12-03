@@ -51,6 +51,9 @@ GROUP = 128
 HEAD_DIMS = (128, 256, 512)
 KVARN_BITS = (2, 3, 4, 5, 6, 8)
 KVARN_DEFAULT_TAIL = 1024
+# kvarn_unsupported's reason under float32 activations. auto keeps a width
+# only kvarn has on it, as a decline to fp16 KV rather than a refusal.
+FLOAT32_REASON = "float32 activations (kvarn dequantizes to float16 or bfloat16)"
 
 _log = logging.getLogger(__name__)
 
@@ -134,7 +137,7 @@ def kvarn_unsupported(model) -> str | None:
     # kq dequantizes a sealed group to float16 or bfloat16 only, so the
     # first sealed group under float32 activations raised.
     if activation_dtype(getattr(model, "model_type", None)) == mx.float32:
-        return "float32 activations (kvarn dequantizes to float16 or bfloat16)"
+        return FLOAT32_REASON
     dims = kvarn_head_dims(model)
     if dims == {-1}:
         return "MLA latent KV cache (K and V share storage)"

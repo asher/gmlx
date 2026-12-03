@@ -92,22 +92,30 @@ def test_unsupported_float32_activations(kvarn_ops_ok, monkeypatch):
     assert kvarn_unsupported(FakeLM()) is None
 
 
+def _float32_llama(vocab_size=100):
+    """One float32 llama layer at a kvarn head dim."""
+    import mlx.core as mx
+    from gmlx._vendor.mlx_lm.models import llama
+
+    mx.random.seed(0)
+    model = llama.Model(llama.ModelArgs(
+        model_type="llama", hidden_size=64, num_hidden_layers=1,
+        intermediate_size=64, num_attention_heads=4, num_key_value_heads=2,
+        head_dim=128, rms_norm_eps=1e-6, vocab_size=vocab_size))
+    model.set_dtype(mx.float32)
+    return model
+
+
 @needs_kvarn_ops
 def test_float32_activations_decline_and_decode(monkeypatch, capsys):
     """Asked for kvarn under float32 activations, the first sealed group
     raised "out_dtype must be float16 or bfloat16". The scheme declines
     with one line and the cache stays fp16."""
     import mlx.core as mx
-    from gmlx._vendor.mlx_lm.models import llama
 
     monkeypatch.delenv("GMLX_KVARN", raising=False)
     monkeypatch.setenv("GMLX_ACTIVATION_DTYPE", "float32")
-    mx.random.seed(0)
-    model = llama.Model(llama.ModelArgs(
-        model_type="llama", hidden_size=64, num_hidden_layers=1,
-        intermediate_size=64, num_attention_heads=4, num_key_value_heads=2,
-        head_dim=128, rms_norm_eps=1e-6, vocab_size=100))
-    model.set_dtype(mx.float32)
+    model = _float32_llama()
     prompt_cache = setup_kvarn_cache(model, 6, 0, None)
     cache = prompt_cache if prompt_cache is not None else model.make_cache()
     logits = model(mx.array([[(3 * j) % 98 + 1 for j in range(300)]]), cache=cache)
@@ -117,6 +125,44 @@ def test_float32_activations_decline_and_decode(monkeypatch, capsys):
     mx.eval(logits)
     assert prompt_cache is None
     assert "float32 activations" in capsys.readouterr().err
+
+
+def _byte_tokenizer():
+    from tokenizers import Tokenizer, decoders, models, pre_tokenizers
+    from transformers import PreTrainedTokenizerFast
+
+    from gmlx._vendor.mlx_lm.tokenizer_utils import BPEStreamingDetokenizer
+
+    BPEStreamingDetokenizer.make_byte_decoder()
+    chars = sorted(BPEStreamingDetokenizer._byte_decoder.items(),
+                   key=lambda kv: kv[1])
+    tok = Tokenizer(models.BPE(vocab={ch: i for i, (ch, _) in enumerate(chars)},
+                               merges=[]))
+    tok.pre_tokenizer = pre_tokenizers.ByteLevel(add_prefix_space=False)
+    tok.decoder = decoders.ByteLevel()
+    return PreTrainedTokenizerFast(tokenizer_object=tok, eos_token="<eos>")
+
+
+@pytest.mark.parametrize("scheme", [None, "kvarn"])
+def test_run_kvarn_only_width_under_float32_decodes_fp16(
+        kvarn_ops_ok, monkeypatch, capsys, scheme):
+    """gmlx run --kv-bits 5 under float32 activations: auto picks kvarn as
+    it did before kvarn declined float32, and the decline keeps the KV
+    fp16 as under an explicit --kv-quant-scheme kvarn, where the run
+    exited 2."""
+    from gmlx.gen.generation import generate
+
+    monkeypatch.setenv("GMLX_ACTIVATION_DTYPE", "float32")
+    prompt = [(3 * j) % 250 + 1 for j in range(300)]
+    text = generate(_float32_llama(vocab_size=300), _byte_tokenizer(), prompt,
+                    max_tokens=4, temp=0.0, kv_bits=5, kv_quant_scheme=scheme,
+                    apply_chat_template=False)
+    err = capsys.readouterr().err
+    assert isinstance(text, str)
+    assert ("warning: --kv-quant-scheme kvarn dropped: float32 activations"
+            in err)
+    assert ("auto picked kvarn: affine has no 5-bit width" in err) == (
+        scheme is None)
 
 
 def test_unsupported_mixed_dims(kvarn_ops_ok, monkeypatch):

@@ -614,7 +614,8 @@ def auto_kv_scheme(model, *, kv_bits, stack=None, kinds=None, mtp=False,
     wherever kvarn would decline, so that a width the user asked for is
     never dropped to fp16 by the default. A flag that only one scheme
     reads picks that scheme, unless kvarn cannot take the model; a width
-    only kvarn has then raises KvAutoError.
+    only kvarn has then raises KvAutoError, except under float32
+    activations, where auto picks kvarn and its decline keeps the KV fp16.
 
     ``decline`` names a path of the caller that has no kvarn cache.
     ``kinds`` (the _classify kinds of each cache) stands in for
@@ -696,6 +697,12 @@ def auto_kv_scheme(model, *, kv_bits, stack=None, kinds=None, mtp=False,
         if no is None:
             return "kvarn", kvarn_flag
         if width is not None and width not in VALID_BITS:
+            from gmlx.cache.kvarn_cache import FLOAT32_REASON
+
+            if no == FLOAT32_REASON:
+                # These loads ran before kvarn declined float32. kvarn's
+                # own decline keeps their KV fp16 with one line.
+                return "kvarn", kvarn_flag
             raise KvAutoError(
                 f"--kv-bits {width} needs kvarn, which cannot take this "
                 f"model: {no}")
