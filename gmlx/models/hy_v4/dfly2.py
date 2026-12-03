@@ -87,6 +87,14 @@ def _cache_offset(entry) -> int:
     return int(cache.offset)
 
 
+def _batch_entry(entry) -> bool:
+    """Whether a layer's cache entry is a decode batch's: its offset is an
+    array of one per row. The drafter speculates for one sequence, and a
+    batch's steps run without it."""
+    cache, _ = hy.split_cache(entry)
+    return isinstance(getattr(cache, "offset", None), mx.array)
+
+
 def _last_keys(anchor, width: int) -> mx.array:
     """Positions [width] of the last ``width`` keys before ``anchor`` (an
     int, or an int32 array a counted draft has not read), from 0 while
@@ -315,6 +323,12 @@ class HyV4DFly2Drafter(nn.Module):
 
     def _tap(self, i: int, entry, top_k) -> None:
         if entry is None:
+            return
+        if _batch_entry(entry):
+            # A decode batch's step, with the drafter armless: nothing to
+            # read. The reads of the cache before it are dropped, so a
+            # draft never reads a cache the batch left behind.
+            self._reads.clear()
             return
         if i == 0:
             self._reads[0] = (weakref.ref(entry), None, None)

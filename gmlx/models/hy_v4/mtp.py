@@ -68,6 +68,14 @@ class HyV4SpecHooks:
     def speculative_verify_hidden(self, verify_input: mx.array, prompt_cache):
         return self.model(verify_input, prompt_cache), {}, None
 
+    def one_row_cache(self, prompt_cache: list) -> None:
+        """Re-lay a decode batch of one row as the caches of one sequence,
+        in place (``model.one_row_cache``): the engine calls this before
+        it arms a drafter on a batch drained to one row, whose verify
+        reads several tokens and whose drafter reads the target's keys by
+        position."""
+        prompt_cache[:] = hy.one_row_cache(prompt_cache, self.make_cache())
+
     def rollback_speculative_cache(
         self, prompt_cache, gdn_states, accepted, block_size: int
     ) -> None:

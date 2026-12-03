@@ -351,6 +351,11 @@ class HyV4FlashDFly2Drafter(base.HyV4DFly2Drafter):
     def _tap(self, i: int, entry, attn) -> None:
         if entry is None:
             return
+        if base._batch_entry(entry):
+            # A decode batch's step, with the drafter armless: nothing to
+            # read (full Hy4's tap).
+            self._reads.clear()
+            return
         if i == self._walk_layer:
             self._reads["walk"] = (weakref.ref(entry), None, None)
         if i in self._tapped:

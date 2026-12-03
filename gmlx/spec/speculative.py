@@ -4729,6 +4729,21 @@ def _owned_decode_rounds_batch(
         thinking_hook = None
         forced_queue.clear()
 
+    _one_row_fn = getattr(lm, "one_row_cache", None)
+
+    def _one_row_relayout() -> None:
+        """A target whose batch step takes one token a row (Hy4, Hy4-flash)
+        re-lays a batch drained to one row as the caches of one sequence
+        before it arms: the verify reads several tokens, and DFly2 reads
+        the keys by position. The window layers then take the spec path's
+        buffered ring, as after a prefill."""
+        if not callable(_one_row_fn) or len(active_idx) != 1:
+            return
+        _one_row_fn(prompt_cache)
+        _buffer_mtp_target_cache(prompt_cache, drafter, draft_block_size)
+        for c in prompt_cache:
+            _eval_cache(c)
+
     def _resume_ready() -> bool:
         """A gated batch back under the cap may re-arm and speculate again."""
         if not cap or len(active_idx) > cap:
@@ -4958,6 +4973,7 @@ def _owned_decode_rounds_batch(
             if _gated_pending is None:
                 gated = False
                 need_arm = True
+                _one_row_relayout()
                 _log_width_cap_once(
                     f"resume: B={len(active_idx)} <= cap={cap}; "
                     f"re-arming drafter")

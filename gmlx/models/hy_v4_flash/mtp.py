@@ -190,6 +190,15 @@ class HyV4FlashSpecHooks:
             set_undo_armed(False)
         return out, {}, sink
 
+    def one_row_cache(self, prompt_cache: list) -> None:
+        """Re-lay a decode batch of one row as the caches of one sequence,
+        in place (``hy_v4.model.one_row_cache``): the engine calls this
+        before it arms a drafter on a batch drained to one row. The batch
+        step takes one token a row, and a verify takes several."""
+        from gmlx.models.hy_v4.model import one_row_cache
+
+        prompt_cache[:] = one_row_cache(prompt_cache, self.make_cache())
+
     def rollback_speculative_cache(
         self, prompt_cache, gdn_states, accepted, block_size: int
     ) -> None:

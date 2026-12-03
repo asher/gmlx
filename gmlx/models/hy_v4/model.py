@@ -275,6 +275,56 @@ def positions_slot(cache):
     return member if isinstance(member, ArraysCache) else None
 
 
+def one_row_cache(cache: list, template: list) -> list:
+    """A decode batch's cache of one row as the caches of one sequence:
+    each entry of ``template`` (the model's own ``make_cache``) holding
+    that row, its keys past the row's left padding, its window unrolled,
+    its pools and its token history and image walk as the row's own. A
+    verify of several tokens a row runs on these, as after the row's own
+    prefill, and a later join lifts them back into a batch through each
+    class's ``merge``. An entry already of one sequence is kept."""
+    return [_one_row_entry(c, t) for c, t in zip(cache, template)]
+
+
+def _one_row_entry(entry, template):
+    from gmlx.cache.kv_cache import BatchKVCache, BatchRotatingKVCache
+    from gmlx.models.deepseek_v4.cache import DS4BatchPoolingCache
+
+    inner = getattr(entry, "caches", None)
+    if inner is not None:
+        entry.caches = tuple(_one_row_entry(c, t)
+                             for c, t in zip(inner, template.caches))
+        return entry
+    if isinstance(entry, ArraysCache):
+        rows = {int(c.shape[0]) for c in entry.cache if c is not None}
+        if rows - {1}:
+            raise ValueError(f"hy_v4: {sorted(rows)} rows, not one")
+        # The slots as they stand: extract slices each one, and an image
+        # walk's slot is None before the first image.
+        template.cache = list(entry.cache)
+        return template
+    if not isinstance(entry, (BatchKVCache, BatchRotatingKVCache,
+                              DS4BatchPoolingCache)):
+        return entry
+    rows = (len(entry.remainder) if isinstance(entry, DS4BatchPoolingCache)
+            else int(entry.left_padding.shape[0]))
+    if rows != 1:
+        raise ValueError(f"hy_v4: a batch of {rows} rows, not one")
+    solo = entry.extract(0)
+    if type(solo) is not type(template):
+        # A full layer's BatchKVCache gives a KVCache: the model's own
+        # class holds the rows, for its append and its refusals.
+        if not (isinstance(template, KVCache) and type(solo) is KVCache):
+            raise TypeError(f"hy_v4: a {type(solo).__name__} row for a "
+                            f"{type(template).__name__} layer")
+        template.keys, template.values = solo.keys, solo.values
+        template.offset = solo.offset
+        return template
+    if hasattr(template, "quantizable"):
+        solo.quantizable = template.quantizable
+    return solo
+
+
 def rope_at(x: mx.array, positions: mx.array, base: float,
             sections, traditional: bool, rope=None) -> mx.array:
     """Rope of ``x`` [..., N, D] at explicit ``positions``: [N], or [N, 3]
