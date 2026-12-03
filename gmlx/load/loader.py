@@ -1714,9 +1714,12 @@ def warm_family_kernels(model, model_type, act_dtype, log) -> int:
 
         n_warm, what = warm_kernel_pipelines(), "dsa indexer kernel pipelines"
     elif model_type in _ROUTER_WARM_TYPES:
-        from gmlx.models.hy_v4_flash.row_kernels import warm_router_rows
+        from gmlx.models.hy_v4_flash.row_kernels import (
+            warm_router_rows, warm_row_kernels)
 
-        n_warm, what = warm_router_rows(model, act_dtype), "router rows kernels"
+        n_warm = (warm_router_rows(model, act_dtype)
+                  + warm_row_kernels(model, act_dtype))
+        what = "router rows and row kernels"
     else:
         return 0
     if n_warm:

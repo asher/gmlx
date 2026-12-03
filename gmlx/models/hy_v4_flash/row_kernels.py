@@ -591,6 +591,71 @@ def warm_router_rows(model, dtype) -> int:
     return n
 
 
+def _row_shapes(model, dtype) -> tuple:
+    """The key and query row kernels' shapes in ``model`` for ``dtype``
+    rows: (rope order, heads, query width) of each attention the row
+    kernels take, and (rope order, heads, head width) of each indexer on
+    kq's route whose query ``idx_q`` builds."""
+    rows, idx = set(), set()
+    probe = mx.zeros((1, 1, LATENT + ROPE), dtype=dtype)
+    for _, m in model.named_modules():
+        if all(hasattr(m, k) for k in ("kv_a_layernorm", "rope", "num_heads",
+                                       "q_head_dim", "kv_lora_rank",
+                                       "qk_rope_head_dim")):
+            if eligible(probe, m.kv_a_layernorm, m.rope, m.kv_lora_rank,
+                        m.qk_rope_head_dim):
+                rows.add((bool(m.rope.traditional), int(m.num_heads),
+                          int(m.q_head_dim)))
+        elif getattr(m, "kq_route", False):
+            q = mx.zeros((1, 1, m.n_heads * m.head_dim), dtype=dtype)
+            if idx_q_eligible(q, m.rope, m.n_heads, m.head_dim, dtype):
+                idx.add((bool(m.rope.traditional), int(m.n_heads),
+                         int(m.head_dim)))
+    return rows, idx
+
+
+def warm_row_kernels(model, dtype) -> int:
+    """Build the key row, query rows and indexer query kernels at each
+    width of a decode step or verify block (1 to ``MAX_ROWS``) for the
+    shapes ``model`` takes, at load: each width is its own kernel, about
+    30 ms to build where the Metal compiler has not cached it, which would
+    land on that width's first call. Returns the kernels built. A failure
+    builds no more and logs one line: the rest build on first use."""
+    if dtype not in (mx.float16, mx.bfloat16) or mx.default_device() != mx.gpu:
+        return 0
+    from gmlx.eval_guard import guard
+
+    n = 0
+    try:
+        rows, idx = _row_shapes(model, dtype)
+        for trad, heads, qd in sorted(rows):
+            rope = nn.RoPE(ROPE, traditional=trad)
+            norm = nn.RMSNorm(LATENT)
+            norm.weight = mx.zeros((LATENT,), dtype=dtype)
+            for L in range(1, MAX_ROWS + 1):
+                kv = kv_row(mx.zeros((1, L, LATENT + ROPE), dtype=dtype),
+                            norm, rope, 0)
+                q = q_row(mx.zeros((1, heads, L, LATENT), dtype=dtype),
+                          mx.zeros((1, L, heads * qd), dtype=dtype), rope, 0)
+                guard.eval([kv, q], site="hy4-row-warm", owner="scratch")
+                n += 2
+        for trad, heads, hd in sorted(idx):
+            rope = nn.RoPE(ROPE, traditional=trad)
+            for L in range(1, MAX_ROWS + 1):
+                q = idx_q(mx.zeros((1, L, heads * hd), dtype=dtype), rope, 0,
+                          heads, dtype)
+                guard.eval(q, site="hy4-row-warm", owner="scratch")
+                n += 1
+    except Exception as e:  # a warm only: calls build on demand
+        from gmlx.load import loadlog
+
+        first = (str(e).strip().splitlines() or [""])[0][:200]
+        loadlog.warn(
+            f"[warm] row kernels: build failed after {n} "
+            f"({type(e).__name__}: {first}); the rest build on first use")
+    return n
+
+
 def router_logits(x: mx.array, weight: mx.array) -> mx.array:
     """``x`` [..., K] against the gate ``weight`` [E, K] -> fp32 logits
     [..., E], the sums of ``x.astype(float32) @ weight.T`` in another

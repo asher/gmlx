@@ -642,18 +642,23 @@ class HyV4FlashIndexer(nn.Module):
             return pool_cache.update_and_fetch(new_pooled)
         return new_pooled
 
-    def _select_kq(self, q, x, pooled, offset: int):
-        """The selection on kq's kernels: the pool rows scored where they
-        lie and a radix select, in place of a fp32 score of every head
-        against the whole pool and a sort per query. The head sum runs in
-        fp32 with fp32 head weights and the scores are stored in the
-        pool's 16-bit type, so pools tied in 16 bits at the threshold are
-        taken lowest index first where the ops path orders them in fp32.
-        None where the kernels do not apply."""
+    @property
+    def kq_route(self) -> bool:
+        """Whether the indexer's shape is the one kq's score and select
+        take: 16 heads of 128, pooled keys and a 511-wide select."""
+        return (self.n_heads == 16 and self.head_dim == 128
+                and self.kpool > 1 and self.select_k == 511
+                and "weight" in self.weights_proj)
+
+    def _select_kq(self, q, x, pooled, offset: int, kernels):
+        """The selection on kq's ``kernels`` (from ``_kq_kernels``) for a
+        16-bit query: the pool rows scored where they lie and a radix
+        select, in place of a fp32 score of every head against the whole
+        pool and a sort per query. The head sum runs in fp32 with fp32
+        head weights and the scores are stored in the pool's 16-bit type,
+        so pools tied in 16 bits at the threshold are taken lowest index
+        first where the ops path orders them in fp32."""
         B, H, L, D = q.shape
-        kernels = self._kq_kernels(L, pooled)
-        if kernels is None or q.dtype not in (mx.float16, mx.bfloat16):
-            return None
         score, select, chunk = kernels
         proj = self.weights_proj.weight
         held = self._w_scaled
@@ -684,7 +689,8 @@ class HyV4FlashIndexer(nn.Module):
             # Row p is visible to query j when p < (offset + j) // kpool.
             keys, q_offset = pooled, offset - 1
         scores = score(q.astype(keys.dtype), keys, w, q_offset, self.kpool)
-        # Pool ordinals fit in 31 bits: the same bits as int32, no copy.
+        # A view keeps every uint32 value's bits, as the astype to int32
+        # does, without a copy.
         sel = select(scores, self.select_k)[:, 0]
         return mx.stop_gradient(sel.view(mx.int32))
 
@@ -757,10 +763,11 @@ class HyV4FlashIndexer(nn.Module):
 
         q_lin = self.wq_b(qr)
         at = offset if pos is None else pos.start
-        on_kq = (self.n_heads == 16 and self.head_dim == 128
-                 and self.kpool > 1 and self.select_k == 511
-                 and "weight" in self.weights_proj
-                 and self._kq_kernels(L, pooled) is not None)
+        kernels = (self._kq_kernels(L, pooled)
+                   if self.kq_route and q_lin.dtype in (mx.float16,
+                                                        mx.bfloat16)
+                   else None)
+        on_kq = kernels is not None
         if (on_kq and at is not None and row_kernels.idx_q_eligible(
                 q_lin, self.rope, self.n_heads, self.head_dim,
                 pooled.dtype)):
@@ -779,9 +786,7 @@ class HyV4FlashIndexer(nn.Module):
             q = mx.concatenate([nope, pe], axis=-1)
 
         if on_kq:
-            sel = self._select_kq(q, x, pooled, offset)
-            if sel is not None:
-                return sel
+            return self._select_kq(q, x, pooled, offset, kernels)
 
         # fp32 head weights: they are sign-free, and a bf16 head gate moves
         # scores enough to flip near-tied pools.

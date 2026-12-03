@@ -1,8 +1,9 @@
 """The load-time kernel warms: every loader (text, vision, MTP target)
 builds the kernels of its model's family once after the install, at the
 model's activation dtype, before the first request. DeepSeek-V4 warms its
-dsa indexer pipelines, Hy4 and Hy4-flash their router rows kernels;
-DeepSeek-V4.1, whose kernels are other variants, warms none."""
+dsa indexer pipelines, Hy4 and Hy4-flash their router rows kernels and
+their row kernels (key row, query rows, indexer query) at each decode
+width; DeepSeek-V4.1, whose kernels are other variants, warms none."""
 from __future__ import annotations
 
 import mlx.core as mx
@@ -56,6 +57,10 @@ def _spy_warms(monkeypatch):
 
     def router(model, dtype):
         warmed.append(("router", model, dtype))
+        return 0
+
+    def rows(model, dtype):
+        warmed.append(("rows", model, dtype))
         raise _Stop
 
     def dsa():
@@ -63,6 +68,7 @@ def _spy_warms(monkeypatch):
         raise _Stop
 
     monkeypatch.setattr(row_kernels, "warm_router_rows", router)
+    monkeypatch.setattr(row_kernels, "warm_row_kernels", rows)
     monkeypatch.setattr(dsv4, "warm_kernel_pipelines", dsa)
     return warmed
 
@@ -129,10 +135,11 @@ def test_a_load_warms_the_kernels_of_the_model_it_built(
     if warm is None:
         assert warmed == []
         return
-    kind, model, dtype = warmed[0]
-    assert kind == warm
-    if kind == "router":
-        assert model is shell and dtype == activation_dtype(model_type)
+    assert [w[0] for w in warmed] == (
+        ["router", "rows"] if warm == "router" else [warm])
+    for kind, model, dtype in warmed:
+        if kind != "dsa":
+            assert model is shell and dtype == activation_dtype(model_type)
 
 
 @pytest.mark.parametrize("model_type", [
@@ -148,8 +155,9 @@ def test_the_warm_logs_what_it_built(monkeypatch):
     from gmlx.models.hy_v4_flash import row_kernels
 
     monkeypatch.setattr(row_kernels, "warm_router_rows", lambda m, d: 9)
+    monkeypatch.setattr(row_kernels, "warm_row_kernels", lambda m, d: 5)
     lines = []
     assert loader.warm_family_kernels(nn.Module(), "hy_v4_flash",
-                                      mx.bfloat16, lines.append) == 9
+                                      mx.bfloat16, lines.append) == 14
     assert len(lines) == 1 and lines[0].startswith(
-        "[warm] 9 router rows kernels compiled")
+        "[warm] 14 router rows and row kernels compiled")
