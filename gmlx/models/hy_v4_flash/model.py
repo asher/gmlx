@@ -749,13 +749,15 @@ class HyV4FlashIndexer(nn.Module):
         B, H, L, D = q.shape
         score, select, chunk = kernels
         held = self._scaled_weights()
-        if L > 1 and row_kernels.router_eligible(x, held[2],
-                                                 "GMLX_HY4_IDX_W_ROWS"):
-            # The head weights of a call of 2 to 8 rows (a verify block, or
-            # a short prefill chunk) on the router's row kernel. MLX
-            # takes a fp32 matmul of 2 to 8 rows to its tensor-op gemm,
-            # about 7x the time here and short of fp32; the kernel sums in
-            # fp32, as the one-row gemv of a decode step does.
+        if row_kernels.router_eligible(x, held[2], "GMLX_HY4_IDX_W_ROWS"):
+            # The head weights of a call of 1 to 8 rows (a decode step, a
+            # verify block, or a short prefill chunk) on the router's row
+            # kernel, in fp32. MLX takes a fp32 matmul of 2 to 8 rows to
+            # its tensor-op gemm, about 7x the time here and short of
+            # fp32. A decode step takes the kernel too, so its weights
+            # carry the bits its row of a decode batch carries
+            # (select_rows): the one-row gemv sums in another order, and
+            # a pool tied in 16 bits went another way.
             w = row_kernels.router_logits(x, held[2])
         else:
             w = x.astype(mx.float32) @ held[1]

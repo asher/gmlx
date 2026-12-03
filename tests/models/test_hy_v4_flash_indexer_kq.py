@@ -160,10 +160,10 @@ def test_a_prefill_chunk_picks_the_fp32_top_pools(dtype):
 
 @pytest.mark.parametrize("dtype", [mx.bfloat16, mx.float16])
 def test_a_verify_block_takes_its_head_weights_in_fp32(monkeypatch, dtype):
-    """At 2 to 8 rows the head weights run on the router's row kernel, in
+    """At 1 to 8 rows the head weights run on the router's row kernel, in
     fp32 (a fp32 matmul of a few rows runs short of it on a tensor-op
-    GPU), and the picks are the fp64 top pools. One row keeps the matmul,
-    a one-row gemv, and GMLX_HY4_IDX_W_ROWS=0 keeps it everywhere."""
+    GPU), and the picks are the fp64 top pools. GMLX_HY4_IDX_W_ROWS=0
+    keeps the matmul."""
     if (mx.default_device().type != mx.DeviceType.gpu
             or flash._kq_indexer_kernels() is None
             or flash.row_kernels._router_kernel() is None):
@@ -190,7 +190,7 @@ def test_a_verify_block_takes_its_head_weights_in_fp32(monkeypatch, dtype):
         qr = mx.random.normal((1, length, RANK)).astype(dtype)
         sel = idx(x, qr, pool, offset)
         mx.eval(sel)
-        assert calls == ([] if length == 1 else [length])
+        assert calls == [length]
         ref = _ref_scores(idx, x, qr, pool.pooled, offset, exact_w=True)
         got = np.array(sel)[0]
         for j in range(length):
@@ -339,3 +339,52 @@ def test_a_decode_width_query_takes_one_dispatch_with_the_same_picks(
         assert got.dtype == want.dtype == mx.int32
         np.testing.assert_array_equal(np.array(got), np.array(want))
         offset += length
+
+
+@pytest.mark.parametrize("dtype", [mx.bfloat16, mx.float16])
+def test_a_decode_step_scores_its_pools_as_its_row_of_a_decode_batch(
+        monkeypatch, dtype):
+    """A request's decode step alone and its row of a decode batch
+    (select_rows) score the pools with the same query, keys and head
+    weights, bit for bit, and so pick the same pools. The step alone took
+    its head weights on the one-row gemv and the batch row on the row
+    kernel; the two sums round apart, and a pool tied in 16 bits at the
+    threshold went one way alone and the other in the batch."""
+    if (mx.default_device().type != mx.DeviceType.gpu
+            or flash._kq_indexer_kernels() is None
+            or flash.row_kernels._router_kernel() is None):
+        pytest.skip("kq indexer kernels unavailable")
+    hidden = 512
+    seen = []
+    score, select = flash._kq_indexer_kernels()
+
+    def rec(q, keys, w, *a, **kw):
+        seen.append((q, keys, w))
+        return score(q, keys, w, *a, **kw)
+
+    monkeypatch.setattr(flash, "_kq_indexer_kernels", lambda: (rec, select))
+    idx = _indexer(dtype, hidden)
+    pools = []
+    for _ in range(2):
+        mx.random.seed(17)
+        n0 = TOPK + 401
+        pool = flash.DS4PoolingCache(KPOOL, lookback=False)
+        idx(mx.random.normal((1, n0, hidden)).astype(dtype),
+            mx.random.normal((1, n0, RANK)).astype(dtype), pool, 0)
+        pools.append(pool)
+    batch = type(pools[1]).merge([pools[1]])
+    offset = n0
+    # Past two pool groups, so the batch's own pooled keys are read too.
+    for step in range(2 * KPOOL + 1):
+        x = mx.random.normal((1, 1, hidden)).astype(dtype)
+        qr = mx.random.normal((1, 1, RANK)).astype(dtype)
+        seen.clear()
+        alone = idx(x, qr, pools[0], offset)
+        row, binds = idx.select_rows(x, qr, batch, (offset,))
+        mx.eval(alone, row)
+        assert binds == [True] and len(seen) == 2
+        for a, b in zip(*seen):
+            assert a.shape == b.shape and a.dtype == b.dtype
+            assert mx.array_equal(a, b).item(), step
+        np.testing.assert_array_equal(np.array(alone), np.array(row))
+        offset += 1
