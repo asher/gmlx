@@ -449,6 +449,39 @@ def test_mla_decline_checks_every_layer(monkeypatch):
     assert "kimi_k3 attention reads the latent cache" in pol.single.reason
 
 
+def test_mla_decline_sees_a_layer_list_of_attentions(monkeypatch):
+    """LongCat-Flash holds two MLA attentions per layer in a list. The
+    decline walk missed them, so --kv-bits packed their caches and every
+    forward raised; KV now stays fp16 with the reason."""
+    import mlx.core as mx
+
+    from gmlx._vendor.mlx_lm.models import longcat_flash as lc
+    from gmlx._vendor.mlx_vlm.generate import ar
+
+    monkeypatch.setenv("KV_BITS", "8")
+    monkeypatch.setenv("KV_QUANT_SCHEME", "uniform")
+    mx.random.seed(0)
+    model = lc.Model(lc.ModelArgs(
+        model_type="longcat_flash", attention_method="MLA",
+        zero_expert_type="identity", hidden_size=64, ffn_hidden_size=64,
+        moe_topk=2, expert_ffn_hidden_size=32, n_routed_experts=4,
+        zero_expert_num=1, num_layers=3, vocab_size=64,
+        max_position_embeddings=512, num_attention_heads=2, kv_lora_rank=64,
+        q_lora_rank=32, qk_rope_head_dim=64, qk_nope_head_dim=32,
+        v_head_dim=32, routed_scaling_factor=1.0, rms_norm_eps=1e-6,
+        rope_theta=10000.0, mla_scale_q_lora=True, mla_scale_kv_lora=True,
+        attention_bias=False))
+    rg = _rg(model=model)
+    pol = skv.resolve_for_load(rg, "longcat")
+    assert pol.single.verdict == "dropped" and pol.batched.verdict == "dropped"
+    assert "longcat_flash attention reads the latent cache" in pol.single.reason
+    assert rg.kv_bits is None
+    cache = ar._make_cache(model, [0], kv_bits=rg.kv_bits, kv_group_size=64)
+    y = model(mx.array([[1, 2, 3, 4]]), cache=cache)
+    mx.eval(y)
+    assert y.shape == (1, 4, 64)
+
+
 def test_mla_that_reads_quantized_kv_quantizes(monkeypatch):
     """An MLA attention that dequantizes its fetch (GLM-5.3) keeps its
     affine KV."""
