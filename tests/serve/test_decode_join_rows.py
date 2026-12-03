@@ -21,9 +21,8 @@ the server's ``ResponseGenerator._new_batch_gen`` on a ResponseGenerator
 shell (test_prompt_batch_refusal). The token comparison runs on the CPU
 device: a batched float32 matmul on the GPU rounds differently from a
 one-row one, and a top-k key selection can turn that into another token.
-The kq route runs on the GPU at the route's shapes, where a solo run does
-not repeat its own tokens exactly, so that run checks that every request
-finishes on the row forms.
+The kq route runs on the GPU at the route's shapes, in float16, and there
+too the joined rows decode their solo tokens.
 """
 
 from __future__ import annotations
@@ -320,13 +319,16 @@ elif mode == "kv":
                 res[f"{name} {label} {scenario}"] = got
 else:
     # Past the key budget of 512 on both rows, with different offsets.
-    got = serve(hy_v4_kq, None, "join", (560, 600), KQ_TOKENS, 256)
-    got.update(SEEN)
-    res["hy_v4 kq join"] = got
+    for scenario in ("solo", "join"):
+        SEEN.update(msa_joined=0, kq_joined=0)
+        got = serve(hy_v4_kq, None, scenario, (560, 600), KQ_TOKENS, 256)
+        got.update(SEEN)
+        res[f"hy_v4 kq {scenario}"] = got
 print(json.dumps(res))
 '''
 
 MAX_TOKENS = 16
+KQ_TOKENS = 16
 AFTER_JOIN = {
     "minimax_m3": ["BatchKVCache", "BatchMSAKVCache", "BatchMSAKVCache"],
     "hy_v4": ["BatchHyV4KVCache"] * 3,
@@ -443,9 +445,11 @@ def test_hy4_join_on_the_kq_selection_route():
     """The padded batch handed the route an array of row offsets, which it
     refuses with a TypeError, at the first joined step past the budget."""
     res, _ = _run("kq")
-    got = res["hy_v4 kq join"]
+    solo, got = res["hy_v4 kq solo"], res["hy_v4 kq join"]
+    assert solo["error"] is None
+    assert [len(t) for t in solo["tokens"]] == [KQ_TOKENS] * 2
     assert got["error"] is None
     assert got["rows"] == 2
     assert got["after_join"] == AFTER_JOIN["hy_v4"]
-    assert [len(t) for t in got["tokens"]] == [16, 16]
+    assert got["tokens"] == solo["tokens"]
     assert got["kq_joined"] > 0

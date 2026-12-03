@@ -128,6 +128,33 @@ def test_the_env_flag_returns_the_ops_path(monkeypatch, hc_and_norm):
     assert mx.array_equal(collapsed, norm(ref_c))
 
 
+@pytest.mark.parametrize("dtype", [mx.float16, mx.bfloat16])
+def test_a_mixer_cast_off_float32_takes_the_ops(hc_and_norm, dtype):
+    """set_dtype casts the mixer's fn, base and scale with the rest of a
+    model. The collapse kernels read them as float32, past the end of fn,
+    and the collapsed input moved from run to run."""
+    hc, norm = hc_and_norm
+    hc.set_dtype(dtype)
+    assert hc.fn.dtype == hc.base.dtype == hc.scale.dtype == dtype
+    x = (mx.random.normal((1, 7, HC, D)) * 0.5).astype(mx.float16)
+    y = (mx.random.normal((1, 7, D)) * 0.5).astype(mx.float16)
+    post = mx.random.uniform(0.0, 2.0, (1, 7, HC))
+    mx.eval(x, y, post)
+    if not ihc_kernels.eligible(x, HC):
+        pytest.skip("fused iHC route unavailable on this device")
+
+    collapsed, got_post = hc.pre_norm(x, norm)
+    ref_c, ref_p = hc.pre(x)
+    assert mx.array_equal(collapsed, norm(ref_c)).item()
+    assert mx.array_equal(got_post, ref_p).item()
+
+    h, collapsed, got_post = hc.expand_pre_norm(y, x, post, norm)
+    ref_c, ref_p = hc.pre(h)
+    assert mx.array_equal(collapsed, norm(ref_c)).item()
+    assert mx.array_equal(got_post, ref_p).item()
+    assert not ihc_kernels.eligible(x, HC, hc._mixer())
+
+
 @pytest.mark.parametrize("dtype", [mx.float32, mx.int8])
 def test_only_half_precision_streams_take_the_kernel(dtype):
     x = mx.zeros((1, 2, HC, D), dtype=dtype)
