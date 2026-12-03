@@ -63,8 +63,8 @@ adhere to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   first finishes, where every request in flight failed.
 - MiniMax-M3, Hy4 and Qwen3.8-Flash-Next serve requests that arrive together,
   where every request in flight failed with `GMLX_DECODE_BATCH` above 8.
-- Qwen3.8-Flash-Next with the prompt cache on serves requests that arrive
-  together capped at 16 reply tokens, where every request in flight failed.
+- Qwen3.8-Flash-Next with the prompt cache on serves short prompts that arrive
+  together with a reply cap of 16 tokens or less, where every request failed.
 - MiniMax-M3 keeps its sparse attention on a request that joins others in
   decode, where the joined requests ran dense attention and wrote other text.
 - Hy4 serves a request that joins others in decode at long context, where

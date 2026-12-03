@@ -407,16 +407,15 @@ def _member_refuses(c) -> bool:
     """True if mlx-vlm's batch constructor has no batch form for ``c``.
 
     Mirrors ``to_batch_cache`` in ``ar._make_cache``: a member with a
-    ``to_batch`` batches unless that is ``refusals.refuse_batch``; a
-    RotatingKVCache batches unless it keeps tokens; any other member batches
-    only on one of the constructor's arms.
+    ``to_batch``, on its class or on the instance, batches unless that is
+    ``refusals.refuse_batch``; a RotatingKVCache batches unless it keeps
+    tokens; any other member batches only on one of the constructor's arms.
     """
     from gmlx.cache import kv_cache as kc
-    from gmlx.cache.refusals import refuse_batch
+    from gmlx.cache.refusals import keeps_own_rows
 
-    to_batch = getattr(type(c), "to_batch", None)
-    if to_batch is not None:
-        return to_batch is refuse_batch
+    if getattr(c, "to_batch", None) is not None:
+        return keeps_own_rows(c)
     if isinstance(c, kc.CacheList):
         return refuses_prompt_batch(c.caches)
     if isinstance(c, tuple):

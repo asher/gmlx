@@ -546,14 +546,28 @@ def test_prefill_gate_leaves_non_pooled_alone(monkeypatch):
 
 
 def _stacks():
-    """Cache stacks as the model families build them."""
-    from gmlx.cache.kv_cache import (ArraysCache, CacheList, KVCache,
-                                     RotatingKVCache)
+    """Cache stacks as the model families build them, and entries that
+    reach the constructor's last arm."""
+    import types
+
+    from gmlx._vendor.mlx_vlm.models.minimax_m3_vl.language import \
+        MiniMaxM3KVCache
+    from gmlx.cache.kv_cache import (ArraysCache, CacheList,
+                                     ConcatenateKVCache, KVCache,
+                                     QuantizedKVCache, RotatingKVCache,
+                                     SimpleKVCache, StaticPrefixKVCache)
     from gmlx.cache.kv_policy import hold_fp16
+    from gmlx.cache.refusals import refuse_batch
     from gmlx.models.granite_switch.model import SwitchRouterCache
     from gmlx.models.hy_v4.model import HyV4KVCache
+    from gmlx.models.hy_v4_flash.model import HyV4FlashKVCache
     from gmlx.models.minimax_m3 import MSAKVCache
     from gmlx.models.qwen4_exp.model import QSAKVCache
+
+    def instance_refusal():
+        c = KVCache()
+        c.to_batch = types.MethodType(refuse_batch, c)
+        return [c]
 
     return {
         "plain": (False, lambda: [KVCache(), KVCache()]),
@@ -570,6 +584,22 @@ def _stacks():
                                            DS4PoolingCache(4))]),
         "fp16 hold": (True, lambda: [hold_fp16(KVCache()), KVCache()]),
         "keep": (True, lambda: [RotatingKVCache(64, keep=4)]),
+        "hy4 flash": (True, lambda: [HyV4FlashKVCache()]),
+        "hy4 flash indexer": (True, lambda: [CacheList(
+            HyV4FlashKVCache(), DS4PoolingCache(4, lookback=False),
+            ArraysCache(1))]),
+        # Florence-2 builds tuples of members that batch.
+        "tuple": (False, lambda: [(SimpleKVCache(), SimpleKVCache())]),
+        "tuple msa": (True, lambda: [(KVCache(), MSAKVCache())]),
+        # The copied minimax_m3_vl cache brings its own batch form.
+        "copied minimax": (False, lambda: [KVCache(), MiniMaxM3KVCache()]),
+        "instance refusal": (True, instance_refusal),
+        # No arm takes these.
+        "bare pools": (True, lambda: [DS4PoolingCache(4), KVCache()]),
+        "concatenate": (True, lambda: [ConcatenateKVCache()]),
+        "static prefix": (True, lambda: [StaticPrefixKVCache(64)]),
+        "quantized": (True, lambda: [QuantizedKVCache()]),
+        "none": (True, lambda: [None, KVCache()]),
     }
 
 
