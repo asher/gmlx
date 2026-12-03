@@ -77,6 +77,8 @@ adhere to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   and runs and chats with it or `--kv-bits`, where every request failed.
 - MiniMax-M3 from an mlx-vlm checkpoint serves under `--kv-bits` or kvarn the
   same text as `gmlx run`, where the served text differed.
+- Serve keeps the last layer of Falcon-H1 and other hybrid stacks fp16 under
+  `--kv-bits`, as `gmlx run` and the fit check do, so served text can change.
 - The boot capacity table and the fit check of `gmlx run` and `chat` no longer
   overstate the context Gemma 2, Gemma 3 and Hy4-flash GGUFs fit in memory.
 - A chat model preload that waits on memory at startup is retried for up to
