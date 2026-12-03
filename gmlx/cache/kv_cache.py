@@ -814,9 +814,9 @@ def _ordered_size(cache) -> int:
 # path, which rebinds ``keys`` and ``values`` and writes nothing in place,
 # so the attribute references from before the update and the update's
 # inputs give an exact undo, and ``trim(n)`` then replays the kept prefix
-# as a normal update. The batch update changes the ``offset`` and
-# ``left_padding`` arrays in place (``+=``, ``-=``), so the stash copies
-# them.
+# as a normal update. The batch update rebinds the ``offset`` and
+# ``left_padding`` arrays too, so references would keep them; the stash
+# copies them anyway, two arrays of one value per row.
 #
 # Stashing is armed only around the DeepSeek-V4 MTP verify forward, so a
 # prefix-cache trim never sees a cache that reports itself trimmable when
