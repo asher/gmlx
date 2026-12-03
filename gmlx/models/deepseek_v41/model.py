@@ -1745,6 +1745,10 @@ class DeepseekV41Model(PipelineMixin, nn.Module):
             cache = [None] * len(self.layers)
         mask_cache, _, _ = self._split_cache(0, cache[0], CacheList)
         offset = mask_cache.offset if mask_cache is not None else 0
+        if isinstance(offset, mx.array):
+            # A batch cache adds to its offset array in place, so layer 0's
+            # update would move the offset every later layer reads.
+            offset = mx.array(offset)
 
         # Image tokens take no part in an n-gram and get no engram write.
         engram_mask = None if image_mask is None else ~image_mask
