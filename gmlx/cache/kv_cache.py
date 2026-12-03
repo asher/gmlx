@@ -49,6 +49,35 @@ def should_quantize_kv_layer(layer_idx: int, num_layers: int) -> bool:
     return layer_idx < num_layers - 1
 
 
+def refuses_padded_merge(c) -> bool:
+    """Whether cache ``c``, a class or an instance, carries the refusal
+    members of gmlx.cache.refusals: its rows keep state a padded batch row
+    drops, so its merge must be its own. A ``to_batch`` bound on the
+    instance counts as one set on the class."""
+    from .refusals import refuse_batch
+
+    to_batch = getattr(c, "to_batch", None)
+    return (getattr(to_batch, "__func__", to_batch) is refuse_batch
+            or bool(getattr(c, "preserve_auxiliary_kv_state", False)))
+
+
+def check_padded_merge(cls, caches) -> None:
+    """Raise TypeError if ``cls`` or an entry of ``caches`` refuses the
+    padded merge of KVCache and RotatingKVCache (refuses_padded_merge).
+
+    A class that inherits that merge would land in a padded batch that
+    holds keys and values only, and its layer would decode the joined rows
+    without the rest of their state. Such a class defines its own merge
+    (gmlx.cache.row_batch); one that does not fails here instead of
+    decoding other tokens."""
+    for c in (cls, *caches):
+        if refuses_padded_merge(c):
+            name = (c if isinstance(c, type) else type(c)).__name__
+            raise TypeError(
+                f"{name} keeps state a padded batch row drops and has no "
+                "merge of its own")
+
+
 def kv_policy_flags(caches) -> list[bool]:
     """``should_quantize_kv_layer`` for each entry of a cache stack. An
     entry that sets ``kv_policy_exempt`` (a side cache past the trunk, such
@@ -716,7 +745,10 @@ class KVCache(_BaseCache):
         return create_attention_mask(*args, offset=self.offset, **kwargs)
 
     @classmethod
-    def merge(_, caches):
+    def merge(cls, caches):
+        # gmlx: a subclass with row state of its own merges by its own
+        # merge, never into this padded one (check_padded_merge).
+        check_padded_merge(cls, caches)
         return BatchKVCache.merge(caches)
 
     def prefix_cache_merge(self, rows, prefix_lens):
@@ -1093,7 +1125,9 @@ class RotatingKVCache(_BaseCache):
                 return mask
 
     @classmethod
-    def merge(_, caches):
+    def merge(cls, caches):
+        # gmlx: as KVCache.merge (check_padded_merge).
+        check_padded_merge(cls, caches)
         return BatchRotatingKVCache.merge(caches)
 
     def empty(self):
@@ -1877,6 +1911,12 @@ class CacheList(_BaseCache):
 
     @classmethod
     def merge(cls, caches):
+        # gmlx: a lead member whose class sets ``merge_entries`` takes the
+        # entries whole (hy_v4's latent with its indexer cache), so each
+        # row keeps the members beside it.
+        take = getattr(type(caches[0].caches[0]), "merge_entries", None)
+        if take is not None:
+            return take(caches)
         cache = cls()
         cache.caches = tuple(
             caches[0].caches[i].merge([c.caches[i] for c in caches])

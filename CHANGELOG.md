@@ -65,6 +65,10 @@ adhere to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   where every request in flight failed with `GMLX_DECODE_BATCH` above 8.
 - Qwen3.8-Flash-Next with the prompt cache on serves requests that arrive
   together capped at 16 reply tokens, where every request in flight failed.
+- MiniMax-M3 keeps its sparse attention on a request that joins others in
+  decode, where the joined requests ran dense attention and wrote other text.
+- Hy4 serves a request that joins others in decode at long context, where
+  every request in flight failed.
 - A chat model preload that waits on memory at startup is retried for up to
   ten minutes, where it gave up and loaded on the first request.
 - Non-streamed chat requests with audio of an unknown format get a 400 that

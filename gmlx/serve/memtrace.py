@@ -66,11 +66,13 @@ def _arrays(v, depth: int = 2):
 def _leaf_caches(prompt_cache):
     """Flatten one CacheList level, same shape as prefill_decay's walk,
     and the rows of a cache that holds one cache per batch row (their
-    arrays are on the rows, so the wrapper alone counts zero)."""
+    arrays are on the rows, so the wrapper alone counts zero). A row that
+    is a whole CacheList entry (hy_v4's full layers) yields its members."""
     for entry in prompt_cache or ():
         subs = getattr(entry, "caches", None)
         if subs is None and getattr(entry, "holds_row_caches", False):
-            subs = entry.rows
+            subs = [m for r in entry.rows
+                    for m in (getattr(r, "caches", None) or (r,))]
         for c in subs or (entry,):
             yield c
 

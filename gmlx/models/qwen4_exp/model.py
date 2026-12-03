@@ -53,7 +53,7 @@ from gmlx.cache.attention import (
     create_ssm_mask,
     scaled_dot_product_attention,
 )
-from gmlx.cache.kv_cache import ArraysCache, KVCache, _BaseCache
+from gmlx.cache.kv_cache import ArraysCache, BatchKVCache, KVCache, _BaseCache
 from gmlx.envflags import env_bool, env_int
 from gmlx.gen import deferred_clear
 from gmlx.models.kq_levers import RecordTable, lever_cache_on
@@ -2028,7 +2028,7 @@ class QSAKVCache(KVCache):
             if any(getattr(e, "dense_lift", False) for e in entries):
                 # The padded batch class: keys and values only, each row
                 # dense over its whole context.
-                return super().merge(entries)
+                return BatchKVCache.merge(entries)
             return BatchQSAKVCache.merge(entries)
         if len(entries) != 1:
             return None
