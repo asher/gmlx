@@ -83,6 +83,8 @@ adhere to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   together with the text each writes alone, where a shorter one read other keys.
 - MiniMax-M3 from an mlx-vlm checkpoint serves a request that joins others in
   decode, or a batch after another, with the text each writes alone.
+- Bailing-MoE-linear serves the text `gmlx run` writes, as do LongCat-Flash and
+  DeepSeek-V3.2 sparse indexers with a local window; served text differed.
 - Serve keeps the last layer of Falcon-H1 and other hybrid stacks fp16 under
   `--kv-bits`, as `gmlx run` and the fit check do, so served text can change.
 - LongCat-Flash with `--kv-bits` keeps its KV fp16, as the other MLA models do,

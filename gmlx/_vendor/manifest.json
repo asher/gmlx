@@ -962,7 +962,7 @@
   "mlx_vlm/models/minimax_m3/minimax_m3.py": {"status": "verbatim", "upstream": "db07e9a9c9a27727656f1da30b59f77273fbdf69f66a2899219679aa1fb7eb84"},
   "mlx_vlm/models/minimax_m3_vl/__init__.py": {"status": "verbatim", "upstream": "4cb178feebcdda57cdb2c748773b8c7ab70ba55560c5f4b5f0330cb9fd02bcfd"},
   "mlx_vlm/models/minimax_m3_vl/config.py": {"status": "verbatim", "upstream": "adee604f7456cc651a91af0e5fc33cbf536667215bdb42ae7c48ffec23482a00"},
-  "mlx_vlm/models/minimax_m3_vl/language.py": {"sha256": "ea0fad426bb93b6c4eabf02055246b72963b330f038771f8a0c834e50cfd9fd5", "status": "edited", "upstream": "c0b393b3b7657f6a35861cc66493a107f164e050f0ee498f35fe4ceab0fb7c07"},
+  "mlx_vlm/models/minimax_m3_vl/language.py": {"sha256": "6afe186bfa90206cebc3c8cdaefc3b2d81734f308c248939a2618211be863d87", "status": "edited", "upstream": "c0b393b3b7657f6a35861cc66493a107f164e050f0ee498f35fe4ceab0fb7c07"},
   "mlx_vlm/models/minimax_m3_vl/minimax_m3_vl.py": {"status": "verbatim", "upstream": "f188955aedad4284403ae9e232bf3c1a5fa87a8d858008bc9d7963cc75d9f0c3"},
   "mlx_vlm/models/minimax_m3_vl/processing_minimax_m3_vl.py": {"status": "verbatim", "upstream": "06be57940675c61f534fa014cc8c5e28ac8303286c650f5c048596dd7745d371"},
   "mlx_vlm/models/minimax_m3_vl/vision.py": {"status": "verbatim", "upstream": "f3eb206909f6ffa0ef478ef1311efb3bf1935fb79def4d2527c10f914b8cdd42"},
@@ -1644,7 +1644,7 @@
   "mlx_vlm/trainer/orpo_trainer.py": {"sha256": "f5d902dc74cc48e811934bd090e222c83459c700cb363f91ee1497d68ace7e18", "status": "edited", "upstream": "77235aa4676e90618d5ed5f7a32649eded34578f4fe8b87832622b32f00ef4af"},
   "mlx_vlm/trainer/sft_trainer.py": {"status": "verbatim", "upstream": "a22413fa43b388b43f603c6a416c23e649128f3fedbebadd7520b0f0b3b12987"},
   "mlx_vlm/trainer/utils.py": {"status": "verbatim", "upstream": "18e817298c115928425f0880fa105f792dc22789487c51ab92675b7ff0dc5e75"},
-  "mlx_vlm/turboquant.py": {"sha256": "0d7e0bda7fcaf549666ee800b5ae3db0544a209258f262a56ee4e661c2ff0382", "status": "edited", "upstream": "97236efe29d3c35c10af8a48b065811b3a0b9e12dde30c6238f7c7b0edaaea51"},
+  "mlx_vlm/turboquant.py": {"sha256": "51f2edf51328df2024c3f6818680dfd27b7e317c3cbc08fb1c4fb5b4017ebef3", "status": "edited", "upstream": "97236efe29d3c35c10af8a48b065811b3a0b9e12dde30c6238f7c7b0edaaea51"},
   "mlx_vlm/utils.py": {"sha256": "52f1ac814bd3fba2098f0c49eff3d0edf8701db4a3ab635aaf6134b0230e58aa", "status": "edited", "upstream": "5637d6c66a60fab6f2b01998515e1d8e2ab2a6b7c2944e8d60a2d3eeaab10904"},
   "mlx_vlm/version.py": {"status": "verbatim", "upstream": "1b4af09032d2cada27afb89dafc99aeca6935274429f7f918a9ba6ef44527a1d"},
   "mlx_vlm/vision_cache.py": {"status": "verbatim", "upstream": "5db081a4ef9ee07bb1102c6a87b5fb4a0895821bb2c05d19e110ba6f700e4561"}
