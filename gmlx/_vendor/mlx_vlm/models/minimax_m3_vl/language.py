@@ -2216,7 +2216,21 @@ class LanguageModel(nn.Module):
                 or self._rope_deltas is None
                 or (cache_offsets is None and scalar_cache_offset == 0)
             )
-            if needs_rope_index:
+            if cache_offsets is not None:
+                # gmlx: a batch cache's offsets are each row's position, below
+                # zero over a cold prompt batch's padding. The rope state kept
+                # on the model gave a joined batch's first step the positions
+                # of its input ids (0 on every row), and a prompt batch after
+                # another one the earlier batch's state, without its padding.
+                # This model's rope index is the plain position with no delta
+                # (get_rope_index), so the offsets are exact.
+                delta = cache_offsets[:batch_size].astype(mx.int32)
+                if rope_deltas_kw is not None:
+                    delta = delta + rope_deltas_kw[:batch_size].squeeze(-1)
+                position_ids = (
+                    delta[:, None] + mx.arange(seq_length, dtype=mx.int32)[None, :]
+                )
+            elif needs_rope_index:
                 position_ids = None
                 if first_cache is not None:
                     position_ids = self._slice_cached_position_ids(
