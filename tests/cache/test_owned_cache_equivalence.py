@@ -59,9 +59,8 @@ LM_SAME = {
                   "filter", "finalize", "from_state", "is_trimmable", "merge",
                   "meta_state", "meta_state.setter", "nbytes", "prepare",
                   "size", "state", "state.setter", "trim"},
-    "BatchKVCache": {"empty", "extend", "extract", "is_trimmable",
-                     "make_mask", "nbytes", "prepare", "size", "trim",
-                     "update_and_fetch"},
+    "BatchKVCache": {"empty", "extend", "extract", "is_trimmable", "nbytes",
+                     "size", "trim", "update_and_fetch"},
     "BatchRotatingKVCache": {"_temporal_order", "_trim", "_update_concat",
                              "_update_in_place", "empty", "extend", "extract",
                              "finalize", "is_trimmable", "meta_state",
@@ -78,7 +77,7 @@ LM_OWN = {
                     "nbytes", "left_padding", "lengths"},
     "ChunkedKVCache": {"maybe_trim_front"},
     "BatchKVCache": {"filter", "finalize", "merge", "state", "state.setter",
-                     "batch_size", "is_single_row"},
+                     "batch_size", "is_single_row", "make_mask", "prepare"},
     "BatchRotatingKVCache": {"filter", "make_mask", "merge",
                              "update_and_fetch", "batch_size",
                              "is_single_row"},
@@ -116,6 +115,10 @@ OWNED_FIXES = {
             "033 extract 1", "034 filter", "035 extend", "039 deepcopy")}
     # from_state seeds _lengths, which the stock restore leaves unset.
     | {"BatchRotatingKVCache/031 from_state"},
+    # A decode mask reads the rows' host padding bound, which the cache
+    # keeps as an attribute.
+    "BatchKVCache": {f"BatchKVCache/{k}" for k in (
+        "021 view", "034 filter", "035 extend", "039 deepcopy")},
     "CacheList": {"CacheList/009 nbytes", "CacheList/013 deepcopy"}
     | {"CacheList/024 batch from_state"},
     # The profile of a cache that grows on the capacity grid carries it.

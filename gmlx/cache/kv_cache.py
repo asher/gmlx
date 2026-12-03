@@ -2089,7 +2089,8 @@ class BatchKVCache(_BaseCache):
                     "Left padding can only be added to an empty BatchKVCache"
                 )
             left_padding = mx.array(left_padding)
-            self.left_padding += left_padding
+            # gmlx: rebind, never add in place (see _rows_unpadded).
+            self.left_padding = self.left_padding + left_padding
             self.offset -= left_padding
 
         if right_padding is not None and max(right_padding) > 0:
@@ -2147,7 +2148,28 @@ class BatchKVCache(_BaseCache):
             self._set_row_ends([e - n for e in self._row_ends])
         return n
 
+    def _rows_unpadded(self) -> bool:
+        """Whether no row holds left padding, read on the host once for
+        each left_padding array: every update of it rebinds the attribute."""
+        lp = self.left_padding
+        memo = self.__dict__.get("_left_padding_max")
+        if memo is None or memo[0] is not lp:
+            memo = (lp, int(mx.max(lp)) if lp.size else 0)
+            self._left_padding_max = memo
+        return memo[1] <= 0
+
     def make_mask(self, N: int, return_array: bool = False, **kwargs):
+        # gmlx: a decode step whose rows are unpadded and end together sees
+        # every key, as a solo cache's step does. It takes no mask, so it
+        # runs the attention kernels a solo step runs: with an all-true mask
+        # array, a one-row batch left kq's GQA decode for stock SDPA and
+        # differed from the same request alone.
+        window = kwargs.get("window_size")
+        if (N == 1 and not return_array and self._row_ends is None
+                and self._right_padding is None
+                and (window is None or self._idx < window)
+                and self._rows_unpadded()):
+            return None
         return create_causal_mask(
             N, offset=self._idx, left_padding=self.left_padding, **kwargs
         )
@@ -2187,7 +2209,8 @@ class BatchKVCache(_BaseCache):
                 self.keys = self.keys[..., min_left_pad:, :]
                 self.values = self.values[..., min_left_pad:, :]
             self._idx -= min_left_pad
-            self.left_padding -= min_left_pad
+            # gmlx: rebind, never subtract in place (see _rows_unpadded).
+            self.left_padding = self.left_padding - min_left_pad
             if ends is not None:
                 ends = [e - min_left_pad for e in ends]
         if ends is not None:

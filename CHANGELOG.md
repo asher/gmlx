@@ -38,6 +38,8 @@ adhere to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   request now route their experts as they do alone.
 - K2 Horizon and Flint models that pick more than 16 experts a token no
   longer fail at the first decoded token.
+- A request served alone on Flint past 1024 tokens of context now decodes as
+  it does in-process, on the mlx-kquant GQA decode kernel.
 - GLM-5.3-Flash replies past its indexer width decoded beside another request
   now match the same request alone, with no dense attention warning.
 - DeepSeek-V3.2 and GLM-DSA with `GMLX_DSV32_SPARSE=1` no longer fail when a
