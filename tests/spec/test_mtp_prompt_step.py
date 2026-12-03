@@ -139,7 +139,8 @@ def test_an_mtp_chunk_books_what_it_held_before_its_clear(ar, monkeypatch):
         apc_coordinator=_Coordinator(), suffix_lens=[8],
         draft_model=object(), draft_kind="mtp")
     assert batch.prompt_step() > 0
-    # By default the clear waits for the next submit; it books first.
+    # The clear runs at the chunk's end or at the next submit; it books
+    # first either way.
     from gmlx.gen import deferred_clear
 
     deferred_clear.run()
@@ -258,6 +259,39 @@ def test_a_chunk_nothing_reads_back_goes_without_a_wait(
     assert order[at - 1] == want
     if want == "submit":
         assert "eval" not in order
+
+
+@pytest.mark.parametrize("quiet,ckpt_async,checkpoint,cleared", [
+    (True, False, None, True), (False, False, None, False),
+    (True, False, 2, False), (False, True, None, True)])
+def test_a_chunk_the_gpu_still_runs_clears_at_its_end(
+        ar, monkeypatch, quiet, ckpt_async, checkpoint, cleared):
+    # A chunk submitted without a wait clears at its end, under its own
+    # work, as the stock prompt step does. Held for the next chunk's first
+    # submit, the clear runs with the GPU idle where a forward submits
+    # nothing as it is built. A chunk that waited holds its clear.
+    import gmlx.spec.mtp_prefill as mtp_prefill
+    from gmlx.gen import deferred_clear
+
+    monkeypatch.setattr(mtp_prefill, "_CKPT_ASYNC", ckpt_async)
+    monkeypatch.setattr(mtp_prefill, "_QUIET_CHUNKS", quiet)
+    monkeypatch.setattr(deferred_clear, "_ENABLED", True)
+    monkeypatch.setattr(deferred_clear, "_pending", False)
+    monkeypatch.setenv("PREFILL_STEP_SIZE", "4")
+    monkeypatch.setenv("GMLX_PREFILL_MIN_TAIL", "0")
+    order = []
+    monkeypatch.setattr(mx, "clear_cache", lambda: order.append("clear"))
+    rows = [list(range(1, 9))]
+    batch = ar.PromptProcessingBatch(
+        _Model(), [0], rows, [4], _embeds(rows, 8), {},
+        warm_cache=[BatchKVCache(left_padding=[0])],
+        apc_coordinator=_Coordinator(), suffix_lens=[8],
+        draft_model=object(), draft_kind="mtp")
+    batch._next_apc_checkpoint_column = lambda: checkpoint
+    batch._store_apc_exact_checkpoints = lambda: None
+    assert batch.prompt_step() == (checkpoint or 4)
+    assert order == (["clear"] if cleared else [])
+    assert deferred_clear.pending() == (not cleared)
 
 
 def test_mrope_position_ids_slice_on_the_sequence_axis(ar, monkeypatch):

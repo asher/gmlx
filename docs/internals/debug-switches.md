@@ -66,7 +66,7 @@ is already running does not see a variable you export later.
 | `GMLX_SPEC_CB_FINE=0` | Run speculative rounds of a model in memory on the plain decode caps, 400 ops per command buffer. The default is 50 ops for the rounds only. |
 | `GMLX_SPEC_KEEP_BUFFERS=1` | Skip the allocator clears at prefill end, every 256 round tokens and at release. Kept buffers go back at idle under memory pressure and before a load. |
 | `GMLX_SPEC_CLEAR_IN_FLIGHT=0` | Run the clear due every 256 round tokens, and the first round's, at the round's end, not in the next round, and a finished batch's before its last token. |
-| `GMLX_SPEC_CLEAR_AFTER_SUBMIT=0` | Clear the allocator's cache at the end of each speculative prefill chunk, not after the next GPU submit. Same output. |
+| `GMLX_SPEC_CLEAR_AFTER_SUBMIT=0` | Clear the cache at the end of a speculative prefill chunk that waits, not after the next submit. A chunk with no wait clears at its end either way. Same output. |
 | `GMLX_SPEC_LAST_IN_CHUNK` | `0` runs a speculative prompt's last token as a one-row forward after its last chunk, `1` puts it in the chunk on any target. Default: on for Flash-Next. |
 | `GMLX_SPEC_L0_AFTER_FIRST=0` | With the last token in the chunk: store a new prompt's speculative prompt cache entry before its first token goes out, not after. |
 | `GMLX_SPEC_FIRST_IN_PREFILL_STEP=0` | A speculative request with no other request decoding or waiting sends its first token from the step after the one that finished its prefill. |

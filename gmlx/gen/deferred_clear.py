@@ -1,11 +1,13 @@
 """The MLX cache clear after a prefill chunk, held until the GPU has work.
 
 A chunk's scratch buffers sit in MLX's cache when the chunk ends, and
-releasing them takes the host several milliseconds. Cleared at the chunk's
-end, that time passes with the GPU idle. Deferred, the clear runs right
-after the next forward's first submit (a next chunk), or at the end of the
-first decode round (the last chunk), while the GPU runs what was submitted.
-The buffers are held for those few milliseconds more and no longer.
+releasing them takes the host several milliseconds. Cleared at the end of
+a chunk that waited for its forward, that time passes with the GPU idle.
+Deferred, the clear runs right after the next forward's first submit (a
+next chunk), or at the end of the first decode round (the last chunk),
+while the GPU runs what was submitted. The buffers are held for those few
+milliseconds more and no longer. A chunk submitted without a wait clears
+at its end, while the GPU still runs it (gmlx.spec.mtp_prefill).
 
 ``GMLX_SPEC_CLEAR_AFTER_SUBMIT=0`` clears at the chunk's end.
 

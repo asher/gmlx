@@ -1017,7 +1017,19 @@ def install_full_prompt_mtp_prefill() -> None:
         from .speculative import _KEEP_BUFFERS
 
         if not _KEEP_BUFFERS:
-            deferred_clear.at_chunk_end()
+            if _CKPT_ASYNC:
+                running = not (last_in or finished or streamed)
+            else:
+                running = quiet and _QUIET_CHUNKS
+            if running:
+                # The GPU still runs this chunk, so the clear's host time
+                # passes under it, as at the end of a stock prompt step.
+                # Held, it would run ahead of the next chunk's first submit
+                # where a forward submits nothing as it is built (Hy4-flash),
+                # with the GPU idle.
+                deferred_clear.clear_now()
+            else:
+                deferred_clear.at_chunk_end()
         return n
 
     def _mtp_generate(
