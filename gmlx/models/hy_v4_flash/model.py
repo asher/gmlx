@@ -212,6 +212,70 @@ def _positions(offset: int, L: int, start: int, n: int, window: int,
 _step_positions = functools.lru_cache(maxsize=16)(_positions)
 
 
+@functools.lru_cache(maxsize=8)
+def _batch_window_mask(lo: int, n: int, starts: tuple, ends: tuple) -> mx.array:
+    """A decode batch's window mask [B, 1, n] over the cache columns from
+    ``lo``: row b reads columns ``starts[b]`` to ``ends[b]``. Built on the
+    host from the rows' ints; the layers of a step that read the same
+    columns share it."""
+    cols = lo + np.arange(n, dtype=np.int64)
+    mask = ((cols[None] >= np.array(starts)[:, None])
+            & (cols[None] <= np.array(ends)[:, None]))
+    return mx.array(mask[:, None])
+
+
+@functools.lru_cache(maxsize=8)
+def _batch_ring_mask(size: int, window: int, written: int, idx: int,
+                     rolled: bool, positions: tuple) -> mx.array:
+    """``BatchRotatingKVCache.make_mask(1, window)[:, 0]`` of a decode
+    step, [B, 1, n], built on the host from the ring's counters and the
+    rows' positions before the append (``written`` its ``_offset``,
+    ``idx`` its ``_idx``). Row b holds its last ``positions[b] + 1``
+    tokens with this one; in time order the newest is the last column.
+    A ring full or filled by this step takes ``size`` columns, rolled so
+    the newest lands at its slot; one still filling takes ``written + 1``."""
+    p = np.array(positions, dtype=np.int64)[:, None]
+    if rolled:
+        t = np.arange(size, dtype=np.int64)[None]
+        mask = (t >= size - window) & (t >= size - 1 - p)
+        mask = np.roll(mask, (idx if idx < size else 0) + 1, axis=-1)
+    else:
+        t = np.arange(written + 1, dtype=np.int64)[None]
+        mask = (t >= written - window + 1) & (t >= written - p)
+    return mx.array(mask[:, None])
+
+
+@functools.lru_cache(maxsize=8)
+def _pool_slots(first: tuple, r: int, n: int) -> mx.array:
+    """The slots [B, n] (int32) of a decode batch's ``n`` new pooled keys
+    a row: row b's first at ``first[b]``, then one each ``r``. Built on
+    the host; the indexed layers of a step share it."""
+    at = np.array(first, dtype=np.int32)[:, None] + r * np.arange(n, dtype=np.int32)
+    return mx.array(at)
+
+
+@functools.lru_cache(maxsize=8)
+def _seen_mask(seen: tuple, n: int) -> mx.array:
+    """[B, n]: the first ``seen[b]`` of ``n`` pools, those row b's query
+    sees. Built on the host; the indexed layers of a step share it."""
+    return mx.array(np.arange(n)[None] < np.array(seen)[:, None])
+
+
+def _ring_mask(kv_cache, window: int, positions: tuple) -> mx.array:
+    """The window mask of a rolling decode batch cache before the step's
+    append: on the host where the ring decodes in place, else its own."""
+    c = kv_cache
+    rolled = c.rotated or c._idx >= c.max_size
+    # In place: a ring full to its size, or one filling column by column.
+    standard = (c.keys is not None and c._lengths is None
+                and (c.keys.shape[2] == c.max_size if rolled
+                     else c._offset == c._idx < c.max_size))
+    if not standard:
+        return c.make_mask(1, window_size=window)[:, 0]
+    return _batch_ring_mask(c.max_size, window or c.max_size, c._offset,
+                            c._idx, rolled, positions)
+
+
 def _zero_values(B: int, L: int, dtype) -> mx.array:
     """What the value slot of a cache that stores keys alone takes: rows of
     zero width. ``root_values`` drops the write after each update."""
@@ -935,8 +999,7 @@ class HyV4FlashIndexer(nn.Module):
             # A row that pooled nothing takes no write from these.
             first = [p - r for p, r in zip(positions, rem)]
             if pos is None:
-                at = (mx.array(first)[:, None]
-                      + self.kpool * mx.arange(pooled.shape[1]))
+                at = _pool_slots(tuple(first), self.kpool, pooled.shape[1])
             else:
                 at = pos.slots(first, self.kpool, pooled.shape[1])
             new_pooled = mx.concatenate(
@@ -968,8 +1031,7 @@ class HyV4FlashIndexer(nn.Module):
             # every step. The pools past a row's own scores as hidden; a
             # row that binds sees more pools than it picks, so a hidden
             # pool is never picked.
-            visible = (mx.arange(pooled.shape[1])[None]
-                       < mx.array(seen)[:, None])
+            visible = _seen_mask(tuple(seen), pooled.shape[1])
             scores = score(q.astype(pooled.dtype), pooled, w, 0, self.kpool)
             scores = mx.where(visible[:, None, None], scores,
                               mx.finfo(scores.dtype).min)
@@ -980,14 +1042,16 @@ class HyV4FlashIndexer(nn.Module):
                  if "weight" in self.weights_proj
                  else self.weights_proj(x.astype(mx.float32)))
             w = w * self._w_scale
-            visible = mx.arange(n_seen)[None] < mx.array(seen)[:, None]
+            visible = _seen_mask(tuple(seen), n_seen)
             keys = pooled[:, None, :n_seen].swapaxes(-1, -2).astype(mx.float32)
             s = mx.maximum(q.astype(mx.float32) @ keys, 0)
             s = (s * w.swapaxes(-1, -2)[..., None]).sum(axis=1)
             s = mx.where(visible[:, None], s, mx.finfo(s.dtype).min)
             sel = mx.argpartition(-s, kth=self.select_k - 1, axis=-1)[
                 ..., :self.select_k]
-        sel = mx.where(mx.array(binds)[:, None, None], sel.astype(mx.int32), -1)
+        sel = sel.astype(mx.int32)
+        if not all(binds):
+            sel = mx.where(mx.array(binds)[:, None, None], sel, -1)
         return mx.stop_gradient(sel), binds
 
 
@@ -1426,7 +1490,7 @@ class HyV4FlashAttention(nn.Module):
         # A rolling cache's rows sit in ring order; its mask, built before
         # the append, marks each row's window in that order.
         ring = isinstance(kv_cache, BatchRotatingKVCache)
-        ring_mask = (kv_cache.make_mask(1, window_size=self.window)
+        ring_mask = (_ring_mask(kv_cache, self.window, positions)
                      if ring else None)
         kv, _ = kv_cache.update_and_fetch(kv, _zero_values(B, 1, kv.dtype))
         root_values(kv_cache)
@@ -1445,7 +1509,7 @@ class HyV4FlashAttention(nn.Module):
 
         r = self.kpool
         if ring:
-            lo, win_mask = 0, ring_mask[:, 0]
+            lo, win_mask = 0, ring_mask
         else:
             starts = []
             for b, p in enumerate(positions):
@@ -1460,15 +1524,15 @@ class HyV4FlashAttention(nn.Module):
                     s = 0
                 starts.append(s + pads[b])
             lo = min(starts)
-            cols = lo + mx.arange(S - lo)
-            ends = mx.array([p + d for p, d in zip(positions, pads)])
-            win_mask = ((cols[None] >= mx.array(starts)[:, None])
-                        & (cols[None] <= ends[:, None]))[:, None]
+            win_mask = _batch_window_mask(
+                lo, S - lo, tuple(starts),
+                tuple(p + d for p, d in zip(positions, pads)))
         win = kv[:, :, lo:] if lo else kv
         if sel is not None:
             idx = sel[..., None] * r + _row_offsets(r)
-            idx = mx.where(sel[..., None] < 0, -1,
-                           idx + mx.array(pads)[:, None, None, None])
+            if any(pads):
+                idx = idx + mx.array(pads)[:, None, None, None]
+            idx = mx.where(sel[..., None] < 0, -1, idx)
             idx = idx.reshape(B, 1, -1).astype(mx.int32)
 
         kernel = _kq_tail_kernel("sdpa_sparse_decode")

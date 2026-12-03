@@ -945,6 +945,64 @@ def test_a_cancelled_request_leaves_the_batch_decoding_as_alone(monkeypatch):
     assert len(cut_a) < 10 and got_b == alone_b and widest == 2
 
 
+@pytest.mark.parametrize("window", [8, 5])
+def test_a_rolling_batch_window_mask_is_built_on_the_host_as_the_cache_builds_it(
+        monkeypatch, window):
+    # A decode step built each rolling layer's window mask with int32 and
+    # bool ops on the GPU, ten dispatches a layer. The mask now comes off
+    # the host from the ring's counters and the rows' positions, one for
+    # the step's rolling layers, and is the cache's own mask bit for bit:
+    # rows merged at different lengths, while the ring fills and after it
+    # rolls, after a row joins and after one leaves.
+    from gmlx.cache.kv_cache import RotatingKVCache
+
+    size = 8
+    built = []
+    real = hf._batch_ring_mask
+
+    def spy(*a):
+        built.append(a)
+        return real(*a)
+    monkeypatch.setattr(hf, "_batch_ring_mask", spy)
+
+    def kv(B, n):
+        return mx.random.normal((B, 1, n, 2)), mx.random.normal((B, 1, n, 2))
+
+    def solo(n, chunk):
+        c = RotatingKVCache(max_size=size)
+        for s in range(0, n, chunk):
+            c.update_and_fetch(*kv(1, min(chunk, n - s)))
+        return c
+
+    def check(c, positions):
+        want = c.make_mask(1, window_size=window)[:, 0]
+        got = hf._ring_mask(c, window, tuple(positions))
+        mx.eval(want, got)
+        assert got.shape == want.shape and got.dtype == want.dtype
+        assert np.array_equal(np.array(got), np.array(want)), positions
+
+    lengths = [3, 1, 6]
+    c = RotatingKVCache.merge([solo(n, 2) for n in lengths])
+    positions = list(lengths)
+    steps = 0
+    for step in range(3 * size):
+        if step == size - 2:
+            # A row joins mid-fill, prefilled in one chunk past the ring.
+            other = RotatingKVCache.merge([solo(size + 3, size + 3)])
+            c.extend(other)
+            positions.append(size + 3)
+        if step == 2 * size:
+            c.filter([0, 2, 3])
+            positions = [positions[i] for i in (0, 2, 3)]
+        check(c, positions)
+        steps += 1
+        c.update_and_fetch(*kv(len(positions), 1))
+        positions = [p + 1 for p in positions]
+    # The host built the mask on all but the steps the ring was out of
+    # its in-place layout.
+    assert len(built) >= steps - 2, (len(built), steps)
+
+
 def test_a_decode_batch_row_routes_as_it_does_alone():
     # A batch of more rows than the router's row kernels take ran its
     # float32 gate as one GEMM, at TF32 on an M5, where a row alone runs
