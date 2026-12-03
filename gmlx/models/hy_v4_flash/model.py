@@ -46,6 +46,7 @@ from gmlx.cache.kv_append import depends_keys, root_values
 from gmlx.cache.kv_cache import (
     MTP_UNDO_WIDTH,
     ArraysCache,
+    BatchRotatingKVCache,
     CacheList,
     RotatingKVCache,
 )
@@ -55,7 +56,7 @@ from gmlx.models.deepseek_v4.cache import (
     DS4BatchPoolingCache,
     DS4PoolingCache,
 )
-from gmlx.models.deepseek_v4.hyper_connection import HyperHead
+from gmlx.models.deepseek_v4.hyper_connection import HyperHead, mix_matmul
 from gmlx.models.deepseek_v4.model import (
     LimitedSwiGLU,
     _expert_select,
@@ -223,7 +224,11 @@ def _keep_writes(kv_cache, pool_cache) -> None:
     step-block eval. A step that scored the pool hangs nothing: holding its
     buffers a step longer would make the next pool write copy the whole pool."""
     deps = []
-    for v in pool_cache.stored_arrays:
+    stored = getattr(pool_cache, "stored_arrays", None)
+    if stored is None:
+        # A decode batch's pools.
+        stored = (pool_cache.pooled, pool_cache.buf_kv, pool_cache.buf_gate)
+    for v in stored:
         if isinstance(v, (tuple, list)):
             deps.extend(v)
         elif v is not None:
@@ -261,6 +266,84 @@ def _head_keys(embed_q, latent: mx.array) -> mx.array:
 def _gated(out: mx.array, gate: mx.array) -> mx.array:
     # One dispatch for the sigmoid and the product.
     return out * mx.sigmoid(gate).astype(out.dtype)
+
+
+class BatchWidthError(ValueError):
+    """A call of several rows and several tokens a row: a decode batch
+    takes one token a row (a batched verify is not built)."""
+
+
+def batch_rows(kv_cache):
+    """``(positions, pads)`` of a decode batch's rows, host ints read
+    before the step's append: each row's position and the buffer column
+    its position 0 sits at. None for a cache of one sequence.
+
+    The batch caches add to their offset arrays in place, so a value read
+    from them before the append moves after it, and reading the arrays
+    would wait on the step before. The positions come from the host
+    counters instead: the write index (or each row's end) of a full
+    cache, the tokens written to a rolling one, less each row's left
+    padding."""
+    lp = getattr(kv_cache, "left_padding", None)
+    if not isinstance(lp, mx.array):
+        return None
+    held = kv_cache.__dict__.get("_hy4_pads")
+    if held is None or held[0] is not lp:
+        held = (lp, tuple(int(p) for p in lp.tolist()))
+        kv_cache.__dict__["_hy4_pads"] = held
+    pads = held[1]
+    if isinstance(kv_cache, BatchRotatingKVCache):
+        # A rolling cache counts its ring, not the rows' positions: the
+        # model stamps them from a full layer's (``stamp_rows``).
+        at = kv_cache.__dict__.get("_hy4_at")
+        if at is None:
+            at = tuple(int(p) for p in kv_cache.offset.tolist())
+        return at, pads
+    ends = getattr(kv_cache, "_row_ends", None) or [kv_cache._idx] * len(pads)
+    return tuple(e - p for e, p in zip(ends, pads)), pads
+
+
+def stamp_rows(cache):
+    """Hand a decode batch's row positions, read off the first full
+    layer's host counters, to its rolling layers for this call. Returns
+    them, None for a cache of one sequence."""
+    latents = [split_cache(c)[0] for c in cache]
+    full = next((c for c in latents
+                 if c is not None and not isinstance(c, BatchRotatingKVCache)
+                 and isinstance(getattr(c, "left_padding", None), mx.array)),
+                None)
+    at = batch_rows(full)[0] if full is not None else None
+    for c in latents:
+        if isinstance(c, BatchRotatingKVCache):
+            c.__dict__["_hy4_at"] = at
+    return at
+
+
+def rope_rows(x: mx.array, positions: mx.array, base: float) -> mx.array:
+    """``rope_at`` of ``x`` [B, N, D] at positions [B, N], or (t, h, w)
+    [B, N, 3]: each row of a batch at its own."""
+    d = x.shape[-1]
+    freqs = mx.exp(
+        -mx.arange(0, d // 2, dtype=mx.float32) * (np.log(base) / (d // 2)))
+    at = positions.astype(mx.float32)
+    if at.ndim == 3:
+        ang = mx.take(at, rope_positions.pair_axes(d // 2), axis=-1) * freqs
+    else:
+        ang = at[..., None] * freqs
+    cos, sin = mx.cos(ang), mx.sin(ang)
+    xf = x.astype(mx.float32)
+    x1, x2 = xf[..., 0::2], xf[..., 1::2]
+    out = mx.stack([x1 * cos - x2 * sin, x1 * sin + x2 * cos], axis=-1)
+    return out.flatten(-2).astype(x.dtype)
+
+
+def _rows_f32(x: mx.array, weight: mx.array) -> mx.array:
+    """``x.astype(float32) @ weight.T`` for a decode batch, each row at
+    float32 as alone: the row kernel where it takes the gate, else the
+    skinny kernel. One GEMM over the rows runs TF32 on an M5."""
+    if row_kernels.batch_router_eligible(x, weight):
+        return row_kernels.router_logits(x, weight)
+    return mix_matmul(x.astype(mx.float32), weight)
 
 
 def _sparse_disabled() -> bool:
@@ -665,15 +748,7 @@ class HyV4FlashIndexer(nn.Module):
         first where the ops path orders them in fp32."""
         B, H, L, D = q.shape
         score, select, chunk = kernels
-        proj = self.weights_proj.weight
-        held = self._w_scaled
-        if held is None or held[0] is not proj:
-            # The scale folded into the weight once: its rows, and
-            # transposed for the matmul.
-            rows = proj.astype(mx.float32) * self._w_scale
-            held = (proj, rows.T, rows)
-            # Not a parameter: kept out of the module's own dict.
-            object.__setattr__(self, "_w_scaled", held)
+        held = self._scaled_weights()
         if L > 1 and row_kernels.router_eligible(x, held[2],
                                                  "GMLX_HY4_IDX_W_ROWS"):
             # The head weights of a call of 2 to 8 rows (a verify block, or
@@ -818,6 +893,94 @@ class HyV4FlashIndexer(nn.Module):
         sel = sel_parts[0] if len(sel_parts) == 1 else mx.concatenate(
             sel_parts, axis=1)
         return mx.stop_gradient(sel)
+
+    def _scaled_weights(self):
+        """``(weight, rows.T, rows)``: the head weights with the scale
+        folded in, as float32, built once a weight load."""
+        proj = self.weights_proj.weight
+        held = self._w_scaled
+        if held is None or held[0] is not proj:
+            rows = proj.astype(mx.float32) * self._w_scale
+            held = (proj, rows.T, rows)
+            # Not a parameter: kept out of the module's own dict.
+            object.__setattr__(self, "_w_scaled", held)
+        return held
+
+    def select_rows(self, x: mx.array, qr: mx.array, pool_cache,
+                    positions: tuple, stored=None, pos=None):
+        """``__call__`` for a decode batch, one token a row at the host
+        slot ``positions``, on the batch's row-aligned pool cache:
+        ``(selection, binds)``. Each row stores as alone and selects where
+        it would alone (``binds``, a host bool a row); a row whose
+        selection does not bind gets picks of -1. The selection is None
+        where no row's binds. ``pos`` is the rows' rope positions
+        (``positions.RowPositions``) where one is past an image."""
+        B = x.shape[0]
+        values, gates = self.store(x) if stored is None else stored
+        rem = list(pool_cache.remainder)
+        # The bases this returns are rebuilt below from the host positions.
+        ready_v, ready_g, _ = pool_cache.accumulate_windows(values, gates, 0)
+        dtype = self.pool_dtype(values.dtype)
+        if ready_v.shape[1] == 0:
+            new_pooled = mx.zeros((B, 0, values.shape[-1]), dtype=dtype)
+        else:
+            vw = mx.unflatten(ready_v, 1, (-1, self.kpool))
+            gw = mx.unflatten(ready_g, 1, (-1, self.kpool))
+            pooled = self.pool_norm(_pool_windows(vw, gw, self.ape))
+            nope, pe = mx.split(pooled, [self.nope_head_dim], axis=-1)
+            # A row's pooled key sits at its group's first slot: its
+            # position less the tokens its window held before this one.
+            # A row that pooled nothing takes no write from these.
+            first = [p - r for p, r in zip(positions, rem)]
+            if pos is None:
+                at = (mx.array(first)[:, None]
+                      + self.kpool * mx.arange(pooled.shape[1]))
+            else:
+                at = pos.slots(first, self.kpool, pooled.shape[1])
+            new_pooled = mx.concatenate(
+                [nope, rope_rows(pe, at, self.rope_theta)], axis=-1
+            ).astype(dtype)
+        pooled = pool_cache.update_and_fetch(new_pooled)
+
+        binds = [p + 1 > self.index_topk and n >= self.select_k
+                 for p, n in zip(positions, pool_cache._pool_lengths)]
+        if not any(binds):
+            return None, binds
+        # The pools that end before each row's own group.
+        seen = [p // self.kpool for p in positions]
+        n_seen = max(s for s, b in zip(seen, binds) if b)
+        visible = mx.arange(n_seen)[None] < mx.array(seen)[:, None]
+        q = self.wq_b(qr).reshape(B, 1, self.n_heads, self.head_dim)
+        q = q.transpose(0, 2, 1, 3)
+        nope, pe = mx.split(q, [self.nope_head_dim], axis=-1)
+        q_at = positions if pos is None else pos.at
+        q = mx.concatenate([nope, self.rope(pe, mx.array(q_at))], axis=-1)
+
+        kernels = (self._kq_kernels(1, pooled)
+                   if self.kq_route and q.dtype in (mx.float16, mx.bfloat16)
+                   else None)
+        if kernels is not None:
+            score, select, _ = kernels
+            w = _rows_f32(x, self._scaled_weights()[2])
+            keys = pooled[:, :n_seen]
+            scores = score(q.astype(keys.dtype), keys, w, 0, self.kpool)
+            scores = mx.where(visible[:, None, None], scores,
+                              mx.finfo(scores.dtype).min)
+            sel = select(scores, self.select_k)[:, 0].view(mx.int32)
+        else:
+            # fp32 head weights, as alone.
+            w = (_rows_f32(x, self.weights_proj.weight)
+                 if "weight" in self.weights_proj
+                 else self.weights_proj(x.astype(mx.float32)))
+            w = w * self._w_scale
+            keys = pooled[:, None, :n_seen].swapaxes(-1, -2).astype(mx.float32)
+            s = mx.maximum(q.astype(mx.float32) @ keys, 0)
+            s = (s * w.swapaxes(-1, -2)[..., None]).sum(axis=1)
+            s = mx.where(visible[:, None], s, mx.finfo(s.dtype).min)
+            sel = mx.argpartition(-s, kth=self.select_k - 1, axis=-1)[
+                ..., :self.select_k]
+        sel = mx.where(mx.array(binds)[:, None, None], sel.astype(mx.int32), -1)
+        return mx.stop_gradient(sel), binds
 
 
 # Attention
@@ -1226,6 +1389,101 @@ class HyV4FlashAttention(nn.Module):
         """The call's output from ``middle``'s."""
         return self._close(self.unembed_out(raw), x)
 
+    def _batch_step(self, x, qr, q_flat, compressed, kv_cache, pool_cache,
+                    rows, pos):
+        """A decode step of a batch, one token a row, before ``_close``.
+        ``rows`` is ``batch_rows(kv_cache)``. Each row reads what it reads
+        alone: its window from its own first column, and the pools its
+        indexer picks, shifted past its left padding. A row whose
+        selection does not bind reads its window alone, as it does alone.
+        ``pos`` is the rows' rope positions where one is past an image
+        (``positions.RowPositions``)."""
+        B, L, _ = x.shape
+        if L != 1:
+            raise BatchWidthError(
+                f"hy_v4_flash: a batch of {B} rows takes one token a row, "
+                f"not {L}")
+        positions, pads = rows
+        # The rope's positions, each row's walk past an image moved on.
+        at = mx.array(positions if pos is None else pos.at)
+        q_nope, q_pe = self._q_parts(q_flat)
+        compressed, k_pe = mx.split(compressed, [self.kv_lora_rank], axis=-1)
+        k_pe = k_pe.reshape(B, 1, 1, self.qk_rope_head_dim)
+        latent = mx.expand_dims(self.kv_a_layernorm(compressed), axis=1)
+        q_pe = self.rope(q_pe, at)
+        k_pe = self.rope(k_pe, at)
+        kv = mx.concatenate([latent, k_pe], axis=-1)
+        if kv.dtype != q_nope.dtype:
+            kv = kv.astype(q_nope.dtype)
+        # A rolling cache's rows sit in ring order; its mask, built before
+        # the append, marks each row's window in that order.
+        ring = isinstance(kv_cache, BatchRotatingKVCache)
+        ring_mask = (kv_cache.make_mask(1, window_size=self.window)
+                     if ring else None)
+        kv, _ = kv_cache.update_and_fetch(kv, _zero_values(B, 1, kv.dtype))
+        root_values(kv_cache)
+        S = kv.shape[2]
+
+        sel, binds = None, [False] * B
+        if self.indexer is not None:
+            sel, binds = self.indexer.select_rows(
+                x, qr, pool_cache, positions, pos=pos)
+            if self.keep_sel:
+                object.__setattr__(self, "last_sel", sel)
+            if _sparse_disabled():
+                sel = None
+            if sel is None:
+                _keep_writes(kv_cache, pool_cache)
+
+        r = self.kpool
+        if ring:
+            lo, win_mask = 0, ring_mask[:, 0]
+        else:
+            starts = []
+            for b, p in enumerate(positions):
+                if self.window:
+                    s = max(0, p + 1 - self.window)
+                elif sel is not None:
+                    # A row whose selection binds reads its own group in
+                    # the window; one whose does not (picks of -1) reads
+                    # its whole context, as alone.
+                    s = p // r * r if binds[b] else 0
+                else:
+                    s = 0
+                starts.append(s + pads[b])
+            lo = min(starts)
+            cols = lo + mx.arange(S - lo)
+            ends = mx.array([p + d for p, d in zip(positions, pads)])
+            win_mask = ((cols[None] >= mx.array(starts)[:, None])
+                        & (cols[None] <= ends[:, None]))[:, None]
+        win = kv[:, :, lo:] if lo else kv
+        if sel is not None:
+            idx = sel[..., None] * r + _row_offsets(r)
+            idx = mx.where(sel[..., None] < 0, -1,
+                           idx + mx.array(pads)[:, None, None, None])
+            idx = idx.reshape(B, 1, -1).astype(mx.int32)
+
+        kernel = _kq_tail_kernel("sdpa_sparse_decode")
+        if self._kq_ok(kernel, q_nope):
+            q = mx.concatenate([self.embed_q(q_nope), q_pe], axis=-1)
+            if sel is None:
+                pool, idx = win[:, 0, :1], _no_rows(B, 1)
+            else:
+                pool = kv[:, 0]
+            return self.unembed_out(kernel(
+                q, win, pool, idx, self.scale, sinks=self._sinks_as(q.dtype),
+                win_mask=win_mask, score_tail=64))
+
+        # Ops: one mask over every cache row, the window's and the picked.
+        mask = mx.pad(win_mask, [(0, 0), (0, 0), (lo, 0)]) if lo else win_mask
+        if sel is not None:
+            at_col = mx.where(idx < 0, S, idx)
+            picked = mx.zeros((B, 1, S + 1), dtype=mx.bool_)
+            picked = mx.put_along_axis(picked, at_col, mx.array(True), axis=-1)
+            mask = mask | picked[..., :S]
+        latent, k_pe = mx.split(kv, [self.kv_lora_rank], axis=-1)
+        return self._attend(q_nope, q_pe, latent, k_pe, mask[:, None])
+
     def __call__(self, x: mx.array, cache: Optional[Any] = None,
                  pos=None) -> mx.array:
         """``pos`` is the call's rope positions where they are not its
@@ -1234,6 +1492,11 @@ class HyV4FlashAttention(nn.Module):
         B, L, _ = x.shape
         qr, q_flat, compressed = self.project(x)
         kv_cache, pool_cache = split_cache(cache)
+        rows = batch_rows(kv_cache)
+        if rows is not None:
+            return self._close(
+                self._batch_step(x, qr, q_flat, compressed, kv_cache,
+                                 pool_cache, rows, pos), x)
         offset = kv_cache.offset if kv_cache is not None else 0
         # Where the rope starts: the slot, or the text position after an
         # image. None for rows that hold image slots.
@@ -1325,13 +1588,11 @@ class HyV4FlashKVCache(HyV4KVCache):
     handed out, which is what the in-place append needs
     (gmlx/cache/kv_append.py).
 
-    The attention and the indexer read one offset for the whole call, so
-    rows do not batch: the serve decodes one request at a time
-    (``single_row``, gmlx.cache.refusals)."""
+    A decode batch merges it into a ``BatchKVCache``, which the attention
+    reads row by row (``HyV4FlashAttention._batch_step``)."""
 
     _kv_routed = True
     _kv_grid = True
-    single_row = True
 
 
 def split_cache(cache):
@@ -1343,7 +1604,9 @@ def split_cache(cache):
     inner = getattr(cache, "caches", None)
     if inner is None:
         return cache, None
-    pool = next((c for c in inner[1:] if isinstance(c, DS4PoolingCache)), None)
+    pool = next((c for c in inner[1:]
+                 if isinstance(c, (DS4PoolingCache, DS4BatchPoolingCache))),
+                None)
     return inner[0], pool
 
 
@@ -1376,7 +1639,8 @@ class HyV4FlashMoEGate(nn.Module):
         self._fused_pairs = _fused_pairs(args)
 
     def __call__(self, x: mx.array):
-        if not self.training and row_kernels.router_eligible(x, self.weight):
+        if not self.training and row_kernels.batch_router_eligible(
+                x, self.weight):
             logits = row_kernels.router_logits(x, self.weight)
         else:
             logits = x.astype(mx.float32) @ self.weight.T
@@ -1594,9 +1858,19 @@ class HyV4FlashModel(nn.Module):
             cache = [None] * len(self.layers)
 
         slot = self._history_slot(cache)
+        # A decode batch's row positions, None for one sequence.
+        at = stamp_rows(cache) if have_cache else None
         pos = None
-        if ((slot_kinds is not None or rope_positions.active(slot))
-                and not env_bool("GMLX_HY4_IMAGE_POS_1D", False)):
+        image_pos = not env_bool("GMLX_HY4_IMAGE_POS_1D", False)
+        if at is not None:
+            if slot_kinds is not None:
+                raise BatchWidthError(
+                    "hy_v4_flash: a decode batch takes text rows")
+            if image_pos:
+                pos = rope_positions.plan_rows(
+                    slot, at, max(int(self.args.index_kpool) - 1, 0))
+        elif ((slot_kinds is not None or rope_positions.active(slot))
+                and image_pos):
             kv_cache, _ = split_cache(cache[0])
             if have_cache and slot is None:
                 raise ValueError(
@@ -1634,7 +1908,7 @@ class HyV4FlashModel(nn.Module):
             h[:, :, None, :],
             (h.shape[0], h.shape[1], self.args.hc_mult, h.shape[2])))
 
-        if pos is None and have_cache and _records.enabled():
+        if pos is None and at is None and have_cache and _records.enabled():
             out = _records.run(self, h, cache, rows, live)
             if out is not None:
                 return out

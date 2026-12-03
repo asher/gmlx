@@ -35,6 +35,8 @@ adhere to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   second request joins the decode.
 - Hy4 no longer fails when a second request decodes beside one past 2048
   tokens.
+- Hy4, MiniMax-M3 and `qwen4exp` no longer fail when requests that arrive
+  together are served with `GMLX_DECODE_BATCH` above 8.
 - Hy4, Hy4-flash, MiniMax-M3 and Granite Switch prompts are now saved to the
   disk prompt cache (`APC_DISK_PATH`), where every save failed with a warning.
 - Hy4 prompts whose length is not a multiple of 64 no longer hold several GB
@@ -51,6 +53,8 @@ adhere to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Changed
 
+- Hy4-flash decodes concurrent requests in one batch, including requests with
+  images, where a second request waited for the first to finish.
 - gmlx is now licensed under the Apache License 2.0 instead of the Business
   Source License 1.1.
 - DeepSeek-V4, DeepSeek-V4.1 and GLM-5.3-Flash prompts already in the disk

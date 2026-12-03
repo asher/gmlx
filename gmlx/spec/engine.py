@@ -177,11 +177,13 @@ def _install_apc_manager_stash() -> None:
         # A model whose cache rows cannot share a batch decodes one request
         # at a time: a later request waits in the queue rather than joining
         # a batch that fails at its first step (gmlx.cache.refusals).
-        from gmlx.cache.refusals import decodes_one_row
+        from gmlx.cache.refusals import decodes_one_row, prefills_one_row
 
         try:
             if decodes_one_row(model):
                 self.completion_batch_size = self.prefill_batch_size = 1
+            elif prefills_one_row(model):
+                self.prefill_batch_size = 1
         except Exception:
             _log.warning("one-row cache probe failed; continuing",
                          exc_info=True)

@@ -954,7 +954,8 @@ class HyV4MoEGate(nn.Module):
             (args.n_routed_experts,), dtype=mx.float32)
 
     def __call__(self, x: mx.array):
-        if not self.training and row_kernels.router_eligible(x, self.weight):
+        if not self.training and row_kernels.batch_router_eligible(
+                x, self.weight):
             logits = row_kernels.router_logits(x, self.weight)
         else:
             logits = x.astype(mx.float32) @ self.weight.T

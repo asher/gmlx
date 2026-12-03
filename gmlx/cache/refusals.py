@@ -25,7 +25,8 @@ and the batch would fail at its first step. Refusing that ``merge`` would
 fail both requests, and the prompt cache's merge of restored rows
 dispatches on it too. The serve's batch generator instead decodes a model
 with such a layer one request at a time (``decodes_one_row``): a later
-request waits in the queue until the batch is empty.
+request waits in the queue until the batch is empty. A class that refuses
+only ``to_batch`` prefills one request at a time (``prefills_one_row``).
 """
 
 from __future__ import annotations
@@ -50,20 +51,33 @@ MEMBERS = {
 }
 
 
-def decodes_one_row(model) -> bool:
-    """Whether a layer cache of ``model`` (the language model the batch
-    generator is given, or a wrapper of one) is of a ``single_row``
-    class."""
+def _layer_cache_classes(model):
+    """The classes of the layer caches of ``model`` (the language model the
+    batch generator is given, or a wrapper of one), lists opened."""
     lm = getattr(model, "language_model", None) or model
     make = getattr(lm, "make_cache", None)
     if not callable(make):
-        return False
+        return
     todo = list(make())
     while todo:
         c = todo.pop()
         inner = getattr(c, "caches", None)
         if isinstance(c, (list, tuple)) or isinstance(inner, (list, tuple)):
             todo.extend(c if inner is None else inner)
-        elif getattr(type(c), "single_row", False):
-            return True
-    return False
+        else:
+            yield type(c)
+
+
+def decodes_one_row(model) -> bool:
+    """Whether a layer cache of ``model`` is of a ``single_row`` class."""
+    return any(getattr(cls, "single_row", False)
+               for cls in _layer_cache_classes(model))
+
+
+def prefills_one_row(model) -> bool:
+    """Whether a layer cache of ``model`` refuses ``to_batch``. Its rows
+    still join a decode batch through ``merge``, but a prompt batch of
+    several requests builds its cache through ``to_batch``, so each
+    request prefills alone."""
+    return any(getattr(cls, "to_batch", None) is refuse_batch
+               for cls in _layer_cache_classes(model))

@@ -446,6 +446,18 @@ def router_eligible(x: mx.array, weight: mx.array,
     )
 
 
+def batch_router_eligible(x: mx.array, weight: mx.array) -> bool:
+    """``router_eligible``, and also a decode batch of any width: one
+    token a row, each row on the one-row kernel, at float32 as alone. One
+    GEMM over the rows runs TF32 on an M5."""
+    K = x.shape[-1]
+    rows = x.size // K
+    if rows <= MAX_ROWS:
+        return router_eligible(x, weight)
+    return x.ndim >= 2 and x.shape[-2] == 1 and router_eligible(
+        x.reshape(rows, K)[:1], weight)
+
+
 # The rows of the picked pools a call reads: thread per row, the pool's
 # first row plus the row's place in it, or -1 for a pool that ends at or
 # after the query's own group. One dispatch for the ops path's five

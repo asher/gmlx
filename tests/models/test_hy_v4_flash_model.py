@@ -812,8 +812,8 @@ def _serve_generator(lm, n):
 
 def _requests(lm, prompts, n, join_at=3, cancel_at=None):
     """Each request's tokens, ``prompts[0]`` first and the rest arriving at
-    step ``join_at``, and the widest decode batch. ``cancel_at``: the step
-    after which the first request is cancelled."""
+    step ``join_at`` (0: with it), and the widest decode batch.
+    ``cancel_at``: the step after which the first request is cancelled."""
     gen = _serve_generator(lm, n)
     uids, out, widest, step = [], {}, 0, 0
 
@@ -821,7 +821,8 @@ def _requests(lm, prompts, n, join_at=3, cancel_at=None):
         uids.extend(gen.insert([p], n, prompt_kwargs=[
             {"inputs_embeds": lm.input_embeds(mx.array([p]))}]))
     try:
-        insert(prompts[0])
+        for p in prompts if join_at == 0 else prompts[:1]:
+            insert(p)
         while gen.has_work:
             for r in gen.next()[1]:
                 out.setdefault(r.uid, []).append(int(r.token))
@@ -832,74 +833,127 @@ def _requests(lm, prompts, n, join_at=3, cancel_at=None):
                 for p in prompts[1:]:
                     insert(p)
             if step == cancel_at:
-                # The others are still queued, not admitted.
-                waiting = [seq[0] for seq in gen._unprocessed_sequences]
-                batch = gen._generation_batch
-                running = batch.uids if batch is not None else []
-                assert all(u in waiting and u not in running
-                           for u in uids[1:])
                 assert gen.remove(uids[0])
     finally:
         gen.close()
     return [out.get(u, []) for u in uids], widest
 
 
-def test_a_second_request_waits_for_the_first_and_both_decode_as_alone(
-        monkeypatch):
-    # The attention and the indexer read one offset per call, so a second
-    # request joining the first's decode batch failed that batch's first
-    # step and took both requests down. The serve decodes Hy4-flash one
-    # request at a time: the second waits, and each decodes as it does
-    # alone.
+def _install_serve(monkeypatch):
     import importlib
 
+    from gmlx.spec import engine
+
+    ar = importlib.import_module("gmlx._vendor.mlx_vlm.generate.ar")
+    monkeypatch.delenv("GMLX_DECODE_BATCH", raising=False)
+    monkeypatch.setattr(ar.BatchGenerator, "__init__",
+                        ar.BatchGenerator.__init__)
+    engine._install_apc_manager_stash()
+
+
+# Prompts past the selection width (8 keys), one below it, and lengths off
+# the pool size, so a batch holds rows that pick pools beside one that
+# reads its whole context, and rows that pool on different steps.
+_PROMPTS = ([3, 9, 4, 7, 1, 11, 2, 6, 5, 12, 10, 13, 8, 4, 9, 3, 1, 7, 2, 6, 11],
+            [5, 2, 8],
+            [6, 1, 9, 12, 4, 3, 10, 2, 7, 5, 8, 11, 13, 1],
+            [2, 7, 11, 3, 8, 13, 5, 9, 1, 4, 12, 6, 10, 3, 7, 2, 9, 5, 11, 8,
+             1, 6, 4, 13, 12, 10, 3, 2, 8])
+
+
+@pytest.mark.parametrize("n_requests", [2, 4])
+@pytest.mark.parametrize("join_at", [1, 3])
+def test_concurrent_requests_batch_and_each_decodes_as_alone(
+        monkeypatch, n_requests, join_at):
+    # The attention and the indexer read one offset per call, so a second
+    # request joining the first's decode batch failed the batch's first
+    # step, and the serve held Hy4-flash to one request at a time. Each
+    # row now reads its own window, pools and picks: the requests share
+    # the batch and each decodes the tokens it decodes alone.
     from gmlx.models.vlm_text_only import TextOnlyModel
     from gmlx.serve.decode_batch import decode_batch
-    from gmlx.spec import engine
-    from tests.models.test_hy_v4_model import _model as hy4_model
 
-    ar = importlib.import_module("gmlx._vendor.mlx_vlm.generate.ar")
-    monkeypatch.delenv("GMLX_DECODE_BATCH", raising=False)
-    monkeypatch.setattr(ar.BatchGenerator, "__init__",
-                        ar.BatchGenerator.__init__)
-    engine._install_apc_manager_stash()
+    _install_serve(monkeypatch)
     lm = TextOnlyModel(_model()).language_model
-    a, b = [3, 9, 4, 7, 1], [5, 2, 8]
-    (alone_a,), _ = _requests(lm, [a], 6)
-    (alone_b,), _ = _requests(lm, [b], 6)
-    both, widest = _requests(lm, [a, b], 6)
-    assert both == [alone_a, alone_b] and widest == 1
-    # The hold is the Hy4-flash generator's own: Hy4's beside it keeps the
-    # serve's width.
+    prompts = list(_PROMPTS[:n_requests])
+    alone = [_requests(lm, [p], 10)[0][0] for p in prompts]
+    both, widest = _requests(lm, prompts, 10, join_at=join_at)
+    assert both == alone and widest == n_requests
     flash = _serve_generator(lm, 6)
-    hy4 = _serve_generator(TextOnlyModel(hy4_model()).language_model, 6)
     try:
-        assert (flash.completion_batch_size, flash.prefill_batch_size) == (
-            1, 1)
-        assert hy4.completion_batch_size == decode_batch() > 1
+        assert flash.completion_batch_size == decode_batch() > 1
     finally:
         flash.close()
-        hy4.close()
 
 
-def test_a_cancelled_request_hands_its_turn_to_the_one_waiting(monkeypatch):
-    # The second request waits behind the first; cancelling the first must
-    # admit it, or a user who stops a long answer strands the next request.
-    import importlib
+def test_requests_that_arrive_together_prefill_one_at_a_time(monkeypatch):
+    # A decode batch wider than the prompt batch let the serve prefill
+    # requests that arrived together as one batch, whose cache the
+    # indexer layers refuse to build, and the step failed.
+    from gmlx.models.vlm_text_only import TextOnlyModel
+
+    _install_serve(monkeypatch)
+    monkeypatch.setenv("GMLX_DECODE_BATCH", "16")
+    lm = TextOnlyModel(_model()).language_model
+    prompts = list(_PROMPTS)
+    alone = [_requests(lm, [p], 8)[0][0] for p in prompts]
+    together, widest = _requests(lm, prompts, 8, join_at=0)
+    assert together == alone and widest == len(prompts)
+
+
+def test_a_batched_request_decodes_as_it_does_alone(monkeypatch):
+    # The same at the loader's types, by log-probability: on the GPU, where
+    # the serve's stream runs whatever the default device, with bf16
+    # weights and the float32 pins.
+    from helpers import batched_gap, production_dtypes
 
     from gmlx.models.vlm_text_only import TextOnlyModel
-    from gmlx.spec import engine
 
-    ar = importlib.import_module("gmlx._vendor.mlx_vlm.generate.ar")
-    monkeypatch.delenv("GMLX_DECODE_BATCH", raising=False)
-    monkeypatch.setattr(ar.BatchGenerator, "__init__",
-                        ar.BatchGenerator.__init__)
-    engine._install_apc_manager_stash()
+    if not mx.metal.is_available():
+        pytest.skip("no Metal device")
+    mx.set_default_device(mx.gpu)
+    lm = TextOnlyModel(production_dtypes(_model())).language_model
+    gaps, widest = batched_gap(monkeypatch, lm, list(_PROMPTS[:2]), 10)
+    assert widest == 2 and max(gaps) < 1e-4, gaps
+
+
+def test_a_cancelled_request_leaves_the_batch_decoding_as_alone(monkeypatch):
+    # Cancelling the first request drops its row from the batch; the
+    # other keeps decoding the tokens it decodes alone.
+    from gmlx.models.vlm_text_only import TextOnlyModel
+
+    _install_serve(monkeypatch)
     lm = TextOnlyModel(_model()).language_model
-    a, b = [3, 9, 4, 7, 1], [5, 2, 8]
-    (alone_b,), _ = _requests(lm, [b], 6)
-    (cut_a, got_b), widest = _requests(lm, [a, b], 6, cancel_at=5)
-    assert len(cut_a) < 6 and got_b == alone_b and widest == 1
+    a, b = _PROMPTS[0], _PROMPTS[2]
+    (alone_b,), _ = _requests(lm, [b], 10)
+    (cut_a, got_b), widest = _requests(lm, [a, b], 10, join_at=1,
+                                       cancel_at=5)
+    assert len(cut_a) < 10 and got_b == alone_b and widest == 2
+
+
+def test_a_decode_batch_row_routes_as_it_does_alone():
+    # A batch of more rows than the router's row kernels take ran its
+    # float32 gate as one GEMM, at TF32 on an M5, where a row alone runs
+    # a float32 GEMV, so a row picked other experts beside the others.
+    from gmlx.models.hy_v4_flash.model import HyV4FlashMoEGate
+
+    if not mx.metal.is_available():
+        pytest.skip("TF32 is a GPU path")
+    mx.set_default_device(mx.gpu)
+    args = _args(hidden_size=3072, n_routed_experts=512,
+                 num_experts_per_tok=8)
+    gate = HyV4FlashMoEGate(args)
+    gate.weight = mx.random.normal(gate.weight.shape) * 0.02
+    gate.eval()
+    x = mx.random.normal((12, 1, args.hidden_size)).astype(mx.bfloat16)
+    inds, w = gate(x)
+    for r in range(x.shape[0]):
+        i1, w1 = gate(x[r:r + 1])
+        mx.eval(inds, w, i1, w1)
+        assert np.array_equal(np.array(inds[r]), np.array(i1[0])), r
+        # The weights come off another float32 kernel's sums.
+        np.testing.assert_allclose(np.array(w[r]), np.array(w1[0]),
+                                   rtol=1e-5)
 
 
 @pytest.mark.parametrize("tier", ["memory", "disk"])
