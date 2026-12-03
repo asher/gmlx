@@ -85,6 +85,9 @@ def _layer_windows(c, layers):
     if isinstance(pattern, int) and pattern > 0:
         return [None if (i + 1) % pattern == 0 else window
                 for i in range(layers)]
+    # One flag per layer (hy_v4_flash): set where the layer slides.
+    if isinstance(pattern, (list, tuple)) and len(pattern) == layers:
+        return [window if p else None for p in pattern]
     return [window] * layers
 
 

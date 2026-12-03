@@ -73,6 +73,8 @@ adhere to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   where every request failed; its sparse attention layers stay fp16.
 - MiniMax-M3, M3.1-Flash, Hy4 and Qwen3.8-Flash-Next serve with
   `--kv-quant-scheme kvarn`, where every request failed.
+- The boot capacity table and the fit check of `gmlx run` and `chat` no longer
+  overstate the context Gemma 2, Gemma 3 and Hy4-flash GGUFs fit in memory.
 - A chat model preload that waits on memory at startup is retried for up to
   ten minutes, where it gave up and loaded on the first request.
 - Non-streamed chat requests with audio of an unknown format get a 400 that
