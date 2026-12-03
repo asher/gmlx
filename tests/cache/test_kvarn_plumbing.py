@@ -84,6 +84,41 @@ def test_unsupported_reasons(kvarn_ops_ok, monkeypatch):
     assert kvarn_unsupported(FakeLM(model_type="qwen3_5")) is None
 
 
+def test_unsupported_float32_activations(kvarn_ops_ok, monkeypatch):
+    """kq dequantizes a sealed group to float16 or bfloat16 only."""
+    monkeypatch.setenv("GMLX_ACTIVATION_DTYPE", "float32")
+    assert "float32 activations" in kvarn_unsupported(FakeLM())
+    monkeypatch.setenv("GMLX_ACTIVATION_DTYPE", "bfloat16")
+    assert kvarn_unsupported(FakeLM()) is None
+
+
+@needs_kvarn_ops
+def test_float32_activations_decline_and_decode(monkeypatch, capsys):
+    """Asked for kvarn under float32 activations, the first sealed group
+    raised "out_dtype must be float16 or bfloat16". The scheme declines
+    with one line and the cache stays fp16."""
+    import mlx.core as mx
+    from gmlx._vendor.mlx_lm.models import llama
+
+    monkeypatch.delenv("GMLX_KVARN", raising=False)
+    monkeypatch.setenv("GMLX_ACTIVATION_DTYPE", "float32")
+    mx.random.seed(0)
+    model = llama.Model(llama.ModelArgs(
+        model_type="llama", hidden_size=64, num_hidden_layers=1,
+        intermediate_size=64, num_attention_heads=4, num_key_value_heads=2,
+        head_dim=128, rms_norm_eps=1e-6, vocab_size=100))
+    model.set_dtype(mx.float32)
+    prompt_cache = setup_kvarn_cache(model, 6, 0, None)
+    cache = prompt_cache if prompt_cache is not None else model.make_cache()
+    logits = model(mx.array([[(3 * j) % 98 + 1 for j in range(300)]]), cache=cache)
+    for _ in range(2):
+        tok = mx.argmax(logits[:, -1, :], axis=-1)[:, None]
+        logits = model(tok, cache=cache)
+    mx.eval(logits)
+    assert prompt_cache is None
+    assert "float32 activations" in capsys.readouterr().err
+
+
 def test_unsupported_mixed_dims(kvarn_ops_ok, monkeypatch):
     monkeypatch.delenv("GMLX_KVARN", raising=False)
     # gemma-4 shape: sliding head_dim 256 + global_head_dim 512 on the

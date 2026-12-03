@@ -91,6 +91,8 @@ adhere to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   where every request failed.
 - Qwen3-VL image requests that arrive together, reuse a cached prefix or span
   prefill chunks read their own image features, where some read another image's.
+- `--kv-quant-scheme kvarn` under float32 activations keeps the KV fp16 with one
+  log line, where a request failed once it passed the kvarn tail.
 - The boot capacity table and the fit check of `gmlx run` and `chat` no longer
   overstate the context Gemma 2, Gemma 3 and Hy4-flash GGUFs fit in memory.
 - A chat model preload that waits on memory at startup is retried for up to
