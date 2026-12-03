@@ -162,6 +162,19 @@ def production_dtypes(model):
     return model
 
 
+def graph_ops(out, path) -> dict:
+    """The op count of each primitive in the lazy graph of ``out``,
+    exported to the dot file ``path``: the work the graph would run."""
+    import collections
+    import re
+
+    import mlx.core as mx
+
+    mx.export_to_dot(str(path), out)
+    labels = re.findall(r'label\s*=\s*"([^"]+)"', open(path).read())
+    return dict(collections.Counter(lab.split(" ")[0] for lab in labels))
+
+
 def batched_gap(monkeypatch, lm, prompts, n, join_at=3):
     """Max abs log-probability difference of each request decoded in the
     serve's batch against the same request alone, and the widest batch."""

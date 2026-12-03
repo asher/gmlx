@@ -11,9 +11,10 @@
 All of ``mlx_vlm/models/cache.py``: every cache class, ``_BaseCache``,
 ``CacheMemory`` and the module helpers. It imports nothing beyond mlx,
 the standard library, its sibling ``attention`` to record decode mask
-starts, and its sibling ``kv_append`` for the append and regrow of the
-growing caches. Edits to the upstream file: comments are ASCII, and each
-gmlx change carries a comment where it sits.
+starts, its sibling ``kv_append`` for the append and regrow of the
+growing caches, and its sibling ``host_rows`` for the host copies of a
+rotating batch cache's rows. Edits to the upstream file: comments are
+ASCII, and each gmlx change carries a comment where it sits.
 """
 
 import os
@@ -28,6 +29,9 @@ from mlx.utils import tree_map, tree_reduce
 
 from gmlx import mlx_guards
 
+# gmlx: the host copies of a batch cache's rows; see gmlx/cache/host_rows.py.
+from .host_rows import (HostRow, host_row, int_rows, set_host_row, shift_host_row,
+                        sub_rows)
 # gmlx: in-place append and the capacity grid; see gmlx/cache/kv_append.py.
 from .kv_append import (grid_capacity, grow, grow_levers, kv_write, mark_fresh,
                         release)
@@ -794,6 +798,8 @@ def _rows_unpadded(cache) -> bool:
     once for each left_padding array. An update that can raise a row's
     padding rebinds the attribute; one in place only lowers it, which keeps
     a no-padding answer true."""
+    if isinstance(getattr(type(cache), "left_padding", None), HostRow):
+        return max(host_row(cache, "left_padding"), default=0) <= 0
     lp = cache.left_padding
     memo = cache.__dict__.get("_left_padding_max")
     if memo is None or memo[0] is not lp:
@@ -2370,13 +2376,16 @@ class BatchRotatingKVCache(_BaseCache):
     step = 256
     # gmlx: the undo stash of an armed verify update (see set_undo_armed).
     _mtp_undo = None
+    # gmlx: the rows' padding and offsets, moved on the host (see HostRow).
+    left_padding = HostRow()
+    offset = HostRow()
 
     def __init__(self, max_size, left_padding: List[int]):
         self.keys = None
         self.values = None
 
-        self.left_padding = mx.array(left_padding)
-        self.offset = mx.array([-pad for pad in left_padding])
+        set_host_row(self, "left_padding", left_padding)
+        set_host_row(self, "offset", [-pad for pad in left_padding])
 
         self.max_size = max_size
         self._idx = 0
@@ -2426,23 +2435,33 @@ class BatchRotatingKVCache(_BaseCache):
                 self.values = dynamic_roll(self.values, roll[:, None], axis=2)
                 # gmlx: rebind, never add in place (see _rows_unpadded).
                 self.left_padding = self.left_padding + roll
-                self.offset -= roll
+                self.offset = self.offset - roll
 
             # The largest size is self.max_size + S - 1 to ensure
             # every token gets at least self.max_size context
             trim_size = self._idx - self.max_size + 1
             if trim_size > 0:
-                self.left_padding -= trim_size
+                self._shift_rows("left_padding", -trim_size)
             self.keys = self._trim(trim_size, self.keys, keys)
             self.values = self._trim(trim_size, self.values, values)
-        self.offset += keys.shape[2]
+        self._shift_rows("offset", keys.shape[2])
         self._offset += keys.shape[2]
         self._idx = self.keys.shape[2]
 
         # Make sure left_padding and offset are evaluated
-        self.keys = mx.depends(self.keys, (self.left_padding, self.offset))
+        # gmlx: only arrays the rows' roll computed; the host's are constants.
+        if self._lengths is not None:
+            self.keys = mx.depends(self.keys, (self.left_padding, self.offset))
 
         return self.keys, self.values
+
+    def _shift_rows(self, name, n):
+        """``<name> += n``: on the host, or on the array while the rows'
+        roll (``_lengths``) computes them there."""
+        if self._lengths is None:
+            shift_host_row(self, name, n)
+        else:
+            setattr(self, name, getattr(self, name) + n)
 
     def _update_in_place(self, keys, values):
         if self._lengths is not None:
@@ -2476,24 +2495,24 @@ class BatchRotatingKVCache(_BaseCache):
             self.keys = self._trim(trim_size, self.keys)
             self.values = self._trim(trim_size, self.values)
             self._idx = self.max_size
-            self.left_padding -= trim_size
+            shift_host_row(self, "left_padding", -trim_size)
 
         # Rotate
         if self._idx == self.max_size:
             self.rotated = True
             self._idx = 0
         if self.rotated:
-            self.left_padding -= S
+            shift_host_row(self, "left_padding", -S)
 
         # Assign
         self.keys[..., self._idx : self._idx + S, :] = keys
         self.values[..., self._idx : self._idx + S, :] = values
         self._offset += S
-        self.offset += S
+        shift_host_row(self, "offset", S)
         self._idx += S
 
-        # Make sure left_padding and offset are evaluated
-        self.keys = mx.depends(self.keys, (self.left_padding, self.offset))
+        # gmlx: left_padding and offset are host constants (see HostRow),
+        # so nothing ties their evaluation to the keys.
 
         # If the buffer is not full, slice off the end
         if self._offset < self.max_size:
@@ -2520,10 +2539,12 @@ class BatchRotatingKVCache(_BaseCache):
                 raise ValueError(
                     "Left padding can only be added to an empty BatchRotatingKVCache"
                 )
+            pads = int_rows(left_padding)
             left_padding = mx.array(left_padding)
             # gmlx: rebind, never add in place (see _rows_unpadded).
-            self.left_padding = self.left_padding + left_padding
-            self.offset -= left_padding
+            sub_rows(self, "left_padding",
+                      None if pads is None else [-p for p in pads], -left_padding)
+            sub_rows(self, "offset", pads, left_padding)
 
         if right_padding is not None and max(right_padding) > 0:
             self._lengths = mx.array(lengths) + self.offset
@@ -2536,7 +2557,7 @@ class BatchRotatingKVCache(_BaseCache):
             # Rebind, never add in place: gmlx pad memos key on the identity
             # of left_padding.
             self.left_padding = self.left_padding + roll
-            self.offset -= roll
+            self.offset = self.offset - roll
             self._lengths = None
 
     @property
@@ -2586,7 +2607,7 @@ class BatchRotatingKVCache(_BaseCache):
         n = min(self._offset, n)
         self._offset -= n
         self._idx -= n
-        self.offset -= n
+        shift_host_row(self, "offset", -n)
         if in_order and n:
             _drop_trimmed(self, self._offset)
         return n
@@ -2644,8 +2665,14 @@ class BatchRotatingKVCache(_BaseCache):
         if self.keys is not None:
             self.keys = self.keys[batch_indices]
             self.values = self.values[batch_indices]
-        self.offset = self.offset[batch_indices]
-        self.left_padding = self.left_padding[batch_indices]
+        kept = int_rows(batch_indices)
+        if kept is None:
+            self.offset = self.offset[batch_indices]
+            self.left_padding = self.left_padding[batch_indices]
+        else:
+            for name in ("offset", "left_padding"):
+                rows = host_row(self, name)
+                set_host_row(self, name, [rows[i] for i in kept])
         if self._lengths is not None:
             self._lengths = self._lengths[batch_indices]
 
@@ -2654,8 +2681,9 @@ class BatchRotatingKVCache(_BaseCache):
         In-place extend this cache with the other cache.
         """
         if self.keys is None and other.keys is None:
-            self.left_padding = mx.concatenate([self.left_padding, other.left_padding])
-            self.offset = mx.concatenate([self.offset, other.offset])
+            for name in ("left_padding", "offset"):
+                set_host_row(self, name,
+                              host_row(self, name) + host_row(other, name))
             return
 
         if (self.rotated != other.rotated) or self._idx != other._idx:
@@ -2694,20 +2722,22 @@ class BatchRotatingKVCache(_BaseCache):
                 # GPU.
                 k = mlx_guards.pad(k, pad)
                 v = mlx_guards.pad(v, pad)
-            left_padding = c.left_padding + left
-            return k, v, c.offset, left_padding
+            # gmlx: the rows' padding and offsets on the host.
+            lp = [p + left for p in host_row(c, "left_padding")]
+            return k, v, list(host_row(c, "offset")), lp
 
-        self.keys, self.values, self.offset, self.left_padding = map(
-            mx.concatenate, zip(*(pad(self), pad(other)))
-        )
+        mine, theirs = pad(self), pad(other)
+        self.keys, self.values = (
+            mx.concatenate(pair) for pair in zip(mine[:2], theirs[:2]))
+        set_host_row(self, "offset", mine[2] + theirs[2])
+        set_host_row(self, "left_padding", mine[3] + theirs[3])
         self._idx = max_idx
         self._offset = max(self._offset, other._offset)
 
     def extract(self, idx):
-        mx.eval(self.left_padding, self.offset)
         cache = RotatingKVCache(self.max_size)
-        padding = max(0, self.left_padding.tolist()[idx])
-        offset = self.offset.tolist()[idx]
+        padding = max(0, host_row(self, "left_padding")[idx])
+        offset = host_row(self, "offset")[idx]
         cache.keys = self.keys[idx : idx + 1]
         cache.values = self.values[idx : idx + 1]
         cache._idx = self._idx
@@ -2758,7 +2788,7 @@ class BatchRotatingKVCache(_BaseCache):
         cache = cls(caches[0].max_size, padding)
         cache.keys = keys
         cache.values = values
-        cache.offset = mx.array(offsets)
+        set_host_row(cache, "offset", offsets)
         cache._idx = keys.shape[2]
         cache._offset = keys.shape[2]
 

@@ -638,3 +638,43 @@ def test_a_one_row_batch_decodes_as_the_request_alone(monkeypatch, path):
         mx.eval(alone, batched)
         assert calls == [1] * (2 * n_full)
         np.testing.assert_array_equal(_np(batched), _np(alone))
+
+
+@pytest.mark.parametrize("path", ["serve", "filter"])
+def test_a_one_row_batch_step_builds_the_graph_of_the_request_alone(
+        tmp_path, path):
+    # A prefix-cache hit decodes on the serve's batch caches. Each window
+    # layer's batch cache moved its rows' padding and offset with an add
+    # and a subtract on the GPU every step, and tied them to the keys with
+    # a depends: four ops a layer a step the request alone does not run,
+    # about 3% of a Flint decode step at 4k context. The cache now moves
+    # them on the host.
+    from helpers import graph_ops
+
+    from gmlx._vendor.mlx_vlm.generate import ar
+
+    args = _tiny_args(sliding_window=8)
+    model = _randomize(Model(args), seed=5)
+    rng = np.random.default_rng(6)
+    prompt = mx.array([rng.integers(1, args.vocab_size, 30).tolist()])
+    solo = model.make_cache()
+    model(prompt, cache=solo)
+    if path == "serve":
+        batch = ar._make_cache(model, [0])
+        model(prompt, cache=batch)
+    else:
+        longer = mx.array([rng.integers(1, args.vocab_size, 40).tolist()])
+        mine, other = model.make_cache(), model.make_cache()
+        model(prompt, cache=mine)
+        model(longer, cache=other)
+        batch = [a.merge([a, b]) for a, b in zip(mine, other)]
+        for c in batch:
+            c.filter(mx.array([0]))
+    assert any(type(c).__name__ == "BatchRotatingKVCache" for c in batch)
+    # Past the window, so every ring has rotated.
+    for t in rng.integers(1, args.vocab_size, 12).tolist():
+        mx.eval(model(mx.array([[t]]), cache=solo),
+                model(mx.array([[t]]), cache=batch))
+    alone = graph_ops(model(mx.array([[5]]), cache=solo), tmp_path / "a.dot")
+    batched = graph_ops(model(mx.array([[5]]), cache=batch), tmp_path / "b.dot")
+    assert batched == alone

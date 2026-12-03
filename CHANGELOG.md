@@ -90,6 +90,8 @@ adhere to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   faster: a verify built while the GPU waits now runs as it is built.
 - Long prompts prefill faster with speculative decoding on a DFlash, DFly2
   or gemma-4 assistant drafter.
+- Flint decodes a batched request or a prompt cache hit about 1% faster: its
+  sliding-window layers no longer move row positions on the GPU.
 - Requires mlx-kquant 0.5.16.
 
 ### Fixed
