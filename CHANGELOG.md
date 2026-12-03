@@ -29,6 +29,8 @@ adhere to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   request alone.
 - GLM-5.3-Flash replies past its indexer width decoded beside another request
   now match the same request alone, with no dense attention warning.
+- DeepSeek-V3.2 and GLM-DSA with `GMLX_DSV32_SPARSE=1` no longer fail when a
+  second request joins the decode.
 - Hy4, Hy4-flash, MiniMax-M3 and Granite Switch prompts are now saved to the
   disk prompt cache (`APC_DISK_PATH`), where every save failed with a warning.
 - Hy4 prompts whose length is not a multiple of 64 no longer hold several GB
