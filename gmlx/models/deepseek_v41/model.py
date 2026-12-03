@@ -48,9 +48,9 @@ from gmlx.models.deepseek_v4.cache import (
 from gmlx.models.deepseek_v4.hyper_connection import (
     HyperConnection,
     _hc_split_sinkhorn_ops,
-    fn_transposed,
     hc_expand,
     hc_expand_m1,
+    mix_matmul,
 )
 from gmlx.models.deepseek_v41.engram_codec import (
     decode_rows,
@@ -1327,7 +1327,8 @@ def _hc_mixes(hc: HyperConnection, x: mx.array):
     collapse: V4.1 collapses with the previous sublayer's pre.
     (reference Block.hc_mixes)"""
     y = x.astype(mx.float32)
-    mixes = mx.fast.rms_norm(y.flatten(-2), None, hc.norm_eps) @ fn_transposed(hc)
+    z = mx.fast.rms_norm(y.flatten(-2), None, hc.norm_eps)
+    mixes = mix_matmul(z, hc.fn, hc.training)
     return _hc_split_sinkhorn_ops(
         mixes, hc.scale, hc.base, hc.hc_mult, hc.sinkhorn_iters, hc.hc_eps
     )

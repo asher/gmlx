@@ -104,6 +104,25 @@ def served_logprobs(monkeypatch, lm, prompts, n, join_at=3):
     return [mx.stack(rows[u]) for u in uids], widest
 
 
+def production_dtypes(model):
+    """``model`` as the loader gives it: in eval mode, and on the GPU with
+    bf16 weights and its cast predicate's float32 pins. On the CPU, whose
+    gather_mm takes float32 only and which has no TF32, it stays float32.
+    Returns the model."""
+    import mlx.core as mx
+    from mlx.utils import tree_flatten, tree_unflatten
+
+    model.eval()
+    if mx.default_device() != mx.gpu:
+        return model
+    keep = model.cast_predicate
+    model.update(tree_unflatten([
+        (k, v.astype(mx.bfloat16) if keep(k) and v.dtype == mx.float32 else v)
+        for k, v in tree_flatten(model.parameters())]))
+    mx.eval(model.parameters())
+    return model
+
+
 def batched_gap(monkeypatch, lm, prompts, n, join_at=3):
     """Max abs log-probability difference of each request decoded in the
     serve's batch against the same request alone, and the widest batch."""

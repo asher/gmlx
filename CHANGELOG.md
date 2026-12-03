@@ -27,6 +27,8 @@ adhere to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   now match the same request without the cache.
 - DeepSeek-V4.1 replies decoded beside another request now match the same
   request alone.
+- DeepSeek-V4 requests decoded beside another request now pick the experts
+  they pick alone.
 - GLM-5.3-Flash replies past its indexer width decoded beside another request
   now match the same request alone, with no dense attention warning.
 - DeepSeek-V3.2 and GLM-DSA with `GMLX_DSV32_SPARSE=1` no longer fail when a
