@@ -1022,19 +1022,20 @@ def install_full_prompt_mtp_prefill() -> None:
         from .speculative import _KEEP_BUFFERS
 
         if not _KEEP_BUFFERS:
-            if not waited:
+            if waited:
+                deferred_clear.at_chunk_end()
+            else:
                 # The GPU still runs this chunk, so the clear's host time
                 # passes under it, as at the end of a stock prompt step.
                 # Held, it would run ahead of the next chunk's first submit
                 # where a forward submits nothing as it is built (Hy4-flash),
-                # with the GPU idle.
+                # with the GPU idle. Scratch freed after this clear waits in
+                # the cache for the next chunk's end.
                 deferred_clear.clear_now()
-            # Held as well: what the chunk frees after a clear at its end
-            # (only its tail's scratch when that clear ran under it) is
-            # cleared ahead of the next chunk's evaluation, by the
-            # whole-prompt store, or at the first decode round's end, not
-            # kept in the cache through the next chunk.
-            deferred_clear.at_chunk_end()
+                if not self.needs_processing():
+                    # The last chunk: the whole-prompt store and the first
+                    # decode round still take the clear held for them.
+                    deferred_clear.at_chunk_end()
         return n
 
     def _mtp_generate(

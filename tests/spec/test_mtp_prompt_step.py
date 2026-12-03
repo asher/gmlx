@@ -304,8 +304,7 @@ def test_a_chunk_the_gpu_still_runs_clears_at_its_end(
     batch._next_apc_checkpoint_column = lambda: checkpoint
     assert batch.prompt_step() == (checkpoint or 4)
     assert order == (["clear"] if cleared else [])
-    # Either way a clear is held for what the chunk frees after it.
-    assert deferred_clear.pending()
+    assert deferred_clear.pending() == (not cleared)
 
 
 def test_an_async_store_chunk_that_reads_back_holds_its_clear(
@@ -323,30 +322,23 @@ def test_an_async_store_chunk_that_reads_back_holds_its_clear(
     assert order == [] and deferred_clear.pending()
 
 
-def test_a_chunk_that_clears_at_its_end_still_holds_one(ar, monkeypatch):
-    # A chunk that clears under its own work also leaves a clear held: the
-    # scratch its tail frees after that clear is cleared ahead of the next
-    # chunk's evaluation, not kept in the cache through it. The last chunk
-    # leaves one for the whole-prompt store and the first decode round.
+def test_the_last_chunk_also_holds_a_clear_for_the_store_and_first_round(
+        ar, monkeypatch):
+    # The last chunk clears under its own work too, and still leaves a
+    # clear waiting: the whole-prompt store runs it before its copy, and
+    # the first decode round frees the last chunk's scratch.
     from gmlx.gen import deferred_clear
 
     monkeypatch.setenv("PREFILL_STEP_SIZE", "4")
     batch, order = _clear_batch(ar, monkeypatch, True, False,
                                 [list(range(1, 9))], suffix_lens=[8])
-    at_eval = []
-    real_submit = mx.async_eval
-    monkeypatch.setattr(
-        mx, "async_eval",
-        lambda *a, **k: at_eval.append(len(order)) or real_submit(*a, **k))
     assert batch.prompt_step() == 4
-    assert order == ["clear"] and deferred_clear.pending()
+    assert order == ["clear"] and not deferred_clear.pending()
     assert batch.prompt_step() == 3
     assert not batch.needs_processing()
-    # The held clear ran before the second chunk's submit, then its own.
-    assert at_eval == [0, 2]
-    assert order == ["clear"] * 3 and deferred_clear.pending()
+    assert order == ["clear", "clear"] and deferred_clear.pending()
     deferred_clear.run()
-    assert order == ["clear"] * 4 and not deferred_clear.pending()
+    assert order == ["clear"] * 3 and not deferred_clear.pending()
 
 
 def test_mrope_position_ids_slice_on_the_sequence_axis(ar, monkeypatch):

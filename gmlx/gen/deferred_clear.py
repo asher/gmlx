@@ -7,8 +7,7 @@ Deferred, the clear runs right after the next forward's first submit (a
 next chunk), or at the end of the first decode round (the last chunk),
 while the GPU runs what was submitted. The buffers are held for those few
 milliseconds more and no longer. A chunk submitted without a wait clears
-at its end, while the GPU still runs it, and holds one more for what it
-frees after that (gmlx.spec.mtp_prefill).
+at its end, while the GPU still runs it (gmlx.spec.mtp_prefill).
 
 ``GMLX_SPEC_CLEAR_AFTER_SUBMIT=0`` clears at the chunk's end.
 
