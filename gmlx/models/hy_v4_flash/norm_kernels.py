@@ -13,6 +13,11 @@ row's type as the add ops round them, so the output carries the ops'
 bits; ``tests/models/test_hy_v4_flash_norm_kernels.py`` holds it to that.
 
 ``GMLX_HY4_ADD_NORM=0`` restores the ops.
+
+``proj_norm`` runs the MLA query's low-rank projection and its
+``q_a_layernorm`` as kq's ``quantized_matmul_rms_norm``: one dispatch at
+decode for a q8_0 weight, with the bits of the two ops.
+``GMLX_HY4_QA_NORM_FOLD=0`` restores the ops.
 """
 
 import functools
@@ -131,3 +136,36 @@ def add_norm(norm, a: mx.array, b: mx.array | None = None,
         output_shapes=[a.shape],
         output_dtypes=[a.dtype],
     )[0]
+
+
+@functools.cache
+def _proj_norm_op():
+    try:
+        import mlx_kquant as kq
+        from mlx_kquant.nn import KQuantLinear
+    except ImportError:
+        return None
+    op = getattr(kq, "quantized_matmul_rms_norm", None)
+    return None if op is None else (op, KQuantLinear)
+
+
+def proj_norm(proj, norm, x: mx.array) -> mx.array:
+    """``norm(proj(x))`` for a kq linear ``proj`` and an ``nn.RMSNorm``
+    ``norm``: kq's one op where it applies, which keeps the two ops' bits
+    and runs them as one dispatch on one q8_0 row."""
+    got = _proj_norm_op()
+    w = getattr(norm, "weight", None)
+    if (
+        got is None
+        or type(proj) is not got[1]
+        or proj.kquant_type != "q8_0"
+        or "bias" in proj
+        or "out_scale" in proj
+        or x.dtype not in (mx.float16, mx.bfloat16)
+        or w is None
+        or w.dtype != x.dtype
+        or getattr(norm, "training", False)
+        or not env_bool("GMLX_HY4_QA_NORM_FOLD", True)
+    ):
+        return norm(proj(x))
+    return got[0](x, proj["weight"], proj["scales"], "q8_0", w, norm.eps)
