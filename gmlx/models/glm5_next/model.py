@@ -72,6 +72,7 @@ from gmlx.models.deepseek_v4.model import (
     LimitedSwiGLU,
     _expert_select,
     _limited_swiglu,
+    _skinny_or_matmul,
 )
 from gmlx.models.deepseek_v4.model import (
     ensure_registered as _ds4_ensure_registered,
@@ -82,6 +83,9 @@ from gmlx.tune.gdn import training_gated_delta_ops
 
 _MOE_MIX_SCORES = os.environ.get("GMLX_GLM5_MOE_MIX", "1") != "0"
 _SPARSE_DISABLE = os.environ.get("GMLX_GLM5_SPARSE_DISABLE", "0") == "1"
+# Rows up to which the indexer's float32 head weights run as one GEMV a
+# row, joined: the bits each row has alone, where a GEMM runs TF32 on an M5.
+_WPROJ_GEMV_ROWS = 8
 _ABSORBED_PREFILL = os.environ.get("GMLX_GLM5_ABSORBED_PREFILL", "0") == "1"
 # Query counts up to this take the absorbed MQA form like a decode step.
 # The naive route below expands the latent into per-head K and V over
@@ -360,7 +364,11 @@ class Glm5NextMoEGate(nn.Module):
             (args.n_routed_experts,), dtype=mx.float32)
 
     def __call__(self, x: mx.array):
-        logits = x.astype(mx.float32) @ self.weight.T
+        # A decode batch's rows take the skinny kernel at float32, where
+        # one GEMM over them runs at TF32 on an M5 and a row alone runs a
+        # float32 GEMV: the top-k would part on near ties.
+        logits = _skinny_or_matmul(
+            x.astype(mx.float32), self.weight, not self.training)
         t = logits.size // self.n_routed_experts
         # The kernel has no backward, so training takes the eager select.
         if t * self.top_k < 64 and not self.training and _kq_router_available():
@@ -547,16 +555,20 @@ class Glm5NextIndexer(nn.Module):
         # near-tied pools; the weight tensor itself is kept fp32. A verify
         # block (2 to 4 queries) projects one row at a time: the single-row
         # form is an exact f32 GEMV like the decode step, where the M-row
-        # GEMM runs TF32 and costs three times as much at M = 2.
+        # GEMM runs TF32 and costs three times as much at M = 2. The rows
+        # of a decode batch count too: each row alone is a GEMV.
         xf = x.astype(mx.float32)
         if "weight" not in self.weights_proj:
             # a LoRA wrapper has no weight of its own
             w = self.weights_proj(xf)
         else:
             wt = self.weights_proj.weight.T
-            if 1 < L <= 4:
+            rows = B * L
+            if 1 < rows <= _WPROJ_GEMV_ROWS:
+                flat = xf.reshape(rows, 1, -1)
                 w = mx.concatenate(
-                    [xf[:, j:j + 1] @ wt for j in range(L)], axis=1)
+                    [flat[r] @ wt for r in range(rows)], axis=0
+                ).reshape(B, L, -1)
             else:
                 w = xf @ wt
         w = w * self._w_scale

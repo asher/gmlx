@@ -185,11 +185,15 @@ def test_a_batched_request_decodes_as_it_does_alone(monkeypatch, short):
     # said exact to 2051 tokens whatever the config's top-k. Each row now
     # selects its own pools: one below n_select beside one past it, and
     # two past it.
-    from helpers import batched_gap
+    # On the GPU the weights take the loader's types, where a batch's
+    # float32 router and indexer head weights ran as one TF32 GEMM over
+    # the rows and a row alone as a float32 GEMV.
+    from helpers import batched_gap, production_dtypes
 
     from gmlx.models.vlm_text_only import TextOnlyModel
 
-    lm = TextOnlyModel(_random_model(_tiny_args())).language_model
+    lm = TextOnlyModel(
+        production_dtypes(_random_model(_tiny_args()))).language_model
     a = [(7 * i + 3) % 61 + 3 for i in range(30)]
     b = [(5 * i + 11) % 61 + 3 for i in range(short)]
     gaps, widest = batched_gap(monkeypatch, lm, [a, b], 8)
@@ -1006,6 +1010,29 @@ def test_moe_gate_cpu_device_keeps_compiled_select():
         mx.eval(inds, w)
     assert inds.shape == (1, 3, gate.top_k)
     assert bool(mx.isfinite(w).all())
+
+
+@pytest.mark.skipif(not mx.metal.is_available(), reason="TF32 is a GPU path")
+def test_a_decode_batch_row_routes_as_it_does_alone():
+    # A decode batch holds one token a row. One GEMM over the rows ran the
+    # float32 router at TF32 on an M5, where a row alone runs a float32
+    # GEMV, so a row's expert weights moved beside another request.
+    from gmlx.models.glm5_next.model import Glm5NextMoEGate
+
+    args = _tiny_args(hidden_size=1024, n_routed_experts=64,
+                      num_experts_per_tok=8)
+    mx.random.seed(5)
+    gate = Glm5NextMoEGate(args)
+    gate.weight = mx.random.normal(gate.weight.shape) * 0.05
+    gate.eval()
+    x = mx.random.normal((4, 1, args.hidden_size)).astype(mx.bfloat16)
+    inds, w = gate(x)
+    for r in range(x.shape[0]):
+        i1, w1 = gate(x[r:r + 1])
+        mx.eval(inds, w, i1, w1)
+        assert np.array_equal(np.array(inds[r]), np.array(i1[0])), r
+        np.testing.assert_allclose(np.array(w[r]), np.array(w1[0]),
+                                   rtol=1e-5, atol=0)
 
 
 @pytest.mark.parametrize("length", [1, 2, 4])
