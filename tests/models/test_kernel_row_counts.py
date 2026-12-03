@@ -64,18 +64,19 @@ def test_the_inkling_router_matches_its_ops_at_every_row_count(rows):
         np.testing.assert_allclose(k_gamma, o_gamma, rtol=1e-5, atol=1e-6)
 
 
-def _sparse_reference(q, k, v, blocks, positions, scale, block):
+def _sparse_reference(q, k, v, blocks, positions, scale, block, shift=None):
     B, H, L, D = q.shape
     group = H // k.shape[1]
+    shift = np.zeros(B, np.int32) if shift is None else shift
     out = np.zeros(q.shape, np.float32)
     for b in range(B):
         for h in range(H):
             for i in range(L):
                 keys = [
-                    blk * block + o
+                    blk * block + o + shift[b]
                     for blk in blocks[b, i]
                     for o in range(block)
-                    if blk * block + o <= positions[b, i]
+                    if blk >= 0 and blk * block + o + shift[b] <= positions[b, i]
                 ]
                 kk = k[b, h // group, keys]
                 s = (q[b, h, i] * scale) @ kk.T
@@ -120,3 +121,31 @@ def test_the_minimax_sparse_prefill_matches_a_reference_at_every_length(lengths)
         np.testing.assert_allclose(
             np.array(out.astype(mx.float32)), want, atol=3e-3, rtol=3e-3
         )
+
+
+def test_the_minimax_sparse_kernel_starts_a_rows_blocks_past_its_padding():
+    """A left padded row's block j starts at key shift + j * block, where
+    the row's own key j * block sits."""
+    rng = np.random.default_rng(2)
+    B, H, KVH, D, block, topk, L = 2, 4, 2, 64, 16, 2, 1
+    K = block * topk * 8
+    shift = np.array([0, 5], np.int32)
+    scale = D**-0.5
+    k = rng.normal(size=(B, KVH, K, D)).astype(np.float16)
+    v = rng.normal(size=(B, KVH, K, D)).astype(np.float16)
+    q = rng.normal(size=(B, H, L, D)).astype(np.float16)
+    positions = np.full((B, L), K - 1, np.int32)
+    blocks = np.stack(
+        [rng.choice((K - 1 - s) // block + 1, size=topk, replace=False)
+         for s in shift]
+    )[:, None].astype(np.int32)
+    out = minimax._minimax_m3_sparse_prefill_attention(
+        mx.array(q), mx.array(k), mx.array(v), mx.array(blocks),
+        mx.array(positions), scale, block, mx.array(shift))
+    assert out is not None
+    want = _sparse_reference(q.astype(np.float32), k.astype(np.float32),
+                             v.astype(np.float32), blocks, positions, scale,
+                             block, shift)
+    np.testing.assert_allclose(
+        np.array(out.astype(mx.float32)), want, atol=3e-3, rtol=3e-3
+    )

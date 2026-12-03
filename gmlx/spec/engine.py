@@ -125,10 +125,16 @@ def _trim_prompt_columns(batch, n: int) -> None:
     """Drop a prompt batch's first ``n`` columns from its ids, embeddings
     and sequence-aligned prompt kwargs. mrope position ids are (3, B, L),
     so the stock helper slices each kwarg on its own sequence axis."""
-    from gmlx._vendor.mlx_vlm.generate.ar import _slice_sequence_aligned_prompt_kwarg
+    from gmlx._vendor.mlx_vlm.generate.ar import (
+        _drop_compact_deepstack_columns,
+        _slice_sequence_aligned_prompt_kwarg,
+    )
 
     batch._input_ids = batch._input_ids[:, n:]
     batch._inputs_embeds = batch._inputs_embeds[:, n:]
+    # Qwen3-VL's compact deepstack features leave with their columns.
+    if "visual_pos_masks" in batch._prompt_length_aware_keys:
+        _drop_compact_deepstack_columns(batch._prompt_kwargs, n)
     for k in batch._prompt_length_aware_keys:
         batch._prompt_kwargs[k] = _slice_sequence_aligned_prompt_kwarg(
             k, batch._prompt_kwargs[k], start=n)

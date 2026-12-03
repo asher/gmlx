@@ -33,10 +33,12 @@ the dense path in that regime).
 
 The indexer runs only when the GGUF (or an indexer sidecar - see
 loader.load_model) carries the indexer tensors and the cache is an
-``MSAKVCache`` (which additionally stores the indexer key stream). Anything
-else - indexless GGUFs, batch-merged or quantized caches - falls back to
-dense attention with a one-time quality warning, mirroring llama.cpp's
-fallback. ``GMLX_MSA_DISABLE=1`` forces dense for A/B comparison.
+``MSAKVCache`` (which additionally stores the indexer key stream). A decode
+batch holds one MSAKVCache per row (``BatchMSAKVCache``), and each row runs
+the single-row MSA path on its own stream. Anything else - indexless GGUFs
+or quantized caches - falls back to dense attention with a one-time quality
+warning, mirroring llama.cpp's fallback. ``GMLX_MSA_DISABLE=1`` forces
+dense for A/B comparison.
 """
 
 import os
@@ -57,6 +59,7 @@ from gmlx.cache.attention import (
     scaled_dot_product_attention,
 )
 from gmlx.cache.kv_cache import KVCache
+from gmlx.cache.row_batch import RowBatchCache
 from gmlx.load.dtypes import activation_dtype
 
 
@@ -166,8 +169,9 @@ class MSAKVCache(KVCache):
     (single indexer key head, shared by all groups), appended in lockstep with
     K/V through ``update_and_fetch_msa`` so ``offset`` covers all three
     streams; ``trim`` therefore trims them together. Quantizing would drop the
-    stream mid-generation, so ``to_quantized`` is refused and the loader is
-    expected to drop ``--kv-bits`` up front (``kv_quant_unsupported``).
+    stream mid-generation, so ``to_quantized`` is refused, and
+    ``kv_quant_unsupported`` keeps the layer fp16 under ``--kv-bits`` while
+    the plain layers quantize.
     """
 
     kv_quant_unsupported = True
@@ -225,6 +229,27 @@ class MSAKVCache(KVCache):
     def nbytes(self):
         n = super().nbytes
         return n if self.ik is None else n + self.ik.nbytes
+
+    @classmethod
+    def merge(cls, caches, prefix_lens=None):
+        """A decode batch's lift calls ``merge(caches)``: the rows join a
+        BatchMSAKVCache as they are, each with its indexer key stream. The
+        inherited KVCache merge built a padded BatchKVCache, which drops the
+        stream, and every joined row then ran dense attention.
+
+        mlx-vlm's prefix cache calls ``merge(entries, prefix_lens)`` on a
+        class that defines merge itself. It gets None, as it did before
+        this class defined one."""
+        if prefix_lens is not None:
+            return None
+        return BatchMSAKVCache.merge(caches)
+
+
+class BatchMSAKVCache(RowBatchCache):
+    """A decode batch's cache on an MSA layer: one single-row MSAKVCache
+    per batch row, in batch order (gmlx.cache.row_batch). Each row keeps
+    its indexer key stream, so the layer runs the single-row sparse
+    attention on each row."""
 
 
 def _warn_once(key: str, msg: str, _seen=set()):
@@ -333,8 +358,29 @@ class MiniMaxM3Attention(nn.Module):
         keys = self.k_norm(keys).transpose(0, 2, 1, 3)
         values = values.transpose(0, 2, 1, 3)
 
-        if self.msa and isinstance(cache, MSAKVCache):
-            return self._msa_attention(x, queries, keys, values, cache)
+        iq = ik = None
+        if self.msa and isinstance(cache, (MSAKVCache, BatchMSAKVCache)):
+            iq, ik = self._index_proj(x)
+        if isinstance(cache, BatchMSAKVCache):
+            # The projections ran once for the batch; each row attends on
+            # its own cache, indexer stream and causal mask.
+            out = mx.concatenate([
+                self._attend(
+                    queries[i:i + 1], keys[i:i + 1], values[i:i + 1],
+                    None if iq is None else iq[i:i + 1],
+                    None if ik is None else ik[i:i + 1],
+                    row, create_attention_mask(x[i:i + 1], row))
+                for i, row in enumerate(cache.rows)], axis=0)
+        else:
+            out = self._attend(queries, keys, values, iq, ik, cache, mask)
+        return self.o_proj(out)
+
+    def _attend(self, queries, keys, values, iq, ik, cache, mask):
+        """One cache's attention before the output projection, [B, L, H*D]:
+        MSA where the cache carries the indexer stream, else dense."""
+        B, _, L, _ = queries.shape
+        if iq is not None and isinstance(cache, MSAKVCache):
+            return self._msa_attention(queries, keys, values, iq, ik, cache)
         if self.msa and cache is not None:
             _warn_once(
                 "cache",
@@ -353,13 +399,23 @@ class MiniMaxM3Attention(nn.Module):
         output = scaled_dot_product_attention(
             queries, keys, values, cache=cache, scale=self.scale, mask=mask
         )
-        output = output.transpose(0, 2, 1, 3).reshape(B, L, -1)
-        return self.o_proj(output)
+        return output.transpose(0, 2, 1, 3).reshape(B, L, -1)
 
     # -- MSA ------------------------------------------------------------------
 
-    def _msa_attention(self, x, queries, keys, values, cache):
-        """Sparse attention over the top-k selected key blocks.
+    def _index_proj(self, x):
+        """The indexer's query and key rows: projected, per-head normed and
+        in f32, before the rope."""
+        B, L, _ = x.shape
+        iq = self.index_q_proj(x).reshape(B, L, self.n_idx_heads, self.idx_dim)
+        ik = self.index_k_proj(x).reshape(B, L, 1, self.idx_dim)
+        iq = self.index_q_norm(iq).transpose(0, 2, 1, 3).astype(mx.float32)
+        ik = self.index_k_norm(ik).transpose(0, 2, 1, 3).astype(mx.float32)
+        return iq, ik
+
+    def _msa_attention(self, queries, keys, values, iq, ik, cache):
+        """Sparse attention over the top-k selected key blocks, before the
+        output projection.
 
         Selection follows llama.cpp PR #24908 / the MSA paper: per GQA group,
         block score = maxpool_block(idx_q @ idx_k^T + causal mask), a large
@@ -372,13 +428,9 @@ class MiniMaxM3Attention(nn.Module):
         B, _, L, D = queries.shape
         offset = cache.offset  # before this chunk lands
 
-        # Indexer branch: project, per-head norm and partial RoPE in f32,
-        # then fp16 for the key cache, as llama.cpp stores its indexer cache.
-        # The query stays f32; _scores picks the score precision.
-        iq = self.index_q_proj(x).reshape(B, L, self.n_idx_heads, self.idx_dim)
-        ik = self.index_k_proj(x).reshape(B, L, 1, self.idx_dim)
-        iq = self.index_q_norm(iq).transpose(0, 2, 1, 3).astype(mx.float32)
-        ik = self.index_k_norm(ik).transpose(0, 2, 1, 3).astype(mx.float32)
+        # Indexer branch: partial RoPE in f32, then fp16 for the key cache,
+        # as llama.cpp stores its indexer cache. The query stays f32;
+        # _scores picks the score precision.
         iq = self.rope(iq, offset=offset)
         ik = self.rope(ik, offset=offset).astype(mx.float16)
 
@@ -398,8 +450,7 @@ class MiniMaxM3Attention(nn.Module):
         else:
             out = self._msa_prefill(queries, K, V, IK, iq, offset, L, S, nblk)
 
-        out = out.transpose(0, 2, 1, 3).reshape(B, L, -1)
-        return self.o_proj(out)
+        return out.transpose(0, 2, 1, 3).reshape(B, L, -1)
 
     def _dense_sdpa(self, queries, K, V, offset, L, S):
         # S == offset + L, so the kernel's bottom-right causal alignment is

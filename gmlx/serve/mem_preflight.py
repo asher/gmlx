@@ -73,10 +73,12 @@ def _lm_config(model):
 
 def _attention_types(c, layers):
     """Per config layer, its attention type: ``layer_types``, or else the
-    list a Gemma config derives from ``sliding_window_pattern`` (every
-    pattern-th layer ``full_attention``, the rest ``sliding_attention``).
-    None when the config gives neither. The layer windows and the layer
-    sizes both read it, so a config of either form prices alike."""
+    list a ``sliding_window_pattern`` gives: an int as a Gemma config
+    derives it (every pattern-th layer ``full_attention``, the rest
+    ``sliding_attention``), or one flag per layer, set where the layer
+    slides (hy_v4_flash). None when the config gives neither. The layer
+    windows and the layer sizes both read it, so a config of any form
+    prices alike."""
     types = _get(c, "layer_types")
     if isinstance(types, (list, tuple)) and len(types) == layers:
         return [str(t) for t in types]
@@ -84,6 +86,8 @@ def _attention_types(c, layers):
     if isinstance(pattern, int) and pattern > 0:
         return ["full_attention" if (i + 1) % pattern == 0 else "sliding_attention"
                 for i in range(layers)]
+    if isinstance(pattern, (list, tuple)) and len(pattern) == layers:
+        return ["sliding_attention" if p else "full_attention" for p in pattern]
     return None
 
 

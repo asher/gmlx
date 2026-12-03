@@ -961,6 +961,9 @@ def _synth_qwen2(meta, shapes, config: dict) -> None:
 
 # gemma3 (gemma-3 text models: 1B / 4B / 12B / 27B text tower)
 
+_GEMMA3_SLIDING_WINDOW_PATTERN = 6
+
+
 def _synth_gemma3(meta, shapes, config: dict, arch: str = "gemma3") -> None:
     """Synthesize a gemma3_text config from a 'gemma3' GGUF.
 
@@ -985,11 +988,13 @@ def _synth_gemma3(meta, shapes, config: dict, arch: str = "gemma3") -> None:
     sw = _read_int(meta, f"{arch}.attention.sliding_window")
     if sw is not None:
         config["sliding_window"] = sw
-    # 1 global layer every `sliding_window_pattern` layers. Omitted at the
-    # default (6) in some conversions; mlx_lm's gemma3_text default is also 6.
+    # 1 global layer every `sliding_window_pattern` layers. Some conversions
+    # omit the key; the model then builds mlx_lm gemma3_text's default, 6.
+    # The config always carries the pattern the model builds, so the memory
+    # pricing that reads it charges the full layers to the full depth.
     swp = _read_int(meta, f"{arch}.attention.sliding_window_pattern")
-    if swp is not None:
-        config["sliding_window_pattern"] = swp
+    config["sliding_window_pattern"] = (
+        swp if swp is not None else _GEMMA3_SLIDING_WINDOW_PATTERN)
 
     # Sliding layers use a separate (smaller) rope base. llama.cpp writes it as
     # `rope.freq_base_swa` when non-default; mlx_lm defaults rope_local_base_freq
@@ -1270,8 +1275,8 @@ def _synth_gemma2(meta, shapes, config: dict) -> None:
     """Synthesize a gemma2 config. Universal fields cover hidden/layers/heads/kv/
     intermediate/eps/vocab, plus head_dim from `attention.key_length` (256).
     gemma-2 is always tied (mlx_lm uses embed_tokens.as_linear). This adds the
-    attention/final logit softcaps, the sliding window, and query_pre_attn_scalar
-    (= head_dim for 2B/9B; hidden//heads for the 27B)."""
+    attention/final logit softcaps and query_pre_attn_scalar (= head_dim for
+    2B/9B; hidden//heads for the 27B)."""
     arch = "gemma2"
 
     # Not in GGUF KV. gemma_pytorch / llama.cpp gemma2.cpp rule: 27B (46 layers)
@@ -1288,9 +1293,10 @@ def _synth_gemma2(meta, shapes, config: dict) -> None:
     if fsc is not None:
         config["final_logit_softcapping"] = fsc
 
-    sw = _read_int(meta, f"{arch}.attention.sliding_window")
-    if sw is not None:
-        config["sliding_window"] = sw
+    # No sliding_window: mlx_lm's gemma2 attends in full on every layer and
+    # keeps every layer's KV, and the memory pricing would cap every layer
+    # at the header's window. The rope swap lays out llama.cpp's sliding
+    # layers by the arch's period, not from the config.
 
 
 # gemma (Gemma-1 2B / 7B)
@@ -1401,10 +1407,14 @@ def _synth_llama(meta, shapes, config: dict) -> None:
         config["rope_scaling"] = rp
 
     # Optional sliding-window attention (some Mistral-as-llama conversions).
-    # Only present when the GGUF carries it; mlx_lm.llama honors sliding_window.
+    # mlx_lm.llama slides only the layers ``layer_types`` names, and with
+    # none it attends in full on every layer. The synth writes that default,
+    # so the memory pricing does not cap every layer at the window.
     sliding = _read_int(meta, f"{arch}.attention.sliding_window")
     if sliding is not None and sliding > 0:
         config["sliding_window"] = sliding
+        config.setdefault(
+            "layer_types", ["full_attention"] * config["num_hidden_layers"])
 
     # Mixtral (and other llama-arch sparse MoE): llama.cpp ships Mixtral under
     # general.architecture='llama' + an expert count. mlx-lm models it as a

@@ -211,7 +211,7 @@ def _ppb_kvarn_policy(batch, kwargs):
         if key not in _PPB_DECLINE_NOTED:
             _PPB_DECLINE_NOTED.add(key)
             _log.warning(
-                "KV_QUANT_SCHEME=kvarn dropped for %s: %s; KV stays fp16",
+                "kvarn dropped for %s: %s; the KV stays unquantized",
                 key,
                 policy.reason,
             )
@@ -301,7 +301,7 @@ def _install_make_cache(_ar, _gen):
         if policy.verdict not in ("full", "partial"):
             if note_once(model, "serve-batch-declined"):
                 _log.warning(
-                    "KV_QUANT_SCHEME=kvarn dropped for %s: %s; KV stays fp16",
+                    "kvarn dropped for %s: %s; the KV stays unquantized",
                     type(model).__name__,
                     policy.reason,
                 )

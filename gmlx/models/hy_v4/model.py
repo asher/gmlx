@@ -55,6 +55,7 @@ from gmlx.envflags import env_bool
 from gmlx.cache.attention import create_attention_mask
 from gmlx.cache.kv_append import depends_keys
 from gmlx.cache.kv_cache import ArraysCache, CacheList, KVCache
+from gmlx.cache.row_batch import RowBatchCache
 from gmlx.models.deepseek_v4.hyper_connection import HyperHead
 from gmlx.models.hy_v4_flash import positions as rope_positions
 from gmlx.models.deepseek_v4.model import (
@@ -248,6 +249,37 @@ class HyV4KVCache(KVCache):
     preserve_auxiliary_kv_state = True
     extract = refusals.no_extract
 
+    @classmethod
+    def merge(cls, caches, prefix_lens=None):
+        """A decode batch's lift calls ``merge(caches)``: the rows join a
+        BatchHyV4KVCache as they are. The inherited KVCache merge built a
+        padded BatchKVCache, and the indexer then picked its keys over the
+        padded rows, so a joined row decoded other tokens than it does
+        alone.
+
+        mlx-vlm's prefix cache calls ``merge(entries, prefix_lens)`` on a
+        class that defines merge itself. It gets None, as it did before
+        this class defined one."""
+        if prefix_lens is not None:
+            return None
+        return BatchHyV4KVCache.merge(caches)
+
+    @classmethod
+    def merge_entries(cls, entries):
+        """A full layer's CacheList entries (the latent, the indexer keys
+        and, on layer 0 of a vision cache, the position walk), merged
+        whole by ``CacheList.merge``: each row keeps its indexer cache and
+        its walk beside its latent."""
+        return BatchHyV4KVCache.merge(entries)
+
+
+class BatchHyV4KVCache(RowBatchCache):
+    """A decode batch's cache on a Hy4 layer: one single-row entry per
+    batch row, in batch order (gmlx.cache.row_batch). An entry is the
+    row's HyV4KVCache, or its whole CacheList on a full layer. Each row
+    runs the single-row attention, with its own key selection, positions
+    and mask (HyV4Model.row_plans)."""
+
 
 def positions_slot(cache):
     """The image-position walk of a VL cache: the last member of layer 0's
@@ -357,6 +389,10 @@ class IndependentHyperConnection(nn.Module):
         self.base = mx.zeros((2 * hc,), dtype=mx.float32)
         self.scale = mx.ones((2,), dtype=mx.float32)
 
+    def _mixer(self):
+        """The arrays the collapse kernels read as float32."""
+        return self.fn, self.base, self.scale
+
     def _fn_transposed(self):
         # fn is frozen, so materialize the transpose the kernel reads once
         # instead of adding a transpose node per sublayer per step.
@@ -384,7 +420,8 @@ class IndependentHyperConnection(nn.Module):
         """``pre`` with the sublayer norm folded in, one dispatch when the
         fused kernel applies. The collapse feeds nothing but that norm.
         The kernels have no backward, so training takes the ops."""
-        if not self.training and ihc_kernels.eligible(x, self.hc_mult):
+        if not self.training and ihc_kernels.eligible(
+                x, self.hc_mult, self._mixer()):
             return ihc_kernels.front_collapse(
                 x, self._fn_transposed(), self.scale, self.base, norm.weight,
                 self.hc_eps, self.norm_eps, self.magnitude)
@@ -399,7 +436,8 @@ class IndependentHyperConnection(nn.Module):
         the same bits as the two."""
         if (not self.training and y.dtype == residual.dtype
                 and os.environ.get("GMLX_HY4_IHC_FUSE", "1") != "0"
-                and ihc_kernels.eligible(residual, self.hc_mult)):
+                and ihc_kernels.eligible(
+                    residual, self.hc_mult, self._mixer())):
             return ihc_kernels.expand_front_collapse(
                 y, residual, post, self._fn_transposed(), self.scale,
                 self.base, norm.weight, self.hc_eps, self.norm_eps,
@@ -703,15 +741,37 @@ class HyV4Attention(nn.Module):
         top_k: Optional[mx.array] = None,
         pos=None,
     ):
-        B, L, _ = x.shape
-
         qr = self.q_a_layernorm(self.q_a_proj(x))
         q_flat = self.q_b_proj(qr)
+        compressed = self.kv_a_proj_with_mqa(x)
+        gate = self.attn_gate(x)
+        if isinstance(cache, BatchHyV4KVCache):
+            # The projections ran once for the batch. Each row attends on
+            # its own entry, with its own mask, positions and selection:
+            # ``mask``, ``pos`` and ``top_k`` are lists by row here
+            # (HyV4Model.row_plans), and the selections go back as one.
+            outs, picks = [], []
+            for i, row in enumerate(cache.rows):
+                s = slice(i, i + 1)
+                out, pick = self._attend(
+                    x[s], qr[s], q_flat[s], compressed[s], gate[s], mask[i],
+                    row, None if top_k is None else top_k[i],
+                    None if pos is None else pos[i])
+                outs.append(out)
+                picks.append(pick)
+            return self.o_proj(mx.concatenate(outs, axis=0)), picks
+        out, top_k = self._attend(x, qr, q_flat, compressed, gate, mask,
+                                  cache, top_k, pos)
+        return self.o_proj(out), top_k
+
+    def _attend(self, x, qr, q_flat, compressed, gate, mask, cache, top_k,
+                pos):
+        """One cache entry's gated attention before the output projection:
+        ``([B, L, H * v_head_dim], the key selection)``."""
+        B, L, _ = x.shape
         q = q_flat.reshape(
             B, L, self.num_heads, self.q_head_dim).transpose(0, 2, 1, 3)
         q_nope, q_pe = mx.split(q, [self.qk_nope_head_dim], axis=-1)
-
-        compressed = self.kv_a_proj_with_mqa(x)
 
         # A full layer's cache is a CacheList (latent, indexer keys); a
         # shared layer owns no indexer, so its cache is the latent alone.
@@ -768,8 +828,7 @@ class HyV4Attention(nn.Module):
         if mask_ok and self._kq_ok(kv):
             out = self._step_kq(q_nope, q_pe, kv, top_k, mask, q=q_rows)
             out = out.transpose(0, 2, 1, 3).reshape(B, L, -1)
-            out = _output_gate(out, self.attn_gate(x))
-            return self.o_proj(out), top_k
+            return _output_gate(out, gate), top_k
 
         latent, k_pe = split_rows(kv, self.kv_lora_rank)
         if top_k is not None:
@@ -809,8 +868,7 @@ class HyV4Attention(nn.Module):
                 self.scale, self.sinks)
             out = self.unembed_out(out)
             out = out.transpose(0, 2, 1, 3).reshape(B, L, -1)
-            out = out * mx.sigmoid(self.attn_gate(x)).astype(out.dtype)
-            return self.o_proj(out), top_k
+            return out * mx.sigmoid(gate).astype(out.dtype), top_k
 
         # The rope half rides in as the float additive mask, so the bool
         # selection mask folds into it here. That is a requirement, not an
@@ -835,8 +893,7 @@ class HyV4Attention(nn.Module):
                 q_nope, k, v, scale=self.scale, mask=pe_scores, sinks=sinks)
 
         out = out.transpose(0, 2, 1, 3).reshape(B, L, -1)
-        out = out * mx.sigmoid(self.attn_gate(x)).astype(out.dtype)
-        return self.o_proj(out), top_k
+        return out * mx.sigmoid(gate).astype(out.dtype), top_k
 
 
 class HyV4MLP(nn.Module):
@@ -1029,20 +1086,10 @@ class HyV4Model(nn.Module):
         if cache is None:
             cache = [None] * len(self.layers)
 
-        latent_cache, _ = split_cache(cache[0])
-        mask = create_attention_mask(h, latent_cache, return_array=True)
-
-        slot = positions_slot(cache)
-        pos = None
-        if slot_kinds is not None or rope_positions.active(slot):
-            if have_cache and slot is None:
-                raise ValueError(
-                    "hy_v4: image slots need the vision model's cache to "
-                    "carry their positions")
-            pos = rope_positions.plan(
-                slot, slot_kinds,
-                latent_cache.offset if latent_cache is not None else 0,
-                h.shape[1], 0)
+        if isinstance(cache[0], BatchHyV4KVCache):
+            mask, pos = self.row_plans(h, cache[0].rows, slot_kinds)
+        else:
+            mask, pos = self._plan(h, [cache[0]], slot_kinds, have_cache)
 
         # hc_mult exact copies of the embedding: no scaling, no one-hot.
         h = mx.contiguous(mx.broadcast_to(
@@ -1059,6 +1106,33 @@ class HyV4Model(nn.Module):
             h = prev.close(pending)
 
         return self.norm(self.hc_head(h))
+
+    @staticmethod
+    def _plan(h, cache, slot_kinds, have_cache=True):
+        """The causal mask and rope positions of a call on ``cache``, a
+        list led by layer 0's entry. Planning the positions moves the
+        walk on, so it runs once per call."""
+        latent_cache, _ = split_cache(cache[0])
+        mask = create_attention_mask(h, latent_cache, return_array=True)
+        slot = positions_slot(cache)
+        pos = None
+        if slot_kinds is not None or rope_positions.active(slot):
+            if have_cache and slot is None:
+                raise ValueError(
+                    "hy_v4: image slots need the vision model's cache to "
+                    "carry their positions")
+            pos = rope_positions.plan(
+                slot, slot_kinds,
+                latent_cache.offset if latent_cache is not None else 0,
+                h.shape[1], 0)
+        return mask, pos
+
+    def row_plans(self, h, rows, slot_kinds=None):
+        """Each batch row's mask and positions, from its own layer 0
+        entry, as the call plans them for that row alone."""
+        plans = [self._plan(h[i:i + 1], [row], slot_kinds)
+                 for i, row in enumerate(rows)]
+        return [m for m, _ in plans], [p for _, p in plans]
 
 
 class Model(nn.Module):

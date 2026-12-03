@@ -71,6 +71,28 @@ adhere to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   streamed model, on the coarse command buffer caps `gmlx run` loads on.
 - Hy4-flash serves a request that arrives while another decodes after the
   first finishes, where every request in flight failed.
+- MiniMax-M3, Hy4 and Qwen3.8-Flash-Next serve requests that arrive together,
+  where every request in flight failed with `GMLX_DECODE_BATCH` above 8.
+- Qwen3.8-Flash-Next with the prompt cache on serves short prompts that arrive
+  together with a reply cap of 16 tokens or less, where every request failed.
+- MiniMax-M3 keeps its sparse attention on a request that joins others in
+  decode, where the joined requests ran dense attention and wrote other text.
+- Hy4 serves a request that joins others in decode at long context, where
+  every request in flight failed.
+- MiniMax-M3 serves with `--kv-bits`, where every request failed; its sparse
+  attention layers stay fp16.
+- MiniMax-M3, M3.1-Flash, Hy4 and Qwen3.8-Flash-Next GGUFs serve with
+  `--kv-quant-scheme kvarn`, where every request failed.
+- GLM-5.2 under `GMLX_DSV32_SPARSE=1` serves the text `gmlx run` writes, where
+  the served text differed.
+- Serve keeps the last layer of Falcon-H1 fp16 under `--kv-bits`, as `gmlx run`
+  and the fit check do, so served text can change.
+- Qwen3-VL image requests that arrive together, reuse a cached prefix or span
+  prefill chunks read their own image features, where some read another image's.
+- Under `GMLX_ACTIVATION_DTYPE=float32` kvarn keeps the KV unquantized and auto
+  picks affine at the widths affine has, where a request failed at 256 tokens.
+- The boot capacity table and the fit check of `gmlx run` and `chat` no longer
+  overstate the context Gemma 2, Gemma 3 and Hy4-flash GGUFs fit in memory.
 - A chat model preload that waits on memory at startup is retried for up to
   ten minutes, where it gave up and loaded on the first request.
 - Non-streamed chat requests with audio of an unknown format get a 400 that

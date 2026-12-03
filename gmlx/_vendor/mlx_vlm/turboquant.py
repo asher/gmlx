@@ -6659,7 +6659,9 @@ class BatchTurboQuantKVCache(_TurboQuantAttentionMixin, _BaseCache):
         _write_state(self.keys, new_keys, prev)
         _write_state(self.values, new_values, prev)
 
-        self.offset += keys.shape[2]
+        # gmlx: rebind, never add in place. A layer holds the step's offset
+        # array across its update, and an add in place moved it a step on.
+        self.offset = self.offset + keys.shape[2]
         self._idx = new_end
 
         if keys.shape[2] > 1 or (self._idx % 50 == 0):
@@ -6698,7 +6700,8 @@ class BatchTurboQuantKVCache(_TurboQuantAttentionMixin, _BaseCache):
                 self.keys = _map_state(self.keys, _trim)
                 self.values = _map_state(self.values, _trim)
             self._idx -= min_lp
-            self.left_padding -= min_lp
+            # gmlx: rebind, never subtract in place (update_and_fetch).
+            self.left_padding = self.left_padding - min_lp
         self._refresh_fused_attention_eligibility()
 
     def zero_row_tail(self, batch_index: int, start: int, end: int):
@@ -6859,7 +6862,8 @@ class BatchTurboQuantKVCache(_TurboQuantAttentionMixin, _BaseCache):
     def trim(self, n):
         n = min(self._idx, n)
         self._idx -= n
-        self.offset -= n
+        # gmlx: rebind, never subtract in place (update_and_fetch).
+        self.offset = self.offset - n
         return n
 
     def empty(self):

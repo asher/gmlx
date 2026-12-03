@@ -35,6 +35,21 @@ def _is_integer_mask(mask: mx.array) -> bool:
     }
 
 
+# gmlx: the keys a step attends over, read off the cache after its update. A
+# packed cache hands back (packed, scales, biases) and a kvarn cache a view,
+# neither of them an array of keys. A batch cache counts to its write index,
+# a single one the rows it holds.
+def _attended_keys(keys, cache) -> int:
+    if isinstance(keys, mx.array) or cache is None:
+        return keys.shape[2]
+    held = getattr(cache, "_idx", None)
+    if held is None:
+        held = getattr(cache, "visible", None)
+    if held is None:
+        held = cache.offset
+    return int(held)
+
+
 def _is_empty_kv_state(state) -> bool:
     return state is None or (
         isinstance(state, (tuple, list))
@@ -204,6 +219,7 @@ def _select_sparse_block_indices_compiled(
     sparse_topk_blocks: int,
     sparse_init_blocks: int,
     sparse_local_blocks: int,
+    key_shift: Optional[mx.array] = None,
 ):
     B, H_idx, L, _ = idx_queries.shape
     total_len = idx_keys.shape[2]
@@ -216,6 +232,9 @@ def _select_sparse_block_indices_compiled(
     scores = scores * scale
 
     qpos = q_positions
+    if key_shift is not None:
+        # gmlx: blocks on each row's own positions (_sparse_key_shift).
+        scores, qpos = _row_aligned_scores(scores, qpos, key_shift)
     kpos = mx.arange(total_len)
     causal = kpos[None, None, :] <= qpos[:, :, None]
     scores = mx.where(causal[:, None], scores, neg)
@@ -309,6 +328,8 @@ _MINIMAX_M3_SPARSE_PREFILL_ONE_PASS_SOURCE = r"""
 
     int qpos = int(q_positions[batch_idx * Q_LEN + query_idx]);
     int blocks_offset = (batch_idx * Q_LEN + query_idx) * TOPK_BLOCKS;
+    // gmlx: a row's blocks start at its first token, past its left padding.
+    int row_shift = int(key_shift[batch_idx]);
 
     U max_score = -3.4028234663852886e38f;
     U sum_exp_score = 0;
@@ -318,7 +339,7 @@ _MINIMAX_M3_SPARSE_PREFILL_ONE_PASS_SOURCE = r"""
         int block_slot = selected_idx / BLOCK_SIZE;
         int block_offset = selected_idx - block_slot * BLOCK_SIZE;
         int block_idx = int(block_indices[blocks_offset + block_slot]);
-        int key_pos = block_idx * BLOCK_SIZE + block_offset;
+        int key_pos = block_idx * BLOCK_SIZE + block_offset + row_shift;
         bool valid = block_idx >= 0 && key_pos < key_length && key_pos <= qpos;
 
         U score = -3.4028234663852886e38f;
@@ -410,6 +431,7 @@ def _minimax_m3_sparse_prefill_one_pass_kernel(
             "q_positions",
             "scale",
             "k_size",
+            "key_shift",
         ],
         output_names=["out"],
         header="#include <metal_simdgroup>\nusing namespace metal;\n",
@@ -425,6 +447,55 @@ def _minimax_m3_sparse_prefill_scalars(scale: float, key_length: int):
     )
 
 
+@lru_cache(maxsize=32)
+def _no_key_shift(rows: int):
+    return mx.zeros((rows,), dtype=mx.int32)
+
+
+# gmlx: a batch row's sparse blocks start at its first token, as they do when
+# the row runs alone. Left padding of a joined or shorter row moved them by the
+# padding, so the row picked other blocks than it does alone. ``key_shift`` is
+# each row's left padding, or None for one row, which never carries any (a
+# lone row's filter trims it and a prompt batch of one has none).
+def _sparse_key_shift(cache, batch: int) -> Optional[mx.array]:
+    if batch == 1:
+        return None
+    shift = getattr(cache, "left_padding", None)
+    if not isinstance(shift, mx.array) or shift.ndim != 1:
+        return None
+    return shift[:batch].astype(mx.int32)
+
+
+def _row_aligned_scores(scores: mx.array, qpos: mx.array, key_shift: mx.array):
+    """Index scores [B, H, L, T] over physical keys, and query positions
+    [B, L], moved to each row's own positions: key j of row b is physical
+    key j + key_shift[b], and keys past the row's last are -inf."""
+    total_len = scores.shape[-1]
+    src = mx.arange(total_len, dtype=mx.int32)[None, :] + key_shift[:, None]
+    held = src < total_len
+    src = mx.minimum(src, total_len - 1)
+    scores = mx.take_along_axis(
+        scores, mx.broadcast_to(src[:, None, None, :], scores.shape), axis=-1
+    )
+    scores = mx.where(
+        held[:, None, None, :], scores, mx.array(-float("inf"), dtype=scores.dtype)
+    )
+    return scores, qpos - key_shift[:, None].astype(qpos.dtype)
+
+
+def _row_aligned_valid(valid: mx.array, key_shift: mx.array):
+    """The selection's valid mask [B, H, L, T] moved as _row_aligned_scores
+    moves the scores."""
+    total_len = valid.shape[-1]
+    src = mx.arange(total_len, dtype=mx.int32)[None, :] + key_shift[:, None]
+    held = src < total_len
+    src = mx.minimum(src, total_len - 1)
+    valid = mx.take_along_axis(
+        valid, mx.broadcast_to(src[:, None, None, :], valid.shape), axis=-1
+    )
+    return valid & held[:, None, None, :]
+
+
 def _minimax_m3_sparse_prefill_attention(
     queries: mx.array,
     keys: mx.array,
@@ -433,6 +504,7 @@ def _minimax_m3_sparse_prefill_attention(
     q_positions: mx.array,
     scale: float,
     block_size: int,
+    key_shift: Optional[mx.array] = None,
 ) -> Optional[mx.array]:
     if (
         queries.ndim != 4
@@ -472,6 +544,11 @@ def _minimax_m3_sparse_prefill_attention(
     values = mx.contiguous(values)
     block_indices = mx.contiguous(block_indices.astype(mx.int32))
     q_positions = mx.contiguous(q_positions.astype(mx.int32))
+    key_shift = (
+        _no_key_shift(int(B))
+        if key_shift is None
+        else mx.contiguous(key_shift.astype(mx.int32))
+    )
     scale_array, key_length_array = _minimax_m3_sparse_prefill_scalars(
         float(scale), int(key_length)
     )
@@ -493,6 +570,7 @@ def _minimax_m3_sparse_prefill_attention(
             q_positions,
             scale_array,
             key_length_array,
+            key_shift,
         ],
         # gmlx: the kernel reads the query length from queries_shape, so one
         # compile serves every chunk length.
@@ -571,6 +649,10 @@ def _minimax_memory_profile(c, token_count):
 class MiniMaxM3KVCache:
     memory_profile = _minimax_memory_profile
     step = KVCache.step
+    # gmlx: the index stream has no quantized form. Under --kv-bits the
+    # layer batches fp16 (MiniMaxM3BatchKVCache) and the plain layers
+    # quantize, where the batch constructor refused every request.
+    kv_quant_unsupported = True
 
     def __init__(self):
         self.kv_cache = KVCache()
@@ -1362,6 +1444,7 @@ class MiniMaxAttention(nn.Module):
         block_indices: mx.array,
         mask: Optional[mx.array],
         q_positions: mx.array,
+        key_shift: Optional[mx.array] = None,
     ):
         if (
             queries.shape[2] != 1
@@ -1389,6 +1472,7 @@ class MiniMaxAttention(nn.Module):
                 q_positions,
                 self.scale,
                 self.sparse_block_size,
+                key_shift,
             )
             if output is not None:
                 return output
@@ -1396,6 +1480,9 @@ class MiniMaxAttention(nn.Module):
         block_indices = block_indices.astype(mx.int32)
         offsets = mx.arange(self.sparse_block_size, dtype=mx.int32)
         token_indices = block_indices[..., None] * self.sparse_block_size + offsets
+        if key_shift is not None:
+            # gmlx: a row's blocks start past its left padding.
+            token_indices = token_indices + key_shift[:, None, None, None]
         valid = (
             (block_indices[..., None] >= 0)
             & (token_indices < key_length)
@@ -1495,6 +1582,7 @@ class MiniMaxAttention(nn.Module):
             mask = self._normalize_attention_mask(
                 mask, B, L, keys.shape[2], causal=sparse_q_positions is None
             )
+            key_shift = _sparse_key_shift(cache, B)
             block_indices, _, q_positions = self.indexer(
                 x,
                 self.rope,
@@ -1503,6 +1591,7 @@ class MiniMaxAttention(nn.Module):
                 int(sparse_q_start),
                 mask,
                 sparse_q_positions,
+                key_shift,
             )
             if block_indices is not None:
                 output = self._sparse_prefill_attention(
@@ -1523,6 +1612,7 @@ class MiniMaxAttention(nn.Module):
                     block_indices,
                     mask,
                     q_positions,
+                    key_shift,
                 )
                 if output is not None:
                     output = output.transpose(0, 2, 1, 3).reshape(B, L, -1)
@@ -1533,11 +1623,25 @@ class MiniMaxAttention(nn.Module):
                     keys.shape[2],
                     queries.dtype,
                     q_positions,
+                    key_shift,
+                )
+            elif sparse_q_positions is not None and L > 1:
+                # gmlx: no blocks selected (every key fits the top-k), so the
+                # layer attends densely. A batch passes its positions, the
+                # mask above took no causal part, and a short prompt batch
+                # attended to later tokens of its own prompt.
+                mask = (
+                    "causal"
+                    if mask is None
+                    else self._normalize_attention_mask(
+                        mask, B, L, keys.shape[2], causal=True
+                    )
                 )
         else:
-            mask = self._normalize_attention_mask(
-                mask, B, L, keys.shape[2], causal=True
-            )
+            # gmlx: the key count comes from the cache. The dense layers
+            # raised on a packed cache's tuple and on a kvarn cache's view.
+            n_keys = _attended_keys(keys, cache)
+            mask = self._normalize_attention_mask(mask, B, L, n_keys, causal=True)
 
         output = scaled_dot_product_attention(
             queries, keys, values, cache=cache, scale=self.scale, mask=mask
@@ -1571,6 +1675,7 @@ class MiniMaxM3Indexer:
         q_start: int,
         mask: Optional[mx.array],
         q_positions: Optional[mx.array],
+        key_shift: Optional[mx.array] = None,
     ):
         attention = self.attention
         B, L, _ = x.shape
@@ -1599,6 +1704,7 @@ class MiniMaxM3Indexer:
             q_start,
             mask,
             q_positions,
+            key_shift,
         )
         return block_indices, total_len, q_positions
 
@@ -1609,7 +1715,10 @@ class MiniMaxM3Indexer:
         q_start: int,
         mask: Optional[mx.array] = None,
         q_positions: Optional[mx.array] = None,
+        key_shift: Optional[mx.array] = None,
     ):
+        """Top-k key blocks per query. With ``key_shift`` a row's blocks
+        start at its first token, and the indices count from there."""
         attention = self.attention
         B, H_idx, L, _ = idx_queries.shape
         total_len = idx_keys.shape[2]
@@ -1635,6 +1744,7 @@ class MiniMaxM3Indexer:
                 self.topk_blocks,
                 self.init_blocks,
                 self.local_blocks,
+                key_shift,
             )
 
         scale = attention.scale
@@ -1644,11 +1754,16 @@ class MiniMaxM3Indexer:
             idx_keys.astype(mx.float32).swapaxes(-1, -2),
         )
         scores = scores * scale
+        valid = attention._selection_valid_mask(mask, B, H_idx, L, total_len)
+        if key_shift is not None:
+            # gmlx: blocks on each row's own positions (_sparse_key_shift).
+            scores, qpos = _row_aligned_scores(scores, qpos, key_shift)
+            if valid is not None:
+                valid = _row_aligned_valid(valid, key_shift)
 
         kpos = mx.arange(total_len)
         causal = kpos[None, None, :] <= qpos[:, :, None]
         scores = mx.where(causal[:, None], scores, neg)
-        valid = attention._selection_valid_mask(mask, B, H_idx, L, total_len)
         if valid is not None:
             scores = mx.where(valid, scores, neg)
 
@@ -1729,6 +1844,7 @@ class MiniMaxM3Indexer:
         key_length: int,
         dtype,
         q_positions: mx.array,
+        key_shift: Optional[mx.array] = None,
     ):
         del dtype
         B, L, _ = block_indices.shape
@@ -1737,9 +1853,20 @@ class MiniMaxM3Indexer:
         block_keep = mx.any(block_indices[..., None] == blocks, axis=-2)
 
         kpos = mx.arange(key_length)
-        key_blocks = (kpos // self.block_size).astype(block_indices.dtype)
-        key_blocks = mx.broadcast_to(key_blocks[None, None, :], (B, L, key_length))
-        key_keep = mx.take_along_axis(block_keep, key_blocks, axis=-1)
+        if key_shift is None:
+            key_blocks = (kpos // self.block_size).astype(block_indices.dtype)
+            key_blocks = mx.broadcast_to(key_blocks[None, None, :], (B, L, key_length))
+            key_keep = mx.take_along_axis(block_keep, key_blocks, axis=-1)
+        else:
+            # gmlx: a row's blocks start past its left padding; the padding
+            # is in no block.
+            own = kpos[None, :] - key_shift[:, None]
+            key_blocks = (mx.maximum(own, 0) // self.block_size).astype(
+                block_indices.dtype
+            )
+            key_blocks = mx.broadcast_to(key_blocks[:, None, :], (B, L, key_length))
+            key_keep = mx.take_along_axis(block_keep, key_blocks, axis=-1)
+            key_keep = key_keep & (own >= 0)[:, None, :]
         causal = kpos[None, None, :] <= q_positions[:, :, None]
         sparse_mask = (key_keep & causal)[:, None]
         return self.attention._merge_sparse_mask(sparse_mask, mask)
@@ -2084,7 +2211,21 @@ class LanguageModel(nn.Module):
                 or self._rope_deltas is None
                 or (cache_offsets is None and scalar_cache_offset == 0)
             )
-            if needs_rope_index:
+            if cache_offsets is not None:
+                # gmlx: a batch cache's offsets are each row's position, below
+                # zero over a cold prompt batch's padding. The rope state kept
+                # on the model gave a joined batch's first step the positions
+                # of its input ids (0 on every row), and a prompt batch after
+                # another one the earlier batch's state, without its padding.
+                # This model's rope index is the plain position with no delta
+                # (get_rope_index), so the offsets are exact.
+                delta = cache_offsets[:batch_size].astype(mx.int32)
+                if rope_deltas_kw is not None:
+                    delta = delta + rope_deltas_kw[:batch_size].squeeze(-1)
+                position_ids = (
+                    delta[:, None] + mx.arange(seq_length, dtype=mx.int32)[None, :]
+                )
+            elif needs_rope_index:
                 position_ids = None
                 if first_cache is not None:
                     position_ids = self._slice_cached_position_ids(

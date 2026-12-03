@@ -86,6 +86,51 @@ def test_synth_config_instantiates_in_mlx_lm(arch):
     assert out.shape[0] == 1 and out.shape[-1] == VOCAB
 
 
+def _gemma3_without_pattern():
+    m = _meta_for("gemma3")
+    del m["gemma3.attention.sliding_window_pattern"]
+    m["gemma3.block_count"] = 12
+    return m
+
+
+def _llama_with_window():
+    m = _meta_for("llama")
+    m["llama.attention.sliding_window"] = 64
+    return m
+
+
+WINDOW_METAS = {
+    **{arch: (lambda arch=arch: _meta_for(arch)) for arch in DENSE_ARCHES},
+    "gemma3 without a pattern key": _gemma3_without_pattern,
+    "llama with a sliding window": _llama_with_window,
+}
+
+
+@pytest.mark.parametrize("name", sorted(WINDOW_METAS))
+def test_priced_windows_are_the_caches_the_model_builds(name):
+    """The boot table, the tool preflight, the prefix pool's block costs
+    and the prefill budget price each layer's KV from the synth config;
+    live admission reads the caches the model builds. A gemma3 GGUF with
+    no sliding_window_pattern priced its full layers at the window, and
+    gemma2 and a llama with a sliding window priced every layer at it,
+    while the model keeps their KV to the full depth."""
+    from types import SimpleNamespace
+
+    from gmlx._vendor.mlx_lm.models.cache import make_prompt_cache
+    from gmlx.serve import mem_preflight as mp
+
+    config = synthesize_config(WINDOW_METAS[name](), tensor_shapes={})
+    Model, ModelArgs = _get_classes(config)
+    model = Model(ModelArgs.from_dict(config))
+    priced = mp.config_geometry(config)
+    built = mp.stack_geometry(SimpleNamespace(config=config),
+                              make_prompt_cache(model))
+    assert priced == built
+    if name == "gemma3 without a pattern key":
+        assert config["sliding_window_pattern"] == 6
+        assert [g.window for g in priced] == ([512] * 5 + [None]) * 2
+
+
 def test_qwen2_universal_fields():
     c = synthesize_config(_meta_for("qwen2"), tensor_shapes={})
     assert c["model_type"] == "qwen2"
@@ -210,7 +255,9 @@ def test_gemma2_specific_fields():
     assert c["query_pre_attn_scalar"] == c["head_dim"] == 16
     assert c["attn_logit_softcapping"] == 50.0
     assert c["final_logit_softcapping"] == 30.0
-    assert c["sliding_window"] == 4096
+    # The model attends in full on every layer, so the header's window
+    # stays out of the config the memory pricing reads.
+    assert "sliding_window" not in c
 
 
 def _meta_gemma_size(arch: str, *, hidden, heads, kv_heads, head_dim, layers):

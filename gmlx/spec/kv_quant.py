@@ -336,8 +336,8 @@ def _kvarn_batch_spec_cache(lm, caches, left_padding, params):
     def decline(reason):
         if note_once(lm, "spec-kv-kvarn-batched"):
             _log.warning(
-                "KV_QUANT_SCHEME=kvarn dropped on the batched MTP path: %s; "
-                "the batch runs fp16 KV", reason)
+                "kvarn dropped on the batched MTP path: %s; the batch KV "
+                "stays unquantized", reason)
         return None
 
     reason = kvarn_mtp_window_decline(caches) or _kvarn_spec_reason(lm)
@@ -403,7 +403,8 @@ def install_spec_kv_quant() -> None:
     def _decline_kvarn(lm, reason: str | None):
         if note_once(lm, "spec-kv-kvarn"):
             _log.warning(
-                "KV_QUANT_SCHEME=kvarn dropped on the B=1 MTP path: %s", reason
+                "kvarn dropped on the B=1 MTP path: %s; the KV stays "
+                "unquantized", reason
             )
 
     def _quantizing_spec_cache(lm, *, draft_kind, batch_size, left_padding, make_cache):

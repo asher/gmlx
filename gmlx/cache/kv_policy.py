@@ -527,8 +527,8 @@ def attention_sinks(model) -> bool:
     (gpt-oss). Neither quantized attention has a sink term: mlx-lm's and
     mlx-vlm's affine SDPA raise on one, and so does the kvarn route."""
     lm = getattr(model, "language_model", model)
-    return any(getattr(getattr(layer, "self_attn", None), "sinks", None)
-               is not None for layer in getattr(lm, "layers", None) or [])
+    return any(getattr(attn, "sinks", None) is not None
+               for attn in _layer_attentions(lm))
 
 
 def attention_softcap(model) -> bool:
@@ -536,9 +536,8 @@ def attention_softcap(model) -> bool:
     logit softcap (gemma 2). That attention builds its scores by hand from
     what the cache returns, and the kvarn route has no softcap term."""
     lm = getattr(model, "language_model", model)
-    return any(getattr(getattr(layer, "self_attn", None),
-                       "attn_logit_softcapping", None)
-               for layer in getattr(lm, "layers", None) or [])
+    return any(getattr(attn, "attn_logit_softcapping", None)
+               for attn in _layer_attentions(lm))
 
 
 def attention_kv_decline(model) -> str | None:
@@ -547,12 +546,12 @@ def attention_kv_decline(model) -> str | None:
     ported from it score the latent cache by matmul, straight off what
     update_and_fetch returns, and an attention with sinks reaches a
     quantized SDPA that raises on them. Every layer is checked, because a
-    hybrid such as Kimi-K3 opens on linear-attention layers. An attention
-    that reads a quantized cache itself sets reads_quantized_kv."""
+    hybrid such as Kimi-K3 opens on linear-attention layers, and every
+    attention of a layer that holds a list of them (LongCat-Flash). An
+    attention that reads a quantized cache itself sets reads_quantized_kv."""
     lm = getattr(model, "language_model", model)
-    for layer in getattr(lm, "layers", None) or []:
-        attn = getattr(layer, "self_attn", None)
-        if attn is None or getattr(attn, "reads_quantized_kv", False):
+    for attn in _layer_attentions(lm):
+        if getattr(attn, "reads_quantized_kv", False):
             continue
         if hasattr(attn, "kv_a_proj_with_mqa"):
             return (f"{_model_type(lm) or 'MLA'} attention reads the latent "
@@ -561,6 +560,16 @@ def attention_kv_decline(model) -> str | None:
             return (f"{_model_type(lm) or 'this'} attention has sinks, which "
                     "quantized attention cannot read; KV stays fp16")
     return None
+
+
+def _layer_attentions(lm):
+    """Each attention module of ``lm``'s layers, the members of a layer's
+    list of attentions included."""
+    for layer in getattr(lm, "layers", None) or []:
+        attn = getattr(layer, "self_attn", None)
+        for a in attn if isinstance(attn, (list, tuple)) else (attn,):
+            if a is not None:
+                yield a
 
 
 def _model_type(lm) -> str | None:
@@ -605,7 +614,8 @@ def auto_kv_scheme(model, *, kv_bits, stack=None, kinds=None, mtp=False,
     wherever kvarn would decline, so that a width the user asked for is
     never dropped to fp16 by the default. A flag that only one scheme
     reads picks that scheme, unless kvarn cannot take the model; a width
-    only kvarn has then raises KvAutoError.
+    only kvarn has then raises KvAutoError, except under float32
+    activations, where auto picks kvarn and its decline keeps the KV fp16.
 
     ``decline`` names a path of the caller that has no kvarn cache.
     ``kinds`` (the _classify kinds of each cache) stands in for
@@ -687,6 +697,12 @@ def auto_kv_scheme(model, *, kv_bits, stack=None, kinds=None, mtp=False,
         if no is None:
             return "kvarn", kvarn_flag
         if width is not None and width not in VALID_BITS:
+            from gmlx.cache.kvarn_cache import FLOAT32_REASON
+
+            if no == FLOAT32_REASON:
+                # These loads ran before kvarn declined float32. kvarn's
+                # own decline keeps their KV fp16 with one line.
+                return "kvarn", kvarn_flag
             raise KvAutoError(
                 f"--kv-bits {width} needs kvarn, which cannot take this "
                 f"model: {no}")
