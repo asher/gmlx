@@ -21,20 +21,15 @@ from types import SimpleNamespace
 import mlx.core as mx
 import numpy as np
 import pytest
+from helpers import generation_streams_on_cpu
 
 GREEDY_TIE_TOL = 1e-2
 
 
 @pytest.fixture(autouse=True)
 def _on_cpu(monkeypatch):
-    # Exact fp32. The rounds run on the engine's stream and the batch
-    # generator's prefill and plain steps on its own, which the modules
-    # made on the default device when they were imported (the GPU).
-    import gmlx.spec.speculative as spec
-    from gmlx._vendor.mlx_vlm.generate import ar
-
-    monkeypatch.setattr(spec, "generation_stream", mx.cpu)
-    monkeypatch.setattr(ar, "generation_stream", mx.cpu)
+    # Exact fp32, the generators' and the rounds' streams too.
+    generation_streams_on_cpu(monkeypatch)
     prev = mx.default_device()
     mx.set_default_device(mx.cpu)
     yield

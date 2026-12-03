@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import numpy as np
 import pytest
+from helpers import generation_streams_on_cpu
 
 import mlx.core as mx
 
@@ -412,6 +413,7 @@ def test_a_joined_decode_batch_still_decodes_each_row_as_alone(monkeypatch):
     monkeypatch.setattr(ar.BatchGenerator, "__init__",
                         ar.BatchGenerator.__init__)
     engine._install_apc_manager_stash()
+    generation_streams_on_cpu(monkeypatch)
     prev = mx.default_device()
     mx.set_default_device(mx.cpu)
     try:

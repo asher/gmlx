@@ -18,6 +18,43 @@ def _real_apple_gpu() -> bool:
     return "Apple" in name and "Paravirtual" not in name
 
 
+# The modules whose generation stream a generator or a speculative round
+# runs its forwards on. Each made its stream on the default device when it
+# was imported, the GPU on a Mac.
+_STREAM_HOMES = ("gmlx.spec.helpers", "gmlx.spec.speculative",
+                 "gmlx._vendor.mlx_vlm.generate.common",
+                 "gmlx._vendor.mlx_vlm.generate.ar",
+                 "gmlx._vendor.mlx_vlm.generate.dispatch",
+                 "gmlx._vendor.mlx_lm.generate")
+# Each module's stream as it made it, before a test moved it.
+_IMPORTED_STREAMS: dict = {}
+
+
+def generation_streams_on_cpu(monkeypatch):
+    """Put every generation stream on the CPU for one test. A test that
+    sets the CPU as the default device for exact float32 still runs the
+    batch generator's prefill and steps, and the speculative rounds, on
+    the stream each module made at import, on the GPU."""
+    import importlib
+
+    import mlx.core as mx
+
+    for name in _STREAM_HOMES:
+        mod = importlib.import_module(name)
+        _IMPORTED_STREAMS.setdefault(name, mod.generation_stream)
+        monkeypatch.setattr(mod, "generation_stream", mx.cpu)
+
+
+def generation_streams_as_imported(monkeypatch):
+    """Put back the streams each module made at import, for a test on the
+    GPU in a file whose fixture moved them to the CPU."""
+    import importlib
+
+    for name, stream in _IMPORTED_STREAMS.items():
+        monkeypatch.setattr(importlib.import_module(name),
+                            "generation_stream", stream)
+
+
 def pin_apc_arms(monkeypatch):
     """Pin every APC binding the pooling and kvarn installers rebind, and
     give the capability registry a private copy, so an install inside one
@@ -61,6 +98,8 @@ def served_logprobs(monkeypatch, lm, prompts, n, join_at=3):
     monkeypatch.delenv("GMLX_DECODE_BATCH", raising=False)
     monkeypatch.setattr(ar.BatchGenerator, "__init__",
                         ar.BatchGenerator.__init__)
+    if mx.default_device() == mx.cpu:
+        generation_streams_on_cpu(monkeypatch)
     engine._install_apc_manager_stash()
     rows = {}
     real = ar._row_sampler

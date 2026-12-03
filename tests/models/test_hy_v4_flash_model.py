@@ -6,6 +6,7 @@ import mlx.core as mx
 import mlx.nn as nn
 import numpy as np
 import pytest
+from helpers import generation_streams_on_cpu
 from mlx.utils import tree_flatten
 
 import gmlx.models.hy_v4_flash.model as hf
@@ -20,9 +21,11 @@ from gmlx.models.hy_v4_flash.model import (
 
 
 @pytest.fixture(autouse=True)
-def _on_cpu():
+def _on_cpu(monkeypatch):
     # Exact fp32: the GPU's matmul precision varies with the chunk shape,
-    # which hides a cache bug behind float noise on random weights.
+    # which hides a cache bug behind float noise on random weights. The
+    # generators' streams too, which their modules made on the GPU.
+    generation_streams_on_cpu(monkeypatch)
     prev = mx.default_device()
     mx.set_default_device(mx.cpu)
     yield
@@ -911,13 +914,18 @@ def test_a_batched_request_decodes_as_it_does_alone(monkeypatch):
     # The same at the loader's types, by log-probability: on the GPU, where
     # the serve's stream runs whatever the default device, with bf16
     # weights and the float32 pins.
-    from helpers import batched_gap, production_dtypes
+    from helpers import (
+        batched_gap,
+        generation_streams_as_imported,
+        production_dtypes,
+    )
 
     from gmlx.models.vlm_text_only import TextOnlyModel
 
     if not mx.metal.is_available():
         pytest.skip("no Metal device")
     mx.set_default_device(mx.gpu)
+    generation_streams_as_imported(monkeypatch)
     lm = TextOnlyModel(production_dtypes(_model())).language_model
     gaps, widest = batched_gap(monkeypatch, lm, list(_PROMPTS[:2]), 10)
     assert widest == 2 and max(gaps) < 1e-4, gaps
