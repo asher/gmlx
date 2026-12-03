@@ -403,26 +403,37 @@ def model_has_pools(model) -> bool:
     return found
 
 
-def prefills_one_row(caches) -> bool:
-    """True if a prompt batch over ``caches``, one model's cache list,
-    must hold one row: a member has no batch form (``to_batch_cache`` has
-    no DS4PoolingCache arm). A remote segment's stand-in answers for its
-    follower's caches, as the follower found them at the segment's LOAD
-    with this same function (``one_row_prefill``)."""
-    from gmlx.models.deepseek_v4.cache import DS4PoolingCache
-
+def _members(caches):
+    """Every cache of ``caches``, through CacheList and tuple members."""
     stack = list(caches or [])
     while stack:
         c = stack.pop()
-        subs = getattr(c, "caches", None)
+        subs = c if isinstance(c, (list, tuple)) else getattr(c, "caches", None)
         if subs is not None:
             stack.extend(subs)
-        elif getattr(c, "cluster_remote", False):
-            if getattr(c, "one_row_prefill", False) is True:
-                return True
-        elif isinstance(c, DS4PoolingCache):
-            return True
-    return False
+        else:
+            yield c
+
+
+def _pooled(caches) -> bool:
+    """True if a member of ``caches`` is a DS4PoolingCache, which
+    ``to_batch_cache`` has no arm for."""
+    from gmlx.models.deepseek_v4.cache import DS4PoolingCache
+
+    return any(isinstance(c, DS4PoolingCache) for c in _members(caches))
+
+
+def prefills_one_row(caches) -> bool:
+    """True if a prompt batch over ``caches``, one model's cache list,
+    must hold one row. A remote segment's stand-in answers for its
+    follower's caches, as the follower found them at the segment's LOAD
+    with this same function (``one_row_prefill``); the caches here answer
+    by their class, a member with no batch form."""
+    caches = list(caches or [])
+    if any(getattr(c, "one_row_prefill", False) is True
+           for c in _members(caches) if getattr(c, "cluster_remote", False)):
+        return True
+    return _pooled(caches)
 
 
 def model_prefills_one_row(model) -> bool:
