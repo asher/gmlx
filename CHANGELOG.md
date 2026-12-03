@@ -77,6 +77,8 @@ adhere to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   and runs and chats with it or `--kv-bits`, where every request failed.
 - MiniMax-M3 from an mlx-vlm checkpoint serves under `--kv-bits` or kvarn the
   same text as `gmlx run`, where the served text differed.
+- MiniMax-M3 from an mlx-vlm checkpoint serves short prompts prefilled together
+  with the text each writes alone, where its sparse layers saw later tokens.
 - Serve keeps the last layer of Falcon-H1 and other hybrid stacks fp16 under
   `--kv-bits`, as `gmlx run` and the fit check do, so served text can change.
 - LongCat-Flash with `--kv-bits` keeps its KV fp16, as the other MLA models do,
