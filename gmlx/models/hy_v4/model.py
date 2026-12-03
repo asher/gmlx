@@ -457,29 +457,14 @@ class IndependentHyperConnection(nn.Module):
         return norm(collapsed), post
 
     def expand_pre_norm(self, y: mx.array, residual: mx.array,
-                        post: mx.array, norm: nn.RMSNorm,
-                        y_norm: nn.RMSNorm | None = None):
+                        post: mx.array, norm: nn.RMSNorm):
         """The ``expand`` that closes the sublayer before, then this
         sublayer's ``pre_norm`` of the streams it leaves: (streams, normed
         collapse, post). One dispatch when the fused kernel applies, with
-        the same bits as the two. ``y_norm`` is the closing sublayer's
-        output norm, ``y`` the output before it: the staged kernels norm
-        it in their first dispatch with mx.fast.rms_norm's bits.
-        GMLX_HY4_POST_NORM_FOLD=0 takes the norm's own dispatch."""
-        fused = (not self.training and y.dtype == residual.dtype
-                 and os.environ.get("GMLX_HY4_IHC_FUSE", "1") != "0"
-                 and ihc_kernels.eligible(residual, self.hc_mult, self.fn))
-        if y_norm is not None:
-            if (fused and not y_norm.training
-                    and env_bool("GMLX_HY4_POST_NORM_FOLD", True)
-                    and ihc_kernels.norm_fold_ok(
-                        y, y_norm.weight, *residual.shape)):
-                return ihc_kernels.expand_front_collapse(
-                    y, residual, post, self._fn_transposed(), self.scale,
-                    self.base, norm.weight, self.hc_eps, self.norm_eps,
-                    self.magnitude, y_norm=(y_norm.weight, y_norm.eps))
-            y = y_norm(y)
-        if fused:
+        the same bits as the two."""
+        if (not self.training and y.dtype == residual.dtype
+                and os.environ.get("GMLX_HY4_IHC_FUSE", "1") != "0"
+                and ihc_kernels.eligible(residual, self.hc_mult, self.fn)):
             return ihc_kernels.expand_front_collapse(
                 y, residual, post, self._fn_transposed(), self.scale,
                 self.base, norm.weight, self.hc_eps, self.norm_eps,

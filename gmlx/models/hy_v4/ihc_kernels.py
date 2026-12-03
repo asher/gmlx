@@ -22,9 +22,7 @@ The first sums the mix dots and the ten Gram terms of the four streams;
 the second collapses the streams and norms the result, its sum of squares
 taken from the Gram terms and the pre gates. Its sums associate in another
 order, so it parts from the one-dispatch form by a rounding here and there;
-``GMLX_HY4_IHC_STAGED=0`` restores the one-dispatch form. The staged expand
-can also norm the sublayer output it adds, with mx.fast.rms_norm's bits
-(``expand_front_collapse``'s ``y_norm``).
+``GMLX_HY4_IHC_STAGED=0`` restores the one-dispatch form.
 
 The mix matrix has 2*hc rows here against deepseek_v4's (2+hc)*hc, so the
 mlx-kquant ports of that family do not apply: they fix the row count at 24
@@ -34,7 +32,6 @@ returns.
 """
 
 import os
-import struct
 
 import mlx.core as mx
 
@@ -386,56 +383,6 @@ _STAGED_LOAD_FUSED = """float yv = (float)y_in[row * D + d];
             h_out[row * KD + s * D + d] = h;
             xs[s] = (float)h;
         }"""
-# The same, with y the RMSNorm of the row ``y_in`` by weight ``yw``: each
-# threadgroup sums the row's squares as mlx's rms_single_row lays them out
-# (four values a lane, a simdgroup a run of 128, the simdgroup sums through
-# a second simd_sum), its simdgroups taking those runs in turn, so the
-# normed value is mx.fast.rms_norm's bits.
-_STAGED_LOAD_FUSED_NORM = """
-        threadgroup float ysum_sh[32];
-        threadgroup float yinv_sh[1];
-        {
-            constexpr int YSG = (D + 127) / 128;
-            const float yeps = as_type<float>(uint(YEPS_BITS));
-            if (sg == 0) {
-                ysum_sh[lane] = 0;
-            }
-            threadgroup_barrier(mem_flags::mem_threadgroup);
-            for (uint k = sg; k < (uint)YSG; k += GT / 32) {
-                const uint at = k * 128 + lane * 4;
-                const bool whole = at + 4 <= uint(D);
-                float acc = 0;
-                for (int i = 0; i < 4; i++) {
-                    if (whole || (at + i) < uint(D)) {
-                        T yi = y_in[row * D + at + i];
-                        float xi = yi;
-                        acc += xi * xi;
-                    }
-                }
-                acc = simd_sum(acc);
-                if (lane == 0) {
-                    ysum_sh[k] = acc;
-                }
-            }
-            threadgroup_barrier(mem_flags::mem_threadgroup);
-            if (sg == 0) {
-                float acc = simd_sum(ysum_sh[lane]);
-                if (lane == 0) {
-                    yinv_sh[0] = metal::precise::rsqrt(acc / uint(D) + yeps);
-                }
-            }
-            threadgroup_barrier(mem_flags::mem_threadgroup);
-        }
-        T yd = y_in[row * D + d];
-        T yn = yw[d] * static_cast<T>(yd * yinv_sh[0]);
-        float yv = (float)yn;
-        #pragma clang loop unroll(full)
-        for (int s = 0; s < 4; ++s) {
-            T h = T(metal::fma(post_prev[row * HC + s], yv,
-                               (float)x_in[row * KD + s * D + d]));
-            h_out[row * KD + s * D + d] = h;
-            xs[s] = (float)h;
-        }"""
 
 # The gates from the mix sums, then 32 float4 of the collapsed row per
 # threadgroup, normed by the sum of squares the Gram terms give:
@@ -538,14 +485,7 @@ def _make_staged_kernels():
         source=_STAGED_COLLAPSE,
         ensure_row_contiguous=True,
     )
-    expand_dots_norm = mx.fast.metal_kernel(
-        name="ihc_staged_expand_dots_norm",
-        input_names=["y_in", "x_in", "post_prev", "fn_t", "yw"],
-        output_names=["h_out", "part"],
-        source=_STAGED_DOTS.replace("@LOAD@", _STAGED_LOAD_FUSED_NORM),
-        ensure_row_contiguous=True,
-    )
-    return dots, expand_dots, collapse, expand_dots_norm
+    return dots, expand_dots, collapse
 
 
 _front_collapse_kernel = _make_front_collapse_kernel()
@@ -583,13 +523,12 @@ def _staged(B: int, L: int, H: int, D: int) -> bool:
     )
 
 
-def _staged_dots(kernel, inputs, B, L, H, D, dtype, outs=(), extra=()):
+def _staged_dots(kernel, inputs, B, L, H, D, dtype, outs=()):
     """The mix and Gram sums of each row, a threadgroup's share each."""
     ng = D // _GRAM_TG
     return kernel(
         inputs=inputs,
-        template=[("T", dtype), ("HC", H), ("D", D), ("GT", _GRAM_TG),
-                  *extra],
+        template=[("T", dtype), ("HC", H), ("D", D), ("GT", _GRAM_TG)],
         grid=(B * L * D, 1, 1),
         threadgroup=(_GRAM_TG, 1, 1),
         output_shapes=[shape for shape, _ in outs] + [(B, L, ng, 32)],
@@ -660,35 +599,12 @@ def expand(y, residual, post):
     )[0]
 
 
-def norm_fold_ok(y, w, B: int, L: int, H: int, D: int) -> bool:
-    """Whether ``expand_front_collapse`` norms ``y`` by ``w`` in its first
-    dispatch: the staged form, ``w`` [D] in ``y``'s type, and a row that
-    mx.fast.rms_norm takes in one threadgroup (4096 wide or less)."""
-    return (_staged(B, L, H, D) and D <= 4096
-            and w.shape == (D,) and w.dtype == y.dtype)
-
-
 def expand_front_collapse(y, residual, post_prev, fn_t, scale, base, w,
-                          hc_eps, norm_eps, magnitude, y_norm=None):
+                          hc_eps, norm_eps, magnitude):
     """``expand(y, residual, post_prev)`` and the ``front_collapse`` of its
     result in one dispatch: (streams [B, L, hc, D], normed collapse
-    [B, L, D], post [B, L, hc]), each the bits the two kernels give.
-    ``y_norm`` (weight, eps) norms ``y`` first, as mx.fast.rms_norm does:
-    in the first staged dispatch where ``norm_fold_ok``, else as an op."""
+    [B, L, D], post [B, L, hc]), each the bits the two kernels give."""
     B, L, H, D = residual.shape
-    if y_norm is not None and not norm_fold_ok(y, y_norm[0], B, L, H, D):
-        y = mx.fast.rms_norm(y, *y_norm)
-        y_norm = None
-    if y_norm is not None:
-        eps = struct.unpack("<I", struct.pack("<f", y_norm[1]))[0]
-        h, part = _staged_dots(
-            _staged_kernels[3], [y, residual, post_prev, fn_t, y_norm[0]],
-            B, L, H, D, residual.dtype,
-            outs=[((B, L, H, D), residual.dtype)],
-            extra=[("YEPS_BITS", eps)])
-        collapsed, post = _staged_tail(
-            h, part, scale, base, w, hc_eps, norm_eps, magnitude)
-        return h, collapsed, post
     if _staged(B, L, H, D):
         h, part = _staged_dots(
             _staged_kernels[1], [y, residual, post_prev, fn_t], B, L, H, D,

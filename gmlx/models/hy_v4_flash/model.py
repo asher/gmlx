@@ -1471,19 +1471,15 @@ class HyV4FlashAttention(nn.Module):
         sel = self._select(x, qr, kv_cache, pool_cache, offset, pos, stored)
         return self._step_raw(q_rows, kv, sel, offset, base)
 
-    def _close(self, out: mx.array, x: mx.array,
-               normed: bool = True) -> mx.array:
+    def _close(self, out: mx.array, x: mx.array) -> mx.array:
         B, L, _ = x.shape
         out = out.transpose(0, 2, 1, 3).reshape(B, L, -1)
         out = _gated(out, self.attn_gate(x))
-        out = self.o_proj(out)
-        return self.post_norm(out) if normed else out
+        return self.post_norm(self.o_proj(out))
 
-    def epilogue(self, raw: mx.array, x: mx.array,
-                 normed: bool = True) -> mx.array:
-        """The call's output from ``middle``'s; before ``post_norm`` when
-        not ``normed``."""
-        return self._close(self.unembed_out(raw), x, normed)
+    def epilogue(self, raw: mx.array, x: mx.array) -> mx.array:
+        """The call's output from ``middle``'s."""
+        return self._close(self.unembed_out(raw), x)
 
     def _batch_step(self, x, qr, q_flat, compressed, kv_cache, pool_cache,
                     rows, pos):
@@ -1599,10 +1595,10 @@ class HyV4FlashAttention(nn.Module):
         return self._attend(q_nope, q_pe, latent, k_pe, mask[:, None])
 
     def __call__(self, x: mx.array, cache: Optional[Any] = None,
-                 pos=None, normed: bool = True) -> mx.array:
+                 pos=None) -> mx.array:
         """``pos`` is the call's rope positions where they are not its
         slots (``positions.RopePositions``). Everything but the rope stays
-        on slots. Not ``normed``, the output is before ``post_norm``."""
+        on slots."""
         B, L, _ = x.shape
         qr, q_flat, compressed = self.project(x)
         kv_cache, pool_cache = split_cache(cache)
@@ -1610,7 +1606,7 @@ class HyV4FlashAttention(nn.Module):
         if rows is not None:
             return self._close(
                 self._batch_step(x, qr, q_flat, compressed, kv_cache,
-                                 pool_cache, rows, pos), x, normed)
+                                 pool_cache, rows, pos), x)
         offset = kv_cache.offset if kv_cache is not None else 0
         # Where the rope starts: the slot, or the text position after an
         # image. None for rows that hold image slots.
@@ -1621,7 +1617,7 @@ class HyV4FlashAttention(nn.Module):
             # A decode step: the key row and the query rows, a kernel each.
             kv, q_rows = self.rows(q_flat, compressed, rope_at_0)
             return self.epilogue(
-                self.middle(x, cache, qr, kv, q_rows, pos=pos), x, normed)
+                self.middle(x, cache, qr, kv, q_rows, pos=pos), x)
 
         q_nope, q_pe = self._q_parts(q_flat)
         compressed, k_pe = mx.split(compressed, [self.kv_lora_rank], axis=-1)
@@ -1691,7 +1687,7 @@ class HyV4FlashAttention(nn.Module):
                 mask = (mx.arange(S) <= q_pos)[None, None]
             out = self._attend(q_nope, q_pe, latent, k_pe, mask)
 
-        return self._close(out, x, normed)
+        return self._close(out, x)
 
 
 class HyV4FlashKVCache(HyV4KVCache):
@@ -1847,11 +1843,6 @@ def ffn_out(mlp, norm, x: mx.array, resid=None) -> mx.array:
     return norm_kernels.add_norm(norm, mlp(x), resid=resid)
 
 
-# The attention's own call as defined here: a call wrapped or replaced
-# later runs whole, its post_norm included.
-_ATTN_CALL = HyV4FlashAttention.__call__
-
-
 # Trunk
 
 
@@ -1890,20 +1881,13 @@ class HyV4FlashDecoderLayer(nn.Module):
         else:
             h, x, post = self.attn_hc.expand_pre_norm(
                 *pending, self.input_layernorm)
-        attn = self.self_attn
-        if type(attn).__call__ is _ATTN_CALL:
-            # The attention's post_norm runs in the iHC expand's dispatch.
-            return self.tail(attn(x, cache=cache, pos=pos, normed=False), h,
-                             post, attn.post_norm)
-        return self.tail(attn(x, cache=cache, pos=pos), h, post)
+        return self.tail(self.self_attn(x, cache=cache, pos=pos), h, post)
 
-    def tail(self, a: mx.array, h: mx.array, post: mx.array,
-             a_norm: nn.RMSNorm | None = None):
+    def tail(self, a: mx.array, h: mx.array, post: mx.array):
         """``body`` from the attention's output ``a``, with the streams
-        and ``post`` of the attention's mix. ``a_norm`` is the attention's
-        ``post_norm`` when ``a`` is the output before it."""
+        and ``post`` of the attention's mix."""
         h, x, post = self.ffn_hc.expand_pre_norm(
-            a, h, post, self.post_attention_layernorm, y_norm=a_norm)
+            a, h, post, self.post_attention_layernorm)
         return ffn_out(self.mlp, self.ffn_post_norm, x), h, post
 
     def close(self, pending) -> mx.array:

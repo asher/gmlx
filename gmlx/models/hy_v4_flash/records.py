@@ -175,11 +175,8 @@ class _Leave(Exception):
 
 
 def _tail(layer, raw, x, h, post):
-    """``layer``'s pending triple from its middle's output. The
-    attention's ``post_norm`` runs in the iHC expand's first dispatch."""
-    attn = layer.self_attn
-    return layer.tail(attn.epilogue(raw, x, normed=False), h, post,
-                      attn.post_norm)
+    """``layer``'s pending triple from its middle's output."""
+    return layer.tail(layer.self_attn.epilogue(raw, x), h, post)
 
 
 def _front(layer, i: int, h, x, post, at, pending=None) -> list:
