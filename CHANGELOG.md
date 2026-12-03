@@ -71,8 +71,10 @@ adhere to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   every request in flight failed.
 - MiniMax-M3 serves with `--kv-bits`, from a GGUF or an mlx-vlm checkpoint,
   where every request failed; its sparse attention layers stay fp16.
-- MiniMax-M3, M3.1-Flash, Hy4 and Qwen3.8-Flash-Next serve with
+- MiniMax-M3, M3.1-Flash, Hy4 and Qwen3.8-Flash-Next GGUFs serve with
   `--kv-quant-scheme kvarn`, where every request failed.
+- MiniMax-M3 from an mlx-vlm checkpoint serves with `--kv-quant-scheme kvarn`,
+  and runs and chats with it or `--kv-bits`, where every request failed.
 - The boot capacity table and the fit check of `gmlx run` and `chat` no longer
   overstate the context Gemma 2, Gemma 3 and Hy4-flash GGUFs fit in memory.
 - A chat model preload that waits on memory at startup is retried for up to
