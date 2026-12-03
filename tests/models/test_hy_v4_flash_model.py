@@ -840,15 +840,21 @@ def _requests(lm, prompts, n, join_at=3, cancel_at=None):
 
 
 def _install_serve(monkeypatch):
+    # The serve's generator init and its admission's cache extend
+    # (gmlx.cache.apc_pooling), each put back after the test.
     import importlib
 
+    from gmlx.cache.apc_pooling import install_batched_cachelist_admission
     from gmlx.spec import engine
 
     ar = importlib.import_module("gmlx._vendor.mlx_vlm.generate.ar")
     monkeypatch.delenv("GMLX_DECODE_BATCH", raising=False)
+    monkeypatch.delenv("GMLX_BATCHED_CACHELIST_ADMISSION", raising=False)
     monkeypatch.setattr(ar.BatchGenerator, "__init__",
                         ar.BatchGenerator.__init__)
+    monkeypatch.setattr(ar, "_extend_cache", ar._extend_cache)
     engine._install_apc_manager_stash()
+    install_batched_cachelist_admission()
 
 
 # Prompts past the selection width (8 keys), one below it, and lengths off

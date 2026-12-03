@@ -457,11 +457,16 @@ def _is_batched_cache(c) -> bool:
     """True if ``c`` already holds batch rows.
 
     Batch caches carry ``left_padding``; their scalar counterparts do not.
-    A CacheList carries nothing of its own, so ask its members.
+    A CacheList carries nothing of its own, so ask its members. An
+    ArraysCache carries ``left_padding`` in either form, so it answers only
+    for a list of nothing else.
     """
     subs = getattr(c, "caches", None)
     if subs is not None:
-        return any(_is_batched_cache(s) for s in subs)
+        from .kv_cache import ArraysCache
+
+        keyed = [s for s in subs if not isinstance(s, ArraysCache)]
+        return any(_is_batched_cache(s) for s in keyed or subs)
     return hasattr(c, "left_padding")
 
 
