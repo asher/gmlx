@@ -43,7 +43,7 @@ def _filled(n):
 
 
 def _step(c, col):
-    mask = c.make_mask(1)
+    mask = c.make_mask(1, return_array=True)
     k, _ = c.update_and_fetch(_keys(col, 1), _keys(col, 1))
     return k.tolist(), mx.broadcast_to(mask, (2, 1, 1, k.shape[2])).tolist()
 

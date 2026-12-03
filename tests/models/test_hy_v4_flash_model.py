@@ -975,7 +975,7 @@ def test_a_rolling_batch_window_mask_is_built_on_the_host_as_the_cache_builds_it
         return c
 
     def check(c, positions):
-        want = c.make_mask(1, window_size=window)[:, 0]
+        want = c.make_mask(1, window_size=window, return_array=True)[:, 0]
         got = hf._ring_mask(c, window, tuple(positions))
         mx.eval(want, got)
         assert got.shape == want.shape and got.dtype == want.dtype

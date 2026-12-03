@@ -61,11 +61,11 @@ LM_SAME = {
                   "size", "state", "state.setter", "trim"},
     "BatchKVCache": {"empty", "extend", "extract", "is_trimmable", "nbytes",
                      "size", "trim", "update_and_fetch"},
-    "BatchRotatingKVCache": {"_temporal_order", "_trim", "_update_concat",
-                             "_update_in_place", "empty", "extend", "extract",
-                             "finalize", "is_trimmable", "meta_state",
-                             "meta_state.setter", "nbytes", "prepare", "size",
-                             "state", "state.setter", "to_quantized", "trim"},
+    "BatchRotatingKVCache": {"_temporal_order", "_trim", "_update_in_place",
+                             "empty", "extend", "extract", "finalize",
+                             "is_trimmable", "meta_state",
+                             "meta_state.setter", "nbytes", "size", "state",
+                             "state.setter", "to_quantized", "trim"},
 }
 # Methods each class overrides with a body that differs from mlx-lm, or
 # that mlx-lm lacks; the _BaseCache entry does not apply to them.
@@ -80,7 +80,7 @@ LM_OWN = {
                      "batch_size", "is_single_row", "make_mask", "prepare"},
     "BatchRotatingKVCache": {"filter", "make_mask", "merge",
                              "update_and_fetch", "batch_size",
-                             "is_single_row"},
+                             "is_single_row", "_update_concat", "prepare"},
 }
 # Record names that call more than one method.
 LM_CALLS = {"from_state": {"from_state", "state.setter", "meta_state.setter"},
@@ -114,7 +114,10 @@ OWNED_FIXES = {
             "021 view", "022 after trim", "029 state", "032 extract 0",
             "033 extract 1", "034 filter", "035 extend", "039 deepcopy")}
     # from_state seeds _lengths, which the stock restore leaves unset.
-    | {"BatchRotatingKVCache/031 from_state"},
+    | {"BatchRotatingKVCache/031 from_state"}
+    # A decode step over unpadded rows takes no mask.
+    | {"BatchRotatingKVCache/014 make_mask (1,) "
+       "[('return_array', False), ('window_size', None)]"},
     # A decode mask reads the rows' host padding bound, which the cache
     # keeps as an attribute.
     "BatchKVCache": {f"BatchKVCache/{k}" for k in (

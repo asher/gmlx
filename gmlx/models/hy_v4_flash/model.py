@@ -288,7 +288,7 @@ def _ring_mask(kv_cache, window: int, positions: tuple) -> mx.array:
                 and (c.keys.shape[2] == c.max_size if rolled
                      else c._offset == c._idx < c.max_size))
     if not standard:
-        return c.make_mask(1, window_size=window)[:, 0]
+        return c.make_mask(1, window_size=window, return_array=True)[:, 0]
     return _batch_ring_mask(c.max_size, window or c.max_size, c._offset,
                             c._idx, rolled, positions)
 

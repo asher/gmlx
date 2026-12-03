@@ -789,6 +789,19 @@ _BATCH_ROTATING_UNDO_FIELDS = ("keys", "values", "offset", "_offset", "_idx",
                                "rotated", "left_padding")
 
 
+def _rows_unpadded(cache) -> bool:
+    """Whether no row of a batch cache holds left padding, read on the host
+    once for each left_padding array. An update that can raise a row's
+    padding rebinds the attribute; one in place only lowers it, which keeps
+    a no-padding answer true."""
+    lp = cache.left_padding
+    memo = cache.__dict__.get("_left_padding_max")
+    if memo is None or memo[0] is not lp:
+        memo = (lp, int(mx.max(lp)) if lp.size else 0)
+        cache._left_padding_max = memo
+    return memo[1] <= 0
+
+
 def set_undo_armed(flag: bool) -> None:
     """Arm or disarm the rotating-cache undo stash (MTP verify forwards)."""
     _UNDO_ARMED.value = bool(flag)
@@ -2148,16 +2161,6 @@ class BatchKVCache(_BaseCache):
             self._set_row_ends([e - n for e in self._row_ends])
         return n
 
-    def _rows_unpadded(self) -> bool:
-        """Whether no row holds left padding, read on the host once for
-        each left_padding array: every update of it rebinds the attribute."""
-        lp = self.left_padding
-        memo = self.__dict__.get("_left_padding_max")
-        if memo is None or memo[0] is not lp:
-            memo = (lp, int(mx.max(lp)) if lp.size else 0)
-            self._left_padding_max = memo
-        return memo[1] <= 0
-
     def make_mask(self, N: int, return_array: bool = False, **kwargs):
         # gmlx: a decode step whose rows are unpadded and end together sees
         # every key, as a solo cache's step does. It takes no mask, so it
@@ -2168,7 +2171,7 @@ class BatchKVCache(_BaseCache):
         if (N == 1 and not return_array and self._row_ends is None
                 and self._right_padding is None
                 and (window is None or self._idx < window)
-                and self._rows_unpadded()):
+                and _rows_unpadded(self)):
             return None
         return create_causal_mask(
             N, offset=self._idx, left_padding=self.left_padding, **kwargs
@@ -2421,7 +2424,8 @@ class BatchRotatingKVCache(_BaseCache):
                 roll = mx.maximum(0, self.offset - self._lengths)
                 self.keys = dynamic_roll(self.keys, roll[:, None], axis=2)
                 self.values = dynamic_roll(self.values, roll[:, None], axis=2)
-                self.left_padding += roll
+                # gmlx: rebind, never add in place (see _rows_unpadded).
+                self.left_padding = self.left_padding + roll
                 self.offset -= roll
 
             # The largest size is self.max_size + S - 1 to ensure
@@ -2517,7 +2521,8 @@ class BatchRotatingKVCache(_BaseCache):
                     "Left padding can only be added to an empty BatchRotatingKVCache"
                 )
             left_padding = mx.array(left_padding)
-            self.left_padding += left_padding
+            # gmlx: rebind, never add in place (see _rows_unpadded).
+            self.left_padding = self.left_padding + left_padding
             self.offset -= left_padding
 
         if right_padding is not None and max(right_padding) > 0:
@@ -2592,6 +2597,14 @@ class BatchRotatingKVCache(_BaseCache):
     def make_mask(
         self, N: int, window_size: Optional[int] = None, return_array: bool = False
     ):
+        # gmlx: an in-place decode step over unpadded rows, with a window
+        # that spans the ring, sees every key it fetches, as a solo
+        # RotatingKVCache's step does. It takes no mask, so it runs the
+        # attention routes a solo step runs (see BatchKVCache.make_mask).
+        if (N == 1 and not return_array and self._lengths is None
+                and (window_size is None or window_size >= self.max_size)
+                and _rows_unpadded(self)):
+            return None
         left_padding = self.left_padding
         window_size = window_size or self.max_size
         offset = min(self.max_size - 1, self._offset)

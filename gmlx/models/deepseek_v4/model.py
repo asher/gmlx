@@ -3033,11 +3033,14 @@ class DeepseekV4Model(PipelineMixin, nn.Module):
         )
         h = mx.contiguous(h)
 
+        # gmlx: a decode step takes the mask its cache makes, as a solo
+        # cache's step does: a batch of unpadded rows then gets none and
+        # runs the unmasked window variant a request alone runs.
         mask = create_attention_mask(
             h[:, :, 0, :],
             mask_cache,
             window_size=self.args.sliding_window,
-            return_array=True,
+            return_array=h.shape[1] > 1 or bool(blocks),
         )
         if blocks:
             mask, _image_mask, image_rows = _image_chunk_masks(

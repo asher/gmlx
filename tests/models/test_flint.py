@@ -581,7 +581,7 @@ def test_a_wide_router_routes_each_batch_row_as_alone():
 
 @pytest.mark.skipif(mx.default_device() != mx.gpu,
                     reason="kq's GQA decode is Metal-only")
-@pytest.mark.parametrize("path", ["merge", "serve"])
+@pytest.mark.parametrize("path", ["merge", "serve", "filter"])
 def test_a_one_row_batch_decodes_as_the_request_alone(monkeypatch, path):
     # The serve decodes one request as a one-row batch. Its cache handed the
     # full layers an all-true mask array, which sent them, past 1024 keys,
@@ -617,6 +617,16 @@ def test_a_one_row_batch_decodes_as_the_request_alone(monkeypatch, path):
         batch = model.make_cache()
         model(prompt, cache=batch)
         batch = [c.merge([c]) for c in batch]
+    elif path == "filter":
+        # A request left alone once the longer one it was batched with
+        # finishes.
+        longer = mx.array([rng.integers(1, args.vocab_size, 40).tolist()])
+        mine, other = model.make_cache(), model.make_cache()
+        model(prompt, cache=mine)
+        model(longer, cache=other)
+        batch = [a.merge([a, b]) for a, b in zip(mine, other)]
+        for c in batch:
+            c.filter(mx.array([0]))
     else:
         batch = ar._make_cache(model, [0])
         model(prompt, cache=batch)
