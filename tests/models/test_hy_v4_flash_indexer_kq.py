@@ -383,8 +383,68 @@ def test_a_decode_step_scores_its_pools_as_its_row_of_a_decode_batch(
         row, binds = idx.select_rows(x, qr, batch, (offset,))
         mx.eval(alone, row)
         assert binds == [True] and len(seen) == 2
-        for a, b in zip(*seen):
+        # The batch row scores its whole pool buffer, its own group's pool
+        # past the ones it sees as hidden: the keys alone are its prefix.
+        (qa, ka, wa), (qb, kb, wb) = seen
+        assert kb is batch.pooled and ka.shape[1] <= kb.shape[1]
+        kb = kb[:, :ka.shape[1]]
+        for a, b in ((qa, qb), (ka, kb), (wa, wb)):
             assert a.shape == b.shape and a.dtype == b.dtype
             assert mx.array_equal(a, b).item(), step
         np.testing.assert_array_equal(np.array(alone), np.array(row))
         offset += 1
+
+
+@pytest.mark.parametrize("dtype", [mx.bfloat16, mx.float16])
+def test_a_decode_batch_scores_its_pool_buffer_without_a_copy(
+        monkeypatch, dtype):
+    """A decode batch's rows score the batch's pool buffer itself. The
+    route passed the first pools every row sees, a slice kq copied whole
+    on every step of every indexed layer. A shorter row's pools past its
+    own are hidden and never picked, and each row picks its fp32 top
+    pools."""
+    if (mx.default_device().type != mx.DeviceType.gpu
+            or flash._kq_indexer_kernels() is None
+            or flash.row_kernels._router_kernel() is None):
+        pytest.skip("kq indexer kernels unavailable")
+    hidden = 512
+    seen = []
+    score, select = flash._kq_indexer_kernels()
+
+    def rec(q, keys, w, *a, **kw):
+        seen.append(keys)
+        return score(q, keys, w, *a, **kw)
+
+    monkeypatch.setattr(flash, "_kq_indexer_kernels", lambda: (rec, select))
+    idx = _indexer(dtype, hidden)
+    mx.random.seed(23)
+    pools, offsets = [], []
+    for n0 in (TOPK + 401, 3 * TOPK + 2):
+        pool = flash.DS4PoolingCache(KPOOL, lookback=False)
+        idx(mx.random.normal((1, n0, hidden)).astype(dtype),
+            mx.random.normal((1, n0, RANK)).astype(dtype), pool, 0)
+        pools.append(pool)
+        offsets.append(n0)
+    batch = type(pools[0]).merge(pools)
+    for step in range(2 * KPOOL + 1):
+        x = mx.random.normal((2, 1, hidden)).astype(dtype)
+        qr = mx.random.normal((2, 1, RANK)).astype(dtype)
+        seen.clear()
+        sel, binds = idx.select_rows(x, qr, batch, tuple(offsets))
+        mx.eval(sel)
+        assert binds == [True, True] and len(seen) == 1
+        assert seen[0] is batch.pooled
+        got = np.array(sel)
+        for r, offset in enumerate(offsets):
+            visible = offset // KPOOL
+            picks = got[r, 0]
+            assert len(set(picks.tolist())) == SELECT
+            assert picks.min() >= 0 and picks.max() < visible, (step, r)
+            ref = _ref_scores(idx, x[r:r + 1], qr[r:r + 1],
+                              batch.pooled[r:r + 1], offset)[0, :visible]
+            thr = np.partition(ref, -SELECT)[-SELECT]
+            tol = abs(thr) * 2.0 ** -9 + 1e-4
+            assert ref[picks].min() >= thr - tol, (step, r)
+            clear = np.flatnonzero(ref > thr + tol)
+            assert np.isin(clear, picks).all(), (step, r)
+        offsets = [o + 1 for o in offsets]

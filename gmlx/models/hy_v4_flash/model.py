@@ -951,7 +951,6 @@ class HyV4FlashIndexer(nn.Module):
         # The pools that end before each row's own group.
         seen = [p // self.kpool for p in positions]
         n_seen = max(s for s, b in zip(seen, binds) if b)
-        visible = mx.arange(n_seen)[None] < mx.array(seen)[:, None]
         q = self.wq_b(qr).reshape(B, 1, self.n_heads, self.head_dim)
         q = q.transpose(0, 2, 1, 3)
         nope, pe = mx.split(q, [self.nope_head_dim], axis=-1)
@@ -964,8 +963,14 @@ class HyV4FlashIndexer(nn.Module):
         if kernels is not None:
             score, select, _ = kernels
             w = _rows_f32(x, self._scaled_weights()[2])
-            keys = pooled[:, :n_seen]
-            scores = score(q.astype(keys.dtype), keys, w, 0, self.kpool)
+            # The whole pool buffer, not its first n_seen pools: kq steps a
+            # batch's rows by P * D, so it copies a prefix slice whole on
+            # every step. The pools past a row's own scores as hidden; a
+            # row that binds sees more pools than it picks, so a hidden
+            # pool is never picked.
+            visible = (mx.arange(pooled.shape[1])[None]
+                       < mx.array(seen)[:, None])
+            scores = score(q.astype(pooled.dtype), pooled, w, 0, self.kpool)
             scores = mx.where(visible[:, None, None], scores,
                               mx.finfo(scores.dtype).min)
             sel = select(scores, self.select_k)[:, 0].view(mx.int32)
@@ -975,6 +980,7 @@ class HyV4FlashIndexer(nn.Module):
                  if "weight" in self.weights_proj
                  else self.weights_proj(x.astype(mx.float32)))
             w = w * self._w_scale
+            visible = mx.arange(n_seen)[None] < mx.array(seen)[:, None]
             keys = pooled[:, None, :n_seen].swapaxes(-1, -2).astype(mx.float32)
             s = mx.maximum(q.astype(mx.float32) @ keys, 0)
             s = (s * w.swapaxes(-1, -2)[..., None]).sum(axis=1)
