@@ -482,6 +482,51 @@ def test_the_serve_engine_over_a_split_decodes_as_the_whole_model(split_env, fam
     assert got == want
 
 
+def test_a_request_joining_a_split_falcon_h1_in_decode_decodes_as_the_whole_model(
+        split_env, monkeypatch):
+    """Falcon-H1's layer cache is a list of the Mamba state and the
+    attention keys. Under the serve admission, with prompt batches of one
+    row as serve sets them, a second request joins the decode by a merge
+    of its single-row caches, on this Mac's layers and on the
+    follower's, and both decode as on the whole model."""
+    from gmlx.cache.apc_pooling import install_batched_cachelist_admission
+
+    monkeypatch.setattr(ar, "_extend_cache", ar._extend_cache)
+    monkeypatch.delenv("GMLX_BATCHED_CACHELIST_ADMISSION", raising=False)
+    install_batched_cachelist_admission()
+    env = split_env("falcon_h1", _cuts("falcon_h1")[0], mx.float32)
+    proc = types.SimpleNamespace(tokenizer=types.SimpleNamespace(
+        stopping_criteria=StoppingCriteria([], None)))
+
+    def serve(lm):
+        gen = ar.BatchGenerator(lm, proc, sampler=lambda x: mx.argmax(x, axis=-1),
+                                completion_batch_size=8, prefill_batch_size=1)
+
+        def insert(prompt, n):
+            kw = [{"inputs_embeds": lm.input_embeds(mx.array([prompt]))}]
+            return list(gen.insert([prompt], [n], prompt_kwargs=kw))
+        out: dict = {}
+        try:
+            uids = insert(P1 + P2, 6)
+            steps = 0
+            while gen.has_work:
+                _p, resp = gen.next()
+                for r in resp:
+                    out.setdefault(r.uid, []).append((int(r.token), r.token_logprob))
+                steps += 1
+                if steps == 2:
+                    uids += insert(P3, 4)
+                assert steps < 100
+        finally:
+            gen.close()
+        return [out.get(u, []) for u in uids]
+
+    want = serve(_served(env.ref))
+    got = serve(_served(env.head))
+    assert [len(r) for r in got] == [6, 4]
+    assert got == want
+
+
 def test_a_prefix_copy_of_a_segment_of_recurrent_layers_only_restores_as_the_whole_model(
         split_env):
     """The follower holds layer 3 alone, a Mamba layer: its caches hold

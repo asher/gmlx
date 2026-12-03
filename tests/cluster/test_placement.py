@@ -156,6 +156,30 @@ def test_a_nemotron_h_plan_charges_each_segment_for_the_cache_layers_it_holds():
     assert [p.kv_bytes for p in plan.placements] == [3000, 12000]
 
 
+def test_a_gemma4_plan_charges_no_kv_to_its_kv_shared_layers():
+    """Gemma 4's last two layers read the KV of earlier layers and make no
+    cache, and the adapter runs them in the last segment. The pricing
+    gives the four layers that make one an entry each, and the plan
+    charges those to layers 0 to 3 and none to layers 4 and 5, as many
+    as the adapter makes for each."""
+    from types import SimpleNamespace
+
+    from tiny_families import CONFIGS, build
+
+    from gmlx.cluster import contract
+    from gmlx.serve.mem_preflight import _lm_config, config_geometry
+
+    cfg = dict(CONFIGS["gemma4_text"])
+    assert len(config_geometry(_lm_config(SimpleNamespace(config=cfg)))) == 4
+    entries = [(None, 1.0), (None, 2.0), (None, 4.0), (None, 8.0)]
+    per, spread = placement._per_layer_kv(cfg, entries, 6)
+    assert per == (((None, 1.0),), ((None, 2.0),), ((None, 4.0),), ((None, 8.0),), (), ())
+    assert spread == ()
+    adapter = contract.adapter_for("gemma4_text")
+    trunk = adapter.trunk_of(build("gemma4_text"))
+    assert [adapter.cache_count(trunk, i, i + 1) for i in range(6)] == [1, 1, 1, 1, 0, 0]
+
+
 # Pins, profiles and determinism.
 
 def test_pins_fix_the_macs_and_the_cuts():
