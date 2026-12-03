@@ -52,9 +52,9 @@ _KQ_ROUTER_ENABLED = True
 
 def _kq_router_ok(n_tokens: int, top_k: int) -> bool:
     """Whether the kq router kernel takes this decode-scale call. The
-    kernel is Metal-only, and its sigmoid arm is docstring-sniffed so an
-    older kquant build keeps the eager select."""
-    if (not _KQ_ROUTER_ENABLED or n_tokens * top_k >= 64
+    kernel is Metal-only and picks at most 16 experts, and its sigmoid arm
+    is docstring-sniffed so an older kquant build keeps the eager select."""
+    if (not _KQ_ROUTER_ENABLED or n_tokens * top_k >= 64 or top_k > 16
             or mx.default_device() != mx.gpu):
         return False
     ok = _KQ_ROUTER_STATE["ok"]

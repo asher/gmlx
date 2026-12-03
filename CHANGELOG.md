@@ -34,6 +34,8 @@ adhere to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   alone.
 - Qwen3.8-Flash-Next prefill forwards of 17 to 64 tokens now route their
   experts at float32, as decode does.
+- K2 Horizon and Flint models that pick more than 16 experts a token no
+  longer fail at the first decoded token.
 - GLM-5.3-Flash replies past its indexer width decoded beside another request
   now match the same request alone, with no dense attention warning.
 - DeepSeek-V3.2 and GLM-DSA with `GMLX_DSV32_SPARSE=1` no longer fail when a

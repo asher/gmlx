@@ -523,3 +523,18 @@ def test_router_kernel_is_never_called_off_the_gpu(monkeypatch):
         mx.eval(inds)
     finally:
         mx.set_default_device(prev)
+
+
+@pytest.mark.skipif(not _ON_GPU, reason="the kq router kernel is Metal-only")
+def test_a_router_past_16_experts_keeps_the_eager_select():
+    # The kq router kernel picks at most 16 experts; a row alone with a
+    # top-k past 16 raised from it.
+    from gmlx.models.k2_horizon.model import _route
+
+    rng = np.random.default_rng(6)
+    logits = mx.array(rng.standard_normal((1, 1, 128)) * 3, dtype=mx.float32)
+    bias = mx.array(rng.standard_normal(128) * 0.3, dtype=mx.float32)
+    fi, fw = _route(logits, bias, 22, "sigmoid", True, 2.5, fused=True)
+    ei, ew = _route(logits, bias, 22, "sigmoid", True, 2.5, fused=False)
+    assert (_np(fi) == _np(ei)).all()
+    np.testing.assert_array_equal(_np(fw), _np(ew))
