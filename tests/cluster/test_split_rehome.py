@@ -13,6 +13,7 @@ from types import SimpleNamespace
 import mlx.core as mx
 import pytest
 
+from gmlx.cluster import profile
 from gmlx.cluster.identity import gguf_identity
 from gmlx.cluster.placement import Pins
 from gmlx.config import ModelClusterCfg
@@ -699,6 +700,80 @@ def test_the_peers_segments_unload_only_once_the_whole_entry_is_in_place(macs, g
     assert split_entry(m.alpha, m.path).split is None
     assert wait_split_closes(30) and all(h.link.closed for h in hops)
     assert seg.gone.wait(60) and segments(m.beta) == []
+
+
+# What a split learns at its re-home.
+
+def _served(m):
+    """Alpha's split after a prompt and two decode steps, its identity and
+    what its ledgers measured; no profile is saved yet."""
+    entry, seg = _split(m)
+    split = entry.split
+    drive(split.owner, split.owner.make_cache())
+    ident = entry.rebuild.prep.identity
+    assert profile.load(m.alpha.node.home, ident) is None
+    return entry, seg, ident, _decodes(profile.measure(split))
+
+
+def _decodes(doc):
+    return {name: n["decode_samples"] for name, n in doc["nodes"].items()}
+
+
+def test_a_split_its_rehome_closes_learns_what_it_served(macs, gate):
+    """A split that served requests and loads whole at its re-home folds
+    their times into its profile, as its unload does."""
+    m = macs
+    entry, seg, ident, measured = _served(m)
+    assert measured == {"alpha": 2, "beta": 2}
+    m.short["now"] = False
+    m.clock[0] += IDLE
+    assert m.alpha.pool.rehome_idle() == [m.path]
+    assert split_entry(m.alpha, m.path).split is None
+    assert seg.gone.wait(60) and wait_split_closes(60)
+    doc = profile.load(m.alpha.node.home, ident)
+    assert doc is not None and doc["source"] == "served" and _decodes(doc) == measured
+
+
+def test_a_split_formed_again_at_its_rehome_learns_each_stage_once(macs, gate):
+    """The whole load is short at its measure, and the split forms again
+    over its kept segment: the re-home learns nothing. Once the split
+    formed again serves and unloads, its profile holds each stage once,
+    those before the re-home and those after."""
+    m = macs
+    entry, seg, ident, before = _served(m)
+    m.short["now"] = False
+    _taken_at_close(m, entry, lambda: gate.update(short=True))
+    m.clock[0] += IDLE
+    assert m.alpha.pool.rehome_idle() == [m.path]
+    (again,) = _chat(m.alpha, m.path)
+    assert again is not entry and again.split is not None and segments(m.beta) == [seg]
+    assert wait_split_closes(60) and profile.load(m.alpha.node.home, ident) is None
+    drive(again.split.owner, again.split.owner.make_cache())
+    both = _decodes(profile.measure(again.split))
+    assert both == {name: 2 * n for name, n in before.items()}
+    assert m.alpha.pool.evict(m.path) and again.gone.wait(60) and seg.gone.wait(60)
+    assert wait_split_closes(60)
+    doc = profile.load(m.alpha.node.home, ident)
+    assert doc is not None and _decodes(doc) == both
+
+
+@pytest.mark.parametrize("bench", [False, True], ids=["learn-false", "bench"])
+def test_a_split_made_at_a_pin_without_learning_learns_nothing_at_its_rehome(macs, gate,
+                                                                            bench):
+    """A split made at a pin set with learn false, a bench arm's too,
+    learns nothing when it loads whole once the pin is dropped."""
+    m = macs
+    m.alpha.splits.pin(m.path, Pins(nodes=("alpha", "beta"), cuts=(2,)), learn=False,
+                       bench=bench)
+    entry, seg, ident, _measured = _served(m)
+    assert not entry.rebuild.prep.learn
+    m.alpha.splits.pin(m.path, None)
+    m.short["now"] = False
+    m.clock[0] += IDLE
+    assert m.alpha.pool.rehome_idle() == [m.path]
+    assert split_entry(m.alpha, m.path).split is None
+    assert seg.gone.wait(60) and wait_split_closes(60)
+    assert profile.load(m.alpha.node.home, ident) is None
 
 
 def test_the_rehomed_entry_takes_the_ttl_its_last_request_set(macs, gate):

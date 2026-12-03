@@ -1568,7 +1568,8 @@ arms a bench found fastest, which the planner does not read.
   split's `measured`.
 - A split learns when it closes: `Split.close` unloads the remote
   segments, then calls `Split.on_close`, which `Prepared.install` sets to
-  `Splits.learn`. It measures the split and folds the result into the
+  `Splits.learn`. A re-home that closes a split calls it too, once the
+  split does not form again (`_rehome_learn`). `Splits.learn` measures the split and folds the result into the
   saved profile (`profile.learn`, under one lock, through `merge`): by
   Mac name, each time a mean weighted by stages, the saved side weighing
   at most `HopLedger.KEEP` stages so the profile follows the Macs as they
@@ -1725,8 +1726,10 @@ cluster, for a worker kind and for a segment).
   eviction (`_rehome_room`), as do a gate that defers and a keep check
   that would stream the experts. Its insert keeps the split's
   `last_access` and `seq` (`_rehome_carry`), so the TTL and the LRU
-  order run on. Once the whole entry is in place, the kept hops unload
-  (`close_split_soon`), as a split's close unloads them.
+  order run on. Once the whole entry is in place, the closed split
+  learns from the kept hops' ledgers (`_rehome_learn` calls its
+  `on_close` with no lock held), and the kept hops unload
+  (`close_split_soon`), as a split's close does both.
 - On any failure of the whole load, `NeedsPeers`, a deferral or any
   other exception, the split forms again (`_rehome_again`): the acquire
   runs once more with `forming` set, `_prepare_split` gives it the kept
@@ -1734,9 +1737,12 @@ cluster, for a worker kind and for a segment).
   with no new LOAD, so the peers need no new room. That build takes room
   from nothing too (`rehoming_load`): no drain, no eviction, no
   streaming. When a kept hop broke, or this Mac's share does not fit
-  either, the kept hops unload and the model unloads, with one warning
-  that names why the whole load failed and the share's bytes and
-  shortfall; its next request loads it as a cold load does.
+  either, the closed split learns, the kept hops unload and the model
+  unloads, with one warning that names why the whole load failed and the
+  share's bytes and shortfall; its next request loads it as a cold load
+  does. A split formed again learns nothing at the re-home: it learns at
+  its own close, from the same hops' ledgers, so each stage is folded
+  once.
 - A question that finds the model short, or a re-home that ends split,
   doubles that model's wait, up to an hour (`REHOME_BACKOFF_MAX_S`),
   counted from the later of its last request and that try:

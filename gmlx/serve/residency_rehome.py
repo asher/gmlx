@@ -26,7 +26,9 @@ again with its old plan over the segments kept, and this Mac's share
 builds again, taking room from nothing too. Once the whole entry is in
 place, the peers' segments unload. When this Mac's share no longer fits
 either, the model unloads, with one line naming both, and its next
-request loads it.
+request loads it. A split that does not form again learns what it
+served, as its close does; one formed again learns at its own close,
+from the same segments' ledgers.
 
 A request for the model from the close on waits for the re-home to end,
 with no lock held, and takes what it leaves: the whole entry, the split
@@ -86,6 +88,10 @@ class _Run:
         self.entry = entry
         self.kept = None
         self.forming = False
+        # The split it closed and that split's remote segments, whose
+        # ledgers it learns from when the split does not form again.
+        self.closed = None
+        self.hops: list = []
         self.done = threading.Event()
 
 
@@ -238,14 +244,38 @@ class _Rehome:
         return self._rehome_wait(n, splits)
 
     @staticmethod
-    def _rehome_keep(entry: _Entry) -> list:
+    def _rehome_keep(entry: _Entry, run: _Run) -> list:
         """Under _lock, before ``entry``'s detach: take its split's remote
         segments out of the split, so its teardown unloads none, and return
-        them. The split holds the model; nothing of it is kept."""
+        them. The split holds the model; ``run`` keeps it, closed, for what
+        it learns at the re-home's end (``_rehome_learn``)."""
         split, entry.split = entry.split, None
         hops, split.hops = list(split.hops), []
         split.closed = True
+        run.closed, run.hops = split, hops
         return hops
+
+    @staticmethod
+    def _rehome_learn(run: _Run) -> None:
+        """With no lock held, once the split ``run`` closed does not form
+        again: it learns what its segments measured, as its close does
+        (``Split.on_close``), unless it was made at a pin set with learn
+        false or ``cluster.learn`` is false. A split formed again over
+        them learns at its own close, from the same ledgers, so no stage
+        is learned twice."""
+        split = run.closed
+        fn = None if split is None else split.on_close
+        if fn is None:
+            return
+        split.on_close = None
+        # Its ledgers, for the measure; the kept Prepared unloads them.
+        split.hops = run.hops
+        try:
+            fn(split)
+        except Exception:  # noqa: BLE001 - the re-home ends
+            _log.warning("cluster: a split's close hook failed", exc_info=True)
+        finally:
+            split.hops = []
 
     def _rehome(self, entry: _Entry, splits) -> bool:
         """Close ``entry``'s split and load the model whole, when it fits.
@@ -282,7 +312,7 @@ class _Rehome:
                                 or splits.pinned(path) is not None):
                             return False
                         ttl = entry.ttl
-                        hops = self._rehome_keep(entry)
+                        hops = self._rehome_keep(entry, run)
                         self._detach(entry, torn)
                         # The split formed again claims the file before
                         # the lock drops, and the requests for the model
@@ -322,9 +352,12 @@ class _Rehome:
                 try:
                     if run.kept is not None and not run.kept.taken:
                         # The whole entry is in place, or the split did
-                        # not form again: the peers' segments unload, as
-                        # a split's close unloads them.
-                        close_split_soon(run.kept)
+                        # not form again: the split learns, and the peers'
+                        # segments unload, as a split's close does both.
+                        try:
+                            self._rehome_learn(run)
+                        finally:
+                            close_split_soon(run.kept)
                 finally:
                     self._rehome_over(run)
             finally:

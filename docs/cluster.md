@@ -162,9 +162,10 @@ with one line, and the plan is made without it. A profile that does not
 time every Mac a split could use is not read for that plan. Pins and
 `cluster: never` win over any profile.
 
-Served requests tune it too: when a split model unloads, the times its
-requests measured are folded into its profile, and the next load plans
-from them; the bench's own arms are not. To plan without a profile, set
+Served requests tune it too: when a split model unloads, or loads whole
+on its Mac once it fits there again, the times its requests measured
+are folded into its profile, and the next load plans from them; the
+bench's own arms are not. To plan without a profile, set
 [`learn: false`](config.md#clusterlearn) in the `cluster` block and
 delete the file. Before a model has a profile, the planner gives a Mac of a
 slower chip fewer layers, from the chip's memory bandwidth and GPU cores.
