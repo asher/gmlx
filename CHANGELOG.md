@@ -69,30 +69,18 @@ adhere to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   decode, where the joined requests ran dense attention and wrote other text.
 - Hy4 serves a request that joins others in decode at long context, where
   every request in flight failed.
-- MiniMax-M3 serves with `--kv-bits`, from a GGUF or an mlx-vlm checkpoint,
-  where every request failed; its sparse attention layers stay fp16.
+- MiniMax-M3 serves with `--kv-bits`, where every request failed; its sparse
+  attention layers stay fp16.
 - MiniMax-M3, M3.1-Flash, Hy4 and Qwen3.8-Flash-Next GGUFs serve with
   `--kv-quant-scheme kvarn`, where every request failed.
-- MiniMax-M3 from an mlx-vlm checkpoint serves with `--kv-quant-scheme kvarn`,
-  and runs and chats with it or `--kv-bits`, where every request failed.
-- MiniMax-M3 from an mlx-vlm checkpoint serves under `--kv-bits` or kvarn the
-  same text as `gmlx run`, where the served text differed.
-- MiniMax-M3 from an mlx-vlm checkpoint serves short prompts prefilled together
-  with the text each writes alone, where its sparse layers saw later tokens.
-- MiniMax-M3 from an mlx-vlm checkpoint serves requests of unequal length
-  together with the text each writes alone, where a shorter one read other keys.
-- MiniMax-M3 from an mlx-vlm checkpoint serves a request that joins others in
-  decode, or a batch after another, with the text each writes alone.
-- Bailing-MoE-linear, LongCat-Flash with a local sparse window, and DeepSeek-V3.2
-  under `GMLX_DSV32_SPARSE=1` serve the text `gmlx run` writes, where it differed.
-- Serve keeps the last layer of Falcon-H1, Baichuan-M1 and ZAYA1-VL fp16 under
-  `--kv-bits`, as `gmlx run` and the fit check do, so served text can change.
-- LongCat-Flash with `--kv-bits` keeps its KV fp16, as the other MLA models do,
-  where every request failed.
+- GLM-5.2 under `GMLX_DSV32_SPARSE=1` serves the text `gmlx run` writes, where
+  the served text differed.
+- Serve keeps the last layer of Falcon-H1 fp16 under `--kv-bits`, as `gmlx run`
+  and the fit check do, so served text can change.
 - Qwen3-VL image requests that arrive together, reuse a cached prefix or span
   prefill chunks read their own image features, where some read another image's.
-- `--kv-quant-scheme kvarn` under float32 activations keeps the KV fp16 with one
-  log line, where a request failed once it passed the kvarn tail.
+- Under `GMLX_ACTIVATION_DTYPE=float32` kvarn keeps the KV fp16 and auto picks
+  affine at the widths affine has, where a request failed at 256 tokens.
 - The boot capacity table and the fit check of `gmlx run` and `chat` no longer
   overstate the context Gemma 2, Gemma 3 and Hy4-flash GGUFs fit in memory.
 - A chat model preload that waits on memory at startup is retried for up to
