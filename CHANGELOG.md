@@ -29,6 +29,11 @@ adhere to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   request alone.
 - DeepSeek-V4 requests decoded beside another request now pick the experts
   they pick alone.
+- Qwen2-MoE, Qwen3-Next, Qwen3.5 and Qwen3.6 MoE and Qwen3.8-Flash-Next
+  requests decoded in a batch of 2 to 64 rows now pick the experts they pick
+  alone.
+- Qwen3.8-Flash-Next prefill forwards of 17 to 64 tokens now route their
+  experts at float32, as decode does.
 - GLM-5.3-Flash replies past its indexer width decoded beside another request
   now match the same request alone, with no dense attention warning.
 - DeepSeek-V3.2 and GLM-DSA with `GMLX_DSV32_SPARSE=1` no longer fail when a

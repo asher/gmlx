@@ -190,18 +190,29 @@ _FUSED_MOE_F32_ACT = mx.bfloat16
 ABSENT_ID = 0x80000000
 
 
+# Rows up to which the float32 router runs as 16-row skinny chunks; past
+# it the chunks' weight rereads cost more than the TF32 GEMM.
+_ROUTER_F32_MAX_ROWS = 64
+
+
 def _router_logits(kq, xf: mx.array, rc: mx.array) -> mx.array:
-    """``xf @ rc.T`` in float32 for the fused router, ``xf`` [t, D]."""
+    """``xf @ rc.T`` in float32 for the fused router, ``xf`` [t, D]. Past
+    16 rows, up to _ROUTER_F32_MAX_ROWS, the skinny kernel runs a 16-row
+    chunk at a time: the f32 matmul there is TF32, and a row in a wide
+    decode batch picked other experts than it does alone."""
     t = xf.shape[0]
     if (
         _FUSED_MOE_SKINNY_ROUTER
-        and 2 <= t <= 16
+        and 2 <= t <= _ROUTER_F32_MAX_ROWS
         and xf.shape[-1] % 4 == 0
         and rc.dtype == mx.float32
         and xf.dtype in (mx.float16, mx.bfloat16, mx.float32)
         and hasattr(kq, "skinny_matmul")
     ):
-        return kq.skinny_matmul(xf, rc)
+        if t <= 16:
+            return kq.skinny_matmul(xf, rc)
+        return mx.concatenate([kq.skinny_matmul(xf[i:i + 16], rc)
+                               for i in range(0, t, 16)], axis=0)
     return xf.astype(rc.dtype) @ rc.T
 
 # Decoder-layer glue fusion (fused residual+rmsnorm dispatch cuts around the
@@ -1694,16 +1705,51 @@ def _make_fused_block(base_cls, caps):
     return _FusedKQuantMoeBlock
 
 
+def _make_f32_router_gate(base_cls, caps):
+    kq = caps.kq
+
+    class _F32RouterGate(base_cls):
+        """A fused block's softmax router, a bias-free nn.Linear on a
+        float32 weight, through _router_logits at 2 to
+        _ROUTER_F32_MAX_ROWS rows, on the input the fused route gives its
+        router: a float32 input rounded to _FUSED_MOE_F32_ACT. The
+        block's stock forward, at the widths the fused route leaves to
+        it, ran the router as one GEMM, TF32 on an M5, on the float32
+        input, where a row alone runs a float32 GEMV on the rounded one,
+        so a row in a decode batch picked other experts than it does
+        alone."""
+
+        def __call__(self, x):
+            w = self["weight"]
+            d = x.shape[-1]
+            t = x.size // d
+            if (2 <= t <= _ROUTER_F32_MAX_ROWS and w.dtype == mx.float32
+                    and "bias" not in self and not self.training
+                    and _kq_fused_device_ok(self)):
+                xf = x.reshape(t, d)
+                if xf.dtype == mx.float32:
+                    xf = xf.astype(_FUSED_MOE_F32_ACT)
+                y = _router_logits(kq, xf, w)
+                return y.reshape(*x.shape[:-1], w.shape[0])
+            return super().__call__(x)
+
+    _F32RouterGate.__name__ = "_F32RouterGate"
+    return _F32RouterGate
+
+
 def _install_kq_block_fusion(model, caps) -> int:
     if not caps.block_env_on:
         return 0
     classes: dict = {}
+    gates: dict = {}
     n = 0
     for _, m in model.named_modules():
         fold = _eligible_kq_block(m, caps)
         if not fold and not _eligible_kq_router_block(m, caps):
             continue
         _swap_class(m, classes, _make_fused_block, caps)
+        if type(m.gate) is nn.Linear and hasattr(caps.kq, "skinny_matmul"):
+            _swap_class(m.gate, gates, _make_f32_router_gate, caps)
         object.__setattr__(m, "_kq_router_want", caps.router_ok)
         if fold:
             expert_store.register(m, expert_store.model_type_of(model))

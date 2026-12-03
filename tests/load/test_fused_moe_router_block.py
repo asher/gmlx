@@ -27,9 +27,10 @@ class _Shell(nn.Module):
         self.mlp = block
 
 
-def _block(seed=0):
-    """A qwen4exp block: fp32 router, q8_0 expert stacks, bf16 shared
-    expert (not quantized, so it cannot be folded into the gathers)."""
+def _block(seed=0, cls=None, k=K):
+    """A qwen4exp block (or another block class of the same shape): fp32
+    router, q8_0 expert stacks, bf16 shared expert (not quantized, so it
+    cannot be folded into the gathers)."""
     import mlx_kquant as kq
     from mlx_kquant.nn import KQuantSwitchLinear
 
@@ -37,10 +38,10 @@ def _block(seed=0):
 
     mx.random.seed(seed)
     rng = np.random.default_rng(seed)
-    block = SparseMoeBlock(SimpleNamespace(
+    block = (cls or SparseMoeBlock)(SimpleNamespace(
         hidden_size=D, moe_intermediate_size=INTER,
         shared_expert_intermediate_size=INTER, norm_topk_prob=True,
-        num_experts=E, num_experts_per_tok=K))
+        num_experts=E, num_experts_per_tok=k))
     for name, (o, i) in (("gate_proj", (INTER, D)), ("up_proj", (INTER, D)),
                          ("down_proj", (D, INTER))):
         leaf = KQuantSwitchLinear(E, o, i, False, "q8_0")
@@ -200,6 +201,97 @@ def test_verify_width_takes_the_fused_block(calls):
     assert 11 <= block.kq_block_rows
     mx.eval(block(_x(11)))
     assert calls
+
+
+@pytest.fixture
+def router_seen(monkeypatch):
+    """kq.moe_router_topk's logits and picks, a call each."""
+    import mlx_kquant as kq
+
+    seen = []
+    real = kq.moe_router_topk
+
+    def spy(logits, *a, **kw):
+        out = real(logits, *a, **kw)
+        seen.append((logits, out[0]))
+        return out
+
+    monkeypatch.setattr(kq, "moe_router_topk", spy)
+    return seen
+
+
+@pytest.mark.parametrize("t", [24, 40])
+def test_a_row_past_16_routes_as_it_does_alone(router_seen, skinny_calls, t):
+    """A fused call past 16 rows (a decode batch wider than 16) gives each
+    row the router logits and experts it gets alone. The router matmul
+    there was TF32, 7.7e-4 off the row alone; 16-row skinny chunks keep
+    it f32."""
+    seen = router_seen
+    block, _ = _block()
+    block.kq_block_rows = t  # a decode batch of t rows runs fused
+    x = _x(t)
+    mx.eval(block(x))
+    assert skinny_calls == [(min(16, t - i), D) for i in range(0, t, 16)]
+    assert len(seen) == 1
+    wide = np.array(seen[0][0])
+    picks = np.sort(np.array(seen[0][1]), -1)
+    for i in range(t):
+        seen.clear()
+        mx.eval(block(x[:, i:i + 1]))
+        assert np.abs(wide[i] - np.array(seen[0][0])[0]).max() < 1e-5, i
+        assert np.array_equal(picks[i], np.sort(np.array(seen[0][1])[0])), i
+
+
+def test_past_the_chunk_bound_the_router_keeps_the_matmul(router_seen, skinny_calls):
+    # Past _ROUTER_F32_MAX_ROWS the chunks' weight rereads cost more than
+    # one GEMM: a fused call that wide keeps the matmul.
+    t = modules._ROUTER_F32_MAX_ROWS + 8
+    block, _ = _block()
+    block.kq_block_rows = t
+    mx.eval(block(_x(t)))
+    assert len(router_seen) == 1 and skinny_calls == []
+
+
+@pytest.mark.parametrize("dtype", [mx.bfloat16, mx.float32])
+def test_a_batch_on_the_stock_route_routes_each_row_as_alone(
+        router_seen, monkeypatch, dtype):
+    """A decode batch of 8 rows on a top-8 qwen3-next block leaves the
+    fused route (8 x 8 gathered rows is not under 64) for the block's own
+    forward, whose router ran as one TF32 GEMM. Each row now gets the
+    router logits and experts it gets alone, where the fused route runs
+    its f32 GEMV. A float32 input (a hyper-connection model's residual)
+    reaches the router rounded to the fused route's half, as alone."""
+    from gmlx._vendor.mlx_lm.models.qwen3_next import Qwen3NextSparseMoeBlock
+
+    block, _ = _block(cls=Qwen3NextSparseMoeBlock, k=8)
+    gate_logits = []
+    gate_cls = type(block.gate)
+    real = gate_cls.__call__
+
+    def spy(self, x):
+        y = real(self, x)
+        if y.shape[-1] == E:
+            gate_logits.append(y)
+        return y
+
+    monkeypatch.setattr(gate_cls, "__call__", spy)
+    t = 8
+    mx.random.seed(1)
+    # Float32 values a bf16 does not hold, as a hyper-connection residual.
+    x = (mx.random.normal((1, t, D)) * 0.5).astype(dtype)
+    mx.eval(block(x))
+    assert router_seen == [] and len(gate_logits) == 1  # the stock route
+    wide = np.array(gate_logits[0]).reshape(t, E)
+
+    def top8(logits):
+        return np.sort(np.argsort(-logits)[:8])
+
+    for i in range(t):
+        router_seen.clear()
+        mx.eval(block(x[:, i:i + 1]))
+        alone = np.array(router_seen[0][0])[0, :E]  # the fused route
+        assert np.abs(wide[i] - alone).max() < 1e-5, i
+        assert np.array_equal(top8(wide[i]), top8(alone)), i
 
 
 def test_wide_call_takes_the_stock_forward(calls):
