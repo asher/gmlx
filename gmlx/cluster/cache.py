@@ -142,11 +142,15 @@ class SegmentRef:
     """The coordinator's end of one remote segment: the link to its
     follower and its layer range. :class:`RemoteSegmentCache` sends its
     cache ops through here. Two refs are two segments, whatever their
-    fields: the stand-ins key a ref by its identity."""
+    fields: the stand-ins key a ref by its identity. ``one_row_prefill``
+    is what the follower answered at the LOAD for its own caches:
+    whether a prompt batch over them must hold one row
+    (``gmlx.cache.apc_pooling.prefills_one_row``)."""
 
     start: int = 0
     end: int = 0
     peer: str = ""
+    one_row_prefill: bool = False
 
     def cache_op(self, op: int, handles: Sequence[int] = (), meta: dict | None = None) -> dict:
         """Run one cache op on the follower and return the reply's meta.
@@ -222,6 +226,12 @@ class RemoteSegmentCache(_BaseCache):
     @property
     def nbytes(self) -> int:
         return 0
+
+    @property
+    def one_row_prefill(self) -> bool:
+        """The follower's answer for its segment's caches: a prompt batch
+        over them must hold one row."""
+        return getattr(self.segment, "one_row_prefill", False) is True
 
     def size(self):  # pyright: ignore[reportIncompatibleMethodOverride]
         return self._size

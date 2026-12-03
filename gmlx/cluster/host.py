@@ -210,6 +210,9 @@ class SegmentHost:
         self.adapter: Any = None
         # (width, streams) of the hidden state, from the model's config.
         self.dims: tuple[int, int | None] | None = None
+        # Whether a prompt batch over the segment's caches must hold one
+        # row, from its load; the LOAD's reply carries it.
+        self.one_row_prefill = False
         self.held: dict[int, _Held] = {}
         self.live = 0
         self.handles = 0
@@ -369,6 +372,7 @@ class SegmentHost:
         # The hidden state every FORWARD is checked against, read here so a
         # model whose config gives none is refused at its LOAD.
         self.dims = adapter.hidden_dims(model)
+        self.one_row_prefill = _prefills_one_row(adapter, model, self.spec)
         self.model, self.adapter = model, adapter
 
     def _build(self):
@@ -759,7 +763,22 @@ def _clonable(caches) -> bool:
     return all(apc_exact_eligible(c) for c in caches)
 
 
-_FLOATS = (protocol.Dtype.FLOAT16, protocol.Dtype.FLOAT32, protocol.Dtype.BFLOAT16)
+def _prefills_one_row(adapter, model, spec) -> bool:
+    """The serve gate's question on the segment's own caches, made as a
+    CACHE_MAKE makes them: whether a prompt batch over them must hold one
+    row. Caches that cannot be made answer False, as the gate's walk of a
+    whole model does; their CACHE_MAKE fails as before."""
+    from gmlx.cache.apc_pooling import prefills_one_row
+
+    try:
+        return prefills_one_row(adapter.make_cache(model, spec.start, spec.end))
+    except Exception:  # noqa: BLE001 - the CACHE_MAKE reports the failure
+        _log.debug("cluster: layers %d-%d make no caches at the load",
+                   spec.start, spec.end, exc_info=True)
+        return False
+
+
+_FLOATS =(protocol.Dtype.FLOAT16, protocol.Dtype.FLOAT32, protocol.Dtype.BFLOAT16)
 # A carry holds floats, token ids, key picks or a mask.
 _CARRY = _FLOATS + (protocol.Dtype.INT32, protocol.Dtype.INT64, protocol.Dtype.UINT32,
                     protocol.Dtype.BOOL)
@@ -1127,7 +1146,7 @@ class Hosting:
                         f"layers {spec.start}-{spec.end} of "
                         f"{os.path.basename(spec.path)} on this Mac are draining "
                         "for a load of its own"))
-                return self._loaded(req, mid, spec)
+                return self._loaded(req, mid, entry.segment)
         path = self.resolve(identity, name)
         if path is None:
             raise SegmentOpError(Status.E_NOT_FOUND,
@@ -1149,7 +1168,7 @@ class Hosting:
             self.pool.segment_link(entry, 1, self.keep_s)
         finally:
             self.pool.release(entry)
-        return self._loaded(req, mid, entry.segment.spec)
+        return self._loaded(req, mid, entry.segment)
 
     def _coordinates(self, s, identity: str, path: str) -> tuple[str, dict] | None:
         """Why this Mac answers a LOAD of the GGUF of ``identity``, here at
@@ -1186,10 +1205,14 @@ class Hosting:
         return splits.answer_load(identity, name, node, peer)
 
     @staticmethod
-    def _loaded(req: Frame, mid: int, spec: SegmentSpec) -> Frame:
+    def _loaded(req: Frame, mid: int, host: SegmentHost) -> Frame:
+        # one_row_prefill: the serve gate's question on this segment's
+        # caches, which the coordinator's stand-ins answer with.
+        spec = host.spec
         reply = req.reply(meta={"model": mid, "start": spec.start, "end": spec.end,
                                 "weight_bytes": spec.weight_bytes,
-                                "kv_bytes": spec.kv_bytes})
+                                "kv_bytes": spec.kv_bytes,
+                                "one_row_prefill": bool(host.one_row_prefill)})
         reply.model = mid
         return reply
 

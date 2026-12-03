@@ -106,8 +106,9 @@ def load(link, *, identity: str, file: str, start: int, end: int, kv_bytes: int,
     (:func:`rope_block`) is the load's rope options, which the follower
     applies as an unsplit load does. ``msa`` (:func:`msa_block`) is how the
     coordinator's load runs its sparse attention, which the follower's
-    must run alike. Raises what the LOAD raises; a reply for another range
-    closes the link."""
+    must run alike. The hop keeps the reply's ``one_row_prefill``, the
+    follower's answer for its caches. Raises what the LOAD raises; a
+    reply for another range closes the link."""
     req = {"identity": identity, "file": file, "start": int(start), "end": int(end),
            "kv_bytes": int(kv_bytes)}
     if settings:
@@ -124,7 +125,8 @@ def load(link, *, identity: str, file: str, start: int, end: int, kv_bytes: int,
         link.close("a LOAD reply for another range")
         raise ClusterProtocolError(f"{link.peer}: LOAD of layers {start}-{end} was answered "
                                    f"for {meta.get('start')}-{meta.get('end')}", peer=link.peer)
-    return Hop(link, reply.model, start, end, file=file)
+    return Hop(link, reply.model, start, end, file=file,
+               one_row_prefill=meta.get("one_row_prefill") is True)
 
 
 def _tokens(h) -> int:
@@ -149,11 +151,13 @@ class Hop(SegmentRef):
     follower at the other end of ``link``. One hop owns its link: no other
     segment's ops ride it."""
 
-    def __init__(self, link, model_id: int, start: int, end: int, *, file: str = ""):
+    def __init__(self, link, model_id: int, start: int, end: int, *, file: str = "",
+                 one_row_prefill: bool = False):
         self.link = link
         self.model_id = int(model_id)
         self.start, self.end = int(start), int(end)
         self.peer = link.peer
+        self.one_row_prefill = bool(one_row_prefill)
         self.ledger = HopLedger(str(self.peer), self.start, self.end,
                                 model=os.path.basename(file))
         # From the last FORWARD's reply: the follower's headroom, None until

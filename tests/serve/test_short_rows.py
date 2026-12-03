@@ -695,7 +695,7 @@ def test_a_pooling_model_keeps_groups_of_one(monkeypatch):
     monkeypatch.setattr(ar, "BatchGenerator", _ProbeBG)
     engine._install_apc_manager_stash()
     pooling.install_pooled_prefill_batch_gate()
-    monkeypatch.setattr(pooling, "model_has_pools", lambda m: True)
+    monkeypatch.setattr(pooling, "model_prefills_one_row", lambda m: True)
     hybrid = types.SimpleNamespace(make_cache=lambda: make_hybrid_cache(0))
     bg = ar.BatchGenerator(hybrid, None, completion_batch_size=8,
                            apc_manager=APCManager(num_blocks=64,

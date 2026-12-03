@@ -527,6 +527,76 @@ def test_a_request_joining_a_split_falcon_h1_in_decode_decodes_as_the_whole_mode
     assert got == want
 
 
+def _serve_join(lm, first, **widths):
+    """``((completion width, prefill width), outputs)`` of the serve
+    engine: greedy tokens and logprobs of the ``(prompt, n)`` pairs of
+    ``first``, admitted together, and of P3 joining the decode after two
+    steps. ``widths`` go to the engine; it sets those not given."""
+    proc = types.SimpleNamespace(tokenizer=types.SimpleNamespace(
+        stopping_criteria=StoppingCriteria([], None)))
+    gen = ar.BatchGenerator(lm, proc, sampler=lambda x: mx.argmax(x, axis=-1), **widths)
+    size = (gen.completion_batch_size, gen.prefill_batch_size)
+
+    def insert(pairs):
+        prompts = [p for p, _ in pairs]
+        kw = [{"inputs_embeds": lm.input_embeds(mx.array([p]))} for p in prompts]
+        return list(gen.insert(prompts, [n for _, n in pairs], prompt_kwargs=kw))
+    out: dict = {}
+    try:
+        uids = insert(first)
+        steps = 0
+        while gen.has_work:
+            _p, resp = gen.next()
+            for r in resp:
+                out.setdefault(r.uid, []).append((int(r.token), r.token_logprob))
+            steps += 1
+            if steps == 2:
+                uids += insert([(P3, 4)])
+            assert steps < 100
+    finally:
+        gen.close()
+    return size, [out.get(u, []) for u in uids]
+
+
+# Splits whose pooled layers all sit on the follower: the coordinator's
+# own layers hold no pooled cache.
+POOLS_THERE = [("deepseek_v4", 1), ("deepseek_v41", 2), ("glm5_next", 1)]
+
+
+@pytest.mark.parametrize("fam,cut", POOLS_THERE, ids=[f"{f}-cut{c}" for f, c in POOLS_THERE])
+def test_a_split_whose_pooled_layers_are_all_on_the_follower_prefills_one_row(
+        split_env, monkeypatch, fam, cut):
+    """A pooled cache has no batch form, so the serve admission forms the
+    prompt batches of a model that holds one a row at a time. At a decode
+    width of 16 two requests arriving together would share a prompt batch;
+    the follower's answer for its own caches, which the LOAD's reply
+    carries, keeps the split at one row, and it serves as the whole
+    model."""
+    from gmlx.cache.apc_pooling import (install_batched_cachelist_admission,
+                                        install_one_row_decode_gate,
+                                        install_pooled_prefill_batch_gate, model_has_pools)
+    from gmlx.spec import engine as spec_engine
+
+    monkeypatch.setattr(ar, "_extend_cache", ar._extend_cache)
+    monkeypatch.setattr(ar.BatchGenerator, "__init__", ar.BatchGenerator.__init__)
+    for k in ("GMLX_BATCHED_CACHELIST_ADMISSION", "GMLX_POOLED_PREFILL_B1"):
+        monkeypatch.delenv(k, raising=False)
+    monkeypatch.setenv("GMLX_DECODE_BATCH", "16")
+    # In the order serve installs them.
+    spec_engine._install_apc_manager_stash()
+    install_pooled_prefill_batch_gate()
+    install_one_row_decode_gate()
+    install_batched_cachelist_admission()
+    env = split_env(fam, cut, mx.float32)
+    assert not model_has_pools(env.head)
+    first = [(P1 + P2, 6), (P3[:3], 3)]
+    want = _serve_join(_served(env.ref), first)
+    got = _serve_join(_served(env.head), first)
+    assert want[0] == got[0] == (16, 1)
+    assert [len(r) for r in got[1]] == [6, 3, 4]
+    assert got == want
+
+
 def test_a_prefix_copy_of_a_segment_of_recurrent_layers_only_restores_as_the_whole_model(
         split_env):
     """The follower holds layer 3 alone, a Mamba layer: its caches hold

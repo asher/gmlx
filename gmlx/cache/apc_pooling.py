@@ -403,6 +403,49 @@ def model_has_pools(model) -> bool:
     return found
 
 
+def prefills_one_row(caches) -> bool:
+    """True if a prompt batch over ``caches``, one model's cache list,
+    must hold one row: a member has no batch form (``to_batch_cache`` has
+    no DS4PoolingCache arm). A remote segment's stand-in answers for its
+    follower's caches, as the follower found them at the segment's LOAD
+    with this same function (``one_row_prefill``)."""
+    from gmlx.models.deepseek_v4.cache import DS4PoolingCache
+
+    stack = list(caches or [])
+    while stack:
+        c = stack.pop()
+        subs = getattr(c, "caches", None)
+        if subs is not None:
+            stack.extend(subs)
+        elif getattr(c, "cluster_remote", False):
+            if getattr(c, "one_row_prefill", False) is True:
+                return True
+        elif isinstance(c, DS4PoolingCache):
+            return True
+    return False
+
+
+def model_prefills_one_row(model) -> bool:
+    """:func:`prefills_one_row` on ``model.make_cache()``, walked once and
+    memoized on the model. A model whose caches cannot be made says
+    False, as :func:`model_has_pools` does."""
+    cached = getattr(model, "_kq_prefills_one_row", None)
+    if cached is not None:
+        return cached
+    make = getattr(model, "make_cache", None)
+    found = False
+    if callable(make):
+        try:
+            found = prefills_one_row(make())
+        except Exception:  # noqa: BLE001 - no caches to make, no batch form to miss
+            found = False
+    try:
+        model._kq_prefills_one_row = found
+    except Exception:  # noqa: S110 - memo stamp; recomputed when the model forbids ad-hoc attrs
+        pass
+    return found
+
+
 def install_pooled_prefill_batch_gate() -> None:
     """Form prompt batches one row at a time on pooling-cache models.
 
@@ -418,7 +461,9 @@ def install_pooled_prefill_batch_gate() -> None:
     measured 130s batched vs 120s serialized).
 
     Same lever the ckpt tier already pulls in spec_engine, applied for a
-    different reason. Idempotent. Kill switch: GMLX_POOLED_PREFILL_B1=0.
+    different reason. The question is :func:`model_prefills_one_row`, so a
+    split model counts the pooled layers on its followers as well.
+    Idempotent. Kill switch: GMLX_POOLED_PREFILL_B1=0.
     """
     import os
 
@@ -434,7 +479,7 @@ def install_pooled_prefill_batch_gate() -> None:
     def _gated_init(self, model, processor, **kwargs):
         _orig_init(self, model, processor, **kwargs)
         try:
-            if model_has_pools(model):
+            if model_prefills_one_row(model):
                 self._kq_short_group_width = 1
                 if self.prefill_batch_size != 1:
                     self.prefill_batch_size = 1
