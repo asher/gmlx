@@ -25,6 +25,7 @@ from mlx.utils import tree_flatten
 
 from gmlx.cluster import coordinator, hop, vision
 from gmlx.cluster import host as host_mod
+from gmlx.cluster.contract import HopWire
 from gmlx.cluster.errors import ClusterRemoteError, Status
 from gmlx.cluster.host import Hosting, SegmentSpec
 from gmlx.cluster.placement import KIND_SPLIT, Placement, Plan, price_for
@@ -199,10 +200,42 @@ def test_the_coordinator_prices_the_mmproj_beside_its_head(tmp_path):
     assert with_vision.costs.weights == plain.costs.weights
     assert with_vision.costs.kv == plain.costs.kv
     # A hop carries the language model's hidden state, as the text
-    # model's does.
-    assert with_vision.costs.hop == plain.costs.hop and plain.costs.hop.each > 0
+    # model's does, and a token's three positions at float32.
+    assert plain.costs.hop.each > 0
+    assert with_vision.costs.hop == HopWire(each=plain.costs.hop.each + 3 * 4)
     # The deepstack layers stay on the coordinator.
     assert with_vision.spec.cuts == (2, 3) and plain.spec.cuts == (1, 2, 3)
+
+
+def test_each_hop_of_a_qwen3_vl_split_carries_per_token_what_its_plan_prices(vl_macs, tmp_path):
+    """An image turn's prefill, then two decode tokens: each hop of the
+    prefill is sent and sends back, per token, what the plan prices for
+    its layers, the hidden state at the activation dtype and the three
+    positions at float32, and nothing per frame. A decode token crosses
+    with one position; the plan prices a decode hop at its round trip
+    alone."""
+    from gmlx.load.dtypes import activation_dtype
+
+    m = vl_macs
+    text, mmproj, kind, least, turn = _qwen3vl(tmp_path)
+    vis = vision.vision_split(text, mmproj)
+    _kind, spec = vision.spec_of(vis)
+    width = vis.config["text_config"]["hidden_size"]
+    assert spec.hop == HopWire(each=width * activation_dtype(kind).size + 3 * 4)
+    entry = m.alpha.acquire(text, Spec(cluster=ModelClusterCfg(cuts=(least,)), mmproj=mmproj))
+    split = entry.split
+    assert split is not None and split.hops
+    turn(m.alpha.loads[-1].model, split.owner.make_cache(), None)
+    for h in split.hops:
+        stage = h.ledger.summary()
+        priced = (spec.hop.sent(h.start, h.end), spec.hop.returned(h.start, h.end))
+        prefill, decode = stage["prefill"], stage["decode"]
+        tokens = prefill["tokens"]["p50"]
+        got = (prefill["bytes_out"]["p50"], prefill["bytes_in"]["p50"])
+        assert tokens > 1 and got == (tokens * priced[0], tokens * priced[1]), (h.start, h.end)
+        assert decode["tokens"]["p50"] == 1
+        one = (priced[0] - 2 * 4, priced[1] - 2 * 4)
+        assert (decode["bytes_out"]["p50"], decode["bytes_in"]["p50"]) == one
 
 
 # In memory, at the language model's boundary.

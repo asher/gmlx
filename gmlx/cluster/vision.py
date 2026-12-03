@@ -30,7 +30,7 @@ import copy
 import json
 import os
 import struct
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 import mlx.core as mx
 
@@ -372,6 +372,12 @@ class _Qwen3VLLoop(LayerLoop):
         cuts = tuple(range(self.min_head_layers, n))
         return ClusterSpec(n_layers=n, cuts=cuts, min_head_layers=self.min_head_layers,
                            carry_roles=(POSITIONS,))
+
+    def carry_wire(self, trunk, wire, value_bytes):
+        # A prefill token's three positions cross each cut as float32, to
+        # the follower and back. A decode token sends one, and the plan
+        # prices a decode hop at its round trip alone.
+        return replace(wire, each=wire.each + 3 * mx.float32.size)
 
     def _refuse(self, kw) -> None:
         if kw.get("mask") is not None:
