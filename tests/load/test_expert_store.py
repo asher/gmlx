@@ -132,8 +132,19 @@ def test_off_registers_nothing_and_reads_the_mapped_stacks():
 @pytest.mark.parametrize("codec", ["q5_0", "iq4_nl", "q8_0", "q4_k"])
 def test_full_store_holds_the_experts_once_and_serves_every_width(
         monkeypatch, codec):
+    # Block by block on the in-place model's own inputs: a model-level
+    # check let the store's rounding of one block move the next block's
+    # input across a near tie of its router.
     want_m = _model(codec)
-    want = {t: _f32(want_m(_x(t))) for t in (1, 2, 5, 8, 12, 40)}
+    want = {}
+    for t in (1, 2, 5, 8, 12, 40):
+        h, per = _x(t), []
+        for b in want_m.layers:
+            y = b(h)
+            mx.eval(y)
+            per.append((h, _f32(y)))
+            h = y
+        want[t] = per
 
     monkeypatch.setenv("GMLX_MOE_EXPERT_STORE", "full")
     m = _model(codec)
@@ -159,11 +170,12 @@ def test_full_store_holds_the_experts_once_and_serves_every_width(
     assert es.held(m) == (nbytes, {id(a) for a in held})
     assert es.STATS["blocks"] == 2 and es.STATS["bytes"] == nbytes
     assert all(b.__dict__["_kq_store_only"] for b in m.layers)
-    for t, w in want.items():
-        got = _f32(m(_x(t)))
-        assert got.shape == w.shape
-        # The store GLU rounds a weight to half before its products.
-        assert np.abs(got - w).max() <= 2e-2 * np.abs(w).max(), t
+    for t, per in want.items():
+        for i, (b, (h, w)) in enumerate(zip(m.layers, per)):
+            got = _f32(b(h))
+            assert got.shape == w.shape
+            # The store GLU rounds a weight to half before its products.
+            assert np.abs(got - w).max() <= 2e-2 * np.abs(w).max(), (t, i)
 
 
 @pytest.mark.parametrize("codec", ["q5_0", "iq4_nl"])
