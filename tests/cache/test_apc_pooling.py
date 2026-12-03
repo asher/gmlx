@@ -537,10 +537,57 @@ def test_prefill_gate_forces_b1_on_pooled(monkeypatch):
 
 
 def test_prefill_gate_leaves_non_pooled_alone(monkeypatch):
+    from gmlx.cache.kv_cache import KVCache
+
     bg = _install_gate_on_fake(monkeypatch)
-    m = SimpleNamespace(make_cache=lambda: [SimpleNamespace(offset=0)])
+    m = SimpleNamespace(make_cache=lambda: [KVCache()])
     g = bg(m, None)
     assert g.prefill_batch_size == DEFAULT_PREFILL_B
+
+
+def _stacks():
+    """Cache stacks as the model families build them."""
+    from gmlx.cache.kv_cache import (ArraysCache, CacheList, KVCache,
+                                     RotatingKVCache)
+    from gmlx.cache.kv_policy import hold_fp16
+    from gmlx.models.granite_switch.model import SwitchRouterCache
+    from gmlx.models.hy_v4.model import HyV4KVCache
+    from gmlx.models.minimax_m3 import MSAKVCache
+    from gmlx.models.qwen4_exp.model import QSAKVCache
+
+    return {
+        "plain": (False, lambda: [KVCache(), KVCache()]),
+        "recurrent": (False, lambda: [ArraysCache(2), KVCache()]),
+        "sliding": (False, lambda: [RotatingKVCache(64), KVCache()]),
+        "router": (False, lambda: [KVCache(), SwitchRouterCache()]),
+        # Falcon-H1: a list of members that all batch.
+        "falcon": (False, lambda: [CacheList(ArraysCache(2), KVCache())]),
+        "msa": (True, lambda: [KVCache(), MSAKVCache()]),
+        "hy4": (True, lambda: [CacheList(HyV4KVCache(), KVCache()),
+                               HyV4KVCache()]),
+        "qsa": (True, lambda: [ArraysCache(2), QSAKVCache(4)]),
+        "pools": (True, lambda: [CacheList(RotatingKVCache(64),
+                                           DS4PoolingCache(4))]),
+        "fp16 hold": (True, lambda: [hold_fp16(KVCache()), KVCache()]),
+        "keep": (True, lambda: [RotatingKVCache(64, keep=4)]),
+    }
+
+
+@pytest.mark.parametrize("name", sorted(_stacks()))
+def test_refuses_prompt_batch_agrees_with_the_batch_constructor(name):
+    """The predicate answers what mlx-vlm's batch constructor does with a
+    two-row prompt batch of the stack: refuse exactly when it raises."""
+    from gmlx._vendor.mlx_vlm.generate import ar
+    from gmlx.cache.apc_pooling import refuses_prompt_batch
+
+    want, make = _stacks()[name]
+    assert refuses_prompt_batch(make()) is want
+    try:
+        ar._make_cache(SimpleNamespace(make_cache=make), [0, 0])
+        raised = False
+    except ValueError:
+        raised = True
+    assert raised is want
 
 
 def test_prefill_gate_kill_switch(monkeypatch):

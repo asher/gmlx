@@ -61,6 +61,10 @@ adhere to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   streamed model, on the coarse command buffer caps `gmlx run` loads on.
 - Hy4-flash serves a request that arrives while another decodes after the
   first finishes, where every request in flight failed.
+- MiniMax-M3, Hy4 and Qwen3.8-Flash-Next serve requests that arrive together,
+  where every request in flight failed with `GMLX_DECODE_BATCH` above 8.
+- Qwen3.8-Flash-Next with the prompt cache on serves requests that arrive
+  together capped at 16 reply tokens, where every request in flight failed.
 - A chat model preload that waits on memory at startup is retried for up to
   ten minutes, where it gave up and loaded on the first request.
 - Non-streamed chat requests with audio of an unknown format get a 400 that
