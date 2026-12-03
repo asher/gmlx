@@ -39,6 +39,7 @@ from gmlx.cache.attention import (
     scaled_dot_product_attention,
 )
 from gmlx.cache.kv_cache import KVCache
+from gmlx.models.f32_router import router_linear, router_logits
 
 
 # llama.cpp clamps the routing weight sum to the smallest normal f16.
@@ -198,7 +199,7 @@ class ValueExperts(nn.Module):
 
     def __call__(self, x: mx.array) -> mx.array:
         inds, weights = _route(
-            self.v_router(x.astype(mx.float32)), self.selection_bias,
+            router_linear(self.v_router, x), self.selection_bias,
             self.top_k, self.scoring_func, self.norm_topk_prob,
             self.routed_scaling_factor, fused=not self.training)
 
@@ -328,7 +329,7 @@ class K2HorizonMoEGate(nn.Module):
             (args.num_experts,), dtype=mx.float32)
 
     def _logits(self, x: mx.array) -> mx.array:
-        return x.astype(mx.float32) @ self.weight.T.astype(mx.float32)
+        return router_logits(x, self.weight, self.training)
 
     def __call__(self, x: mx.array):
         return _route(

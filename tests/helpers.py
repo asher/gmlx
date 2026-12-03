@@ -173,6 +173,53 @@ def batched_gap(monkeypatch, lm, prompts, n, join_at=3):
             for a, b in zip(alone, both)], widest
 
 
+def served_batched_gap(monkeypatch, model, prompts, n, join_at=3):
+    """``batched_gap`` on an owned text model in the loader's types,
+    wrapped as the serve wraps it."""
+    from gmlx.models.vlm_text_only import TextOnlyModel
+    from gmlx.serve.bridge_vlm import _ensure_text_embedding_probe
+
+    wrap = TextOnlyModel(production_dtypes(model))
+    _ensure_text_embedding_probe(wrap, model)
+    return batched_gap(monkeypatch, wrap.language_model, prompts, n, join_at)
+
+
+def gate_rows_match_alone(gate, d, rows=(2, 24, 64), seed=0):
+    """Give a float32 router ``gate`` (``(inds, weights)`` from ``x``)
+    random weights and a selection bias, and check that each of ``rows``
+    bf16 rows picks the experts it picks alone, at the weights it gets
+    alone. A batch's float32 GEMM at TF32 moved them about 1e-5."""
+    import mlx.core as mx
+    import numpy as np
+
+    rng = np.random.default_rng(seed)
+    e = gate.weight.shape[0]
+    gate.weight = mx.array((rng.standard_normal((e, d)) * 0.02)
+                           .astype(np.float32))
+    gate.e_score_correction_bias = mx.array(
+        (rng.standard_normal(e) * 0.05).astype(np.float32))
+    gate.eval()
+    x = mx.array((rng.standard_normal((max(rows), d)) * 0.5)
+                 .astype(np.float32)).astype(mx.bfloat16)
+
+    def run(v):
+        inds, w = gate(v[None])
+        k = inds.shape[-1]
+        inds = np.array(inds).reshape(-1, k)
+        w = np.array(w.astype(mx.float32)).reshape(-1, k)
+        order = np.argsort(inds, axis=-1)
+        return (np.take_along_axis(inds, order, -1),
+                np.take_along_axis(w, order, -1))
+
+    alone = [run(x[i:i + 1]) for i in range(max(rows))]
+    ai = np.concatenate([a[0] for a in alone])
+    aw = np.concatenate([a[1] for a in alone])
+    for t in rows:
+        inds, w = run(x[:t])
+        assert (inds == ai[:t]).all(), t
+        np.testing.assert_allclose(w, aw[:t], rtol=0, atol=1e-6, err_msg=str(t))
+
+
 def bind_stock_checkpoint_methods(batch):
     """Bind the stock PromptProcessingBatch checkpoint predicates to a fake
     batch, so the stock checkpoint store runs against it unchanged. A fake
