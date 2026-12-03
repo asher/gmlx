@@ -283,3 +283,150 @@ def test_a_draft_block_adds_in_its_norms(monkeypatch):
     assert took == [True] * (2 * len(READS))
     monkeypatch.setenv("GMLX_HY4_ADD_NORM", "0")
     np.testing.assert_array_equal(got, block())
+
+
+def _ihc(d):
+    mx.random.seed(5)
+    hc = IndependentHyperConnection(_args(hidden_size=d))
+    hc.fn = mx.random.normal((2 * HC, HC * d)) * 0.02
+    hc.base = mx.random.normal((2 * HC,)) * 0.1
+    hc.scale = mx.random.uniform(0.5, 1.5, (2,))
+    mx.eval(hc.parameters())
+    hc.eval()
+    return hc
+
+
+def _staged_spy(monkeypatch):
+    """Counts the calls of the staged expand kernel that norms y."""
+    calls = []
+    ks = ihc_kernels._staged_kernels
+    real = ks[3]
+    monkeypatch.setattr(ihc_kernels, "_staged_kernels", (
+        *ks[:3], lambda **kw: (calls.append(1), real(**kw))[1]))
+    return calls
+
+
+@pytest.mark.parametrize("dtype", [mx.bfloat16, mx.float16])
+@pytest.mark.parametrize("d,rows", [
+    *((3072, n) for n in (1, 2, 3, 4, 5, 6, 8)),
+    (4096, 1), (1152, 3), (128, 2)])
+def test_the_attention_norm_in_the_expand_gives_the_ops_bits(
+        monkeypatch, dtype, d, rows):
+    # The attention's post_norm in the staged expand's first dispatch:
+    # the streams, the normed collapse and the gates are the bits of the
+    # norm's own dispatch then the expand. The deployed width at a decode
+    # step and each verify width; the widest a norm takes in one
+    # threadgroup; widths whose runs of 128 the two simdgroups split
+    # unevenly, and a width of one run.
+    hc = _ihc(d)
+    calls = _staged_spy(monkeypatch)
+    mx.random.seed(d + rows)
+    resid = (mx.random.normal((1, rows, HC, d)) * 0.5).astype(dtype)
+    a = (mx.random.normal((1, rows, d)) * 3.0).astype(dtype)
+    post = mx.random.uniform(0.1, 2.0, (1, rows, HC))
+    norm = _norm(d, dtype)
+    for eps in (1e-5, 1e-6):
+        pn = _norm(d, dtype, eps)
+        got = hc.expand_pre_norm(a, resid, post, norm, y_norm=pn)
+        want = hc.expand_pre_norm(pn(a), resid, post, norm)
+        mx.eval(*got, *want)
+        for g, w in zip(got, want):
+            assert g.shape == w.shape and g.dtype == w.dtype
+            assert mx.array_equal(g, w).item()
+    assert len(calls) == 2
+
+
+def test_the_attention_norm_sums_the_row_as_mlx_does(monkeypatch):
+    # One summation order off mlx's (lanes reading strided, the simdgroup
+    # sums added in a loop) moves the normed row by an ulp of float32,
+    # which flips a 16-bit rounding of the output on about one seed in
+    # three to seven at 8 rows of 3072: 64 seeds see it.
+    hc = _ihc(3072)
+    calls = _staged_spy(monkeypatch)
+    norm = _norm(3072, mx.float16)
+    for seed in range(64):
+        mx.random.seed(seed)
+        resid = (mx.random.normal((1, 8, HC, 3072)) * 0.5).astype(mx.float16)
+        a = (mx.random.normal((1, 8, 3072)) * 3.0).astype(mx.float16)
+        post = mx.random.uniform(0.1, 2.0, (1, 8, HC))
+        pn = _norm(3072, mx.float16, 1e-6)
+        got = hc.expand_pre_norm(a, resid, post, norm, y_norm=pn)
+        want = hc.expand_pre_norm(pn(a), resid, post, norm)
+        for g, w in zip(got, want):
+            assert mx.array_equal(g, w).item(), seed
+    assert len(calls) == 64
+
+
+def test_the_attention_norm_takes_its_dispatch_off_its_terms(monkeypatch):
+    # The switch, the iHC fuse switch, more rows than the staged form
+    # takes, a width the staged form does not tile, a float32 weight, a
+    # training norm: the norm's own dispatch, the same bits.
+    calls = _staged_spy(monkeypatch)
+
+    def check(d, rows, pn_dtype=mx.bfloat16, train=False):
+        hc = _ihc(d)
+        resid = (mx.random.normal((1, rows, HC, d)) * 0.5).astype(
+            mx.bfloat16)
+        a = mx.random.normal((1, rows, d)).astype(mx.bfloat16)
+        post = mx.random.uniform(0.1, 2.0, (1, rows, HC))
+        norm, pn = _norm(d, mx.bfloat16), _norm(d, pn_dtype)
+        if train:
+            pn.train()
+        got = hc.expand_pre_norm(a, resid, post, norm, y_norm=pn)
+        want = hc.expand_pre_norm(pn(a), resid, post, norm)
+        for g, w in zip(got, want):
+            assert g.dtype == w.dtype and mx.array_equal(g, w).item()
+
+    check(512, 2)
+    assert len(calls) == 1
+    for env in ("GMLX_HY4_POST_NORM_FOLD", "GMLX_HY4_IHC_FUSE"):
+        monkeypatch.setenv(env, "0")
+        check(512, 2)
+        monkeypatch.delenv(env)
+    check(512, 9)
+    check(64, 2)
+    check(512, 2, pn_dtype=mx.float32)
+    check(512, 2, train=True)
+    assert len(calls) == 1
+
+
+def test_a_decode_step_norms_the_attention_in_the_expand(monkeypatch):
+    # Each layer's post_norm leaves its own dispatch at a decode step and
+    # a verify block; a prefill chunk keeps it. The logits keep their bits.
+    # The records tests' model at a width the staged iHC form tiles.
+    import dataclasses
+
+    import test_hy_v4_flash_records as rec
+
+    args = rec._args
+    monkeypatch.setattr(rec, "_args", lambda: dataclasses.replace(
+        args(), hidden_size=128))
+    model = rec._model()
+    ids = [int(v) for v in np.random.default_rng(8).integers(0, VOCAB - 1,
+                                                              16)]
+    post_norms = {id(layer.self_attn.post_norm)
+                  for layer in model.model.layers}
+    normed = []
+    real = nn.RMSNorm.__call__
+    monkeypatch.setattr(nn.RMSNorm, "__call__", lambda self, x: (
+        normed.append(id(self) in post_norms), real(self, x))[1])
+    calls = _staged_spy(monkeypatch)
+
+    def run():
+        cache = model.make_cache()
+        outs = [model(mx.array([ids[:12]]), cache)]
+        outs.append(model(mx.array([ids[12:13]]), cache))
+        outs.append(model(mx.array([ids[13:16]]), cache))
+        mx.eval(outs)
+        return [np.array(o.astype(mx.float32)) for o in outs]
+
+    n = len(model.model.layers)
+    got = run()
+    assert sum(normed) == n and len(calls) == 2 * n
+    normed.clear()
+    monkeypatch.setenv("GMLX_HY4_POST_NORM_FOLD", "0")
+    want = run()
+    assert sum(normed) == 3 * n and len(calls) == 2 * n
+    for g, w in zip(got, want):
+        assert np.isfinite(g).all()
+        np.testing.assert_array_equal(g, w)
