@@ -71,6 +71,22 @@ def _lm_config(model):
     return text if text is not None else cfg
 
 
+def _attention_types(c, layers):
+    """Per config layer, its attention type: ``layer_types``, or else the
+    list a Gemma config derives from ``sliding_window_pattern`` (every
+    pattern-th layer ``full_attention``, the rest ``sliding_attention``).
+    None when the config gives neither. The layer windows and the layer
+    sizes both read it, so a config of either form prices alike."""
+    types = _get(c, "layer_types")
+    if isinstance(types, (list, tuple)) and len(types) == layers:
+        return [str(t) for t in types]
+    pattern = _get(c, "sliding_window_pattern")
+    if isinstance(pattern, int) and pattern > 0:
+        return ["full_attention" if (i + 1) % pattern == 0 else "sliding_attention"
+                for i in range(layers)]
+    return None
+
+
 def _layer_windows(c, layers):
     """Per-layer sliding window from the config, None where a layer keeps
     full attention."""
@@ -78,14 +94,10 @@ def _layer_windows(c, layers):
     window = window if isinstance(window, int) and window > 0 else None
     if window is None:
         return [None] * layers
-    types = _get(c, "layer_types")
-    if isinstance(types, (list, tuple)) and len(types) == layers:
-        return [window if "sliding" in str(t) else None for t in types]
-    pattern = _get(c, "sliding_window_pattern")
-    if isinstance(pattern, int) and pattern > 0:
-        return [None if (i + 1) % pattern == 0 else window
-                for i in range(layers)]
-    return [window] * layers
+    types = _attention_types(c, layers)
+    if types is None:
+        return [window] * layers
+    return [window if "sliding" in t else None for t in types]
 
 
 class FixedRows(int):
@@ -302,12 +314,12 @@ def _layer_kv_elems(c, layers):
     """Per config layer, the K and V elements one token adds, for a family
     that sizes its full-attention layers apart: gemma4 runs them at
     ``global_head_dim``, with ``num_global_key_value_heads`` under
-    ``attention_k_eq_v``, and DiffusionGemma always at both. None when
-    every layer has one size."""
+    ``attention_k_eq_v``, and DiffusionGemma always at both. The layer
+    types are :func:`_attention_types`, as the windows read them. None
+    when every layer has one size."""
     wide_dim = _get(c, "global_head_dim")
-    types = _get(c, "layer_types")
-    if not (isinstance(wide_dim, int) and wide_dim > 0
-            and isinstance(types, (list, tuple)) and len(types) == layers):
+    types = _attention_types(c, layers)
+    if not (isinstance(wide_dim, int) and wide_dim > 0 and types is not None):
         return None
     heads = _get(c, "num_key_value_heads") or _get(c, "num_attention_heads")
     dim = _get(c, "head_dim")

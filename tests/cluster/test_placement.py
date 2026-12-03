@@ -156,28 +156,51 @@ def test_a_nemotron_h_plan_charges_each_segment_for_the_cache_layers_it_holds():
     assert [p.kv_bytes for p in plan.placements] == [3000, 12000]
 
 
-def test_a_gemma4_plan_charges_no_kv_to_its_kv_shared_layers():
-    """Gemma 4's last two layers read the KV of earlier layers and make no
-    cache, and the adapter runs them in the last segment. The pricing
-    gives the four layers that make one an entry each, and the plan
-    charges those to layers 0 to 3 and none to layers 4 and 5, as many
-    as the adapter makes for each."""
+@pytest.mark.parametrize("layout", ["pattern", "layer_types"])
+def test_a_gemma4_plan_prices_each_layer_at_the_cache_it_makes(layout):
+    """Gemma 4's full-attention layers hold wider keys (global_head_dim)
+    and no window, and its last two layers read the KV of earlier layers
+    and make no cache; the adapter runs those in the last segment. A
+    config that lists layer_types and one that gives only the
+    sliding_window_pattern they come from price alike: the plan charges
+    layers 0 to 3 one entry each, at the window and the bytes per token
+    of the cache the model fills for that layer, and none to layers 4
+    and 5."""
     from types import SimpleNamespace
 
+    import mlx.core as mx
     from tiny_families import CONFIGS, build
 
+    from gmlx.cache import kv_cache
     from gmlx.cluster import contract
-    from gmlx.serve.mem_preflight import _lm_config, config_geometry
+    from gmlx.serve.mem_preflight import _lm_config, config_geometry, kv_layer_costs
 
     cfg = dict(CONFIGS["gemma4_text"])
-    assert len(config_geometry(_lm_config(SimpleNamespace(config=cfg)))) == 4
-    entries = [(None, 1.0), (None, 2.0), (None, 4.0), (None, 8.0)]
-    per, spread = placement._per_layer_kv(cfg, entries, 6)
-    assert per == (((None, 1.0),), ((None, 2.0),), ((None, 4.0),), ((None, 8.0),), (), ())
+    if layout == "layer_types":
+        p = cfg["sliding_window_pattern"]
+        cfg["layer_types"] = ["full_attention" if (i + 1) % p == 0 else "sliding_attention"
+                              for i in range(cfg["num_hidden_layers"])]
+    else:
+        assert "layer_types" not in cfg
+    model = SimpleNamespace(config=cfg)
+    costs = kv_layer_costs(model, geometry=config_geometry(_lm_config(model)))
+    per, spread = placement._per_layer_kv(cfg, costs, 6)
     assert spread == ()
+    assert [len(p) for p in per] == [1, 1, 1, 1, 0, 0]
+    ref = build("gemma4_text")
     adapter = contract.adapter_for("gemma4_text")
-    trunk = adapter.trunk_of(build("gemma4_text"))
+    trunk = adapter.trunk_of(ref)
     assert [adapter.cache_count(trunk, i, i + 1) for i in range(6)] == [1, 1, 1, 1, 0, 0]
+    caches = kv_cache.make_prompt_cache(ref)
+    mx.eval(ref(mx.array([[5, 9, 30, 41, 7, 60, 12]]), cache=caches))
+    made = []
+    for c in caches:
+        k, v = c.state[0], c.state[1]
+        # (window, bytes per token at fp16, as the pricing counts them)
+        made.append((getattr(c, "max_size", None),
+                     2 * (k.shape[1] * k.shape[3] + v.shape[1] * v.shape[3])))
+    assert made[2] == (None, 2 * made[0][1])
+    assert [e for (e,) in per[:4]] == made
 
 
 # Pins, profiles and determinism.
