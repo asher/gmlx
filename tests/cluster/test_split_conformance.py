@@ -95,7 +95,9 @@ def split_env(nodes, make_node, monkeypatch):
         n = adapter.spec(adapter.trunk_of(ref)).n_layers
         bounds = list(zip(cuts, cuts[1:] + (n,)))
 
-        def spec(path, identity, start, end, kv):
+        def spec(path, identity, start, end, kv, *, vlm=None, rope=None):
+            assert vlm is None and rope is None
+
             def load(s):
                 t = _as(copy(ref, fam), dt)
                 adapter.prune(t, Segment(start, end, n))

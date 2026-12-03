@@ -18,7 +18,7 @@ import types
 import pytest
 
 import gmlx
-from gmlx.cluster import cli, discovery, identity, link, listener, pairing
+from gmlx.cluster import cli, discovery, identity, link, listener, localnet, pairing
 from gmlx.cluster import protocol as P
 from gmlx.cluster.errors import ClusterProtocolError, ClusterRemoteError, Status
 from gmlx.cluster.link import pair_with
@@ -748,6 +748,7 @@ def test_a_link_local_peer_that_never_answers_gets_the_local_network_hint(
     port = silent.getsockname()[1]
     monkeypatch.setattr(link, "CONTROL_TIMEOUT_S", 1.0)
     monkeypatch.setattr(cli, "_link_local", lambda host: link_local)
+    monkeypatch.setattr(localnet, "holder", lambda pid=None: localnet.Holder(app="iTerm2"))
     a.home.add_peer(pairing.PeerRecord(node_id="b" * 32, name="beta", key="00" * 32,
                                        host="127.0.0.1", port=port))
     _as(monkeypatch, a)
@@ -759,7 +760,7 @@ def test_a_link_local_peer_that_never_answers_gets_the_local_network_hint(
         out = capsys.readouterr().out.splitlines()
     finally:
         silent.close()
-    hint = [cli.LOCAL_NETWORK_HINT] if link_local else []
+    hint = [localnet.hint(localnet.Holder(app="iTerm2"))] if link_local else []
     assert err[0] == (f"error: pairing with 127.0.0.1:{port} failed: 127.0.0.1:{port}: "
                       "HELLO: no reply in 1 s")
     assert err[1:] == hint

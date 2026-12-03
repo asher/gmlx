@@ -3,8 +3,9 @@
 A venv interpreter resolves to the framework Python.app stub, so backgrounded
 processes show up as "Python" in ps / Activity Monitor, and the menu bar's
 notification-permission prompt is attributed to "Python" too. The fix is a
-copy (not a symlink - execve resolves symlinks before setting the kernel proc
-name) of the ~50 KB interpreter stub under a `gmlx` filename. Framework
+copy of the ~50 KB interpreter stub under a `gmlx` filename, and not a
+symlink, since execve resolves symlinks before it sets the kernel's process
+name. Framework
 builds (Homebrew, python.org) link their runtime by absolute path so the copy
 runs from anywhere; python-build-standalone builds (uv-managed pythons) link
 `@executable_path/../lib/libpythonX.Y.dylib`, which :func:`_copy_stub`
@@ -16,33 +17,71 @@ so it never leaks to grandchildren (MCP tool servers, launchd agents, ...).
 
 The menu bar additionally runs from a minimal app bundle: notification
 attribution follows NSBundle.mainBundle of the running executable, so a bare
-renamed stub still reports the interpreter's bundle. The bundle is re-signed
-ad-hoc best-effort; every helper degrades to ``None`` (caller falls back to
-``sys.executable``) rather than raising into the serve path.
+renamed stub still reports the interpreter's bundle. The bundle, with the
+launchd agents' trampoline in it, is signed ad hoc, best effort, in a
+staging copy whose signed files are then renamed into place; where
+codesign is missing or fails, it runs the stub as copied, under the stub's
+own signature, and a stamp keeps later launches from signing again until
+codesign or the stub changes or the service is installed again. Every
+helper degrades to ``None`` (caller falls back to ``sys.executable``)
+rather than raising into the serve path.
 
 TCC (microphone, notifications) keys its grants to the binary's code
 signature, and an ad-hoc signature is a per-binary hash: rewriting the copy
 on every launch would silently revoke the user's grants on every restart.
-Hence the sidecar stamp in :func:`_copy_stub` - the copy is only rewritten
-when the source stub itself changed (interpreter upgrade), which necessarily
-re-prompts.
+Hence the sidecar stamp in :func:`_copy_stub`, by which the copy is rewritten
+only when the source stub itself changed (an interpreter upgrade, which has
+to prompt again), and the bundle's signature stamp in :func:`menubar_bundle`,
+which signs again only when the Info.plist, the executable or the
+trampoline changed. Only the service install writes the trampoline
+(:func:`agent_trampoline`), so the menu bar raised from another venv
+leaves it and the signature as they are.
 """
 from __future__ import annotations
 
 import contextlib
 import contextvars
+import hashlib
+import logging
 import os
+import shutil
+import struct
 import subprocess
 import sys
 import tempfile
+import time
+import uuid
 from pathlib import Path
+
+_log = logging.getLogger(__name__)
 
 PROC_NAME = "gmlx"
 BUNDLE_ID = "org.gmlx.commands.menubar"
+# The cluster's Bonjour service type, as gmlx.cluster.discovery.SERVICE
+# has it; the cluster package is not imported for the menu bar's plist.
+SERVICE = "_gmlx._tcp"
 # The system's codesign, not the first one on PATH. A folder on PATH can
 # lie in a share that a container client writes, and launch signs the
 # menu bar bundle when it starts a server.
 _CODESIGN = "/usr/bin/codesign"
+# Seconds one codesign call may take; one that takes longer is a signing
+# failure, so a codesign that does not return never holds the launch.
+_CODESIGN_TIMEOUT = 60
+# A failed signing is tried again this long after it, as after a change:
+# a failure that passes (codesign killed or busy, a copy that did not run
+# once) heals within a day, and one that stays costs one try a day.
+_RETRY_S = 24 * 3600
+# A staging bundle older than this was left by a launch killed while it
+# signed (four codesign calls at most), and the next signing removes it.
+_STAGE_STALE_S = 600
+# The namespace of the bundle executable's own LC_UUID. The copied stub
+# would otherwise share the interpreter's, and macOS's Local Network
+# privacy tells programs apart by it (Apple TN3179). Fixed, so the UUID
+# stays the same across copies and releases.
+_UUID_NS = uuid.UUID("5d7a1f5e-3c2b-5e0a-9a41-6b0f6c7d8e21")
+_LC_UUID = 0x1B
+# Whether a bundle that did not verify after signing was logged.
+_VERIFY_LOGGED = False
 
 _INFO_PLIST = f"""<?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -58,6 +97,10 @@ _INFO_PLIST = f"""<?xml version="1.0" encoding="UTF-8"?>
   <key>LSUIElement</key><true/>
   <key>NSMicrophoneUsageDescription</key>
   <string>Voice chat listens for the wake word and your questions.</string>
+  <key>NSLocalNetworkUsageDescription</key>
+  <string>gmlx connects to the Macs you pair with it to run a model across them.</string>
+  <key>NSBonjourServices</key>
+  <array><string>{SERVICE}</string></array>
 </dict>
 </plist>
 """
@@ -296,30 +339,272 @@ def named_python() -> str | None:
         return None
 
 
+def _macho_uuids(data) -> list[tuple[int, int, int]]:
+    """``(offset, cputype, cpusubtype)`` of the LC_UUID of each slice of the
+    Mach-O image ``data``, thin or universal; empty for what is no
+    Mach-O."""
+    out = []
+    magic = struct.unpack_from(">I", data, 0)[0] if len(data) >= 8 else 0
+    if magic in (0xCAFEBABE, 0xCAFEBABF):
+        n = struct.unpack_from(">I", data, 4)[0]
+        wide = magic == 0xCAFEBABF
+        size = 32 if wide else 20
+        bases = [struct.unpack_from(">Q" if wide else ">I", data, 8 + k * size + 8)[0]
+                 for k in range(min(n, 64)) if 8 + (k + 1) * size <= len(data)]
+    else:
+        bases = [0]
+    for base in bases:
+        if base + 32 > len(data):
+            continue
+        head = struct.unpack_from("<I", data, base)[0]
+        if head not in (0xFEEDFACF, 0xFEEDFACE):
+            continue
+        cpu, sub, _kind, ncmds, _size = struct.unpack_from("<iiIII", data, base + 4)
+        at = base + (32 if head == 0xFEEDFACF else 28)
+        for _ in range(ncmds):
+            if at + 8 > len(data):
+                break
+            cmd, cmdsize = struct.unpack_from("<II", data, at)
+            if cmd == _LC_UUID and cmdsize >= 24 and at + 24 <= len(data):
+                out.append((at + 8, cpu, sub))
+                break
+            if cmdsize < 8:
+                break
+            at += cmdsize
+    return out
+
+
+def own_uuid(cputype: int, cpusubtype: int) -> uuid.UUID:
+    """The LC_UUID the bundle executable's slice of that CPU takes."""
+    return uuid.uuid5(_UUID_NS, f"{BUNDLE_ID} {cputype} {cpusubtype}")
+
+
+def _set_own_uuid(exe: Path) -> bool:
+    """Give each slice of ``exe`` its own LC_UUID (:func:`own_uuid`).
+    Returns True when the file was rewritten."""
+    data = bytearray(exe.read_bytes())
+    changed = False
+    for at, cpu, sub in _macho_uuids(data):
+        want = own_uuid(cpu, sub).bytes
+        if bytes(data[at:at + 16]) != want:
+            data[at:at + 16] = want
+            changed = True
+    if changed:
+        _atomic_write(exe, bytes(data), mode=0o755)
+    return changed
+
+
+def _sign_bundle(exe: Path, scripts: list[Path]) -> str | None:
+    """Sign each trampoline in ``scripts``, and then the bundle of ``exe``
+    ad hoc under the bundle id, so the bundle's seal holds its trampoline
+    as signed, and check that it verifies. Each call has
+    :data:`_CODESIGN_TIMEOUT` seconds. Returns None once it verifies, else
+    why not."""
+    try:
+        # codesign seals the bundle's MacOS/ siblings as nested code, which
+        # must be signed first. A script's signature lives in its xattrs,
+        # so this never touches the exe's TCC-keyed CDHash.
+        for argv in [[_CODESIGN, "-s", "-", "-f", str(s)] for s in scripts] + [
+                [_CODESIGN, "-s", "-", "-f", "--identifier", BUNDLE_ID, str(exe)]]:
+            subprocess.run(argv, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                           timeout=_CODESIGN_TIMEOUT, check=False)
+        done = subprocess.run([_CODESIGN, "--verify", str(exe)], capture_output=True,
+                              text=True, timeout=_CODESIGN_TIMEOUT, check=False)
+    except FileNotFoundError:
+        return f"{_CODESIGN} is missing"
+    except subprocess.TimeoutExpired:
+        return f"{_CODESIGN} did not finish in {_CODESIGN_TIMEOUT} s"
+    except Exception as e:  # noqa: BLE001 - signing is best effort, never a failure
+        return str(e)
+    if done.returncode == 0:
+        return None
+    why = " ".join((done.stderr or done.stdout or "").split()) or "no reason given"
+    return f"it does not verify after signing ({why})"
+
+
+def _gmlx_version() -> str:
+    try:
+        import gmlx
+
+        return str(gmlx.__version__)
+    except Exception:  # noqa: BLE001 - no version, no change seen
+        return "unknown"
+
+
+def _codesign_id() -> str:
+    """Which codesign signs. A new one, as a macOS update brings, is tried
+    on a bundle that the last one did not sign."""
+    try:
+        st = os.stat(_CODESIGN)
+    except OSError:
+        return f"{_CODESIGN} missing"
+    return f"{_CODESIGN} {st.st_ino} {st.st_size} {st.st_mtime_ns}"
+
+
+def _sign_in_stage(exe: Path, script: bytes | None) -> str | None:
+    """Build the bundle of ``exe`` again in a staging folder beside it,
+    from the stub, the plist and the trampoline ``script`` when there is
+    one; give its executable its own LC_UUID; sign it; and rename its seal
+    and then its executable into the bundle. The patch breaks the stub's
+    own signature, and macOS kills a patched executable that awaits its
+    signature at exec, so the live path holds only the stub as copied or
+    the signed copy. The bundle's own trampoline is signed in place, as
+    the same text signs the same, and its text is never written here: a
+    service install that writes a new one while this signs keeps it, and
+    the next launch signs the bundle again. Returns None once signed, else
+    why not."""
+    contents = exe.parent.parent
+    base = contents.parent.parent
+    now = time.time()
+    for old in base.glob(f"{PROC_NAME}.app.stage.*"):
+        with contextlib.suppress(OSError):
+            if now - old.stat().st_mtime > _STAGE_STALE_S:
+                shutil.rmtree(old, ignore_errors=True)
+    stage = Path(tempfile.mkdtemp(dir=str(base), prefix=f"{PROC_NAME}.app.stage."))
+    try:
+        staged = stage / contents.parent.name / "Contents"
+        bin_ = staged / "MacOS" / exe.name
+        bin_.parent.mkdir(parents=True)
+        (staged / "Info.plist").write_text(_INFO_PLIST)
+        src = _stub_path()
+        shutil.copyfile(src, bin_)
+        bin_.chmod(0o755)
+        _link_runtime_lib(bin_, src)
+        tramp = None
+        if script is not None:
+            tramp = bin_.parent / f"{PROC_NAME}-agent"
+            tramp.write_bytes(script)
+            tramp.chmod(0o755)
+        _set_own_uuid(bin_)
+        why = _sign_bundle(bin_, [tramp, exe.parent / tramp.name] if tramp else [])
+        if why is not None:
+            return why
+        # The seal goes first: the stub as copied runs under its own
+        # signature whatever seal sits beside it.
+        seal = staged / "_CodeSignature"
+        if seal.is_dir():
+            (contents / "_CodeSignature").mkdir(exist_ok=True)
+            for f in seal.iterdir():
+                os.replace(f, contents / "_CodeSignature" / f.name)
+        os.replace(bin_, exe)
+        return None
+    finally:
+        shutil.rmtree(stage, ignore_errors=True)
+
+
+def _runs(exe: Path) -> bool:
+    """Whether ``exe`` starts and exits 0 on an empty program, as a child
+    with :func:`child_env`."""
+    try:
+        done = subprocess.run([str(exe), "-c", ""], env=child_env(), stdin=subprocess.DEVNULL,
+                              stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                              timeout=60, check=False)
+    except (OSError, subprocess.SubprocessError):
+        return False
+    return done.returncode == 0
+
+
+def _trampoline_body(exe: str) -> str:
+    """The sh script of :func:`agent_trampoline` for the bundle binary
+    ``exe``, with this venv's interpreter as the fallback."""
+    py = stable_executable()
+    return ('#!/bin/sh\n'
+            f'BIN="{exe}"\n'
+            f'PY="{py}"\n'
+            'export PYTHONEXECUTABLE="$PY"\n'
+            'if "$BIN" -c "" 2>/dev/null; then\n'
+            '    export GMLX_LAUNCHD_REEXEC=1\n'
+            '    exec "$BIN" -P -m gmlx "$@"\n'
+            'fi\n'
+            'exec "$PY" -P -m gmlx "$@"\n')
+
+
+def _bundle_exe() -> Path:
+    return _app_dir() / f"{PROC_NAME}.app" / "Contents" / "MacOS" / PROC_NAME
+
+
 def menubar_bundle() -> str | None:
     """Executable path inside a minimal gmlx.app bundle (so notification
-    prompts read "gmlx"), or None. Spawn with :func:`child_env`."""
+    prompts read "gmlx"), or None. Spawn with :func:`child_env`.
+
+    The bundle is signed again whenever its Info.plist, executable or
+    trampoline changed since its last signature, by a stamp beside the
+    bundle: the signature binds all three, so a bundle where one changed
+    alone would not verify. It seals the trampoline on disk as it is,
+    and writes none (:func:`agent_trampoline` does). A new signature has
+    a new CDHash, so the TCC grants keyed to it are asked for once more.
+
+    The executable takes its own LC_UUID in a staging copy that is signed
+    and then renamed into place (:func:`_sign_in_stage`). Where codesign
+    is missing or fails, the executable is the stub as copied, under its
+    own signature, with one line; when that copy does not run either,
+    this gives None, and the caller runs python. A stamp beside the
+    bundle records the failure, and later launches take its outcome
+    without signing until codesign, gmlx, the stub, the plist or the
+    trampoline changes, the service is installed again, or the stamp's
+    age, past or ahead of the clock, reaches _RETRY_S."""
+    global _VERIFY_LOGGED
+
     if sys.platform != "darwin":
         return None
     try:
-        base = _app_dir()
-        contents = base / f"{PROC_NAME}.app" / "Contents"
+        exe = _bundle_exe()
+        contents = exe.parent.parent
+        base = contents.parent.parent
         plist = contents / "Info.plist"
         if not plist.exists() or plist.read_text() != _INFO_PLIST:
             # Atomic write: an interrupted write must not leave a truncated
             # Info.plist for a later launch to read.
             _atomic_write(plist, _INFO_PLIST, mode=0o644)
-        exe = contents / "MacOS" / PROC_NAME
-        # Stamp outside the bundle: codesign seals the bundle's subcomponents
-        # and refuses to sign with a foreign file in Contents/MacOS.
-        if _copy_stub(exe, stamp=base / f"{PROC_NAME}.app.src"):
-            # Ad-hoc signature matching the bundle id; attribution still works
-            # unsigned on current macOS, so failure is fine.
-            subprocess.run(
-                [_CODESIGN, "-s", "-", "-f", "--identifier", BUNDLE_ID,
-                 str(exe)],
-                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                check=False)
+        # Stamps outside the bundle: codesign seals the bundle's
+        # subcomponents and refuses to sign with a foreign file in
+        # Contents/MacOS.
+        src = base / f"{PROC_NAME}.app.src"
+        signed = base / f"{PROC_NAME}.app.signed"
+        unsigned = base / f"{PROC_NAME}.app.unsigned"
+        copied = _copy_stub(exe, stamp=src)
+        try:
+            script = (exe.parent / f"{PROC_NAME}-agent").read_bytes()
+        except FileNotFoundError:
+            script = None
+        tramp = hashlib.sha256(script).hexdigest() if script is not None else "none"
+        want = (hashlib.sha256(_INFO_PLIST.encode()).hexdigest() + " "
+                + (src.read_text() if src.exists() else "") + " " + tramp)
+        try:
+            same = signed.read_text() == want
+        except OSError:
+            same = False
+        if copied or not same:
+            key = f"{want} {_codesign_id()} {_gmlx_version()}"
+            try:
+                last = unsigned.read_text().split("\n", 2)
+                # A stamp dated ahead, from a clock set back, ages from now too.
+                fresh = abs(time.time() - unsigned.stat().st_mtime) < _RETRY_S
+            except OSError:
+                last, fresh = [], False
+            if len(last) == 3 and last[0] == key and fresh:
+                runs, why = last[1] == "runs", last[2]
+            else:
+                why = _sign_in_stage(exe, script)
+                if why is None:
+                    unsigned.unlink(missing_ok=True)
+                    _atomic_write(signed, want)
+                else:
+                    signed.unlink(missing_ok=True)
+                    if not copied:
+                        # A copy signed before, under the plist or the
+                        # trampoline it had then.
+                        _atomic_write(exe, Path(_stub_path()).read_bytes(), mode=0o755)
+                    runs = _runs(exe)
+                    _atomic_write(unsigned, f"{key}\n{'runs' if runs else 'fails'}\n{why}")
+            if why is not None:
+                if not _VERIFY_LOGGED:
+                    _VERIFY_LOGGED = True
+                    _log.warning("the %s.app bundle is not signed: %s; it runs the "
+                                 "interpreter as copied, and macOS may not name gmlx in "
+                                 "its prompts", PROC_NAME, why)
+                if not runs:
+                    return None
         _retire_cache_bundle()
         return str(exe)
     except OSError:
@@ -328,8 +613,10 @@ def menubar_bundle() -> str | None:
 
 def agent_trampoline() -> str | None:
     """A signed sh trampoline inside gmlx.app that execs the bundle binary
-    with the plist's arguments - launchd agents point their ProgramArguments
-    here, or None (non-macOS / failure). Two attribution systems key on two
+    with the plist's arguments, which launchd agents name in their
+    ProgramArguments; None on other systems or on a failure. It is
+    written into the bundle, which :func:`menubar_bundle` then signs, so
+    the bundle's one seal holds it. Two attribution systems key on two
     different things, and the trampoline is what satisfies both:
 
     - Login Items (BTM) names an agent after the plist's executable. The
@@ -339,7 +626,7 @@ def agent_trampoline() -> str | None:
       platform binary and passes through; whatever comes next is what the
       microphone/Accessibility prompts name forever (exec'ing the bundle
       binary afterwards is too late). So the script must exec the bundle
-      binary directly, not the venv python - a python in the middle makes
+      binary directly, not the venv python: a python in the middle makes
       every prompt say "python3.12".
 
     The stale-copy hazard (interpreter swap -> dyld abort -> KeepAlive
@@ -347,44 +634,37 @@ def agent_trampoline() -> str | None:
     the script falls back to the venv python, which boots attributed as
     python for that one session while its entry point refreshes the bundle
     for the next launch (procname.launchd_reexec). The happy path sets the
-    reexec guard itself - it is already running the right binary."""
-    exe = menubar_bundle()
-    if exe is None:
+    reexec guard itself - it is already running the right binary.
+
+    Only the service install calls this, so only it and its reinstall
+    write the trampoline; the menu bar raised from another venv calls
+    :func:`menubar_bundle` alone, which seals the trampoline as it is."""
+    if sys.platform != "darwin":
         return None
     try:
-        script = Path(exe).parent / f"{PROC_NAME}-agent"
-        py = stable_executable()
-        body = ('#!/bin/sh\n'
-                f'BIN="{exe}"\n'
-                f'PY="{py}"\n'
-                'export PYTHONEXECUTABLE="$PY"\n'
-                'if "$BIN" -c "" 2>/dev/null; then\n'
-                '    export GMLX_LAUNCHD_REEXEC=1\n'
-                '    exec "$BIN" -P -m gmlx "$@"\n'
-                'fi\n'
-                'exec "$PY" -P -m gmlx "$@"\n')
+        exe = _bundle_exe()
+        script = exe.parent / f"{PROC_NAME}-agent"
+        body = _trampoline_body(str(exe))
         try:
-            if script.read_text() == body:
-                return str(script)
+            same = script.read_text() == body
         except OSError:
-            pass
-        _atomic_write(script, body, mode=0o755)
-        # The bundle exe's codesign treats MacOS/ siblings as subcomponents
-        # and requires them signed; a script signature lives in xattrs, so
-        # this never touches the exe's TCC-keyed CDHash.
-        subprocess.run([_CODESIGN, "-s", "-", "-f", str(script)],
-                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
-                       check=False)
-        return str(script)
+            same = False
+        if not same:
+            _atomic_write(script, body, mode=0o755)
     except OSError:
         return None
+    # An install tries to sign again where an earlier launch could not.
+    with contextlib.suppress(OSError):
+        (_app_dir() / f"{PROC_NAME}.app.unsigned").unlink(missing_ok=True)
+    if menubar_bundle() is None:
+        return None
+    return str(script) if script.is_file() else None
 
 
 def _retire_cache_bundle() -> None:
     """Remove the pre-relocation bundle from the cache dir (best-effort) so
     stale launch paths die cleanly instead of running old copies; TCC keys
     on the bundle id + CDHash, so grants follow the relocated bundle."""
-    import shutil
     old = _proc_dir() / f"{PROC_NAME}.app"
     if old.exists():
         shutil.rmtree(old, ignore_errors=True)

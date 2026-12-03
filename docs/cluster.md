@@ -55,10 +55,21 @@ and for each paired Mac whether it answers, with its chip, RAM, gmlx
 version and the round trip over the cable. A paired Mac answers only while
 a gmlx process there holds the cluster port.
 
+macOS asks once whether the app that runs gmlx may reach the local
+network, and holds the cable's traffic back until it is allowed. The app
+is the terminal app a command runs in, such as iTerm2, and gmlx for the
+server of `gmlx service`. `gmlx cluster pair` makes macOS ask as the
+pairing starts, so the prompt shows then rather than at a split's first
+request; a pairing that fails stays up a few seconds so the prompt can
+show. `gmlx doctor` names the app that holds the permission. The release
+that adds the cluster signs the menu bar app again, so macOS asks once
+more for the microphone and notification permissions it gave it.
+
 When a Mac takes the connection over a link-local address, such as the
-Thunderbolt Bridge's, and never answers, `pair` and `status` add a hint:
-macOS Local Network permission may be off for the app that runs gmlx.
-Turn it on in System Settings, Privacy and Security, Local Network.
+Thunderbolt Bridge's, and never answers, `pair` and `status` add a hint
+naming that app, and `pair` adds it when it finds no Mac waiting to
+pair. Turn the permission on in System Settings, Privacy and Security,
+Local Network.
 
 Launchd daemons, programs run as root, and tools run from Terminal or
 over SSH need no Local Network permission. An app or a login item, such
@@ -170,6 +181,58 @@ costs its hop more, most of all on prompts, whose hidden states are
 large. `transport` under a Mac's name in `cluster.peers` sets how this
 Mac reaches it ([config](config.md#clusterpeers)).
 
+## Copy a model to another Mac
+
+Each Mac reads its own copy of the GGUF. `gmlx cluster push` copies one
+over the cable to a paired Mac whose gmlx server is running:
+
+```sh
+gmlx cluster push big --to studio
+gmlx cluster push Big-Model-Q4_K_M-00001-of-00003.gguf --to studio
+gmlx cluster push big --to studio --verify-only
+```
+
+The file keeps its name and goes into the other Mac's
+[`push_dir`](config.md#clusterpush_dir), by default its first
+`model_dirs` folder. A split GGUF sends every shard. The other Mac
+writes nothing outside that folder and refuses a name with a folder in
+it or one that is not a `.gguf`. Before it takes a byte, it checks that
+its disk holds the file, what the other pushes to that disk have still
+to send, and [`push_reserve_gb`](config.md#clusterpush_reserve_gb) more,
+and refuses with the numbers when it does not.
+
+The data lands in `NAME.part`, with `NAME.part.json` beside it recording
+how much reached the disk and a CRC-32 of each 64 MiB of it. A push that
+stops, from a dropped cable or Ctrl-C, resumes when you run the same
+command again: the other Mac reads the part back against those CRC-32s
+and resumes from its first damaged block. `gmlx cluster status` there
+lists the part files of pushes that did not finish. The file takes its
+name once its tensor table, size and sampled data match the copy on
+this Mac. When the other Mac holds the same GGUF, in the push folder or
+any of its `model_dirs`, nothing is sent. A push never overwrites a
+file: when a file of that name in the push folder holds another GGUF,
+the push is refused. Nor does a push change what a model the other
+Mac's config names by a file name or a path under `model_dirs` loads:
+when that name finds another file there now, in a folder after the push
+folder or in the folder its server runs in, the push is refused. Remove
+or rename that file there first. A push never makes an existing model
+name or id load another file, nor make its load open another
+projector, speech encoder, drafter, speech companion, indexer sidecar,
+encoder or VAE in place of the one it opens now, as when a load finds
+a drafter in an `MTP/` folder, though adding a file can rename the ids
+that discovery gives, as copying it by hand does. A projector or
+drafter for a model whose load finds none yet is taken, so a model and
+then its projector can be pushed in that order. A file whose header
+the other Mac cannot read is refused too, and so is a push while a
+folder or a file in the other Mac's model folders that could hold a
+model cannot be read; fix or remove it there and send the same file
+again, which resumes the copy received. A folder the system keeps from
+every app, such as a volume's Spotlight index, never refuses a push.
+`--verify-only` says
+whether the other Mac holds the GGUF and whether its disk has room for
+it, and sends
+nothing.
+
 ## Versions
 
 Every Mac in a cluster runs the same releases of gmlx, mlx-kquant and
@@ -200,6 +263,15 @@ models:
 
 `auto` splits a model only when it does not fit on this Mac, `never`
 keeps it on this Mac, and `always` splits it even when it fits.
+
+A Mac whose [`cluster.coordinate`](config.md#clustercoordinate) is
+`never` splits none of its own models, so the other Macs keep their
+memory for the models they serve. It still holds layers for a Mac that
+splits a model. A model that does not fit it loads as it does without a
+cluster, and one line names the paired Mac to send that model's
+requests to: of the Macs that are up and coordinate splits, the one
+with the most room. `gmlx cluster status` shows the setting of this Mac
+and of each paired Mac, and a pin is refused on such a Mac.
 [`GMLX_CLUSTER`](env-vars.md#server) set to `0` turns the cluster off for
 one process, so a paired Mac runs alone, and `gmlx serve --no-cluster`
 does the same for one server.
@@ -241,7 +313,8 @@ memory, in this order:
 4. With no split to make, the model loads as it does with no Mac
    paired, and one line says why: no Mac is paired or each one is left
    out for now, no paired Mac answers, none holds a copy of the file, or
-   no split fits.
+   no split fits. For a Mac with no copy, the line names the
+   `gmlx cluster push` command that copies it there.
 
 Under `always` a model splits even when it fits, and a split that cannot
 be made refuses the load with the reason.
@@ -271,14 +344,46 @@ its config, and takes it only when its tensor table, size and sampled
 data match the copy on the Mac that asks.
 
 Some settings keep a model on one Mac: `stream:`, `speculative: true`,
-adapters, `kv_bits` or `kv_quant_scheme`, `asr`, and an `mmproj` set in
-the config. Under `auto` such a model loads here as today, and one line
-names the setting. Under `always` the load is refused, with the setting
-to remove. An mmproj that gmlx paired from the model's folder, or that a
-pull named, keeps the model on one Mac under `auto`; under `always` the
-model splits without vision, with a line saying so. A config entry that
-gmlx writes for such a model marks the mmproj `mmproj_paired: true`. A split model leaves out the automatic
-drafter, and its prefix cache keeps no disk tier.
+adapters, `kv_bits` or `kv_quant_scheme`, `asr`, and an `mmproj` of a
+family that does not split with its vision. Under `auto` such a model
+loads here as today, and one line names the setting. Under `always` the
+load is refused, with the setting to remove. An mmproj of such a family
+that gmlx paired from the model's folder, or that a pull named, keeps the
+model on one Mac under `auto`; under `always` the model splits without
+vision, with a line saying so. A config entry that gmlx writes for such a
+model marks the mmproj `mmproj_paired: true`. A split model leaves out
+the automatic drafter, and its prefix cache keeps no disk tier.
+
+A model splits with its vision when its mmproj is one of these: Qwen3-VL,
+Qwen3-Omni, Kimi K2.5, MiniMax M3, Pixtral, and Llava over a Llama text
+model. The Mac that coordinates the split runs the vision tower and holds
+the mmproj; the other Macs need only the GGUF. For Qwen3-VL the layers
+that take the image's deepstack features stay on that Mac too. Qwen3-Omni
+also splits with its audio, which reaches the language model as
+embeddings with one position per token, and no layer stays on the
+coordinating Mac for it. The tests drive an audio turn at the language
+model's boundary, since no small audio tower exists to run through.
+
+When a model's mmproj was paired from its folder and its vision cannot
+split, for example because pinned cuts fall inside the deepstack layers
+or the coordinating Mac has no room for the mmproj beside its layers,
+`always` splits the model without its vision, as it did before vision
+could split, with a line naming why. Under `auto` a pair whose split
+cannot be built loads on one Mac, with a line naming why. An mmproj named
+in the config is never left out: under `always` the load is refused.
+
+A model's `rope_scaling:` options reach every Mac of the split: the
+config of the vision split, the layers each paired Mac loads, and the
+context its KV room is priced at. A paired Mac refuses options its copy
+of gmlx cannot apply to that architecture, as a load on one Mac does.
+
+A MiniMax M3 split runs one sparse attention on every Mac. Each Mac
+merges the indexer sidecar file beside its own copy of the model, or
+the one `GMLX_INDEXER_SIDECAR` names, and `GMLX_MSA_DISABLE=1` runs it
+dense. A paired Mac whose sidecar or settings differ from the
+coordinating Mac's refuses its layers, naming both, and is left out of
+the split. A copy of the same sidecar under another file name is the
+same sidecar.
 
 When a paired Mac does not answer, it is left out of the split, and the
 next split tries it again after a wait that starts at 1 s and doubles
@@ -298,6 +403,25 @@ When one paired Mac fits the whole model, this Mac keeps the fewest
 layers it can and the line says so. A request sent to that Mac instead
 loads the model there whole, with nothing sent across the cable, once
 the requests on this Mac's split finish.
+
+A model that split because memory was short, for example while another
+app held it, loads whole on this Mac once it fits here again. When the
+server has no request in flight and the split has had none for
+[`cluster.rehome_idle_s`](config.md#clusterrehome_idle_s) seconds, 300
+by default, the split closes and the model loads here whole, with a line
+saying so. This needs room for the whole model now, without unloading
+any other model or taking the memory of layers another Mac placed here,
+and it does not happen under `always`, for a model pinned with
+`POST /v1/cluster/pin`, or for a split whose model a config reload has
+changed, which stays until it unloads. When the model does not fit yet,
+the split stays and the next try waits twice as long, up to an hour. A
+re-home never unloads or slows another model, and when the whole model
+no longer fits by the time it loads, the split stays, and the next try
+waits twice as long too. A request for the model while it loads waits
+for that load and is then served by the whole model or by the split.
+The time the split sat idle counts toward the model's
+[`ttl_s`](config.md#modelsttl_s), so the re-home never keeps a model
+loaded longer. Set `rehome_idle_s: 0` to keep a split until it unloads.
 
 A split stops taking new requests when its link breaks or a paired Mac
 needs the memory of its layers for a load of its own. It unloads once its

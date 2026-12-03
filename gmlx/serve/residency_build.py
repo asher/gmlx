@@ -11,8 +11,9 @@ from .residency_footprint import (_decode_feeder_of, _drafter_bytes,
                                   _streamed_shares, text_adapter_bytes)
 from gmlx.cluster.errors import NeedsPeers, SplitYielded
 
+from .capacity import LoadDeferred
 from .residency_types import (_Entry, _Scratch, _build_scratch, _log,
-                              building_split)
+                              building_split, rehoming_load, rehoming_whole)
 
 
 class _ChatBuild:
@@ -20,7 +21,7 @@ class _ChatBuild:
 
     def _gate(self, gate_bytes, model_path, *, streaming: bool = False,
               image: bool = False, quiet: bool = False,
-              drain: bool = False) -> None:
+              drain: bool = False, freeing: int = 0, ask: bool = False) -> None:
         """U4: a model load and swap take the same headroom check a
         request takes, beside the room the resident streamed models keep.
         Raises with the numbers; GMLX_OVERCOMMIT=1 skips. ``quiet`` raises
@@ -29,14 +30,30 @@ class _ChatBuild:
         segments other Macs placed here, whose bytes cover the shortfall,
         and waits for them before its deadline (``_drain_measured``):
         measured room is room. Past it, it defers as today, and they keep
-        draining for its retry."""
-        from .capacity import LoadDeferred, preload_gate, say_deferred
+        draining for its retry. ``freeing`` bytes read as free: those of
+        an entry the caller would take out first. ``ask`` measures for a
+        question before a load (``preload_gate``), which waits for
+        nothing: while segments the governor took still tear down, it is
+        short by their bytes."""
+        from .capacity import LoadDeferred, freeing_now, preload_gate, say_deferred
 
         # The segments the governor took free their bytes off the build
         # lock; the measure waits for them rather than read them as used.
-        self._shed_settled()
+        if ask:
+            with self._lock:
+                tearing = self.shed_segment_bytes()
+            if tearing > 0:
+                e = LoadDeferred(f"model load deferred: {os.path.basename(str(model_path))}: "
+                                 f"{tearing / 1e9:.1f} GB of segments the memory governor "
+                                 "took still tear down")
+                e.short_bytes = tearing
+                raise e
+        else:
+            self._shed_settled()
         self._hit("measure")
         extra = {"image": True} if image else {}
+        if ask:
+            extra["ask"] = True
         room, ceiling, host, floor = self._stream_reservations()
         try:
             # The peer snapshots taken and not yet dropped read as free. A
@@ -46,7 +63,8 @@ class _ChatBuild:
                 gate_bytes, str(model_path), streaming=streaming,
                 reserved_bytes=room + ceiling,
                 reserved_ram_bytes=room + host, ram_floor_bytes=floor,
-                quiet=True, freeing_bytes=coming, **extra))
+                quiet=True, freeing_bytes=lambda: freeing_now(coming) + freeing,
+                **extra))
         except LoadDeferred as e:
             if not quiet:
                 say_deferred(e)
@@ -61,14 +79,15 @@ class _ChatBuild:
         """The plain build's gate as a question, with nothing logged."""
         return self._gate_short(gate_bytes, model_path) is None
 
-    def _gate_short(self, gate_bytes, model_path) -> int | None:
+    def _gate_short(self, gate_bytes, model_path, freeing: int = 0,
+                    ask: bool = False) -> int | None:
         """The plain build's gate as a question, with nothing logged: None
         when it passes, else the bytes the measure is short, 0 when it
-        does not say."""
+        does not say. ``freeing`` and ``ask`` as for :meth:`_gate`."""
         from .capacity import LoadDeferred
 
         try:
-            self._gate(gate_bytes, model_path, quiet=True)
+            self._gate(gate_bytes, model_path, quiet=True, freeing=freeing, ask=ask)
         except LoadDeferred as e:
             return int(e.short_bytes or 0)
         except RuntimeError:
@@ -94,7 +113,8 @@ class _ChatBuild:
             f"{short / 1e9:.1f} GB short of the memory not wired",
             retried=False)
 
-    def _keep_check(self, model_path: str, env=None, build_spec=None):
+    def _keep_check(self, model_path: str, env=None, build_spec=None, *,
+                    freeing: int = 0, ask: bool = False):
         """The check a run makes before it loads a MoE
         (``budget.check_wire_with_tables``), for a plain build: its
         resident set beside the mmproj and the MTP drafter that load with
@@ -107,13 +127,16 @@ class _ChatBuild:
         guard keeps too (``_latch_guarded_wire``). An auto drafter
         (``speculative_auto``) loads only when the experts fit in memory
         beside it, as run's auto drafter does. None for a dense model or
-        an unreadable header. A check that fails logs its line."""
+        an unreadable header. A check that fails logs its line.
+        ``freeing`` bytes, of an entry the caller would take out first,
+        read as not wired. ``ask`` judges once, for a question before a
+        load: no wait for the memory not wired to settle, and no line."""
         from gmlx.device import stream_budget_bytes
         from gmlx.load.discovery import text_tensor_bytes
         from gmlx.stream import budget as bmod
         from gmlx.stream.table_stream import stream_ple_env
 
-        from .capacity import (deferred_table_bytes, streamed_expert_bytes,
+        from .capacity import (deferred_table_bytes, freeing_now, streamed_expert_bytes,
                                streamed_table_bytes)
 
         if not streamed_expert_bytes(model_path):
@@ -133,13 +156,19 @@ class _ChatBuild:
         drafter = _drafter_bytes(model_path, build_spec)
         auto = bool(getattr(build_spec, "speculative_auto", False))
         # The peer snapshots taken and not yet dropped read as unwired.
-        check = self._coming_free(lambda coming: bmod.settled_wire_check(
-            lambda: bmod.check_wire_with_tables(
-                text - deferred + extra, tables, drafter, auto=auto,
-                room_bytes=room.bytes + held + host,
-                budget=stream_budget_bytes(), freeing_bytes=coming),
-            freeing_bytes=coming))
-        if not check.fits:
+        def judge(coming):
+            def once():
+                return bmod.check_wire_with_tables(
+                    text - deferred + extra, tables, drafter, auto=auto,
+                    room_bytes=room.bytes + held + host,
+                    budget=stream_budget_bytes(), freeing_bytes=freed)
+
+            def freed():
+                return freeing_now(coming) + freeing
+
+            return once() if ask else bmod.settled_wire_check(once, freeing_bytes=freed)
+        check = self._coming_free(judge)
+        if not check.fits and not ask:
             _log.warning("[stream] %s: %s", model_path, check.line(room))
         return check, room, held + host
 
@@ -263,10 +292,11 @@ class _ChatBuild:
             # takes without them: the acquire makes the split with no lock
             # held, and builds again. A model that can never be resident
             # here, dense or MoE, was split before the eviction
-            # (``_wont_fit``).
+            # (``_wont_fit``). A re-home's whole load never streams the
+            # experts: its split forms again.
             prep = building_split.get()
-            if (for_memory and prep is not None and not prep.tried
-                    and not prep.splits.none_up(prep)):
+            if for_memory and (rehoming_whole() or (
+                    prep is not None and not prep.tried and not prep.splits.none_up(prep))):
                 raise NeedsPeers(f"its resident set does not fit ({for_memory})")
             if for_memory:
                 # Priced and gated as a stream build; the install streams
@@ -296,9 +326,17 @@ class _ChatBuild:
                     "experts %.1f GB; gating on %.1f GB resident)",
                     streamed / 1e9, shares[0] / 1e9, shares[1] / 1e9,
                     gate_bytes / 1e9)
-        self._gate(gate_bytes + adapter_bytes, model_path,
-                   streaming=(getattr(build_spec, "stream", None) == "experts"
-                              or bool(for_memory)), drain=True)
+        try:
+            self._gate(gate_bytes + adapter_bytes, model_path,
+                       streaming=(getattr(build_spec, "stream", None) == "experts"
+                                  or bool(for_memory)), drain=True,
+                       quiet=rehoming_whole())
+        except LoadDeferred as e:
+            # A split model that loads whole once it fits, which the
+            # measure now defers: its split forms again, as it was.
+            if rehoming_whole():
+                raise NeedsPeers(f"the whole model is short of the room free now: {e}") from None
+            raise
         guarded = _latch_guarded_wire(
             model_path,
             getattr(build_spec, "stream", None) is None and not for_memory,
@@ -370,7 +408,9 @@ class _ChatBuild:
                          "the mmproj its folder paired", name)
             build_spec = dataclasses.replace(build_spec, mmproj=None, mmproj_paired=False)
         gate_bytes = int(prep.local.weight_bytes)
-        self._gate(gate_bytes, model_path, drain=True)
+        # A re-home's split formed again takes room from nothing, and its
+        # deferral is the re-home's line.
+        self._gate(gate_bytes, model_path, drain=True, quiet=rehoming_load())
         return self._load_chat(
             cache_key, model_path, adapter_path, model_kind, gate_bytes,
             gate_bytes=gate_bytes, adapter_bytes=0, streamed=0, shares=(0, 0),

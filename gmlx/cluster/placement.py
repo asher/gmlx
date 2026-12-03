@@ -33,6 +33,7 @@ from __future__ import annotations
 
 import itertools
 import math
+import os
 import statistics
 from dataclasses import dataclass, field, replace
 from typing import Mapping, Sequence
@@ -841,9 +842,12 @@ class Priced:
 
 
 def price_for(gguf_path: str, *, ctx: int | None = None, width: int | None = None,
-              env: dict | None = None) -> Priced:
+              env: dict | None = None, vision=None, rope=None) -> Priced:
     """Price ``gguf_path`` for a plan. ``ctx`` defaults to the model's
-    context, ``width`` to 1."""
+    context, under the rope options ``rope`` (a RopeOverride) when given,
+    ``width`` to 1. ``vision`` (``gmlx.cluster.vision.VisionSplit``)
+    prices the split of the container's language model: its spec, and the
+    mmproj's bytes on the coordinator beside the embedding and the head."""
     from gmlx.serve import capacity
 
     from .errors import ClusterRefusal
@@ -852,10 +856,15 @@ def price_for(gguf_path: str, *, ctx: int | None = None, width: int | None = Non
     cfg = priced[0] if priced else None
     width = max(1, int(width or 1))
     if ctx is None:
-        ctx = capacity.effective_context_length(gguf_path) or 4096
+        ctx = capacity.effective_context_length(gguf_path, rope) or 4096
     facts: dict = {"path": gguf_path, "model_type": (cfg or {}).get("model_type")}
     try:
-        model_type, spec = model_spec(gguf_path, cfg)
+        if vision is not None:
+            from .vision import spec_of
+
+            model_type, spec = spec_of(vision)
+        else:
+            model_type, spec = model_spec(gguf_path, cfg)
     except ClusterRefusal as e:
         layers = (cfg or {}).get("num_hidden_layers")
         if not isinstance(layers, int) or layers <= 0:
@@ -867,6 +876,11 @@ def price_for(gguf_path: str, *, ctx: int | None = None, width: int | None = Non
         return Priced(facts, spec, costs, int(ctx), width, refusal=str(e))
     facts.update(model_type=model_type, n_layers=spec.n_layers, cuts=list(spec.cuts))
     costs = layer_costs_of(gguf_path, spec, ctx=int(ctx), width=width, env=env, priced=priced)
+    if vision is not None:
+        from .vision import mmproj_bytes
+
+        facts["mmproj"] = os.path.basename(vision.mmproj)
+        costs = replace(costs, head_bytes=costs.head_bytes + mmproj_bytes(vision.mmproj))
     return Priced(facts, spec, costs, int(ctx), width)
 
 
@@ -894,8 +908,6 @@ def prefill_chunk(env: Mapping | None = None, step: int | None = None) -> int:
     else the config's ``server.prefill_step_size`` (``step``), which a
     server's start puts over the process's, else the process's, else the
     server's default step."""
-    import os
-
     for raw in ((env or {}).get("PREFILL_STEP_SIZE"), step,
                 os.environ.get("PREFILL_STEP_SIZE")):
         got = _step(raw)
@@ -920,12 +932,14 @@ def objective_of(setting, ccfg, env: Mapping | None = None, step: int | None = N
 
 def plan_for(gguf_path: str, offers: Sequence[Offer], *, ctx: int | None = None,
              width: int | None = None, policy: str = "auto", pins: Pins | None = None,
-             profile: Profile | None = None, env: dict | None = None) -> tuple[Plan, dict]:
+             profile: Profile | None = None, env: dict | None = None, vision=None,
+             rope=None) -> tuple[Plan, dict]:
     """Price ``gguf_path`` and plan it over ``offers``. Returns the plan
     and the model facts it was made from (``model_type``, ``n_layers``,
     ``cuts``). A model type a cluster does not split plans local, with
-    the reason. ``ctx`` defaults to the model's context, ``width`` to 1."""
-    priced = price_for(gguf_path, ctx=ctx, width=width, env=env)
+    the reason. ``ctx``, ``width``, ``vision`` and ``rope`` are
+    :func:`price_for`'s."""
+    priced = price_for(gguf_path, ctx=ctx, width=width, env=env, vision=vision, rope=rope)
     return plan_priced(priced, offers, policy=policy, pins=pins, profile=profile), priced.facts
 
 

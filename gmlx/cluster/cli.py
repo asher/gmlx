@@ -1,5 +1,5 @@
-"""``gmlx cluster``: pair Macs, show them, remove them, plan a split and
-measure one."""
+"""``gmlx cluster``: pair Macs, show them, remove them, plan a split,
+measure one, and copy a GGUF to one."""
 from __future__ import annotations
 
 import argparse
@@ -9,13 +9,14 @@ import time
 
 from gmlx.textfmt import plural_s as _s
 
-ACTIONS = ("status", "pair", "remove", "plan", "bench")
+ACTIONS = ("status", "pair", "remove", "plan", "bench", "push")
 _ACTION_DESC = {
     "status": "show this Mac's cluster settings and its paired Macs",
     "pair": "print a pairing code, or pair with the Mac that printed one",
     "remove": "forget a paired Mac",
     "plan": "show which layers of a model go to which Mac, and why",
     "bench": "measure a split model on the running server, and save its profile",
+    "push": "copy a GGUF to a paired Mac over the cable",
 }
 
 
@@ -60,10 +61,32 @@ def _text(v) -> str | None:
     return None if v is None else shown(v)
 
 
-# A link that connects and then hears nothing back, over a link-local
-# address, is what macOS shows when it holds back local traffic.
-LOCAL_NETWORK_HINT = ("hint: macOS Local Network permission may be off for this app "
-                      "(System Settings, Privacy and Security, Local Network)")
+def _local_network_hint() -> str:
+    """The hint for a link that connects and then hears nothing back over
+    a link-local address, which is what macOS shows when it holds back
+    local traffic. It names the app that holds this command's Local
+    Network permission."""
+    from . import localnet
+
+    return localnet.hint(localnet.holder())
+
+
+def _loopback(host) -> bool:
+    """Whether ``host`` (an address, a host name or a ``cluster.bind``
+    value) stays on this Mac."""
+    import ipaddress
+
+    text = str(host).strip()
+    text = (text[1:-1] if text.startswith("[") and text.endswith("]") else text)
+    text = text.split("%", 1)[0].lower()
+    if text.rstrip(".") in ("loopback", "localhost", "lo0"):
+        return True
+    try:
+        ip = ipaddress.ip_address(text)
+    except ValueError:
+        return False
+    mapped = getattr(ip, "ipv4_mapped", None)
+    return (mapped or ip).is_loopback
 
 
 def _link_local(host: str | None) -> bool:
@@ -130,7 +153,7 @@ def _peer_state(peer, home, ccfg, mine) -> dict:
     except ClusterError as e:
         row["detail"] = _said(e)
         if _unanswered(e, peer.host):
-            row["hint"] = LOCAL_NETWORK_HINT
+            row["hint"] = _local_network_hint()
         return row
     try:
         rtt = link.ping()
@@ -138,7 +161,8 @@ def _peer_state(peer, home, ccfg, mine) -> dict:
         row.update(up=True, rtt_ms=round(rtt * 1e3, 2), chip=_text(stat.get("chip")),
                    gpu_cores=_count(stat.get("gpu_cores")),
                    ram=_count(stat.get("ram")), gmlx=_text(stat.get("gmlx")),
-                   offer_bytes=_count(stat.get("offer_bytes")))
+                   offer_bytes=_count(stat.get("offer_bytes")),
+                   coordinate=_text(stat.get("coordinate")))
     except ClusterError as e:
         row["detail"] = _said(e)
     finally:
@@ -146,12 +170,14 @@ def _peer_state(peer, home, ccfg, mine) -> dict:
     return row
 
 
-def status_doc(ccfg, home, *, check: bool = True) -> dict:
+def status_doc(ccfg, home, *, check: bool = True, push_dir: str | None = None) -> dict:
     """This Mac's cluster settings, its Thunderbolt Bridge and each paired
-    Mac, reached for its state when ``check``. Raises PairingError for a
+    Mac, reached for its state when ``check``, and the part files of the
+    pushes to ``push_dir`` that did not finish. Raises PairingError for a
     pairing store that cannot be read."""
     from . import enabled, off_by_env
     from .discovery import interface_addrs, thunderbolt_bridge
+    from .push import unfinished
 
     peers = home.peers()
     bridge = thunderbolt_bridge()
@@ -166,11 +192,12 @@ def status_doc(ccfg, home, *, check: bool = True) -> dict:
              "transport": ccfg.transport_for(p.name), "up": None, "detail": "not checked"}
             for p in peers]
     return {"name": _name(ccfg), "node_id": home.node_id(), "enabled": on, "reason": why,
-            "port": ccfg.port, "bind": ccfg.bind, "bridge": bridge,
+            "port": ccfg.port, "bind": ccfg.bind, "coordinate": ccfg.coordinate,
+            "bridge": bridge,
             "bridge_up": bool(baddrs and baddrs.up),
             "bridge_addresses": list((baddrs.ipv4 + baddrs.ipv6_link_local) if baddrs
                                      else ()),
-            "peers": rows}
+            "peers": rows, "unfinished_pushes": unfinished(push_dir)}
 
 
 def _cmd_status(argv, prog: str) -> int:
@@ -181,10 +208,12 @@ def _cmd_status(argv, prog: str) -> int:
                     help="Read this Mac's records only; do not connect to the peers.")
     a = ap.parse_args(argv)
     from .pairing import ClusterHome, PairingError
+    from .push import push_folder, size_text
 
-    _cfg, ccfg = _settings(a.config)
+    cfg, ccfg = _settings(a.config)
     try:
-        doc = status_doc(ccfg, ClusterHome(), check=not a.offline)
+        doc = status_doc(ccfg, ClusterHome(), check=not a.offline,
+                         push_dir=push_folder(cfg) if cfg is not None else None)
     except PairingError as e:
         print(f"error: {e}", file=sys.stderr)
         return 1
@@ -193,12 +222,20 @@ def _cmd_status(argv, prog: str) -> int:
         print(json.dumps(doc, indent=2))
         return 0
     print(f"{doc['name']} ({doc['node_id'][:8]}): cluster {'on' if on else 'off'}, "
-          f"{why}; port {ccfg.port}, bind {ccfg.bind}")
+          f"{why}; port {ccfg.port}, bind {ccfg.bind}"
+          + ("; coordinates no split (cluster.coordinate: never)"
+             if ccfg.coordinate == "never" else ""))
     if bridge:
         addrs = ", ".join(doc["bridge_addresses"]) or "no address"
         print(f"Thunderbolt bridge {bridge}: {'up' if doc['bridge_up'] else 'down'}, {addrs}")
     else:
         print("Thunderbolt bridge: none on this Mac")
+    parts = doc["unfinished_pushes"]
+    if parts:
+        print("Pushes to this Mac that did not finish (a push of the same GGUF resumes "
+              "one; remove its part file to give it up):")
+        for p in parts:
+            print(f"  {p['path']}  {size_text(p['bytes'])}")
     if not rows:
         print("No paired Macs. Run `gmlx cluster pair` here and `gmlx cluster pair CODE` "
               "on the other Mac.")
@@ -208,14 +245,16 @@ def _cmd_status(argv, prog: str) -> int:
         where = f"{r['host']}:{r['port']}" if r["host"] else "no address"
         if r["up"]:
             state = (f"up, {r['rtt_ms']:.2f} ms, {r.get('chip') or 'unknown chip'}, "
-                     f"{_gb(r.get('ram'))}, gmlx {r.get('gmlx')}")
+                     f"{_gb(r.get('ram'))}, gmlx {r.get('gmlx')}"
+                     + (", coordinates no split" if r.get("coordinate") == "never" else ""))
         elif r["up"] is None:
             state = r["detail"]
         else:
             state = f"down: {r['detail']}"
         print(f"  {r['name']:<16} {where:<28} {state}")
-    if any(r.get("hint") for r in rows):
-        print(LOCAL_NETWORK_HINT)
+    hints = [r["hint"] for r in rows if r.get("hint")]
+    if hints:
+        print(hints[0])
     return 0
 
 
@@ -240,6 +279,7 @@ def _find_waiting(seconds: float = 3.0):
         print("error: no Mac waiting to pair was found on the Thunderbolt bridge; run "
               "`gmlx cluster pair` on the other Mac, or pass --host with the address it "
               "printed", file=sys.stderr)
+        print(_local_network_hint(), file=sys.stderr)
         return None
     if len(waiting) > 1:
         names = ", ".join(_text(r.instance) or "" for r in waiting)
@@ -283,7 +323,7 @@ def _join(a, home, ccfg) -> int:
     except ClusterError as e:
         print(f"error: pairing with {host}:{port} failed: {_said(e)}", file=sys.stderr)
         if _unanswered(e, host):
-            print(LOCAL_NETWORK_HINT, file=sys.stderr)
+            print(_local_network_hint(), file=sys.stderr)
         return 1
     try:
         rec = home.add_peer(PeerRecord(
@@ -557,11 +597,44 @@ def _cmd_pair(argv, prog: str) -> int:
 
     _cfg, ccfg = _settings(a.config)
     home = ClusterHome()
+    asked = _ask_local_network(a, ccfg)
     try:
-        return _join(a, home, ccfg) if a.code else _wait(a, home, ccfg)
+        rc = _join(a, home, ccfg) if a.code else _wait(a, home, ccfg)
     except PairingError as e:
         print(f"error: {e}", file=sys.stderr)
-        return 1
+        rc = 1
+    if asked is not None and rc == 1:
+        _stay_for_prompt(asked)
+    return rc
+
+
+def _ask_local_network(a, ccfg) -> float | None:
+    """Raise the macOS Local Network prompt for the app this command runs
+    in, as the pairing starts, when the pairing goes over the network and
+    the app needs the permission. Returns when it was raised, or None."""
+    from . import localnet
+
+    target = a.host if a.code else ccfg.bind
+    if target is not None and _loopback(target):
+        return None
+    if localnet.holder().exempt or not localnet.raise_prompt():
+        return None
+    return time.monotonic()
+
+
+def _stay_for_prompt(asked: float) -> None:
+    """Keep a failed pairing up until :data:`localnet.PROMPT_STAY_S` has
+    passed since it raised the prompt: macOS may not show the prompt for
+    a process that has exited. A pairing that went through had the
+    permission, so it never waits."""
+    from .localnet import PROMPT_STAY_S
+
+    left = asked + PROMPT_STAY_S - time.monotonic()
+    if left > 0:
+        try:
+            _pause(left)
+        except KeyboardInterrupt:
+            pass
 
 
 # remove
@@ -590,8 +663,9 @@ def _cmd_remove(argv, prog: str) -> int:
 # plan
 
 def _model_arg(raw: str, config: str | None):
-    """``(path, cluster setting)`` of a MODEL argument: a GGUF path, or a
-    model id or alias of the config. ``(None, None)`` when it is neither."""
+    """``(path, resolved model)`` of a MODEL argument: a GGUF path, or a
+    model id or alias of the config. The resolved model is None for a
+    path; ``(None, None)`` when it is neither."""
     import os
 
     from gmlx.config import load_cli_config, resolve_cli_model
@@ -603,7 +677,7 @@ def _model_arg(raw: str, config: str | None):
     rm = resolve_cli_model(raw, cfg) if cfg is not None else None
     if rm is None:
         return None, None
-    return rm.path, rm.cluster
+    return rm.path, rm
 
 
 def _csv(text: str | None) -> list[str]:
@@ -665,18 +739,50 @@ def check_pinned_nodes(pins, me: str, peers) -> list:
     return [p for p in peers if p.name in pins.nodes]
 
 
-def plan_doc(model: str, path: str, setting, ccfg, home, *, ctx=None, width=None,
+def _plan_vision(path: str, rm):
+    """The vision a split of the model ``rm`` keeps, as its build makes
+    it under its rope options, or None: no mmproj, or one no split
+    covers. Raises ClusterRefusal when the pair's split cannot be built."""
+    import os
+
+    from gmlx.load.rope_scaling import override_scope
+
+    from .errors import ClusterError, ClusterRefusal
+    from .vision import splits_with, vision_split
+
+    mmproj = getattr(rm, "mmproj", None)
+    if not mmproj or not splits_with(path, str(mmproj)):
+        return None
+    try:
+        with override_scope(getattr(rm, "rope_scaling", None)):
+            return vision_split(path, str(mmproj))
+    except ClusterError:
+        raise
+    except Exception as e:  # noqa: BLE001 - as the build takes it
+        raise ClusterRefusal(f"the config of {os.path.basename(path)} with "
+                             f"{os.path.basename(str(mmproj))} cannot be built: {e}") from None
+
+
+def plan_doc(model: str, path: str, rm, ccfg, home, *, ctx=None, width=None,
              nodes=None, cuts=None, flags=("--nodes", "--cuts"), step=None) -> dict:
-    """The plan of the GGUF at ``path`` (named ``model``), with its facts,
-    its identity, the saved profile it read (``gmlx.cluster.profile``), the
-    state of each paired Mac it reached and the Macs it left out. ``step``
-    is the config's ``server.prefill_step_size`` when planned outside the
-    server. Raises PinError for a malformed pin, and ClusterError,
-    PairingError or ValueError when the model cannot be planned."""
+    """The plan of the GGUF at ``path`` (named ``model``, the config's
+    model ``rm`` or None), with its facts, its identity, the saved profile
+    it read (``gmlx.cluster.profile``), the state of each paired Mac it
+    reached and the Macs it left out. It is priced as the build prices it:
+    under the model's rope options, and with the vision of its mmproj when
+    a split keeps it. ``step`` is the config's ``server.prefill_step_size``
+    when planned outside the server. Raises PinError for a malformed pin,
+    and ClusterError, PairingError or ValueError when the model cannot be
+    planned."""
+    import os
+
     from . import placement
     from . import profile as profiles
+    from .errors import ClusterRefusal
     from .identity import chip, file_identity, gpu_cores
 
+    setting = getattr(rm, "cluster", None)
+    rope = getattr(rm, "rope_scaling", None)
     pins, forced = plan_pins(nodes, cuts, setting, flags=flags)
     policy = forced or (setting.split if setting is not None and setting.split else
                         ccfg.split)
@@ -696,14 +802,39 @@ def plan_doc(model: str, path: str, setting, ccfg, home, *, ctx=None, width=None
                            (f"down ({r['detail']})" if not r["up"] else "it reports no RAM"))
         else:
             offers.append(offer)
+    if ccfg.coordinate == "never":
+        skipped.insert(0, "this Mac does not coordinate a split (cluster.coordinate: never): "
+                          "a server here loads the model as it does without a cluster")
+    # Under always, an mmproj the folder scan paired whose vision does not
+    # split leaves the model split without it, as its build does.
+    without = policy == "always" and bool(getattr(rm, "mmproj_paired", False))
+    try:
+        vision = _plan_vision(path, rm)
+    except ClusterRefusal as e:
+        if not without:
+            raise
+        vision = None
+        skipped.append(f"{e}; cluster: always splits it without its mmproj")
     identity = file_identity(path)
     saved = profiles.load(home, identity)
-    priced = placement.price_for(path, ctx=ctx, width=width)
     objective = placement.objective_of(setting, ccfg, step=step)
-    timed = profiles.planner_profile(saved, offers, priced.costs, objective["chunk"],
-                                     transport_for=ccfg.transport_for)
-    plan = placement.plan_priced(priced, offers, policy=policy, pins=pins, profile=timed,
-                                 **objective)
+
+    def planned(vision):
+        priced = placement.price_for(path, ctx=ctx, width=width, vision=vision, rope=rope)
+        timed = profiles.planner_profile(saved, offers, priced.costs, objective["chunk"],
+                                         transport_for=ccfg.transport_for)
+        plan = placement.plan_priced(priced, offers, policy=policy, pins=pins, profile=timed,
+                                     **objective)
+        return priced, timed, plan
+
+    priced, timed, plan = planned(vision)
+    if vision is not None and without and not (plan.kind == placement.KIND_SPLIT
+                                               and plan.fits):
+        why = "; ".join(plan.reasons) or "no split fits"
+        skipped.append(f"it does not split with the vision of "
+                       f"{os.path.basename(vision.mmproj)} ({why}); cluster: always splits "
+                       "it without its mmproj")
+        priced, timed, plan = planned(None)
     return {"model": model, **priced.facts, "path": path, "identity": identity,
             "profile": str(profiles.path_for(home, identity)) if saved else None,
             "profile_unused": _unused(saved, timed, plan),
@@ -783,8 +914,8 @@ def _cmd_plan(argv, prog: str) -> int:
 
     _cfg, ccfg = _settings(a.config)
     try:
-        path, setting = _model_arg(a.model, a.config)
-        plan_pins(a.nodes, a.cuts, setting)
+        path, rm = _model_arg(a.model, a.config)
+        plan_pins(a.nodes, a.cuts, getattr(rm, "cluster", None))
     except (ConfigError, ValueError) as e:
         print(f"error: {e}", file=sys.stderr)
         return 2
@@ -793,7 +924,7 @@ def _cmd_plan(argv, prog: str) -> int:
               file=sys.stderr)
         return 1
     try:
-        doc = plan_doc(a.model, path, setting, ccfg, ClusterHome(), ctx=a.ctx,
+        doc = plan_doc(a.model, path, rm, ccfg, ClusterHome(), ctx=a.ctx,
                        width=a.width, nodes=a.nodes, cuts=a.cuts,
                        step=getattr(_cfg, "prefill_step_size", None))
     except PinError as e:
@@ -976,8 +1107,150 @@ def _cmd_bench(argv, prog: str) -> int:
     return rc
 
 
+# push
+
+def push_peer(peers, name: str | None):
+    """The paired Mac a push goes to: the one ``name`` names, by name or
+    node id, else the only one. Raises ValueError naming the choices."""
+    if name is not None:
+        peer = next((p for p in peers if name in (p.name, p.node_id)), None)
+        if peer is None:
+            listed = ", ".join(p.name for p in peers) or "none"
+            raise ValueError(f"no paired Mac named {name!r} (paired: {listed})")
+        return peer
+    if not peers:
+        raise ValueError("no Mac is paired; run `gmlx cluster pair` first")
+    if len(peers) > 1:
+        raise ValueError(f"{len(peers)} Macs are paired ({', '.join(p.name for p in peers)}); "
+                         "name one with --to")
+    return peers[0]
+
+
+def _size(n) -> str:
+    from .push import size_text
+
+    return size_text(n)
+
+
+class _Progress:
+    """How much a push has sent, on one line of stderr rewritten at most
+    once a second; nothing when stderr is no terminal."""
+
+    def __init__(self, name: str):
+        self.name = name
+        self.tty = sys.stderr.isatty()
+        self.last = -1.0
+        self.shown = False
+
+    def __call__(self, sent: int, total: int) -> None:
+        now = time.monotonic()
+        if not self.tty or (now - self.last < 1.0 and sent < total):
+            return
+        self.last, self.shown = now, True
+        print(f"\r{self.name}: {_size(sent)} of {_size(total)} sent", end="",
+              file=sys.stderr, flush=True)
+
+    def done(self) -> None:
+        if self.shown:
+            print(file=sys.stderr)
+            self.shown = False
+
+
+def _cmd_push(argv, prog: str) -> int:
+    ap = argparse.ArgumentParser(
+        prog=prog, description=_ACTION_DESC["push"] + ". The other Mac takes it while a gmlx "
+        "server runs there, into its cluster.push_dir, and a push that stopped resumes.")
+    ap.add_argument("model", metavar="MODEL",
+                    help="A GGUF, or a model id of the config. A split GGUF sends each shard.")
+    ap.add_argument("--to", default=None, metavar="NAME",
+                    help="The paired Mac to copy it to (default: the only paired Mac).")
+    ap.add_argument("--verify-only", action="store_true",
+                    help="Say whether that Mac holds the GGUF, with the same identity, and "
+                         "send nothing.")
+    _add_config(ap)
+    a = ap.parse_args(argv)
+    import os
+
+    from gmlx.config import ConfigError
+
+    from .errors import ClusterError, ClusterRemoteError
+    from .identity import shown
+    from .link import Timeouts, open_link
+    from .pairing import ClusterHome, PairingError
+    from .push import send
+    from .transport import TcpTransport
+
+    _cfg, ccfg = _settings(a.config)
+    try:
+        path, _rm = _model_arg(a.model, a.config)
+    except (ConfigError, ValueError) as e:
+        print(f"error: {e}", file=sys.stderr)
+        return 2
+    if path is None or not os.path.isfile(path):
+        print(f"error: {a.model!r} is neither a GGUF nor a model of the config",
+              file=sys.stderr)
+        return 1
+    home = ClusterHome()
+    try:
+        peer = push_peer(home.peers(), a.to)
+    except (PairingError, ValueError) as e:
+        print(f"error: {e}", file=sys.stderr)
+        return 1
+    if not peer.host or not peer.port:
+        print(f"error: {peer.name} has no address on record; pair again", file=sys.stderr)
+        return 1
+    name = os.path.basename(path)
+    try:
+        link = open_link(TcpTransport(), peer.host, peer.port, peer=peer,
+                         mine=_mine(home, ccfg), timeouts=Timeouts.from_cfg(ccfg))
+    except ClusterError as e:
+        print(f"error: {_said(e)}", file=sys.stderr)
+        if _unanswered(e, peer.host):
+            print(_local_network_hint(), file=sys.stderr)
+        elif not isinstance(e, ClusterRemoteError):
+            print(f"hint: {peer.name} takes a push while a gmlx server runs there with the "
+                  "cluster on", file=sys.stderr)
+        return 1
+    progress = _Progress(name)
+    try:
+        got = send(link, path, check=a.verify_only, on_progress=progress)
+    except KeyboardInterrupt:
+        progress.done()
+        link.close("interrupted")
+        print("interrupted; run the same command again to resume", file=sys.stderr)
+        return 130
+    except (ClusterError, OSError) as e:
+        progress.done()
+        print(f"error: {_said(e)}", file=sys.stderr)
+        return 1
+    finally:
+        link.bye()
+    progress.done()
+    resumed = got["resumed"]
+    if got["have"]:
+        print(f"{peer.name} holds {name} already, at {shown(got['path'])}; nothing was sent")
+        return 0
+    if a.verify_only:
+        print(f"{peer.name} does not hold {name}"
+              + (f"; a push resumes {_size(resumed)} in" if resumed else ""))
+        need, others, free, reserve = (_count(got.get(k)) for k in
+                                       ("need", "others", "free", "reserve"))
+        others = others or 0
+        if None not in (need, free, reserve) and need + others + reserve > free:
+            print(f"{peer.name} has {_size(free)} free in {shown(got.get('folder'))}, short of "
+                  f"the {_size(need + others + reserve)} a push needs with "
+                  "cluster.push_reserve_gb there"
+                  + (f", {_size(others)} of it for the other pushes to that disk"
+                     if others else ""))
+        return 1
+    print(f"sent {name} to {peer.name}: {_size(got['sent'])}"
+          + (f", after {_size(resumed)} kept from an earlier push" if resumed else "")
+          + f"; it is {shown(got['path'])} there")
+    return 0
+
+
 HANDLERS = {"status": _cmd_status, "pair": _cmd_pair, "remove": _cmd_remove, "plan": _cmd_plan,
-            "bench": _cmd_bench}
+            "bench": _cmd_bench, "push": _cmd_push}
 
 
 def _print_help(prog: str) -> None:

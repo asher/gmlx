@@ -17,6 +17,7 @@ peer store.
 | `identity.py` | This Mac's HELLO fields, the source hash, the version check and a GGUF's identity |
 | `pairing.py` | Pairing codes, key derivation and proofs, and the peer store |
 | `discovery.py` | `dns-sd` browse, resolve and advertise, and the Thunderbolt Bridge's addresses |
+| `localnet.py` | The macOS Local Network prompt a pairing raises, and the app that holds the permission |
 | `contract.py` | `ClusterSpec`, `SegmentAdapter` and the layer-loop adapters, and the registry |
 | `families.py` | The adapter of each model type, and `UNSUPPORTED`: every other model type with its reason |
 | `segment.py` | `Segment`: one node's layers and the GGUF tensors they read |
@@ -27,10 +28,12 @@ peer store.
 | `memory.py` | The memory hooks of a split model, and the bytes this Mac holds for its peers, as the memory governor reads and frees them |
 | `placement.py` | `plan_split` and `plan_for`: which Mac holds which layers, and why |
 | `prepare.py` | `Splits` and `Prepared`: a cold load's split from its settings check to its remote segments, the back-off of a Mac and the one-coordinator claim |
+| `vision.py` | The VLM pairs a split keeps the vision of, their container config, and the adapters of their language models |
 | `cli.py` | `gmlx cluster`, and the status and plan documents its routes answer too |
 | `bench.py` | `gmlx cluster bench`: a client of the running server that pins each arm of a sweep and reads its ledger |
 | `profile.py` | Saved profiles: each Mac's layer times and each link's rate per model, what a split's ledgers measure, what a closing split learns, and what the planner reads |
 | `prior.py` | The chip estimates: each chip's memory bandwidth and GPU rate, and a Mac's layer times from them before a profile measures it |
+| `push.py` | `send` and `Receiver`: `gmlx cluster push`, the files a paired Mac sends and where they land |
 | `ledger.py` | `HopLedger` and `stage_of`: each hop's stage times, their p50 and p95 per phase, and the CSV of `GMLX_CLUSTER_LOG` |
 | `routes.py` | The cluster's routes on a serving Mac, and the `cluster` section of `/v1/metrics` |
 | `_testnode.py` | A cluster node in a process of its own, for tests |
@@ -298,6 +301,66 @@ is a `selectors` selector.
 Tests bind loopback on port 0, and they parse canned `dns-sd` output
 without advertising.
 
+### The Local Network permission
+
+macOS holds back traffic to the local network, the Thunderbolt Bridge
+included, until the app it holds responsible for the process is allowed.
+`localnet.raise_prompt` makes it ask as a pairing starts (Apple TN3179):
+it connects a UDP socket to two random link-local IPv6 addresses on each
+interface that is up, can broadcast and has a link-local address, which
+sends no packet. A pairing that targets loopback, or whose command needs
+no permission, raises nothing. A pairing that raised it and failed stays
+up `PROMPT_STAY_S` (5 s) from the raise, since macOS may not show the
+prompt for a process that has exited; one that went through had the
+permission and exits at once.
+
+`localnet.holder` names the app: the responsible process from
+`responsibility_get_pid_responsible_for_pid` (undocumented, looked up
+with `ctypes`; without it, the outermost process of the parent chain),
+read as the outermost `.app` bundle its executable lies in. A process
+run as root, one with `sshd` among its parents, and one in Terminal
+need none; `holder` and `app_of` never raise, and a bundle whose
+Info.plist cannot be read is named after its folder. The menu bar app's
+Info.plist (`gmlx/serve/procname.py`) carries
+`NSLocalNetworkUsageDescription` and `NSBonjourServices` (`_gmlx._tcp`).
+Its executable, a copy of the interpreter stub, takes its own LC_UUID
+(`procname.own_uuid`, a UUID5 of a fixed namespace, the bundle id and the
+slice's CPU type), since TN3179 warns that the permission may misbehave
+for a main executable whose UUID other programs share. The launchd
+agents' trampoline, `Contents/MacOS/gmlx-agent`, is written only by the
+service install and its reinstall (`agent_trampoline`), with the
+interpreter of the venv that installs it. `menubar_bundle`, which every
+menu bar launch calls, writes none. The bundle is signed again whenever
+the plist, the stub or the trampoline file changed since its last
+signature (the `gmlx.app.signed` stamp beside the bundle holds a hash of
+each), since the signature binds all three. `_sign_in_stage` builds the
+bundle again in a `gmlx.app.stage.*` folder beside it, from the stub,
+the plist and the trampoline's text; patches the staged executable's
+UUID; signs the staged trampoline, the bundle's own trampoline in place
+(the same text signs to the same CDHash) and then the staged bundle;
+checks it with `codesign --verify`; and renames the staged seal and then
+the staged executable into the bundle. The patch breaks the stub's own
+signature, and macOS kills a patched executable that awaits its
+signature at exec, so the live path only ever holds the stub as copied
+or the signed copy, and a launch killed while it signs leaves a bundle
+that runs; the next signing removes a stage older than ten minutes. A menu bar raised from another venv changes neither the
+trampoline nor the signature. Each codesign call has 60 s, and one
+that runs longer is a signing failure. Where `/usr/bin/codesign` is
+missing, or signing or the check fails, the signed stamp is removed and
+the stub copy is put back as it is, whose own signature holds, with one
+line; when that copy does not run `-c ""` either, `menubar_bundle`
+gives None and the caller runs python. The `gmlx.app.unsigned` stamp
+records the failure, keyed on the signed stamp's hashes and the
+codesign file's identity, with whether the copy ran: later launches
+take that outcome without signing until codesign, the stub, the plist
+or the trampoline changes, and `agent_trampoline` removes it, so a
+service install tries again. Each new signature has a new CDHash, so
+the TCC grants keyed to it (microphone, notifications) are asked for
+once more.
+
+The tests stub the prompt for the whole directory (`conftest.py`) and
+read canned `ifconfig` output and stand-in sockets and bundles.
+
 ## In a serving process
 
 `gmlx serve` starts the listener with the server when the cluster is on
@@ -391,6 +454,137 @@ numbered after N, and `seq` is the number of the last stage.
 makes the split as under `always`. The runtime snapshot adds the node's
 view as `cluster`. A launch session socket refuses the four routes, as
 it does every route outside its list.
+
+## Pushed files
+
+`gmlx cluster push` (`push.send`) sends a GGUF over one link in three
+ops. FILE_STAT names each file, the GGUF's one file or every shard of a
+split one in order, with its size, and the GGUF's identity
+(`identity.shards_identity`). FILE_DATA carries one chunk of
+`push.CHUNK` (64 MiB) of one file at an offset, with its CRC-32, as one
+uint8 tensor of role `ROLE_FILE`. FILE_END has the receiver check what
+it received and give each file its name.
+
+`push.Receiver` takes the three ops on the listener of `gmlx serve`. It
+writes in the push folder only (`push.push_folder`: `cluster.push_dir`,
+else the first `server.model_dirs` entry), through a descriptor of that
+folder and with `O_NOFOLLOW`. FILE_STAT refuses, with `E_REFUSED`, a name
+with a folder in it or a character that does not print, one that does
+not end in `.gguf`, one whose canonical path (`safe_path.canonical`),
+or its part file's, lies outside the folder, and names that are not one
+GGUF's files, the shard pattern matched in any case. A push holds the
+folded name (`safe_path.folded`) of each of its files from before it
+looks at the folder until its push ends, all or none under one lock,
+and a link that names one another link holds gets `E_BUSY`. Another
+`server.model_dirs` entry that holds the GGUF with the identity sent
+under the names sent answers `have` with its path. A push that would
+change what a bare path loads is refused (`Receiver._shadowed`): for
+each model folder the placed file lies in, its path from that folder
+is resolved by `config.resolve_path` over `model_dirs` and then the
+working folder, as the server resolves it, and once placed it would
+load the pushed file unless a folder listed before that one holds the
+same path; a path that loads nothing now may load it. In the push
+folder, a name that holds a file of another size, or a set of the sizes
+sent with another identity, is refused, since a push never overwrites;
+a set with the identity sent is answered `have`, nothing is sent, and
+the part files a push of it left are removed with its record: each one
+the record of this GGUF lists, and else one that is the named file or
+holds the same GGUF, which a push that stopped between its hard link
+and its unlink leaves. Some of the files holding their names is refused
+unless the record of this GGUF says a push placed them. Otherwise the
+disk must hold the bytes still to come, the bytes the other links'
+pushes to that disk have still to come, and `cluster.push_reserve_gb`,
+checked and the push listed under one lock, else `E_NO_ROOM` with the
+numbers; a FILE_STAT with `check` (`--verify-only`) answers those
+numbers and writes nothing. Refusals name the file and never its
+folder; an OSError sends its reason and the file's base name. FILE_STAT
+runs on a thread while the connection's thread sends a CONTINUE in
+state `writing` every 2 s that carries the bytes read back so far, so
+the sender's stall clock sees a read-back of any length move.
+
+Data goes to `NAME.part`. `FIRST.part.json` records the identity, the
+block size (`push.CHUNK` when the push started) and, for each file, the
+length that reached the disk and the CRC-32 of each block of it, the
+last one partial: the part is synced with `F_FULLFSYNC` every
+`push.SYNC_EVERY` (1 GiB) and at its end, and only then is the record
+written to a temporary name, synced, renamed over the old one and its
+folder synced, so it never runs ahead of the data. A FILE_STAT of the
+same files and identity reads each part back against its CRC-32s,
+resumes it from the start of its first block that does not match, and
+cuts what lies past it; any other record starts the parts over. A
+chunk larger than `push.CHUNK`, out of order, past its file's end or
+with a CRC-32 that does not match is `E_PROTO`, which closes the link;
+the record keeps what reached the disk. FILE_END runs on a thread while
+the connection's thread sends a CONTINUE in state `writing` every 2 s:
+the identity of the parts, read through the descriptors the receiver
+wrote (`/dev/fd`), with the files that held their names already, must
+be the one sent, else the parts and the record are removed. A push
+that a file which appeared during it makes change what a bare path
+loads is refused and the parts kept. So is one that would change the
+files of a model id (`Receiver._takeover`): the server's config as its
+last reload left it (`bridge_vlm.server_config`, read at each FILE_END),
+before discovery (`discovery.before_discovery`, which `merge_discovered`
+and a start with `--models-dir` keep), is scanned with
+`discovered_models` as it is and again with the first file listed under
+its name and read from its part (`scan_dirs(extra=...)`): the header,
+and the weights the image pairing reads, every shard of a split DiT.
+Both scans print nothing (`discovery.quiet`). Each chat model the config
+names counts as well, with or without discover, its paths and options
+resolved as serve resolves them (`push._named_files`, `resolve_model`);
+one whose file is not there loads nothing and is left out. For each id
+the files its load opens are found by the functions the load finds them with
+(`push._load_files`): the model; its mmproj, or the speech encoder
+serve pairs (`find_speech_encoder`); its drafter, the one named or,
+when it drafts, the one its load finds (`discovery.companion_drafter`,
+the same call as `mtp_load._resolve_companion_drafter`); its speech
+companion (`asr.companion_path`); and its MSA indexer sidecar
+(`loader.indexer_sidecar`). The second pass runs under
+`discovery.as_if`, so those searches list the parts under their names
+and read their headers from them. A GGUF embeddings model whose mmproj
+the server pairs at its start counts its mmproj
+(`embeddings._paired_mmproj`). For an image model the files are its
+DiT, encoder, VAE and encoder mmproj. An id of both scans one of whose
+files differs from the one its load opens now is refused, naming the
+id and that file. A file for which the load finds nothing now is no
+swap, so a projector or drafter pushed after its model is taken. An id
+renamed or gone is taken, as copying the file by hand does it. Both
+passes run under `discovery.recording`, which collects each OSError the
+scans and searches meet and skip on an entry that could hold a model
+they find once it reads: a discover root gone or unreadable, a folder
+of this user's that its mode keeps out, a file or a link to nothing
+whose header cannot be read. Any one refuses the push, naming the path
+from its discover root, a link by its own name and a root by its whole
+path (`Receiver._shown`), while a scan without the recording skips them
+as before. An entry that never can hold one is not collected: a folder
+whose name ends in `.gguf`, which a flat scan reads as a file and skips
+(EISDIR) and a recursive one walks, and a folder other than a root that
+this user can never list (`discovery._unlisted`): one the system keeps
+from every process whatever its mode (EPERM, as a volume's
+`.Spotlight-V100`), or one another user owns whose mode keeps this one
+out (EACCES). A scan that raises refuses the push, naming the
+error with each path cut to its file name, and so does a pushed header
+that does not classify or that the memory free cannot hold
+(`classify_gguf(strict=True)`), which a scan without the part skips.
+Either refusal says that the same push sent again resumes the copy
+kept in its part. The push folder lies under a model folder by its real path
+or by file identity (`discovery.parts_below`), so a folder named in
+another case on a volume that ignores case is one folder, for this rule
+and for the bare paths. Each part then takes its name with
+a hard link of the part name itself, never what a link there points to,
+which fails on a name that exists; on a volume without hard links,
+`renameatx_np` with `RENAME_EXCL`; on one without that either (exFAT),
+a look that the name is free and a plain rename, so a file that takes
+the name between the two is replaced. The name must then be the file
+the receiver wrote, by `fstat`, else it is removed and the push refused;
+a name that appeared during the push is refused and the part kept.
+`push.unfinished`, which `gmlx cluster status` lists, skips the
+AppleDouble `._NAME.part` files that macOS writes on exFAT, FAT and SMB
+volumes, told by their magic number `0x00051607`.
+
+A follower looks a LOAD's file up in the push folder first
+(`segment_dirs`), so a pushed file serves the next split. When a Mac
+answers a LOAD with `E_NOT_FOUND`, the coordinator's line names the push
+command that copies the file there.
 
 ## Per-architecture contract
 
@@ -537,6 +731,57 @@ segment's tensors, the two parameter sets union to the whole model with
 equal values, and the trunk output through both segments equals the
 whole model's. Every registered family also sanitizes, prunes and fills
 from a segment's share of its weights.
+
+### A split with vision
+
+A model loaded with an mmproj is an mlx-vlm container: the vision tower,
+the projector and a language model, whose class for most families is
+the container's own, not the text model's. `vision.COVERED` lists the
+container types a split keeps the vision of, each with the text model
+types of its pair: `qwen3_vl`, `qwen3_omni_moe`, `kimi_k25`,
+`minimax_m3_vision`, `pixtral`, and `llava` over `llama`.
+
+- `vision_split(model, mmproj)` reads the two headers, as a load does,
+  and synthesizes the container's config. The config passes through
+  JSON, so every Mac builds the same one. The coordinator's LOADs carry
+  it in `vlm` with the container type.
+- The coordinator loads the container with `load_vlm_model(segment=,
+  vlm_config=)`: the tower, the projector, the embedding, the head and
+  its layers. The split is installed on the language model.
+- A follower builds the container from the carried config,
+  prunes its towers and the other layers, and reads only its layers of
+  the text GGUF (`load_vlm_segment`). It needs no copy of the mmproj.
+  Its pool entry is keyed by the range, the container type and a hash
+  of the carried config.
+- Before it builds, the follower checks the carried text config against
+  its own copy of the GGUF: the hidden size, the layer count, the heads,
+  the KV heads and the vocabulary, and the rope the LOAD's options give
+  there. A mismatch, a config that does not build, or a tower whose
+  deepstack layers are not the ones the config names is `E_REFUSED`.
+- Under `always`, or a pin, a pair whose mmproj the folder scan paired
+  and whose vision split cannot be made (`Splits._without_vision`) is
+  priced and made again without the mmproj, as before vision could
+  split. `plan_doc` and `routes._check_pin` follow the same rule.
+- The image rows are built on the coordinator, into the input
+  embeddings. Qwen3-VL and Qwen3-Omni rotate by three-axis positions
+  that the image's grid sets: they cross each cut as a float32 carry
+  (`position_ids`), exact for every position under 2^24. The deepstack
+  features of Qwen3-VL join its first layers, so those layers stay on
+  the coordinator: the adapter's `min_head_layers` is their count.
+- The mmproj's tensor bytes are priced in the coordinator's head bytes.
+  The tower's transient while it encodes an image is not priced.
+- Every other mmproj keeps the model on one Mac under `auto`, and
+  `always` splits it without vision when the folder scan paired it.
+  Gemma 4, Qwen3.5 and 3.6, MiniCPM-V, Qwen3.8-Flash-Next,
+  SenseNova-Loop, DeepSeek V4 and V4.1, HY4, Inkling-2, Muse Glimmer,
+  Muse Spark, GLM-5.3-Flash, LFM3, Nemotron-H omni and Llava over Qwen2
+  wait for adapters of their language models.
+
+`tests/cluster/test_split_vision.py` runs an image turn on a split
+Qwen3-VL and Pixtral pair through the serve pool, the MiniMax M3
+container with its tower, and the Qwen3-Omni, Kimi K2.5 and Llava
+language models given an image's embeddings and positions: the logits
+equal the whole model's bit for bit.
 
 ## Caches of remote layers
 
@@ -712,7 +957,8 @@ written logs one warning and is left until the variable changes.
 ## Segments hosted here
 
 `Hosting` serves LOAD, UNLOAD, FORWARD and the cache ops on a follower's
-listener, and adds the segments to its STAT. A FORWARD carries the hidden
+listener, and adds the segments to its STAT, with this Mac's
+`cluster.coordinate`. A FORWARD carries the hidden
 state (and the carry roles of the model's adapter) and names the
 request's caches by its header handle, or none for 0. It runs the
 segment's layers on the segment's thread, under the command buffer caps
@@ -741,8 +987,29 @@ coordinator planned for that range. For a family whose forward a
 setting of the process changes beyond rounding, it also has `settings`,
 the coordinator's values by name (`SegmentAdapter.settings`; Kimi-K3's
 `GMLX_KIMI_ATTNRES`, read once at import). Speed seams such as
-`GMLX_K3_MOE_MIX` are not carried. The follower looks in its
-model folders for a file of that basename and identity, and answers
+`GMLX_K3_MOE_MIX` are not carried. `rope`, when the model has
+`rope_scaling:` options, carries them in that block's keys
+(`hop.rope_block`): the follower loads its layers under them, as an
+unsplit load does, refuses options the architecture does not take with
+`E_REFUSED`, and keys the pool entry by them, so layers under other
+options are another segment. The coordinator prices the split's KV at
+the context the options give. `msa`, for an architecture whose MSA
+indexer may come from a sidecar GGUF (`loader._INDEXER_SIDECAR_ARCHS`),
+says how the coordinator's load runs its sparse attention
+(`hop.msa_block`): `dense` under `GMLX_MSA_DISABLE=1`, and the identity
+and file name of the indexer sidecar it merges, which
+`GMLX_INDEXER_SIDECAR` may name, or none. Each Mac's load merges the
+sidecar beside its own copy under its own settings, and the identity
+covers the model alone, so the follower works out the same for its copy
+and refuses with `E_REFUSED` a LOAD whose `msa` differs in `dense` or in
+the sidecar's identity, naming both: one split runs one attention on
+every Mac. Each Mac may name its copy of the sidecar as it likes, so the
+file names show only in the refusal. A LOAD with no `msa` is of a
+model that takes no sidecar, as linked Macs run the same source, so the
+follower reads nothing for it. The one exception is two dev trees of
+one version linked under `GMLX_CLUSTER_ALLOW_SKEW`, whose sources may
+differ in which architectures send `msa`. The follower looks in its model
+folders for a file of that basename and identity, and answers
 `E_NOT_FOUND` when it has none. Every identity, the coordinator's (the
 make, the plan, the profile it reads) and the follower's, is
 `identity.file_identity`: the shards of a split GGUF are found by name
@@ -844,6 +1111,12 @@ the budget. Among busy segments the least recently used is the one busy
 the longest. Each busy segment it needs is marked draining. When the
 busy segments cannot make the room either, none is marked, and the load
 goes on as it does today. A segment's load never drains another.
+Another load's build in flight is not counted in the walk: it lands
+busy or idle, which the walk cannot tell, and the eviction and the
+measure under the build lock count it once it is in. So two requests
+for one model drain nothing for a second copy, and a load beside a
+build that lands idle, as a warm-up's does, drains nothing that the
+eviction of that entry would make room for.
 
 - Every reply on a draining segment's links carries `DRAINING` until its
   teardown ends: the replies to its ops, PING, STAT and the refusals. A
@@ -1361,7 +1634,8 @@ cluster, for a worker kind and for a segment).
   `KV_BITS` or `KV_QUANT_SCHEME` in the build's env, `asr`, an mmproj
   set in the config, or under `auto` one the folder scan or a pull
   paired, which a written entry marks `mmproj_paired`) gives
-  None. Under `auto` that setting is logged once per model; under
+  None. An mmproj whose pair `gmlx.cluster.vision` covers keeps nothing
+  here, paired or not: the split keeps it on the coordinator. Under `auto` that setting is logged once per model; under
   `always` it is a `ClusterRefusal`. Otherwise it returns a `Prepared`,
   and under `always` makes the split at once.
 - Under `auto`, before any drain or eviction, a model whose weights
@@ -1377,12 +1651,19 @@ cluster, for a worker kind and for a segment).
   again. A follower's LOAD may queue behind that Mac's own build lock,
   so no Mac waits on a peer while it holds its own.
 - `Splits.make` prices the GGUF, reaches each paired Mac that is up and
-  plans over this Mac's room and their STAT offers. It loads each remote
+  plans over this Mac's room and their STAT offers. A split with vision
+  prices the container's language model (`vision.spec_of`) and adds the
+  mmproj's bytes to the coordinator's head. It loads each remote
   segment over a link of its own, in parallel. A Mac that answers
   `E_NO_ROOM` or `E_NOT_FOUND`, or drops the link, is left out and the
   plan is made again without it. A split that cannot be made sets
   `declined`, logs it and leaves the build on its path with no cluster;
   under `always` it is a `ClusterRefusal`.
+- Under `cluster.coordinate: never`, `Splits.make` makes no split, under
+  `always` too. It reaches the Macs that are up, and one line names the
+  one whose STAT does not say `never` and that offers the most room, as
+  the Mac to send the model's requests to. The build goes on with no
+  cluster. Its `Hosting` still serves the LOADs of other Macs.
 - A ready split's build (`_build_split`) gates this Mac's layers, with
   the embedding and the head, alone, prices its capacity table at their
   KV (`local_kv_costs`), turns off the automatic drafter and the prefix
@@ -1390,10 +1671,78 @@ cluster, for a worker kind and for a segment).
   a line. The build passes the `Prepared` to the load on the engine's
   worker thread (`bridge_vlm.set_build_split`). The load reads this
   Mac's segment alone and installs the split on the model, which the
-  entry keeps as `entry.split`. The bridge refuses a split build that
-  would load an mmproj or a drafter.
+  entry keeps as `entry.split`. A split with vision loads the VLM with
+  its towers and this Mac's layers of the language model, and installs
+  the split on the language model. The bridge refuses a split build that
+  would load a drafter, an mmproj the split does not keep, or no mmproj
+  when the split keeps one.
 - The acquire's `finally` closes the `Prepared`: hops that no installed
   split took are unloaded, and the claim on the file ends.
+- A split entry keeps the acquire that built it (`entry.rebuild`), with
+  its `Prepared`'s plan, price and settings and no hop or model
+  (`Prepared.template`). On the reaper's tick, with no request in
+  flight, `rehome_idle` (`gmlx/serve/residency_rehome.py`) takes each
+  split that has had no request for `cluster.rehome_idle_s`. The live
+  config must still load the entry's file under its load signature by
+  the id that loaded it (`loaded_as`) or any other configured id
+  (`_live_spec`), else the split stays until it unloads; its setting
+  there must be `auto`, with no pin set at run time. The re-home runs on
+  the TTL reaper's thread, so `MLX_VLM_RESIDENT_TTL_DISABLE` turns it
+  off too.
+- The question and the close run in one teardown window, with the build
+  lock held, so no build of this process lands between the measure and
+  the close. The question asks whether the whole model fits now by the
+  checks its cold load makes, each with the split's bytes read as
+  freed: `_wont_fit`, the pool's byte budget without another eviction,
+  the keep check of a MoE and the measured gate, both with `ask`: judged
+  once, with nothing logged, taken or waited for. The gate leaves the
+  residency keep-alive beating and the kept buffers held, and while
+  segments the memory governor took still tear down it reads the model
+  short by their bytes, where a load waits for them (`_shed_settled`).
+  When it fits, the in-flight count and the pin are read again under
+  the pool's lock, the split's hops are taken out of its `Split`
+  (`_rehome_keep`), and the entry is detached and torn down with no
+  UNLOAD sent. The hops go into the split formed again
+  (`Prepared.again`), which claims the file with its build started in
+  one hold of the claims' lock, before the pool's lock drops, so every
+  LOAD of the file is answered `E_COORDINATOR` meanwhile and none makes
+  it give way.
+- In the same hold the entry key goes into `_rehomes` with the run's
+  event, which the re-home's end sets on every path (`_rehome_over`).
+  An acquire of that key from another thread that finds no entry, at
+  the first lookup or under the build lock, raises `_Rehoming`
+  (`_rehome_pending`); `acquire` waits on the event with no lock held
+  and no limit of its own, then looks again, and takes the whole entry,
+  the split formed again, or, when the model unloaded, its own cold
+  load. The re-home's own loads pass, and an acquire of another key
+  never waits.
+- The reaper's thread then acquires the model whole with the stored
+  arguments and the entry's live TTL, under `rehoming` (`_Run`). That
+  load takes room from nothing (`rehoming_whole`): `_prepare_split`
+  gives it no split, the measured drain takes no snapshot and marks no
+  segment, the budget drain is skipped, and a load the byte budget or
+  count cap does not fit as it stands raises `NeedsPeers` before any
+  eviction (`_rehome_room`), as do a gate that defers and a keep check
+  that would stream the experts. Its insert keeps the split's
+  `last_access` and `seq` (`_rehome_carry`), so the TTL and the LRU
+  order run on. Once the whole entry is in place, the kept hops unload
+  (`close_split_soon`), as a split's close unloads them.
+- On any failure of the whole load, `NeedsPeers`, a deferral or any
+  other exception, the split forms again (`_rehome_again`): the acquire
+  runs once more with `forming` set, `_prepare_split` gives it the kept
+  `Prepared`, and this Mac's share builds over the hops still loaded,
+  with no new LOAD, so the peers need no new room. That build takes room
+  from nothing too (`rehoming_load`): no drain, no eviction, no
+  streaming. When a kept hop broke, or this Mac's share does not fit
+  either, the kept hops unload and the model unloads, with one warning
+  that names why the whole load failed and the share's bytes and
+  shortfall; its next request loads it as a cold load does.
+- A question that finds the model short, or a re-home that ends split,
+  doubles that model's wait, up to an hour (`REHOME_BACKOFF_MAX_S`),
+  counted from the later of its last request and that try:
+  `_rehome_misses` keeps the misses and the time of the last by entry
+  key. One that ends whole, or the entry's unload (`_detach`), resets
+  it.
 
 A Mac that cannot be reached is left out for a back-off of `BACKOFF_S`
 (1 s), doubled at each failure in a row up to `BACKOFF_MAX_S` (30 s),

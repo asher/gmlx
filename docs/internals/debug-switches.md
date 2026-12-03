@@ -43,7 +43,7 @@ is already running does not see a variable you export later.
 | `GMLX_IGNORE_EOS=1` | Never stop on end-of-sequence in `serve`, as `--ignore-eos` does. |
 | `GMLX_GOV_KERNEL_FLOOR_GB` | GB of memory not wired under which the governor goes red and reclaims caches. The default is the lower of `4` and 10% of RAM, and `0` disables it. |
 | `GMLX_GOV_RESERVE_GB` | RAM the server leaves to the kernel and other processes, in its memory limit and in its wired cap when it has one. Default: the larger of `2` and 10% of RAM. |
-| `MLX_VLM_RESIDENT_TTL_DISABLE` | `1`, `true`, `yes` or `on` disables the idle-TTL reaper. LRU eviction under pressure still applies. |
+| `MLX_VLM_RESIDENT_TTL_DISABLE` | `1`, `true`, `yes` or `on` disables the idle-TTL reaper, and the re-home of a split model with it. LRU eviction still applies. |
 | `MLX_VLM_RESIDENT_TTL_TICK` | Interval in seconds at which the idle reaper wakes. The default is `30`. |
 
 ## Speculative decoding
@@ -286,7 +286,7 @@ fusions.
 | `GMLX_HY4_IMAGE_POS_1D=1` | Rotate Hy4-flash image slots at their slot index, as llama.cpp does, instead of the reference's (t, h, w) positions. |
 | `GMLX_CB_PHASE=0` | Disable the per-phase command-buffer caps (same output, slower decode). `MLX_MAX_OPS_PER_BUFFER` or `MLX_MAX_MB_PER_BUFFER` set by hand holds in every phase. |
 | `GMLX_CB_FINE_DECODE=1` | Decode a model in memory on 50 ops per command buffer, not 400, with no size cap, and its prefill beside a decode on 50 ops. Streamed models keep theirs. |
-| `GMLX_CB_BESIDE_MB=<mb>` | Most MB per command buffer of an in-memory model's prefill beside another engine's decode. The default is `2048`; a value not a positive whole number keeps it. |
+| `GMLX_CB_BESIDE_MB=<mb>` | Most MB per buffer of a prefill beside another engine's decode, `2048` by default. Halved to 128 MB as free memory runs short, then its prefill caps. |
 | `GMLX_NATIVE_FP` | MXFP4 and NVFP4 layout. `auto`, the default, keeps the file bytes as `wire` does, and `packed` copies MoE experts into MLX's layout. |
 | `GMLX_BATCH_INVARIANT=1` | Run small float `nn.Linear` layers on a row-count-invariant kernel. Raw-array routers, router calls under 64 rows and training are not covered. |
 | `GMLX_BATCH_INVARIANT_MAX_OUT` | Most outputs of a float projection that the batch-invariant kernel takes. The default is `512`. |

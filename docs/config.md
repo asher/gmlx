@@ -136,7 +136,7 @@ keeps running. `gmlx sync-models` removes such entries.
 | <a id="modelsoverrides"></a>`overrides` | none | Settings that win over every profile, for this model only. Takes every profile key except `extends`. |
 | <a id="modelsfamily"></a>`family` | detected | The [family defaults](family-defaults.md) to start from. Set it only when detection picks the wrong family. |
 | <a id="modelsmmproj"></a>`mmproj` | none | Vision or audio projector GGUF that makes the model [multimodal](vlm.md) |
-| <a id="modelsmmproj_paired"></a>`mmproj_paired` | `false` | The folder scan or a pull paired the `mmproj`, and wrote it so. A split under [`cluster: always`](#modelscluster) leaves it out. |
+| <a id="modelsmmproj_paired"></a>`mmproj_paired` | `false` | The folder scan or a pull paired the `mmproj`. A split under [`cluster: always`](#modelscluster) leaves it out unless its family splits with vision. |
 | <a id="modelsasr"></a>`asr` | found beside the model | Speech companion GGUF for a model that reads audio through one, such as [Granite Switch](granite-switch.md). `false` pairs none. |
 | <a id="modelsspeculative"></a>`speculative` | `false` | Speculative decoding with the GGUF's MTP head, or with `draft_gguf`. On a MoE, `auto` loads the drafter only when the experts fit in memory beside it. |
 | <a id="modelsdraft_gguf"></a>`draft_gguf` | none | A separate [drafter](glossary.md#drafter) GGUF. Setting it turns on `speculative`. |
@@ -1052,6 +1052,7 @@ models:
 | <a id="clusterdiscover"></a>`discover` | `true` | Offer this Mac on the Thunderbolt bridge while `gmlx cluster pair` waits, so the other Mac finds it without an address |
 | <a id="clustertransport"></a>`transport` | `tcp` | How tensors cross the cable. `tcp` is the only one so far. |
 | <a id="clusterpeers"></a>`peers` | none | Settings of each paired Mac, under the name `gmlx cluster status` lists: `transport`, how this Mac reaches that one, over `transport` above |
+| <a id="clustercoordinate"></a>`coordinate` | `auto` | `never`: this Mac splits no model of its own and loads each one as it does without a cluster; it still holds layers for other Macs |
 | <a id="clustersplit"></a>`split` | `auto` | The default of every model's `cluster` key |
 | <a id="clusteroptimize"></a>`optimize` | `balanced` | What a split model's cuts favor, from its profile's times: `decode` for the fastest tokens, `prefill` for the fastest prompts, `balanced` for both |
 | <a id="clusterprefill_weight"></a>`prefill_weight` | `0.5` | The share of prompt time in `balanced`, from `0`, as `decode`, to `1`, as `prefill` |
@@ -1062,6 +1063,7 @@ models:
 | <a id="clusterload_queue_timeout_s"></a>`load_queue_timeout_s` | `600` | Most seconds a model load waits in another Mac's queue before it starts, summed over each time it waits |
 | <a id="clusterload_timeout_s"></a>`load_timeout_s` | `3600` | Most seconds one model load or file transfer to another Mac may take, however it progresses |
 | <a id="clusterdrain_wait_s"></a>`drain_wait_s` | `120` | Seconds a load on this Mac waits for a busy part of another Mac's model to finish and free its memory |
+| <a id="clusterrehome_idle_s"></a>`rehome_idle_s` | `300` | Seconds a split model sits idle before it loads whole on this Mac once it fits here again. `0` keeps it split. |
 | <a id="clusterpush_dir"></a>`push_dir` | the first `server.model_dirs` folder | Folder that receives the GGUFs another Mac sends |
 | <a id="clusterpush_reserve_gb"></a>`push_reserve_gb` | `20` | Free disk space, in GB, that a received file must leave |
 

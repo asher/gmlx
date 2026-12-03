@@ -8,14 +8,25 @@ the write happens. Each refused write is recorded in :data:`WRITES`, and
 conftest.py fails the test that made it, so code that swallows the error
 still fails its test. The hook sees this process only, not the
 subprocesses a test starts.
+
+The suite moves XDG_CACHE_HOME to a folder of its own (conftest.py), and
+xdist workers start with the environment of the process that moved it.
+The first process of a run keeps the user's value in :data:`USER_CACHE_ENV`
+before the move, and every process guards from that value
+(:func:`users_environ`).
 """
 from __future__ import annotations
 
 import os
 import sys
 
+# The XDG_CACHE_HOME of the user running the suite, "" when unset, as the
+# first process of the run found it. Its workers inherit it.
+USER_CACHE_ENV = "GMLX_PYTEST_USER_CACHE"
 # The guarded folders, each ending in a separator.
 ROOTS: tuple = ()
+# The environment the guarded folders were found from: the user's.
+STARTED: dict = {}
 # (event, path) of each refused write, until a test's check takes them.
 WRITES: list = []
 
@@ -73,10 +84,25 @@ def _hook(event, args):
                 f"the suite ({event} {path}); make a cache under tmp_path")
 
 
+def users_environ(environ) -> dict:
+    """``environ`` with the user's XDG_CACHE_HOME (:data:`USER_CACHE_ENV`)
+    in place of the one the suite set, unset where the user had none. As
+    it is when the run keeps no user's value."""
+    env = dict(environ)
+    if USER_CACHE_ENV in env:
+        user = env[USER_CACHE_ENV]
+        if user:
+            env["XDG_CACHE_HOME"] = user
+        else:
+            env.pop("XDG_CACHE_HOME", None)
+    return env
+
+
 def install(environ) -> None:
     """Guard the caches ``environ`` names, once per process."""
-    global ROOTS, _installed
+    global ROOTS, STARTED, _installed
     ROOTS = roots(environ)
+    STARTED = dict(environ)
     if not _installed:
         sys.addaudithook(_hook)
         _installed = True

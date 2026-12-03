@@ -162,12 +162,11 @@ def test_a_profile_of_another_mac_under_a_peers_name_is_not_read(macs, gguf):
 def test_gmlx_cluster_plan_reads_and_names_the_profile(macs, gguf):
     alpha = macs[0]
     ccfg = ClusterCfg(name="alpha", port=alpha.node.listener.port)
-    always = ModelClusterCfg(split="always")
-    doc = cli.plan_doc("tiny", gguf[0], always, ccfg, alpha.node.home)
+    doc = cli.plan_doc("tiny", gguf[0], ALWAYS, ccfg, alpha.node.home)
     assert doc["identity"] == gguf[1] and doc["profile"] is None
     assert doc["plan"]["nodes"] == ["alpha", "beta"]
     path = _save(macs, gguf)
-    doc = cli.plan_doc("tiny", gguf[0], always, ccfg, alpha.node.home)
+    doc = cli.plan_doc("tiny", gguf[0], ALWAYS, ccfg, alpha.node.home)
     assert doc["profile"] == str(path) and doc["plan"]["nodes"] == ["alpha", "gamma"]
     assert doc["plan"]["est_token_s"] == pytest.approx(4e-3 + 3e-3 + 5e-4)
 
@@ -322,7 +321,7 @@ def test_a_split_plans_over_the_chips_its_macs_report(macs, gguf):
     plan = alpha.acquire(gguf[0], ALWAYS).split.plan
     assert plan.nodes == ("alpha", "gamma") and plan.est_token_s is not None
     # `gmlx cluster plan` reads the same chips.
-    doc = cli.plan_doc("tiny", gguf[0], ModelClusterCfg(split="always"),
+    doc = cli.plan_doc("tiny", gguf[0], ALWAYS,
                        ClusterCfg(name="alpha", port=alpha.node.listener.port), alpha.node.home)
     assert doc["plan"]["nodes"] == ["alpha", "gamma"] and doc["profile"] is None
     assert [r["gpu_cores"] for r in doc["peers"]] == [8, 40]
@@ -352,7 +351,7 @@ def test_a_models_optimize_setting_chooses_what_its_cuts_favor(macs, gguf, monke
         _close(alpha, gguf[0], entry)
     # The cluster block's setting, in `gmlx cluster plan` too.
     ccfg = ClusterCfg(name="alpha", port=alpha.node.listener.port, optimize="prefill")
-    got = cli.plan_doc("tiny", gguf[0], ModelClusterCfg(split="always"), ccfg, alpha.node.home)
+    got = cli.plan_doc("tiny", gguf[0], ALWAYS, ccfg, alpha.node.home)
     assert got["plan"]["nodes"] == ["alpha", "beta"] and got["plan"]["objective"] == "prefill"
 
 
@@ -374,7 +373,7 @@ def test_a_make_and_the_plan_command_price_the_profile_at_the_plans_chunk(macs, 
     entry = alpha.acquire(gguf[0], ALWAYS)
     assert entry.split.plan.chunk == 512 and seen and set(seen) == {512}
     _close(alpha, gguf[0], entry)
-    got = cli.plan_doc("tiny", gguf[0], ModelClusterCfg(split="always"),
+    got = cli.plan_doc("tiny", gguf[0], ALWAYS,
                        ClusterCfg(name="alpha", port=alpha.node.listener.port), alpha.node.home,
                        step=4096)
     assert got["plan"]["chunk"] == 4096 and seen[-1] == 4096
@@ -450,7 +449,7 @@ def test_a_profile_that_times_some_macs_plans_as_without_one(macs, gguf):
     assert (timed.nodes, timed.cuts) == (plain.nodes, plain.cuts) == (("alpha", "beta"), (1,))
     assert timed.est_token_s is None
     assert any("does not time every Mac" in r for r in timed.reasons), timed.reasons
-    doc = cli.plan_doc("tiny", gguf[0], ModelClusterCfg(split="always"),
+    doc = cli.plan_doc("tiny", gguf[0], ALWAYS,
                        ClusterCfg(name="alpha", port=alpha.node.listener.port), alpha.node.home)
     assert doc["profile"] == str(path)
     assert doc["profile_unused"] == "it does not time every Mac a split here could use"
@@ -460,13 +459,13 @@ def test_the_plan_says_when_a_saved_profile_is_not_used(macs, gguf, capsys):
     alpha = macs[0]
     ccfg = ClusterCfg(name="alpha", port=alpha.node.listener.port)
     path = _save(macs, gguf, gamma_id="ff" * 16)
-    doc = cli.plan_doc("tiny", gguf[0], ModelClusterCfg(split="always"), ccfg,
+    doc = cli.plan_doc("tiny", gguf[0], ALWAYS, ccfg,
                        alpha.node.home)
     assert doc["profile_unused"] is None and doc["plan"]["est_token_s"] is not None
     # Every node id another's: the profile times none of these Macs.
     profile.save(alpha.node.home, gguf[1], _doc(alpha={"node_id": "ee" * 16,
                                                        "decode_layer_s": 4e-3}))
-    doc = cli.plan_doc("tiny", gguf[0], ModelClusterCfg(split="always"), ccfg,
+    doc = cli.plan_doc("tiny", gguf[0], ALWAYS, ccfg,
                        alpha.node.home)
     assert doc["profile"] == str(path)
     assert doc["profile_unused"] == "it times none of these Macs by their node ids"
@@ -704,6 +703,6 @@ def test_a_split_and_gmlx_cluster_plan_price_each_peer_on_its_transport(macs, gg
         entry = alpha.acquire(gguf[0], ALWAYS)
         assert entry.split.plan.nodes == ("alpha", peer)
         _close(alpha, gguf[0], entry)
-        got = cli.plan_doc("tiny", gguf[0], ModelClusterCfg(split="always"),
+        got = cli.plan_doc("tiny", gguf[0], ALWAYS,
                            dataclasses.replace(ccfg, peers=peers), alpha.node.home)
         assert got["plan"]["nodes"] == ["alpha", peer]

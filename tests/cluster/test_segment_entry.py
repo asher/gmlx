@@ -857,6 +857,197 @@ def test_a_load_this_mac_cannot_serve_is_refused(follower, ask, status, words):
     assert f.link.closed == (status == Status.E_PROTO) and _segments(f.pool) == []
 
 
+def _msa_gguf(path, tensors: dict, seed: int = 0) -> str:
+    """A GGUF of minimax-m3, the architecture whose MSA indexer may come
+    from a sidecar, holding ``tensors`` ({name: rows})."""
+    import numpy as np
+    from gguf import GGUFWriter
+
+    path.parent.mkdir(parents=True, exist_ok=True)
+    w = GGUFWriter(str(path), "minimax-m3")
+    rng = np.random.default_rng(seed)
+    for name, rows in tensors.items():
+        w.add_tensor(name, rng.standard_normal((rows, 4)).astype(np.float32))
+    w.write_header_to_file()
+    w.write_kv_data_to_file()
+    w.write_tensors_to_file()
+    w.close()
+    return str(path)
+
+
+def _msa_mac(folder, sidecar: int | None) -> str:
+    """``folder`` with a copy of the indexless model, and the indexer
+    sidecar of seed ``sidecar`` beside it, or none."""
+    model = _msa_gguf(folder / "m.gguf", {"blk.0.attn_q.weight": 8})
+    if sidecar is not None:
+        _msa_gguf(folder / "m-indexer.gguf", {"blk.0.indexer.k.weight": 4}, seed=sidecar)
+    return model
+
+
+_MSA_CASES = {"another sidecar": ((1, False), (2, False)),
+              "a sidecar on the coordinator alone": ((1, False), (None, False)),
+              "a sidecar on this Mac alone": ((None, False), (1, False)),
+              "dense on the coordinator alone": ((1, True), (1, False)),
+              "dense on the coordinator alone, no sidecar": ((None, True), (None, False)),
+              "the same sidecar": ((1, False), (1, False)),
+              "dense on both": ((1, True), (2, True))}
+
+
+def _msa_load(nodes, monkeypatch, here: str, theirs) -> str:
+    """The refusal of a LOAD of layers 2 to 4 of beta's copy ``here``
+    whose coordinator sends ``theirs`` as its msa: "beta: built" when it
+    passes to the segment's build."""
+    from gmlx.cluster import hop
+    from gmlx.cluster.host import SegmentOpError
+
+    a, b = nodes
+
+    def built(*a, **kw):
+        raise SegmentOpError(Status.E_REFUSED, "built")
+    monkeypatch.setattr(host_mod, "_spec", built)
+    _, pool, _ = make_pool(64, {})
+    hosting = Hosting(b.listener, pool, lambda ident, name: here)
+    link = a.link_to(b)
+    try:
+        with pytest.raises(ClusterRemoteError) as e:
+            hop.load(link, identity=gguf_identity(here), file="m.gguf", start=2, end=4,
+                     kv_bytes=0, msa=theirs)
+    finally:
+        link.bye()
+        b.settle()
+        pool.clear()
+        hosting.close()
+    assert e.value.status == Status.E_REFUSED
+    return e.value.message
+
+
+def _msa_refusal(theirs: str, mine: str) -> str:
+    return (f"beta: the coordinator runs m.gguf with {theirs}, and this Mac would run it with "
+            f"{mine}: give both the same indexer sidecar beside the model and the same "
+            "GMLX_INDEXER_SIDECAR and GMLX_MSA_DISABLE")
+
+
+@pytest.mark.parametrize("case", list(_MSA_CASES))
+def test_a_load_whose_sparse_attention_differs_from_this_macs_is_refused(
+        nodes, tmp_path, monkeypatch, case):
+    """Each Mac merges the indexer sidecar beside its own copy of the
+    model, under its own GMLX_MSA_DISABLE, and the identity of a split
+    covers the model alone. The coordinator's LOAD says how its load runs
+    the sparse attention, and a follower whose load would run it with
+    another sidecar, with none, or dense where the coordinator's is not,
+    refuses the layers naming both; the same sidecar, or dense on both,
+    passes to the segment's build."""
+    from gmlx.cluster import hop
+
+    (theirs_side, theirs_dense), (mine_side, mine_dense) = _MSA_CASES[case]
+    coordinator = _msa_mac(tmp_path / "alpha", theirs_side)
+    here = _msa_mac(tmp_path / "beta", mine_side)
+    monkeypatch.setenv("GMLX_MSA_DISABLE", "1" if theirs_dense else "0")
+    theirs = hop.msa_block(coordinator)
+    monkeypatch.setenv("GMLX_MSA_DISABLE", "1" if mine_dense else "0")
+    message = _msa_load(nodes, monkeypatch, here, theirs)
+
+    def words(side, dense):
+        if dense:
+            return "dense attention (GMLX_MSA_DISABLE=1)"
+        if side is None:
+            return "no indexer sidecar"
+        sidecar = tmp_path / ("alpha" if side == theirs_side else "beta") / "m-indexer.gguf"
+        return f"the indexer sidecar m-indexer.gguf ({gguf_identity(str(sidecar))[:12]})"
+    if case in ("the same sidecar", "dense on both"):
+        assert message == "beta: built"
+    else:
+        assert message == _msa_refusal(words(theirs_side, theirs_dense),
+                                       words(mine_side, mine_dense))
+
+
+# The coordinator's sidecar, this Mac's (None: at GMLX_INDEXER_SIDECAR, in
+# another folder, as minimax-indexer-v1.gguf) and the seed of this Mac's.
+_RENAMED = {"this Mac's copy named otherwise": ("m-indexer.gguf", "m-indexer-copy.gguf", 1),
+            "the coordinator's copy named otherwise": ("m-indexer-copy.gguf", "m-indexer.gguf", 1),
+            "GMLX_INDEXER_SIDECAR naming a copy elsewhere": ("m-indexer.gguf", None, 1),
+            "another sidecar named otherwise": ("m-indexer.gguf", "m-indexer-copy.gguf", 2)}
+
+
+@pytest.mark.parametrize("case", list(_RENAMED))
+def test_a_sidecar_goes_by_its_identity_not_its_file_name(nodes, tmp_path, monkeypatch, case):
+    """Each Mac names its copy of the indexer sidecar as it likes, beside
+    the model or at GMLX_INDEXER_SIDECAR. The same sidecar under another
+    name, either way round, passes to the segment's build; another one
+    under another name is refused naming both files."""
+    from gmlx.cluster import hop
+
+    theirs_name, mine_name, seed = _RENAMED[case]
+    monkeypatch.delenv("GMLX_INDEXER_SIDECAR", raising=False)
+    monkeypatch.setenv("GMLX_MSA_DISABLE", "0")
+    coordinator = _msa_gguf(tmp_path / "alpha" / "m.gguf", {"blk.0.attn_q.weight": 8})
+    _msa_gguf(tmp_path / "alpha" / theirs_name, {"blk.0.indexer.k.weight": 4}, seed=1)
+    theirs = hop.msa_block(coordinator)
+    here = _msa_gguf(tmp_path / "beta" / "m.gguf", {"blk.0.attn_q.weight": 8})
+    side = _msa_gguf(tmp_path / ("elsewhere" if mine_name is None else "beta")
+                     / (mine_name or "minimax-indexer-v1.gguf"),
+                     {"blk.0.indexer.k.weight": 4}, seed=seed)
+    if mine_name is None:
+        monkeypatch.setenv("GMLX_INDEXER_SIDECAR", side)
+    message = _msa_load(nodes, monkeypatch, here, theirs)
+    if seed == 1:
+        assert message == "beta: built"
+    else:
+        assert message == _msa_refusal(
+            f"the indexer sidecar {theirs_name} ({theirs['sidecar'][:12]})",
+            f"the indexer sidecar {mine_name} ({gguf_identity(side)[:12]})")
+
+
+@pytest.mark.parametrize("dense", [False, True], ids=["sparse", "dense"])
+def test_each_load_of_a_split_says_how_the_coordinators_load_runs_the_attention(
+        tmp_path, monkeypatch, dense):
+    """The coordinator's own segment merges the sidecar beside its copy:
+    each remote LOAD it sends carries that sidecar, or dense under its
+    GMLX_MSA_DISABLE."""
+    from gmlx.cluster import hop, prepare
+
+    model = _msa_mac(tmp_path / "alpha", 1)
+    monkeypatch.setenv("GMLX_MSA_DISABLE", "1" if dense else "0")
+    seen: list = []
+    monkeypatch.setattr(hop, "load", lambda link, **kw: seen.append(kw) or SimpleNamespace())
+    prep = SimpleNamespace(model_path=model, vision=None, rope=None, identity="ab" * 32,
+                           priced=SimpleNamespace(facts={"model_type": "minimax_m3"}))
+    plan = SimpleNamespace(placements=[None, *[SimpleNamespace(node=n, start=s, end=e,
+                                                               kv_bytes=0)
+                                               for n, s, e in (("beta", 2, 4), ("gamma", 4, 6))]])
+    assert prepare.Splits._load(None, prep, plan, {"beta": None, "gamma": None}) is None
+    side = gguf_identity(str(tmp_path / "alpha" / "m-indexer.gguf"))
+    assert [kw["msa"] for kw in seen] == [
+        {"dense": True, "sidecar": None, "file": None} if dense else
+        {"dense": False, "sidecar": side, "file": "m-indexer.gguf"}] * 2
+
+
+def test_a_split_whose_own_sidecar_cannot_be_read_closes_its_links_and_is_declined(
+        tmp_path, monkeypatch):
+    """GMLX_INDEXER_SIDECAR naming a file that is not there fails this
+    Mac's own load too: the split sends no LOAD, closes the links it
+    opened, and is declined naming the sidecar."""
+    from gmlx.cluster import hop, prepare
+    from gmlx.cluster.errors import ClusterRefusal
+
+    model = _msa_mac(tmp_path / "alpha", None)
+    monkeypatch.setenv("GMLX_INDEXER_SIDECAR", str(tmp_path / "gone-indexer.gguf"))
+    seen: list = []
+    monkeypatch.setattr(hop, "load", lambda link, **kw: seen.append(kw))
+    closed: list = []
+    links = {n: SimpleNamespace(bye=lambda n=n: closed.append(n)) for n in ("beta", "gamma")}
+    prep = SimpleNamespace(model_path=model, vision=None, rope=None, identity="ab" * 32,
+                           priced=SimpleNamespace(facts={"model_type": "minimax_m3"}))
+    plan = SimpleNamespace(placements=[None, *[SimpleNamespace(node=n, start=s, end=e,
+                                                               kv_bytes=0)
+                                               for n, s, e in (("beta", 2, 4), ("gamma", 4, 6))]])
+    with pytest.raises(ClusterRefusal) as e:
+        prepare.Splits._load(None, prep, plan, links)
+    assert str(e.value) == (f"the indexer sidecar of m.gguf: GMLX_INDEXER_SIDECAR not found: "
+                            f"{tmp_path / 'gone-indexer.gguf'}")
+    assert seen == [] and closed == ["beta", "gamma"]
+
+
 def test_a_split_models_followers_bytes_show_in_its_view_and_count_nowhere_here(
         monkeypatch):
     from gmlx.serve.patches import routes

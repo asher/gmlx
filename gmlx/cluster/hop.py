@@ -55,19 +55,70 @@ _CARRY = _FLOATS + (protocol.Dtype.INT32, protocol.Dtype.INT64, protocol.Dtype.U
                     protocol.Dtype.BOOL)
 
 
+def rope_block(override) -> dict | None:
+    """The rope options of a load (a RopeOverride) as a LOAD carries them,
+    in the keys of a config's ``rope_scaling`` block, or None for none."""
+    if override is None or override.is_empty():
+        return None
+    from gmlx.load.rope_scaling import RopeOverride
+
+    out = {key: getattr(override, name) for key, name in RopeOverride._CONFIG_KEYS.items()
+           if getattr(override, name) is not None}
+    return out or None
+
+
+def msa_block(path: str) -> dict | None:
+    """How a load of the GGUF at ``path`` on this Mac runs the MSA sparse
+    attention of an architecture whose indexer may come from a sidecar
+    GGUF (``gmlx.load.loader.indexer_sidecar``), as a LOAD carries it:
+    ``dense`` when GMLX_MSA_DISABLE turns it off, and the identity and the
+    file name of the sidecar the load merges, which GMLX_INDEXER_SIDECAR
+    may name, None for none. None for any other architecture. Raises what
+    the search for the sidecar raises."""
+    from gmlx.commands.tool_preflight import _shards
+    from gmlx.load import loader
+    from gmlx.load.headerscan import scan_gguf, scan_shards
+
+    from .identity import gguf_identity
+
+    shards = _shards(path)
+    arch = scan_gguf(shards[0], include_tensors=False, array_limit=0).kv.get(
+        "general.architecture")
+    if arch not in loader._INDEXER_SIDECAR_ARCHS:
+        return None
+    names = [t.name for s in scan_shards(shards, array_limit=0) for t in s.tensors]
+    side = loader.indexer_sidecar(path, arch, names)
+    return {"dense": os.environ.get("GMLX_MSA_DISABLE", "") == "1",
+            "sidecar": gguf_identity(side) if side else None,
+            "file": os.path.basename(side) if side else None}
+
+
 def load(link, *, identity: str, file: str, start: int, end: int, kv_bytes: int,
-         settings: dict | None = None, on_continue=None) -> "Hop":
+         settings: dict | None = None, on_continue=None, vlm: dict | None = None,
+         rope: dict | None = None, msa: dict | None = None) -> "Hop":
     """Load layers ``[start, end)`` of the GGUF of ``identity``, which the
     follower finds by its basename ``file``, on ``link``'s follower with
     ``kv_bytes`` of KV room, and return its hop. ``settings`` are the
     family's settings here (``SegmentAdapter.settings``), which the
-    follower's own must match. Raises what the LOAD raises; a reply for
-    another range closes the link."""
-    meta = {"identity": identity, "file": file, "start": int(start), "end": int(end),
-            "kv_bytes": int(kv_bytes)}
+    follower's own must match. ``vlm``
+    (``gmlx.cluster.vision.VisionSplit.load_meta``) names the container
+    whose language model the layers belong to, and its config. ``rope``
+    (:func:`rope_block`) is the load's rope options, which the follower
+    applies as an unsplit load does. ``msa`` (:func:`msa_block`) is how the
+    coordinator's load runs its sparse attention, which the follower's
+    must run alike. Raises what the LOAD raises; a reply for another range
+    closes the link."""
+    req = {"identity": identity, "file": file, "start": int(start), "end": int(end),
+           "kv_bytes": int(kv_bytes)}
     if settings:
-        meta["settings"] = {str(k): str(v) for k, v in settings.items()}
-    reply = link.request(Op.LOAD, meta=meta, on_continue=on_continue)
+        req["settings"] = {str(k): str(v) for k, v in settings.items()}
+    if vlm is not None:
+        req["vlm"] = vlm
+    if rope is not None:
+        req["rope"] = rope
+    if msa is not None:
+        req["msa"] = msa
+    reply = link.request(Op.LOAD, meta=req, on_continue=on_continue)
     meta = reply.meta or {}
     if not reply.model or (meta.get("start"), meta.get("end")) != (int(start), int(end)):
         link.close("a LOAD reply for another range")

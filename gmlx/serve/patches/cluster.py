@@ -26,7 +26,9 @@ section of ``/v1/metrics`` read the node this module keeps.
 
 A segment's GGUF is looked up by its file name in ``cluster.push_dir``,
 then each ``server.model_dirs`` entry, then the folder of each configured
-model, and taken only when its identity is the one the LOAD names.
+model, and taken only when its identity is the one the LOAD names. The
+listener also takes the GGUFs paired Macs push (``gmlx.cluster.push``),
+into ``cluster.push_dir``, else the first ``server.model_dirs`` entry.
 """
 from __future__ import annotations
 
@@ -226,6 +228,16 @@ def segment_dirs(cfg, model_paths=()) -> list[str]:
     return out
 
 
+def _live_config(cfg):
+    """A call that gives the server's config as its last reload left it,
+    when ``cfg`` is the config the server registered; else ``cfg``."""
+    from gmlx.serve import bridge_vlm as serving
+
+    if serving.server_config() is not cfg:
+        return cfg
+    return lambda: serving.server_config() or cfg
+
+
 def start_cluster(cfg, pool, *, model_paths=(), home=None, addresses=None,
                   retry_s: float = RETRY_S) -> ServeNode | None:
     """Start the listener of ``cfg.cluster`` and host segments on it in
@@ -241,6 +253,7 @@ def start_cluster(cfg, pool, *, model_paths=(), home=None, addresses=None,
     from gmlx.cluster.link import Timeouts
     from gmlx.cluster.listener import Listener
     from gmlx.cluster.pairing import ClusterHome
+    from gmlx.cluster.push import GB, Receiver, push_folder
 
     ccfg = cfg.cluster
     home = home if home is not None else ClusterHome()
@@ -251,7 +264,10 @@ def start_cluster(cfg, pool, *, model_paths=(), home=None, addresses=None,
                    timeouts=Timeouts.from_cfg(ccfg))
     # Its handlers are in place before the port opens, so no peer meets a
     # listener that serves no segment.
-    hosting = Hosting(lst, pool, resolve_in(segment_dirs(cfg, model_paths)))
+    hosting = Hosting(lst, pool, resolve_in(segment_dirs(cfg, model_paths)),
+                      coordinate=ccfg.coordinate)
+    Receiver(lst, push_folder(cfg), int(ccfg.push_reserve_gb * GB),
+             model_dirs=getattr(cfg, "model_dirs", None) or (), config=_live_config(cfg))
     node = ServeNode(lst, hosting, pool=pool, home=home, ccfg=ccfg, name=name)
     # Quiet on a taken port, which this function says itself.
     if lst.start(retry=True):

@@ -75,7 +75,8 @@ from gmlx.cluster import memory as cluster_memory
 from gmlx.cluster.memory import ANY
 
 from .residency_types import (SEGMENT_KIND, SegmentNoRoom, _Drained,
-                              _DrainWait, _Entry, _log, _victim_order)
+                              _DrainWait, _Entry, _log, _victim_order,
+                              rehoming_load)
 
 # The monotonic deadline of the load or LoRA turn on this thread, which
 # every settle and drain wait in it shares; None outside one.
@@ -304,8 +305,12 @@ class _Segments:
         the load fits. Empty, with none marked, when the landed peer
         snapshots or the idle entries make the room, or the busy segments
         cannot. The snapshots count first, as the eviction takes them
-        first."""
-        held = self._resident_bytes() - self._ready_snaps()
+        first. Another load's build in flight is not counted: it lands
+        busy or idle, which the walk cannot tell. Once it is in, only the
+        measure under the build lock (``_drain_measured``) drains for it,
+        counting it busy or idle as it is; the eviction takes it only when
+        it is idle. The load of the same entry takes it then."""
+        held = self._resident_bytes() - self._building - self._ready_snaps()
         count = len(self._entries)
 
         def fits() -> bool:
@@ -377,7 +382,11 @@ class _Segments:
         taken by another load meanwhile. ``drained`` boxes the bytes it
         holds in ``_drain_held``, one hold for all the attempts, which
         the caller lets go with ``_drain_done``; a wait that raises lets
-        go of one it set itself."""
+        go of one it set itself. A re-home's load drains nothing
+        (``_rehome_room``), and a build in flight counts no bytes against
+        it (``_drain_for``)."""
+        if rehoming_load():
+            return
         with self._lock:
             drain = self._drain_for(incoming)
             if not drain:
@@ -426,8 +435,10 @@ class _Segments:
         (``retried``) takes them and returns, so the segments marked keep
         draining for its retry; one that goes on in another mode, the
         keep and table steps, takes nothing and marks nothing new, and
-        those marked before keep draining."""
-        if short <= 0:
+        those marked before keep draining. A re-home's load, whole or its
+        split formed again, takes nothing (``rehoming_load``): its gate
+        defers, and its keep and table steps take their other mode."""
+        if short <= 0 or rehoming_load():
             return
         late = time.monotonic() >= self._wait_deadline()
         if late and not retried:

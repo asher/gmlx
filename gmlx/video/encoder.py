@@ -101,7 +101,7 @@ def attach_tower(handle, path: str, mmproj: str) -> None:
     from gmlx.gen import prefill_decay as pd
     from gmlx.image import text_encoder as te
     from gmlx.load import loadlog, vlm
-    from gmlx.load.headerscan import scan_gguf
+    from gmlx.load.headerscan import scan_gguf, scan_shards
     from gmlx.load.loader import (collect_after_load,
                                   materialize_module_arrays,
                                   weights_source_key)
@@ -117,7 +117,7 @@ def attach_tower(handle, path: str, mmproj: str) -> None:
     if getattr(text, "vision_tower", None) is not None:
         raise RuntimeError("the encoder holds its vision tower already")
     shards = find_split_shards(path)
-    scans = [scan_gguf(s, array_limit=1 << 62) for s in shards]
+    scans = scan_shards(shards, array_limit=1 << 62)
     kv = scans[0].kv
     arch = kv["general.architecture"]
     shapes = {t.name: list(t.shape) for s in scans for t in s.tensors}

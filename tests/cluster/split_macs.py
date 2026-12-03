@@ -43,6 +43,7 @@ class Spec:
     mmproj: str | None = None
     mmproj_paired: bool = False
     chat_template: str | None = None
+    rope_scaling: object = None
     loads: list = field(default_factory=list)
 
     def effective_adapters(self):
@@ -63,11 +64,22 @@ class Mac:
             from gmlx.serve import bridge_vlm
 
             split = bridge_vlm.get_build_split()
-            self.loads.append(SimpleNamespace(
-                path=model_path, split=split, spec=bridge_vlm.get_build_spec(),
-                env={k: os.environ.get(k) for k in SEEN_ENV}))
-            model = (bridge_vlm.load_serveable_model(model_path, split=split)[0]
-                     if split is not None else f"M:{model_path}")
+            spec = bridge_vlm.get_build_spec()
+            load = SimpleNamespace(path=model_path, split=split, spec=spec, model=None,
+                                   env={k: os.environ.get(k) for k in SEEN_ENV})
+            self.loads.append(load)
+            # The serve bridge loads a split's mmproj unless the split
+            # leaves out the one its folder paired.
+            mmproj = (None if split is None or split.drop_vision
+                      else getattr(spec, "mmproj", None))
+            # The rope options reach the load as the serve bridge passes
+            # them.
+            rope = getattr(spec, "rope_scaling", None)
+            model = (bridge_vlm.load_serveable_model(
+                model_path, mmproj_path=mmproj, split=split,
+                **({"rope_override": rope} if rope is not None else {}))[0]
+                if split is not None else f"M:{model_path}")
+            load.model = model
             self.proxy.apc_manager = f"APC:{model_path}"
             self.proxy.response_generator = f"RG:{model_path}"
             self.proxy.model_cache = {"cache_key": (model_path, adapter_path, model_kind),

@@ -263,11 +263,13 @@ def installed_bridge(monkeypatch):
             adapter_gguf=None, stream=None, moe_experts=None,
             moe_expert_mass=None, moe_miss_shed=None, moe_layer_shed=None,
             moe_prestage=None, feeder_prefill=None, feeder_decode=None,
-            fast_disk=None, decision=False, split=None):
+            fast_disk=None, decision=False, split=None, rope_override=None):
         serveable_calls.append((model_path, mmproj_path, hf_source, chat_template))
         spy.splits.append(split)
+        spy.ropes.append(rope_override)
         return ("SERVEABLE", model_path, mmproj_path)
     spy.splits = []
+    spy.ropes = []
 
     # Fresh install over the sentinel so `original` is the sentinel.
     monkeypatch.setattr(gen, serving._BRIDGE_FLAG, False, raising=False)
@@ -318,8 +320,8 @@ def test_text_route_threads_build_spec_chat_template(installed_bridge):
 def building_split(monkeypatch):
     """Publish a split for the build, as residency does under its build
     lock; the spy's ``splits`` records what each load got."""
-    def publish(drop_vision=False):
-        split = types.SimpleNamespace(drop_vision=drop_vision)
+    def publish(drop_vision=False, vision=None):
+        split = types.SimpleNamespace(drop_vision=drop_vision, vision=vision)
         serving.set_build_split(split)
         return split
     monkeypatch.setattr(serving, "_GGUF_MTP_REGISTRY", {})
@@ -350,6 +352,38 @@ def test_a_split_build_refuses_an_mmproj_it_keeps_or_a_drafter(installed_bridge,
     building_split()
     with pytest.raises(ClusterRefusal, match=f"^llm.gguf is split, so it loads with no "
                                              f"{kept}$"):
+        patched("/m/llm.gguf")
+    assert serveable_calls == []
+
+
+def test_a_split_build_with_its_vision_loads_the_vlm_with_the_split_and_the_rope(
+        installed_bridge, building_split):
+    """A split that keeps the vision of the mmproj its load names loads
+    the VLM, with the split and the model's rope options."""
+    from gmlx.load.rope_scaling import RopeOverride
+
+    patched, _, serveable_calls = installed_bridge
+    serving.register_gguf_vlm("/m/llm.gguf", "/m/mmproj.gguf")
+    split = building_split(vision=types.SimpleNamespace(mmproj="/m/mmproj.gguf"))
+    rope = RopeOverride(rope_scaling="linear", rope_scale=4.0)
+    serving.set_build_spec(types.SimpleNamespace(rope_scaling=rope))
+    try:
+        patched("/m/llm.gguf")
+    finally:
+        serving.set_build_spec(None)
+    assert serveable_calls == [("/m/llm.gguf", "/m/mmproj.gguf", None, None)]
+    assert serving.load_serveable_model.splits == [split]
+    assert serving.load_serveable_model.ropes == [rope]
+
+
+def test_a_split_build_refuses_a_load_that_names_no_mmproj_for_its_vision(
+        installed_bridge, building_split):
+    from gmlx.cluster.errors import ClusterRefusal
+
+    patched, _, serveable_calls = installed_bridge
+    building_split(vision=types.SimpleNamespace(mmproj="/m/mmproj.gguf"))
+    with pytest.raises(ClusterRefusal, match="^llm.gguf is split with the vision of "
+                                             "mmproj.gguf, which its load does not name$"):
         patched("/m/llm.gguf")
     assert serveable_calls == []
 

@@ -37,7 +37,7 @@ gmlx help serve       # the same as gmlx serve --help
 | [`gmlx kld`](#gmlx-kld) | Measure the KL divergence of a GGUF from a reference GGUF over a text. |
 | [`gmlx image`](#gmlx-image) | Generate images from GGUF diffusion models. |
 | [`gmlx comfyui`](#gmlx-comfyui) | Put the gmlx node pack into ComfyUI, or remove it. |
-| [`gmlx cluster`](#gmlx-cluster) | Pair Macs on a Thunderbolt cable, show them, or remove one. |
+| [`gmlx cluster`](#gmlx-cluster) | Pair Macs on a Thunderbolt cable, show or remove them, plan a split, or copy a model to one. |
 | [`gmlx doctor`](#gmlx-doctor) | Check the runtime, config, models and services. |
 | [`gmlx completion`](#gmlx-completion) | Print a shell completion script. |
 
@@ -1814,6 +1814,7 @@ gmlx cluster status
 gmlx cluster remove studio
 gmlx cluster plan big
 gmlx cluster bench big --save-profile
+gmlx cluster push big --to studio
 ```
 
 `pair` without a code prints a code, offers this Mac on the Thunderbolt
@@ -1837,9 +1838,11 @@ nothing takes the code, so press Ctrl-C and run `pair` again with
 | `--config FILE` | The first default location | Read the cluster block from this config. |
 
 `status` prints this Mac's name, whether the cluster is on and why, the
-Thunderbolt bridge and its addresses, and for each paired Mac whether it
-answers, with its round trip, chip, RAM and gmlx version. A paired Mac
-answers only while a gmlx process there holds the cluster port.
+Thunderbolt bridge and its addresses, the part files of pushes to this
+Mac that did not finish, with their sizes, and for each paired Mac
+whether it answers, with its round trip, chip, RAM and gmlx version. A
+paired Mac answers only while a gmlx process there holds the cluster
+port.
 
 | Flag | Default | Meaning |
 |------|---------|---------|
@@ -1896,6 +1899,19 @@ saved; the `--out` file is written either way.
 | `--api-key KEY` | `GMLX_API_KEY`, else the config's `server.api_key` | The server's API key. A key given here shows in the process list, so prefer `GMLX_API_KEY`. |
 | `--restore-wait S` | `120` | Seconds to send a pin again while the model is still in use, for each arm and to put the old pin back. |
 | `--config FILE` | The running server, else the first default location | Read the server's address and key from this config. |
+
+`push MODEL` copies the GGUF, every shard of a split one, over the cable
+to a paired Mac whose gmlx server is running, into that Mac's
+`cluster.push_dir`, as [Copy a model to another Mac](cluster.md#copy-a-model-to-another-mac)
+describes. It sends nothing when that Mac holds the same GGUF, never
+overwrites a file, and resumes a push that stopped.
+
+| Flag | Default | Meaning |
+|------|---------|---------|
+| `MODEL`, positional | None | A GGUF, or a model id or alias of the config. |
+| `--to NAME` | The only paired Mac | The paired Mac to copy it to, by name or node id. |
+| `--verify-only` | Off | Say whether that Mac holds the GGUF, with the same identity, and send nothing; exits 1 when it does not. |
+| `--config FILE` | The first default location | Read the cluster block and the model from this config. |
 
 ## gmlx doctor
 

@@ -18,11 +18,13 @@ back-off of ``BACKOFF_S`` that doubles at each failure up to
 ``BACKOFF_MAX_S``), plans over their STAT offers and loads each remote
 segment over a link of its own, in parallel. A Mac that answers
 ``E_NO_ROOM``, has no copy of the file, or drops the link is left out and
-the split is planned again without it. A Mac that answers
-``E_COORDINATOR`` coordinates or serves the model itself: this Mac takes
-the path it takes without a cluster and logs which Mac that is. A split
-that cannot be made leaves ``declined`` set, the build takes today's
-path, and the line says why; under ``always`` it is a ``ClusterRefusal``.
+the split is planned again without it; for a Mac with no copy, the line
+names the ``gmlx cluster push`` command that copies it there. A Mac that
+answers ``E_COORDINATOR`` coordinates or serves the model itself: this
+Mac takes the path it takes without a cluster and logs which Mac that
+is. A split that cannot be made leaves ``declined`` set, the build takes
+today's path, and the line says why; under ``always`` it is a
+``ClusterRefusal``.
 
 A pin set at run time (:meth:`Splits.pin`, ``POST /v1/cluster/pin``)
 fixes the Macs, the cuts or both of a model's next loads, which then split
@@ -44,6 +46,7 @@ the file or serves it whole (``gmlx.cluster.host``).
 """
 from __future__ import annotations
 
+import dataclasses
 import functools
 import logging
 import math
@@ -51,10 +54,14 @@ import os
 import threading
 import time
 from dataclasses import dataclass, field
+from typing import TYPE_CHECKING
 
 from .errors import (ClusterError, ClusterRefusal, ClusterRemoteError, NeedsPeers,
                      SplitYielded, Status)
 from .placement import KIND_SPLIT, Offer, Pins, Plan, Priced
+
+if TYPE_CHECKING:
+    from .vision import VisionSplit
 
 _log = logging.getLogger(__name__)
 
@@ -79,11 +86,14 @@ def split_env(env, spec) -> dict:
     return out
 
 
-def kept_here(spec, env, policy: str) -> tuple[str | None, bool]:
+def kept_here(spec, env, policy: str, model_path=None) -> tuple[str | None, bool]:
     """``(setting, drop_vision)``: the setting of ``spec`` that keeps the
     model on one Mac, or None, and whether the split drops an mmproj the
     folder scan paired, which ``always`` does. ``env`` is the build's env
-    window."""
+    window. An mmproj whose family a split covers
+    (``gmlx.cluster.vision``) keeps nothing here: its tower runs on the
+    coordinator. That reads the headers of ``model_path`` and the mmproj;
+    with no ``model_path`` every mmproj is taken as one no split covers."""
     env = env or {}
     if getattr(spec, "stream", None) is not None:
         return f"stream: {spec.stream}", False
@@ -96,7 +106,12 @@ def kept_here(spec, env, policy: str) -> tuple[str | None, bool]:
         return "kv_bits" if env.get("KV_BITS") else "kv_quant_scheme", False
     if getattr(spec, "asr", None):
         return "asr", False
-    if getattr(spec, "mmproj", None):
+    mmproj = getattr(spec, "mmproj", None)
+    if mmproj:
+        from .vision import splits_with
+
+        if model_path is not None and splits_with(str(model_path), str(mmproj)):
+            return None, False
         if not getattr(spec, "mmproj_paired", False):
             return "mmproj", False
         if policy != "always":
@@ -148,6 +163,15 @@ class Prepared:
     # Whether the split saves what it measured when it closes: false under
     # a pin set with learn false.
     learn: bool = True
+    # The mmproj the split keeps on this Mac, and once priced, its
+    # container's type and config (gmlx.cluster.vision.VisionSplit).
+    mmproj: str | None = None
+    vision: VisionSplit | None = None
+    # Whether the folder scan paired the mmproj, not the user.
+    paired: bool = False
+    # The load's rope options (a RopeOverride), which the config of a
+    # split's vision, its price and each remote segment's LOAD carry.
+    rope: object = None
 
     @property
     def ready(self) -> bool:
@@ -175,11 +199,18 @@ class Prepared:
 
     def install(self, model):
         """Install the split on ``model``, loaded with :meth:`segment`:
-        the ``Split`` the pool's entry keeps."""
+        the ``Split`` the pool's entry keeps. A split with vision installs
+        on the container's language model."""
         from . import coordinator
         from .contract import adapter_for
 
-        adapter = adapter_for(self.priced.facts["model_type"])
+        if self.vision is not None:
+            from .vision import owner_of, vision_adapter
+
+            model = owner_of(model, self.vision.model_type)
+            adapter = vision_adapter(self.vision.model_type, self.vision.config)
+        else:
+            adapter = adapter_for(self.priced.facts["model_type"])
         if adapter is None:
             raise ClusterRefusal(f"{os.path.basename(self.model_path)} has no cluster adapter")
         from .profile import head_layers
@@ -202,6 +233,26 @@ class Prepared:
             hop.unload()
         _log.warning("cluster: %s; this Mac loads %s as it does without a cluster",
                      self.declined, name)
+
+    def template(self) -> "Prepared":
+        """This make's plan, price and settings, with no hop, split or
+        claim: what forms the split again (:meth:`again`). Holds nothing
+        of the model it built."""
+        return dataclasses.replace(self, hops=[], split=None, taken=False, claimed=False,
+                                   building=False, yielded=None)
+
+    def again(self, hops) -> "Prepared":
+        """The split of this template formed again over ``hops``, the
+        remote segments of the split it built, still loaded: its plan,
+        cuts and peers, with no new LOAD. It claims the file with its
+        build started, in one hold of the claims' lock, so every LOAD of
+        the file is answered E_COORDINATOR until it closes and none makes
+        it give way."""
+        prep = dataclasses.replace(self, hops=list(hops), split=None, taken=False,
+                                   claimed=False, building=False, yielded=None, tried=True,
+                                   declined=None, coordinator=None)
+        self.splits._begin(prep, building=True)
+        return prep
 
     def close(self) -> None:
         """Close every hop no pool entry took, an installed split's too,
@@ -263,18 +314,23 @@ class Splits:
         pinned, learn = self.pin_state(model_path)
         if pinned is not None:
             policy = "always"
-        why, drop_vision = kept_here(spec, env, policy)
+        why, drop_vision = kept_here(spec, env, policy, model_path)
         if why is not None:
-            if policy == "always":
+            # A Mac that coordinates no split refuses no load for it.
+            if policy == "always" and self.ccfg.coordinate != "never":
                 raise ClusterRefusal(
                     f"cluster: always cannot split {os.path.basename(model_path)}: {why} "
                     "keeps it on one Mac; remove that setting or set cluster: auto")
             self._say_once(model_path, why, f"cluster: {os.path.basename(model_path)} "
                            f"stays on this Mac if it does not fit: {why} keeps it on one Mac")
             return None
+        mmproj = getattr(spec, "mmproj", None)
         prep = Prepared(self, str(model_path), policy,
                         pinned if pinned is not None else Pins.of(setting), setting,
-                        drop_vision=drop_vision, env=split_env(env, spec), learn=learn)
+                        drop_vision=drop_vision, env=split_env(env, spec), learn=learn,
+                        mmproj=None if drop_vision or not mmproj else str(mmproj),
+                        paired=bool(getattr(spec, "mmproj_paired", False)),
+                        rope=getattr(spec, "rope_scaling", None))
         if policy == "always":
             try:
                 self.make(prep, None)
@@ -408,10 +464,12 @@ class Splits:
                 raise SplitYielded(prep.yielded)
             prep.building = True
 
-    def _begin(self, prep: Prepared) -> None:
+    def _begin(self, prep: Prepared, *, building: bool = False) -> None:
         with self._lock:
             self._claims.setdefault(prep.identity, []).append(prep)
             prep.claimed = True
+            if building:
+                prep.building = True
 
     def _end(self, prep: Prepared) -> None:
         with self._lock:
@@ -446,10 +504,13 @@ class Splits:
         ``always`` for a split that cannot be made, unless another Mac
         coordinates the model. With no paired Mac up it neither prices
         the model nor claims the file."""
-        from . import placement
         from .identity import file_identity, gguf_identity
 
         if prep.tried:
+            return
+        if self.ccfg.coordinate == "never":
+            prep.tried = True
+            self._never(prep, short)
             return
         if self.none_up(prep):
             return
@@ -460,18 +521,10 @@ class Splits:
         # read raises as it did.
         prep.identity = file_identity(prep.model_path) or gguf_identity(prep.model_path)
         self._begin(prep)
-        try:
-            if prep.priced is None:
-                s = prep.setting
-                prep.priced = placement.price_for(prep.model_path, ctx=getattr(s, "ctx", None),
-                                                  width=getattr(s, "width", None),
-                                                  env=prep.env)
-            if prep.priced.refusal is not None:
-                prep.declined = prep.priced.refusal
-            else:
-                self._plan_and_load(prep, short, skipped)
-        except ClusterError as e:
-            prep.declined = str(e)
+        self._price_and_load(prep, short, skipped)
+        if not prep.ready and prep.coordinator is None and self._without_vision(prep, skipped):
+            skipped = []
+            self._price_and_load(prep, short, skipped)
         if prep.ready:
             _log.warning("cluster: %s is split over %s, cut at layer%s %s", name,
                          ", ".join(prep.plan.nodes), "" if len(prep.plan.cuts) == 1 else "s",
@@ -488,6 +541,98 @@ class Splits:
             return
         prep.declined = "; ".join([*skipped, prep.declined or "no split fits"])
         self._not_split(prep)
+
+    def _price_and_load(self, prep: Prepared, short: str | None, skipped: list) -> None:
+        """Price ``prep`` once, then plan and load its split; leaves
+        ``prep.declined`` set when it cannot be made."""
+        try:
+            if prep.priced is None:
+                self._price(prep)
+            if prep.priced.refusal is not None:
+                prep.declined = prep.priced.refusal
+            else:
+                self._plan_and_load(prep, short, skipped)
+        except ClusterError as e:
+            prep.declined = str(e)
+
+    def _price(self, prep: Prepared) -> None:
+        """Price ``prep`` under its rope options, with the vision of its
+        mmproj when it keeps one. Raises ClusterRefusal for a pair whose
+        split cannot be built, whatever failed in its config or its spec."""
+        from gmlx.load.rope_scaling import override_scope
+
+        from . import placement
+
+        s = prep.setting
+        mm = os.path.basename(prep.mmproj) if prep.mmproj is not None else None
+        if prep.mmproj is not None and prep.vision is None:
+            from .vision import vision_split
+
+            try:
+                # The rope options reach the text config the vision's
+                # container is built from, as an unsplit load's do.
+                with override_scope(prep.rope):
+                    prep.vision = vision_split(prep.model_path, prep.mmproj)
+            except ClusterError:
+                raise
+            except Exception as e:  # noqa: BLE001 - any failure keeps the split out
+                raise ClusterRefusal(f"the config of {os.path.basename(prep.model_path)} "
+                                     f"with {mm} cannot be built: {e}") from None
+            if prep.vision is None:
+                raise ClusterRefusal(f"no split keeps the vision of {mm}")
+        try:
+            prep.priced = placement.price_for(prep.model_path, ctx=getattr(s, "ctx", None),
+                                              width=getattr(s, "width", None), env=prep.env,
+                                              vision=prep.vision, rope=prep.rope)
+        except ClusterError:
+            raise
+        except Exception as e:  # noqa: BLE001 - as for the config
+            if prep.vision is None:
+                raise
+            raise ClusterRefusal(f"the language model of {os.path.basename(prep.model_path)} "
+                                 f"with {mm} cannot be split: {e}") from None
+
+    def _without_vision(self, prep: Prepared, skipped: list) -> bool:
+        """Under ``always``, a model whose mmproj the folder scan paired and
+        whose split with that vision cannot be made splits without it, as
+        ``always`` split such a model before its vision could be split:
+        with one line naming why, this resets ``prep`` to the text split
+        and returns True. Never for an mmproj the user named."""
+        if prep.policy != "always" or not prep.paired or prep.mmproj is None:
+            return False
+        _log.warning("cluster: %s does not split with the vision of %s (%s); cluster: always "
+                     "splits it without its mmproj", os.path.basename(prep.model_path),
+                     os.path.basename(prep.mmproj),
+                     "; ".join([*skipped, prep.declined or "no split fits"]))
+        prep.mmproj = prep.vision = prep.priced = prep.declined = None
+        prep.drop_vision = True
+        return True
+
+    def _never(self, prep: Prepared, short: str | None) -> None:
+        """Under ``cluster.coordinate: never``: no split, under ``always``
+        too, and one line naming the paired Mac to send the model's
+        requests to: of the ones that are up and coordinate splits, the
+        one that offers the most room. The load goes on as it does
+        without a cluster."""
+        name = os.path.basename(prep.model_path)
+        skipped: list[str] = []
+        best = None
+        for peer in self._up(prep.pins, skipped):
+            got = self._reach(peer, skipped)
+            if got is None:
+                continue
+            link, offer, stat = got
+            link.bye()
+            if str(stat.get("coordinate") or "auto") == "never":
+                continue
+            if best is None or offer.room_bytes > best.room_bytes:
+                best = offer
+        prep.declined = "this Mac does not coordinate a split (cluster.coordinate: never)"
+        to = (f"send its requests to {best.name}, which coordinates splits" if best is not None
+              else "no paired Mac that is up coordinates a split")
+        why = f"does not fit this Mac ({short})" if short else f"is cluster: {prep.policy}"
+        _log.warning("cluster: %s %s, and %s: %s; it loads here as it does without a cluster",
+                     name, why, prep.declined, to)
 
     def _not_split(self, prep: Prepared) -> None:
         """The line of a split that cannot be made, or under ``always``
@@ -513,7 +658,7 @@ class Splits:
             for peer in peers:
                 got = self._reach(peer, skipped)
                 if got is not None:
-                    links[peer.name], offer = got
+                    links[peer.name], offer, _stat = got
                     offers.append(offer)
             objective = placement.objective_of(prep.setting, self.ccfg, prep.env)
             plan = placement.plan_priced(prep.priced, offers, policy=prep.policy,
@@ -542,7 +687,7 @@ class Splits:
                 prep.coordinator = peer
                 prep.declined = f"{peer} {said or 'coordinates it'}"
                 return
-            skipped.append(f"{peer} is left out: {err}")
+            skipped.append(f"{peer} is left out: {err}{_push_hint(err, prep.model_path, peer)}")
             peers = [p for p in peers if p.name != peer]
 
     def _peers(self, pins: Pins | None) -> list:
@@ -587,8 +732,9 @@ class Splits:
         return got
 
     def _reach(self, peer, skipped: list):
-        """``(link, offer)`` of a paired Mac that is up, else None with the
-        line saying why in ``skipped``. A Mac that cannot be reached is not
+        """``(link, offer, stat)`` of a paired Mac that is up, with the
+        meta of its STAT reply, else None with the line saying why in
+        ``skipped``. A Mac that cannot be reached is not
         tried again for its back-off: ``BACKOFF_S``, doubled at each
         failure in a row up to ``BACKOFF_MAX_S``."""
         from .identity import node_info
@@ -620,15 +766,17 @@ class Splits:
             link.bye()
             skipped.append(f"{peer.name} is left out: it reports no RAM")
             return None
-        return link, offer
+        return link, offer, stat
 
     def _load(self, prep: Prepared, plan: Plan, links: dict):
         """Load each remote placement of ``plan`` on its Mac's link, in
         parallel. None when every one loaded, with the hops on ``prep``;
         else ``(peer, error)`` of the first that failed, with every hop
-        that loaded unloaded and every link closed."""
+        that loaded unloaded and every link closed. Raises ClusterRefusal,
+        with every link closed, when this Mac cannot read the indexer
+        sidecar its own load would merge."""
         from .contract import adapter_for
-        from .hop import load
+        from .hop import load, msa_block, rope_block
 
         remote = plan.placements[1:]
         out: list = [None] * len(remote)
@@ -636,12 +784,21 @@ class Splits:
         name = os.path.basename(prep.model_path)
         adapter = adapter_for(prep.priced.facts["model_type"])
         settings = adapter.settings() if adapter is not None else {}
+        vlm = prep.vision.load_meta() if prep.vision is not None else None
+        rope = rope_block(prep.rope)
+        try:
+            # This Mac's segment merges its own indexer sidecar: each
+            # follower's must merge the same, under the same settings.
+            msa = msa_block(prep.model_path)
+        except (OSError, ValueError) as e:
+            _bye(links.values())
+            raise ClusterRefusal(f"the indexer sidecar of {name}: {e}") from None
 
         def one(i, p):
             try:
                 out[i] = load(links[p.node], identity=prep.identity, file=name,
                               start=p.start, end=p.end, kv_bytes=int(p.kv_bytes),
-                              settings=settings)
+                              settings=settings, vlm=vlm, rope=rope, msa=msa)
             except Exception as e:  # noqa: BLE001 - that Mac is left out of the plan
                 errors[i] = e
         threads = [threading.Thread(target=one, args=(i, p), daemon=True,
@@ -660,6 +817,16 @@ class Splits:
                 hop.unload()
         _bye(links.values())
         return remote[bad].node, errors[bad]
+
+
+def _push_hint(err, path: str, peer: str) -> str:
+    """For a Mac that holds no copy of the file: the command that copies
+    it there."""
+    import shlex
+
+    if isinstance(err, ClusterRemoteError) and err.status == Status.E_NOT_FOUND:
+        return f"; copy it there with `gmlx cluster push {shlex.quote(path)} --to {peer}`"
+    return ""
 
 
 def _bye(links) -> None:

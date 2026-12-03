@@ -1676,6 +1676,15 @@ def test_header_meta_invalidates_on_mtime_size_change(_hm, tmp_path):
     assert _hm["n"] == 2
 
 
+def test_no_test_writes_the_header_cache_of_the_user_running_the_suite():
+    """The suite runs with a cache folder of its own (conftest.py), so the
+    header-meta cache that every scan of a test writes lands there, out of
+    the home folder of the user running it."""
+    home = os.path.realpath(os.path.expanduser("~"))
+    got = os.path.realpath(disc._header_cache_path())
+    assert not (got + os.sep).startswith(home + os.sep), got
+
+
 def test_header_meta_unreadable_is_silent_none(monkeypatch, tmp_path, capsys):
     monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / "xdg"))
     monkeypatch.setattr(disc, "_HEADER_MEMO", {})
@@ -2450,3 +2459,29 @@ def test_header_cache_keeps_the_speech_checkpoint(tmp_path, monkeypatch):
     monkeypatch.setattr(disc, "_HEADER_MEMO", {})
     disc.header_meta(p)
     assert len(reads) == 2
+
+
+def _llama(path, **strings):
+    """A small llama GGUF with one tensor and the given string values."""
+    import numpy as np
+    from gguf import GGUFWriter
+
+    w = GGUFWriter(str(path), "llama")
+    for key, value in strings.items():
+        w.add_string(key, value)
+    w.add_tensor("blk.0.attn_q.weight", np.zeros(64, dtype=np.float32))
+    w.write_header_to_file()
+    w.write_kv_data_to_file()
+    w.write_tensors_to_file()
+    w.close()
+
+
+def test_a_gguf_whose_header_does_not_classify_hides_no_other_model(tmp_path, capsys):
+    """One GGUF of a folder holds a value of the wrong type, as a broken
+    converter writes it: the scan skips that file with one line naming it,
+    and the other models stay discovered."""
+    _llama(tmp_path / "Good-Q4_K_M.gguf")
+    _llama(tmp_path / "Bad-Q4_K_M.gguf", **{"llama.nextn_predict_layers": "x"})
+    assert [m.id for m in _scan(tmp_path)] == ["good-q4"]
+    lines = [ln for ln in capsys.readouterr().err.splitlines() if "Bad-Q4_K_M" in ln]
+    assert len(lines) == 1 and "Bad-Q4_K_M.gguf: its header does not classify: " in lines[0]

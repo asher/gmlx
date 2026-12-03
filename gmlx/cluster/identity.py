@@ -274,10 +274,17 @@ def version_refusal(mine: dict, theirs: dict, *, skew_ok: bool | None = None
 def gguf_identity(path: str) -> str:
     """sha256 of the tensor table, the shard sizes and sixteen 64 KiB data
     probes of a (possibly split) GGUF."""
-    from gmlx.load.headerscan import scan_gguf
     from gmlx.load.preflight import find_split_shards
 
-    shards = find_split_shards(path)
+    return shards_identity(find_split_shards(path))
+
+
+def shards_identity(shards) -> str:
+    """:func:`gguf_identity` of the GGUF whose shards are the files
+    ``shards``, in order. Their names play no part, so a received file is
+    checked before it takes its name."""
+    from gmlx.load.headerscan import scan_gguf
+
     h = hashlib.sha256(b"gmlx-gguf-identity-v1\n")
     spans = []
     for shard in shards:

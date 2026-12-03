@@ -611,13 +611,14 @@ def sha256_file(path: str) -> str:
 # identity digests cover, so a file is matched by its weights and never by
 # its name.
 
-def _view(path: str):
-    from gmlx.load.headerscan import scan_gguf
+def _view(path: str, shards: list | None = None):
+    from gmlx.load.headerscan import held_together, scan_gguf
     from gmlx.load.preflight import find_split_shards
 
     from .fingerprint import view_from_scans
 
-    return view_from_scans(scan_gguf(s) for s in find_split_shards(path))
+    with held_together():
+        return view_from_scans(scan_gguf(s) for s in (shards or find_split_shards(path)))
 
 
 def _kv(path: str) -> dict:
@@ -642,13 +643,14 @@ def wants_tower(family: str) -> bool:
     return bool(spec is not None and spec.vision_identity)
 
 
-def dit_identity(path: str) -> tuple[str, str] | None:
+def dit_identity(path: str, shards: list | None = None) -> tuple[str, str] | None:
     """(family, variant) of an image DiT GGUF, or None for any other
-    file."""
+    file. ``shards`` are the files of its shards when they are read from
+    files other than their names."""
     from .fingerprint import ImageModelError, identify
 
     try:
-        ident = identify(_view(path))
+        ident = identify(_view(path, shards))
     except (ImageModelError, OSError, ValueError):
         return None
     return ident.family.name, ident.variant

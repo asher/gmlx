@@ -107,6 +107,8 @@ def test_pins_under_a_server_never_are_refused():
     ({"bind": "*"}, "every network"),
     ({"bind": "0"}, "every network"),
     ({"load_timeout_s": 0}, "above 0"),
+    ({"coordinate": "always"}, "'always' is not one of auto, never"),
+    ({"rehome_idle_s": -1}, "at least 0"),
     ({"prot": 8790}, "prot"),
 ])
 def test_a_bad_cluster_block_is_refused(block, match):
@@ -117,15 +119,16 @@ def test_a_bad_cluster_block_is_refused(block, match):
 def test_the_cluster_block_parses():
     cfg = build_config({**_doc(), "cluster": {
         "enabled": True, "name": "studio", "port": 9000, "bind": "loopback",
-        "discover": False, "split": "always", "reserve_gb": 4, "timeout_s": 30,
-        "forward_timeout_s": 120, "load_queue_timeout_s": 900, "drain_wait_s": 0,
-        "load_timeout_s": 7200, "push_dir": "/models", "push_reserve_gb": 50,
-        "learn": False}})
+        "discover": False, "coordinate": "never", "split": "always", "reserve_gb": 4,
+        "timeout_s": 30, "forward_timeout_s": 120, "load_queue_timeout_s": 900,
+        "drain_wait_s": 0, "load_timeout_s": 7200, "rehome_idle_s": 0,
+        "push_dir": "/models", "push_reserve_gb": 50, "learn": False}})
     assert cfg.cluster == ClusterCfg(
         enabled=True, name="studio", port=9000, bind="loopback", discover=False,
-        split="always", reserve_gb=4.0, timeout_s=30.0, forward_timeout_s=120.0,
+        coordinate="never", split="always", reserve_gb=4.0, timeout_s=30.0,
+        forward_timeout_s=120.0,
         load_queue_timeout_s=900.0, drain_wait_s=0.0, load_timeout_s=7200.0,
-        push_dir="/models", push_reserve_gb=50.0, learn=False)
+        rehome_idle_s=0.0, push_dir="/models", push_reserve_gb=50.0, learn=False)
     assert ClusterCfg().learn is True
 
 

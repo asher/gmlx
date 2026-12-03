@@ -5,6 +5,8 @@
 It reads the pairing store at ``--home``, listens on loopback at a port
 the system picks, and hosts the segments its paired Macs place on it in a
 residency pool of ``--budget-gb``, finding their GGUFs in each ``--dir``.
+With ``--push-dir`` it takes the GGUFs its paired Macs push, into that
+folder, which it looks in first, and keeps ``--push-reserve-gb`` free.
 It prints ``port N`` on stdout once it listens, logs to stderr, and runs
 until its stdin closes or it is killed. With ``--coordinate`` it makes
 splits as well: each line ``load PATH`` on its stdin loads the GGUF at
@@ -67,6 +69,10 @@ def main(argv=None) -> int:
     ap.add_argument("--home", required=True, help="The pairing store's folder.")
     ap.add_argument("--name", required=True, help="This node's name.")
     ap.add_argument("--dir", action="append", default=[], help="A folder of GGUFs.")
+    ap.add_argument("--push-dir", default=None,
+                    help="Take the GGUFs paired Macs push, into this folder.")
+    ap.add_argument("--push-reserve-gb", type=float, default=20.0,
+                    help="The free disk space, in GiB, a push must leave.")
     ap.add_argument("--budget-gb", type=float, default=64.0,
                     help="The residency pool's budget, in GiB.")
     ap.add_argument("--read-resident", action="store_true",
@@ -98,7 +104,12 @@ def main(argv=None) -> int:
     pool = _ResidencyPool(proxy, _serve_load(proxy) if a.coordinate else _no_whole_load,
                           lambda: True, int(a.budget_gb * (1 << 30)), ())
     lst = Listener(home, name=a.name, port=0, addresses=[LOOPBACK])
-    hosting = Hosting(lst, pool, resolve_in(a.dir))
+    hosting = Hosting(lst, pool, resolve_in([*([a.push_dir] if a.push_dir else []), *a.dir]))
+    if a.push_dir:
+        from gmlx.cluster.push import GB, Receiver
+
+        Receiver(lst, os.path.abspath(a.push_dir), int(a.push_reserve_gb * GB),
+                 model_dirs=a.dir)
     if not lst.start():
         print(f"error: {lst.refusal or 'the listener did not start'}", file=sys.stderr)
         hosting.close()

@@ -17,7 +17,7 @@ Shape (see ``docs/config.md`` for the full reference)::
     talk:      {model, voice, speed, system, language, max_tokens, mode, wake_word, wake_threshold, vad, input_device, output_device, chime, brain, push_to_talk_modifier}
     launch:    {container: {enabled, mount_cwd, mounts, volumes, forward, network, cpus, memory, ssh_agent, env, open_browser, paste_copy_max, clients}}
     assistant: {max_tool_rounds, tool_timeout_s, mcp, memory}   # shared tool-loop assistant
-    cluster:   {enabled, name, port, bind, discover, transport, peers, split, optimize, prefill_weight, learn, reserve_gb, timeout_s, forward_timeout_s, load_queue_timeout_s, load_timeout_s, drain_wait_s, push_dir, push_reserve_gb}
+    cluster:   {enabled, name, port, bind, discover, transport, peers, coordinate, split, optimize, prefill_weight, learn, reserve_gb, timeout_s, forward_timeout_s, load_queue_timeout_s, load_timeout_s, drain_wait_s, rehome_idle_s, push_dir, push_reserve_gb}
     theme:     <name>                             # chat default theme (--theme overrides)
     themes:    {<name>: {<slot>: {bold, dim, italic, underline, fg16, rgb}, extends, code_theme, ptk_toolbar}}
 
@@ -222,14 +222,15 @@ _MEMORY_KEYS = frozenset({"enabled", "path", "top_k", "extract",
                           "ttl_days", "max_items"})
 _ASSISTANT_ALIAS_KEYS = frozenset({"model", "memory", "mcp"})
 _CLUSTER_KEYS = frozenset({"enabled", "name", "port", "bind", "discover",
-                           "transport", "peers", "split", "optimize", "prefill_weight",
-                           "learn", "reserve_gb", "timeout_s",
+                           "transport", "peers", "coordinate", "split", "optimize",
+                           "prefill_weight", "learn", "reserve_gb", "timeout_s",
                            "forward_timeout_s", "load_queue_timeout_s",
-                           "load_timeout_s", "drain_wait_s", "push_dir",
-                           "push_reserve_gb"})
+                           "load_timeout_s", "drain_wait_s", "rehome_idle_s",
+                           "push_dir", "push_reserve_gb"})
 _MODEL_CLUSTER_KEYS = frozenset({"split", "nodes", "cuts", "ctx", "width", "optimize",
                                  "prefill_weight"})
 CLUSTER_SPLITS = ("auto", "never", "always")
+CLUSTER_COORDINATE = ("auto", "never")
 # A paired Mac's own settings under cluster.peers.
 _PEER_KEYS = frozenset({"transport"})
 # What a split's profile times choose its cuts for (gmlx.cluster.placement).
@@ -1093,6 +1094,8 @@ class ClusterCfg:
     # Each paired Mac's own settings by its name: {"transport": ...}, over
     # the one above.
     peers: dict = field(default_factory=dict)
+    # never: this Mac makes no split; it holds layers for the Macs that do.
+    coordinate: str = "auto"
     split: str = "auto"
     # What a split's profile times choose its cuts for: balanced, decode or
     # prefill, and the share of prefill in balanced.
@@ -1107,6 +1110,9 @@ class ClusterCfg:
     # Most seconds a model load or a file transfer may take in all.
     load_timeout_s: float = 3600.0
     drain_wait_s: float = 120.0
+    # Seconds a split model sits idle before it loads whole here once it
+    # fits; 0 keeps it split until it unloads.
+    rehome_idle_s: float = 300.0
     push_dir: str | None = None      # None: the first server.model_dirs entry
     push_reserve_gb: float = 20.0
 
@@ -2870,10 +2876,14 @@ def _parse_cluster(raw) -> ClusterCfg:
     learn = get("learn")
     if not isinstance(learn, bool):
         raise ConfigError(f"cluster.learn: expected true or false, got {learn!r}")
+    coordinate = str(get("coordinate")).strip().lower()
+    if coordinate not in CLUSTER_COORDINATE:
+        raise ConfigError(f"cluster.coordinate: {get('coordinate')!r} is not one of "
+                          f"{', '.join(CLUSTER_COORDINATE)}")
     push_dir = raw.get("push_dir")
     return ClusterCfg(
         enabled=enabled, name=name, port=port, bind=bind, discover=discover,
-        transport=transport, peers=_cluster_peers(raw.get("peers")),
+        transport=transport, peers=_cluster_peers(raw.get("peers")), coordinate=coordinate,
         split=_cluster_split(get("split"), "cluster.split"),
         optimize=_cluster_optimize(get("optimize"), "cluster.optimize"),
         prefill_weight=_prefill_weight(get("prefill_weight"), "cluster.prefill_weight"),
@@ -2881,7 +2891,7 @@ def _parse_cluster(raw) -> ClusterCfg:
         forward_timeout_s=num("forward_timeout_s", positive=True),
         load_queue_timeout_s=num("load_queue_timeout_s", positive=True),
         load_timeout_s=num("load_timeout_s", positive=True),
-        drain_wait_s=num("drain_wait_s"),
+        drain_wait_s=num("drain_wait_s"), rehome_idle_s=num("rehome_idle_s"),
         push_dir=None if push_dir is None else str(push_dir),
         push_reserve_gb=num("push_reserve_gb"))
 

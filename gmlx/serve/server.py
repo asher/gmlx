@@ -2984,7 +2984,7 @@ def _discovery_cfg(dirs: list, a) -> ServerCfg:
     specs = [DiscoverSpec(dir=d, recursive=a.recursive) for d in dirs]
     images: list = []
     models = discovery.scan_dirs(specs, dirs, images=images)
-    return ServerCfg(
+    cfg = ServerCfg(
         host=a.host or "127.0.0.1",
         port=a.port or 8080,
         model_dirs=list(dirs),
@@ -2995,6 +2995,10 @@ def _discovery_cfg(dirs: list, a) -> ServerCfg:
         models={m.id: m for m in models},
         image_models={im.id: im for im in images},
     )
+    # A restart scans the folders again: as a config whose discover
+    # entries are these folders, with no model of its own.
+    discovery.keep_before_discovery(cfg, ServerCfg(model_dirs=list(dirs), discover=specs))
+    return cfg
 
 
 def _single_model_cfg(a) -> ServerCfg:
@@ -3290,11 +3294,12 @@ def _serve(cfg: ServerCfg, a, reload_fn) -> int:
     # (deep-context safety; see server_memory).
     from .memory import apply_cache_limit
     apply_cache_limit(cfg)
-    from .cb_phase import (FINE, STREAMED_DECODE, STREAMED_PREFILL, beside_caps,
+    from .cb_phase import (FINE, STREAMED_DECODE, STREAMED_PREFILL, beside_top_caps,
                            decode_caps, install_cb_phase_flips)
     if install_cb_phase_flips():
         print(f"[server] command buffer caps: per-phase (decode {decode_caps(None)}, "
-              f"prefill {FINE}, prefill beside a decode {beside_caps(None)}; "
+              f"prefill {FINE}, prefill beside a decode at most "
+              f"{beside_top_caps(None)}, less as memory runs short; "
               f"streamed decode {STREAMED_DECODE}, "
               f"streamed prefill {STREAMED_PREFILL})")
     else:

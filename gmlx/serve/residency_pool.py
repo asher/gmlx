@@ -17,13 +17,15 @@ from .residency_footprint import (_decode_feeder_of, _gguf_footprint_bytes,
                                   _plain_footprint, _prefill_feeder_of,
                                   _ring_room, _streaming_footprint,
                                   text_adapter_bytes)
+from .residency_rehome import _Rebuild
 from .residency_segment import _dead_segment, _names
 from .residency_types import (IMAGE_KIND, SEGMENT_KIND, STORE, VIDEO_KIND,
                               ModelBusyError, _STOCK_IMAGE_KINDS,
                               _WORKER_KINDS, _WORKER_ORDER, _Drained,
                               _DrainWait, _Entry, _Figures, _Ledger, _log,
+                              _Rehoming,
                               _mine, _victim_order, building_split,
-                              drained_raises, profile_label)
+                              drained_raises, profile_label, rehoming)
 from .residency_workers import _holds_worker
 
 
@@ -108,6 +110,13 @@ class _PoolCore:
         # This Mac's side of the splits it coordinates
         # (gmlx.cluster.prepare.Splits), set while the cluster runs.
         self.splits = None
+        # By entry key, the re-homes in a row that found the whole model
+        # short or ended split again, which double its wait, and the time
+        # of the last (``rehome_idle``).
+        self._rehome_misses: dict = {}
+        # By entry key, the re-homes running, each with the event its end
+        # sets (``_rehome_pending``).
+        self._rehomes: dict = {}
 
     # public
     def acquire(self, model_path, adapter_path, model_kind, *,
@@ -121,24 +130,31 @@ class _PoolCore:
         It is the retryable ``DrainDeferred``, on an event loop or off it.
         Where ``drained_raises`` is set, the caller holds nothing: it gets
         ``_Drained``, waits for the teardown and builds fresh. A draining
-        segment is refused (``SegmentNoRoom``)."""
-        try:
-            return self._acquire(model_path, adapter_path, model_kind, ttl=ttl,
-                                 cache_key_extra=cache_key_extra, env=env,
-                                 build_spec=build_spec, loaded_as=loaded_as)
-        except _Drained as d:
-            self._hit("drained")
-            if drained_raises.get():
-                raise
-            name = os.path.basename(str(model_path))
-            if d.why:
+        segment is refused (``SegmentNoRoom``). An acquire of a model
+        whose re-home runs waits for that re-home to end, with no lock
+        held and no limit of its own, and looks again
+        (``_rehome_pending``)."""
+        while True:
+            try:
+                return self._acquire(model_path, adapter_path, model_kind, ttl=ttl,
+                                     cache_key_extra=cache_key_extra, env=env,
+                                     build_spec=build_spec, loaded_as=loaded_as)
+            except _Rehoming as r:
+                self._hit("rehome-wait")
+                r.done.wait()
+            except _Drained as d:
+                self._hit("drained")
+                if drained_raises.get():
+                    raise
+                name = os.path.basename(str(model_path))
+                if d.why:
+                    raise DrainDeferred(
+                        f"model load deferred: {name} is torn down: a hop of its split "
+                        f"broke ({d.why}). Retry: the next load plans the split "
+                        "again.") from None
                 raise DrainDeferred(
-                    f"model load deferred: {name} is torn down: a hop of its split "
-                    f"broke ({d.why}). Retry: the next load plans the split "
-                    "again.") from None
-            raise DrainDeferred(
-                f"model load deferred: {name} is draining for a load on another "
-                "Mac it is split across. Retry when it is unloaded.") from None
+                    f"model load deferred: {name} is draining for a load on another "
+                    "Mac it is split across. Retry when it is unloaded.") from None
 
     def _acquire(self, model_path, adapter_path, model_kind, *,
                  ttl=None, cache_key_extra=(), env=None, build_spec=None,
@@ -152,7 +168,7 @@ class _PoolCore:
         # pooled get_cached_model wraps it in a _BusyHold).
         # Fast path: already resident - never blocks on a cold build. A
         # segment whose thread has ended goes on the cold path, which
-        # takes it out.
+        # takes it out. A model whose re-home runs waits for it.
         with self._lock:
             entry = self._entries.get(cache_key)
             if entry is not None and not _dead_segment(entry):
@@ -163,6 +179,7 @@ class _PoolCore:
                 entry.busy += 1
                 self._publish()
                 return entry
+            self._rehome_pending(cache_key)
         if model_kind in _STOCK_IMAGE_KINDS:
             raise ValueError(f"model kind {model_kind!r} loads mlx-vlm's own "
                              f"image pipelines; gmlx loads {IMAGE_KIND!r}")
@@ -237,6 +254,10 @@ class _PoolCore:
                     except _DrainWait as w:
                         self._wait_drain(w, incoming, model_path, drained)
                     except NeedsPeers as w:
+                        if prep is None:
+                            # A re-home's whole load: its split forms
+                            # again from the segments it kept.
+                            raise
                         self._hit("split")
                         t0 = time.monotonic()
                         prep.splits.make(prep, w.short)
@@ -261,10 +282,15 @@ class _PoolCore:
     def _prepare_split(self, model_path, model_kind, build_spec, env):
         """The split a cold load of a chat model may take
         (``gmlx.cluster.prepare.Splits.prepare``), or None: no cluster, a
-        worker kind or a segment."""
+        worker kind or a segment. A re-home's whole load takes none, and
+        the split it forms again is the one it closed, over the segments
+        it kept loaded."""
         splits = self.splits
         if splits is None or model_kind in _WORKER_KINDS or model_kind == SEGMENT_KIND:
             return None
+        run = rehoming.get()
+        if run is not None:
+            return run.kept if run.forming else None
         return splits.prepare(model_path, build_spec, env)
 
     @staticmethod
@@ -301,8 +327,11 @@ class _PoolCore:
         for :meth:`_acquire` to wait."""
         # A load of this Mac's own that needs the room of busy segments
         # another Mac placed here drains them, and waits for them with
-        # no lock held, on every attempt up to its deadline.
+        # no lock held, on every attempt up to its deadline. A re-home's
+        # whole load takes room from nothing: it splits again first.
         if model_kind != SEGMENT_KIND:
+            with self._lock:
+                self._rehome_room(incoming, model_path)
             self._drain_wait(incoming, model_path, drained)
         # A worker entry busy when the worker reservations are decided
         # can be idle at the eviction. Its release would queue on its
@@ -335,6 +364,9 @@ class _PoolCore:
                             entry.busy += 1
                             self._publish()
                             return entry
+                        self._rehome_pending(cache_key)
+                        if model_kind != SEGMENT_KIND:
+                            self._rehome_room(incoming, model_path)
                         missing = frozenset(
                             k for k in self._victim_kinds(incoming)
                             if not _holds_worker(k))
@@ -408,6 +440,14 @@ class _PoolCore:
                         raise
                     if entry.split is not None:
                         self._watch_split(entry)
+                        # Its acquire, which loads it whole once it fits,
+                        # and its split's plan and price, which form it
+                        # again when that load fails.
+                        entry.rebuild = _Rebuild(
+                            adapter_path=adapter_path, model_kind=model_kind,
+                            extra=tuple(cache_key[3:]), env=env,
+                            build_spec=build_spec, loaded_as=loaded_as,
+                            prep=building_split.get().template())
                     with self._lock:
                         self._hit("insert")
                         entry.lora = lora
@@ -416,6 +456,7 @@ class _PoolCore:
                         self._loading = None
                         inserted = True
                         self._touch(entry)
+                        self._rehome_carry(entry)
                         entry.busy += 1
                         self._publish()
                     return entry
@@ -505,6 +546,7 @@ class _PoolCore:
                 with self._lock:
                     # The build counts at its new price once, in this hold.
                     self._building = 0
+                    self._rehome_room(entry.footprint, model_path)
                     try:
                         self._evict_for_room(entry.footprint,
                                              model_path=model_path,
@@ -1096,6 +1138,10 @@ class _PoolCore:
         for a teardown after _lock drops. Its bytes count as tearing until
         that teardown ends, so no grant takes them first."""
         del self._entries[entry.cache_key]
+        run = rehoming.get()
+        if run is None or entry is not run.entry:
+            # A model that unloads tries a re-home afresh.
+            self._rehome_misses.pop(entry.cache_key, None)
         if self._proxy._last_entry is entry:
             self._proxy._last_entry = None
         entry.tearing = self._entry_bytes(entry)

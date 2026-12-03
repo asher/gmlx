@@ -10,6 +10,14 @@ adhere to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 - SenseNova-Loop-9B GGUFs run, with image input, speculative decoding on
   its MTP head and LoRA adapters.
+- Two Macs joined by a Thunderbolt cable and paired with `gmlx cluster pair`
+  split a model too big for one of them, and `gmlx serve` runs it.
+- A split model keeps its vision for Qwen3-VL, Qwen3-Omni, Kimi K2.5,
+  MiniMax M3, Pixtral and Llava: the Mac that coordinates runs the tower.
+- `cluster.coordinate: never` keeps a Mac from splitting its own models,
+  while it still holds layers for the other Macs.
+- A model split while memory was short loads whole on its Mac once it fits
+  there again and has sat idle for `cluster.rehome_idle_s` (300 s).
 
 ### Changed
 
@@ -25,6 +33,8 @@ adhere to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   goes to the GPU as it is built. `GMLX_SPEC_VERIFY_BOUND=0` turns it off.
 - Llama 3 class models (head dim 128, grouped-query attention) decode faster
   at long context, alone or in a batch.
+- A prompt that prefills while another model decodes takes less memory when
+  free memory is short, and that decode runs slower then.
 
 ### Fixed
 
@@ -70,6 +80,10 @@ adhere to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   model on no audio and embeddings refused it as too short to embed.
 - Non-streamed chat requests with audio that holds no samples get a 400, where
   the model ran on an empty clip.
+- A GGUF whose header holds a value of the wrong type no longer hides every
+  model a `discover` folder holds; the scan skips that file and names it.
+- A GGUF header whose counts or lengths run past the end of its file is refused
+  at once, where a scan walked it and held memory in step with the file's size.
 
 ## [0.5.8] - 2026-11-25
 

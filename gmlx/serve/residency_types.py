@@ -119,6 +119,26 @@ class SegmentNoRoom(RuntimeError):
 # read by its build on the acquiring thread.
 building_split: ContextVar[Any] = ContextVar("gmlx_building_split", default=None)
 
+# Set on the thread that loads a split model whole once it fits, to the
+# re-home it runs (``residency_rehome._Run``): the split entry it closed,
+# the split's remote segments it keeps loaded, and whether that split
+# forms again.
+rehoming: ContextVar[Any] = ContextVar("gmlx_rehoming", default=None)
+
+
+def rehoming_load() -> bool:
+    """Whether this thread runs a re-home's load, the whole model's or its
+    split's formed again: either takes room from nothing."""
+    return rehoming.get() is not None
+
+
+def rehoming_whole() -> bool:
+    """Whether this thread runs a re-home's whole load: where it would
+    take room, split or stream the experts, it raises NeedsPeers instead,
+    and the split forms again from the segments kept loaded."""
+    run = rehoming.get()
+    return run is not None and not run.forming
+
 # Set where the caller waits for a draining entry itself, on a thread of
 # its own: an acquire that meets one raises _Drained to it.
 drained_raises: ContextVar[bool] = ContextVar("gmlx_drained_raises",
@@ -134,6 +154,15 @@ class _Drained(Exception):
         super().__init__("the entry is draining")
         self.gone = gone
         self.why = why
+
+
+class _Rehoming(Exception):
+    """An acquire met a re-home of its key running on another thread: it
+    waits on ``done`` with no lock held and tries again."""
+
+    def __init__(self, done: threading.Event):
+        super().__init__("the model is re-homing")
+        self.done = done
 
 
 class _DrainWait(Exception):
@@ -266,6 +295,9 @@ class _Entry:
     # A whole load made on giving way to the Mac of this node id, which
     # makes the split: that Mac's LOAD of the file is not turned away.
     gave_way_to: str | None = None
+    # A split model's acquire, which loads it whole once it fits
+    # (``_Rebuild``).
+    rebuild: Any = None
     # A segment's prefix-cache bytes held for its peer: snapshots and the
     # prefix entries cloned from them, until each runs as a request's
     # cache, which its KV room prices.
