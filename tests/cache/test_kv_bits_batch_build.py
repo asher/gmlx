@@ -136,6 +136,21 @@ def test_copied_minimax_m3_vl_decodes_on_packed_plain_layers(rows):
     assert cache[0].offset.tolist() == [43] * rows
 
 
+@pytest.mark.parametrize("rows", [1, 2])
+def test_copied_minimax_m3_vl_batch_rows_decode_as_each_row_alone(rows):
+    """mlx-vlm's minimax_m3_vl on its batch cache, which every request
+    takes under KV bits: the cache adds to its offset array in place, and
+    the sparse indexer read that array after the update, so it turned the
+    index stream by the next step's positions and decode left the tokens
+    of the single cache."""
+    lm = _vendored_minimax()
+    prompts = _prompts(rows)
+    alone = [_greedy(lm, lm.make_cache(), [p], steps=5)[0] for p in prompts]
+    cache = _build(lm.make_cache(), [0] * rows, kv_bits=None)
+    assert type(cache[1]).__name__ == "MiniMaxM3BatchKVCache"
+    assert _greedy(lm, cache, prompts, steps=5) == alone
+
+
 @pytest.mark.needs_kvarn_ops
 @pytest.mark.parametrize("rows", [None, 1, 2])
 def test_copied_minimax_m3_vl_decodes_on_kvarn_plain_layers(rows, monkeypatch):

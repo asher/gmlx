@@ -1468,6 +1468,11 @@ class MiniMaxAttention(nn.Module):
     ) -> mx.array:
         B, L, _ = x.shape
         offset = 0 if cache is None else cache.offset
+        if isinstance(offset, mx.array):
+            # gmlx: a batch cache adds to its offset array in place on update,
+            # and the indexer turns the index stream after that update. A copy
+            # keeps the indexer on this step's positions, as the single cache.
+            offset = mx.array(offset)
         rope_offset = offset
         if position_ids is not None:
             if position_ids.ndim == 2:
