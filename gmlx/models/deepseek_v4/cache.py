@@ -19,6 +19,7 @@ gmlx.cache.kv_cache carry the matching undo log (port of omlx
 patches/mlx_lm_mtp/cache_rollback.py, extended to 3-wide verifies for S=3
 rounds).
 """
+import functools
 from typing import List
 
 import mlx.core as mx
@@ -690,6 +691,63 @@ class DS4PoolingCache(_BaseCache):
         return DS4BatchPoolingCache.merge(caches)
 
 
+def _row_writes(starts, counts, L: int):
+    """The writes of a batch's input rows [B, L] into a buffer, each row's
+    first ``counts`` at its ``starts``: ``(rows, cols, take)`` int32 [N],
+    ``take`` the flat input rows [N], or None where every row writes all
+    L. None where no row writes."""
+    rows, cols, src = [], [], []
+    for i, (r, n) in enumerate(zip(starts, counts)):
+        for j in range(n):
+            rows.append(i)
+            cols.append(r + j)
+            src.append(i * L + j)
+    if not rows:
+        return None
+    take = None if all(n == L for n in counts) else mx.array(src, mx.int32)
+    return mx.array(rows, mx.int32), mx.array(cols, mx.int32), take
+
+
+# The remainder writes repeat with the rows' phases: one plan each.
+_fill_plan = functools.lru_cache(maxsize=1024)(_row_writes)
+
+
+@functools.lru_cache(maxsize=1024)
+def _window_plan(ratio: int, L: int, remainder: tuple, valid: tuple,
+                 lookback: bool):
+    """The gathers of a call that completes a window, over the sources laid
+    end to end: the prev window (ratio, lookback only), the remainder
+    buffer (ratio), the input (L) and a zero column. A row's stream is its
+    remainder then its valid input. Returns int32 [B, n, 1] indices of
+    ``(windows, buffer, prev)``: the windows (the prev window ahead of
+    them, zero past a row's own), the new remainder buffer (zero past the
+    remainder) and the new prev window (None without lookback); and the
+    rows that completed one, a bool [B]."""
+    p0 = ratio if lookback else 0
+    k0 = p0 + ratio
+    z = k0 + L
+
+    def at(r, p):
+        return p0 + p if p < r else k0 + p - r
+
+    usable = [(r + vl) // ratio * ratio for r, vl in zip(remainder, valid)]
+    mu = max(usable)
+    win, buf, prev = [], [], []
+    for r, vl, u in zip(remainder, valid, usable):
+        nr = (r + vl) % ratio
+        win.append(list(range(p0))
+                   + [at(r, j) if j < u else z for j in range(mu)])
+        buf.append([at(r, u + k) if k < nr else z for k in range(ratio)])
+        prev.append([at(r, u - ratio + k) if u > 0 else k
+                     for k in range(ratio)])
+    plan = (mx.array(win, mx.int32)[..., None],
+            mx.array(buf, mx.int32)[..., None],
+            mx.array(prev, mx.int32)[..., None] if lookback else None,
+            mx.array([u > 0 for u in usable]))
+    mx.eval([a for a in plan if a is not None])
+    return plan
+
+
 class DS4BatchPoolingCache(_BaseCache):
     """Batched pooling cache with per-element variable-length tracking.
 
@@ -820,13 +878,17 @@ class DS4BatchPoolingCache(_BaseCache):
         max_usable = max(usable)
         new_remainder = [t % ratio for t in totals]
 
-        # No sequence produced a full window yet
+        # No sequence produced a full window yet: one scatter a buffer.
         if max_usable == 0:
-            for i in range(B):
-                r = self.remainder[i]
-                vl = valid_lengths[i]
-                self.buf_kv[i, r : r + vl] = kv[i, :vl]
-                self.buf_gate[i, r : r + vl] = gate[i, :vl]
+            plan = _fill_plan(tuple(self.remainder), tuple(valid_lengths), L)
+            if plan is not None:
+                rows, cols, take = plan
+                vk = kv.reshape(B * L, D1)
+                vg = gate.reshape(B * L, D2)
+                if take is not None:
+                    vk, vg = vk[take], vg[take]
+                self.buf_kv[rows, cols] = vk
+                self.buf_gate[rows, cols] = vg
             self.remainder = new_remainder
 
             r_kv = mx.zeros((B, 0, D1), dtype=kv.dtype)
@@ -834,80 +896,57 @@ class DS4BatchPoolingCache(_BaseCache):
             r_base = 0
             return r_kv, r_gate, r_base
 
-        # At least one sequence completed a window
-        r_kv = mx.zeros((B, max_usable, D1), dtype=kv.dtype)
-        r_gate = mx.zeros((B, max_usable, D2), dtype=gate.dtype)
-        r_base = [0] * B
+        # At least one sequence completed a window: the windows, the new
+        # remainder buffer and the new prev window, one gather each from
+        # the sources laid end to end (see _window_plan).
+        win, nbuf, prev, done = _window_plan(
+            ratio, L, tuple(self.remainder), tuple(valid_lengths),
+            self.lookback)
 
-        new_buf_kv = mx.zeros_like(self.buf_kv)
-        new_buf_gate = mx.zeros_like(self.buf_gate)
+        def move(buf, x, pv):
+            # Each output in the type the row writes gave it: the windows
+            # take the buffer at the input's type (and the prev window's
+            # promotion), the buffer keeps its type, the prev window its.
+            take = mx.take_along_axis
+            z = mx.zeros((B, 1, x.shape[2]), dtype=x.dtype)
+            bx = buf.astype(x.dtype)
+            lead = [] if pv is None else [pv]
+            w_src = mx.concatenate(lead + [bx, x, z], axis=1)
+            if buf.dtype == x.dtype == w_src.dtype:
+                b_src = w_src
+            else:
+                b_src = mx.concatenate(
+                    [a.astype(buf.dtype) for a in lead]
+                    + [buf, x.astype(buf.dtype), z.astype(buf.dtype)], axis=1)
+            if pv is None:
+                return take(w_src, win, axis=1), take(b_src, nbuf, axis=1), None
+            p_src = w_src if pv.dtype == w_src.dtype else mx.concatenate(
+                [pv] + [a.astype(pv.dtype) for a in (bx, x, z)], axis=1)
+            return (take(w_src, win, axis=1), take(b_src, nbuf, axis=1),
+                    take(p_src, prev, axis=1))
 
-        for i in range(B):
-            r = self.remainder[i]
-            vl = valid_lengths[i]
-            u = usable[i]
-            nr = new_remainder[i]
-
-            if u > 0:
-                # Tokens from the buffer (the leftover from last call)
-                if r > 0:
-                    r_kv[i, :r] = self.buf_kv[i, :r]
-                    r_gate[i, :r] = self.buf_gate[i, :r]
-
-                # Tokens from the new input that complete full windows
-                consume = u - r
-                r_kv[i, r : r + consume] = kv[i, :consume]
-                r_gate[i, r : r + consume] = gate[i, :consume]
-
-                r_base[i] = (
-                    offset[i] - r if isinstance(offset, mx.array) else offset - r
-                )
-
-            # Fill new remainder buffer from the tail of the input
-            if nr > 0:
-                if u > 0:
-                    # Old remainder was consumed into usable output;
-                    # new remainder is purely from the tail of new input.
-                    new_buf_kv[i, :nr] = kv[i, vl - nr : vl]
-                    new_buf_gate[i, :nr] = gate[i, vl - nr : vl]
-                else:
-                    # No full window produced: carry over old buffer and
-                    # append any new valid tokens.
-                    if r > 0:
-                        new_buf_kv[i, :r] = self.buf_kv[i, :r]
-                        new_buf_gate[i, :r] = self.buf_gate[i, :r]
-                    if vl > 0:
-                        new_buf_kv[i, r : r + vl] = kv[i, :vl]
-                        new_buf_gate[i, r : r + vl] = gate[i, :vl]
-
-        self.buf_kv = new_buf_kv
-        self.buf_gate = new_buf_gate
-        self.remainder = new_remainder
-
+        pv_kv = pv_gate = None
         if self.lookback:
             if self._prev_kv is None:
                 pv_kv = mx.zeros((B, ratio, D1), dtype=kv.dtype)
                 pv_gate = mx.full((B, ratio, D2), -mx.inf, dtype=gate.dtype)
             else:
                 pv_kv, pv_gate = self._prev_kv, self._prev_gate
-            new_prev_kv = mx.zeros((B, ratio, D1), dtype=pv_kv.dtype)
-            new_prev_gate = mx.full((B, ratio, D2), -mx.inf,
-                                    dtype=pv_gate.dtype)
-            for i in range(B):
-                u = usable[i]
-                if u > 0:
-                    new_prev_kv[i] = r_kv[i, u - ratio : u]
-                    new_prev_gate[i] = r_gate[i, u - ratio : u]
-                else:
-                    new_prev_kv[i] = pv_kv[i]
-                    new_prev_gate[i] = pv_gate[i]
-            r_kv = mx.concatenate([pv_kv, r_kv], axis=1)
-            r_gate = mx.concatenate([pv_gate, r_gate], axis=1)
-            r_base = [rb - ratio for rb in r_base]
-            self._prev_kv = new_prev_kv
-            self._prev_gate = new_prev_gate
+        r_kv, self.buf_kv, new_prev_kv = move(self.buf_kv, kv, pv_kv)
+        r_gate, self.buf_gate, new_prev_gate = move(
+            self.buf_gate, gate, pv_gate)
+        if self.lookback:
+            self._prev_kv, self._prev_gate = new_prev_kv, new_prev_gate
+        rem0, self.remainder = self.remainder, new_remainder
 
-        r_base = mx.array(r_base)
+        lb = ratio if self.lookback else 0
+        if isinstance(offset, mx.array):
+            rem = mx.array(rem0, dtype=offset.dtype)
+            r_base = mx.where(done, offset - rem, 0) - lb
+        else:
+            r_base = mx.array([
+                (offset - r if u > 0 else 0) - lb
+                for r, u in zip(rem0, usable)])
         return r_kv, r_gate, r_base
 
     def update_and_fetch(self, px: mx.array):
@@ -941,12 +980,12 @@ class DS4BatchPoolingCache(_BaseCache):
             pad = mx.zeros((B, cap - buf.shape[1], D), dtype=buf.dtype)
             buf = mx.concatenate([buf, pad], axis=1)
 
-        for i in range(B):
-            nc = new_counts[i]
-            if nc > 0:
-                pl = self._pool_lengths[i]
-                buf[i, pl : pl + nc] = px[i, :nc]
-                self._pool_lengths[i] = pl + nc
+        plan = _row_writes(self._pool_lengths, new_counts, N)
+        rows, cols, take = plan
+        vals = px.reshape(B * N, D)
+        buf[rows, cols] = vals if take is None else vals[take]
+        self._pool_lengths = [
+            pl + max(nc, 0) for pl, nc in zip(self._pool_lengths, new_counts)]
 
         self._buf = buf
         self._n = max(self._n, max_pool)
