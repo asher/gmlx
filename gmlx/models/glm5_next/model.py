@@ -520,17 +520,21 @@ class Glm5NextIndexer(nn.Module):
         q_residual: mx.array,
         pool_cache: Optional[DS4PoolingCache],
         offset: Any,
-        total_keys: int,
+        total_keys: Optional[int],
     ) -> Optional[mx.array]:
         """Store this chunk's keys+gates; return the selected pool ordinals
         ``[B, L, select_k]`` when sparse selection binds, else None (dense:
-        every visible key would be selected anyway)."""
+        every visible key would be selected anyway). A decode batch passes
+        its per-row offsets and no ``total_keys``: it selects once its
+        longest row holds select_k pools, and a shorter row's picks past
+        its own pools are the caller's to mask."""
         B, L, _ = x.shape
         keys = self.k_norm(self.wk(x))
         gates = self.compressor.wgate(x)
         pooled = self.compressor(keys, gates, pool_cache, offset)
 
-        if _SPARSE_DISABLE or total_keys <= self.n_select:
+        if _SPARSE_DISABLE or (
+                total_keys is not None and total_keys <= self.n_select):
             return None
         if pooled.shape[1] < self.select_k:
             return None
@@ -557,7 +561,9 @@ class Glm5NextIndexer(nn.Module):
                 w = xf @ wt
         w = w * self._w_scale
 
-        if (L <= 4 and isinstance(offset, int) and self.select_k in (512, 2048)
+        rows = not isinstance(offset, int)
+        if (L <= 4 and (L == 1 or not rows)
+                and self.select_k in (512, 2048)
                 and self.head_dim == 128 and self.n_heads in (32, 64)
                 and q.dtype in (mx.float16, mx.bfloat16)
                 and _indexer_decode_available()):
@@ -570,8 +576,15 @@ class Glm5NextIndexer(nn.Module):
             try:
                 import mlx_kquant as kq
 
+                # A lone query sees every pool, so a batch row's offset
+                # does not enter; its pools past its own length do.
                 scores = kq.dsa_indexer_score_decode(
-                    q, pooled.astype(q.dtype), w, offset, self.kpool)
+                    q, pooled.astype(q.dtype), w, 0 if rows else offset,
+                    self.kpool)
+                valid = pool_cache.make_mask(1) if rows else None
+                if valid is not None:
+                    scores = mx.where(valid[:, None], scores,
+                                      mx.finfo(scores.dtype).min)
                 return mx.stop_gradient(kq.dsa_topk_indices(
                     scores, self.select_k, bucketed=True)[:, 0])
             except Exception as exc:  # noqa: BLE001 - inline fallback
@@ -776,6 +789,30 @@ class Glm5NextMLAAttention(nn.Module):
             latent_d[:, 0], tok[..., None], axis=1)[:, None]
         return kv_g, gmask
 
+    def _batched_decode_keys(self, latent_d, sel, q_abs, start):
+        """``_sparse_decode_keys`` for a decode batch: row b's query at its
+        own position ``q_abs[b]``, its rows from column ``start[b]`` of the
+        left-padded latent. Each row gathers select_k pools and kpool - 1
+        tail slots; the mask keeps a pool the query sees whole and a slot
+        inside the query's open pool, so a row with fewer pools than
+        select_k, or a verify query handed its block-mates' pools, attends
+        what it attends alone."""
+        r = self._kpool
+        B = sel.shape[0]
+        sel = sel.astype(mx.int32)
+        q_abs = q_abs.astype(mx.int32)[:, None]
+        tail_start = (q_abs + 1) // r * r
+        pos = (sel[..., None] * r + mx.arange(r)).reshape(B, -1)
+        keep = mx.repeat(sel < tail_start // r, r, axis=1)
+        tail = q_abs - mx.arange(r - 1)
+        pos = mx.concatenate([pos, tail], axis=1)
+        keep = mx.concatenate([keep, tail >= tail_start], axis=1)
+        col = mx.clip(start.astype(mx.int32)[:, None] + pos,
+                      0, latent_d.shape[2] - 1)
+        kv_g = mx.take_along_axis(
+            latent_d[:, 0], col[..., None], axis=1)[:, None]
+        return kv_g, keep[:, None, None, :]
+
     def _sparse_decode_index(self, latent_d, sel_pools, offset: int,
                              L: int, spill: bool) -> mx.array:
         """int32 [L, M] key lists for sdpa_fa_indexed at B == 1: query j's
@@ -925,6 +962,9 @@ class Glm5NextMLAAttention(nn.Module):
             kv_cache, pool_cache = cache[0], cache[1]
 
         offset = kv_cache.offset if kv_cache is not None else 0
+        if isinstance(offset, mx.array):
+            # A batch cache adds to its offset array in place on update.
+            offset = mx.array(offset)
 
         q_residual = self.q_a_layernorm(self.q_a_proj(x))
         latent = self.kv_a_layernorm(self.kv_a_proj_with_mqa(x))
@@ -941,22 +981,7 @@ class Glm5NextMLAAttention(nn.Module):
         else:
             latent_all = latent
 
-        if isinstance(offset, int):
-            total_keys = offset + L
-        else:
-            # Batched per-row offsets: sparse selection needs per-row tail
-            # arithmetic (the llama.cpp cell machinery); run dense and say
-            # so once. Exact below 2051 keys per row, approximate beyond.
-            total_keys = 0
-            if not getattr(Glm5NextMLAAttention, "_warned_batch", False):
-                Glm5NextMLAAttention._warned_batch = True
-                print(
-                    "warning: glm5_next batched decode runs dense attention "
-                    "(sparse top-2048 selection is single-sequence for now); "
-                    "exact to 2051 tokens per row",
-                    file=sys.stderr,
-                )
-
+        total_keys = offset + L if isinstance(offset, int) else None
         sel_pools = self.indexer(
             x, q_residual, pool_cache, offset, total_keys)
 
@@ -964,7 +989,22 @@ class Glm5NextMLAAttention(nn.Module):
         q = q.reshape(B, L, self.num_heads, self.q_head_dim).transpose(
             0, 2, 1, 3)
 
-        if (sel_pools is not None and L <= _ABSORBED_MAX_L
+        if sel_pools is not None and not isinstance(offset, int):
+            # A decode batch: each row's own picks and tail, each query in
+            # turn, as the lone-row gather below.
+            latent_d = _dequantized(latent_all, kv_cache)
+            q_n = self.embed_q(q)
+            outs = []
+            for j in range(L):
+                kv_g, gmask = self._batched_decode_keys(
+                    latent_d, sel_pools[:, j], offset + j,
+                    kv_cache.left_padding)
+                outs.append(scaled_dot_product_attention(
+                    q_n[:, :, j:j + 1], kv_g, kv_g, cache=None,
+                    scale=self.scale, mask=gmask))
+            out = outs[0] if L == 1 else mx.concatenate(outs, axis=2)
+            out = self.unembed_out(out)
+        elif (sel_pools is not None and L <= _ABSORBED_MAX_L
                 and isinstance(offset, int) and self._decode_gather):
             # Sparse decode: gather the selected latents + the tail rows and
             # run absorbed MQA over them. Every gathered row is a complete

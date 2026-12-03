@@ -681,81 +681,20 @@ def test_per_layer_checkpointing_refuses_the_shared_streams():
 # --- serve batch -----------------------------------------------------------
 
 
-def _served_logprobs(monkeypatch, lm, prompts, n, join_at):
-    """Each request's per-step log-probabilities through the serve's batch
-    generator, ``prompts[0]`` first and the rest joining at step
-    ``join_at``."""
-    import importlib
-    from types import SimpleNamespace
-
-    from gmlx._vendor.mlx_vlm.utils import StoppingCriteria
-
-    ar = importlib.import_module("gmlx._vendor.mlx_vlm.generate.ar")
-    rows = {}
-    real = ar._row_sampler
-
-    class Spy:
-        def __init__(self, inner):
-            self.inner, self.uids = inner, []
-
-        def bind(self, uids):
-            self.uids = list(uids)
-            return self.inner.bind(uids)
-
-        def sample_target(self, logprobs, **kw):
-            for i, uid in enumerate(self.uids):
-                rows.setdefault(uid, []).append(logprobs[i].astype(mx.float32))
-            return self.inner.sample_target(logprobs, **kw)
-
-    monkeypatch.setattr(ar, "_row_sampler", lambda batch: Spy(real(batch)))
-    proc = SimpleNamespace(tokenizer=SimpleNamespace(
-        stopping_criteria=StoppingCriteria([], None)))
-    gen = ar.BatchGenerator(lm, proc, max_tokens=n,
-                            sampler=lambda x: mx.argmax(x, axis=-1))
-    uids, widest, step = [], 0, 0
-
-    def insert(p):
-        uids.extend(gen.insert([p], n, prompt_kwargs=[
-            {"inputs_embeds": lm.input_embeds(mx.array([p]))}]))
-    try:
-        insert(prompts[0])
-        while gen.has_work:
-            gen.next()
-            if gen._generation_batch is not None:
-                widest = max(widest, len(gen._generation_batch.uids))
-            step += 1
-            if step == join_at:
-                for p in prompts[1:]:
-                    insert(p)
-    finally:
-        gen.close()
-    return [mx.stack(rows[u]) for u in uids], widest
-
-
 def test_a_batched_request_decodes_as_it_does_alone(monkeypatch):
     # The model read layer 0's offset once and handed it to every layer. A
     # batch cache adds to its offset array in place, so from layer 1 on a
     # batched row took its RoPE one position late and drifted from the
-    # row alone by 1e-3 in log-probability. The sparse path, the engram
-    # history and the pools run here too.
-    import importlib
+    # row alone. The sparse path, the engram history and the pools run
+    # here too.
+    from helpers import batched_gap
 
     from gmlx.models.vlm_text_only import TextOnlyModel
-    from gmlx.spec import engine
 
-    ar = importlib.import_module("gmlx._vendor.mlx_vlm.generate.ar")
-    monkeypatch.delenv("GMLX_DECODE_BATCH", raising=False)
-    monkeypatch.setattr(ar.BatchGenerator, "__init__",
-                        ar.BatchGenerator.__init__)
-    engine._install_apc_manager_stash()
     mx.random.seed(0)
     lm = TextOnlyModel(_randomized(Model(_args()))).language_model
     a = [(7 * i + 3) % 61 + 3 for i in range(21)]
     b = [(5 * i + 11) % 61 + 3 for i in range(13)]
-    (alone_a,), _ = _served_logprobs(monkeypatch, lm, [a], 6, 0)
-    (alone_b,), _ = _served_logprobs(monkeypatch, lm, [b], 6, 0)
-    (both_a, both_b), widest = _served_logprobs(monkeypatch, lm, [a, b], 6, 3)
+    gaps, widest = batched_gap(monkeypatch, lm, [a, b], 6)
     assert widest == 2
-    for alone, both in ((alone_a, both_a), (alone_b, both_b)):
-        # The batch may sample a row once past its last token.
-        assert float(mx.abs(both[:len(alone)] - alone).max()) < 1e-4
+    assert max(gaps) < 1e-4, gaps

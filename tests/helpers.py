@@ -43,6 +43,78 @@ def pin_apc_arms(monkeypatch):
     return apc
 
 
+def served_logprobs(monkeypatch, lm, prompts, n, join_at=3):
+    """Each request's per-step log-probabilities through the serve's batch
+    generator (built through the serve's init, gmlx.spec.engine), greedy,
+    ``n`` tokens a request, ``prompts[0]`` first and the rest joining at
+    step ``join_at``. Returns ([steps, vocab] per request, the widest
+    decode batch). A batch may sample a row once past its last token."""
+    import importlib
+    from types import SimpleNamespace
+
+    import mlx.core as mx
+
+    from gmlx._vendor.mlx_vlm.utils import StoppingCriteria
+    from gmlx.spec import engine
+
+    ar = importlib.import_module("gmlx._vendor.mlx_vlm.generate.ar")
+    monkeypatch.delenv("GMLX_DECODE_BATCH", raising=False)
+    monkeypatch.setattr(ar.BatchGenerator, "__init__",
+                        ar.BatchGenerator.__init__)
+    engine._install_apc_manager_stash()
+    rows = {}
+    real = ar._row_sampler
+
+    class Spy:
+        def __init__(self, inner):
+            self.inner, self.uids = inner, []
+
+        def bind(self, uids):
+            self.uids = list(uids)
+            return self.inner.bind(uids)
+
+        def sample_target(self, logprobs, **kw):
+            for i, uid in enumerate(self.uids):
+                rows.setdefault(uid, []).append(logprobs[i].astype(mx.float32))
+            return self.inner.sample_target(logprobs, **kw)
+
+    monkeypatch.setattr(ar, "_row_sampler", lambda batch: Spy(real(batch)))
+    proc = SimpleNamespace(tokenizer=SimpleNamespace(
+        stopping_criteria=StoppingCriteria([], None)))
+    gen = ar.BatchGenerator(lm, proc, max_tokens=n,
+                            sampler=lambda x: mx.argmax(x, axis=-1))
+    uids, widest, step = [], 0, 0
+
+    def insert(p):
+        uids.extend(gen.insert([p], n, prompt_kwargs=[
+            {"inputs_embeds": lm.input_embeds(mx.array([p]))}]))
+    try:
+        insert(prompts[0])
+        while gen.has_work:
+            gen.next()
+            if gen._generation_batch is not None:
+                widest = max(widest, len(gen._generation_batch.uids))
+            step += 1
+            if step == join_at:
+                for p in prompts[1:]:
+                    insert(p)
+    finally:
+        gen.close()
+    monkeypatch.setattr(ar, "_row_sampler", real)
+    return [mx.stack(rows[u]) for u in uids], widest
+
+
+def batched_gap(monkeypatch, lm, prompts, n, join_at=3):
+    """Max abs log-probability difference of each request decoded in the
+    serve's batch against the same request alone, and the widest batch."""
+    import mlx.core as mx
+
+    alone = [served_logprobs(monkeypatch, lm, [p], n)[0][0] for p in prompts]
+    both, widest = served_logprobs(monkeypatch, lm, prompts, n, join_at)
+    return [float(mx.abs(b[:len(a)] - a).max())
+            for a, b in zip(alone, both)], widest
+
+
 def bind_stock_checkpoint_methods(batch):
     """Bind the stock PromptProcessingBatch checkpoint predicates to a fake
     batch, so the stock checkpoint store runs against it unchanged. A fake

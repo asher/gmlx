@@ -25,6 +25,10 @@ adhere to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   take LoRA adapters, including ones on the merged tensors.
 - Hy4-flash and GLM-5.3-Flash replies on long prompts after a prompt cache hit
   now match the same request without the cache.
+- DeepSeek-V4.1 replies decoded beside another request now match the same
+  request alone.
+- GLM-5.3-Flash replies past its indexer width decoded beside another request
+  now match the same request alone, with no dense attention warning.
 - Hy4, Hy4-flash, MiniMax-M3 and Granite Switch prompts are now saved to the
   disk prompt cache (`APC_DISK_PATH`), where every save failed with a warning.
 - Hy4 prompts whose length is not a multiple of 64 no longer hold several GB

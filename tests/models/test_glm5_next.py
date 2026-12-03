@@ -178,6 +178,25 @@ def test_batched_matches_single():
             rtol=2e-2, atol=2e-2)
 
 
+@pytest.mark.parametrize("short", [5, 19])
+def test_a_batched_request_decodes_as_it_does_alone(monkeypatch, short):
+    # A decode batch ran dense attention, so a row past n_select tokens
+    # attended pools its selection leaves out alone, and its load warning
+    # said exact to 2051 tokens whatever the config's top-k. Each row now
+    # selects its own pools: one below n_select beside one past it, and
+    # two past it.
+    from helpers import batched_gap
+
+    from gmlx.models.vlm_text_only import TextOnlyModel
+
+    lm = TextOnlyModel(_random_model(_tiny_args())).language_model
+    a = [(7 * i + 3) % 61 + 3 for i in range(30)]
+    b = [(5 * i + 11) % 61 + 3 for i in range(short)]
+    gaps, widest = batched_gap(monkeypatch, lm, [a, b], 8)
+    assert widest == 2
+    assert max(gaps) < 1e-4, gaps
+
+
 def test_fused_hc_cycle_decode_matches_pair(monkeypatch):
     """Decode on the one-dispatch hyper-connection cycle gives the same
     logits, bit for bit, as the two-kernel pair at GLM-5.3-Flash's hidden
@@ -1038,6 +1057,66 @@ def test_indexer_decode_route_agrees_with_inline(monkeypatch, length):
         a, b = set(sels["kq"][j].tolist()), set(sels["inline"][j].tolist())
         assert len(a) == idx.select_k
         assert len(a & b) >= idx.select_k - 8, f"row {j}: {idx.select_k - len(a & b)} differ"
+
+
+def test_indexer_decode_batch_picks_each_rows_own_pools():
+    """A decode batch scores through the same fused scorer as a row alone.
+    Its rows' pools are zero-padded to the longest row, so a row picks the
+    pools it picks alone, and a row with fewer pools than select_k picks
+    all of its own."""
+    import gmlx.models.glm5_next.model as glm5_model
+
+    if not glm5_model._indexer_decode_available():
+        pytest.skip("mlx-kquant decode indexer unavailable here")
+    args = _tiny_args()
+    args.hidden_size = 256
+    args.q_lora_rank = 64
+    args.index_n_heads = 32
+    args.index_head_dim = 128
+    args.index_topk = 2048
+    args.index_kpool = 4
+    mx.random.seed(17)
+    idx = Glm5NextIndexer(args)
+    idx.set_dtype(mx.bfloat16)
+    from mlx.utils import tree_flatten, tree_unflatten
+    params = [(k, (mx.random.normal(v.shape) * 0.2).astype(v.dtype))
+              for k, v in tree_flatten(idx.parameters())]
+    idx.update(tree_unflatten(params))
+    idx.weights_proj.weight = idx.weights_proj.weight.astype(mx.float32)
+    mx.eval(idx.parameters())
+
+    def rand(*shape):
+        return (mx.random.normal(shape) * 0.5).astype(mx.bfloat16)
+
+    lengths = (2400, 2101, 1500)  # 600, 525 and 375 complete pools
+    pools, steps, alone = [], [], []
+    for T in lengths:
+        x, qr = rand(1, T, args.hidden_size), rand(1, T, args.q_lora_rank)
+        xs, qs = rand(1, 1, args.hidden_size), rand(1, 1, args.q_lora_rank)
+        for keep in (False, True):
+            pool = DS4PoolingCache(4, lookback=False)
+            idx(x, qr, pool, 0, T)
+            if keep:
+                pools.append(pool)
+            else:
+                sel = idx(xs, qs, pool, T, T + 1)
+                alone.append(None if sel is None else np.array(sel)[0, 0])
+        steps.append((xs, qs))
+    assert glm5_model._INDEXER_DECODE_STATE["ok"]
+    batch = DS4PoolingCache.merge(pools)
+    sel = idx(mx.concatenate([s[0] for s in steps]),
+              mx.concatenate([s[1] for s in steps]),
+              batch, mx.array(lengths), None)
+    mx.eval(sel)
+    assert glm5_model._INDEXER_DECODE_STATE["ok"]
+    sel = np.array(sel)[:, 0]
+    for row, T in enumerate(lengths):
+        own = T // 4
+        if alone[row] is not None:
+            assert set(sel[row].tolist()) == set(alone[row].tolist())
+        else:
+            picked = {p for p in sel[row].tolist() if p < own}
+            assert picked == set(range(own))
 
 
 def _default_key_step(model, T, monkeypatch=None):
