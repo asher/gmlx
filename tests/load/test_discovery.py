@@ -597,6 +597,343 @@ def test_pulled_repo_mtp_folder_drafter_pairs_into_a_configured_quant(
     assert stats["draft_pairs"] == {"muse-iq4": drafter}
 
 
+# Real headers: the scan classifies each file and the load's companion
+# search reads the folders, as on a Mac.
+@pytest.fixture
+def real_headers(tmp_path, monkeypatch):
+    monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / "xdg"))
+    monkeypatch.setattr(disc, "_HEADER_MEMO", {})
+    monkeypatch.setattr(disc, "_HEADER_DISK", None)
+
+
+def _gguf(path, arch, kv=None, tensors=("token_embd.weight", "blk.0.attn_q.weight"),
+          bools=None):
+    """A small GGUF with the given arch, uint32 and bool header values and
+    tensors."""
+    import numpy as np
+    from gguf import GGUFWriter
+
+    path.parent.mkdir(parents=True, exist_ok=True)
+    w = GGUFWriter(str(path), arch)
+    for key, value in (kv or {}).items():
+        w.add_uint32(key, value)
+    for key, value in (bools or {}).items():
+        w.add_bool(key, value)
+    for name in tensors:
+        w.add_tensor(name, np.zeros(64, dtype=np.float32))
+    w.write_header_to_file()
+    w.write_kv_data_to_file()
+    w.write_tensors_to_file()
+    w.close()
+    return str(path)
+
+
+def _flash_next(path, experts=False):
+    kv = {"qwen4exp.block_count": 2, "qwen4exp.embedding_length": 4096}
+    if experts:
+        kv["qwen4exp.expert_count"] = 4
+    return _gguf(path, "qwen4exp", kv)
+
+
+def _flash_next_drafter(path, arch):
+    """Flash-Next's MTP drafter: gmlx's ``qwen4exp-mtp`` companion, which
+    declares no hidden size, or llama.cpp's NextN sidecar, which keeps the
+    target's arch and holds only the nextn block."""
+    if arch == "qwen4exp-mtp":
+        return _gguf(path, arch, {"qwen4exp-mtp.block_count": 1},
+                     ("mtp.layers.0.hc_attn.norm.weight",))
+    return _gguf(path, "qwen4exp",
+                 {"qwen4exp.block_count": 3, "qwen4exp.embedding_length": 4096,
+                  "qwen4exp.nextn_predict_layers": 1},
+                 ("blk.2.nextn.eh_proj.weight",))
+
+
+def _entry(models, path):
+    """``(speculative, speculative_auto, draft_gguf)`` of the entry for
+    ``path``."""
+    (mc,) = [m for m in models if m.path == path]
+    return mc.speculative, mc.speculative_auto, mc.draft_gguf
+
+
+def test_a_flash_next_mtp_drafter_beside_its_model_pairs(
+        tmp_path, real_headers, capsys):
+    """gmlx's Flash-Next drafter (arch ``qwen4exp-mtp``) is a drafter, so
+    it pairs with the model beside it, where the scan skipped it as a
+    model of an unsupported arch."""
+    target = _flash_next(tmp_path / "Qwen3.8-Flash-Next-UD-IQ4_XS.gguf")
+    drafter = _flash_next_drafter(
+        tmp_path / "Qwen3.8-Flash-Next-mtp-drafter-Q8_0.gguf", "qwen4exp-mtp")
+    assert disc.classify_gguf(drafter).kind == "drafter"
+    models = _scan(tmp_path)
+    assert [m.path for m in models] == [target]
+    assert _entry(models, target) == (True, True, drafter)
+    err = capsys.readouterr().err
+    assert "unsupported arch" not in err
+    assert f"faster replies paired (speculative on for {models[0].id}): {drafter}" in err
+
+
+@pytest.mark.parametrize("recursive", [False, True])
+@pytest.mark.parametrize("arch", ["qwen4exp", "qwen4exp-mtp"])
+def test_a_scan_of_a_quant_folder_pairs_the_repo_mtp_folder(
+        tmp_path, real_headers, capsys, arch, recursive):
+    """The Hugging Face layout keeps each quant in a folder and the MTP
+    drafter in the repo's MTP/. A scan of the quant folder alone pairs the
+    drafter `gmlx run` on the model drafts with, where it left speculative
+    decoding off."""
+    repo = tmp_path / "unsloth__Qwen3.8-Flash-Next-GGUF"
+    target = _flash_next(repo / "UD-IQ4_XS" / "Qwen3.8-Flash-Next-UD-IQ4_XS.gguf")
+    drafter = _flash_next_drafter(
+        repo / "MTP" / "mtp-Qwen3.8-Flash-Next-Q4_K_M.gguf", arch)
+    assert disc.companion_drafter("qwen4_exp", target) == drafter
+    models = _scan(repo / "UD-IQ4_XS", recursive=recursive)
+    assert _entry(models, target) == (True, True, drafter)
+    assert f"faster replies paired (speculative on for {models[0].id}): {drafter}" \
+        in capsys.readouterr().err
+    assert _entry(_scan(repo / "UD-IQ4_XS", speculative=False), target) == (
+        False, False, None)
+
+
+@pytest.mark.parametrize("configured", [False, True])
+def test_a_drafter_the_load_takes_is_not_reported_unpaired(
+        tmp_path, real_headers, capsys, configured):
+    """Two Flash-Next quants beside a sidecar whose name names no model:
+    the filename picks neither quant, and the load of each takes the
+    sidecar, so both pair with it and no line calls it unpaired, for new
+    entries and for configured ones that name no drafter."""
+    quants = [_flash_next(tmp_path / name) for name in (
+        "Qwen3.8-Flash-Next-UD-IQ4_XS.gguf", "Qwen3.8-Flash-Next-Q8_0.gguf")]
+    drafter = _flash_next_drafter(tmp_path / "mtp-Q8_0.gguf", "qwen4exp")
+    if configured:
+        known = {p: ModelCfg(id=i, path=p) for i, p in zip(("fn-iq4", "fn-q8"), quants)}
+        stats = {}
+        spec = DiscoverSpec(dir=str(tmp_path), recursive=False, pair_mmproj=True,
+                            speculative="auto")
+        assert disc.scan_dirs([spec], [str(tmp_path)], known_paths=set(known),
+                              known_models=known, stats=stats) == []
+        assert stats["draft_pairs"] == {"fn-iq4": drafter, "fn-q8": drafter}
+    else:
+        models = _scan(tmp_path)
+        assert [_entry(models, p) for p in quants] == [(True, True, drafter)] * 2
+    assert "drafter not paired" not in capsys.readouterr().err
+
+
+def test_a_flash_next_that_streams_its_experts_pairs_no_drafter(
+        tmp_path, real_headers, monkeypatch):
+    """A Flash-Next over the memory budget streams its experts, and a
+    drafter needs the whole model in memory, so its entry stays plain."""
+    monkeypatch.setattr(disc, "_stream_budget_bytes", lambda: 1)
+    repo = tmp_path / "unsloth__Qwen3.8-Flash-Next-GGUF"
+    target = _flash_next(repo / "UD-IQ4_XS" / "Qwen3.8-Flash-Next-UD-IQ4_XS.gguf",
+                         experts=True)
+    _flash_next_drafter(repo / "MTP" / "mtp-Qwen3.8-Flash-Next-Q4_K_M.gguf",
+                        "qwen4exp")
+    (mc,) = _scan(repo / "UD-IQ4_XS")
+    assert (mc.path, mc.stream, mc.speculative, mc.draft_gguf) == (
+        target, "experts", False, None)
+
+
+def _muse(path):
+    return _gguf(path, "muse-glimmer", {"muse-glimmer.embedding_length": 6656})
+
+
+def _dsv4(path, head=True):
+    kv = {"deepseek4.block_count": 2, "deepseek4.embedding_length": 4096}
+    if head:
+        kv["deepseek4.nextn_predict_layers"] = 1
+    return _gguf(path, "deepseek4", kv)
+
+
+def _qwen35(path):
+    return _gguf(path, "qwen35", {"qwen35.block_count": 2,
+                                  "qwen35.embedding_length": 4096,
+                                  "qwen35.nextn_predict_layers": 1})
+
+
+@pytest.mark.parametrize("layout", [
+    "muse-dflash-beside", "dsv4-dspark-beside", "dsv4-head-no-companion",
+    "dsv4-head-quant-folder", "qwen35-head-quant-folder"])
+def test_the_load_companion_leaves_other_entries_as_they_were(
+        tmp_path, real_headers, layout):
+    """Muse Glimmer pairs its DFlash drafter beside it; DeepSeek-V4 pairs
+    the DSpark one beside it, and with a declared head and no drafter in
+    the scan stays speculative with none, for the build to find its
+    companion; Qwen3.5 drafts with its own head, whatever drafter sits in
+    the repo's MTP/."""
+    repo = tmp_path / "repo-GGUF"
+    want_draft = None
+    scan_dir = repo
+    if layout == "muse-dflash-beside":
+        target = _muse(repo / "Muse-Glimmer-30B-KQuant-17GB-Q4_K_M.gguf")
+        want_draft = _gguf(repo / "dflash-Muse-Glimmer-30B-Q4_K_M.gguf", "dflash",
+                           {"dflash.embedding_length": 6656})
+    elif layout == "dsv4-dspark-beside":
+        target = _dsv4(repo / "DeepSeek-V4-Flash-Q4_K_M.gguf")
+        want_draft = _gguf(repo / "DeepSeek-V4-Flash-DSpark-Q8_0.gguf",
+                           "deepseek4-dspark",
+                           {"deepseek4-dspark.embedding_length": 4096})
+    elif layout == "dsv4-head-no-companion":
+        target = _dsv4(repo / "DeepSeek-V4-Flash-Q4_K_M.gguf")
+    else:
+        scan_dir = repo / "Q4_K_M"
+        if layout == "dsv4-head-quant-folder":
+            target = _dsv4(scan_dir / "DeepSeek-V4-Flash-Q4_K_M.gguf")
+            _gguf(repo / "MTP" / "DeepSeek-V4-Flash-DSpark-Q8_0.gguf",
+                  "deepseek4-dspark", {"deepseek4-dspark.embedding_length": 4096})
+        else:
+            target = _qwen35(scan_dir / "Qwen3.5-9B-Q4_K_M.gguf")
+            _gguf(repo / "MTP" / "dflash-Qwen3.5-9B-Q8_0.gguf", "dflash",
+                  {"dflash.embedding_length": 4096})
+    for recursive in (False, True):
+        assert _entry(_scan(scan_dir, recursive=recursive), target) == (
+            True, True, want_draft)
+
+
+def _nextn_sidecar(path, arch, n_embd=4096):
+    """llama.cpp's NextN sidecar: the target's arch, only the nextn block."""
+    return _gguf(path, arch, {f"{arch}.block_count": 3,
+                              f"{arch}.embedding_length": n_embd,
+                              f"{arch}.nextn_predict_layers": 1},
+                 ("blk.2.nextn.eh_proj.weight",))
+
+
+@pytest.mark.parametrize("layout", [
+    "nemotron-mtp-sidecar", "nemotron-lilicorr-sibling",
+    "qwen35-head-dspark-sibling"])
+def test_a_scan_pairs_the_drafter_the_load_finds_outside_it(
+        tmp_path, real_headers, layout):
+    """A headless Nemotron-H MoE drafts in `gmlx run` with the NextN
+    sidecar in its repo's MTP/, or with the drafter of the
+    `<repo>-LiLiCorr-GGUF` repo beside its own. A scan of its quant folder,
+    or of its repo, gives the entry that drafter, priced as run prices it,
+    where it served the model plain. Qwen3.5 drafts with its own head,
+    whatever drafter a sibling repo holds."""
+    from types import SimpleNamespace
+
+    from gmlx.commands import cli
+    from gmlx.serve.residency_footprint import _drafter_bytes
+
+    if layout == "nemotron-mtp-sidecar":
+        repo = tmp_path / "nvidia__Nemotron-3.5-Bolt-GGUF"
+        scan_dir = repo / "Q4_K_M"
+        target = _gguf(scan_dir / "Nemotron-3.5-Bolt-Q4_K_M.gguf", "nemotron_h_moe",
+                       {"nemotron_h_moe.block_count": 2,
+                        "nemotron_h_moe.embedding_length": 4096})
+        want = _nextn_sidecar(repo / "MTP" / "mtp-Nemotron-3.5-Bolt-Q8_0.gguf",
+                              "nemotron_h_moe")
+    elif layout == "nemotron-lilicorr-sibling":
+        # The sibling search reads the target's folder as its repo.
+        scan_dir = tmp_path / "nvidia__Nemotron-3.5-Bolt-GGUF"
+        target = _gguf(scan_dir / "Nemotron-3.5-Bolt-Q4_K_M.gguf", "nemotron_h_moe",
+                       {"nemotron_h_moe.block_count": 2,
+                        "nemotron_h_moe.embedding_length": 4096})
+        want = _gguf(tmp_path / "nvidia__Nemotron-3.5-Bolt-LiLiCorr-GGUF"
+                     / "Nemotron-3.5-Bolt-LiLiCorr-Q8_0.gguf", "dflash",
+                     {"dflash.embedding_length": 4096},
+                     ("lilicorr.head.weight", "blk.0.attn_q.weight"))
+    else:
+        scan_dir = tmp_path / "org__Qwen3.5-9B-GGUF"
+        target = _qwen35(scan_dir / "Qwen3.5-9B-Q4_K_M.gguf")
+        _gguf(tmp_path / "org__Qwen3.5-9B-DSpark-GGUF" / "Qwen3.5-9B-DSpark-Q8_0.gguf",
+              "dflash", {"dflash.embedding_length": 4096},
+              ("markov_w1.weight", "blk.0.attn_q.weight"))
+        want = None
+    assert disc.companion_drafter(disc.header_model_type(target), target) == want
+    args = cli._build_parser().parse_args([target])
+    assert cli.resolve_speculative(args, target)[0] is True
+    for recursive in (False, True):
+        (mc,) = [m for m in _scan(scan_dir, recursive=recursive) if m.path == target]
+        assert (mc.speculative, mc.speculative_auto, mc.draft_gguf) == (True, True, want)
+        price = _drafter_bytes(target, SimpleNamespace(speculative=True,
+                                                       draft_gguf=mc.draft_gguf))
+        assert price == cli.bare_run_drafter_bytes(target)
+        if want:
+            assert price == disc.drafter_resident_bytes(want) > 0
+
+
+def _flash_next_quant(tmp_path, bools=None):
+    """A Flash-Next quant in its own folder of the Hugging Face layout:
+    ``(quant folder, target)``. The repo's MTP/ is beside the folder."""
+    quant = tmp_path / "unsloth__Qwen3.8-Flash-Next-GGUF" / "UD-IQ4_XS"
+    target = _gguf(quant / "Qwen3.8-Flash-Next-UD-IQ4_XS.gguf", "qwen4exp",
+                   {"qwen4exp.block_count": 2, "qwen4exp.embedding_length": 4096},
+                   bools=bools)
+    return quant, target
+
+
+@pytest.mark.parametrize("case", ["open", "named", "folder-off"])
+def test_a_configured_quant_takes_the_drafter_its_load_finds(
+        tmp_path, real_headers, case):
+    """sync-models --add-companions over a quant folder: an entry for the
+    quant that names no drafter pairs with the one its load finds in the
+    repo's MTP/, as a scan of the repo pairs it, where the quant folder
+    scan named none. The scan leaves the entry for the caller to write.
+    An entry that names its own drafter keeps it, a new quant beside it
+    pairs with the sidecar, and a folder set to `speculative: false`
+    pairs neither."""
+    named = case == "named"
+    quant, target = _flash_next_quant(tmp_path)
+    sidecar = _nextn_sidecar(quant.parent / "MTP" / "mtp-Qwen3.8-Flash-Next-Q4_K_M.gguf",
+                             "qwen4exp")
+    mine = _nextn_sidecar(tmp_path / "mine" / "my-drafter.gguf", "qwen4exp")
+    other = _flash_next(quant / "Qwen3.8-Flash-Next-UD-Q4_K_M.gguf")
+    mc = ModelCfg(id="fn-iq4", path=target, draft_gguf=mine if named else None,
+                  speculative=named)
+    known = {target: mc}
+    for scan_dir in (quant, quant.parent):
+        stats = {}
+        spec = DiscoverSpec(dir=str(scan_dir), recursive=True, pair_mmproj=True,
+                            speculative=False if case == "folder-off" else "auto")
+        models = disc.scan_dirs([spec], [str(scan_dir)], known_paths=set(known),
+                                known_models=known, stats=stats)
+        assert stats["draft_pairs"] == ({"fn-iq4": sidecar} if case == "open" else {})
+        assert [(m.path, m.draft_gguf) for m in models] == [
+            (other, None if case == "folder-off" else sidecar)]
+        if scan_dir == quant:
+            assert (mc.speculative, mc.draft_gguf) == (named, mine if named else None)
+
+
+@pytest.mark.parametrize("gate", ["width", "container", "decision", "wired"])
+def test_a_sidecar_the_model_cannot_take_stays_out_of_its_entry(
+        tmp_path, real_headers, monkeypatch, gate):
+    """The drafter a quant's load finds in the repo's MTP/ pairs only on
+    the rule a drafter in the scan pairs on: one of another hidden size,
+    a DFlash container that cannot drive the model, a decision model, and
+    a family with no MTP target wired leave the entry plain, a new one and
+    a configured one sync-models --add-companions scans."""
+    import gmlx.load.arch_table as arch_table
+    import gmlx.load.decision as decision
+
+    mtp = tmp_path / "unsloth__Qwen3.8-Flash-Next-GGUF" / "MTP"
+    bools = None
+    if gate == "decision":
+        monkeypatch.setattr(decision, "DECISION_ARCHES",
+                            decision.DECISION_ARCHES | {"qwen4exp"})
+        bools = {"qwen4exp.attention.causal": False}
+    if gate == "wired":
+        monkeypatch.setattr(arch_table, "MTP_WIRED_MODEL_TYPES",
+                            arch_table.MTP_WIRED_MODEL_TYPES - {"qwen4_exp"})
+    quant, target = _flash_next_quant(tmp_path, bools=bools)
+    if gate == "container":
+        # Plain DFlash drives Muse Glimmer and gemma-4, not Flash-Next.
+        sidecar = _gguf(mtp / "dflash-Qwen3.8-Flash-Next-Q8_0.gguf", "dflash",
+                        {"dflash.embedding_length": 4096},
+                        ("blk.0.attn_q_norm.weight",))
+        assert disc.classify_gguf(sidecar).container == "dflash"
+    else:
+        sidecar = _nextn_sidecar(mtp / "mtp-Qwen3.8-Flash-Next-Q4_K_M.gguf",
+                                 "qwen4exp", n_embd=2048 if gate == "width" else 4096)
+    assert disc.classify_gguf(target).decision is (gate == "decision")
+    assert disc.companion_drafter("qwen4_exp", target) == sidecar
+    assert _entry(_scan(quant), target) == (False, False, None)
+    known = {target: ModelCfg(id="fn-iq4", path=target)}
+    stats = {}
+    spec = DiscoverSpec(dir=str(quant), recursive=False, pair_mmproj=True,
+                        speculative="auto")
+    assert disc.scan_dirs([spec], [str(quant)], known_paths=set(known),
+                          known_models=known, stats=stats) == []
+    assert stats["draft_pairs"] == {}
+
+
 def test_a_drafter_a_configured_model_names_already_is_no_pair(
         tmp_path, monkeypatch):
     # A DFlash 2 drafter may replace a drafter of another kind, so only the
@@ -1547,6 +1884,7 @@ def _repo(repo_id, files, *, refs=("main",), repo_type="model"):
     from types import SimpleNamespace
     rev = SimpleNamespace(
         refs=frozenset(refs), commit_hash="cafef00d", last_modified=1.0,
+        snapshot_path=f"/cache/{repo_id}",
         files=[SimpleNamespace(file_name=fn, file_path=f"/cache/{repo_id}/{fn}")
                for fn in files])
     return SimpleNamespace(repo_id=repo_id, repo_type=repo_type, revisions=[rev])
@@ -1611,6 +1949,105 @@ def test_scan_hf_cache_skips_non_model_repos(monkeypatch):
     _fake_scan(monkeypatch, [
         _repo("org/Dataset", ["d-Q4_K_M.gguf"], repo_type="dataset")])
     assert disc.scan_hf_cache() == []
+
+
+def _cache_snapshot(repo_id, sha):
+    """The snapshot folder of ``repo_id`` at commit ``sha`` in the scratch
+    Hugging Face cache, with ``main`` pointing at it."""
+    from pathlib import Path
+
+    from huggingface_hub import constants
+
+    root = Path(constants.HF_HUB_CACHE) / ("models--" + repo_id.replace("/", "--"))
+    (root / "refs").mkdir(parents=True, exist_ok=True)
+    (root / "refs" / "main").write_text(sha)
+    return root / "snapshots" / sha
+
+
+@pytest.fixture
+def scratch_hf_cache(empty_hf_cache, monkeypatch):
+    """The scratch Hugging Face cache, which the cache scan reads too."""
+    import huggingface_hub
+    from huggingface_hub import constants
+
+    # The scanner read the cache folder at import: point it at the scratch one.
+    scan = huggingface_hub.scan_cache_dir
+    monkeypatch.setattr(huggingface_hub, "scan_cache_dir",
+                        lambda: scan(constants.HF_HUB_CACHE))
+
+
+_BOLT, _BOLT_SIB = "nvidia/Nemotron-3.5-Bolt-GGUF", "nvidia/Nemotron-3.5-Bolt-LiLiCorr-GGUF"
+_BOLT_NAME, _BOLT_DRAFTER = ("Nemotron-3.5-Bolt-Q4_K_M.gguf",
+                             "Nemotron-3.5-Bolt-LiLiCorr-Q8_0.gguf")
+
+
+def _cached_bolt(sha="a" * 40):
+    """A headless Nemotron-H MoE in the scratch cache."""
+    return _gguf(_cache_snapshot(_BOLT, sha) / _BOLT_NAME, "nemotron_h_moe",
+                 {"nemotron_h_moe.block_count": 2,
+                  "nemotron_h_moe.embedding_length": 4096})
+
+
+def _cached_bolt_drafter(sha):
+    """Its LiLiCorr drafter in the sibling repo, cached at commit ``sha``."""
+    return _gguf(_cache_snapshot(_BOLT_SIB, sha) / _BOLT_DRAFTER, "dflash",
+                 {"dflash.embedding_length": 4096},
+                 ("lilicorr.head.weight", "blk.0.attn_q.weight"))
+
+
+@pytest.mark.parametrize("layout", ["beside", "mtp-folder", "sibling-repo"])
+def test_an_hf_cache_scan_names_the_drafter_by_hf_ref(
+        real_headers, scratch_hf_cache, layout):
+    """init --from-hf-cache, the init wizard and sync-models write a drafter
+    in the Hugging Face cache as the `hf:` ref they write the model as, in
+    the model's snapshot or in a marked sibling repo, so the entry outlives
+    the snapshot path. A model or drafter in a repo subfolder keeps the
+    folder in its ref. Each ref resolves to the file."""
+    from gmlx.config import resolve_path
+
+    if layout == "sibling-repo":
+        target = _cached_bolt()
+        drafter = _cached_bolt_drafter("b" * 40)
+        refs = (f"hf:{_BOLT}/{_BOLT_NAME}", f"hf:{_BOLT_SIB}/{_BOLT_DRAFTER}")
+    else:
+        repo = "unsloth/Qwen3.8-Flash-Next-GGUF"
+        snap = _cache_snapshot(repo, "c" * 40)
+        if layout == "beside":
+            name, dname = "Qwen3.8-Flash-Next-UD-IQ4_XS.gguf", "Qwen3.8-Flash-Next-MTP.gguf"
+            drafter = _flash_next_drafter(snap / dname, "qwen4exp-mtp")
+        else:
+            name = "UD-IQ4_XS/Qwen3.8-Flash-Next-UD-IQ4_XS.gguf"
+            dname = "MTP/mtp-Qwen3.8-Flash-Next-Q8_0.gguf"
+            drafter = _flash_next_drafter(snap / dname, "qwen4exp")
+        target = _flash_next(snap / name)
+        refs = (f"hf:{repo}/{name}", f"hf:{repo}/{dname}")
+    (mc,) = disc.scan_hf_cache()
+    assert (mc.path, mc.draft_gguf, mc.speculative) == (*refs, True)
+    assert disc.model_to_entry(mc, [])["draft_gguf"] == refs[1]
+    assert [os.path.realpath(resolve_path(r, [])) for r in refs] == [
+        os.path.realpath(target), os.path.realpath(drafter)]
+
+
+def test_run_loads_main_of_a_sibling_drafter_cached_at_two_commits(
+        real_headers, scratch_hf_cache):
+    """A LiLiCorr drafter cached only at an older commit, where main holds
+    no drafter, loads in `gmlx run`. Once main's copy is cached too, run
+    loads that one, the file the cache scan names by ref, where it took the
+    older commit's."""
+    from gmlx.commands import cli
+    from gmlx.config import resolve_path
+
+    target = _cached_bolt()
+    old = _cached_bolt_drafter("1" * 40)
+    newer = _cache_snapshot(_BOLT_SIB, "f" * 40)
+    newer.mkdir(parents=True)
+    (newer / "README.md").write_text("x")
+    assert cli._companion_drafter(target) == old
+    new = _cached_bolt_drafter("f" * 40)
+    (mc,) = disc.scan_hf_cache()
+    assert mc.draft_gguf == f"hf:{_BOLT_SIB}/{_BOLT_DRAFTER}"
+    assert cli._companion_drafter(target) == new
+    assert os.path.realpath(resolve_path(mc.draft_gguf, [])) == os.path.realpath(new)
 
 
 # header_meta - the two-tier (memo + JSON) header cache behind family

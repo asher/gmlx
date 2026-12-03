@@ -605,7 +605,10 @@ A drafter GGUF becomes a model's `draft_gguf` when all of these hold:
   those folders that qualifies.
 
 A drafter whose header names its base model pairs with that model in any
-scanned folder. A model with `stream` set gets no drafter.
+scanned folder. A model these rules leave without one takes the drafter
+that `gmlx run` finds for it, which can sit outside the scanned folders,
+as in a `<repo>-LiLiCorr-GGUF` repo beside the model's. A model with
+`stream` set gets no drafter.
 
 An image DiT becomes an [image model](#image-models) when the scan also
 finds its family's text encoder and VAE. Files are matched by their

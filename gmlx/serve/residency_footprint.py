@@ -103,18 +103,16 @@ def _env_arena_cap(model, box, env, held_bytes: int) -> int | None:
 
 
 def _drafter_bytes(model_path: str, build_spec) -> int:
-    """Bytes of the MTP drafter a serve build loads beside the model: its
-    ``draft_gguf`` file, else the model's own NextN blocks. 0 without
-    speculation."""
+    """Bytes of the MTP drafter a serve build loads beside the model, in
+    the load's order (``speculative_drafter_bytes``): its ``draft_gguf``
+    file, else the companion the load finds, else the model's own NextN
+    blocks. 0 without speculation."""
     if not getattr(build_spec, "speculative", False):
         return 0
-    draft = getattr(build_spec, "draft_gguf", None) or ""
-    from gmlx.load.discovery import drafter_resident_bytes, mtp_block_bytes
+    from gmlx.load.discovery import speculative_drafter_bytes
 
-    if draft:
-        return drafter_resident_bytes(draft)
-
-    return mtp_block_bytes(model_path)
+    return speculative_drafter_bytes(
+        model_path, getattr(build_spec, "draft_gguf", None))
 
 
 def text_adapter_bytes(build_spec) -> int:

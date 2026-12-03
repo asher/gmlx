@@ -189,7 +189,7 @@ FACTS: dict = {
         'drafter': ('dflash', 398892256),
         'heads': 8,
         'trained_ctx': 131072,
-        'kv_cost': (('window', 512, 2048.0, 35), ('full', 0, 2048.0, 7)),
+        'kv_cost': (('window', 512, 2048.0, 20), ('full', 0, 4096.0, 4)),
         'rungs': (
             ('UD-IQ2_M', '', 'NVIDIA-Nemotron-3.5-Bolt-E4B-UD-IQ2_M.gguf', 3531578560, 3515748520, 0, None, False),
             ('UD-IQ3_XXS', '', 'NVIDIA-Nemotron-3.5-Bolt-E4B-UD-IQ3_XXS.gguf', 3703968960, 3688138920, 0, None, False),
@@ -259,7 +259,7 @@ FACTS: dict = {
         'drafter': ('gemma4-assistant', 465109248),
         'heads': 16,
         'trained_ctx': 262144,
-        'kv_cost': (('window', 1024, 8192.0, 40), ('full', 0, 8192.0, 8)),
+        'kv_cost': (('window', 1024, 8192.0, 40), ('full', 0, 2048.0, 8)),
         'rungs': (
             ('UD-IQ2_M', '', 'gemma-4-12b-it-UD-IQ2_M.gguf', 4213353280, 4197527744, 0, None, False),
             ('UD-IQ3_XXS', '', 'gemma-4-12b-it-UD-IQ3_XXS.gguf', 4639716160, 4623890624, 0, None, False),
@@ -332,7 +332,7 @@ FACTS: dict = {
         'drafter': ('gemma4-assistant', 461766816),
         'heads': 16,
         'trained_ctx': 262144,
-        'kv_cost': (('window', 1024, 8192.0, 25), ('full', 0, 8192.0, 5)),
+        'kv_cost': (('window', 1024, 8192.0, 25), ('full', 0, 4096.0, 5)),
         'rungs': (
             ('UD-IQ2_XXS', '', 'gemma-4-26B-A4B-it-UD-IQ2_XXS.gguf', 9922480608, 9906655096, 0, 16, False),
             ('UD-IQ2_M', '', 'gemma-4-26B-A4B-it-UD-IQ2_M.gguf', 10014755296, 9998929784, 0, 16, False),

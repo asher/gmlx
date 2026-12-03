@@ -1214,7 +1214,7 @@ def test_validate_mmproj_json(tmp_path, capsys):
 
 # drafter companion files (MTP / DSpark sidecars, incl. llama.cpp's dflash)
 @pytest.mark.parametrize("arch", ["deepseek4-dspark", "dflash",
-                                  "deepseek4_mtp_support"])
+                                  "deepseek4_mtp_support", "qwen4exp-mtp"])
 def test_validate_local_drafter_companion(tmp_path, capsys, arch):
     p = tmp_path / "drafter.gguf"
     _mint(p, arch=arch, codec=GT.Q8_0)

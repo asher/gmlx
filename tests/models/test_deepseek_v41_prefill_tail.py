@@ -107,6 +107,53 @@ def test_a_short_chunk_after_the_tail_ran_matches_the_full_pass(chunks, ends):
     for a, b in zip(full[2], tail[2]):
         assert _same(a, b)
     assert tail[3][0]._gmlx_prefill_end is None
+    assert getattr(tail[3][0], "_gmlx_prefill_tail_ran", None) is None
+
+
+@pytest.mark.skipif(mx.default_device() != mx.gpu,
+                    reason="the fused hyper-connection kernels are Metal-only")
+@pytest.mark.parametrize("chunks,ends", [
+    ((16, 11, 2), {0: 30, 1: 30, 2: 30}),
+    ((16, 10, 3), {0: 30, 1: 30, 2: 30}),
+    ((16, 6, 7), {0: 30, 1: 30, 2: 30}),
+    ((12, 4, 10, 3), {0: 16, 1: 16, 2: 30, 3: 30}),
+], ids=["last-2", "last-3", "mid-6", "checkpoint-4"])
+def test_a_fused_width_chunk_after_the_tail_ran_runs_the_tail(chunks, ends,
+                                                            monkeypatch):
+    """On the GPU a bf16 chunk of 8 rows or fewer, 1024 wide, takes the
+    fused route. After a chunk that ran the tail it runs the tail on the
+    ops route, and matches a full pass that runs those chunks on the ops
+    route, to one bf16 step at the logits' scale."""
+    tm = _model_module()
+    model = tm._wide_bf16_model()
+    assert model.model.layers[0].attn_hc.m1_fused_ok(
+        mx.zeros((1, 2, 4, 1024), dtype=mx.bfloat16))
+    narrow = {i for i, n in enumerate(chunks) if i and n <= 8}
+
+    def run(ends, ops):
+        cache = model.make_cache()
+        pos = 0
+        for i, n in enumerate(chunks):
+            if i in ends:
+                cache[0]._gmlx_prefill_end = ends[i]
+            if i in ops:
+                monkeypatch.setenv("GMLX_DS41_HC_FUSED", "0")
+            mx.eval(model(_PROMPT[:, pos:pos + n], cache=cache),
+                    [c.state for c in cache])
+            monkeypatch.delenv("GMLX_DS41_HC_FUSED", raising=False)
+            pos += n
+        outs = [model(_PROMPT[:, pos:], cache=cache),
+                model(mx.array([[33]]), cache=cache),
+                model(mx.array([[41]]), cache=cache)]
+        mx.eval(outs)
+        return [o[:, -1].astype(mx.float32) for o in outs], cache
+
+    full, _ = run({}, narrow)
+    tail, cache = run(ends, set())
+    step = mx.abs(full[0]).max().item() * 2.0 ** -6
+    for a, b in zip(full, tail):
+        assert mx.abs(a - b).max().item() <= step
+    assert cache[0]._gmlx_prefill_end is None
 
 
 def test_armed_chunks_on_a_row_fused_model_match_the_full_pass(monkeypatch):

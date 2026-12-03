@@ -16,6 +16,38 @@ from .residency_types import (_Entry, _Scratch, _build_scratch, _log,
                               building_split, rehoming_load, rehoming_whole)
 
 
+def _no_drafter_to_find(model_path, build_spec) -> str | None:
+    """The model type of an auto speculative entry (``speculative_auto``,
+    no ``draft_gguf``) of a family whose MTP load takes only a companion
+    drafter (``MTP_COMPANION_AUTO_MODEL_TYPES``) and finds none beside
+    the GGUF or in an MTP folder, else None. That load refuses, whatever
+    head the header declares, so the build loads plain from the start, as
+    a run does."""
+    if not (getattr(build_spec, "speculative", False)
+            and getattr(build_spec, "speculative_auto", False)
+            and not getattr(build_spec, "draft_gguf", None)
+            and isinstance(model_path, str) and model_path.endswith(".gguf")):
+        return None
+    try:
+        import gmlx.load.arch_table as arch_table
+        from gmlx.load.discovery import companion_drafter, header_model_type
+
+        family = header_model_type(model_path)
+        if family not in arch_table.MTP_COMPANION_AUTO_MODEL_TYPES:
+            return None
+        return family if companion_drafter(family, model_path) is None else None
+    except Exception:                                      # noqa: BLE001
+        return None
+
+
+def builds_speculative(model_path, build_spec) -> bool:
+    """Whether a build of ``build_spec`` at ``model_path`` loads a drafter:
+    a speculative entry, less the auto ones :func:`_no_drafter_to_find`
+    builds plain."""
+    return (bool(getattr(build_spec, "speculative", False))
+            and _no_drafter_to_find(model_path, build_spec) is None)
+
+
 class _ChatBuild:
     """The cold build of a chat model, gated before the stock load."""
 
@@ -239,6 +271,17 @@ class _ChatBuild:
             _clear_table_step(model_path)
             return self._build_split(cache_key, model_path, adapter_path, model_kind,
                                      prep, ttl=ttl, env=env, build_spec=build_spec)
+        family = _no_drafter_to_find(model_path, build_spec)
+        if family is not None:
+            # The window's "0" reaches every reader of this build: the
+            # boot table's KV pricing, the KV policy and both MTP branches
+            # of the load bridge, text and VLM. The entry keeps auto, so a
+            # companion added later drafts from the next load.
+            _log.info("[mtp] %s: %s drafts only with a companion drafter "
+                      "GGUF and none was found beside the model or in an "
+                      "MTP folder; serving it without speculative decoding",
+                      model_path, family)
+            env = dict(env or {}, MLX_VLM_GGUF_SPECULATIVE="0")
         # The text adapters' bytes, added where each figure is used: the
         # repricing below resets gate_bytes from the base.
         adapter_bytes = text_adapter_bytes(build_spec)
