@@ -56,6 +56,11 @@ def select(q, k, weights, topk, offset, mask):
     ``q`` [B, H, L, 128], ``k`` [B, 1, S, 128], ``weights`` [B, L, H].
     ``mask`` is HY4's plain causal array; the kernels rebuild it from
     ``offset``, so a mask of any other shape declines the route.
+
+    A decode batch passes each row's offset as an array and a [B, 1, L, S]
+    mask. Its rows sit left-padded in one key buffer, every row's queries
+    in the last L columns, so the kernels take that column as the offset
+    and the mask then hides each row's padding.
     """
     B, H, L, hd = q.shape
     S = k.shape[2]
@@ -64,12 +69,23 @@ def select(q, k, weights, topk, offset, mask):
         return None
     if mask is not None and mask.shape[-2:] != (L, S):
         return None
+    rows = not isinstance(offset, int)
+    if rows:
+        if mask is None:
+            return None
+        offset = S - L
+
+    def hide(scores, mask):
+        if not rows:
+            return scores
+        return mx.where(mask, scores, mx.finfo(scores.dtype).min)
 
     w = weights.astype(q.dtype)
     if L == 1 or (L <= _DECODE_MAX_L and mask is not None):
         scores = _kq.dsa_indexer_score_decode(
             q, k.reshape(B, S, hd), w, offset, 1)
-        return mx.stop_gradient(_kq.dsa_topk_indices(scores, topk))
+        return mx.stop_gradient(
+            _kq.dsa_topk_indices(hide(scores, mask), topk))
 
     if S != offset + L:
         return None
@@ -86,8 +102,10 @@ def select(q, k, weights, topk, offset, mask):
         k = mx.pad(k, [(0, 0), (0, 0), (0, back), (0, 0)])
     scores = _kq.dsa_indexer_scores(
         q, k, w, True, causal_q_offset=offset - front)
-    sel = mx.stop_gradient(
-        _kq.dsa_topk_indices(scores, topk, causal_valid_prefix=True))
+    if rows and (front or back):
+        mask = mx.pad(mask, [(0, 0), (0, 0), (front, back), (0, back)])
+    sel = mx.stop_gradient(_kq.dsa_topk_indices(
+        hide(scores, mask), topk, causal_valid_prefix=True))
     if front or back:
         sel = sel[:, :, front:front + L]
     return sel
