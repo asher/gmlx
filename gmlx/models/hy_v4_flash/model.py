@@ -621,8 +621,7 @@ class HyV4FlashIndexer(nn.Module):
         else:
             ready_v, ready_g, base = pool_cache.accumulate_windows(
                 values, gates, offset)
-        dtype = (_POOL_DTYPE if values.dtype == mx.bfloat16
-                 else values.dtype)
+        dtype = self.pool_dtype(values.dtype)
         if ready_v.size == 0:
             new_pooled = mx.zeros((B, 0, D), dtype=dtype)
         else:
@@ -641,6 +640,12 @@ class HyV4FlashIndexer(nn.Module):
         if pool_cache is not None:
             return pool_cache.update_and_fetch(new_pooled)
         return new_pooled
+
+    @staticmethod
+    def pool_dtype(dtype):
+        """The pool keys' type for values of ``dtype``, and so the type of
+        the query built to score them: bf16 values pool in fp16."""
+        return _POOL_DTYPE if dtype == mx.bfloat16 else dtype
 
     @property
     def kq_route(self) -> bool:

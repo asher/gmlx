@@ -593,10 +593,12 @@ def warm_router_rows(model, dtype) -> int:
 
 def _row_shapes(model, dtype) -> tuple:
     """The key and query row kernels' shapes in ``model`` for ``dtype``
-    rows: (rope order, heads, query width) of each attention the row
-    kernels take, and (rope order, heads, head width) of each indexer on
-    kq's route whose query ``idx_q`` builds."""
-    rows, idx = set(), set()
+    rows: the rope order of each attention the row kernels take (the key
+    row's kernel has no other shape), (rope order, heads, query width) of
+    each such attention, and (rope order, heads, head width, query type)
+    of each indexer on kq's route whose query ``idx_q`` builds, the query
+    in the type of the pool it scores."""
+    kv, rows, idx = set(), set(), set()
     probe = mx.zeros((1, 1, LATENT + ROPE), dtype=dtype)
     for _, m in model.named_modules():
         if all(hasattr(m, k) for k in ("kv_a_layernorm", "rope", "num_heads",
@@ -604,14 +606,19 @@ def _row_shapes(model, dtype) -> tuple:
                                        "qk_rope_head_dim")):
             if eligible(probe, m.kv_a_layernorm, m.rope, m.kv_lora_rank,
                         m.qk_rope_head_dim):
+                kv.add(bool(m.rope.traditional))
                 rows.add((bool(m.rope.traditional), int(m.num_heads),
                           int(m.q_head_dim)))
         elif getattr(m, "kq_route", False):
+            out = m.pool_dtype(dtype)
+            # The query kernel runs only where kq's kernels take the call.
+            if m._kq_kernels(1, mx.zeros((1, 0, m.head_dim), out)) is None:
+                continue
             q = mx.zeros((1, 1, m.n_heads * m.head_dim), dtype=dtype)
-            if idx_q_eligible(q, m.rope, m.n_heads, m.head_dim, dtype):
+            if idx_q_eligible(q, m.rope, m.n_heads, m.head_dim, out):
                 idx.add((bool(m.rope.traditional), int(m.n_heads),
-                         int(m.head_dim)))
-    return rows, idx
+                         int(m.head_dim), out))
+    return kv, rows, idx
 
 
 def warm_row_kernels(model, dtype) -> int:
@@ -627,23 +634,28 @@ def warm_row_kernels(model, dtype) -> int:
 
     n = 0
     try:
-        rows, idx = _row_shapes(model, dtype)
+        kv, rows, idx = _row_shapes(model, dtype)
+        norm = nn.RMSNorm(LATENT)
+        norm.weight = mx.zeros((LATENT,), dtype=dtype)
+        for trad in sorted(kv):
+            rope = nn.RoPE(ROPE, traditional=trad)
+            for L in range(1, MAX_ROWS + 1):
+                k = kv_row(mx.zeros((1, L, LATENT + ROPE), dtype=dtype),
+                           norm, rope, 0)
+                guard.eval(k, site="hy4-row-warm", owner="scratch")
+                n += 1
         for trad, heads, qd in sorted(rows):
             rope = nn.RoPE(ROPE, traditional=trad)
-            norm = nn.RMSNorm(LATENT)
-            norm.weight = mx.zeros((LATENT,), dtype=dtype)
             for L in range(1, MAX_ROWS + 1):
-                kv = kv_row(mx.zeros((1, L, LATENT + ROPE), dtype=dtype),
-                            norm, rope, 0)
                 q = q_row(mx.zeros((1, heads, L, LATENT), dtype=dtype),
                           mx.zeros((1, L, heads * qd), dtype=dtype), rope, 0)
-                guard.eval([kv, q], site="hy4-row-warm", owner="scratch")
-                n += 2
-        for trad, heads, hd in sorted(idx):
+                guard.eval(q, site="hy4-row-warm", owner="scratch")
+                n += 1
+        for trad, heads, hd, out in sorted(idx, key=str):
             rope = nn.RoPE(ROPE, traditional=trad)
             for L in range(1, MAX_ROWS + 1):
                 q = idx_q(mx.zeros((1, L, heads * hd), dtype=dtype), rope, 0,
-                          heads, dtype)
+                          heads, out)
                 guard.eval(q, site="hy4-row-warm", owner="scratch")
                 n += 1
     except Exception as e:  # a warm only: calls build on demand

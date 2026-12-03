@@ -11,7 +11,9 @@ import mlx.nn as nn
 import numpy as np
 import pytest
 
+from gmlx.models.hy_v4_flash import model as flash
 from gmlx.models.hy_v4_flash import row_kernels
+from test_hy_v4_flash_indexer_kq import _args as _idx_args
 
 LATENT, ROPE = row_kernels.LATENT, row_kernels.ROPE
 HEADS, NOPE = 16, 128
@@ -370,17 +372,18 @@ def _warm_model(dtype=mx.bfloat16):
         attn.num_heads, attn.q_head_dim = heads, NOPE + ROPE
         attn.kv_lora_rank, attn.qk_rope_head_dim = latent, ROPE
         model.layers.append(attn)
-    idx = nn.Module()
-    idx.rope = nn.RoPE(ROPE, traditional=True, base=1e7)
-    idx.kq_route, idx.n_heads, idx.head_dim = True, HEADS, IDX_DIM
+    idx = flash.HyV4FlashIndexer(_idx_args(), 1e7)
+    assert idx.kq_route and (idx.n_heads, idx.head_dim) == (HEADS, IDX_DIM)
     model.layers.append(idx)
     return model
 
 
 def test_the_load_builds_each_decode_width_of_the_row_kernels(monkeypatch):
-    # Each width 1 to MAX_ROWS of each shape the model takes is its own
-    # kernel: the key and query rows of the two row-kernel attentions
-    # (not the one of another latent width), the indexer's query.
+    # Each width 1 to MAX_ROWS of each kernel the model runs is its own
+    # pipeline: the key row once for the rope order the two row-kernel
+    # attentions share (its kernel has no heads), the query rows of each
+    # (not the one of another latent width), the indexer's query in the
+    # pool's type, fp16 for bf16 activations as the indexer runs it.
     if not _gpu():
         pytest.skip("Metal row kernels unavailable")
     seen = []
@@ -389,22 +392,29 @@ def test_the_load_builds_each_decode_width_of_the_row_kernels(monkeypatch):
 
         def spy(*a, _r=real, _n=name, **kw):
             out = _r(*a, **kw)
-            seen.append((_n, out.shape))
+            seen.append((_n, out.shape, out.dtype))
             return out
         monkeypatch.setattr(row_kernels, name, spy)
     widths = range(1, row_kernels.MAX_ROWS + 1)
+    on_kq = flash._kq_indexer_kernels() is not None
     model = _warm_model()
-    assert row_kernels.warm_row_kernels(model, mx.bfloat16) == 5 * len(widths)
-    want = ([("kv_row", (1, 1, L, LATENT + ROPE)) for L in widths]
-            * 2 + [("q_row", (1, h, L, LATENT + ROPE))
-                   for h in (2, 4) for L in widths]
-            + [("idx_q", (1, HEADS, L, IDX_DIM)) for L in widths])
-    assert sorted(seen) == sorted(want)
+    bf = mx.bfloat16
+    want = ([("kv_row", (1, 1, L, LATENT + ROPE), bf) for L in widths]
+            + [("q_row", (1, h, L, LATENT + ROPE), bf)
+               for h in (2, 4) for L in widths]
+            + [("idx_q", (1, HEADS, L, IDX_DIM), mx.float16)
+               for L in widths if on_kq])
+    assert row_kernels.warm_row_kernels(model, bf) == len(want)
+    assert sorted(seen, key=str) == sorted(want, key=str)
     # The switches leave their kernels unbuilt; fp32 activations build none.
+    idx_n = len(widths) if on_kq else 0
+    monkeypatch.setenv("GMLX_HY4_IDX_KQ", "0")
+    assert row_kernels.warm_row_kernels(model, bf) == len(want) - idx_n
+    monkeypatch.delenv("GMLX_HY4_IDX_KQ")
     monkeypatch.setenv("GMLX_HY4_ROW_KERNEL", "0")
-    assert row_kernels.warm_row_kernels(model, mx.bfloat16) == len(widths)
+    assert row_kernels.warm_row_kernels(model, bf) == idx_n
     monkeypatch.setenv("GMLX_HY4_IDX_Q_KERNEL", "0")
-    assert row_kernels.warm_row_kernels(model, mx.bfloat16) == 0
+    assert row_kernels.warm_row_kernels(model, bf) == 0
     monkeypatch.delenv("GMLX_HY4_ROW_KERNEL")
     monkeypatch.delenv("GMLX_HY4_IDX_Q_KERNEL")
     assert row_kernels.warm_row_kernels(model, mx.float32) == 0
