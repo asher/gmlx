@@ -645,8 +645,11 @@ class Gemma4TextModel(nn.Module):
                 if l.layer_type == "full_attention":
                     # Full attention can use MLX's causal mask even when
                     # prefilling against an existing KV prefix. Only materialize
-                    # a mask for batch left-padding.
-                    return_array = getattr(c, "left_padding", None) is not None
+                    # a mask for batch left-padding. gmlx: a decode step takes
+                    # the mask its batch cache makes, none over unpadded rows,
+                    # so a one-row batch runs the kernels a solo step runs.
+                    return_array = (h.shape[1] > 1
+                                    and getattr(c, "left_padding", None) is not None)
                     mask["full_attention"] = create_attention_mask(
                         h, c, return_array=return_array
                     )

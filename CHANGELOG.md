@@ -43,6 +43,8 @@ adhere to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   context as it does in-process, on the mlx-kquant GQA decode kernel.
 - Ripple and DeepSeek-V4 requests served that way now decode their
   sliding-window layers as they do in-process.
+- gemma-4 requests served that way now decode their global layers on the
+  mlx-kquant attention kernels, as they do in-process, not on stock SDPA.
 - GLM-5.3-Flash replies past its indexer width decoded beside another request
   now match the same request alone, with no dense attention warning.
 - DeepSeek-V3.2 and GLM-DSA with `GMLX_DSV32_SPARSE=1` no longer fail when a
