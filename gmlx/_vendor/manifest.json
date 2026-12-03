@@ -962,7 +962,7 @@
   "mlx_vlm/models/minimax_m3/minimax_m3.py": {"status": "verbatim", "upstream": "db07e9a9c9a27727656f1da30b59f77273fbdf69f66a2899219679aa1fb7eb84"},
   "mlx_vlm/models/minimax_m3_vl/__init__.py": {"status": "verbatim", "upstream": "4cb178feebcdda57cdb2c748773b8c7ab70ba55560c5f4b5f0330cb9fd02bcfd"},
   "mlx_vlm/models/minimax_m3_vl/config.py": {"status": "verbatim", "upstream": "adee604f7456cc651a91af0e5fc33cbf536667215bdb42ae7c48ffec23482a00"},
-  "mlx_vlm/models/minimax_m3_vl/language.py": {"sha256": "cbca7b21b61f1555e10e18999cfcdcd7f06f564a9f5cf99fce7a376dfd8a9079", "status": "edited", "upstream": "c0b393b3b7657f6a35861cc66493a107f164e050f0ee498f35fe4ceab0fb7c07"},
+  "mlx_vlm/models/minimax_m3_vl/language.py": {"sha256": "6e166acbe803007dc9a0c1df89f9b4e3d76f3d11d436aca867ebcb699df296d3", "status": "edited", "upstream": "c0b393b3b7657f6a35861cc66493a107f164e050f0ee498f35fe4ceab0fb7c07"},
   "mlx_vlm/models/minimax_m3_vl/minimax_m3_vl.py": {"status": "verbatim", "upstream": "f188955aedad4284403ae9e232bf3c1a5fa87a8d858008bc9d7963cc75d9f0c3"},
   "mlx_vlm/models/minimax_m3_vl/processing_minimax_m3_vl.py": {"status": "verbatim", "upstream": "06be57940675c61f534fa014cc8c5e28ac8303286c650f5c048596dd7745d371"},
   "mlx_vlm/models/minimax_m3_vl/vision.py": {"status": "verbatim", "upstream": "f3eb206909f6ffa0ef478ef1311efb3bf1935fb79def4d2527c10f914b8cdd42"},
