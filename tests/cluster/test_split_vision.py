@@ -238,6 +238,35 @@ def test_each_hop_of_a_qwen3_vl_split_carries_per_token_what_its_plan_prices(vl_
         assert (decode["bytes_out"]["p50"], decode["bytes_in"]["p50"]) == one
 
 
+def test_the_first_hop_of_an_image_prefill_times_no_tower_op(vl_macs, tmp_path, monkeypatch):
+    """The first hop's local time, which the profile learns as the
+    coordinator's layers, is the evaluation of the hidden state and carry
+    it sends. At a Pixtral image turn's prefill their graph holds the
+    coordinator's layers and no op of the tower, which ran before them."""
+    m = vl_macs
+    text, mmproj, _kind, least, turn = _pixtral(tmp_path)
+    graphs: list = []
+    real = hop.Hop.run
+
+    def run(self, h, carry, cache, *, carry_roles=(), phase=None):
+        if phase == "prefill" and not graphs:
+            path = str(tmp_path / "first-hop.dot")
+            mx.export_to_dot(path, h, *carry.values())
+            with open(path) as f:
+                graphs.append(f.read())
+        return real(self, h, carry, cache, carry_roles=carry_roles, phase=phase)
+
+    monkeypatch.setattr(hop.Hop, "run", run)
+    entry = m.alpha.acquire(text, Spec(cluster=ModelClusterCfg(cuts=(least,)), mmproj=mmproj))
+    split = entry.split
+    assert split is not None and split.embeds_first
+    _whole, _config, processor = load_vlm_model(text, mmproj)
+    turn(m.alpha.loads[-1].model, split.owner.make_cache(), processor)
+    (graph,) = graphs
+    # Layer 0's attention, and no patch embedding.
+    assert "Softmax" in graph and "Convolution" not in graph
+
+
 # In memory, at the language model's boundary.
 
 def _float32(model):

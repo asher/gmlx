@@ -217,6 +217,7 @@ class Prepared:
 
         self.split = coordinator.install(model, adapter, self.plan, self.hops)
         self.split.head_layers = head_layers(self.priced.costs, self.local.end)
+        self.split.embeds_first = self.vision is not None
         self.split.on_close = functools.partial(self.splits.learn, self)
         return self.split
 

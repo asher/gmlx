@@ -33,6 +33,8 @@ import functools
 import logging
 import threading
 
+import mlx.core as mx
+
 from . import memory
 from .cache import RemoteSegmentCache
 from .errors import ClusterProtocolError
@@ -63,6 +65,9 @@ class Split:
         # what runs after the close (gmlx.cluster.profile).
         self.head_layers = 0.0
         self.on_close = None
+        # Whether a prefill's input embeddings run before this Mac's layers:
+        # a split with vision builds an image's rows there, in its tower.
+        self.embeds_first = False
         p0 = plan.placements[0]
         self._shares = [_share(p, p0) for p in plan.placements[1:]]
 
@@ -91,6 +96,10 @@ class Split:
                                  f"got {len(cache)}")
             local, remote = cache[:n], cache[n:]
         h, carry = adapter.begin(trunk, inputs, cache, kw)
+        if self.embeds_first and _phase(h) == "prefill":
+            # The tower runs here, so the first hop's local time, which
+            # the profile learns as this Mac's layers, holds them alone.
+            mx.eval(h)
         given = adapter.carry_for(trunk, carry, 0, c)
         aux = adapter.local_aux(trunk, h, local, 0, c, given)
         h, back = adapter.layers(trunk, h, local, 0, c, aux, given)

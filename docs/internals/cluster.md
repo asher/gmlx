@@ -770,6 +770,11 @@ types of its pair: `qwen3_vl`, `qwen3_omni_moe`, `kimi_k25`,
   the coordinator: the adapter's `min_head_layers` is their count.
 - The mmproj's tensor bytes are priced in the coordinator's head bytes.
   The tower's transient while it encodes an image is not priced.
+- A split with vision evaluates a prefill's input embeddings before the
+  coordinator's layers run (`Split.embeds_first`, which
+  `Prepared.install` sets): the tower runs there, so the first hop's
+  `local_us`, which the profile learns as the coordinator's layers,
+  holds them alone. A decode step and an unsplit model run as before.
 - Every other mmproj keeps the model on one Mac under `auto`, and
   `always` splits it without vision when the folder scan paired it.
   Gemma 4, Qwen3.5 and 3.6, MiniCPM-V, Qwen3.8-Flash-Next,
