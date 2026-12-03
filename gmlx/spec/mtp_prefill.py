@@ -970,6 +970,9 @@ def install_full_prompt_mtp_prefill() -> None:
         quiet = not (last_in or finished or streamed
                      or (checkpoint_col is not None
                          and start + nb >= checkpoint_col))
+        # Whether the chunk waited for its forward: its clear then runs with
+        # the GPU idle unless it is held for the next submit.
+        waited = False
         if _CKPT_ASYNC:
             from gmlx.serve.cb_phase import one_buffer
             with one_buffer():
@@ -984,6 +987,7 @@ def install_full_prompt_mtp_prefill() -> None:
                     + last_arrays
                     + [self._finished_prompt_logits[i] for i in finished]
                     + ([c.state for c in seed_ctx["kv"]] if streamed else []))
+            waited = True
         self._processed_prompt_columns += nb
         # Stock prompt_step reports the cache after each chunk to the APC
         # memory plan, which evicts idle entries ahead of the growth.
@@ -1011,25 +1015,27 @@ def install_full_prompt_mtp_prefill() -> None:
                     + last_arrays
                     + [self._finished_prompt_logits[i] for i in finished]
                     + ([c.state for c in seed_ctx["kv"]] if streamed else []))
+            waited = True
         _trim_prompt_columns(self, nb)
         # What the process held before the clear prices the next count of
         # memory wired outside it.
         from .speculative import _KEEP_BUFFERS
 
         if not _KEEP_BUFFERS:
-            if _CKPT_ASYNC:
-                running = not (last_in or finished or streamed)
+            if waited:
+                deferred_clear.at_chunk_end()
             else:
-                running = quiet and _QUIET_CHUNKS
-            if running:
                 # The GPU still runs this chunk, so the clear's host time
                 # passes under it, as at the end of a stock prompt step.
                 # Held, it would run ahead of the next chunk's first submit
                 # where a forward submits nothing as it is built (Hy4-flash),
-                # with the GPU idle.
+                # with the GPU idle. Scratch freed after this clear waits in
+                # the cache for the next chunk's end.
                 deferred_clear.clear_now()
-            else:
-                deferred_clear.at_chunk_end()
+                if not self.needs_processing():
+                    # The last chunk: the whole-prompt store and the first
+                    # decode round still take the clear held for them.
+                    deferred_clear.at_chunk_end()
         return n
 
     def _mtp_generate(

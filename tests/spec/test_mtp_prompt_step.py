@@ -261,15 +261,9 @@ def test_a_chunk_nothing_reads_back_goes_without_a_wait(
         assert "eval" not in order
 
 
-@pytest.mark.parametrize("quiet,ckpt_async,checkpoint,cleared", [
-    (True, False, None, True), (False, False, None, False),
-    (True, False, 2, False), (False, True, None, True)])
-def test_a_chunk_the_gpu_still_runs_clears_at_its_end(
-        ar, monkeypatch, quiet, ckpt_async, checkpoint, cleared):
-    # A chunk submitted without a wait clears at its end, under its own
-    # work, as the stock prompt step does. Held for the next chunk's first
-    # submit, the clear runs with the GPU idle where a forward submits
-    # nothing as it is built. A chunk that waited holds its clear.
+def _clear_batch(ar, monkeypatch, quiet, ckpt_async, rows, **kw):
+    """A batch of ``rows`` whose clears land in the returned list, with the
+    deferred clear on and nothing left waiting."""
     import gmlx.spec.mtp_prefill as mtp_prefill
     from gmlx.gen import deferred_clear
 
@@ -277,21 +271,74 @@ def test_a_chunk_the_gpu_still_runs_clears_at_its_end(
     monkeypatch.setattr(mtp_prefill, "_QUIET_CHUNKS", quiet)
     monkeypatch.setattr(deferred_clear, "_ENABLED", True)
     monkeypatch.setattr(deferred_clear, "_pending", False)
-    monkeypatch.setenv("PREFILL_STEP_SIZE", "4")
     monkeypatch.setenv("GMLX_PREFILL_MIN_TAIL", "0")
     order = []
     monkeypatch.setattr(mx, "clear_cache", lambda: order.append("clear"))
-    rows = [list(range(1, 9))]
+    width = max(len(r) for r in rows)
     batch = ar.PromptProcessingBatch(
-        _Model(), [0], rows, [4], _embeds(rows, 8), {},
-        warm_cache=[BatchKVCache(left_padding=[0])],
-        apc_coordinator=_Coordinator(), suffix_lens=[8],
-        draft_model=object(), draft_kind="mtp")
-    batch._next_apc_checkpoint_column = lambda: checkpoint
+        _Model(), list(range(len(rows))), rows, [4] * len(rows),
+        _embeds(rows, width), {},
+        warm_cache=[BatchKVCache(left_padding=[0] * len(rows))],
+        apc_coordinator=_Coordinator(), draft_model=object(),
+        draft_kind="mtp", **kw)
     batch._store_apc_exact_checkpoints = lambda: None
+    return batch, order
+
+
+@pytest.mark.parametrize("quiet,ckpt_async,checkpoint,cleared", [
+    (True, False, None, True), (False, False, None, False),
+    (True, False, 2, False), (False, True, None, True),
+    (True, True, 2, True)])
+def test_a_chunk_the_gpu_still_runs_clears_at_its_end(
+        ar, monkeypatch, quiet, ckpt_async, checkpoint, cleared):
+    # A chunk submitted without a wait clears at its end, under its own
+    # work, as the stock prompt step does. Held for the next chunk's first
+    # submit, the clear runs with the GPU idle where a forward submits
+    # nothing as it is built. A chunk that waited holds its clear. With
+    # the async store a chunk at a checkpoint does not wait.
+    from gmlx.gen import deferred_clear
+
+    monkeypatch.setenv("PREFILL_STEP_SIZE", "4")
+    batch, order = _clear_batch(ar, monkeypatch, quiet, ckpt_async,
+                                [list(range(1, 9))], suffix_lens=[8])
+    batch._next_apc_checkpoint_column = lambda: checkpoint
     assert batch.prompt_step() == (checkpoint or 4)
     assert order == (["clear"] if cleared else [])
     assert deferred_clear.pending() == (not cleared)
+
+
+def test_an_async_store_chunk_that_reads_back_holds_its_clear(
+        ar, monkeypatch):
+    # With the async store, a chunk that ends a row waits for its forward
+    # before it returns, so its clear is held for the next submit.
+    from gmlx.gen import deferred_clear
+
+    monkeypatch.setenv("PREFILL_STEP_SIZE", "16")
+    rows = [[5, 6, 7], [11, 12, 13, 14, 15, 16, 17]]
+    batch, order = _clear_batch(
+        ar, monkeypatch, True, True, rows,
+        right_pad_per_row=[4, 0], suffix_lens=[3, 7])
+    assert batch.prompt_step() == 3
+    assert order == [] and deferred_clear.pending()
+
+
+def test_the_last_chunk_also_holds_a_clear_for_the_store_and_first_round(
+        ar, monkeypatch):
+    # The last chunk clears under its own work too, and still leaves a
+    # clear waiting: the whole-prompt store runs it before its copy, and
+    # the first decode round frees the last chunk's scratch.
+    from gmlx.gen import deferred_clear
+
+    monkeypatch.setenv("PREFILL_STEP_SIZE", "4")
+    batch, order = _clear_batch(ar, monkeypatch, True, False,
+                                [list(range(1, 9))], suffix_lens=[8])
+    assert batch.prompt_step() == 4
+    assert order == ["clear"] and not deferred_clear.pending()
+    assert batch.prompt_step() == 3
+    assert not batch.needs_processing()
+    assert order == ["clear", "clear"] and deferred_clear.pending()
+    deferred_clear.run()
+    assert order == ["clear"] * 3 and not deferred_clear.pending()
 
 
 def test_mrope_position_ids_slice_on_the_sequence_axis(ar, monkeypatch):
