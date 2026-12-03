@@ -84,6 +84,39 @@ def test_the_rows_carry_the_ops_bits(dtype, theta, batch, length,
         np.testing.assert_array_equal(_bits(got), _bits(want))
 
 
+@pytest.mark.parametrize("dtype", [mx.bfloat16, mx.float16])
+@pytest.mark.parametrize("batch", [2, 4, 8])
+@pytest.mark.parametrize("traditional", [True, False])
+def test_a_decode_batch_s_rows_carry_each_row_s_bits_alone(
+        dtype, batch, traditional):
+    # A decode batch built its key row, query rows and indexer query with
+    # ops, ten dispatches a layer, where a row's step alone takes a kernel
+    # each. The kernels now take each row's own position, and each row of
+    # the batch's call is the row's call alone, bit for bit.
+    if not _gpu():
+        pytest.skip("Metal row kernels unavailable")
+    mx.random.seed(13)
+    norm = _norm(dtype)
+    rope = nn.RoPE(ROPE, traditional=traditional, base=1e7)
+    at = (0, 16385, 1, 131071, 511, 4093, 1048577, 7)[:batch]
+    pos = row_kernels.batch_positions(at)
+    compressed = (mx.random.normal((batch, 1, LATENT + ROPE)) * 3).astype(dtype)
+    emb = mx.random.normal((batch, HEADS, 1, LATENT)).astype(dtype)
+    q_flat = mx.random.normal((batch, 1, HEADS * (NOPE + ROPE))).astype(dtype)
+    q_lin = (mx.random.normal((batch, 1, HEADS * IDX_DIM)) * 4).astype(dtype)
+    got = (row_kernels.kv_row(compressed, norm, rope, pos, rows=True),
+           row_kernels.q_row(emb, q_flat, rope, pos, rows=True),
+           row_kernels.idx_q(q_lin, rope, pos, HEADS, mx.float16, rows=True))
+    for b, p in enumerate(at):
+        alone = (row_kernels.kv_row(compressed[b:b + 1], norm, rope, p),
+                 row_kernels.q_row(emb[b:b + 1], q_flat[b:b + 1], rope, p),
+                 row_kernels.idx_q(q_lin[b:b + 1], rope, p, HEADS,
+                                   mx.float16))
+        for g, a in zip(got, alone):
+            assert g[b:b + 1].shape == a.shape and g.dtype == a.dtype
+            np.testing.assert_array_equal(_bits(g[b:b + 1]), _bits(a))
+
+
 def _ops_idx_q(q_lin, rope, offset, heads, out_dtype):
     B, L, _ = q_lin.shape
     q = q_lin.reshape(B, L, heads, -1).transpose(0, 2, 1, 3)
@@ -230,6 +263,40 @@ def test_picked_rows_are_the_ops_rows(batch, length, picks, monkeypatch):
     assert not row_kernels.picked_eligible(sel[..., :0], own)
     monkeypatch.setenv("GMLX_HY4_PICKED_KERNEL", "0")
     assert not row_kernels.picked_eligible(sel, own)
+
+
+@pytest.mark.parametrize("batch,picks", [(2, 511), (4, 511), (3, 7)])
+def test_a_decode_batch_s_picked_rows_are_the_ops_rows(batch, picks,
+                                                       monkeypatch):
+    # A decode batch's row list: each row's picks past its left padding,
+    # -1s for a row whose selection does not bind (picks of -1), and for a
+    # pick at or past the row's own group.
+    if not _gpu():
+        pytest.skip("Metal row kernels unavailable")
+    r = 4
+    rng = np.random.default_rng(batch)
+    own = rng.integers(600, 5000, batch).astype(np.int32)
+    pads = rng.integers(0, 9, batch).astype(np.int32)
+    sel = np.stack([rng.integers(0, o, picks) for o in own])[:, None]
+    sel[0, 0, -1] = own[0]
+    sel[-1] = -1
+    own[-1] = -1
+    sel = mx.array(sel.astype(np.int32))
+    own_m = mx.array(own.reshape(batch, 1, 1))
+    base = mx.array(pads)
+    assert row_kernels.picked_batch_eligible(sel)
+    got = row_kernels.picked_rows_batch(sel, own_m, base, r)
+    s = sel[..., None]
+    rows = s * r + mx.arange(r) + base[:, None, None, None]
+    want = mx.where((s >= 0) & (s < own_m[..., None]), rows, -1)
+    want = want.reshape(batch, 1, -1).astype(mx.int32)
+    assert got.shape == want.shape == (batch, 1, picks * r)
+    assert got.dtype == mx.int32
+    np.testing.assert_array_equal(np.array(got), np.array(want))
+    assert not row_kernels.picked_batch_eligible(sel.astype(mx.uint32))
+    assert not row_kernels.picked_batch_eligible(sel[..., :0])
+    monkeypatch.setenv("GMLX_HY4_PICKED_KERNEL", "0")
+    assert not row_kernels.picked_batch_eligible(sel)
 
 
 def _u32(a: mx.array) -> np.ndarray:
@@ -395,7 +462,9 @@ def test_the_load_builds_each_decode_width_of_the_row_kernels(monkeypatch):
             seen.append((_n, out.shape, out.dtype))
             return out
         monkeypatch.setattr(row_kernels, name, spy)
-    widths = range(1, row_kernels.MAX_ROWS + 1)
+    # Each width of a step or verify block, then a decode batch's step
+    # (each row at its own position), its own kernel at width 1.
+    widths = list(range(1, row_kernels.MAX_ROWS + 1)) + [1]
     on_kq = flash._kq_indexer_kernels() is not None
     model = _warm_model()
     bf = mx.bfloat16

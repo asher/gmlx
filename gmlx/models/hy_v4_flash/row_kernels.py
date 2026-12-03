@@ -9,7 +9,11 @@ one dispatch here. Both repeat the arithmetic of ``mx.fast.rms_norm`` and
 ``mx.fast.rope`` step for step, so the rows carry the ops path's bits;
 ``tests/models/test_hy_v4_flash_row_kernels.py`` holds them to that.
 
-``GMLX_HY4_ROW_KERNEL=0`` restores the ops path. The indexer's query
+A call takes the first row's position or a position each of its ``L``
+rows, shared by every sequence of the batch, or (``rows``, the PB flag
+of the kernels) a position each sequence and row: a decode batch, whose
+rows sit at their own positions. ``GMLX_HY4_ROW_KERNEL=0`` restores the
+ops path. The indexer's query
 (``idx_q``: the rope, the join and the cast to the pool's type) is one
 dispatch the same way; ``GMLX_HY4_IDX_Q_KERNEL=0`` restores its ops.
 
@@ -85,7 +89,7 @@ _KV_ROW = """
         if (tid < P / 2) {
             float d = static_cast<float>(tid) / static_cast<float>(P / 2);
             float inv_freq = metal::exp2(-d * consts[0]);
-            float theta = static_cast<float>(pos[row % L]) * inv_freq;
+            float theta = static_cast<float>(pos[PB ? row : row % L]) * inv_freq;
             float costheta = metal::fast::cos(theta);
             float sintheta = metal::fast::sin(theta);
             uint i1 = TRAD ? 2 * tid : tid;
@@ -117,7 +121,7 @@ _Q_ROW = """
 
         float d = static_cast<float>(t) / static_cast<float>(P / 2);
         float inv_freq = metal::exp2(-d * consts[0]);
-        float theta = static_cast<float>(pos[l]) * inv_freq;
+        float theta = static_cast<float>(pos[PB ? b * L + l : l]) * inv_freq;
         float costheta = metal::fast::cos(theta);
         float sintheta = metal::fast::sin(theta);
         uint i1 = TRAD ? 2 * t : t;
@@ -149,7 +153,7 @@ _IDX_Q = """
 
         float d = static_cast<float>(t) / static_cast<float>(P / 2);
         float inv_freq = metal::exp2(-d * consts[0]);
-        float theta = static_cast<float>(pos[l]) * inv_freq;
+        float theta = static_cast<float>(pos[PB ? b * L + l : l]) * inv_freq;
         float costheta = metal::fast::cos(theta);
         float sintheta = metal::fast::sin(theta);
         uint i1 = TRAD ? 2 * t : t;
@@ -197,7 +201,8 @@ def idx_q_eligible(q_lin: mx.array, rope, heads: int, head_dim: int,
     )
 
 
-def idx_q(q_lin: mx.array, rope, at, heads: int, out_dtype) -> mx.array:
+def idx_q(q_lin: mx.array, rope, at, heads: int, out_dtype,
+          rows: bool = False) -> mx.array:
     """The indexer's query [B, heads, L, head_dim] in ``out_dtype`` from its
     projection ``q_lin`` [B, L, heads * head_dim]: the trailing ``ROPE``
     values of each head rotated at ``at`` as in ``kv_row``, in
@@ -214,6 +219,7 @@ def idx_q(q_lin: mx.array, rope, at, heads: int, out_dtype) -> mx.array:
             ("H", heads),
             ("L", L),
             ("TRAD", bool(rope.traditional)),
+            ("PB", bool(rows)),
         ],
         grid=(B * heads * L * 32, 1, 1),
         threadgroup=(32, 1, 1),
@@ -268,6 +274,14 @@ def _positions(at, L: int) -> mx.array:
     return mx.array([at + j for j in range(L)], dtype=mx.int32)
 
 
+@functools.lru_cache(maxsize=8)
+def batch_positions(at: tuple) -> mx.array:
+    """The positions (int32 [B]) of a decode batch's rows, one token a row,
+    for the kernels' ``rows`` calls: built on the host once a step, shared
+    by its layers."""
+    return mx.array(at, dtype=mx.int32)
+
+
 def eligible(x: mx.array, norm, rope, latent: int, rope_dims: int) -> bool:
     """A decode-width call on the GPU in a 16-bit type, with a plain rope
     (either pair order) and a norm weight in the row's type."""
@@ -287,10 +301,11 @@ def eligible(x: mx.array, norm, rope, latent: int, rope_dims: int) -> bool:
     )
 
 
-def kv_row(compressed, norm, rope, at) -> mx.array:
+def kv_row(compressed, norm, rope, at, rows: bool = False) -> mx.array:
     """``compressed`` [B, L, 512 + 64] -> the key rows [B, 1, L, 576]: the
     latent through ``norm``, the rope half rotated at ``at``, the first
-    row's position or the rows' positions (int32 [L])."""
+    row's position or the rows' positions (int32 [L]), or with ``rows``
+    each sequence's and row's (int32 [B * L])."""
     B, L, W = compressed.shape
     kernel = _kernels()[0]
     return kernel(
@@ -302,6 +317,7 @@ def kv_row(compressed, norm, rope, at) -> mx.array:
             ("P", ROPE),
             ("L", L),
             ("TRAD", bool(rope.traditional)),
+            ("PB", bool(rows)),
         ],
         grid=(B * L * 128, 1, 1),
         threadgroup=(128, 1, 1),
@@ -310,7 +326,7 @@ def kv_row(compressed, norm, rope, at) -> mx.array:
     )[0]
 
 
-def q_row(emb, q_flat, rope, at) -> mx.array:
+def q_row(emb, q_flat, rope, at, rows: bool = False) -> mx.array:
     """The query rows [B, H, L, 576]: ``emb`` [B, H, L, 512] beside the
     rope half of ``q_flat`` [B, L, H * QD], rotated at ``at`` as in
     ``kv_row``."""
@@ -328,6 +344,7 @@ def q_row(emb, q_flat, rope, at) -> mx.array:
             ("L", L),
             ("QD", qd),
             ("TRAD", bool(rope.traditional)),
+            ("PB", bool(rows)),
         ],
         grid=(B * H * L * 32, 1, 1),
         threadgroup=(32, 1, 1),
@@ -519,6 +536,67 @@ def picked_rows(sel: mx.array, own: mx.array, r: int) -> mx.array:
     )[0]
 
 
+# A decode batch's: each sequence and row with its own group (``own``
+# [B * L]) and its first column (``base`` [B], the row's left padding),
+# and -1 for a row whose selection does not bind (picks of -1).
+_PICKED_ROWS_B = """
+        uint gid = thread_position_in_grid.x;
+        uint L = uint(sel_shape[1]);
+        uint K = uint(sel_shape[2]);
+        uint p = gid / R;
+        if (p >= uint(sel_shape[0]) * L * K) {
+            return;
+        }
+        int s = sel[p];
+        uint bl = p / K;
+        out[gid] = (s >= 0 && s < own[bl])
+            ? s * R + int(gid % R) + base[bl / L] : -1;
+"""
+
+
+@functools.cache
+def _picked_batch_kernel():
+    if mx.default_device() != mx.gpu or not mx.metal.is_available():
+        return None
+    return mx.fast.metal_kernel(
+        name="hy4_flash_picked_rows_b",
+        input_names=["sel", "own", "base"],
+        output_names=["out"],
+        source=_PICKED_ROWS_B,
+        ensure_row_contiguous=True,
+    )
+
+
+def picked_batch_eligible(sel: mx.array) -> bool:
+    """int32 picks [B, L, K], not empty, on the GPU."""
+    return (
+        sel.ndim == 3
+        and sel.size > 0
+        and sel.dtype == mx.int32
+        and mx.default_device() == mx.gpu
+        and env_bool("GMLX_HY4_PICKED_KERNEL", True)
+        and _picked_batch_kernel() is not None
+    )
+
+
+def picked_rows_batch(sel: mx.array, own: mx.array, base: mx.array,
+                      r: int) -> mx.array:
+    """``picked_rows`` of a decode batch: the rows [B, L, K * r] of the
+    pools ``sel`` [B, L, K] picks, pool ``s`` giving rows ``base[b] + s *
+    r`` on where ``0 <= s < own[b, l]`` (``own`` int32 [B, L, 1]), else
+    -1s. The ops path's values."""
+    B, L, K = sel.shape
+    n = B * L * K * r
+    return _picked_batch_kernel()(
+        inputs=[sel, own.reshape(B * L), base],
+        template=[("R", r)],
+        grid=(n, 1, 1),
+        threadgroup=(min(256, n), 1, 1),
+        output_shapes=[(B, L, K * r)],
+        output_dtypes=[mx.int32],
+    )[0]
+
+
 def rows_kernel_rows(experts: int, width: int) -> int:
     """The most rows a call against a gate of ``experts`` rows ``width``
     wide takes to the rows kernel; 1 for none. The rows kernel runs a
@@ -633,10 +711,16 @@ def _row_shapes(model, dtype) -> tuple:
     return kv, rows, idx
 
 
+# The widths a load builds: each of a decode step or verify block, then a
+# decode batch's step (one token a row, each row at its own position).
+_WIDTHS = tuple((L, False) for L in range(1, MAX_ROWS + 1)) + ((1, True),)
+
+
 def warm_row_kernels(model, dtype) -> int:
     """Build the key row, query rows and indexer query kernels at each
-    width of a decode step or verify block (1 to ``MAX_ROWS``) for the
-    shapes ``model`` takes, at load: each width is its own kernel, about
+    width of a decode step or verify block (1 to ``MAX_ROWS``) and of a
+    decode batch's step for the shapes ``model`` takes, at load: each
+    width is its own kernel, about
     30 ms to build where the Metal compiler has not cached it, which would
     land on that width's first call. Returns the kernels built. A failure
     builds no more and logs one line: the rest build on first use."""
@@ -651,23 +735,24 @@ def warm_row_kernels(model, dtype) -> int:
         norm.weight = mx.zeros((LATENT,), dtype=dtype)
         for trad in sorted(kv):
             rope = nn.RoPE(ROPE, traditional=trad)
-            for L in range(1, MAX_ROWS + 1):
+            for L, pb in _WIDTHS:
                 k = kv_row(mx.zeros((1, L, LATENT + ROPE), dtype=dtype),
-                           norm, rope, 0)
+                           norm, rope, 0, pb)
                 guard.eval(k, site="hy4-row-warm", owner="scratch")
                 n += 1
         for trad, heads, qd in sorted(rows):
             rope = nn.RoPE(ROPE, traditional=trad)
-            for L in range(1, MAX_ROWS + 1):
+            for L, pb in _WIDTHS:
                 q = q_row(mx.zeros((1, heads, L, LATENT), dtype=dtype),
-                          mx.zeros((1, L, heads * qd), dtype=dtype), rope, 0)
+                          mx.zeros((1, L, heads * qd), dtype=dtype), rope, 0,
+                          pb)
                 guard.eval(q, site="hy4-row-warm", owner="scratch")
                 n += 1
         for trad, heads, hd, out in sorted(idx, key=str):
             rope = nn.RoPE(ROPE, traditional=trad)
-            for L in range(1, MAX_ROWS + 1):
+            for L, pb in _WIDTHS:
                 q = idx_q(mx.zeros((1, L, heads * hd), dtype=dtype), rope, 0,
-                          heads, out)
+                          heads, out, pb)
                 guard.eval(q, site="hy4-row-warm", owner="scratch")
                 n += 1
     except Exception as e:  # a warm only: calls build on demand

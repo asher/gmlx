@@ -261,6 +261,17 @@ def _seen_mask(seen: tuple, n: int) -> mx.array:
     return mx.array(np.arange(n)[None] < np.array(seen)[:, None])
 
 
+@functools.lru_cache(maxsize=8)
+def _batch_groups(positions: tuple, binds: tuple, pads: tuple, r: int):
+    """``(own, base)`` of a decode batch's picked rows: each row's pool
+    group (int32 [B, 1, 1]), -1 for a row whose selection does not bind,
+    and its first column (int32 [B]). Built on the host; the indexed
+    layers of a step share them."""
+    own = [p // r if b else -1 for p, b in zip(positions, binds)]
+    return (mx.array(own, dtype=mx.int32).reshape(-1, 1, 1),
+            mx.array(pads, dtype=mx.int32))
+
+
 def _ring_mask(kv_cache, window: int, positions: tuple) -> mx.array:
     """The window mask of a rolling decode batch cache before the step's
     append: on the host where the ring decodes in place, else its own."""
@@ -1014,15 +1025,24 @@ class HyV4FlashIndexer(nn.Module):
         # The pools that end before each row's own group.
         seen = [p // self.kpool for p in positions]
         n_seen = max(s for s, b in zip(seen, binds) if b)
-        q = self.wq_b(qr).reshape(B, 1, self.n_heads, self.head_dim)
-        q = q.transpose(0, 2, 1, 3)
-        nope, pe = mx.split(q, [self.nope_head_dim], axis=-1)
-        q_at = positions if pos is None else pos.at
-        q = mx.concatenate([nope, self.rope(pe, mx.array(q_at))], axis=-1)
-
+        q_lin = self.wq_b(qr)
+        q_at = tuple(positions if pos is None else pos.at)
         kernels = (self._kq_kernels(1, pooled)
-                   if self.kq_route and q.dtype in (mx.float16, mx.bfloat16)
+                   if self.kq_route
+                   and q_lin.dtype in (mx.float16, mx.bfloat16)
                    else None)
+        if kernels is not None and row_kernels.idx_q_eligible(
+                q_lin, self.rope, self.n_heads, self.head_dim, pooled.dtype):
+            # The rope, the join and the cast to the pool's type in one
+            # dispatch, each row at its own position, as its step alone.
+            q = row_kernels.idx_q(
+                q_lin, self.rope, row_kernels.batch_positions(q_at),
+                self.n_heads, pooled.dtype, rows=True)
+        else:
+            q = q_lin.reshape(B, 1, self.n_heads, self.head_dim)
+            q = q.transpose(0, 2, 1, 3)
+            nope, pe = mx.split(q, [self.nope_head_dim], axis=-1)
+            q = mx.concatenate([nope, self.rope(pe, mx.array(q_at))], axis=-1)
         if kernels is not None:
             score, select, _ = kernels
             w = _rows_f32(x, self._scaled_weights()[2])
@@ -1477,16 +1497,30 @@ class HyV4FlashAttention(nn.Module):
                 f"not {L}")
         positions, pads = rows
         # The rope's positions, each row's walk past an image moved on.
-        at = mx.array(positions if pos is None else pos.at)
-        q_nope, q_pe = self._q_parts(q_flat)
-        compressed, k_pe = mx.split(compressed, [self.kv_lora_rank], axis=-1)
-        k_pe = k_pe.reshape(B, 1, 1, self.qk_rope_head_dim)
-        latent = mx.expand_dims(self.kv_a_layernorm(compressed), axis=1)
-        q_pe = self.rope(q_pe, at)
-        k_pe = self.rope(k_pe, at)
-        kv = mx.concatenate([latent, k_pe], axis=-1)
-        if kv.dtype != q_nope.dtype:
-            kv = kv.astype(q_nope.dtype)
+        rope_at = tuple(positions if pos is None else pos.at)
+        q_rows = None
+        if self.rows_ok(q_flat, compressed, rope_at):
+            # The key row and the query rows on the row kernels, each row
+            # at its own position: the bits of the row's step alone.
+            at = row_kernels.batch_positions(rope_at)
+            q_nope, _ = self._q_parts(q_flat)
+            kv = row_kernels.kv_row(
+                compressed, self.kv_a_layernorm, self.rope, at, rows=True)
+            q_rows = row_kernels.q_row(
+                self.embed_q(q_nope).astype(q_flat.dtype), q_flat, self.rope,
+                at, rows=True)
+        else:
+            at = mx.array(rope_at)
+            q_nope, q_pe = self._q_parts(q_flat)
+            compressed, k_pe = mx.split(
+                compressed, [self.kv_lora_rank], axis=-1)
+            k_pe = k_pe.reshape(B, 1, 1, self.qk_rope_head_dim)
+            latent = mx.expand_dims(self.kv_a_layernorm(compressed), axis=1)
+            q_pe = self.rope(q_pe, at)
+            k_pe = self.rope(k_pe, at)
+            kv = mx.concatenate([latent, k_pe], axis=-1)
+            if kv.dtype != q_nope.dtype:
+                kv = kv.astype(q_nope.dtype)
         # A rolling cache's rows sit in ring order; its mask, built before
         # the append, marks each row's window in that order.
         ring = isinstance(kv_cache, BatchRotatingKVCache)
@@ -1528,7 +1562,10 @@ class HyV4FlashAttention(nn.Module):
                 lo, S - lo, tuple(starts),
                 tuple(p + d for p, d in zip(positions, pads)))
         win = kv[:, :, lo:] if lo else kv
-        if sel is not None:
+        if sel is not None and row_kernels.picked_batch_eligible(sel):
+            idx = row_kernels.picked_rows_batch(
+                sel, *_batch_groups(positions, tuple(binds), pads, r), r)
+        elif sel is not None:
             idx = sel[..., None] * r + _row_offsets(r)
             if any(pads):
                 idx = idx + mx.array(pads)[:, None, None, None]
@@ -1537,7 +1574,8 @@ class HyV4FlashAttention(nn.Module):
 
         kernel = _kq_tail_kernel("sdpa_sparse_decode")
         if self._kq_ok(kernel, q_nope):
-            q = mx.concatenate([self.embed_q(q_nope), q_pe], axis=-1)
+            q = (q_rows if q_rows is not None
+                 else mx.concatenate([self.embed_q(q_nope), q_pe], axis=-1))
             if sel is None:
                 pool, idx = win[:, 0, :1], _no_rows(B, 1)
             else:
