@@ -533,6 +533,10 @@ def test_a_request_joining_a_split_through_a_state_slot_list_decodes_as_the_whol
 
     monkeypatch.setattr(ar, "_extend_cache", ar._extend_cache)
     monkeypatch.delenv("GMLX_BATCHED_CACHELIST_ADMISSION", raising=False)
+    # A GGUF load earlier in the session installs the DS-V4.1 prefill
+    # tail, and the armed whole runs fewer rows in its last layers; a
+    # split runs every row, so it is compared with the unarmed whole.
+    monkeypatch.setenv("GMLX_DS41_PREFILL_TAIL", "0")
     install_batched_cachelist_admission()
     env = split_env(fam, cut, mx.float32)
     first = [(P1 + P2, 6)]
@@ -566,6 +570,10 @@ def test_a_split_whose_pooled_layers_are_all_on_the_follower_prefills_one_row(
     for k in ("GMLX_BATCHED_CACHELIST_ADMISSION", "GMLX_POOLED_PREFILL_B1"):
         monkeypatch.delenv(k, raising=False)
     monkeypatch.setenv("GMLX_DECODE_BATCH", "16")
+    # A GGUF load earlier in the session installs the DS-V4.1 prefill
+    # tail, and the armed whole runs fewer rows in its last layers; a
+    # split runs every row, so it is compared with the unarmed whole.
+    monkeypatch.setenv("GMLX_DS41_PREFILL_TAIL", "0")
     # In the order serve installs them.
     spec_engine._install_apc_manager_stash()
     install_pooled_prefill_batch_gate()
