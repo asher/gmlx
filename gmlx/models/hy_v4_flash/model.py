@@ -212,6 +212,12 @@ def _positions(offset: int, L: int, start: int, n: int, window: int,
 _step_positions = functools.lru_cache(maxsize=16)(_positions)
 
 
+# Pools a decode batch's pool buffer grows by (``DS4BatchPoolingCache``
+# grow_step): a copy of the buffer each 64 pools of the longest row, about
+# each 256 steps, and at most 63 hidden columns more to score.
+_POOL_GROW = 64
+
+
 @functools.lru_cache(maxsize=8)
 def _batch_window_mask(lo: int, n: int, starts: tuple, ends: tuple) -> mx.array:
     """A decode batch's window mask [B, 1, n] over the cache columns from
@@ -1016,6 +1022,11 @@ class HyV4FlashIndexer(nn.Module):
             new_pooled = mx.concatenate(
                 [nope, rope_rows(pe, at, self.rope_theta)], axis=-1
             ).astype(dtype)
+        # The buffer grows a step of pools at a time, not by a copy of
+        # every pool each time the longest row completes one; the kq score
+        # reads it whole (``buffer``), the columns past a row's pools
+        # hidden.
+        pool_cache.grow_step = _POOL_GROW
         pooled = pool_cache.update_and_fetch(new_pooled)
 
         binds = [p + 1 > self.index_topk and n >= self.select_k
@@ -1051,8 +1062,10 @@ class HyV4FlashIndexer(nn.Module):
             # every step. The pools past a row's own scores as hidden; a
             # row that binds sees more pools than it picks, so a hidden
             # pool is never picked.
-            visible = _seen_mask(tuple(seen), pooled.shape[1])
-            scores = score(q.astype(pooled.dtype), pooled, w, 0, self.kpool)
+            keys = getattr(pool_cache, "buffer", None)
+            keys = pooled if keys is None else keys
+            visible = _seen_mask(tuple(seen), keys.shape[1])
+            scores = score(q.astype(keys.dtype), keys, w, 0, self.kpool)
             scores = mx.where(visible[:, None, None], scores,
                               mx.finfo(scores.dtype).min)
             sel = select(scores, self.select_k)[:, 0].view(mx.int32)

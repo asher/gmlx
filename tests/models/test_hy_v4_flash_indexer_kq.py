@@ -386,7 +386,7 @@ def test_a_decode_step_scores_its_pools_as_its_row_of_a_decode_batch(
         # The batch row scores its whole pool buffer, its own group's pool
         # past the ones it sees as hidden: the keys alone are its prefix.
         (qa, ka, wa), (qb, kb, wb) = seen
-        assert kb is batch.pooled and ka.shape[1] <= kb.shape[1]
+        assert kb is batch.buffer and ka.shape[1] <= kb.shape[1]
         kb = kb[:, :ka.shape[1]]
         for a, b in ((qa, qb), (ka, kb), (wa, wb)):
             assert a.shape == b.shape and a.dtype == b.dtype
@@ -400,8 +400,9 @@ def test_a_decode_batch_scores_its_pool_buffer_without_a_copy(
         monkeypatch, dtype):
     """A decode batch's rows score the batch's pool buffer itself. The
     route passed the first pools every row sees, a slice kq copied whole
-    on every step of every indexed layer. A shorter row's pools past its
-    own are hidden and never picked, and each row picks its fp32 top
+    on every step of every indexed layer. The buffer grows a step of pools
+    at a time; a row's pools past its own and the columns past every
+    row's are hidden and never picked, and each row picks its fp32 top
     pools."""
     if (mx.default_device().type != mx.DeviceType.gpu
             or flash._kq_indexer_kernels() is None
@@ -433,7 +434,8 @@ def test_a_decode_batch_scores_its_pool_buffer_without_a_copy(
         sel, binds = idx.select_rows(x, qr, batch, tuple(offsets))
         mx.eval(sel)
         assert binds == [True, True] and len(seen) == 1
-        assert seen[0] is batch.pooled
+        assert seen[0] is batch.buffer
+        assert batch.buffer.shape[1] % flash._POOL_GROW == 0
         got = np.array(sel)
         for r, offset in enumerate(offsets):
             visible = offset // KPOOL
