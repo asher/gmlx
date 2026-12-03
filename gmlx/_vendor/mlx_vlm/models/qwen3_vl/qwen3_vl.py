@@ -1,4 +1,4 @@
-from typing import Optional
+from typing import List, Optional  # gmlx: List
 
 import mlx.core as mx
 import mlx.nn as nn
@@ -212,7 +212,7 @@ class Model(nn.Module):
         input_ids: mx.array,
         image_features: Optional[mx.array],
         video_features: Optional[mx.array],
-    ) -> Optional[mx.array]:
+    ) -> Optional[List[mx.array]]:
         if image_features is None:
             return video_features
         if video_features is None:
@@ -234,7 +234,9 @@ class Model(nn.Module):
                         rows.append(video_layer[video_index])
                         video_index += 1
             merged_layers.append(mx.stack(rows))
-        return mx.stack(merged_layers)
+        # gmlx: one array per layer, as images alone give, which the batch
+        # engine keeps with the visual tokens of each row and chunk.
+        return merged_layers
 
     def hidden_state_at_layer(
         self,
