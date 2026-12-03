@@ -439,7 +439,10 @@ class _ChatBuild:
         # this Mac gives way to the lower node id whose LOAD it answered.
         prep.start_build()
         name = os.path.basename(str(model_path))
-        if getattr(build_spec, "speculative_auto", False):
+        # Only a drafter the whole build would load is left out: an auto
+        # entry with no drafter to find (_no_drafter_to_find) has none.
+        if (getattr(build_spec, "speculative_auto", False)
+                and builds_speculative(model_path, build_spec)):
             _log.warning("[mtp] %s: the automatic drafter is left out of the split",
                          model_path)
         if (env or {}).get("APC_DISK_PATH") or os.environ.get("APC_DISK_PATH"):

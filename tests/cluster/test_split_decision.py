@@ -171,6 +171,27 @@ def test_the_automatic_drafter_is_dropped_and_the_model_splits(macs, short, capl
     assert f"[mtp] {m.path}: the automatic drafter is left out of the split" in caplog.text
 
 
+def test_an_auto_entry_with_no_drafter_to_find_splits_with_no_drafter_line(
+        macs, short, monkeypatch, caplog):
+    """An auto DeepSeek-V4 drafts only with a companion drafter, and none
+    is beside this one: whole, it would load plain, so its split leaves no
+    drafter out and says nothing of one. The tiny llama stands in for it,
+    its header answering deepseek_v4."""
+    from gmlx.load import discovery
+
+    m = macs
+    real = discovery.header_model_type
+    monkeypatch.setattr(discovery, "header_model_type",
+                        lambda p: "deepseek_v4" if p == m.path else real(p))
+    assert discovery.companion_drafter("deepseek_v4", m.path) is None
+    caplog.set_level(logging.INFO)
+    entry = m.alpha.acquire(m.path, Spec(cluster=PINNED, speculative=True,
+                                         speculative_auto=True))
+    assert entry.split is not None
+    assert m.alpha.loads[-1].env["MLX_VLM_GGUF_SPECULATIVE"] == "0"
+    assert "drafter is left out of the split" not in caplog.text
+
+
 def test_an_explicit_drafter_keeps_the_model_on_one_mac(macs, short, caplog):
     m = macs
     caplog.set_level(logging.INFO)
