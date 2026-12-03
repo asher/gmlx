@@ -509,9 +509,10 @@ def classify_gguf(path: str, *, header: str | None = None,
     ValueError naming the file instead, a scan the memory free cannot hold
     included. Cheap on multi-GB files - header only.
     ``header`` is another path to read the file from, for a file classified
-    under a name it does not hold yet."""
+    under a name it does not hold yet; without it, a path ``as_if`` lists
+    reads from the file it maps to, as a companion search finds one."""
     from .headerscan import scan_gguf
-    src = header or path
+    src = header or _as_if_src(path) or path
     try:
         kv = scan_gguf(src, include_tensors=False).kv
     except Exception as e:                       # not a GGUF / unreadable

@@ -981,6 +981,85 @@ def test_a_push_into_a_model_folder_named_in_another_case_is_checked_the_same(
     _push_beside(p, cfg, part, target, there, src)
 
 
+def _ds4_headless(path, seed: int = 0) -> str:
+    """A DeepSeek V4 GGUF with no NextN head: its load drafts only with a
+    companion drafter."""
+    return _headed(path, "deepseek4", {"deepseek4.embedding_length": 4096}, seed=seed)
+
+
+def _mtp_reach(p, tmp_path, reach):
+    """``(folder model_dirs names, folder a push writes in)``: beta's model
+    folder, with an MTP/ in it, named through a link for both, or named
+    in another case for the push."""
+    (p.folder / "MTP").mkdir(parents=True)
+    if reach == "link":
+        link = tmp_path / "models"
+        os.symlink(p.folder, link)
+        return link, link
+    upper = tmp_path / "PUSHED"
+    if not upper.is_dir():
+        pytest.skip("a volume that tells case apart")
+    return p.folder, upper
+
+
+@pytest.mark.parametrize("pushed", ["drafter", "model"])
+@pytest.mark.parametrize("reach", ["link", "case"])
+def test_a_file_listed_as_pushed_pairs_a_model_with_its_drafter_in_mtp(
+        pushing, tmp_path, reach, pushed):
+    """A DeepSeek V4 model with no head drafts with the DSpark companion
+    its load finds in MTP/. With the drafter, or the model, listed where
+    a push places it, in the model folder reached through a link or
+    named in another case, the scan lists the model and pairs it with
+    the drafter, read from the file the push writes, and meets no
+    error."""
+    from gmlx.config import DiscoverSpec, ServerCfg
+    from gmlx.load import discovery
+
+    p = pushing
+    named, into = _mtp_reach(p, tmp_path, reach)
+    model = "DeepSeek-V4-Flash-Q4_K_M.gguf"
+    drafter = os.path.join("MTP", "DeepSeek-V4-Flash-DSpark-Q8_0.gguf")
+    if pushed == "drafter":
+        _ds4_headless(p.folder / model)
+        extra = {os.path.realpath(into / drafter): _dspark(p.src / "d.gguf", 1)}
+    else:
+        _dspark(p.folder / drafter, 1)
+        extra = {os.path.realpath(into / model): _ds4_headless(p.src / "m.gguf")}
+    cfg = ServerCfg(model_dirs=[str(named)], discover=[DiscoverSpec()])
+    with discovery.recording() as met, discovery.quiet(), discovery.as_if(extra):
+        found = discovery.discovered_models(cfg, extra=extra, raises=True)
+    assert met == []
+    assert [(m.path, m.draft_gguf, m.speculative) for m in found] == [
+        (str(named / model), str(named / drafter), True)]
+
+
+@pytest.mark.parametrize("reach", ["link", "case"])
+def test_a_drafter_pushed_into_mtp_for_a_model_with_none_is_taken(pushing, tmp_path, reach):
+    """A DeepSeek V4 model with no head, in a model folder reached through
+    a link or named in another case, loads with no drafter now. Its
+    DSpark companion pushed into MTP/ beside it changes no file its load
+    opens now: the push is taken, and the model drafts with it."""
+    from gmlx.config import DiscoverSpec, ServerCfg
+    from gmlx.load import discovery
+
+    p = pushing
+    named, into = _mtp_reach(p, tmp_path, reach)
+    _ds4_headless(p.folder / "DeepSeek-V4-Flash-Q4_K_M.gguf")
+    src = _dspark(p.src / "DeepSeek-V4-Flash-DSpark-Q8_0.gguf", 1)
+    cfg = ServerCfg(model_dirs=[str(named)], discover=[DiscoverSpec()],
+                    cluster=ClusterCfg(push_dir=str(into / "MTP")))
+    with discovery.quiet():
+        discovery.merge_discovered(cfg)
+    assert [m.draft_gguf for m in cfg.models.values()] == [None]
+    push.Receiver(p.b.listener, push.push_folder(cfg), 0, model_dirs=cfg.model_dirs,
+                  config=cfg)
+    assert _send(p, src)["sent"] == os.path.getsize(src)
+    again = ServerCfg(model_dirs=[str(named)], discover=[DiscoverSpec()])
+    with discovery.quiet():
+        found = discovery.discovered_models(again)
+    assert [m.draft_gguf for m in found] == [str(named / "MTP" / os.path.basename(src))]
+
+
 def test_a_push_beside_the_embeddings_model_reached_through_a_link_keeps_its_projector(
         pushing, tmp_path):
     """The embeddings model is named through a link to its folder, the
