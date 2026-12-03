@@ -263,8 +263,10 @@ def test_the_first_hop_of_an_image_prefill_times_no_tower_op(vl_macs, tmp_path, 
     _whole, _config, processor = load_vlm_model(text, mmproj)
     turn(m.alpha.loads[-1].model, split.owner.make_cache(), processor)
     (graph,) = graphs
-    # Layer 0's attention, and no patch embedding.
-    assert "Softmax" in graph and "Convolution" not in graph
+    # Layer 0's attention, by the fused kernel or the fallback's softmax,
+    # and no patch embedding.
+    assert "ScaledDotProductAttention" in graph or "Softmax" in graph
+    assert "Convolution" not in graph
 
 
 # In memory, at the language model's boundary.
