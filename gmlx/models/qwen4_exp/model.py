@@ -213,7 +213,9 @@ class HyperConnection(nn.Module):
                  and (inject is None or "weight" in inject))
         # The kernels have no backward: training takes the ops.
         kern = not self.training
-        if kern and B * T <= 8 and plain:
+        # A decode batch keeps the one op up to 16 rows: at 9 to 16 it is
+        # faster than the prefill kernels below.
+        if kern and plain and (B * T <= 8 or (T == 1 and B <= 16)):
             types = self._hcmix_types(h.dtype)
             if types is not None:
                 # One op with no copies, for the weights of any codec it

@@ -112,3 +112,41 @@ def test_env_switch_turns_the_route_off(monkeypatch):
     assert not m._hcfl_ok(mx.bfloat16)
     mixed, _ = m(mx.random.normal((1, 1, 4, 128)).astype(mx.bfloat16))
     assert mixed.shape == (1, 1, 128)
+
+
+def _spy_one_op(monkeypatch):
+    real, shapes = q4._kq_hc_mix(), []
+
+    def mix(h, *args, **kwargs):
+        shapes.append(h.shape)
+        return real(h, *args, **kwargs)
+
+    monkeypatch.setattr(q4, "_kq_hc_mix", lambda: mix)
+    return shapes
+
+
+@pytest.mark.parametrize("rows", [8, 9, 16])
+def test_a_decode_batch_takes_the_one_op_mixer_up_to_16_rows(monkeypatch, rows):
+    """Each row of the batch gets what it gets alone."""
+    m = _mixer(128, 32, mx.bfloat16, mx.float32)
+    if q4._kq_hc_mix() is None or m._hcmix_types(mx.bfloat16) is None:
+        pytest.skip("needs the kq one-op mixer for float weights")
+    shapes = _spy_one_op(monkeypatch)
+    h = mx.random.normal((rows, 1, 4, 128)).astype(mx.bfloat16)
+    mixed, inj = m(h)
+    assert shapes == [h.shape]
+    for r in (0, rows - 1):
+        one_mixed, one_inj = m(h[r:r + 1])
+        assert mx.array_equal(one_mixed[0], mixed[r]).item()
+        assert mx.array_equal(one_inj[0], inj[r]).item()
+
+
+@pytest.mark.parametrize("shape", [(17, 1), (1, 9), (2, 5)])
+def test_wider_batches_and_verify_blocks_keep_their_path(monkeypatch, shape):
+    m = _mixer(128, 32, mx.bfloat16, mx.float32)
+    if q4._kq_hc_mix() is None or m._hcmix_types(mx.bfloat16) is None:
+        pytest.skip("needs the kq one-op mixer for float weights")
+    shapes = _spy_one_op(monkeypatch)
+    mixed, _ = m(mx.random.normal((*shape, 4, 128)).astype(mx.bfloat16))
+    mx.eval(mixed)
+    assert not shapes and mixed.shape == (*shape, 128)
