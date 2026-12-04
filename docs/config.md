@@ -148,8 +148,9 @@ keeps running. `gmlx sync-models` removes such entries.
 | <a id="modelsstream"></a>`stream` | none | Run a model larger than memory. `experts` streams the routed experts from disk, `cpu` runs the whole model on the CPU. |
 | <a id="modelstables"></a>`tables` | `auto` | Where lookup tables such as engram live: `memory`, `disk` or `auto`, as the paragraph under this table describes. |
 
-`tables: memory` holds a model's lookup tables when the model fits and
-keeps them there, and `disk` reads them from the GGUF. Under `auto`, a
+`tables: memory` holds a model's lookup tables when the whole model fits
+its memory budget, 90% of the GPU working set, and keeps them there, and
+`disk` reads them from the GGUF. Under `auto`, a
 table held in memory gives way to another model's load or the prompt cache,
 and is read from the GGUF after.
 
