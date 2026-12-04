@@ -47,7 +47,8 @@ from . import expert_store
 import gmlx.lora_rows as lora_rows
 from gmlx import mlx_guards
 from .dtypes import activation_dtype
-from gmlx.envflags import env_bool, env_choice, env_float, env_int
+from gmlx.envflags import (env_auto_bool, env_bool, env_choice, env_float,
+                           env_int)
 from .transforms import qk_permute_wire
 
 _SWITCH_TYPES = None
@@ -240,9 +241,14 @@ _GATEUP_CONCAT_ENABLED = env_bool("GMLX_MOE_GATEUP_CONCAT", True)
 # eager unsort and mix.
 _MIX_PREFILL_ENABLED = env_bool("GMLX_MOE_MIX_PREFILL", True)
 # Sorted-prefill MoE: the gate and up gathers read each token's row through
-# the sort's row map instead of a sorted copy of the activations, where the
-# installed mlx-kquant takes x_rows. GMLX_MOE_ROW_MAP=0 builds the copy.
-_ROW_MAP_ENABLED = env_bool("GMLX_MOE_ROW_MAP", True)
+# the sort's row map, where the installed mlx-kquant takes x_rows, or a
+# sorted copy of the activations. The copy measured faster on q4_k and q6_k
+# experts (gemma-4-26B-A4B UD-Q4_K_XL by 1%, Hy4-flash Q6_K by 3.5%) and
+# slower on q4_1 (flint, by 3.6%), so unset, those two codecs take the copy
+# and every other codec the map. GMLX_MOE_ROW_MAP=1 maps every codec, 0
+# copies for every codec.
+_ROW_MAP_ENABLED = env_auto_bool("GMLX_MOE_ROW_MAP")
+_ROW_COPY_CODECS = frozenset({"q4_k", "q6_k"})
 _GATEUP_CONCAT_MAX_MB = env_int("GMLX_MOE_GATEUP_CONCAT_MAX_MB", 2048)
 # The copy is built at the first sorted-prefill call, when the weights are
 # resident and the live memory is known. It must leave this much room under
@@ -1219,15 +1225,18 @@ def _make_fused_kquant(base_cls, caps):
 def _sorted_rows(x, indices, projs):
     """mlx-lm's _gather_sort for sorted-prefill expert gathers: (input,
     sorted ids, inverse order, call kwargs). Where every one of ``projs``
-    takes x_rows, the input is x unsorted and the kwargs carry the row map;
-    else it is the sorted copy of x."""
+    takes x_rows and the map is on for their codecs (_ROW_MAP_ENABLED), the
+    input is x unsorted and the kwargs carry the row map; else it is the
+    sorted copy of x."""
     k = indices.shape[-1]
     flat = indices.flatten()
     order = mx.argsort(flat)
     inv_order = mx.argsort(order)
     rows = mlx_guards.floor_divide(order, k)
-    if _ROW_MAP_ENABLED and all(
-            getattr(p, "takes_x_rows", False) for p in projs):
+    mapped = (_ROW_MAP_ENABLED if _ROW_MAP_ENABLED is not None
+              else not all(getattr(p, "kquant_type", None) in _ROW_COPY_CODECS
+                           for p in projs))
+    if mapped and all(getattr(p, "takes_x_rows", False) for p in projs):
         return x, flat[order], inv_order, {"x_rows": rows}
     xs = mx.expand_dims(x, (-2, -3)).flatten(0, -3)[rows]
     return xs, flat[order], inv_order, {}

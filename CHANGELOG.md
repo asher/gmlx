@@ -101,6 +101,10 @@ adhere to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - With the prompt cache on, a chat that comes back after several other
   conversations still hits: 16 whole-prompt copies stay in memory (8 with
   `disk.path`), where 4 did. `cache.exact_entries` still sets the count.
+- Hy4-flash decodes slightly faster: a decode step runs its query and key
+  projections in one dispatch.
+- Long prompts on MoE models with q4_k or q6_k experts prefill faster
+  (Hy4-flash by about 3.5%, gemma-4-26B-A4B UD-Q4_K_XL by about 1%).
 - Requires mlx-kquant 0.5.16.
 
 ### Fixed
