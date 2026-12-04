@@ -778,3 +778,17 @@ def test_a_row_that_joins_a_plain_batch_starts_from_its_streamed_seed(
     _drive(d, B=1, max_tokens=8, model=model)
     joined = [e for e in d.log if e[0] == "inject"]
     assert joined and joined[0][2] is kv
+
+
+def test_a_row_that_joins_a_mixed_batch_past_one_row_keeps_its_seed():
+    """In a mixed batch that speculates on several rows, a drafter that
+    keeps rows apart starts a joining row from its streamed seed too."""
+    d = _RowsApartDrafter(block_size=4)
+    model = SimpleNamespace()
+    _queue(model, max_tokens=6)
+    kv = [SimpleNamespace(offset=9)]
+    model._generator_injections[0]["prompt_cache"][0]._kq_seed_stream = {
+        "kv": kv, "len": 9}
+    _drive(d, B=1, max_tokens=8, model=model)
+    joined = [e for e in d.log if e[0] == "inject"]
+    assert joined and joined[0][2] is kv

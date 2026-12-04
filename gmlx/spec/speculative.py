@@ -3918,8 +3918,12 @@ def _streamed_seed_kv(prompt_cache: list) -> list | None:
         return None
     from .mtp_drafter import _cache_offset
     kv = stream.get("kv") or []
-    if kv and _cache_offset(kv) == int(stream["len"]):
+    off = _cache_offset(kv) if kv else -1
+    if off == int(stream["len"]):
         return kv
+    _log.warning("streamed seed KV offset %d != streamed len %d; dropped "
+                 "(cold reseed of the captured residual only)", off,
+                 int(stream["len"]))
     return None
 
 
@@ -4396,13 +4400,15 @@ def _owned_decode_rounds_batch(
         nonlocal hidden
         if hid is None or toks is None:
             return              # no capture: promotion cold-starts it
+        apart = bool(getattr(drafter, "keeps_rows_apart", False))
         if len(spec) < cap:
             stoch_stash.clear()
             if not spec:
                 _reset_armed(1)
                 # A streamed seed is a B=1 cache: the live head may adopt it
-                # only while no second row can join (cap 1).
-                if cap == 1 and seed_kv is not None and callable(
+                # only while no second row can join (cap 1), unless the
+                # drafter keeps each row on a cache of its own.
+                if (cap == 1 or apart) and seed_kv is not None and callable(
                         getattr(drafter, "restore_kv", None)):
                     drafter.restore_kv(seed_kv)
                 if callable(prefill_draft):
@@ -4415,7 +4421,9 @@ def _owned_decode_rounds_batch(
                 if not callable(inject_fn):
                     return
                 inject_fn(toks, hid, first, draft_sampler, token_dtype,
-                          greedy=True)
+                          greedy=True,
+                          **({"seed_kv": seed_kv} if apart and seed_kv
+                             else {}))
                 hidden = mx.concatenate(
                     [hidden, _mtp_draft_hidden(lm, hid[:, -1:, :])], axis=0)
             spec.append(orig)
