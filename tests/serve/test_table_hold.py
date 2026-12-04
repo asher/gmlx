@@ -1015,3 +1015,102 @@ def test_a_join_counts_a_table_whose_first_step_falls_in_its_projection(
         go.set()
         stop.set()
         t.join()
+
+
+class _WaitKicks(threading.Event):
+    """A holder's ``done`` that sets ``kick`` when the thread ``waiter``
+    waits on it: the holder's worker reaches its boundary only then."""
+
+    def __init__(self, kick, waiter):
+        super().__init__()
+        self.kick, self.waiter = kick, waiter
+
+    def wait(self, timeout=None):
+        if threading.get_ident() == self.waiter:
+            self.kick.set()
+        return super().wait(timeout)
+
+
+def test_a_caller_waits_on_its_table_that_another_reclaim_asked_for(
+        monkeypatch):
+    # The gate reads the 63 GB table as room; another reclaim asks for it
+    # before the gate's own ask. The gate waits on that drop and credits
+    # it: a 40 GB join beside 10 GB free fits.
+    import gmlx.serve.admit_gate as ag
+
+    model = type("Model", (), {})()
+    ready, kick, stop = (threading.Event(), threading.Event(),
+                         threading.Event())
+    monkeypatch.setattr(tpr, "drop_held_tables",
+                        lambda m: (th.released(m), TABLE)[1])
+
+    def run():
+        th.hold(model, TABLE)
+        th._HOLDERS[id(model)].done = _WaitKicks(
+            kick, threading.main_thread().ident)
+        th.at_step_boundary()
+        ready.set()
+        kick.wait()
+        th.at_step_boundary()
+        stop.wait()
+
+    t = threading.Thread(target=run, daemon=True)
+    t.start()
+    assert ready.wait(5)
+    h = th._HOLDERS[id(model)]
+    try:
+        assert threading.get_ident() == threading.main_thread().ident
+        tables = th.Held()
+        other, _ = _reclaim_in_thread(TABLE)
+        assert h.asked and not h.done.is_set()
+        assert ag._fits_with_tables(40 * GB, 10 * GB + TABLE, tables)
+        other.join()
+    finally:
+        kick.set()
+        stop.set()
+        t.join()
+
+
+def test_a_join_counts_the_tables_of_both_reads_around_its_projection(
+        monkeypatch):
+    # The gate reads table A. In its projection B takes its first step,
+    # the headroom counts A and B as room beside 10 GB free, and another
+    # reclaim drops A. The room is 73 GB, and an 80 GB join waits: B's
+    # table was never dropped.
+    import gmlx.serve.admit_gate as ag
+    import gmlx.serve.memory as sm
+    from test_admit_gate import FakeGen as AdmitGen
+
+    monkeypatch.setattr(th, "_WAIT_S", 0.3)
+    a = _Worker(monkeypatch, TABLE)
+    b_model = type("Model", (), {})()
+    go, stepped, stop_b = (threading.Event(), threading.Event(),
+                           threading.Event())
+
+    def run_b():
+        th.hold(b_model, TABLE)
+        go.wait()
+        th.at_step_boundary()
+        stepped.set()
+        stop_b.wait()
+
+    tb = threading.Thread(target=run_b, daemon=True)
+    tb.start()
+
+    def project(gen, cands):
+        go.set()
+        assert stepped.wait(5)
+        head = 10 * GB + th.reclaimable_bytes()
+        assert th.reclaim_held_tables(TABLE) == TABLE
+        return 80 * GB, head, "kv"
+
+    monkeypatch.setattr(sm, "project_admission", project)
+    monkeypatch.setattr(ag, "_evict_shortfall", lambda *a: False)
+    try:
+        assert ag._should_decline(AdmitGen(rows=1)) is True
+        assert len(a.drops) == 1
+    finally:
+        go.set()
+        stop_b.set()
+        tb.join()
+        a.stop()
