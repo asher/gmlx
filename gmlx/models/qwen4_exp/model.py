@@ -334,7 +334,7 @@ class HyperConnection(nn.Module):
     def narrowed(self, h: mx.array, mixed: mx.array) -> bool:
         """Whether ``mixed`` is this mixer's row for the float32 streams
         ``h`` written in bfloat16. Only the one op writes such a row: the
-        ops keep float32, and the older kernels run where it does not."""
+        ops and the older kernels keep a float32 one."""
         return (h.dtype == mx.float32 and mixed.dtype == mx.bfloat16
                 and self._hcmix_types(h.dtype) is not None)
 
@@ -744,11 +744,12 @@ def _conv_state_in(state: mx.array, dtype) -> mx.array:
     runs the hc residual float32, and a conv state whose input follows it
     is float32: on the real model the PLE's, and a GDN's after a forward
     its op chain ran (2 to 8 rows with no verify sink, a step wider than
-    the kq mixers take). A retire record keeps them. A prefill after its restore would concatenate them into its
-    bf16 rows and run float32 from there on, where the hc prefill kernels
-    decline; the cast keeps it in the dtype a fresh prefill runs. A bf16
-    call always runs bf16, and a float32 call (decode, a verify block)
-    gets the state the concatenation promoted before."""
+    the kq mixers take). A retire record keeps them. A prefill after its
+    restore would concatenate them into its bf16 rows and run float32
+    from there on, where the hc prefill kernels decline; the cast keeps
+    it in the dtype a fresh prefill runs. A bf16 call always runs bf16,
+    and a float32 call (decode, a verify block) gets the state the
+    concatenation promoted before."""
     return state if state.dtype == dtype else state.astype(dtype)
 
 
