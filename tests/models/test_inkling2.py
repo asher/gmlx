@@ -425,6 +425,43 @@ def test_speculative_rollback_matches_a_plain_run(model, reference, accepted):
     np.testing.assert_allclose(got, reference[keep:], atol=2e-4, rtol=2e-4)
 
 
+@pytest.mark.parametrize("accepted", [0, 2])
+@f32_exact
+def test_a_warm_batch_of_one_row_rolls_back_as_its_row_does(model, reference,
+                                                              accepted):
+    # The stock admission merges an exact hit into batch caches, and the
+    # B=1 round took the batch sliding rows as they were: the rollback
+    # refused them as untrimmable. They buffer as the row's own caches do.
+    from types import SimpleNamespace
+
+    from gmlx._vendor.mlx_vlm import apc
+    from gmlx.cache.kv_cache import BatchRotatingKVCache, BufferedRotatingKVCache
+    from gmlx.models.inkling2.mtp import Inkling2SpecLM
+    from gmlx.spec.helpers import _buffer_mtp_target_cache
+
+    spec, plain = model, type(model)
+    spec.__class__ = Inkling2SpecLM
+    try:
+        row = spec.make_cache()
+        spec.model(mx.array([IDS[:30]]), row)
+        cache, _ = apc.make_warm_batch_exact_cache_multi(
+            [row], prefix_lens=[30], kv_quant_config=None)
+        assert any(isinstance(c, BatchRotatingKVCache) for c in cache)
+        _buffer_mtp_target_cache(
+            cache, SimpleNamespace(config=SimpleNamespace(block_size=4)), 4)
+        _, _, sink = spec.speculative_verify_hidden(mx.array([IDS[30:34]]),
+                                                    cache)
+        spec.rollback_speculative_cache(cache, sink, accepted, 4)
+        keep = 31 + accepted
+        h = spec.model(mx.array([IDS[keep:]]), cache)
+        got = np.array(spec.head(h)[0].astype(mx.float32))
+    finally:
+        spec.__class__ = plain
+    np.testing.assert_allclose(got, reference[keep:], atol=2e-4, rtol=2e-4)
+    assert not any(isinstance(c, BatchRotatingKVCache) for c in cache)
+    assert any(type(c) is BufferedRotatingKVCache for c in cache)
+
+
 def test_recorded_visits_match_the_plain_call(model, monkeypatch):
     # Verify and decode visits replay kq records from a layout's third use,
     # past the sliding window and across rollbacks. The logits match the
