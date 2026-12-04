@@ -41,12 +41,29 @@ def _levers(monkeypatch):
     kq.env_cache(False)
 
 
-def _lm(dtype):
+def _lm(dtype, quant_hc=False):
+    """quant_hc: the mixers of a quantized file, q8_0 down and up at a rank
+    the one-op mixer takes and a float32 inject, so the streams run
+    float32."""
+    over = {"hc_lowrank": 64} if quant_hc else {}
     args = _args(head_dim=256, indexer_budget=2048, indexer_n_heads=4,
-                 indexer_head_dim=128, mrope_section=[22, 22, 22])
+                 indexer_head_dim=128, mrope_section=[22, 22, 22], **over)
     lm = Qwen4ExpSpecLM(args)
     _randomize(lm)
     lm.set_dtype(dtype)
+    if quant_hc:
+        from mlx_kquant.nn import KQuantLinear
+
+        for m in lm.modules():
+            if not isinstance(m, q4.HyperConnection) or "inject" not in m:
+                continue
+            for name in ("down", "up"):
+                w = getattr(m, name).weight.astype(mx.float32)
+                lin = KQuantLinear(w.shape[1], w.shape[0], bias=False,
+                                   codec="q8_0")
+                lin.weight = kq.quantize(w, "q8_0")[0]
+                setattr(m, name, lin)
+            m.inject.weight = m.inject.weight.astype(mx.float32)
     mx.eval(lm.parameters())
     q4.prepare_runtime(lm)
     for m in lm.modules():
@@ -57,7 +74,8 @@ def _lm(dtype):
 
 
 def _walk(monkeypatch, mode, dtype=mx.bfloat16, passes=6, tail=64,
-          rounds=None, steps_at=(), prompt=PROMPT, restore=False, decode=0):
+          rounds=None, steps_at=(), prompt=PROMPT, restore=False, decode=0,
+          quant_hc=False):
     """mode: "plain", "split" (two records and the Python middle) or
     "whole". restore: the attention caches are set from their state after
     the prefill, as a prompt cache restore sets them. decode: one-row steps
@@ -66,7 +84,7 @@ def _walk(monkeypatch, mode, dtype=mx.bfloat16, passes=6, tail=64,
     monkeypatch.setattr(q4, "_VERIFY_FUSED", mode != "plain")
     monkeypatch.setattr(q4, "_FUSED_WHOLE", mode == "whole")
     kq.env_cache(mode != "plain")
-    lm, args = _lm(dtype)
+    lm, args = _lm(dtype, quant_hc)
     lm.whole_calls = 0
     if mode == "whole":
         inner = q4._fused_qsa_whole
@@ -195,6 +213,53 @@ def test_decode_steps_replay_whole_layer_records(monkeypatch, in_place):
                .items() if isinstance(r, tuple) and r[2] == "whole"
                and k[1][1] == 1}
     assert sum(h in one_row for h in calls) >= 8, len(one_row)
+    _equal(plain, whole)
+
+
+def test_records_carry_the_narrowed_mixed_row(monkeypatch):
+    # A quantized file's mixers write the mixed row of the float32 streams
+    # in 16 bits (GMLX_Q4_HC_MIX_NARROW). The verify records and the
+    # one-row decode records trace the same op, and carry the plain bits.
+    from gmlx.models.qwen4_exp import verify_bound as vb
+
+    monkeypatch.delenv("GMLX_Q4_HC_MIX_NARROW", raising=False)
+    real = q4._kq_hc_mix()
+    if real is None or not q4._hc_mix_narrow():
+        pytest.skip("needs a kq one-op mixer that takes mixed_dtype")
+    narrowed = []
+
+    @functools.wraps(real)
+    def mix(h, *a, **k):
+        out = real(h, *a, **k)
+        if "mixed_dtype" in k:
+            narrowed.append((h.dtype, out[0].dtype))
+        return out
+
+    monkeypatch.setattr(q4, "_kq_hc_mix", lambda: mix)
+    monkeypatch.setattr(q4, "_DECODE_FUSED", False)
+    _, plain = _walk(monkeypatch, "plain", passes=1, tail=16, decode=24,
+                     quant_hc=True)
+    # Every mixer that reads float32 streams, each round and step: all but
+    # the first layer's first.
+    assert len(narrowed) == 7 * (len(PASS) + 24), len(narrowed)
+    assert set(narrowed) == {(mx.float32, mx.bfloat16)}
+    narrowed.clear()
+    calls, real_call = [], vb.call
+
+    def call(handle, ins):
+        calls.append(handle)
+        return real_call(handle, ins)
+
+    monkeypatch.setattr(vb, "call", call)
+    monkeypatch.setattr(q4, "_DECODE_FUSED", True)
+    lm, whole = _walk(monkeypatch, "whole", passes=1, tail=16, decode=24,
+                      quant_hc=True)
+    assert narrowed and set(narrowed) == {(mx.float32, mx.bfloat16)}
+    one_row = {r[0] for layer in lm.model.layers if not layer.is_linear
+               for k, r in vars(layer).get("_verify_fused", (0, {}, []))[1]
+               .items() if isinstance(r, tuple) and r[2] == "whole"
+               and k[1][1] == 1}
+    assert _whole(lm)[1] >= 4 and sum(h in one_row for h in calls) >= 4
     _equal(plain, whole)
 
 

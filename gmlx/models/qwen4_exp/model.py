@@ -311,10 +311,13 @@ class HyperConnection(nn.Module):
                         f"{k}_type": "" if v in _HC_FLOAT_CODEC_NAMES else v
                         for k, v in found.items()}
                     # A quantized file: the layers that read the mixed
-                    # row narrow it first. A float file keeps the row of
-                    # float32 streams float32.
-                    self.__dict__["_hcmix_wire"] = not (
-                        {found["down"], found["up"]} & _HC_FLOAT_CODEC_NAMES)
+                    # row cast it to bfloat16 first. A float file, and a
+                    # float16 norm gain, keep the row of float32 streams
+                    # float32.
+                    self.__dict__["_hcmix_wire"] = (
+                        half == mx.bfloat16
+                        and not ({found["down"], found["up"]}
+                                 & _HC_FLOAT_CODEC_NAMES))
             self.__dict__["_hcmix_cache"] = types
         if types is False or not (h_dtype == mx.float32
                                   or h_dtype == self.norm.weight.dtype):
@@ -725,9 +728,9 @@ def _hc_combine(h: mx.array, out: mx.array, inject: mx.array,
 def _conv_state_in(state: mx.array, dtype) -> mx.array:
     """A conv state in the activation dtype of the call it feeds. Decode
     runs the hc residual float32, and a conv state whose input follows it
-    is float32: on the real model the PLE's, and a GDN's after a step
-    wider than the hc kernel's 8 rows (the kq low-rank mixer emits bf16
-    up to that, the eager hc path float32). A retire record keeps them. A
+    is float32: on the real model the PLE's, and a GDN's where the mixer
+    keeps a float32 mixed row (a float file's, a step wider than the kq
+    mixers take, GMLX_Q4_HC_MIX_NARROW=0). A retire record keeps them. A
     prefill after its restore would concatenate them into its bf16 rows
     and run float32 from there on, where the hc prefill kernels decline;
     the cast keeps it in the dtype a fresh prefill runs. A bf16 call
@@ -1062,10 +1065,12 @@ _kq_hc_mix_narrows = None
 
 def _hc_mix_narrow() -> bool:
     """True when the one-op mixer of a quantized file writes the mixed row
-    of float32 streams in the norm gain's 16-bit dtype (hc_lowrank_mix
-    ``mixed_dtype``): the quantized projections that read the row run in
-    that dtype and would cast it first. ``GMLX_Q4_HC_MIX_NARROW=0`` keeps
-    the float32 row."""
+    of float32 streams in bfloat16 (hc_lowrank_mix ``mixed_dtype``): the
+    quantized projections that read the row cast a float32 one to bfloat16
+    first. Past the sparse boundary the indexer's float projections read
+    the bfloat16 row too, and low bits change. ``GMLX_Q4_HC_MIX_NARROW=0``
+    keeps the float32 row. Records hold the mixer they traced: a flip in
+    a live process needs ``invalidate_verify_compile()``."""
     global _kq_hc_mix_narrows
     if _kq_hc_mix_narrows is None:
         ok = False
@@ -2433,8 +2438,9 @@ class QSAIndexer(nn.Module):
         kq_ok = kq_shape and x.dtype in half
         # The fused scorer reads 16-bit queries and block keys. Its dtype is
         # the block keys' when they are 16-bit (the cache's), else a 16-bit
-        # layer input's. A float32 layer input keeps its query projection,
-        # norm and rope in float32, and only the finished queries narrow.
+        # layer input's. A float32 layer input (a float file's, where the
+        # mixer does not narrow its row) keeps its query projection, norm
+        # and rope in float32, and only the finished queries narrow.
         sdt = blocks.dtype if blocks.dtype in half else (
             x.dtype if x.dtype in half else None)
         if (kq_shape and sdt is not None and L <= 8

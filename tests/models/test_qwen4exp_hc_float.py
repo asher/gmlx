@@ -200,7 +200,7 @@ def test_a_quantized_mixer_narrows_the_mixed_row_of_float32_streams(
         monkeypatch, rows):
     """The row is the float32 row narrowed, and the inject scale is the
     same. GMLX_Q4_HC_MIX_NARROW=0 keeps the float32 row, and a mixer with
-    float weights never narrows it."""
+    float weights or a float16 norm gain never narrows it."""
     m = _q8_mixer(128, 64)
     if (q4._kq_hc_mix() is None or m._hcmix_types(mx.float32) is None
             or not q4._hc_mix_narrow()):
@@ -219,6 +219,11 @@ def test_a_quantized_mixer_narrows_the_mixed_row_of_float32_streams(
     f = _mixer(128, 32, mx.bfloat16, mx.float32)
     if f._hcmix_types(mx.float32) is not None:
         assert f(h[:1])[0].dtype == mx.float32
+    # The quantized readers cast a float32 row to bfloat16, never float16.
+    g = _q8_mixer(128, 64)
+    g.norm.weight = g.norm.weight.astype(mx.float16)
+    assert g._hcmix_types(mx.float32) is not None
+    assert g(h)[0].dtype == mx.float32
 
 
 @pytest.mark.parametrize("shape", [(17, 1), (1, 9), (2, 5)])
