@@ -365,8 +365,9 @@ def _assert_greedy_match(model, ids, ref, got, label):
 
 
 def _assert_first_token(model, ids, ref, got, label):
-    """``got``, the engine's first token, is the bare model's greedy first
-    token ``ref``, or a fork from it (see _assert_greedy_match)."""
+    """``got``, the engine's first token, is the reference first token
+    ``ref`` (the bare model's greedy pick, or a cold engine run's), or a
+    fork from it (see _assert_greedy_match)."""
     _assert_greedy_match(model, ids, [ref], [got], label)
 
 
@@ -850,10 +851,11 @@ def _cold_mtp_first_token(model, drafter, tokenizer, ids):
 
     An un-chunked bare-LM forward is not a safe reference for the warm-cache
     asserts: chunked-vs-unchunked prefill numerics can flip near-tied logits
-    (e.g. newline variants) and false-fail the parity check. Only a cold run
-    through the same path isolates the cache restore. A warm turn still runs
+    (e.g. newline variants) and false-fail the parity check. A cold run
+    through the same path is the closest reference. A warm turn still runs
     the suffix as its own chunk, so the warm asserts compare through
-    _assert_first_token, which accepts a near tie of the bare model.
+    _assert_first_token, which accepts a near tie of the bare model;
+    test_l1_restore_matches_a_live_cache holds the restore to the logits.
     """
     _clear_l0(model)
     try:
@@ -1759,32 +1761,55 @@ _LP_ALT_STEP = 64
 _LP_ALT_CEIL = 8.0
 
 
-def _run_lp(model, drafter, tokenizer, ids_list, n, step=_ENGINE_STEP):
+def _run_lp(model, drafter, tokenizer, ids_list, n, step=_ENGINE_STEP,
+            apc_manager=None, chunks=None):
     """Greedy rows that want logprobs: (tokens, entries) per row, every
     response included. ``drafter`` None runs plain decode; ``step`` is the
-    prefill chunk."""
-    from gmlx._vendor.mlx_vlm.generate.ar import BatchGenerator
+    prefill chunk. ``apc_manager`` serves the rows through that manager,
+    as _run_mtp does, and ``chunks`` collects the prefill chunk lengths."""
+    from gmlx._vendor.mlx_vlm.generate.ar import (BatchGenerator,
+                                                  PromptProcessingBatch)
     from gmlx.serve.row_sampling import RowSettings
 
     _install_patches()
+    processor = _make_processor(tokenizer)
+    prompt_kwargs = _embed_prompts(model, ids_list)
+    extra = {}
+    if apc_manager is not None:
+        salt = _server_apc_salt(model, processor)
+        for kw in prompt_kwargs:
+            kw["_apc_semantic_hash"] = salt
+        extra["apc_manager"] = apc_manager
     gen = BatchGenerator(
-        model, _make_processor(tokenizer), sampler=GREEDY,
+        model, processor, sampler=GREEDY,
         draft_model=drafter, draft_kind="mtp" if drafter is not None else None,
         greedy_sampling=True, max_tokens=n, prefill_step_size=step,
-        logprobs_cap=_LP_K)
+        logprobs_cap=_LP_K, **extra)
     rs = RowSettings(logprobs=True, top_k=_LP_K)
-    uids = gen.insert(ids_list, [n] * len(ids_list),
-                      prompt_kwargs=_embed_prompts(model, ids_list),
-                      row_settings=[rs] * len(ids_list))
-    out = {u: ([], []) for u in uids}
-    while gen.has_work:
-        _p, resps = gen.next()
-        for r in resps:
-            if r.token is None:
-                continue
-            out[r.uid][0].append(int(r.token))
-            out[r.uid][1].append((r.token_logprob, r.top_logprobs))
-    gen.close()
+    orig_step = PromptProcessingBatch.prompt_step
+
+    def record(self):
+        done = orig_step(self)
+        if done and chunks is not None:
+            chunks.append(int(done))
+        return done
+
+    PromptProcessingBatch.prompt_step = record
+    try:
+        uids = gen.insert(ids_list, [n] * len(ids_list),
+                          prompt_kwargs=prompt_kwargs,
+                          row_settings=[rs] * len(ids_list))
+        out = {u: ([], []) for u in uids}
+        while gen.has_work:
+            _p, resps = gen.next()
+            for r in resps:
+                if r.token is None:
+                    continue
+                out[r.uid][0].append(int(r.token))
+                out[r.uid][1].append((r.token_logprob, r.top_logprobs))
+        gen.close()
+    finally:
+        PromptProcessingBatch.prompt_step = orig_step
     return [out[u] for u in uids]
 
 
@@ -1810,6 +1835,80 @@ def _lp_gap(a, b, n):
                 abs(a_d[t] - b_d[t]) / _LP_TOL,
                 abs(math.exp(a_d[t]) - math.exp(b_d[t])) / _LP_PROB_TOL))
     return worst
+
+
+@pytest.mark.parametrize("tier", ["memory", "disk"])
+def test_l1_restore_matches_a_live_cache(mtp_model, tmp_path, tier):
+    """A turn served from the checkpoint tier gives the first-token
+    logprobs of the bare model on a live cache that ran the same forwards:
+    turn 1's prefill chunks, then the warm turn's. The L1 first-token
+    asserts accept a near tie, so this holds the restore to the logits."""
+    from gmlx._vendor.mlx_lm.models.cache import make_prompt_cache
+    from gmlx._vendor.mlx_vlm.apc import APCManager, DiskBlockStore
+
+    model, drafter, _config, tokenizer = mtp_model
+    if not _is_hybrid(model):
+        pytest.skip("not a hybrid model; checkpoint tier not applicable")
+    _install_patches()
+    _clear_l0(model)
+    prefix_ids = _build_prompt(tokenizer, 3000, seed=_SEED_E)
+    turn2_ids = _l1_turn2_ids(tokenizer, prefix_ids)
+
+    def manager():
+        if tier == "memory":
+            return APCManager(num_blocks=2048, block_size=16)
+        return APCManager(
+            num_blocks=2048, block_size=16,
+            disk=DiskBlockStore(tmp_path / "apc", namespace="test"))
+
+    head, tail = [], []
+    m = manager()
+    try:
+        _run_lp(model, drafter, tokenizer, [prefix_ids], 4,
+                apc_manager=m, chunks=head)
+        if tier == "disk":
+            model._kq_apc_manager = None
+            m.close()  # joins the disk writer
+            m = manager()
+        _clear_l0(model)
+        with _capture_spec_log() as messages:
+            toks, lps = _run_lp(model, drafter, tokenizer, [turn2_ids], 4,
+                                apc_manager=m, chunks=tail)[0]
+        assert any("tier=ckpt" in x for x in messages), (
+            "warm turn not served by the checkpoint tier; log: "
+            + "; ".join(messages[-5:]))
+    finally:
+        model._kq_apc_manager = None
+        m.close()
+        _clear_l0(model)
+
+    # The live cache replays the two turns' prefill forwards. An engine
+    # that leaves a prompt token to a decode step runs it in a verify
+    # block, which a plain forward does not reproduce.
+    parts = head + tail
+    if sum(head) != len(prefix_ids) or sum(parts) != len(turn2_ids):
+        pytest.skip("the engine ran a prompt token in a decode step; a "
+                    "plain replay is not the same computation")
+
+    mx.clear_cache()
+    lm = model.language_model
+    cache = make_prompt_cache(lm)
+    pos = 0
+    for n in parts:
+        row = _head_last(
+            lm, mx.array([turn2_ids[pos:pos + n]], dtype=mx.int32), cache)
+        mx.eval(row)
+        pos += n
+    row = row.astype(mx.float32)
+    live = row - mx.logsumexp(row)
+
+    assert toks[0] == int(mx.argmax(row).item()), (
+        f"warm first token {toks[0]} is not the live cache's pick "
+        f"{int(mx.argmax(row).item())} (forwards {parts})")
+    gap = max(abs(float(lp) - float(live[int(t)])) for t, lp in lps[0][1])
+    assert gap < 1e-3, (
+        f"restore moved the first-token logprobs by {gap:.4f} "
+        f"(forwards {parts})")
 
 
 @pytest.mark.parametrize("rows", [1, 2])
