@@ -110,7 +110,7 @@ adhere to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   (Hy4-flash by about 3.5%, gemma-4-26B-A4B UD-Q4_K_XL by about 1%).
 - Hy4-flash decodes slightly faster with its DFly2 drafter: while a round
   waits for the draft, the verify's first layer is built for each width.
-- Requires mlx-kquant 0.5.16.
+- Requires mlx-kquant 0.5.18.
 
 ## [0.5.8] - 2026-11-25
 
