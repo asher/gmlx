@@ -637,6 +637,41 @@ def _np_corrected_rows(drafter, h, anchor, picks, ctx, offset, theta):
     return np.stack(rows)
 
 
+def test_a_drafter_let_go_leaves_its_target_as_it_found_it():
+    """The target's tap holds the drafter weakly. A drafter let go takes
+    its tap and the kept selections with it, unless another drafter bound
+    the target since; a bind per request keeps the one tap."""
+    import gc
+    import weakref
+
+    lm = _lm()
+    target = _target(lm)
+    inner = lm.model
+    attns = [inner.layers[i].self_attn for i in READS]
+    drafter = _drafter(lm.args)
+    drafter.bind(target)
+    tap = inner.layer_tap
+    drafter.bind(target)
+    assert inner.layer_tap is tap and tap.drafter() is drafter
+    assert all(a.keep_sel for a in attns)
+    gone = weakref.ref(drafter)
+    del drafter
+    gc.collect()
+    assert gone() is None
+    assert inner.layer_tap is None
+    assert not any(a.keep_sel for a in attns)
+    assert all("last_sel" not in vars(a) for a in attns)
+
+    # Another drafter bound since: the first one's release leaves it.
+    first, second = _drafter(lm.args), _drafter(lm.args, seed=4)
+    first.bind(target)
+    second.bind(target)
+    del first
+    gc.collect()
+    assert inner.layer_tap.drafter() is second
+    assert all(a.keep_sel for a in attns)
+
+
 def test_the_corrected_rows_are_the_dense_attentive_correction():
     lm = _lm()
     drafter = _drafter(lm.args)
@@ -904,7 +939,7 @@ def test_the_loader_builds_binds_and_drafts_from_a_dflash_gguf(
     assert drafter.config.correction_size == config.correction_size
     assert drafter.config.moe_latent_size == config.moe_latent_size
     assert drafter.config.causal and not drafter.config.confidence_head
-    assert lm.model.layer_tap == drafter._tap
+    assert lm.model.layer_tap.drafter() is drafter
     assert all(lm.model.layers[i].self_attn.keep_sel for i in READS)
     assert drafter.mtp_width_limit == 1
     assert drafter.row_floor == _dflash2_row_floor("hy_v4_flash") > 0

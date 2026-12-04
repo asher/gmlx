@@ -54,6 +54,34 @@ _NEG = -1e30
 MAX_BLOCK_SLOTS = 16
 
 
+class _Tap:
+    """A bound drafter's ``layer_tap`` on its target. It holds the drafter
+    weakly: the target keeps no drafter it no longer drafts with."""
+
+    __slots__ = ("drafter", "__weakref__")
+
+    def __init__(self, drafter):
+        self.drafter = weakref.ref(drafter)
+
+    def __call__(self, i: int, entry, attn) -> None:
+        drafter = self.drafter()
+        if drafter is not None:
+            drafter._tap(i, entry, attn)
+
+
+def _unbind(inner_ref, tap: _Tap, attns) -> None:
+    """A drafter let go, or bound to another target: its target's tap and
+    kept selections go back as before the bind, unless another drafter
+    bound the target since."""
+    inner = inner_ref()
+    if inner is None or inner.layer_tap is not tap:
+        return
+    inner.layer_tap = None
+    for attn in attns:
+        attn.__dict__.pop("keep_sel", None)
+        attn.__dict__.pop("last_sel", None)
+
+
 @dataclass
 class HyV4FlashDFly2Config:
     """``text`` is the target's ModelArgs. ``kv_layers`` / ``index_layers``
@@ -352,7 +380,20 @@ class HyV4FlashDFly2Drafter(base.HyV4DFly2Drafter):
             else inner.embed_tokens.as_linear)
         object.__setattr__(
             self, "_rope", inner.layers[self.config.kv_layers[0]].self_attn.rope)
-        inner.layer_tap = self._tap
+        # A bind per request (the seed stream's) keeps the tap in place.
+        prev = self.__dict__.get("_bound")
+        if prev is not None:
+            if prev[0]() is inner and inner.layer_tap is prev[1]:
+                return self
+            prev[2]()
+        tap = _Tap(self)
+        inner.layer_tap = tap
+        attns = tuple(inner.layers[i].self_attn
+                      for i in self.config.index_layers)
+        done = weakref.finalize(self, _unbind, weakref.ref(inner), tap,
+                                attns)
+        done.atexit = False
+        object.__setattr__(self, "_bound", (weakref.ref(inner), tap, done))
         return self
 
     def _tap(self, i: int, entry, attn) -> None:
