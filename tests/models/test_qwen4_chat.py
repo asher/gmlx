@@ -155,6 +155,10 @@ def served(monkeypatch):
     monkeypatch.delenv("MLX_VLM_ENABLE_THINKING", raising=False)
     monkeypatch.setattr(gen.GenerationArguments, "to_template_kwargs",
                         gen.GenerationArguments.to_template_kwargs)
+    # Only the to_template_kwargs half: run() stashes the kwargs itself, and
+    # the route transform would outlive this test.
+    monkeypatch.setattr(cb, "_install_gen_args_transform",
+                        lambda *a, **k: None)
     cb.install_chat_template_kwargs()
 
     def run(profile=None, template=TEMPLATE, **body):
