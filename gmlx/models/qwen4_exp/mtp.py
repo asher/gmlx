@@ -167,9 +167,16 @@ class Qwen4ExpSpecHooks:
     # prefix and the width the first call kept: the trims add up and the
     # recurrent leaves are set from the sink.
     speculative_rollback_repeatable = True
-    # The rollback trims each row of a batch to its own accept count.
-    requires_uniform_batch_acceptance = False
-    ragged_spec_rollback = True
+    @property
+    def ragged_spec_rollback(self) -> bool:
+        """The rollback trims each row of a batch to its own accept count:
+        only QSA caches trim rows apart, so a target with a plain attention
+        layer keeps its batch at one accept count."""
+        return bool(getattr(self.model, "_all_qsa", True))
+
+    @property
+    def requires_uniform_batch_acceptance(self) -> bool:
+        return not self.ragged_spec_rollback
     # A speculative prefill's last chunk runs the prompt's last token too
     # (mtp_prefill, GMLX_SPEC_LAST_IN_CHUNK unset).
     prefill_last_in_chunk = True
@@ -386,6 +393,9 @@ class Qwen4ExpMTPDrafter(QwenMTPDrafter):
     supports_kv_sidecar = False
     # The 4D hidden and the sink rollback are owned-engine contracts.
     requires_owned_engine = True
+    # Each row of a batch on a cache of its own: a row keeps its head
+    # context when a batch forms around it or it joins one.
+    keeps_rows_apart = True
 
     def __init__(self, config: Qwen4ExpMTPConfig):
         nn.Module.__init__(self)
@@ -575,7 +585,8 @@ class Qwen4ExpMTPDrafter(QwenMTPDrafter):
                     greedy: bool = False) -> mx.array:
         """The seed, then the rollouts the policy allows, all left lazy for
         the engine's async eval. A batch drafts no more than keeps its
-        verify within the row budget (_verify_row_budget)."""
+        verify within the row budget (_verify_row_budget), and at least
+        one token a row."""
         rows = (int(self._seed_token.shape[0])
                 if self._seed_token is not None else 1)
         if rows > 1:
@@ -609,9 +620,10 @@ class Qwen4ExpMTPDrafter(QwenMTPDrafter):
     # --- batched rows ------------------------------------------------------
 
     def _seed_rows(self, input_ids, hidden, bonus_token, sampler, token_dtype,
-                   greedy):
+                   greedy, seed_kv=None):
         """Seed each row on a cache of its own; returns the row caches and
-        the seeds, in row order."""
+        the seeds, in row order. ``seed_kv`` is a one-row batch's streamed
+        head KV, which the capture continues."""
         B = int(hidden.shape[0])
         if isinstance(bonus_token, int):
             bonus = mx.full((B,), bonus_token, dtype=token_dtype)
@@ -622,10 +634,15 @@ class Qwen4ExpMTPDrafter(QwenMTPDrafter):
         rows, toks, hids, confs = [], [], [], []
         try:
             for r in range(B):
-                self._cache = [q4.QSAKVCache(int(self.config.compress_ratio))]
+                self._cache = (list(seed_kv) if seed_kv and B == 1 else
+                               [q4.QSAKVCache(int(self.config.compress_ratio))])
+                self._seed_token = self._seed_hidden = self._seed_conf = None
                 QwenMTPDrafter.prefill_from_target_hidden(
                     self, input_ids[r:r + 1], hidden[r:r + 1], bonus[r:r + 1],
                     sampler, token_dtype, greedy)
+                if self._seed_token is None:
+                    raise ValueError("qwen4exp MTP: a batch row has no "
+                                     "captured hidden to seed from")
                 rows.append(self._cache[0])
                 toks.append(self._seed_token)
                 hids.append(self._seed_hidden)
@@ -652,12 +669,13 @@ class Qwen4ExpMTPDrafter(QwenMTPDrafter):
         self._round_appended = 0
 
     def inject_rows(self, prompt_tokens, hidden, first_tokens, sampler,
-                    token_dtype=mx.int32, greedy=True) -> None:
+                    token_dtype=mx.int32, greedy=True, seed_kv=None) -> None:
         """Seed new rows on caches of their own and append them to the live
-        batch."""
+        batch. ``seed_kv``: one row's streamed head KV (_seed_rows)."""
         live = self._batch_cache()
         rows, tok, hid, conf = self._seed_rows(
-            prompt_tokens, hidden, first_tokens, sampler, token_dtype, greedy)
+            prompt_tokens, hidden, first_tokens, sampler, token_dtype, greedy,
+            seed_kv)
         for c in rows:
             live.extend(c)
         if self._seed_token is None or self._seed_hidden is None:
@@ -733,7 +751,12 @@ class Qwen4ExpMTPDrafter(QwenMTPDrafter):
         if delta is None:
             return None
         B, S = tokens.shape
-        pos = cache.offset + delta.astype(mx.int32).reshape(B, 1) \
+        if delta.size != B:
+            return None
+        offset = cache.offset
+        if isinstance(offset, mx.array):
+            offset = offset.reshape(-1, 1)
+        pos = offset + delta.astype(mx.int32).reshape(B, 1) \
             + mx.arange(S, dtype=mx.int32)[None]
         return mx.broadcast_to(pos[None], (3, B, S))
 

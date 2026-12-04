@@ -91,6 +91,7 @@ _MTP_WIDTH_CAP_BY_MODEL_TYPE = {
     "qwen3_5_moe": 1,
     "qwen3_5_moe_text": 1,
     "gemma4_assistant": 2,
+    "qwen4_exp": 1,
 }
 # B=1-only drafters: DeepseekV4MTPDrafter.reset and HyV3MTPDrafter.make_cache
 # both raise on batched left_padding (hy_v3's inject_rows raises outright).

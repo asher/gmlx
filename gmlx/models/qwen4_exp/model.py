@@ -4474,9 +4474,16 @@ def rollback_verify_sink(sink, n) -> None:
                 continue
             if e["inter"] is not None:
                 if rows:
+                    # The intermediates cover positions 0 .. S-2; a row that
+                    # kept all S keeps the state the verify left.
+                    S = e["inter"].shape[1] + 1
                     cache[0] = _row_window(e["conv_input"], n, K - 1)
-                    cache[1] = _row_window(
-                        e["inter"], [x - 1 for x in n], 1)[:, 0]
+                    inter = _row_window(
+                        e["inter"], [min(x, S - 1) - 1 for x in n], 1)[:, 0]
+                    whole = mx.array([x >= S for x in n]).reshape(
+                        -1, *([1] * (inter.ndim - 1)))
+                    cache[1] = mx.where(whole, cache[1].astype(inter.dtype),
+                                        inter)
                     continue
                 cache[0] = mx.contiguous(e["conv_input"][:, n:n + K - 1, :])
                 cache[1] = mx.contiguous(e["inter"][:, n - 1])

@@ -258,6 +258,98 @@ def test_drafter_forward_and_seed_cycle(monkeypatch):
     assert drafter._seed_token is not None
 
 
+@pytest.mark.parametrize("accepted", [[2, 0], [0, 3], [1, 1]])
+def test_a_batch_accept_keeps_each_row_as_it_would_alone(monkeypatch, accepted):
+    """The batched accept teacher-forces every row over the longest row and
+    trims the rest: each row's head cache and next seed match the row run
+    alone through the one-row accept."""
+    monkeypatch.setenv("GMLX_Q4_MTP_LADDER", "0")
+    args = _args()
+    target = Qwen4ExpSpecLM(args)
+    _randomize(target, seed=4)
+    prompts = mx.random.randint(0, args.vocab_size, (2, 6))
+    out = target(prompts, cache=target.make_cache(), return_hidden=True)
+    hidden = out.hidden_states[-1]
+    first = mx.argmax(out.logits[:, -1, :], axis=-1).astype(mx.int32)
+    verify_h = mx.random.normal((2, 4, args.hc_count, args.hidden_size))
+
+    class _Wrap(nn.Module):
+        def __init__(self, lm):
+            super().__init__()
+            self.language_model = lm
+
+    def drafter():
+        d = Qwen4ExpMTPDrafter(Qwen4ExpMTPConfig(text=args, block_size=4))
+        _randomize(d, seed=5)
+        d.reset(_Wrap(target))
+        return d
+
+    def kept(draft, r):
+        return [int(t) for t in draft[r, :accepted[r]].tolist()] + [11 + r]
+
+    both = drafter()
+    both.prefill_from_target_hidden(prompts, hidden, first, None, greedy=True)
+    draft = both.draft_block(first, hidden[:, -1:], None, 4, None, greedy=True)
+    assert draft.shape == (2, 3)
+    both.accept_verified_tokens_batch(verify_h, draft, accepted,
+                                      [kept(draft, r) for r in range(2)],
+                                      None, greedy=True)
+    for r in range(2):
+        one = drafter()
+        one.prefill_from_target_hidden(prompts[r:r + 1], hidden[r:r + 1],
+                                       int(first[r].item()), None, greedy=True)
+        d1 = one.draft_block(int(first[r].item()), hidden[r:r + 1, -1:], None,
+                             4, None, greedy=True)
+        assert d1.tolist()[0] == draft.tolist()[r]
+        one.accept_verified_tokens(verify_h[r:r + 1], d1, accepted[r],
+                                   kept(draft, r), None, greedy=True)
+        row = both._cache[0].rows[r]
+        assert row.offset == one._cache[0].offset == 6 + accepted[r] + 1
+        assert int(both._seed_token[r].item()) == int(one._seed_token[0].item())
+        assert mx.allclose(both._seed_hidden[r:r + 1], one._seed_hidden,
+                           atol=2e-3).item()
+
+
+def test_a_joining_row_continues_its_streamed_seed(monkeypatch):
+    """A row that joins a batch with its prompt's head KV streamed at
+    prefill continues that KV with the unstreamed tail: its cache and seed
+    match the whole prompt seeded at once."""
+    monkeypatch.setenv("GMLX_Q4_MTP_LADDER", "0")
+    args = _args()
+    target = Qwen4ExpSpecLM(args)
+    _randomize(target, seed=6)
+    prompts = mx.random.randint(0, args.vocab_size, (2, 8))
+    out = target(prompts, cache=target.make_cache(), return_hidden=True)
+    hidden = out.hidden_states[-1]
+    first = mx.argmax(out.logits[:, -1, :], axis=-1).astype(mx.int32)
+
+    class _Wrap(nn.Module):
+        def __init__(self, lm):
+            super().__init__()
+            self.language_model = lm
+
+    def drafter():
+        d = Qwen4ExpMTPDrafter(Qwen4ExpMTPConfig(text=args, block_size=4))
+        _randomize(d, seed=7)
+        d.reset(_Wrap(target))
+        return d
+
+    whole = drafter()
+    whole.prefill_from_target_hidden(prompts[1:], hidden[1:],
+                                     int(first[1].item()), None, greedy=True)
+    both = drafter()
+    both.prefill_from_target_hidden(prompts[:1], hidden[:1],
+                                    int(first[0].item()), None, greedy=True)
+    kv = both.make_cache()
+    both.seed_chunk(prompts[1:, 1:6], hidden[1:, :5], kv)
+    both.inject_rows(prompts[1:], hidden[1:, 5:], first[1:], None,
+                     greedy=True, seed_kv=kv)
+    assert both._cache[0].rows[1].offset == whole._cache[0].offset == 8
+    assert int(both._seed_token[1].item()) == int(whole._seed_token[0].item())
+    assert mx.allclose(both._seed_hidden[1:], whole._seed_hidden,
+                       atol=2e-3).item()
+
+
 def test_draft_ladder_sets_the_round_length(monkeypatch):
     """The seed's confidence picks the draft count from the ladder, the
     accept cap trims it after a short round, and a shorter round is a
