@@ -1133,6 +1133,40 @@ def test_table_stream_is_dedicated_and_does_not_leak_default():
     assert mx.default_stream(mx.cpu) == before
 
 
+def test_a_gather_on_another_thread_reads_on_that_thread_s_stream():
+    """A serve model reads its table on its generation worker, and a
+    reload or a second model reads on another: each thread's gathers go
+    on a stream of its own. On the stream another thread made, MLX
+    refuses the gather or never runs it."""
+    import threading
+
+    model = _table_model()
+    ts.install_table_streaming(model)
+    table = model.model.ple_embed
+    ids = mx.array([[0, 1]], dtype=mx.int32)
+    want = table(ids)
+    mx.eval(want)
+    mine = ts.table_stream()
+    got = {}
+
+    def read():
+        try:
+            got["stream"] = ts.table_stream()
+            out = table(ids)
+            mx.eval(out)
+            got["out"] = out
+        except Exception as e:  # the stream of the main thread
+            got["error"] = e
+
+    worker = threading.Thread(target=read, daemon=True)
+    worker.start()
+    worker.join(30)
+    assert not worker.is_alive(), "the gather never ran"
+    assert "error" not in got, got["error"]
+    assert got["stream"] != mine
+    assert mx.array_equal(got["out"], want)
+
+
 def _iq4nl_table(rows=8, dims=32, seed=11):
     """IQ4_NL wire bytes crafted directly (gguf-py cannot encode it):
     per 32-elem block, fp16 scale 1.0 + 16 random nibble bytes. Parity

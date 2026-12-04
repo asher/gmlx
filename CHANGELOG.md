@@ -74,6 +74,8 @@ adhere to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   with its DFly2 drafter did on about one stop in three.
 - `gmlx serve stop` no longer drops the prompt cache blocks queued for disk,
   unless an open request holds the server past the stop's 15 s.
+- A server no longer hangs on a model that reads its lookup table from the
+  GGUF after a reload, or beside another such model.
 
 ### Changed
 

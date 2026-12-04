@@ -38,6 +38,7 @@ from __future__ import annotations
 
 import os
 import re
+import threading
 from typing import Any, Callable, NamedTuple, Union
 
 import mlx.core as mx
@@ -839,23 +840,27 @@ def stream_plan(total_bytes: int, tbytes: int, budget: int | None, *,
     return StreamPlan(True, False)
 
 
-_TABLE_STREAM = None
+_TABLE_STREAMS = threading.local()
 
 
 def table_stream() -> mx.Stream:
     """The dedicated CPU stream table gathers run on. Not the default CPU
     stream: offloaded experts queue there in compose mode, and a shared
-    stream would park the layer-1 table gather behind expert work."""
-    global _TABLE_STREAM
-    if _TABLE_STREAM is None:
+    stream would park the layer-1 table gather behind expert work.
+
+    One per thread: an MLX stream is its thread's (mlx 0.32), and a
+    gather on another thread's stream fails or never runs. A serve model
+    reads its table on its generation worker, which a reload replaces."""
+    s = getattr(_TABLE_STREAMS, "stream", None)
+    if s is None:
         # Materialize the device default first: a stream created before it
         # lands at index 0 and becomes the default (mlx 0.32.1).
         default = mx.default_stream(mx.cpu)
         s = mx.new_stream(mx.cpu)
         if s == default:  # belt against the index-0 surprise
             s = mx.new_stream(mx.cpu)
-        _TABLE_STREAM = s
-    return _TABLE_STREAM
+        _TABLE_STREAMS.stream = s
+    return s
 
 
 _WRAP_CACHE: dict[tuple[type, bool], type] = {}
