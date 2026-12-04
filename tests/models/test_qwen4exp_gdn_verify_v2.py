@@ -16,7 +16,7 @@ import gmlx.models.qwen4_exp.model as q4
 import gmlx.upstream.gdn_patches as gp
 from gmlx.models.qwen4_exp.mtp import Qwen4ExpSpecLM
 
-from test_qwen4exp_mtp import _args, _randomize
+from test_qwen4exp_mtp import _args, _randomize, _served_batch
 
 pytestmark = [
     pytest.mark.skipif(
@@ -327,3 +327,63 @@ def test_a_gated_round_restores_the_pending_states():
     sp._cache_restore(snap)
     for c in _gdn_caches(sink):
         assert c._gdn_replay[0] is c[1] and c._gdn_conv[0] is c[0]
+
+
+@pytest.mark.parametrize("v2", [False, True])
+@pytest.mark.parametrize("accepted", [[2, 0], [0, 3], [3, 1]])
+def test_a_batch_rolls_each_row_back_on_the_fused_forms(v2, accepted):
+    """Two rows verify a block of 4 on the one-kernel (records) or the
+    two-kernel (intermediates) form and each rolls back to its own accept
+    count, a row that kept the whole block included: each row then decodes
+    what it decodes after the same verify and rollback alone."""
+    lm, args = _lm(v2)
+    mx.random.seed(5)
+    prompts = mx.random.randint(0, args.vocab_size, (2, 7))
+    block = mx.random.randint(0, args.vocab_size, (2, 4))
+    nxt = mx.random.randint(0, args.vocab_size, (2, 1))
+    cache = _served_batch(lm, [prompts[:1], prompts[1:]])
+    _, _, sink = lm.speculative_verify_hidden(block, cache)
+    gdn = [e for e in sink if e["kind"] == "gdn"]
+    assert gdn
+    if v2:
+        assert all(e.get("records") is not None for e in gdn)
+    else:
+        assert all(e.get("records") is None and e["inter"] is not None
+                   for e in gdn)
+    lm.rollback_speculative_cache(cache, sink, accepted, 4)
+    batch = lm(nxt, cache=cache).logits
+    mx.eval(batch)
+    for r, a in enumerate(accepted):
+        own = lm.make_cache()
+        lm(prompts[r:r + 1], cache=own)
+        _, _, s1 = lm.speculative_verify_hidden(block[r:r + 1], own)
+        lm.rollback_speculative_cache(own, s1, a, 4)
+        ref = lm(nxt[r:r + 1], cache=own).logits
+        mx.eval(ref)
+        assert mx.abs(batch[r:r + 1] - ref).max().item() < 2e-3, r
+        for c, o in zip(cache, own):
+            if isinstance(o, q4.ArraysCache):
+                for slot in (0, 1):
+                    got = c[slot][r:r + 1].astype(mx.float32)
+                    want = o[slot].astype(mx.float32)
+                    assert mx.abs(got - want).max().item() < 1e-4, (r, slot)
+
+
+def test_a_target_with_a_plain_attention_layer_keeps_one_accept_count():
+    """Only QSA caches trim rows apart: a target with a plain attention
+    layer keeps its batch at one accept count and one row of width."""
+    from gmlx.load.config_synth import synthesize_config
+    from gmlx.models.qwen4_exp.model import ModelArgs
+    from gmlx.spec.speculative import _ragged_rollback
+
+    from test_config_synth import _QWEN4EXP_SHAPES, _qwen4exp_meta
+
+    meta = _qwen4exp_meta(True, False)
+    meta["qwen4exp.full_attention_interval"] = 2
+    meta["qwen4exp.attention.compress_ratios"] = [0, 4, 0, 0]
+    mixed = Qwen4ExpSpecLM(ModelArgs.from_dict(
+        synthesize_config(meta, _QWEN4EXP_SHAPES)))
+    assert not _ragged_rollback(mixed)
+    assert mixed.requires_uniform_batch_acceptance
+    lm, _ = _lm(True)
+    assert _ragged_rollback(lm) and not lm.requires_uniform_batch_acceptance

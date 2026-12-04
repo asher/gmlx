@@ -2388,11 +2388,12 @@ def _owned_decode_rounds(
                             _rollback_fn(prompt_cache, verify.gdn_states,
                                          accepted, bs)
                     slot = getattr(model, "_kq_preempt_handoff", None)
+                    keeps_row = ((_mtp_width_cap(drafter, lm) == 1
+                                  and _mixed_policy(drafter, lm, 1))
+                                 or _row_handoff(drafter, lm))
                     handoff = (isinstance(slot, dict) and _has_accept
                                and n_new == accepted + 1
-                               and not _needs_shared_kv
-                               and _mtp_width_cap(drafter, lm) == 1
-                               and _mixed_policy(drafter, lm, 1))
+                               and not _needs_shared_kv and keeps_row)
                     if early is not None and not handoff:
                         drafter.accept_undo(early[0])
                     if (handoff and early is not None):
@@ -2402,11 +2403,9 @@ def _owned_decode_rounds(
                         slot["drafter"] = drafter
                     elif (isinstance(slot, dict) and _has_accept
                             and n_new == accepted + 1
-                            and not _needs_shared_kv
-                            and _mtp_width_cap(drafter, lm) == 1
-                            and _mixed_policy(drafter, lm, 1)):
-                        # A mixed batch keeps this row speculating on the
-                        # same drafter: commit the round into it as the
+                            and not _needs_shared_kv and keeps_row):
+                        # The rebuilt batch keeps this row speculating on
+                        # the same drafter: commit the round into it as the
                         # loop would after delivery, and hand over the
                         # next round's draft hidden.
                         sampler_rng.draft_call(
@@ -3902,6 +3901,32 @@ def _mtp_width_cap(drafter, lm=None) -> int:
     return cap
 
 
+def _row_handoff(drafter, lm) -> bool:
+    """Whether a batch rebuilt from a preempted scalar generation keeps that
+    row's live drafter outside a mixed batch: the drafter keeps each row on
+    a cache of its own (keeps_rows_apart) and speculates on several rows."""
+    cap = _mtp_width_cap(drafter, lm)
+    return (bool(getattr(drafter, "keeps_rows_apart", False))
+            and cap != 1 and not _mixed_policy(drafter, lm, cap))
+
+
+def _streamed_seed_kv(prompt_cache: list) -> list | None:
+    """The head KV a one-row prefill streamed (_pop_seed_stream), when it
+    holds every streamed column; None otherwise."""
+    stream = _pop_seed_stream(prompt_cache)
+    if not stream or int(stream.get("len", 0) or 0) <= 0:
+        return None
+    from .mtp_drafter import _cache_offset
+    kv = stream.get("kv") or []
+    off = _cache_offset(kv) if kv else -1
+    if off == int(stream["len"]):
+        return kv
+    _log.warning("streamed seed KV offset %d != streamed len %d; dropped "
+                 "(cold reseed of the captured residual only)", off,
+                 int(stream["len"]))
+    return None
+
+
 def _mixed_policy(drafter, lm, cap: int) -> bool:
     """Whether a batch wider than the width cap keeps speculating on up to
     ``cap`` rows and decodes the rest plain in the same verify forward
@@ -4240,9 +4265,11 @@ def _owned_decode_rounds_batch(
     spec: list[int] = []
     parked: dict = {}
     _ctx_open = getattr(drafter, "row_context_open", None) if mixed else None
-    took_handoff = (mixed and hidden is None and cap == 1 and len(b) == 1
-                    and handoff is not None
-                    and handoff.get("drafter") is drafter)
+    took_handoff = (hidden is None and len(b) == 1 and handoff is not None
+                    and handoff.get("drafter") is drafter
+                    and ((mixed and cap == 1)
+                         or (not mixed and not gated
+                             and _row_handoff(drafter, lm))))
 
     # reset() is bind + empty caches, no compute, so it runs gated too (that
     # keeps "the previous batch already released the drafter" off the critical
@@ -4252,9 +4279,10 @@ def _owned_decode_rounds_batch(
         # The preempted scalar round accepted into this drafter before it
         # closed, so it already holds row 0's context and next seed.
         need_arm = False
-        spec = [0]
+        if mixed:
+            spec = [0]
         hidden = handoff["hidden"]
-        _log_spec_once("mixed: preempted row keeps its drafter")
+        _log_spec_once("preempted row keeps its drafter")
     elif gated or (mixed and need_arm):
         drafter.reset(model)
     else:
@@ -4306,7 +4334,7 @@ def _owned_decode_rounds_batch(
                                       mx.array([b[r]], dtype=token_dtype))
             _eval_parked(drafter, parked.values())
         hidden = _mtp_draft_hidden(lm, hidden[mx.arange(k), -1:, :])
-    elif not gated and not need_arm and not mixed:
+    elif not gated and not need_arm and not mixed and not took_handoff:
         if callable(prefill_draft) and seed_tokens is not None:
             sampler_rng.draft_call(
                 prefill_draft, seed_tokens, hidden,
@@ -4321,7 +4349,7 @@ def _owned_decode_rounds_batch(
         # TypeError. Every remaining use of either is behind `not gated`.
         hidden = None
         shared_kv = None
-    elif mixed:
+    elif mixed or took_handoff:
         shared_kv = None
     elif not need_arm:
         if hidden.shape[1] > 1:
@@ -4372,13 +4400,15 @@ def _owned_decode_rounds_batch(
         nonlocal hidden
         if hid is None or toks is None:
             return              # no capture: promotion cold-starts it
+        apart = bool(getattr(drafter, "keeps_rows_apart", False))
         if len(spec) < cap:
             stoch_stash.clear()
             if not spec:
                 _reset_armed(1)
                 # A streamed seed is a B=1 cache: the live head may adopt it
-                # only while no second row can join (cap 1).
-                if cap == 1 and seed_kv is not None and callable(
+                # only while no second row can join (cap 1), unless the
+                # drafter keeps each row on a cache of its own.
+                if (cap == 1 or apart) and seed_kv is not None and callable(
                         getattr(drafter, "restore_kv", None)):
                     drafter.restore_kv(seed_kv)
                 if callable(prefill_draft):
@@ -4391,7 +4421,9 @@ def _owned_decode_rounds_batch(
                 if not callable(inject_fn):
                     return
                 inject_fn(toks, hid, first, draft_sampler, token_dtype,
-                          greedy=True)
+                          greedy=True,
+                          **({"seed_kv": seed_kv} if apart and seed_kv
+                             else {}))
                 hidden = mx.concatenate(
                     [hidden, _mtp_draft_hidden(lm, hid[:, -1:, :])], axis=0)
             spec.append(orig)
@@ -4664,14 +4696,8 @@ def _owned_decode_rounds_batch(
                 # the drafter holds no state to inject into, and the capture
                 # round will build hidden/shared-KV for every row at once.
                 if mixed and not need_arm:
-                    seed_kv = None
-                    stream = (_pop_seed_stream(inj["prompt_cache"])
-                              if B_new == 1 else None)
-                    if stream and int(stream.get("len", 0) or 0) > 0:
-                        from .mtp_drafter import _cache_offset
-                        kv = stream.get("kv") or []
-                        if kv and _cache_offset(kv) == int(stream["len"]):
-                            seed_kv = kv
+                    seed_kv = (_streamed_seed_kv(inj["prompt_cache"])
+                               if B_new == 1 else None)
                     inj_lp = _batch_left_padding(inj["prompt_cache"])
                     for row in range(B_new):
                         toks, hid = None, None
@@ -4687,10 +4713,18 @@ def _owned_decode_rounds_batch(
                 elif not gated and hidden is not None and not mixed:
                     inject_fn = getattr(drafter, "inject_rows", None)
                     if callable(inject_fn):
+                        # A drafter that keeps rows apart starts the row
+                        # from the head KV its prefill streamed; the
+                        # capture then holds only the unstreamed tail.
+                        seed_kv = (_streamed_seed_kv(inj["prompt_cache"])
+                                   if B_new == 1 and getattr(
+                                       drafter, "keeps_rows_apart", False)
+                                   else None)
                         inject_fn(
                             inj["prompt_tokens"], inj["hidden"],
                             inj["first_tokens"], draft_sampler,
-                            token_dtype, greedy=True)
+                            token_dtype, greedy=True,
+                            **({"seed_kv": seed_kv} if seed_kv else {}))
 
                     inj_hidden = inj["hidden"]
                     if inj_hidden.shape[1] > 1:

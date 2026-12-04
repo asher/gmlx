@@ -224,6 +224,7 @@ fusions.
 | `GMLX_Q4_MOE_BLOCK_ROWS=N` | Widest Flash-Next MoE call that runs the fused kq block (16). `0` keeps the stock bound of 64 gathered rows, 6 rows at top_k 10. |
 | `GMLX_Q4_HC_MIX=0` | Run the Flash-Next low-rank hyper-connection mix as three ops, not one kq op. |
 | `GMLX_Q4_HC_MIX_NARROW=0` | The Qwen4 and Flash-Next one-op mix keeps its mixed row float32 at decode. Past 2,048 tokens a few selected blocks differ. |
+| `GMLX_Q4_MTP_VERIFY_ROWS=N` | A Qwen4 or Flash-Next MTP batch drafts no more than keeps its verify within N rows, all rows together, and at least one token a row. Default 16. |
 | `GMLX_Q4_HC_INJECT_F32=0` | Keep the inject rows of a merged Qwen4 `hc_*_down_inject` tensor as wire, not float32. The residual streams then run in half precision and decode is slower. |
 | `GMLX_Q4_QSA_NORM_ROPE=0` | Run the Flash-Next indexer norm and rope as op chains, not one fused kernel. |
 | `GMLX_Q4_QSA_ROWS_SDPA=0` | Qwen4 and Flash-Next sparse attention over a decode row or a block of queries gathers its pages, not reading them in place through kq paged rows. |

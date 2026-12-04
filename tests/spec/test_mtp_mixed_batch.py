@@ -712,3 +712,83 @@ def test_round_log_counts_the_speculating_rows_only(monkeypatch, tmp_path):
     for r in drafted:
         assert float(r["accepted"]) == int(r["bs"]) - 1
         assert int(r["rows"]) >= 1
+
+
+# -- a drafter that keeps rows apart, mixed batches off ---------------------
+
+
+class _RowsApartDrafter(_RowDrafter):
+    """Keeps each row on a cache of its own and drafts a batch."""
+
+    keeps_rows_apart = True
+
+    def __init__(self, **kw):
+        super().__init__(cap=4, limit=0, batch_accept=True, **kw)
+        self.set_shared_kv = lambda *a, **k: None
+
+    def reset(self, model, left_padding=None):
+        self.log.append(("reset",))
+        self.live = []
+        return []
+
+    def draft_block(self, b, hidden, cache, n, sampler, dtype, **kw):
+        b = (b if isinstance(b, mx.array) else mx.array([b])).reshape(-1)
+        self.log.append(("draft", b.tolist()))
+        chain = (b[:, None] + self.step * mx.arange(1, n)[None, :]) % VOCAB
+        return chain.astype(dtype)
+
+    def inject_rows(self, toks, hidden, first, sampler, dtype, greedy=True,
+                    seed_kv=None):
+        self.log.append(("inject", int(hidden.shape[1]), seed_kv))
+
+    def filter_batch(self, keep):
+        self.log.append(("filter",))
+
+
+def test_scalar_preempt_hands_a_rows_apart_drafter_to_a_plain_batch(
+        monkeypatch):
+    """With mixed batches off, a drafter that keeps rows apart still hands
+    the preempted row's head to the rebuilt batch."""
+    monkeypatch.setenv("GMLX_MTP_MIXED", "0")
+    d = _RowsApartDrafter(block_size=4)
+    slot = _scalar_preempt(d)
+    assert slot["drafter"] is d
+    assert d.log[-1] == ("accept", 3)
+
+
+def test_a_plain_batch_takes_the_handoff_of_a_rows_apart_drafter(
+        monkeypatch):
+    monkeypatch.setenv("GMLX_MTP_MIXED", "0")
+    d = _RowsApartDrafter(block_size=4)
+    out, lm, _ = _drive(d, B=1, max_tokens=7, hidden=False,
+                        handoff={"drafter": d, "hidden": mx.zeros((1, 1, 8))})
+    assert "reset" not in d.names() and "prefill" not in d.names()
+    assert _streams(out, 1)[0] == _chain(10, 6)
+
+
+def test_a_row_that_joins_a_plain_batch_starts_from_its_streamed_seed(
+        monkeypatch):
+    monkeypatch.setenv("GMLX_MTP_MIXED", "0")
+    d = _RowsApartDrafter(block_size=4)
+    model = SimpleNamespace()
+    _queue(model, max_tokens=6)
+    kv = [SimpleNamespace(offset=9)]
+    model._generator_injections[0]["prompt_cache"][0]._kq_seed_stream = {
+        "kv": kv, "len": 9}
+    _drive(d, B=1, max_tokens=8, model=model)
+    joined = [e for e in d.log if e[0] == "inject"]
+    assert joined and joined[0][2] is kv
+
+
+def test_a_row_that_joins_a_mixed_batch_past_one_row_keeps_its_seed():
+    """In a mixed batch that speculates on several rows, a drafter that
+    keeps rows apart starts a joining row from its streamed seed too."""
+    d = _RowsApartDrafter(block_size=4)
+    model = SimpleNamespace()
+    _queue(model, max_tokens=6)
+    kv = [SimpleNamespace(offset=9)]
+    model._generator_injections[0]["prompt_cache"][0]._kq_seed_stream = {
+        "kv": kv, "len": 9}
+    _drive(d, B=1, max_tokens=8, model=model)
+    joined = [e for e in d.log if e[0] == "inject"]
+    assert joined and joined[0][2] is kv
