@@ -145,8 +145,10 @@ def reclaim_held_tables(need: int) -> int:
     Another worker drops at its next step boundary while the call waits,
     up to ``_WAIT_S``. A caller that is itself a holder's worker asks the
     others and does not wait, so two such workers never wait on each
-    other. A holder whose worker has never stepped is left alone. Returns
-    the bytes whose drop ran."""
+    other. A holder whose worker has never stepped is left alone, and so
+    is another worker's that a reclaim asked for already: it is room no
+    more, and counts nothing toward ``need``. Returns the bytes whose
+    drop ran."""
     if need <= 0:
         return 0
     me = threading.get_ident()
@@ -158,7 +160,8 @@ def reclaim_held_tables(need: int) -> int:
                         key=lambda h: (h.thread != me, h.seq)):
             if asked >= need:
                 break
-            if h.ref() is None or not h.steps:
+            if (h.ref() is None or not h.steps
+                    or (h.asked and h.thread != me)):
                 continue
             h.asked = True
             asked += h.nbytes
