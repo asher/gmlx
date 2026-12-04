@@ -27,16 +27,14 @@ which the experts leave kq's fused kernels for the stock route
 (``model._fused_pairs``), whose score mix kq does not replay as Metal
 calls: those widths build plain.
 
-Off by default; ``GMLX_HY4_RECORDS=1`` turns it on, and
-``GMLX_HY4_RECORDS_ROWS``, read at each call, limits it to a comma list of
-row counts.
+Off by default; ``GMLX_HY4_RECORDS=1`` turns it on.
 """
 
 import operator
 
 import mlx.core as mx
 
-from gmlx.envflags import env_bool, env_int, env_value
+from gmlx.envflags import env_bool, env_int
 from gmlx.models.kq_levers import (
     RecordTable,
     has_lora,
@@ -86,25 +84,6 @@ def enabled() -> bool:
             on = hasattr(kq, "fuse_graph") and hasattr(kq, "env_cache")
         _ON[0] = on
     return _ON[0]
-
-
-# GMLX_HY4_RECORDS_ROWS as last read: its value and the row counts.
-_ROWS: list = [None, None]
-
-
-def rows_on(rows: int) -> bool:
-    """Whether a call of ``rows`` rows takes records:
-    ``GMLX_HY4_RECORDS_ROWS``, read at each call, a comma list of row
-    counts ("none" for none), else every count. A count left out runs
-    plain; its records stay held until an invalidate."""
-    raw = env_value("GMLX_HY4_RECORDS_ROWS")
-    if raw is None or not raw.strip():
-        return True
-    if _ROWS[0] != raw:
-        _ROWS[1] = frozenset(
-            int(v) for v in raw.replace(" ", "").split(",") if v.isdigit())
-        _ROWS[0] = raw
-    return rows in _ROWS[1]
 
 
 def invalidate(block: bool = False) -> None:
@@ -279,7 +258,7 @@ def run(model, h, cache, rows, live):
             _release(recs[1])
         return None
     if (h.shape[0] != 1 or not MIN_ROWS <= h.shape[1] <= MAX_ROWS
-            or model.training or not rows_on(h.shape[1])):
+            or model.training):
         return None
     from gmlx.models.hy_v4_flash import model as hm
 

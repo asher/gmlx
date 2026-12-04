@@ -319,7 +319,6 @@ fusions.
 | `GMLX_HY4_IDX_Q_KERNEL=0` | Build the Hy4-flash indexer's query at decode widths (rope, join, cast to the pool's type) op by op instead of in one kernel. Output is bit-identical. |
 | `GMLX_HY4_ENGRAM_KERNELS=0` | Run Hy4-flash's engram lookup norm and its write to the streams op by op instead of in two kernels. Output is bit-identical. |
 | `GMLX_HY4_RECORDS=1` | Replay a Hy4-flash decode step or verify block of up to 8 rows as kq records around each layer's cache reads: less host time, same bits. Off by default. A block of 7 or 8 rows takes the stock expert route, which kq does not replay, and is built plain. |
-| `GMLX_HY4_RECORDS_ROWS=<list>` | With `GMLX_HY4_RECORDS=1`, take records only at these row counts, a comma list such as `6` or `2,6` (`none` for none), read at each call. Other counts run plain. Unset, every count from 1 to 8. |
 | `GMLX_HY4_RECORDS_MAX=<n>` | Cap the kq record handles Hy4-flash holds (default 2048). Parts past the cap are built plain. |
 | `GMLX_INKLING2_DRAFT_HEAD_BITS=<n>` | Bits of the head copy the Inkling 2 DSpark draft rows read (default 4); 0 reads the target's head. Verify keeps the target's head. |
 | `GMLX_INKLING2_RECORDS=1` | Replay each Inkling 2 decode and verify layer visit as two kq records: less host time, same bits. Off by default: served rounds are GPU-bound and gain nothing. |

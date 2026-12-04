@@ -97,7 +97,6 @@ def recs(monkeypatch):
     monkeypatch.setattr(records, "_ON", [False])
     monkeypatch.setattr(records, "_HELD", [0])
     monkeypatch.setattr(records, "_CHECKED", set())
-    monkeypatch.delenv("GMLX_HY4_RECORDS_ROWS", raising=False)
     monkeypatch.setattr(records, "STATS", dict.fromkeys(records.STATS, 0))
     monkeypatch.setattr(hm, "_VERIFY_LAYER_HOOK", None)
 
@@ -257,35 +256,6 @@ def test_records_of_a_k_quant_stack_replay(recs, monkeypatch, rows, direct):
     assert plain[1] == got[1]
     for p, g in zip(plain[0] + plain[3], got[0] + got[3]):
         np.testing.assert_array_equal(p, g)
-
-
-def test_records_take_the_listed_row_counts_read_at_each_call(
-        recs, monkeypatch):
-    """GMLX_HY4_RECORDS_ROWS: a count left out runs plain, and a change
-    takes effect at the next call."""
-    model = _model()
-    ids = _ids(10, 38)
-    recs.on(False)
-    plain = {r: _decode(model, ids, 20, r) for r in (1, 3)}
-    recs.on(True)
-    monkeypatch.setenv("GMLX_HY4_RECORDS_ROWS", "3")
-    got3 = _decode(model, ids, 20, 3)
-    made = dict(recs.STATS)
-    assert made["recorded"] > 0 and made["replayed"] > 0
-    got1 = _decode(model, ids, 20, 1)
-    assert recs.STATS == made and _segs(model, 1) is None
-    monkeypatch.setenv("GMLX_HY4_RECORDS_ROWS", "1, 3")
-    again1 = _decode(model, ids, 20, 1)
-    assert recs.STATS["replayed"] > made["replayed"]
-    assert any(isinstance(v, tuple) for v in _segs(model, 1).values())
-    monkeypatch.setenv("GMLX_HY4_RECORDS_ROWS", "none")
-    made = dict(recs.STATS)
-    none3 = _decode(model, ids, 20, 3)
-    assert recs.STATS == made
-    for r, got in ((3, got3), (1, got1), (1, again1), (3, none3)):
-        assert plain[r][1] == got[1]
-        for p, g in zip(plain[r][0] + plain[r][3], got[0] + got[3]):
-            np.testing.assert_array_equal(p, g)
 
 
 def test_with_the_row_kernels_off_the_steps_run_plain(recs, monkeypatch):
