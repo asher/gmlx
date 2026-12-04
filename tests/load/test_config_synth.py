@@ -2267,6 +2267,72 @@ def test_qwen4exp_ple_needs_table_and_hash_constants():
         synthesize_config(m, tensor_shapes=_QWEN4EXP_SHAPES)
 
 
+def _qwen4_dense_meta(ff) -> dict:
+    m = _qwen4exp_meta(with_ple=False)
+    for key in ("expert_count", "expert_used_count",
+                "expert_feed_forward_length",
+                "expert_shared_feed_forward_length"):
+        del m[f"qwen4exp.{key}"]
+    m["qwen4exp.feed_forward_length"] = ff
+    return m
+
+
+@pytest.mark.parametrize("ff,widths", [(48, [48] * 4),
+                                       ([32, 48, 64, 80], [32, 48, 64, 80])])
+def test_qwen4_dense_runs_a_glu_per_layer(ff, widths):
+    # Qwen4 dense GGUFs (Qwen4ForCausalLM) carry no expert keys: every
+    # layer is a SiLU GLU, its width per layer when feed_forward_length is
+    # an array. The cached step must match a full recompute.
+    import gmlx.models.qwen4_exp.model as qwen4_exp_model
+    qwen4_exp_model.ensure_registered()
+    mx.random.seed(3)
+    shapes = {k: v for k, v in _QWEN4EXP_SHAPES.items()
+              if k != "per_layer_token_embd.weight"}
+    c = synthesize_config(_qwen4_dense_meta(ff), tensor_shapes=shapes)
+    assert c["num_experts"] == 0 and c["intermediate_size"] == widths
+    Model, ModelArgs = _get_classes(c)
+    model = Model(ModelArgs.from_dict(c))
+    mx.eval(model.parameters())
+    for layer, width in zip(model.layers, widths, strict=True):
+        assert isinstance(layer.mlp, qwen4_exp_model.MLP)
+        assert layer.mlp.gate_proj.weight.shape == (width, 64)
+    ids = mx.array([[3, 5, 7, 1, 9, 2, 4, 6, 8, 10, 11, 12]])
+    cache = model.make_cache()
+    mx.eval(model(ids, cache=cache))
+    step = model(mx.array([[13]]), cache=cache)
+    full = model(mx.concatenate([ids, mx.array([[13]])], axis=1))
+    assert mx.abs(full[0, -1] - step[0, -1]).max().item() < 2e-3
+
+
+def test_qwen4_dense_needs_a_ffn_width():
+    m = _qwen4_dense_meta(48)
+    del m["qwen4exp.feed_forward_length"]
+    with pytest.raises(ValueError, match="feed_forward_length"):
+        synthesize_config(m, tensor_shapes=_QWEN4EXP_SHAPES)
+
+
+def test_qwen4_recurrent_layers_set_the_layer_types():
+    # Qwen4 files write the layer schedule as recurrent_layers, which need
+    # not follow full_attention_interval. The list wins, as in llama.cpp.
+    import gmlx.models.qwen4_exp.model as qwen4_exp_model
+    qwen4_exp_model.ensure_registered()
+    m = _qwen4exp_meta(with_ple=False)
+    m["qwen4exp.attention.recurrent_layers"] = [True, False, True, False]
+    m["qwen4exp.attention.compress_ratios"] = [0, 4, 0, 4]
+    shapes = {k: v for k, v in _QWEN4EXP_SHAPES.items()
+              if k != "per_layer_token_embd.weight"}
+    c = synthesize_config(m, tensor_shapes=shapes)
+    assert c["layer_types"] == ["linear_attention", "full_attention",
+                                "linear_attention", "full_attention"]
+    Model, ModelArgs = _get_classes(c)
+    model = Model(ModelArgs.from_dict(c))
+    assert [layer.is_linear for layer in model.layers] == [True, False,
+                                                           True, False]
+    m["qwen4exp.attention.recurrent_layers"] = [True, False]
+    with pytest.raises(ValueError, match="recurrent_layers"):
+        synthesize_config(m, tensor_shapes=shapes)
+
+
 def test_deepseek4_layer_count_not_nextn_subtracted():
     # nextn_predict_layers=1 is in the metadata but the MTP layer ships in a
     # separate GGUF - block_count already excludes it. The universal

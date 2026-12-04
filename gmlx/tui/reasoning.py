@@ -817,6 +817,41 @@ def inkling_effort(value):
     return number
 
 
+# Qwen4's chat template grades reasoning as these levels and raises on any
+# other, and on effort off beside enable_thinking true.
+_QWEN4_EFFORTS = ("off", "low", "high", "xhigh")
+
+
+def qwen4_template(template) -> bool:
+    """Whether ``template`` is a Qwen4 chat template."""
+    return (isinstance(template, str)
+            and "Reasoning effort is set to " in template
+            and "<think>" in template)
+
+
+def qwen4_effort(value) -> str:
+    """``value`` as Qwen4's template takes it. ValueError for a value the
+    template would refuse."""
+    text = value.strip().lower() if isinstance(value, str) else None
+    if text in _OFF_EFFORTS:
+        return "off"
+    if text in _QWEN4_EFFORTS:
+        return text
+    raise ValueError(f"reasoning_effort {value!r} is not one of "
+                     f"{', '.join(_QWEN4_EFFORTS)}")
+
+
+def effort_dialect(template):
+    """``(spell, off)`` for a template that takes off as a reasoning effort:
+    ``spell`` puts a value in the template's terms, ``off`` is its off
+    level. None for any other template."""
+    if inkling_template(template):
+        return inkling_effort, "none"
+    if qwen4_template(template):
+        return qwen4_effort, "off"
+    return None
+
+
 def off_by_budget(thinking, template: str) -> bool:
     """Whether ``thinking`` asks for off on a template that has no thinking
     switch but names a think pair. A thinking budget of 0 serves that off:
@@ -856,12 +891,14 @@ def map_thinking_controls(base: dict, thinking=None, reasoning_effort=None,
     switch defaults to the ``enable_thinking`` spelling. An adaptive
     MiniMax template (:func:`adaptive_minimax`) takes no variable: adaptive
     is its own mode, off is a budget of 0, and on is the
-    :func:`thinking_prefill` a caller passing ``prefill`` appends."""
+    :func:`thinking_prefill` a caller passing ``prefill`` appends. On a
+    Qwen4 template off is effort off, and the switch follows the effort."""
     _warn = warn or (lambda msg: None)
     out = dict(base)
-    if reasoning_effort is not None and inkling_template(template):
+    dialect = effort_dialect(template)
+    if reasoning_effort is not None and dialect is not None:
         try:
-            reasoning_effort = inkling_effort(reasoning_effort)
+            reasoning_effort = dialect[0](reasoning_effort)
         except ValueError as exc:
             _warn(f"{exc} - ignored")
             reasoning_effort = None
@@ -872,7 +909,7 @@ def map_thinking_controls(base: dict, thinking=None, reasoning_effort=None,
             _warn("this model's chat template has no reasoning_effort "
                   "variable; reasoning_effort is likely a no-op")
     if thinking is None:
-        return out
+        return _qwen4_consistent(out, template)
     if isinstance(thinking, dict):
         out.update(history_reasoning_kwargs(thinking, template))
         flag = thinking_flag(thinking)
@@ -893,6 +930,11 @@ def map_thinking_controls(base: dict, thinking=None, reasoning_effort=None,
     elif mode == "adaptive":
         _warn("adaptive is a MiniMax-style thinking_mode level; this model's "
               "chat template has no such variable - ignored")
+    elif qwen4_template(template):
+        # Off is effort off; an explicit level wins, as on Inkling.
+        out["enable_thinking"] = mode == "on"
+        if mode == "off":
+            out.setdefault("reasoning_effort", "off")
     elif _reads(template, "enable_thinking") or not template:
         out["enable_thinking"] = mode == "on"
     elif _reads_bare_thinking(template):
@@ -919,4 +961,13 @@ def map_thinking_controls(base: dict, thinking=None, reasoning_effort=None,
         _warn("this model's chat template has no thinking switch; the "
               "thinking control is likely a no-op")
         out["enable_thinking"] = mode == "on"
+    return _qwen4_consistent(out, template)
+
+
+def _qwen4_consistent(out: dict, template: str) -> dict:
+    """``out`` with Qwen4's switch following its effort, which the template
+    requires: effort off is thinking off, any other level thinking on."""
+    effort = out.get("reasoning_effort")
+    if qwen4_template(template) and effort in _QWEN4_EFFORTS:
+        out["enable_thinking"] = effort != "off"
     return out

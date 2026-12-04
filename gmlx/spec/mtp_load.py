@@ -299,6 +299,11 @@ def _load_mtp_drafter(
     first_mtp_block = int(config_dict["num_hidden_layers"])
     model_type = config_dict.get("model_type", "")
 
+    if model_type == "qwen4_exp":
+        return _build_qwen4exp_mtp_drafter(
+            arrays, kquant_meta, arch, {}, target, config_dict,
+            source="the model file", source_key=source_key, n_head=n_head,
+            n_head_kv=n_head_kv, log=log)
     if model_type == "hy_v3":
         from gmlx.models.hy_v3.model import ModelArgs
         from gmlx.models.hy_v3.mtp import HyV3MTPConfig, HyV3MTPDrafter
@@ -899,6 +904,20 @@ def _load_qwen4exp_mtp_drafter(
     arrays, kquant_meta, d_arch, meta, _shapes = load_gguf_wire_bytes(
         draft_gguf_path, zero_copy=zero_copy
     )
+    return _build_qwen4exp_mtp_drafter(
+        arrays, kquant_meta, d_arch, meta, target, target_config_dict,
+        source=draft_gguf_path, source_key=weights_source_key(draft_gguf_path),
+        active_before=active_before, log=log)
+
+
+def _build_qwen4exp_mtp_drafter(arrays, kquant_meta, d_arch: str, meta,
+                                target, target_config_dict: dict, *, source,
+                                source_key, active_before=None, n_head=None,
+                                n_head_kv=None, log=loadlog.verbose_print):
+    """The qwen4exp drafter from read arrays: a companion's, or a target
+    GGUF's own head, which has the sidecar's layout (Qwen4 files keep it in
+    the model file)."""
+    draft_gguf_path = source
     from gmlx.models.qwen4_exp.model import ModelArgs, ensure_registered
     from gmlx.models.qwen4_exp.mtp import (
         MTP_ARCH,
@@ -946,8 +965,8 @@ def _load_qwen4exp_mtp_drafter(
     if sidecar:
         d_weights, d_meta, d_stats = remap_mtp_arrays(
             arrays, kquant_meta, d_arch, first_mtp_block=first_block,
-            n_head=read_int(meta, f"{d_arch}.attention.head_count"),
-            n_head_kv=first_nonzero_int(
+            n_head=n_head or read_int(meta, f"{d_arch}.attention.head_count"),
+            n_head_kv=n_head_kv or first_nonzero_int(
                 meta, f"{d_arch}.attention.head_count_kv"),
             nextn_map=QWEN4EXP_NEXTN_MAP)
     else:
@@ -966,7 +985,7 @@ def _load_qwen4exp_mtp_drafter(
         log=log,
         sanitize=False,
         fp32_keep=_FP32_KEEP_BY_MODEL_TYPE["qwen4_exp"],
-        source_key=weights_source_key(draft_gguf_path),
+        source_key=source_key,
         active_before=active_before,
     )
     drafter.bind(target)
@@ -2242,16 +2261,23 @@ _COMPANION_REQUIRED_HINTS = {
 }
 
 
-def _resolve_companion_drafter(model_type: str | None, gguf_path: str, *, log):
+# Companion-auto families whose model file may also carry the head.
+_NATIVE_HEAD_COMPANION_TYPES = ("qwen4_exp",)
+
+
+def _resolve_companion_drafter(model_type: str | None, gguf_path: str, *, log,
+                               native_head: bool = False):
     """Autodetect the companion drafter GGUF for a companion-only family.
 
-    For model_types in ``arch_table.MTP_COMPANION_AUTO_MODEL_TYPES`` the
-    native-head extraction cannot serve the target, so a missing companion
-    raises the family error rather than falling into a misleading
-    no-native-head message. In every other family, a target with no native
-    head takes its NextN sidecar or the drafter of a marked sibling repo;
-    else None (drafts come from the in-GGUF head, or ``--draft-gguf``).
-    Shared by the text and VLM loaders."""
+    For model_types in ``arch_table.MTP_COMPANION_AUTO_MODEL_TYPES`` a
+    target that carries its own head (``native_head``; Qwen4 files do)
+    drafts with it, as native-head families do. Otherwise a missing
+    companion raises the family error rather than a misleading
+    no-native-head message.
+    In every other family, a target with no native head takes its NextN
+    sidecar or the drafter of a marked sibling repo; else None (drafts come
+    from the in-GGUF head, or ``--draft-gguf``). Shared by the text and VLM
+    loaders."""
     import gmlx.load.arch_table as arch_table
     from gmlx.load.discovery import find_headless_drafter, find_mtp_companion
 
@@ -2262,6 +2288,8 @@ def _resolve_companion_drafter(model_type: str | None, gguf_path: str, *, log):
             loadlog.fact("mtp_companion", os.path.basename(path))
             log(f"[mtp] companion drafter autodetected: {path}")
         return path
+    if native_head and model_type in _NATIVE_HEAD_COMPANION_TYPES:
+        return None
     path = find_mtp_companion(gguf_path, arch_table.drafter_arches(model_type))
     if path is None:
         raise ValueError(
@@ -2369,7 +2397,8 @@ def load_mtp_model(
     assistant = draft_gguf_path is not None
     if not assistant:
         draft_gguf_path = _resolve_companion_drafter(
-            config_dict.get("model_type"), gguf_path, log=_log)
+            config_dict.get("model_type"), gguf_path, log=_log,
+            native_head=int(config_dict.get("mtp_num_hidden_layers", 0)) >= 1)
         assistant = draft_gguf_path is not None
     if not assistant and int(config_dict.get("mtp_num_hidden_layers", 0)) < 1:
         raise ValueError(
@@ -2647,7 +2676,8 @@ def load_vlm_mtp_model(
     loadlog.stage("loading drafter")
     if not draft_gguf_path:
         draft_gguf_path = _resolve_companion_drafter(
-            text_model_type, gguf_path, log=_log)
+            text_model_type, gguf_path, log=_log,
+            native_head=int(text_config.get("mtp_num_hidden_layers", 0)) >= 1)
     loadlog.fact("drafter", "assistant" if draft_gguf_path else "native-head")
     if draft_gguf_path:
         if int(text_config.get("mtp_num_hidden_layers", 0)) >= 1:

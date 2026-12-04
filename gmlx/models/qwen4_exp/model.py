@@ -39,7 +39,7 @@ import importlib
 import math
 import os
 from dataclasses import dataclass, field
-from typing import Any, List, Optional
+from typing import Any, List, Optional, Union
 
 import mlx.core as mx
 import mlx.nn as nn
@@ -95,6 +95,9 @@ class ModelArgs(BaseModelArgs):
     max_position_embeddings: int = 262144
     num_experts: int = 512
     num_experts_per_tok: int = 10
+    # Dense FFN width when num_experts is 0 (Qwen4 dense): one per layer.
+    intermediate_size: Optional[Union[int, List[int]]] = None
+    mtp_intermediate_size: Optional[int] = None
     moe_intermediate_size: int = 640
     shared_expert_intermediate_size: int = 640
     norm_topk_prob: bool = True
@@ -131,6 +134,19 @@ class ModelArgs(BaseModelArgs):
             ]
         if self.compress_ratios is None:
             self.compress_ratios = [0] * self.num_hidden_layers
+        if self.num_experts == 0:
+            ff = self.intermediate_size
+            if not ff:
+                raise ValueError("qwen4_exp: a model with no experts needs "
+                                 "intermediate_size for its dense FFN")
+            if isinstance(ff, int):
+                ff = [ff] * self.num_hidden_layers
+            self.intermediate_size = [int(v) for v in ff]
+
+    def ffn_width(self, layer_idx: int) -> int:
+        """The dense FFN width of ``layer_idx`` (a model with no experts)."""
+        ff = self.intermediate_size
+        return ff[layer_idx] if isinstance(ff, list) else int(ff)
 
 
 # Norms
@@ -4326,7 +4342,10 @@ class DecoderLayer(nn.Module):
             self.linear_attn = GatedDeltaNet(args)
         else:
             self.self_attn = Attention(args, layer_idx)
-        self.mlp = SparseMoeBlock(args)
+        if args.num_experts > 0:
+            self.mlp = SparseMoeBlock(args)
+        else:
+            self.mlp = MLP(args.hidden_size, args.ffn_width(layer_idx))
         if layer_idx in args.ple_layer_ids:
             self.ple = PLELayer(args)
 

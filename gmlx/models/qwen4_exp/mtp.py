@@ -366,6 +366,10 @@ class Qwen4ExpMTPDrafter(QwenMTPDrafter):
             layer_types=["full_attention"],
             compress_ratios=[int(config.compress_ratio)],
             ple_layer_ids=[],
+            # A dense head has the width of the block past the trunk.
+            intermediate_size=(
+                [args.mtp_intermediate_size or args.ffn_width(-1)]
+                if args.num_experts == 0 else args.intermediate_size),
         )
         if config.fused_eh_proj:
             self.eh_proj = nn.Linear(2 * D, D, bias=False)

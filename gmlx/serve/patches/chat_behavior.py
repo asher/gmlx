@@ -154,8 +154,10 @@ def _stash_template_kwargs(args, request, _processor):
         merged = map_thinking_controls(merged, raw, req_effort, template,
                                        warn=_warn_thinking)
     from gmlx.tui.reasoning import (
+        effort_dialect,
         inkling_template,
         off_by_budget,
+        qwen4_template,
         thinking_switch_flag,
     )
 
@@ -178,12 +180,14 @@ def _stash_template_kwargs(args, request, _processor):
     else:
         args.enable_thinking = True
         thinking_explicit = False
-    if inkling_template(template):
-        _inkling_effort_kwargs(
+    if effort_dialect(template) is not None:
+        _dialect_effort_kwargs(
             args, request, merged, template,
             switch=args.enable_thinking if thinking_explicit else None,
             request_switch=request_switch or flag is not None)
-        args._kq_inkling = True
+        args._kq_inkling = inkling_template(template)
+    if qwen4_template(template):
+        _switch_follows_effort(args, merged)
     if merged:
         args._kq_template_kwargs = merged
     args._kq_thinking_explicit = thinking_explicit
@@ -191,15 +195,17 @@ def _stash_template_kwargs(args, request, _processor):
     return args
 
 
-def _inkling_effort_kwargs(args, request, merged, template, *, switch,
+def _dialect_effort_kwargs(args, request, merged, template, *, switch,
                            request_switch) -> None:
-    """Spell the reasoning effort as Inkling's template takes it, in
-    ``merged``. The template reads only ``reasoning_effort``, and off is
-    effort "none". From strongest: the request's own template kwargs, the
-    request's effort, the request's thinking switch, then the profile's
-    effort and its switch. ``switch`` is the resolved thinking switch, or
-    None. A value the template would refuse is a 400."""
-    from gmlx.tui.reasoning import inkling_effort, normalize_template_kwargs
+    """Spell the reasoning effort as an effort-dialect template takes it
+    (Inkling, Qwen4), in ``merged``. Off is an effort level there, "none"
+    on Inkling and "off" on Qwen4. From strongest: the request's own
+    template kwargs, the request's effort, the request's thinking switch,
+    then the profile's effort and its switch. ``switch`` is the resolved
+    thinking switch, or None. A value the template would refuse is a 400."""
+    from gmlx.tui.reasoning import effort_dialect, normalize_template_kwargs
+
+    spell, off = effort_dialect(template)
 
     req_kw = getattr(request, "chat_template_kwargs", None)
     req_kw = (normalize_template_kwargs(req_kw, template)
@@ -216,19 +222,32 @@ def _inkling_effort_kwargs(args, request, merged, template, *, switch,
     elif getattr(args, "reasoning_effort", None) is not None:
         effort = args.reasoning_effort
     elif switch is False and (request_switch or effort is None):
-        effort = "none"
+        effort = off
     elif switch and request_switch and str(effort).strip().lower() in (
             "none", "off", "disabled", "false", "0"):
         effort = None
     if effort is None:
         merged.pop("reasoning_effort", None)
+        if getattr(args, "reasoning_effort", None) is not None:
+            args.reasoning_effort = None
         return
     try:
-        merged["reasoning_effort"] = inkling_effort(effort)
+        merged["reasoning_effort"] = spell(effort)
     except ValueError as exc:
         from fastapi import HTTPException
 
         raise HTTPException(status_code=400, detail=str(exc)) from None
+
+
+def _switch_follows_effort(args, merged) -> None:
+    """Qwen4's template refuses a thinking switch that disagrees with the
+    effort, so a resolved effort sets the switch: off is thinking off."""
+    effort = merged.get("reasoning_effort")
+    if effort is None:
+        return
+    args.reasoning_effort = effort
+    args.enable_thinking = effort != "off"
+    merged["enable_thinking"] = args.enable_thinking
 
 
 def _template_switch(value) -> bool | None:

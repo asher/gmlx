@@ -223,6 +223,9 @@ ROWS: dict[str, Row] = {
     "fixtures/qwen38_template.jinja": Row(
         "qwen3_5", _THINK, (_ON, WAIT), (_OFF, BARE), BARE, _THINK_SINGLES,
         vlm="qwen3_5"),
+    "fixtures/qwen4_template.jinja": Row(
+        "qwen4_exp", _THINK, (_ON, WAIT), (_OFF, BARE), BARE, _THINK_SINGLES,
+        vlm="qwen4_exp"),
     "fixtures/qwen3_template.jinja": Row(
         "qwen3", _THINK, (_ON, MAYBE), (_OFF, BARE), BARE, _THINK_SINGLES),
     "fixtures/sensenova_loop_template.jinja": Row(

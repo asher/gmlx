@@ -100,6 +100,23 @@ def test_companion_resolver_promotes_and_raises(monkeypatch, model_type):
                                    log=lambda *a: None)
 
 
+def test_a_qwen4_file_with_its_own_head_drafts_with_it(monkeypatch):
+    """Qwen4 GGUFs keep the MTP head in the model file. That head drafts,
+    as in native-head families, even with a companion beside the model;
+    a file without one still needs its companion."""
+    import gmlx.load.discovery as discovery
+
+    monkeypatch.setattr(discovery, "find_mtp_companion",
+                        lambda gguf, arches: "/x/companion.gguf")
+    assert _resolve_companion_drafter(
+        "qwen4_exp", "/x/t.gguf", log=lambda *a: None,
+        native_head=True) is None
+    # Only the families whose files may carry a head skip the search.
+    assert _resolve_companion_drafter(
+        "deepseek_v4", "/x/t.gguf", log=lambda *a: None,
+        native_head=True) == "/x/companion.gguf"
+
+
 def test_companion_resolver_skips_native_head_families(monkeypatch):
     """qwen3_5 has a dflash row in MTP_DRAFTER_ARCHES but must NOT
     auto-promote: its native in-GGUF head wins over a sidecar, so a DFlash2
