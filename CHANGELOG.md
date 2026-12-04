@@ -12,7 +12,8 @@ adhere to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   speculative decoding on its built-in MTP head, and LoRA adapters from
   `gmlx train` or llama.cpp.
 - Qwen4 GGUFs run, MoE and dense, with speculative decoding on the MTP head
-  in the model file and `reasoning_effort` set to `xhigh`, `high`, `low` or `off`.
+  in the model file and `reasoning_effort` at any level the chat template
+  takes (`xhigh`, `high`, `low` or `off` in Qwen's own).
 
 ### Fixed
 

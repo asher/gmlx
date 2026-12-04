@@ -18,6 +18,7 @@ from gmlx.tui.reasoning import (
     map_thinking_controls,
     off_by_budget,
     qwen4_effort,
+    qwen4_levels,
     qwen4_template,
 )
 
@@ -25,6 +26,9 @@ TEMPLATE = (Path(__file__).parents[1] / "fixtures"
             / "qwen4_template.jinja").read_text()
 QWEN35 = (Path(__file__).parents[1] / "fixtures"
           / "qwen35_template.jinja").read_text()
+# A custom template that adds a medium level, as people do for Qwen3.8.
+MEDIUM = TEMPLATE.replace("('xhigh', 'high', 'low', 'off')",
+                          "('xhigh', 'high', 'medium', 'low', 'off')")
 TOOL = {"type": "function", "function": {
     "name": "get_weather", "description": "Weather for a city",
     "parameters": {"type": "object",
@@ -32,10 +36,10 @@ TOOL = {"type": "function", "function": {
                                   "days": {"type": "integer"}}}}}
 
 
-def _render(messages=None, **kwargs):
+def _render(messages=None, template=TEMPLATE, **kwargs):
     out = render_jinja_template(
         [messages or [{"role": "user", "content": "Hi"}]],
-        chat_template=TEMPLATE, add_generation_prompt=True, **kwargs)
+        chat_template=template, add_generation_prompt=True, **kwargs)
     rendered = out[0] if isinstance(out, tuple) else out
     return rendered[0] if isinstance(rendered, list) else rendered
 
@@ -62,14 +66,26 @@ def test_generation_prompt_opens_a_compact_think_block():
     ("none", "off"), ("disabled", "off"), ("false", "off"), ("0", "off"),
 ])
 def test_effort_values_the_template_takes(value, want):
-    assert qwen4_effort(value) == want
+    assert qwen4_effort(value, TEMPLATE) == want
     _render(reasoning_effort=want)
 
 
 @pytest.mark.parametrize("value", ["medium", "minimal", "max", "", 0.5, True])
 def test_effort_values_the_template_refuses(value):
-    with pytest.raises(ValueError):
-        qwen4_effort(value)
+    with pytest.raises(ValueError, match="supported levels: off, low, high, "
+                                         "xhigh"):
+        qwen4_effort(value, TEMPLATE)
+
+
+def test_the_levels_come_from_the_template():
+    """llama.cpp probes the template for its levels: a custom template that
+    adds one gets it, and the stock levels still pass."""
+    assert qwen4_levels(TEMPLATE) == ["off", "low", "high", "xhigh"]
+    assert qwen4_levels(MEDIUM) == ["off", "low", "medium", "high", "xhigh"]
+    assert qwen4_effort("medium", MEDIUM) == "medium"
+    out = map_thinking_controls({}, None, "medium", MEDIUM)
+    assert out == {"reasoning_effort": "medium", "enable_thinking": True}
+    assert "set to medium." in _render(template=MEDIUM, **out)
 
 
 def test_the_template_refuses_a_switch_that_disagrees_with_the_effort():
@@ -140,9 +156,9 @@ def served(monkeypatch):
     monkeypatch.setattr(gen.GenerationArguments, "to_template_kwargs",
                         gen.GenerationArguments.to_template_kwargs)
     cb.install_chat_template_kwargs()
-    proc = SimpleNamespace(chat_template=TEMPLATE)
 
-    def run(profile=None, **body):
+    def run(profile=None, template=TEMPLATE, **body):
+        proc = SimpleNamespace(chat_template=template)
         spec = SimpleNamespace(sampling={}, **{
             "chat_template_kwargs": None, "thinking": None,
             "reasoning_effort": None, **(profile or {})})
@@ -210,6 +226,13 @@ def test_serve_refuses_an_effort_the_template_would_refuse(served):
     with pytest.raises(HTTPException) as err:
         served(reasoning_effort="medium")
     assert err.value.status_code == 400
+    assert "supported levels: off, low, high, xhigh" in err.value.detail
+
+
+def test_serve_takes_a_level_a_custom_template_adds(served):
+    out = served(template=MEDIUM, reasoning_effort="medium")
+    assert out == {"reasoning_effort": "medium", "enable_thinking": True}
+    _render(template=MEDIUM, **out)
 
 
 def test_tool_results_are_their_own_turn():

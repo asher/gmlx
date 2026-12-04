@@ -37,6 +37,7 @@ takes an injectable ``write`` sink and ``clock``.
 
 from __future__ import annotations
 
+import functools
 import os
 import re
 import sys
@@ -817,9 +818,11 @@ def inkling_effort(value):
     return number
 
 
-# Qwen4's chat template grades reasoning as these levels and raises on any
-# other, and on effort off beside enable_thinking true.
-_QWEN4_EFFORTS = ("off", "low", "high", "xhigh")
+# The levels llama.cpp's capability probe tries (common/jinja/caps.cpp),
+# with Qwen4's off first. Qwen4's own template takes off, low, high and
+# xhigh and raises on any other; a custom one may take more.
+_EFFORT_CANDIDATES = ("off", "minimal", "low", "medium", "high", "xhigh",
+                      "max")
 
 
 def qwen4_template(template) -> bool:
@@ -829,16 +832,40 @@ def qwen4_template(template) -> bool:
             and "<think>" in template)
 
 
-def qwen4_effort(value) -> str:
-    """``value`` as Qwen4's template takes it. ValueError for a value the
+@functools.lru_cache(maxsize=64)
+def _qwen4_takes(template: str, effort: str) -> bool:
+    """Whether ``template`` renders a user turn at ``effort``, with the
+    thinking switch the effort implies, without raising."""
+    from transformers.utils.chat_template_utils import render_jinja_template
+
+    try:
+        render_jinja_template(
+            [[{"role": "user", "content": "x"}]], chat_template=template,
+            add_generation_prompt=True, reasoning_effort=effort,
+            enable_thinking=effort != "off")
+    except Exception:  # noqa: BLE001
+        return False
+    return True
+
+
+def qwen4_levels(template: str) -> list[str]:
+    """The reasoning effort levels a Qwen4-style template takes, of
+    :data:`_EFFORT_CANDIDATES`."""
+    return [e for e in _EFFORT_CANDIDATES if _qwen4_takes(template, e)]
+
+
+def qwen4_effort(value, template: str) -> str:
+    """``value`` as a Qwen4-style template takes it: a level the template
+    renders, with every off spelling as "off". ValueError for a value the
     template would refuse."""
-    text = value.strip().lower() if isinstance(value, str) else None
+    text = value.strip().lower() if isinstance(value, str) else ""
     if text in _OFF_EFFORTS:
         return "off"
-    if text in _QWEN4_EFFORTS:
+    if text and _qwen4_takes(template, text):
         return text
-    raise ValueError(f"reasoning_effort {value!r} is not one of "
-                     f"{', '.join(_QWEN4_EFFORTS)}")
+    raise ValueError(f"reasoning_effort {value!r} is not supported by the "
+                     f"chat template, supported levels: "
+                     f"{', '.join(qwen4_levels(template))}")
 
 
 def effort_dialect(template):
@@ -848,7 +875,7 @@ def effort_dialect(template):
     if inkling_template(template):
         return inkling_effort, "none"
     if qwen4_template(template):
-        return qwen4_effort, "off"
+        return functools.partial(qwen4_effort, template=template), "off"
     return None
 
 
@@ -968,6 +995,6 @@ def _qwen4_consistent(out: dict, template: str) -> dict:
     """``out`` with Qwen4's switch following its effort, which the template
     requires: effort off is thinking off, any other level thinking on."""
     effort = out.get("reasoning_effort")
-    if qwen4_template(template) and effort in _QWEN4_EFFORTS:
+    if qwen4_template(template) and isinstance(effort, str) and effort:
         out["enable_thinking"] = effort != "off"
     return out
