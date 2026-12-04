@@ -910,6 +910,38 @@ def test_requests_that_arrive_together_prefill_one_at_a_time(monkeypatch):
     assert together == alone and widest == len(prompts)
 
 
+def test_two_requests_together_prefill_alone_then_decode_as_two(monkeypatch):
+    # The indexer layers refuse a prompt batch's cache, so each request
+    # prefills as a batch of one row, and the two rows then decode as one
+    # batch of 2. The model answers the cache probe once: a later
+    # generator does not build its caches again.
+    import importlib
+
+    from gmlx.models.vlm_text_only import TextOnlyModel
+
+    ar = importlib.import_module("gmlx._vendor.mlx_vlm.generate.ar")
+    _install_serve(monkeypatch)
+    monkeypatch.setenv("GMLX_DECODE_BATCH", "16")
+    lm = TextOnlyModel(_model()).language_model
+    widths = []
+    build = ar.BatchGenerator._build_mixed_prompt_batch
+
+    def spy(self, sequences):
+        widths.append(len(sequences))
+        return build(self, sequences)
+    monkeypatch.setattr(ar.BatchGenerator, "_build_mixed_prompt_batch", spy)
+    makes = []
+    make = lm.make_cache
+    monkeypatch.setattr(lm, "make_cache",
+                        lambda *a, **k: makes.append(1) or make(*a, **k))
+    prompts = [_PROMPTS[0], _PROMPTS[2]]
+    _, widest = _requests(lm, prompts, 6, join_at=0)
+    assert widths == [1, 1] and widest == 2
+    probes = len(makes)
+    _serve_generator(lm, 6).close()
+    assert len(makes) == probes
+
+
 def test_a_batched_request_decodes_as_it_does_alone(monkeypatch):
     # The same at the loader's types, by log-probability: on the GPU, where
     # the serve's stream runs whatever the default device, with bf16
