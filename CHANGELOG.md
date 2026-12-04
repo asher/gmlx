@@ -11,9 +11,13 @@ adhere to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - SenseNova-Loop-9B GGUFs run, with image input through its mmproj,
   speculative decoding on its built-in MTP head, and LoRA adapters from
   `gmlx train` or llama.cpp.
+- Qwen4 GGUFs run, MoE and dense, with speculative decoding on the MTP head
+  in the model file and `reasoning_effort` set to `xhigh`, `high`, `low` or `off`.
 
 ### Fixed
 
+- Inkling 2 tokenizes as llama.cpp does, which now skips the merges for a
+  word that is a whole vocab entry.
 - Qwen3.5, Qwen3.6 and Qwen3.8-Flash-Next GGUFs from newer llama.cpp
   converters, which merge `attn_qkv_gate` and `ssm_beta_alpha`, now load and
   take LoRA adapters, including ones on the merged tensors.
