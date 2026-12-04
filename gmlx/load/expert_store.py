@@ -2,8 +2,9 @@
 
 A full store is the default for the model types in _DEFAULT_FULL (Flash-Next)
 and off for every other model, Qwen4 files of the same arch included, whose
-expert weights stay the GGUF's own bytes, mapped zero copy. GMLX_MOE_EXPERT_STORE=0 keeps the mapped bytes for
-every model. With a store, the routed experts of each fused
+expert weights stay the GGUF's own bytes, mapped zero copy.
+GMLX_MOE_EXPERT_STORE=0 keeps the mapped bytes for every model. With a
+store, the routed experts of each fused
 block are copied once into the layout the kq store kernels read
 (``mlx_kquant.moe_store_pack``: every block field in a plane of its own,
 the 64 output columns of a tile side by side), and the block's gathers run

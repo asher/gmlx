@@ -14,9 +14,9 @@ output row is whole in the wire bytes, so a row slice gives the two original
 tensors exactly. Older files keep the split names and pass through.
 
 The inject rows of a merged ``hc_*_down_inject`` come out as float32, the
-values their wire holds. A split file writes them F32, and the model keeps
-them float32: the inject scales the residual streams, so a float32 inject
-is what runs the streams float32 and the mixer on its two-kernel form.
+values their wire holds, as Flash-Next's split F32 inject rows load: the
+inject scales the residual streams, so a float32 inject is what runs the
+streams float32 and the mixer on its two-kernel form.
 ``GMLX_Q4_HC_INJECT_F32=0`` keeps the wire rows.
 
 Looped layouts. A ``sensenova_loop`` file writes the physical layers before

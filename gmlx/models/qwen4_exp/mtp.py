@@ -71,8 +71,7 @@ MTP_ARCH = "qwen4exp-mtp"
 # round accepted every draft, the count is capped at GMLX_Q4_MTP_STREAK_CAP
 # (0 lifts the cap). An empty ladder drafts the fixed block.
 DRAFT_LADDER_DEFAULT = "0.9:5,0.5:3,0:1"
-# By the target file's tokenizer pre-type: a Qwen4 head rarely lands a
-# third draft.
+# By the target file's tokenizer pre-type: a Qwen4 head drafts two at most.
 DRAFT_LADDER_BY_PRE = {"qwen4": "0.5:2,0:1"}
 STREAK_CAP_DEFAULT = 3
 BLOCK_LADDER = 6

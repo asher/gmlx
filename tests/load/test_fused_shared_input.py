@@ -41,10 +41,11 @@ def test_a_fused_qwen35_file_gives_the_split_file_logits(tmp_path, q8):
 @pytest.mark.parametrize("float_inject", [True, False])
 def test_the_qwen4_inject_rows_split_off_as_float32(monkeypatch, float_inject):
     # qwen4exp: [hc_attn_down | hc_attn_inject], inject rows = streams. The
-    # inject rows load as the float32 values of their wire, the dtype a
-    # split file writes them in; GMLX_Q4_HC_INJECT_F32=0 keeps the wire.
+    # inject rows load as the float32 values of their wire;
+    # GMLX_Q4_HC_INJECT_F32=0 keeps the wire.
     import mlx_kquant as kq
 
+    monkeypatch.delenv("GMLX_Q4_HC_INJECT_F32", raising=False)
     if not float_inject:
         monkeypatch.setenv("GMLX_Q4_HC_INJECT_F32", "0")
     streams, rank, width = 4, 8, 64
@@ -75,3 +76,23 @@ def test_the_qwen4_inject_rows_split_off_as_float32(monkeypatch, float_inject):
     assert shapes == {"blk.3.hc_attn_down.weight": [width, rank],
                       "blk.3.hc_attn_inject.weight": [width, streams]}
     assert name not in arrays and "blk.3.hc_attn_down_inject.scales" not in arrays
+
+
+def test_a_bf16_merged_inject_loads_as_float32(monkeypatch):
+    # A BF16 file keeps its down rows bf16 and gets float32 inject rows.
+    monkeypatch.delenv("GMLX_Q4_HC_INJECT_F32", raising=False)
+    streams, rank, width = 4, 8, 64
+    mx.random.seed(5)
+    merged = mx.random.normal((rank + streams, width)).astype(mx.bfloat16)
+    name = "blk.3.hc_ffn_down_inject.weight"
+    arrays, codec = {name: merged}, {}
+    shapes = {name: [width, rank + streams]}
+    meta = {"qwen4exp.hyper_connection.count": streams}
+
+    assert split_shared_input(arrays, codec, meta, shapes, "qwen4exp") == 1
+    down = arrays["blk.3.hc_ffn_down.weight"]
+    inject = arrays["blk.3.hc_ffn_inject.weight"]
+    assert down.dtype == mx.bfloat16 and mx.array_equal(down, merged[:rank])
+    assert inject.dtype == mx.float32
+    assert mx.array_equal(inject, merged[rank:].astype(mx.float32))
+    assert codec == {}

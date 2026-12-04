@@ -281,6 +281,18 @@ def test_draft_ladder_sets_the_round_length(monkeypatch):
     assert drafter._seed_conf is not None
 
 
+def test_a_qwen4_head_takes_the_two_draft_ladder(monkeypatch):
+    from gmlx.models.qwen4_exp import mtp
+
+    monkeypatch.delenv("GMLX_Q4_MTP_LADDER", raising=False)
+    flash = Qwen4ExpMTPDrafter(Qwen4ExpMTPConfig(text=_args()))
+    qwen4 = Qwen4ExpMTPDrafter(
+        Qwen4ExpMTPConfig(text=_args(tokenizer_pre="qwen4")))
+    assert flash._ladder == mtp.draft_ladder() == (
+        (0.9, 5), (0.5, 3), (0.0, 1))
+    assert qwen4._ladder == ((0.5, 2), (0.0, 1))
+
+
 def test_default_block_follows_the_ladder(monkeypatch):
     from gmlx.models.qwen4_exp import mtp
 
