@@ -1,9 +1,8 @@
 """Decode-time checkpoints at the predicted LCP + ckpt-tier byte budgets.
 
 CPU-only unit tests. The tick clones recurrent states (and rotating
-windows, at block-aligned positions) into a two-slot ring while the
-predicted next-turn render still replays the sequence so far; retirement
-assembles a checkpoint from the newest snapshot at or below the actual
+windows) into a two-slot ring while the predicted next-turn render still
+replays the sequence so far; retirement assembles a checkpoint from the newest snapshot at or below the actual
 LCP (plain KV truncates, everything else comes from the snapshot).
 Boundaries anchor to the prompt end on the chunk grid.
 """
@@ -81,29 +80,53 @@ def test_tick_retokenization_margin(monkeypatch):
         "snap_frozen")
 
 
-def test_tick_grid_alignment_for_rotating(monkeypatch):
-    from test_ckpt_tier import make_swa_cache
+def test_tick_snapshots_rotating_off_grid_below_the_window(monkeypatch):
+    """A rotating snapshot stores at any p, below the wrap with a rot
+    tail, so the tick takes the first position at or past its boundary,
+    off the block grid as well, and retirement restores from it every
+    layer of the live row bit for bit."""
+    from gmlx.spec import ckpt
+    from test_ckpt_tier import make_ink_cache
 
     monkeypatch.setenv("GMLX_APC_DECODE_CKPT", "32")
-    stash = _stash(list(range(40)), snap_grid=16, snap_align=16)
+    man = APCManager(num_blocks=64, block_size=16)
+    w = 128
+    stash = _stash(list(range(40)))
+    stash.update(ckpt._snap_fields(
+        SimpleNamespace(prompt_cache=make_ink_cache(40, w),
+                        prefill_step_size=16), man))
     monkeypatch.setattr(retire_key, "next_turn_lcp",
                         lambda ctx, seq, gen, **kw: 10_000)
     # First boundary: 40 + 32 snapped up the 16-token grid = 80.
-    decode_ckpt_tick(stash, make_swa_cache(48), list(range(9000, 9008)))
+    decode_ckpt_tick(stash, make_ink_cache(48, w), list(range(9000, 9008)))
     assert "snaps" not in stash and stash["snap_next"] == 80
-    # Past the boundary but off the block grid: a rotating clone would be
-    # unusable, so the tick waits.
-    decode_ckpt_tick(stash, make_swa_cache(85), list(range(9000, 9045)))
-    assert "snaps" not in stash
-    # First aligned position at or past the boundary snapshots, cloning
-    # the rotating windows alongside (nothing else here is cloneable).
-    cache = make_swa_cache(96)
-    decode_ckpt_tick(stash, cache, list(range(9000, 9056)))
+    # Past the boundary, off the block grid and below the window.
+    cache = make_ink_cache(85, w, seed=3)
+    gen = list(range(9000, 9045))
+    decode_ckpt_tick(stash, cache, gen)
     (p, states), = stash["snaps"]
-    assert p == 96 and len(states) == 3
-    for s in states:
-        assert int(s.offset) == 96 and hasattr(s, "max_size")
+    assert p == 85 and len(states) == 6
     assert stash["snap_next"] == 128
+    seq = list(range(40)) + gen + [7, 8]
+    assert retirement_store(man, "ckpt", seq, cache, max_len=85,
+                            decode_snaps=stash["snaps"],
+                            layout=stash["layout"]) == 85
+    warm, got = ckpt_lookup(man, seq[:85] + [1], extra_hash=0)
+    assert got == 85
+    for wc, o in zip(warm, cache):
+        if hasattr(o, "max_size"):
+            ko, vo, mo = cs.rotating_canonical_window(o)
+            kw, vw, mw = cs.rotating_canonical_window(wc)
+            assert mo == mw == (0, w, 85, 85)
+            assert mx.array_equal(ko, kw).item()
+            assert mx.array_equal(vo, vw).item()
+        elif hasattr(o, "keys"):
+            assert int(wc.offset) == 85
+            assert mx.array_equal(wc.keys[..., :85, :],
+                                  o.keys[..., :85, :]).item()
+        else:
+            for a, b in zip(o.cache, wc.cache):
+                assert mx.array_equal(a, b).item()
 
 
 def test_tick_failure_disables_ring(monkeypatch):

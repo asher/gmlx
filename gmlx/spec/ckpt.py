@@ -1095,10 +1095,7 @@ def _snap_fields(batch, manager) -> dict:
     but only while one grid unit fits inside the snapshot interval; a
     serve-sized step (2048) would otherwise push the first snapshot far
     past prompt end + interval, so it falls back to the block size (the
-    off-grid restore is the scoped-benign case). ``snap_align`` is the
-    block alignment a rotating window store requires below the window;
-    ``snap_offgrid_min`` (= W) is where the store gate stops caring --
-    a wrapped window is whole blocks at any p. ``layout`` is the signature
+    off-grid restore is the scoped-benign case). ``layout`` is the signature
     the request's lookup signed with, which its retirement must match to
     be of any use (``snapshot._ckpt_retirement``); None when the live
     cache had no supported signature, which checks nothing.
@@ -1112,17 +1109,10 @@ def _snap_fields(batch, manager) -> dict:
     grid = math.lcm(step, bs) if step > 0 else bs
     if grid > env_int("GMLX_APC_DECODE_CKPT", _DECODE_CKPT_DEFAULT):
         grid = bs
-    rot_w = 0
-    for t in tags:
-        if t.startswith("rot"):
-            rot_w = int(t.split(":")[1])
-            break
     return {
         "layout": tags if tags and tags != _LAYOUT_UNSUPPORTED else None,
         "snap_ok": bool(tags),
         "snap_grid": grid,
-        "snap_align": bs if rot_w else 1,
-        "snap_offgrid_min": rot_w,
     }
 
 

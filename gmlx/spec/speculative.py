@@ -3191,8 +3191,9 @@ def _ckpt_post_prefill(model, prompt_cache: list, retire_ctx: dict) -> None:
     recurrent-state sidecar) lands on the gap before the second token, the
     same place the drafter prefill already sits. This is the key a
     continuation turn hits when no retirement happened. A rotating layer
-    below its window stores the block-grid prefix (grid_truncate), since
-    the retirement store cannot snapshot the buffered rotating caches the
+    below its window stores the block-grid prefix (grid_truncate), or
+    with recurrent state the whole prompt with a rot tail, since the
+    retirement store cannot snapshot the buffered rotating caches the
     rounds leave behind. Best-effort; never raises.
     """
     try:
