@@ -9,6 +9,7 @@ between recorded layers.
 """
 from __future__ import annotations
 
+import dataclasses
 import gc
 import sys
 import threading
@@ -59,9 +60,9 @@ def _args() -> ModelArgs:
     )
 
 
-def _model() -> Model:
+def _model(**args) -> Model:
     mx.random.seed(7)
-    model = Model(_args())
+    model = Model(dataclasses.replace(_args(), **args))
     params = dict(tree_flatten(model.parameters()))
     model.load_weights([(k, mx.random.normal(v.shape, scale=0.5).astype(
         v.dtype)) for k, v in params.items()])
@@ -167,6 +168,91 @@ def test_recorded_steps_give_the_plain_bits(recs, rows):
         if p is not None:
             np.testing.assert_array_equal(p, g)
     for p, g in zip(plain[3], got[3]):
+        np.testing.assert_array_equal(p, g)
+
+
+# The released file's codecs: the routed experts q6_k; every other
+# projection in a layer q8_0 but the indexer's weights and pool, which stay
+# fp32. q6_k needs 256 columns, so the experts' widths are 256 here.
+_KQ_ARGS = dict(moe_latent_size=256, moe_intermediate_size=256,
+                intermediate_size=64)
+_KQ_FP = ("indexer.weights_proj", "indexer.pool_value", "indexer.pool_gate")
+
+
+def _kquant(model) -> dict:
+    """The layers' projections as a loaded K-quant file gives them: the
+    loader's K-quant install, then its installs that walk the model (the
+    fused expert classes among them), then the wire bytes loaded. The
+    experts and the attention heads go through kq's gathers, the rest
+    through its matmuls."""
+    import mlx_kquant as kq
+
+    from gmlx.load.invariant_linear import install_batch_invariant_linears
+    from gmlx.load.modules import (install_fused_moe_glu,
+                                   install_hyv3_shexp_fold,
+                                   install_kquant_modules,
+                                   install_switch_glu_block_routing)
+    from gmlx.upstream.occupancy_fuse import install_occupancy_fuse
+    from gmlx.upstream.qkv_fuse import install_fused_qkv
+
+    old = {p: m for p, m in tree_flatten(
+        model.leaf_modules(), is_leaf=nn.Module.is_module)
+        if p.startswith("model.layers.") and not p.endswith(_KQ_FP)
+        and isinstance(m, (nn.Linear, MultiLinear, SwitchLinear))}
+    meta = {f"{p}.weight": "q6_k" if isinstance(m, SwitchLinear) else "q8_0"
+            for p, m in old.items()}
+    assert install_kquant_modules(
+        model, meta, act_dtype=mx.bfloat16) == len(old)
+    for install in (install_fused_moe_glu, install_switch_glu_block_routing,
+                    install_batch_invariant_linears, install_hyv3_shexp_fold,
+                    install_fused_qkv, install_occupancy_fuse):
+        install(model)
+    # The experts mix their scores in kq's down gather, as served.
+    assert all(getattr(layer.mlp.switch_mlp, "_kq_mix_scores", False)
+               for layer in model.model.layers[1:])
+    weights = []
+    for p, m in old.items():
+        w = m.weight
+        wire = kq.quantize(w.astype(mx.float32).reshape(-1, w.shape[-1]),
+                           meta[f"{p}.weight"])
+        wire = wire[0] if isinstance(wire, (list, tuple)) else wire
+        weights.append((f"{p}.weight", wire.reshape(*w.shape[:-1], -1)))
+        weights += [(f"{p}.{k}", v) for k, v in m.items()
+                    if k != "weight" and isinstance(v, mx.array)]
+    model.load_weights(weights, strict=False)
+    params = dict(tree_flatten(model.parameters()))
+    for k, v in weights:
+        assert params[k] is v, k
+    mx.eval(model.parameters())
+    return meta
+
+
+@pytest.mark.parametrize("direct", [True, False], ids=["direct", "any"])
+@pytest.mark.parametrize("rows", [1, 3])
+def test_records_of_a_k_quant_stack_replay(recs, monkeypatch, rows, direct):
+    """The layers K-quant with the released file's codecs, so the segments
+    hold kq's gathers and matmuls, not the bf16 stack's. ``direct`` is the
+    served setting: a record kq will not replay as Metal calls is built
+    plain, so one primitive off kq's direct list leaves its segments built
+    and none replayed. The other tests record on any kq and check the bits
+    only, which this one does too."""
+    monkeypatch.setattr(records, "DIRECT_ONLY", [direct])
+    model = _model(**_KQ_ARGS)
+    meta = _kquant(model)
+    assert {"q6_k", "q8_0"} == set(meta.values())
+    ids = _ids(9, 20 + 6 * rows)
+    recs.on(False)
+    plain = _decode(model, ids, 20, rows)
+    recs.on(True)
+    got = _decode(model, ids, 20, rows)
+    st = recs.stats(model.model)
+    assert st["recorded"] > 0 and st["built"] == 0, st
+    assert st["replayed"] >= 4 * st["recorded"], st
+    if direct:
+        assert st["refused"] == {}, st
+        assert st["states"] == {"replay": st["records"]}, st
+    assert plain[1] == got[1]
+    for p, g in zip(plain[0] + plain[3], got[0] + got[3]):
         np.testing.assert_array_equal(p, g)
 
 
