@@ -176,6 +176,13 @@ class HyV4FlashSpecHooks:
     def speculative_argmax_from_hidden(self, hidden: mx.array) -> mx.array:
         return mx.argmax(self._head(hidden), axis=-1)
 
+    def speculative_head_start(self, verify_input: mx.array,
+                               prompt_cache) -> bool:
+        """Builds the top and the first layer's front of the verify of
+        ``verify_input`` now (``HyV4FlashModel.head_start``): the verify of
+        that array takes them up. False where it would not."""
+        return self.model.head_start(verify_input, prompt_cache)
+
     def speculative_verify_hidden(self, verify_input: mx.array, prompt_cache):
         """The verify forward, with what a rollback needs: the rotating
         undo stash armed, and the engram history and the image position

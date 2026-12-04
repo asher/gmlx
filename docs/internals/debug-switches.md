@@ -85,6 +85,7 @@ is already running does not see a variable you export later.
 | `GMLX_DFLASH_COUNTED_IN_PLACE=0` | A counted draft gathers its ring rows and joins the block, not reading the ring in place within bounds the GPU holds. Rounding differs. |
 | `GMLX_DFLASH_COUNTED_ONE_TAKE=0` | A counted round the in-place layout does not fit gathers the ring rows and joins the block, not one take. Same bits on the GPU. |
 | `GMLX_SPEC_VERIFY_AHEAD=N` | Submit a B=1 verify before the row cut is read: 1 after a whole round, 2 always, 0 never. The default depends on the drafter, as below the table. |
+| `GMLX_SPEC_VERIFY_HEAD_START=<list>` | While a round waits for its row cut, build the verify's input, top and first layer's front at these verify widths (a comma list, or `all`), and take up the cut's own. Hy4-flash only. Off by default. Same bits. |
 | `GMLX_SPEC_VERIFY_PREBUILT=N` | With a counted commit and VERIFY_AHEAD=2: the next verify is built ahead for the N likeliest accept counts; the others are dropped. |
 | `GMLX_SPEC_APC_LONGER=1` | A prompt both prefix cache levels hold restores the longer record; a DFlash request keeps its last hidden rows to seed that turn. |
 | `GMLX_SPEC_PREBUILT_LATE_ROWS=1` | A verify built ahead for a count other than the full accept reads its table rows when it is taken up; `2` holds every build. Same bits. |

@@ -498,6 +498,26 @@ _VERIFY_PREBUILT = env_int("GMLX_SPEC_VERIFY_PREBUILT", 0)
 # reads none. 1: the builds for counts other than the full accept. 2: every
 # build ahead.
 _PREBUILT_LATE_ROWS = env_int("GMLX_SPEC_PREBUILT_LATE_ROWS", 0)
+
+
+def _head_widths(raw: str | None) -> frozenset | None:
+    """GMLX_SPEC_VERIFY_HEAD_START's verify widths: "all" for every width,
+    a comma list for those, unset, empty or 0 for none (None)."""
+    raw = (raw or "").strip().lower()
+    if raw in ("", "0", "none", "off"):
+        return None
+    if raw == "all":
+        return frozenset(range(1, 65))
+    got = frozenset(int(v) for v in raw.replace(" ", "").split(",")
+                    if v.isdigit() and int(v) > 0)
+    return got or None
+
+
+# A verify built after its row cut (the round waited for the draft to read
+# the cut): while the host waits, the verify's input, top and first layer's
+# front are built at each of these widths on a target that offers it
+# (speculative_head_start), and the cut's own is taken up. Same bits.
+_HEAD_START = _head_widths(env_value("GMLX_SPEC_VERIFY_HEAD_START"))
 # Rounds by width and accepted count, for the counts to build ahead.
 _prebuilt_seen: dict = {}
 
@@ -1728,24 +1748,52 @@ def _owned_decode_rounds(
     if not callable(_hold_rows):
         _hold_rows = None
 
+    def _verify_input(drafts: mx.array, first: mx.array | None = None):
+        return mx.concatenate(
+            [mx.array([[b]], dtype=token_dtype) if first is None
+             else first, drafts], axis=1)
+
     def _build_verify(drafts: mx.array, first: mx.array | None = None,
-                      now: bool = False):
+                      now: bool = False,
+                      verify_input: mx.array | None = None):
         """``first`` is the round's bonus as a [1, 1] array not yet read.
         ``now``: the caller submits this verify at once and never drops it
         unevaluated, so its marks may submit it as it is built
-        (GMLX_SPEC_VERIFY_STREAM)."""
+        (GMLX_SPEC_VERIFY_STREAM). ``verify_input``: the input built with
+        its head start (``_head_starts``)."""
         with mx.stream(generation_stream), lora_rows.published([row_uid]), \
                 _verify_marks(), \
                 (_verify_submit.now(stream=_stream) if now
                  else contextlib.nullcontext()):
-            verify_input = mx.concatenate(
-                [mx.array([[b]], dtype=token_dtype) if first is None
-                 else first, drafts], axis=1)
+            if verify_input is None:
+                verify_input = _verify_input(drafts, first)
             return _mtp_verify_target(
                 lm, verify_input, prompt_cache, sampler,
                 sample_target_tokens=(greedy and row_procs is None
                                       and not want_lp),
                 rope_deltas=rope_deltas)
+
+    _head_start = (getattr(lm, "speculative_head_start", None)
+                   if _HEAD_START is not None and _ONE_STREAM else None)
+    if not callable(_head_start):
+        _head_start = None
+
+    def _head_starts(drafts: mx.array) -> dict:
+        """By the drafts a cut may keep: those drafts and the verify input
+        with its head start built (GMLX_SPEC_VERIFY_HEAD_START), at each
+        listed width, while the host waits for the cut. The verify takes
+        up the cut's own; the target drops the rest at its next call."""
+        out = {}
+        n_max = int(drafts.shape[1])
+        with mx.stream(generation_stream), lora_rows.published([row_uid]):
+            for n in range(n_max + 1):
+                if n + 1 not in _HEAD_START:
+                    continue
+                kept = drafts if n >= n_max else drafts[:, :n]
+                verify_input = _verify_input(kept)
+                if _head_start(verify_input, prompt_cache):
+                    out[n] = (kept, verify_input)
+        return out
 
     def _finish_round(delivered: int, width: int | None = None) -> None:
         """Close the final round at ``delivered`` tokens so the target KV and
@@ -1909,6 +1957,8 @@ def _owned_decode_rounds(
             keep_late = None
             # The keep count of a GPU row cut (_gpu_cut).
             row_keep = None
+            # The cut's verify input built with its head start.
+            head_input = None
             if forced is not None:
                 # ^T forced close: commit the known close ids as a fully
                 # accepted round (the drafts ARE the forced ids, the bonus is
@@ -2029,11 +2079,22 @@ def _owned_decode_rounds(
                         cut_snap = _cache_snapshot(prompt_cache)
                     if cut_snap is None:
                         draft_src = draft_tokens
+                        heads = (_head_starts(draft_tokens)
+                                 if _head_start is not None
+                                 and row_keep is None else None)
                         n_cut = drafter.pending_row_cut()
                         _cut_whole = n_cut >= bs - 1
                         _last_cut = n_cut
                         drafter.apply_row_cut(n_cut)
-                        draft_tokens = _cut_drafts(draft_tokens, n_cut)
+                        held_head = heads.get(min(n_cut, bs - 1)) \
+                            if heads else None
+                        if held_head is not None:
+                            draft_tokens, head_input = held_head
+                            if draft_tokens is not draft_src:
+                                mx.async_eval(draft_tokens)
+                        else:
+                            draft_tokens = _cut_drafts(draft_tokens, n_cut)
+                        heads = held_head = None
                         bs = n_cut + 1
                     else:
                         # The verify is built at the predicted width below.
@@ -2062,7 +2123,9 @@ def _owned_decode_rounds(
                     else:
                         verify = _build_verify(
                             draft_tokens,
-                            now=cut_snap is None and snap is None)
+                            now=cut_snap is None and snap is None,
+                            verify_input=head_input)
+                        head_input = None
                     if cut_snap is not None:
                         n_cut = drafter.pending_row_cut()     # waits for the draft
                         _cut_whole = n_cut >= bs - 1

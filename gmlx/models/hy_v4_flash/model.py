@@ -30,7 +30,7 @@ The MTP block past the trunk is dropped here; the drafter loads it.
 import functools
 import os
 from dataclasses import dataclass, field
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, NamedTuple, Optional
 
 import mlx.core as mx
 import mlx.nn as nn
@@ -1608,11 +1608,26 @@ class HyV4FlashAttention(nn.Module):
         latent, k_pe = mx.split(kv, [self.kv_lora_rank], axis=-1)
         return self._attend(q_nope, q_pe, latent, k_pe, mask[:, None])
 
+    def front(self, x: mx.array, offset: int):
+        """``(qr, kv, q_rows)``: what a call of one sequence at cache
+        offset ``offset`` builds before it reads the cache, as ``__call__``
+        builds it, for ``__call__``'s ``front``. None where the call does
+        not take the row kernels."""
+        qr, q_flat, compressed = self.project(x)
+        if not self.rows_ok(q_flat, compressed, offset):
+            return None
+        kv, q_rows = self.rows(q_flat, compressed, offset)
+        return qr, kv, q_rows
+
     def __call__(self, x: mx.array, cache: Optional[Any] = None,
-                 pos=None) -> mx.array:
+                 pos=None, front=None) -> mx.array:
         """``pos`` is the call's rope positions where they are not its
         slots (``positions.RopePositions``). Everything but the rope stays
-        on slots."""
+        on slots. ``front`` is ``self.front``'s for this call, built
+        ahead."""
+        if front is not None:
+            return self.epilogue(
+                self.middle(x, cache, *front, pos=pos), x)
         B, L, _ = x.shape
         qr, q_flat, compressed = self.project(x)
         kv_cache, pool_cache = split_cache(cache)
@@ -1885,11 +1900,16 @@ class HyV4FlashDecoderLayer(nn.Module):
         return self.close(self.body(h, None, cache, pos))
 
     def body(self, h: mx.array, pending, cache: Optional[Any] = None,
-             pos=None):
+             pos=None, first=None):
         """The block up to its last expand, which it hands back unapplied
         as ``(y, streams, post)``. ``pending`` is the layer before's, and
         ``h`` is unused then: each expand runs in the dispatch of the
-        collapse after it."""
+        collapse after it. ``first`` is ``(x, post, front)``, the mix and
+        the attention's front of ``h`` built ahead (``head_start``)."""
+        if first is not None:
+            x, post, front = first
+            return self.tail(
+                self.self_attn(x, cache=cache, pos=pos, front=front), h, post)
         if pending is None:
             x, post = self.attn_hc.pre_norm(h, self.input_layernorm)
         else:
@@ -1912,6 +1932,18 @@ class HyV4FlashDecoderLayer(nn.Module):
         """``norm(head(self.close(pending)))``: the trunk's output, the
         head's mix in the close's dispatches where the kernels apply."""
         return self.ffn_hc.expand_head(*pending, head, norm)
+
+
+class _HeadStart(NamedTuple):
+    """A call's top and layer 0's front, built ahead (``head_start``)."""
+    inputs: mx.array
+    offset: int
+    history: Any
+    new_history: Any
+    rows: Any
+    live: Any
+    h: mx.array
+    first: tuple
 
 
 class HyV4FlashModel(nn.Module):
@@ -1977,6 +2009,14 @@ class HyV4FlashModel(nn.Module):
         id there. An image slot is rotated at its (t, h, w), takes no
         engram write, and is hashed as the pad token by the n-grams of
         the tokens after it, as the reference does."""
+        heads = self.__dict__.pop("_head_starts", None)
+        if (heads and cache is not None and input_embeddings is None
+                and slot_kinds is None):
+            head = next((x for x in heads if x.inputs is inputs), None)
+            out = (self._take_head(head, cache) if head is not None
+                   else None)
+            if out is not None:
+                return out
         have_cache = cache is not None
         if cache is None:
             cache = [None] * len(self.layers)
@@ -2038,12 +2078,80 @@ class HyV4FlashModel(nn.Module):
                 return out
         return self.run_layers(h, cache, pos, rows, live)
 
+    def _head_ok(self, cache, slot) -> bool:
+        """Whether a call of text rows on ``cache`` takes the walk a head
+        start resumes: one sequence, rope on its slots, records off, layer
+        0 with no engram, the engram table in memory and no rows planned
+        ahead."""
+        table = self.engram_embed
+        return not (
+            self.training or _records.enabled()
+            or self.layers[0].engram is not None
+            or "_rows_plan" in self.__dict__
+            or getattr(table, "prefetch", None) is not None
+            or getattr(table, "rows_by_slot", None) is not None
+            or any(isinstance(getattr(split_cache(c)[0], "left_padding",
+                                      None), mx.array)
+                   for c in cache if c is not None)
+            or (rope_positions.active(slot)
+                and not env_bool("GMLX_HY4_IMAGE_POS_1D", False)))
+
+    def head_start(self, inputs: mx.array, cache) -> bool:
+        """Builds the top of a call on ``inputs`` (text rows) and layer
+        0's mix and attention front now, changing no state: the call on
+        this ``inputs`` array takes them up while the cache and the engram
+        history are as they were here, and resumes at layer 0's cache
+        reads. Any call drops the head starts it does not take. False
+        where the call would walk another way."""
+        slot = self._history_slot(cache)
+        kv0, _ = split_cache(cache[0])
+        if kv0 is None or not self._head_ok(cache, slot):
+            return False
+        history = slot[0] if slot is not None else None
+        rows = live = new_history = None
+        if self.engram_hash is not None:
+            row_ids, live, new_history = self.engram_hash(inputs, history)
+            if live is not None:
+                rows = _slot_rows(self.engram_embed, row_ids)
+        h = self.embed_tokens(inputs)
+        h = mx.contiguous(mx.broadcast_to(
+            h[:, :, None, :],
+            (h.shape[0], h.shape[1], self.args.hc_mult, h.shape[2])))
+        layer = self.layers[0]
+        x, post = layer.attn_hc.pre_norm(h, layer.input_layernorm)
+        front = layer.self_attn.front(x, kv0.offset)
+        if front is None:
+            return False
+        self.__dict__.setdefault("_head_starts", []).append(_HeadStart(
+            inputs, kv0.offset, history, new_history, rows, live, h,
+            (x, post, front)))
+        return True
+
+    def _take_head(self, head, cache):
+        """The call's output from ``head`` (``head_start``), or None where
+        the cache or the engram history moved since, or the call would
+        now walk another way."""
+        slot = self._history_slot(cache)
+        kv0, _ = split_cache(cache[0])
+        if (kv0 is None or kv0.offset != head.offset
+                or (slot[0] if slot is not None else None) is not head.history
+                or not self._head_ok(cache, slot)
+                or stamp_rows(cache) is not None):
+            return None
+        if slot is not None and self.engram_hash is not None:
+            slot[0] = head.new_history
+        return self.run_layers(head.h, cache, None, head.rows, head.live,
+                               first=head.first)
+
     def run_layers(self, h, cache, pos, rows, live, start: int = 0,
-                   pending=None, entered: bool = False) -> mx.array:
+                   pending=None, entered: bool = False,
+                   first=None) -> mx.array:
         """The layers from ``start`` and the head's mix. ``pending`` is the
         layer before's unapplied expand, else ``h`` the streams; with
         ``entered``, layer ``start``'s hook and engram already ran on
-        ``h``."""
+        ``h``. ``first`` is layer ``start``'s mix and attention front of
+        ``h``, built ahead; dropped where the hook hands back other
+        streams."""
         prev = self.layers[start - 1] if pending is not None else None
         tap = self.layer_tap
         hook = _VERIFY_LAYER_HOOK
@@ -2055,12 +2163,18 @@ class HyV4FlashModel(nn.Module):
                 if pending is not None:
                     pending = (hook(i, pending[0]),) + tuple(pending[1:])
                 else:
-                    h = hook(i, h)
+                    hooked = hook(i, h)
+                    if hooked is not h:
+                        first = None
+                    h = hooked
             if fresh and layer.engram is not None and live is not None:
                 if pending is not None:
                     h, pending = prev.close(pending), None
                 h = layer.engram(h, rows[layer.engram_slot], live)
-            pending, prev = layer.body(h, pending, layer_cache, pos), layer
+                first = None
+            pending, prev = layer.body(
+                h, pending, layer_cache, pos,
+                first=first if i == start else None), layer
             if tap is not None:
                 tap(i, layer_cache, layer.self_attn)
         if pending is not None:
