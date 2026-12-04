@@ -257,6 +257,19 @@ def test_float32_input_takes_the_fused_experts(t, monkeypatch):
     assert np.abs(g - w).max() <= 2e-2 * np.abs(w).max()
 
 
+@pytest.mark.parametrize("t", [1, 4, 16])
+def test_a_float32_row_and_its_bfloat16_cast_give_the_same_bits(t):
+    """The block computes a float32 input in the dtype it names
+    (kq_f32_act), so a mixer may hand it that row."""
+    block, _ = _block()
+    assert block.kq_f32_act == mx.bfloat16
+    x = _x(t).astype(mx.float32) * 1.001
+    got, want = block(x.astype(mx.bfloat16)), block(x)
+    mx.eval(got, want)
+    assert got.dtype == want.dtype == mx.bfloat16
+    assert mx.array_equal(got, want).item()
+
+
 def test_verify_width_takes_the_fused_block(calls):
     # 11 * K >= 64 is past the default bound, but a qwen4exp verify of up
     # to kq_block_rows rows runs fused.

@@ -38,6 +38,7 @@ import functools
 import importlib
 import math
 import os
+import weakref
 from dataclasses import dataclass, field
 from typing import Any, List, Optional, Union
 
@@ -323,11 +324,19 @@ class HyperConnection(nn.Module):
         a mixer outside a prepared layer never narrows."""
         r = self.__dict__.get("_hcmix_readers")
         if r is None or r[0] != _VERIFY_EPOCH:
-            owner = self.__dict__.get("_hcmix_owner")
+            layer, which = self.__dict__.get("_hcmix_owner", (None, ""))
+            layer = layer() if layer is not None else None
             r = (_VERIFY_EPOCH,
-                 owner is not None and _mixed_row_readers_cast(*owner))
+                 layer is not None and _mixed_row_readers_cast(layer, which))
             self.__dict__["_hcmix_readers"] = r
         return r[1]
+
+    def narrowed(self, h: mx.array, mixed: mx.array) -> bool:
+        """Whether ``mixed`` is this mixer's row for the float32 streams
+        ``h`` written in bfloat16. Only the one op writes such a row: the
+        ops keep float32, and the older kernels run where it does not."""
+        return (h.dtype == mx.float32 and mixed.dtype == mx.bfloat16
+                and self._hcmix_types(h.dtype) is not None)
 
     def _hcfl_ok(self, h_dtype) -> bool:
         """Eligibility of the float-weight fused path: half down, up and
@@ -733,15 +742,20 @@ def _hc_combine(h: mx.array, out: mx.array, inject: mx.array,
 def _conv_state_in(state: mx.array, dtype) -> mx.array:
     """A conv state in the activation dtype of the call it feeds. Decode
     runs the hc residual float32, and a conv state whose input follows it
-    is float32: on the real model the PLE's, and a GDN's where the mixer
-    keeps a float32 mixed row (float GDN projections, a step wider than
-    the kq mixers take, GMLX_Q4_HC_MIX_NARROW=0). A retire record keeps
-    them. A prefill after its restore would concatenate them into its
+    is float32: on the real model the PLE's, and a GDN's after a forward
+    its op chain ran (2 to 8 rows with no verify sink, a step wider than
+    the kq mixers take). A retire record keeps them. A prefill after its restore would concatenate them into its
     bf16 rows and run float32 from there on, where the hc prefill kernels
     decline; the cast keeps it in the dtype a fresh prefill runs. A bf16
     call always runs bf16, and a float32 call (decode, a verify block)
     gets the state the concatenation promoted before."""
     return state if state.dtype == dtype else state.astype(dtype)
+
+
+def _gdn_stream(layer, h: mx.array, mixed: mx.array):
+    """The ``stream_dtype`` of a GDN call on ``mixed``, the row
+    ``layer.hc_attn`` made of ``h``."""
+    return h.dtype if layer.hc_attn.narrowed(h, mixed) else None
 
 
 class GatedDeltaNet(nn.Module):
@@ -877,10 +891,13 @@ class GatedDeltaNet(nn.Module):
         return self.in_proj_b(inputs), self.in_proj_a(inputs), None
 
     def __call__(self, inputs: mx.array, mask: Optional[mx.array] = None,
-                 cache=None, gdn_sink=None) -> mx.array:
+                 cache=None, gdn_sink=None, stream_dtype=None) -> mx.array:
         """``gdn_sink`` (a list) marks the MTP verify forward: every call
         appends the record ``rollback_verify_sink`` needs to rewind this
-        layer's cache to a shorter accepted prefix."""
+        layer's cache to a shorter accepted prefix. ``stream_dtype``: the
+        residual streams' dtype where the mixer narrowed ``inputs`` from
+        it (``_gdn_stream``); the op chain keeps its conv state in it, as
+        it did on the row before the narrowing."""
         B, S, _ = inputs.shape
         if self._fused_decode_ok(B, S, mask, cache):
             import gmlx.upstream.gdn_patches as _gp
@@ -920,9 +937,10 @@ class GatedDeltaNet(nn.Module):
             conv_state = cache[0]
             if conv_state.shape[0] != B:
                 conv_state = None
+        state_dtype = stream_dtype or inputs.dtype
         if conv_state is None:
-            conv_state = mx.zeros((B, n_keep, self.conv_dim), dtype=inputs.dtype)
-        conv_state = _conv_state_in(conv_state, inputs.dtype)
+            conv_state = mx.zeros((B, n_keep, self.conv_dim), dtype=state_dtype)
+        conv_state = _conv_state_in(conv_state, state_dtype)
 
         if mask is not None:
             if mask.shape[0] != B:
@@ -1072,8 +1090,9 @@ def _hc_mix_narrow() -> bool:
     """True when a one-op mixer may write the mixed row of float32 streams
     in bfloat16 (hc_lowrank_mix ``mixed_dtype``). It does where the readers
     of the row cast a float32 one to bfloat16 first
-    (``_mixed_row_readers_cast``): their operands do not change, and only
-    the indexer's block selection past the sparse boundary does.
+    (``_mixed_row_readers_cast``): their operands do not change. The
+    indexer's are let through, so past the sparse boundary a few selected
+    blocks differ.
     ``GMLX_Q4_HC_MIX_NARROW=0`` keeps the float32 row. Records hold the
     mixer they traced: a flip in a live process needs
     ``invalidate_verify_compile()``."""
@@ -1098,7 +1117,8 @@ def _mixed_row_readers_cast(layer, which: str) -> bool:
     projection reads the row as it is: a GDN's float gate heads, a LoRA
     wrapper. The indexer's float projections are let through: its scorer
     reads 16-bit queries and block keys either way, so a bfloat16 row only
-    moves selections near the cut, past the sparse boundary."""
+    moves selections near the cut, past the sparse boundary. A GDN's op
+    chain keeps its conv state in the stream dtype (``_gdn_stream``)."""
     from gmlx.upstream.gdn_patches import _kquant_linear_cls
 
     wire = _kquant_linear_cls()
@@ -3639,7 +3659,8 @@ def _fused_gdn_verify(layer, h, c, gdn_sink):
         kern = not layer.training
         mixed, inject = layer.hc_attn(h)
         out = _hc_combine(h, layer.linear_attn(
-            mixed, mask=None, cache=c, gdn_sink=sink), inject, kern=kern)
+            mixed, mask=None, cache=c, gdn_sink=sink,
+            stream_dtype=_gdn_stream(layer, h, mixed)), inject, kern=kern)
         mixed, inject = layer.hc_ffn(out)
         out = _hc_combine(out, layer.mlp(mixed), inject, kern=kern)
         gdn_sink.extend(sink)
@@ -4367,8 +4388,8 @@ def prepare_runtime(model) -> dict:
     for m in model.modules():
         if isinstance(m, DecoderLayer):
             # The mixers ask their layer which modules read their rows.
-            m.hc_attn.__dict__["_hcmix_owner"] = (m, "attn")
-            m.hc_ffn.__dict__["_hcmix_owner"] = (m, "ffn")
+            m.hc_attn.__dict__["_hcmix_owner"] = (weakref.ref(m), "attn")
+            m.hc_ffn.__dict__["_hcmix_owner"] = (weakref.ref(m), "ffn")
         if isinstance(m, GatedDeltaNet):
             m._fused_decode = fused
             m._fused_verify = fused_verify
@@ -4463,7 +4484,9 @@ class DecoderLayer(nn.Module):
         if prof:
             t0 = _prof_mark("hc", li, (mixed, inject), t0)
         if self.is_linear:
-            out = self.linear_attn(mixed, mask=mask, cache=cache, gdn_sink=gdn_sink)
+            out = self.linear_attn(
+                mixed, mask=mask, cache=cache, gdn_sink=gdn_sink,
+                stream_dtype=_gdn_stream(self, h, mixed))
         else:
             out = self.self_attn(mixed, mask=mask, cache=cache,
                                  positions=positions)
@@ -4584,7 +4607,8 @@ class Qwen4ExpModel(nn.Module):
                     kern = not layer.training
                     mixed, inject = layer.hc_attn(hp)
                     out = _hc_combine(hp, layer.linear_attn(
-                        mixed, mask=None, cache=c, gdn_sink=gdn_sink),
+                        mixed, mask=None, cache=c, gdn_sink=gdn_sink,
+                        stream_dtype=_gdn_stream(layer, hp, mixed)),
                         inject, kern=kern)
                     mixed, inject = layer.hc_ffn(out)
                     out = _hc_combine(out, layer.mlp(mixed), inject,
@@ -4621,8 +4645,9 @@ class Qwen4ExpModel(nn.Module):
                         # The PLE block has run: the rest of the layer.
                         mixed, inject = layer.hc_attn(hp)
                         out = _hc_combine(hp, layer.linear_attn(
-                            mixed, mask=None, cache=c), inject,
-                            kern=not layer.training)
+                            mixed, mask=None, cache=c,
+                            stream_dtype=_gdn_stream(layer, hp, mixed)),
+                            inject, kern=not layer.training)
                         mixed, inject = layer.hc_ffn(out)
                         out = _hc_combine(out, layer.mlp(mixed), inject,
                                           kern=not layer.training)

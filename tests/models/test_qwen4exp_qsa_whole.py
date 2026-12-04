@@ -264,6 +264,8 @@ def test_records_carry_the_narrowed_mixed_row(monkeypatch):
             narrowed.append((h.dtype, out[0].dtype))
         return out
 
+    from gmlx.models.qwen4_exp import verify_bound as vb
+
     monkeypatch.setattr(q4, "_kq_hc_mix", lambda: mix)
     monkeypatch.setattr(q4, "_DECODE_FUSED", False)
     lm, plain = _walk(monkeypatch, "plain", passes=1, tail=16, decode=24,
@@ -272,12 +274,58 @@ def test_records_carry_the_narrowed_mixed_row(monkeypatch):
     assert len(narrowed) == 3 * (len(PASS) + 24), len(narrowed)
     assert set(narrowed) == {(mx.float32, mx.bfloat16)}
     narrowed.clear()
+    calls, real_call = [], vb.call
+
+    def call(handle, ins):
+        calls.append(handle)
+        return real_call(handle, ins)
+
+    monkeypatch.setattr(vb, "call", call)
     monkeypatch.setattr(q4, "_DECODE_FUSED", True)
     lm, whole = _walk(monkeypatch, "whole", passes=1, tail=16, decode=24,
                       quant=True)
     assert narrowed and set(narrowed) == {(mx.float32, mx.bfloat16)}
-    assert _whole(lm)[1] >= 4
+    one_row = {r[0] for layer in lm.model.layers if not layer.is_linear
+               for k, r in vars(layer).get("_verify_fused", (0, {}, []))[1]
+               .items() if isinstance(r, tuple) and r[2] == "whole"
+               and k[1][1] == 1}
+    assert _whole(lm)[1] >= 4 and sum(h in one_row for h in calls) >= 4
     _equal(plain, whole)
+
+
+@pytest.mark.parametrize("rows", [1, 2, 4, 8])
+def test_a_short_forward_keeps_its_bits_with_the_row_narrowed(monkeypatch,
+                                                              rows):
+    # A forward of 2 to 8 rows with no verify sink runs the GDN's op
+    # chain, which keeps its conv state in the stream dtype: the narrowed
+    # row changes neither its logits nor those of the steps after it.
+    if q4._kq_hc_mix() is None or not q4._hc_mix_narrow():
+        pytest.skip("needs a kq one-op mixer that takes mixed_dtype")
+    monkeypatch.setattr(q4, "_VERIFY_FUSED", False)
+    kq.env_cache(False)
+
+    def run(lever):
+        monkeypatch.setenv("GMLX_Q4_HC_MIX_NARROW", lever)
+        lm, args = _lm(mx.bfloat16, quant=True)
+        mx.random.seed(11)
+        cache = lm.make_cache()
+        mx.eval(lm(mx.random.randint(0, args.vocab_size, (1, 700)),
+                   cache=cache).logits)
+        out = [lm(mx.random.randint(0, args.vocab_size, (1, rows)),
+                  cache=cache).logits]
+        mx.eval(out)
+        conv = [str(c[0].dtype) for la, c in zip(lm.model.layers, cache)
+                if la.is_linear]
+        for _ in range(6):
+            out.append(lm(mx.random.randint(0, args.vocab_size, (1, 1)),
+                          cache=cache).logits)
+            mx.eval(out[-1])
+        return [np.array(o.astype(mx.float32)) for o in out], conv
+
+    wide, wide_conv = run("0")
+    narrow, narrow_conv = run("1")
+    assert narrow_conv == wide_conv
+    _equal(wide, narrow)
 
 
 def test_a_small_tail_folds_often(monkeypatch):
