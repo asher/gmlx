@@ -552,7 +552,11 @@ def test_the_value_router_gives_each_batch_row_its_logits_alone(monkeypatch):
     # The value router is a bf16 Linear fed float32 x: alone, the float32
     # GEMV on that x. Each batch row now gets the same logits. A bf16 x
     # was already exact, since TF32 holds a bf16 value whole.
+    from helpers import tf32_route_or_skip
+
     from gmlx.models.k2_horizon import model as k2
+
+    tf32_route_or_skip()
 
     d = 2048
     ve = ValueExperts(_tiny_args(hidden_size=d, num_value_experts=64,

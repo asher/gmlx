@@ -1012,12 +1012,15 @@ def test_moe_gate_cpu_device_keeps_compiled_select():
     assert bool(mx.isfinite(w).all())
 
 
-@pytest.mark.skipif(not mx.metal.is_available(), reason="TF32 is a GPU path")
 def test_a_decode_batch_row_routes_as_it_does_alone():
     # A decode batch holds one token a row. One GEMM over the rows ran the
     # float32 router at TF32 on an M5, where a row alone runs a float32
     # GEMV, so a row's expert weights moved beside another request.
+    from helpers import tf32_route_or_skip
+
     from gmlx.models.glm5_next.model import Glm5NextMoEGate
+
+    tf32_route_or_skip()
 
     args = _tiny_args(hidden_size=1024, n_routed_experts=64,
                       num_experts_per_tok=8)

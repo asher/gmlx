@@ -186,12 +186,28 @@ def batched_gap(monkeypatch, lm, prompts, n, join_at=3):
             for a, b in zip(alone, both)], widest
 
 
+def tf32_route_or_skip():
+    """Skip unless the default device is the GPU. A batch's float32 GEMM
+    runs at TF32 only there; on the CPU a float32 router parity test
+    passes with or without its fix."""
+    import os
+
+    import mlx.core as mx
+    import pytest
+
+    if (os.environ.get("KQUANT_FORCE_CPU") or not mx.metal.is_available()
+            or mx.default_device() != mx.gpu):
+        pytest.skip("TF32 is a GPU matmul; the CPU passes without the fix")
+
+
 def served_batched_gap(monkeypatch, model, prompts, n, join_at=3):
     """``batched_gap`` on an owned text model in the loader's types,
-    wrapped as the serve wraps it."""
+    wrapped as the serve wraps it. A float32 router parity check: skipped
+    off the GPU (``tf32_route_or_skip``)."""
     from gmlx.models.vlm_text_only import TextOnlyModel
     from gmlx.serve.bridge_vlm import _ensure_text_embedding_probe
 
+    tf32_route_or_skip()
     wrap = TextOnlyModel(production_dtypes(model))
     _ensure_text_embedding_probe(wrap, model)
     return batched_gap(monkeypatch, wrap.language_model, prompts, n, join_at)
@@ -201,9 +217,11 @@ def gate_rows_match_alone(gate, d, rows=(2, 24, 64), seed=0):
     """Give a float32 router ``gate`` (``(inds, weights)`` from ``x``)
     random weights and a selection bias, and check that each of ``rows``
     bf16 rows picks the experts it picks alone, at the weights it gets
-    alone. A batch's float32 GEMM at TF32 moved them about 1e-5."""
+    alone. A batch's float32 GEMM at TF32 moved them about 1e-5. Skipped off the GPU."""
     import mlx.core as mx
     import numpy as np
+
+    tf32_route_or_skip()
 
     rng = np.random.default_rng(seed)
     e = gate.weight.shape[0]

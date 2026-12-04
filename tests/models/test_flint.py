@@ -640,6 +640,8 @@ def test_a_one_row_batch_decodes_as_the_request_alone(monkeypatch, path):
         np.testing.assert_array_equal(_np(batched), _np(alone))
 
 
+@pytest.mark.skipif(mx.default_device() != mx.gpu,
+                    reason="kq's GQA decode is Metal-only")
 @pytest.mark.parametrize("path", ["serve", "filter"])
 def test_a_one_row_batch_step_builds_the_graph_of_the_request_alone(
         tmp_path, path):
