@@ -125,6 +125,14 @@ class Held:
                              and h.ref() is not None)
         self.nbytes = sum(h.nbytes for h in self._hs)
 
+    def __or__(self, other: "Held") -> "Held":
+        """The tables of both reads, each once."""
+        out = object.__new__(Held)
+        out._hs = self._hs + tuple(
+            h for h in other._hs if not any(h is g for g in self._hs))
+        out.nbytes = sum(h.nbytes for h in out._hs)
+        return out
+
     def freed(self) -> int:
         """Bytes of these tables that left memory since the read."""
         return sum(h.nbytes for h in self._hs
@@ -147,12 +155,15 @@ def reclaim_held_tables(need: int) -> int:
     others and does not wait, so two such workers never wait on each
     other. A holder whose worker has never stepped is left alone, and so
     is another worker's that a reclaim asked for already: it is room no
-    more, and counts nothing toward ``need``. Returns the bytes whose
-    drop ran."""
+    more, and counts nothing toward ``need``. A caller still short after
+    its own asks waits on those too, so a ``Held`` read before that ask
+    credits their drop. Returns the bytes whose drop ran on this call's
+    asks."""
     if need <= 0:
         return 0
     me = threading.get_ident()
     picks = []
+    skipped = []
     asked = 0
     with _LOCK:
         holder_worker = any(h.thread == me for h in _HOLDERS.values())
@@ -160,8 +171,10 @@ def reclaim_held_tables(need: int) -> int:
                         key=lambda h: (h.thread != me, h.seq)):
             if asked >= need:
                 break
-            if (h.ref() is None or not h.steps
-                    or (h.asked and h.thread != me)):
+            if h.ref() is None or not h.steps:
+                continue
+            if h.asked and h.thread != me:
+                skipped.append(h)
                 continue
             h.asked = True
             asked += h.nbytes
@@ -176,6 +189,11 @@ def reclaim_held_tables(need: int) -> int:
                              "a step boundary in %.0f s", _WAIT_S)
             elif h.freed:
                 freed += h.nbytes
+    if freed < need and not holder_worker:
+        for h in skipped:
+            if not h.done.wait(_WAIT_S):
+                _log.warning("[tables] a held table's worker did not reach "
+                             "a step boundary in %.0f s", _WAIT_S)
     if freed:
         _log.info("[tables] reclaimed %.1f GB of held tables for %.1f GB",
                   freed / 1e9, need / 1e9)
