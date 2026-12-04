@@ -1898,7 +1898,11 @@ def test_mtp_budget_message_then_end_marker(mtp_model, budget):
         PromptProcessingBatch,
     )
     from gmlx._vendor.mlx_vlm.server.generation import GenerationArguments
-    from gmlx.gen.thinking_budget import budget_message_ids
+    from gmlx.gen.thinking_budget import (
+        _forced_close_ids,
+        answer_steer_ids,
+        budget_message_ids,
+    )
     from gmlx.serve.patches import mtp_thinking
     from gmlx.spec.helpers import _resolve_block_total
 
@@ -1920,8 +1924,16 @@ def test_mtp_budget_message_then_end_marker(mtp_model, budget):
     if hook is None:
         pytest.skip("no thinking markers resolve for this model")
     forced = list(hook.forced_ids)
-    assert forced[:len(budget_message_ids(tokenizer, _BUDGET_MESSAGE))] == list(
-        budget_message_ids(tokenizer, _BUDGET_MESSAGE))
+    message = list(budget_message_ids(tokenizer, _BUDGET_MESSAGE))
+    assert forced[:len(message)] == message
+    # The close leads into the answer with the format's header where it has
+    # one (Inkling's), as the engine builds it.
+    end = list(hook.end_seq)
+    want = _forced_close_ids(tokenizer, budget, end,
+                             answer_steer_ids(tokenizer, hook.start_seq),
+                             message_ids=message)[1]
+    assert forced == want
+    steer = want[len(message) + len(end):]
     seed, prompt_open = hook.count, hook.in_thinking
     carrier = mtp_thinking._HookCarrier()
     carrier._kq_mtp_hook = hook
@@ -1969,5 +1981,4 @@ def test_mtp_budget_message_then_end_marker(mtp_model, budget):
     thought = at - opened + seed
     assert budget <= thought <= budget + block, (thought, block)
     reasoning = tokenizer.decode(out[:at + len(forced)])
-    assert reasoning.endswith(_BUDGET_MESSAGE + tokenizer.decode(
-        list(hook.end_seq)))
+    assert reasoning.endswith(_BUDGET_MESSAGE + tokenizer.decode(end + steer))
