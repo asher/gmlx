@@ -2466,3 +2466,13 @@ def test_a_qwen4_head_in_the_model_file_beats_a_companion(tmp_path, head):
     assert disc._drafter_targets(companion, [(mc, target)]) == (
         [] if head else [mc])
     assert disc._drafter_targets(dflash2, [(mc, target)]) == [mc]
+
+
+@pytest.mark.parametrize("head", [True, False])
+def test_the_cli_reads_a_qwen4_head_off_the_tensors(tmp_path, head):
+    """``gmlx run`` prices and announces the drafter the loader takes: a
+    Qwen4 quant that stripped its head drafts with a companion."""
+    from gmlx.commands.cli import _has_native_mtp_head
+
+    path = _qwen4_file(tmp_path / "Qwen4-35B-A3B-Q4_K_M.gguf", head)
+    assert _has_native_mtp_head(path) is head

@@ -15,7 +15,8 @@ Semantics follow llama.cpp at commit 8e5a58df87ab (MIT):
 ``common/parsers/lfm2.cpp`` and ``common/chat-auto-parser-generator.cpp``,
 with the compact Qwen-Coder think block of 74e7f4465 (Qwen4).
 
-Pure: no tokenizer, no MLX, no server imports.
+No tokenizer, MLX or server imports. ``compact_think`` renders the
+template once through transformers' Jinja renderer, cached per template.
 """
 
 from __future__ import annotations
@@ -204,7 +205,8 @@ def compact_think(template: str) -> bool:
         out = render_jinja_template(
             [[{"role": "user", "content": "x"}]], chat_template=template,
             add_generation_prompt=True, enable_thinking=False)
-    except Exception:  # noqa: BLE001 - the template refused: default layout
+    # A template that refuses to render keeps the default layout.
+    except Exception:  # noqa: BLE001
         return False
     rendered = out[0] if isinstance(out, tuple) else out
     rendered = rendered[0] if isinstance(rendered, list) else rendered

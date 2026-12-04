@@ -2269,9 +2269,9 @@ def _resolve_companion_drafter(model_type: str | None, gguf_path: str, *, log,
 
     For model_types in ``arch_table.MTP_COMPANION_AUTO_MODEL_TYPES`` a
     target whose file carries its own head (``native_head``, read off the
-    tensors; Qwen4 files do) drafts with it, as native-head families do. Otherwise a missing
-    companion raises the family error rather than a misleading
-    no-native-head message.
+    tensors; Qwen4 files do) drafts with it, as native-head families do.
+    Otherwise a missing companion raises the family error rather than a
+    misleading no-native-head message.
     In every other family, a target with no native head takes its NextN
     sidecar or the drafter of a marked sibling repo; else None (drafts come
     from the in-GGUF head, or ``--draft-gguf``). Shared by the text and VLM

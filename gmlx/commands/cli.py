@@ -760,7 +760,18 @@ def _has_native_mtp_head(gguf_path: str) -> bool:
         meta = header_meta(gguf_path)
     except Exception:
         return False
-    return bool(meta and meta.get("kind") == "model" and meta.get("mtp"))
+    if not (meta and meta.get("kind") == "model" and meta.get("mtp")):
+        return False
+    # A Qwen4 quant may strip the head and keep the header key; the loader
+    # then takes a companion, so the tensors decide here too.
+    import gmlx.load.arch_table as arch_table
+    from gmlx.load.config_synth import GGUF_ARCH_TO_MODEL_TYPE
+    from gmlx.load.discovery import carries_nextn_block
+
+    model_type = GGUF_ARCH_TO_MODEL_TYPE.get(meta.get("arch") or "")
+    if model_type in arch_table.IN_FILE_HEAD_MODEL_TYPES:
+        return carries_nextn_block(gguf_path)
+    return True
 
 
 def resolve_speculative(args, gguf_path: str) -> tuple[bool, str]:
