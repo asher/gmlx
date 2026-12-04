@@ -170,10 +170,8 @@ def _should_decline(gen) -> bool:
             return False
         projected, headroom, parts = verdict
         # A holder that took its first step since that read is in the
-        # headroom too: the larger read stands.
-        after = Held()
-        if after.nbytes > tables.nbytes:
-            tables = after
+        # headroom too: the tables of both reads stand.
+        tables = tables | Held()
         # A join over the governed budget takes its shortfall from the
         # prompt cache pool first, also when it fits the working set: the
         # governor would hold every join behind it.
