@@ -1822,22 +1822,54 @@ def _lp_gap(a, b, n, fork=True):
     return worst
 
 
+def _fork_margin(s, p, k):
+    """At the step ``k`` where runs ``s`` and ``p`` part, ``p``'s value of
+    its own token over its value of the token ``s`` emitted, in units of
+    _LP_TOL: within the bound, the two tokens are a near tie in ``p``. A
+    token ``p`` ranks outside its top entries is no tie."""
+    lp, top = p[1][k]
+    return (lp - dict(top).get(s[0][k], -math.inf)) / _LP_TOL
+
+
+def test_a_fork_to_a_token_plain_ranks_third_is_no_near_tie():
+    # Plain's top two at the fork sit 0.2 nats apart. MTP emitting plain's
+    # second token is the near tie a verify block's rounding may break the
+    # other way; MTP emitting plain's third, or a token past plain's top
+    # entries, is not.
+    x, a, b, c, d = 9, 1, 2, 3, 4
+    calm = (-0.001, [(x, -0.001), (a, -8.0), (b, -9.0), (c, -9.5)])
+
+    def run(pick, entry):
+        return [x] * 5 + [pick, x], [calm] * 5 + [entry, calm]
+
+    plain = run(a, (-0.6, [(a, -0.6), (b, -0.8), (c, -3.0), (x, -5.0)]))
+    second = run(b, (-0.5, [(b, -0.5), (a, -0.9), (c, -3.0), (x, -5.0)]))
+    third = run(c, (-0.5, [(c, -0.5), (a, -1.5), (b, -2.0), (x, -5.0)]))
+    outside = run(d, (-0.5, [(d, -0.5), (a, -1.5), (b, -2.0), (x, -5.0)]))
+    k = _first_divergence(third[0], plain[0])
+    assert k == 5
+    assert _fork_margin(second, plain, k) <= 1.0
+    assert _fork_margin(third, plain, k) > 1.0
+    assert _fork_margin(outside, plain, k) == math.inf
+
+
 @pytest.mark.parametrize("rows", [1, 2])
 def test_mtp_logprobs_match_a_plain_run(mtp_model, rows):
     """Every MTP token carries its entry, its top entry is the greedy token
     at the token's own value, and on the shared greedy tokens the values
     match a run without speculation within the row's bound (see _LP_TOL).
     Where the two greedy runs first pick different tokens, both read the
-    same position, so plain's top two there must sit within the bound: a
-    near tie a verify block's rounding may break the other way. Past it
-    the runs decode different texts and are not compared."""
+    same position, so plain's values of the two tokens there must sit
+    within the bound (``_fork_margin``): a near tie a verify block's
+    rounding may break the other way. Past it the runs decode different
+    texts and are not compared."""
     model, drafter, _config, tokenizer = mtp_model
     ids_list = [_build_prompt(tokenizer, 120 + 40 * i) for i in range(rows)]
     spec = _run_lp(model, drafter, tokenizer, ids_list, 24)
     plain = _run_lp(model, None, tokenizer, ids_list, 24)
     alt = _run_lp(model, None, tokenizer, ids_list, 24, step=_LP_ALT_STEP)
     for r, (s, p, q) in enumerate(zip(spec, plain, alt)):
-        (s_toks, s_lps), (p_toks, p_lps) = s, p
+        (s_toks, s_lps), (p_toks, _) = s, p
         assert len(s_toks) == 24
         assert all(lp is not None and len(top) == _LP_K for lp, top in s_lps)
         for toks, lps in (s, p, q):
@@ -1849,13 +1881,12 @@ def test_mtp_logprobs_match_a_plain_run(mtp_model, rows):
         alt_gap = _lp_gap(p, q, n)
         bound = max(1.0, 2 * alt_gap)
         gap = _lp_gap(s, p, n, fork=False)
-        margin = None if k is None else (
-            (p_lps[k][1][0][1] - p_lps[k][1][1][1]) / _LP_TOL)
+        margin = None if k is None else _fork_margin(s, p, k)
         # A divergence: the step, the tokens of MTP, plain and the other
-        # chunk there, and plain's top-2 margin.
+        # chunk there, and plain's margin of its token over MTP's.
         fork = None if k is None else (
             k, s_toks[k], p_toks[k], q[0][k] if k < len(q[0]) else None,
-            round(p_lps[k][1][0][1] - p_lps[k][1][1][1], 4))
+            round(margin * _LP_TOL, 4))
         print(f"[lp] rows={rows} row {r}: {n} steps, gap {gap:.3f}, bound "
               f"{bound:.3f} (x {_LP_TOL} nats or {_LP_PROB_TOL} prob); "
               f"fork {fork}; plain against the {_LP_ALT_STEP} chunk: gap "
@@ -1866,9 +1897,9 @@ def test_mtp_logprobs_match_a_plain_run(mtp_model, rows):
             f"measured ({_LP_ALT_CEIL}): check the plain path first")
         assert gap <= bound, (gap, bound)
         assert margin is None or margin <= bound, (
-            f"MTP and plain pick different tokens at step {k}, where plain's "
-            f"top two sit {margin:.3f} floor units apart: no near tie "
-            f"(bound {bound:.3f})")
+            f"MTP and plain pick different tokens at step {k}, where plain "
+            f"reads its token {margin:.3f} floor units over MTP's: no near "
+            f"tie (bound {bound:.3f})")
 
 
 def _first_divergence(a, b):
