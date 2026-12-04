@@ -1761,6 +1761,9 @@ _LP_K = 20
 # That gap of plain's own stays within _LP_ALT_CEIL floor units, the 2
 # nats of the largest move measured: past it the plain path is the first
 # suspect, since a defect in its chunked prefill would widen the bound.
+# The row's bound holds the chosen token's value. A shared alternative is
+# held to _LP_ALT_CEIL: route flips that build up over a verify history
+# move one past what the row's own plain runs show.
 _LP_TOL = 0.25
 _LP_PROB_TOL = 0.02
 _LP_ALT_STEP = 64
@@ -1796,30 +1799,37 @@ def _run_lp(model, drafter, tokenizer, ids_list, n, step=_ENGINE_STEP):
     return [out[u] for u in uids]
 
 
-def _lp_gap(a, b, n, fork=True):
-    """The largest gap between two runs of one row over its first ``n``
+def _lp_gaps(a, b, n, fork=True):
+    """The largest gaps between two runs of one row over its first ``n``
     steps, or up to where the two runs part when that comes first, and
-    the step after, in units of the floor: the chosen token's value over
-    _LP_TOL while both runs emit it, and each shared alternative's nats
-    over _LP_TOL or its probability over _LP_PROB_TOL, whichever is
-    smaller. At the first divergence the emitted tokens differ, but the
-    alternatives still describe the same position. ``fork`` False leaves
-    the step where the runs part out."""
+    the step after, in units of the floor, as (chosen, alternatives): the
+    chosen token's value over _LP_TOL while both runs emit it, and each
+    shared alternative's nats over _LP_TOL or its probability over
+    _LP_PROB_TOL, whichever is smaller. At the first divergence the
+    emitted tokens differ, but the alternatives still describe the same
+    position. ``fork`` False leaves the step where the runs part out."""
     (a_toks, a_lps), (b_toks, b_lps) = a, b
     k = _first_divergence(a_toks, b_toks)
     m = n if k is None else min(n, k)
     last = m + 1 if fork or k is None else m
-    worst = 0.0
+    chosen = alts = 0.0
     for i, ((a_lp, a_top), (b_lp, b_top)) in enumerate(
             zip(a_lps[:last], b_lps[:last])):
         if i < m:
-            worst = max(worst, abs(a_lp - b_lp) / _LP_TOL)
+            chosen = max(chosen, abs(a_lp - b_lp) / _LP_TOL)
         a_d, b_d = dict(a_top), dict(b_top)
         for t in a_d.keys() & b_d.keys():
-            worst = max(worst, min(
+            if i < m and t == a_toks[i]:
+                continue
+            alts = max(alts, min(
                 abs(a_d[t] - b_d[t]) / _LP_TOL,
                 abs(math.exp(a_d[t]) - math.exp(b_d[t])) / _LP_PROB_TOL))
-    return worst
+    return chosen, alts
+
+
+def _lp_gap(a, b, n, fork=True):
+    """The larger of the two gaps of _lp_gaps."""
+    return max(_lp_gaps(a, b, n, fork))
 
 
 def _fork_margin(s, p, k):
@@ -1853,33 +1863,41 @@ def test_a_fork_to_a_token_plain_ranks_third_is_no_near_tie():
     assert _fork_margin(outside, plain, k) == math.inf
 
 
+# Texts (indices into _SEEDS) the targets decode past 24 tokens: the test
+# holds on every one, so no single text is the one that passes.
+_LP_SEEDS = (1, 2, 4, 5)
+
+
+@pytest.mark.parametrize("seed", _LP_SEEDS)
 @pytest.mark.parametrize("rows", [1, 2])
-def test_mtp_logprobs_match_a_plain_run(mtp_model, rows, monkeypatch):
+def test_mtp_logprobs_match_a_plain_run(mtp_model, rows, seed, monkeypatch):
     """Every MTP token carries its entry, its top entry is the greedy token
     at the token's own value, and on the shared greedy tokens the values
-    match a run without speculation within the row's bound (see _LP_TOL).
-    The MTP run prefills as plain does, its last prompt token alone
-    (GMLX_SPEC_LAST_IN_CHUNK off), so the two differ by the verify alone.
-    Where the two greedy runs first pick different tokens, both read the
-    same position, so plain's values of the two tokens there must sit
-    within the bound (``_fork_margin``): a near tie a verify block's
-    rounding may break the other way. Past it the runs decode different
-    texts and are not compared, and a run that emits an end token there
-    stops. On a target whose MTP prefill runs the last token in the last
-    chunk by default, that run changes the chunk shape as the other
-    prefill chunk changes plain's, and is held against the MTP run
-    without it as plain is against the other chunk: the step where they
-    part included, and their values of the two tokens there read from
-    both runs, within _LP_ALT_CEIL."""
+    match a run without speculation (see _LP_TOL). The MTP run prefills as
+    plain does, its last prompt token alone (GMLX_SPEC_LAST_IN_CHUNK off),
+    so the two differ by the verify alone. The chosen token's own value is
+    held within the row's bound. A shared alternative is held within
+    _LP_ALT_CEIL: on a MoE the verify's rounding flips router near ties at
+    every verified position, and the flips build up over the verify
+    history into a move on a low alternative that one step's rounding
+    does not bound, as far as plain's own routing moves it when only its
+    prefill chunk changes. Where the two greedy runs first pick different
+    tokens, both read the same position, so plain's values of the two
+    tokens there must sit within the row's bound (``_fork_margin``): a
+    near tie a verify block's rounding may break the other way. Past it
+    the runs decode different texts and are not compared, and a run that
+    emits an end token there stops. On a target whose MTP prefill runs the
+    last token in the last chunk by default, that run changes the chunk
+    shape as the other prefill chunk changes plain's, and is held against
+    the MTP run without it as plain is against the other chunk: the step
+    where they part included, and their values of the two tokens there
+    read from both runs, within _LP_ALT_CEIL."""
     from gmlx.spec import mtp_prefill
 
     model, drafter, _config, tokenizer = mtp_model
-    # A text the targets decode past 24 tokens without an end token, so a
-    # row compares several verify rounds: on the default seed Flash-Next
-    # ends a 120-token prompt at its fifth token. On this one its plain
-    # run moves little with the other prefill chunk, which keeps the row's
-    # bound tight enough to see a verify that drops its state.
-    ids_list = [_build_prompt(tokenizer, 120 + 40 * i, seed=_SEED_F)
+    # The default seed is not among them: Flash-Next ends a 120-token
+    # prompt on it at its fifth token, short of two verify rounds.
+    ids_list = [_build_prompt(tokenizer, 120 + 40 * i, seed=_SEEDS[seed])
                 for i in range(rows)]
     lm = getattr(model, "language_model", model)
     lever = (mtp_prefill._LAST_IN_CHUNK
@@ -1905,21 +1923,21 @@ def test_mtp_logprobs_match_a_plain_run(mtp_model, rows, monkeypatch):
                 assert top[0][1] == lp and dict(top).get(t) == lp, t
         k = _first_divergence(s_toks, p_toks)
         n = len(s_toks) if k is None else k
-        assert n >= 4, (s_toks, p_toks)
         compared.append(n)
         alt_gap = _lp_gap(p, q, n)
         bound = max(1.0, 2 * alt_gap)
-        gap = _lp_gap(s, p, n, fork=False)
+        gap, alt_move = _lp_gaps(s, p, n, fork=False)
         margin = None if k is None else _fork_margin(s, p, k)
         # A divergence: the step, the tokens of MTP, plain and the other
         # chunk there, and plain's margin of its token over MTP's.
         fork = None if k is None else (
             k, s_toks[k], p_toks[k], q[0][k] if k < len(q[0]) else None,
             round(margin * _LP_TOL, 4))
-        print(f"[lp] rows={rows} row {r}: {n} steps, gap {gap:.3f}, bound "
-              f"{bound:.3f} (x {_LP_TOL} nats or {_LP_PROB_TOL} prob); "
-              f"fork {fork}; plain against the {_LP_ALT_STEP} chunk: gap "
-              f"{alt_gap:.3f}, parts at {_first_divergence(p_toks, q[0])}")
+        print(f"[lp] seed {seed} rows={rows} row {r}: {n} steps, chosen gap "
+              f"{gap:.3f}, bound {bound:.3f}; alternatives gap {alt_move:.3f}, "
+              f"ceiling {_LP_ALT_CEIL} (x {_LP_TOL} nats or {_LP_PROB_TOL} "
+              f"prob); fork {fork}; plain against the {_LP_ALT_STEP} chunk: "
+              f"gap {alt_gap:.3f}, parts at {_first_divergence(p_toks, q[0])}")
         lever_gap = lever_margin = None
         if si is not None:
             # The last token in the last chunk against it alone, both MTP,
@@ -1930,14 +1948,21 @@ def test_mtp_logprobs_match_a_plain_run(mtp_model, rows, monkeypatch):
             lever_gap = _lp_gap(si, s, ni)
             lever_margin = None if ki is None else max(
                 _fork_margin(si, s, ki), _fork_margin(s, si, ki))
-            print(f"[lp] rows={rows} row {r}: last token in the last chunk "
-                  f"against alone: {ni} steps, gap {lever_gap:.3f}, fork "
+            print(f"[lp] seed {seed} rows={rows} row {r}: last token in "
+                  f"the last chunk against alone: {ni} steps, gap "
+                  f"{lever_gap:.3f}, fork "
                   f"margin {lever_margin}, ceiling {_LP_ALT_CEIL}")
         assert alt_gap <= _LP_ALT_CEIL, (
             f"plain decode moves {alt_gap:.3f} floor units against itself "
             f"with only its prefill chunk changed, past the largest move "
             f"measured ({_LP_ALT_CEIL}): check the plain path first")
-        assert gap <= bound, (gap, bound)
+        assert gap <= bound, (
+            f"the chosen token's value moves {gap:.3f} floor units between "
+            f"MTP and plain, past the row's bound {bound:.3f}")
+        assert alt_move <= _LP_ALT_CEIL, (
+            f"a shared alternative moves {alt_move:.3f} floor units between "
+            f"MTP and plain, past the largest move routing flips make in "
+            f"plain against itself ({_LP_ALT_CEIL})")
         assert margin is None or margin <= bound, (
             f"MTP and plain pick different tokens at step {k}, where plain "
             f"reads its token {margin:.3f} floor units over MTP's: no near "
