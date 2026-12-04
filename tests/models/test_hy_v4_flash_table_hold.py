@@ -122,7 +122,7 @@ def _worker(path, steps, drops):
         if len(steps) == ASKED_AT:
             # Busy: the request has steps to go when the reclaim asks.
             until = time.monotonic() + 20
-            while (all(h.due is None for h in th._HOLDERS.values())
+            while (not any(h.asked for h in th._HOLDERS.values())
                    and time.monotonic() < until):
                 time.sleep(0.005)
         if len(steps) == len(FORCED):

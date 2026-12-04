@@ -167,7 +167,8 @@ def _should_decline(gen) -> bool:
         # A join over the governed budget takes its shortfall from the
         # prompt cache pool first, also when it fits the working set: the
         # governor would hold every join behind it.
-        if _evict_shortfall(gen, cands, projected) or projected <= headroom:
+        if (_evict_shortfall(gen, cands, projected)
+                or _fits_with_tables(projected, headroom)):
             _log_admit(gen, uids, deferred)
             return False
 
@@ -225,6 +226,20 @@ def _price_lone_join(gen) -> None:
             gen, gen._unprocessed_sequences[:len(_candidate_uids(gen))])
     except Exception:
         _log.debug("[admit] lone join projection failed", exc_info=True)
+
+
+def _fits_with_tables(projected: float, headroom: float) -> bool:
+    """Whether a join of ``projected`` fits the ``headroom``, which counts
+    the tables models hold in memory as room: a join that fits only in
+    their room has them dropped first, and one whose drop did not run
+    waits for the next tick."""
+    if projected > headroom:
+        return False
+    from gmlx.stream.table_hold import reclaim_held_tables, reclaimable_bytes
+
+    held = reclaimable_bytes()
+    want = int(projected - (headroom - held))
+    return not held or want <= 0 or reclaim_held_tables(want) >= want
 
 
 def _evict_shortfall(gen, cands, projected: float) -> bool:

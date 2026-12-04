@@ -248,8 +248,10 @@ class GmlxAPCManager(_apc.APCManager):
                 self.memory_reserve_bytes + self._prefill_reserve_bytes
                 + allocation_bytes):
             # The headroom counts the tables held in memory as room: they
-            # are dropped before the prompt cache gives any.
-            reclaim_held_tables(held)
+            # are dropped before the prompt cache gives any. A table asked
+            # for and not dropped yet is room no more.
+            if reclaim_held_tables(held):
+                _invalidate_free_ram()
         self._gmlx_making_room, self._gmlx_headroom_mark = True, None
         try:
             return super()._make_room(allocation_bytes,

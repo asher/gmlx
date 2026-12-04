@@ -1030,7 +1030,12 @@ def preload_gate(weight_bytes: float, model_id: str, *,
     # takes it only once they are dropped.
     held = reclaimable_bytes()
     if held and head is not None and weight_bytes > head - held:
-        reclaim_held_tables(int(weight_bytes - (head - held)))
+        want = int(weight_bytes - (head - held))
+        if reclaim_held_tables(want) < want:
+            _defer(f"model load deferred: {model_id} {what} "
+                   f"{weight_bytes / GB:.1f} GB wait for a lookup table "
+                   "another model holds in memory to be dropped. Retry "
+                   "shortly.", quiet=quiet)
     try:
         _kernel_gate(weight_bytes, model_id, reserved_ram_bytes,
                      ram_floor_bytes, streaming=streaming,

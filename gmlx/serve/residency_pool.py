@@ -165,7 +165,10 @@ class _PoolCore:
                         self._build_lock:
                     released: list = []
                     torn: list = []
-                    self._reclaim_tables(incoming)
+                    with self._lock:
+                        built = cache_key in self._entries
+                    if not built:
+                        self._reclaim_tables(incoming)
                     try:
                         with self._lock:
                             entry = self._entries.get(cache_key)
@@ -320,9 +323,11 @@ class _PoolCore:
         image pipelines go to ``released`` for the caller to release
         outside the build lock."""
         torn: list = []
-        self._reclaim_tables(entry.footprint - self._building)
         try:
             try:
+                # A table not dropped defers the request and unloads the
+                # new model, as a fit that cannot evict does.
+                self._reclaim_tables(entry.footprint - self._building)
                 with self._lock:
                     # The build counts at its new price once, in this hold.
                     self._building = 0
@@ -734,8 +739,11 @@ class _PoolCore:
         if not held or not self._budget:
             return
         need = self._resident_bytes() + held + incoming - self._budget
-        if need > 0:
-            reclaim_held_tables(need)
+        if need > 0 and reclaim_held_tables(need) < min(need, held):
+            # The footprints leave out a table still in memory.
+            _defer(f"model load deferred: {incoming / 1e9:.1f} GB wait for "
+                   "a lookup table another model holds in memory to be "
+                   "dropped. Retry shortly.")
 
     def _over_capacity(self, incoming: int, held: int | None = None,
                        count: int | None = None) -> bool:

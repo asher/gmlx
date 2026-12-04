@@ -242,11 +242,18 @@ class _LoraTurn:
             short = self._shortfall(owner, need, head, self._uploads())
             past = (self._shortfall(owner, need + tables, head,
                                     self._uploads()) if tables else 0)
+        # The figures count the tables chat models hold in memory as room:
+        # the room the turn takes of them is dropped before a cache sheds
+        # or a model is evicted. A table asked for and not dropped is room
+        # no more, and the turn finds its bytes elsewhere.
+        unfreed = 0
         if past > 0:
-            # The figures count the tables chat models hold in memory as
-            # room: the room the turn takes of them is dropped before a
-            # cache sheds or a model is evicted.
-            reclaim_held_tables(past)
+            freed = reclaim_held_tables(past)
+            unfreed = max(0, tables - reclaimable_bytes() - freed)
+            if unfreed:
+                with self._lock:
+                    short = self._shortfall(owner, need + unfreed, head,
+                                            self._uploads())
         if short > 0:
             self._shed_for(owner, short, hold, store)
             if aside and not over and self._has_aside(owner):
@@ -261,7 +268,8 @@ class _LoraTurn:
         try:
             with self._lock:
                 if not over:
-                    self._evict_for_room(need, torn=torn, strict=True,
+                    self._evict_for_room(need + unfreed, torn=torn,
+                                         strict=True,
                                          extra=self._uploads(),
                                          kind=_owner_kind(owner))
                 self._publish()
@@ -273,7 +281,7 @@ class _LoraTurn:
         head = None if over else self._measured_lora_room()
         with self._lock:
             live = self._uploads()
-            if over or self._fits(owner, need, head, live):
+            if over or self._fits(owner, need + unfreed, head, live):
                 self._book(owner, need)
                 self._publish()
                 return None

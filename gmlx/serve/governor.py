@@ -677,7 +677,6 @@ def drop_gone_throttles() -> None:
 
 
 def _arm_throttle(gen, st: _GovState, ws: float, margin: float) -> None:
-    from gmlx.gen.prefill_decay import streamed_tracked_bytes, untracked_weight_bytes
     from gmlx.stream.wired_limit import LIMIT_LOCK
 
     with _HOLDERS_LOCK, LIMIT_LOCK:
@@ -687,12 +686,7 @@ def _arm_throttle(gen, st: _GovState, ws: float, margin: float) -> None:
             # expert bytes sit inside it without occupying working set, so
             # a limit that ignores them would refuse every allocation on
             # an over-RAM streaming model.
-            from gmlx.stream.table_hold import reclaimable_bytes
-
-            # A table held in memory sits inside it as room, as in
-            # headroom_bytes: a reclaim drops it before anything sheds.
-            limit = int(_ceiling_bytes(ws, margin) + untracked_weight_bytes()
-                        + streamed_tracked_bytes() + reclaimable_bytes())
+            limit = _throttle_limit(ws, margin)
             try:
                 st.saved_mem_limit = mx.set_memory_limit(limit)
                 st.throttle_mem_limit = limit
@@ -717,6 +711,39 @@ def _arm_throttle(gen, st: _GovState, ws: float, margin: float) -> None:
                 or st.saved_cache_limit is not None)
         if held and not any(h is st for h in _HOLDERS):
             _HOLDERS.append(st)
+
+
+def _throttle_limit(ws: float, margin: float) -> int:
+    """The throttle's MLX memory limit: the governed ceiling in allocator
+    terms. Allocator-tracked streamed expert bytes sit inside it without
+    occupying working set, and a table held in memory sits inside it as
+    room, as in headroom_bytes."""
+    from gmlx.gen.prefill_decay import streamed_tracked_bytes, untracked_weight_bytes
+    from gmlx.stream.table_hold import reclaimable_bytes
+
+    return int(_ceiling_bytes(ws, margin) + untracked_weight_bytes()
+               + streamed_tracked_bytes() + reclaimable_bytes())
+
+
+def _rearm_throttle(st: _GovState, ws: float, margin: float) -> None:
+    """An armed throttle's limit follows its terms each tick: a held
+    table dropped since the arm leaves the room it stood for."""
+    from gmlx.stream.wired_limit import LIMIT_LOCK
+
+    limit = _throttle_limit(ws, margin)
+    with _HOLDERS_LOCK, LIMIT_LOCK:
+        ours = st.throttle_mem_limit
+        if ours is None or limit == ours:
+            return
+        try:
+            if int(mx.get_memory_limit()) != int(ours):
+                # A later owner set the limit: it stands.
+                return
+            mx.set_memory_limit(limit)
+            st.throttle_mem_limit = limit
+        except Exception:
+            _log.warning("[governor] set_memory_limit failed",
+                         exc_info=True)
 
 
 def _put_back(which: str, saved: int, ours: int) -> bool:
@@ -921,13 +948,15 @@ def _floor_evict_fraction(recl: float, floor: float) -> float:
 
 
 def _evict_registered(fraction: float) -> float:
+    """Evict ``fraction`` of each registered cache, after dropping the
+    tables models hold in memory. The headroom counted those as room
+    already, so the caches give what the caller needs, as on main.
+    Returns the bytes the caches freed."""
     from gmlx.stream.table_hold import reclaim_held_tables, reclaimable_bytes
 
     held = reclaimable_bytes()
     if held:
-        # The tables models hold in memory go first: the caches are
-        # evicted only if the pressure outlasts their drop.
-        return float(reclaim_held_tables(held))
+        reclaim_held_tables(held)
     freed = 0.0
     for name in list(_REG):
         entry = _REG.get(name)
@@ -1166,7 +1195,13 @@ def _governor_tick(gen) -> None:
 
     held = reclaimable_bytes()
     if held and max(0.0, head - held - oneshot) / max(rate, 1.0) <= ky:
-        reclaim_held_tables(held)
+        if reclaim_held_tables(held) < held:
+            # A table asked for and not dropped yet is room no more.
+            head, ws = _headroom_and_ws(margin)
+            if head is None:
+                return
+    if st.throttle_mem_limit is not None:
+        _rearm_throttle(st, ws, margin)
 
     from .memory import admit_reserve_bytes, walk_changed_batch
 

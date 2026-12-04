@@ -2054,6 +2054,10 @@ class ResponseGenerator:
             except Exception:
                 logger.exception("Error closing APC after generation worker shutdown")
             finally:
+                # gmlx: no boundary drops this worker's held tables now.
+                from gmlx.stream.table_hold import worker_exited
+
+                worker_exited()
                 clear_mlx_streams()
 
     def _run_impl(self):

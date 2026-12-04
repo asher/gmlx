@@ -145,7 +145,8 @@ the tables whenever the whole model fits and never gives them up, and
 `disk` always reads them from the file. Hy4-flash holds its engram table
 when the whole model fits without the key, but the table gives way: when
 `serve` needs the memory for another model or the prompt cache, it drops
-the table between two steps and reads it from the file from then on. Each
+the table between two forward passes, before that memory is used, and
+reads it from the file from then on. Each
 load that reads its tables from the file says so:
 
 ```text
