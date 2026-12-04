@@ -819,10 +819,10 @@ def test_a_lora_turn_whose_table_drop_did_not_run_does_not_book_its_room(
 
 def test_a_tick_whose_table_drop_did_not_run_reads_the_band_as_main(
         request, monkeypatch):
-    # The headroom counts a held 10 GB table as room. The memory without
-    # it is yellow: the tick asks for the drop, the worker does not reach
-    # its boundary, and the tick reads its band without the table, as
-    # main does.
+    # The headroom counts a held 63 GB table as room, and reads green with
+    # it. The memory without it is yellow: the tick asks for the drop, the
+    # worker does not reach its boundary, and the tick reads its band
+    # without the table, as main does.
     import gmlx.serve.governor as gov
 
     box = request.getfixturevalue("rig")
@@ -839,7 +839,7 @@ def test_a_tick_whose_table_drop_did_not_run_reads_the_band_as_main(
 
     main = band()
     assert main == gov.YELLOW
-    model, t, stop = _holding_thread(10 * GB)
+    model, t, stop = _holding_thread(TABLE)
     try:
         assert band() == main
     finally:
