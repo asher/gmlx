@@ -7,6 +7,7 @@ tiny synthesized config. No GGUF and no download."""
 from __future__ import annotations
 
 import numpy as np
+import pytest
 
 import mlx.core as mx
 
@@ -62,3 +63,40 @@ def test_a_one_row_batch_takes_the_window_attention_of_the_request_alone(
         assert solo_routes and seen == solo_routes
         np.testing.assert_array_equal(np.array(batched.astype(mx.float32)),
                                       np.array(alone.astype(mx.float32)))
+
+
+@pytest.mark.parametrize("shape, skinny", [
+    ((1, 1, 64), 0), ((1, 64), 0), ((2, 1, 64), 1), ((1, 4, 64), 1),
+    ((20, 1, 64), 1)])
+def test_a_lone_row_mixes_through_the_gemv_and_rows_through_skinny(
+        monkeypatch, shape, skinny):
+    # A lone decode row keeps MLX's float32 GEMV, as a request alone ran
+    # its head and stream mix before batch rows moved to the skinny kernel.
+    import os
+
+    import mlx_kquant as kq
+
+    from gmlx.models.deepseek_v4 import hyper_connection as hc
+
+    if (not mx.metal.is_available() or os.environ.get("KQUANT_FORCE_CPU")
+            or not hasattr(kq, "skinny_matmul")):
+        pytest.skip("the skinny kernel runs on the GPU only")
+    monkeypatch.setattr(hc, "_KQ_SKINNY", {"ok": None})
+    monkeypatch.delenv("GMLX_KQ_SKINNY", raising=False)
+    calls = []
+    real = kq.skinny_matmul
+    monkeypatch.setattr(kq, "skinny_matmul",
+                        lambda *a, **k: calls.append(1) or real(*a, **k))
+    prev = mx.default_device()
+    mx.set_default_device(mx.gpu)
+    try:
+        mx.random.seed(3)
+        z = mx.random.normal(shape)
+        fn = mx.random.normal((4, shape[-1]))
+        got = hc.mix_matmul(z, fn)
+        mx.eval(got)
+        assert len(calls) == skinny
+        if not skinny:
+            assert mx.array_equal(got, z @ fn.T).item()
+    finally:
+        mx.set_default_device(prev)

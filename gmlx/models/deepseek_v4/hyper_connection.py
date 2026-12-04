@@ -1431,11 +1431,12 @@ def mix_matmul(z, fn, training: bool = False):
     rows are few. MLX runs one row as a float32 GEMV and two or more as a
     GEMM, at TF32 on an M5, so a decode batch's row would mix its streams
     other than it does alone. The skinny kernel accumulates in float32 at
-    any row count up to 16 a sequence. It has no backward, so a training
-    step takes the matmul."""
+    any row count up to 16 a sequence, and one row keeps the GEMV. It has
+    no backward, so a training step takes the matmul."""
     rows = z.size // z.shape[-1]
     if (
-        (2 <= rows <= 16 or z.shape[-2] <= 16)
+        rows >= 2
+        and (rows <= 16 or z.shape[-2] <= 16)
         and not training
         and z.shape[-1] % 4 == 0
         and mx.default_device() == mx.gpu
