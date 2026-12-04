@@ -394,6 +394,10 @@ class GmlxAPCManager(_apc.APCManager):
             val = getattr(self.stats, key, None)
             if val is not None:
                 snap[key] = int(val)
+        # Hits a prompt batch dropped because its rows' caches do not merge
+        # into batch caches (ar._apc_hits_dropped): those rows prefill cold.
+        for key in ("hits_dropped", "hit_tokens_dropped"):
+            snap[key] = int(getattr(self.stats, key, 0))
         return snap
 
     def reset_stats(self) -> None:

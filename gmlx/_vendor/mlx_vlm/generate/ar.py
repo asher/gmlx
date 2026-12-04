@@ -965,6 +965,27 @@ def _extend_cache(cache_a, cache_b):
     return extended
 
 
+def _apc_hits_dropped(manager, picks) -> None:
+    """Count, and log at INFO, the APC hits of a prompt batch whose caches
+    did not merge into batch caches: the rows prefill cold instead."""
+    warm = [p for p in picks if p is not None]
+    if not warm:
+        return
+    tokens = sum(int(p.get("prefix_len") or 0) for p in warm)
+    stats = getattr(manager, "stats", None)
+    if stats is not None:
+        with manager.lock:
+            stats.hits_dropped = getattr(stats, "hits_dropped", 0) + len(warm)
+            stats.hit_tokens_dropped = (
+                getattr(stats, "hit_tokens_dropped", 0) + tokens)
+    kinds = sorted({type(c).__name__ for p in warm
+                    for c in (p.get("warm_cache") or ())})
+    logger.info(
+        "APC hit dropped: %d warm row(s) of %d, %d tokens: the caches (%s) "
+        "do not merge into a batch, so the rows prefill cold",
+        len(warm), len(picks), tokens, ", ".join(kinds) or "blocks")
+
+
 def _make_cache(
     model,
     left_padding,
@@ -3206,6 +3227,22 @@ class BatchGenerator:
             **lookup_kwargs,
         )
 
+    def _kq_lone_warm_cache(self, picks) -> Optional[List[Any]]:
+        """The single-row caches of a lone exact hit, for its suffix
+        prefill, where the prompt batch would give a lone fresh request the
+        model's own caches (one row, no KV quantization, no drafter); else
+        None. The lookup handed out a clone, so the batch owns it."""
+        if len(picks) != 1 or picks[0] is None:
+            return None
+        warm = picks[0].get("warm_cache")
+        if (warm is None or picks[0].get("matched_blocks")
+                or self.kv_bits is not None
+                or getattr(self, "draft_model", None) is not None
+                or not hasattr(self.model, "make_cache")
+                or _apc._prompt_cache_is_batch_shaped(warm)):
+            return None
+        return list(warm)
+
     def _build_mixed_prompt_batch(
         self, sequences: List[tuple]
     ) -> Optional["PromptProcessingBatch"]:
@@ -3328,7 +3365,20 @@ class BatchGenerator:
         )
         _quant_cfg = _quant_policy.to_config() if _quant_policy is not None else None
         coordinator = getattr(self, "apc", None)
-        if coordinator is not None:
+        lone = self._kq_lone_warm_cache(picks)
+        if lone is not None:
+            # gmlx: a lone warm request prefills its suffix on the hit's own
+            # single-row clone, as a lone fresh request prefills on the
+            # model's caches: no batch cache to build, and a cache class
+            # that does not merge keeps its hit.
+            if coordinator is not None:
+                coordinator.prepare_prefill(
+                    [len(ids) for ids in full_ids],
+                    prefill_step_size=self.prefill_step_size,
+                    prefix_lengths=prefix_lens,
+                )
+            warm_cache = lone
+        elif coordinator is not None:
             warm_cache, _ = coordinator.merge_rows(
                 picks,
                 prefix_lens,
@@ -3358,6 +3408,9 @@ class BatchGenerator:
                 kv_quant_config=_quant_cfg,
             )
         if warm_cache is None:
+            # gmlx: the rows' caches do not merge into a batch, so the hits
+            # are dropped and every row prefills cold. Count and say so.
+            _apc_hits_dropped(manager, picks)
             return None
 
         apc_meta = [

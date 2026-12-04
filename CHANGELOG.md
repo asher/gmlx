@@ -25,6 +25,10 @@ adhere to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   take LoRA adapters, including ones on the merged tensors.
 - Hy4-flash and GLM-5.3-Flash replies on long prompts after a prompt cache hit
   now match the same request without the cache.
+- Hy4-flash reuses its prompt cache on a repeated prompt or a later chat turn
+  served alone; it prefilled the whole prompt again.
+- A prompt cache hit whose caches cannot join a batch is counted
+  (`hits_dropped` in `/v1/cache/stats`) and logged, not dropped silently.
 - DeepSeek-V4.1 replies decoded beside another request now match the same
   request alone.
 - DeepSeek-V4 requests decoded beside another request now pick the experts

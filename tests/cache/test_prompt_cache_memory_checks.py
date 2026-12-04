@@ -142,11 +142,14 @@ def test_warm_rows_plan_memory_with_their_full_lengths():
     assert restored > 0
     plans = [(list(a[0]), list(k["prefix_lengths"])) for a, k in planned.calls]
     merges = [(list(k["lengths"]), list(a[1])) for a, k in merged.calls]
-    # The rows may share a batch or not; the warm row's batch merges.
-    (lengths, prefixes), = [m for m in merges if len(warm) in m[0]]
+    # The rows may share a batch or not. The warm row's batch plans its
+    # full length before it allocates (merge_rows, or a lone warm row's own
+    # call), and the prompt batch plans the same again after.
+    warm_plans = [p for p in plans if len(warm) in p[0]]
+    assert len(warm_plans) == 2 and warm_plans[0] == warm_plans[1]
+    lengths, prefixes = warm_plans[0]
     assert prefixes[lengths.index(len(warm))] == restored
     assert set(lengths) <= {len(warm), len(cold)}
-    # merge_rows plans before it allocates, the prompt batch after.
     for merge in merges:
         assert plans.count(merge) == 2
 
