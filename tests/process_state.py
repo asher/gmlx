@@ -18,9 +18,12 @@ copied ``apc``, which the APC manager build rebinds to the mach counters
 (the simulated host reports those, the stock read sees the real one),
 the render functions and input builders of the copied mlx-vlm, which
 ``load_vlm_model`` and the serve patches wrap (each test module hands
-these back too, for the module fixtures that load a VLM), the generate
-step functions and engine step methods ``gmlx.serve.cb_phase`` wraps with
-its phase flips, which a CLI run installs for the rest of the process, the limits the
+these back too, for the module fixtures that load a VLM), the phase
+flip layers ``gmlx.serve.cb_phase`` puts on the generate step functions
+and engine step methods, which a CLI run installs for the rest of the
+process (only those layers come off: a layer another installer added
+stays with its class flag, since that installer runs once per process
+and would not wrap again), the limits the
 serve governor saved when it armed its throttle, the cache limit the
 server noted for the prefill decay, the table stream's latch and its
 declared installs, the reading of the memory wired outside the process
@@ -341,23 +344,104 @@ def cb_phase_bindings() -> list:
     return out
 
 
-def put_back_owned(bindings: list) -> list:
-    """put_back for bindings whose owner may be a class: one compares
-    and restores the class's own dict, so an inherited method stays
-    inherited."""
+def _phase_layer(fn, cbp) -> bool:
+    """Whether ``fn`` is a wrapper cb_phase's installs made. A wrapper
+    built with ``functools.wraps`` over one copies its flag, not its
+    code."""
+    code = getattr(fn, "__code__", None)
+    return (code is not None and code.co_filename == cbp.__file__
+            and getattr(fn, "__dict__", {}).get(cbp._FLAG, False))
+
+
+def _repoint(fn, old, new, flag: str, seen: set) -> bool:
+    """Make ``fn`` call ``new`` where it called ``old``: the closure
+    cells and defaults of ``fn``, and of the functions its cells hold,
+    that hold ``old`` now hold ``new``. Its links follow, and a flag of
+    ``old`` that ``functools.wraps`` copied onto it goes."""
+    if id(fn) in seen or not callable(fn):
+        return False
+    seen.add(id(fn))
+    hit = False
+    for cell in getattr(fn, "__closure__", None) or ():
+        try:
+            held = cell.cell_contents
+        except ValueError:
+            continue
+        if held is old:
+            cell.cell_contents = new
+            hit = True
+        elif callable(held) and hasattr(held, "__code__") and len(seen) < 64:
+            hit = _repoint(held, old, new, flag, seen) or hit
+    kw = getattr(fn, "__kwdefaults__", None) or {}
+    for key, held in list(kw.items()):
+        if held is old:
+            kw[key] = new
+            hit = True
+    pos = getattr(fn, "__defaults__", None)
+    if pos and any(d is old for d in pos):
+        fn.__defaults__ = tuple(new if d is old else d for d in pos)
+        hit = True
+    own = getattr(fn, "__dict__", {})
+    if hit:
+        for key in ("__wrapped__", "_gmlx_orig"):
+            if own.get(key) is old:
+                own[key] = new
+        if fn.__code__.co_filename != old.__code__.co_filename:
+            own.pop(flag, None)
+    return hit
+
+
+def peel_cb_phase(bindings: list) -> list:
+    """Unlink each layer cb_phase's installs added since ``bindings``
+    were taken, at the top of a binding or under a layer another
+    installer added since. Every other layer stays, with its installer's
+    class flag, since such an installer runs once per process and never
+    wraps again. A layer that cannot be unlinked stays and is named."""
+    from gmlx.upstream.patching import _inner, _walk
+
+    cbp = sys.modules.get(_CB_PHASE_MODULE)
+    if cbp is None:
+        return []
     changed = []
     for owner, name, fn in bindings:
-        now = (owner.__dict__.get(name, _MISSING) if isinstance(owner, type)
+        is_cls = isinstance(owner, type)
+        now = (owner.__dict__.get(name, _MISSING) if is_cls
                else getattr(owner, name, _MISSING))
-        if now is fn:
+        if now is fn or now is _MISSING:
             continue
+        found = set() if fn is _MISSING else {id(f) for f in _walk(fn)}
+        top, upper, cur = now, None, now
+        peeled = kept = False
+        for _ in range(256):
+            if cur is None or id(cur) in found:
+                break
+            nxt = _inner(cur)
+            if nxt is not None and _phase_layer(cur, cbp):
+                if upper is None:
+                    top = nxt
+                    peeled = True
+                elif _repoint(upper, cur, nxt, cbp._FLAG, set()):
+                    peeled = True
+                else:
+                    kept = True
+                    upper = cur
+            else:
+                upper = cur
+            cur = nxt
         where = (f"{owner.__module__}.{owner.__name__}"
-                 if isinstance(owner, type) else owner.__name__)
-        changed.append(f"{where}.{name}")
-        if fn is _MISSING:
-            delattr(owner, name)
-        else:
-            setattr(owner, name, fn)
+                 if is_cls else owner.__name__)
+        if top is not now:
+            inherited = (next((c.__dict__[name] for c in owner.__mro__[1:]
+                               if name in c.__dict__), _MISSING)
+                         if is_cls else _MISSING)
+            if fn is _MISSING and top is inherited:
+                delattr(owner, name)
+            else:
+                setattr(owner, name, top)
+        if peeled:
+            changed.append(f"{where}.{name}")
+        if kept:
+            changed.append(f"{where}.{name} (a cb_phase layer kept)")
     return changed
 
 
@@ -491,7 +575,7 @@ def restore(state: dict) -> list:
             changed.append(f"{mod.__name__}._free_ram_bytes")
             mod._free_ram_bytes = fn
     changed += put_back(state["vlm_bindings"])
-    changed += put_back_owned(state["cb_phase_bindings"])
+    changed += peel_cb_phase(state["cb_phase_bindings"])
     governor = False
     for st in list(_governor_states):
         saved = state["governor"].get(st, (None,) * len(_THROTTLE_FIELDS))

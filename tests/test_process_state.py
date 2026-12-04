@@ -275,6 +275,64 @@ def test_h9_the_next_test_runs_the_speculative_loop_without_flips():
     assert all(_same(_phase_bindings(), _MIRRORS["phase"]))
 
 
+def _engine_layers() -> dict:
+    """Which once-per-process installers' layers the engine's step
+    methods carry: the full-prompt MTP prefill (its class flag and its
+    prompt_step layer), the prefill decay (its flag and its step layer),
+    the plain ckpt decode on _step, and cb_phase's flips."""
+    from gmlx._vendor.mlx_vlm.generate.ar import (GenerationBatch,
+                                                  PromptProcessingBatch)
+    from gmlx.gen import prefill_decay
+    from gmlx.serve import cb_phase
+    from gmlx.spec import ckpt, mtp_prefill
+    from gmlx.spec.engine import _FULL_PREFILL_FLAG
+    from gmlx.upstream.patching import _walk, wrapped_with
+
+    step = PromptProcessingBatch.prompt_step
+    mtp_file = mtp_prefill.__file__
+    return {
+        "mtp": (getattr(PromptProcessingBatch, _FULL_PREFILL_FLAG, False)
+                and any(getattr(getattr(f, "__code__", None), "co_filename",
+                                None) == mtp_file for f in _walk(step))),
+        "decay": (getattr(PromptProcessingBatch, prefill_decay._FLAG, False)
+                  and wrapped_with(step, prefill_decay.STEP_LAYER)),
+        "ckpt": wrapped_with(GenerationBatch._step, ckpt._PLAIN_DECODE_FLAG),
+        "flips": any(wrapped_with(f, cb_phase._FLAG)
+                     for f in _phase_bindings()),
+    }
+
+
+def test_h10_a_serve_build_installs_flips_under_the_engine_layers():
+    """As gmlx serve runs: the phase flips go on, then a model load puts
+    the MTP prefill, its ckpt decode and the prefill decay over them."""
+    from gmlx.gen import prefill_decay
+    from gmlx.serve import cb_phase
+    from gmlx.spec import mtp_prefill
+
+    before = _engine_layers()
+    flips = cb_phase.install_cb_phase_flips()
+    mtp_prefill.install_full_prompt_mtp_prefill()
+    prefill_decay.install_prefill_decay()
+    after = _engine_layers()
+    assert after["mtp"] and after["ckpt"]
+    assert after["flips"] or not flips
+    _MIRRORS["engine"] = {k: v for k, v in after.items() if k != "flips"}
+    _MIRRORS["engine_new"] = [k for k in ("mtp", "decay", "ckpt")
+                              if after[k] and not before[k]]
+    _MIRRORS["engine_flips"] = before["flips"]
+
+
+def test_h11_the_next_test_keeps_the_engine_layers_without_flips():
+    """The installers that ran in the last test run once per process, so
+    their layers stay; only the flips that test added come off, from under
+    them as well."""
+    if "engine" not in _MIRRORS:
+        pytest.skip("runs after test_h10")
+    now = _engine_layers()
+    assert {k: now[k] for k in _MIRRORS["engine"]} == _MIRRORS["engine"]
+    assert now["flips"] == _MIRRORS["engine_flips"]
+
+
 def test_i_a_server_notes_its_cache_limit_and_arms_the_governor(monkeypatch):
     from gmlx.gen import prefill_decay
     from gmlx.serve import governor, memory
