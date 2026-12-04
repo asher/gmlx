@@ -162,16 +162,19 @@ def _q8_mixer(D, LR, seed=0):
 
 
 @pytest.mark.parametrize("rows", [9, 16])
-def test_a_quantized_decode_batch_agrees_with_the_three_ops(monkeypatch, rows):
+@pytest.mark.parametrize("shape", [(128, 32), (128, 64), (2048, 320)])
+def test_a_quantized_decode_batch_agrees_with_the_three_ops(monkeypatch, rows,
+                                                            shape):
     """Float32 streams over q8_0 weights, as a quantized file decodes: the
     one op at 9 to 16 rows against the norm, front and epilogue ops a row
-    at a time."""
-    m = _q8_mixer(128, 32)
+    at a time. A rank that 64 divides (320 in the model) takes another
+    epilogue kernel in the batch than a row alone."""
+    m = _q8_mixer(*shape)
     if q4._kq_hc_mix() is None or m._hcmix_types(mx.float32) is None:
         pytest.skip("needs the kq one-op mixer")
     assert m._hclr_ok(mx.float32)
     shapes = _spy_one_op(monkeypatch)
-    h = mx.random.normal((rows, 1, 4, 128))
+    h = mx.random.normal((rows, 1, 4, shape[0]))
     mixed, inj = m(h)
     mx.eval(mixed, inj)
     assert shapes == [h.shape]

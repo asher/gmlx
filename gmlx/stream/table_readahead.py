@@ -36,9 +36,8 @@ in memory, the first prefill chunk also starts one thread that reads the
 whole table into the page cache, in file order (``warm``). It stops at
 the first block that would take free memory under the governor's kernel
 floor (4 GiB at least), so it never makes the kernel compress another app
-for it; the
-rows it did not reach are read ahead as before. ``GMLX_TABLE_WARM=0``
-turns it off.
+for it; the rows it did not reach are read ahead as before.
+``GMLX_TABLE_WARM=0`` turns it off.
 
 A table read from its file without the page cache (``table_pread``) is
 read ahead by rows instead: a prefill loop names the tokens of its next

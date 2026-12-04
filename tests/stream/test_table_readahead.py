@@ -3,11 +3,13 @@ read beside its forward."""
 
 import ctypes
 import os
+import sys
 import threading
 import types
 
 import mlx.core as mx
 import numpy as np
+import pytest
 
 import gmlx.stream.table_readahead as tra
 from gmlx.stream import installs
@@ -252,6 +254,13 @@ def test_the_warm_keeps_its_floor_when_the_governor_floor_is_zero(
     assert tra._warm_floor() == 8e9
 
 
+@pytest.mark.skipif(sys.platform != "darwin", reason="reads a darwin sysctl")
+def test_free_memory_reads_as_a_count_of_bytes():
+    free = tra._free_bytes()
+    assert isinstance(free, int) and free > 0
+    assert free % os.sysconf("SC_PAGE_SIZE") == 0
+
+
 def test_the_warm_does_not_read_when_free_memory_is_not_readable(
         tmp_path, monkeypatch):
     ra, _ = _warm_table(tmp_path, monkeypatch, set(), lambda: None)
@@ -305,14 +314,18 @@ def test_a_close_stops_the_warm_and_waits_for_it(tmp_path, monkeypatch):
         return 1 << 40
 
     ra, page = _warm_table(tmp_path, monkeypatch, set(), free)
-    ra.warm_ok = True
-    assert ra.warm()
-    assert entered.wait(10.0)
     closer = threading.Thread(target=ra.close)
-    closer.start()
-    closer.join(0.3)
-    assert closer.is_alive() and ra._bytes is not None
-    gate.set()
+    try:
+        ra.warm_ok = True
+        assert ra.warm()
+        assert entered.wait(10.0)
+        closer.start()
+        closer.join(0.3)
+        assert closer.is_alive() and ra._bytes is not None
+    finally:
+        gate.set()
+        if closer.ident is None:
+            ra.close()
     closer.join(10.0)
     assert not closer.is_alive() and ra._bytes is None
     assert not ra._warm_thread.is_alive()
