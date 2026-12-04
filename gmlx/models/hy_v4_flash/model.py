@@ -56,7 +56,7 @@ from gmlx.models.deepseek_v4.cache import (
     DS4BatchPoolingCache,
     DS4PoolingCache,
 )
-from gmlx.models.deepseek_v4.hyper_connection import HyperHead, mix_matmul
+from gmlx.models.deepseek_v4.hyper_connection import HyperHead
 from gmlx.models.deepseek_v4.model import (
     LimitedSwiGLU,
     _expert_select,
@@ -418,13 +418,14 @@ def rope_rows(x: mx.array, positions: mx.array, base: float) -> mx.array:
     return out.flatten(-2).astype(x.dtype)
 
 
-def _rows_f32(x: mx.array, weight: mx.array) -> mx.array:
-    """``x.astype(float32) @ weight.T`` for a decode batch, each row at
-    float32 as alone: the row kernel where it takes the gate, else the
-    skinny kernel. One GEMM over the rows runs TF32 on an M5."""
-    if row_kernels.batch_router_eligible(x, weight):
-        return row_kernels.router_logits(x, weight)
-    return mix_matmul(x.astype(mx.float32), weight)
+def _rows_alone(x: mx.array, weight_t: mx.array) -> mx.array:
+    """``x.astype(float32) @ weight_t`` for a decode batch [B, 1, D], one
+    row at a time: the float32 GEMV each row runs alone, in its order."""
+    xf = x.astype(mx.float32)
+    if x.shape[0] == 1:
+        return xf @ weight_t
+    return mx.concatenate([xf[b:b + 1] @ weight_t
+                           for b in range(x.shape[0])], axis=0)
 
 
 def _sparse_disabled() -> bool:
@@ -1056,7 +1057,15 @@ class HyV4FlashIndexer(nn.Module):
             q = mx.concatenate([nope, self.rope(pe, mx.array(q_at))], axis=-1)
         if kernels is not None:
             score, select, _ = kernels
-            w = _rows_f32(x, self._scaled_weights()[2])
+            # The head weights as each row's step alone takes them
+            # (``_select_kq``): the row kernel under GMLX_HY4_IDX_W_ROWS,
+            # else the float32 GEMV.
+            held = self._scaled_weights()
+            if row_kernels.batch_router_eligible(x, held[2],
+                                                 "GMLX_HY4_IDX_W_ROWS"):
+                w = row_kernels.router_logits(x, held[2])
+            else:
+                w = _rows_alone(x, held[1])
             # The whole pool buffer, not its first n_seen pools: kq steps a
             # batch's rows by P * D, so it copies a prefix slice whole on
             # every step. The pools past a row's own scores as hidden; a
@@ -1070,14 +1079,18 @@ class HyV4FlashIndexer(nn.Module):
                               mx.finfo(scores.dtype).min)
             sel = select(scores, self.select_k)[:, 0].view(mx.int32)
         else:
-            # fp32 head weights, as alone.
-            w = (_rows_f32(x, self.weights_proj.weight)
+            # fp32 head weights, each row's float32 GEMV, as alone.
+            w = (_rows_alone(x, self.weights_proj.weight.T)
                  if "weight" in self.weights_proj
                  else self.weights_proj(x.astype(mx.float32)))
             w = w * self._w_scale
             visible = _seen_mask(tuple(seen), n_seen)
             keys = pooled[:, None, :n_seen].swapaxes(-1, -2).astype(mx.float32)
-            s = mx.maximum(q.astype(mx.float32) @ keys, 0)
+            # Each row's scores on its own product, in the order its step
+            # alone sums them.
+            qf = q.astype(mx.float32)
+            s = mx.maximum(mx.concatenate(
+                [qf[b:b + 1] @ keys[b:b + 1] for b in range(B)], axis=0), 0)
             s = (s * w.swapaxes(-1, -2)[..., None]).sum(axis=1)
             s = mx.where(visible[:, None], s, mx.finfo(s.dtype).min)
             sel = mx.argpartition(-s, kth=self.select_k - 1, axis=-1)[

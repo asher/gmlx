@@ -463,16 +463,17 @@ def router_eligible(x: mx.array, weight: mx.array,
     )
 
 
-def batch_router_eligible(x: mx.array, weight: mx.array) -> bool:
+def batch_router_eligible(x: mx.array, weight: mx.array,
+                          switch: str = "GMLX_HY4_ROUTER_SPLIT") -> bool:
     """``router_eligible``, and also a decode batch of any width: one
     token a row, each row on the one-row kernel, at float32 as alone. One
     GEMM over the rows runs TF32 on an M5."""
     K = x.shape[-1]
     rows = x.size // K
     if rows <= MAX_ROWS:
-        return router_eligible(x, weight)
+        return router_eligible(x, weight, switch)
     return x.ndim >= 2 and x.shape[-2] == 1 and router_eligible(
-        x.reshape(rows, K)[:1], weight)
+        x.reshape(rows, K)[:1], weight, switch)
 
 
 # The rows of the picked pools a call reads: thread per row, the pool's

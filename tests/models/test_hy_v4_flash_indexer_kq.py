@@ -450,3 +450,69 @@ def test_a_decode_batch_scores_its_pool_buffer_without_a_copy(
             clear = np.flatnonzero(ref > thr + tol)
             assert np.isin(clear, picks).all(), (step, r)
         offsets = [o + 1 for o in offsets]
+
+
+@pytest.mark.parametrize("switch", ["GMLX_HY4_IDX_W_ROWS",
+                                    "GMLX_HY4_ROUTER_SPLIT",
+                                    "GMLX_HY4_IDX_KQ"])
+def test_a_batch_row_scores_as_alone_under_each_switch_off(monkeypatch,
+                                                           switch):
+    """Each row of a decode batch takes its head weights as its step
+    alone does under every lever setting, so its pool scores are its
+    scores alone, bit for bit. The batch rows followed
+    GMLX_HY4_ROUTER_SPLIT on the row kernel or the skinny kernel where a
+    step alone follows GMLX_HY4_IDX_W_ROWS, or on the ops route takes
+    the float32 GEMV."""
+    if (mx.default_device().type != mx.DeviceType.gpu
+            or flash._kq_indexer_kernels() is None
+            or flash.row_kernels._router_kernel() is None):
+        pytest.skip("kq indexer kernels unavailable")
+    monkeypatch.setenv(switch, "0")
+    dtype, hidden = mx.bfloat16, 512
+    seen = []
+    score, select = flash._kq_indexer_kernels()
+
+    def rec(q, keys, w, *a, **kw):
+        out = score(q, keys, w, *a, **kw)
+        seen.append(out)
+        return out
+
+    part = mx.argpartition
+
+    def rec_part(a, *args, **kw):
+        seen.append(-a)
+        return part(a, *args, **kw)
+
+    monkeypatch.setattr(flash, "_kq_indexer_kernels", lambda: (rec, select))
+    monkeypatch.setattr(mx, "argpartition", rec_part)
+    idx = _indexer(dtype, hidden)
+    mx.random.seed(29)
+    lengths = (TOPK + 401, 3 * TOPK + 2)
+    prompts = [(mx.random.normal((1, n, hidden)).astype(dtype),
+                mx.random.normal((1, n, RANK)).astype(dtype))
+               for n in lengths]
+    alone, rows = [], []
+    for (x0, q0) in prompts:
+        for keep in (alone, rows):
+            pool = flash.DS4PoolingCache(KPOOL, lookback=False)
+            idx(x0, q0, pool, 0)
+            keep.append(pool)
+    batch = type(rows[0]).merge(rows)
+    offsets = list(lengths)
+    for step in range(KPOOL + 1):
+        x = mx.random.normal((2, 1, hidden)).astype(dtype)
+        qr = mx.random.normal((2, 1, RANK)).astype(dtype)
+        seen.clear()
+        solo = [idx(x[r:r + 1], qr[r:r + 1], alone[r], offsets[r])
+                for r in range(2)]
+        sel, binds = idx.select_rows(x, qr, batch, tuple(offsets))
+        mx.eval(solo, sel)
+        assert binds == [True, True] and len(seen) == 3
+        for r in range(2):
+            visible = offsets[r] // KPOOL
+            a = seen[r].reshape(-1)[:visible]
+            b = seen[2][r].reshape(-1)[:visible]
+            assert mx.array_equal(a, b).item(), (step, r)
+            np.testing.assert_array_equal(np.sort(np.array(solo[r])),
+                                          np.sort(np.array(sel[r:r + 1])))
+        offsets = [o + 1 for o in offsets]
