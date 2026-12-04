@@ -1061,7 +1061,37 @@ def _resolved(cache):
 def test_env_for_exact_entries_bumps_default_when_apc_on():
     """APC on but no explicit exact_entries -> gmlx raises mlx-vlm's default of 2."""
     env = cfgmod.env_for(_resolved({"enabled": True}))
-    assert env["APC_EXACT_CACHE_ENTRIES"] == str(cfgmod.DEFAULT_EXACT_CACHE_ENTRIES)
+    assert env["APC_EXACT_CACHE_ENTRIES"] == "16"
+    # A disk block with no path is no disk tier.
+    env = cfgmod.env_for(_resolved({"enabled": True, "disk": {"max_gb": 50}}))
+    assert env["APC_EXACT_CACHE_ENTRIES"] == "16"
+
+
+def test_env_for_exact_entries_default_with_a_disk_path():
+    """With the SSD tier on (disk.path, or `disk: true` at the default
+    path), 8 whole-prompt copies stay in memory; an explicit exact_entries
+    still wins, and a model that turns the disk tier off keeps 16."""
+    doc = _doc()
+    doc["server"]["cache"] = {"enabled": True, "disk": {"path": "/ssd/apc"}}
+    env = cfgmod.env_for(resolve_model("m-bare", build_config(doc)))
+    assert env["APC_EXACT_CACHE_ENTRIES"] == "8"
+
+    doc = _doc()
+    doc["server"]["cache"] = {"enabled": True, "disk": True}
+    env = cfgmod.env_for(resolve_model("m-bare", build_config(doc)))
+    assert env["APC_EXACT_CACHE_ENTRIES"] == "8"
+
+    doc = _doc()
+    doc["server"]["cache"] = {"enabled": True, "exact_entries": 3,
+                              "disk": {"path": "/ssd/apc"}}
+    env = cfgmod.env_for(resolve_model("m-bare", build_config(doc)))
+    assert env["APC_EXACT_CACHE_ENTRIES"] == "3"
+
+    doc = _doc()
+    doc["server"]["cache"] = {"enabled": True, "disk": {"path": "/ssd/apc"}}
+    doc["models"]["m-bare"]["overrides"] = {"cache": {"disk": False}}
+    env = cfgmod.env_for(resolve_model("m-bare", build_config(doc)))
+    assert env["APC_EXACT_CACHE_ENTRIES"] == "16"
 
 
 def test_env_for_exact_entries_explicit_wins():

@@ -107,8 +107,11 @@ CACHE_ENV = {
 # pure-attention archs use the block cache instead). mlx-vlm defaults to 2, which is
 # low for a multi-turn / multi-conversation session - a third distinct prefix evicts
 # the first. We raise the default when APC is on; each entry is a full prompt-cache
-# clone, so it's memory for reuse. Override per config with cache.exact_entries.
-DEFAULT_EXACT_CACHE_ENTRIES = 4
+# clone, so it's memory for reuse. With a disk tier (disk.path) an evicted entry can
+# come back from the SSD, so fewer stay in memory. Override per config with
+# cache.exact_entries.
+DEFAULT_EXACT_CACHE_ENTRIES = 16
+DEFAULT_EXACT_CACHE_ENTRIES_DISK = 8
 def default_apc_disk_path() -> str:
     """Where `disk: true` (the boolean shorthand for the SSD tier) puts the
     cache: under ``$XDG_CACHE_HOME``, like the other gmlx caches."""
@@ -2333,9 +2336,11 @@ def env_for(resolved: ResolvedModel) -> dict[str, str]:
             env[CACHE_ENV[k]] = "1" if v is True else "0" if v is False else str(v)
     # Raise the in-memory exact-cache pool above mlx-vlm's default of 2 when APC is on
     # and the user hasn't set it explicitly (see DEFAULT_EXACT_CACHE_ENTRIES).
-    if cache.get("enabled") and "exact_entries" not in cache:
-        env["APC_EXACT_CACHE_ENTRIES"] = str(DEFAULT_EXACT_CACHE_ENTRIES)
     disk = cache.get("disk") or {}
+    if cache.get("enabled") and "exact_entries" not in cache:
+        env["APC_EXACT_CACHE_ENTRIES"] = str(
+            DEFAULT_EXACT_CACHE_ENTRIES_DISK if disk.get("path")
+            else DEFAULT_EXACT_CACHE_ENTRIES)
     # A present disk.path is what enables the SSD tier; only emit disk vars with a path.
     if disk.get("path"):
         for k, v in disk.items():

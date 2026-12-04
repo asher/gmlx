@@ -98,6 +98,9 @@ adhere to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   sliding-window layers no longer move row positions on the GPU.
 - Hy4-flash decodes 1 to 4% faster with its DFly2 drafter: a verify after a
   cut round waits for the draft's cut instead of guessing it and rebuilding.
+- With the prompt cache on, a chat that comes back after several other
+  conversations still hits: 16 whole-prompt copies stay in memory (8 with
+  `disk.path`), where 4 did. `cache.exact_entries` still sets the count.
 - Requires mlx-kquant 0.5.16.
 
 ### Fixed

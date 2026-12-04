@@ -83,8 +83,11 @@ def _serve(monkeypatch, lm, manager, prompts, width=None):
         gen.prefill_batch_size = width
     toks = {}
     try:
+        # The server's text request salt (0), not a hash of the embeddings:
+        # a later turn's longer prompt finds the earlier turn's entry.
         uids = gen.insert(prompts, [N] * len(prompts), prompt_kwargs=[
-            {"inputs_embeds": lm.input_embeds(mx.array([p]))} for p in prompts])
+            {"inputs_embeds": lm.input_embeds(mx.array([p])),
+             "_apc_semantic_hash": 0} for p in prompts])
         while gen.has_work:
             _, responses = gen.next()
             for r in responses:
