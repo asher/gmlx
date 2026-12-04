@@ -6,6 +6,11 @@ adhere to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Added
+
+- Qwen4 can speculate with its MTP head on several requests at once when
+  `GMLX_MTP_WIDTH_CAP` is above 1. The default stays at one request.
+
 ### Changed
 
 - New prompts on Qwen4 and Qwen3.8-Flash-Next no longer prefill slower until
