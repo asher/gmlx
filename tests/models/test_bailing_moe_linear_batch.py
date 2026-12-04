@@ -24,7 +24,7 @@ _CFG = dict(
 
 
 def _lm(copy):
-    if copy == "mlx_lm":
+    if copy == "gmlx._vendor.mlx_lm":
         mod = importlib.import_module(
             "gmlx._vendor.mlx_lm.models.bailing_moe_linear")
         m = mod.Model(mod.ModelArgs.from_dict(_CFG))
@@ -55,7 +55,7 @@ def _cpu():
     mx.set_default_device(prev)
 
 
-@pytest.mark.parametrize("copy", ["mlx_lm", "mlx_vlm"])
+@pytest.mark.parametrize("copy", ["gmlx._vendor.mlx_lm", "gmlx._vendor.mlx_vlm"])
 def test_a_batched_row_decodes_as_it_does_alone(copy):
     m = _lm(copy)
     prompts = [[(7 * i + 3) % 61 + 1 for i in range(11)],
