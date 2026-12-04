@@ -1186,9 +1186,6 @@ def _governor_tick(gen) -> None:
     st.last_active = active
     rate = min(rate, max(8.0 * st.obs_delta_ema, 64e6))
     demand = rate + oneshot
-    # ttc: recurring growth against the headroom left after the
-    # pending one-shot lands
-    ttc = max(0.0, head - oneshot) / max(rate, 1.0)
     # The headroom counts the tables held in memory as room. Where the
     # memory without them would read yellow, they are dropped first.
     from gmlx.stream.table_hold import reclaim_held_tables, reclaimable_bytes
@@ -1202,6 +1199,9 @@ def _governor_tick(gen) -> None:
                 return
     if st.throttle_mem_limit is not None:
         _rearm_throttle(st, ws, margin)
+    # ttc: recurring growth against the headroom left after the
+    # pending one-shot lands
+    ttc = max(0.0, head - oneshot) / max(rate, 1.0)
 
     from .memory import admit_reserve_bytes, walk_changed_batch
 
