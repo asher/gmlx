@@ -1997,15 +1997,30 @@ class QSAKVCache(KVCache):
             self._vb = self._write(self._vb, prev, values)
             self._ib = self._write(self._ib, prev, ik)
         self.offset = prev + n
-        if pos is not None:
-            if self.pos is None or prev + n > self.pos.shape[2]:
-                # Rows past prev are stale after a verify rollback.
-                head = None if self.pos is None else self.pos[:, :, :prev]
-                width = self._cap_for(prev + n) - (0 if head is None else prev)
-                newp = mx.zeros((3, B, width), mx.int32)
-                self.pos = (newp if head is None else
-                            mx.concatenate([head, newp], axis=2))
-            self.pos[:, :, prev:prev + n] = pos.astype(mx.int32)
+        if pos is None and self.pos is None:
+            return tail
+        # Once positions exist they cover every row: a text-only prefill
+        # or suffix (pos=None) after a restore must not leave pos behind
+        # offset, or the next positioned write slices nothing. A row
+        # written without positions was roped at its index on every axis.
+        if pos is None:
+            pos = mx.broadcast_to(
+                mx.arange(prev, prev + n, dtype=mx.int32)[None, None],
+                (3, B, n))
+        if self.pos is None or prev + n > self.pos.shape[2]:
+            # Rows past prev are stale after a verify rollback.
+            # A restore can hand back pos narrower than offset (an entry
+            # stored before this fix): the missing rows were text rows.
+            have = 0 if self.pos is None else min(prev, self.pos.shape[2])
+            parts = [] if self.pos is None else [self.pos[:, :, :have]]
+            if have < prev:
+                parts.append(mx.broadcast_to(
+                    mx.arange(have, prev, dtype=mx.int32)[None, None],
+                    (3, B, prev - have)))
+            width = self._cap_for(prev + n) - prev
+            parts.append(mx.zeros((3, B, width), mx.int32))
+            self.pos = mx.concatenate(parts, axis=2)
+        self.pos[:, :, prev:prev + n] = pos.astype(mx.int32)
         return tail
 
     def update_and_fetch_qsa(self, keys, values, ik, pos=None):
