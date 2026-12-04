@@ -75,7 +75,7 @@ family, backend, status and caveat:
 | `qwen3next` | qwen | mlx-lm | loadable |  |
 | `qwen3vl` | qwen3 | mlx-lm | loadable |  |
 | `qwen3vlmoe` | qwen3 | mlx-lm | loadable |  |
-| `qwen4exp` | qwen3 | mlx-lm | loadable | Qwen3.8-Flash-Next and Qwen4. Speculative decoding uses the MTP head in the model file, else a companion MTP GGUF beside the model or in an `MTP` folder, or one named with `--draft-gguf`. |
+| `qwen4exp` | qwen3 | mlx-lm | loadable | Qwen3.8-Flash-Next and Qwen4. Speculative decoding uses the model file's MTP head, else a companion GGUF beside it, in an `MTP` folder, or from `--draft-gguf`. |
 | `ricursive` | ripple | mlx-lm | loadable | Speculative decoding needs the DFlash2 drafter GGUF: `gmlx pull ripple-65b` pairs it; otherwise name it with `--draft-gguf`. |
 | `seed_oss` | seed_oss | mlx-lm | loadable |  |
 | `sensenova_loop` | qwen3 | mlx-lm | loadable |  |

@@ -922,7 +922,7 @@ def _load_qwen4exp_mtp_drafter(
         active_before=active_before, log=log)
 
 
-def _build_qwen4exp_mtp_drafter(arrays, kquant_meta, d_arch: str, meta,
+def _build_qwen4exp_mtp_drafter(arrays, kquant_meta, d_arch: str | None, meta,
                                 target, target_config_dict: dict, *, source,
                                 source_key, active_before=None, n_head=None,
                                 n_head_kv=None, log=loadlog.verbose_print):

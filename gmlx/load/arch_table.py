@@ -143,7 +143,7 @@ _CAVEATS = {
     "inkling2": "The hybrid cache cannot rewind, so after `/retry` or `/undo` chat reads the earlier conversation again with the next message. `--kv-bits` has no effect.",
     "inkling2_loop": "The hybrid cache cannot rewind, so after `/retry` or `/undo` chat reads the earlier conversation again with the next message. `--kv-bits` has no effect.",
     "ricursive": "Speculative decoding needs the DFlash2 drafter GGUF: `gmlx pull ripple-65b` pairs it; otherwise name it with `--draft-gguf`.",
-    "qwen4exp": "Qwen3.8-Flash-Next and Qwen4. Speculative decoding uses the MTP head in the model file, else a companion MTP GGUF beside the model or in an `MTP` folder, or one named with `--draft-gguf`.",
+    "qwen4exp": "Qwen3.8-Flash-Next and Qwen4. Speculative decoding uses the model file's MTP head, else a companion GGUF beside it, in an `MTP` folder, or from `--draft-gguf`.",
     "kimi-k3": "The hybrid cache cannot go back in place, so after `/retry` or `/undo`, chat reads the earlier conversation again with the next message.",
     "glm5-next": "The hybrid cache cannot go back in place, so after `/retry` or `/undo`, chat reads the earlier conversation again with the next message.",
     "glm5next": "The earlier name of `glm5-next`, which the first GLM-5.3-Flash uploads carry. Both load the same way.",
