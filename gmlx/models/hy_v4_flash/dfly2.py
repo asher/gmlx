@@ -77,9 +77,11 @@ def _unbind(inner_ref, tap: _Tap, attns) -> None:
     if inner is None or inner.layer_tap is not tap:
         return
     inner.layer_tap = None
-    for attn in attns:
-        attn.__dict__.pop("keep_sel", None)
-        attn.__dict__.pop("last_sel", None)
+    for ref in attns:
+        attn = ref()
+        if attn is not None:
+            attn.__dict__.pop("keep_sel", None)
+            attn.__dict__.pop("last_sel", None)
 
 
 @dataclass
@@ -388,7 +390,9 @@ class HyV4FlashDFly2Drafter(base.HyV4DFly2Drafter):
             prev[2]()
         tap = _Tap(self)
         inner.layer_tap = tap
-        attns = tuple(inner.layers[i].self_attn
+        # Weak, as the target: a drafter that outlives its target pins
+        # none of its modules.
+        attns = tuple(weakref.ref(inner.layers[i].self_attn)
                       for i in self.config.index_layers)
         done = weakref.finalize(self, _unbind, weakref.ref(inner), tap,
                                 attns)

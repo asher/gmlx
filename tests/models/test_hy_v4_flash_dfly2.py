@@ -672,6 +672,22 @@ def test_a_drafter_let_go_leaves_its_target_as_it_found_it():
     assert all(a.keep_sel for a in attns)
 
 
+def test_a_drafter_that_outlives_its_target_pins_none_of_its_attention():
+    """The release's hold on the target's attention modules is weak: a
+    drafter kept past its target (a stash, a fixture) lets them go."""
+    import gc
+    import weakref
+
+    lm = _lm()
+    drafter = _drafter(lm.args)
+    drafter.bind(_target(lm))
+    attns = [weakref.ref(lm.model.layers[i].self_attn) for i in READS]
+    del lm
+    gc.collect()
+    assert all(a() is None for a in attns)
+    assert drafter is not None
+
+
 def test_the_corrected_rows_are_the_dense_attentive_correction():
     lm = _lm()
     drafter = _drafter(lm.args)
