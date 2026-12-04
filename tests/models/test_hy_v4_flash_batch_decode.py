@@ -227,6 +227,25 @@ def test_an_off_by_one_in_a_row_s_pad_shift_moves_it_past_the_bound(
     assert max(gaps) > bound, (gaps, bound)
 
 
+def test_a_batch_on_the_ops_attention_decodes_as_its_rows_alone(
+        monkeypatch, model, inputs):
+    # GMLX_HY4_SPARSE_KQ=0: the batch step builds its key and query rows
+    # and its attention on the ops, as each row alone does. The bound is
+    # the ops' own noise, as above.
+    monkeypatch.setenv("GMLX_HY4_SPARSE_KQ", "0")
+    prompts, forced = inputs
+    alone = [_alone(model, p, f) for p, f in zip(prompts, forced)]
+    bound = 2 * max(_gap(a, _alone(model, p, f, chunk=ALT_CHUNK))
+                    for a, p, f in zip(alone, prompts, forced))
+    seen = _spies(monkeypatch)
+    batch = _batched(model, prompts, forced)
+    gaps = [_gap(a, b) for a, b in zip(alone, batch)]
+    print(f"[hy4-flash batch] ops: bound {bound} batch {gaps}")
+    assert 0 < bound and max(gaps) <= bound, (gaps, bound)
+    assert seen["steps"] and seen["binds"]
+    assert seen["kv"] == seen["q"] == seen["decode"] == []
+
+
 def _ulp(a: mx.array) -> float:
     """The bf16 spacing at ``a``'s largest magnitude."""
     return 2.0 ** (np.floor(np.log2(float(mx.abs(a).max()))) - 7)
@@ -281,3 +300,24 @@ def test_a_batch_row_s_attention_is_the_row_s_call_alone(
         assert max(d for _, d in steps) <= 2, steps
     else:
         assert full > 2, steps
+
+
+def test_a_batch_call_of_two_tokens_a_row_is_refused_before_it_moves_a_row():
+    # A batch takes one token a row. The refusal comes before the engram
+    # history or a row's position moves: the next step decodes as on a
+    # batch that saw no refused call.
+    m = _model()
+    rng = np.random.default_rng(4)
+    prompts = [[int(t) for t in rng.integers(0, VOCAB - 1, n)]
+               for n in (12, 9)]
+    batch = _merge_caches([_prefill(m, p) for p in prompts])
+    fresh = _merge_caches([_prefill(m, p) for p in prompts])
+    slot = m.model._history_slot(batch)
+    history = np.array(slot[0])
+    with pytest.raises(hm.BatchWidthError):
+        m(mx.array([[1, 2], [3, 4]]), cache=batch)
+    assert np.array_equal(np.array(slot[0]), history)
+    step = mx.array([[5], [6]])
+    got, want = m(step, cache=batch), m(step, cache=fresh)
+    mx.eval(got, want)
+    assert mx.array_equal(got, want)
