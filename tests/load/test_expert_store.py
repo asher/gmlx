@@ -1,5 +1,5 @@
 """The expert store of the fused MoE block (GMLX_MOE_EXPERT_STORE), full
-by default for qwen4_exp and off for other models.
+by default for Flash-Next and off for other models, Qwen4 included.
 
 Off, nothing is registered and the block reads its mapped stacks. Full, the
 load builds each block's store before anything wires the stacks, the module
