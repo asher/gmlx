@@ -18,7 +18,9 @@ copied ``apc``, which the APC manager build rebinds to the mach counters
 (the simulated host reports those, the stock read sees the real one),
 the render functions and input builders of the copied mlx-vlm, which
 ``load_vlm_model`` and the serve patches wrap (each test module hands
-these back too, for the module fixtures that load a VLM), the limits the
+these back too, for the module fixtures that load a VLM), the generate
+step functions and engine step methods ``gmlx.serve.cb_phase`` wraps with
+its phase flips, which a CLI run installs for the rest of the process, the limits the
 serve governor saved when it armed its throttle, the cache limit the
 server noted for the prefill decay, the table stream's latch and its
 declared installs, the reading of the memory wired outside the process
@@ -95,6 +97,8 @@ _VLM_BINDINGS = (
     ("gmlx._vendor.mlx_vlm.server.openai", "prepare_inputs"),
 )
 _MISSING = object()
+# The module that names the step functions and methods its installs wrap.
+_CB_PHASE_MODULE = "gmlx.serve.cb_phase"
 # Every serve governor state the session creates.
 _governor_states: weakref.WeakSet = weakref.WeakSet()
 # KQ_* keys mlx-kquant reads at each call. A key it reads once and keeps
@@ -175,6 +179,17 @@ def start_session() -> None:
             importlib.import_module(name)
         except ImportError:
             pass
+    # cb_phase and the modules its installs wrap, for the same reason.
+    try:
+        cbp = importlib.import_module(_CB_PHASE_MODULE)
+        for name in dict.fromkeys([m for m, _ in cbp.STEP_TARGETS]
+                                  + [cbp.FLIP_MODULE]):
+            try:
+                importlib.import_module(name)
+            except ImportError:
+                pass
+    except ImportError:
+        pass
     _track_governor_states()
     # The run keeps the session's MLX_ENABLE_TF32, TF32 on unless the
     # session sets it to 0. An in-process ``gmlx train`` or ``gmlx distill``
@@ -306,6 +321,46 @@ def put_back(bindings: list) -> list:
     return changed
 
 
+def cb_phase_bindings() -> list:
+    """(module, name, function) for each generate step function
+    cb_phase's step install wraps, and (class, name, method) for each
+    engine method its flip install wraps, taken from the class's own
+    dict, in an imported module."""
+    cbp = sys.modules.get(_CB_PHASE_MODULE)
+    if cbp is None:
+        return []
+    out = [(mod, name, getattr(mod, name, _MISSING))
+           for mod, name in ((sys.modules.get(m), n)
+                             for m, n in cbp.STEP_TARGETS)
+           if mod is not None]
+    ar = sys.modules.get(cbp.FLIP_MODULE)
+    if ar is not None:
+        for cls_name, name, _ in cbp.FLIP_TARGETS:
+            cls = getattr(ar, cls_name)
+            out.append((cls, name, cls.__dict__.get(name, _MISSING)))
+    return out
+
+
+def put_back_owned(bindings: list) -> list:
+    """put_back for bindings whose owner may be a class: one compares
+    and restores the class's own dict, so an inherited method stays
+    inherited."""
+    changed = []
+    for owner, name, fn in bindings:
+        now = (owner.__dict__.get(name, _MISSING) if isinstance(owner, type)
+               else getattr(owner, name, _MISSING))
+        if now is fn:
+            continue
+        where = (f"{owner.__module__}.{owner.__name__}"
+                 if isinstance(owner, type) else owner.__name__)
+        changed.append(f"{where}.{name}")
+        if fn is _MISSING:
+            delattr(owner, name)
+        else:
+            setattr(owner, name, fn)
+    return changed
+
+
 def capture() -> dict:
     _prior.clear()
     decay = _prefill_decay()
@@ -328,6 +383,7 @@ def capture() -> dict:
             (mod, getattr(mod, "_free_ram_bytes", _MISSING))
             for mod in [sys.modules.get(_APC_MODULE)] if mod],
         "vlm_bindings": vlm_bindings(),
+        "cb_phase_bindings": cb_phase_bindings(),
         "governor": {st: _throttle_fields(st) for st in _governor_states},
         "throttle_holders": list(getattr(_governor(), "_HOLDERS", ())),
         "noted_cache_limit": getattr(decay, "_NOTED_CACHE_LIMIT", None),
@@ -435,6 +491,7 @@ def restore(state: dict) -> list:
             changed.append(f"{mod.__name__}._free_ram_bytes")
             mod._free_ram_bytes = fn
     changed += put_back(state["vlm_bindings"])
+    changed += put_back_owned(state["cb_phase_bindings"])
     governor = False
     for st in list(_governor_states):
         saved = state["governor"].get(st, (None,) * len(_THROTTLE_FIELDS))

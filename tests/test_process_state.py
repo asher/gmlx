@@ -243,6 +243,38 @@ def test_h7_the_next_test_finds_the_stock_input_builders():
     assert all(_same(_bound(_input_builders()), _MIRRORS["inputs"]))
 
 
+def _phase_bindings() -> list:
+    """What cb_phase's installs wrap: the generate step functions, the
+    speculative loop among them, and the engine's step methods."""
+    from gmlx.serve import cb_phase
+
+    ar = importlib.import_module(cb_phase.FLIP_MODULE)
+    return ([getattr(importlib.import_module(m), n)
+             for m, n in cb_phase.STEP_TARGETS]
+            + [getattr(getattr(ar, c), n) for c, n, _ in cb_phase.FLIP_TARGETS])
+
+
+def test_h8_a_cli_run_installs_the_phase_flips():
+    from gmlx.serve import cb_phase
+
+    _MIRRORS["phase"] = _phase_bindings()
+    # As a CLI run does before it generates (gmlx.commands.cli), and the
+    # serve engine at its build.
+    if not (cb_phase.install_cb_phase_steps()
+            and cb_phase.install_cb_phase_flips()):
+        pytest.skip("cb_phase is off here: no caps to flip")
+    assert not any(_same(_phase_bindings(), _MIRRORS["phase"]))
+
+
+def test_h9_the_next_test_runs_the_speculative_loop_without_flips():
+    """A later test that drives stream_speculative and checks the command
+    buffer caps around it finds the loop as stock: no phase flip sets the
+    decode caps under it."""
+    if "phase" not in _MIRRORS:
+        pytest.skip("runs after test_h8")
+    assert all(_same(_phase_bindings(), _MIRRORS["phase"]))
+
+
 def test_i_a_server_notes_its_cache_limit_and_arms_the_governor(monkeypatch):
     from gmlx.gen import prefill_decay
     from gmlx.serve import governor, memory
