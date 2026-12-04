@@ -1796,20 +1796,22 @@ def _run_lp(model, drafter, tokenizer, ids_list, n, step=_ENGINE_STEP):
     return [out[u] for u in uids]
 
 
-def _lp_gap(a, b, n):
+def _lp_gap(a, b, n, fork=True):
     """The largest gap between two runs of one row over its first ``n``
     steps, or up to where the two runs part when that comes first, and
     the step after, in units of the floor: the chosen token's value over
     _LP_TOL while both runs emit it, and each shared alternative's nats
     over _LP_TOL or its probability over _LP_PROB_TOL, whichever is
     smaller. At the first divergence the emitted tokens differ, but the
-    alternatives still describe the same position."""
+    alternatives still describe the same position. ``fork`` False leaves
+    the step where the runs part out."""
     (a_toks, a_lps), (b_toks, b_lps) = a, b
     k = _first_divergence(a_toks, b_toks)
     m = n if k is None else min(n, k)
+    last = m + 1 if fork or k is None else m
     worst = 0.0
     for i, ((a_lp, a_top), (b_lp, b_top)) in enumerate(
-            zip(a_lps[:m + 1], b_lps[:m + 1])):
+            zip(a_lps[:last], b_lps[:last])):
         if i < m:
             worst = max(worst, abs(a_lp - b_lp) / _LP_TOL)
         a_d, b_d = dict(a_top), dict(b_top)
@@ -1824,7 +1826,11 @@ def _lp_gap(a, b, n):
 def test_mtp_logprobs_match_a_plain_run(mtp_model, rows):
     """Every MTP token carries its entry, its top entry is the greedy token
     at the token's own value, and on the shared greedy tokens the values
-    match a run without speculation within the row's bound (see _LP_TOL)."""
+    match a run without speculation within the row's bound (see _LP_TOL).
+    Where the two greedy runs first pick different tokens, both read the
+    same position, so plain's top two there must sit within the bound: a
+    near tie a verify block's rounding may break the other way. Past it
+    the runs decode different texts and are not compared."""
     model, drafter, _config, tokenizer = mtp_model
     ids_list = [_build_prompt(tokenizer, 120 + 40 * i) for i in range(rows)]
     spec = _run_lp(model, drafter, tokenizer, ids_list, 24)
@@ -1842,7 +1848,9 @@ def test_mtp_logprobs_match_a_plain_run(mtp_model, rows):
         assert n >= 4, (s_toks, p_toks)
         alt_gap = _lp_gap(p, q, n)
         bound = max(1.0, 2 * alt_gap)
-        gap = _lp_gap(s, p, n)
+        gap = _lp_gap(s, p, n, fork=False)
+        margin = None if k is None else (
+            (p_lps[k][1][0][1] - p_lps[k][1][1][1]) / _LP_TOL)
         # A divergence: the step, the tokens of MTP, plain and the other
         # chunk there, and plain's top-2 margin.
         fork = None if k is None else (
@@ -1857,6 +1865,10 @@ def test_mtp_logprobs_match_a_plain_run(mtp_model, rows):
             f"with only its prefill chunk changed, past the largest move "
             f"measured ({_LP_ALT_CEIL}): check the plain path first")
         assert gap <= bound, (gap, bound)
+        assert margin is None or margin <= bound, (
+            f"MTP and plain pick different tokens at step {k}, where plain's "
+            f"top two sit {margin:.3f} floor units apart: no near tie "
+            f"(bound {bound:.3f})")
 
 
 def _first_divergence(a, b):
