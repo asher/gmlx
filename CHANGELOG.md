@@ -8,9 +8,6 @@ adhere to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
-- SenseNova-Loop-9B GGUFs run, with image input through its mmproj,
-  speculative decoding on its built-in MTP head, and LoRA adapters from
-  `gmlx train` or llama.cpp.
 - Qwen4 GGUFs run, MoE and dense, with speculative decoding on the MTP head
   in the model file and `reasoning_effort` at any level the chat template
   takes (`xhigh`, `high`, `low` or `off` in Qwen's own).
@@ -21,9 +18,16 @@ adhere to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   word that is a whole vocab entry.
 - `/thinking on` in `gmlx chat` turns reasoning back on for Inkling 2 after
   `--thinking off` or `/thinking off`.
-- Qwen3.5, Qwen3.6 and Qwen3.8-Flash-Next GGUFs from newer llama.cpp
-  converters, which merge `attn_qkv_gate` and `ssm_beta_alpha`, now load and
-  take LoRA adapters, including ones on the merged tensors.
+
+## [0.5.9] - 2026-12-01
+
+### Added
+
+- SenseNova-Loop-9B GGUFs run, with image input through its mmproj,
+  speculative decoding on its built-in MTP head, and LoRA adapters from
+  `gmlx train` or llama.cpp.
+- Hy4 drafts with Tencent's DFly2 drafter, from `--draft-gguf` or the
+  model's folder, when the drafter fits beside the experts in memory.
 
 ### Changed
 
@@ -36,12 +40,29 @@ adhere to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   (`GMLX_DFLASH_ROW_FLOOR` default 0.3, was 0.5), which decodes faster.
 - Qwen3.8-Flash-Next decodes faster with its DFlash 2 or MTP drafter: a verify
   goes to the GPU as it is built. `GMLX_SPEC_VERIFY_BOUND=0` turns it off.
-- Requires mlx-kquant 0.5.16.
+- Hy4 verifies a speculative block of 2 to 7 tokens about 0.9 ms faster, and
+  batched decode of 2 to 8 streams takes the same faster indexer path.
+- `gmlx pull inkling-2-mini` downloads the DFlash 2 drafter in place of the
+  DSpark one, and serve pairs DFlash 2 when both are on disk: replies come faster.
+- Requires mlx-kquant 0.5.17.
 
 ### Fixed
 
+- Qwen3.5, Qwen3.6 and Qwen3.8-Flash-Next GGUFs from newer llama.cpp
+  converters, which merge `attn_qkv_gate` and `ssm_beta_alpha`, now load and
+  take LoRA adapters, including ones on the merged tensors.
+- Hy4 prompts whose length is not a multiple of 64 no longer hold several GB
+  of indexer scores on their last prefill chunk.
+- Hy4 prefills prompts past about 20k tokens in 4096-token chunks, where it
+  halved them to 2048.
+- `gmlx serve` keeps Hy4's experts in memory at the default context on a
+  256 GB Mac, where its KV room counted 12 GB of prefill scores Hy4 never holds.
+- A chat request with `enable_thinking: false`, as a field or in
+  `chat_template_kwargs`, turns thinking off on Hy4 and Kimi, where it still
+  reasoned.
 - Unloading a Qwen3.8-Flash-Next or Inkling-2-Mini model frees its recorded
   layer graphs, which kept the model's weights in memory.
+- The Inkling 2 Mini DFlash 2 drafter GGUF now loads and drafts.
 
 ## [0.5.8] - 2026-11-25
 

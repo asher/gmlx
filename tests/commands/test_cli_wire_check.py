@@ -644,6 +644,64 @@ def test_a_head_a_flag_asks_for_streams_the_experts_beside_it(
     assert cli.resolve_speculative(args, glm_head)[0] is True
 
 
+def _dfly2_file(tmp_path):
+    """A Hy4 DFly2 drafter of 1 MiB whose bind builds a q4_0 copy of the
+    target's 120832 x 6144 float head (0.42 GB)."""
+    import json
+
+    import gguf
+    import numpy as np
+
+    path = tmp_path / "Hy4-DFly2-Q4_K-Mixed.gguf"
+    w = gguf.GGUFWriter(str(path), "hy_v4_dfly2")
+    w.add_uint32("hy_v4_dfly2.embedding_length", 6144)
+    w.add_string("hy_v4_dfly2.hf_config", json.dumps({"vocab_size": 120832}))
+    w.add_tensor("model.dfly_layers.0.input_layernorm.weight",
+                 np.zeros(1 << 18, np.float32))
+    w.write_header_to_file()
+    w.write_kv_data_to_file()
+    w.write_tensors_to_file()
+    w.close()
+    return str(path)
+
+
+@pytest.mark.parametrize("asked", [False, True])
+@pytest.mark.parametrize("unwired,held", [(120 * GiB, True), (74.2e9, False)])
+def test_a_hy4_dfly2_pair_past_the_budget_stays_in_memory_when_ram_holds_it(
+        header, tmp_path, monkeypatch, capsys, asked, unwired, held):
+    # A 128 GB Mac with a 70.3 GB stream budget and a 4 GB kernel floor.
+    # Hy4 holds its experts alone; the drafter and its head copy put the
+    # pair 0.1 GB past the budget. With 116 GB free the pair stays in
+    # memory, found in the folder or named. With 70.2 GB free past the
+    # floor only Hy4 fits: the folder's drafter is left out, and a named
+    # one streams the experts and says it tipped them.
+    drafter = _dfly2_file(tmp_path)
+    monkeypatch.setattr(cli, "_has_native_mtp_head", lambda p: False)
+    monkeypatch.setattr(cli, "_companion_drafter", lambda p: drafter)
+    monkeypatch.delenv("GMLX_DRAFT_HEAD", raising=False)
+    path = header(70e9, experts=60e9, budget_bytes=70.3e9, room=0)
+    _box(host_box.mac(128)[0], unwired=unwired)
+    args = _args(path, draft_gguf=drafter if asked else None)
+    cli.preload_wire_check(args, depth=None)
+    err = capsys.readouterr().err
+    assert args.stream_experts is (asked and not held)
+    assert args.draft_gguf == (drafter if asked else None)
+    assert cli.resolve_speculative(args, path)[0] is (asked or held)
+    if held:                                 # 70.4 <= 116.0
+        assert err == ""
+    elif not asked:                          # 70.0 <= 70.2 < 70.4
+        assert err == (
+            "[mtp] auto MTP is off: the experts stay in memory, and the 0.4 "
+            "GB MTP drafter does not fit beside them. --speculative streams "
+            "the experts to keep it.\n")
+    else:
+        assert err.startswith(
+            f"[stream] {budget.STREAM_OVER_BUDGET}: holding them takes 70.4 "
+            "GB, past the 70.3 GB budget. The 0.4 GB MTP drafter asked for "
+            "tips them over, and without it they stay in memory. "
+            "GMLX_OVERCOMMIT=1")
+
+
 @pytest.mark.parametrize("image", ["", "cat.png"])
 def test_a_vlm_run_counts_the_head_only_for_a_text_only_run(glm_head,
                                                              tmp_path, image):

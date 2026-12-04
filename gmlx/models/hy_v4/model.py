@@ -31,8 +31,9 @@ mlx-lm has no hy_v4 class. The runtime follows the llama.cpp reference
      renormalized then scaled) with clamped SwiGLU on the routed experts
      only. The leading dense layer and the shared expert are unclamped.
 
-The model has no MTP block: the converter drops the nextn layers, so this
-family cannot drive speculative decoding.
+The model has no MTP block: the converter drops the nextn layers. It
+drafts with the DFly2 companion (:mod:`gmlx.models.hy_v4.dfly2`), which
+reads five layers' cached keys and selections through ``layer_tap``.
 """
 
 import functools
@@ -51,7 +52,7 @@ from gmlx._vendor.mlx_lm.models.rope_utils import initialize_rope
 from gmlx._vendor.mlx_lm.models.switch_layers import SwitchGLU
 
 from gmlx.cache import refusals
-from gmlx.envflags import env_bool
+from gmlx.envflags import env_bool, env_int
 from gmlx.cache.attention import create_attention_mask
 from gmlx.cache.kv_append import depends_keys
 from gmlx.cache.kv_cache import ArraysCache, CacheList, KVCache
@@ -99,6 +100,15 @@ def _kq_tail_kernel(name: str):
     if fn is None or "score_tail" not in (fn.__doc__ or ""):
         return None
     return fn
+
+
+def sparse_kq_ready(kv_lora_rank, rope_head_dim) -> bool:
+    """Whether attention at these latent widths runs on kq's sparse decode
+    kernel on this device, which holds no score tensor at any chunk."""
+    return (_kq_tail_kernel("sdpa_sparse_decode") is not None
+            and kv_lora_rank == 512 and rope_head_dim == 64
+            and mx.default_device().type == mx.DeviceType.gpu
+            and env_bool("GMLX_HY4_SPARSE_KQ", True))
 
 
 # Queries per call that reuse one evaluated zero value slot: a decode step,
@@ -417,6 +427,15 @@ class IndependentHyperConnection(nn.Module):
         return out.astype(residual.dtype)
 
 
+# Rows up to which the indexer's float32 weights projection runs as one
+# matrix-vector product a row, joined, as it does at one row: the same bits
+# as one row at a time. MLX's matmul of a bf16 input by the float32 weight
+# at 2 rows or more takes about 60 us a layer against about 18 at 2 rows
+# this way (a speculative verify). GMLX_HY4_WPROJ_GEMV_ROWS=1 takes the
+# matmul from 2 rows.
+_WPROJ_GEMV_ROWS = env_int("GMLX_HY4_WPROJ_GEMV_ROWS", 8)
+
+
 class HyV4Indexer(nn.Module):
     """DSA lightning indexer: per-token top-k key selection.
 
@@ -478,7 +497,16 @@ class HyV4Indexer(nn.Module):
         if k.shape[2] <= self.index_topk:
             return None
 
-        weights = self.weights_proj(x) * self.weight_scale
+        if (1 < B * L <= _WPROJ_GEMV_ROWS
+                and type(self.weights_proj) is nn.Linear):
+            w = self.weights_proj.weight.T
+            rows = x.reshape(B * L, -1)
+            weights = mx.concatenate(
+                [rows[r:r + 1] @ w for r in range(B * L)],
+                axis=0).reshape(B, L, -1)
+        else:
+            weights = self.weights_proj(x)
+        weights = weights * self.weight_scale
         sel = idx_kernels.select(
             q, k, weights, self.index_topk, offset, mask)
         if sel is not None:
@@ -637,11 +665,8 @@ class HyV4Attention(nn.Module):
         )
 
     def _kq_ok(self, kv: mx.array) -> bool:
-        return (_kq_tail_kernel("sdpa_sparse_decode") is not None
-                and self.kv_lora_rank == 512 and self.qk_rope_head_dim == 64
-                and kv.dtype in (mx.float16, mx.bfloat16)
-                and mx.default_device().type == mx.DeviceType.gpu
-                and env_bool("GMLX_HY4_SPARSE_KQ", True))
+        return (kv.dtype in (mx.float16, mx.bfloat16)
+                and sparse_kq_ready(self.kv_lora_rank, self.qk_rope_head_dim))
 
     def _sinks_as(self, dtype):
         """The sinks in ``dtype``, cast once. The kernel casts them to the
@@ -1009,6 +1034,9 @@ class HyV4Model(nn.Module):
                        for i in range(args.num_hidden_layers)]
         self.hc_head = HyperHead(args)
         self.norm = nn.RMSNorm(args.hidden_size, eps=args.rms_norm_eps)
+        # Called as tap(layer, cache entry, top_k) after each layer: the
+        # DFly2 drafter reads its paired layers' keys and selections.
+        self.layer_tap = None
 
     def __call__(
         self,
@@ -1051,9 +1079,12 @@ class HyV4Model(nn.Module):
 
         # Each layer's last expand rides in the next layer's first collapse.
         top_k = pending = prev = None
-        for layer, layer_cache in zip(self.layers, cache):
+        tap = self.layer_tap
+        for i, (layer, layer_cache) in enumerate(zip(self.layers, cache)):
             pending, top_k = layer.body(h, pending, mask, layer_cache,
                                         top_k=top_k, pos=pos)
+            if tap is not None:
+                tap(i, layer_cache, top_k)
             prev = layer
         if pending is not None:
             h = prev.close(pending)

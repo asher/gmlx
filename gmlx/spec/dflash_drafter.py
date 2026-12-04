@@ -440,6 +440,9 @@ class DFlashConfig:
     conv_group_size: int = 0
     selector_rank: int = 0
     selector_top_k: int = 0
+    # The selector softcaps its scores (logit plus pair term) instead of the
+    # head's logits (header key selector_softcap_after_correction).
+    selector_softcap_post: bool = False
     # DSpark heads on the DFlash backbone; markov_rank == 0 means none.
     markov_rank: int = 0
     confidence_head: bool = False
@@ -456,6 +459,9 @@ class DFlashConfig:
     inkling2_mainline: bool = False
     # Per-head attention sinks in every draft layer (Nemotron drafters).
     attention_sinks: bool = False
+    # An RMS norm on the embedded block tokens before the embedding scale
+    # (token_embd_norm; the Inkling 2 DFlash 2 drafter).
+    token_norm: bool = False
     # Per layer, whether it rotates; empty means every layer does.
     rope_layers: List[bool] = field(default_factory=list)
     # Context rows every block row of a full layer sees; None is unbounded.
@@ -692,9 +698,13 @@ class CandidateSelector(nn.Module):
     walks the block sequentially from the anchor, one candidate per position.
     """
 
-    def __init__(self, hidden_size: int, vocab_size: int, rank: int, top_k: int):
+    def __init__(self, hidden_size: int, vocab_size: int, rank: int, top_k: int,
+                 score_cap: float = 0.0):
         super().__init__()
         self.top_k = int(top_k)
+        # Softcap on the scores (logit plus pair term); 0 when the head's
+        # logits come softcapped instead.
+        object.__setattr__(self, "score_cap", float(score_cap or 0.0))
         self.hidden_projection = nn.Linear(hidden_size, rank, bias=False)
         self.predecessor_codebook = nn.Embedding(vocab_size, rank)
         self.successor_codebook = nn.Embedding(vocab_size, rank)
@@ -721,6 +731,10 @@ class CandidateSelector(nn.Module):
             edges = unary[1:, None, :] + edges                              # [L-1, k, k]
         else:
             edges = mx.zeros((0, k, k), dtype=first.dtype)
+        cap = self.score_cap
+        if cap:
+            first = mx.tanh(first / cap) * cap
+            edges = mx.tanh(edges / cap) * cap
         return cands, first, edges
 
     def _parts(self, hidden, logits, anchor, skip):
@@ -764,8 +778,8 @@ class CandidateSelector(nn.Module):
             return None
         preds = self.predecessor_codebook(cands[:-1]).astype(unary.dtype)  # [L-1, k, r]
         par = mx.array([temp, top_p, min_p,
-                        math.log(floor) if floor > 0 else -math.inf],
-                       dtype=mx.float32)
+                        math.log(floor) if floor > 0 else -math.inf,
+                        self.score_cap], dtype=mx.float32)
         inputs = [unary, hp, succ, pred0, preds, cands, par]
         shapes: list[tuple[int, ...]] = [(L,), (L,), (L,), (1,)]
         dtypes = [cands.dtype, mx.int32, mx.float32, mx.int32]
@@ -928,8 +942,14 @@ _LWALK_ROW = r"""
             for (uint t = lane; t < (uint)R; t += 32)
                 d += (float)succ[((size_t)p * K + j) * R + t] * m[t];
             d = simd_sum(d);
-            if (lane == 0)
-                srow[j] = (float)(T)((float)unary[(size_t)p * K + j] + (float)(T)d);
+            if (lane == 0) {
+                float v = (float)(T)((float)unary[(size_t)p * K + j] + (float)(T)d);
+                if (par[4] > 0.0f) {
+                    const float a = (float)(T)(v / par[4]);
+                    v = (float)(T)((float)(T)metal::precise::tanh(a) * par[4]);
+                }
+                srow[j] = v;
+            }
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
         if (tid == 0) {
@@ -1487,6 +1507,8 @@ class DFlashDrafter(nn.Module):
         concat_dim = len(config.target_layer_ids) * hidden
         self.fc = nn.Linear(concat_dim, hidden, bias=False)
         self.hidden_norm = nn.RMSNorm(hidden, eps=config.rms_norm_eps)
+        if config.token_norm:
+            self.token_norm = nn.RMSNorm(hidden, eps=config.rms_norm_eps)
         self.layers = [self.layer_class(config, i)
                        for i in range(config.num_hidden_layers)]
         self.norm = nn.RMSNorm(hidden, eps=config.rms_norm_eps)
@@ -1651,15 +1673,27 @@ class DFlashDrafter(nn.Module):
     # --- heads ---------------------------------------------------------------
 
     def _embed_input_tokens(self, tokens: mx.array) -> mx.array:
-        return self.embed_tokens(tokens) * self.embed_scale
+        h = self.embed_tokens(tokens)
+        if self.config.token_norm:
+            h = self.token_norm(h)
+        return h * self.embed_scale
 
     def _logits(self, hidden: mx.array) -> mx.array:
-        logits = self.lm_head(hidden)
+        logits = self._unpad(self.lm_head(hidden))
         if self.config.output_multiplier != 1.0:
             logits = logits * self.config.output_multiplier
         cap = self.config.final_logit_softcapping
         if cap:
             logits = mx.tanh(logits / cap) * cap
+        return logits
+
+    def _unpad(self, logits: mx.array) -> mx.array:
+        """Drop the head's padded columns (Inkling 2): drafts and the
+        selector tables cover vocab_size ids only."""
+        if self.config.padded_vocab_size:
+            cut = int(self.config.vocab_size) + logits.shape[-1] - int(
+                self.config.padded_vocab_size)
+            logits = logits[..., :cut]
         return logits
 
     # --- inject mode --------------------------------------------------------
@@ -1893,7 +1927,9 @@ class DFlash2Drafter(DFlashDrafter):
         super().__init__(config)
         self.candidate_selector = CandidateSelector(
             config.hidden_size, config.vocab_size, config.selector_rank,
-            config.selector_top_k)
+            config.selector_top_k,
+            (config.final_logit_softcapping or 0.0)
+            if config.selector_softcap_post else 0.0)
         # Outside the parameter tree: the lattice and path of the last greedy
         # draft.
         object.__setattr__(self, "_round_path", None)
@@ -1944,12 +1980,18 @@ class DFlash2Drafter(DFlashDrafter):
         if skip is not None:
             logits = head_rows(self.lm_head, h, *skip)
             if logits is not None:
+                logits = self._unpad(logits)
                 if self.config.output_multiplier != 1.0:
                     logits = logits * self.config.output_multiplier
                 cap = self.config.final_logit_softcapping
-                if cap:
+                if cap and not self.config.selector_softcap_post:
                     logits = mx.tanh(logits / cap) * cap
                 return logits, skip
+        if self.config.selector_softcap_post:
+            logits = self._unpad(self.lm_head(h))
+            if self.config.output_multiplier != 1.0:
+                logits = logits * self.config.output_multiplier
+            return logits, None
         return self._logits(h), None
 
     @property

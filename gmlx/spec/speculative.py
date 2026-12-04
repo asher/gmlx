@@ -335,10 +335,12 @@ _ASSUME_ACCEPT = env_bool("GMLX_SPEC_ASSUME_ACCEPT", False)
 # whole block read, on a model that offers it (reuse_verify_rows).
 _REUSE_ROWS = env_bool("GMLX_SPEC_REUSE_ROWS", False)
 # Rounds the assumed accept ran on: hits, misses, and hits whose block was
-# redrafted because the bonus fell in the id range its head skipped.
+# redrafted because the bonus fell in the id range its head skipped. The
+# cut_* counts are verifies built at the last cut's width during the draft
+# (GMLX_SPEC_CUT_PREDICT) that the cut then kept or rebuilt.
 _assume_stats = {"hit": 0, "miss": 0, "skip": 0, "counted": 0,
                  "ahead": 0, "ahead_cut": 0, "prebuilt": 0, "prebuilt_miss": 0,
-                 "nomark": 0, "nofit": 0}
+                 "nomark": 0, "nofit": 0, "cut_hit": 0, "cut_miss": 0}
 # The same submission with no assumption: the commit writes every row, and
 # the next draft reads the accepted count on the GPU (drafter counted_ok).
 # Same math as the plain order, the drafter's keys in another order.
@@ -347,15 +349,34 @@ _ACCEPT_COUNTED = env_bool("GMLX_SPEC_ACCEPT_COUNTED", True)
 # The verify of a B=1 round is submitted whole before the draft's row cut is
 # read, so the host does not wait for the draft: 1 after a round whose cut
 # kept every row, 2 every round. A cut that then keeps fewer rows is not
-# applied to that round, which verifies the whole block. Unset (-1): 1
+# applied to that round, which verifies the whole block. Unset (-1): 2
+# where the drafter asks for ahead_draft (drafter round_levers), else 1
 # where the verify goes as one submission (verify_submit), 0 elsewhere.
 _VERIFY_AHEAD = env_int("GMLX_SPEC_VERIFY_AHEAD", -1)
 # With VERIFY_AHEAD=2: the verify that goes ahead of its row cut runs the
 # rows the cut is expected to keep in place of the whole block. N >= 1: the
 # last known cut plus N - 1 rows. A cut that then keeps more rows loses
 # them for that round; one that keeps fewer is not applied, as without
-# the lever. 0 (off) verifies the whole block.
-_AHEAD_PREDICT = env_int("GMLX_SPEC_AHEAD_PREDICT", 0)
+# the lever. 0 (off) verifies the whole block. Unset (-1): 1 where the
+# drafter asks for ahead_draft, else 0.
+_AHEAD_PREDICT = env_int("GMLX_SPEC_AHEAD_PREDICT", -1)
+# With AHEAD_PREDICT on and a drafter whose draft costs a step a row
+# (draft_rows_cost): the drafter drafts only the rows that verify runs,
+# and scores one row past them so the next prediction can grow. Unset
+# (-1): on where the drafter asks for it, else off.
+_AHEAD_DRAFT = env_int("GMLX_SPEC_AHEAD_DRAFT", -1)
+# Deferred row cut: after a round whose cut kept fewer than every row, the
+# verify is built while the GPU runs the draft at the width of that cut, as
+# it is at the whole width after a round that kept every row. A cut that
+# then keeps another count takes the cache back and builds its own. Output
+# is the same either way. Unset (-1): on where the drafter asks for it
+# (drafter round_levers), else off.
+_CUT_PREDICT = env_int("GMLX_SPEC_CUT_PREDICT", -1)
+# A B=1 round's draft goes to the GPU as one command buffer a submission,
+# so its submit returns once encoded, not when the GPU is most of the way
+# through it, and the host builds the verify while the GPU drafts. Unset
+# (-1): on where the drafter asks for it, else off.
+_DRAFT_ONE_BUFFER = env_int("GMLX_SPEC_DRAFT_ONE_BUFFER", -1)
 # With the commit and next draft submitted behind a verify (assumed or
 # counted accept) and the next round's verify going ahead of its row cut,
 # that verify is built while the GPU runs this one and submitted as soon as
@@ -1577,11 +1598,19 @@ def _owned_decode_rounds(
     _cut_kwargs = {"defer_cut": True} if _defer_cut else {}
     # Whether the last cut kept every row: the next one mostly follows it.
     _cut_whole = True
+    # The drafts the last deferred cut kept (GMLX_SPEC_CUT_PREDICT).
+    _last_cut = None
 
     # One submission for the verify (GMLX_SPEC_VERIFY_ONE_SUBMIT): the graph
     # carries its command buffer boundaries and one async_eval submits it.
     _one_submit = _verify_submit.enabled(lm) and _ROUND_GATE <= 0
-    _ahead = _VERIFY_AHEAD if _VERIFY_AHEAD >= 0 else int(_one_submit)
+    # Round levers the drafter turns on where their switch is unset.
+    _levers = getattr(drafter, "round_levers", frozenset())
+    _ahead_lever = "ahead_draft" in _levers
+    _ahead = (_VERIFY_AHEAD if _VERIFY_AHEAD >= 0
+              else 2 if _ahead_lever else int(_one_submit))
+    _ahead_predict = (_AHEAD_PREDICT if _AHEAD_PREDICT >= 0
+                      else int(_ahead_lever))
     _verify_marks = ((lambda: _verify_submit.marks(lm)) if _one_submit
                      else contextlib.nullcontext)
 
@@ -1682,6 +1711,16 @@ def _owned_decode_rounds(
                  and gate_cost is None and _ROUND_GATE <= 0
                  and not _ROUND_PROFILE and copier is None
                  and callable(getattr(drafter, "pending_row_cut_array", None)))
+    _cut_predict = (_CUT_PREDICT > 0 if _CUT_PREDICT >= 0
+                    else "cut_predict" in _levers)
+    if (_DRAFT_ONE_BUFFER > 0 if _DRAFT_ONE_BUFFER >= 0
+            else "draft_one_buffer" in _levers):
+        from gmlx.serve.cb_phase import one_buffer as _draft_submit
+    else:
+        _draft_submit = contextlib.nullcontext
+    _ahead_draft = ((_AHEAD_DRAFT > 0 if _AHEAD_DRAFT >= 0 else _ahead_lever)
+                    and _ahead_ok and _ahead >= 2 and _ahead_predict > 0
+                    and getattr(drafter, "draft_rows_cost", False))
     _counted_ok = (_assume_ok and _ACCEPT_COUNTED
                    and callable(getattr(drafter, "counted_ok", None)))
     # GPU row cut: a drafter that leaves its block's keep count as an array
@@ -1705,9 +1744,9 @@ def _owned_decode_rounds(
 
     def _ahead_rows(most: int) -> int:
         """Drafts the next verify ahead of its cut runs, of ``most``."""
-        if _AHEAD_PREDICT <= 0 or _ahead < 2 or pred_cut[0] is None:
+        if _ahead_predict <= 0 or _ahead < 2 or pred_cut[0] is None:
             return most
-        return max(1, min(most, pred_cut[0] + _AHEAD_PREDICT - 1))
+        return max(1, min(most, pred_cut[0] + _ahead_predict - 1))
 
     def _drop_prebuilt() -> None:
         held = pre_verify[0]
@@ -1804,9 +1843,17 @@ def _owned_decode_rounds(
                     # the drafter's block this round, at its own length.
                     draft_tokens = mx.array([copied], dtype=token_dtype)
                 else:
-                    draft_tokens = sampler_rng.draft_tokens(
-                        _draft_block, b, hidden, None, bs, draft_sampler,
-                        token_dtype, **draft_kwargs, **_cut_kwargs)
+                    probe = {}
+                    if _ahead_draft and pred_cut[0] is not None:
+                        # The verify runs the predicted rows only, so the
+                        # drafter drafts those.
+                        bs = _ahead_rows(bs - 1) + 1
+                        probe = {"probe_next": True}
+                    with _draft_submit():
+                        draft_tokens = sampler_rng.draft_tokens(
+                            _draft_block, b, hidden, None, bs, draft_sampler,
+                            token_dtype, **draft_kwargs, **_cut_kwargs,
+                            **probe)
                     if _gpu_cut:
                         row_keep = drafter.take_row_keep()
                 # The drafter may return fewer drafts than requested (e.g. the
@@ -1834,11 +1881,13 @@ def _owned_decode_rounds(
                         gated = estimate.item() < threshold
 
                 # Deferred row cut: the block is whole and still running.
-                # After a round whose cut kept every row the next one
-                # mostly does too, so the full-width verify is built now,
-                # over a snapshot of the cache, while the GPU runs the
-                # draft. After a cut round, or on a stack the snapshot
-                # cannot copy, the build waits for the cut.
+                # The next cut mostly keeps what the last one did, so the
+                # verify is built now at that width (the whole block after
+                # a round that kept every row; the last cut's with
+                # CUT_PREDICT), over a snapshot of the cache, while the GPU
+                # runs the draft. A cut that keeps another count rebuilds.
+                # Without a prediction, or on a stack the snapshot cannot
+                # copy, the build waits for the cut.
                 cut_snap = None
                 go_ahead = (_ahead_ok and not gated and drafter.row_cut_pending
                             and (_cut_whole or _ahead >= 2))
@@ -1859,15 +1908,25 @@ def _owned_decode_rounds(
                         bs = n_cut + 1
                 elif _defer_cut and not copied and not gated \
                         and drafter.row_cut_pending:
-                    if _cut_whole:
+                    pred_w = (bs - 1 if _cut_whole
+                              else _last_cut if _cut_predict
+                              and _last_cut is not None
+                              and _last_cut < bs - 1 else None)
+                    cut_pred = pred_w is not None and not _cut_whole
+                    if pred_w is not None:
                         cut_snap = _cache_snapshot(prompt_cache)
                     if cut_snap is None:
                         draft_src = draft_tokens
                         n_cut = drafter.pending_row_cut()
                         _cut_whole = n_cut >= bs - 1
+                        _last_cut = n_cut
                         drafter.apply_row_cut(n_cut)
                         draft_tokens = _cut_drafts(draft_tokens, n_cut)
                         bs = n_cut + 1
+                    else:
+                        # The verify is built at the predicted width below.
+                        draft_src = draft_tokens
+                        draft_tokens = _cut_drafts(draft_tokens, pred_w)
                 elif _defer_cut and not copied and not gated:
                     # No cut pending (a row floor of 0): the block is whole
                     # as drafted, and the round commits ahead as one whose
@@ -1893,11 +1952,14 @@ def _owned_decode_rounds(
                             draft_tokens,
                             now=cut_snap is None and snap is None)
                     if cut_snap is not None:
-                        draft_src = draft_tokens
                         n_cut = drafter.pending_row_cut()     # waits for the draft
                         _cut_whole = n_cut >= bs - 1
+                        _last_cut = n_cut
                         drafter.apply_row_cut(n_cut)
-                        if not _cut_whole:
+                        hit = n_cut == int(draft_tokens.shape[1])
+                        if cut_pred:
+                            _assume_stats["cut_hit" if hit else "cut_miss"] += 1
+                        if not hit:
                             verify = None
                             _cache_restore(cut_snap)
                             cut_snap = None
@@ -1905,10 +1967,10 @@ def _owned_decode_rounds(
                                 # The cut block takes the table rows the
                                 # whole block read.
                                 _reuse_rows(prompt_cache)
-                            draft_tokens = _cut_drafts(draft_tokens, n_cut)
-                            bs = n_cut + 1
+                            draft_tokens = _cut_drafts(draft_src, n_cut)
                             verify = _build_verify(draft_tokens,
                                                    now=snap is None)
+                        bs = n_cut + 1
                         # Dropped before the verify runs: a live handle on a
                         # cache buffer keeps a layer's write from reusing it.
                         cut_snap = None
@@ -2197,6 +2259,7 @@ def _owned_decode_rounds(
                 # Evaluated with the block: no wait.
                 pred_cut[0] = max(1, int(keep_late.item()))
                 _cut_whole = pred_cut[0] >= bs - 1
+                _last_cut = pred_cut[0]
                 _assume_stats["ahead"] += 1
                 _assume_stats["ahead_cut"] += not _cut_whole
             if top2_stash is not None:

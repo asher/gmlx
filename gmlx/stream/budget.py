@@ -342,14 +342,25 @@ def prefill_activation_bytes(cfg, step: int | None = None,
     streams = max(1, _width(c, *_STREAMS))
     per_row = 4 * (4 * hidden * streams + heads * head_dim
                    + k * (2 * expert_in + 3 * ff))
+    return per_row * chunk_rows(cfg, step, resident)
+
+
+def chunk_rows(cfg, step: int | None = None, resident: bool = False) -> int:
+    """Rows of the widest prefill chunk of the model ``cfg`` describes:
+    ``resident_prefill_rows`` for a load that keeps its experts in memory,
+    else ``prefill_rows``."""
+    from gmlx.serve.mem_preflight import _get
+
+    text = _get(cfg, "text_config")
+    c = text if text is not None else cfg
     mt = _get(c, "model_type") or _get(cfg, "model_type")
     mt = mt if isinstance(mt, str) else None
     if resident:
         from gmlx.gen.prefill_decay import _EXPERTS
 
-        return per_row * resident_prefill_rows(step, mt, _width(c, *_EXPERTS),
-                                               k)
-    return per_row * prefill_rows(mt, step)
+        return resident_prefill_rows(step, mt, _width(c, *_EXPERTS),
+                                     _width(c, *_TOP_K))
+    return prefill_rows(mt, step)
 
 
 def pool_override() -> int | None:
@@ -396,16 +407,14 @@ def price_room(costs, trained_ctx, ws: float, transient: float,
     from gmlx.serve.mem_preflight import prompt_kv_bytes
     from gmlx.serve.memory import priced_admit_reserve_bytes
 
-    depth = max(1, int(depth) if depth else env_int(
-        "GMLX_STREAM_KV_CTX", _DEFAULT_CTX))
+    depth = room_depth(depth)
     width = max(1, env_int("GMLX_STREAM_KV_WIDTH", 1))
     legacy = legacy_room_bytes()
     flat = KvRoom(legacy, depth, width, 0, 0, 0, priced=False,
                   pool_bytes=pool_bytes(0, fallback=legacy))
     if os.environ.get("GMLX_DECODE_KV_RESERVE_GB", "") or not costs or not ws:
         return flat
-    if isinstance(trained_ctx, int) and trained_ctx > 0:
-        depth = min(depth, trained_ctx)
+    depth = room_depth(depth, trained_ctx)
     kv = int(prompt_kv_bytes(costs, depth) * width)
     # Serve decodes a batch up to the decode batch cap on a streamed model
     # too, so the reserve covers that many rows at the room's depth.
@@ -416,6 +425,34 @@ def price_room(costs, trained_ctx, ws: float, transient: float,
     return KvRoom(kv + int(transient) + act + pool + reserve, depth, width,
                   kv, int(transient), reserve, priced=True,
                   activation_bytes=act, pool_bytes=pool)
+
+
+def room_depth(depth: int | None = None, trained_ctx=None) -> int:
+    """The tokens a KV room prices: ``depth``, else
+    ``GMLX_STREAM_KV_CTX``, at most the trained context."""
+    depth = max(1, int(depth) if depth else env_int(
+        "GMLX_STREAM_KV_CTX", _DEFAULT_CTX))
+    if isinstance(trained_ctx, int) and trained_ctx > 0:
+        depth = min(depth, trained_ctx)
+    return depth
+
+
+def room_score_bytes(cfg, heads, kv_fp16: bool, depth: int,
+                     step: int) -> float:
+    """The prefill score transient a KV room keeps: the price of the
+    model type's profile declaration at ``depth`` and a ``step`` chunk,
+    held at the cap, else the cap."""
+    from gmlx.gen.prefill_decay import (_cap_bytes, declared_transient_bytes,
+                                        transient_declaration)
+
+    cap = _cap_bytes()
+    decl = transient_declaration(cfg)
+    if decl is not None and decl.profile is not None:
+        price = declared_transient_bytes(decl, heads, kv_fp16, depth, 0, cap,
+                                         step, hold_at_cap=True)
+        if price is not None:
+            return price
+    return cap
 
 
 def kv_room_bytes(gguf_path: str | None, env: dict | None = None,
@@ -431,16 +468,18 @@ def kv_room_bytes(gguf_path: str | None, env: dict | None = None,
     if os.environ.get("GMLX_DECODE_KV_RESERVE_GB", "") or not gguf_path:
         return price_room(None, None, 0, 0, depth=depth)
     try:
-        from gmlx.gen.prefill_decay import _cap_bytes
         from gmlx.serve.capacity import boot_costs, working_set_bytes
 
         priced = boot_costs(gguf_path, env)
         ws = working_set_bytes()
         if priced is None or not ws:
             return price_room(None, None, 0, 0, depth=depth)
-        cfg, costs, _, _ = priced
-        return price_room(costs, cfg.get("max_position_embeddings"), ws,
-                          _cap_bytes(),
+        cfg, costs, heads, kv_fp16 = priced
+        trained = cfg.get("max_position_embeddings")
+        scores = room_score_bytes(cfg, heads, kv_fp16,
+                                  room_depth(depth, trained),
+                                  chunk_rows(cfg, step, resident))
+        return price_room(costs, trained, ws, scores,
                           prefill_activation_bytes(cfg, step, resident),
                           depth=depth)
     except Exception:
@@ -790,7 +829,9 @@ class WireCheck:
     (``check_wire_beside_drafter``): to keep the experts in memory when
     it fits, else because they stream. ``table_bytes`` are streamable
     tables the load reads from the file to get under live memory
-    (``check_wire_with_tables``), out of ``wire_bytes``. ``settle_bytes``
+    (``check_wire_with_tables``), out of ``wire_bytes``. ``tipped_bytes``
+    is a drafter a flag asked for, without which the set would stay in
+    memory (``check_wire_beside_drafter``). ``settle_bytes``
     is the memory not wired a set under the budget that keeps more in
     memory than this check needs beside its keep, 0 when none does
     (``settled_wire_check``)."""
@@ -805,6 +846,7 @@ class WireCheck:
     settle_bytes: int = 0
     cap_bytes: int | None = None
     room_bytes: int = 0
+    tipped_bytes: int = 0
 
     @property
     def past_ram(self) -> bool:
@@ -829,11 +871,16 @@ class WireCheck:
     def line(self, room: KvRoom | None = None,
              depth: int | None = None) -> str:
         """The stream line of a failed check, in GB: its fixed sentence,
-        the leg that failed, and the ways to keep the experts in memory.
-        ``room`` is the KV room the keep holds, priced at ``depth``
-        (``wire_room_label``) unless it is flat. A set larger than RAM
-        gets the reason and the numbers, with no lever."""
+        the leg that failed, the drafter that tipped it, and the ways to
+        keep the experts in memory. ``room`` is the KV room the keep
+        holds, priced at ``depth`` (``wire_room_label``) unless it is
+        flat. A set larger than RAM gets the reason and the numbers, with
+        no lever."""
         lever = "" if self.past_ram else f" {OVERCOMMIT_LEVER}"
+        if self.tipped_bytes:
+            lever = (f" The {_gb(self.tipped_bytes)} MTP drafter asked for "
+                     "tips them over, and without it they stay in "
+                     f"memory.{lever}")
         if self.reason == "budget":
             past = " and more than RAM" if self.past_ram else ""
             return (f"{STREAM_OVER_BUDGET}: holding them takes "
@@ -917,7 +964,8 @@ def check_wire_beside_drafter(set_bytes: int, drafter_bytes: int, *,
                               auto: bool, room_bytes: int,
                               alone_room_bytes: int | None = None,
                               kept_streamed: bool = False,
-                              budget: int | None = None) -> WireCheck:
+                              budget: int | None = None,
+                              hold: bool = False) -> WireCheck:
     """``check_resident_wire`` for a resident set that an MTP drafter of
     ``drafter_bytes`` loads beside. An ``auto`` drafter (no flag asked
     for it) that tips the set over is dropped: the check of the set
@@ -927,15 +975,31 @@ def check_wire_beside_drafter(set_bytes: int, drafter_bytes: int, *,
     auto MTP off. When it does not, the experts stream, and a streamed
     load takes no auto drafter, unless it is ``kept_streamed`` (a VLM's
     text-only MTP), which the check then counts, as a drafter a flag
-    asked for."""
+    asked for. A drafter a flag asked for loads and the experts stream;
+    when the set fits alone, ``tipped_bytes`` says so. A ``hold`` drafter
+    (``discovery.drafter_holds_experts``) that tips only the budget of a
+    set that fits alone is judged again without the budget: on free RAM
+    less the keep, the wired cap and RAM. The pair stays in memory when
+    that fits."""
     check = check_resident_wire(set_bytes + drafter_bytes,
                                 room_bytes=room_bytes, budget=budget)
-    if check.fits or not (auto and drafter_bytes):
+    if check.fits or not drafter_bytes:
         return check
     alone = check_resident_wire(
         set_bytes, budget=budget,
         room_bytes=room_bytes if alone_room_bytes is None else alone_room_bytes)
-    settle = max(check.settle_bytes, alone.settle_bytes)
+    held_settle = 0
+    if hold and alone.fits and check.reason == "budget":
+        held = check_resident_wire(set_bytes + drafter_bytes,
+                                   room_bytes=room_bytes)
+        if held.fits:
+            return held
+        held_settle = held.settle_bytes
+    if not auto:
+        return (replace(check, tipped_bytes=drafter_bytes,
+                        settle_bytes=max(check.settle_bytes, held_settle))
+                if alone.fits else check)
+    settle = max(check.settle_bytes, alone.settle_bytes, held_settle)
     if alone.fits or not kept_streamed:
         return replace(alone, dropped_bytes=drafter_bytes, settle_bytes=settle)
     return replace(check, settle_bytes=settle)
@@ -953,7 +1017,8 @@ def check_wire_with_tables(set_bytes: int, table_bytes: int,
                            room_bytes: int,
                            alone_room_bytes: int | None = None,
                            kept_streamed: bool = False,
-                           budget: int | None = None) -> WireCheck:
+                           budget: int | None = None,
+                           hold: bool = False) -> WireCheck:
     """``check_wire_beside_drafter`` with the table-only step first. A set
     that does not keep its experts and its auto drafter in memory, and
     holds ``table_bytes`` of streamable tables, is judged again without
@@ -966,7 +1031,7 @@ def check_wire_with_tables(set_bytes: int, table_bytes: int,
         return check_wire_beside_drafter(
             n, drafter_bytes, auto=auto, room_bytes=room_bytes,
             alone_room_bytes=alone_room_bytes, kept_streamed=kept_streamed,
-            budget=budget)
+            budget=budget, hold=hold)
 
     check = judge(set_bytes)
     if (not table_bytes or (check.fits and not check.mtp_off)

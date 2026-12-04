@@ -15,7 +15,6 @@ import pytest
 import gmlx.spec.speculative as spec
 from gmlx import lora_rows
 from gmlx.load.modules import LoRAKQuantEmbedding, lora_base
-from gmlx.spec.speculative import _width_cap_logged
 
 from test_mtp_width_cap import _FakeCache
 from test_spec_logprobs import V, _ChainDrafter, _TableLM
@@ -29,12 +28,12 @@ def _clean(monkeypatch):
     monkeypatch.setattr(spec, "_ROUND_GATE", 0.0)
     monkeypatch.setattr(spec, "_ROUND_GATE_AUTO", False)
     spec._width_cap_memo = ("", None)
-    _width_cap_logged.clear()
+    spec._width_cap_logged.clear()
     lora_rows.configure("rows", 1)
     yield
     lora_rows.configure("static", 1)
     spec._width_cap_memo = ("", None)
-    _width_cap_logged.clear()
+    spec._width_cap_logged.clear()
 
 
 def _table():

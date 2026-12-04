@@ -164,7 +164,7 @@ ROWS: dict[str, Row] = {
         ("<|start_of_role|>", "<|end_of_role|>", "<|end_of_text|>")),
     "fixtures/hy4_flash_template.jinja": Row(
         "hy_v4_flash", _HY4, ({}, WAIT),
-        ({"reasoning_effort": "no_think"}, BARE), WAIT, _HY4_SINGLES,
+        ({"reasoning_effort": "no_think"}, BARE), BARE, _HY4_SINGLES,
         vlm="hy_v4_flash_vl"),
     "fixtures/image/flux2_klein_chat_template.jinja": Row(exclude=_IMAGE),
     "fixtures/image/flux3_klein_chat_template.jinja": Row(exclude=_IMAGE),
@@ -179,10 +179,10 @@ ROWS: dict[str, Row] = {
         ({"reasoning_effort": "low"}, WAIT), WAIT, _K2_SINGLES),
     "fixtures/kimi_k25_template.jinja": Row(
         "deepseek_v3", _THINK, ({"thinking": True}, WAIT),
-        ({"thinking": False}, BARE), WAIT, _THINK_SINGLES, vlm="kimi_k25"),
+        ({"thinking": False}, BARE), BARE, _THINK_SINGLES, vlm="kimi_k25"),
     "fixtures/kimi_k3_template.jinja": Row(
         "kimi_k3", _XTML, ({"thinking": True}, HEADER),
-        ({"thinking": False}, BARE), HEADER, _XTML_SINGLES),
+        ({"thinking": False}, BARE), BARE, _XTML_SINGLES),
     "fixtures/minicpmv46_template.jinja": Row(
         "qwen3", _THINK, (_ON, WAIT), (_OFF, BARE), BARE, _THINK_SINGLES,
         vlm="minicpmv4_6"),

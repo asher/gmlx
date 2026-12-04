@@ -14,7 +14,6 @@ tests/stream/test_prefill_feeder.py::test_prefill_pass_seeds_decode_arena  # slo
 tests/serve/test_server_patches.py::test_keepalive_sse_injects_comment_on_silence  # silence four times the keepalive interval
 tests/stream/test_decode_feeder.py::test_prestage_wedge_quarantines  # outlives the 0.2 s read timeout
 tests/test_comfyui_pack_runtime.py::test_a_kept_list_is_probed_again_after_keep_seconds  # outlives keep_seconds
-tests/image/test_image_vae_memory.py::test_a_512_decode_stays_under_the_fitted_footprint  # the memory sampler takes its baseline
 
 # A wait before a check that something did not happen: load can only hide a bug.
 tests/serve/test_hf_cache.py::test_network_fetch_waits_for_offline_window  # the fetch stays blocked while the window is open
