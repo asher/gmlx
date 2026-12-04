@@ -256,6 +256,13 @@ def test_thinking_off_on_a_template_with_no_off_level(served, body):
     assert _render(template=NO_OFF, **out).endswith("<think></think>")
 
 
+@pytest.mark.parametrize("template", [NO_OFF, NEEDS_SYSTEM])
+def test_an_off_effort_beats_the_switch_with_no_off_level(template):
+    for effort in ("off", "none"):
+        out = map_thinking_controls({}, "on", effort, template)
+        assert out == {"enable_thinking": False}
+
+
 def test_thinking_off_on_a_template_that_spells_off_none(served):
     assert effort_dialect(NONE_OFF)[1] == "none"
     assert qwen4_effort("off", NONE_OFF) == "none"

@@ -946,6 +946,7 @@ def map_thinking_controls(base: dict, thinking=None, reasoning_effort=None,
     _warn = warn or (lambda msg: None)
     out = dict(base)
     dialect = effort_dialect(template)
+    effort_off = False
     if reasoning_effort is not None and dialect is not None:
         try:
             spelled = dialect[0](reasoning_effort)
@@ -957,6 +958,7 @@ def map_thinking_controls(base: dict, thinking=None, reasoning_effort=None,
                 # Off on a Qwen4 template with no off level: the switch.
                 out["enable_thinking"] = False
                 out.pop("reasoning_effort", None)
+                effort_off = True
         reasoning_effort = spelled
     if reasoning_effort is not None:
         name = _effort_variable(template)
@@ -989,7 +991,8 @@ def map_thinking_controls(base: dict, thinking=None, reasoning_effort=None,
     elif qwen4_template(template):
         # Off is the template's off effort; an explicit level wins, as on
         # Inkling.
-        out["enable_thinking"] = mode == "on"
+        if not effort_off:
+            out["enable_thinking"] = mode == "on"
         off = qwen4_off(template)
         if mode == "off" and off is not None:
             out.setdefault("reasoning_effort", off)
