@@ -1031,6 +1031,20 @@ def test_the_loader_refuses_a_file_that_does_not_fill_the_drafter(tmp_path):
                       HyV4FlashDFly2Drafter)
 
 
+@pytest.mark.parametrize("model_type", [
+    None, 3, "hy_v4", np.str_("hy_v4"), np.array("hy_v4_flash")])
+def test_the_loader_refuses_a_target_that_is_not_hy4_flash(model_type):
+    """A target config whose model type is not Hy4-flash's name, or no
+    name at all, is refused before the file is read."""
+    from gmlx.spec.mtp_load import _load_hy_v4_flash_dfly2_drafter
+
+    with pytest.raises(ValueError,
+                       match="drives a Hy4-flash target, not"):
+        _load_hy_v4_flash_dfly2_drafter(
+            "d.gguf", None, {"model_type": model_type}, arrays={},
+            kquant_meta={}, meta={})
+
+
 def test_the_loader_refuses_mla_lengths_other_than_the_target_s(tmp_path):
     lm = _lm()
     args = lm.args
