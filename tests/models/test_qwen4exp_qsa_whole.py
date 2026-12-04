@@ -166,12 +166,18 @@ def test_decode_steps_between_whole_layer_rounds(monkeypatch):
     _equal(plain, whole)
 
 
-def test_decode_steps_replay_whole_layer_records(monkeypatch):
+@pytest.mark.parametrize("in_place", [True, False])
+def test_decode_steps_replay_whole_layer_records(monkeypatch, in_place):
     # GMLX_Q4_DECODE_FUSED with the whole forms on (by hand, or with the
     # bound verify): a one-row step's attention layers replay a whole-layer
     # record of their own, keyed by the step's place in the compression
-    # block, and carry the plain bits through folds of the tail.
+    # block, and carry the plain bits through folds of the tail. The core
+    # is the plain path's: K and V read in place, or their gather with
+    # GMLX_Q4_QSA_ROWS_DECODE=0.
     from gmlx.models.qwen4_exp import verify_bound as vb
+
+    if not in_place:
+        monkeypatch.setenv("GMLX_Q4_QSA_ROWS_DECODE", "0")
 
     monkeypatch.setattr(q4, "_DECODE_FUSED", False)
     _, plain = _walk(monkeypatch, "plain", passes=1, tail=16, decode=56)

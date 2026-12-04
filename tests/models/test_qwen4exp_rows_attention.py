@@ -1,8 +1,8 @@
 """Decode rows and verify-width blocks past the sparse boundary on the kq
 paged-rows kernel: each query walks its own selected blocks and its own
-tail block, with K and V read in place. The outputs match the gathered path with the
-rows in the cache tail and in its base, and the blocks the kernel does not
-serve keep the gathered path."""
+tail block, with K and V read in place. The outputs match the gathered
+path with the rows in the cache tail and in its base, and the blocks the
+kernel does not serve keep the gathered path."""
 
 from __future__ import annotations
 

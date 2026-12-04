@@ -220,6 +220,13 @@ class HyperConnection(nn.Module):
             if types is not None:
                 # One op with no copies, for the weights of any codec it
                 # reads.
+                if (h.dtype == mx.float32
+                        and self.__dict__.get("_hcmix_wire")
+                        and _hc_mix_narrow()):
+                    return _kq_hc_mix()(
+                        h, self.norm.weight, down.weight, inject.weight,
+                        up.weight, self.norm.eps,
+                        mixed_dtype=self.norm.weight.dtype, **types)
                 return _kq_hc_mix()(h, self.norm.weight, down.weight,
                                     inject.weight, up.weight, self.norm.eps,
                                     **types)
@@ -303,6 +310,11 @@ class HyperConnection(nn.Module):
                     types = {} if codecs == _HC_Q8_MIX else {
                         f"{k}_type": "" if v in _HC_FLOAT_CODEC_NAMES else v
                         for k, v in found.items()}
+                    # A quantized file: the layers that read the mixed
+                    # row narrow it first. A float file keeps the row of
+                    # float32 streams float32.
+                    self.__dict__["_hcmix_wire"] = not (
+                        {found["down"], found["up"]} & _HC_FLOAT_CODEC_NAMES)
             self.__dict__["_hcmix_cache"] = types
         if types is False or not (h_dtype == mx.float32
                                   or h_dtype == self.norm.weight.dtype):
@@ -1043,6 +1055,28 @@ def _kq_hc_mix():
             fn = getattr(_kq, "hc_lowrank_mix", None)
         _kq_hc_mix_fn = fn
     return _kq_hc_mix_fn
+
+
+_kq_hc_mix_narrows = None
+
+
+def _hc_mix_narrow() -> bool:
+    """True when the one-op mixer of a quantized file writes the mixed row
+    of float32 streams in the norm gain's 16-bit dtype (hc_lowrank_mix
+    ``mixed_dtype``): the quantized projections that read the row run in
+    that dtype and would cast it first. ``GMLX_Q4_HC_MIX_NARROW=0`` keeps
+    the float32 row."""
+    global _kq_hc_mix_narrows
+    if _kq_hc_mix_narrows is None:
+        ok = False
+        if _kq_hc_mix() is not None:
+            import mlx_kquant as _kq
+            ok = "mixed_dtype" in (_kq.hc_lowrank_mix.__doc__ or "")
+        _kq_hc_mix_narrows = ok
+    if not _kq_hc_mix_narrows:
+        return False
+    from gmlx.envflags import env_bool
+    return env_bool("GMLX_Q4_HC_MIX_NARROW", True)
 
 
 # A float weight's codec name for hc_lowrank_mix.
@@ -3726,10 +3760,11 @@ def _fused_ple_verify(layer, ple, h, emb, cache):
 
 
 def _whole_key(h_shape, h_dtype, c, L: int) -> tuple:
-    # one row: its tail rows are a shape of the gather
+    # one row: its core follows the decode lever, and where it gathers,
+    # its tail rows are a shape of the gather
     return ("whole", h_shape, h_dtype, c._kb.shape, c._kb.dtype,
             c._vb.shape, c._ib.shape, c._nbb,
-            (c.offset + 1) % c.ratio if L == 1 else 0)
+            ((c.offset + 1) % c.ratio, _qsa_rows_decode()) if L == 1 else 0)
 
 
 def _whole_d_key(h_shape, h_dtype, c, cap: int) -> tuple:
