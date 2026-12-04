@@ -2422,7 +2422,8 @@ def _load_hy_v4_flash_dfly2_drafter(
     from gmlx.models.hy_v4_flash.model import ModelArgs
 
     family = target_config_dict.get("model_type")
-    if family not in _arch_table.DFLASH_CONTAINER_TARGETS["dfly2"]:
+    if (not isinstance(family, str)
+            or family not in _arch_table.DFLASH_CONTAINER_TARGETS["dfly2"]):
         raise ValueError(
             f"{draft_gguf_path}: a dfly2 drafter drives a Hy4-flash target, "
             f"not {family!r}")
