@@ -131,14 +131,17 @@ def install_pooling_apc_support() -> None:
                         })
             return ok
         remainder = c.remainder
-        if remainder is None or isinstance(remainder, mx.array):
-            # The open group's row count is a host int; a cache without one
-            # holds no state a shard can restore.
+        if remainder is None or (isinstance(remainder, mx.array) and (
+                remainder.ndim
+                or not mx.issubdtype(remainder.dtype, mx.integer))):
+            # The open group's row count, a host or 0-d integer; a cache
+            # without one holds no state a shard can restore.
             return False
+        remainder = int(remainder)
         metadata[f"{prefix}_kind"] = "kq_pooling"
         metadata[f"{prefix}_ratio"] = str(int(c.ratio))
         metadata[f"{prefix}_lookback"] = "1" if c.lookback else "0"
-        metadata[f"{prefix}_remainder"] = str(int(remainder))
+        metadata[f"{prefix}_remainder"] = str(remainder)
         metadata[f"{prefix}_plen"] = str(int(c._plen))
         metadata[f"{prefix}_qbits"] = str(int(c._qbits or 0))
         metadata[f"{prefix}_qgroup"] = str(int(c._qgroup))
@@ -146,9 +149,9 @@ def install_pooling_apc_support() -> None:
         metadata[f"{prefix}_fp4"] = (
             str(c._fp4_dtype).split(".")[-1] if c._fp4 else ""
         )
-        if c.buf_kv is not None and c.remainder > 0:
-            arrays[f"{prefix}_rk"] = c.buf_kv[:, : c.remainder]
-            arrays[f"{prefix}_rg"] = c.buf_gate[:, : c.remainder]
+        if c.buf_kv is not None and remainder > 0:
+            arrays[f"{prefix}_rk"] = c.buf_kv[:, :remainder]
+            arrays[f"{prefix}_rg"] = c.buf_gate[:, :remainder]
         if c._plen > 0:
             if isinstance(c._pbuf, tuple):
                 for name, b in zip(("pq", "ps", "pb"), c._pbuf):
