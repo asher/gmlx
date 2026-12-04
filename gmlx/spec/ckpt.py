@@ -410,9 +410,9 @@ def _ckpt_origin(batch, restored: int, block_size: int,
     system prefix ``anchor`` when one cuts the prompt above it. The arm
     prices this grid against the others and keeps the cheapest.
     Recurrent layouts keep the absolute grid, since off-grid chunking
-    drifts their state. Below a rotating window the store takes only
-    block-aligned positions, so an off-block prefix there snaps down to
-    its block."""
+    drifts their state. An off-block prefix below a rotating window
+    snaps down to its block, though the store keeps a rot tail there
+    too."""
     start = max(restored, anchor or 0)
     if start <= 0:
         return 0
@@ -680,8 +680,8 @@ def _ckpt_replay_boundary(batch, meta, restored: int,
     recurrent state is prompt-length-independent (>100 MB per record on
     27B-class), and short-prompt records would churn the LRU out of the
     deep-conversation records it exists to protect. Rotating layouts
-    need N-1 at or past the window (below it the store's grid gate
-    declines). Kill switch: GMLX_APC_CKPT_REPLAY=0.
+    arm N-1 only at or past the window, though the store keeps a rot
+    tail below it. Kill switch: GMLX_APC_CKPT_REPLAY=0.
 
     An MTP batch whose last chunk runs the last token
     (GMLX_SPEC_LAST_IN_CHUNK) has no pause at N-1: its first cache level
@@ -713,8 +713,9 @@ def _ckpt_turn_boundaries(batch, meta, restored: int, block_size: int,
     stored only above it can never serve turn 2 (how multi-turn adoption
     silently died). Every layout gets the grid point at or below
     p_stable (drift-free for chunk-shape-sensitive state); rot-only
-    layouts also pause exactly at p_stable (attention splits exactly;
-    needs the window wrapped). GMLX_APC_CKPT_TURN=0 disables these and
+    layouts also pause exactly at p_stable (attention splits exactly),
+    armed only once the window has wrapped, though the store keeps a rot
+    tail below the wrap. GMLX_APC_CKPT_TURN=0 disables these and
     with them the p=N drop gate. ``grid`` as in ``_ckpt_cursor_init``.
     """
     grid = grid or (_ckpt_origin(batch, restored, block_size),
@@ -783,8 +784,7 @@ def _ckpt_sys_boundary(batch, meta, restored: int,
     the chunk grid (off-grid chunking drifts GDN state) and keep the
     replay byte floor (recurrent state is prompt-length-independent, so
     a tiny anchor costs the same >100 MB clone as a deep one);
-    attention layouts snap to the block grid, which also satisfies the
-    rotating store's below-window grid gate. GMLX_APC_CKPT_SYS=0
+    attention layouts snap to the block grid. GMLX_APC_CKPT_SYS=0
     disables; GMLX_APC_CKPT_SYS_MIN floors the position (a sub-floor
     shared prefix re-prefills in milliseconds and is not worth a
     record).
