@@ -226,6 +226,7 @@ fusions.
 | `GMLX_Q4_HC_INJECT_F32=0` | Keep the inject rows of a merged Qwen4 `hc_*_down_inject` tensor as wire, not float32. The residual streams then run in half precision and decode is slower. |
 | `GMLX_Q4_QSA_NORM_ROPE=0` | Run the Flash-Next indexer norm and rope as op chains, not one fused kernel. |
 | `GMLX_Q4_QSA_ROWS_SDPA=0` | Flash-Next sparse attention over a block of queries gathers its pages, not reading them in place through kq paged rows. |
+| `GMLX_Q4_QSA_ROWS_DECODE=0` | A Qwen4 or Flash-Next decode step past the sparse boundary keeps the paged decode kernel, not kq paged rows. Its low bits change. |
 | `GMLX_Q4_QSA_ROWS_PREFILL=0` | A Flash-Next prefill chunk past the sparse boundary keeps the block-sparse kernel, not kq paged rows, on a GPU with tensor-op units. |
 | `GMLX_FUSED_MOE_SWIGLU_OAI=0` | Run MiniMax-M3 MoE layers on the stock expert gathers, with the shared expert as its own MLP. `=1` fuses every codec, even where that is slower. |
 | `GMLX_FUSED_MOE_SITU=0` | Run Kimi K3 and Inkling 2 experts on the stock gathers instead of the fused situ gate and up gather. |

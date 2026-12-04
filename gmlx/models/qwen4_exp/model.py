@@ -1145,6 +1145,15 @@ def _kq_paged_rows():
 _kq_nax_ok = None
 
 
+def _qsa_rows_decode() -> bool:
+    """True when a one-row call past the sparse boundary reads K and V in
+    place through the kq paged-rows kernel. ``GMLX_Q4_QSA_ROWS_DECODE=0``
+    keeps the paged decode kernel, over a gather of the selected rows when
+    the cache has rows in its tail."""
+    from gmlx.envflags import env_bool
+    return env_bool("GMLX_Q4_QSA_ROWS_DECODE", True)
+
+
 def _kq_rows_prefill() -> bool:
     """True when a prefill chunk past the sparse boundary takes the kq
     paged-rows kernel, each query walking its own pages, instead of the
@@ -2546,11 +2555,12 @@ class Attention(nn.Module):
 
     def _rows_kernel(self, q, k, v, cache, seg, L):
         """The kq paged-rows sdpa when it serves this block, else None: a
-        verify-width block or a prefill chunk (_kq_rows_prefill), a page
-        size and head grouping the kernel is built for, and q, K and V in
-        one 16-bit float dtype."""
+        verify-width block, one row (_qsa_rows_decode) or a prefill chunk
+        (_kq_rows_prefill), a page size and head grouping the kernel is
+        built for, and q, K and V in one 16-bit float dtype."""
         H, Hkv, D = self.num_attention_heads, self.num_key_value_heads, self.head_dim
-        if not ((2 <= L <= 16 or (L > 16 and _kq_rows_prefill()))
+        lo = 1 if _qsa_rows_decode() else 2
+        if not ((lo <= L <= 16 or (L > 16 and _kq_rows_prefill()))
                 and self.ratio in _KQ_ROWS_PAGES.get(D, ())
                 and H % Hkv == 0 and H // Hkv <= 16
                 and q.dtype in (mx.bfloat16, mx.float16)):
@@ -2565,9 +2575,10 @@ class Attention(nn.Module):
 
     def _rows_attention(self, q, k, v, cache, seg, sel, complete, offset, L,
                         rows):
-        """Verify block: each query walks its own selected blocks and its
-        own tail block as pages, in one dispatch, with K and V read in place
-        (the cache base and its tail when ``seg``). No per-query K/V copy."""
+        """Decode row or verify block: each query walks its own selected
+        blocks and its own tail block as pages, in one dispatch, with K and
+        V read in place (the cache base and its tail when ``seg``). No
+        per-query K/V copy."""
         B = q.shape[0]
         # Each query's own tail block, ends // ratio, is the page the kernel
         # adds to its list.
@@ -2658,7 +2669,8 @@ class Attention(nn.Module):
 
     def _segmented_attention(self, q, cache, sel, complete, offset, L,
                              key_len, paged):
-        """Decode / verify over a cache with rows in its tail: gather the
+        """Decode / verify over a cache with rows in its tail, where the
+        paged-rows kernel does not serve it (_rows_kernel): gather the
         selected rows from both segments in one dispatch, then attend over
         the compact copy. At L=1 the paged kernel walks it as consecutive
         pages, the same rows in the same order as ``_paged_attention``."""

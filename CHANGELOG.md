@@ -10,6 +10,8 @@ adhere to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 - New prompts on Qwen4 and Qwen3.8-Flash-Next no longer prefill slower until
   the model file is in the page cache: its table is read in when memory is free.
+- Qwen4 and Qwen3.8-Flash-Next decode faster past 2,048 tokens of context,
+  most with several requests at once. The low bits of a reply's logits change.
 
 ### Fixed
 
