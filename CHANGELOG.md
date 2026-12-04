@@ -6,6 +6,8 @@ adhere to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.5.10] - 2026-12-03
+
 ### Added
 
 - Qwen4 GGUFs run, MoE and dense, with speculative decoding on the MTP head
