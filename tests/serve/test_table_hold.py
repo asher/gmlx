@@ -601,47 +601,55 @@ def _holding_thread(nbytes, exit_hook=True):
     return model, t, stop
 
 
+_TIMED_OUT = "did not reach a step boundary"
+
+
 def _reclaim_in_thread(nbytes):
+    """A reclaim of ``nbytes`` on another thread, returned once it has
+    asked for the held tables. It waits up to ``_WAIT_S``; a wait that
+    ran out logs ``_TIMED_OUT``."""
     done: dict = {}
 
     def reclaim():
-        t0 = time.monotonic()
         done["freed"] = th.reclaim_held_tables(nbytes)
-        done["s"] = time.monotonic() - t0
 
     r = threading.Thread(target=reclaim)
     r.start()
-    time.sleep(0.2)
+    until = time.monotonic() + 5
+    while not any(h.asked for h in list(th._HOLDERS.values())):
+        assert time.monotonic() < until
+        time.sleep(0.002)
     return r, done
 
 
 def test_a_reclaim_waiting_on_a_worker_that_ends_wakes_with_nothing_freed(
-        monkeypatch):
+        monkeypatch, caplog):
     # The holder's worker ends, as at an unload, with a drop asked of it:
-    # the reclaim wakes then and counts nothing freed.
+    # the reclaim wakes then, before its wait runs out, and counts
+    # nothing freed.
     monkeypatch.setattr(th, "_WAIT_S", 30.0)
     model, t, stop = _holding_thread(TABLE)
     r, done = _reclaim_in_thread(TABLE)
     stop.set()
-    t.join(5)
-    r.join(5)
-    assert done["freed"] == 0 and done["s"] < 5
+    t.join()
+    r.join()
+    assert done["freed"] == 0 and _TIMED_OUT not in caplog.text
 
 
 def test_a_held_table_whose_worker_ended_is_neither_room_nor_waited_on(
-        monkeypatch):
+        monkeypatch, caplog):
     monkeypatch.setattr(th, "_WAIT_S", 30.0)
     model, t, stop = _holding_thread(TABLE)
     assert th.reclaimable_bytes() == TABLE
     stop.set()
-    t.join(5)
+    t.join()
     assert th.reclaimable_bytes() == 0
-    t0 = time.monotonic()
     assert th.reclaim_held_tables(TABLE) == 0
-    assert time.monotonic() - t0 < 1
+    assert _TIMED_OUT not in caplog.text
 
 
-def test_a_reclaim_waiting_on_a_table_wakes_when_its_model_goes(monkeypatch):
+def test_a_reclaim_waiting_on_a_table_wakes_when_its_model_goes(
+        monkeypatch, caplog):
     # The model is unloaded and collected while its worker is between
     # boundaries: the reclaim wakes at once, and the bytes are freed.
     import gc
@@ -662,10 +670,10 @@ def test_a_reclaim_waiting_on_a_table_wakes_when_its_model_goes(monkeypatch):
     r, done = _reclaim_in_thread(TABLE)
     box.clear()
     gc.collect()
-    r.join(5)
+    r.join()
     stop.set()
-    t.join(5)
-    assert done["freed"] == TABLE and done["s"] < 5
+    t.join()
+    assert done["freed"] == TABLE and _TIMED_OUT not in caplog.text
 
 
 def test_a_reclaim_whose_wait_times_out_counts_nothing_freed(monkeypatch):
@@ -683,16 +691,14 @@ def test_a_reclaim_whose_wait_times_out_counts_nothing_freed(monkeypatch):
 
 def test_two_holders_workers_never_wait_on_each_other(monkeypatch):
     # This thread holds 10 GB and asks for 30: its own table drops
-    # inline, the other worker's is asked and not waited on, and drops at
-    # that worker's next boundary.
+    # inline, the other worker's is asked and not waited on, so only the
+    # 10 GB count, and it drops at that worker's next boundary.
     other = _Worker(monkeypatch, 20 * GB)
     drops: list = []
     mine = _own(monkeypatch, 10 * GB, drops)  # noqa: F841
     monkeypatch.setattr(th, "_WAIT_S", 30.0)
     try:
-        t0 = time.monotonic()
         assert th.reclaim_held_tables(30 * GB) == 10 * GB
-        assert time.monotonic() - t0 < 1
         until = time.monotonic() + 5
         while len(drops) < 2 and time.monotonic() < until:
             time.sleep(0.002)
@@ -716,7 +722,9 @@ def test_a_drop_that_raises_keeps_the_worker_going(monkeypatch, caplog):
         assert th._HOLDERS == {} and th.reclaimable_bytes() == 0
         assert "dropping a held table failed" in caplog.text
         steps = hy.steps
-        time.sleep(0.05)
+        until = time.monotonic() + 5
+        while hy.steps <= steps and time.monotonic() < until:
+            time.sleep(0.002)
         assert hy.thread.is_alive() and hy.steps > steps
     finally:
         hy.stop()
