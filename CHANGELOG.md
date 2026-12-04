@@ -6,6 +6,11 @@ adhere to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Fixed
+
+- With the prompt cache off, Qwen4 and Qwen3.8-Flash-Next prefilled a new
+  prompt about 3 times slower until the model file was in the page cache.
+
 ## [0.5.10] - 2026-12-03
 
 ### Added

@@ -156,6 +156,43 @@ def test_each_chunk_plans_its_own_rows_then_two_steps_ahead():
     assert _plan(b, 4) == [[(20, 24), (0, 4)], [(24, 30), (4, 12)]]
 
 
+def test_a_batch_with_no_cache_metadata_plans_from_its_own_prompts():
+    # A server with the prompt cache off: no metadata, and the rows are
+    # the whole prompts, left-padded to the longest.
+    long, short = list(range(1, 21)), list(range(1, 13))
+    b = _batch([], [20, 12], columns=20, done=0, step=4)
+    b._inputs_embeds.shape = (2, 20, 8)
+    assert _plan(b, 4) == []
+    b._cold_prompt_ids = [long, short]
+    assert _plan(b, 4) == [[(0, 4), (0, 4)], [(4, 12), (4, 12)]]
+    b._inputs_embeds.shape, b._processed_prompt_columns = (2, 16, 8), 4
+    assert _plan(b, 4) == [[(12, 16)]]
+    # Metadata, when a batch has it, is what the plan reads.
+    b = _batch([long], [20], columns=20, done=0, step=4)
+    b._cold_prompt_ids = [short]
+    assert [[len(t) for t, _, _ in spans]
+            for spans in tra.plan_spans(b, 4)] == [[20], [20]]
+
+
+def test_a_prompt_batch_keeps_its_prompts_only_when_it_starts_cold():
+    from gmlx._vendor.mlx_vlm.generate import ar
+    from gmlx._vendor.mlx_vlm.models.cache import BatchKVCache
+
+    model = _ServedForward(types.SimpleNamespace(), [])
+    model.layers = [None]
+    ids = [list(range(1, 9)), list(range(1, 5))]
+    cold = ar.PromptProcessingBatch(model, [0, 1], ids, [4, 4], None, {})
+    assert cold._cold_prompt_ids == ids
+    warm = ar.PromptProcessingBatch(
+        model, [0], ids[:1], [4], None, {},
+        warm_cache=[BatchKVCache(left_padding=[0])], suffix_lens=[8])
+    assert warm._cold_prompt_ids is None
+    held = ar.PromptProcessingBatch(
+        model, [0], ids[:1], [4], None, {},
+        apc_meta=[{"full_input_ids": ids[0]}])
+    assert held._cold_prompt_ids is None
+
+
 class _Recorder:
     """A read-ahead stand-in that records what it is sent, in ``order``
     beside the forwards."""

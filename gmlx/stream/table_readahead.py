@@ -22,8 +22,9 @@ fault to take. ``GMLX_TABLE_READAHEAD_COUNT=1`` (``count_cold`` on a
 read-ahead) runs the page by page pass instead, which counts the pages
 it read and leaves the model's mapping alone.
 
-It reads the prompts of a server with a prompt cache, whose prompt
-batches keep each whole prompt in their cache metadata.
+It reads the prompts a prompt batch keeps whole: in its cache metadata
+on a server with a prompt cache, and as it was built from them on one
+without.
 ``GMLX_TABLE_READAHEAD=0`` turns it off and
 ``GMLX_TABLE_READAHEAD_WORKERS`` sets the reader count (16). The model's
 streaming owner holds it (``installs.STREAM_ATTRS``), so a release closes
@@ -313,11 +314,14 @@ def plan_spans(batch, n: int) -> list:
     about to run, as submissions for ``submit``: the chunk's own tokens
     first, then two steps past it. Each row whose prompt its cache
     metadata holds plans from its next token, or from where its last plan
-    ended. A row's next token is its prompt length less the real columns
-    still to run: the last ones of a left-padded row, the rest of its
-    suffix on a right-padded one. A prefix the prompt cache restored is
-    never read."""
+    ended. A batch with no metadata that starts from no cache (a server
+    with the prompt cache off) plans from the prompts it was built with.
+    A row's next token is its prompt length less the real columns still to
+    run: the last ones of a left-padded row, the rest of its suffix on a
+    right-padded one. A prefix the prompt cache restored is never read."""
     meta = getattr(batch, "_apc_meta", None) or ()
+    if not meta:
+        meta = getattr(batch, "_cold_prompt_ids", None) or ()
     if not meta:
         return []
     embeds = getattr(batch, "_inputs_embeds", None)
@@ -330,7 +334,7 @@ def plan_spans(batch, n: int) -> list:
     upto = batch.__dict__.setdefault(_UPTO, {})
     now, ahead = [], []
     for i, m in enumerate(meta):
-        full = m.get("full_input_ids") if isinstance(m, dict) else None
+        full = m.get("full_input_ids") if isinstance(m, dict) else m
         if full is None or i >= len(suffix):
             continue
         s = int(suffix[i])
