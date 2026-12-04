@@ -131,7 +131,7 @@ _CAVEATS = {
     "gemma3": "Pass hf_source for 27B.",
     "phi3": "Pass hf_source for the 128K long-context variants.",
     "hy_v3": "Early GGUFs whose arch is hy-v3 with a dash are not mapped. Reconvert them.",
-    "hy_v4_flash": "Drafts with MTP or DFly2 while one request decodes; concurrent requests decode in one batch. The engram table is in memory when the model fits. `--kv-bits` has no effect. Rope run options are refused.",
+    "hy_v4_flash": "Drafts with MTP or DFly2 for one request and batches several. Holds its engram table in memory when it fits. `--kv-bits` is ignored; rope options are refused.",
     "hy_v4": "Drafts with DFly2 (arch hy_v4_dfly2) beside it or from `--draft-gguf`, one sequence at a time. `--kv-bits` has no effect. STQ1_0 needs mlx-kquant 0.5.15.",
     "hyv4": "Drafts with DFly2 (arch hy_v4_dfly2) beside it or from `--draft-gguf`. `--kv-bits` has no effect, and the KV cache stays fp16.",
     "muse-spark": "The GGUF has no MTP head, so speculative decoding is not available.",

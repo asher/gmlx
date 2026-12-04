@@ -85,13 +85,13 @@ is already running does not see a variable you export later.
 | `GMLX_DFLASH_COUNTED_IN_PLACE=0` | A counted draft gathers its ring rows and joins the block, not reading the ring in place within bounds the GPU holds. Rounding differs. |
 | `GMLX_DFLASH_COUNTED_ONE_TAKE=0` | A counted round the in-place layout does not fit gathers the ring rows and joins the block, not one take. Same bits on the GPU. |
 | `GMLX_SPEC_VERIFY_AHEAD=N` | Submit a B=1 verify before the row cut is read: 1 after a whole round, 2 always, 0 never. The default depends on the drafter, as below the table. |
-| `GMLX_SPEC_VERIFY_HEAD_START=<list>` | While a round waits for its row cut, build the verify's input, top and first layer's front at these verify widths (a comma list, or `all`, the default), and take up the cut's own. `0` or `none` turns it off. Hy4-flash only. Same bits. |
+| `GMLX_SPEC_VERIFY_HEAD_START=<list>` | Start the verify while a round waits for its row cut, at these verify widths (a comma list, or `all`, the default). `0` or `none` turns it off. Same bits. |
 | `GMLX_SPEC_VERIFY_PREBUILT=N` | With a counted commit and VERIFY_AHEAD=2: the next verify is built ahead for the N likeliest accept counts; the others are dropped. |
 | `GMLX_SPEC_APC_LONGER=1` | A prompt both prefix cache levels hold restores the longer record; a DFlash request keeps its last hidden rows to seed that turn. |
 | `GMLX_SPEC_PREBUILT_LATE_ROWS=1` | A verify built ahead for a count other than the full accept reads its table rows when it is taken up; `2` holds every build. Same bits. |
 | `GMLX_SPEC_AHEAD_PREDICT=N` | With VERIFY_AHEAD=2: the verify ahead of the row cut runs the rows of the last known cut and N minus 1 more, not the whole block. 1 on a DFly2 confidence cut. |
 | `GMLX_SPEC_AHEAD_DRAFT=0` | With AHEAD_PREDICT on, a Hy4 DFly2 drafter drafts every row of its block, not only the rows that verify runs and the confidence of one more. |
-| `GMLX_SPEC_CUT_PREDICT=0` | A deferred cut builds the verify during the draft only after a round that kept every row, not at the last cut's width. On for Hy4 DFly2, off for Hy4-flash DFly2 (`1` turns it on). Same output. |
+| `GMLX_SPEC_CUT_PREDICT=0` | A deferred cut builds the verify during the draft only after a round that kept every row. Same output. |
 | `GMLX_SPEC_DRAFT_ONE_BUFFER=0` | A B=1 draft is submitted under the decode command buffer caps, not as one buffer a submission. On for Hy4 DFly2. Same bits. |
 | `GMLX_SPEC_VERIFY_STREAM=0` | A B=1 one-submit verify goes to the GPU in one submit at the end, not at each mark as it is built. On for Hy4 and Hy4-flash DFly2, `1` for any model. Same bits. |
 | `GMLX_SPEC_BEHIND_ONE_BUFFER=0` | Submit the block a counted round drafts behind its verify under the decode command buffer caps, not as one buffer. Same bits. |
@@ -182,6 +182,12 @@ buffer and the verify one submission (Hy4 and Hy4-flash DFly2), and `1`
 turns it on wherever the draft is one buffer. `GMLX_DFLASH_ROW_FLOOR=0`
 turns the draft cut off.
 
+`GMLX_SPEC_VERIFY_HEAD_START` is read on Hy4-flash only. It builds the
+verify's input, top and first layer's front while the round waits, and the
+verify then takes up the cut's own. A deferred cut otherwise builds the
+verify during the draft at the last cut's width: `GMLX_SPEC_CUT_PREDICT` is
+on for Hy4 DFly2 and off for Hy4-flash DFly2, where `1` turns it on.
+
 ## Prompt cache
 
 The switches for each prompt cache layer are read in `gmlx/spec/engine.py`
@@ -268,12 +274,12 @@ fusions.
 | `GMLX_HADAMARD_TRACE=1` | Count the rotations on a folded file since the last `hadamard_modules.reset_rotation_count` call, read back through `hadamard_modules.rotation_count`. |
 | `GMLX_HADAMARD_ROTATE=0` | Skip the Hadamard-fold rotation. The model produces garbage, and a benchmark measures the whole cost of the rotation. |
 | `GMLX_KQ_OUT_SCALE=0` | Apply NVFP4 weight scales in a multiply after each projection instead of inside the mlx-kquant kernels. The fusions then skip the scaled projections. |
-| `GMLX_KQ_SKINNY=0` | Run a fused MoE block's router and the DeepSeek-V4 dense projections on the stock matmul at verify widths 2 to 16, and the Nemotron-H, K2 Horizon, Flint and Beam routers at 2 to 64 rows, instead of the mlx-kquant skinny matmul. |
+| `GMLX_KQ_SKINNY=0` | Run the routers and dense projections that take the mlx-kquant skinny matmul at a few rows on the stock matmul instead. |
 | `GMLX_MOE_GATEUP_CONCAT=0` | Disable the prefill gate and up expert concat, which trades a second resident copy of the wire bytes for one gather. |
 | `GMLX_MOE_GATEUP_CONCAT_MAX_MB` | Cap the concat copies at this many MB, stamping layers in order until the cap is reached. |
 | `GMLX_MOE_GATEUP_CONCAT_HEADROOM_GB` | Skip a concat copy that would leave less than this many GB under the memory ceiling. `0` turns the check off. |
 | `GMLX_MOE_MIX_PREFILL=0` | Keep the eager unsort and score mix after the sorted-prefill down gather instead of one `gather_mix` dispatch. |
-| `GMLX_MOE_ROW_MAP=0` | Build the sorted copy of the activations before the sorted-prefill gate and up gathers for every expert codec. Unset, q4_k and q6_k experts take the copy and the others read the rows through the sort's row map; `1` maps every codec. Same bits. |
+| `GMLX_MOE_ROW_MAP=0` | Build the sorted copy of the activations before the sorted-prefill gate and up gathers for every expert codec. `1` maps every codec. Same bits. |
 | `GMLX_GLM5_ABSORBED_MAX_L` | Run GLM-5.3-Flash MLA layers in the absorbed MQA form up to this many queries. `0` expands the latent per head everywhere. |
 | `GMLX_GLM5_INDEXER_DECODE=0` | Score the GLM-5.3-Flash indexer inline instead of through the fused scorer and radix top-k. |
 | `GMLX_GLM5_SPARSE_INDEXED=0` | Disable index-gathered attention for GLM-5.3-Flash sparse decode and verify. |
@@ -319,7 +325,7 @@ fusions.
 | `GMLX_HY4_HEAD_KERNEL=0` | Run Hy4-flash's head mix and final norm op by op after the last expand instead of in the fused expand and collapse dispatches. Output differs by one rounding. |
 | `GMLX_HY4_IDX_Q_KERNEL=0` | Build the Hy4-flash indexer's query at decode widths (rope, join, cast to the pool's type) op by op instead of in one kernel. Output is bit-identical. |
 | `GMLX_HY4_ENGRAM_KERNELS=0` | Run Hy4-flash's engram lookup norm and its write to the streams op by op instead of in two kernels. Output is bit-identical. |
-| `GMLX_HY4_RECORDS=1` | Replay a Hy4-flash decode step or verify block of up to 8 rows as kq records around each layer's cache reads: less host time, same bits. Off by default. A block of 7 or 8 rows takes the stock expert route, which kq does not replay, and is built plain. A record keeps the kernels and switch values it was made with, so a switch changed while the process runs does not reach the recorded steps. |
+| `GMLX_HY4_RECORDS=1` | Replay a Hy4-flash decode step or verify block of up to 8 rows as kq records around each layer's cache reads: less host time, same bits. |
 | `GMLX_HY4_RECORDS_MAX=<n>` | Cap the kq record handles Hy4-flash holds (default 2048). Parts past the cap are built plain. |
 | `GMLX_INKLING2_DRAFT_HEAD_BITS=<n>` | Bits of the head copy the Inkling 2 DSpark draft rows read (default 4); 0 reads the target's head. Verify keeps the target's head. |
 | `GMLX_INKLING2_RECORDS=1` | Replay each Inkling 2 decode and verify layer visit as two kq records: less host time, same bits. Off by default: served rounds are GPU-bound and gain nothing. |
@@ -330,7 +336,7 @@ fusions.
 | `GMLX_INKLING2_SKINNY_ROUTER=0` | Compute Inkling 2 router logits at 2 to 16 rows with MLX's matmul, which rounds its float32 inputs, instead of the float32 skinny kernel. |
 | `GMLX_HY4_KQ_ROUTER=0` | Run a Hy4-flash decode step's expert routing as an op chain instead of one mlx-kquant dispatch. |
 | `GMLX_HY4_ROUTER_SPLIT=0` | Compute Hy4-flash router logits at decode widths with the stock matmul instead of the split-sum kernel. |
-| `GMLX_HY4_IDX_W_ROWS=0` | Compute Hy4-flash indexer head weights at 1 to 8 rows (a decode step, a verify block, a short prefill chunk) and in each row of a decode batch with stock matmul, not split-sum. Picks can differ in rounding. |
+| `GMLX_HY4_IDX_W_ROWS=0` | Compute Hy4-flash indexer head weights at 1 to 8 rows and in a decode batch with stock matmul, not split-sum. Picks can differ in rounding. |
 | `GMLX_HY4_IMAGE_POS_1D=1` | Rotate Hy4-flash image slots at their slot index, as llama.cpp does, instead of the reference's (t, h, w) positions. |
 | `GMLX_CB_PHASE=0` | Disable the per-phase command-buffer caps (same output, slower decode). `MLX_MAX_OPS_PER_BUFFER` or `MLX_MAX_MB_PER_BUFFER` set by hand holds in every phase. |
 | `GMLX_CB_FINE_DECODE=1` | Decode a model in memory on 50 ops per command buffer instead of 400, both with no size cap. Prefill and streamed models keep their caps. |
@@ -340,6 +346,18 @@ fusions.
 | `GMLX_LORA_EPILOGUE` | Where a dense LoRA layer on a K-quant base adds its delta. `auto` picks the in-kernel path by GPU class, rank and row count. `always` and `never` force a path. |
 | `GMLX_IMAGE_LORA_PLACEMENT` | How image LoRA pairs for q, k or v run on a fused `qkv` weight: `block` (default) as one block-diagonal pair, `slice` per band, `split` with a split base. |
 | `GMLX_IMAGE_KQ_ROUTES=0` | Run the image ops that have mlx-kquant kernels on stock ops. `glu,qk` keeps those two routes; the routes are in the table below. |
+
+`GMLX_KQ_SKINNY=0` moves a fused MoE block's router and the DeepSeek-V4
+dense projections at verify widths 2 to 16, and the Nemotron-H, K2 Horizon,
+Flint and Beam routers at 2 to 64 rows. With `GMLX_MOE_ROW_MAP` unset, q4_k
+and q6_k experts take the sorted copy and the other codecs read the rows
+through the sort's row map. `GMLX_HY4_IDX_W_ROWS=0` covers a decode step, a
+verify block and a short prefill chunk.
+
+`GMLX_HY4_RECORDS` is off by default. Under it, a block of 7 or 8 rows takes
+the stock expert route, which kq does not replay, and is built plain. A
+record keeps the kernels and switch values it was made with, so a switch
+changed while the process runs does not reach the recorded steps.
 
 The image routes are on when the installed mlx-kquant has the kernels, and
 `GMLX_IMAGE_KQ_ROUTES` is read once, when the image pipeline is imported.
@@ -391,7 +409,7 @@ other layer adds its delta on stock ops.
 | `GMLX_STREAM_KV_WIDTH` | Concurrent streams the KV room is sized for. The default is `1`, and each extra stream takes its KV room out of the arena. |
 | `GMLX_STREAM_UNMAP_STACKS=0` | Keep the expert stacks' Metal buffers after the feeders take a layer, instead of dropping them. |
 | `GMLX_STREAM_PREFILL_TAIL_MERGE=0` | Keep the streamed prefill chunk exact, instead of folding a tail under an eighth of the chunk into the chunks before it. |
-| `GMLX_STREAM_PLE=0` | Disable the streamable lookup-table tier. `1` or `disk` forces the tables to stream even when the model fits, as `--stream-experts` and `--stream-cpu` do. `memory` holds them in memory when the model fits, for any arch, and pins them: a pinned table is not reclaimed. Unset, an arch that holds its tables (Hy4-flash) drops them for another model's load or a cache's room, and reads them from the file after. `auto` is the same as unset. The model's `tables` key sets these words. |
+| `GMLX_STREAM_PLE=0` | Disable the streamable lookup-table tier. `1` or `disk` streams the tables even when the model fits, and `memory` holds and pins them. |
 | `GMLX_TABLE_MAX_BUFFER` | Bytes a lookup table may hold in one GPU buffer. The default is the device limit, and a larger table is read row by row. |
 | `GMLX_TABLE_PREAD_WORKERS` | Reader threads for each file-backed lookup table. The default is `32`. |
 | `GMLX_TABLE_FILE_ROWS=N` | Largest row gather of a streamed mapped table read from the file by parallel reads. The default is `512`, and `0` turns it off. |
@@ -431,6 +449,13 @@ other layer adds its delta on stock ops.
 | `GMLX_DECODE_LOOKAHEAD_MIN_P` | Reliability floor under which a prediction rank stops being submitted. The default is `0.5`. |
 | `GMLX_DECODE_LOOKAHEAD_CANCEL=0` | Let unrouted predictions read to completion instead of cancelling the unstarted ones. |
 | `GMLX_DECODE_LOOKAHEAD_IOPOL=0` | Run the prestage pool at default disk priority instead of utility priority on a disk that is not fast. |
+
+`GMLX_STREAM_PLE=1` or `disk` streams the lookup tables as
+`--stream-experts` and `--stream-cpu` do. `memory` holds them in memory
+when the model fits, for any arch, and pins them: a pinned table is not
+reclaimed. Unset or `auto`, an arch that holds its tables (Hy4-flash) drops
+them for another model's load or a cache's room, and reads them from the
+file after. The model's `tables` key sets these words.
 
 ## Pull
 

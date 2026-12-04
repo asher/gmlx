@@ -146,7 +146,12 @@ keeps running. `gmlx sync-models` removes such entries.
 | <a id="modelspin"></a>`pin` | `false` | Load at start and stay loaded. Only `POST /unload` unloads a pinned model. |
 | <a id="modelsttl_s"></a>`ttl_s` | `server.defaults.ttl_s` | Seconds without a request before the model unloads. `null` or `0` turns off the timeout. |
 | <a id="modelsstream"></a>`stream` | none | Run a model larger than memory. `experts` streams the routed experts from disk, `cpu` runs the whole model on the CPU. |
-| <a id="modelstables"></a>`tables` | `auto` | Lookup tables such as engram: `memory` holds them when the model fits and keeps them there, `disk` reads them from the GGUF. Under `auto`, a table held in memory gives way to another model's load or the prompt cache, and is read from the GGUF after. |
+| <a id="modelstables"></a>`tables` | `auto` | Where lookup tables such as engram live: `memory`, `disk` or `auto`, as the paragraph under this table describes. |
+
+`tables: memory` holds a model's lookup tables when the model fits and
+keeps them there, and `disk` reads them from the GGUF. Under `auto`, a
+table held in memory gives way to another model's load or the prompt cache,
+and is read from the GGUF after.
 
 Each drafter has its own default `speculative_width_cap`, which
 [Several requests at once](speculative-decoding.md#several-requests-at-once)
