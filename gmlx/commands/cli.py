@@ -750,9 +750,10 @@ def _mtp_hard_incompatible(args) -> str | None:
 
 
 def _has_native_mtp_head(gguf_path: str) -> bool:
-    """Header-only peek (cheap on multi-GB files): does this GGUF carry a native MTP
-    head ('nextn' layers)? Rides discovery's stat-validated header cache, so this
-    and the family-defaults probe share one read; the verdict matches
+    """Header peek (cheap on multi-GB files; Qwen4 files also read the
+    tensor tables): does this GGUF carry a native MTP head ('nextn'
+    layers)? Rides discovery's stat-validated header cache, so this and the
+    family-defaults probe share one read; the verdict matches
     serve/discovery exactly."""
     try:
         from gmlx.load.discovery import header_meta
