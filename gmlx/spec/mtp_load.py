@@ -969,7 +969,9 @@ def _build_qwen4exp_mtp_drafter(arrays, kquant_meta, d_arch: str | None, meta,
     else:
         ratio = int(meta.get(f"{MTP_ARCH}.attention.compress_ratio", 4) or 0)
     drafter = Qwen4ExpMTPDrafter(Qwen4ExpMTPConfig(
-        text=args, block_size=env_int("GMLX_Q4_MTP_BLOCK", default_block_size()),
+        text=args, block_size=env_int(
+            "GMLX_Q4_MTP_BLOCK",
+            default_block_size(getattr(args, "tokenizer_pre", "") or "")),
         compress_ratio=ratio, fused_eh_proj=sidecar))
     log(f"[mtp] drafter: qwen4exp MTP layer, QSA ratio={ratio} "
         f"block_size={drafter.config.block_size} "

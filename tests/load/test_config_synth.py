@@ -2311,6 +2311,38 @@ def test_qwen4_dense_needs_a_ffn_width():
         synthesize_config(m, tensor_shapes=_QWEN4EXP_SHAPES)
 
 
+def test_a_qwen4_file_keeps_mapped_experts_and_drafts_two(monkeypatch):
+    # A Qwen4 GGUF has Flash-Next's arch. Its tokenizer pre-type keeps the
+    # expert store off by default, for the model, its vision wrapper and
+    # its MTP head, and picks the two-draft ladder.
+    from types import SimpleNamespace
+
+    import gmlx.models.qwen4_exp.model as qwen4_exp_model
+    from gmlx.load import expert_store as es
+    from gmlx.models.qwen4_exp import mtp
+
+    monkeypatch.delenv("GMLX_MOE_EXPERT_STORE", raising=False)
+    monkeypatch.delenv("GMLX_Q4_MTP_LADDER", raising=False)
+    models = {}
+    for pre, mode, ladder in (("qwen4", None, ((0.5, 2), (0.0, 1))),
+                              ("qwen35", ("full", 0), mtp.draft_ladder())):
+        m = _qwen4exp_meta()
+        m["tokenizer.ggml.pre"] = pre
+        c = synthesize_config(m, tensor_shapes=_QWEN4EXP_SHAPES)
+        args = qwen4_exp_model.ModelArgs.from_dict(c)
+        model = SimpleNamespace(model_type=args.model_type, args=args)
+        head = SimpleNamespace(config=SimpleNamespace(text=args))
+        for holder in (model, SimpleNamespace(language_model=model), head):
+            assert es.store_mode(es.default_type_of(holder)) == mode
+        assert mtp.draft_ladder(args.tokenizer_pre) == ladder
+        models[pre] = model
+    assert mtp.default_block_size("qwen4") == mtp.BLOCK_FIXED
+    monkeypatch.setenv("GMLX_MOE_EXPERT_STORE", "full")
+    monkeypatch.setenv("GMLX_Q4_MTP_LADDER", "0:3")
+    assert es.store_mode(es.default_type_of(models["qwen4"])) == ("full", 0)
+    assert mtp.draft_ladder("qwen4") == ((0.0, 3),)
+
+
 def test_qwen4_recurrent_layers_set_the_layer_types():
     # Qwen4 files write the layer schedule as recurrent_layers, which need
     # not follow full_attention_interval. The list wins, as in llama.cpp.

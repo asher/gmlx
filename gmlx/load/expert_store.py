@@ -1,8 +1,8 @@
 """Expert store for the fused MoE blocks (GMLX_MOE_EXPERT_STORE).
 
 A full store is the default for the model types in _DEFAULT_FULL (Flash-Next)
-and off for every other model, whose expert weights stay the GGUF's own
-bytes, mapped zero copy. GMLX_MOE_EXPERT_STORE=0 keeps the mapped bytes for
+and off for every other model, Qwen4 files of the same arch included, whose
+expert weights stay the GGUF's own bytes, mapped zero copy. GMLX_MOE_EXPERT_STORE=0 keeps the mapped bytes for
 every model. With a store, the routed experts of each fused
 block are copied once into the layout the kq store kernels read
 (``mlx_kquant.moe_store_pack``: every block field in a plane of its own,
@@ -85,6 +85,9 @@ STATS: dict = {}
 # The model types, with their GGUF archs, that get a full store when
 # GMLX_MOE_EXPERT_STORE is not set: those its kernels were tuned on.
 _DEFAULT_FULL = {"qwen4_exp": "qwen4exp"}
+# Tokenizer pre-types of those archs that keep the default off: a Qwen4
+# file shares Flash-Next's arch and keeps its experts mapped.
+_DEFAULT_OFF_PRE = frozenset({"qwen4"})
 
 
 def model_type_of(model):
@@ -96,6 +99,17 @@ def model_type_of(model):
         if isinstance(t, str):
             return t
     return None
+
+
+def default_type_of(model):
+    """``model_type_of``, or None for a model whose file is outside the
+    default store (``_DEFAULT_OFF_PRE``)."""
+    text = getattr(getattr(model, "config", None), "text", None)
+    for m in (model, getattr(model, "language_model", None), text):
+        pre = getattr(getattr(m, "args", m), "tokenizer_pre", None)
+        if isinstance(pre, str) and pre in _DEFAULT_OFF_PRE:
+            return None
+    return model_type_of(model)
 
 
 _OFF: contextvars.ContextVar = contextvars.ContextVar(
@@ -678,8 +692,11 @@ def stored_file_ranges(paths) -> dict:
 
         mode = store_mode()
         if os.environ.get("GMLX_MOE_EXPERT_STORE") is None:
-            arch = scan_gguf(paths[0], include_tensors=False,
-                             array_limit=0).kv.get("general.architecture")
+            kv = scan_gguf(paths[0], include_tensors=False,
+                           array_limit=0).kv
+            arch = kv.get("general.architecture")
+            if kv.get("tokenizer.ggml.pre") in _DEFAULT_OFF_PRE:
+                arch = None
             mode = store_mode(next((t for t, a in _DEFAULT_FULL.items()
                                     if a == arch), None))
         if mode is None or mode[0] not in ("full", "down") or _off_reason(paths):
@@ -805,7 +822,7 @@ def build_at_load(model, *, log=None, drop=(), paths=None) -> int:
                 scope.said = True
                 say(f"[expert-store] off for this load: {scope.reason}")
         return 0
-    mode = store_mode(model_type_of(model))
+    mode = store_mode(default_type_of(model))
     if mode is None or mode[0] not in ("full", "down") or not _BLOCKS:
         return 0
     kind = mode[0]

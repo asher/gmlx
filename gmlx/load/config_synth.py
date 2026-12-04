@@ -4953,6 +4953,7 @@ def _synth_qwen4exp(meta, shapes, config: dict) -> None:
     hands them back as numpy uint64, ``int()`` keeps them exact."""
     arch = "qwen4exp"
     _synth_qwen35(meta, shapes, config, arch, layer_list=True)
+    config["tokenizer_pre"] = _read_string(meta, "tokenizer.ggml.pre") or ""
 
     n_layer = config["num_hidden_layers"]
     head_dim = config.get("head_dim") or (

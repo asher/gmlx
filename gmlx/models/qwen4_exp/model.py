@@ -98,6 +98,8 @@ class ModelArgs(BaseModelArgs):
     # Dense FFN width when num_experts is 0 (Qwen4 dense): one per layer.
     intermediate_size: Optional[Union[int, List[int]]] = None
     mtp_intermediate_size: Optional[int] = None
+    # The GGUF's tokenizer.ggml.pre; "qwen4" marks a Qwen4 file.
+    tokenizer_pre: str = ""
     moe_intermediate_size: int = 640
     shared_expert_intermediate_size: int = 640
     norm_topk_prob: bool = True
