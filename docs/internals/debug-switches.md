@@ -347,12 +347,13 @@ fusions.
 | `GMLX_IMAGE_LORA_PLACEMENT` | How image LoRA pairs for q, k or v run on a fused `qkv` weight: `block` (default) as one block-diagonal pair, `slice` per band, `split` with a split base. |
 | `GMLX_IMAGE_KQ_ROUTES=0` | Run the image ops that have mlx-kquant kernels on stock ops. `glu,qk` keeps those two routes; the routes are in the table below. |
 
-`GMLX_KQ_SKINNY=0` runs a fused MoE block's router and the DeepSeek-V4
-dense projections at verify widths 2 to 16, and the Nemotron-H, K2 Horizon,
-Flint and Beam routers at 2 to 64 rows, on the stock matmul. With `GMLX_MOE_ROW_MAP` unset, q4_k
-and q6_k experts take the sorted copy and the other codecs read the rows
-through the sort's row map. `GMLX_HY4_IDX_W_ROWS=0` covers a decode step, a
-verify block and a short prefill chunk.
+`GMLX_KQ_SKINNY=0` runs a fused MoE block's router and the DeepSeek-V4 dense
+projections at verify widths 2 to 16, and the Nemotron-H, K2 Horizon, Flint
+and Beam routers at 2 to 64 rows, on the stock matmul. With
+`GMLX_MOE_ROW_MAP` unset, q4_k and q6_k experts take the sorted copy and the
+other codecs read the rows through the sort's row map.
+`GMLX_HY4_IDX_W_ROWS=0` covers a decode step, a verify block and a short
+prefill chunk.
 
 `GMLX_HY4_RECORDS` is off by default. Under it, a block of 7 or 8 rows takes
 the stock expert route, which kq does not replay, and is built plain. A
