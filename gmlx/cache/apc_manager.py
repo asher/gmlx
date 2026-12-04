@@ -240,6 +240,16 @@ class GmlxAPCManager(_apc.APCManager):
         prompt_step clears the MLX cache after every chunk, so only this
         call's own eviction or cache clear drops the cached free-RAM
         reading."""
+        from gmlx.stream.table_hold import (reclaim_held_tables,
+                                            reclaimable_bytes)
+
+        held = reclaimable_bytes()
+        if held and self._memory_headroom() - held < (
+                self.memory_reserve_bytes + self._prefill_reserve_bytes
+                + allocation_bytes):
+            # The headroom counts the tables held in memory as room: they
+            # are dropped before the prompt cache gives any.
+            reclaim_held_tables(held)
         self._gmlx_making_room, self._gmlx_headroom_mark = True, None
         try:
             return super()._make_room(allocation_bytes,
@@ -1065,8 +1075,12 @@ def _cache_room_bytes(budget: float) -> float:
         untracked_weight_bytes,
     )
 
+    from gmlx.stream.table_hold import reclaimable_bytes
+
+    # A table held in memory is room: a reclaim drops it before the
+    # prompt cache gives any (``_make_room``).
     held = (float(mx.get_active_memory()) + untracked_weight_bytes()
-            - streamed_tracked_bytes())
+            - streamed_tracked_bytes() - reclaimable_bytes())
     return max(0.0, budget - held)
 
 

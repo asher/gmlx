@@ -986,7 +986,8 @@ def streamed_tracked_bytes() -> float:
 def headroom_bytes(m: float | None = None) -> float | None:
     """Estimated live free working set: recommended working set minus
     zero-copy weights minus MLX-tracked allocations, plus the streamed
-    expert bytes the tracker counts but the pager can reclaim and the
+    expert bytes the tracker counts but the pager can reclaim, the tables
+    held in memory that a reclaim drops (``stream.table_hold``) and the
     open build credit. The buffer cache counts as free (the allocator
     evicts it under pressure). In a process under the wired cap
     (``capacity.cap_applies``), it is measured under the cap instead
@@ -1013,8 +1014,10 @@ def headroom_bytes(m: float | None = None) -> float | None:
         return None
     with _UNTRACKED_LOCK:
         build = _build_credit_locked(active)
+    from gmlx.stream.table_hold import reclaimable_bytes
+
     return (base - untracked_weight_bytes() + streamed_tracked_bytes()
-            + build - active - cache)
+            + reclaimable_bytes() + build - active - cache)
 
 
 _headroom_bytes = headroom_bytes

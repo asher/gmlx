@@ -797,6 +797,9 @@ def drop_held_tables(model) -> int:
         weakref.finalize(mod, src.close, False)
         dropped += src.nbytes
     if dropped:
+        from .table_hold import released
+
+        released(model)
         mx.clear_cache()
     return dropped
 
@@ -899,4 +902,14 @@ def install_deferred_tables(model, sources: dict[str, TableSource]) -> list[str]
         raise ValueError(
             f"{len(missed)} oversize tables have no module to attach to: "
             f"{missed}")
+    held = sum(sources[n].nbytes for n in done if sources[n].in_ram)
+    if held:
+        from .table_stream import stream_ple_env
+
+        # Held by the arch's rule, the bytes are reclaimable; a model set
+        # to ``tables: memory`` pins them.
+        if stream_ple_env() != "memory":
+            from .table_hold import hold
+
+            hold(model, held)
     return done

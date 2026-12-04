@@ -2079,6 +2079,7 @@ class ResponseGenerator:
             return
 
         generation_stream = mx.default_stream(mx.default_device())
+        from gmlx.stream.table_hold import at_step_boundary
 
         batch_gen = None
         # uid -> {rqueue, tokens, gen_kwargs}
@@ -2113,6 +2114,9 @@ class ResponseGenerator:
                 if (held and not new_items and not active
                         and getattr(self, "_kq_arriving", 0) <= 0):
                     spec.run_held_stores("idle")
+                # gmlx: tables this worker's load holds in memory, which a
+                # reclaim asked for, are dropped here, between two steps.
+                at_step_boundary()
                 if should_stop and not active:
                     break
 

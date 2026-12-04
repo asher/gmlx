@@ -141,8 +141,12 @@ scan leaves its entry without `stream: experts`. This holds whether or not
 the whole file is over the budget, since a table read costs a few KB per
 token. `GMLX_STREAM_PLE=0` keeps the tables in memory. A model's
 [`tables`](config.md#modelstables) key sets this per model: `memory` holds
-the tables whenever the whole model fits, and `disk` always reads them
-from the file. Each load that reads its tables from the file says so:
+the tables whenever the whole model fits and never gives them up, and
+`disk` always reads them from the file. Hy4-flash holds its engram table
+when the whole model fits without the key, but the table gives way: when
+`serve` needs the memory for another model or the prompt cache, it drops
+the table between two steps and reads it from the file from then on. Each
+load that reads its tables from the file says so:
 
 ```text
 [stream] per-layer embedding table of 28.8 GB offloaded to disk

@@ -49,7 +49,7 @@ _UNLIMITED_WORDS = ("off", "none", "unlimited")
 
 
 def model_weight_bytes(path: str, stream: str | None = None,
-                       env=None) -> int:
+                       env=None, held_room: bool = True) -> int:
     """On-disk bytes of a GGUF (all shards) its load under the stream
     placement ``stream`` (None, ``"experts"`` or ``"cpu"``) and the model's
     table env ``env`` (``config.table_env``; None reads os.environ) can
@@ -60,7 +60,10 @@ def model_weight_bytes(path: str, stream: str | None = None,
     ``tables_stream_for_sure``), which MLX never wires, and, in any
     process, the tables no array can hold
     (``capacity.held_table_bytes``), which a load reads from the file
-    unless it holds them as their bytes (``capacity.ram_table_bytes``). A
+    unless it holds them as their bytes (``capacity.ram_table_bytes``).
+    Held by the arch's rule, they are room a reclaim drops
+    (``capacity.reclaimable_table_bytes``), except in a process with no
+    reclaim (``held_room`` False: ``run``, ``chat``). A
     table the load writes into a buffer of its own
     (``table_stream.copied_table_bytes``) counts. 0 when unresolvable
     (hf: refs not yet pulled, missing files) - auto policy then treats
@@ -89,13 +92,17 @@ def model_weight_bytes(path: str, stream: str | None = None,
             total -= (streamed_table_bytes(str(path))
                       - copied_table_bytes(str(path), env))
         else:
-            from .capacity import held_table_bytes, ram_table_bytes
+            from .capacity import (held_table_bytes, ram_table_bytes,
+                                   reclaimable_table_bytes)
 
             # A table no array can hold is read from the file and never
-            # mapped, unless the load holds it as its bytes.
+            # mapped, unless the load holds it as its bytes. Held by the
+            # arch's rule, those bytes are reclaimable, not weight.
             total -= (held_table_bytes(str(path))
-                      - ram_table_bytes(str(path), latched=forced,
-                                        env=env))
+                      - ram_table_bytes(str(path), latched=forced, env=env)
+                      + (reclaimable_table_bytes(str(path), latched=forced,
+                                                 env=env)
+                         if held_room else 0))
     except Exception:
         _log.debug("untracked table bytes unread; the whole file counts",
                    exc_info=True)
@@ -130,8 +137,9 @@ def _parse_explicit(raw: str) -> tuple[bool, int | None]:
 
 
 def _placed_weight_bytes(entry) -> int:
-    """``model_weight_bytes`` of a path, or of a ``(path, stream)`` or
-    ``(path, stream, env)`` tuple."""
+    """``model_weight_bytes`` of a path, or of a ``(path, stream)``,
+    ``(path, stream, env)`` or ``(path, stream, env, held_room)``
+    tuple."""
     if not isinstance(entry, tuple):
         return model_weight_bytes(entry)
     return model_weight_bytes(*entry)
@@ -742,7 +750,8 @@ def apply_local_cache_limit(model_paths, verbose: bool = False,
     from .capacity import working_set_bytes
 
     ws = working_set_bytes() or 0.0
-    paths = [(str(p), stream) for p in model_paths if p]
+    # No worker steps the model here, so nothing reclaims a held table.
+    paths = [(str(p), stream, None, False) for p in model_paths if p]
     limit, source = resolve_cache_limit(None, paths, ws)
     if limit is None:
         return

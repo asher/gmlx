@@ -94,8 +94,8 @@ adhere to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   goes to the GPU as it is built. `GMLX_SPEC_VERIFY_BOUND=0` turns it off.
 - Hy4 verifies a speculative block of 2 to 7 tokens about 0.9 ms faster, and
   batched decode of 2 to 8 streams takes the same faster indexer path.
-- Hy4-flash holds its engram table in memory when the whole model fits: long
-  prompts prefill 20 to 38% faster, and decode is about 3% faster.
+- Hy4-flash prefills long prompts 20 to 38% faster and decodes 3% faster: it
+  holds its engram table in memory until another model or cache needs room.
 - Hy4-flash decodes about 7% faster with its DFly2 drafter and Hy4 3 to 4%
   faster: a verify built while the GPU waits now runs as it is built.
 - Long prompts prefill faster with speculative decoding on a DFlash, DFly2

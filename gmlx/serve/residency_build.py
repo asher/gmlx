@@ -169,6 +169,8 @@ class _ChatBuild:
         # Before the load, as in the CLI: both stream placements stream
         # the tables and the experts, and the warm touch must not wire
         # them first. Set per build, so a later resident model is touched.
+        from gmlx.stream.table_hold import (reclaim_held_tables,
+                                            reclaimable_bytes)
         from gmlx.stream.table_stream import (allow_table_hold,
                                               force_table_stream,
                                               stream_experts_for_memory,
@@ -203,6 +205,15 @@ class _ChatBuild:
             gate_bytes = _plain_footprint(model_path, footprint, env)
             if isinstance(model_path, str) and model_path.endswith(".gguf"):
                 judged = self._keep_check(model_path, env, build_spec)
+                if (judged is not None
+                        and (not judged[0].fits or judged[0].table_bytes
+                             or judged[0].mtp_off)
+                        and reclaimable_bytes()):
+                    # The tables resident models hold in memory give
+                    # their room before this load streams or leaves its
+                    # drafter out for want of it.
+                    reclaim_held_tables(reclaimable_bytes())
+                    judged = self._keep_check(model_path, env, build_spec)
                 keep, kept = ((None, (None, 0)) if judged is None
                               else (judged[0], judged[1:]))
                 if keep is not None and keep.mtp_off:

@@ -165,6 +165,7 @@ class _PoolCore:
                         self._build_lock:
                     released: list = []
                     torn: list = []
+                    self._reclaim_tables(incoming)
                     try:
                         with self._lock:
                             entry = self._entries.get(cache_key)
@@ -319,6 +320,7 @@ class _PoolCore:
         image pipelines go to ``released`` for the caller to release
         outside the build lock."""
         torn: list = []
+        self._reclaim_tables(entry.footprint - self._building)
         try:
             try:
                 with self._lock:
@@ -719,6 +721,21 @@ class _PoolCore:
         next prefill."""
         room, ceiling, _, _ = self._stream_reservations()
         return room + ceiling
+
+    def _reclaim_tables(self, incoming: int) -> None:
+        """With no pool lock: drop the tables resident models hold in
+        memory (``stream.table_hold``) that ``incoming`` more bytes need.
+        The footprints leave them out, as room; they go before any model
+        is evicted for room."""
+        from gmlx.stream.table_hold import (reclaim_held_tables,
+                                            reclaimable_bytes)
+
+        held = reclaimable_bytes()
+        if not held or not self._budget:
+            return
+        need = self._resident_bytes() + held + incoming - self._budget
+        if need > 0:
+            reclaim_held_tables(need)
 
     def _over_capacity(self, incoming: int, held: int | None = None,
                        count: int | None = None) -> bool:

@@ -418,6 +418,11 @@ def cover_admission_shortfall(gen, projected: float, slack: float) -> bool:
         return False
     now = time.perf_counter()
     want = short + max(0.0, slack)
+    from gmlx.stream.table_hold import reclaim_held_tables, reclaimable_bytes
+
+    # The headroom counts the tables held in memory as room: they are
+    # dropped before the prompt cache gives any.
+    reclaim_held_tables(reclaimable_bytes())
     room = ((mgr.reclaimable_bytes() if mgr is not None else 0)
             + (spec.governor_bytes() if spec is not None else 0))
     if room < want:
@@ -682,8 +687,12 @@ def _arm_throttle(gen, st: _GovState, ws: float, margin: float) -> None:
             # expert bytes sit inside it without occupying working set, so
             # a limit that ignores them would refuse every allocation on
             # an over-RAM streaming model.
+            from gmlx.stream.table_hold import reclaimable_bytes
+
+            # A table held in memory sits inside it as room, as in
+            # headroom_bytes: a reclaim drops it before anything sheds.
             limit = int(_ceiling_bytes(ws, margin) + untracked_weight_bytes()
-                        + streamed_tracked_bytes())
+                        + streamed_tracked_bytes() + reclaimable_bytes())
             try:
                 st.saved_mem_limit = mx.set_memory_limit(limit)
                 st.throttle_mem_limit = limit
@@ -912,6 +921,13 @@ def _floor_evict_fraction(recl: float, floor: float) -> float:
 
 
 def _evict_registered(fraction: float) -> float:
+    from gmlx.stream.table_hold import reclaim_held_tables, reclaimable_bytes
+
+    held = reclaimable_bytes()
+    if held:
+        # The tables models hold in memory go first: the caches are
+        # evicted only if the pressure outlasts their drop.
+        return float(reclaim_held_tables(held))
     freed = 0.0
     for name in list(_REG):
         entry = _REG.get(name)
@@ -1144,6 +1160,13 @@ def _governor_tick(gen) -> None:
     # ttc: recurring growth against the headroom left after the
     # pending one-shot lands
     ttc = max(0.0, head - oneshot) / max(rate, 1.0)
+    # The headroom counts the tables held in memory as room. Where the
+    # memory without them would read yellow, they are dropped first.
+    from gmlx.stream.table_hold import reclaim_held_tables, reclaimable_bytes
+
+    held = reclaimable_bytes()
+    if held and max(0.0, head - held - oneshot) / max(rate, 1.0) <= ky:
+        reclaim_held_tables(held)
 
     from .memory import admit_reserve_bytes, walk_changed_batch
 

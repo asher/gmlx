@@ -883,6 +883,19 @@ def ram_table_bytes(gguf_path: str, latched: bool = False,
         return 0
 
 
+def reclaimable_table_bytes(gguf_path: str, latched: bool = False,
+                            env=None) -> int:
+    """Bytes of ``ram_table_bytes`` a load holds by its arch's rule, which
+    a reclaim can drop (``table_hold``): every sizing prices them as the
+    room they are when the table is read from the file. A model set to
+    ``tables: memory`` pins its tables: 0."""
+    from gmlx.stream.table_stream import stream_ple_env
+
+    if stream_ple_env(env) == "memory":
+        return 0
+    return ram_table_bytes(gguf_path, latched=latched, env=env)
+
+
 def streamed_off_disk_bytes(gguf_path: str) -> int:
     """Everything a ``stream: experts`` build serves from disk: the routed
     experts plus the arch's streamable tables."""
@@ -1011,8 +1024,24 @@ def preload_gate(weight_bytes: float, model_id: str, *,
             f"working set {head / GB:.1f} GB{kept} (resident models are "
             f"pinned or busy). Retry when a slot frees, or "
             f"GMLX_OVERCOMMIT=1 overrides.", quiet=quiet)
-    _kernel_gate(weight_bytes, model_id, reserved_ram_bytes,
-                 ram_floor_bytes, streaming=streaming, quiet=quiet)
+    from gmlx.stream.table_hold import reclaim_held_tables, reclaimable_bytes
+
+    # The headroom counts the tables held in memory as room: the load
+    # takes it only once they are dropped.
+    held = reclaimable_bytes()
+    if held and head is not None and weight_bytes > head - held:
+        reclaim_held_tables(int(weight_bytes - (head - held)))
+    try:
+        _kernel_gate(weight_bytes, model_id, reserved_ram_bytes,
+                     ram_floor_bytes, streaming=streaming,
+                     quiet=quiet or bool(reclaimable_bytes()))
+    except LoadDeferred:
+        # The memory not wired holds the tables: drop them, and judge
+        # again.
+        if not reclaim_held_tables(reclaimable_bytes()):
+            raise
+        _kernel_gate(weight_bytes, model_id, reserved_ram_bytes,
+                     ram_floor_bytes, streaming=streaming, quiet=quiet)
 
 
 _DEFER_WARN_S = 10.0
