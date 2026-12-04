@@ -268,6 +268,13 @@ class HyV4FlashDFly2Drafter(base.HyV4DFly2Drafter):
     # That verify waits for the round's row cut (GMLX_SPEC_VERIFY_AHEAD 0).
     verify_ahead = 0
 
+    @property
+    def round_levers(self) -> frozenset:
+        """Full Hy4's, less cut_predict: a verify after a cut round waits
+        for the cut, where Hy4-flash rounds measured faster than built at
+        the last cut's width."""
+        return super().round_levers - {"cut_predict"}
+
     def __init__(self, config: HyV4FlashDFly2Config):
         nn.Module.__init__(self)
         self.config = config

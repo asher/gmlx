@@ -91,7 +91,7 @@ is already running does not see a variable you export later.
 | `GMLX_SPEC_PREBUILT_LATE_ROWS=1` | A verify built ahead for a count other than the full accept reads its table rows when it is taken up; `2` holds every build. Same bits. |
 | `GMLX_SPEC_AHEAD_PREDICT=N` | With VERIFY_AHEAD=2: the verify ahead of the row cut runs the rows of the last known cut and N minus 1 more, not the whole block. 1 on a DFly2 confidence cut. |
 | `GMLX_SPEC_AHEAD_DRAFT=0` | With AHEAD_PREDICT on, a Hy4 DFly2 drafter drafts every row of its block, not only the rows that verify runs and the confidence of one more. |
-| `GMLX_SPEC_CUT_PREDICT=1` | A deferred cut builds the verify during the draft at the last cut's width, not only after a round that kept every row. Off for every drafter. Same output. |
+| `GMLX_SPEC_CUT_PREDICT=0` | A deferred cut builds the verify during the draft only after a round that kept every row, not at the last cut's width. On for Hy4 DFly2, off for Hy4-flash DFly2 (`1` turns it on). Same output. |
 | `GMLX_SPEC_DRAFT_ONE_BUFFER=0` | A B=1 draft is submitted under the decode command buffer caps, not as one buffer a submission. On for Hy4 DFly2. Same bits. |
 | `GMLX_SPEC_VERIFY_STREAM=0` | A B=1 one-submit verify goes to the GPU in one submit at the end, not at each mark as it is built. On for Hy4 and Hy4-flash DFly2, `1` for any model. Same bits. |
 | `GMLX_SPEC_BEHIND_ONE_BUFFER=0` | Submit the block a counted round drafts behind its verify under the decode command buffer caps, not as one buffer. Same bits. |

@@ -573,11 +573,9 @@ class HyV4DFly2Drafter(nn.Module):
     @property
     def round_levers(self) -> frozenset:
         """Engine round levers this drafter turns on where their switch is
-        unset. The draft goes as one buffer (draft_one_buffer: same
-        output). The verify is built during the draft only after a round
-        whose cut kept every row, not at the last cut's width (no
-        cut_predict: Hy4-flash rounds measured faster reading the cut
-        first). The verify goes in one submission at ``verify_marks``
+        unset. The draft is GPU bound, so the verify is built during it at
+        the width the last cut kept (cut_predict, draft_one_buffer: same
+        output). The verify goes in one submission at ``verify_marks``
         (verify_one_submit), and the block drafted behind it as one buffer
         (GMLX_SPEC_BEHIND_ONE_BUFFER). A verify the round submits at once
         goes to the GPU at each mark as it is built (verify_stream: Hy4
@@ -585,7 +583,8 @@ class HyV4DFly2Drafter(nn.Module):
         confidence cut, the verify also goes ahead of the cut at that
         width, and the drafter drafts only those rows and scores one more
         (ahead_draft)."""
-        levers = {"draft_one_buffer", "verify_one_submit", "verify_stream"}
+        levers = {"cut_predict", "draft_one_buffer", "verify_one_submit",
+                  "verify_stream"}
         if self.draft_rows_cost:
             levers.add("ahead_draft")
         return frozenset(levers)

@@ -274,14 +274,15 @@ def test_the_confidence_head_cuts_where_its_product_falls_under_its_floor():
 @pytest.mark.parametrize("levers", [
     {},
     {"_VERIFY_AHEAD": 1, "_AHEAD_DRAFT": 0},
-    {"_VERIFY_AHEAD": 1, "_AHEAD_DRAFT": 0, "_CUT_PREDICT": 1},
+    {"_VERIFY_AHEAD": 1, "_AHEAD_DRAFT": 0, "_CUT_PREDICT": 0},
 ])
 def test_the_round_levers_keep_the_greedy_tokens_under_the_confidence_cut(
         monkeypatch, levers):
     """The drafter's own levers: the verify ahead of the cut at the last
     cut's width with the drafter drafting only the rows it runs. With
-    those off, the verify waits for a cut that kept fewer rows, and with
-    CUT_PREDICT it is built during the draft at the last cut's width."""
+    those off, the verify is built during the draft at the last cut's
+    width, and with CUT_PREDICT off it waits for a cut that kept fewer
+    rows."""
     import gmlx.spec.speculative as sp
 
     for name, value in levers.items():
@@ -306,19 +307,21 @@ def test_the_round_levers_keep_the_greedy_tokens_under_the_confidence_cut(
     assert _spec_decode(lm, drafter, prompt, N_GEN) == ref
     lens = list(drafter.draft_lens)
     assert 1 <= min(lens) < max(lens)
+    # Hy4's drafter builds the verify at the last cut's width by default.
+    assert "cut_predict" in drafter.round_levers
     if not levers:
         # The first round drafts the whole block; each later one drafts the
         # rows its verify runs, a row more after a cut the probe let grow.
         assert chained[0] == BLOCK - 1 and chained[1:] == lens[1:]
     else:
         assert chained.count(BLOCK - 1) > len(chained) // 2
-    if "_CUT_PREDICT" in levers:
+    if levers and levers.get("_CUT_PREDICT") != 0:
         # Verifies built at the last cut's width: one the cut kept, and
         # one it rebuilt at another.
         assert sp._assume_stats["cut_hit"] > 0
         assert sp._assume_stats["cut_miss"] > 0
-    else:
-        assert "cut_predict" not in drafter.round_levers
+    elif levers:
+        # With it off, the verify waits for a cut that kept fewer rows.
         assert sp._assume_stats["cut_hit"] == sp._assume_stats["cut_miss"] == 0
 
 

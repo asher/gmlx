@@ -234,6 +234,29 @@ def test_a_row_floor_cuts_blocks_and_keeps_the_greedy_tokens():
     assert 1 <= min(drafter.draft_lens) < BLOCK - 1
 
 
+@pytest.mark.parametrize("predict", [None, 1])
+def test_a_cut_round_s_verify_waits_for_the_cut_unless_turned_on(
+        monkeypatch, predict):
+    # Hy4-flash leaves out full Hy4's cut_predict: a verify after a cut
+    # round waits for the cut. GMLX_SPEC_CUT_PREDICT=1 builds it at the
+    # last cut's width, as full Hy4 does by default.
+    import gmlx.spec.speculative as sp
+
+    if predict is not None:
+        monkeypatch.setattr(sp, "_CUT_PREDICT", predict)
+    monkeypatch.setattr(sp, "_assume_stats",
+                        dict.fromkeys(sp._assume_stats, 0))
+    lm = _lm(seed=GREEDY_SEED)
+    drafter = _drafter(lm.args)
+    drafter.row_floor = 0.05
+    assert "cut_predict" not in drafter.round_levers
+    prompt = _prompt(lm)
+    ref, _ = _greedy_reference(lm, prompt, N_GEN)
+    assert _spec_decode(lm, drafter, prompt, N_GEN) == ref
+    built = sp._assume_stats["cut_hit"] + sp._assume_stats["cut_miss"]
+    assert (built > 0) == (predict == 1)
+
+
 @pytest.mark.parametrize("floor", [0.0, 0.05])
 @pytest.mark.parametrize("prompt_len", [3, 41])
 @pytest.mark.parametrize("on", [True, False])
