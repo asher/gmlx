@@ -139,9 +139,23 @@ OWNED_FIXES = {
 }
 
 
+def _child_env() -> dict:
+    """The environment of the driver's child: the parent's, with the tree
+    of the gmlx under test first on its path. The child's path starts at
+    the driver's folder, so without it an installed gmlx from another
+    tree would answer for the owned run."""
+    import gmlx
+
+    root = str(Path(gmlx.__file__).resolve().parents[1])
+    env = dict(os.environ)
+    env["PYTHONPATH"] = os.pathsep.join(
+        [root] + [p for p in env.get("PYTHONPATH", "").split(os.pathsep) if p])
+    return env
+
+
 def _child(mode: str) -> dict:
     r = subprocess.run([sys.executable, str(DRIVER), mode], capture_output=True,
-                       text=True, env=dict(os.environ), timeout=600)
+                       text=True, env=_child_env(), timeout=600)
     assert r.returncode == 0, r.stderr[-4000:]
     return json.loads(r.stdout)
 
@@ -172,6 +186,23 @@ def _lm_same(cls: str, method: str) -> bool:
     same, own = LM_SAME[cls], LM_OWN.get(cls, set())
     return all(m in same or (m in LM_SAME["_BaseCache"] and m not in own)
                for m in LM_CALLS.get(method, {method}))
+
+
+def test_the_child_imports_the_gmlx_under_test(tmp_path, monkeypatch):
+    # Another gmlx first on PYTHONPATH, as an editable install of another
+    # checkout is: the driver's child still imports this tree's.
+    import gmlx
+
+    other = tmp_path / "other" / "gmlx"
+    other.mkdir(parents=True)
+    (other / "__init__.py").write_text("")
+    monkeypatch.setenv("PYTHONPATH", str(other.parent))
+    r = subprocess.run(
+        [sys.executable, "-c", "import gmlx; print(gmlx.__file__)"],
+        capture_output=True, text=True, env=_child_env(), cwd=DRIVER.parent,
+        timeout=120)
+    assert r.returncode == 0, r.stderr[-2000:]
+    assert Path(r.stdout.strip()).resolve() == Path(gmlx.__file__).resolve()
 
 
 def test_children_load_one_package_each(runs):
