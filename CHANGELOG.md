@@ -33,18 +33,16 @@ adhere to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   request alone.
 - DeepSeek-V4 requests decoded beside another request now pick the experts
   they pick alone.
-- Qwen2-MoE, Qwen3-Next, Qwen3.5 and Qwen3.6 MoE and Qwen3.8-Flash-Next
-  requests decoded in a batch of 2 to 64 rows now pick the experts they pick
-  alone.
+- Qwen2-MoE, Qwen3-Next, Qwen3.5, Qwen3.6 MoE and Qwen3.8-Flash-Next rows
+  in a decode batch of 2 to 64 now pick the experts they pick alone.
 - Qwen3.8-Flash-Next prefill forwards of 17 to 64 tokens now route their
   experts at float32, as decode does.
 - Nemotron-H, K2 Horizon, Flint and Beam requests decoded beside another
   request now route their experts as they do alone.
 - K2 Horizon and Flint models that pick more than 16 experts a token no
   longer fail at the first decoded token.
-- A Flint request that reuses a cached prompt prefix, or is left decoding
-  alone when the requests beside it finish, now decodes past 1024 tokens of
-  context as it does in-process, on the mlx-kquant GQA decode kernel.
+- A Flint request on a cached prefix, or left alone in a batch, decodes past
+  1024 tokens of context as it does in-process.
 - Ripple and DeepSeek-V4 requests served that way now decode their
   sliding-window layers as they do in-process.
 - A gemma-4 request left decoding alone when the requests beside it finish
@@ -70,11 +68,17 @@ adhere to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   reasoned.
 - Hy4 and Hy4-flash files whose FFN runs in float32 under 16-bit streams no
   longer give garbled output.
+- Unloading a Qwen3.8-Flash-Next or Inkling-2-Mini model frees its recorded
+  layer graphs, which kept the model's weights in memory.
+- A server no longer crashes (SIGSEGV) after a clean shutdown, which Hy4-flash
+  with its DFly2 drafter did on about one stop in three.
+- `gmlx serve stop` no longer drops the prompt cache blocks queued for disk,
+  unless an open request holds the server past the stop's 15 s.
 
 ### Changed
 
 - Hy4-flash decodes concurrent requests in one batch, including requests with
-  images, where a second request waited for the first to finish.
+  images, where two concurrent requests both failed.
 - gmlx is now licensed under the Apache License 2.0 instead of the Business
   Source License 1.1.
 - DeepSeek-V4, DeepSeek-V4.1 and GLM-5.3-Flash prompts already in the disk
@@ -98,9 +102,8 @@ adhere to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   sliding-window layers no longer move row positions on the GPU.
 - Hy4-flash decodes 1 to 4% faster with its DFly2 drafter: a verify after a
   cut round waits for the draft's cut instead of guessing it and rebuilding.
-- With the prompt cache on, a chat that comes back after several other
-  conversations still hits: 16 whole-prompt copies stay in memory (8 with
-  `disk.path`), where 4 did. `cache.exact_entries` still sets the count.
+- A chat that comes back after several others still hits the prompt cache:
+  it keeps 16 whole-prompt copies (8 with `disk.path`), where it kept 4.
 - Hy4-flash decodes slightly faster: a decode step runs its query and key
   projections in one dispatch.
 - Long prompts on MoE models with q4_k or q6_k experts prefill faster
@@ -108,17 +111,6 @@ adhere to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - Hy4-flash decodes slightly faster with its DFly2 drafter: while a round
   waits for the draft, the verify's first layer is built for each width.
 - Requires mlx-kquant 0.5.16.
-
-### Fixed
-
-- Unloading a Qwen3.8-Flash-Next or Inkling-2-Mini model frees its recorded
-  layer graphs, which kept the model's weights in memory.
-- A server no longer crashes (SIGSEGV) after a clean shutdown, which Hy4-flash
-  with its DFly2 drafter did on about one stop in three.
-- `gmlx serve stop` no longer drops the prompt cache blocks queued for disk,
-  unless an open request holds the server past the stop's 15 s.
-- Two concurrent requests to Hy4-flash no longer both fail: the second waits
-  for the first to finish.
 
 ## [0.5.8] - 2026-11-25
 
