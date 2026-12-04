@@ -1114,3 +1114,46 @@ def test_a_join_counts_the_tables_of_both_reads_around_its_projection(
         stop_b.set()
         tb.join()
         a.stop()
+
+
+def test_the_prompt_cache_reads_free_ram_after_a_drop_another_reclaim_asked(
+        monkeypatch):
+    # The prompt cache reads the 63 GB table as room beside 10 GB free,
+    # and another reclaim asks for the table before this one's. The drop
+    # this reclaim waits on frees the memory: the free-RAM reading is
+    # taken again, and 20 GB of room evicts no block, as on main.
+    import gmlx.cache.apc_manager as am
+    from gmlx._vendor.mlx_vlm import apc
+    from gmlx.cache.apc_manager import GmlxAPCManager
+
+    ram = {"free": 10 * GB}
+    monkeypatch.setattr(am, "_invalidate_free_ram",
+                        lambda: ram.__setitem__("free", 10 * GB + TABLE))
+    evicted: list = []
+
+    def stock_make_room(self, n, retain_bytes=0):
+        short = n - self._memory_headroom()
+        if short > 0:
+            evicted.append(short)
+        return True
+
+    monkeypatch.setattr(apc.APCManager, "_make_room", stock_make_room)
+    mgr = object.__new__(GmlxAPCManager)
+    mgr.memory_reserve_bytes = 0
+    hy = _Worker(monkeypatch, TABLE)
+    other: list = []
+
+    def headroom():
+        # The hook: the other reclaim asks between this call's table read
+        # and its own reclaim.
+        if not other:
+            other.append(_reclaim_in_thread(TABLE)[0])
+        return int(ram["free"] + th.reclaimable_bytes())
+
+    monkeypatch.setattr(mgr, "_memory_headroom", headroom)
+    try:
+        assert mgr._make_room(20 * GB)
+        other[0].join()
+        assert len(hy.drops) == 1 and evicted == []
+    finally:
+        hy.stop()
