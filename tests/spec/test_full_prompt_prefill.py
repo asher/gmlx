@@ -1854,25 +1854,45 @@ def test_a_fork_to_a_token_plain_ranks_third_is_no_near_tie():
 
 
 @pytest.mark.parametrize("rows", [1, 2])
-def test_mtp_logprobs_match_a_plain_run(mtp_model, rows):
+def test_mtp_logprobs_match_a_plain_run(mtp_model, rows, monkeypatch):
     """Every MTP token carries its entry, its top entry is the greedy token
     at the token's own value, and on the shared greedy tokens the values
     match a run without speculation within the row's bound (see _LP_TOL).
+    The MTP run prefills as plain does, its last prompt token alone
+    (GMLX_SPEC_LAST_IN_CHUNK off), so the two differ by the verify alone.
     Where the two greedy runs first pick different tokens, both read the
     same position, so plain's values of the two tokens there must sit
     within the bound (``_fork_margin``): a near tie a verify block's
     rounding may break the other way. Past it the runs decode different
-    texts and are not compared."""
+    texts and are not compared, and a run that emits an end token there
+    stops. On a target whose MTP prefill runs the last token in the last
+    chunk by default, that run changes the chunk shape as the other
+    prefill chunk changes plain's, and is held against the MTP run
+    without it to the row's bound up to where they part, with the fork
+    margin there."""
+    from gmlx.spec import mtp_prefill
+
     model, drafter, _config, tokenizer = mtp_model
     ids_list = [_build_prompt(tokenizer, 120 + 40 * i) for i in range(rows)]
+    lm = getattr(model, "language_model", model)
+    lever = (mtp_prefill._LAST_IN_CHUNK
+             if mtp_prefill._LAST_IN_CHUNK is not None
+             else bool(getattr(lm, "prefill_last_in_chunk", False)))
+    lever = lever and not getattr(drafter, "uses_shared_kv", True)
+    spec_in = (_run_lp(model, drafter, tokenizer, ids_list, 24)
+               if lever else [None] * rows)
+    monkeypatch.setattr(mtp_prefill, "_LAST_IN_CHUNK", False)
     spec = _run_lp(model, drafter, tokenizer, ids_list, 24)
     plain = _run_lp(model, None, tokenizer, ids_list, 24)
     alt = _run_lp(model, None, tokenizer, ids_list, 24, step=_LP_ALT_STEP)
-    for r, (s, p, q) in enumerate(zip(spec, plain, alt)):
+    eos = set(getattr(tokenizer, "eos_token_ids", None) or ())
+    for r, (s, p, q, si) in enumerate(zip(spec, plain, alt, spec_in)):
         (s_toks, s_lps), (p_toks, _) = s, p
-        assert len(s_toks) == 24
+        # A run ends early only where it emits an end token.
+        for toks in (s_toks,) + ((si[0],) if si else ()):
+            assert len(toks) == 24 or (toks and toks[-1] in eos), toks
         assert all(lp is not None and len(top) == _LP_K for lp, top in s_lps)
-        for toks, lps in (s, p, q):
+        for toks, lps in (s, p, q) + ((si,) if si else ()):
             for t, (lp, top) in zip(toks, lps):
                 assert top[0][1] == lp and dict(top).get(t) == lp, t
         k = _first_divergence(s_toks, p_toks)
@@ -1891,6 +1911,17 @@ def test_mtp_logprobs_match_a_plain_run(mtp_model, rows):
               f"{bound:.3f} (x {_LP_TOL} nats or {_LP_PROB_TOL} prob); "
               f"fork {fork}; plain against the {_LP_ALT_STEP} chunk: gap "
               f"{alt_gap:.3f}, parts at {_first_divergence(p_toks, q[0])}")
+        lever_gap = lever_margin = None
+        lever_bound = min(bound, _LP_ALT_CEIL)
+        if si is not None:
+            # The last token in the last chunk against it alone, both MTP.
+            ki = _first_divergence(si[0], s_toks)
+            ni = len(s_toks) if ki is None else ki
+            lever_gap = _lp_gap(si, s, ni, fork=False)
+            lever_margin = None if ki is None else _fork_margin(si, s, ki)
+            print(f"[lp] rows={rows} row {r}: last token in the last chunk "
+                  f"against alone: {ni} steps, gap {lever_gap:.3f}, fork "
+                  f"margin {lever_margin}, bound {lever_bound:.3f}")
         assert alt_gap <= _LP_ALT_CEIL, (
             f"plain decode moves {alt_gap:.3f} floor units against itself "
             f"with only its prefill chunk changed, past the largest move "
@@ -1900,6 +1931,12 @@ def test_mtp_logprobs_match_a_plain_run(mtp_model, rows):
             f"MTP and plain pick different tokens at step {k}, where plain "
             f"reads its token {margin:.3f} floor units over MTP's: no near "
             f"tie (bound {bound:.3f})")
+        if si is not None:
+            assert lever_gap <= lever_bound, (
+                f"the last token in the last chunk moves MTP {lever_gap:.3f} "
+                f"floor units against it alone (bound {lever_bound:.3f})")
+            assert lever_margin is None or lever_margin <= lever_bound, (
+                lever_margin, lever_bound)
 
 
 def _first_divergence(a, b):
