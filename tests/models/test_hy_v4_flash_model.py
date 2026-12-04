@@ -2,11 +2,16 @@
 random config."""
 from __future__ import annotations
 
+import os
+import subprocess
+import sys
+from pathlib import Path
+
 import mlx.core as mx
 import mlx.nn as nn
 import numpy as np
 import pytest
-from helpers import generation_streams_on_cpu
+from helpers import _real_apple_gpu, generation_streams_on_cpu
 from mlx.utils import tree_flatten
 
 import gmlx.models.hy_v4_flash.model as hf
@@ -942,6 +947,9 @@ def test_two_requests_together_prefill_alone_then_decode_as_two(monkeypatch):
     assert len(makes) == probes
 
 
+@pytest.mark.skipif(not _real_apple_gpu(),
+                    reason="the generation streams sit on the CPU under "
+                           "KQUANT_FORCE_CPU, and bf16 needs the Metal device")
 def test_a_batched_request_decodes_as_it_does_alone(monkeypatch):
     # The same at the loader's types, by log-probability: on the GPU, where
     # the serve's stream runs whatever the default device, with bf16
@@ -954,14 +962,29 @@ def test_a_batched_request_decodes_as_it_does_alone(monkeypatch):
 
     from gmlx.models.vlm_text_only import TextOnlyModel
 
-    if not mx.metal.is_available():
-        pytest.skip("no Metal device")
     mx.set_default_device(mx.gpu)
     generation_streams_as_imported(monkeypatch)
     lm = TextOnlyModel(production_dtypes(_model())).language_model
     gaps, widest = batched_gap(monkeypatch, lm, list(_PROMPTS[:2]), 10)
     assert widest == 2 and max(gaps) < 1e-4, gaps
 
+
+def test_the_batched_decode_test_skips_under_kquant_force_cpu():
+    # CI runs with KQUANT_FORCE_CPU=1: the conftest makes the CPU the
+    # default device before the generate modules make their streams, so a
+    # bf16 decode on those streams drifts from the same request alone.
+    node = (f"{Path(__file__).resolve()}::"
+            "test_a_batched_request_decodes_as_it_does_alone")
+    env = {k: v for k, v in os.environ.items() if not k.startswith("PYTEST_")}
+    env["KQUANT_FORCE_CPU"] = "1"
+    r = subprocess.run(
+        [sys.executable, "-m", "pytest", "-q", "-rs", "-p", "no:cacheprovider",
+         node],
+        cwd=Path(__file__).resolve().parents[2], env=env,
+        capture_output=True, text=True, timeout=300)
+    assert r.returncode == 0, r.stdout[-3000:] + r.stderr[-1000:]
+    assert "1 skipped" in r.stdout and "KQUANT_FORCE_CPU" in r.stdout, (
+        r.stdout[-3000:])
 
 def test_a_cancelled_request_leaves_the_batch_decoding_as_alone(monkeypatch):
     # Cancelling the first request drops its row from the batch; the
