@@ -942,7 +942,9 @@ def _build_qwen4exp_mtp_drafter(arrays, kquant_meta, d_arch: str, meta,
             f"{draft_gguf_path}: no blk.{first_block}.nextn.* tensors - not "
             f"an MTP sidecar for this target (trunk depth mismatch?)"
         )
-    log(f"[mtp] drafter gguf ({d_arch}{' sidecar' if sidecar else ''}): "
+    kind = ("MTP head in the model file" if source == "the model file"
+            else f"{d_arch}{' sidecar' if sidecar else ''}")
+    log(f"[mtp] drafter gguf ({kind}): "
         f"{len(arrays)} arrays, {len(kquant_meta)} kquant")
 
     ensure_registered()
@@ -2261,17 +2263,13 @@ _COMPANION_REQUIRED_HINTS = {
 }
 
 
-# Companion-auto families whose model file may also carry the head.
-_NATIVE_HEAD_COMPANION_TYPES = ("qwen4_exp",)
-
-
 def _resolve_companion_drafter(model_type: str | None, gguf_path: str, *, log,
                                native_head: bool = False):
     """Autodetect the companion drafter GGUF for a companion-only family.
 
     For model_types in ``arch_table.MTP_COMPANION_AUTO_MODEL_TYPES`` a
-    target that carries its own head (``native_head``; Qwen4 files do)
-    drafts with it, as native-head families do. Otherwise a missing
+    target whose file carries its own head (``native_head``, read off the
+    tensors; Qwen4 files do) drafts with it, as native-head families do. Otherwise a missing
     companion raises the family error rather than a misleading
     no-native-head message.
     In every other family, a target with no native head takes its NextN
@@ -2288,7 +2286,7 @@ def _resolve_companion_drafter(model_type: str | None, gguf_path: str, *, log,
             loadlog.fact("mtp_companion", os.path.basename(path))
             log(f"[mtp] companion drafter autodetected: {path}")
         return path
-    if native_head and model_type in _NATIVE_HEAD_COMPANION_TYPES:
+    if native_head and model_type in arch_table.IN_FILE_HEAD_MODEL_TYPES:
         return None
     path = find_mtp_companion(gguf_path, arch_table.drafter_arches(model_type))
     if path is None:
@@ -2398,7 +2396,8 @@ def load_mtp_model(
     if not assistant:
         draft_gguf_path = _resolve_companion_drafter(
             config_dict.get("model_type"), gguf_path, log=_log,
-            native_head=int(config_dict.get("mtp_num_hidden_layers", 0)) >= 1)
+            native_head=(int(config_dict.get("mtp_num_hidden_layers", 0)) >= 1
+                         and any(".nextn." in n for n in arrays)))
         assistant = draft_gguf_path is not None
     if not assistant and int(config_dict.get("mtp_num_hidden_layers", 0)) < 1:
         raise ValueError(
@@ -2675,9 +2674,12 @@ def load_vlm_mtp_model(
     #    companion-only families) or native head (nextn inside the LLM GGUF).
     loadlog.stage("loading drafter")
     if not draft_gguf_path:
+        from gmlx.load.discovery import carries_nextn_block
+
         draft_gguf_path = _resolve_companion_drafter(
             text_model_type, gguf_path, log=_log,
-            native_head=int(text_config.get("mtp_num_hidden_layers", 0)) >= 1)
+            native_head=(int(text_config.get("mtp_num_hidden_layers", 0)) >= 1
+                         and carries_nextn_block(gguf_path)))
     loadlog.fact("drafter", "assistant" if draft_gguf_path else "native-head")
     if draft_gguf_path:
         if int(text_config.get("mtp_num_hidden_layers", 0)) >= 1:

@@ -18,6 +18,8 @@ adhere to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 - Inkling 2 tokenizes as llama.cpp does, which now skips the merges for a
   word that is a whole vocab entry.
+- `/thinking on` in `gmlx chat` turns reasoning back on for Inkling 2 after
+  `--thinking off` or `/thinking off`.
 - Qwen3.5, Qwen3.6 and Qwen3.8-Flash-Next GGUFs from newer llama.cpp
   converters, which merge `attn_qkv_gate` and `ssm_beta_alpha`, now load and
   take LoRA adapters, including ones on the merged tensors.

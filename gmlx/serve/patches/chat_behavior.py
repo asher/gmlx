@@ -181,13 +181,13 @@ def _stash_template_kwargs(args, request, _processor):
         args.enable_thinking = True
         thinking_explicit = False
     if effort_dialect(template) is not None:
-        _dialect_effort_kwargs(
+        switch = _dialect_effort_kwargs(
             args, request, merged, template,
             switch=args.enable_thinking if thinking_explicit else None,
             request_switch=request_switch or flag is not None)
         args._kq_inkling = inkling_template(template)
-    if qwen4_template(template):
-        _switch_follows_effort(args, merged)
+        if qwen4_template(template):
+            _switch_follows_effort(args, merged, switch)
     if merged:
         args._kq_template_kwargs = merged
     args._kq_thinking_explicit = thinking_explicit
@@ -202,7 +202,8 @@ def _dialect_effort_kwargs(args, request, merged, template, *, switch,
     on Inkling and "off" on Qwen4. From strongest: the request's own
     template kwargs, the request's effort, the request's thinking switch,
     then the profile's effort and its switch. ``switch`` is the resolved
-    thinking switch, or None. A value the template would refuse is a 400."""
+    thinking switch, or None. Returns the switch it resolved. A value the
+    template would refuse is a 400."""
     from gmlx.tui.reasoning import effort_dialect, normalize_template_kwargs
 
     spell, off = effort_dialect(template)
@@ -230,20 +231,26 @@ def _dialect_effort_kwargs(args, request, merged, template, *, switch,
         merged.pop("reasoning_effort", None)
         if getattr(args, "reasoning_effort", None) is not None:
             args.reasoning_effort = None
-        return
+        return switch
     try:
         merged["reasoning_effort"] = spell(effort)
     except ValueError as exc:
         from fastapi import HTTPException
 
         raise HTTPException(status_code=400, detail=str(exc)) from None
+    return switch
 
 
-def _switch_follows_effort(args, merged) -> None:
+def _switch_follows_effort(args, merged, switch=None) -> None:
     """Qwen4's template refuses a thinking switch that disagrees with the
-    effort, so a resolved effort sets the switch: off is thinking off."""
+    effort, so a resolved effort sets the switch: off is thinking off. With
+    no effort, ``switch`` (the one the effort step resolved) replaces a
+    profile's switch left in ``merged``."""
     effort = merged.get("reasoning_effort")
     if effort is None:
+        if switch is not None:
+            args.enable_thinking = switch
+            merged["enable_thinking"] = switch
         return
     args.reasoning_effort = effort
     args.enable_thinking = effort != "off"

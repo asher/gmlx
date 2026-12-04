@@ -35,8 +35,9 @@ from gmlx import DOCS_URL
 from gmlx.textfmt import plural_s
 import gmlx.gen.profiles as _family_profiles
 from gmlx.config import DiscoverSpec, ModelCfg
-from .config_synth import supported_arches
+from .config_synth import GGUF_ARCH_TO_MODEL_TYPE, supported_arches
 from .gguf_meta import read_int, read_string
+from .preflight import find_split_shards
 from .preflight import is_first_shard as _is_first_shard
 from .preflight import shard_names as _shard_names
 from .preflight import strip_shard_suffix as _strip_shard_suffix
@@ -320,6 +321,37 @@ def _probe_mtp_only(path: str, kv) -> bool:
         return False
     return (any(".nextn." in n for n in names)
             and not any(n.startswith("blk.0.") for n in names))
+
+
+def carries_nextn_block(path: str) -> bool:
+    """Whether the model file at ``path`` (every shard of a split set)
+    carries ``nextn.*`` tensors. The header key alone can outlive them: a
+    quant may strip the head. Tensor tables only."""
+    from .headerscan import scan_gguf
+
+    try:
+        shards = find_split_shards(path)
+    except Exception:
+        return False
+    for shard in reversed(shards):  # the head is in the last blocks
+        try:
+            tensors = scan_gguf(shard, include_tensors=True).tensors
+        except Exception:
+            return False
+        if any(".nextn." in t.name for t in tensors):
+            return True
+    return False
+
+
+def _head_beats_drafter(dr: ClassifiedGguf, c: ClassifiedGguf) -> bool:
+    """A target whose own file carries its MTP head drafts with it: a
+    companion beside it does not pair (:data:`arch_table.IN_FILE_HEAD_MODEL_TYPES`),
+    except a DFlash 2 drafter, which pairs over any incumbent."""
+    if not c.mtp or dr.drafter_kind == "dflash2":
+        return False
+    model_type = GGUF_ARCH_TO_MODEL_TYPE.get(c.arch or "")
+    return (model_type in _arch_table.IN_FILE_HEAD_MODEL_TYPES
+            and carries_nextn_block(c.path))
 
 
 def _probe_dflash_container(path: str, kv) -> str | None:
@@ -2075,7 +2107,8 @@ def _drafter_targets(dr: ClassifiedGguf, made, *, declared_only: bool = False,
              and _open(mc)
              and _arch_table.drafter_serves(dr.arch, c.arch) is not False
              and _arch_table.container_serves(dr.container, c.arch)
-             and not (dr.n_embd and c.n_embd and dr.n_embd != c.n_embd)]
+             and not (dr.n_embd and c.n_embd and dr.n_embd != c.n_embd)
+             and not _head_beats_drafter(dr, c)]
     if not cands:
         return []
     sibling = _sibling_drafter_repo(dr.path)

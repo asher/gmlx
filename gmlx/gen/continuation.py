@@ -12,7 +12,8 @@ Semantics follow llama.cpp at commit 8e5a58df87ab (MIT):
 ``common/chat.cpp`` (value parse, handler choice, mode resolution,
 ``render_content``, the generation prompt diff),
 ``common/parsers/qwen3-coder.cpp``, ``common/parsers/gemma4.cpp``,
-``common/parsers/lfm2.cpp`` and ``common/chat-auto-parser-generator.cpp``.
+``common/parsers/lfm2.cpp`` and ``common/chat-auto-parser-generator.cpp``,
+with the compact Qwen-Coder think block of 74e7f4465 (Qwen4).
 
 Pure: no tokenizer, no MLX, no server imports.
 """
@@ -190,6 +191,26 @@ def recipe_supported(handler: str, template: str, messages) -> bool:
     return False
 
 
+@functools.lru_cache(maxsize=16)
+def compact_think(template: str) -> bool:
+    """Whether a Qwen3-Coder template writes ``<think>`` + reasoning +
+    ``</think>`` + content with no separators (Qwen4): its generation prompt
+    with thinking off ends in ``<think></think>``. llama.cpp's probe in
+    ``common/parsers/qwen3-coder.cpp``; a template that cannot render
+    without thinking keeps the Qwen3.5 layout."""
+    try:
+        from transformers.utils.chat_template_utils import render_jinja_template
+
+        out = render_jinja_template(
+            [[{"role": "user", "content": "x"}]], chat_template=template,
+            add_generation_prompt=True, enable_thinking=False)
+    except Exception:  # noqa: BLE001 - the template refused: default layout
+        return False
+    rendered = out[0] if isinstance(out, tuple) else out
+    rendered = rendered[0] if isinstance(rendered, list) else rendered
+    return isinstance(rendered, str) and rendered.endswith("<think></think>")
+
+
 def _rendered(text) -> str:
     if not isinstance(text, str):
         raise TypeError(f"the render returned {type(text).__name__}, not a string")
@@ -218,9 +239,10 @@ def continued_prompt(cont: Continuation, template: str,
     if cont.handler == "qwen3-coder":
         tail = "<|im_start|>assistant\n"
         if "<think>" in template:
-            tail += "<think>\n" + cont.reasoning
+            compact = compact_think(template)
+            tail += ("<think>" if compact else "<think>\n") + cont.reasoning
             if content_mode:
-                tail += "\n</think>\n\n"
+                tail += "</think>" if compact else "\n</think>\n\n"
         if content_mode:
             tail += cont.content
         return _rendered(render(False)) + tail

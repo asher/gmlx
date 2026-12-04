@@ -226,6 +226,11 @@ MTP_DRAFTER_ARCHES = {
 # companion stays explicit --draft-gguf, matching the text path's auto.
 MTP_COMPANION_AUTO_MODEL_TYPES = ("deepseek_v4", "qwen4_exp", "muse_glimmer")
 
+# Companion-auto model_types whose model file may carry its own MTP head
+# (Qwen4). Where the file carries it, the head drafts and no companion is
+# searched for; serve pairs a DFlash 2 drafter over it, as over a companion.
+IN_FILE_HEAD_MODEL_TYPES = ("qwen4_exp",)
+
 # model_types whose image rows take plain sequential positions and need no
 # layout kwargs, so a drafted ``gmlx run`` prefills an image prompt as
 # prompt rows. Families with multimodal rope or image attention masks keep

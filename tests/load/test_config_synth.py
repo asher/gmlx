@@ -2328,6 +2328,14 @@ def test_qwen4_recurrent_layers_set_the_layer_types():
     model = Model(ModelArgs.from_dict(c))
     assert [layer.is_linear for layer in model.layers] == [True, False,
                                                            True, False]
+    # The list stands alone: no interval needed.
+    del m["qwen4exp.full_attention_interval"]
+    assert synthesize_config(m, tensor_shapes=shapes)["layer_types"] == \
+        c["layer_types"]
+    # One value covers every layer, as llama.cpp reads it.
+    m["qwen4exp.attention.recurrent_layers"] = True
+    assert synthesize_config(m, tensor_shapes=shapes)["layer_types"] == \
+        ["linear_attention"] * 4
     m["qwen4exp.attention.recurrent_layers"] = [True, False]
     with pytest.raises(ValueError, match="recurrent_layers"):
         synthesize_config(m, tensor_shapes=shapes)

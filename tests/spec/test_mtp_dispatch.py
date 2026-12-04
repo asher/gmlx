@@ -117,6 +117,27 @@ def test_a_qwen4_file_with_its_own_head_drafts_with_it(monkeypatch):
         native_head=True) == "/x/companion.gguf"
 
 
+def test_a_qwen4_head_in_the_model_file_builds_the_qwen4exp_drafter(
+        monkeypatch):
+    """The head in a Qwen4 file has the sidecar's layout, so the native-head
+    loader hands the file's own arrays to the qwen4exp drafter builder."""
+    seen = {}
+
+    def build(arrays, kquant_meta, d_arch, meta, target, cfg, **kw):
+        seen.update(arrays=arrays, d_arch=d_arch, cfg=cfg, **kw)
+        return "drafter"
+
+    monkeypatch.setattr(mtp_load, "_build_qwen4exp_mtp_drafter", build)
+    arrays = {"blk.8.nextn.eh_proj.weight": mx.zeros((4,))}
+    cfg = {"model_type": "qwen4_exp", "num_hidden_layers": 8,
+           "mtp_num_hidden_layers": 1}
+    assert mtp_load._load_mtp_drafter(arrays, {}, "qwen4exp", cfg, None,
+                                      n_head=4, n_head_kv=2) == "drafter"
+    assert seen["arrays"] is arrays and seen["d_arch"] == "qwen4exp"
+    assert (seen["n_head"], seen["n_head_kv"]) == (4, 2)
+    assert seen["source"] == "the model file"
+
+
 def test_companion_resolver_skips_native_head_families(monkeypatch):
     """qwen3_5 has a dflash row in MTP_DRAFTER_ARCHES but must NOT
     auto-promote: its native in-GGUF head wins over a sidecar, so a DFlash2

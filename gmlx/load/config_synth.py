@@ -3086,10 +3086,16 @@ def _synth_qwen3next(meta, shapes, config: dict) -> None:
 
 # qwen35 / qwen35moe
 
-def _synth_qwen35(meta, shapes, config: dict, arch: str) -> None:
+def _synth_qwen35(meta, shapes, config: dict, arch: str, *,
+                  layer_list: bool = False) -> None:
+    """``layer_list``: the arch reads ``attention.recurrent_layers`` first,
+    so a file with that list needs no interval."""
+    interval = _read_int(meta, f"{arch}.full_attention_interval")
+    if interval is None and layer_list and _read_bool_array(
+            meta, f"{arch}.attention.recurrent_layers"):
+        interval = 4
     config["full_attention_interval"] = _require(
-        _read_int(meta, f"{arch}.full_attention_interval"),
-        arch=arch, gguf_field=f"{arch}.full_attention_interval")
+        interval, arch=arch, gguf_field=f"{arch}.full_attention_interval")
 
     inner = _require(
         _read_int(meta, f"{arch}.ssm.inner_size"),
@@ -4946,7 +4952,7 @@ def _synth_qwen4exp(meta, shapes, config: dict) -> None:
     The three PLE hash constant arrays are UINT64 in the GGUF; the reader
     hands them back as numpy uint64, ``int()`` keeps them exact."""
     arch = "qwen4exp"
-    _synth_qwen35(meta, shapes, config, arch)
+    _synth_qwen35(meta, shapes, config, arch, layer_list=True)
 
     n_layer = config["num_hidden_layers"]
     head_dim = config.get("head_dim") or (
@@ -4957,10 +4963,12 @@ def _synth_qwen4exp(meta, shapes, config: dict) -> None:
     config["mrope_section"] = config["rope_parameters"]["mrope_section"]
 
     # Linear attention where recurrent_layers says so; the interval
-    # pattern only when the file has no list (llama.cpp's order).
-    recurrent = (_read_bool_array(meta, f"{arch}.attention.recurrent_layers")
-                 or _read_int_array(meta, f"{arch}.attention.recurrent_layers"))
+    # pattern only when the file has no list (llama.cpp's order). One
+    # value covers every layer, as llama.cpp's get_key_or_arr reads it.
+    recurrent = _read_bool_array(meta, f"{arch}.attention.recurrent_layers")
     if recurrent:
+        if len(recurrent) == 1:
+            recurrent = recurrent * n_layer
         if len(recurrent) < n_layer:
             raise ValueError(
                 f"qwen4exp synth: attention.recurrent_layers has "

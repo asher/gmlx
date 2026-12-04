@@ -1493,8 +1493,14 @@ def _slash_thinking(cmd, arg, state):
                         if k in tkw), "on" if state.thinking_prefill else "default")
         print(f"[chat] thinking = {current}")
         return None
+    from .reasoning import effort_dialect
+
     for k in _THINKING_SWITCH_KEYS:
         tkw.pop(k, None)
+    # Where off is an effort level (Inkling, Qwen4), it is the switch too.
+    dialect = effort_dialect(state.template_text)
+    if dialect is not None and tkw.get("reasoning_effort") == dialect[1]:
+        tkw.pop("reasoning_effort")
     state.thinking_prefill = ""
     if state.thinking_off_budget:
         state.thinking_budget = None

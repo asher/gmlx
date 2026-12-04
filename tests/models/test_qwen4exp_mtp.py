@@ -360,6 +360,41 @@ def test_sidecar_remap_covers_the_fused_drafter_tree():
     assert stats["skipped"] == 0
 
 
+_DENSE_SIDECAR_TENSORS = tuple(
+    t for t in _SIDECAR_TENSORS if "exps" not in t and "shexp" not in t
+    and t != "ffn_gate_inp") + ("ffn_gate", "ffn_up", "ffn_down")
+
+
+def test_a_dense_head_remap_covers_the_drafter_tree():
+    """A dense Qwen4 head: one SiLU GLU at the head's own width."""
+    from gmlx.load.wire import remap_mtp_arrays
+
+    args = _args(num_experts=0, num_experts_per_tok=0,
+                 intermediate_size=[48] * 4, mtp_intermediate_size=96)
+    n = args.num_hidden_layers
+    arrays = {f"blk.{n}.{t}.weight": mx.zeros((4,))
+              for t in _DENSE_SIDECAR_TENSORS}
+    w, _, stats = remap_mtp_arrays(
+        arrays, {}, "qwen4exp", first_mtp_block=n,
+        n_head=args.num_attention_heads, n_head_kv=args.num_key_value_heads,
+        nextn_map=QWEN4EXP_NEXTN_MAP)
+    drafter = Qwen4ExpMTPDrafter(Qwen4ExpMTPConfig(text=args, fused_eh_proj=True))
+    params = dict(nn.utils.tree_flatten(drafter.parameters()))
+    assert set(w) == set(params)
+    assert stats["skipped"] == 0
+    assert params["layers.0.mlp.up_proj.weight"].shape == (96, args.hidden_size)
+
+
+def test_the_trunk_skips_the_heads_stream_mixer():
+    """The head's own stream mixer loads with the drafter: a strict trunk
+    load of a Qwen4 file skips it rather than failing."""
+    from gmlx.load.remap import RemapDecision, parse_gguf_name
+
+    for leaf in ("norm", "down", "up"):
+        d = parse_gguf_name("qwen4exp", f"blk.40.nextn.hc_head_{leaf}.weight")
+        assert d.kind == RemapDecision.KIND_SKIP, leaf
+
+
 def test_drafter_is_b1_only():
     args = _args()
     drafter = Qwen4ExpMTPDrafter(Qwen4ExpMTPConfig(text=args))

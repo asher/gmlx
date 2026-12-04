@@ -101,74 +101,114 @@ def test_an_unknown_effort_is_dropped_with_a_warning():
     assert heard
 
 
-def _stash(profile=None, req_kw=None, effort=None, switch=None,
-           request_switch=False):
-    """The serve resolution: ``_dialect_effort_kwargs`` then the switch
-    following the effort. Returns the template kwargs as the render gets
-    them (``args`` fields first, ``merged`` on top)."""
-    from gmlx.serve.patches.chat_behavior import (
-        _dialect_effort_kwargs,
-        _switch_follows_effort,
-    )
-
-    request = SimpleNamespace(chat_template_kwargs=req_kw)
-    args = SimpleNamespace(reasoning_effort=effort,
-                           enable_thinking=True if switch is None else switch)
-    merged = {**(profile or {}), **(req_kw or {})}
-    _dialect_effort_kwargs(args, request, merged, TEMPLATE, switch=switch,
-                           request_switch=request_switch)
-    _switch_follows_effort(args, merged)
-    kw = {}
-    if switch is not None or "reasoning_effort" in merged:
-        kw["enable_thinking"] = args.enable_thinking
-    if args.reasoning_effort is not None:
-        kw["reasoning_effort"] = args.reasoning_effort
-    return {**kw, **merged}
-
-
-HIGH = {"reasoning_effort": "high"}
-
-
-@pytest.mark.parametrize("kw, effort, thinking", [
-    ({}, None, None),
-    ({"effort": "off"}, "off", False),
-    ({"effort": "none"}, "off", False),
-    ({"effort": "xhigh"}, "xhigh", True),
-    ({"switch": False, "request_switch": True}, "off", False),
-    ({"switch": False}, "off", False),
-    # A request switch beats the profile's effort.
-    ({"profile": HIGH, "switch": False, "request_switch": True}, "off", False),
-    ({"profile": {"reasoning_effort": "off"}, "switch": True,
-      "request_switch": True}, None, True),
-    # The request's effort beats the profile's switch.
-    ({"profile": {"enable_thinking": False}, "effort": "low"}, "low", True),
-    ({"req_kw": {"enable_thinking": False}, "profile": HIGH}, "off", False),
-    ({"req_kw": {"reasoning_effort": "low"}, "switch": False,
-      "request_switch": True}, "low", True),
+@pytest.mark.parametrize("start", [
+    {"enable_thinking": False, "reasoning_effort": "off"},
+    {"reasoning_effort": "off"},
 ])
-def test_serve_resolves_one_consistent_pair(kw, effort, thinking):
-    out = _stash(**kw)
+def test_slash_thinking_turns_an_off_effort_back_on(start):
+    import gmlx.tui.chat as chat
+
+    state = SimpleNamespace(
+        assistant_brain=None, template_kwargs=dict(start),
+        thinking_budget=None, thinking_off_budget=False,
+        thinking_prefill="", template_text=TEMPLATE)
+    chat._slash_thinking("/thinking", "on", state)
+    assert _render(**state.template_kwargs).endswith("<think>")
+    chat._slash_thinking("/thinking", "off", state)
+    assert _render(**state.template_kwargs).endswith("<think></think>")
+    chat._slash_thinking("/thinking", "default", state)
+    assert _render(**state.template_kwargs).endswith("<think>")
+    # A level the user picked stays through /thinking on.
+    state.template_kwargs["reasoning_effort"] = "low"
+    chat._slash_thinking("/thinking", "on", state)
+    assert "set to low." in _render(**state.template_kwargs)
+
+
+@pytest.fixture
+def served(monkeypatch):
+    """The serve path a request takes to the template: mlx-vlm's arg
+    builder, the profile and request controls stashed over it, then the
+    patched ``to_template_kwargs``. Returns ``run(profile, **body)``, the
+    kwargs the render gets."""
+    from gmlx.serve.patches import chat_behavior as cb
+
+    gen = importlib.import_module("gmlx._vendor.mlx_vlm.server.generation")
+    rn = importlib.import_module(
+        "gmlx._vendor.mlx_vlm.server.request_normalization")
+    schemas = importlib.import_module("gmlx._vendor.mlx_vlm.server.schemas")
+    monkeypatch.delenv("MLX_VLM_ENABLE_THINKING", raising=False)
+    monkeypatch.setattr(gen.GenerationArguments, "to_template_kwargs",
+                        gen.GenerationArguments.to_template_kwargs)
+    cb.install_chat_template_kwargs()
+    proc = SimpleNamespace(chat_template=TEMPLATE)
+
+    def run(profile=None, **body):
+        spec = SimpleNamespace(sampling={}, **{
+            "chat_template_kwargs": None, "thinking": None,
+            "reasoning_effort": None, **(profile or {})})
+        monkeypatch.setattr(cb.serving, "get_active_spec", lambda: spec)
+        req = schemas.ChatRequest(
+            model="m", messages=[{"role": "user", "content": "Hi"}], **body)
+        args = cb._stash_template_kwargs(rn._build_gen_args(req, proc), req,
+                                         proc)
+        return {k: v for k, v in args.to_template_kwargs().items()
+                if k in ("enable_thinking", "reasoning_effort")}
+
+    return run
+
+
+OFF = {"reasoning_effort": "off"}
+
+
+@pytest.mark.parametrize("profile, body, effort, thinking", [
+    (None, {}, None, None),
+    (None, {"reasoning_effort": "off"}, "off", False),
+    (None, {"reasoning_effort": "none"}, "off", False),
+    (None, {"reasoning_effort": "xhigh"}, "xhigh", True),
+    (None, {"enable_thinking": False}, "off", False),
+    (None, {"thinking": {"type": "disabled"}}, "off", False),
+    (None, {"chat_template_kwargs": {"enable_thinking": False}}, "off", False),
+    # A request's switch beats the profile's effort or switch.
+    (OFF, {"enable_thinking": True}, None, True),
+    (OFF, {"thinking": "on"}, None, True),
+    ({"thinking": "off"}, {"enable_thinking": True}, None, True),
+    ({"thinking": "off"}, {"thinking": "on"}, None, True),
+    ({"chat_template_kwargs": OFF}, {"enable_thinking": True}, None, True),
+    ({"reasoning_effort": "low"}, {"thinking": "off"}, "off", False),
+    # The request's effort beats any switch.
+    ({"thinking": "off"}, {"reasoning_effort": "high"}, "high", True),
+    (None, {"enable_thinking": False, "reasoning_effort": "high"}, "high",
+     True),
+])
+def test_serve_resolves_one_consistent_pair(served, profile, body, effort,
+                                            thinking):
+    out = served(profile, **body)
     assert out.get("reasoning_effort") == effort
     assert out.get("enable_thinking") == thinking
     _render(**out)
 
 
-@pytest.mark.parametrize("switch, request_switch, effort, profile", list(
-    itertools.product([None, True, False], [False, True],
-                      [None, "off", "none", "low", "high", "xhigh"],
-                      [None, HIGH, {"reasoning_effort": "off"},
-                       {"enable_thinking": False}])))
-def test_no_resolved_pair_makes_the_template_raise(switch, request_switch,
-                                                   effort, profile):
-    _render(**_stash(profile=profile, effort=effort, switch=switch,
-                     request_switch=request_switch))
+_PROFILES = [None, OFF, {"reasoning_effort": "high"}, {"thinking": "off"},
+             {"thinking": "on"}, {"chat_template_kwargs": OFF},
+             {"chat_template_kwargs": {"enable_thinking": False}}]
+_BODIES = [{}, *({"enable_thinking": v} for v in (True, False)),
+           *({"thinking": v} for v in ("on", "off")),
+           *({"reasoning_effort": v} for v in ("off", "none", "low", "xhigh")),
+           {"chat_template_kwargs": {"enable_thinking": True}},
+           {"chat_template_kwargs": OFF}]
 
 
-def test_serve_refuses_an_effort_the_template_would_refuse():
+@pytest.mark.parametrize("profile, body",
+                         list(itertools.product(_PROFILES, _BODIES)))
+def test_no_resolved_pair_makes_the_template_raise(served, profile, body):
+    _render(**served(profile, **body))
+
+
+def test_serve_refuses_an_effort_the_template_would_refuse(served):
     from fastapi import HTTPException
 
     with pytest.raises(HTTPException) as err:
-        _stash(effort="medium")
+        served(reasoning_effort="medium")
     assert err.value.status_code == 400
 
 
