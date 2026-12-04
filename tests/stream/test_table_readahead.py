@@ -193,6 +193,82 @@ def test_a_prompt_batch_keeps_its_prompts_only_when_it_starts_cold():
     assert held._cold_prompt_ids is None
 
 
+def _warm_table(tmp_path, monkeypatch, resident, free):
+    """A read-ahead over a 60-page table whose warm reads 4 pages a
+    block, with the page cache and free memory as given."""
+    page = os.sysconf("SC_PAGE_SIZE")
+    path = tmp_path / "table.gguf"
+    path.write_bytes(b"\0" * (page * 64))
+    monkeypatch.setattr(tra, "_WARM_BLOCK", page * 4)
+    monkeypatch.setattr(tra, "_warm_floor", lambda: page)
+    monkeypatch.setattr(tra, "_free_bytes", free)
+    monkeypatch.setattr(tra.TableReadAhead, "_block_resident",
+                        lambda self, off, n, vec: off // page in resident)
+    ra = tra.TableReadAhead(str(path), 100, 120, page // 2, _RowIsToken(),
+                            workers=1)
+    return ra, page
+
+
+def test_the_warm_reads_the_blocks_the_page_cache_lacks_once(tmp_path,
+                                                             monkeypatch):
+    # The table is bytes 100 to 100 + 60 pages: blocks at pages 0, 4, ...
+    # 56 and a last one of 100 bytes at page 60. Blocks 8 and 20 are in
+    # the page cache.
+    ra, page = _warm_table(tmp_path, monkeypatch, {8, 20}, lambda: 1 << 40)
+    try:
+        assert not ra.warm()        # the load did not allow it
+        ra.warm_ok = True
+        assert ra.warm() and not ra.warm()
+        ra._warm_thread.join(10.0)
+        assert ra.stats["warm_end"] == "done"
+        assert ra.stats["warm_bytes"] == page * 4 * 13 + 100
+    finally:
+        ra.close()
+
+
+def test_the_warm_stops_where_free_memory_reaches_the_floor(tmp_path,
+                                                            monkeypatch):
+    # Free memory covers two blocks over the floor, then one page less
+    # than the third needs.
+    page = os.sysconf("SC_PAGE_SIZE")
+    left = [page * 9, page * 5, page * 4]
+    ra, _ = _warm_table(tmp_path, monkeypatch, set(), lambda: left.pop(0))
+    try:
+        ra.warm_ok = True
+        assert ra.warm()
+        ra._warm_thread.join(10.0)
+        assert ra.stats["warm_end"] == "free memory at the floor"
+        assert ra.stats["warm_bytes"] == page * 8
+    finally:
+        ra.close()
+
+
+def test_the_first_prefill_chunk_starts_the_warm_when_the_load_allows(
+        tmp_path, monkeypatch):
+    ra, _ = _warm_table(tmp_path, monkeypatch, set(), lambda: 1 << 40)
+    owner = types.SimpleNamespace()
+    setattr(owner, tra._ATTR, ra)
+    b = _batch([list(range(1, 21))], [20], columns=20, done=0, step=4)
+    b.model = _served(owner)
+    try:
+        tra.read_ahead(b, 4)
+        assert ra._warm_thread is None
+        ra.warm_ok = True
+        monkeypatch.setenv("GMLX_TABLE_WARM", "0")
+        tra.read_ahead(b, 4)
+        assert ra._warm_thread is None
+        monkeypatch.delenv("GMLX_TABLE_WARM")
+        tra.read_ahead(b, 4)
+        first = ra._warm_thread
+        assert first is not None
+        tra.read_ahead(b, 4)
+        assert ra._warm_thread is first
+        first.join(10.0)
+        assert ra.stats["warm_end"] == "done"
+    finally:
+        ra.close()
+
+
 class _Recorder:
     """A read-ahead stand-in that records what it is sent, in ``order``
     beside the forwards."""

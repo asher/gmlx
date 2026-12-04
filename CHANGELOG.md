@@ -6,6 +6,11 @@ adhere to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Changed
+
+- New prompts on Qwen4 and Qwen3.8-Flash-Next no longer prefill slower until
+  the model file is in the page cache: its table is read in when memory is free.
+
 ### Fixed
 
 - With the prompt cache off, Qwen4 and Qwen3.8-Flash-Next prefilled a new
