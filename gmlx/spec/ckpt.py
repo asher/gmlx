@@ -232,13 +232,18 @@ def _l1_lookup_and_arm_store(batch, manager, mode, l0_prefix) -> int:
             # types. With no live config (MTP batches run float KV under
             # uniform KV_BITS), packed rows from the B=1 round recover to
             # float first.
+            # A cold B=1 batch on single-stream caches (the owned MTP
+            # build) takes the clone as it is: the classes of its own
+            # prefill, which a model whose caches refuse batching (Hy4)
+            # needs, and its drafter's taps read.
             from gmlx._vendor.mlx_vlm import apc as _apc
             cfg = _live_kv_quant_config(batch.model)
             if cfg is None:
                 from gmlx.spec.kv_quant import dequantize_exact_row
                 warm = dequantize_exact_row(warm)
-            warm, _ = _apc.make_warm_batch_exact_cache_multi(
-                [warm], prefix_lens=[prefix_len], kv_quant_config=cfg)
+            if _apc._prompt_cache_is_batch_shaped(batch.prompt_cache):
+                warm, _ = _apc.make_warm_batch_exact_cache_multi(
+                    [warm], prefix_lens=[prefix_len], kv_quant_config=cfg)
         if warm and 0 < prefix_len < len(ids_list):
             # The formation stamp sits on the caches this restore replaces;
             # a plain batch restores before it is stamped, this one after.
@@ -272,7 +277,8 @@ def _l1_lookup_and_arm_store(batch, manager, mode, l0_prefix) -> int:
                 side = drafter_sidecar_lookup(
                     manager, ids_list, prefix_len, extra_hash)
                 if side:
-                    batch.prompt_cache[0]._kq_apc_drafter_warm = side
+                    head: Any = batch.prompt_cache[0]
+                    head._kq_apc_drafter_warm = side
                     _log.info("APC sidecar hit: prefix=%d", prefix_len)
         elif blocks:
             manager.release(blocks)

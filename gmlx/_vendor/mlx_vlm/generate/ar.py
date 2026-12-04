@@ -3243,6 +3243,20 @@ class BatchGenerator:
             return None
         return list(warm)
 
+    def _kq_owned_ladder_restores(self, sequences: List[tuple]) -> bool:
+        """Whether the owned MTP ladder looks this one request up instead:
+        a model whose layer caches refuse batching (Hy4) merges no hit into
+        batch caches here, and the ladder restores it on the cold batch's
+        single-stream caches. A lookup here would report it dropped."""
+        from gmlx.cache.refusals import prefills_one_row
+        from gmlx.spec.engine import _FULL_PREFILL_FLAG
+
+        return (len(sequences) == 1
+                and self.draft_kind == "mtp"
+                and self.draft_model is not None
+                and getattr(PromptProcessingBatch, _FULL_PREFILL_FLAG, False)
+                and prefills_one_row(self.model))
+
     def _build_mixed_prompt_batch(
         self, sequences: List[tuple]
     ) -> Optional["PromptProcessingBatch"]:
@@ -3257,6 +3271,8 @@ class BatchGenerator:
         use the cold-only path).
         """
         if self.apc_manager is None:
+            return None
+        if self._kq_owned_ladder_restores(sequences):
             return None
 
         # gmlx: a lookup sees every queued disk write, and a restore inside
