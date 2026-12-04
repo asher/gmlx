@@ -2924,6 +2924,9 @@ class SparseMoeBlock(nn.Module):
     # (64 gathered rows) stops at 6 with top_k 10; a speculative verify of
     # 7 to 16 rows is faster fused than as prefill gathers.
     kq_block_rows = max(0, env_int("GMLX_Q4_MOE_BLOCK_ROWS", 16))
+    # The fused block's router is one kq op at every width it runs
+    # (modules._router_topk).
+    kq_router_mm = True
 
     def __init__(self, args: ModelArgs):
         super().__init__()
