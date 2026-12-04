@@ -370,6 +370,36 @@ def test_the_replay_stand_in_keeps_the_prompt_across_a_restart(
         disk2.close()
 
 
+def test_a_stand_in_with_a_rot_tail_writes_nothing_to_disk(
+        kvarn_apc_arms, tmp_path):
+    """A kvarn GDN replay off the block grid below the window keeps its
+    last window rows as a rot tail, which no skeleton or disk lookup
+    carries. Standing in as the prompt's boundary, it writes neither its
+    skeleton nor its window chain to disk."""
+    from gmlx._vendor.mlx_vlm.apc import DiskBlockStore
+    from gmlx.cache.snapshot import _ckpt_records, ckpt_replay_stands_in
+
+    n, w = 41, 64
+    ids = _ids(n)
+
+    def stack(p):
+        return [_hollow_kvarn(p), _arr(seed=n), _rot(p, w)]
+
+    disk = DiskBlockStore(root=tmp_path, namespace="m")
+    man = GmlxAPCManager(num_blocks=64, block_size=16, disk=disk)
+    try:
+        assert ckpt_store(man, ids[:-1], stack(n - 1), extra_hash=5,
+                          kind="replay") == n - 1
+        assert ckpt_replay_stands_in(man, ids, stack(n), extra_hash=5)
+        rec, = _ckpt_records(man).values()
+        assert rec.kind != "replay" and rec.rot_tails
+        assert len(rec.bounded_blocks) == 2
+        disk.flush()
+        assert man.stats_snapshot()["disk_writes"] == 0
+    finally:
+        disk.close()
+
+
 def test_kvarn_disk_write_mirrors_wire_salt(kvarn_apc_arms, tmp_path):
     # The skeleton writer bypasses the manager's exact-cache wrapper, so
     # it must fold _exact_extra_salt into the hash AND the persisted
