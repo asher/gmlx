@@ -953,3 +953,65 @@ def test_a_join_whose_table_drop_did_not_run_is_not_admitted(monkeypatch):
     finally:
         stop.set()
         t.join(5)
+
+
+def test_a_reclaim_asks_past_a_table_another_reclaim_asked_for(monkeypatch):
+    # Two workers hold a table each and neither reaches a boundary. One
+    # reclaim asked for the older table; the next one asks for the newer,
+    # since the older is room no more and drops for the first.
+    monkeypatch.setattr(th, "_WAIT_S", 0.3)
+    older, t1, stop1 = _holding_thread(TABLE)
+    newer, t2, stop2 = _holding_thread(TABLE)
+    a, b = th._HOLDERS[id(older)], th._HOLDERS[id(newer)]
+    try:
+        r, done = _reclaim_in_thread(TABLE)
+        assert a.asked and not b.asked
+        assert th.reclaim_held_tables(TABLE) == 0
+        assert b.asked
+        r.join()
+    finally:
+        stop1.set()
+        stop2.set()
+        t1.join()
+        t2.join()
+
+
+def test_a_join_counts_a_table_whose_first_step_falls_in_its_projection(
+        monkeypatch):
+    # The holder's worker takes its first step while the gate projects the
+    # join: the headroom counts its 63 GB table as room beside 10 GB free.
+    # The drop does not run, and a 40 GB join waits.
+    import gmlx.serve.admit_gate as ag
+    import gmlx.serve.memory as sm
+    from test_admit_gate import FakeGen as AdmitGen
+
+    monkeypatch.setattr(th, "_WAIT_S", 0.3)
+    model = type("Model", (), {})()
+    go, stepped, stop = (threading.Event(), threading.Event(),
+                         threading.Event())
+
+    def run():
+        th.hold(model, TABLE)
+        go.wait()
+        th.at_step_boundary()
+        stepped.set()
+        stop.wait()
+
+    t = threading.Thread(target=run, daemon=True)
+    t.start()
+
+    def project(gen, cands):
+        # The hook: the worker's first step lands between the gate's
+        # table read and this one.
+        go.set()
+        assert stepped.wait(5)
+        return 40 * GB, 10 * GB + th.reclaimable_bytes(), "kv"
+
+    monkeypatch.setattr(sm, "project_admission", project)
+    monkeypatch.setattr(ag, "_evict_shortfall", lambda *a: False)
+    try:
+        assert ag._should_decline(AdmitGen(rows=1)) is True
+    finally:
+        go.set()
+        stop.set()
+        t.join()
