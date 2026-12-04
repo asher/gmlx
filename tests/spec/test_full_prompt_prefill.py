@@ -1773,6 +1773,9 @@ _LP_PROB_TOL = 0.02
 _LP_ALT_STEP = 64
 _LP_ALT_CEIL = 8.0
 _LP_FLIP_CEIL = 4.0
+# The widest fork window past a cut: a wide drafter's block would put a long
+# span under the flip ceiling and waive the row-0 floor.
+_LP_FORK_WINDOW = 8
 
 
 def _run_lp(model, drafter, tokenizer, ids_list, n, step=_ENGINE_STEP):
@@ -1955,8 +1958,8 @@ def test_mtp_logprobs_match_a_plain_run(mtp_model, rows, seed, monkeypatch):
     monkeypatch.setattr(mtp_prefill, "_LAST_IN_CHUNK", False)
     widths = _verify_widths(monkeypatch)
     spec = _run_lp(model, drafter, tokenizer, ids_list, 24)
-    # The widest verify block of the run; none verified gives no allowance.
-    width = max(widths, default=0)
+    # The widest verify block of the run, capped; none verified gives none.
+    width = min(max(widths, default=0), _LP_FORK_WINDOW)
     plain = _run_lp(model, None, tokenizer, ids_list, 24)
     alt = _run_lp(model, None, tokenizer, ids_list, 24, step=_LP_ALT_STEP)
     eos = set(getattr(tokenizer, "eos_token_ids", None) or ())
@@ -1986,6 +1989,11 @@ def test_mtp_logprobs_match_a_plain_run(mtp_model, rows, seed, monkeypatch):
         # the routes that parted there.
         near = k is not None and cut is not None and cut <= k <= cut + width
         at_cut = near and k == cut and (s_toks[k] == q_tok or margin <= bound)
+        # A third token at the cut fails here, before the floor.
+        assert at_cut or not (near and k == cut), (
+            f"at the cut {k}, MTP picks neither plain's token nor the "
+            f"other chunk's, and plain reads its token {margin:.3f} floor "
+            f"units over MTP's: no near tie (bound {bound:.3f})")
         if at_cut and n < 4:
             print(f"[lp] seed {seed} rows={rows} row {r}: short, {n} steps, "
                   f"a fork at the cut")
@@ -2031,12 +2039,7 @@ def test_mtp_logprobs_match_a_plain_run(mtp_model, rows, seed, monkeypatch):
             f"past the cut at {cut}, MTP moves the chosen value {gap2:.3f} "
             f"and a shared alternative {alt2:.3f} floor units against plain, "
             f"past the floors (1.0, {_LP_FLIP_CEIL})")
-        if near and k == cut:
-            assert at_cut, (
-                f"at the cut {k}, MTP picks neither plain's token nor the "
-                f"other chunk's, and plain reads its token {margin:.3f} floor "
-                f"units over MTP's: no near tie (bound {bound:.3f})")
-        elif near:
+        if near and k != cut:
             assert margin <= _LP_FLIP_CEIL, (
                 f"MTP and plain pick different tokens at step {k}, within "
                 f"one verify block ({width}) past the cut at {cut}, where "
