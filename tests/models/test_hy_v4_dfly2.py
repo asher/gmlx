@@ -274,12 +274,14 @@ def test_the_confidence_head_cuts_where_its_product_falls_under_its_floor():
 @pytest.mark.parametrize("levers", [
     {},
     {"_VERIFY_AHEAD": 1, "_AHEAD_DRAFT": 0},
+    {"_VERIFY_AHEAD": 1, "_AHEAD_DRAFT": 0, "_CUT_PREDICT": 1},
 ])
 def test_the_round_levers_keep_the_greedy_tokens_under_the_confidence_cut(
         monkeypatch, levers):
     """The drafter's own levers: the verify ahead of the cut at the last
-    cut's width with the drafter drafting only the rows it runs, and with
-    those off, the verify built during the draft at that width."""
+    cut's width with the drafter drafting only the rows it runs. With
+    those off, the verify waits for a cut that kept fewer rows, and with
+    CUT_PREDICT it is built during the draft at the last cut's width."""
     import gmlx.spec.speculative as sp
 
     for name, value in levers.items():
@@ -310,10 +312,14 @@ def test_the_round_levers_keep_the_greedy_tokens_under_the_confidence_cut(
         assert chained[0] == BLOCK - 1 and chained[1:] == lens[1:]
     else:
         assert chained.count(BLOCK - 1) > len(chained) // 2
+    if "_CUT_PREDICT" in levers:
         # Verifies built at the last cut's width: one the cut kept, and
         # one it rebuilt at another.
         assert sp._assume_stats["cut_hit"] > 0
         assert sp._assume_stats["cut_miss"] > 0
+    else:
+        assert "cut_predict" not in drafter.round_levers
+        assert sp._assume_stats["cut_hit"] == sp._assume_stats["cut_miss"] == 0
 
 
 def _counted_run(monkeypatch, on):

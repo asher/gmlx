@@ -349,6 +349,9 @@ def _behind_run(monkeypatch, behind, floor, sampled, real, clear=None,
     monkeypatch.setattr(vs, "_MARKS", frozenset({1, 2}))
     monkeypatch.setattr(sp, "_ACCEPT_COUNTED", True)
     monkeypatch.setattr(sp, "_BEHIND_ONE_BUFFER", -1 if behind else 0)
+    # Verifies built at the last cut's width, so a cut that keeps another
+    # count rebuilds under the marks (cut_miss).
+    monkeypatch.setattr(sp, "_CUT_PREDICT", 1)
     stats = dict.fromkeys(sp._assume_stats, 0)
     monkeypatch.setattr(sp, "_assume_stats", stats)
     seen = []

@@ -96,6 +96,8 @@ adhere to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   or gemma-4 assistant drafter.
 - Flint decodes a batched request or a prompt cache hit about 1% faster: its
   sliding-window layers no longer move row positions on the GPU.
+- Hy4-flash decodes 1 to 4% faster with its DFly2 drafter: a verify after a
+  cut round waits for the draft's cut instead of guessing it and rebuilding.
 - Requires mlx-kquant 0.5.16.
 
 ### Fixed
