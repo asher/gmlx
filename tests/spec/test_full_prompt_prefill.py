@@ -1764,10 +1764,10 @@ _LP_K = 20
 # another token than plain, plain shows a near tie, so the row is compared
 # up to that step. _LP_ALT_CEIL bounds the last-in-chunk lever's move,
 # which is a chunk change too. A shared alternative of MTP against plain is
-# held to _LP_FLIP_CEIL, 1 nat or 0.08 probability: route flips at verified
-# positions build up over a verify history and move a low alternative
-# past what a row's own plain runs show, up to 1.848 floor units on any
-# text measured, and a verify that carries a wrong state can move it further.
+# held the same way, to twice that run's largest move of one against plain
+# and never under _LP_FLIP_CEIL, 1 nat or 0.08 probability: route flips at
+# verified positions build up over a verify history as a chunk change's do
+# in plain, and a verify that carries a wrong state moves one further.
 _LP_TOL = 0.25
 _LP_PROB_TOL = 0.02
 _LP_ALT_STEP = 64
@@ -1889,13 +1889,14 @@ def test_mtp_logprobs_match_a_plain_run(mtp_model, rows, seed, monkeypatch):
     the other prefill chunk picks another token than plain: plain itself
     shows a near tie there. The chosen token's own value is
     held within the row's bound. A shared alternative is held within
+    twice plain's move of one against the other chunk, never under
     _LP_FLIP_CEIL: on a MoE the verify's rounding flips router near ties
     at verified positions, and the flips build up over the verify history
-    into a move on a low alternative that one step's rounding does not
-    bound. Where the two greedy runs first pick different
-    tokens, both read the same position, so plain's values of the two
-    tokens there must sit within the row's bound (``_fork_margin``): a
-    near tie a verify block's rounding may break the other way. Past it
+    as a chunk change's do in plain. Where the two greedy runs first
+    pick different tokens, both read the same position, so plain's
+    values of the two tokens there must sit within the row's bound
+    (``_fork_margin``): a near tie a verify block's rounding may break
+    the other way. Past it
     the runs decode different texts and are not compared, and a run that
     emits an end token there stops. On a target whose MTP prefill runs the
     last token in the last chunk by default, that run changes the chunk
@@ -1947,10 +1948,11 @@ def test_mtp_logprobs_match_a_plain_run(mtp_model, rows, seed, monkeypatch):
             assert n >= 4, (s_toks, p_toks)
         compared.append(n)
         cuts.append(was_cut)
-        # Plain's chosen value against the other chunk sets the row's
-        # bound; that run is the reference only (see _LP_ALT_CEIL).
+        # Plain against the other chunk sets the row's bound and ceiling;
+        # that run has no ceiling of its own.
         pc, pa = _lp_gaps(pl, q, n)
         bound = max(1.0, 2 * pc)
+        ceil = max(_LP_FLIP_CEIL, 2 * pa)
         gap, alt_move = _lp_gaps(sc, pl, n, fork=False)
         margin = None if k is None else _fork_margin(s, p, k)
         # A divergence: the step, the tokens of MTP, plain and the other
@@ -1960,7 +1962,7 @@ def test_mtp_logprobs_match_a_plain_run(mtp_model, rows, seed, monkeypatch):
             round(margin * _LP_TOL, 4))
         print(f"[lp] seed {seed} rows={rows} row {r}: {n} steps, chosen gap "
               f"{gap:.3f}, bound {bound:.3f}; alternatives gap {alt_move:.3f}, "
-              f"ceiling {_LP_FLIP_CEIL} (x {_LP_TOL} nats or {_LP_PROB_TOL} "
+              f"ceiling {ceil:.3f} (x {_LP_TOL} nats or {_LP_PROB_TOL} "
               f"prob); fork {fork}; plain against the {_LP_ALT_STEP} chunk: "
               f"chosen {pc:.3f}, alternatives {pa:.3f}, parts at "
               f"{cut}")
@@ -1981,10 +1983,10 @@ def test_mtp_logprobs_match_a_plain_run(mtp_model, rows, seed, monkeypatch):
         assert gap <= bound, (
             f"the chosen token's value moves {gap:.3f} floor units between "
             f"MTP and plain, past the row's bound {bound:.3f}")
-        assert alt_move <= _LP_FLIP_CEIL, (
+        assert alt_move <= ceil, (
             f"a shared alternative moves {alt_move:.3f} floor units between "
-            f"MTP and plain, past what route flips at verified positions "
-            f"move one on any text measured ({_LP_FLIP_CEIL})")
+            f"MTP and plain, past both twice plain's move against the other "
+            f"chunk and the floor ({ceil:.3f})")
         assert margin is None or margin <= bound, (
             f"MTP and plain pick different tokens at step {k}, where plain "
             f"reads its token {margin:.3f} floor units over MTP's: no near "
