@@ -1781,11 +1781,17 @@ def _owned_decode_rounds(
     if not callable(_head_start):
         _head_start = None
 
+    _drop_heads = (getattr(lm, "speculative_drop_head_starts", None)
+                   if _head_start is not None else None)
+    if not callable(_drop_heads):
+        _drop_heads = None
+
     def _head_starts(drafts: mx.array) -> dict:
         """By the drafts a cut may keep: those drafts and the verify input
         with its head start built (GMLX_SPEC_VERIFY_HEAD_START), at each
         listed width, while the host waits for the cut. The verify takes
-        up the cut's own; the target drops the rest at its next call."""
+        up the cut's own; the target drops the rest at its next call, and
+        at the request's end (speculative_drop_head_starts)."""
         out = {}
         n_max = int(drafts.shape[1])
         with mx.stream(generation_stream), lora_rows.published([row_uid]):
@@ -2744,6 +2750,8 @@ def _owned_decode_rounds(
             # Booked in the last round: no round came to run it.
             _run_held_clear(_clear_held)
         _drop_prebuilt()
+        if _drop_heads is not None:
+            _drop_heads()
         _walk_report()
         if _assume_ok or _ahead_ok:
             _round_log_note("assume " + " ".join(

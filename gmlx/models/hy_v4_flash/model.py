@@ -2127,6 +2127,10 @@ class HyV4FlashModel(nn.Module):
             (x, post, front)))
         return True
 
+    def drop_head_starts(self) -> None:
+        """Release the head starts no call took up: the request ended."""
+        self.__dict__.pop("_head_starts", None)
+
     def _take_head(self, head, cache):
         """The call's output from ``head`` (``head_start``), or None where
         the cache or the engram history moved since, or the call would

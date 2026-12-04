@@ -205,12 +205,17 @@ def test_a_waited_cut_takes_up_the_head_start_built_at_its_width(
         rounds.append((int(toks.shape[1]), []))
         return toks
 
+    dropped = []
     object.__setattr__(lm, "speculative_head_start", head_start)
+    # The heads no verify took up go at the request's end.
+    object.__setattr__(lm, "speculative_drop_head_starts",
+                       lambda: dropped.append(len(inputs)))
     monkeypatch.setattr(sp, "_mtp_verify_target", verify_target)
     monkeypatch.setattr(drafter, "draft_block", draft_block)
     got = _engine_walk(lm, drafter, prompt, N_GEN)
     assert got[:N_GEN] == ref
     assert len(rounds) == len(inputs) > 3
+    assert dropped == [len(inputs)]
     taken = 0
     for (drafted, built), verify_input in zip(rounds, inputs):
         assert sorted(v.shape[1] for v in built) == sorted(

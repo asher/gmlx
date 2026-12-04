@@ -92,6 +92,19 @@ def test_a_call_on_its_head_start_gives_the_plain_bits(monkeypatch, rows,
         np.testing.assert_array_equal(p, g)
 
 
+def test_the_request_s_end_releases_the_head_starts_no_call_took():
+    from gmlx.models.hy_v4_flash.mtp import HyV4FlashSpecHooks
+
+    model = _model()
+    ids = _ids(13, 30)
+    cache = _start(model, ids, 20)
+    for w in (2, 3):
+        assert model.model.head_start(mx.array([ids[20:20 + w]]), cache)
+    assert len(vars(model.model)["_head_starts"]) == 2
+    HyV4FlashSpecHooks.speculative_drop_head_starts(model)
+    assert "_head_starts" not in vars(model.model)
+
+
 def test_a_head_start_the_cache_moved_past_is_dropped(monkeypatch):
     model = _model()
     inner = model.model

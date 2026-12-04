@@ -183,6 +183,11 @@ class HyV4FlashSpecHooks:
         that array takes them up. False where it would not."""
         return self.model.head_start(verify_input, prompt_cache)
 
+    def speculative_drop_head_starts(self) -> None:
+        """Release the head starts no verify took up, at the request's
+        end, not at the model's next call."""
+        self.model.drop_head_starts()
+
     def speculative_verify_hidden(self, verify_input: mx.array, prompt_cache):
         """The verify forward, with what a rollback needs: the rotating
         undo stash armed, and the engram history and the image position
