@@ -851,7 +851,9 @@ def _cold_mtp_first_token(model, drafter, tokenizer, ids):
     An un-chunked bare-LM forward is not a safe reference for the warm-cache
     asserts: chunked-vs-unchunked prefill numerics can flip near-tied logits
     (e.g. newline variants) and false-fail the parity check. Only a cold run
-    through the same path isolates the cache restore.
+    through the same path isolates the cache restore. A warm turn still runs
+    the suffix as its own chunk, so the warm asserts compare through
+    _assert_first_token, which accepts a near tie of the bare model.
     """
     _clear_l0(model)
     try:
@@ -899,10 +901,8 @@ def test_l1_exact_warm_start(mtp_model):
             m.startswith("APC hit:") for m in messages
         ), "L0 unexpectedly served the warm turn"
         assert len(toks_warm) > 0, "turn 2: no tokens"
-        assert toks_warm[0] == ref, (
-            f"L1 warm first token {toks_warm[0]} != cold ref {ref} -- "
-            f"restored KV misaligned"
-        )
+        _assert_first_token(model, turn2_ids, ref, toks_warm[0],
+                            "L1 warm first token")
         stats = manager.stats_snapshot()
         assert stats["matched_tokens"] > 0, f"no matched tokens: {stats}"
     finally:
@@ -942,9 +942,8 @@ def test_l1_short_prompt_store_and_hit(mtp_model):
             "L1 lookup did not fire on the short-prefix turn; log: "
             + "; ".join(messages[-5:])
         )
-        assert toks_warm[0] == ref, (
-            f"L1 warm first token {toks_warm[0]} != cold ref {ref}"
-        )
+        _assert_first_token(model, turn2_ids, ref, toks_warm[0],
+                            "L1 warm first token")
     finally:
         model._kq_apc_manager = None
         manager.close()
@@ -993,10 +992,8 @@ def test_l1_sidecar_warm_start(mtp_model):
             "sidecar lookup did not fire on the warm turn; log: "
             + "; ".join(messages[-5:])
         )
-        assert toks_warm[0] == ref, (
-            f"sidecar warm first token {toks_warm[0]} != cold ref {ref} -- "
-            f"restored drafter KV corrupted the round"
-        )
+        _assert_first_token(model, turn2_ids, ref, toks_warm[0],
+                            "sidecar warm first token")
 
         _clear_l0(model)
         old_spec, old_eng = _spec._SIDECAR_DISABLED, \
@@ -1076,10 +1073,8 @@ def test_ckpt_warm_start_and_fallback(mtp_model):
             "warm turn not served by the checkpoint tier; log: "
             + "; ".join(messages[-8:])
         )
-        assert toks_warm[0] == ref, (
-            f"ckpt warm first token {toks_warm[0]} != cold ref {ref} -- "
-            f"reassembled KV/state misaligned"
-        )
+        _assert_first_token(model, turn2_ids, ref, toks_warm[0],
+                            "ckpt warm first token")
 
         old = _eng._SPEC_APC_CKPT_DISABLED
         _eng._SPEC_APC_CKPT_DISABLED = True
@@ -1104,9 +1099,8 @@ def test_ckpt_warm_start_and_fallback(mtp_model):
                 "exact-tier fallback did not serve; log: "
                 + "; ".join(messages[-8:])
             )
-            assert toks_exact[0] == ref, (
-                f"exact fallback first token {toks_exact[0]} != ref {ref}"
-            )
+            _assert_first_token(model, turn2_ids, ref, toks_exact[0],
+                                "exact fallback first token")
         finally:
             _eng._SPEC_APC_CKPT_DISABLED = old
     finally:
@@ -1172,9 +1166,8 @@ def test_l1_sidecar_retirement_multiturn(mtp_model):
             "no sidecar at the retirement prefix; log: "
             + "; ".join(messages[-8:])
         )
-        assert toks_warm[0] == ref, (
-            f"retirement-warm first token {toks_warm[0]} != cold ref {ref}"
-        )
+        _assert_first_token(model, turn2_ids, ref, toks_warm[0],
+                            "retirement-warm first token")
     finally:
         model._kq_apc_manager = None
         manager.close()
@@ -1224,9 +1217,8 @@ def test_l1_disk_restart(mtp_model, tmp_path):
                 "hybrid restart hit did not come from the checkpoint tier; "
                 "log: " + "; ".join(messages[-5:])
             )
-        assert toks_warm[0] == ref, (
-            f"disk-warm first token {toks_warm[0]} != cold ref {ref}"
-        )
+        _assert_first_token(model, turn2_ids, ref, toks_warm[0],
+                            "disk-warm first token")
         stats = manager2.stats_snapshot()
         assert stats["disk_hits"] >= 1 or stats["exact_hits"] >= 1, (
             f"restart lookup did not read the disk tier: {stats}"
