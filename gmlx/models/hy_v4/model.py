@@ -38,6 +38,7 @@ reads five layers' cached keys and selections through ``layer_tap``.
 
 import functools
 import math
+import operator
 import os
 from dataclasses import dataclass, field
 from typing import Any, Dict, List, Optional
@@ -511,9 +512,10 @@ def _head_mix(head: HyperHead):
     """The head's mix as the iHC kernels read it: ``fn`` [hc, hc*D] with
     hc rows of zeros below, transposed, and ``scale`` and ``base`` padded
     to match. The padded post gates come out unread. Built once and kept
-    while ``fn`` is the same array."""
+    while ``fn``, ``scale`` and ``base`` are the same arrays."""
     got = vars(head).get("_ihc_mix")
-    if got is None or got[0] is not head.fn:
+    if got is None or not all(map(operator.is_, got[0],
+                                  (head.fn, head.scale, head.base))):
         hc = head.hc_mult
         fn_t = mx.contiguous(
             mx.concatenate([head.fn, mx.zeros_like(head.fn)]).T)
@@ -522,7 +524,7 @@ def _head_mix(head: HyperHead):
         base = mx.concatenate([head.base.astype(mx.float32),
                                mx.zeros((hc,), dtype=mx.float32)])
         mx.eval(fn_t, scale, base)
-        got = (head.fn, fn_t, scale, base)
+        got = ((head.fn, head.scale, head.base), fn_t, scale, base)
         object.__setattr__(head, "_ihc_mix", got)
     return got[1:]
 

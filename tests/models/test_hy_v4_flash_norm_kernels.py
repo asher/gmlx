@@ -205,6 +205,14 @@ def test_the_head_mix_follows_its_arrays():
     assert again[0] is not first[0]
     np.testing.assert_array_equal(np.array(again[0][:, :HC]),
                                   np.array(head.fn.T))
+    # A loaded scale or base, with fn the same array, rebuilds it too.
+    head.scale = head.scale * 2
+    scaled = hy4._head_mix(head)
+    assert float(scaled[1][0]) == float(head.scale[0])
+    head.base = head.base + 1
+    based = hy4._head_mix(head)
+    np.testing.assert_array_equal(np.array(based[2][:HC]),
+                                  np.array(head.base))
 
 
 def _forward(model, ids):
