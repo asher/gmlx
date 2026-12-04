@@ -1755,19 +1755,23 @@ _LP_K = 20
 # position, the top-10 of Qwen3.8-Flash-Next's 512 experts sit 1e-5 to
 # 5e-3 apart in router probability), and an alternative moves by up to 2
 # nats. Plain decode moves it as far against itself when only its prefill
-# chunk changes, so a row's bound is twice the largest gap a plain run with
-# a _LP_ALT_STEP prefill chunk shows against the plain run over the
-# compared steps, and never under the floor, where a dense model stays.
-# That gap of plain's own stays within _LP_ALT_CEIL floor units, the 2
-# nats of the largest move measured: past it the plain path is the first
-# suspect, since a defect in its chunked prefill would widen the bound.
-# The row's bound holds the chosen token's value. A shared alternative is
-# held to _LP_ALT_CEIL: route flips that build up over a verify history
-# move one past what the row's own plain runs show.
+# chunk changes. A row's bound on the chosen token's own value is twice the
+# largest move of plain's chosen value a plain run with a _LP_ALT_STEP
+# prefill chunk shows against the plain run over the compared steps, and
+# never under the floor, where a dense model stays. Plain's own moves, its
+# chosen value and its alternatives, stay within _LP_ALT_CEIL floor units,
+# the 2 nats of the largest move measured: past it the plain path is the
+# first suspect, since a defect in its chunked prefill would widen the
+# bound. A shared alternative of MTP against plain is held to
+# _LP_FLIP_CEIL, 1 nat or 0.08 probability: route flips at verified
+# positions build up over a verify history and move a low alternative
+# past what a row's own plain runs show, up to 1.848 floor units on any
+# text measured, and a verify that carries a wrong state moves it further.
 _LP_TOL = 0.25
 _LP_PROB_TOL = 0.02
 _LP_ALT_STEP = 64
 _LP_ALT_CEIL = 8.0
+_LP_FLIP_CEIL = 4.0
 
 
 def _run_lp(model, drafter, tokenizer, ids_list, n, step=_ENGINE_STEP):
@@ -1805,9 +1809,12 @@ def _lp_gaps(a, b, n, fork=True):
     the step after, in units of the floor, as (chosen, alternatives): the
     chosen token's value over _LP_TOL while both runs emit it, and each
     shared alternative's nats over _LP_TOL or its probability over
-    _LP_PROB_TOL, whichever is smaller. At the first divergence the
-    emitted tokens differ, but the alternatives still describe the same
-    position. ``fork`` False leaves the step where the runs part out."""
+    _LP_PROB_TOL, whichever is smaller. At a step where both runs emit one
+    token, that token counts as chosen and is left out of the
+    alternatives. At the first divergence the emitted tokens differ, but
+    the alternatives still describe the same position, and both emitted
+    tokens count among them. ``fork`` False leaves the step where the runs
+    part out."""
     (a_toks, a_lps), (b_toks, b_lps) = a, b
     k = _first_divergence(a_toks, b_toks)
     m = n if k is None else min(n, k)
@@ -1877,11 +1884,10 @@ def test_mtp_logprobs_match_a_plain_run(mtp_model, rows, seed, monkeypatch):
     plain does, its last prompt token alone (GMLX_SPEC_LAST_IN_CHUNK off),
     so the two differ by the verify alone. The chosen token's own value is
     held within the row's bound. A shared alternative is held within
-    _LP_ALT_CEIL: on a MoE the verify's rounding flips router near ties at
-    every verified position, and the flips build up over the verify
-    history into a move on a low alternative that one step's rounding
-    does not bound, as far as plain's own routing moves it when only its
-    prefill chunk changes. Where the two greedy runs first pick different
+    _LP_FLIP_CEIL: on a MoE the verify's rounding flips router near ties
+    at verified positions, and the flips build up over the verify history
+    into a move on a low alternative that one step's rounding does not
+    bound. Where the two greedy runs first pick different
     tokens, both read the same position, so plain's values of the two
     tokens there must sit within the row's bound (``_fork_margin``): a
     near tie a verify block's rounding may break the other way. Past it
@@ -1896,7 +1902,7 @@ def test_mtp_logprobs_match_a_plain_run(mtp_model, rows, seed, monkeypatch):
 
     model, drafter, _config, tokenizer = mtp_model
     # The default seed is not among them: Flash-Next ends a 120-token
-    # prompt on it at its fifth token, short of two verify rounds.
+    # prompt on it at its fifth token, inside its first verify round.
     ids_list = [_build_prompt(tokenizer, 120 + 40 * i, seed=_SEEDS[seed])
                 for i in range(rows)]
     lm = getattr(model, "language_model", model)
@@ -1923,9 +1929,15 @@ def test_mtp_logprobs_match_a_plain_run(mtp_model, rows, seed, monkeypatch):
                 assert top[0][1] == lp and dict(top).get(t) == lp, t
         k = _first_divergence(s_toks, p_toks)
         n = len(s_toks) if k is None else k
+        if len(s_toks) >= 4 or not s_toks or s_toks[-1] not in eos:
+            # A row that did not end on an end token before step 4.
+            assert n >= 4, (s_toks, p_toks)
         compared.append(n)
-        alt_gap = _lp_gap(p, q, n)
-        bound = max(1.0, 2 * alt_gap)
+        # Plain's chosen value against the other chunk sets the row's
+        # bound; its alternatives there are flips of its own routing.
+        pc, pa = _lp_gaps(p, q, n)
+        alt_gap = max(pc, pa)
+        bound = max(1.0, 2 * pc)
         gap, alt_move = _lp_gaps(s, p, n, fork=False)
         margin = None if k is None else _fork_margin(s, p, k)
         # A divergence: the step, the tokens of MTP, plain and the other
@@ -1935,9 +1947,10 @@ def test_mtp_logprobs_match_a_plain_run(mtp_model, rows, seed, monkeypatch):
             round(margin * _LP_TOL, 4))
         print(f"[lp] seed {seed} rows={rows} row {r}: {n} steps, chosen gap "
               f"{gap:.3f}, bound {bound:.3f}; alternatives gap {alt_move:.3f}, "
-              f"ceiling {_LP_ALT_CEIL} (x {_LP_TOL} nats or {_LP_PROB_TOL} "
+              f"ceiling {_LP_FLIP_CEIL} (x {_LP_TOL} nats or {_LP_PROB_TOL} "
               f"prob); fork {fork}; plain against the {_LP_ALT_STEP} chunk: "
-              f"gap {alt_gap:.3f}, parts at {_first_divergence(p_toks, q[0])}")
+              f"chosen {pc:.3f}, alternatives {pa:.3f}, parts at "
+              f"{_first_divergence(p_toks, q[0])}")
         lever_gap = lever_margin = None
         if si is not None:
             # The last token in the last chunk against it alone, both MTP,
@@ -1959,10 +1972,10 @@ def test_mtp_logprobs_match_a_plain_run(mtp_model, rows, seed, monkeypatch):
         assert gap <= bound, (
             f"the chosen token's value moves {gap:.3f} floor units between "
             f"MTP and plain, past the row's bound {bound:.3f}")
-        assert alt_move <= _LP_ALT_CEIL, (
+        assert alt_move <= _LP_FLIP_CEIL, (
             f"a shared alternative moves {alt_move:.3f} floor units between "
-            f"MTP and plain, past the largest move routing flips make in "
-            f"plain against itself ({_LP_ALT_CEIL})")
+            f"MTP and plain, past what route flips at verified positions "
+            f"move one on any text measured ({_LP_FLIP_CEIL})")
         assert margin is None or margin <= bound, (
             f"MTP and plain pick different tokens at step {k}, where plain "
             f"reads its token {margin:.3f} floor units over MTP's: no near "
@@ -1974,9 +1987,10 @@ def test_mtp_logprobs_match_a_plain_run(mtp_model, rows, seed, monkeypatch):
                 f"measured ({_LP_ALT_CEIL})")
             assert lever_margin is None or lever_margin <= _LP_ALT_CEIL, (
                 lever_margin, _LP_ALT_CEIL)
-    # Two verify rounds at least on the first row, or what a verify carries
-    # into the next round goes unchecked. Only that row is sure to verify:
-    # a batch wider than the verify width cap decodes plain.
+    # Tokens past the first verify round on the first row, or what a
+    # verify carries into the next round goes unchecked. Only that row is
+    # sure to verify: a batch wider than the verify width cap decodes
+    # plain.
     assert compared[0] >= 8, compared
 
 
