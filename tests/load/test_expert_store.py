@@ -1,5 +1,5 @@
 """The expert store of the fused MoE block (GMLX_MOE_EXPERT_STORE), full
-by default for qwen4_exp and off for other models.
+by default for Flash-Next and off for other models, Qwen4 included.
 
 Off, nothing is registered and the block reads its mapped stacks. Full, the
 load builds each block's store before anything wires the stacks, the module
@@ -421,14 +421,17 @@ def test_planes_lists_the_store_arrays_of_a_full_store(monkeypatch):
     assert not {id(a) for a in planes} & es.held(m)[1]
 
 
-def _stack_gguf(tmp_path, m, codec="q5_0", base=0, before=None):
+def _stack_gguf(tmp_path, m, codec="q5_0", base=0, before=None,
+                arch="qwen3next", pre=None):
     """The model's expert stacks as a GGUF with the routed-expert tensor
     names, the codec's raw bytes, layer 0 at block ``base``; ``before``'s
     stacks first, from block 0."""
     import gguf
 
     path = str(tmp_path / "stacks.gguf")
-    w = gguf.GGUFWriter(path, "qwen3next")
+    w = gguf.GGUFWriter(path, arch)
+    if pre:
+        w.add_tokenizer_pre(pre)
     qt = getattr(gguf.GGMLQuantizationType, codec.upper())
     blocks = ([] if before is None else list(enumerate(before.layers))) + [
         (base + li, b) for li, b in enumerate(m.layers)]
@@ -945,6 +948,31 @@ def test_the_default_store_follows_the_model_type(monkeypatch):
                         (head, ("full", 0)),
                         (SimpleNamespace(model_type="qwen3_5_moe"), None)):
         assert es.store_mode(es.model_type_of(model)) == want
+
+
+@pytest.mark.parametrize("pre,stored", [("qwen35", True), ("qwen4", False)])
+def test_the_default_store_leaves_a_qwen4_file_mapped(tmp_path, pre, stored):
+    """Unset: a Flash-Next load registers its blocks, skips their file
+    ranges in the populate and builds the store. A Qwen4 load of the same
+    arch and model type does none of the three."""
+    from types import SimpleNamespace
+
+    import mlx_kquant as kq
+
+    if not hasattr(kq, "moe_store_pack") or not kq.moe_store_supported(
+            "q5_0", "q8_0"):
+        pytest.skip("this mlx-kquant has no expert store for the codec")
+    m = _Two(_block(0, "q5_0"), _block(10, "q5_0"))
+    m.model_type = "qwen4_exp"
+    m.args = SimpleNamespace(tokenizer_pre=pre)
+    modules.install_fused_moe_glu(m)
+    if any(type(b).__name__ != "_FusedKQuantMoeBlock" for b in m.layers):
+        pytest.skip("the fused MoE block is not installable in this build")
+    mx.eval(m.parameters())
+    path = _stack_gguf(tmp_path, m, arch="qwen4exp", pre=pre)
+    assert bool(es._BLOCKS) == stored
+    assert bool(es.stored_file_ranges([path])) == stored
+    assert (es.build_at_load(m, paths=[path]) > 0) == stored
 
 
 def test_qwen4exp_wide_gate_up_run_as_one_kernel_with_the_same_bits(

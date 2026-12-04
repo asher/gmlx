@@ -1706,7 +1706,7 @@ def _install_kq_block_fusion(model, caps) -> int:
         _swap_class(m, classes, _make_fused_block, caps)
         object.__setattr__(m, "_kq_router_want", caps.router_ok)
         if fold:
-            expert_store.register(m, expert_store.model_type_of(model))
+            expert_store.register(m, expert_store.default_type_of(model))
         if not fold:
             object.__setattr__(m, "_kq_shexp_fold", False)
         elif _kq_split_fold_skips(m, caps):

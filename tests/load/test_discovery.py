@@ -2467,3 +2467,53 @@ def test_header_cache_keeps_the_speech_checkpoint(tmp_path, monkeypatch):
     monkeypatch.setattr(disc, "_HEADER_MEMO", {})
     disc.header_meta(p)
     assert len(reads) == 2
+
+
+def _qwen4_file(path, head: bool):
+    """A qwen4exp model GGUF whose header declares an MTP head; ``head``
+    says whether the file still carries its nextn block."""
+    import numpy as np
+    from gguf import GGUFWriter
+
+    w = GGUFWriter(str(path), "qwen4exp")
+    w.add_uint32("qwen4exp.block_count", 2)
+    w.add_uint32("qwen4exp.nextn_predict_layers", 1)
+    w.add_tensor("blk.0.attn_norm.weight", np.zeros(8, dtype=np.float32))
+    if head:
+        w.add_tensor("blk.1.nextn.eh_proj.weight", np.zeros(8, dtype=np.float32))
+    w.write_header_to_file()
+    w.write_kv_data_to_file()
+    w.write_tensors_to_file()
+    w.close()
+    return str(path)
+
+
+@pytest.mark.parametrize("head", [True, False])
+def test_a_qwen4_head_in_the_model_file_beats_a_companion(tmp_path, head):
+    """Serve pairs as ``gmlx run`` loads: the head in the file drafts, and a
+    quant that stripped it takes the companion. A DFlash 2 drafter pairs
+    over either."""
+    path = _qwen4_file(tmp_path / "Qwen4-35B-A3B-Q4_K_M.gguf", head)
+    mc = ModelCfg(id="qwen4-35b-a3b-q4", path=path)
+    target = disc.ClassifiedGguf(path, "model", "qwen4exp", True, "Q4_K_M",
+                                 True, n_embd=2048)
+    companion = disc.ClassifiedGguf(
+        str(tmp_path / "mtp-Qwen4-35B-A3B.gguf"), "drafter", "qwen4exp-mtp",
+        False, None, False, n_embd=2048)
+    dflash2 = disc.ClassifiedGguf(
+        str(tmp_path / "Qwen4-35B-A3B-DFlash.gguf"), "drafter", "dflash",
+        False, None, False, n_embd=2048, drafter_kind="dflash2")
+    assert disc.carries_nextn_block(path) is head
+    assert disc._drafter_targets(companion, [(mc, target)]) == (
+        [] if head else [mc])
+    assert disc._drafter_targets(dflash2, [(mc, target)]) == [mc]
+
+
+@pytest.mark.parametrize("head", [True, False])
+def test_the_cli_reads_a_qwen4_head_off_the_tensors(tmp_path, head):
+    """``gmlx run`` prices and announces the drafter the loader takes: a
+    Qwen4 quant that stripped its head drafts with a companion."""
+    from gmlx.commands.cli import _has_native_mtp_head
+
+    path = _qwen4_file(tmp_path / "Qwen4-35B-A3B-Q4_K_M.gguf", head)
+    assert _has_native_mtp_head(path) is head

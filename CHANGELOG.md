@@ -6,6 +6,21 @@ adhere to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.5.10] - 2026-12-03
+
+### Added
+
+- Qwen4 GGUFs run, MoE and dense, with speculative decoding on the MTP head
+  in the model file and `reasoning_effort` at any level the chat template
+  takes (`xhigh`, `high`, `low` or `off` in Qwen's own).
+
+### Fixed
+
+- Inkling 2 tokenizes as llama.cpp does, which now skips the merges for a
+  word that is a whole vocab entry.
+- `/thinking on` in `gmlx chat` turns reasoning back on for Inkling 2 after
+  `--thinking off` or `/thinking off`.
+
 ## [0.5.9] - 2026-12-01
 
 ### Added

@@ -37,6 +37,7 @@ takes an injectable ``write`` sink and ``clock``.
 
 from __future__ import annotations
 
+import functools
 import os
 import re
 import sys
@@ -780,7 +781,7 @@ def with_thinking_prefill(prompt, prefill: str):
 # also takes numbers from 0 to 0.99, and raises on anything else.
 _INKLING_EFFORTS = ("none", "minimal", "low", "medium", "high", "xhigh", "max")
 # The server's spellings of "no reasoning", which Inkling spells "none".
-_OFF_EFFORTS = ("none", "off", "disabled", "false", "0")
+OFF_EFFORTS = ("none", "off", "disabled", "false", "0")
 
 
 def inkling_template(template) -> bool:
@@ -799,7 +800,7 @@ def inkling_effort(value):
         number = float(value)
     else:
         text = str(value).strip().lower()
-        if text in _OFF_EFFORTS:
+        if text in OFF_EFFORTS:
             return "none"
         if text in _INKLING_EFFORTS:
             return text
@@ -815,6 +816,90 @@ def inkling_effort(value):
         raise ValueError(
             f"reasoning_effort {value!r} is outside 0 to 0.99")
     return number
+
+
+# The thinking levels llama.cpp's capability probe tries
+# (common/jinja/caps.cpp). Qwen4's own template takes low, high and xhigh
+# with thinking on and "off" with it off, and raises on any other; a custom
+# one may take more, or spell off otherwise.
+_EFFORT_CANDIDATES = ("minimal", "low", "medium", "high", "xhigh", "max")
+
+
+def qwen4_template(template) -> bool:
+    """Whether ``template`` is a Qwen4 chat template."""
+    return (isinstance(template, str)
+            and "Reasoning effort is set to " in template
+            and "<think>" in template)
+
+
+@functools.lru_cache(maxsize=128)
+def _qwen4_renders(template: str, effort: str, thinking: bool) -> bool:
+    """Whether ``template`` renders a user turn at ``effort`` with the
+    thinking switch ``thinking``, without raising."""
+    from transformers.utils.chat_template_utils import render_jinja_template
+
+    try:
+        render_jinja_template(
+            [[{"role": "user", "content": "x"}]], chat_template=template,
+            add_generation_prompt=True, reasoning_effort=effort,
+            enable_thinking=thinking)
+    except Exception:  # noqa: BLE001
+        return False
+    return True
+
+
+@functools.lru_cache(maxsize=32)
+def qwen4_off(template: str) -> str | None:
+    """The effort a Qwen4-style template takes with thinking off: "off",
+    else "none", else None, where thinking off sends no effort (llama.cpp
+    drops an off effort the template has no level for)."""
+    return next((e for e in ("off", "none")
+                 if _qwen4_renders(template, e, False)), None)
+
+
+def qwen4_levels(template: str) -> list[str]:
+    """The reasoning effort levels a Qwen4-style template takes: its off
+    level, then those of :data:`_EFFORT_CANDIDATES` it renders with
+    thinking on."""
+    off = qwen4_off(template)
+    return ([off] if off else []) + [
+        e for e in _EFFORT_CANDIDATES if _qwen4_renders(template, e, True)]
+
+
+def qwen4_effort(value, template: str) -> str | None:
+    """``value`` as a Qwen4-style template takes it: a level the template
+    renders, every off spelling as the template's off (None: thinking off,
+    no effort). A template the probe renders at no level says nothing about
+    its levels, so its values pass, as in llama.cpp. ValueError for a value
+    the template would refuse."""
+    text = value.strip().lower() if isinstance(value, str) else ""
+    if text in OFF_EFFORTS:
+        return qwen4_off(template)
+    levels = qwen4_levels(template)
+    if text and (not levels or _qwen4_renders(template, text, True)):
+        return text
+    raise ValueError(f"reasoning_effort {value!r} is not supported by the "
+                     f"chat template, supported levels: {', '.join(levels)}")
+
+
+def qwen4_thinks(effort, template: str) -> bool:
+    """Whether a Qwen4-style template runs thinking at ``effort``."""
+    text = effort.strip().lower() if isinstance(effort, str) else ""
+    return text not in OFF_EFFORTS and effort != qwen4_off(template)
+
+
+def effort_dialect(template):
+    """``(spell, off)`` for a template that takes off as a reasoning effort:
+    ``spell`` puts a value in the template's terms, ``off`` is its off
+    level. None for any other template. On a Qwen4 template that has no
+    off level both ``off`` and a spelled off are None: thinking off with no
+    effort."""
+    if inkling_template(template):
+        return inkling_effort, "none"
+    if qwen4_template(template):
+        return (functools.partial(qwen4_effort, template=template),
+                qwen4_off(template))
+    return None
 
 
 def off_by_budget(thinking, template: str) -> bool:
@@ -856,15 +941,25 @@ def map_thinking_controls(base: dict, thinking=None, reasoning_effort=None,
     switch defaults to the ``enable_thinking`` spelling. An adaptive
     MiniMax template (:func:`adaptive_minimax`) takes no variable: adaptive
     is its own mode, off is a budget of 0, and on is the
-    :func:`thinking_prefill` a caller passing ``prefill`` appends."""
+    :func:`thinking_prefill` a caller passing ``prefill`` appends. On a
+    Qwen4 template off is effort off, and the switch follows the effort."""
     _warn = warn or (lambda msg: None)
     out = dict(base)
-    if reasoning_effort is not None and inkling_template(template):
+    dialect = effort_dialect(template)
+    effort_off = False
+    if reasoning_effort is not None and dialect is not None:
         try:
-            reasoning_effort = inkling_effort(reasoning_effort)
+            spelled = dialect[0](reasoning_effort)
         except ValueError as exc:
             _warn(f"{exc} - ignored")
-            reasoning_effort = None
+            spelled = None
+        else:
+            if spelled is None:
+                # Off on a Qwen4 template with no off level: the switch.
+                out["enable_thinking"] = False
+                out.pop("reasoning_effort", None)
+                effort_off = True
+        reasoning_effort = spelled
     if reasoning_effort is not None:
         name = _effort_variable(template)
         out[name] = reasoning_effort
@@ -872,7 +967,7 @@ def map_thinking_controls(base: dict, thinking=None, reasoning_effort=None,
             _warn("this model's chat template has no reasoning_effort "
                   "variable; reasoning_effort is likely a no-op")
     if thinking is None:
-        return out
+        return _qwen4_consistent(out, template)
     if isinstance(thinking, dict):
         out.update(history_reasoning_kwargs(thinking, template))
         flag = thinking_flag(thinking)
@@ -893,6 +988,14 @@ def map_thinking_controls(base: dict, thinking=None, reasoning_effort=None,
     elif mode == "adaptive":
         _warn("adaptive is a MiniMax-style thinking_mode level; this model's "
               "chat template has no such variable - ignored")
+    elif qwen4_template(template):
+        # Off is the template's off effort; an explicit level wins, as on
+        # Inkling.
+        if not effort_off:
+            out["enable_thinking"] = mode == "on"
+        off = qwen4_off(template)
+        if mode == "off" and off is not None:
+            out.setdefault("reasoning_effort", off)
     elif _reads(template, "enable_thinking") or not template:
         out["enable_thinking"] = mode == "on"
     elif _reads_bare_thinking(template):
@@ -919,6 +1022,15 @@ def map_thinking_controls(base: dict, thinking=None, reasoning_effort=None,
         _warn("this model's chat template has no thinking switch; the "
               "thinking control is likely a no-op")
         out["enable_thinking"] = mode == "on"
+    return _qwen4_consistent(out, template)
+
+
+def _qwen4_consistent(out: dict, template: str) -> dict:
+    """``out`` with Qwen4's switch following its effort, which the template
+    requires: effort off is thinking off, any other level thinking on."""
+    effort = out.get("reasoning_effort")
+    if qwen4_template(template) and isinstance(effort, str) and effort:
+        out["enable_thinking"] = qwen4_thinks(effort, template)
     return out
 
 

@@ -71,20 +71,24 @@ MTP_ARCH = "qwen4exp-mtp"
 # round accepted every draft, the count is capped at GMLX_Q4_MTP_STREAK_CAP
 # (0 lifts the cap). An empty ladder drafts the fixed block.
 DRAFT_LADDER_DEFAULT = "0.9:5,0.5:3,0:1"
+# By the target file's tokenizer pre-type: a Qwen4 head drafts two at most.
+DRAFT_LADDER_BY_PRE = {"qwen4": "0.5:2,0:1"}
 STREAK_CAP_DEFAULT = 3
 BLOCK_LADDER = 6
 BLOCK_FIXED = 4
 
 
-def draft_ladder() -> tuple:
-    """((conf, drafts), ...) highest conf first; () for the fixed block."""
-    spec = os.environ.get("GMLX_Q4_MTP_LADDER", DRAFT_LADDER_DEFAULT).strip()
+def draft_ladder(pre: str = "") -> tuple:
+    """((conf, drafts), ...) highest conf first; () for the fixed block.
+    ``pre`` is the target's tokenizer pre-type, which picks the default."""
+    default = DRAFT_LADDER_BY_PRE.get(pre, DRAFT_LADDER_DEFAULT)
+    spec = os.environ.get("GMLX_Q4_MTP_LADDER", default).strip()
     if not spec or spec == "0":
         return ()
     try:
         return _parse_ladder(spec)
     except ValueError:  # a malformed value keeps the default, like env_int
-        return _parse_ladder(DRAFT_LADDER_DEFAULT)
+        return _parse_ladder(default)
 
 
 def _parse_ladder(spec: str) -> tuple:
@@ -99,9 +103,9 @@ def draft_streak_cap() -> int:
     return max(0, env_int("GMLX_Q4_MTP_STREAK_CAP", STREAK_CAP_DEFAULT))
 
 
-def default_block_size() -> int:
+def default_block_size(pre: str = "") -> int:
     """The block total (drafts + bonus) the drafter requests by default."""
-    ladder = draft_ladder()
+    ladder = draft_ladder(pre)
     if not ladder:
         return BLOCK_FIXED
     return max(BLOCK_FIXED, 1 + max(d for _, d in ladder))
@@ -366,6 +370,10 @@ class Qwen4ExpMTPDrafter(QwenMTPDrafter):
             layer_types=["full_attention"],
             compress_ratios=[int(config.compress_ratio)],
             ple_layer_ids=[],
+            # A dense head has the width of the block past the trunk.
+            intermediate_size=(
+                [args.mtp_intermediate_size or args.ffn_width(-1)]
+                if args.num_experts == 0 else args.intermediate_size),
         )
         if config.fused_eh_proj:
             self.eh_proj = nn.Linear(2 * D, D, bias=False)
@@ -393,7 +401,8 @@ class Qwen4ExpMTPDrafter(QwenMTPDrafter):
         self._seed_token = None
         self._seed_hidden = None
         self._seed_conf = None
-        self._ladder = draft_ladder()
+        self._ladder = draft_ladder(
+            getattr(config.text, "tokenizer_pre", "") or "")
         self._streak_cap = draft_streak_cap()
         self._last_round: tuple = ()
         self._round_appended = 0
