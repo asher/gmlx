@@ -1882,13 +1882,15 @@ def test_l1_restore_matches_a_live_cache(mtp_model, tmp_path, tier):
         m.close()
         _clear_l0(model)
 
-    # The live cache replays the two turns' prefill forwards. An engine
-    # that leaves a prompt token to a decode step runs it in a verify
-    # block, which a plain forward does not reproduce.
+    # The live cache replays the two turns' prefill forwards. Where a
+    # turn's chunks stop one token short of its prompt, the engine ran
+    # that token outside prefill and the replay has no forward for it.
+    short = (len(prefix_ids) - sum(head),
+             len(turn2_ids) - len(prefix_ids) - sum(tail))
+    if 1 in short and all(n in (0, 1) for n in short):
+        pytest.skip("the prefill chunks stop one token short of the prompt")
+    assert short == (0, 0), (head, tail)
     parts = head + tail
-    if sum(head) != len(prefix_ids) or sum(parts) != len(turn2_ids):
-        pytest.skip("the engine ran a prompt token in a decode step; a "
-                    "plain replay is not the same computation")
 
     mx.clear_cache()
     lm = model.language_model
@@ -1902,13 +1904,13 @@ def test_l1_restore_matches_a_live_cache(mtp_model, tmp_path, tier):
     row = row.astype(mx.float32)
     live = row - mx.logsumexp(row)
 
-    assert toks[0] == int(mx.argmax(row).item()), (
-        f"warm first token {toks[0]} is not the live cache's pick "
-        f"{int(mx.argmax(row).item())} (forwards {parts})")
     gap = max(abs(float(lp) - float(live[int(t)])) for t, lp in lps[0][1])
     assert gap < 1e-3, (
         f"restore moved the first-token logprobs by {gap:.4f} "
         f"(forwards {parts})")
+    assert toks[0] == int(mx.argmax(row).item()), (
+        f"warm first token {toks[0]} is not the live cache's pick "
+        f"{int(mx.argmax(row).item())} (forwards {parts})")
 
 
 @pytest.mark.parametrize("rows", [1, 2])
