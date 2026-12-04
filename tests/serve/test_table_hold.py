@@ -853,3 +853,103 @@ def test_a_tick_whose_table_drop_did_not_run_reads_the_band_as_main(
     finally:
         stop.set()
         t.join(5)
+
+
+def test_with_no_table_the_throttle_limit_holds_while_other_weights_move(
+        request, monkeypatch):
+    # No table is held. The throttle arms in yellow beside 20 GB of
+    # another model's streamed bytes; that model unloads, and the limit
+    # stays the one set at the arm, as on main.
+    import gmlx.gen.prefill_decay as pd
+    import gmlx.serve.governor as gov
+
+    box = request.getfixturevalue("rig")
+    streamed = {"bytes": 20e9}
+    monkeypatch.setattr(pd, "streamed_tracked_bytes",
+                        lambda: streamed["bytes"])
+    gen = FakeGen(rows=2, rate=8e9)
+    gov._state(gen).obs_delta_ema = 1e9
+    gov._governor_tick(gen)
+    assert gov._state(gen).band == gov.YELLOW
+    armed = box["mem_limit"]
+    streamed["bytes"] = 0.0
+    gov._governor_tick(gen)
+    assert gov._state(gen).band == gov.YELLOW
+    assert box["mem_limit"] == armed
+
+
+def _dropped_before_the_ask(monkeypatch, hy):
+    """The holder's own worker drops its table (its prompt cache or its
+    governor asked) after a caller read it as room and before the
+    caller's ask."""
+    ask = th.reclaim_held_tables
+
+    def racing(need):
+        th.released(hy.model)
+        return ask(need)
+
+    monkeypatch.setattr(th, "reclaim_held_tables", racing)
+
+
+def test_a_load_whose_table_dropped_before_its_ask_is_not_deferred(
+        monkeypatch):
+    # 50 GB free and the 63 GB table dropped between the gate's read and
+    # its ask: 113 GB are free, and an 80 GB load books.
+    _gate(monkeypatch, 50)
+    hy = _Worker(monkeypatch, TABLE)
+    _dropped_before_the_ask(monkeypatch, hy)
+    try:
+        cap.preload_gate(80 * GB, "large")
+    finally:
+        hy.stop()
+
+
+def test_a_pool_load_whose_table_dropped_before_its_ask_loads(monkeypatch):
+    pool, torn, _ = _pool(monkeypatch, 256, {HY: 163, OTHER: 100})
+    pool.release(pool.acquire(HY, None, "auto"))
+    hy = _Worker(monkeypatch, TABLE)
+    _dropped_before_the_ask(monkeypatch, hy)
+    try:
+        pool.release(pool.acquire(OTHER, None, "auto"))
+        assert _resident(pool) == {HY, OTHER} and torn == []
+    finally:
+        hy.stop()
+
+
+def test_a_lora_turn_whose_table_dropped_before_its_ask_books(monkeypatch):
+    # The 3 GB table left before the turn's ask: a 4 GB LoRA books, as in
+    # the room the table freed, and nothing is shed or evicted.
+    from test_lora_turn import image, turn
+    from test_lora_turn import make_pool as lora_pool
+
+    pool = lora_pool(monkeypatch, 10)
+    x = image(pool, "x", 4, busy=True)
+    hy = _Worker(monkeypatch, 3 * GB)
+    _dropped_before_the_ask(monkeypatch, hy)
+    try:
+        turn(pool, x, 4 * GB)
+        assert pool.released == [] and x.lora.pending == 4 * GB
+    finally:
+        hy.stop()
+
+
+def test_a_join_whose_table_drop_did_not_run_is_not_admitted(monkeypatch):
+    # 10 GB free beside a 63 GB table: the shortfall's cover asks for the
+    # table and its worker does not reach a boundary. The headroom read
+    # before the ask counts the table still in memory, and a 40 GB join
+    # waits.
+    import gmlx.serve.admit_gate as ag
+    import gmlx.serve.memory as sm
+    from test_admit_gate import FakeGen as AdmitGen
+
+    monkeypatch.setattr(th, "_WAIT_S", 0.3)
+    monkeypatch.setattr(sm, "project_admission", lambda gen, cands: (
+        40 * GB, 10 * GB + th.reclaimable_bytes(), "kv"))
+    monkeypatch.setattr(ag, "_evict_shortfall", lambda *a: (
+        th.reclaim_held_tables(th.reclaimable_bytes()), False)[1])
+    model, t, stop = _holding_thread(TABLE)
+    try:
+        assert ag._should_decline(AdmitGen(rows=1)) is True
+    finally:
+        stop.set()
+        t.join(5)
