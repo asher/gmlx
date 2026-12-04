@@ -235,6 +235,47 @@ def test_serve_takes_a_level_a_custom_template_adds(served):
     _render(template=MEDIUM, **out)
 
 
+# Custom templates that spell thinking off otherwise: with no off level,
+# with "none" as off, and one the bare user-turn probe cannot render.
+NO_OFF = TEMPLATE.replace("('xhigh', 'high', 'low', 'off')",
+                          "('xhigh', 'high', 'medium', 'low')")
+NONE_OFF = TEMPLATE.replace("'off'", "'none'")
+NEEDS_SYSTEM = ("{%- if messages[0].role != 'system' -%}"
+                "{{- raise_exception('a system message is required') -}}"
+                "{%- endif -%}" + TEMPLATE)
+
+
+@pytest.mark.parametrize("body", [
+    {"enable_thinking": False}, {"thinking": "off"},
+    {"reasoning_effort": "off"}, {"reasoning_effort": "none"},
+])
+def test_thinking_off_on_a_template_with_no_off_level(served, body):
+    assert qwen4_levels(NO_OFF) == ["low", "medium", "high", "xhigh"]
+    out = served(template=NO_OFF, **body)
+    assert out == {"enable_thinking": False}
+    assert _render(template=NO_OFF, **out).endswith("<think></think>")
+
+
+def test_thinking_off_on_a_template_that_spells_off_none(served):
+    assert effort_dialect(NONE_OFF)[1] == "none"
+    assert qwen4_effort("off", NONE_OFF) == "none"
+    for body in ({"reasoning_effort": "none"}, {"reasoning_effort": "off"},
+                 {"enable_thinking": False}):
+        out = served(template=NONE_OFF, **body)
+        assert out == {"enable_thinking": False, "reasoning_effort": "none"}
+        assert _render(template=NONE_OFF, **out).endswith("<think></think>")
+
+
+def test_a_template_the_probe_cannot_render_takes_any_level():
+    assert qwen4_levels(NEEDS_SYSTEM) == []
+    assert qwen4_effort("medium", NEEDS_SYSTEM) == "medium"
+
+
+def test_a_none_effort_keeps_an_explicit_switch_off(served):
+    out = served(reasoning_effort="none", enable_thinking=False)
+    assert out == {"enable_thinking": False, "reasoning_effort": "off"}
+
+
 def test_tool_results_are_their_own_turn():
     out = _render([
         {"role": "user", "content": "Weather in Paris?"},
