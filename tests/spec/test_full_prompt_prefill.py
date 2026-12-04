@@ -1766,7 +1766,7 @@ _LP_K = 20
 # _LP_FLIP_CEIL, 1 nat or 0.08 probability: route flips at verified
 # positions build up over a verify history and move a low alternative
 # past what a row's own plain runs show, up to 1.848 floor units on any
-# text measured, and a verify that carries a wrong state moves it further.
+# text measured, and a verify that carries a wrong state can move it further.
 _LP_TOL = 0.25
 _LP_PROB_TOL = 0.02
 _LP_ALT_STEP = 64
