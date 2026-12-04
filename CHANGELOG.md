@@ -6,6 +6,8 @@ adhere to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.5.11] - 2026-12-04
+
 ### Added
 
 - Qwen4 can speculate with its MTP head on several requests at once when
