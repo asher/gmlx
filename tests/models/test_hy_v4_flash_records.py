@@ -97,6 +97,7 @@ def recs(monkeypatch):
     monkeypatch.setattr(records, "_ON", [False])
     monkeypatch.setattr(records, "_HELD", [0])
     monkeypatch.setattr(records, "_CHECKED", set())
+    monkeypatch.delenv("GMLX_HY4_RECORDS_ROWS", raising=False)
     monkeypatch.setattr(records, "STATS", dict.fromkeys(records.STATS, 0))
     monkeypatch.setattr(hm, "_VERIFY_LAYER_HOOK", None)
 
@@ -173,9 +174,11 @@ def test_recorded_steps_give_the_plain_bits(recs, rows):
 
 # The released file's codecs: the routed experts q6_k; every other
 # projection in a layer q8_0 but the indexer's weights and pool, which stay
-# fp32. q6_k needs 256 columns, so the experts' widths are 256 here.
-_KQ_ARGS = dict(moe_latent_size=256, moe_intermediate_size=256,
-                intermediate_size=64)
+# fp32. q6_k needs 256 columns, so the experts' widths are 256 here. The
+# query's low-rank projection has the released shape (1024 by 3072), whose
+# q8_0 matmul and norm kq runs as one primitive at some widths.
+_KQ_ARGS = dict(hidden_size=3072, q_lora_rank=1024, moe_latent_size=256,
+                moe_intermediate_size=256, intermediate_size=64)
 _KQ_FP = ("indexer.weights_proj", "indexer.pool_value", "indexer.pool_gate")
 
 
@@ -228,7 +231,7 @@ def _kquant(model) -> dict:
 
 
 @pytest.mark.parametrize("direct", [True, False], ids=["direct", "any"])
-@pytest.mark.parametrize("rows", [1, 3])
+@pytest.mark.parametrize("rows", range(1, 7))
 def test_records_of_a_k_quant_stack_replay(recs, monkeypatch, rows, direct):
     """The layers K-quant with the released file's codecs, so the segments
     hold kq's gathers and matmuls, not the bf16 stack's. ``direct`` is the
@@ -254,6 +257,35 @@ def test_records_of_a_k_quant_stack_replay(recs, monkeypatch, rows, direct):
     assert plain[1] == got[1]
     for p, g in zip(plain[0] + plain[3], got[0] + got[3]):
         np.testing.assert_array_equal(p, g)
+
+
+def test_records_take_the_listed_row_counts_read_at_each_call(
+        recs, monkeypatch):
+    """GMLX_HY4_RECORDS_ROWS: a count left out runs plain, and a change
+    takes effect at the next call."""
+    model = _model()
+    ids = _ids(10, 38)
+    recs.on(False)
+    plain = {r: _decode(model, ids, 20, r) for r in (1, 3)}
+    recs.on(True)
+    monkeypatch.setenv("GMLX_HY4_RECORDS_ROWS", "3")
+    got3 = _decode(model, ids, 20, 3)
+    made = dict(recs.STATS)
+    assert made["recorded"] > 0 and made["replayed"] > 0
+    got1 = _decode(model, ids, 20, 1)
+    assert recs.STATS == made and _segs(model, 1) is None
+    monkeypatch.setenv("GMLX_HY4_RECORDS_ROWS", "1, 3")
+    again1 = _decode(model, ids, 20, 1)
+    assert recs.STATS["replayed"] > made["replayed"]
+    assert any(isinstance(v, tuple) for v in _segs(model, 1).values())
+    monkeypatch.setenv("GMLX_HY4_RECORDS_ROWS", "none")
+    made = dict(recs.STATS)
+    none3 = _decode(model, ids, 20, 3)
+    assert recs.STATS == made
+    for r, got in ((3, got3), (1, got1), (1, again1), (3, none3)):
+        assert plain[r][1] == got[1]
+        for p, g in zip(plain[r][0] + plain[r][3], got[0] + got[3]):
+            np.testing.assert_array_equal(p, g)
 
 
 def test_with_the_row_kernels_off_the_steps_run_plain(recs, monkeypatch):
