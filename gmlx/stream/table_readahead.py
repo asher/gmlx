@@ -35,7 +35,8 @@ the page cache slows every new prompt until it is. When the experts stay
 in memory, the first prefill chunk also starts one thread that reads the
 whole table into the page cache, in file order (``warm``). It stops at
 the first block that would take free memory under the governor's kernel
-floor, so it never makes the kernel compress another app for it; the
+floor (4 GiB at least), so it never makes the kernel compress another app
+for it; the
 rows it did not reach are read ahead as before. ``GMLX_TABLE_WARM=0``
 turns it off.
 
@@ -71,8 +72,8 @@ _MADV_RANDOM = 1
 _TOUCH_STEP = 1024
 
 
-# One read of the warm, and the free memory it leaves when the governor's
-# floor cannot be read.
+# One read of the warm, and the least free memory it leaves: the
+# governor's floor can be read as 0.
 _WARM_BLOCK = 8 << 20
 _WARM_FLOOR = 4 << 30
 
@@ -96,7 +97,7 @@ def _warm_floor() -> int:
     try:
         from .budget import kernel_floor_bytes
 
-        return int(kernel_floor_bytes())
+        return max(_WARM_FLOOR, int(kernel_floor_bytes()))
     except Exception:
         return _WARM_FLOOR
 
@@ -355,7 +356,10 @@ class TableReadAhead:
                     off += n
                     continue
                 free = _free_bytes()
-                if free is None or free < n + floor:
+                if free is None:
+                    why = "free memory not readable"
+                    break
+                if free < n + floor:
                     why = "free memory at the floor"
                     break
                 got = os.preadv(self._fd, [memoryview(buf)[:n]], off)

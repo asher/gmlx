@@ -1,6 +1,7 @@
 """Table read-ahead: the pages a prefill chunk and the two after it read,
 read beside its forward."""
 
+import ctypes
 import os
 import threading
 import types
@@ -241,6 +242,82 @@ def test_the_warm_stops_where_free_memory_reaches_the_floor(tmp_path,
         assert ra.stats["warm_bytes"] == page * 8
     finally:
         ra.close()
+
+
+def test_the_warm_keeps_its_floor_when_the_governor_floor_is_zero(
+        monkeypatch):
+    monkeypatch.setenv("GMLX_GOV_KERNEL_FLOOR_GB", "0")
+    assert tra._warm_floor() == tra._WARM_FLOOR
+    monkeypatch.setenv("GMLX_GOV_KERNEL_FLOOR_GB", "8")
+    assert tra._warm_floor() == 8e9
+
+
+def test_the_warm_does_not_read_when_free_memory_is_not_readable(
+        tmp_path, monkeypatch):
+    ra, _ = _warm_table(tmp_path, monkeypatch, set(), lambda: None)
+    try:
+        ra.warm_ok = True
+        assert ra.warm()
+        ra._warm_thread.join(10.0)
+        assert ra.stats["warm_end"] == "free memory not readable"
+        assert ra.stats["warm_bytes"] == 0
+    finally:
+        ra.close()
+
+
+def test_the_warm_asks_the_kernel_which_blocks_the_page_cache_holds(
+        tmp_path, monkeypatch):
+    # A file of holes never read has no page in the page cache. The warm
+    # reads it (the kernel may read ahead of it), and a second warm finds
+    # every block there.
+    page = os.sysconf("SC_PAGE_SIZE")
+    path = tmp_path / "table.gguf"
+    with open(path, "wb") as f:
+        f.truncate(page * 64)
+    monkeypatch.setattr(tra, "_WARM_BLOCK", page * 4)
+    monkeypatch.setattr(tra, "_warm_floor", lambda: page)
+    monkeypatch.setattr(tra, "_free_bytes", lambda: 1 << 40)
+    vec = (ctypes.c_ubyte * 5)()
+    read = []
+    for held in (False, True):
+        ra = tra.TableReadAhead(str(path), 100, 120, page // 2,
+                                _RowIsToken(), workers=1)
+        try:
+            assert ra._block_resident(0, page * 4, vec) is held
+            ra.warm_ok = True
+            assert ra.warm()
+            ra._warm_thread.join(10.0)
+            assert ra.stats["warm_end"] == "done"
+            read.append(ra.stats["warm_bytes"])
+            assert all(ra._block_resident(o, page * 4, vec)
+                       for o in range(0, page * 60, page * 4))
+        finally:
+            ra.close()
+    assert page * 4 <= read[0] <= page * 60 + 100 and read[1] == 0
+
+
+def test_a_close_stops_the_warm_and_waits_for_it(tmp_path, monkeypatch):
+    entered, gate = threading.Event(), threading.Event()
+
+    def free():
+        entered.set()
+        assert gate.wait(10.0)
+        return 1 << 40
+
+    ra, page = _warm_table(tmp_path, monkeypatch, set(), free)
+    ra.warm_ok = True
+    assert ra.warm()
+    assert entered.wait(10.0)
+    closer = threading.Thread(target=ra.close)
+    closer.start()
+    closer.join(0.3)
+    assert closer.is_alive() and ra._bytes is not None
+    gate.set()
+    closer.join(10.0)
+    assert not closer.is_alive() and ra._bytes is None
+    assert not ra._warm_thread.is_alive()
+    assert ra.stats["warm_end"] == "closed"
+    assert ra.stats["warm_bytes"] == page * 4
 
 
 def test_the_first_prefill_chunk_starts_the_warm_when_the_load_allows(

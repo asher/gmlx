@@ -147,7 +147,8 @@ _HAS_ROUTER_MM = pytest.mark.skipif(
 
 @_HAS_ROUTER_MM
 @pytest.mark.parametrize("t", [1, 2, 4, 10])
-def test_the_qwen4_router_is_one_op_at_every_fused_width(router_ops, t):
+def test_the_qwen4_router_is_one_op_at_every_fused_width(calls, router_ops,
+                                                         t):
     """The block class opts in (kq_router_mm), so the router computes its
     logits inside the op at 1 to 16 rows and picks the stock forward's
     experts."""
@@ -155,6 +156,8 @@ def test_the_qwen4_router_is_one_op_at_every_fused_width(router_ops, t):
     x = _x(t)
     mx.eval(block(x))
     assert router_ops == ["moe_router_matmul_topk"]
+    picked = np.sort(np.array(calls[0]).reshape(1, t, K), -1)
+    assert np.array_equal(picked, _stock_picks(block, x))
 
 
 @_HAS_ROUTER_MM
