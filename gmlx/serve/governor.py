@@ -279,6 +279,8 @@ class _GovState:
         # the limits the throttle set in their place
         self.throttle_mem_limit = None
         self.throttle_cache_limit = None
+        # the held tables' bytes the throttle's memory limit counts
+        self.throttle_table_bytes = 0
         # the generator was collected unclosed (_drop_gone)
         self.gone = False
         self.saved_prefill_step = None
@@ -686,10 +688,14 @@ def _arm_throttle(gen, st: _GovState, ws: float, margin: float) -> None:
             # expert bytes sit inside it without occupying working set, so
             # a limit that ignores them would refuse every allocation on
             # an over-RAM streaming model.
-            limit = _throttle_limit(ws, margin)
+            from gmlx.stream.table_hold import reclaimable_bytes
+
+            tables = reclaimable_bytes()
+            limit = _throttle_limit(ws, margin, tables)
             try:
                 st.saved_mem_limit = mx.set_memory_limit(limit)
                 st.throttle_mem_limit = limit
+                st.throttle_table_bytes = tables
             except Exception:
                 st.saved_mem_limit = None
                 _log.warning("[governor] set_memory_limit failed",
@@ -713,34 +719,37 @@ def _arm_throttle(gen, st: _GovState, ws: float, margin: float) -> None:
             _HOLDERS.append(st)
 
 
-def _throttle_limit(ws: float, margin: float) -> int:
+def _throttle_limit(ws: float, margin: float, tables: int) -> int:
     """The throttle's MLX memory limit: the governed ceiling in allocator
     terms. Allocator-tracked streamed expert bytes sit inside it without
-    occupying working set, and a table held in memory sits inside it as
-    room, as in headroom_bytes."""
+    occupying working set, and ``tables``, the tables held in memory, sit
+    inside it as room, as in headroom_bytes."""
     from gmlx.gen.prefill_decay import streamed_tracked_bytes, untracked_weight_bytes
-    from gmlx.stream.table_hold import reclaimable_bytes
 
     return int(_ceiling_bytes(ws, margin) + untracked_weight_bytes()
-               + streamed_tracked_bytes() + reclaimable_bytes())
+               + streamed_tracked_bytes() + tables)
 
 
-def _rearm_throttle(st: _GovState, ws: float, margin: float) -> None:
-    """An armed throttle's limit follows its terms each tick: a held
-    table dropped since the arm leaves the room it stood for."""
+def _rearm_throttle(st: _GovState) -> None:
+    """An armed throttle's limit follows the held tables: one dropped
+    since the arm leaves the room it stood for. The other terms keep
+    their values from the arm."""
+    from gmlx.stream.table_hold import reclaimable_bytes
     from gmlx.stream.wired_limit import LIMIT_LOCK
 
-    limit = _throttle_limit(ws, margin)
+    tables = reclaimable_bytes()
     with _HOLDERS_LOCK, LIMIT_LOCK:
         ours = st.throttle_mem_limit
-        if ours is None or limit == ours:
+        if ours is None or tables == st.throttle_table_bytes:
             return
+        limit = int(ours + tables - st.throttle_table_bytes)
         try:
             if int(mx.get_memory_limit()) != int(ours):
                 # A later owner set the limit: it stands.
                 return
             mx.set_memory_limit(limit)
             st.throttle_mem_limit = limit
+            st.throttle_table_bytes = tables
         except Exception:
             _log.warning("[governor] set_memory_limit failed",
                          exc_info=True)
@@ -1198,7 +1207,7 @@ def _governor_tick(gen) -> None:
             if head is None:
                 return
     if st.throttle_mem_limit is not None:
-        _rearm_throttle(st, ws, margin)
+        _rearm_throttle(st)
     # ttc: recurring growth against the headroom left after the
     # pending one-shot lands
     ttc = max(0.0, head - oneshot) / max(rate, 1.0)
