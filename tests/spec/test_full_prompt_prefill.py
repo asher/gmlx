@@ -1949,9 +1949,10 @@ def test_mtp_logprobs_match_a_plain_run(mtp_model, rows, monkeypatch):
                 f"measured ({_LP_ALT_CEIL})")
             assert lever_margin is None or lever_margin <= _LP_ALT_CEIL, (
                 lever_margin, _LP_ALT_CEIL)
-    # Two verify rounds at least on some row, or what a verify carries
-    # into the next round goes unchecked.
-    assert max(compared) >= 8, compared
+    # Two verify rounds at least on the first row, or what a verify carries
+    # into the next round goes unchecked. Only that row is sure to verify:
+    # a batch wider than the verify width cap decodes plain.
+    assert compared[0] >= 8, compared
 
 
 def _first_divergence(a, b):
