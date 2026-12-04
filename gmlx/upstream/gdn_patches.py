@@ -1659,6 +1659,8 @@ def gdn_conv_window(base: mx.array, rows: mx.array, steps) -> mx.array:
     hist = mx.concatenate([base, rows], axis=1)
     if isinstance(steps, int):
         return mx.contiguous(hist[:, steps:steps + keep])
+    if not isinstance(steps, mx.array):
+        steps = mx.array([int(t) for t in steps], dtype=mx.int32)
     idx = steps[:, None] + mx.arange(keep, dtype=mx.int32)[None, :]
     return mx.take_along_axis(hist, idx[..., None], axis=1)
 

@@ -983,6 +983,7 @@ class GatedDeltaNet(nn.Module):
                 "kind": "gdn", "layer": self, "cache": cache, "pre": pre,
                 "inputs": inputs, "mask": mask, "conv_input": conv_input,
                 "inter": None, "K": self.conv_kernel_size,
+                "stream_dtype": stream_dtype,
             })
         conv_out = nn.silu(self.conv1d(conv_input))
 
@@ -2269,12 +2270,20 @@ class BatchQSAKVCache(_BaseCache):
         return True
 
     def trim(self, n):
-        """Every row by the same ``n`` (no batched path rolls rows back by
-        different counts)."""
+        """Every row by the same ``n``."""
         n = min([n] + [r.offset for r in self.rows])
         for r in self.rows:
             r.trim(n)
         return n
+
+    def trim_rows(self, counts):
+        """Each row by its own count, as a batched MTP rollback trims rows
+        that kept different numbers of drafts. Returns the counts
+        trimmed."""
+        if len(counts) != len(self.rows):
+            raise ValueError(
+                f"trim_rows: {len(counts)} counts for {len(self.rows)} rows")
+        return [r.trim(int(n)) for r, n in zip(self.rows, counts)]
 
     def make_mask(self, N, return_array=False, window_size=None, **kwargs):
         # Each row's attention builds its own mask.
@@ -4402,9 +4411,40 @@ def prepare_runtime(model) -> dict:
     return counts
 
 
-def rollback_verify_sink(sink, n: int) -> None:
+def _row_window(x: mx.array, starts, width: int) -> mx.array:
+    """``x[r, starts[r]:starts[r] + width]`` for each row ``r`` of a
+    ``[B, S, ...]`` array."""
+    B = x.shape[0]
+    pos = (mx.array(starts, dtype=mx.int32)[:, None]
+           + mx.arange(width, dtype=mx.int32)[None])
+    pos = mx.broadcast_to(pos.reshape(B, width, *([1] * (x.ndim - 2))),
+                          (B, width, *x.shape[2:]))
+    return mx.contiguous(mx.take_along_axis(x, pos, axis=1))
+
+
+def _rerun_gdn_rows(e, n) -> None:
+    """The unfused GDN rollback of a batch whose rows kept different
+    prefixes: each row re-runs its own prefix from its pre-verify state."""
+    cache, layer, x, mask = e["cache"], e["layer"], e["inputs"], e["mask"]
+    pre_conv, pre_state = e["pre"]
+    convs, states = [], []
+    for r, nr in enumerate(n):
+        c = ArraysCache(size=2)
+        c[0] = None if pre_conv is None else pre_conv[r:r + 1]
+        c[1] = None if pre_state is None else pre_state[r:r + 1]
+        m = mask[r:r + 1, :nr] if isinstance(mask, mx.array) else mask
+        layer(x[r:r + 1, :nr], mask=m, cache=c,
+              stream_dtype=e.get("stream_dtype"))
+        convs.append(c[0])
+        states.append(c[1])
+    cache[0] = mx.concatenate(convs, axis=0)
+    cache[1] = mx.concatenate(states, axis=0)
+
+
+def rollback_verify_sink(sink, n) -> None:
     """Rewind the recurrent caches after an MTP verify forward over ``S``
     positions to the state after its first ``n`` (the accepted prefix).
+    ``n`` is an int for every row or one count per row.
 
     GDN: after the one-kernel verify the cache is left as the block's start
     plus a replay of its first ``n`` records and conv rows, which the next
@@ -4414,6 +4454,11 @@ def rollback_verify_sink(sink, n: int) -> None:
     layer is re-run over the prefix from its pre-verify state. PLE: both the token history and the conv state are
     windows of recorded arrays. KV caches are trimmed by the caller.
     """
+    if not isinstance(n, int):
+        n = [int(x) for x in n]
+        if len(set(n)) == 1:
+            n = n[0]
+    rows = not isinstance(n, int)
     for e in sink:
         cache = e["cache"]
         if cache is None:
@@ -4428,15 +4473,30 @@ def rollback_verify_sink(sink, n: int) -> None:
                 _gp.set_gdn_conv(cache, conv.base, conv.rows, n)
                 continue
             if e["inter"] is not None:
+                if rows:
+                    cache[0] = _row_window(e["conv_input"], n, K - 1)
+                    cache[1] = _row_window(
+                        e["inter"], [x - 1 for x in n], 1)[:, 0]
+                    continue
                 cache[0] = mx.contiguous(e["conv_input"][:, n:n + K - 1, :])
                 cache[1] = mx.contiguous(e["inter"][:, n - 1])
+                continue
+            if rows:
+                _rerun_gdn_rows(e, n)
                 continue
             cache[0], cache[1] = e["pre"]
             mask = e["mask"]
             if isinstance(mask, mx.array):
                 mask = mask[:, :n]
-            e["layer"](e["inputs"][:, :n], mask=mask, cache=cache)
+            e["layer"](e["inputs"][:, :n], mask=mask, cache=cache,
+                       stream_dtype=e.get("stream_dtype"))
         elif e["kind"] == "ple":
+            if rows:
+                hist = mx.concatenate(
+                    [e["prev"], e["ids"].astype(mx.int64)], axis=1)
+                cache[3] = _row_window(hist, n, e["ctx"])
+                cache[2] = _row_window(e["conv_input"], n, e["L"])
+                continue
             hist = mx.concatenate([e["prev"], e["ids"][:, :n].astype(mx.int64)],
                                   axis=1)
             cache[3] = mx.contiguous(hist[:, -e["ctx"]:])

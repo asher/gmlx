@@ -99,8 +99,6 @@ _MTP_WIDTH_LIMIT_BY_MODEL_TYPE = {
     "deepseek_v4": 1,
     "deepseek4": 1,
     "muse_glimmer": 1,
-    # Qwen4ExpMTPDrafter.make_cache raises on batched left_padding.
-    "qwen4_exp": 1,
     # Glm5NextMTPDrafter.make_cache raises on batched left_padding.
     "glm5_next": 1,
     # HyV4FlashMTPDrafter.make_cache raises on batched left_padding.

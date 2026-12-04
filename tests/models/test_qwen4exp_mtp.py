@@ -97,6 +97,54 @@ def test_verify_rollback_matches_prefix_forward(prompt_len):
 
 
 
+def _served_batch(lm, prompts):
+    """Each row prefilled alone, then the rows merged layer by layer, as
+    the server builds a decode batch."""
+    per = []
+    for p in prompts:
+        c = lm.make_cache()
+        lm(p, cache=c)
+        per.append(c)
+    return [per[0][i].merge([c[i] for c in per]) for i in range(len(per[0]))]
+
+
+@pytest.mark.parametrize("accepted", [[2, 0], [0, 3], [1, 1]])
+def test_a_batch_rolls_each_row_back_to_its_own_accept(accepted):
+    """A batch of two rows of different lengths verifies a block of 4 and
+    rolls each row back to its own accept count. Each row then decodes
+    the logits it decodes after the same verify and rollback on its own,
+    and its QSA rows keep their own offsets."""
+    from gmlx.models.qwen4_exp.model import BatchQSAKVCache
+
+    args = _args()
+    lm = Qwen4ExpSpecLM(args)
+    _randomize(lm)
+    vocab = args.vocab_size
+    mx.random.seed(3)
+    prompts = [mx.random.randint(0, vocab, (1, n)) for n in (9, 5)]
+    block = mx.random.randint(0, vocab, (2, 4))
+    nxt = mx.random.randint(0, vocab, (2, 1))
+
+    cache = _served_batch(lm, prompts)
+    _, _, sink = lm.speculative_verify_hidden(block, cache)
+    lm.rollback_speculative_cache(cache, sink, accepted, 4)
+    qsa = [c for c in cache if isinstance(c, BatchQSAKVCache)]
+    assert qsa
+    for c in qsa:
+        assert [r.offset for r in c.rows] == [
+            p.shape[1] + a + 1 for p, a in zip(prompts, accepted)]
+    batch = lm(nxt, cache=cache).logits
+    mx.eval(batch)
+    for r, (p, a) in enumerate(zip(prompts, accepted)):
+        own = lm.make_cache()
+        lm(p, cache=own)
+        _, _, s1 = lm.speculative_verify_hidden(block[r:r + 1], own)
+        lm.rollback_speculative_cache(own, s1, a, 4)
+        ref = lm(nxt[r:r + 1], cache=own).logits
+        mx.eval(ref)
+        assert mx.abs(batch[r:r + 1] - ref).max().item() < 2e-3, r
+
+
 def test_a_preempted_row_verifies_and_rolls_back_on_its_lifted_caches():
     """The owned spec engine's preempt lifts a B=1 row through
     lift_single_cache, each layer by its class's merge: a QSA layer becomes
@@ -407,10 +455,15 @@ def test_the_trunk_skips_the_heads_stream_mixer():
         assert d.kind == RemapDecision.KIND_SKIP, leaf
 
 
-def test_drafter_is_b1_only():
+def test_the_drafter_keeps_a_cache_a_row():
+    from gmlx.models.qwen4_exp.model import BatchQSAKVCache, QSAKVCache
+
     args = _args()
     drafter = Qwen4ExpMTPDrafter(Qwen4ExpMTPConfig(text=args))
-    assert len(drafter.make_cache([0])) == 1
+    one = drafter.make_cache([0])
+    assert len(one) == 1 and type(one[0]) is QSAKVCache
+    two = drafter.make_cache([0, 0])
+    assert type(two[0]) is BatchQSAKVCache and len(two[0].rows) == 2
     with pytest.raises(NotImplementedError):
         drafter.make_cache([0, 3])
 
