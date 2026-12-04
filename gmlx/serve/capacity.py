@@ -1024,26 +1024,33 @@ def preload_gate(weight_bytes: float, model_id: str, *,
             f"working set {head / GB:.1f} GB{kept} (resident models are "
             f"pinned or busy). Retry when a slot frees, or "
             f"GMLX_OVERCOMMIT=1 overrides.", quiet=quiet)
-    from gmlx.stream.table_hold import reclaim_held_tables, reclaimable_bytes
+    from gmlx.stream.table_hold import (Held, reclaim_held_tables,
+                                        reclaimable_bytes)
 
     # The headroom counts the tables held in memory as room: the load
-    # takes it only once they are dropped.
-    held = reclaimable_bytes()
+    # takes it only once they are dropped. One that left since the read
+    # is freed room.
+    tables = Held()
+    held = tables.nbytes
     if held and head is not None and weight_bytes > head - held:
         want = int(weight_bytes - (head - held))
-        if reclaim_held_tables(want) < want:
+        if tables.freed() < want:
+            reclaim_held_tables(want - tables.freed())
+        if tables.freed() < want:
             _defer(f"model load deferred: {model_id} {what} "
                    f"{weight_bytes / GB:.1f} GB wait for a lookup table "
                    "another model holds in memory to be dropped. Retry "
                    "shortly.", quiet=quiet)
+    tables = Held()
     try:
         _kernel_gate(weight_bytes, model_id, reserved_ram_bytes,
                      ram_floor_bytes, streaming=streaming,
-                     quiet=quiet or bool(reclaimable_bytes()))
+                     quiet=quiet or bool(tables.nbytes))
     except LoadDeferred:
         # The memory not wired holds the tables: drop them, and judge
         # again.
-        if not reclaim_held_tables(reclaimable_bytes()):
+        if not (reclaim_held_tables(reclaimable_bytes())
+                or tables.freed()):
             raise
         _kernel_gate(weight_bytes, model_id, reserved_ram_bytes,
                      ram_floor_bytes, streaming=streaming, quiet=quiet)

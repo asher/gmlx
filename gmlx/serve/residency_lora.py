@@ -234,10 +234,10 @@ class _LoraTurn:
         victim."""
         self._hit("turn")
         head = None if over else self._measured_lora_room()
-        from gmlx.stream.table_hold import (reclaim_held_tables,
-                                            reclaimable_bytes)
+        from gmlx.stream.table_hold import Held, reclaim_held_tables
 
-        tables = reclaimable_bytes()
+        held_tables = Held()
+        tables = held_tables.nbytes
         with self._lock:
             short = self._shortfall(owner, need, head, self._uploads())
             past = (self._shortfall(owner, need + tables, head,
@@ -245,11 +245,12 @@ class _LoraTurn:
         # The figures count the tables chat models hold in memory as room:
         # the room the turn takes of them is dropped before a cache sheds
         # or a model is evicted. A table asked for and not dropped is room
-        # no more, and the turn finds its bytes elsewhere.
+        # no more, and the turn finds its bytes elsewhere; one that left
+        # since the read is freed.
         unfreed = 0
         if past > 0:
-            freed = reclaim_held_tables(past)
-            unfreed = max(0, tables - reclaimable_bytes() - freed)
+            reclaim_held_tables(past)
+            unfreed = held_tables.unfreed()
             if unfreed:
                 with self._lock:
                     short = self._shortfall(owner, need + unfreed, head,

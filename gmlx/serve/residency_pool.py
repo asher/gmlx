@@ -732,14 +732,19 @@ class _PoolCore:
         memory (``stream.table_hold``) that ``incoming`` more bytes need.
         The footprints leave them out, as room; they go before any model
         is evicted for room."""
-        from gmlx.stream.table_hold import (reclaim_held_tables,
-                                            reclaimable_bytes)
+        from gmlx.stream.table_hold import Held, reclaim_held_tables
 
-        held = reclaimable_bytes()
+        tables = Held()
+        held = tables.nbytes
         if not held or not self._budget:
             return
         need = self._resident_bytes() + held + incoming - self._budget
-        if need > 0 and reclaim_held_tables(need) < min(need, held):
+        if need <= 0:
+            return
+        want = min(need, held)
+        if tables.freed() < want:
+            reclaim_held_tables(want - tables.freed())
+        if tables.freed() < want:
             # The footprints leave out a table still in memory.
             _defer(f"model load deferred: {incoming / 1e9:.1f} GB wait for "
                    "a lookup table another model holds in memory to be "

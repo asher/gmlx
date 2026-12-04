@@ -112,6 +112,33 @@ def reclaimable_bytes() -> int:
                    if h.steps and not h.asked and h.ref() is not None)
 
 
+class Held:
+    """The tables reclaimable at one read, followed through later drops.
+    A caller that priced them as room judges its ask by these: a table
+    that left between the read and the ask, through its own worker's drop
+    or its model's collection, counts as freed."""
+
+    def __init__(self):
+        with _LOCK:
+            self._hs = tuple(h for h in _HOLDERS.values()
+                             if h.steps and not h.asked
+                             and h.ref() is not None)
+        self.nbytes = sum(h.nbytes for h in self._hs)
+
+    def freed(self) -> int:
+        """Bytes of these tables that left memory since the read."""
+        return sum(h.nbytes for h in self._hs
+                   if h.done.is_set() and h.freed)
+
+    def unfreed(self) -> int:
+        """Bytes of these tables still in memory that are room no more:
+        asked for and not dropped yet, or left without a drop (a drop that
+        failed, a worker that ended)."""
+        return sum(h.nbytes for h in self._hs
+                   if (h.asked or h.done.is_set())
+                   and not (h.done.is_set() and h.freed))
+
+
 def reclaim_held_tables(need: int) -> int:
     """Drop held tables until ``need`` bytes are freed or none is left:
     the caller's own worker's first, inline, then the oldest hold first.
