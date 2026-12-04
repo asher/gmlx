@@ -171,6 +171,45 @@ def test_recorded_steps_give_the_plain_bits(recs, rows):
         np.testing.assert_array_equal(p, g)
 
 
+@pytest.mark.parametrize("rows", [1, 3])
+def test_records_on_the_released_indexer_give_the_plain_bits(
+        recs, monkeypatch, rows):
+    """The released indexer's shape, 16 heads of 128 and a 511-wide select
+    of pools of 4, takes kq's score and select (``kq_route``): past the
+    key budget its selections bind under records as plain."""
+    model = _model(index_n_heads=16, index_head_dim=128, index_topk=2048,
+                   index_kpool=4)
+    indexers = [layer.self_attn.indexer for layer in model.model.layers
+                if layer.self_attn.indexer is not None]
+    assert indexers and all(i.kq_route for i in indexers)
+    took = []
+    real = hm.HyV4FlashIndexer._select_kq
+
+    def select_kq(self, *a, **k):
+        took.append(records._ON[0])
+        return real(self, *a, **k)
+
+    monkeypatch.setattr(hm.HyV4FlashIndexer, "_select_kq", select_kq)
+    rng = np.random.default_rng(5)
+    prompt = 2048 + 60
+    ids = [int(v) for v in rng.integers(0, VOCAB - 1, prompt + 6 * rows)]
+    recs.on(False)
+    plain = _decode(model, ids, prompt, rows)
+    recs.on(True)
+    got = _decode(model, ids, prompt, rows)
+    assert recs.STATS["recorded"] > 0 and recs.STATS["replayed"] > 0
+    assert True in took and False in took
+    for p, g in zip(plain[0], got[0]):
+        assert np.isfinite(p).all()
+        np.testing.assert_array_equal(p, g)
+    assert plain[1] == got[1]
+    assert all(s is not None for s in plain[2])
+    for p, g in zip(plain[2], got[2]):
+        np.testing.assert_array_equal(p, g)
+    for p, g in zip(plain[3], got[3]):
+        np.testing.assert_array_equal(p, g)
+
+
 # The released file's codecs: the routed experts q6_k; every other
 # projection in a layer q8_0 but the indexer's weights and pool, which stay
 # fp32. q6_k needs 256 columns, so the experts' widths are 256 here. The
@@ -484,6 +523,47 @@ def test_a_replaced_weight_drops_the_records(recs):
     plain = run(False)
     got = run(True)
     assert got[1] > 0 and got[2] == 0 and got[3] == got[1]
+    for p, g in zip(plain[0], got[0]):
+        np.testing.assert_array_equal(p, g)
+
+
+@pytest.mark.parametrize("what", ["norm", "hc_head.fn", "hc_head.base",
+                                  "new norm"])
+def test_a_replaced_head_or_final_norm_drops_the_records(recs, what):
+    """The last record ends in the head's mix and the final norm: their
+    arrays, or a module put in the norm's place, replaced with no
+    invalidate, drop the records at the next call."""
+    ids = _ids(9, 35)
+
+    def replace(model):
+        inner = model.model
+        if what == "norm":
+            inner.norm.update({"weight": inner.norm.weight * 2})
+        elif what == "new norm":
+            norm = nn.RMSNorm(inner.norm.weight.shape[0],
+                              eps=inner.norm.eps)
+            norm.update({"weight": inner.norm.weight * 2})
+            inner.norm = norm
+        else:
+            name = what.split(".")[1]
+            head = inner.hc_head
+            setattr(head, name, getattr(head, name) * 1.5)
+
+    def run(on: bool):
+        model = _model()
+        recs.on(on)
+        cache = _start(model, ids, 20)
+        logits = [_step(model, cache, ids, a, 3) for a in (20, 23, 26)]
+        held = recs._HELD[0]
+        replace(model)
+        logits.append(_step(model, cache, ids, 29, 3))
+        dropped = recs._HELD[0]
+        logits.append(_step(model, cache, ids, 32, 3))
+        return logits, held, dropped
+
+    plain = run(False)
+    got = run(True)
+    assert got[1] > 0 and got[2] == 0
     for p, g in zip(plain[0], got[0]):
         np.testing.assert_array_equal(p, g)
 

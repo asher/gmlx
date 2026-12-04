@@ -12,8 +12,8 @@ this layer's mix, projections, key row, query rows and the values and
 gates its indexer stores. The rows' positions are an input. At an engram
 layer the record splits in two, the layer before's tail with its expand
 and this layer's front, with the engram plain between them. The last
-layer's tail with its expand is one record; the head's mix and norm run
-plain (kq replays their sum only in bound records).
+layer's tail, its expand, the head's mix and the final norm are one
+record (``close_head``).
 
 A layout (the row count and type) runs plain on its first use, records
 on its second and replays after that. A record kq will not replay as
@@ -122,14 +122,18 @@ def _release_segs(kq, segs: dict) -> None:
     segs.clear()
 
 
-def _leaves(layers):
+def _leaves(layers, heads):
     """What the records freeze, as three tuples (containers, keys,
     values): the layers' arrays and modules but the engrams', which run
-    plain. The model is no container here: the table it holds would hold
-    it, and only the cycle collector would free a dropped model."""
+    plain, and the arrays of ``heads``, the head's mix and the final
+    norm the last record ends in. The model is no container here: the
+    table it holds would hold it, and only the cycle collector would free
+    a dropped model; ``_table`` checks the modules on it."""
     import mlx.nn as nn
 
     out = []
+    for head in heads:
+        module_leaves(head, out)
     for i, layer in enumerate(layers):
         out.append((layers, i, layer))
         for k, v in layer.items():
@@ -158,14 +162,16 @@ def _table(model):
     records emptied when the epoch moved or an array or module they froze
     was replaced."""
     layers = model.layers
+    heads = (model.hc_head, model.norm)
     recs = vars(model).get("_hy4_records")
     if (recs is None or recs[0] != _EPOCH[0] or recs[3] is not layers
+            or not all(map(operator.is_, recs[5], heads))
             or not _same(recs[2])):
         if recs is not None:
             _release(recs[1])
         dicts = [d for layer in layers for d in control_dicts(layer.mlp)]
-        recs = (_EPOCH[0], RecordTable(_release), _leaves(layers), layers,
-                dicts)
+        recs = (_EPOCH[0], RecordTable(_release), _leaves(layers, heads),
+                layers, dicts, heads)
         object.__setattr__(model, "_hy4_records", recs)
     return recs[1], recs[4]
 
