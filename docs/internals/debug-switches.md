@@ -314,6 +314,7 @@ fusions.
 | `GMLX_HY4_DRAFT_KERNELS=0` | Build each Hy4-flash DFly2 draft layer's context on the op chain instead of one kernel. Output is bit-identical. |
 | `GMLX_HY4_ADD_NORM=0` | Add a Hy4-flash MoE block's shared expert output, and its DFly2 drafter's residuals, in separate dispatches instead of in the norm's. Output is bit-identical. |
 | `GMLX_HY4_QA_NORM_FOLD=0` | Run a Hy4-flash decode step's query projection and its `q_a_layernorm` as two dispatches instead of kq's one. Output is bit-identical. |
+| `GMLX_HY4_QKVA_PAIR=0` | Run a Hy4-flash decode step's normed query projection and its key-value projection as two dispatches instead of kq's one. Output is bit-identical. |
 | `GMLX_HY4_HEAD_KERNEL=0` | Run Hy4-flash's head mix and final norm op by op after the last expand instead of in the fused expand and collapse dispatches. Output differs by one rounding. |
 | `GMLX_HY4_IDX_Q_KERNEL=0` | Build the Hy4-flash indexer's query at decode widths (rope, join, cast to the pool's type) op by op instead of in one kernel. Output is bit-identical. |
 | `GMLX_HY4_ENGRAM_KERNELS=0` | Run Hy4-flash's engram lookup norm and its write to the streams op by op instead of in two kernels. Output is bit-identical. |

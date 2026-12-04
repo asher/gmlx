@@ -169,3 +169,43 @@ def proj_norm(proj, norm, x: mx.array) -> mx.array:
     ):
         return norm(proj(x))
     return got[0](x, proj["weight"], proj["scales"], "q8_0", w, norm.eps)
+
+
+@functools.cache
+def _proj_norm_pair_op():
+    try:
+        import mlx_kquant as kq
+        from mlx_kquant.nn import KQuantLinear
+    except ImportError:
+        return None
+    op = getattr(kq, "quantized_matmul_rms_norm_pair", None)
+    return None if op is None else (op, KQuantLinear)
+
+
+def _plain_q8(proj, cls) -> bool:
+    return (type(proj) is cls and proj.kquant_type == "q8_0"
+            and "bias" not in proj and "out_scale" not in proj)
+
+
+def proj_norm_pair(proj, norm, proj2, x: mx.array):
+    """``(norm(proj(x)), proj2(x))`` for kq linears ``proj`` and ``proj2``
+    on one ``x`` and an ``nn.RMSNorm`` ``norm``: kq's one op where it
+    applies, which keeps the ops' bits and runs both as one dispatch on
+    one q8_0 row (a decode step), and as the two ops on more rows."""
+    got = _proj_norm_pair_op()
+    w = getattr(norm, "weight", None)
+    if (
+        got is None
+        or not _plain_q8(proj, got[1])
+        or not _plain_q8(proj2, got[1])
+        or x.dtype not in (mx.float16, mx.bfloat16)
+        or w is None
+        or w.dtype != x.dtype
+        or getattr(norm, "training", False)
+        or not env_bool("GMLX_HY4_QA_NORM_FOLD", True)
+        or not env_bool("GMLX_HY4_QKVA_PAIR", True)
+    ):
+        return proj_norm(proj, norm, x), proj2(x)
+    a, b = got[0](x, proj["weight"], proj["scales"], "q8_0", w, norm.eps,
+                  proj2["weight"], proj2["scales"])
+    return a, b

@@ -1408,8 +1408,9 @@ class HyV4FlashAttention(nn.Module):
     def project(self, x: mx.array):
         """``(qr, q_flat, compressed)``: the query's low-rank row, its
         heads flat, and the key row before its norm and rope."""
-        qr = norm_kernels.proj_norm(self.q_a_proj, self.q_a_layernorm, x)
-        return qr, self.q_b_proj(qr), self.kv_a_proj_with_mqa(x)
+        qr, compressed = norm_kernels.proj_norm_pair(
+            self.q_a_proj, self.q_a_layernorm, self.kv_a_proj_with_mqa, x)
+        return qr, self.q_b_proj(qr), compressed
 
     def _q_parts(self, q_flat: mx.array):
         B, L, _ = q_flat.shape

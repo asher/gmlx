@@ -429,3 +429,77 @@ def test_a_decode_step_norms_the_query_in_its_projection(monkeypatch):
     for g, w in zip(got, want):
         assert np.isfinite(g).all()
         np.testing.assert_array_equal(g, w)
+
+
+def _pair_spy(monkeypatch):
+    """Counts the calls that take kq's pair op."""
+    kq = pytest.importorskip("mlx_kquant")
+    if not hasattr(kq, "quantized_matmul_rms_norm_pair"):
+        pytest.skip("kq has no quantized_matmul_rms_norm_pair")
+    took = []
+    op, cls = norm_kernels._proj_norm_pair_op()
+
+    def spy(*a):
+        took.append(a[0].size // a[0].shape[-1])
+        return op(*a)
+    monkeypatch.setattr(norm_kernels, "_proj_norm_pair_op",
+                        lambda: (spy, cls))
+    return took
+
+
+@pytest.mark.parametrize("dtype", [mx.bfloat16, mx.float16])
+@pytest.mark.parametrize("k,n,n2", [(4096, 1024, 576), (512, 32, 34)])
+def test_the_query_and_key_rows_in_one_dispatch_give_the_ops_bits(
+        monkeypatch, dtype, k, n, n2):
+    # The deployed q_a and kv_a projections (4096 to 1024 and 576) and a
+    # small pair: one row is one dispatch with the bits of proj_norm and
+    # kv_a's matmul; two rows take the two ops, with the same bits.
+    took = _pair_spy(monkeypatch)
+    proj, proj2 = _kq_proj(k, n), _kq_proj(k, n2, seed=1)
+    norm = _norm(n, dtype, 1e-6)
+    for seed, shape in ((1, (1, 1, k)), (2, (1, 2, k))):
+        x = mx.random.normal(shape, key=mx.random.key(seed)).astype(dtype)
+        got = norm_kernels.proj_norm_pair(proj, norm, proj2, x)
+        want = (norm(proj(x)), proj2(x))
+        mx.eval(got, want)
+        for g, w in zip(got, want):
+            assert g.dtype == w.dtype and g.shape == w.shape
+            assert (_u(g) == _u(w)).all(), shape
+    assert took == [1, 2]
+    x = mx.random.normal((1, 1, k), key=mx.random.key(3)).astype(dtype)
+    one = _kq_kernels(
+        lambda: norm_kernels.proj_norm_pair(proj, norm, proj2, x))
+    assert len(one) == 1, one
+    x = mx.random.normal((1, 2, k), key=mx.random.key(4)).astype(dtype)
+    two = _kq_kernels(
+        lambda: norm_kernels.proj_norm_pair(proj, norm, proj2, x))
+    assert len(two) > 1 and one[0] not in two, two
+
+
+def test_the_query_and_key_pair_takes_the_ops_off_its_terms(monkeypatch):
+    took = _pair_spy(monkeypatch)
+    x = mx.random.normal((1, 1, 512), key=mx.random.key(6))
+
+    def check(proj, proj2, norm=None):
+        norm = norm or _norm(32, mx.bfloat16)
+        xb = x.astype(mx.bfloat16)
+        got = norm_kernels.proj_norm_pair(proj, norm, proj2, xb)
+        want = (norm(proj(xb)), proj2(xb))
+        mx.eval(got, want)
+        for g, w in zip(got, want):
+            np.testing.assert_array_equal(np.array(g.astype(mx.float32)),
+                                          np.array(w.astype(mx.float32)))
+
+    check(_kq_proj(512, 32), _kq_proj(512, 34, seed=1))
+    assert took == [1]
+    took.clear()
+    check(_kq_proj(512, 32), _kq_proj(512, 34, "q4_k", seed=1))
+    check(_kq_proj(512, 32, "q4_k"), _kq_proj(512, 34, seed=1))
+    check(_kq_proj(512, 32), _kq_proj(512, 34, seed=1),
+          _norm(32, mx.float32))
+    monkeypatch.setenv("GMLX_HY4_QKVA_PAIR", "0")
+    check(_kq_proj(512, 32), _kq_proj(512, 34, seed=1))
+    monkeypatch.delenv("GMLX_HY4_QKVA_PAIR")
+    monkeypatch.setenv("GMLX_HY4_QA_NORM_FOLD", "0")
+    check(_kq_proj(512, 32), _kq_proj(512, 34, seed=1))
+    assert took == []
