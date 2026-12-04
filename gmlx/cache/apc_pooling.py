@@ -94,7 +94,13 @@ def install_pooling_apc_support() -> None:
             # satisfies accumulate_windows' invariants as-is.
             out.buf_kv = _copy(c.buf_kv)
             out.buf_gate = _copy(c.buf_gate)
-            out.remainder = c.remainder
+            remainder = c.remainder
+            if (isinstance(remainder, mx.array) and not remainder.ndim
+                    and mx.issubdtype(remainder.dtype, mx.integer)):
+                # Read here, on the enqueueing thread: the disk writer
+                # cannot evaluate an array made on another thread.
+                remainder = int(remainder)
+            out.remainder = remainder
             eval_targets.extend([out.buf_kv, out.buf_gate])
         if c._plen > 0:
             if isinstance(c._pbuf, tuple):

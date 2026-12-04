@@ -377,6 +377,48 @@ def test_a_pool_saves_with_a_remainder_that_is_a_row_count(
             stop()
 
 
+def test_a_clone_reads_a_0d_remainder_on_its_own_thread(tmp_path):
+    """A remainder that is a 0-d integer array, not evaluated yet, is read
+    when the entry is cloned: the disk writer saves the clone on its own
+    thread, where an array made on this one cannot be evaluated."""
+    import threading
+
+    from gmlx._vendor.mlx_vlm import apc
+
+    mx.random.seed(5)
+    src = _pool()
+    src.remainder = mx.array(1) + 1
+    targets: list = []
+    clone = apc._clone_cache_entry_for_apc(
+        src, min_capacity_tokens=None, eval_targets=targets)
+    mx.eval(*targets)
+    assert type(clone.remainder) is int and clone.remainder == 2
+    store = apc.DiskBlockStore(tmp_path, namespace="t")
+    try:
+        snapshot = apc._DiskExactCacheSnapshot(
+            cache_hash=7, token_ids=(1, 2), extra_hash=0,
+            prompt_cache=[clone])
+        path = store.dir / f"exact_{7:032x}{store.SUFFIX}"
+        errors: list = []
+
+        def write():
+            try:
+                store._write_exact_cache_snapshot(path, snapshot)
+            except Exception as e:
+                errors.append(e)
+
+        t = threading.Thread(target=write)
+        t.start()
+        t.join()
+        assert errors == []
+        _, _, caches = store.load_exact_cache(7)
+        assert caches[0].remainder == 2
+    finally:
+        stop = getattr(store, "close", None) or getattr(store, "stop", None)
+        if callable(stop):
+            stop()
+
+
 def test_a_ratio_4_shard_without_the_lookback_flag_loads_as_a_miss(
         tmp_path):
     # A shard written before the flag does not say whether its ratio-4
