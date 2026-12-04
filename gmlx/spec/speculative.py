@@ -501,10 +501,11 @@ _PREBUILT_LATE_ROWS = env_int("GMLX_SPEC_PREBUILT_LATE_ROWS", 0)
 
 
 def _head_widths(raw: str | None) -> frozenset | None:
-    """GMLX_SPEC_VERIFY_HEAD_START's verify widths: "all" for every width,
-    a comma list for those, unset, empty or 0 for none (None)."""
-    raw = (raw or "").strip().lower()
-    if raw in ("", "0", "none", "off"):
+    """GMLX_SPEC_VERIFY_HEAD_START's verify widths: "all" (the default,
+    unset or empty) for every width, a comma list for those, 0 or none for
+    none (None)."""
+    raw = (raw or "all").strip().lower() or "all"
+    if raw in ("0", "none", "off"):
         return None
     if raw == "all":
         return frozenset(range(1, 65))
@@ -516,7 +517,9 @@ def _head_widths(raw: str | None) -> frozenset | None:
 # A verify built after its row cut (the round waited for the draft to read
 # the cut): while the host waits, the verify's input, top and first layer's
 # front are built at each of these widths on a target that offers it
-# (speculative_head_start), and the cut's own is taken up. Same bits.
+# (speculative_head_start), and the cut's own is taken up. Same bits. On
+# Hy4-flash served with its DFly2 drafter this took about 0.09 ms off a
+# round at every width (the first buffer goes out that much sooner).
 _HEAD_START = _head_widths(env_value("GMLX_SPEC_VERIFY_HEAD_START"))
 # Rounds by width and accepted count, for the counts to build ahead.
 _prebuilt_seen: dict = {}

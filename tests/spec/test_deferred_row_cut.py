@@ -235,3 +235,11 @@ def test_without_the_lever_no_head_start_is_built(monkeypatch):
     ref = _engine_reference(lm, prompt, N_GEN)
     assert _engine_walk(lm, _floored(lm), prompt, N_GEN)[:N_GEN] == ref
     assert not calls
+
+
+@pytest.mark.parametrize("raw, want", [
+    (None, frozenset(range(1, 65))), ("", frozenset(range(1, 65))),
+    ("all", frozenset(range(1, 65))), ("2, 6", frozenset({2, 6})),
+    ("0", None), ("none", None), ("off", None)])
+def test_the_head_start_is_on_at_every_width_unless_turned_off(raw, want):
+    assert sp._head_widths(raw) == want
