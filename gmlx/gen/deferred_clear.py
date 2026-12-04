@@ -16,6 +16,8 @@ of the serve step (``GMLX_SPEC_CLEAR_IN_FLIGHT``, gmlx.spec.admission), so
 the step's responses go out first. A prefill in the same step runs it
 before it allocates.
 """
+import threading
+
 import mlx.core as mx
 
 from gmlx.envflags import env_bool
@@ -24,8 +26,10 @@ _ENABLED = None
 _pending = False
 # Clears run or settled, in the process (clears).
 _clears = 0
-# A release clear held for the end of the serve step.
+# A release clear held for the end of the serve step, read and set under
+# _step_lock: worker threads hold and run it.
 _step_end = False
+_step_lock = threading.Lock()
 
 
 def enabled() -> bool:
@@ -86,10 +90,11 @@ def hold_to_step_end() -> bool:
     worker thread: with two engines, whichever step end or prefill comes
     first runs the one clear, which frees every thread's cached buffers."""
     global _step_end
-    if _step_end:
-        return False
-    _step_end = True
-    return True
+    with _step_lock:
+        if _step_end:
+            return False
+        _step_end = True
+        return True
 
 
 def step_end_held() -> bool:
@@ -99,7 +104,8 @@ def step_end_held() -> bool:
 def run_step_end() -> None:
     """Run the clear held for the end of the serve step, if one is."""
     global _step_end
-    if _step_end:
-        _step_end = False
+    with _step_lock:
+        held, _step_end = _step_end, False
+    if held:
         mx.clear_cache()
         settled()
