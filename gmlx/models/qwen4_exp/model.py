@@ -221,8 +221,8 @@ class HyperConnection(nn.Module):
                 # One op with no copies, for the weights of any codec it
                 # reads.
                 if (h.dtype == mx.float32
-                        and self.__dict__.get("_hcmix_wire")
-                        and _hc_mix_narrow()):
+                        and self.norm.weight.dtype == mx.bfloat16
+                        and self._readers_cast() and _hc_mix_narrow()):
                     return _kq_hc_mix()(
                         h, self.norm.weight, down.weight, inject.weight,
                         up.weight, self.norm.eps,
@@ -310,19 +310,24 @@ class HyperConnection(nn.Module):
                     types = {} if codecs == _HC_Q8_MIX else {
                         f"{k}_type": "" if v in _HC_FLOAT_CODEC_NAMES else v
                         for k, v in found.items()}
-                    # A quantized file: the layers that read the mixed
-                    # row cast it to bfloat16 first. A float file, and a
-                    # float16 norm gain, keep the row of float32 streams
-                    # float32.
-                    self.__dict__["_hcmix_wire"] = (
-                        half == mx.bfloat16
-                        and not ({found["down"], found["up"]}
-                                 & _HC_FLOAT_CODEC_NAMES))
             self.__dict__["_hcmix_cache"] = types
         if types is False or not (h_dtype == mx.float32
                                   or h_dtype == self.norm.weight.dtype):
             return None
         return types
+
+    def _readers_cast(self) -> bool:
+        """Whether the readers of this mixer's row cast a float32 row to
+        bfloat16 (``_mixed_row_readers_cast`` on the layer prepare_runtime
+        named). Kept until a module of the model is replaced or wrapped;
+        a mixer outside a prepared layer never narrows."""
+        r = self.__dict__.get("_hcmix_readers")
+        if r is None or r[0] != _VERIFY_EPOCH:
+            owner = self.__dict__.get("_hcmix_owner")
+            r = (_VERIFY_EPOCH,
+                 owner is not None and _mixed_row_readers_cast(*owner))
+            self.__dict__["_hcmix_readers"] = r
+        return r[1]
 
     def _hcfl_ok(self, h_dtype) -> bool:
         """Eligibility of the float-weight fused path: half down, up and
@@ -729,13 +734,13 @@ def _conv_state_in(state: mx.array, dtype) -> mx.array:
     """A conv state in the activation dtype of the call it feeds. Decode
     runs the hc residual float32, and a conv state whose input follows it
     is float32: on the real model the PLE's, and a GDN's where the mixer
-    keeps a float32 mixed row (a float file's, a step wider than the kq
-    mixers take, GMLX_Q4_HC_MIX_NARROW=0). A retire record keeps them. A
-    prefill after its restore would concatenate them into its bf16 rows
-    and run float32 from there on, where the hc prefill kernels decline;
-    the cast keeps it in the dtype a fresh prefill runs. A bf16 call
-    always runs bf16, and a float32 call (decode, a verify block) gets
-    the state the concatenation promoted before."""
+    keeps a float32 mixed row (float GDN projections, a step wider than
+    the kq mixers take, GMLX_Q4_HC_MIX_NARROW=0). A retire record keeps
+    them. A prefill after its restore would concatenate them into its
+    bf16 rows and run float32 from there on, where the hc prefill kernels
+    decline; the cast keeps it in the dtype a fresh prefill runs. A bf16
+    call always runs bf16, and a float32 call (decode, a verify block)
+    gets the state the concatenation promoted before."""
     return state if state.dtype == dtype else state.astype(dtype)
 
 
@@ -1064,13 +1069,14 @@ _kq_hc_mix_narrows = None
 
 
 def _hc_mix_narrow() -> bool:
-    """True when the one-op mixer of a quantized file writes the mixed row
-    of float32 streams in bfloat16 (hc_lowrank_mix ``mixed_dtype``): the
-    quantized projections that read the row cast a float32 one to bfloat16
-    first. Past the sparse boundary the indexer's float projections read
-    the bfloat16 row too, and low bits change. ``GMLX_Q4_HC_MIX_NARROW=0``
-    keeps the float32 row. Records hold the mixer they traced: a flip in
-    a live process needs ``invalidate_verify_compile()``."""
+    """True when a one-op mixer may write the mixed row of float32 streams
+    in bfloat16 (hc_lowrank_mix ``mixed_dtype``). It does where the readers
+    of the row cast a float32 one to bfloat16 first
+    (``_mixed_row_readers_cast``): their operands do not change, and only
+    the indexer's block selection past the sparse boundary does.
+    ``GMLX_Q4_HC_MIX_NARROW=0`` keeps the float32 row. Records hold the
+    mixer they traced: a flip in a live process needs
+    ``invalidate_verify_compile()``."""
     global _kq_hc_mix_narrows
     if _kq_hc_mix_narrows is None:
         ok = False
@@ -1082,6 +1088,32 @@ def _hc_mix_narrow() -> bool:
         return False
     from gmlx.envflags import env_bool
     return env_bool("GMLX_Q4_HC_MIX_NARROW", True)
+
+
+def _mixed_row_readers_cast(layer, which: str) -> bool:
+    """Whether the readers of a layer's mixed row (``which``: "attn" or
+    "ffn") compute a float32 row as bfloat16: a quantized projection (kq
+    quantized_matmul promotes its input) or the fused MoE block (it casts
+    at its entry, and its other forms then read the same row). A float
+    projection reads the row as it is: a GDN's float gate heads, a LoRA
+    wrapper. The indexer's float projections are let through: its scorer
+    reads 16-bit queries and block keys either way, so a bfloat16 row only
+    moves selections near the cut, past the sparse boundary."""
+    from gmlx.upstream.gdn_patches import _kquant_linear_cls
+
+    wire = _kquant_linear_cls()
+
+    def cast(*mods) -> bool:
+        return all(type(m) is wire for m in mods)
+
+    if which == "ffn":
+        act = getattr(layer.mlp, "kq_f32_act", None)
+        return act is not None and act == mx.bfloat16
+    if layer.is_linear:
+        g = layer.linear_attn
+        return cast(g.in_proj_qkv, g.in_proj_z, g.in_proj_b, g.in_proj_a)
+    a = layer.self_attn
+    return cast(a.q_proj, a.k_proj, a.v_proj)
 
 
 # A float weight's codec name for hc_lowrank_mix.
@@ -2438,9 +2470,9 @@ class QSAIndexer(nn.Module):
         kq_ok = kq_shape and x.dtype in half
         # The fused scorer reads 16-bit queries and block keys. Its dtype is
         # the block keys' when they are 16-bit (the cache's), else a 16-bit
-        # layer input's. A float32 layer input (a float file's, where the
-        # mixer does not narrow its row) keeps its query projection, norm
-        # and rope in float32, and only the finished queries narrow.
+        # layer input's. A float32 layer input (float attention
+        # projections, GMLX_Q4_HC_MIX_NARROW=0) keeps its query projection,
+        # norm and rope in float32, and only the finished queries narrow.
         sdt = blocks.dtype if blocks.dtype in half else (
             x.dtype if x.dtype in half else None)
         if (kq_shape and sdt is not None and L <= 8
@@ -4333,6 +4365,10 @@ def prepare_runtime(model) -> dict:
     fused_verify = want and _gp._gdn_fused_verify_kernel is not None
     cat_ba = env_bool("GMLX_GDN_BA_CAT", True)
     for m in model.modules():
+        if isinstance(m, DecoderLayer):
+            # The mixers ask their layer which modules read their rows.
+            m.hc_attn.__dict__["_hcmix_owner"] = (m, "attn")
+            m.hc_ffn.__dict__["_hcmix_owner"] = (m, "ffn")
         if isinstance(m, GatedDeltaNet):
             m._fused_decode = fused
             m._fused_verify = fused_verify

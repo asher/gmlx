@@ -1530,6 +1530,9 @@ def _make_fused_block(base_cls, caps):
         # The children whose projections the fold reads in place of
         # calling them. An adapter install records its slots on the block.
         _kq_lora_gate = ("switch_mlp", "shared_expert")
+        # The dtype the block computes a float32 input in: a mixer may
+        # hand it that row (qwen4_exp _mixed_row_readers_cast).
+        kq_f32_act = _FUSED_MOE_F32_ACT
 
         def _kq_fold_projs(self):
             """The six projections the fold reads, or None when an adapted

@@ -195,13 +195,20 @@ def test_a_quantized_decode_batch_agrees_with_the_three_ops(monkeypatch, rows,
             assert np.abs(g - w).max() <= 1e-5 * np.abs(w).max()
 
 
+def _read_by_casts(m):
+    """Mark a mixer outside a layer as one whose readers all cast a
+    float32 row to bfloat16."""
+    m.__dict__["_hcmix_readers"] = (q4._VERIFY_EPOCH, True)
+    return m
+
+
 @pytest.mark.parametrize("rows", [1, 4, 16])
-def test_a_quantized_mixer_narrows_the_mixed_row_of_float32_streams(
-        monkeypatch, rows):
-    """The row is the float32 row narrowed, and the inject scale is the
-    same. GMLX_Q4_HC_MIX_NARROW=0 keeps the float32 row, and a mixer with
-    float weights or a float16 norm gain never narrows it."""
-    m = _q8_mixer(128, 64)
+def test_a_mixer_narrows_the_mixed_row_of_float32_streams(monkeypatch, rows):
+    """Where every reader casts: the row is the float32 row narrowed, and
+    the inject scale is the same. GMLX_Q4_HC_MIX_NARROW=0 keeps the float32
+    row, and so do a mixer outside a prepared layer and a float16 norm
+    gain."""
+    m = _read_by_casts(_q8_mixer(128, 64))
     if (q4._kq_hc_mix() is None or m._hcmix_types(mx.float32) is None
             or not q4._hc_mix_narrow()):
         pytest.skip("needs the kq one-op mixer with mixed_dtype")
@@ -216,11 +223,9 @@ def test_a_quantized_mixer_narrows_the_mixed_row_of_float32_streams(
     monkeypatch.delenv("GMLX_Q4_HC_MIX_NARROW")
     # bf16 streams (a prefill) keep their dtype either way
     assert m(h.astype(mx.bfloat16))[0].dtype == mx.bfloat16
-    f = _mixer(128, 32, mx.bfloat16, mx.float32)
-    if f._hcmix_types(mx.float32) is not None:
-        assert f(h[:1])[0].dtype == mx.float32
-    # The quantized readers cast a float32 row to bfloat16, never float16.
-    g = _q8_mixer(128, 64)
+    assert _q8_mixer(128, 64)(h)[0].dtype == mx.float32
+    # The readers cast a float32 row to bfloat16, never float16.
+    g = _read_by_casts(_q8_mixer(128, 64))
     g.norm.weight = g.norm.weight.astype(mx.float16)
     assert g._hcmix_types(mx.float32) is not None
     assert g(h)[0].dtype == mx.float32
