@@ -19,7 +19,7 @@ import mlx.core as mx
 sys.path.insert(0, os.path.dirname(__file__))
 import inkling2_tiny as T  # noqa: E402
 from f32_exact import f32_exact  # noqa: E402
-from helpers import _real_apple_gpu  # noqa: E402
+from helpers import _real_apple_gpu, generation_streams_on_cpu  # noqa: E402
 
 L = 40
 IDS = np.random.default_rng(7).integers(2, len(T.tokens()), L).tolist()
@@ -337,10 +337,13 @@ def test_route_counts_name_each_visit_kind(model):
 
 
 @f32_exact
-def test_a_ragged_batch_matches_each_row_alone(model):
+def test_a_ragged_batch_matches_each_row_alone(model, monkeypatch):
     # Left padding shifts the batch rows: the relative distances, the
     # query scale of the full layers and the convolution tails must all
     # ignore it.
+    # Exact fp32 on the CPU, the generators' streams too: a conftest that
+    # imports them before the CPU switch leaves them on the GPU.
+    generation_streams_on_cpu(monkeypatch)
     from gmlx._vendor.mlx_lm.generate import BatchGenerator, generate_step
     from gmlx._vendor.mlx_lm.models.cache import make_prompt_cache
 
