@@ -1044,7 +1044,9 @@ def test_a_held_table_gathers_what_the_file_read_gives(hy_table_gguf,
     shapes.clear()
     attached = install_deferred_tables(model, sources)
     assert attached == [HY_TABLE]
-    assert [s[1:] for s in shapes] == [(HY_DIMS,)]
+    # On the GPU the buffer is not written before the reads fill it.
+    gpu = mx.default_device() == mx.gpu and mx.metal.is_available()
+    assert [s[1:] for s in shapes] == ([] if gpu else [(HY_DIMS,)])
     host = np.array(table.weight, copy=False)
     assert (host.ctypes.data - src.offset) % mmap.PAGESIZE == 0
     assert tpr.install_lines(sources, attached) == [

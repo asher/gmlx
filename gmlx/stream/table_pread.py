@@ -674,6 +674,25 @@ _HOLD_READERS = 16
 _HOLD_CHUNK = 256 << 20
 
 
+_UNFILLED: list = []
+
+
+def _unfilled(rows: int, width: int) -> mx.array:
+    """A uint8 [rows, width] array whose bytes nothing writes first, for
+    reads that fill it. On the GPU a kernel that writes nothing allocates
+    it; zeros would write the whole table once more before the reads."""
+    if mx.default_device() != mx.gpu or not mx.metal.is_available():
+        return mx.zeros((rows, width), dtype=mx.uint8)
+    if not _UNFILLED:
+        _UNFILLED.append(mx.fast.metal_kernel(
+            name="gmlx_table_unfilled", input_names=[],
+            output_names=["out"], source=""))
+    (out,) = _UNFILLED[0](inputs=[], grid=(1, 1, 1), threadgroup=(1, 1, 1),
+                          output_shapes=[(rows, width)],
+                          output_dtypes=[mx.uint8], init_value=None)
+    return out
+
+
 def _read_in_ram(src: TableSource) -> mx.array:
     """``src``'s bytes as one uint8 array [rows, row_bytes], read by
     parallel F_NOCACHE preads straight into the array's buffer. A few
@@ -691,7 +710,7 @@ def _read_in_ram(src: TableSource) -> mx.array:
     cap = max_buffer_bytes()
     if cap is not None and src.nbytes + spare * rb > cap:
         spare = 0
-    buf = mx.zeros((src.rows + spare, rb), dtype=mx.uint8)
+    buf = _unfilled(src.rows + spare, rb)
     mx.eval(buf)
     host = np.array(buf, copy=False).reshape(-1)
     base = host.ctypes.data
