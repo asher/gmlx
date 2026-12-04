@@ -38,11 +38,18 @@ def test_a_fused_qwen35_file_gives_the_split_file_logits(tmp_path, q8):
     np.testing.assert_array_equal(split, fused)
 
 
-def test_the_flash_next_inject_rows_split_off_with_their_codec():
-    # qwen4exp: [hc_attn_down | hc_attn_inject], inject rows = streams.
-    streams, rank, width = 4, 8, 32
-    merged = mx.arange((rank + streams) * width, dtype=mx.uint8).reshape(
-        rank + streams, width)
+@pytest.mark.parametrize("float_inject", [True, False])
+def test_the_qwen4_inject_rows_split_off_as_float32(monkeypatch, float_inject):
+    # qwen4exp: [hc_attn_down | hc_attn_inject], inject rows = streams. The
+    # inject rows load as the float32 values of their wire, the dtype a
+    # split file writes them in; GMLX_Q4_HC_INJECT_F32=0 keeps the wire.
+    import mlx_kquant as kq
+
+    if not float_inject:
+        monkeypatch.setenv("GMLX_Q4_HC_INJECT_F32", "0")
+    streams, rank, width = 4, 8, 64
+    mx.random.seed(3)
+    merged = kq.quantize(mx.random.normal((rank + streams, width)), "q8_0")[0]
     name = "blk.3.hc_attn_down_inject.weight"
     arrays = {name: merged, "blk.3.hc_attn_down_inject.scales": mx.zeros((1,))}
     codec = {name: "q8_0"}
@@ -53,9 +60,18 @@ def test_the_flash_next_inject_rows_split_off_with_their_codec():
     down = arrays["blk.3.hc_attn_down.weight"]
     inject = arrays["blk.3.hc_attn_inject.weight"]
     assert mx.array_equal(down, merged[:rank])
-    assert mx.array_equal(inject, merged[rank:])
-    assert codec == {"blk.3.hc_attn_down.weight": "q8_0",
-                     "blk.3.hc_attn_inject.weight": "q8_0"}
+    if float_inject:
+        values = kq.dequantize(merged, mx.zeros((1,), dtype=mx.uint8), "q8_0",
+                               dtype=mx.float32)
+        assert inject.dtype == mx.float32
+        assert inject.shape == (streams, width)
+        assert mx.array_equal(inject, values[rank:])
+        assert codec == {"blk.3.hc_attn_down.weight": "q8_0"}
+        assert "blk.3.hc_attn_inject.scales" not in arrays
+    else:
+        assert mx.array_equal(inject, merged[rank:])
+        assert codec == {"blk.3.hc_attn_down.weight": "q8_0",
+                         "blk.3.hc_attn_inject.weight": "q8_0"}
     assert shapes == {"blk.3.hc_attn_down.weight": [width, rank],
                       "blk.3.hc_attn_inject.weight": [width, streams]}
     assert name not in arrays and "blk.3.hc_attn_down_inject.scales" not in arrays
