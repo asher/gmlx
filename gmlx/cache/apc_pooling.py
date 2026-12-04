@@ -57,6 +57,8 @@ def install_pooling_apc_support() -> None:
             f"surface lacks a name it claims ({e}); see "
             "gmlx.upstream.claims") from e
 
+    import mlx.core as mx
+
     from gmlx.models.deepseek_v4.cache import DS4BatchPoolingCache, DS4PoolingCache
 
     # The prefix-cache plan (APCCoordinator) marks a stack restorable only
@@ -128,10 +130,15 @@ def install_pooling_apc_support() -> None:
                             "shape": list(a.shape),
                         })
             return ok
+        remainder = c.remainder
+        if remainder is None or isinstance(remainder, mx.array):
+            # The open group's row count is a host int; a cache without one
+            # holds no state a shard can restore.
+            return False
         metadata[f"{prefix}_kind"] = "kq_pooling"
         metadata[f"{prefix}_ratio"] = str(int(c.ratio))
         metadata[f"{prefix}_lookback"] = "1" if c.lookback else "0"
-        metadata[f"{prefix}_remainder"] = str(int(c.remainder))
+        metadata[f"{prefix}_remainder"] = str(int(remainder))
         metadata[f"{prefix}_plen"] = str(int(c._plen))
         metadata[f"{prefix}_qbits"] = str(int(c._qbits or 0))
         metadata[f"{prefix}_qgroup"] = str(int(c._qgroup))
