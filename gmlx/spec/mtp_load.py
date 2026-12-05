@@ -60,7 +60,7 @@ from gmlx.load.native_fp import _strip_weight
 import gmlx.load.arch_table as _arch_table
 from gmlx.load.populate import maybe_populate_for_load
 from gmlx.load.populate import wait_for as wait_for_populate
-from gmlx.load.preflight import preflight
+from gmlx.load.preflight import preflight, widen_eval_tape
 from gmlx.models.qwen35.gdn import prepare_gdn
 from gmlx.models.qwen35.owned import is_owned_language_model
 from gmlx.load.transforms import coalesce_split_experts
@@ -2532,6 +2532,7 @@ def load_mtp_model(
     pf = preflight(gguf_path, arch=arch)
     pf.refuse_decision()
     arch = pf.arch
+    widen_eval_tape(arch)
     loadlog.fact("arch", arch)
     loadlog.fact_file_size(pf.shards)
     _log(f"[arch] {arch}")
