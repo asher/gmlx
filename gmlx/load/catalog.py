@@ -63,6 +63,7 @@ class Drafter:
     bytes: int
     cross_base: bool = False         # trained for another checkpoint than the entry's
     derived_bytes: int = 0           # built at bind beyond the file (drafter_derived_bytes)
+    revision: str = ""               # the commit a pull reads, when pinned; else main
 
 
 @dataclass(frozen=True)
@@ -181,6 +182,7 @@ class Seed:
     mmproj_f16: str | None = None   # the F16 twin of a BF16 ``mmproj``, pulled on M1 and M2
     drafter_repo: str = ""
     drafter_file: str = ""
+    drafter_revision: str = ""        # a commit of drafter_repo: the pull reads it, not main
     cross_base: bool = False
     asr_repo: str = ""
     asr_file: str = ""
@@ -318,8 +320,11 @@ _SEED = (
          "Quick for its size: it reads 3.4B of its 26B weights per token.",
          mmproj="mmproj-BF16.gguf",
          mmproj_f16="mmproj-F16.gguf",
-         drafter_repo="unsloth/Inkling-2-Mini-GGUF",
-         drafter_file="dspark-Inkling-2-Mini-Q8_0.gguf",
+         # The DFlash 2 drafter, pinned to the commit it was measured at.
+         # Discovery pairs it over the DSpark drafter when both are on disk.
+         drafter_repo="maternion/Inkling-2-Mini-DFlash2-GGUF",
+         drafter_file="Inkling-2-Mini-DFlash2-Draft-Q8_0.gguf",
+         drafter_revision="99bde2f1a9da85b636037de946040c4c98623f08",
          params="26B-A3.4B",
          # The experts are NVFP4 in every file from IQ4_XS up; the names
          # describe the other layers. Q4_K_XL keeps those at Q8_0.
@@ -507,7 +512,8 @@ def _build(seed: Seed, facts: dict) -> Model:
         kind, nbytes, *derived = facts.get("drafter") or ("", 0)
         drafter = Drafter(kind=kind, repo=seed.drafter_repo, file=seed.drafter_file,
                           bytes=nbytes, cross_base=seed.cross_base,
-                          derived_bytes=derived[0] if derived else 0)
+                          derived_bytes=derived[0] if derived else 0,
+                          revision=seed.drafter_revision)
     asr = None
     if seed.asr_file:
         asr = Asr(repo=seed.asr_repo, file=seed.asr_file, bytes=facts.get("asr") or 0)
@@ -1208,14 +1214,20 @@ def rung_ref(m: Model, r: Rung) -> str:
     return f"hf:{rung_repo(m, r)}/{r.path}"
 
 
+def drafter_ref(d: Drafter) -> str:
+    """The ``hf:`` ref of a drafter, at its pinned commit when it has one."""
+    return f"hf:{d.repo}/{d.file}" + (f"@{d.revision}" if d.revision else "")
+
+
 class GoneFromRepo(Exception):
     """A file the plan downloads is not in its repo at main any more."""
 
 
 def live_plan(plan: PullPlan, listing) -> PullPlan:
-    """``plan`` with its files as the repos hold them at main now.
-    ``listing(repo)`` gives ``{path: bytes}``, or None when the repo could
-    not be listed, which keeps the recorded files. The quant is found by
+    """``plan`` with its files as the repos hold them at main now, and a
+    pinned drafter as its commit holds it. ``listing(repo)`` gives
+    ``{path: bytes}`` at main, ``listing(repo, revision)`` at a commit, or
+    None when the repo could not be listed, which keeps the recorded files. The quant is found by
     its recorded path, else by the same name split into another number of
     shards, else as the only file set of that quant; sizes come from the
     listing. Raises :class:`GoneFromRepo` when a file is not there."""
@@ -1241,10 +1253,14 @@ def live_plan(plan: PullPlan, listing) -> PullPlan:
             m = replace(m, mmproj_bytes=files[tower])
     d = m.drafter
     if plan.drafter and d is not None:
-        dfiles = files if d.repo == m.repo else listing(d.repo)
+        if d.revision:
+            dfiles = listing(d.repo, d.revision)
+        else:
+            dfiles = files if d.repo == m.repo else listing(d.repo)
         if dfiles is not None:
             if d.file not in dfiles:
-                raise GoneFromRepo(f"{d.repo} has no {d.file} at main now; pass --no-drafter")
+                at = f"at {d.revision[:8]}" if d.revision else "at main now"
+                raise GoneFromRepo(f"{d.repo} has no {d.file} {at}; pass --no-drafter")
             m = replace(m, drafter=replace(d, bytes=dfiles[d.file]))
     a = m.asr
     if a is not None:
@@ -1265,8 +1281,7 @@ def plan_refs(plan: PullPlan) -> list:
     if plan.mmproj and m.mmproj:
         refs.append(f"hf:{m.repo}/{mmproj_file(m)}")
     if plan.drafter and m.drafter is not None:
-        d = m.drafter
-        refs.append(f"hf:{d.repo}/{d.file}")
+        refs.append(drafter_ref(m.drafter))
     if m.asr is not None:
         refs.append(f"hf:{m.asr.repo}/{m.asr.file}")
     return refs
@@ -1310,7 +1325,7 @@ def _plan_items(plan: PullPlan) -> list:
         items.append((f"hf:{m.repo}/{tower}", m.repo, tower, m.mmproj_bytes))
     if plan.drafter and m.drafter is not None:
         d = m.drafter
-        items.append((f"hf:{d.repo}/{d.file}", d.repo, d.file, d.bytes))
+        items.append((drafter_ref(d), d.repo, d.file, d.bytes))
     if m.asr is not None:
         a = m.asr
         items.append((f"hf:{a.repo}/{a.file}", a.repo, a.file, a.bytes))

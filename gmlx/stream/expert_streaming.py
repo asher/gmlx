@@ -842,12 +842,14 @@ def install_expert_streaming(
             tracked_total, "table")
         # The experts stay resident, so this was the last streamed share.
         end_build_credit(getattr(model, "_kq_weights_key", None))
+    streaming = force_stream or over_budget
     if plan.tables:
         from gmlx.stream.table_readahead import attach_table_readahead
 
-        attach_table_readahead(model, gguf_path)
+        # With the experts in memory the page cache has no other reader,
+        # so the whole table may be read into it.
+        attach_table_readahead(model, gguf_path, warm=not streaming)
 
-    streaming = force_stream or over_budget
     # the verdict itself: a CPU-only expert codec marks its modules the way
     # streaming does, so a module scan cannot tell the two apart
     model._kq_streaming = bool(streaming)

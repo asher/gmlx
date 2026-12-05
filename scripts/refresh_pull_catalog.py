@@ -431,7 +431,10 @@ def record_entry(seed: Seed, recorded: dict | None, cache: str | None) -> tuple:
     drafter = None
     native = bool(rungs) and all(r[7] for r in rungs)
     if seed.drafter_file:
-        if seed.drafter_repo == seed.repo:
+        if seed.drafter_revision:
+            d_rev = seed.drafter_revision
+            d_files = listing(seed.drafter_repo, d_rev)
+        elif seed.drafter_repo == seed.repo:
             d_rev, d_files = revision, files
         else:
             d_rev = card(seed.drafter_repo)["sha"]

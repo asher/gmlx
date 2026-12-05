@@ -97,6 +97,54 @@ def test_verify_rollback_matches_prefix_forward(prompt_len):
 
 
 
+def _served_batch(lm, prompts):
+    """Each row prefilled alone, then the rows merged layer by layer, as
+    the server builds a decode batch."""
+    per = []
+    for p in prompts:
+        c = lm.make_cache()
+        lm(p, cache=c)
+        per.append(c)
+    return [per[0][i].merge([c[i] for c in per]) for i in range(len(per[0]))]
+
+
+@pytest.mark.parametrize("accepted", [[2, 0], [0, 3], [1, 1]])
+def test_a_batch_rolls_each_row_back_to_its_own_accept(accepted):
+    """A batch of two rows of different lengths verifies a block of 4 and
+    rolls each row back to its own accept count. Each row then decodes
+    the logits it decodes after the same verify and rollback on its own,
+    and its QSA rows keep their own offsets."""
+    from gmlx.models.qwen4_exp.model import BatchQSAKVCache
+
+    args = _args()
+    lm = Qwen4ExpSpecLM(args)
+    _randomize(lm)
+    vocab = args.vocab_size
+    mx.random.seed(3)
+    prompts = [mx.random.randint(0, vocab, (1, n)) for n in (9, 5)]
+    block = mx.random.randint(0, vocab, (2, 4))
+    nxt = mx.random.randint(0, vocab, (2, 1))
+
+    cache = _served_batch(lm, prompts)
+    _, _, sink = lm.speculative_verify_hidden(block, cache)
+    lm.rollback_speculative_cache(cache, sink, accepted, 4)
+    qsa = [c for c in cache if isinstance(c, BatchQSAKVCache)]
+    assert qsa
+    for c in qsa:
+        assert [r.offset for r in c.rows] == [
+            p.shape[1] + a + 1 for p, a in zip(prompts, accepted)]
+    batch = lm(nxt, cache=cache).logits
+    mx.eval(batch)
+    for r, (p, a) in enumerate(zip(prompts, accepted)):
+        own = lm.make_cache()
+        lm(p, cache=own)
+        _, _, s1 = lm.speculative_verify_hidden(block[r:r + 1], own)
+        lm.rollback_speculative_cache(own, s1, a, 4)
+        ref = lm(nxt[r:r + 1], cache=own).logits
+        mx.eval(ref)
+        assert mx.abs(batch[r:r + 1] - ref).max().item() < 2e-3, r
+
+
 def test_a_preempted_row_verifies_and_rolls_back_on_its_lifted_caches():
     """The owned spec engine's preempt lifts a B=1 row through
     lift_single_cache, each layer by its class's merge: a QSA layer becomes
@@ -210,6 +258,98 @@ def test_drafter_forward_and_seed_cycle(monkeypatch):
     assert drafter._seed_token is not None
 
 
+@pytest.mark.parametrize("accepted", [[2, 0], [0, 3], [1, 1]])
+def test_a_batch_accept_keeps_each_row_as_it_would_alone(monkeypatch, accepted):
+    """The batched accept teacher-forces every row over the longest row and
+    trims the rest: each row's head cache and next seed match the row run
+    alone through the one-row accept."""
+    monkeypatch.setenv("GMLX_Q4_MTP_LADDER", "0")
+    args = _args()
+    target = Qwen4ExpSpecLM(args)
+    _randomize(target, seed=4)
+    prompts = mx.random.randint(0, args.vocab_size, (2, 6))
+    out = target(prompts, cache=target.make_cache(), return_hidden=True)
+    hidden = out.hidden_states[-1]
+    first = mx.argmax(out.logits[:, -1, :], axis=-1).astype(mx.int32)
+    verify_h = mx.random.normal((2, 4, args.hc_count, args.hidden_size))
+
+    class _Wrap(nn.Module):
+        def __init__(self, lm):
+            super().__init__()
+            self.language_model = lm
+
+    def drafter():
+        d = Qwen4ExpMTPDrafter(Qwen4ExpMTPConfig(text=args, block_size=4))
+        _randomize(d, seed=5)
+        d.reset(_Wrap(target))
+        return d
+
+    def kept(draft, r):
+        return [int(t) for t in draft[r, :accepted[r]].tolist()] + [11 + r]
+
+    both = drafter()
+    both.prefill_from_target_hidden(prompts, hidden, first, None, greedy=True)
+    draft = both.draft_block(first, hidden[:, -1:], None, 4, None, greedy=True)
+    assert draft.shape == (2, 3)
+    both.accept_verified_tokens_batch(verify_h, draft, accepted,
+                                      [kept(draft, r) for r in range(2)],
+                                      None, greedy=True)
+    for r in range(2):
+        one = drafter()
+        one.prefill_from_target_hidden(prompts[r:r + 1], hidden[r:r + 1],
+                                       int(first[r].item()), None, greedy=True)
+        d1 = one.draft_block(int(first[r].item()), hidden[r:r + 1, -1:], None,
+                             4, None, greedy=True)
+        assert d1.tolist()[0] == draft.tolist()[r]
+        one.accept_verified_tokens(verify_h[r:r + 1], d1, accepted[r],
+                                   kept(draft, r), None, greedy=True)
+        row = both._cache[0].rows[r]
+        assert row.offset == one._cache[0].offset == 6 + accepted[r] + 1
+        assert int(both._seed_token[r].item()) == int(one._seed_token[0].item())
+        assert mx.allclose(both._seed_hidden[r:r + 1], one._seed_hidden,
+                           atol=2e-3).item()
+
+
+def test_a_joining_row_continues_its_streamed_seed(monkeypatch):
+    """A row that joins a batch with its prompt's head KV streamed at
+    prefill continues that KV with the unstreamed tail: its cache and seed
+    match the whole prompt seeded at once."""
+    monkeypatch.setenv("GMLX_Q4_MTP_LADDER", "0")
+    args = _args()
+    target = Qwen4ExpSpecLM(args)
+    _randomize(target, seed=6)
+    prompts = mx.random.randint(0, args.vocab_size, (2, 8))
+    out = target(prompts, cache=target.make_cache(), return_hidden=True)
+    hidden = out.hidden_states[-1]
+    first = mx.argmax(out.logits[:, -1, :], axis=-1).astype(mx.int32)
+
+    class _Wrap(nn.Module):
+        def __init__(self, lm):
+            super().__init__()
+            self.language_model = lm
+
+    def drafter():
+        d = Qwen4ExpMTPDrafter(Qwen4ExpMTPConfig(text=args, block_size=4))
+        _randomize(d, seed=7)
+        d.reset(_Wrap(target))
+        return d
+
+    whole = drafter()
+    whole.prefill_from_target_hidden(prompts[1:], hidden[1:],
+                                     int(first[1].item()), None, greedy=True)
+    both = drafter()
+    both.prefill_from_target_hidden(prompts[:1], hidden[:1],
+                                    int(first[0].item()), None, greedy=True)
+    kv = both.make_cache()
+    both.seed_chunk(prompts[1:, 1:6], hidden[1:, :5], kv)
+    both.inject_rows(prompts[1:], hidden[1:, 5:], first[1:], None,
+                     greedy=True, seed_kv=kv)
+    assert both._cache[0].rows[1].offset == whole._cache[0].offset == 8
+    assert int(both._seed_token[1].item()) == int(whole._seed_token[0].item())
+    assert mx.allclose(both._seed_hidden[1:], whole._seed_hidden,
+                       atol=2e-3).item()
+
+
 def test_draft_ladder_sets_the_round_length(monkeypatch):
     """The seed's confidence picks the draft count from the ladder, the
     accept cap trims it after a short round, and a shorter round is a
@@ -279,6 +419,18 @@ def test_draft_ladder_sets_the_round_length(monkeypatch):
     assert drafter._cache[0].offset == 6 + 1
     assert drafter._last_round == (1, 0)
     assert drafter._seed_conf is not None
+
+
+def test_a_qwen4_head_takes_the_two_draft_ladder(monkeypatch):
+    from gmlx.models.qwen4_exp import mtp
+
+    monkeypatch.delenv("GMLX_Q4_MTP_LADDER", raising=False)
+    flash = Qwen4ExpMTPDrafter(Qwen4ExpMTPConfig(text=_args()))
+    qwen4 = Qwen4ExpMTPDrafter(
+        Qwen4ExpMTPConfig(text=_args(tokenizer_pre="qwen4")))
+    assert flash._ladder == mtp.draft_ladder() == (
+        (0.9, 5), (0.5, 3), (0.0, 1))
+    assert qwen4._ladder == ((0.5, 2), (0.0, 1))
 
 
 def test_default_block_follows_the_ladder(monkeypatch):
@@ -360,10 +512,50 @@ def test_sidecar_remap_covers_the_fused_drafter_tree():
     assert stats["skipped"] == 0
 
 
-def test_drafter_is_b1_only():
+_DENSE_SIDECAR_TENSORS = tuple(
+    t for t in _SIDECAR_TENSORS if "exps" not in t and "shexp" not in t
+    and t != "ffn_gate_inp") + ("ffn_gate", "ffn_up", "ffn_down")
+
+
+def test_a_dense_head_remap_covers_the_drafter_tree():
+    """A dense Qwen4 head: one SiLU GLU at the head's own width."""
+    from gmlx.load.wire import remap_mtp_arrays
+
+    args = _args(num_experts=0, num_experts_per_tok=0,
+                 intermediate_size=[48] * 4, mtp_intermediate_size=96)
+    n = args.num_hidden_layers
+    arrays = {f"blk.{n}.{t}.weight": mx.zeros((4,))
+              for t in _DENSE_SIDECAR_TENSORS}
+    w, _, stats = remap_mtp_arrays(
+        arrays, {}, "qwen4exp", first_mtp_block=n,
+        n_head=args.num_attention_heads, n_head_kv=args.num_key_value_heads,
+        nextn_map=QWEN4EXP_NEXTN_MAP)
+    drafter = Qwen4ExpMTPDrafter(Qwen4ExpMTPConfig(text=args, fused_eh_proj=True))
+    params = dict(nn.utils.tree_flatten(drafter.parameters()))
+    assert set(w) == set(params)
+    assert stats["skipped"] == 0
+    assert params["layers.0.mlp.up_proj.weight"].shape == (96, args.hidden_size)
+
+
+def test_the_trunk_skips_the_heads_stream_mixer():
+    """The head's own stream mixer loads with the drafter: a strict trunk
+    load of a Qwen4 file skips it rather than failing."""
+    from gmlx.load.remap import RemapDecision, parse_gguf_name
+
+    for leaf in ("norm", "down", "up"):
+        d = parse_gguf_name("qwen4exp", f"blk.40.nextn.hc_head_{leaf}.weight")
+        assert d.kind == RemapDecision.KIND_SKIP, leaf
+
+
+def test_the_drafter_keeps_a_cache_a_row():
+    from gmlx.models.qwen4_exp.model import BatchQSAKVCache, QSAKVCache
+
     args = _args()
     drafter = Qwen4ExpMTPDrafter(Qwen4ExpMTPConfig(text=args))
-    assert len(drafter.make_cache([0])) == 1
+    one = drafter.make_cache([0])
+    assert len(one) == 1 and type(one[0]) is QSAKVCache
+    two = drafter.make_cache([0, 0])
+    assert type(two[0]) is BatchQSAKVCache and len(two[0].rows) == 2
     with pytest.raises(NotImplementedError):
         drafter.make_cache([0, 3])
 

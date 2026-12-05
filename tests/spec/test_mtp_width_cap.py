@@ -386,7 +386,8 @@ def test_a_target_that_rolls_back_one_row_caps_at_1(monkeypatch):
 
 
 # The MTP target classes whose rollback takes the per-row accept list.
-PER_ROW_TARGETS = {"qwen3_5", "qwen3_5_moe", "gemma4_text", "sensenova_loop"}
+PER_ROW_TARGETS = {"qwen3_5", "qwen3_5_moe", "gemma4_text", "sensenova_loop",
+                   "qwen4_exp"}
 
 
 def test_target_classes_declare_a_per_row_rollback():
@@ -408,7 +409,7 @@ def test_target_classes_declare_a_per_row_rollback():
         assert getattr(cls, "ragged_spec_rollback", False) is True, cls
     assert PER_ROW_TARGETS <= MTP_WIRED_MODEL_TYPES
     one_row = MTP_WIRED_MODEL_TYPES - PER_ROW_TARGETS
-    assert one_row == {"deepseek_v4", "hy_v3", "muse_glimmer", "qwen4_exp",
+    assert one_row == {"deepseek_v4", "hy_v3", "muse_glimmer",
                        "glm5_next", "nemotron_h", "ricursive", "hy_v4_flash",
                        "inkling2", "hy_v4"}
     for model_type in sorted(MTP_WIRED_MODEL_TYPES):

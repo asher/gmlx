@@ -3086,10 +3086,16 @@ def _synth_qwen3next(meta, shapes, config: dict) -> None:
 
 # qwen35 / qwen35moe
 
-def _synth_qwen35(meta, shapes, config: dict, arch: str) -> None:
+def _synth_qwen35(meta, shapes, config: dict, arch: str, *,
+                  layer_list: bool = False) -> None:
+    """``layer_list``: the arch reads ``attention.recurrent_layers`` first,
+    so a file with that list needs no interval."""
+    interval = _read_int(meta, f"{arch}.full_attention_interval")
+    if interval is None and layer_list and _read_bool_array(
+            meta, f"{arch}.attention.recurrent_layers"):
+        interval = 4
     config["full_attention_interval"] = _require(
-        _read_int(meta, f"{arch}.full_attention_interval"),
-        arch=arch, gguf_field=f"{arch}.full_attention_interval")
+        interval, arch=arch, gguf_field=f"{arch}.full_attention_interval")
 
     inner = _require(
         _read_int(meta, f"{arch}.ssm.inner_size"),
@@ -4946,7 +4952,8 @@ def _synth_qwen4exp(meta, shapes, config: dict) -> None:
     The three PLE hash constant arrays are UINT64 in the GGUF; the reader
     hands them back as numpy uint64, ``int()`` keeps them exact."""
     arch = "qwen4exp"
-    _synth_qwen35(meta, shapes, config, arch)
+    _synth_qwen35(meta, shapes, config, arch, layer_list=True)
+    config["tokenizer_pre"] = _read_string(meta, "tokenizer.ggml.pre") or ""
 
     n_layer = config["num_hidden_layers"]
     head_dim = config.get("head_dim") or (
@@ -4956,18 +4963,54 @@ def _synth_qwen4exp(meta, shapes, config: dict) -> None:
         config["partial_rotary_factor"] = n_rot / head_dim
     config["mrope_section"] = config["rope_parameters"]["mrope_section"]
 
-    config["num_experts"] = _require(
-        _read_int(meta, f"{arch}.expert_count"),
-        arch=arch, gguf_field=f"{arch}.expert_count")
-    config["num_experts_per_tok"] = _require(
-        _read_int(meta, f"{arch}.expert_used_count"),
-        arch=arch, gguf_field=f"{arch}.expert_used_count")
-    config["moe_intermediate_size"] = _require(
-        _read_int(meta, f"{arch}.expert_feed_forward_length"),
-        arch=arch, gguf_field=f"{arch}.expert_feed_forward_length")
-    config["shared_expert_intermediate_size"] = (
-        _read_int(meta, f"{arch}.expert_shared_feed_forward_length")
-        or config["moe_intermediate_size"])
+    # Linear attention where recurrent_layers says so; the interval
+    # pattern only when the file has no list (llama.cpp's order). One
+    # value covers every layer, as llama.cpp's get_key_or_arr reads it.
+    recurrent = _read_bool_array(meta, f"{arch}.attention.recurrent_layers")
+    if recurrent:
+        if len(recurrent) == 1:
+            recurrent = recurrent * n_layer
+        if len(recurrent) < n_layer:
+            raise ValueError(
+                f"qwen4exp synth: attention.recurrent_layers has "
+                f"{len(recurrent)} entries for {n_layer} layers")
+        config["layer_types"] = [
+            "linear_attention" if recurrent[i] else "full_attention"
+            for i in range(n_layer)]
+
+    # Qwen4 dense models have no experts: one SiLU GLU per layer, its width
+    # per layer when feed_forward_length is an array.
+    n_expert = _read_int(meta, f"{arch}.expert_count") or 0
+    if n_expert == 0:
+        ff = _read_int_array(meta, f"{arch}.feed_forward_length")
+        if ff is None:
+            ff = [_require(
+                _read_int(meta, f"{arch}.feed_forward_length"),
+                arch=arch, gguf_field=f"{arch}.feed_forward_length")]
+        ff = [int(v) for v in ff]
+        if len(ff) == 1:
+            ff = ff * n_layer
+        if len(ff) < n_layer or min(ff[:n_layer]) <= 0:
+            raise ValueError(
+                f"qwen4exp synth: feed_forward_length {ff} does not give "
+                f"each of the {n_layer} dense layers a width")
+        config["num_experts"] = 0
+        config["num_experts_per_tok"] = 0
+        config["intermediate_size"] = ff[:n_layer]
+        # The MTP block past the trunk has its own entry.
+        config["mtp_intermediate_size"] = ff[n_layer] if len(ff) > n_layer \
+            else ff[n_layer - 1]
+    else:
+        config["num_experts"] = n_expert
+        config["num_experts_per_tok"] = _require(
+            _read_int(meta, f"{arch}.expert_used_count"),
+            arch=arch, gguf_field=f"{arch}.expert_used_count")
+        config["moe_intermediate_size"] = _require(
+            _read_int(meta, f"{arch}.expert_feed_forward_length"),
+            arch=arch, gguf_field=f"{arch}.expert_feed_forward_length")
+        config["shared_expert_intermediate_size"] = (
+            _read_int(meta, f"{arch}.expert_shared_feed_forward_length")
+            or config["moe_intermediate_size"])
     config["norm_topk_prob"] = True
 
     config["hc_count"] = _require(

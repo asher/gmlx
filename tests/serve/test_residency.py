@@ -907,36 +907,42 @@ def test_flush_all_closes_resident_apc():
     assert sorted(closed) == ["/m/a.gguf", "/m/b.gguf"]
 
 
-def test_warn_if_batch_unsafe_fires_once_for_gemma2(monkeypatch, caplog, capsys):
+def _arch_gguf(path, arch):
+    from gguf import GGUFWriter
+
+    w = GGUFWriter(str(path), arch)  # sets general.architecture
+    w.add_array("tokenizer.ggml.tokens", [f"tok{i}" for i in range(3000)])
+    w.write_header_to_file()
+    w.write_kv_data_to_file()
+    w.write_tensors_to_file()
+    w.close()
+    return str(path)
+
+
+def test_warn_if_batch_unsafe_fires_once_for_gemma2(monkeypatch, tmp_path, caplog, capsys):
     """gemma2 warns once on load (batched decode is unreliable); a clean arch is
-    silent; a header-read failure is silent. Pure header read - no model, no GPU."""
+    silent; a header-read failure is silent. The arch comes from the header
+    scan: gguf-py's reader, which takes seconds on a large vocabulary, is
+    never opened."""
     import gmlx.serve.residency as residency
 
-    class _Field:
-        def __init__(self, s):
-            self.parts = [s.encode("utf-8")]
-            self.data = [0]
+    qwen3 = _arch_gguf(tmp_path / "qwen3.gguf", "qwen3")
+    gemma2 = _arch_gguf(tmp_path / "gemma2.gguf", "gemma2")
 
-    class _Reader:
-        arch = ""
+    def no_reader(*args, **kwargs):
+        raise AssertionError("gguf.GGUFReader opened for the batch warning")
 
-        def __init__(self, path, mode="r"):
-            self.fields = (
-                {"general.architecture": _Field(_Reader.arch)} if _Reader.arch else {}
-            )
-
-    monkeypatch.setattr("gguf.GGUFReader", _Reader)
+    monkeypatch.setattr("gguf.GGUFReader", no_reader)
     residency._batch_unsafe_warned.clear()
 
     with caplog.at_level("WARNING", logger="gmlx.serve.residency"):
-        # a clean (sdpa) arch never warns
-        _Reader.arch = "qwen3"
-        residency._warn_if_batch_unsafe("/x/qwen3.gguf")
+        # a clean (sdpa) arch never warns, nor does a file that is not there
+        residency._warn_if_batch_unsafe(qwen3)
+        residency._warn_if_batch_unsafe(str(tmp_path / "missing.gguf"))
         assert caplog.text == ""
 
         # gemma2 warns once, naming the arch and the failure mode
-        _Reader.arch = "gemma2"
-        residency._warn_if_batch_unsafe("/x/gemma2.gguf")
+        residency._warn_if_batch_unsafe(gemma2)
         assert "gemma2" in caplog.text
         assert "batched decode is unreliable" in caplog.text
         caplog.clear()
@@ -944,7 +950,7 @@ def test_warn_if_batch_unsafe_fires_once_for_gemma2(monkeypatch, caplog, capsys)
         # the same path again is silent (warn-once) - no log record and no
         # stray print either (a demoted or print-based repeat would still nag)
         capsys.readouterr()
-        residency._warn_if_batch_unsafe("/x/gemma2.gguf")
+        residency._warn_if_batch_unsafe(gemma2)
         assert caplog.text == ""
         out = capsys.readouterr()
         assert out.err == "" and out.out == ""

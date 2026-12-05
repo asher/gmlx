@@ -71,6 +71,7 @@ UNLISTED_PRES = {
     "whitespace": "raw UTF-8 vocab, not byte-level",
     "domyn-edge": "no gmlx architecture uses it",
     "zonos3": "regex set with no gmlx spelling",
+    "raon": "regex set with no gmlx spelling",
 }
 # Table names llama.cpp does not list, with the name whose entry they share.
 ALIASES = {"qwen3": "qwen2", "qwen35moe": "qwen35", "hyv4": "hy_v4"}
@@ -83,6 +84,7 @@ _GROUPS = [
     ("qwen2 qwen3 deepseek-r1-qwen f2llmv2 kormo megrez grok-2 hunyuan "
      "solar-open stablelm2", (QWEN2_PATTERN,), False, None),
     ("qwen35 qwen35moe", (QWEN35_PATTERN,), False, None),
+    ("qwen4", (QWEN35_PATTERN,), True, None),
     ("llama-bpe llama3 llama-v3 falcon3 falcon-h1 midm-2.0 jina-v5-nano lfm2",
      (LLAMA3_PATTERN,), True, True),
     ("dbrx smaug-bpe chatglm-bpe", (LLAMA3_PATTERN,), False, None),
@@ -94,8 +96,9 @@ _GROUPS = [
      (r"\p{N}", GPT2_PATTERN), False, None),
     ("tekken pixtral", (TEKKEN_PATTERN,), True, True),
     ("tekken-num3", (TEKKEN_NUM3_PATTERN,), True, True),
-    ("gpt-4o llama4 kanana2 talkie minimax-m2 inkling2", (O200K_PATTERN,), False,
+    ("gpt-4o llama4 kanana2 talkie minimax-m2", (O200K_PATTERN,), False,
      None),
+    ("inkling2", (O200K_PATTERN,), True, None),
 ]
 
 
@@ -206,7 +209,7 @@ def test_a_missing_add_bos_key_takes_the_entry_default(pre, key,
     assert tok._gguf_add_bos_token is first_is_bos
 
 
-@pytest.mark.parametrize("pre,ids", [("llama-bpe", 1), ("glm4", 1),
+@pytest.mark.parametrize("pre,ids", [("llama-bpe", 1), ("glm4", 1), ("qwen4", 1),
                                      ("tekken", 1), ("qwen2", 3),
                                      ("gpt-2", 3)])
 def test_ignore_merges_emits_a_whole_vocab_word_as_one_id(pre, ids):

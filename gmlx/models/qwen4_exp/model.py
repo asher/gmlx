@@ -38,8 +38,9 @@ import functools
 import importlib
 import math
 import os
+import weakref
 from dataclasses import dataclass, field
-from typing import Any, List, Optional
+from typing import Any, List, Optional, Union
 
 import mlx.core as mx
 import mlx.nn as nn
@@ -95,6 +96,11 @@ class ModelArgs(BaseModelArgs):
     max_position_embeddings: int = 262144
     num_experts: int = 512
     num_experts_per_tok: int = 10
+    # Dense FFN width when num_experts is 0 (Qwen4 dense): one per layer.
+    intermediate_size: Optional[Union[int, List[int]]] = None
+    mtp_intermediate_size: Optional[int] = None
+    # The GGUF's tokenizer.ggml.pre; "qwen4" marks a Qwen4 file.
+    tokenizer_pre: str = ""
     moe_intermediate_size: int = 640
     shared_expert_intermediate_size: int = 640
     norm_topk_prob: bool = True
@@ -131,6 +137,19 @@ class ModelArgs(BaseModelArgs):
             ]
         if self.compress_ratios is None:
             self.compress_ratios = [0] * self.num_hidden_layers
+        if self.num_experts == 0:
+            ff = self.intermediate_size
+            if not ff:
+                raise ValueError("qwen4_exp: a model with no experts needs "
+                                 "intermediate_size for its dense FFN")
+            if isinstance(ff, int):
+                ff = [ff] * self.num_hidden_layers
+            self.intermediate_size = [int(v) for v in ff]
+
+    def ffn_width(self, layer_idx: int) -> int:
+        """The dense FFN width of ``layer_idx`` (a model with no experts)."""
+        ff = self.intermediate_size
+        return ff[layer_idx] if isinstance(ff, list) else int(ff)
 
 
 # Norms
@@ -195,11 +214,20 @@ class HyperConnection(nn.Module):
                  and (inject is None or "weight" in inject))
         # The kernels have no backward: training takes the ops.
         kern = not self.training
-        if kern and B * T <= 8 and plain:
+        # A decode batch keeps the one op up to 16 rows: at 9 to 16 it is
+        # faster than the prefill kernels below.
+        if kern and plain and (B * T <= 8 or (T == 1 and B <= 16)):
             types = self._hcmix_types(h.dtype)
             if types is not None:
                 # One op with no copies, for the weights of any codec it
                 # reads.
+                if (h.dtype == mx.float32
+                        and self.norm.weight.dtype == mx.bfloat16
+                        and self._readers_cast() and _hc_mix_narrow()):
+                    return _kq_hc_mix()(
+                        h, self.norm.weight, down.weight, inject.weight,
+                        up.weight, self.norm.eps,
+                        mixed_dtype=self.norm.weight.dtype, **types)
                 return _kq_hc_mix()(h, self.norm.weight, down.weight,
                                     inject.weight, up.weight, self.norm.eps,
                                     **types)
@@ -288,6 +316,27 @@ class HyperConnection(nn.Module):
                                   or h_dtype == self.norm.weight.dtype):
             return None
         return types
+
+    def _readers_cast(self) -> bool:
+        """Whether the readers of this mixer's row cast a float32 row to
+        bfloat16 (``_mixed_row_readers_cast`` on the layer prepare_runtime
+        named). Kept until a module of the model is replaced or wrapped;
+        a mixer outside a prepared layer never narrows."""
+        r = self.__dict__.get("_hcmix_readers")
+        if r is None or r[0] != _VERIFY_EPOCH:
+            layer, which = self.__dict__.get("_hcmix_owner", (None, ""))
+            layer = layer() if layer is not None else None
+            r = (_VERIFY_EPOCH,
+                 layer is not None and _mixed_row_readers_cast(layer, which))
+            self.__dict__["_hcmix_readers"] = r
+        return r[1]
+
+    def narrowed(self, h: mx.array, mixed: mx.array) -> bool:
+        """Whether ``mixed`` is this mixer's row for the float32 streams
+        ``h`` written in bfloat16. Only the one op writes such a row: the
+        ops and the older kernels keep a float32 one."""
+        return (h.dtype == mx.float32 and mixed.dtype == mx.bfloat16
+                and self._hcmix_types(h.dtype) is not None)
 
     def _hcfl_ok(self, h_dtype) -> bool:
         """Eligibility of the float-weight fused path: half down, up and
@@ -693,15 +742,21 @@ def _hc_combine(h: mx.array, out: mx.array, inject: mx.array,
 def _conv_state_in(state: mx.array, dtype) -> mx.array:
     """A conv state in the activation dtype of the call it feeds. Decode
     runs the hc residual float32, and a conv state whose input follows it
-    is float32: on the real model the PLE's, and a GDN's after a step
-    wider than the hc kernel's 8 rows (the kq low-rank mixer emits bf16
-    up to that, the eager hc path float32). A retire record keeps them. A
-    prefill after its restore would concatenate them into its bf16 rows
-    and run float32 from there on, where the hc prefill kernels decline;
-    the cast keeps it in the dtype a fresh prefill runs. A bf16 call
-    always runs bf16, and a float32 call (decode, a verify block) gets
-    the state the concatenation promoted before."""
+    is float32: on the real model the PLE's, and a GDN's after a forward
+    its op chain ran (2 to 8 rows with no verify sink, a step wider than
+    the kq mixers take). A retire record keeps them. A prefill after its
+    restore would concatenate them into its bf16 rows and run float32
+    from there on, where the hc prefill kernels decline; the cast keeps
+    it in the dtype a fresh prefill runs. A bf16 call always runs bf16,
+    and a float32 call (decode, a verify block) gets the state the
+    concatenation promoted before."""
     return state if state.dtype == dtype else state.astype(dtype)
+
+
+def _gdn_stream(layer, h: mx.array, mixed: mx.array):
+    """The ``stream_dtype`` of a GDN call on ``mixed``, the row
+    ``layer.hc_attn`` made of ``h``."""
+    return h.dtype if layer.hc_attn.narrowed(h, mixed) else None
 
 
 class GatedDeltaNet(nn.Module):
@@ -837,10 +892,13 @@ class GatedDeltaNet(nn.Module):
         return self.in_proj_b(inputs), self.in_proj_a(inputs), None
 
     def __call__(self, inputs: mx.array, mask: Optional[mx.array] = None,
-                 cache=None, gdn_sink=None) -> mx.array:
+                 cache=None, gdn_sink=None, stream_dtype=None) -> mx.array:
         """``gdn_sink`` (a list) marks the MTP verify forward: every call
         appends the record ``rollback_verify_sink`` needs to rewind this
-        layer's cache to a shorter accepted prefix."""
+        layer's cache to a shorter accepted prefix. ``stream_dtype``: the
+        residual streams' dtype where the mixer narrowed ``inputs`` from
+        it (``_gdn_stream``); the op chain keeps its conv state in it, as
+        it did on the row before the narrowing."""
         B, S, _ = inputs.shape
         if self._fused_decode_ok(B, S, mask, cache):
             import gmlx.upstream.gdn_patches as _gp
@@ -880,9 +938,10 @@ class GatedDeltaNet(nn.Module):
             conv_state = cache[0]
             if conv_state.shape[0] != B:
                 conv_state = None
+        state_dtype = stream_dtype or inputs.dtype
         if conv_state is None:
-            conv_state = mx.zeros((B, n_keep, self.conv_dim), dtype=inputs.dtype)
-        conv_state = _conv_state_in(conv_state, inputs.dtype)
+            conv_state = mx.zeros((B, n_keep, self.conv_dim), dtype=state_dtype)
+        conv_state = _conv_state_in(conv_state, state_dtype)
 
         if mask is not None:
             if mask.shape[0] != B:
@@ -924,6 +983,7 @@ class GatedDeltaNet(nn.Module):
                 "kind": "gdn", "layer": self, "cache": cache, "pre": pre,
                 "inputs": inputs, "mask": mask, "conv_input": conv_input,
                 "inter": None, "K": self.conv_kernel_size,
+                "stream_dtype": stream_dtype,
             })
         conv_out = nn.silu(self.conv1d(conv_input))
 
@@ -1025,6 +1085,59 @@ def _kq_hc_mix():
     return _kq_hc_mix_fn
 
 
+_kq_hc_mix_narrows = None
+
+
+def _hc_mix_narrow() -> bool:
+    """True when a one-op mixer may write the mixed row of float32 streams
+    in bfloat16 (hc_lowrank_mix ``mixed_dtype``). It does where the readers
+    of the row cast a float32 one to bfloat16 first
+    (``_mixed_row_readers_cast``): their operands do not change. The
+    indexer's are let through, so past the sparse boundary a few selected
+    blocks differ.
+    ``GMLX_Q4_HC_MIX_NARROW=0`` keeps the float32 row. Records hold the
+    mixer they traced: a flip in a live process needs
+    ``invalidate_verify_compile()``."""
+    global _kq_hc_mix_narrows
+    if _kq_hc_mix_narrows is None:
+        ok = False
+        if _kq_hc_mix() is not None:
+            import mlx_kquant as _kq
+            ok = "mixed_dtype" in (_kq.hc_lowrank_mix.__doc__ or "")
+        _kq_hc_mix_narrows = ok
+    if not _kq_hc_mix_narrows:
+        return False
+    from gmlx.envflags import env_bool
+    return env_bool("GMLX_Q4_HC_MIX_NARROW", True)
+
+
+def _mixed_row_readers_cast(layer, which: str) -> bool:
+    """Whether the readers of a layer's mixed row (``which``: "attn" or
+    "ffn") compute a float32 row as bfloat16: a quantized projection (kq
+    quantized_matmul promotes its input) or the fused MoE block (it casts
+    at its entry, and its other forms then read the same row). A float
+    projection reads the row as it is: a GDN's float gate heads, a LoRA
+    wrapper. The indexer's float projections are let through: its scorer
+    reads 16-bit queries and block keys either way, so a bfloat16 row only
+    moves selections near the cut, past the sparse boundary. A GDN's op
+    chain keeps its conv state in the stream dtype (``_gdn_stream``)."""
+    from gmlx.upstream.gdn_patches import _kquant_linear_cls
+
+    wire = _kquant_linear_cls()
+
+    def cast(*mods) -> bool:
+        return all(type(m) is wire for m in mods)
+
+    if which == "ffn":
+        act = getattr(layer.mlp, "kq_f32_act", None)
+        return act is not None and act == mx.bfloat16
+    if layer.is_linear:
+        g = layer.linear_attn
+        return cast(g.in_proj_qkv, g.in_proj_z, g.in_proj_b, g.in_proj_a)
+    a = layer.self_attn
+    return cast(a.q_proj, a.k_proj, a.v_proj)
+
+
 # A float weight's codec name for hc_lowrank_mix.
 _HC_FLOAT_CODECS = {mx.float32: "f32", mx.float16: "f16", mx.bfloat16: "bf16"}
 _HC_FLOAT_CODEC_NAMES = frozenset(_HC_FLOAT_CODECS.values())
@@ -1123,6 +1236,15 @@ def _kq_paged_rows():
 
 
 _kq_nax_ok = None
+
+
+def _qsa_rows_decode() -> bool:
+    """True when a one-row call past the sparse boundary reads K and V in
+    place through the kq paged-rows kernel. ``GMLX_Q4_QSA_ROWS_DECODE=0``
+    keeps the paged decode kernel, over a gather of the selected rows when
+    the cache has rows in its tail."""
+    from gmlx.envflags import env_bool
+    return env_bool("GMLX_Q4_QSA_ROWS_DECODE", True)
 
 
 def _kq_rows_prefill() -> bool:
@@ -1875,15 +1997,30 @@ class QSAKVCache(KVCache):
             self._vb = self._write(self._vb, prev, values)
             self._ib = self._write(self._ib, prev, ik)
         self.offset = prev + n
-        if pos is not None:
-            if self.pos is None or prev + n > self.pos.shape[2]:
-                # Rows past prev are stale after a verify rollback.
-                head = None if self.pos is None else self.pos[:, :, :prev]
-                width = self._cap_for(prev + n) - (0 if head is None else prev)
-                newp = mx.zeros((3, B, width), mx.int32)
-                self.pos = (newp if head is None else
-                            mx.concatenate([head, newp], axis=2))
-            self.pos[:, :, prev:prev + n] = pos.astype(mx.int32)
+        if pos is None and self.pos is None:
+            return tail
+        # Once positions exist they cover every row: a text-only prefill
+        # or suffix (pos=None) after a restore must not leave pos behind
+        # offset, or the next positioned write slices nothing. A row
+        # written without positions was roped at its index on every axis.
+        if pos is None:
+            pos = mx.broadcast_to(
+                mx.arange(prev, prev + n, dtype=mx.int32)[None, None],
+                (3, B, n))
+        if self.pos is None or prev + n > self.pos.shape[2]:
+            # Rows past prev are stale after a verify rollback.
+            # A restore can hand back pos narrower than offset (an entry
+            # stored before this fix): the missing rows were text rows.
+            have = 0 if self.pos is None else min(prev, self.pos.shape[2])
+            parts = [] if self.pos is None else [self.pos[:, :, :have]]
+            if have < prev:
+                parts.append(mx.broadcast_to(
+                    mx.arange(have, prev, dtype=mx.int32)[None, None],
+                    (3, B, prev - have)))
+            width = self._cap_for(prev + n) - prev
+            parts.append(mx.zeros((3, B, width), mx.int32))
+            self.pos = mx.concatenate(parts, axis=2)
+        self.pos[:, :, prev:prev + n] = pos.astype(mx.int32)
         return tail
 
     def update_and_fetch_qsa(self, keys, values, ik, pos=None):
@@ -2148,12 +2285,20 @@ class BatchQSAKVCache(_BaseCache):
         return True
 
     def trim(self, n):
-        """Every row by the same ``n`` (no batched path rolls rows back by
-        different counts)."""
+        """Every row by the same ``n``."""
         n = min([n] + [r.offset for r in self.rows])
         for r in self.rows:
             r.trim(n)
         return n
+
+    def trim_rows(self, counts):
+        """Each row by its own count, as a batched MTP rollback trims rows
+        that kept different numbers of drafts. Returns the counts
+        trimmed."""
+        if len(counts) != len(self.rows):
+            raise ValueError(
+                f"trim_rows: {len(counts)} counts for {len(self.rows)} rows")
+        return [r.trim(int(n)) for r, n in zip(self.rows, counts)]
 
     def make_mask(self, N, return_array=False, window_size=None, **kwargs):
         # Each row's attention builds its own mask.
@@ -2370,7 +2515,8 @@ class QSAIndexer(nn.Module):
         kq_ok = kq_shape and x.dtype in half
         # The fused scorer reads 16-bit queries and block keys. Its dtype is
         # the block keys' when they are 16-bit (the cache's), else a 16-bit
-        # layer input's. A float32 layer input keeps its query projection,
+        # layer input's. A float32 layer input (float attention
+        # projections, GMLX_Q4_HC_MIX_NARROW=0) keeps its query projection,
         # norm and rope in float32, and only the finished queries narrow.
         sdt = blocks.dtype if blocks.dtype in half else (
             x.dtype if x.dtype in half else None)
@@ -2526,11 +2672,12 @@ class Attention(nn.Module):
 
     def _rows_kernel(self, q, k, v, cache, seg, L):
         """The kq paged-rows sdpa when it serves this block, else None: a
-        verify-width block or a prefill chunk (_kq_rows_prefill), a page
-        size and head grouping the kernel is built for, and q, K and V in
-        one 16-bit float dtype."""
+        verify-width block, one row (_qsa_rows_decode) or a prefill chunk
+        (_kq_rows_prefill), a page size and head grouping the kernel is
+        built for, and q, K and V in one 16-bit float dtype."""
         H, Hkv, D = self.num_attention_heads, self.num_key_value_heads, self.head_dim
-        if not ((2 <= L <= 16 or (L > 16 and _kq_rows_prefill()))
+        lo = 1 if _qsa_rows_decode() else 2
+        if not ((lo <= L <= 16 or (L > 16 and _kq_rows_prefill()))
                 and self.ratio in _KQ_ROWS_PAGES.get(D, ())
                 and H % Hkv == 0 and H // Hkv <= 16
                 and q.dtype in (mx.bfloat16, mx.float16)):
@@ -2545,9 +2692,10 @@ class Attention(nn.Module):
 
     def _rows_attention(self, q, k, v, cache, seg, sel, complete, offset, L,
                         rows):
-        """Verify block: each query walks its own selected blocks and its
-        own tail block as pages, in one dispatch, with K and V read in place
-        (the cache base and its tail when ``seg``). No per-query K/V copy."""
+        """Decode row or verify block: each query walks its own selected
+        blocks and its own tail block as pages, in one dispatch, with K and
+        V read in place (the cache base and its tail when ``seg``). No
+        per-query K/V copy."""
         B = q.shape[0]
         # Each query's own tail block, ends // ratio, is the page the kernel
         # adds to its list.
@@ -2638,7 +2786,8 @@ class Attention(nn.Module):
 
     def _segmented_attention(self, q, cache, sel, complete, offset, L,
                              key_len, paged):
-        """Decode / verify over a cache with rows in its tail: gather the
+        """Decode / verify over a cache with rows in its tail, where the
+        paged-rows kernel does not serve it (_rows_kernel): gather the
         selected rows from both segments in one dispatch, then attend over
         the compact copy. At L=1 the paged kernel walks it as consecutive
         pages, the same rows in the same order as ``_paged_attention``."""
@@ -2906,6 +3055,9 @@ class SparseMoeBlock(nn.Module):
     # (64 gathered rows) stops at 6 with top_k 10; a speculative verify of
     # 7 to 16 rows is faster fused than as prefill gathers.
     kq_block_rows = max(0, env_int("GMLX_Q4_MOE_BLOCK_ROWS", 16))
+    # The fused block's router is one kq op at every width it runs
+    # (modules._router_topk).
+    kq_router_mm = True
 
     def __init__(self, args: ModelArgs):
         super().__init__()
@@ -3532,7 +3684,8 @@ def _fused_gdn_verify(layer, h, c, gdn_sink):
         kern = not layer.training
         mixed, inject = layer.hc_attn(h)
         out = _hc_combine(h, layer.linear_attn(
-            mixed, mask=None, cache=c, gdn_sink=sink), inject, kern=kern)
+            mixed, mask=None, cache=c, gdn_sink=sink,
+            stream_dtype=_gdn_stream(layer, h, mixed)), inject, kern=kern)
         mixed, inject = layer.hc_ffn(out)
         out = _hc_combine(out, layer.mlp(mixed), inject, kern=kern)
         gdn_sink.extend(sink)
@@ -3691,10 +3844,11 @@ def _fused_ple_verify(layer, ple, h, emb, cache):
 
 
 def _whole_key(h_shape, h_dtype, c, L: int) -> tuple:
-    # one row: its tail rows are a shape of the gather
+    # one row: its core follows the decode lever, and where it gathers,
+    # its tail rows are a shape of the gather
     return ("whole", h_shape, h_dtype, c._kb.shape, c._kb.dtype,
             c._vb.shape, c._ib.shape, c._nbb,
-            (c.offset + 1) % c.ratio if L == 1 else 0)
+            ((c.offset + 1) % c.ratio, _qsa_rows_decode()) if L == 1 else 0)
 
 
 def _whole_d_key(h_shape, h_dtype, c, cap: int) -> tuple:
@@ -4257,6 +4411,10 @@ def prepare_runtime(model) -> dict:
     fused_verify = want and _gp._gdn_fused_verify_kernel is not None
     cat_ba = env_bool("GMLX_GDN_BA_CAT", True)
     for m in model.modules():
+        if isinstance(m, DecoderLayer):
+            # The mixers ask their layer which modules read their rows.
+            m.hc_attn.__dict__["_hcmix_owner"] = (weakref.ref(m), "attn")
+            m.hc_ffn.__dict__["_hcmix_owner"] = (weakref.ref(m), "ffn")
         if isinstance(m, GatedDeltaNet):
             m._fused_decode = fused
             m._fused_verify = fused_verify
@@ -4268,9 +4426,40 @@ def prepare_runtime(model) -> dict:
     return counts
 
 
-def rollback_verify_sink(sink, n: int) -> None:
+def _row_window(x: mx.array, starts, width: int) -> mx.array:
+    """``x[r, starts[r]:starts[r] + width]`` for each row ``r`` of a
+    ``[B, S, ...]`` array."""
+    B = x.shape[0]
+    pos = (mx.array(starts, dtype=mx.int32)[:, None]
+           + mx.arange(width, dtype=mx.int32)[None])
+    pos = mx.broadcast_to(pos.reshape(B, width, *([1] * (x.ndim - 2))),
+                          (B, width, *x.shape[2:]))
+    return mx.contiguous(mx.take_along_axis(x, pos, axis=1))
+
+
+def _rerun_gdn_rows(e, n) -> None:
+    """The unfused GDN rollback of a batch whose rows kept different
+    prefixes: each row re-runs its own prefix from its pre-verify state."""
+    cache, layer, x, mask = e["cache"], e["layer"], e["inputs"], e["mask"]
+    pre_conv, pre_state = e["pre"]
+    convs, states = [], []
+    for r, nr in enumerate(n):
+        c = ArraysCache(size=2)
+        c[0] = None if pre_conv is None else pre_conv[r:r + 1]
+        c[1] = None if pre_state is None else pre_state[r:r + 1]
+        m = mask[r:r + 1, :nr] if isinstance(mask, mx.array) else mask
+        layer(x[r:r + 1, :nr], mask=m, cache=c,
+              stream_dtype=e.get("stream_dtype"))
+        convs.append(c[0])
+        states.append(c[1])
+    cache[0] = mx.concatenate(convs, axis=0)
+    cache[1] = mx.concatenate(states, axis=0)
+
+
+def rollback_verify_sink(sink, n) -> None:
     """Rewind the recurrent caches after an MTP verify forward over ``S``
     positions to the state after its first ``n`` (the accepted prefix).
+    ``n`` is an int for every row or one count per row.
 
     GDN: after the one-kernel verify the cache is left as the block's start
     plus a replay of its first ``n`` records and conv rows, which the next
@@ -4280,6 +4469,11 @@ def rollback_verify_sink(sink, n: int) -> None:
     layer is re-run over the prefix from its pre-verify state. PLE: both the token history and the conv state are
     windows of recorded arrays. KV caches are trimmed by the caller.
     """
+    if not isinstance(n, int):
+        n = [int(x) for x in n]
+        if len(set(n)) == 1:
+            n = n[0]
+    rows = not isinstance(n, int)
     for e in sink:
         cache = e["cache"]
         if cache is None:
@@ -4294,15 +4488,37 @@ def rollback_verify_sink(sink, n: int) -> None:
                 _gp.set_gdn_conv(cache, conv.base, conv.rows, n)
                 continue
             if e["inter"] is not None:
+                if rows:
+                    # The intermediates cover positions 0 .. S-2; a row that
+                    # kept all S keeps the state the verify left.
+                    S = e["inter"].shape[1] + 1
+                    cache[0] = _row_window(e["conv_input"], n, K - 1)
+                    inter = _row_window(
+                        e["inter"], [min(x, S - 1) - 1 for x in n], 1)[:, 0]
+                    whole = mx.array([x >= S for x in n]).reshape(
+                        -1, *([1] * (inter.ndim - 1)))
+                    cache[1] = mx.where(whole, cache[1].astype(inter.dtype),
+                                        inter)
+                    continue
                 cache[0] = mx.contiguous(e["conv_input"][:, n:n + K - 1, :])
                 cache[1] = mx.contiguous(e["inter"][:, n - 1])
+                continue
+            if rows:
+                _rerun_gdn_rows(e, n)
                 continue
             cache[0], cache[1] = e["pre"]
             mask = e["mask"]
             if isinstance(mask, mx.array):
                 mask = mask[:, :n]
-            e["layer"](e["inputs"][:, :n], mask=mask, cache=cache)
+            e["layer"](e["inputs"][:, :n], mask=mask, cache=cache,
+                       stream_dtype=e.get("stream_dtype"))
         elif e["kind"] == "ple":
+            if rows:
+                hist = mx.concatenate(
+                    [e["prev"], e["ids"].astype(mx.int64)], axis=1)
+                cache[3] = _row_window(hist, n, e["ctx"])
+                cache[2] = _row_window(e["conv_input"], n, e["L"])
+                continue
             hist = mx.concatenate([e["prev"], e["ids"][:, :n].astype(mx.int64)],
                                   axis=1)
             cache[3] = mx.contiguous(hist[:, -e["ctx"]:])
@@ -4326,7 +4542,10 @@ class DecoderLayer(nn.Module):
             self.linear_attn = GatedDeltaNet(args)
         else:
             self.self_attn = Attention(args, layer_idx)
-        self.mlp = SparseMoeBlock(args)
+        if args.num_experts > 0:
+            self.mlp = SparseMoeBlock(args)
+        else:
+            self.mlp = MLP(args.hidden_size, args.ffn_width(layer_idx))
         if layer_idx in args.ple_layer_ids:
             self.ple = PLELayer(args)
 
@@ -4348,7 +4567,9 @@ class DecoderLayer(nn.Module):
         if prof:
             t0 = _prof_mark("hc", li, (mixed, inject), t0)
         if self.is_linear:
-            out = self.linear_attn(mixed, mask=mask, cache=cache, gdn_sink=gdn_sink)
+            out = self.linear_attn(
+                mixed, mask=mask, cache=cache, gdn_sink=gdn_sink,
+                stream_dtype=_gdn_stream(self, h, mixed))
         else:
             out = self.self_attn(mixed, mask=mask, cache=cache,
                                  positions=positions)
@@ -4470,7 +4691,8 @@ class Qwen4ExpModel(nn.Module):
                     kern = not layer.training
                     mixed, inject = layer.hc_attn(hp)
                     out = _hc_combine(hp, layer.linear_attn(
-                        mixed, mask=None, cache=c, gdn_sink=gdn_sink),
+                        mixed, mask=None, cache=c, gdn_sink=gdn_sink,
+                        stream_dtype=_gdn_stream(layer, hp, mixed)),
                         inject, kern=kern)
                     mixed, inject = layer.hc_ffn(out)
                     out = _hc_combine(out, layer.mlp(mixed), inject,
@@ -4507,8 +4729,9 @@ class Qwen4ExpModel(nn.Module):
                         # The PLE block has run: the rest of the layer.
                         mixed, inject = layer.hc_attn(hp)
                         out = _hc_combine(hp, layer.linear_attn(
-                            mixed, mask=None, cache=c), inject,
-                            kern=not layer.training)
+                            mixed, mask=None, cache=c,
+                            stream_dtype=_gdn_stream(layer, hp, mixed)),
+                            inject, kern=not layer.training)
                         mixed, inject = layer.hc_ffn(out)
                         out = _hc_combine(out, layer.mlp(mixed), inject,
                                           kern=not layer.training)

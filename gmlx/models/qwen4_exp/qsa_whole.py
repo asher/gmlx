@@ -315,7 +315,7 @@ def graph(layer, h, cache, p, vals):
     qi = queries_p(idx, mixed, p, sdt)
     if L == 1:
         core = _one_row(attn, idx, q, qi, blocks.astype(sdt), bt.astype(sdt),
-                        cache, kt, vt, p, off, sdt)
+                        cache, kt, vt, p, off, bl, sdt)
     else:
         w = M._kq_score_weights(B, L, idx.n_heads, D, sdt)
         s16 = kq.dsa_indexer_score_decode(
@@ -349,10 +349,13 @@ def _steps(L: int) -> mx.array:
 
 
 def _one_row_ok(attn, q, cache) -> bool:
-    """The plain branch of one row is the paged decode kernel over a
-    two-segment gather (Attention._segmented_attention)."""
+    """The plain branch of one row is the paged-rows kernel over the two
+    segments in place (Attention._rows_attention), or the paged decode
+    kernel over a two-segment gather (Attention._segmented_attention)."""
     from . import model as M
 
+    if attn._rows_kernel(q, None, None, cache, True, 1) is not None:
+        return True
     kb, vb, kt, vt = cache._kb, cache._vb, cache._kt, cache._vt
     return (attn.ratio == 4 and attn.head_dim == 256
             and q.dtype in (mx.bfloat16, mx.float16)
@@ -369,7 +372,7 @@ def _arange(n: int, add: int = 0) -> mx.array:
     return a
 
 
-def _one_row(attn, idx, q, qi, blocks, bt, cache, kt, vt, p, off, sdt):
+def _one_row(attn, idx, q, qi, blocks, bt, cache, kt, vt, p, off, bl, sdt):
     """Selection and attention of a one-row call. The scorer shows every
     key row to a single query, so it runs on the query twice with its
     offset one lower: row 1 of that call sees the blocks the single query
@@ -386,6 +389,13 @@ def _one_row(attn, idx, q, qi, blocks, bt, cache, kt, vt, p, off, sdt):
         mx.concatenate([qi, qi], axis=2), blocks, w, off - 1, r,
         keys_tail=bt, params=p, q_offset_slot=P_QOFF)[:, :, 1:2]
     sel = M._kq_topk()(s16, idx.block_topk, True)[:, 0].view(mx.int32)
+    in_place = attn._rows_kernel(q, None, None, cache, True, 1)
+    if in_place is not None:
+        ends = mx.broadcast_to(
+            (p[P_OFFSET:P_OFFSET + 1] + _steps(1))[None], (B, 1))
+        return in_place(
+            q, cache._kb, cache._vb, attn.scale, sel, ends, kt, vt, bl,
+            page_rows=r, tail_page=True, params=p, base_len_slot=P_BASE)
     rows = (sel[:, 0, :, None] * r + _arange(r)).reshape(B, -1)
     rem = (off + 1) % r
     if rem:

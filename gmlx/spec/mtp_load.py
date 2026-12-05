@@ -92,6 +92,7 @@ _MTP_WIDTH_CAP_BY_MODEL_TYPE = {
     "qwen3_5_moe": 1,
     "qwen3_5_moe_text": 1,
     "gemma4_assistant": 2,
+    "qwen4_exp": 1,
 }
 # B=1-only drafters: DeepseekV4MTPDrafter.reset and HyV3MTPDrafter.make_cache
 # both raise on batched left_padding (hy_v3's inject_rows raises outright).
@@ -100,8 +101,6 @@ _MTP_WIDTH_LIMIT_BY_MODEL_TYPE = {
     "deepseek_v4": 1,
     "deepseek4": 1,
     "muse_glimmer": 1,
-    # Qwen4ExpMTPDrafter.make_cache raises on batched left_padding.
-    "qwen4_exp": 1,
     # Glm5NextMTPDrafter.make_cache raises on batched left_padding.
     "glm5_next": 1,
     # HyV4FlashMTPDrafter.make_cache raises on batched left_padding.
@@ -300,6 +299,11 @@ def _load_mtp_drafter(
     first_mtp_block = int(config_dict["num_hidden_layers"])
     model_type = config_dict.get("model_type", "")
 
+    if model_type == "qwen4_exp":
+        return _build_qwen4exp_mtp_drafter(
+            arrays, kquant_meta, arch, {}, target, config_dict,
+            source="the model file", source_key=source_key, n_head=n_head,
+            n_head_kv=n_head_kv, log=log)
     if model_type == "hy_v3":
         from gmlx.models.hy_v3.model import ModelArgs
         from gmlx.models.hy_v3.mtp import HyV3MTPConfig, HyV3MTPDrafter
@@ -912,6 +916,20 @@ def _load_qwen4exp_mtp_drafter(
     arrays, kquant_meta, d_arch, meta, _shapes = load_gguf_wire_bytes(
         draft_gguf_path, zero_copy=zero_copy
     )
+    return _build_qwen4exp_mtp_drafter(
+        arrays, kquant_meta, d_arch, meta, target, target_config_dict,
+        source=draft_gguf_path, source_key=weights_source_key(draft_gguf_path),
+        active_before=active_before, log=log)
+
+
+def _build_qwen4exp_mtp_drafter(arrays, kquant_meta, d_arch: str | None, meta,
+                                target, target_config_dict: dict, *, source,
+                                source_key, active_before=None, n_head=None,
+                                n_head_kv=None, log=loadlog.verbose_print):
+    """The qwen4exp drafter from read arrays: a companion's, or a target
+    GGUF's own head, which has the sidecar's layout (Qwen4 files keep it in
+    the model file)."""
+    draft_gguf_path = source
     from gmlx.models.qwen4_exp.model import ModelArgs, ensure_registered
     from gmlx.models.qwen4_exp.mtp import (
         MTP_ARCH,
@@ -936,7 +954,9 @@ def _load_qwen4exp_mtp_drafter(
             f"{draft_gguf_path}: no blk.{first_block}.nextn.* tensors - not "
             f"an MTP sidecar for this target (trunk depth mismatch?)"
         )
-    log(f"[mtp] drafter gguf ({d_arch}{' sidecar' if sidecar else ''}): "
+    kind = ("MTP head in the model file" if source == "the model file"
+            else f"{d_arch}{' sidecar' if sidecar else ''}")
+    log(f"[mtp] drafter gguf ({kind}): "
         f"{len(arrays)} arrays, {len(kquant_meta)} kquant")
 
     ensure_registered()
@@ -949,7 +969,9 @@ def _load_qwen4exp_mtp_drafter(
     else:
         ratio = int(meta.get(f"{MTP_ARCH}.attention.compress_ratio", 4) or 0)
     drafter = Qwen4ExpMTPDrafter(Qwen4ExpMTPConfig(
-        text=args, block_size=env_int("GMLX_Q4_MTP_BLOCK", default_block_size()),
+        text=args, block_size=env_int(
+            "GMLX_Q4_MTP_BLOCK",
+            default_block_size(getattr(args, "tokenizer_pre", "") or "")),
         compress_ratio=ratio, fused_eh_proj=sidecar))
     log(f"[mtp] drafter: qwen4exp MTP layer, QSA ratio={ratio} "
         f"block_size={drafter.config.block_size} "
@@ -959,8 +981,8 @@ def _load_qwen4exp_mtp_drafter(
     if sidecar:
         d_weights, d_meta, d_stats = remap_mtp_arrays(
             arrays, kquant_meta, d_arch, first_mtp_block=first_block,
-            n_head=read_int(meta, f"{d_arch}.attention.head_count"),
-            n_head_kv=first_nonzero_int(
+            n_head=n_head or read_int(meta, f"{d_arch}.attention.head_count"),
+            n_head_kv=n_head_kv or first_nonzero_int(
                 meta, f"{d_arch}.attention.head_count_kv"),
             nextn_map=QWEN4EXP_NEXTN_MAP)
     else:
@@ -979,7 +1001,7 @@ def _load_qwen4exp_mtp_drafter(
         log=log,
         sanitize=False,
         fp32_keep=_FP32_KEEP_BY_MODEL_TYPE["qwen4_exp"],
-        source_key=weights_source_key(draft_gguf_path),
+        source_key=source_key,
         active_before=active_before,
     )
     drafter.bind(target)
@@ -1174,6 +1196,7 @@ _DFLASH2_ROOT = {
     "selector_hidden": "candidate_selector.hidden_projection.weight",
     "selector_predecessor": "candidate_selector.predecessor_codebook.weight",
     "selector_successor": "candidate_selector.successor_codebook.weight",
+    "token_embd_norm": "token_norm.weight",
 }
 # DSpark on the DFlash backbone: the bigram and confidence heads, and the
 # noise-level embedding of a log-SNR-conditioned drafter. ``conf_proj`` is
@@ -1376,9 +1399,13 @@ def _dflash_config_from_meta(
             f"tokenizer.ggml.mask_token_id missing - re-run the converter"
         )
     inkling2 = container == "dflash_dspark_inkling2"
-    if inkling2:
+    # Any drafter on an Inkling 2 target taps layer-visit inputs and drafts
+    # over the unpadded vocabulary; the DSpark head checks stay DSpark's.
+    inkling_target = inkling2 or family == "inkling2"
+    if inkling_target:
         # Layer-visit inputs, as the Inkling 2 capture seam takes them;
-        # index len(layer_visits) is the normed final hidden state.
+        # index len(layer_visits) is the normed final hidden state. The
+        # Inkling 2 DSpark and DFlash 2 GGUFs both write [5, 23, 41, 48].
         layer_ids = tuple(int(i) for i in layers)
         n_target_layers = len(target_config_dict.get("layer_visits") or ())
         top = n_target_layers
@@ -1394,7 +1421,7 @@ def _dflash_config_from_meta(
     ):
         raise ValueError(
             f"{draft_gguf_path}: dflash.target_layers {layers} must be "
-            f"strictly increasing and within [{0 if inkling2 else 1}, "
+            f"strictly increasing and within [{0 if inkling_target else 1}, "
             f"{n_target_layers}]"
         )
     hidden = int(target_config_dict["hidden_size"])
@@ -1407,7 +1434,7 @@ def _dflash_config_from_meta(
     vocab = int(target_config_dict["vocab_size"])
     padded_vocab = None
     mainline = inkling2 and "markov_w2.weight" in arrays
-    if inkling2:
+    if inkling_target:
         # Drafts are drawn over the unpadded vocabulary; the head keeps the
         # padded rows, and so does the Unsloth layout's markov table.
         padded_vocab = vocab
@@ -1529,6 +1556,8 @@ def _dflash_config_from_meta(
         conv_group_size=int(meta.get("dflash.conv_group_size") or 0),
         selector_rank=int(meta.get("dflash.selector_rank") or 0),
         selector_top_k=int(meta.get("dflash.selector_top_k") or 0),
+        selector_softcap_post=bool(
+            meta.get("dflash.selector_softcap_after_correction") or False),
         markov_rank=markov_rank,
         confidence_head=confidence,
         log_snr_range=snr_range,
@@ -1536,6 +1565,9 @@ def _dflash_config_from_meta(
         padded_vocab_size=padded_vocab,
         inkling2_mainline=mainline,
         attention_sinks=any(n.endswith(".attn_sinks.weight") for n in arrays),
+        # DSpark's mask-block embedding takes no token norm (llama.cpp).
+        token_norm=(container == "dflash2"
+                    and "token_embd_norm.weight" in arrays),
         **(_lilicorr_head_keys(draft_gguf_path, meta)
            if container == "lilicorr" else {}),
     )
@@ -2540,16 +2572,19 @@ _COMPANION_REQUIRED_HINTS = {
 }
 
 
-def _resolve_companion_drafter(model_type: str | None, gguf_path: str, *, log):
+def _resolve_companion_drafter(model_type: str | None, gguf_path: str, *, log,
+                               native_head: bool = False):
     """Autodetect the companion drafter GGUF for a companion-only family.
 
-    For model_types in ``arch_table.MTP_COMPANION_AUTO_MODEL_TYPES`` the
-    native-head extraction cannot serve the target, so a missing companion
-    raises the family error rather than falling into a misleading
-    no-native-head message. In every other family, a target with no native
-    head takes its NextN sidecar or the drafter of a marked sibling repo;
-    else None (drafts come from the in-GGUF head, or ``--draft-gguf``).
-    Shared by the text and VLM loaders."""
+    For model_types in ``arch_table.MTP_COMPANION_AUTO_MODEL_TYPES`` a
+    target whose file carries its own head (``native_head``, read off the
+    tensors; Qwen4 files do) drafts with it, as native-head families do.
+    Otherwise a missing companion raises the family error rather than a
+    misleading no-native-head message.
+    In every other family, a target with no native head takes its NextN
+    sidecar or the drafter of a marked sibling repo; else None (drafts come
+    from the in-GGUF head, or ``--draft-gguf``). Shared by the text and VLM
+    loaders."""
     import gmlx.load.arch_table as arch_table
     from gmlx.load.discovery import find_headless_drafter, find_mtp_companion
 
@@ -2560,6 +2595,8 @@ def _resolve_companion_drafter(model_type: str | None, gguf_path: str, *, log):
             loadlog.fact("mtp_companion", os.path.basename(path))
             log(f"[mtp] companion drafter autodetected: {path}")
         return path
+    if native_head and model_type in arch_table.IN_FILE_HEAD_MODEL_TYPES:
+        return None
     path = find_mtp_companion(gguf_path, arch_table.drafter_arches(model_type))
     if path is None:
         raise ValueError(
@@ -2672,7 +2709,9 @@ def load_mtp_model(
     assistant = draft_gguf_path is not None
     if not assistant:
         draft_gguf_path = _resolve_companion_drafter(
-            config_dict.get("model_type"), gguf_path, log=_log)
+            config_dict.get("model_type"), gguf_path, log=_log,
+            native_head=(int(config_dict.get("mtp_num_hidden_layers", 0)) >= 1
+                         and any(".nextn." in n for n in arrays)))
         assistant = draft_gguf_path is not None
     if not assistant and int(config_dict.get("mtp_num_hidden_layers", 0)) < 1:
         raise ValueError(
@@ -2953,8 +2992,12 @@ def load_vlm_mtp_model(
     #    companion-only families) or native head (nextn inside the LLM GGUF).
     loadlog.stage("loading drafter")
     if not draft_gguf_path:
+        from gmlx.load.discovery import carries_nextn_block
+
         draft_gguf_path = _resolve_companion_drafter(
-            text_model_type, gguf_path, log=_log)
+            text_model_type, gguf_path, log=_log,
+            native_head=(int(text_config.get("mtp_num_hidden_layers", 0)) >= 1
+                         and carries_nextn_block(gguf_path)))
     loadlog.fact("drafter", "assistant" if draft_gguf_path else "native-head")
     if draft_gguf_path:
         if int(text_config.get("mtp_num_hidden_layers", 0)) >= 1:

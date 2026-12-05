@@ -365,8 +365,9 @@ def _assert_greedy_match(model, ids, ref, got, label):
 
 
 def _assert_first_token(model, ids, ref, got, label):
-    """``got``, the engine's first token, is the bare model's greedy first
-    token ``ref``, or a fork from it (see _assert_greedy_match)."""
+    """``got``, the engine's first token, is the reference first token
+    ``ref`` (the bare model's greedy pick, or a cold engine run's), or a
+    fork from it (see _assert_greedy_match)."""
     _assert_greedy_match(model, ids, [ref], [got], label)
 
 
@@ -850,8 +851,11 @@ def _cold_mtp_first_token(model, drafter, tokenizer, ids):
 
     An un-chunked bare-LM forward is not a safe reference for the warm-cache
     asserts: chunked-vs-unchunked prefill numerics can flip near-tied logits
-    (e.g. newline variants) and false-fail the parity check. Only a cold run
-    through the same path isolates the cache restore.
+    (e.g. newline variants) and false-fail the parity check. A cold run
+    through the same path is the closest reference. A warm turn still runs
+    the suffix as its own chunk, so the warm asserts compare through
+    _assert_first_token, which accepts a near tie of the bare model;
+    test_l1_restore_matches_a_live_cache holds the restore to the logits.
     """
     _clear_l0(model)
     try:
@@ -899,10 +903,8 @@ def test_l1_exact_warm_start(mtp_model):
             m.startswith("APC hit:") for m in messages
         ), "L0 unexpectedly served the warm turn"
         assert len(toks_warm) > 0, "turn 2: no tokens"
-        assert toks_warm[0] == ref, (
-            f"L1 warm first token {toks_warm[0]} != cold ref {ref} -- "
-            f"restored KV misaligned"
-        )
+        _assert_first_token(model, turn2_ids, ref, toks_warm[0],
+                            "L1 warm first token")
         stats = manager.stats_snapshot()
         assert stats["matched_tokens"] > 0, f"no matched tokens: {stats}"
     finally:
@@ -942,9 +944,8 @@ def test_l1_short_prompt_store_and_hit(mtp_model):
             "L1 lookup did not fire on the short-prefix turn; log: "
             + "; ".join(messages[-5:])
         )
-        assert toks_warm[0] == ref, (
-            f"L1 warm first token {toks_warm[0]} != cold ref {ref}"
-        )
+        _assert_first_token(model, turn2_ids, ref, toks_warm[0],
+                            "L1 warm first token")
     finally:
         model._kq_apc_manager = None
         manager.close()
@@ -993,10 +994,8 @@ def test_l1_sidecar_warm_start(mtp_model):
             "sidecar lookup did not fire on the warm turn; log: "
             + "; ".join(messages[-5:])
         )
-        assert toks_warm[0] == ref, (
-            f"sidecar warm first token {toks_warm[0]} != cold ref {ref} -- "
-            f"restored drafter KV corrupted the round"
-        )
+        _assert_first_token(model, turn2_ids, ref, toks_warm[0],
+                            "sidecar warm first token")
 
         _clear_l0(model)
         old_spec, old_eng = _spec._SIDECAR_DISABLED, \
@@ -1076,10 +1075,8 @@ def test_ckpt_warm_start_and_fallback(mtp_model):
             "warm turn not served by the checkpoint tier; log: "
             + "; ".join(messages[-8:])
         )
-        assert toks_warm[0] == ref, (
-            f"ckpt warm first token {toks_warm[0]} != cold ref {ref} -- "
-            f"reassembled KV/state misaligned"
-        )
+        _assert_first_token(model, turn2_ids, ref, toks_warm[0],
+                            "ckpt warm first token")
 
         old = _eng._SPEC_APC_CKPT_DISABLED
         _eng._SPEC_APC_CKPT_DISABLED = True
@@ -1104,9 +1101,8 @@ def test_ckpt_warm_start_and_fallback(mtp_model):
                 "exact-tier fallback did not serve; log: "
                 + "; ".join(messages[-8:])
             )
-            assert toks_exact[0] == ref, (
-                f"exact fallback first token {toks_exact[0]} != ref {ref}"
-            )
+            _assert_first_token(model, turn2_ids, ref, toks_exact[0],
+                                "exact fallback first token")
         finally:
             _eng._SPEC_APC_CKPT_DISABLED = old
     finally:
@@ -1172,9 +1168,8 @@ def test_l1_sidecar_retirement_multiturn(mtp_model):
             "no sidecar at the retirement prefix; log: "
             + "; ".join(messages[-8:])
         )
-        assert toks_warm[0] == ref, (
-            f"retirement-warm first token {toks_warm[0]} != cold ref {ref}"
-        )
+        _assert_first_token(model, turn2_ids, ref, toks_warm[0],
+                            "retirement-warm first token")
     finally:
         model._kq_apc_manager = None
         manager.close()
@@ -1224,9 +1219,8 @@ def test_l1_disk_restart(mtp_model, tmp_path):
                 "hybrid restart hit did not come from the checkpoint tier; "
                 "log: " + "; ".join(messages[-5:])
             )
-        assert toks_warm[0] == ref, (
-            f"disk-warm first token {toks_warm[0]} != cold ref {ref}"
-        )
+        _assert_first_token(model, turn2_ids, ref, toks_warm[0],
+                            "disk-warm first token")
         stats = manager2.stats_snapshot()
         assert stats["disk_hits"] >= 1 or stats["exact_hits"] >= 1, (
             f"restart lookup did not read the disk tier: {stats}"
@@ -1416,7 +1410,10 @@ def test_width_cap_gated_batch_matches_ungated_greedy(mtp_model, monkeypatch,
     spec._width_cap_memo = ("", None)
     ref = _run_mtp(model, drafter, tokenizer, ids, N_DECODE)
 
-    monkeypatch.setenv("GMLX_MTP_WIDTH_CAP", "2")      # B=3 > 2 -> gated
+    # Cap 1: a model whose prompts prefill one at a time batches its rows
+    # as they arrive, and a short reply can end before the third joins, so
+    # only two live rows are certain.
+    monkeypatch.setenv("GMLX_MTP_WIDTH_CAP", "1")
     monkeypatch.setenv("GMLX_MTP_MIXED", "0")
     spec._width_cap_memo = ("", None)
     spec._width_cap_logged.clear()
@@ -1425,7 +1422,7 @@ def test_width_cap_gated_batch_matches_ungated_greedy(mtp_model, monkeypatch,
     err = capfd.readouterr().err
 
     assert "[spec] width-cap" in err, (
-        f"gate never fired at B=3 with cap=2; stderr: {err[-400:]}")
+        f"gate never fired with cap=1; stderr: {err[-400:]}")
     for i, (a, b) in enumerate(zip(ref, got)):
         assert a and b, f"row {i}: empty output (ref {len(a)}, gated {len(b)})"
         _assert_greedy_match(
@@ -1778,32 +1775,55 @@ _LP_FLIP_CEIL = 4.0
 _LP_FORK_WINDOW = 8
 
 
-def _run_lp(model, drafter, tokenizer, ids_list, n, step=_ENGINE_STEP):
+def _run_lp(model, drafter, tokenizer, ids_list, n, step=_ENGINE_STEP,
+            apc_manager=None, chunks=None):
     """Greedy rows that want logprobs: (tokens, entries) per row, every
     response included. ``drafter`` None runs plain decode; ``step`` is the
-    prefill chunk."""
-    from gmlx._vendor.mlx_vlm.generate.ar import BatchGenerator
+    prefill chunk. ``apc_manager`` serves the rows through that manager,
+    as _run_mtp does, and ``chunks`` collects the prefill chunk lengths."""
+    from gmlx._vendor.mlx_vlm.generate.ar import (BatchGenerator,
+                                                  PromptProcessingBatch)
     from gmlx.serve.row_sampling import RowSettings
 
     _install_patches()
+    processor = _make_processor(tokenizer)
+    prompt_kwargs = _embed_prompts(model, ids_list)
+    extra = {}
+    if apc_manager is not None:
+        salt = _server_apc_salt(model, processor)
+        for kw in prompt_kwargs:
+            kw["_apc_semantic_hash"] = salt
+        extra["apc_manager"] = apc_manager
     gen = BatchGenerator(
-        model, _make_processor(tokenizer), sampler=GREEDY,
+        model, processor, sampler=GREEDY,
         draft_model=drafter, draft_kind="mtp" if drafter is not None else None,
         greedy_sampling=True, max_tokens=n, prefill_step_size=step,
-        logprobs_cap=_LP_K)
+        logprobs_cap=_LP_K, **extra)
     rs = RowSettings(logprobs=True, top_k=_LP_K)
-    uids = gen.insert(ids_list, [n] * len(ids_list),
-                      prompt_kwargs=_embed_prompts(model, ids_list),
-                      row_settings=[rs] * len(ids_list))
-    out = {u: ([], []) for u in uids}
-    while gen.has_work:
-        _p, resps = gen.next()
-        for r in resps:
-            if r.token is None:
-                continue
-            out[r.uid][0].append(int(r.token))
-            out[r.uid][1].append((r.token_logprob, r.top_logprobs))
-    gen.close()
+    orig_step = PromptProcessingBatch.prompt_step
+
+    def record(self):
+        done = orig_step(self)
+        if done and chunks is not None:
+            chunks.append(int(done))
+        return done
+
+    PromptProcessingBatch.prompt_step = record
+    try:
+        uids = gen.insert(ids_list, [n] * len(ids_list),
+                          prompt_kwargs=prompt_kwargs,
+                          row_settings=[rs] * len(ids_list))
+        out = {u: ([], []) for u in uids}
+        while gen.has_work:
+            _p, resps = gen.next()
+            for r in resps:
+                if r.token is None:
+                    continue
+                out[r.uid][0].append(int(r.token))
+                out[r.uid][1].append((r.token_logprob, r.top_logprobs))
+        gen.close()
+    finally:
+        PromptProcessingBatch.prompt_step = orig_step
     return [out[u] for u in uids]
 
 
@@ -1901,6 +1921,82 @@ def test_a_fork_to_a_token_plain_ranks_third_is_no_near_tie():
     assert _fork_margin(second, plain, k) <= 1.0
     assert _fork_margin(third, plain, k) > 1.0
     assert _fork_margin(outside, plain, k) == math.inf
+
+
+@pytest.mark.parametrize("tier", ["memory", "disk"])
+def test_l1_restore_matches_a_live_cache(mtp_model, tmp_path, tier):
+    """A turn served from the checkpoint tier gives the first-token
+    logprobs of the bare model on a live cache that ran the same forwards:
+    turn 1's prefill chunks, then the warm turn's. The L1 first-token
+    asserts accept a near tie, so this holds the restore to the logits."""
+    from gmlx._vendor.mlx_lm.models.cache import make_prompt_cache
+    from gmlx._vendor.mlx_vlm.apc import APCManager, DiskBlockStore
+
+    model, drafter, _config, tokenizer = mtp_model
+    if not _is_hybrid(model):
+        pytest.skip("not a hybrid model; checkpoint tier not applicable")
+    _install_patches()
+    _clear_l0(model)
+    prefix_ids = _build_prompt(tokenizer, 3000, seed=_SEED_E)
+    turn2_ids = _l1_turn2_ids(tokenizer, prefix_ids)
+
+    def manager():
+        if tier == "memory":
+            return APCManager(num_blocks=2048, block_size=16)
+        return APCManager(
+            num_blocks=2048, block_size=16,
+            disk=DiskBlockStore(tmp_path / "apc", namespace="test"))
+
+    head, tail = [], []
+    m = manager()
+    try:
+        _run_lp(model, drafter, tokenizer, [prefix_ids], 4,
+                apc_manager=m, chunks=head)
+        if tier == "disk":
+            model._kq_apc_manager = None
+            m.close()  # joins the disk writer
+            m = manager()
+        _clear_l0(model)
+        with _capture_spec_log() as messages:
+            toks, lps = _run_lp(model, drafter, tokenizer, [turn2_ids], 4,
+                                apc_manager=m, chunks=tail)[0]
+        assert any("tier=ckpt" in x for x in messages), (
+            "warm turn not served by the checkpoint tier; log: "
+            + "; ".join(messages[-5:]))
+    finally:
+        model._kq_apc_manager = None
+        m.close()
+        _clear_l0(model)
+
+    # The live cache replays the two turns' prefill forwards. Where a
+    # turn's chunks stop one token short of its prompt, the engine ran
+    # that token outside prefill and the replay has no forward for it.
+    short = (len(prefix_ids) - sum(head),
+             len(turn2_ids) - len(prefix_ids) - sum(tail))
+    if 1 in short and all(n in (0, 1) for n in short):
+        pytest.skip("the prefill chunks stop one token short of the prompt")
+    assert short == (0, 0), (head, tail)
+    parts = head + tail
+
+    mx.clear_cache()
+    lm = model.language_model
+    cache = make_prompt_cache(lm)
+    pos = 0
+    for n in parts:
+        row = _head_last(
+            lm, mx.array([turn2_ids[pos:pos + n]], dtype=mx.int32), cache)
+        mx.eval(row)
+        pos += n
+    row = row.astype(mx.float32)
+    live = row - mx.logsumexp(row)
+
+    gap = max(abs(float(lp) - float(live[int(t)])) for t, lp in lps[0][1])
+    assert gap < 1e-3, (
+        f"restore moved the first-token logprobs by {gap:.4f} "
+        f"(forwards {parts})")
+    assert toks[0] == int(mx.argmax(row).item()), (
+        f"warm first token {toks[0]} is not the live cache's pick "
+        f"{int(mx.argmax(row).item())} (forwards {parts})")
 
 
 # Texts (indices into _SEEDS) the targets decode past 24 tokens: the test

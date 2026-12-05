@@ -41,12 +41,35 @@ def _levers(monkeypatch):
     kq.env_cache(False)
 
 
-def _lm(dtype):
+def _q8(parent, *names):
+    from mlx_kquant.nn import KQuantLinear
+
+    for name in names:
+        w = getattr(parent, name).weight.astype(mx.float32)
+        lin = KQuantLinear(w.shape[1], w.shape[0], bias=False, codec="q8_0")
+        lin.weight = kq.quantize(w, "q8_0")[0]
+        setattr(parent, name, lin)
+
+
+def _lm(dtype, quant=False):
+    """quant: a quantized file's layout. q8_0 mixers at a rank the one-op
+    mixer takes, with a float32 inject, so the streams run float32; q8_0
+    GDN and attention projections; float indexer projections."""
+    over = {"hc_lowrank": 64} if quant else {}
     args = _args(head_dim=256, indexer_budget=2048, indexer_n_heads=4,
-                 indexer_head_dim=128, mrope_section=[22, 22, 22])
+                 indexer_head_dim=128, mrope_section=[22, 22, 22], **over)
     lm = Qwen4ExpSpecLM(args)
     _randomize(lm)
     lm.set_dtype(dtype)
+    if quant:
+        for m in lm.modules():
+            if isinstance(m, q4.HyperConnection) and "inject" in m:
+                _q8(m, "down", "up")
+                m.inject.weight = m.inject.weight.astype(mx.float32)
+            elif isinstance(m, q4.GatedDeltaNet):
+                _q8(m, "in_proj_qkv", "in_proj_z", "in_proj_b", "in_proj_a")
+            elif isinstance(m, q4.Attention):
+                _q8(m, "q_proj", "k_proj", "v_proj")
     mx.eval(lm.parameters())
     q4.prepare_runtime(lm)
     for m in lm.modules():
@@ -57,7 +80,8 @@ def _lm(dtype):
 
 
 def _walk(monkeypatch, mode, dtype=mx.bfloat16, passes=6, tail=64,
-          rounds=None, steps_at=(), prompt=PROMPT, restore=False, decode=0):
+          rounds=None, steps_at=(), prompt=PROMPT, restore=False, decode=0,
+          quant=False):
     """mode: "plain", "split" (two records and the Python middle) or
     "whole". restore: the attention caches are set from their state after
     the prefill, as a prompt cache restore sets them. decode: one-row steps
@@ -66,7 +90,7 @@ def _walk(monkeypatch, mode, dtype=mx.bfloat16, passes=6, tail=64,
     monkeypatch.setattr(q4, "_VERIFY_FUSED", mode != "plain")
     monkeypatch.setattr(q4, "_FUSED_WHOLE", mode == "whole")
     kq.env_cache(mode != "plain")
-    lm, args = _lm(dtype)
+    lm, args = _lm(dtype, quant)
     lm.whole_calls = 0
     if mode == "whole":
         inner = q4._fused_qsa_whole
@@ -166,12 +190,18 @@ def test_decode_steps_between_whole_layer_rounds(monkeypatch):
     _equal(plain, whole)
 
 
-def test_decode_steps_replay_whole_layer_records(monkeypatch):
+@pytest.mark.parametrize("in_place", [True, False])
+def test_decode_steps_replay_whole_layer_records(monkeypatch, in_place):
     # GMLX_Q4_DECODE_FUSED with the whole forms on (by hand, or with the
     # bound verify): a one-row step's attention layers replay a whole-layer
     # record of their own, keyed by the step's place in the compression
-    # block, and carry the plain bits through folds of the tail.
+    # block, and carry the plain bits through folds of the tail. The core
+    # is the plain path's: K and V read in place, or their gather with
+    # GMLX_Q4_QSA_ROWS_DECODE=0.
     from gmlx.models.qwen4_exp import verify_bound as vb
+
+    if not in_place:
+        monkeypatch.setenv("GMLX_Q4_QSA_ROWS_DECODE", "0")
 
     monkeypatch.setattr(q4, "_DECODE_FUSED", False)
     _, plain = _walk(monkeypatch, "plain", passes=1, tail=16, decode=56)
@@ -190,6 +220,112 @@ def test_decode_steps_replay_whole_layer_records(monkeypatch):
                and k[1][1] == 1}
     assert sum(h in one_row for h in calls) >= 8, len(one_row)
     _equal(plain, whole)
+
+
+def test_a_mixer_narrows_only_for_readers_that_cast():
+    # Quantized GDN and attention projections promote a float32 row to
+    # bfloat16, and the indexer's float projections are let through. The
+    # tiny model's MoE is not the fused block, which casts.
+    lm, _ = _lm(mx.bfloat16, quant=True)
+    gdn = [la for la in lm.model.layers if la.is_linear]
+    att = [la for la in lm.model.layers if not la.is_linear]
+    assert gdn and att
+    assert all(la.hc_attn._readers_cast() for la in lm.model.layers)
+    assert not any(la.hc_ffn._readers_cast() for la in lm.model.layers)
+    # A float file's projections read the row as it is.
+    flo, _ = _lm(mx.bfloat16)
+    assert not any(la.hc_attn._readers_cast() for la in flo.model.layers)
+    assert not q4.HyperConnection(64, 4, 64, 1e-6)._readers_cast()
+    # A float gate head, as Flash-Next files keep: asked again once a
+    # module of the model is replaced.
+    g = gdn[0].linear_attn
+    g.in_proj_b = q4.nn.Linear(g.hidden_size, g.num_v_heads, bias=False)
+    assert gdn[0].hc_attn._readers_cast()
+    q4.invalidate_verify_compile()
+    assert not gdn[0].hc_attn._readers_cast()
+    assert gdn[1].hc_attn._readers_cast()
+
+
+def test_records_carry_the_narrowed_mixed_row(monkeypatch):
+    # The mixer in front of quantized GDN or attention projections writes
+    # the mixed row of the float32 streams in bfloat16
+    # (GMLX_Q4_HC_MIX_NARROW). The verify and decode records trace the
+    # same op and carry the plain bits.
+    monkeypatch.delenv("GMLX_Q4_HC_MIX_NARROW", raising=False)
+    real = q4._kq_hc_mix()
+    if real is None or not q4._hc_mix_narrow():
+        pytest.skip("needs a kq one-op mixer that takes mixed_dtype")
+    narrowed = []
+
+    @functools.wraps(real)
+    def mix(h, *a, **k):
+        out = real(h, *a, **k)
+        if "mixed_dtype" in k:
+            narrowed.append((h.dtype, out[0].dtype))
+        return out
+
+    from gmlx.models.qwen4_exp import verify_bound as vb
+
+    monkeypatch.setattr(q4, "_kq_hc_mix", lambda: mix)
+    monkeypatch.setattr(q4, "_DECODE_FUSED", False)
+    lm, plain = _walk(monkeypatch, "plain", passes=1, tail=16, decode=24,
+                      quant=True)
+    # The three layers that read float32 streams, each round and step.
+    assert len(narrowed) == 3 * (len(PASS) + 24), len(narrowed)
+    assert set(narrowed) == {(mx.float32, mx.bfloat16)}
+    narrowed.clear()
+    calls, real_call = [], vb.call
+
+    def call(handle, ins):
+        calls.append(handle)
+        return real_call(handle, ins)
+
+    monkeypatch.setattr(vb, "call", call)
+    monkeypatch.setattr(q4, "_DECODE_FUSED", True)
+    lm, whole = _walk(monkeypatch, "whole", passes=1, tail=16, decode=24,
+                      quant=True)
+    assert narrowed and set(narrowed) == {(mx.float32, mx.bfloat16)}
+    one_row = {r[0] for layer in lm.model.layers if not layer.is_linear
+               for k, r in vars(layer).get("_verify_fused", (0, {}, []))[1]
+               .items() if isinstance(r, tuple) and r[2] == "whole"
+               and k[1][1] == 1}
+    assert _whole(lm)[1] >= 4 and sum(h in one_row for h in calls) >= 4
+    _equal(plain, whole)
+
+
+@pytest.mark.parametrize("rows", [1, 2, 4, 8])
+def test_a_short_forward_keeps_its_bits_with_the_row_narrowed(monkeypatch,
+                                                              rows):
+    # A forward of 2 to 8 rows with no verify sink runs the GDN's op
+    # chain, which keeps its conv state in the stream dtype: the narrowed
+    # row changes neither its logits nor those of the steps after it.
+    if q4._kq_hc_mix() is None or not q4._hc_mix_narrow():
+        pytest.skip("needs a kq one-op mixer that takes mixed_dtype")
+    monkeypatch.setattr(q4, "_VERIFY_FUSED", False)
+    kq.env_cache(False)
+
+    def run(lever):
+        monkeypatch.setenv("GMLX_Q4_HC_MIX_NARROW", lever)
+        lm, args = _lm(mx.bfloat16, quant=True)
+        mx.random.seed(11)
+        cache = lm.make_cache()
+        mx.eval(lm(mx.random.randint(0, args.vocab_size, (1, 700)),
+                   cache=cache).logits)
+        out = [lm(mx.random.randint(0, args.vocab_size, (1, rows)),
+                  cache=cache).logits]
+        mx.eval(out)
+        conv = [str(c[0].dtype) for la, c in zip(lm.model.layers, cache)
+                if la.is_linear]
+        for _ in range(6):
+            out.append(lm(mx.random.randint(0, args.vocab_size, (1, 1)),
+                          cache=cache).logits)
+            mx.eval(out[-1])
+        return [np.array(o.astype(mx.float32)) for o in out], conv
+
+    wide, wide_conv = run("0")
+    narrow, narrow_conv = run("1")
+    assert narrow_conv == wide_conv
+    _equal(wide, narrow)
 
 
 def test_a_small_tail_folds_often(monkeypatch):

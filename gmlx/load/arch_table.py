@@ -74,7 +74,7 @@ _FAMILY_NOTES = {
     "qwen35":         ("qwen3",    "Qwen3.5/3.6/3.8 dense hybrid: gated-DeltaNet linear attention with a full-attention layer every full_attention_interval; fused-GDN Metal kernels at runtime (GMLX_FUSED_GDN=0 disables); native-head MTP (nextn) -> --speculative needs no companion GGUF; a DFlash 2 drafter GGUF (--draft-gguf, z-lab Qwen3.8-27B-DFlash2) wins over the head when configured; Hadamard-folded files (PrismML Ternary Bonsai, PTQ1_0/PQ2_0) rotate activations at run time; the MiniCPM-V 4.6/4.7 text tower (minicpmv mmprojs, DSpark drafter)"),
     "qwen35moe":      ("qwen3",    "Qwen3.5/3.6 MoE (e.g. Qwen3.6-27B): the qwen35 gated-DeltaNet hybrid + fine-grained MoE with shared expert; fused-GDN kernels + native-head MTP as on qwen35; the MiniCPM-V 4.7 35B-A3B text tower (minicpmv4_7 mmproj, DSpark drafter via dflash_dspark)"),
     "qwen3moe":       ("qwen3",    "Qwen3-MoE (30B-A3B / 235B-A22B); all-MoE switch_mlp, no shared expert"),
-    "qwen4exp":       ("qwen3",    "Qwen3.8-Flash-Next (llama.cpp PR 27742): the qwen35 gated-DeltaNet hybrid (sigmoid output gate, tiled V heads) + every-layer 512-expert MoE with shared expert, plus hyper-connections (4 residual streams, low-rank sigmoid mixers replacing every norm), QSA sparse attention (4-head indexer over mean-pooled blocks of 4 keys, top 512 blocks + the incomplete tail; dense below 2052 cached tokens) and PLE n-gram hash embeddings on layer 1 (320M-row IQ4_NL table kept as wire bytes, rows gathered per token). Vendored gmlx.models.qwen4_exp.model; all norms arrive +1 baked (passthrough). The MTP head is not in the model shards: speculative decoding reads a companion GGUF, either the qwen4exp-mtp one built from the HF mtp.* tensors or the llama.cpp mtp-*.gguf NextN sidecar (arch qwen4exp, block num_hidden_layers, one joined eh_proj), autodetected beside the target or in an MTP/ folder, or named by --draft-gguf. Pairs with the Qwen3-VL mmproj (--mmproj) via a vendored wrapper on the qwen3_5 vision tower; mmproj and the companion MTP compose, so a --mmproj load speculates on text turns"),
+    "qwen4exp":       ("qwen3",    "Qwen3.8-Flash-Next (llama.cpp PR 27742): the qwen35 gated-DeltaNet hybrid (sigmoid output gate, tiled V heads) + every-layer 512-expert MoE with shared expert, plus hyper-connections (4 residual streams, low-rank sigmoid mixers replacing every norm), QSA sparse attention (4-head indexer over mean-pooled blocks of 4 keys, top 512 blocks + the incomplete tail; dense below 2052 cached tokens) and PLE n-gram hash embeddings on layer 1 (320M-row IQ4_NL table kept as wire bytes, rows gathered per token). Vendored gmlx.models.qwen4_exp.model; all norms arrive +1 baked (passthrough). Qwen4 rides the same arch: dense files (no expert_count) run a SiLU GLU per layer at feed_forward_length (per layer when an array), PLE is optional, the layer schedule comes from attention.recurrent_layers, the tokenizer pre is qwen4 (qwen35 split, ignore_merges), and the default llama.cpp conversion keeps the MTP head in the model file, which drafts when present. Flash-Next's head is not in its shards: speculative decoding reads a companion GGUF, either the qwen4exp-mtp one built from the HF mtp.* tensors or the llama.cpp mtp-*.gguf NextN sidecar (arch qwen4exp, block num_hidden_layers, one joined eh_proj), autodetected beside the target or in an MTP/ folder, or named by --draft-gguf. Pairs with the Qwen3-VL mmproj (--mmproj) via a vendored wrapper on the qwen3_5 vision tower; mmproj and the companion MTP compose, so a --mmproj load speculates on text turns"),
     "sensenova_loop": ("qwen3",    "SenseNova-Loop-9B (OpenSenseNova llama.cpp 'sensenova_loop'): the qwen35 dense hybrid with a layer loop (physical layers [loop.start, loop.end) run loop.count times, each visit with its own KV or recurrent cache) and two-stream mHC routers (Sinkhorn-mixed residual streams) on the looped layers; the file stores each looped layer once and is folded to physical indices on read. Native-head MTP as on qwen35; pairs with its Qwen3.5 mmproj (--mmproj) for image input"),
     "qwen3vlmoe":     ("qwen3",    "Qwen3-Omni thinker text tower (MoE, qwen3moe layout); pairs with the Qwen3-Omni mmproj (--mmproj) for vision + audio input"),
     "qwen3vl":        ("qwen3",    "Qwen3-VL dense text tower (run on the 8B; Qwen3 dense layout, rope base from the file); the rotary position has three axes (time, height, width), and a text-only prompt puts the same position on all three, which reduces it to the one-axis rope of the qwen3 class; pairs with the Qwen3-VL mmproj (--mmproj) for image input, where the vision tower's deepstack features join the first decoder layers"),
@@ -143,7 +143,7 @@ _CAVEATS = {
     "inkling2": "The hybrid cache cannot rewind, so after `/retry` or `/undo` chat reads the earlier conversation again with the next message. `--kv-bits` has no effect.",
     "inkling2_loop": "The hybrid cache cannot rewind, so after `/retry` or `/undo` chat reads the earlier conversation again with the next message. `--kv-bits` has no effect.",
     "ricursive": "Speculative decoding needs the DFlash2 drafter GGUF: `gmlx pull ripple-65b` pairs it; otherwise name it with `--draft-gguf`.",
-    "qwen4exp": "Speculative decoding needs a companion MTP GGUF beside the model or in an `MTP` folder, or named with `--draft-gguf`.",
+    "qwen4exp": "Qwen3.8-Flash-Next and Qwen4. Speculative decoding uses the model file's MTP head, else a companion GGUF beside it, in an `MTP` folder, or from `--draft-gguf`.",
     "kimi-k3": "The hybrid cache cannot go back in place, so after `/retry` or `/undo`, chat reads the earlier conversation again with the next message.",
     "glm5-next": "The hybrid cache cannot go back in place, so after `/retry` or `/undo`, chat reads the earlier conversation again with the next message.",
     "glm5next": "The earlier name of `glm5-next`, which the first GLM-5.3-Flash uploads carry. Both load the same way.",
@@ -238,6 +238,11 @@ HELD_EXPERT_DRAFTER_ARCHES = ("hy_v4_dfly2",)
 MTP_COMPANION_AUTO_MODEL_TYPES = ("deepseek_v4", "qwen4_exp", "muse_glimmer",
                                   "hy_v4")
 
+# Companion-auto model_types whose model file may carry its own MTP head
+# (Qwen4). Where the file carries it, the head drafts and no companion is
+# searched for; serve pairs a DFlash 2 drafter over it, as over a companion.
+IN_FILE_HEAD_MODEL_TYPES = ("qwen4_exp",)
+
 # model_types whose image rows take plain sequential positions and need no
 # layout kwargs, so a drafted ``gmlx run`` prefills an image prompt as
 # prompt rows. Families with multimodal rope or image attention masks keep
@@ -267,7 +272,7 @@ NATIVE_ASR_ENCODER_ARCHES = frozenset({"pee"})
 # pair one.
 DFLASH_CONTAINER_TARGETS = {
     "dflash2": ("qwen3_5", "qwen3_5_text", "muse_glimmer", "ricursive",
-                "qwen4_exp"),
+                "qwen4_exp", "inkling2"),
     "dflash_dspark": ("qwen3_5", "qwen3_5_text", "qwen3_5_moe",
                       "qwen3_5_moe_text"),
     "dflash": ("muse_glimmer", "gemma4_text"),

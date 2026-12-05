@@ -452,9 +452,21 @@ def test_drafter_pairs_into_a_model_already_in_the_config(tmp_path, monkeypatch)
 
 def _inkling_classify(monkeypatch):
     """Inkling-2-Mini's official headers: the drafter's size label gives
-    its own size (318M), the target's its own (128x1.8B)."""
+    its own size (318M), the target's its own (128x1.8B). The DFlash 2
+    drafter (maternion's conversion) declares its base model."""
     def _f(path):
         name = os.path.basename(path)
+        if "DFlash2" in name:
+            meta = {"general.architecture": "dflash",
+                    "general.name": "Inkling 2 Mini DFlash2",
+                    "general.basename": "Inkling-2",
+                    "general.size_label": "Mini",
+                    "general.base_model.count": 1,
+                    "general.base_model.0.name": "Inkling 2 Mini",
+                    "dflash.embedding_length": 2304,
+                    "dflash.selector_top_k": 16}
+            return disc._classify_meta(meta, basename=name, path=path,
+                                       container="dflash2")
         if name.startswith("dspark-"):
             meta = {"general.architecture": "dflash",
                     "general.basename": "Inkling-2-Mini",
@@ -496,6 +508,35 @@ def test_a_drafter_whose_size_label_is_its_own_pairs_with_its_target(
     disc.scan_dirs([spec], [str(root)], known_paths={target},
                    known_models={target: mc}, stats=stats)
     assert stats["draft_pairs"]["inkling-2-mini-q4"] == drafter
+
+
+@pytest.mark.parametrize("dspark", [True, False])
+def test_inkling_pairs_the_dflash2_drafter_over_the_dspark(tmp_path, monkeypatch, dspark):
+    """With the DSpark drafter beside the target (as a pull leaves it) and
+    the DFlash 2 drafter in its own repo folder, both quants pair DFlash 2;
+    without the DSpark it pairs all the same."""
+    _inkling_classify(monkeypatch)
+    target = tmp_path / "unsloth__Inkling-2-Mini-GGUF"
+    target.mkdir()
+    names = ["Inkling-2-Mini-UD-Q4_K_M.gguf", "Inkling-2-Mini-UD-Q8_K_XL.gguf"]
+    _write(target, *names, *(["dspark-Inkling-2-Mini-Q8_0.gguf"] if dspark else []))
+    other = tmp_path / "maternion__Inkling-2-Mini-DFlash2-GGUF"
+    other.mkdir()
+    _write(other, "Inkling-2-Mini-DFlash2-Draft-Q8_0.gguf")
+    models = _scan(tmp_path, recursive=True)
+    assert sorted(os.path.basename(m.path) for m in models) == names
+    assert {m.draft_gguf for m in models} == {
+        str(other / "Inkling-2-Mini-DFlash2-Draft-Q8_0.gguf")}
+    assert all(m.speculative for m in models)
+
+
+def test_inkling_pairs_the_dspark_drafter_on_its_own(tmp_path, monkeypatch):
+    _inkling_classify(monkeypatch)
+    target = tmp_path / "unsloth__Inkling-2-Mini-GGUF"
+    target.mkdir()
+    _write(target, "Inkling-2-Mini-UD-Q4_K_M.gguf", "dspark-Inkling-2-Mini-Q8_0.gguf")
+    models = _scan(tmp_path, recursive=True)
+    assert [m.draft_gguf for m in models] == [str(target / "dspark-Inkling-2-Mini-Q8_0.gguf")]
 
 
 def _gemma_classify(monkeypatch, target_width=3840):
@@ -2426,3 +2467,53 @@ def test_header_cache_keeps_the_speech_checkpoint(tmp_path, monkeypatch):
     monkeypatch.setattr(disc, "_HEADER_MEMO", {})
     disc.header_meta(p)
     assert len(reads) == 2
+
+
+def _qwen4_file(path, head: bool):
+    """A qwen4exp model GGUF whose header declares an MTP head; ``head``
+    says whether the file still carries its nextn block."""
+    import numpy as np
+    from gguf import GGUFWriter
+
+    w = GGUFWriter(str(path), "qwen4exp")
+    w.add_uint32("qwen4exp.block_count", 2)
+    w.add_uint32("qwen4exp.nextn_predict_layers", 1)
+    w.add_tensor("blk.0.attn_norm.weight", np.zeros(8, dtype=np.float32))
+    if head:
+        w.add_tensor("blk.1.nextn.eh_proj.weight", np.zeros(8, dtype=np.float32))
+    w.write_header_to_file()
+    w.write_kv_data_to_file()
+    w.write_tensors_to_file()
+    w.close()
+    return str(path)
+
+
+@pytest.mark.parametrize("head", [True, False])
+def test_a_qwen4_head_in_the_model_file_beats_a_companion(tmp_path, head):
+    """Serve pairs as ``gmlx run`` loads: the head in the file drafts, and a
+    quant that stripped it takes the companion. A DFlash 2 drafter pairs
+    over either."""
+    path = _qwen4_file(tmp_path / "Qwen4-35B-A3B-Q4_K_M.gguf", head)
+    mc = ModelCfg(id="qwen4-35b-a3b-q4", path=path)
+    target = disc.ClassifiedGguf(path, "model", "qwen4exp", True, "Q4_K_M",
+                                 True, n_embd=2048)
+    companion = disc.ClassifiedGguf(
+        str(tmp_path / "mtp-Qwen4-35B-A3B.gguf"), "drafter", "qwen4exp-mtp",
+        False, None, False, n_embd=2048)
+    dflash2 = disc.ClassifiedGguf(
+        str(tmp_path / "Qwen4-35B-A3B-DFlash.gguf"), "drafter", "dflash",
+        False, None, False, n_embd=2048, drafter_kind="dflash2")
+    assert disc.carries_nextn_block(path) is head
+    assert disc._drafter_targets(companion, [(mc, target)]) == (
+        [] if head else [mc])
+    assert disc._drafter_targets(dflash2, [(mc, target)]) == [mc]
+
+
+@pytest.mark.parametrize("head", [True, False])
+def test_the_cli_reads_a_qwen4_head_off_the_tensors(tmp_path, head):
+    """``gmlx run`` prices and announces the drafter the loader takes: a
+    Qwen4 quant that stripped its head drafts with a companion."""
+    from gmlx.commands.cli import _has_native_mtp_head
+
+    path = _qwen4_file(tmp_path / "Qwen4-35B-A3B-Q4_K_M.gguf", head)
+    assert _has_native_mtp_head(path) is head

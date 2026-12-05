@@ -216,6 +216,36 @@ def _router_logits(kq, xf: mx.array, rc: mx.array) -> mx.array:
                                for i in range(0, t, 16)], axis=0)
     return xf.astype(rc.dtype) @ rc.T
 
+# The fused router at token widths up to 16 as one op
+# (kq.moe_router_matmul_topk: the skinny_matmul kernels and the router
+# epilogue, with no logits array), for a block class that opts in
+# (kq_router_mm). At 2..16 rows its outputs are those of the two ops it
+# replaces. At one row the logits leave MLX's matvec for the kernel that
+# wider calls already run, a rounding-level change that saves a cast and
+# a matmul launch a layer. GMLX_KQ_ROUTER_MM=0 keeps the two ops.
+_FUSED_MOE_ROUTER_MM = env_bool("GMLX_KQ_ROUTER_MM", True)
+
+
+def _router_topk(kq, xf: mx.array, rc: mx.array, top_k: int, norm: bool,
+                 mm: bool = False):
+    """The fused router's picks and scores for ``xf`` [t, D]: experts
+    ``[t, top_k]`` and scores ``[t, top_k + 1]``, the shared gate last."""
+    t = xf.shape[0]
+    if (
+        mm
+        and _FUSED_MOE_ROUTER_MM
+        and _FUSED_MOE_SKINNY_ROUTER
+        and t <= 16
+        and xf.shape[-1] % 4 == 0
+        and rc.dtype == mx.float32
+        and rc.shape[0] <= 1025
+        and xf.dtype in (mx.float16, mx.bfloat16, mx.float32)
+        and hasattr(kq, "moe_router_matmul_topk")
+    ):
+        return kq.moe_router_matmul_topk(xf, rc, top_k, norm)
+    return kq.moe_router_topk(_router_logits(kq, xf, rc), top_k, norm)
+
+
 # Decoder-layer glue fusion (fused residual+rmsnorm dispatch cuts around the
 # gemma-4 layer body) on top of _FUSED_MOE_ENABLED; separate for A/B
 # attribution.
@@ -1520,6 +1550,9 @@ def _make_fused_block(base_cls, caps):
         # The children whose projections the fold reads in place of
         # calling them. An adapter install records its slots on the block.
         _kq_lora_gate = ("switch_mlp", "shared_expert")
+        # The dtype the block computes a float32 input in: a mixer may
+        # hand it that row (qwen4_exp _mixed_row_readers_cast).
+        kq_f32_act = _FUSED_MOE_F32_ACT
 
         def _kq_fold_projs(self):
             """The six projections the fold reads, or None when an adapted
@@ -1631,9 +1664,9 @@ def _make_fused_block(base_cls, caps):
             xf = x.reshape(t, d)
             rc = self._kq_router()
             if rc is not None:
-                logits = _router_logits(kq, xf, rc)
-                inds, sc = kq.moe_router_topk(
-                    logits, self.top_k, bool(self.norm_topk_prob))
+                inds, sc = _router_topk(
+                    kq, xf, rc, self.top_k, bool(self.norm_topk_prob),
+                    getattr(self, "kq_router_mm", False))
             else:
                 gates = mx.softmax(
                     self.gate(xf), axis=-1, precise=True)
@@ -1761,7 +1794,7 @@ def _install_kq_block_fusion(model, caps) -> int:
             _swap_class(m.gate, gates, _make_f32_router_gate, caps)
         object.__setattr__(m, "_kq_router_want", caps.router_ok)
         if fold:
-            expert_store.register(m, expert_store.model_type_of(model))
+            expert_store.register(m, expert_store.default_type_of(model))
         if not fold:
             object.__setattr__(m, "_kq_shexp_fold", False)
         elif _kq_split_fold_skips(m, caps):
