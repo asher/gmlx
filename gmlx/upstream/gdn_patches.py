@@ -1996,6 +1996,86 @@ _F16_HEAD_GEMV = (
 )
 
 
+# The head gemv's sums (8 lanes a row, 8 inputs a lane a 64-input step,
+# summed in order, then the 3-level shuffle) with whole 8-input loads, U
+# steps of weight loads issued ahead, S simdgroups a threadgroup, and the
+# M rows taken T at a time across the grid, which keeps a lane's
+# registers off the stack from 9 rows up. A row's sums are those of
+# _F16_HEAD_GEMV whatever U, S and T are. K a multiple of 8.
+_F16_HEAD_ROWS = (
+    _metal_kernel(
+        name="gmlx_f16_head_gemv_rows",
+        input_names=["x", "w"],
+        output_names=["y"],
+        header="#include <metal_simdgroup>\nusing namespace metal;\n",
+        source=r"""
+        constexpr int KSTEP = 64;
+        const int sg = int(simdgroup_index_in_threadgroup);
+        const int lid = int(thread_index_in_simdgroup);
+        const int lane = lid % 8;
+        const int row = (int(threadgroup_position_in_grid.y) * S + sg) * 4 + lid / 8;
+        const int b_idx = int(threadgroup_position_in_grid.z) / PASSES;
+        const int t0 = (int(threadgroup_position_in_grid.z) % PASSES) * T;
+        const device TX* xb = x + (b_idx * M + t0) * K + lane * 8;
+        const device TW* wb = w + (size_t)min(row, N_SIZE - 1) * K + lane * 8;
+        float res[T];
+        for (int t = 0; t < T; ++t) res[t] = 0.0f;
+        for (int k0 = 0; k0 < K; k0 += KSTEP * U) {
+            float wv[U][8];
+            for (int u = 0; u < U; ++u) {
+                const int k = k0 + u * KSTEP;
+                if (k + lane * 8 < K) {
+                    const vec<TW, 4> lo = *(const device vec<TW, 4>*)(wb + k);
+                    const vec<TW, 4> hi = *(const device vec<TW, 4>*)(wb + k + 4);
+                    for (int j = 0; j < 4; ++j) {
+                        wv[u][j] = float(lo[j]);
+                        wv[u][4 + j] = float(hi[j]);
+                    }
+                }
+            }
+            for (int u = 0; u < U; ++u) {
+                const int k = k0 + u * KSTEP;
+                if (k + lane * 8 < K) {
+                    for (int t = 0; t < T; ++t) {
+                        if (t0 + t < M) {
+                            const float4 xl = float4(*(const device vec<TX, 4>*)(xb + t * K + k));
+                            const float4 xh = float4(*(const device vec<TX, 4>*)(xb + t * K + k + 4));
+                            const float xv[8] = {xl[0], xl[1], xl[2], xl[3],
+                                                 xh[0], xh[1], xh[2], xh[3]};
+                            float acc = 0.0f;
+                            for (int j = 0; j < 8; ++j) acc += wv[u][j] * xv[j];
+                            res[t] += acc;
+                        }
+                    }
+                }
+            }
+        }
+        for (int t = 0; t < T; ++t) {
+            float s = res[t];
+            for (int off = 4; off >= 1; off >>= 1) s += simd_shuffle_down(s, off);
+            if (lane == 0 && row < N_SIZE && t0 + t < M)
+                y[(b_idx * M + t0 + t) * N_SIZE + row] = TX(s);
+        }
+        """,
+    )
+    if mx.metal.is_available()
+    else None
+)
+
+
+# GMLX_F16_HEAD_ROWS=0 keeps the first head gemv kernel (same sums).
+_HEAD_ROWS_ON = env_bool("GMLX_F16_HEAD_ROWS", True)
+
+
+def _head_rows_plan(M: int) -> tuple[int, int, int]:
+    """(rows a pass T, weight steps ahead U, simdgroups S) for M rows."""
+    if M <= 4:
+        return M, 2, 4
+    if M <= 8:
+        return 4, 2, 4
+    return 8, 1, 2
+
+
 def _f16_head_gemv(x, w):
     """x [B, M, K], w [N, K] (dense bf16/f16) -> [B, M, N] == x @ w.T.
     M-stationary GEMV-ext; ~95% of peak at M=2..8 where mx.matmul is ~68%."""
@@ -2003,6 +2083,20 @@ def _f16_head_gemv(x, w):
         return x @ w.T
     B, M, Kd = x.shape
     Nd = w.shape[0]
+    if _HEAD_ROWS_ON and _F16_HEAD_ROWS is not None and Kd % 8 == 0:
+        T, U, S = _head_rows_plan(int(M))
+        passes = (M + T - 1) // T
+        tiles = (Nd + 4 * S - 1) // (4 * S)
+        return _F16_HEAD_ROWS(
+            inputs=[mx.contiguous(x), w],
+            template=[("TX", x.dtype), ("TW", w.dtype), ("M", int(M)),
+                      ("K", int(Kd)), ("N_SIZE", int(Nd)), ("T", T), ("U", U),
+                      ("S", S), ("PASSES", passes)],
+            grid=(32, S * tiles, B * passes),
+            threadgroup=(32, S, 1),
+            output_shapes=[(B, M, Nd)],
+            output_dtypes=[x.dtype],
+        )[0]
     BN = (32 // 8) * 2  # ROWS_PER_SG * NSG
     n_groups = (Nd + BN - 1) // BN
     return _F16_HEAD_GEMV(
