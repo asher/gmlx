@@ -279,7 +279,7 @@ fusions.
 | `GMLX_HADAMARD_ROTATE=0` | Skip the Hadamard-fold rotation. The model produces garbage, and a benchmark measures the whole cost of the rotation. |
 | `GMLX_KQ_OUT_SCALE=0` | Apply NVFP4 weight scales in a multiply after each projection instead of inside the mlx-kquant kernels. The fusions then skip the scaled projections. |
 | `GMLX_KQ_ROUTER_MM=0` | Run the Qwen4 MoE router as a matmul and a router op at 1 to 16 rows, instead of the one mlx-kquant op that computes its logits itself. |
-| `GMLX_KQ_SKINNY=0` | Run the routers and dense projections that take the mlx-kquant skinny matmul at a few rows on the stock matmul instead. |
+| `GMLX_KQ_SKINNY=0` | Run the routers and dense projections that take the mlx-kquant skinny matmul at a few rows, and the Qwen4 one-op router at 1 to 16, on the stock matmul. |
 | `GMLX_MOE_GATEUP_CONCAT=0` | Disable the prefill gate and up expert concat, which trades a second resident copy of the wire bytes for one gather. |
 | `GMLX_MOE_GATEUP_CONCAT_MAX_MB` | Cap the concat copies at this many MB, stamping layers in order until the cap is reached. |
 | `GMLX_MOE_GATEUP_CONCAT_HEADROOM_GB` | Skip a concat copy that would leave less than this many GB under the memory ceiling. `0` turns the check off. |
@@ -353,9 +353,9 @@ fusions.
 | `GMLX_IMAGE_LORA_PLACEMENT` | How image LoRA pairs for q, k or v run on a fused `qkv` weight: `block` (default) as one block-diagonal pair, `slice` per band, `split` with a split base. |
 | `GMLX_IMAGE_KQ_ROUTES=0` | Run the image ops that have mlx-kquant kernels on stock ops. `glu,qk` keeps those two routes; the routes are in the table below. |
 
-`GMLX_KQ_SKINNY=0` runs a fused MoE block's router and the DeepSeek-V4 dense
-projections at verify widths 2 to 16, and the Nemotron-H, K2 Horizon, Flint
-and Beam routers at 2 to 64 rows, on the stock matmul. With
+`GMLX_KQ_SKINNY=0` runs a fused MoE block's router at 2 to 64 rows, the
+DeepSeek-V4 dense projections at verify widths 2 to 16, and the Nemotron-H,
+K2 Horizon, Flint and Beam routers at 2 to 64 rows, on the stock matmul. With
 `GMLX_MOE_ROW_MAP` unset, q4_k and q6_k experts take the sorted copy and the
 other codecs read the rows through the sort's row map.
 `GMLX_HY4_IDX_W_ROWS=0` covers a decode step, a verify block and a short
