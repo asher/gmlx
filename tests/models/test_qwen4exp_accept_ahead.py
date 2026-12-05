@@ -129,7 +129,7 @@ def _seed(d):
     """The seed an accept left: token, confidence, hidden."""
     tok = d._seed_token.tolist()
     conf = d._seed_conf
-    if conf is not None and not isinstance(conf, float):
+    if conf is not None:
         conf = float(conf.reshape(-1)[0].item())
     return tok, conf, np.array(d._seed_hidden.astype(mx.float32))
 
@@ -176,7 +176,7 @@ def test_the_accept_keeps_the_rows_the_walk_accepted(monkeypatch, calls, k,
         # the seed is row k's pick and confidence, and the rows differ
         confs = confs.tolist()
         assert len(set(confs)) == got.rows
-        assert got.d._seed_conf == confs[k]
+        assert got.d._seed_conf.tolist() == [confs[k]]
         assert got.d._seed_token.tolist() == [[picks.tolist()[0][k]]]
     else:
         assert picks is None and confs is None
@@ -187,8 +187,11 @@ def test_the_accept_keeps_the_rows_the_walk_accepted(monkeypatch, calls, k,
     # engine has nothing to submit and the draft nothing to wait for
     assert got.d._seed_ready is greedy
     assert (got.d.draft_eval_state() == []) is greedy
-    if greedy:
-        assert isinstance(got.d._seed_conf, float)
+    # the seed is arrays of the plain accept's types either way
+    assert got.d._seed_token.dtype == ref.d._seed_token.dtype
+    assert got.d._seed_token.shape == ref.d._seed_token.shape
+    assert got.d._seed_conf.dtype == ref.d._seed_conf.dtype
+    assert got.d._seed_conf.shape == ref.d._seed_conf.shape
     _same_head(got, ref, greedy)
     assert got.d._seed_ready is False
 
@@ -362,13 +365,48 @@ def test_the_engine_state_of_one_row_does_not_fold_the_tail(monkeypatch):
     assert base == [1]
 
 
-def test_a_confidence_already_read_picks_the_draft_count(monkeypatch):
+def test_the_draft_count_reads_one_row_or_the_mean_of_a_batch(monkeypatch):
     got = _Round(monkeypatch, ladder="0.9:5,0.5:3,0:1")
     d = got.d
-    assert d._draft_count(0.95, 6) == 5
-    assert d._draft_count(0.7, 6) == 3
-    assert d._draft_count(0.2, 6) == 1
+    assert d._draft_count(mx.array([0.95]), 6) == 5
+    assert d._draft_count(mx.array([0.7]), 6) == 3
+    assert d._draft_count(mx.array([0.2]), 6) == 1
     assert d._draft_count(mx.array([0.95, 0.5]), 6) == 3
+    assert d._draft_count(mx.array([0.95, 0.95]), 6) == 5
+
+
+@pytest.mark.parametrize("ahead", [True, False])
+def test_a_row_joins_a_round_whose_seed_was_read_ahead(monkeypatch, ahead):
+    """A second row joins the speculating one before its next draft: the
+    seed read from an accept ahead joins the new row's as the plain
+    accept's does, and the batch's seed is submitted and waited for."""
+    got = _Round(monkeypatch, ladder="0:2")
+    if ahead:
+        got.ahead(1)
+    got.accept(1)
+    d, args = got.d, got.args
+    assert d._seed_ready is ahead
+    mx.random.seed(23)
+    prompt = mx.random.randint(0, args.vocab_size, (1, 8))
+    out = got.lm(prompt, cache=got.lm.make_cache(), return_hidden=True)
+    first = mx.argmax(out.logits[:, -1, :], axis=-1).astype(mx.int32)
+    d.inject_rows(prompt, out.hidden_states[-1], first, None, greedy=True)
+    assert d._seed_ready is False
+    assert d._seed_token.shape == (2, 1) and d._seed_conf.shape == (2,)
+    assert d._seed_token.dtype == mx.uint32
+    assert d._seed_conf.dtype == mx.float32
+    assert len(d.draft_eval_state()) > 2
+    waits = []
+    real = mx.eval
+    monkeypatch.setattr(mx, "eval", lambda *a: waits.append(len(a))
+                        or real(*a))
+    block = d.draft_block(first, out.hidden_states[-1][:, -1:], None, BLOCK,
+                          None, greedy=True)
+    monkeypatch.setattr(mx, "eval", real)
+    assert waits == [2] and block.shape == (2, 2)
+    mx.eval(block)
+    d.filter_batch([1])
+    assert d._seed_token is None and len(d._cache[0].rows) == 1
 
 
 # --- the round loop ----------------------------------------------------------

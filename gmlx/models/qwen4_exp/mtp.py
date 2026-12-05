@@ -660,11 +660,12 @@ class Qwen4ExpMTPDrafter(QwenMTPDrafter):
             return False
         self._seed_hidden = self._next_hidden(h[:, k:k + 1])
         if tok is not None:
-            # Evaluated behind the forward: the reads wait for it alone.
+            # Evaluated behind the forward: the reads wait for it alone,
+            # and the seed is arrays made here, as a pick leaves them.
             self._seed_token = mx.array([[tok.tolist()[0][k]]],
-                                        dtype=token_dtype)
-            self._seed_conf = (None if conf is None
-                               else float(conf.tolist()[k]))
+                                        dtype=tok.dtype)
+            self._seed_conf = (None if conf is None else mx.array(
+                [conf.tolist()[k]], dtype=conf.dtype))
             self._seed_ready = True
         else:
             row = logits[:, k:k + 1]
@@ -685,14 +686,14 @@ class Qwen4ExpMTPDrafter(QwenMTPDrafter):
             verify_hidden, draft_tokens, accepted, new_tokens, sampler,
             token_dtype, greedy)
 
-    def _draft_count(self, conf, block_size: int) -> int:
+    def _draft_count(self, conf: Optional[mx.array], block_size: int) -> int:
         """Drafts this round, seed included, at most block_size - 1. A
         batch drafts one length for every row, from the rows' mean
-        confidence. ``conf`` is an array or a float already read."""
+        confidence. One row's is read as it is: a mean is a step of the
+        GPU's."""
         n = block_size - 1
         if self._ladder and conf is not None:
-            c = (conf if isinstance(conf, float)
-                 else float(conf.mean().item()))
+            c = float((conf if conf.size == 1 else conf.mean()).item())
             for step_conf, drafts in self._ladder:
                 if c >= step_conf:
                     n = min(n, drafts)
