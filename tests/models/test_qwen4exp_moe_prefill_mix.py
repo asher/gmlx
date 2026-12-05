@@ -225,3 +225,89 @@ def test_a_block_of_another_member_keeps_the_ops(combines):
     out = block(mx.random.normal((1, 70, 64)))
     mx.eval(out)
     assert combines == [] and out.shape == (1, 70, 64)
+
+
+def _placed(layer):
+    """The install of a load that keeps its experts in memory, such as
+    one that streams its lookup table alone: the expert module in the
+    stream wrapper, every width routed to the GPU."""
+    from gmlx.stream.expert_streaming import install_expert_streaming
+
+    n, _ = install_expert_streaming(SimpleNamespace(layers=[layer]))
+    sw = layer.mlp.switch_mlp
+    assert n == 1
+    assert type(sw).__name__ == "_FusedKQuantSwitchGLU_CPUOffload"
+    assert sw._kq_gpu_tokens_default == 1
+    assert not getattr(sw, "_kq_cpu_only", False)
+    return sw
+
+
+@pytest.mark.parametrize("B,T", [(1, 300), (2, 41)])
+def test_a_wrapper_that_streams_nothing_keeps_the_kernel(monkeypatch,
+                                                         combines, B, T):
+    layer = _layer()
+    x = _x(B, T)
+    want = layer.mlp(x)
+    mx.eval(want)
+    assert combines == [(B * T * 8, 256)]
+    sw = _placed(layer)
+    got = layer.mlp(x)
+    mx.eval(got)
+    assert combines == [(B * T * 8, 256)] * 2
+    assert mx.array_equal(got, want).item()
+    assert mx.array_equal(got, _ops(layer, x, monkeypatch)).item()
+    # the wrapper's own call still gives the member's rows
+    inds, scores = _route(layer, x)
+    rows = (sw(x, inds) * scores[..., None]).sum(axis=-2)
+    assert mx.array_equal(sw.kq_prefill_mixed(x, inds, scores), rows).item()
+
+
+@pytest.mark.parametrize("why", [
+    "cpu_only", "gpu_tokens_off", "below_gpu_tokens", "prefetcher", "feeder",
+    "decode_feeder", "phase_stats", "unmapped_stacks", "own_forward_under",
+    "own_forward_over"])
+def test_a_wrapper_with_work_of_its_own_keeps_its_call(monkeypatch, why):
+    import gmlx.stream.expert_streaming as xs
+    from gmlx.stream.stack_unmap import STAMP
+
+    layer = _layer()
+    x = _x(1, 90)
+    inds, scores = _route(layer, x)
+    if why == "own_forward_under":
+        sw = layer.mlp.switch_mlp
+        base = type(sw)
+        object.__setattr__(sw, "__class__", type(
+            "_Own", (base,),
+            {"__call__": lambda self, *a, **k: base.__call__(self, *a, **k)}))
+        sw = layer.mlp.switch_mlp
+        n, _ = xs.install_expert_streaming(SimpleNamespace(layers=[layer]))
+        assert n == 1 and type(sw).__name__ == "_Own_CPUOffload"
+        assert sw._kq_plain_call(90)
+        assert sw.kq_prefill_mixed(x, inds, scores) is None
+        return
+    sw = _placed(layer)
+    assert sw.kq_prefill_mixed(x, inds, scores) is not None
+    if why == "cpu_only":
+        object.__setattr__(sw, "_kq_cpu_only", True)
+    elif why == "gpu_tokens_off":
+        monkeypatch.setenv("GMLX_STREAM_GPU_TOKENS", "0")
+    elif why == "below_gpu_tokens":
+        monkeypatch.setenv("GMLX_STREAM_GPU_TOKENS", "90")
+        assert sw.kq_prefill_mixed(x, inds, scores) is not None
+        monkeypatch.setenv("GMLX_STREAM_GPU_TOKENS", "91")
+    elif why == "prefetcher":
+        object.__setattr__(sw, "_kq_prefetcher", object())
+    elif why == "feeder":
+        object.__setattr__(sw, "_kq_feeder", object())
+    elif why == "decode_feeder":
+        object.__setattr__(sw, "_kq_decode_feeder", object())
+    elif why == "phase_stats":
+        monkeypatch.setattr(xs, "_PHASE", {})
+    elif why == "unmapped_stacks":
+        object.__setattr__(sw, STAMP, {})
+    elif why == "own_forward_over":
+        wrap = type(sw)
+        object.__setattr__(sw, "__class__", type(
+            "_Over", (wrap,),
+            {"__call__": lambda self, *a, **k: wrap.__call__(self, *a, **k)}))
+    assert sw.kq_prefill_mixed(x, inds, scores) is None

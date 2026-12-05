@@ -1200,6 +1200,21 @@ def _make_fused_kquant(base_cls, caps):
                 object.__setattr__(self, "_kq_gate_up_pending", False)
             return gu
 
+        def _kq_fused_forward(self, n_tokens: int) -> bool:
+            """Whether ``__call__`` of ``n_tokens`` runs this class's
+            forward and nothing else: its own, or a streaming wrapper's
+            that hands such a call on as it is (``_kq_plain_call``: the
+            experts in memory, the width on the GPU). Not another
+            subclass's forward, and not a wrapper that stages, sheds or
+            counts."""
+            cls = type(self)
+            if cls.__call__ is _FusedKQuantSwitchGLU.__call__:
+                return not getattr(self, "_kq_scores_sink", False)
+            base = vars(cls).get("_kq_offload_base")
+            return (base is not None
+                    and base.__call__ is _FusedKQuantSwitchGLU.__call__
+                    and self._kq_plain_call(n_tokens))
+
         def kq_prefill_mixed(self, x, indices, scores):
             """A sorted-prefill forward with the unsort, the score product
             and the sum over the routed slots as one kernel that has the
@@ -1213,11 +1228,10 @@ def _make_fused_kquant(base_cls, caps):
             does not take the inputs. GMLX_MOE_MIX_BITS=0 turns it off."""
             k = indices.shape[-1]
             if (not _MIX_BITS_ENABLED or indices.size < 64 or self.training
-                    or type(self).__call__ is not _FusedKQuantSwitchGLU.__call__
+                    or not self._kq_fused_forward(indices.size // k)
                     or self._fused_ok(x, indices)
                     or getattr(self, "_kq_arena_rows", False)
                     or getattr(self, "_kq_in_split", False)
-                    or getattr(self, "_kq_scores_sink", False)
                     or getattr(self, "_kq_shexp_mod", None) is not None
                     or self.__dict__.get("_kq_wide_store") is not None
                     or scores.dtype not in (mx.bfloat16, mx.float16)

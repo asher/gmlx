@@ -37,6 +37,7 @@ from .budget import (_decode_arena_bytes, _prefill_ring_reason,
                      _ram_floor_bytes, arena_ceiling_bytes,
                      outside_ceiling_bytes, pool_override)
 from .budget import pool_bytes as _priced_pool_bytes
+from .stack_unmap import STAMP as _STACKS_STAMP
 from .stack_unmap import stacks_remapped, unmap_stacks
 from .wired_limit import (LIMIT_LOCK, _neutralize_wired_limit_sweep,
                           configure_cpu_device)
@@ -904,6 +905,28 @@ def install_expert_streaming(
 
             class _CPUOffload(cls):
                 _kq_scores_sink = True
+                # The class whose forward this one wraps.
+                _kq_offload_base = cls
+
+                def _kq_plain_call(self, n_tokens: int) -> bool:
+                    """Whether a call of ``n_tokens`` does nothing here but
+                    the base's forward on the default stream: the experts
+                    are in memory, the width runs on the GPU, and nothing
+                    is staged, counted or mapped back for it. The base may
+                    then run a form of its forward that does not pass
+                    through ``__call__``."""
+                    if (getattr(self, "_kq_cpu_only", False)
+                            or _PHASE is not None
+                            or getattr(self, "_kq_prefetcher", None) is not None
+                            or getattr(self, "_kq_feeder", None) is not None
+                            or getattr(self, "_kq_decode_feeder", None)
+                            is not None
+                            or getattr(self, _STACKS_STAMP, None) is not None):
+                        return False
+                    gpu_tokens = _stream_gpu_tokens(getattr(
+                        self, "_kq_gpu_tokens_default",
+                        _STREAM_GPU_TOKENS_DEFAULT))
+                    return 0 < gpu_tokens <= n_tokens
 
                 def __call__(self, x, indices, *args, **kwargs):
                     # Extra args pass through untouched (e.g. deepseek-v4
