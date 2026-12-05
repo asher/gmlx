@@ -230,6 +230,13 @@ fusions.
 | `GMLX_Q4_QSA_ROWS_SDPA=0` | Qwen4 and Flash-Next sparse attention over a decode row or a block of queries gathers its pages, not reading them in place through kq paged rows. |
 | `GMLX_Q4_QSA_ROWS_DECODE=0` | A Qwen4 or Flash-Next decode step past the sparse boundary keeps the paged decode kernel, not kq paged rows. Its low bits change. |
 | `GMLX_Q4_QSA_ROWS_PREFILL=0` | A Flash-Next prefill chunk past the sparse boundary keeps the block-sparse kernel, not kq paged rows, on a GPU with tensor-op units. |
+| `GMLX_Q4_F32_SKINNY=0` | A Qwen4 projection with a 16-bit weight reads a float32 decode row through MLX's matmul, which copies the whole weight to float32 on each call. Much slower. |
+| `GMLX_Q4_ROW1_GEMV=1` | A one-row Qwen4 float32 projection runs the multi-row gemv, not kq `skinny_matmul`. Faster on M5 Ultra. Its low bits change. |
+| `GMLX_Q4_GATHER_SEL=0` | A Qwen4 sparse decode gathers K and V through a row index built first, not from the block selection inside the gather kernel. Same bits. |
+| `GMLX_Q4_ATTN_Q16=1` | Round a Qwen4 decode or verify query of float32 streams to the cache's 16-bit dtype before attention. Faster at 4 to 8 rows. Its low bits change. |
+| `GMLX_Q4_FUSED_PAIRS=N` | Most row and expert pairs a Qwen4 MoE call keeps on the fused expert gathers. Default `GMLX_Q4_MOE_BLOCK_ROWS` times top_k, plus one. |
+| `GMLX_Q4_MTP_NARROW=0` | The Qwen4 draft head's hyper-connection mixers keep float32 rows for its float projections. Slower drafts. Served tokens are the same: the target verifies them. |
+| `GMLX_GDN_SPLIT_CONV=0` | The fused gated-delta decode joins the conv window into one array first, not reading the cached rows and the new row in place. Same bits. |
 | `GMLX_FUSED_MOE_SWIGLU_OAI=0` | Run MiniMax-M3 MoE layers on the stock expert gathers, with the shared expert as its own MLP. `=1` fuses every codec, even where that is slower. |
 | `GMLX_FUSED_MOE_SITU=0` | Run Kimi K3 and Inkling 2 experts on the stock gathers instead of the fused situ gate and up gather. |
 | `GMLX_FUSED_MOE_SHEXP_OAI=0` | Run the MiniMax-M3 shared expert as its own MLP instead of inside the fused expert kernels. Slower. |
