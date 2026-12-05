@@ -1400,6 +1400,17 @@ def _indexer_proj(lin, x: mx.array) -> mx.array:
     return lin(x)
 
 
+def _indexer_proj_rows(lin, x: mx.array):
+    """``_indexer_proj`` of every row of a ``[B, 1, K]`` decode input in one
+    kq.skinny_matmul call, ``[B, 1, N]``, or None where the kernel does
+    not apply. The kernel computes each row as its one-row call does."""
+    B, L, K = x.shape
+    if (L != 1 or B > 16 or type(lin) is not nn.Linear or "bias" in lin
+            or K % 4 or (fn := _kq_skinny(x.dtype, lin.weight.dtype)) is None):
+        return None
+    return fn(x.reshape(1, B, K), lin.weight).reshape(B, 1, -1)
+
+
 _kq_score_geom: dict = {}
 
 
@@ -2422,7 +2433,7 @@ class QSAIndexer(nn.Module):
             output_dtypes=[out_t],
         )[0]
 
-    def _fused_queries(self, x: mx.array, offset: int, dtype):
+    def _fused_queries(self, x: mx.array, offset: int, dtype, qp=None):
         """``_queries(x, offset).astype(dtype)`` with the norm, rope and
         cast in one kernel, or None where the kernel does not apply (as
         ``_fused_finish``)."""
@@ -2435,7 +2446,7 @@ class QSAIndexer(nn.Module):
                 or D % 4 or self.rotary_dims % 2 or self.rotary_dims > D
                 or (kern := _norm_rope()) is None):
             return None
-        q = _indexer_proj(self.q_proj, x)
+        q = _indexer_proj(self.q_proj, x) if qp is None else qp
         t = mx.float32 if mx.float32 in (q.dtype, w.dtype) else q.dtype
         fp = getattr(self, "_query_fp", None)
         if fp is None:
@@ -2469,29 +2480,32 @@ class QSAIndexer(nn.Module):
         return _apply_rope_cos_sin(pooled[:, None], cos, sin,
                                    self.rotary_dims)[:, 0]
 
-    def _queries(self, x: mx.array, offset: int, cos, sin) -> mx.array:
-        """Normed, roped indexer queries ``[B, H, L, D]``."""
+    def _queries(self, x: mx.array, offset: int, cos, sin,
+                 qp=None) -> mx.array:
+        """Normed, roped indexer queries ``[B, H, L, D]``. ``qp``: the
+        query projection of ``x``, when computed already."""
         B, L, _ = x.shape
-        q = _indexer_proj(self.q_proj, x).reshape(B, L, self.n_heads,
-                                                  self.head_dim)
+        q = _indexer_proj(self.q_proj, x) if qp is None else qp
+        q = q.reshape(B, L, self.n_heads, self.head_dim)
         q = self.q_norm(q).transpose(0, 2, 1, 3)
         if cos is not None:
             return _apply_rope_cos_sin(q, cos, sin, self.rotary_dims)
         return self._rope(q, offset)
 
     def scores(self, x: mx.array, blocks: mx.array, offset: int,
-               cos=None, sin=None) -> mx.array:
+               cos=None, sin=None, qp=None) -> mx.array:
         """``[B, L, n_blocks]`` f32 block scores for the queries in ``x``."""
-        q = self._queries(x, offset, cos, sin)
+        q = self._queries(x, offset, cos, sin, qp)
         s = q.astype(mx.float32) @ blocks.astype(mx.float32)[:, None].transpose(0, 1, 3, 2)
         s = mx.maximum(s, 0).sum(axis=1)
         return s * (1.0 / math.sqrt(self.head_dim))
 
     def select(self, x: mx.array, ik_all: mx.array, cache, offset: int,
                cos=None, sin=None, pos_all=None, selector=None,
-               key_len=None):
+               key_len=None, qp=None):
         """Top-k complete blocks per query, or None when every query is
-        still dense. Returns ``(blocks [B, L, topk], complete_counts [L])``."""
+        still dense. Returns ``(blocks [B, L, topk], complete_counts [L])``.
+        ``qp``: the query projection of ``x``, when computed already."""
         B, L, _ = x.shape
         if key_len is None:
             key_len = ik_all.shape[1]
@@ -2540,9 +2554,10 @@ class QSAIndexer(nn.Module):
             # build that takes 8 queries and the block key tail scores the
             # whole block in one call; an older one takes 4 queries a call
             # and one key segment.
-            q = self._fused_queries(x, offset, sdt) if cos is None else None
+            q = (self._fused_queries(x, offset, sdt, qp) if cos is None
+                 else None)
             if q is None:
-                q = self._queries(x, offset, cos, sin).astype(sdt)
+                q = self._queries(x, offset, cos, sin, qp).astype(sdt)
             blocks = blocks.astype(sdt)
             if btail is not None:
                 btail = btail.astype(sdt)
@@ -2576,7 +2591,7 @@ class QSAIndexer(nn.Module):
             return sel, complete
         if btail is not None:
             blocks = mx.concatenate([blocks, btail], axis=1)
-        s = self.scores(x, blocks, offset, cos=cos, sin=sin)
+        s = self.scores(x, blocks, offset, cos=cos, sin=sin, qp=qp)
         valid = mx.arange(n_blocks)[None, None, :] < complete[None, :, None]
         s = mx.where(valid, s, -mx.inf)
         if kq_ok:
@@ -2974,6 +2989,10 @@ class Attention(nn.Module):
             q, k = self._rope(q, offs), self._rope(k, offs)
             roped = True
             k, v, ik = _rows_cache_dtypes(rows, k, v, ik)
+        # One indexer query projection for every row, bit for bit the
+        # row's own.
+        iq = (_indexer_proj_rows(self.indexer.q_proj, x)
+              if "indexer" in self else None)
         outs = []
         for i, row in enumerate(rows):
             s = slice(i, i + 1)
@@ -2982,14 +3001,15 @@ class Attention(nn.Module):
                 xi, q[s], k[s], v[s], None if ik is None else ik[s],
                 create_attention_mask(xi, row), row,
                 None if positions is None else positions[:, s],
-                roped=roped))
+                roped=roped, iq=None if iq is None else iq[s]))
         return outs[0] if len(outs) == 1 else mx.concatenate(outs, axis=0)
 
     def _attend(self, x, q, k, v, ik, mask, cache, positions,
-                roped=False) -> mx.array:
+                roped=False, iq=None) -> mx.array:
         """Rope, the cache append, the block selection and the attention
         core over one cache: ``[B, H, L, D]``. ``x`` is the layer input the
-        indexer queries project from. ``roped``: q and k come roped."""
+        indexer queries project from. ``roped``: q and k come roped.
+        ``iq``: the indexer query projection of ``x``, when computed."""
         B, L, _ = x.shape
         H, Hkv, D = self.num_attention_heads, self.num_key_value_heads, self.head_dim
         offset = cache.offset if cache is not None else 0
@@ -3028,7 +3048,7 @@ class Attention(nn.Module):
                 selection = self.indexer.select(
                     x, None, cache, offset, cos=cos, sin=sin,
                     pos_all=cache.pos, selector=self._mrope_selector,
-                    key_len=cache.offset)
+                    key_len=cache.offset, qp=iq)
                 if not seg:
                     k, v = cache.kv_full()
             elif cache is not None:
