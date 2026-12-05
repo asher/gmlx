@@ -304,8 +304,8 @@ def test_float32_rows_take_their_kernel(monkeypatch, row1_lever, lever):
     ("lever_off", "skinny"), ("row1_gemv", "gemv")])
 def test_one_float32_row_takes_the_mlx_order_kernel(monkeypatch, row1_lever,
                                                     case, route):
-    """One row of a half weight in whole 128-input steps, whole 4-row
-    groups and K under 16 N takes the MLX-order kernel; any other weight,
+    """One row of a half weight in whole 128-input steps, N in fours and
+    K under 16 N takes the MLX-order kernel; any other weight,
     GMLX_Q4_ROW1_MLX=0 and GMLX_Q4_ROW1_GEMV keep their routes."""
     seen = _routes(monkeypatch)
     monkeypatch.setattr(

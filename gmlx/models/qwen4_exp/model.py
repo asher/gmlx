@@ -5026,6 +5026,8 @@ class _F32RowLinear(nn.Linear):
 # the bits of x @ w.astype(float32).T while it reads the half weight. A
 # row's sums do not depend on how rows are spread, so R rows a simdgroup,
 # B simdgroups a threadgroup and U steps of loads issued ahead are free.
+# One row a simdgroup is the fastest in a decode step, where sibling
+# projections share the GPU; U and B move it little.
 _ROW1_MLX_SRC = r"""
     const int K = int(w_shape[1]);
     const int N = int(w_shape[0]);
@@ -5066,7 +5068,7 @@ _ROW1_MLX_SRC = r"""
     if (lane == 0)
         for (int r = 0; r < R; ++r) y[row0 + r] = res[r];
 """
-_ROW1_MLX_R, _ROW1_MLX_U, _ROW1_MLX_B = 4, 2, 8
+_ROW1_MLX_R, _ROW1_MLX_U, _ROW1_MLX_B = 1, 2, 4
 
 
 @functools.lru_cache(maxsize=None)
@@ -5077,10 +5079,12 @@ def _row1_mlx_kernel():
 
 
 def _row1_mlx_fits(w) -> bool:
-    """The kernel's shapes: whole 128-input steps, whole R-row groups, and
-    K under 16 N (from there MLX splits K across simdgroups)."""
+    """The weights this route takes: whole 128-input steps, N in fours and
+    K under 16 N (from there MLX splits K across simdgroups). The kernel
+    reads any N; a weight off the fours keeps kq.skinny_matmul and its
+    sums."""
     return (w.ndim == 2 and w.shape[1] % 128 == 0
-            and w.shape[0] % _ROW1_MLX_R == 0
+            and w.shape[0] % 4 == 0
             and w.shape[1] < 16 * w.shape[0]
             and w.dtype in (mx.bfloat16, mx.float16))
 
