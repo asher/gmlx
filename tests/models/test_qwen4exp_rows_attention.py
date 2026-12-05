@@ -1,8 +1,8 @@
-"""Verify-width blocks past the sparse boundary on the kq paged-rows
-kernel: each query walks its own selected blocks and its own tail block,
-with K and V read in place. The outputs match the gathered path with the
-rows in the cache tail and in its base, and the blocks the kernel does not
-serve keep the gathered path."""
+"""Decode rows and verify-width blocks past the sparse boundary on the kq
+paged-rows kernel: each query walks its own selected blocks and its own
+tail block, with K and V read in place. The outputs match the gathered
+path with the rows in the cache tail and in its base, and the blocks the
+kernel does not serve keep the gathered path."""
 
 from __future__ import annotations
 
@@ -88,6 +88,41 @@ def test_rows_kernel_matches_gathered(monkeypatch, dtype, cap):
 
 
 @gpu_only
+@pytest.mark.parametrize("dtype", [mx.bfloat16, mx.float16])
+@pytest.mark.parametrize("cap", [8, 0])
+def test_a_decode_row_reads_the_cache_in_place(monkeypatch, dtype, cap):
+    """One-row steps past the sparse boundary, at every remainder of the
+    offset and through folds of the tail, between verify blocks: the rows
+    kernel on the base and the tail (``cap`` 8) or on one buffer (``cap``
+    0), against the paged decode kernel with the lever off."""
+    rows = q4._kq_paged_rows()
+    if rows is None:
+        pytest.skip("kq.sdpa_paged_rows unavailable")
+    layer = _layer(256, dtype)
+    widths = [1, 1, 1, 1, 3, 1, 1, 1, 1, 1, 1, 1, 1, 1, 4, 1]
+    calls = []
+
+    @functools.wraps(rows)
+    def spy(*args, **kw):
+        calls.append((args[0].shape[2], len(args)))
+        return rows(*args, **kw)
+
+    monkeypatch.setattr(q4, "_kq_rows_fn", spy)
+    got = _steps(layer, widths, cap, monkeypatch)
+    assert [c[0] for c in calls] == widths
+    # nine operands: the base and the tail; six: one buffer
+    assert all(n == (9 if cap else 6) for _, n in calls)
+    calls.clear()
+    monkeypatch.setenv("GMLX_Q4_QSA_ROWS_DECODE", "0")
+    ref = _steps(layer, widths, cap, monkeypatch)
+    assert [c[0] for c in calls] == [w for w in widths if w > 1]
+    for w, a, b in zip(widths, got, ref):
+        a, b = a.astype(mx.float32), b.astype(mx.float32)
+        rel = float(mx.sqrt(((a - b) ** 2).sum() / (b ** 2).sum()))
+        assert rel < REL_BOUND[dtype], (w, rel)
+
+
+@gpu_only
 def test_rows_kernel_declines_what_it_does_not_serve(monkeypatch):
     if q4._kq_paged_rows() is None:
         pytest.skip("kq.sdpa_paged_rows unavailable")
@@ -95,9 +130,13 @@ def test_rows_kernel_declines_what_it_does_not_serve(monkeypatch):
     q = mx.zeros((1, 12, 4, 256), mx.bfloat16)
     k = mx.zeros((1, 2, 64, 256), mx.bfloat16)
     assert layer._rows_kernel(q, k, k, None, False, 4) is not None
-    # one row is the paged decode kernel's; past 16 rows is prefill, served
-    # only on tensor-op GPUs and with the lever on
+    # one row is the paged decode kernel's with its lever off; past 16 rows
+    # is prefill, served only on tensor-op GPUs and with the lever on
+    assert layer._rows_kernel(q, k, k, None, False, 1) is not None
+    monkeypatch.setenv("GMLX_Q4_QSA_ROWS_DECODE", "0")
     assert layer._rows_kernel(q, k, k, None, False, 1) is None
+    assert layer._rows_kernel(q, k, k, None, False, 2) is not None
+    monkeypatch.delenv("GMLX_Q4_QSA_ROWS_DECODE")
     assert (layer._rows_kernel(q, k, k, None, False, 17) is not None) == (
         q4._kq_rows_prefill())
     monkeypatch.setenv("GMLX_Q4_QSA_ROWS_PREFILL", "0")

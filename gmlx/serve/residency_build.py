@@ -33,10 +33,12 @@ def _warn_if_batch_unsafe(model_path: str) -> None:
         return
     _batch_unsafe_warned.add(model_path)
     try:
-        from gguf import GGUFReader
+        # The header scan, not gguf-py's reader, which takes seconds on a
+        # large vocabulary.
+        from gmlx.load.headerscan import scan_gguf
 
-        f = GGUFReader(model_path, "r").fields.get("general.architecture")
-        arch = bytes(f.parts[f.data[0]]).decode("utf-8") if f is not None else ""
+        kv = scan_gguf(model_path, include_tensors=False).kv
+        arch = str(kv.get("general.architecture") or "")
     except Exception:
         return  # advisory warning only; an unreadable header stays silent
     if arch in _BATCH_UNSAFE_ARCHES:

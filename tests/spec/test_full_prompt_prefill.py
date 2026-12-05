@@ -1410,7 +1410,10 @@ def test_width_cap_gated_batch_matches_ungated_greedy(mtp_model, monkeypatch,
     spec._width_cap_memo = ("", None)
     ref = _run_mtp(model, drafter, tokenizer, ids, N_DECODE)
 
-    monkeypatch.setenv("GMLX_MTP_WIDTH_CAP", "2")      # B=3 > 2 -> gated
+    # Cap 1: a model whose prompts prefill one at a time batches its rows
+    # as they arrive, and a short reply can end before the third joins, so
+    # only two live rows are certain.
+    monkeypatch.setenv("GMLX_MTP_WIDTH_CAP", "1")
     monkeypatch.setenv("GMLX_MTP_MIXED", "0")
     spec._width_cap_memo = ("", None)
     spec._width_cap_logged.clear()
@@ -1419,7 +1422,7 @@ def test_width_cap_gated_batch_matches_ungated_greedy(mtp_model, monkeypatch,
     err = capfd.readouterr().err
 
     assert "[spec] width-cap" in err, (
-        f"gate never fired at B=3 with cap=2; stderr: {err[-400:]}")
+        f"gate never fired with cap=1; stderr: {err[-400:]}")
     for i, (a, b) in enumerate(zip(ref, got)):
         assert a and b, f"row {i}: empty output (ref {len(a)}, gated {len(b)})"
         _assert_greedy_match(

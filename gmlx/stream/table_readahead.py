@@ -22,12 +22,22 @@ fault to take. ``GMLX_TABLE_READAHEAD_COUNT=1`` (``count_cold`` on a
 read-ahead) runs the page by page pass instead, which counts the pages
 it read and leaves the model's mapping alone.
 
-It reads the prompts of a server with a prompt cache, whose prompt
-batches keep each whole prompt in their cache metadata.
+It reads the prompts a prompt batch keeps whole: in its cache metadata
+on a server with a prompt cache, and as it was built from them on one
+without.
 ``GMLX_TABLE_READAHEAD=0`` turns it off and
 ``GMLX_TABLE_READAHEAD_WORKERS`` sets the reader count (16). The model's
 streaming owner holds it (``installs.STREAM_ATTRS``), so a release closes
 it with the other helpers.
+
+A prompt reads rows no earlier prompt read, so a table that is not in
+the page cache slows every new prompt until it is. When the experts stay
+in memory, the first prefill chunk also starts one thread that reads the
+whole table into the page cache, in file order (``warm``). It stops at
+the first block that would take free memory under the governor's kernel
+floor (4 GiB at least), so it never makes the kernel compress another app
+for it; the rows it did not reach are read ahead as before.
+``GMLX_TABLE_WARM=0`` turns it off.
 
 A table read from its file without the page cache (``table_pread``) is
 read ahead by rows instead: a prefill loop names the tokens of its next
@@ -61,8 +71,34 @@ _MADV_RANDOM = 1
 _TOUCH_STEP = 1024
 
 
+# One read of the warm, and the least free memory it leaves: the
+# governor's floor can be read as 0.
+_WARM_BLOCK = 8 << 20
+_WARM_FLOOR = 4 << 30
+
+
 def readahead_enabled() -> bool:
     return env_bool("GMLX_TABLE_READAHEAD", True)
+
+
+def _free_bytes() -> int | None:
+    """Free memory now, file cache not counted."""
+    try:
+        from gmlx.serve.kernel_vm import _sysctl_count
+
+        n = _sysctl_count("vm.page_free_count")
+    except Exception:
+        return None
+    return None if n is None else int(n) * os.sysconf("SC_PAGE_SIZE")
+
+
+def _warm_floor() -> int:
+    try:
+        from .budget import kernel_floor_bytes
+
+        return max(_WARM_FLOOR, int(kernel_floor_bytes()))
+    except Exception:
+        return _WARM_FLOOR
 
 
 def _workers() -> int:
@@ -131,6 +167,10 @@ class TableReadAhead:
         self._pending = 0
         self.stats = {"submits": 0, "tokens": 0, "pages": 0, "cold": 0,
                       "seconds": 0.0}
+        # Set by the attach when the experts stay in memory: the first
+        # prefill chunk then starts the warm.
+        self.warm_ok = False
+        self._warm_thread = None
         self._thread = threading.Thread(
             target=self._run, daemon=True, name="gmlx-table-ahead-hash")
         self._thread.start()
@@ -268,6 +308,78 @@ class TableReadAhead:
             pass
         return cold
 
+    def warm(self) -> bool:
+        """Start the read of the whole table into the page cache, once.
+        Returns whether this call started it."""
+        if (not self.warm_ok or self._warm_thread is not None
+                or not env_bool("GMLX_TABLE_WARM", True)):
+            return False
+        with self._lock:
+            if self._closed or self._warm_thread is not None:
+                return False
+            self._warm_thread = threading.Thread(
+                target=self._warm_run, daemon=True, name="gmlx-table-warm")
+            self._warm_thread.start()
+        return True
+
+    def _block_resident(self, off: int, n: int, vec) -> bool:
+        """Whether every page of the ``n`` bytes at page-aligned ``off``
+        is in the page cache."""
+        return (self._libc.mincore(self._addr + off, n, vec) == 0
+                and all(b & 1 for b in vec[:-(-n // self.page)]))
+
+    def _warm_run(self) -> None:
+        """Read the table in file order, a block at a time, skipping the
+        blocks that are in the page cache. Ends at the table's end, at a
+        close, or at the first block that would take free memory under
+        the floor."""
+        with self._idle:
+            if self._closed:
+                return
+            self._touching += 1
+        t0 = time.perf_counter()
+        lo = self.offset // self.page * self.page
+        end = self.offset + self.rows * self.row_bytes
+        read, why = 0, "done"
+        try:
+            floor = _warm_floor()
+            buf = bytearray(_WARM_BLOCK)
+            vec = (ctypes.c_ubyte * (_WARM_BLOCK // self.page + 1))()
+            off = lo
+            while off < end:
+                if self._closed:
+                    why = "closed"
+                    break
+                n = min(_WARM_BLOCK, end - off)
+                if self._block_resident(off, n, vec):
+                    off += n
+                    continue
+                free = _free_bytes()
+                if free is None:
+                    why = "free memory not readable"
+                    break
+                if free < n + floor:
+                    why = "free memory at the floor"
+                    break
+                got = os.preadv(self._fd, [memoryview(buf)[:n]], off)
+                if got <= 0:
+                    why = "short read"
+                    break
+                read += got
+                off += got
+        except OSError as exc:
+            why = str(exc)
+        finally:
+            self.stats["warm_bytes"] = read
+            self.stats["warm_seconds"] = time.perf_counter() - t0
+            self.stats["warm_end"] = why
+            with self._idle:
+                self._touching -= 1
+                self._idle.notify_all()
+        _log.info("table warm of %s: read %.1f of %.1f GiB in %.1f s (%s)",
+                  os.path.basename(self.path), read / 2**30,
+                  (end - lo) / 2**30, self.stats["warm_seconds"], why)
+
     def close(self) -> None:
         """Stop the threads, unmap, close. Idempotent. The coordinator
         drops what is still queued and exits. A worker inside a touch
@@ -313,11 +425,14 @@ def plan_spans(batch, n: int) -> list:
     about to run, as submissions for ``submit``: the chunk's own tokens
     first, then two steps past it. Each row whose prompt its cache
     metadata holds plans from its next token, or from where its last plan
-    ended. A row's next token is its prompt length less the real columns
-    still to run: the last ones of a left-padded row, the rest of its
-    suffix on a right-padded one. A prefix the prompt cache restored is
-    never read."""
+    ended. A batch with no metadata that starts from no cache (a server
+    with the prompt cache off) plans from the prompts it was built with.
+    A row's next token is its prompt length less the real columns still to
+    run: the last ones of a left-padded row, the rest of its suffix on a
+    right-padded one. A prefix the prompt cache restored is never read."""
     meta = getattr(batch, "_apc_meta", None) or ()
+    if not meta:
+        meta = getattr(batch, "_cold_prompt_ids", None) or ()
     if not meta:
         return []
     embeds = getattr(batch, "_inputs_embeds", None)
@@ -330,7 +445,7 @@ def plan_spans(batch, n: int) -> list:
     upto = batch.__dict__.setdefault(_UPTO, {})
     now, ahead = [], []
     for i, m in enumerate(meta):
-        full = m.get("full_input_ids") if isinstance(m, dict) else None
+        full = m.get("full_input_ids") if isinstance(m, dict) else m
         if full is None or i >= len(suffix):
             continue
         s = int(suffix[i])
@@ -392,6 +507,9 @@ def read_ahead(batch, n: int) -> None:
     try:
         for spans in plan_spans(batch, n):
             ra.submit(spans)
+        warm = getattr(ra, "warm", None)
+        if warm is not None:
+            warm()
     except Exception:
         _log.debug("table read-ahead plan failed", exc_info=True)
 
@@ -413,11 +531,14 @@ def _mapped_bytes(mod, src):
         return None
 
 
-def attach_table_readahead(model, gguf_path: str | None) -> bool:
+def attach_table_readahead(model, gguf_path: str | None, *,
+                           warm: bool = False) -> bool:
     """Attach a read-ahead to the streamed table of ``model`` its load
     mapped untracked, whose model hashes its rows on the host
     (``table_row_hashes``), and hang it on ``model``, the streaming
-    owner. Returns whether it attached one. Idempotent."""
+    owner. ``warm`` lets its first prefill chunk start the read of the
+    whole table (a load that keeps its experts in memory). Returns
+    whether it attached one. Idempotent."""
     if (not readahead_enabled() or not gguf_path
             or getattr(model, _ATTR, None) is not None):
         return False
@@ -453,6 +574,7 @@ def attach_table_readahead(model, gguf_path: str | None) -> bool:
             except OSError as exc:
                 loadlog.warn(f"[stream] {spec.label} not read ahead: {exc}")
                 return False
+            ra.warm_ok = bool(warm)
             weakref.finalize(mod, ra.close)
             object.__setattr__(mod, _ATTR, ra)
             object.__setattr__(model, _ATTR, ra)

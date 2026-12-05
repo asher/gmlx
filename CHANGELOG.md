@@ -6,6 +6,29 @@ adhere to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.5.11] - 2026-12-04
+
+### Added
+
+- Qwen4 can speculate with its MTP head on several requests at once when
+  `GMLX_MTP_WIDTH_CAP` is above 1. The default stays at one request.
+
+### Changed
+
+- New prompts on Qwen4 and Qwen3.8-Flash-Next no longer prefill slower until
+  the model file is in the page cache: its table is read in when memory is free.
+- Qwen4 and Qwen3.8-Flash-Next decode faster on quantized files, and on every
+  file past 2,048 tokens, most with several requests. Near-tied tokens can flip.
+
+### Fixed
+
+- Qwen4 served with its mmproj no longer fails a text reply after a prompt
+  cache hit with `[broadcast_shapes] Shapes (3,1,10) and (3,1,0)`.
+- With the prompt cache off, Qwen4 and Qwen3.8-Flash-Next prefilled a new
+  prompt about 3 times slower until the model file was in the page cache.
+- `gmlx serve` took seconds longer to load a model with a large vocabulary
+  (about 6 s of 11 on Qwen4), on a second read of the file's header.
+
 ## [0.5.10] - 2026-12-03
 
 ### Added

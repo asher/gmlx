@@ -2312,6 +2312,12 @@ class PromptProcessingBatch:
 
         # APC metadata used for post-prefill block harvest (per-row).
         self._apc_meta = apc_meta or []
+        # gmlx: the whole prompts of a batch that starts from no cache and
+        # has no prompt-cache metadata: what the table read-ahead plans
+        # from on a server with the prompt cache off.
+        self._cold_prompt_ids = (
+            list(input_ids) if warm_cache is None and not apc_meta else None
+        )
         self._apc_manager = apc_manager
         self._apc_coordinator = apc_coordinator
         self._apc_mode = apc_mode
