@@ -253,13 +253,33 @@ def _adapted_gdn(leaves, merge_zba=False):
     return gdn
 
 
+def _record_decode_kernel(monkeypatch, split):
+    """Recorders in place of both decode kernels, the body held to the
+    joined window or the split one; returns the dict a call fills with the
+    kernel's a, b and z inputs."""
+    seen = {}
+    off = 1 if split else 0  # the split form takes conv_state and qkv
+
+    def kernel(inputs, template, grid, threadgroup, output_shapes, output_dtypes):
+        seen["a"], seen["b"], seen["z"] = (
+            inputs[2 + off], inputs[3 + off], inputs[7 + off])
+        return [mx.zeros(s, d) for s, d in zip(output_shapes, output_dtypes, strict=True)]
+
+    monkeypatch.setattr(patches, "_gdn_fused_decode_kernel", kernel)
+    monkeypatch.setattr(patches, "_gdn_split_decode_kernels", (kernel, kernel))
+    monkeypatch.setattr(patches, "_gdn_split_conv_on", lambda: split)
+    return seen
+
+
+@pytest.mark.parametrize("split", [False, True])
 @pytest.mark.parametrize("merge_zba,leaves", [
     (False, ("in_proj_b",)),
     (False, ("in_proj_a",)),
     (True, ("in_proj_z",)),
     (True, ("in_proj_b", "in_proj_a")),
 ])
-def test_an_adapter_on_z_b_or_a_reaches_the_fused_decode(monkeypatch, merge_zba, leaves):
+def test_an_adapter_on_z_b_or_a_reaches_the_fused_decode(
+        monkeypatch, merge_zba, leaves, split):
     """The cat and the merge are built at load. An adapter installed later
     on one of their members clears them, so decode calls the wrapper."""
     from gmlx._vendor.mlx_lm.models.cache import ArraysCache
@@ -267,13 +287,7 @@ def test_an_adapter_on_z_b_or_a_reaches_the_fused_decode(monkeypatch, merge_zba,
     gdn = _adapted_gdn(leaves, merge_zba=merge_zba)
     assert getattr(gdn, "_gdn_ba_weight", None) is None
     assert getattr(gdn, "_gdn_zba_weight", None) is None
-    seen = {}
-
-    def kernel(inputs, template, grid, threadgroup, output_shapes, output_dtypes):
-        seen["a"], seen["b"], seen["z"] = inputs[2], inputs[3], inputs[7]
-        return [mx.zeros(output_shapes[0], output_dtypes[0]), inputs[6]]
-
-    monkeypatch.setattr(patches, "_gdn_fused_decode_kernel", kernel)
+    seen = _record_decode_kernel(monkeypatch, split)
     x = mx.random.normal((1, 1, 64))
     cache = ArraysCache(size=2)
     cache[0] = mx.zeros((1, 3, gdn.conv_dim))
@@ -370,20 +384,15 @@ def test_kquant_cat_refusals():
     assert not patches._gdn_try_cat_ba(gdn)  # codec mismatch
 
 
-def test_the_decode_body_runs_one_kquant_matmul_for_b_and_a(monkeypatch):
+@pytest.mark.parametrize("split", [False, True])
+def test_the_decode_body_runs_one_kquant_matmul_for_b_and_a(monkeypatch, split):
     from gmlx._vendor.mlx_lm.models.cache import ArraysCache
 
     gdn = _kq_ba_gdn()
     x = mx.random.normal((1, 1, 64))
     want_b, want_a = gdn.in_proj_b(x), gdn.in_proj_a(x)
     assert patches._gdn_try_cat_ba(gdn)
-    seen = {}
-
-    def kernel(inputs, template, grid, threadgroup, output_shapes, output_dtypes):
-        seen["a"], seen["b"] = inputs[2], inputs[3]
-        return [mx.zeros(output_shapes[0], output_dtypes[0]), inputs[6]]
-
-    monkeypatch.setattr(patches, "_gdn_fused_decode_kernel", kernel)
+    seen = _record_decode_kernel(monkeypatch, split)
     calls = _count_kq_calls(monkeypatch)
     cache = ArraysCache(size=2)
     cache[0] = mx.zeros((1, 3, gdn.conv_dim))
