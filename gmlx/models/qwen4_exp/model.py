@@ -1360,6 +1360,11 @@ def _qsa_rows_decode() -> bool:
     return env_bool("GMLX_Q4_QSA_ROWS_DECODE", True)
 
 
+def _qsa_split_rows() -> bool:
+    from gmlx.envflags import env_bool
+    return env_bool("GMLX_Q4_QSA_SPLIT_ROWS", True)
+
+
 def _attn_q16() -> bool:
     """``GMLX_Q4_ATTN_Q16=1``: a decode or verify query of float32 streams
     is rounded to the cache's 16-bit dtype before attention."""
@@ -3094,6 +3099,22 @@ class Attention(nn.Module):
                 mx.array(1 << qi, dtype=mx.uint16), axis=1)
         return bs(q, k, v, self.scale, pages, pm, counts, offset)
 
+    def _split_causal(self, offset, L) -> int:
+        """The queries of a window at ``offset`` that are still causal:
+        those with at most block_topk complete blocks."""
+        return min(L, max(0, self.ratio * (self.indexer.block_topk + 1)
+                          - 1 - offset))
+
+    def _split_rows_ok(self, q, k, v, offset, L) -> bool:
+        """Whether a window that spans the causal to sparse boundary
+        splits there with the paged-rows kernel on its sparse queries
+        (``_split_regime_prefill``). ``GMLX_Q4_QSA_SPLIT_ROWS=0`` keeps
+        the dense token mask where the block-sparse kernel does not take
+        the layer's head grouping."""
+        n = L - self._split_causal(offset, L)
+        return (n > 16 and _qsa_split_rows()
+                and self._rows_kernel(q, k, v, None, False, n) is not None)
+
     def _split_regime_prefill(self, q, k, v, sel, complete, offset, L,
                               key_len, bs):
         """Mixed prefill window spanning the causal/sparse boundary
@@ -3102,11 +3123,12 @@ class Attention(nn.Module):
         each span its native path -- flash-causal SDPA for the causal
         prefix, the L<=8 gathered path for the (at most ratio-1) ragged
         queries up to the next 4-aligned window, and the block-sparse FA
-        kernel for the aligned sparse tail. Replaces the dense-masked SDPA
-        fallback that materialized an [L, key_len] token mask for the
-        whole window."""
-        r, topk = self.ratio, self.indexer.block_topk
-        c = min(L, max(0, r * (topk + 1) - 1 - offset))
+        kernel for the aligned sparse tail. Where the paged-rows kernel
+        serves the sparse queries it takes them all, at any alignment.
+        Replaces the dense-masked SDPA fallback that materialized an
+        [L, key_len] token mask for the whole window."""
+        r = self.ratio
+        c = self._split_causal(offset, L)
         s = min(L, -(-c // r) * r)
         outs = []
         if c > 0:
@@ -3344,6 +3366,12 @@ class Attention(nn.Module):
                   and (bs := _kq_bs_prefill()) is not None):
                 out = self._block_sparse_prefill(q, k, v, sel, offset,
                                                  key_len, bs)
+            elif (kern and B == 1 and not all_sparse and L > 8
+                  and not isinstance(mask, mx.array)
+                  and self._split_rows_ok(q, k, v, offset, L)):
+                # Any head grouping the paged-rows kernel is built for.
+                out = self._split_regime_prefill(q, k, v, sel, complete,
+                                                 offset, L, key_len, None)
             elif (kern and B == 1 and not all_sparse and L > 8
                   and not isinstance(mask, mx.array)
                   and offset % 4 == 0 and L % 4 == 0

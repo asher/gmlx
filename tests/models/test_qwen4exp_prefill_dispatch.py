@@ -225,6 +225,98 @@ def test_qsa_ragged_all_sparse_matches_dense_mask():
     _assert_close(got, ref, 2e-2)
 
 
+def _qsa16_layer(dtype=mx.bfloat16):
+    """16 heads on 2 KV heads, the Qwen4 35B grouping: the paged-rows
+    kernel takes it, the block-sparse kernel (12 a KV head) does not."""
+    args = ModelArgs(hidden_size=128, num_hidden_layers=1,
+                     num_attention_heads=16, num_key_value_heads=2,
+                     head_dim=256, indexer_budget=8, compress_ratios=[4],
+                     layer_types=["full_attention"])
+    mx.random.seed(13)
+    layer = Attention(args, 0)
+    layer.set_dtype(dtype)
+    for lin in (layer.q_proj, layer.k_proj, layer.v_proj, layer.o_proj,
+                layer.indexer.q_proj, layer.indexer.k_proj):
+        lin.weight = (mx.random.normal(lin.weight.shape) * 0.05).astype(dtype)
+    return layer
+
+
+@pytest.fixture
+def qsa_paths(monkeypatch):
+    seen = []
+    for name in ("_split_regime_prefill", "_rows_attention"):
+        real = getattr(Attention, name)
+
+        def spy(self, *a, _real=real, _name=name, **kw):
+            seen.append(_name)
+            return _real(self, *a, **kw)
+
+        monkeypatch.setattr(Attention, name, spy)
+    mask = q4._qsa_token_mask
+
+    def mask_spy(*a, **kw):
+        seen.append("dense_mask")
+        return mask(*a, **kw)
+
+    monkeypatch.setattr(q4, "_qsa_token_mask", mask_spy)
+    return seen
+
+
+def _windows(layer, xs):
+    cache = QSAKVCache(ratio=4)
+    outs = [layer(x, mask="causal", cache=cache) for x in xs]
+    mx.eval(*outs)
+    return outs
+
+
+def _x(L, seed, dtype=mx.bfloat16):
+    mx.random.seed(seed)
+    return mx.random.normal((1, L, 128)).astype(dtype)
+
+
+@gpu_only
+@pytest.mark.parametrize("lens", [(44,), (45,), (301,), (5, 44), (9, 300)])
+def test_qsa_boundary_window_splits_for_a_rows_head_grouping(
+        monkeypatch, qsa_paths, lens):
+    """A window that spans the causal to sparse boundary runs its causal
+    queries dense and the rest through the paged-rows kernel, for a head
+    grouping the block-sparse kernel does not take; the dense token mask
+    is the reference."""
+    if not q4._kq_rows_prefill() or q4._kq_paged_rows() is None:
+        pytest.skip("kq paged-rows prefill kernel unavailable")
+    layer = _qsa16_layer()
+    xs = [_x(L, 17 + i) for i, L in enumerate(lens)]
+    got = _windows(layer, xs)
+    assert qsa_paths[-2:] == ["_split_regime_prefill", "_rows_attention"]
+    assert "dense_mask" not in qsa_paths
+    qsa_paths.clear()
+    monkeypatch.setenv("GMLX_Q4_QSA_SPLIT_ROWS", "0")
+    ref = _windows(layer, xs)
+    assert qsa_paths[-1] == "dense_mask"
+    assert "_split_regime_prefill" not in qsa_paths
+    _assert_close(got[-1], ref[-1], 2e-2)
+    # The window has sparse queries: a causal mask alone is another output.
+    d = mx.abs(got[-1].astype(mx.float32) - ref[-1].astype(mx.float32)).max()
+    causal = mx.abs(got[-1].astype(mx.float32)).max()
+    assert float(d) < 0.05 * float(causal)
+
+
+@gpu_only
+@pytest.mark.parametrize("why", ["float32", "few_sparse", "all_causal"])
+def test_qsa_boundary_window_keeps_the_dense_mask_off_the_rows_guard(
+        qsa_paths, why):
+    if not q4._kq_rows_prefill() or q4._kq_paged_rows() is None:
+        pytest.skip("kq paged-rows prefill kernel unavailable")
+    # 11 causal queries, then sparse ones: 16 of them are not a prefill
+    # block for the rows kernel.
+    dtype = mx.float32 if why == "float32" else mx.bfloat16
+    L = {"float32": 44, "few_sparse": 27, "all_causal": 13}[why]
+    layer = _qsa16_layer(dtype)
+    _windows(layer, [_x(L, 17, dtype)])
+    assert "_split_regime_prefill" not in qsa_paths
+    assert qsa_paths.count("dense_mask") == 1
+
+
 @gpu_only
 def test_qsa_sparse_prefill_page_bound_has_the_bits_of_the_host_read(
         monkeypatch):
