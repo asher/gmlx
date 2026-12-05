@@ -2049,9 +2049,10 @@ class QSAKVCache(KVCache):
             v = mx.concatenate([v, self._vt[..., :tl, :]], axis=2)
         return k, v
 
-    def gather_kv(self, rows: mx.array):
+    def gather_kv(self, rows: mx.array, dtype=None):
         """K and V at the absolute rows ``[B, n]`` int32, each read from
-        the segment that holds it: two ``[B, Hkv, n, D]`` arrays."""
+        the segment that holds it: two ``[B, Hkv, n, D]`` arrays, in
+        ``dtype`` when given (a widening is exact)."""
         bl = self.offset - self._tl
         kb, vb, kt, vt = self._kb, self._vb, self._kt, self._vt
         B, H, _, D = kb.shape
@@ -2066,7 +2067,7 @@ class QSAKVCache(KVCache):
                 grid=(total, 1, 1),
                 threadgroup=(min(256, total), 1, 1),
                 output_shapes=[(B, H, n, D), (B, H, n, D)],
-                output_dtypes=[kb.dtype, vb.dtype],
+                output_dtypes=[dtype or kb.dtype, dtype or vb.dtype],
             )
             return ko, vo
         in_base = (rows < bl)[:, None, :, None]
@@ -2079,6 +2080,8 @@ class QSAKVCache(KVCache):
             out.append(mx.where(
                 in_base, mx.take_along_axis(base, ib, axis=2),
                 mx.take_along_axis(tail, it, axis=2).astype(base.dtype)))
+        if dtype is not None:
+            out = [o.astype(dtype) for o in out]
         return out[0], out[1]
 
     def _ik_rows(self, a: int, b: int) -> mx.array:
@@ -2515,8 +2518,7 @@ class QSAIndexer(nn.Module):
             t0 = _prof_mark("a.blocks", self._li,
                             [blocks] if btail is None else [blocks, btail],
                             time.perf_counter())
-        query_ends = offset + mx.arange(L) + 1
-        complete = query_ends // r
+        complete = _complete_blocks(offset, L, r)
         k = self.block_topk
         topk = _kq_topk()
         half = (mx.float16, mx.bfloat16)
@@ -2590,6 +2592,56 @@ class QSAIndexer(nn.Module):
         return sel, complete
 
 
+def _complete_blocks(offset, L: int, r: int) -> mx.array:
+    """``(offset + arange(L) + 1) // r``, the complete blocks of each query:
+    from the host when ``offset`` is an int (an integer floor division on
+    the device is six launches)."""
+    if isinstance(offset, int):
+        return mx.array([(offset + i + 1) // r for i in range(L)],
+                        dtype=mx.int32)
+    return (offset + mx.arange(L) + 1) // r
+
+
+_GATHER_BIAS: dict = {}
+
+
+@mx.compile
+def _gather_rows_cat(sel, tail, members):
+    """Block members of ``sel`` (``members`` holds ``0..r-1``) then the tail
+    rows, one index row a query."""
+    B, L, k = sel.shape
+    m = (sel[..., None] * members.shape[0] + members).reshape(B, L, -1)
+    return mx.concatenate([m, tail.astype(m.dtype)], axis=-1)
+
+
+def _gather_rows_host(sel, offset: int, L: int, r: int, topk: int):
+    """``_gathered_attention``'s row index and key mask at a host offset:
+    the selected blocks' members, then each query's tail block clamped to
+    its last row, with the tail rows past the query masked. The same
+    integers as the device chain."""
+    B = sel.shape[0]
+    tail = mx.array([[min((offset + i + 1) // r * r + j, offset + i)
+                      for j in range(r)] for i in range(L)], dtype=mx.int32)
+    key = (B, L, (offset + 1) % r, r, topk)
+    hit = _GATHER_BIAS.get(key)
+    if hit is None:
+        ok = [[j < (offset + i + 1) % r for j in range(r)] for i in range(L)]
+        tail_ok = mx.broadcast_to(mx.array(ok)[None], (B, L, r))
+        bias = mx.concatenate(
+            [mx.ones((B, L, topk * r), dtype=mx.bool_), tail_ok], axis=-1)
+        mx.eval(bias)
+        members = mx.arange(r, dtype=mx.int32)
+        mx.eval(members)
+        hit = (bias, members)
+        if len(_GATHER_BIAS) > 64:
+            _GATHER_BIAS.clear()
+        _GATHER_BIAS[key] = hit
+    bias, members = hit
+    idx = _gather_rows_cat(sel, mx.broadcast_to(tail[None], (B, L, r)),
+                           members)
+    return idx, bias
+
+
 def _qsa_token_mask(sel, complete, offset, L, key_len, ratio, topk):
     """Boolean ``[B, 1, L, key_len]`` attention mask from the block selection:
     selected block members plus the incomplete tail, or plain causal for
@@ -2652,18 +2704,26 @@ class Attention(nn.Module):
         B, H, _, D = q.shape
         Hkv = self.num_key_value_heads
         r, topk = self.ratio, self.indexer.block_topk
-        members = (sel[..., None] * r + mx.arange(r)).reshape(B, L, topk * r)
-        tail_start = (complete * r)[None, :, None]
-        tail = mx.broadcast_to(
-            tail_start + mx.arange(r)[None, None, :], (B, L, r))
-        query_ends = (offset + mx.arange(L) + 1)[None, :, None]
-        tail_ok = tail < query_ends
-        idx = mx.concatenate([members, mx.minimum(tail, query_ends - 1)], axis=-1)
+        if isinstance(offset, int):
+            # The tail rows and the mask follow from the host offset.
+            idx, bias = _gather_rows_host(sel, offset, L, r, topk)
+        else:
+            members = (sel[..., None] * r + mx.arange(r)).reshape(
+                B, L, topk * r)
+            tail_start = (complete * r)[None, :, None]
+            tail = mx.broadcast_to(
+                tail_start + mx.arange(r)[None, None, :], (B, L, r))
+            query_ends = (offset + mx.arange(L) + 1)[None, :, None]
+            tail_ok = tail < query_ends
+            idx = mx.concatenate(
+                [members, mx.minimum(tail, query_ends - 1)], axis=-1)
+            bias = mx.concatenate(
+                [mx.ones((B, L, topk * r), dtype=mx.bool_), tail_ok], axis=-1)
         W = idx.shape[-1]
-        bias = mx.concatenate(
-            [mx.ones((B, L, topk * r), dtype=mx.bool_), tail_ok], axis=-1)
         if gather is not None:
-            k_sel, v_sel = gather(idx.reshape(B, L * W).astype(mx.int32))
+            # In the query's dtype: sdpa would widen a 16-bit copy.
+            k_sel, v_sel = gather(idx.reshape(B, L * W).astype(mx.int32),
+                                  q.dtype)
         else:
             flat = mx.broadcast_to(
                 idx.reshape(B, 1, L * W, 1), (B, Hkv, L * W, 1))
