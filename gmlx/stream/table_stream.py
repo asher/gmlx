@@ -848,13 +848,26 @@ def _wrapped_class(cls, kquant: bool):
         class _TableStream(cls):
             _kq_table_streamed = True
 
-            def __call__(self, x):
+            def kq_gather_rows(self, x):
+                """The rows of ``x`` as the table holds them, read on the
+                table stream: the part of the forward a caller may submit
+                ahead of the rest (``kq_decode_rows``)."""
                 import mlx_kquant as kq
 
                 gathered = _file_rows(self, x, kq)
                 if gathered is None:
                     gathered = mx.take(
                         self["weight"], x, axis=0, stream=table_stream())
+                return gathered
+
+            def __call__(self, x):
+                return self.kq_decode_rows(self.kq_gather_rows(x))
+
+            def kq_decode_rows(self, gathered):
+                """The forward from the gathered rows on, on the default
+                stream."""
+                import mlx_kquant as kq
+
                 flat = gathered.reshape(-1, gathered.shape[-1])
                 # As in KQuantEmbedding: a gather-only codec (mxfp8) can
                 # pass the float16 range, so it decodes to the output dtype.
@@ -877,8 +890,14 @@ def _wrapped_class(cls, kquant: bool):
         class _TableStream(cls):
             _kq_table_streamed = True
 
+            def kq_gather_rows(self, x):
+                """As on a kquant table: the read on the table stream."""
+                return mx.take(self.weight, x, axis=0, stream=table_stream())
+
             def __call__(self, x):
-                out = mx.take(self.weight, x, axis=0, stream=table_stream())
+                return self.kq_decode_rows(self.kq_gather_rows(x))
+
+            def kq_decode_rows(self, out):
                 # A table whose rows are a byte blob decodes off the table
                 # buffer, on the default stream.
                 decode = getattr(self, "decode_gathered", None)

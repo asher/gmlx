@@ -653,3 +653,131 @@ def test_qsa_one_row_training_batch_takes_blocked_attention(monkeypatch, L):
         ref = float(mx.abs(g_s[k].astype(mx.float32)).max())
         err = float(mx.abs(g_b[k].astype(mx.float32) - g_s[k].astype(mx.float32)).max())
         assert err <= 5e-2 * ref + 1e-12, (k, err, ref)
+
+
+def _streamed(m):
+    """The model's lookup table as a streamed load wraps it: the row read
+    on the table stream, apart from what the block does with the rows."""
+    import gmlx.stream.table_stream as ts
+
+    t = m.model.ple_embed
+    t.__class__ = ts._wrapped_class(type(t), hasattr(t, "kquant_type"))
+    assert q4.PLEEmbedding.reads_ahead(t)
+    return t
+
+
+def _submits(monkeypatch):
+    """What a forward submits, and the row reads of a streamed table
+    (call it once the table is wrapped)."""
+    import gmlx.stream.table_stream as ts
+
+    calls, reads = [], []
+    real = mx.async_eval
+    monkeypatch.setattr(q4.mx, "async_eval",
+                        lambda *a: calls.append(a) or real(*a))
+    for kquant in (False, True):
+        for cls in [c for (_, k), c in ts._WRAP_CACHE.items() if k == kquant]:
+            read = cls.kq_gather_rows
+            monkeypatch.setattr(
+                cls, "kq_gather_rows",
+                lambda self, x, read=read: reads.append(read(self, x))
+                or reads[-1])
+    monkeypatch.delenv("GMLX_Q4_PREFILL_PIPELINE", raising=False)
+    monkeypatch.delenv("GMLX_Q4_PLE_EARLY", raising=False)
+    monkeypatch.delenv("GMLX_Q4_LAST_LAZY", raising=False)
+    monkeypatch.setattr(q4, "_PLE_EARLY", None)
+    return calls, reads
+
+
+_SPANS = ((0, 40), (40, 41), (41, 42), (42, 47), (47, 48))
+
+
+def _spans(m, ids):
+    """A prefill chunk, two decode steps, a narrow prefill and a step."""
+    c = m.make_cache()
+    outs = [m(ids[:, a:b], cache=c) for a, b in _SPANS]
+    mx.eval(outs)
+    return outs
+
+
+def test_a_streamed_table_submits_its_row_read_alone(monkeypatch):
+    """Each forward of a model with a streamed lookup table submits the
+    row read as its PLE block is built (a prefill chunk before its first
+    layer), alone: the wait for the rows then sits with the block that
+    reads them, behind the layers below it. The bits are those of the
+    table in memory, and of GMLX_Q4_PLE_EARLY=0, which submits no read."""
+    m = _train_model()
+    m.eval()
+    mx.random.seed(31)
+    ids = mx.random.randint(0, 32, (1, 48))
+    want = _spans(m, ids)
+    _streamed(m)
+    calls, reads = _submits(monkeypatch)
+    c = m.make_cache()
+    outs = []
+    for (a, b), n in zip(_SPANS, (len(m.layers), 1, 1, 1, 1)):
+        outs.append(m(ids[:, a:b], cache=c))
+        assert len(calls) == n and len(reads) == 1
+        # the read, and nothing with it; then the layers of a chunk
+        assert len(calls[0]) == 1 and calls[0][0] is reads[0]
+        assert all(x is not reads[0] for call in calls[1:] for x in call)
+        del calls[:], reads[:]
+    mx.eval(outs)
+    for got, ref in zip(outs, want):
+        assert mx.array_equal(got, ref).item()
+    monkeypatch.setenv("GMLX_Q4_PLE_EARLY", "0")
+    monkeypatch.setattr(q4, "_PLE_EARLY", None)
+    c = m.make_cache()
+    late = []
+    for (a, b), n in zip(_SPANS, (len(m.layers) - 1, 0, 0, 0, 0)):
+        late.append(m(ids[:, a:b], cache=c))
+        assert len(calls) == n and len(reads) == 1
+        assert all(x is not reads[0] for call in calls for x in call)
+        del calls[:], reads[:]
+    mx.eval(late)
+    for got, ref in zip(late, want):
+        assert mx.array_equal(got, ref).item()
+
+
+@pytest.mark.parametrize("why", ["no_cache", "training", "verify",
+                                 "table_in_memory"])
+def test_a_block_that_is_not_a_decode_of_a_streamed_table_reads_with_its_rows(
+        monkeypatch, why):
+    m = _train_model()
+    m.eval()
+    li, layer = next((i, x) for i, x in enumerate(m.layers) if "ple" in x)
+    table = m.model.ple_embed
+    if why != "table_in_memory":
+        table = _streamed(m)
+    calls, reads = _submits(monkeypatch)
+    mx.random.seed(5)
+    ids = mx.random.randint(0, 32, (1, 3))
+    h = mx.random.normal((1, 3, m.model.hc, m.args.hidden_size))
+    c = m.make_cache()[li]
+    out = layer.ple(h, ids, c, table)
+    mx.eval(out)
+    if why == "table_in_memory":
+        assert not calls and not reads
+        return
+    # a decode block of the streamed table: the read goes out
+    assert len(calls) == 1 and calls[0][0] is reads[0]
+    del calls[:], reads[:]
+    sink = None
+    if why == "no_cache":
+        c = None
+    elif why == "training":
+        layer.ple.train()
+        c = m.make_cache()[li]
+    elif why == "verify":
+        sink = []
+        c = m.make_cache()[li]
+    got = layer.ple(h, ids, c, table, gdn_sink=sink)
+    assert len(reads) == 1
+    if why == "verify":
+        # a verify submits the rows it reads, as before: not the read alone
+        assert len(calls) == 1 and calls[0][0] is not reads[0]
+    else:
+        assert not calls
+    mx.eval(got)
+    if why != "training":
+        assert mx.array_equal(got, out).item()

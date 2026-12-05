@@ -3743,13 +3743,30 @@ class PLEEmbedding(nn.Module):
         rows = mx.concatenate(blocks, axis=-1)[:, -T:]
         return rows.astype(mx.int32)
 
-    def __call__(self, input_ids: mx.array, cache, table, prev=None) -> mx.array:
+    def __call__(self, input_ids: mx.array, cache, table, prev=None,
+                 ahead: bool = False) -> mx.array:
         """``table`` is the model-level row table (``model.ple_embed``); it is
         passed in rather than owned so the 320M-row weight has one parameter
-        path independent of which layer hosts the PLE block."""
+        path independent of which layer hosts the PLE block. ``ahead``
+        submits the row read of a streamed table (``reads_ahead``)."""
         rows = self.row_ids(input_ids, cache, prev=prev)
-        emb = table(rows)
+        if ahead and self.reads_ahead(table):
+            # The read waits for the tokens and the GPU for the read.
+            # Submitted here, alone, it starts when the tokens exist and
+            # runs beside the layers below this block. Evaluated with the
+            # rows' first reader, the wait can sit ahead of those layers.
+            got = table.kq_gather_rows(rows)
+            mx.async_eval(got)
+            emb = table.kq_decode_rows(got)
+        else:
+            emb = table(rows)
         return emb.reshape(*emb.shape[:-2], -1)
+
+    @staticmethod
+    def reads_ahead(table) -> bool:
+        """Whether the table reads its rows on a stream of its own, apart
+        from what it does with them (a streamed table)."""
+        return hasattr(table, "kq_gather_rows")
 
 
 _PLE_EARLY = None
@@ -3781,8 +3798,10 @@ def _last_lazy() -> bool:
 
 def _ple_early() -> bool:
     """Whether a verify submits its table rows as its PLE layer is built,
-    and a prefill forward before its first layer. ``GMLX_Q4_PLE_EARLY=0``
-    leaves them to the submission of the layer that reads them."""
+    a prefill forward before its first layer, and a decode step the row
+    read of a streamed table as its PLE layer is built.
+    ``GMLX_Q4_PLE_EARLY=0`` leaves them to the submission of the layer
+    that reads them."""
     global _PLE_EARLY
     if _PLE_EARLY is None:
         from gmlx.envflags import env_bool
@@ -4745,11 +4764,13 @@ class PLELayer(nn.Module):
         """Read the table rows of the call that follows with these ids and
         this cache, ahead of it. A prefill forward calls this before it
         builds its first layer: a streamed table reads the rows on the
-        table stream, beside the layers ahead of this one."""
+        table stream, beside the layers ahead of this one, and what the
+        block does with them is left to its own submission."""
         prev = self.embedding.prev_history(cache, input_ids.shape[0])
-        emb = self.embedding(input_ids, cache, table, prev=prev)
+        emb = self.embedding(input_ids, cache, table, prev=prev, ahead=True)
         object.__setattr__(self, "_rows_ahead", (input_ids, emb))
-        mx.async_eval(emb)
+        if not self.embedding.reads_ahead(table):
+            mx.async_eval(emb)
 
     def _math(self, h: mx.array, emb: mx.array, state: mx.array):
         """The block from its table rows on, as a function of the stream,
@@ -4792,7 +4813,12 @@ class PLELayer(nn.Module):
             self.embedding.note_history(input_ids, cache, prev)
             emb = kept[1][:, :T]
         else:
-            emb = self.embedding(input_ids, cache, table, prev=prev)
+            # A decode step or a narrow prefill of a streamed table: the
+            # row read goes out as the block is built.
+            emb = self.embedding(
+                input_ids, cache, table, prev=prev,
+                ahead=(gdn_sink is None and cache is not None
+                       and not self.training and _ple_early()))
             if gdn_sink is not None:
                 object.__setattr__(self, "_kept_rows", (prev, emb))
         if gdn_sink is not None:

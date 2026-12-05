@@ -62,7 +62,7 @@ is already running does not see a variable you export later.
 | `GMLX_GDN_SCAN_GATES=0` | Compute a Flash-Next prefill's gated-delta decay and beta as ops before the scan, not inside it. Output is bit-identical. |
 | `GMLX_Q4_PLE_PREFILL_FUSE=0` | Run a Flash-Next prefill's PLE conv and silu as separate ops, not one kernel. Output is bit-identical. |
 | `GMLX_Q4_QSA_BS_STATIC_PAGES=0` | Size the page lists of a sparse prefill attention by a host read of the widest one, which stops the forward at each layer. Same bits. |
-| `GMLX_Q4_PLE_EARLY=0` | Read the lookup-table rows of a Flash-Next verify or prefill chunk with the layer that uses them, not ahead of it. Output is the same either way. |
+| `GMLX_Q4_PLE_EARLY=0` | Read the lookup-table rows of a Flash-Next verify, prefill chunk or decode step with the layer that uses them, not ahead of it. Output is the same either way. |
 | `GMLX_Q4_LAST_LAZY=0` | Submit the last layer of a Qwen4 or Flash-Next prefill chunk too. A chunk that reads only the cache then runs it whole. Same bits, slower prefill. |
 | `GMLX_SPEC_CB_FINE=0` | Run speculative rounds of a model in memory on the plain decode caps, 400 ops per command buffer. The default is 50 ops for the rounds only. |
 | `GMLX_SPEC_KEEP_BUFFERS=1` | Skip the allocator clears at prefill end, every 256 round tokens and at release. Kept buffers go back at idle under memory pressure and before a load. |
