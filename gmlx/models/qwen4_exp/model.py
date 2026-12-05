@@ -1123,6 +1123,8 @@ def _mixed_row_readers_cast(layer, which: str) -> bool:
     chain keeps its conv state in the stream dtype (``_gdn_stream``)."""
     from gmlx.upstream.gdn_patches import _kquant_linear_cls
 
+    if layer.__dict__.get("_rows_narrow", False):
+        return True
     wire = _kquant_linear_cls()
 
     def cast(*mods) -> bool:
@@ -4439,16 +4441,19 @@ def _gp_head_gemv():
     return _gp._f16_head_gemv if _gp._F16_HEAD_GEMV is not None else None
 
 
-def _f32_row_linears(model) -> int:
+def _f32_row_linears(model, owners=(None,)) -> int:
     """Swap the bias-free half-weight nn.Linear projections of the decoder
     layers (the indexer's keep their own route) to _F32RowLinear.
+    ``owners`` adds module types whose projections swap too.
     ``GMLX_Q4_F32_SKINNY=0`` keeps nn.Linear."""
     from gmlx.envflags import env_bool
     if not env_bool("GMLX_Q4_F32_SKINNY", True):
         return 0
+    kinds = (DecoderLayer, HyperConnection) + tuple(
+        o for o in owners if o is not None)
     n = 0
     for layer in model.modules():
-        if not isinstance(layer, (DecoderLayer, HyperConnection)):
+        if not isinstance(layer, kinds):
             continue
         for path, m in layer.named_modules():
             if (type(m) is nn.Linear and "bias" not in m

@@ -1011,6 +1011,7 @@ def _build_qwen4exp_mtp_drafter(arrays, kquant_meta, d_arch: str | None, meta,
     log("[mtp] drafter bound to target embeddings + LM head")
     _patch_draft_head_quantized(drafter)
     _stamp_mtp_width_cap(drafter, "qwen4_exp", target=target, log=log)
+    log(f"[mtp] drafter: {drafter.prepare_runtime()} float32-row projections")
     return drafter
 
 

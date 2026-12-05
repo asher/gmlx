@@ -469,6 +469,24 @@ class Qwen4ExpMTPDrafter(QwenMTPDrafter):
                 self._rope_delta_source = lambda: lm._rope_deltas
         return self
 
+    def prepare_runtime(self) -> int:
+        """Arm the head's decode routes; returns the projections swapped.
+        The head's arithmetic sets only its proposals, which the target
+        verifies, so its mixers write bfloat16 rows for every reader
+        (``_mixed_row_readers_cast``) and its float projections read a
+        float32 row without a float32 copy of their weights.
+        ``GMLX_Q4_MTP_NARROW=0`` keeps float32 rows."""
+        import weakref
+
+        if env_bool("GMLX_Q4_MTP_NARROW", True):
+            for layer in self.layers:
+                layer._rows_narrow = True
+                layer.hc_attn.__dict__["_hcmix_owner"] = (
+                    weakref.ref(layer), "attn")
+                layer.hc_ffn.__dict__["_hcmix_owner"] = (
+                    weakref.ref(layer), "ffn")
+        return q4._f32_row_linears(self, owners=(type(self),))
+
     def make_cache(self, left_padding: Optional[List[int]] = None) -> List[Any]:
         """One QSA cache for one row; for a batch, a BatchQSAKVCache of one
         cache a row. Rows carry no padding."""
