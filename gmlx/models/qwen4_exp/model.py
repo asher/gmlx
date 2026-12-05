@@ -2592,6 +2592,24 @@ class QSAIndexer(nn.Module):
         return sel, complete
 
 
+def _rows_cache_dtypes(rows, k, v, ik):
+    """k, v and ik in the dtypes the row caches store them in, when every
+    row holds the same ones: one cast for the batch in place of one a row
+    at the append (a narrowing either way)."""
+    def held(name):
+        dts = {getattr(r, name).dtype if getattr(r, name, None) is not None
+               else None for r in rows}
+        return dts.pop() if len(dts) == 1 else None
+    kd, vd, idt = held("_kb"), held("_vb"), held("_ib")
+    if kd is not None and k.dtype != kd:
+        k = k.astype(kd)
+    if vd is not None and v.dtype != vd:
+        v = v.astype(vd)
+    if ik is not None and idt is not None and ik.dtype != idt:
+        ik = ik.astype(idt)
+    return k, v, ik
+
+
 def _complete_blocks(offset, L: int, r: int) -> mx.array:
     """``(offset + arange(L) + 1) // r``, the complete blocks of each query:
     from the host when ``offset`` is an int (an integer floor division on
@@ -2946,6 +2964,16 @@ class Attention(nn.Module):
             raise ValueError(
                 f"BatchQSAKVCache holds {len(rows)} rows for a batch of "
                 f"{x.shape[0]}")
+        roped = False
+        if (positions is None and self._rope_scaled is None
+                and all(isinstance(r.offset, int) for r in rows)):
+            # One rope and one cast for every row: the same values the
+            # row loop computes (a per-row offset rope is bit for bit the
+            # single-row one).
+            offs = mx.array([r.offset for r in rows], dtype=mx.int32)
+            q, k = self._rope(q, offs), self._rope(k, offs)
+            roped = True
+            k, v, ik = _rows_cache_dtypes(rows, k, v, ik)
         outs = []
         for i, row in enumerate(rows):
             s = slice(i, i + 1)
@@ -2953,13 +2981,15 @@ class Attention(nn.Module):
             outs.append(self._attend(
                 xi, q[s], k[s], v[s], None if ik is None else ik[s],
                 create_attention_mask(xi, row), row,
-                None if positions is None else positions[:, s]))
+                None if positions is None else positions[:, s],
+                roped=roped))
         return outs[0] if len(outs) == 1 else mx.concatenate(outs, axis=0)
 
-    def _attend(self, x, q, k, v, ik, mask, cache, positions) -> mx.array:
+    def _attend(self, x, q, k, v, ik, mask, cache, positions,
+                roped=False) -> mx.array:
         """Rope, the cache append, the block selection and the attention
         core over one cache: ``[B, H, L, D]``. ``x`` is the layer input the
-        indexer queries project from."""
+        indexer queries project from. ``roped``: q and k come roped."""
         B, L, _ = x.shape
         H, Hkv, D = self.num_attention_heads, self.num_key_value_heads, self.head_dim
         offset = cache.offset if cache is not None else 0
@@ -2970,7 +3000,7 @@ class Attention(nn.Module):
                                       self._rope_scaled)
             q = _apply_rope_cos_sin(q, cos, sin, self.rotary_dims)
             k = _apply_rope_cos_sin(k, cos, sin, self.rotary_dims)
-        else:
+        elif not roped:
             q = self._rope(q, offset)
             k = self._rope(k, offset)
         if (L <= 16 and q.dtype == mx.float32 and _attn_q16()
