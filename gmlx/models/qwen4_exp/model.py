@@ -736,6 +736,90 @@ def _hc_combine(h: mx.array, out: mx.array, inject: mx.array,
     return _hc_combine_ops(h, out, inject)
 
 
+# A router-only MoE block's tail and the combine after it in one kernel:
+# the ops' bf16 products and row-order sum (col_reduce_small's thread rows),
+# the shared expert's mix, then h + float(out) * inject with the product
+# rounded on its own, as the compiled combine does.
+_MOE_TAIL_SRC = r"""
+    const uint gid = thread_position_in_grid.x;
+    const uint t = gid / D;
+    const uint d = gid % D;
+    if (t >= T_ROWS) return;
+    const device InT* yr = y + (size_t)t * KX * D + d;
+    const uint s0 = t * (KX + 1);
+    InT m = InT(0);
+    for (int j = 0; j < KX; ++j) {
+        const InT p = yr[(size_t)j * D] * InT(sc[s0 + j]);
+        m = p + m;
+    }
+    const InT s = InT(sc[s0 + KX]) * sh[(size_t)t * D + d];
+    const InT o = m + s;
+    for (int c = 0; c < HC; ++c) {
+        const size_t i = ((size_t)t * HC + c) * D + d;
+        const float q = float(o) * inj[t * HC + c];
+        hn[i] = h[i] + q;
+    }
+"""
+
+
+@functools.lru_cache(maxsize=1)
+def _moe_tail_kernel():
+    from gmlx.envflags import env_bool
+    if (not env_bool("GMLX_Q4_MOE_TAIL", True)
+            or not mx.metal.is_available()):
+        return None
+    return mx.fast.metal_kernel(
+        name="gmlx_q4_moe_tail", input_names=["y", "sc", "sh", "h", "inj"],
+        output_names=["hn"], source=_MOE_TAIL_SRC)
+
+
+def _moe_tail_ops(y, sc, sh):
+    """The router-only block's mix, as the block computes it."""
+    rows, k = y.shape[:-2], y.shape[-2]
+    w = sc.astype(y.dtype)
+    y = (y * w[..., :k].reshape(*rows, k, 1)).sum(axis=-2)
+    return y + w[..., k:].reshape(*rows, 1) * sh
+
+
+def _moe_tail_kern(h, y, sc, sh, inject):
+    kern = _moe_tail_kernel()
+    rows, (k, D) = y.shape[:-2], y.shape[-2:]
+    t = 1
+    for r in rows:
+        t *= r
+    if (kern is None or mx.default_device().type != mx.DeviceType.gpu
+            or h.dtype != mx.float32 or inject.dtype != mx.float32
+            or y.dtype not in (mx.float16, mx.bfloat16)
+            or sh.dtype != y.dtype or sh.shape != (*rows, D)
+            or sc.size != t * (k + 1) or sc.shape[-1] != k + 1
+            or h.ndim != len(rows) + 2 or h.shape[:-2] != rows
+            or h.shape[-1] != D or inject.shape != h.shape[:-1]):
+        return None
+    n = t * D
+    return kern(
+        inputs=[y, sc, sh, h, inject],
+        template=[("InT", y.dtype), ("KX", k), ("D", D),
+                  ("HC", h.shape[-2]), ("T_ROWS", t)],
+        grid=(n, 1, 1), threadgroup=(min(256, n), 1, 1),
+        output_shapes=[h.shape], output_dtypes=[mx.float32])[0]
+
+
+def _mlp_combine(layer, h: mx.array, mixed: mx.array, inject: mx.array,
+                 kern: bool = True) -> mx.array:
+    """``_hc_combine(h, layer.mlp(mixed), inject)``, with a router-only
+    MoE block's tail and the combine in one kernel, same bits."""
+    parts = getattr(layer.mlp, "kq_tail_parts", None) if kern else None
+    if parts is None:
+        return _hc_combine(h, layer.mlp(mixed), inject, kern=kern)
+    r = parts(mixed)
+    if not isinstance(r, tuple):
+        return _hc_combine(h, r, inject, kern=kern)
+    y = _moe_tail_kern(h, *r, inject)
+    if y is not None:
+        return y
+    return _hc_combine(h, _moe_tail_ops(*r), inject, kern=kern)
+
+
 # Gated DeltaNet
 
 
@@ -3929,7 +4013,7 @@ def _fused_gdn_verify(layer, h, c, gdn_sink):
             mixed, mask=None, cache=c, gdn_sink=sink,
             stream_dtype=_gdn_stream(layer, h, mixed)), inject, kern=kern)
         mixed, inject = layer.hc_ffn(out)
-        out = _hc_combine(out, layer.mlp(mixed), inject, kern=kern)
+        out = _mlp_combine(layer, out, mixed, inject, kern=kern)
         gdn_sink.extend(sink)
         e = sink[-1] if len(sink) == 1 else {}
         r, conv, left = e.get("records"), e.get("conv"), getattr(
@@ -4330,7 +4414,7 @@ def _fused_gdn_decode(layer, h, c):
         out = _hc_combine(h, gdn(mixed, mask=None, cache=c), inject,
                           kern=True)
         mixed, inject = layer.hc_ffn(out)
-        out = _hc_combine(out, layer.mlp(mixed), inject, kern=True)
+        out = _mlp_combine(layer, out, mixed, inject, kern=True)
         if getattr(c, "_gdn_replay", None) is not None:
             return out
         want = [out, c[0], c[1]]
@@ -4411,7 +4495,7 @@ def _fused_qsa_verify(layer, h, c, mask, positions):
         out = attn.o_proj(out * mx.sigmoid(gate))
         h = _hc_combine(h, out, inject, kern=True)
         mixed, inj = layer.hc_ffn(h)
-        return _hc_combine(h, layer.mlp(mixed), inj, kern=True)
+        return _mlp_combine(layer, h, mixed, inj, kern=True)
 
     if rec is False:
         table[key] = "plain"
@@ -4991,12 +5075,13 @@ class DecoderLayer(nn.Module):
         mixed, inject = self.hc_ffn(h)
         if prof:
             t0 = _prof_mark("hc", li, (h, mixed, inject), t0)
+        if not prof:
+            return _mlp_combine(self, h, mixed, inject,
+                                kern=not self.training)
         out = self.mlp(mixed)
-        if prof:
-            t0 = _prof_mark("ffn", li, out, t0)
+        t0 = _prof_mark("ffn", li, out, t0)
         h = _hc_combine(h, out, inject, kern=not self.training)
-        if prof:
-            _prof_mark("hc", li, h, t0)
+        _prof_mark("hc", li, h, t0)
         return h
 
 
@@ -5106,7 +5191,7 @@ class Qwen4ExpModel(nn.Module):
                         stream_dtype=_gdn_stream(layer, hp, mixed)),
                         inject, kern=kern)
                     mixed, inject = layer.hc_ffn(out)
-                    out = _hc_combine(out, layer.mlp(mixed), inject,
+                    out = _mlp_combine(layer, out, mixed, inject,
                                       kern=kern)
                 h = out
                 if li in cap_ids:
@@ -5144,7 +5229,7 @@ class Qwen4ExpModel(nn.Module):
                             stream_dtype=_gdn_stream(layer, hp, mixed)),
                             inject, kern=not layer.training)
                         mixed, inject = layer.hc_ffn(out)
-                        out = _hc_combine(out, layer.mlp(mixed), inject,
+                        out = _mlp_combine(layer, out, mixed, inject,
                                           kern=not layer.training)
                 elif (not layer.is_linear and "ple" not in layer
                         and type(c) is QSAKVCache

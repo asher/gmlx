@@ -1559,6 +1559,17 @@ def _make_fused_block(base_cls, caps):
             return None if rc is None or rc is False else rc
 
         def __call__(self, x):
+            return self._kq_forward(x)
+
+        def kq_tail_parts(self, x):
+            """The forward with the router-only tail left to the caller:
+            ``(y, sc, sh)``, the routed outputs ``[*rows, k, d]``, the mix
+            weights with the shared gate last, and the shared expert's
+            output, for a caller that folds the mix into its epilogue.
+            Any other path gives the block's output."""
+            return self._kq_forward(x, parts=True)
+
+        def _kq_forward(self, x, parts=False):
             d = x.shape[-1]
             t = x.size // d
             from gmlx.stream.moe_experts import expert_controls_active
@@ -1675,8 +1686,10 @@ def _make_fused_block(base_cls, caps):
             if projs is None:
                 k = self.top_k
                 rows = x.shape[:-1]
-                w = sc.astype(x.dtype)
                 y = self.switch_mlp(x, inds.reshape(*rows, k))
+                if parts:
+                    return y, sc, self.shared_expert(x)
+                w = sc.astype(x.dtype)
                 y = (y * w[..., :k].reshape(*rows, k, 1)).sum(axis=-2)
                 return y + w[..., k:].reshape(*rows, 1) * self.shared_expert(x)
             wg, wu, wd, sg, su, sd = projs
