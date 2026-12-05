@@ -75,6 +75,7 @@ is already running does not see a variable you export later.
 | `GMLX_SPEC_DRAFT_EARLY=1` | Commit a B=1 speculative round and submit the next draft before its tokens go out. Same tokens; a stop inside a round is undone. |
 | `GMLX_SPEC_VERIFY_ONE_SUBMIT=0` | Submit a B=1 Flash-Next verify under the decode command buffer caps, not as one submission whose buffer ends are kq marks. Same bits. |
 | `GMLX_SPEC_VERIFY_MARKS=1,12` | Layers ahead of which the one-submit verify ends a command buffer; the rest is one buffer. |
+| `GMLX_SPEC_ACCEPT_AHEAD=0` | A B=1 round runs its drafter's accept after the walk is read, not behind the verify on the tokens each row emits. Same tokens. |
 | `GMLX_SPEC_ASSUME_ACCEPT=1` | B=1 round submits its commit and next draft behind the verify as if all drafts pass; a miss or a stop is undone. Same bits. |
 | `GMLX_SPEC_REUSE_ROWS=1` | A verify rebuilt after a missed deferred row cut takes the table rows the whole block read (model reuse_verify_rows). Same bits. |
 | `GMLX_SPEC_ACCEPT_COUNTED=0` | Read a B=1 round's accepted count on the host before its commit and next draft go out. On, a DFlash 2 draft on Flash-Next reads it on the GPU. |

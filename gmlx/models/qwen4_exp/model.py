@@ -2477,6 +2477,13 @@ class QSAKVCache(KVCache):
         base, tail = self.block_segments(n_blocks, finish)
         return base if tail is None else mx.concatenate([base, tail], axis=1)
 
+    def lazy_arrays(self) -> list:
+        """The arrays a step may have left lazy, as they are. ``state``
+        folds the tail into the base first, which waits for the GPU."""
+        return [a for a in (self._kb, self._vb, self._ib, self._kt, self._vt,
+                            self._it, self.blocks, self._bt, self.pos)
+                if a is not None]
+
     @property
     def state(self):
         # An aligned prompt-cache skeleton holds no K/V rows (the block
