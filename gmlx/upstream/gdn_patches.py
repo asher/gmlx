@@ -595,7 +595,15 @@ def _kv_heads_tiled(gdn) -> int:
     return int(bool(getattr(gdn, "gdn_kv_tiled", False)))
 
 
-def _gdn_fused_decode_body(self, inputs, cache, *, vlm_cache_advance=False):
+def _x16_serves(x16, inputs) -> bool:
+    """Whether ``x16`` stands for float32 ``inputs`` at a k-quant matmul,
+    which reads a float32 activation as bfloat16."""
+    return (x16 is not None and inputs.dtype == mx.float32
+            and x16.dtype == mx.bfloat16 and x16.shape == inputs.shape)
+
+
+def _gdn_fused_decode_body(self, inputs, cache, *, vlm_cache_advance=False,
+                           x16=None):
     """Shared fused S=1 gated-delta decode step. mlx-lm's ``GatedDeltaNet`` and
     mlx-vlm's ``Qwen3_5GatedDeltaNet`` share the attribute + cache layout, so both
     the text path and the (non-MTP) decode through the mlx-vlm target reuse this:
@@ -640,7 +648,9 @@ def _gdn_fused_decode_body(self, inputs, cache, *, vlm_cache_advance=False):
             b = ba[..., :hv]
             a = ba[..., hv:]
         elif (ba_kq := _gdn_ba_kq(self)) is not None:
-            ba = ba_kq(inputs)
+            # ``x16`` (qwen4_exp): float32 ``inputs`` already in the
+            # 16-bit dtype the k-quant rows cast them to.
+            ba = ba_kq(x16 if _x16_serves(x16, inputs) else inputs)
             hv = self.num_v_heads
             b = ba[..., :hv]
             a = ba[..., hv:]

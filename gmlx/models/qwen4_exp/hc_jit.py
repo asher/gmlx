@@ -184,8 +184,11 @@ _EPI_SRC = r"""
             m = metal::fma(g, x, m);
         }
         mixed[(size_t)r * D + d] = MT(m * 0.25f);
+/*M16*/
     }
 """
+# The float32 row once more in the gain's dtype, as a cast of it rounds.
+_EPI_M16 = "        mixed16[(size_t)r * D + d] = H(MT(m * 0.25f));\n"
 
 _HALF = (mx.float16, mx.bfloat16)
 _U = 4
@@ -207,14 +210,21 @@ def _kernels():
     epi = mx.fast.metal_kernel(
         name="gmlx_q4_hc_epi",
         input_names=["lo", "wu", "h", "inv", "gamma"],
-        output_names=["mixed"], source=_EPI_SRC, header=_HDR)
-    return front, epi
+        output_names=["mixed"], source=_EPI_SRC.replace("/*M16*/\n", ""),
+        header=_HDR)
+    epi16 = mx.fast.metal_kernel(
+        name="gmlx_q4_hc_epi16",
+        input_names=["lo", "wu", "h", "inv", "gamma"],
+        output_names=["mixed", "mixed16"],
+        source=_EPI_SRC.replace("/*M16*/\n", _EPI_M16), header=_HDR)
+    return front, epi, epi16
 
 
-def hc_jit_mix(h, gamma, wd, wi, wu, eps, mixed_dtype=None):
+def hc_jit_mix(h, gamma, wd, wi, wu, eps, mixed_dtype=None, also16=False):
     """(mixed, inject) of the mixer for streams h [..., 4, D], or None
     when the kernels do not take these inputs (the caller then runs the
-    kq op)."""
+    kq op). ``also16`` with a float32 mixed: (mixed, inject, mixed16),
+    the last ``mixed.astype(gamma.dtype)`` written by the same kernel."""
     kern = _kernels()
     if (kern is None or mx.default_device().type != mx.DeviceType.gpu
             or h.dtype != mx.float32 or h.ndim < 2 or h.shape[-2] != 4):
@@ -235,7 +245,7 @@ def hc_jit_mix(h, gamma, wd, wi, wu, eps, mixed_dtype=None):
     e = _EPS.get(eps)
     if e is None:
         e = _EPS[eps] = mx.array([eps], dtype=mx.float32)
-    front, epi = kern
+    front, epi, epi16 = kern
     lo, inj, inv = front(
         inputs=[h, gamma, wd, wi, e],
         template=[("D", D), ("LRR", LR), ("U", _U), ("H", H)],
@@ -243,10 +253,15 @@ def hc_jit_mix(h, gamma, wd, wi, wu, eps, mixed_dtype=None):
         output_shapes=[(rows, LR), (*h.shape[:-2], 4), (rows, 4)],
         output_dtypes=[H, mx.float32, mx.float32])
     mt = mx.float32 if mixed_dtype is None else mixed_dtype
-    mixed = epi(
+    both = also16 and mixed_dtype is None
+    shape = (*h.shape[:-2], D)
+    outs = (epi16 if both else epi)(
         inputs=[lo, wu, h, inv, gamma],
         template=[("D", D), ("LRR", LR), ("H", H), ("WU", wu.dtype),
                   ("MT", mt)],
         grid=(D, 4, rows), threadgroup=(32, 4, 1),
-        output_shapes=[(*h.shape[:-2], D)], output_dtypes=[mt])[0]
-    return mixed, inj
+        output_shapes=[shape, shape] if both else [shape],
+        output_dtypes=[mt, H] if both else [mt])
+    if both:
+        return outs[0], inj, outs[1]
+    return outs[0], inj

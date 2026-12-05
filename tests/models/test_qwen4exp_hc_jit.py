@@ -90,6 +90,26 @@ def test_either_half_type_of_the_gain_and_the_up_rows(gain, up):
                  kq.hc_lowrank_mix(h, *_args(m), **_TYPES))
 
 
+@pytest.mark.parametrize("shape", [(1, 1), (2, 1), (1, 3), (8, 1), (16, 1)])
+@pytest.mark.parametrize("gain", [mx.bfloat16, mx.float16])
+@pytest.mark.parametrize("dims", [(512, 64), (2048, 256)])
+def test_the_16_bit_copy_is_the_cast_of_the_float32_row(shape, gain, dims):
+    m = _mixer(*dims, gain=gain, up=gain)
+    h = _streams(shape, dims[0])
+    want = hj.hc_jit_mix(h, *_args(m))
+    got = hj.hc_jit_mix(h, *_args(m), also16=True)
+    assert len(got) == 3 and _same(got[:2], want)
+    assert got[2].dtype == gain and got[2].shape == want[0].shape
+    assert mx.array_equal(got[2], want[0].astype(gain)).item()
+    # The copy differs from the row it rounds, so a kernel that wrote the
+    # row twice would fail above.
+    assert not mx.array_equal(got[2].astype(mx.float32), want[0]).item()
+    # A row already written in the gain's type has no copy.
+    narrow = hj.hc_jit_mix(h, *_args(m), gain, also16=True)
+    assert len(narrow) == 2
+    assert _same(narrow, hj.hc_jit_mix(h, *_args(m), gain))
+
+
 def test_each_row_gets_what_it_gets_alone():
     m = _mixer(512, 64)
     h = _streams((16, 1), 512)
@@ -148,8 +168,8 @@ def _spies(monkeypatch):
     calls = {"jit": 0, "kq": 0}
     jit, op = q4._hc_jit_mix, q4._kq_hc_mix()
 
-    def spy_jit(*a):
-        r = jit(*a)
+    def spy_jit(*a, **k):
+        r = jit(*a, **k)
         calls["jit"] += r is not None
         return r
 
@@ -193,3 +213,79 @@ def test_the_mixer_module_keeps_the_op_for_other_weights(monkeypatch):
     mx.eval(_mixer(512, 64)(_streams((1, 1), 512).astype(mx.bfloat16)))
     mx.eval(_mixer(128, 32)(_streams((1, 1), 128)))
     assert calls == {"jit": 0, "kq": 3}
+
+
+@pytest.mark.parametrize("shape", [(1, 1), (4, 1), (1, 8)])
+def test_the_mixer_module_appends_the_16_bit_copy(monkeypatch, shape):
+    m = _mixer(512, 64)
+    h = _streams(shape, 512)
+    want = m(h)
+    calls = _spies(monkeypatch)
+    x16: list = []
+    assert _same(m(h, x16=x16), want)
+    assert calls == {"jit": 1, "kq": 0}
+    assert len(x16) == 1 and x16[0].dtype == mx.bfloat16
+    assert mx.array_equal(x16[0], want[0].astype(mx.bfloat16)).item()
+
+
+def test_the_mixer_module_appends_nothing_where_no_kernel_writes_the_copy():
+    # A row narrowed by the kernel, the kq op's weights, a prefill width.
+    m = _mixer(512, 64)
+    x16: list = []
+    m.__dict__["_hcmix_readers"] = (q4._VERIFY_EPOCH, True)
+    if q4._hc_mix_narrow():
+        assert m(_streams((2, 1), 512), x16=x16)[0].dtype == mx.bfloat16
+    odd = _mixer(128, 32)
+    mx.eval(odd(_streams((1, 1), 128), x16=x16))
+    wide = _mixer(512, 64)
+    h = _streams((1, 24), 512)
+    assert _same(wide(h, x16=x16), wide(h))
+    assert x16 == []
+
+
+def _gdn_decoder_layer():
+    """A GDN layer with the Q8_K mixers of the tests above."""
+    args = q4.ModelArgs(
+        hidden_size=512, num_hidden_layers=1, hc_lowrank=64, num_experts=0,
+        intermediate_size=64, linear_num_value_heads=4,
+        linear_num_key_heads=2, linear_key_head_dim=32,
+        linear_value_head_dim=32, layer_types=["linear_attention"])
+    layer = q4.DecoderLayer(args, 0)
+    layer.set_dtype(mx.bfloat16)
+    layer.hc_attn = _mixer(512, 64)
+    layer.hc_ffn = _mixer(512, 64, seed=3)
+    layer.eval()
+    mx.eval(layer.parameters())
+    return layer
+
+
+@pytest.mark.parametrize("shape,lever,served", [
+    ((1, 1), None, True), ((8, 1), None, True),
+    ((1, 4), None, False),      # a verify block or a prefill
+    ((2, 1), "0", False),
+])
+def test_a_gdn_layer_hands_the_copy_to_its_decode_step(monkeypatch, shape,
+                                                       lever, served):
+    layer = _gdn_decoder_layer()
+    seen = {}
+
+    def gdn(self, inputs, mask=None, cache=None, gdn_sink=None,
+            stream_dtype=None, x16=None):
+        seen["inputs"], seen["x16"] = inputs, x16
+        return mx.zeros(inputs.shape, dtype=mx.bfloat16)
+
+    monkeypatch.setattr(q4.GatedDeltaNet, "__call__", gdn)
+    q4._mixed16.cache_clear()
+    if lever is not None:
+        monkeypatch.setenv("GMLX_Q4_MIXED16", lever)
+    try:
+        mx.eval(layer(_streams(shape, 512), None))
+    finally:
+        q4._mixed16.cache_clear()
+    assert seen["inputs"].dtype == mx.float32
+    if not served:
+        assert seen["x16"] is None
+        return
+    assert seen["x16"].dtype == mx.bfloat16
+    assert mx.array_equal(seen["x16"],
+                          seen["inputs"].astype(mx.bfloat16)).item()

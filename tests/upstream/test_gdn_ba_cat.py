@@ -434,3 +434,74 @@ def test_an_adapter_on_a_kquant_b_clears_its_cat():
             mx.random.normal((2, 4)), 4, 1.0)}))
     assert getattr(gdn, "_gdn_ba_kq", None) is None
     assert patches._gdn_ba_kq(gdn) is None
+
+
+def _kq_inputs(monkeypatch):
+    """The activations the k-quant linears are called on."""
+    from mlx_kquant.nn import KQuantLinear
+
+    seen = []
+    stock = KQuantLinear.__call__
+
+    def recorded(self, x, lora=None):
+        seen.append(x)
+        return stock(self, x, lora)
+
+    monkeypatch.setattr(KQuantLinear, "__call__", recorded)
+    return seen
+
+
+def _decode_ba(gdn, x, seen, **kw):
+    from gmlx._vendor.mlx_lm.models.cache import ArraysCache
+
+    cache = ArraysCache(size=2)
+    cache[0] = mx.zeros((1, 3, gdn.conv_dim))
+    cache[1] = mx.zeros((1, 2, 32, 32))
+    patches._gdn_fused_decode_body(gdn, x, cache, **kw)
+    return seen["b"], seen["a"]
+
+
+@pytest.mark.parametrize("split", [False, True])
+def test_the_decode_body_reads_b_and_a_from_a_served_16_bit_row(
+        monkeypatch, split):
+    """``x16``, the float32 row cast to bfloat16 by the kernel that wrote
+    it, stands for the row at the k-quant b and a rows: same b and a,
+    and the cast the matmul would add is gone."""
+    gdn = _kq_ba_gdn()
+    assert patches._gdn_try_cat_ba(gdn)
+    x = mx.random.normal((1, 1, 64))
+    x16 = x.astype(mx.bfloat16)
+    seen = _record_decode_kernel(monkeypatch, split)
+    inputs = _kq_inputs(monkeypatch)
+    want = _decode_ba(gdn, x, seen)
+    assert inputs[-1] is x
+    got = _decode_ba(gdn, x, seen, x16=x16)
+    assert inputs[-1] is x16
+    assert all(mx.array_equal(g, w).item() and g.dtype == w.dtype
+               for g, w in zip(got, want))
+    # The rows read x16: another row gives another b.
+    other = _decode_ba(gdn, x, seen, x16=(2.0 * x).astype(mx.bfloat16))
+    assert not mx.array_equal(other[0], want[0]).item()
+
+
+@pytest.mark.parametrize("why", ["float16", "shape", "half_inputs", "float32"])
+def test_the_decode_body_keeps_its_inputs_for_a_row_x16_does_not_stand_for(
+        monkeypatch, why):
+    gdn = _kq_ba_gdn()
+    assert patches._gdn_try_cat_ba(gdn)
+    x = mx.random.normal((1, 1, 64))
+    x16 = x.astype(mx.bfloat16)
+    if why == "float16":
+        x16 = x.astype(mx.float16)
+    elif why == "shape":
+        x16 = x16[..., :32]
+    elif why == "half_inputs":
+        x = x.astype(mx.float16)
+    elif why == "float32":
+        x16 = x * 2.0
+    seen = _record_decode_kernel(monkeypatch, False)
+    inputs = _kq_inputs(monkeypatch)
+    want = _decode_ba(gdn, x, seen)
+    got = _decode_ba(gdn, x, seen, x16=x16)
+    assert inputs[-1] is x
+    assert all(mx.array_equal(g, w).item() for g, w in zip(got, want))

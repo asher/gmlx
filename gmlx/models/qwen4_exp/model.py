@@ -205,7 +205,9 @@ class HyperConnection(nn.Module):
         if inject:
             self.inject = nn.Linear(hc * hidden, hc, bias=False)
 
-    def __call__(self, h: mx.array):
+    def __call__(self, h: mx.array, x16=None):
+        """``x16`` (a list): where the decode kernels write a float32
+        mixed row, its copy in the gain's 16-bit dtype is appended."""
         B, T, hc, D = h.shape
         # A LoRA wrapper (training, or a served adapter) has no weight of
         # its own, so the kernels that read one fall back to calling it.
@@ -231,9 +233,12 @@ class HyperConnection(nn.Module):
                     r = _hc_jit_mix(
                         h, self.norm.weight, down.weight, inject.weight,
                         up.weight, self.norm.eps,
-                        self.norm.weight.dtype if narrow else None)
+                        self.norm.weight.dtype if narrow else None,
+                        also16=x16 is not None and not narrow)
                     if r is not None:
-                        return r
+                        if len(r) == 3:
+                            x16.append(r[2])
+                        return r[0], r[1]
                 # One op with no copies, for the weights of any codec it
                 # reads.
                 if narrow:
@@ -850,6 +855,13 @@ def _conv_state_in(state: mx.array, dtype) -> mx.array:
     return state if state.dtype == dtype else state.astype(dtype)
 
 
+@functools.lru_cache(maxsize=1)
+def _mixed16() -> bool:
+    """``GMLX_Q4_MIXED16=0``: the GDN decode step casts the mixer's
+    float32 row for its k-quant rows, as one more dispatch."""
+    return env_bool("GMLX_Q4_MIXED16", True)
+
+
 def _gdn_stream(layer, h: mx.array, mixed: mx.array):
     """The ``stream_dtype`` of a GDN call on ``mixed``, the row
     ``layer.hc_attn`` made of ``h``."""
@@ -989,18 +1001,20 @@ class GatedDeltaNet(nn.Module):
         return self.in_proj_b(inputs), self.in_proj_a(inputs), None
 
     def __call__(self, inputs: mx.array, mask: Optional[mx.array] = None,
-                 cache=None, gdn_sink=None, stream_dtype=None) -> mx.array:
+                 cache=None, gdn_sink=None, stream_dtype=None,
+                 x16=None) -> mx.array:
         """``gdn_sink`` (a list) marks the MTP verify forward: every call
         appends the record ``rollback_verify_sink`` needs to rewind this
         layer's cache to a shorter accepted prefix. ``stream_dtype``: the
         residual streams' dtype where the mixer narrowed ``inputs`` from
         it (``_gdn_stream``); the op chain keeps its conv state in it, as
-        it did on the row before the narrowing."""
+        it did on the row before the narrowing. ``x16``: a float32
+        ``inputs`` cast to 16 bits, for the decode step's k-quant rows."""
         B, S, _ = inputs.shape
         if self._fused_decode_ok(B, S, mask, cache):
             import gmlx.upstream.gdn_patches as _gp
 
-            return _gp._gdn_fused_decode_body(self, inputs, cache)
+            return _gp._gdn_fused_decode_body(self, inputs, cache, x16=x16)
         pre = (cache[0], cache[1]) if cache is not None else (None, None)
         if gdn_sink is not None and S > 1 and self._fused_verify_ok(B, mask, cache):
             import gmlx.upstream.gdn_patches as _gp
@@ -5092,13 +5106,18 @@ class DecoderLayer(nn.Module):
             h = self.ple(h, input_ids, cache, ple_table, mask, gdn_sink=gdn_sink)
             if prof:
                 t0 = _prof_mark("ple", li, h, t0)
-        mixed, inject = self.hc_attn(h)
+        # A decode mixer also writes its float32 row in 16 bits, which the
+        # GDN's k-quant b and a rows would cast it to.
+        x16 = ([] if self.is_linear and h.shape[1] == 1 and not prof
+               and not self.training and _mixed16() else None)
+        mixed, inject = self.hc_attn(h, x16=x16)
         if prof:
             t0 = _prof_mark("hc", li, (mixed, inject), t0)
         if self.is_linear:
             out = self.linear_attn(
                 mixed, mask=mask, cache=cache, gdn_sink=gdn_sink,
-                stream_dtype=_gdn_stream(self, h, mixed))
+                stream_dtype=_gdn_stream(self, h, mixed),
+                x16=x16[0] if x16 else None)
         else:
             out = self.self_attn(mixed, mask=mask, cache=cache,
                                  positions=positions)
