@@ -282,7 +282,8 @@ def test_verify_width_takes_the_fused_block(calls):
 
 @pytest.fixture
 def router_seen(monkeypatch):
-    """kq.moe_router_topk's logits and picks, a call each."""
+    """The router's logits, picks and scores, a call each. The one-op
+    router (kq.moe_router_matmul_topk) computes its logits inside: None."""
     import mlx_kquant as kq
 
     seen = []
@@ -290,33 +291,67 @@ def router_seen(monkeypatch):
 
     def spy(logits, *a, **kw):
         out = real(logits, *a, **kw)
-        seen.append((logits, out[0]))
+        seen.append((logits, out[0], out[1]))
         return out
 
     monkeypatch.setattr(kq, "moe_router_topk", spy)
+    real_mm = getattr(kq, "moe_router_matmul_topk", None)
+    if real_mm is not None:
+        def spy_mm(*a, **kw):
+            out = real_mm(*a, **kw)
+            seen.append((None, out[0], out[1]))
+            return out
+
+        monkeypatch.setattr(kq, "moe_router_matmul_topk", spy_mm)
+    return seen
+
+
+@pytest.fixture
+def skinny_calls(monkeypatch):
+    """The input shape of each kq.skinny_matmul call."""
+    import mlx_kquant as kq
+
+    seen = []
+    real = kq.skinny_matmul
+
+    def spy(*a, **kw):
+        seen.append(a[0].shape)
+        return real(*a, **kw)
+
+    monkeypatch.setattr(kq, "skinny_matmul", spy)
     return seen
 
 
 @pytest.mark.parametrize("t", [24, 40])
 def test_a_row_past_16_routes_as_it_does_alone(router_seen, skinny_calls, t):
     """A fused call past 16 rows (a decode batch wider than 16) gives each
-    row the router logits and experts it gets alone. The router matmul
-    there was TF32, 7.7e-4 off the row alone; 16-row skinny chunks keep
-    it f32."""
+    row the router logits, experts and scores it gets alone. The router
+    matmul there was TF32, 7.7e-4 off the row alone; 16-row skinny chunks
+    keep it f32. A row alone on the one-op router (kq_router_mm) shows no
+    logits: its experts and scores are held to the wide call's."""
     seen = router_seen
     block, _ = _block()
     block.kq_block_rows = t  # a decode batch of t rows runs fused
     x = _x(t)
     mx.eval(block(x))
     assert skinny_calls == [(min(16, t - i), D) for i in range(0, t, 16)]
-    assert len(seen) == 1
+    assert len(seen) == 1 and seen[0][0] is not None
     wide = np.array(seen[0][0])
-    picks = np.sort(np.array(seen[0][1]), -1)
+    order = np.argsort(np.array(seen[0][1]), -1)
+    picks = np.take_along_axis(np.array(seen[0][1]), order, -1)
+    scores = np.array(seen[0][2].astype(mx.float32))
     for i in range(t):
         seen.clear()
         mx.eval(block(x[:, i:i + 1]))
-        assert np.abs(wide[i] - np.array(seen[0][0])[0]).max() < 1e-5, i
-        assert np.array_equal(picks[i], np.sort(np.array(seen[0][1])[0])), i
+        assert len(seen) == 1, i
+        logits, inds, sc = seen[0]
+        if logits is not None:
+            assert np.abs(wide[i] - np.array(logits)[0]).max() < 1e-5, i
+        o = np.argsort(np.array(inds)[0])
+        assert np.array_equal(picks[i], np.array(inds)[0][o]), i
+        alone = np.array(sc.astype(mx.float32))[0]
+        assert np.abs(scores[i][:K][order[i]] - alone[:K][o]).max() < 1e-5, i
+        assert np.abs(scores[i][K:] - alone[K:]).max() < 1e-5, i
 
 
 def test_past_the_chunk_bound_the_router_keeps_the_matmul(router_seen, skinny_calls):
