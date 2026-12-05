@@ -6,6 +6,12 @@ adhere to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Changed
+
+- Qwen4 decodes about twice as fast from files whose dense projections are
+  BF16 or F16, such as UD-Q8_K_XL, and faster again with several requests.
+  Near-tied tokens can flip.
+
 ## [0.5.11] - 2026-12-04
 
 ### Added
