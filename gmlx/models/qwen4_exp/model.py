@@ -4647,7 +4647,7 @@ class _F32RowLinear(nn.Linear):
         rows = x.size // K if x.ndim >= 2 else 0
         if (not self.training and x.dtype == mx.float32 and 1 <= rows <= 16
                 and K % 4 == 0):
-            if rows == 1:
+            if rows == 1 and not _row1_gemv():
                 fn = _kq_skinny(x.dtype, w.dtype)
                 if fn is not None:
                     return fn(x.reshape(1, K), w).reshape(
@@ -4656,6 +4656,13 @@ class _F32RowLinear(nn.Linear):
                 y = _gp_head_gemv()(x.reshape(1, rows, K), w)
                 return y.reshape(*x.shape[:-1], w.shape[0])
         return super().__call__(x)
+
+
+@functools.lru_cache(maxsize=None)
+def _row1_gemv() -> bool:
+    """``GMLX_Q4_ROW1_GEMV=1``: one float32 row takes the head gemv too
+    (other sums than kq.skinny_matmul's)."""
+    return env_bool("GMLX_Q4_ROW1_GEMV", False) and _gp_head_gemv() is not None
 
 
 def _gp_head_gemv():
