@@ -3489,6 +3489,11 @@ class SparseMoeBlock(nn.Module):
             from gmlx.load import expert_store
             y = expert_store.wide_glu_mixed(self.switch_mlp, x, inds, scores)
         if y is None:
+            # A sorted prefill mixes in the kernel that unsorts it.
+            mixed = getattr(self.switch_mlp, "kq_prefill_mixed", None)
+            if mixed is not None:
+                y = mixed(x, inds, scores)
+        if y is None:
             y = self.switch_mlp(x, inds)
             y = (y * scores[..., None]).sum(axis=-2)
         shared_y = self.shared_expert(x)

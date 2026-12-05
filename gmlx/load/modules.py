@@ -258,6 +258,10 @@ _GATEUP_CONCAT_ENABLED = env_bool("GMLX_MOE_GATEUP_CONCAT", True)
 # (gather_mix) after the down gather. GMLX_MOE_MIX_PREFILL=0 keeps the
 # eager unsort and mix.
 _MIX_PREFILL_ENABLED = env_bool("GMLX_MOE_MIX_PREFILL", True)
+# Sorted-prefill MoE of a block that mixes in the activation dtype: the
+# same three steps as one kernel with the op chain's bits
+# (kq_prefill_mixed). GMLX_MOE_MIX_BITS=0 keeps the ops.
+_MIX_BITS_ENABLED = env_bool("GMLX_MOE_MIX_BITS", True)
 # Sorted-prefill MoE: the gate and up gathers read each token's row through
 # the sort's row map instead of a sorted copy of the activations, where the
 # installed mlx-kquant takes x_rows. GMLX_MOE_ROW_MAP=0 builds the copy.
@@ -1155,6 +1159,26 @@ def _make_fused_kquant(base_cls, caps):
             GMLX_MOE_MIX_PREFILL the unsort and the score-weighted sum
             run as one dispatch (kq.gather_mix) and the result comes back
             mixed, [..., N]."""
+            gu = self._kq_gate_up_concat(indices)
+            if gu is None:
+                return None
+            from gmlx._vendor.mlx_lm.models.switch_layers import (
+                _scatter_unsort)
+            xs, idx, inv_order, rkw = _sorted_rows(x, indices, (gu,))
+            h = gu(xs, idx, sorted_indices=True, **rkw)
+            half = h.shape[-1] // 2
+            x_gate, x_up = h[..., :half], h[..., half:]
+            y = self.down_proj(
+                self.activation(x_up, x_gate), idx, sorted_indices=True)
+            if self._kq_mix_prefill_ok(indices, scores):
+                return self._kq_mix_sorted(x, y, inv_order, indices, scores)
+            y = _scatter_unsort(y, inv_order, indices.shape)
+            return y.squeeze(-2)
+
+        def _kq_gate_up_concat(self, indices):
+            """The concatenated gate+up stack a sorted-prefill call of
+            ``indices`` gathers once, built on the first eligible call,
+            or None (two gathers)."""
             if (not _GATEUP_CONCAT_ENABLED or indices.size < 64
                     or self.training
                     or getattr(self, "_kq_weights_swapped", False)):
@@ -1174,18 +1198,51 @@ def _make_fused_kquant(base_cls, caps):
                 gu = _build_gateup_concat(self)
                 object.__setattr__(self, "_kq_gate_up", gu)
                 object.__setattr__(self, "_kq_gate_up_pending", False)
-            from gmlx._vendor.mlx_lm.models.switch_layers import (
-                _scatter_unsort)
-            xs, idx, inv_order, rkw = _sorted_rows(x, indices, (gu,))
-            h = gu(xs, idx, sorted_indices=True, **rkw)
-            half = h.shape[-1] // 2
-            x_gate, x_up = h[..., :half], h[..., half:]
+            return gu
+
+        def kq_prefill_mixed(self, x, indices, scores):
+            """A sorted-prefill forward with the unsort, the score product
+            and the sum over the routed slots as one kernel that has the
+            op chain's bits (expert_store.wide_combine):
+            ``(self(x, indices) * scores[..., None]).sum(-2)``, for a
+            block that mixes in the activation dtype. The gathers read
+            each token's row through the sort's row map where they take
+            one. None where ``__call__`` runs another form (a fused
+            width, the arena rows, a store, a token split, a stamped
+            shared expert, a subclass with its own forward) or the kernel
+            does not take the inputs. GMLX_MOE_MIX_BITS=0 turns it off."""
+            k = indices.shape[-1]
+            if (not _MIX_BITS_ENABLED or indices.size < 64 or self.training
+                    or type(self).__call__ is not _FusedKQuantSwitchGLU.__call__
+                    or self._fused_ok(x, indices)
+                    or getattr(self, "_kq_arena_rows", False)
+                    or getattr(self, "_kq_in_split", False)
+                    or getattr(self, "_kq_scores_sink", False)
+                    or getattr(self, "_kq_shexp_mod", None) is not None
+                    or self.__dict__.get("_kq_wide_store") is not None
+                    or scores.dtype not in (mx.bfloat16, mx.float16)
+                    or x.dtype != scores.dtype
+                    or scores.shape != indices.shape
+                    or mx.default_device() != mx.gpu):
+                return None
+            gu = self._kq_gate_up_concat(indices)
+            projs = (gu,) if gu is not None else (self.up_proj, self.gate_proj)
+            xs, idx, order, rkw = _sorted_rows_order(x, indices, projs)
+            if gu is not None:
+                h = gu(xs, idx, sorted_indices=True, **rkw)
+                half = h.shape[-1] // 2
+                x_gate, x_up = h[..., :half], h[..., half:]
+            else:
+                x_up = self.up_proj(xs, idx, sorted_indices=True, **rkw)
+                x_gate = self.gate_proj(xs, idx, sorted_indices=True, **rkw)
             y = self.down_proj(
                 self.activation(x_up, x_gate), idx, sorted_indices=True)
-            if self._kq_mix_prefill_ok(indices, scores):
-                return self._kq_mix_sorted(x, y, inv_order, indices, scores)
-            y = _scatter_unsort(y, inv_order, indices.shape)
-            return y.squeeze(-2)
+            if y.dtype != scores.dtype:
+                return None
+            t = indices.size // k
+            out = expert_store.wide_combine(
+                y.reshape(idx.size, y.shape[-1]), order, scores.reshape(t, k))
+            return out.reshape(*indices.shape[:-1], y.shape[-1])
 
         def _kq_mix_prefill_ok(self, indices, scores) -> bool:
             """Whether a sorted-prefill call returns mixed through
@@ -1240,16 +1297,21 @@ def _sorted_rows(x, indices, projs):
     sorted ids, inverse order, call kwargs). Where every one of ``projs``
     takes x_rows, the input is x unsorted and the kwargs carry the row map;
     else it is the sorted copy of x."""
+    xs, idx, order, rkw = _sorted_rows_order(x, indices, projs)
+    return xs, idx, mx.argsort(order), rkw
+
+
+def _sorted_rows_order(x, indices, projs):
+    """``_sorted_rows`` with the sort order in place of its inverse."""
     k = indices.shape[-1]
     flat = indices.flatten()
     order = mx.argsort(flat)
-    inv_order = mx.argsort(order)
     rows = mlx_guards.floor_divide(order, k)
     if _ROW_MAP_ENABLED and all(
             getattr(p, "takes_x_rows", False) for p in projs):
-        return x, flat[order], inv_order, {"x_rows": rows}
+        return x, flat[order], order, {"x_rows": rows}
     xs = mx.expand_dims(x, (-2, -3)).flatten(0, -3)[rows]
-    return xs, flat[order], inv_order, {}
+    return xs, flat[order], order, {}
 
 
 def _install_kquant_glu_fusion(model, caps) -> int:
