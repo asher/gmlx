@@ -1247,6 +1247,13 @@ def _qsa_rows_decode() -> bool:
     return env_bool("GMLX_Q4_QSA_ROWS_DECODE", True)
 
 
+def _attn_q16() -> bool:
+    """``GMLX_Q4_ATTN_Q16=1``: a decode or verify query of float32 streams
+    is rounded to the cache's 16-bit dtype before attention."""
+    from gmlx.envflags import env_bool
+    return env_bool("GMLX_Q4_ATTN_Q16", False)
+
+
 def _kq_rows_prefill() -> bool:
     """True when a prefill chunk past the sparse boundary takes the kq
     paged-rows kernel, each query walking its own pages, instead of the
@@ -2904,6 +2911,12 @@ class Attention(nn.Module):
         else:
             q = self._rope(q, offset)
             k = self._rope(k, offset)
+        if (L <= 16 and q.dtype == mx.float32 and _attn_q16()
+                and (kb := getattr(cache, "_kb", None)) is not None
+                and kb.dtype in (mx.bfloat16, mx.float16)):
+            # The cache holds K and V in 16 bits; a 16-bit query takes the
+            # paged kernels.
+            q = q.astype(kb.dtype)
 
         prof = _subprof_on(L)
         if prof:
@@ -3067,6 +3080,10 @@ class SparseMoeBlock(nn.Module):
         self.top_k = args.num_experts_per_tok
         self.gate = nn.Linear(dim, self.num_experts, bias=False)
         self.switch_mlp = SwitchGLU(dim, args.moe_intermediate_size, self.num_experts)
+        # Every row count the fused block runs stays on the fused gathers:
+        # at the default 64 pairs, 8 decode rows of top 8 sort by expert.
+        self.switch_mlp._kq_fused_pairs = env_int(
+            "GMLX_Q4_FUSED_PAIRS", self.kq_block_rows * self.top_k + 1)
         self.shared_expert = MLP(dim, args.shared_expert_intermediate_size)
         self.shared_expert_gate = nn.Linear(dim, 1, bias=False)
 
