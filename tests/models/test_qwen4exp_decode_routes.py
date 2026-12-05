@@ -241,8 +241,10 @@ def test_batched_indexer_projection_is_each_rows_own(B, dtype):
 @pytest.fixture
 def row1_lever():
     q4._row1_gemv.cache_clear()
+    q4._row1_mlx_lever.cache_clear()
     yield
     q4._row1_gemv.cache_clear()
+    q4._row1_mlx_lever.cache_clear()
 
 
 def _row_linear(K=64, N=48):
@@ -294,6 +296,56 @@ def test_float32_rows_take_their_kernel(monkeypatch, row1_lever, lever):
     lin.train()
     lin(mx.zeros((1, 1, 64)))
     assert seen == []
+
+
+@pytest.mark.parametrize("case,route", [
+    ("fits", "mlx"), ("f16", "mlx"), ("k_off_128", "skinny"),
+    ("n_off_4", "skinny"), ("k_16n", "skinny"), ("f32_weight", "skinny"),
+    ("lever_off", "skinny"), ("row1_gemv", "gemv")])
+def test_one_float32_row_takes_the_mlx_order_kernel(monkeypatch, row1_lever,
+                                                    case, route):
+    """One row of a half weight in whole 128-input steps, whole 4-row
+    groups and K under 16 N takes the MLX-order kernel; any other weight,
+    GMLX_Q4_ROW1_MLX=0 and GMLX_Q4_ROW1_GEMV keep their routes."""
+    seen = _routes(monkeypatch)
+    monkeypatch.setattr(
+        q4, "_row1_mlx",
+        lambda x, w: seen.append("mlx") or x @ w.astype(x.dtype).T)
+    if case != "lever_off":
+        monkeypatch.setattr(
+            q4, "_row1_mlx_on", lambda: q4._row1_mlx_lever())
+    K, N = {"k_off_128": (192, 48), "n_off_4": (128, 46),
+            "k_16n": (768, 48)}.get(case, (128, 48))
+    if case == "lever_off":
+        monkeypatch.setenv("GMLX_Q4_ROW1_MLX", "0")
+    if case == "row1_gemv":
+        monkeypatch.setenv("GMLX_Q4_ROW1_GEMV", "1")
+    lin = _row_linear(K=K, N=N)
+    if case == "f16":
+        lin.weight = lin.weight.astype(mx.float16)
+    if case == "f32_weight":
+        lin.weight = lin.weight.astype(mx.float32)
+    y = lin(mx.random.normal((1, 1, K)))
+    assert y.shape == (1, 1, N)
+    assert seen == [route]
+
+
+@gpu_only
+@pytest.mark.parametrize("wdt", [mx.bfloat16, mx.float16])
+@pytest.mark.parametrize("N,K", [(48, 128), (96, 512), (4096, 2048),
+                                 (2048, 4096), (512, 2048), (2048, 512)])
+def test_one_float32_row_has_the_bits_of_mlx_float32_matmul(row1_lever, N, K,
+                                                            wdt):
+    """The kernel's sums are MLX's float32 gemv's: the bits of x @ w.T on
+    the float32 copy of w that MLX's own matmul would make."""
+    lin = _row_linear(K=K, N=N)
+    lin.weight = lin.weight.astype(wdt)
+    for seed in range(3):
+        mx.random.seed(seed)
+        x = mx.random.normal((1, 1, K)) * (1.0 + seed)
+        want = x @ lin.weight.astype(mx.float32).T
+        assert q4._row1_mlx_fits(lin.weight) and q4._row1_mlx_on()
+        assert mx.array_equal(lin(x), want), (N, K, wdt, seed)
 
 
 def test_float32_rows_decline_a_k_off_four(monkeypatch, row1_lever):

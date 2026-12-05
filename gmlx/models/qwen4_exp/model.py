@@ -4648,6 +4648,9 @@ class _F32RowLinear(nn.Linear):
         if (not self.training and x.dtype == mx.float32 and 1 <= rows <= 16
                 and K % 4 == 0):
             if rows == 1 and not _row1_gemv():
+                if _row1_mlx_on() and _row1_mlx_fits(w):
+                    return _row1_mlx(x.reshape(1, K), w).reshape(
+                        *x.shape[:-1], w.shape[0])
                 fn = _kq_skinny(x.dtype, w.dtype)
                 if fn is not None:
                     return fn(x.reshape(1, K), w).reshape(
@@ -4656,6 +4659,96 @@ class _F32RowLinear(nn.Linear):
                 y = gemv(x.reshape(1, rows, K), w)
                 return y.reshape(*x.shape[:-1], w.shape[0])
         return super().__call__(x)
+
+
+# One float32 row on a half weight with the sums of MLX's float32 gemv
+# (gemv_float32 at bn 1, sm 1, sn 32, tm 4, tn 4: lane l takes inputs
+# 128 i + 4 l to + 3 in order, then a shuffle-down tree), so the result has
+# the bits of x @ w.astype(float32).T while it reads the half weight. A
+# row's sums do not depend on how rows are spread, so R rows a simdgroup,
+# B simdgroups a threadgroup and U steps of loads issued ahead are free.
+_ROW1_MLX_SRC = r"""
+    const int K = int(w_shape[1]);
+    const int N = int(w_shape[0]);
+    const int sg = int(simdgroup_index_in_threadgroup);
+    const int lane = int(thread_index_in_simdgroup);
+    const int row0 = (int(threadgroup_position_in_grid.x) * B + sg) * R;
+    if (row0 >= N) return;
+    float res[R];
+    for (int r = 0; r < R; ++r) res[r] = 0.0f;
+    const int iters = K / 128;
+    const device WT* wb = w + (size_t)row0 * K + 4 * lane;
+    const device float* xb = x + 4 * lane;
+    for (int i0 = 0; i0 < iters; i0 += U) {
+        float4 xv[U];
+        float4 wv[U][R];
+        for (int u = 0; u < U; ++u) {
+            if (i0 + u < iters) {
+                xv[u] = *(const device float4*)(xb + 128 * (i0 + u));
+                for (int r = 0; r < R; ++r)
+                    wv[u][r] = float4(*(const device vec<WT, 4>*)(
+                        wb + (size_t)r * K + 128 * (i0 + u)));
+            }
+        }
+        for (int u = 0; u < U; ++u) {
+            if (i0 + u < iters) {
+                for (int r = 0; r < R; ++r) {
+                    res[r] += wv[u][r][0] * xv[u][0];
+                    res[r] += wv[u][r][1] * xv[u][1];
+                    res[r] += wv[u][r][2] * xv[u][2];
+                    res[r] += wv[u][r][3] * xv[u][3];
+                }
+            }
+        }
+    }
+    for (int r = 0; r < R; ++r)
+        for (ushort sn = 16; sn >= 1; sn >>= 1)
+            res[r] += simd_shuffle_down(res[r], sn);
+    if (lane == 0)
+        for (int r = 0; r < R; ++r) y[row0 + r] = res[r];
+"""
+_ROW1_MLX_R, _ROW1_MLX_U, _ROW1_MLX_B = 4, 2, 8
+
+
+@functools.lru_cache(maxsize=None)
+def _row1_mlx_kernel():
+    return mx.fast.metal_kernel(
+        name="gmlx_q4_row1_mlx_order", input_names=["x", "w"],
+        output_names=["y"], source=_ROW1_MLX_SRC)
+
+
+def _row1_mlx_fits(w) -> bool:
+    """The kernel's shapes: whole 128-input steps, whole R-row groups, and
+    K under 16 N (from there MLX splits K across simdgroups)."""
+    return (w.ndim == 2 and w.shape[1] % 128 == 0
+            and w.shape[0] % _ROW1_MLX_R == 0
+            and w.shape[1] < 16 * w.shape[0]
+            and w.dtype in (mx.bfloat16, mx.float16))
+
+
+def _row1_mlx(x, w):
+    """x [1, K] float32, w [N, K] half -> [1, N] float32 with the bits of
+    ``x @ w.astype(mx.float32).T``."""
+    N = w.shape[0]
+    rb = _ROW1_MLX_R * _ROW1_MLX_B
+    return _row1_mlx_kernel()(
+        inputs=[x, w],
+        template=[("WT", w.dtype), ("R", _ROW1_MLX_R), ("U", _ROW1_MLX_U),
+                  ("B", _ROW1_MLX_B)],
+        grid=(32 * ((N + rb - 1) // rb), _ROW1_MLX_B, 1),
+        threadgroup=(32, _ROW1_MLX_B, 1),
+        output_shapes=[(1, N)], output_dtypes=[mx.float32])[0]
+
+
+def _row1_mlx_on() -> bool:
+    """One float32 row takes the MLX-order kernel on the GPU
+    (``GMLX_Q4_ROW1_MLX=0`` keeps kq.skinny_matmul)."""
+    return _row1_mlx_lever() and mx.default_device().type == mx.DeviceType.gpu
+
+
+@functools.lru_cache(maxsize=None)
+def _row1_mlx_lever() -> bool:
+    return env_bool("GMLX_Q4_ROW1_MLX", True)
 
 
 @functools.lru_cache(maxsize=None)
