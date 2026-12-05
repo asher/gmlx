@@ -2281,6 +2281,17 @@ class QSAKVCache(KVCache):
         )
         return ko, vo
 
+    def attend_sel(self, q, sel: mx.array, tail: mx.array, bias, scale):
+        """The attention of the one-row queries ``q`` [n, H, 1, D] over
+        the rows ``gather_kv_sel`` reads, under the key mask ``bias``, with
+        K and V read where they sit: the bits of sdpa over the gathered
+        copy. None where the kernels do not apply (qsa_core)."""
+        from .qsa_core import qsa_core_attend
+
+        return qsa_core_attend(
+            q, self._kb, self._kt, self._vb, self._vt, sel, tail, bias,
+            self.offset - self._tl, scale)
+
     def _ik_rows(self, a: int, b: int) -> mx.array:
         bl = self.offset - self._tl
         if b <= bl:
@@ -2929,11 +2940,12 @@ class Attention(nn.Module):
                             base=self.rope_theta, scale=1.0, offset=offset)
 
     def _gathered_attention(self, q, k, v, sel, complete, offset, L,
-                            gather=None, gather_sel=None):
+                            gather=None, gather_sel=None, attend_sel=None):
         """Decode / verify: gather the selected keys per query and run one
         ``B * L``-batched qL=1 sdpa over ``topk * r + r`` keys. ``gather``
         reads the rows from a segmented cache in place of ``k`` and ``v``;
-        ``gather_sel`` reads them making the row index itself."""
+        ``gather_sel`` reads them making the row index itself;
+        ``attend_sel`` attends over them where they sit, with no copy."""
         B, H, _, D = q.shape
         Hkv = self.num_key_value_heads
         r, topk = self.ratio, self.indexer.block_topk
@@ -2941,6 +2953,13 @@ class Attention(nn.Module):
         if (gather_sel is not None and isinstance(offset, int)
                 and sel.shape[1:] == (L, topk)):
             tail = _gather_tail_host(offset, L, r)
+            if attend_sel is not None:
+                _, bias = _gather_rows_host(sel, offset, L, r, topk, tail)
+                out = attend_sel(
+                    q.transpose(0, 2, 1, 3).reshape(B * L, H, 1, D),
+                    sel, tail, bias, self.scale)
+                if out is not None:
+                    return out.reshape(B, L, H, D).transpose(0, 2, 1, 3)
             got = gather_sel(sel, tail, q.dtype)
         if got is not None:
             _, bias = _gather_rows_host(sel, offset, L, r, topk, tail)
@@ -3106,7 +3125,8 @@ class Attention(nn.Module):
         if paged is None or L != 1:
             return self._gathered_attention(
                 q, None, None, sel, complete, offset, L,
-                gather=cache.gather_kv, gather_sel=cache.gather_kv_sel)
+                gather=cache.gather_kv, gather_sel=cache.gather_kv_sel,
+                attend_sel=cache.attend_sel)
         B = q.shape[0]
         r = self.ratio
         rows = (sel[:, 0, :, None] * r + mx.arange(r)).reshape(B, -1)
