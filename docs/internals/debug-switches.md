@@ -234,6 +234,7 @@ fusions.
 | `GMLX_Q4_QSA_ROWS_DECODE=0` | A Qwen4 or Flash-Next decode step past the sparse boundary keeps the paged decode kernel, not kq paged rows. Its low bits change. |
 | `GMLX_Q4_QSA_ROWS_PREFILL=0` | A Flash-Next prefill chunk past the sparse boundary keeps the block-sparse kernel, not kq paged rows, on a GPU with tensor-op units. |
 | `GMLX_Q4_QSA_SPLIT_ROWS=0` | A Qwen4 prefill window that crosses the sparse boundary runs one dense token mask, not causal attention then kq paged rows. Slower, low bits change. |
+| `GMLX_Q4_SCORE_TAIL=0` | The Qwen4 indexer's prefill block scores run relu, the head sum, the scale, the mask and the cast as ops, not one kernel. Same bits, slower prefill. |
 | `GMLX_Q4_F32_SKINNY=0` | A Qwen4 projection with a 16-bit weight reads a float32 decode row through MLX's matmul, which copies the whole weight to float32 on each call. Much slower. |
 | `GMLX_Q4_ROW1_MLX=0` | A one-row Qwen4 float32 projection runs kq `skinny_matmul`, not the kernel that keeps the bits of MLX's float32 matmul. Slower, and its low bits change. |
 | `GMLX_Q4_ROW1_GEMV=1` | A one-row Qwen4 float32 projection runs the multi-row gemv. Its low bits change. |

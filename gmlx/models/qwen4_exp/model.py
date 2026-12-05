@@ -2727,10 +2727,14 @@ class QSAIndexer(nn.Module):
     def scores(self, x: mx.array, blocks: mx.array, offset: int,
                cos=None, sin=None, qp=None) -> mx.array:
         """``[B, L, n_blocks]`` f32 block scores for the queries in ``x``."""
-        q = self._queries(x, offset, cos, sin, qp)
-        s = q.astype(mx.float32) @ blocks.astype(mx.float32)[:, None].transpose(0, 1, 3, 2)
+        s = self._head_scores(x, blocks, offset, cos, sin, qp)
         s = mx.maximum(s, 0).sum(axis=1)
         return s * (1.0 / math.sqrt(self.head_dim))
+
+    def _head_scores(self, x, blocks, offset, cos, sin, qp):
+        """``[B, heads, L, n_blocks]`` f32: each head's query dot block."""
+        q = self._queries(x, offset, cos, sin, qp)
+        return q.astype(mx.float32) @ blocks.astype(mx.float32)[:, None].transpose(0, 1, 3, 2)
 
     def select(self, x: mx.array, ik_all: mx.array, cache, offset: int,
                cos=None, sin=None, pos_all=None, selector=None,
@@ -2823,6 +2827,15 @@ class QSAIndexer(nn.Module):
             return sel, complete
         if btail is not None:
             blocks = mx.concatenate([blocks, btail], axis=1)
+        if kq_ok and not (self.training and cache is None):
+            # The ops after the head matmul in one kernel, their bits.
+            from .indexer_jit import score_tail
+            s16 = score_tail(
+                self._head_scores(x, blocks, offset, cos, sin, qp), complete,
+                1.0 / math.sqrt(self.head_dim), x.dtype)
+            if s16 is not None:
+                sel = topk(s16[:, None], k, True)[:, 0]
+                return mx.stop_gradient(sel.astype(mx.int64)), complete
         s = self.scores(x, blocks, offset, cos=cos, sin=sin, qp=qp)
         valid = mx.arange(n_blocks)[None, None, :] < complete[None, :, None]
         s = mx.where(valid, s, -mx.inf)
