@@ -2311,6 +2311,18 @@ class QSAKVCache(KVCache):
             q, self._kb, self._kt, self._vb, self._vt, sel, tail, bias,
             self.offset - self._tl, scale)
 
+    def attend_all(self, q, scale):
+        """The attention of the one-row queries ``q`` [B, H, 1, D] over
+        every row of the cache, with K and V read where they sit: the bits
+        of sdpa over ``kv_full``. None where the kernels do not apply
+        (qsa_core)."""
+        from .qsa_core import qsa_dense_attend
+
+        tl = self._tl
+        return qsa_dense_attend(
+            q, self._kb, self._kt if tl else None, self._vb,
+            self._vt if tl else None, self.offset - tl, self.offset, scale)
+
     def _ik_rows(self, a: int, b: int) -> mx.array:
         bl = self.offset - self._tl
         if b <= bl:
@@ -3329,10 +3341,18 @@ class Attention(nn.Module):
             k, v = cache.update_and_fetch(k, v)
 
         if selection is None:
-            if seg:
-                k, v = cache.kv_full()
-            out = scaled_dot_product_attention(
-                q, k, v, cache=cache, scale=self.scale, mask=mask)
+            out = None
+            if (mask is None and q.dtype == mx.float32
+                    and (attend := getattr(cache, "attend_all",
+                                           None)) is not None):
+                # A decode row below the sparse boundary: every cache row,
+                # read in place. A wider block has a mask.
+                out = attend(q, self.scale)
+            if out is None:
+                if seg:
+                    k, v = cache.kv_full()
+                out = scaled_dot_product_attention(
+                    q, k, v, cache=cache, scale=self.scale, mask=mask)
         else:
             sel, complete = selection
             key_len = cache.offset if seg else k.shape[2]

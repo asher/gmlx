@@ -7,6 +7,11 @@ here read the rows where they sit, in the cache dtype, and do the arithmetic
 of MLX's two-pass vector kernels on them: the same keys in the same blocks,
 the same sums in the same order. The result has the bits of the gathered
 path. ``GMLX_Q4_QSA_CORE=0`` keeps the gathered path.
+
+Below the sparse boundary a one-row query attends over every row of the
+cache. ``qsa_dense_attend`` reads them in place the same way, with the
+arithmetic of the kernel MLX takes for that key count (one pass, or the two
+passes), in place of sdpa over a float32 copy of the whole K and V.
 """
 import os
 
@@ -142,7 +147,122 @@ _PASS2 = r"""
     }
 """
 
+
+
+def _dense_pass1() -> str:
+    """_PASS1 over rows 0 .. meta[1] - 1 of the cache, one query a batch
+    entry, no mask."""
+    src = _PASS1
+    for old, new in (
+        ("    constexpr int KR = KK * RR;\n    constexpr int W = KR + RR;\n",
+         "    const int W = meta[1];\n"),
+        ("    const int b = n / LQ;\n    const int l = n % LQ;\n",
+         "    const int b = n;\n"),
+        ("    const size_t so = (size_t)n * KK;\n"
+         "    const size_t mo = (size_t)n * W;\n", ""),
+        ("        if (bmask[mo + i]) {\n"
+         "            const int row = i < KR\n"
+         "                ? sel[so + i / RR] * RR + i % RR : tail[l * RR + i - KR];\n",
+         "        {\n            const int row = i;\n"),
+    ):
+        if src.count(old) != 1:
+            raise AssertionError("qsa_core: _PASS1 changed under its dense form")
+        src = src.replace(old, new)
+    return src
+
+
+# MLX sdpa_vector with no mask, one query row a batch entry, over rows
+# 0 .. meta[1] - 1 of the cache (a row below meta[0] sits in the base
+# segment, the rest in the tail segment).
+_ONE_PASS = r"""
+    constexpr int BN = 32;
+    constexpr int BD = 32;
+    constexpr int qk = D / BD;
+    const int head = int(threadgroup_position_in_grid.x);
+    const uint simd_gid = simdgroup_index_in_threadgroup;
+    const uint simd_lid = thread_index_in_simdgroup;
+    const int Hkv = kb_shape[1];
+    const int H = Hkv * G;
+    const int b = head / H;
+    const int kvh = (head % H) / G;
+    float qs[qk];
+    float k[qk];
+    float o[qk];
+    threadgroup float outputs[BN * BD];
+    threadgroup float max_scores[BN];
+    threadgroup float sum_exp_scores[BN];
+    const device float* qp = q + (size_t)head * D + simd_lid * qk;
+    device float* outp = out + (size_t)head * D + simd_gid * qk;
+    for (int i = 0; i < qk; i++) {
+        qs[i] = sc[0] * qp[i];
+    }
+    for (int i = 0; i < qk; i++) {
+        o[i] = 0;
+    }
+    float max_score = -FLT_MAX;
+    float sum_exp_score = 0;
+    const int bl = meta[0];
+    const int N = meta[1];
+    const size_t hb = (size_t)(b * Hkv + kvh);
+    for (int i = int(simd_gid); i < N; i += BN) {
+        const device KT* kp;
+        const device KT* vp;
+        if (i < bl) {
+            const size_t s = (hb * kb_shape[2] + i) * D + simd_lid * qk;
+            kp = kb + s;
+            vp = vb + s;
+        } else {
+            const size_t s = (hb * kt_shape[2] + (i - bl)) * D + simd_lid * qk;
+            kp = kt + s;
+            vp = vt + s;
+        }
+        for (int j = 0; j < qk; j++) {
+            k[j] = float(kp[j]);
+        }
+        float score = 0;
+        for (int j = 0; j < qk; j++) {
+            score += qs[j] * k[j];
+        }
+        score = simd_sum(score);
+        float new_max = max(max_score, score);
+        float factor = fast::exp(max_score - new_max);
+        float exp_score = fast::exp(score - new_max);
+        max_score = new_max;
+        sum_exp_score = sum_exp_score * factor + exp_score;
+        for (int j = 0; j < qk; j++) {
+            o[j] = o[j] * factor + exp_score * float(vp[j]);
+        }
+    }
+    if (simd_lid == 0) {
+        max_scores[simd_gid] = max_score;
+        sum_exp_scores[simd_gid] = sum_exp_score;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    max_score = max_scores[simd_lid];
+    float new_max = simd_max(max_score);
+    float factor = fast::exp(max_score - new_max);
+    sum_exp_score = simd_sum(sum_exp_scores[simd_lid] * factor);
+    for (int i = 0; i < qk; i++) {
+        outputs[simd_lid * BD + simd_gid] = o[i];
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        o[i] = simd_sum(outputs[simd_gid * BD + simd_lid] * factor);
+        o[i] = sum_exp_score == 0 ? o[i] : (o[i] / sum_exp_score);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    if (simd_lid == 0) {
+        for (int i = 0; i < qk; i++) {
+            outp[i] = o[i];
+        }
+    }
+"""
+
+# The dense form is matched to MLX up to this many keys. Past 8191 MLX
+# takes other kernels for some head layouts; a QSA layer is sparse long
+# before.
+_DENSE_MAX_KEYS = 4096
+
 _kernels = None
+_dense_kernels = None
 _arch = None
 
 
@@ -164,16 +284,38 @@ def _kerns():
     return _kernels
 
 
+def _dense_kerns():
+    global _dense_kernels
+    if _dense_kernels is None:
+        _dense_kernels = (
+            mx.fast.metal_kernel(
+                name="gmlx_q4_qsa_dense_p1",
+                input_names=["q", "kb", "kt", "vb", "vt", "meta", "sc"],
+                output_names=["part", "sums", "maxs"],
+                source=_dense_pass1(), header=_HEADER),
+            mx.fast.metal_kernel(
+                name="gmlx_q4_qsa_dense_one",
+                input_names=["q", "kb", "kt", "vb", "vt", "meta", "sc"],
+                output_names=["out"], source=_ONE_PASS, header=_HEADER),
+        )
+    return _dense_kernels
+
+
+def _gpu_class() -> str:
+    global _arch
+    if _arch is None:
+        _arch = str(mx.device_info().get("architecture", "?"))[-1:]
+    return _arch
+
+
 def _two_pass_blocks(n_simds: int, n_keys: int):
     """The block count MLX's vector sdpa splits ``n_keys`` keys into for
     ``n_simds`` query heads a KV head, or None where MLX does not take its
     two-pass kernels (the result would not be the gathered path's)."""
-    global _arch
-    if _arch is None:
-        _arch = str(mx.device_info().get("architecture", "?"))[-1:]
-    if _arch not in ("d", "s") or n_keys < 1024:
+    arch = _gpu_class()
+    if arch not in ("d", "s") or n_keys < 1024:
         return None
-    if _arch == "s":
+    if arch == "s":
         blocks = 64
         if n_keys > 1024 and n_simds > 4:
             blocks = (128 if n_keys <= 8192 else 256 if n_keys <= 32768
@@ -248,3 +390,61 @@ def qsa_core_attend(q, kb, kt, vb, vt, sel, tail, bias, base_len: int,
         inputs=[part, sums, maxs], template=[("D", D), ("BLOCKS", blocks)],
         grid=(1024 * n * H, 1, 1), threadgroup=(1024, 1, 1),
         output_shapes=[(n, H, 1, D)], output_dtypes=[mx.float32])[0]
+
+
+def qsa_dense_attend(q, kb, kt, vb, vt, base_len: int, n_keys: int,
+                     scale: float):
+    """``mx.fast.scaled_dot_product_attention`` of the one-row queries ``q``
+    [B, H, 1, D] float32 over rows ``0 .. n_keys - 1`` of the cache, no
+    mask. Rows below ``base_len`` are read from ``kb`` and ``vb``, the rest
+    from ``kt`` and ``vt`` (``None`` when every row is in the base).
+    Returns [B, H, 1, D] float32 with the bits of sdpa over a float32 copy
+    of the rows, or None where the kernels do not apply."""
+    if not env_bool("GMLX_Q4_QSA_CORE", True):
+        return None
+    if mx.default_device().type != mx.DeviceType.gpu:
+        return None
+    if kt is None:
+        if base_len < n_keys:
+            return None
+        kt, vt = kb, vb
+    if q.ndim != 4 or kb.ndim != 4 or kt.ndim != 4:
+        return None
+    B, H, one, D = q.shape
+    Hkv = kb.shape[1]
+    if (one != 1 or q.dtype != mx.float32 or D not in (128, 256)
+            or kb.shape[0] != B or kb.shape[3] != D
+            or Hkv < 1 or H % Hkv or not 1 <= H // Hkv <= 16
+            or kb.dtype not in _HALF
+            or kt.dtype != kb.dtype or vb.dtype != kb.dtype
+            or vt.dtype != kb.dtype
+            or vb.shape != kb.shape or vt.shape != kt.shape
+            or kt.shape[:2] != (B, Hkv) or kt.shape[3] != D
+            or not 1 <= n_keys <= _DENSE_MAX_KEYS
+            or not 0 <= base_len <= min(n_keys, kb.shape[2])
+            or n_keys - base_len > kt.shape[2]):
+        return None
+    G = H // Hkv
+    ins = [q, kb, kt, vb, vt, mx.array([base_len, n_keys], dtype=mx.int32),
+           mx.array([scale], dtype=mx.float32)]
+    blocks = _two_pass_blocks(G, n_keys)
+    k1, one_pass = _dense_kerns()
+    if blocks is None:
+        # MLX's one pass, under 1024 keys on every GPU class. Past that
+        # the other classes choose by the head grouping: not followed.
+        if n_keys >= 1024:
+            return None
+        return one_pass(
+            inputs=ins, template=[("D", D), ("G", G), ("KT", kb.dtype)],
+            grid=(1024 * B * H, 1, 1), threadgroup=(1024, 1, 1),
+            output_shapes=[(B, H, 1, D)], output_dtypes=[mx.float32])[0]
+    part, sums, maxs = k1(
+        inputs=ins,
+        template=[("D", D), ("G", G), ("BLOCKS", blocks), ("KT", kb.dtype)],
+        grid=(32 * Hkv, G * B, blocks), threadgroup=(32, G, 1),
+        output_shapes=[(B, H, blocks, D), (B, H, blocks), (B, H, blocks)],
+        output_dtypes=[mx.float32, mx.float32, mx.float32])
+    return _kerns()[1](
+        inputs=[part, sums, maxs], template=[("D", D), ("BLOCKS", blocks)],
+        grid=(1024 * B * H, 1, 1), threadgroup=(1024, 1, 1),
+        output_shapes=[(B, H, 1, D)], output_dtypes=[mx.float32])[0]
