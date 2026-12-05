@@ -4392,6 +4392,56 @@ class PLELayer(nn.Module):
         return h + (gated + conv).reshape(B, T, hc, D)
 
 
+class _F32RowLinear(nn.Linear):
+    """A half-weight projection that reads a float32 row of up to 16 rows
+    without casting its weight: MLX's matmul of a float32 input on a half
+    weight casts the whole weight to float32 on every call. One row takes
+    kq.skinny_matmul, 2 to 16 the M-stationary gemv of the dense heads
+    (each the faster of the two at its rows, both float32 accumulation)."""
+
+    def __call__(self, x: mx.array) -> mx.array:
+        w = self.weight
+        K = x.shape[-1]
+        rows = x.size // K if x.ndim >= 2 else 0
+        if (not self.training and x.dtype == mx.float32 and 1 <= rows <= 16
+                and K % 4 == 0):
+            if rows == 1:
+                fn = _kq_skinny(x.dtype, w.dtype)
+                if fn is not None:
+                    return fn(x.reshape(1, K), w).reshape(
+                        *x.shape[:-1], w.shape[0])
+            elif _gp_head_gemv() is not None:
+                y = _gp_head_gemv()(x.reshape(1, rows, K), w)
+                return y.reshape(*x.shape[:-1], w.shape[0])
+        return super().__call__(x)
+
+
+def _gp_head_gemv():
+    """gdn_patches._f16_head_gemv when its kernel exists, else None."""
+    from gmlx.upstream import gdn_patches as _gp
+    return _gp._f16_head_gemv if _gp._F16_HEAD_GEMV is not None else None
+
+
+def _f32_row_linears(model) -> int:
+    """Swap the bias-free half-weight nn.Linear projections of the decoder
+    layers (the indexer's keep their own route) to _F32RowLinear.
+    ``GMLX_Q4_F32_SKINNY=0`` keeps nn.Linear."""
+    from gmlx.envflags import env_bool
+    if not env_bool("GMLX_Q4_F32_SKINNY", True):
+        return 0
+    n = 0
+    for layer in model.modules():
+        if not isinstance(layer, (DecoderLayer, HyperConnection)):
+            continue
+        for path, m in layer.named_modules():
+            if (type(m) is nn.Linear and "bias" not in m
+                    and "indexer" not in path.split(".")
+                    and m.weight.dtype in (mx.bfloat16, mx.float16)):
+                m.__class__ = _F32RowLinear
+                n += 1
+    return n
+
+
 def prepare_runtime(model) -> dict:
     """Arm the owned kernel routes after the weights are loaded: the fused
     S=1 GDN decode kernel (``GMLX_FUSED_GDN=0`` disables), the
@@ -4423,6 +4473,7 @@ def prepare_runtime(model) -> dict:
             counts["gdn_fused_verify"] += int(fused_verify)
             if fused and cat_ba and _gp._gdn_try_cat_ba(m):
                 counts["gdn_ba_cat"] += 1
+    counts["f32_row_linear"] = _f32_row_linears(model)
     return counts
 
 
