@@ -3368,12 +3368,6 @@ class Attention(nn.Module):
                                                  key_len, bs)
             elif (kern and B == 1 and not all_sparse and L > 8
                   and not isinstance(mask, mx.array)
-                  and self._split_rows_ok(q, k, v, offset, L)):
-                # Any head grouping the paged-rows kernel is built for.
-                out = self._split_regime_prefill(q, k, v, sel, complete,
-                                                 offset, L, key_len, None)
-            elif (kern and B == 1 and not all_sparse and L > 8
-                  and not isinstance(mask, mx.array)
                   and offset % 4 == 0 and L % 4 == 0
                   and self.ratio == 4 and D == 256 and H == 12 * Hkv
                   and q.dtype in (mx.bfloat16, mx.float16)
@@ -3406,6 +3400,13 @@ class Attention(nn.Module):
                     q[..., Lh:, :], k, v, sel[:, Lh:], complete[Lh:],
                     offset + Lh, L - Lh)
                 out = mx.concatenate([head, tail], axis=2)
+            elif (kern and B == 1 and not all_sparse and L > 8
+                  and not isinstance(mask, mx.array)
+                  and self._split_rows_ok(q, k, v, offset, L)):
+                # A head grouping the block-sparse kernel does not take, on
+                # the paged-rows kernel.
+                out = self._split_regime_prefill(q, k, v, sel, complete,
+                                                 offset, L, key_len, None)
             else:
                 qsa = _qsa_token_mask(sel, complete, offset, L, key_len,
                                       self.ratio, self.indexer.block_topk)
