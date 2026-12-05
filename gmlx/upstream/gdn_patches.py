@@ -374,7 +374,7 @@ _GDN_FUSED_DECODE_TEMPLATE = r"""
     float g = exp(-exp(A_log[hv_idx]) * sp);
     float beta = 1.0f / (1.0f + exp(-(float)b[b_idx * Hv + hv_idx]));
 
-    auto ci = conv_input + b_idx * K_size * conv_dim;
+/*CI*/
     float qn[n_per_t], kn[n_per_t];
     float qsq = 0.0f, ksq = 0.0f;
     for (int i = 0; i < n_per_t; ++i) {
@@ -383,8 +383,8 @@ _GDN_FUSED_DECODE_TEMPLATE = r"""
         int kch = key_dim + hk_idx * Dk + dk;
         float qa = 0.0f, ka = 0.0f;
         for (int w = 0; w < K_size; ++w) {
-            qa += (float)ci[w * conv_dim + qch] * conv_weight[w * conv_dim + qch];
-            ka += (float)ci[w * conv_dim + kch] * conv_weight[w * conv_dim + kch];
+            qa += CI(w, qch) * conv_weight[w * conv_dim + qch];
+            ka += CI(w, kch) * conv_weight[w * conv_dim + kch];
         }
         if (CONV_BF16) { qa = (float)(InT)qa; ka = (float)(InT)ka; }
         float qs = qa * (1.0f / (1.0f + exp(-qa)));
@@ -408,7 +408,7 @@ _GDN_FUSED_DECODE_TEMPLATE = r"""
         int vch = 2 * key_dim + hv_idx * Dv + dv;
         float va = 0.0f;
         for (int w = 0; w < K_size; ++w)
-            va += (float)ci[w * conv_dim + vch] * conv_weight[w * conv_dim + vch];
+            va += CI(w, vch) * conv_weight[w * conv_dim + vch];
         if (CONV_BF16) va = (float)(InT)va;
         float v_val = va * (1.0f / (1.0f + exp(-va)));
         float kv_mem = 0.0f;
@@ -439,7 +439,7 @@ _GDN_FUSED_DECODE_TEMPLATE = r"""
             y[(b_idx * Hv + hv_idx) * Dv + dv] = (InT)(gate * xn);
         }
     }
-"""
+/*CS*/"""
 
 # The decode step after a verify round whose state is still a pending
 # replay (see set_gdn_replay): each state row first replays the R recorded
@@ -456,9 +456,50 @@ _GDN_DECODE_REPLAY = r"""
         }
 """
 
-_GDN_FUSED_DECODE_SRC = _GDN_FUSED_DECODE_TEMPLATE.replace("/*REPLAY*/\n", "")
-_GDN_FUSED_DECODE_REPLAY_SRC = _GDN_FUSED_DECODE_TEMPLATE.replace(
-    "/*REPLAY*/\n", _GDN_DECODE_REPLAY)
+# The conv window: one [K, C] input (conv_input), or the cached K - 1 rows
+# (conv_state) and the step's row (qkv) read in place, with the next
+# window's rows written to conv_out by one thread a channel, last. The same
+# float ops either way; the split form drops the concatenate and slice
+# copies.
+_GDN_CI_JOINED = """    auto ci = conv_input + b_idx * K_size * conv_dim;
+#define CI(w, ch) ((float)ci[(w) * conv_dim + (ch)])
+"""
+_GDN_CI_SPLIT = """    auto cs = conv_state + b_idx * (K_size - 1) * conv_dim;
+    auto cq = qkv + b_idx * conv_dim;
+    auto co = conv_out + b_idx * (K_size - 1) * conv_dim;
+#define CI(w, ch) ((w) < K_size - 1 ? (float)cs[(w) * conv_dim + (ch)] \\
+                                    : (float)cq[(ch)])
+"""
+_GDN_CS_QK = """    if ((TILED ? hv_idx < (uint)Hk : hv_idx % (Hv / Hk) == 0) && sg == 0) {
+        for (int i = 0; i < n_per_t; ++i) {
+            int qch = hk_idx * Dk + n_per_t * lane + i;
+            int kch = key_dim + qch;
+            for (int w = 0; w + 1 < K_size; ++w) {
+                co[w * conv_dim + qch] = (InT)CI(w + 1, qch);
+                co[w * conv_dim + kch] = (InT)CI(w + 1, kch);
+            }
+        }
+    }
+"""
+_GDN_CS_V = """    if (lane == 0) {
+        for (int td = 0; td < n_dv; ++td) {
+            int vch = 2 * key_dim + hv_idx * Dv + sg * n_dv + td;
+            for (int w = 0; w + 1 < K_size; ++w)
+                co[w * conv_dim + vch] = (InT)CI(w + 1, vch);
+        }
+    }
+"""
+
+
+def _gdn_decode_src(replay: bool, split: bool) -> str:
+    src = _GDN_FUSED_DECODE_TEMPLATE.replace(
+        "/*REPLAY*/\n", _GDN_DECODE_REPLAY if replay else "")
+    src = src.replace("/*CI*/\n", _GDN_CI_SPLIT if split else _GDN_CI_JOINED)
+    return src.replace("/*CS*/", _GDN_CS_QK + _GDN_CS_V if split else "")
+
+
+_GDN_FUSED_DECODE_SRC = _gdn_decode_src(False, False)
+_GDN_FUSED_DECODE_REPLAY_SRC = _gdn_decode_src(True, False)
 
 _gdn_fused_decode_kernel = (
     _metal_kernel(
@@ -506,7 +547,30 @@ _gdn_fused_decode_replay_kernel = (
     else None
 )
 
+_GDN_SPLIT_INPUTS = ["conv_state", "qkv", "conv_weight", "a", "b", "A_log",
+                     "dt_bias", "state_in", "z", "norm_weight"]
+_gdn_split_decode_kernels = (
+    tuple(
+        _metal_kernel(
+            name="gmlx_gated_delta_split_decode" + ("_replay" if r else ""),
+            input_names=_GDN_SPLIT_INPUTS + (["rd", "rk", "rg", "R"] if r else []),
+            output_names=["y", "state_out", "conv_out"],
+            source=_gdn_decode_src(r, True),
+        )
+        for r in (False, True))
+    if mx.metal.is_available()
+    else None
+)
+
 _FUSED_DECODE_PATCH = ClassPatch()
+
+
+@lru_cache(maxsize=None)
+def _gdn_split_conv_on() -> bool:
+    """The split-window decode kernel (``GMLX_GDN_SPLIT_CONV=0`` keeps the
+    concatenated window)."""
+    from gmlx.envflags import env_bool
+    return env_bool("GMLX_GDN_SPLIT_CONV", True)
 
 
 def _live_cat(gdn, slot, members):
@@ -589,8 +653,20 @@ def _gdn_fused_decode_body(self, inputs, cache, *, vlm_cache_advance=False):
         if (cache is not None and cache[0] is not None)
         else mx.zeros((B, self.conv_kernel_size - 1, self.conv_dim), dtype=inputs.dtype)
     )
-    conv_input = mx.concatenate([conv_state, qkv], axis=1)
-    if cache is not None:
+    # The split window reads the cached rows and the step's row in place
+    # and writes the next window (GMLX_GDN_SPLIT_CONV=0 concatenates).
+    split = (_gdn_split_decode_kernels is not None and cache is not None
+             and getattr(cache, "lengths", None) is None
+             and _gdn_split_conv_on())
+    if split:
+        conv_input = None
+        win = [conv_state, qkv]
+        in_dt = (conv_state[:0, :0] + qkv[:0, :0]).dtype
+    else:
+        conv_input = mx.concatenate([conv_state, qkv], axis=1)
+        win = [conv_input]
+        in_dt = conv_input.dtype
+    if cache is not None and not split:
         n_keep = self.conv_kernel_size - 1
         if cache.lengths is not None:
             ends = mx.clip(cache.lengths, 0, S)
@@ -613,10 +689,12 @@ def _gdn_fused_decode_body(self, inputs, cache, *, vlm_cache_advance=False):
     if pend is not None:
         state, records, steps = pend
         kernel, replay = _gdn_fused_decode_replay_kernel, [*records, steps]
+    if split:
+        kernel = _gdn_split_decode_kernels[int(pend is not None)]
     tiled = _kv_heads_tiled(self)
-    y, state = kernel(
+    outs = kernel(
         inputs=[
-            conv_input,
+            *win,
             conv_weight,
             a,
             b,
@@ -628,7 +706,7 @@ def _gdn_fused_decode_body(self, inputs, cache, *, vlm_cache_advance=False):
             *replay,
         ],
         template=[
-            ("InT", conv_input.dtype),
+            ("InT", in_dt),
             ("StT", state.dtype),
             ("Dk", self.head_k_dim),
             ("Dv", Dv),
@@ -643,9 +721,13 @@ def _gdn_fused_decode_body(self, inputs, cache, *, vlm_cache_advance=False):
         ],
         grid=(32, SG, B * self.num_v_heads),
         threadgroup=(32, SG, 1),
-        output_shapes=[(B, 1, self.num_v_heads, Dv), state.shape],
-        output_dtypes=[conv_input.dtype, state.dtype],
+        output_shapes=[(B, 1, self.num_v_heads, Dv), state.shape] + (
+            [(B, self.conv_kernel_size - 1, self.conv_dim)] if split else []),
+        output_dtypes=[in_dt, state.dtype] + ([in_dt] if split else []),
     )
+    y, state = outs[0], outs[1]
+    if split:
+        cache[0] = outs[2]
     if cache is not None:
         cache[1] = state
         cache.advance(S)
