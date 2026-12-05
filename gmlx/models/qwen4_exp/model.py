@@ -1663,7 +1663,72 @@ def _make_kv_gather_kernel():
     )
 
 
+def _make_kv_gather_sel_kernel():
+    """``_make_kv_gather_kernel`` with the rows made in the kernel from
+    the block selection: query ``l``'s rows are the ``R`` members of each
+    of its ``K`` blocks in ``sel`` [B, L, K], then its tail rows
+    ``tail[l]`` [L, R]. Outputs are [B, H, L * (K + 1) * R, D]."""
+    source = """
+        const uint gid = thread_position_in_grid.x;
+        const int H = kb_shape[1];
+        const int D = kb_shape[3];
+        const int L = tail_shape[0];
+        const int R = tail_shape[1];
+        const int K = sel_shape[2];
+        const int KR = K * R;
+        const int W = KR + R;
+        const int n = L * W;
+        const int DC = D / 16;
+        const int c = gid % DC;
+        const int i = (gid / DC) % n;
+        const int bh = gid / (uint)(DC * n);
+        const int l = i / W;
+        const int j = i % W;
+        const int row = j < KR
+            ? (int)sel[((size_t)(bh / H) * L + l) * K + j / R] * R + j % R
+            : tail[l * R + j - KR];
+        const int bl = meta[0];
+        const size_t o = ((size_t)bh * n + i) * D + c * 16;
+        if (row < bl) {
+            const size_t s = ((size_t)bh * kb_shape[2] + row) * D + c * 16;
+            for (int t = 0; t < 16; t++) {
+                ko[o + t] = kb[s + t];
+                vo[o + t] = vb[s + t];
+            }
+        } else {
+            const size_t s =
+                ((size_t)bh * kt_shape[2] + (row - bl)) * D + c * 16;
+            for (int t = 0; t < 16; t++) {
+                ko[o + t] = kt[s + t];
+                vo[o + t] = vt[s + t];
+            }
+        }
+    """
+    return mx.fast.metal_kernel(
+        name="q4_kv_gather_sel",
+        input_names=["kb", "kt", "vb", "vt", "sel", "tail", "meta"],
+        output_names=["ko", "vo"],
+        source=source,
+        ensure_row_contiguous=True,
+    )
+
+
 _kv_gather_kernel = None
+_kv_gather_sel_kernel = None
+
+
+def _kv_gather_sel():
+    """The gather kernel that makes its rows from the selection, or None.
+    ``GMLX_Q4_GATHER_SEL=0`` disables."""
+    global _kv_gather_sel_kernel
+    if _kv_gather_sel_kernel is None:
+        from gmlx.envflags import env_bool
+        if (mx.default_device().type == mx.DeviceType.gpu
+                and env_bool("GMLX_Q4_GATHER_SEL", True)):
+            _kv_gather_sel_kernel = _make_kv_gather_sel_kernel()
+        else:
+            _kv_gather_sel_kernel = False
+    return _kv_gather_sel_kernel or None
 
 
 def _kv_gather():
@@ -2095,6 +2160,30 @@ class QSAKVCache(KVCache):
             out = [o.astype(dtype) for o in out]
         return out[0], out[1]
 
+    def gather_kv_sel(self, sel: mx.array, tail: mx.array, dtype=None):
+        """``gather_kv`` of the rows ``_gathered_attention`` reads: the
+        members of the blocks in ``sel`` [B, L, K], then each query's tail
+        rows ``tail`` [L, r] int32. None where the kernel does not apply."""
+        kb, vb, kt, vt = self._kb, self._vb, self._kt, self._vt
+        kern = _kv_gather_sel()
+        if (kern is None or kt is None or kb.shape[3] % 16
+                or vb.shape != kb.shape or kt.dtype != kb.dtype
+                or vt.dtype != vb.dtype):
+            return None
+        B, H, _, D = kb.shape
+        L, r = tail.shape
+        n = L * (sel.shape[2] + 1) * r
+        total = B * H * n * (D // 16)
+        ko, vo = kern(
+            inputs=[kb, kt, vb, vt, sel, tail,
+                    mx.array([self.offset - self._tl], dtype=mx.int32)],
+            grid=(total, 1, 1),
+            threadgroup=(min(256, total), 1, 1),
+            output_shapes=[(B, H, n, D), (B, H, n, D)],
+            output_dtypes=[dtype or kb.dtype, dtype or vb.dtype],
+        )
+        return ko, vo
+
     def _ik_rows(self, a: int, b: int) -> mx.array:
         bl = self.offset - self._tl
         if b <= bl:
@@ -2448,6 +2537,10 @@ class QSAIndexer(nn.Module):
             return None
         q = _indexer_proj(self.q_proj, x) if qp is None else qp
         t = mx.float32 if mx.float32 in (q.dtype, w.dtype) else q.dtype
+        wc = getattr(self, "_query_w", None)
+        if wc is None or wc[0] is not w or wc[1] != t:
+            # the cast once per weight, not once per row and layer
+            wc = self._query_w = (w, t, w.astype(t))
         fp = getattr(self, "_query_fp", None)
         if fp is None:
             fp = mx.array([self.q_norm.eps, 1.0, _log2f(self.rope_theta), 1.0],
@@ -2455,7 +2548,7 @@ class QSAIndexer(nn.Module):
             self._query_fp = fp
         tg = 32 * (((D + 3) // 4 + 31) // 32)
         return kern(
-            inputs=[q, w.astype(t), mx.array([L, offset], dtype=mx.int32), fp],
+            inputs=[q, wc[2], mx.array([L, offset], dtype=mx.int32), fp],
             template=[("T_IN", q.dtype), ("T", t), ("T_OUT", dtype),
                       ("D", D), ("DIMS", self.rotary_dims), ("R", 1),
                       ("NH", H)],
@@ -2647,14 +2740,20 @@ def _gather_rows_cat(sel, tail, members):
     return mx.concatenate([m, tail.astype(m.dtype)], axis=-1)
 
 
-def _gather_rows_host(sel, offset: int, L: int, r: int, topk: int):
+def _gather_tail_host(offset: int, L: int, r: int) -> mx.array:
+    """Each query's tail block rows ``[L, r]``, clamped to its last row."""
+    return mx.array([[min((offset + i + 1) // r * r + j, offset + i)
+                      for j in range(r)] for i in range(L)], dtype=mx.int32)
+
+
+def _gather_rows_host(sel, offset: int, L: int, r: int, topk: int,
+                      tail=None):
     """``_gathered_attention``'s row index and key mask at a host offset:
     the selected blocks' members, then each query's tail block clamped to
     its last row, with the tail rows past the query masked. The same
-    integers as the device chain."""
+    integers as the device chain. With ``tail`` given (from
+    ``_gather_tail_host``) the index is not built: ``(None, mask)``."""
     B = sel.shape[0]
-    tail = mx.array([[min((offset + i + 1) // r * r + j, offset + i)
-                      for j in range(r)] for i in range(L)], dtype=mx.int32)
     key = (B, L, (offset + 1) % r, r, topk)
     hit = _GATHER_BIAS.get(key)
     if hit is None:
@@ -2670,6 +2769,9 @@ def _gather_rows_host(sel, offset: int, L: int, r: int, topk: int):
             _GATHER_BIAS.clear()
         _GATHER_BIAS[key] = hit
     bias, members = hit
+    if tail is not None:
+        return None, bias
+    tail = _gather_tail_host(offset, L, r)
     idx = _gather_rows_cat(sel, mx.broadcast_to(tail[None], (B, L, r)),
                            members)
     return idx, bias
@@ -2730,14 +2832,23 @@ class Attention(nn.Module):
                             base=self.rope_theta, scale=1.0, offset=offset)
 
     def _gathered_attention(self, q, k, v, sel, complete, offset, L,
-                            gather=None):
+                            gather=None, gather_sel=None):
         """Decode / verify: gather the selected keys per query and run one
         ``B * L``-batched qL=1 sdpa over ``topk * r + r`` keys. ``gather``
-        reads the rows from a segmented cache in place of ``k`` and ``v``."""
+        reads the rows from a segmented cache in place of ``k`` and ``v``;
+        ``gather_sel`` reads them making the row index itself."""
         B, H, _, D = q.shape
         Hkv = self.num_key_value_heads
         r, topk = self.ratio, self.indexer.block_topk
-        if isinstance(offset, int):
+        got = None
+        if (gather_sel is not None and isinstance(offset, int)
+                and sel.shape[1:] == (L, topk)):
+            tail = _gather_tail_host(offset, L, r)
+            got = gather_sel(sel, tail, q.dtype)
+        if got is not None:
+            _, bias = _gather_rows_host(sel, offset, L, r, topk, tail)
+            idx = bias
+        elif isinstance(offset, int):
             # The tail rows and the mask follow from the host offset.
             idx, bias = _gather_rows_host(sel, offset, L, r, topk)
         else:
@@ -2753,7 +2864,9 @@ class Attention(nn.Module):
             bias = mx.concatenate(
                 [mx.ones((B, L, topk * r), dtype=mx.bool_), tail_ok], axis=-1)
         W = idx.shape[-1]
-        if gather is not None:
+        if got is not None:
+            k_sel, v_sel = got
+        elif gather is not None:
             # In the query's dtype: sdpa would widen a 16-bit copy.
             k_sel, v_sel = gather(idx.reshape(B, L * W).astype(mx.int32),
                                   q.dtype)
@@ -2896,7 +3009,7 @@ class Attention(nn.Module):
         if paged is None or L != 1:
             return self._gathered_attention(
                 q, None, None, sel, complete, offset, L,
-                gather=cache.gather_kv)
+                gather=cache.gather_kv, gather_sel=cache.gather_kv_sel)
         B = q.shape[0]
         r = self.ratio
         rows = (sel[:, 0, :, None] * r + mx.arange(r)).reshape(B, -1)
