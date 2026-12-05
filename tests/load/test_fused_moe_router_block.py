@@ -406,6 +406,51 @@ def test_a_batch_on_the_stock_route_routes_each_row_as_alone(
         assert np.array_equal(top8(wide[i]), top8(alone)), i
 
 
+@_HAS_ROUTER_MM
+@pytest.mark.parametrize("dtype", [mx.bfloat16, mx.float32])
+@pytest.mark.parametrize("t", [17, 24, 40, 64])
+def test_a_qwen4_row_routes_as_alone_in_a_batch_on_the_stock_route(
+        router_seen, monkeypatch, dtype, t):
+    """At the production bound (kq_block_rows 16) a qwen4exp decode batch
+    of 17 to 64 rows runs the block's own forward: the router gate's
+    16-row skinny chunks, then softmax and top-k. A row alone runs the
+    one-op router (kq.moe_router_matmul_topk). The row gets the same
+    experts and scores both ways."""
+    block, _ = _block()
+    assert block.kq_block_rows == 16 and t > block.kq_block_rows
+    gate_logits = []
+    gate_cls = type(block.gate)
+    real = gate_cls.__call__
+
+    def spy(self, x):
+        y = real(self, x)
+        if y.shape[-1] == E:
+            gate_logits.append(y)
+        return y
+
+    monkeypatch.setattr(gate_cls, "__call__", spy)
+    mx.random.seed(100)
+    x = (mx.random.normal((1, t, D)) * 0.5).astype(dtype)
+    mx.eval(block(x))
+    assert router_seen == [] and len(gate_logits) == 1  # the stock route
+    # The stock forward's routing on the logits it ran.
+    gates = mx.softmax(gate_logits[0].reshape(t, E), axis=-1, precise=True)
+    inds = mx.argpartition(gates, kth=-K, axis=-1)[..., -K:]
+    scores = mx.take_along_axis(gates, inds, axis=-1)
+    scores = scores / scores.sum(axis=-1, keepdims=True)
+    inds = np.array(inds)
+    scores = np.array(scores.astype(mx.float32))
+    for i in range(t):
+        router_seen.clear()
+        mx.eval(block(x[:, i:i + 1]))
+        assert len(router_seen) == 1 and router_seen[0][0] is None, i
+        a_inds = np.array(router_seen[0][1])[0]
+        a_scores = np.array(router_seen[0][2].astype(mx.float32))[0, :K]
+        oa, ow = np.argsort(a_inds), np.argsort(inds[i])
+        assert np.array_equal(a_inds[oa], inds[i][ow]), i
+        assert np.abs(a_scores[oa] - scores[i][ow]).max() < 1e-6, i
+
+
 def test_wide_call_takes_the_stock_forward(calls):
     block, stock = _block()
     x = _x(block.kq_block_rows + 1)  # past the verify widths: a prefill
