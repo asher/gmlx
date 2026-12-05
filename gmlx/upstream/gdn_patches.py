@@ -659,21 +659,20 @@ def _gdn_fused_decode_body(self, inputs, cache, *, vlm_cache_advance=False):
              and getattr(cache, "lengths", None) is None
              and _gdn_split_conv_on())
     if split:
-        conv_input = None
         win = [conv_state, qkv]
         in_dt = (conv_state[:0, :0] + qkv[:0, :0]).dtype
     else:
         conv_input = mx.concatenate([conv_state, qkv], axis=1)
         win = [conv_input]
         in_dt = conv_input.dtype
-    if cache is not None and not split:
-        n_keep = self.conv_kernel_size - 1
-        if cache.lengths is not None:
-            ends = mx.clip(cache.lengths, 0, S)
-            positions = (ends[:, None] + mx.arange(n_keep))[..., None]
-            cache[0] = mx.take_along_axis(conv_input, positions, axis=1)
-        else:
-            cache[0] = mx.contiguous(conv_input[:, -n_keep:, :])
+        if cache is not None:
+            n_keep = self.conv_kernel_size - 1
+            if cache.lengths is not None:
+                ends = mx.clip(cache.lengths, 0, S)
+                positions = (ends[:, None] + mx.arange(n_keep))[..., None]
+                cache[0] = mx.take_along_axis(conv_input, positions, axis=1)
+            else:
+                cache[0] = mx.contiguous(conv_input[:, -n_keep:, :])
 
     cw = getattr(self, "_gdn_decode_conv_weight", None)
     if cw is None or cw[0] != id(self.conv1d.weight):
