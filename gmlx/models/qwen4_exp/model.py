@@ -3770,6 +3770,15 @@ def _prefill_pipeline() -> bool:
     return os.environ.get("GMLX_Q4_PREFILL_PIPELINE", "1") != "0"
 
 
+def _last_lazy() -> bool:
+    """Whether a forward of prefill width leaves its last layer to the
+    caller's eval. A prefill chunk that reads only the cache states then
+    never runs what that layer's output alone needs: its attention read,
+    its FFN and the head mix. ``GMLX_Q4_LAST_LAZY=0`` submits it with the
+    others."""
+    return os.environ.get("GMLX_Q4_LAST_LAZY", "1") != "0"
+
+
 def _ple_early() -> bool:
     """Whether a verify submits its table rows as its PLE layer is built,
     and a prefill forward before its first layer. ``GMLX_Q4_PLE_EARLY=0``
@@ -5268,6 +5277,8 @@ class Qwen4ExpModel(nn.Module):
         table = self.ple_embed if "ple_embed" in self else None
         pipeline = (gdn_sink is None and T >= _PIPELINE_MIN_ROWS
                     and not self.training and _prefill_pipeline())
+        # The layer a pipelined forward does not submit, or -1.
+        lazy = len(self.layers) - 1 if pipeline and _last_lazy() else -1
         if pipeline and _ple_early():
             for layer, c in zip(self.layers, cache):
                 if "ple" in layer:
@@ -5364,7 +5375,7 @@ class Qwen4ExpModel(nn.Module):
             tap = h.mean(axis=2) if li in cap_ids else None
             if tap is not None:
                 cap_sink.append(tap)
-            if pipeline:
+            if pipeline and (li != lazy or tap is not None):
                 # A tap goes with its layer: left lazy, it would hold the
                 # layer's streams to the forward's end.
                 mx.async_eval(*((h,) if tap is None else (h, tap)))

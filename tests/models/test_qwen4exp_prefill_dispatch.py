@@ -340,9 +340,10 @@ def test_qsa_sparse_prefill_page_bound_has_the_bits_of_the_host_read(
 @gpu_only
 def test_prefill_forward_submits_each_layer_with_the_same_bits(monkeypatch):
     """A forward of prefill width submits its table rows, then each layer
-    as it is built; a decode step does not; GMLX_Q4_PLE_EARLY=0 leaves the
-    rows to their layer and GMLX_Q4_PREFILL_PIPELINE=0 builds the forward
-    whole, each with the same output."""
+    but the last as it is built; a decode step does not;
+    GMLX_Q4_LAST_LAZY=0 submits the last layer too, GMLX_Q4_PLE_EARLY=0
+    leaves the rows to their layer and GMLX_Q4_PREFILL_PIPELINE=0 builds
+    the forward whole, each with the same output."""
     m = _train_model()
     m.eval()
     assert sum("ple" in layer for layer in m.layers) == 1
@@ -354,16 +355,24 @@ def test_prefill_forward_submits_each_layer_with_the_same_bits(monkeypatch):
                         lambda *a: calls.append(len(a)) or real(*a))
     monkeypatch.delenv("GMLX_Q4_PREFILL_PIPELINE", raising=False)
     monkeypatch.delenv("GMLX_Q4_PLE_EARLY", raising=False)
+    monkeypatch.setenv("GMLX_Q4_LAST_LAZY", "1")
     monkeypatch.setattr(q4, "_PLE_EARLY", None)
     got = m(ids, cache=m.make_cache())
     mx.eval(got)
-    assert len(calls) == len(m.layers) + 1
+    assert len(calls) == len(m.layers)
     del calls[:]
+    monkeypatch.setenv("GMLX_Q4_LAST_LAZY", "0")
+    every = m(ids, cache=m.make_cache())
+    mx.eval(every)
+    assert len(calls) == len(m.layers) + 1
+    assert mx.array_equal(got, every).item()
+    del calls[:]
+    monkeypatch.delenv("GMLX_Q4_LAST_LAZY")
     monkeypatch.setenv("GMLX_Q4_PLE_EARLY", "0")
     monkeypatch.setattr(q4, "_PLE_EARLY", None)
     late = m(ids, cache=m.make_cache())
     mx.eval(late)
-    assert len(calls) == len(m.layers)
+    assert len(calls) == len(m.layers) - 1
     assert mx.array_equal(got, late).item()
     del calls[:]
     c = m.make_cache()
@@ -403,6 +412,58 @@ def test_prefill_forward_submits_a_drafter_tap_with_its_layer(monkeypatch):
     assert len(whole) == len(caps) == len(taps)
     for g, r in zip(caps, whole):
         assert mx.array_equal(g, r).item()
+
+
+def _leaves(tree):
+    return [v for _, v in tree_flatten(tree)]
+
+
+@gpu_only
+def test_prefill_forward_leaves_its_last_layer_to_the_caller(monkeypatch):
+    """Two prefill chunks that evaluate only the cache states, as a served
+    prompt does: the last layer is not submitted, the states have the bits
+    of chunks that ran it, and so does each chunk's output, read after the
+    next chunk. A drafter tap below the last layer changes nothing."""
+    m = _train_model()
+    m.eval()
+    mx.random.seed(31)
+    ids = mx.random.randint(0, 32, (1, 76))
+    last = len(m.layers) - 1
+    subs = []
+    real = mx.async_eval
+    monkeypatch.setattr(q4.mx, "async_eval",
+                        lambda *a: subs.append(a) or real(*a))
+    monkeypatch.setenv("GMLX_Q4_PLE_EARLY", "0")
+    monkeypatch.setattr(q4, "_PLE_EARLY", None)
+    monkeypatch.delenv("GMLX_Q4_PREFILL_PIPELINE", raising=False)
+
+    def chunks(lazy, taps=()):
+        monkeypatch.setenv("GMLX_Q4_LAST_LAZY", "1" if lazy else "0")
+        del subs[:]
+        cache, outs, caps, counts = m.make_cache(), [], [], []
+        for part in (ids[:, :40], ids[:, 40:]):
+            n = len(subs)
+            outs.append(m.model(part, cache, capture=(taps, caps)))
+            counts.append([len(sub) for sub in subs[n:]])
+            mx.eval([c.state for c in cache])
+        states = _leaves([c.state for c in cache])
+        mx.eval(outs, caps)
+        return outs, states, caps, counts
+
+    got, got_states, _, counts = chunks(True)
+    assert counts == [[1] * last] * 2
+    ref, ref_states, _, counts = chunks(False)
+    assert counts == [[1] * (last + 1)] * 2
+    assert len(got_states) == len(ref_states) > 0
+    for g, r in zip(got_states + got, ref_states + ref):
+        assert g.dtype == r.dtype and mx.array_equal(g, r).item()
+    # the chunks differ and the second reads the first's cache
+    assert not mx.array_equal(got[0][:, :36], got[1]).item()
+    tapped, _, caps, counts = chunks(True, taps=(1,))
+    assert counts == [[2 if i == 1 else 1 for i in range(last)]] * 2
+    for g, r in zip(tapped, ref):
+        assert mx.array_equal(g, r).item()
+    assert len(caps) == 2
 
 
 @gpu_only
