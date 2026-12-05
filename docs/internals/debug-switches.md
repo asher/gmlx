@@ -224,7 +224,8 @@ fusions.
 | `GMLX_Q4_MOE_BLOCK_ROWS=N` | Widest Flash-Next MoE call that runs the fused kq block (16). `0` keeps the stock bound of 64 gathered rows, 6 rows at top_k 10. |
 | `GMLX_Q4_HC_MIX=0` | Run the Flash-Next low-rank hyper-connection mix as three ops, not one kq op. |
 | `GMLX_Q4_HC_JIT=0` | Run the Qwen4 hyper-connection mix (q8_0 down, float up) as the kq op, not two kernels built for its shapes. Same bits, slower decode. |
-| `GMLX_Q4_QSA_CORE=0` | Run the Qwen4 sparse decode attention of a float32 query over a float32 copy of the selected cache rows, not in place. Same bits, slower decode. |
+| `GMLX_Q4_QSA_CORE=0` | Run the Qwen4 decode attention of a float32 query over a float32 copy of the cache rows it reads, not in place. Same bits, slower decode. |
+| `GMLX_Q4_MIXED16=0` | The Qwen4 decode mixer writes no 16-bit copy of its row for the GDN b and a rows. Same bits, slower decode. |
 | `GMLX_Q4_HC_MIX_NARROW=0` | The Qwen4 and Flash-Next one-op mix keeps its mixed row float32 at decode. Past 2,048 tokens a few selected blocks differ. |
 | `GMLX_Q4_MTP_VERIFY_ROWS=N` | A Qwen4 or Flash-Next MTP batch drafts no more than keeps its verify within N rows, all rows together, and at least one token a row. Default 16. |
 | `GMLX_Q4_HC_INJECT_F32=0` | Keep the inject rows of a merged Qwen4 `hc_*_down_inject` tensor as wire, not float32. The residual streams then run in half precision and decode is slower. |
@@ -232,6 +233,7 @@ fusions.
 | `GMLX_Q4_QSA_ROWS_SDPA=0` | Qwen4 and Flash-Next sparse attention over a decode row or a block of queries gathers its pages, not reading them in place through kq paged rows. |
 | `GMLX_Q4_QSA_ROWS_DECODE=0` | A Qwen4 or Flash-Next decode step past the sparse boundary keeps the paged decode kernel, not kq paged rows. Its low bits change. |
 | `GMLX_Q4_QSA_ROWS_PREFILL=0` | A Flash-Next prefill chunk past the sparse boundary keeps the block-sparse kernel, not kq paged rows, on a GPU with tensor-op units. |
+| `GMLX_Q4_QSA_SPLIT_ROWS=0` | A Qwen4 prefill window that crosses the sparse boundary runs one dense token mask, not causal attention then kq paged rows. Slower, low bits change. |
 | `GMLX_Q4_F32_SKINNY=0` | A Qwen4 projection with a 16-bit weight reads a float32 decode row through MLX's matmul, which copies the whole weight to float32 on each call. Much slower. |
 | `GMLX_Q4_ROW1_MLX=0` | A one-row Qwen4 float32 projection runs kq `skinny_matmul`, not the kernel that keeps the bits of MLX's float32 matmul. Slower, and its low bits change. |
 | `GMLX_Q4_ROW1_GEMV=1` | A one-row Qwen4 float32 projection runs the multi-row gemv. Its low bits change. |
@@ -256,6 +258,7 @@ fusions.
 | `GMLX_MOE_GATEUP_CONCAT=0` | Disable the prefill gate and up expert concat, which trades a second resident copy of the wire bytes for one gather. |
 | `GMLX_MOE_GATEUP_CONCAT_MAX_MB` | Cap the concat copies at this many MB, stamping layers in order until the cap is reached. |
 | `GMLX_MOE_GATEUP_CONCAT_HEADROOM_GB` | Skip a concat copy that would leave less than this many GB under the memory ceiling. `0` turns the check off. |
+| `GMLX_MOE_MIX_BITS=0` | A sorted MoE prefill unsorts, weighs and sums its routed rows as three ops, not one kernel. Same bits, slower prefill. |
 | `GMLX_MOE_MIX_PREFILL=0` | Keep the eager unsort and score mix after the sorted-prefill down gather instead of one `gather_mix` dispatch. |
 | `GMLX_MOE_ROW_MAP=0` | Build the sorted copy of the activations before the sorted-prefill gate and up gathers, where mlx-kquant would read the rows through the sort's row map. |
 | `GMLX_GLM5_ABSORBED_MAX_L` | Run GLM-5.3-Flash MLA layers in the absorbed MQA form up to this many queries. `0` expands the latent per head everywhere. |
