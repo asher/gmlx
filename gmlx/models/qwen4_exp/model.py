@@ -63,6 +63,7 @@ from gmlx.tune.gdn import training_gated_delta_update
 from gmlx._vendor.mlx_lm.models.switch_layers import SwitchGLU
 
 from . import verify_bound as _vb
+from .hc_jit import hc_jit_mix as _hc_jit_mix
 
 
 def ensure_registered() -> None:
@@ -219,11 +220,23 @@ class HyperConnection(nn.Module):
         if kern and plain and (B * T <= 8 or (T == 1 and B <= 16)):
             types = self._hcmix_types(h.dtype)
             if types is not None:
+                narrow = (h.dtype == mx.float32
+                          and self.norm.weight.dtype == mx.bfloat16
+                          and self._readers_cast() and _hc_mix_narrow())
+                # A q8_0 down, float32 inject and float up on float32
+                # streams: two kernels built for the shapes, the op's bits.
+                if (types.get("down_type") == "q8_0"
+                        and types.get("inject_type") == ""
+                        and types.get("up_type") == ""):
+                    r = _hc_jit_mix(
+                        h, self.norm.weight, down.weight, inject.weight,
+                        up.weight, self.norm.eps,
+                        self.norm.weight.dtype if narrow else None)
+                    if r is not None:
+                        return r
                 # One op with no copies, for the weights of any codec it
                 # reads.
-                if (h.dtype == mx.float32
-                        and self.norm.weight.dtype == mx.bfloat16
-                        and self._readers_cast() and _hc_mix_narrow()):
+                if narrow:
                     return _kq_hc_mix()(
                         h, self.norm.weight, down.weight, inject.weight,
                         up.weight, self.norm.eps,
