@@ -138,6 +138,9 @@ def _hx(B, T, seed=1):
 def kern_calls(monkeypatch):
     seen = []
     real = M._moe_tail_kern
+    # no width takes the kernel that folds the down gather in too
+    # (test_qwen4exp_moe_down_tail.py)
+    monkeypatch.setattr(M, "_MOE_DOWN_TAIL_ROWS", (1, 0))
 
     def spy(*a):
         out = real(*a)

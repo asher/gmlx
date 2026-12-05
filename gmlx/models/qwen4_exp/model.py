@@ -822,16 +822,122 @@ def _moe_tail_kern(h, y, sc, sh, inject):
         output_shapes=[h.shape], output_dtypes=[mx.float32])[0]
 
 
+# The plain q8_0 down gather (kq_q8_0_gather_qmv: 8 values a lane, one
+# fma a value, a block's partial times its scale, lanes summed) for every
+# routed slot of an output row in one simdgroup, then the tail above. A
+# step of 2 to 4 rows is faster through it than through the two kernels;
+# one row reads the same and 8 rows slower.
+_MOE_DOWN_TAIL_ROWS = (2, 4)
+_MOE_DOWN_TAIL_SRC = r"""
+    const uint lane = thread_position_in_grid.x;
+    const uint d = thread_position_in_grid.y;
+    const uint t = thread_position_in_grid.z;
+    constexpr int RB = K / 32 * 34;
+    const uint s0 = t * (KX + 1);
+    InT m = InT(0);
+    for (int j = 0; j < KX; ++j) {
+        const size_t e = (size_t)inds[t * KX + j];
+        const device uint8_t* wr = w + (e * D + d) * RB;
+        const device InT* xs = x + ((size_t)t * KX + j) * K;
+        float result = 0.0f;
+        for (int k0 = 0; k0 < K; k0 += 256) {
+            const int kg = k0 + lane * 8;
+            const int blk = kg / 32;
+            const int within = kg - blk * 32;
+            const device uint8_t* b = wr + blk * 34;
+            const float dv = float(*(const device half*)b);
+            const device char* qp = (const device char*)(b + 2 + within);
+            float partial = 0.0f;
+            #pragma unroll
+            for (int i = 0; i < 8; ++i)
+                partial = fma(float(xs[kg + i]), float(qp[i]), partial);
+            result = fma(dv, partial, result);
+        }
+        const InT yj = InT(simd_sum(result));
+        const InT p = yj * InT(sc[s0 + j]);
+        m = p + m;
+    }
+    if (lane < HC) {
+        const InT s = InT(sc[s0 + KX]) * sh[(size_t)t * D + d];
+        const InT o = m + s;
+        const size_t i = ((size_t)t * HC + lane) * D + d;
+        const float q = float(o) * inj[t * HC + lane];
+        hn[i] = h[i] + q;
+    }
+"""
+_MOE_DOWN_TAIL_HDR = """#include <metal_simdgroup>
+using namespace metal;
+"""
+
+
+@functools.lru_cache(maxsize=1)
+def _moe_down_tail_kernel():
+    from gmlx.envflags import env_bool
+    if (not env_bool("GMLX_Q4_MOE_DOWN_TAIL", True)
+            or _moe_tail_kernel() is None):
+        return None
+    return mx.fast.metal_kernel(
+        name="gmlx_q4_moe_down_tail",
+        input_names=["x", "w", "inds", "sc", "sh", "h", "inj"],
+        output_names=["hn"], source=_MOE_DOWN_TAIL_SRC,
+        header=_MOE_DOWN_TAIL_HDR)
+
+
+def _moe_down_tail_kern(h, hx, wd, idx, sc, sh, inject):
+    """``_moe_tail_kern`` over the down gather of the GLU rows ``hx``
+    [t, k, K] through the q8_0 stack ``wd`` at ``idx`` [t, k], t the rows
+    of ``h``. None where the kernel does not take the inputs."""
+    kern = _moe_down_tail_kernel()
+    if (kern is None or mx.default_device().type != mx.DeviceType.gpu
+            or hx.ndim != 3 or h.ndim < 2):
+        return None
+    rows, (HC, D) = h.shape[:-2], h.shape[-2:]
+    t = 1
+    for r in rows:
+        t *= r
+    n, k, K = hx.shape
+    rb = K // 32 * 34
+    if (h.dtype != mx.float32 or inject.dtype != mx.float32
+            or inject.shape != h.shape[:-1]
+            or hx.dtype not in (mx.float16, mx.bfloat16)
+            or sh.dtype != hx.dtype or sh.shape != (*rows, D)
+            or t < 1 or n != t or idx.shape != (n, k)
+            or idx.dtype not in (mx.uint32, mx.int32)
+            or K < 256 or K % 256 or D % 8
+            or wd.dtype != mx.uint8 or wd.size == 0 or wd.size % (D * rb)
+            or sc.dtype != mx.float32
+            or sc.size != t * (k + 1) or sc.shape[-1] != k + 1):
+        return None
+    return kern(
+        inputs=[hx, wd, idx, sc, sh, h, inject],
+        template=[("InT", hx.dtype), ("KX", k), ("K", K), ("D", D),
+                  ("HC", HC)],
+        grid=(32, D, t), threadgroup=(32, 2, 1),
+        output_shapes=[h.shape], output_dtypes=[mx.float32])[0]
+
+
 def _mlp_combine(layer, h: mx.array, mixed: mx.array, inject: mx.array,
                  kern: bool = True) -> mx.array:
     """``_hc_combine(h, layer.mlp(mixed), inject)``, with a router-only
-    MoE block's tail and the combine in one kernel, same bits."""
+    MoE block's tail and the combine in one kernel, and at
+    ``_MOE_DOWN_TAIL_ROWS`` rows its q8_0 down gather too, same bits."""
     parts = getattr(layer.mlp, "kq_tail_parts", None) if kern else None
     if parts is None:
         return _hc_combine(h, layer.mlp(mixed), inject, kern=kern)
-    r = parts(mixed)
+    dparts = None
+    lo, hi = _MOE_DOWN_TAIL_ROWS
+    if (lo <= mixed.size // mixed.shape[-1] <= hi
+            and _moe_down_tail_kernel() is not None):
+        dparts = getattr(layer.mlp, "kq_down_tail_parts", None)
+    r = dparts(mixed) if dparts is not None else parts(mixed)
     if not isinstance(r, tuple):
         return _hc_combine(h, r, inject, kern=kern)
+    if len(r) == 6:
+        hx, wd, idx, ydown, sc, sh = r
+        y = _moe_down_tail_kern(h, hx, wd, idx, sc, sh, inject)
+        if y is not None:
+            return y
+        r = (ydown(), sc, sh)
     y = _moe_tail_kern(h, *r, inject)
     if y is not None:
         return y
@@ -3465,6 +3571,23 @@ class Attention(nn.Module):
 # MoE (qwen3-next shape: router + SwitchGLU + sigmoid-gated shared expert)
 
 
+# A step of 1 to 4 rows is faster with the shared expert's activation and
+# product as one compiled op; 8 rows read the same and a prefill slower.
+_SILU_MUL_ROWS = 4
+
+
+@functools.partial(mx.compile, shapeless=True)
+def _silu_mul(g, u):
+    """``nn.silu(g) * u`` as one compiled op."""
+    return (g * mx.sigmoid(g)) * u
+
+
+@functools.lru_cache(maxsize=None)
+def _silu_mul_lever() -> bool:
+    from gmlx.envflags import env_bool
+    return env_bool("GMLX_Q4_SILU_MUL", True)
+
+
 class MLP(nn.Module):
     def __init__(self, dim, hidden_dim):
         super().__init__()
@@ -3478,6 +3601,9 @@ class MLP(nn.Module):
         gu = kquant_multi_or((self.gate_proj, self.up_proj), x,
                              lambda left: [lin(x) for lin in left], prefill=True)
         g, u = gu if gu is not None else (self.gate_proj(x), self.up_proj(x))
+        if (g.size // g.shape[-1] <= _SILU_MUL_ROWS and not self.training
+                and _silu_mul_lever()):
+            return self.down_proj(_silu_mul(g, u))
         return self.down_proj(nn.silu(g) * u)
 
 

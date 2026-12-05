@@ -1080,6 +1080,33 @@ def _make_fused_kquant(base_cls, caps):
                 **_down_scale_kw(down))
             return y.reshape(t, k, y.shape[-1])
 
+        def kq_h_down(self, x, indices):
+            """``(h, down weight, idx, ydown)`` of a call ``__call__`` runs
+            as the GLU gather and the plain q8_0 down gather: the GLU rows
+            ``h`` [t, k, I] and their ids ``idx`` [t, k], for a caller that
+            runs the down gather in a kernel of its own, and ``ydown()``,
+            the call's result. None for any other call."""
+            down = self.down_proj
+            k = indices.shape[-1]
+            if (not self._kq_fused_forward(indices.size // k)
+                    or not self._fused_ok(x, indices)
+                    or down.kquant_type != "q8_0" or "bias" in down
+                    or getattr(down, "out_scale", None) is not None
+                    or getattr(down, "_kq_lora", None) is not None
+                    or getattr(self, "_kq_arena_rows", False)
+                    or getattr(self, "_kq_weights_swapped", False)):
+                return None
+            if x.dtype == mx.float32:
+                x = x.astype(_FUSED_MOE_F32_ACT)
+            idx = indices.reshape(indices.size // k, k)
+            hx = self._fused_h(x.reshape(idx.shape[0], x.shape[-1]), idx)
+
+            def ydown():
+                y = self._fused_down(hx, idx)
+                return y.reshape(*indices.shape, y.shape[-1])
+
+            return hx, down.weight, idx, ydown
+
         def _fused_rows(self, x, idx):
             """Unmixed ``(t, k, N)`` through kernels that give each row
             the same result at every call width. The GLU and down gathers
@@ -1645,6 +1672,13 @@ def _make_fused_block(base_cls, caps):
             Any other path gives the block's output."""
             return self._kq_forward(x, parts=True)
 
+        def kq_down_tail_parts(self, x):
+            """``kq_tail_parts`` with the down gather left to the caller
+            too where the member can hand it over (kq_h_down): ``(h, down
+            weight, idx, ydown, sc, sh)``. ``ydown()`` gives the routed
+            outputs for a caller that turns the gather down."""
+            return self._kq_forward(x, parts="down")
+
         def _kq_forward(self, x, parts=False):
             d = x.shape[-1]
             t = x.size // d
@@ -1762,6 +1796,11 @@ def _make_fused_block(base_cls, caps):
             if projs is None:
                 k = self.top_k
                 rows = x.shape[:-1]
+                if parts == "down":
+                    hd = getattr(self.switch_mlp, "kq_h_down", None)
+                    hd = hd(x, inds.reshape(*rows, k)) if hd else None
+                    if hd is not None:
+                        return (*hd, sc, self.shared_expert(x))
                 y = self.switch_mlp(x, inds.reshape(*rows, k))
                 if parts:
                     return y, sc, self.shared_expert(x)
