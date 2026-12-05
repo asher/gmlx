@@ -4652,8 +4652,8 @@ class _F32RowLinear(nn.Linear):
                 if fn is not None:
                     return fn(x.reshape(1, K), w).reshape(
                         *x.shape[:-1], w.shape[0])
-            elif _gp_head_gemv() is not None:
-                y = _gp_head_gemv()(x.reshape(1, rows, K), w)
+            elif (gemv := _gp_head_gemv()) is not None:
+                y = gemv(x.reshape(1, rows, K), w)
                 return y.reshape(*x.shape[:-1], w.shape[0])
         return super().__call__(x)
 
@@ -4671,23 +4671,39 @@ def _gp_head_gemv():
     return _gp._f16_head_gemv if _gp._F16_HEAD_GEMV is not None else None
 
 
+# A gated-delta weight cut from these projections keeps them plain:
+# gdn_patches._live_cat reads the cut only while they are nn.Linear.
+_CAT_MEMBERS = (("_gdn_zba_weight", ("in_proj_z", "in_proj_b", "in_proj_a")),
+                ("_gdn_ba_weight", ("in_proj_b", "in_proj_a")))
+
+
 def _f32_row_linears(model, owners=(None,)) -> int:
     """Swap the bias-free half-weight nn.Linear projections of the decoder
     layers (the indexer's keep their own route) to _F32RowLinear.
-    ``owners`` adds module types whose projections swap too.
+    ``owners`` adds module types whose projections swap too. Children held
+    under a ``_`` name (a drafter's reference to the target head) and the
+    members of a gated-delta weight cut stay as they are.
     ``GMLX_Q4_F32_SKINNY=0`` keeps nn.Linear."""
     from gmlx.envflags import env_bool
     if not env_bool("GMLX_Q4_F32_SKINNY", True):
         return 0
     kinds = (DecoderLayer, HyperConnection) + tuple(
         o for o in owners if o is not None)
+    keep = set()
+    for m in model.modules():
+        for slot, names in _CAT_MEMBERS:
+            if getattr(m, slot, None) is not None:
+                keep.update(id(getattr(m, k, None)) for k in names)
     n = 0
     for layer in model.modules():
         if not isinstance(layer, kinds):
             continue
         for path, m in layer.named_modules():
+            parts = path.split(".")
             if (type(m) is nn.Linear and "bias" not in m
-                    and "indexer" not in path.split(".")
+                    and "indexer" not in parts
+                    and not any(p.startswith("_") for p in parts)
+                    and id(m) not in keep
                     and m.weight.dtype in (mx.bfloat16, mx.float16)):
                 m.__class__ = _F32RowLinear
                 n += 1
