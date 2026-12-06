@@ -482,7 +482,10 @@ def _decode(monkeypatch, ahead, *, sampler=None, n_gen=40, stop_after=None,
     real_async = mx.async_eval
     with mx.stream(sp.generation_stream):
         round_stream = _stream()
-    assert round_stream != _stream()
+    # On the CPU the generation stream is the default one: the stream
+    # check below then holds trivially.
+    if mx.default_device() == mx.gpu:
+        assert round_stream != _stream()
 
     def spy_async(*a):
         submitted.update(id(x) for x in a if isinstance(x, mx.array))
