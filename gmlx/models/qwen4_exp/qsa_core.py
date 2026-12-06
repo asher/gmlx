@@ -304,7 +304,8 @@ def _dense_kerns():
 def _gpu_class() -> str:
     global _arch
     if _arch is None:
-        _arch = str(mx.device_info().get("architecture", "?"))[-1:]
+        from gmlx.device import metal_info
+        _arch = str((metal_info() or {}).get("architecture", "?"))[-1:]
     return _arch
 
 

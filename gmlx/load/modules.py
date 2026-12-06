@@ -1679,7 +1679,7 @@ def _make_fused_block(base_cls, caps):
             outputs for a caller that turns the gather down."""
             return self._kq_forward(x, parts="down")
 
-        def _kq_forward(self, x, parts=False):
+        def _kq_forward(self, x, parts: bool | str = False):
             d = x.shape[-1]
             t = x.size // d
             from gmlx.stream.moe_experts import expert_controls_active
