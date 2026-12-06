@@ -37,7 +37,7 @@ adhere to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   (Hy4-flash by about 3.5%, gemma-4-26B-A4B UD-Q4_K_XL by about 1%).
 - Hy4-flash decodes slightly faster with its DFly2 drafter: while a round
   waits for the draft, the verify's first layer is built for each width.
-- Requires mlx-kquant 0.5.19.
+- Requires mlx-kquant 0.5.20.
 
 ### Fixed
 
@@ -83,6 +83,21 @@ adhere to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   unless an open request holds the server past the stop's 15 s.
 - A server no longer hangs on a model that reads its lookup table from the
   GGUF after a reload, or beside another such model.
+
+## [0.5.12] - 2026-12-06
+
+### Changed
+
+- Qwen4 decodes about three times as fast from files whose dense projections
+  are BF16 or F16, such as UD-Q8_K_XL, and up to twice as fast with eight
+  requests. With several requests, near-tied tokens can flip.
+- Qwen4 prefills faster: about 45% on short prompts and 20% at 9,000 tokens
+  and past. A prompt that crosses 2,048 tokens can change near-tied tokens.
+- Qwen4 with its MTP head decodes about 10% faster with one request.
+- Qwen4 from an all-BF16 file decodes many times faster: its expert layers
+  and vocabulary head ran far slower than the rest of the model. Near-tied
+  tokens can change on these files.
+- Requires mlx-kquant 0.5.19.
 
 ## [0.5.11] - 2026-12-04
 

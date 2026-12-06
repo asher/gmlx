@@ -322,3 +322,46 @@ def test_fewer_k_heads_pair_as_the_scan_pairs_them(monkeypatch, tiled, route,
     (y, s), (y_ref, s_ref) = outs
     assert mx.abs(y - y_ref).max().item() < 1e-2 * mx.abs(y_ref).max().item()
     assert mx.abs(s - s_ref).max().item() < 1e-2 * mx.abs(s_ref).max().item()
+
+
+@_NEEDS_GPU
+@pytest.mark.parametrize("B", (1, 2))
+@pytest.mark.parametrize("hk,hv", ((2, 6), (4, 4)), ids=("2k6v", "4k4v"))
+@pytest.mark.parametrize("tiled", (False, True), ids=("grouped", "tiled"))
+def test_split_window_decode_has_the_bits_of_the_joined_window(
+        monkeypatch, tiled, hk, hv, B):
+    """The fused decode that reads the cached conv rows and the step's row
+    in place and writes the next window gives the output, state and window
+    of the one that reads a joined window, step after step."""
+    gdn = _gdn_layer(hk, hv, tiled)
+    gdn._gdn_owned_fused = True
+    gdn._gdn_records = False
+    calls = []
+    real = gdn_patches._gdn_split_decode_kernels
+    monkeypatch.setattr(
+        gdn_patches, "_gdn_split_decode_kernels",
+        tuple((lambda *a, _k=k, **kw: calls.append(1) or _k(*a, **kw))
+              for k in real))
+
+    def walk(split):
+        monkeypatch.setenv("GMLX_GDN_SPLIT_CONV", "1" if split else "0")
+        gdn_patches._gdn_split_conv_on.cache_clear()
+        mx.random.seed(4)
+        cache = ArraysCache(size=2)
+        cache[0] = mx.random.normal((B, 3, gdn.conv_dim)) * 0.5
+        cache[1] = mx.random.normal((B, hv, 32, 32)) * 0.1
+        out = []
+        for _ in range(4):
+            y = gdn(mx.random.normal((B, 1, 64)) * 0.5, cache=cache)
+            mx.eval(y, cache[0], cache[1])
+            out += [y, cache[0], cache[1]]
+        gdn_patches._gdn_split_conv_on.cache_clear()
+        return out
+
+    got = walk(True)
+    assert len(calls) == 4
+    want = walk(False)
+    assert len(calls) == 4
+    for a, b in zip(got, want, strict=True):
+        assert a.shape == b.shape and a.dtype == b.dtype
+        assert mx.array_equal(a, b).item()

@@ -65,7 +65,7 @@ from .populate import (
     start_populate,
     wait_for as wait_for_populate,
 )
-from .preflight import preflight
+from .preflight import preflight, widen_eval_tape
 from gmlx.upstream.dsv32_patches import (
     _patch_dsv32_dense_default,
     _patch_dsv32_indexer_fp32,
@@ -1793,6 +1793,7 @@ def load_model(
     pf = preflight(gguf_path, arch=arch, hf_source=hf_source)
     pf.refuse_decision(decision)
     arch = pf.arch
+    widen_eval_tape(arch)
     loadlog.fact("arch", arch)
     loadlog.fact_file_size(pf.shards)
     _log(f"[arch] {arch}")

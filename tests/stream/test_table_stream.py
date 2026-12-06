@@ -265,6 +265,50 @@ def test_wrapped_table_gather_is_bit_exact():
     assert bool(mx.all(out == ref))  # bit-exact, not allclose
 
 
+@pytest.mark.parametrize("kind", ["kquant", "float", "bytes"])
+def test_the_row_read_and_what_follows_it_are_the_forward(kind):
+    """A caller may submit the read on the table stream ahead of the rest
+    (kq_gather_rows, then kq_decode_rows): together they are __call__.
+    The tables: k-quant rows, float rows, and byte rows the table decodes
+    itself (a DeepSeek engram table)."""
+    import mlx.nn as nn
+
+    model = _table_model()
+    if kind == "float":
+        mx.random.seed(3)
+        model.model.ple_embed = nn.Embedding(8, 32)
+    elif kind == "bytes":
+        from gmlx.models.deepseek_v41.model import EngramTable
+
+        table = EngramTable(8, 32, "e4m3_e8m0_32_row33")
+        rng = np.random.default_rng(5)
+        raw = rng.integers(0x30, 0x48, (8, 33)).astype(np.uint8)
+        raw[:, 0] = rng.integers(120, 135, 8)
+        table.weight = mx.array(raw)
+        model = _engram_model(layer_ids=(1,))
+        model.model.layers[1].engram.embed = table
+    emb = (model.model.layers[1].engram.embed if kind == "bytes"
+           else model.model.ple_embed)
+    rows = mx.array([[0, 3, 7], [5, 1, 2]], dtype=mx.int32)
+    ref = emb(rows)
+    mx.eval(ref)
+    ts.install_table_streaming(model)
+    assert emb.__class__.__name__.endswith("_TableStream")
+    read = emb.kq_gather_rows(rows)
+    mx.eval(read)
+    # the stored rows, on the table stream: bytes but for a float table
+    stored = emb["weight"]
+    assert read.dtype == stored.dtype
+    assert read.shape == (2, 3, stored.shape[-1])
+    assert mx.array_equal(read, stored[rows]).item()
+    out = emb.kq_decode_rows(read)
+    assert out.dtype == ref.dtype and mx.array_equal(out, ref).item()
+    if kind != "float":
+        assert out.shape[-1] != read.shape[-1]
+    got = emb(rows)
+    assert got.dtype == ref.dtype and mx.array_equal(got, ref).item()
+
+
 def test_a_gather_only_table_streams_at_its_output_dtype():
     """MXFP8 scales reach 2^127. A streamed table decodes like the resident
     one, straight to the output dtype, not through float16."""

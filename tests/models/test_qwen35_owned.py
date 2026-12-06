@@ -634,7 +634,9 @@ def test_forward_on_the_cpu_device_skips_the_metal_kernels(monkeypatch):
 
     monkeypatch.setattr(qwen35_rope, "_compiled_mrope_apply", _no_kernel)
     monkeypatch.setattr(gdn_patches, "_F16_HEAD_GEMV", _no_kernel)
+    monkeypatch.setattr(gdn_patches, "_F16_HEAD_ROWS", _no_kernel)
     monkeypatch.setattr(gdn_patches, "_gdn_fused_decode_kernel", _no_kernel)
+    monkeypatch.setattr(gdn_patches, "_gdn_split_decode_kernels", (_no_kernel, _no_kernel))
     monkeypatch.setattr(gdn_patches, "_gdn_fused_verify_kernel", _no_kernel)
     monkeypatch.setattr(qwen35_verify_linear, "_TARGET_VERIFY_GEMV", _no_kernel)
     _, owned_cpu = _pair()

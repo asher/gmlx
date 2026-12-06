@@ -37,6 +37,7 @@ from .budget import (_decode_arena_bytes, _prefill_ring_reason,
                      _ram_floor_bytes, arena_ceiling_bytes,
                      outside_ceiling_bytes, pool_override)
 from .budget import pool_bytes as _priced_pool_bytes
+from .stack_unmap import STAMP as _STACKS_STAMP
 from .stack_unmap import stacks_remapped, unmap_stacks
 from .wired_limit import (LIMIT_LOCK, _neutralize_wired_limit_sweep,
                           configure_cpu_device)
@@ -593,6 +594,40 @@ def _switch_mlp_cpu(module, x, indices):
     return h.squeeze(-2).astype(x.dtype)
 
 
+def _half_glu_stacks(module) -> bool:
+    """Whether a SwitchGLU's three stacks are unquantized BF16/F16."""
+    from gmlx.load.modules import switch_layer_types
+
+    lin_types = switch_layer_types()[0]
+    return all(
+        type(p) in lin_types
+        and p.weight.dtype in (mx.bfloat16, mx.float16)
+        for p in (module.gate_proj, module.up_proj, module.down_proj))
+
+
+def _switch_glu_cpu(module, x, indices):
+    """A stock SwitchGLU forward the CPU stream can run on BF16/F16
+    stacks, as ``_switch_mlp_cpu``: the routed experts' slices upcast and
+    the gathers over local slice ids. Output in x's dtype."""
+    ids, indices = _valid_expert_ids(module, indices)
+    uniq, local = np.unique(ids, return_inverse=True)
+    sel = mx.array(uniq.astype(np.uint32))
+    local = mx.array(local.reshape(ids.shape).astype(np.uint32))
+    h = mx.expand_dims(x, (-2, -3)).astype(mx.float32)
+
+    def lin(p, v):
+        w = mx.take(p["weight"], sel, axis=0).astype(mx.float32)
+        y = mx.gather_mm(v, w.swapaxes(-1, -2), rhs_indices=local)
+        if "bias" in p:
+            b = mx.take(p["bias"], sel, axis=0).astype(mx.float32)
+            y = y + mx.expand_dims(b[local], -2)
+        return y
+
+    y = lin(module.down_proj, module.activation(
+        lin(module.up_proj, h), lin(module.gate_proj, h)))
+    return y.squeeze(-2).astype(x.dtype)
+
+
 def _valid_expert_ids(module, indices):
     """Router ids as a host array, with out-of-range entries replaced in
     both the host copy and the device array. The kq router kernel wrote
@@ -914,6 +949,28 @@ def install_expert_streaming(
 
             class _CPUOffload(cls):
                 _kq_scores_sink = True
+                # The class whose forward this one wraps.
+                _kq_offload_base = cls
+
+                def _kq_plain_call(self, n_tokens: int) -> bool:
+                    """Whether a call of ``n_tokens`` does nothing here but
+                    the base's forward on the default stream: the experts
+                    are in memory, the width runs on the GPU, and nothing
+                    is staged, counted or mapped back for it. The base may
+                    then run a form of its forward that does not pass
+                    through ``__call__``."""
+                    if (getattr(self, "_kq_cpu_only", False)
+                            or _PHASE is not None
+                            or getattr(self, "_kq_prefetcher", None) is not None
+                            or getattr(self, "_kq_feeder", None) is not None
+                            or getattr(self, "_kq_decode_feeder", None)
+                            is not None
+                            or getattr(self, _STACKS_STAMP, None) is not None):
+                        return False
+                    gpu_tokens = _stream_gpu_tokens(getattr(
+                        self, "_kq_gpu_tokens_default",
+                        _STREAM_GPU_TOKENS_DEFAULT))
+                    return 0 < gpu_tokens <= n_tokens
 
                 def __call__(self, x, indices, *args, **kwargs):
                     # Extra args pass through untouched (e.g. deepseek-v4
@@ -1458,6 +1515,8 @@ def install_expert_streaming(
                                     and self.fc1.weight.dtype
                                     in (mx.bfloat16, mx.float16)):
                                 return _switch_mlp_cpu(self, x, indices)
+                            if _stock_body and _half_glu_stacks(self):
+                                return _switch_glu_cpu(self, x, indices)
                             return super().__call__(
                                 x, indices, *args, **kwargs)
 

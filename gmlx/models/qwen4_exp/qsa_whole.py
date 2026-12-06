@@ -331,7 +331,7 @@ def graph(layer, h, cache, p, vals):
     out = attn.o_proj(out * mx.sigmoid(gate))
     h = M._hc_combine(h, out, inject, kern=True)
     mixed, inj = layer.hc_ffn(h)
-    out = M._hc_combine(h, layer.mlp(mixed), inj, kern=True)
+    out = M._mlp_combine(layer, h, mixed, inj, kern=True)
     return out, kt, vt, it, bt
 
 
@@ -578,7 +578,7 @@ def dense_graph(layer, h, cache, p, vals, cap: int):
     out = attn.o_proj(out * mx.sigmoid(gate))
     h = M._hc_combine(h, out, inject, kern=True)
     mixed, inj = layer.hc_ffn(h)
-    out = M._hc_combine(h, layer.mlp(mixed), inj, kern=True)
+    out = M._mlp_combine(layer, h, mixed, inj, kern=True)
     return out, kt, vt, it
 
 

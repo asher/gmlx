@@ -9,6 +9,7 @@ from __future__ import annotations
 
 
 import mlx.core as mx  # noqa: E402
+import pytest  # noqa: E402
 from gmlx._vendor.mlx_lm.models.switch_layers import (  # noqa: E402
     SwitchGLU,
     SwitchMLP,
@@ -136,6 +137,122 @@ def test_offload_runs_bf16_switch_mlp_on_the_cpu_stream():
         mlg.wired_limit = real_wired_ctx
     assert out.dtype == mx.bfloat16 and out.shape == ref.shape
     assert mx.allclose(ref, out.astype(mx.float32), atol=2e-2, rtol=2e-2)
+
+
+@pytest.mark.parametrize("dtype", [mx.bfloat16, mx.float16])
+@pytest.mark.parametrize("x_dtype", [None, mx.float32])
+@pytest.mark.parametrize("rows", [3, 40])
+def test_offload_runs_half_float_switch_glu_on_the_cpu_stream(
+        monkeypatch, dtype, x_dtype, rows):
+    # As the SwitchMLP case above, for a stock SwitchGLU: a half-float
+    # gather on the CPU stream does not return, so the dtypes are read
+    # before the eval. 40 rows of top 2 is past the stock body's sort.
+    import importlib
+
+    mx.random.seed(3)
+    glu = SwitchGLU(16, 32, 4, bias=True)
+    for proj in (glu.gate_proj, glu.up_proj, glu.down_proj):
+        proj.bias = mx.random.normal(proj.bias.shape) * 0.1
+    glu.set_dtype(dtype)
+    ref_glu = SwitchGLU(16, 32, 4, bias=True)
+    ref_glu.update(glu.parameters())
+    ref_glu.set_dtype(mx.float32)
+    mx.eval(glu.parameters(), ref_glu.parameters())
+    x = mx.random.normal((1, rows, 16)).astype(x_dtype or dtype)
+    inds = mx.random.randint(0, 4, (1, rows, 2)).astype(mx.uint32)
+    with mx.stream(mx.cpu):
+        ref = ref_glu(x.astype(mx.float32), inds)
+        mx.eval(ref)
+    model = _holder_model(glu)
+    model.parameters = lambda: {"glu": glu.parameters()}
+    mlg = importlib.import_module("gmlx._vendor.mlx_lm.generate")
+    monkeypatch.setattr(mx, "set_wired_limit", mx.set_wired_limit)
+    monkeypatch.setattr(mlg, "wired_limit", mlg.wired_limit)
+    assert install_expert_streaming(model, force_stream=True)[0] == 1
+    assert getattr(glu, "_kq_cpu_only", False)
+    seen = []
+    real = mx.gather_mm
+
+    def spy(a, b, *args, **kw):
+        seen.append((a.dtype, b.dtype))
+        return real(a, b, *args, **kw)
+
+    monkeypatch.setattr(mx, "gather_mm", spy)
+    out = glu(x, inds)
+    assert seen == [(mx.float32, mx.float32)] * 3
+    mx.eval(out)
+    assert out.dtype == x.dtype and out.shape == ref.shape
+    if rows == 3:
+        # The same float32 products as the whole stack cast.
+        assert mx.array_equal(out, ref.astype(x.dtype))
+    else:
+        assert mx.allclose(ref, out.astype(mx.float32), atol=2e-2, rtol=2e-2)
+
+
+def _streamed_glu(monkeypatch, glu):
+    """``glu`` under a forced streamed install, with a count of the calls
+    that take the half-float CPU forward."""
+    import importlib
+
+    import gmlx.stream.expert_streaming as es
+
+    model = _holder_model(glu)
+    model.parameters = lambda: {"glu": glu.parameters()}
+    mlg = importlib.import_module("gmlx._vendor.mlx_lm.generate")
+    monkeypatch.setattr(mx, "set_wired_limit", mx.set_wired_limit)
+    monkeypatch.setattr(mlg, "wired_limit", mlg.wired_limit)
+    assert install_expert_streaming(model, force_stream=True)[0] == 1
+    assert getattr(glu, "_kq_cpu_only", False)
+    took = []
+    real = es._switch_glu_cpu
+
+    def spy(*a):
+        took.append(1)
+        return real(*a)
+
+    monkeypatch.setattr(es, "_switch_glu_cpu", spy)
+    return took
+
+
+def test_offload_leaves_a_mixed_dtype_switch_glu_to_its_own_forward(
+        monkeypatch):
+    # One float32 stack: the stock gathers read a float32 row on the CPU
+    # stream, and the slices path is for all-half stacks.
+    mx.random.seed(3)
+    glu = SwitchGLU(16, 32, 4)
+    glu.set_dtype(mx.bfloat16)
+    glu.down_proj.set_dtype(mx.float32)
+    mx.eval(glu.parameters())
+    x = mx.random.normal((1, 3, 16))
+    inds = mx.array([[[0, 2], [2, 1], [1, 3]]], dtype=mx.uint32)
+    with mx.stream(mx.cpu):
+        ref = glu(x, inds)
+        mx.eval(ref)
+    took = _streamed_glu(monkeypatch, glu)
+    out = glu(x, inds)
+    mx.eval(out)
+    assert not took
+    assert mx.array_equal(out, ref)
+
+
+def test_offload_leaves_a_switch_glu_with_its_own_forward(monkeypatch):
+    # Built, not evaluated: a half-float gather on the CPU stream does
+    # not return.
+    ran = []
+
+    class Own(SwitchGLU):
+        def __call__(self, x, indices):
+            ran.append(1)
+            return super().__call__(x, indices)
+
+    mx.random.seed(3)
+    glu = Own(16, 32, 4)
+    glu.set_dtype(mx.bfloat16)
+    mx.eval(glu.parameters())
+    took = _streamed_glu(monkeypatch, glu)
+    x = mx.random.normal((1, 3, 16)).astype(mx.bfloat16)
+    glu(x, mx.array([[[0, 2], [2, 1], [1, 3]]], dtype=mx.uint32))
+    assert ran and not took
 
 
 def test_offload_model_wide_counts_and_idempotence():

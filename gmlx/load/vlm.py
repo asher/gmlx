@@ -48,7 +48,7 @@ from .mtp_target import _vlm_spec_language_model
 from gmlx.stream.table_pread import load_table_sources
 from .wire import load_gguf_wire_bytes, remap_arrays
 from .hadamard import hadamard_targets_for
-from .preflight import preflight
+from .preflight import preflight, widen_eval_tape
 from .transforms import coalesce_split_experts
 
 
@@ -6307,6 +6307,7 @@ def load_vlm_model(
     pf = preflight(gguf_path, arch=arch)
     pf.refuse_decision(decision)
     llm_arch = pf.arch
+    widen_eval_tape(llm_arch)
     loadlog.fact("arch", llm_arch)
     loadlog.fact_file_size(pf.shards)
     _log(f"[vlm] llm arch={llm_arch}")
