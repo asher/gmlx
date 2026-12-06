@@ -865,3 +865,22 @@ def test_reinstall_under_another_wrap_keeps_it(monkeypatch):
     k = mx.ones((1, 4, 8, 64), dtype=mx.float16)
     mx.eval(mx.fast.scaled_dot_product_attention(q, k, k, scale=1.0))
     assert calls == [1]
+
+
+def test_kq_routes_leave_a_query_their_kernels_refuse_to_stock(monkeypatch):
+    # The kq kernels raise on a float32 query (a verify of float32 streams)
+    # and on keys of another dtype; the routes leave those calls to stock
+    # instead of failing on every call.
+    def qkv(hq, hkv, qL, kL, dq=mx.bfloat16, dk=mx.bfloat16):
+        k = mx.zeros((1, hkv, kL, 256), dk)
+        return mx.zeros((1, hq, qL, 256), dq), k, k
+
+    monkeypatch.setattr(attn_hd512, "_FA_DECODE_MIN_KV", 1024)
+    for ok, shape in ((attn_hd512._fa_verify_eligible, (16, 2, 4, 1500)),
+                      (attn_hd512._fa_decode_eligible, (32, 2, 1, 2048)),
+                      (attn_hd512._eligible, (16, 2, 4, 8192))):
+        assert ok(*qkv(*shape), "causal"), ok.__name__
+        assert ok(*qkv(*shape, mx.float16, mx.float16), "causal"), ok.__name__
+        assert not ok(*qkv(*shape, mx.float32), "causal"), ok.__name__
+        assert not ok(*qkv(*shape, mx.float32, mx.float32), "causal"), ok.__name__
+        assert not ok(*qkv(*shape, mx.bfloat16, mx.float16), "causal"), ok.__name__
