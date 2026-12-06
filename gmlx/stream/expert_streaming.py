@@ -584,6 +584,39 @@ def _switch_mlp_cpu(module, x, indices):
     return h.squeeze(-2).astype(x.dtype)
 
 
+def _half_glu_stacks(module) -> bool:
+    """Whether a SwitchGLU's three stacks are unquantized BF16/F16."""
+    from gmlx._vendor.mlx_lm.models.switch_layers import SwitchLinear
+
+    return all(
+        type(p) is SwitchLinear
+        and p.weight.dtype in (mx.bfloat16, mx.float16)
+        for p in (module.gate_proj, module.up_proj, module.down_proj))
+
+
+def _switch_glu_cpu(module, x, indices):
+    """A stock SwitchGLU forward the CPU stream can run on BF16/F16
+    stacks, as ``_switch_mlp_cpu``: the routed experts' slices upcast and
+    the gathers over local slice ids. Output in x's dtype."""
+    ids, indices = _valid_expert_ids(module, indices)
+    uniq, local = np.unique(ids, return_inverse=True)
+    sel = mx.array(uniq.astype(np.uint32))
+    local = mx.array(local.reshape(ids.shape).astype(np.uint32))
+    h = mx.expand_dims(x, (-2, -3)).astype(mx.float32)
+
+    def lin(p, v):
+        w = mx.take(p["weight"], sel, axis=0).astype(mx.float32)
+        y = mx.gather_mm(v, w.swapaxes(-1, -2), rhs_indices=local)
+        if "bias" in p:
+            b = mx.take(p["bias"], sel, axis=0).astype(mx.float32)
+            y = y + mx.expand_dims(b[local], -2)
+        return y
+
+    y = lin(module.down_proj, module.activation(
+        lin(module.up_proj, h), lin(module.gate_proj, h)))
+    return y.squeeze(-2).astype(x.dtype)
+
+
 def _valid_expert_ids(module, indices):
     """Router ids as a host array, with out-of-range entries replaced in
     both the host copy and the device array. The kq router kernel wrote
@@ -1471,6 +1504,8 @@ def install_expert_streaming(
                                     and self.fc1.weight.dtype
                                     in (mx.bfloat16, mx.float16)):
                                 return _switch_mlp_cpu(self, x, indices)
+                            if _stock_body and _half_glu_stacks(self):
+                                return _switch_glu_cpu(self, x, indices)
                             return super().__call__(
                                 x, indices, *args, **kwargs)
 

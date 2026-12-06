@@ -3815,15 +3815,12 @@ class SparseMoeBlock(nn.Module):
     def _plain_f32_act(self):
         """bfloat16 on plain bfloat16 expert stacks on the GPU, else None:
         their gathers run a float32 row many times slower than a bfloat16
-        one. The CPU gathers take float32 only: on a CPU default device,
-        and behind an expert streaming container unless it hands every
-        call on to the GPU (the experts in memory)."""
+        one. The CPU gathers take float32 only: a CPU default device
+        reads the row as it is, and expert streaming casts in its own
+        calls on the CPU stream."""
         if mx.default_device().type != mx.DeviceType.gpu:
             return None
         sw = self.switch_mlp
-        if (getattr(type(sw), "_kq_offload_base", None) is not None
-                and not sw._kq_plain_call(1)):
-            return None
         if all(type(p) is SwitchLinear and p.weight.dtype == mx.bfloat16
                for p in (sw.gate_proj, sw.up_proj, sw.down_proj)):
             return mx.bfloat16
