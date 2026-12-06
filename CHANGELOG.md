@@ -6,6 +6,8 @@ adhere to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+## [0.5.12] - 2026-12-06
+
 ### Changed
 
 - Qwen4 decodes about three times as fast from files whose dense projections
@@ -17,6 +19,7 @@ adhere to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - Qwen4 from an all-BF16 file decodes many times faster: its expert layers
   and vocabulary head ran far slower than the rest of the model. Near-tied
   tokens can change on these files.
+- Requires mlx-kquant 0.5.19.
 
 ## [0.5.11] - 2026-12-04
 
