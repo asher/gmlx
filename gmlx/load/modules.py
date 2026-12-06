@@ -1266,7 +1266,8 @@ def _make_fused_kquant(base_cls, caps):
             ``(self(x, indices) * scores[..., None]).sum(-2)``, for a
             block that mixes in the activation dtype. The gathers read
             each token's row through the sort's row map where they take
-            one. None where ``__call__`` runs another form (a fused
+            one and the map is on for their codec (_ROW_MAP_ENABLED). None
+            where ``__call__`` runs another form (a fused
             width, the arena rows, a store, a token split, a stamped
             shared expert, a subclass with its own forward) or the kernel
             does not take the inputs. GMLX_MOE_MIX_BITS=0 turns it off."""
