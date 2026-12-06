@@ -131,34 +131,71 @@ def test_a_cpu_default_device_reads_the_float32_row(monkeypatch):
         mx.set_default_device(was)
 
 
-@gpu_only
-@pytest.mark.parametrize("rows", [1, 4])
-def test_streamed_experts_read_the_float32_row(monkeypatch, rows):
-    """Expert streaming runs decode rows on the CPU stream under a GPU
-    default device."""
+def _install_streaming(monkeypatch, b, over_budget):
+    """The block's expert container under expert streaming: streamed, or
+    in memory as a load that streams only its tables leaves it."""
     from gmlx.stream.expert_streaming import install_expert_streaming
 
     class _Holder:
         pass
 
-    b = _block(mx.bfloat16)
-    b.eval()
-    assert b.kq_f32_act == mx.bfloat16
     layer, model = _Holder(), _Holder()
     layer.modules = lambda: [b.switch_mlp]
     model.layers = [layer]
     model.parameters = lambda: {"glu": b.switch_mlp.parameters()}
-    monkeypatch.setattr(
-        mx, "device_info", lambda: {"max_recommended_working_set_size": 1024})
-    real_set_wired = mx.set_wired_limit
-    try:
-        install_expert_streaming(model)
-        assert getattr(b.switch_mlp, "_kq_cpu_only", False)
-        # Checked before the call: a bfloat16 row here does not return.
-        assert b.kq_f32_act is None
-        assert not q4._mixed_row_readers_cast(_Layer(b), "ffn")
-        y = b(_rows(rows))
-        mx.eval(y)
-        assert y.dtype == mx.float32
-    finally:
-        mx.set_wired_limit = real_set_wired
+    if over_budget:
+        monkeypatch.setattr(
+            mx, "device_info",
+            lambda: {"max_recommended_working_set_size": 1024})
+    monkeypatch.setattr(mx, "set_wired_limit", mx.set_wired_limit)
+    install_expert_streaming(model)
+    assert getattr(type(b.switch_mlp), "_kq_offload_base", None) is not None
+    assert bool(getattr(b.switch_mlp, "_kq_cpu_only", False)) == over_budget
+
+
+@gpu_only
+@pytest.mark.parametrize("rows", [1, 4])
+def test_streamed_experts_read_the_float32_row(monkeypatch, rows):
+    """Streamed experts can run a decode row on the CPU stream under a
+    GPU default device."""
+    b = _block(mx.bfloat16)
+    b.eval()
+    assert b.kq_f32_act == mx.bfloat16
+    _install_streaming(monkeypatch, b, over_budget=True)
+    # Checked before the call: a bfloat16 row here does not return.
+    assert b.kq_f32_act is None
+    assert not q4._mixed_row_readers_cast(_Layer(b), "ffn")
+    y = b(_rows(rows))
+    mx.eval(y)
+    assert y.dtype == mx.float32
+
+
+@gpu_only
+@pytest.mark.parametrize("rows", [1, 4])
+def test_experts_in_memory_behind_the_streaming_container_keep_bfloat16(
+        monkeypatch, rows):
+    """A load that streams only its tables wraps the container and runs
+    every expert call on the GPU: the float32 row there is the slow one."""
+    b = _block(mx.bfloat16)
+    b.eval()
+    _install_streaming(monkeypatch, b, over_budget=False)
+    assert b.kq_f32_act == mx.bfloat16
+    assert q4._mixed_row_readers_cast(_Layer(b), "ffn")
+    y, seen = _gather_inputs(monkeypatch, b, _rows(rows))
+    assert [a for a, _ in seen] == [mx.bfloat16] * 3
+    assert y.dtype == mx.bfloat16
+
+
+@gpu_only
+@pytest.mark.parametrize("gpu_tokens", ["0", "4"])
+def test_a_container_told_to_run_rows_on_the_cpu_reads_the_float32_row(
+        monkeypatch, gpu_tokens):
+    b = _block(mx.bfloat16)
+    b.eval()
+    _install_streaming(monkeypatch, b, over_budget=False)
+    monkeypatch.setenv("GMLX_STREAM_GPU_TOKENS", gpu_tokens)
+    assert b.kq_f32_act is None
+    assert not q4._mixed_row_readers_cast(_Layer(b), "ffn")
+    y = b(_rows(1))
+    mx.eval(y)
+    assert y.dtype == mx.float32
