@@ -1287,7 +1287,7 @@ class DFlashAttention(nn.Module):
         of ``block`` rows with up to ``most`` trailing ring rows not live,
         once ``ahead`` more rows are in the ring."""
         if (not _RING_IN_PLACE or type(cache) is not BufferedRotatingKVCache
-                or cache.keep or cache.keys is None or self.is_causal
+                or cache.keep or cache.keys is None
                 or "sinks" in self or self.context_window is not None
                 or self.sliding_window is None):
             return False
@@ -1296,8 +1296,10 @@ class DFlashAttention(nn.Module):
             # A ring shorter than the window: the masked form, behind its
             # lever.
             return _COUNTED_SHORT and idx - most >= 1
-        # Read by row index the block is not written into the buffer.
-        return _COUNTED_GATHER or idx + block <= cap
+        # Read by row index the block is not written into the buffer. The
+        # row index forms lay out a block every row of which sees every
+        # other: not a causal one.
+        return (_COUNTED_GATHER and not self.is_causal) or idx + block <= cap
 
     def _ring_counted(self, cache, q, k, v, counted):
         """Keys, values and mask for a block drafted while the count of
@@ -1308,7 +1310,8 @@ class DFlashAttention(nn.Module):
         buffer's rows every such count can see, then the block in the spare
         rows after them, at host-known places; ``dead`` only enters the
         mask. Block row ``i`` sees ring rows ``[live - (window - 1) + i,
-        live)`` with ``live = idx - dead``, and every block row."""
+        live)`` with ``live = idx - dead``, and every block row, or in a
+        causal drafter the block rows up to its own."""
         dead, most = counted
         idx, L = int(cache._idx), int(k.shape[2])
         w1 = int(self.sliding_window or 1) - 1
@@ -1325,12 +1328,15 @@ class DFlashAttention(nn.Module):
             live = idx - dead
             col = mx.arange(idx + L)[None, :]
             row = mx.arange(L)[:, None]
-            mask = (((col < live) & (live + row - col < w1 + 1))
-                    | (col >= idx))
+            blk = col >= idx
+            if self.is_causal:
+                blk = blk & (col - idx <= row)
+            mask = ((col < live) & (live + row - col < w1 + 1)) | blk
             return (q, mx.concatenate([cache.keys[..., :idx, :], k], axis=2),
                     mx.concatenate([cache.values[..., :idx, :], v], axis=2),
                     mask, False)
-        if (_COUNTED_GATHER and L > 1 and w1 >= L - 1
+        gather = _COUNTED_GATHER and not self.is_causal
+        if (gather and L > 1 and w1 >= L - 1
                 and idx + 2 * L - 1 <= int(cache.keys.shape[2])
                 and _bounded_ok(q, k, v)):
             # The plain layout of _ring_in_place at ring index
@@ -1346,7 +1352,7 @@ class DFlashAttention(nn.Module):
             a, b = idx - most - w1 + L - 1, idx + 2 * L - 1
             return (q[:, :, ::-1, :], cache.keys[..., a:b, :],
                     cache.values[..., a:b, :], (starts, ends), True)
-        if _COUNTED_GATHER and L > 1 and w1 >= L - 1:
+        if gather and L > 1 and w1 >= L - 1:
             # The plain layout of _ring_in_place at ring index
             # ``idx - dead``, read by row index: the rows every block row
             # sees, the block, then the L - 1 oldest rows newest first.
@@ -1381,7 +1387,10 @@ class DFlashAttention(nn.Module):
         col = mx.arange(n_ring + L)[None, :]
         row = mx.arange(L)[:, None]
         first = (most - dead) + row                 # live - w1 + i - lo
-        mask = ((col >= first) & (col < n_ring - dead)) | (col >= n_ring)
+        blk = col >= n_ring
+        if self.is_causal:
+            blk = blk & (col - n_ring <= row)
+        mask = ((col >= first) & (col < n_ring - dead)) | blk
         keys = cache.keys[..., lo:idx + L, :]
         values = cache.values[..., lo:idx + L, :]
         if _COUNTED_F32:

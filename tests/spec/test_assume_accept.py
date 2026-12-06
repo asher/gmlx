@@ -157,14 +157,15 @@ def _close(a, b, exact=True):
 
 # --- counted: the accepted count read on the GPU, no assumption ---------------
 
-def _run_counted(monkeypatch, on, window=8, **kw):
+def _run_counted(monkeypatch, on, window=8, causal=None, **kw):
     """A short window, so the ring is full a few rounds in: the counted
     form reads a full window behind the live rows."""
     import test_early_draft
 
     monkeypatch.setattr(sp, "_ACCEPT_COUNTED", on)
     monkeypatch.setattr(test_early_draft, "_drafter",
-                        lambda lm: _drafter(lm, window=window))
+                        lambda lm: _drafter(lm, window=window,
+                                            is_causal=causal))
     return _run(monkeypatch, False, **kw)
 
 
@@ -204,6 +205,27 @@ def test_counted_rounds_keep_the_plain_tokens_and_state(monkeypatch, sampled,
     # Every round past the ring's fill is counted, whatever it accepted.
     assert on["stats"]["counted"] > 0
     assert on["stats"]["hit"] == 0
+
+
+@pytest.mark.parametrize("window,sampled", [(8, m) for m in MODES]
+                         + [(4096, False), (4096, "sharp")])
+def test_counted_rounds_of_a_causal_drafter_keep_the_plain_tokens_and_state(
+        monkeypatch, sampled, window):
+    """A causal drafter (a block row sees the block rows up to its own)
+    has its rounds counted on a full ring and on one shorter than the
+    window, with the plain order's tokens and state. On the short ring the
+    counted block is the plain one to rounding only (see
+    test_a_counted_block_on_a_short_ring_is_the_plain_block_to_rounding),
+    so only greedy and near-greedy draws are held to the plain tokens."""
+    import gmlx.spec.dflash_drafter as dd
+
+    monkeypatch.setattr(dd, "_COUNTED_SHORT", True)
+    plain = _run_counted(monkeypatch, False, n=96, floor=0.5, window=window,
+                         causal=True, **_kw(monkeypatch, sampled))
+    on = _run_counted(monkeypatch, True, n=96, floor=0.5, window=window,
+                      causal=True, **_kw(monkeypatch, sampled))
+    _close(plain, on)
+    assert on["stats"]["counted"] > 0
 
 
 @pytest.mark.parametrize("sampled", MODES)
@@ -316,6 +338,69 @@ def test_a_counted_block_is_the_block_drafted_after_the_trim(monkeypatch, form):
             # Same sums in another key order: equal to rounding.
             assert np.allclose(g, w, rtol=2e-3, atol=2e-4)
         drafter.accept_undo(kept)
+
+
+@pytest.mark.parametrize("window,ctx", [(8, 11), (4096, 11)])
+def test_a_causal_counted_block_is_the_block_drafted_after_the_trim(
+        monkeypatch, window, ctx):
+    """A causal drafter's counted draft, on a full ring (the masked form:
+    the row index forms are for a block whose rows all see each other) and
+    on one shorter than the window, against the plain draft of the same
+    ring after the trim, for every count of dead rows: equal to
+    rounding."""
+    import numpy as np
+
+    import gmlx.spec.dflash_drafter as dd
+    from test_dflash2_drafter import BLOCK, CAPTURE
+
+    monkeypatch.setattr(dd, "_COUNTED_SHORT", True)
+    lm = _target()
+    drafter = _drafter(lm, window=window, is_causal=True)
+    assert all(layer.self_attn.is_causal for layer in drafter.layers)
+    lm.set_dflash_capture(CAPTURE)
+    drafter.reset(lm)
+    hidden = int(drafter._hidden) * (1 + drafter._n_targets)
+    mx.random.seed(3)
+    drafter.append_context(drafter._captures(
+        mx.random.normal((1, ctx, hidden))))
+    rows = mx.random.normal((1, BLOCK, hidden))
+    block = mx.array([[5] + [int(drafter.config.mask_token_id)] * (BLOCK - 1)])
+    most = BLOCK - 1
+    mark = drafter.accept_mark(BLOCK)
+    assert mark is not None and drafter.counted_ok(BLOCK, most, BLOCK)
+    for dead in range(BLOCK):
+        drafter.append_context(drafter._captures(rows))
+        got = drafter._draft_hidden(block, (mx.array(dead), most))
+        mx.eval(got)
+        kept = drafter.accept_trim(mark, dead)
+        want = drafter._draft_hidden(block)
+        assert np.allclose(np.array(got.astype(mx.float32)),
+                           np.array(want.astype(mx.float32)),
+                           rtol=2e-3, atol=2e-4), dead
+        drafter.accept_undo(kept)
+
+
+def test_a_causal_counted_block_is_not_the_block_every_row_sees():
+    """The causal term is live: the plain draft of a causal drafter
+    differs from the same weights drafting without it, so the test above
+    tells the two masks apart."""
+    import numpy as np
+
+    from test_dflash2_drafter import BLOCK, CAPTURE
+
+    lm = _target()
+    lm.set_dflash_capture(CAPTURE)
+    outs = []
+    for causal in (True, False):
+        mx.random.seed(11)
+        drafter = _drafter(lm, window=8, is_causal=causal)
+        hidden = int(drafter._hidden) * (1 + drafter._n_targets)
+        mx.random.seed(3)
+        drafter.append_context(drafter._captures(
+            mx.random.normal((1, 11, hidden))))
+        block = mx.array([[5] + [int(drafter.config.mask_token_id)] * (BLOCK - 1)])
+        outs.append(np.array(drafter._draft_hidden(block).astype(mx.float32)))
+    assert not np.allclose(outs[0], outs[1], rtol=2e-3, atol=2e-4)
 
 
 @pytest.mark.parametrize("gather", [True, False])
