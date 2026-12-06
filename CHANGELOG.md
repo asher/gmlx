@@ -8,9 +8,12 @@ adhere to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Changed
 
-- Qwen4 decodes about twice as fast from files whose dense projections are
-  BF16 or F16, such as UD-Q8_K_XL, and faster again with several requests.
-  With several requests, near-tied tokens can flip.
+- Qwen4 decodes about three times as fast from files whose dense projections
+  are BF16 or F16, such as UD-Q8_K_XL, and up to twice as fast with eight
+  requests. With several requests, near-tied tokens can flip.
+- Qwen4 prefills faster: about 45% on short prompts and 20% at 9,000 tokens
+  and past. A prompt that crosses 2,048 tokens can change near-tied tokens.
+- Qwen4 with its MTP head decodes about 10% faster with one request.
 
 ## [0.5.11] - 2026-12-04
 
