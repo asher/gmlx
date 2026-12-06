@@ -60,7 +60,7 @@ from gmlx.gen import deferred_clear
 from gmlx.models.kq_levers import RecordTable, lever_cache_on
 from gmlx.tune.attention import blocked_attention
 from gmlx.tune.gdn import training_gated_delta_update
-from gmlx._vendor.mlx_lm.models.switch_layers import SwitchGLU
+from gmlx._vendor.mlx_lm.models.switch_layers import SwitchGLU, SwitchLinear
 
 from . import verify_bound as _vb
 from .hc_jit import hc_jit_mix as _hc_jit_mix
@@ -1332,8 +1332,9 @@ def _hc_mix_narrow() -> bool:
 def _mixed_row_readers_cast(layer, which: str) -> bool:
     """Whether the readers of a layer's mixed row (``which``: "attn" or
     "ffn") compute a float32 row as bfloat16: a quantized projection (kq
-    quantized_matmul promotes its input) or the fused MoE block (it casts
-    at its entry, and its other forms then read the same row). A float
+    quantized_matmul promotes its input), the fused MoE block (it casts
+    at its entry, and its other forms then read the same row) or a plain
+    block on bfloat16 expert stacks (it casts at its entry). A float
     projection reads the row as it is: a GDN's float gate heads, a LoRA
     wrapper. The indexer's float projections are let through: its scorer
     reads 16-bit queries and block keys either way, so a bfloat16 row only
@@ -3639,7 +3640,27 @@ class SparseMoeBlock(nn.Module):
         self.shared_expert = MLP(dim, args.shared_expert_intermediate_size)
         self.shared_expert_gate = nn.Linear(dim, 1, bias=False)
 
+    def _plain_f32_act(self):
+        """bfloat16 on plain bfloat16 expert stacks, else None: their
+        gathers run a float32 row many times slower than a bfloat16 one."""
+        sw = self.switch_mlp
+        if all(type(p) is SwitchLinear and p.weight.dtype == mx.bfloat16
+               for p in (sw.gate_proj, sw.up_proj, sw.down_proj)):
+            return mx.bfloat16
+        return None
+
+    @property
+    def kq_f32_act(self):
+        """The dtype the block computes a float32 input in, or None where
+        it reads the row as it is. A mixer may hand the block that row
+        (_mixed_row_readers_cast)."""
+        return self._plain_f32_act()
+
     def __call__(self, x: mx.array) -> mx.array:
+        if x.dtype == mx.float32:  # the hyper-connection streams' dtype
+            act = self._plain_f32_act()
+            if act is not None:
+                x = x.astype(act)
         gates = self.gate(x)
         gates = mx.softmax(gates, axis=-1, precise=True)
         k = self.top_k
