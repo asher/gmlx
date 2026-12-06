@@ -208,6 +208,58 @@ def test_the_kernels_decline_a_block_they_do_not_read(monkeypatch, change):
     assert y.shape == x.shape
 
 
+def _install_streaming(b):
+    """Expert streaming over the block's container, experts in memory:
+    what a load that streams only its tables installs."""
+    from gmlx.stream.expert_streaming import install_expert_streaming
+
+    class _Holder:
+        pass
+
+    layer, model = _Holder(), _Holder()
+    layer.modules = lambda: [b.switch_mlp]
+    model.layers = [layer]
+    model.parameters = lambda: {"glu": b.switch_mlp.parameters()}
+    install_expert_streaming(model)
+    sw = b.switch_mlp
+    assert vars(type(sw)).get("_kq_offload_base") is not None
+    assert not getattr(sw, "_kq_cpu_only", False)
+
+
+@gpu_only
+@pytest.mark.parametrize("shape", [(1, 1, D), (8, 1, D)])
+def test_the_kernels_run_behind_a_streaming_container_with_experts_in_memory(
+        monkeypatch, shape):
+    b = _block()
+    x = _rows(shape)
+    base, seen = _run(monkeypatch, b, x)
+    assert seen == {"gather": 0, "kern": 2}
+    _install_streaming(b)
+    y, seen = _run(monkeypatch, b, x)
+    assert seen == {"gather": 0, "kern": 2}
+    assert np.array_equal(_f32(y), _f32(base))
+
+
+@gpu_only
+def test_the_kernels_leave_a_call_the_streaming_container_stages(monkeypatch):
+    """The container says per call whether it only hands the call on."""
+    b = _block()
+    x = _rows((2, 1, D))
+    _install_streaming(b)
+    sw = b.switch_mlp
+    asked = []
+
+    def staged(n_tokens):
+        asked.append(n_tokens)
+        return False
+
+    object.__setattr__(sw, "_kq_plain_call", staged)
+    y, seen = _run(monkeypatch, b, x)
+    assert asked == [2]
+    assert seen == {"gather": 3, "kern": 0}
+    assert y.shape == x.shape
+
+
 @gpu_only
 def test_an_expert_lora_is_applied_at_decode_rows(monkeypatch):
     """The adapter's container owns the forward: its delta reaches the

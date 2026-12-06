@@ -3711,9 +3711,12 @@ def _plain_moe_plan(block, mods):
     plain half-float stacks and a shared expert of one dtype and width, no
     biases, whole 128-input steps, a float32 router. Else False."""
     stacks, shared = mods[:3], mods[3:6]
-    # A container whose forward is not the stock one (expert streaming,
-    # an expert LoRA) owns what its stacks read.
-    if type(block.switch_mlp).__call__ is not SwitchGLU.__call__:
+    # A container whose forward is not the stock one (an expert LoRA)
+    # owns what its stacks read. Expert streaming's wraps the stock one
+    # and says per call whether it hands the call on (_plain_moe_kern).
+    cls = type(block.switch_mlp)
+    if (vars(cls).get("_kq_offload_base") or cls).__call__ \
+            is not SwitchGLU.__call__:
         return False
     if not all(type(p) is SwitchLinear and "bias" not in p for p in stacks):
         return False
@@ -3754,6 +3757,9 @@ def _plain_moe_kern(block, x: mx.array):
             se.up_proj, se.down_proj, block.gate, block.shared_expert_gate)
     if not all("weight" in m for m in mods):  # a LoRA wrapper has none
         return None
+    if (vars(type(sw)).get("_kq_offload_base") is not None
+            and not sw._kq_plain_call(T)):
+        return None  # streamed experts: the container stages the call
     from gmlx.load import modules as _lm
     # Keyed by what the plan reads: a load, a wrapper, a class swap or a
     # bias plans again.
