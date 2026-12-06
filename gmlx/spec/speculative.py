@@ -331,6 +331,10 @@ _DRAFT_EARLY = env_bool("GMLX_SPEC_DRAFT_EARLY", False)
 # walk is read, as if every draft were accepted. A round that is not takes
 # both back (accept_undo, discard_block, the RNG key) and runs as usual.
 _ASSUME_ACCEPT = env_bool("GMLX_SPEC_ASSUME_ACCEPT", False)
+# A B=1 round hands a drafter that offers accept_ahead the tokens it emits
+# at each verify row before the walk reads them. The drafter runs its accept
+# behind the verify; accept_verified_tokens keeps what the walk accepted.
+_ACCEPT_AHEAD = env_bool("GMLX_SPEC_ACCEPT_AHEAD", True)
 # A verify rebuilt after a missed deferred cut reuses the table rows the
 # whole block read, on a model that offers it (reuse_verify_rows).
 _REUSE_ROWS = env_bool("GMLX_SPEC_REUSE_ROWS", False)
@@ -765,7 +769,8 @@ def _take_cut(draft_kwargs: dict):
 
 
 def _stochastic_walk(lm, verify, draft_tokens: mx.array, sampler, budget: int,
-                     q_rows: list[mx.array] | None, process=None, cut=None):
+                     q_rows: list[mx.array] | None, process=None, cut=None,
+                     ahead=None):
     """Leviathan rejection walk with a single host sync.
 
     Accept draft j with prob min(1, p_j(d_j) / q_j(d_j)); the first rejection
@@ -776,7 +781,10 @@ def _stochastic_walk(lm, verify, draft_tokens: mx.array, sampler, budget: int,
     p, so a draft the processors rule out has p = 0 and is rejected.
     ``cut`` is ``(token, q row)`` of the first draft a row cut dropped: on
     full acceptance that draft is tested against the last target row in
-    place of the plain draw, and the round emits it or the residual draw."""
+    place of the plain draw, and the round emits it or the residual draw.
+    ``ahead`` is called before the sync with the token the round emits at
+    each row if the walk ends there (accept ahead)."""
+    emit = ()
     with mx.stream(generation_stream):
         logits = _verify_logits(lm, verify)
         if logits.ndim == 3:
@@ -785,7 +793,18 @@ def _stochastic_walk(lm, verify, draft_tokens: mx.array, sampler, budget: int,
             logits = process(logits.astype(mx.float32))
         draft_row = draft_tokens.reshape(-1)
         graph = _stoch_walk_graph(sampler, logits, draft_row, q_rows, cut)
-    mx.eval(*graph, draft_row)                                    # the one sync
+        if ahead is not None:
+            acc, res, bonus = graph
+            emit = (mx.concatenate([
+                mx.where(acc, draft_row.astype(mx.int32),
+                         res.astype(mx.int32)),
+                bonus.astype(mx.int32).reshape(-1)]),)
+    if emit:
+        # The walk's arrays go out first, then what the drafter builds on
+        # the tokens: the sync waits for the walk alone.
+        mx.async_eval(*graph, draft_row, *emit)
+        ahead(emit[0])
+    mx.eval(*graph, draft_row, *emit)                             # the one sync
     return _stoch_walk_finish(graph, draft_row.tolist(), budget)
 
 
@@ -923,7 +942,8 @@ def _seeded_target_draw(sampler, logprobs, base_pos):
 
 
 def _coupled_walk(lm, verify, draft_tokens: mx.array, sampler, budget: int,
-                  top2=None, pq=None, base_pos=None, process=None):
+                  top2=None, pq=None, base_pos=None, process=None,
+                  ahead=None):
     """Rejection walk with a single host sync.
 
     Sample every verify position into one deferred graph (sequentially, so the
@@ -938,7 +958,8 @@ def _coupled_walk(lm, verify, draft_tokens: mx.array, sampler, budget: int,
     ([seed, rollouts...]), so a length mismatch is counted, never scored.
     process (the request's logits processors, one row per position) shapes
     every target sample, so the emitted tokens follow plain decode's
-    distribution.
+    distribution. ``ahead`` is called before the sync with the targets, the
+    token the round emits at each row if the walk ends there (accept ahead).
     """
     n_draft = int(draft_tokens.shape[1])
     _tb0 = time.perf_counter() if _WALK_PROFILE else 0.0
@@ -978,6 +999,11 @@ def _coupled_walk(lm, verify, draft_tokens: mx.array, sampler, budget: int,
     extras = list(top2) if top2 else []
     if pq_arr is not None:
         extras.append(pq_arr)
+    if ahead is not None:
+        # The targets go out first, then what the drafter builds on them:
+        # the sync waits for the targets alone.
+        mx.async_eval(target, draft_row, *extras)
+        ahead(target)
     if extras:
         mx.eval(target, draft_row, *extras)                           # the one sync
     else:
@@ -1723,6 +1749,17 @@ def _owned_decode_rounds(
                     and getattr(drafter, "draft_rows_cost", False))
     _counted_ok = (_assume_ok and _ACCEPT_COUNTED
                    and callable(getattr(drafter, "counted_ok", None)))
+    # Accept ahead: the drafter's accept_ahead takes each round's emitted
+    # tokens before the walk reads them, accept_verified_tokens then keeps
+    # the rows the walk accepted, and accept_ahead_drop takes back one that
+    # no accept followed (a stop before the first token of a round).
+    _accept_ahead = getattr(drafter, "accept_ahead", None)
+    _ahead_drop = getattr(drafter, "accept_ahead_drop", None)
+    if not (_ACCEPT_AHEAD and _has_accept and callable(_accept_ahead)
+            and callable(_ahead_drop)):
+        _accept_ahead = None
+    elif _ONE_STREAM:
+        _accept_ahead = _on_round_stream(_accept_ahead)
     # GPU row cut: a drafter that leaves its block's keep count as an array
     # (take_row_keep) and a target that takes it into the verify
     # (verify_row_keep). The verify runs the whole block, the rows past the
@@ -1733,6 +1770,14 @@ def _owned_decode_rounds(
                 and callable(getattr(drafter, "take_row_keep", None))
                 and not (_early_ok or _assume_ok or _ahead_ok or stoch)
                 and row_procs is None and not want_lp)
+    def _ahead_of(verify, drafts):
+        """The walk's accept-ahead call for this round, or None."""
+        if _accept_ahead is None:
+            return None
+        return lambda emit: _accept_ahead(
+            emit, verify.hidden, drafts, draft_sampler, token_dtype,
+            **draft_kwargs)
+
     # The next round's block, drafted before this round's tokens went out.
     pre_draft = None
     # The next round's verify, built ahead and taken up after the walk:
@@ -2229,7 +2274,8 @@ def _owned_decode_rounds(
                     accepted, new_tokens = _stochastic_walk(
                         lm, verify, draft_tokens, sampler,
                         max_tokens - emitted, list(stoch_stash),
-                        process=process, cut=_take_cut(draft_kwargs))
+                        process=process, cut=_take_cut(draft_kwargs),
+                        ahead=_ahead_of(verify, draft_tokens))
                 elif assumed is None:
                     # Exact-match walk; also the per-round fallback when a drafter
                     # returns fewer drafts than it sampled (stash misaligned) --
@@ -2241,7 +2287,8 @@ def _owned_decode_rounds(
                         top2=(list(top2_stash) if top2_stash and not copied
                               else None),
                         pq=list(pq_stash) if pq_stash and not copied else None,
-                        base_pos=emitted, process=process)
+                        base_pos=emitted, process=process,
+                        ahead=_ahead_of(verify, draft_tokens))
             if _round_check is not None:
                 _round_check()
             if row_keep is not None and not gated:
@@ -2523,6 +2570,8 @@ def _owned_decode_rounds(
 
     finally:
         _drop_prebuilt()
+        if _accept_ahead is not None:
+            _ahead_drop()
         _walk_report()
         if _assume_ok or _ahead_ok:
             _round_log_note("assume " + " ".join(

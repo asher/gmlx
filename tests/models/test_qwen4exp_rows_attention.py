@@ -38,15 +38,18 @@ def _layer(head_dim, dtype, ratio=4, heads=12):
     return layer
 
 
-def _steps(layer, widths, cap, monkeypatch):
+def _steps(layer, widths, cap, monkeypatch, calls=None):
     """A prompt past the sparse boundary, then verify blocks of ``widths``
-    rows, each rolled back to its first row."""
+    rows, each rolled back to its first row. ``calls`` keeps the steps'
+    kernel calls only: the prompt's sparse rows take the kernel too."""
     monkeypatch.setenv("GMLX_Q4_KV_TAIL", str(cap))
     mx.random.seed(31)
     dtype = layer.q_proj.weight.dtype
     cache = QSAKVCache(ratio=4)
-    layer(mx.random.normal((1, 2301, 128)).astype(dtype), mask=None,
-          cache=cache)
+    mx.eval(layer(mx.random.normal((1, 2301, 128)).astype(dtype), mask=None,
+                  cache=cache))
+    if calls is not None:
+        calls.clear()
     outs = []
     for w in widths:
         outs.append(layer(mx.random.normal((1, w, 128)).astype(dtype),
@@ -75,7 +78,7 @@ def test_rows_kernel_matches_gathered(monkeypatch, dtype, cap):
         return rows(*args, **kw)
 
     monkeypatch.setattr(q4, "_kq_rows_fn", spy)
-    got = _steps(layer, widths, cap, monkeypatch)
+    got = _steps(layer, widths, cap, monkeypatch, calls)
     assert len(calls) == len(widths)
     # nine operands: the base and the tail; six: one buffer
     assert sum(n == 9 for n in calls) == (8 if cap else 0)
@@ -108,13 +111,13 @@ def test_a_decode_row_reads_the_cache_in_place(monkeypatch, dtype, cap):
         return rows(*args, **kw)
 
     monkeypatch.setattr(q4, "_kq_rows_fn", spy)
-    got = _steps(layer, widths, cap, monkeypatch)
+    got = _steps(layer, widths, cap, monkeypatch, calls)
     assert [c[0] for c in calls] == widths
     # nine operands: the base and the tail; six: one buffer
     assert all(n == (9 if cap else 6) for _, n in calls)
     calls.clear()
     monkeypatch.setenv("GMLX_Q4_QSA_ROWS_DECODE", "0")
-    ref = _steps(layer, widths, cap, monkeypatch)
+    ref = _steps(layer, widths, cap, monkeypatch, calls)
     assert [c[0] for c in calls] == [w for w in widths if w > 1]
     for w, a, b in zip(widths, got, ref):
         a, b = a.astype(mx.float32), b.astype(mx.float32)

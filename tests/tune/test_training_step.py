@@ -182,6 +182,21 @@ def test_one_step_trains_exports_and_serves(arch, tmp_path):
         assert rel(t, b) > 5 * tol, form
 
 
+@pytest.mark.parametrize("arch", ["hy_v4", "hy_v4_flash"])
+def test_selections_see_the_decode_router_pick(arch):
+    """The decode step routes through kq's router kernel. A model that held
+    the kernel it found at its first call would keep the unwrapped one, so
+    Selections would not replay that pick, and a served decode whose bf16
+    rounding crosses a near tie would route apart from the trained one."""
+    model, config, _ = build(arch)
+    tokens = _batch(vocab_size(config), 24, [24, 24], seed=3)[0]
+    eval_logits(model, tokens)
+    sel = Selections()
+    with sel:
+        eval_logits(model, tokens, sel, "record")
+    assert sel.logs.get("moe_router_topk")
+
+
 def test_a_folded_gated_product_trains_where_its_projection_is_unadapted(monkeypatch):
     """An unadapted folded down or output projection gives the swiglu and
     the attention output gate its fold, and serve runs the product and the

@@ -387,3 +387,53 @@ def test_a_target_with_a_plain_attention_layer_keeps_one_accept_count():
     assert mixed.requires_uniform_batch_acceptance
     lm, _ = _lm(True)
     assert _ragged_rollback(lm) and not lm.requires_uniform_batch_acceptance
+
+
+# -- split conv window decode ---------------------------------------------
+
+
+def _decode_walk(split, monkeypatch, steps=3):
+    """Prefill, decode steps, a verify rolled back to half its block (the
+    next step replays the pending records), more decode steps. Returns the
+    logits of every step and the GDN caches' windows and states."""
+    monkeypatch.setenv("GMLX_GDN_SPLIT_CONV", "1" if split else "0")
+    gp._gdn_split_conv_on.cache_clear()
+    calls = []
+    real = gp._gdn_split_decode_kernels
+
+    def counted(i):
+        return lambda *a, **k: calls.append(i) or real[i](*a, **k)
+
+    monkeypatch.setattr(gp, "_gdn_split_decode_kernels",
+                        (counted(0), counted(1)))
+    lm, args = _lm(True)
+    mx.random.seed(8)
+    vocab = args.vocab_size
+    cache = lm.make_cache()
+    out = [lm(mx.random.randint(0, vocab, (1, 9)), cache=cache).logits]
+    for _ in range(steps):
+        out.append(lm(mx.random.randint(0, vocab, (1, 1)), cache=cache).logits)
+    _, _, sink = lm.speculative_verify_hidden(
+        mx.random.randint(0, vocab, (1, 4)), cache)
+    lm.rollback_speculative_cache(cache, sink, 1, 4)
+    for _ in range(steps):
+        out.append(lm(mx.random.randint(0, vocab, (1, 1)), cache=cache).logits)
+    gdn = _gdn_caches(sink)
+    out += [a for c in gdn for a in (c[0], c[1])]
+    mx.eval(out)
+    gp._gdn_split_conv_on.cache_clear()
+    return out, calls, len(gdn)
+
+
+def test_split_window_decode_has_the_bits_of_the_joined_window(monkeypatch):
+    """The decode kernel that reads the cached conv rows and the step's row
+    in place and writes the next window matches the one that reads a
+    concatenated window, on plain steps and on a step that replays a
+    rollback's records."""
+    got, calls, n = _decode_walk(True, monkeypatch)
+    want, none, _ = _decode_walk(False, monkeypatch)
+    assert none == []
+    assert calls.count(1) == n and calls.count(0) == 5 * n
+    for a, b in zip(got, want, strict=True):
+        assert a.shape == b.shape and a.dtype == b.dtype
+        assert mx.array_equal(a, b)

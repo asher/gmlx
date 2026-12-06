@@ -60,9 +60,10 @@ from gmlx.gen import deferred_clear
 from gmlx.models.kq_levers import RecordTable, lever_cache_on
 from gmlx.tune.attention import blocked_attention
 from gmlx.tune.gdn import training_gated_delta_update
-from gmlx._vendor.mlx_lm.models.switch_layers import SwitchGLU
+from gmlx._vendor.mlx_lm.models.switch_layers import SwitchGLU, SwitchLinear
 
 from . import verify_bound as _vb
+from .hc_jit import hc_jit_mix as _hc_jit_mix
 
 
 def ensure_registered() -> None:
@@ -204,7 +205,9 @@ class HyperConnection(nn.Module):
         if inject:
             self.inject = nn.Linear(hc * hidden, hc, bias=False)
 
-    def __call__(self, h: mx.array):
+    def __call__(self, h: mx.array, x16=None):
+        """``x16`` (a list): where the decode kernels write a float32
+        mixed row, its copy in the gain's 16-bit dtype is appended."""
         B, T, hc, D = h.shape
         # A LoRA wrapper (training, or a served adapter) has no weight of
         # its own, so the kernels that read one fall back to calling it.
@@ -219,11 +222,26 @@ class HyperConnection(nn.Module):
         if kern and plain and (B * T <= 8 or (T == 1 and B <= 16)):
             types = self._hcmix_types(h.dtype)
             if types is not None:
+                narrow = (h.dtype == mx.float32
+                          and self.norm.weight.dtype == mx.bfloat16
+                          and self._readers_cast() and _hc_mix_narrow())
+                # A q8_0 down, float32 inject and float up on float32
+                # streams: two kernels built for the shapes, the op's bits.
+                if (types.get("down_type") == "q8_0"
+                        and types.get("inject_type") == ""
+                        and types.get("up_type") == ""):
+                    r = _hc_jit_mix(
+                        h, self.norm.weight, down.weight, inject.weight,
+                        up.weight, self.norm.eps,
+                        self.norm.weight.dtype if narrow else None,
+                        also16=x16 is not None and not narrow)
+                    if r is not None:
+                        if len(r) == 3:
+                            x16.append(r[2])
+                        return r[0], r[1]
                 # One op with no copies, for the weights of any codec it
                 # reads.
-                if (h.dtype == mx.float32
-                        and self.norm.weight.dtype == mx.bfloat16
-                        and self._readers_cast() and _hc_mix_narrow()):
+                if narrow:
                     return _kq_hc_mix()(
                         h, self.norm.weight, down.weight, inject.weight,
                         up.weight, self.norm.eps,
@@ -736,6 +754,197 @@ def _hc_combine(h: mx.array, out: mx.array, inject: mx.array,
     return _hc_combine_ops(h, out, inject)
 
 
+# A router-only MoE block's tail and the combine after it in one kernel:
+# the ops' bf16 products and row-order sum (col_reduce_small's thread rows),
+# the shared expert's mix, then h + float(out) * inject with the product
+# rounded on its own, as the compiled combine does.
+_MOE_TAIL_SRC = r"""
+    const uint gid = thread_position_in_grid.x;
+    const uint t = gid / D;
+    const uint d = gid % D;
+    if (t >= T_ROWS) return;
+    const device InT* yr = y + (size_t)t * KX * D + d;
+    const uint s0 = t * (KX + 1);
+    InT m = InT(0);
+    for (int j = 0; j < KX; ++j) {
+        const InT p = yr[(size_t)j * D] * InT(sc[s0 + j]);
+        m = p + m;
+    }
+    const InT s = InT(sc[s0 + KX]) * sh[(size_t)t * D + d];
+    const InT o = m + s;
+    for (int c = 0; c < HC; ++c) {
+        const size_t i = ((size_t)t * HC + c) * D + d;
+        const float q = float(o) * inj[t * HC + c];
+        hn[i] = h[i] + q;
+    }
+"""
+
+
+@functools.lru_cache(maxsize=1)
+def _moe_tail_kernel():
+    from gmlx.envflags import env_bool
+    if (not env_bool("GMLX_Q4_MOE_TAIL", True)
+            or not mx.metal.is_available()):
+        return None
+    return mx.fast.metal_kernel(
+        name="gmlx_q4_moe_tail", input_names=["y", "sc", "sh", "h", "inj"],
+        output_names=["hn"], source=_MOE_TAIL_SRC)
+
+
+def _moe_tail_ops(y, sc, sh):
+    """The router-only block's mix, as the block computes it."""
+    rows, k = y.shape[:-2], y.shape[-2]
+    w = sc.astype(y.dtype)
+    y = (y * w[..., :k].reshape(*rows, k, 1)).sum(axis=-2)
+    return y + w[..., k:].reshape(*rows, 1) * sh
+
+
+def _moe_tail_kern(h, y, sc, sh, inject):
+    kern = _moe_tail_kernel()
+    rows, (k, D) = y.shape[:-2], y.shape[-2:]
+    t = 1
+    for r in rows:
+        t *= r
+    if (kern is None or mx.default_device().type != mx.DeviceType.gpu
+            or h.dtype != mx.float32 or inject.dtype != mx.float32
+            or y.dtype not in (mx.float16, mx.bfloat16)
+            or sh.dtype != y.dtype or sh.shape != (*rows, D)
+            or sc.size != t * (k + 1) or sc.shape[-1] != k + 1
+            or h.ndim != len(rows) + 2 or h.shape[:-2] != rows
+            or h.shape[-1] != D or inject.shape != h.shape[:-1]):
+        return None
+    n = t * D
+    return kern(
+        inputs=[y, sc, sh, h, inject],
+        template=[("InT", y.dtype), ("KX", k), ("D", D),
+                  ("HC", h.shape[-2]), ("T_ROWS", t)],
+        grid=(n, 1, 1), threadgroup=(min(256, n), 1, 1),
+        output_shapes=[h.shape], output_dtypes=[mx.float32])[0]
+
+
+# The plain q8_0 down gather (kq_q8_0_gather_qmv: 8 values a lane, one
+# fma a value, a block's partial times its scale, lanes summed) for every
+# routed slot of an output row in one simdgroup, then the tail above. A
+# step of 2 to 4 rows is faster through it than through the two kernels;
+# one row reads the same and 8 rows slower.
+_MOE_DOWN_TAIL_ROWS = (2, 4)
+_MOE_DOWN_TAIL_SRC = r"""
+    const uint lane = thread_position_in_grid.x;
+    const uint d = thread_position_in_grid.y;
+    const uint t = thread_position_in_grid.z;
+    constexpr int RB = K / 32 * 34;
+    const uint s0 = t * (KX + 1);
+    InT m = InT(0);
+    for (int j = 0; j < KX; ++j) {
+        const size_t e = (size_t)inds[t * KX + j];
+        const device uint8_t* wr = w + (e * D + d) * RB;
+        const device InT* xs = x + ((size_t)t * KX + j) * K;
+        float result = 0.0f;
+        for (int k0 = 0; k0 < K; k0 += 256) {
+            const int kg = k0 + lane * 8;
+            const int blk = kg / 32;
+            const int within = kg - blk * 32;
+            const device uint8_t* b = wr + blk * 34;
+            const float dv = float(*(const device half*)b);
+            const device char* qp = (const device char*)(b + 2 + within);
+            float partial = 0.0f;
+            #pragma unroll
+            for (int i = 0; i < 8; ++i)
+                partial = fma(float(xs[kg + i]), float(qp[i]), partial);
+            result = fma(dv, partial, result);
+        }
+        const InT yj = InT(simd_sum(result));
+        const InT p = yj * InT(sc[s0 + j]);
+        m = p + m;
+    }
+    if (lane < HC) {
+        const InT s = InT(sc[s0 + KX]) * sh[(size_t)t * D + d];
+        const InT o = m + s;
+        const size_t i = ((size_t)t * HC + lane) * D + d;
+        const float q = float(o) * inj[t * HC + lane];
+        hn[i] = h[i] + q;
+    }
+"""
+_MOE_DOWN_TAIL_HDR = """#include <metal_simdgroup>
+using namespace metal;
+"""
+
+
+@functools.lru_cache(maxsize=1)
+def _moe_down_tail_kernel():
+    from gmlx.envflags import env_bool
+    if (not env_bool("GMLX_Q4_MOE_DOWN_TAIL", True)
+            or not env_bool("GMLX_Q4_MOE_TAIL", True)
+            or not mx.metal.is_available()):
+        return None
+    return mx.fast.metal_kernel(
+        name="gmlx_q4_moe_down_tail",
+        input_names=["x", "w", "inds", "sc", "sh", "h", "inj"],
+        output_names=["hn"], source=_MOE_DOWN_TAIL_SRC,
+        header=_MOE_DOWN_TAIL_HDR)
+
+
+def _moe_down_tail_kern(h, hx, wd, idx, sc, sh, inject):
+    """``_moe_tail_kern`` over the down gather of the GLU rows ``hx``
+    [t, k, K] through the q8_0 stack ``wd`` at ``idx`` [t, k], t the rows
+    of ``h``. None where the kernel does not take the inputs."""
+    kern = _moe_down_tail_kernel()
+    if (kern is None or mx.default_device().type != mx.DeviceType.gpu
+            or hx.ndim != 3 or h.ndim < 2):
+        return None
+    rows, (HC, D) = h.shape[:-2], h.shape[-2:]
+    t = 1
+    for r in rows:
+        t *= r
+    n, k, K = hx.shape
+    rb = K // 32 * 34
+    if (h.dtype != mx.float32 or inject.dtype != mx.float32
+            or inject.shape != h.shape[:-1]
+            or hx.dtype not in (mx.float16, mx.bfloat16)
+            or sh.dtype != hx.dtype or sh.shape != (*rows, D)
+            or t < 1 or n != t or idx.shape != (n, k)
+            or idx.dtype not in (mx.uint32, mx.int32)
+            or K < 256 or K % 256 or D % 8
+            or wd.dtype != mx.uint8 or wd.size == 0 or wd.size % (D * rb)
+            or sc.dtype != mx.float32
+            or sc.size != t * (k + 1) or sc.shape[-1] != k + 1):
+        return None
+    return kern(
+        inputs=[hx, wd, idx, sc, sh, h, inject],
+        template=[("InT", hx.dtype), ("KX", k), ("K", K), ("D", D),
+                  ("HC", HC)],
+        grid=(32, D, t), threadgroup=(32, 2, 1),
+        output_shapes=[h.shape], output_dtypes=[mx.float32])[0]
+
+
+def _mlp_combine(layer, h: mx.array, mixed: mx.array, inject: mx.array,
+                 kern: bool = True) -> mx.array:
+    """``_hc_combine(h, layer.mlp(mixed), inject)``, with a router-only
+    MoE block's tail and the combine in one kernel, and at
+    ``_MOE_DOWN_TAIL_ROWS`` rows its q8_0 down gather too, same bits."""
+    parts = getattr(layer.mlp, "kq_tail_parts", None) if kern else None
+    if parts is None:
+        return _hc_combine(h, layer.mlp(mixed), inject, kern=kern)
+    dparts = None
+    lo, hi = _MOE_DOWN_TAIL_ROWS
+    if (lo <= mixed.size // mixed.shape[-1] <= hi
+            and _moe_down_tail_kernel() is not None):
+        dparts = getattr(layer.mlp, "kq_down_tail_parts", None)
+    r = dparts(mixed) if dparts is not None else parts(mixed)
+    if not isinstance(r, tuple):
+        return _hc_combine(h, r, inject, kern=kern)
+    if len(r) == 6:
+        hx, wd, idx, ydown, sc, sh = r
+        y = _moe_down_tail_kern(h, hx, wd, idx, sc, sh, inject)
+        if y is not None:
+            return y
+        r = (ydown(), sc, sh)
+    y = _moe_tail_kern(h, *r, inject)
+    if y is not None:
+        return y
+    return _hc_combine(h, _moe_tail_ops(*r), inject, kern=kern)
+
+
 # Gated DeltaNet
 
 
@@ -751,6 +960,13 @@ def _conv_state_in(state: mx.array, dtype) -> mx.array:
     and a float32 call (decode, a verify block) gets the state the
     concatenation promoted before."""
     return state if state.dtype == dtype else state.astype(dtype)
+
+
+@functools.lru_cache(maxsize=1)
+def _mixed16() -> bool:
+    """``GMLX_Q4_MIXED16=0``: the GDN decode step casts the mixer's
+    float32 row for its k-quant rows, as one more dispatch."""
+    return env_bool("GMLX_Q4_MIXED16", True)
 
 
 def _gdn_stream(layer, h: mx.array, mixed: mx.array):
@@ -892,18 +1108,20 @@ class GatedDeltaNet(nn.Module):
         return self.in_proj_b(inputs), self.in_proj_a(inputs), None
 
     def __call__(self, inputs: mx.array, mask: Optional[mx.array] = None,
-                 cache=None, gdn_sink=None, stream_dtype=None) -> mx.array:
+                 cache=None, gdn_sink=None, stream_dtype=None,
+                 x16=None) -> mx.array:
         """``gdn_sink`` (a list) marks the MTP verify forward: every call
         appends the record ``rollback_verify_sink`` needs to rewind this
         layer's cache to a shorter accepted prefix. ``stream_dtype``: the
         residual streams' dtype where the mixer narrowed ``inputs`` from
         it (``_gdn_stream``); the op chain keeps its conv state in it, as
-        it did on the row before the narrowing."""
+        it did on the row before the narrowing. ``x16``: a float32
+        ``inputs`` cast to 16 bits, for the decode step's k-quant rows."""
         B, S, _ = inputs.shape
         if self._fused_decode_ok(B, S, mask, cache):
             import gmlx.upstream.gdn_patches as _gp
 
-            return _gp._gdn_fused_decode_body(self, inputs, cache)
+            return _gp._gdn_fused_decode_body(self, inputs, cache, x16=x16)
         pre = (cache[0], cache[1]) if cache is not None else (None, None)
         if gdn_sink is not None and S > 1 and self._fused_verify_ok(B, mask, cache):
             import gmlx.upstream.gdn_patches as _gp
@@ -1114,8 +1332,9 @@ def _hc_mix_narrow() -> bool:
 def _mixed_row_readers_cast(layer, which: str) -> bool:
     """Whether the readers of a layer's mixed row (``which``: "attn" or
     "ffn") compute a float32 row as bfloat16: a quantized projection (kq
-    quantized_matmul promotes its input) or the fused MoE block (it casts
-    at its entry, and its other forms then read the same row). A float
+    quantized_matmul promotes its input), the fused MoE block (it casts
+    at its entry, and its other forms then read the same row) or a plain
+    block on bfloat16 expert stacks (it casts at its entry). A float
     projection reads the row as it is: a GDN's float gate heads, a LoRA
     wrapper. The indexer's float projections are let through: its scorer
     reads 16-bit queries and block keys either way, so a bfloat16 row only
@@ -1123,6 +1342,8 @@ def _mixed_row_readers_cast(layer, which: str) -> bool:
     chain keeps its conv state in the stream dtype (``_gdn_stream``)."""
     from gmlx.upstream.gdn_patches import _kquant_linear_cls
 
+    if layer.__dict__.get("_rows_narrow", False):
+        return True
     wire = _kquant_linear_cls()
 
     def cast(*mods) -> bool:
@@ -1245,6 +1466,18 @@ def _qsa_rows_decode() -> bool:
     the cache has rows in its tail."""
     from gmlx.envflags import env_bool
     return env_bool("GMLX_Q4_QSA_ROWS_DECODE", True)
+
+
+def _qsa_split_rows() -> bool:
+    from gmlx.envflags import env_bool
+    return env_bool("GMLX_Q4_QSA_SPLIT_ROWS", True)
+
+
+def _attn_q16() -> bool:
+    """``GMLX_Q4_ATTN_Q16=1``: a decode or verify query of float32 streams
+    is rounded to the cache's 16-bit dtype before attention."""
+    from gmlx.envflags import env_bool
+    return env_bool("GMLX_Q4_ATTN_Q16", False)
 
 
 def _kq_rows_prefill() -> bool:
@@ -1389,6 +1622,17 @@ def _indexer_proj(lin, x: mx.array) -> mx.array:
             and (fn := _kq_skinny(x.dtype, lin.weight.dtype)) is not None):
         return fn(x, lin.weight)
     return lin(x)
+
+
+def _indexer_proj_rows(lin, x: mx.array):
+    """``_indexer_proj`` of every row of a ``[B, 1, K]`` decode input in one
+    kq.skinny_matmul call, ``[B, 1, N]``, or None where the kernel does
+    not apply. The kernel computes each row as its one-row call does."""
+    B, L, K = x.shape
+    if (L != 1 or B > 16 or type(lin) is not nn.Linear or "bias" in lin
+            or K % 4 or (fn := _kq_skinny(x.dtype, lin.weight.dtype)) is None):
+        return None
+    return fn(x.reshape(1, B, K), lin.weight).reshape(B, 1, -1)
 
 
 _kq_score_geom: dict = {}
@@ -1643,7 +1887,72 @@ def _make_kv_gather_kernel():
     )
 
 
+def _make_kv_gather_sel_kernel():
+    """``_make_kv_gather_kernel`` with the rows made in the kernel from
+    the block selection: query ``l``'s rows are the ``R`` members of each
+    of its ``K`` blocks in ``sel`` [B, L, K], then its tail rows
+    ``tail[l]`` [L, R]. Outputs are [B, H, L * (K + 1) * R, D]."""
+    source = """
+        const uint gid = thread_position_in_grid.x;
+        const int H = kb_shape[1];
+        const int D = kb_shape[3];
+        const int L = tail_shape[0];
+        const int R = tail_shape[1];
+        const int K = sel_shape[2];
+        const int KR = K * R;
+        const int W = KR + R;
+        const int n = L * W;
+        const int DC = D / 16;
+        const int c = gid % DC;
+        const int i = (gid / DC) % n;
+        const int bh = gid / (uint)(DC * n);
+        const int l = i / W;
+        const int j = i % W;
+        const int row = j < KR
+            ? (int)sel[((size_t)(bh / H) * L + l) * K + j / R] * R + j % R
+            : tail[l * R + j - KR];
+        const int bl = meta[0];
+        const size_t o = ((size_t)bh * n + i) * D + c * 16;
+        if (row < bl) {
+            const size_t s = ((size_t)bh * kb_shape[2] + row) * D + c * 16;
+            for (int t = 0; t < 16; t++) {
+                ko[o + t] = kb[s + t];
+                vo[o + t] = vb[s + t];
+            }
+        } else {
+            const size_t s =
+                ((size_t)bh * kt_shape[2] + (row - bl)) * D + c * 16;
+            for (int t = 0; t < 16; t++) {
+                ko[o + t] = kt[s + t];
+                vo[o + t] = vt[s + t];
+            }
+        }
+    """
+    return mx.fast.metal_kernel(
+        name="q4_kv_gather_sel",
+        input_names=["kb", "kt", "vb", "vt", "sel", "tail", "meta"],
+        output_names=["ko", "vo"],
+        source=source,
+        ensure_row_contiguous=True,
+    )
+
+
 _kv_gather_kernel = None
+_kv_gather_sel_kernel = None
+
+
+def _kv_gather_sel():
+    """The gather kernel that makes its rows from the selection, or None.
+    ``GMLX_Q4_GATHER_SEL=0`` disables."""
+    global _kv_gather_sel_kernel
+    if _kv_gather_sel_kernel is None:
+        from gmlx.envflags import env_bool
+        if (mx.default_device().type == mx.DeviceType.gpu
+                and env_bool("GMLX_Q4_GATHER_SEL", True)):
+            _kv_gather_sel_kernel = _make_kv_gather_sel_kernel()
+        else:
+            _kv_gather_sel_kernel = False
+    return _kv_gather_sel_kernel or None
 
 
 def _kv_gather():
@@ -2040,9 +2349,10 @@ class QSAKVCache(KVCache):
             v = mx.concatenate([v, self._vt[..., :tl, :]], axis=2)
         return k, v
 
-    def gather_kv(self, rows: mx.array):
+    def gather_kv(self, rows: mx.array, dtype=None):
         """K and V at the absolute rows ``[B, n]`` int32, each read from
-        the segment that holds it: two ``[B, Hkv, n, D]`` arrays."""
+        the segment that holds it: two ``[B, Hkv, n, D]`` arrays, in
+        ``dtype`` when given (a widening is exact)."""
         bl = self.offset - self._tl
         kb, vb, kt, vt = self._kb, self._vb, self._kt, self._vt
         B, H, _, D = kb.shape
@@ -2057,7 +2367,7 @@ class QSAKVCache(KVCache):
                 grid=(total, 1, 1),
                 threadgroup=(min(256, total), 1, 1),
                 output_shapes=[(B, H, n, D), (B, H, n, D)],
-                output_dtypes=[kb.dtype, vb.dtype],
+                output_dtypes=[dtype or kb.dtype, dtype or vb.dtype],
             )
             return ko, vo
         in_base = (rows < bl)[:, None, :, None]
@@ -2070,7 +2380,56 @@ class QSAKVCache(KVCache):
             out.append(mx.where(
                 in_base, mx.take_along_axis(base, ib, axis=2),
                 mx.take_along_axis(tail, it, axis=2).astype(base.dtype)))
+        if dtype is not None:
+            out = [o.astype(dtype) for o in out]
         return out[0], out[1]
+
+    def gather_kv_sel(self, sel: mx.array, tail: mx.array, dtype=None):
+        """``gather_kv`` of the rows ``_gathered_attention`` reads: the
+        members of the blocks in ``sel`` [B, L, K], then each query's tail
+        rows ``tail`` [L, r] int32. None where the kernel does not apply."""
+        kb, vb, kt, vt = self._kb, self._vb, self._kt, self._vt
+        kern = _kv_gather_sel()
+        if (kern is None or kt is None or kb.shape[3] % 16
+                or vb.shape != kb.shape or kt.dtype != kb.dtype
+                or vt.dtype != vb.dtype):
+            return None
+        B, H, _, D = kb.shape
+        L, r = tail.shape
+        n = L * (sel.shape[2] + 1) * r
+        total = B * H * n * (D // 16)
+        ko, vo = kern(
+            inputs=[kb, kt, vb, vt, sel, tail,
+                    mx.array([self.offset - self._tl], dtype=mx.int32)],
+            grid=(total, 1, 1),
+            threadgroup=(min(256, total), 1, 1),
+            output_shapes=[(B, H, n, D), (B, H, n, D)],
+            output_dtypes=[dtype or kb.dtype, dtype or vb.dtype],
+        )
+        return ko, vo
+
+    def attend_sel(self, q, sel: mx.array, tail: mx.array, bias, scale):
+        """The attention of the one-row queries ``q`` [n, H, 1, D] over
+        the rows ``gather_kv_sel`` reads, under the key mask ``bias``, with
+        K and V read where they sit: the bits of sdpa over the gathered
+        copy. None where the kernels do not apply (qsa_core)."""
+        from .qsa_core import qsa_core_attend
+
+        return qsa_core_attend(
+            q, self._kb, self._kt, self._vb, self._vt, sel, tail, bias,
+            self.offset - self._tl, scale)
+
+    def attend_all(self, q, scale):
+        """The attention of the one-row queries ``q`` [B, H, 1, D] over
+        every row of the cache, with K and V read where they sit: the bits
+        of sdpa over ``kv_full``. None where the kernels do not apply
+        (qsa_core)."""
+        from .qsa_core import qsa_dense_attend
+
+        tl = self._tl
+        return qsa_dense_attend(
+            q, self._kb, self._kt if tl else None, self._vb,
+            self._vt if tl else None, self.offset - tl, self.offset, scale)
 
     def _ik_rows(self, a: int, b: int) -> mx.array:
         bl = self.offset - self._tl
@@ -2119,6 +2478,13 @@ class QSAKVCache(KVCache):
         """``block_segments`` as one ``[B, n_blocks, D]`` array."""
         base, tail = self.block_segments(n_blocks, finish)
         return base if tail is None else mx.concatenate([base, tail], axis=1)
+
+    def lazy_arrays(self) -> list:
+        """The arrays a step may have left lazy, as they are. ``state``
+        folds the tail into the base first, which waits for the GPU."""
+        return [a for a in (self._kb, self._vb, self._ib, self._kt, self._vt,
+                            self._it, self.blocks, self._bt, self.pos)
+                if a is not None]
 
     @property
     def state(self):
@@ -2410,7 +2776,7 @@ class QSAIndexer(nn.Module):
             output_dtypes=[out_t],
         )[0]
 
-    def _fused_queries(self, x: mx.array, offset: int, dtype):
+    def _fused_queries(self, x: mx.array, offset: int, dtype, qp=None):
         """``_queries(x, offset).astype(dtype)`` with the norm, rope and
         cast in one kernel, or None where the kernel does not apply (as
         ``_fused_finish``)."""
@@ -2423,8 +2789,12 @@ class QSAIndexer(nn.Module):
                 or D % 4 or self.rotary_dims % 2 or self.rotary_dims > D
                 or (kern := _norm_rope()) is None):
             return None
-        q = _indexer_proj(self.q_proj, x)
+        q = _indexer_proj(self.q_proj, x) if qp is None else qp
         t = mx.float32 if mx.float32 in (q.dtype, w.dtype) else q.dtype
+        wc = getattr(self, "_query_w", None)
+        if wc is None or wc[0] is not w or wc[1] != t:
+            # the cast once per weight, not once per row and layer
+            wc = self._query_w = (w, t, w.astype(t))
         fp = getattr(self, "_query_fp", None)
         if fp is None:
             fp = mx.array([self.q_norm.eps, 1.0, _log2f(self.rope_theta), 1.0],
@@ -2432,7 +2802,7 @@ class QSAIndexer(nn.Module):
             self._query_fp = fp
         tg = 32 * (((D + 3) // 4 + 31) // 32)
         return kern(
-            inputs=[q, w.astype(t), mx.array([L, offset], dtype=mx.int32), fp],
+            inputs=[q, wc[2], mx.array([L, offset], dtype=mx.int32), fp],
             template=[("T_IN", q.dtype), ("T", t), ("T_OUT", dtype),
                       ("D", D), ("DIMS", self.rotary_dims), ("R", 1),
                       ("NH", H)],
@@ -2457,29 +2827,36 @@ class QSAIndexer(nn.Module):
         return _apply_rope_cos_sin(pooled[:, None], cos, sin,
                                    self.rotary_dims)[:, 0]
 
-    def _queries(self, x: mx.array, offset: int, cos, sin) -> mx.array:
-        """Normed, roped indexer queries ``[B, H, L, D]``."""
+    def _queries(self, x: mx.array, offset: int, cos, sin,
+                 qp=None) -> mx.array:
+        """Normed, roped indexer queries ``[B, H, L, D]``. ``qp``: the
+        query projection of ``x``, when computed already."""
         B, L, _ = x.shape
-        q = _indexer_proj(self.q_proj, x).reshape(B, L, self.n_heads,
-                                                  self.head_dim)
+        q = _indexer_proj(self.q_proj, x) if qp is None else qp
+        q = q.reshape(B, L, self.n_heads, self.head_dim)
         q = self.q_norm(q).transpose(0, 2, 1, 3)
         if cos is not None:
             return _apply_rope_cos_sin(q, cos, sin, self.rotary_dims)
         return self._rope(q, offset)
 
     def scores(self, x: mx.array, blocks: mx.array, offset: int,
-               cos=None, sin=None) -> mx.array:
+               cos=None, sin=None, qp=None) -> mx.array:
         """``[B, L, n_blocks]`` f32 block scores for the queries in ``x``."""
-        q = self._queries(x, offset, cos, sin)
-        s = q.astype(mx.float32) @ blocks.astype(mx.float32)[:, None].transpose(0, 1, 3, 2)
+        s = self._head_scores(x, blocks, offset, cos, sin, qp)
         s = mx.maximum(s, 0).sum(axis=1)
         return s * (1.0 / math.sqrt(self.head_dim))
 
+    def _head_scores(self, x, blocks, offset, cos, sin, qp):
+        """``[B, heads, L, n_blocks]`` f32: each head's query dot block."""
+        q = self._queries(x, offset, cos, sin, qp)
+        return q.astype(mx.float32) @ blocks.astype(mx.float32)[:, None].transpose(0, 1, 3, 2)
+
     def select(self, x: mx.array, ik_all: mx.array, cache, offset: int,
                cos=None, sin=None, pos_all=None, selector=None,
-               key_len=None):
+               key_len=None, qp=None):
         """Top-k complete blocks per query, or None when every query is
-        still dense. Returns ``(blocks [B, L, topk], complete_counts [L])``."""
+        still dense. Returns ``(blocks [B, L, topk], complete_counts [L])``.
+        ``qp``: the query projection of ``x``, when computed already."""
         B, L, _ = x.shape
         if key_len is None:
             key_len = ik_all.shape[1]
@@ -2506,8 +2883,7 @@ class QSAIndexer(nn.Module):
             t0 = _prof_mark("a.blocks", self._li,
                             [blocks] if btail is None else [blocks, btail],
                             time.perf_counter())
-        query_ends = offset + mx.arange(L) + 1
-        complete = query_ends // r
+        complete = _complete_blocks(offset, L, r)
         k = self.block_topk
         topk = _kq_topk()
         half = (mx.float16, mx.bfloat16)
@@ -2529,9 +2905,10 @@ class QSAIndexer(nn.Module):
             # build that takes 8 queries and the block key tail scores the
             # whole block in one call; an older one takes 4 queries a call
             # and one key segment.
-            q = self._fused_queries(x, offset, sdt) if cos is None else None
+            q = (self._fused_queries(x, offset, sdt, qp) if cos is None
+                 else None)
             if q is None:
-                q = self._queries(x, offset, cos, sin).astype(sdt)
+                q = self._queries(x, offset, cos, sin, qp).astype(sdt)
             blocks = blocks.astype(sdt)
             if btail is not None:
                 btail = btail.astype(sdt)
@@ -2565,7 +2942,16 @@ class QSAIndexer(nn.Module):
             return sel, complete
         if btail is not None:
             blocks = mx.concatenate([blocks, btail], axis=1)
-        s = self.scores(x, blocks, offset, cos=cos, sin=sin)
+        if kq_ok and not (self.training and cache is None):
+            # The ops after the head matmul in one kernel, their bits.
+            from .indexer_jit import score_tail
+            s16 = score_tail(
+                self._head_scores(x, blocks, offset, cos, sin, qp), complete,
+                1.0 / math.sqrt(self.head_dim), x.dtype)
+            if s16 is not None:
+                sel = topk(s16[:, None], k, True)[:, 0]
+                return mx.stop_gradient(sel.astype(mx.int64)), complete
+        s = self.scores(x, blocks, offset, cos=cos, sin=sin, qp=qp)
         valid = mx.arange(n_blocks)[None, None, :] < complete[None, :, None]
         s = mx.where(valid, s, -mx.inf)
         if kq_ok:
@@ -2579,6 +2965,83 @@ class QSAIndexer(nn.Module):
         else:
             sel = mx.argpartition(s, kth=-k, axis=-1)[..., -k:]
         return sel, complete
+
+
+def _rows_cache_dtypes(rows, k, v, ik):
+    """k, v and ik in the dtypes the row caches store them in, when every
+    row holds the same ones: one cast for the batch in place of one a row
+    at the append (a narrowing either way)."""
+    def held(name):
+        dts = {getattr(r, name).dtype if getattr(r, name, None) is not None
+               else None for r in rows}
+        return dts.pop() if len(dts) == 1 else None
+    kd, vd, idt = held("_kb"), held("_vb"), held("_ib")
+    if kd is not None and k.dtype != kd:
+        k = k.astype(kd)
+    if vd is not None and v.dtype != vd:
+        v = v.astype(vd)
+    if ik is not None and idt is not None and ik.dtype != idt:
+        ik = ik.astype(idt)
+    return k, v, ik
+
+
+def _complete_blocks(offset, L: int, r: int) -> mx.array:
+    """``(offset + arange(L) + 1) // r``, the complete blocks of each query:
+    from the host when ``offset`` is an int (an integer floor division on
+    the device is six launches)."""
+    if isinstance(offset, int):
+        return mx.array([(offset + i + 1) // r for i in range(L)],
+                        dtype=mx.int32)
+    return (offset + mx.arange(L) + 1) // r
+
+
+_GATHER_BIAS: dict = {}
+
+
+@mx.compile
+def _gather_rows_cat(sel, tail, members):
+    """Block members of ``sel`` (``members`` holds ``0..r-1``) then the tail
+    rows, one index row a query."""
+    B, L, k = sel.shape
+    m = (sel[..., None] * members.shape[0] + members).reshape(B, L, -1)
+    return mx.concatenate([m, tail.astype(m.dtype)], axis=-1)
+
+
+def _gather_tail_host(offset: int, L: int, r: int) -> mx.array:
+    """Each query's tail block rows ``[L, r]``, clamped to its last row."""
+    return mx.array([[min((offset + i + 1) // r * r + j, offset + i)
+                      for j in range(r)] for i in range(L)], dtype=mx.int32)
+
+
+def _gather_rows_host(sel, offset: int, L: int, r: int, topk: int,
+                      tail=None):
+    """``_gathered_attention``'s row index and key mask at a host offset:
+    the selected blocks' members, then each query's tail block clamped to
+    its last row, with the tail rows past the query masked. The same
+    integers as the device chain. With ``tail`` given (from
+    ``_gather_tail_host``) the index is not built: ``(None, mask)``."""
+    B = sel.shape[0]
+    key = (B, L, (offset + 1) % r, r, topk)
+    hit = _GATHER_BIAS.get(key)
+    if hit is None:
+        ok = [[j < (offset + i + 1) % r for j in range(r)] for i in range(L)]
+        tail_ok = mx.broadcast_to(mx.array(ok)[None], (B, L, r))
+        bias = mx.concatenate(
+            [mx.ones((B, L, topk * r), dtype=mx.bool_), tail_ok], axis=-1)
+        mx.eval(bias)
+        members = mx.arange(r, dtype=mx.int32)
+        mx.eval(members)
+        hit = (bias, members)
+        if len(_GATHER_BIAS) > 64:
+            _GATHER_BIAS.clear()
+        _GATHER_BIAS[key] = hit
+    bias, members = hit
+    if tail is not None:
+        return None, bias
+    tail = _gather_tail_host(offset, L, r)
+    idx = _gather_rows_cat(sel, mx.broadcast_to(tail[None], (B, L, r)),
+                           members)
+    return idx, bias
 
 
 def _qsa_token_mask(sel, complete, offset, L, key_len, ratio, topk):
@@ -2636,25 +3099,52 @@ class Attention(nn.Module):
                             base=self.rope_theta, scale=1.0, offset=offset)
 
     def _gathered_attention(self, q, k, v, sel, complete, offset, L,
-                            gather=None):
+                            gather=None, gather_sel=None, attend_sel=None):
         """Decode / verify: gather the selected keys per query and run one
         ``B * L``-batched qL=1 sdpa over ``topk * r + r`` keys. ``gather``
-        reads the rows from a segmented cache in place of ``k`` and ``v``."""
+        reads the rows from a segmented cache in place of ``k`` and ``v``;
+        ``gather_sel`` reads them making the row index itself;
+        ``attend_sel`` attends over them where they sit, with no copy."""
         B, H, _, D = q.shape
         Hkv = self.num_key_value_heads
         r, topk = self.ratio, self.indexer.block_topk
-        members = (sel[..., None] * r + mx.arange(r)).reshape(B, L, topk * r)
-        tail_start = (complete * r)[None, :, None]
-        tail = mx.broadcast_to(
-            tail_start + mx.arange(r)[None, None, :], (B, L, r))
-        query_ends = (offset + mx.arange(L) + 1)[None, :, None]
-        tail_ok = tail < query_ends
-        idx = mx.concatenate([members, mx.minimum(tail, query_ends - 1)], axis=-1)
+        got = None
+        if (gather_sel is not None and isinstance(offset, int)
+                and sel.shape[1:] == (L, topk)):
+            tail = _gather_tail_host(offset, L, r)
+            if attend_sel is not None:
+                _, bias = _gather_rows_host(sel, offset, L, r, topk, tail)
+                out = attend_sel(
+                    q.transpose(0, 2, 1, 3).reshape(B * L, H, 1, D),
+                    sel, tail, bias, self.scale)
+                if out is not None:
+                    return out.reshape(B, L, H, D).transpose(0, 2, 1, 3)
+            got = gather_sel(sel, tail, q.dtype)
+        if got is not None:
+            _, bias = _gather_rows_host(sel, offset, L, r, topk, tail)
+            idx = bias
+        elif isinstance(offset, int):
+            # The tail rows and the mask follow from the host offset.
+            idx, bias = _gather_rows_host(sel, offset, L, r, topk)
+        else:
+            members = (sel[..., None] * r + mx.arange(r)).reshape(
+                B, L, topk * r)
+            tail_start = (complete * r)[None, :, None]
+            tail = mx.broadcast_to(
+                tail_start + mx.arange(r)[None, None, :], (B, L, r))
+            query_ends = (offset + mx.arange(L) + 1)[None, :, None]
+            tail_ok = tail < query_ends
+            idx = mx.concatenate(
+                [members, mx.minimum(tail, query_ends - 1)], axis=-1)
+            bias = mx.concatenate(
+                [mx.ones((B, L, topk * r), dtype=mx.bool_), tail_ok], axis=-1)
         W = idx.shape[-1]
-        bias = mx.concatenate(
-            [mx.ones((B, L, topk * r), dtype=mx.bool_), tail_ok], axis=-1)
-        if gather is not None:
-            k_sel, v_sel = gather(idx.reshape(B, L * W).astype(mx.int32))
+        if got is not None:
+            k_sel, v_sel = got
+        elif gather is not None:
+            # In the query's dtype: sdpa would widen a 16-bit copy.
+            k_sel, v_sel = gather(idx.reshape(B, L * W).astype(mx.int32),
+                                  q.dtype)
         else:
             flat = mx.broadcast_to(
                 idx.reshape(B, 1, L * W, 1), (B, Hkv, L * W, 1))
@@ -2749,6 +3239,22 @@ class Attention(nn.Module):
                 mx.array(1 << qi, dtype=mx.uint16), axis=1)
         return bs(q, k, v, self.scale, pages, pm, counts, offset)
 
+    def _split_causal(self, offset, L) -> int:
+        """The queries of a window at ``offset`` that are still causal:
+        those with at most block_topk complete blocks."""
+        return min(L, max(0, self.ratio * (self.indexer.block_topk + 1)
+                          - 1 - offset))
+
+    def _split_rows_ok(self, q, k, v, offset, L) -> bool:
+        """Whether a window that spans the causal to sparse boundary
+        splits there with the paged-rows kernel on its sparse queries
+        (``_split_regime_prefill``). ``GMLX_Q4_QSA_SPLIT_ROWS=0`` keeps
+        the dense token mask where the block-sparse kernel does not take
+        the layer's head grouping."""
+        n = L - self._split_causal(offset, L)
+        return (n > 16 and _qsa_split_rows()
+                and self._rows_kernel(q, k, v, None, False, n) is not None)
+
     def _split_regime_prefill(self, q, k, v, sel, complete, offset, L,
                               key_len, bs):
         """Mixed prefill window spanning the causal/sparse boundary
@@ -2757,11 +3263,12 @@ class Attention(nn.Module):
         each span its native path -- flash-causal SDPA for the causal
         prefix, the L<=8 gathered path for the (at most ratio-1) ragged
         queries up to the next 4-aligned window, and the block-sparse FA
-        kernel for the aligned sparse tail. Replaces the dense-masked SDPA
-        fallback that materialized an [L, key_len] token mask for the
-        whole window."""
-        r, topk = self.ratio, self.indexer.block_topk
-        c = min(L, max(0, r * (topk + 1) - 1 - offset))
+        kernel for the aligned sparse tail. Where the paged-rows kernel
+        serves the sparse queries it takes them all, at any alignment.
+        Replaces the dense-masked SDPA fallback that materialized an
+        [L, key_len] token mask for the whole window."""
+        r = self.ratio
+        c = self._split_causal(offset, L)
         s = min(L, -(-c // r) * r)
         outs = []
         if c > 0:
@@ -2794,7 +3301,8 @@ class Attention(nn.Module):
         if paged is None or L != 1:
             return self._gathered_attention(
                 q, None, None, sel, complete, offset, L,
-                gather=cache.gather_kv)
+                gather=cache.gather_kv, gather_sel=cache.gather_kv_sel,
+                attend_sel=cache.attend_sel)
         B = q.shape[0]
         r = self.ratio
         rows = (sel[:, 0, :, None] * r + mx.arange(r)).reshape(B, -1)
@@ -2877,6 +3385,20 @@ class Attention(nn.Module):
             raise ValueError(
                 f"BatchQSAKVCache holds {len(rows)} rows for a batch of "
                 f"{x.shape[0]}")
+        roped = False
+        if (positions is None and self._rope_scaled is None
+                and all(isinstance(r.offset, int) for r in rows)):
+            # One rope and one cast for every row: the same values the
+            # row loop computes (a per-row offset rope is bit for bit the
+            # single-row one).
+            offs = mx.array([r.offset for r in rows], dtype=mx.int32)
+            q, k = self._rope(q, offs), self._rope(k, offs)
+            roped = True
+            k, v, ik = _rows_cache_dtypes(rows, k, v, ik)
+        # One indexer query projection for every row, bit for bit the
+        # row's own.
+        iq = (_indexer_proj_rows(self.indexer.q_proj, x)
+              if "indexer" in self else None)
         outs = []
         for i, row in enumerate(rows):
             s = slice(i, i + 1)
@@ -2884,13 +3406,16 @@ class Attention(nn.Module):
             outs.append(self._attend(
                 xi, q[s], k[s], v[s], None if ik is None else ik[s],
                 create_attention_mask(xi, row), row,
-                None if positions is None else positions[:, s]))
+                None if positions is None else positions[:, s],
+                roped=roped, iq=None if iq is None else iq[s]))
         return outs[0] if len(outs) == 1 else mx.concatenate(outs, axis=0)
 
-    def _attend(self, x, q, k, v, ik, mask, cache, positions) -> mx.array:
+    def _attend(self, x, q, k, v, ik, mask, cache, positions,
+                roped=False, iq=None) -> mx.array:
         """Rope, the cache append, the block selection and the attention
         core over one cache: ``[B, H, L, D]``. ``x`` is the layer input the
-        indexer queries project from."""
+        indexer queries project from. ``roped``: q and k come roped.
+        ``iq``: the indexer query projection of ``x``, when computed."""
         B, L, _ = x.shape
         H, Hkv, D = self.num_attention_heads, self.num_key_value_heads, self.head_dim
         offset = cache.offset if cache is not None else 0
@@ -2901,9 +3426,15 @@ class Attention(nn.Module):
                                       self._rope_scaled)
             q = _apply_rope_cos_sin(q, cos, sin, self.rotary_dims)
             k = _apply_rope_cos_sin(k, cos, sin, self.rotary_dims)
-        else:
+        elif not roped:
             q = self._rope(q, offset)
             k = self._rope(k, offset)
+        if (L <= 16 and q.dtype == mx.float32 and _attn_q16()
+                and (kb := getattr(cache, "_kb", None)) is not None
+                and kb.dtype in (mx.bfloat16, mx.float16)):
+            # The cache holds K and V in 16 bits; a 16-bit query takes the
+            # paged kernels.
+            q = q.astype(kb.dtype)
 
         prof = _subprof_on(L)
         if prof:
@@ -2923,7 +3454,7 @@ class Attention(nn.Module):
                 selection = self.indexer.select(
                     x, None, cache, offset, cos=cos, sin=sin,
                     pos_all=cache.pos, selector=self._mrope_selector,
-                    key_len=cache.offset)
+                    key_len=cache.offset, qp=iq)
                 if not seg:
                     k, v = cache.kv_full()
             elif cache is not None:
@@ -2938,10 +3469,18 @@ class Attention(nn.Module):
             k, v = cache.update_and_fetch(k, v)
 
         if selection is None:
-            if seg:
-                k, v = cache.kv_full()
-            out = scaled_dot_product_attention(
-                q, k, v, cache=cache, scale=self.scale, mask=mask)
+            out = None
+            if (mask is None and q.dtype == mx.float32
+                    and (attend := getattr(cache, "attend_all",
+                                           None)) is not None):
+                # A decode row below the sparse boundary: every cache row,
+                # read in place. A wider block has a mask.
+                out = attend(q, self.scale)
+            if out is None:
+                if seg:
+                    k, v = cache.kv_full()
+                out = scaled_dot_product_attention(
+                    q, k, v, cache=cache, scale=self.scale, mask=mask)
         else:
             sel, complete = selection
             key_len = cache.offset if seg else k.shape[2]
@@ -3009,6 +3548,13 @@ class Attention(nn.Module):
                     q[..., Lh:, :], k, v, sel[:, Lh:], complete[Lh:],
                     offset + Lh, L - Lh)
                 out = mx.concatenate([head, tail], axis=2)
+            elif (kern and B == 1 and not all_sparse and L > 8
+                  and not isinstance(mask, mx.array)
+                  and self._split_rows_ok(q, k, v, offset, L)):
+                # A head grouping the block-sparse kernel does not take, on
+                # the paged-rows kernel.
+                out = self._split_regime_prefill(q, k, v, sel, complete,
+                                                 offset, L, key_len, None)
             else:
                 qsa = _qsa_token_mask(sel, complete, offset, L, key_len,
                                       self.ratio, self.indexer.block_topk)
@@ -3034,6 +3580,23 @@ class Attention(nn.Module):
 # MoE (qwen3-next shape: router + SwitchGLU + sigmoid-gated shared expert)
 
 
+# A step of 1 to 4 rows is faster with the shared expert's activation and
+# product as one compiled op; 8 rows read the same and a prefill slower.
+_SILU_MUL_ROWS = 4
+
+
+@functools.partial(mx.compile, shapeless=True)
+def _silu_mul(g, u):
+    """``nn.silu(g) * u`` as one compiled op."""
+    return (g * mx.sigmoid(g)) * u
+
+
+@functools.lru_cache(maxsize=None)
+def _silu_mul_lever() -> bool:
+    from gmlx.envflags import env_bool
+    return env_bool("GMLX_Q4_SILU_MUL", True)
+
+
 class MLP(nn.Module):
     def __init__(self, dim, hidden_dim):
         super().__init__()
@@ -3047,7 +3610,182 @@ class MLP(nn.Module):
         gu = kquant_multi_or((self.gate_proj, self.up_proj), x,
                              lambda left: [lin(x) for lin in left], prefill=True)
         g, u = gu if gu is not None else (self.gate_proj(x), self.up_proj(x))
+        if (g.size // g.shape[-1] <= _SILU_MUL_ROWS and not self.training
+                and _silu_mul_lever()):
+            return self.down_proj(_silu_mul(g, u))
         return self.down_proj(nn.silu(g) * u)
+
+
+# A plain block on half-float expert stacks at up to _PLAIN_MOE_KERN_ROWS
+# rows, as two dispatches behind the kq router: the gate and up matvecs of
+# every routed slot and of the shared expert with the SiLU product, then
+# the down matvecs with the score mix. Float32 sums, one round at each
+# write. The stock ops run the block as five gathers and matmuls and a
+# dozen small ops a layer.
+_PLAIN_MOE_GLU_SRC = r"""
+    const int K = int(x_shape[1]);
+    const int N = int(gw_shape[1]);
+    const int k = int(inds_shape[1]);
+    const int lane = int(thread_index_in_simdgroup);
+    const int n = int(threadgroup_position_in_grid.x);
+    const int s = int(threadgroup_position_in_grid.y);
+    const int t = int(threadgroup_position_in_grid.z);
+    const device WT* gp;
+    const device WT* up;
+    if (s < k) {
+        const size_t e = (size_t)inds[t * k + s];
+        gp = gw + (e * N + n) * K;
+        up = uw + (e * N + n) * K;
+    } else {
+        gp = sgw + (size_t)n * K;
+        up = suw + (size_t)n * K;
+    }
+    gp += 4 * lane;
+    up += 4 * lane;
+    const device XT* xb = x + (size_t)t * K + 4 * lane;
+    float g = 0.0f, u = 0.0f;
+    const int iters = K / 128;
+    for (int i = 0; i < iters; ++i) {
+        const float4 xv = float4(*(const device vec<XT, 4>*)(xb + 128 * i));
+        const float4 a = float4(*(const device vec<WT, 4>*)(gp + 128 * i));
+        const float4 b = float4(*(const device vec<WT, 4>*)(up + 128 * i));
+        g += dot(a, xv);
+        u += dot(b, xv);
+    }
+    for (ushort sn = 16; sn >= 1; sn >>= 1) {
+        g += simd_shuffle_down(g, sn);
+        u += simd_shuffle_down(u, sn);
+    }
+    if (lane == 0)
+        h[((size_t)t * (k + 1) + s) * N + n] =
+            HT((g / (1.0f + exp(-g))) * u);
+"""
+_PLAIN_MOE_DOWN_SRC = r"""
+    const int N = int(h_shape[2]);
+    const int S = int(h_shape[1]);
+    const int k = S - 1;
+    const int D = int(dw_shape[1]);
+    const int lane = int(thread_index_in_simdgroup);
+    const int d = int(threadgroup_position_in_grid.x);
+    const int t = int(threadgroup_position_in_grid.y);
+    const int iters = N / 128;
+    float acc = 0.0f;
+    for (int s = 0; s < S; ++s) {
+        const device WT* wp = (s < k)
+            ? dw + ((size_t)inds[t * k + s] * D + d) * N
+            : sdw + (size_t)d * N;
+        wp += 4 * lane;
+        const device HT* hp = h + ((size_t)t * S + s) * N + 4 * lane;
+        float r = 0.0f;
+        for (int i = 0; i < iters; ++i) {
+            const float4 hv = float4(*(const device vec<HT, 4>*)(hp + 128 * i));
+            const float4 wv = float4(*(const device vec<WT, 4>*)(wp + 128 * i));
+            r += dot(wv, hv);
+        }
+        acc += scores[t * S + s] * r;
+    }
+    for (ushort sn = 16; sn >= 1; sn >>= 1)
+        acc += simd_shuffle_down(acc, sn);
+    if (lane == 0) y[(size_t)t * D + d] = HT(acc);
+"""
+# Rows the kernels take (0 keeps the stock ops).
+_PLAIN_MOE_KERN_ROWS = max(0, env_int("GMLX_Q4_PLAIN_MOE_KERN_ROWS", 16))
+_HALF = (mx.bfloat16, mx.float16)
+
+
+@functools.lru_cache(maxsize=None)
+def _plain_moe_kernels():
+    return (
+        mx.fast.metal_kernel(
+            name="gmlx_q4_plain_moe_glu",
+            input_names=["x", "gw", "uw", "sgw", "suw", "inds"],
+            output_names=["h"], source=_PLAIN_MOE_GLU_SRC),
+        mx.fast.metal_kernel(
+            name="gmlx_q4_plain_moe_down",
+            input_names=["h", "dw", "sdw", "inds", "scores"],
+            output_names=["y"], source=_PLAIN_MOE_DOWN_SRC))
+
+
+def _plain_moe_plan(block, mods):
+    """(expert weights, router rows) when the kernels read the block:
+    plain half-float stacks and a shared expert of one dtype and width, no
+    biases, whole 128-input steps, a float32 router. Else False."""
+    stacks, shared = mods[:3], mods[3:6]
+    # A container whose forward is not the stock one (an expert LoRA)
+    # owns what its stacks read. Expert streaming's wraps the stock one
+    # and says per call whether it hands the call on (_plain_moe_kern).
+    cls = type(block.switch_mlp)
+    if (vars(cls).get("_kq_offload_base") or cls).__call__ \
+            is not SwitchGLU.__call__:
+        return False
+    if not all(type(p) is SwitchLinear and "bias" not in p for p in stacks):
+        return False
+    if not all(type(p) in (nn.Linear, _F32RowLinear) and "bias" not in p
+               for p in shared):
+        return False
+    if type(block.switch_mlp.activation).__name__ != "SwiGLU":
+        return False
+    ws = [p.weight for p in mods[:6]]
+    dt = ws[0].dtype
+    if dt not in _HALF or any(w.dtype != dt for w in ws):
+        return False
+    if ws[0].ndim != 3:
+        return False
+    E, N, K = ws[0].shape
+    if (ws[1].shape != (E, N, K) or ws[2].shape != (E, K, N)
+            or ws[3].shape != (N, K) or ws[4].shape != (N, K)
+            or ws[5].shape != (K, N) or K % 128 or N % 128):
+        return False
+    from gmlx.load import modules as _lm
+    rc = _lm._build_router_cat(block)
+    if rc is False or rc.dtype != mx.float32 or rc.shape[1] != K:
+        return False
+    return ws, rc
+
+
+def _plain_moe_kern(block, x: mx.array):
+    """The block's output for ``x`` through the kernels, or None where the
+    stock ops run."""
+    K = x.shape[-1]
+    T = x.size // K
+    if (block.training or not 1 <= T <= _PLAIN_MOE_KERN_ROWS
+            or x.dtype not in _HALF
+            or mx.default_device().type != mx.DeviceType.gpu):
+        return None
+    sw, se = block.switch_mlp, block.shared_expert
+    mods = (sw.gate_proj, sw.up_proj, sw.down_proj, se.gate_proj,
+            se.up_proj, se.down_proj, block.gate, block.shared_expert_gate)
+    if not all("weight" in m for m in mods):  # a LoRA wrapper has none
+        return None
+    if (vars(type(sw)).get("_kq_offload_base") is not None
+            and not sw._kq_plain_call(T)):
+        return None  # streamed experts: the container stages the call
+    from gmlx.load import modules as _lm
+    # Keyed by what the plan reads: a load, a wrapper, a class swap or a
+    # bias plans again.
+    key = (tuple(m.weight for m in mods) + tuple(type(m) for m in mods)
+           + tuple("bias" in m for m in mods[:6])
+           + (type(sw.activation), type(sw)))
+    got = _lm._kq_cached(block, "_plain_kern", key,
+                         lambda: _plain_moe_plan(block, mods))
+    if got is False or got[1].shape[1] != K:
+        return None
+    (gw, uw, dw, sgw, suw, sdw), rc = got
+    import mlx_kquant as _kq
+    xf = x.reshape(T, K)
+    inds, scores = _lm._router_topk(
+        _kq, xf, rc, block.top_k, block.norm_topk_prob, mm=True)
+    N = gw.shape[1]
+    S = block.top_k + 1
+    glu, down = _plain_moe_kernels()
+    tpl = [("XT", x.dtype), ("WT", gw.dtype), ("HT", x.dtype)]
+    h = glu(inputs=[xf, gw, uw, sgw, suw, inds], template=tpl,
+            grid=(32 * N, S, T), threadgroup=(32, 1, 1),
+            output_shapes=[(T, S, N)], output_dtypes=[x.dtype])[0]
+    y = down(inputs=[h, dw, sdw, inds, scores], template=tpl,
+             grid=(32 * K, T, 1), threadgroup=(32, 1, 1),
+             output_shapes=[(T, K)], output_dtypes=[x.dtype])[0]
+    return y.reshape(*x.shape[:-1], K)
 
 
 class SparseMoeBlock(nn.Module):
@@ -3067,10 +3805,43 @@ class SparseMoeBlock(nn.Module):
         self.top_k = args.num_experts_per_tok
         self.gate = nn.Linear(dim, self.num_experts, bias=False)
         self.switch_mlp = SwitchGLU(dim, args.moe_intermediate_size, self.num_experts)
+        # Every row count the fused block runs stays on the fused gathers:
+        # at the default 64 pairs, 8 decode rows of top 8 sort by expert.
+        self.switch_mlp._kq_fused_pairs = env_int(
+            "GMLX_Q4_FUSED_PAIRS", self.kq_block_rows * self.top_k + 1)
         self.shared_expert = MLP(dim, args.shared_expert_intermediate_size)
         self.shared_expert_gate = nn.Linear(dim, 1, bias=False)
 
+    def _plain_f32_act(self):
+        """bfloat16 on plain bfloat16 expert stacks on the GPU, else None:
+        their gathers run a float32 row many times slower than a bfloat16
+        one. The CPU gathers take float32 only: a CPU default device
+        reads the row as it is, and expert streaming casts in its own
+        calls on the CPU stream."""
+        if mx.default_device().type != mx.DeviceType.gpu:
+            return None
+        sw = self.switch_mlp
+        if all(type(p) is SwitchLinear and p.weight.dtype == mx.bfloat16
+               for p in (sw.gate_proj, sw.up_proj, sw.down_proj)):
+            return mx.bfloat16
+        return None
+
+    @property
+    def kq_f32_act(self):
+        """The dtype the block computes a float32 input in, or None where
+        it reads the row as it is. A mixer may hand the block that row
+        (_mixed_row_readers_cast)."""
+        return self._plain_f32_act()
+
     def __call__(self, x: mx.array) -> mx.array:
+        if x.dtype == mx.float32:  # the hyper-connection streams' dtype
+            act = self._plain_f32_act()
+            if act is not None:
+                x = x.astype(act)
+        if _PLAIN_MOE_KERN_ROWS:
+            y = _plain_moe_kern(self, x)
+            if y is not None:
+                return y
         gates = self.gate(x)
         gates = mx.softmax(gates, axis=-1, precise=True)
         k = self.top_k
@@ -3087,6 +3858,11 @@ class SparseMoeBlock(nn.Module):
             # A full expert store's wide form mixes in its last kernel.
             from gmlx.load import expert_store
             y = expert_store.wide_glu_mixed(self.switch_mlp, x, inds, scores)
+        if y is None:
+            # A sorted prefill mixes in the kernel that unsorts it.
+            mixed = getattr(self.switch_mlp, "kq_prefill_mixed", None)
+            if mixed is not None:
+                y = mixed(x, inds, scores)
         if y is None:
             y = self.switch_mlp(x, inds)
             y = (y * scores[..., None]).sum(axis=-2)
@@ -3303,13 +4079,30 @@ class PLEEmbedding(nn.Module):
         rows = mx.concatenate(blocks, axis=-1)[:, -T:]
         return rows.astype(mx.int32)
 
-    def __call__(self, input_ids: mx.array, cache, table, prev=None) -> mx.array:
+    def __call__(self, input_ids: mx.array, cache, table, prev=None,
+                 ahead: bool = False) -> mx.array:
         """``table`` is the model-level row table (``model.ple_embed``); it is
         passed in rather than owned so the 320M-row weight has one parameter
-        path independent of which layer hosts the PLE block."""
+        path independent of which layer hosts the PLE block. ``ahead``
+        submits the row read of a streamed table (``reads_ahead``)."""
         rows = self.row_ids(input_ids, cache, prev=prev)
-        emb = table(rows)
+        if ahead and self.reads_ahead(table):
+            # The read waits for the tokens and the GPU for the read.
+            # Submitted here, alone, it starts when the tokens exist and
+            # runs beside the layers below this block. Evaluated with the
+            # rows' first reader, the wait can sit ahead of those layers.
+            got = table.kq_gather_rows(rows)
+            mx.async_eval(got)
+            emb = table.kq_decode_rows(got)
+        else:
+            emb = table(rows)
         return emb.reshape(*emb.shape[:-2], -1)
+
+    @staticmethod
+    def reads_ahead(table) -> bool:
+        """Whether the table reads its rows on a stream of its own, apart
+        from what it does with them (a streamed table)."""
+        return hasattr(table, "kq_gather_rows")
 
 
 _PLE_EARLY = None
@@ -3330,10 +4123,21 @@ def _prefill_pipeline() -> bool:
     return os.environ.get("GMLX_Q4_PREFILL_PIPELINE", "1") != "0"
 
 
+def _last_lazy() -> bool:
+    """Whether a forward of prefill width leaves its last layer to the
+    caller's eval. A prefill chunk that reads only the cache states then
+    never runs what that layer's output alone needs: its attention read,
+    its FFN and the head mix. ``GMLX_Q4_LAST_LAZY=0`` submits it with the
+    others."""
+    return os.environ.get("GMLX_Q4_LAST_LAZY", "1") != "0"
+
+
 def _ple_early() -> bool:
     """Whether a verify submits its table rows as its PLE layer is built,
-    and a prefill forward before its first layer. ``GMLX_Q4_PLE_EARLY=0``
-    leaves them to the submission of the layer that reads them."""
+    a prefill forward before its first layer, and a decode step the row
+    read of a streamed table as its PLE layer is built.
+    ``GMLX_Q4_PLE_EARLY=0`` leaves them to the submission of the layer
+    that reads them."""
     global _PLE_EARLY
     if _PLE_EARLY is None:
         from gmlx.envflags import env_bool
@@ -3687,7 +4491,7 @@ def _fused_gdn_verify(layer, h, c, gdn_sink):
             mixed, mask=None, cache=c, gdn_sink=sink,
             stream_dtype=_gdn_stream(layer, h, mixed)), inject, kern=kern)
         mixed, inject = layer.hc_ffn(out)
-        out = _hc_combine(out, layer.mlp(mixed), inject, kern=kern)
+        out = _mlp_combine(layer, out, mixed, inject, kern=kern)
         gdn_sink.extend(sink)
         e = sink[-1] if len(sink) == 1 else {}
         r, conv, left = e.get("records"), e.get("conv"), getattr(
@@ -4088,7 +4892,7 @@ def _fused_gdn_decode(layer, h, c):
         out = _hc_combine(h, gdn(mixed, mask=None, cache=c), inject,
                           kern=True)
         mixed, inject = layer.hc_ffn(out)
-        out = _hc_combine(out, layer.mlp(mixed), inject, kern=True)
+        out = _mlp_combine(layer, out, mixed, inject, kern=True)
         if getattr(c, "_gdn_replay", None) is not None:
             return out
         want = [out, c[0], c[1]]
@@ -4169,7 +4973,7 @@ def _fused_qsa_verify(layer, h, c, mask, positions):
         out = attn.o_proj(out * mx.sigmoid(gate))
         h = _hc_combine(h, out, inject, kern=True)
         mixed, inj = layer.hc_ffn(h)
-        return _hc_combine(h, layer.mlp(mixed), inj, kern=True)
+        return _mlp_combine(layer, h, mixed, inj, kern=True)
 
     if rec is False:
         table[key] = "plain"
@@ -4296,11 +5100,13 @@ class PLELayer(nn.Module):
         """Read the table rows of the call that follows with these ids and
         this cache, ahead of it. A prefill forward calls this before it
         builds its first layer: a streamed table reads the rows on the
-        table stream, beside the layers ahead of this one."""
+        table stream, beside the layers ahead of this one, and what the
+        block does with them is left to its own submission."""
         prev = self.embedding.prev_history(cache, input_ids.shape[0])
-        emb = self.embedding(input_ids, cache, table, prev=prev)
+        emb = self.embedding(input_ids, cache, table, prev=prev, ahead=True)
         object.__setattr__(self, "_rows_ahead", (input_ids, emb))
-        mx.async_eval(emb)
+        if not self.embedding.reads_ahead(table):
+            mx.async_eval(emb)
 
     def _math(self, h: mx.array, emb: mx.array, state: mx.array):
         """The block from its table rows on, as a function of the stream,
@@ -4343,7 +5149,12 @@ class PLELayer(nn.Module):
             self.embedding.note_history(input_ids, cache, prev)
             emb = kept[1][:, :T]
         else:
-            emb = self.embedding(input_ids, cache, table, prev=prev)
+            # A decode step or a narrow prefill of a streamed table: the
+            # row read goes out as the block is built.
+            emb = self.embedding(
+                input_ids, cache, table, prev=prev,
+                ahead=(gdn_sink is None and cache is not None
+                       and not self.training and _ple_early()))
             if gdn_sink is not None:
                 object.__setattr__(self, "_kept_rows", (prev, emb))
         if gdn_sink is not None:
@@ -4392,6 +5203,191 @@ class PLELayer(nn.Module):
         return h + (gated + conv).reshape(B, T, hc, D)
 
 
+class _F32RowLinear(nn.Linear):
+    """A half-weight projection that reads a float32 row of up to 16 rows
+    without casting its weight: MLX's matmul of a float32 input on a half
+    weight casts the whole weight to float32 on every call. One row takes
+    kq.skinny_matmul, 2 to 16 the M-stationary gemv of the dense heads
+    (each the faster of the two at its rows, both float32 accumulation)."""
+
+    def __call__(self, x: mx.array) -> mx.array:
+        w = self.weight
+        K = x.shape[-1]
+        rows = x.size // K if x.ndim >= 2 else 0
+        if (not self.training and x.dtype == mx.float32 and 1 <= rows <= 16
+                and K % 4 == 0):
+            if rows == 1 and not _row1_gemv():
+                if _row1_mlx_on() and _row1_mlx_fits(w):
+                    return _row1_mlx(x.reshape(1, K), w).reshape(
+                        *x.shape[:-1], w.shape[0])
+                fn = _kq_skinny(x.dtype, w.dtype)
+                if fn is not None:
+                    return fn(x.reshape(1, K), w).reshape(
+                        *x.shape[:-1], w.shape[0])
+            elif (gemv := _gp_head_gemv()) is not None:
+                y = gemv(x.reshape(1, rows, K), w)
+                return y.reshape(*x.shape[:-1], w.shape[0])
+        return super().__call__(x)
+
+
+# One float32 row on a half weight with the sums of MLX's float32 gemv
+# (gemv_float32 at bn 1, sm 1, sn 32, tm 4, tn 4: lane l takes inputs
+# 128 i + 4 l to + 3 in order, then a shuffle-down tree), so the result has
+# the bits of x @ w.astype(float32).T while it reads the half weight. A
+# row's sums do not depend on how rows are spread, so R rows a simdgroup,
+# B simdgroups a threadgroup and U steps of loads issued ahead are free.
+# One row a simdgroup is the fastest in a decode step, where sibling
+# projections share the GPU; U and B move it little.
+_ROW1_MLX_SRC = r"""
+    const int K = int(w_shape[1]);
+    const int N = int(w_shape[0]);
+    const int sg = int(simdgroup_index_in_threadgroup);
+    const int lane = int(thread_index_in_simdgroup);
+    const int row0 = (int(threadgroup_position_in_grid.x) * B + sg) * R;
+    if (row0 >= N) return;
+    float res[R];
+    for (int r = 0; r < R; ++r) res[r] = 0.0f;
+    const int iters = K / 128;
+    const device WT* wb = w + (size_t)row0 * K + 4 * lane;
+    const device float* xb = x + 4 * lane;
+    for (int i0 = 0; i0 < iters; i0 += U) {
+        float4 xv[U];
+        float4 wv[U][R];
+        for (int u = 0; u < U; ++u) {
+            if (i0 + u < iters) {
+                xv[u] = *(const device float4*)(xb + 128 * (i0 + u));
+                for (int r = 0; r < R; ++r)
+                    wv[u][r] = float4(*(const device vec<WT, 4>*)(
+                        wb + (size_t)r * K + 128 * (i0 + u)));
+            }
+        }
+        for (int u = 0; u < U; ++u) {
+            if (i0 + u < iters) {
+                for (int r = 0; r < R; ++r) {
+                    res[r] += wv[u][r][0] * xv[u][0];
+                    res[r] += wv[u][r][1] * xv[u][1];
+                    res[r] += wv[u][r][2] * xv[u][2];
+                    res[r] += wv[u][r][3] * xv[u][3];
+                }
+            }
+        }
+    }
+    for (int r = 0; r < R; ++r)
+        for (ushort sn = 16; sn >= 1; sn >>= 1)
+            res[r] += simd_shuffle_down(res[r], sn);
+    if (lane == 0)
+        for (int r = 0; r < R; ++r) y[row0 + r] = res[r];
+"""
+_ROW1_MLX_R, _ROW1_MLX_U, _ROW1_MLX_B = 1, 2, 4
+
+
+@functools.lru_cache(maxsize=None)
+def _row1_mlx_kernel():
+    return mx.fast.metal_kernel(
+        name="gmlx_q4_row1_mlx_order", input_names=["x", "w"],
+        output_names=["y"], source=_ROW1_MLX_SRC)
+
+
+def _row1_mlx_fits(w) -> bool:
+    """The weights this route takes: whole 128-input steps, N in fours and
+    K under 16 N (from there MLX splits K across simdgroups). The kernel
+    reads any N; a weight off the fours keeps kq.skinny_matmul and its
+    sums."""
+    return (w.ndim == 2 and w.shape[1] % 128 == 0
+            and w.shape[0] % 4 == 0
+            and w.shape[1] < 16 * w.shape[0]
+            and w.dtype in (mx.bfloat16, mx.float16))
+
+
+def _row1_mlx(x, w):
+    """x [1, K] float32, w [N, K] half -> [1, N] float32 with the bits of
+    ``x @ w.astype(mx.float32).T``."""
+    N = w.shape[0]
+    rb = _ROW1_MLX_R * _ROW1_MLX_B
+    return _row1_mlx_kernel()(
+        inputs=[x, w],
+        template=[("WT", w.dtype), ("R", _ROW1_MLX_R), ("U", _ROW1_MLX_U),
+                  ("B", _ROW1_MLX_B)],
+        grid=(32 * ((N + rb - 1) // rb), _ROW1_MLX_B, 1),
+        threadgroup=(32, _ROW1_MLX_B, 1),
+        output_shapes=[(1, N)], output_dtypes=[mx.float32])[0]
+
+
+def _row1_mlx_on() -> bool:
+    """One float32 row takes the MLX-order kernel on the GPU
+    (``GMLX_Q4_ROW1_MLX=0`` keeps kq.skinny_matmul)."""
+    return _row1_mlx_lever() and mx.default_device().type == mx.DeviceType.gpu
+
+
+@functools.lru_cache(maxsize=None)
+def _row1_mlx_lever() -> bool:
+    return env_bool("GMLX_Q4_ROW1_MLX", True)
+
+
+@functools.lru_cache(maxsize=None)
+def _row1_gemv() -> bool:
+    """``GMLX_Q4_ROW1_GEMV=1``: one float32 row takes the head gemv too
+    (other sums than kq.skinny_matmul's)."""
+    return env_bool("GMLX_Q4_ROW1_GEMV", False) and _gp_head_gemv() is not None
+
+
+def _gp_head_gemv():
+    """gdn_patches._f16_head_gemv when its kernel exists, else None."""
+    from gmlx.upstream import gdn_patches as _gp
+    return _gp._f16_head_gemv if _gp._F16_HEAD_GEMV is not None else None
+
+
+# A gated-delta weight cut from these projections keeps them plain:
+# gdn_patches._live_cat reads the cut only while they are nn.Linear.
+_CAT_MEMBERS = (("_gdn_zba_weight", ("in_proj_z", "in_proj_b", "in_proj_a")),
+                ("_gdn_ba_weight", ("in_proj_b", "in_proj_a")))
+
+
+def _f32_row_linears(model, owners=(None,)) -> int:
+    """Swap the bias-free half-weight nn.Linear projections of the decoder
+    layers (the indexer's keep their own route) to _F32RowLinear.
+    ``owners`` adds module types whose projections swap too. Children held
+    under a ``_`` name (a drafter's reference to the target head) and the
+    members of a gated-delta weight cut stay as they are. The half-weight
+    vocabulary head of the backbone's owner swaps too
+    (``GMLX_Q4_F32_HEAD=0`` keeps it). ``GMLX_Q4_F32_SKINNY=0`` keeps
+    nn.Linear."""
+    from gmlx.envflags import env_bool
+    if not env_bool("GMLX_Q4_F32_SKINNY", True):
+        return 0
+    kinds = (DecoderLayer, HyperConnection) + tuple(
+        o for o in owners if o is not None)
+    keep = set()
+    for m in model.modules():
+        for slot, names in _CAT_MEMBERS:
+            if getattr(m, slot, None) is not None:
+                keep.update(id(getattr(m, k, None)) for k in names)
+    n = 0
+    for layer in model.modules():
+        if not isinstance(layer, kinds):
+            continue
+        for path, m in layer.named_modules():
+            parts = path.split(".")
+            if (type(m) is nn.Linear and "bias" not in m
+                    and "indexer" not in parts
+                    and not any(p.startswith("_") for p in parts)
+                    and id(m) not in keep
+                    and m.weight.dtype in (mx.bfloat16, mx.float16)):
+                m.__class__ = _F32RowLinear
+                n += 1
+    # The vocabulary head beside the backbone (the text model and the
+    # vision wrapper's language model) reads the float32 hidden row the
+    # same way on an all-float file.
+    head = (model.get("lm_head")
+            if isinstance(model.get("model"), Qwen4ExpModel) else None)
+    if (type(head) is nn.Linear and "bias" not in head
+            and head.weight.dtype in (mx.bfloat16, mx.float16)
+            and env_bool("GMLX_Q4_F32_HEAD", True)):
+        head.__class__ = _F32RowLinear
+        n += 1
+    return n
+
+
 def prepare_runtime(model) -> dict:
     """Arm the owned kernel routes after the weights are loaded: the fused
     S=1 GDN decode kernel (``GMLX_FUSED_GDN=0`` disables), the
@@ -4423,6 +5419,7 @@ def prepare_runtime(model) -> dict:
             counts["gdn_fused_verify"] += int(fused_verify)
             if fused and cat_ba and _gp._gdn_try_cat_ba(m):
                 counts["gdn_ba_cat"] += 1
+    counts["f32_row_linear"] = _f32_row_linears(model)
     return counts
 
 
@@ -4563,13 +5560,18 @@ class DecoderLayer(nn.Module):
             h = self.ple(h, input_ids, cache, ple_table, mask, gdn_sink=gdn_sink)
             if prof:
                 t0 = _prof_mark("ple", li, h, t0)
-        mixed, inject = self.hc_attn(h)
+        # A decode mixer also writes its float32 row in 16 bits, which the
+        # GDN's k-quant b and a rows would cast it to.
+        x16 = ([] if self.is_linear and h.shape[1] == 1 and not prof
+               and not self.training and _mixed16() else None)
+        mixed, inject = self.hc_attn(h, x16=x16)
         if prof:
             t0 = _prof_mark("hc", li, (mixed, inject), t0)
         if self.is_linear:
             out = self.linear_attn(
                 mixed, mask=mask, cache=cache, gdn_sink=gdn_sink,
-                stream_dtype=_gdn_stream(self, h, mixed))
+                stream_dtype=_gdn_stream(self, h, mixed),
+                x16=x16[0] if x16 else None)
         else:
             out = self.self_attn(mixed, mask=mask, cache=cache,
                                  positions=positions)
@@ -4579,12 +5581,13 @@ class DecoderLayer(nn.Module):
         mixed, inject = self.hc_ffn(h)
         if prof:
             t0 = _prof_mark("hc", li, (h, mixed, inject), t0)
+        if not prof:
+            return _mlp_combine(self, h, mixed, inject,
+                                kern=not self.training)
         out = self.mlp(mixed)
-        if prof:
-            t0 = _prof_mark("ffn", li, out, t0)
+        t0 = _prof_mark("ffn", li, out, t0)
         h = _hc_combine(h, out, inject, kern=not self.training)
-        if prof:
-            _prof_mark("hc", li, h, t0)
+        _prof_mark("hc", li, h, t0)
         return h
 
 
@@ -4652,6 +5655,8 @@ class Qwen4ExpModel(nn.Module):
         table = self.ple_embed if "ple_embed" in self else None
         pipeline = (gdn_sink is None and T >= _PIPELINE_MIN_ROWS
                     and not self.training and _prefill_pipeline())
+        # The layer a pipelined forward does not submit, or -1.
+        lazy = len(self.layers) - 1 if pipeline and _last_lazy() else -1
         if pipeline and _ple_early():
             for layer, c in zip(self.layers, cache):
                 if "ple" in layer:
@@ -4694,7 +5699,7 @@ class Qwen4ExpModel(nn.Module):
                         stream_dtype=_gdn_stream(layer, hp, mixed)),
                         inject, kern=kern)
                     mixed, inject = layer.hc_ffn(out)
-                    out = _hc_combine(out, layer.mlp(mixed), inject,
+                    out = _mlp_combine(layer, out, mixed, inject,
                                       kern=kern)
                 h = out
                 if li in cap_ids:
@@ -4732,7 +5737,7 @@ class Qwen4ExpModel(nn.Module):
                             stream_dtype=_gdn_stream(layer, hp, mixed)),
                             inject, kern=not layer.training)
                         mixed, inject = layer.hc_ffn(out)
-                        out = _hc_combine(out, layer.mlp(mixed), inject,
+                        out = _mlp_combine(layer, out, mixed, inject,
                                           kern=not layer.training)
                 elif (not layer.is_linear and "ple" not in layer
                         and type(c) is QSAKVCache
@@ -4748,7 +5753,7 @@ class Qwen4ExpModel(nn.Module):
             tap = h.mean(axis=2) if li in cap_ids else None
             if tap is not None:
                 cap_sink.append(tap)
-            if pipeline:
+            if pipeline and (li != lazy or tap is not None):
                 # A tap goes with its layer: left lazy, it would hold the
                 # layer's streams to the forward's end.
                 mx.async_eval(*((h,) if tap is None else (h, tap)))

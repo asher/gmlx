@@ -450,6 +450,10 @@ class Qwen4ExpMTPDrafter(QwenMTPDrafter):
         self._streak_cap = draft_streak_cap()
         self._last_round: tuple = ()
         self._round_appended = 0
+        # An accept ahead not yet taken by its accept (accept_ahead), and
+        # whether the seed it left was read from arrays already evaluated.
+        self._ahead = None
+        self._seed_ready = False
         self.accept_lens: list = []
         self.draft_lens: list = []
 
@@ -468,6 +472,24 @@ class Qwen4ExpMTPDrafter(QwenMTPDrafter):
             if hasattr(lm, "_rope_deltas"):
                 self._rope_delta_source = lambda: lm._rope_deltas
         return self
+
+    def prepare_runtime(self) -> int:
+        """Arm the head's decode routes; returns the projections swapped.
+        The head's arithmetic sets only its proposals, which the target
+        verifies, so its mixers write bfloat16 rows for every reader
+        (``_mixed_row_readers_cast``) and its float projections read a
+        float32 row without a float32 copy of their weights.
+        ``GMLX_Q4_MTP_NARROW=0`` keeps float32 rows."""
+        import weakref
+
+        if env_bool("GMLX_Q4_MTP_NARROW", True):
+            for layer in self.layers:
+                layer._rows_narrow = True
+                layer.hc_attn.__dict__["_hcmix_owner"] = (
+                    weakref.ref(layer), "attn")
+                layer.hc_ffn.__dict__["_hcmix_owner"] = (
+                    weakref.ref(layer), "ffn")
+        return q4._f32_row_linears(self, owners=(type(self),))
 
     def make_cache(self, left_padding: Optional[List[int]] = None) -> List[Any]:
         """One QSA cache for one row; for a batch, a BatchQSAKVCache of one
@@ -538,6 +560,8 @@ class Qwen4ExpMTPDrafter(QwenMTPDrafter):
     def reset(self, target_model, left_padding=None):
         self._seed_conf = None
         self._last_round = ()
+        self._ahead = None
+        self._seed_ready = False
         return super().reset(target_model, left_padding)
 
     def _set_seed(self, h_prenorm: mx.array, sampler, greedy: bool) -> None:
@@ -545,20 +569,119 @@ class Qwen4ExpMTPDrafter(QwenMTPDrafter):
         self._seed_token = self._pick(logits, sampler, greedy)
         self._seed_hidden = self._next_hidden(h_prenorm)
         self._seed_conf = self._conf(logits) if self._ladder else None
+        self._seed_ready = False
 
     def draft_eval_state(self) -> list:
         # The seed's confidence shares the seed's graph, so the engine's
         # async eval of the seed covers it and the ladder read waits on
-        # nothing more.
-        state = super().draft_eval_state()
+        # nothing more. A one-row cache gives its arrays as they are: the
+        # state would fold its tail every round, and the fold waits for
+        # the GPU.
+        if self._seed_ready:
+            return []
+        if not self._one_row_caches():
+            state = super().draft_eval_state()
+        else:
+            state = [self._seed_token, self._seed_hidden]
+            for c in self._cache:
+                state.extend(c.lazy_arrays())
         if self._seed_conf is not None:
             state.append(self._seed_conf)
         return state
+
+    # --- accept ahead --------------------------------------------------------
+
+    def _one_row_caches(self) -> bool:
+        return all(type(c) is q4.QSAKVCache for c in self._cache)
+
+    def accept_ahead(self, emit: mx.array, verify_hidden: mx.array,
+                     draft_tokens: mx.array, sampler,
+                     token_dtype: mx.Dtype = mx.int32,
+                     greedy: bool = False) -> None:
+        """The accept forward of a B=1 round over every row of its verify,
+        submitted behind the verify. ``emit`` holds the token the round
+        emits at each row if the walk ends there, not yet read. The head is
+        causal, so its row k is the accept forward of a round that accepts
+        k drafts: accept_verified_tokens keeps the rows through k and takes
+        the seed from row k. The head's logits go out with it, and a greedy
+        round's picks and confidences, which the accept then reads with no
+        step of the GPU's."""
+        del sampler
+        if self._ahead is not None:
+            return
+        rows = int(draft_tokens.shape[1]) + 1
+        if (verify_hidden.ndim != 4 or verify_hidden.shape[0] != 1
+                or verify_hidden.shape[1] != rows or emit.size != rows
+                or not self._one_row_caches()):
+            return
+        if self._round_appended > 0:
+            for cache in self._cache:
+                cache.trim(self._round_appended)
+            self._round_appended = 0
+        h = self._forward(emit.reshape(1, rows).astype(token_dtype),
+                          verify_hidden)
+        logits = self._logits(h)
+        tok = conf = None
+        if greedy:
+            tok = mx.argmax(logits, axis=-1)
+            conf = self._conf(logits) if self._ladder else None
+            out = [h, tok] + ([] if conf is None else [conf])
+            logits = None
+        else:
+            out = [h, logits]
+        for cache in self._cache:
+            out.extend(cache.lazy_arrays())
+        self._ahead = (verify_hidden, draft_tokens, emit, rows, h, logits,
+                       tok, conf)
+        mx.async_eval(*out)
+
+    def accept_ahead_drop(self) -> None:
+        """Take back an accept ahead that no accept followed."""
+        ahead, self._ahead = self._ahead, None
+        if ahead is not None:
+            for cache in self._cache:
+                cache.trim(ahead[3])
+
+    def _accept_from_ahead(self, ahead, verify_hidden, accepted: int,
+                           new_tokens, sampler, token_dtype,
+                           greedy: bool) -> bool:
+        """Keep the rows of an accept ahead this accept asks for; False,
+        with all of its rows taken back, when it ran other rows."""
+        key, drafts, emit, rows, h, logits, tok, conf = ahead
+        k = int(accepted)
+        hit = key is verify_hidden and bool(new_tokens)
+        if hit:
+            # Both were read by the walk.
+            sent, drf = emit.tolist(), drafts.tolist()[0]
+            hit = drf[:k] == sent[:k] and int(new_tokens[-1]) == sent[k]
+        for cache in self._cache:
+            cache.trim(rows - k - 1 if hit else rows)
+        if not hit:
+            return False
+        self._seed_hidden = self._next_hidden(h[:, k:k + 1])
+        if tok is not None:
+            # Evaluated behind the forward: the reads wait for it alone,
+            # and the seed is arrays made here, as a pick leaves them.
+            self._seed_token = mx.array([[tok.tolist()[0][k]]],
+                                        dtype=tok.dtype)
+            self._seed_conf = (None if conf is None else mx.array(
+                [conf.tolist()[k]], dtype=conf.dtype))
+            self._seed_ready = True
+        else:
+            row = logits[:, k:k + 1]
+            self._seed_token = self._pick(row, sampler, greedy)
+            self._seed_conf = self._conf(row) if self._ladder else None
+        return True
 
     def accept_verified_tokens(self, verify_hidden, draft_tokens, accepted,
                                new_tokens, sampler, token_dtype=mx.int32,
                                greedy=False):
         self._last_round = (int(draft_tokens.shape[1]), int(accepted))
+        ahead, self._ahead = self._ahead, None
+        if ahead is not None and self._accept_from_ahead(
+                ahead, verify_hidden, accepted, new_tokens, sampler,
+                token_dtype, greedy):
+            return None
         return super().accept_verified_tokens(
             verify_hidden, draft_tokens, accepted, new_tokens, sampler,
             token_dtype, greedy)
@@ -566,10 +689,11 @@ class Qwen4ExpMTPDrafter(QwenMTPDrafter):
     def _draft_count(self, conf: Optional[mx.array], block_size: int) -> int:
         """Drafts this round, seed included, at most block_size - 1. A
         batch drafts one length for every row, from the rows' mean
-        confidence."""
+        confidence. One row's is read as it is: a mean is a step of the
+        GPU's."""
         n = block_size - 1
         if self._ladder and conf is not None:
-            c = float(conf.mean().item())
+            c = float((conf if conf.size == 1 else conf.mean()).item())
             for step_conf, drafts in self._ladder:
                 if c >= step_conf:
                     n = min(n, drafts)
@@ -587,6 +711,8 @@ class Qwen4ExpMTPDrafter(QwenMTPDrafter):
         the engine's async eval. A batch drafts no more than keeps its
         verify within the row budget (_verify_row_budget), and at least
         one token a row."""
+        self.accept_ahead_drop()
+        ready, self._seed_ready = self._seed_ready, False
         rows = (int(self._seed_token.shape[0])
                 if self._seed_token is not None else 1)
         if rows > 1:
@@ -604,9 +730,11 @@ class Qwen4ExpMTPDrafter(QwenMTPDrafter):
         self._seed_hidden = None
         self._seed_conf = None
         self._round_appended = 0
-        # Wait for the seed (see QwenMTPDrafter.draft_block); the seed's
-        # confidence was evaluated with it.
-        mx.eval(tok, h_prev)
+        if not ready:
+            # Wait for the seed (see QwenMTPDrafter.draft_block); the seed's
+            # confidence was evaluated with it. A seed read from an accept
+            # ahead has nothing left to wait for.
+            mx.eval(tok, h_prev)
         n = self._draft_count(conf, block_size)
         tokens = [tok]
         while len(tokens) < n:
@@ -615,7 +743,7 @@ class Qwen4ExpMTPDrafter(QwenMTPDrafter):
             tok = self._pick(self._logits(h), sampler, greedy)
             h_prev = self._next_hidden(h)
             tokens.append(tok)
-        return mx.concatenate(tokens, axis=1)
+        return tok if len(tokens) == 1 else mx.concatenate(tokens, axis=1)
 
     # --- batched rows ------------------------------------------------------
 
@@ -672,6 +800,7 @@ class Qwen4ExpMTPDrafter(QwenMTPDrafter):
                     token_dtype=mx.int32, greedy=True, seed_kv=None) -> None:
         """Seed new rows on caches of their own and append them to the live
         batch. ``seed_kv``: one row's streamed head KV (_seed_rows)."""
+        self._seed_ready = False
         live = self._batch_cache()
         rows, tok, hid, conf = self._seed_rows(
             prompt_tokens, hidden, first_tokens, sampler, token_dtype, greedy,
@@ -700,6 +829,7 @@ class Qwen4ExpMTPDrafter(QwenMTPDrafter):
         self._batch_cache()
         super().row_context_extend(ctx, sampler, token_dtype, greedy)
         self._seed_conf = None
+        self._seed_ready = False
 
     def accept_verified_tokens_batch(self, verify_hidden, draft_tokens,
                                      accepted, new_tokens, sampler,

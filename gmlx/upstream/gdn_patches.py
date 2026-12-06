@@ -374,7 +374,7 @@ _GDN_FUSED_DECODE_TEMPLATE = r"""
     float g = exp(-exp(A_log[hv_idx]) * sp);
     float beta = 1.0f / (1.0f + exp(-(float)b[b_idx * Hv + hv_idx]));
 
-    auto ci = conv_input + b_idx * K_size * conv_dim;
+/*CI*/
     float qn[n_per_t], kn[n_per_t];
     float qsq = 0.0f, ksq = 0.0f;
     for (int i = 0; i < n_per_t; ++i) {
@@ -383,8 +383,8 @@ _GDN_FUSED_DECODE_TEMPLATE = r"""
         int kch = key_dim + hk_idx * Dk + dk;
         float qa = 0.0f, ka = 0.0f;
         for (int w = 0; w < K_size; ++w) {
-            qa += (float)ci[w * conv_dim + qch] * conv_weight[w * conv_dim + qch];
-            ka += (float)ci[w * conv_dim + kch] * conv_weight[w * conv_dim + kch];
+            qa += CI(w, qch) * conv_weight[w * conv_dim + qch];
+            ka += CI(w, kch) * conv_weight[w * conv_dim + kch];
         }
         if (CONV_BF16) { qa = (float)(InT)qa; ka = (float)(InT)ka; }
         float qs = qa * (1.0f / (1.0f + exp(-qa)));
@@ -408,7 +408,7 @@ _GDN_FUSED_DECODE_TEMPLATE = r"""
         int vch = 2 * key_dim + hv_idx * Dv + dv;
         float va = 0.0f;
         for (int w = 0; w < K_size; ++w)
-            va += (float)ci[w * conv_dim + vch] * conv_weight[w * conv_dim + vch];
+            va += CI(w, vch) * conv_weight[w * conv_dim + vch];
         if (CONV_BF16) va = (float)(InT)va;
         float v_val = va * (1.0f / (1.0f + exp(-va)));
         float kv_mem = 0.0f;
@@ -439,7 +439,7 @@ _GDN_FUSED_DECODE_TEMPLATE = r"""
             y[(b_idx * Hv + hv_idx) * Dv + dv] = (InT)(gate * xn);
         }
     }
-"""
+/*CS*/"""
 
 # The decode step after a verify round whose state is still a pending
 # replay (see set_gdn_replay): each state row first replays the R recorded
@@ -456,9 +456,50 @@ _GDN_DECODE_REPLAY = r"""
         }
 """
 
-_GDN_FUSED_DECODE_SRC = _GDN_FUSED_DECODE_TEMPLATE.replace("/*REPLAY*/\n", "")
-_GDN_FUSED_DECODE_REPLAY_SRC = _GDN_FUSED_DECODE_TEMPLATE.replace(
-    "/*REPLAY*/\n", _GDN_DECODE_REPLAY)
+# The conv window: one [K, C] input (conv_input), or the cached K - 1 rows
+# (conv_state) and the step's row (qkv) read in place, with the next
+# window's rows written to conv_out by one thread a channel, last. The same
+# float ops either way; the split form drops the concatenate and slice
+# copies.
+_GDN_CI_JOINED = """    auto ci = conv_input + b_idx * K_size * conv_dim;
+#define CI(w, ch) ((float)ci[(w) * conv_dim + (ch)])
+"""
+_GDN_CI_SPLIT = """    auto cs = conv_state + b_idx * (K_size - 1) * conv_dim;
+    auto cq = qkv + b_idx * conv_dim;
+    auto co = conv_out + b_idx * (K_size - 1) * conv_dim;
+#define CI(w, ch) ((w) < K_size - 1 ? (float)cs[(w) * conv_dim + (ch)] \\
+                                    : (float)cq[(ch)])
+"""
+_GDN_CS_QK = """    if ((TILED ? hv_idx < (uint)Hk : hv_idx % (Hv / Hk) == 0) && sg == 0) {
+        for (int i = 0; i < n_per_t; ++i) {
+            int qch = hk_idx * Dk + n_per_t * lane + i;
+            int kch = key_dim + qch;
+            for (int w = 0; w + 1 < K_size; ++w) {
+                co[w * conv_dim + qch] = (InT)CI(w + 1, qch);
+                co[w * conv_dim + kch] = (InT)CI(w + 1, kch);
+            }
+        }
+    }
+"""
+_GDN_CS_V = """    if (lane == 0) {
+        for (int td = 0; td < n_dv; ++td) {
+            int vch = 2 * key_dim + hv_idx * Dv + sg * n_dv + td;
+            for (int w = 0; w + 1 < K_size; ++w)
+                co[w * conv_dim + vch] = (InT)CI(w + 1, vch);
+        }
+    }
+"""
+
+
+def _gdn_decode_src(replay: bool, split: bool) -> str:
+    src = _GDN_FUSED_DECODE_TEMPLATE.replace(
+        "/*REPLAY*/\n", _GDN_DECODE_REPLAY if replay else "")
+    src = src.replace("/*CI*/\n", _GDN_CI_SPLIT if split else _GDN_CI_JOINED)
+    return src.replace("/*CS*/", _GDN_CS_QK + _GDN_CS_V if split else "")
+
+
+_GDN_FUSED_DECODE_SRC = _gdn_decode_src(False, False)
+_GDN_FUSED_DECODE_REPLAY_SRC = _gdn_decode_src(True, False)
 
 _gdn_fused_decode_kernel = (
     _metal_kernel(
@@ -506,7 +547,30 @@ _gdn_fused_decode_replay_kernel = (
     else None
 )
 
+_GDN_SPLIT_INPUTS = ["conv_state", "qkv", "conv_weight", "a", "b", "A_log",
+                     "dt_bias", "state_in", "z", "norm_weight"]
+_gdn_split_decode_kernels = (
+    tuple(
+        _metal_kernel(
+            name="gmlx_gated_delta_split_decode" + ("_replay" if r else ""),
+            input_names=_GDN_SPLIT_INPUTS + (["rd", "rk", "rg", "R"] if r else []),
+            output_names=["y", "state_out", "conv_out"],
+            source=_gdn_decode_src(r, True),
+        )
+        for r in (False, True))
+    if mx.metal.is_available()
+    else None
+)
+
 _FUSED_DECODE_PATCH = ClassPatch()
+
+
+@lru_cache(maxsize=None)
+def _gdn_split_conv_on() -> bool:
+    """The split-window decode kernel (``GMLX_GDN_SPLIT_CONV=0`` keeps the
+    concatenated window)."""
+    from gmlx.envflags import env_bool
+    return env_bool("GMLX_GDN_SPLIT_CONV", True)
 
 
 def _live_cat(gdn, slot, members):
@@ -531,7 +595,15 @@ def _kv_heads_tiled(gdn) -> int:
     return int(bool(getattr(gdn, "gdn_kv_tiled", False)))
 
 
-def _gdn_fused_decode_body(self, inputs, cache, *, vlm_cache_advance=False):
+def _x16_serves(x16, inputs) -> bool:
+    """Whether ``x16`` stands for float32 ``inputs`` at a k-quant matmul,
+    which reads a float32 activation as bfloat16."""
+    return (x16 is not None and inputs.dtype == mx.float32
+            and x16.dtype == mx.bfloat16 and x16.shape == inputs.shape)
+
+
+def _gdn_fused_decode_body(self, inputs, cache, *, vlm_cache_advance=False,
+                           x16=None):
     """Shared fused S=1 gated-delta decode step. mlx-lm's ``GatedDeltaNet`` and
     mlx-vlm's ``Qwen3_5GatedDeltaNet`` share the attribute + cache layout, so both
     the text path and the (non-MTP) decode through the mlx-vlm target reuse this:
@@ -576,7 +648,9 @@ def _gdn_fused_decode_body(self, inputs, cache, *, vlm_cache_advance=False):
             b = ba[..., :hv]
             a = ba[..., hv:]
         elif (ba_kq := _gdn_ba_kq(self)) is not None:
-            ba = ba_kq(inputs)
+            # ``x16`` (qwen4_exp): float32 ``inputs`` already in the
+            # 16-bit dtype the k-quant rows cast them to.
+            ba = ba_kq(x16 if _x16_serves(x16, inputs) else inputs)
             hv = self.num_v_heads
             b = ba[..., :hv]
             a = ba[..., hv:]
@@ -589,15 +663,26 @@ def _gdn_fused_decode_body(self, inputs, cache, *, vlm_cache_advance=False):
         if (cache is not None and cache[0] is not None)
         else mx.zeros((B, self.conv_kernel_size - 1, self.conv_dim), dtype=inputs.dtype)
     )
-    conv_input = mx.concatenate([conv_state, qkv], axis=1)
-    if cache is not None:
-        n_keep = self.conv_kernel_size - 1
-        if cache.lengths is not None:
-            ends = mx.clip(cache.lengths, 0, S)
-            positions = (ends[:, None] + mx.arange(n_keep))[..., None]
-            cache[0] = mx.take_along_axis(conv_input, positions, axis=1)
-        else:
-            cache[0] = mx.contiguous(conv_input[:, -n_keep:, :])
+    # The split window reads the cached rows and the step's row in place
+    # and writes the next window (GMLX_GDN_SPLIT_CONV=0 concatenates).
+    split = (_gdn_split_decode_kernels is not None and cache is not None
+             and getattr(cache, "lengths", None) is None
+             and _gdn_split_conv_on())
+    if split:
+        win = [conv_state, qkv]
+        in_dt = (conv_state[:0, :0] + qkv[:0, :0]).dtype
+    else:
+        conv_input = mx.concatenate([conv_state, qkv], axis=1)
+        win = [conv_input]
+        in_dt = conv_input.dtype
+        if cache is not None:
+            n_keep = self.conv_kernel_size - 1
+            if cache.lengths is not None:
+                ends = mx.clip(cache.lengths, 0, S)
+                positions = (ends[:, None] + mx.arange(n_keep))[..., None]
+                cache[0] = mx.take_along_axis(conv_input, positions, axis=1)
+            else:
+                cache[0] = mx.contiguous(conv_input[:, -n_keep:, :])
 
     cw = getattr(self, "_gdn_decode_conv_weight", None)
     if cw is None or cw[0] != id(self.conv1d.weight):
@@ -613,10 +698,12 @@ def _gdn_fused_decode_body(self, inputs, cache, *, vlm_cache_advance=False):
     if pend is not None:
         state, records, steps = pend
         kernel, replay = _gdn_fused_decode_replay_kernel, [*records, steps]
+    if split:
+        kernel = _gdn_split_decode_kernels[int(pend is not None)]
     tiled = _kv_heads_tiled(self)
-    y, state = kernel(
+    outs = kernel(
         inputs=[
-            conv_input,
+            *win,
             conv_weight,
             a,
             b,
@@ -628,7 +715,7 @@ def _gdn_fused_decode_body(self, inputs, cache, *, vlm_cache_advance=False):
             *replay,
         ],
         template=[
-            ("InT", conv_input.dtype),
+            ("InT", in_dt),
             ("StT", state.dtype),
             ("Dk", self.head_k_dim),
             ("Dv", Dv),
@@ -643,9 +730,13 @@ def _gdn_fused_decode_body(self, inputs, cache, *, vlm_cache_advance=False):
         ],
         grid=(32, SG, B * self.num_v_heads),
         threadgroup=(32, SG, 1),
-        output_shapes=[(B, 1, self.num_v_heads, Dv), state.shape],
-        output_dtypes=[conv_input.dtype, state.dtype],
+        output_shapes=[(B, 1, self.num_v_heads, Dv), state.shape] + (
+            [(B, self.conv_kernel_size - 1, self.conv_dim)] if split else []),
+        output_dtypes=[in_dt, state.dtype] + ([in_dt] if split else []),
     )
+    y, state = outs[0], outs[1]
+    if split:
+        cache[0] = outs[2]
     if cache is not None:
         cache[1] = state
         cache.advance(S)
@@ -1915,6 +2006,86 @@ _F16_HEAD_GEMV = (
 )
 
 
+# The head gemv's sums (8 lanes a row, 8 inputs a lane a 64-input step,
+# summed in order, then the 3-level shuffle) with whole 8-input loads, U
+# steps of weight loads issued ahead, S simdgroups a threadgroup, and the
+# M rows taken T at a time across the grid, which keeps a lane's
+# registers off the stack from 9 rows up. A row's sums are those of
+# _F16_HEAD_GEMV whatever U, S and T are. K a multiple of 8.
+_F16_HEAD_ROWS = (
+    _metal_kernel(
+        name="gmlx_f16_head_gemv_rows",
+        input_names=["x", "w"],
+        output_names=["y"],
+        header="#include <metal_simdgroup>\nusing namespace metal;\n",
+        source=r"""
+        constexpr int KSTEP = 64;
+        const int sg = int(simdgroup_index_in_threadgroup);
+        const int lid = int(thread_index_in_simdgroup);
+        const int lane = lid % 8;
+        const int row = (int(threadgroup_position_in_grid.y) * S + sg) * 4 + lid / 8;
+        const int b_idx = int(threadgroup_position_in_grid.z) / PASSES;
+        const int t0 = (int(threadgroup_position_in_grid.z) % PASSES) * T;
+        const device TX* xb = x + (b_idx * M + t0) * K + lane * 8;
+        const device TW* wb = w + (size_t)min(row, N_SIZE - 1) * K + lane * 8;
+        float res[T];
+        for (int t = 0; t < T; ++t) res[t] = 0.0f;
+        for (int k0 = 0; k0 < K; k0 += KSTEP * U) {
+            float wv[U][8];
+            for (int u = 0; u < U; ++u) {
+                const int k = k0 + u * KSTEP;
+                if (k + lane * 8 < K) {
+                    const vec<TW, 4> lo = *(const device vec<TW, 4>*)(wb + k);
+                    const vec<TW, 4> hi = *(const device vec<TW, 4>*)(wb + k + 4);
+                    for (int j = 0; j < 4; ++j) {
+                        wv[u][j] = float(lo[j]);
+                        wv[u][4 + j] = float(hi[j]);
+                    }
+                }
+            }
+            for (int u = 0; u < U; ++u) {
+                const int k = k0 + u * KSTEP;
+                if (k + lane * 8 < K) {
+                    for (int t = 0; t < T; ++t) {
+                        if (t0 + t < M) {
+                            const float4 xl = float4(*(const device vec<TX, 4>*)(xb + t * K + k));
+                            const float4 xh = float4(*(const device vec<TX, 4>*)(xb + t * K + k + 4));
+                            const float xv[8] = {xl[0], xl[1], xl[2], xl[3],
+                                                 xh[0], xh[1], xh[2], xh[3]};
+                            float acc = 0.0f;
+                            for (int j = 0; j < 8; ++j) acc += wv[u][j] * xv[j];
+                            res[t] += acc;
+                        }
+                    }
+                }
+            }
+        }
+        for (int t = 0; t < T; ++t) {
+            float s = res[t];
+            for (int off = 4; off >= 1; off >>= 1) s += simd_shuffle_down(s, off);
+            if (lane == 0 && row < N_SIZE && t0 + t < M)
+                y[(b_idx * M + t0 + t) * N_SIZE + row] = TX(s);
+        }
+        """,
+    )
+    if mx.metal.is_available()
+    else None
+)
+
+
+# GMLX_F16_HEAD_ROWS=0 keeps the first head gemv kernel (same sums).
+_HEAD_ROWS_ON = env_bool("GMLX_F16_HEAD_ROWS", True)
+
+
+def _head_rows_plan(M: int) -> tuple[int, int, int]:
+    """(rows a pass T, weight steps ahead U, simdgroups S) for M rows."""
+    if M <= 4:
+        return M, 2, 4
+    if M <= 8:
+        return 4, 2, 4
+    return 8, 1, 2
+
+
 def _f16_head_gemv(x, w):
     """x [B, M, K], w [N, K] (dense bf16/f16) -> [B, M, N] == x @ w.T.
     M-stationary GEMV-ext; ~95% of peak at M=2..8 where mx.matmul is ~68%."""
@@ -1922,6 +2093,20 @@ def _f16_head_gemv(x, w):
         return x @ w.T
     B, M, Kd = x.shape
     Nd = w.shape[0]
+    if _HEAD_ROWS_ON and _F16_HEAD_ROWS is not None and Kd % 8 == 0:
+        T, U, S = _head_rows_plan(int(M))
+        passes = (M + T - 1) // T
+        tiles = (Nd + 4 * S - 1) // (4 * S)
+        return _F16_HEAD_ROWS(
+            inputs=[mx.contiguous(x), w],
+            template=[("TX", x.dtype), ("TW", w.dtype), ("M", int(M)),
+                      ("K", int(Kd)), ("N_SIZE", int(Nd)), ("T", T), ("U", U),
+                      ("S", S), ("PASSES", passes)],
+            grid=(32, S * tiles, B * passes),
+            threadgroup=(32, S, 1),
+            output_shapes=[(B, M, Nd)],
+            output_dtypes=[x.dtype],
+        )[0]
     BN = (32 // 8) * 2  # ROWS_PER_SG * NSG
     n_groups = (Nd + BN - 1) // BN
     return _F16_HEAD_GEMV(

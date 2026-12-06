@@ -225,13 +225,14 @@ def test_decode_steps_replay_whole_layer_records(monkeypatch, in_place):
 def test_a_mixer_narrows_only_for_readers_that_cast():
     # Quantized GDN and attention projections promote a float32 row to
     # bfloat16, and the indexer's float projections are let through. The
-    # tiny model's MoE is not the fused block, which casts.
+    # tiny model's MoE is the plain block on bfloat16 expert stacks, which
+    # casts at its entry as the fused block does.
     lm, _ = _lm(mx.bfloat16, quant=True)
     gdn = [la for la in lm.model.layers if la.is_linear]
     att = [la for la in lm.model.layers if not la.is_linear]
     assert gdn and att
     assert all(la.hc_attn._readers_cast() for la in lm.model.layers)
-    assert not any(la.hc_ffn._readers_cast() for la in lm.model.layers)
+    assert all(la.hc_ffn._readers_cast() for la in lm.model.layers)
     # A float file's projections read the row as it is.
     flo, _ = _lm(mx.bfloat16)
     assert not any(la.hc_attn._readers_cast() for la in flo.model.layers)
@@ -244,6 +245,12 @@ def test_a_mixer_narrows_only_for_readers_that_cast():
     q4.invalidate_verify_compile()
     assert not gdn[0].hc_attn._readers_cast()
     assert gdn[1].hc_attn._readers_cast()
+    # An expert stack that is not bfloat16 reads the row as it is.
+    up = att[0].mlp.switch_mlp.up_proj
+    up.weight = up.weight.astype(mx.float32)
+    q4.invalidate_verify_compile()
+    assert not att[0].hc_ffn._readers_cast()
+    assert gdn[1].hc_ffn._readers_cast()
 
 
 def test_records_carry_the_narrowed_mixed_row(monkeypatch):
@@ -270,8 +277,9 @@ def test_records_carry_the_narrowed_mixed_row(monkeypatch):
     monkeypatch.setattr(q4, "_DECODE_FUSED", False)
     lm, plain = _walk(monkeypatch, "plain", passes=1, tail=16, decode=24,
                       quant=True)
-    # The three layers that read float32 streams, each round and step.
-    assert len(narrowed) == 3 * (len(PASS) + 24), len(narrowed)
+    # The mixers that read float32 streams, each round and step: three in
+    # front of GDN or attention projections, four in front of MoE blocks.
+    assert len(narrowed) == 7 * (len(PASS) + 24), len(narrowed)
     assert set(narrowed) == {(mx.float32, mx.bfloat16)}
     narrowed.clear()
     calls, real_call = [], vb.call
