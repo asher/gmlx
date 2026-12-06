@@ -5167,8 +5167,10 @@ def _f32_row_linears(model, owners=(None,)) -> int:
     layers (the indexer's keep their own route) to _F32RowLinear.
     ``owners`` adds module types whose projections swap too. Children held
     under a ``_`` name (a drafter's reference to the target head) and the
-    members of a gated-delta weight cut stay as they are.
-    ``GMLX_Q4_F32_SKINNY=0`` keeps nn.Linear."""
+    members of a gated-delta weight cut stay as they are. The half-weight
+    vocabulary head of the backbone's owner swaps too
+    (``GMLX_Q4_F32_HEAD=0`` keeps it). ``GMLX_Q4_F32_SKINNY=0`` keeps
+    nn.Linear."""
     from gmlx.envflags import env_bool
     if not env_bool("GMLX_Q4_F32_SKINNY", True):
         return 0
@@ -5192,6 +5194,16 @@ def _f32_row_linears(model, owners=(None,)) -> int:
                     and m.weight.dtype in (mx.bfloat16, mx.float16)):
                 m.__class__ = _F32RowLinear
                 n += 1
+    # The vocabulary head beside the backbone (the text model and the
+    # vision wrapper's language model) reads the float32 hidden row the
+    # same way on an all-float file.
+    head = (model.get("lm_head")
+            if isinstance(model.get("model"), Qwen4ExpModel) else None)
+    if (type(head) is nn.Linear and "bias" not in head
+            and head.weight.dtype in (mx.bfloat16, mx.float16)
+            and env_bool("GMLX_Q4_F32_HEAD", True)):
+        head.__class__ = _F32RowLinear
+        n += 1
     return n
 
 
