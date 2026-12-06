@@ -14,6 +14,9 @@ adhere to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - Qwen4 prefills faster: about 45% on short prompts and 20% at 9,000 tokens
   and past. A prompt that crosses 2,048 tokens can change near-tied tokens.
 - Qwen4 with its MTP head decodes about 10% faster with one request.
+- Qwen4 from an all-BF16 file decodes much faster: its expert layers ran
+  many times slower than the rest of the model. Near-tied tokens can change
+  on these files.
 
 ## [0.5.11] - 2026-12-04
 
