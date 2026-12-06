@@ -874,7 +874,8 @@ using namespace metal;
 def _moe_down_tail_kernel():
     from gmlx.envflags import env_bool
     if (not env_bool("GMLX_Q4_MOE_DOWN_TAIL", True)
-            or _moe_tail_kernel() is None):
+            or not env_bool("GMLX_Q4_MOE_TAIL", True)
+            or not mx.metal.is_available()):
         return None
     return mx.fast.metal_kernel(
         name="gmlx_q4_moe_down_tail",

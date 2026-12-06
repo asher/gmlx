@@ -800,6 +800,7 @@ class Qwen4ExpMTPDrafter(QwenMTPDrafter):
                     token_dtype=mx.int32, greedy=True, seed_kv=None) -> None:
         """Seed new rows on caches of their own and append them to the live
         batch. ``seed_kv``: one row's streamed head KV (_seed_rows)."""
+        self._seed_ready = False
         live = self._batch_cache()
         rows, tok, hid, conf = self._seed_rows(
             prompt_tokens, hidden, first_tokens, sampler, token_dtype, greedy,
@@ -828,6 +829,7 @@ class Qwen4ExpMTPDrafter(QwenMTPDrafter):
         self._batch_cache()
         super().row_context_extend(ctx, sampler, token_dtype, greedy)
         self._seed_conf = None
+        self._seed_ready = False
 
     def accept_verified_tokens_batch(self, verify_hidden, draft_tokens,
                                      accepted, new_tokens, sampler,

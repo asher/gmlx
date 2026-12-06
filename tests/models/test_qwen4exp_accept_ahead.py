@@ -409,6 +409,33 @@ def test_a_row_joins_a_round_whose_seed_was_read_ahead(monkeypatch, ahead):
     assert d._seed_token is None and len(d._cache[0].rows) == 1
 
 
+
+def test_a_parked_row_joins_a_round_whose_seed_was_read_ahead(monkeypatch):
+    """A parked row joins the speculating one through its row context: the
+    joined seed is no longer the one read ahead, so the next draft waits
+    for it."""
+    got = _Round(monkeypatch, ladder="0:2")
+    got.ahead(1)
+    got.accept(1)
+    d, args = got.d, got.args
+    assert d._seed_ready is True
+    mx.random.seed(29)
+    prompt = mx.random.randint(0, args.vocab_size, (1, 8))
+    out = got.lm(prompt, cache=got.lm.make_cache(), return_hidden=True)
+    first = mx.argmax(out.logits[:, -1, :], axis=-1).astype(mx.int32)
+    ctx = d.row_context_open(prompt, out.hidden_states[-1], first)
+    d.row_context_extend(ctx, None, greedy=True)
+    assert d._seed_ready is False
+    assert d._seed_token.shape[0] == 2
+    waits = []
+    real = mx.eval
+    monkeypatch.setattr(mx, "eval", lambda *a: waits.append(len(a))
+                        or real(*a))
+    block = d.draft_block(first, out.hidden_states[-1][:, -1:], None, BLOCK,
+                          None, greedy=True)
+    monkeypatch.setattr(mx, "eval", real)
+    assert waits == [2] and block.shape[0] == 2
+
 # --- the round loop ----------------------------------------------------------
 
 @pytest.fixture
