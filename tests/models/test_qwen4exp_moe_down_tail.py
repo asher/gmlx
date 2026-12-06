@@ -4,7 +4,7 @@ expert's silu and product as one compiled op, with the bits of kq's down
 gather, the tail kernel and the ops.
 
 ``_mlp_combine`` asks the block for the GLU rows and the down stack where
-the member can hand them over, at 2 to 4 rows; any other block, path,
+the member can hand them over, at 2 to 8 rows; any other block, path,
 width or input keeps the tail kernel over the block's routed outputs.
 """
 
@@ -240,7 +240,8 @@ def _reference(layer, h, x, inj):
 
 @gpu_only
 @pytest.mark.parametrize("B,T", [(2, 1), (3, 1), (4, 1), (1, 2), (1, 4),
-                                 (2, 2)])
+                                 (2, 2), (5, 1), (8, 1), (1, 5), (1, 8),
+                                 (2, 3), (2, 4)])
 def test_a_router_only_block_and_its_combine_keep_their_bits(kern_calls, B,
                                                              T):
     layer = _layer()
@@ -251,8 +252,8 @@ def test_a_router_only_block_and_its_combine_keep_their_bits(kern_calls, B,
 
 
 @gpu_only
-@pytest.mark.parametrize("B,T", [(1, 1), (5, 1), (8, 1), (1, 5), (2, 3)])
-def test_one_row_and_past_four_rows_stay_two_kernels(
+@pytest.mark.parametrize("B,T", [(1, 1), (9, 1), (16, 1), (1, 9), (3, 3)])
+def test_one_row_and_past_eight_rows_stay_two_kernels(
         kern_calls, monkeypatch, B, T):
     layer = _layer()
     h, x, inj = _hx(B, T)

@@ -825,9 +825,9 @@ def _moe_tail_kern(h, y, sc, sh, inject):
 # The plain q8_0 down gather (kq_q8_0_gather_qmv: 8 values a lane, one
 # fma a value, a block's partial times its scale, lanes summed) for every
 # routed slot of an output row in one simdgroup, then the tail above. A
-# step of 2 to 4 rows is faster through it than through the two kernels;
-# one row reads the same and 8 rows slower.
-_MOE_DOWN_TAIL_ROWS = (2, 4)
+# step of 2 to 8 rows is faster through it than through the two kernels;
+# one row reads the same.
+_MOE_DOWN_TAIL_ROWS = (2, 8)
 _MOE_DOWN_TAIL_SRC = r"""
     const uint lane = thread_position_in_grid.x;
     const uint d = thread_position_in_grid.y;
