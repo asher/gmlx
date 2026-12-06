@@ -2077,12 +2077,19 @@ _F16_HEAD_ROWS = (
 _HEAD_ROWS_ON = env_bool("GMLX_F16_HEAD_ROWS", True)
 
 
-def _head_rows_plan(M: int) -> tuple[int, int, int]:
-    """(rows a pass T, weight steps ahead U, simdgroups S) for M rows."""
+def _head_rows_plan(M: int, N: int = 0) -> tuple[int, int, int]:
+    """(rows a pass T, weight steps ahead U, simdgroups S) for M rows of
+    N outputs. A 4-row pass that ends short of 4 rows is two to three
+    times slower than these plans at 5 to 7 rows, and from 8192 outputs
+    one pass is the fastest at 5 to 8 rows."""
     if M <= 4:
         return M, 2, 4
     if M <= 8:
-        return 4, 2, 4
+        if N >= 8192:
+            return M, 1, 2
+        if M <= 6:
+            return 3, 2, 4
+        return (2, 2, 4) if M == 7 else (4, 2, 4)
     return 8, 1, 2
 
 
@@ -2094,7 +2101,7 @@ def _f16_head_gemv(x, w):
     B, M, Kd = x.shape
     Nd = w.shape[0]
     if _HEAD_ROWS_ON and _F16_HEAD_ROWS is not None and Kd % 8 == 0:
-        T, U, S = _head_rows_plan(int(M))
+        T, U, S = _head_rows_plan(int(M), int(Nd))
         passes = (M + T - 1) // T
         tiles = (Nd + 4 * S - 1) // (4 * S)
         return _F16_HEAD_ROWS(
