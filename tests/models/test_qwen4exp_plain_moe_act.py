@@ -129,3 +129,36 @@ def test_a_cpu_default_device_reads_the_float32_row(monkeypatch):
         assert y.dtype == mx.float32
     finally:
         mx.set_default_device(was)
+
+
+@gpu_only
+@pytest.mark.parametrize("rows", [1, 4])
+def test_streamed_experts_read_the_float32_row(monkeypatch, rows):
+    """Expert streaming runs decode rows on the CPU stream under a GPU
+    default device."""
+    from gmlx.stream.expert_streaming import install_expert_streaming
+
+    class _Holder:
+        pass
+
+    b = _block(mx.bfloat16)
+    b.eval()
+    assert b.kq_f32_act == mx.bfloat16
+    layer, model = _Holder(), _Holder()
+    layer.modules = lambda: [b.switch_mlp]
+    model.layers = [layer]
+    model.parameters = lambda: {"glu": b.switch_mlp.parameters()}
+    monkeypatch.setattr(
+        mx, "device_info", lambda: {"max_recommended_working_set_size": 1024})
+    real_set_wired = mx.set_wired_limit
+    try:
+        install_expert_streaming(model)
+        assert getattr(b.switch_mlp, "_kq_cpu_only", False)
+        # Checked before the call: a bfloat16 row here does not return.
+        assert b.kq_f32_act is None
+        assert not q4._mixed_row_readers_cast(_Layer(b), "ffn")
+        y = b(_rows(rows))
+        mx.eval(y)
+        assert y.dtype == mx.float32
+    finally:
+        mx.set_wired_limit = real_set_wired
