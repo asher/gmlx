@@ -586,10 +586,11 @@ def _switch_mlp_cpu(module, x, indices):
 
 def _half_glu_stacks(module) -> bool:
     """Whether a SwitchGLU's three stacks are unquantized BF16/F16."""
-    from gmlx._vendor.mlx_lm.models.switch_layers import SwitchLinear
+    from gmlx.load.modules import switch_layer_types
 
+    lin_types = switch_layer_types()[0]
     return all(
-        type(p) is SwitchLinear
+        type(p) in lin_types
         and p.weight.dtype in (mx.bfloat16, mx.float16)
         for p in (module.gate_proj, module.up_proj, module.down_proj))
 
