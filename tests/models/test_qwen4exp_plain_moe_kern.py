@@ -182,10 +182,21 @@ def _train(b):
     b.train()
 
 
+def _wrapped_container(b):
+    """A container that owns its forward, as expert streaming does."""
+    sw = b.switch_mlp
+
+    class Owned(type(sw)):
+        def __call__(self, x, indices):
+            return super().__call__(x, indices)
+    sw.__class__ = Owned
+
+
+
 @gpu_only
 @pytest.mark.parametrize("change", [
     _bias, _f32_stack, _all_f32, _mixed_half, _subclass, _wrapped_shared,
-    _shared_bias, _half_router, _train])
+    _shared_bias, _half_router, _train, _wrapped_container])
 def test_the_kernels_decline_a_block_they_do_not_read(monkeypatch, change):
     b = _block()
     x = _rows((2, 1, D))
@@ -195,6 +206,34 @@ def test_the_kernels_decline_a_block_they_do_not_read(monkeypatch, change):
     y, seen = _run(monkeypatch, b, x)
     assert seen == {"gather": 3, "kern": 0}
     assert y.shape == x.shape
+
+
+@gpu_only
+def test_an_expert_lora_is_applied_at_decode_rows(monkeypatch):
+    """The adapter's container owns the forward: its delta reaches the
+    output where the kernels would otherwise run."""
+    from types import SimpleNamespace
+
+    from gmlx.load.modules import _install_expert_lora
+
+    class Model(nn.Module):
+        def __init__(self, mlp):
+            super().__init__()
+            self.mlp = mlp
+
+    b = _block()
+    x = _rows((2, 1, D))
+    base, _ = _run(monkeypatch, b, x)
+    mx.random.seed(7)
+    r = 4
+    lm = SimpleNamespace(
+        a=mx.random.normal((E, r, N)) * 0.1,
+        b=mx.random.normal((E, D, r)) * 0.1,
+        scale=1.0, transform="passthrough")
+    _install_expert_lora(Model(b), {"mlp.switch_mlp.down_proj": lm}, slot=0)
+    y, seen = _run(monkeypatch, b, x)
+    assert seen["kern"] == 0
+    assert _rel(y, _f32(base)) > 1e-2
 
 
 @gpu_only

@@ -3711,6 +3711,10 @@ def _plain_moe_plan(block, mods):
     plain half-float stacks and a shared expert of one dtype and width, no
     biases, whole 128-input steps, a float32 router. Else False."""
     stacks, shared = mods[:3], mods[3:6]
+    # A container whose forward is not the stock one (expert streaming,
+    # an expert LoRA) owns what its stacks read.
+    if type(block.switch_mlp).__call__ is not SwitchGLU.__call__:
+        return False
     if not all(type(p) is SwitchLinear and "bias" not in p for p in stacks):
         return False
     if not all(type(p) in (nn.Linear, _F32RowLinear) and "bias" not in p
@@ -3755,7 +3759,7 @@ def _plain_moe_kern(block, x: mx.array):
     # bias plans again.
     key = (tuple(m.weight for m in mods) + tuple(type(m) for m in mods)
            + tuple("bias" in m for m in mods[:6])
-           + (type(sw.activation),))
+           + (type(sw.activation), type(sw)))
     got = _lm._kq_cached(block, "_plain_kern", key,
                          lambda: _plain_moe_plan(block, mods))
     if got is False or got[1].shape[1] != K:
