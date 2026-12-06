@@ -3044,6 +3044,41 @@ def _gather_rows_host(sel, offset: int, L: int, r: int, topk: int,
     return idx, bias
 
 
+# mlx's vector attention kernel takes a causal block while its rows times
+# the query heads of a key head stay within 32; past that it builds the
+# unfused graph, whose float32 sums round differently.
+_VEC_ROWS = 32
+
+
+def _vec_chunk(H: int, Hkv: int, L: int) -> int:
+    """Rows a call of an ``L``-row causal block of at most 8 rows runs in
+    for the vector kernel, or 0 when one call takes it or no chunk would."""
+    if not Hkv or H % Hkv or L > 8:
+        return 0
+    c = _VEC_ROWS // (H // Hkv)
+    return c if 1 <= c < L else 0
+
+
+def _causal_rows_sdpa(q, k, v, cache, scale, mask):
+    """``scaled_dot_product_attention``. A causal block too wide for the
+    vector kernel runs as calls of the rows it takes, each over the keys
+    its rows see, so every row keeps the bits it has in a narrower block."""
+    L = q.shape[2]
+    c = (_vec_chunk(q.shape[1], k.shape[1], L)
+         if isinstance(mask, str) and mask == "causal" else 0)
+    if not c:
+        return scaled_dot_product_attention(q, k, v, cache=cache,
+                                            scale=scale, mask=mask)
+    N = k.shape[2]
+    outs = []
+    for i in range(0, L, c):
+        n = N - L + min(i + c, L)
+        outs.append(scaled_dot_product_attention(
+            q[:, :, i:i + c], k[:, :, :n], v[:, :, :n], cache=cache,
+            scale=scale, mask="causal"))
+    return mx.concatenate(outs, axis=2)
+
+
 def _qsa_token_mask(sel, complete, offset, L, key_len, ratio, topk):
     """Boolean ``[B, 1, L, key_len]`` attention mask from the block selection:
     selected block members plus the incomplete tail, or plain causal for
@@ -3479,8 +3514,7 @@ class Attention(nn.Module):
             if out is None:
                 if seg:
                     k, v = cache.kv_full()
-                out = scaled_dot_product_attention(
-                    q, k, v, cache=cache, scale=self.scale, mask=mask)
+                out = _causal_rows_sdpa(q, k, v, cache, self.scale, mask)
         else:
             sel, complete = selection
             key_len = cache.offset if seg else k.shape[2]

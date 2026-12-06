@@ -384,8 +384,8 @@ def test_a_block_outside_the_ranges_is_refused_by_the_record(monkeypatch):
             kq.fused_call(rec[0], ins + [mx.array(vals, dtype=mx.int32)])
 
 
-# Dense depth: widths of 1 to 5 rows take the dense record, 6 to 8 the
-# split form (mlx builds the unfused attention there).
+# Dense depth: widths of 1 to 8 rows take the dense record; at 6 query
+# heads a key head, 6 to 8 rows run the attention in two row chunks.
 DENSE = [(4, 4), (5, 2), (3, 3), (1, 1), (5, 5), (8, 3), (2, 1), (4, 2),
          (6, 6), (5, 3), (3, 1), (2, 2)]
 

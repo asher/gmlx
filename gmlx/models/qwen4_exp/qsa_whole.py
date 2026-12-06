@@ -440,9 +440,8 @@ def params(vals):
 # the cap and the count pick the same kernel: mlx switches at 1024 keys,
 # so the cap is 1023 and a call that reaches 1024 keys takes the split
 # form (over 1024 keys a capped form differs from the exact count in
-# rounding on Qwen3.8-Flash-Next). Above 5 rows at 6 query heads a key
-# head mlx builds the unfused graph, whose sums follow the key count: not
-# covered.
+# rounding on Qwen3.8-Flash-Next). A block too wide for the vector kernel
+# runs as row chunks, as the plain call does (model._causal_rows_sdpa).
 
 _DENSE_CUT = 1024
 _CONSTS: dict = {}
@@ -512,7 +511,7 @@ def dense_state(attn, cache, L: int):
             or vt.dtype != vb.dtype or vb.shape != kb.shape
             or vt.shape != kt.shape or kt.shape[2] != tcap
             or tl + L > tcap or D not in (64, 96, 128, 256)
-            or L * (H // Hkv) > 32 or H % Hkv):
+            or H // Hkv > 32 or H % Hkv):
         return None
     n = off + L
     bl = off - tl
@@ -572,8 +571,11 @@ def dense_graph(layer, h, cache, p, vals, cap: int):
     # key i is visible to query row j when i <= offset + j
     ends = p[P_OFFSET:P_OFFSET + 1].reshape(1, 1) + _const("rows", L)
     mask = _const("keys", cap) <= ends
-    core = mx.fast.scaled_dot_product_attention(
-        q, keys, vals_, scale=attn.scale, mask=mask)
+    c = M._vec_chunk(q.shape[1], Hkv, L) or L
+    core = [mx.fast.scaled_dot_product_attention(
+        q[:, :, i:i + c], keys, vals_, scale=attn.scale, mask=mask[i:i + c])
+        for i in range(0, L, c)]
+    core = core[0] if len(core) == 1 else mx.concatenate(core, axis=2)
     out = core.transpose(0, 2, 1, 3).reshape(B, L, -1)
     out = attn.o_proj(out * mx.sigmoid(gate))
     h = M._hc_combine(h, out, inject, kern=True)
