@@ -3807,8 +3807,11 @@ class SparseMoeBlock(nn.Module):
         self.shared_expert_gate = nn.Linear(dim, 1, bias=False)
 
     def _plain_f32_act(self):
-        """bfloat16 on plain bfloat16 expert stacks, else None: their
-        gathers run a float32 row many times slower than a bfloat16 one."""
+        """bfloat16 on plain bfloat16 expert stacks on the GPU, else None:
+        their gathers run a float32 row many times slower than a bfloat16
+        one. The CPU gathers take float32 only."""
+        if mx.default_device().type != mx.DeviceType.gpu:
+            return None
         sw = self.switch_mlp
         if all(type(p) is SwitchLinear and p.weight.dtype == mx.bfloat16
                for p in (sw.gate_proj, sw.up_proj, sw.down_proj)):

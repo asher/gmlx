@@ -4,11 +4,15 @@ from __future__ import annotations
 
 import mlx.core as mx
 import pytest
+from helpers import _real_apple_gpu
 
 import gmlx.models.qwen4_exp.model as q4
 from gmlx._vendor.mlx_lm.models.switch_layers import SwitchLinear
 
 D = 64
+
+gpu_only = pytest.mark.skipif(
+    not _real_apple_gpu(), reason="the CPU gathers take float32 only")
 
 
 def _block(dtype, seed=3):
@@ -49,6 +53,7 @@ class _Layer:
         self.mlp = mlp
 
 
+@gpu_only
 @pytest.mark.parametrize("rows", [1, 4, 9])
 def test_a_float32_row_is_computed_in_bfloat16(monkeypatch, rows):
     b = _block(mx.bfloat16)
@@ -78,6 +83,7 @@ def test_other_stacks_read_the_float32_row(monkeypatch, dtype):
     assert not q4._mixed_row_readers_cast(_Layer(b), "ffn")
 
 
+@gpu_only
 @pytest.mark.parametrize("which", ["gate_proj", "up_proj", "down_proj"])
 def test_every_stack_must_be_a_plain_bfloat16_one(monkeypatch, which):
     b = _block(mx.bfloat16)
@@ -97,13 +103,29 @@ def test_every_stack_must_be_a_plain_bfloat16_one(monkeypatch, which):
     assert seen[0][0] == mx.float32
 
 
+@gpu_only
 def test_the_mixer_is_told_the_block_casts():
     assert q4._mixed_row_readers_cast(_Layer(_block(mx.bfloat16)), "ffn")
     assert not q4._mixed_row_readers_cast(_Layer(_block(mx.float32)), "ffn")
 
 
+@gpu_only
 @pytest.mark.parametrize("dtype", [mx.bfloat16, mx.float16])
 def test_a_half_row_is_read_as_it_is(monkeypatch, dtype):
     _, seen = _gather_inputs(monkeypatch, _block(mx.bfloat16),
                              _rows(4).astype(dtype))
     assert seen[0][0] == dtype
+
+
+def test_a_cpu_default_device_reads_the_float32_row(monkeypatch):
+    b = _block(mx.bfloat16)
+    was = mx.default_device()
+    mx.set_default_device(mx.cpu)
+    try:
+        assert b.kq_f32_act is None
+        assert not q4._mixed_row_readers_cast(_Layer(b), "ffn")
+        y, seen = _gather_inputs(monkeypatch, b, _rows(4))
+        assert seen[0][0] == mx.float32
+        assert y.dtype == mx.float32
+    finally:
+        mx.set_default_device(was)
