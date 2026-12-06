@@ -3616,6 +3616,168 @@ class MLP(nn.Module):
         return self.down_proj(nn.silu(g) * u)
 
 
+# A plain block on half-float expert stacks at up to _PLAIN_MOE_KERN_ROWS
+# rows, as two dispatches behind the kq router: the gate and up matvecs of
+# every routed slot and of the shared expert with the SiLU product, then
+# the down matvecs with the score mix. Float32 sums, one round at each
+# write. The stock ops run the block as five gathers and matmuls and a
+# dozen small ops a layer.
+_PLAIN_MOE_GLU_SRC = r"""
+    const int K = int(x_shape[1]);
+    const int N = int(gw_shape[1]);
+    const int k = int(inds_shape[1]);
+    const int lane = int(thread_index_in_simdgroup);
+    const int n = int(threadgroup_position_in_grid.x);
+    const int s = int(threadgroup_position_in_grid.y);
+    const int t = int(threadgroup_position_in_grid.z);
+    const device WT* gp;
+    const device WT* up;
+    if (s < k) {
+        const size_t e = (size_t)inds[t * k + s];
+        gp = gw + (e * N + n) * K;
+        up = uw + (e * N + n) * K;
+    } else {
+        gp = sgw + (size_t)n * K;
+        up = suw + (size_t)n * K;
+    }
+    gp += 4 * lane;
+    up += 4 * lane;
+    const device XT* xb = x + (size_t)t * K + 4 * lane;
+    float g = 0.0f, u = 0.0f;
+    const int iters = K / 128;
+    for (int i = 0; i < iters; ++i) {
+        const float4 xv = float4(*(const device vec<XT, 4>*)(xb + 128 * i));
+        const float4 a = float4(*(const device vec<WT, 4>*)(gp + 128 * i));
+        const float4 b = float4(*(const device vec<WT, 4>*)(up + 128 * i));
+        g += dot(a, xv);
+        u += dot(b, xv);
+    }
+    for (ushort sn = 16; sn >= 1; sn >>= 1) {
+        g += simd_shuffle_down(g, sn);
+        u += simd_shuffle_down(u, sn);
+    }
+    if (lane == 0)
+        h[((size_t)t * (k + 1) + s) * N + n] =
+            HT((g / (1.0f + exp(-g))) * u);
+"""
+_PLAIN_MOE_DOWN_SRC = r"""
+    const int N = int(h_shape[2]);
+    const int S = int(h_shape[1]);
+    const int k = S - 1;
+    const int D = int(dw_shape[1]);
+    const int lane = int(thread_index_in_simdgroup);
+    const int d = int(threadgroup_position_in_grid.x);
+    const int t = int(threadgroup_position_in_grid.y);
+    const int iters = N / 128;
+    float acc = 0.0f;
+    for (int s = 0; s < S; ++s) {
+        const device WT* wp = (s < k)
+            ? dw + ((size_t)inds[t * k + s] * D + d) * N
+            : sdw + (size_t)d * N;
+        wp += 4 * lane;
+        const device HT* hp = h + ((size_t)t * S + s) * N + 4 * lane;
+        float r = 0.0f;
+        for (int i = 0; i < iters; ++i) {
+            const float4 hv = float4(*(const device vec<HT, 4>*)(hp + 128 * i));
+            const float4 wv = float4(*(const device vec<WT, 4>*)(wp + 128 * i));
+            r += dot(wv, hv);
+        }
+        acc += scores[t * S + s] * r;
+    }
+    for (ushort sn = 16; sn >= 1; sn >>= 1)
+        acc += simd_shuffle_down(acc, sn);
+    if (lane == 0) y[(size_t)t * D + d] = HT(acc);
+"""
+# Rows the kernels take (0 keeps the stock ops).
+_PLAIN_MOE_KERN_ROWS = max(0, env_int("GMLX_Q4_PLAIN_MOE_KERN_ROWS", 16))
+_HALF = (mx.bfloat16, mx.float16)
+
+
+@functools.lru_cache(maxsize=None)
+def _plain_moe_kernels():
+    return (
+        mx.fast.metal_kernel(
+            name="gmlx_q4_plain_moe_glu",
+            input_names=["x", "gw", "uw", "sgw", "suw", "inds"],
+            output_names=["h"], source=_PLAIN_MOE_GLU_SRC),
+        mx.fast.metal_kernel(
+            name="gmlx_q4_plain_moe_down",
+            input_names=["h", "dw", "sdw", "inds", "scores"],
+            output_names=["y"], source=_PLAIN_MOE_DOWN_SRC))
+
+
+def _plain_moe_plan(block, mods):
+    """(expert weights, router rows) when the kernels read the block:
+    plain half-float stacks and a shared expert of one dtype and width, no
+    biases, whole 128-input steps, a float32 router. Else False."""
+    stacks, shared = mods[:3], mods[3:6]
+    if not all(type(p) is SwitchLinear and "bias" not in p for p in stacks):
+        return False
+    if not all(type(p) in (nn.Linear, _F32RowLinear) and "bias" not in p
+               for p in shared):
+        return False
+    if type(block.switch_mlp.activation).__name__ != "SwiGLU":
+        return False
+    ws = [p.weight for p in mods[:6]]
+    dt = ws[0].dtype
+    if dt not in _HALF or any(w.dtype != dt for w in ws):
+        return False
+    if ws[0].ndim != 3:
+        return False
+    E, N, K = ws[0].shape
+    if (ws[1].shape != (E, N, K) or ws[2].shape != (E, K, N)
+            or ws[3].shape != (N, K) or ws[4].shape != (N, K)
+            or ws[5].shape != (K, N) or K % 128 or N % 128):
+        return False
+    from gmlx.load import modules as _lm
+    rc = _lm._build_router_cat(block)
+    if rc is False or rc.dtype != mx.float32 or rc.shape[1] != K:
+        return False
+    return ws, rc
+
+
+def _plain_moe_kern(block, x: mx.array):
+    """The block's output for ``x`` through the kernels, or None where the
+    stock ops run."""
+    K = x.shape[-1]
+    T = x.size // K
+    if (block.training or not 1 <= T <= _PLAIN_MOE_KERN_ROWS
+            or x.dtype not in _HALF
+            or mx.default_device().type != mx.DeviceType.gpu):
+        return None
+    sw, se = block.switch_mlp, block.shared_expert
+    mods = (sw.gate_proj, sw.up_proj, sw.down_proj, se.gate_proj,
+            se.up_proj, se.down_proj, block.gate, block.shared_expert_gate)
+    if not all("weight" in m for m in mods):  # a LoRA wrapper has none
+        return None
+    from gmlx.load import modules as _lm
+    # Keyed by what the plan reads: a load, a wrapper, a class swap or a
+    # bias plans again.
+    key = (tuple(m.weight for m in mods) + tuple(type(m) for m in mods)
+           + tuple("bias" in m for m in mods[:6])
+           + (type(sw.activation),))
+    got = _lm._kq_cached(block, "_plain_kern", key,
+                         lambda: _plain_moe_plan(block, mods))
+    if got is False or got[1].shape[1] != K:
+        return None
+    (gw, uw, dw, sgw, suw, sdw), rc = got
+    import mlx_kquant as _kq
+    xf = x.reshape(T, K)
+    inds, scores = _lm._router_topk(
+        _kq, xf, rc, block.top_k, block.norm_topk_prob, mm=True)
+    N = gw.shape[1]
+    S = block.top_k + 1
+    glu, down = _plain_moe_kernels()
+    tpl = [("XT", x.dtype), ("WT", gw.dtype), ("HT", x.dtype)]
+    h = glu(inputs=[xf, gw, uw, sgw, suw, inds], template=tpl,
+            grid=(32 * N, S, T), threadgroup=(32, 1, 1),
+            output_shapes=[(T, S, N)], output_dtypes=[x.dtype])[0]
+    y = down(inputs=[h, dw, sdw, inds, scores], template=tpl,
+             grid=(32 * K, T, 1), threadgroup=(32, 1, 1),
+             output_shapes=[(T, K)], output_dtypes=[x.dtype])[0]
+    return y.reshape(*x.shape[:-1], K)
+
+
 class SparseMoeBlock(nn.Module):
     # The fused k-quant block runs up to this many rows. Its default bound
     # (64 gathered rows) stops at 6 with top_k 10; a speculative verify of
@@ -3661,6 +3823,10 @@ class SparseMoeBlock(nn.Module):
             act = self._plain_f32_act()
             if act is not None:
                 x = x.astype(act)
+        if _PLAIN_MOE_KERN_ROWS:
+            y = _plain_moe_kern(self, x)
+            if y is not None:
+                return y
         gates = self.gate(x)
         gates = mx.softmax(gates, axis=-1, precise=True)
         k = self.top_k
