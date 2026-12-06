@@ -74,17 +74,25 @@ _ROUTER_KQ_PAIRS = 64
 
 
 @functools.cache
-def _kq_router_kernel():
-    """kq.moe_router_topk when the mlx_kquant build has its sigmoid arm,
-    else None."""
+def _kq_router_ready() -> bool:
+    """Whether the mlx_kquant build's moe_router_topk has its sigmoid arm."""
     try:
         import mlx_kquant as kq
     except ImportError:
-        return None
+        return False
     fn = getattr(kq, "moe_router_topk", None)
-    if fn is None or "sigmoid" not in (fn.__doc__ or ""):
+    return fn is not None and "sigmoid" in (fn.__doc__ or "")
+
+
+def _kq_router_kernel():
+    """kq.moe_router_topk when the mlx_kquant build has its sigmoid arm,
+    else None. Read from the module at each call, so a wrapper installed
+    after the first call still sees every pick."""
+    if not _kq_router_ready():
         return None
-    return fn
+    import mlx_kquant as kq
+
+    return kq.moe_router_topk
 
 
 @functools.cache
