@@ -209,6 +209,10 @@ def test_tables_memory_holds_the_tables_while_the_whole_load_fits(
     assert not ts._selected(30, 150, 160, False, arch="hy_v4_flash")
     assert ts._selected(30, 150, 130, False, arch="hy_v4_flash")
     assert ts.holds_tables("hy_v4_flash") and not ts.holds_tables("deepseek41")
+    # qwen4exp gathers its table per layer and holds it the same way.
+    assert ts.holds_tables("qwen4exp")
+    assert not ts.tables_bring_under(150, 30, 160, arch="qwen4exp")
+    assert ts.tables_bring_under(150, 30, 130, arch="qwen4exp")
     assert ts.holds_tables("deepseek41", memory)
     for word, value in ((" Disk ", "1"), ("AUTO", ""), ("memory", "memory"),
                         ("1", "1"), ("0", "0")):

@@ -81,7 +81,8 @@ class ArchTables(NamedTuple):
     # KQ_FILE_ROWS_CACHE_BYTES), when the user set neither cache variable.
     file_rows_cache_bytes: int = 0
     # A row read from the file still costs a step its wait on the read
-    # (hy_v4_flash: 0.5 ms a decode token, a fifth of a prefill chunk), so
+    # (hy_v4_flash: 0.5 ms a decode token, a fifth of a prefill chunk;
+    # qwen4exp: 2 to 4% of a decode step or speculative round), so
     # the load holds the tables in memory whenever the whole of it fits
     # the budget, and reads them from the file only when it is over
     # (``tables_bring_under``), a stream flag or GMLX_STREAM_PLE=1 asks,
@@ -123,6 +124,7 @@ STREAMABLE_TABLES: dict[str, ArchTables] = {
                                "per_layer_token_embd.weight"),),
         label="per-layer embedding table",
         file_rows_cache_bytes=256 << 20,
+        holds_when_fits=True,
     ),
     "deepseek_v41": ArchTables(
         arch="deepseek41",

@@ -234,6 +234,69 @@ def test_the_sizings_with_a_held_table_are_main_s(monkeypatch, tmp_path,
                 < sm.resolve_cache_limit(None, [(path, None, disk)], ws)[0])
 
 
+def _qwen4_gguf(tmp_path):
+    """A qwen4exp GGUF with a 1.2 MB iq4_nl per-layer table. Returns its
+    path and table bytes."""
+    import numpy as np
+
+    gguf = pytest.importorskip("gguf")
+    wire = np.zeros((4096, 16 * 18), dtype=np.uint8)
+    path = str(tmp_path / "Qwen4-IQ4_NL.gguf")
+    w = gguf.GGUFWriter(path, "qwen4exp")
+    w.add_tensor("per_layer_token_embd.weight", wire,
+                 raw_dtype=gguf.GGMLQuantizationType.IQ4_NL)
+    w.add_tensor("token_embd.weight", np.zeros((64, 64), np.float32),
+                 raw_dtype=gguf.GGMLQuantizationType.F32)
+    w.write_header_to_file()
+    w.write_kv_data_to_file()
+    w.write_tensors_to_file()
+    w.close()
+    return path, wire.nbytes
+
+
+def test_qwen4_s_held_table_is_priced_as_main_prices_it(monkeypatch,
+                                                        tmp_path):
+    """Main reads Qwen4's per-layer table from the file whenever the rest
+    of the model fits the budget, and a serve maps it outside MLX's
+    tracker under the wired cap. Held, it is room: the pool footprint,
+    the weights and the auto MLX cache limit of a serve are main's,
+    before the check before the load latches the hold and after. A run
+    or chat, which no reclaim serves, counts the table it holds, and
+    the one it reads from the file it does not."""
+    import gmlx.device as device
+    import gmlx.serve.memory as sm
+    import gmlx.stream.table_stream as ts
+    from gmlx.load.discovery import text_tensor_bytes
+    from gmlx.serve.residency_footprint import _plain_footprint
+
+    path, table = _qwen4_gguf(tmp_path)
+    size = os.path.getsize(path)
+    monkeypatch.setattr(device, "stream_budget_bytes",
+                        lambda: text_tensor_bytes(path))
+    monkeypatch.setattr(ts, "_HOLD_ALLOWED", set())
+    monkeypatch.setattr(ts, "_FOR_MEMORY", set())
+    monkeypatch.setattr(ts, "_FORCED", False)
+    monkeypatch.setattr(ts, "untracked_tables_supported", lambda: True)
+    monkeypatch.setattr(cap, "_CAP", True)
+    monkeypatch.delenv("GMLX_CACHE_LIMIT_GB", raising=False)
+    monkeypatch.setattr(sm, "_AUTO_FLOOR", 0)
+    # Weights past the pressure share, so the limit reads them.
+    ws = size - table + 4096
+    disk = {"GMLX_STREAM_PLE": "1"}
+    for latched in (False, True):
+        ts.allow_table_hold(path, latched)
+        assert _plain_footprint(path, size) == size - table
+        assert sm.model_weight_bytes(path) == size - table
+        assert (sm.resolve_cache_limit(None, [(path, None, None)], ws)
+                == sm.resolve_cache_limit(None, [(path, None, disk)], ws))
+        run = sm.model_weight_bytes(path, held_room=False)
+        assert run == (size if latched else size - table)
+    # A pinned table is a weight on any load.
+    pinned = {"GMLX_STREAM_PLE": "memory"}
+    assert sm.model_weight_bytes(path, env=pinned) == size
+    assert _plain_footprint(path, size, pinned) == size
+
+
 def _gate(monkeypatch, free_gb, kernel=None):
     """The load gate on ``free_gb`` of free working set, beside the held
     tables (``headroom_bytes`` counts them as room)."""

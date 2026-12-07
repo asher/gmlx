@@ -1456,6 +1456,7 @@ def _table_only_header(monkeypatch, budget=130 * GB, unwired=1000 * GB,
         bmod, "kv_room_bytes", lambda *a, resident=False, **k: SimpleNamespace(
             bytes=room if resident else room + 50 * GB, priced=False, depth=0))
     monkeypatch.setattr(ts, "_EXPERTS_FOR_MEMORY", {})
+    monkeypatch.setattr(ts, "_HOLD_ALLOWED", set())
     monkeypatch.setattr(ts, "untracked_tables_supported", lambda: False)
 
     monkeypatch.setattr(cap, "streamed_expert_bytes", lambda p: 100 * GB)
@@ -1511,15 +1512,18 @@ def test_a_plain_build_whose_table_brings_it_under_prices_the_resident_experts(
     """Over the budget, a table that alone brings the model under it
     streams and the experts stay resident: admission, the entry, the boot
     table and the build credit discount the table alone. ``whole``: the
-    150 GB file under a 160 GB budget: the table streams all the same, on
-    the budget step, so the gate never judges the file with its table and
-    no step is latched for the memory free now."""
+    150 GB file under a 160 GB budget, whose check clears the whole set:
+    the load holds the table, which a reclaim can drop, so admission, the
+    entry and the boot table price it as room, as for the table read from
+    the file, the gate never judges the file with its table, nothing is
+    credited and no line says the table is offloaded. No step is latched
+    for the memory free now."""
     import gmlx.serve.capacity as cap
     import gmlx.stream.table_stream as ts
 
     monkeypatch.setattr(ts, "_FOR_MEMORY", set())
     _table_only_header(monkeypatch, budget=(160 if whole else 130) * GB)
-    model = SimpleNamespace(_kq_streaming=False, tables=True)
+    model = SimpleNamespace(_kq_streaming=False, tables=not whole)
     pool, tables, credits, asked = _table_only_pool(monkeypatch, model)
 
     def gate(gate_bytes, *a, quiet=False, **k):
@@ -1534,11 +1538,13 @@ def test_a_plain_build_whose_table_brings_it_under_prices_the_resident_experts(
     assert asked == [120 * GB]   # no arena or ring
     assert entry.footprint == 120 * GB
     assert tables == [120 * GB]
-    assert [c[1] for c in credits[0].values()] == [30 * GB]
+    assert [c[1] for c in credits[0].values()] == ([] if whole
+                                                    else [30 * GB])
     assert not ts.tables_for_memory("a.gguf")
     line = ("[stream] a.gguf: per-layer embedding table of "
             f"{30 * GB / 1e9:.1f} GB offloaded to disk")
-    assert caplog.text.count(line) == 1
+    lines = 0 if whole else 1
+    assert caplog.text.count(line) == lines
     # Unloaded, then deferred: a build the gate defers logs no line.
     assert pool.evict("a.gguf")
     assert not ts.tables_for_memory("a.gguf")
@@ -1551,9 +1557,9 @@ def test_a_plain_build_whose_table_brings_it_under_prices_the_resident_experts(
             pytest.raises(cap.LoadDeferred):
         pool.acquire("a.gguf", None, "auto",
                      build_spec=SimpleNamespace(stream=None))
-    assert caplog.text.count(line) == 1
+    assert caplog.text.count(line) == lines
     if whole:
-        # Then built with the memory to hold it whole: the table streams
+        # Then built with the memory to hold it whole: the table is held
         # again, and the build is priced the same.
         monkeypatch.setattr(cap, "preload_gate", lambda *a, **k: None)
         with caplog.at_level("WARNING", logger="gmlx.serve.residency"):
@@ -1562,7 +1568,8 @@ def test_a_plain_build_whose_table_brings_it_under_prices_the_resident_experts(
         pool.release(entry)
         assert asked[1:] == [120 * GB] * 2
         assert entry.footprint == 120 * GB
-        assert caplog.text.count(line) == 2
+        assert ts.table_hold_allowed("a.gguf")
+        assert caplog.text.count(line) == 0
         assert "re-pricing" not in caplog.text
 
 
@@ -1719,9 +1726,9 @@ def test_a_plain_moe_build_is_judged_with_its_kv_room_before_the_load(
 def test_a_build_right_after_an_unload_keeps_its_experts_in_memory(
         monkeypatch):
     """The check reads 130 GB not wired while the model unloaded for the
-    build unwires its pages, and 200 GB once they land: the 120 GB set
+    build unwires its pages, and 200 GB once they land: the 150 GB set
     beside its 20 GB room is judged on the memory that landed, and its
-    experts stay in memory."""
+    experts stay in memory, its table held as the room a reclaim frees."""
     import gmlx.serve.capacity as cap
     import gmlx.stream.table_stream as ts
 
@@ -1736,12 +1743,12 @@ def test_a_build_right_after_an_unload_keeps_its_experts_in_memory(
         return sample()
 
     monkeypatch.setattr(cap, "_settle_unwired", settle)
-    model = SimpleNamespace(_kq_streaming=False, tables=True)
+    model = SimpleNamespace(_kq_streaming=False, tables=False)
     pool, tables, _credits, _asked = _table_only_pool(monkeypatch, model)
     entry = pool.acquire("a.gguf", None, "auto",
                          build_spec=SimpleNamespace(stream=None))
     pool.release(entry)
-    assert landed
+    assert landed and ts.table_hold_allowed("a.gguf")
     assert entry.footprint == 120 * GB and tables == [120 * GB]
 
 
