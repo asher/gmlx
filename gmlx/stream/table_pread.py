@@ -779,16 +779,26 @@ def held_table_params(model) -> set[str]:
             if getattr(mod, "_kq_table_in_ram", False)}
 
 
-def drop_held_tables(model) -> int:
+def prepare_drop(model):
+    """What ``drop_held_tables`` maps and reads ahead for ``model``, made
+    off its worker (``table_stream.prepare_gathered_drop``), or None. A
+    table held as its file bytes needs none."""
+    from .table_stream import prepare_gathered_drop
+
+    return prepare_gathered_drop(model)
+
+
+def drop_held_tables(model, prepared=None) -> int:
     """Read every table ``install_deferred_tables`` holds in memory from
     the file instead, and free its bytes: a load whose resident wire
     stopped streams its experts, and the memory the wire found short
     holds no table either. The per-layer tables a load holds by its
-    arch's rule go too (``table_stream.drop_gathered_tables``). Returns
-    the bytes dropped."""
+    arch's rule go too (``table_stream.drop_gathered_tables``), through
+    the maps ``prepare_drop`` made for them (``prepared``). Returns the
+    bytes dropped."""
     from .table_stream import drop_gathered_tables, streamable_tables_for
 
-    gathered = dropped = drop_gathered_tables(model)
+    gathered = dropped = drop_gathered_tables(model, prepared=prepared)
     for _, mod in streamable_tables_for(model, include_in_ram=True):
         if not getattr(mod, "_kq_table_in_ram", False):
             continue

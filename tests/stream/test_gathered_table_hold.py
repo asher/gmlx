@@ -212,6 +212,90 @@ def test_a_held_table_drops_to_an_untracked_map_under_the_cap(
     assert ts.drop_gathered_tables(model) == 0
 
 
+class _RowHash:
+    """A host row hash: each token reads its own row."""
+
+    context_len = 0
+    eos_token_id = 0
+
+    def __call__(self, ids):
+        return np.asarray(ids, dtype=np.int64)[..., None]
+
+
+class _HashedModel(_Model):
+    """A qwen4exp model whose table is read ahead once it streams."""
+
+    def table_row_hashes(self):
+        return {"model.ple_embed": _RowHash()}
+
+
+@gpu_only
+@pytest.mark.skipif(not ts.untracked_tables_supported(),
+                    reason="mlx-kquant has no load_gguf(untracked=...)")
+def test_a_drop_a_load_asks_for_is_made_off_the_worker(q4_gguf, monkeypatch):
+    """A reclaim from another thread, as a load beside the model asks,
+    maps the table again and makes its read-ahead on a thread of its own
+    while the worker steps on with the held map. At its next boundary the
+    worker only swaps them in: it maps nothing and starts no thread, so a
+    request on it waits for no lock or thread start the load holds up,
+    and the rows it gathers are the same."""
+    import threading
+
+    import mlx_kquant as kq
+
+    import gmlx.stream.table_readahead as tra
+
+    path, table = q4_gguf
+    assert capacity.decide_cap([(path, None)])
+    ts.allow_table_hold(path)
+    ref = _Model(kq.load_gguf(path, zero_copy=False)[0])
+    ids = mx.array(IDS, dtype=mx.int32)
+    want = ref.model.ple_embed(ids)
+    mx.eval(want)
+    model = _HashedModel(_load(path))
+    mx.eval(model.parameters())
+    assert ts.hold_gathered_tables(model, path) == table
+    maps: list = []
+    mapped = ts._map_untracked
+    monkeypatch.setattr(ts, "_map_untracked", lambda held, old: (
+        maps.append(threading.get_ident()) or mapped(held, old)))
+    starts: list = []
+    start = threading.Thread.start
+    monkeypatch.setattr(threading.Thread, "start", lambda self: (
+        starts.append(threading.get_ident()) or start(self)))
+    ready, go, done = threading.Event(), threading.Event(), threading.Event()
+    box: dict = {}
+
+    def worker():
+        box["me"] = threading.get_ident()
+        th.hold(model, table)
+        th.at_step_boundary()
+        ready.set()
+        go.wait(10)
+        th.at_step_boundary()
+        done.set()
+
+    t = threading.Thread(target=worker, daemon=True)
+    t.start()
+    try:
+        assert ready.wait(5)
+        assert th.reclaim_held_tables(table, wait=False) == 0
+        (h,) = th._HOLDERS.values()
+        assert h.prep[0].wait(10)
+        go.set()
+        assert done.wait(10)
+        assert maps and box["me"] not in maps
+        assert box["me"] not in starts
+        emb = model.model.ple_embed
+        assert emb._kq_table_untracked and emb._kq_table_streamed
+        assert tra.readahead_of(model) is not None
+        assert th.dropping() == 0 and h.done.is_set() and h.freed
+        assert bool(mx.all(emb(ids) == want))
+    finally:
+        go.set()
+        t.join(5)
+
+
 @gpu_only
 def test_a_held_table_outside_the_cap_streams_tracked_as_on_main(
         q4_gguf, monkeypatch):

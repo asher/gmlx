@@ -1210,7 +1210,62 @@ def _erase_resident(model, arr) -> None:
         arrays[:] = [a for a in arrays if a is not arr]
 
 
-def drop_gathered_tables(model, alone: bool = True) -> int:
+class PreparedDrop:
+    """What a drop of ``model``'s held tables maps and reads ahead, made
+    before it by ``prepare_gathered_drop`` off the worker that steps the
+    model: by ``id`` of each table, its map outside MLX's tracker
+    (``maps``) and its read-ahead (``aheads``). The drop takes them;
+    ``close`` lets go of the read-aheads it did not take."""
+
+    def __init__(self):
+        self.maps: dict = {}
+        self.aheads: dict = {}
+
+    def close(self) -> None:
+        aheads, self.aheads = self.aheads, {}
+        self.maps = {}
+        for ra in aheads.values():
+            try:
+                ra.close()
+            except Exception:
+                _log.debug("[tables] a read-ahead made for a drop did not "
+                           "close", exc_info=True)
+
+
+def prepare_gathered_drop(model) -> PreparedDrop | None:
+    """Map the tables ``hold_gathered_tables`` marked on ``model`` outside
+    MLX's tracker, as ``drop_gathered_tables`` does, and make their
+    read-aheads, on the calling thread: a reclaim's, while the model's
+    worker steps on with the held map. The drop then only swaps them in,
+    so a request on that worker waits for no map, no thread start and no
+    lock the load beside it holds. None when there is none to make."""
+    from .table_readahead import table_readahead_ahead
+
+    out = PreparedDrop()
+    try:
+        for host in _table_hosts(model):
+            for _, mod in streamable_tables_for(host):
+                held = getattr(mod, "_kq_table_held", None)
+                if held is None:
+                    continue
+                new = _map_untracked(held, mod["weight"])
+                if new is None:
+                    continue
+                out.maps[id(mod)] = new
+                ra = table_readahead_ahead(host, mod, held.path, new,
+                                           held.sources or {})
+                if ra is not None:
+                    out.aheads[id(mod)] = ra
+    except BaseException:
+        out.close()
+        raise
+    if not out.maps:
+        return None
+    return out
+
+
+def drop_gathered_tables(model, alone: bool = True,
+                         prepared: PreparedDrop | None = None) -> int:
     """Read the tables ``hold_gathered_tables`` marked on ``model`` from
     the file from now on, as a load that streams them reads them, and let
     go of the memory they held. In a process under the wired cap each
@@ -1220,8 +1275,9 @@ def drop_gathered_tables(model, alone: bool = True) -> int:
     credited as streamed, and the wired limit is pinned, as for any
     tracked table that streams. ``alone`` False leaves the read-ahead and
     the credit to the install that follows
-    (``expert_streaming.install_expert_streaming``). Returns the bytes
-    dropped."""
+    (``expert_streaming.install_expert_streaming``). ``prepared``: the
+    maps and read-aheads ``prepare_gathered_drop`` made for it already,
+    which it takes. Returns the bytes dropped."""
     dropped = tracked = 0
     path = sources = None
     untracked = False
@@ -1234,7 +1290,10 @@ def drop_gathered_tables(model, alone: bool = True) -> int:
             object.__setattr__(mod, "_kq_table_held", None)
             path, sources = held.path, held.sources
             old = mod["weight"]
-            new = _map_untracked(held, old)
+            new = (None if prepared is None
+                   else prepared.maps.pop(id(mod), None))
+            if new is None:
+                new = _map_untracked(held, old)
             if new is None:
                 tracked += int(old.nbytes)
             else:
@@ -1259,7 +1318,9 @@ def drop_gathered_tables(model, alone: bool = True) -> int:
 
         # No warm: the held map kept the table's pages in the page cache,
         # and a walk of them would only take the worker's time.
-        attach_table_readahead(model, path, warm=False, sources=sources)
+        attach_table_readahead(model, path, warm=False, sources=sources,
+                               ready=None if prepared is None
+                               else prepared.aheads)
     return dropped
 
 

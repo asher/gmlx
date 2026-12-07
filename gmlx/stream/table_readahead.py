@@ -514,11 +514,13 @@ def read_ahead(batch, n: int) -> None:
         _log.debug("table read-ahead plan failed", exc_info=True)
 
 
-def _mapped_bytes(mod, src):
-    """The table of ``mod`` as the model maps it, a flat uint8 view, or
-    None when it is not the file's bytes one to one."""
+def _mapped_bytes(mod, src, weight=None):
+    """The table of ``mod`` as the model maps it, or ``weight`` when
+    given, a flat uint8 view, or None when it is not the file's bytes one
+    to one."""
     try:
-        weight = mod["weight"] if "weight" in mod else None
+        if weight is None and "weight" in mod:
+            weight = mod["weight"]
         if weight is None or weight.nbytes != src.rows * src.row_bytes:
             return None
         view = np.asarray(weight)
@@ -531,15 +533,42 @@ def _mapped_bytes(mod, src):
         return None
 
 
+def table_readahead_ahead(host, mod, gguf_path: str | None, weight,
+                          sources: dict):
+    """The read-ahead ``attach_table_readahead`` would attach to ``mod``,
+    a table of ``host`` that a drop maps again as ``weight``, made now,
+    off the worker that steps the model, or None when it would attach
+    none. The drop hands it to the attach (``ready``)."""
+    if not readahead_enabled() or not gguf_path:
+        return None
+    from .table_stream import STREAMABLE_TABLES, streamable_tables_for
+
+    hashes = getattr(host, "table_row_hashes", None)
+    spec = STREAMABLE_TABLES.get(getattr(host, "model_type", None))
+    if not callable(hashes) or spec is None:
+        return None
+    tier = next((t for t, m in streamable_tables_for(host) if m is mod),
+                None)
+    hasher = None if tier is None else hashes().get(tier.param_path)
+    src = None if tier is None else sources.get(tier.gguf_name)
+    if hasher is None or src is None:
+        return None
+    return TableReadAhead(src.path, src.offset, src.rows, src.row_bytes,
+                          hasher, table_bytes=_mapped_bytes(mod, src, weight))
+
+
 def attach_table_readahead(model, gguf_path: str | None, *,
                            warm: bool = False,
-                           sources: dict | None = None) -> bool:
+                           sources: dict | None = None,
+                           ready: dict | None = None) -> bool:
     """Attach a read-ahead to the streamed table of ``model`` its load
     mapped untracked, whose model hashes its rows on the host
     (``table_row_hashes``), and hang it on ``model``, the streaming
     owner. ``warm`` lets its first prefill chunk start the read of the
     whole table (a load that keeps its experts in memory). ``sources``
-    (``table_pread._table_sources``) spares the header read. Returns
+    (``table_pread._table_sources``) spares the header read. ``ready``:
+    by ``id`` of a table, its read-ahead made already
+    (``table_readahead_ahead``); the attach takes it out. Returns
     whether it attached one. Idempotent."""
     if (not readahead_enabled() or not gguf_path
             or getattr(model, _ATTR, None) is not None):
@@ -571,9 +600,11 @@ def attach_table_readahead(model, gguf_path: str | None, *,
             if hasher is None or src is None:
                 continue
             try:
-                ra = TableReadAhead(src.path, src.offset, src.rows,
-                                    src.row_bytes, hasher,
-                                    table_bytes=_mapped_bytes(mod, src))
+                ra = None if ready is None else ready.pop(id(mod), None)
+                if ra is None:
+                    ra = TableReadAhead(src.path, src.offset, src.rows,
+                                        src.row_bytes, hasher,
+                                        table_bytes=_mapped_bytes(mod, src))
             except OSError as exc:
                 loadlog.warn(f"[stream] {spec.label} not read ahead: {exc}")
                 return False

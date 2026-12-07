@@ -57,7 +57,7 @@ _RECORD_TOKENS = 4096
 class _Holder:
     __slots__ = ("ref", "key", "nbytes", "seq", "thread", "steps", "asked",
                  "done", "freed", "wake", "record", "records", "recorded",
-                 "__weakref__")
+                 "prep", "__weakref__")
 
     def __init__(self, model, nbytes: int, record=None):
         self.ref = weakref.ref(model)
@@ -82,6 +82,9 @@ class _Holder:
         self.record = record
         self.records: collections.deque = collections.deque()
         self.recorded = 0
+        # (set when made, what ``table_pread.prepare_drop`` made): the
+        # drop's maps, made off the worker once a reclaim asks.
+        self.prep = None
 
 
 _HOLDERS: dict[int, _Holder] = {}
@@ -159,7 +162,14 @@ def _leave(h: _Holder, freed: bool) -> None:
             return
         del _HOLDERS[h.key]
         h.freed = freed
+        made = None
+        if h.prep is not None:
+            made, h.prep[1] = h.prep[1], None
     h.done.set()
+    if made is not None:
+        # Made for a drop that will not run: the worker ended, or the
+        # model went.
+        made.close()
 
 
 def _collected(href) -> None:
@@ -341,9 +351,11 @@ def reclaim_held_tables(need: int, wait: bool = True) -> int:
             asked += h.nbytes
             picks.append(h)
     for h in picks:
-        if h.thread != me and h.wake is not None:
-            # An idle worker drops at once, not when its wait ends.
-            h.wake()
+        if h.thread != me:
+            _prepare(h)
+            if h.wake is not None:
+                # An idle worker drops at once, not when its wait ends.
+                h.wake()
     freed = 0
     for h in picks:
         if h.thread == me:
@@ -396,6 +408,38 @@ def await_dropping() -> int:
     return freed
 
 
+def _prepare(h: _Holder) -> None:
+    """Make ``h``'s drop's maps and read-aheads on a thread of their own
+    (``table_pread.prepare_drop``), so its worker, which may be in a
+    request, waits at the drop for no map, no thread start and no lock a
+    load beside it holds."""
+    prep = h.prep = [threading.Event(), None]
+
+    def run():
+        try:
+            model = h.ref()
+            made = None
+            if model is not None:
+                from .table_pread import prepare_drop
+
+                made = prepare_drop(model)
+                del model
+            with _LOCK:
+                late = h.done.is_set()
+                if not late:
+                    prep[1] = made
+            if late and made is not None:
+                made.close()
+        except Exception:
+            _log.debug("[tables] the drop's maps were not made ahead; the "
+                       "drop makes them", exc_info=True)
+        finally:
+            prep[0].set()
+
+    threading.Thread(target=run, daemon=True,
+                     name="gmlx-table-drop-prep").start()
+
+
 def _drop(h: _Holder) -> int:
     """On ``h``'s worker: drop its tables, and return the bytes freed. A
     drop that raises is logged and frees nothing: the table stays, priced
@@ -406,13 +450,22 @@ def _drop(h: _Holder) -> int:
         return 0
     from .table_pread import drop_held_tables
 
+    prepared = None
+    if h.prep is not None:
+        h.prep[0].wait(_WAIT_S)
+        with _LOCK:
+            prepared, h.prep[1] = h.prep[1], None
     try:
-        dropped = drop_held_tables(model)
+        dropped = (drop_held_tables(model) if prepared is None
+                   else drop_held_tables(model, prepared=prepared))
     except Exception:
         _log.warning("[tables] dropping a held table failed; it stays in "
                      "memory", exc_info=True)
         _failed(h, model)
         return 0
+    finally:
+        if prepared is not None:
+            prepared.close()
     if dropped:
         _log.warning("[tables] the tables held in memory, %.1f GB, are "
                      "read from the file: another load or cache needs the "

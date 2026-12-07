@@ -236,14 +236,14 @@ def test_a_busy_qwen4_drops_its_table_between_two_steps(
     real = tpr.drop_held_tables
     scan = hs.scan_gguf
 
-    def drop(model):
+    def drop(model, **made):
         drops.append((threading.get_ident(), len(steps)))
         # The hold read the headers the drop needs, the read-ahead's too.
         monkeypatch.setattr(hs, "scan_gguf",
                             lambda p, *a, **k: reads.append(p)
                             or scan(p, *a, **k))
         try:
-            return real(model)
+            return real(model, **made)
         finally:
             monkeypatch.setattr(hs, "scan_gguf", scan)
 
