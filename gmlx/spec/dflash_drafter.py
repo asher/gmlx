@@ -134,6 +134,9 @@ _HEAD_BLOCK = 128
 # Rows a batched DFlash 2 round verifies at most, every row's block
 # together: a batch of B rows drafts at most this over B a row (and two).
 _BATCH_ROWS = max(2, env_int("GMLX_DFLASH_BATCH_ROWS", 16))
+# Block of a batched round, bonus row included. Qwen4 Q4_K_S, code, 2
+# streams: blocks of 4 run 332 to 349 tok/s against 277 to 293 at 8.
+_BATCH_BLOCK = max(2, env_int("GMLX_DFLASH_BATCH_BLOCK", 4))
 # A run shorter than this share of the vocabulary is not skipped.
 _HEAD_SKIP_MIN = 1 / 8
 
@@ -2136,8 +2139,9 @@ class DFlash2Drafter(DFlashDrafter):
     # norms, convs and MLP take the rows together, attention runs a row at a
     # time on the row's ring, and the head and the greedy walk run a row at
     # a time with the row's own head id range. A batch verifies whole
-    # blocks (no row cut) of at most _BATCH_ROWS rows in all. One row stays
-    # on the live ring (``_rows`` None) as a scalar generation runs it.
+    # blocks (no row cut) of _BATCH_BLOCK, at most _BATCH_ROWS rows in all.
+    # One row stays on the live ring (``_rows`` None) as a scalar
+    # generation runs it.
 
     keeps_rows_apart = True
     _rows: Optional[list] = None
@@ -2197,7 +2201,8 @@ class DFlash2Drafter(DFlashDrafter):
     def _draft_rows(self, last_bonus, block_size: int, token_dtype) -> mx.array:
         rows = self._rows or []
         B = len(rows)
-        bs = min(int(block_size), max(2, _BATCH_ROWS // max(B, 1)))
+        bs = min(int(block_size), _BATCH_BLOCK,
+                 max(2, _BATCH_ROWS // max(B, 1)))
         if bs > self._native_block_size:
             raise RuntimeError(
                 f"{type(self).__name__} drafts at most "

@@ -108,6 +108,11 @@ _MTP_WIDTH_LIMIT_BY_MODEL_TYPE = {
     # The DFlash2 loader stamps hard_limit=1 for every target.
     "ricursive": 1,
 }
+# The qwen4_exp native head batches up to 8 rows: its verify goes out in
+# layer groups as it is built and keeps B x block within 16 rows. Q4_K_S,
+# summed tok/s over plain: code 2 streams 1.37x, 4 streams 1.25x, prose 4
+# streams 1.04x, 8 streams (wide set) 1.20x.
+_QWEN4_MTP_BATCH_CAP = 8
 # Unknown arch: cap conservatively rather than opting a new family into the
 # losing regime. Uncapped is earned by measurement, not inherited by default.
 _MTP_WIDTH_CAP_FALLBACK = 2
@@ -204,6 +209,9 @@ def _stamp_mtp_width_cap(drafter, model_type: str, *, target=None,
     try:
         drafter.mtp_width_cap = cap
         drafter.mtp_width_limit = limit
+        # A measured batch width also parks a batch that stops paying
+        # (speculative._BatchPark).
+        drafter.batch_park = measured_cap is not None and cap != 1
         # Read by the mixed-batch policy (speculative._mixed_policy).
         drafter.mtp_target_moe = bool(target_moe)
         # The model's context_copy config key (load-window env), read by
@@ -1016,7 +1024,8 @@ def _build_qwen4exp_mtp_drafter(arrays, kquant_meta, d_arch: str | None, meta,
     validate_drafter(drafter)
     log("[mtp] drafter bound to target embeddings + LM head")
     _patch_draft_head_quantized(drafter)
-    _stamp_mtp_width_cap(drafter, "qwen4_exp", target=target, log=log)
+    _stamp_mtp_width_cap(drafter, "qwen4_exp", target=target,
+                         measured_cap=_QWEN4_MTP_BATCH_CAP, log=log)
     log(f"[mtp] drafter: {drafter.prepare_runtime()} float32-row projections")
     return drafter
 

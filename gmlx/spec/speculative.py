@@ -4155,6 +4155,85 @@ _width_cap_memo: tuple[str, int | None] = ("", None)
 # costs more than it saves.
 _RESUME_MIN_REMAINING = 32
 
+# Batch park policy (_BatchPark): a batch of two or more rows speculates
+# while its rounds beat the plain step of its width.
+_PARK_ON = env_bool("GMLX_SPEC_BATCH_PARK", True)
+_PARK_WINDOW = max(2, env_int("GMLX_SPEC_PARK_WINDOW", 12))
+_PARK_PROBE = max(4, env_int("GMLX_SPEC_PARK_PROBE", 12))
+_PARK_COOLDOWN = max(1, env_int("GMLX_SPEC_PARK_COOLDOWN", 64))
+_PARK_MARGIN = env_float("GMLX_SPEC_PARK_MARGIN", 0.02)
+# Plain steps after a switch whose time is the switch's, not a step's.
+_PARK_SKIP = 2
+# Plain step ms by (target id, width) for the process: a width's plain step
+# does not depend on the text, so one batch's measure serves the next.
+_PLAIN_STEP_MS: dict = {}
+
+
+class _BatchPark:
+    """Whether a batch of two or more rows speculates or decodes plain.
+
+    A window of _PARK_WINDOW speculative rounds at one width gives the
+    batch's rate: tokens a row over the rounds' wall time. The plain step
+    of that width (_PLAIN_STEP_MS, from parked rounds) gives the plain rate.
+    With no plain step known, the batch parks _PARK_PROBE steps to measure
+    one, then speculates again unless the window lost. A window that loses
+    by _PARK_MARGIN parks the batch for a cooldown that doubles each time
+    it loses again; a winning window resets the cooldown. A new width
+    starts a new window. Wall time runs from one round's end to the next,
+    so it holds the host's whole round."""
+
+    def __init__(self, lm):
+        self.key = id(lm)
+        self.width = 0
+        self.rounds: list = []
+        self.left = 0
+        self.skip = 0
+        self.cool = _PARK_COOLDOWN
+        self.pending = None
+
+    def ready(self) -> bool:
+        return self.left <= 0
+
+    def spec_round(self, width: int, ms: float, tokens: float):
+        """Book a speculative round; the window's rate when it parks the
+        batch, else None."""
+        if width < 2:
+            return None
+        if width != self.width:
+            self.width, self.rounds = width, []
+        self.rounds.append((ms, tokens))
+        if len(self.rounds) < _PARK_WINDOW:
+            return None
+        rounds, self.rounds = self.rounds, []
+        rate = sum(t for _, t in rounds) / max(1e-9, sum(m for m, _ in rounds))
+        plain = _PLAIN_STEP_MS.get((self.key, width))
+        self.skip = _PARK_SKIP
+        if plain is None:
+            self.pending, self.left = rate, _PARK_PROBE
+            return rate
+        if rate * plain >= 1.0 + _PARK_MARGIN:
+            self.cool = _PARK_COOLDOWN
+            return None
+        self.left, self.cool = self.cool, min(self.cool * 2, 64 * _PARK_COOLDOWN)
+        return rate
+
+    def plain_round(self, width: int, ms: float) -> None:
+        """Book a plain step of a parked batch."""
+        if self.skip > 0:
+            self.skip -= 1
+        elif width >= 2:
+            key = (self.key, width)
+            old = _PLAIN_STEP_MS.get(key)
+            _PLAIN_STEP_MS[key] = ms if old is None else 0.75 * old + 0.25 * ms
+        self.left -= 1
+        if self.left <= 0 and self.pending is not None:
+            # The probe's end: the window before it decides.
+            plain = _PLAIN_STEP_MS.get((self.key, width))
+            if plain is not None and self.pending * plain < 1.0 + _PARK_MARGIN:
+                self.left, self.cool = self.cool, min(
+                    self.cool * 2, 64 * _PARK_COOLDOWN)
+            self.pending = None
+
 
 def _mtp_width_cap(drafter, lm=None) -> int:
     """Effective MTP batch-width cap: speculate only while the live decode
@@ -4881,10 +4960,17 @@ def _owned_decode_rounds_batch(
         k = lp_cap if any(rows[j].top_k > 0 for j in want) else 0
         return eff, eff is None, want, k
 
-    def _trip_width_gate(width: int) -> None:
-        """Latch the batch into plain decode until it drains under the cap."""
+    def _trip_width_gate(width: int, why: str = "") -> None:
+        """Latch the batch into plain decode until it drains under the cap,
+        or (``why``) for a park."""
         nonlocal gated
         gated = True
+        if why:
+            if row_ends_on:
+                _row_ends.disarm(prompt_cache)
+                _row_ends.disarm(getattr(drafter, "_cache", None))
+            _log_width_cap_once(f"park: B={width} {why}")
+            return
         if row_ends_on:
             # Plain decode reads right-justified rows.
             _row_ends.disarm(prompt_cache)
@@ -4923,8 +5009,14 @@ def _owned_decode_rounds_batch(
             _eval_cache(c)
 
     def _resume_ready() -> bool:
-        """A gated batch back under the cap may re-arm and speculate again."""
-        if not cap or len(active_idx) > cap:
+        """A gated batch back under the cap may re-arm and speculate again,
+        once a park (_BatchPark) has run its steps."""
+        if park is not None and parked_batch:
+            if not park.ready():
+                return False
+        elif not cap:
+            return False
+        if cap and len(active_idx) > cap:
             return False
         if not env_bool("GMLX_MTP_RESUME", True):
             return False
@@ -5132,6 +5224,11 @@ def _owned_decode_rounds_batch(
 
     _round_log_session(max(positions) if positions else 0, max_tokens)
     _prev_end = time.perf_counter()
+    # Batches of two or more rows park while plain decode outpaces them, on
+    # a drafter whose batch width was measured (batch_park, mtp_load).
+    park = (_BatchPark(lm) if _PARK_ON and not mixed
+            and getattr(drafter, "batch_park", False) else None)
+    parked_batch = False
     # As in the B=1 loop: a deferred prefill clear runs at the first
     # round's end.
     _last_clear = (sum(emitted) - 256 if deferred_clear.pending()
@@ -5152,6 +5249,7 @@ def _owned_decode_rounds_batch(
         if gated and not packed_gate and _resume_ready():
             if _gated_pending is None:
                 gated = False
+                parked_batch = False
                 need_arm = True
                 _one_row_relayout()
                 _log_width_cap_once(
@@ -5190,6 +5288,9 @@ def _owned_decode_rounds_batch(
                     forced = forced[:max(1, budget_left)]
                     forced_queue.clear()
 
+        kind = ("plain" if gated else "arm" if need_arm
+                else "forced" if forced is not None
+                else "mixed" if mixed else "spec")
         if gated:
             # Plain decode round, double-buffered the way stock
             # GenerationBatch._step is: dispatch the NEXT round's forward from
@@ -5649,7 +5750,21 @@ def _owned_decode_rounds_batch(
                    verify_ms=(_tv - _td) * 1e3 if _ROUND_PROFILE else None,
                    walk_ms=(_t1 - _tv) * 1e3 if _ROUND_PROFILE else None,
                    gap_ms=_gap, rows=len(log_rows))
-        _prev_end = time.perf_counter()
+        _now = time.perf_counter()
+        if park is not None and n_active >= 2:
+            ms = (_now - _prev_end) * 1e3
+            if kind == "plain" and parked_batch:
+                park.plain_round(n_active, ms)
+            elif kind == "spec" and not gated:
+                lost = park.spec_round(
+                    n_active, ms,
+                    sum(len(t) for t in new_tokens_list) / n_active)
+                if lost is not None:
+                    parked_batch = True
+                    _trip_width_gate(
+                        n_active, f"speculates {lost:.4f} tok/ms a row; plain "
+                        "decode while parked")
+        _prev_end = _now
 
 
 def _slice_shared_kv_batch(

@@ -18,7 +18,8 @@ from gmlx.load.config_synth import synthesize_config
 from gmlx.models.qwen4_exp.model import ModelArgs, ensure_registered
 from gmlx.models.qwen4_exp.mtp import Qwen4ExpSpecLM
 from gmlx.spec.dflash_drafter import DFlash2Drafter, DFlashConfig
-from gmlx.spec.mtp_load import _DFLASH2_BATCH_CAP, _stamp_mtp_width_cap
+from gmlx.spec.mtp_load import (_DFLASH2_BATCH_CAP, _QWEN4_MTP_BATCH_CAP,
+                                _stamp_mtp_width_cap)
 from test_config_synth import _QWEN4EXP_SHAPES, _qwen4exp_meta
 
 CAPTURE = (1, 2)
@@ -127,12 +128,16 @@ def test_rows_filter_keep_their_rings_and_a_batch_holds_the_row_budget(
         mx.array([1, 2, 3, 4]), None)
     rings = list(d._rows)
     assert len(rings) == 4 and len({id(r) for r in rings}) == 4
+    assert dd._BATCH_BLOCK == 4
     monkeypatch.setattr(dd, "_BATCH_ROWS", 16)
     out = d.draft_block(mx.array([1, 2, 3, 4]), None, None, 8, None,
                         greedy=True)
     assert out.shape == (4, 3)
     d.filter_batch(mx.array([3, 1]))
     assert d._rows == [rings[3], rings[1]]
+    out = d.draft_block(mx.array([1, 2]), None, None, 8, None, greedy=True)
+    assert out.shape == (2, 3)
+    monkeypatch.setattr(dd, "_BATCH_BLOCK", 8)
     out = d.draft_block(mx.array([1, 2]), None, None, 8, None, greedy=True)
     assert out.shape == (2, 7)
     monkeypatch.setattr(dd, "_BATCH_ROWS", 4)
@@ -151,10 +156,19 @@ def test_the_qwen4_dflash2_drafter_stamps_its_batch_width():
     _stamp_mtp_width_cap(d, "qwen4_exp", target=lm, hard_limit=8,
                          measured_cap=8, log=lambda *a, **k: None)
     assert (d.mtp_width_cap, d.mtp_width_limit) == (8, 8)
-    assert spec._mtp_width_cap(d, lm) == 8
+    assert spec._mtp_width_cap(d, lm) == 8 and d.batch_park
     _stamp_mtp_width_cap(d, "qwen4_exp", target=lm, hard_limit=1,
                          log=lambda *a, **k: None)
     assert (d.mtp_width_cap, d.mtp_width_limit) == (1, 1)
+    assert not d.batch_park
+    # The native head: the routed-expert cap of 1 gives way to the measured
+    # one.
+    _stamp_mtp_width_cap(d, "qwen4_exp", target=lm, log=lambda *a, **k: None)
+    assert d.mtp_width_cap == 1
+    _stamp_mtp_width_cap(d, "qwen4_exp", target=lm,
+                         measured_cap=_QWEN4_MTP_BATCH_CAP,
+                         log=lambda *a, **k: None)
+    assert d.mtp_width_cap == _QWEN4_MTP_BATCH_CAP == 8
 
 
 def _alone(lm, prompt, n):
