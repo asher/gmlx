@@ -1951,8 +1951,8 @@ def test_the_hold_rule_parses_no_header_of_an_arch_that_holds_none(
 def test_a_declined_hold_says_so_without_a_header_read(monkeypatch,
                                                        tmp_path, caplog):
     # A build past the pool's budget with the table reads it from the
-    # file and says so, from the hold rule's figures: no header is read
-    # again for the line.
+    # file and says so. The line reads the arch alone: no header is
+    # parsed for it.
     from types import SimpleNamespace
 
     from gmlx.serve.residency_build import _ChatBuild
