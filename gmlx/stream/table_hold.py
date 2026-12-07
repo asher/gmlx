@@ -13,9 +13,11 @@ tables: from then on the table is read from the file.
 
 A drop runs on the holder's generation worker: inline when that worker
 asks, else between two steps (``at_step_boundary``) while the asking
-thread waits. A serve load runs on the worker that then steps the model,
-so the hold names the thread that loads it. A table a reclaim asked for
-is no longer room, and a reclaim counts only the bytes whose drop ran.
+thread waits. The ask wakes a worker that waits for its next request, so
+the drop runs at once and not when that wait ends. A serve load runs on
+the worker that then steps the model, so the hold names the thread that
+loads it. A table a reclaim asked for is no longer room, and a reclaim
+counts only the bytes whose drop ran.
 A table the model's ``tables: memory`` pins is not registered here, and
 is priced as a weight; so is one whose worker ended or whose drop failed.
 """
@@ -36,7 +38,7 @@ _WAIT_S = 120.0
 
 class _Holder:
     __slots__ = ("ref", "key", "nbytes", "seq", "thread", "steps", "asked",
-                 "done", "freed", "__weakref__")
+                 "done", "freed", "wake", "__weakref__")
 
     def __init__(self, model, nbytes: int):
         self.ref = weakref.ref(model)
@@ -53,6 +55,8 @@ class _Holder:
         # left memory (a drop that ran, or the model collected).
         self.done = threading.Event()
         self.freed = False
+        # Wakes the worker from its wait for a request (``at_step_boundary``).
+        self.wake = None
 
 
 _HOLDERS: dict[int, _Holder] = {}
@@ -181,6 +185,10 @@ def reclaim_held_tables(need: int) -> int:
             h.asked = True
             asked += h.nbytes
             picks.append(h)
+    for h in picks:
+        if h.thread != me and h.wake is not None:
+            # An idle worker drops at once, not when its wait ends.
+            h.wake()
     freed = 0
     for h in picks:
         if h.thread == me:
@@ -226,9 +234,11 @@ def _drop(h: _Holder) -> int:
     return h.nbytes if dropped else 0
 
 
-def at_step_boundary() -> None:
+def at_step_boundary(wake=None) -> None:
     """A generation worker calls this between steps: it drops the held
-    tables of the models it loaded when a reclaim asked for them."""
+    tables of the models it loaded when a reclaim asked for them.
+    ``wake`` ends the worker's wait for its next request; a reclaim calls
+    it when it asks."""
     if not _HOLDERS:
         return
     me = threading.get_ident()
@@ -236,5 +246,7 @@ def at_step_boundary() -> None:
         mine = [h for h in _HOLDERS.values() if h.thread == me]
     for h in mine:
         h.steps = True
+        if wake is not None:
+            h.wake = wake
         if h.asked:
             _drop(h)

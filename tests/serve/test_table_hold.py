@@ -814,6 +814,43 @@ def test_the_serve_worker_s_exit_lets_go_of_its_held_tables(monkeypatch):
     assert th._HOLDERS == {} and th.reclaimable_bytes() == 0
 
 
+def test_a_reclaim_wakes_the_idle_serve_worker_for_its_drop(monkeypatch):
+    # The real serve loop: the holder replied and its worker waits for
+    # the next request when a second model's load asks for the held
+    # table. The ask wakes the worker, which drops the table at once:
+    # the load does not wait out the worker's wait, here longer than
+    # any reclaim waits.
+    import importlib
+
+    from test_generation_loop import _request, _response_generator, _stop
+
+    gen = importlib.import_module("gmlx._vendor.mlx_vlm.server.generation")
+    rg = _response_generator(monkeypatch)
+    model = type("Model", (), {})()
+    drops: list = []
+
+    def drop(m):
+        drops.append(threading.get_ident())
+        th.released(m)
+        return TABLE
+
+    monkeypatch.setattr(tpr, "drop_held_tables", drop)
+    monkeypatch.setattr(th, "_WAIT_S", 5.0)
+    rg._initialize_model = lambda: th.hold(model, TABLE)
+    collect = rg._collect_pending_requests
+    rg._collect_pending_requests = lambda **kw: collect(
+        **{**kw, "idle_timeout": 600.0})
+    thread = threading.Thread(target=rg._run_impl, daemon=True)
+    thread.start()
+    try:
+        _request(rg, gen.GenerationArguments(max_tokens=1))
+        assert th.reclaimable_bytes() == TABLE
+        assert th.reclaim_held_tables(TABLE) == TABLE
+        assert drops == [thread.ident]
+    finally:
+        _stop(rg, thread)
+
+
 def test_an_acquire_that_finds_the_entry_built_drops_no_table(monkeypatch):
     # A second cold acquire of Hy4-flash, queued behind the first build,
     # finds the entry built: no table is dropped for it.
