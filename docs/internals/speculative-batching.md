@@ -172,7 +172,9 @@ rows while speculation does not pay:
    before, and the tokens it emits a row. Every 12 rounds at one width
    give the batch's rate: their tokens a row over 12 times their median
    round, so a round that holds a joining prompt's prefill does not
-   decide the window.
+   decide the window. The first 4 rounds after the batch arms or re-arms
+   count in no window, since a drafter drafts below its steady rate for
+   its first rounds after a seed.
 2. The plain rate at that width is one token a row a plain step, the
    median of the last 15 plain steps the process timed at that width on
    that model. With no plain step known, the batch parks for 12 steps to

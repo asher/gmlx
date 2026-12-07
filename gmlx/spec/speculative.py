@@ -4183,6 +4183,9 @@ _PARK_WINDOW = max(2, env_int("GMLX_SPEC_PARK_WINDOW", 12))
 _PARK_PROBE = max(4, env_int("GMLX_SPEC_PARK_PROBE", 12))
 _PARK_COOLDOWN = max(1, env_int("GMLX_SPEC_PARK_COOLDOWN", 64))
 _PARK_MARGIN = env_float("GMLX_SPEC_PARK_MARGIN", 0.02)
+# Speculative rounds after an arm that no window counts: a drafter's first
+# rounds after its seed draft below the rounds that follow.
+_PARK_WARMUP = max(0, env_int("GMLX_SPEC_PARK_WARMUP", 4))
 # Plain steps after a switch whose time is the switch's, not a step's.
 _PARK_SKIP = 2
 # Positions a row a parked batch keeps to re-arm its drafter from (ParkRing,
@@ -4214,7 +4217,9 @@ class _BatchPark:
     A window of _PARK_WINDOW speculative rounds at one width gives the
     batch's rate: tokens a row over the rounds at their median wall time,
     so a round that holds a joining prompt's prefill does not decide the
-    window, as the plain step's median keeps it out of that. The plain step
+    window, as the plain step's median keeps it out of that. The first
+    _PARK_WARMUP rounds after the batch arms or re-arms count in no
+    window. The plain step
     of that width (_PLAIN_STEP_MS, from parked rounds) gives the plain rate.
     With no plain step known, the batch parks _PARK_PROBE steps to measure
     one, then speculates again unless the window lost. A window that loses
@@ -4231,6 +4236,7 @@ class _BatchPark:
         self.skip = 0
         self.cool = _PARK_COOLDOWN
         self.pending = None
+        self.warm = _PARK_WARMUP
 
     def ready(self) -> bool:
         return self.left <= 0
@@ -4242,6 +4248,9 @@ class _BatchPark:
             return None
         # A probe runs only while parked: a speculative round ends any.
         self.pending = None
+        if self.warm > 0:
+            self.warm -= 1
+            return None
         if width != self.width:
             self.width, self.rounds = width, []
         self.rounds.append((ms, tokens))
@@ -4269,6 +4278,7 @@ class _BatchPark:
         """The batch speculates again, or is down to one row: a window or
         probe in flight no longer stands."""
         self.rounds, self.pending, self.left, self.skip = [], None, 0, 0
+        self.warm = _PARK_WARMUP
 
     def plain_round(self, width: int, ms: float) -> None:
         """Book a plain step of a parked batch."""

@@ -159,6 +159,7 @@ is already running does not see a variable you export later.
 | `GMLX_MTP_MIXED_BLOCK=N` | Verify blocks of N positions in a mixed batch round, instead of the size picked from the batch width. |
 | `GMLX_SPEC_BATCH_PARK=0` | Keep a batch within the width cap speculating whatever its rounds cost, instead of [parking it](speculative-batching.md#parking-a-batch-that-speculates-slower) while plain decode is faster. Only drafters with a measured width cap park (Qwen4). |
 | `GMLX_SPEC_PARK_WINDOW=N`, `GMLX_SPEC_PARK_PROBE=N`, `GMLX_SPEC_PARK_COOLDOWN=N`, `GMLX_SPEC_PARK_MARGIN=F` | Park policy: speculative rounds a window (12), plain steps a probe (12), plain steps of the first cooldown (64), the share a window must beat plain decode by (0.02). |
+| `GMLX_SPEC_PARK_WARMUP=N` | Speculative rounds after a batch arms or re-arms that count in no park window (4). |
 | `GMLX_SPEC_PARK_RING=N` | A parked batch keeps each row's last N positions (128) and its drafter re-arms from them. `0` re-arms from one position, as a batch did before. |
 | `GMLX_DFLASH_BATCH_ROWS=N` | A Qwen4 DFlash 2 draft of two or more rows holds rows times block to N (16), at least 2 tokens a row. |
 | `GMLX_DFLASH_BATCH_BLOCK=N` | The largest Qwen4 DFlash 2 block at two or more rows (4). |

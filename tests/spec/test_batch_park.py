@@ -21,6 +21,7 @@ def _park(monkeypatch):
     monkeypatch.setattr(spec, "_PARK_PROBE", 4)
     monkeypatch.setattr(spec, "_PARK_COOLDOWN", 4)
     monkeypatch.setattr(spec, "_PARK_MARGIN", 0.02)
+    monkeypatch.setattr(spec, "_PARK_WARMUP", 0)
     spec._width_cap_memo = ("", None)
     spec._width_cap_logged.clear()
     yield
@@ -49,6 +50,32 @@ def test_a_window_that_loses_parks_and_the_cooldown_doubles():
     for _ in range(3):
         assert p.spec_round(2, 25.0, 3.0) is None
     assert p.cool == 4
+
+
+def test_the_rounds_after_an_arm_count_in_no_window(monkeypatch):
+    """The first rounds after the batch arms, and again after it re-arms,
+    draft below the rounds that follow: no window counts them."""
+    monkeypatch.setattr(spec, "_PARK_WARMUP", 2)
+    lm = object()
+    p = _BatchPark(lm)
+    spec._PLAIN_STEP_MS[(id(lm), 2)] = [10.0]
+    # Two warm-up rounds at 0.04 tok/ms, then a window at 0.12: no park.
+    for _ in range(2):
+        assert p.spec_round(2, 25.0, 1.0) is None
+    for _ in range(3):
+        assert p.spec_round(2, 25.0, 3.0) is None
+    assert p.ready() and p.cool == 4
+    # A losing window parks; after the re-arm two rounds count in none.
+    for _ in range(3):
+        lost = p.spec_round(2, 25.0, 2.0)
+    assert lost == pytest.approx(0.08)
+    p.rearm()
+    for _ in range(2):
+        assert p.spec_round(2, 25.0, 0.5) is None
+    for _ in range(2):
+        assert p.spec_round(2, 25.0, 3.0) is None
+    assert p.spec_round(2, 25.0, 3.0) is None
+    assert p.ready()
 
 
 def test_a_slow_round_in_a_window_does_not_decide_it():
