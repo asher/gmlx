@@ -154,7 +154,7 @@ is already running does not see a variable you export later.
 | `GMLX_HY4_MTP_LADDER` | Drafts per Hy4-flash round by the confidence in the first, as `conf:drafts` steps; a step of 0 drafts runs a plain step. Default `0`: a fixed two drafts. |
 | `GMLX_HY4_MTP_STREAK_CAP=N` | With a Hy4-flash ladder, draft at most N tokens after a round where the model rejected a draft. Default `0`: no cap. |
 | `GMLX_MTP_PREEMPT=0` | Make queued requests wait for a lone speculating request to finish, instead of moving it onto the batch loop so they can join. |
-| `GMLX_MTP_RESUME=0` | Keep speculation off on a batch that grew past the width cap, instead of turning it back on when the batch shrinks within the cap. |
+| `GMLX_MTP_RESUME=0` | Keep speculation off on a batch that grew past the width cap, instead of turning it back on when the batch shrinks within the cap. A parked batch still re-arms after its cooldown. |
 | `GMLX_MTP_MIXED` | `1` runs a batch past the width cap as a [mixed batch](speculative-batching.md#mixed-batches), `auto` does except on MoE targets. Default `0`, plain decode. |
 | `GMLX_MTP_MIXED_BLOCK=N` | Verify blocks of N positions in a mixed batch round, instead of the size picked from the batch width. |
 | `GMLX_SPEC_BATCH_PARK=0` | Keep a batch within the width cap speculating whatever its rounds cost, instead of [parking it](speculative-batching.md#parking-a-batch-that-speculates-slower) while plain decode is faster. Only drafters with a measured width cap park (Qwen4). |

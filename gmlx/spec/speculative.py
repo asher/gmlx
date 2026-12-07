@@ -4173,6 +4173,12 @@ _PLAIN_STEP_MS: dict = {}
 _PLAIN_KEEP = 15
 
 
+def _window_rate(rounds) -> float:
+    """Tokens a row over the rounds at their median wall time."""
+    ms = statistics.median(m for m, _ in rounds)
+    return sum(t for _, t in rounds) / max(1e-9, len(rounds) * ms)
+
+
 def _plain_step_ms(key) -> float | None:
     steps = _PLAIN_STEP_MS.get(key)
     return float(statistics.median(steps)) if steps else None
@@ -4210,14 +4216,15 @@ class _BatchPark:
         batch, else None."""
         if width < 2:
             return None
+        # A probe runs only while parked: a speculative round ends any.
+        self.pending = None
         if width != self.width:
             self.width, self.rounds = width, []
         self.rounds.append((ms, tokens))
         if len(self.rounds) < _PARK_WINDOW:
             return None
         rounds, self.rounds = self.rounds, []
-        ms = statistics.median(m for m, _ in rounds)
-        rate = sum(t for _, t in rounds) / max(1e-9, len(rounds) * ms)
+        rate = _window_rate(rounds)
         plain = _plain_step_ms((self.key, width))
         self.skip = _PARK_SKIP
         _round_log_note(f"park window B={width} rate={rate:.4f} tok/ms "
@@ -4228,11 +4235,22 @@ class _BatchPark:
         if rate * plain >= 1.0 + _PARK_MARGIN:
             self.cool = _PARK_COOLDOWN
             return None
+        return self._lose(rate)
+
+    def _lose(self, rate: float) -> float:
         self.left, self.cool = self.cool, min(self.cool * 2, 64 * _PARK_COOLDOWN)
         return rate
 
+    def rearm(self) -> None:
+        """The batch speculates again, or is down to one row: a window or
+        probe in flight no longer stands."""
+        self.rounds, self.pending, self.left, self.skip = [], None, 0, 0
+
     def plain_round(self, width: int, ms: float) -> None:
         """Book a plain step of a parked batch."""
+        if width != self.width:
+            # A probe judges the window of its own width.
+            self.pending = None
         if self.skip > 0:
             self.skip -= 1
         elif width >= 2:
@@ -4244,8 +4262,7 @@ class _BatchPark:
             # The probe's end: the window before it decides.
             plain = _plain_step_ms((self.key, width))
             if plain is not None and self.pending * plain < 1.0 + _PARK_MARGIN:
-                self.left, self.cool = self.cool, min(
-                    self.cool * 2, 64 * _PARK_COOLDOWN)
+                self._lose(self.pending)
             self.pending = None
 
 
@@ -5040,14 +5057,17 @@ def _owned_decode_rounds_batch(
         """A gated batch back under the cap may re-arm and speculate again,
         once a park (_BatchPark) has run its steps. A park holds a batch of
         two or more rows: a row left alone re-arms at once."""
-        if park is not None and parked_batch:
+        parked = park is not None and parked_batch
+        if parked:
             if len(active_idx) >= 2 and not park.ready():
                 return False
         elif not cap:
             return False
         if cap and len(active_idx) > cap:
             return False
-        if not env_bool("GMLX_MTP_RESUME", True):
+        # GMLX_MTP_RESUME gates the resume past the cap; a park re-arms
+        # after its cooldown whatever it says.
+        if not parked and not env_bool("GMLX_MTP_RESUME", True):
             return False
         if getattr(model, "_generator_injections", None):
             return False
@@ -5279,6 +5299,8 @@ def _owned_decode_rounds_batch(
             if _gated_pending is None:
                 gated = False
                 parked_batch = False
+                if park is not None:
+                    park.rearm()
                 need_arm = True
                 _one_row_relayout()
                 _log_width_cap_once(
@@ -5780,7 +5802,10 @@ def _owned_decode_rounds_batch(
                    walk_ms=(_t1 - _tv) * 1e3 if _ROUND_PROFILE else None,
                    gap_ms=_gap, rows=len(log_rows))
         _now = time.perf_counter()
-        if park is not None and n_active >= 2:
+        if park is not None and n_active >= 2 and len(active_idx) < 2:
+            # The batch is down to one row this round: no verdict on it.
+            park.rearm()
+        elif park is not None and n_active >= 2:
             ms = (_now - _prev_end) * 1e3
             if kind == "plain" and parked_batch:
                 park.plain_round(n_active, ms)
@@ -5790,9 +5815,10 @@ def _owned_decode_rounds_batch(
                     sum(len(t) for t in new_tokens_list) / n_active)
                 if lost is not None:
                     parked_batch = True
+                    # One line a width; the window's rate is in the round log.
                     _trip_width_gate(
-                        n_active, f"speculates {lost:.4f} tok/ms a row; plain "
-                        "decode while parked")
+                        n_active, "speculates slower than plain decode; "
+                        "plain decode while parked")
         _prev_end = _now
 
 

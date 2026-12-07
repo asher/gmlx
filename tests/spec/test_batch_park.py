@@ -148,3 +148,121 @@ def test_a_parked_batch_left_with_one_row_rearms(monkeypatch):
     assert set(lm.plain_widths) == {2}
     assert len(d.prefill_calls) == 2 and d.prefill_calls[1][0] == 1
     assert lm.verify_widths[-1] == 1
+
+
+class _Kept(_BatchPark):
+    """The loop's park, kept for the test to read."""
+
+    seen: list = []
+
+    def __init__(self, lm):
+        super().__init__(lm)
+        _Kept.seen.append(self)
+
+
+def test_a_probe_cut_short_by_a_lone_row_is_dropped(monkeypatch):
+    """No plain step known: the first window parks for a probe; row 0
+    finishes in it and the row left re-arms. The probe's window must not
+    judge a later park of another batch shape."""
+    monkeypatch.setattr(spec, "_PARK_PROBE", 8)
+    monkeypatch.setattr(spec, "_BatchPark", _Kept)
+    _Kept.seen = []
+    lm = _VerifyEchoLM()
+    d = _ArmableDrafter(cap=0)
+    d.batch_park = True
+
+    def finish_row0(orig, tok):
+        return orig == 0 and len(lm.plain_widths) >= 3
+
+    _drive_armless(d, B=2, max_tokens=60, lm=lm, stop_check=finish_row0)
+    assert len(d.prefill_calls) == 2           # the lone row re-armed
+    (park,) = _Kept.seen
+    assert park.pending is None and park.ready()
+
+
+def test_a_probe_judges_only_its_own_width():
+    lm = object()
+    p = _BatchPark(lm)
+    for _ in range(3):
+        p.spec_round(3, 20.0, 1.0)
+    assert p.pending is not None
+    p.plain_round(4, 8.0)                       # a row joined mid-probe
+    assert p.pending is None
+    p.spec_round(2, 20.0, 1.0)
+    p.rearm()
+    assert (p.rounds, p.pending, p.left) == ([], None, 0)
+
+
+def test_a_speculative_round_ends_a_probe(monkeypatch):
+    """A probe cut short, then the batch speculates again at the same
+    width: the old probe must not park the batch again at the end of a
+    later cooldown."""
+    monkeypatch.setattr(spec, "_PLAIN_STEP_MS", {})
+    monkeypatch.setattr(spec, "_PARK_WINDOW", 3)
+    monkeypatch.setattr(spec, "_PARK_PROBE", 6)
+    monkeypatch.setattr(spec, "_PARK_COOLDOWN", 4)
+    p = _BatchPark(object())
+    for _ in range(3):
+        p.spec_round(2, 25.0, 2.0)
+    for _ in range(5):
+        p.plain_round(2, 10.0)
+    assert p.pending is not None and p.left == 1
+    for _ in range(3):
+        assert p.spec_round(2, 25.0, 5.0) is None
+    for _ in range(3):
+        lost = p.spec_round(2, 25.0, 2.0)
+    assert lost is not None and p.left == 4
+    for _ in range(4):
+        p.plain_round(2, 10.0)
+    assert p.ready(), (p.left, p.cool)
+
+
+def test_parks_log_one_line_a_width(monkeypatch):
+    """Many parks of one batch width: one log entry, whatever each
+    window's rate."""
+    lm = _VerifyEchoLM()
+    spec._PLAIN_STEP_MS[(id(lm), 2)] = [1e-6]
+    d = _ArmableDrafter(cap=0)
+    d.batch_park = True
+    monkeypatch.setattr(spec, "_PARK_COOLDOWN", 2)
+    monkeypatch.setattr(spec, "_RESUME_MIN_REMAINING", 0)
+    lines = []
+    monkeypatch.setattr(spec, "_round_log_note",
+                        lambda msg: lines.append(msg))
+    _drive_armless(d, B=2, max_tokens=120, lm=lm)
+    windows = [m for m in lines if m.startswith("park window")]
+    assert len(windows) >= 3
+    parks = [m for m in spec._width_cap_logged if "park:" in m]
+    assert len(parks) == 1, parks
+
+
+def test_a_window_that_ends_as_a_row_finishes_parks_no_lone_row():
+    """The window's last round is the one row 0 finishes in: the row left
+    keeps speculating, with no park and no second arm."""
+    lm = _VerifyEchoLM()
+    spec._PLAIN_STEP_MS[(id(lm), 2)] = [1e-6]
+    d = _ArmableDrafter(cap=0)
+    d.batch_park = True
+
+    def finish_row0(orig, tok):
+        # arm round emits 2, the window's three rounds 3, 4 and 5
+        return orig == 0 and tok == 5
+
+    out, lm, _ = _drive_armless(d, B=2, max_tokens=40, lm=lm,
+                                stop_check=finish_row0)
+    assert [t[0] for t, _ in out[:4]] == [2, 3, 4, 5]
+    assert lm.plain_widths == []
+    assert len(d.prefill_calls) == 1
+
+
+def test_a_parked_batch_rearms_with_resume_off(monkeypatch):
+    """GMLX_MTP_RESUME=0 keeps a batch past the cap plain; a park still
+    ends after its cooldown."""
+    monkeypatch.setenv("GMLX_MTP_RESUME", "0")
+    lm = _VerifyEchoLM()
+    spec._PLAIN_STEP_MS[(id(lm), 2)] = [1e-6]
+    d = _ArmableDrafter(cap=0)
+    d.batch_park = True
+    _drive_armless(d, B=2, max_tokens=60, lm=lm, rounds=16)
+    assert set(lm.plain_widths) == {2}
+    assert len(d.prefill_calls) >= 2
