@@ -18,12 +18,11 @@ drafter round runs other kernels, whose rounding can pick a different
 token where the target's top two candidates nearly tie, so the output can
 differ from a run without copies from there on. ``GMLX_CONTEXT_COPY_MAX``
 at a block drafter's draft length keeps it token-identical on most targets,
-not on Qwen4. A copy is
-never wider than the target can roll back (``spec_rollback_width``) and,
-unless ``GMLX_CONTEXT_COPY_MAX`` is set, verifies within the rows the
-target runs at its narrow cost (``spec_copy_rows``). Where the cap or the
-rollback leaves less than ``SHORTEST_USEFUL`` tokens, the request does not
-copy.
+not on Qwen4. A copy is never wider than the target can roll back
+(``spec_rollback_width``) and, unless ``GMLX_CONTEXT_COPY_MAX`` is set,
+verifies within the rows the target runs at its narrow cost
+(``spec_copy_rows``). Where the cap or the rollback leaves less than
+``SHORTEST_USEFUL`` tokens, the request does not copy.
 
 Copy length adapts per request. At temperature 0, a copy round that is
 accepted whole doubles the next copy, up to the longest, and a copy round
