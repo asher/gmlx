@@ -1251,7 +1251,9 @@ def drop_gathered_tables(model, alone: bool = True) -> int:
         return 0
     if tracked and alone:
         _credit_tracked_drop(model, tracked)
-    mx.clear_cache()
+    # No clear of MLX's cache: the held map is none of its buffers, and
+    # between two prefill chunks a clear here would only free the chunk's
+    # scratch, which the next chunk frees while the GPU runs.
     if untracked and alone:
         from .table_readahead import attach_table_readahead
 

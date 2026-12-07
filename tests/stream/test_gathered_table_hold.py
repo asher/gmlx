@@ -16,6 +16,7 @@ import gmlx.device as device
 import gmlx.gen.prefill_decay as pd
 import gmlx.serve.capacity as capacity
 import gmlx.stream.table_hold as th
+import gmlx.stream.table_pread as tpr
 import gmlx.stream.table_stream as ts
 import gmlx.stream.wired_limit as wired_limit
 from gmlx.upstream.patching import wrapped_with
@@ -157,7 +158,9 @@ def test_a_held_table_drops_to_an_untracked_map_under_the_cap(
     pins no wired limit, and gathers the same rows. The hold read the
     header the drop needs, so the drop, which a load waits on, reads
     none. The held map kept the table's pages in the page cache, so its
-    read-ahead starts no warm of them."""
+    read-ahead starts no warm of them. The held map is none of MLX's
+    cached buffers: the drop frees it with no clear of the cache, whose
+    buffers it leaves for the clears that free them while the GPU runs."""
     import mlx_kquant as kq
 
     import gmlx.load.headerscan as hs
@@ -188,12 +191,19 @@ def test_a_held_table_drops_to_an_untracked_map_under_the_cap(
     monkeypatch.setattr(
         tra, "attach_table_readahead",
         lambda m, p, **k: warms.append(k.get("warm")) or attach(m, p, **k))
-    assert ts.drop_gathered_tables(model) == table
+    cached = mx.get_cache_memory()
+    clears: list = []
+    clear = mx.clear_cache
+    monkeypatch.setattr(mx, "clear_cache",
+                        lambda: clears.append(1) or clear())
+    assert tpr.drop_held_tables(model) == table
+    assert clears == []
     assert reads == []
     assert warms == [False]
     emb = model.model.ple_embed
     assert emb._kq_table_untracked and emb._kq_table_streamed
     assert held - _settled() >= table
+    assert mx.get_cache_memory() < cached + table
     assert mx.set_wired_limit is stock
     assert not wrapped_with(mx.set_wired_limit, "_kq_no_sweep")
     assert pd.streamed_tracked_bytes() == 0

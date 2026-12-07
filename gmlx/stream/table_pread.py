@@ -788,7 +788,7 @@ def drop_held_tables(model) -> int:
     the bytes dropped."""
     from .table_stream import drop_gathered_tables, streamable_tables_for
 
-    dropped = drop_gathered_tables(model)
+    gathered = dropped = drop_gathered_tables(model)
     for _, mod in streamable_tables_for(model, include_in_ram=True):
         if not getattr(mod, "_kq_table_in_ram", False):
             continue
@@ -804,6 +804,8 @@ def drop_held_tables(model) -> int:
         from .table_hold import released
 
         released(model)
+    if dropped > gathered:
+        # An array of the file's bytes goes to MLX's cache when freed.
         mx.clear_cache()
     return dropped
 
