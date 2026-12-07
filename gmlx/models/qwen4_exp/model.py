@@ -4159,6 +4159,15 @@ def _prefill_pipeline() -> bool:
     return os.environ.get("GMLX_Q4_PREFILL_PIPELINE", "1") != "0"
 
 
+def _verify_pipeline() -> int:
+    """Layers a batched verify (B > 1) builds before it submits them, so
+    the GPU runs them while the host builds the next ones; 0 builds the
+    whole forward first. A one-row verify runs its records instead.
+    ``GMLX_Q4_VERIFY_PIPELINE``, 4 by default (4 x 4 rows: 19 ms a verify
+    in place of 25)."""
+    return max(0, env_int("GMLX_Q4_VERIFY_PIPELINE", 4))
+
+
 def _last_lazy() -> bool:
     """Whether a forward of prefill width leaves its last layer to the
     caller's eval. A prefill chunk that reads only the cache states then
@@ -5693,6 +5702,9 @@ class Qwen4ExpModel(nn.Module):
                     and not self.training and _prefill_pipeline())
         # The layer a pipelined forward does not submit, or -1.
         lazy = len(self.layers) - 1 if pipeline and _last_lazy() else -1
+        # A batched verify submits every ``vpipe`` layers (_verify_pipeline).
+        vpipe = (_verify_pipeline() if gdn_sink is not None and B > 1
+                 and vb is None and not self.training else 0)
         if pipeline and _ple_early():
             for layer, c in zip(self.layers, cache):
                 if "ple" in layer:
@@ -5797,6 +5809,8 @@ class Qwen4ExpModel(nn.Module):
                 # The clear a chunk before this one left for the GPU's
                 # next work (gmlx.gen.deferred_clear).
                 deferred_clear.run()
+            elif vpipe and (li + 1) % vpipe == 0 and li + 1 < len(self.layers):
+                mx.async_eval(h, *(cap_sink or ()))
         out = self.hc_head(h)
         if return_streams:
             return out, h

@@ -145,6 +145,63 @@ def test_a_batch_rolls_each_row_back_to_its_own_accept(accepted):
         assert mx.abs(batch[r:r + 1] - ref).max().item() < 2e-3, r
 
 
+def test_a_batch_verify_submits_its_layers_in_groups_with_the_same_bits(
+        monkeypatch):
+    """A verify of two rows submits every GMLX_Q4_VERIFY_PIPELINE layers as
+    it builds them, with the drafter taps built so far; its hidden, the
+    rollback and the next step have the bits of the verify built whole. A
+    one-row verify submits nothing."""
+    from gmlx.models.qwen4_exp import model as q4
+
+    args = _args()
+    lm = Qwen4ExpSpecLM(args)
+    _randomize(lm)
+    lm.eval()
+    vocab = args.vocab_size
+    n = len(lm.model.layers)
+    mx.random.seed(5)
+    prompts = [mx.random.randint(0, vocab, (1, k)) for k in (9, 5)]
+    block = mx.random.randint(0, vocab, (2, 4))
+    nxt = mx.random.randint(0, vocab, (2, 1))
+    subs = []
+    real = mx.async_eval
+    monkeypatch.setattr(q4.mx, "async_eval",
+                        lambda *a: subs.append(a) or real(*a))
+
+    def run(every):
+        monkeypatch.setenv("GMLX_Q4_VERIFY_PIPELINE", str(every))
+        cache = _served_batch(lm, prompts)
+        mx.eval([c.state for c in cache])
+        del subs[:]
+        hidden, _, sink = lm.speculative_verify_hidden(block, cache)
+        got = len(subs)
+        lm.rollback_speculative_cache(cache, sink, [2, 0], 4)
+        out = lm(nxt, cache=cache).logits
+        mx.eval(hidden, out)
+        return hidden, out, got
+
+    # The table rows of the PLE layer go out on their own either way.
+    ref_h, ref_o, whole = run(0)
+    for every in (1, 2):
+        h, o, got = run(every)
+        assert got - whole == (n - 1) // every
+        assert mx.array_equal(h, ref_h).item()
+        assert mx.array_equal(o, ref_o).item()
+
+    def one_row():
+        one = lm.make_cache()
+        lm(prompts[0], cache=one)
+        mx.eval([c.state for c in one])
+        del subs[:]
+        lm.speculative_verify_hidden(block[:1], one)
+        return len(subs)
+
+    monkeypatch.setenv("GMLX_Q4_VERIFY_PIPELINE", "1")
+    on = one_row()
+    monkeypatch.setenv("GMLX_Q4_VERIFY_PIPELINE", "0")
+    assert on == one_row()
+
+
 def test_a_preempted_row_verifies_and_rolls_back_on_its_lifted_caches():
     """The owned spec engine's preempt lifts a B=1 row through
     lift_single_cache, each layer by its class's merge: a QSA layer becomes
