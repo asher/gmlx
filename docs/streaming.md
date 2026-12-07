@@ -147,9 +147,11 @@ fits, since a decode step waits on the rows it reads from the file: Qwen4
 decodes 2 to 3% faster with its table held. The held table gives way:
 when `serve` needs the memory for another model or the prompt cache, it
 drops the table between two forward passes, before that memory is used,
-and reads it from the file from then on. A command that judges no memory
-before its load, such as `gmlx kld` or `train`, reads the table from the
-file. Qwen4 and Qwen3.8-Flash-Next hold their table only when the page
+and reads it from the file from then on. A drop that fails leaves the
+table in memory, counted against `budget_gb`, and `serve` then unloads the
+least recently used idle model to stay inside it. A command that judges
+no memory before its load, such as `gmlx kld` or `train`, reads the table
+from the file. Qwen4 and Qwen3.8-Flash-Next hold their table only when the page
 cache holds it already, so a first load from the disk starts as soon as
 one that reads the table from the file, and in `serve` only when the
 loaded models stay inside `budget_gb` with it. Other models read their

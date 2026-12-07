@@ -19,7 +19,10 @@ the worker that then steps the model, so the hold names the thread that
 loads it. A table a reclaim asked for is no longer room, and a reclaim
 counts only the bytes whose drop ran.
 A table the model's ``tables: memory`` pins is not registered here, and
-is priced as a weight; so is one whose worker ended or whose drop failed.
+is priced as a weight; so is one whose worker ended or whose drop failed
+(``failed_bytes``). A load does not wait for the drop it asks for, so a
+drop that fails tells those that priced it as room (``on_drop_failed``):
+the serve pool then evicts for it at once, as a load over its budget does.
 
 A load that reads its table from the file from the start reads a decode's
 rows through mlx-kquant's row cache (``table_stream._file_rows``), so a
@@ -82,6 +85,56 @@ class _Holder:
 
 
 _HOLDERS: dict[int, _Holder] = {}
+# By model id: (the model, weakly, the bytes) of tables whose drop failed,
+# still in memory and a weight from then on (``failed_bytes``).
+_FAILED: dict = {}
+# Bound methods a failed drop calls, held weakly (``on_drop_failed``).
+_ON_FAILED: list = []
+
+
+def on_drop_failed(method) -> None:
+    """Call the bound ``method`` on the dropping worker each time a drop
+    fails: the table stays in memory, so a caller that priced it as room
+    judges its memory again. It must not block. Held weakly."""
+    with _LOCK:
+        _ON_FAILED[:] = [r for r in _ON_FAILED if r() is not None]
+        _ON_FAILED.append(weakref.WeakMethod(method))
+
+
+def failed_bytes(*models) -> int:
+    """Bytes of the tables of ``models`` whose drop failed: still in
+    memory, and a weight."""
+    if not _FAILED:
+        return 0
+    total = 0
+    with _LOCK:
+        for m in models:
+            got = None if m is None else _FAILED.get(id(m))
+            if got is not None and got[0]() is m:
+                total += got[1]
+    return total
+
+
+def _failed(h: _Holder, model) -> None:
+    """``h``'s drop failed: count its tables as ``model``'s weight while
+    ``model`` lives, then tell the callers that priced them as room."""
+    key = id(model)
+    with _LOCK:
+        _FAILED[key] = (weakref.ref(model, lambda _r: _FAILED.pop(key, None)),
+                        h.nbytes)
+    _leave(h, False)
+    with _LOCK:
+        calls = [r() for r in _ON_FAILED]
+        _ON_FAILED[:] = [r for r, f in zip(_ON_FAILED, calls)
+                         if f is not None]
+    for call in calls:
+        if call is None:
+            continue
+        try:
+            call()
+        except Exception:
+            _log.warning("[tables] a failed drop's memory check did not "
+                         "start", exc_info=True)
 
 
 def hold(model, nbytes: int, record=None) -> None:
@@ -346,7 +399,8 @@ def await_dropping() -> int:
 def _drop(h: _Holder) -> int:
     """On ``h``'s worker: drop its tables, and return the bytes freed. A
     drop that raises is logged and frees nothing: the table stays, priced
-    as a weight, and the worker's requests go on."""
+    as a weight (``failed_bytes``), the callers that priced it as room are
+    told (``on_drop_failed``), and the worker's requests go on."""
     model = h.ref()
     if model is None:
         return 0
@@ -357,7 +411,7 @@ def _drop(h: _Holder) -> int:
     except Exception:
         _log.warning("[tables] dropping a held table failed; it stays in "
                      "memory", exc_info=True)
-        _leave(h, False)
+        _failed(h, model)
         return 0
     if dropped:
         _log.warning("[tables] the tables held in memory, %.1f GB, are "

@@ -71,6 +71,8 @@ class _Worker:
 def _no_holders(monkeypatch):
     monkeypatch.setattr(th, "_HOLDERS", {})
     monkeypatch.setattr(th, "_REPLAYS", {})
+    monkeypatch.setattr(th, "_FAILED", {})
+    monkeypatch.setattr(th, "_ON_FAILED", [])
     monkeypatch.setattr(th, "_WAIT_S", 10.0)
     monkeypatch.delenv("GMLX_STREAM_PLE", raising=False)
 
@@ -1378,6 +1380,89 @@ def test_a_pool_load_whose_table_drop_failed_is_deferred(monkeypatch):
             pool.acquire(OTHER, None, "auto")
         assert _resident(pool) == {HY} and torn == []
     finally:
+        stop.set()
+        t.join(5)
+
+
+def _failing_holder(monkeypatch, pool, path):
+    """``path``'s resident entry holding a 63 GB table on a worker that
+    steps once, then, at ``go``, reaches its next boundary, where the
+    drop a reclaim asked for raises. Returns (model, go, stepped, stop,
+    thread)."""
+    import types
+
+    def drop(model):
+        raise OSError("injected: the table does not map again")
+
+    monkeypatch.setattr(tpr, "drop_held_tables", drop)
+    model = type("Model", (), {})()
+    entry = pool.acquire(path, None, "auto")
+    entry.response_generator = types.SimpleNamespace(model=model)
+    pool.release(entry)
+    ready, go, stepped, stop = (threading.Event() for _ in range(4))
+
+    def run():
+        th.hold(model, TABLE)
+        th.at_step_boundary()
+        ready.set()
+        go.wait(10)
+        th.at_step_boundary()
+        stepped.set()
+        stop.wait(10)
+        th.worker_exited()
+
+    t = threading.Thread(target=run, daemon=True)
+    t.start()
+    assert ready.wait(5)
+    return model, go, stepped, stop, t
+
+
+def test_a_failed_drop_a_load_went_on_without_evicts_for_it_at_once(
+        monkeypatch):
+    # The load asks for the held table and goes on with its room, not
+    # waiting for the drop. The drop then fails on the holder's worker:
+    # the table stays in memory, a weight, and the pool evicts for it at
+    # once, as a load over its budget does, with no other load to judge.
+    pool, torn, _ = _pool(monkeypatch, 256, {HY: 163, OTHER: 100})
+    model, go, stepped, stop, t = _failing_holder(monkeypatch, pool, HY)
+    try:
+        pool.release(pool.acquire(OTHER, None, "auto"))
+        assert _resident(pool) == {HY, OTHER} and torn == []
+        assert th.dropping() == TABLE
+        go.set()
+        assert stepped.wait(5)
+        assert th.failed_bytes(model) == TABLE
+        pool._refit.join(5)
+        assert torn == [HY] and _resident(pool) == {OTHER}
+        assert pool.stats()["resident_bytes"] == 100 * GB
+    finally:
+        go.set()
+        stop.set()
+        t.join(5)
+
+
+def test_a_failed_drop_beside_busy_models_counts_for_the_next_load(
+        monkeypatch):
+    # Both models are in use when the drop fails: neither is taken, and
+    # the pool counts the table as a weight, so the next load evicts for
+    # it.
+    pool, torn, _ = _pool(monkeypatch, 256, {HY: 163, OTHER: 100,
+                                             "/models/third.gguf": 50})
+    model, go, stepped, stop, t = _failing_holder(monkeypatch, pool, HY)
+    try:
+        hy = pool.acquire(HY, None, "auto")
+        other = pool.acquire(OTHER, None, "auto")
+        go.set()
+        assert stepped.wait(5)
+        pool._refit.join(5)
+        assert torn == [] and _resident(pool) == {HY, OTHER}
+        assert pool.stats()["resident_bytes"] == 263 * GB
+        pool.release(hy)
+        pool.release(other)
+        pool.release(pool.acquire("/models/third.gguf", None, "auto"))
+        assert torn == [HY]
+    finally:
+        go.set()
         stop.set()
         t.join(5)
 
