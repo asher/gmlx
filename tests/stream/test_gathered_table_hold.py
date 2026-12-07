@@ -297,6 +297,88 @@ def test_a_drop_a_load_asks_for_is_made_off_the_worker(q4_gguf, monkeypatch):
 
 
 @gpu_only
+@pytest.mark.skipif(not ts.untracked_tables_supported(),
+                    reason="mlx-kquant cannot map a tensor untracked")
+@pytest.mark.parametrize("readahead", ["0", "1"])
+def test_a_worker_that_waits_on_the_drops_maps_gathers_on_its_own_thread(
+        q4_gguf, monkeypatch, readahead):
+    """The worker reaches its boundary while the reclaim's thread still
+    maps the table, as in serve, where a step ends long before the map
+    is made, and waits for it there. Then each request on that worker
+    gathers the same rows, with the read-ahead on or off: the map it gets
+    holds no work of the other thread's stream."""
+    import threading
+    import time
+
+    import mlx_kquant as kq
+
+    monkeypatch.setenv("GMLX_TABLE_READAHEAD", readahead)
+    path, table = q4_gguf
+    assert capacity.decide_cap([(path, None)])
+    ts.allow_table_hold(path)
+    ref = _Model(kq.load_gguf(path, zero_copy=False)[0])
+    ids = mx.array(IDS, dtype=mx.int32)
+    want = ref.model.ple_embed(ids)
+    mx.eval(want)
+    model = _HashedModel(_load(path))
+    mx.eval(model.parameters())
+    assert ts.hold_gathered_tables(model, path) == table
+    in_drop = threading.Event()
+    mapped = ts._map_untracked
+
+    def late_map(held, old):
+        # The worker is in the drop, waiting on this map.
+        assert in_drop.wait(10)
+        time.sleep(0.2)
+        return mapped(held, old)
+
+    monkeypatch.setattr(ts, "_map_untracked", late_map)
+    drop = th._drop
+
+    def entered(h):
+        in_drop.set()
+        return drop(h)
+
+    monkeypatch.setattr(th, "_drop", entered)
+    ready, go, done = threading.Event(), threading.Event(), threading.Event()
+    box: dict = {"rows": [], "errors": []}
+
+    def worker():
+        th.hold(model, table)
+        th.at_step_boundary()
+        ready.set()
+        go.wait(10)
+        th.at_step_boundary()
+        for _ in range(3):
+            try:
+                got = model.model.ple_embed(ids)
+                mx.eval(got)
+                box["rows"].append(bool(mx.all(got == want)))
+            except Exception as exc:
+                box["errors"].append(repr(exc))
+        done.set()
+
+    h_box: list = []
+    t = threading.Thread(target=worker, daemon=True)
+    t.start()
+    try:
+        assert ready.wait(5)
+        assert th.reclaim_held_tables(table, wait=False) == 0
+        h_box.extend(th._HOLDERS.values())
+        go.set()
+        assert done.wait(20)
+        assert box["errors"] == []
+        assert box["rows"] == [True, True, True]
+        emb = model.model.ple_embed
+        assert emb._kq_table_untracked and emb._kq_table_streamed
+        assert h_box[0].done.is_set() and h_box[0].freed
+    finally:
+        in_drop.set()
+        go.set()
+        t.join(5)
+
+
+@gpu_only
 def test_a_held_table_outside_the_cap_streams_tracked_as_on_main(
         q4_gguf, monkeypatch):
     """A process not under the wired cap keeps the held map, MLX-tracked:
