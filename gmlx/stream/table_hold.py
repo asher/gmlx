@@ -331,6 +331,11 @@ def at_step_boundary(wake=None, idle: bool = False, waiting=None) -> None:
     with _LOCK:
         mine = [h for h in _HOLDERS.values() if h.thread == me]
     for h in mine:
+        if not h.steps:
+            # From here a reclaim can drop them.
+            _log.info("[tables] the tables held in memory, %.1f GB, are "
+                      "read from the file once another load or cache "
+                      "needs the room", h.nbytes / 1e9)
         h.steps = True
         if wake is not None:
             h.wake = wake

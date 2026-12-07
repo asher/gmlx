@@ -1011,15 +1011,6 @@ def tables_offloaded(label: str, table_bytes: int) -> str:
     (``check_wire_with_tables``). ``label``: ``table_stream.table_label``."""
     return f"{label} of {_gb(table_bytes)} offloaded to disk"
 
-
-def tables_held(label: str, table_bytes: int) -> str:
-    """The stream line of a serve load that holds ``table_bytes`` of
-    tables in memory by its arch's rule, which a reclaim drops
-    (``table_hold``)."""
-    return (f"{label} of {_gb(table_bytes)} held in memory, read from the "
-            "file once another load or cache needs the room")
-
-
 def check_wire_with_tables(set_bytes: int, table_bytes: int,
                            drafter_bytes: int, *, auto: bool,
                            room_bytes: int,

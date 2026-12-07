@@ -795,6 +795,32 @@ def test_a_drop_that_raises_keeps_the_worker_going(monkeypatch, caplog):
         hy.stop()
 
 
+def test_a_held_table_s_worker_says_once_that_it_gives_way(caplog):
+    # A load that holds its tables says nothing until its serve worker
+    # steps: from then on a reclaim can drop them, and the log says so,
+    # once. Hy4-flash's build called its held engram table offloaded to
+    # disk.
+    model = type("Model", (), {})()
+    line = ("[tables] the tables held in memory, 63.4 GB, are read from the "
+            "file once another load or cache needs the room")
+    seen = []
+
+    def run():
+        th.hold(model, 63_400_000_000)
+        seen.append(caplog.text.count(line))
+        for _ in range(3):
+            th.at_step_boundary()
+        th.worker_exited()
+
+    with caplog.at_level("INFO", logger="gmlx.stream.table_hold"):
+        t = threading.Thread(target=run, daemon=True)
+        t.start()
+        t.join(5)
+    assert not t.is_alive()
+    assert seen == [0]
+    assert caplog.text.count(line) == 1
+
+
 def test_the_serve_worker_s_exit_lets_go_of_its_held_tables(monkeypatch):
     # The real generation worker's exit: the tables its load held are
     # room no more.

@@ -6,7 +6,8 @@ import contextlib
 import os
 
 from .residency_footprint import (_decode_feeder_of, _drafter_bytes,
-                                  _plain_footprint, _prefill_ring_of,
+                                  _plain_footprint, _plain_parts,
+                                  _prefill_ring_of,
                                   _stamp_apc_mode, _stamp_boot_kv_costs,
                                   _streamed_shares, text_adapter_bytes)
 from .residency_types import _Entry, _Scratch, _build_scratch, _log
@@ -170,7 +171,6 @@ class _ChatBuild:
             install_boot_table,
             predicted_stream_bytes,
             preload_gate_bytes,
-            reclaimable_table_bytes,
         )
         # Before the load, as in the CLI: both stream placements stream
         # the tables and the experts, and the warm touch must not wire
@@ -195,8 +195,8 @@ class _ChatBuild:
         streamed = 0
         shares = (0, 0)
         offloaded = 0
-        # Tables the load holds in memory by its arch's rule until a
-        # reclaim drops them (``table_hold``).
+        # The bytes of gate_bytes's file priced as room for the tables a
+        # load holds by its arch's rule (``_plain_parts``).
         held_tables = 0
         # Tables whose build fits the budget without them, or the memory
         # free now, on an arch that gathers them per layer: the
@@ -212,7 +212,7 @@ class _ChatBuild:
         if getattr(build_spec, "stream", None) is None:
             # Each build judges the memory free now afresh.
             _clear_table_step(model_path)
-            gate_bytes = _plain_footprint(model_path, footprint, env)
+            gate_bytes, held_tables = _plain_parts(model_path, footprint, env)
             if isinstance(model_path, str) and model_path.endswith(".gguf"):
                 judged = self._keep_check(model_path, env, build_spec)
                 if (judged is not None
@@ -245,11 +245,12 @@ class _ChatBuild:
                 elif keep is not None and keep.table_bytes:
                     if not gathered_table_bytes(model_path, env=env):
                         stream_tables_for_memory(model_path)
-                        gate_bytes = _plain_footprint(model_path, footprint,
-                                                      env)
+                        gate_bytes, held_tables = _plain_parts(
+                            model_path, footprint, env)
                 elif self._tables_for_memory(model_path,
                                              gate_bytes + adapter_bytes, env):
-                    gate_bytes = _plain_footprint(model_path, footprint, env)
+                    gate_bytes, held_tables = _plain_parts(
+                        model_path, footprint, env)
             if for_memory:
                 # Priced and gated as a stream build; the install streams
                 # the experts without trying the wire.
@@ -265,12 +266,8 @@ class _ChatBuild:
                 streamed = gathered
                 offloaded = footprint - gate_bytes
                 if table_hold_allowed(model_path):
-                    # Priced as room, but held: the per-layer tables of
-                    # an arch that gathers them, unless the step for the
-                    # memory free now reads them from the file, and the
-                    # tables held as their bytes.
-                    held_tables = reclaimable_table_bytes(
-                        model_path, env=env, gathered=not gathered)
+                    # Priced as room, but held in memory until a reclaim
+                    # drops them (``table_hold``), which says so.
                     offloaded = max(0, offloaded - held_tables)
         elif getattr(build_spec, "stream", None) == "experts":
             # What the install will stream, by its own ladder: the
@@ -293,7 +290,7 @@ class _ChatBuild:
             model_path,
             getattr(build_spec, "stream", None) is None and not for_memory,
             *kept)
-        _say_tables_offloaded(model_path, offloaded, held_tables)
+        _say_tables_offloaded(model_path, offloaded)
         # What the entry holds resident. A streaming build adds its decode
         # arena below, once the loader has sized it.
         resident_bytes = gate_bytes + adapter_bytes
@@ -541,24 +538,17 @@ class _ChatBuild:
                 os.environ[k] = old
 
 
-def _say_tables_offloaded(model_path, table_bytes: int,
-                          held_bytes: int = 0) -> None:
-    """The server log's [stream] lines of a build that reads
-    ``table_bytes`` of its tables from the file and holds ``held_bytes``
-    of them in memory until a reclaim drops them. Nothing for 0."""
-    if table_bytes <= 0 and held_bytes <= 0:
-        return
-    from gmlx.stream.budget import tables_held, tables_offloaded
-
-    from .capacity import table_label
-
-    label = table_label(str(model_path))
+def _say_tables_offloaded(model_path, table_bytes: int) -> None:
+    """The server log's [stream] line of a build that reads
+    ``table_bytes`` of its tables from the file. Nothing for 0."""
     if table_bytes > 0:
+        from gmlx.stream.budget import tables_offloaded
+
+        from .capacity import table_label
+
         _log.warning("[stream] %s: %s", model_path,
-                     tables_offloaded(label, table_bytes))
-    if held_bytes > 0:
-        _log.warning("[stream] %s: %s", model_path,
-                     tables_held(label, held_bytes))
+                     tables_offloaded(table_label(str(model_path)),
+                                      table_bytes))
 
 
 def _clear_table_step(model_path) -> None:

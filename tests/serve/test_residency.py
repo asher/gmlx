@@ -663,8 +663,8 @@ def test_a_table_only_build_with_an_untracked_table_leaves_the_limit_free(
     monkeypatch.setattr(cap, "gathered_table_bytes",
                         lambda p, budget=None, env=None, hold=None: int(table))
     monkeypatch.setattr(cap, "held_table_bytes", lambda p: 0)
-    monkeypatch.setattr(rb, "_plain_footprint",
-                        lambda p, footprint, env=None: int(rest))
+    monkeypatch.setattr(rb, "_plain_parts",
+                        lambda p, footprint, env=None: (int(rest), 0))
     monkeypatch.setattr(rb, "_latch_guarded_wire", lambda *a, **k: False)
     monkeypatch.setattr(rb, "_say_tables_offloaded", lambda *a: None)
     monkeypatch.setattr(cap, "install_boot_table",
@@ -1578,12 +1578,11 @@ def test_a_plain_build_whose_table_brings_it_under_prices_the_resident_experts(
 def test_a_hy4_flash_build_says_where_its_engram_table_is(
         monkeypatch, caplog, tmp_path, tables, experts):
     """A plain build of Hy4-flash whose check clears the whole model holds
-    its engram table in memory as its bytes: the server log says it is
-    held, and read from the file once another load or cache needs the
-    room, never that it is offloaded to disk, which it logged before.
-    ``tables: disk`` reads it from the file, and so does a load no check
-    cleared (here a header without experts, which none judges), and the
-    log says so."""
+    its engram table in memory as its bytes: the build never logs it as
+    offloaded to disk, which it did before (its worker says it is held:
+    ``test_table_hold``). ``tables: disk`` reads it from the file, and so
+    does a load no check cleared (here a header without experts, which
+    none judges), and the log says so."""
     from helpers import mint_type43_gguf
 
     import gmlx.device as dev
@@ -1623,14 +1622,12 @@ def test_a_hy4_flash_build_says_where_its_engram_table_is(
         entry = pool.acquire(path, None, "auto",
                              build_spec=SimpleNamespace(stream=None))
     pool.release(entry)
-    gb = f"{table / 1e9:.1f} GB"
-    offloaded = f"engram table of {gb} offloaded to disk"
-    held = (f"engram table of {gb} held in memory, read from the file once "
-            "another load or cache needs the room")
     holds = experts and not tables
     assert ts.table_hold_allowed(path) == experts
-    assert caplog.text.count(offloaded) == (0 if holds else 1)
-    assert caplog.text.count(held) == (1 if holds else 0)
+    assert caplog.text.count("offloaded to disk") == (0 if holds else 1)
+    assert caplog.text.count(
+        f"engram table of {table / 1e9:.1f} GB offloaded to disk") == (
+            0 if holds else 1)
 
 
 @pytest.mark.parametrize("experts,stream,arch", [
@@ -2655,6 +2652,8 @@ def test_text_adapters_price_twice_their_files_in_every_figure(monkeypatch,
     for mod in ("residency_pool", "residency_build"):
         monkeypatch.setattr(f"gmlx.serve.{mod}._plain_footprint",
                             lambda p, f, env=None: f)
+    monkeypatch.setattr("gmlx.serve.residency_build._plain_parts",
+                        lambda p, f, env=None: (f, 0))
     _proxy, pool, _ = make_pool(64, {"m": 10, "n": 10})
     base = 10 * GB
     assert pool._price("m", "auto", spec, None, 0) == (base, base + add)
