@@ -2157,6 +2157,8 @@ class DFlash2Drafter(DFlashDrafter):
                 f"{type(self).__name__} rows carry no left padding")
         super().reset(target_model)
         object.__setattr__(self, "_tail", None)
+        # The rows' rings are the batch; no live ring beside them.
+        self._cache = []
         object.__setattr__(self, "_rows", [self.make_cache() for _ in left_padding])
         return self._cache
 
@@ -2166,6 +2168,8 @@ class DFlash2Drafter(DFlashDrafter):
             object.__setattr__(self, "_rows", [self._cache] if self._cache else [])
             object.__setattr__(self, "_tail", None)
             self.discard_block()
+            # The batch holds the ring now: a row that leaves frees it.
+            self._cache = []
         return self._rows  # pyright: ignore[reportReturnType]
 
     def draft_eval_state(self) -> List[Any]:
@@ -2185,12 +2189,14 @@ class DFlash2Drafter(DFlashDrafter):
                 hidden[r:r + 1], None))
 
     def filter_batch(self, keep) -> None:
-        """Keep the rows ``keep`` names. The live ring of one row is left
-        as it is: it has no batch to filter."""
-        if self._rows is None:
-            return
+        """Keep the rows ``keep`` names. The live ring of one row stays
+        live when kept, and an empty ``keep`` drops it, so a row that joins
+        next opens the batch alone."""
         idx = np.asarray(keep).reshape(-1).astype(np.int64).tolist()
-        object.__setattr__(self, "_rows", [self._rows[i] for i in idx])
+        if self._rows is None and idx == [0]:
+            return
+        rows = self._rows_live()
+        object.__setattr__(self, "_rows", [rows[i] for i in idx])
 
     def row_context_adopt(self, ctx: list, sampler, token_dtype=mx.int32,
                           greedy: bool = False, stash=None) -> None:

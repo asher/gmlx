@@ -105,7 +105,8 @@ _MTP_WIDTH_LIMIT_BY_MODEL_TYPE = {
     "glm5_next": 1,
     # HyV4FlashMTPDrafter.make_cache raises on batched left_padding.
     "hy_v4_flash": 1,
-    # The DFlash2 loader stamps hard_limit=1 for every target.
+    # The DFlash2 loader stamps hard_limit=1 for every target outside
+    # _DFLASH2_BATCH_CAP.
     "ricursive": 1,
 }
 # The qwen4_exp native head batches up to 8 rows: its verify goes out in

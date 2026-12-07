@@ -4740,6 +4740,20 @@ def _owned_decode_rounds_batch(
             _eval_parked(drafter, parked.values())
         hidden = _mtp_draft_hidden(lm, hidden[mx.arange(k), -1:, :])
     elif not gated and not need_arm and not mixed and not took_handoff:
+        if (len(b) > 1 and hidden is not None
+                and getattr(drafter, "keeps_rows_apart", False)):
+            # Each row seeds a cache of its own from its row of the capture,
+            # so no row may carry padding columns: none in the cache, and
+            # no row whose cache holds fewer positions than the capture is
+            # wide. Serve never forms one (qwen4_exp prefills a row at a
+            # time; its batch caches are ragged by offset, never padded).
+            lp_arr = _batch_left_padding(prompt_cache)
+            offs = _batch_row_offsets(prompt_cache)
+            if ((lp_arr is not None and int(mx.max(lp_arr).item()) > 0)
+                    or (offs is not None
+                        and min(offs) < int(hidden.shape[1]))):
+                raise NotImplementedError(
+                    f"{type(drafter).__name__} rows take no padded batch")
         if callable(prefill_draft) and seed_tokens is not None:
             sampler_rng.draft_call(
                 prefill_draft, seed_tokens, hidden,
@@ -5843,6 +5857,15 @@ def _batch_left_padding(prompt_cache: list) -> mx.array | None:
         lp = getattr(c, "left_padding", None)
         if lp is not None:
             return lp
+    return None
+
+
+def _batch_row_offsets(prompt_cache: list) -> list | None:
+    """Each row's cache offset from the first cache that keeps one a row."""
+    for c in prompt_cache:
+        off = getattr(c, "offset", None)
+        if isinstance(off, mx.array) and off.ndim == 1:
+            return [int(o) for o in off.tolist()]
     return None
 
 

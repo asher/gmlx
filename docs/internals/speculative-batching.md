@@ -35,8 +35,9 @@ The Qwen4 DFlash 2 drafter keeps one context ring a row, as a parked
 context is kept, and drafts every row in one forward: its projections,
 norms, convs and MLP take all rows at once, and attention reads each
 row's own ring. It holds rows times block to 16, so blocks are 4 tokens
-up to 4 rows, 3 at 5 rows and 2 at 6 to 8. Its rows draft as they would
-alone, to the rounding of a wider matmul.
+up to 4 rows, 3 at 5 rows and 2 at 6 to 8. A row's draft is the one it
+would draft alone at the same block without the row cut, to the rounding
+of a wider matmul; alone, a row drafts its full block with the row cut.
 
 New requests join between verify rounds, when the loop drains an injection
 queue. It checks the cap against the width the admission would reach,
