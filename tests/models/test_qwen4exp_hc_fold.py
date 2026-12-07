@@ -15,7 +15,9 @@ its front (hc_fold). hc_fold copies kq's kernels for that mixer, so:
 - the form is read at load: a lever set before it picks its form, one set
   after it does not; a mixer's plan follows its weights;
 - a repeat call replays the two kernels (mx.compile) without building
-  them again.
+  them again;
+- with a copy asked for, the epilogue also writes the float32 row in the
+  gain's dtype, the cast's bits, and a GDN layer's decode step gets it.
 Run on an Apple M5 Ultra (tensor-op units), each form forced by its lever.
 """
 from __future__ import annotations
@@ -92,11 +94,11 @@ def _kq(m, h, narrow):
                            m.up.weight, m.norm.eps, **kw)
 
 
-def _fold(m, h, comb=None, narrow=False, form=None):
+def _fold(m, h, comb=None, narrow=False, form=None, also16=False):
     return hf.hc_fold_mix(h, m.norm.weight, m.down.weight, m.inject.weight,
                           m.up.weight, m.norm.eps,
                           m.norm.weight.dtype if narrow else None,
-                          comb=comb, form=form)
+                          comb=comb, form=form, also16=also16)
 
 
 def _same(a, b):
@@ -145,6 +147,26 @@ def test_each_kq_form_gives_the_bits_of_the_combine_and_the_kq_op(
     plain = _fold(m, h, None, narrow)
     assert plain[2] is None
     assert _same(plain[0], want[0]) and _same(plain[1], want[1])
+
+
+@pytest.mark.parametrize("lanes,mix_fn,form", _FORMS[1:5] + _FORMS[6:])
+@pytest.mark.parametrize("gain", [mx.bfloat16, mx.float16])
+@pytest.mark.parametrize("dims", [(512, 64), (2560, 320)])
+def test_the_16_bit_copy_is_the_cast_of_the_float32_row(
+        monkeypatch, lanes, mix_fn, form, gain, dims):
+    _set(monkeypatch, lanes, mix_fn)
+    assert hf.kq_form() == form
+    m = _mixer(*dims, gain=gain)
+    h0, out, inj = _inputs(dims[0])
+    want = _fold(m, h0, (out, inj))
+    got = _fold(m, h0, (out, inj), also16=True)
+    assert len(got) == 4 and all(_same(a, b) for a, b in zip(got, want))
+    assert got[3].dtype == gain
+    assert mx.array_equal(got[3], want[0].astype(gain)).item()
+    if gain == mx.bfloat16 and q4._hc_mix_narrow():
+        # A row written in the gain's dtype has no copy to make.
+        narrow = _fold(m, h0, (out, inj), narrow=True, also16=True)
+        assert narrow[3] is None and narrow[0].dtype == gain
 
 
 @pytest.mark.parametrize("out_dtype", [mx.float16, mx.float32])
@@ -493,7 +515,8 @@ def test_a_lever_set_before_load_picks_its_form(monkeypatch, lanes, mix_fn,
     assert n == [True] * (2 * 7)
     assert all(_same(a, b) for a, b in zip(got, want))
     epi = "mr" if form[1] else "lane"
-    assert set(calls) == {(form[0], True), epi}
+    # GDN layers take the epilogue that also writes the 16-bit copy.
+    assert set(calls) == {(form[0], True), epi, epi + "16"}
 
 
 def test_a_lever_set_after_load_is_not_read(monkeypatch):
@@ -504,4 +527,43 @@ def test_a_lever_set_after_load_is_not_read(monkeypatch):
     calls = _front_epi(monkeypatch)
     _run(m, 1, 1)
     epi = "mr" if form[1] else "lane"
-    assert set(calls) == {(form[0], True), epi}
+    # GDN layers take the epilogue that also writes the 16-bit copy.
+    assert set(calls) == {(form[0], True), epi, epi + "16"}
+
+
+@pytest.mark.parametrize("narrow,lever,copies", [
+    (False, None, True), (True, None, False), (False, "0", False)])
+def test_a_gdn_layer_gets_the_copy_from_the_fold(monkeypatch, narrow, lever,
+                                                copies):
+    """A GDN layer after a folded combine (layers 1 and 3; layer 0 has no
+    combine before it) gets its row's 16-bit copy from the fold's
+    epilogue, for its k-quant rows; not with a row in 16 bits already or
+    with ``GMLX_Q4_MIXED16=0``."""
+    if narrow and not q4._hc_mix_narrow():
+        pytest.skip("the kq mixer writes no 16-bit row")
+    m = _model(narrow=narrow)
+    seen = []
+    real = q4.GatedDeltaNet.__call__
+
+    def gdn(self, inputs, *a, x16=None, **k):
+        seen.append((inputs, x16))
+        return real(self, inputs, *a, x16=x16, **k)
+
+    monkeypatch.setattr(q4.GatedDeltaNet, "__call__", gdn)
+    if lever is not None:
+        monkeypatch.setenv("GMLX_Q4_MIXED16", lever)
+    q4._mixed16.cache_clear()
+    n = _folds(monkeypatch)
+    try:
+        _run(m, 1, 1)
+    finally:
+        q4._mixed16.cache_clear()
+    assert n == [True] * 7
+    step = seen[-3:]        # the decode step's three GDN layers
+    assert step[0][1] is None
+    for inputs, x16 in step[1:]:
+        if not copies:
+            assert x16 is None
+            continue
+        assert inputs.dtype == mx.float32 and x16.dtype == mx.bfloat16
+        assert mx.array_equal(x16, inputs.astype(mx.bfloat16)).item()

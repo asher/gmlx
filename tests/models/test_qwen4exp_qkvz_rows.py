@@ -1,7 +1,8 @@
 """A qwen4exp GDN layer's one-row in_proj_qkv and in_proj_z run as one
 k-quant call on the file's merged attn_qkv_gate rows, which both members
 view: no copy, the bits of the two calls. Other row counts keep the two
-calls. The merged tensor goes through the load's own split."""
+calls. The merged tensor goes through the load's own split. A float32
+row's 16-bit copy (the mixer's) is read in place of the row's cast."""
 from __future__ import annotations
 
 import os
@@ -104,8 +105,8 @@ def _spy(monkeypatch):
     seen = {"one": 0, "declined": 0}
     real = gp._qkvz_one_row
 
-    def spy(gdn, inputs):
-        r = real(gdn, inputs)
+    def spy(gdn, inputs, x16=None):
+        r = real(gdn, inputs, x16)
         seen["one" if r is not None else "declined"] += 1
         return r
 
@@ -125,7 +126,7 @@ def test_a_one_row_step_runs_one_call_on_the_files_rows(monkeypatch):
     got = _decode(m)
     assert seen["one"] == len(gdns) * len(FORCED)
     with monkeypatch.context() as mp:
-        mp.setattr(gp, "_qkvz_one_row", lambda gdn, inputs: None)
+        mp.setattr(gp, "_qkvz_one_row", lambda gdn, inputs, x16=None: None)
         want = _decode(m)
     assert mx.array_equal(got, want).item()
 
@@ -156,3 +157,29 @@ def test_a_replaced_member_takes_the_two_calls(monkeypatch):
     g.in_proj_z = old
     old.weight = mx.array(old.weight)       # a rebound weight
     assert gp._qkvz_one_row(g, x) is None
+
+
+def test_the_call_reads_the_16_bit_copy_of_a_float32_row(monkeypatch):
+    m, gdns, _merged, _ = _model(monkeypatch)
+    g = gdns[0]
+    x = mx.random.normal((1, 1, g.hidden_size))
+    want = gp._qkvz_one_row(g, x)
+    rows = g.__dict__["_qkvz_rows"]
+    fed = []
+
+    class Rec(nn.Module):
+        def __call__(self, a):
+            fed.append(a)
+            return rows[0](a)
+
+    monkeypatch.setitem(g.__dict__, "_qkvz_rows", (Rec(),) + rows[1:])
+    x16 = x.astype(mx.bfloat16)
+    got = gp._qkvz_one_row(g, x, x16)
+    assert fed[-1] is x16
+    assert all(mx.array_equal(a, b).item() and a.dtype == b.dtype
+               for a, b in zip(got, want))
+    # A copy that does not stand for the row is not read.
+    for bad in (x16.astype(mx.float16), mx.zeros((1, 2, g.hidden_size),
+                                                 mx.bfloat16)):
+        gp._qkvz_one_row(g, x, bad)
+        assert fed[-1] is x
