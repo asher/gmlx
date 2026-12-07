@@ -384,6 +384,30 @@ def test_a_block_outside_the_ranges_is_refused_by_the_record(monkeypatch):
             kq.fused_call(rec[0], ins + [mx.array(vals, dtype=mx.int32)])
 
 
+def test_the_dense_record_takes_at_most_32_query_heads_a_key_head(monkeypatch):
+    # Past 32 the vector kernel takes no row of the block, so no row chunk
+    # keeps the plain path's bits.
+    import types
+
+    monkeypatch.setenv("GMLX_Q4_KV_TAIL", "64")
+    lm, args = _lm(mx.bfloat16)
+    mx.random.seed(5)
+    cache = lm.make_cache()
+    mx.eval(lm(mx.random.randint(0, args.vocab_size, (1, 700)),
+               cache=cache).logits)
+    # A decode step opens the tails the record reads.
+    mx.eval(lm(mx.random.randint(0, args.vocab_size, (1, 1)),
+               cache=cache).logits)
+    qc = next(c for c in cache if type(c) is q4.QSAKVCache)
+    attn = next(m for m in lm.model.layers if not m.is_linear).self_attn
+    assert qsa_whole.dense_state(attn, qc, 4) is not None
+    for H, Hkv, ok in ((64, 2, True), (64, 1, False), (66, 2, False)):
+        wide = types.SimpleNamespace(
+            ratio=attn.ratio, indexer=attn.indexer, num_attention_heads=H,
+            num_key_value_heads=Hkv, head_dim=attn.head_dim)
+        assert (qsa_whole.dense_state(wide, qc, 4) is not None) == ok, (H, Hkv)
+
+
 # Dense depth: widths of 1 to 8 rows take the dense record; at 6 query
 # heads a key head, 6 to 8 rows run the attention in two row chunks.
 DENSE = [(4, 4), (5, 2), (3, 3), (1, 1), (5, 5), (8, 3), (2, 1), (4, 2),

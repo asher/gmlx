@@ -80,3 +80,19 @@ def test_other_masks_and_widths_stay_one_call(monkeypatch):
     calls.clear()
     M._causal_rows_sdpa(q, k, v, None, SCALE, "causal")
     assert calls == [(4, 62, "causal"), (2, 64, "causal")]
+
+
+def test_a_quantized_cache_stays_one_call(monkeypatch):
+    # A quantized cache hands its keys and values packed, not as arrays.
+    calls = []
+
+    def spy(q, k, v, cache, scale, mask):
+        calls.append((q.shape[2], isinstance(k, mx.array), mask))
+        return mx.zeros_like(q)
+
+    monkeypatch.setattr(M, "scaled_dot_product_attention", spy)
+    q, k, v = _qkv(16, 2, 6, 64)
+    packed = mx.quantize(k, group_size=64, bits=8)
+    for L in (6, 2):
+        M._causal_rows_sdpa(q[:, :, :L], packed, packed, None, SCALE, "causal")
+    assert calls == [(6, False, "causal"), (2, False, "causal")]

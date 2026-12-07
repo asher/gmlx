@@ -3064,8 +3064,10 @@ def _causal_rows_sdpa(q, k, v, cache, scale, mask):
     vector kernel runs as calls of the rows it takes, each over the keys
     its rows see, so every row keeps the bits it has in a narrower block."""
     L = q.shape[2]
+    # A quantized cache's keys are packed tuples: one call takes them.
     c = (_vec_chunk(q.shape[1], k.shape[1], L)
-         if isinstance(mask, str) and mask == "causal" else 0)
+         if isinstance(mask, str) and mask == "causal"
+         and isinstance(k, mx.array) else 0)
     if not c:
         return scaled_dot_product_attention(q, k, v, cache=cache,
                                             scale=scale, mask=mask)
