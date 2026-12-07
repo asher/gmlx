@@ -95,6 +95,28 @@ def depends_keys(cache, deps) -> None:
         cache._kv_own = (own[0], cache.keys, own[2])
 
 
+@lru_cache(maxsize=64)
+def _empty(shape, dtype) -> mx.array:
+    out = mx.zeros(shape, dtype)
+    mx.eval(out)
+    return out
+
+
+def root_values(cache) -> None:
+    """Rebind a zero-width value slot to an evaluated array of its shape, and
+    the append handle with it, so no unread write chains behind the slot
+    until the step-block eval and the keys still append in place."""
+    v = cache.values
+    if not isinstance(v, mx.array) or v.shape[-1] != 0:
+        return
+    # A handle of its own: a ring writes through the handle it holds.
+    r = _empty(v.shape, v.dtype).__copy__()
+    cache.values = r
+    own = getattr(cache, "_kv_own", None)
+    if own is not None and own[2] is v:
+        cache._kv_own = (own[0], own[1], r)
+
+
 def kv_write(cache, keys, values, prev, end, routed=True) -> None:
     """Write rows ``[prev, end)`` of ``cache.keys`` and ``cache.values`` and
     rebind both. ``keys`` and ``values`` are arrays, or sequences of arrays

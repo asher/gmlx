@@ -116,7 +116,7 @@ before its token limit.
 |---------|-------------|
 | A native head on a dense Qwen model, the gemma-4 assistant drafter, and any family without a default of its own | 2 |
 | Any mixture-of-experts model | 1 |
-| The heads of Hy3, DeepSeek-V4, Muse Glimmer, Nemotron-H, Qwen3.8-Flash-Next and GLM-5.3-Flash, every DFlash drafter and the Hy4 DFly2 drafter | 1, which no setting raises |
+| The heads of Hy3, DeepSeek-V4, Muse Glimmer, Nemotron-H, Qwen3.8-Flash-Next and GLM-5.3-Flash, every DFlash drafter and the DFly2 drafters of Hy4 and Hy4-flash | 1, which no setting raises |
 
 A DFlash drafter therefore drafts only for a request that decodes alone,
 and two or more requests decode without speculation. The native head of a
@@ -206,6 +206,18 @@ verifies. When it holds only Hy4, a drafter in the folder is left out, and
 one that `--draft-gguf` names streams the experts.
 [When a MoE streams its experts](streaming.md#when-a-moe-streams-its-experts)
 has the lines each case prints.
+
+Hy4-flash drafts with its DFly2 drafter, a `dflash` GGUF passed with
+`--draft-gguf`. A model id the scan resolves, in `gmlx serve` or
+`gmlx run`, also pairs one found in the model's folder or its `MTP/`
+folder; a `.gguf` path drafts only with `--draft-gguf`. Its three layers
+read the cached keys of three of the target's layers, each through the
+keys that layer's indexer picked. A round drafts up to 5 tokens and ends
+the block where the product of their pick probabilities falls under 0.3,
+so the target verifies fewer rows where drafts are unlikely to hold.
+Code output gains the most, about a third faster on an M5 Ultra at the
+model's sampler settings. Chat gains a little, and agent harness turns
+decode a little slower than without the drafter.
 
 ## Context copy
 

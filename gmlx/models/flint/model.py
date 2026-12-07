@@ -35,6 +35,7 @@ from gmlx.load.dtypes import (
     fp32_norms,
     wider_float,
 )
+from gmlx.models.f32_router import router_logits
 from gmlx.models.k2_horizon.model import _route, _route_weights
 
 
@@ -86,7 +87,7 @@ class FlintGate(nn.Module):
                 (args.num_experts,), dtype=mx.float32)
 
     def _logits(self, x: mx.array) -> mx.array:
-        return x.astype(mx.float32) @ self.weight.T.astype(mx.float32)
+        return router_logits(x, self.weight, self.training)
 
     def __call__(self, x: mx.array):
         bias = (self.e_score_correction_bias

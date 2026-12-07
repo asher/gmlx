@@ -1020,8 +1020,9 @@ def check_stream_marks(cfg, path) -> dict | None:
             path_of[mid] = cfgmod.resolve_path(m.path, cfg.model_dirs)
         except Exception:                              # noqa: BLE001 - advisory
             continue
+    env_of = {mid: cfgmod.table_env(m) for mid, m in cfg.models.items()}
     try:
-        stale = sorted(stale_stream_marks(path, path_of))
+        stale = sorted(stale_stream_marks(path, path_of, env_of))
     except Exception:                                  # noqa: BLE001 - advisory
         return None
     if not stale:

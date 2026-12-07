@@ -232,13 +232,18 @@ def _l1_lookup_and_arm_store(batch, manager, mode, l0_prefix) -> int:
             # types. With no live config (MTP batches run float KV under
             # uniform KV_BITS), packed rows from the B=1 round recover to
             # float first.
+            # A cold B=1 batch on single-stream caches (the owned MTP
+            # build) takes the clone as it is: the classes of its own
+            # prefill, which a model whose caches refuse batching (Hy4)
+            # needs, and its drafter's taps read.
             from gmlx._vendor.mlx_vlm import apc as _apc
             cfg = _live_kv_quant_config(batch.model)
             if cfg is None:
                 from gmlx.spec.kv_quant import dequantize_exact_row
                 warm = dequantize_exact_row(warm)
-            warm, _ = _apc.make_warm_batch_exact_cache_multi(
-                [warm], prefix_lens=[prefix_len], kv_quant_config=cfg)
+            if _apc._prompt_cache_is_batch_shaped(batch.prompt_cache):
+                warm, _ = _apc.make_warm_batch_exact_cache_multi(
+                    [warm], prefix_lens=[prefix_len], kv_quant_config=cfg)
         if warm and 0 < prefix_len < len(ids_list):
             # The formation stamp sits on the caches this restore replaces;
             # a plain batch restores before it is stamped, this one after.
@@ -272,7 +277,8 @@ def _l1_lookup_and_arm_store(batch, manager, mode, l0_prefix) -> int:
                 side = drafter_sidecar_lookup(
                     manager, ids_list, prefix_len, extra_hash)
                 if side:
-                    batch.prompt_cache[0]._kq_apc_drafter_warm = side
+                    head: Any = batch.prompt_cache[0]
+                    head._kq_apc_drafter_warm = side
                     _log.info("APC sidecar hit: prefix=%d", prefix_len)
         elif blocks:
             manager.release(blocks)
@@ -404,9 +410,9 @@ def _ckpt_origin(batch, restored: int, block_size: int,
     system prefix ``anchor`` when one cuts the prompt above it. The arm
     prices this grid against the others and keeps the cheapest.
     Recurrent layouts keep the absolute grid, since off-grid chunking
-    drifts their state. Below a rotating window the store takes only
-    block-aligned positions, so an off-block prefix there snaps down to
-    its block."""
+    drifts their state. An off-block prefix below a rotating window
+    snaps down to its block, though the store keeps a rot tail there
+    too."""
     start = max(restored, anchor or 0)
     if start <= 0:
         return 0
@@ -674,8 +680,8 @@ def _ckpt_replay_boundary(batch, meta, restored: int,
     recurrent state is prompt-length-independent (>100 MB per record on
     27B-class), and short-prompt records would churn the LRU out of the
     deep-conversation records it exists to protect. Rotating layouts
-    need N-1 at or past the window (below it the store's grid gate
-    declines). Kill switch: GMLX_APC_CKPT_REPLAY=0.
+    arm N-1 only at or past the window, though the store keeps a rot
+    tail below it. Kill switch: GMLX_APC_CKPT_REPLAY=0.
 
     An MTP batch whose last chunk runs the last token
     (GMLX_SPEC_LAST_IN_CHUNK) has no pause at N-1: its first cache level
@@ -707,8 +713,9 @@ def _ckpt_turn_boundaries(batch, meta, restored: int, block_size: int,
     stored only above it can never serve turn 2 (how multi-turn adoption
     silently died). Every layout gets the grid point at or below
     p_stable (drift-free for chunk-shape-sensitive state); rot-only
-    layouts also pause exactly at p_stable (attention splits exactly;
-    needs the window wrapped). GMLX_APC_CKPT_TURN=0 disables these and
+    layouts also pause exactly at p_stable (attention splits exactly),
+    armed only once the window has wrapped, though the store keeps a rot
+    tail below the wrap. GMLX_APC_CKPT_TURN=0 disables these and
     with them the p=N drop gate. ``grid`` as in ``_ckpt_cursor_init``.
     """
     grid = grid or (_ckpt_origin(batch, restored, block_size),
@@ -777,8 +784,7 @@ def _ckpt_sys_boundary(batch, meta, restored: int,
     the chunk grid (off-grid chunking drifts GDN state) and keep the
     replay byte floor (recurrent state is prompt-length-independent, so
     a tiny anchor costs the same >100 MB clone as a deep one);
-    attention layouts snap to the block grid, which also satisfies the
-    rotating store's below-window grid gate. GMLX_APC_CKPT_SYS=0
+    attention layouts snap to the block grid. GMLX_APC_CKPT_SYS=0
     disables; GMLX_APC_CKPT_SYS_MIN floors the position (a sub-floor
     shared prefix re-prefills in milliseconds and is not worth a
     record).
@@ -1089,10 +1095,7 @@ def _snap_fields(batch, manager) -> dict:
     but only while one grid unit fits inside the snapshot interval; a
     serve-sized step (2048) would otherwise push the first snapshot far
     past prompt end + interval, so it falls back to the block size (the
-    off-grid restore is the scoped-benign case). ``snap_align`` is the
-    block alignment a rotating window store requires below the window;
-    ``snap_offgrid_min`` (= W) is where the store gate stops caring --
-    a wrapped window is whole blocks at any p. ``layout`` is the signature
+    off-grid restore is the scoped-benign case). ``layout`` is the signature
     the request's lookup signed with, which its retirement must match to
     be of any use (``snapshot._ckpt_retirement``); None when the live
     cache had no supported signature, which checks nothing.
@@ -1106,17 +1109,10 @@ def _snap_fields(batch, manager) -> dict:
     grid = math.lcm(step, bs) if step > 0 else bs
     if grid > env_int("GMLX_APC_DECODE_CKPT", _DECODE_CKPT_DEFAULT):
         grid = bs
-    rot_w = 0
-    for t in tags:
-        if t.startswith("rot"):
-            rot_w = int(t.split(":")[1])
-            break
     return {
         "layout": tags if tags and tags != _LAYOUT_UNSUPPORTED else None,
         "snap_ok": bool(tags),
         "snap_grid": grid,
-        "snap_align": bs if rot_w else 1,
-        "snap_offgrid_min": rot_w,
     }
 
 

@@ -169,3 +169,82 @@ def test_snapshot_copies_a_cache_that_carries_bytes():
     c = KVCache()
     c._gmlx_cascade = b"\x01\x02"
     assert sp._cache_snapshot([c]) is not None
+
+
+@pytest.mark.parametrize("widths", [frozenset({2, 3}), frozenset({1, 2, 3, BLOCK})])
+def test_a_waited_cut_takes_up_the_head_start_built_at_its_width(
+        monkeypatch, widths):
+    """GMLX_SPEC_VERIFY_HEAD_START: while the round waits for its cut, the
+    target builds a head start at each listed width, and the verify of a
+    cut at one of them is built on that input. Tokens are the greedy
+    chain's."""
+    _scripted_cut(monkeypatch, (1, 2, WHOLE, 2, 1, WHOLE))
+    # No snapshot: every round waits for its cut before the build.
+    monkeypatch.setattr(sp, "_cache_snapshot", lambda cache: None)
+    monkeypatch.setattr(sp, "_HEAD_START", widths)
+    lm = _target()
+    prompt = mx.array(PROMPT)
+    ref = _engine_reference(lm, prompt, N_GEN)
+    rounds, inputs = [], []
+
+    def head_start(verify_input, cache):
+        rounds[-1][1].append(verify_input)
+        return True
+
+    orig = sp._mtp_verify_target
+
+    def verify_target(lm_, verify_input, *a, **kw):
+        inputs.append(verify_input)
+        return orig(lm_, verify_input, *a, **kw)
+
+    drafter = _floored(lm)
+    orig_draft = drafter.draft_block
+
+    def draft_block(*a, **kw):
+        toks = orig_draft(*a, **kw)
+        rounds.append((int(toks.shape[1]), []))
+        return toks
+
+    dropped = []
+    object.__setattr__(lm, "speculative_head_start", head_start)
+    # The heads no verify took up go at the request's end.
+    object.__setattr__(lm, "speculative_drop_head_starts",
+                       lambda: dropped.append(len(inputs)))
+    monkeypatch.setattr(sp, "_mtp_verify_target", verify_target)
+    monkeypatch.setattr(drafter, "draft_block", draft_block)
+    got = _engine_walk(lm, drafter, prompt, N_GEN)
+    assert got[:N_GEN] == ref
+    assert len(rounds) == len(inputs) > 3
+    assert dropped == [len(inputs)]
+    taken = 0
+    for (drafted, built), verify_input in zip(rounds, inputs):
+        assert sorted(v.shape[1] for v in built) == sorted(
+            w for w in widths if w <= drafted + 1)
+        if verify_input.shape[1] in widths:
+            assert any(v is verify_input for v in built)
+            taken += 1
+        else:
+            assert all(v is not verify_input for v in built)
+    assert taken > 0
+
+
+def test_without_the_lever_no_head_start_is_built(monkeypatch):
+    _scripted_cut(monkeypatch)
+    monkeypatch.setattr(sp, "_cache_snapshot", lambda cache: None)
+    monkeypatch.setattr(sp, "_HEAD_START", None)
+    lm = _target()
+    calls = []
+    object.__setattr__(lm, "speculative_head_start",
+                       lambda *a: calls.append(1) or True)
+    prompt = mx.array(PROMPT)
+    ref = _engine_reference(lm, prompt, N_GEN)
+    assert _engine_walk(lm, _floored(lm), prompt, N_GEN)[:N_GEN] == ref
+    assert not calls
+
+
+@pytest.mark.parametrize("raw, want", [
+    (None, frozenset(range(1, 65))), ("", frozenset(range(1, 65))),
+    ("all", frozenset(range(1, 65))), ("2, 6", frozenset({2, 6})),
+    ("0", None), ("none", None), ("off", None)])
+def test_the_head_start_is_on_at_every_width_unless_turned_off(raw, want):
+    assert sp._head_widths(raw) == want

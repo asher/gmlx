@@ -16,7 +16,8 @@ def _resolve(monkeypatch, env=None, cfg=None, weights=0, ws=WS):
         monkeypatch.delenv("GMLX_CACHE_LIMIT_GB", raising=False)
     else:
         monkeypatch.setenv("GMLX_CACHE_LIMIT_GB", env)
-    monkeypatch.setattr(sm, "model_weight_bytes", lambda p: weights)
+    monkeypatch.setattr(sm, "model_weight_bytes",
+                        lambda p, stream=None: weights)
     return sm.resolve_cache_limit(cfg, ["m.gguf"], ws)
 
 
@@ -118,7 +119,7 @@ def test_weight_bytes_leave_out_a_table_mlx_never_wires(
     whole = os.path.getsize(a)
     monkeypatch.setattr(ts, "untracked_tables_supported", lambda: untracked)
     monkeypatch.setattr(ts, "tables_stream_for_sure",
-                        lambda p, env=None: True)
+                        lambda p, env=None, forced=False, latched=None: True)
     monkeypatch.setattr(capacity, "_CAP", capped)
     left_out = untracked and capped and table_type != "F16"
     assert sm.model_weight_bytes(a) == whole - (table if left_out else 0)
@@ -127,20 +128,75 @@ def test_weight_bytes_leave_out_a_table_mlx_never_wires(
 @pytest.mark.parametrize("capped", [True, False])
 def test_weight_bytes_leave_out_a_table_no_array_holds(
         monkeypatch, tmp_path, capped):
-    """A plain E4M3 table (Hy4-flash) is read from the file by every load
-    and never mapped, so it comes off the file in any process. Counted,
-    the 63 GB table put the cache limit of a model that fits on its
-    floor."""
+    """A plain E4M3 table (Hy4-flash) that a load reads from the file is
+    never mapped, so it comes off the file in any process. Counted, the
+    63 GB table put the cache limit of a model on its floor. A load that
+    fits holds it in memory, but a reclaim drops it for room, so a serve
+    prices it as room, as main does: only ``tables: memory``, which pins
+    it, and a run or chat, which reclaim nothing, count it."""
     from helpers import mint_type43_gguf
 
     import gmlx.serve.capacity as capacity
+    import gmlx.stream.table_stream as ts
 
     a = str(tmp_path / "m.gguf")
     mint_type43_gguf(
         a, [("per_layer_token_embd.weight", (8, 64), "F8_E4M3", None)],
         arch="hy_v4_flash")
+    whole, table = os.path.getsize(a), 8 * 64
     monkeypatch.setattr(capacity, "_CAP", capped)
-    assert sm.model_weight_bytes(a) == os.path.getsize(a) - 8 * 64
+    monkeypatch.delenv("GMLX_STREAM_PLE", raising=False)
+    assert capacity.ram_table_bytes(a) == table
+    assert capacity.reclaimable_table_bytes(a) == table
+    assert sm.model_weight_bytes(a) == whole - table
+    assert sm.model_weight_bytes(a, None, None, False) == whole
+    # A figure of the file and the caller's placement: the stream flag
+    # the last load latched does not reach it, and a stream placement
+    # reads the table from the file.
+    monkeypatch.setattr(ts, "_FORCED", True)
+    assert capacity.ram_table_bytes(a) == table
+    assert sm.model_weight_bytes(a, None, None, False) == whole
+    monkeypatch.setattr(ts, "_FORCED", False)
+    assert capacity.ram_table_bytes(a, latched=True) == 0
+    assert sm.model_weight_bytes(a, "experts", None, False) == whole - table
+    monkeypatch.setenv("GMLX_STREAM_PLE", "disk")
+    assert sm.model_weight_bytes(a, None, None, False) == whole - table
+    # The model's own tables key wins over the shell's, at the start too.
+    own = {"GMLX_STREAM_PLE": "auto"}
+    assert capacity.ram_table_bytes(a, env=own) == table
+    assert sm.model_weight_bytes(a, None, own, False) == whole
+    assert sm.model_weight_bytes(a, None, own) == whole - table
+    monkeypatch.delenv("GMLX_STREAM_PLE")
+    disk = {"GMLX_STREAM_PLE": "disk"}
+    assert capacity.ram_table_bytes(a, env=disk) == 0
+    assert sm.model_weight_bytes(a, None, disk) == whole - table
+    # Pinned, the table is a weight.
+    pinned = {"GMLX_STREAM_PLE": "memory"}
+    assert capacity.reclaimable_table_bytes(a, env=pinned) == 0
+    assert sm.model_weight_bytes(a, None, pinned) == whole
+
+
+def test_the_start_cache_limit_reads_each_model_under_its_tables_key(
+        monkeypatch):
+    """The start's cache limit prices each model under its own tables key,
+    never the shell's."""
+    from types import SimpleNamespace
+
+    import gmlx.config as config_mod
+
+    seen = []
+    monkeypatch.delenv("GMLX_CACHE_LIMIT_GB", raising=False)
+    monkeypatch.setattr(config_mod, "SHELL_STREAM_PLE", "disk")
+    monkeypatch.setattr(sm, "model_weight_bytes",
+                        lambda p, stream=None, env=None: seen.append(
+                            (p, stream, env)) or 0)
+    monkeypatch.setattr("gmlx.serve.capacity.working_set_bytes", lambda: 0)
+    cfg = SimpleNamespace(cache_limit_gb=None, models={
+        "a": SimpleNamespace(path="a.gguf", stream=None, tables="memory"),
+        "b": SimpleNamespace(path="b.gguf", stream="experts", tables=None)})
+    sm.apply_cache_limit(cfg)
+    assert seen == [("a.gguf", None, {"GMLX_STREAM_PLE": "memory"}),
+                    ("b.gguf", "experts", {"GMLX_STREAM_PLE": "disk"})]
 
 
 def test_a_wired_cap_of_zero_keeps_the_cache_bounded(monkeypatch):

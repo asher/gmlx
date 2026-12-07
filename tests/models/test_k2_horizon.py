@@ -523,3 +523,80 @@ def test_router_kernel_is_never_called_off_the_gpu(monkeypatch):
         mx.eval(inds)
     finally:
         mx.set_default_device(prev)
+
+
+# A decode batch ran the float32 FFN router and the MoVA value router as
+# one GEMM each, at TF32 on an M5 from two rows, where a row alone runs the
+# float32 GEMV, so a row's routing moved beside another request. The batch
+# now keeps float32.
+@pytest.mark.parametrize("short", [5, 19])
+def test_a_batched_request_decodes_as_it_does_alone(monkeypatch, short):
+    from helpers import served_batched_gap
+
+    a = [(7 * i + 3) % 35 + 3 for i in range(30)]
+    b = [(5 * i + 11) % 35 + 3 for i in range(short)]
+    model = _randomize(Model(_tiny_args()), seed=0)
+    gaps, widest = served_batched_gap(monkeypatch, model, [a, b], 8)
+    assert widest == 2
+    assert max(gaps) < 1e-4, gaps
+
+
+def test_a_wide_router_routes_each_batch_row_as_alone():
+    from helpers import gate_rows_match_alone
+
+    gate_rows_match_alone(K2HorizonMoEGate(_tiny_args(
+        hidden_size=2048, num_experts=256, num_experts_per_tok=6)), 2048)
+
+
+def test_the_value_router_gives_each_batch_row_its_logits_alone(monkeypatch):
+    # The value router is a bf16 Linear fed float32 x: alone, the float32
+    # GEMV on that x. Each batch row now gets the same logits. A bf16 x
+    # was already exact, since TF32 holds a bf16 value whole.
+    from helpers import tf32_route_or_skip
+
+    from gmlx.models.k2_horizon import model as k2
+
+    tf32_route_or_skip()
+
+    d = 2048
+    ve = ValueExperts(_tiny_args(hidden_size=d, num_value_experts=64,
+                                 num_value_experts_per_tok=4))
+    rng = np.random.default_rng(5)
+    ve.v_router.weight = mx.array(
+        (rng.standard_normal((64, d)) * 0.02).astype(np.float32)
+    ).astype(mx.bfloat16)
+    ve.eval()
+    seen = []
+    real = k2._route
+
+    def spy(logits, *a, **kw):
+        seen.append(logits)
+        return real(logits, *a, **kw)
+
+    monkeypatch.setattr(k2, "_route", spy)
+    x = mx.array((rng.standard_normal((1, 64, d)) * 0.5).astype(np.float32))
+    alone = []
+    for i in range(64):
+        ve(x[:, i:i + 1])
+        alone.append(_np(seen[-1]).reshape(64))
+    alone = np.stack(alone)
+    for t in (2, 24, 64):
+        ve(x[:, :t])
+        got = _np(seen[-1]).reshape(t, 64)
+        np.testing.assert_allclose(got, alone[:t], rtol=0, atol=2e-6,
+                                   err_msg=str(t))
+
+
+@pytest.mark.skipif(not _ON_GPU, reason="the kq router kernel is Metal-only")
+def test_a_router_past_16_experts_keeps_the_eager_select():
+    # The kq router kernel picks at most 16 experts; a row alone with a
+    # top-k past 16 raised from it.
+    from gmlx.models.k2_horizon.model import _route
+
+    rng = np.random.default_rng(6)
+    logits = mx.array(rng.standard_normal((1, 1, 128)) * 3, dtype=mx.float32)
+    bias = mx.array(rng.standard_normal(128) * 0.3, dtype=mx.float32)
+    fi, fw = _route(logits, bias, 22, "sigmoid", True, 2.5, fused=True)
+    ei, ew = _route(logits, bias, 22, "sigmoid", True, 2.5, fused=False)
+    assert (_np(fi) == _np(ei)).all()
+    np.testing.assert_array_equal(_np(fw), _np(ew))

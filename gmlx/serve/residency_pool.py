@@ -165,6 +165,10 @@ class _PoolCore:
                         self._build_lock:
                     released: list = []
                     torn: list = []
+                    with self._lock:
+                        built = cache_key in self._entries
+                    if not built:
+                        self._reclaim_tables(incoming)
                     try:
                         with self._lock:
                             entry = self._entries.get(cache_key)
@@ -321,6 +325,9 @@ class _PoolCore:
         torn: list = []
         try:
             try:
+                # A table not dropped defers the request and unloads the
+                # new model, as a fit that cannot evict does.
+                self._reclaim_tables(entry.footprint - self._building)
                 with self._lock:
                     # The build counts at its new price once, in this hold.
                     self._building = 0
@@ -719,6 +726,29 @@ class _PoolCore:
         next prefill."""
         room, ceiling, _, _ = self._stream_reservations()
         return room + ceiling
+
+    def _reclaim_tables(self, incoming: int) -> None:
+        """With no pool lock: drop the tables resident models hold in
+        memory (``stream.table_hold``) that ``incoming`` more bytes need.
+        The footprints leave them out, as room; they go before any model
+        is evicted for room."""
+        from gmlx.stream.table_hold import Held, reclaim_held_tables
+
+        tables = Held()
+        held = tables.nbytes
+        if not held or not self._budget:
+            return
+        need = self._resident_bytes() + held + incoming - self._budget
+        if need <= 0:
+            return
+        want = min(need, held)
+        if tables.freed() < want:
+            reclaim_held_tables(want - tables.freed())
+        if tables.freed() < want:
+            # The footprints leave out a table still in memory.
+            _defer(f"model load deferred: {incoming / 1e9:.1f} GB wait for "
+                   "a lookup table another model holds in memory to be "
+                   "dropped. Retry shortly.")
 
     def _over_capacity(self, incoming: int, held: int | None = None,
                        count: int | None = None) -> bool:

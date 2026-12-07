@@ -30,7 +30,7 @@ The MTP block past the trunk is dropped here; the drafter loads it.
 import functools
 import os
 from dataclasses import dataclass, field
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, NamedTuple, Optional
 
 import mlx.core as mx
 import mlx.nn as nn
@@ -42,10 +42,11 @@ from gmlx._vendor.mlx_lm.models.rope_utils import initialize_rope
 from gmlx._vendor.mlx_lm.models.switch_layers import SwitchGLU
 
 import gmlx.gen.prefill_decay as _prefill_decay
-from gmlx.cache.kv_append import depends_keys
+from gmlx.cache.kv_append import depends_keys, root_values
 from gmlx.cache.kv_cache import (
     MTP_UNDO_WIDTH,
     ArraysCache,
+    BatchRotatingKVCache,
     CacheList,
     RotatingKVCache,
 )
@@ -65,6 +66,9 @@ from gmlx.models.deepseek_v4.model import (
 )
 from gmlx.models.deepseek_v41.model import EngramTable
 from gmlx.models.hy_v4_flash import positions as rope_positions
+from gmlx.models.hy_v4_flash import engram_kernels
+from gmlx.models.hy_v4_flash import norm_kernels
+from gmlx.models.hy_v4_flash import records as _records
 from gmlx.models.hy_v4_flash import row_kernels
 from gmlx.models.hy_v4.model import (
     _STREAM_MIN_KEYS,
@@ -82,9 +86,10 @@ ENGRAM_EPS = 1.1920929e-07
 # Queries per sparse decode call that take the per-query key gather: a
 # decode step, or an MTP verify block.
 _GATHER_MAX_L = 8
-# Queries per call kq's decode-width pool score takes. Longer calls take
-# its chunk score.
-_IDX_KQ_MAX_L = 4
+# Queries per call kq's decode-width pool score takes, its limit: a decode
+# step or a speculative verify block. Longer calls take its chunk score,
+# which pads the queries to 64.
+_IDX_KQ_MAX_L = 8
 # The pool keys are stored in fp16 whatever the model's 16-bit type: the
 # kernel route emits its scores in the key type, and fp16 keeps 11 bits of
 # a score where bf16 keeps 8.
@@ -92,6 +97,15 @@ _POOL_DTYPE = mx.float16
 # Queries per gather in a sparse prefill: 256 queries hold 0.6 GB of
 # gathered keys at a time.
 _GATHER_TILE = 256
+
+# Slot for the speculative round loop (gmlx.spec.verify_submit): called as
+# hook(layer index, array) ahead of each layer of a verify forward and
+# returns the array, which it may pass through a kq commit mark or submit.
+_VERIFY_LAYER_HOOK = None
+# The verify goes in one submission only where the drafter asks for it
+# (DFly2), at the drafter's marks: the round loop's other drafters keep
+# the stock caps.
+_VERIFY_ON_REQUEST = True
 
 
 def ensure_registered() -> None:
@@ -177,20 +191,139 @@ def _row_offsets(r: int) -> mx.array:
     return out
 
 
-@functools.cache
-def _zero_values_const(B: int, L: int, dtype) -> mx.array:
-    out = mx.zeros((B, 1, L, 1), dtype=dtype)
-    mx.eval(out)
-    return out
+def _positions(offset: int, L: int, start: int, n: int, window: int,
+               r: int, picks: bool):
+    """``(win_mask, own)`` of a call of ``L`` > 1 rows on the sparse decode
+    kernel from ``offset``: the mask [L, n] of the ``n`` cache rows from
+    position ``start`` each row reads, and with ``picks`` the pool group
+    of each row's own position [1, L, 1] (int32), built on the host. They
+    depend on the call's offset, the rows it reads (``start``, ``n``) and
+    the layer's window, pool size and picks alone, so the layers of a kind
+    that read the same rows in a verify block share one pair
+    (``_step_positions``)."""
+    q_pos = offset + np.arange(L, dtype=np.int64)
+    key_pos = start + np.arange(n, dtype=np.int64)
+    mask = key_pos[None, :] <= q_pos[:, None]
+    if window:
+        mask &= key_pos[None, :] >= (q_pos - window + 1)[:, None]
+    elif picks:
+        mask &= key_pos[None, :] >= (q_pos // r * r)[:, None]
+    own = None
+    if picks:
+        own = mx.array((q_pos // r).astype(np.int32).reshape(1, L, 1))
+    return mx.array(mask), own
+
+
+# Held only up to a layer's held_rows: past them a layer with no window
+# and no picks masks every cache row, and 16 such pairs would pin
+# [L, cache] masks, about 128 MB at 1M context.
+_step_positions = functools.lru_cache(maxsize=16)(_positions)
+
+
+# Pools a decode batch's pool buffer grows by (``DS4BatchPoolingCache``
+# grow_step): a copy of the buffer each 64 pools of the longest row, about
+# each 256 steps, and at most 63 hidden columns more to score.
+_POOL_GROW = 64
+
+
+@functools.lru_cache(maxsize=8)
+def _batch_window_mask(lo: int, n: int, starts: tuple, ends: tuple) -> mx.array:
+    """A decode batch's window mask [B, 1, n] over the cache columns from
+    ``lo``: row b reads columns ``starts[b]`` to ``ends[b]``. Built on the
+    host from the rows' ints; the layers of a step that read the same
+    columns share it."""
+    cols = lo + np.arange(n, dtype=np.int64)
+    mask = ((cols[None] >= np.array(starts)[:, None])
+            & (cols[None] <= np.array(ends)[:, None]))
+    return mx.array(mask[:, None])
+
+
+@functools.lru_cache(maxsize=8)
+def _batch_ring_mask(size: int, window: int, written: int, idx: int,
+                     rolled: bool, positions: tuple) -> mx.array:
+    """``BatchRotatingKVCache.make_mask(1, window)[:, 0]`` of a decode
+    step, [B, 1, n], built on the host from the ring's counters and the
+    rows' positions before the append (``written`` its ``_offset``,
+    ``idx`` its ``_idx``). Row b holds its last ``positions[b] + 1``
+    tokens with this one; in time order the newest is the last column.
+    A ring full or filled by this step takes ``size`` columns, rolled so
+    the newest lands at its slot; one still filling takes ``written + 1``."""
+    p = np.array(positions, dtype=np.int64)[:, None]
+    if rolled:
+        t = np.arange(size, dtype=np.int64)[None]
+        mask = (t >= size - window) & (t >= size - 1 - p)
+        mask = np.roll(mask, (idx if idx < size else 0) + 1, axis=-1)
+    else:
+        t = np.arange(written + 1, dtype=np.int64)[None]
+        mask = (t >= written - window + 1) & (t >= written - p)
+    return mx.array(mask[:, None])
+
+
+@functools.lru_cache(maxsize=8)
+def _pool_slots(first: tuple, r: int, n: int) -> mx.array:
+    """The slots [B, n] (int32) of a decode batch's ``n`` new pooled keys
+    a row: row b's first at ``first[b]``, then one each ``r``. Built on
+    the host; the indexed layers of a step share it."""
+    at = np.array(first, dtype=np.int32)[:, None] + r * np.arange(n, dtype=np.int32)
+    return mx.array(at)
+
+
+@functools.lru_cache(maxsize=8)
+def _seen_mask(seen: tuple, n: int) -> mx.array:
+    """[B, n]: the first ``seen[b]`` of ``n`` pools, those row b's query
+    sees. Built on the host; the indexed layers of a step share it."""
+    return mx.array(np.arange(n)[None] < np.array(seen)[:, None])
+
+
+@functools.lru_cache(maxsize=8)
+def _batch_groups(positions: tuple, binds: tuple, pads: tuple, r: int):
+    """``(own, base)`` of a decode batch's picked rows: each row's pool
+    group (int32 [B, 1, 1]), -1 for a row whose selection does not bind,
+    and its first column (int32 [B]). Built on the host; the indexed
+    layers of a step share them."""
+    own = [p // r if b else -1 for p, b in zip(positions, binds)]
+    return (mx.array(own, dtype=mx.int32).reshape(-1, 1, 1),
+            mx.array(pads, dtype=mx.int32))
+
+
+def _ring_mask(kv_cache, window: int, positions: tuple) -> mx.array:
+    """The window mask of a rolling decode batch cache before the step's
+    append: on the host where the ring decodes in place, else its own."""
+    c = kv_cache
+    rolled = c.rotated or c._idx >= c.max_size
+    # In place: a ring full to its size, or one filling column by column.
+    standard = (c.keys is not None and c._lengths is None
+                and (c.keys.shape[2] == c.max_size if rolled
+                     else c._offset == c._idx < c.max_size))
+    if not standard:
+        return c.make_mask(1, window_size=window, return_array=True)[:, 0]
+    return _batch_ring_mask(c.max_size, window or c.max_size, c._offset,
+                            c._idx, rolled, positions)
 
 
 def _zero_values(B: int, L: int, dtype) -> mx.array:
-    """What the unused value slot of a cache takes. A decode step gets one
-    evaluated constant behind a fresh handle, since a cache may keep the
-    array it is handed and write into it; a chunk gets its own zeros."""
-    if L > _GATHER_MAX_L:
-        return mx.zeros((B, 1, L, 1), dtype=dtype)
-    return _zero_values_const(B, L, dtype).__copy__()
+    """What the value slot of a cache that stores keys alone takes: rows of
+    zero width. ``root_values`` drops the write after each update."""
+    return mx.zeros((B, 1, L, 0), dtype=dtype)
+
+
+def _keep_writes(kv_cache, pool_cache) -> None:
+    """Below the selection width no step reads the indexer's pool writes, so
+    hang them on the keys the next step reads, before they chain to the
+    step-block eval. A step that scored the pool hangs nothing: holding its
+    buffers a step longer would make the next pool write copy the whole pool."""
+    deps = []
+    stored = getattr(pool_cache, "stored_arrays", None)
+    if stored is None:
+        # A decode batch's pools.
+        stored = (pool_cache.pooled, pool_cache.buf_kv, pool_cache.buf_gate)
+    for v in stored:
+        if isinstance(v, (tuple, list)):
+            deps.extend(v)
+        elif v is not None:
+            deps.append(v)
+    if deps:
+        depends_keys(kv_cache, deps)
 
 
 @functools.cache
@@ -222,6 +355,85 @@ def _head_keys(embed_q, latent: mx.array) -> mx.array:
 def _gated(out: mx.array, gate: mx.array) -> mx.array:
     # One dispatch for the sigmoid and the product.
     return out * mx.sigmoid(gate).astype(out.dtype)
+
+
+class BatchWidthError(ValueError):
+    """A call of several rows and several tokens a row: a decode batch
+    takes one token a row (a batched verify is not built)."""
+
+
+def batch_rows(kv_cache):
+    """``(positions, pads)`` of a decode batch's rows, host ints read
+    before the step's append: each row's position and the buffer column
+    its position 0 sits at. None for a cache of one sequence.
+
+    The batch caches add to their offset arrays in place, so a value read
+    from them before the append moves after it, and reading the arrays
+    would wait on the step before. The positions come from the host
+    counters instead: the write index (or each row's end) of a full
+    cache, the tokens written to a rolling one, less each row's left
+    padding."""
+    lp = getattr(kv_cache, "left_padding", None)
+    if not isinstance(lp, mx.array):
+        return None
+    held = kv_cache.__dict__.get("_hy4_pads")
+    if held is None or held[0] is not lp:
+        held = (lp, tuple(int(p) for p in lp.tolist()))
+        kv_cache.__dict__["_hy4_pads"] = held
+    pads = held[1]
+    if isinstance(kv_cache, BatchRotatingKVCache):
+        # A rolling cache counts its ring, not the rows' positions: the
+        # model stamps them from a full layer's (``stamp_rows``).
+        at = kv_cache.__dict__.get("_hy4_at")
+        if at is None:
+            at = tuple(int(p) for p in kv_cache.offset.tolist())
+        return at, pads
+    ends = getattr(kv_cache, "_row_ends", None) or [kv_cache._idx] * len(pads)
+    return tuple(e - p for e, p in zip(ends, pads)), pads
+
+
+def stamp_rows(cache):
+    """Hand a decode batch's row positions, read off the first full
+    layer's host counters, to its rolling layers for this call. Returns
+    them, None for a cache of one sequence."""
+    latents = [split_cache(c)[0] for c in cache]
+    full = next((c for c in latents
+                 if c is not None and not isinstance(c, BatchRotatingKVCache)
+                 and isinstance(getattr(c, "left_padding", None), mx.array)),
+                None)
+    at = batch_rows(full)[0] if full is not None else None
+    for c in latents:
+        if isinstance(c, BatchRotatingKVCache):
+            c.__dict__["_hy4_at"] = at
+    return at
+
+
+def rope_rows(x: mx.array, positions: mx.array, base: float) -> mx.array:
+    """``rope_at`` of ``x`` [B, N, D] at positions [B, N], or (t, h, w)
+    [B, N, 3]: each row of a batch at its own."""
+    d = x.shape[-1]
+    freqs = mx.exp(
+        -mx.arange(0, d // 2, dtype=mx.float32) * (np.log(base) / (d // 2)))
+    at = positions.astype(mx.float32)
+    if at.ndim == 3:
+        ang = mx.take(at, rope_positions.pair_axes(d // 2), axis=-1) * freqs
+    else:
+        ang = at[..., None] * freqs
+    cos, sin = mx.cos(ang), mx.sin(ang)
+    xf = x.astype(mx.float32)
+    x1, x2 = xf[..., 0::2], xf[..., 1::2]
+    out = mx.stack([x1 * cos - x2 * sin, x1 * sin + x2 * cos], axis=-1)
+    return out.flatten(-2).astype(x.dtype)
+
+
+def _rows_alone(x: mx.array, weight_t: mx.array) -> mx.array:
+    """``x.astype(float32) @ weight_t`` for a decode batch [B, 1, D], one
+    row at a time: the float32 GEMV each row runs alone, in its order."""
+    xf = x.astype(mx.float32)
+    if x.shape[0] == 1:
+        return xf @ weight_t
+    return mx.concatenate([xf[b:b + 1] @ weight_t
+                           for b in range(x.shape[0])], axis=0)
 
 
 def _sparse_disabled() -> bool:
@@ -466,10 +678,21 @@ class Engram(nn.Module):
         """``h`` [B, L, hc, D], ``rows`` [B, L, cols, head_dim], ``live``
         [B, L] bool: False where the token takes no engram write."""
         B, L = rows.shape[0], rows.shape[1]
+        # The kernels have no backward, so training takes the ops.
+        fast = not self.training
+        r = (engram_kernels.lookup(rows, self.lookup_norm, ENGRAM_EPS)
+             if fast else None)
+        if r is None:
+            r = mx.fast.rms_norm(rows.astype(mx.float32), None, ENGRAM_EPS)
+            r = (r * self.lookup_norm).reshape(B, L, -1).astype(rows.dtype)
+        kv = self.wkv(r)
+        out = engram_kernels.write(self, h, kv, live, ENGRAM_EPS) if fast else None
+        return self._write(h, kv, live) if out is None else out
+
+    def _write(self, h: mx.array, kv: mx.array, live: mx.array) -> mx.array:
+        """The write to the streams from the projection ``kv``, op by op."""
+        B, L = kv.shape[0], kv.shape[1]
         hc, d = self.hc_mult, self.hidden_size
-        r = mx.fast.rms_norm(rows.astype(mx.float32), None, ENGRAM_EPS)
-        r = r * self.lookup_norm
-        kv = self.wkv(r.reshape(B, L, -1).astype(rows.dtype))
         kv = kv.astype(mx.float32).reshape(B, L, hc + 1, d) + self.kv_bias
         key = kv[:, :, :hc]
         value = kv[:, :, hc]
@@ -571,8 +794,7 @@ class HyV4FlashIndexer(nn.Module):
         else:
             ready_v, ready_g, base = pool_cache.accumulate_windows(
                 values, gates, offset)
-        dtype = (_POOL_DTYPE if values.dtype == mx.bfloat16
-                 else values.dtype)
+        dtype = self.pool_dtype(values.dtype)
         if ready_v.size == 0:
             new_pooled = mx.zeros((B, 0, D), dtype=dtype)
         else:
@@ -592,34 +814,43 @@ class HyV4FlashIndexer(nn.Module):
             return pool_cache.update_and_fetch(new_pooled)
         return new_pooled
 
-    def _select_kq(self, q, x, pooled, offset: int):
-        """The selection on kq's kernels: the pool rows scored where they
-        lie and a radix select, in place of a fp32 score of every head
-        against the whole pool and a sort per query. The head sum runs in
-        fp32 with fp32 head weights and the scores are stored in the
-        pool's 16-bit type, so pools tied in 16 bits at the threshold are
-        taken lowest index first where the ops path orders them in fp32.
-        None where the kernels do not apply."""
-        kernels = _kq_indexer_kernels()
+    @staticmethod
+    def pool_dtype(dtype):
+        """The pool keys' type for values of ``dtype``, and so the type of
+        the query built to score them: bf16 values pool in fp16."""
+        return _POOL_DTYPE if dtype == mx.bfloat16 else dtype
+
+    @property
+    def kq_route(self) -> bool:
+        """Whether the indexer's shape is the one kq's score and select
+        take: 16 heads of 128, pooled keys and a 511-wide select."""
+        return (self.n_heads == 16 and self.head_dim == 128
+                and self.kpool > 1 and self.select_k == 511
+                and "weight" in self.weights_proj)
+
+    def _select_kq(self, q, x, pooled, offset: int, kernels):
+        """The selection on kq's ``kernels`` (from ``_kq_kernels``) for a
+        16-bit query: the pool rows scored where they lie and a radix
+        select, in place of a fp32 score of every head against the whole
+        pool and a sort per query. The head sum runs in fp32 with fp32
+        head weights and the scores are stored in the pool's 16-bit type,
+        so pools tied in 16 bits at the threshold are taken lowest index
+        first where the ops path orders them in fp32."""
         B, H, L, D = q.shape
-        chunk = None
-        if L > _IDX_KQ_MAX_L:
-            chunk = _kq_indexer_chunk_kernel()
-        if (kernels is None or (L > _IDX_KQ_MAX_L and chunk is None)
-                or pooled.dtype not in (mx.float16, mx.bfloat16)
-                or q.dtype not in (mx.float16, mx.bfloat16)
-                or mx.default_device().type != mx.DeviceType.gpu
-                or not env_bool("GMLX_HY4_IDX_KQ", True)):
-            return None
-        score, select = kernels
-        proj = self.weights_proj.weight
-        held = self._w_scaled
-        if held is None or held[0] is not proj:
-            # The scale folded into the transposed weight once.
-            held = (proj, (proj.astype(mx.float32) * self._w_scale).T)
-            # Not a parameter: kept out of the module's own dict.
-            object.__setattr__(self, "_w_scaled", held)
-        w = x.astype(mx.float32) @ held[1]
+        score, select, chunk = kernels
+        held = self._scaled_weights()
+        if row_kernels.router_eligible(x, held[2], "GMLX_HY4_IDX_W_ROWS"):
+            # The head weights of a call of 1 to 8 rows (a decode step, a
+            # verify block, or a short prefill chunk) on the router's row
+            # kernel, in fp32. MLX takes a fp32 matmul of 2 to 8 rows to
+            # its tensor-op gemm, about 7x the time here and short of
+            # fp32. A decode step takes the kernel too, so its weights
+            # carry the bits its row of a decode batch carries
+            # (select_rows): the one-row gemv sums in another order, and
+            # a pool tied in 16 bits went another way.
+            w = row_kernels.router_logits(x, held[2])
+        else:
+            w = x.astype(mx.float32) @ held[1]
         if chunk is not None:
             return self._select_chunk(chunk, select, q, w, pooled, offset)
         if L == 1:
@@ -630,8 +861,25 @@ class HyV4FlashIndexer(nn.Module):
             # Row p is visible to query j when p < (offset + j) // kpool.
             keys, q_offset = pooled, offset - 1
         scores = score(q.astype(keys.dtype), keys, w, q_offset, self.kpool)
+        # A view keeps every uint32 value's bits, as the astype to int32
+        # does, without a copy.
         sel = select(scores, self.select_k)[:, 0]
-        return mx.stop_gradient(sel.astype(mx.int32))
+        return mx.stop_gradient(sel.view(mx.int32))
+
+    def _kq_kernels(self, L: int, pooled):
+        """``(score, select, chunk)``: kq's kernels for a call of ``L``
+        rows on ``pooled``, the chunk score None up to 8 rows; None where
+        they do not apply."""
+        kernels = _kq_indexer_kernels()
+        chunk = None
+        if L > _IDX_KQ_MAX_L:
+            chunk = _kq_indexer_chunk_kernel()
+        if (kernels is None or (L > _IDX_KQ_MAX_L and chunk is None)
+                or pooled.dtype not in (mx.float16, mx.bfloat16)
+                or mx.default_device().type != mx.DeviceType.gpu
+                or not env_bool("GMLX_HY4_IDX_KQ", True)):
+            return None
+        return (*kernels, chunk)
 
     def _select_chunk(self, score, select, q, w, pooled, offset: int):
         """A prefill chunk's selection. The score kernel works in tiles of
@@ -656,6 +904,12 @@ class HyV4FlashIndexer(nn.Module):
             sel = mx.minimum(sel, P - 1)
         return mx.stop_gradient(sel)
 
+    def store(self, x: mx.array):
+        """``(values, gates)``: what the pool keeps of ``x``, projections
+        of its normed key."""
+        ik = self.k_norm(self.wk(x))
+        return self.pool_value(ik), self.pool_gate(ik)
+
     def __call__(
         self,
         x: mx.array,
@@ -663,35 +917,48 @@ class HyV4FlashIndexer(nn.Module):
         pool_cache: Optional[DS4PoolingCache],
         offset: int,
         pos=None,
+        stored=None,
     ) -> Optional[mx.array]:
         """Store this chunk's values and gates; return the selected pool
         ordinals ``[B, L, select_k]`` when the selection binds, else None.
         ``pos`` is the call's rope positions where they are not its slots
-        (``positions.RopePositions``)."""
+        (``positions.RopePositions``). ``stored`` is ``store(x)`` where
+        the caller built it."""
         B, L, _ = x.shape
-        ik = self.k_norm(self.wk(x))
-        pooled = self._pool(
-            self.pool_value(ik), self.pool_gate(ik), pool_cache, offset, pos)
+        values, gates = self.store(x) if stored is None else stored
+        pooled = self._pool(values, gates, pool_cache, offset, pos)
 
         if offset + L <= self.index_topk:
             return None
         if pooled.shape[1] < self.select_k:
             return None
 
-        q = self.wq_b(qr).reshape(B, L, self.n_heads, self.head_dim)
-        q = q.transpose(0, 2, 1, 3)
-        nope, pe = mx.split(q, [self.nope_head_dim], axis=-1)
-        if pos is None or pos.start is not None:
-            pe = self.rope(pe, offset if pos is None else pos.start)
+        q_lin = self.wq_b(qr)
+        at = offset if pos is None else pos.start
+        kernels = (self._kq_kernels(L, pooled)
+                   if self.kq_route and q_lin.dtype in (mx.float16,
+                                                        mx.bfloat16)
+                   else None)
+        on_kq = kernels is not None
+        if (on_kq and at is not None and row_kernels.idx_q_eligible(
+                q_lin, self.rope, self.n_heads, self.head_dim,
+                pooled.dtype)):
+            # The rope, the join and the cast to the pool's type the kq
+            # score reads, in one dispatch with the ops' bits.
+            q = row_kernels.idx_q(q_lin, self.rope, at, self.n_heads,
+                                  pooled.dtype)
         else:
-            pe = rope_at(pe, pos.rows, self.rope_theta)
-        q = mx.concatenate([nope, pe], axis=-1)
+            q = q_lin.reshape(B, L, self.n_heads, self.head_dim)
+            q = q.transpose(0, 2, 1, 3)
+            nope, pe = mx.split(q, [self.nope_head_dim], axis=-1)
+            if at is not None:
+                pe = self.rope(pe, at)
+            else:
+                pe = rope_at(pe, pos.rows, self.rope_theta)
+            q = mx.concatenate([nope, pe], axis=-1)
 
-        if (self.n_heads == 16 and self.head_dim == 128 and self.kpool > 1
-                and self.select_k == 511 and "weight" in self.weights_proj):
-            sel = self._select_kq(q, x, pooled, offset)
-            if sel is not None:
-                return sel
+        if on_kq:
+            return self._select_kq(q, x, pooled, offset, kernels)
 
         # fp32 head weights: they are sign-free, and a bf16 head gate moves
         # scores enough to flip near-tied pools.
@@ -719,6 +986,128 @@ class HyV4FlashIndexer(nn.Module):
             sel_parts, axis=1)
         return mx.stop_gradient(sel)
 
+    def _scaled_weights(self):
+        """``(weight, rows.T, rows)``: the head weights with the scale
+        folded in, as float32, built once a weight load."""
+        proj = self.weights_proj.weight
+        held = self._w_scaled
+        if held is None or held[0] is not proj:
+            rows = proj.astype(mx.float32) * self._w_scale
+            held = (proj, rows.T, rows)
+            # Not a parameter: kept out of the module's own dict.
+            object.__setattr__(self, "_w_scaled", held)
+        return held
+
+    def select_rows(self, x: mx.array, qr: mx.array, pool_cache,
+                    positions: tuple, stored=None, pos=None):
+        """``__call__`` for a decode batch, one token a row at the host
+        slot ``positions``, on the batch's row-aligned pool cache:
+        ``(selection, binds)``. Each row stores as alone and selects where
+        it would alone (``binds``, a host bool a row); a row whose
+        selection does not bind gets picks of -1. The selection is None
+        where no row's binds. ``pos`` is the rows' rope positions
+        (``positions.RowPositions``) where one is past an image."""
+        B = x.shape[0]
+        values, gates = self.store(x) if stored is None else stored
+        rem = list(pool_cache.remainder)
+        # The bases this returns are rebuilt below from the host positions.
+        ready_v, ready_g, _ = pool_cache.accumulate_windows(values, gates, 0)
+        dtype = self.pool_dtype(values.dtype)
+        if ready_v.shape[1] == 0:
+            new_pooled = mx.zeros((B, 0, values.shape[-1]), dtype=dtype)
+        else:
+            vw = mx.unflatten(ready_v, 1, (-1, self.kpool))
+            gw = mx.unflatten(ready_g, 1, (-1, self.kpool))
+            pooled = self.pool_norm(_pool_windows(vw, gw, self.ape))
+            nope, pe = mx.split(pooled, [self.nope_head_dim], axis=-1)
+            # A row's pooled key sits at its group's first slot: its
+            # position less the tokens its window held before this one.
+            # A row that pooled nothing takes no write from these.
+            first = [p - r for p, r in zip(positions, rem)]
+            if pos is None:
+                at = _pool_slots(tuple(first), self.kpool, pooled.shape[1])
+            else:
+                at = pos.slots(first, self.kpool, pooled.shape[1])
+            new_pooled = mx.concatenate(
+                [nope, rope_rows(pe, at, self.rope_theta)], axis=-1
+            ).astype(dtype)
+        # The buffer grows a step of pools at a time, not by a copy of
+        # every pool each time the longest row completes one; the kq score
+        # reads it whole (``buffer``), the columns past a row's pools
+        # hidden.
+        pool_cache.grow_step = _POOL_GROW
+        pooled = pool_cache.update_and_fetch(new_pooled)
+
+        binds = [p + 1 > self.index_topk and n >= self.select_k
+                 for p, n in zip(positions, pool_cache._pool_lengths)]
+        if not any(binds):
+            return None, binds
+        # The pools that end before each row's own group.
+        seen = [p // self.kpool for p in positions]
+        n_seen = max(s for s, b in zip(seen, binds) if b)
+        q_lin = self.wq_b(qr)
+        q_at = tuple(positions if pos is None else pos.at)
+        kernels = (self._kq_kernels(1, pooled)
+                   if self.kq_route
+                   and q_lin.dtype in (mx.float16, mx.bfloat16)
+                   else None)
+        if kernels is not None and row_kernels.idx_q_eligible(
+                q_lin, self.rope, self.n_heads, self.head_dim, pooled.dtype):
+            # The rope, the join and the cast to the pool's type in one
+            # dispatch, each row at its own position, as its step alone.
+            q = row_kernels.idx_q(
+                q_lin, self.rope, row_kernels.batch_positions(q_at),
+                self.n_heads, pooled.dtype, rows=True)
+        else:
+            q = q_lin.reshape(B, 1, self.n_heads, self.head_dim)
+            q = q.transpose(0, 2, 1, 3)
+            nope, pe = mx.split(q, [self.nope_head_dim], axis=-1)
+            q = mx.concatenate([nope, self.rope(pe, mx.array(q_at))], axis=-1)
+        if kernels is not None:
+            score, select, _ = kernels
+            # The head weights as each row's step alone takes them
+            # (``_select_kq``): the row kernel under GMLX_HY4_IDX_W_ROWS,
+            # else the float32 GEMV.
+            held = self._scaled_weights()
+            if row_kernels.batch_router_eligible(x, held[2],
+                                                 "GMLX_HY4_IDX_W_ROWS"):
+                w = row_kernels.router_logits(x, held[2])
+            else:
+                w = _rows_alone(x, held[1])
+            # The whole pool buffer, not its first n_seen pools: kq steps a
+            # batch's rows by P * D, so it copies a prefix slice whole on
+            # every step. The pools past a row's own scores as hidden; a
+            # row that binds sees more pools than it picks, so a hidden
+            # pool is never picked.
+            keys = getattr(pool_cache, "buffer", None)
+            keys = pooled if keys is None else keys
+            visible = _seen_mask(tuple(seen), keys.shape[1])
+            scores = score(q.astype(keys.dtype), keys, w, 0, self.kpool)
+            scores = mx.where(visible[:, None, None], scores,
+                              mx.finfo(scores.dtype).min)
+            sel = select(scores, self.select_k)[:, 0].view(mx.int32)
+        else:
+            # fp32 head weights, each row's float32 GEMV, as alone.
+            w = (_rows_alone(x, self.weights_proj.weight.T)
+                 if "weight" in self.weights_proj
+                 else self.weights_proj(x.astype(mx.float32)))
+            w = w * self._w_scale
+            visible = _seen_mask(tuple(seen), n_seen)
+            keys = pooled[:, None, :n_seen].swapaxes(-1, -2).astype(mx.float32)
+            # Each row's scores on its own product, in the order its step
+            # alone sums them.
+            qf = q.astype(mx.float32)
+            s = mx.maximum(mx.concatenate(
+                [qf[b:b + 1] @ keys[b:b + 1] for b in range(B)], axis=0), 0)
+            s = (s * w.swapaxes(-1, -2)[..., None]).sum(axis=1)
+            s = mx.where(visible[:, None], s, mx.finfo(s.dtype).min)
+            sel = mx.argpartition(-s, kth=self.select_k - 1, axis=-1)[
+                ..., :self.select_k]
+        sel = sel.astype(mx.int32)
+        if not all(binds):
+            sel = mx.where(mx.array(binds)[:, None, None], sel, -1)
+        return mx.stop_gradient(sel), binds
+
 
 # Attention
 
@@ -731,7 +1120,13 @@ class HyV4FlashAttention(nn.Module):
     The rope half never enters the SDPA call: its scores are passed as the
     float ``mask`` argument, and the bool visibility folds into them,
     because mx.fast SDPA deviates when a bool mask and a sinks term meet.
+
+    With ``keep_sel`` set (the DFly2 drafter's bind), a call keeps its
+    indexer's selection as ``last_sel``.
     """
+
+    keep_sel = False
+    _sinks_held = None
 
     def __init__(self, args: ModelArgs, layer_idx: int):
         super().__init__()
@@ -744,6 +1139,12 @@ class HyV4FlashAttention(nn.Module):
         self.scale = self.q_head_dim**-0.5
         self.window = args.sliding_window if args.is_swa(layer_idx) else 0
         self.kpool = args.index_kpool
+        # The widest mask a verify block reads where it is bounded: a
+        # window, or the key budget a sparse layer reads whole before it
+        # picks, plus the block. Past it (no window and no picks at long
+        # context) a step's positions are [L, cache] and never held.
+        self.held_rows = (max(args.sliding_window, args.index_topk)
+                          + _GATHER_MAX_L)
         theta = args.rope_theta_swa if self.window else args.rope_theta
         self.rope_theta = theta
 
@@ -838,52 +1239,53 @@ class HyV4FlashAttention(nn.Module):
                 and mx.default_device().type == mx.DeviceType.gpu
                 and env_bool("GMLX_HY4_SPARSE_KQ", True))
 
-    def _picked_rows(self, sel, q_pos, B: int, L: int):
+    def _picked_rows(self, sel, own, B: int, L: int):
         """Row list [B, L, select_k * kpool] of the picked pools that end
-        before each query's group; -1 for a pool the query cannot see."""
+        before each query's group ``own`` [1, L, 1]; -1 for a pool the
+        query cannot see."""
         r = self.kpool
-        own = (q_pos // r)[None, :, None]
+        if row_kernels.picked_eligible(sel, own):
+            return row_kernels.picked_rows(sel, own, r)
         pos = (sel[..., None] * r + mx.arange(r)).reshape(B, L, -1)
         seen = mx.broadcast_to(
             (sel < own)[..., None], sel.shape + (r,)).reshape(B, L, -1)
         return mx.where(seen, pos, -1)
 
-    def _step_kq(self, q_nope, q_pe, kv, sel, offset: int, base: int = 0,
-                 q=None):
+    def _step_kq(self, q_nope, q_pe, kv, sel, offset: int, base: int = 0):
         """A decode step (a few queries) as one kq kernel call over the
         cache rows: the window rows read whole, the picked rows through an
         index list, the rope half as the score-only tail. Row 0 of ``kv``
-        is position ``base``; ``q`` is the query rows when the caller has
-        built them. None where the kernel does not apply."""
+        is position ``base``. None where the kernel does not apply."""
         kernel = _kq_tail_kernel("sdpa_sparse_decode")
         if not self._kq_ok(kernel, q_nope):
             return None
-        B, H, L, _ = q_nope.shape
+        q = mx.concatenate([self.embed_q(q_nope), q_pe], axis=-1)
+        return self.unembed_out(self._step_raw(q, kv, sel, offset, base))
+
+    def _step_raw(self, q, kv, sel, offset: int, base: int):
+        """``_step_kq``'s kernel call for the query rows ``q`` [B, H, L,
+        576]: the output at the latent width, before ``unembed_out``."""
+        kernel = _kq_tail_kernel("sdpa_sparse_decode")
+        B, H, L, _ = q.shape
         rows = kv.shape[2]
         r = self.kpool
-        if q is None:
-            q = mx.concatenate([self.embed_q(q_nope), q_pe], axis=-1)
-        q_pos = offset + mx.arange(L)
         # Window rows every query may read, from the first query's bound.
-        low = None
         if self.window:
             start = max(0, offset + 1 - self.window)
-            low = q_pos - self.window + 1
         elif sel is not None:
             start = offset // r * r
-            low = q_pos // r * r
         else:
             start = 0
         # A cache that rolls may hold less than the window after a restore.
         start = max(start, base)
         lo = start - base
         win = kv[:, :, lo:] if lo else kv
-        win_mask = None
+        win_mask = own = None
         if L > 1:
-            key_pos = start + mx.arange(rows - lo)
-            win_mask = key_pos <= q_pos[:, None]
-            if low is not None:
-                win_mask = win_mask & (key_pos >= low[:, None])
+            n = rows - lo
+            held = n <= self.held_rows
+            win_mask, own = (_step_positions if held else _positions)(
+                offset, L, start, n, self.window, r, sel is not None)
         if sel is not None:
             pool = kv[:, 0]
             if L == 1:
@@ -891,14 +1293,27 @@ class HyV4FlashAttention(nn.Module):
                 # picks, so every picked pool ends before its group.
                 idx = (sel[..., None] * r + _row_offsets(r)).reshape(B, 1, -1)
             else:
-                idx = self._picked_rows(sel, q_pos, B, L)
+                idx = self._picked_rows(sel, own, B, L)
             idx = idx.astype(mx.int32)
         else:
             pool = win[:, 0, :1]
             idx = _no_rows(B, L)
-        out = kernel(q, win, pool, idx, self.scale, sinks=self.sinks,
-                     win_mask=win_mask, score_tail=64)
-        return self.unembed_out(out)
+        return kernel(q, win, pool, idx, self.scale,
+                      sinks=self._sinks_as(q.dtype), win_mask=win_mask,
+                      score_tail=64)
+
+    def _sinks_as(self, dtype) -> mx.array:
+        """The sinks in ``dtype``, the type the kernel casts them to, cast
+        once a weight load rather than once a call."""
+        held = self._sinks_held
+        if held is None or held[0] is not self.sinks or held[1].dtype != dtype:
+            cast = self.sinks.astype(dtype)
+            # Evaluated here, so no thread holds the cast as a lazy node.
+            mx.eval(cast)
+            held = (self.sinks, cast)
+            # Not a parameter: kept out of the module's own dict.
+            object.__setattr__(self, "_sinks_held", held)
+        return held[1]
 
     def _sparse_prefill_kq(self, q_nope, q_pe, kv, sel, offset: int):
         """The chunk on kq's sparse prefill kernel, which reads each
@@ -917,11 +1332,11 @@ class HyV4FlashAttention(nn.Module):
         tail = (own * r + mx.arange(r - 1))
         tail = mx.broadcast_to(tail, (B, L, r - 1))
         idx = mx.concatenate(
-            [self._picked_rows(sel, q_pos, B, L),
+            [self._picked_rows(sel, own, B, L),
              mx.where(tail < q_pos[None, :, None], tail, -1)],
             axis=-1).astype(mx.int32)
         out = kernel(q, kv, kv[:, 0], idx, self.scale, 1,
-                     sinks=self.sinks, score_tail=64)
+                     sinks=self._sinks_as(q.dtype), score_tail=64)
         return self.unembed_out(out)
 
     def _sparse_prefill(self, q_nope, q_pe, latent, k_pe, sel, offset: int):
@@ -1011,82 +1426,288 @@ class HyV4FlashAttention(nn.Module):
             sel, mx.minimum(tok, S - 1), mx.array(True), axis=-1)
         return (causal & tail)[None] | (causal[None] & sel)
 
-    def __call__(self, x: mx.array, cache: Optional[Any] = None,
-                 pos=None) -> mx.array:
-        """``pos`` is the call's rope positions where they are not its
-        slots (``positions.RopePositions``). Everything but the rope stays
-        on slots."""
-        B, L, _ = x.shape
+    def project(self, x: mx.array):
+        """``(qr, q_flat, compressed)``: the query's low-rank row, its
+        heads flat, and the key row before its norm and rope."""
+        qr, compressed = norm_kernels.proj_norm_pair(
+            self.q_a_proj, self.q_a_layernorm, self.kv_a_proj_with_mqa, x)
+        return qr, self.q_b_proj(qr), compressed
 
-        qr = self.q_a_layernorm(self.q_a_proj(x))
-        q_flat = self.q_b_proj(qr)
+    def _q_parts(self, q_flat: mx.array):
+        B, L, _ = q_flat.shape
         q = q_flat.reshape(
             B, L, self.num_heads, self.q_head_dim).transpose(0, 2, 1, 3)
-        q_nope, q_pe = mx.split(q, [self.qk_nope_head_dim], axis=-1)
+        return mx.split(q, [self.qk_nope_head_dim], axis=-1)
 
-        compressed = self.kv_a_proj_with_mqa(x)
+    def rows_ok(self, q_flat: mx.array, compressed: mx.array, at) -> bool:
+        """Whether a call's key row and query rows go on the row kernels:
+        a decode width on kq's sparse decode kernel, with the rope at
+        plain positions from ``at`` (None for image slots)."""
+        return (q_flat.shape[1] <= _GATHER_MAX_L and at is not None
+                and self._kq_ok(_kq_tail_kernel("sdpa_sparse_decode"),
+                                q_flat)
+                and q_flat.dtype == compressed.dtype
+                and row_kernels.eligible(
+                    compressed, self.kv_a_layernorm, self.rope,
+                    self.kv_lora_rank, self.qk_rope_head_dim))
+
+    def rows(self, q_flat: mx.array, compressed: mx.array, at,
+             each: bool = False):
+        """``(kv, q_rows)``: the key rows [B, 1, L, 576] and the query rows
+        [B, H, L, 576] on the row kernels, roped from ``at``, the first
+        row's position or the rows' positions (int32 [L]), or with
+        ``each`` each sequence's (a decode batch, int32 [B])."""
+        q_nope, _ = self._q_parts(q_flat)
+        kv = row_kernels.kv_row(
+            compressed, self.kv_a_layernorm, self.rope, at, rows=each)
+        q_rows = row_kernels.q_row(
+            self.embed_q(q_nope).astype(q_flat.dtype), q_flat, self.rope, at,
+            rows=each)
+        return kv, q_rows
+
+    def _store_rows(self, kv: mx.array, kv_cache):
+        """Appends the call's key rows to the cache. Returns the rows the
+        call reads and the position of the first: 0 for a cache that
+        keeps every key, the window's first key for one that rolls. The
+        cache's value slot holds nothing."""
+        if kv_cache is None:
+            return kv, 0
+        B, _, L, _ = kv.shape
+        kv, _ = kv_cache.update_and_fetch(kv, _zero_values(B, L, kv.dtype))
+        root_values(kv_cache)
+        return kv, kv_cache.offset - kv.shape[2]
+
+    def _select(self, x, qr, kv_cache, pool_cache, offset: int, pos=None,
+                stored=None):
+        """The indexer's selection, None where it does not bind."""
+        sel = None
+        scored = False
+        if self.indexer is not None:
+            sel = self.indexer(x, qr, pool_cache, offset, pos, stored)
+            # The indexer returns a selection only from a score of its pool,
+            # and the score reads the pool only if the selection is kept or
+            # used: GMLX_HY4_SPARSE_DISABLE drops it unread.
+            scored = sel is not None and (self.keep_sel
+                                          or not _sparse_disabled())
+            if self.keep_sel:
+                object.__setattr__(self, "last_sel", sel)
+            if _sparse_disabled():
+                sel = None
+        if kv_cache is not None and pool_cache is not None and not scored:
+            _keep_writes(kv_cache, pool_cache)
+        return sel
+
+    def middle(self, x, cache, qr, kv, q_rows, stored=None, pos=None):
+        """The part of a call on the row kernels that reads the cache
+        offset: the key rows' append, the indexer's pool and selection,
+        and the sparse kernel, whose output at the latent width it returns
+        for ``epilogue``. ``kv`` and ``q_rows`` are ``rows``'s, ``stored``
+        the indexer's ``store`` where the caller built it."""
         kv_cache, pool_cache = split_cache(cache)
+        offset = kv_cache.offset if kv_cache is not None else 0
+        kv, base = self._store_rows(kv, kv_cache)
+        sel = self._select(x, qr, kv_cache, pool_cache, offset, pos, stored)
+        return self._step_raw(q_rows, kv, sel, offset, base)
+
+    def _close(self, out: mx.array, x: mx.array) -> mx.array:
+        B, L, _ = x.shape
+        out = out.transpose(0, 2, 1, 3).reshape(B, L, -1)
+        out = _gated(out, self.attn_gate(x))
+        return self.post_norm(self.o_proj(out))
+
+    def epilogue(self, raw: mx.array, x: mx.array) -> mx.array:
+        """The call's output from ``middle``'s."""
+        return self._close(self.unembed_out(raw), x)
+
+    def _batch_step(self, x, qr, q_flat, compressed, kv_cache, pool_cache,
+                    rows, pos):
+        """A decode step of a batch, one token a row, before ``_close``.
+        ``rows`` is ``batch_rows(kv_cache)``. Each row reads what it reads
+        alone: its window from its own first column, and the pools its
+        indexer picks, shifted past its left padding. A row whose
+        selection does not bind reads its window alone, as it does alone.
+        ``pos`` is the rows' rope positions where one is past an image
+        (``positions.RowPositions``)."""
+        B, L, _ = x.shape
+        if L != 1:
+            raise BatchWidthError(
+                f"hy_v4_flash: a batch of {B} rows takes one token a row, "
+                f"not {L}")
+        positions, pads = rows
+        # The rope's positions, each row's walk past an image moved on.
+        rope_at = tuple(positions if pos is None else pos.at)
+        kernel = _kq_tail_kernel("sdpa_sparse_decode")
+        kq = self._kq_ok(kernel, q_flat)
+        kv = q_rows = q_nope = q_pe = None
+        if self.rows_ok(q_flat, compressed, rope_at):
+            # The key row and the query rows on the row kernels, each row
+            # at its own position: the bits of the row's step alone.
+            kv, q_rows = self.rows(q_flat, compressed,
+                                   row_kernels.batch_positions(rope_at),
+                                   each=True)
+        if q_rows is None or not kq:
+            # The query's halves apart, its rope half rotated by the ops,
+            # for the ops' attention or the kernel's query built here.
+            q_nope, q_pe = self._q_parts(q_flat)
+            q_pe = self.rope(q_pe, mx.array(rope_at))
+        if kv is None:
+            compressed, k_pe = mx.split(
+                compressed, [self.kv_lora_rank], axis=-1)
+            k_pe = k_pe.reshape(B, 1, 1, self.qk_rope_head_dim)
+            latent = mx.expand_dims(self.kv_a_layernorm(compressed), axis=1)
+            k_pe = self.rope(k_pe, mx.array(rope_at))
+            kv = mx.concatenate([latent, k_pe], axis=-1)
+            if kv.dtype != q_nope.dtype:
+                kv = kv.astype(q_nope.dtype)
+        # A rolling cache's rows sit in ring order; its mask, built before
+        # the append, marks each row's window in that order.
+        ring = isinstance(kv_cache, BatchRotatingKVCache)
+        ring_mask = (_ring_mask(kv_cache, self.window, positions)
+                     if ring else None)
+        kv, _ = kv_cache.update_and_fetch(kv, _zero_values(B, 1, kv.dtype))
+        root_values(kv_cache)
+        S = kv.shape[2]
+
+        sel, binds = None, [False] * B
+        if self.indexer is not None:
+            sel, binds = self.indexer.select_rows(
+                x, qr, pool_cache, positions, pos=pos)
+            if self.keep_sel:
+                object.__setattr__(self, "last_sel", sel)
+            if _sparse_disabled():
+                sel = None
+            if sel is None:
+                _keep_writes(kv_cache, pool_cache)
+
+        if ring:
+            lo, win_mask = 0, ring_mask
+        else:
+            lo, win_mask = self._batch_window(positions, pads, sel, binds, S)
+        win = kv[:, :, lo:] if lo else kv
+        idx = (self._batch_picked(sel, positions, binds, pads)
+               if sel is not None else None)
+
+        if kq:
+            q = (q_rows if q_rows is not None
+                 else mx.concatenate([self.embed_q(q_nope), q_pe], axis=-1))
+            if sel is None:
+                pool, idx = win[:, 0, :1], _no_rows(B, 1)
+            else:
+                pool = kv[:, 0]
+            return self.unembed_out(kernel(
+                q, win, pool, idx, self.scale, sinks=self._sinks_as(q.dtype),
+                win_mask=win_mask, score_tail=64))
+
+        # Ops: one mask over every cache row, the window's and the picked.
+        mask = mx.pad(win_mask, [(0, 0), (0, 0), (lo, 0)]) if lo else win_mask
+        if sel is not None:
+            at_col = mx.where(idx < 0, S, idx)
+            picked = mx.zeros((B, 1, S + 1), dtype=mx.bool_)
+            picked = mx.put_along_axis(picked, at_col, mx.array(True), axis=-1)
+            mask = mask | picked[..., :S]
+        latent, k_pe = mx.split(kv, [self.kv_lora_rank], axis=-1)
+        return self._attend(q_nope, q_pe, latent, k_pe, mask[:, None])
+
+    def _batch_window(self, positions, pads, sel, binds, S: int):
+        """``(lo, mask)``: the first cache column any row of a decode
+        batch reads in the window, and each row's window from there
+        [B, 1, S - lo]. A rolling layer's row reads its last ``window``
+        keys; on a full layer, a row whose selection binds reads its own
+        group, and one whose does not (picks of -1) its whole context, as
+        alone. Each starts past its left padding."""
+        r = self.kpool
+        starts = []
+        for b, p in enumerate(positions):
+            if self.window:
+                s = max(0, p + 1 - self.window)
+            elif sel is not None:
+                s = p // r * r if binds[b] else 0
+            else:
+                s = 0
+            starts.append(s + pads[b])
+        lo = min(starts)
+        return lo, _batch_window_mask(
+            lo, S - lo, tuple(starts),
+            tuple(p + d for p, d in zip(positions, pads)))
+
+    def _batch_picked(self, sel, positions, binds, pads) -> mx.array:
+        """The cache columns [B, 1, select_k * kpool] of the pools each row
+        of a decode batch picks, past its left padding; -1 for a pick of
+        none."""
+        r = self.kpool
+        if row_kernels.picked_batch_eligible(sel):
+            return row_kernels.picked_rows_batch(
+                sel, *_batch_groups(positions, tuple(binds), pads, r), r)
+        B = sel.shape[0]
+        idx = sel[..., None] * r + _row_offsets(r)
+        if any(pads):
+            idx = idx + mx.array(pads)[:, None, None, None]
+        idx = mx.where(sel[..., None] < 0, -1, idx)
+        return idx.reshape(B, 1, -1).astype(mx.int32)
+
+    def front(self, x: mx.array, offset: int):
+        """``(qr, kv, q_rows)``: what a call of one sequence at cache
+        offset ``offset`` builds before it reads the cache, as ``__call__``
+        builds it, for ``__call__``'s ``front``. None where the call does
+        not take the row kernels."""
+        qr, q_flat, compressed = self.project(x)
+        if not self.rows_ok(q_flat, compressed, offset):
+            return None
+        kv, q_rows = self.rows(q_flat, compressed, offset)
+        return qr, kv, q_rows
+
+    def __call__(self, x: mx.array, cache: Optional[Any] = None,
+                 pos=None, front=None) -> mx.array:
+        """``pos`` is the call's rope positions where they are not its
+        slots (``positions.RopePositions``). Everything but the rope stays
+        on slots. ``front`` is ``self.front``'s for this call, built
+        ahead."""
+        if front is not None:
+            return self.epilogue(
+                self.middle(x, cache, *front, pos=pos), x)
+        B, L, _ = x.shape
+        qr, q_flat, compressed = self.project(x)
+        kv_cache, pool_cache = split_cache(cache)
+        rows = batch_rows(kv_cache)
+        if rows is not None:
+            return self._close(
+                self._batch_step(x, qr, q_flat, compressed, kv_cache,
+                                 pool_cache, rows, pos), x)
         offset = kv_cache.offset if kv_cache is not None else 0
         # Where the rope starts: the slot, or the text position after an
         # image. None for rows that hold image slots.
         rope_at_0 = offset if pos is None else pos.start
         # One row per key, the latent then its rope half, so a kernel reads
-        # both in place. The cache's value slot holds nothing.
-        q_rows = None
-        if (L <= _GATHER_MAX_L and rope_at_0 is not None
-                and self._kq_ok(_kq_tail_kernel("sdpa_sparse_decode"), q_nope)
-                and q_flat.dtype == compressed.dtype
-                and row_kernels.eligible(
-                    compressed, self.kv_a_layernorm, self.rope,
-                    self.kv_lora_rank, self.qk_rope_head_dim)):
+        # both in place.
+        if self.rows_ok(q_flat, compressed, rope_at_0):
             # A decode step: the key row and the query rows, a kernel each.
-            kv = row_kernels.kv_row(
-                compressed, self.kv_a_layernorm, self.rope, rope_at_0)
-            q_rows = row_kernels.q_row(
-                self.embed_q(q_nope).astype(q_flat.dtype), q_flat,
-                self.rope, rope_at_0)
-        else:
-            compressed, k_pe = mx.split(
-                compressed, [self.kv_lora_rank], axis=-1)
-            k_pe = k_pe.reshape(
-                B, L, 1, self.qk_rope_head_dim).transpose(0, 2, 1, 3)
-            latent = mx.expand_dims(self.kv_a_layernorm(compressed), axis=1)
-            if rope_at_0 is not None:
-                q_pe = self.rope(q_pe, rope_at_0)
-                k_pe = self.rope(k_pe, rope_at_0)
-            else:
-                q_pe = rope_at(q_pe, pos.rows, self.rope_theta)
-                k_pe = rope_at(k_pe, pos.rows, self.rope_theta)
-            kv = mx.concatenate([latent, k_pe], axis=-1)
-            if kv.dtype != q_nope.dtype:
-                # A float32 graph: kq's matmuls hand back 16-bit rows, so
-                # the attention runs at their width.
-                kv = kv.astype(q_nope.dtype)
-        # Row 0 of the fetched rows is position ``base``: 0 for a cache
-        # that keeps every key, the window's first key for one that rolls.
-        base = 0
-        if kv_cache is not None:
-            kv, _ = kv_cache.update_and_fetch(
-                kv, _zero_values(B, L, kv.dtype))
-            base = kv_cache.offset - kv.shape[2]
-        S = kv.shape[2]
+            kv, q_rows = self.rows(q_flat, compressed, rope_at_0)
+            return self.epilogue(
+                self.middle(x, cache, qr, kv, q_rows, pos=pos), x)
 
-        sel = None
-        if self.indexer is not None:
-            sel = self.indexer(x, qr, pool_cache, offset, pos)
-            if pool_cache is not None and kv_cache is not None:
-                # Keep the pool write on the graph when the selection goes
-                # unused, so the graph does not grow across steps.
-                buf = pool_cache.buf_kv
-                if buf is not None:
-                    depends_keys(kv_cache, (buf, pool_cache.buf_gate))
-            if _sparse_disabled():
-                sel = None
+        q_nope, q_pe = self._q_parts(q_flat)
+        compressed, k_pe = mx.split(compressed, [self.kv_lora_rank], axis=-1)
+        k_pe = k_pe.reshape(
+            B, L, 1, self.qk_rope_head_dim).transpose(0, 2, 1, 3)
+        latent = mx.expand_dims(self.kv_a_layernorm(compressed), axis=1)
+        if rope_at_0 is not None:
+            q_pe = self.rope(q_pe, rope_at_0)
+            k_pe = self.rope(k_pe, rope_at_0)
+        else:
+            q_pe = rope_at(q_pe, pos.rows, self.rope_theta)
+            k_pe = rope_at(k_pe, pos.rows, self.rope_theta)
+        kv = mx.concatenate([latent, k_pe], axis=-1)
+        if kv.dtype != q_nope.dtype:
+            # A float32 graph: kq's matmuls hand back 16-bit rows, so
+            # the attention runs at their width.
+            kv = kv.astype(q_nope.dtype)
+        kv, base = self._store_rows(kv, kv_cache)
+        S = kv.shape[2]
+        sel = self._select(x, qr, kv_cache, pool_cache, offset, pos)
 
         out = None
         if L <= _GATHER_MAX_L:
-            out = self._step_kq(
-                q_nope, q_pe, kv, sel, offset, base, q=q_rows)
+            out = self._step_kq(q_nope, q_pe, kv, sel, offset, base)
         elif sel is not None:
             out = self._sparse_prefill_kq(q_nope, q_pe, kv, sel, offset)
         latent, k_pe = mx.split(kv, [self.kv_lora_rank], axis=-1)
@@ -1132,9 +1753,7 @@ class HyV4FlashAttention(nn.Module):
                 mask = (mx.arange(S) <= q_pos)[None, None]
             out = self._attend(q_nope, q_pe, latent, k_pe, mask)
 
-        out = out.transpose(0, 2, 1, 3).reshape(B, L, -1)
-        out = _gated(out, self.attn_gate(x))
-        return self.post_norm(self.o_proj(out))
+        return self._close(out, x)
 
 
 class HyV4FlashKVCache(HyV4KVCache):
@@ -1143,7 +1762,10 @@ class HyV4FlashKVCache(HyV4KVCache):
     every step of a pipelined decode: a copy of the cache per layer per
     token, growing with depth. Rows at or past the offset are never
     handed out, which is what the in-place append needs
-    (gmlx/cache/kv_append.py)."""
+    (gmlx/cache/kv_append.py).
+
+    A decode batch merges it into a ``BatchKVCache``, which the attention
+    reads row by row (``HyV4FlashAttention._batch_step``)."""
 
     _kv_routed = True
     _kv_grid = True
@@ -1158,7 +1780,9 @@ def split_cache(cache):
     inner = getattr(cache, "caches", None)
     if inner is None:
         return cache, None
-    pool = next((c for c in inner[1:] if isinstance(c, DS4PoolingCache)), None)
+    pool = next((c for c in inner[1:]
+                 if isinstance(c, (DS4PoolingCache, DS4BatchPoolingCache))),
+                None)
     return inner[0], pool
 
 
@@ -1191,7 +1815,8 @@ class HyV4FlashMoEGate(nn.Module):
         self._fused_pairs = _fused_pairs(args)
 
     def __call__(self, x: mx.array):
-        if not self.training and row_kernels.router_eligible(x, self.weight):
+        if not self.training and row_kernels.batch_router_eligible(
+                x, self.weight):
             logits = row_kernels.router_logits(x, self.weight)
         else:
             logits = x.astype(mx.float32) @ self.weight.T
@@ -1250,6 +1875,11 @@ class HyV4FlashMoE(nn.Module):
         self.switch_mlp._kq_fused_pairs = _fused_pairs(args)
 
     def __call__(self, x: mx.array) -> mx.array:
+        y, shared = self.parts(x)
+        return y + shared
+
+    def parts(self, x: mx.array):
+        """The routed experts' output and the shared expert's, unadded."""
         inds, scores = self.gate(x)
         xr = self.routed_down(x) if "routed_down" in self else x
         if getattr(self.switch_mlp, "_kq_mix_scores", False):
@@ -1260,7 +1890,23 @@ class HyV4FlashMoE(nn.Module):
                 y = (y * scores[..., None].astype(y.dtype)).sum(-2)
         if "routed_up" in self:
             y = self.routed_up(y)
-        return y + self.shared_experts(x)
+        return y, self.shared_experts(x)
+
+
+# The MoE block's own call as defined here: a call wrapped or replaced
+# later, on the class or a subclass, is not this one and runs whole.
+_MOE_CALL = HyV4FlashMoE.__call__
+
+
+def ffn_out(mlp, norm, x: mx.array, resid=None) -> mx.array:
+    """``[resid +] norm(mlp(x))``; a ``HyV4FlashMoE`` (its own call, not a
+    swapped one) adds its routed and shared outputs in the norm's
+    dispatch, with the ops' bits (``norm_kernels.add_norm``)."""
+    if type(mlp).__call__ is _MOE_CALL:
+        return norm_kernels.add_norm(norm, *mlp.parts(x), resid=resid)
+    if resid is None:
+        return norm(mlp(x))
+    return norm_kernels.add_norm(norm, mlp(x), resid=resid)
 
 
 # Trunk
@@ -1291,24 +1937,50 @@ class HyV4FlashDecoderLayer(nn.Module):
         return self.close(self.body(h, None, cache, pos))
 
     def body(self, h: mx.array, pending, cache: Optional[Any] = None,
-             pos=None):
+             pos=None, first=None):
         """The block up to its last expand, which it hands back unapplied
         as ``(y, streams, post)``. ``pending`` is the layer before's, and
         ``h`` is unused then: each expand runs in the dispatch of the
-        collapse after it."""
+        collapse after it. ``first`` is ``(x, post, front)``, the mix and
+        the attention's front of ``h`` built ahead (``head_start``)."""
+        if first is not None:
+            x, post, front = first
+            return self.tail(
+                self.self_attn(x, cache=cache, pos=pos, front=front), h, post)
         if pending is None:
             x, post = self.attn_hc.pre_norm(h, self.input_layernorm)
         else:
             h, x, post = self.attn_hc.expand_pre_norm(
                 *pending, self.input_layernorm)
-        x = self.self_attn(x, cache=cache, pos=pos)
+        return self.tail(self.self_attn(x, cache=cache, pos=pos), h, post)
+
+    def tail(self, a: mx.array, h: mx.array, post: mx.array):
+        """``body`` from the attention's output ``a``, with the streams
+        and ``post`` of the attention's mix."""
         h, x, post = self.ffn_hc.expand_pre_norm(
-            x, h, post, self.post_attention_layernorm)
-        return self.ffn_post_norm(self.mlp(x)), h, post
+            a, h, post, self.post_attention_layernorm)
+        return ffn_out(self.mlp, self.ffn_post_norm, x), h, post
 
     def close(self, pending) -> mx.array:
         """The streams after a ``body``'s last expand."""
         return self.ffn_hc.expand(*pending)
+
+    def close_head(self, pending, head, norm) -> mx.array:
+        """``norm(head(self.close(pending)))``: the trunk's output, the
+        head's mix in the close's dispatches where the kernels apply."""
+        return self.ffn_hc.expand_head(*pending, head, norm)
+
+
+class _HeadStart(NamedTuple):
+    """A call's top and layer 0's front, built ahead (``head_start``)."""
+    inputs: mx.array
+    offset: int
+    history: Any
+    new_history: Any
+    rows: Any
+    live: Any
+    h: mx.array
+    first: tuple
 
 
 class HyV4FlashModel(nn.Module):
@@ -1330,6 +2002,9 @@ class HyV4FlashModel(nn.Module):
             for slot, layer_id in enumerate(args.engram_layer_ids):
                 self.layers[layer_id].engram = Engram(args)
                 self.layers[layer_id].engram_slot = slot
+        # Called as tap(layer, cache entry, attention) after each layer:
+        # the DFly2 drafter reads its paired layers' keys and selections.
+        self.layer_tap = None
 
     def _history_slot(self, cache):
         """The engram token history, held on the first engram layer."""
@@ -1371,14 +2046,37 @@ class HyV4FlashModel(nn.Module):
         id there. An image slot is rotated at its (t, h, w), takes no
         engram write, and is hashed as the pad token by the n-grams of
         the tokens after it, as the reference does."""
+        heads = self.__dict__.pop("_head_starts", None)
+        if (heads and cache is not None and input_embeddings is None
+                and slot_kinds is None):
+            head = next((x for x in heads if x.inputs is inputs), None)
+            out = (self._take_head(head, cache) if head is not None
+                   else None)
+            if out is not None:
+                return out
         have_cache = cache is not None
         if cache is None:
             cache = [None] * len(self.layers)
 
         slot = self._history_slot(cache)
+        # A decode batch's row positions, None for one sequence.
+        at = stamp_rows(cache) if have_cache else None
         pos = None
-        if ((slot_kinds is not None or rope_positions.active(slot))
-                and not env_bool("GMLX_HY4_IMAGE_POS_1D", False)):
+        image_pos = not env_bool("GMLX_HY4_IMAGE_POS_1D", False)
+        if at is not None:
+            if slot_kinds is not None:
+                raise BatchWidthError(
+                    "hy_v4_flash: a decode batch takes text rows")
+            if inputs.shape[1] != 1:
+                # Before the engram history and the rows' image walk move.
+                raise BatchWidthError(
+                    f"hy_v4_flash: a batch of {inputs.shape[0]} rows takes "
+                    f"one token a row, not {inputs.shape[1]}")
+            if image_pos:
+                pos = rope_positions.plan_rows(
+                    slot, at, max(int(self.args.index_kpool) - 1, 0))
+        elif ((slot_kinds is not None or rope_positions.active(slot))
+                and image_pos):
             kv_cache, _ = split_cache(cache[0])
             if have_cache and slot is None:
                 raise ValueError(
@@ -1416,16 +2114,117 @@ class HyV4FlashModel(nn.Module):
             h[:, :, None, :],
             (h.shape[0], h.shape[1], self.args.hc_mult, h.shape[2])))
 
-        pending = prev = None
-        for layer, layer_cache in zip(self.layers, cache):
-            if layer.engram is not None and live is not None:
+        if pos is None and at is None and have_cache and _records.enabled():
+            out = _records.run(self, h, cache, rows, live)
+            if out is not None:
+                return out
+        return self.run_layers(h, cache, pos, rows, live)
+
+    def _head_ok(self, cache, slot) -> bool:
+        """Whether a call of text rows on ``cache`` takes the walk a head
+        start resumes: one sequence, rope on its slots, records off, layer
+        0 with no engram, the engram table in memory and no rows planned
+        ahead."""
+        table = self.engram_embed
+        return not (
+            self.training or _records.enabled()
+            or self.layers[0].engram is not None
+            or "_rows_plan" in self.__dict__
+            or getattr(table, "prefetch", None) is not None
+            or getattr(table, "rows_by_slot", None) is not None
+            or any(isinstance(getattr(split_cache(c)[0], "left_padding",
+                                      None), mx.array)
+                   for c in cache if c is not None)
+            or (rope_positions.active(slot)
+                and not env_bool("GMLX_HY4_IMAGE_POS_1D", False)))
+
+    def head_start(self, inputs: mx.array, cache) -> bool:
+        """Builds the top of a call on ``inputs`` (text rows) and layer
+        0's mix and attention front now, changing no state: the call on
+        this ``inputs`` array takes them up while the cache and the engram
+        history are as they were here, and resumes at layer 0's cache
+        reads. Any call drops the head starts it does not take. False
+        where the call would walk another way."""
+        slot = self._history_slot(cache)
+        kv0, _ = split_cache(cache[0])
+        if kv0 is None or not self._head_ok(cache, slot):
+            return False
+        history = slot[0] if slot is not None else None
+        rows = live = new_history = None
+        if self.engram_hash is not None:
+            row_ids, live, new_history = self.engram_hash(inputs, history)
+            if live is not None:
+                rows = _slot_rows(self.engram_embed, row_ids)
+        h = self.embed_tokens(inputs)
+        h = mx.contiguous(mx.broadcast_to(
+            h[:, :, None, :],
+            (h.shape[0], h.shape[1], self.args.hc_mult, h.shape[2])))
+        layer = self.layers[0]
+        x, post = layer.attn_hc.pre_norm(h, layer.input_layernorm)
+        front = layer.self_attn.front(x, kv0.offset)
+        if front is None:
+            return False
+        self.__dict__.setdefault("_head_starts", []).append(_HeadStart(
+            inputs, kv0.offset, history, new_history, rows, live, h,
+            (x, post, front)))
+        return True
+
+    def drop_head_starts(self) -> None:
+        """Release the head starts no call took up: the request ended."""
+        self.__dict__.pop("_head_starts", None)
+
+    def _take_head(self, head, cache):
+        """The call's output from ``head`` (``head_start``), or None where
+        the cache or the engram history moved since, or the call would
+        now walk another way."""
+        slot = self._history_slot(cache)
+        kv0, _ = split_cache(cache[0])
+        if (kv0 is None or kv0.offset != head.offset
+                or (slot[0] if slot is not None else None) is not head.history
+                or not self._head_ok(cache, slot)
+                or stamp_rows(cache) is not None):
+            return None
+        if slot is not None and self.engram_hash is not None:
+            slot[0] = head.new_history
+        return self.run_layers(head.h, cache, None, head.rows, head.live,
+                               first=head.first)
+
+    def run_layers(self, h, cache, pos, rows, live, start: int = 0,
+                   pending=None, entered: bool = False,
+                   first=None) -> mx.array:
+        """The layers from ``start`` and the head's mix. ``pending`` is the
+        layer before's unapplied expand, else ``h`` the streams; with
+        ``entered``, layer ``start``'s hook and engram already ran on
+        ``h``. ``first`` is layer ``start``'s mix and attention front of
+        ``h``, built ahead; dropped where the hook hands back other
+        streams."""
+        prev = self.layers[start - 1] if pending is not None else None
+        tap = self.layer_tap
+        hook = _VERIFY_LAYER_HOOK
+        for i in range(start, len(self.layers)):
+            layer, layer_cache = self.layers[i], cache[i]
+            fresh = not (entered and i == start)
+            if fresh and hook is not None:
+                # The layer reads the last one's pending output first.
+                if pending is not None:
+                    pending = (hook(i, pending[0]),) + tuple(pending[1:])
+                else:
+                    hooked = hook(i, h)
+                    if hooked is not h:
+                        first = None
+                    h = hooked
+            if fresh and layer.engram is not None and live is not None:
                 if pending is not None:
                     h, pending = prev.close(pending), None
                 h = layer.engram(h, rows[layer.engram_slot], live)
-            pending, prev = layer.body(h, pending, layer_cache, pos), layer
+                first = None
+            pending, prev = layer.body(
+                h, pending, layer_cache, pos,
+                first=first if i == start else None), layer
+            if tap is not None:
+                tap(i, layer_cache, layer.self_attn)
         if pending is not None:
-            h = prev.close(pending)
-
+            return prev.close_head(pending, self.hc_head, self.norm)
         return self.norm(self.hc_head(h))
 
 

@@ -211,6 +211,9 @@ def test_weight_verdict_is_the_rule_box_plan_reads(flat_room, monkeypatch):
     with monkeypatch.context() as mp:
         mp.setenv("GMLX_STREAM_PLE", "0")
         assert sp.weight_verdict(50e9, 10e9, budget, ram) == sp.VERDICT_RESIDENT
+    # An arch that holds its tables when the whole load fits holds them.
+    assert sp.weight_verdict(50e9, 10e9, budget, ram,
+                             arch="hy_v4_flash") == sp.VERDICT_RESIDENT
     # Under the budget but over by share of RAM: not resident.
     assert sp.weight_verdict(budget, 0, budget, int(budget / 0.99)) is None
     # The same answers through box_plan on the same inputs.
@@ -444,6 +447,33 @@ def test_a_table_gathered_per_layer_that_brings_the_load_under_keeps_the_experts
     b = sp.box_plan(m, **M5_MAX)
     assert b is not None and b.verdict == sp.VERDICT_STREAMS
     assert b.past_budget
+
+
+def test_the_plan_holds_an_f8_table_while_the_whole_load_fits(monkeypatch):
+    """Hy4-flash's 63.4 GB F8_E4M3 engram table, as the loader places it:
+    held when the whole load fits, read from the file when it is over or
+    no buffer holds it. ``tables: memory`` holds an F8 table on any arch."""
+    monkeypatch.delenv("GMLX_STREAM_PLE", raising=False)
+    table = 63_360_615_936
+
+    def plan(arch):
+        return sp.ModelPlan(arch=arch, total_bytes=129_800_000_000 + table,
+                            expert_bytes=120_000_000_000, groups={},
+                            moe_layers=41, n_experts=512, experts_per_token=16,
+                            ring_bytes=0, kv_costs=None, trained_ctx=None,
+                            table_bytes=table, tables=((table, "F8_E4M3"),))
+
+    hy, total = plan("hy_v4_flash"), 129_800_000_000 + table
+    cap = 160 * GiB
+    assert sp._deferred(hy, total, cap) == 0
+    assert sp._deferred(hy, total - 1, cap) == table
+    assert sp._deferred(hy, total, table - 1) == table
+    ds = plan("deepseek41")
+    assert sp._deferred(ds, total, cap) == table
+    monkeypatch.setenv("GMLX_STREAM_PLE", "memory")
+    assert sp._deferred(ds, total, cap) == 0
+    monkeypatch.setenv("GMLX_STREAM_PLE", "disk")
+    assert sp._deferred(hy, total, cap) == table
 
 
 def test_the_plan_leaves_out_the_nextn_blocks(tmp_path):

@@ -33,6 +33,7 @@ def _fresh_table_latch(monkeypatch):
 
     monkeypatch.setattr(ts, "_FOR_MEMORY", set())
     monkeypatch.setattr(ts, "_GUARDED", {})
+    monkeypatch.setattr(ts, "_HOLD_ALLOWED", set())
     # A short check settles on scripted counters without a wait.
     monkeypatch.setattr(cap, "_SETTLE_STEP_S", 0)
 
@@ -98,6 +99,26 @@ def test_a_moe_that_does_not_fit_streams_its_experts(header, capsys):
         f"quit another model or close other apps. {budget.OVERCOMMIT_LEVER}")
     assert budget.wire_room_depth() == 4096
     assert not ts.resident_wire_guarded(path)
+
+
+def test_a_run_holds_its_tables_only_after_a_check_that_passed(header):
+    """A load holds a table as its bytes only when the check before it
+    judged the live memory and passed (``table_stream.allow_table_hold``).
+    A check that streams the experts, and a stream placement that runs
+    none, clear what an earlier load of the path latched."""
+    path = header(82.5e9, experts=77.0e9, budget_bytes=int(108.2e9),
+                  room=8.1 * GiB)
+    box = host_box.mac(128)[0]
+    _box(box, unwired=105 * GiB)
+    cli.preload_wire_check(_args(path), depth=4096)
+    assert ts.table_hold_allowed(path)
+    _box(box, unwired=85 * GiB)
+    args = _args(path)
+    cli.preload_wire_check(args, depth=4096)
+    assert args.stream_experts and not ts.table_hold_allowed(path)
+    ts.allow_table_hold(path)
+    cli.preload_wire_check(_args(path, stream_experts=True), depth=4096)
+    assert not ts.table_hold_allowed(path)
 
 
 def test_a_run_started_as_the_last_one_exits_keeps_its_experts(

@@ -676,3 +676,30 @@ def test_per_layer_checkpointing_refuses_the_shared_streams():
         checkpoint_layers(model)
     assert DeepseekV41Block.__call__ is orig
     assert not any(getattr(ly, "_gmlx_ckpt", False) for ly in model.model.layers)
+
+
+# --- serve batch -----------------------------------------------------------
+
+
+def test_a_batched_request_decodes_as_it_does_alone(monkeypatch):
+    # The model read layer 0's offset once and handed it to every layer. A
+    # batch cache adds to its offset array in place, so from layer 1 on a
+    # batched row took its RoPE one position late and drifted from the
+    # row alone. The sparse path, the engram history, the pools and the
+    # KV QAT rounding run here too, as the loader gives the model: in eval
+    # mode, and on the GPU at its weight types. There a batch's float32
+    # router and hyper-connection mixes ran as one TF32 GEMM over the rows,
+    # where a row alone runs a float32 GEMV, and moved the batched row by a
+    # bf16 step.
+    from helpers import batched_gap, production_dtypes
+
+    from gmlx.models.vlm_text_only import TextOnlyModel
+
+    mx.random.seed(0)
+    lm = TextOnlyModel(
+        production_dtypes(_randomized(Model(_args())))).language_model
+    a = [(7 * i + 3) % 61 + 3 for i in range(21)]
+    b = [(5 * i + 11) % 61 + 3 for i in range(13)]
+    gaps, widest = batched_gap(monkeypatch, lm, [a, b], 6)
+    assert widest == 2
+    assert max(gaps) < 1e-4, gaps

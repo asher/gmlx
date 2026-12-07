@@ -64,8 +64,12 @@ from gmlx.config import (
     resolve_model,
     resolve_path,
     speculative_off,
+    table_env,
 )
 from gmlx.envflags import env_bool
+# Imported first, so its last exit hook runs after the hooks the serve and
+# its loads register (atexit runs the last registered first).
+from gmlx.serve import exit_join  # noqa: F401
 
 NO_CONFIG_LINE = ("No gmlx config yet. Run gmlx init to create ~/.config/gmlx/gmlx.yaml, "
                   "or serve one model with gmlx serve <file.gguf>.")
@@ -699,7 +703,8 @@ def _cmd_sync(argv: list, prog: str = "gmlx sync-models") -> int:
     # memory budget; the budget moves with iogpu.wired_limit_mb, so each
     # sync judges it again.
     restream = stale_stream_marks(                 # id -> {"stream", "speculative"}
-        path, {mc.id: rp for rp, mc in known_models.items()})
+        path, {mc.id: rp for rp, mc in known_models.items()},
+        {mc.id: table_env(mc) for mc in known_models.values()})
     # The scan pairs a drafter only with a resident model, as the entry
     # reads once the key is gone.
     for rp, mc in known_models.items():
@@ -843,15 +848,19 @@ def _hf_cache_readable() -> bool:
         return False
 
 
-def stale_stream_marks(path, path_of: dict) -> dict:
+def stale_stream_marks(path, path_of: dict, env_of: dict | None = None
+                       ) -> dict:
     """The entries of the config at ``path`` whose ``stream:`` key
     discovery wrote and a fresh scan no longer gives: id -> the scan's
     ``stream`` and ``speculative`` values. ``path_of`` maps an id to its
-    resolved model file. Sync drops these keys."""
+    resolved model file, ``env_of`` to its tables key
+    (``config.table_env``), which the scan's table figure reads in place
+    of the shell's. Sync drops these keys."""
     out = {}
     for mid in _marked_stream_ids(path):
         rp = path_of.get(mid)
-        fresh = discovery.rescan_entry(rp) if rp else None
+        fresh = (discovery.rescan_entry(rp, env=(env_of or {}).get(mid))
+                 if rp else None)
         if fresh is not None and fresh["stream"] is None:
             out[mid] = fresh
     return out
@@ -871,15 +880,20 @@ def _warn_stale_stream_marks(cfg, path) -> None:
             path_of[mid] = resolve_path(m.path, cfg.model_dirs)
         except Exception:                              # noqa: BLE001 - advisory
             continue
+    # The decision and the line read each model's own tables key, not the
+    # shell's.
+    env_of = {mid: table_env(m) for mid, m in cfg.models.items()}
     try:
-        stale = sorted(stale_stream_marks(path, path_of))
+        stale = sorted(stale_stream_marks(path, path_of, env_of))
     except Exception:                                  # noqa: BLE001 - advisory
         return
     from .capacity import deferred_table_bytes
 
     for mid in stale:
+        env = env_of[mid]
         fits = ("fits with its table read from the file"
-                if deferred_table_bytes(path_of[mid]) else "fits in memory")
+                if deferred_table_bytes(path_of[mid], env=env)
+                else "fits in memory")
         print(f"[server] warning: {mid}: a folder scan set stream: experts, "
               f"and the model now {fits}, so its experts stream. Run gmlx "
               "sync-models to keep them in memory.", file=sys.stderr)
@@ -3262,9 +3276,12 @@ def _serve(cfg: ServerCfg, a, reload_fn) -> int:
     # build loads, not the config as written: an entry relative to
     # model_dirs, an hf: ref or a $VAR path resolves only there. A model
     # added later maps its table tracked unless the start decided the cap.
+    from gmlx.config import table_env
+
     from .capacity import decide_cap
 
-    decide_cap([(rm.path, rm.stream)
+    # Each under its own tables key.
+    decide_cap([(rm.path, rm.stream, table_env(rm))
                 for rm in serving.resolved_models().values()],
                announce=True)
     # MLX buffer-cache limit: explicit env/config wins, else the auto policy
@@ -3491,7 +3508,8 @@ def _serve(cfg: ServerCfg, a, reload_fn) -> int:
         install_ignore_eos()
         print("[server] ignore-eos: decode runs to max_tokens (EOS suppressed)")
 
-    import uvicorn
+    # Imported ahead of the freeze, so its modules are frozen with the rest.
+    import uvicorn  # noqa: F401
 
     _freeze_startup_heap()
     # The service loads start after the freeze, so no service model is
@@ -3614,19 +3632,46 @@ def _serve(cfg: ServerCfg, a, reload_fn) -> int:
     prepare_session_sockets(host, port)
 
     loop = "uvloop" if _has_uvloop() else "auto"
-    uvicorn.run("gmlx._vendor.mlx_vlm.server:app", host=host, port=port, workers=1,
-                server_header=False, loop=loop,
-                # The host guard of a loopback bind reads the socket peer,
-                # which X-Forwarded-For from a local proxy must not replace.
-                proxy_headers=host not in _LOOPBACK,
-                # log_level re-levels uvicorn's own loggers after the
-                # dictConfig; the config itself carries the level to the
-                # gmlx/mlx_vlm loggers, so the flag governs the whole server
-                # while the timestamped formatters and noise filters stay.
-                log_level=getattr(a, "log_level", None),
-                log_config=patches.uvicorn_log_config(
-                    getattr(a, "log_level", None)))
+    _serve_uvicorn("gmlx._vendor.mlx_vlm.server:app", host=host, port=port,
+                   workers=1, server_header=False, loop=loop,
+                   # The host guard of a loopback bind reads the socket peer,
+                   # which X-Forwarded-For from a local proxy must not replace.
+                   proxy_headers=host not in _LOOPBACK,
+                   # log_level re-levels uvicorn's own loggers after the
+                   # dictConfig; the config itself carries the level to the
+                   # gmlx/mlx_vlm loggers, so the flag governs the whole
+                   # server while the timestamped formatters and noise
+                   # filters stay.
+                   log_level=getattr(a, "log_level", None),
+                   log_config=patches.uvicorn_log_config(
+                       getattr(a, "log_level", None)))
     return 0
+
+
+def _serve_uvicorn(app, **kwargs) -> None:
+    """uvicorn.run, with a stop's SIGTERM (gmlx serve stop) exiting through
+    atexit as Ctrl-C does, so the workers stop and the caches flush before
+    the exit (gmlx.serve.exit_join.exit_on_sigterm). However the serve
+    ends, with a model still loading in the background the process ends
+    once the ready workers stop (gmlx.serve.exit_join.end_if_loading)."""
+    import uvicorn
+
+    from .exit_join import end_if_loading, exit_on_sigterm
+
+    exit_on_sigterm()
+    code, error = 1, None
+    try:
+        uvicorn.run(app, **kwargs)
+        code = 0  # Ctrl-C: uvicorn takes it and returns
+    except SystemExit as e:  # a stop's SIGTERM, or a failed startup
+        code = (e.code if isinstance(e.code, int)
+                else 0 if e.code is None else 1)
+        raise
+    except BaseException as e:
+        error = e
+        raise
+    finally:
+        end_if_loading(code, error)
 
 
 def _print_models(models: dict) -> None:

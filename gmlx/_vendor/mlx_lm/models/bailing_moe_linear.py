@@ -498,6 +498,11 @@ class LanguageModel(nn.Module):
         gla_mask = create_ssm_mask(h, cache[self.gla_idx])
         if cache[self.attn_idx] is not None:
             offset = cache[self.attn_idx].offset
+            # gmlx: a batch cache advances its offset array in place, so the
+            # linear layers after the first attention layer would rotate at
+            # the next step's positions.
+            if isinstance(offset, mx.array):
+                offset = mx.array(offset)
 
         for layer, c in zip(self.layers, cache):
             mask = attn_mask if layer.is_global else gla_mask

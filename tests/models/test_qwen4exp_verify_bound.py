@@ -598,3 +598,25 @@ def test_the_round_loop_binds_records_with_the_same_tokens(monkeypatch):
     assert on[2]["whole"] > 0 and on[2]["ended"] == {}
     assert len(on[0]) == len(off[0]) > 0 and on[0] == off[0]
     _equal(off[1], on[1])
+
+
+@pytest.mark.parametrize("mode", [0, 1])
+def test_a_streamed_verify_submits_its_marks_only_outside_a_session(
+        monkeypatch, mode):
+    # GMLX_SPEC_VERIFY_STREAM through the round loop: with the bound verify
+    # off, the marks of each verify submit it as it is built; with it on,
+    # the session takes the records and no mark submits. Tokens and caches
+    # equal those of the verify in one submit at the end.
+    import gmlx.spec.speculative as sp
+
+    monkeypatch.setattr(sp, "_VERIFY_STREAM", 0)
+    want = _spec_decode(monkeypatch, mode)
+    monkeypatch.setattr(sp, "_VERIFY_STREAM", 1)
+    streamed = verify_submit._state["streamed"]
+    got = _spec_decode(monkeypatch, mode)
+    n = verify_submit._state["streamed"] - streamed
+    assert (n > 0) == (mode == 0)
+    if mode:
+        assert got[2]["whole"] > 0 and got[2]["ended"] == {}
+    assert len(got[0]) == len(want[0]) > 0 and got[0] == want[0]
+    _equal(want[1], got[1])

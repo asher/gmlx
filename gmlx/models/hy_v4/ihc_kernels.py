@@ -496,8 +496,10 @@ _expand_front_collapse_kernel = _make_expand_front_collapse_kernel()
 _NTG = 2
 
 
-def eligible(x: mx.array, hc_mult: int) -> bool:
-    """The kernels unroll 4 streams and load the row as float4."""
+def eligible(x: mx.array, hc_mult: int, fn: mx.array | None = None) -> bool:
+    """The kernels unroll 4 streams and load the row as float4. The
+    collapses read the mix ``fn`` as float32 (``fn_t``): pass it for
+    them."""
     return (
         _HC_ENABLED
         and _front_collapse_kernel is not None
@@ -506,6 +508,7 @@ def eligible(x: mx.array, hc_mult: int) -> bool:
         and x.ndim == 4
         and x.shape[-1] % (4 * _NTG) == 0
         and x.dtype in (mx.float16, mx.bfloat16)
+        and (fn is None or fn.dtype == mx.float32)
     )
 
 

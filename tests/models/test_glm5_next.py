@@ -178,6 +178,29 @@ def test_batched_matches_single():
             rtol=2e-2, atol=2e-2)
 
 
+@pytest.mark.parametrize("short", [5, 19])
+def test_a_batched_request_decodes_as_it_does_alone(monkeypatch, short):
+    # A decode batch ran dense attention, so a row past n_select tokens
+    # attended pools its selection leaves out alone, and its load warning
+    # said exact to 2051 tokens whatever the config's top-k. Each row now
+    # selects its own pools: one below n_select beside one past it, and
+    # two past it.
+    # On the GPU the weights take the loader's types, where a batch's
+    # float32 router and indexer head weights ran as one TF32 GEMM over
+    # the rows and a row alone as a float32 GEMV.
+    from helpers import batched_gap, production_dtypes
+
+    from gmlx.models.vlm_text_only import TextOnlyModel
+
+    lm = TextOnlyModel(
+        production_dtypes(_random_model(_tiny_args()))).language_model
+    a = [(7 * i + 3) % 61 + 3 for i in range(30)]
+    b = [(5 * i + 11) % 61 + 3 for i in range(short)]
+    gaps, widest = batched_gap(monkeypatch, lm, [a, b], 8)
+    assert widest == 2
+    assert max(gaps) < 1e-4, gaps
+
+
 def test_fused_hc_cycle_decode_matches_pair(monkeypatch):
     """Decode on the one-dispatch hyper-connection cycle gives the same
     logits, bit for bit, as the two-kernel pair at GLM-5.3-Flash's hidden
@@ -989,6 +1012,32 @@ def test_moe_gate_cpu_device_keeps_compiled_select():
     assert bool(mx.isfinite(w).all())
 
 
+def test_a_decode_batch_row_routes_as_it_does_alone():
+    # A decode batch holds one token a row. One GEMM over the rows ran the
+    # float32 router at TF32 on an M5, where a row alone runs a float32
+    # GEMV, so a row's expert weights moved beside another request.
+    from helpers import tf32_route_or_skip
+
+    from gmlx.models.glm5_next.model import Glm5NextMoEGate
+
+    tf32_route_or_skip()
+
+    args = _tiny_args(hidden_size=1024, n_routed_experts=64,
+                      num_experts_per_tok=8)
+    mx.random.seed(5)
+    gate = Glm5NextMoEGate(args)
+    gate.weight = mx.random.normal(gate.weight.shape) * 0.05
+    gate.eval()
+    x = mx.random.normal((4, 1, args.hidden_size)).astype(mx.bfloat16)
+    inds, w = gate(x)
+    for r in range(x.shape[0]):
+        i1, w1 = gate(x[r:r + 1])
+        mx.eval(inds, w, i1, w1)
+        assert np.array_equal(np.array(inds[r]), np.array(i1[0])), r
+        np.testing.assert_allclose(np.array(w[r]), np.array(w1[0]),
+                                   rtol=1e-5, atol=0)
+
+
 @pytest.mark.parametrize("length", [1, 2, 4])
 def test_indexer_decode_route_agrees_with_inline(monkeypatch, length):
     """Decode-width steps score through mlx-kquant's fused scorer and
@@ -1038,6 +1087,66 @@ def test_indexer_decode_route_agrees_with_inline(monkeypatch, length):
         a, b = set(sels["kq"][j].tolist()), set(sels["inline"][j].tolist())
         assert len(a) == idx.select_k
         assert len(a & b) >= idx.select_k - 8, f"row {j}: {idx.select_k - len(a & b)} differ"
+
+
+def test_indexer_decode_batch_picks_each_rows_own_pools():
+    """A decode batch scores through the same fused scorer as a row alone.
+    Its rows' pools are zero-padded to the longest row, so a row picks the
+    pools it picks alone, and a row with fewer pools than select_k picks
+    all of its own."""
+    import gmlx.models.glm5_next.model as glm5_model
+
+    if not glm5_model._indexer_decode_available():
+        pytest.skip("mlx-kquant decode indexer unavailable here")
+    args = _tiny_args()
+    args.hidden_size = 256
+    args.q_lora_rank = 64
+    args.index_n_heads = 32
+    args.index_head_dim = 128
+    args.index_topk = 2048
+    args.index_kpool = 4
+    mx.random.seed(17)
+    idx = Glm5NextIndexer(args)
+    idx.set_dtype(mx.bfloat16)
+    from mlx.utils import tree_flatten, tree_unflatten
+    params = [(k, (mx.random.normal(v.shape) * 0.2).astype(v.dtype))
+              for k, v in tree_flatten(idx.parameters())]
+    idx.update(tree_unflatten(params))
+    idx.weights_proj.weight = idx.weights_proj.weight.astype(mx.float32)
+    mx.eval(idx.parameters())
+
+    def rand(*shape):
+        return (mx.random.normal(shape) * 0.5).astype(mx.bfloat16)
+
+    lengths = (2400, 2101, 1500)  # 600, 525 and 375 complete pools
+    pools, steps, alone = [], [], []
+    for T in lengths:
+        x, qr = rand(1, T, args.hidden_size), rand(1, T, args.q_lora_rank)
+        xs, qs = rand(1, 1, args.hidden_size), rand(1, 1, args.q_lora_rank)
+        for keep in (False, True):
+            pool = DS4PoolingCache(4, lookback=False)
+            idx(x, qr, pool, 0, T)
+            if keep:
+                pools.append(pool)
+            else:
+                sel = idx(xs, qs, pool, T, T + 1)
+                alone.append(None if sel is None else np.array(sel)[0, 0])
+        steps.append((xs, qs))
+    assert glm5_model._INDEXER_DECODE_STATE["ok"]
+    batch = DS4PoolingCache.merge(pools)
+    sel = idx(mx.concatenate([s[0] for s in steps]),
+              mx.concatenate([s[1] for s in steps]),
+              batch, mx.array(lengths), None)
+    mx.eval(sel)
+    assert glm5_model._INDEXER_DECODE_STATE["ok"]
+    sel = np.array(sel)[:, 0]
+    for row, T in enumerate(lengths):
+        own = T // 4
+        if alone[row] is not None:
+            assert set(sel[row].tolist()) == set(alone[row].tolist())
+        else:
+            picked = {p for p in sel[row].tolist() if p < own}
+            assert picked == set(range(own))
 
 
 def _default_key_step(model, T, monkeypatch=None):
@@ -1109,3 +1218,105 @@ def test_affine_kv_quantizes_the_mla_latent():
         assert bool(mx.isfinite(got).all())
         assert float(mx.abs(got - want).max()) < 0.05
 
+
+
+def _glm5_held(cache):
+    """What the caches hold, as numpy arrays: the latent keys and the
+    whole state of every other cache."""
+    from mlx.utils import tree_flatten
+
+    from gmlx.cache.kv_cache import KVCache
+
+    held = []
+    for entry in cache:
+        for c in getattr(entry, "caches", None) or (entry,):
+            if isinstance(c, KVCache):
+                held.append(np.array(c.state[0]))
+            else:
+                held += [np.array(x) for _, x in tree_flatten(c.state)
+                         if isinstance(x, mx.array)]
+    return held
+
+
+@pytest.mark.parametrize("tier", ["memory", "disk"])
+def test_an_apc_restore_decodes_as_the_cache_it_stored(tmp_path, tier):
+    # The indexer pool takes disjoint windows (no lookback). The restore
+    # keeps that, so steps past the selection width give the logits and
+    # caches of the cache it stored, bit for bit.
+    from helpers import apc_disk_restore
+
+    from gmlx._vendor.mlx_vlm import apc
+    from gmlx.cache.apc_pooling import install_pooling_apc_support
+
+    install_pooling_apc_support()
+    args = _tiny_args()
+    model = _random_model(args)
+    toks = [int(v) for v in
+            np.random.default_rng(9).integers(0, args.vocab_size, 32)]
+    cache = model.make_cache()
+    mx.eval(model(mx.array([toks[:14]]), cache=cache))
+    restored = (apc._clone_prompt_cache_for_apc(cache) if tier == "memory"
+                else apc_disk_restore(tmp_path, cache, toks[:14]))
+    pools = [c for e in restored for c in getattr(e, "caches", ())
+             if isinstance(c, DS4PoolingCache)]
+    assert pools and all(p.lookback is False for p in pools)
+
+    def resume(c):
+        logits = [np.array(model(mx.array([[t]]), cache=c)) for t in toks[14:]]
+        return logits + _glm5_held(c)
+
+    got, want = resume(restored), resume(cache)
+    assert len(got) == len(want)
+    for x, y in zip(got, want):
+        assert x.shape == y.shape and np.array_equal(x, y)
+
+
+def test_a_decode_step_appends_the_latent_cache_in_place(monkeypatch):
+    # The latent cache's value slot has zero width. Re-rooting it keeps the
+    # append handle, so each decode step writes its latent row in place
+    # (two in-place appends a full-attention layer), with the logits and
+    # caches the slot rebound to fresh zeros gave, bit for bit. On the
+    # CPU, for exact fp32.
+    from types import SimpleNamespace
+
+    from gmlx.cache import kv_append
+
+    calls = []
+    real = kv_append._kq.kv_append
+
+    def spy(buf, x, offset):
+        calls.append(offset)
+        return real(buf, x, offset)
+
+    def fresh_zeros(cache):
+        v = cache.values
+        if v is not None and not isinstance(v, tuple) and v.shape[-1] == 0:
+            cache.values = mx.zeros(v.shape, dtype=v.dtype)
+
+    monkeypatch.setattr(kv_append, "_kq", SimpleNamespace(kv_append=spy))
+    args = _tiny_args()
+    n_full = sum(t == "full_attention" for t in args.layer_types)
+    toks = [int(v) for v in
+            np.random.default_rng(4).integers(0, args.vocab_size, 20)]
+    prev = mx.default_device()
+    mx.set_default_device(mx.cpu)
+    try:
+        model = _random_model(args)
+
+        def run():
+            cache = model.make_cache()
+            mx.eval(model(mx.array([toks[:12]]), cache=cache))
+            calls.clear()
+            logits = [np.array(model(mx.array([[t]]), cache=cache))
+                      for t in toks[12:]]
+            return logits + _glm5_held(cache), len(calls)
+
+        got, appends = run()
+        monkeypatch.setattr(glm5_model, "root_values", fresh_zeros)
+        want, appends_fresh = run()
+    finally:
+        mx.set_default_device(prev)
+    assert appends == 2 * n_full * len(toks[12:]) and appends_fresh == 0
+    assert len(got) == len(want)
+    for x, y in zip(got, want):
+        assert x.shape == y.shape and np.array_equal(x, y)

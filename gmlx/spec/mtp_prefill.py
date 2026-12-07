@@ -117,6 +117,16 @@ _L0_AFTER_FIRST = env_bool("GMLX_SPEC_L0_AFTER_FIRST", True)
 # them. Off: it runs after that wait and waits for its copies.
 _CKPT_ASYNC = env_bool("GMLX_SPEC_CKPT_ASYNC", False)
 
+# GMLX_SPEC_QUIET_CHUNKS=0: a chunk with no checkpoint, row end, last
+# column or drafter seed waits for its forward too, as before quiet chunks
+# were submitted without a wait. No effect with GMLX_SPEC_CKPT_ASYNC=1.
+_QUIET_CHUNKS = env_bool("GMLX_SPEC_QUIET_CHUNKS", True)
+
+# GMLX_SPEC_SKIP_UNREAD_HIDDEN=0: a drafter that keeps only the newest
+# chunk's hidden has it computed for every chunk, as before, though the
+# next chunk replaces it unread.
+_SKIP_UNREAD_HIDDEN = env_bool("GMLX_SPEC_SKIP_UNREAD_HIDDEN", True)
+
 
 def _last_in_chunk_ok(batch) -> bool:
     """Whether this prompt batch's last chunk may run the last token: one
@@ -934,8 +944,18 @@ def install_full_prompt_mtp_prefill() -> None:
                                   if len(self._mtp_chunk_hiddens) == 1
                                   else mx.concatenate(self._mtp_chunk_hiddens, axis=1))
                         self._mtp_chunk_hiddens = [merged[:, -limit:]]
-        else:
+        elif (streamed or not _SKIP_UNREAD_HIDDEN
+              or int(self._inputs_embeds.shape[1]) - nb <= 1):
             self._mtp_chunk_hiddens = [chunk_hidden]
+        else:
+            # The next chunk replaces this one's hidden before anything
+            # reads it. Left out of the evaluation, the forward's last
+            # layer runs only what the cache keeps (its key and pool
+            # writes), as in a plain prefill chunk, not its attention
+            # output, MoE and the final norm over every row.
+            self._mtp_chunk_hiddens = []
+            chunk_hidden = None
+        hidden = [] if chunk_hidden is None else [chunk_hidden]
         # A forward that submitted nothing as it was built clears here,
         # ahead of its evaluation.
         deferred_clear.run()
@@ -943,17 +963,31 @@ def install_full_prompt_mtp_prefill() -> None:
         # its copies queue behind this chunk's forward, and the host builds
         # them while the GPU runs the forward's tail. The hidden the drafter
         # reads is submitted first, so its build is not left to that wait.
+        # A chunk that ends at no checkpoint, runs neither the prompt's last
+        # column nor a row's end and streams no seed has nothing read back
+        # before the next chunk: it is submitted as the stock prompt step
+        # submits, so the host builds the next chunk while the GPU runs it.
+        quiet = not (last_in or finished or streamed
+                     or (checkpoint_col is not None
+                         and start + nb >= checkpoint_col))
+        # Whether the chunk waited for its forward: its clear then runs with
+        # the GPU idle unless it is held for the next submit.
+        waited = False
         if _CKPT_ASYNC:
             from gmlx.serve.cb_phase import one_buffer
             with one_buffer():
-                mx.async_eval([chunk_hidden] + last_arrays
+                mx.async_eval((hidden or [c.state for c in self.prompt_cache])
+                              + last_arrays
                               + [self._finished_prompt_logits[i]
                                  for i in finished])
+        elif quiet and _QUIET_CHUNKS:
+            mx.async_eval([c.state for c in self.prompt_cache] + hidden)
         else:
-            mx.eval([c.state for c in self.prompt_cache] + [chunk_hidden]
+            mx.eval([c.state for c in self.prompt_cache] + hidden
                     + last_arrays
                     + [self._finished_prompt_logits[i] for i in finished]
                     + ([c.state for c in seed_ctx["kv"]] if streamed else []))
+            waited = True
         self._processed_prompt_columns += nb
         # Stock prompt_step reports the cache after each chunk to the APC
         # memory plan, which evicts idle entries ahead of the growth.
@@ -977,17 +1011,31 @@ def install_full_prompt_mtp_prefill() -> None:
         # Nor does a chunk that ran neither the prompt's last column nor a
         # row's end wait at all: the next chunk queues behind its work.
         if _CKPT_ASYNC and (last_in or finished or streamed):
-            mx.eval([c.state for c in self.prompt_cache] + [chunk_hidden]
+            mx.eval([c.state for c in self.prompt_cache] + hidden
                     + last_arrays
                     + [self._finished_prompt_logits[i] for i in finished]
                     + ([c.state for c in seed_ctx["kv"]] if streamed else []))
+            waited = True
         _trim_prompt_columns(self, nb)
         # What the process held before the clear prices the next count of
         # memory wired outside it.
         from .speculative import _KEEP_BUFFERS
 
         if not _KEEP_BUFFERS:
-            deferred_clear.at_chunk_end()
+            if waited:
+                deferred_clear.at_chunk_end()
+            else:
+                # The GPU still runs this chunk, so the clear's host time
+                # passes under it, as at the end of a stock prompt step.
+                # Held, it would run ahead of the next chunk's first submit
+                # where a forward submits nothing as it is built (Hy4-flash),
+                # with the GPU idle. Scratch freed after this clear waits in
+                # the cache for the next chunk's end.
+                deferred_clear.clear_now()
+                if not self.needs_processing():
+                    # The last chunk: the whole-prompt store and the first
+                    # decode round still take the clear held for them.
+                    deferred_clear.at_chunk_end()
         return n
 
     def _mtp_generate(

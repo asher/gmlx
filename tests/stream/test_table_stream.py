@@ -168,6 +168,12 @@ def test_a_model_just_under_the_budget_takes_the_table_only_step(monkeypatch):
     ("0", False, False),
     (None, True, True),
     (None, False, False),
+    # The words of a model's tables key; the whole load is over here.
+    ("disk", False, True),
+    ("auto", True, True),
+    ("auto", False, False),
+    ("memory", True, True),
+    ("memory", False, False),
 ])
 def test_the_unflagged_table_step_honors_the_env(monkeypatch, ple, rest_fits,
                                                  expected):
@@ -184,6 +190,29 @@ def test_the_unflagged_table_step_honors_the_env(monkeypatch, ple, rest_fits,
                                       env) is expected
     # A model with no declared table has no step to take.
     assert not ts.unflagged_tables_stream("m.gguf", 150, 0, budget, env)
+
+
+def test_tables_memory_holds_the_tables_while_the_whole_load_fits(
+        monkeypatch):
+    """A load that fits whole reads its tables from the file to keep its
+    experts in memory, unless its arch holds them or its model is set to
+    ``tables: memory``. Over the budget, both read them from the file."""
+    monkeypatch.delenv("GMLX_STREAM_PLE", raising=False)
+    memory = {"GMLX_STREAM_PLE": "memory"}
+    assert ts.tables_bring_under(150, 30, 160)
+    assert not ts.tables_bring_under(150, 30, 160, memory)
+    assert not ts.tables_bring_under(150, 30, 160, arch="hy_v4_flash")
+    assert ts.tables_bring_under(150, 30, 130, memory)
+    assert ts.tables_bring_under(150, 30, 130, arch="hy_v4_flash")
+    # The ladder's selection reads the same rule.
+    assert ts._selected(30, 150, 160, False)
+    assert not ts._selected(30, 150, 160, False, arch="hy_v4_flash")
+    assert ts._selected(30, 150, 130, False, arch="hy_v4_flash")
+    assert ts.holds_tables("hy_v4_flash") and not ts.holds_tables("deepseek41")
+    assert ts.holds_tables("deepseek41", memory)
+    for word, value in ((" Disk ", "1"), ("AUTO", ""), ("memory", "memory"),
+                        ("1", "1"), ("0", "0")):
+        assert ts.stream_ple_env({"GMLX_STREAM_PLE": word}) == value
 
 
 def test_selection_forced_by_stream_cpu(monkeypatch):
@@ -1146,6 +1175,40 @@ def test_table_stream_is_dedicated_and_does_not_leak_default():
     out = model.model.ple_embed(mx.array([[0, 1]], dtype=mx.int32))
     mx.eval(out)
     assert mx.default_stream(mx.cpu) == before
+
+
+def test_a_gather_on_another_thread_reads_on_that_thread_s_stream():
+    """A serve model reads its table on its generation worker, and a
+    reload or a second model reads on another: each thread's gathers go
+    on a stream of its own. On the stream another thread made, MLX
+    refuses the gather or never runs it."""
+    import threading
+
+    model = _table_model()
+    ts.install_table_streaming(model)
+    table = model.model.ple_embed
+    ids = mx.array([[0, 1]], dtype=mx.int32)
+    want = table(ids)
+    mx.eval(want)
+    mine = ts.table_stream()
+    got = {}
+
+    def read():
+        try:
+            got["stream"] = ts.table_stream()
+            out = table(ids)
+            mx.eval(out)
+            got["out"] = out
+        except Exception as e:  # the stream of the main thread
+            got["error"] = e
+
+    worker = threading.Thread(target=read, daemon=True)
+    worker.start()
+    worker.join(30)
+    assert not worker.is_alive(), "the gather never ran"
+    assert "error" not in got, got["error"]
+    assert got["stream"] != mine
+    assert mx.array_equal(got["out"], want)
 
 
 def _iq4nl_table(rows=8, dims=32, seed=11):

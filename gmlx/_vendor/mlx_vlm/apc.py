@@ -45,7 +45,6 @@ from __future__ import annotations
 
 import array as _array
 import hashlib
-import importlib
 import json
 import logging
 import os
@@ -957,23 +956,67 @@ def _decode_checkpoint_tree(structure: dict, load_array) -> Any:
 _COPY_PREFIX = "gmlx._vendor.mlx_vlm."
 _STOCK_PREFIX = "mlx_vlm."  # gmlx: stock-name
 _OWNED_CACHE_MODULE = "gmlx.cache.kv_cache"
+# gmlx: a model's own cache class (HyV4KVCache) lives in its model module,
+# so the resolver also reads the modules under gmlx.cache and gmlx.models.
+_GMLX_CACHE_PREFIXES = ("gmlx.cache.", "gmlx.models.")
 
 
 def _resolve_checkpoint_class(module_name: str, qualname: str) -> Optional[type]:
-    """Resolve an importable cache class recorded by the local disk tier."""
+    """The cache class a disk shard names, from a module this process has
+    already loaded. gmlx: nothing is imported, since a shard picks the
+    module; only a strict subclass of the cache base that the named module
+    defines under that qualname resolves, so an alias or the base is a miss."""
+    import sys
+    import types
+
+    from .models.cache import _BaseCache
+
     if module_name.startswith(_STOCK_PREFIX):
         module_name = _COPY_PREFIX + module_name[len(_STOCK_PREFIX):]
     if not (
-        module_name == _OWNED_CACHE_MODULE or module_name.startswith(_COPY_PREFIX)
+        module_name == _OWNED_CACHE_MODULE
+        or module_name.startswith(_COPY_PREFIX)
+        or module_name.startswith(_GMLX_CACHE_PREFIXES)
     ) or "<locals>" in qualname:
         return None
-    try:
-        value: Any = importlib.import_module(module_name)
-        for part in qualname.split("."):
-            value = getattr(value, part)
-        return value if isinstance(value, type) else None
-    except (ImportError, AttributeError):
+    value: Any = sys.modules.get(module_name)
+    if not isinstance(value, types.ModuleType):
         return None
+    # The copy's path, or the module that path is an alias of (models.cache
+    # is gmlx.cache.kv_cache).
+    defined_in = {module_name, value.__name__}
+    for step, part in enumerate(qualname.split(".")):
+        # vars(), not getattr(): a module or class __getattr__ may import.
+        # Past the module only a class is read.
+        if step and not isinstance(value, type):
+            return None
+        value = vars(value).get(part)
+        if value is None:
+            return None
+    if (
+        isinstance(value, type)
+        and value is not _BaseCache
+        and issubclass(value, _BaseCache)
+        and value.__module__ in defined_in
+        and value.__qualname__ == qualname
+    ):
+        return value
+    return None
+
+
+def _loaded_copy_class(module: str, name: str) -> Optional[type]:
+    """gmlx: class ``name`` of the copy's ``module`` (a path under the
+    package), or None where this process has not loaded that module. A
+    shard's kind names a model's cache, and the disk tier never imports a
+    model module for it (unlimited_ocr patches a processor at import)."""
+    import sys
+    import types
+
+    value = sys.modules.get(_COPY_PREFIX + module)
+    if not isinstance(value, types.ModuleType):
+        return None
+    cls = vars(value).get(name)
+    return cls if isinstance(cls, type) else None
 
 
 def _safetensors_dtype_info(dtype: str):
@@ -1754,8 +1797,11 @@ class DiskBlockStore:
 
         kind = metadata.get(f"{prefix}_kind")
         if kind == "ring_kv":
-            from .models.unlimited_ocr.language import RingSlidingKVCache
-
+            RingSlidingKVCache = _loaded_copy_class(  # gmlx: never imports
+                "models.unlimited_ocr.language", "RingSlidingKVCache"
+            )
+            if RingSlidingKVCache is None:
+                return None
             try:
                 window_size = int(metadata[f"{prefix}_window_size"])
                 offset = int(metadata.get(f"{prefix}_offset", "0"))
@@ -1877,7 +1923,20 @@ class DiskBlockStore:
                 size = int(metadata.get(f"{prefix}_size", "0"))
             except (TypeError, ValueError):
                 return None
-            c = lm_cache.ArraysCache(size=size)
+            # gmlx: a model's own subclass (Qwen35ArraysCache) loads as
+            # itself; a shard that names no class holds the base.
+            cls = lm_cache.ArraysCache
+            if f"{prefix}_qualname" in metadata:
+                cls = _resolve_checkpoint_class(
+                    metadata.get(f"{prefix}_module", ""),
+                    metadata[f"{prefix}_qualname"],
+                )
+                if cls is None or not issubclass(cls, lm_cache.ArraysCache):
+                    return None
+            try:
+                c = cls(size=size)
+            except Exception:
+                return None
             states: List[Optional[mx.array]] = []
             for j in range(size):
                 if metadata.get(f"{prefix}_s{j}_none", "0") == "1":
@@ -1946,8 +2005,11 @@ class DiskBlockStore:
             return c
 
         if kind == "minimax_m3":
-            from .models.minimax_m3_vl.language import MiniMaxM3KVCache
-
+            MiniMaxM3KVCache = _loaded_copy_class(  # gmlx: never imports
+                "models.minimax_m3_vl.language", "MiniMaxM3KVCache"
+            )
+            if MiniMaxM3KVCache is None:
+                return None
             try:
                 offset = int(metadata.get(f"{prefix}_offset", "0"))
                 index_offset = int(metadata.get(f"{prefix}_index_offset", "0"))
@@ -2041,7 +2103,7 @@ class DiskBlockStore:
                     min_capacity_tokens=min_capacity_tokens,
                     eval_targets=loaded_arrays,
                 )
-            except (KeyError, TypeError, ValueError, AttributeError):
+            except Exception:  # gmlx: any failure to build or restore is a miss
                 return None
             eval_targets.extend(loaded_arrays)
             return cache
@@ -2854,6 +2916,14 @@ class DiskBlockStore:
 
         if isinstance(c, lm_cache.ArraysCache):
             metadata[f"{prefix}_kind"] = "arrays"
+            # gmlx: a subclass the loader resolves is named, so it loads as
+            # itself; any other still saves as the base.
+            if type(c) is not lm_cache.ArraysCache:
+                module_name = type(c).__module__
+                qualname = type(c).__qualname__
+                if _resolve_checkpoint_class(module_name, qualname) is not None:
+                    metadata[f"{prefix}_module"] = module_name
+                    metadata[f"{prefix}_qualname"] = qualname
             metadata[f"{prefix}_size"] = str(len(c.cache))
             for j, state in enumerate(c.cache):
                 if state is None:
@@ -3416,6 +3486,12 @@ class APCManager:
         if available is not None:
             # MLX's allocator cache can be released, unlike live model/cache state.
             limits.append(available + mx.get_cache_memory())
+        # gmlx: a table a model holds in memory is room a reclaim drops
+        # (gmlx.stream.table_hold), as when it is read from the file.
+        from gmlx.stream.table_hold import reclaimable_bytes
+
+        held = reclaimable_bytes()
+        limits = [v + held for v in limits]
         return (
             min(limits) if limits else self.memory_max_bytes + self.memory_reserve_bytes
         )

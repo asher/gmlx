@@ -13,7 +13,18 @@ buffer, so the submit returns as soon as it is encoded.
 
 Only the boundaries move: the primitives, their order and their bits are
 those of the stock caps. Needs a kq build with ``cb_commit_mark`` and a
-model module with a ``_VERIFY_LAYER_HOOK`` slot (qwen4_exp).
+model module with a ``_VERIFY_LAYER_HOOK`` slot (qwen4_exp, hy_v4_flash).
+A module that also sets ``_VERIFY_ON_REQUEST`` (hy_v4_flash) takes the
+lever only where the drafter asks for it (``verify_one_submit`` in its
+round levers). Where ``GMLX_SPEC_VERIFY_MARKS`` is unset the marks are the
+drafter's ``verify_marks``, else 1 and 12.
+
+A verify its caller submits at once (``now``) may also go to the GPU as it
+is built (``now(stream=True)``, the round loop's
+``GMLX_SPEC_VERIFY_STREAM``): each mark submits the layers built before it
+as one buffer, so the GPU runs them while the host builds the rest. A
+model calls the hook only where its verify may be evaluated there
+(qwen4_exp not while a bound session takes its records).
 """
 
 from __future__ import annotations
@@ -44,9 +55,13 @@ def _parse_marks(text: str) -> frozenset[int]:
 # A layer runs about 15 times longer on the GPU than its encode takes on
 # the host, so one layer in the first buffer and eleven in the second keep
 # committed work ahead of the GPU while the last buffer is encoded.
-_MARKS = _parse_marks(os.environ.get("GMLX_SPEC_VERIFY_MARKS", "1,12"))
+_DEFAULT_MARKS = frozenset({1, 12})
+# GMLX_SPEC_VERIFY_MARKS, or None where it is unset.
+_MARKS = (None if os.environ.get("GMLX_SPEC_VERIFY_MARKS") is None
+          else _parse_marks(os.environ["GMLX_SPEC_VERIFY_MARKS"]))
 
-_state = {"kq": None, "made": 0, "submits": 0, "plain": 0}
+_state = {"kq": None, "made": 0, "submits": 0, "plain": 0, "streamed": 0}
+_tl = threading.local()
 
 
 def _kq():
@@ -74,17 +89,37 @@ def _module(lm):
     return None
 
 
-def enabled(lm) -> bool:
-    """The lever is on and this build and model can take it."""
-    return bool(_ON and _MARKS and _kq() and _module(lm) is not None
+def enabled(lm, asked: bool = False) -> bool:
+    """The lever is on and this build and model can take it. ``asked``:
+    the drafter asks for it, which a module with ``_VERIFY_ON_REQUEST``
+    needs."""
+    mod = _module(lm)
+    return bool(_ON and (_MARKS is None or _MARKS) and _kq()
+                and mod is not None
+                and (asked or not getattr(mod, "_VERIFY_ON_REQUEST", False))
                 and mx.default_device() == mx.gpu)
 
 
-def _hook(li: int, h: mx.array) -> mx.array:
-    if li in _MARKS:
+def marks_for(asked: frozenset | None = None) -> frozenset:
+    """The marks: GMLX_SPEC_VERIFY_MARKS, else the drafter's (``asked``),
+    else 1 and 12."""
+    if _MARKS is not None:
+        return _MARKS
+    return frozenset(asked) if asked else _DEFAULT_MARKS
+
+
+def _hook_for(which: frozenset):
+    def hook(li: int, h: mx.array) -> mx.array:
+        if li not in which:
+            return h
         _state["made"] += 1
+        if getattr(_tl, "stream", False):
+            # The layers built so far go to the GPU now, as one buffer.
+            _state["streamed"] += 1
+            submit(h)
+            return h
         return _state["kq"].cb_commit_mark(h)
-    return h
+    return hook
 
 
 # Per model module: the verifies building inside ``marks`` and the hook
@@ -95,14 +130,17 @@ _marks_users: dict = {}
 
 
 @contextlib.contextmanager
-def marks(lm):
-    """Verify graphs built inside carry the boundaries."""
+def marks(lm, which: frozenset | None = None):
+    """Verify graphs built inside carry the boundaries ahead of the layers
+    in ``which`` (marks_for's when None). Overlapping users of one module
+    share the first one's."""
     mod = _module(lm)
     with _marks_lock:
         n, prev = _marks_users.get(mod, (0, None))
         if n == 0:
             prev = mod._VERIFY_LAYER_HOOK
-            mod._VERIFY_LAYER_HOOK = _hook
+            mod._VERIFY_LAYER_HOOK = _hook_for(
+                marks_for() if which is None else which)
         _marks_users[mod] = (n + 1, prev)
     try:
         yield
@@ -135,21 +173,23 @@ def submit(*arrays) -> None:
         _state["submits"] += 1
 
 
-_tl = threading.local()
-
-
 class now:
     """The verify built inside is submitted by its caller at once and is
     never dropped unevaluated. A model may then run parts of it as they
-    are built (qwen4_exp ``GMLX_SPEC_VERIFY_BOUND``)."""
+    are built (qwen4_exp ``GMLX_SPEC_VERIFY_BOUND``). ``stream``: inside
+    ``marks``, each mark submits the layers built before it."""
+
+    def __init__(self, stream: bool = False):
+        self.stream = bool(stream)
 
     def __enter__(self):
-        self.prev = getattr(_tl, "now", False)
-        _tl.now = True
+        self.prev = (getattr(_tl, "now", False),
+                     getattr(_tl, "stream", False))
+        _tl.now, _tl.stream = True, self.stream
         return self
 
     def __exit__(self, *exc):
-        _tl.now = self.prev
+        _tl.now, _tl.stream = self.prev
         return False
 
 

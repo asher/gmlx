@@ -200,6 +200,16 @@ def install_unflagged_tables(model, gguf_path: str | None, *,
                                                keep=keep):
             return False
         fallback = "unwired"
+        # The memory the wire found short holds no table either: the
+        # tables held as their bytes are read from the file, as a
+        # streamed load reads them.
+        from gmlx.stream.table_pread import drop_held_tables
+
+        dropped = drop_held_tables(model)
+        if dropped:
+            loadlog.warn(f"[stream] the wire stopped: the tables held in "
+                         f"memory, {dropped / 1e9:.1f} GB, are read from "
+                         "the file")
     install_expert_streaming(
         model, gguf_path=gguf_path, feeder_prefill=feeder_prefill,
         feeder_decode=feeder_decode, fast_disk=fast_disk,

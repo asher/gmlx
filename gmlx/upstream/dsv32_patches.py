@@ -268,6 +268,9 @@ def _dsv32_indexer_fp32_call(self, x, qr, mask, cache=None):
     k = mx.reshape(k, (b, 1, s, self.head_dim))
 
     offset = cache.offset if cache is not None else 0
+    if isinstance(offset, mx.array):
+        # A batch cache advances its offset array in place on update.
+        offset = mx.array(offset)
     q = self.rope(q, offset=offset)
     k = self.rope(k, offset=offset)
 
@@ -297,12 +300,17 @@ def _dsv32_indexer_fp32_call(self, x, qr, mask, cache=None):
     if sink or local:
         S = scores.shape[-1]
         L = scores.shape[-2]
+        # In key columns: the queries are the last L, and a row of a decode
+        # batch starts after its left padding, where its sink is.
         idx = mx.arange(S)
-        qpos = offset + mx.arange(L)
-        force = (idx[None, :] < sink) | (
-            (idx[None, :] > qpos[:, None] - local) & (idx[None, :] <= qpos[:, None])
+        qcol = S - L + mx.arange(L)
+        first = S - L - offset
+        if isinstance(first, mx.array):
+            first = first[:, None, None]
+        force = ((idx >= first) & (idx < first + sink)) | (
+            (idx[None, :] > qcol[:, None] - local) & (idx[None, :] <= qcol[:, None])
         )
-        force = force.reshape(1, 1, L, S)
+        force = force.reshape(-1, 1, L, S)
         if mask is not None:
             force = force & mask
         scores = mx.where(force, mx.array(float("inf"), scores.dtype), scores)

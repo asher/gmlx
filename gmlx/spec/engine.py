@@ -174,6 +174,16 @@ def _install_apc_manager_stash() -> None:
                     "APC OFF for this model: manager stash failed -- "
                     "every request prefills cold", exc_info=True)
         _orig_init(self, model, processor, **kwargs)
+        # A model whose cache refuses to_batch prefills one request at a
+        # time; its rows still decode in one batch (gmlx.cache.refusals).
+        from gmlx.cache.refusals import prefills_one_row
+
+        try:
+            if prefills_one_row(model):
+                self.prefill_batch_size = 1
+        except Exception:
+            _log.warning("one-row cache probe failed; continuing",
+                         exc_info=True)
         pbs = getattr(self, "prefill_batch_size", None)
         cbs = getattr(self, "completion_batch_size", None)
         if pbs is not None and cbs is not None:

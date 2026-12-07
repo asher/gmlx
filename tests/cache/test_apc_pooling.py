@@ -44,8 +44,8 @@ def _mode_pool(mode, **kw):
     return _pool(quantized=mode == "q8", packed=mode == "fp4", **kw)
 
 
-def _pool(quantized=False, rows=9, remainder=2, packed=False):
-    c = DS4PoolingCache(4)
+def _pool(quantized=False, rows=9, remainder=2, packed=False, lookback=True):
+    c = DS4PoolingCache(4, lookback=lookback)
     if quantized:
         c.quantize_storage(group_size=32, bits=8)
     if packed:
@@ -59,7 +59,7 @@ def _pool(quantized=False, rows=9, remainder=2, packed=False):
             0,
         )
         c._undo = None
-    if rows:
+    if rows and lookback:
         # Ratio-4 overlap lookback: the last completed window's raw rows.
         c._prev_kv = mx.random.normal((1, 4, D)).astype(mx.float16)
         c._prev_gate = mx.random.normal((1, 4, 2)).astype(mx.float16)
@@ -68,6 +68,7 @@ def _pool(quantized=False, rows=9, remainder=2, packed=False):
 
 def _same_pool(a, b):
     assert a.ratio == b.ratio
+    assert a.lookback == b.lookback
     assert a.remainder == b.remainder
     assert a.size() == b.size()
     assert a._qbits == b._qbits
@@ -306,6 +307,136 @@ def test_disk_exact_roundtrip(tmp_path, mode):
         stop = getattr(store, "close", None) or getattr(store, "stop", None)
         if callable(stop):
             stop()
+
+
+@pytest.mark.parametrize("lookback", [True, False])
+def test_a_restored_pool_keeps_its_lookback(tmp_path, lookback):
+    # The disjoint-window pools of hy_v4_flash and glm5_next take no
+    # lookback. A restore that turned it on would prepend the last window
+    # to each completion and keep its row, so both tiers carry the flag,
+    # and the restored pool pools the next windows as the source does.
+    from helpers import apc_disk_restore
+
+    from gmlx._vendor.mlx_vlm import apc
+
+    mx.random.seed(6)
+    src = _pool(lookback=lookback)
+    targets = []
+    memory = apc._clone_cache_entry_for_apc(
+        src, min_capacity_tokens=None, eval_targets=targets)
+    mx.eval(*targets)
+    (disk,) = apc_disk_restore(tmp_path, [src], [1, 2, 3])
+    for c in (memory, disk):
+        _same_pool(src, c)
+    kv = mx.random.normal((1, 9, D)).astype(mx.float16)
+    gate = mx.random.normal((1, 9, 2)).astype(mx.float16)
+    want = src.accumulate_windows(kv, gate, 0)
+    for c in (memory, disk):
+        got = c.accumulate_windows(kv, gate, 0)
+        assert len(got) == len(want)
+        for x, y in zip(got, want):
+            if isinstance(x, mx.array):
+                assert x.shape == y.shape and mx.array_equal(x, y)
+            else:
+                assert x == y
+
+
+@pytest.mark.parametrize("remainder, saved", [
+    (lambda: mx.array(2), True),
+    (lambda: mx.array(2, dtype=mx.int64), True),
+    (lambda: None, False),
+    (lambda: mx.array([2]), False),
+    (lambda: mx.array(2.0), False),
+])
+def test_a_pool_saves_with_a_remainder_that_is_a_row_count(
+        tmp_path, remainder, saved):
+    """The remainder a shard records is the open group's row count: a
+    host int or a 0-d integer array, as int() took it. Anything else is
+    no state a shard can restore, and the save is refused."""
+    from gmlx._vendor.mlx_vlm import apc
+
+    mx.random.seed(5)
+    store = apc.DiskBlockStore(tmp_path, namespace="t")
+    try:
+        src = _pool()
+        src.remainder = remainder()
+        snapshot = apc._DiskExactCacheSnapshot(
+            cache_hash=7, token_ids=(1, 2), extra_hash=0, prompt_cache=[src])
+        path = store.dir / f"exact_{7:032x}{store.SUFFIX}"
+        if not saved:
+            with pytest.raises(ValueError):
+                store._write_exact_cache_snapshot(path, snapshot)
+            return
+        store._write_exact_cache_snapshot(path, snapshot)
+        _, _, caches = store.load_exact_cache(7)
+        assert caches[0].remainder == 2
+        assert mx.array_equal(caches[0].buf_kv[:, :2], src.buf_kv[:, :2])
+    finally:
+        stop = getattr(store, "close", None) or getattr(store, "stop", None)
+        if callable(stop):
+            stop()
+
+
+def test_a_clone_reads_a_0d_remainder_on_its_own_thread(tmp_path):
+    """A remainder that is a 0-d integer array, not evaluated yet, is read
+    when the entry is cloned: the disk writer saves the clone on its own
+    thread, where an array made on this one cannot be evaluated."""
+    import threading
+
+    from gmlx._vendor.mlx_vlm import apc
+
+    mx.random.seed(5)
+    src = _pool()
+    src.remainder = mx.array(1) + 1
+    targets: list = []
+    clone = apc._clone_cache_entry_for_apc(
+        src, min_capacity_tokens=None, eval_targets=targets)
+    mx.eval(*targets)
+    assert type(clone.remainder) is int and clone.remainder == 2
+    store = apc.DiskBlockStore(tmp_path, namespace="t")
+    try:
+        snapshot = apc._DiskExactCacheSnapshot(
+            cache_hash=7, token_ids=(1, 2), extra_hash=0,
+            prompt_cache=[clone])
+        path = store.dir / f"exact_{7:032x}{store.SUFFIX}"
+        errors: list = []
+
+        def write():
+            try:
+                store._write_exact_cache_snapshot(path, snapshot)
+            except Exception as e:
+                errors.append(e)
+
+        t = threading.Thread(target=write)
+        t.start()
+        t.join()
+        assert errors == []
+        _, _, caches = store.load_exact_cache(7)
+        assert caches[0].remainder == 2
+    finally:
+        stop = getattr(store, "close", None) or getattr(store, "stop", None)
+        if callable(stop):
+            stop()
+
+
+def test_a_ratio_4_shard_without_the_lookback_flag_loads_as_a_miss(
+        tmp_path):
+    # A shard written before the flag does not say whether its ratio-4
+    # pool took lookback, so it is not restored; other ratios take none
+    # and load as before.
+    from helpers import apc_disk_restore
+
+    def unflagged(prefix, metadata):
+        metadata.pop(f"{prefix}_lookback", None)
+
+    mx.random.seed(7)
+    assert apc_disk_restore(tmp_path / "a", [_pool(lookback=False)],
+                            [1, 2, 3], unflagged) is None
+    wide = DS4PoolingCache(128)
+    wide.update_and_fetch(mx.random.normal((1, 3, D)).astype(mx.float16))
+    loaded = apc_disk_restore(tmp_path / "b", [wide], [1, 2, 3], unflagged)
+    assert loaded is not None
+    _same_pool(wide, loaded[0])
 
 
 def test_disk_roundtrip_zero_width_values(tmp_path):

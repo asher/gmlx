@@ -48,9 +48,9 @@ from gmlx.models.deepseek_v4.cache import (
 from gmlx.models.deepseek_v4.hyper_connection import (
     HyperConnection,
     _hc_split_sinkhorn_ops,
-    fn_transposed,
     hc_expand,
     hc_expand_m1,
+    mix_matmul,
 )
 from gmlx.models.deepseek_v41.engram_codec import (
     decode_rows,
@@ -1327,7 +1327,8 @@ def _hc_mixes(hc: HyperConnection, x: mx.array):
     collapse: V4.1 collapses with the previous sublayer's pre.
     (reference Block.hc_mixes)"""
     y = x.astype(mx.float32)
-    mixes = mx.fast.rms_norm(y.flatten(-2), None, hc.norm_eps) @ fn_transposed(hc)
+    z = mx.fast.rms_norm(y.flatten(-2), None, hc.norm_eps)
+    mixes = mix_matmul(z, hc.fn, hc.training)
     return _hc_split_sinkhorn_ops(
         mixes, hc.scale, hc.base, hc.hc_mult, hc.sinkhorn_iters, hc.hc_eps
     )
@@ -1745,6 +1746,10 @@ class DeepseekV41Model(PipelineMixin, nn.Module):
             cache = [None] * len(self.layers)
         mask_cache, _, _ = self._split_cache(0, cache[0], CacheList)
         offset = mask_cache.offset if mask_cache is not None else 0
+        if isinstance(offset, mx.array):
+            # A batch cache adds to its offset array in place, so layer 0's
+            # update would move the offset every later layer reads.
+            offset = mx.array(offset)
 
         # Image tokens take no part in an n-gram and get no engram write.
         engram_mask = None if image_mask is None else ~image_mask

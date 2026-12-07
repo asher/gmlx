@@ -1717,10 +1717,17 @@ def _skinny_or_matmul(x, w, kernel: bool = True):
     """x @ w.T; token widths 2..16 route around MLX's small-N GEMM cliff
     (the stock path leaves the GEMV specialization at M >= 2 and runs
     these shapes 4-8x below their bytes). ``kernel`` False keeps to the
-    matmul, which has a backward: the kernel has none."""
+    matmul, which has a backward: the kernel has none.
+
+    The width counts every sequence's rows. A decode batch holds one token
+    a row, which the stock path runs as one GEMM, at TF32 on an M5 when
+    the weight is float32, where a row alone runs a float32 GEMV. The
+    router's float32 weight feeds its top-k, so a row would pick other
+    experts beside another request than it picks alone."""
+    rows = x.size // x.shape[-1]
     if (
         kernel
-        and 2 <= x.shape[-2] <= 16
+        and (2 <= rows <= 16 or 2 <= x.shape[-2] <= 16)
         and x.shape[-1] % 4 == 0
         and x.dtype in (mx.float16, mx.bfloat16, mx.float32)
         and (w.dtype == x.dtype or w.dtype == mx.float32)
@@ -1729,6 +1736,9 @@ def _skinny_or_matmul(x, w, kernel: bool = True):
     ):
         import mlx_kquant as kq
 
+        if rows <= 16:
+            y = kq.skinny_matmul(x.reshape(1, rows, x.shape[-1]), w)
+            return y.reshape(*x.shape[:-1], w.shape[0])
         return kq.skinny_matmul(x, w)
     return x @ w.T
 
@@ -3023,11 +3033,14 @@ class DeepseekV4Model(PipelineMixin, nn.Module):
         )
         h = mx.contiguous(h)
 
+        # gmlx: a decode step takes the mask its cache makes, as a solo
+        # cache's step does: a batch of unpadded rows then gets none and
+        # runs the unmasked window variant a request alone runs.
         mask = create_attention_mask(
             h[:, :, 0, :],
             mask_cache,
             window_size=self.args.sliding_window,
-            return_array=True,
+            return_array=h.shape[1] > 1 or bool(blocks),
         )
         if blocks:
             mask, _image_mask, image_rows = _image_chunk_masks(

@@ -1566,7 +1566,8 @@ def mtp_block_bytes(path: str) -> int:
     return sum(int(t.nbytes) for t in tensors if block_of(t.name) in mtp)
 
 
-def _over_budget(c: ClassifiedGguf) -> tuple[int, int] | None:
+def _over_budget(c: ClassifiedGguf, env: dict | None = None
+                 ) -> tuple[int, int] | None:
     """``(resident bytes, budget)`` when the model is over the stream
     budget, else None. The resident bytes are the text bytes less the
     lookup tables a load serves from the file (``deferred_table_bytes``):
@@ -1574,7 +1575,8 @@ def _over_budget(c: ClassifiedGguf) -> tuple[int, int] | None:
     it loads with its experts resident, and on an arch that reads them
     ahead of its layers, a table no array holds. The file size bounds the
     text bytes, so only a file over the budget pays for the tensor-table
-    scan."""
+    scan. ``env`` is a configured model's tables key
+    (``config.table_env``), else the shell's value decides."""
     total, budget = _gguf_set_bytes(c.path), _stream_budget_bytes()
     if not total or not budget or total <= budget:
         return None
@@ -1582,18 +1584,19 @@ def _over_budget(c: ClassifiedGguf) -> tuple[int, int] | None:
     if text is not None:
         from gmlx.serve.capacity import deferred_table_bytes
 
-        total = text - deferred_table_bytes(c.path, budget=budget)
+        total = text - deferred_table_bytes(c.path, budget=budget, env=env)
     return (total, budget) if total > budget else None
 
 
-def _fit_in_memory(mc: ModelCfg, c: ClassifiedGguf) -> None:
+def _fit_in_memory(mc: ModelCfg, c: ClassifiedGguf,
+                   env: dict | None = None) -> None:
     """Wire the over-RAM placement for a model whose weights can't sit resident:
     a MoE gets ``stream: experts`` (and loses ``speculative``, since a
     speculative head needs a fully-resident base); a dense over-RAM model just
     gets a stderr hint (whole-model CPU streaming is a big enough behavior
     change to leave opt-in). The lines say "faster replies" for speculative
     decoding, as every line a catalog pull prints does."""
-    over = _over_budget(c)
+    over = _over_budget(c, env)
     if over is None:
         return
     total, budget = over
@@ -1623,16 +1626,17 @@ COMPANION_MARK_NOTE = "added by sync-models"
 PULL_ALIAS_NOTE = "set by gmlx pull"
 
 
-def rescan_entry(path: str) -> dict | None:
+def rescan_entry(path: str, env: dict | None = None) -> dict | None:
     """The ``stream`` and ``speculative`` values a fresh scan gives the
     model at ``path`` (as :func:`_emit_dir` does with the default spec),
-    or None when the file is not a readable chat model."""
+    or None when the file is not a readable chat model. ``env`` is the
+    entry's tables key (``config.table_env``)."""
     c = classify_gguf(path)
     if c is None or c.kind != "model" or not c.loadable:
         return None
     mc = ModelCfg(id="", path=c.path,
                   speculative=bool(c.mtp) and _arch_table.mtp_wired(c.arch))
-    _fit_in_memory(mc, c)
+    _fit_in_memory(mc, c, env)
     return {"stream": mc.stream, "speculative": mc.speculative}
 
 

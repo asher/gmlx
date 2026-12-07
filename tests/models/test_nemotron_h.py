@@ -369,3 +369,28 @@ def test_real_prefill_layer_eval_is_bit_identical(monkeypatch):
     off = run()
     for a, b in zip(on, off, strict=True):
         np.testing.assert_array_equal(a, b)
+
+
+# A decode batch ran the float32 router as one GEMM, at TF32 on an M5 from
+# two rows, where a row alone runs the float32 GEMV, so a row's routing
+# weights moved beside another request. The batch now keeps float32.
+_ROUTER_PROMPT = [(7 * i + 3) % 35 + 3 for i in range(30)]
+
+
+def test_a_batched_request_decodes_as_it_does_alone(monkeypatch):
+    from helpers import served_batched_gap
+
+    short = [(5 * i + 11) % 35 + 3 for i in range(19)]
+    gaps, widest = served_batched_gap(
+        monkeypatch, _randomized(_tiny_args()), [_ROUTER_PROMPT, short], 8)
+    assert widest == 2
+    assert max(gaps) < 1e-4, gaps
+
+
+def test_a_wide_router_routes_each_batch_row_as_alone():
+    from helpers import gate_rows_match_alone
+
+    from gmlx.models.nemotron_h.model import MoEGate
+
+    gate_rows_match_alone(MoEGate(_tiny_args(
+        hidden_size=2048, n_routed_experts=256, num_experts_per_tok=6)), 2048)

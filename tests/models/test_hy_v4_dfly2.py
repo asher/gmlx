@@ -33,7 +33,12 @@ GREEDY_SEED = 28
 
 
 @pytest.fixture(autouse=True)
-def _on_cpu():
+def _on_cpu(monkeypatch):
+    # The rounds run on the engine's stream, which a module imported
+    # first may have made on the GPU.
+    import gmlx.spec.speculative as spec
+
+    monkeypatch.setattr(spec, "generation_stream", mx.cpu)
     prev = mx.default_device()
     mx.set_default_device(mx.cpu)
     yield
@@ -101,14 +106,14 @@ def _greedy_reference(lm, prompt, n_gen):
     return out, gaps
 
 
-def _spec_decode(lm, drafter, prompt, n_gen, block=BLOCK):
+def _spec_decode(lm, drafter, prompt, n_gen, block=BLOCK, sampler=None):
     from gmlx.spec.speculative import stream_speculative
 
     target = _target(lm)
     drafter.reset(target)
     return list(stream_speculative(
         target, drafter, prompt, prompt_cache=lm.make_cache(),
-        max_tokens=n_gen, sampler=None, draft_block_size=block,
+        max_tokens=n_gen, sampler=sampler, draft_block_size=block,
         prefill_chunk=PREFILL_CHUNK))
 
 
@@ -127,9 +132,12 @@ class _OracleDrafter(HyV4DFly2Drafter):
         tok = super().draft_block(last_bonus, hidden, cache, block_size,
                                   sampler, token_dtype, greedy, stash, **kw)
         n = int(tok.shape[1])
-        # The anchor sits at the cache offset; the engine drew the first
-        # generated token itself, at the prompt's end.
-        pos = self._anchor() - self._prompt_len + 1
+        # The anchor sits at the cache offset, less the dead rows of a
+        # counted block drafted before their rollback; the engine drew the
+        # first generated token itself, at the prompt's end.
+        counted = kw.get("counted")
+        dead = int(counted[0].item()) if counted is not None else 0
+        pos = self._anchor() - dead - self._prompt_len + 1
         window = self._script[pos:pos + n]
         if len(window) == n:
             vocab = int(self.config.text.vocab_size)
@@ -266,12 +274,15 @@ def test_the_confidence_head_cuts_where_its_product_falls_under_its_floor():
 @pytest.mark.parametrize("levers", [
     {},
     {"_VERIFY_AHEAD": 1, "_AHEAD_DRAFT": 0},
+    {"_VERIFY_AHEAD": 1, "_AHEAD_DRAFT": 0, "_CUT_PREDICT": 0},
 ])
 def test_the_round_levers_keep_the_greedy_tokens_under_the_confidence_cut(
         monkeypatch, levers):
     """The drafter's own levers: the verify ahead of the cut at the last
-    cut's width with the drafter drafting only the rows it runs, and with
-    those off, the verify built during the draft at that width."""
+    cut's width with the drafter drafting only the rows it runs. With
+    those off, the verify is built during the draft at the last cut's
+    width, and with CUT_PREDICT off it waits for a cut that kept fewer
+    rows."""
     import gmlx.spec.speculative as sp
 
     for name, value in levers.items():
@@ -296,16 +307,147 @@ def test_the_round_levers_keep_the_greedy_tokens_under_the_confidence_cut(
     assert _spec_decode(lm, drafter, prompt, N_GEN) == ref
     lens = list(drafter.draft_lens)
     assert 1 <= min(lens) < max(lens)
+    # Hy4's drafter builds the verify at the last cut's width by default.
+    assert "cut_predict" in drafter.round_levers
     if not levers:
         # The first round drafts the whole block; each later one drafts the
         # rows its verify runs, a row more after a cut the probe let grow.
         assert chained[0] == BLOCK - 1 and chained[1:] == lens[1:]
     else:
         assert chained.count(BLOCK - 1) > len(chained) // 2
+    if levers and levers.get("_CUT_PREDICT") != 0:
         # Verifies built at the last cut's width: one the cut kept, and
         # one it rebuilt at another.
         assert sp._assume_stats["cut_hit"] > 0
         assert sp._assume_stats["cut_miss"] > 0
+    elif levers:
+        # With it off, the verify waits for a cut that kept fewer rows.
+        assert sp._assume_stats["cut_hit"] == sp._assume_stats["cut_miss"] == 0
+
+
+def _counted_run(monkeypatch, on):
+    """Turns the counted round on or off (GMLX_SPEC_ACCEPT_COUNTED) and
+    returns the engine's fresh round counters."""
+    import gmlx.spec.speculative as sp
+
+    monkeypatch.setattr(sp, "_ACCEPT_COUNTED", on)
+    stats = dict.fromkeys(sp._assume_stats, 0)
+    monkeypatch.setattr(sp, "_assume_stats", stats)
+    return stats
+
+
+@pytest.mark.parametrize("cut", ["none", "row", "confidence"])
+@pytest.mark.parametrize("on", [True, False])
+def test_counted_rounds_give_the_plain_tokens_through_rejections(
+        monkeypatch, on, cut):
+    # The next block is drafted before the walk is read, at the anchor the
+    # accepted count leaves. Under the confidence cut it drafts the rows
+    # the verify ahead of the cut is expected to run, as the plain order
+    # does. Its kill switch drafts after the rollback. Both emit the plain
+    # greedy tokens.
+    stats = _counted_run(monkeypatch, on)
+    lm = _lm(seed=GREEDY_SEED)
+    drafter = _drafter(lm.args)
+    if cut == "row":
+        drafter.row_floor = CUT_FLOOR
+    elif cut == "confidence":
+        drafter.conf_floor = CUT_FLOOR
+    refused = []
+    ok = drafter.counted_ok
+    object.__setattr__(drafter, "counted_ok",
+                       lambda *a: ok(*a) or refused.append(a))
+    chained = []
+    chain = drafter.chain
+
+    def counted_chain(h, anchor, n, *rest):
+        chained.append(n)
+        return chain(h, anchor, n, *rest)
+
+    object.__setattr__(drafter, "chain", counted_chain)
+    prompt = _prompt(lm)
+    ref, _ = _greedy_reference(lm, prompt, N_GEN)
+
+    assert _spec_decode(lm, drafter, prompt, N_GEN) == ref
+    assert any(a == 0 for a in drafter.accept_lens)
+    assert (stats["counted"] > 0) == on and not refused
+    lens = list(drafter.draft_lens)
+    # Every verify runs rows its block drafted.
+    assert len(chained) == len(lens)
+    assert all(n >= k for n, k in zip(chained, lens))
+    if cut != "none":
+        assert 1 <= min(lens) < BLOCK - 1
+
+
+def test_sampled_counted_rounds_draw_what_the_kill_switch_draws(monkeypatch):
+    # Same seed, same tokens under the confidence cut the file ships with:
+    # the counted order draws the walk's numbers and then the next
+    # block's, as the plain order does.
+    from gmlx._vendor.mlx_lm.sample_utils import make_sampler
+    from gmlx.spec.speculative import annotate_sampling_params
+
+    lm = _lm(seed=GREEDY_SEED)
+    prompt = _prompt(lm)
+    runs = []
+    for on in (False, True):
+        stats = _counted_run(monkeypatch, on)
+        drafter = _drafter(lm.args)
+        drafter.conf_floor = CUT_FLOOR
+        sampler = make_sampler(temp=0.9, top_p=1.0)
+        annotate_sampling_params(sampler, temp=0.9, top_p=1.0, top_k=0,
+                                 min_p=0.0)
+        mx.random.seed(17)
+        toks = _spec_decode(lm, drafter, prompt, N_GEN, sampler=sampler)
+        runs.append((toks, stats["counted"]))
+    (plain, none), (counted, some) = runs
+    assert counted == plain
+    assert none == 0 and some > 0
+
+
+@pytest.mark.parametrize("width", [2, 3, BLOCK])
+@pytest.mark.parametrize("prompt_len", [3, 9])
+def test_a_second_rollback_of_one_verify_lands_where_one_rollback_does(
+        prompt_len, width):
+    # A counted round rolls back to the walk's count; a stop inside the
+    # block then rolls back again, to the delivered rows, with the width
+    # the first left. The caches land where one rollback to that count
+    # lands, bit for bit, and so does the next call.
+    lm = _lm()
+    assert lm.speculative_rollback_repeatable
+    vocab = lm.args.vocab_size
+    mx.random.seed(1)
+    prompt = mx.random.randint(0, vocab, (1, prompt_len))
+    block = mx.random.randint(0, vocab, (1, width))
+    nxt = mx.random.randint(0, vocab, (1, 3))
+
+    def run(counts):
+        cache = lm.make_cache()
+        lm(prompt, cache=cache)
+        lm.speculative_verify_hidden(block, cache)
+        w = width
+        for kept in counts:
+            lm.rollback_speculative_cache(cache, None, kept, w)
+            w = kept + 1
+        view = []
+        for entry in cache:
+            for leaf in getattr(entry, "caches", None) or (entry,):
+                n = int(leaf.offset)
+                view += [n] + [x[..., :n, :] for x in (leaf.keys, leaf.values)
+                               if x is not None]
+        return view, [lm(nxt, cache=cache).logits,
+                      lm(nxt[:, :1], cache=cache).logits]
+
+    once = {kept: run([kept]) for kept in range(width - 1)}
+    for first in range(width):
+        for kept in range(first):
+            view, logits = run([first, kept])
+            where = f"rollback to {first} then {kept} of {width}"
+            want = once[kept][0]
+            assert len(view) == len(want), where
+            for got, ref in zip(view, want):
+                assert (got == ref if isinstance(got, int)
+                        else bool(mx.array_equal(got, ref).item())), where
+            for got, ref in zip(logits, once[kept][1]):
+                assert bool(mx.array_equal(got, ref).item()), where
 
 
 @pytest.mark.parametrize("accepted", [0, 3, 6])
@@ -464,10 +606,28 @@ def test_a_neox_target_attends_as_the_file_s_interleaved_order():
     assert float(mx.abs(out[True] - out[False]).max()) < 1e-4
 
 
-@pytest.mark.parametrize("head", [True, False])
-def test_the_loader_builds_binds_and_drafts_from_a_gguf(tmp_path, head):
+def _write_gguf(path, args, arrays):
     import gguf
 
+    w = gguf.GGUFWriter(str(path), "hy_v4_dfly2")
+    pre = "hy_v4_dfly2."
+    w.add_uint32(pre + "block_count", len(READS))
+    w.add_uint32(pre + "embedding_length", args.hidden_size)
+    w.add_uint32(pre + "mask_token_id", MASK)
+    w.add_uint32(pre + "block_size", BLOCK)
+    w.add_uint32(pre + "target_index_top_k", args.index_topk)
+    w.add_array(pre + "target_kv_layers", list(READS))
+    w.add_array(pre + "target_index_layers", list(READS))
+    for name, arr in arrays.items():
+        w.add_tensor(name, np.array(arr))
+    w.write_header_to_file()
+    w.write_kv_data_to_file()
+    w.write_tensors_to_file()
+    w.close()
+
+
+@pytest.mark.parametrize("head", [True, False])
+def test_the_loader_builds_binds_and_drafts_from_a_gguf(tmp_path, head):
     from gmlx.spec.mtp_load import (
         _assistant_kind,
         _dflash2_row_floor,
@@ -479,22 +639,9 @@ def test_the_loader_builds_binds_and_drafts_from_a_gguf(tmp_path, head):
     args = lm.args
     config = _config(args)
     path = tmp_path / "Hy4-DFly2.gguf"
-    w = gguf.GGUFWriter(str(path), "hy_v4_dfly2")
-    pre = "hy_v4_dfly2."
-    w.add_uint32(pre + "block_count", len(READS))
-    w.add_uint32(pre + "embedding_length", args.hidden_size)
-    w.add_uint32(pre + "mask_token_id", MASK)
-    w.add_uint32(pre + "block_size", BLOCK)
-    w.add_uint32(pre + "target_index_top_k", args.index_topk)
-    w.add_array(pre + "target_kv_layers", list(READS))
-    w.add_array(pre + "target_index_layers", list(READS))
-    for name, arr in _file_arrays(args, config).items():
-        if head or "confidence_head" not in name:
-            w.add_tensor(name, np.array(arr))
-    w.write_header_to_file()
-    w.write_kv_data_to_file()
-    w.write_tensors_to_file()
-    w.close()
+    arrays = _file_arrays(args, config)
+    _write_gguf(path, args, {k: v for k, v in arrays.items()
+                             if head or "confidence_head" not in k})
 
     target = _target(lm)
     text_config = {"model_type": "hy_v4", **{
@@ -522,3 +669,38 @@ def test_the_loader_builds_binds_and_drafts_from_a_gguf(tmp_path, head):
     toks = drafter.draft_block(3, mx.zeros((1, args.hidden_size)), None,
                                BLOCK, None, greedy=True, defer_cut=True)
     assert toks.shape == (1, BLOCK - 1) and drafter.row_cut_pending
+
+
+def test_the_loader_refuses_a_file_that_does_not_fill_the_drafter(tmp_path):
+    # A missing tensor would load as the drafter's random init and a
+    # misshapen one as whatever the load made of it; either drafts tokens
+    # the target rejects, with nothing said.
+    from gmlx.spec.mtp_load import _load_assistant_drafter
+
+    lm = _lm()
+    args = lm.args
+    arrays = _file_arrays(args, _config(args))
+    del arrays["model.dfly_layers.hidden_correction.up_proj.weight"]
+    gate = "model.dfly_layers.0.self_attn.linear_gate.weight"
+    arrays[gate] = mx.concatenate([arrays[gate], arrays[gate][:1]])
+    path = tmp_path / "Hy4-DFly2.gguf"
+    _write_gguf(path, args, arrays)
+    text_config = {"model_type": "hy_v4", **{
+        k: getattr(args, k) for k in args.__dataclass_fields__}}
+    with pytest.raises(ValueError) as err:
+        _load_assistant_drafter(str(path), _target(lm), text_config,
+                                zero_copy=False, log=lambda *a, **k: None)
+    msg = str(err.value)
+    assert "missing correction.up_proj.weight" in msg
+    assert f"misshapen {gate}" in msg
+
+
+def test_a_kv_b_of_other_mla_lengths_names_the_shapes():
+    args = _args()
+    arrays = _file_arrays(args, _config(args))
+    name = "model.dfly_layers.1.self_attn.kv_b_proj.weight"
+    arrays[name] = arrays[name][:-args.num_attention_heads]
+    with pytest.raises(ValueError, match=r"kv_b_proj\.weight is .* the "
+                       r"target's MLA takes"):
+        remap_dfly2_arrays(arrays, {}, args=args, n_layers=len(READS),
+                           split_rope=False)

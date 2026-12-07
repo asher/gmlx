@@ -23,7 +23,13 @@ when the row ids are ready, so a decode loop builds its next step while
 the GPU runs. ``GMLX_TABLE_LAZY=0`` keeps the host read.
 
 An MXFP8 table is read the same way at any size when mlx-kquant has no
-mxfp8 codec to hold it as an array, and an F8_E4M3 table always is.
+mxfp8 codec to hold it as an array, and an F8_E4M3 table is unless the
+load holds it in memory: on an arch that holds its tables when they fit,
+or for a model set to ``tables: memory`` (``table_stream.holds_tables``),
+a load whose whole fits the budget reads the table's bytes once into one
+array, and the rows a step needs are a gather on the GPU, decoded as a
+row read from the file is (``load_table_sources``,
+``install_deferred_tables``).
 
 ``GMLX_TABLE_MAX_BUFFER`` overrides the ceiling (bytes), for tests.
 ``GMLX_TABLE_PREAD_WORKERS`` sets the reader thread count.
@@ -31,6 +37,7 @@ mxfp8 codec to hold it as an array, and an F8_E4M3 table always is.
 from __future__ import annotations
 
 import fcntl
+import mmap
 import os
 import threading
 import time
@@ -87,6 +94,10 @@ class TableSource:
     gather_seconds: float = field(default=0.0, repr=False)
     # Rows a call took from the read started a chunk ahead of it.
     ahead_rows: int = field(default=0, repr=False)
+    # The load holds the table in memory as these bytes instead.
+    in_ram: bool = False
+    # The load would hold it, but no check of the live memory ran first.
+    unchecked: bool = False
 
     @property
     def nbytes(self) -> int:
@@ -240,6 +251,19 @@ def _table_sources(shards: list[str], arch: str | None,
     return out, held
 
 
+def _ram_candidate(arch: str | None, src: TableSource,
+                   cap: int | None, env=None) -> bool:
+    """Whether a load can hold ``src``, a table no kquant array holds, as
+    one array of its file bytes: an F8_E4M3 table (each byte one value,
+    decoded after the gather) under the device buffer ceiling, on an arch
+    that holds its tables when they fit or for a model set to
+    ``tables: memory`` (``table_stream.holds_tables``)."""
+    from .table_stream import holds_tables
+
+    return (holds_tables(arch, env) and src.codec == "f8_e4m3"
+            and (cap is None or src.nbytes <= cap))
+
+
 def no_array_holds(nbytes: int, type_name: str, cap: int | None) -> bool:
     """Whether no array can hold a table of ``nbytes`` in GGUF type
     ``type_name``: past the device ceiling ``cap``, or MXFP8 when
@@ -260,8 +284,8 @@ def oversize_tables(shards: list[str], arch: str | None,
 
 def deferred_tables(shards: list[str], arch: str | None,
                     cap: int | None = None, *, budget: int | None = None,
-                    latched: bool | None = None,
-                    env=None) -> dict[str, TableSource]:
+                    latched: bool | None = None, env=None,
+                    hold: bool = True) -> dict[str, TableSource]:
     """Streamable tables of ``arch`` in ``shards`` that a load reads from
     the file, as wire name -> source: the oversize ones, and, on an arch
     that reads its tables ahead (``table_stream.tables_read_ahead``), all
@@ -269,19 +293,27 @@ def deferred_tables(shards: list[str], arch: str | None,
     free now (``table_stream.unflagged_tables_stream``), so that the
     model loads with its experts resident. Under a stream flag
     (``latched``, read from the latch when None) the install's ladder
-    streams the tables instead. ``budget`` defaults to the device stream
-    budget. A function of the files, the build and the budget: the wire
-    load calls it for the skip list, the model install for the
-    sources."""
+    streams the tables instead. ``hold`` False reads from the file the
+    tables a load would hold as their bytes (``ram_tables``): a load no
+    check before it cleared for the hold. ``budget`` defaults to the
+    device stream budget. A function of the files, the build and the
+    budget: the wire load calls it for the skip list, the model install
+    for the sources."""
     from .table_stream import latched as table_latch
     from .table_stream import tables_read_ahead, unflagged_tables_stream
 
+    if cap is None:
+        cap = max_buffer_bytes()
     sources, held = _table_sources(shards, arch, cap)
     if not sources:
         return {}
     if latched is None:
         latched = table_latch()
-    if (not latched and len(held) < len(sources)
+    # The tables the load may hold as their bytes, when nothing reads them
+    # from the file: a stream flag leaves them to the file, as before.
+    ram = (set() if latched or not hold else
+           {n for n in held if _ram_candidate(arch, sources[n], cap, env)})
+    if (not latched and len(held) - len(ram) < len(sources)
             and tables_read_ahead(arch)):
         if budget is None:
             from gmlx.device import stream_budget_bytes
@@ -292,9 +324,58 @@ def deferred_tables(shards: list[str], arch: str | None,
         text = text_tensor_bytes(shards[0]) if shards else None
         tbytes = sum(s.nbytes for s in sources.values())
         if text and unflagged_tables_stream(shards[0], text, tbytes, budget,
-                                            env):
+                                            env, arch):
             return sources
-    return {n: s for n, s in sources.items() if n in held}
+        if budget is None or not text or text > budget:
+            # A load over the budget whole reads them from the file.
+            ram = set()
+    return {n: s for n, s in sources.items() if n in held and n not in ram}
+
+
+def ram_tables(shards: list[str], arch: str | None, cap: int | None = None,
+               *, budget: int | None = None, latched: bool | None = None,
+               env=None, hold: bool = True) -> dict[str, TableSource]:
+    """Streamable tables of ``arch`` in ``shards`` that a load holds in
+    memory as their file bytes, as wire name -> source: the F8_E4M3
+    tables of an arch that holds its tables when they fit, or of a model
+    set to ``tables: memory``, which no kquant array holds and
+    ``deferred_tables`` leaves out. Arguments as ``deferred_tables``."""
+    if cap is None:
+        cap = max_buffer_bytes()
+    sources, held = _table_sources(shards, arch, cap)
+    if not held or not hold:
+        return {}
+    deferred = deferred_tables(shards, arch, cap, budget=budget,
+                               latched=latched, env=env)
+    return {n: s for n, s in sources.items()
+            if n in held and n not in deferred}
+
+
+def load_table_sources(shards: list[str], arch: str | None,
+                       cap: int | None = None, *, env=None,
+                       latched: bool | None = None, hold: bool | None = None
+                       ) -> dict[str, TableSource]:
+    """The tables the wire load of ``shards`` skips, as wire name ->
+    source: those it reads from the file (``deferred_tables``) and those
+    it holds as their bytes (``ram_tables``, flagged ``in_ram``). The
+    model install takes both (``install_deferred_tables``). It holds one
+    only when the check before the load judged the live memory and
+    passed with it (``table_stream.allow_table_hold``, read when ``hold``
+    is None); without that check the table is read from the file."""
+    from .table_stream import table_hold_allowed
+
+    if hold is None:
+        hold = bool(shards) and table_hold_allowed(shards[0])
+    kw = dict(env=env, latched=latched, hold=hold)
+    out = dict(deferred_tables(shards, arch, cap, **kw))
+    for name, src in ram_tables(shards, arch, cap, **kw).items():
+        src.in_ram = True
+        out[name] = src
+    if not hold:
+        for name in ram_tables(shards, arch, cap, env=env, latched=latched):
+            if name in out:
+                out[name].unchecked = True
+    return out
 
 
 def oversize_names(path: str, cap: int | None = None) -> list[str]:
@@ -588,22 +669,203 @@ def gather_stats(model) -> dict:
     return out
 
 
+# Reader threads and the read size of a table held in memory.
+_HOLD_READERS = 16
+_HOLD_CHUNK = 256 << 20
+
+
+_UNFILLED: list = []
+
+
+def _unfilled(rows: int, width: int) -> mx.array:
+    """A uint8 [rows, width] array whose bytes nothing writes first, for
+    reads that fill it. On the GPU a kernel that writes nothing allocates
+    it; zeros would write the whole table once more before the reads."""
+    if mx.default_device() != mx.gpu or not mx.metal.is_available():
+        return mx.zeros((rows, width), dtype=mx.uint8)
+    if not _UNFILLED:
+        _UNFILLED.append(mx.fast.metal_kernel(
+            name="gmlx_table_unfilled", input_names=[],
+            output_names=["out"], source=""))
+    (out,) = _UNFILLED[0](inputs=[], grid=(1, 1, 1), threadgroup=(1, 1, 1),
+                          output_shapes=[(rows, width)],
+                          output_dtypes=[mx.uint8], init_value=None)
+    return out
+
+
+def _read_in_ram(src: TableSource) -> mx.array:
+    """``src``'s bytes as one uint8 array [rows, row_bytes], read by
+    parallel F_NOCACHE preads straight into the array's buffer. A few
+    spare rows ahead of the table put it at its file page phase when a
+    whole row count can, so the reads take the kernel's direct path and
+    none goes through the page cache. The buffer is rows by row_bytes
+    because an MLX dimension stops at 2**31 and a table can pass that."""
+    from concurrent.futures import ThreadPoolExecutor
+    from math import gcd
+
+    from .feeder_common import read_range_aligned
+
+    page, rb = mmap.PAGESIZE, src.row_bytes
+    spare = page // gcd(rb, page)
+    cap = max_buffer_bytes()
+    if cap is not None and src.nbytes + spare * rb > cap:
+        spare = 0
+    buf = _unfilled(src.rows + spare, rb)
+    mx.eval(buf)
+    host = np.array(buf, copy=False).reshape(-1)
+    base = host.ctypes.data
+    lead = next((k for k in range(spare)
+                 if (base + k * rb - src.offset) % page == 0), 0)
+    view = memoryview(host[lead * rb:lead * rb + src.nbytes])
+    fd = os.open(src.path, os.O_RDONLY)
+    try:
+        if hasattr(fcntl, "F_NOCACHE"):
+            fcntl.fcntl(fd, fcntl.F_NOCACHE, 1)
+        size = os.fstat(fd).st_size
+
+        def fill(lo: int) -> None:
+            hi = min(lo + _HOLD_CHUNK, src.nbytes)
+            read_range_aligned(fd, view[lo:hi], src.offset + lo, size)
+
+        with ThreadPoolExecutor(_HOLD_READERS,
+                                thread_name_prefix="gmlx-table-hold") as ex:
+            list(ex.map(fill, range(0, src.nbytes, _HOLD_CHUNK)))
+    finally:
+        os.close(fd)
+    weight = buf[lead:lead + src.rows]
+    mx.eval(weight)
+    return weight
+
+
+_IN_RAM_CACHE: dict[type, type] = {}
+
+
+def _in_ram_class(cls):
+    """Per-instance ``__class__`` swap target for a table held as its
+    file bytes: the gather indexes ``weight`` (uint8 rows) on the GPU and
+    decodes the rows as a read from the file does."""
+    sub = _IN_RAM_CACHE.get(cls)
+    if sub is not None:
+        return sub
+
+    class _TableInRam(cls):
+        _kq_table_in_ram = True
+
+        def __call__(self, x):
+            return _decode_rows(self.weight[x], self._kq_table_rows)
+
+        def as_linear(self, x):
+            raise RuntimeError(
+                "as_linear on a table held as its file bytes; such a table "
+                "cannot back a tied lm_head")
+
+        def _extra_repr(self):
+            src = self._kq_table_rows
+            return (f"{src.rows}, {src.codec} rows of {src.row_bytes} B "
+                    "held in memory")
+
+    _TableInRam.__name__ = cls.__name__ + "_TableInRam"
+    _IN_RAM_CACHE[cls] = _TableInRam
+    return _TableInRam
+
+
+def held_table_params(model) -> set[str]:
+    """Parameter names of the tables ``install_deferred_tables`` holds in
+    memory: their bytes came from the file, so no tensor of the load
+    fills them."""
+    return {f"{name}.weight" for name, mod in model.named_modules()
+            if getattr(mod, "_kq_table_in_ram", False)}
+
+
+def drop_held_tables(model) -> int:
+    """Read every table ``install_deferred_tables`` holds in memory from
+    the file instead, and free its bytes: a load whose resident wire
+    stopped streams its experts, and the memory the wire found short
+    holds no table either. Returns the bytes dropped."""
+    from .table_stream import streamable_tables_for
+
+    dropped = 0
+    for _, mod in streamable_tables_for(model, include_in_ram=True):
+        if not getattr(mod, "_kq_table_in_ram", False):
+            continue
+        src = mod._kq_table_rows
+        base = type(mod).__bases__[0]
+        del mod["weight"]
+        src.in_ram = False
+        mod._kq_table_source = src
+        mod.__class__ = _pread_class(base)
+        weakref.finalize(mod, src.close, False)
+        dropped += src.nbytes
+    if dropped:
+        from .table_hold import released
+
+        released(model)
+        mx.clear_cache()
+    return dropped
+
+
+def install_lines(sources: dict[str, TableSource],
+                  attached: list[str], env=None) -> list[str]:
+    """The load's lines for the tables ``install_deferred_tables``
+    attached: those read from the file, and those held in memory. For a
+    model set to ``tables: memory`` that reads one from the file, a line
+    that says why."""
+    from .table_stream import stream_ple_env
+
+    lines = []
+    for in_ram, what in ((False, "read from the GGUF"),
+                         (True, "held in memory")):
+        names = [n for n in attached if sources[n].in_ram == in_ram]
+        if names:
+            gb = sum(sources[n].nbytes for n in names) / 1e9
+            lines.append(f"[install] {len(names)} table(s) {what}, "
+                         f"{gb:.1f} GB: {', '.join(names)}")
+    kept = [sources[n] for n in attached if not sources[n].in_ram]
+    if kept and stream_ple_env(env) == "memory":
+        lines.append("[install] tables: memory reads "
+                     f"{', '.join(n for n in attached if not sources[n].in_ram)}"
+                     f" from the file: {_why_from_file(kept)}")
+    return lines
+
+
+def _why_from_file(srcs: list[TableSource]) -> str:
+    """Why a load set to ``tables: memory`` reads ``srcs`` from the file."""
+    from .table_stream import latched
+
+    if latched():
+        return "a stream placement reads the tables from the file"
+    if any(s.unchecked for s in srcs):
+        return "no check of the live memory ran before this load"
+    cap = max_buffer_bytes()
+    if cap is not None and any(s.nbytes > cap for s in srcs):
+        return (f"past {cap / 1e9:.1f} GB, the largest buffer this Mac "
+                "holds")
+    if any(s.codec != "f8_e4m3" and no_array_holds(s.nbytes,
+                                                    s.codec.upper(), cap)
+           for s in srcs if s.codec):
+        return "this mlx-kquant holds no array of its codec"
+    return "the model does not fit in memory with it"
+
+
 def install_deferred_tables(model, sources: dict[str, TableSource]) -> list[str]:
     """Attach file sources to the tables the wire load skipped, and drop
-    their placeholder ``weight``. Returns the wire names installed this
-    call; a source with no module on ``model`` raises, because the table
-    would otherwise answer from an uninitialized array."""
+    their placeholder ``weight``, or, for a source the load holds in
+    memory (``in_ram``), read its bytes into ``weight`` and gather from
+    that. Returns the wire names installed this call; a source with no
+    module on ``model`` raises, because the table would otherwise answer
+    from an uninitialized array."""
     if not sources:
         return []
     from .table_stream import streamable_tables_for
 
     done: list[str] = []
     already: set[str] = set()
-    for tier, mod in streamable_tables_for(model):
+    for tier, mod in streamable_tables_for(model, include_in_ram=True):
         src = sources.get(tier.gguf_name)
         if src is None:
             continue
-        if getattr(mod, "_kq_table_source", None) is not None:
+        if (getattr(mod, "_kq_table_source", None) is not None
+                or getattr(mod, "_kq_table_in_ram", False)):
             already.add(tier.gguf_name)
             continue
         w = getattr(mod, "weight", None)
@@ -612,11 +874,21 @@ def install_deferred_tables(model, sources: dict[str, TableSource]) -> list[str]
             raise ValueError(
                 f"{tier.gguf_name}: model row width {w.shape[-1]} != file "
                 f"{want}")
+        rows = int(np.prod(w.shape[:-1])) if w is not None else src.rows
+        if rows != src.rows:
+            raise ValueError(
+                f"{tier.gguf_name}: model rows {rows} != file {src.rows}")
         _check_codec(tier.gguf_name, src)
         if src.codec is not None:
             from gmlx.load.dtypes import activation_dtype
 
             src.out_dtype = activation_dtype(getattr(model, "model_type", None))
+        if src.in_ram:
+            mod.weight = _read_in_ram(src)
+            mod._kq_table_rows = src
+            mod.__class__ = _in_ram_class(mod.__class__)
+            done.append(tier.gguf_name)
+            continue
         mod._kq_table_source = src
         if w is not None:
             del mod["weight"]
@@ -630,4 +902,14 @@ def install_deferred_tables(model, sources: dict[str, TableSource]) -> list[str]
         raise ValueError(
             f"{len(missed)} oversize tables have no module to attach to: "
             f"{missed}")
+    held = sum(sources[n].nbytes for n in done if sources[n].in_ram)
+    if held:
+        from .table_stream import stream_ple_env
+
+        # Held by the arch's rule, the bytes are reclaimable; a model set
+        # to ``tables: memory`` pins them.
+        if stream_ple_env() != "memory":
+            from .table_hold import hold
+
+            hold(model, held)
     return done

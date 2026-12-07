@@ -6,6 +6,84 @@ adhere to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ## [Unreleased]
 
+### Added
+
+- Hy4-flash drafts with its DFly2 drafter, from `--draft-gguf` or the
+  model's folder, which decodes code output about a third faster.
+- A model's `tables` key picks where its lookup tables live: `memory` holds
+  them when the model fits, `disk` reads them from the GGUF.
+
+### Changed
+
+- Hy4-flash decodes concurrent requests in one batch, including requests with
+  images, where two concurrent requests both failed.
+- DeepSeek-V4, DeepSeek-V4.1 and GLM-5.3-Flash prompts already in the disk
+  prompt cache (`APC_DISK_PATH`) miss once after the upgrade.
+- Hy4-flash prefills long prompts 20 to 38% faster and decodes 3% faster: it
+  holds its engram table in memory until another model or cache needs room.
+- Hy4-flash decodes about 7% faster with its DFly2 drafter and Hy4 3 to 4%
+  faster: a verify built while the GPU waits now runs as it is built.
+- Long prompts prefill faster with speculative decoding on a DFlash, DFly2
+  or gemma-4 assistant drafter.
+- Flint decodes a batched request or a prompt cache hit about 1% faster: its
+  sliding-window layers no longer move row positions on the GPU.
+- Hy4-flash decodes 1 to 4% faster with its DFly2 drafter: a verify after a
+  cut round waits for the draft's cut instead of guessing it and rebuilding.
+- A chat that comes back after several others still hits the prompt cache:
+  it keeps 16 whole-prompt copies (8 with `disk.path`), where it kept 4.
+- Hy4-flash decodes slightly faster: a decode step runs its query and key
+  projections in one dispatch.
+- Long prompts on MoE models with q4_k or q6_k experts prefill faster
+  (Hy4-flash by about 3.5%, gemma-4-26B-A4B UD-Q4_K_XL by about 1%).
+- Hy4-flash decodes slightly faster with its DFly2 drafter: while a round
+  waits for the draft, the verify's first layer is built for each width.
+- Requires mlx-kquant 0.5.20.
+
+### Fixed
+
+- Hy4-flash and GLM-5.3-Flash replies on long prompts after a prompt cache hit
+  now match the same request without the cache.
+- Hy4-flash reuses its prompt cache on a repeated prompt or a later chat turn
+  served alone; it prefilled the whole prompt again.
+- A prompt cache hit whose caches cannot join a batch is counted
+  (`hits_dropped` in `/v1/cache/stats`) and logged, not dropped silently.
+- DeepSeek-V4.1 replies decoded beside another request now match the same
+  request alone.
+- DeepSeek-V4 requests decoded beside another request now pick the experts
+  they pick alone.
+- Qwen2-MoE, Qwen3-Next, Qwen3.5, Qwen3.6 MoE and Qwen3.8-Flash-Next rows
+  in a decode batch of 2 to 64 now pick the experts they pick alone.
+- Qwen3.8-Flash-Next prefill forwards of 17 to 64 tokens now route their
+  experts at float32, as decode does.
+- Nemotron-H, K2 Horizon, Flint and Beam requests decoded beside another
+  request now route their experts as they do alone.
+- K2 Horizon and Flint models that pick more than 16 experts a token no
+  longer fail at the first decoded token.
+- A Flint request on a cached prefix, or left alone in a batch, decodes past
+  1024 tokens of context as it does in-process.
+- Ripple and DeepSeek-V4 requests served that way now decode their
+  sliding-window layers as they do in-process.
+- A gemma-4 request left decoding alone when the requests beside it finish
+  now decodes its global layers on the mlx-kquant kernels, not stock SDPA.
+- GLM-5.3-Flash replies past its indexer width decoded beside another request
+  now match the same request alone, with no dense attention warning.
+- DeepSeek-V3.2 and GLM-DSA with `GMLX_DSV32_SPARSE=1` no longer fail when a
+  second request joins the decode.
+- Hy4 no longer fails when a second request decodes beside one past 2048
+  tokens.
+- Hy4, MiniMax-M3 and `qwen4exp` no longer fail when requests that arrive
+  together are served with `GMLX_DECODE_BATCH` above 8.
+- Hy4, Hy4-flash, MiniMax-M3 and Granite Switch prompts are now saved to the
+  disk prompt cache (`APC_DISK_PATH`), where every save failed with a warning.
+- Hy4 and Hy4-flash files whose FFN runs in float32 under 16-bit streams no
+  longer give garbled output.
+- A server no longer crashes (SIGSEGV) after a clean shutdown, which Hy4-flash
+  with its DFly2 drafter did on about one stop in three.
+- `gmlx serve stop` no longer drops the prompt cache blocks queued for disk,
+  unless an open request holds the server past the stop's 15 s.
+- A server no longer hangs on a model that reads its lookup table from the
+  GGUF after a reload, or beside another such model.
+
 ## [0.5.12] - 2026-12-06
 
 ### Changed
