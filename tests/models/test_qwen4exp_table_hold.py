@@ -265,6 +265,9 @@ def test_a_busy_qwen4_drops_its_table_between_two_steps(
         while len(steps) < ASKED_AT and time.monotonic() < until:
             time.sleep(0.005)
         assert th.reclaimable_bytes() == held
+        # A load that cannot hold it reads it from the file: it gives way
+        # before any other table, and before the memory settles.
+        assert th.reclaimable_bytes(early=True) == held
         # From this thread, as a load or a cache asks: it waits for the
         # worker's drop at its next step boundary.
         assert th.reclaim_held_tables(1) == held

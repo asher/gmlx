@@ -26,9 +26,12 @@ GB = 1024**3
 
 class _Worker:
     """A generation worker that loaded a model holding ``nbytes`` of
-    tables, stepping it until stopped. A drop is recorded, not run."""
+    tables, stepping it until stopped. A drop is recorded, not run.
+    ``early``: a table a load that cannot hold it reads from the file, as
+    Qwen4's per-layer table (``table_hold.hold``); otherwise one that any
+    load holds, as Hy4-flash's engram table."""
 
-    def __init__(self, monkeypatch, nbytes, events=None):
+    def __init__(self, monkeypatch, nbytes, events=None, early=False):
         self.model = type("Model", (), {})()
         self.drops: list = []
         events = [] if events is None else events
@@ -42,10 +45,11 @@ class _Worker:
             th.released(model)
             return nbytes
 
+        self.drop = drop
         monkeypatch.setattr(tpr, "drop_held_tables", drop)
 
         def run():
-            th.hold(self.model, nbytes)
+            th.hold(self.model, nbytes, early=early)
             loaded.set()
             while not self._stop.is_set():
                 th.at_step_boundary()
@@ -55,10 +59,11 @@ class _Worker:
         self.thread = threading.Thread(target=run, daemon=True)
         self.thread.start()
         assert loaded.wait(5)
+        h = th._HOLDERS[id(self.model)]
         until = time.monotonic() + 5
-        while not th.reclaimable_bytes() and time.monotonic() < until:
+        while not h.steps and time.monotonic() < until:
             time.sleep(0.002)
-        assert th.reclaimable_bytes() == nbytes
+        assert h.steps
 
     def stop(self):
         """The model is unloaded."""
@@ -149,8 +154,8 @@ def test_a_load_the_table_alone_cannot_make_room_for_evicts_after_it(
     pool.release(pool.acquire(HY, None, "auto"))
     hy = _Worker(monkeypatch, TABLE, events)
     ask = th.reclaim_held_tables
-    monkeypatch.setattr(th, "reclaim_held_tables", lambda need, wait=True: (
-        events.append("ask"), ask(need, wait))[1])
+    monkeypatch.setattr(th, "reclaim_held_tables", lambda need, wait=True,
+                        **k: (events.append("ask"), ask(need, wait, **k))[1])
     try:
         pool.release(pool.acquire(OTHER, None, "auto"))
         assert events.index("ask") < events.index("evict") and torn == [HY]
@@ -336,10 +341,11 @@ def test_a_load_into_the_held_table_s_room_drops_it_first(monkeypatch):
 
 def test_a_load_the_kernel_gate_defers_drops_the_table_and_is_judged_again(
         monkeypatch):
-    # The memory not wired holds the table: the kernel gate passes once
-    # it is dropped. Beside the table it judges the memory as it is,
-    # without the wait for memory still being freed, so the drop comes
-    # first; the gate after the drop waits as on main.
+    # The memory not wired holds Qwen4's table, which a load that cannot
+    # hold it reads from the file: the kernel gate passes once it is
+    # dropped. Beside the table it judges the memory as it is, without
+    # the wait for memory still being freed, so the drop comes first; the
+    # gate after the drop waits as on main.
     calls = []
 
     def kernel(*a, quiet=False, settle=True, **k):
@@ -348,7 +354,7 @@ def test_a_load_the_kernel_gate_defers_drops_the_table_and_is_judged_again(
             raise cap.LoadDeferred("short")
 
     _gate(monkeypatch, 150, kernel)
-    hy = _Worker(monkeypatch, TABLE)
+    hy = _Worker(monkeypatch, TABLE, early=True)
     try:
         cap.preload_gate(40 * GB, "small")
         assert len(hy.drops) == 1
@@ -363,7 +369,7 @@ def test_a_load_the_kernel_gate_defers_drops_the_table_and_is_judged_again(
 
 def test_a_load_beside_a_held_table_drops_it_before_the_memory_settles(
         monkeypatch):
-    # The real kernel gate, the table wired: the memory not wired is
+    # The real kernel gate, Qwen4's table wired: the memory not wired is
     # short of the load until the drop, and would not rise without it.
     # The drop comes first, and the gate after it passes at once.
     import gmlx.serve.governor as gov
@@ -377,11 +383,129 @@ def test_a_load_beside_a_held_table_drops_it_before_the_memory_settles(
     monkeypatch.setattr(kvm, "unwired_bytes",
                         lambda: (60 + 63 * (not th.reclaimable_bytes())) * GB)
     _gate(monkeypatch, 150, cap._kernel_gate)
-    hy = _Worker(monkeypatch, TABLE)
+    hy = _Worker(monkeypatch, TABLE, early=True)
     try:
         cap.preload_gate(80 * GB, "large")
         assert len(hy.drops) == 1 and settles == []
     finally:
+        hy.stop()
+
+
+def _rising_unwired(monkeypatch, gb):
+    """The real kernel gate with a 4 GB floor, on memory not wired that
+    ``gb()`` gives a sample, and samples 10 ms apart. Returns the
+    ``settle`` of each judgment."""
+    import gmlx.serve.governor as gov
+    import gmlx.serve.kernel_vm as kvm
+
+    monkeypatch.setattr(cap, "_SETTLE_STEP_S", 0.01)
+    monkeypatch.setattr(gov, "armed_kernel_floor_bytes", lambda: 4 * GB)
+    monkeypatch.setattr(kvm, "unwired_bytes", lambda: gb() * GB)
+    settles: list = []
+    real = cap._kernel_gate
+
+    def kernel(*a, settle=True, **k):
+        settles.append(settle)
+        return real(*a, settle=settle, **k)
+
+    _gate(monkeypatch, 150, kernel)
+    return settles
+
+
+def test_a_load_beside_hy4_flash_s_table_waits_for_the_memory_as_main(
+        monkeypatch):
+    # A model torn down a moment ago unwires 20 GB a sample, whatever
+    # Hy4-flash's held table does. Any load holds that table, so it
+    # follows main: the gate waits for the memory to settle, finds the
+    # room, and the table stays.
+    import itertools
+
+    rise = itertools.count()
+    settles = _rising_unwired(monkeypatch, lambda: 60 + 20 * next(rise))
+    hy = _Worker(monkeypatch, TABLE)
+    try:
+        cap.preload_gate(80 * GB, "large")
+        assert settles == [True]
+        assert hy.drops == [] and th.reclaimable_bytes() == TABLE
+    finally:
+        hy.stop()
+
+
+def test_a_load_short_by_qwen4_s_table_beside_hy4_flash_s_drops_only_it(
+        monkeypatch):
+    # Qwen4's 20 GB table and Hy4-flash's 63 GB table are wired. The
+    # memory not wired is short of an 80 GB load by Qwen4's table alone:
+    # it drops before the memory settles, and Hy4-flash keeps its table.
+    hy = _Worker(monkeypatch, TABLE)
+    q4 = _Worker(monkeypatch, 20 * GB, early=True)
+    monkeypatch.setattr(tpr, "drop_held_tables", lambda m: (
+        q4 if m is q4.model else hy).drop(m))
+    _rising_unwired(monkeypatch, lambda: (
+        64 + 20 * (not th.reclaimable_bytes(early=True))
+        + 63 * (not th.reclaimable_bytes(early=False))))
+    try:
+        cap.preload_gate(80 * GB, "large")
+        assert len(q4.drops) == 1 and hy.drops == []
+        assert th.reclaimable_bytes() == TABLE
+    finally:
+        q4.stop()
+        hy.stop()
+
+
+def test_a_build_beside_hy4_flash_s_table_is_judged_settled_as_main(
+        monkeypatch):
+    # The memory not wired is short until it settles: the check before
+    # the load waits for it, as on main, finds the room, and Hy4-flash
+    # keeps its table.
+    from types import SimpleNamespace
+
+    pool, torn, _ = _pool(monkeypatch, 256, {HY: 163, OTHER: 50})
+    pool.release(pool.acquire(HY, None, "auto"))
+    hy = _Worker(monkeypatch, TABLE)
+    checks = []
+
+    def keep_check(path, env=None, build_spec=None, settle=True):
+        checks.append(settle)
+        check = SimpleNamespace(fits=settle, table_bytes=0, mtp_off=False,
+                                reason="short")
+        return check, SimpleNamespace(bytes=0), 0
+
+    monkeypatch.setattr(pool, "_keep_check", keep_check)
+    try:
+        pool.release(pool.acquire(OTHER, None, "auto"))
+        assert checks == [True] and hy.drops == [] and torn == []
+    finally:
+        hy.stop()
+
+
+def test_a_build_short_by_qwen4_s_table_beside_hy4_flash_s_drops_only_it(
+        monkeypatch):
+    # The check before the load is short while Qwen4's 20 GB table is
+    # held, and fits once it is dropped: it drops before the memory
+    # settles, and Hy4-flash keeps its table.
+    from types import SimpleNamespace
+
+    pool, torn, _ = _pool(monkeypatch, 256, {HY: 163, OTHER: 50})
+    pool.release(pool.acquire(HY, None, "auto"))
+    hy = _Worker(monkeypatch, TABLE)
+    q4 = _Worker(monkeypatch, 20 * GB, early=True)
+    monkeypatch.setattr(tpr, "drop_held_tables", lambda m: (
+        q4 if m is q4.model else hy).drop(m))
+    checks = []
+
+    def keep_check(path, env=None, build_spec=None, settle=True):
+        checks.append(settle)
+        check = SimpleNamespace(fits=not th.reclaimable_bytes(early=True),
+                                table_bytes=0, mtp_off=False, reason="short")
+        return check, SimpleNamespace(bytes=0), 0
+
+    monkeypatch.setattr(pool, "_keep_check", keep_check)
+    try:
+        pool.release(pool.acquire(OTHER, None, "auto"))
+        assert checks == [False, True]
+        assert len(q4.drops) == 1 and hy.drops == [] and torn == []
+    finally:
+        q4.stop()
         hy.stop()
 
 
@@ -495,7 +619,7 @@ def test_a_join_short_of_room_drops_the_held_table_before_the_cache_evicts(
 @pytest.mark.parametrize("short", ["experts", "tables", "drafter"])
 def test_a_build_short_of_memory_drops_the_held_table_and_is_judged_again(
         monkeypatch, short):
-    # The check before the load reads the memory not wired, which the
+    # The check before the load reads the memory not wired, which Qwen4's
     # held table takes: where it would stream the experts or the tables,
     # or leave the drafter out, the table is dropped and the check made
     # again. The pool's budget holds both with the table.
@@ -503,7 +627,7 @@ def test_a_build_short_of_memory_drops_the_held_table_and_is_judged_again(
 
     pool, torn, _ = _pool(monkeypatch, 256, {HY: 163, OTHER: 50})
     pool.release(pool.acquire(HY, None, "auto"))
-    hy = _Worker(monkeypatch, TABLE)
+    hy = _Worker(monkeypatch, TABLE, early=True)
     checks = []
 
     def keep_check(path, env=None, build_spec=None, settle=True):
@@ -530,10 +654,12 @@ def test_a_build_short_of_memory_drops_the_held_table_and_is_judged_again(
         hy.stop()
 
 
-def _owing_holder(monkeypatch, nbytes, drops):
-    """A worker that holds ``nbytes`` and steps once, then reaches its next
-    step boundary only once ``go`` is set, as one inside a prefill chunk.
-    Each drop it runs is recorded and frees ``nbytes``."""
+def _owing_holder(monkeypatch, nbytes, drops, early=True):
+    """A worker that holds ``nbytes`` of a table, by default one a load
+    that cannot hold it reads from the file (``early``), and steps once,
+    then reaches its next step boundary only once ``go`` is set, as one
+    inside a prefill chunk. Each drop it runs is recorded and frees
+    ``nbytes``."""
     model = type("Model", (), {})()
     ready, go, stop = threading.Event(), threading.Event(), threading.Event()
 
@@ -545,7 +671,7 @@ def _owing_holder(monkeypatch, nbytes, drops):
     monkeypatch.setattr(tpr, "drop_held_tables", drop)
 
     def run():
-        th.hold(model, nbytes)
+        th.hold(model, nbytes, early=early)
         th.at_step_boundary()
         ready.set()
         go.wait(10)
@@ -652,6 +778,27 @@ def test_a_build_short_beside_the_drop_the_pool_did_not_wait_for_waits(
         t.join(5)
 
 
+def test_a_pool_load_waits_for_hy4_flash_s_drop_as_main(monkeypatch):
+    # Hy4-flash's worker is inside a prefill chunk. Any load holds its
+    # table, so the pool's ask follows main: the load waits for the drop
+    # at the worker's next boundary, then builds into its room.
+    pool, torn, _ = _pool(monkeypatch, 256, {HY: 163, OTHER: 100})
+    pool.release(pool.acquire(HY, None, "auto"))
+    drops: list = []
+    go, stop, t = _owing_holder(monkeypatch, TABLE, drops, early=False)
+    try:
+        threading.Timer(0.3, go.set).start()
+        t0 = time.monotonic()
+        pool.release(pool.acquire(OTHER, None, "auto"))
+        assert time.monotonic() - t0 >= 0.25
+        assert len(drops) == 1 and th.dropping() == 0
+        assert _resident(pool) == {HY, OTHER} and torn == []
+    finally:
+        go.set()
+        stop.set()
+        t.join(5)
+
+
 def test_a_build_repriced_up_drops_the_held_table_before_it_evicts(
         monkeypatch):
     # The install streamed less than its 50 GB price: at 120 GB beside
@@ -666,8 +813,8 @@ def test_a_build_repriced_up_drops_the_held_table_before_it_evicts(
                         lambda incoming, **k: events.append("evict"))
     monkeypatch.setattr(pool, "_teardown_all", lambda torn, released: None)
     ask = th.reclaim_held_tables
-    monkeypatch.setattr(th, "reclaim_held_tables", lambda need, wait=True: (
-        events.append("ask"), ask(need, wait))[1])
+    monkeypatch.setattr(th, "reclaim_held_tables", lambda need, wait=True,
+                        **k: (events.append("ask"), ask(need, wait, **k))[1])
     pool._building = 50 * GB
     try:
         pool._fit_repriced(SimpleNamespace(footprint=120 * GB), OTHER, [])
@@ -812,14 +959,15 @@ def test_the_throttle_limit_follows_a_held_table_s_drop(request, monkeypatch):
         hy.stop()
 
 
-def _holding_thread(nbytes, exit_hook=True):
+def _holding_thread(nbytes, exit_hook=True, early=False):
     """A worker that holds ``nbytes``, steps once and blocks until
-    ``stop``; it then ends, through the serve worker's exit hook."""
+    ``stop``; it then ends, through the serve worker's exit hook.
+    ``early`` as in ``_Worker``."""
     model = type("Model", (), {})()
     ready, stop = threading.Event(), threading.Event()
 
     def run():
-        th.hold(model, nbytes)
+        th.hold(model, nbytes, early=early)
         th.at_step_boundary()
         ready.set()
         stop.wait(10)
@@ -959,6 +1107,98 @@ def test_a_drop_that_raises_keeps_the_worker_going(monkeypatch, caplog):
         assert hy.thread.is_alive() and hy.steps > steps
     finally:
         hy.stop()
+
+
+class _Made:
+    """What a drop's prep made: its threads, fd and maps, until closed."""
+
+    def __init__(self):
+        self.closed = False
+
+    def close(self):
+        self.closed = True
+
+
+def test_a_prep_that_ends_as_its_holder_leaves_is_closed(monkeypatch):
+    # The drop's prep is still making the maps when the holder's worker
+    # ends. Its holder leaves while the prep stores what it made: the
+    # prep finds the holder gone, or the leave finds the prep's work, and
+    # either closes it.
+    made = _Made()
+    release = threading.Event()
+    monkeypatch.setattr(tpr, "prepare_drop",
+                        lambda m: (release.wait(5), made)[1])
+    model, t, stop = _holding_thread(TABLE)
+    (h,) = th._HOLDERS.values()
+
+    class Leaving(threading.Event):
+        def set(self):
+            # The prep stores what it made while the holder leaves.
+            release.set()
+            h.prep[0].wait(0.5)
+            super().set()
+
+    h.done = Leaving()
+    try:
+        assert th.reclaim_held_tables(TABLE, wait=False) == 0
+        stop.set()
+        t.join(5)
+        assert h.done.is_set() and h.prep[0].wait(5)
+        assert made.closed
+    finally:
+        release.set()
+        stop.set()
+        t.join(5)
+
+
+def test_a_prep_thread_that_does_not_start_delays_no_drop(monkeypatch):
+    # The thread that makes the drop's maps cannot start: the ask goes
+    # on, and the worker's next boundary drops the table at once, making
+    # the maps itself.
+    start = threading.Thread.start
+
+    def failing(self):
+        if self.name == "gmlx-table-drop-prep":
+            raise RuntimeError("can't start new thread")
+        return start(self)
+
+    drops: list = []
+    go, stop, t = _owing_holder(monkeypatch, TABLE, drops)
+    monkeypatch.setattr(threading.Thread, "start", failing)
+    try:
+        assert th.reclaim_held_tables(TABLE, wait=False) == 0
+        t0 = time.monotonic()
+        go.set()
+        until = t0 + 5
+        while not drops and time.monotonic() < until:
+            time.sleep(0.002)
+        assert drops and time.monotonic() - t0 < 2.0
+    finally:
+        go.set()
+        stop.set()
+        t.join(5)
+
+
+def test_a_held_model_collected_inside_the_hold_lock_does_not_deadlock(
+        monkeypatch):
+    # A collection may run the hold's finalizer inside any section that
+    # holds its lock, as a request's record of its tokens does: it takes
+    # no lock, and the next call lets go of the holder.
+    monkeypatch.setattr(th, "_LOCK", threading.Lock())
+    box = [type("Model", (), {})()]
+    th.hold(box[0], TABLE)
+    (h,) = th._HOLDERS.values()
+
+    def collect():
+        with th._LOCK:
+            box.clear()
+
+    c = threading.Thread(target=collect, daemon=True)
+    c.start()
+    c.join(2)
+    assert not c.is_alive()
+    assert th.reclaimable_bytes() == 0
+    assert th._HOLDERS == {} and h.done.is_set() and h.freed
 
 
 def test_a_held_table_s_worker_says_once_that_it_gives_way(caplog):
@@ -1342,19 +1582,38 @@ def test_a_load_whose_table_drop_did_not_run_is_deferred(monkeypatch):
 
 
 def test_a_pool_load_does_not_wait_for_the_drop_it_asked_for(monkeypatch):
-    # The holder's worker is inside a long prefill, and its next step
+    # Qwen4's holder is inside a long prefill, and its next step
     # boundary, where the drop runs, is up to a chunk away. On main the
-    # load starts at once: the pool asks for the drop and goes on, and
-    # the build's memory checks wait for it only when they are short.
+    # table is read from the file and the load starts at once: the pool
+    # asks for the drop and goes on, and the build's memory checks wait
+    # for it only when they are short.
     pool, torn, _ = _pool(monkeypatch, 256, {HY: 163, OTHER: 100})
     pool.release(pool.acquire(HY, None, "auto"))
-    model, t, stop = _holding_thread(TABLE)
+    model, t, stop = _holding_thread(TABLE, early=True)
     try:
         t0 = time.monotonic()
         pool.release(pool.acquire(OTHER, None, "auto"))
         assert time.monotonic() - t0 < 2.0
         assert _resident(pool) == {HY, OTHER} and torn == []
         assert th.dropping() == TABLE and th.reclaimable_bytes() == 0
+    finally:
+        stop.set()
+        t.join(5)
+
+
+def test_a_pool_load_whose_hy4_flash_drop_did_not_run_is_deferred(
+        monkeypatch):
+    # Hy4-flash's worker does not reach its boundary while the load
+    # waits: the table stays in memory, and the load is deferred, as on
+    # main.
+    monkeypatch.setattr(th, "_WAIT_S", 0.3)
+    pool, torn, _ = _pool(monkeypatch, 256, {HY: 163, OTHER: 100})
+    pool.release(pool.acquire(HY, None, "auto"))
+    model, t, stop = _holding_thread(TABLE)
+    try:
+        with pytest.raises(cap.LoadDeferred, match="lookup table"):
+            pool.acquire(OTHER, None, "auto")
+        assert _resident(pool) == {HY} and torn == []
     finally:
         stop.set()
         t.join(5)
@@ -1369,10 +1628,10 @@ def test_a_pool_load_whose_table_drop_failed_is_deferred(monkeypatch):
     model, t, stop = _holding_thread(TABLE)
     ask = th.reclaim_held_tables
 
-    def failed(need, wait=True):
+    def failed(need, wait=True, **k):
         for h in list(th._HOLDERS.values()):
             th._leave(h, False)
-        return ask(need, wait)
+        return ask(need, wait, **k)
 
     monkeypatch.setattr(th, "reclaim_held_tables", failed)
     try:
@@ -1385,7 +1644,8 @@ def test_a_pool_load_whose_table_drop_failed_is_deferred(monkeypatch):
 
 
 def _failing_holder(monkeypatch, pool, path):
-    """``path``'s resident entry holding a 63 GB table on a worker that
+    """``path``'s resident entry holding a 63 GB table, one a load that
+    cannot hold it reads from the file (``early``), on a worker that
     steps once, then, at ``go``, reaches its next boundary, where the
     drop a reclaim asked for raises. Returns (model, go, stepped, stop,
     thread)."""
@@ -1402,7 +1662,7 @@ def _failing_holder(monkeypatch, pool, path):
     ready, go, stepped, stop = (threading.Event() for _ in range(4))
 
     def run():
-        th.hold(model, TABLE)
+        th.hold(model, TABLE, early=True)
         th.at_step_boundary()
         ready.set()
         go.wait(10)
@@ -1586,9 +1846,9 @@ def _dropped_before_the_ask(monkeypatch, hy):
     caller's ask."""
     ask = th.reclaim_held_tables
 
-    def racing(need, wait=True):
+    def racing(need, wait=True, **k):
         th.released(hy.model)
-        return ask(need, wait)
+        return ask(need, wait, **k)
 
     monkeypatch.setattr(th, "reclaim_held_tables", racing)
 
@@ -1676,6 +1936,22 @@ def test_a_reclaim_asks_past_a_table_another_reclaim_asked_for(monkeypatch):
         stop2.set()
         t1.join()
         t2.join()
+
+
+def test_a_reclaim_asks_for_qwen4_s_table_before_an_older_one():
+    # Hy4-flash's table is the older hold and Qwen4's the newer. A reclaim
+    # either covers, as the governor's or the prompt cache's, asks for
+    # Qwen4's, which a load that cannot hold it reads from the file.
+    hy, t1, stop1 = _holding_thread(TABLE)
+    q4, t2, stop2 = _holding_thread(20 * GB, early=True)
+    try:
+        assert th.reclaim_held_tables(10 * GB, wait=False) == 0
+        assert th._HOLDERS[id(q4)].asked and not th._HOLDERS[id(hy)].asked
+    finally:
+        stop1.set()
+        stop2.set()
+        t1.join(5)
+        t2.join(5)
 
 
 def test_a_join_counts_a_table_whose_first_step_falls_in_its_projection(
@@ -1864,10 +2140,11 @@ def test_the_prompt_cache_reads_free_ram_after_a_drop_another_reclaim_asked(
 @pytest.mark.parametrize("after_a_beat", [False, True])
 def test_a_load_s_table_drop_adds_no_keepalive_lapse(monkeypatch,
                                                      after_a_beat):
-    """The holder replies, and a second model's load comes at once, before
-    the residency keep-alive's first beat: on main its gate waits out no
-    lapse. Here the load has the held table dropped first, on the holder's
-    worker, and the drop runs past a beat's interval; the worker's next
+    """Qwen4 replies, and a second model's load comes at once, before the
+    residency keep-alive's first beat: on main, where Qwen4's table is
+    read from the file, its gate waits out no lapse. Here the load has the
+    held table dropped first, on the holder's worker, and the drop runs
+    past a beat's interval; the worker's next
     idle pass, as in the serve loop, comes before the gate. The gate waits
     out no lapse all the same. A load that comes after a beat waits out
     that beat's lapse, as on main, and no later."""
@@ -1901,7 +2178,7 @@ def test_a_load_s_table_drop_adds_no_keepalive_lapse(monkeypatch,
     monkeypatch.setattr(tpr, "drop_held_tables", drop)
 
     def worker():
-        th.hold(model, TABLE)
+        th.hold(model, TABLE, early=True)
         while not stop.is_set():
             # The serve loop: the request wait's idle pass, then the
             # step boundary.

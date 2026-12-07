@@ -740,11 +740,14 @@ class _PoolCore:
         """With no pool lock: drop the tables resident models hold in
         memory (``stream.table_hold``) that ``incoming`` more bytes need.
         The footprints leave them out, as room; they go before any model
-        is evicted for room. The load does not wait for a drop its ask
-        leaves to another worker's next step boundary, such as one a
-        prefill chunk holds up: the load reads its memory with the table
-        in it, and waits for the drop only when that memory is short
-        (``capacity.preload_gate``, ``_ChatBuild._keep_check``)."""
+        is evicted for room. Tables a load that cannot hold them reads
+        from the file (``table_hold.hold``, early) go first, and the load
+        does not wait for a drop its ask leaves to another worker's next
+        step boundary, such as one a prefill chunk holds up: the load
+        reads its memory with the table in it, and waits for the drop
+        only when that memory is short (``capacity.preload_gate``,
+        ``_ChatBuild._keep_check``). Any other table drops after them,
+        the load waiting for it."""
         from gmlx.stream.table_hold import Held, reclaim_held_tables
 
         tables = Held()
@@ -755,12 +758,17 @@ class _PoolCore:
         if need <= 0:
             return
         want = min(need, held)
-        if tables.freed() < want:
+        first = tables.only(early=True)
+        if first.nbytes and tables.freed() < want:
             from .residency_keepalive import stop_for_load
 
             stop_for_load()
-            reclaim_held_tables(want - tables.freed(), wait=False)
-        if tables.freed() + tables.dropping() < want:
+            reclaim_held_tables(want - tables.freed(), wait=False,
+                                early=True)
+        if tables.freed() + first.dropping() < want:
+            reclaim_held_tables(want - tables.freed() - first.dropping(),
+                                early=False)
+        if tables.freed() + first.dropping() < want:
             # The footprints leave out a table still in memory.
             _defer(f"model load deferred: {incoming / 1e9:.1f} GB wait for "
                    "a lookup table another model holds in memory to be "
@@ -787,6 +795,12 @@ class _PoolCore:
         judges it."""
         if not self._budget:
             return
+        from gmlx.stream.table_hold import Held, reclaim_held_tables
+
+        tables = Held()
+        over = self._resident_bytes() + tables.nbytes - self._budget
+        if over > 0 and tables.nbytes:
+            reclaim_held_tables(min(over, tables.nbytes), wait=False)
         released: list = []
         torn: list = []
         with self._teardown_window(released):
@@ -795,12 +809,6 @@ class _PoolCore:
                     try:
                         while self._resident_bytes() > self._budget:
                             victim = min(
-        from gmlx.stream.table_hold import Held, reclaim_held_tables
-
-        tables = Held()
-        over = self._resident_bytes() + tables.nbytes - self._budget
-        if over > 0 and tables.nbytes:
-            reclaim_held_tables(min(over, tables.nbytes), wait=False)
                                 (e for e in self._entries.values()
                                  if not e.pinned and e.busy == 0),
                                 key=lambda e: e.seq, default=None)

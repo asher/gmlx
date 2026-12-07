@@ -1270,6 +1270,16 @@ def prepare_gathered_drop(model) -> PreparedDrop | None:
     return out
 
 
+class DropError(RuntimeError):
+    """A drop that raised after some of its tables left memory: ``freed``
+    of their bytes, read from the file from then on."""
+
+    def __init__(self, freed: int):
+        super().__init__(f"a table drop raised after {freed} bytes of its "
+                         "tables left memory")
+        self.freed = int(freed)
+
+
 def drop_gathered_tables(model, alone: bool = True,
                          prepared: PreparedDrop | None = None) -> int:
     """Read the tables ``hold_gathered_tables`` marked on ``model`` from
@@ -1283,7 +1293,20 @@ def drop_gathered_tables(model, alone: bool = True,
     the credit to the install that follows
     (``expert_streaming.install_expert_streaming``). ``prepared``: the
     maps and read-aheads ``prepare_gathered_drop`` made for it already,
-    which it takes. Returns the bytes dropped."""
+    which it takes. Returns the bytes dropped. One that raises once a
+    table's memory went raises ``DropError`` with those bytes."""
+    freed = [0]
+    try:
+        return _drop_gathered(model, alone, prepared, freed)
+    except Exception as exc:
+        if freed[0]:
+            raise DropError(freed[0]) from exc
+        raise
+
+
+def _drop_gathered(model, alone, prepared, freed) -> int:
+    """``drop_gathered_tables``; adds to ``freed[0]`` the bytes of each
+    table whose memory went."""
     dropped = tracked = 0
     path = sources = None
     untracked = False
@@ -1293,7 +1316,6 @@ def drop_gathered_tables(model, alone: bool = True,
             held = getattr(mod, "_kq_table_held", None)
             if held is None:
                 continue
-            object.__setattr__(mod, "_kq_table_held", None)
             path, sources = held.path, held.sources
             old = mod["weight"]
             new = (None if prepared is None
@@ -1307,6 +1329,9 @@ def drop_gathered_tables(model, alone: bool = True,
                 mod.weight = new
                 mod._kq_table_untracked = True
                 untracked = True
+                freed[0] += int(old.nbytes)
+            # Held until here: a drop that raises before leaves it so.
+            object.__setattr__(mod, "_kq_table_held", None)
             here += int(old.nbytes)
             del old
         if here:

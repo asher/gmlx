@@ -379,6 +379,44 @@ def test_a_worker_that_waits_on_the_drops_maps_gathers_on_its_own_thread(
 
 
 @gpu_only
+@pytest.mark.skipif(not ts.untracked_tables_supported(),
+                    reason="mlx-kquant cannot map a tensor untracked")
+def test_a_drop_that_raises_after_its_swap_counts_its_memory_freed(
+        q4_gguf, monkeypatch, caplog):
+    """The table's map is swapped in and the held memory freed, then the
+    install of its stream raises: the drop counts what left memory, so
+    the table is no weight of the model, and its rows gather the same."""
+    import mlx_kquant as kq
+
+    monkeypatch.setattr(th, "_FAILED", {})
+    monkeypatch.setattr(th, "_ON_FAILED", [])
+    path, table = q4_gguf
+    assert capacity.decide_cap([(path, None)])
+    ts.allow_table_hold(path)
+    ref = _Model(kq.load_gguf(path, zero_copy=False)[0])
+    ids = mx.array(IDS, dtype=mx.int32)
+    want = ref.model.ple_embed(ids)
+    mx.eval(want)
+    model = _Model(_load(path))
+    mx.eval(model.parameters())
+    assert ts.hold_gathered_tables(model, path) == table
+
+    def install(host):
+        raise RuntimeError("injected: the table stream does not install")
+
+    monkeypatch.setattr(ts, "install_table_streaming", install)
+    th.hold(model, table, early=True)
+    th.at_step_boundary()
+    # On the holder's own worker the drop runs inline.
+    assert th.reclaim_held_tables(table) == table
+    assert th.failed_bytes(model) == 0 and th._HOLDERS == {}
+    assert "raised after its memory went" in caplog.text
+    emb = model.model.ple_embed
+    assert emb._kq_table_untracked
+    assert bool(mx.all(emb(ids) == want))
+
+
+@gpu_only
 def test_a_held_table_outside_the_cap_streams_tracked_as_on_main(
         q4_gguf, monkeypatch):
     """A process not under the wired cap keeps the held map, MLX-tracked:

@@ -258,25 +258,33 @@ class _ChatBuild:
             _clear_table_step(model_path)
             gate_bytes, held_tables = _plain_parts(model_path, footprint, env)
             if isinstance(model_path, str) and model_path.endswith(".gguf"):
-                # Beside tables resident models hold in memory, or whose
-                # drop a reclaim asked for and has not run, the memory is
-                # judged first as it is now: a load they leave short has
-                # them dropped before any wait for memory to settle.
-                others = bool(reclaimable_bytes() or dropping())
+                def short(j):
+                    return j is not None and (not j[0].fits
+                                              or j[0].table_bytes
+                                              or j[0].mtp_off)
+
+                # Beside tables a load that cannot hold them reads from
+                # the file (``table_hold.hold``, early), held or asked
+                # for, the memory is judged first as it is now: a load
+                # they leave short has them dropped before any wait for
+                # memory to settle, and is judged as beside such a load.
+                early = bool(reclaimable_bytes(early=True)
+                             or dropping(early=True))
                 judged = self._keep_check(model_path, env, build_spec,
-                                          settle=not others)
-                if (judged is not None
-                        and (not judged[0].fits or judged[0].table_bytes
-                             or judged[0].mtp_off)
-                        and others):
-                    # The tables resident models hold in memory give
-                    # their room before this load streams or leaves its
-                    # drafter out for want of it.
+                                          settle=not early)
+                if early and short(judged):
                     from .residency_keepalive import stop_for_load
 
                     stop_for_load()
+                    reclaim_held_tables(reclaimable_bytes(early=True),
+                                        early=True)
+                    await_dropping(early=True)
+                    judged = self._keep_check(model_path, env, build_spec)
+                if short(judged) and reclaimable_bytes():
+                    # The tables resident models hold in memory give
+                    # their room before this load streams or leaves its
+                    # drafter out for want of it.
                     reclaim_held_tables(reclaimable_bytes())
-                    await_dropping()
                     judged = self._keep_check(model_path, env, build_spec)
                 keep, kept = ((None, (None, 0)) if judged is None
                               else (judged[0], judged[1:]))

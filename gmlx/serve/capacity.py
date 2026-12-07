@@ -1215,20 +1215,29 @@ def preload_gate(weight_bytes: float, model_id: str, *,
                    f"{weight_bytes / GB:.1f} GB wait for a lookup table "
                    "another model holds in memory to be dropped. Retry "
                    "shortly.", quiet=quiet)
+    if Held(early=True).nbytes or dropping(early=True):
+        # Beside tables a load that cannot hold them reads from the file
+        # (``table_hold.hold``, early), the memory is judged first as it
+        # is now: a load they leave short has them dropped before any
+        # wait for memory to settle, and is judged as beside such a load.
+        try:
+            _kernel_gate(weight_bytes, model_id, reserved_ram_bytes,
+                         ram_floor_bytes, streaming=streaming, quiet=True,
+                         settle=False)
+            return
+        except LoadDeferred:
+            reclaim_held_tables(reclaimable_bytes(early=True), early=True)
+            await_dropping(early=True)
     tables = Held()
-    held = bool(tables.nbytes or dropping())
     try:
-        # Beside held tables, the memory is judged first as it is now: a
-        # load they leave short has them dropped before any wait for
-        # memory to settle.
         _kernel_gate(weight_bytes, model_id, reserved_ram_bytes,
                      ram_floor_bytes, streaming=streaming,
-                     quiet=quiet or held, settle=not held)
+                     quiet=quiet or bool(tables.nbytes))
     except LoadDeferred:
         # The memory not wired holds the tables: drop them, and judge
         # again.
-        freed = reclaim_held_tables(reclaimable_bytes()) + await_dropping()
-        if not (freed or tables.freed() or held):
+        if not (reclaim_held_tables(reclaimable_bytes())
+                or tables.freed()):
             raise
         _kernel_gate(weight_bytes, model_id, reserved_ram_bytes,
                      ram_floor_bytes, streaming=streaming, quiet=quiet)
