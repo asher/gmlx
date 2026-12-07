@@ -40,7 +40,7 @@ import math
 import os
 import weakref
 from dataclasses import dataclass, field
-from typing import Any, List, Optional, Union
+from typing import Any, List, NamedTuple, Optional, Union
 
 import mlx.core as mx
 import mlx.nn as nn
@@ -64,6 +64,8 @@ from gmlx._vendor.mlx_lm.models.switch_layers import SwitchGLU, SwitchLinear
 
 from . import verify_bound as _vb
 from .hc_jit import hc_jit_mix as _hc_jit_mix
+from .hc_fold import hc_fold_mix as _hc_fold_mix
+from .hc_fold import fold_form as _hc_fold_form
 
 
 def ensure_registered() -> None:
@@ -348,6 +350,35 @@ class HyperConnection(nn.Module):
                  layer is not None and _mixed_row_readers_cast(layer, which))
             self.__dict__["_hcmix_readers"] = r
         return r[1]
+
+    def foldable(self) -> bool:
+        """Whether the one-row call on float32 streams runs the kq op
+        hc_fold copies (q8_0 down and up, float32 inject) on weights of
+        the mixer's own."""
+        return (not self.training and self._hclr_ok(mx.float32)
+                and self._hcmix_types(mx.float32) is not None
+                and "weight" in self.down and "weight" in self.up
+                and "weight" in self.inject)
+
+    def fold(self, h: mx.array, out: mx.array, inject: mx.array, form):
+        """``self(_hc_combine(h, out, inject))`` of one row in hc_fold's
+        kernels of ``form`` (hc_fold.fold_form), the combine in the
+        mixer's front, with the bits of the combine and the kq op the call
+        runs: (streams, mixed, inject), or None where that op is not the
+        one hc_fold copies."""
+        if (h.dtype != mx.float32 or h.size != 4 * self.hidden
+                or not self.foldable()):
+            return None
+        narrow = (self.norm.weight.dtype == mx.bfloat16
+                  and self._readers_cast() and _hc_mix_narrow())
+        r = _hc_fold_mix(h, self.norm.weight, self.down.weight,
+                         self.inject.weight, self.up.weight, self.norm.eps,
+                         self.norm.weight.dtype if narrow else None,
+                         comb=(out, inject), form=form)
+        if r is None:
+            return None
+        mixed, inj, hn = r
+        return hn, mixed, inj
 
     def narrowed(self, h: mx.array, mixed: mx.array) -> bool:
         """Whether ``mixed`` is this mixer's row for the float32 streams
@@ -754,6 +785,31 @@ def _hc_combine(h: mx.array, out: mx.array, inject: mx.array,
     return _hc_combine_ops(h, out, inject)
 
 
+class _Pending(NamedTuple):
+    """A layer's last residual combine, ``h + out * inject``, left for the
+    next layer's mixer to fold into its front (HyperConnection.fold)."""
+    h: mx.array
+    out: mx.array
+    inject: mx.array
+
+    def resolve(self, kern: bool = True) -> mx.array:
+        return _hc_combine(self.h, self.out, self.inject, kern=kern)
+
+
+def _mix_after(hc, h: mx.array, out: mx.array, inject: mx.array,
+               x16=None, kern: bool = True, form=None):
+    """(streams, mixed, inject) of ``hc(_hc_combine(h, out, inject))``.
+    With ``form`` (hc_fold.fold_form) one row folds the combine into the
+    mixer (HyperConnection.fold)."""
+    if form is not None and kern and h.shape[0] * h.shape[1] == 1:
+        r = hc.fold(h, out, inject, form)
+        if r is not None:
+            return r
+    h = _hc_combine(h, out, inject, kern=kern)
+    mixed, inj = hc(h) if x16 is None else hc(h, x16=x16)
+    return h, mixed, inj
+
+
 # A router-only MoE block's tail and the combine after it in one kernel:
 # the ops' bf16 products and row-order sum (col_reduce_small's thread rows),
 # the shared expert's mix, then h + float(out) * inject with the product
@@ -918,13 +974,18 @@ def _moe_down_tail_kern(h, hx, wd, idx, sc, sh, inject):
 
 
 def _mlp_combine(layer, h: mx.array, mixed: mx.array, inject: mx.array,
-                 kern: bool = True) -> mx.array:
+                 kern: bool = True, pend: bool = False):
     """``_hc_combine(h, layer.mlp(mixed), inject)``, with a router-only
     MoE block's tail and the combine in one kernel, and at
-    ``_MOE_DOWN_TAIL_ROWS`` rows its q8_0 down gather too, same bits."""
+    ``_MOE_DOWN_TAIL_ROWS`` rows its q8_0 down gather too, same bits.
+    With ``pend``, a combine that would run on its own is returned as a
+    _Pending for the next layer's mixer to fold."""
     parts = getattr(layer.mlp, "kq_tail_parts", None) if kern else None
     if parts is None:
-        return _hc_combine(h, layer.mlp(mixed), inject, kern=kern)
+        out = layer.mlp(mixed)
+        if pend and kern:
+            return _Pending(h, out, inject)
+        return _hc_combine(h, out, inject, kern=kern)
     dparts = None
     lo, hi = _MOE_DOWN_TAIL_ROWS
     if (lo <= mixed.size // mixed.shape[-1] <= hi
@@ -932,6 +993,8 @@ def _mlp_combine(layer, h: mx.array, mixed: mx.array, inject: mx.array,
         dparts = getattr(layer.mlp, "kq_down_tail_parts", None)
     r = dparts(mixed) if dparts is not None else parts(mixed)
     if not isinstance(r, tuple):
+        if pend:
+            return _Pending(h, r, inject)
         return _hc_combine(h, r, inject, kern=kern)
     if len(r) == 6:
         hx, wd, idx, ydown, sc, sh = r
@@ -5624,8 +5687,21 @@ class DecoderLayer(nn.Module):
         if layer_idx in args.ple_layer_ids:
             self.ple = PLELayer(args)
 
-    def __call__(self, h: mx.array, input_ids: mx.array, mask=None, cache=None,
-                 ple_table=None, gdn_sink=None, positions=None):
+    def __call__(self, h, input_ids: mx.array, mask=None, cache=None,
+                 ple_table=None, gdn_sink=None, positions=None,
+                 fold=None, pend: bool = False):
+        """``h``: the streams, or the layer before's last combine as a
+        _Pending, which the first mixer folds in. ``fold``: the form of
+        hc_fold the model read for this forward of one row, or None for
+        no fold. With ``pend`` this layer's last combine may come back as
+        a _Pending."""
+        comb = None
+        if isinstance(h, _Pending):
+            if ("ple" in self or self.training or fold is None
+                    or _prof_on(h.h.shape[1])):
+                h = h.resolve(kern=not self.training)
+            else:
+                comb, h = h, h.h
         prof = _prof_on(h.shape[1])
         li = self.layer_idx
         if prof:
@@ -5642,7 +5718,11 @@ class DecoderLayer(nn.Module):
         # GDN's k-quant b and a rows would cast it to.
         x16 = ([] if self.is_linear and h.shape[1] == 1 and not prof
                and not self.training and _mixed16() else None)
-        mixed, inject = self.hc_attn(h, x16=x16)
+        if comb is not None:
+            h, mixed, inject = _mix_after(self.hc_attn, *comb, x16=x16,
+                                          form=fold)
+        else:
+            mixed, inject = self.hc_attn(h, x16=x16)
         if prof:
             t0 = _prof_mark("hc", li, (mixed, inject), t0)
         if self.is_linear:
@@ -5655,13 +5735,15 @@ class DecoderLayer(nn.Module):
                                  positions=positions)
         if prof:
             t0 = _prof_mark("gdn" if self.is_linear else "attn", li, out, t0)
+        if not prof:
+            h, mixed, inject = _mix_after(self.hc_ffn, h, out, inject,
+                                          kern=not self.training, form=fold)
+            return _mlp_combine(self, h, mixed, inject,
+                                kern=not self.training,
+                                pend=pend and fold is not None)
         h = _hc_combine(h, out, inject, kern=not self.training)
         mixed, inject = self.hc_ffn(h)
-        if prof:
-            t0 = _prof_mark("hc", li, (h, mixed, inject), t0)
-        if not prof:
-            return _mlp_combine(self, h, mixed, inject,
-                                kern=not self.training)
+        t0 = _prof_mark("hc", li, (h, mixed, inject), t0)
         out = self.mlp(mixed)
         t0 = _prof_mark("ffn", li, out, t0)
         h = _hc_combine(h, out, inject, kern=not self.training)
@@ -5746,6 +5828,14 @@ class Qwen4ExpModel(nn.Module):
         # weight swap inside a layer call still turns them off at once.
         decode = (_DECODE_FUSED is not False and gdn_sink is None and T == 1
                   and B == 1 and _decode_fused())
+        # One plain row: a layer's last combine goes to the next layer's
+        # mixer as a _Pending (HyperConnection.fold), where that layer
+        # takes the plain call below, has no PLE block and no tap reads
+        # the streams between them.
+        fold = (_hc_fold_form() if gdn_sink is None and T == 1 and B == 1
+                and not decode and not pipeline and not vpipe
+                and not self.training else None)
+        n_layers = len(self.layers)
         for li, (layer, c) in enumerate(zip(self.layers, cache)):
             mask = ssm_mask if layer.is_linear else fa_mask
             if vb is not None:
@@ -5830,8 +5920,15 @@ class Qwen4ExpModel(nn.Module):
                     if li in cap_ids:
                         cap_sink.append(h.mean(axis=2))
                     continue
+            pend = (fold is not None and li + 1 < n_layers
+                    and li not in cap_ids
+                    and "ple" not in self.layers[li + 1]
+                    and self.layers[li + 1].hc_attn.foldable())
             h = layer(h, inputs, mask=mask, cache=c, ple_table=table,
-                      gdn_sink=gdn_sink, positions=position_ids)
+                      gdn_sink=gdn_sink, positions=position_ids, fold=fold,
+                      pend=pend)
+            if isinstance(h, _Pending) and not pend:
+                h = h.resolve()
             tap = h.mean(axis=2) if li in cap_ids else None
             if tap is not None:
                 cap_sink.append(tap)
@@ -5844,6 +5941,8 @@ class Qwen4ExpModel(nn.Module):
                 deferred_clear.run()
             elif vpipe and (li + 1) % vpipe == 0 and li + 1 < len(self.layers):
                 mx.async_eval(h, *(cap_sink or ()))
+        if isinstance(h, _Pending):
+            h = h.resolve()
         out = self.hc_head(h)
         if return_streams:
             return out, h
