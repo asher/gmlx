@@ -25,13 +25,15 @@ A load that reads its table from the file from the start reads a decode's
 rows through mlx-kquant's row cache (``table_stream._file_rows``), so a
 request finds the rows of the requests before it there. A held table
 reads none: its worker keeps the tokens of the requests it served
-(``row_record``), and after the drop, while the worker is idle, reads
-their rows into the row cache (``table_stream.replay_table_rows``). The
-next request then finds them as it would on that load.
+(``row_record``), and after the drop, while the worker is idle and no
+model load runs (``loading``), reads their rows into the row cache
+(``table_stream.replay_table_rows``). The next request then finds them as
+it would on that load.
 """
 from __future__ import annotations
 
 import collections
+import contextlib
 import itertools
 import logging
 import threading
@@ -161,14 +163,16 @@ def row_record(prompt_ids) -> list | None:
 def row_record_done(rec: list) -> None:
     """Keep the record of a request the calling worker finished, for the
     drop of its model's table: the newest ``_RECORD_TOKENS`` tokens of
-    such records. Nothing once the table dropped."""
+    such records, less each record's last token, which no step reads.
+    Nothing once the table dropped."""
     h = _mine_recording()
     if h is None or len(rec) <= h.record[0] + 1:
         return
     import numpy as np
 
     context = h.record[0]
-    arr = np.asarray(rec[-(_RECORD_TOKENS + context):], dtype=np.int64)
+    arr = np.asarray(rec[-(_RECORD_TOKENS + context + 1):-1],
+                     dtype=np.int64)
     with _LOCK:
         h.records.append(arr)
         h.recorded += arr.size - context
@@ -179,6 +183,23 @@ def row_record_done(rec: list) -> None:
 # By worker thread: the reads of the rows of the token records of the
 # table its worker dropped, still to run (``table_stream.replay_table_rows``).
 _REPLAYS: dict = {}
+# Model loads in flight (``loading``).
+_LOADS = 0
+
+
+@contextlib.contextmanager
+def loading():
+    """A model load runs inside: a dropped table's rows are read into the
+    row cache (``at_step_boundary``) only once no load runs, so those
+    reads do not slow the load that had the table dropped."""
+    global _LOADS
+    with _LOCK:
+        _LOADS += 1
+    try:
+        yield
+    finally:
+        with _LOCK:
+            _LOADS -= 1
 
 
 def reclaimable_bytes() -> int:
@@ -216,6 +237,12 @@ class Held:
         return sum(h.nbytes for h in self._hs
                    if h.done.is_set() and h.freed)
 
+    def dropping(self) -> int:
+        """Bytes of these tables a reclaim asked for whose drop has not
+        run yet (``reclaim_held_tables`` with ``wait`` False)."""
+        return sum(h.nbytes for h in self._hs
+                   if h.asked and not h.done.is_set())
+
     def unfreed(self) -> int:
         """Bytes of these tables still in memory that are room no more:
         asked for and not dropped yet, or left without a drop (a drop that
@@ -225,18 +252,20 @@ class Held:
                    and not (h.done.is_set() and h.freed))
 
 
-def reclaim_held_tables(need: int) -> int:
+def reclaim_held_tables(need: int, wait: bool = True) -> int:
     """Drop held tables until ``need`` bytes are freed or none is left:
     the caller's own worker's first, inline, then the oldest hold first.
     Another worker drops at its next step boundary while the call waits,
     up to ``_WAIT_S``. A caller that is itself a holder's worker asks the
     others and does not wait, so two such workers never wait on each
-    other. A holder whose worker has never stepped is left alone, and so
-    is another worker's that a reclaim asked for already: it is room no
-    more, and counts nothing toward ``need``. A caller still short after
-    its own asks waits on those too, so a ``Held`` read before that ask
-    credits their drop. Returns the bytes whose drop ran on this call's
-    asks."""
+    other; nor does a call with ``wait`` False, whose caller judges the
+    memory as it is and waits only when that is short
+    (``await_dropping``). A holder whose worker has never stepped is left
+    alone, and so is another worker's that a reclaim asked for already:
+    it is room no more, and counts nothing toward ``need``. A caller
+    still short after its own asks waits on those too, so a ``Held``
+    read before that ask credits their drop. Returns the bytes whose drop
+    ran on this call's asks."""
     if need <= 0:
         return 0
     me = threading.get_ident()
@@ -244,7 +273,8 @@ def reclaim_held_tables(need: int) -> int:
     skipped = []
     asked = 0
     with _LOCK:
-        holder_worker = any(h.thread == me for h in _HOLDERS.values())
+        holder_worker = (not wait
+                         or any(h.thread == me for h in _HOLDERS.values()))
         for h in sorted(_HOLDERS.values(),
                         key=lambda h: (h.thread != me, h.seq)):
             if asked >= need:
@@ -279,6 +309,37 @@ def reclaim_held_tables(need: int) -> int:
     if freed:
         _log.info("[tables] reclaimed %.1f GB of held tables for %.1f GB",
                   freed / 1e9, need / 1e9)
+    return freed
+
+
+def dropping() -> int:
+    """Bytes of held tables a reclaim asked for whose drop has not run
+    yet: room no more, and still in memory until their worker's next step
+    boundary."""
+    with _LOCK:
+        return sum(h.nbytes for h in _HOLDERS.values()
+                   if h.asked and h.steps)
+
+
+def await_dropping() -> int:
+    """Wait, up to ``_WAIT_S`` each, for the drops a reclaim asked for
+    and that have not run (``dropping``): the caller's own worker's run
+    here, inline. A caller that is another holder's worker does not wait,
+    as in ``reclaim_held_tables``. Returns the bytes freed."""
+    me = threading.get_ident()
+    with _LOCK:
+        holder_worker = any(h.thread == me for h in _HOLDERS.values())
+        pending = [h for h in _HOLDERS.values() if h.asked and h.steps]
+    freed = 0
+    for h in pending:
+        if h.thread == me:
+            freed += _drop(h)
+        elif not holder_worker:
+            if not h.done.wait(_WAIT_S):
+                _log.warning("[tables] a held table's worker did not reach "
+                             "a step boundary in %.0f s", _WAIT_S)
+            elif h.freed:
+                freed += h.nbytes
     return freed
 
 
@@ -322,9 +383,10 @@ def at_step_boundary(wake=None, idle: bool = False, waiting=None) -> None:
     """A generation worker calls this between steps: it drops the held
     tables of the models it loaded when a reclaim asked for them.
     ``wake`` ends the worker's wait for its next request; a reclaim calls
-    it when it asks. On an ``idle`` worker it reads the rows of a dropped
-    table's token records into the row cache, a slice at a time, until
-    ``waiting`` says a request came."""
+    it when it asks. On an ``idle`` worker, while no model load runs
+    (``loading``), it reads the rows of a dropped table's token records
+    into the row cache, a slice at a time, until ``waiting`` says a
+    request came or a load starts."""
     if not _HOLDERS and not _REPLAYS:
         return
     me = threading.get_ident()
@@ -341,12 +403,12 @@ def at_step_boundary(wake=None, idle: bool = False, waiting=None) -> None:
             h.wake = wake
         if h.asked:
             _drop(h)
-    replay = _REPLAYS.get(me) if idle else None
+    replay = _REPLAYS.get(me) if idle and not _LOADS else None
     if replay is None:
         return
     try:
         for _ in replay:
-            if waiting is not None and waiting():
+            if _LOADS or (waiting is not None and waiting()):
                 return
     except Exception:
         _log.debug("[tables] reading the held rows into the row cache "

@@ -217,6 +217,30 @@ def test_a_held_table_outside_the_cap_streams_tracked_as_on_main(
     assert bool(mx.all(emb(ids) == want))
 
 
+@gpu_only
+def test_a_tracked_drop_leaves_the_build_credit_of_another_model(
+        q4_gguf, monkeypatch):
+    """The drop runs while another model builds, its ownership window
+    open: the held table's credit is the held model's own, and the other
+    build's credit stays whole and open."""
+    for name in ("_UNTRACKED_OWNERS", "_UNTRACKED_WEIGHTS"):
+        monkeypatch.setattr(pd, name, {})
+    monkeypatch.setattr(pd, "_WEIGHTS_OWNER", None)
+    path, table = q4_gguf
+    ts.allow_table_hold(path)
+    model = _Model(_load(path))
+    assert ts.hold_gathered_tables(model, path) == table
+    other = object()
+    pd.note_build_credit(other, 8 * table)
+    pd.set_untracked_weights_owner(other)
+    before = pd._BUILD_CREDIT[other]
+    assert ts.drop_gathered_tables(model) == table
+    assert pd._BUILD_CREDIT.get(other) == before
+    assert not any(other in owners
+                   for owners in pd._UNTRACKED_OWNERS.values())
+    assert pd.streamed_tracked_bytes() == table
+
+
 def _unflagged(model, path, monkeypatch, wire):
     """``install_unflagged_tables`` with a chunked wire that passes or
     stops (``wire``); returns the install the stop falls to."""

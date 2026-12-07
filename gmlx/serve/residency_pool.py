@@ -159,10 +159,14 @@ class _PoolCore:
             # that attempt evicts nothing and the next takes the
             # reservation of that entry's worker, and no other.
             force: frozenset = frozenset()
+            from gmlx.stream.table_hold import loading
+
             for _attempt in range(len(_WORKER_ORDER) + 1):
+                # A table a reclaim drops for the build reads its rows
+                # into the row cache once the build ends (``loading``).
                 with self._worker_for(model_kind, incoming=incoming,
                                       force=force), \
-                        self._build_lock:
+                        self._build_lock, loading():
                     released: list = []
                     torn: list = []
                     with self._lock:
@@ -325,8 +329,8 @@ class _PoolCore:
         torn: list = []
         try:
             try:
-                # A table not dropped defers the request and unloads the
-                # new model, as a fit that cannot evict does.
+                # A table whose drop failed defers the request and
+                # unloads the new model, as a fit that cannot evict does.
                 self._reclaim_tables(entry.footprint - self._building)
                 with self._lock:
                     # The build counts at its new price once, in this hold.
@@ -731,7 +735,11 @@ class _PoolCore:
         """With no pool lock: drop the tables resident models hold in
         memory (``stream.table_hold``) that ``incoming`` more bytes need.
         The footprints leave them out, as room; they go before any model
-        is evicted for room."""
+        is evicted for room. The load does not wait for a drop its ask
+        leaves to another worker's next step boundary, such as one a
+        prefill chunk holds up: the load reads its memory with the table
+        in it, and waits for the drop only when that memory is short
+        (``capacity.preload_gate``, ``_ChatBuild._keep_check``)."""
         from gmlx.stream.table_hold import Held, reclaim_held_tables
 
         tables = Held()
@@ -746,8 +754,8 @@ class _PoolCore:
             from .residency_keepalive import stop_for_load
 
             stop_for_load()
-            reclaim_held_tables(want - tables.freed())
-        if tables.freed() < want:
+            reclaim_held_tables(want - tables.freed(), wait=False)
+        if tables.freed() + tables.dropping() < want:
             # The footprints leave out a table still in memory.
             _defer(f"model load deferred: {incoming / 1e9:.1f} GB wait for "
                    "a lookup table another model holds in memory to be "

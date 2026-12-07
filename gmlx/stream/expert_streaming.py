@@ -216,7 +216,7 @@ def install_unflagged_tables(model, gguf_path: str | None, *,
         if held and drop_gathered_tables(model, alone=False):
             loadlog.warn(f"[stream] the wire stopped: the tables held in "
                          f"memory, {held / 1e9:.1f} GB, are read from the "
-                         "file, and the rest is wired without them")
+                         "file, and the rest is judged again without them")
         else:
             fallback = "unwired"
         # The memory the wire found short holds no table either: the

@@ -401,6 +401,85 @@ def test_flash_next_table_reads_keep_a_row_cache(monkeypatch, model_type,
     assert seen == [want]
 
 
+class _ReadTable:
+    """A table module that streams with a read-ahead; weakly held."""
+
+    def __init__(self, cache_bytes=0):
+        from types import SimpleNamespace
+
+        self._kq_table_streamed = True
+        self._kq_rows_cache = cache_bytes
+        self._kq_table_readahead = SimpleNamespace(
+            _closed=False, path="t.gguf", offset=0, row_bytes=92, rows=1000)
+
+
+def test_the_replay_reads_no_more_rows_than_the_row_cache_keeps(monkeypatch):
+    """A dropped table's rows go to the row cache newest last, each once,
+    and no more of them than it keeps: the rest would only evict them.
+    A table whose rows go through no cache reads none."""
+    import numpy as np
+    from types import SimpleNamespace
+
+    mod = _ReadTable(cache_bytes=10 * (92 + 8))
+    tier = SimpleNamespace(param_path="t")
+    # One token of history; a token's row is its id.
+    host = SimpleNamespace(table_row_hashes=lambda: {
+        "t": lambda ids: ids[:, 1:, None]})
+    monkeypatch.setattr(ts, "_table_hosts", lambda m: [host])
+    monkeypatch.setattr(ts, "streamable_tables_for", lambda h: [(tier, mod)])
+    monkeypatch.setattr(ts, "_KQ_ENV", {})
+    records = [np.arange(0, 30), np.array([0, 3, 2])]
+    (ref, rows), = ts._replayed_rows(object(), records)
+    assert ref() is mod
+    assert rows.tolist() == list(range(22, 30)) + [3, 2]
+    monkeypatch.setattr(ts, "_KQ_ENV", {"KQ_FILE_ROWS_CACHE_BYTES": "200"})
+    assert ts._replayed_rows(object(), records)[0][1].tolist() == [3, 2]
+    monkeypatch.setattr(ts, "_KQ_ENV", {"KQ_FILE_ROWS_CACHE": "0"})
+    assert ts._replayed_rows(object(), records) == []
+
+
+def test_the_replay_and_a_decode_report_their_own_row_failures(monkeypatch):
+    """A row read that fails comes back as zeros and moves one counter for
+    every reader. The replay's own failures stop it and are not reported
+    to the decode after it. A decode's failure still to be reported stops
+    the replay before it reads, and the decode's next read reports it."""
+    import weakref
+
+    import mlx_kquant as kq
+    import numpy as np
+
+    count = {"n": 0}
+    bad = {2}
+    reads: list = []
+
+    def file_rows(x, path, offset, row_bytes, rows, stream=None):
+        ids = np.array(x).reshape(-1).tolist()
+        reads.append(ids)
+        count["n"] += sum(i in bad for i in ids)
+        return mx.array([[0 if i in bad else 1] * row_bytes for i in ids],
+                        dtype=mx.uint8)
+
+    monkeypatch.setattr(kq, "file_rows", file_rows)
+    monkeypatch.setattr(kq, "file_rows_failures", lambda: count["n"])
+    monkeypatch.setattr(ts, "_FILE_ROWS_MAX", 2)
+    monkeypatch.setattr(ts, "_FILE_ROWS_FAILED", 0)
+    monkeypatch.setattr(ts, "_KQ_ENV", {})
+    mod = _ReadTable()
+    replay = [(weakref.ref(mod), np.array([1, 2, 3, 4], dtype=np.int32))]
+    assert list(ts._replay(replay)) == []
+    assert reads == [[1, 2]] and ts._FILE_ROWS_FAILED == 1
+    # The decode after it reads on.
+    ts._file_rows(mod, mx.array([5]), kq)
+    # A decode's read fails: the replay reads nothing, and the decode's
+    # next read reports it.
+    bad.add(6)
+    ts._file_rows(mod, mx.array([6]), kq)
+    reads.clear()
+    assert list(ts._replay(replay)) == [] and reads == []
+    with pytest.raises(OSError, match="1 table rows"):
+        ts._file_rows(mod, mx.array([7]), kq)
+
+
 # --- warm-touch exclusion -------------------------------------------------
 
 

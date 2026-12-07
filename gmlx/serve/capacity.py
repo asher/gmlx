@@ -775,9 +775,11 @@ def deferred_table_bytes(gguf_path: str, budget: int | None = None,
     tensors fit the stream budget without them (``budget``, the
     device's when None), or the check before the load latched the step
     for the memory free now (``table_stream.unflagged_tables_stream``),
-    on any arch that declares tables, less those an arch that holds its
-    tables when they fit holds on a load the check before it cleared
-    (``gathered_hold_bytes``, ``ram_table_bytes``). On an arch
+    on any arch that declares tables. An arch that holds its tables when
+    they fit is read by its own rule whatever the latch
+    (``table_stream.allow_table_hold``) says: its tables count here only
+    when the whole is over the budget, and the footprints take off those
+    a load may hold as room (``reclaimable_table_bytes``). On an arch
     that reads its tables ahead (``table_stream.tables_read_ahead``),
     also those no array can hold. The figure discovery, the run
     preflight and the serve footprint take off the file bytes of a model
@@ -845,9 +847,11 @@ _HOLD_HEADERS: dict[tuple, tuple] = {}
 
 
 def _hold_header(gguf_path: str) -> tuple:
-    """(arch, streamable table bytes, text tensor bytes) of ``gguf_path``
-    for the hold rule, read once a version of the file; (None, 0, 0) on
-    an arch that holds no per-layer tables when it fits."""
+    """(arch, streamable table bytes, text tensor bytes, table ranges) of
+    ``gguf_path`` for the hold rule, read once a version of the file; the
+    ranges are ``(shard, offset, bytes)`` of each table. (None, 0, 0, ())
+    on an arch that holds no per-layer tables when it fits. A read that
+    finds no figure is not kept, so the next one reads the header again."""
     from gmlx.load.discovery import text_tensor_bytes
     from gmlx.stream.table_stream import (tables_held_when_fit,
                                           tables_read_ahead)
@@ -860,16 +864,91 @@ def _hold_header(gguf_path: str) -> tuple:
     got = _HOLD_HEADERS.get(key) if key is not None else None
     if got is None:
         shards, arch = _table_shards(gguf_path)
-        got = (None, 0, 0)
+        got = (None, 0, 0, ())
         if (shards and tables_held_when_fit(arch)
                 and not tables_read_ahead(arch)):
             got = (arch, streamed_table_bytes(gguf_path),
-                   text_tensor_bytes(gguf_path) or 0)
-        if key is not None:
+                   text_tensor_bytes(gguf_path) or 0,
+                   _table_ranges(shards, arch))
+        if key is not None and (got[0] is None or all(got[1:])):
             if len(_HOLD_HEADERS) > 256:
                 _HOLD_HEADERS.clear()
             _HOLD_HEADERS[key] = got
     return got
+
+
+def _table_ranges(shards: list[str], arch: str) -> tuple:
+    """``(shard, offset, bytes)`` of each streamable table of ``arch`` in
+    ``shards``, () when the headers cannot be read."""
+    try:
+        from gmlx.stream.table_pread import _table_sources
+
+        sources, _ = _table_sources(shards, arch, None)
+        return tuple((s.path, int(s.offset), int(s.nbytes))
+                     for s in sources.values())
+    except Exception:
+        return ()
+
+
+# Pages of a table the page cache check samples (``table_pages_cached``).
+_CACHE_SAMPLES = 1024
+
+
+def table_pages_cached(gguf_path: str) -> bool:
+    """Whether the page cache holds the per-layer tables of ``gguf_path``
+    that its arch holds when it fits (``gathered_hold_bytes``): every page
+    of ``_CACHE_SAMPLES`` spread over them. A load that holds them reads
+    them whole before its first token, seconds from the disk, where a
+    load that reads them from the file starts at once and its read-ahead
+    fills the cache in the background. True for any other arch; False
+    when the check cannot run."""
+    try:
+        arch, _tables, _text, ranges = _hold_header(gguf_path)
+        if not arch:
+            return True
+        return bool(ranges) and all(_range_cached(*r) for r in ranges)
+    except Exception:
+        return False
+
+
+def _range_cached(path: str, offset: int, nbytes: int) -> bool:
+    """Every sampled page of ``nbytes`` at ``offset`` of ``path`` is in the
+    page cache (mincore over a map that reads nothing)."""
+    import ctypes
+
+    libc = ctypes.CDLL(None, use_errno=True)
+    libc.mmap.restype = ctypes.c_void_p
+    libc.mmap.argtypes = [ctypes.c_void_p, ctypes.c_size_t, ctypes.c_int,
+                          ctypes.c_int, ctypes.c_int, ctypes.c_int64]
+    libc.munmap.argtypes = [ctypes.c_void_p, ctypes.c_size_t]
+    libc.mincore.argtypes = [ctypes.c_void_p, ctypes.c_size_t,
+                             ctypes.c_void_p]
+    page = os.sysconf("SC_PAGE_SIZE")
+    start = offset // page * page
+    span = offset + nbytes - start
+    if nbytes <= 0:
+        return True
+    fd = os.open(path, os.O_RDONLY)
+    try:
+        addr = libc.mmap(None, span, 0x1, 0x0001, fd, start)
+        if not addr or addr == ctypes.c_void_p(-1).value:
+            return False
+        try:
+            pages = -(-span // page)
+            n = min(_CACHE_SAMPLES, pages)
+            vec = ctypes.c_ubyte(0)
+            for i in range(n):
+                k = i * pages // n
+                if libc.mincore(addr + k * page, page,
+                                ctypes.byref(vec)) != 0:
+                    return False
+                if not vec.value & 1:
+                    return False
+            return True
+        finally:
+            libc.munmap(addr, span)
+    finally:
+        os.close(fd)
 
 
 def gathered_hold_bytes(gguf_path: str, budget: int | None = None,
@@ -884,7 +963,7 @@ def gathered_hold_bytes(gguf_path: str, budget: int | None = None,
         from gmlx.device import stream_budget_bytes
         from gmlx.stream.table_stream import unflagged_tables_stream
 
-        arch, tables, text = _hold_header(gguf_path)
+        arch, tables, text, _ = _hold_header(gguf_path)
         if not (arch and tables and text):
             return 0
         if budget is None:
@@ -1058,22 +1137,37 @@ def preload_gate(weight_bytes: float, model_id: str, *,
     # The memory the residency keep-alive holds wired reads as used by the
     # kernel gate; the load waits until it has lapsed.
     yield_for_load()
-    head = headroom_bytes()
     engaged = cap_applies()
     budget = working_budget_bytes()
     ws = working_set_bytes()
-    if (not engaged and head is not None and budget is not None
-            and ws is not None):
-        # headroom_bytes() is measured against Metal's full recommended
-        # working set; a load is judged against the serve ceiling (margin
-        # and kernel reserve, ceiling_bytes), the same ceiling the boot
-        # table and request admission use. Judged raw, the gate admitted
-        # an 86.7 GB load next to a pinned 31.5 GB resident (118 GB on a
-        # 112 GB wire limit) and Metal OOM'd in the mmap warm (2026-08-25).
-        # Under the wired cap, the headroom is measured against the cap.
-        head -= max(0.0, ws - budget)
-    if head is not None and reserved_bytes > 0:
-        head -= reserved_bytes
+
+    def measure():
+        head = headroom_bytes()
+        if (not engaged and head is not None and budget is not None
+                and ws is not None):
+            # headroom_bytes() is measured against Metal's full
+            # recommended working set; a load is judged against the serve
+            # ceiling (margin and kernel reserve, ceiling_bytes), the same
+            # ceiling the boot table and request admission use. Judged
+            # raw, the gate admitted an 86.7 GB load next to a pinned
+            # 31.5 GB resident (118 GB on a 112 GB wire limit) and Metal
+            # OOM'd in the mmap warm (2026-08-25). Under the wired cap,
+            # the headroom is measured against the cap.
+            head -= max(0.0, ws - budget)
+        if head is not None and reserved_bytes > 0:
+            head -= reserved_bytes
+        return head
+
+    from gmlx.stream.table_hold import (Held, await_dropping, dropping,
+                                        reclaim_held_tables,
+                                        reclaimable_bytes)
+
+    head = measure()
+    if head is not None and weight_bytes > head and dropping():
+        # A table a reclaim asked for without waiting is still in memory
+        # until its worker's next step: the load short of it waits.
+        await_dropping()
+        head = measure()
     kept = (f" less the {reserved_bytes / GB:.1f} GB ring and KV room a "
             "resident streamed model keeps"
             if reserved_bytes > 0 else "")
@@ -1093,9 +1187,6 @@ def preload_gate(weight_bytes: float, model_id: str, *,
             f"working set {head / GB:.1f} GB{kept} (resident models are "
             f"pinned or busy). Retry when a slot frees, or "
             f"GMLX_OVERCOMMIT=1 overrides.", quiet=quiet)
-    from gmlx.stream.table_hold import (Held, reclaim_held_tables,
-                                        reclaimable_bytes)
-
     # The headroom counts the tables held in memory as room: the load
     # takes it only once they are dropped. One that left since the read
     # is freed room.
@@ -1111,15 +1202,19 @@ def preload_gate(weight_bytes: float, model_id: str, *,
                    "another model holds in memory to be dropped. Retry "
                    "shortly.", quiet=quiet)
     tables = Held()
+    held = bool(tables.nbytes or dropping())
     try:
+        # Beside held tables, the memory is judged first as it is now: a
+        # load they leave short has them dropped before any wait for
+        # memory to settle.
         _kernel_gate(weight_bytes, model_id, reserved_ram_bytes,
                      ram_floor_bytes, streaming=streaming,
-                     quiet=quiet or bool(tables.nbytes))
+                     quiet=quiet or held, settle=not held)
     except LoadDeferred:
         # The memory not wired holds the tables: drop them, and judge
         # again.
-        if not (reclaim_held_tables(reclaimable_bytes())
-                or tables.freed()):
+        freed = reclaim_held_tables(reclaimable_bytes()) + await_dropping()
+        if not (freed or tables.freed() or held):
             raise
         _kernel_gate(weight_bytes, model_id, reserved_ram_bytes,
                      ram_floor_bytes, streaming=streaming, quiet=quiet)
@@ -1181,7 +1276,8 @@ def _settle_unwired(sample, free, need: float):
 def _kernel_gate(weight_bytes: float, model_id: str,
                  reserved_bytes: float = 0.0,
                  floor_bytes: float = 0.0, *,
-                 streaming: bool = False, quiet: bool = False) -> None:
+                 streaming: bool = False, quiet: bool = False,
+                 settle: bool = True) -> None:
     """The kernel's side of the same question: MLX accounting cannot see
     other processes' pages (2026-08-25: another process's wired memory
     let an 81 GB load through and Metal OOM'd). The weights wire once
@@ -1194,7 +1290,8 @@ def _kernel_gate(weight_bytes: float, model_id: str,
     keeps (``preload_gate``), held back too, and ``floor_bytes`` the host
     floor its arena leaves free. Both floors are free RAM kept for the
     system, so the larger one applies. ``streaming`` marks a load whose
-    every-token weights are mlocked."""
+    every-token weights are mlocked. ``settle`` False judges the memory
+    once, without waiting for it to rise (``_settle_unwired``)."""
     try:
         from .governor import armed_kernel_floor_bytes
         from .kernel_vm import unwired_bytes
@@ -1210,7 +1307,8 @@ def _kernel_gate(weight_bytes: float, model_id: str,
     hold = floor + max(0.0, float(reserved_bytes))
     if need <= 0 or free is None or need <= free - hold:
         return
-    free = _settle_unwired(unwired_bytes, free, need + hold)
+    if settle:
+        free = _settle_unwired(unwired_bytes, free, need + hold)
     if free is None or need <= free - hold:
         return
     kept = (f" and the {reserved_bytes / GB:.1f} GB of KV room, ring and "

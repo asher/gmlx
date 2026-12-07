@@ -149,9 +149,13 @@ when `serve` needs the memory for another model or the prompt cache, it
 drops the table between two forward passes, before that memory is used,
 and reads it from the file from then on. A command that judges no memory
 before its load, such as `gmlx kld` or `train`, reads the table from the
-file. Other models read their tables from the file whenever the rest fits
-the budget, whole file over it or not, since a table read costs them a few
-KB per token. Each load that reads its tables from the file says so:
+file. Qwen4 and Qwen3.8-Flash-Next hold their table only when the page
+cache holds it already, so a first load from the disk starts as soon as
+one that reads the table from the file, and in `serve` only when the
+loaded models stay inside `budget_gb` with it. Other models read their
+tables from the file whenever the rest fits the budget, whole file over it
+or not, since a table read costs them a few KB per token. Each load that
+reads its tables from the file says so:
 
 ```text
 [stream] per-layer embedding table of 28.8 GB offloaded to disk

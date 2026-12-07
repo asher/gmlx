@@ -82,7 +82,7 @@ class ArchTables(NamedTuple):
     file_rows_cache_bytes: int = 0
     # A row read from the file still costs a step its wait on the read
     # (hy_v4_flash: 0.5 ms a decode token, a fifth of a prefill chunk;
-    # qwen4exp: 2 to 4% of a decode step or speculative round), so
+    # qwen4exp: 2 to 3% of a decode step or speculative round), so
     # the load holds the tables in memory whenever the whole of it fits
     # the budget, and reads them from the file only when it is over
     # (``tables_bring_under``), a stream flag or GMLX_STREAM_PLE=1 asks,
@@ -922,14 +922,54 @@ def _file_rows_max(kq) -> int:
     return _FILE_ROWS_MAX
 
 
+_ROW_CACHE_VARS = ("KQ_FILE_ROWS_CACHE", "KQ_FILE_ROWS_CACHE_BYTES")
+
+
+def _open_readahead(mod):
+    """The read-ahead of ``mod``'s table, or None when it has none open."""
+    ra = getattr(mod, "_kq_table_readahead", None)
+    return None if ra is None or getattr(ra, "_closed", True) else ra
+
+
+def _read_rows(mod, ra, x, kq):
+    """``kq.file_rows`` of the rows of ``x`` from ``ra``'s table, with the
+    row cache bound the table asks for set before mlx-kquant's first row
+    read, which reads it once."""
+    global _ROWS_CACHE_SET
+    want = getattr(mod, "_kq_rows_cache", 0)
+    if want and not _ROWS_CACHE_SET:
+        _ROWS_CACHE_SET = True
+        if not set(_ROW_CACHE_VARS) & _KQ_ENV.keys():
+            _KQ_ENV["KQ_FILE_ROWS_CACHE_BYTES"] = str(want)
+    return kq.file_rows(x, ra.path, ra.offset, ra.row_bytes, ra.rows,
+                        stream=table_stream())
+
+
+def _row_cache_slots(mod, row_bytes: int) -> int:
+    """The rows mlx-kquant's row cache keeps of ``mod``'s table, whose
+    rows are ``row_bytes``, as ``_read_rows`` sets its bound: 0 when it
+    keeps none."""
+    def num(name: str) -> int:
+        try:
+            return max(0, int(_KQ_ENV.get(name) or 0))
+        except ValueError:
+            return 0
+
+    if set(_ROW_CACHE_VARS) & _KQ_ENV.keys():
+        nbytes = num("KQ_FILE_ROWS_CACHE_BYTES")
+        return (nbytes // (row_bytes + 8) if nbytes
+                else num("KQ_FILE_ROWS_CACHE"))
+    return int(getattr(mod, "_kq_rows_cache", 0) or 0) // (row_bytes + 8)
+
+
 def _file_rows(mod, x, kq):
     """The rows of ``x`` read from the table's file, or None for the
     gather over the mapped table."""
-    global _FILE_ROWS_FAILED, _ROWS_CACHE_SET
+    global _FILE_ROWS_FAILED
     if not _file_rows_max(kq) or x.size > _FILE_ROWS_MAX:
         return None
-    ra = getattr(mod, "_kq_table_readahead", None)
-    if ra is None or getattr(ra, "_closed", True):
+    ra = _open_readahead(mod)
+    if ra is None:
         return None
     # A row file_rows cannot read comes back as zeros and is counted; the
     # count moves one call late, since this call's reads have not run.
@@ -940,15 +980,7 @@ def _file_rows(mod, x, kq):
             f"{bad} table rows could not be read from "
             f"{os.path.basename(ra.path)}; the output since the last "
             "check is not valid")
-    want = getattr(mod, "_kq_rows_cache", 0)
-    if want and not _ROWS_CACHE_SET:
-        # mlx-kquant reads the bound once, at its first row read.
-        _ROWS_CACHE_SET = True
-        if not ({"KQ_FILE_ROWS_CACHE", "KQ_FILE_ROWS_CACHE_BYTES"}
-                & _KQ_ENV.keys()):
-            _KQ_ENV["KQ_FILE_ROWS_CACHE_BYTES"] = str(want)
-    return kq.file_rows(x, ra.path, ra.offset, ra.row_bytes, ra.rows,
-                        stream=table_stream())
+    return _read_rows(mod, ra, x, kq)
 
 
 def _wrapped_class(cls, kquant: bool):
@@ -1249,9 +1281,9 @@ def table_row_record(model):
 
 def _replayed_rows(model, records) -> list:
     """(weak reference to the table module, int32 rows) of each table of
-    ``model`` that streams with a read-ahead: the rows a decode of
-    ``records`` reads from it, each once, in the order of its newest
-    read."""
+    ``model`` that streams with a read-ahead through a row cache: the rows
+    a decode of ``records`` reads from it, each once, in the order of its
+    newest read, and no more than the cache keeps, the newest."""
     import weakref
 
     import numpy as np
@@ -1268,42 +1300,58 @@ def _replayed_rows(model, records) -> list:
             if (ra is None or hasher is None
                     or not getattr(mod, "_kq_table_streamed", False)):
                 continue
+            slots = _row_cache_slots(mod, ra.row_bytes)
+            if not slots:
+                continue
             rows = np.concatenate([
                 hasher(np.asarray(r, dtype=np.int64)[None])[0].reshape(-1)
                 for r in records])
             rows = rows[(rows >= 0) & (rows < ra.rows)]
             _, last = np.unique(rows[::-1], return_index=True)
-            out.append((weakref.ref(mod),
-                        rows[np.sort(rows.size - 1 - last)].astype(np.int32)))
+            rows = rows[np.sort(rows.size - 1 - last)][-slots:]
+            out.append((weakref.ref(mod), rows.astype(np.int32)))
     return out
 
 
 def replay_table_rows(model, records):
     """The reads of the rows a decode of ``records`` reads from each table
-    of ``model`` that streams with a read-ahead, through ``_file_rows`` as
-    that decode reads them, so mlx-kquant's row cache holds them as it
-    would had the decode read the table from the file. ``records``: token
-    id arrays, each the history its first row hashes, then the decoded
-    tokens (``table_hold.row_record``). Oldest first, so a row read again
-    later keeps its slot, as in the decode. A generator that yields after
-    each read of at most ``_FILE_ROWS_MAX`` rows; it holds the tables
-    only weakly."""
+    of ``model`` that streams with a read-ahead, through the reads of
+    ``_file_rows``, so mlx-kquant's row cache holds them as it would had
+    the decode read the table from the file. ``records``: token id
+    arrays, each the history its first row hashes, then the tokens its
+    steps read (``table_hold.row_record``). Oldest first, so a row read
+    again later keeps its slot, as in the decode. A generator that yields
+    after each read of at most ``_FILE_ROWS_MAX`` rows; it holds the
+    tables only weakly. It stops at a row read that failed, and counts
+    as reported only the failures of its own reads: a decode's next read
+    reports the others (``_file_rows``)."""
     return _replay(_replayed_rows(model, records))
 
 
 def _replay(tables):
+    global _FILE_ROWS_FAILED
     import mlx_kquant as kq
 
     step = _file_rows_max(kq)
     for ref, rows in tables if step else ():
         for i in range(0, rows.size, step):
             mod = ref()
-            got = (None if mod is None else
-                   _file_rows(mod, mx.array(rows[i:i + step]), kq))
-            del mod
-            if got is None:
-                break
+            ra = None if mod is None else _open_readahead(mod)
+            if ra is None or kq.file_rows_failures() != _FILE_ROWS_FAILED:
+                # A decode's failed reads stay for its next read to report.
+                return
+            got = _read_rows(mod, ra, mx.array(rows[i:i + step]), kq)
+            del mod, ra
             mx.eval(got)
+            n = kq.file_rows_failures()
+            if n != _FILE_ROWS_FAILED:
+                # A failed row comes back as zeros: as many of the new
+                # failures are this read's own.
+                own = int(mx.sum(mx.all(got == 0, axis=-1)).item())
+                _FILE_ROWS_FAILED += min(own, n - _FILE_ROWS_FAILED)
+                _log.debug("[tables] %d rows of the held rows' reads "
+                           "failed; the reads stop", own)
+                return
             del got
             yield
 
@@ -1312,7 +1360,8 @@ def _credit_tracked_drop(model, nbytes: int) -> None:
     """Credit ``nbytes`` of tables that stream from an MLX-tracked map
     as the install of such a table does
     (``expert_streaming.install_expert_streaming``): the pager reclaims
-    their pages, so the memory accounting reads them as room."""
+    their pages, so the memory accounting reads them as room. The drop
+    runs while another model may build: its build credit stays."""
     from mlx.utils import tree_flatten
 
     from gmlx.gen.prefill_decay import (credit_streamed, end_build_credit,
@@ -1322,8 +1371,8 @@ def _credit_tracked_drop(model, nbytes: int) -> None:
     total = sum(a.nbytes for _, a in tree_flatten(model.parameters()))
     tracked_total = max(0.0, total - untracked_table_bytes(model)
                         - untracked_weight_bytes_for(key))
-    credit_streamed(key, nbytes, tracked_total, "table")
-    end_build_credit(key)
+    credit_streamed(key, nbytes, tracked_total, "table", window=False)
+    end_build_credit(key, window=False)
 
 
 def table_streaming_active(model) -> bool:

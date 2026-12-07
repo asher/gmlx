@@ -132,23 +132,29 @@ def test_a_second_model_loads_beside_hy4_flash_and_its_table_drops(
         pool.release(pool.acquire(OTHER, None, "auto"))
         assert _resident(pool) == {HY, OTHER}
         assert torn == []
-        assert [t for t, _ in hy.drops] == [hy.thread.ident]
         assert th.reclaimable_bytes() == 0
+        th.await_dropping()
+        assert [t for t, _ in hy.drops] == [hy.thread.ident]
     finally:
         hy.stop()
 
 
 def test_a_load_the_table_alone_cannot_make_room_for_evicts_after_it(
         monkeypatch):
-    # Eviction order: the held table goes first, and a model only when
-    # its room is not enough.
+    # Eviction order: the held table is asked for first, and a model goes
+    # only when its room is not enough.
     pool, torn, events = _pool(monkeypatch, 256, {HY: 163, OTHER: 180})
     pool.release(pool.acquire(HY, None, "auto"))
     hy = _Worker(monkeypatch, TABLE, events)
+    ask = th.reclaim_held_tables
+    monkeypatch.setattr(th, "reclaim_held_tables", lambda need, wait=True: (
+        events.append("ask"), ask(need, wait))[1])
     try:
         pool.release(pool.acquire(OTHER, None, "auto"))
-        assert events == ["drop", "evict"] and torn == [HY]
+        assert events.index("ask") < events.index("evict") and torn == [HY]
         assert _resident(pool) == {OTHER}
+        th.await_dropping()
+        assert sorted(events) == ["ask", "drop", "evict"]
     finally:
         hy.stop()
 
@@ -329,11 +335,13 @@ def test_a_load_into_the_held_table_s_room_drops_it_first(monkeypatch):
 def test_a_load_the_kernel_gate_defers_drops_the_table_and_is_judged_again(
         monkeypatch):
     # The memory not wired holds the table: the kernel gate passes once
-    # it is dropped.
+    # it is dropped. Beside the table it judges the memory as it is,
+    # without the wait for memory still being freed, so the drop comes
+    # first; the gate after the drop waits as on main.
     calls = []
 
-    def kernel(*a, quiet=False, **k):
-        calls.append(quiet)
+    def kernel(*a, quiet=False, settle=True, **k):
+        calls.append((quiet, settle))
         if th.reclaimable_bytes():
             raise cap.LoadDeferred("short")
 
@@ -343,7 +351,34 @@ def test_a_load_the_kernel_gate_defers_drops_the_table_and_is_judged_again(
         cap.preload_gate(40 * GB, "small")
         assert len(hy.drops) == 1
         # Judged quiet while a drop could make the room.
-        assert calls == [True, False]
+        assert calls == [(True, False), (False, True)]
+        calls.clear()
+        cap.preload_gate(40 * GB, "small")
+        assert calls == [(False, True)]
+    finally:
+        hy.stop()
+
+
+def test_a_load_beside_a_held_table_drops_it_before_the_memory_settles(
+        monkeypatch):
+    # The real kernel gate, the table wired: the memory not wired is
+    # short of the load until the drop, and would not rise without it.
+    # The drop comes first, and the gate after it passes at once.
+    import gmlx.serve.governor as gov
+    import gmlx.serve.kernel_vm as kvm
+
+    settles: list = []
+    monkeypatch.setattr(cap, "_settle_unwired",
+                        lambda sample, free, need: settles.append(free)
+                        or free)
+    monkeypatch.setattr(gov, "armed_kernel_floor_bytes", lambda: 4 * GB)
+    monkeypatch.setattr(kvm, "unwired_bytes",
+                        lambda: (60 + 63 * (not th.reclaimable_bytes())) * GB)
+    _gate(monkeypatch, 150, cap._kernel_gate)
+    hy = _Worker(monkeypatch, TABLE)
+    try:
+        cap.preload_gate(80 * GB, "large")
+        assert len(hy.drops) == 1 and settles == []
     finally:
         hy.stop()
 
@@ -469,9 +504,9 @@ def test_a_build_short_of_memory_drops_the_held_table_and_is_judged_again(
     hy = _Worker(monkeypatch, TABLE)
     checks = []
 
-    def keep_check(path, env=None, build_spec=None):
+    def keep_check(path, env=None, build_spec=None, settle=True):
         held = bool(th.reclaimable_bytes())
-        checks.append(held)
+        checks.append((held, settle))
         check = SimpleNamespace(fits=True, table_bytes=0, mtp_off=False,
                                 reason="")
         if held and short == "experts":
@@ -485,10 +520,134 @@ def test_a_build_short_of_memory_drops_the_held_table_and_is_judged_again(
     monkeypatch.setattr(pool, "_keep_check", keep_check)
     try:
         pool.release(pool.acquire(OTHER, None, "auto"))
-        assert checks == [True, False]
+        # Beside the table the memory is judged as it is, so the drop
+        # comes before any wait for memory still being freed.
+        assert checks == [(True, False), (False, True)]
         assert len(hy.drops) == 1 and torn == []
     finally:
         hy.stop()
+
+
+def _owing_holder(monkeypatch, nbytes, drops):
+    """A worker that holds ``nbytes`` and steps once, then reaches its next
+    step boundary only once ``go`` is set, as one inside a prefill chunk.
+    Each drop it runs is recorded and frees ``nbytes``."""
+    model = type("Model", (), {})()
+    ready, go, stop = threading.Event(), threading.Event(), threading.Event()
+
+    def drop(m):
+        drops.append(threading.get_ident())
+        th.released(m)
+        return nbytes
+
+    monkeypatch.setattr(tpr, "drop_held_tables", drop)
+
+    def run():
+        th.hold(model, nbytes)
+        th.at_step_boundary()
+        ready.set()
+        go.wait(10)
+        th.at_step_boundary()
+        stop.wait(10)
+        th.worker_exited()
+
+    t = threading.Thread(target=run, daemon=True)
+    t.start()
+    assert ready.wait(5)
+    return go, stop, t
+
+
+@pytest.mark.parametrize("load_gb", [40, 80])
+def test_a_load_waits_for_a_drop_it_did_not_wait_for_only_when_short(
+        monkeypatch, load_gb):
+    # The pool asked for the 63 GB table without waiting. 50 GB are free
+    # while the drop is owed: a 40 GB load goes on beside it, and an
+    # 80 GB one waits for the drop, then loads into its room.
+    import gmlx.gen.prefill_decay as pd
+
+    _gate(monkeypatch, 0)
+    free = {"gb": 50}
+    monkeypatch.setattr(pd, "headroom_bytes", lambda m=None: (
+        free["gb"] * GB + th.reclaimable_bytes()))
+    drops: list = []
+    go, stop, t = _owing_holder(monkeypatch, TABLE, drops)
+    owed_drop = tpr.drop_held_tables
+
+    def drop(m):
+        free["gb"] += TABLE // GB
+        return owed_drop(m)
+
+    monkeypatch.setattr(tpr, "drop_held_tables", drop)
+    try:
+        th.reclaim_held_tables(TABLE, wait=False)
+        assert th.dropping() == TABLE
+        threading.Timer(0.2, go.set).start()
+        cap.preload_gate(load_gb * GB, "load")
+        assert len(drops) == (load_gb > 50)
+    finally:
+        go.set()
+        stop.set()
+        t.join(5)
+
+
+def test_a_kernel_gate_short_beside_an_owed_drop_waits_for_it_unsettled(
+        monkeypatch):
+    # The memory not wired is short while the drop the pool asked for is
+    # owed: the gate judges it once, as it is, waits for the drop, and is
+    # judged again as on main.
+    calls = []
+
+    def kernel(*a, quiet=False, settle=True, **k):
+        calls.append((quiet, settle))
+        if th.dropping():
+            raise cap.LoadDeferred("short")
+
+    _gate(monkeypatch, 150, kernel)
+    drops: list = []
+    go, stop, t = _owing_holder(monkeypatch, TABLE, drops)
+    try:
+        th.reclaim_held_tables(TABLE, wait=False)
+        threading.Timer(0.2, go.set).start()
+        cap.preload_gate(40 * GB, "small")
+        assert len(drops) == 1
+        assert calls == [(True, False), (False, True)]
+    finally:
+        go.set()
+        stop.set()
+        t.join(5)
+
+
+def test_a_build_short_beside_the_drop_the_pool_did_not_wait_for_waits(
+        monkeypatch):
+    # 100 GB of Hy4-flash, its 63 GB table and a 120 GB load are over
+    # 256: the pool asks for the table and goes on. The build's check is
+    # short while the drop is owed: it is judged as it is, waits for the
+    # drop, and is judged again.
+    from types import SimpleNamespace
+
+    pool, torn, _ = _pool(monkeypatch, 256, {HY: 163, OTHER: 120})
+    pool.release(pool.acquire(HY, None, "auto"))
+    drops: list = []
+    go, stop, t = _owing_holder(monkeypatch, TABLE, drops)
+    checks = []
+
+    def keep_check(path, env=None, build_spec=None, settle=True):
+        owed = bool(th.reclaimable_bytes() or th.dropping())
+        checks.append((owed, settle))
+        check = SimpleNamespace(fits=not owed, table_bytes=0, mtp_off=False,
+                                reason="short")
+        return check, SimpleNamespace(bytes=0), 0
+
+    monkeypatch.setattr(pool, "_keep_check", keep_check)
+    try:
+        threading.Timer(0.2, go.set).start()
+        pool.release(pool.acquire(OTHER, None, "auto"))
+        assert checks == [(True, False), (False, True)]
+        assert len(drops) == 1 and torn == []
+    finally:
+        go.set()
+        stop.set()
+        t.join(5)
 
 
 def test_a_build_repriced_up_drops_the_held_table_before_it_evicts(
@@ -504,10 +663,15 @@ def test_a_build_repriced_up_drops_the_held_table_before_it_evicts(
     monkeypatch.setattr(pool, "_evict_for_room",
                         lambda incoming, **k: events.append("evict"))
     monkeypatch.setattr(pool, "_teardown_all", lambda torn, released: None)
+    ask = th.reclaim_held_tables
+    monkeypatch.setattr(th, "reclaim_held_tables", lambda need, wait=True: (
+        events.append("ask"), ask(need, wait))[1])
     pool._building = 50 * GB
     try:
         pool._fit_repriced(SimpleNamespace(footprint=120 * GB), OTHER, [])
-        assert events == ["drop", "evict"]
+        assert events.index("ask") < events.index("evict")
+        th.await_dropping()
+        assert sorted(events) == ["ask", "drop", "evict"]
     finally:
         pool._building = 0
         hy.stop()
@@ -879,12 +1043,147 @@ def test_a_reclaim_wakes_the_idle_serve_worker_for_its_drop(monkeypatch):
         _stop(rg, thread)
 
 
+def test_a_ready_worker_s_held_table_is_room_a_reclaim_drops(monkeypatch):
+    # The real serve loop: the pool prices the table as room once the
+    # model is ready, so from then on a reclaim drops it, before the
+    # worker's first wait for a request ends, here longer than any
+    # reclaim waits.
+    import importlib
+
+    from test_generation_loop import _response_generator, _stop
+
+    importlib.import_module("gmlx._vendor.mlx_vlm.server.generation")
+    rg = _response_generator(monkeypatch)
+    model = type("Model", (), {})()
+    drops: list = []
+
+    def drop(m):
+        drops.append(threading.get_ident())
+        th.released(m)
+        return TABLE
+
+    monkeypatch.setattr(tpr, "drop_held_tables", drop)
+    monkeypatch.setattr(th, "_WAIT_S", 5.0)
+    rg._initialize_model = lambda: th.hold(model, TABLE)
+    collect = rg._collect_pending_requests
+    rg._collect_pending_requests = lambda **kw: collect(
+        **{**kw, "idle_timeout": 600.0})
+    thread = threading.Thread(target=rg._run_impl, daemon=True)
+    thread.start()
+    try:
+        assert rg._ready.wait(5)
+        assert th.reclaimable_bytes() == TABLE
+        assert th.reclaim_held_tables(TABLE) == TABLE
+        assert drops == [thread.ident]
+    finally:
+        _stop(rg, thread)
+
+
+def test_an_idle_worker_drops_its_table_before_a_held_store_runs(
+        monkeypatch):
+    # The real serve loop, idle with a prompt cache store held for its
+    # grace: a reclaim's wake ends the wait, and the drop runs before the
+    # store, which would keep the load that asked waiting.
+    import importlib
+    import sys
+    import types
+
+    from test_generation_loop import _response_generator, _stop
+
+    importlib.import_module("gmlx._vendor.mlx_vlm.server.generation")
+    rg = _response_generator(monkeypatch)
+    model = type("Model", (), {})()
+    events: list = []
+    stored = threading.Event()
+
+    def drop(m):
+        events.append("drop")
+        th.released(m)
+        return TABLE
+
+    def run_held_stores(when):
+        events.append("store")
+        time.sleep(1.0)
+        stored.set()
+
+    monkeypatch.setattr(tpr, "drop_held_tables", drop)
+    monkeypatch.setitem(sys.modules, "gmlx.spec.speculative",
+                        types.SimpleNamespace(
+                            has_held_stores=lambda: not stored.is_set(),
+                            held_store_grace_s=lambda: 600.0,
+                            run_held_stores=run_held_stores))
+    monkeypatch.setattr(th, "_WAIT_S", 5.0)
+    rg._initialize_model = lambda: th.hold(model, TABLE)
+    thread = threading.Thread(target=rg._run_impl, daemon=True)
+    thread.start()
+    try:
+        assert rg._ready.wait(5)
+        t0 = time.monotonic()
+        assert th.reclaim_held_tables(TABLE) == TABLE
+        assert time.monotonic() - t0 < 0.5
+        assert stored.wait(5) and events == ["drop", "store"]
+    finally:
+        _stop(rg, thread)
+
+
+def test_a_reclaim_queues_no_wake_behind_a_full_batch(monkeypatch):
+    # The real serve loop at max_num_seqs 1, its one request decoding:
+    # the worker drops the table at its next step without a wake, which
+    # would wait behind the full batch as a queued request.
+    import importlib
+    import types
+
+    from test_generation_loop import _Batch, _response_generator, _stop
+
+    gen = importlib.import_module("gmlx._vendor.mlx_vlm.server.generation")
+    finish = threading.Event()
+
+    class _Decode(_Batch):
+        def next(self, **kw):
+            time.sleep(0.002)
+            return [], [types.SimpleNamespace(
+                uid=self.uid, token=7, token_logprob=None,
+                finish_reason="stop" if finish.is_set() else None)]
+
+    rg = _response_generator(monkeypatch)
+    monkeypatch.setattr(gen, "BatchGenerator", _Decode)
+    monkeypatch.setattr(gen, "get_max_num_seqs", lambda: 1)
+    del rg._step
+    rg._stream_text = lambda info, tok, finish: ""
+    model = type("Model", (), {})()
+
+    def drop(m):
+        th.released(m)
+        return TABLE
+
+    monkeypatch.setattr(tpr, "drop_held_tables", drop)
+    monkeypatch.setattr(th, "_WAIT_S", 5.0)
+    rg._initialize_model = lambda: th.hold(model, TABLE)
+    thread = threading.Thread(target=rg._run_impl, daemon=True)
+    thread.start()
+    try:
+        rq: queue.Queue = queue.Queue()
+        rg.requests.put(gen.QueuedGenerationRequest(
+            rqueue=rq, raw_inputs={"input_ids": None, "audio_clips": []},
+            prompt_tokens=2, args=gen.GenerationArguments(max_tokens=10**6)))
+        assert isinstance(rq.get(timeout=5), gen.GenerationContext)
+        assert rq.get(timeout=5).token == 7
+        assert th.reclaim_held_tables(TABLE) == TABLE
+        assert rg.requests.qsize() == 0
+        finish.set()
+        while rq.get(timeout=5) is not None:
+            pass
+    finally:
+        _stop(rg, thread)
+
+
 def test_the_serve_worker_keeps_the_tokens_a_held_table_served(monkeypatch):
     # The real serve loop: a request decodes with the table held, then a
     # load asks for the table. The drop is handed the request's tokens,
-    # the history its first row hashes first, whose rows the idle worker
-    # reads into the row cache: a load that read the table from the file
-    # from the start read them there as it decoded.
+    # the history its first row hashes first, less the last token, which
+    # no step reads; the idle worker reads their rows into the row cache:
+    # a load that read the table from the file from the start read them
+    # there as it decoded.
     import importlib
     import types
 
@@ -911,6 +1210,7 @@ def test_the_serve_worker_keeps_the_tokens_a_held_table_served(monkeypatch):
     rg._stream_text = lambda info, tok, finish: ""
     model = type("Model", (), {})()
     replayed: list = []
+    handed = threading.Event()
 
     def drop(m):
         th.released(m)
@@ -918,6 +1218,7 @@ def test_the_serve_worker_keeps_the_tokens_a_held_table_served(monkeypatch):
 
     def replay(m, records):
         replayed.append([r.tolist() for r in records])
+        handed.set()
         return iter(())
 
     monkeypatch.setattr(tpr, "drop_held_tables", drop)
@@ -935,10 +1236,68 @@ def test_the_serve_worker_keeps_the_tokens_a_held_table_served(monkeypatch):
         assert [rq.get(timeout=5).token for _ in range(2)] == [7, 8]
         assert rq.get(timeout=5) is None
         assert th.reclaim_held_tables(TABLE) == TABLE
-        # The prompt is [1, 2].
-        assert replayed == [[[0, 1, 2, 7, 8]]]
+        # The worker hands the records over after the reclaim goes on.
+        assert handed.wait(5)
+        # The prompt is [1, 2]; no step reads the last token, 8.
+        assert replayed == [[[0, 1, 2, 7]]]
     finally:
         _stop(rg, thread)
+
+
+def test_a_dropped_table_s_rows_are_read_once_no_load_runs(monkeypatch):
+    # The idle worker reads a dropped table's rows into the row cache
+    # only while no model load runs: those reads would slow the load that
+    # had the table dropped. A load that starts stops them until it ends.
+    monkeypatch.setattr(th, "_LOADS", 0)
+    me = threading.get_ident()
+    reads: list = []
+    load = th.loading()
+
+    def replay(start_at):
+        for i in range(3):
+            reads.append(i)
+            if i == start_at:
+                load.__enter__()
+            yield
+
+    th._REPLAYS[me] = replay(None)
+    with th.loading():
+        th.at_step_boundary(idle=True)
+        assert reads == [] and me in th._REPLAYS
+    th.at_step_boundary(idle=True)
+    assert reads == [0, 1, 2] and th._REPLAYS == {}
+    reads.clear()
+    th._REPLAYS[me] = replay(0)
+    th.at_step_boundary(idle=True)
+    assert reads == [0] and me in th._REPLAYS
+    load.__exit__(None, None, None)
+    th.at_step_boundary(idle=True)
+    assert reads == [0, 1, 2] and th._REPLAYS == {}
+
+
+def test_a_pool_build_and_the_reclaim_before_it_run_as_a_load(monkeypatch):
+    # The reclaim that drops the table for a build and the build itself
+    # run as a load (``table_hold.loading``): the dropped table's rows
+    # wait for both.
+    monkeypatch.setattr(th, "_LOADS", 0)
+    pool, _, _ = _pool(monkeypatch, 256, {HY: 163, OTHER: 100})
+    seen: list = []
+    stock = pool._stock_get
+
+    def stock_get(*a, **k):
+        seen.append(("build", th._LOADS))
+        return stock(*a, **k)
+
+    reclaim = pool._reclaim_tables
+
+    def reclaim_tables(incoming):
+        seen.append(("reclaim", th._LOADS))
+        return reclaim(incoming)
+
+    monkeypatch.setattr(pool, "_stock_get", stock_get)
+    monkeypatch.setattr(pool, "_reclaim_tables", reclaim_tables)
+    pool.release(pool.acquire(OTHER, None, "auto"))
+    assert seen == [("reclaim", 1), ("build", 1)] and th._LOADS == 0
 
 
 def test_an_acquire_that_finds_the_entry_built_drops_no_table(monkeypatch):
@@ -980,11 +1339,40 @@ def test_a_load_whose_table_drop_did_not_run_is_deferred(monkeypatch):
         t.join(5)
 
 
-def test_a_pool_load_whose_table_drop_did_not_run_is_deferred(monkeypatch):
-    monkeypatch.setattr(th, "_WAIT_S", 0.3)
+def test_a_pool_load_does_not_wait_for_the_drop_it_asked_for(monkeypatch):
+    # The holder's worker is inside a long prefill, and its next step
+    # boundary, where the drop runs, is up to a chunk away. On main the
+    # load starts at once: the pool asks for the drop and goes on, and
+    # the build's memory checks wait for it only when they are short.
     pool, torn, _ = _pool(monkeypatch, 256, {HY: 163, OTHER: 100})
     pool.release(pool.acquire(HY, None, "auto"))
     model, t, stop = _holding_thread(TABLE)
+    try:
+        t0 = time.monotonic()
+        pool.release(pool.acquire(OTHER, None, "auto"))
+        assert time.monotonic() - t0 < 2.0
+        assert _resident(pool) == {HY, OTHER} and torn == []
+        assert th.dropping() == TABLE and th.reclaimable_bytes() == 0
+    finally:
+        stop.set()
+        t.join(5)
+
+
+def test_a_pool_load_whose_table_drop_failed_is_deferred(monkeypatch):
+    # The drop failed between the pool's read and its ask: the table
+    # stays in memory, and the load the footprints admitted with its room
+    # waits.
+    pool, torn, _ = _pool(monkeypatch, 256, {HY: 163, OTHER: 100})
+    pool.release(pool.acquire(HY, None, "auto"))
+    model, t, stop = _holding_thread(TABLE)
+    ask = th.reclaim_held_tables
+
+    def failed(need, wait=True):
+        for h in list(th._HOLDERS.values()):
+            th._leave(h, False)
+        return ask(need, wait)
+
+    monkeypatch.setattr(th, "reclaim_held_tables", failed)
     try:
         with pytest.raises(cap.LoadDeferred, match="lookup table"):
             pool.acquire(OTHER, None, "auto")
@@ -1074,9 +1462,9 @@ def _dropped_before_the_ask(monkeypatch, hy):
     caller's ask."""
     ask = th.reclaim_held_tables
 
-    def racing(need):
+    def racing(need, wait=True):
         th.released(hy.model)
-        return ask(need)
+        return ask(need, wait)
 
     monkeypatch.setattr(th, "reclaim_held_tables", racing)
 
@@ -1482,3 +1870,27 @@ def test_a_load_reads_the_hold_rule_s_header_once(monkeypatch, tmp_path):
     os.utime(path, ns=(st.st_atime_ns, st.st_mtime_ns + 1000))
     assert cap.gathered_hold_bytes(path) == table
     assert len(reads) > first
+
+
+def test_a_header_read_that_finds_no_figure_is_read_again(monkeypatch,
+                                                           tmp_path):
+    # A read of the header that finds no table bytes, here a scan that
+    # failed, is not kept for that version of the file: the next load
+    # reads it again and holds the table.
+    import gmlx.device as device
+    from gmlx.load.discovery import text_tensor_bytes
+
+    path, table = _qwen4_gguf(tmp_path)
+    whole = text_tensor_bytes(path)
+    monkeypatch.setattr(device, "stream_budget_bytes", lambda: whole)
+    monkeypatch.setattr(cap, "_HOLD_HEADERS", {}, raising=False)
+    real = cap.streamed_table_bytes
+    reads: list = []
+
+    def scan(p):
+        reads.append(p)
+        return real(p) if len(reads) > 1 else 0
+
+    monkeypatch.setattr(cap, "streamed_table_bytes", scan)
+    assert cap.gathered_hold_bytes(path) == 0
+    assert cap.gathered_hold_bytes(path) == table

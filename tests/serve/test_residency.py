@@ -1462,6 +1462,8 @@ def _table_only_header(monkeypatch, budget=130 * GB, unwired=1000 * GB,
     monkeypatch.setattr(cap, "streamed_expert_bytes", lambda p: 100 * GB)
     monkeypatch.setattr(cap, "streamed_table_bytes", lambda p: 30 * GB)
     monkeypatch.setattr(cap, "_table_shards", lambda p: ([p], "qwen4exp"))
+    # The page cache holds the table.
+    monkeypatch.setattr(cap, "table_pages_cached", lambda p: True)
     monkeypatch.setattr(disc, "text_tensor_bytes", lambda p: 150 * GB)
     monkeypatch.setattr(dev, "stream_budget_bytes", lambda: budget)
     monkeypatch.setattr(ts, "table_streaming_active",
@@ -1571,6 +1573,44 @@ def test_a_plain_build_whose_table_brings_it_under_prices_the_resident_experts(
         assert ts.table_hold_allowed("a.gguf")
         assert caplog.text.count(line) == 0
         assert "re-pricing" not in caplog.text
+
+
+@pytest.mark.parametrize("budget_gb,cached,holds", [
+    (200, True, True), (140, True, False), (200, False, False)])
+def test_a_build_holds_the_per_layer_table_inside_the_budget_from_the_cache(
+        monkeypatch, caplog, budget_gb, cached, holds):
+    """The 150 GB file under a 160 GB stream budget, whose check clears the
+    whole set: the load holds its 30 GB per-layer table only when the
+    loaded models stay inside the pool's budget with it (the 120 GB
+    footprint and the table: 150 GB), and the page cache holds it, since
+    a table read from the disk before the first token costs seconds a
+    load that reads it from the file starts without. Otherwise the load
+    reads the table from the file, as main does: the same price, the
+    same credit, and the same line."""
+    import gmlx.serve.capacity as cap
+    import gmlx.stream.table_stream as ts
+
+    monkeypatch.setattr(ts, "_FOR_MEMORY", set())
+    _table_only_header(monkeypatch, budget=160 * GB)
+    monkeypatch.setattr(cap, "table_pages_cached", lambda p: cached)
+    model = SimpleNamespace(_kq_streaming=False, tables=not holds)
+    pool, tables, credits, asked = _table_only_pool(monkeypatch, model)
+    pool._budget = int(budget_gb * GB)
+    with caplog.at_level("INFO", logger="gmlx.serve.residency"):
+        entry = pool.acquire("a.gguf", None, "auto",
+                             build_spec=SimpleNamespace(stream=None))
+    pool.release(entry)
+    assert ts.table_hold_allowed("a.gguf") == holds
+    assert entry.footprint == 120 * GB and tables == [120 * GB]
+    assert [c[1] for c in credits[0].values()] == ([] if holds
+                                                    else [30 * GB])
+    line = ("[stream] a.gguf: per-layer embedding table of "
+            f"{30 * GB / 1e9:.1f} GB offloaded to disk")
+    assert caplog.text.count(line) == (0 if holds else 1)
+    why = ("the page cache does not hold it" if not cached
+           else "with it, the loaded models pass the "
+           f"{budget_gb * GB / 1e9:.1f} GB budget")
+    assert caplog.text.count(why) == (0 if holds else 1)
 
 
 @pytest.mark.parametrize("tables,experts", [

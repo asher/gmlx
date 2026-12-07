@@ -8,7 +8,10 @@ one that is not (the held map streams MLX-tracked, as on main)."""
 from __future__ import annotations
 
 import importlib
+import os
 import queue
+import subprocess
+import sys
 import threading
 import time
 import types
@@ -282,13 +285,34 @@ def test_a_busy_qwen4_drops_its_table_between_two_steps(
         assert np.array_equal(got, ref), i
 
 
+# Set in the process the row cache test runs itself in.
+_CHILD = "GMLX_TEST_ROW_CACHE_CHILD"
+
+
 def test_after_the_drop_the_row_cache_holds_the_rows_the_held_table_read(
-        table_gguf, monkeypatch):
+        request, monkeypatch):
     """A request decodes with the table held, as the serve worker records
     it; a reclaim drops the table, and the idle worker reads the rows that
     request read into mlx-kquant's row cache. The same request decoded
     again reads every one of its rows there, as on a load that read the
-    table from the file from the start and served the request first."""
+    table from the file from the start and served the request first.
+    mlx-kquant reads its cache bound once a process, at its first row
+    read, so the test runs in a process of its own with the cache on."""
+    if os.environ.get(_CHILD):
+        _row_cache_holds_the_rows(request.getfixturevalue("table_gguf"),
+                                  monkeypatch)
+        return
+    env = {**os.environ, _CHILD: "1", "KQ_FILE_ROWS_CACHE_BYTES": str(1 << 20)}
+    env.pop("KQ_FILE_ROWS_CACHE", None)
+    run = subprocess.run(
+        [sys.executable, "-m", "pytest", "-q", "-p", "no:cacheprovider",
+         f"{__file__}::{request.node.name}"],
+        env=env, capture_output=True, text=True, timeout=600)
+    assert run.returncode == 0, run.stdout[-4000:] + run.stderr[-2000:]
+    assert "1 passed" in run.stdout, run.stdout[-4000:]
+
+
+def _row_cache_holds_the_rows(table_gguf, monkeypatch):
     import mlx_kquant as kq
 
     from gmlx.stream.expert_streaming import install_unflagged_tables
@@ -308,6 +332,8 @@ def test_after_the_drop_the_row_cache_holds_the_rows_the_held_table_read(
     for t in FORCED:
         _logits(m, t, cache)
         rec.append(t)
+    # The last token a request generates, which no step reads.
+    rec.append(FORCED[0])
     th.row_record_done(rec)
     held = th.reclaimable_bytes()
     assert held and th.reclaim_held_tables(1) == held
@@ -324,8 +350,9 @@ def test_after_the_drop_the_row_cache_holds_the_rows_the_held_table_read(
     before = kq.file_rows_cache_stats()
     th.at_step_boundary(idle=True)
     assert th._REPLAYS == {}
-    cache_on = kq.file_rows_cache_stats()[1] > before[1]
-    replayed = set(np.concatenate(reads).tolist()) if reads else set()
+    # The replay read its rows from the file into the cache.
+    assert kq.file_rows_cache_stats()[1] > before[1]
+    replayed = set(np.concatenate(reads).tolist())
     cache = _prefill(m)
     reads.clear()
     read = kq.file_rows_cache_stats()
@@ -333,7 +360,5 @@ def test_after_the_drop_the_row_cache_holds_the_rows_the_held_table_read(
         _logits(m, t, cache)
     decoded = set(np.concatenate(reads).tolist())
     assert decoded and decoded <= replayed
-    if cache_on:
-        # The row cache is on in this process: no row of the decode
-        # missed it.
-        assert kq.file_rows_cache_stats()[1] == read[1]
+    # No row of the decode missed the cache.
+    assert kq.file_rows_cache_stats()[1] == read[1]

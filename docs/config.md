@@ -153,8 +153,10 @@ its memory budget, 90% of the GPU working set, and keeps them there, and
 `disk` reads them from the GGUF. Under `auto`, Hy4-flash, Qwen4 and
 Qwen3.8-Flash-Next hold their tables when the whole model fits, and other
 models read them from the GGUF when the rest of the model fits the budget.
-A table held under `auto` gives way to another model's load or the prompt
-cache, and is read from the GGUF after.
+Qwen4 and Qwen3.8-Flash-Next hold theirs only when the loaded models stay
+inside [`budget_gb`](#serverbudget_gb) with them. A table held under `auto`
+gives way to another model's load or the prompt cache, and is read from
+the GGUF after.
 
 Each drafter has its own default `speculative_width_cap`, which
 [Several requests at once](speculative-decoding.md#several-requests-at-once)

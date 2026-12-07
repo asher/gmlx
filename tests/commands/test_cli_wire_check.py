@@ -224,6 +224,53 @@ def test_a_run_whose_tables_must_go_to_the_file_settles_too(
     assert ts.tables_for_memory(path)
 
 
+def test_a_run_short_of_its_held_table_waits_no_settle_for_it(
+        header, monkeypatch):
+    # Qwen4's 62 GB set, 22 GB of it the per-layer table its arch holds
+    # when the whole fits, with the memory not wired short of the whole
+    # and not of the rest. Main reads the table from the file, so its
+    # check fits at once: this one reads it from the file at once too,
+    # without the wait for memory still being freed.
+    import gmlx.serve.capacity as cap
+
+    path = header(62e9, experts=40e9, tables=22e9, budget_bytes=int(100e9),
+                  room=4 * GiB)
+    monkeypatch.setattr(cap, "gathered_hold_bytes", lambda p, *a, **k: 22e9)
+    monkeypatch.setattr(cap, "table_pages_cached", lambda p: True)
+    _box(host_box.mac(128)[0], unwired=60e9)
+    settles: list = []
+    monkeypatch.setattr(cap, "_settle_unwired",
+                        lambda sample, free, need: settles.append(need)
+                        or free)
+    args = _args(path)
+    cli.preload_wire_check(args, depth=4096)
+    assert settles == [] and not args.stream_experts
+    assert ts.tables_for_memory(path) and not ts.table_hold_allowed(path)
+
+
+@pytest.mark.parametrize("cached", [True, False])
+def test_a_run_holds_its_per_layer_table_only_from_the_page_cache(
+        header, monkeypatch, capsys, cached):
+    # The same set with the memory to hold it whole: the table is held
+    # when the page cache holds it. From the disk, the hold would read
+    # 22 GB before the first token; the run reads it from the file as
+    # main does, and says so.
+    import gmlx.serve.capacity as cap
+
+    path = header(62e9, experts=40e9, tables=22e9, budget_bytes=int(100e9),
+                  room=4 * GiB)
+    monkeypatch.setattr(cap, "gathered_hold_bytes", lambda p, *a, **k: 22e9)
+    monkeypatch.setattr(cap, "table_pages_cached", lambda p: cached)
+    monkeypatch.setattr(cap, "table_label", lambda p: "per-layer table")
+    _box(host_box.mac(128)[0], unwired=110e9)
+    args = _args(path)
+    cli.preload_wire_check(args, depth=4096)
+    assert not args.stream_experts and not ts.tables_for_memory(path)
+    assert ts.table_hold_allowed(path) is cached
+    said = "per-layer table of 22.0 GB offloaded to disk"
+    assert (said in capsys.readouterr().err) is not cached
+
+
 @pytest.mark.parametrize("drafter", [0, 4e9])
 def test_a_smaller_file_of_a_moe_never_keeps_less_in_memory(
         header, monkeypatch, drafter):
