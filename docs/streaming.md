@@ -137,17 +137,21 @@ In the last two cases, `run` and `chat` print why:
 A model that fits the budget without its lookup tables, such as
 Qwen3.8-Flash-Next UD-Q4_K_XL on a Mac with 128 GB, reads those tables from
 the file and keeps its experts in memory without the flag, and a folder
-scan leaves its entry without `stream: experts`. This holds whether or not
-the whole file is over the budget, since a table read costs a few KB per
-token. `GMLX_STREAM_PLE=0` keeps the tables in memory. A model's
-[`tables`](config.md#modelstables) key sets this per model: `memory` holds
-the tables whenever the whole model fits and never gives them up, and
-`disk` always reads them from the file. Hy4-flash holds its engram table
-when the whole model fits without the key, but the table gives way: when
-`serve` needs the memory for another model or the prompt cache, it drops
-the table between two forward passes, before that memory is used, and
-reads it from the file from then on. Each
-load that reads its tables from the file says so:
+scan leaves its entry without `stream: experts`. `GMLX_STREAM_PLE=0` keeps
+the tables in memory. A model's [`tables`](config.md#modelstables) key sets
+this per model: `memory` holds the tables whenever the whole model fits and
+never gives them up, and `disk` always reads them from the file. Without
+the key, Hy4-flash holds its engram table, and Qwen4 and
+Qwen3.8-Flash-Next their per-layer embedding table, when the whole model
+fits, since a decode step waits on the rows it reads from the file: Qwen4
+decodes 2 to 3% faster with its table held. The held table gives way:
+when `serve` needs the memory for another model or the prompt cache, it
+drops the table between two forward passes, before that memory is used,
+and reads it from the file from then on. A command that judges no memory
+before its load, such as `gmlx kld` or `train`, reads the table from the
+file. Other models read their tables from the file whenever the rest fits
+the budget, whole file over it or not, since a table read costs them a few
+KB per token. Each load that reads its tables from the file says so:
 
 ```text
 [stream] per-layer embedding table of 28.8 GB offloaded to disk
