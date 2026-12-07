@@ -1467,6 +1467,45 @@ def test_a_failed_drop_beside_busy_models_counts_for_the_next_load(
         t.join(5)
 
 
+def test_a_failed_drop_s_refit_asks_the_other_held_tables_first(
+        monkeypatch):
+    # Budget 256 GB: Hy4-flash 100 GB with a 63 GB table, B 30 GB holding
+    # 40 GB, and a 50 GB load, which asks for the 63 GB table. That drop
+    # fails: 243 GB of weights and B's 40 GB table are 283 GB. The refit
+    # counts B's table and asks for it, which brings the pool under its
+    # budget, so no model is evicted.
+    b_path = "/models/b.gguf"
+    pool, torn, _ = _pool(monkeypatch, 256, {HY: 163, b_path: 30,
+                                             OTHER: 50})
+    hy_model, go, stepped, stop, t = _failing_holder(monkeypatch, pool, HY)
+    pool.release(pool.acquire(b_path, None, "auto"))
+    b_model, bt, bstop = _holding_thread(40 * GB)
+
+    def drop(model):
+        if model is hy_model:
+            raise OSError("injected: the table does not map again")
+        th.released(model)
+        return 40 * GB
+
+    monkeypatch.setattr(tpr, "drop_held_tables", drop)
+    try:
+        pool.release(pool.acquire(OTHER, None, "auto"))
+        assert th.dropping() == TABLE
+        go.set()
+        assert stepped.wait(5)
+        assert th.failed_bytes(hy_model) == TABLE
+        pool._refit.join(5)
+        assert pool._resident_bytes() == 243 * GB
+        assert th.dropping() == 40 * GB and th.reclaimable_bytes() == 0
+        assert torn == [] and _resident(pool) == {HY, b_path, OTHER}
+    finally:
+        go.set()
+        stop.set()
+        t.join(5)
+        bstop.set()
+        bt.join(5)
+
+
 def test_a_lora_turn_whose_table_drop_did_not_run_does_not_book_its_room(
         monkeypatch):
     from test_lora_turn import image, turn

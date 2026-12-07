@@ -778,8 +778,10 @@ class _PoolCore:
         t.start()
 
     def _refit_tables(self) -> None:
-        """Evict LRU idle models until the pool fits its byte budget with
-        the tables whose drop failed, as a load over the budget does. A
+        """Fit the pool's byte budget with the tables whose drop failed,
+        as a load over the budget does: the tables other models hold in
+        memory count, and are asked to drop first, without a wait; then
+        LRU idle models are evicted for what those drops leave over. A
         pinned or busy model is never taken: with only those left, the
         pool stays over, as a load beside them does, and the next load
         judges it."""
@@ -793,6 +795,12 @@ class _PoolCore:
                     try:
                         while self._resident_bytes() > self._budget:
                             victim = min(
+        from gmlx.stream.table_hold import Held, reclaim_held_tables
+
+        tables = Held()
+        over = self._resident_bytes() + tables.nbytes - self._budget
+        if over > 0 and tables.nbytes:
+            reclaim_held_tables(min(over, tables.nbytes), wait=False)
                                 (e for e in self._entries.values()
                                  if not e.pinned and e.busy == 0),
                                 key=lambda e: e.seq, default=None)
