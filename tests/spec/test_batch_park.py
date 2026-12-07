@@ -6,7 +6,8 @@ import pytest
 import gmlx.spec.speculative as spec
 from gmlx.spec.speculative import _BatchPark
 
-from test_mtp_preempt_resume import _ArmableDrafter, _drive_armless, _VerifyEchoLM
+from test_mtp_preempt_resume import (VOCAB, _ArmableDrafter, _drive_armless,
+                                     _VerifyEchoLM)
 
 
 @pytest.fixture(autouse=True)
@@ -48,6 +49,19 @@ def test_a_window_that_loses_parks_and_the_cooldown_doubles():
     for _ in range(3):
         assert p.spec_round(2, 25.0, 3.0) is None
     assert p.cool == 4
+
+
+def test_a_slow_round_in_a_window_does_not_decide_it():
+    """A round that holds a joining prompt's prefill: the window's rate
+    reads the median round."""
+    lm = object()
+    p = _BatchPark(lm)
+    spec._PLAIN_STEP_MS[(id(lm), 2)] = [10.0]
+    # 3 tokens a row in 25 ms: 0.12 tok/ms against 0.1 plain.
+    for ms in (25.0, 2000.0):
+        assert p.spec_round(2, ms, 3.0) is None
+    assert p.spec_round(2, 25.0, 3.0) is None
+    assert p.ready()
 
 
 def test_a_width_without_a_plain_step_probes_one():
@@ -113,3 +127,24 @@ def test_the_loop_parks_a_losing_batch_and_rearms_after(plain_ms, parks):
     assert len(lm.plain_widths) >= 5 and set(lm.plain_widths) == {2}
     assert len(d.prefill_calls) == 2
     assert spec._plain_step_ms((id(lm), 2)) > plain_ms
+
+
+def test_a_parked_batch_left_with_one_row_rearms(monkeypatch):
+    """Row 0 finishes while the batch is parked for a long cooldown: the row
+    left alone re-arms through a capture round, not plain to its end."""
+    monkeypatch.setattr(spec, "_PARK_COOLDOWN", 1000)
+    lm = _VerifyEchoLM()
+    spec._PLAIN_STEP_MS[(id(lm), 2)] = [1e-6]
+    d = _ArmableDrafter(cap=0)
+    d.batch_park = True
+
+    def finish_row0(orig, tok):
+        return orig == 0 and len(lm.plain_widths) >= 2
+
+    out, lm, _ = _drive_armless(d, B=2, max_tokens=60, lm=lm,
+                                stop_check=finish_row0)
+    seq = [t[1] for t, _ in out if t[1] is not None]
+    assert seq == [(3 + i) % VOCAB for i in range(len(seq))]
+    assert set(lm.plain_widths) == {2}
+    assert len(d.prefill_calls) == 2 and d.prefill_calls[1][0] == 1
+    assert lm.verify_widths[-1] == 1

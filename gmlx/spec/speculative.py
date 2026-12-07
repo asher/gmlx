@@ -4182,7 +4182,9 @@ class _BatchPark:
     """Whether a batch of two or more rows speculates or decodes plain.
 
     A window of _PARK_WINDOW speculative rounds at one width gives the
-    batch's rate: tokens a row over the rounds' wall time. The plain step
+    batch's rate: tokens a row over the rounds at their median wall time,
+    so a round that holds a joining prompt's prefill does not decide the
+    window, as the plain step's median keeps it out of that. The plain step
     of that width (_PLAIN_STEP_MS, from parked rounds) gives the plain rate.
     With no plain step known, the batch parks _PARK_PROBE steps to measure
     one, then speculates again unless the window lost. A window that loses
@@ -4214,7 +4216,8 @@ class _BatchPark:
         if len(self.rounds) < _PARK_WINDOW:
             return None
         rounds, self.rounds = self.rounds, []
-        rate = sum(t for _, t in rounds) / max(1e-9, sum(m for m, _ in rounds))
+        ms = statistics.median(m for m, _ in rounds)
+        rate = sum(t for _, t in rounds) / max(1e-9, len(rounds) * ms)
         plain = _plain_step_ms((self.key, width))
         self.skip = _PARK_SKIP
         _round_log_note(f"park window B={width} rate={rate:.4f} tok/ms "
@@ -5021,9 +5024,10 @@ def _owned_decode_rounds_batch(
 
     def _resume_ready() -> bool:
         """A gated batch back under the cap may re-arm and speculate again,
-        once a park (_BatchPark) has run its steps."""
+        once a park (_BatchPark) has run its steps. A park holds a batch of
+        two or more rows: a row left alone re-arms at once."""
         if park is not None and parked_batch:
-            if not park.ready():
+            if len(active_idx) >= 2 and not park.ready():
                 return False
         elif not cap:
             return False
