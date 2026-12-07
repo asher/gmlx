@@ -394,18 +394,22 @@ class HyperConnection(nn.Module):
         """Whether the mixer has a plan to fold a combine into."""
         return self._fold_plan() is not None
 
-    def fold(self, h: mx.array, out: mx.array, inject: mx.array):
-        """``self(_hc_combine(h, out, inject))`` of one row in hc_fold's
-        kernels, the combine in the mixer's front, with the bits of the
-        combine and the kq op the call runs: (streams, mixed, inject), or
-        None where the mixer has no plan or the row is not one it takes."""
+    def fold(self, h: mx.array, out: mx.array, inject: mx.array, x16=None):
+        """``self(_hc_combine(h, out, inject), x16=x16)`` of one row in
+        hc_fold's kernels, the combine in the mixer's front, with the bits
+        of the combine and the kq op the call runs: (streams, mixed,
+        inject), or None where the mixer has no plan or the row is not one
+        it takes. ``x16`` (a list) gets the float32 row's copy in the
+        gain's dtype from the same kernel."""
         p = self._fold_plan()
         if p is None:
             return None
-        r = _hc_fold_run(p, h, out, inject)
+        r = _hc_fold_run(p, h, out, inject, x16 is not None)
         if r is None:
             return None
-        mixed, inj, hn = r
+        mixed, inj, hn, m16 = r
+        if m16 is not None:
+            x16.append(m16)
         return hn, mixed, inj
 
     def narrowed(self, h: mx.array, mixed: mx.array) -> bool:
@@ -830,7 +834,7 @@ def _mix_after(hc, h: mx.array, out: mx.array, inject: mx.array,
     With ``form`` (the model's, from hc_fold.fold_form at load) one row
     folds the combine into the mixer (HyperConnection.fold)."""
     if form is not None and kern and h.shape[0] * h.shape[1] == 1:
-        r = hc.fold(h, out, inject)
+        r = hc.fold(h, out, inject, x16)
         if r is not None:
             return r
     h = _hc_combine(h, out, inject, kern=kern)

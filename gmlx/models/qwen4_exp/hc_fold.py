@@ -285,6 +285,11 @@ _LANE_EPI_SRC = r"""
     mixed[d] = MT(m * 0.25f);
 """
 
+# The epilogues' row, and with a copy that row once more in the gain's
+# dtype, as a cast of the float32 row rounds it.
+_WRITE = "mixed[d] = MT(m * 0.25f);\n"
+_WRITE16 = "    mixed16[d] = H(MT(m * 0.25f));\n"
+
 _HALF = (mx.float16, mx.bfloat16)
 _LANES = (0, 4, 8, 16)
 _INT = re.compile(r"\s*[+-]?[0-9]+")
@@ -365,18 +370,22 @@ def _kernels():
 
     epi_ins = ["lo", "wu", "h", "inv", "gamma"]
     k = {(f, c): front(f, c) for f in ("fn", "jit") for c in (False, True)}
-    k["mr"] = mk("gmlx_q4_hcf_mr_epi", epi_ins, ["mixed"], _MR_EPI_SRC)
-    k["lane"] = mk("gmlx_q4_hcf_lane_epi", epi_ins, ["mixed"],
-                   _LANE_EPI_SRC)
+    for name, src in (("mr", _MR_EPI_SRC), ("lane", _LANE_EPI_SRC)):
+        k[name] = mk(f"gmlx_q4_hcf_{name}_epi", epi_ins, ["mixed"], src)
+        assert src.count(_WRITE) == 1
+        k[name + "16"] = mk(f"gmlx_q4_hcf_{name}_epi16", epi_ins,
+                            ["mixed", "mixed16"],
+                            src.replace(_WRITE, _WRITE + _WRITE16))
     return k
 
 
-def _calls(kind: str, lanes: int, comb: bool, mt, h, gamma, wd, wi, e, wu,
-           *c):
+def _calls(kind: str, lanes: int, comb: bool, mt, both: bool, h, gamma, wd,
+           wi, e, wu, *c):
     """The two kernel calls of a plan (front ``kind``, with the combine of
     ``c`` = (out, inject) when ``comb``; the epilogue of ``lanes``; the row
-    in ``mt``) on inputs it has checked: (mixed, inject, streams) with a
-    combine, else (mixed, inject)."""
+    in ``mt``, and with ``both`` its copy in the gain's dtype) on inputs it
+    has checked: (mixed, inject), then the streams with a combine, then
+    the copy with ``both``."""
     kern = _kernels()
     D = h.shape[-1]
     LR = wd.shape[0]
@@ -403,35 +412,40 @@ def _calls(kind: str, lanes: int, comb: bool, mt, h, gamma, wd, wi, e, wu,
     lo, inj, inv = outs[0], outs[1], outs[2]
     hs = outs[3] if comb else h
     shape = (*hshape[:-2], D)
+    oshapes = [shape, shape] if both else [shape]
+    odtypes = [mt, H] if both else [mt]
+    sfx = "16" if both else ""
     if lanes:
-        mixed = kern["mr"](
+        m = kern["mr" + sfx](
             inputs=[lo, wu, hs, inv, gamma],
             template=[("D", D), ("LRR", LR), ("H", H), ("L", lanes),
                       ("MT", mt)],
             grid=(32 * (D * lanes // 128), 4, 1), threadgroup=(32, 4, 1),
-            output_shapes=[shape], output_dtypes=[mt])[0]
+            output_shapes=oshapes, output_dtypes=odtypes)
     else:
-        mixed = kern["lane"](
+        m = kern["lane" + sfx](
             inputs=[lo, wu, hs, inv, gamma],
             template=[("D", D), ("LRR", LR), ("H", H), ("MT", mt)],
             grid=(D, 1, 1), threadgroup=(256, 1, 1),
-            output_shapes=[shape], output_dtypes=[mt])[0]
-    return (mixed, inj, outs[3]) if comb else (mixed, inj)
+            output_shapes=oshapes, output_dtypes=odtypes)
+    return (m[0], inj) + ((outs[3],) if comb else ()) + tuple(m[1:])
 
 
 @functools.lru_cache(maxsize=None)
-def _fold_fn(kind: str, lanes: int, comb: bool, mt):
+def _fold_fn(kind: str, lanes: int, comb: bool, mt, both: bool = False):
     """_calls compiled: a repeat call replays its two kernels, with no
     kernel source written for them again."""
-    return mx.compile(functools.partial(_calls, kind, lanes, comb, mt))
+    return mx.compile(functools.partial(_calls, kind, lanes, comb, mt, both))
 
 
 class FoldPlan(NamedTuple):
     """What a mixer's fold reads, checked once (``plan``): the compiled
-    calls with and without a combine, the width, the eps array and the
-    weights."""
+    calls with and without a combine, and with a combine and the 16-bit
+    copy of a float32 row (None for a row in the gain's dtype), the width,
+    the eps array and the weights."""
     comb: object
     plain: object
+    comb16: object
     D: int
     e: mx.array
     gamma: mx.array
@@ -468,45 +482,52 @@ def plan(gamma, wd, wi, wu, eps, mixed_dtype=None, form=None):
     e = _EPS.get(eps)
     if e is None:
         e = _EPS[eps] = mx.array([eps], dtype=mx.float32)
-    return FoldPlan(_fold_fn(kind, lanes, True, mt),
-                    _fold_fn(kind, lanes, False, mt), D, e, gamma, wd, wi, wu)
+    return FoldPlan(
+        _fold_fn(kind, lanes, True, mt), _fold_fn(kind, lanes, False, mt),
+        _fold_fn(kind, lanes, True, mt, True) if mixed_dtype is None else None,
+        D, e, gamma, wd, wi, wu)
 
 
 _OUT = (mx.float16, mx.bfloat16, mx.float32)
 
 
-def run(p: FoldPlan, h, out=None, inject=None):
+def run(p: FoldPlan, h, out=None, inject=None, also16: bool = False):
     """The plan's mixer of one row of float32 streams ``h`` [..., 4, D]:
-    (mixed, inject, streams) of ``h + out * inject`` with ``out``, else
-    (mixed, inject, None); None where the row is not one the kernels
-    take."""
+    (mixed, inject, streams, copy) of ``h + out * inject`` with ``out``,
+    else with streams None. ``also16`` with a float32 row and a combine:
+    copy is ``mixed.astype(gain dtype)`` from the same kernel, else None.
+    None where the row is not one the kernels take."""
     sh = h.shape
     if (h.dtype != mx.float32 or len(sh) < 2 or sh[-1] != p.D
             or sh[-2] != 4 or h.size != 4 * p.D):
         return None
     if out is None:
         mixed, inj = p.plain(h, p.gamma, p.wd, p.wi, p.e, p.wu)
-        return mixed, inj, None
+        return mixed, inj, None, None
     if (out.dtype not in _OUT or out.size != p.D
             or inject.dtype != mx.float32 or inject.size != 4):
         return None
-    return p.comb(h, p.gamma, p.wd, p.wi, p.e, p.wu, out, inject)
+    if also16 and p.comb16 is not None:
+        return p.comb16(h, p.gamma, p.wd, p.wi, p.e, p.wu, out, inject)
+    return (*p.comb(h, p.gamma, p.wd, p.wi, p.e, p.wu, out, inject), None)
 
 
 def hc_fold_mix(h, gamma, wd, wi, wu, eps, mixed_dtype=None, comb=None,
-                form=None):
+                form=None, also16=False):
     """(mixed, inject, hn) of the mixer of one row of streams ``h``
     [..., 4, D], q8_0 down ``wd`` and up ``wu``, float32 inject ``wi``.
     With ``comb`` (out, inject): the mixer of ``h + out * inject``, and
-    ``hn`` those streams; without, ``hn`` is None. ``form``: kq_form()'s,
-    read now when None. None where kq runs a form not copied here or the
-    kernels do not take the inputs: plan, then run."""
+    ``hn`` those streams; without, ``hn`` is None. ``also16``: the copy of
+    run appended. ``form``: kq_form()'s, read now when None. None where kq
+    runs a form not copied here or the kernels do not take the inputs:
+    plan, then run."""
     if mx.default_device().type != mx.DeviceType.gpu:
         return None
     p = plan(gamma, wd, wi, wu, eps, mixed_dtype, form)
     if p is None:
         return None
-    return run(p, h, *(comb or ()))
+    r = run(p, h, *(comb or ()), also16=also16)
+    return r if r is None or also16 else r[:3]
 
 
 def fold_form():

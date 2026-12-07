@@ -595,11 +595,13 @@ def _kv_heads_tiled(gdn) -> int:
     return int(bool(getattr(gdn, "gdn_kv_tiled", False)))
 
 
-def _qkvz_one_row(gdn, inputs):
+def _qkvz_one_row(gdn, inputs, x16=None):
     """(qkv, z) of one row as one k-quant call on the file's merged
     ``attn_qkv_gate`` rows, which both members view (``_qkvz_rows``, set
     at install), else None: more rows, or a member replaced or wrapped
-    since (an adapter, a CPU pin)."""
+    since (an adapter, a CPU pin). ``x16``: float32 ``inputs`` already in
+    the 16-bit dtype the call casts them to (``_x16_serves``), read in
+    their place."""
     r = gdn.__dict__.get("_qkvz_rows")
     if r is None or inputs.size != inputs.shape[-1]:
         return None
@@ -611,7 +613,7 @@ def _qkvz_one_row(gdn, inputs):
 
     if not _kq_fused_device_ok(qm, zm):
         return None
-    y = fused(inputs)
+    y = fused(x16 if _x16_serves(x16, inputs) else inputs)
     return y[..., :n], y[..., n:]
 
 
@@ -648,7 +650,7 @@ def _gdn_fused_decode_body(self, inputs, cache, *, vlm_cache_advance=False,
         a = zba[..., vd + hv:]
     else:
         # One rotation feeds both projections on a Hadamard-folded file.
-        qkv_z = _qkvz_one_row(self, inputs)
+        qkv_z = _qkvz_one_row(self, inputs, x16)
         if qkv_z is None:
             qkv_z = shared_linears((self.in_proj_qkv, self.in_proj_z), inputs)
         qkv, z = qkv_z

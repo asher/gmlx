@@ -272,7 +272,7 @@ fusions.
 | `GMLX_Q4_HC_JIT=0` | Run the Qwen4 hyper-connection mix (q8_0 down, float up) as the kq op, not two kernels built for its shapes. Same bits, slower decode. |
 | `GMLX_Q4_HC_FOLD=0` | A one-row Qwen4 decode step adds each layer output to the residual streams as a kernel of its own, then runs the hyper-connection mix (q8_0 down and up) as the kq op, not the add inside the mix's first kernel. Same bits, slower decode. |
 | `GMLX_Q4_QSA_CORE=0` | Run the Qwen4 decode attention of a float32 query over a float32 copy of the cache rows it reads, not in place. Same bits, slower decode. |
-| `GMLX_Q4_MIXED16=0` | The Qwen4 decode mixer writes no 16-bit copy of its row for the GDN b and a rows. Same bits, slower decode. |
+| `GMLX_Q4_MIXED16=0` | The Qwen4 decode mixer writes no 16-bit copy of its row for the GDN's k-quant rows (b and a, qkv and z), which then cast the row themselves. Same bits, slower decode. |
 | `MLX_BFS_MAX_WIDTH=20` | A Qwen4 model keeps MLX's default eval tape width, not 64. Same bits, slower decode at 4 and 8 rows. Read at the process's first eval. |
 | `GMLX_Q4_HC_MIX_NARROW=0` | The Qwen4 and Flash-Next one-op mix keeps its mixed row float32 at decode. Past 2,048 tokens a few selected blocks differ. |
 | `GMLX_Q4_MTP_VERIFY_ROWS=N` | A Qwen4 or Flash-Next MTP batch drafts no more than keeps its verify within N rows, all rows together, and at least one token a row. Default 16. |
