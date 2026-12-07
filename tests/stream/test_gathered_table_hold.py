@@ -154,8 +154,12 @@ def test_a_held_table_drops_to_an_untracked_map_under_the_cap(
     """A serve process decides the wired cap on its models before any
     check latches a hold, as on main. The held table loads MLX-tracked;
     its drop maps it again outside MLX's tracker and frees the held map,
-    pins no wired limit, and gathers the same rows."""
+    pins no wired limit, and gathers the same rows. The hold read the
+    header the drop needs, so the drop, which a load waits on, reads
+    none."""
     import mlx_kquant as kq
+
+    import gmlx.load.headerscan as hs
 
     path, table = q4_gguf
     assert capacity.decide_cap([(path, None)])
@@ -173,7 +177,12 @@ def test_a_held_table_drops_to_an_untracked_map_under_the_cap(
     assert ts.hold_gathered_tables(model, path) == table
     held = _settled()
     stock = mx.set_wired_limit
+    reads: list = []
+    scan = hs.scan_gguf
+    monkeypatch.setattr(hs, "scan_gguf",
+                        lambda p, *a, **k: reads.append(p) or scan(p, *a, **k))
     assert ts.drop_gathered_tables(model) == table
+    assert reads == []
     emb = model.model.ple_embed
     assert emb._kq_table_untracked and emb._kq_table_streamed
     assert held - _settled() >= table

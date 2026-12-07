@@ -22,6 +22,7 @@ from test_config_synth import _QWEN4EXP_SHAPES, _qwen4exp_meta
 
 import gmlx.device as device
 import gmlx.gen.prefill_decay as pd
+import gmlx.load.headerscan as hs
 import gmlx.serve.capacity as capacity
 import gmlx.stream.table_hold as th
 import gmlx.stream.table_pread as tpr
@@ -226,13 +227,21 @@ def test_a_busy_qwen4_drops_its_table_between_two_steps(
         assert capacity.decide_cap([(path, None)])
     want = _read_from_the_file(path, load)
 
-    steps, drops = [], []
+    steps, drops, reads = [], [], []
     rg, state = _worker(path, load, steps)
     real = tpr.drop_held_tables
+    scan = hs.scan_gguf
 
     def drop(model):
         drops.append((threading.get_ident(), len(steps)))
-        return real(model)
+        # The hold read the headers the drop needs, the read-ahead's too.
+        monkeypatch.setattr(hs, "scan_gguf",
+                            lambda p, *a, **k: reads.append(p)
+                            or scan(p, *a, **k))
+        try:
+            return real(model)
+        finally:
+            monkeypatch.setattr(hs, "scan_gguf", scan)
 
     monkeypatch.setattr(tpr, "drop_held_tables", drop)
     thread = threading.Thread(target=rg._run, daemon=True)
@@ -255,7 +264,7 @@ def test_a_busy_qwen4_drops_its_table_between_two_steps(
         # From this thread, as a load or a cache asks: it waits for the
         # worker's drop at its next step boundary.
         assert th.reclaim_held_tables(1) == held
-        assert drops == [(thread.ident, ASKED_AT)]
+        assert drops == [(thread.ident, ASKED_AT)] and reads == []
         assert th.reclaimable_bytes() == 0
         assert ts.table_streaming_active(state["m"])
         assert bool(getattr(table, "_kq_table_untracked", False)) == capped

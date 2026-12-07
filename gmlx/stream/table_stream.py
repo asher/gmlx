@@ -1062,12 +1062,16 @@ def install_table_streaming(model) -> tuple[int, list[str]]:
 
 class _HeldTable:
     """Where a table held by its arch's rule sits: the model's GGUF, the
-    shard that holds the table, and its wire name."""
+    shard that holds the table, and its wire name. Read from the headers
+    at the hold, so the drop reads none: the shard's other tensors, which
+    its map skips, and the tables' sources, which the read-ahead reads."""
 
-    __slots__ = ("path", "shard", "name")
+    __slots__ = ("path", "shard", "name", "skip", "sources")
 
-    def __init__(self, path: str, shard: str, name: str):
+    def __init__(self, path: str, shard: str, name: str,
+                 skip: list | None = None, sources: dict | None = None):
         self.path, self.shard, self.name = path, shard, name
+        self.skip, self.sources = skip, sources
 
 
 def hold_gathered_tables(model, gguf_path: str | None) -> int:
@@ -1089,7 +1093,11 @@ def hold_gathered_tables(model, gguf_path: str | None) -> int:
     from gmlx.load.headerscan import scan_gguf
     from gmlx.load.preflight import find_split_shards
 
+    from .table_pread import _table_sources
+
     where: dict[str, str] = {}
+    names: dict[str, list] = {}
+    sources: dict = {}
     held = 0
     for host in _table_hosts(model):
         spec = STREAMABLE_TABLES.get(getattr(host, "model_type", None))
@@ -1100,15 +1108,19 @@ def hold_gathered_tables(model, gguf_path: str | None) -> int:
                 continue
             if not where and spec is not None:
                 pattern = re.compile(spec.name_pattern)
-                where = {t.name: s
-                         for s in find_split_shards(gguf_path) or [gguf_path]
-                         for t in scan_gguf(s, array_limit=0).tensors
-                         if pattern.fullmatch(t.name)}
+                shards = find_split_shards(gguf_path) or [gguf_path]
+                scans = {s: scan_gguf(s, array_limit=0) for s in shards}
+                for s, h in scans.items():
+                    names[s] = [t.name for t in h.tensors]
+                    where.update((n, s) for n in names[s]
+                                 if pattern.fullmatch(n))
+                sources = _table_sources(shards, spec.arch, None, scans)[0]
             shard = where.get(tier.gguf_name)
             if shard is None:
                 continue
-            object.__setattr__(mod, "_kq_table_held",
-                               _HeldTable(gguf_path, shard, tier.gguf_name))
+            skip = [n for n in names[shard] if n != tier.gguf_name]
+            object.__setattr__(mod, "_kq_table_held", _HeldTable(
+                gguf_path, shard, tier.gguf_name, skip, sources))
             held += resident_table_bytes(mod)
     return held
 
@@ -1127,8 +1139,11 @@ def _map_untracked(held: _HeldTable, old):
     from gmlx.load.headerscan import scan_gguf
 
     try:
-        skip = [t.name for t in scan_gguf(held.shard, array_limit=0).tensors
-                if t.name != held.name]
+        skip = held.skip
+        if skip is None:
+            skip = [t.name for t in
+                    scan_gguf(held.shard, array_limit=0).tensors
+                    if t.name != held.name]
         new = kq.load_gguf(held.shard, True, skip,
                            untracked=[held.name])[0].get(held.name)
     except Exception:
@@ -1169,7 +1184,7 @@ def drop_gathered_tables(model, alone: bool = True) -> int:
     (``expert_streaming.install_expert_streaming``). Returns the bytes
     dropped."""
     dropped = tracked = 0
-    path = None
+    path = sources = None
     untracked = False
     for host in _table_hosts(model):
         here = 0
@@ -1178,7 +1193,7 @@ def drop_gathered_tables(model, alone: bool = True) -> int:
             if held is None:
                 continue
             object.__setattr__(mod, "_kq_table_held", None)
-            path = held.path
+            path, sources = held.path, held.sources
             old = mod["weight"]
             new = _map_untracked(held, old)
             if new is None:
@@ -1201,7 +1216,7 @@ def drop_gathered_tables(model, alone: bool = True) -> int:
     if untracked and alone:
         from .table_readahead import attach_table_readahead
 
-        attach_table_readahead(model, path, warm=True)
+        attach_table_readahead(model, path, warm=True, sources=sources)
     return dropped
 
 

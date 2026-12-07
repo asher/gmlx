@@ -218,6 +218,9 @@ class _ChatBuild:
                     # The tables resident models hold in memory give
                     # their room before this load streams or leaves its
                     # drafter out for want of it.
+                    from .residency_keepalive import stop_for_load
+
+                    stop_for_load()
                     reclaim_held_tables(reclaimable_bytes())
                     judged = self._keep_check(model_path, env, build_spec)
                 keep, kept = ((None, (None, 0)) if judged is None

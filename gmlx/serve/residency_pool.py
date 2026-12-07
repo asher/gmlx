@@ -743,6 +743,9 @@ class _PoolCore:
             return
         want = min(need, held)
         if tables.freed() < want:
+            from .residency_keepalive import stop_for_load
+
+            stop_for_load()
             reclaim_held_tables(want - tables.freed())
         if tables.freed() < want:
             # The footprints leave out a table still in memory.

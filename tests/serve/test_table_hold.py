@@ -1220,3 +1220,138 @@ def test_the_prompt_cache_reads_free_ram_after_a_drop_another_reclaim_asked(
         assert len(hy.drops) == 1 and evicted == []
     finally:
         hy.stop()
+
+
+@pytest.mark.parametrize("after_a_beat", [False, True])
+def test_a_load_s_table_drop_adds_no_keepalive_lapse(monkeypatch,
+                                                     after_a_beat):
+    """The holder replies, and a second model's load comes at once, before
+    the residency keep-alive's first beat: on main its gate waits out no
+    lapse. Here the load has the held table dropped first, on the holder's
+    worker, and the drop runs past a beat's interval; the worker's next
+    idle pass, as in the serve loop, comes before the gate. The gate waits
+    out no lapse all the same. A load that comes after a beat waits out
+    that beat's lapse, as on main, and no later."""
+    import types
+
+    import gmlx.serve.residency_keepalive as rk
+
+    clock = {"now": 100.0}
+    monkeypatch.setattr(rk, "time", types.SimpleNamespace(
+        monotonic=lambda: clock["now"]))
+    beats: list = []
+    monkeypatch.setattr(rk, "_beat", lambda: beats.append(clock["now"]))
+    monkeypatch.setattr(rk, "_pressure", lambda: False)
+    monkeypatch.setattr(rk, "_squeeze", lambda: "")
+    monkeypatch.setattr(rk, "_last_beat", None)
+    monkeypatch.setattr(rk, "_yielded", False)
+    monkeypatch.delenv("GMLX_RESIDENCY_KEEPALIVE_S", raising=False)
+    _gate(monkeypatch, 150)
+    pool, torn, _ = _pool(monkeypatch, 256, {HY: 163, OTHER: 100})
+    pool.release(pool.acquire(HY, None, "auto"))
+    model = type("Model", (), {})()
+    dropped, ticked, stop = (threading.Event(), threading.Event(),
+                             threading.Event())
+
+    def drop(m):
+        clock["now"] += 1.5
+        dropped.set()
+        th.released(m)
+        return TABLE
+
+    monkeypatch.setattr(tpr, "drop_held_tables", drop)
+
+    def worker():
+        th.hold(model, TABLE)
+        while not stop.is_set():
+            # The serve loop: the request wait's idle pass, then the
+            # step boundary.
+            rk.idle_tick()
+            if dropped.is_set():
+                ticked.set()
+            th.at_step_boundary()
+            time.sleep(0.002)
+
+    waits: list = []
+    real = rk.yield_for_load
+
+    def yield_for_load():
+        assert ticked.wait(5)
+        at = clock["now"]
+        waits.append((at, real(sleep=lambda s: None)))
+
+    monkeypatch.setattr(rk, "yield_for_load", yield_for_load)
+    # The reply's last step.
+    rk.note_active()
+    t = threading.Thread(target=worker, daemon=True)
+    t.start()
+    try:
+        until = time.monotonic() + 5
+        while not th.reclaimable_bytes():
+            assert time.monotonic() < until
+            time.sleep(0.002)
+        if after_a_beat:
+            clock["now"] = 101.0
+            while not beats:
+                assert time.monotonic() < until
+                time.sleep(0.002)
+            clock["now"] = 101.2
+        pool.release(pool.acquire(OTHER, None, "auto"))
+    finally:
+        stop.set()
+        t.join(5)
+    assert _resident(pool) == {HY, OTHER} and torn == []
+    assert dropped.is_set() and len(waits) == 1
+    at, waited = waits[0]
+    if after_a_beat:
+        assert beats == [101.0]
+        assert at + waited == pytest.approx(101.0 + rk._LAPSE_S)
+    else:
+        assert beats == [] and waited == 0
+
+
+def test_a_load_reads_the_hold_rule_s_header_once(monkeypatch, tmp_path):
+    """A load prices its tables several times: the pool, the build and
+    its checks. The hold rule reads Qwen4's header once a version of the
+    file, and that of a model whose arch holds nothing once too, so a
+    load beside a held table reads no more headers than on main. A file
+    written again is read again."""
+    import numpy as np
+
+    import gmlx.device as device
+    import gmlx.load.headerscan as hs
+    from gmlx.load.discovery import text_tensor_bytes
+
+    path, table = _qwen4_gguf(tmp_path)
+    other = str(tmp_path / "other.gguf")
+    gguf = pytest.importorskip("gguf")
+    w = gguf.GGUFWriter(other, "gemma4")
+    w.add_tensor("token_embd.weight", np.zeros((64, 64), np.float32),
+                 raw_dtype=gguf.GGMLQuantizationType.F32)
+    w.write_header_to_file()
+    w.write_kv_data_to_file()
+    w.write_tensors_to_file()
+    w.close()
+    whole = text_tensor_bytes(path)
+    monkeypatch.setattr(device, "stream_budget_bytes", lambda: whole)
+    monkeypatch.setattr(cap, "_HOLD_HEADERS", {}, raising=False)
+    reads: list = []
+    real = hs.scan_gguf
+
+    def scan(p, *a, **k):
+        reads.append(p)
+        return real(p, *a, **k)
+
+    monkeypatch.setattr(hs, "scan_gguf", scan)
+    assert cap.gathered_hold_bytes(path) == table
+    assert cap.gathered_hold_bytes(other) == 0
+    first = len(reads)
+    assert first
+    for _ in range(3):
+        assert cap.gathered_hold_bytes(path) == table
+        assert cap.gathered_hold_bytes(other) == 0
+    assert len(reads) == first
+    st = os.stat(path)
+    os.utime(path, ns=(st.st_atime_ns, st.st_mtime_ns + 1000))
+    assert cap.gathered_hold_bytes(path) == table
+    assert len(reads) > first

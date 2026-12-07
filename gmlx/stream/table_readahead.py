@@ -532,12 +532,14 @@ def _mapped_bytes(mod, src):
 
 
 def attach_table_readahead(model, gguf_path: str | None, *,
-                           warm: bool = False) -> bool:
+                           warm: bool = False,
+                           sources: dict | None = None) -> bool:
     """Attach a read-ahead to the streamed table of ``model`` its load
     mapped untracked, whose model hashes its rows on the host
     (``table_row_hashes``), and hang it on ``model``, the streaming
     owner. ``warm`` lets its first prefill chunk start the read of the
-    whole table (a load that keeps its experts in memory). Returns
+    whole table (a load that keeps its experts in memory). ``sources``
+    (``table_pread._table_sources``) spares the header read. Returns
     whether it attached one. Idempotent."""
     if (not readahead_enabled() or not gguf_path
             or getattr(model, _ATTR, None) is not None):
@@ -560,8 +562,9 @@ def attach_table_readahead(model, gguf_path: str | None, *,
         if not tables:
             continue
         hashers = hashes()
-        shards = find_split_shards(gguf_path) or [gguf_path]
-        sources, _ = _table_sources(shards, spec.arch, None)
+        if sources is None:
+            shards = find_split_shards(gguf_path) or [gguf_path]
+            sources, _ = _table_sources(shards, spec.arch, None)
         for tier, mod in tables:
             hasher = hashers.get(tier.param_path)
             src = sources.get(tier.gguf_name)

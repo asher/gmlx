@@ -839,15 +839,63 @@ def gathered_table_bytes(gguf_path: str, budget: int | None = None,
         return 0
 
 
+# The header figures of the GGUFs the hold rule read, by path, size and
+# modification time: a load prices its tables several times.
+_HOLD_HEADERS: dict[tuple, tuple] = {}
+
+
+def _hold_header(gguf_path: str) -> tuple:
+    """(arch, streamable table bytes, text tensor bytes) of ``gguf_path``
+    for the hold rule, read once a version of the file; (None, 0, 0) on
+    an arch that holds no per-layer tables when it fits."""
+    from gmlx.load.discovery import text_tensor_bytes
+    from gmlx.stream.table_stream import (tables_held_when_fit,
+                                          tables_read_ahead)
+
+    try:
+        st = os.stat(gguf_path)
+        key = (gguf_path, st.st_size, st.st_mtime_ns)
+    except OSError:
+        key = None
+    got = _HOLD_HEADERS.get(key) if key is not None else None
+    if got is None:
+        shards, arch = _table_shards(gguf_path)
+        got = (None, 0, 0)
+        if (shards and tables_held_when_fit(arch)
+                and not tables_read_ahead(arch)):
+            got = (arch, streamed_table_bytes(gguf_path),
+                   text_tensor_bytes(gguf_path) or 0)
+        if key is not None:
+            if len(_HOLD_HEADERS) > 256:
+                _HOLD_HEADERS.clear()
+            _HOLD_HEADERS[key] = got
+    return got
+
+
 def gathered_hold_bytes(gguf_path: str, budget: int | None = None,
                         env=None) -> int:
     """Bytes of the per-layer tables a load the check before it cleared
     holds in memory by its arch's rule, where a load no check cleared
     reads them from the file (``gathered_table_bytes``). A reclaim can
     drop them (``table_hold``). 0 for a model set to ``tables: memory``,
-    which pins them, and under GMLX_STREAM_PLE=0 or 1."""
-    return max(0, gathered_table_bytes(gguf_path, budget, env, hold=False)
-               - gathered_table_bytes(gguf_path, budget, env, hold=True))
+    which pins them, and under GMLX_STREAM_PLE=0 or 1. Reads the header
+    once a version of the file (``_hold_header``)."""
+    try:
+        from gmlx.device import stream_budget_bytes
+        from gmlx.stream.table_stream import unflagged_tables_stream
+
+        arch, tables, text = _hold_header(gguf_path)
+        if not (arch and tables and text):
+            return 0
+        if budget is None:
+            budget = stream_budget_bytes()
+        streams = unflagged_tables_stream(gguf_path, text, tables, budget,
+                                          env, None)
+        held = not unflagged_tables_stream(gguf_path, text, tables, budget,
+                                           env, arch)
+        return tables if streams and held else 0
+    except Exception:
+        return 0
 
 
 def table_label(gguf_path: str) -> str:

@@ -220,11 +220,13 @@ class TableSource:
             os.close(fd)
 
 
-def _table_sources(shards: list[str], arch: str | None,
-                   cap: int | None) -> tuple[dict[str, TableSource], set]:
+def _table_sources(shards: list[str], arch: str | None, cap: int | None,
+                   scans: dict | None = None,
+                   ) -> tuple[dict[str, TableSource], set]:
     """Every streamable table of ``arch`` in ``shards`` as wire name ->
     source, and the names no array can hold: past the device ceiling,
-    or MXFP8 when mlx-kquant cannot hold it."""
+    or MXFP8 when mlx-kquant cannot hold it. ``scans`` holds headers
+    already read, by shard."""
     from .table_stream import streamable_table_names
 
     pattern = streamable_table_names(arch)
@@ -236,7 +238,7 @@ def _table_sources(shards: list[str], arch: str | None,
     out: dict[str, TableSource] = {}
     held: set = set()
     for shard in shards:
-        h = scan_gguf(shard, array_limit=0)
+        h = (scans or {}).get(shard) or scan_gguf(shard, array_limit=0)
         for t in h.tensors:
             if not pattern.fullmatch(t.name):
                 continue
