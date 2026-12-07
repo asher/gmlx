@@ -595,6 +595,26 @@ def _kv_heads_tiled(gdn) -> int:
     return int(bool(getattr(gdn, "gdn_kv_tiled", False)))
 
 
+def _qkvz_one_row(gdn, inputs):
+    """(qkv, z) of one row as one k-quant call on the file's merged
+    ``attn_qkv_gate`` rows, which both members view (``_qkvz_rows``, set
+    at install), else None: more rows, or a member replaced or wrapped
+    since (an adapter, a CPU pin)."""
+    r = gdn.__dict__.get("_qkvz_rows")
+    if r is None or inputs.size != inputs.shape[-1]:
+        return None
+    fused, n, qm, zm, wq, wz = r
+    if (gdn.in_proj_qkv is not qm or gdn.in_proj_z is not zm
+            or qm["weight"] is not wq or zm["weight"] is not wz):
+        return None
+    from gmlx.load.modules import _kq_fused_device_ok
+
+    if not _kq_fused_device_ok(qm, zm):
+        return None
+    y = fused(inputs)
+    return y[..., :n], y[..., n:]
+
+
 def _x16_serves(x16, inputs) -> bool:
     """Whether ``x16`` stands for float32 ``inputs`` at a k-quant matmul,
     which reads a float32 activation as bfloat16."""
@@ -628,7 +648,10 @@ def _gdn_fused_decode_body(self, inputs, cache, *, vlm_cache_advance=False,
         a = zba[..., vd + hv:]
     else:
         # One rotation feeds both projections on a Hadamard-folded file.
-        qkv, z = shared_linears((self.in_proj_qkv, self.in_proj_z), inputs)
+        qkv_z = _qkvz_one_row(self, inputs)
+        if qkv_z is None:
+            qkv_z = shared_linears((self.in_proj_qkv, self.in_proj_z), inputs)
+        qkv, z = qkv_z
         z = z.reshape(B, S, self.num_v_heads, self.head_v_dim)
         ba_w = _live_cat(self, "_gdn_ba_weight", ("in_proj_b", "in_proj_a"))
         if ba_w is not None:

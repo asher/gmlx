@@ -288,6 +288,7 @@ fusions.
 | `GMLX_Q4_GATHER_SEL=0` | A Qwen4 sparse decode gathers K and V through a row index built first, not from the block selection inside the gather kernel. Same bits. |
 | `GMLX_Q4_ATTN_Q16=1` | Round a Qwen4 decode or verify query of float32 streams to the cache's 16-bit dtype before attention. Faster at 4 to 8 rows. Its low bits change. |
 | `GMLX_Q4_FUSED_PAIRS=N` | Most row and expert pairs a Qwen4 MoE call keeps on the fused expert gathers. Default `GMLX_Q4_MOE_BLOCK_ROWS` times top_k, plus one. |
+| `GMLX_Q4_QKVZ_ROWS=0` | A one-row Qwen4 or Flash-Next GDN step runs `in_proj_qkv` and `in_proj_z` as two calls, not one call on the file's merged `attn_qkv_gate` rows. Same bits, slower decode. |
 | `GMLX_Q4_MOE_TAIL=0` | A Qwen4 MoE layer mixes its experts and shared expert, then adds the result to the residual streams, as separate ops, not one kernel. Same bits, slower. |
 | `GMLX_Q4_MOE_DOWN_TAIL=0` | A Qwen4 MoE layer of 2 to 8 rows runs its q8_0 down gather and the mix after it as two kernels, not one. Same bits, slower decode. |
 | `GMLX_Q4_SILU_MUL=0` | The Qwen4 shared expert of 1 to 4 rows runs its activation and product as separate ops, not one compiled op. Same bits, slower decode. |

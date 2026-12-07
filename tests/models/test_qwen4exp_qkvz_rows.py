@@ -1,0 +1,158 @@
+"""A qwen4exp GDN layer's one-row in_proj_qkv and in_proj_z run as one
+k-quant call on the file's merged attn_qkv_gate rows, which both members
+view: no copy, the bits of the two calls. Other row counts keep the two
+calls. The merged tensor goes through the load's own split."""
+from __future__ import annotations
+
+import os
+import sys
+
+import mlx.core as mx
+import mlx.nn as nn
+import pytest
+
+sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "load"))
+from test_config_synth import _QWEN4EXP_SHAPES, _qwen4exp_meta  # noqa: E402
+
+import gmlx.models.qwen4_exp.model as q4  # noqa: E402
+import gmlx.upstream.gdn_patches as gp  # noqa: E402
+from gmlx.load import gguf_layout  # noqa: E402
+from gmlx.load.config_synth import synthesize_config  # noqa: E402
+from gmlx.load.loader import fp32_keep_for  # noqa: E402
+
+if os.environ.get("KQUANT_FORCE_CPU") or not mx.metal.is_available():
+    pytest.skip("the decode kernels need a real GPU and a GPU default device",
+                allow_module_level=True)
+
+import mlx_kquant as kq  # noqa: E402
+from mlx_kquant.nn import KQuantLinear  # noqa: E402
+
+PROMPT = [3, 17, 5, 22, 9, 30, 11, 4]
+FORCED = [7, 19, 2, 25]
+
+
+def _merged_load(gdns):
+    """Each GDN layer's two members as the load leaves them: a q8_0
+    attn_qkv_gate tensor a layer, split by
+    gguf_layout.split_shared_input. Returns the merged arrays by layer."""
+    arrays, kmeta = {}, {}
+    D = gdns[0].hidden_size
+    n_z = gdns[0].in_proj_z.weight.shape[0]
+    for li, g in enumerate(gdns):
+        rows = g.in_proj_qkv.weight.shape[0] + n_z
+        name = f"blk.{li}.attn_qkv_gate.weight"
+        arrays[name] = kq.quantize(mx.random.normal((rows, D)) * 0.05, "q8_0")[0]
+        arrays[f"blk.{li}.attn_qkv_gate.scales"] = mx.zeros((1,), dtype=mx.uint8)
+        kmeta[name] = "q8_0"
+    mx.eval(arrays)
+    meta = {"qwen4exp.ssm.inner_size": n_z}
+    gguf_layout.split_shared_input(arrays, kmeta, meta, {}, "qwen4exp")
+    merged = {}
+    for li, g in enumerate(gdns):
+        for attr, part in (("in_proj_qkv", "attn_qkv"), ("in_proj_z", "attn_gate")):
+            lin = KQuantLinear(D, getattr(g, attr).weight.shape[0], False, "q8_0")
+            lin.weight = arrays[f"blk.{li}.{part}.weight"]
+            setattr(g, attr, lin)
+        merged[id(g)] = gguf_layout._JOINED_ROWS[id(g.in_proj_qkv.weight)][0]
+    return merged
+
+
+def _model(monkeypatch, rows_on=True):
+    if not rows_on:
+        monkeypatch.setenv("GMLX_Q4_QKVZ_ROWS", "0")
+    else:
+        monkeypatch.delenv("GMLX_Q4_QKVZ_ROWS", raising=False)
+    q4.ensure_registered()
+    meta = _qwen4exp_meta(True, True)
+    meta["qwen4exp.embedding_length"] = 256
+    meta["qwen4exp.hyper_connection.low_rank"] = 32
+    m = q4.Model(q4.ModelArgs.from_dict(synthesize_config(meta, _QWEN4EXP_SHAPES)))
+    mx.random.seed(0)
+    m.load_weights([(k, (mx.random.normal(v.shape) * 0.1).astype(v.dtype))
+                    for k, v in nn.utils.tree_flatten(m.parameters())],
+                   strict=False)
+    keep = fp32_keep_for("qwen4_exp")
+    m.load_weights([
+        (k, v.astype(mx.float32 if any(t in k for t in keep) else mx.bfloat16))
+        for k, v in nn.utils.tree_flatten(m.parameters())], strict=False)
+    for layer in m.layers:
+        for hc in (layer.hc_attn, layer.hc_ffn):
+            hc.norm.weight = 1.0 + hc.norm.weight
+    m.eval()
+    gdns = [mod for mod in m.modules() if isinstance(mod, q4.GatedDeltaNet)]
+    mx.random.seed(1)
+    gguf_layout.clear_joined_rows()
+    merged = _merged_load(gdns)
+    mx.eval(m.parameters())
+    counts = q4.prepare_runtime(m)
+    assert gguf_layout._JOINED_ROWS == {}
+    return m, gdns, merged, counts
+
+
+def _decode(m):
+    cache = m.make_cache()
+    mx.eval(m(mx.array([PROMPT]), cache=cache), [c.state for c in cache])
+    out = []
+    for t in FORCED:
+        lg = m(mx.array([[t]]), cache=cache)[0, -1]
+        mx.eval(lg, [c.state for c in cache])
+        out.append(lg)
+    return mx.stack(out)
+
+
+def _spy(monkeypatch):
+    seen = {"one": 0, "declined": 0}
+    real = gp._qkvz_one_row
+
+    def spy(gdn, inputs):
+        r = real(gdn, inputs)
+        seen["one" if r is not None else "declined"] += 1
+        return r
+
+    monkeypatch.setattr(gp, "_qkvz_one_row", spy)
+    return seen
+
+
+def test_a_one_row_step_runs_one_call_on_the_files_rows(monkeypatch):
+    m, gdns, merged, counts = _model(monkeypatch)
+    assert counts["gdn_fused"] == len(gdns) > 0
+    assert counts["gdn_qkvz_rows"] == len(gdns)
+    for g in gdns:
+        fused = g.__dict__["_qkvz_rows"][0]
+        # The file's merged array itself: no copy.
+        assert fused.weight is merged[id(g)]
+    seen = _spy(monkeypatch)
+    got = _decode(m)
+    assert seen["one"] == len(gdns) * len(FORCED)
+    with monkeypatch.context() as mp:
+        mp.setattr(gp, "_qkvz_one_row", lambda gdn, inputs: None)
+        want = _decode(m)
+    assert mx.array_equal(got, want).item()
+
+
+def test_the_lever_and_other_rows_keep_the_two_calls(monkeypatch):
+    m, gdns, _merged, counts = _model(monkeypatch, rows_on=False)
+    assert "gdn_qkvz_rows" not in counts
+    assert all("_qkvz_rows" not in g.__dict__ for g in gdns)
+    m, gdns, _merged, _ = _model(monkeypatch)
+    g = gdns[0]
+    x = mx.random.normal((1, 2, g.hidden_size)).astype(mx.bfloat16)
+    assert gp._qkvz_one_row(g, x) is None
+    x1 = x[:, :1]
+    qkv, z = gp._qkvz_one_row(g, x1)
+    assert mx.array_equal(qkv, g.in_proj_qkv(x1)).item()
+    assert mx.array_equal(z, g.in_proj_z(x1)).item()
+
+
+def test_a_replaced_member_takes_the_two_calls(monkeypatch):
+    m, gdns, _merged, _ = _model(monkeypatch)
+    g = gdns[0]
+    x = mx.random.normal((1, 1, g.hidden_size)).astype(mx.bfloat16)
+    old = g.in_proj_z
+    lin = KQuantLinear(g.hidden_size, old.weight.shape[0], False, "q8_0")
+    lin.weight = mx.array(old.weight)
+    g.in_proj_z = lin                       # an adapter's wrapper, say
+    assert gp._qkvz_one_row(g, x) is None
+    g.in_proj_z = old
+    old.weight = mx.array(old.weight)       # a rebound weight
+    assert gp._qkvz_one_row(g, x) is None
