@@ -115,13 +115,20 @@ before its token limit.
 | Drafter | Default cap |
 |---------|-------------|
 | A native head on a dense Qwen model, the gemma-4 assistant drafter, and any family without a default of its own | 2 |
-| Any mixture-of-experts model | 1 |
-| The heads of Hy3, DeepSeek-V4, Muse Glimmer, Nemotron-H, Qwen3.8-Flash-Next and GLM-5.3-Flash, every DFlash drafter and the DFly2 drafters of Hy4 and Hy4-flash | 1, which no setting raises |
+| Any mixture-of-experts model, except Qwen4 | 1 |
+| The native head and the DFlash 2 drafter of Qwen4 | 8, which no setting raises for the DFlash 2 drafter |
+| The heads of Hy3, DeepSeek-V4, Muse Glimmer, Nemotron-H, Qwen3.8-Flash-Next and GLM-5.3-Flash, every other DFlash drafter and the DFly2 drafters of Hy4 and Hy4-flash | 1, which no setting raises |
 
-A DFlash drafter therefore drafts only for a request that decodes alone,
-and two or more requests decode without speculation. The native head of a
-dense Qwen model drafts for up to 2 requests, and 3 or more decode without
-speculation.
+A DFlash drafter other than Qwen4's therefore drafts only for a request
+that decodes alone, and two or more requests decode without speculation.
+The native head of a dense Qwen model drafts for up to 2 requests, and 3
+or more decode without speculation. On Qwen4, up to 8 requests speculate
+together, and a batch whose rounds give fewer tokens a second than plain
+decode would switches to plain decode for a while, then tries again
+([parking](internals/speculative-batching.md#parking-a-batch-that-speculates-slower)).
+At 2 to 4 requests, code decodes 18 to 36% faster than without
+speculation and prose up to 3% slower, the cost of the rounds that find
+out it loses.
 
 [`speculative_width_cap`](config.md#modelsspeculative_width_cap) sets the
 cap for one model, and `0` removes it. `gmlx serve --speculative-width-cap N`
@@ -158,7 +165,9 @@ Qwen3.8-27B keeps its native head until you pass `--draft-gguf`.
 The block is the size the checkpoint was trained with, 8 on Qwen3.8 and 16
 on Muse Glimmer, so a round drafts 7 or 15 tokens. `--draft-block-size`
 makes it smaller. The drafter handles one request at a time, so its server
-width cap is 1.
+width cap is 1. On Qwen4 it drafts every request of a batch of up to 8 in
+one pass, with blocks of at most 4 tokens, 3 at 5 requests and 2 at 6
+to 8.
 
 gmlx also runs the community DSpark drafters for Ternary Bonsai 2 27B,
 which draft a block in one pass too. The loader reports them as

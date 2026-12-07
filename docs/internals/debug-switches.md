@@ -116,6 +116,7 @@ is already running does not see a variable you export later.
 | `GMLX_DFLASH_CONV_KERNEL=0` | Run the DFlash draft's grouped conv as an op chain, not the fused kernels. |
 | `GMLX_SPEC_TOKEN_TRACE=1` | With GMLX_ROUND_LOG: a note per B=1 round with drafts, tokens out and the target's top two ids and logits. Adds a head pass. |
 | `GMLX_SPEC_SESSION_SEED=N` | Seeds the process RNG stream at each B=1 speculative session start, so two servers write the same sampled text for a request. |
+| `GMLX_Q4_VERIFY_PIPELINE=N` | A qwen4_exp verify of two or more rows submits its layers to the GPU every N layers as it builds them (4); `0` submits the whole forward at its end. Same bits. |
 | `GMLX_Q4_VERIFY_FUSED=0` | Run a qwen4_exp verify's layers as plain calls, not recorded kq graphs that replay their Metal calls. Same bits. A LoRA or streamed experts run plain anyway. |
 | `GMLX_Q4_VERIFY_FUSED_QSA=0` | With `GMLX_Q4_VERIFY_FUSED` on, keep the attention layers of the verify on the plain call. |
 | `GMLX_Q4_VERIFY_FUSED_CAP=0` | With `GMLX_Q4_VERIFY_FUSED` on, keep per-width record arrays in the gated-delta verify (one record layout per pair of round widths). |
@@ -156,6 +157,10 @@ is already running does not see a variable you export later.
 | `GMLX_MTP_RESUME=0` | Keep speculation off on a batch that grew past the width cap, instead of turning it back on when the batch shrinks within the cap. |
 | `GMLX_MTP_MIXED` | `1` runs a batch past the width cap as a [mixed batch](speculative-batching.md#mixed-batches), `auto` does except on MoE targets. Default `0`, plain decode. |
 | `GMLX_MTP_MIXED_BLOCK=N` | Verify blocks of N positions in a mixed batch round, instead of the size picked from the batch width. |
+| `GMLX_SPEC_BATCH_PARK=0` | Keep a batch within the width cap speculating whatever its rounds cost, instead of [parking it](speculative-batching.md#parking-a-batch-that-speculates-slower) while plain decode is faster. Only drafters with a measured width cap park (Qwen4). |
+| `GMLX_SPEC_PARK_WINDOW=N`, `GMLX_SPEC_PARK_PROBE=N`, `GMLX_SPEC_PARK_COOLDOWN=N`, `GMLX_SPEC_PARK_MARGIN=F` | Park policy: speculative rounds a window (12), plain steps a probe (12), plain steps of the first cooldown (64), the share a window must beat plain decode by (0.02). |
+| `GMLX_DFLASH_BATCH_ROWS=N` | A Qwen4 DFlash 2 draft of two or more rows holds rows times block to N (16), at least 2 tokens a row. |
+| `GMLX_DFLASH_BATCH_BLOCK=N` | The largest Qwen4 DFlash 2 block at two or more rows (4). |
 
 By default a speculative round's allocator clear runs in the next round
 while the GPU works, and a finished batch's after the step's responses are

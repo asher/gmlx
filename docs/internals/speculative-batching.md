@@ -28,7 +28,15 @@ end, so a rollback trims each row by its own rejected count.
 Each round checks the per-model width cap, the widest batch that
 speculates. A batch wider than the cap decodes plain, or
 becomes a mixed batch, described below, when `GMLX_MTP_MIXED` turns that
-on.
+on. A batch within the cap can also park, decoding plain while its
+rounds are slower than plain decode, described below.
+
+The Qwen4 DFlash 2 drafter keeps one context ring a row, as a parked
+context is kept, and drafts every row in one forward: its projections,
+norms, convs and MLP take all rows at once, and attention reads each
+row's own ring. It holds rows times block to 16, so blocks are 4 tokens
+up to 4 rows, 3 at 5 rows and 2 at 6 to 8. Its rows draft as they would
+alone, to the rounding of a wider matmul.
 
 New requests join between verify rounds, when the loop drains an injection
 queue. It checks the cap against the width the admission would reach,
@@ -40,8 +48,8 @@ stateDiagram-v2
     [*] --> Scalar: first request
     Scalar --> [*]: request finishes, no waiters
     Scalar --> Batched: waiters arrive (preempt)
-    Batched --> Gated: over the cap
-    Gated --> Batched: back within the cap
+    Batched --> Gated: over the cap, or parked
+    Gated --> Batched: back within the cap, or cooldown over
     Batched --> Mixed: over the cap, mixed batches on
     Mixed --> Batched: back within the cap
     Batched --> [*]: last row finishes
@@ -149,6 +157,35 @@ capture round would not pay for itself. A new admission in the same round
 takes precedence over a pending resume, because the injection drain runs
 first and trips the gate again, which keeps a batch from arming over the
 cap.
+
+## Parking a batch that speculates slower
+
+A wide batch can decode faster plain than speculating: each verify row
+reads more experts on a MoE target, and prose drafts are accepted less
+often. A drafter whose width cap was measured on its target (the Qwen4
+native head and DFlash 2 drafter) therefore parks a batch of two or more
+rows while speculation does not pay:
+
+1. Each speculative round books its wall time, from the end of the round
+   before, and the tokens it emits a row. Every 12 rounds at one width
+   give the batch's rate: their tokens a row over 12 times their median
+   round, so a round that holds a joining prompt's prefill does not
+   decide the window.
+2. The plain rate at that width is one token a row a plain step, the
+   median of the last 15 plain steps the process timed at that width on
+   that model. With no plain step known, the batch parks for 12 steps to
+   time some.
+3. A window that does not beat the plain rate by 2% parks the batch: it
+   decodes plain for 64 steps, then re-arms through the capture round
+   above. Each further losing window doubles the cooldown, up to 64
+   times; a winning window resets it. A row left alone by the others
+   finishing re-arms at once.
+
+The first two plain steps after a switch are not timed, and the median
+keeps a slow step, such as the one a finishing row ends on, from moving
+the plain rate. `GMLX_SPEC_BATCH_PARK=0` turns parking off, and the
+[debug switches](debug-switches.md#speculative-decoding) list the window,
+probe, cooldown and margin.
 
 ## What the transitions guarantee
 
