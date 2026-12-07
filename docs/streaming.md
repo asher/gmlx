@@ -149,9 +149,10 @@ when `serve` needs the memory for another model or the prompt cache, it
 drops the table between two forward passes and reads it from the file
 from then on. A load beside Qwen4 or Qwen3.8-Flash-Next starts without
 waiting for that drop, and waits for it only when the memory it measures
-is short with the table in it; a load beside Hy4-flash waits for the
-drop, and Hy4-flash keeps its table when the memory is enough once
-settled. A drop that fails leaves the
+is short with the table in it. A load that needs the table's memory waits
+for the model's current prefill chunk or decode step to finish. A load
+beside Hy4-flash waits for the drop, and Hy4-flash keeps its table when
+the memory is enough once settled. A drop that fails leaves the
 table in memory, counted against `budget_gb`, and `serve` then unloads the
 least recently used idle model to stay inside it. A command that judges
 no memory before its load, such as `gmlx kld` or `train`, reads the table
