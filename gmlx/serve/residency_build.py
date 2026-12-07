@@ -152,8 +152,9 @@ class _ChatBuild:
         load reads them from the file, as one that holds none. True on an
         arch that holds no such tables."""
         from gmlx.stream.table_hold import Held
+        from gmlx.stream.table_stream import table_label
 
-        from .capacity import (gathered_hold_bytes, table_label,
+        from .capacity import (_hold_header, gathered_hold_bytes,
                                table_pages_cached)
 
         tables = gathered_hold_bytes(model_path, env=env)
@@ -170,7 +171,8 @@ class _ChatBuild:
             why = "the page cache does not hold it"
         if why:
             _log.info("[tables] %s: the %s, %.1f GB, is read from the "
-                      "file: %s", model_path, table_label(model_path),
+                      "file: %s", model_path,
+                      table_label(_hold_header(model_path)[0]),
                       tables / 1e9, why)
         return not why
 

@@ -32,6 +32,7 @@ load logs that no table is available and keeps stock behavior.
 
 from __future__ import annotations
 
+import contextlib
 import logging
 import os
 import time
@@ -756,15 +757,17 @@ def streamed_table_bytes(gguf_path: str) -> int:
 
 
 def _table_shards(gguf_path: str) -> tuple[list[str], str | None]:
-    """The shards of ``gguf_path`` and its GGUF architecture."""
+    """The shards of ``gguf_path`` and its GGUF architecture, read with
+    no parse of the header past it."""
     from gmlx.load.headerscan import scan_gguf
     from gmlx.load.preflight import find_split_shards
 
     shards = find_split_shards(gguf_path)
     if not shards:
         return [], None
-    arch = scan_gguf(shards[0], include_tensors=False,
-                     array_limit=0).kv.get("general.architecture")
+    arch = scan_gguf(shards[0], include_tensors=False, array_limit=0,
+                     kv_until="general.architecture"
+                     ).kv.get("general.architecture")
     return shards, arch
 
 
@@ -848,11 +851,15 @@ _HOLD_HEADERS: dict[tuple, tuple] = {}
 
 def _hold_header(gguf_path: str) -> tuple:
     """(arch, streamable table bytes, text tensor bytes, table ranges) of
-    ``gguf_path`` for the hold rule, read once a version of the file; the
-    ranges are ``(shard, offset, bytes)`` of each table. (None, 0, 0, ())
-    on an arch that holds no per-layer tables when it fits. A read that
-    finds no figure is not kept, so the next one reads the header again."""
+    ``gguf_path`` for the hold rule, read once a version of the file: the
+    arch alone (``_table_shards``), and on an arch that holds its tables
+    each shard's header parsed once (``headerscan.scan_memo``).
+    The ranges are ``(shard, offset, bytes)`` of each table. (None, 0, 0,
+    ()) on an arch that holds no per-layer tables when it fits. A read
+    that finds no figure is not kept, so the next one reads the header
+    again."""
     from gmlx.load.discovery import text_tensor_bytes
+    from gmlx.load.headerscan import scan_gguf, scan_memo
     from gmlx.stream.table_stream import (tables_held_when_fit,
                                           tables_read_ahead)
 
@@ -863,13 +870,20 @@ def _hold_header(gguf_path: str) -> tuple:
         key = None
     got = _HOLD_HEADERS.get(key) if key is not None else None
     if got is None:
+        # The arch alone first: an arch that holds no tables parses no
+        # header here.
         shards, arch = _table_shards(gguf_path)
         got = (None, 0, 0, ())
         if (shards and tables_held_when_fit(arch)
                 and not tables_read_ahead(arch)):
-            got = (arch, streamed_table_bytes(gguf_path),
-                   text_tensor_bytes(gguf_path) or 0,
-                   _table_ranges(shards, arch))
+            with scan_memo():
+                # The whole first header, so the figures' reads of it
+                # parse it once.
+                with contextlib.suppress(Exception):
+                    scan_gguf(shards[0])
+                got = (arch, streamed_table_bytes(gguf_path),
+                       text_tensor_bytes(gguf_path) or 0,
+                       _table_ranges(shards, arch))
         if key is not None and (got[0] is None or all(got[1:])):
             if len(_HOLD_HEADERS) > 256:
                 _HOLD_HEADERS.clear()

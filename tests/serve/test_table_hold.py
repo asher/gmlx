@@ -1894,3 +1894,98 @@ def test_a_header_read_that_finds_no_figure_is_read_again(monkeypatch,
     monkeypatch.setattr(cap, "streamed_table_bytes", scan)
     assert cap.gathered_hold_bytes(path) == 0
     assert cap.gathered_hold_bytes(path) == table
+
+
+def _parses(monkeypatch):
+    """The header parses of each file from now on, by path. A read that
+    stops at its first key (``scan_gguf(kv_until=...)``) is none."""
+    import gmlx.load.headerscan as hs
+
+    parses: list = []
+    real = hs._scan
+
+    def scan(buf, path, size, tensors, limit, until=None):
+        if until is None:
+            parses.append(path)
+        return real(buf, path, size, tensors, limit, until)
+
+    monkeypatch.setattr(hs, "_scan", scan)
+    return parses
+
+
+def test_the_hold_rule_parses_each_header_once(monkeypatch, tmp_path):
+    # The arch, the table bytes, the text bytes and the table ranges of
+    # the hold rule come from one parse of the header: the first load of
+    # Qwen4 in a serve reads it once where main reads it not at all.
+    path, table = _qwen4_gguf(tmp_path)
+    monkeypatch.setattr(cap, "_HOLD_HEADERS", {}, raising=False)
+    parses = _parses(monkeypatch)
+    arch, tables, text, ranges = cap._hold_header(path)
+    assert (arch, tables) == ("qwen4exp", table) and text and ranges
+    assert parses == [path]
+    assert cap._hold_header(path)[:2] == (arch, tables) and parses == [path]
+
+
+def test_the_hold_rule_parses_no_header_of_an_arch_that_holds_none(
+        monkeypatch, tmp_path):
+    # Each model's first load asks the hold rule. One whose arch holds no
+    # per-layer table reads its arch alone, and parses no header for it.
+    import numpy as np
+
+    gguf = pytest.importorskip("gguf")
+    path = str(tmp_path / "gemma.gguf")
+    w = gguf.GGUFWriter(path, "gemma4")
+    w.add_array("tokenizer.ggml.tokens", [f"t{i}" for i in range(5000)])
+    w.add_tensor("token_embd.weight", np.zeros((64, 64), np.float32),
+                 raw_dtype=gguf.GGMLQuantizationType.F32)
+    w.write_header_to_file()
+    w.write_kv_data_to_file()
+    w.write_tensors_to_file()
+    w.close()
+    monkeypatch.setattr(cap, "_HOLD_HEADERS", {}, raising=False)
+    parses = _parses(monkeypatch)
+    assert cap._hold_header(path) == (None, 0, 0, ())
+    assert parses == []
+
+
+def test_a_declined_hold_says_so_without_a_header_read(monkeypatch,
+                                                       tmp_path, caplog):
+    # A build past the pool's budget with the table reads it from the
+    # file and says so, from the hold rule's figures: no header is read
+    # again for the line.
+    from types import SimpleNamespace
+
+    from gmlx.serve.residency_build import _ChatBuild
+
+    path, table = _qwen4_gguf(tmp_path)
+    monkeypatch.setattr(cap, "_HOLD_HEADERS", {}, raising=False)
+    monkeypatch.setattr(cap, "gathered_hold_bytes",
+                        lambda p, *a, **k: table)
+    cap._hold_header(path)
+    parses = _parses(monkeypatch)
+    build = SimpleNamespace(_budget=table, _building=0,
+                            _resident_bytes=lambda: 0)
+    with caplog.at_level("INFO", logger="gmlx.serve.residency"):
+        assert not _ChatBuild._holds_tables(build, path, 1, None)
+    assert "per-layer embedding table" in caplog.text
+    assert "pass the" in caplog.text and parses == []
+
+
+def test_a_serve_reads_the_hold_rule_s_headers_at_its_start(monkeypatch,
+                                                           tmp_path):
+    # The configured models' hold figures are read in the background at
+    # the start, so the first load of Qwen4 reads no header for them.
+    from types import SimpleNamespace
+
+    import gmlx.serve.server as server
+
+    path, table = _qwen4_gguf(tmp_path)
+    monkeypatch.setattr(cap, "_HOLD_HEADERS", {}, raising=False)
+    cfg = SimpleNamespace(models={"q4": SimpleNamespace(path=path)},
+                          model_dirs=[])
+    server._read_hold_headers(cfg)
+    until = time.monotonic() + 10
+    while not cap._HOLD_HEADERS and time.monotonic() < until:
+        time.sleep(0.01)
+    parses = _parses(monkeypatch)
+    assert cap._hold_header(path)[1] == table and parses == []
