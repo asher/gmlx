@@ -36,12 +36,15 @@ the tables resident and streams only the experts.
 """
 from __future__ import annotations
 
+import logging
 import os
 import re
 import threading
 from typing import Any, Callable, NamedTuple, Union
 
 import mlx.core as mx
+
+_log = logging.getLogger(__name__)
 
 
 class StreamableTable(NamedTuple):
@@ -341,10 +344,11 @@ _HOLD_ALLOWED: set[str] = set()
 def allow_table_hold(path: str, on: bool = True) -> None:
     """Latch, for the loads of ``path``, that the check before the load
     (a run's, or a serve build's) judged the live memory and passed with
-    the tables it holds as their bytes. A load holds a table only under
-    it (``table_pread.load_table_sources``); a load no such check ran
-    before, as ``gmlx kld`` or ``train``, reads the table from the file.
-    Each check sets or clears it before the weights load."""
+    the tables it holds. A load holds a table by its arch's rule only
+    under it (``table_pread.load_table_sources``, ``rule_arch``); a load
+    no such check ran before, as ``gmlx kld`` or ``train``, reads the
+    table from the file. Each check sets or clears it before the weights
+    load."""
     (_HOLD_ALLOWED.add if on else _HOLD_ALLOWED.discard)(_key(path))
 
 
@@ -352,6 +356,22 @@ def table_hold_allowed(path: str | None) -> bool:
     """Whether the check before the load latched the hold for ``path``
     (``allow_table_hold``)."""
     return bool(path) and _key(path) in _HOLD_ALLOWED
+
+
+def rule_arch(arch: str | None, path: str | None,
+              hold: bool | None = None) -> str | None:
+    """The arch whose table rule a load of ``path`` follows. An arch that
+    gathers its tables per layer follows its own rule only on a load the
+    check before it cleared to hold them (``hold``, read from
+    ``table_hold_allowed`` when None); any other load of it follows no
+    arch's rule (None) and reads them from the file whenever the rest of
+    it fits. An arch that reads its tables ahead keeps its rule: its
+    loader reads the latch itself (``table_pread.load_table_sources``)."""
+    if tables_read_ahead(arch):
+        return arch
+    if hold is None:
+        hold = table_hold_allowed(path)
+    return arch if hold else None
 
 
 # Real paths of the GGUFs whose next load its install wires in chunks,
@@ -431,7 +451,8 @@ def unflagged_tables_stream(path: str | None, total_bytes: int, tbytes: int,
 
 
 def table_stream_selected(model, total_bytes: int, budget: int | None,
-                          force_stream: bool = False) -> bool:
+                          force_stream: bool = False,
+                          hold: bool = False) -> bool:
     """The selection ladder's step-1 test, shared by the loader and the
     load-time warm touch so both see the same decision: stream the
     declared tables iff forced (``GMLX_STREAM_PLE=1``, or ``--stream-cpu``,
@@ -439,23 +460,25 @@ def table_stream_selected(model, total_bytes: int, budget: int | None,
     model fits the budget without them, or the model is over budget. When
     the rest fits, the experts go resident (table-only); otherwise the
     experts stream too (compose; ``GMLX_STREAM_PLE_COMPOSE=0`` keeps the
-    table resident instead)."""
+    table resident instead). ``hold``: the check before the load cleared
+    the tables' hold (``rule_arch``)."""
     spec = STREAMABLE_TABLES.get(getattr(model, "model_type", None))
+    arch = spec.arch if spec is not None else None
     return _selected(table_bytes(model), total_bytes, budget, force_stream,
-                     arch=spec.arch if spec is not None else None)
+                     arch=rule_arch(arch, None, hold))
 
 
 def tables_bring_under(total_bytes: int, tbytes: int, budget: int | None,
                        env=None, arch: str | None = None) -> bool:
     """The ladder's table-only step: a load whose declared tables leave
     the rest of it under ``budget``, whether or not the whole load is
-    over. The tables then serve from disk and the experts stay resident.
-    A table gather reads a few KB a token, so holding the table buys
-    nothing, and a load that fits whole only just would lose its experts
-    to a short wire. An ``arch`` that holds its tables when they fit, or
-    a model set to ``tables: memory`` (``holds_tables``), takes the step
-    only when the whole load is over ``budget``. ``GMLX_STREAM_PLE=0``
-    keeps the tables resident."""
+    over. The tables then serve from disk and the experts stay resident,
+    since a load that fits whole only just would lose its experts to a
+    short wire. An ``arch`` that holds its tables when they fit, or a
+    model set to ``tables: memory`` (``holds_tables``), takes the step
+    only when the whole load is over ``budget``: a row read from the
+    file still costs each step its wait. ``GMLX_STREAM_PLE=0`` keeps the
+    tables resident."""
     if stream_ple_env(env) == "0" or not tbytes or budget is None:
         return False
     if holds_tables(arch, env) and total_bytes <= budget:
@@ -797,7 +820,9 @@ def streamed_table_ranges(shards: list[str], budget: int | None,
     total = sum(t.nbytes for h in scans for t in h.tensors)
     tbytes = sum(n for *_, n in tables)
     latch = any(tables_for_memory(p) for p in shards)
-    if _selected(tbytes, total, budget, latch, env, arch):
+    hold = any(table_hold_allowed(p) for p in shards)
+    if _selected(tbytes, total, budget, latch, env,
+                 rule_arch(arch, None, hold)):
         keep = {name for _, name, _, _ in tables}
     else:
         # The tables a load holds as their file bytes it reads itself.
@@ -1033,6 +1058,169 @@ def install_table_streaming(model) -> tuple[int, list[str]]:
     return offloaded, names
 
 
+class _HeldTable:
+    """Where a table held by its arch's rule sits: the model's GGUF, the
+    shard that holds the table, and its wire name."""
+
+    __slots__ = ("path", "shard", "name")
+
+    def __init__(self, path: str, shard: str, name: str):
+        self.path, self.shard, self.name = path, shard, name
+
+
+def hold_gathered_tables(model, gguf_path: str | None) -> int:
+    """Mark the per-layer tables of ``model`` that its load holds in
+    memory by its arch's rule (``capacity.gathered_hold_bytes``): a load
+    the check before it cleared to hold them
+    (``table_hold_allowed``), where any other load reads them from the
+    file. ``drop_gathered_tables`` reads them from the file later.
+    Returns their bytes, 0 for any other load."""
+    from gmlx.serve.capacity import gathered_hold_bytes
+
+    specs = [STREAMABLE_TABLES.get(getattr(h, "model_type", None))
+             for h in _table_hosts(model)]
+    if (not gguf_path or not table_hold_allowed(gguf_path)
+            or not any(s is not None and s.holds_when_fits
+                       and not s.reads_ahead for s in specs)
+            or not gathered_hold_bytes(gguf_path)):
+        return 0
+    from gmlx.load.headerscan import scan_gguf
+    from gmlx.load.preflight import find_split_shards
+
+    where: dict[str, str] = {}
+    held = 0
+    for host in _table_hosts(model):
+        spec = STREAMABLE_TABLES.get(getattr(host, "model_type", None))
+        for tier, mod in streamable_tables_for(host):
+            if (getattr(mod, "_kq_table_streamed", False)
+                    or getattr(mod, "_kq_table_held", None) is not None
+                    or getattr(mod, "weight", None) is None):
+                continue
+            if not where and spec is not None:
+                pattern = re.compile(spec.name_pattern)
+                where = {t.name: s
+                         for s in find_split_shards(gguf_path) or [gguf_path]
+                         for t in scan_gguf(s, array_limit=0).tensors
+                         if pattern.fullmatch(t.name)}
+            shard = where.get(tier.gguf_name)
+            if shard is None:
+                continue
+            object.__setattr__(mod, "_kq_table_held",
+                               _HeldTable(gguf_path, shard, tier.gguf_name))
+            held += resident_table_bytes(mod)
+    return held
+
+
+def _map_untracked(held: _HeldTable, old):
+    """``held``'s table mapped again outside MLX's tracker, as the wire
+    load of a table that streams for sure maps it, or None: the process
+    is not under the wired cap (``capacity.cap_applies``), mlx-kquant
+    cannot map it so, or the map differs from ``old``."""
+    from gmlx.serve.capacity import cap_applies
+
+    if not (cap_applies() and untracked_tables_supported()):
+        return None
+    import mlx_kquant as kq
+
+    from gmlx.load.headerscan import scan_gguf
+
+    try:
+        skip = [t.name for t in scan_gguf(held.shard, array_limit=0).tensors
+                if t.name != held.name]
+        new = kq.load_gguf(held.shard, True, skip,
+                           untracked=[held.name])[0].get(held.name)
+    except Exception:
+        _log.warning("[tables] %s does not map outside MLX's tracker; it "
+                     "stays tracked", held.name, exc_info=True)
+        return None
+    if new is None or new.shape != old.shape or new.dtype != old.dtype:
+        return None
+    return new
+
+
+def _erase_resident(model, arr) -> None:
+    """Take ``arr`` out of the residency set a wire on ``model`` left it
+    in (``expert_streaming._install_gpu_residency``)."""
+    from .installs import wrapper_chain
+
+    for cur in wrapper_chain(model):
+        arrays = getattr(cur, "_kq_resident_arrays", None)
+        if not arrays or not any(a is arr for a in arrays):
+            continue
+        import mlx_kquant as kq
+
+        kq.residency_erase(arr)
+        kq.residency_commit()
+        arrays[:] = [a for a in arrays if a is not arr]
+
+
+def drop_gathered_tables(model, alone: bool = True) -> int:
+    """Read the tables ``hold_gathered_tables`` marked on ``model`` from
+    the file from now on, as a load that streams them reads them, and let
+    go of the memory they held. In a process under the wired cap each
+    maps again outside MLX's tracker, with its rows read ahead
+    (``table_readahead``), and the held map is freed. Elsewhere, or when
+    that map fails, the held map stays MLX-tracked, its bytes are
+    credited as streamed, and the wired limit is pinned, as for any
+    tracked table that streams. ``alone`` False leaves the read-ahead and
+    the credit to the install that follows
+    (``expert_streaming.install_expert_streaming``). Returns the bytes
+    dropped."""
+    dropped = tracked = 0
+    path = None
+    untracked = False
+    for host in _table_hosts(model):
+        here = 0
+        for _, mod in streamable_tables_for(host):
+            held = getattr(mod, "_kq_table_held", None)
+            if held is None:
+                continue
+            object.__setattr__(mod, "_kq_table_held", None)
+            path = held.path
+            old = mod["weight"]
+            new = _map_untracked(held, old)
+            if new is None:
+                tracked += int(old.nbytes)
+            else:
+                _erase_resident(model, old)
+                mod.weight = new
+                mod._kq_table_untracked = True
+                untracked = True
+            here += int(old.nbytes)
+            del old
+        if here:
+            install_table_streaming(host)
+            dropped += here
+    if not dropped:
+        return 0
+    if tracked and alone:
+        _credit_tracked_drop(model, tracked)
+    mx.clear_cache()
+    if untracked and alone:
+        from .table_readahead import attach_table_readahead
+
+        attach_table_readahead(model, path, warm=True)
+    return dropped
+
+
+def _credit_tracked_drop(model, nbytes: int) -> None:
+    """Credit ``nbytes`` of tables that stream from an MLX-tracked map
+    as the install of such a table does
+    (``expert_streaming.install_expert_streaming``): the pager reclaims
+    their pages, so the memory accounting reads them as room."""
+    from mlx.utils import tree_flatten
+
+    from gmlx.gen.prefill_decay import (credit_streamed, end_build_credit,
+                                        untracked_weight_bytes_for)
+
+    key = getattr(model, "_kq_weights_key", None)
+    total = sum(a.nbytes for _, a in tree_flatten(model.parameters()))
+    tracked_total = max(0.0, total - untracked_table_bytes(model)
+                        - untracked_weight_bytes_for(key))
+    credit_streamed(key, nbytes, tracked_total, "table")
+    end_build_credit(key)
+
+
 def table_streaming_active(model) -> bool:
     return any(getattr(m, "_kq_table_streamed", False)
                for _, m in streamable_tables_for(model))
@@ -1070,7 +1258,9 @@ def warm_touch_exclusions(model, total_bytes: int, budget: int | None,
         return {id(a) for _, a in tree_flatten(model.parameters())}
     out: set[int] = set()
     latched = any(tables_for_memory(p) for p in paths or ())
-    if table_stream_selected(model, total_bytes, budget, force_stream=latched):
+    hold = any(table_hold_allowed(p) for p in paths or ())
+    if table_stream_selected(model, total_bytes, budget, force_stream=latched,
+                             hold=hold):
         for _, mod in streamable_tables_for(model):
             for attr in ("weight", "scales"):
                 a = getattr(mod, attr, None)

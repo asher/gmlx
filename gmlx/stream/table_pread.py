@@ -781,10 +781,12 @@ def drop_held_tables(model) -> int:
     """Read every table ``install_deferred_tables`` holds in memory from
     the file instead, and free its bytes: a load whose resident wire
     stopped streams its experts, and the memory the wire found short
-    holds no table either. Returns the bytes dropped."""
-    from .table_stream import streamable_tables_for
+    holds no table either. The per-layer tables a load holds by its
+    arch's rule go too (``table_stream.drop_gathered_tables``). Returns
+    the bytes dropped."""
+    from .table_stream import drop_gathered_tables, streamable_tables_for
 
-    dropped = 0
+    dropped = drop_gathered_tables(model)
     for _, mod in streamable_tables_for(model, include_in_ram=True):
         if not getattr(mod, "_kq_table_in_ram", False):
             continue

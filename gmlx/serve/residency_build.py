@@ -141,12 +141,15 @@ class _ChatBuild:
         from gmlx.stream.table_stream import (stream_ple_env,
                                               stream_tables_for_memory)
 
-        from .capacity import deferred_table_bytes, streamed_table_bytes
+        from .capacity import (deferred_table_bytes, gathered_hold_bytes,
+                               streamed_table_bytes)
 
         if stream_ple_env(env) == "0":
             return False
+        # A table held by its arch's rule is room in gate_bytes already.
         tables = (streamed_table_bytes(model_path)
-                  - deferred_table_bytes(model_path, env=env))
+                  - deferred_table_bytes(model_path, env=env)
+                  - gathered_hold_bytes(model_path, env=env))
         if (tables <= 0 or self._gate_fits(gate_bytes, model_path)
                 or not self._gate_fits(gate_bytes - tables, model_path)):
             return False
@@ -162,6 +165,7 @@ class _ChatBuild:
         # The capacity table is derived (header-based, no load needed) and
         # gated before the box's biggest allocation starts.
         from .capacity import (
+            gathered_hold_bytes,
             gathered_table_bytes,
             held_table_bytes,
             install_boot_table,
@@ -253,6 +257,9 @@ class _ChatBuild:
                 shares = (gathered, 0)
                 streamed = gathered
                 offloaded = footprint - gate_bytes
+                if not gathered:
+                    # A table held by its arch's rule stays in memory.
+                    offloaded -= gathered_hold_bytes(model_path, env=env)
         elif getattr(build_spec, "stream", None) == "experts":
             # What the install will stream, by its own ladder: the
             # experts, and the tables with them.

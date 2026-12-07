@@ -1,8 +1,10 @@
-"""Tables a load holds in memory as their file bytes, priced as reclaimable.
+"""Tables a load holds in memory by its arch's rule, priced as reclaimable.
 
-An arch that holds its tables when they fit (``table_stream.holds_tables``,
-Hy4-flash's 63 GB engram table) keeps them as one array each
-(``table_pread.install_deferred_tables``). The sizings that read memory
+An arch that holds its tables when they fit (``table_stream.holds_tables``)
+keeps them in memory: Hy4-flash's 63 GB engram table as one array of its
+file bytes (``table_pread.install_deferred_tables``), and the per-layer
+embedding table of Qwen4 and Qwen3.8-Flash-Next as the weight its load
+maps (``table_stream.hold_gathered_tables``). The sizings that read memory
 (the pool, the governor, the MLX cache limit, the prompt cache) count
 those bytes as room, as when the table is read from the file. Before a
 model is refused, evicted or has its experts streamed for memory, and

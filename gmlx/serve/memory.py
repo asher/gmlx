@@ -57,8 +57,10 @@ def model_weight_bytes(path: str, stream: str | None = None,
     less, in a process under the wired cap (``capacity.cap_applies``),
     the streamable tables a served load maps outside MLX's tracker
     (``table_stream.untracked_tables_supported`` and
-    ``tables_stream_for_sure``), which MLX never wires, and, in any
-    process, the tables no array can hold
+    ``tables_stream_for_sure``), which MLX never wires, or holds by its
+    arch's rule until a reclaim maps them so
+    (``capacity.gathered_hold_bytes``, not with ``held_room`` False),
+    and, in any process, the tables no array can hold
     (``capacity.held_table_bytes``), which a load reads from the file
     unless it holds them as their bytes (``capacity.ram_table_bytes``).
     Held by the arch's rule, they are room a reclaim drops
@@ -80,13 +82,18 @@ def model_weight_bytes(path: str, stream: str | None = None,
                                           tables_stream_for_sure,
                                           untracked_tables_supported)
 
-    from .capacity import cap_applies
+    from .capacity import cap_applies, gathered_hold_bytes
 
     forced = stream in ("cpu", "experts")
     try:
+        # A per-layer table held by its arch's rule maps outside MLX's
+        # tracker when a reclaim drops it, as main maps it. Outside the
+        # cap a drop leaves it tracked, so it counts, as on main.
         if (cap_applies() and untracked_tables_supported()
-                and tables_stream_for_sure(str(path), env, forced=forced,
-                                           latched=False)):
+                and (tables_stream_for_sure(str(path), env, forced=forced,
+                                            latched=False)
+                     or (held_room
+                         and gathered_hold_bytes(str(path), env=env)))):
             from .capacity import streamed_table_bytes
 
             total -= (streamed_table_bytes(str(path))
@@ -101,7 +108,7 @@ def model_weight_bytes(path: str, stream: str | None = None,
             total -= (held_table_bytes(str(path))
                       - ram_table_bytes(str(path), latched=forced, env=env)
                       + (reclaimable_table_bytes(str(path), latched=forced,
-                                                 env=env)
+                                                 env=env, gathered=False)
                          if held_room else 0))
     except Exception:
         _log.debug("untracked table bytes unread; the whole file counts",

@@ -661,7 +661,7 @@ def test_a_table_only_build_with_an_untracked_table_leaves_the_limit_free(
     monkeypatch.setattr(cap, "_CAP", decided)
     untracked = supported and decided
     monkeypatch.setattr(cap, "gathered_table_bytes",
-                        lambda p, budget=None, env=None: int(table))
+                        lambda p, budget=None, env=None, hold=None: int(table))
     monkeypatch.setattr(cap, "held_table_bytes", lambda p: 0)
     monkeypatch.setattr(rb, "_plain_footprint",
                         lambda p, footprint, env=None: int(rest))

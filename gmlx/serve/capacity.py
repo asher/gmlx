@@ -775,7 +775,9 @@ def deferred_table_bytes(gguf_path: str, budget: int | None = None,
     tensors fit the stream budget without them (``budget``, the
     device's when None), or the check before the load latched the step
     for the memory free now (``table_stream.unflagged_tables_stream``),
-    on any arch that declares tables. On an arch
+    on any arch that declares tables, less those an arch that holds its
+    tables when they fit holds on a load the check before it cleared
+    (``gathered_hold_bytes``, ``ram_table_bytes``). On an arch
     that reads its tables ahead (``table_stream.tables_read_ahead``),
     also those no array can hold. The figure discovery, the run
     preflight and the serve footprint take off the file bytes of a model
@@ -791,7 +793,7 @@ def deferred_table_bytes(gguf_path: str, budget: int | None = None,
         if not shards:
             return 0
         if not tables_read_ahead(arch):
-            return gathered_table_bytes(gguf_path, budget, env)
+            return gathered_table_bytes(gguf_path, budget, env, hold=True)
         sources = deferred_tables(shards, arch, budget=budget,
                                   latched=False, env=env)
         return sum(s.nbytes for s in sources.values())
@@ -800,21 +802,23 @@ def deferred_table_bytes(gguf_path: str, budget: int | None = None,
 
 
 def gathered_table_bytes(gguf_path: str, budget: int | None = None,
-                         env=None) -> int:
+                         env=None, hold: bool | None = None) -> int:
     """Bytes of the streamable tables a load without a stream flag serves
     from the file on the CPU stream, on an arch that gathers its tables
     per layer (not ``table_stream.tables_read_ahead``): all of them when
     the text tensors fit the stream budget without them (``budget``
     the device's when None), or the step is latched for the memory free
-    now (``table_stream.unflagged_tables_stream``). Such a load maps the
-    table, and its install
-    (``expert_streaming.install_unflagged_tables``) wraps it before any
-    GPU work, so the experts stay in memory. 0 otherwise, or when the
-    header cannot be read."""
+    now (``table_stream.unflagged_tables_stream``). An arch that holds
+    its tables when they fit keeps them on a load the check before it
+    cleared (``hold``, read from ``table_stream.table_hold_allowed``
+    when None) while the whole fits. Such a load maps the table, and its
+    install (``expert_streaming.install_unflagged_tables``) wraps it
+    before any GPU work, so the experts stay in memory. 0 otherwise, or
+    when the header cannot be read."""
     try:
         from gmlx.device import stream_budget_bytes
         from gmlx.load.discovery import text_tensor_bytes
-        from gmlx.stream.table_stream import (tables_read_ahead,
+        from gmlx.stream.table_stream import (rule_arch, tables_read_ahead,
                                               unflagged_tables_stream)
 
         shards, arch = _table_shards(gguf_path)
@@ -826,12 +830,24 @@ def gathered_table_bytes(gguf_path: str, budget: int | None = None,
         text = text_tensor_bytes(gguf_path)
         if budget is None:
             budget = stream_budget_bytes()
-        if text and unflagged_tables_stream(gguf_path, text, tables, budget,
-                                            env):
+        if text and unflagged_tables_stream(
+                gguf_path, text, tables, budget, env,
+                rule_arch(arch, gguf_path, hold)):
             return tables
         return 0
     except Exception:
         return 0
+
+
+def gathered_hold_bytes(gguf_path: str, budget: int | None = None,
+                        env=None) -> int:
+    """Bytes of the per-layer tables a load the check before it cleared
+    holds in memory by its arch's rule, where a load no check cleared
+    reads them from the file (``gathered_table_bytes``). A reclaim can
+    drop them (``table_hold``). 0 for a model set to ``tables: memory``,
+    which pins them, and under GMLX_STREAM_PLE=0 or 1."""
+    return max(0, gathered_table_bytes(gguf_path, budget, env, hold=False)
+               - gathered_table_bytes(gguf_path, budget, env, hold=True))
 
 
 def table_label(gguf_path: str) -> str:
@@ -884,16 +900,21 @@ def ram_table_bytes(gguf_path: str, latched: bool = False,
 
 
 def reclaimable_table_bytes(gguf_path: str, latched: bool = False,
-                            env=None) -> int:
-    """Bytes of ``ram_table_bytes`` a load holds by its arch's rule, which
-    a reclaim can drop (``table_hold``): every sizing prices them as the
-    room they are when the table is read from the file. A model set to
-    ``tables: memory`` pins its tables: 0."""
+                            env=None, gathered: bool = True) -> int:
+    """Bytes of the tables a load holds by its arch's rule, which a
+    reclaim can drop (``table_hold``): ``ram_table_bytes``, and, unless
+    ``gathered`` is False, the per-layer tables of
+    ``gathered_hold_bytes``. Every sizing prices
+    them as the room they are when the table is read from the file. A
+    model set to ``tables: memory`` pins its tables, and a stream flag
+    (``latched``) reads them from the file: 0."""
     from gmlx.stream.table_stream import stream_ple_env
 
     if stream_ple_env(env) == "memory":
         return 0
-    return ram_table_bytes(gguf_path, latched=latched, env=env)
+    held = (gathered_hold_bytes(gguf_path, env=env)
+            if gathered and not latched else 0)
+    return held + ram_table_bytes(gguf_path, latched=latched, env=env)
 
 
 def streamed_off_disk_bytes(gguf_path: str) -> int:

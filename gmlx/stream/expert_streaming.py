@@ -179,13 +179,21 @@ def install_unflagged_tables(model, gguf_path: str | None, *,
     (``table_stream.stream_experts_for_memory``) streams its experts
     without the wire. Call it after the load, before any GPU work on the model and before
     a sticky wire. True when it installed. False, with nothing changed,
-    on any other load or on a model installed already."""
+    on any other load or on a model installed already.
+
+    A load the check before it cleared to hold its per-layer tables
+    (``table_stream.hold_gathered_tables``) wires them with the rest, and
+    registers them as reclaimable (``table_hold.hold``). When that wire
+    stops, the tables are read from the file and the rest is judged and
+    wired as on a load that reads them from the file from the start."""
     if not gguf_path or hasattr(model, "_kq_streaming"):
         return False
     from gmlx.serve.capacity import gathered_table_bytes
-    from gmlx.stream.table_stream import (experts_stream_for_memory,
+    from gmlx.stream.table_stream import (drop_gathered_tables,
+                                          experts_stream_for_memory,
                                           guard_resident_wire,
                                           guarded_wire_keep,
+                                          hold_gathered_tables,
                                           resident_wire_guarded,
                                           stream_experts_for_memory)
 
@@ -195,11 +203,21 @@ def install_unflagged_tables(model, gguf_path: str | None, *,
     fallback = experts_stream_for_memory(gguf_path)
     stream_experts_for_memory(gguf_path)
     if not fallback and not gathered_table_bytes(gguf_path):
+        held = hold_gathered_tables(model, gguf_path)
         if not guarded or _wire_plain_resident(model, gguf_path,
                                                prefill_step=prefill_step,
                                                keep=keep):
+            if held:
+                from gmlx.stream.table_hold import hold
+
+                hold(model, held)
             return False
-        fallback = "unwired"
+        if held and drop_gathered_tables(model, alone=False):
+            loadlog.warn(f"[stream] the wire stopped: the tables held in "
+                         f"memory, {held / 1e9:.1f} GB, are read from the "
+                         "file, and the rest is wired without them")
+        else:
+            fallback = "unwired"
         # The memory the wire found short holds no table either: the
         # tables held as their bytes are read from the file, as a
         # streamed load reads them.
