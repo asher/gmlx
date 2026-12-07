@@ -75,7 +75,7 @@ family, backend, status and caveat:
 | `qwen3next` | qwen | mlx-lm | loadable |  |
 | `qwen3vl` | qwen3 | mlx-lm | loadable |  |
 | `qwen3vlmoe` | qwen3 | mlx-lm | loadable |  |
-| `qwen4exp` | qwen3 | mlx-lm | loadable | Qwen3.8-Flash-Next and Qwen4. Speculative decoding uses the model file's MTP head, else a companion GGUF beside it, in an `MTP` folder, or from `--draft-gguf`. The per-layer embedding table stays in memory when the whole model fits, until another model or the prompt cache needs the room. |
+| `qwen4exp` | qwen3 | mlx-lm | loadable | Qwen3.8-Flash-Next and Qwen4. Speculative decoding uses the model file's MTP head, else a companion GGUF beside it, in an `MTP` folder, or from `--draft-gguf`. The per-layer embedding table stays in memory when the whole model fits inside `budget_gb` and the file is in the page cache, until another model or the prompt cache needs the room. |
 | `ricursive` | ripple | mlx-lm | loadable | Speculative decoding needs the DFlash2 drafter GGUF: `gmlx pull ripple-65b` pairs it; otherwise name it with `--draft-gguf`. |
 | `seed_oss` | seed_oss | mlx-lm | loadable |  |
 | `sensenova_loop` | qwen3 | mlx-lm | loadable |  |
