@@ -22,6 +22,10 @@ combine rounds it, and writes those streams for the residual. Where kq
 would run another form (a lever off its default, more than one row),
 ``hc_fold_mix`` returns None and the caller runs the combine and the kq
 op. ``GMLX_Q4_HC_FOLD=0`` turns the fold off.
+
+A mixer's ``plan`` checks its weights and reads the form once; ``run``
+then checks the row and calls the plan's two kernels under mx.compile,
+which replays them without writing their source again.
 """
 
 from __future__ import annotations
@@ -29,6 +33,7 @@ from __future__ import annotations
 import functools
 import os
 import re
+from typing import NamedTuple
 
 import mlx.core as mx
 
@@ -366,55 +371,24 @@ def _kernels():
     return k
 
 
-def hc_fold_mix(h, gamma, wd, wi, wu, eps, mixed_dtype=None, comb=None,
-                form=None):
-    """(mixed, inject, hn) of the mixer of one row of streams ``h``
-    [..., 4, D], q8_0 down ``wd`` and up ``wu``, float32 inject ``wi``.
-    With ``comb`` (out, inject): the mixer of ``h + out * inject``, and
-    ``hn`` those streams; without, ``hn`` is None. ``form``: kq_form()'s,
-    read now when None. None where kq runs a form not copied here or the
-    kernels do not take the inputs."""
+def _calls(kind: str, lanes: int, comb: bool, mt, h, gamma, wd, wi, e, wu,
+           *c):
+    """The two kernel calls of a plan (front ``kind``, with the combine of
+    ``c`` = (out, inject) when ``comb``; the epilogue of ``lanes``; the row
+    in ``mt``) on inputs it has checked: (mixed, inject, streams) with a
+    combine, else (mixed, inject)."""
     kern = _kernels()
-    if (kern is None or mx.default_device().type != mx.DeviceType.gpu
-            or h.dtype != mx.float32 or h.ndim < 2 or h.shape[-2] != 4):
-        return None
     D = h.shape[-1]
-    K = 4 * D
-    if D == 0 or h.size != K:
-        return None
-    LR = wd.shape[0] if wd.ndim == 2 else 0
+    LR = wd.shape[0]
     H = gamma.dtype
-    if (D % 256 or not 256 <= D <= 4096
-            or LR % 32 or not 32 <= LR <= 512
-            or H not in _HALF or gamma.size != K
-            or wd.dtype != mx.uint8 or wd.shape != (LR, K // 32 * 34)
-            or wi.dtype != mx.float32 or wi.shape != (4, K)
-            or wu.dtype != mx.uint8 or wu.shape != (K, LR // 32 * 34)
-            or (mixed_dtype is not None and mixed_dtype != H)):
-        return None
-    if comb is not None:
-        out, cinj = comb
-        if (out.dtype not in (mx.float16, mx.bfloat16, mx.float32)
-                or out.size != D or cinj.dtype != mx.float32
-                or cinj.size != 4):
-            return None
-    if form is None:
-        form = kq_form()
-        if form is None:
-            return None
-    kind, lanes = form
-    e = _EPS.get(eps)
-    if e is None:
-        e = _EPS[eps] = mx.array([eps], dtype=mx.float32)
     hshape = h.shape
-    ins = [h, gamma, wd, wi, e]
+    ins = [h, gamma, wd, wi, e, *c]
     oshapes = [(1, LR), (*hshape[:-2], 4), (1, 4)]
     odtypes = [H, mx.float32, mx.float32]
-    if comb is not None:
-        ins += [comb[0], comb[1]]
+    if comb:
         oshapes.append(hshape)
         odtypes.append(mx.float32)
-    front = kern[(kind, comb is not None)]
+    front = kern[(kind, comb)]
     if kind == "fn":
         outs = front(
             inputs=ins, template=[("D", D), ("LRR", LR), ("H", H)],
@@ -427,9 +401,7 @@ def hc_fold_mix(h, gamma, wd, wi, wu, eps, mixed_dtype=None, comb=None,
             grid=(256 * (LR // 8 + 1), 1, 1), threadgroup=(256, 1, 1),
             output_shapes=oshapes, output_dtypes=odtypes)
     lo, inj, inv = outs[0], outs[1], outs[2]
-    hn = outs[3] if comb is not None else None
-    hs = hn if comb is not None else h
-    mt = mx.float32 if mixed_dtype is None else mixed_dtype
+    hs = outs[3] if comb else h
     shape = (*hshape[:-2], D)
     if lanes:
         mixed = kern["mr"](
@@ -444,10 +416,103 @@ def hc_fold_mix(h, gamma, wd, wi, wu, eps, mixed_dtype=None, comb=None,
             template=[("D", D), ("LRR", LR), ("H", H), ("MT", mt)],
             grid=(D, 1, 1), threadgroup=(256, 1, 1),
             output_shapes=[shape], output_dtypes=[mt])[0]
-    return mixed, inj, hn
+    return (mixed, inj, outs[3]) if comb else (mixed, inj)
+
+
+@functools.lru_cache(maxsize=None)
+def _fold_fn(kind: str, lanes: int, comb: bool, mt):
+    """_calls compiled: a repeat call replays its two kernels, with no
+    kernel source written for them again."""
+    return mx.compile(functools.partial(_calls, kind, lanes, comb, mt))
+
+
+class FoldPlan(NamedTuple):
+    """What a mixer's fold reads, checked once (``plan``): the compiled
+    calls with and without a combine, the width, the eps array and the
+    weights."""
+    comb: object
+    plain: object
+    D: int
+    e: mx.array
+    gamma: mx.array
+    wd: mx.array
+    wi: mx.array
+    wu: mx.array
+
+
+def plan(gamma, wd, wi, wu, eps, mixed_dtype=None, form=None):
+    """The FoldPlan of a mixer's weights (norm gain ``gamma``, q8_0 down
+    ``wd`` and up ``wu``, float32 inject ``wi``) for ``form`` (kq_form()'s,
+    read now when None), its row in ``mixed_dtype`` (the gain's) or
+    float32; None where kq runs a form not copied here or the kernels do
+    not take the weights."""
+    if _kernels() is None:
+        return None
+    K = gamma.size
+    D = K // 4
+    LR = wd.shape[0] if wd.ndim == 2 else 0
+    H = gamma.dtype
+    if (K % 4 or D % 256 or not 256 <= D <= 4096
+            or LR % 32 or not 32 <= LR <= 512 or H not in _HALF
+            or wd.dtype != mx.uint8 or wd.shape != (LR, K // 32 * 34)
+            or wi.dtype != mx.float32 or wi.shape != (4, K)
+            or wu.dtype != mx.uint8 or wu.shape != (K, LR // 32 * 34)
+            or (mixed_dtype is not None and mixed_dtype != H)):
+        return None
+    if form is None:
+        form = kq_form()
+        if form is None:
+            return None
+    kind, lanes = form
+    mt = mx.float32 if mixed_dtype is None else mixed_dtype
+    e = _EPS.get(eps)
+    if e is None:
+        e = _EPS[eps] = mx.array([eps], dtype=mx.float32)
+    return FoldPlan(_fold_fn(kind, lanes, True, mt),
+                    _fold_fn(kind, lanes, False, mt), D, e, gamma, wd, wi, wu)
+
+
+_OUT = (mx.float16, mx.bfloat16, mx.float32)
+
+
+def run(p: FoldPlan, h, out=None, inject=None):
+    """The plan's mixer of one row of float32 streams ``h`` [..., 4, D]:
+    (mixed, inject, streams) of ``h + out * inject`` with ``out``, else
+    (mixed, inject, None); None where the row is not one the kernels
+    take."""
+    sh = h.shape
+    if (h.dtype != mx.float32 or len(sh) < 2 or sh[-1] != p.D
+            or sh[-2] != 4 or h.size != 4 * p.D):
+        return None
+    if out is None:
+        mixed, inj = p.plain(h, p.gamma, p.wd, p.wi, p.e, p.wu)
+        return mixed, inj, None
+    if (out.dtype not in _OUT or out.size != p.D
+            or inject.dtype != mx.float32 or inject.size != 4):
+        return None
+    return p.comb(h, p.gamma, p.wd, p.wi, p.e, p.wu, out, inject)
+
+
+def hc_fold_mix(h, gamma, wd, wi, wu, eps, mixed_dtype=None, comb=None,
+                form=None):
+    """(mixed, inject, hn) of the mixer of one row of streams ``h``
+    [..., 4, D], q8_0 down ``wd`` and up ``wu``, float32 inject ``wi``.
+    With ``comb`` (out, inject): the mixer of ``h + out * inject``, and
+    ``hn`` those streams; without, ``hn`` is None. ``form``: kq_form()'s,
+    read now when None. None where kq runs a form not copied here or the
+    kernels do not take the inputs: plan, then run."""
+    if mx.default_device().type != mx.DeviceType.gpu:
+        return None
+    p = plan(gamma, wd, wi, wu, eps, mixed_dtype, form)
+    if p is None:
+        return None
+    return run(p, h, *(comb or ()))
 
 
 def fold_form():
     """kq_form() where the fold's kernels are built (``GMLX_Q4_HC_FOLD``,
-    Metal), else None: read once a forward by the model."""
-    return kq_form() if _kernels() is not None else None
+    Metal) and the default device is the GPU, else None: read once, by
+    the model's load (prepare_runtime)."""
+    if _kernels() is None or mx.default_device().type != mx.DeviceType.gpu:
+        return None
+    return kq_form()
