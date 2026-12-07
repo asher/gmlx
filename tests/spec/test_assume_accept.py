@@ -673,3 +673,69 @@ def test_a_build_ahead_at_a_predicted_width_leaves_the_rounds_as_they_were(
     on = _run_prebuilt(monkeypatch, 3, 2, counted, n=64, floor=0.5,
                        stop_after=stop_after, **_kw(monkeypatch, sampled))
     _same(off, on)
+
+
+# --- context copy beside rounds that run ahead -----------------------------
+
+def _early_stats(monkeypatch, early, **kw):
+    monkeypatch.setattr(sp, "_ASSUME_ACCEPT", False)
+    for k in sp._assume_stats:
+        sp._assume_stats[k] = 0
+    out = _early_run(monkeypatch, early, **kw)
+    out["stats"] = dict(sp._assume_stats)
+    return out
+
+
+def _copy_pair(monkeypatch, lever, sampled, **kw):
+    """The plain order's walk and ``lever``'s, each with every other round
+    copying the greedy chain ahead."""
+    kw["copy_every"] = 2
+    pair = {
+        "early": (lambda **k: _early_stats(monkeypatch, False, **k),
+                  lambda **k: _early_stats(monkeypatch, True, **k)),
+        "assume": (lambda **k: _run(monkeypatch, False, **k),
+                   lambda **k: _run(monkeypatch, True, **k)),
+        "counted": (lambda **k: _run_counted(monkeypatch, False, **k),
+                    lambda **k: _run_counted(monkeypatch, True, **k)),
+        "ahead": (lambda **k: _run_ahead(monkeypatch, 0, **k),
+                  lambda **k: _run_ahead(monkeypatch, 2, True, **k)),
+    }[lever]
+    return [run(**kw, **_kw(monkeypatch, sampled)) for run in pair]
+
+
+@pytest.mark.parametrize("sampled", MODES)
+@pytest.mark.parametrize("lever", ["early", "assume", "counted", "ahead"])
+@pytest.mark.parametrize("stop_after", [None, 9, 30])
+def test_a_copy_takes_the_place_of_a_block_drafted_ahead(
+        monkeypatch, sampled, lever, stop_after):
+    """A copy found once the next block is drafted verifies in its place.
+    Tokens, copy rounds and state are the plain order's, the RNG key
+    included, and the rounds between copies still run ahead. A sampled
+    round ahead of its cut draws other keys, so that lever runs greedy."""
+    if lever == "ahead" and sampled:
+        pytest.skip("rounds ahead of a sampled cut draw other keys")
+    kw = dict(n=64, floor=0.5)
+    if stop_after is not None:
+        kw["stop_after"] = stop_after
+    plain, on = _copy_pair(monkeypatch, lever, sampled, **kw)
+    if lever in ("early", "assume"):
+        _same(plain, on)
+    else:
+        _close(plain, on, exact=lever == "counted" or _cut_exact())
+    assert on["copies"] == plain["copies"]
+    if stop_after is not None:
+        return
+    assert plain["copies"]
+    # The early lever keeps no stats: its drafts ahead show in the count.
+    ran = {"early": True,
+           "assume": on["stats"]["hit"] + on["stats"]["miss"] > 0,
+           "counted": on["stats"]["counted"] > 0,
+           "ahead": on["stats"]["ahead"] > 0}[lever]
+    if sampled is not True:
+        assert ran
+    # Assumed accept drafts ahead only after a whole accept, which a random
+    # target seldom gives; the others draft ahead after every round.
+    if sampled is not True and lever != "assume":
+        # Blocks drafted ahead that a copy replaced, past the redrafts.
+        assert len(on["drafts"]) > (len(plain["drafts"]) + on["stats"]["miss"]
+                                    + on["stats"]["skip"])

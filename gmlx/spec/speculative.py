@@ -1725,7 +1725,7 @@ def _owned_decode_rounds(
                   and (greedy or stoch)
                   and top2_stash is None and pq_stash is None
                   and row_procs is None and not want_lp
-                  and thinking_hook is None and copier is None
+                  and thinking_hook is None
                   and gate_cost is None and _ROUND_GATE <= 0
                   and callable(getattr(drafter, "accept_mark", None))
                   and getattr(drafter, "supports_lazy_bonus", False)
@@ -1735,7 +1735,7 @@ def _owned_decode_rounds(
     _ahead_ok = (_ahead > 0 and _defer_cut and _ONE_STREAM
                  and (greedy or stoch) and row_procs is None
                  and gate_cost is None and _ROUND_GATE <= 0
-                 and not _ROUND_PROFILE and copier is None
+                 and not _ROUND_PROFILE
                  and callable(getattr(drafter, "pending_row_cut_array", None)))
     _cut_predict = (_CUT_PREDICT > 0 if _CUT_PREDICT >= 0
                     else "cut_predict" in _levers)
@@ -1780,6 +1780,8 @@ def _owned_decode_rounds(
 
     # The next round's block, drafted before this round's tokens went out.
     pre_draft = None
+    # The commit mark and RNG state of a round that committed ahead.
+    early = None
     # The next round's verify, built ahead and taken up after the walk:
     # the cache snapshot that takes the build back, the verify, the block
     # it reads, and the rollback the build ran on top of the snapshot.
@@ -1833,6 +1835,7 @@ def _owned_decode_rounds(
             round_rl = None
             forced = (_next_forced_chunk(thinking_hook, forced_queue, block_total)
                       if thinking_hook is not None else None)
+            pre_rng = early[1] if early is not None else None
             early = None
             assumed = None
             # The whole block as drafted, once a cut read has waited for it
@@ -1881,6 +1884,15 @@ def _owned_decode_rounds(
                 copied = (copier.propose(
                     bs - 1, min(max_tokens - emitted, copy_cap))
                     if copier is not None else [])
+                if copied and pre_draft is not None:
+                    # The copy stands in for the block drafted ahead. The
+                    # last round's commit stays; a verify built ahead on
+                    # the block goes below.
+                    pre_draft = None
+                    stoch_stash.clear()
+                    drafter.discard_block()
+                    if pre_rng is not None:
+                        _restore_rng_state(pre_rng)
                 if pre_draft is not None:
                     draft_tokens, pre_draft = pre_draft, None
                 elif copied:
@@ -1934,7 +1946,8 @@ def _owned_decode_rounds(
                 # Without a prediction, or on a stack the snapshot cannot
                 # copy, the build waits for the cut.
                 cut_snap = None
-                go_ahead = (_ahead_ok and not gated and drafter.row_cut_pending
+                go_ahead = (_ahead_ok and not gated and not copied
+                            and drafter.row_cut_pending
                             and (_cut_whole or _ahead >= 2))
                 held = pre_verify[0]
                 if held is not None and not (go_ahead
@@ -2359,7 +2372,7 @@ def _owned_decode_rounds(
                     deferred_clear.clear_now()
                     _last_clear = emitted + n_new
             elif (_early_ok and forced is None and not gated and not copied
-                    and thinking_hook is None and copier is None
+                    and thinking_hook is None
                     and n_new == accepted + 1 and emitted + n_new < max_tokens):
                 mark = drafter.accept_mark(accepted + 1)
                 if mark is not None:
