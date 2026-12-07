@@ -76,6 +76,7 @@ def table_gguf(tmp_path, monkeypatch):
     monkeypatch.setattr(device, "stream_budget_bytes",
                         lambda: text_tensor_bytes(path))
     monkeypatch.setattr(th, "_HOLDERS", {})
+    monkeypatch.setattr(th, "_REPLAYS", {})
     monkeypatch.setattr(th, "_WAIT_S", 20.0)
     # Row reads another test failed on purpose are not this test's.
     monkeypatch.setattr(ts, "_FILE_ROWS_MAX", None)
@@ -279,3 +280,60 @@ def test_a_busy_qwen4_drops_its_table_between_two_steps(
     # Before and after the drop, the bits of the read from the file.
     for i, (got, ref) in enumerate(zip(steps, want)):
         assert np.array_equal(got, ref), i
+
+
+def test_after_the_drop_the_row_cache_holds_the_rows_the_held_table_read(
+        table_gguf, monkeypatch):
+    """A request decodes with the table held, as the serve worker records
+    it; a reclaim drops the table, and the idle worker reads the rows that
+    request read into mlx-kquant's row cache. The same request decoded
+    again reads every one of its rows there, as on a load that read the
+    table from the file from the start and served the request first."""
+    import mlx_kquant as kq
+
+    from gmlx.stream.expert_streaming import install_unflagged_tables
+
+    if not ts.untracked_tables_supported():
+        pytest.skip("mlx-kquant has no load_gguf(untracked=...)")
+    path, load = table_gguf
+    assert capacity.decide_cap([(path, None)])
+    ts.allow_table_hold(path)
+    m = _model(load())
+    assert not install_unflagged_tables(m, path)
+    assert not ts.table_streaming_active(m)
+    # The worker's first boundary, then a request.
+    th.at_step_boundary()
+    rec = th.row_record(PROMPT)
+    cache = _prefill(m)
+    for t in FORCED:
+        _logits(m, t, cache)
+        rec.append(t)
+    th.row_record_done(rec)
+    held = th.reclaimable_bytes()
+    assert held and th.reclaim_held_tables(1) == held
+    assert ts.table_streaming_active(m)
+
+    reads: list = []
+    real = kq.file_rows
+
+    def spy(ids, *a, **k):
+        reads.append(np.array(ids).reshape(-1))
+        return real(ids, *a, **k)
+
+    monkeypatch.setattr(kq, "file_rows", spy)
+    before = kq.file_rows_cache_stats()
+    th.at_step_boundary(idle=True)
+    assert th._REPLAYS == {}
+    cache_on = kq.file_rows_cache_stats()[1] > before[1]
+    replayed = set(np.concatenate(reads).tolist()) if reads else set()
+    cache = _prefill(m)
+    reads.clear()
+    read = kq.file_rows_cache_stats()
+    for t in FORCED:
+        _logits(m, t, cache)
+    decoded = set(np.concatenate(reads).tolist())
+    assert decoded and decoded <= replayed
+    if cache_on:
+        # The row cache is on in this process: no row of the decode
+        # missed it.
+        assert kq.file_rows_cache_stats()[1] == read[1]

@@ -906,10 +906,10 @@ _ROWS_CACHE_SET = False
 _KQ_ENV = os.environ
 
 
-def _file_rows(mod, x, kq):
-    """The rows of ``x`` read from the table's file, or None for the
-    gather over the mapped table."""
-    global _FILE_ROWS_MAX, _FILE_ROWS_FAILED, _ROWS_CACHE_SET
+def _file_rows_max(kq) -> int:
+    """The most rows a gather reads from the file (GMLX_TABLE_FILE_ROWS),
+    0 when none does."""
+    global _FILE_ROWS_MAX, _FILE_ROWS_FAILED
     if _FILE_ROWS_MAX is None:
         from gmlx.envflags import env_int
 
@@ -919,7 +919,14 @@ def _file_rows(mod, x, kq):
             # Failures counted before the first gather here belong to
             # another reader of the same counter.
             _FILE_ROWS_FAILED = kq.file_rows_failures()
-    if not _FILE_ROWS_MAX or x.size > _FILE_ROWS_MAX:
+    return _FILE_ROWS_MAX
+
+
+def _file_rows(mod, x, kq):
+    """The rows of ``x`` read from the table's file, or None for the
+    gather over the mapped table."""
+    global _FILE_ROWS_FAILED, _ROWS_CACHE_SET
+    if not _file_rows_max(kq) or x.size > _FILE_ROWS_MAX:
         return None
     ra = getattr(mod, "_kq_table_readahead", None)
     if ra is None or getattr(ra, "_closed", True):
@@ -1218,6 +1225,87 @@ def drop_gathered_tables(model, alone: bool = True) -> int:
 
         attach_table_readahead(model, path, warm=True, sources=sources)
     return dropped
+
+
+def table_row_record(model):
+    """``(context, fill)`` of the row hash of the per-layer tables of
+    ``model`` (``table_row_hashes``): the tokens of history before a
+    token that its rows hash, and the id that fills a history the prompt
+    is too short for. None when it has none: its rows, read from the
+    file, go through no row cache."""
+    for host in _table_hosts(model):
+        hashes = getattr(host, "table_row_hashes", None)
+        if not callable(hashes):
+            continue
+        try:
+            hashers = list(hashes().values())
+        except Exception:
+            return None
+        if hashers:
+            return (max(int(h.context_len) for h in hashers),
+                    int(hashers[0].eos_token_id))
+    return None
+
+
+def _replayed_rows(model, records) -> list:
+    """(weak reference to the table module, int32 rows) of each table of
+    ``model`` that streams with a read-ahead: the rows a decode of
+    ``records`` reads from it, each once, in the order of its newest
+    read."""
+    import weakref
+
+    import numpy as np
+
+    out = []
+    for host in _table_hosts(model):
+        hashes = getattr(host, "table_row_hashes", None)
+        if not callable(hashes):
+            continue
+        hashers = hashes()
+        for tier, mod in streamable_tables_for(host):
+            ra = getattr(mod, "_kq_table_readahead", None)
+            hasher = hashers.get(tier.param_path)
+            if (ra is None or hasher is None
+                    or not getattr(mod, "_kq_table_streamed", False)):
+                continue
+            rows = np.concatenate([
+                hasher(np.asarray(r, dtype=np.int64)[None])[0].reshape(-1)
+                for r in records])
+            rows = rows[(rows >= 0) & (rows < ra.rows)]
+            _, last = np.unique(rows[::-1], return_index=True)
+            out.append((weakref.ref(mod),
+                        rows[np.sort(rows.size - 1 - last)].astype(np.int32)))
+    return out
+
+
+def replay_table_rows(model, records):
+    """The reads of the rows a decode of ``records`` reads from each table
+    of ``model`` that streams with a read-ahead, through ``_file_rows`` as
+    that decode reads them, so mlx-kquant's row cache holds them as it
+    would had the decode read the table from the file. ``records``: token
+    id arrays, each the history its first row hashes, then the decoded
+    tokens (``table_hold.row_record``). Oldest first, so a row read again
+    later keeps its slot, as in the decode. A generator that yields after
+    each read of at most ``_FILE_ROWS_MAX`` rows; it holds the tables
+    only weakly."""
+    return _replay(_replayed_rows(model, records))
+
+
+def _replay(tables):
+    import mlx_kquant as kq
+
+    step = _file_rows_max(kq)
+    for ref, rows in tables if step else ():
+        for i in range(0, rows.size, step):
+            mod = ref()
+            got = (None if mod is None else
+                   _file_rows(mod, mx.array(rows[i:i + step]), kq))
+            del mod
+            if got is None:
+                break
+            mx.eval(got)
+            del got
+            yield
 
 
 def _credit_tracked_drop(model, nbytes: int) -> None:

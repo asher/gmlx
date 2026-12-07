@@ -6,6 +6,7 @@ table dropped, on its holder's worker, before a model is evicted."""
 from __future__ import annotations
 
 import os
+import queue
 import threading
 import time
 
@@ -69,6 +70,7 @@ class _Worker:
 @pytest.fixture(autouse=True)
 def _no_holders(monkeypatch):
     monkeypatch.setattr(th, "_HOLDERS", {})
+    monkeypatch.setattr(th, "_REPLAYS", {})
     monkeypatch.setattr(th, "_WAIT_S", 10.0)
     monkeypatch.delenv("GMLX_STREAM_PLE", raising=False)
 
@@ -847,6 +849,68 @@ def test_a_reclaim_wakes_the_idle_serve_worker_for_its_drop(monkeypatch):
         assert th.reclaimable_bytes() == TABLE
         assert th.reclaim_held_tables(TABLE) == TABLE
         assert drops == [thread.ident]
+    finally:
+        _stop(rg, thread)
+
+
+def test_the_serve_worker_keeps_the_tokens_a_held_table_served(monkeypatch):
+    # The real serve loop: a request decodes with the table held, then a
+    # load asks for the table. The drop is handed the request's tokens,
+    # the history its first row hashes first, whose rows the idle worker
+    # reads into the row cache: a load that read the table from the file
+    # from the start read them there as it decoded.
+    import importlib
+    import types
+
+    import gmlx.stream.table_stream as ts
+    from test_generation_loop import _Batch, _response_generator, _stop
+
+    gen = importlib.import_module("gmlx._vendor.mlx_vlm.server.generation")
+
+    class _Decode(_Batch):
+        def insert(self, prompts, **kw):
+            uid = super().insert(prompts, **kw)[0]
+            self.out = [(uid, 7, None), (uid, 8, "stop")]
+            return [uid]
+
+        def next(self, **kw):
+            uid, tok, finish = self.out.pop(0)
+            return [], [types.SimpleNamespace(
+                uid=uid, token=tok, token_logprob=None,
+                finish_reason=finish)]
+
+    rg = _response_generator(monkeypatch)
+    monkeypatch.setattr(gen, "BatchGenerator", _Decode)
+    del rg._step
+    rg._stream_text = lambda info, tok, finish: ""
+    model = type("Model", (), {})()
+    replayed: list = []
+
+    def drop(m):
+        th.released(m)
+        return TABLE
+
+    def replay(m, records):
+        replayed.append([r.tolist() for r in records])
+        return iter(())
+
+    monkeypatch.setattr(tpr, "drop_held_tables", drop)
+    monkeypatch.setattr(ts, "replay_table_rows", replay)
+    # Rows hash two tokens of history; 0 fills a short prompt's.
+    rg._initialize_model = lambda: th.hold(model, TABLE, record=(2, 0))
+    thread = threading.Thread(target=rg._run_impl, daemon=True)
+    thread.start()
+    try:
+        rq: queue.Queue = queue.Queue()
+        rg.requests.put(gen.QueuedGenerationRequest(
+            rqueue=rq, raw_inputs={"input_ids": None, "audio_clips": []},
+            prompt_tokens=2, args=gen.GenerationArguments(max_tokens=2)))
+        assert isinstance(rq.get(timeout=5), gen.GenerationContext)
+        assert [rq.get(timeout=5).token for _ in range(2)] == [7, 8]
+        assert rq.get(timeout=5) is None
+        assert th.reclaim_held_tables(TABLE) == TABLE
+        # The prompt is [1, 2].
+        assert replayed == [[[0, 1, 2, 7, 8]]]
     finally:
         _stop(rg, thread)
 

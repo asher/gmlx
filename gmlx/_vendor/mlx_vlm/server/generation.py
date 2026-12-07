@@ -2083,12 +2083,15 @@ class ResponseGenerator:
             return
 
         generation_stream = mx.default_stream(mx.default_device())
-        from gmlx.stream.table_hold import at_step_boundary
+        from gmlx.stream.table_hold import at_step_boundary, row_record
 
         # gmlx: a reclaim that asks for a table this worker's load holds
         # ends the worker's wait for a request with this.
         def wake():
             self.requests.put(None)
+
+        def waiting():
+            return not self.requests.empty()
 
         batch_gen = None
         # uid -> {rqueue, tokens, gen_kwargs}
@@ -2125,7 +2128,9 @@ class ResponseGenerator:
                     spec.run_held_stores("idle")
                 # gmlx: tables this worker's load holds in memory, which a
                 # reclaim asked for, are dropped here, between two steps.
-                at_step_boundary(wake)
+                # An idle worker then reads the rows they served into the
+                # row cache.
+                at_step_boundary(wake, not active and not new_items, waiting)
                 if should_stop and not active:
                     break
 
@@ -2242,6 +2247,9 @@ class ResponseGenerator:
                             uid=uid, prompt_tokens=prompt_tokens, prompt_ids=prompt_ids
                         )
                     )
+                    # gmlx: the tokens of a request a held table serves
+                    # (table_hold.row_record), or None.
+                    rows = row_record(prompt_ids)
                     prompt_ids = None
                     active[uid] = {
                         "rqueue": rqueue,
@@ -2257,6 +2265,7 @@ class ResponseGenerator:
                             if self.draft_model is not None
                             else None
                         ),
+                        "kq_rows": rows,
                         **log_state,
                     }
 
@@ -2512,6 +2521,9 @@ class ResponseGenerator:
                 text = self._stream_text(info, tok, r.finish_reason)
 
             lp = r.token_logprob
+            rows = info.get("kq_rows")
+            if rows is not None and token_count:
+                rows.append(tok)
 
             emitted_at = self._log_decode_progress(
                 r.uid,
@@ -2558,6 +2570,10 @@ class ResponseGenerator:
             if r.finish_reason is not None:
                 rqueue.put(None)
                 del active[r.uid]
+                if rows is not None:
+                    from gmlx.stream.table_hold import row_record_done
+
+                    row_record_done(rows)
 
     def _stream_text(self, info: dict, token: int, finish_reason: Optional[str]) -> str:
         """Convert one generated token into a streaming text segment."""

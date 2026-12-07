@@ -20,9 +20,18 @@ loads it. A table a reclaim asked for is no longer room, and a reclaim
 counts only the bytes whose drop ran.
 A table the model's ``tables: memory`` pins is not registered here, and
 is priced as a weight; so is one whose worker ended or whose drop failed.
+
+A load that reads its table from the file from the start reads a decode's
+rows through mlx-kquant's row cache (``table_stream._file_rows``), so a
+request finds the rows of the requests before it there. A held table
+reads none: its worker keeps the tokens of the requests it served
+(``row_record``), and after the drop, while the worker is idle, reads
+their rows into the row cache (``table_stream.replay_table_rows``). The
+next request then finds them as it would on that load.
 """
 from __future__ import annotations
 
+import collections
 import itertools
 import logging
 import threading
@@ -34,13 +43,18 @@ _LOCK = threading.Lock()
 _SEQ = itertools.count()
 # How long a reclaim waits for the holder's worker to reach a step boundary.
 _WAIT_S = 120.0
+# The tokens a holder keeps of the requests it served, newest first: the
+# drop reads their rows into the row cache, 16 a token on Qwen4, each a
+# page read.
+_RECORD_TOKENS = 4096
 
 
 class _Holder:
     __slots__ = ("ref", "key", "nbytes", "seq", "thread", "steps", "asked",
-                 "done", "freed", "wake", "__weakref__")
+                 "done", "freed", "wake", "record", "records", "recorded",
+                 "__weakref__")
 
-    def __init__(self, model, nbytes: int):
+    def __init__(self, model, nbytes: int, record=None):
         self.ref = weakref.ref(model)
         self.key = id(model)
         self.nbytes = int(nbytes)
@@ -57,17 +71,26 @@ class _Holder:
         self.freed = False
         # Wakes the worker from its wait for a request (``at_step_boundary``).
         self.wake = None
+        # (tokens of history a row hashes, the id that fills a short one),
+        # or None for tables read through no row cache; the token records
+        # of the requests served, and their tokens.
+        self.record = record
+        self.records: collections.deque = collections.deque()
+        self.recorded = 0
 
 
 _HOLDERS: dict[int, _Holder] = {}
 
 
-def hold(model, nbytes: int) -> None:
+def hold(model, nbytes: int, record=None) -> None:
     """Register ``model``'s tables held in memory, ``nbytes`` in all, as
-    reclaimable."""
+    reclaimable. ``record``: ``(context, fill)`` of a table whose rows,
+    once read from the file, go through the row cache
+    (``table_stream.table_row_record``); its worker keeps the tokens of
+    the requests it serves (``row_record``)."""
     if nbytes <= 0:
         return
-    h = _Holder(model, nbytes)
+    h = _Holder(model, nbytes, record)
     with _LOCK:
         _HOLDERS[h.key] = h
     weakref.finalize(model, _collected, weakref.ref(h))
@@ -103,10 +126,59 @@ def worker_exited() -> None:
     loaded are room no more, since no boundary will drop them, and a
     reclaim waiting on them wakes with nothing freed."""
     me = threading.get_ident()
+    _REPLAYS.pop(me, None)
     with _LOCK:
         mine = [h for h in _HOLDERS.values() if h.thread == me]
     for h in mine:
         _leave(h, False)
+
+
+def _mine_recording() -> _Holder | None:
+    """The holder of the calling worker that keeps token records."""
+    if not _HOLDERS:
+        return None
+    me = threading.get_ident()
+    with _LOCK:
+        return next((h for h in _HOLDERS.values()
+                     if h.thread == me and h.record is not None
+                     and not h.asked), None)
+
+
+def row_record(prompt_ids) -> list | None:
+    """The token record of a request the calling worker starts, or None
+    when its model holds no table that keeps one: the prompt's last
+    tokens, as many as the decode's first row hashes, then each token
+    the request generates (the worker appends them). ``row_record_done``
+    keeps it."""
+    h = _mine_recording()
+    if h is None:
+        return None
+    context, fill = h.record
+    head = [int(t) for t in list(prompt_ids)[-(context + 1):]]
+    return [fill] * (context + 1 - len(head)) + head
+
+
+def row_record_done(rec: list) -> None:
+    """Keep the record of a request the calling worker finished, for the
+    drop of its model's table: the newest ``_RECORD_TOKENS`` tokens of
+    such records. Nothing once the table dropped."""
+    h = _mine_recording()
+    if h is None or len(rec) <= h.record[0] + 1:
+        return
+    import numpy as np
+
+    context = h.record[0]
+    arr = np.asarray(rec[-(_RECORD_TOKENS + context):], dtype=np.int64)
+    with _LOCK:
+        h.records.append(arr)
+        h.recorded += arr.size - context
+        while h.recorded > _RECORD_TOKENS and len(h.records) > 1:
+            h.recorded -= h.records.popleft().size - context
+
+
+# By worker thread: the reads of the rows of the token records of the
+# table its worker dropped, still to run (``table_stream.replay_table_rows``).
+_REPLAYS: dict = {}
 
 
 def reclaimable_bytes() -> int:
@@ -231,15 +303,29 @@ def _drop(h: _Holder) -> int:
                      "read from the file: another load or cache needs the "
                      "room", dropped / 1e9)
     _leave(h, bool(dropped))
+    if dropped and h.records:
+        # After the waiter goes on: the reads run while the worker idles.
+        from .table_stream import replay_table_rows
+
+        with _LOCK:
+            records = list(h.records)
+            h.records.clear()
+        try:
+            _REPLAYS[h.thread] = replay_table_rows(model, records)
+        except Exception:
+            _log.debug("[tables] hashing the held rows failed",
+                       exc_info=True)
     return h.nbytes if dropped else 0
 
 
-def at_step_boundary(wake=None) -> None:
+def at_step_boundary(wake=None, idle: bool = False, waiting=None) -> None:
     """A generation worker calls this between steps: it drops the held
     tables of the models it loaded when a reclaim asked for them.
     ``wake`` ends the worker's wait for its next request; a reclaim calls
-    it when it asks."""
-    if not _HOLDERS:
+    it when it asks. On an ``idle`` worker it reads the rows of a dropped
+    table's token records into the row cache, a slice at a time, until
+    ``waiting`` says a request came."""
+    if not _HOLDERS and not _REPLAYS:
         return
     me = threading.get_ident()
     with _LOCK:
@@ -250,3 +336,14 @@ def at_step_boundary(wake=None) -> None:
             h.wake = wake
         if h.asked:
             _drop(h)
+    replay = _REPLAYS.get(me) if idle else None
+    if replay is None:
+        return
+    try:
+        for _ in replay:
+            if waiting is not None and waiting():
+                return
+    except Exception:
+        _log.debug("[tables] reading the held rows into the row cache "
+                   "failed", exc_info=True)
+    _REPLAYS.pop(me, None)

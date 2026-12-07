@@ -209,8 +209,9 @@ def install_unflagged_tables(model, gguf_path: str | None, *,
                                                keep=keep):
             if held:
                 from gmlx.stream.table_hold import hold
+                from gmlx.stream.table_stream import table_row_record
 
-                hold(model, held)
+                hold(model, held, record=table_row_record(model))
             return False
         if held and drop_gathered_tables(model, alone=False):
             loadlog.warn(f"[stream] the wire stopped: the tables held in "
