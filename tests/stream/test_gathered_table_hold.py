@@ -156,10 +156,12 @@ def test_a_held_table_drops_to_an_untracked_map_under_the_cap(
     its drop maps it again outside MLX's tracker and frees the held map,
     pins no wired limit, and gathers the same rows. The hold read the
     header the drop needs, so the drop, which a load waits on, reads
-    none."""
+    none. The held map kept the table's pages in the page cache, so its
+    read-ahead starts no warm of them."""
     import mlx_kquant as kq
 
     import gmlx.load.headerscan as hs
+    import gmlx.stream.table_readahead as tra
 
     path, table = q4_gguf
     assert capacity.decide_cap([(path, None)])
@@ -181,8 +183,14 @@ def test_a_held_table_drops_to_an_untracked_map_under_the_cap(
     scan = hs.scan_gguf
     monkeypatch.setattr(hs, "scan_gguf",
                         lambda p, *a, **k: reads.append(p) or scan(p, *a, **k))
+    warms: list = []
+    attach = tra.attach_table_readahead
+    monkeypatch.setattr(
+        tra, "attach_table_readahead",
+        lambda m, p, **k: warms.append(k.get("warm")) or attach(m, p, **k))
     assert ts.drop_gathered_tables(model) == table
     assert reads == []
+    assert warms == [False]
     emb = model.model.ple_embed
     assert emb._kq_table_untracked and emb._kq_table_streamed
     assert held - _settled() >= table

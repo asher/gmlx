@@ -438,6 +438,26 @@ def test_the_replay_reads_no_more_rows_than_the_row_cache_keeps(monkeypatch):
     assert ts._replayed_rows(object(), records) == []
 
 
+def test_the_replay_hashes_its_records_at_its_first_read(monkeypatch):
+    """The drop runs between two steps of a request: the hash of the held
+    rows waits for the idle worker's first read of them, and a model gone
+    by then reads none."""
+    hashed: list = []
+    monkeypatch.setattr(ts, "_replayed_rows",
+                        lambda m, records: hashed.append(records) or [])
+
+    class _Model:
+        pass
+
+    model = _Model()
+    replay = ts.replay_table_rows(model, ["record"])
+    assert hashed == []
+    assert list(replay) == [None]
+    assert hashed == [["record"]]
+    gone = ts.replay_table_rows(_Model(), ["record"])
+    assert list(gone) == [] and len(hashed) == 1
+
+
 def test_the_replay_and_a_decode_report_their_own_row_failures(monkeypatch):
     """A row read that fails comes back as zeros and moves one counter for
     every reader. The replay's own failures stop it and are not reported

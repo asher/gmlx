@@ -374,7 +374,7 @@ def _drop(h: _Holder) -> int:
         try:
             _REPLAYS[h.thread] = replay_table_rows(model, records)
         except Exception:
-            _log.debug("[tables] hashing the held rows failed",
+            _log.debug("[tables] the reads of the held rows did not start",
                        exc_info=True)
     return h.nbytes if dropped else 0
 

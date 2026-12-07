@@ -1255,7 +1255,9 @@ def drop_gathered_tables(model, alone: bool = True) -> int:
     if untracked and alone:
         from .table_readahead import attach_table_readahead
 
-        attach_table_readahead(model, path, warm=True, sources=sources)
+        # No warm: the held map kept the table's pages in the page cache,
+        # and a walk of them would only take the worker's time.
+        attach_table_readahead(model, path, warm=False, sources=sources)
     return dropped
 
 
@@ -1321,11 +1323,27 @@ def replay_table_rows(model, records):
     arrays, each the history its first row hashes, then the tokens its
     steps read (``table_hold.row_record``). Oldest first, so a row read
     again later keeps its slot, as in the decode. A generator that yields
-    after each read of at most ``_FILE_ROWS_MAX`` rows; it holds the
-    tables only weakly. It stops at a row read that failed, and counts
-    as reported only the failures of its own reads: a decode's next read
-    reports the others (``_file_rows``)."""
-    return _replay(_replayed_rows(model, records))
+    after it hashes the records and after each read of at most
+    ``_FILE_ROWS_MAX`` rows; it holds the model and the tables only
+    weakly. It stops at a row read that failed, and counts as reported
+    only the failures of its own reads: a decode's next read reports the
+    others (``_file_rows``)."""
+    import weakref
+
+    ref = weakref.ref(model)
+
+    def run():
+        # The hash runs at the first read, on the idle worker, not in
+        # the drop between two steps of a request.
+        model = ref()
+        if model is None:
+            return
+        tables = _replayed_rows(model, records)
+        del model
+        yield
+        yield from _replay(tables)
+
+    return run()
 
 
 def _replay(tables):
