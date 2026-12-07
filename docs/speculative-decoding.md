@@ -216,18 +216,27 @@ the round checks the prompt tokens that follow in place of the drafter's
 draft. The model accepts them by the same rule as any draft. The drafter
 learns the accepted tokens and drafts the next round as usual.
 
-A copy can run longer than the drafter's draft, up to 24 tokens. The model
-checks a longer copy with other kernels than a drafter round uses, and
+A copy can run longer than the drafter's draft, up to 24 tokens, or up to
+`GMLX_CONTEXT_COPY_MAX`, at most 31. Some models copy less:
+
+- Qwen4 copies at most 7 tokens unless `GMLX_CONTEXT_COPY_MAX` is set. A
+  longer copy costs it more time than the extra tokens bring.
+- DeepSeek-V4 and GLM-5.3-Flash copy at most 5 tokens, the most they can
+  take back after a rejected draft.
+
+The model checks a longer copy with other kernels than a drafter round uses, and
 their rounding can change which token wins where the model's top two
 candidates are almost equally likely. From such a token on, the output can
 differ from a run without context copy. For a block drafter,
 `GMLX_CONTEXT_COPY_MAX` set to its draft length, 7 for a DFlash 2 drafter
 with blocks of 8, keeps the output token-identical to a run without copies.
+Qwen4 is the exception: there, copies of 7 tokens can still change
+near-tied tokens.
+
 A copy shorter than 4 tokens is not worth a round, so a value under 4
 turns copying off. A native head that drafts 2 or 3 tokens therefore has
 no copy length that keeps the output identical, other than no copies at
-all. DeepSeek-V4 and GLM-5.3-Flash copy at most 5 tokens a round, the most
-they can take back after a rejected draft.
+all.
 
 When the model rejects most of a copy, or a copy round makes tokens more
 slowly than the drafter's rounds, copying pauses for a while, longer after

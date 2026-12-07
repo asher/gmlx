@@ -12,6 +12,8 @@ adhere to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   request.
 - With `context_copy: true`, a model with a DFlash 2 drafter no longer
   decodes 15 to 30% slower on text it does not copy.
+- With `context_copy: true`, Qwen4 decodes 20 to 40% faster on text that
+  repeats the prompt, such as code it edits.
 
 ## [0.5.12] - 2026-12-06
 

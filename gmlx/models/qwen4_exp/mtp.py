@@ -167,6 +167,10 @@ class Qwen4ExpSpecHooks:
     # prefix and the width the first call kept: the trims add up and the
     # recurrent leaves are set from the sink.
     speculative_rollback_repeatable = True
+    # A verify past 8 rows steps to slower kernels, at 9 rows and again at
+    # 17, which cost a long context copy more than it adds.
+    spec_copy_rows = 8
+
     @property
     def ragged_spec_rollback(self) -> bool:
         """The rollback trims each row of a batch to its own accept count:

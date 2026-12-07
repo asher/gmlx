@@ -462,6 +462,32 @@ def test_copy_limit_follows_the_targets_rollback_width(monkeypatch):
     assert cc.copy_limit(ns()) is None
 
 
+def test_copy_limit_keeps_a_copy_within_the_targets_narrow_rows(monkeypatch):
+    """A target that declares the rows its verify runs at their narrow
+    cost caps a copy one under them; GMLX_CONTEXT_COPY_MAX, when set,
+    replaces that cap and the rollback width still binds."""
+    ns = SimpleNamespace
+    assert cc.copy_limit(ns(spec_copy_rows=8)) == 7
+    assert cc.copy_limit(ns(spec_copy_rows=8, spec_rollback_width=6)) == 5
+    assert cc.copy_limit(ns(spec_copy_rows=4)) is None
+    assert "rows" in cc.copy_off_reason(ns(spec_copy_rows=4))
+    assert "roll back" in cc.copy_off_reason(ns(spec_rollback_width=4))
+    monkeypatch.setenv("GMLX_CONTEXT_COPY_MAX", "24")
+    assert cc.copy_limit(ns(spec_copy_rows=8)) == 24
+    assert cc.copy_limit(ns(spec_copy_rows=4)) == 24
+    monkeypatch.setenv("GMLX_CONTEXT_COPY_MAX", "12")
+    assert cc.copy_limit(ns(spec_copy_rows=8, spec_rollback_width=6)) == 5
+
+
+def test_qwen4_copies_within_its_eight_row_verify():
+    from gmlx.models.qwen4_exp.mtp import Qwen4ExpSpecHooks, Qwen4ExpSpecLM
+    from gmlx.models.qwen4_exp.vlm_model import LanguageModel
+
+    for cls in (Qwen4ExpSpecHooks, Qwen4ExpSpecLM, LanguageModel):
+        assert cc.target_copy_rows(cls) == 8
+    assert cc.copy_limit(Qwen4ExpSpecLM) == 7
+
+
 def test_a_narrow_target_gets_no_copier(monkeypatch):
     made = []
     monkeypatch.setattr(spec, "PromptCopy",

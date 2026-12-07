@@ -18,9 +18,11 @@ drafter round runs other kernels, whose rounding can pick a different
 token where the target's top two candidates nearly tie, so the output can
 differ from a run without copies from there on. ``GMLX_CONTEXT_COPY_MAX``
 at a block drafter's draft length keeps it token-identical. A copy is
-never wider than the target can roll back (``spec_rollback_width``). Where
-the cap or the rollback leaves less than ``SHORTEST_USEFUL`` tokens, the
-request does not copy.
+never wider than the target can roll back (``spec_rollback_width``) and,
+unless ``GMLX_CONTEXT_COPY_MAX`` is set, verifies within the rows the
+target runs at its narrow cost (``spec_copy_rows``). Where the cap or the
+rollback leaves less than ``SHORTEST_USEFUL`` tokens, the request does not
+copy.
 
 Copy length adapts per request. At temperature 0, a copy round that is
 accepted whole doubles the next copy, up to the longest, and a copy round
@@ -105,10 +107,22 @@ def target_copy_limit(lm) -> int | None:
     return None if width is None else int(width) - 1
 
 
+def target_copy_rows(lm) -> int | None:
+    """Rows a verify of the target runs at its narrow cost
+    (``spec_copy_rows``), which a copy verifies within unless
+    GMLX_CONTEXT_COPY_MAX is set, or None when the target declares none."""
+    rows = getattr(lm, "spec_copy_rows", None)
+    return None if rows is None else int(rows)
+
+
 def copy_limit(lm) -> int | None:
     """The longest copy for this target, or None when the target cannot
     roll back a useful copy."""
     cap = longest_copy()
+    rows = target_copy_rows(lm)
+    if rows is not None and not os.environ.get(
+            "GMLX_CONTEXT_COPY_MAX", "").strip():
+        cap = min(cap, rows - 1)
     rollback = target_copy_limit(lm)
     if rollback is not None:
         cap = min(cap, rollback)
@@ -120,8 +134,12 @@ def copy_off_reason(lm) -> str | None:
     if longest_copy() < SHORTEST_USEFUL:
         return f"GMLX_CONTEXT_COPY_MAX is under {SHORTEST_USEFUL}"
     if copy_limit(lm) is None:
-        return (f"the model cannot roll back a copy of {SHORTEST_USEFUL} "
-                "tokens")
+        rollback = target_copy_limit(lm)
+        if rollback is not None and rollback < SHORTEST_USEFUL:
+            return (f"the model cannot roll back a copy of "
+                    f"{SHORTEST_USEFUL} tokens")
+        return (f"the model verifies fewer than {SHORTEST_USEFUL + 1} rows "
+                "at its narrow cost")
     return None
 
 
