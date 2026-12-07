@@ -64,8 +64,9 @@ from gmlx._vendor.mlx_lm.models.switch_layers import SwitchGLU, SwitchLinear
 
 from . import verify_bound as _vb
 from .hc_jit import hc_jit_mix as _hc_jit_mix
-from .hc_fold import hc_fold_mix as _hc_fold_mix
 from .hc_fold import fold_form as _hc_fold_form
+from .hc_fold import plan as _hc_fold_plan
+from .hc_fold import run as _hc_fold_run
 
 
 def ensure_registered() -> None:
@@ -351,30 +352,57 @@ class HyperConnection(nn.Module):
             self.__dict__["_hcmix_readers"] = r
         return r[1]
 
-    def foldable(self) -> bool:
-        """Whether the one-row call on float32 streams runs the kq op
-        hc_fold copies (q8_0 down and up, float32 inject) on weights of
-        the mixer's own."""
-        return (not self.training and self._hclr_ok(mx.float32)
-                and self._hcmix_types(mx.float32) is not None
-                and "weight" in self.down and "weight" in self.up
-                and "weight" in self.inject)
+    def arm_fold(self, form) -> None:
+        """Keep ``form`` (hc_fold.fold_form, read at load) for this mixer's
+        fold; None turns it off. The plan is built at the first fold, as
+        the readers' cast it depends on is (``_readers_cast``, kept for the
+        verify epoch from its first read), and again only when the weights
+        or the epoch change."""
+        self.__dict__["_fold"] = (form, None, None, None)
 
-    def fold(self, h: mx.array, out: mx.array, inject: mx.array, form):
-        """``self(_hc_combine(h, out, inject))`` of one row in hc_fold's
-        kernels of ``form`` (hc_fold.fold_form), the combine in the
-        mixer's front, with the bits of the combine and the kq op the call
-        runs: (streams, mixed, inject), or None where that op is not the
-        one hc_fold copies."""
-        if (h.dtype != mx.float32 or h.size != 4 * self.hidden
-                or not self.foldable()):
+    def _fold_plan(self):
+        """hc_fold.plan of this mixer's weights for the form armed at
+        load, while they are the arrays it read and the readers' cast is
+        the one it saw; None where the one-row call on float32 streams
+        does not run the kq op hc_fold copies (q8_0 down and up, float32
+        inject), a LoRA wrapper (no weight of its own), training, or no
+        form."""
+        c = self.__dict__.get("_fold")
+        if c is None or c[0] is None or self.training:
             return None
-        narrow = (self.norm.weight.dtype == mx.bfloat16
-                  and self._readers_cast() and _hc_mix_narrow())
-        r = _hc_fold_mix(h, self.norm.weight, self.down.weight,
-                         self.inject.weight, self.up.weight, self.norm.eps,
-                         self.norm.weight.dtype if narrow else None,
-                         comb=(out, inject), form=form)
+        try:
+            w = (self["norm"]["weight"], self["down"]["weight"],
+                 self["inject"]["weight"], self["up"]["weight"])
+        except KeyError:
+            return None
+        cw = c[2]
+        if (c[1] != _VERIFY_EPOCH or cw is None or cw[0] is not w[0]
+                or cw[1] is not w[1] or cw[2] is not w[2]
+                or cw[3] is not w[3]):
+            plan = None
+            if (self._hclr_ok(mx.float32)
+                    and self._hcmix_types(mx.float32) is not None):
+                narrow = (w[0].dtype == mx.bfloat16
+                          and self._readers_cast() and _hc_mix_narrow())
+                plan = _hc_fold_plan(*w, self.norm.eps,
+                                     w[0].dtype if narrow else None, c[0])
+            c = (c[0], _VERIFY_EPOCH, w, plan)
+            self.__dict__["_fold"] = c
+        return c[3]
+
+    def foldable(self) -> bool:
+        """Whether the mixer has a plan to fold a combine into."""
+        return self._fold_plan() is not None
+
+    def fold(self, h: mx.array, out: mx.array, inject: mx.array):
+        """``self(_hc_combine(h, out, inject))`` of one row in hc_fold's
+        kernels, the combine in the mixer's front, with the bits of the
+        combine and the kq op the call runs: (streams, mixed, inject), or
+        None where the mixer has no plan or the row is not one it takes."""
+        p = self._fold_plan()
+        if p is None:
+            return None
+        r = _hc_fold_run(p, h, out, inject)
         if r is None:
             return None
         mixed, inj, hn = r
@@ -799,10 +827,10 @@ class _Pending(NamedTuple):
 def _mix_after(hc, h: mx.array, out: mx.array, inject: mx.array,
                x16=None, kern: bool = True, form=None):
     """(streams, mixed, inject) of ``hc(_hc_combine(h, out, inject))``.
-    With ``form`` (hc_fold.fold_form) one row folds the combine into the
-    mixer (HyperConnection.fold)."""
+    With ``form`` (the model's, from hc_fold.fold_form at load) one row
+    folds the combine into the mixer (HyperConnection.fold)."""
     if form is not None and kern and h.shape[0] * h.shape[1] == 1:
-        r = hc.fold(h, out, inject, form)
+        r = hc.fold(h, out, inject)
         if r is not None:
             return r
     h = _hc_combine(h, out, inject, kern=kern)
@@ -5561,7 +5589,30 @@ def prepare_runtime(model) -> dict:
 
     clear_joined_rows()
     counts["f32_row_linear"] = _f32_row_linears(model)
+    counts["hc_fold"] = arm_fold(model)
     return counts
+
+
+_UNSET = object()
+
+
+def arm_fold(model, form=_UNSET) -> int:
+    """Read the fold's form once (hc_fold.fold_form: ``GMLX_Q4_HC_FOLD``
+    and kq's ``KQ_HC_*`` levers as they stand at load) and arm every
+    one-row mixer of the model with it; ``form`` sets it instead (None
+    turns the fold off). Returns the mixers armed."""
+    if form is _UNSET:
+        form = _hc_fold_form()
+    n = 0
+    for m in model.modules():
+        if isinstance(m, Qwen4ExpModel):
+            m.__dict__["_hc_fold"] = form
+            m.__dict__.pop("_hc_fold_next", None)
+        elif isinstance(m, DecoderLayer):
+            m.hc_attn.arm_fold(form)
+            m.hc_ffn.arm_fold(form)
+            n += 2 if form is not None else 0
+    return n
 
 
 def _row_window(x: mx.array, starts, width: int) -> mx.array:
@@ -5779,6 +5830,20 @@ class Qwen4ExpModel(nn.Module):
         self._qsa_dense_batch = (bool(attn) and attn[0].ratio > 0
                                  and not self._all_qsa)
 
+    def _fold_next(self) -> tuple:
+        """Per layer, whether its last combine may go to the next layer's
+        mixer: that layer has no PLE block and its hc_attn a fold plan.
+        Kept for the verify epoch; a mixer that then declines runs the
+        combine itself (``_mix_after``)."""
+        c = self.__dict__.get("_hc_fold_next")
+        if c is None or c[0] != _VERIFY_EPOCH:
+            ls = self.layers
+            c = (_VERIFY_EPOCH, tuple(
+                i + 1 < len(ls) and "ple" not in ls[i + 1]
+                and ls[i + 1].hc_attn.foldable() for i in range(len(ls))))
+            self.__dict__["_hc_fold_next"] = c
+        return c[1]
+
     def __call__(self, inputs: mx.array, cache=None, input_embeddings=None,
                  return_streams: bool = False, gdn_sink=None, position_ids=None,
                  capture=None):
@@ -5832,10 +5897,10 @@ class Qwen4ExpModel(nn.Module):
         # mixer as a _Pending (HyperConnection.fold), where that layer
         # takes the plain call below, has no PLE block and no tap reads
         # the streams between them.
-        fold = (_hc_fold_form() if gdn_sink is None and T == 1 and B == 1
-                and not decode and not pipeline and not vpipe
-                and not self.training else None)
-        n_layers = len(self.layers)
+        fold = (self.__dict__.get("_hc_fold") if gdn_sink is None
+                and T == 1 and B == 1 and not decode and not pipeline
+                and not vpipe and not self.training else None)
+        nxt = self._fold_next() if fold is not None else None
         for li, (layer, c) in enumerate(zip(self.layers, cache)):
             mask = ssm_mask if layer.is_linear else fa_mask
             if vb is not None:
@@ -5920,10 +5985,7 @@ class Qwen4ExpModel(nn.Module):
                     if li in cap_ids:
                         cap_sink.append(h.mean(axis=2))
                     continue
-            pend = (fold is not None and li + 1 < n_layers
-                    and li not in cap_ids
-                    and "ple" not in self.layers[li + 1]
-                    and self.layers[li + 1].hc_attn.foldable())
+            pend = fold is not None and nxt[li] and li not in cap_ids
             h = layer(h, inputs, mask=mask, cache=c, ple_table=table,
                       gdn_sink=gdn_sink, positions=position_ids, fold=fold,
                       pend=pend)

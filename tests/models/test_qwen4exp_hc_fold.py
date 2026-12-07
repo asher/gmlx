@@ -11,7 +11,11 @@ its front (hc_fold). hc_fold copies kq's kernels for that mixer, so:
 - a form not copied declines, and the call keeps the combine and kq's op;
 - the combine a layer leaves to the next layer's mixer does not escape a
   forward: the streams and logits equal the unfolded ones at the last
-  layer, before a PLE layer, at a tap and in a verify of more rows.
+  layer, before a PLE layer, at a tap and in a verify of more rows;
+- the form is read at load: a lever set before it picks its form, one set
+  after it does not; a mixer's plan follows its weights;
+- a repeat call replays the two kernels (mx.compile) without building
+  them again.
 Run on an Apple M5 Ultra (tensor-op units), each form forced by its lever.
 """
 from __future__ import annotations
@@ -46,8 +50,10 @@ def _clean(monkeypatch):
         monkeypatch.delenv(k, raising=False)
     real = hf._kernels
     real.cache_clear()
+    hf._fold_fn.cache_clear()
     yield
     real.cache_clear()
+    hf._fold_fn.cache_clear()
 
 
 def _mixer(D, LR, gain=mx.bfloat16, seed=0):
@@ -199,7 +205,8 @@ def test_the_dispatch_shapes(monkeypatch, lanes):
     monkeypatch.setattr(hf, "_kernels", lambda: spies)
     monkeypatch.setattr(q4, "_kq_hc_mix",
                         lambda: lambda *a, **k: kq_calls.append(1) or op(*a, **k))
-    got = q4._mix_after(m, h0, out, inj, form=hf.kq_form())
+    m.arm_fold(hf.fold_form())
+    got = q4._mix_after(m, h0, out, inj, form=hf.fold_form())
     mx.eval(got)
     n = int(lanes)
     if n:
@@ -231,6 +238,8 @@ def test_a_form_not_copied_keeps_the_combine_and_the_kq_op(monkeypatch, env):
     assert _fold(m, h0, (out, inj)) is None
     h = q4._hc_combine(h0, out, inj)
     want = _kq(m, h, False)
+    m.arm_fold(hf.fold_form())
+    assert not m.foldable()
     got = q4._mix_after(m, h0, out, inj, form=hf.fold_form())
     assert _same(got[0], h) and _same(got[1], want[0])
     assert _same(got[2], want[1])
@@ -244,9 +253,67 @@ def test_inputs_the_kernels_do_not_take_decline():
     assert _fold(_mixer(128, 32), _inputs(128)[0]) is None         # D 128
     assert _fold(m, h0, (out[..., :256], inj)) is None
     assert _fold(m, h0, (out, inj.astype(mx.bfloat16))) is None
+    m.arm_fold(hf.kq_form())
+    assert m.foldable()
     float_up = _mixer(512, 64)
     float_up.up = nn.Linear(64, 2048, bias=False)
+    float_up.arm_fold(hf.kq_form())
     assert not float_up.foldable()
+    m.train()
+    assert not m.foldable()
+
+
+def test_a_repeat_call_replays_the_kernels_without_building_them(
+        monkeypatch):
+    m = _mixer(512, 64)
+    real = hf._kernels()
+    built = []
+
+    def spy(k):
+        def run(**kw):
+            built.append(1)
+            return k(**kw)
+        return run
+
+    monkeypatch.setattr(hf, "_kernels",
+                        lambda: {n: spy(k) for n, k in real.items()})
+    m.arm_fold(hf.kq_form())
+    for seed in range(3):
+        h0, out, inj = _inputs(512, seed=seed)
+        h = q4._hc_combine(h0, out, inj)
+        got = m.fold(h0, out, inj)
+        want = _kq(m, h, False)
+        assert _same(got[0], h)
+        assert _same(got[1], want[0]) and _same(got[2], want[1])
+    # The front and the epilogue, built once: the later calls replay them.
+    assert len(built) == 2
+
+
+def test_a_mixer_s_plan_follows_its_weights():
+    """New weights (a reload) rebuild the plan: the fold reads them, not
+    the arrays it first checked. A LoRA wrapper (no weight of its own)
+    has none."""
+    m = _mixer(512, 64)
+    m.arm_fold(hf.kq_form())
+    h0, out, inj = _inputs(512)
+    assert m.fold(h0, out, inj) is not None
+    m.up.weight = kq.quantize(0.07 * mx.random.normal((2048, 64)), "q8_0")[0]
+    m.inject.weight = 0.03 * mx.random.normal((4, 2048))
+    h = q4._hc_combine(h0, out, inj)
+    got = m.fold(h0, out, inj)
+    want = _kq(m, h, False)
+    assert _same(got[1], want[0]) and _same(got[2], want[1])
+
+    class Wrap(nn.Module):
+        def __init__(self, base):
+            super().__init__()
+            self.base = base
+
+        def __call__(self, x):
+            return self.base(x)
+
+    m.down = Wrap(m.down)
+    assert not m.foldable() and m.fold(h0, out, inj) is None
 
 
 def test_the_lever_turns_the_fold_off(monkeypatch):
@@ -256,6 +323,8 @@ def test_the_lever_turns_the_fold_off(monkeypatch):
     m = _mixer(512, 64)
     h0, out, inj = _inputs(512)
     assert _fold(m, h0, (out, inj)) is None
+    m.arm_fold(hf.fold_form())
+    assert not m.foldable()
 
 
 # The model: a forward never lets a combine out of the loop.
@@ -294,6 +363,7 @@ def _model(ple_at=None, narrow=False):
         m.layers[ple_at].ple = _Ple()
     m.eval()
     mx.eval(m.parameters())
+    q4.arm_fold(m)  # the load's read of the form
     return m
 
 
@@ -318,25 +388,30 @@ def _run(m, rows, steps, capture=None):
 
 def _folds(monkeypatch):
     n = []
-    real = q4._hc_fold_mix
+    real = q4._hc_fold_run
 
     def count(*a, **k):
         r = real(*a, **k)
         n.append(r is not None)
         return r
 
-    monkeypatch.setattr(q4, "_hc_fold_mix", count)
+    monkeypatch.setattr(q4, "_hc_fold_run", count)
     return n
 
 
 def _off(monkeypatch, m, *a, **k):
+    """The run of a model loaded with ``GMLX_Q4_HC_FOLD=0``; the model is
+    then armed again as it was."""
+    form = m.model.__dict__["_hc_fold"]
     with pytest.MonkeyPatch.context() as mp:
         mp.setenv("GMLX_Q4_HC_FOLD", "0")
         hf._kernels.cache_clear()
         try:
+            assert q4.arm_fold(m) == 0
             return _run(m, *a, **k)
         finally:
             hf._kernels.cache_clear()
+            q4.arm_fold(m, form)
 
 
 @pytest.mark.parametrize("narrow", [False, True])
@@ -385,3 +460,48 @@ def test_a_layer_called_alone_does_not_fold(monkeypatch):
     h = mx.random.normal((1, 1, 4, 256))
     y = m.layers[2](h, mx.array([[3]]), cache=None, pend=True)
     assert isinstance(y, mx.array) and n == []
+
+
+def _front_epi(monkeypatch):
+    """The (front, epilogue) kernel names each fold call ran."""
+    real = hf._kernels()
+    calls = []
+
+    def spy(name, k):
+        def run(**kw):
+            calls.append(name)
+            return k(**kw)
+        return run
+
+    monkeypatch.setattr(hf, "_kernels",
+                        lambda: {n: spy(n, k) for n, k in real.items()})
+    hf._fold_fn.cache_clear()
+    return calls
+
+
+@pytest.mark.parametrize("lanes,mix_fn,form", [
+    ("0", None, ("jit", 0)), ("4", None, ("fn", 4)), ("8", "0", ("jit", 8))])
+def test_a_lever_set_before_load_picks_its_form(monkeypatch, lanes, mix_fn,
+                                                form):
+    _set(monkeypatch, lanes, mix_fn)
+    m = _model()
+    assert m.model.__dict__["_hc_fold"] == form
+    want = _off(monkeypatch, m, 1, 2)
+    calls = _front_epi(monkeypatch)
+    n = _folds(monkeypatch)
+    got = _run(m, 1, 2)
+    assert n == [True] * (2 * 7)
+    assert all(_same(a, b) for a, b in zip(got, want))
+    epi = "mr" if form[1] else "lane"
+    assert set(calls) == {(form[0], True), epi}
+
+
+def test_a_lever_set_after_load_is_not_read(monkeypatch):
+    m = _model()
+    form = m.model.__dict__["_hc_fold"]
+    monkeypatch.setenv("KQ_HC_EPI_LPR", "16" if form[1] != 16 else "4")
+    monkeypatch.setenv("KQ_HC_MIX_FN", "0")
+    calls = _front_epi(monkeypatch)
+    _run(m, 1, 1)
+    epi = "mr" if form[1] else "lane"
+    assert set(calls) == {(form[0], True), epi}
