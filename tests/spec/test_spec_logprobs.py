@@ -396,6 +396,33 @@ def test_a_mixed_greedy_and_sampled_batch_samples_each_row_as_itself():
     _check(b[1], *out[1])
 
 
+@pytest.mark.parametrize("kind", ["spec", "plain", "arm"])
+def test_a_seeded_row_draws_in_a_batch_what_it_draws_alone(kind):
+    """A seeded sampled row keys each draw by its position, in a batch's
+    spec, plain (width-capped) and arm rounds as alone, so it emits the
+    same tokens beside another sampled row."""
+    from gmlx.serve.patches.sampling import _FastPositionedSampler
+    from gmlx.serve.row_sampling import register_seed
+
+    def row(seed):
+        return RowSettings(sampler=_FastPositionedSampler(temperature=1.5),
+                           seed=seed, key=("t",))
+
+    lone = row(1234)
+    register_seed(lone.sampler, 4, 1234)
+    alone = _server(lone, max_tokens=12)[0]
+    drafter = _ChainDrafter(cap=1 if kind == "plain" else 0, block_size=3)
+    lm = _TableLM()
+    out, _ = _batch({4: row(1234), 5: row(None)}, b=[3, 9], max_tokens=12,
+                    lm=lm, drafter=drafter, hidden=kind != "arm")
+    assert len(alone) >= 8 and out[0][0] == alone
+    assert (lm.plain > 0) == (kind == "plain")
+    # Another seed draws another stream.
+    other, _ = _batch({4: row(99), 5: row(None)}, b=[3, 9], max_tokens=12,
+                      drafter=_ChainDrafter(cap=0, block_size=3))
+    assert other[0][0] != alone
+
+
 def test_gated_batch_rounds_carry_entries(monkeypatch):
     lm = _TableLM()
     out, b = _batch({1: _LP, 2: RowSettings(sampler=_shift, key=("s",))},

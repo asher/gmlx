@@ -1074,6 +1074,22 @@ def _seeded_target_draw(sampler, logprobs, base_pos):
         sampler._kq_rows = saved
 
 
+def _seeded_batch_draw(sampler, logprobs, base_pos, n_pos: int):
+    """Target draws for a batch, ``[R * n_pos]`` rows in row order. With a
+    seeded row bound, row r's position j draws with its own key at
+    ``base_pos[r] + 1 + j``, as _seeded_target_draw does for a lone row, so
+    a seeded row draws the same tokens in a batch as alone. Otherwise the
+    process stream, as before."""
+    rows = getattr(sampler, "rows", None)
+    target = getattr(sampler, "sample_target", None)
+    if (base_pos is None or not callable(target) or not callable(rows)
+            or not any(r.seed is not None for r in rows())):
+        return sampler(logprobs)
+    return target(logprobs, row_ids=[0] * int(logprobs.shape[0]),
+                  positions=[int(p) + 1 + j for p in base_pos
+                             for j in range(n_pos)])
+
+
 def _coupled_walk(lm, verify, draft_tokens: mx.array, sampler, budget: int,
                   top2=None, pq=None, base_pos=None, process=None,
                   ahead=None):
@@ -1171,6 +1187,7 @@ def _coupled_walk_batch(
     budgets: list[int],
     uniform: bool = False,
     process=None,
+    base_pos: list | None = None,
 ) -> tuple[list[int], list[list[int]]]:
     """Batched rejection walk with a single host sync.
 
@@ -1181,7 +1198,8 @@ def _coupled_walk_batch(
     row's budget. ``uniform`` clamps every row to the smallest count, with
     the target's own token as each row's bonus (see _uniform_batch_accept).
     process (one round processor or None per row) shapes the target
-    samples.
+    samples. ``base_pos`` (each row's emitted count) keys a seeded row's
+    draws by position (_seeded_batch_draw).
     """
     B = int(draft_tokens.shape[0])
     n_draft = int(draft_tokens.shape[1])
@@ -1199,7 +1217,8 @@ def _coupled_walk_batch(
                 target = mx.argmax(logprobs, axis=-1)                    # [B, n_pos]
             else:
                 flat = logprobs.reshape(-1, logprobs.shape[-1])          # [B*n_pos, V]
-                target = sampler(flat).reshape(B, n_pos)                 # [B, n_pos]
+                target = _seeded_batch_draw(
+                    sampler, flat, base_pos, n_pos).reshape(B, n_pos)    # [B, n_pos]
     mx.eval(target, draft_tokens)                                        # the one sync
     tgt = target.tolist()
     drf = draft_tokens.tolist()
@@ -4947,7 +4966,7 @@ def _owned_decode_rounds_batch(
     _inject_hold = False
 
     def _gated_step(inputs, process=None, *, step_greedy, step_sampler,
-                    step_lp, step_k):
+                    step_lp, step_k, base_pos=None):
         """One plain target decode step: [n_active] tokens in, [n_active] out,
         with the step's RoundLogprobs over every row when ``step_lp``.
 
@@ -4955,7 +4974,8 @@ def _owned_decode_rounds_batch(
         return_hidden/return_shared_kv with no off switch, so shared-KV archs
         would materialize every shared layer per emitted token. The round's
         own greedy flag and sampler come in as arguments: a batch that
-        started greedy can take a sampled row.
+        started greedy can take a sampled row. ``base_pos`` holds each row's
+        emitted count before the step's token, for seeded draws.
         """
         # Same per-row publish as the verify rounds: the gated round is the
         # only target forward of a width-capped batch, so a missing publish
@@ -4974,7 +4994,9 @@ def _owned_decode_rounds_batch(
                 return mx.argmax(logits, axis=-1).astype(token_dtype), rl
             logits = logits.astype(mx.float32)  # 16-bit logprob math skews sampled verify
             logprobs = logits - mx.logsumexp(logits, axis=-1, keepdims=True)
-            return step_sampler(logprobs).reshape(-1).astype(token_dtype), rl
+            return _seeded_batch_draw(
+                step_sampler, logprobs, base_pos, 1).reshape(-1).astype(
+                    token_dtype), rl
 
     def _pending_arrays(pending) -> list:
         toks, rl = pending
@@ -5099,7 +5121,8 @@ def _owned_decode_rounds_batch(
                    else None)
         accepted_list, new_tokens_list = _coupled_walk_batch(
             lm, verify, mx.zeros((len(active_idx), 0), dtype=token_dtype),
-            _walk_sampler, budgets, process=process)
+            _walk_sampler, budgets, process=process,
+            base_pos=[emitted[i] for i in active_idx])
         n = len(active_idx)
         k = min(cap, n) if mixed else n
         _reset_armed(k)
@@ -5363,7 +5386,7 @@ def _owned_decode_rounds_batch(
                     mx.array([b[active_idx[j]] for j in range(n_active)],
                              dtype=token_dtype),
                     _round_procs([[]] * n_active) if has_procs else None,
-                    **step_kw)
+                    base_pos=[emitted[o] for o in active_idx], **step_kw)
                 mx.async_eval(*_pending_arrays(_gated_pending))
             toks, round_rl = _gated_pending
             if round_rl is not None:
@@ -5375,7 +5398,11 @@ def _owned_decode_rounds_batch(
             # (retirement is driven by `positions`, not the cache offset) and
             # nothing reads the cache offset while gated.
             if dispatch_next and not has_procs:
-                _gated_pending = _gated_step(toks, **step_kw)
+                # This round's token is not booked yet: the next one's
+                # position is one past it.
+                _gated_pending = _gated_step(
+                    toks, base_pos=[emitted[o] + 1 for o in active_idx],
+                    **step_kw)
                 mx.async_eval(*_pending_arrays(_gated_pending))
             else:
                 _gated_pending = None
@@ -5604,7 +5631,8 @@ def _owned_decode_rounds_batch(
                 for j in range(n_active)]
             accepted_list, new_tokens_list = _coupled_walk_batch(
                 lm, verify, draft_tokens, _walk_sampler, budgets,
-                uniform=_uniform_accept, process=process)
+                uniform=_uniform_accept, process=process,
+                base_pos=[emitted[o] for o in active_idx])
             log_rows = list(range(n_active))
             _t1 = time.perf_counter()
             sampler_rng.target_sampled(sync_draft=True)
