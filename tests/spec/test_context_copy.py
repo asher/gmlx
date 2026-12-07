@@ -477,6 +477,9 @@ def test_copy_limit_keeps_a_copy_within_the_targets_narrow_rows(monkeypatch):
     assert cc.copy_limit(ns(spec_copy_rows=4)) == 24
     monkeypatch.setenv("GMLX_CONTEXT_COPY_MAX", "12")
     assert cc.copy_limit(ns(spec_copy_rows=8, spec_rollback_width=6)) == 5
+    # A value that is not a number is not set.
+    monkeypatch.setenv("GMLX_CONTEXT_COPY_MAX", "auto")
+    assert cc.copy_limit(ns(spec_copy_rows=8)) == 7
 
 
 def test_qwen4_copies_within_its_eight_row_verify():

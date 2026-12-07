@@ -5,11 +5,12 @@ or a consumer that stops inside a round, leaves the target cache, the drafter
 ring and the RNG key as the plain order leaves them."""
 
 import mlx.core as mx
+import numpy as np
 import pytest
 
 import gmlx.spec.speculative as sp
 
-from test_dflash2_drafter import (N_GEN, _annotated, _drafter,
+from test_dflash2_drafter import (N_GEN, SEED, _annotated, _drafter,
                                   _engine_reference, _target)
 from test_early_draft import PROMPT, _plain_rounds, _rng_keys, _run as _early_run, _same  # noqa: F401
 
@@ -226,6 +227,23 @@ def test_counted_rounds_of_a_causal_drafter_keep_the_plain_tokens_and_state(
                       causal=True, **_kw(monkeypatch, sampled))
     _close(plain, on)
     assert on["stats"]["counted"] > 0
+
+
+@pytest.mark.parametrize("causal", [True, False])
+def test_counted_rounds_across_the_end_of_the_ring_buffer(monkeypatch, causal):
+    """A buffer that ends a few rows past the window: a round whose block
+    would run past its end is not counted, and the rounds keep the plain
+    order's tokens and state. A causal drafter, and one with the row index
+    forms off, read the ring only through the mask."""
+    import gmlx.spec.dflash_drafter as dd
+
+    monkeypatch.setattr(dd, "_RING_SLACK", 16)
+    monkeypatch.setattr(dd, "_COUNTED_GATHER", False)
+    kw = dict(n=320, floor=0.5, window=241, causal=causal)
+    plain = _run_counted(monkeypatch, False, **kw)
+    on = _run_counted(monkeypatch, True, **kw)
+    _close(plain, on)
+    assert on["stats"]["counted"] > 0 and on["stats"]["nofit"] > 0
 
 
 @pytest.mark.parametrize("sampled", MODES)
@@ -739,3 +757,44 @@ def test_a_copy_takes_the_place_of_a_block_drafted_ahead(
         # Blocks drafted ahead that a copy replaced, past the redrafts.
         assert len(on["drafts"]) > (len(plain["drafts"]) + on["stats"]["miss"]
                                     + on["stats"]["skip"])
+
+
+def _key_chain(n=8192):
+    """Each key's place on the chain ``mx.random.seed(SEED)`` starts."""
+    mx.random.seed(SEED)
+    s, keys = mx.array(np.array(mx.random.state[0])), []
+    for _ in range(n):
+        keys.append(s)
+        s = mx.random.split(s)[0]
+    mx.eval(keys)
+    return {np.array(k).tobytes(): i for i, k in enumerate(keys)}
+
+
+@pytest.mark.parametrize("sampled", [True, "sharp"])
+@pytest.mark.parametrize("lever", ["early", "counted"])
+def test_a_copy_hands_out_no_key_the_caller_drew_between_rounds(
+        monkeypatch, sampled, lever):
+    """A caller that draws while a round's tokens go out, as another request
+    on the thread can, keeps its keys: a copy in place of a block drafted
+    ahead gives the block's draws back only when nothing drew since."""
+    chain = _key_chain()
+    seen, restored = [], []
+    restore = sp._restore_rng_state
+
+    def spy(state):
+        restored.append((len(seen), chain.get(np.array(state[0]).tobytes())))
+        restore(state)
+
+    def consumer():
+        seen.append(chain.get(np.array(mx.random.state[0]).tobytes()))
+        mx.eval(mx.random.uniform())
+
+    monkeypatch.setattr(sp, "_restore_rng_state", spy)
+    kw = dict(n=64, floor=0.5, copy_every=2, consumer=consumer,
+              **_kw(monkeypatch, sampled))
+    out = (_early_stats(monkeypatch, True, **kw) if lever == "early"
+           else _run_counted(monkeypatch, True, **kw))
+    assert out["copies"] and seen and None not in seen
+    for drawn, place in restored:
+        assert place is not None
+        assert all(place > k for k in seen[:drawn])

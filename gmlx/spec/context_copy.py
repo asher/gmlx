@@ -17,7 +17,8 @@ A copy can run longer than the drafter's block. A verify wider than a
 drafter round runs other kernels, whose rounding can pick a different
 token where the target's top two candidates nearly tie, so the output can
 differ from a run without copies from there on. ``GMLX_CONTEXT_COPY_MAX``
-at a block drafter's draft length keeps it token-identical. A copy is
+at a block drafter's draft length keeps it token-identical on most targets,
+not on Qwen4. A copy is
 never wider than the target can roll back (``spec_rollback_width``) and,
 unless ``GMLX_CONTEXT_COPY_MAX`` is set, verifies within the rows the
 target runs at its narrow cost (``spec_copy_rows``). Where the cap or the
@@ -90,13 +91,18 @@ def context_copy_enabled(drafter) -> bool:
     return bool(getattr(drafter, "context_copy", False))
 
 
+def _copy_max_env() -> int | None:
+    """GMLX_CONTEXT_COPY_MAX, or None when it is unset or not a number."""
+    try:
+        return int(os.environ["GMLX_CONTEXT_COPY_MAX"])
+    except (KeyError, ValueError):
+        return None
+
+
 def longest_copy() -> int:
     """GMLX_CONTEXT_COPY_MAX, clamped to 2..CEILING."""
-    try:
-        n = int(os.environ.get("GMLX_CONTEXT_COPY_MAX", LONGEST))
-    except ValueError:
-        n = LONGEST
-    return max(2, min(n, CEILING))
+    n = _copy_max_env()
+    return max(2, min(LONGEST if n is None else n, CEILING))
 
 
 def target_copy_limit(lm) -> int | None:
@@ -116,12 +122,11 @@ def target_copy_rows(lm) -> int | None:
 
 
 def copy_limit(lm) -> int | None:
-    """The longest copy for this target, or None when the target cannot
-    roll back a useful copy."""
+    """The longest copy for this target, or None when its rollback, its
+    narrow verify rows or GMLX_CONTEXT_COPY_MAX leave no useful copy."""
     cap = longest_copy()
     rows = target_copy_rows(lm)
-    if rows is not None and not os.environ.get(
-            "GMLX_CONTEXT_COPY_MAX", "").strip():
+    if rows is not None and _copy_max_env() is None:
         cap = min(cap, rows - 1)
     rollback = target_copy_limit(lm)
     if rollback is not None:

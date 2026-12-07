@@ -57,6 +57,14 @@ def _copy_rng_state() -> list[mx.array]:
     return [mx.array(state) for state in _rng_state()]
 
 
+def _rng_state_is(state: list[mx.array] | None) -> bool:
+    """Whether the thread's key is still ``state``, so nothing drew since."""
+    if state is None:
+        return False
+    return all(bool(mx.array_equal(live, kept).item())
+               for live, kept in zip(_rng_state(), state))
+
+
 def _restore_rng_state(state: list[mx.array]) -> None:
     live = _rng_state()
     for i, value in enumerate(state):

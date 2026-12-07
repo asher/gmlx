@@ -56,6 +56,7 @@ from .helpers import (
     _append_arrays,
     _copy_rng_state,
     _restore_rng_state,
+    _rng_state_is,
     _buffer_mtp_target_cache,
     _resolve_block_total,
     _mtp_cache_offset_max,
@@ -1780,8 +1781,10 @@ def _owned_decode_rounds(
 
     # The next round's block, drafted before this round's tokens went out.
     pre_draft = None
-    # The commit mark and RNG state of a round that committed ahead.
+    # The commit mark and RNG state of a round that committed ahead, and the
+    # RNG state it left when its tokens went out.
     early = None
+    left_rng = None
     # The next round's verify, built ahead and taken up after the walk:
     # the cache snapshot that takes the build back, the verify, the block
     # it reads, and the rollback the build ran on top of the snapshot.
@@ -1836,6 +1839,7 @@ def _owned_decode_rounds(
             forced = (_next_forced_chunk(thinking_hook, forced_queue, block_total)
                       if thinking_hook is not None else None)
             pre_rng = early[1] if early is not None else None
+            pre_left, left_rng = left_rng, None
             early = None
             assumed = None
             # The whole block as drafted, once a cut read has waited for it
@@ -1891,7 +1895,10 @@ def _owned_decode_rounds(
                     pre_draft = None
                     stoch_stash.clear()
                     drafter.discard_block()
-                    if pre_rng is not None:
+                    if pre_rng is not None and _rng_state_is(pre_left):
+                        # The block's draws go back unless something drew
+                        # while the tokens went out: a rewind would hand
+                        # its keys out again.
                         _restore_rng_state(pre_rng)
                 if pre_draft is not None:
                     draft_tokens, pre_draft = pre_draft, None
@@ -2404,6 +2411,8 @@ def _owned_decode_rounds(
                             _draft_block, b, hidden, None, nbs, draft_sampler,
                             token_dtype, **draft_kwargs, **_cut_kwargs)
                     early = (mark, rng_mark)
+            if early is not None and early[1] is not None:
+                left_rng = _copy_rng_state()
             delivered = 0
             try:
                 for tok in new_tokens:
