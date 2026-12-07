@@ -72,6 +72,7 @@ from .helpers import (
 from . import topk
 from .context_copy import (PromptCopy, PromptIndex, context_copy_enabled,
                            copy_limit, copy_off_reason)
+from .park_ring import ParkRing
 from .row_procs import SpecRowProcessors, batch_processors
 
 _log = logging.getLogger(__name__)
@@ -4184,6 +4185,10 @@ _PARK_COOLDOWN = max(1, env_int("GMLX_SPEC_PARK_COOLDOWN", 64))
 _PARK_MARGIN = env_float("GMLX_SPEC_PARK_MARGIN", 0.02)
 # Plain steps after a switch whose time is the switch's, not a step's.
 _PARK_SKIP = 2
+# Positions a row a parked batch keeps to re-arm its drafter from (ParkRing,
+# on a target with plain_step_capture); 0 re-arms from the capture round's
+# one position.
+_PARK_RING = max(0, env_int("GMLX_SPEC_PARK_RING", 128))
 # Plain step ms by (target id, width) for the process: a width's plain step
 # does not depend on the text, so one batch's measure serves the next. The
 # median of the last _PLAIN_KEEP steps: the step a batch ends on holds its
@@ -4966,7 +4971,7 @@ def _owned_decode_rounds_batch(
     _inject_hold = False
 
     def _gated_step(inputs, process=None, *, step_greedy, step_sampler,
-                    step_lp, step_k, base_pos=None):
+                    step_lp, step_k, base_pos=None, capture=False):
         """One plain target decode step: [n_active] tokens in, [n_active] out,
         with the step's RoundLogprobs over every row when ``step_lp``.
 
@@ -4975,15 +4980,22 @@ def _owned_decode_rounds_batch(
         would materialize every shared layer per emitted token. The round's
         own greedy flag and sampler come in as arguments: a batch that
         started greedy can take a sampled row. ``base_pos`` holds each row's
-        emitted count before the step's token, for seeded draws.
+        emitted count before the step's token, for seeded draws. With
+        ``capture`` the step also returns the target's capture, which the
+        park ring keeps with the step's tokens.
         """
         # Same per-row publish as the verify rounds: the gated round is the
         # only target forward of a width-capped batch, so a missing publish
         # here fails every concurrent adapter stream (rows mode raises).
         with mx.stream(generation_stream), \
                 lora_rows.published([row_uids[i] for i in active_idx]):
-            out = lm(inputs[:, None], cache=prompt_cache,
-                     **_rope_kw(row_deltas))
+            if capture:
+                out = lm(inputs[:, None], cache=prompt_cache,
+                         return_hidden=True, **_rope_kw(row_deltas))
+                ring.write(inputs, out.hidden_states[0])
+            else:
+                out = lm(inputs[:, None], cache=prompt_cache,
+                         **_rope_kw(row_deltas))
             logits = getattr(out, "logits", out)[:, -1, :]
             rl = (RoundLogprobs(logits[:, None, :], step_k) if step_lp
                   else None)
@@ -5000,7 +5012,8 @@ def _owned_decode_rounds_batch(
 
     def _pending_arrays(pending) -> list:
         toks, rl = pending
-        return [toks] + (rl.arrays() if rl is not None else [])
+        return ([toks] + (rl.arrays() if rl is not None else [])
+                + (ring.arrays() if ring is not None else []))
 
     def _round_logprobs(verify, want, k, drafts):
         """The round's RoundLogprobs over the rows in ``want``, sharing the
@@ -5128,11 +5141,27 @@ def _owned_decode_rounds_batch(
         _reset_armed(k)
         next_b = mx.array([nt[-1] for nt in new_tokens_list],
                           dtype=token_dtype)
+        seed_t, seed_h = b_arr[:k, None], verify.hidden[:k]
+        if ring is not None:
+            # A parked batch's last positions lead the capture round's own:
+            # the drafter re-arms on the context it had, not on one position.
+            held = ring.held() if len(ring.fill) == n else 0
+            limit = getattr(drafter, "hidden_capture_limit", None)
+            if limit:
+                held = min(held, int(limit) - 1)
+            if held > 0:
+                ring_t, ring_h = ring.window(held)
+                seed_t = mx.concatenate([ring_t[:k], seed_t], axis=1)
+                seed_h = mx.concatenate(
+                    [ring_h[:k].astype(seed_h.dtype), seed_h], axis=1)
+            _round_log_note(f"rearm rows={n} seed={held + 1}")
+            ring.clear()
         if callable(prefill_draft):
-            # One (bonus, hidden) pair per row; the seed contract accepts a
-            # 1-token capture (draft quality ramps back up over rounds).
+            # One (bonus, hidden) pair per row, after the parked positions
+            # a park ring kept; the seed contract accepts a 1-token capture
+            # (draft quality ramps back up over rounds).
             sampler_rng.draft_call(
-                prefill_draft, b_arr[:k, None], verify.hidden[:k], next_b[:k],
+                prefill_draft, seed_t, seed_h, next_b[:k],
                 draft_sampler, token_dtype, **draft_kwargs)
         if mixed:
             spec = list(active_idx[:k])
@@ -5182,6 +5211,20 @@ def _owned_decode_rounds_batch(
                     row_deltas, len(active_idx),
                     _row_deltas(inj.get("rope_deltas"), B_new), B_new)
                 _join_injected_caches(prompt_cache, inj["prompt_cache"])
+                if ring is not None and ring.cap is not None:
+                    # A row joining a parked batch: its prompt's trailing
+                    # positions start its ring.
+                    inj_lp = (_batch_left_padding(inj["prompt_cache"])
+                              if B_new > 1 else None)
+                    for row in range(B_new):
+                        toks = hid = None
+                        if (inj.get("hidden") is not None
+                                and inj.get("prompt_tokens") is not None):
+                            toks, hid = _strip_row(
+                                inj["prompt_tokens"], inj["hidden"], inj_lp,
+                                row)
+                        ring.add_row(None if toks is None else toks[0],
+                                     None if hid is None else hid[0])
 
                 # hidden is None while un-armed (arm-from-capture entry):
                 # the drafter holds no state to inject into, and the capture
@@ -5301,6 +5344,10 @@ def _owned_decode_rounds_batch(
     park = (_BatchPark(lm) if _PARK_ON and not mixed
             and getattr(drafter, "batch_park", False) else None)
     parked_batch = False
+    # A parked batch's steps keep their capture to re-arm warm.
+    ring = (ParkRing(_PARK_RING) if park is not None and _PARK_RING
+            and getattr(lm, "plain_step_capture", False)
+            and callable(prefill_draft) else None)
     # As in the B=1 loop: a deferred prefill clear runs at the first
     # round's end.
     _last_clear = (sum(emitted) - 256 if deferred_clear.pending()
@@ -5376,8 +5423,14 @@ def _owned_decode_rounds_batch(
             if _SHAPE_DEBUG:
                 _log_cache_shape_once("gated", prompt_cache, n_active)
             has_procs = _has_row_procs()
+            # A parked batch under the cap keeps each step's capture; any
+            # other plain step breaks the ring's run of positions.
+            keep = (ring is not None and parked_batch
+                    and (not cap or n_active <= cap))
+            if ring is not None and not keep:
+                ring.clear()
             step_kw = dict(step_greedy=greedy, step_sampler=eff,
-                           step_lp=bool(want), step_k=round_k)
+                           step_lp=bool(want), step_k=round_k, capture=keep)
             if _gated_pending is None:
                 # Prime: first gated round, or the batch shape just changed.
                 # Costs one un-overlapped forward, amortized over every round
@@ -5745,6 +5798,8 @@ def _owned_decode_rounds_batch(
             if row_deltas is not None:
                 row_deltas = row_deltas[:0]
             _gated_pending = None  # adopted batch re-primes at its own width
+            if ring is not None:
+                ring.clear()
             if mixed:
                 # The drafter's live rows are dead; the next admission seeds
                 # it afresh.
@@ -5782,6 +5837,8 @@ def _owned_decode_rounds_batch(
                 _filter_batch_rows(prompt_cache, keep_mx)
                 if row_deltas is not None:
                     row_deltas = row_deltas[keep_mx]
+                if ring is not None:
+                    ring.keep_rows(keep_slots)
                 if _gated_pending is not None:
                     # Same row order as the cache filter, so the dispatched
                     # lookahead stays aligned with the surviving rows.

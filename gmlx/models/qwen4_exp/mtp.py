@@ -184,6 +184,10 @@ class Qwen4ExpSpecHooks:
     # A speculative prefill's last chunk runs the prompt's last token too
     # (mtp_prefill, GMLX_SPEC_LAST_IN_CHUNK unset).
     prefill_last_in_chunk = True
+    # A plain step called with return_hidden returns in hidden_states[0]
+    # the capture a verify returns (_spec_forward both): a parked batch
+    # keeps it to re-arm its drafter (speculative ParkRing).
+    plain_step_capture = True
 
     def set_dflash_capture(self, layer_ids) -> None:
         # nn.Module.__setattr__ would put the tuple in the parameter dict.

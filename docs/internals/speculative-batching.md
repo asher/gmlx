@@ -150,7 +150,8 @@ sequence again instead of reusing per-row state:
 2. The capture round runs a one-position verify forward of each row's
    pending bonus token with hidden-state and shared-KV capture on, and
    emits one token per row at plain-decode cost.
-3. The drafter resets and cold-starts from the capture.
+3. The drafter resets and cold-starts from the capture, and after a park
+   from the positions the park kept as well (below).
 4. Later rounds speculate normally at the drained width.
 
 A batch whose rows are close to their budgets does not re-arm, since the
@@ -181,6 +182,15 @@ rows while speculation does not pay:
    above. Each further losing window doubles the cooldown, up to 64
    times; a winning window resets it. A row left alone by the others
    finishing re-arms at once.
+
+A parked batch keeps its drafter's context. On a target whose plain step
+can return the capture a verify returns (Qwen4), each parked step keeps
+that capture and the token it fed, for each row's last 128 positions. A
+row that joins a parked batch starts with its prompt's trailing positions,
+and a row that finishes is dropped at once. The re-arm seeds the drafter
+from those positions and the capture round's own, so the rounds after it
+draft about as well as the rounds at a batch start; seeded from the one
+position of the capture round, they drafted worse for a dozen rounds.
 
 The first two plain steps after a switch are not timed, and the median
 keeps a slow step, such as the one a finishing row ends on, from moving
