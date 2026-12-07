@@ -27,6 +27,7 @@ import logging
 import math
 import os
 import resource
+import statistics
 import sys
 import threading
 import time
@@ -4165,8 +4166,16 @@ _PARK_MARGIN = env_float("GMLX_SPEC_PARK_MARGIN", 0.02)
 # Plain steps after a switch whose time is the switch's, not a step's.
 _PARK_SKIP = 2
 # Plain step ms by (target id, width) for the process: a width's plain step
-# does not depend on the text, so one batch's measure serves the next.
+# does not depend on the text, so one batch's measure serves the next. The
+# median of the last _PLAIN_KEEP steps: the step a batch ends on holds its
+# rows' retirement.
 _PLAIN_STEP_MS: dict = {}
+_PLAIN_KEEP = 15
+
+
+def _plain_step_ms(key) -> float | None:
+    steps = _PLAIN_STEP_MS.get(key)
+    return float(statistics.median(steps)) if steps else None
 
 
 class _BatchPark:
@@ -4206,8 +4215,10 @@ class _BatchPark:
             return None
         rounds, self.rounds = self.rounds, []
         rate = sum(t for _, t in rounds) / max(1e-9, sum(m for m, _ in rounds))
-        plain = _PLAIN_STEP_MS.get((self.key, width))
+        plain = _plain_step_ms((self.key, width))
         self.skip = _PARK_SKIP
+        _round_log_note(f"park window B={width} rate={rate:.4f} tok/ms "
+                        f"plain step {plain} ms")
         if plain is None:
             self.pending, self.left = rate, _PARK_PROBE
             return rate
@@ -4222,13 +4233,13 @@ class _BatchPark:
         if self.skip > 0:
             self.skip -= 1
         elif width >= 2:
-            key = (self.key, width)
-            old = _PLAIN_STEP_MS.get(key)
-            _PLAIN_STEP_MS[key] = ms if old is None else 0.75 * old + 0.25 * ms
+            steps = _PLAIN_STEP_MS.setdefault((self.key, width), [])
+            steps.append(float(ms))
+            del steps[:-_PLAIN_KEEP]
         self.left -= 1
         if self.left <= 0 and self.pending is not None:
             # The probe's end: the window before it decides.
-            plain = _PLAIN_STEP_MS.get((self.key, width))
+            plain = _plain_step_ms((self.key, width))
             if plain is not None and self.pending * plain < 1.0 + _PARK_MARGIN:
                 self.left, self.cool = self.cool, min(
                     self.cool * 2, 64 * _PARK_COOLDOWN)

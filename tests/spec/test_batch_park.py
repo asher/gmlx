@@ -30,7 +30,7 @@ def _park(monkeypatch):
 def test_a_window_that_loses_parks_and_the_cooldown_doubles():
     lm = object()
     p = _BatchPark(lm)
-    spec._PLAIN_STEP_MS[(id(lm), 2)] = 10.0
+    spec._PLAIN_STEP_MS[(id(lm), 2)] = [10.0]
     # 2 tokens a row in 25 ms: 0.08 tok/ms against 0.1 plain.
     assert p.spec_round(2, 25.0, 2.0) is None
     assert p.spec_round(2, 25.0, 2.0) is None
@@ -59,20 +59,25 @@ def test_a_width_without_a_plain_step_probes_one():
     assert p.spec_round(3, 20.0, 2.0) == pytest.approx(0.1)
     assert p.left == 4 and p.pending == pytest.approx(0.1)
     # The first steps after the switch are not measured.
-    for ms in (50.0, 50.0, 8.0, 12.0):
+    for ms in (50.0, 50.0, 8.0, 9.0):
         p.plain_round(3, ms)
-    assert spec._PLAIN_STEP_MS[(id(lm), 3)] == pytest.approx(9.0)
-    # 0.1 tok/ms against a 9 ms step (0.111): the probe's window lost.
+    assert spec._plain_step_ms((id(lm), 3)) == pytest.approx(8.5)
+    # 0.1 tok/ms against an 8.5 ms step (0.118): the probe's window lost.
     assert p.left == 4 and p.cool == 8 and p.pending is None
     p2 = _BatchPark(lm)
     for _ in range(2):
         p2.spec_round(3, 20.0, 4.0)
     assert p2.spec_round(3, 20.0, 4.0) is None      # 0.2 tok/ms wins
+    # The median: a batch's last step, slow with its retirement, does not
+    # move it.
+    p2.left, p2.skip = 1, 0
+    p2.plain_round(3, 400.0)
+    assert spec._plain_step_ms((id(lm), 3)) == pytest.approx(9.0)
 
 
 def test_a_drafter_without_a_measured_width_never_parks():
     lm = _VerifyEchoLM()
-    spec._PLAIN_STEP_MS[(id(lm), 2)] = 1e-6
+    spec._PLAIN_STEP_MS[(id(lm), 2)] = [1e-6]
     d = _ArmableDrafter(cap=0)
     _drive_armless(d, B=2, max_tokens=60, lm=lm, rounds=16)
     assert lm.plain_widths == []
@@ -92,7 +97,7 @@ def test_the_loop_parks_a_losing_batch_and_rearms_after(plain_ms, parks):
     capture round re-arms it. Against a plain step it beats it never parks.
     Every row's stream stays the echo chain through the switches."""
     lm = _VerifyEchoLM()
-    spec._PLAIN_STEP_MS[(id(lm), 2)] = plain_ms
+    spec._PLAIN_STEP_MS[(id(lm), 2)] = [plain_ms]
     d = _ArmableDrafter(cap=0)
     d.batch_park = True
     out, lm, _ = _drive_armless(d, B=2, max_tokens=60, lm=lm, rounds=16)
@@ -107,4 +112,4 @@ def test_the_loop_parks_a_losing_batch_and_rearms_after(plain_ms, parks):
     # The cooldown's 4 steps, the last one's dispatched lookahead consumed.
     assert len(lm.plain_widths) >= 5 and set(lm.plain_widths) == {2}
     assert len(d.prefill_calls) == 2
-    assert spec._PLAIN_STEP_MS[(id(lm), 2)] > plain_ms
+    assert spec._plain_step_ms((id(lm), 2)) > plain_ms
