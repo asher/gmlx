@@ -156,6 +156,11 @@ def _should_decline(gen) -> bool:
             _log_admit(gen, uids, deferred)
             return False
     else:
+        from gmlx.stream.table_hold import Held
+
+        # The tables the headroom counts as room, read before it: the
+        # shortfall's cover may ask for them before the fit is judged.
+        tables = Held()
         verdict = project_admission(gen, cands)
         if verdict is None:
             # No basis to project (nothing measured yet): admit. The
@@ -164,10 +169,14 @@ def _should_decline(gen) -> bool:
             _log_admit(gen, uids, deferred)
             return False
         projected, headroom, parts = verdict
+        # A holder that took its first step since that read is in the
+        # headroom too: the tables of both reads stand.
+        tables = tables | Held()
         # A join over the governed budget takes its shortfall from the
         # prompt cache pool first, also when it fits the working set: the
         # governor would hold every join behind it.
-        if _evict_shortfall(gen, cands, projected) or projected <= headroom:
+        if (_evict_shortfall(gen, cands, projected)
+                or _fits_with_tables(projected, headroom, tables)):
             _log_admit(gen, uids, deferred)
             return False
 
@@ -225,6 +234,23 @@ def _price_lone_join(gen) -> None:
             gen, gen._unprocessed_sequences[:len(_candidate_uids(gen))])
     except Exception:
         _log.debug("[admit] lone join projection failed", exc_info=True)
+
+
+def _fits_with_tables(projected: float, headroom: float, tables) -> bool:
+    """Whether a join of ``projected`` fits the ``headroom``, which counts
+    ``tables`` (a ``table_hold.Held`` read before it) as room: a join that
+    fits only in their room has them dropped first, and one whose drop did
+    not run waits for the next tick."""
+    if projected > headroom:
+        return False
+    from gmlx.stream.table_hold import reclaim_held_tables
+
+    want = int(projected - (headroom - tables.nbytes))
+    if want <= 0:
+        return True
+    if tables.freed() < want:
+        reclaim_held_tables(want - tables.freed())
+    return tables.freed() >= want
 
 
 def _evict_shortfall(gen, cands, projected: float) -> bool:

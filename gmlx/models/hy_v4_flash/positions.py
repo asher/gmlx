@@ -103,45 +103,78 @@ class RopePositions:
         return got
 
 
-def _load(slot, keep: int):
-    """The walk's state held on ``slot``, or None before the first image.
-    The host copy is good while the array beside it is the one stored."""
+def _row_state(v: list):
+    """One row's walk state from its stored ints, or None for a row of
+    zeros: a batch's merge gives a row without a walk zeros, and a stored
+    walk is never all zeros (it has taken a slot, which its tail or its
+    image's column holds)."""
+    if not any(v):
+        return None
+    n = v[4]
+    tail = tuple(tuple(v[5 + 3 * i:8 + 3 * i]) for i in range(n))
+    return (v[0], v[1], v[2], v[3], tail)
+
+
+def _rows(slot):
+    """The walk state of each row ``slot`` holds (None for a row without
+    one), or None before the first image. The host copy is good while the
+    array beside it is the one stored; a restored, merged or filtered
+    cache's array is read once."""
     arr = slot[1]
     if arr is None:
         return None
     held = getattr(slot, _HOST, None)
     if held is not None and held[0] is arr:
         return held[1]
-    # A restored cache: read the array once.
-    v = [int(x) for x in arr.reshape(-1).tolist()]
-    n = v[4]
-    tail = tuple(tuple(v[5 + 3 * i:8 + 3 * i]) for i in range(n))
-    state = (v[0], v[1], v[2], v[3], tail[-keep:] if keep else ())
-    setattr(slot, _HOST, (arr, state))
-    return state
+    rows = tuple(_row_state([int(x) for x in r])
+                 for r in arr.reshape(arr.shape[0], -1).tolist())
+    setattr(slot, _HOST, (arr, rows))
+    return rows
 
 
-def _store(slot, state, keep: int) -> None:
+def _load(slot, keep: int):
+    """The walk's state of a one-row ``slot``, its tail cut to ``keep``,
+    or None where it has no walk."""
+    rows = _rows(slot)
+    if rows is None or rows[0] is None:
+        return None
+    state = rows[0]
+    return state[:4] + (state[4][-keep:] if keep else (),)
+
+
+def _flat(state, keep: int) -> list:
+    if state is None:
+        return [0] * (5 + 3 * keep)
     delta, base, row, col, tail = state
     flat = [delta, base, row, col, len(tail)]
     for entry in tail:
         flat.extend(entry)
     flat.extend([0] * (3 * (keep - len(tail))))
-    # One row, as the history beside it: the cache's batch operations
+    return flat
+
+
+def _store_rows(slot, rows: tuple, keep: int) -> None:
+    # A row each, as the history beside it: the cache's batch operations
     # read a leading batch axis.
-    arr = mx.array([flat], dtype=mx.int64)
+    arr = mx.array([_flat(r, keep) for r in rows], dtype=mx.int64)
     slot[1] = arr
-    setattr(slot, _HOST, (arr, state))
+    setattr(slot, _HOST, (arr, rows))
+
+
+def _store(slot, state, keep: int) -> None:
+    _store_rows(slot, (state,), keep)
 
 
 def active(slot) -> bool:
-    """Whether ``slot`` carries a walk: an image is in the context."""
-    return slot is not None and len(slot.cache) > 1 and slot[1] is not None
+    """Whether ``slot`` carries a walk: an image is in the context of one
+    of its rows."""
+    return (slot is not None and len(slot.cache) > 1 and slot[1] is not None
+            and any(r is not None for r in _rows(slot)))
 
 
 def text_delta(slot) -> int:
     """How far the next text row's position sits past its cache slot: 0
-    before the first image."""
+    before the first image. ``slot`` holds one row."""
     state = _load(slot, 0) if active(slot) else None
     return int(state[0]) if state is not None else 0
 
@@ -219,3 +252,63 @@ def plan(slot, kinds: Optional[Sequence[int]], offset: int, n: int,
         new_delta = pos - (offset + n) if base < 0 else 0
         _store(slot, (new_delta, base, row, col, new_tail), keep)
     return RopePositions(offset, tail, own, start)
+
+
+class RowPositions:
+    """A decode batch's rope positions: one text token a row, row b's at
+    slot ``slots[b]``, each row's walk moved on by its own delta. ``at`` is
+    each row's rope position."""
+
+    def __init__(self, rows: tuple, slots: tuple):
+        self._rows, self._slots = rows, slots
+        self.at = tuple(p if r is None else p + r[0]
+                        for p, r in zip(slots, rows))
+
+    def slot(self, b: int, s: int) -> tuple:
+        """(t, h, w) of row b's slot ``s``, at most ``keep`` slots before
+        the call's."""
+        state = self._rows[b]
+        i = s - self._slots[b]
+        if state is None:
+            return (s, s, s)
+        if i >= 0:
+            p = self.at[b] + i
+            return (p, p, p)
+        tail = state[4]
+        return tail[len(tail) + i]
+
+    def slots(self, firsts, step: int, count: int) -> mx.array:
+        """The positions of ``count`` slots ``step`` apart from each row's
+        ``firsts[b]``: [B, count], or [B, count, 3] where one is an image
+        slot."""
+        rows = [[self.slot(b, f + step * i) for i in range(count)]
+                for b, f in enumerate(firsts)]
+        if all(t == h == w for r in rows for t, h, w in r):
+            return mx.array([[t for t, _, _ in r] for r in rows],
+                            dtype=mx.int32)
+        return mx.array(rows, dtype=mx.int32)
+
+
+def plan_rows(slot, slots: Sequence[int], keep: int) -> Optional[RowPositions]:
+    """The rope positions of a decode batch's call, one text token a row
+    at the cache slots ``slots``, or None where no row carries a walk.
+    Each row's walk moves on by its token."""
+    if not active(slot):
+        return None
+    rows = _rows(slot)
+    if len(rows) != len(slots):
+        raise ValueError(
+            f"hy_v4_flash: {len(rows)} rows of image positions for a batch "
+            f"of {len(slots)}")
+    if any(r is not None and r[1] >= 0 for r in rows):
+        raise ValueError("hy_v4_flash: text rows inside an image's slots")
+    out = RowPositions(rows, tuple(slots))
+    fresh = []
+    for r, p in zip(rows, out.at):
+        if r is None:
+            fresh.append(None)
+            continue
+        tail = (r[4] + ((p, p, p),))[-keep:] if keep else ()
+        fresh.append((r[0], -1, r[2], r[3], tail))
+    _store_rows(slot, tuple(fresh), keep)
+    return out

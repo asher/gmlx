@@ -240,6 +240,20 @@ class GmlxAPCManager(_apc.APCManager):
         prompt_step clears the MLX cache after every chunk, so only this
         call's own eviction or cache clear drops the cached free-RAM
         reading."""
+        from gmlx.stream.table_hold import Held, reclaim_held_tables
+
+        tables = Held()
+        held = tables.nbytes
+        if held and self._memory_headroom() - held < (
+                self.memory_reserve_bytes + self._prefill_reserve_bytes
+                + allocation_bytes):
+            # The headroom counts the tables held in memory as room: they
+            # are dropped before the prompt cache gives any. A table asked
+            # for and not dropped yet is room no more. A drop the reclaim
+            # waited on for another's ask is not in its return, and frees
+            # memory all the same.
+            if reclaim_held_tables(held) or tables.freed():
+                _invalidate_free_ram()
         self._gmlx_making_room, self._gmlx_headroom_mark = True, None
         try:
             return super()._make_room(allocation_bytes,
@@ -394,6 +408,10 @@ class GmlxAPCManager(_apc.APCManager):
             val = getattr(self.stats, key, None)
             if val is not None:
                 snap[key] = int(val)
+        # Hits a prompt batch dropped because its rows' caches do not merge
+        # into batch caches (ar._apc_hits_dropped): those rows prefill cold.
+        for key in ("hits_dropped", "hit_tokens_dropped"):
+            snap[key] = int(getattr(self.stats, key, 0))
         return snap
 
     def reset_stats(self) -> None:
@@ -1061,8 +1079,12 @@ def _cache_room_bytes(budget: float) -> float:
         untracked_weight_bytes,
     )
 
+    from gmlx.stream.table_hold import reclaimable_bytes
+
+    # A table held in memory is room: a reclaim drops it before the
+    # prompt cache gives any (``_make_room``).
     held = (float(mx.get_active_memory()) + untracked_weight_bytes()
-            - streamed_tracked_bytes())
+            - streamed_tracked_bytes() - reclaimable_bytes())
     return max(0.0, budget - held)
 
 

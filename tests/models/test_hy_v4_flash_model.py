@@ -2,12 +2,19 @@
 random config."""
 from __future__ import annotations
 
+import os
+import subprocess
+import sys
+from pathlib import Path
+
 import mlx.core as mx
 import mlx.nn as nn
 import numpy as np
 import pytest
+from helpers import _real_apple_gpu, generation_streams_on_cpu
 from mlx.utils import tree_flatten
 
+import gmlx.models.hy_v4_flash.model as hf
 from gmlx.models.hy_v4_flash.model import (
     EngramHash,
     Model,
@@ -19,9 +26,11 @@ from gmlx.models.hy_v4_flash.model import (
 
 
 @pytest.fixture(autouse=True)
-def _on_cpu():
+def _on_cpu(monkeypatch):
     # Exact fp32: the GPU's matmul precision varies with the chunk shape,
-    # which hides a cache bug behind float noise on random weights.
+    # which hides a cache bug behind float noise on random weights. The
+    # generators' streams too, which their modules made on the GPU.
+    generation_streams_on_cpu(monkeypatch)
     prev = mx.default_device()
     mx.set_default_device(mx.cpu)
     yield
@@ -297,6 +306,177 @@ def test_a_deep_prefill_chunk_is_sized_by_the_pooled_scores(monkeypatch):
     assert pd.score_transient_bytes(model, cache, depth) < 0.5e9
 
 
+def _pending_nodes(arrays) -> int:
+    """Primitive nodes not yet evaluated behind ``arrays``."""
+    import io
+
+    f = io.StringIO()
+    mx.export_to_dot(f, *[a for a in arrays if a is not None])
+    return f.getvalue().count("shape=rectangle")
+
+
+def _decode_pending(model, rows):
+    """A prefill, then steps of ``rows`` tokens with only the logits
+    evaluated, as a decode loop does. Returns each step's logits, the
+    pending nodes behind the pools and the value slots after each step,
+    and the cache state at the end."""
+    ids = [int(v) for v in np.random.default_rng(5).integers(0, VOCAB, 64)]
+    cache = model.make_cache()
+    mx.eval(model(mx.array([ids[:5]]), cache), [c.state for c in cache])
+    logits, pools, values, a = [], [], [], 5
+    for _ in range(24 // rows):
+        out = model(mx.array([ids[a:a + rows]]), cache)
+        mx.eval(out)
+        logits.append(np.array(out))
+        a += rows
+        kv = [split_cache(c)[0] for c in cache]
+        pool = [split_cache(c)[1] for c in cache]
+        pools.append(_pending_nodes(
+            [t for p in pool if p is not None for t in p.state]))
+        values.append(_pending_nodes([c.values for c in kv]))
+    assert a <= 64
+    state = [np.array(x) for _, x in tree_flatten([c.state for c in cache])
+             if isinstance(x, mx.array)]
+    return logits, pools, values, state
+
+
+@pytest.mark.parametrize("rows", [1, 3])
+def test_a_step_leaves_no_cache_write_to_grow_unevaluated(monkeypatch, rows):
+    # Below the selection width no step reads the indexer's pool, and no
+    # step reads a value slot. Evaluating only each step's logits, as a
+    # decode loop does, must leave neither write's graph growing with
+    # every step until the next full eval: the value slots drop their
+    # write, and the pool is evaluated a step later. A step of 3 rows is a
+    # verify block's form.
+    import gmlx.models.hy_v4_flash.model as hf
+
+    model = _model(index_topk=64)
+    logits, pools, values, state = _decode_pending(model, rows)
+    half = len(pools) // 2
+    # A pooled row lands every 4 keys, so the count cycles; it must not
+    # climb.
+    assert max(pools[half:]) <= max(pools[:half]), pools
+    assert set(values) == {0}, values
+    # The path that leaves the pool to the full eval: same logits, same
+    # cache state, bit for bit.
+    monkeypatch.setattr(hf, "_keep_writes", lambda *a: None)
+    logits0, pools0, values0, state0 = _decode_pending(model, rows)
+    assert len(logits0) == len(logits) and len(state0) == len(state)
+    for x, y in zip(logits + state, logits0 + state0):
+        assert x.shape == y.shape and np.array_equal(x, y)
+    # That path does leave it growing.
+    assert pools0[-1] > max(pools0[:half]), pools0
+
+
+@pytest.mark.parametrize("rows", [1, 3])
+def test_a_step_that_scores_the_pool_hangs_nothing(monkeypatch, rows):
+    # Past the selection width the indexer scores its pool every step, so
+    # the pool's writes are read: hanging them would only hold each pool
+    # buffer a step longer, and the next step's pool write could then copy
+    # the whole pool. Below the width the pool hangs, and the value slot
+    # never does: its write is dropped.
+    import gmlx.models.hy_v4_flash.model as hf
+
+    hung = []
+    real = hf.depends_keys
+
+    def spy(cache, deps):
+        hung.append({id(d) for d in deps})
+        return real(cache, deps)
+
+    monkeypatch.setattr(hf, "depends_keys", spy)
+    model = _model()
+    topk = model.args.index_topk
+    ids = [int(v) for v in np.random.default_rng(6).integers(0, VOCAB, 40)]
+    cache = model.make_cache()
+    mx.eval(model(mx.array([ids[:2]]), cache), [c.state for c in cache])
+    a, below, past = 2, 0, 0
+    while a + rows <= 26:
+        hung.clear()
+        mx.eval(model(mx.array([ids[a:a + rows]]), cache))
+        deps = set().union(*hung)
+        parts = [split_cache(c) for c in cache]
+        pool = {id(t) for _, p in parts if p is not None
+                for t in p.stored_arrays if t is not None}
+        assert pool
+        if a + rows <= topk:
+            assert deps == pool
+            below += 1
+        else:
+            assert not hung
+            past += 1
+        a += rows
+    assert below and past
+
+
+def _held(cache):
+    """What the caches hold, as numpy arrays: the keys of a key cache and
+    the whole state of a pool or the token history, and the widths of the
+    value slots."""
+    from gmlx.cache.kv_cache import KVCache, RotatingKVCache
+
+    held, widths = [], set()
+    for entry in cache:
+        for c in getattr(entry, "caches", None) or (entry,):
+            if isinstance(c, (KVCache, RotatingKVCache)):
+                held.append(np.array(c.state[0]))
+                widths.add(c.values.shape[-1])
+            else:
+                held += [np.array(x) for _, x in tree_flatten(c.state)
+                         if isinstance(x, mx.array)]
+    return held, widths
+
+
+def _resume(model, cache, ids, rows=1):
+    """The logits of steps of ``rows`` tokens over ``ids`` from ``cache``,
+    then what the caches hold (``_held``)."""
+    logits = [np.array(model(mx.array([ids[a:a + rows]]), cache))
+              for a in range(0, len(ids), rows)]
+    held, widths = _held(cache)
+    return logits + held, widths
+
+
+@pytest.mark.parametrize("rows", [1, 3])
+def test_empty_value_slots_give_the_logits_and_caches_of_a_zero_column(
+        monkeypatch, rows):
+    # Nothing reads a value slot. Zero width gives the logits and caches
+    # the one zero column the slots held before gave, bit for bit, through
+    # a prefill chunk wider than a verify block and steps past the
+    # selection width and around the sliding window.
+    import gmlx.models.hy_v4_flash.model as hf
+
+    ids = [int(v) for v in np.random.default_rng(7).integers(0, VOCAB, 40)]
+
+    def run(model):
+        cache = model.make_cache()
+        first = np.array(model(mx.array([ids[:12]]), cache))
+        got, widths = _resume(model, cache, ids[12:12 + 8 * rows], rows)
+        return [first] + got, widths
+
+    model = _model()
+    got, widths = run(model)
+    monkeypatch.setattr(
+        hf, "_zero_values",
+        lambda B, L, dtype: mx.zeros((B, 1, L, 1), dtype=dtype))
+    want, widths1 = run(model)
+    assert widths == {0} and widths1 == {1}
+    assert len(got) == len(want)
+    for x, y in zip(got, want):
+        assert x.shape == y.shape and np.array_equal(x, y)
+
+
+def test_with_sparse_attention_off_the_pool_still_evaluates_a_step_later(
+        monkeypatch):
+    # GMLX_HY4_SPARSE_DISABLE=1 drops each selection unread, so past the
+    # selection width too no step reads the pool, and its writes must be
+    # evaluated a step later rather than grow until the next full eval.
+    monkeypatch.setenv("GMLX_HY4_SPARSE_DISABLE", "1")
+    model = _model()
+    _, pools, _, _ = _decode_pending(model, 1)
+    half = len(pools) // 2
+    assert max(pools[half:]) <= max(pools[:half]), pools
+
+
 def test_a_sliding_window_layer_holds_its_window_alone(monkeypatch):
     model = _model()
     ids = [int(v) for v in np.random.default_rng(4).integers(0, VOCAB, 41)]
@@ -335,6 +515,153 @@ def test_the_selection_binds_past_the_key_budget():
     short = _logits(model, ids[:8], [8])
     assert mx.allclose(short, dense[:, :8], atol=1e-4, rtol=1e-4).item()
     assert mx.allclose(short, sparse[:, :8], atol=1e-4, rtol=1e-4).item()
+
+
+def _layer_positions(offset, L, start, n, window, r, picks):
+    """The window mask and pool groups as each layer built them."""
+    q_pos = offset + mx.arange(L)
+    key_pos = start + mx.arange(n)
+    mask = key_pos <= q_pos[:, None]
+    if window:
+        mask = mask & (key_pos >= (q_pos - window + 1)[:, None])
+    elif picks:
+        mask = mask & (key_pos >= (q_pos // r * r)[:, None])
+    own = (q_pos // r)[None, :, None] if picks else None
+    return mask, own
+
+
+@pytest.mark.parametrize("window,picks", [(512, False), (6, False),
+                                          (0, True), (0, False)])
+def test_a_verify_block_s_positions_are_each_layer_s(window, picks):
+    # One pair a call for every layer of a kind: the values each layer
+    # computed for itself, across window edges, pool group edges and a
+    # rolled cache's restore.
+    r = 4
+    for offset in (1, 3, 4, 7, 511, 512, 513, 1027, 16381):
+        for L in (2, 5, 8):
+            if window:
+                first = max(0, offset + 1 - window)
+            elif picks:
+                first = offset // r * r
+            else:
+                first = 0
+            for base in sorted({0, first, max(0, first - 3), first + 1}):
+                start = max(first, base)
+                n = offset + L - start
+                got = hf._step_positions(offset, L, start, n, window, r,
+                                         picks)
+                want = _layer_positions(offset, L, start, n, window, r, picks)
+                assert got[0].dtype == mx.bool_ and got[0].shape == (L, n)
+                np.testing.assert_array_equal(np.array(got[0]),
+                                              np.array(want[0]))
+                if picks:
+                    assert got[1].dtype == mx.int32
+                    np.testing.assert_array_equal(np.array(got[1]),
+                                                  np.array(want[1]))
+                else:
+                    assert got[1] is None
+
+
+def _old_step(attn, q, kv, sel, offset: int, base: int):
+    """The kernel call of a verify step with the masks and pool groups
+    each layer built for itself (``_layer_positions``) and the picked rows
+    from ops."""
+    kernel = hf._kq_tail_kernel("sdpa_sparse_decode")
+    B, _, L, _ = q.shape
+    r = attn.kpool
+    if attn.window:
+        start = max(0, offset + 1 - attn.window)
+    elif sel is not None:
+        start = offset // r * r
+    else:
+        start = 0
+    start = max(start, base)
+    lo = start - base
+    win = kv[:, :, lo:]
+    mask, own = _layer_positions(offset, L, start, kv.shape[2] - lo,
+                                 attn.window, r, sel is not None)
+    if sel is not None:
+        pos = (sel[..., None] * r + mx.arange(r)).reshape(B, L, -1)
+        seen = mx.broadcast_to((sel < own)[..., None],
+                               sel.shape + (r,)).reshape(B, L, -1)
+        idx, pool = mx.where(seen, pos, -1).astype(mx.int32), kv[:, 0]
+    else:
+        idx, pool = mx.full((B, L, 1), -1, dtype=mx.int32), win[:, 0, :1]
+    return kernel(q, win, pool, idx, attn.scale,
+                  sinks=attn.sinks.astype(q.dtype), win_mask=mask,
+                  score_tail=64)
+
+
+@pytest.mark.parametrize("L", [2, 5])
+def test_a_verify_step_reads_the_rows_its_positions_name(L):
+    # _step_raw's use of the shared positions on kq's kernel, at the
+    # released latent and rope widths: a rolled window layer (its cache
+    # starts past 0, its window past that), a sparse layer past the key
+    # budget and one with no picks, under the budget and past it. Bits
+    # against the kernel given each layer's own masks.
+    if not mx.metal.is_available():
+        pytest.skip("no Metal device")
+    mx.set_default_device(mx.gpu)
+    model = _model(kv_lora_rank=512, qk_rope_head_dim=64)
+    kernel = hf._kq_tail_kernel("sdpa_sparse_decode")
+    win_at = model.layers[SWA.index(True)].self_attn
+    sparse_at = model.layers[0].self_attn
+    assert win_at.window and not sparse_at.window
+    if not sparse_at._kq_ok(kernel, mx.zeros((1,), dtype=mx.bfloat16)):
+        pytest.skip("kq's sparse decode kernel is unavailable")
+    rng = np.random.default_rng(L)
+
+    def step(attn, offset, base, picks):
+        rows = offset + L - base
+        q = mx.random.normal((1, attn.num_heads, L, 576)).astype(mx.bfloat16)
+        kv = mx.random.normal((1, 1, rows, 576)).astype(mx.bfloat16)
+        sel = None
+        if picks:
+            own = (offset + np.arange(L)) // attn.kpool
+            s = rng.integers(0, own.max() + 3, (1, L, 8))
+            s[..., 0], s[..., -1] = own - 1, own
+            sel = mx.array(s.astype(np.int32))
+        got = attn._step_raw(q, kv, sel, offset, base)
+        want = _old_step(attn, q, kv, sel, offset, base)
+        np.testing.assert_array_equal(np.array(got.view(mx.uint16)),
+                                      np.array(want.view(mx.uint16)))
+
+    def held():
+        return hf._step_positions.cache_info().currsize
+
+    hf._step_positions.cache_clear()
+    # Up to the key budget with no picks yet (a short chat): held, one
+    # pair for every layer of the kind.
+    step(sparse_at, 8 - L, 0, False)
+    assert held() == 1
+    # No window and no picks past the budget plus the block: built for
+    # the call, never held.
+    assert 20 + L > sparse_at.held_rows
+    step(sparse_at, 20, 0, False)
+    assert held() == 1
+    step(win_at, 41, 33, False)
+    assert held() == 2
+    step(sparse_at, 46, 0, True)
+
+
+def test_the_kernel_s_sinks_follow_a_weight_load():
+    model = _model()
+    attn = model.layers[0].self_attn
+    def bits(a):
+        return np.array(a.view(mx.uint16))
+
+    first = attn._sinks_as(mx.bfloat16)
+    # Held evaluated: no thread holds a lazy cast.
+    assert _pending_nodes([first]) == 0
+    np.testing.assert_array_equal(bits(first),
+                                  bits(attn.sinks.astype(mx.bfloat16)))
+    assert attn._sinks_as(mx.bfloat16) is first
+    model.load_weights([("model.layers.0.self_attn.sinks",
+                         attn.sinks + 1.0)], strict=False)
+    np.testing.assert_array_equal(bits(attn._sinks_as(mx.bfloat16)),
+                                  bits(attn.sinks.astype(mx.bfloat16)))
+    assert not any("_sinks_held" in k
+                   for k, _ in tree_flatten(model.parameters()))
 
 
 def test_sparse_keys_are_the_reference_set():
@@ -474,3 +801,316 @@ def test_the_file_s_tensor_names_fill_the_model_and_nothing_else():
     assert kept == params, (
         f"only in the file: {sorted(kept - params)}; only in the model: "
         f"{sorted(params - kept)}")
+
+
+def _serve_generator(lm, n):
+    """A greedy batch generator of ``n`` tokens a request, built through
+    the serve's init (gmlx.spec.engine)."""
+    import importlib
+    from types import SimpleNamespace
+
+    from gmlx._vendor.mlx_vlm.utils import StoppingCriteria
+
+    ar = importlib.import_module("gmlx._vendor.mlx_vlm.generate.ar")
+    proc = SimpleNamespace(tokenizer=SimpleNamespace(
+        stopping_criteria=StoppingCriteria([], None)))
+    return ar.BatchGenerator(lm, proc, max_tokens=n,
+                             sampler=lambda x: mx.argmax(x, axis=-1))
+
+
+def _requests(lm, prompts, n, join_at=3, cancel_at=None):
+    """Each request's tokens, ``prompts[0]`` first and the rest arriving at
+    step ``join_at`` (0: with it), and the widest decode batch.
+    ``cancel_at``: the step after which the first request is cancelled."""
+    gen = _serve_generator(lm, n)
+    uids, out, widest, step = [], {}, 0, 0
+
+    def insert(p):
+        uids.extend(gen.insert([p], n, prompt_kwargs=[
+            {"inputs_embeds": lm.input_embeds(mx.array([p]))}]))
+    try:
+        for p in prompts if join_at == 0 else prompts[:1]:
+            insert(p)
+        while gen.has_work:
+            for r in gen.next()[1]:
+                out.setdefault(r.uid, []).append(int(r.token))
+            if gen._generation_batch is not None:
+                widest = max(widest, len(gen._generation_batch.uids))
+            step += 1
+            if step == join_at:
+                for p in prompts[1:]:
+                    insert(p)
+            if step == cancel_at:
+                assert gen.remove(uids[0])
+    finally:
+        gen.close()
+    return [out.get(u, []) for u in uids], widest
+
+
+def _install_serve(monkeypatch):
+    # The serve's generator init and its admission's cache extend
+    # (gmlx.cache.apc_pooling), each put back after the test.
+    import importlib
+
+    from gmlx.cache.apc_pooling import install_batched_cachelist_admission
+    from gmlx.spec import engine
+
+    ar = importlib.import_module("gmlx._vendor.mlx_vlm.generate.ar")
+    monkeypatch.delenv("GMLX_DECODE_BATCH", raising=False)
+    monkeypatch.delenv("GMLX_BATCHED_CACHELIST_ADMISSION", raising=False)
+    monkeypatch.setattr(ar.BatchGenerator, "__init__",
+                        ar.BatchGenerator.__init__)
+    monkeypatch.setattr(ar, "_extend_cache", ar._extend_cache)
+    engine._install_apc_manager_stash()
+    install_batched_cachelist_admission()
+
+
+# Prompts past the selection width (8 keys), one below it, and lengths off
+# the pool size, so a batch holds rows that pick pools beside one that
+# reads its whole context, and rows that pool on different steps.
+_PROMPTS = ([3, 9, 4, 7, 1, 11, 2, 6, 5, 12, 10, 13, 8, 4, 9, 3, 1, 7, 2, 6, 11],
+            [5, 2, 8],
+            [6, 1, 9, 12, 4, 3, 10, 2, 7, 5, 8, 11, 13, 1],
+            [2, 7, 11, 3, 8, 13, 5, 9, 1, 4, 12, 6, 10, 3, 7, 2, 9, 5, 11, 8,
+             1, 6, 4, 13, 12, 10, 3, 2, 8])
+
+
+@pytest.mark.parametrize("n_requests", [2, 4])
+@pytest.mark.parametrize("join_at", [1, 3])
+def test_concurrent_requests_batch_and_each_decodes_as_alone(
+        monkeypatch, n_requests, join_at):
+    # The attention and the indexer read one offset per call, so a second
+    # request joining the first's decode batch failed the batch's first
+    # step, and the serve held Hy4-flash to one request at a time. Each
+    # row now reads its own window, pools and picks: the requests share
+    # the batch and each decodes the tokens it decodes alone.
+    from gmlx.models.vlm_text_only import TextOnlyModel
+    from gmlx.serve.decode_batch import decode_batch
+
+    _install_serve(monkeypatch)
+    lm = TextOnlyModel(_model()).language_model
+    prompts = list(_PROMPTS[:n_requests])
+    alone = [_requests(lm, [p], 10)[0][0] for p in prompts]
+    both, widest = _requests(lm, prompts, 10, join_at=join_at)
+    assert both == alone and widest == n_requests
+    flash = _serve_generator(lm, 6)
+    try:
+        assert flash.completion_batch_size == decode_batch() > 1
+    finally:
+        flash.close()
+
+
+def test_requests_that_arrive_together_prefill_one_at_a_time(monkeypatch):
+    # A decode batch wider than the prompt batch let the serve prefill
+    # requests that arrived together as one batch, whose cache the
+    # indexer layers refuse to build, and the step failed.
+    from gmlx.models.vlm_text_only import TextOnlyModel
+
+    _install_serve(monkeypatch)
+    monkeypatch.setenv("GMLX_DECODE_BATCH", "16")
+    lm = TextOnlyModel(_model()).language_model
+    prompts = list(_PROMPTS)
+    alone = [_requests(lm, [p], 8)[0][0] for p in prompts]
+    together, widest = _requests(lm, prompts, 8, join_at=0)
+    assert together == alone and widest == len(prompts)
+
+
+def test_two_requests_together_prefill_alone_then_decode_as_two(monkeypatch):
+    # The indexer layers refuse a prompt batch's cache, so each request
+    # prefills as a batch of one row, and the two rows then decode as one
+    # batch of 2. The model answers the cache probe once: a later
+    # generator does not build its caches again.
+    import importlib
+
+    from gmlx.models.vlm_text_only import TextOnlyModel
+
+    ar = importlib.import_module("gmlx._vendor.mlx_vlm.generate.ar")
+    _install_serve(monkeypatch)
+    monkeypatch.setenv("GMLX_DECODE_BATCH", "16")
+    lm = TextOnlyModel(_model()).language_model
+    widths = []
+    build = ar.BatchGenerator._build_mixed_prompt_batch
+
+    def spy(self, sequences):
+        widths.append(len(sequences))
+        return build(self, sequences)
+    monkeypatch.setattr(ar.BatchGenerator, "_build_mixed_prompt_batch", spy)
+    makes = []
+    make = lm.make_cache
+    monkeypatch.setattr(lm, "make_cache",
+                        lambda *a, **k: makes.append(1) or make(*a, **k))
+    prompts = [_PROMPTS[0], _PROMPTS[2]]
+    _, widest = _requests(lm, prompts, 6, join_at=0)
+    assert widths == [1, 1] and widest == 2
+    probes = len(makes)
+    _serve_generator(lm, 6).close()
+    assert len(makes) == probes
+
+
+@pytest.mark.skipif(not _real_apple_gpu(),
+                    reason="the generation streams sit on the CPU under "
+                           "KQUANT_FORCE_CPU, and bf16 needs the Metal device")
+def test_a_batched_request_decodes_as_it_does_alone(monkeypatch):
+    # The same at the loader's types, by log-probability: on the GPU, where
+    # the serve's stream runs whatever the default device, with bf16
+    # weights and the float32 pins.
+    from helpers import (
+        batched_gap,
+        generation_streams_as_imported,
+        production_dtypes,
+    )
+
+    from gmlx.models.vlm_text_only import TextOnlyModel
+
+    mx.set_default_device(mx.gpu)
+    generation_streams_as_imported(monkeypatch)
+    lm = TextOnlyModel(production_dtypes(_model())).language_model
+    gaps, widest = batched_gap(monkeypatch, lm, list(_PROMPTS[:2]), 10)
+    assert widest == 2 and max(gaps) < 1e-4, gaps
+
+
+def test_the_batched_decode_test_skips_under_kquant_force_cpu():
+    # CI runs with KQUANT_FORCE_CPU=1: the conftest makes the CPU the
+    # default device before the generate modules make their streams, so a
+    # bf16 decode on those streams drifts from the same request alone.
+    node = (f"{Path(__file__).resolve()}::"
+            "test_a_batched_request_decodes_as_it_does_alone")
+    env = {k: v for k, v in os.environ.items() if not k.startswith("PYTEST_")}
+    env["KQUANT_FORCE_CPU"] = "1"
+    r = subprocess.run(
+        [sys.executable, "-m", "pytest", "-q", "-rs", "-p", "no:cacheprovider",
+         node],
+        cwd=Path(__file__).resolve().parents[2], env=env,
+        capture_output=True, text=True, timeout=300)
+    assert r.returncode == 0, r.stdout[-3000:] + r.stderr[-1000:]
+    assert "1 skipped" in r.stdout and "KQUANT_FORCE_CPU" in r.stdout, (
+        r.stdout[-3000:])
+
+def test_a_cancelled_request_leaves_the_batch_decoding_as_alone(monkeypatch):
+    # Cancelling the first request drops its row from the batch; the
+    # other keeps decoding the tokens it decodes alone.
+    from gmlx.models.vlm_text_only import TextOnlyModel
+
+    _install_serve(monkeypatch)
+    lm = TextOnlyModel(_model()).language_model
+    a, b = _PROMPTS[0], _PROMPTS[2]
+    (alone_b,), _ = _requests(lm, [b], 10)
+    (cut_a, got_b), widest = _requests(lm, [a, b], 10, join_at=1,
+                                       cancel_at=5)
+    assert len(cut_a) < 10 and got_b == alone_b and widest == 2
+
+
+@pytest.mark.parametrize("window", [8, 5])
+def test_a_rolling_batch_window_mask_is_built_on_the_host_as_the_cache_builds_it(
+        monkeypatch, window):
+    # A decode step built each rolling layer's window mask with int32 and
+    # bool ops on the GPU, ten dispatches a layer. The mask now comes off
+    # the host from the ring's counters and the rows' positions, one for
+    # the step's rolling layers, and is the cache's own mask bit for bit:
+    # rows merged at different lengths, while the ring fills and after it
+    # rolls, after a row joins and after one leaves.
+    from gmlx.cache.kv_cache import RotatingKVCache
+
+    size = 8
+    built = []
+    real = hf._batch_ring_mask
+
+    def spy(*a):
+        built.append(a)
+        return real(*a)
+    monkeypatch.setattr(hf, "_batch_ring_mask", spy)
+
+    def kv(B, n):
+        return mx.random.normal((B, 1, n, 2)), mx.random.normal((B, 1, n, 2))
+
+    def solo(n, chunk):
+        c = RotatingKVCache(max_size=size)
+        for s in range(0, n, chunk):
+            c.update_and_fetch(*kv(1, min(chunk, n - s)))
+        return c
+
+    def check(c, positions):
+        want = c.make_mask(1, window_size=window, return_array=True)[:, 0]
+        got = hf._ring_mask(c, window, tuple(positions))
+        mx.eval(want, got)
+        assert got.shape == want.shape and got.dtype == want.dtype
+        assert np.array_equal(np.array(got), np.array(want)), positions
+
+    lengths = [3, 1, 6]
+    c = RotatingKVCache.merge([solo(n, 2) for n in lengths])
+    positions = list(lengths)
+    steps = 0
+    for step in range(3 * size):
+        if step == size - 2:
+            # A row joins mid-fill, prefilled in one chunk past the ring.
+            other = RotatingKVCache.merge([solo(size + 3, size + 3)])
+            c.extend(other)
+            positions.append(size + 3)
+        if step == 2 * size:
+            c.filter([0, 2, 3])
+            positions = [positions[i] for i in (0, 2, 3)]
+        check(c, positions)
+        steps += 1
+        c.update_and_fetch(*kv(len(positions), 1))
+        positions = [p + 1 for p in positions]
+    # The host built the mask on all but the steps the ring was out of
+    # its in-place layout.
+    assert len(built) >= steps - 2, (len(built), steps)
+
+
+def test_a_decode_batch_row_routes_as_it_does_alone():
+    # A batch of more rows than the router's row kernels take ran its
+    # float32 gate as one GEMM, at TF32 on an M5, where a row alone runs
+    # a float32 GEMV, so a row picked other experts beside the others.
+    from gmlx.models.hy_v4_flash.model import HyV4FlashMoEGate
+
+    if not mx.metal.is_available():
+        pytest.skip("TF32 is a GPU path")
+    mx.set_default_device(mx.gpu)
+    args = _args(hidden_size=3072, n_routed_experts=512,
+                 num_experts_per_tok=8)
+    gate = HyV4FlashMoEGate(args)
+    gate.weight = mx.random.normal(gate.weight.shape) * 0.02
+    gate.eval()
+    x = mx.random.normal((12, 1, args.hidden_size)).astype(mx.bfloat16)
+    inds, w = gate(x)
+    for r in range(x.shape[0]):
+        i1, w1 = gate(x[r:r + 1])
+        mx.eval(inds, w, i1, w1)
+        assert np.array_equal(np.array(inds[r]), np.array(i1[0])), r
+        # The weights come off another float32 kernel's sums.
+        np.testing.assert_allclose(np.array(w[r]), np.array(w1[0]),
+                                   rtol=1e-5)
+
+
+@pytest.mark.parametrize("tier", ["memory", "disk"])
+def test_an_apc_restore_decodes_as_the_cache_it_stored(tmp_path, tier):
+    # Either store's restore of the indexer pools keeps their disjoint
+    # windows (no lookback); a suffix chunk and steps past the selection
+    # width then give the logits and caches of the cache it stored, bit
+    # for bit.
+    from helpers import apc_disk_restore
+
+    from gmlx._vendor.mlx_vlm import apc
+    from gmlx.cache.apc_pooling import install_pooling_apc_support
+
+    install_pooling_apc_support()
+    ids = [int(v) for v in np.random.default_rng(8).integers(0, VOCAB, 28)]
+    model = _model()
+    cache = model.make_cache()
+    mx.eval(model(mx.array([ids[:12]]), cache))
+    memory = (apc._clone_prompt_cache_for_apc(cache) if tier == "memory"
+              else apc_disk_restore(tmp_path, cache, ids[:12]))
+    pools = [split_cache(c)[1] for c in memory]
+    assert any(p is not None for p in pools)
+    assert all(p.lookback is False for p in pools if p is not None)
+
+    def resume(c):
+        chunk, _ = _resume(model, c, ids[12:16], rows=4)
+        steps, _ = _resume(model, c, ids[16:])
+        return chunk + steps
+
+    got, want = resume(memory), resume(cache)
+    assert len(got) == len(want)
+    for x, y in zip(got, want):
+        assert x.shape == y.shape and np.array_equal(x, y)

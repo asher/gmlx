@@ -121,6 +121,10 @@ class DS4PoolingCache(_BaseCache):
         self._pbuf = None
         self._plen = 0
         self._undo = None
+        # Rows of the undo's update still applied: a trim moves it down and
+        # keeps the undo, so a second trim on the same update replays the
+        # pre-update state to a shorter prefix.
+        self._undo_rows = 0
 
         # Cross-call linkage for the ratio-4 overlap compressor: the raw
         # kv/gate projections of the last COMPLETED window. accumulate_windows
@@ -183,6 +187,13 @@ class DS4PoolingCache(_BaseCache):
     @property
     def is_packed(self):
         return self._fp4
+
+    @property
+    def stored_arrays(self):
+        """The arrays the cache is stored in, for a graph dependency: the
+        remainder buffers and the pooled buffer or its packed parts. None
+        for one not allocated. Builds no graph node."""
+        return (self.buf_kv, self.buf_gate, self._pbuf)
 
     @property
     def pooled_rows(self):
@@ -264,6 +275,7 @@ class DS4PoolingCache(_BaseCache):
                 self._prev_kv,
                 self._prev_gate,
             )
+            self._undo_rows = L
         else:
             self._undo = None
 
@@ -585,7 +597,7 @@ class DS4PoolingCache(_BaseCache):
         undo = self._undo
         if undo is None:
             return False
-        k = undo[4].shape[1] - n
+        k = self._undo_rows - n
         if k < 0:
             return False
         if undo[2] + k < self.ratio:
@@ -597,17 +609,26 @@ class DS4PoolingCache(_BaseCache):
         return len(undo) >= 9
 
     def trim(self, n):
+        """Drop the last ``n`` rows. Within the update the undo log holds,
+        a trim keeps the log: a later trim of the same update lands where
+        one trim of the sum would (a counted round's rollback to the walk's
+        count, then a stop's rollback to the rows delivered)."""
         if n <= self.remainder:
             self.remainder -= n
-            self._undo = None
+            # Rows of the open group only: the state is the update replayed
+            # to a shorter prefix, so the log still undoes it.
+            if self._undo is not None and n <= self._undo_rows:
+                self._undo_rows -= n
+            else:
+                self._undo = None
             return n
         if not self._can_undo(n):
             return 0
         undo = self._undo
         buf_kv, buf_gate, rem_prev, plen_prev, kv, gate = undo[:6]
         prev_kv_s, prev_gate_s = undo[6], undo[7]
-        self._undo = None
-        k = kv.shape[1] - n
+        k = self._undo_rows - n
+        self._undo_rows = k
         total = rem_prev + k
         if total < self.ratio:
             self._plen = plen_prev
@@ -619,9 +640,10 @@ class DS4PoolingCache(_BaseCache):
                 self.buf_gate[:, :rem_prev] = buf_gate
             if k > 0:
                 # Replay the confirmed prefix; it stays in the buffer, so no
-                # window is recompressed.
+                # window is recompressed. The replay logs itself: the
+                # update's own log goes back.
                 self.accumulate_windows(kv[:, :k], gate[:, :k], 0)
-                self._undo = None
+                self._undo, self._undo_rows = undo, k
             return n
         # The confirmed prefix re-completes w window(s). Their pooled rows
         # are exactly the first w rows the original update appended
@@ -669,7 +691,15 @@ class DS4PoolingCache(_BaseCache):
 
 
 class DS4BatchPoolingCache(_BaseCache):
-    """Batched pooling cache with per-element variable-length tracking."""
+    """Batched pooling cache with per-element variable-length tracking.
+
+    ``pooled`` [B, P, D] is as wide as the longest row's pools. Its buffer
+    grows in steps of ``grow_step`` pools (1: to the width, a copy of the
+    whole buffer each time the longest row completes a pool); past 1,
+    ``buffer`` is the dense buffer of which ``pooled`` is the first P
+    columns, for a reader that takes the columns past P as hidden."""
+
+    grow_step = 1
 
     def __init__(self, ratio: int, left_padding: List[int],
                  lookback: bool = True):
@@ -699,6 +729,24 @@ class DS4BatchPoolingCache(_BaseCache):
         # zero kv with -inf gate (the first-window masking).
         self._prev_kv = None
         self._prev_gate = None
+
+    @property
+    def pooled(self):
+        buf = self._buf
+        if buf is None or buf.shape[1] == self._n:
+            return buf
+        return buf[:, :self._n]
+
+    @pooled.setter
+    def pooled(self, v):
+        self._buf = v
+        self._n = 0 if v is None else v.shape[1]
+
+    @property
+    def buffer(self):
+        """The pool buffer [B, capacity, D], dense, ``pooled`` its first
+        columns; None before the first pool."""
+        return self._buf
 
     @property
     def left_padding(self):
@@ -883,21 +931,25 @@ class DS4BatchPoolingCache(_BaseCache):
             return self.pooled
 
         max_pool = max(self._pool_lengths) + max_new
+        step = max(1, int(self.grow_step))
+        cap = -(-max_pool // step) * step
 
-        if self.pooled is None:
-            self.pooled = mx.zeros((B, max_pool, D), dtype=px.dtype)
-        elif self.pooled.shape[1] < max_pool:
-            pad = mx.zeros((B, max_pool - self.pooled.shape[1], D),
-                           dtype=self.pooled.dtype)
-            self.pooled = mx.concatenate([self.pooled, pad], axis=1)
+        buf = self._buf
+        if buf is None:
+            buf = mx.zeros((B, cap, D), dtype=px.dtype)
+        elif buf.shape[1] < max_pool:
+            pad = mx.zeros((B, cap - buf.shape[1], D), dtype=buf.dtype)
+            buf = mx.concatenate([buf, pad], axis=1)
 
         for i in range(B):
             nc = new_counts[i]
             if nc > 0:
                 pl = self._pool_lengths[i]
-                self.pooled[i, pl : pl + nc] = px[i, :nc]
+                buf[i, pl : pl + nc] = px[i, :nc]
                 self._pool_lengths[i] = pl + nc
 
+        self._buf = buf
+        self._n = max(self._n, max_pool)
         return self.pooled
 
     def make_mask(self, L: int = 1, offset=0):
@@ -1072,8 +1124,8 @@ class DS4BatchPoolingCache(_BaseCache):
         total = 0
         if self.buf_kv is not None:
             total += self.buf_kv.nbytes + self.buf_gate.nbytes
-        if self.pooled is not None:
-            total += self.pooled.nbytes
+        if self._buf is not None:
+            total += self._buf.nbytes
         return total
 
     def filter(self, batch_indices):

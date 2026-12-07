@@ -18,6 +18,43 @@ def _real_apple_gpu() -> bool:
     return "Apple" in name and "Paravirtual" not in name
 
 
+# The modules whose generation stream a generator or a speculative round
+# runs its forwards on. Each made its stream on the default device when it
+# was imported, the GPU on a Mac.
+_STREAM_HOMES = ("gmlx.spec.helpers", "gmlx.spec.speculative",
+                 "gmlx._vendor.mlx_vlm.generate.common",
+                 "gmlx._vendor.mlx_vlm.generate.ar",
+                 "gmlx._vendor.mlx_vlm.generate.dispatch",
+                 "gmlx._vendor.mlx_lm.generate")
+# Each module's stream as it made it, before a test moved it.
+_IMPORTED_STREAMS: dict = {}
+
+
+def generation_streams_on_cpu(monkeypatch):
+    """Put every generation stream on the CPU for one test. A test that
+    sets the CPU as the default device for exact float32 still runs the
+    batch generator's prefill and steps, and the speculative rounds, on
+    the stream each module made at import, on the GPU."""
+    import importlib
+
+    import mlx.core as mx
+
+    for name in _STREAM_HOMES:
+        mod = importlib.import_module(name)
+        _IMPORTED_STREAMS.setdefault(name, mod.generation_stream)
+        monkeypatch.setattr(mod, "generation_stream", mx.cpu)
+
+
+def generation_streams_as_imported(monkeypatch):
+    """Put back the streams each module made at import, for a test on the
+    GPU in a file whose fixture moved them to the CPU."""
+    import importlib
+
+    for name, stream in _IMPORTED_STREAMS.items():
+        monkeypatch.setattr(importlib.import_module(name),
+                            "generation_stream", stream)
+
+
 def pin_apc_arms(monkeypatch):
     """Pin every APC binding the pooling and kvarn installers rebind, and
     give the capability registry a private copy, so an install inside one
@@ -41,6 +78,177 @@ def pin_apc_arms(monkeypatch):
         monkeypatch.setattr(apc.DiskBlockStore, name,
                             getattr(apc.DiskBlockStore, name))
     return apc
+
+
+def served_logprobs(monkeypatch, lm, prompts, n, join_at=3):
+    """Each request's per-step log-probabilities through the serve's batch
+    generator (built through the serve's init, gmlx.spec.engine), greedy,
+    ``n`` tokens a request, ``prompts[0]`` first and the rest joining at
+    step ``join_at``. Returns ([steps, vocab] per request, the widest
+    decode batch). A batch may sample a row once past its last token."""
+    import importlib
+    from types import SimpleNamespace
+
+    import mlx.core as mx
+
+    from gmlx._vendor.mlx_vlm.utils import StoppingCriteria
+    from gmlx.spec import engine
+
+    ar = importlib.import_module("gmlx._vendor.mlx_vlm.generate.ar")
+    monkeypatch.delenv("GMLX_DECODE_BATCH", raising=False)
+    monkeypatch.setattr(ar.BatchGenerator, "__init__",
+                        ar.BatchGenerator.__init__)
+    if mx.default_device() == mx.cpu:
+        generation_streams_on_cpu(monkeypatch)
+    engine._install_apc_manager_stash()
+    rows = {}
+    real = ar._row_sampler
+
+    class Spy:
+        def __init__(self, inner):
+            self.inner, self.uids = inner, []
+
+        def bind(self, uids):
+            self.uids = list(uids)
+            return self.inner.bind(uids)
+
+        def sample_target(self, logprobs, **kw):
+            for i, uid in enumerate(self.uids):
+                rows.setdefault(uid, []).append(logprobs[i].astype(mx.float32))
+            return self.inner.sample_target(logprobs, **kw)
+
+    monkeypatch.setattr(ar, "_row_sampler", lambda batch: Spy(real(batch)))
+    proc = SimpleNamespace(tokenizer=SimpleNamespace(
+        stopping_criteria=StoppingCriteria([], None)))
+    gen = ar.BatchGenerator(lm, proc, max_tokens=n,
+                            sampler=lambda x: mx.argmax(x, axis=-1))
+    uids, widest, step = [], 0, 0
+
+    def insert(p):
+        uids.extend(gen.insert([p], n, prompt_kwargs=[
+            {"inputs_embeds": lm.input_embeds(mx.array([p]))}]))
+    try:
+        insert(prompts[0])
+        while gen.has_work:
+            gen.next()
+            if gen._generation_batch is not None:
+                widest = max(widest, len(gen._generation_batch.uids))
+            step += 1
+            if step == join_at:
+                for p in prompts[1:]:
+                    insert(p)
+    finally:
+        gen.close()
+    monkeypatch.setattr(ar, "_row_sampler", real)
+    return [mx.stack(rows[u]) for u in uids], widest
+
+
+def production_dtypes(model):
+    """``model`` as the loader gives it: in eval mode, and on the GPU with
+    bf16 weights and its cast predicate's float32 pins. On the CPU, whose
+    gather_mm takes float32 only and which has no TF32, it stays float32.
+    Returns the model."""
+    import mlx.core as mx
+    from mlx.utils import tree_flatten, tree_unflatten
+
+    model.eval()
+    if mx.default_device() != mx.gpu:
+        return model
+    keep = model.cast_predicate
+    model.update(tree_unflatten([
+        (k, v.astype(mx.bfloat16) if keep(k) and v.dtype == mx.float32 else v)
+        for k, v in tree_flatten(model.parameters())]))
+    mx.eval(model.parameters())
+    return model
+
+
+def graph_ops(out, path) -> dict:
+    """The op count of each primitive in the lazy graph of ``out``,
+    exported to the dot file ``path``: the work the graph would run."""
+    import collections
+    import re
+
+    import mlx.core as mx
+
+    mx.export_to_dot(str(path), out)
+    labels = re.findall(r'label\s*=\s*"([^"]+)"', open(path).read())
+    return dict(collections.Counter(lab.split(" ")[0] for lab in labels))
+
+
+def batched_gap(monkeypatch, lm, prompts, n, join_at=3):
+    """Max abs log-probability difference of each request decoded in the
+    serve's batch against the same request alone, and the widest batch."""
+    import mlx.core as mx
+
+    alone = [served_logprobs(monkeypatch, lm, [p], n)[0][0] for p in prompts]
+    both, widest = served_logprobs(monkeypatch, lm, prompts, n, join_at)
+    return [float(mx.abs(b[:len(a)] - a).max())
+            for a, b in zip(alone, both)], widest
+
+
+def tf32_route_or_skip():
+    """Skip unless the default device is the GPU. A batch's float32 GEMM
+    runs at TF32 only there; on the CPU a float32 router parity test
+    passes with or without its fix."""
+    import os
+
+    import mlx.core as mx
+    import pytest
+
+    if (os.environ.get("KQUANT_FORCE_CPU") or not mx.metal.is_available()
+            or mx.default_device() != mx.gpu):
+        pytest.skip("TF32 is a GPU matmul; the CPU passes without the fix")
+
+
+def served_batched_gap(monkeypatch, model, prompts, n, join_at=3):
+    """``batched_gap`` on an owned text model in the loader's types,
+    wrapped as the serve wraps it. A float32 router parity check: skipped
+    off the GPU (``tf32_route_or_skip``)."""
+    from gmlx.models.vlm_text_only import TextOnlyModel
+    from gmlx.serve.bridge_vlm import _ensure_text_embedding_probe
+
+    tf32_route_or_skip()
+    wrap = TextOnlyModel(production_dtypes(model))
+    _ensure_text_embedding_probe(wrap, model)
+    return batched_gap(monkeypatch, wrap.language_model, prompts, n, join_at)
+
+
+def gate_rows_match_alone(gate, d, rows=(2, 24, 64), seed=0):
+    """Give a float32 router ``gate`` (``(inds, weights)`` from ``x``)
+    random weights and a selection bias, and check that each of ``rows``
+    bf16 rows picks the experts it picks alone, at the weights it gets
+    alone. A batch's float32 GEMM at TF32 moved them about 1e-5. Skipped off the GPU."""
+    import mlx.core as mx
+    import numpy as np
+
+    tf32_route_or_skip()
+
+    rng = np.random.default_rng(seed)
+    e = gate.weight.shape[0]
+    gate.weight = mx.array((rng.standard_normal((e, d)) * 0.02)
+                           .astype(np.float32))
+    gate.e_score_correction_bias = mx.array(
+        (rng.standard_normal(e) * 0.05).astype(np.float32))
+    gate.eval()
+    x = mx.array((rng.standard_normal((max(rows), d)) * 0.5)
+                 .astype(np.float32)).astype(mx.bfloat16)
+
+    def run(v):
+        inds, w = gate(v[None])
+        k = inds.shape[-1]
+        inds = np.array(inds).reshape(-1, k)
+        w = np.array(w.astype(mx.float32)).reshape(-1, k)
+        order = np.argsort(inds, axis=-1)
+        return (np.take_along_axis(inds, order, -1),
+                np.take_along_axis(w, order, -1))
+
+    alone = [run(x[i:i + 1]) for i in range(max(rows))]
+    ai = np.concatenate([a[0] for a in alone])
+    aw = np.concatenate([a[1] for a in alone])
+    for t in rows:
+        inds, w = run(x[:t])
+        assert (inds == ai[:t]).all(), t
+        np.testing.assert_allclose(w, aw[:t], rtol=0, atol=1e-6, err_msg=str(t))
 
 
 def bind_stock_checkpoint_methods(batch):
@@ -235,3 +443,33 @@ def require_arch(gguf_index: dict, arch: str) -> str:
     if not paths:
         pytest.skip(f"no {arch!r} GGUF under KQUANT_TEST_GGUF_DIR (have: {sorted(gguf_index)})")
     return paths[0]
+
+
+def apc_disk_restore(tmp_path, prompt_cache, token_ids, edit=None):
+    """Write ``prompt_cache`` to an APC disk shard and load it back: the
+    restored caches, or None when the store misses. ``edit(prefix,
+    metadata)`` changes each entry's metadata as it is written."""
+    from gmlx._vendor.mlx_vlm import apc
+
+    store = apc.DiskBlockStore(tmp_path, namespace="t")
+    if edit is not None:
+        snap = store._snapshot_exact_cache_entry
+
+        def edited(c, prefix, arrays, metadata):
+            ok = snap(c, prefix, arrays, metadata)
+            edit(prefix, metadata)
+            return ok
+
+        store._snapshot_exact_cache_entry = edited
+    try:
+        store._write_exact_cache_snapshot(
+            store.dir / f"exact_{9:032x}{store.SUFFIX}",
+            apc._DiskExactCacheSnapshot(
+                cache_hash=9, token_ids=tuple(token_ids), extra_hash=0,
+                prompt_cache=prompt_cache))
+        loaded = store.load_exact_cache(9)
+    finally:
+        stop = getattr(store, "close", None) or getattr(store, "stop", None)
+        if callable(stop):
+            stop()
+    return None if loaded is None else loaded[2]

@@ -1435,7 +1435,8 @@ def _install_and_load(
     ``_FP32_CAST_BY_MODEL_TYPE``).
 
     ``deferred_tables``: wire name -> file source for tables the wire load
-    skipped (past the device buffer ceiling); attached after the kquant swap.
+    skipped (``table_pread.load_table_sources``: read from the file, or
+    held in memory as their bytes); attached after the kquant swap.
 
     ``active_before``: active-memory baseline for the untracked-weights split.
     Callers that read wire bytes before installing must pass the pre-read
@@ -1504,22 +1505,24 @@ def _install_and_load(
     _install_hadamard(model, hadamard, log)
     install_out_scales(model, hf_weights, hf_kquant_meta)
 
-    from gmlx.stream.table_pread import install_deferred_tables
+    from gmlx.stream.table_pread import (held_table_params,
+                                         install_deferred_tables,
+                                         install_lines)
     attached = install_deferred_tables(model, deferred_tables or {})
-    if attached:
-        # These bytes are in no [stream] line: a file-backed table
-        # is in no budget total either.
-        gb = sum((deferred_tables or {})[n].nbytes for n in attached) / 1e9
-        log(f"[install] {len(attached)} table(s) read from the GGUF, "
-             f"{gb:.1f} GB: {', '.join(attached)}")
+    # These bytes are in no [stream] line: a file-backed table is in no
+    # budget total either, and a held one is a weight.
+    for line in install_lines(deferred_tables or {}, attached):
+        log(line)
 
     if text_patches:
         _install_text_patches(model, log)
 
     # 7. partition by what the constructed model actually defines + load.
     model.eval()
+    # A table held in memory read its bytes from the file at its install.
+    held = held_table_params(model)
     model_params = {p: v.shape for p, v in tree_flatten(model.parameters())
-                    if isinstance(v, mx.array)}
+                    if isinstance(v, mx.array) and p not in held}
     loadable = {k: v for k, v in hf_weights.items() if k in model_params}
     redundant = sorted(set(hf_weights.keys()) - set(loadable.keys()))
     if redundant:
@@ -1690,6 +1693,39 @@ def merge_indexer_sidecar(gguf_path, arch, arrays, kquant_meta, meta,
     if log is not None:
         log(f"[sidecar] merged {len(s_arrays)} indexer tensors from "
             f"{os.path.basename(sidecar)}")
+
+
+# The load-time kernel warms by model type, text and vision: each builds
+# kernels of its family that would otherwise build on the first request.
+# V4.1 runs other variants of the dsa kernels (causal prefill, the
+# candidate-set decode), so the DeepSeek-V4 warm set would not cover it.
+_DSA_WARM_TYPES = ("deepseek_v4", "deepseek_v4_vl")
+# Each width of a verify block is its own router kernel.
+_ROUTER_WARM_TYPES = ("hy_v4", "hy_v4_flash", "hy_v4_vl", "hy_v4_flash_vl")
+
+
+def warm_family_kernels(model, model_type, act_dtype, log) -> int:
+    """Build the kernels of ``model_type``'s family that load warms, after
+    the install: every loader (text, vision, MTP target) calls this once.
+    Returns the count built; 0 for a type with no warm."""
+    t_warm = time.perf_counter()
+    if model_type in _DSA_WARM_TYPES:
+        from gmlx.models.deepseek_v4.model import warm_kernel_pipelines
+
+        n_warm, what = warm_kernel_pipelines(), "dsa indexer kernel pipelines"
+    elif model_type in _ROUTER_WARM_TYPES:
+        from gmlx.models.hy_v4_flash.row_kernels import (
+            warm_router_rows, warm_row_kernels)
+
+        n_warm = (warm_router_rows(model, act_dtype)
+                  + warm_row_kernels(model, act_dtype))
+        what = "router rows and row kernels"
+    else:
+        return 0
+    if n_warm:
+        log(f"[warm] {n_warm} {what} compiled "
+            f"({time.perf_counter() - t_warm:.2f}s)")
+    return n_warm
 
 
 # Public load entry point
@@ -1982,8 +2018,8 @@ def load_model(
 
     # 6. swap leaves with kquant equivalents.
     loadlog.stage("installing quantized weights")
-    from gmlx.stream.table_pread import deferred_tables
-    deferred = deferred_tables(pf.shards, arch)
+    from gmlx.stream.table_pread import load_table_sources
+    deferred = load_table_sources(pf.shards, arch)
     dequant = dequantize_unattachable_leaves(model, hf_weights, hf_kquant_meta)
     if dequant:
         _log(f"[install] dequantized {len(dequant)} raw-array leaves to f32: "
@@ -1996,14 +2032,14 @@ def load_model(
     _install_hadamard(model, hadamard_targets, _log)
     install_out_scales(model, hf_weights, hf_kquant_meta)
 
-    from gmlx.stream.table_pread import install_deferred_tables
+    from gmlx.stream.table_pread import (held_table_params,
+                                         install_deferred_tables,
+                                         install_lines)
     attached = install_deferred_tables(model, deferred)
-    if attached:
-        # These bytes are in no [stream] line: a file-backed table
-        # is in no budget total either.
-        gb = sum((deferred)[n].nbytes for n in attached) / 1e9
-        _log(f"[install] {len(attached)} table(s) read from the GGUF, "
-              f"{gb:.1f} GB: {', '.join(attached)}")
+    # These bytes are in no [stream] line: a file-backed table is in no
+    # budget total either, and a held one is a weight.
+    for line in install_lines(deferred, attached):
+        _log(line)
 
     if install_hd512_sdpa():
         _log("[install] head_dim-512 fused SDPA active")
@@ -2048,8 +2084,10 @@ def load_model(
     # 7. partition by what the constructed model actually defines + load.
     loadlog.stage("loading weights")
     model.eval()
+    # A table held in memory read its bytes from the file at its install.
+    held = held_table_params(model)
     model_params = {p: v.shape for p, v in tree_flatten(model.parameters())
-                    if isinstance(v, mx.array)}
+                    if isinstance(v, mx.array) and p not in held}
     loadable = {k: v for k, v in hf_weights.items() if k in model_params}
     redundant = sorted(set(hf_weights.keys()) - set(loadable.keys()))
     if redundant:
@@ -2145,18 +2183,7 @@ def load_model(
             f"layers, b/a matvecs concatenated on {counts['gdn_ba_cat']}")
     if n_fused_gemv:
         _log(f"[install] gemv row fusion on {n_fused_gemv} projection pairs")
-    if config.get("model_type") in ("deepseek_v4", "deepseek_v4_vl"):
-        # V4.1 runs other variants of these kernels (causal prefill, the
-        # candidate-set decode), so this warm set would not cover it.
-        from gmlx.models.deepseek_v4.model import warm_kernel_pipelines
-
-        t_warm = time.perf_counter()
-        n_warm = warm_kernel_pipelines()
-        if n_warm:
-            _log(
-                f"[warm] {n_warm} dsa indexer kernel pipelines compiled "
-                f"({time.perf_counter() - t_warm:.2f}s)"
-            )
+    warm_family_kernels(model, config.get("model_type"), act_dtype, _log)
 
     # 8. tokenizer (synthesized from GGUF metadata), wrapped with the full EOS
     #    set so generation stops on turn-end tokens (e.g. gemma-4 <turn|>).

@@ -22,7 +22,7 @@ from gmlx.cache.snapshot import (
     ckpt_store,
     drafter_sidecar_store,
 )
-from test_ckpt_tier import KVCache, make_hybrid_cache, make_swa_cache
+from test_ckpt_tier import KVCache, make_hybrid_cache
 
 
 def _ids(p, base=100):
@@ -63,7 +63,6 @@ def test_store_and_hit_bump_both_ledgers():
 
 @pytest.mark.parametrize("case,reason", [
     ("offset", "offset"),
-    ("grid", "grid"),
     ("layout", "layout"),
     ("short_chain", "short_chain"),
 ])
@@ -78,11 +77,6 @@ def test_decline_reasons_land_in_distinct_buckets(case, reason):
         man = GmlxAPCManager(num_blocks=64, block_size=16)
         if case == "offset":
             assert not ckpt_store(man, _ids(32), make_hybrid_cache(33),
-                                  extra_hash=0)
-        elif case == "grid":
-            # Off-grid below the window (>= W stores since the off-grid
-            # relaxation).
-            assert not ckpt_store(man, _ids(20), make_swa_cache(20),
                                   extra_hash=0)
         elif case == "layout":
             assert not ckpt_store(man, _ids(32), [KVCache(), KVCache()],

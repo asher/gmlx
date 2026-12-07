@@ -684,10 +684,14 @@ def install_gguf_residency_pool(budget_bytes=None, max_models=None, pinned=None)
     setattr(package, _INSTALL_FLAG, True)
 
     # Graceful-shutdown flush: drain each resident model's APC disk writer so
-    # shard writes queued at exit aren't lost. uvicorn's SIGTERM unwinds to a
-    # normal interpreter exit, so atexit fires; SIGKILL can't be caught (nothing
-    # can flush there). Eviction handles still-running models; this handles the
-    # ones left resident when the server stops.
+    # shard writes queued at exit aren't lost. After its graceful shutdown
+    # uvicorn raises SIGTERM again under the handler serve installed
+    # (gmlx.serve.exit_join.exit_on_sigterm), which exits through SystemExit,
+    # so atexit fires; SIGKILL can't be caught (nothing can flush there).
+    # Eviction handles still-running models; this handles the ones left
+    # resident when the server stops. A stop during a load ends the process
+    # at once and skips this (exit_join.end_if_loading); the ready workers'
+    # stops drain their APC writers first.
     atexit.register(pool.flush_all)
 
     # Idle-TTL reaper: a daemon that periodically unloads non-pinned models gone

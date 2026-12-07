@@ -1295,7 +1295,7 @@ def test_a_loopback_bind_reads_the_peer_from_the_socket():
 
     tree = ast.parse(textwrap.dedent(inspect.getsource(server._serve)))
     run = next(n for n in ast.walk(tree) if isinstance(n, ast.Call)
-               and ast.unparse(n.func) == "uvicorn.run")
+               and ast.unparse(n.func) == "_serve_uvicorn")
     value = next(k.value for k in run.keywords if k.arg == "proxy_headers")
     code = compile(ast.Expression(value), "proxy_headers", "eval")
     for host, want in (("127.0.0.1", False), ("localhost", False), ("::1", False),

@@ -10,6 +10,7 @@ a-half lanes forced to -inf (rows diverged from the one-shot pool by ~3.0).
 import types
 
 import mlx.core as mx
+import numpy as np
 
 from gmlx.models.deepseek_v4.cache import DS4BatchPoolingCache, DS4PoolingCache
 from gmlx.models.deepseek_v4.model import Compressor
@@ -168,3 +169,73 @@ def test_batch_filter_and_extend_carry_lookback():
     for t in range(6, 12):
         out = comp(xb[:, t : t + 1], bc, mx.array([t]))
     assert _maxdiff(ref_b, out) < TOL
+
+
+def test_a_batch_pool_buffer_grown_in_steps_holds_the_same_pools():
+    # A batch's pool buffer grew by a concatenate, a copy of every pool,
+    # each time its longest row completed a pool. Grown a step of pools at
+    # a time, it holds the same pools at the same width (pooled) through
+    # decode, a verify-width update and its rollback, a join, a filter and
+    # an extract; the buffer past the width holds zeros.
+    comp = _mk_compressor()
+    xs = [_x(40, seed=s) for s in (5, 6, 7)]
+
+    def run(step):
+        c1, c2 = DS4PoolingCache(4), DS4PoolingCache(4)
+        for t in range(6):
+            comp(xs[0][:, t : t + 1], c1, t)
+        for t in range(9):
+            comp(xs[1][:, t : t + 1], c2, t)
+        bc = DS4BatchPoolingCache.merge([c1, c2])
+        bc.grow_step = step
+        at = [6, 9]
+        seen, caps = [], []
+
+        def tick(rows, n=1):
+            x = mx.concatenate(
+                [xs[r][:, a : a + n] for r, a in zip(rows, at)], axis=0)
+            out = comp(x, bc, mx.array(at))
+            # Host copies: a slice write updates the buffer object in place.
+            seen.append((np.array(out), np.array(bc.pooled),
+                         list(bc._pool_lengths)))
+            if bc.buffer is not None:
+                caps.append(bc.buffer.shape[1])
+            for i in range(len(at)):
+                at[i] += n
+
+        rows = [0, 1]
+        for _ in range(9):
+            tick(rows)
+        tick(rows, 2)
+        assert bc.trim(2) == 2
+        at[:] = [a - 2 for a in at]
+        for _ in range(3):
+            tick(rows)
+        c3 = DS4PoolingCache(4)
+        for t in range(13):
+            comp(xs[2][:, t : t + 1], c3, t)
+        bc.extend(DS4BatchPoolingCache.merge([c3]))
+        rows.append(2)
+        at.append(13)
+        for _ in range(6):
+            tick(rows)
+        bc.filter(mx.array([0, 2], dtype=mx.int32))
+        rows = [0, 2]
+        at[:] = [at[0], at[2]]
+        for _ in range(9):
+            tick(rows)
+        ex = bc.extract(1)
+        return seen, caps, (ex.pooled, ex.meta_state)
+
+    want, _, ex_want = run(1)
+    got, caps, ex_got = run(8)
+    assert len(got) == len(want)
+    for (o1, p1, l1), (o2, p2, l2) in zip(want, got):
+        assert l1 == l2
+        np.testing.assert_array_equal(p1, p2)
+        np.testing.assert_array_equal(o1, o2)
+    np.testing.assert_array_equal(np.array(ex_want[0]), np.array(ex_got[0]))
+    assert ex_want[1] == ex_got[1]
+    # The buffer grew in whole steps past its rows' pools, not each pool.
+    grown = [c for c in caps if c % 8 == 0]
+    assert len(grown) > len(caps) // 2 and len(set(caps)) < len(caps) // 2

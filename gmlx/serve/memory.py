@@ -48,15 +48,23 @@ _AUTO_CEIL = 12 * GIB
 _UNLIMITED_WORDS = ("off", "none", "unlimited")
 
 
-def model_weight_bytes(path: str) -> int:
-    """On-disk bytes of a GGUF (all shards) its load can wire: the file,
+def model_weight_bytes(path: str, stream: str | None = None,
+                       env=None, held_room: bool = True) -> int:
+    """On-disk bytes of a GGUF (all shards) its load under the stream
+    placement ``stream`` (None, ``"experts"`` or ``"cpu"``) and the model's
+    table env ``env`` (``config.table_env``; None reads os.environ) can
+    wire, never under the one the last load latched: the file,
     less, in a process under the wired cap (``capacity.cap_applies``),
     the streamable tables a served load maps outside MLX's tracker
     (``table_stream.untracked_tables_supported`` and
     ``tables_stream_for_sure``), which MLX never wires, and, in any
     process, the tables no array can hold
-    (``capacity.held_table_bytes``), which every load reads from the
-    file. A table the load writes into a buffer of its own
+    (``capacity.held_table_bytes``), which a load reads from the file
+    unless it holds them as their bytes (``capacity.ram_table_bytes``).
+    Held by the arch's rule, they are room a reclaim drops
+    (``capacity.reclaimable_table_bytes``), except in a process with no
+    reclaim (``held_room`` False: ``run``, ``chat``). A
+    table the load writes into a buffer of its own
     (``table_stream.copied_table_bytes``) counts. 0 when unresolvable
     (hf: refs not yet pulled, missing files) - auto policy then treats
     the model as weightless rather than guessing."""
@@ -74,19 +82,27 @@ def model_weight_bytes(path: str) -> int:
 
     from .capacity import cap_applies
 
+    forced = stream in ("cpu", "experts")
     try:
         if (cap_applies() and untracked_tables_supported()
-                and tables_stream_for_sure(str(path))):
+                and tables_stream_for_sure(str(path), env, forced=forced,
+                                           latched=False)):
             from .capacity import streamed_table_bytes
 
             total -= (streamed_table_bytes(str(path))
-                      - copied_table_bytes(str(path)))
+                      - copied_table_bytes(str(path), env))
         else:
-            from .capacity import held_table_bytes
+            from .capacity import (held_table_bytes, ram_table_bytes,
+                                   reclaimable_table_bytes)
 
-            # A table no array can hold is read from the file in any
-            # process, and never mapped.
-            total -= held_table_bytes(str(path))
+            # A table no array can hold is read from the file and never
+            # mapped, unless the load holds it as its bytes. Held by the
+            # arch's rule, those bytes are reclaimable, not weight.
+            total -= (held_table_bytes(str(path))
+                      - ram_table_bytes(str(path), latched=forced, env=env)
+                      + (reclaimable_table_bytes(str(path), latched=forced,
+                                                 env=env)
+                         if held_room else 0))
     except Exception:
         _log.debug("untracked table bytes unread; the whole file counts",
                    exc_info=True)
@@ -120,9 +136,20 @@ def _parse_explicit(raw: str) -> tuple[bool, int | None]:
     return True, int(gb * GIB)
 
 
+def _placed_weight_bytes(entry) -> int:
+    """``model_weight_bytes`` of a path, or of a ``(path, stream)``,
+    ``(path, stream, env)`` or ``(path, stream, env, held_room)``
+    tuple."""
+    if not isinstance(entry, tuple):
+        return model_weight_bytes(entry)
+    return model_weight_bytes(*entry)
+
+
 def resolve_cache_limit(cfg_gb, model_paths, ws_bytes) -> tuple[int | None, str]:
     """(cache limit bytes | None, human-readable source). None => leave the
-    MLX default (unlimited) in place."""
+    MLX default (unlimited) in place. ``model_paths`` are paths, or
+    ``(path, stream)`` pairs for a load under a stream placement, or
+    ``(path, stream, env)`` with the model's table env."""
     handled, val = _parse_explicit(os.environ.get("GMLX_CACHE_LIMIT_GB", ""))
     if handled:
         return val, "env"
@@ -130,7 +157,7 @@ def resolve_cache_limit(cfg_gb, model_paths, ws_bytes) -> tuple[int | None, str]
         if float(cfg_gb) < 0:
             return None, "config"
         return int(float(cfg_gb) * GIB), "config"
-    weights = max((model_weight_bytes(p) for p in model_paths), default=0)
+    weights = max((_placed_weight_bytes(p) for p in model_paths), default=0)
     auto = auto_cache_limit_bytes(ws_bytes, weights)
     if auto is not None:
         return auto, (f"auto: weights {weights / GIB:.1f} GiB of "
@@ -691,10 +718,14 @@ def apply_cache_limit(cfg) -> None:
     Working-set source: capacity (the one accounting, U4)."""
     import mlx.core as mx
 
+    from gmlx.config import table_env
+
     from .capacity import working_set_bytes
 
     ws = working_set_bytes() or 0.0
-    paths = [str(mc.path) for mc in getattr(cfg, "models", {}).values()]
+    # Each under its own tables key, not the shell's.
+    paths = [(str(mc.path), getattr(mc, "stream", None), table_env(mc))
+             for mc in getattr(cfg, "models", {}).values()]
     limit, source = resolve_cache_limit(
         getattr(cfg, "cache_limit_gb", None), paths, ws)
     if limit is None:
@@ -708,16 +739,19 @@ def apply_cache_limit(cfg) -> None:
     print(f"[serve] MLX cache limit: {limit / GIB:.1f} GiB ({source})")
 
 
-def apply_local_cache_limit(model_paths, verbose: bool = False) -> None:
+def apply_local_cache_limit(model_paths, verbose: bool = False,
+                            stream: str | None = None) -> None:
     """The serve policy for the in-process verbs (run, chat), set before
-    the load: GMLX_CACHE_LIMIT_GB, else the auto policy. A later owner
-    (expert streaming's allocator) replaces it."""
+    the load under the stream placement ``stream``: GMLX_CACHE_LIMIT_GB,
+    else the auto policy. A later owner (expert streaming's allocator)
+    replaces it."""
     import mlx.core as mx
 
     from .capacity import working_set_bytes
 
     ws = working_set_bytes() or 0.0
-    paths = [str(p) for p in model_paths if p]
+    # No worker steps the model here, so nothing reclaims a held table.
+    paths = [(str(p), stream, None, False) for p in model_paths if p]
     limit, source = resolve_cache_limit(None, paths, ws)
     if limit is None:
         return

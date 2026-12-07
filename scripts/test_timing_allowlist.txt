@@ -21,6 +21,7 @@ tests/serve/test_server_bridge.py::test_register_resolved_models_waits_for_build
 tests/commands/test_comfyui.py::test_two_installs_at_once_both_stay_in_the_record  # time for both installs to reach the lock
 
 # The bound is the property, with seconds to spare.
+tests/serve/test_exit_join.py::test_a_stuck_worker_is_logged_and_a_second_ctrl_c_ends_the_join  # a Ctrl-C held to the join's end comes past 10 s, the right one at about 0.3 s
 tests/container/test_container_entry.py::test_a_client_that_takes_the_whole_grace_leaves_none_for_the_copies  # a wrong grace ends past 8 s, the right one at about 4 s
 tests/test_comfyui_pack_runtime.py::test_a_hung_gmlx_never_stalls_or_fails_the_widgets  # the widgets answer within 10 s while gmlx hangs
 

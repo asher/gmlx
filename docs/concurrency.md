@@ -32,6 +32,10 @@ that streams from disk should get one request at a time too, as
 [Serving a streamed model](streaming.md#serving-a-streamed-model)
 explains.
 
+Hy4-flash decodes concurrent requests in one batch like other models, but
+each request's prompt prefills on its own before its row joins the batch.
+Its drafter speculates only while one request decodes.
+
 ## Admitting a new request
 
 A new request's prompt must prefill while other requests are

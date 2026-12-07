@@ -87,6 +87,45 @@ def _cache_offset(entry) -> int:
     return int(cache.offset)
 
 
+def _batch_entry(entry) -> bool:
+    """Whether a layer's cache entry is a decode batch's: its offset is an
+    array of one per row. The drafter speculates for one sequence, and a
+    batch's steps run without it."""
+    cache, _ = hy.split_cache(entry)
+    return isinstance(getattr(cache, "offset", None), mx.array)
+
+
+def _last_keys(anchor, width: int) -> mx.array:
+    """Positions [width] of the last ``width`` keys before ``anchor`` (an
+    int, or an int32 array a counted draft has not read), from 0 while
+    there are fewer."""
+    if isinstance(anchor, mx.array):
+        return mx.maximum(anchor - width, 0) + mx.arange(width, dtype=mx.int32)
+    start = max(0, anchor - width)
+    return mx.arange(start, start + width, dtype=mx.int32)
+
+
+def _weights_ops(qk, pp, bias, sink, scale):
+    s = (qk + pp) * scale + bias
+    total = mx.logaddexp(mx.logsumexp(s, axis=-1, keepdims=True), sink)
+    return mx.exp(s - total)
+
+
+_weights_fused = mx.compile(_weights_ops)
+
+
+def _weights(qk, pp, bias, sink, scale: float) -> mx.array:
+    """The attention weights of the float32 scores ``qk + pp``, scaled and
+    biased, against the heads' sinks. On the GPU the chain is compiled:
+    three dispatches for the ops' seven. Its sum with the sinks, fused
+    with the weights, parts from the ops by up to 15 float32 ulps where a
+    sink tops a row's scores; a draft's tokens can move; each still passes
+    the target's verify. The ops elsewhere."""
+    if mx.default_device() != mx.gpu:
+        return _weights_ops(qk, pp, bias, sink, scale)
+    return _weights_fused(qk, pp, bias, sink, scale)
+
+
 class DFly2Attention(nn.Module):
     """Gated absorbed MLA with sinks over a context of target key rows
     plus the block's own rows. Names follow ``hy.HyV4Attention``."""
@@ -136,18 +175,16 @@ class DFly2Attention(nn.Module):
         pes = mx.concatenate(
             [c_pe.astype(mx.float32), pe.astype(mx.float32)], axis=2)
         qa = self.embed_q(q_nope).astype(mx.float32)
-        s = (qa @ keys.swapaxes(-1, -2)
-             + q_pe.astype(mx.float32) @ pes.swapaxes(-1, -2)) * self.scale
         k = int(c_bias.shape[0])
         bias = mx.concatenate(
             [mx.broadcast_to(c_bias[None], (n, k)), causal], axis=1)
-        s = s + bias
         sink = self.sinks.astype(mx.float32).reshape(1, -1, 1, 1)
-        total = mx.logaddexp(mx.logsumexp(s, axis=-1, keepdims=True), sink)
-        o = (mx.exp(s - total) @ keys).astype(x.dtype)
+        p = _weights(qa @ keys.swapaxes(-1, -2),
+                     q_pe.astype(mx.float32) @ pes.swapaxes(-1, -2),
+                     bias, sink, self.scale)
+        o = (p @ keys).astype(x.dtype)
         o = self.unembed_out(o).transpose(0, 2, 1, 3).reshape(B, n, -1)
-        o = o * mx.sigmoid(self.attn_gate(x)).astype(o.dtype)
-        return self.o_proj(o)
+        return self.o_proj(hy._output_gate(o, self.attn_gate(x)))
 
 
 class DFly2Layer(nn.Module):
@@ -213,6 +250,12 @@ class HyV4DFly2Drafter(nn.Module):
     stochastic_draft = True
     supports_deferred_row_cut = True
     kind_label = "dfly2"
+    # The verify in one submission (verify_submit, which the Hy4 targets
+    # take only where the drafter asks for it) has its command buffer
+    # boundaries ahead of these target layers: the buffers double in
+    # length, so the GPU starts on the first layer while the host encodes
+    # the rest.
+    verify_marks = frozenset({1, 2, 4, 8, 16, 32, 64})
 
     def __init__(self, config: HyV4DFly2Config):
         super().__init__()
@@ -281,6 +324,12 @@ class HyV4DFly2Drafter(nn.Module):
     def _tap(self, i: int, entry, top_k) -> None:
         if entry is None:
             return
+        if _batch_entry(entry):
+            # A decode batch's step, with the drafter armless: nothing to
+            # read. The reads of the cache before it are dropped, so a
+            # draft never reads a cache the batch left behind.
+            self._reads.clear()
+            return
         if i == 0:
             self._reads[0] = (weakref.ref(entry), None, None)
         if i in self._tapped:
@@ -330,16 +379,18 @@ class HyV4DFly2Drafter(nn.Module):
         idx_read = self._reads.get(self.config.index_layers[layer])
         if idx_read is not None and idx_read[1] is not None:
             _, top_k, end = idx_read
-            rows = int(top_k.shape[2])
+            rows = self._sel_rows(top_k)
             row = anchor - 1 - (end - rows)
-            if 0 <= row < rows:
+            if isinstance(row, mx.array):
+                # A counted draft: counted_ok saw a row for every count.
+                sel = mx.take(top_k[0, 0], row, axis=0).astype(mx.int32)
+            elif 0 <= row < rows:
                 sel = top_k[0, 0, row].astype(mx.int32)
         if sel is None:
             # Every key while the cache is within the budget (the
             # indexer's selection is the identity there), else the last
             # ``width`` keys.
-            start = max(0, anchor - width)
-            sel = mx.arange(start, start + width, dtype=mx.int32)
+            sel = _last_keys(anchor, width)
         keep = sel < anchor
         lat, pe = target_rows(entry, mx.where(keep, sel, 0), rank)
         bias = mx.where(keep, 0.0, _NEG).astype(mx.float32)
@@ -347,6 +398,11 @@ class HyV4DFly2Drafter(nn.Module):
 
     def _anchor(self) -> int:
         return _cache_offset(self._entry(self.config.kv_layers[0]))
+
+    @staticmethod
+    def _sel_rows(sel: mx.array) -> int:
+        """Rows of the last call in a tapped selection [B, 1, L, k]."""
+        return int(sel.shape[2])
 
     # --- draft --------------------------------------------------------------
 
@@ -415,6 +471,8 @@ class HyV4DFly2Drafter(nn.Module):
         stash: Optional[DraftStash] = None,
         defer_cut: bool = False,
         probe_next: bool = False,
+        lazy_bonus: bool = False,
+        counted=None,
     ) -> mx.array:
         """One round: the block through the layers, then the corrected
         head over the first ``block_size - 1`` draft rows, cut at the
@@ -422,7 +480,19 @@ class HyV4DFly2Drafter(nn.Module):
         unevaluated and leaves the cut to the caller (``pending_row_cut``,
         ``apply_row_cut``). ``probe_next`` scores the row past the block on
         the confidence head, so a deferred cut's count reads one more when
-        that row would have held too."""
+        that row would have held too.
+
+        The block never reads the bonus on the host. ``lazy_bonus`` marks
+        a block drafted behind a verify still in flight, with
+        ``last_bonus`` an array not yet read: the block is built whole and
+        goes to the GPU in one submit at the end. ``counted`` is
+        ``(dead, most)``:
+        the target's caches still hold the last verify's ``most + 1`` rows,
+        of which the last ``dead`` (an array not read here) are rejected
+        and rolled back once the count is known (``counted_ok``). The
+        anchor sits ``dead`` rows before the cache's end, and the context
+        masks the rows past it: the block a draft after the rollback
+        makes."""
         del cache
         object.__setattr__(self, "_pending_cut", None)
         if stash is not None:
@@ -437,10 +507,21 @@ class HyV4DFly2Drafter(nn.Module):
         else:
             anchor_tok = mx.array([int(last_bonus)], dtype=mx.int32)
         anchor = self._anchor()
+        if counted is not None:
+            dead = counted[0]
+            anchor = anchor - (dead.astype(mx.int32)
+                               if isinstance(dead, mx.array) else int(dead))
         ctxs = [self._context(i, anchor) for i in range(len(self.layers))]
         h = self.block_hidden(anchor_tok, hidden, ctxs,
                               anchor + self._rope_delta())
-        mx.async_eval(h)
+        if not lazy_bonus:
+            # The block's hidden runs while the host builds the chain.
+            # Behind a verify in flight (lazy_bonus: the counted round and
+            # the assumed accept), a submit here would wait in MLX's hold
+            # on in-flight command buffers until the verify drains, which
+            # leaves the chain's build after it: that block is built whole
+            # and goes in one submit at the end.
+            mx.async_eval(h)
         vocab = int(self.config.text.vocab_size)
         floor, on_conf = self._cut_floor(
             not greedy and stash is not None
@@ -461,6 +542,10 @@ class HyV4DFly2Drafter(nn.Module):
                                           probe_next)
         out = toks[None].astype(token_dtype)
         if floor <= 0:
+            if lazy_bonus:
+                # The one submit: the block runs behind the verify, not
+                # at the next round's.
+                mx.async_eval(out)
             return out
         if on_conf:
             # Each row's chance to hold, as the head's log-sigmoid.
@@ -490,10 +575,16 @@ class HyV4DFly2Drafter(nn.Module):
         """Engine round levers this drafter turns on where their switch is
         unset. The draft is GPU bound, so the verify is built during it at
         the width the last cut kept (cut_predict, draft_one_buffer: same
-        output). With the confidence cut, the verify also goes ahead of
-        the cut at that width, and the drafter drafts only those rows and
-        scores one more (ahead_draft)."""
-        levers = {"cut_predict", "draft_one_buffer"}
+        output). The verify goes in one submission at ``verify_marks``
+        (verify_one_submit), and the block drafted behind it as one buffer
+        (GMLX_SPEC_BEHIND_ONE_BUFFER). A verify the round submits at once
+        goes to the GPU at each mark as it is built (verify_stream: Hy4
+        and Hy4-flash rounds measured faster, same output). With the
+        confidence cut, the verify also goes ahead of the cut at that
+        width, and the drafter drafts only those rows and scores one more
+        (ahead_draft)."""
+        levers = {"cut_predict", "draft_one_buffer", "verify_one_submit",
+                  "verify_stream"}
         if self.draft_rows_cost:
             levers.add("ahead_draft")
         return frozenset(levers)
@@ -526,6 +617,49 @@ class HyV4DFly2Drafter(nn.Module):
     def discard_block(self) -> None:
         object.__setattr__(self, "_pending_cut", None)
 
+    # --- commit -------------------------------------------------------------
+    # The drafter holds no context of its own: the target's caches are its
+    # context, and the target's rollback is its trim. So the commit, its
+    # undo and its trim have nothing to do, and the next block can be
+    # drafted before the round's count is read (draft_block's counted).
+
+    supports_lazy_bonus = True
+
+    def accept_verified_tokens(self, *args, **kwargs) -> None:
+        return None
+
+    def accept_mark(self, rows: int):
+        return ()
+
+    def accept_undo(self, mark) -> None:
+        return None
+
+    def accept_trim(self, mark, dead: int):
+        return mark
+
+    def note_bonus(self, token) -> bool:
+        return True
+
+    def counted_ok(self, block: int, most: int, ahead: int = 0) -> bool:
+        """Whether a ``draft_block(counted=(dead, most))`` of ``block`` rows
+        can run before the rollback: the last call of every tapped
+        selection is the verify of ``most + 1`` rows ending at the cache's
+        end, so the row before any anchor the count leaves is in it."""
+        del ahead
+        if not 2 <= int(block) <= int(self.config.native_block_size):
+            return False
+        end = self._anchor()
+        if end < int(most) + 1:
+            return False
+        for layer in self.config.index_layers:
+            read = self._reads.get(layer)
+            if read is None:
+                return False
+            if read[1] is not None and (
+                    read[2] != end or self._sel_rows(read[1]) != int(most) + 1):
+                return False
+        return True
+
 
 def _trim_stash(stash: Optional[DraftStash], n: int) -> None:
     """The engine pairs one stash row with each draft it verifies."""
@@ -554,6 +688,66 @@ _TOP = {
 }
 
 
+def check_weights(drafter, weights: dict, kquant_meta: dict, *, path: str,
+                  shapes: Optional[dict] = None,
+                  sources: Optional[dict] = None,
+                  file_names: Optional[dict] = None) -> None:
+    """Refuse a drafter file that does not fill the drafter: every
+    parameter needs a tensor of its shape, and every tensor a parameter.
+    A quantized tensor is wire bytes, so its rows are checked, and with
+    the file's logical ``shapes`` (GGUF order) and ``sources`` (parameter
+    -> file tensor, from the remap) its whole shape. ``file_names`` names
+    a missing parameter's tensor in the file. Raises ValueError naming
+    each tensor missing, misshapen or left over."""
+    from mlx.utils import tree_flatten
+
+    params = dict(tree_flatten(drafter.parameters()))
+    names = file_names or {}
+    # Two parameters can come from one file tensor (embed_q and
+    # unembed_out from attn_kv_b): the tensor is named once.
+    missing = list(dict.fromkeys(
+        names.get(k, k) for k in sorted(params) if k not in weights))
+    wrong = []
+    for k in sorted(params):
+        w = weights.get(k)
+        if w is None:
+            continue
+        want = tuple(int(x) for x in params[k].shape)
+        src = (sources or {}).get(k)
+        if k in kquant_meta and shapes and src in shapes:
+            got = tuple(int(x) for x in reversed(shapes[src]))
+        elif k in kquant_meta:
+            got = tuple(int(x) for x in w.shape[:-1]) + want[-1:]
+        else:
+            got = tuple(int(x) for x in w.shape)
+        if got != want:
+            wrong.append(f"{src or k} {list(got)} where the drafter takes "
+                         f"{list(want)}")
+    extra = sorted(k for k in weights if k not in params
+                   and not k.endswith((".scales", ".biases")))
+    parts = ([f"missing {', '.join(missing)}"] if missing else []) + (
+        [f"misshapen {'; '.join(wrong)}"] if wrong else []) + (
+        [f"not placed {', '.join(extra)}"] if extra else [])
+    if parts:
+        raise ValueError(f"{path}: the file does not fit the drafter: "
+                         + "; ".join(parts))
+
+
+def split_kv_b(w: mx.array, name: str, heads: int, nope: int, v_dim: int,
+               rank: int) -> tuple:
+    """``(embed_q, unembed_out)`` weights from a kv_b [heads * (nope +
+    v_dim), rank]: per head the nope rows, then the value rows. A kv_b of
+    another shape (MLA lengths that differ from the target's) fails with
+    its shape."""
+    if tuple(w.shape) != (heads * (nope + v_dim), rank):
+        raise ValueError(
+            f"DFly2 remap: {name} is {list(w.shape)}; the target's MLA takes "
+            f"[{heads} heads x ({nope} key + {v_dim} value rows), {rank}]")
+    w = w.reshape(heads, nope + v_dim, rank)
+    return (mx.contiguous(w[:, :nope].swapaxes(1, 2)),
+            mx.contiguous(w[:, nope:]))
+
+
 def rope_rows_split(rope: int) -> mx.array:
     """The interleaved rope rows in NeoX order: the first of each pair,
     then the second."""
@@ -561,11 +755,13 @@ def rope_rows_split(rope: int) -> mx.array:
 
 
 def remap_dfly2_arrays(arrays: dict, kquant_meta: dict, *, args,
-                       n_layers: int, split_rope: bool):
+                       n_layers: int, split_rope: bool,
+                       sources: Optional[dict] = None):
     """Map a ``hy_v4_dfly2`` GGUF onto the drafter's tree. ``kv_b_proj``
     splits into ``embed_q`` / ``unembed_out``; with ``split_rope`` the rope
     rows of ``q_b_proj`` and ``kv_a_proj_with_mqa`` go to NeoX order. The
-    tensor set is closed: an unknown name fails the load."""
+    tensor set is closed: an unknown name fails the load. ``sources``, a
+    dict, takes each placed parameter's file tensor (``check_weights``)."""
     heads = int(args.num_attention_heads)
     nope = int(args.qk_nope_head_dim)
     rope = int(args.qk_rope_head_dim)
@@ -577,6 +773,8 @@ def remap_dfly2_arrays(arrays: dict, kquant_meta: dict, *, args,
 
     def put(target: str, name: str, arr):
         out[target] = arr
+        if sources is not None:
+            sources[target] = name
         codec = kquant_meta.get(name)
         if codec is not None:
             base = name[:-len(".weight")] if name.endswith(".weight") else name
@@ -627,11 +825,9 @@ def remap_dfly2_arrays(arrays: dict, kquant_meta: dict, *, args,
                 w = mx.concatenate([w[:rank], w[rank:][perm]], axis=0)
             put(pre + sub, name, w)
         elif attn == "kv_b_proj.weight":
-            w = arr.reshape(heads, nope + v_dim, rank)
-            out[pre + "self_attn.embed_q.weight"] = mx.contiguous(
-                w[:, :nope].swapaxes(1, 2))
-            out[pre + "self_attn.unembed_out.weight"] = mx.contiguous(
-                w[:, nope:])
+            (out[pre + "self_attn.embed_q.weight"],
+             out[pre + "self_attn.unembed_out.weight"]) = split_kv_b(
+                arr, name, heads, nope, v_dim, rank)
         elif attn == "linear_gate.weight":
             put(pre + "self_attn.attn_gate.weight", name, arr)
         elif attn == "learnable_sink_param":

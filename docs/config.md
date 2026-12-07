@@ -146,6 +146,13 @@ keeps running. `gmlx sync-models` removes such entries.
 | <a id="modelspin"></a>`pin` | `false` | Load at start and stay loaded. Only `POST /unload` unloads a pinned model. |
 | <a id="modelsttl_s"></a>`ttl_s` | `server.defaults.ttl_s` | Seconds without a request before the model unloads. `null` or `0` turns off the timeout. |
 | <a id="modelsstream"></a>`stream` | none | Run a model larger than memory. `experts` streams the routed experts from disk, `cpu` runs the whole model on the CPU. |
+| <a id="modelstables"></a>`tables` | `auto` | Where lookup tables such as engram live: `memory`, `disk` or `auto`, as the paragraph under this table describes. |
+
+`tables: memory` holds a model's lookup tables when the whole model fits
+its memory budget, 90% of the GPU working set, and keeps them there, and
+`disk` reads them from the GGUF. Under `auto`, a
+table held in memory gives way to another model's load or the prompt cache,
+and is read from the GGUF after.
 
 Each drafter has its own default `speculative_width_cap`, which
 [Several requests at once](speculative-decoding.md#several-requests-at-once)
@@ -547,7 +554,7 @@ server:
 | <a id="cacheenabled"></a>`enabled` | `false` | Turns the prompt cache on. `gmlx init` writes `true`, and `gmlx serve model.gguf` runs with it on. |
 | <a id="cacheblock_size"></a>`block_size` | `128` | Tokens per cache block. A model whose sliding window 128 does not divide takes a smaller size. MLX checkpoints use 16. |
 | <a id="cachenum_blocks"></a>`num_blocks` | grows to fit | Blocks in the pool shared by cached prompts and [checkpoints](prompt-cache.md). When full, the oldest go first, and each conversation's newest checkpoint last. |
-| <a id="cacheexact_entries"></a>`exact_entries` | `4` | Whole-prompt copies kept for hybrid and recurrent models. Each copy is a full cache. |
+| <a id="cacheexact_entries"></a>`exact_entries` | `16`, `8` with `disk.path` | Whole-prompt copies kept for hybrid and recurrent models. Each copy is a full cache. |
 | <a id="cachehash"></a>`hash` | `fast` | How blocks are identified. `sha256` is stable across processes and costs more per token. |
 | <a id="cachedisk"></a>`disk` | `false` | A second tier on the SSD, which survives unloads and restarts. `true` uses the default `path`. |
 | <a id="cachediskpath"></a>`disk.path` | `~/.cache/gmlx/apc` | Folder of the SSD tier, under `$XDG_CACHE_HOME` when that is set. Setting it turns the tier on. |

@@ -303,6 +303,25 @@ def relift() -> None:
         lift()
 
 
+# The engine step methods install_cb_phase_flips wraps, as (class in the
+# copied mlx-vlm ar module, method, phase).
+FLIP_MODULE = "gmlx._vendor.mlx_vlm.generate.ar"
+FLIP_TARGETS = (("GenerationBatch", "_step", "decode"),
+                ("SpeculativeGenerationBatch", "next", "decode"),
+                ("PromptProcessingBatch", "prompt_step", "prefill"),
+                # generate() runs the last prompt columns, and the whole
+                # prefill of a prompt that never reaches prompt_step.
+                ("PromptProcessingBatch", "generate", "prefill"))
+# The generate_step functions install_cb_phase_steps wraps, as (module,
+# name): mlx-lm's plain and speculative loops, mlx-vlm's ar loop and the
+# binding of it that stream_generate calls, and gmlx's speculative loop.
+STEP_TARGETS = (("gmlx._vendor.mlx_lm.generate", "generate_step"),
+                ("gmlx._vendor.mlx_lm.generate", "speculative_generate_step"),
+                ("gmlx._vendor.mlx_vlm.generate.ar", "generate_step"),
+                ("gmlx._vendor.mlx_vlm.generate.dispatch", "generate_step"),
+                ("gmlx.spec.speculative", "stream_speculative"))
+
+
 def install_cb_phase_flips() -> bool:
     """Wrap the mlx-vlm engine's step entrypoints with phase flips."""
     if not _live():
@@ -325,12 +344,8 @@ def install_cb_phase_flips() -> bool:
         wrapped.__name__ = orig.__name__
         setattr(cls, name, link(wrapped, orig, _FLAG))
 
-    _wrap(ar.GenerationBatch, "_step", "decode")
-    _wrap(ar.SpeculativeGenerationBatch, "next", "decode")
-    _wrap(ar.PromptProcessingBatch, "prompt_step", "prefill")
-    # generate() runs the last prompt columns, and the whole prefill of a
-    # prompt that never reaches prompt_step.
-    _wrap(ar.PromptProcessingBatch, "generate", "prefill")
+    for cls, name, phase in FLIP_TARGETS:
+        _wrap(getattr(ar, cls), name, phase)
     return True
 
 
@@ -379,12 +394,7 @@ def install_cb_phase_steps() -> bool:
 
     from gmlx.upstream.patching import wrapped_with
 
-    targets = [("gmlx._vendor.mlx_lm.generate", "generate_step"),
-               ("gmlx._vendor.mlx_lm.generate", "speculative_generate_step"),
-               ("gmlx._vendor.mlx_vlm.generate.ar", "generate_step"),
-               ("gmlx._vendor.mlx_vlm.generate.dispatch", "generate_step"),
-               ("gmlx.spec.speculative", "stream_speculative")]
-    for modname, name in targets:
+    for modname, name in STEP_TARGETS:
         try:
             mod = importlib.import_module(modname)
         except ImportError:

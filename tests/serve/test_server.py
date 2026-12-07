@@ -219,6 +219,18 @@ def test_single_model_cfg_kv_flags_ride_overrides_load(tmp_path):
     assert "kv_quant_scheme: kvarn" in srv._dump_cfg_yaml(cfg)
 
 
+def test_print_config_shows_the_tables_key():
+    import yaml
+
+    from gmlx.config import build_config
+
+    cfg = build_config({"models": {"d": {"path": "/a.gguf", "tables": "disk"},
+                                   "n": {"path": "/a.gguf"}}})
+    models = yaml.safe_load(srv._dump_cfg_yaml(cfg))["models"]
+    assert models["d"]["tables"] == "disk" and models["n"]["tables"] is None
+    assert build_config({"models": models}).models["d"].tables == "disk"
+
+
 def test_print_config_keeps_speculative_auto():
     import yaml
 
@@ -1349,7 +1361,7 @@ def test_sync_add_companions_leaves_a_drafter_out_of_a_held_entry(
 def test_sync_judges_a_discovery_stream_mark_again(monkeypatch, tmp_path, capsys):
     """A model marked over the memory budget by an earlier scan loses the
     mark once it fits, as after raising iogpu.wired_limit_mb; a stream key
-    the user wrote stays."""
+    the user wrote stays. The scan reads the entry's own tables key."""
     from gmlx.config import load_config
     from gmlx.config import ModelCfg as MC
 
@@ -1357,23 +1369,26 @@ def test_sync_judges_a_discovery_stream_mark_again(monkeypatch, tmp_path, capsys
     cfg_path, lib = _sync_config(
         tmp_path,
         "models:\n"
-        f"  big:\n    path: big.gguf\n    pin: true\n    stream: experts  # {note}\n"
+        "  big:\n    path: big.gguf\n    tables: disk\n"
+        f"    pin: true\n    stream: experts  # {note}\n"
         "\n  # mine: hand-tuned\n"
         "  mine:\n    path: mine.gguf\n    stream: experts\n"
         f"  cpu:\n    path: cpu.gguf\n    stream: cpu  # {note}\n")
     for name in ("big", "mine", "cpu"):
         (lib / f"{name}.gguf").write_bytes(b"x")
     monkeypatch.setattr(srv.discovery, "scan_dirs", lambda specs, dirs, **kw: [])
-    seen = []
+    seen, envs = [], []
     fresh = {"stream": "experts", "speculative": False}
 
-    def rescan(p):
+    def rescan(p, env=None):
         seen.append(os.path.basename(p))
+        envs.append(env)
         return dict(fresh)
 
     monkeypatch.setattr(srv.discovery, "rescan_entry", rescan)
     assert srv._cmd_sync(["--config", str(cfg_path)]) == 0
     assert seen == ["big.gguf"]                   # only the marked entry
+    assert envs == [{"GMLX_STREAM_PLE": "disk"}]
     assert "already in sync" in capsys.readouterr().out
     fresh.update(stream=None, speculative=True)
     assert srv._cmd_sync(["--config", str(cfg_path)]) == 0
@@ -1453,19 +1468,24 @@ def test_sync_drops_the_mark_of_a_moe_that_its_table_brings_under(
         "    speculative: auto\n")
 
 
-@pytest.mark.parametrize("marked,whole,keep_table", [
-    (True, False, False), (False, False, False), (True, True, False),
-    (True, True, True)])
+@pytest.mark.parametrize("marked,whole,keep_table,own", [
+    (True, False, False, None), (False, False, False, None),
+    (True, True, False, None), (True, True, True, None),
+    (True, True, True, "auto"), (True, False, True, None),
+    (True, False, True, "auto")])
 def test_the_start_warns_of_a_mark_the_model_fits_without(monkeypatch,
                                                           tmp_path, capsys,
                                                           marked, whole,
-                                                          keep_table):
+                                                          keep_table, own):
     """An old discovery mark streams Flash-Next's experts on every start
     until sync-models drops it: the start says so once, in the server log.
     ``whole``: the config moved to a Mac the whole model fits, where the
-    table is read from the file all the same. ``keep_table``:
+    table is read from the file all the same. ``keep_table``: a shell
     GMLX_STREAM_PLE=0 keeps the table there, and the line says the model
-    fits in memory. A key the user wrote is theirs, and the start says
+    fits in memory, unless the model's own ``tables`` key (``own``)
+    reads it from the file. Where the model fits only with its table read
+    from the file, the shell's 0 keeps the mark, and the model's own key
+    decides over it. A key the user wrote is theirs, and the start says
     nothing of it."""
     import ast
     import inspect
@@ -1473,6 +1493,7 @@ def test_the_start_warns_of_a_mark_the_model_fits_without(monkeypatch,
     import textwrap
     from pathlib import Path
 
+    import gmlx.config as config_mod
     import gmlx.device as device
     from gmlx.config import load_config
     from helpers import FLASH_NEXT, flash_next_under_its_table
@@ -1480,7 +1501,8 @@ def test_the_start_warns_of_a_mark_the_model_fits_without(monkeypatch,
     note = f"  # {srv.discovery.STREAM_MARK_NOTE}" if marked else ""
     cfg_path, lib = _sync_config(
         tmp_path, f"models:\n  flash-next:\n    path: {FLASH_NEXT}\n"
-        f"    stream: experts{note}\n")
+        f"    stream: experts{note}\n"
+        + (f"    tables: {own}\n" if own else ""))
     monkeypatch.delenv("GMLX_STREAM_PLE", raising=False)
     table = flash_next_under_its_table(monkeypatch, lib)
     if whole:
@@ -1488,14 +1510,20 @@ def test_the_start_warns_of_a_mark_the_model_fits_without(monkeypatch,
         monkeypatch.setattr(srv.discovery, "_stream_budget_bytes", lambda: big)
         monkeypatch.setattr(device, "stream_budget_bytes", lambda: big)
     if keep_table:
+        # The shell's value as gmlx started.
         monkeypatch.setenv("GMLX_STREAM_PLE", "0")
+        monkeypatch.setattr(config_mod, "SHELL_STREAM_PLE", "0")
     srv._warn_stale_stream_marks(load_config(str(cfg_path)), str(cfg_path))
-    fits = ("fits in memory" if keep_table
+    fits = ("fits in memory" if keep_table and not own
             else "fits with its table read from the file")
     line = ("[server] warning: flash-next: a folder scan set stream: "
             f"experts, and the model now {fits}, so its experts stream. Run "
             "gmlx sync-models to keep them in memory.\n")
-    assert capsys.readouterr().err == (line if marked else "")
+    warns = marked and (whole or not keep_table or own is not None)
+    # A mark the model still needs keeps the rescan's own [discover] line.
+    err = capsys.readouterr().err.splitlines(keepends=True)
+    assert "".join(e for e in err if e.startswith("[server]")) == (
+        line if warns else "")
     # A search for the line's fixed opening finds its troubleshooting entry.
     page = Path(__file__).parents[2] / "docs" / "troubleshooting.md"
     spans = [s for h in page.read_text().splitlines() if h.startswith("### ")
@@ -1547,7 +1575,7 @@ def _vlm_library(monkeypatch, lib):
 
     monkeypatch.setattr(srv.discovery, "classify_gguf", classify)
     # The 1017 quant stays over the memory budget.
-    monkeypatch.setattr(srv.discovery, "rescan_entry", lambda p: {
+    monkeypatch.setattr(srv.discovery, "rescan_entry", lambda p, env=None: {
         "stream": "experts", "speculative": False})
 
 
@@ -2442,8 +2470,9 @@ def _stub_serving_stack(monkeypatch):
     """Stub every install/registration _serve performs, plus uvicorn.run, so the
     policy logic runs without touching mlx-vlm state or binding a port.
     Returns the call-recorder dict; ``calls["order"]`` lists the patch
-    install, the heap freeze, the signal handler and the preload in the
-    order they ran. The freeze is stubbed so no test freezes its heap."""
+    install, the heap freeze, the SIGHUP handler, the preload and the
+    SIGTERM handler in the order they ran. The freeze is stubbed so no test
+    freezes its heap."""
     import signal
 
     import uvicorn
@@ -2474,9 +2503,17 @@ def _stub_serving_stack(monkeypatch):
                          calls.__setitem__("preload_retain", retain)))
     monkeypatch.setattr(uvicorn, "run",
                         lambda *a, **kw: calls.__setitem__("uvicorn", kw))
-    monkeypatch.setattr(signal, "signal",
-                        lambda num, fn: (order.append("signal"),
-                                         calls.__setitem__("signal", (num, fn))))
+    sigterm = signal.SIGTERM
+
+    def on_signal(num, fn):
+        if num == sigterm:
+            order.append("sigterm")
+            calls["sigterm"] = fn
+        else:
+            order.append("signal")
+            calls["signal"] = (num, fn)
+
+    monkeypatch.setattr(signal, "signal", on_signal)
     # The boot stamp writes the runfile of the port, which can be the
     # runfile of a real server on 127.0.0.1:8080.
     import gmlx.serve.lifecycle as lifecycle_mod
@@ -2498,7 +2535,8 @@ def test_serve_freezes_the_startup_heap_before_any_load(monkeypatch):
     monkeypatch.setattr(srv, "_warm_service_models",
                         lambda cfg: order.append("warm"))
     assert srv._serve(_one_model_cfg(), _ns(), lambda: {}) == 0
-    assert order == ["patches", "freeze", "warm", "signal", "preload_warm"]
+    assert order == ["patches", "freeze", "warm", "signal", "preload_warm",
+                     "sigterm"]
 
 
 def test_serve_warms_the_services_after_the_freeze_with_no_preload(
@@ -2521,7 +2559,7 @@ def test_serve_warms_the_services_after_the_freeze_with_no_preload(
     assert srv._serve(cfg, _ns(), None) == 0
     assert "preload_warm" not in calls
     assert order == ["patches", "freeze", "warm", ("prewarm", str(folder)),
-                     "signal"]
+                     "signal", "sigterm"]
 
 
 def test_a_cycle_made_after_the_startup_freeze_is_collected(frozen_startup_heap):
@@ -2652,7 +2690,8 @@ def test_serve_unpinned_preload_is_not_retained(monkeypatch):
     import gmlx.serve.bridge_vlm as serving_mod
     calls = _stub_serving_stack(monkeypatch)
     monkeypatch.setattr(serving_mod, "resolved_models", lambda: {
-        "m": types.SimpleNamespace(path="/m.gguf", pin=False, stream=None)})
+        "m": types.SimpleNamespace(path="/m.gguf", pin=False, stream=None,
+                                    tables=None)})
     assert srv._serve(_one_model_cfg(), _ns(), None) == 0
     assert calls.get("preload_warm") == "m"
     assert calls.get("preload_retain") is False
@@ -2664,7 +2703,8 @@ def test_serve_pinned_preload_is_retained(monkeypatch):
     import gmlx.serve.bridge_vlm as serving_mod
     calls = _stub_serving_stack(monkeypatch)
     monkeypatch.setattr(serving_mod, "resolved_models", lambda: {
-        "m": types.SimpleNamespace(path="/m.gguf", pin=True, stream=None)})
+        "m": types.SimpleNamespace(path="/m.gguf", pin=True, stream=None,
+                                    tables=None)})
     cfg = ServerCfg(models={"m": ModelCfg(id="m", path="/m.gguf", pin=True)})
     assert srv._serve(cfg, _ns(), None) == 0
     assert calls.get("preload_warm") == "m"
@@ -2679,7 +2719,7 @@ def test_serve_warms_every_pinned_model_in_file_order(monkeypatch):
     import gmlx.serve.bridge_vlm as serving_mod
     calls = _stub_serving_stack(monkeypatch)
     def ns(**kw):
-        return types.SimpleNamespace(stream=None, **kw)
+        return types.SimpleNamespace(stream=None, tables=None, **kw)
     monkeypatch.setattr(serving_mod, "resolved_models", lambda: {
         "a": ns(path="/a.gguf", pin=False), "p1": ns(path="/p1.gguf", pin=True),
         "b": ns(path="/b.gguf", pin=False), "p2": ns(path="/p2.gguf", pin=True),
@@ -3637,7 +3677,7 @@ def test_register_downloads_keeps_a_drafter_off_an_entry_that_streams(
     _model, _mm, drafter = _bonsai_library(monkeypatch, lib,
                                            "Flashy-MoE-UD-IQ4_XS.gguf")
     monkeypatch.setattr(srv.discovery, "_over_budget",
-                        lambda c: (200 * 10**9, 100 * 10**9) if c.moe else None)
+                        lambda c, env=None: (200 * 10**9, 100 * 10**9) if c.moe else None)
     moe = lib / _BONSAI_REPO / "Flashy-MoE-UD-IQ4_XS.gguf"
     # Configured and streaming: held back.
     got = srv.register_downloads([str(moe), str(drafter)], str(cfg_path),

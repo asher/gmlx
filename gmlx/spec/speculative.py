@@ -324,6 +324,52 @@ _ONE_STREAM = env_bool("GMLX_SPEC_ONE_STREAM", True)
 # prefill and through the rounds (1), so a round does not allocate again
 # what the clear just freed. The default (0) clears as before.
 _KEEP_BUFFERS = env_bool("GMLX_SPEC_KEEP_BUFFERS", False)
+# The rounds clear the allocator's cache once every this many tokens.
+_CLEAR_TOKENS = 256
+# Run that clear in the next round while the GPU works (the default), in
+# place of the round's end, where the GPU has only the next block left to
+# run: before the next block drafted behind the verify when that block goes
+# in the stock buffers (the host then waits in MLX's hold for the verify),
+# else before the round's one sync. The first round's, which settles the
+# clear the last prefill chunk left for the GPU's next work, runs in the
+# second round the same way. The count is the same: a clear booked at a
+# round's end runs in the next round, or at the end of the request. A clear
+# frees only cached buffers: MLX holds each buffer the work in flight uses
+# in its command buffer until that completes. GMLX_SPEC_CLEAR_IN_FLIGHT=0
+# clears at the round's end. The serve's release of a finished speculative
+# batch reads it too (gmlx.spec.admission). Read at first use.
+_CLEAR_IN_FLIGHT = None
+
+
+def _clear_in_flight() -> bool:
+    global _CLEAR_IN_FLIGHT
+    if _CLEAR_IN_FLIGHT is None:
+        _CLEAR_IN_FLIGHT = env_bool("GMLX_SPEC_CLEAR_IN_FLIGHT", True)
+    return _CLEAR_IN_FLIGHT
+
+
+def _book_clear(held: int | None, due: bool) -> int | None:
+    """The token-count clear at a round's end. A clear the last round held
+    for this round's work in flight runs here when this round had none. A
+    due clear is held for the next round (GMLX_SPEC_CLEAR_IN_FLIGHT).
+    Returns the held clear's mark (_run_held_clear), or None."""
+    if held is not None and _run_held_clear(held):
+        return None
+    if due and not _clear_in_flight():
+        deferred_clear.clear_now()
+        return None
+    return deferred_clear.clears() if due else None
+
+
+def _run_held_clear(mark: int) -> bool:
+    """Run a clear held from the round that booked it, ``mark`` the clear
+    count then. A clear since, such as another request's prefill chunk
+    settling the deferred clear, released what it would: it is dropped.
+    Returns whether it ran."""
+    if deferred_clear.clears() != mark:
+        return False
+    deferred_clear.clear_now()
+    return True
 # A B=1 round commits itself and submits the next draft before it yields its
 # tokens, so the GPU drafts while the consumer runs. A consumer that stops
 # inside the round has the commit taken back (accept_mark, accept_undo).
@@ -354,9 +400,11 @@ _ACCEPT_COUNTED = env_bool("GMLX_SPEC_ACCEPT_COUNTED", True)
 # The verify of a B=1 round is submitted whole before the draft's row cut is
 # read, so the host does not wait for the draft: 1 after a round whose cut
 # kept every row, 2 every round. A cut that then keeps fewer rows is not
-# applied to that round, which verifies the whole block. Unset (-1): 2
-# where the drafter asks for ahead_draft (drafter round_levers), else 1
-# where the verify goes as one submission (verify_submit), 0 elsewhere.
+# applied to that round, which verifies the whole block. Unset (-1): the
+# drafter's verify_ahead where the verify goes as one submission and the
+# drafter gives one, else 2 where the drafter asks for ahead_draft (drafter
+# round_levers), else 1 where the verify goes as one submission
+# (verify_submit), 0 elsewhere.
 _VERIFY_AHEAD = env_int("GMLX_SPEC_VERIFY_AHEAD", -1)
 # With VERIFY_AHEAD=2: the verify that goes ahead of its row cut runs the
 # rows the cut is expected to keep in place of the whole block. N >= 1: the
@@ -382,6 +430,66 @@ _CUT_PREDICT = env_int("GMLX_SPEC_CUT_PREDICT", -1)
 # through it, and the host builds the verify while the GPU drafts. Unset
 # (-1): on where the drafter asks for it, else off.
 _DRAFT_ONE_BUFFER = env_int("GMLX_SPEC_DRAFT_ONE_BUFFER", -1)
+# The same for the next block drafted behind a verify still in flight
+# (counted or assumed accept). Behind a verify in one submission the host
+# reaches that block with the verify still running, so its one buffer is
+# encoded before the GPU needs it, its submit does not wait in MLX's hold
+# for the verify to drain, and the host builds the next verify while the
+# GPU drafts. Behind a verify cut into the stock buffers the host reaches
+# the block late, and one buffer would leave the GPU waiting for its whole
+# encode. Unset (-1): on where the draft goes as one buffer and the verify
+# as one submission (verify_submit); 1: wherever the draft goes as one
+# buffer; 0: off.
+_BEHIND_ONE_BUFFER = env_int("GMLX_SPEC_BEHIND_ONE_BUFFER", -1)
+# A B=1 verify in one submission that the round submits at once (built
+# with the GPU idle after a missed row cut, or with no cut pending) goes to
+# the GPU at each of its marks as it is built, one buffer a mark, so the GPU
+# starts on its first layers while the host builds the rest. Same bits.
+# Unset (-1): on where the drafter asks for it (verify_stream in its round
+# levers: the Hy4 and Hy4-flash DFly2 drafters), else off.
+_VERIFY_STREAM = env_int("GMLX_SPEC_VERIFY_STREAM", -1)
+
+
+def _verify_submit_settings(lm, drafter) -> tuple[bool, frozenset, int]:
+    """For ``lm`` with ``drafter``: whether the verify goes as one
+    submission (verify_submit), its marks, and how far it goes ahead of the
+    row cut (GMLX_SPEC_VERIFY_AHEAD). Where a switch is unset the drafter
+    decides: ``verify_one_submit`` in its round levers asks for the one
+    submission on a model that takes it only on request, ``verify_marks``
+    gives the marks and ``verify_ahead`` the distance with the one
+    submission."""
+    levers = getattr(drafter, "round_levers", frozenset())
+    one = (_verify_submit.enabled(lm, "verify_one_submit" in levers)
+           and _ROUND_GATE <= 0)
+    marks = _verify_submit.marks_for(getattr(drafter, "verify_marks", None))
+    asked = getattr(drafter, "verify_ahead", None)
+    if _VERIFY_AHEAD >= 0:
+        ahead = _VERIFY_AHEAD
+    elif one and asked is not None:
+        ahead = asked
+    else:
+        ahead = 2 if "ahead_draft" in levers else int(one)
+    return one, marks, ahead
+
+
+def _draft_submits(levers: frozenset, one_submit: bool) -> tuple[bool, bool]:
+    """Whether the draft goes as one buffer (GMLX_SPEC_DRAFT_ONE_BUFFER),
+    and whether the block drafted behind a verify in flight does too
+    (GMLX_SPEC_BEHIND_ONE_BUFFER), for the drafter's round ``levers`` and a
+    verify in one submission or not."""
+    draft = (_DRAFT_ONE_BUFFER > 0 if _DRAFT_ONE_BUFFER >= 0
+             else "draft_one_buffer" in levers)
+    behind = draft and (_BEHIND_ONE_BUFFER > 0
+                        or (_BEHIND_ONE_BUFFER < 0 and one_submit))
+    return draft, behind
+
+
+def _verify_stream(levers: frozenset, one_submit: bool) -> bool:
+    """Whether a verify the round submits at once goes to the GPU at its
+    marks as it is built (GMLX_SPEC_VERIFY_STREAM), for the drafter's round
+    ``levers`` and a verify in one submission or not."""
+    return one_submit and (_VERIFY_STREAM > 0 if _VERIFY_STREAM >= 0
+                           else "verify_stream" in levers)
 # With the commit and next draft submitted behind a verify (assumed or
 # counted accept) and the next round's verify going ahead of its row cut,
 # that verify is built while the GPU runs this one and submitted as soon as
@@ -395,6 +503,29 @@ _VERIFY_PREBUILT = env_int("GMLX_SPEC_VERIFY_PREBUILT", 0)
 # reads none. 1: the builds for counts other than the full accept. 2: every
 # build ahead.
 _PREBUILT_LATE_ROWS = env_int("GMLX_SPEC_PREBUILT_LATE_ROWS", 0)
+
+
+def _head_widths(raw: str | None) -> frozenset | None:
+    """GMLX_SPEC_VERIFY_HEAD_START's verify widths: "all" (the default,
+    unset or empty) for every width, a comma list for those, 0 or none for
+    none (None)."""
+    raw = (raw or "all").strip().lower() or "all"
+    if raw in ("0", "none", "off"):
+        return None
+    if raw == "all":
+        return frozenset(range(1, 65))
+    got = frozenset(int(v) for v in raw.replace(" ", "").split(",")
+                    if v.isdigit() and int(v) > 0)
+    return got or None
+
+
+# A verify built after its row cut (the round waited for the draft to read
+# the cut): while the host waits, the verify's input, top and first layer's
+# front are built at each of these widths on a target that offers it
+# (speculative_head_start), and the cut's own is taken up. Same bits. On
+# Hy4-flash served with its DFly2 drafter this took about 0.09 ms off a
+# round at every width (the first buffer goes out that much sooner).
+_HEAD_START = _head_widths(env_value("GMLX_SPEC_VERIFY_HEAD_START"))
 # Rounds by width and accepted count, for the counts to build ahead.
 _prebuilt_seen: dict = {}
 
@@ -1628,18 +1759,15 @@ def _owned_decode_rounds(
     # The drafts the last deferred cut kept (GMLX_SPEC_CUT_PREDICT).
     _last_cut = None
 
-    # One submission for the verify (GMLX_SPEC_VERIFY_ONE_SUBMIT): the graph
-    # carries its command buffer boundaries and one async_eval submits it.
-    _one_submit = _verify_submit.enabled(lm) and _ROUND_GATE <= 0
     # Round levers the drafter turns on where their switch is unset.
     _levers = getattr(drafter, "round_levers", frozenset())
     _ahead_lever = "ahead_draft" in _levers
-    _ahead = (_VERIFY_AHEAD if _VERIFY_AHEAD >= 0
-              else 2 if _ahead_lever else int(_one_submit))
+    _one_submit, _marks_set, _ahead = _verify_submit_settings(lm, drafter)
     _ahead_predict = (_AHEAD_PREDICT if _AHEAD_PREDICT >= 0
                       else int(_ahead_lever))
-    _verify_marks = ((lambda: _verify_submit.marks(lm)) if _one_submit
-                     else contextlib.nullcontext)
+    _verify_marks = ((lambda: _verify_submit.marks(lm, _marks_set))
+                     if _one_submit else contextlib.nullcontext)
+    _stream = _verify_stream(_levers, _one_submit)
 
     _reuse_rows = (getattr(lm, "reuse_verify_rows", None)
                    if _REUSE_ROWS else None)
@@ -1650,22 +1778,58 @@ def _owned_decode_rounds(
     if not callable(_hold_rows):
         _hold_rows = None
 
+    def _verify_input(drafts: mx.array, first: mx.array | None = None):
+        return mx.concatenate(
+            [mx.array([[b]], dtype=token_dtype) if first is None
+             else first, drafts], axis=1)
+
     def _build_verify(drafts: mx.array, first: mx.array | None = None,
-                      now: bool = False):
+                      now: bool = False,
+                      verify_input: mx.array | None = None):
         """``first`` is the round's bonus as a [1, 1] array not yet read.
         ``now``: the caller submits this verify at once and never drops it
-        unevaluated."""
+        unevaluated, so its marks may submit it as it is built
+        (GMLX_SPEC_VERIFY_STREAM). ``verify_input``: the input built with
+        its head start (``_head_starts``)."""
         with mx.stream(generation_stream), lora_rows.published([row_uid]), \
                 _verify_marks(), \
-                (_verify_submit.now() if now else contextlib.nullcontext()):
-            verify_input = mx.concatenate(
-                [mx.array([[b]], dtype=token_dtype) if first is None
-                 else first, drafts], axis=1)
+                (_verify_submit.now(stream=_stream) if now
+                 else contextlib.nullcontext()):
+            if verify_input is None:
+                verify_input = _verify_input(drafts, first)
             return _mtp_verify_target(
                 lm, verify_input, prompt_cache, sampler,
                 sample_target_tokens=(greedy and row_procs is None
                                       and not want_lp),
                 rope_deltas=rope_deltas)
+
+    _head_start = (getattr(lm, "speculative_head_start", None)
+                   if _HEAD_START is not None and _ONE_STREAM else None)
+    if not callable(_head_start):
+        _head_start = None
+
+    _drop_heads = (getattr(lm, "speculative_drop_head_starts", None)
+                   if _head_start is not None else None)
+    if not callable(_drop_heads):
+        _drop_heads = None
+
+    def _head_starts(drafts: mx.array) -> dict:
+        """By the drafts a cut may keep: those drafts and the verify input
+        with its head start built (GMLX_SPEC_VERIFY_HEAD_START), at each
+        listed width, while the host waits for the cut. The verify takes
+        up the cut's own; the target drops the rest at its next call, and
+        at the request's end (speculative_drop_head_starts)."""
+        out = {}
+        n_max = int(drafts.shape[1])
+        with mx.stream(generation_stream), lora_rows.published([row_uid]):
+            for n in range(n_max + 1):
+                if n + 1 not in _HEAD_START:
+                    continue
+                kept = drafts if n >= n_max else drafts[:, :n]
+                verify_input = _verify_input(kept)
+                if _head_start(verify_input, prompt_cache):
+                    out[n] = (kept, verify_input)
+        return out
 
     def _finish_round(delivered: int, width: int | None = None) -> None:
         """Close the final round at ``delivered`` tokens so the target KV and
@@ -1740,11 +1904,13 @@ def _owned_decode_rounds(
                  and callable(getattr(drafter, "pending_row_cut_array", None)))
     _cut_predict = (_CUT_PREDICT > 0 if _CUT_PREDICT >= 0
                     else "cut_predict" in _levers)
-    if (_DRAFT_ONE_BUFFER > 0 if _DRAFT_ONE_BUFFER >= 0
-            else "draft_one_buffer" in _levers):
+    _draft_one, _behind_one = _draft_submits(_levers, _one_submit)
+    if _draft_one:
         from gmlx.serve.cb_phase import one_buffer as _draft_submit
     else:
         _draft_submit = contextlib.nullcontext
+    _behind_submit = _draft_submit if _behind_one else contextlib.nullcontext
+    _behind_capped = not _behind_one
     _ahead_draft = ((_AHEAD_DRAFT > 0 if _AHEAD_DRAFT >= 0 else _ahead_lever)
                     and _ahead_ok and _ahead >= 2 and _ahead_predict > 0
                     and getattr(drafter, "draft_rows_cost", False))
@@ -1824,8 +1990,11 @@ def _owned_decode_rounds(
         _pre_parts.clear()
     _prev_end = time.perf_counter()
     # The last prefill chunk's clear, when it was left for the GPU's next
-    # work, runs at the first round's end.
-    _last_clear = emitted - 256 if deferred_clear.pending() else emitted
+    # work, runs at the first round's end (in the second round with
+    # GMLX_SPEC_CLEAR_IN_FLIGHT).
+    _last_clear = (emitted - _CLEAR_TOKENS if deferred_clear.pending()
+                   else emitted)
+    _clear_held = None
     _mem_seen = [0, 0]
     forced_queue: list[int] = []
     try:
@@ -1849,6 +2018,8 @@ def _owned_decode_rounds(
             keep_late = None
             # The keep count of a GPU row cut (_gpu_cut).
             row_keep = None
+            # The cut's verify input built with its head start.
+            head_input = None
             if forced is not None:
                 # ^T forced close: commit the known close ids as a fully
                 # accepted round (the drafts ARE the forced ids, the bonus is
@@ -1982,11 +2153,22 @@ def _owned_decode_rounds(
                         cut_snap = _cache_snapshot(prompt_cache)
                     if cut_snap is None:
                         draft_src = draft_tokens
+                        heads = (_head_starts(draft_tokens)
+                                 if _head_start is not None
+                                 and row_keep is None else None)
                         n_cut = drafter.pending_row_cut()
                         _cut_whole = n_cut >= bs - 1
                         _last_cut = n_cut
                         drafter.apply_row_cut(n_cut)
-                        draft_tokens = _cut_drafts(draft_tokens, n_cut)
+                        held_head = heads.get(min(n_cut, bs - 1)) \
+                            if heads else None
+                        if held_head is not None:
+                            draft_tokens, head_input = held_head
+                            if draft_tokens is not draft_src:
+                                mx.async_eval(draft_tokens)
+                        else:
+                            draft_tokens = _cut_drafts(draft_tokens, n_cut)
+                        heads = held_head = None
                         bs = n_cut + 1
                     else:
                         # The verify is built at the predicted width below.
@@ -2015,7 +2197,9 @@ def _owned_decode_rounds(
                     else:
                         verify = _build_verify(
                             draft_tokens,
-                            now=cut_snap is None and snap is None)
+                            now=cut_snap is None and snap is None,
+                            verify_input=head_input)
+                        head_input = None
                     if cut_snap is not None:
                         n_cut = drafter.pending_row_cut()     # waits for the draft
                         _cut_whole = n_cut >= bs - 1
@@ -2142,8 +2326,6 @@ def _owned_decode_rounds(
                         _span("cm")
                         with mx.stream(generation_stream):
                             nxt_hidden = verify.hidden[:, bs - 1:bs, :]
-                            if _has_draft_hidden:
-                                nxt_hidden = _draft_hidden_fn(nxt_hidden)
                             if counted:
                                 if stoch:
                                     ok = w_graph[0]
@@ -2156,12 +2338,42 @@ def _owned_decode_rounds(
                                 n_ok = mx.cumprod(ok.astype(mx.int32)).sum()
                                 w_bonus = mx.take(nxt, n_ok)
                                 counted = ((bs - 1) - n_ok, bs - 1)
+                                # The row the bonus was drawn from, for a
+                                # drafter that reads the target's hidden.
+                                nxt_hidden = mx.take(verify.hidden,
+                                                     n_ok.reshape(1), axis=1)
+                            if _has_draft_hidden:
+                                nxt_hidden = _draft_hidden_fn(nxt_hidden)
                         if nbs > 1 and (counted or _ASSUME_ACCEPT):
-                            pre = _draft_block(
-                                w_bonus, nxt_hidden, None, nbs, draft_sampler,
-                                token_dtype, **draft_kwargs, **_cut_kwargs,
-                                lazy_bonus=True,
-                                **({"counted": counted} if counted else {}))
+                            probe = {}
+                            if counted and _ahead_draft:
+                                if keep_late is not None:
+                                    # This round's cut, which the plain
+                                    # order reads before its next draft.
+                                    # Its block ran ahead of the verify:
+                                    # no wait on the verify.
+                                    pred_cut[0] = max(1, int(keep_late.item()))
+                                if pred_cut[0] is not None:
+                                    # As the plain order drafts: the rows
+                                    # the verify ahead of the cut is
+                                    # expected to run, scored one past.
+                                    nbs = _ahead_rows(nbs - 1) + 1
+                                    probe = {"probe_next": True}
+                            if _clear_held is not None and _behind_capped:
+                                # The clear the last round booked, while the
+                                # GPU runs the verify: the block's submit
+                                # below waits for it in MLX's hold.
+                                _run_held_clear(_clear_held)
+                                _clear_held = None
+                                _span("cl")
+                            with _behind_submit():
+                                pre = _draft_block(
+                                    w_bonus, nxt_hidden, None, nbs,
+                                    draft_sampler, token_dtype,
+                                    **draft_kwargs, **_cut_kwargs,
+                                    lazy_bonus=True, **probe,
+                                    **({"counted": counted} if counted
+                                       else {}))
                             _span("dr")
                     built = None
                     if (_VERIFY_PREBUILT and pre is not None and _ahead_ok
@@ -2207,6 +2419,12 @@ def _owned_decode_rounds(
                                 # for the next one.
                                 _cache_restore(base)
                                 base = _cache_snapshot(prompt_cache)
+                    if _clear_held is not None:
+                        # The clear the last round booked, while the GPU runs
+                        # what this round submitted.
+                        _run_held_clear(_clear_held)
+                        _clear_held = None
+                        _span("cl")
                     mx.eval(*w_graph)                         # the one sync
                     _span("sy")
                     if _round_check is not None:
@@ -2375,8 +2593,10 @@ def _owned_decode_rounds(
                 pre_draft, hidden = assumed[2], assumed[3]
                 b = new_tokens[-1]
                 kv_offset += accepted + 1
-                if emitted + n_new - _last_clear >= 256 and not _KEEP_BUFFERS:
-                    deferred_clear.clear_now()
+                due = (emitted + n_new - _last_clear >= _CLEAR_TOKENS
+                       and not _KEEP_BUFFERS)
+                _clear_held = _book_clear(_clear_held, due)
+                if due:
                     _last_clear = emitted + n_new
             elif (_early_ok and forced is None and not gated and not copied
                     and thinking_hook is None
@@ -2399,8 +2619,10 @@ def _owned_decode_rounds(
                                          accepted, bs)
                     b = new_tokens[-1]
                     kv_offset += accepted + 1
-                    if emitted + n_new - _last_clear >= 256 and not _KEEP_BUFFERS:
-                        deferred_clear.clear_now()
+                    due = (emitted + n_new - _last_clear >= _CLEAR_TOKENS
+                           and not _KEEP_BUFFERS)
+                    _clear_held = _book_clear(_clear_held, due)
+                    if due:
                         _last_clear = emitted + n_new
                     left = max_tokens - (emitted + n_new) + 1
                     nbs = (min(block_total, left) if _prefer_fixed_bs
@@ -2578,8 +2800,9 @@ def _owned_decode_rounds(
                                       kv_valid_len=kv_offset)
             else:
                 kv_offset += accepted + 1
-            if emitted - _last_clear >= 256 and not _KEEP_BUFFERS:
-                deferred_clear.clear_now()
+            due = emitted - _last_clear >= _CLEAR_TOKENS and not _KEEP_BUFFERS
+            _clear_held = _book_clear(_clear_held, due)
+            if due:
                 _last_clear = emitted
             _round_log((_t1 - _t0) * 1e3, (_t2 - _t1) * 1e3,
                        (time.perf_counter() - _t2) * 1e3, accepted, bs,
@@ -2591,7 +2814,12 @@ def _owned_decode_rounds(
             _prev_end = time.perf_counter()
 
     finally:
+        if _clear_held is not None:
+            # Booked in the last round: no round came to run it.
+            _run_held_clear(_clear_held)
         _drop_prebuilt()
+        if _drop_heads is not None:
+            _drop_heads()
         if _accept_ahead is not None:
             _ahead_drop()
         _walk_report()
@@ -3033,8 +3261,9 @@ def _ckpt_post_prefill(model, prompt_cache: list, retire_ctx: dict) -> None:
     recurrent-state sidecar) lands on the gap before the second token, the
     same place the drafter prefill already sits. This is the key a
     continuation turn hits when no retirement happened. A rotating layer
-    below its window stores the block-grid prefix (grid_truncate), since
-    the retirement store cannot snapshot the buffered rotating caches the
+    below its window stores the block-grid prefix (grid_truncate), or
+    with recurrent state the whole prompt with a rot tail, since the
+    retirement store cannot snapshot the buffered rotating caches the
     rounds leave behind. Best-effort; never raises.
     """
     try:
@@ -3291,14 +3520,26 @@ def step_end_queue() -> list | None:
     return getattr(_step_end, "jobs", None)
 
 
-def run_step_end() -> None:
-    """Run the jobs the current serve step queued. Never raises."""
+def run_step_end(yielded: bool = False) -> None:
+    """Run the jobs the current serve step queued. ``yielded``: the step
+    already slept for a first token it queued (GMLX_SERVE_FIRST_YIELD_US),
+    so a job need not yield again (step_end_yielded). Never raises."""
     jobs, _step_end.jobs = getattr(_step_end, "jobs", None), None
-    for job in jobs or ():
-        try:
-            job()
-        except Exception:  # noqa: BLE001
-            _log.exception("step end job failed")
+    _step_end.yielded = yielded
+    try:
+        for job in jobs or ():
+            try:
+                job()
+            except Exception:  # noqa: BLE001
+                _log.exception("step end job failed")
+    finally:
+        _step_end.yielded = False
+
+
+def step_end_yielded() -> bool:
+    """True inside run_step_end when the step already yielded the GIL to
+    the thread that sends its responses."""
+    return getattr(_step_end, "yielded", False)
 
 # GMLX_SPEC_STORE_WHEN_IDLE (on; 0 off), with GMLX_SPEC_RETIRE_AFTER_FINAL on:
 # the store of a request's retire is held, so a request that arrives
@@ -4666,6 +4907,21 @@ def _owned_decode_rounds_batch(
         thinking_hook = None
         forced_queue.clear()
 
+    _one_row_fn = getattr(lm, "one_row_cache", None)
+
+    def _one_row_relayout() -> None:
+        """A target whose batch step takes one token a row (Hy4, Hy4-flash)
+        re-lays a batch drained to one row as the caches of one sequence
+        before it arms: the verify reads several tokens, and DFly2 reads
+        the keys by position. The window layers then take the spec path's
+        buffered ring, as after a prefill."""
+        if not callable(_one_row_fn) or len(active_idx) != 1:
+            return
+        _one_row_fn(prompt_cache)
+        _buffer_mtp_target_cache(prompt_cache, drafter, draft_block_size)
+        for c in prompt_cache:
+            _eval_cache(c)
+
     def _resume_ready() -> bool:
         """A gated batch back under the cap may re-arm and speculate again."""
         if not cap or len(active_idx) > cap:
@@ -4897,6 +5153,7 @@ def _owned_decode_rounds_batch(
             if _gated_pending is None:
                 gated = False
                 need_arm = True
+                _one_row_relayout()
                 _log_width_cap_once(
                     f"resume: B={len(active_idx)} <= cap={cap}; "
                     f"re-arming drafter")

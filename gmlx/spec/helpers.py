@@ -20,7 +20,12 @@ from collections.abc import Callable
 import mlx.core as mx
 import mlx.nn as nn
 
-from gmlx.cache.kv_cache import BufferedRotatingKVCache, CacheList, RotatingKVCache
+from gmlx.cache.kv_cache import (
+    BatchRotatingKVCache,
+    BufferedRotatingKVCache,
+    CacheList,
+    RotatingKVCache,
+)
 from .drafter_protocol import default_block_size, native_block_size
 
 _log = logging.getLogger(__name__)
@@ -284,6 +289,12 @@ def _buffer_mtp_target_cache(
         if isinstance(entry, CacheList):
             entry.caches = tuple(buffer_entry(child) for child in entry.caches)
             return entry
+        if (isinstance(entry, BatchRotatingKVCache) and entry.keys is not None
+                and int(entry.keys.shape[0]) == 1):
+            # A warm batch of one row from the stock admission (an exact
+            # hit merged into batch caches): the row's own sliding cache,
+            # which buffers below and rolls back.
+            entry = entry.extract(0)
         if isinstance(entry, BufferedRotatingKVCache):
             entry.buffer_size = max(entry.buffer_size, buffer_size)
         elif (

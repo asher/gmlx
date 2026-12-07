@@ -156,3 +156,48 @@ def test_the_env_flag_returns_the_ops_path(monkeypatch):
     q, k, w, mask = _inputs(64, 4160, 4096)
     monkeypatch.setenv("GMLX_HY4_IDX_KERNEL", "0")
     assert idx_kernels.select(q, k, w, TOPK, 4096, mask) is None
+
+
+@pytest.mark.parametrize("length,keys,pad", [
+    (1, 4163, 100),     # decode
+    (4, 4163, 9),       # a verify block
+    (100, 4196, 100),   # a prompt's tail chunk, off the tile
+    (2300, 2300, 150),  # a first chunk: the short row's first queries pad
+])
+def test_a_left_padded_batch_selects_what_each_row_selects_alone(
+        length, keys, pad):
+    # A decode batch hands the indexer each row's offset as an array, which
+    # the kernels took as a C++ int and refused with a TypeError. Row 1
+    # holds ``pad`` left-padding keys.
+    _route_or_skip()
+    mx.random.seed(5)
+    q = (mx.random.normal((2, H, length, HD)) * 0.5).astype(mx.bfloat16)
+    k = (mx.random.normal((2, 1, keys, HD)) * 0.5).astype(mx.bfloat16)
+    w = (mx.random.normal((2, length, H)) * 0.5).astype(mx.float32)
+    pads = [0, pad]
+    first = keys - length  # the buffer column of the first query
+    cols = mx.arange(keys)[None, :]
+    qcol = (first + mx.arange(length))[:, None]
+    mask = mx.stack([(cols >= p) & (cols <= qcol) for p in pads])[:, None]
+    offset = mx.array([keys - length, keys - length - pad])
+    sel = idx_kernels.select(q, k, w, TOPK, offset, mask)
+    assert sel is not None
+    batch = np.array(sel).astype(np.int64)[:, 0]
+    for b, p in enumerate(pads):
+        skip = max(0, p - first)  # queries that are padding themselves
+        row_q, row_w = q[b:b + 1, :, skip:], w[b:b + 1, skip:]
+        row_k = k[b:b + 1, :, p:]
+        n, s = length - skip, keys - p
+        row_off = s - n
+        row_mask = None
+        if n > 1:
+            row_mask = mx.arange(s)[None, :] <= mx.arange(row_off, s)[:, None]
+        alone = idx_kernels.select(row_q, row_k, row_w, TOPK, row_off,
+                                   row_mask)
+        assert alone is not None
+        alone = np.array(alone).astype(np.int64)[0, 0]
+        for m in range(0, n, max(1, n // 8)):
+            last = row_off + m
+            got = {int(i) - p for i in batch[b, skip + m] if p <= i <= p + last}
+            want = {int(i) for i in alone[m] if i <= last}
+            assert len(got & want) / min(last + 1, TOPK) > 0.99, (b, m)

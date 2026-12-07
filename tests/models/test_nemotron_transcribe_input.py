@@ -12,6 +12,7 @@ from pathlib import Path
 
 import numpy as np
 import pytest
+from helpers import generation_streams_on_cpu
 
 import mlx.core as mx
 
@@ -166,7 +167,9 @@ def test_processor_needs_the_model_filterbank():
 # The container
 
 @pytest.fixture()
-def _cpu():
+def _cpu(monkeypatch):
+    # The generators' streams too, which their modules made on the GPU.
+    generation_streams_on_cpu(monkeypatch)
     with mx.stream(mx.cpu):
         prev = mx.default_device()
         mx.set_default_device(mx.cpu)

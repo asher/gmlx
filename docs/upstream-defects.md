@@ -370,3 +370,98 @@ python -c "import torch.distributed.elastic.multiprocessing"
   any command runs.
 - Test: `test_a_command_prints_no_torch_redirect_note` in `tests/commands/test_cli_quiet.py`
   runs a command in a child process where torch is installed and reads its output.
+
+## A thread that ran `mx.compile` crashes the exit when it ends after finalization
+
+- Dependency: mlx 0.32.3 with Python 3.12, macOS. Seen on the serve path only.
+- Affected: a daemon thread that ran a function from `mx.compile` and is still alive when the
+  interpreter finalizes. The serve's generation worker is one: it compiles through the model
+  code and then waits for requests with a timeout.
+- What goes wrong: MLX keeps one compile cache per thread, whose entries hold Python objects,
+  and empties it under the GIL as the thread ends. A daemon thread that wakes after
+  `Py_FinalizeEx` has returned exits inside its next take of the GIL; the thread's own exit
+  then destroys the cache, whose entry asks for the GIL through `PyGILState_Ensure`, and that
+  builds a thread state on an interpreter that is gone. The process dies with SIGSEGV (exit
+  code -11) after a clean shutdown, once its last log line is written. Nothing is lost, but a
+  supervisor reads the exit as a crash.
+- When it shows: only while the process's own teardown after the interpreter (library
+  destructors, the release of a large model's memory) lasts longer than the thread's wait, so
+  in a large server and not in a small script: 30 runs of a small script with such a thread
+  exited cleanly. Servers of Hy4-flash with its DFly2 drafter on an M5 Ultra ended this way on
+  about one shutdown in three. The crash report reads, from the faulting thread up:
+  `new_threadstate`, `PyGILState_Ensure`, `CompileCache::CacheEntry::~CacheEntry`, the
+  thread-local cleanup of `_pthread_exit`, `PyThread_exit_thread`, `take_gil`, a timed lock
+  acquire.
+
+Smallest repro (libc's `pause`, registered with the C `atexit`, holds the process open after
+the interpreter has finalized, so the thread wakes there):
+
+```python
+import ctypes
+import queue
+import signal
+import threading
+
+import mlx.core as mx
+
+mx.set_default_device(mx.cpu)
+
+
+def run(jobs, ready):
+    double = mx.compile(lambda x: x * 2 + 1)
+    mx.eval(double(mx.ones(4)))
+    ready.set()
+    while True:
+        try:
+            if jobs.get(timeout=0.5) is None:
+                return
+        except queue.Empty:
+            pass
+
+
+jobs, ready = queue.Queue(), threading.Event()
+threading.Thread(target=run, args=(jobs, ready), daemon=True).start()
+ready.wait(10)
+libc = ctypes.CDLL(None)
+libc.atexit(ctypes.cast(libc.pause, ctypes.c_void_p))
+signal.alarm(2)  # ends with SIGSEGV, where a clean exit ends with SIGALRM
+```
+
+It ended with SIGSEGV on 3 runs of 3 with the stack above. With the worker stopped and its
+thread joined from an `atexit` hook (`stop_at_exit`) it ended with SIGALRM on 3 of 3. A 1 ms
+poll never crashes, since the thread then wakes before the GIL state is torn down.
+
+- Related: `tests/test_mlx_exit.py` runs, with no guard, the exits mlx 0.32.2 fixed (a
+  compiled wrapper alive at exit, worker threads that end before it); this one is a thread
+  that ends after the finalization, which those children do not reach.
+- Guard: `stop_at_exit` in `gmlx/serve/exit_join.py` calls registered stop methods from an
+  `atexit` hook, which runs before the interpreter finalizes. `ResponseGenerator` in
+  `gmlx/_vendor/mlx_vlm/server/generation.py` registers its `stop_and_join`, so its worker
+  returns and its thread is joined, and the cache is emptied, while Python still runs. The
+  serve's SIGTERM handler (`exit_on_sigterm`) takes `gmlx serve stop` through atexit too. A
+  join waits up to 10 s, and the joins take at most 12 s of serve stop's 15 s; a worker not
+  joined is logged by name and the exit goes on, and a second Ctrl-C during a join leaves the
+  hook, and the exit goes on. A load does not stop, so when the serve ends with a worker
+  still loading in the background (a preload or a keep-warm load), `end_if_loading` stops the
+  ready workers, runs the hooks registered with `at_exit` (the assistant's queued memory
+  writes first, then a streamed model's page cache release) and ends the process with
+  `os._exit` within 14 s, ahead of Python's wait for queued thread pool work and of the
+  finalization. That end comes after uvicorn's graceful shutdown, which waits, as before, for
+  every open request, one waiting on an on-demand load or a long stream included, until serve
+  stop's SIGKILL at 15 s. Any other exit that leaves a worker running ends from the last
+  atexit hook, registered when `exit_join` is imported, with the serve's exit status.
+- Test: `tests/serve/test_exit_join.py` starts a generation worker that runs a compiled
+  function and waits for requests, and holds that the exit hook stops and joins it
+  (`test_the_generation_worker_is_stopped_and_joined_at_exit`), that a stuck worker is logged
+  by name and a Ctrl-C during the join ends it, that the joins end at their total and name
+  each worker left (`test_the_exit_joins_end_at_their_total_and_name_each_worker_left`), that
+  a ready worker stops before the hooks its load registered
+  (`test_a_ready_worker_stops_before_the_hooks_its_load_registered`), that a SIGTERM stop
+  exits through atexit (`test_a_sigterm_stop_exits_through_atexit`), that a SIGTERM during a
+  background load stops the ready worker, runs the `at_exit` hooks in order and ends with 143
+  before a thread pool's queued work drains
+  (`test_a_sigterm_during_a_load_ends_before_queued_work_drains`), that an error that ends the
+  serve during a load is logged with its traceback
+  (`test_an_error_that_ends_the_serve_during_a_load_is_logged`), and that an exit leaving a
+  worker running ends from the last hook with the serve's status
+  (`test_an_exit_that_leaves_a_worker_running_ends_before_finalizing`).

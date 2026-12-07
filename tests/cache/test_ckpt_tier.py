@@ -324,18 +324,27 @@ def test_swa_store_lookup_roundtrip(p):
     assert_swa_warm_matches(warm, cache, p)
 
 
-def test_swa_store_declines_off_grid_below_window():
-    """Below the wrap there is no rot tail mechanism: an off-grid store
-    would need a partial window block. Beyond it (see the roundtrip
-    params) off-grid p stores. Without grid_truncate the store declines
-    whole."""
-    from gmlx.cache.snapshot import _ckpt_stats
+@pytest.mark.parametrize("p", [10, 20, 31])
+def test_swa_store_rot_tail_below_window(p):
+    """Below the wrap an off-grid p stores whole: the window chain takes
+    the whole blocks and the record the rows past them (a rot tail). At
+    p=10 there is no whole block, and the tail is the window."""
+    import gmlx.cache.snapshot as cs
     man = APCManager(num_blocks=64, block_size=16)
-    p = 20                                    # < W=32 and 20 % 16 != 0
-    cache = make_swa_cache(p)
-    assert not ckpt_store(man, list(range(300, 300 + p)), cache)
+    cache = make_swa_cache(p, seed=p)
+    ids = list(range(300, 300 + p))
+    assert ckpt_store(man, ids, cache, extra_hash=9) == p
+    assert cs._ckpt_stats(man)["ckpt_declines"] == {}
+    rec, = cs._ckpt_records(man).values()
+    assert len(rec.bounded_blocks) == p // 16
+    assert [int(t.offset) for t in rec.rot_tails] == [p % 16] * 3
+    warm, got = ckpt_lookup(man, ids + [1, 2], extra_hash=9)
+    assert got == p
+    assert_swa_warm_matches(warm, cache, p)
+    for rec in list(cs._ckpt_records(man).values()):
+        cs._release_record(man, rec)
+    cs._ckpt_records(man).clear()
     assert all(b.ref_cnt == 0 for b in man.pool)
-    assert _ckpt_stats(man)["ckpt_declines"] == {"grid": 1}
 
 
 def assert_grid_warm_matches(warm, orig, p):
@@ -378,32 +387,164 @@ def test_grid_truncate_store_lookup_roundtrip():
     assert_grid_warm_matches(warm, cache, 16)
 
 
-def test_grid_truncate_sub_block_declines():
-    """b_full < 2: nothing block-aligned to keep, decline as before."""
+def test_grid_truncate_sub_block_stores_a_rot_tail():
+    """b_full < 2: no block-aligned prefix to keep, so the store keeps the
+    whole p as a rot tail rather than declining."""
     from gmlx.cache.snapshot import _ckpt_stats
     man = APCManager(num_blocks=64, block_size=16)
     p = 10                                    # b_full = 0
     cache = make_swa_cache(p, seed=5)
-    assert ckpt_store(man, list(range(300, 300 + p)), cache,
-                      extra_hash=2, grid_truncate=True) == 0
-    assert _ckpt_stats(man)["ckpt_declines"] == {"grid": 1}
+    ids = list(range(300, 300 + p))
+    assert ckpt_store(man, ids, cache, extra_hash=2,
+                      grid_truncate=True) == p
+    st = _ckpt_stats(man)
+    assert st["ckpt_declines"] == {} and st["ckpt_grid_truncate"] == 0
+    warm, got = ckpt_lookup(man, ids + [1], extra_hash=2)
+    assert got == p
+    assert_swa_warm_matches(warm, cache, p)
 
 
-def test_grid_truncate_recurrent_layout_declines():
-    """State cannot rewind: an arr layer in the layout keeps the
-    decline even with grid_truncate."""
-    from gmlx.cache.snapshot import _ckpt_stats
+INK_LAYOUT = ("kv", "rot", "arr", "rot", "arr", "kv", "rot", "arr")
+
+
+def make_ink_cache(p, window, seed=0):
+    """Inkling-like hybrid (full attention, sliding window, gated delta),
+    prefilled in one chunk to p - 1 and then one decode token, so the
+    rotating buffers sit in their padded in-place growth regime."""
+    caches = []
+    for i, kind in enumerate(INK_LAYOUT):
+        mx.random.seed(seed * 1000 + i)
+        k = mx.random.normal((1, H, p, D))
+        v = mx.random.normal((1, H, p, D))
+        if kind == "kv":
+            c = KVCache()
+            c.update_and_fetch(k[..., :p - 1, :], v[..., :p - 1, :])
+            c.update_and_fetch(k[..., p - 1:, :], v[..., p - 1:, :])
+        elif kind == "rot":
+            c = RotatingKVCache(max_size=window)
+            c.update_and_fetch(k[..., :p - 1, :], v[..., :p - 1, :])
+            c.update_and_fetch(k[..., p - 1:, :], v[..., p - 1:, :])
+        else:
+            c = ArraysCache(size=2)
+            c.cache = [mx.random.normal((1, 3, D)),
+                       mx.random.normal((1, H, D, D))]
+        caches.append(c)
+    mx.eval([c.state for c in caches])
+    return caches
+
+
+def _assert_continues_alike(warm, live, seed):
+    """A restored rotating layer answers the next decode token and the
+    next chunk as the live one does, bit for bit."""
+    for w, o in zip(warm, live):
+        if not isinstance(o, RotatingKVCache):
+            continue
+        for n in (1, 5):
+            mx.random.seed(seed + n)
+            k = mx.random.normal((1, H, n, D))
+            v = mx.random.normal((1, H, n, D))
+            kw, vw = w.update_and_fetch(k, v)
+            ko, vo = o.update_and_fetch(k, v)
+            assert mx.array_equal(kw, ko).item()
+            assert mx.array_equal(vw, vo).item()
+            assert int(w.offset) == int(o.offset)
+
+
+@pytest.mark.parametrize("p,window", [(20, 32), (200, 1024), (10, 64)])
+@pytest.mark.parametrize("grid_truncate", [False, True])
+def test_rot_tail_with_recurrent_state_round_trips(p, window, grid_truncate):
+    """An off-grid p below the window on a layout with recurrent state
+    (which cannot rewind, so grid_truncate cannot apply) stores at p with
+    a rot tail and restores every layer bit-equal to the live cache: KV
+    to p, the rotating canonical window, the recurrent states. The record
+    prices the rot tail, and the lookup adopts the record at its
+    off-grid p."""
+    import gmlx.cache.snapshot as cs
     man = APCManager(num_blocks=64, block_size=16)
-    p = 20
-    cache = make_swa_cache(p, seed=5)
-    arr = ArraysCache(size=2)
-    arr.cache = [mx.random.normal((1, 3, D)),
-                 mx.random.normal((1, H, D, D))]
-    cache.append(arr)
-    assert ckpt_store(man, list(range(300, 300 + p)), cache,
-                      extra_hash=2, grid_truncate=True) == 0
-    assert _ckpt_stats(man)["ckpt_declines"] == {"grid": 1}
+    cache = make_ink_cache(p, window, seed=p)
+    ids = list(range(300, 300 + p))
+    assert ckpt_store(man, ids, cache, extra_hash=3,
+                      grid_truncate=grid_truncate) == p
+    st = cs._ckpt_stats(man)
+    assert st["ckpt_declines"] == {} and st["ckpt_grid_truncate"] == 0
+    rec, = cs._ckpt_records(man).values()
+    b_full = p // 16 * 16
+    assert rec.p == p and rec.b_full == b_full
+    assert len(rec.bounded_blocks) == b_full // 16
+    assert len(rec.rot_tails) == INK_LAYOUT.count("rot")
+    for t in rec.rot_tails:
+        assert int(t.offset) == p - b_full
+    tail_bytes = sum(int(a.nbytes) for t in rec.rot_tails
+                     for a in (t.keys, t.values))
+    assert tail_bytes > 0
+    assert rec.nbytes == (cs._caches_nbytes(rec.states)
+                          + cs._caches_nbytes(rec.tails) + tail_bytes)
+    assert cs.ckpt_peek(man, ids + [1], extra_hash=3) == p
+    warm, got = ckpt_lookup(man, ids + [1, 2], extra_hash=3)
+    assert got == p
+    assert len(warm) == len(cache)
+    for w, o in zip(warm, cache):
+        if isinstance(o, RotatingKVCache):
+            assert isinstance(w, RotatingKVCache)
+            assert cs.rotating_invariant(w) == (True, True)
+            ko, vo, mo = cs.rotating_canonical_window(o)
+            kw, vw, mw = cs.rotating_canonical_window(w)
+            assert mo == mw == (0, window, p, p)
+            assert mx.array_equal(ko, kw).item()
+            assert mx.array_equal(vo, vw).item()
+        elif isinstance(o, KVCache):
+            assert int(w.offset) == p
+            assert mx.array_equal(w.keys[..., :p, :],
+                                  o.keys[..., :p, :]).item()
+            assert mx.array_equal(w.values[..., :p, :],
+                                  o.values[..., :p, :]).item()
+        else:
+            for a, b in zip(o.cache, w.cache):
+                assert mx.array_equal(a, b).item()
+    _assert_continues_alike(warm, cache, seed=p)
+    # A second lookup restores from the record again: the first warm
+    # cache's writes never reach the record's tail.
+    warm2, got2 = ckpt_lookup(man, ids + [1, 2], extra_hash=3)
+    assert got2 == p
+    _assert_continues_alike(warm2, make_ink_cache(p, window, seed=p),
+                            seed=p)
+    for rec in list(cs._ckpt_records(man).values()):
+        cs._release_record(man, rec)
+    cs._ckpt_records(man).clear()
     assert all(b.ref_cnt == 0 for b in man.pool)
+
+
+def test_rot_tail_record_stays_memory_only(tmp_path):
+    """No skeleton and no window chain on disk for a rot tail record, nor
+    for a replay with one that stands in as the prompt's boundary: the
+    disk lookup has no rot tail to restore. A manager on the same disk
+    after a restart misses."""
+    import gmlx.cache.snapshot as cs
+    disk = DiskBlockStore(root=tmp_path, namespace="m")
+    man = APCManager(num_blocks=64, block_size=16, disk=disk)
+    p = 40
+    cache = make_ink_cache(p, 64, seed=8)
+    ids = list(range(300, 300 + p + 1))
+    assert ckpt_store(man, ids[:p], cache, extra_hash=0, kind="replay",
+                      skeleton_disk=True) == p
+    assert cs.ckpt_replay_stands_in(man, ids, cache, extra_hash=0)
+    rec, = cs._ckpt_records(man).values()
+    assert rec.kind != "replay" and rec.rot_tails
+    other = make_ink_cache(p, 64, seed=9)
+    other_ids = list(range(500, 500 + p))
+    assert ckpt_store(man, other_ids, other, extra_hash=0,
+                      skeleton_disk=True) == p
+    drain_disk(disk)
+    assert cs.ckpt_stats_snapshot(man)["ckpt_skeleton_writes"] == 0
+    disk.close()
+    disk2 = DiskBlockStore(root=tmp_path, namespace="m")
+    man2 = APCManager(num_blocks=64, block_size=16, disk=disk2)
+    try:
+        for q in (ids, other_ids + [1]):
+            warm, got = ckpt_lookup(man2, q, extra_hash=0)
+            assert warm is None and got == 0
+    finally:
+        disk2.close()
 
 
 def test_grid_truncate_beyond_window_stores_full():

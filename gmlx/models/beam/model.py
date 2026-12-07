@@ -45,6 +45,7 @@ from gmlx.load.dtypes import (
     fp32_norms,
     wider_float,
 )
+from gmlx.models.f32_router import router_logits
 from gmlx.models.muse_glimmer.model import scale_and_softcap
 
 
@@ -157,8 +158,7 @@ class BeamGate(nn.Module):
             (args.num_experts,), dtype=mx.float32)
 
     def _scores(self, x: mx.array) -> mx.array:
-        return mx.sigmoid(
-            x.astype(mx.float32) @ self.weight.T.astype(mx.float32))
+        return mx.sigmoid(router_logits(x, self.weight, self.training))
 
     def __call__(self, x: mx.array):
         scores = self._scores(x)

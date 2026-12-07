@@ -227,22 +227,23 @@ def ceiling_for(ram_bytes: float, ws_bytes: float) -> float:
 
 
 def weight_verdict(total_bytes: int, table_bytes: int, budget: int | None,
-                   ram_bytes: int, *,
-                   deferred_bytes: int | None = None) -> str | None:
+                   ram_bytes: int, *, deferred_bytes: int | None = None,
+                   arch: str | None = None) -> str | None:
     """The fit of a model's weights alone on a box: ``tables_from_file``
     when the rest fits ``budget`` without the tables a load reads from
     the file, ``resident`` when the whole file is under it and not over
     by its share of RAM, else None (the streaming verdicts need the room
     math). ``deferred_bytes`` is what a load reads from the file when the
     caller priced it, as ``box_plan`` does; without it, the tables alone,
-    when the load fits without them. The catalog's rung state and
+    when the load fits without them, by ``arch``'s rule
+    (``table_stream.tables_bring_under``). The catalog's rung state and
     ``box_plan`` read this one rule."""
     from gmlx.serve.capacity import classify_weight_share
     from gmlx.stream.table_stream import tables_bring_under
 
     if deferred_bytes is None:
         deferred_bytes = (table_bytes if tables_bring_under(
-            total_bytes, table_bytes, budget) else 0)
+            total_bytes, table_bytes, budget, arch=arch) else 0)
     if deferred_bytes and total_bytes - deferred_bytes <= budget:
         return VERDICT_TABLES
     if (classify_weight_share(total_bytes, ram_bytes) != "over"
@@ -256,19 +257,29 @@ def _deferred(model: ModelPlan, budget: int,
     """The table bytes a load of ``model`` without a stream flag reads
     from the file: ``capacity.deferred_table_bytes`` from the header,
     with the box's buffer ceiling. All of them when it fits ``budget``
-    without them, on any arch that declares tables; on an arch that
-    reads them ahead, also those no array can hold."""
+    without them, on any arch that declares tables (on one that holds
+    them when they fit, or under ``tables: memory``, only when the whole
+    is over); on an arch that reads them ahead, also those no array can
+    hold, less the F8_E4M3 ones a load that fits holds as their bytes."""
     from gmlx.stream.table_pread import no_array_holds
-    from gmlx.stream.table_stream import tables_bring_under, tables_read_ahead
+    from gmlx.stream.table_stream import (holds_tables, tables_read_ahead,
+                                          unflagged_tables_stream)
 
     if not model.table_bytes:
         return 0
-    if tables_bring_under(model.total_bytes, model.table_bytes, budget):
+    # The loader's rule (GMLX_STREAM_PLE=1 or tables: disk reads them all
+    # from the file), with no check before a load to latch it.
+    if unflagged_tables_stream(None, model.total_bytes, model.table_bytes,
+                               budget, arch=model.arch):
         return model.table_bytes
     if not tables_read_ahead(model.arch):
         return 0
+    held = holds_tables(model.arch) and model.total_bytes <= budget
     return sum(n for n, kind in model.tables
-               if no_array_holds(n, kind, max_buffer_bytes))
+               if no_array_holds(n, kind, max_buffer_bytes)
+               and not (held and kind == "F8_E4M3"
+                        and (max_buffer_bytes is None
+                             or n <= max_buffer_bytes)))
 
 
 def box_plan(model: ModelPlan, *, ram_bytes: int | None = None,
@@ -317,7 +328,8 @@ def box_plan(model: ModelPlan, *, ram_bytes: int | None = None,
     deferred = _deferred(model, budget, max_buffer_bytes)
     in_ram = classify_weight_share(model.total_bytes, ram_bytes) != "over"
     verdict = weight_verdict(model.total_bytes, model.table_bytes, budget,
-                             ram_bytes, deferred_bytes=deferred)
+                             ram_bytes, deferred_bytes=deferred,
+                             arch=model.arch)
     if verdict is not None:
         pass
     elif fit_left < 0:

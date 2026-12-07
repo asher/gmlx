@@ -733,12 +733,13 @@ def rotating_invariant(cache):
 # Hybrid checkpoint tier, three-way: plain KVCache attention layers ride
 # the shared block pool under a salted keyspace ([0, b_full) whole
 # blocks); RotatingKVCache layers ride per-checkpoint position-salted
-# window chains (the canonical temporal window is exactly W/B whole
-# blocks at an aligned p, so there is no ring arithmetic
-# and no tail); ArraysCache recurrent state (GDN) is the only per-checkpoint
-# flat payload. The checkpoint record itself is a gmlx-owned LRU entry that
-# holds refcounts on its block chains (pin rather than repair: eviction
-# releases them), with a best-effort disk skeleton written through for
+# window chains (the canonical temporal window is whole blocks at an
+# aligned p or past the wrap, so there is no ring arithmetic; an off-grid
+# p below the wrap keeps its last partial block as a rot tail in the
+# record, memory-only); ArraysCache recurrent state (GDN) is the only
+# per-checkpoint flat payload. The checkpoint record itself is a
+# gmlx-owned LRU entry that holds refcounts on its block chains (pin
+# rather than repair: eviction releases them), with a best-effort disk skeleton written through for
 # restart repair. At an aligned p the on-disk skeleton's KV entries are
 # zero-width placeholders stamped offset=p; only an unaligned GDN store
 # (retirement at an arbitrary length) still carries a 1..block_size-1 token
@@ -785,7 +786,8 @@ def _caches_nbytes(caches) -> int:
 
 
 def _rec_nbytes(rec) -> int:
-    total = _caches_nbytes(rec.states) + _caches_nbytes(rec.tails)
+    total = (_caches_nbytes(rec.states) + _caches_nbytes(rec.tails)
+             + _caches_nbytes(rec.rot_tails))
     for a in _iter_arrays(getattr(rec, "qsa", None)):
         total += int(a.nbytes)
     return total
@@ -935,9 +937,12 @@ class _CkptRecord:
     # strip-on-extend kept for the next turn (see _record_insert).
     # stood_in: a replay that stands in beside its prompt's render-stable
     # boundary, a replay again once a record past it lands.
+    # rot_tails: an off-grid p below the window, the rotating rows past
+    # the window chain's whole blocks, one clone per rotating layer.
     __slots__ = ("ids", "extra_hash", "p", "b_full", "layout",
                  "main_blocks", "bounded_blocks", "rot_meta", "states",
-                 "tails", "qsa", "nbytes", "kind", "spared", "stood_in")
+                 "tails", "rot_tails", "qsa", "nbytes", "kind", "spared",
+                 "stood_in")
 
     def __init__(self, **kw):
         for k in self.__slots__:
@@ -1155,7 +1160,10 @@ def ckpt_replay_stands_in(manager, token_ids, prompt_cache=None, *,
                 _record_insert(manager, rec, keep)
             snap = _CkptRecord(
                 **{k: getattr(rec, k) for k in _CkptRecord.__slots__})
+            # A record with a rot tail stays memory-only: neither the
+            # skeleton nor the disk lookup carries the tail.
             if (promote and key in idx and rec.bounded_blocks
+                    and not rec.rot_tails
                     and getattr(manager, "disk", None) is not None
                     and any(_is_kvarn(t) for t in rec.layout)):
                 # Pinned for the unlocked join, as a lookup pins them.
@@ -1166,7 +1174,8 @@ def ckpt_replay_stands_in(manager, token_ids, prompt_cache=None, *,
                   "stands in%s", p, " as a boundary" if promote else "")
         if win:
             _window_to_disk(manager, snap, win)
-        if promote and prompt_cache is not None and snap.states is not None:
+        if (promote and prompt_cache is not None and snap.states is not None
+                and not snap.rot_tails):
             _ckpt_disk_write(manager, list(snap.ids), prompt_cache,
                              snap.layout, snap.p, snap.b_full,
                              snap.p - snap.b_full, snap.states, snap.tails,
@@ -1220,7 +1229,7 @@ def _release_record(manager, rec) -> None:
             except Exception:
                 _log.debug("APC ckpt record release failed", exc_info=True)
     rec.main_blocks = rec.bounded_blocks = []
-    rec.states = rec.tails = None
+    rec.states = rec.tails = rec.rot_tails = None
 
 
 def _free_block_count(manager) -> int:
@@ -1780,17 +1789,20 @@ def ckpt_store(
 
     Single-row cache list, KV/rotating offsets == p. Plain KV rides the
     salted main chain, rotating layers a per-checkpoint window chain
-    (block-grid p below the window, any p at or beyond it), states and
-    unaligned-GDN tails land in the pinned record; disk skeleton written
-    best-effort. ``skeleton_disk=False`` skips the skeleton write (the
+    (whole blocks; an off-grid p below the window keeps its last rows in
+    the record as a rot tail, memory-only), states and unaligned-GDN
+    tails land in the pinned record; disk skeleton written best-effort.
+    ``skeleton_disk=False`` skips the skeleton write (the
     skeleton inlines recurrent state, >100 MB per GDN checkpoint --
     interval boundaries superseded minutes later do not earn that).
     ``kind`` stamps the record's retention class (see _CkptRecord); an
-    unknown kind stores nothing. ``grid_truncate`` turns the below-window off-grid rotating decline
-    into a terminal store at the largest block-aligned prefix: pre-wrap
-    the buffer is a temporal prefix, so a slice is a faithful shorter
-    run. Non-recurrent layouts only (state cannot rewind), memory-only
-    (the live cache's offset would stamp a mismatched skeleton).
+    unknown kind stores nothing. ``grid_truncate`` turns the below-window
+    off-grid rotating store into a terminal store at the largest
+    block-aligned prefix in place of the rot tail: pre-wrap the buffer is
+    a temporal prefix, so a slice is a faithful shorter run.
+    Non-recurrent layouts with a whole block only (state cannot rewind),
+    memory-only (the live cache's offset would stamp a mismatched
+    skeleton).
     ``keep``: the request's p_stable, which the record's strip-on-extend
     honors (see _record_insert).
     ``eval_async``: the copies are submitted, not waited for, where the
@@ -1865,13 +1877,14 @@ def ckpt_store(
         has_rot = any(_is_rot(t) for t in layout)
         b_full = _ckpt_block_prefix(p, bs)
         trunc_from = None
+        rot_tail = False
         if has_rot and b_full != p:
             # Off-grid p is storable once the window has wrapped: the
             # canonical window is then exactly W tokens -- whole blocks
             # regardless of p (rotating_geometry enforces the single
             # block-aligned (W, keep) that ckpt_layout already passed).
-            # Below the wrap the window chain would need a partial
-            # block, and there is no rot tail mechanism.
+            # Below the wrap the window chain covers the whole blocks
+            # and the rest rides the record as a rot tail.
             geom = rotating_geometry(prompt_cache, bs)
             if geom is None:
                 # ckpt_layout validated the geometry already; reaching
@@ -1883,28 +1896,31 @@ def ckpt_store(
             if p < geom[0]:
                 has_arr = any(not isinstance(c, (KVCache, RotatingKVCache))
                               for c in prompt_cache)
-                if not grid_truncate or has_arr or b_full < 2:
+                if grid_truncate and not has_arr and b_full >= 2:
+                    # Terminal grid store: pre-wrap the buffer is a
+                    # temporal prefix, so the block-aligned slice is a
+                    # faithful shorter run. Memory-only: a skeleton
+                    # would stamp the live cache's deeper offset.
+                    trunc_from = p
+                    p = b_full
+                    ids = ids[:p]
+                    _ckpt_bump(manager, "ckpt_grid_truncate")
                     _log.info(
-                        "APC ckpt store declined: off-grid rotating store "
-                        "below the window (p=%d < W=%d, %d %% %d != 0)",
-                        p, geom[0], p, bs)
-                    _ckpt_decline(manager, "grid")
-                    return 0
-                # Terminal grid store: pre-wrap the buffer is a temporal
-                # prefix, so the block-aligned slice is a faithful
-                # shorter run. Memory-only: a skeleton would stamp the
-                # live cache's deeper offset.
-                trunc_from = p
-                p = b_full
-                ids = ids[:p]
+                        "APC ckpt store: terminal grid store at %d (prompt "
+                        "%d below window %d)", p, trunc_from, geom[0])
+                else:
+                    # Rot tail: pre-wrap the canonical window is ids[:p]
+                    # in order, so the window chain takes its b_full
+                    # whole blocks and the record clones the p - b_full
+                    # rows past them, as it does the KV tails. Recurrent
+                    # state cannot rewind, so a layout with it stores
+                    # here at p. Memory-only: the skeleton and the disk
+                    # lookup carry no rot tail.
+                    rot_tail = True
                 # No skeleton and no window-chain disk blocks: without
                 # the skeleton nothing re-indexes them after a restart.
                 skeleton_disk = False
                 rot_disk = False
-                _ckpt_bump(manager, "ckpt_grid_truncate")
-                _log.info(
-                    "APC ckpt store: terminal grid store at %d (prompt "
-                    "%d below window %d)", p, trunc_from, geom[0])
         tail_len = p - b_full
         # A record keys on the images inside its own p.
         extra_hash = int(salt_at(extra_hash, p))
@@ -2025,6 +2041,10 @@ def ckpt_store(
                 fence.extend(a for b in main_blocks
                              for a in (b.kv_handle().parts or ()))
 
+        # The payload clones stay lazy and sync once, inside the insert,
+        # after the bounds have made room for the record.
+        pending: list[Any] = []
+        rot_tails: list[Any] = []
         rot_meta = None
         if rot_caches:
             canon = [rotating_canonical_window(c) for c in rot_caches]
@@ -2051,21 +2071,36 @@ def ckpt_store(
             bsalt = bounded_extra_hash(extra_hash, p)
             canon_k = [cw[0] for cw in canon]
             canon_v = [cw[1] for cw in canon]
-            # Same writer-thread rule and ownership as the main chain.
-            from gmlx.eval_guard import guard
-            guard.eval(*(canon_k + canon_v), site="ckpt-store-window",
-                       owner="owned")
-            got_win = _chained(
-                canon_ids, canon_k, canon_v, extra=bsalt, disk=rot_disk,
-                need=L // bs, what="window")
-            if got_win is None:
-                _release_blocks(manager, main_blocks)
-                return 0
-            bounded_blocks = got_win
+            if rot_tail:
+                if L != p:
+                    _ckpt_decline(manager, "canon")
+                    _release_blocks(manager, main_blocks)
+                    return 0
+                for k, v in zip(canon_k, canon_v):
+                    t = KVCache()
+                    t.state = (k[..., b_full:p, :], v[..., b_full:p, :])
+                    t = _clone_single_row(t, pending)
+                    if t is None:
+                        _ckpt_decline(manager, "clone")
+                        _release_blocks(manager, main_blocks)
+                        return 0
+                    rot_tails.append(t)
+                canon_ids = canon_ids[:b_full]
+                canon_k = [k[..., :b_full, :] for k in canon_k]
+                canon_v = [v[..., :b_full, :] for v in canon_v]
+            if canon_ids:
+                # Same writer-thread rule and ownership as the main chain.
+                from gmlx.eval_guard import guard
+                guard.eval(*(canon_k + canon_v), site="ckpt-store-window",
+                           owner="owned")
+                got_win = _chained(
+                    canon_ids, canon_k, canon_v, extra=bsalt, disk=rot_disk,
+                    need=len(canon_ids) // bs, what="window")
+                if got_win is None:
+                    _release_blocks(manager, main_blocks)
+                    return 0
+                bounded_blocks = got_win
 
-        # The payload clones stay lazy and sync once, inside the insert,
-        # after the bounds have made room for the record.
-        pending: list[Any] = []
         # The async path holds the recurrent states (_held_state), which
         # its gate keeps to ArraysCache layers.
         states = [_held_state(c, pending) if eval_async
@@ -2133,7 +2168,8 @@ def ckpt_store(
             ids=tuple(ids), extra_hash=int(extra_hash), p=p, b_full=b_full,
             layout=tuple(layout), main_blocks=main_blocks,
             bounded_blocks=bounded_blocks, rot_meta=rot_meta,
-            states=states, tails=tails, qsa=qsa_streams, kind=str(kind))
+            states=states, tails=tails, rot_tails=rot_tails or None,
+            qsa=qsa_streams, kind=str(kind))
         inserted = _record_insert(manager, rec, keep, materialize, gen)
         # Ownership moved to the record; the except path must not release.
         main_blocks = bounded_blocks = []
@@ -2266,7 +2302,10 @@ def _assemble_from_record(manager, rec, geometry_check=None):
         return None
     if rec.b_full > 0 and n_kv and not rec.main_blocks:
         return None
-    if n_rot and not rec.bounded_blocks:
+    if n_rot and not rec.bounded_blocks and not (
+            rec.rot_tails and rec.b_full == 0):
+        return None
+    if rec.rot_tails and len(rec.rot_tails) != n_rot:
         return None
     layer_kv = None
     if n_kv:
@@ -2287,11 +2326,23 @@ def _assemble_from_record(manager, rec, geometry_check=None):
                 ]
     layer_rot = None
     if n_rot:
-        if block_layers(rec.bounded_blocks[0]) != n_rot:
-            return None
+        wins = None
+        if rec.bounded_blocks:
+            if block_layers(rec.bounded_blocks[0]) != n_rot:
+                return None
+            wins = join_blocks(rec.bounded_blocks)
+        if rec.rot_tails:
+            # Below the wrap: the window chain's whole blocks, then the
+            # record's rows past them.
+            rt = [(t.keys[..., :t.offset, :], t.values[..., :t.offset, :])
+                  for t in rec.rot_tails]
+            wins = rt if wins is None else [
+                (mx.concatenate([wk, tk], axis=2),
+                 mx.concatenate([wv, tv], axis=2))
+                for (wk, wv), (tk, tv) in zip(wins, rt)]
         keep, w, off, L = rec.rot_meta
         layer_rot = []
-        for k, v in join_blocks(rec.bounded_blocks):
+        for k, v in wins:
             rc = rotating_restore(k, v, (keep, w, rec.p, k.shape[2]))
             if rc is None or k.shape[2] != L:
                 return None
@@ -2784,8 +2835,8 @@ def _truncate_kv_snapshot(snap: list[Any], n: int) -> list[Any] | None:
 # freezes the ring and drops the unreachable slots. Retirement assembles
 # a checkpoint from the newest snapshot at or below the actual LCP:
 # plain KV truncates freely, everything else comes from the snapshot.
-# Rotating windows cannot rewind, so their snapshots are usable only at
-# block-aligned positions -- the tick waits for one.
+# A rotating snapshot stores at any p: below the wrap an off-grid p keeps
+# its last rows as a rot tail.
 
 _DECODE_CKPT_DEFAULT = 512
 _DECODE_CKPT_MARGIN = 64
@@ -2955,14 +3006,6 @@ def decode_ckpt_tick(stash: dict, prompt_cache: list[Any],
             stash["snap_next"] = nxt
         if p < nxt:
             return
-        align = int(stash.get("snap_align") or 1)
-        if align > 1 and p % align:
-            # Mirror of the store gate: off-grid rotating stores are
-            # valid once the window has wrapped (p >= W); below it the
-            # ring still waits for a block-aligned p.
-            off_min = int(stash.get("snap_offgrid_min") or 0)
-            if off_min <= 0 or p < off_min:
-                return
         gen = [int(t) for t in generated]
         seq = list(full_ids) + gen
         if p > len(seq):
@@ -3095,7 +3138,8 @@ def _retire_usable(manager, caches, layout, refused) -> bool:
 def _ckpt_retirement(manager, ids, prompt_cache, *, extra_hash,
                      max_len, decode_snaps, layout=None) -> int:
     """Ckpt-mode retirement: the full sequence when it can store whole
-    (a short rotating prompt truncates to the block grid), else the
+    (a short rotating prompt without recurrent state truncates to the
+    block grid), else the
     newest decode-time snapshot at or below the replayable prefix. Never spills to the exact tier -- on ckpt models the exact
     tier stays empty, so the stock warm path never bypasses arming.
     Nothing a lookup signed ``layout`` cannot use (``_retire_usable``):
@@ -3113,8 +3157,8 @@ def _ckpt_retirement(manager, ids, prompt_cache, *, extra_hash,
             # the stores copy per block, with no clone of the row. A row
             # taken out of batch classes arrives as one copy of its KV. A
             # rotating layer below the window stores its block-grid
-            # prefix (grid_truncate); the ring below holds aligned
-            # clones for the post-wrap off-grid cases.
+            # prefix (grid_truncate), or with recurrent state the whole
+            # p with a rot tail.
             stored = ckpt_store(manager, ids, prompt_cache,
                                 extra_hash=extra_hash,
                                 grid_truncate=True, kind="retire")

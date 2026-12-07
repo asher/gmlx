@@ -555,3 +555,128 @@ def test_float16_graph_survives_swiglu_past_float16_range(monkeypatch):
     got = _np(got[0])
     assert np.isfinite(got).all()
     assert _rel(got, want) < 3e-2
+
+
+# A decode batch ran the float32 router as one GEMM, at TF32 on an M5 from
+# two rows, where a row alone runs the float32 GEMV, so a row's routing
+# weights moved beside another request. The batch now keeps float32.
+def test_a_batched_request_decodes_as_it_does_alone(monkeypatch):
+    from helpers import served_batched_gap
+
+    a = [(7 * i + 3) % 35 + 3 for i in range(30)]
+    b = [(5 * i + 11) % 35 + 3 for i in range(19)]
+    model = _randomize(Model(_tiny_args(hidden_size=256)), seed=0)
+    gaps, widest = served_batched_gap(monkeypatch, model, [a, b], 8)
+    assert widest == 2
+    assert max(gaps) < 1e-4, gaps
+
+
+def test_a_wide_router_routes_each_batch_row_as_alone():
+    from helpers import gate_rows_match_alone
+
+    gate_rows_match_alone(FlintGate(_tiny_args(
+        hidden_size=2048, num_experts=256, num_experts_per_tok=6,
+        router_bias=True)), 2048)
+
+
+@pytest.mark.skipif(mx.default_device() != mx.gpu,
+                    reason="kq's GQA decode is Metal-only")
+@pytest.mark.parametrize("path", ["merge", "serve", "filter"])
+def test_a_one_row_batch_decodes_as_the_request_alone(monkeypatch, path):
+    # The serve decodes one request as a one-row batch. Its cache handed the
+    # full layers an all-true mask array, which sent them, past 1024 keys,
+    # from kq's GQA decode to stock SDPA, while the request alone takes kq's
+    # kernel: the two differed by up to 7.5 in a logprob on Flint's GGUF. A
+    # decode step over unpadded rows now takes no mask.
+    import mlx_kquant as kq
+
+    from helpers import production_dtypes
+
+    from gmlx._vendor.mlx_vlm.generate import ar
+    from gmlx.upstream import attn_hd512
+
+    if not (attn_hd512._HAS_GQA_DECODE and attn_hd512.install_hd512_sdpa()):
+        pytest.skip("this kquant build has no GQA decode kernel")
+    monkeypatch.setattr(attn_hd512, "_GQA_MIN_KV_128", 16)
+    calls = []
+    real = kq.sdpa_decode_gqa
+
+    def spy(*a, **kw):
+        calls.append(a[1].shape[0])
+        return real(*a, **kw)
+
+    monkeypatch.setattr(kq, "sdpa_decode_gqa", spy)
+    args = _tiny_args(num_attention_heads=16, num_key_value_heads=2,
+                      head_dim=128, sliding_window=8)
+    model = production_dtypes(_randomize(Model(args), seed=3))
+    rng = np.random.default_rng(4)
+    prompt = mx.array([rng.integers(1, args.vocab_size, 30).tolist()])
+    solo = model.make_cache()
+    model(prompt, cache=solo)
+    if path == "merge":
+        batch = model.make_cache()
+        model(prompt, cache=batch)
+        batch = [c.merge([c]) for c in batch]
+    elif path == "filter":
+        # A request left alone once the longer one it was batched with
+        # finishes.
+        longer = mx.array([rng.integers(1, args.vocab_size, 40).tolist()])
+        mine, other = model.make_cache(), model.make_cache()
+        model(prompt, cache=mine)
+        model(longer, cache=other)
+        batch = [a.merge([a, b]) for a, b in zip(mine, other)]
+        for c in batch:
+            c.filter(mx.array([0]))
+    else:
+        batch = ar._make_cache(model, [0])
+        model(prompt, cache=batch)
+    n_full = sum(not layer.use_sliding for layer in model.layers)
+    for t in rng.integers(1, args.vocab_size, 6).tolist():
+        calls.clear()
+        alone = model(mx.array([[t]]), cache=solo)
+        batched = model(mx.array([[t]]), cache=batch)
+        mx.eval(alone, batched)
+        assert calls == [1] * (2 * n_full)
+        np.testing.assert_array_equal(_np(batched), _np(alone))
+
+
+@pytest.mark.skipif(mx.default_device() != mx.gpu,
+                    reason="kq's GQA decode is Metal-only")
+@pytest.mark.parametrize("path", ["serve", "filter"])
+def test_a_one_row_batch_step_builds_the_graph_of_the_request_alone(
+        tmp_path, path):
+    # A prefix-cache hit decodes on the serve's batch caches. Each window
+    # layer's batch cache moved its rows' padding and offset with an add
+    # and a subtract on the GPU every step, and tied them to the keys with
+    # a depends: four ops a layer a step the request alone does not run,
+    # about 3% of a Flint decode step at 4k context. The cache now moves
+    # them on the host.
+    from helpers import graph_ops
+
+    from gmlx._vendor.mlx_vlm.generate import ar
+
+    args = _tiny_args(sliding_window=8)
+    model = _randomize(Model(args), seed=5)
+    rng = np.random.default_rng(6)
+    prompt = mx.array([rng.integers(1, args.vocab_size, 30).tolist()])
+    solo = model.make_cache()
+    model(prompt, cache=solo)
+    if path == "serve":
+        batch = ar._make_cache(model, [0])
+        model(prompt, cache=batch)
+    else:
+        longer = mx.array([rng.integers(1, args.vocab_size, 40).tolist()])
+        mine, other = model.make_cache(), model.make_cache()
+        model(prompt, cache=mine)
+        model(longer, cache=other)
+        batch = [a.merge([a, b]) for a, b in zip(mine, other)]
+        for c in batch:
+            c.filter(mx.array([0]))
+    assert any(type(c).__name__ == "BatchRotatingKVCache" for c in batch)
+    # Past the window, so every ring has rotated.
+    for t in rng.integers(1, args.vocab_size, 12).tolist():
+        mx.eval(model(mx.array([[t]]), cache=solo),
+                model(mx.array([[t]]), cache=batch))
+    alone = graph_ops(model(mx.array([[5]]), cache=solo), tmp_path / "a.dot")
+    batched = graph_ops(model(mx.array([[5]]), cache=batch), tmp_path / "b.dot")
+    assert batched == alone

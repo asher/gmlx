@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import numpy as np
 import pytest
+from helpers import generation_streams_on_cpu
 
 import mlx.core as mx
 
@@ -193,6 +194,238 @@ def test_forced_dense_still_writes_the_indexer_cache(monkeypatch):
         _, idx = hy_v4_model.split_cache(c)
         if layer.self_attn.indexer is not None:
             assert idx is not None and idx.offset == 6
+
+
+def _pending_nodes(arrays) -> int:
+    """Primitive nodes not yet evaluated behind ``arrays``."""
+    import io
+
+    f = io.StringIO()
+    mx.export_to_dot(f, *arrays)
+    return f.getvalue().count("shape=rectangle")
+
+
+def _decode_pending(model, rows):
+    """A prefill, then steps of ``rows`` tokens with only the logits
+    evaluated, as a decode loop does. Returns each step's logits, the
+    pending nodes behind the indexer keys and behind every value slot after
+    each step, and the cache state at the end."""
+    from mlx.utils import tree_flatten
+
+    ids = [int(v) for v in np.random.default_rng(5).integers(0, 32, 64)]
+    cache = model.make_cache()
+    mx.eval(model(mx.array([ids[:5]]), cache=cache), [c.state for c in cache])
+    logits, idx, values, a = [], [], [], 5
+    for _ in range(24 // rows):
+        out = model(mx.array([ids[a:a + rows]]), cache=cache)
+        mx.eval(out)
+        logits.append(np.array(out))
+        a += rows
+        parts = [hy_v4_model.split_cache(c) for c in cache]
+        idx.append(_pending_nodes([i.keys for _, i in parts if i is not None]))
+        values.append(_pending_nodes(
+            [c.values for part in parts for c in part if c is not None]))
+    state = [np.array(x) for _, x in tree_flatten([c.state for c in cache])
+             if isinstance(x, mx.array)]
+    return logits, idx, values, state
+
+
+@pytest.mark.parametrize("rows", [1, 3])
+def test_a_step_leaves_no_cache_write_to_grow_unevaluated(monkeypatch, rows):
+    # No step reads a value slot, nor the indexer keys below the selection
+    # width. Evaluating only each step's logits, as a decode loop does,
+    # must leave neither write's graph growing with every step until the
+    # next full eval: the value slots drop their write, and the indexer
+    # keys are evaluated a step later. A step of 3 rows is a verify block's
+    # form. On the CPU, for exact fp32.
+    prev = mx.default_device()
+    mx.set_default_device(mx.cpu)
+    try:
+        mx.random.seed(3)
+        model = _model(index_topk=64)
+        logits, idx, values, state = _decode_pending(model, rows)
+        half = len(idx) // 2
+        assert max(idx[half:]) <= max(idx[:half]), idx
+        assert set(values) == {0}, values
+        # The path that leaves the indexer keys to the full eval: same
+        # logits, same cache state, bit for bit, and a growing graph.
+        monkeypatch.setattr(hy_v4_model, "_keep_writes", lambda *a: None)
+        logits0, idx0, values0, state0 = _decode_pending(model, rows)
+    finally:
+        mx.set_default_device(prev)
+    assert len(logits0) == len(logits) and len(state0) == len(state)
+    for x, y in zip(logits + state, logits0 + state0):
+        assert x.shape == y.shape and np.array_equal(x, y)
+    assert idx0[-1] > max(idx0[:half]), idx0
+
+
+def _held(cache):
+    """The keys of every cache, as numpy arrays, and the widths of the
+    value slots."""
+    keys, widths = [], set()
+    for entry in cache:
+        for c in getattr(entry, "caches", None) or (entry,):
+            keys.append(np.array(c.state[0]))
+            widths.add(c.values.shape[-1])
+    return keys, widths
+
+
+def _resume(model, cache, ids, rows=1):
+    """The logits of steps of ``rows`` tokens over ``ids`` from ``cache``,
+    then what the caches hold (``_held``)."""
+    logits = [np.array(model(mx.array([ids[a:a + rows]]), cache=cache))
+              for a in range(0, len(ids), rows)]
+    keys, widths = _held(cache)
+    return logits + keys, widths
+
+
+@pytest.mark.parametrize("rows", [1, 3])
+def test_empty_value_slots_give_the_logits_and_keys_of_a_zero_column(
+        monkeypatch, rows):
+    # Nothing reads a value slot. Zero width gives the logits and keys the
+    # one zero column the slots held before gave, bit for bit, through a
+    # prefill chunk wider than a verify block and steps past the selection
+    # width. On the CPU, for exact fp32.
+    ids = [int(v) for v in np.random.default_rng(7).integers(0, 32, 40)]
+
+    def run(model):
+        cache = model.make_cache()
+        first = np.array(model(mx.array([ids[:12]]), cache=cache))
+        got, widths = _resume(model, cache, ids[12:12 + 8 * rows], rows)
+        return [first] + got, widths
+
+    prev = mx.default_device()
+    mx.set_default_device(mx.cpu)
+    try:
+        mx.random.seed(3)
+        model = _model()
+        got, widths = run(model)
+        monkeypatch.setattr(
+            hy_v4_model, "_zero_values",
+            lambda B, L, dtype: mx.zeros((B, 1, L, 1), dtype=dtype))
+        want, widths1 = run(model)
+    finally:
+        mx.set_default_device(prev)
+    assert widths == {0} and widths1 == {1}
+    assert len(got) == len(want)
+    for x, y in zip(got, want):
+        assert x.shape == y.shape and np.array_equal(x, y)
+
+
+@pytest.mark.parametrize("tier", ["memory", "disk"])
+def test_an_apc_round_trip_decodes_as_the_cache_it_stored(tmp_path, tier):
+    # The memory store clones the empty value slots and the disk store
+    # spills them to its metadata; the restore decodes as the cache it
+    # stored, bit for bit. On the CPU, for exact fp32.
+    from helpers import apc_disk_restore
+
+    from gmlx._vendor.mlx_vlm import apc
+    from gmlx.cache.apc_pooling import install_pooling_apc_support
+
+    install_pooling_apc_support()
+    ids = [int(v) for v in np.random.default_rng(8).integers(0, 32, 20)]
+    prev = mx.default_device()
+    mx.set_default_device(mx.cpu)
+    try:
+        mx.random.seed(3)
+        model = _model()
+        cache = model.make_cache()
+        mx.eval(model(mx.array([ids[:12]]), cache=cache))
+        restored = (apc._clone_prompt_cache_for_apc(cache) if tier == "memory"
+                    else apc_disk_restore(tmp_path, cache, ids[:12]))
+        got, got_widths = _resume(model, restored, ids[12:])
+        want, widths = _resume(model, cache, ids[12:])
+    finally:
+        mx.set_default_device(prev)
+    assert widths == {0} and got_widths == {0} and len(got) == len(want)
+    for x, y in zip(got, want):
+        assert x.shape == y.shape and np.array_equal(x, y)
+
+
+@pytest.mark.parametrize("module,qualname", [
+    ("collections", "OrderedDict"),
+    ("gmlx.models.hy_v4.model", "ModelArgs"),
+])
+def test_a_disk_shard_naming_another_class_is_a_miss(tmp_path, module,
+                                                      qualname):
+    # A shard names the class each entry loads as. One that names a class
+    # outside gmlx, or a gmlx class that is not a cache, loads nothing.
+    from helpers import apc_disk_restore
+
+    from gmlx.cache.apc_pooling import install_pooling_apc_support
+
+    install_pooling_apc_support()
+
+    def rename(prefix, metadata):
+        if metadata.get(f"{prefix}_qualname") == "HyV4KVCache":
+            metadata[f"{prefix}_module"] = module
+            metadata[f"{prefix}_qualname"] = qualname
+
+    prev = mx.default_device()
+    mx.set_default_device(mx.cpu)
+    try:
+        mx.random.seed(3)
+        model = _model()
+        cache = model.make_cache()
+        mx.eval(model(mx.array([[1, 2, 3, 4, 5]]), cache=cache))
+        assert apc_disk_restore(tmp_path / "a", cache, [1, 2, 3, 4, 5])
+        assert apc_disk_restore(tmp_path / "b", cache, [1, 2, 3, 4, 5],
+                                rename) is None
+    finally:
+        mx.set_default_device(prev)
+
+
+def test_a_joined_decode_batch_keeps_each_rows_value_slots_empty():
+    # A request joins the running decode batch through each cache's merge
+    # and extend, which read the row's value slots; they stay zero wide in
+    # the batch. On the CPU.
+    import importlib
+
+    ar = importlib.import_module("gmlx._vendor.mlx_vlm.generate.ar")
+    prev = mx.default_device()
+    mx.set_default_device(mx.cpu)
+    try:
+        mx.random.seed(3)
+        model = _model()
+        rows = []
+        for p in ([3, 9, 4, 7, 1], [5, 2, 8]):
+            c = model.make_cache()
+            mx.eval(model(mx.array([p]), cache=c))
+            rows.append(c)
+        _, widths = _held(ar._extend_cache(rows[0], rows[1]))
+    finally:
+        mx.set_default_device(prev)
+    assert widths == {0}
+
+
+def test_a_joined_decode_batch_still_decodes_each_row_as_alone(monkeypatch):
+    # A guard, which holds with the one-column value slots too: Hy4 merges
+    # a request into the running decode batch, and each row decodes as it
+    # does alone. On the CPU, for exact fp32.
+    import importlib
+
+    from gmlx.models.vlm_text_only import TextOnlyModel
+    from gmlx.spec import engine
+    from tests.models.test_hy_v4_flash_model import _requests
+
+    ar = importlib.import_module("gmlx._vendor.mlx_vlm.generate.ar")
+    monkeypatch.delenv("GMLX_DECODE_BATCH", raising=False)
+    monkeypatch.setattr(ar.BatchGenerator, "__init__",
+                        ar.BatchGenerator.__init__)
+    engine._install_apc_manager_stash()
+    generation_streams_on_cpu(monkeypatch)
+    prev = mx.default_device()
+    mx.set_default_device(mx.cpu)
+    try:
+        mx.random.seed(3)
+        lm = TextOnlyModel(_model()).language_model
+        a, b = [3, 9, 4, 7, 1], [5, 2, 8]
+        (alone_a,), _ = _requests(lm, [a], 8)
+        (alone_b,), _ = _requests(lm, [b], 8)
+        both, widest = _requests(lm, [a, b], 8)
+    finally:
+        mx.set_default_device(prev)
+    assert both == [alone_a, alone_b] and widest == 2
 
 
 def test_split_cache_handles_every_entry_shape():

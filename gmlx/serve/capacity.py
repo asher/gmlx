@@ -249,17 +249,20 @@ def decide_cap(loads, env=None, announce: bool = False) -> bool:
     and limits under the wired cap for its whole life: when the load of
     any of ``loads``, (path, stream placement) pairs, is predicted to map
     a streamable table outside MLX's tracker
-    (``table_stream.predicts_untracked``). Serve passes its configured
-    models at start; a command passes its one model. The cap then goes in
-    at once (``stream.wired_limit.install_wired_cap``), after the memory
-    wired outside the process is read. Later calls keep the first
-    decision, so a model it did not predict maps its table tracked."""
+    (``table_stream.predicts_untracked``). A load may carry its own env
+    window as a third item, else ``env`` prices it. Serve passes its
+    configured models at start; a command passes its one model. The cap
+    then goes in at once (``stream.wired_limit.install_wired_cap``),
+    after the memory wired outside the process is read. Later calls keep
+    the first decision, so a model it did not predict maps its table
+    tracked."""
     global _CAP
     if _CAP is None:
         from gmlx.stream.table_stream import predicts_untracked
 
-        _CAP = any(predicts_untracked(path, stream, env)
-                   for path, stream in loads)
+        _CAP = any(predicts_untracked(load[0], load[1],
+                                      load[2] if len(load) > 2 else env)
+                   for load in loads)
         if _CAP:
             from gmlx.stream.wired_limit import install_wired_cap
 
@@ -858,6 +861,41 @@ def held_table_bytes(gguf_path: str) -> int:
         return 0
 
 
+def ram_table_bytes(gguf_path: str, latched: bool = False,
+                    env=None) -> int:
+    """Bytes of the arch's streamable tables a load of ``gguf_path``
+    without a stream flag holds in memory as their file bytes
+    (``table_pread.ram_tables``): tables ``held_table_bytes`` counts, since
+    a stream flag reads them from the file (``latched``: 0). A figure of
+    the file, the caller's placement and the model's table env ``env``
+    (None reads os.environ), never of the stream flag the last build
+    latched. 0 when the header cannot be read."""
+    try:
+        from gmlx.stream.table_pread import ram_tables
+
+        shards, arch = _table_shards(gguf_path)
+        if not shards:
+            return 0
+        return sum(s.nbytes for s in
+                   ram_tables(shards, arch, latched=latched,
+                              env=env).values())
+    except Exception:
+        return 0
+
+
+def reclaimable_table_bytes(gguf_path: str, latched: bool = False,
+                            env=None) -> int:
+    """Bytes of ``ram_table_bytes`` a load holds by its arch's rule, which
+    a reclaim can drop (``table_hold``): every sizing prices them as the
+    room they are when the table is read from the file. A model set to
+    ``tables: memory`` pins its tables: 0."""
+    from gmlx.stream.table_stream import stream_ple_env
+
+    if stream_ple_env(env) == "memory":
+        return 0
+    return ram_table_bytes(gguf_path, latched=latched, env=env)
+
+
 def streamed_off_disk_bytes(gguf_path: str) -> int:
     """Everything a ``stream: experts`` build serves from disk: the routed
     experts plus the arch's streamable tables."""
@@ -986,8 +1024,36 @@ def preload_gate(weight_bytes: float, model_id: str, *,
             f"working set {head / GB:.1f} GB{kept} (resident models are "
             f"pinned or busy). Retry when a slot frees, or "
             f"GMLX_OVERCOMMIT=1 overrides.", quiet=quiet)
-    _kernel_gate(weight_bytes, model_id, reserved_ram_bytes,
-                 ram_floor_bytes, streaming=streaming, quiet=quiet)
+    from gmlx.stream.table_hold import (Held, reclaim_held_tables,
+                                        reclaimable_bytes)
+
+    # The headroom counts the tables held in memory as room: the load
+    # takes it only once they are dropped. One that left since the read
+    # is freed room.
+    tables = Held()
+    held = tables.nbytes
+    if held and head is not None and weight_bytes > head - held:
+        want = int(weight_bytes - (head - held))
+        if tables.freed() < want:
+            reclaim_held_tables(want - tables.freed())
+        if tables.freed() < want:
+            _defer(f"model load deferred: {model_id} {what} "
+                   f"{weight_bytes / GB:.1f} GB wait for a lookup table "
+                   "another model holds in memory to be dropped. Retry "
+                   "shortly.", quiet=quiet)
+    tables = Held()
+    try:
+        _kernel_gate(weight_bytes, model_id, reserved_ram_bytes,
+                     ram_floor_bytes, streaming=streaming,
+                     quiet=quiet or bool(tables.nbytes))
+    except LoadDeferred:
+        # The memory not wired holds the tables: drop them, and judge
+        # again.
+        if not (reclaim_held_tables(reclaimable_bytes())
+                or tables.freed()):
+            raise
+        _kernel_gate(weight_bytes, model_id, reserved_ram_bytes,
+                     ram_floor_bytes, streaming=streaming, quiet=quiet)
 
 
 _DEFER_WARN_S = 10.0

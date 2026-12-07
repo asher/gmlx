@@ -31,6 +31,7 @@ from transformers.image_processing_utils import ImageProcessingMixin
 
 from . import loadlog, rope_scaling, rope_swap
 from .config_synth import synthesize_config
+from .dtypes import activation_dtype
 from gmlx.upstream.gdn_patches import require_tiled_gdn
 from .gguf_meta import first_nonzero_int, read_int
 from .loader import (
@@ -40,10 +41,11 @@ from .loader import (
     float_dtype_rules,
     install_view_rebinds,
     materialize_module_arrays,
+    warm_family_kernels,
     weights_source_key,
 )
 from .mtp_target import _vlm_spec_language_model
-from gmlx.stream.table_pread import deferred_tables
+from gmlx.stream.table_pread import load_table_sources
 from .wire import load_gguf_wire_bytes, remap_arrays
 from .hadamard import hadamard_targets_for
 from .preflight import preflight, widen_eval_tape
@@ -6451,7 +6453,7 @@ def load_vlm_model(
                       **float_dtype_rules(model_type),
                       source_key=weights_source_key(*pf.shards, mmproj_path),
                       active_before=active_before,
-                      deferred_tables=deferred_tables(pf.shards, llm_arch),
+                      deferred_tables=load_table_sources(pf.shards, llm_arch),
                       hadamard=hadamard_targets_for(
                           llm_meta, llm_arch, llm_shapes))
     counts, n_fused_gemv = install_view_rebinds(model, model_type)
@@ -6465,6 +6467,7 @@ def load_vlm_model(
     # views on this thread's stream, and the server loads on one thread
     # and generates on another.
     materialize_module_arrays(model)
+    warm_family_kernels(model, model_type, activation_dtype(model_type), _log)
 
     # 5. processor (image preprocessing + tokenizer + chat template). Synthesized
     #    from the two GGUFs by default (the LLM GGUF carries the tokenizer + chat
