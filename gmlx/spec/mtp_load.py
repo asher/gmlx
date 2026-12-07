@@ -154,6 +154,7 @@ def _drafter_block_depths(native_total, preferred_total=None) -> tuple[int, int]
 
 def _stamp_mtp_width_cap(drafter, model_type: str, *, target=None,
                          hard_limit: int | None = None,
+                         measured_cap: int | None = None,
                          log=loadlog.verbose_print):
     """Stamp mtp_width_cap / mtp_width_limit for the runtime gate.
 
@@ -161,7 +162,9 @@ def _stamp_mtp_width_cap(drafter, model_type: str, *, target=None,
     forwards attribute reads but a setattr would land on the wrapper.
     A routed-expert ``target`` caps at 1 whatever its family default says.
     ``hard_limit`` is a drafter-imposed ceiling (the B=1-only DFlash
-    drafters) that replaces the family's table row.
+    drafters) that replaces the family's table row. ``measured_cap`` is a
+    cap a served A/B earned for this drafter on this target; it replaces the
+    family row and the routed-expert cap.
     MLX_VLM_GGUF_SPEC_WIDTH_CAP (per-model config, load-window env) overrides
     both and is itself clamped by the hard limit. MLX_VLM_GGUF_CONTEXT_COPY
     (same window) stamps the model's context_copy key: ``1`` on, ``0`` off,
@@ -181,7 +184,9 @@ def _stamp_mtp_width_cap(drafter, model_type: str, *, target=None,
     # both measured MoE families lose the trade above B=1. Structural, so a new
     # MoE arch inherits it without a table row; dense stays family-defaulted.
     target_moe = target is not None and model_is_moe(target)
-    if cap != 1 and target_moe:
+    if measured_cap is not None:
+        cap = int(measured_cap)
+    elif cap != 1 and target_moe:
         log(f"[mtp] width cap: routed-expert target -> 1 "
             f"(family default was {cap or 'uncapped'})")
         cap = 1
@@ -1733,6 +1738,14 @@ _DFLASH2_ROW_FLOOR = {
 }
 
 
+# DFlash 2 batch width by target family: the drafter keeps one ring a row
+# and drafts every row in one forward, B x block within _BATCH_ROWS. Other
+# families stay one row (hard limit 1).
+_DFLASH2_BATCH_CAP = {
+    "qwen4_exp": 8,
+}
+
+
 def _dflash2_row_floor(model_type) -> float:
     """GMLX_DFLASH_ROW_FLOOR, else the family's row, else 0 (no cut)."""
     floor = env_float("GMLX_DFLASH_ROW_FLOOR", -1.0)
@@ -1816,9 +1829,11 @@ def _load_dflash2_drafter(
     log("[mtp] dflash2 drafter bound; target capture layers wired"
         + (f"; row floor {drafter.row_floor:g}" if drafter.row_floor else ""))
     _patch_draft_head_quantized(drafter, "lm_head")
+    family = str(target_config_dict.get("model_type") or "dflash2")
+    batch_cap = _DFLASH2_BATCH_CAP.get(family)
     _stamp_mtp_width_cap(
-        drafter, str(target_config_dict.get("model_type") or "dflash2"),
-        target=target, hard_limit=1, log=log)
+        drafter, family, target=target, hard_limit=batch_cap or 1,
+        measured_cap=batch_cap, log=log)
     return drafter
 
 
