@@ -1351,7 +1351,7 @@ def _drop_gathered(model, alone, prepared, freed) -> int:
         # and a walk of them would only take the worker's time.
         attach_table_readahead(model, path, warm=False, sources=sources,
                                ready=None if prepared is None
-                               else prepared.aheads)
+                               else prepared.aheads, for_drop=True)
     return dropped
 
 

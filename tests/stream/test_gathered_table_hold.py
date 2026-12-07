@@ -158,9 +158,10 @@ def test_a_held_table_drops_to_an_untracked_map_under_the_cap(
     pins no wired limit, and gathers the same rows. The hold read the
     header the drop needs, so the drop, which a load waits on, reads
     none. The held map kept the table's pages in the page cache, so its
-    read-ahead starts no warm of them. The held map is none of MLX's
-    cached buffers: the drop frees it with no clear of the cache, whose
-    buffers it leaves for the clears that free them while the GPU runs."""
+    read-ahead, a drop's, starts no warm of them. The held map is none of
+    MLX's cached buffers: the drop frees it with no clear of the cache,
+    whose buffers it leaves for the clears that free them while the GPU
+    runs."""
     import mlx_kquant as kq
 
     import gmlx.load.headerscan as hs
@@ -190,7 +191,8 @@ def test_a_held_table_drops_to_an_untracked_map_under_the_cap(
     attach = tra.attach_table_readahead
     monkeypatch.setattr(
         tra, "attach_table_readahead",
-        lambda m, p, **k: warms.append(k.get("warm")) or attach(m, p, **k))
+        lambda m, p, **k: warms.append((k.get("warm"), k.get("for_drop")))
+        or attach(m, p, **k))
     cached = mx.get_cache_memory()
     clears: list = []
     clear = mx.clear_cache
@@ -199,7 +201,7 @@ def test_a_held_table_drops_to_an_untracked_map_under_the_cap(
     assert tpr.drop_held_tables(model) == table
     assert clears == []
     assert reads == []
-    assert warms == [False]
+    assert warms == [(False, True)]
     emb = model.model.ple_embed
     assert emb._kq_table_untracked and emb._kq_table_streamed
     assert held - _settled() >= table
@@ -288,7 +290,7 @@ def test_a_drop_a_load_asks_for_is_made_off_the_worker(q4_gguf, monkeypatch):
         assert box["me"] not in starts
         emb = model.model.ple_embed
         assert emb._kq_table_untracked and emb._kq_table_streamed
-        assert tra.readahead_of(model) is not None
+        assert tra.readahead_of(model).for_drop
         assert th.dropping() == 0 and h.done.is_set() and h.freed
         assert bool(mx.all(emb(ids) == want))
     finally:

@@ -321,6 +321,11 @@ def loading():
             _LOADS -= 1
 
 
+def load_running() -> bool:
+    """Whether a model load runs now (``loading``)."""
+    return _LOADS > 0
+
+
 def reclaimable_bytes(early: bool | None = None) -> int:
     """Bytes of the held tables a reclaim can drop: those of models a
     worker steps that no reclaim asked for yet. A ``run`` or ``chat`` has

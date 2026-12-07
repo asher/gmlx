@@ -26,9 +26,12 @@ It reads the prompts a prompt batch keeps whole: in its cache metadata
 on a server with a prompt cache, and as it was built from them on one
 without.
 ``GMLX_TABLE_READAHEAD=0`` turns it off and
-``GMLX_TABLE_READAHEAD_WORKERS`` sets the reader count (16). The model's
-streaming owner holds it (``installs.STREAM_ATTRS``), so a release closes
-it with the other helpers.
+``GMLX_TABLE_READAHEAD_WORKERS`` sets the reader count (16). A read-ahead
+that a held table's drop builds (``table_hold``) reads on 2 of them while
+a model load runs (``table_hold.loading``), and on all of them once no
+load runs. The model's streaming owner holds it
+(``installs.STREAM_ATTRS``), so a release closes it with the other
+helpers.
 
 A prompt reads rows no earlier prompt read, so a table that is not in
 the page cache slows every new prompt until it is. When the experts stay
@@ -105,6 +108,10 @@ def _workers() -> int:
     return max(1, env_int("GMLX_TABLE_READAHEAD_WORKERS", 16))
 
 
+# The readers of a read-ahead a drop built while a model load runs.
+_LOAD_READERS = 2
+
+
 class TableReadAhead:
     """Reads the pages of one table's rows into the page cache.
 
@@ -116,11 +123,14 @@ class TableReadAhead:
     them, page ``k`` of a submission on worker ``k % workers``.
     ``table_bytes`` is the table as the model maps it, a uint8 array
     whose first byte is the file's byte ``offset``: the workers touch
-    their pages through it too.
+    their pages through it too. ``for_drop``: a held table's drop built
+    it, and it reads on fewer workers while a model load runs
+    (``readers``).
     """
 
     def __init__(self, path: str, offset: int, rows: int, row_bytes: int,
-                 hasher, workers: int | None = None, table_bytes=None):
+                 hasher, workers: int | None = None, table_bytes=None,
+                 for_drop: bool = False):
         from .feeder_common import DaemonPool
 
         self.path = path
@@ -156,6 +166,7 @@ class TableReadAhead:
         # Workers inside a touch; close unmaps only once there are none.
         self._touching = 0
         self.workers = int(workers or _workers())
+        self.for_drop = bool(for_drop)
         self._pool = DaemonPool(self.workers, name="gmlx-table-ahead")
         self._jobs: queue.SimpleQueue = queue.SimpleQueue()
         self._closed = False
@@ -187,6 +198,17 @@ class TableReadAhead:
             with self._idle:
                 self._pending += 1
             self._jobs.put(list(spans))
+
+    def readers(self) -> int:
+        """The workers a submission's pages are split over now: all of
+        them, or for a read-ahead a drop built, ``_LOAD_READERS`` while a
+        model load runs (``table_hold.loading``)."""
+        if self.for_drop:
+            from .table_hold import load_running
+
+            if load_running():
+                return min(self.workers, _LOAD_READERS)
+        return self.workers
 
     def wait(self, timeout: float | None = None) -> bool:
         """Block until every submission so far is read. False on timeout."""
@@ -230,14 +252,14 @@ class TableReadAhead:
                     continue    # dropped; finally still counts it done
                 pages = self.pages_of(self._rows_of(spans))
                 n = len(pages)
+                w = self.readers()
                 with self._lock:
                     # A closed read-ahead drops the job: its pool is shut
                     # down, and work handed to it would never run.
                     if self._closed:
                         continue
-                    futs = [self._pool.submit(self._read,
-                                              pages[k::self.workers])
-                            for k in range(min(self.workers, n))]
+                    futs = [self._pool.submit(self._read, pages[k::w])
+                            for k in range(min(w, n))]
                 cold = 0
                 for f in futs:
                     try:
@@ -554,13 +576,15 @@ def table_readahead_ahead(host, mod, gguf_path: str | None, weight,
     if hasher is None or src is None:
         return None
     return TableReadAhead(src.path, src.offset, src.rows, src.row_bytes,
-                          hasher, table_bytes=_mapped_bytes(mod, src, weight))
+                          hasher, table_bytes=_mapped_bytes(mod, src, weight),
+                          for_drop=True)
 
 
 def attach_table_readahead(model, gguf_path: str | None, *,
                            warm: bool = False,
                            sources: dict | None = None,
-                           ready: dict | None = None) -> bool:
+                           ready: dict | None = None,
+                           for_drop: bool = False) -> bool:
     """Attach a read-ahead to the streamed table of ``model`` its load
     mapped untracked, whose model hashes its rows on the host
     (``table_row_hashes``), and hang it on ``model``, the streaming
@@ -568,8 +592,9 @@ def attach_table_readahead(model, gguf_path: str | None, *,
     whole table (a load that keeps its experts in memory). ``sources``
     (``table_pread._table_sources``) spares the header read. ``ready``:
     by ``id`` of a table, its read-ahead made already
-    (``table_readahead_ahead``); the attach takes it out. Returns
-    whether it attached one. Idempotent."""
+    (``table_readahead_ahead``); the attach takes it out. ``for_drop``:
+    a held table's drop attaches it (``TableReadAhead``). Returns whether
+    it attached one. Idempotent."""
     if (not readahead_enabled() or not gguf_path
             or getattr(model, _ATTR, None) is not None):
         return False
@@ -604,7 +629,8 @@ def attach_table_readahead(model, gguf_path: str | None, *,
                 if ra is None:
                     ra = TableReadAhead(src.path, src.offset, src.rows,
                                         src.row_bytes, hasher,
-                                        table_bytes=_mapped_bytes(mod, src))
+                                        table_bytes=_mapped_bytes(mod, src),
+                                        for_drop=for_drop)
             except OSError as exc:
                 loadlog.warn(f"[stream] {spec.label} not read ahead: {exc}")
                 return False
