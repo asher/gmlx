@@ -180,7 +180,7 @@ rows while speculation does not pay:
    that model. With no plain step known, the batch parks for 12 steps to
    time some.
 3. A window that does not beat the plain rate by 2% parks the batch: it
-   decodes plain for 64 steps, then re-arms through the capture round
+   decodes plain for 256 steps, then re-arms through the capture round
    above. Each further losing window doubles the cooldown, up to 64
    times; a winning window resets it. A row left alone by the others
    finishing re-arms at once.

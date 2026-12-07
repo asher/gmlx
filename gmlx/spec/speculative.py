@@ -4181,7 +4181,7 @@ _RESUME_MIN_REMAINING = 32
 _PARK_ON = env_bool("GMLX_SPEC_BATCH_PARK", True)
 _PARK_WINDOW = max(2, env_int("GMLX_SPEC_PARK_WINDOW", 12))
 _PARK_PROBE = max(4, env_int("GMLX_SPEC_PARK_PROBE", 12))
-_PARK_COOLDOWN = max(1, env_int("GMLX_SPEC_PARK_COOLDOWN", 64))
+_PARK_COOLDOWN = max(1, env_int("GMLX_SPEC_PARK_COOLDOWN", 256))
 _PARK_MARGIN = env_float("GMLX_SPEC_PARK_MARGIN", 0.02)
 # Speculative rounds after an arm that no window counts: a drafter's first
 # rounds after its seed draft below the rounds that follow.
