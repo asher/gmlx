@@ -1573,6 +1573,66 @@ def test_a_plain_build_whose_table_brings_it_under_prices_the_resident_experts(
         assert "re-pricing" not in caplog.text
 
 
+@pytest.mark.parametrize("tables,experts", [
+    (None, True), ("disk", True), (None, False)])
+def test_a_hy4_flash_build_says_where_its_engram_table_is(
+        monkeypatch, caplog, tmp_path, tables, experts):
+    """A plain build of Hy4-flash whose check clears the whole model holds
+    its engram table in memory as its bytes: the server log says it is
+    held, and read from the file once another load or cache needs the
+    room, never that it is offloaded to disk, which it logged before.
+    ``tables: disk`` reads it from the file, and so does a load no check
+    cleared (here a header without experts, which none judges), and the
+    log says so."""
+    from helpers import mint_type43_gguf
+
+    import gmlx.device as dev
+    import gmlx.serve.capacity as cap
+    import gmlx.stream.budget as bmod
+    import gmlx.stream.plan as plan
+    import gmlx.stream.table_stream as ts
+
+    path = str(tmp_path / "hy.gguf")
+    ffn = "ffn_up_exps" if experts else "ffn_up"
+    mint_type43_gguf(path, [
+        (f"blk.1.{ffn}.weight", (1 << 16,), "STQ1_0", None),
+        ("per_layer_token_embd.weight", (96, 1 << 20), "F8_E4M3", None)],
+        arch="hy_v4_flash")
+    table = 96 << 20
+    monkeypatch.setattr(bmod, "unwired_ram_bytes", lambda: 1000 * GB)
+    monkeypatch.setattr(bmod, "kernel_floor_bytes", lambda: 0.0)
+    monkeypatch.setattr(cap, "_SETTLE_STEP_S", 0)
+    monkeypatch.setattr(
+        bmod, "kv_room_bytes", lambda *a, **k: SimpleNamespace(
+            bytes=0, priced=False, depth=0))
+    monkeypatch.setattr(dev, "stream_budget_bytes", lambda: 100 * GB)
+    monkeypatch.setattr(plan, "plan_path", lambda p: None)
+    for name in ("_FOR_MEMORY", "_HOLD_ALLOWED"):
+        monkeypatch.setattr(ts, name, set())
+    monkeypatch.setattr(ts, "_EXPERTS_FOR_MEMORY", {})
+    monkeypatch.setattr(ts, "_FORCED", False)
+    for name in ("GMLX_STREAM_PLE", "GMLX_STREAM_PLE_COMPOSE",
+                 "GMLX_DECODE_ARENA_GB"):
+        monkeypatch.delenv(name, raising=False)
+    if tables:
+        monkeypatch.setenv("GMLX_STREAM_PLE", tables)
+    assert bool(cap.streamed_expert_bytes(path)) == experts
+    pool, *_ = _table_only_pool(
+        monkeypatch, SimpleNamespace(_kq_streaming=False, tables=False))
+    with caplog.at_level("WARNING", logger="gmlx.serve.residency"):
+        entry = pool.acquire(path, None, "auto",
+                             build_spec=SimpleNamespace(stream=None))
+    pool.release(entry)
+    gb = f"{table / 1e9:.1f} GB"
+    offloaded = f"engram table of {gb} offloaded to disk"
+    held = (f"engram table of {gb} held in memory, read from the file once "
+            "another load or cache needs the room")
+    holds = experts and not tables
+    assert ts.table_hold_allowed(path) == experts
+    assert caplog.text.count(offloaded) == (0 if holds else 1)
+    assert caplog.text.count(held) == (1 if holds else 0)
+
+
 @pytest.mark.parametrize("experts,stream,arch", [
     (100 * GB, None, "qwen4exp"), (0, None, "qwen4exp"),
     (100 * GB, "experts", "qwen4exp"), (100 * GB, None, "diffusion-gemma")])

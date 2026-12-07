@@ -165,12 +165,12 @@ class _ChatBuild:
         # The capacity table is derived (header-based, no load needed) and
         # gated before the box's biggest allocation starts.
         from .capacity import (
-            gathered_hold_bytes,
             gathered_table_bytes,
             held_table_bytes,
             install_boot_table,
             predicted_stream_bytes,
             preload_gate_bytes,
+            reclaimable_table_bytes,
         )
         # Before the load, as in the CLI: both stream placements stream
         # the tables and the experts, and the warm touch must not wire
@@ -180,7 +180,8 @@ class _ChatBuild:
         from gmlx.stream.table_stream import (allow_table_hold,
                                               force_table_stream,
                                               stream_experts_for_memory,
-                                              stream_tables_for_memory)
+                                              stream_tables_for_memory,
+                                              table_hold_allowed)
 
         force_table_stream(
             getattr(build_spec, "stream", None) in ("cpu", "experts"))
@@ -194,6 +195,9 @@ class _ChatBuild:
         streamed = 0
         shares = (0, 0)
         offloaded = 0
+        # Tables the load holds in memory by its arch's rule until a
+        # reclaim drops them (``table_hold``).
+        held_tables = 0
         # Tables whose build fits the budget without them, or the memory
         # free now, on an arch that gathers them per layer: the
         # load maps them and the bridge's install serves them from the
@@ -260,9 +264,14 @@ class _ChatBuild:
                 shares = (gathered, 0)
                 streamed = gathered
                 offloaded = footprint - gate_bytes
-                if not gathered:
-                    # A table held by its arch's rule stays in memory.
-                    offloaded -= gathered_hold_bytes(model_path, env=env)
+                if table_hold_allowed(model_path):
+                    # Priced as room, but held: the per-layer tables of
+                    # an arch that gathers them, unless the step for the
+                    # memory free now reads them from the file, and the
+                    # tables held as their bytes.
+                    held_tables = reclaimable_table_bytes(
+                        model_path, env=env, gathered=not gathered)
+                    offloaded = max(0, offloaded - held_tables)
         elif getattr(build_spec, "stream", None) == "experts":
             # What the install will stream, by its own ladder: the
             # experts, and the tables with them.
@@ -284,7 +293,7 @@ class _ChatBuild:
             model_path,
             getattr(build_spec, "stream", None) is None and not for_memory,
             *kept)
-        _say_tables_offloaded(model_path, offloaded)
+        _say_tables_offloaded(model_path, offloaded, held_tables)
         # What the entry holds resident. A streaming build adds its decode
         # arena below, once the loader has sized it.
         resident_bytes = gate_bytes + adapter_bytes
@@ -532,17 +541,24 @@ class _ChatBuild:
                 os.environ[k] = old
 
 
-def _say_tables_offloaded(model_path, table_bytes: int) -> None:
-    """The server log's [stream] line of a build that reads
-    ``table_bytes`` of its tables from the file. Nothing for 0."""
+def _say_tables_offloaded(model_path, table_bytes: int,
+                          held_bytes: int = 0) -> None:
+    """The server log's [stream] lines of a build that reads
+    ``table_bytes`` of its tables from the file and holds ``held_bytes``
+    of them in memory until a reclaim drops them. Nothing for 0."""
+    if table_bytes <= 0 and held_bytes <= 0:
+        return
+    from gmlx.stream.budget import tables_held, tables_offloaded
+
+    from .capacity import table_label
+
+    label = table_label(str(model_path))
     if table_bytes > 0:
-        from gmlx.stream.budget import tables_offloaded
-
-        from .capacity import table_label
-
         _log.warning("[stream] %s: %s", model_path,
-                     tables_offloaded(table_label(str(model_path)),
-                                      table_bytes))
+                     tables_offloaded(label, table_bytes))
+    if held_bytes > 0:
+        _log.warning("[stream] %s: %s", model_path,
+                     tables_held(label, held_bytes))
 
 
 def _clear_table_step(model_path) -> None:

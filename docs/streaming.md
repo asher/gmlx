@@ -157,6 +157,12 @@ KB per token. Each load that reads its tables from the file says so:
 [stream] per-layer embedding table of 28.8 GB offloaded to disk
 ```
 
+A `serve` load that holds its table says that instead:
+
+```text
+[stream] engram table of 63.4 GB held in memory, read from the file once another load or cache needs the room
+```
+
 When the memory free at load does not hold the experts even without the
 tables, they stream, and `serve` logs why. An entry that an older scan
 marked `stream: experts` streams them until `gmlx sync-models` drops the

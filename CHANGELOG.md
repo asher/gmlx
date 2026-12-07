@@ -49,6 +49,8 @@ adhere to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- `serve` logged Hy4-flash's engram table as offloaded to disk when it held
+  the table in memory; the log now says the table is held.
 - Hy4-flash and GLM-5.3-Flash replies on long prompts after a prompt cache hit
   now match the same request without the cache.
 - Hy4-flash reuses its prompt cache on a repeated prompt or a later chat turn
