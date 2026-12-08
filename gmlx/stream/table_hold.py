@@ -563,6 +563,7 @@ def _drop(h: _Holder) -> int:
         h.prep[0].wait(_WAIT_S)
         with _LOCK:
             prepared, h.prep[1] = h.prep[1], None
+    arrays = _holds_arrays(model)
     h.in_drop = True
     try:
         dropped = (drop_held_tables(model) if prepared is None
@@ -586,7 +587,7 @@ def _drop(h: _Holder) -> int:
         if prepared is not None:
             prepared.close()
     if dropped:
-        _settle(h.stream)
+        _settle(h.stream, clear=arrays)
         _log.warning("[tables] the tables held in memory, %.1f GB, are "
                      "read from the file: another load or cache needs the "
                      "room", dropped / 1e9)
@@ -606,7 +607,21 @@ def _drop(h: _Holder) -> int:
     return h.nbytes if dropped else 0
 
 
-def _settle(stream=None) -> None:
+def _holds_arrays(model) -> bool:
+    """Whether ``model`` holds a table as an MLX array of the file's bytes
+    (``table_pread.install_deferred_tables``), which goes to MLX's cache
+    when its last reader ends. A per-layer map does not."""
+    try:
+        from .table_stream import streamable_tables_for
+
+        return any(getattr(mod, "_kq_table_in_ram", False)
+                   for _, mod in streamable_tables_for(model,
+                                                       include_in_ram=True))
+    except Exception:
+        return True
+
+
+def _settle(stream=None, clear: bool = False) -> None:
     """On the worker, after its drop and before the waiter is told: wait
     for the steps the worker had on the GPU at its boundary (the next
     decode step a double-buffered loop submits ahead, a speculative
@@ -617,7 +632,8 @@ def _settle(stream=None) -> None:
     speculative round on a stream of its own
     (``gmlx.spec.helpers.generation_stream``). A table that is an array
     of the file's bytes goes to MLX's cache when its last step ends, and
-    the cache gives it back here."""
+    with ``clear`` the cache gives it back here; the cache other models
+    allocate from stays otherwise."""
     try:
         import mlx.core as mx
 
@@ -628,7 +644,8 @@ def _settle(stream=None) -> None:
         gen = getattr(spec, "generation_stream", None)
         if gen is not None:
             mx.synchronize(gen)
-        mx.clear_cache()
+        if clear:
+            mx.clear_cache()
     except Exception:
         _log.debug("[tables] waiting for a dropped table's steps failed",
                    exc_info=True)

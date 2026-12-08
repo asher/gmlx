@@ -298,6 +298,43 @@ def test_a_drop_in_a_speculative_round_waits_for_the_default_stream_step(
     assert out["left"] >= 0.9 * held, (out["left"], held)
 
 
+def test_a_dropped_map_leaves_the_mlx_cache_other_models_allocate_from(
+        q4_gguf):
+    """Qwen4's per-layer map is no MLX allocation, so its drop gives
+    nothing to MLX's cache: the buffers there, which the other models
+    allocate from, stay."""
+    path, table = q4_gguf
+    assert capacity.decide_cap([(path, None)])
+    ts.allow_table_hold(path)
+    arrays = _load(path)
+    model = _Model(arrays)
+    del arrays
+    mx.eval(model.parameters())
+    held = ts.hold_gathered_tables(model, path)
+    assert held == table
+    out: dict = {}
+
+    def worker():
+        th.hold(model, held, early=True)
+        th.at_step_boundary()
+        # 64 MB another model freed into MLX's cache, once the step that
+        # wrote it is done.
+        x = mx.arange(1 << 24, dtype=mx.float32)
+        mx.eval(x)
+        del x
+        mx.synchronize()
+        out["before"] = mx.get_cache_memory()
+        out["freed"] = th.reclaim_held_tables(held)
+        out["after"] = mx.get_cache_memory()
+
+    t = threading.Thread(target=worker, daemon=True)
+    t.start()
+    t.join(60)
+    assert not t.is_alive()
+    assert out["freed"] == held and out["before"] >= 1 << 26
+    assert out["after"] >= out["before"], out
+
+
 # 128 MiB of F8_E4M3 rows: well above the noise of MLX's cache.
 HY_ROWS, HY_DIMS = 1 << 17, 1024
 
