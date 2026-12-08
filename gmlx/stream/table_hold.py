@@ -358,10 +358,18 @@ def give_way(need: int) -> int:
     end = now + _WAIT_S
     with _LOCK:
         hs = list(_HOLDERS.values())
+        # Its own tables wait for its next boundary: a worker that waits
+        # on them is not waited on, and its tables are not asked for, so
+        # the asks go on to those of workers that can drop.
+        guard = not serving and any(h.thread == me for h in hs)
+        cycle = ({h.thread for h in hs
+                  if h.thread != me and _reaches(h.thread, me)}
+                 if guard else set())
         counted = [h for h in hs
                    if h.asked and h.steps and h.asker == me
                    and h.asked_at > now - _WAIT_S
-                   and (serving or h.thread != me)]
+                   and (serving or h.thread != me)
+                   and h.thread not in cycle]
         got = sum(h.nbytes for h in counted)
         picks = []
         for h in sorted(hs, key=lambda h: (not h.early, h.thread != me,
@@ -369,7 +377,8 @@ def give_way(need: int) -> int:
             if got >= need:
                 break
             if (h.asked or h.ref() is None or not h.steps
-                    or (h.thread == me and not serving)):
+                    or (h.thread == me and not serving)
+                    or h.thread in cycle):
                 continue
             h.asked = True
             h.asked_at = now
@@ -377,13 +386,9 @@ def give_way(need: int) -> int:
             got += h.nbytes
             picks.append(h)
         counted += picks
-        if not serving and any(h.thread == me for h in hs):
-            # Its own tables wait for its next boundary: a worker that
-            # waits on them is not waited on.
-            others = {h.thread for h in counted if h.thread != me}
-            cycle = {t for t in others if _reaches(t, me)}
-            counted = [h for h in counted if h.thread not in cycle]
-            _BLOCKED[me] = frozenset(others - cycle)
+        if guard:
+            _BLOCKED[me] = frozenset(h.thread for h in counted
+                                     if h.thread != me)
     for h in picks:
         if h.thread != me:
             _prepare(h)

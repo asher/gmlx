@@ -1242,10 +1242,11 @@ def test_two_holder_workers_in_a_pass_short_into_each_other_s_table(
         monkeypatch):
     # The same two workers, each in a pass that read its table: neither
     # drops its table before its next step boundary. Hy4-flash's cache
-    # waits for Qwen4's drop; Qwen4's then asks for Hy4-flash's table and,
-    # its own waited on, does not wait: it evicts what is short of the
-    # memory free. At its next boundary Qwen4 drops its table, which
-    # Hy4-flash's cache waited for; at Hy4-flash's, Hy4-flash's drops.
+    # waits for Qwen4's drop; Qwen4's, its own table waited on, neither
+    # waits for Hy4-flash's worker nor asks for its table, whose drop it
+    # could not use: it evicts what is short of the memory free. At its
+    # next boundary Qwen4 drops its table, which Hy4-flash's cache waited
+    # for; Hy4-flash keeps its own.
     monkeypatch.setattr(th, "_WAIT_S", 5.0)
     free = {"b": 10 * GB}
     two = _two_holders(monkeypatch, free, mid_pass=True)
@@ -1256,7 +1257,8 @@ def test_two_holder_workers_in_a_pass_short_into_each_other_s_table(
         assert _until(lambda: len(two.out) == 2, 4.0)
         assert all(made and took < 1.0 for made, took in two.out.values()), \
             two.out
-        assert _until(lambda: not th._HOLDERS) and free["b"] == 87 * GB
+        assert _until(lambda: two.holder("q4") is None)
+        assert not two.holder("hy").asked and free["b"] == 24 * GB
         assert two.seen == [(40 * GB, 10 * GB, 10 * GB),
                             (20 * GB, 24 * GB, 24 * GB)], two.seen
     finally:
@@ -1336,6 +1338,85 @@ def test_a_flush_s_next_step_waits_on_a_cache_lock_between_two_passes(
         t.join(10)
         th.released(q4)
         th.released(hy)
+
+
+@pytest.mark.parametrize("asked_before", [False, True],
+                         ids=["unasked", "asked_before"])
+def test_a_holder_in_a_pass_asks_a_free_table_past_one_that_waits_on_it(
+        monkeypatch, asked_before):
+    # This thread's worker holds its 20 GB table and reads it for a pass
+    # it has not submitted, beside 10 GB free. Qwen4's worker holds its
+    # 14 GB table, marked early, and waits under its own prompt cache lock
+    # for this worker's table. A third worker holds a 30 GB table and
+    # steps. This worker's prompt cache, 10 GB short, cannot wait on
+    # Qwen4's worker, which waits on it: it asks for the third table, as
+    # main would, waits for its step and evicts nothing. Qwen4's table is
+    # not asked for; or this worker asked for it before Qwen4's wait
+    # began, and that drop, which cannot come before this worker's own,
+    # counts nothing.
+    from gmlx._vendor.mlx_vlm import apc
+    from gmlx.cache.apc_manager import GmlxAPCManager
+
+    monkeypatch.setattr(th, "_WAIT_S", 3.0)
+    free = {"b": 10 * GB}
+    seen: list = []
+    monkeypatch.setattr(apc.APCManager, "_make_room",
+                        lambda self, n, retain_bytes=0: seen.append(
+                            (n, self._memory_headroom(), free["b"])) or True)
+    mgrs = []
+    for _ in range(2):
+        mgr = GmlxAPCManager(num_blocks=8, block_size=16)
+        mgr.memory_reserve_bytes = 0
+        monkeypatch.setattr(mgr, "_memory_headroom",
+                            _headroom(mgr, free, "b"))
+        mgrs.append(mgr)
+    mine, q4 = type("Model", (), {})(), type("Model", (), {})()
+    th.hold(mine, 20 * GB)
+    th.at_step_boundary()
+    free3 = _Paced(monkeypatch, 30 * GB, free)
+    tpr.drop_held_tables.sizes.update({id(mine): 20 * GB, id(q4): 14 * GB})
+    out: dict = {}
+    held, asked = threading.Event(), threading.Event()
+
+    def q4_worker():
+        th.hold(q4, 14 * GB, early=True)
+        th.at_step_boundary()
+        held.set()
+        asked.wait(5)
+        th.reading()
+        with mgrs[1].lock:
+            out["q4"] = mgrs[1]._make_room(25 * GB)
+        th.at_step_boundary()
+
+    t = threading.Thread(target=q4_worker, daemon=True)
+    step = threading.Timer(0.3, free3.step)
+    try:
+        t.start()
+        assert held.wait(5)
+        if asked_before:
+            assert th.reclaim_held_tables(14 * GB, wait=False,
+                                          early=True) == 0
+            assert th._HOLDERS[id(q4)].asked
+        asked.set()
+        assert _until(lambda: id(mine) in th._HOLDERS
+                      and th._HOLDERS[id(mine)].asked)
+        th.reading()
+        step.start()
+        made, took = _quick(mgrs[0]._make_room, 20 * GB)
+        assert made and took < 2.0
+        assert free3.holder.asked and free3.holder.done.is_set()
+        assert th._HOLDERS[id(q4)].asked == asked_before
+        assert seen[0] == (20 * GB, 40 * GB, 40 * GB), seen
+        th.at_step_boundary()
+        t.join(5)
+        assert out["q4"] and not th._HOLDERS.get(id(mine))
+    finally:
+        asked.set()
+        step.join()
+        free3.stop()
+        th.released(mine)
+        t.join(5)
+        th.released(q4)
 
 
 def test_a_read_of_a_held_table_ends_the_worker_s_time_between_passes():
