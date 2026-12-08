@@ -2106,6 +2106,129 @@ def test_a_shed_counts_a_load_s_drop_it_watched_once(
         q4.stop()
 
 
+class _Bytes:
+    """Stands for a held table's array: ``on_release`` runs as the drop
+    lets go of it, the table's bytes still in memory."""
+
+    nbytes = 0
+
+    def __init__(self, on_release=None):
+        self.on_release = on_release
+
+    def __del__(self):
+        if self.on_release is not None:
+            self.on_release()
+
+
+def _own_holder(monkeypatch, nbytes, drop, arrays=None):
+    """A model the calling thread loaded and steps, holding ``nbytes`` of
+    tables whose drop is ``drop``; an ask of its own runs the drop
+    inline."""
+    monkeypatch.setattr(th, "_LETTING_GO", [], raising=False)
+    model = type("Model", (), {})()
+    monkeypatch.setattr(tpr, "drop_held_tables", drop)
+    if arrays is not None:
+        monkeypatch.setattr(th, "_held_arrays", lambda m: arrays())
+    th.hold(model, nbytes)
+    th.at_step_boundary()
+    return model, th._HOLDERS[id(model)]
+
+
+def test_a_watch_made_while_a_drop_lets_go_of_its_table_lists_it(
+        monkeypatch):
+    # The drop marked the table gone and is letting go of its bytes: a
+    # shed that measures the memory then finds them in it, so its watch
+    # lists the table and reads its bytes back as another's drop, not as
+    # memory it recovered. Once the drop is done the watch lists it no
+    # more.
+    held = int(10e9)
+    seen: list = []
+    box: dict = {}
+
+    def on_release():
+        h = box["h"]
+        seen.append((h.gone, th.watch_drops()))
+
+    model, h = _own_holder(monkeypatch, held, lambda m, **k: held,
+                           arrays=lambda: [_Bytes(on_release)])
+    box["h"] = h
+    assert th.reclaim_held_tables(held) == held
+    (gone, watched), = seen
+    assert gone and any(h is w for w in watched)
+    assert th.dropped_for_others(watched, None) == held
+    assert th.watch_drops() == []
+
+
+def test_a_table_its_drop_let_go_of_is_no_room_a_reclaim_still_waits_for(
+        monkeypatch):
+    # Between the release of the table's bytes and the holder's leave
+    # (the clear of MLX's cache, the log line) the memory measured shows
+    # the bytes free: they count as freed, and not as room still to come
+    # on top of it.
+    held = int(10e9)
+    seen: list = []
+    model, h = _own_holder(monkeypatch, held, lambda m, **k: held,
+                           arrays=lambda: [_Bytes()])
+    tables = th.Held()
+    assert tables.nbytes == held
+    monkeypatch.setattr(th, "_holds_arrays", lambda m: True)
+    monkeypatch.setattr(th, "_clear_cache", lambda: seen.append(
+        (h.done.is_set(), th.dropping(), tables.dropping(), tables.freed(),
+         tables.unfreed())))
+    assert th.reclaim_held_tables(held) == held
+    assert seen == [(False, 0, 0, held, 0)], seen
+    assert (th.dropping(), tables.dropping(), tables.freed()) == (0, 0, held)
+
+
+def test_a_drop_that_fails_partway_reports_the_bytes_that_left(monkeypatch):
+    # The drop raised after a part of its tables left memory: the rest is
+    # the model's weight, and a shed that watched reads the part that
+    # left back as the drop's, not as memory it recovered.
+    import gmlx.stream.table_stream as ts
+
+    held, part = int(10e9), int(4e9)
+    told: list = []
+
+    class _Owner:
+        def failed(self):
+            told.append(1)
+
+    owner = _Owner()
+    th.on_drop_failed(owner.failed)
+
+    def drop(m, **k):
+        raise ts.DropError(part)
+
+    model, h = _own_holder(monkeypatch, held, drop,
+                           arrays=lambda: [_Bytes()])
+    watched = th.watch_drops()
+    assert any(h is w for w in watched)
+    assert th.reclaim_held_tables(held) == 0
+    assert th.dropped_for_others(watched, None) == part
+    assert th.failed_bytes(model) == held - part and told == [1]
+    assert h.done.is_set() and not h.freed and th._HOLDERS == {}
+
+
+def test_a_drop_whose_arrays_cannot_be_told_reports_none_as_left(
+        monkeypatch):
+    # The walk of the model's tables failed, so the drop cannot tell
+    # whether its map stays MLX-tracked, its bytes in memory: a watch
+    # reads back none of them as out of memory.
+    import gmlx.stream.table_stream as ts
+
+    held = int(10e9)
+
+    def walk(model, every=False):
+        raise RuntimeError("injected: the tables cannot be walked")
+
+    monkeypatch.setattr(ts, "held_table_arrays", walk)
+    model, h = _own_holder(monkeypatch, held, lambda m, **k: held)
+    watched = th.watch_drops()
+    assert th.reclaim_held_tables(held) == held
+    assert h.freed and h.left == 0
+    assert th.dropped_for_others(watched, None) == 0
+
+
 def test_a_red_shed_counts_no_drop_a_load_asked_for_as_recovered(
         request, monkeypatch):
     # The orange shed beside a table a load asked for fails over to a row

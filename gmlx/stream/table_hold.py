@@ -75,9 +75,9 @@ _BLOCKED: dict[int, frozenset] = {}
 
 class _Holder:
     __slots__ = ("ref", "key", "nbytes", "seq", "thread", "steps", "asked",
-                 "done", "freed", "gone", "left", "wake", "record",
-                 "records", "recorded", "prep", "early", "in_drop",
-                 "asked_at", "asker", "stream", "__weakref__")
+                 "done", "freed", "gone", "left", "released", "wake",
+                 "record", "records", "recorded", "prep", "early",
+                 "in_drop", "asked_at", "asker", "stream", "__weakref__")
 
     def __init__(self, model, nbytes: int, record=None, early=False):
         self.ref = weakref.ref(model)
@@ -103,6 +103,9 @@ class _Holder:
         # MLX-tracked map stays in it.
         self.gone = False
         self.left = 0
+        # Set under the lock once the drop let go of the tables' bytes:
+        # from ``gone`` until then they may still be in memory.
+        self.released = False
         # Wakes the worker from its wait for a request (``at_step_boundary``).
         self.wake = None
         # (tokens of history a row hashes, the id that fills a short one),
@@ -210,6 +213,8 @@ def _leave(h: _Holder, freed: bool) -> None:
         h.freed = freed
         if freed and not h.gone:
             h.gone, h.left = True, h.nbytes
+        if freed and not any(h is g for g in _LETTING_GO):
+            h.released = True
         made = None
         if h.prep is not None:
             made, h.prep[1] = h.prep[1], None
@@ -225,6 +230,9 @@ def _leave(h: _Holder, freed: bool) -> None:
 # Holders whose model was collected, left at the next call here
 # (``_reap``).
 _GONE: collections.deque = collections.deque()
+# Holders a drop outside their worker's told gone while it still holds
+# their tables' bytes (``letting_go``).
+_LETTING_GO: list = []
 
 
 def _collected(href) -> None:
@@ -453,6 +461,28 @@ def released(model) -> None:
         _leave(h, True)
 
 
+def letting_go(model):
+    """Before ``released``, by a drop that lets go of ``model``'s tables
+    only after it: a watch lists the holder until ``let_go``, which takes
+    what this returns. None within its worker's drop, which keeps the
+    tables itself (``_drop``)."""
+    with _LOCK:
+        h = _HOLDERS.get(id(model))
+        if h is None or h.ref() is not model or h.in_drop:
+            return None
+        _LETTING_GO.append(h)
+    return h
+
+
+def let_go(h) -> None:
+    """The bytes of the tables of ``h`` (``letting_go``) left memory."""
+    if h is None:
+        return
+    with _LOCK:
+        _LETTING_GO[:] = [g for g in _LETTING_GO if g is not h]
+        h.released = h.gone
+
+
 def worker_exited() -> None:
     """The calling generation worker ends. The tables of the models it
     loaded are room no more, since no boundary will drop them, and a
@@ -584,20 +614,22 @@ class Held:
         """Bytes of these tables that left memory since the read."""
         _reap()
         return sum(h.nbytes for h in self._hs
-                   if h.done.is_set() and h.freed)
+                   if h.released or (h.done.is_set() and h.freed))
 
     def dropping(self) -> int:
         """Bytes of these tables a reclaim asked for whose drop has not
-        run yet (``reclaim_held_tables`` with ``wait`` False)."""
+        run yet (``reclaim_held_tables`` with ``wait`` False). One whose
+        drop let go of its bytes is out of memory: freed, and no room on
+        top of the memory measured."""
         return sum(h.nbytes for h in self._hs
-                   if h.asked and not h.done.is_set())
+                   if h.asked and not h.done.is_set() and not h.released)
 
     def unfreed(self) -> int:
         """Bytes of these tables still in memory that are room no more:
         asked for and not dropped yet, or left without a drop (a drop that
         failed, a worker that ended)."""
         return sum(h.nbytes for h in self._hs
-                   if (h.asked or h.done.is_set())
+                   if (h.asked or h.done.is_set()) and not h.released
                    and not (h.done.is_set() and h.freed))
 
 
@@ -675,30 +707,36 @@ def dropping(early: bool | None = None, mine: bool = False,
     yet: room no more, and still in memory until their worker's next step
     boundary. One whose worker has not reached it within ``_WAIT_S`` of
     the ask is not counted, as a reclaim that waited for it would have
-    stopped waiting. ``early`` as in ``reclaimable_bytes``; ``mine``: only
-    those the calling thread asked for; ``since``: only those asked at or
-    after that ``time.monotonic()``."""
+    stopped waiting. One whose drop let go of its bytes is not counted
+    either, while the drop ends: the memory measured shows them free.
+    ``early`` as in ``reclaimable_bytes``; ``mine``: only those the
+    calling thread asked for; ``since``: only those asked at or after
+    that ``time.monotonic()``."""
     _reap()
     after = time.monotonic() - _WAIT_S
     me = threading.get_ident()
     with _LOCK:
         return sum(h.nbytes for h in _HOLDERS.values()
                    if h.asked and h.steps and _of(h, early)
+                   and not h.released
                    and h.asked_at > after and (not mine or h.asker == me)
                    and (since is None or h.asked_at >= since))
 
 
 def watch_drops() -> list:
-    """The held tables whose bytes are in memory, for
+    """The held tables whose bytes are or may be in memory, for
     ``dropped_for_others``: a caller that measured the memory just before
     reads back later the bytes of those that left it in between for
     another asker. A drop marks a table gone before it lets go of the
-    table's bytes (``_drop``), so each table watched was in the memory
-    measured."""
+    table's bytes and released after (``_drop``), so each table watched
+    and not gone was in the memory measured, and one gone and not
+    released, whose bytes are leaving, is watched still: it counts as
+    another's drop, never as memory the caller recovered."""
     _reap()
     with _LOCK:
-        return [h for h in _HOLDERS.values()
-                if not h.gone and h.ref() is not None]
+        hs = list(_HOLDERS.values())
+        hs += [h for h in _LETTING_GO if not any(h is g for g in hs)]
+        return [h for h in hs if not h.released and h.ref() is not None]
 
 
 def dropped_for_others(watched, since: float | None) -> int:
@@ -797,6 +835,8 @@ def _drop(h: _Holder) -> int:
     # their bytes leave memory where the drop lets go of them, after it
     # marked the holder ``gone``, which a watch reads (``watch_drops``).
     keep = _held_arrays(model)
+    # None: the arrays cannot be told, nor whether they stay in memory.
+    told, keep = keep is not None, keep or []
     h.in_drop = True
     try:
         dropped = (drop_held_tables(model) if prepared is None
@@ -809,6 +849,9 @@ def _drop(h: _Holder) -> int:
             _log.warning("[tables] dropping a held table failed; %.1f GB "
                          "of it stay in memory", (h.nbytes - gone) / 1e9,
                          exc_info=True)
+            # A watch reads back the bytes that did leave as this drop's.
+            with _LOCK:
+                h.left, h.gone = gone, bool(gone)
             keep.clear()
             _failed(h, model, h.nbytes - gone)
             return 0
@@ -822,7 +865,8 @@ def _drop(h: _Holder) -> int:
             prepared.close()
     if dropped:
         _settle(h.stream)
-    left = (max(0, min(h.nbytes, int(dropped) - _staying(model, keep)))
+    staying = _staying(model, keep) if told else h.nbytes
+    left = (max(0, min(h.nbytes, int(dropped) - staying))
             if dropped else 0)
     with _LOCK:
         h.left = left
@@ -830,6 +874,9 @@ def _drop(h: _Holder) -> int:
     # Outside the lock, which every step boundary takes: the release of a
     # map waits on Metal.
     keep.clear()
+    with _LOCK:
+        # Out of memory from here: room no more (``dropping``).
+        h.released = h.gone
     if dropped:
         if arrays:
             _clear_cache()
@@ -922,14 +969,15 @@ def _staying(model, keep) -> int:
     return sum(int(a.nbytes) for a in keep if id(a) in now)
 
 
-def _held_arrays(model) -> list:
-    """``table_stream.held_table_arrays`` of ``model``, or none."""
+def _held_arrays(model) -> list | None:
+    """``table_stream.held_table_arrays`` of ``model``, or None when they
+    cannot be told."""
     try:
         from .table_stream import held_table_arrays
 
         return held_table_arrays(model)
     except Exception:
-        return []
+        return None
 
 
 def _default_stream():

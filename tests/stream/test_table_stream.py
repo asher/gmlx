@@ -380,6 +380,9 @@ def test_flash_next_table_reads_keep_a_row_cache(monkeypatch, model_type,
     env = dict(user)
     monkeypatch.setattr(ts, "_KQ_ENV", env)
     monkeypatch.setattr(ts, "_FILE_ROWS_MAX", None)
+    # The fresh latch takes the stand-in's count of 0 as the count seen;
+    # the process's own comes back when the test ends.
+    monkeypatch.setattr(ts, "_FILE_ROWS_FAILED", ts._FILE_ROWS_FAILED)
     monkeypatch.setattr(ts, "_ROWS_CACHE_SET", False)
     seen = []
     fake = SimpleNamespace(

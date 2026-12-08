@@ -872,12 +872,15 @@ def test_a_lazy_mxfp8_table_decodes_as_the_host_read_does(
 
 def test_a_lazy_read_of_a_row_past_the_table_raises_on_the_next_call(
         table_gguf, monkeypatch):
+    import mlx_kquant as kq
+
     path, _raw = table_gguf
     src = _sources(path, monkeypatch)
     _lazy(monkeypatch)
     table = _engram_table()
     install_deferred_tables(_FakeModel(table), src)
     s = table._kq_table_source
+    before = kq.file_rows_failures()
     try:
         mx.eval(table(mx.array([[ROWS + 5]])))
         with pytest.raises(OSError, match="could not be read"):
@@ -885,6 +888,9 @@ def test_a_lazy_read_of_a_row_past_the_table_raises_on_the_next_call(
         mx.eval(table(mx.array([[1]])))  # the count is settled
     finally:
         s.close()
+        # mlx-kquant's count is process-wide and never resets: the table
+        # stream reads it too, and this test's failed row is none of its.
+        ts._FILE_ROWS_FAILED += kq.file_rows_failures() - before
 
 
 # --- a table held in memory as its bytes (hy_v4_flash F8_E4M3) ------------
