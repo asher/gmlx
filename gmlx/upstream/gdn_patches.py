@@ -38,7 +38,9 @@ def gpu_active() -> bool:
 
 @lru_cache(maxsize=None)
 def gdn_sg(B: int) -> int:
-    """Simdgroups per (batch, head) tile of the fused GDN decode kernel.
+    """Simdgroups per (batch, head) tile of the fused GDN decode kernel's
+    one-threadgroup form, and so the order of its norm's sums, which the
+    spread form keeps (``_gdn_decode_launch``).
 
     ``mx.fast.metal_kernel`` emits no ``max_total_threads_per_threadgroup``
     launch bound, so the compiled pipeline's thread ceiling is register-
@@ -492,75 +494,166 @@ _GDN_CS_V = """    if (lane == 0) {
 
 
 def _gdn_decode_src(replay: bool, split: bool) -> str:
+    """The one-threadgroup-a-head form: a simdgroup takes Dv / SG rows in
+    turn and the threadgroup takes the gated norm. The spread form below
+    is built from it and keeps its bits."""
     src = _GDN_FUSED_DECODE_TEMPLATE.replace(
         "/*REPLAY*/\n", _GDN_DECODE_REPLAY if replay else "")
     src = src.replace("/*CI*/\n", _GDN_CI_SPLIT if split else _GDN_CI_JOINED)
     return src.replace("/*CS*/", _GDN_CS_QK + _GDN_CS_V if split else "")
 
 
-_GDN_FUSED_DECODE_SRC = _gdn_decode_src(False, False)
-_GDN_FUSED_DECODE_REPLAY_SRC = _gdn_decode_src(True, False)
+# The decode step over P threadgroups a value head, of SG simdgroups each
+# taking Dv / (P * SG) state rows, the row's float ops those of the form
+# above. A head's rows meet only in the gated output norm, so every
+# threadgroup writes its rows' outputs (o_raw), and the last threadgroup of
+# the head to finish takes the norm: a device counter a (row, head), added
+# to once by every threadgroup and read mod P, so it is never reset (P is a
+# power of two, which divides the counter's wrap). The norm adds the
+# squares in the one-threadgroup form's order: NG groups of GS rows, a
+# group's squares in turn, then the groups in turn. Outputs, states and
+# windows are that form's bits.
+_GDN_SPREAD_NORM = r"""
+    atomic_thread_fence(mem_flags::mem_device, memory_order_seq_cst, thread_scope_device);
+    threadgroup uint last_sh;
+    threadgroup_barrier(mem_flags::mem_device);
+    if (lane == 0 && sg == 0) {
+        atomic_thread_fence(mem_flags::mem_device, memory_order_seq_cst, thread_scope_device);
+        uint old = atomic_fetch_add_explicit(
+            ((device atomic_uint*)cnt) + n, 1u, memory_order_relaxed);
+        last_sh = (old % (uint)P) == (uint)(P - 1) ? 1u : 0u;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (last_sh == 0u) return;
+    atomic_thread_fence(mem_flags::mem_device, memory_order_seq_cst, thread_scope_device);
+    threadgroup float o_sh[Dv];
+    threadgroup float g_sh[NG];
+    uint t = sg * 32 + lane;
+    for (uint r = t; r < (uint)Dv; r += SG * 32)
+        o_sh[r] = atomic_load_explicit(
+            ((device atomic_float*)o_raw) + n * Dv + r, memory_order_relaxed);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (t < (uint)NG) {
+        float s = 0.0f;
+        for (int i = 0; i < GS; ++i) { float o = o_sh[t * GS + i]; s += o * o; }
+        g_sh[t] = s;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float tot = 0.0f;
+    for (int s = 0; s < NG; ++s) tot += g_sh[s];
+    float rms_denom = rsqrt(tot / (float)Dv + 1e-6f);
+    for (uint r = t; r < (uint)Dv; r += SG * 32) {
+        float xn = o_sh[r] * rms_denom * (float)norm_weight[r];
+        float zv = (float)z[n * Dv + r];
+        float sig = 1.0f / (1.0f + exp(-zv));
+        float gate = GATE_SIGMOID ? sig : zv * sig;
+        y[n * Dv + r] = (InT)(gate * xn);
+    }
+"""
 
-_gdn_fused_decode_kernel = (
-    _metal_kernel(
-        name="gmlx_gated_delta_fused_decode",
-        input_names=[
-            "conv_input",
-            "conv_weight",
-            "a",
-            "b",
-            "A_log",
-            "dt_bias",
-            "state_in",
-            "z",
-            "norm_weight",
-        ],
-        output_names=["y", "state_out"],
-        source=_GDN_FUSED_DECODE_SRC,
-    )
-    if mx.metal.is_available()
-    else None
-)
 
-_gdn_fused_decode_replay_kernel = (
-    _metal_kernel(
-        name="gmlx_gated_delta_fused_decode_replay",
-        input_names=[
-            "conv_input",
-            "conv_weight",
-            "a",
-            "b",
-            "A_log",
-            "dt_bias",
-            "state_in",
-            "z",
-            "norm_weight",
-            "rd",
-            "rk",
-            "rg",
-            "R",
-        ],
-        output_names=["y", "state_out"],
-        source=_GDN_FUSED_DECODE_REPLAY_SRC,
-    )
-    if mx.metal.is_available()
-    else None
-)
+def _sub(text: str, *pairs) -> str:
+    """``text`` with each (old, new) of ``pairs`` replaced, every old
+    found once."""
+    for a, b in pairs:
+        assert text.count(a) == 1, a
+        text = text.replace(a, b)
+    return text
 
+
+def _gdn_spread_src(replay: bool, split: bool) -> str:
+    head, rest = _GDN_FUSED_DECODE_TEMPLATE.split("    float my_out[n_dv];\n")
+    rows, tail = rest.split("    if (lane == 0) sumsq_sh[sg] = my_sumsq;\n")
+    assert tail.endswith("/*CS*/")
+    head = _sub(
+        head,
+        ("uint n = thread_position_in_grid.z;",
+         "uint part = thread_position_in_grid.z % P;\n"
+         "    uint n = thread_position_in_grid.z / P;"),
+        ("constexpr int n_dv = Dv / SG;",
+         "constexpr int rows_tg = Dv / P;\n    constexpr int n_dv = rows_tg / SG;"),
+        ("    threadgroup float sumsq_sh[SG];\n", ""))
+    rows = _sub(
+        rows,
+        ("    float my_sumsq = 0.0f;\n", ""),
+        ("int dv = sg * n_dv + td;", "int dv = part * rows_tg + sg * n_dv + td;"),
+        ("        my_out[td] = out;\n        if (lane == 0) my_sumsq += out * out;\n",
+         "        if (lane == 0)\n            atomic_store_explicit(((device atomic_float*)o_raw)"
+         " + n * Dv + dv, out, memory_order_relaxed);\n"))
+    cs = (_sub(_GDN_CS_QK, ("&& sg == 0)", "&& sg == 0 && part == 0)"))
+          + _sub(_GDN_CS_V, ("hv_idx * Dv + sg * n_dv + td;",
+                             "hv_idx * Dv + part * rows_tg + sg * n_dv + td;"))
+          if split else "")
+    src = head + rows + cs + _GDN_SPREAD_NORM
+    src = src.replace("/*REPLAY*/\n", _GDN_DECODE_REPLAY if replay else "")
+    return src.replace("/*CI*/\n", _GDN_CI_SPLIT if split else _GDN_CI_JOINED)
+
+
+_GDN_JOINED_INPUTS = ["conv_input", "conv_weight", "a", "b", "A_log",
+                      "dt_bias", "state_in", "z", "norm_weight"]
 _GDN_SPLIT_INPUTS = ["conv_state", "qkv", "conv_weight", "a", "b", "A_log",
                      "dt_bias", "state_in", "z", "norm_weight"]
+_GDN_REPLAY_INPUTS = ["rd", "rk", "rg", "R"]
+
+
+def _gdn_decode_kernel(replay: bool, split: bool):
+    """The spread decode kernel: the window joined or split, with or
+    without a pending replay. Outputs y, the state, the next window (split
+    only) and o_raw, the rows' outputs before the norm."""
+    return _metal_kernel(
+        name=("gmlx_gated_delta_split_decode" if split
+              else "gmlx_gated_delta_fused_decode") + ("_replay" if replay else ""),
+        input_names=(_GDN_SPLIT_INPUTS if split else _GDN_JOINED_INPUTS)
+        + (_GDN_REPLAY_INPUTS if replay else []) + ["cnt"],
+        output_names=["y", "state_out"] + (["conv_out"] if split else []) + ["o_raw"],
+        source=_gdn_spread_src(replay, split),
+    )
+
+
+_gdn_fused_decode_kernel = (
+    _gdn_decode_kernel(False, False) if mx.metal.is_available() else None)
+_gdn_fused_decode_replay_kernel = (
+    _gdn_decode_kernel(True, False) if mx.metal.is_available() else None)
 _gdn_split_decode_kernels = (
-    tuple(
-        _metal_kernel(
-            name="gmlx_gated_delta_split_decode" + ("_replay" if r else ""),
-            input_names=_GDN_SPLIT_INPUTS + (["rd", "rk", "rg", "R"] if r else []),
-            output_names=["y", "state_out", "conv_out"],
-            source=_gdn_decode_src(r, True),
-        )
-        for r in (False, True))
+    tuple(_gdn_decode_kernel(r, True) for r in (False, True))
     if mx.metal.is_available()
     else None
 )
+
+
+@lru_cache(maxsize=None)
+def gdn_decode_parts() -> int:
+    """Threadgroups a value head of the decode kernel at most
+    (``GMLX_GDN_DECODE_PARTS``, a power of two; 1 takes one threadgroup a
+    head)."""
+    n = env_int("GMLX_GDN_DECODE_PARTS", 8)
+    return n if n >= 1 and n & (n - 1) == 0 else 8
+
+
+def _gdn_decode_launch(Dv: int, SG: int) -> tuple[int, int]:
+    """(P, simdgroups) of the decode kernel: P threadgroups a head of 8
+    simdgroups, two rows a simdgroup at Dv = 128, P halved until 8
+    simdgroups split the head's share; else one threadgroup a head of the
+    norm order's SG simdgroups."""
+    P = gdn_decode_parts()
+    while P > 1:
+        if Dv % (P * 8) == 0:
+            return P, 8
+        P //= 2
+    return 1, SG
+
+
+def _gdn_decode_counts(gdn, n: int) -> mx.array:
+    """The layer's decode counters (uint32, at least ``n``), kept on it.
+    Each call adds P to every slot it uses, so a slot is 0 mod P between
+    calls and a larger array needs no copy. At least 8: metal_kernel binds
+    a smaller input in constant memory, which the kernel cannot write."""
+    c = gdn.__dict__.get("_gdn_decode_cnt")
+    if c is None or c.size < n:
+        c = mx.zeros((max(n, 8),), dtype=mx.uint32)
+        mx.eval(c)
+        gdn.__dict__["_gdn_decode_cnt"] = c
+    return c
 
 _FUSED_DECODE_PATCH = ClassPatch()
 
@@ -726,6 +819,8 @@ def _gdn_fused_decode_body(self, inputs, cache, *, vlm_cache_advance=False,
     if split:
         kernel = _gdn_split_decode_kernels[int(pend is not None)]
     tiled = _kv_heads_tiled(self)
+    Hv = self.num_v_heads
+    P, SGL = _gdn_decode_launch(Dv, SG)
     outs = kernel(
         inputs=[
             *win,
@@ -738,6 +833,7 @@ def _gdn_fused_decode_body(self, inputs, cache, *, vlm_cache_advance=False,
             z,
             self.norm.weight,
             *replay,
+            _gdn_decode_counts(self, B * Hv),
         ],
         template=[
             ("InT", in_dt),
@@ -745,19 +841,25 @@ def _gdn_fused_decode_body(self, inputs, cache, *, vlm_cache_advance=False,
             ("Dk", self.head_k_dim),
             ("Dv", Dv),
             ("Hk", self.num_k_heads),
-            ("Hv", self.num_v_heads),
+            ("Hv", Hv),
             ("K_size", self.conv_kernel_size),
-            ("SG", SG),
+            ("P", P),
+            ("SG", SGL),
+            # The norm's order: SG groups of Dv / SG rows.
+            ("NG", SG),
+            ("GS", Dv // SG),
             ("TILED", tiled),
             ("CONV_BF16", 1),
             # output gate: silu(z) (qwen3.5) or sigmoid(z) (qwen4exp)
             ("GATE_SIGMOID", int(bool(getattr(self, "gdn_gate_sigmoid", False)))),
         ],
-        grid=(32, SG, B * self.num_v_heads),
-        threadgroup=(32, SG, 1),
-        output_shapes=[(B, 1, self.num_v_heads, Dv), state.shape] + (
-            [(B, self.conv_kernel_size - 1, self.conv_dim)] if split else []),
-        output_dtypes=[in_dt, state.dtype] + ([in_dt] if split else []),
+        grid=(32, SGL, B * Hv * P),
+        threadgroup=(32, SGL, 1),
+        output_shapes=[(B, 1, Hv, Dv), state.shape] + (
+            [(B, self.conv_kernel_size - 1, self.conv_dim)] if split else [])
+        + [(B * Hv * Dv,)],
+        output_dtypes=[in_dt, state.dtype] + ([in_dt] if split else [])
+        + [mx.float32],
     )
     y, state = outs[0], outs[1]
     if split:
