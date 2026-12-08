@@ -818,3 +818,200 @@ def test_a_row_joining_into_a_width_no_acceptance_wins_trips_first():
     assert out and all(meta["round_len"] == 1 for _, meta in out)
     assert len(out[0][0]) == 4
     assert any("park: B=4" in m for m in spec._width_cap_logged)
+
+
+def _judged(p, plain_ms):
+    """A window of 31.6 ms rounds of 2 tokens at 8 rows, then the parked
+    steps that judge it, of ``plain_ms`` each."""
+    p.left = 0
+    p.rearm()
+    for _ in range(3):
+        p.spec_round(8, 31.6, 2.0, 2)
+    for _ in range(spec._PARK_PROBE):
+        p.plain_round(8, plain_ms)
+
+
+def _run_out(p):
+    """Plain steps at 8 rows until the width's verdict runs out."""
+    steps = 0
+    while p.never(8):
+        p.plain_round(8, 15.62)
+        steps += 1
+    return steps
+
+
+def test_a_first_verdict_is_short_and_doubles_when_judged_again():
+    """Another model's worker can stretch a window's rounds unseen: a
+    first verdict lasts one cooldown of plain steps. A width judged the
+    same again after it runs out stays plain twice as long, up to the
+    park's longest cooldown; a bound its steps beat, or a window that
+    wins, starts it over."""
+    lm = object()
+    spec._PLAIN_STEP_MS[(id(lm), 8)] = [15.62]
+    p = _BatchPark(lm)
+    longest = spec._PARK_COOL_MAX * spec._PARK_COOLDOWN
+    for steps in (4, 8, 16, 32, 64, 128, longest, longest):
+        _judged(p, 15.62)
+        assert p.never(8)
+        assert _run_out(p) == steps
+    # 2 steps of 20 ms beat the round: not a width no acceptance wins.
+    _judged(p, 20.0)
+    assert not p.never(8)
+    for steps in (4, 8):
+        _judged(p, 15.62)
+        assert _run_out(p) == steps
+    # A winning window (5 tokens a row in 31.6 ms) starts it over too.
+    p.left = 0
+    p.rearm()
+    for _ in range(3):
+        assert p.spec_round(8, 31.6, 5.0, 2) is None
+    _judged(p, 15.62)
+    assert _run_out(p) == 4
+    # The doubling goes with its target.
+    assert (id(lm), 8) in spec._PARK_NEVER_LEN
+    spec._plain_target_gone(id(lm))
+    assert not spec._PARK_NEVER_LEN
+
+
+def test_a_parked_step_after_a_held_one_is_not_the_batchs_own(monkeypatch):
+    """The consumer holds every other parked step 25 ms: the step after
+    each finished its forward under the hold and takes 2 ms of wall time.
+    Those are not plain steps to judge by: 2 steps of the one quiet 15 ms
+    step beat the 25 ms round, and one step is too few for a verdict."""
+    monkeypatch.setattr(spec, "_PARK_PROBE", 8)
+    lm = object()
+    spec._PLAIN_STEP_MS[(id(lm), 8)] = [15.0]
+    p = _BatchPark(lm)
+    for _ in range(3):
+        lost = p.spec_round(8, 25.0, 1.0, 2)
+    assert lost is not None
+    steps = [(15.0, 0.0), (40.0, 25.0)] + [(2.0, 0.0), (40.0, 25.0)] * 2
+    steps += [(2.0, 0.0), (15.0, 0.0)]
+    assert len(steps) == spec._PARK_PROBE
+    for ms, host in steps:
+        p.plain_round(8, ms, host=host)
+    assert p.bound is None and not p.never(8)
+    # The same steps with none held: 2 steps of 2 ms lose to no round.
+    p.left = 0
+    p.rearm()
+    for _ in range(3):
+        p.spec_round(8, 25.0, 1.0, 2)
+    for _ in range(spec._PARK_PROBE):
+        p.plain_round(8, 2.0)
+    assert p.never(8)
+
+
+def test_a_cap_gated_batch_runs_a_verdict_down_and_rearms(monkeypatch):
+    """Cap 2: a batch of three forms gated by the cap, and 2 rows is a
+    width no acceptance wins for 6 more plain steps. Row 0 finishes: the
+    2 rows left decode those steps plain, the verdict runs out, and the
+    batch arms."""
+    monkeypatch.setattr(spec, "_RESUME_MIN_REMAINING", 0)
+    lm = _VerifyEchoLM()
+    spec._PARK_NEVER[(spec._plain_key(lm), 2)] = [6, 31.6, 2, 15.62]
+    d = _ArmableDrafter(cap=2)
+    d.batch_park = True
+
+    def finish_row0(orig, tok):
+        return orig == 0 and len(lm.plain_widths) >= 3
+
+    out, _, _ = _drive_armless(d, B=3, max_tokens=40, lm=lm,
+                               stop_check=finish_row0)
+    assert not spec._park_never(lm, 2)
+    assert lm.plain_widths.count(2) >= 6
+    assert d.prefill_calls[:1] == [(2, 1, 8)] and 2 in lm.verify_widths
+    for r in (1, 2):
+        seq = [t[r] for t, _ in out if t[r] is not None]
+        assert seq == [(r + 2 + i) % VOCAB for i in range(len(seq))], r
+
+
+def test_rounds_the_host_held_bound_no_width():
+    """Rounds of 80 ms, 40 of them the host's work: their own 40 ms is
+    more than 2 plain steps of 15.62 ms, but a round the host held does
+    not time its own work. The window bounds nothing, and the quiet
+    parked steps after it set no verdict."""
+    lm = object()
+    spec._PLAIN_STEP_MS[(id(lm), 8)] = [15.62]
+    p = _BatchPark(lm)
+    for _ in range(3):
+        lost = p.spec_round(8, 80.0, 2.0, 2, host=40.0)
+    assert lost is not None and p.bound is None
+    for _ in range(spec._PARK_PROBE):
+        p.plain_round(8, 15.62)
+    assert not p.never(8)
+
+
+class _FastPlainClocked(_BatchPark):
+    """The loop's park, booking a served plain step (1 ms, no host work)
+    for the fake target's; speculative rounds keep the loop's times."""
+
+    def plain_round(self, width, ms, host=0.0):
+        return super().plain_round(width, 1.0, 0.0)
+
+
+class _BusyModel:
+    """A host whose drain before each round does 10 ms of work (a queued
+    prompt's prefill chunk), none of it at a yield."""
+
+    @property
+    def _generator_injections(self):
+        import time
+        time.sleep(0.01)
+        return None
+
+
+def test_host_work_before_a_round_sets_no_verdict_in_the_loop(monkeypatch):
+    """Every draft accepted: rounds of 2 tokens a row well under 2 plain
+    steps of their own. The host works 10 ms before each round, between
+    the last round's end and this one's start, against a plain step of 1
+    ms: the window parks the batch, but that work is not the round's, and
+    no verdict is set."""
+    monkeypatch.setattr(spec, "_BatchPark", _FastPlainClocked)
+    lm = _VerifyEchoLM()
+    spec._PLAIN_STEP_MS[(spec._plain_key(lm), 2)] = [1.0]
+    d = _EchoDrafter(cap=0)
+    d.batch_park = True
+    lines = []
+    monkeypatch.setattr(spec, "_round_log_note",
+                        lambda msg: lines.append(msg))
+    _drive_armless(d, B=2, max_tokens=40, lm=lm, model=_BusyModel())
+    assert len(lm.plain_widths) >= spec._PARK_PROBE
+    # A first verdict would have run out by the batch's end: read the log.
+    assert not [m for m in lines if m.startswith("park never")]
+
+
+def test_steps_of_another_width_judge_no_bound(monkeypatch):
+    """A window at 8 rows parks the batch and bounds the width; a row
+    leaves, and the 7 rows' steps take 5 ms. They are not the plain step
+    of 8 rows: back at 8, no verdict, though 2 such steps lose to no
+    round."""
+    monkeypatch.setattr(spec, "_PARK_PROBE", 6)
+    lm = object()
+    spec._PLAIN_STEP_MS[(id(lm), 8)] = [15.62]
+    p = _BatchPark(lm)
+    for _ in range(3):
+        p.spec_round(8, 31.6, 2.0, 2)
+    assert p.bound is not None
+    for width, ms in ((8, 20.0), (8, 20.0), (7, 5.0), (7, 5.0), (7, 5.0),
+                      (8, 20.0)):
+        p.plain_round(width, ms)
+    assert p.bound is None and not p.never(8)
+
+
+def test_a_rearm_drops_the_bound_in_flight():
+    """A window at 8 rows bounds the width; the batch is down to one row
+    two steps later and re-arms. Steps of 8 rows after that, at another
+    depth (5 ms), judge no bound of the window before."""
+    lm = object()
+    spec._PLAIN_STEP_MS[(id(lm), 8)] = [15.62]
+    p = _BatchPark(lm)
+    for _ in range(3):
+        p.spec_round(8, 31.6, 2.0, 2)
+    for _ in range(spec._PARK_SKIP):
+        p.plain_round(8, 15.62)
+    assert p.bound is not None
+    p.rearm()
+    assert p.bound is None
+    for _ in range(spec._PARK_PROBE):
+        p.plain_round(8, 5.0)
+    assert not p.never(8)
