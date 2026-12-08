@@ -97,10 +97,10 @@ class _Holder:
         # left memory (a drop that ran, or the model collected).
         self.done = threading.Event()
         self.freed = False
-        # Set when its tables' bytes left memory: by its drop, under the
-        # lock at once with their release (``_drop``), or with its model.
-        # ``left``: the bytes that left; a table the drop reads from an
-        # MLX-tracked map stays in memory.
+        # Set by its drop, under the lock and before it lets go of the
+        # tables' bytes (``_drop``), or when its model goes. ``left``: the
+        # bytes that leave memory then; a table the drop reads from an
+        # MLX-tracked map stays in it.
         self.gone = False
         self.left = 0
         # Wakes the worker from its wait for a request (``at_step_boundary``).
@@ -692,8 +692,9 @@ def watch_drops() -> list:
     """The held tables whose bytes are in memory, for
     ``dropped_for_others``: a caller that measured the memory just before
     reads back later the bytes of those that left it in between for
-    another asker. A drop lets go of a table's bytes and marks it gone at
-    once (``_drop``), so each table watched was in the memory measured."""
+    another asker. A drop marks a table gone before it lets go of the
+    table's bytes (``_drop``), so each table watched was in the memory
+    measured."""
     _reap()
     with _LOCK:
         return [h for h in _HOLDERS.values()
@@ -793,8 +794,8 @@ def _drop(h: _Holder) -> int:
             prepared, h.prep[1] = h.prep[1], None
     arrays = _holds_arrays(model)
     # The tables' arrays, held here until the drop's steps are done:
-    # their bytes leave memory where the drop lets go of them, under the
-    # lock at once with ``gone``, which a watch reads (``watch_drops``).
+    # their bytes leave memory where the drop lets go of them, after it
+    # marked the holder ``gone``, which a watch reads (``watch_drops``).
     keep = _held_arrays(model)
     h.in_drop = True
     try:
@@ -824,9 +825,11 @@ def _drop(h: _Holder) -> int:
     left = (max(0, min(h.nbytes, int(dropped) - _staying(model, keep)))
             if dropped else 0)
     with _LOCK:
-        keep.clear()
         h.left = left
         h.gone = bool(dropped)
+    # Outside the lock, which every step boundary takes: the release of a
+    # map waits on Metal.
+    keep.clear()
     if dropped:
         if arrays:
             _clear_cache()

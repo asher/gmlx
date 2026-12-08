@@ -450,6 +450,53 @@ def test_a_watch_reads_back_as_dropped_only_what_left_the_memory(
         t.join(30)
 
 
+def test_a_drop_lets_go_of_the_map_once_gone_with_the_holders_lock_free(
+        q4_gguf, monkeypatch):
+    """The worker's drop lets go of the held map, a Metal buffer the
+    table's size, after it marked the holder gone, and with the holders'
+    lock free: the step boundaries, ticks and asks of the other workers,
+    which take that lock, never wait on the release."""
+    path, table = q4_gguf
+    assert capacity.decide_cap([(path, None)])
+    ts.allow_table_hold(path)
+    arrays = _load(path)
+    model = _Model(arrays)
+    del arrays
+    mx.eval(model.parameters())
+    held = ts.hold_gathered_tables(model, path)
+    assert held == table
+    seen: list = []
+
+    class _Beside:
+        # Let go of with the table's arrays.
+        def __del__(self):
+            h = th._HOLDERS.get(id(model))
+            seen.append((th._LOCK.locked(), h is None or h.gone))
+
+    kept = th._held_arrays
+
+    def keep(m):
+        return kept(m) + [_Beside()]
+
+    monkeypatch.setattr(th, "_held_arrays", keep)
+    out: dict = {}
+
+    def worker():
+        th.hold(model, held, early=True)
+        th.at_step_boundary()
+        mx.eval(model.model.ple_embed(mx.array(IDS, dtype=mx.int32)))
+        out["freed"] = th.reclaim_held_tables(held)
+
+    before = mx.get_active_memory()
+    t = threading.Thread(target=worker, daemon=True)
+    t.start()
+    t.join(60)
+    assert not t.is_alive()
+    assert out["freed"] == held
+    assert seen == [(False, True)], seen
+    assert before - mx.get_active_memory() >= 0.9 * held
+
+
 def test_a_dropped_map_leaves_the_mlx_cache_other_models_allocate_from(
         q4_gguf):
     """Qwen4's per-layer map is no MLX allocation, so its drop gives
