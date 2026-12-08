@@ -675,6 +675,28 @@ def dropping(early: bool | None = None, mine: bool = False,
                    and (since is None or h.asked_at >= since))
 
 
+def watch_drops() -> list:
+    """The held tables not dropped yet, for ``dropped_for_others``: a
+    caller that measures the memory now and again later reads back the
+    bytes of those that left it in between for another asker."""
+    _reap()
+    with _LOCK:
+        return [h for h in _HOLDERS.values() if not h.done.is_set()]
+
+
+def dropped_for_others(watched, since: float | None) -> int:
+    """Bytes of the ``watched`` tables (``watch_drops``) whose memory went
+    since the watch, other than those the calling thread asked for at or
+    after ``since``: room a load, a cache or a request asked for, or the
+    caller itself before ``since``."""
+    me = threading.get_ident()
+    with _LOCK:
+        return sum(h.nbytes for h in watched or ()
+                   if h.done.is_set() and h.freed
+                   and not (h.asker == me and since is not None
+                            and h.asked_at >= since))
+
+
 def await_dropping(early: bool | None = None) -> int:
     """Wait, up to ``_WAIT_S`` each, for the drops a reclaim asked for
     and that have not run (``dropping``): the caller's own worker's run

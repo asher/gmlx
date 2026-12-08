@@ -301,6 +301,10 @@ class _GovState:
         # the drops asked at or after its tick began.
         self.tick_asked_from = None
         self.shed_asked_from = None
+        # The held tables whose drop had not begun at the last shed
+        # (``watch_drops``): one that drops before the next tick for
+        # another asker is no recovery of the shed's.
+        self.shed_watch = None
         # observed per-tick active growth (EMA); clamps claimed rate
         self.obs_delta_ema = 0.0
         self.last_active = None
@@ -1046,6 +1050,8 @@ def _retire_largest(gen, st: _GovState) -> RetireOutcome:
     replay, so a retire would end its reply. Returns REFUSED when the
     allocator refused the removal at every try and the row still
     decodes."""
+    from gmlx.stream.table_hold import watch_drops
+
     from . import tick_guard as tg
 
     tg_st = tg._state(gen)
@@ -1054,6 +1060,7 @@ def _retire_largest(gen, st: _GovState) -> RetireOutcome:
     if victim is None:
         return RetireOutcome.NONE
     st.shed_asked_from = st.tick_asked_from
+    st.shed_watch = watch_drops()
     before = mx.get_active_memory()
     pending = _shed_transient_bytes(gen, st)
     if not tg._rebuild_row(gen, tg_st, victim):
@@ -1081,6 +1088,8 @@ def _fail_largest(gen, st: _GovState, why: str) -> bool:
     """Red: fail the largest decode row for good. False when there is
     none, or when the allocator refused its removal at every try and the
     row still decodes; nothing is booked then."""
+    from gmlx.stream.table_hold import watch_drops
+
     from . import tick_guard as tg
 
     tg_st = tg._state(gen)
@@ -1088,6 +1097,7 @@ def _fail_largest(gen, st: _GovState, why: str) -> bool:
     if victim is None:
         return False
     st.shed_asked_from = st.tick_asked_from
+    st.shed_watch = watch_drops()
     before = mx.get_active_memory()
     if not tg._fail_row_permanently(gen, tg_st, victim, why):
         _refused(st, "red fail", victim)
@@ -1224,8 +1234,9 @@ def _governor_tick(gen) -> None:
     head, ws = _headroom_and_ws(margin)
     if head is None:
         return
-    from gmlx.stream.table_hold import (dropping, reclaim_held_tables,
-                                        reclaimable_bytes)
+    from gmlx.stream.table_hold import (dropped_for_others, dropping,
+                                        reclaim_held_tables,
+                                        reclaimable_bytes, watch_drops)
 
     # A held table asked for is room until its holder's next step
     # boundary drops it, as it was before the ask (``_headroom_again``).
@@ -1278,15 +1289,19 @@ def _governor_tick(gen) -> None:
     if st.shed_measure_from is not None:
         # A table the shed asked for counts as recovered while its drop
         # waits for its holder's next step boundary, as where the evict
-        # waited for the drop. One this worker asked for before the
-        # shed's tick, for a join, is no recovery of the shed's.
+        # waited for the drop. One another load or cache asked for, or
+        # this worker before the shed's tick, for a join, is no recovery
+        # of the shed's, pending or dropped since.
         recovered = (st.shed_measure_from - float(mx.get_active_memory())
-                     + dropping(mine=True, since=st.shed_asked_from))
+                     + dropping(mine=True, since=st.shed_asked_from)
+                     - dropped_for_others(st.shed_watch,
+                                          st.shed_asked_from))
         _STATS["last_recovered_bytes"] = int(recovered)
         if recovered <= 0 and st.band == ORANGE and orange_now:
             st.orange_failed = True
             red_now = True
         st.shed_measure_from = None
+        st.shed_watch = None
         st.pending_shed_bytes = 0.0
 
     forced = _fire_injections(st)
@@ -1434,6 +1449,7 @@ def _governor_tick(gen) -> None:
         _enter(gen, st, ORANGE, ws, margin)
         if not _refusal_backoff(st) and _shed_allowed(st):
             st.shed_asked_from = st.tick_asked_from
+            st.shed_watch = watch_drops()
             before = mx.get_active_memory()
             freed = _evict_registered(st.evict_fraction)
             mx.clear_cache()
