@@ -4386,9 +4386,9 @@ class _BatchPark:
     or load. A round longer than ``block`` of those steps, by _PARK_MARGIN,
     loses at any acceptance: the width decodes plain for the process
     (_PARK_NEVER), this batch's and every later one's, for one cooldown
-    of plain steps at that width. Judged the same again once that runs
-    out, it decodes plain for twice as long, up to _PARK_COOL_MAX
-    cooldowns (_PARK_NEVER_LEN); a window that wins, or
+    of plain steps at that width, parked or gated by the cap. Judged the
+    same again once that runs out, it decodes plain for twice as long, up
+    to _PARK_COOL_MAX cooldowns (_PARK_NEVER_LEN); a window that wins, or
     a bound its steps beat, starts it over. A parked step after one the
     host held is not one of the batch's own: its forward ran under the
     hold."""
@@ -4486,9 +4486,10 @@ class _BatchPark:
         _round_log_note(f"park never B={width} round {ms:.2f} ms against "
                         f"{block} plain steps of {plain:.2f} ms")
 
-    def _never_step(self, width: int) -> None:
-        """A plain step at a width no acceptance wins counts down its
-        verdict; the width is judged again once it runs out."""
+    def never_step(self, width: int) -> None:
+        """A plain step at a width no acceptance wins, of a parked batch
+        or one the cap gates, counts down its verdict; the width is judged
+        again once it runs out."""
         entry = _PARK_NEVER.get((self.key, width))
         if entry is None:
             return
@@ -4525,7 +4526,7 @@ class _BatchPark:
             del steps[:-_PLAIN_KEEP]
         self.left -= 1
         if width >= 2:
-            self._never_step(width)
+            self.never_step(width)
         # A step after one the host held finished its forward under the
         # hold: its wall time is not a step's.
         quiet = _park_quiet(ms, host)
@@ -6182,6 +6183,10 @@ def _owned_decode_rounds_batch(
             host = _gap + _held * 1e3
             if kind == "plain" and parked_batch:
                 park.plain_round(n_active, ms, host)
+            elif kind == "plain":
+                # A batch the cap gates, kept plain at a width no
+                # acceptance wins, runs its verdict down too.
+                park.never_step(n_active)
             elif kind == "spec" and not gated:
                 # A width is bounded by the most its rows can emit, not by
                 # the blocks this window happened to draft.
