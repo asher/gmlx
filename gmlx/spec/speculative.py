@@ -1093,6 +1093,7 @@ class _RoundKeys:
         self._key = functools.partial(
             _position_seed, int(seed) ^ _ROUND_KEY_SALT, 0)
         self._held: list[mx.array] | None = None
+        self._paused: list[mx.array] | None = None
 
     @classmethod
     def of(cls, sampler) -> "_RoundKeys | None":
@@ -1113,6 +1114,20 @@ class _RoundKeys:
         if self._held is not None:
             _restore_rng_state(self._held)
             self._held = None
+
+    def pause(self) -> None:
+        """``give``, keeping the row's stream where its draws left it for
+        ``resume``."""
+        if self._held is not None:
+            self._paused = _copy_rng_state()
+            self.give()
+
+    def resume(self) -> None:
+        """Hold the process key again and go on with the paused stream."""
+        if self._paused is not None:
+            self._held = _copy_rng_state()
+            _restore_rng_state(self._paused)
+            self._paused = None
 
 
 def _seeded_batch_draw(sampler, logprobs, base_pos, n_pos: int):
@@ -1767,13 +1782,20 @@ def _owned_decode_rounds(
                 "streamed seed KV offset %d != streamed len %d; dropped "
                 "(cold reseed of the captured residual only)", _off, _seed_len)
 
-    if round_keys is not None:
-        round_keys.take(emitted)
     # Native MTP head: seed the head's KV from the captured target hidden.
     prefill_draft = getattr(drafter, "prefill_from_target_hidden", None)
-    if callable(prefill_draft) and seed_tokens is not None:
-        sampler_rng.draft_call(prefill_draft, seed_tokens, hidden, b,
-                               draft_sampler, token_dtype, **draft_kwargs)
+    if round_keys is not None:
+        round_keys.take(emitted)
+    try:
+        if callable(prefill_draft) and seed_tokens is not None:
+            sampler_rng.draft_call(prefill_draft, seed_tokens, hidden, b,
+                                   draft_sampler, token_dtype, **draft_kwargs)
+    finally:
+        if round_keys is not None:
+            # The setup below draws nothing and can raise before the round
+            # loop's try: the process key goes back until the loop resumes
+            # the row's stream.
+            round_keys.pause()
     _pre_part("seed")
     if sidecar_ctx is not None:
         # This request's own log of the hidden its drafter was fed; a later
@@ -2065,6 +2087,8 @@ def _owned_decode_rounds(
     _mem_seen = [0, 0]
     forced_queue: list[int] = []
     try:
+        if round_keys is not None:
+            round_keys.resume()
         while emitted < max_tokens:
             _t0 = time.perf_counter()
             _spans.clear()

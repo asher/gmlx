@@ -265,13 +265,13 @@ def test_a_preempt_tail_carries_its_entries():
 
 
 def _server(row, *, sampler=None, greedy_sampling=True, uid=4, max_tokens=7,
-            drafter=None, between=None):
+            drafter=None, between=None, prompt_tokens=None):
     model = SimpleNamespace(language_model=_TableLM(), _kq_row_uids=[uid])
     gen = spec.owned_server_rounds(
         model, drafter or _ChainDrafter(cap=0, block_size=3),
         [_FakeCache(width=1)],
         mx.zeros((1, 4, 8)), first_bonus=3, max_tokens=max_tokens,
-        sampler=sampler, shared_kv_states=None, prompt_tokens=None,
+        sampler=sampler, shared_kv_states=None, prompt_tokens=prompt_tokens,
         greedy_sampling=greedy_sampling, row_settings={uid: row},
         default_row=RowSettings(), logprobs_cap=K)
     toks, entries = [], []
@@ -338,7 +338,23 @@ def stoch_walks(monkeypatch):
     return walks
 
 
-def _stoch_run(seed, process_seed, between=None):
+class _PrefillDrafter(_SampledDrafter):
+    """Draws through its sampler at the head prefill too, as a head that
+    drafts from the prompt's last hidden does; keeps its blocks."""
+
+    def prefill_from_target_hidden(self, toks, hidden, b, sampler, dtype,
+                                   **kw):
+        self.drafted = []
+        return sampler(_DRAFT_TABLE[mx.array(b).reshape(-1)][:, None, :])
+
+    def draft_block(self, *a, **kw):
+        out = super().draft_block(*a, **kw)
+        self.drafted.append(out)
+        return out
+
+
+def _stoch_run(seed, process_seed, between=None, drafter=None,
+               prompt_tokens=None):
     """A lone sampled row through stochastic rounds, the process stream
     seeded with ``process_seed`` first."""
     from gmlx.serve.patches.sampling import _FastPositionedSampler
@@ -349,7 +365,8 @@ def _stoch_run(seed, process_seed, between=None):
     register_seed(s, 4, seed)
     return _server(RowSettings(sampler=s, seed=seed, key=("t",)),
                    max_tokens=40, between=between,
-                   drafter=_SampledDrafter(cap=0, block_size=4))[0]
+                   drafter=drafter or _SampledDrafter(cap=0, block_size=4),
+                   prompt_tokens=prompt_tokens)[0]
 
 
 def test_a_seeded_lone_row_replays_through_stochastic_rounds(stoch_walks):
@@ -406,6 +423,54 @@ def test_a_failed_round_gives_the_process_key_back(stoch_walks):
     after = mx.random.uniform(shape=(4,)).tolist()
     mx.random.seed(5)
     assert after == mx.random.uniform(shape=(4,)).tolist()
+
+
+def test_a_seeded_row_with_a_head_prefill_replays(stoch_walks):
+    """The prefill's draws and the first round's come from the row's keys
+    too: the stream the prefill left goes on into the round loop, so the
+    drafts repeat as well as the tokens."""
+    def run(process_seed):
+        d = _PrefillDrafter(cap=0, block_size=4)
+        toks = _stoch_run(1234, process_seed, drafter=d,
+                          prompt_tokens=mx.array([[1, 2, 3, 4]]))
+        return toks, [a.tolist() for a in d.drafted]
+
+    first = run(1)
+    assert stoch_walks and len(first[0]) == 39 and len(first[1]) >= 8
+    assert run(2) == first
+
+
+def _failed_setup(where):
+    """A seeded row whose drafter raises at ``where`` before the first
+    round; the process stream after it, seeded with 5 before."""
+    from gmlx.serve.patches.sampling import _FastPositionedSampler
+    from gmlx.serve.row_sampling import register_seed
+
+    def fail(*a, **kw):
+        raise RuntimeError("setup failed")
+
+    d = _PrefillDrafter(cap=0, block_size=4)
+    setattr(d, where, fail)
+    mx.random.seed(5)
+    s = _FastPositionedSampler(temperature=1.0)
+    register_seed(s, 4, 1234)
+    with pytest.raises(RuntimeError, match="setup failed"):
+        _server(RowSettings(sampler=s, seed=1234, key=("t",)), max_tokens=40,
+                drafter=d, prompt_tokens=mx.array([[1, 2, 3, 4]]))
+    after = mx.random.uniform(shape=(4,)).tolist()
+    mx.random.seed(5)
+    return after, mx.random.uniform(shape=(4,)).tolist()
+
+
+def test_a_failed_head_prefill_gives_the_process_key_back(stoch_walks):
+    after, before = _failed_setup("prefill_from_target_hidden")
+    assert after == before
+
+
+def test_a_failed_setup_after_the_prefill_gives_the_process_key_back(
+        stoch_walks):
+    after, before = _failed_setup("set_shared_kv")
+    assert after == before
 
 
 def test_an_unseeded_lone_row_draws_from_the_process_stream(stoch_walks):
