@@ -118,7 +118,7 @@ before its token limit.
 | Any mixture-of-experts model, except Qwen4 | 1 |
 | The native head of Qwen4 | 8 |
 | The DFlash 2 drafter of Qwen4 | 2, which a setting raises to 8 at most |
-| The heads of Hy3, DeepSeek-V4, Muse Glimmer, Nemotron-H, Qwen3.8-Flash-Next and GLM-5.3-Flash, every other DFlash drafter and the DFly2 drafters of Hy4 and Hy4-flash | 1, which no setting raises |
+| The heads of Hy3, DeepSeek-V4, Muse Glimmer, Nemotron-H, Qwen3.8-Flash-Next and GLM-5.3-Flash, other DFlash drafters, Hy4 DFly2 drafters | 1, which no setting raises |
 
 A DFlash drafter other than Qwen4's therefore drafts only for a request
 that decodes alone, and two or more requests decode without speculation.
@@ -128,7 +128,7 @@ together with the native head and up to 2 with the DFlash 2 drafter. A
 batch whose rounds give fewer tokens a second than plain decode would
 switches to plain decode for a while, then tries again
 ([parking](internals/speculative-batching.md#parking-a-batch-that-speculates-slower)).
-At 2 to 8 requests, code decodes 15 to 37% faster than without
+At 2 to 8 requests, code decodes up to 37% faster than without
 speculation, and prose about as fast or up to 9% faster.
 
 [`speculative_width_cap`](config.md#modelsspeculative_width_cap) sets the
