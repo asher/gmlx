@@ -395,6 +395,61 @@ def test_a_drop_a_watch_lists_is_in_the_memory_measured_before_it(
         t.join(30)
 
 
+@pytest.mark.parametrize("cap", ["decided", "undecided"])
+def test_a_watch_reads_back_as_dropped_only_what_left_the_memory(
+        q4_gguf, cap):
+    """A pool's ask drops the table at the worker's boundary. With the
+    wired cap decided, the drop maps the table again outside MLX's
+    tracker and the held map's bytes leave MLX's active memory. With none
+    decided, as in a serve whose start judged no cap, the held map stays
+    MLX-tracked and its bytes stay in memory. A shed that measured the
+    memory and watched the drops before reads back as dropped the bytes
+    that left the memory, and none that stayed."""
+    path, table = q4_gguf
+    if cap == "decided":
+        assert capacity.decide_cap([(path, None)])
+    ts.allow_table_hold(path)
+    arrays = _load(path)
+    model = _Model(arrays)
+    del arrays
+    mx.eval(model.parameters())
+    held = ts.hold_gathered_tables(model, path)
+    assert held == table
+    ready, go, done = threading.Event(), threading.Event(), threading.Event()
+
+    def worker():
+        th.hold(model, held, early=True)
+        th.at_step_boundary()
+        ready.set()
+        go.wait(30)
+        mx.eval(model.model.ple_embed(mx.array(IDS, dtype=mx.int32)))
+        th.at_step_boundary()
+        done.set()
+
+    t = threading.Thread(target=worker, daemon=True)
+    t.start()
+    try:
+        assert ready.wait(10)
+        assert th.reclaim_held_tables(held, wait=False) == 0
+        (h,) = th._HOLDERS.values()
+        assert h.prep[0].wait(10)
+        before = mx.get_active_memory()
+        watched = th.watch_drops()
+        assert h in watched
+        go.set()
+        assert done.wait(30)
+        left = before - mx.get_active_memory()
+        back = th.dropped_for_others(watched, None)
+        assert h.done.is_set() and h.freed
+        if cap == "decided":
+            assert left >= 0.9 * held and back == held, (left, back)
+        else:
+            assert abs(left) < held / 10 and back == 0, (left, back)
+    finally:
+        go.set()
+        t.join(30)
+
+
 def test_a_dropped_map_leaves_the_mlx_cache_other_models_allocate_from(
         q4_gguf):
     """Qwen4's per-layer map is no MLX allocation, so its drop gives
