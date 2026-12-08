@@ -1777,6 +1777,9 @@ def _owned_decode_rounds(
                   if _PREBUILT_LATE_ROWS else None)
     if not callable(_hold_rows):
         _hold_rows = None
+    _keep_built = getattr(lm, "keep_built_verify_rows", None)
+    if not callable(_keep_built):
+        _keep_built = None
 
     def _verify_input(drafts: mx.array, first: mx.array | None = None):
         return mx.concatenate(
@@ -2395,30 +2398,40 @@ def _owned_decode_rounds(
                                 first = w_bonus.reshape(1, 1).astype(
                                     token_dtype)
                             built = {}
-                            for c in (_prebuilt_counts(bs, _VERIFY_PREBUILT)
-                                      if counted else [bs - 1]):
-                                if c < bs - 1:
-                                    with mx.stream(generation_stream):
-                                        _rollback_fn(prompt_cache,
-                                                     verify.gdn_states, c, bs)
-                                    _span(f"rb{c}")
-                                if _hold_rows is not None and (
-                                        c < bs - 1 or _PREBUILT_LATE_ROWS >= 2):
-                                    _hold_rows(True)
-                                    try:
+                            if _keep_built is not None:
+                                # The walk below takes one of the builds up
+                                # in the next round: the model keeps the
+                                # rows of each until then, for a drop of a
+                                # held table at the step boundary between.
+                                _keep_built(True)
+                            try:
+                                for c in (_prebuilt_counts(bs, _VERIFY_PREBUILT)
+                                          if counted else [bs - 1]):
+                                    if c < bs - 1:
+                                        with mx.stream(generation_stream):
+                                            _rollback_fn(prompt_cache,
+                                                         verify.gdn_states, c, bs)
+                                        _span(f"rb{c}")
+                                    if _hold_rows is not None and (
+                                            c < bs - 1 or _PREBUILT_LATE_ROWS >= 2):
+                                        _hold_rows(True)
+                                        try:
+                                            v_next = _build_verify(pre_cut, first)
+                                        finally:
+                                            _hold_rows(False)
+                                    else:
                                         v_next = _build_verify(pre_cut, first)
-                                    finally:
-                                        _hold_rows(False)
-                                else:
-                                    v_next = _build_verify(pre_cut, first)
-                                _span(f"pv{c}")
-                                built[c] = (_cache_snapshot(prompt_cache),
-                                            v_next)
-                                # A restore hands the snapshot's own
-                                # containers to the caches: taken again
-                                # for the next one.
-                                _cache_restore(base)
-                                base = _cache_snapshot(prompt_cache)
+                                    _span(f"pv{c}")
+                                    built[c] = (_cache_snapshot(prompt_cache),
+                                                v_next)
+                                    # A restore hands the snapshot's own
+                                    # containers to the caches: taken again
+                                    # for the next one.
+                                    _cache_restore(base)
+                                    base = _cache_snapshot(prompt_cache)
+                            finally:
+                                if _keep_built is not None:
+                                    _keep_built(False)
                     if _clear_held is not None:
                         # The clear the last round booked, while the GPU runs
                         # what this round submitted.

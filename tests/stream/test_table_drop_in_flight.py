@@ -1,7 +1,7 @@
 """A held table's drop at a step boundary while the worker still has work
 that reads the held map: the next decode step a double-buffered loop
 submits before its boundary, a speculative round's verify on the round's
-own stream, or the rows a verify built ahead keeps unevaluated. The drop
+own stream, or the rows the verifies built ahead keep unevaluated. The drop
 tells its waiter only once the map's bytes left MLX's active memory, so a
 load that waited for it and measures the memory then is not refused for
 them, and the other threads run while it waits."""
@@ -158,16 +158,19 @@ def _launches_for(seconds: float) -> tuple[int, int]:
     return max(1, round(seconds / dt)), iters
 
 
-@pytest.mark.parametrize("step", ["decode", "verify", "kept", "evaluated"])
+@pytest.mark.parametrize("step", ["decode", "verify", "kept", "replaced",
+                                  "evaluated"])
 def test_a_load_that_waits_for_the_drop_measures_the_table_gone(
         q4_gguf, monkeypatch, step):
     """The load is short by half the table beside it. The pool asked for
     the drop without waiting; the gate waits for it, measures, and passes:
     at the boundary the worker has a decode step in flight that gathers
     from the held map, a verify forward in flight on the speculative
-    round's stream, the rows a verify built ahead keeps unevaluated, or
-    nothing (each step evaluated before the boundary). Another thread,
-    as another model's worker, runs throughout."""
+    round's stream, the rows a verify built ahead keeps unevaluated, those
+    of the verify the walk took among several built ahead, which the next
+    one's replaced on the layer, or nothing (each step evaluated before
+    the boundary). Another thread, as another model's worker, runs
+    throughout."""
     path, table = q4_gguf
     assert capacity.decide_cap([(path, None)])
     ts.allow_table_hold(path)
@@ -184,6 +187,7 @@ def test_a_load_that_waits_for_the_drop_measures_the_table_gone(
     monkeypatch.setattr(capacity, "_kernel_gate", lambda *a, **k: None)
 
     ready, go, done = threading.Event(), threading.Event(), threading.Event()
+    measured = threading.Event()
 
     def worker():
         th.hold(model, held, early=True)
@@ -202,6 +206,22 @@ def test_a_load_that_waits_for_the_drop_measures_the_table_gone(
             object.__setattr__(model.model.block, "_kept_rows",
                                (None, rows))
             out = None
+        elif step == "replaced":
+            # Verifies built ahead for two counts, their rows held: the
+            # block keeps the last one's and those of each build. The walk
+            # took the first, which the next round evaluates after the
+            # boundary.
+            block = model.model.block
+            built = ()
+            with mx.stream(spec_helpers.generation_stream):
+                for cols in (3, 2):
+                    rows = model.model.ple_embed(ids[:, :cols])
+                    built += (rows,)
+                    object.__setattr__(block, "_kept_rows", (None, rows))
+                    object.__setattr__(block, "_built_rows", built)
+                    if cols == 3:
+                        out = rows * 2
+            del rows, built
         else:
             # A plain decode step runs on the worker's default stream, a
             # speculative round's verify on the stream of its own.
@@ -213,6 +233,9 @@ def test_a_load_that_waits_for_the_drop_measures_the_table_gone(
                 # next step before it reads the last one.
                 mx.async_eval(out)
         th.at_step_boundary()
+        if step == "replaced":
+            # The next round, once the load measured.
+            measured.wait(30)
         if out is not None:
             mx.eval(out)
         done.set()
@@ -243,6 +266,7 @@ def test_a_load_that_waits_for_the_drop_measures_the_table_gone(
         go.set()
         # Fits once the table is gone, and not beside it.
         capacity.preload_gate(head + held / 2, "B")
+        measured.set()
         assert done.wait(30)
         ticking.clear()
         ticker.join(5)
@@ -253,9 +277,11 @@ def test_a_load_that_waits_for_the_drop_measures_the_table_gone(
         if rows is not None:
             # The kept rows are those of the table, read from the file.
             want = model.model.ple_embed(mx.array(IDS, dtype=mx.int32))
-            assert mx.array_equal(rows[1], want).item()
+            assert mx.array_equal(
+                rows[1], want[:, :rows[1].shape[1]]).item()
     finally:
         ticking.clear()
+        measured.set()
         go.set()
         t.join(30)
 
