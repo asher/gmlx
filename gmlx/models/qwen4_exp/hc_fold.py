@@ -39,6 +39,10 @@ import mlx.core as mx
 
 from . import hc_jit as _hj
 
+# The kernels write their math out as kq's build compiles it:
+# metal::precise::exp, rsqrt and divide, so their bits do not depend on
+# the JIT's compile mode.
+
 # The combine's value: h + out * inject, the product rounded on its own
 # (the compiled combine's kernel).
 _HDR = """#include <metal_simdgroup>
@@ -141,16 +145,16 @@ _FN_FRONT_SRC = r"""
             ss += sq[t * SPS + u];
             pt += part[t * SPS + u][r];
         }
-        const float iv = metal::precise::rsqrt(ss / float(D) + eps[0]);
+        const float iv = metal::precise::rsqrt(metal::precise::divide(ss, float(D)) + eps[0]);
         tot = metal::fma(iv, pt, tot);
         if (!down && r == 0) inv[t] = iv;
     }
     if (down) {
         const float t = float(H(tot)) * 0.25f;
-        const float sig = float(H(1.0f / (1.0f + metal::precise::exp(-t))));
+        const float sig = float(H(metal::precise::divide(1.0f, 1.0f + metal::precise::exp(-t))));
         lo[out0 + r] = H(t * sig);
     } else {
-        inj[r] = 2.0f * (1.0f / (1.0f + metal::precise::exp(-(tot * 0.25f))));
+        inj[r] = 2.0f * metal::precise::divide(1.0f, 1.0f + metal::precise::exp(-(tot * 0.25f)));
     }
 """
 _FN_STORE = "            if (!down) hn[s * D + kk + i] = hv;\n"
@@ -232,7 +236,7 @@ _MR_EPI_SRC = r"""
         #pragma unroll
         for (int s = 0; s < 4; s++) {
             const float g = float(H(
-                1.0f / (1.0f + metal::precise::exp(-float(H(acc[s]))))));
+                metal::precise::divide(1.0f, 1.0f + metal::precise::exp(-float(H(acc[s]))))));
             const float x = h[s * D + d] * inv[s] * float(gamma[s * D + d]);
             m = metal::fma(g, x, m);
         }
@@ -278,7 +282,7 @@ _LANE_EPI_SRC = r"""
     float m = 0.0f;
     for (int s = 0; s < 4; s++) {
         const float g = float(H(
-            1.0f / (1.0f + metal::precise::exp(-float(H(acc[s]))))));
+            metal::precise::divide(1.0f, 1.0f + metal::precise::exp(-float(H(acc[s]))))));
         const float x = h[s * D + d] * inv[s] * float(gamma[s * D + d]);
         m = metal::fma(g, x, m);
     }

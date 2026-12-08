@@ -353,6 +353,11 @@ def _patch_qwen3next_split_gdn(model) -> None:
 # of the stock scan kernel; it is fp32-accurate (it tracks an fp32 reference to
 # ~1e-7 on the state) rather than bit-identical to the stock bf16-intermediate
 # path, so greedy output can differ from stock only at near-ties.
+#
+# The gated-delta kernels of this file write their math out:
+# metal::fast::exp, log and rsqrt, and metal::precise::divide, the forms
+# MLX's JIT gives the bare calls and "/" (the same bits on every float32
+# input), so their bits do not depend on the compile mode.
 
 _GDN_FUSED_DECODE_TEMPLATE = r"""
     constexpr int n_per_t = Dk / 32;
@@ -360,7 +365,7 @@ _GDN_FUSED_DECODE_TEMPLATE = r"""
     constexpr int value_dim = Hv * Dv;
     constexpr int conv_dim = 2 * key_dim + value_dim;
     constexpr int n_dv = Dv / SG;
-    const float inv_scale = rsqrt((float)Dk);
+    const float inv_scale = metal::fast::rsqrt((float)Dk);
 
     uint lane = thread_position_in_threadgroup.x;
     uint sg   = thread_position_in_threadgroup.y;
@@ -372,9 +377,10 @@ _GDN_FUSED_DECODE_TEMPLATE = r"""
     threadgroup float sumsq_sh[SG];
 
     float ab = (float)a[b_idx * Hv + hv_idx] + dt_bias[hv_idx];
-    float sp = ab > 20.0f ? ab : log(1.0f + exp(ab));
-    float g = exp(-exp(A_log[hv_idx]) * sp);
-    float beta = 1.0f / (1.0f + exp(-(float)b[b_idx * Hv + hv_idx]));
+    float sp = ab > 20.0f ? ab : metal::fast::log(1.0f + metal::fast::exp(ab));
+    float g = metal::fast::exp(-metal::fast::exp(A_log[hv_idx]) * sp);
+    float beta = metal::precise::divide(
+        1.0f, 1.0f + metal::fast::exp(-(float)b[b_idx * Hv + hv_idx]));
 
 /*CI*/
     float qn[n_per_t], kn[n_per_t];
@@ -389,13 +395,15 @@ _GDN_FUSED_DECODE_TEMPLATE = r"""
             ka += CI(w, kch) * conv_weight[w * conv_dim + kch];
         }
         if (CONV_BF16) { qa = (float)(InT)qa; ka = (float)(InT)ka; }
-        float qs = qa * (1.0f / (1.0f + exp(-qa)));
-        float ks = ka * (1.0f / (1.0f + exp(-ka)));
+        float qs = qa * metal::precise::divide(1.0f, 1.0f + metal::fast::exp(-qa));
+        float ks = ka * metal::precise::divide(1.0f, 1.0f + metal::fast::exp(-ka));
         qn[i] = qs; kn[i] = ks; qsq += qs * qs; ksq += ks * ks;
     }
     qsq = simd_sum(qsq); ksq = simd_sum(ksq);
-    float qscale = inv_scale * inv_scale * rsqrt(qsq / (float)Dk + 1e-6f);
-    float kscale = inv_scale * rsqrt(ksq / (float)Dk + 1e-6f);
+    float qscale = inv_scale * inv_scale
+        * metal::fast::rsqrt(metal::precise::divide(qsq, (float)Dk) + 1e-6f);
+    float kscale = inv_scale
+        * metal::fast::rsqrt(metal::precise::divide(ksq, (float)Dk) + 1e-6f);
     for (int i = 0; i < n_per_t; ++i) { qn[i] *= qscale; kn[i] *= kscale; }
 
     float my_out[n_dv];
@@ -412,7 +420,7 @@ _GDN_FUSED_DECODE_TEMPLATE = r"""
         for (int w = 0; w < K_size; ++w)
             va += CI(w, vch) * conv_weight[w * conv_dim + vch];
         if (CONV_BF16) va = (float)(InT)va;
-        float v_val = va * (1.0f / (1.0f + exp(-va)));
+        float v_val = va * metal::precise::divide(1.0f, 1.0f + metal::fast::exp(-va));
         float kv_mem = 0.0f;
         for (int i = 0; i < n_per_t; ++i) { state[i] *= g; kv_mem += state[i] * kn[i]; }
         kv_mem = simd_sum(kv_mem);
@@ -429,14 +437,14 @@ _GDN_FUSED_DECODE_TEMPLATE = r"""
     threadgroup_barrier(mem_flags::mem_threadgroup);
     float tot = 0.0f;
     for (int s = 0; s < SG; ++s) tot += sumsq_sh[s];
-    float rms_denom = rsqrt(tot / (float)Dv + 1e-6f);
+    float rms_denom = metal::fast::rsqrt(metal::precise::divide(tot, (float)Dv) + 1e-6f);
 
     if (lane == 0) {
         for (int td = 0; td < n_dv; ++td) {
             int dv = sg * n_dv + td;
             float xn = my_out[td] * rms_denom * (float)norm_weight[dv];
             float zv = (float)z[(b_idx * Hv + hv_idx) * Dv + dv];
-            float sig = 1.0f / (1.0f + exp(-zv));
+            float sig = metal::precise::divide(1.0f, 1.0f + metal::fast::exp(-zv));
             float gate = GATE_SIGMOID ? sig : zv * sig;
             y[(b_idx * Hv + hv_idx) * Dv + dv] = (InT)(gate * xn);
         }
@@ -540,11 +548,11 @@ _GDN_SPREAD_NORM = r"""
     threadgroup_barrier(mem_flags::mem_threadgroup);
     float tot = 0.0f;
     for (int s = 0; s < NG; ++s) tot += g_sh[s];
-    float rms_denom = rsqrt(tot / (float)Dv + 1e-6f);
+    float rms_denom = metal::fast::rsqrt(metal::precise::divide(tot, (float)Dv) + 1e-6f);
     for (uint r = t; r < (uint)Dv; r += SG * 32) {
         float xn = o_sh[r] * rms_denom * (float)norm_weight[r];
         float zv = (float)z[n * Dv + r];
-        float sig = 1.0f / (1.0f + exp(-zv));
+        float sig = metal::precise::divide(1.0f, 1.0f + metal::fast::exp(-zv));
         float gate = GATE_SIGMOID ? sig : zv * sig;
         y[n * Dv + r] = (InT)(gate * xn);
     }
@@ -1162,7 +1170,7 @@ _GDN_VERIFY_SCAN_TEMPLATE = r"""
     constexpr int conv_dim = 2 * key_dim + value_dim;
     constexpr int rows_per_tg = SGS * RPS;
     constexpr int NTG = Dv / rows_per_tg;
-    const float inv_scale = rsqrt((float)Dk);
+    const float inv_scale = metal::fast::rsqrt((float)Dk);
 
     uint lane = thread_position_in_threadgroup.x;
     uint sgl  = thread_position_in_threadgroup.y;
@@ -1175,7 +1183,7 @@ _GDN_VERIFY_SCAN_TEMPLATE = r"""
     uint Tn = (uint)T;
     int row0 = (int)(part * rows_per_tg + sgl * RPS);
 
-    float A = exp((float)A_log[hv_idx]);
+    float A = metal::fast::exp((float)A_log[hv_idx]);
     float dtb = (float)dt_bias[hv_idx];
 
     uint Tin = Tn + (K_size - 1);
@@ -1192,9 +1200,10 @@ _GDN_VERIFY_SCAN_TEMPLATE = r"""
         // one combined gemv upstream instead of two tiny dispatches.
         uint ba_base = ((b_idx * Tn + t) * 2) * Hv;
         float ab = (float)ba[ba_base + Hv + hv_idx] + dtb;
-        float sp = ab > 20.0f ? ab : log(1.0f + exp(ab));
-        float g = exp(-A * sp);
-        float beta = 1.0f / (1.0f + exp(-(float)ba[ba_base + hv_idx]));
+        float sp = ab > 20.0f ? ab : metal::fast::log(1.0f + metal::fast::exp(ab));
+        float g = metal::fast::exp(-A * sp);
+        float beta = metal::precise::divide(
+            1.0f, 1.0f + metal::fast::exp(-(float)ba[ba_base + hv_idx]));
 
         auto ci_t = ci_b + t * conv_dim;
         float qn[n_per_t], kn[n_per_t];
@@ -1209,13 +1218,15 @@ _GDN_VERIFY_SCAN_TEMPLATE = r"""
                 ka += (float)ci_t[w * conv_dim + kch] * conv_weight[w * conv_dim + kch];
             }
             if (CONV_BF16) { qa = (float)(InT)qa; ka = (float)(InT)ka; }
-            float qs = qa * (1.0f / (1.0f + exp(-qa)));
-            float ks = ka * (1.0f / (1.0f + exp(-ka)));
+            float qs = qa * metal::precise::divide(1.0f, 1.0f + metal::fast::exp(-qa));
+            float ks = ka * metal::precise::divide(1.0f, 1.0f + metal::fast::exp(-ka));
             qn[i] = qs; kn[i] = ks; qsq += qs * qs; ksq += ks * ks;
         }
         qsq = simd_sum(qsq); ksq = simd_sum(ksq);
-        float qscale = inv_scale * inv_scale * rsqrt(qsq / (float)Dk + 1e-6f);
-        float kscale = inv_scale * rsqrt(ksq / (float)Dk + 1e-6f);
+        float qscale = inv_scale * inv_scale
+            * metal::fast::rsqrt(metal::precise::divide(qsq, (float)Dk) + 1e-6f);
+        float kscale = inv_scale
+            * metal::fast::rsqrt(metal::precise::divide(ksq, (float)Dk) + 1e-6f);
         for (int i = 0; i < n_per_t; ++i) { qn[i] *= qscale; kn[i] *= kscale; }
 /*STEP*/
         for (int r = 0; r < RPS; ++r) {
@@ -1225,7 +1236,7 @@ _GDN_VERIFY_SCAN_TEMPLATE = r"""
             for (int w = 0; w < K_size; ++w)
                 va += (float)ci_t[w * conv_dim + vch] * conv_weight[w * conv_dim + vch];
             if (CONV_BF16) va = (float)(InT)va;
-            float v_val = va * (1.0f / (1.0f + exp(-va)));
+            float v_val = va * metal::precise::divide(1.0f, 1.0f + metal::fast::exp(-va));
             float kv_mem = 0.0f;
             for (int i = 0; i < n_per_t; ++i) { st[r][i] *= g; kv_mem += st[r][i] * kn[i]; }
             kv_mem = simd_sum(kv_mem);
@@ -1345,11 +1356,11 @@ _GDN_VERIFY_GATE_SRC = r"""
     float ss = 0.0f;
     for (int i = 0; i < n_per_t; ++i) { v[i] = prow[i]; ss += v[i] * v[i]; }
     ss = simd_sum(ss);
-    float rms_denom = rsqrt(ss / (float)Dv + 1e-6f);
+    float rms_denom = metal::fast::rsqrt(metal::precise::divide(ss, (float)Dv) + 1e-6f);
     for (int i = 0; i < n_per_t; ++i) {
         float xn = v[i] * rms_denom * (float)norm_weight[n_per_t * lane + i];
         float zv = (float)zrow[i];
-        float sig = 1.0f / (1.0f + exp(-zv));
+        float sig = metal::precise::divide(1.0f, 1.0f + metal::fast::exp(-zv));
         float gate = GATE_SIGMOID ? sig : zv * sig;
         y[(size_t)row * Dv + n_per_t * lane + i] = (InT)(gate * xn);
     }
@@ -1552,7 +1563,7 @@ _GDN_VERIFY_V2_SRC = r"""
     constexpr int RPSG = Dv / NSG;
     constexpr int PASSES = (SMAX + NSG - 1) / NSG;
     constexpr int KEEP = K_size - 1;
-    const float inv_scale = rsqrt((float)Dk);
+    const float inv_scale = metal::fast::rsqrt((float)Dk);
 
     uint lane = thread_position_in_threadgroup.x;
     uint sg   = thread_position_in_threadgroup.y;
@@ -1572,7 +1583,7 @@ _GDN_VERIFY_V2_SRC = r"""
     threadgroup float g_sh[SMAX];
     threadgroup float beta_sh[SMAX];
 
-    float A = exp((float)A_log[hv_idx]);
+    float A = metal::fast::exp((float)A_log[hv_idx]);
     float dtb = (float)dt_bias[hv_idx];
     auto cb = conv_base + (uint)b_idx * KEEP * conv_dim;
     auto pqb = pq + (uint)b_idx * (uint)pq_shape[1] * conv_dim;
@@ -1641,9 +1652,9 @@ _GDN_VERIFY_V2_SRC = r"""
             bv = (float)ba[ba_base + hv_idx]; av = (float)ba[ba_base + Hv + hv_idx];
         }
         float ab = av + dtb;
-        float sp = ab > 20.0f ? ab : log(1.0f + exp(ab));
-        float g = exp(-A * sp);
-        float beta = 1.0f / (1.0f + exp(-bv));
+        float sp = ab > 20.0f ? ab : metal::fast::log(1.0f + metal::fast::exp(ab));
+        float g = metal::fast::exp(-A * sp);
+        float beta = metal::precise::divide(1.0f, 1.0f + metal::fast::exp(-bv));
 
         float qn[n_per_t], kn[n_per_t];
         float qsq = 0.0f, ksq = 0.0f;
@@ -1657,8 +1668,8 @@ _GDN_VERIFY_V2_SRC = r"""
                 ka += (float)tap[w][kch] * conv_weight[w * conv_dim + kch];
             }
             if (CONV_BF16) { qa = (float)(InT)qa; ka = (float)(InT)ka; }
-            float qs = qa * (1.0f / (1.0f + exp(-qa)));
-            float ks = ka * (1.0f / (1.0f + exp(-ka)));
+            float qs = qa * metal::precise::divide(1.0f, 1.0f + metal::fast::exp(-qa));
+            float ks = ka * metal::precise::divide(1.0f, 1.0f + metal::fast::exp(-ka));
             qn[i] = qs; kn[i] = ks; qsq += qs * qs; ksq += ks * ks;
         }
         float vv[v_per_t];
@@ -1668,11 +1679,13 @@ _GDN_VERIFY_V2_SRC = r"""
             for (int w = 0; w < K_size; ++w)
                 va += (float)tap[w][vch] * conv_weight[w * conv_dim + vch];
             if (CONV_BF16) va = (float)(InT)va;
-            vv[i] = va * (1.0f / (1.0f + exp(-va)));
+            vv[i] = va * metal::precise::divide(1.0f, 1.0f + metal::fast::exp(-va));
         }
         qsq = simd_sum(qsq); ksq = simd_sum(ksq);
-        float qscale = inv_scale * inv_scale * rsqrt(qsq / (float)Dk + 1e-6f);
-        float kscale = inv_scale * rsqrt(ksq / (float)Dk + 1e-6f);
+        float qscale = inv_scale * inv_scale
+            * metal::fast::rsqrt(metal::precise::divide(qsq, (float)Dk) + 1e-6f);
+        float kscale = inv_scale
+            * metal::fast::rsqrt(metal::precise::divide(ksq, (float)Dk) + 1e-6f);
         uint rt = ((uint)b_idx * RSTRIDE + t) * Hv + hv_idx;
         for (int i = 0; i < n_per_t; ++i) {
             qn[i] *= qscale; kn[i] *= kscale;
@@ -1774,12 +1787,12 @@ _GDN_VERIFY_V2_SRC = r"""
             ss += ov[i] * ov[i];
         }
         ss = simd_sum(ss);
-        float rms_denom = rsqrt(ss / (float)Dv + 1e-6f);
+        float rms_denom = metal::fast::rsqrt(metal::precise::divide(ss, (float)Dv) + 1e-6f);
         uint row = ((uint)b_idx * Tn + t) * Hv + hv_idx;
         for (int i = 0; i < v_per_t; ++i) {
             float xn = ov[i] * rms_denom * (float)norm_weight[v_per_t * lane + i];
             float zv = (float)z[row * Dv + v_per_t * lane + i];
-            float sig = 1.0f / (1.0f + exp(-zv));
+            float sig = metal::precise::divide(1.0f, 1.0f + metal::fast::exp(-zv));
             float gate = GATE_SIGMOID ? sig : zv * sig;
             y[row * Dv + v_per_t * lane + i] = (InT)(gate * xn);
         }
