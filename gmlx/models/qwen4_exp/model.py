@@ -5547,12 +5547,18 @@ def _f32_row_linears(model, owners=(None,)) -> int:
     return n
 
 
+# The codecs of attn_qkv_gate whose joined call is checked for the bits of
+# the two calls (test_qwen4exp_qkvz_rows); others keep the two calls. A
+# float file's rows are not joined.
+_QKVZ_CODECS = frozenset({"q8_0", "q6_k", "q5_k", "q4_k"})
+
+
 def _join_qkvz_rows(gdn) -> bool:
     """Arm a GDN layer's one-row in_proj_qkv and in_proj_z as one k-quant
     call on the file's merged attn_qkv_gate rows, which the two members
     view (gguf_layout.take_joined_rows): no copy, no added memory, the
-    bits of the two calls. Other rows keep their routes.
-    ``GMLX_Q4_QKVZ_ROWS=0`` keeps the two calls."""
+    bits of the two calls. Other rows, and codecs outside _QKVZ_CODECS,
+    keep their routes. ``GMLX_Q4_QKVZ_ROWS=0`` keeps the two calls."""
     from gmlx.envflags import env_bool
     from gmlx.load.gguf_layout import take_joined_rows
     from gmlx.load.row_fusion import view_kquant_rows
@@ -5569,7 +5575,7 @@ def _join_qkvz_rows(gdn) -> bool:
     if merged is None or not env_bool("GMLX_Q4_QKVZ_ROWS", True):
         return False
     fused = view_kquant_rows((qm, zm), merged, gdn.hidden_size)
-    if fused is None:
+    if fused is None or fused.kquant_type not in _QKVZ_CODECS:
         return False
     gdn.__dict__["_qkvz_rows"] = (fused, wq.shape[0], qm, zm, wq, wz)
     return True
