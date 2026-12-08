@@ -75,9 +75,9 @@ _BLOCKED: dict[int, frozenset] = {}
 
 class _Holder:
     __slots__ = ("ref", "key", "nbytes", "seq", "thread", "steps", "asked",
-                 "done", "freed", "gone", "wake", "record", "records",
-                 "recorded", "prep", "early", "in_drop", "asked_at",
-                 "asker", "stream", "__weakref__")
+                 "done", "freed", "gone", "left", "wake", "record",
+                 "records", "recorded", "prep", "early", "in_drop",
+                 "asked_at", "asker", "stream", "__weakref__")
 
     def __init__(self, model, nbytes: int, record=None, early=False):
         self.ref = weakref.ref(model)
@@ -97,9 +97,12 @@ class _Holder:
         # left memory (a drop that ran, or the model collected).
         self.done = threading.Event()
         self.freed = False
-        # Set when its tables' bytes left memory: by its drop, under the
-        # lock at once with their release (``_drop``), or with its model.
+        # Set by its drop, under the lock and before it lets go of the
+        # tables' bytes (``_drop``), or when its model goes. ``left``: the
+        # bytes that leave memory then; a table the drop reads from an
+        # MLX-tracked map stays in it.
         self.gone = False
+        self.left = 0
         # Wakes the worker from its wait for a request (``at_step_boundary``).
         self.wake = None
         # (tokens of history a row hashes, the id that fills a short one),
@@ -205,8 +208,8 @@ def _leave(h: _Holder, freed: bool) -> None:
             return
         del _HOLDERS[h.key]
         h.freed = freed
-        if freed:
-            h.gone = True
+        if freed and not h.gone:
+            h.gone, h.left = True, h.nbytes
         made = None
         if h.prep is not None:
             made, h.prep[1] = h.prep[1], None
@@ -689,8 +692,9 @@ def watch_drops() -> list:
     """The held tables whose bytes are in memory, for
     ``dropped_for_others``: a caller that measured the memory just before
     reads back later the bytes of those that left it in between for
-    another asker. A drop lets go of a table's bytes and marks it gone at
-    once (``_drop``), so each table watched was in the memory measured."""
+    another asker. A drop marks a table gone before it lets go of the
+    table's bytes (``_drop``), so each table watched was in the memory
+    measured."""
     _reap()
     with _LOCK:
         return [h for h in _HOLDERS.values()
@@ -698,14 +702,14 @@ def watch_drops() -> list:
 
 
 def dropped_for_others(watched, since: float | None) -> int:
-    """Bytes of the ``watched`` tables (``watch_drops``) whose memory went
+    """Bytes of the ``watched`` tables (``watch_drops``) that left memory
     since the watch, other than those the calling thread asked for at or
     after ``since``: room a load, a cache or a request asked for, or the
     caller itself before ``since``."""
     _reap()
     me = threading.get_ident()
     with _LOCK:
-        return sum(h.nbytes for h in watched or ()
+        return sum(h.left for h in watched or ()
                    if h.gone and not (h.asker == me and since is not None
                                       and h.asked_at >= since))
 
@@ -790,8 +794,8 @@ def _drop(h: _Holder) -> int:
             prepared, h.prep[1] = h.prep[1], None
     arrays = _holds_arrays(model)
     # The tables' arrays, held here until the drop's steps are done:
-    # their bytes leave memory where the drop lets go of them, under the
-    # lock at once with ``gone``, which a watch reads (``watch_drops``).
+    # their bytes leave memory where the drop lets go of them, after it
+    # marked the holder ``gone``, which a watch reads (``watch_drops``).
     keep = _held_arrays(model)
     h.in_drop = True
     try:
@@ -818,9 +822,14 @@ def _drop(h: _Holder) -> int:
             prepared.close()
     if dropped:
         _settle(h.stream)
+    left = (max(0, min(h.nbytes, int(dropped) - _staying(model, keep)))
+            if dropped else 0)
     with _LOCK:
-        keep.clear()
+        h.left = left
         h.gone = bool(dropped)
+    # Outside the lock, which every step boundary takes: the release of a
+    # map waits on Metal.
+    keep.clear()
     if dropped:
         if arrays:
             _clear_cache()
@@ -894,6 +903,23 @@ def _clear_cache() -> None:
     except Exception:
         _log.debug("[tables] clearing a dropped table from mlx's cache "
                    "failed", exc_info=True)
+
+
+def _staying(model, keep) -> int:
+    """Bytes of ``keep`` that ``model``'s tables still read after their
+    drop: a held map the drop could not map again outside MLX's tracker
+    stays MLX-tracked, its bytes in memory
+    (``table_stream.drop_gathered_tables``). All of them when that cannot
+    be told."""
+    if not keep:
+        return 0
+    try:
+        from .table_stream import held_table_arrays
+
+        now = {id(a) for a in held_table_arrays(model, every=True)}
+    except Exception:
+        return sum(int(a.nbytes) for a in keep)
+    return sum(int(a.nbytes) for a in keep if id(a) in now)
 
 
 def _held_arrays(model) -> list:

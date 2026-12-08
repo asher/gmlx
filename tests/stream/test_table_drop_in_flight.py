@@ -395,6 +395,108 @@ def test_a_drop_a_watch_lists_is_in_the_memory_measured_before_it(
         t.join(30)
 
 
+@pytest.mark.parametrize("cap", ["decided", "undecided"])
+def test_a_watch_reads_back_as_dropped_only_what_left_the_memory(
+        q4_gguf, cap):
+    """A pool's ask drops the table at the worker's boundary. With the
+    wired cap decided, the drop maps the table again outside MLX's
+    tracker and the held map's bytes leave MLX's active memory. With none
+    decided, as in a serve whose start judged no cap, the held map stays
+    MLX-tracked and its bytes stay in memory. A shed that measured the
+    memory and watched the drops before reads back as dropped the bytes
+    that left the memory, and none that stayed."""
+    path, table = q4_gguf
+    if cap == "decided":
+        assert capacity.decide_cap([(path, None)])
+    ts.allow_table_hold(path)
+    arrays = _load(path)
+    model = _Model(arrays)
+    del arrays
+    mx.eval(model.parameters())
+    held = ts.hold_gathered_tables(model, path)
+    assert held == table
+    ready, go, done = threading.Event(), threading.Event(), threading.Event()
+
+    def worker():
+        th.hold(model, held, early=True)
+        th.at_step_boundary()
+        ready.set()
+        go.wait(30)
+        mx.eval(model.model.ple_embed(mx.array(IDS, dtype=mx.int32)))
+        th.at_step_boundary()
+        done.set()
+
+    t = threading.Thread(target=worker, daemon=True)
+    t.start()
+    try:
+        assert ready.wait(10)
+        assert th.reclaim_held_tables(held, wait=False) == 0
+        (h,) = th._HOLDERS.values()
+        assert h.prep[0].wait(10)
+        before = mx.get_active_memory()
+        watched = th.watch_drops()
+        assert h in watched
+        go.set()
+        assert done.wait(30)
+        left = before - mx.get_active_memory()
+        back = th.dropped_for_others(watched, None)
+        assert h.done.is_set() and h.freed
+        if cap == "decided":
+            assert left >= 0.9 * held and back == held, (left, back)
+        else:
+            assert abs(left) < held / 10 and back == 0, (left, back)
+    finally:
+        go.set()
+        t.join(30)
+
+
+def test_a_drop_lets_go_of_the_map_once_gone_with_the_holders_lock_free(
+        q4_gguf, monkeypatch):
+    """The worker's drop lets go of the held map, a Metal buffer the
+    table's size, after it marked the holder gone, and with the holders'
+    lock free: the step boundaries, ticks and asks of the other workers,
+    which take that lock, never wait on the release."""
+    path, table = q4_gguf
+    assert capacity.decide_cap([(path, None)])
+    ts.allow_table_hold(path)
+    arrays = _load(path)
+    model = _Model(arrays)
+    del arrays
+    mx.eval(model.parameters())
+    held = ts.hold_gathered_tables(model, path)
+    assert held == table
+    seen: list = []
+
+    class _Beside:
+        # Let go of with the table's arrays.
+        def __del__(self):
+            h = th._HOLDERS.get(id(model))
+            seen.append((th._LOCK.locked(), h is None or h.gone))
+
+    kept = th._held_arrays
+
+    def keep(m):
+        return kept(m) + [_Beside()]
+
+    monkeypatch.setattr(th, "_held_arrays", keep)
+    out: dict = {}
+
+    def worker():
+        th.hold(model, held, early=True)
+        th.at_step_boundary()
+        mx.eval(model.model.ple_embed(mx.array(IDS, dtype=mx.int32)))
+        out["freed"] = th.reclaim_held_tables(held)
+
+    before = mx.get_active_memory()
+    t = threading.Thread(target=worker, daemon=True)
+    t.start()
+    t.join(60)
+    assert not t.is_alive()
+    assert out["freed"] == held
+    assert seen == [(False, True)], seen
+    assert before - mx.get_active_memory() >= 0.9 * held
+
+
 def test_a_dropped_map_leaves_the_mlx_cache_other_models_allocate_from(
         q4_gguf):
     """Qwen4's per-layer map is no MLX allocation, so its drop gives
@@ -528,6 +630,47 @@ def test_a_dropped_array_of_file_bytes_left_the_mlx_cache_for_its_waiter(
         go.set()
         t.join(60)
         w.join(60)
+        src = getattr(table, "_kq_table_source", None)
+        if src is not None:
+            src.close()
+
+
+def test_a_load_s_drop_of_an_array_of_file_bytes_is_gone_before_it_leaves(
+        hy_gguf, monkeypatch):
+    """A load holds Hy4-flash's engram table as an MLX array of the
+    file's bytes, then its wire stops and it drops the table on its own
+    thread (``expert_streaming``), outside any worker's drop. A shed on
+    another worker that measures the memory and watches the drops as the
+    drop tells the holder finds the table in the memory it measured while
+    the watch lists it; after the drop the table is out of both."""
+    import gmlx.stream.table_pread as tpr
+
+    model = _HyModel()
+    table = model.model.engram_embed
+    try:
+        sources = tpr.load_table_sources([hy_gguf], "hy_v4_flash")
+        tpr.install_deferred_tables(model, sources)
+        (h,) = th._HOLDERS.values()
+        nbytes = h.nbytes
+        assert nbytes >= HY_ROWS * HY_DIMS
+        mx.clear_cache()
+        full = mx.get_active_memory()
+        seen: list = []
+        released = th.released
+
+        def told(m):
+            seen.append((mx.get_active_memory(), h in th.watch_drops()))
+            released(m)
+
+        monkeypatch.setattr(th, "released", told)
+        assert tpr.drop_held_tables(model) == nbytes
+        assert len(seen) == 1
+        measured, listed = seen[0]
+        assert listed and measured >= full - nbytes / 2, (
+            listed, full - measured, nbytes)
+        assert h not in th.watch_drops() and h.left == nbytes
+        assert full - mx.get_active_memory() >= 0.9 * nbytes
+    finally:
         src = getattr(table, "_kq_table_source", None)
         if src is not None:
             src.close()
