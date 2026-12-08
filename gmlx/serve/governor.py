@@ -296,6 +296,11 @@ class _GovState:
         self.shed_times: list = []
         self.pending_shed_bytes = 0.0
         self.shed_measure_from = None
+        # time.monotonic() when the last tick, and the last shed's tick,
+        # began asking for table drops: a shed counts as recovered only
+        # the drops asked at or after its tick began.
+        self.tick_asked_from = None
+        self.shed_asked_from = None
         # observed per-tick active growth (EMA); clamps claimed rate
         self.obs_delta_ema = 0.0
         self.last_active = None
@@ -1048,6 +1053,7 @@ def _retire_largest(gen, st: _GovState) -> RetireOutcome:
                              spare_uid=lambda uid: tg.speaks(gen, uid))
     if victim is None:
         return RetireOutcome.NONE
+    st.shed_asked_from = st.tick_asked_from
     before = mx.get_active_memory()
     pending = _shed_transient_bytes(gen, st)
     if not tg._rebuild_row(gen, tg_st, victim):
@@ -1081,6 +1087,7 @@ def _fail_largest(gen, st: _GovState, why: str) -> bool:
     victim = tg._pick_victim(gen, tg_st)
     if victim is None:
         return False
+    st.shed_asked_from = st.tick_asked_from
     before = mx.get_active_memory()
     if not tg._fail_row_permanently(gen, tg_st, victim, why):
         _refused(st, "red fail", victim)
@@ -1238,6 +1245,7 @@ def _governor_tick(gen) -> None:
     # The headroom counts the tables held in memory as room. Where the
     # memory without them would read yellow, they are asked for first,
     # without a wait: the worker's running rows go on.
+    st.tick_asked_from = time.monotonic()
     held = reclaimable_bytes()
     if held and max(0.0, head - held - oneshot) / max(rate, 1.0) <= ky:
         reclaim_held_tables(held, wait=False)
@@ -1270,9 +1278,10 @@ def _governor_tick(gen) -> None:
     if st.shed_measure_from is not None:
         # A table the shed asked for counts as recovered while its drop
         # waits for its holder's next step boundary, as where the evict
-        # waited for the drop.
+        # waited for the drop. One this worker asked for before the
+        # shed's tick, for a join, is no recovery of the shed's.
         recovered = (st.shed_measure_from - float(mx.get_active_memory())
-                     + dropping(mine=True))
+                     + dropping(mine=True, since=st.shed_asked_from))
         _STATS["last_recovered_bytes"] = int(recovered)
         if recovered <= 0 and st.band == ORANGE and orange_now:
             st.orange_failed = True
@@ -1424,6 +1433,7 @@ def _governor_tick(gen) -> None:
     if orange_now and batch_rows(gen) > 0:
         _enter(gen, st, ORANGE, ws, margin)
         if not _refusal_backoff(st) and _shed_allowed(st):
+            st.shed_asked_from = st.tick_asked_from
             before = mx.get_active_memory()
             freed = _evict_registered(st.evict_fraction)
             mx.clear_cache()

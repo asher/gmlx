@@ -1108,13 +1108,13 @@ def test_a_red_tick_beside_another_worker_s_held_table_does_as_main(
     assert held[:3] == main[:3] and held[3] < 1.0
 
 
-def _orange_beside(box, monkeypatch, step_between, asked_by_load=False):
+def _orange_beside(box, monkeypatch, step_between, asked_by=None):
     """Two ticks on a worker beside another worker's 10 GB table: the
     first is orange, evicts the registered caches, which refill by the
     next tick, and asks for the table; the holder's step drops it before
-    the second tick or after it. ``asked_by_load``: a load on another
-    thread asked for the table before the first tick. The rows the two
-    ticks shed."""
+    the second tick or after it. ``asked_by``: "load", a load on another
+    thread asked for the table before the first tick; "join", a join on
+    the worker did. The rows the two ticks shed."""
     import gmlx.serve.governor as gov
     import gmlx.serve.tick_guard as tg
 
@@ -1137,12 +1137,11 @@ def _orange_beside(box, monkeypatch, step_between, asked_by_load=False):
     tg_st.ledger[0] = tg._Row([1] * 8, 64, {}, None, None)
     tg_st.ledger[1] = tg._Row([1] * 4, 64, {}, None, None)
     try:
-        if asked_by_load:
-            load = threading.Thread(
-                target=lambda: th.reclaim_held_tables(int(held), wait=False))
-            load.start()
-            load.join(5)
-            assert q4.holder.asked
+        if asked_by == "load":
+            _asked_by_load(int(held))
+        elif asked_by == "join":
+            assert th.reclaim_held_tables(int(held), wait=False) == 0
+        assert q4.holder.asked == (asked_by is not None)
         gov._governor_tick(gen)
         assert st.band == gov.ORANGE and q4.holder.asked
         if step_between:
@@ -1177,7 +1176,19 @@ def test_an_orange_shed_counts_no_drop_a_load_asked_for_as_recovered(
     box = request.getfixturevalue("rig")
     monkeypatch.setenv("GMLX_GOV_MIN_DWELL_S", "0")
     monkeypatch.setattr(th, "_WAIT_S", 3.0)
-    assert _orange_beside(box, monkeypatch, False, asked_by_load=True)
+    assert _orange_beside(box, monkeypatch, False, asked_by="load")
+
+
+def test_an_orange_shed_counts_no_drop_its_join_asked_for_as_recovered(
+        request, monkeypatch):
+    # A join on this worker asked for the table before the orange tick,
+    # for the room of its own rows. The shed finds it asked and asks for
+    # nothing: the join's drop is no recovery of the shed's, and the next
+    # tick, which measures nothing recovered, sheds a row as on main.
+    box = request.getfixturevalue("rig")
+    monkeypatch.setenv("GMLX_GOV_MIN_DWELL_S", "0")
+    monkeypatch.setattr(th, "_WAIT_S", 3.0)
+    assert _orange_beside(box, monkeypatch, False, asked_by="join")
 
 
 def test_a_kernel_floor_tick_beside_a_held_table_it_asked_for_sheds_nothing(

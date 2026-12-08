@@ -469,20 +469,23 @@ def reclaim_held_tables(need: int, wait: bool = True,
     return freed
 
 
-def dropping(early: bool | None = None, mine: bool = False) -> int:
+def dropping(early: bool | None = None, mine: bool = False,
+             since: float | None = None) -> int:
     """Bytes of held tables a reclaim asked for whose drop has not run
     yet: room no more, and still in memory until their worker's next step
     boundary. One whose worker has not reached it within ``_WAIT_S`` of
     the ask is not counted, as a reclaim that waited for it would have
     stopped waiting. ``early`` as in ``reclaimable_bytes``; ``mine``: only
-    those the calling thread asked for."""
+    those the calling thread asked for; ``since``: only those asked at or
+    after that ``time.monotonic()``."""
     _reap()
-    since = time.monotonic() - _WAIT_S
+    after = time.monotonic() - _WAIT_S
     me = threading.get_ident()
     with _LOCK:
         return sum(h.nbytes for h in _HOLDERS.values()
                    if h.asked and h.steps and _of(h, early)
-                   and h.asked_at > since and (not mine or h.asker == me))
+                   and h.asked_at > after and (not mine or h.asker == me)
+                   and (since is None or h.asked_at >= since))
 
 
 def await_dropping(early: bool | None = None) -> int:
