@@ -1299,7 +1299,12 @@ def _governor_tick(gen) -> None:
                      - dropped_for_others(st.shed_watch,
                                           st.shed_asked_from))
         _STATS["last_recovered_bytes"] = int(recovered)
-        if recovered <= 0 and st.band == ORANGE and orange_now:
+        # A watch made while a table's bytes were leaving reads back more
+        # than left the shed's measure (``watch_drops``): its recovery is
+        # not measured, and no row fails for it.
+        unmeasured = getattr(st.shed_watch, "leaving", False)
+        if (recovered <= 0 and st.band == ORANGE and orange_now
+                and not unmeasured):
             st.orange_failed = True
             red_now = True
         st.shed_measure_from = None

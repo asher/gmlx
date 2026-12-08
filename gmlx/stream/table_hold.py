@@ -628,7 +628,8 @@ class Held:
         """Bytes of these tables still in memory that are room no more:
         asked for and not dropped yet, or left without a drop (a drop that
         failed, a worker that ended)."""
-        return sum(h.nbytes for h in self._hs
+        return sum(h.nbytes - (h.left if h.done.is_set() else 0)
+                   for h in self._hs
                    if (h.asked or h.done.is_set()) and not h.released
                    and not (h.done.is_set() and h.freed))
 
@@ -723,6 +724,15 @@ def dropping(early: bool | None = None, mine: bool = False,
                    and (since is None or h.asked_at >= since))
 
 
+class _Watch(list):
+    """The tables of ``watch_drops``. ``leaving``: one of them was gone
+    already, so a part of its bytes may be out of the memory the caller
+    measured, and what ``dropped_for_others`` reads back for it may be
+    more than left that measure."""
+
+    leaving = False
+
+
 def watch_drops() -> list:
     """The held tables whose bytes are or may be in memory, for
     ``dropped_for_others``: a caller that measured the memory just before
@@ -736,7 +746,10 @@ def watch_drops() -> list:
     with _LOCK:
         hs = list(_HOLDERS.values())
         hs += [h for h in _LETTING_GO if not any(h is g for g in hs)]
-        return [h for h in hs if not h.released and h.ref() is not None]
+        out = _Watch(h for h in hs
+                     if not h.released and h.ref() is not None)
+        out.leaving = any(h.gone for h in out)
+        return out
 
 
 def dropped_for_others(watched, since: float | None) -> int:
@@ -875,7 +888,10 @@ def _drop(h: _Holder) -> int:
     # map waits on Metal.
     keep.clear()
     with _LOCK:
-        # Out of memory from here: room no more (``dropping``).
+        # Out of memory from here: room no more (``dropping``). Between
+        # the release and this flag a tick may still count the table as
+        # dropping on top of memory that shows it free: one tick, and not
+        # closable without erring toward a false shed.
         h.released = h.gone
     if dropped:
         if arrays:
