@@ -1,0 +1,258 @@
+"""A held table's drop at a step boundary while the worker still has work
+that reads the held map: the next decode step a double-buffered loop
+submits before its boundary, a speculative round's verify on the round's
+own stream, or the rows a verify built ahead keeps unevaluated. The drop
+tells its waiter only once the map's bytes left MLX's active memory, so a
+load that waited for it and measures the memory then is not refused for
+them, and the other threads run while it waits."""
+from __future__ import annotations
+
+import contextlib
+import threading
+import time
+
+import numpy as np
+import pytest
+
+import mlx.core as mx
+import mlx.nn as nn
+
+import gmlx.device as device
+import gmlx.gen.prefill_decay as pd
+import gmlx.serve.capacity as capacity
+import gmlx.serve.idle_release as idle_release
+import gmlx.serve.residency_keepalive as keepalive
+import gmlx.spec.helpers as spec_helpers
+import gmlx.stream.table_hold as th
+import gmlx.stream.table_stream as ts
+import gmlx.stream.wired_limit as wired_limit
+from helpers import _real_apple_gpu
+
+gguf = pytest.importorskip("gguf")
+
+TABLE = "per_layer_token_embd.weight"
+# 302 MB of iq4_nl: well above the noise of MLX's active memory.
+ROWS, DIMS = 1 << 20, 512
+IDS = [[0, 7, 2048], [4095, 7, 1]]
+# The GPU time of the step in flight at the boundary.
+STEP_S = 0.3
+
+pytestmark = pytest.mark.skipif(not _real_apple_gpu(),
+                                reason="the table maps need the Metal backend")
+
+
+@pytest.fixture(autouse=True)
+def _fresh(monkeypatch):
+    for name, value in (("_UNTRACKED", {}), ("_FOR_MEMORY", set()),
+                        ("_HOLD_ALLOWED", set()), ("_FORCED", False),
+                        ("_GUARDED", {}), ("_EXPERTS_FOR_MEMORY", {}),
+                        ("_INSTALL_FOLLOWS", set())):
+        monkeypatch.setattr(ts, name, value)
+    monkeypatch.setattr(th, "_HOLDERS", {})
+    monkeypatch.setattr(th, "_REPLAYS", {})
+    for name in ("_STREAMED_TRACKED", "_STREAMED_CAP", "_BUILD_CREDIT"):
+        monkeypatch.setattr(pd, name, {})
+    monkeypatch.delenv("GMLX_STREAM_PLE", raising=False)
+    monkeypatch.setattr(mx, "set_wired_limit", mx.set_wired_limit)
+    monkeypatch.setattr(capacity, "_CAP", None)
+    monkeypatch.setattr(wired_limit, "_CAP_MEMORY_LIMIT", None)
+    limit = mx.get_memory_limit()
+    yield
+    mx.set_memory_limit(limit)
+
+
+@pytest.fixture
+def q4_gguf(tmp_path, monkeypatch):
+    from gmlx.load.discovery import text_tensor_bytes
+
+    rng = np.random.default_rng(7)
+    blocks = DIMS // 32
+    wire = np.zeros((ROWS, blocks, 18), dtype=np.uint8)
+    wire[:, :, 1] = 0x3C          # fp16 1.0 scale, little-endian
+    wire[:, :, 2:] = rng.integers(0, 256, (ROWS, blocks, 16), dtype=np.uint8)
+    wire = wire.reshape(ROWS, blocks * 18)
+    path = str(tmp_path / "Qwen4-IQ4_NL.gguf")
+    w = gguf.GGUFWriter(path, "qwen4exp")
+    w.add_tensor(TABLE, wire, raw_dtype=gguf.GGMLQuantizationType.IQ4_NL)
+    w.add_tensor("token_embd.weight", np.zeros((64, 64), np.float32),
+                 raw_dtype=gguf.GGMLQuantizationType.F32)
+    w.write_header_to_file()
+    w.write_kv_data_to_file()
+    w.write_tensors_to_file()
+    w.close()
+    monkeypatch.setattr(device, "stream_budget_bytes",
+                        lambda: text_tensor_bytes(path))
+    return path, wire.nbytes
+
+
+class _Block(nn.Module):
+    """Where Qwen4's per-layer block keeps a verify's rows."""
+
+
+class _Model(nn.Module):
+    def __init__(self, arrays):
+        from mlx_kquant.nn import KQuantEmbedding
+
+        super().__init__()
+        self.model_type = "qwen4_exp"
+        self.model = nn.Module()
+        emb = KQuantEmbedding(ROWS, DIMS, "iq4_nl")
+        emb.weight = arrays[TABLE]
+        emb.scales = arrays["per_layer_token_embd.scales"]
+        self.model.ple_embed = emb
+        self.model.block = _Block()
+        object.__setattr__(self, "_kq_weights_key", "q4-in-flight")
+
+
+def _load(path):
+    from gmlx.load.wire import load_gguf_wire_bytes
+
+    ts.table_install_follows(path)
+    return load_gguf_wire_bytes(path, zero_copy=True, shards=[path])[0]
+
+
+_SPIN = None
+
+
+def _spin(x, iters: int):
+    """One thread running ``iters`` dependent fmas on ``x``."""
+    global _SPIN
+    if _SPIN is None:
+        _SPIN = mx.fast.metal_kernel(
+            name="drop_in_flight_spin", input_names=["x", "n"],
+            output_names=["out"],
+            source="""
+                float acc = x[0];
+                uint m = n[0];
+                for (uint i = 0; i < m; ++i) { acc = fma(acc, 0.999999f, 1e-7f); }
+                out[0] = acc;
+            """)
+    n = mx.array([iters], dtype=mx.uint32)
+    return _SPIN(inputs=[x, n], grid=(1, 1, 1), threadgroup=(1, 1, 1),
+                 output_shapes=[(1,)], output_dtypes=[mx.float32])[0]
+
+
+def _busy(launches: int, iters: int):
+    """GPU work of ``launches`` dependent spins, its value 0: the part of
+    a step that keeps it on the GPU. Each launch is a few ms, as a
+    step's kernels are; one long launch is taken for a GPU hang."""
+    x = mx.array([1.0], dtype=mx.float32)
+    for _ in range(launches):
+        x = _spin(x, iters)
+    return x * 0
+
+
+def _launches_for(seconds: float) -> tuple[int, int]:
+    """(launches, iters) of a ``_busy`` that runs about ``seconds``."""
+    mx.eval(_busy(1, 1))
+    iters = 1 << 12
+    while True:
+        t0 = time.perf_counter()
+        mx.eval(_busy(1, iters))
+        dt = time.perf_counter() - t0
+        if dt > 0.004 or iters >= (1 << 26):
+            break
+        iters *= 2
+    return max(1, round(seconds / dt)), iters
+
+
+@pytest.mark.parametrize("step", ["decode", "verify", "kept", "evaluated"])
+def test_a_load_that_waits_for_the_drop_measures_the_table_gone(
+        q4_gguf, monkeypatch, step):
+    """The load is short by half the table beside it. The pool asked for
+    the drop without waiting; the gate waits for it, measures, and passes:
+    at the boundary the worker has a decode step in flight that gathers
+    from the held map, a verify forward in flight on the speculative
+    round's stream, the rows a verify built ahead keeps unevaluated, or
+    nothing (each step evaluated before the boundary). Another thread,
+    as another model's worker, runs throughout."""
+    path, table = q4_gguf
+    assert capacity.decide_cap([(path, None)])
+    ts.allow_table_hold(path)
+    arrays = _load(path)
+    model = _Model(arrays)
+    del arrays
+    mx.eval(model.parameters())
+    held = ts.hold_gathered_tables(model, path)
+    assert held == table
+    launches, iters = _launches_for(STEP_S)
+    monkeypatch.setattr(idle_release, "before_load_gate", lambda: 0)
+    monkeypatch.setattr(keepalive, "yield_for_load", lambda *a, **k: 0.0)
+    monkeypatch.setattr(capacity, "working_budget_bytes", lambda: 1e15)
+    monkeypatch.setattr(capacity, "_kernel_gate", lambda *a, **k: None)
+
+    ready, go, done = threading.Event(), threading.Event(), threading.Event()
+
+    def worker():
+        th.hold(model, held, early=True)
+        th.at_step_boundary()
+        ready.set()
+        go.wait(30)
+        ids = mx.array(IDS, dtype=mx.int32)
+        if step == "evaluated":
+            mx.eval(model.model.ple_embed(ids))
+            out = None
+        elif step == "kept":
+            # A verify built ahead keeps its rows unevaluated, on the
+            # stream of its own a speculative round uses.
+            with mx.stream(spec_helpers.generation_stream):
+                rows = model.model.ple_embed(ids)
+            object.__setattr__(model.model.block, "_kept_rows",
+                               (None, rows))
+            out = None
+        else:
+            # A plain decode step runs on the worker's default stream, a
+            # speculative round's verify on the stream of its own.
+            with (mx.stream(spec_helpers.generation_stream)
+                  if step == "verify" else contextlib.nullcontext()):
+                ids = ids + _busy(launches, iters).astype(mx.int32)
+                out = model.model.ple_embed(ids)
+                # Submitted before the boundary, as the loop submits its
+                # next step before it reads the last one.
+                mx.async_eval(out)
+        th.at_step_boundary()
+        if out is not None:
+            mx.eval(out)
+        done.set()
+
+    gaps: list = []
+    ticking = threading.Event()
+
+    def other_worker():
+        last = time.perf_counter()
+        while ticking.is_set():
+            time.sleep(0.001)
+            now = time.perf_counter()
+            gaps.append(now - last)
+            last = now
+
+    t = threading.Thread(target=worker, daemon=True)
+    t.start()
+    ticker = threading.Thread(target=other_worker, daemon=True)
+    try:
+        assert ready.wait(10)
+        # The pool's ask, without a wait; its prep runs before the boundary.
+        assert th.reclaim_held_tables(held, wait=False) == 0
+        (h,) = th._HOLDERS.values()
+        assert h.prep[0].wait(10)
+        head = pd.headroom_bytes()
+        ticking.set()
+        ticker.start()
+        go.set()
+        # Fits once the table is gone, and not beside it.
+        capacity.preload_gate(head + held / 2, "B")
+        assert done.wait(30)
+        ticking.clear()
+        ticker.join(5)
+        assert max(gaps) < STEP_S / 3, max(gaps)
+        assert h.done.is_set() and h.freed
+        assert pd.headroom_bytes() - head >= 0.9 * held
+        rows = vars(model.model.block).get("_kept_rows")
+        if rows is not None:
+            # The kept rows are those of the table, read from the file.
+            want = model.model.ple_embed(mx.array(IDS, dtype=mx.int32))
+            assert mx.array_equal(rows[1], want).item()
+    finally:
+        ticking.clear()
+        go.set()
+        t.join(30)

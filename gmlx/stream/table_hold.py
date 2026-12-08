@@ -45,6 +45,7 @@ import collections
 import contextlib
 import itertools
 import logging
+import sys
 import threading
 import time
 import weakref
@@ -66,7 +67,7 @@ _RECORD_TOKENS = 4096
 class _Holder:
     __slots__ = ("ref", "key", "nbytes", "seq", "thread", "steps", "asked",
                  "done", "freed", "wake", "record", "records", "recorded",
-                 "prep", "early", "__weakref__")
+                 "prep", "early", "in_drop", "__weakref__")
 
     def __init__(self, model, nbytes: int, record=None, early=False):
         self.ref = weakref.ref(model)
@@ -97,6 +98,9 @@ class _Holder:
         # Drops before any other, and before a wait for memory to settle
         # (``hold``).
         self.early = bool(early)
+        # Set while its worker drops the tables (``_drop``), which tells
+        # the waiters itself once the bytes left memory.
+        self.in_drop = False
 
 
 _HOLDERS: dict[int, _Holder] = {}
@@ -232,11 +236,13 @@ def _wait_done(h: _Holder) -> bool:
 
 
 def released(model) -> None:
-    """``model``'s held tables were dropped: their bytes are freed."""
+    """``model``'s held tables were dropped: their bytes are freed. Within
+    its worker's drop (``_drop``), the drop tells the waiters itself, once
+    the bytes left MLX's active memory."""
     _reap()
     with _LOCK:
         h = _HOLDERS.get(id(model))
-    if h is not None and h.ref() is model:
+    if h is not None and h.ref() is model and not h.in_drop:
         _leave(h, True)
 
 
@@ -542,6 +548,7 @@ def _drop(h: _Holder) -> int:
         h.prep[0].wait(_WAIT_S)
         with _LOCK:
             prepared, h.prep[1] = h.prep[1], None
+    h.in_drop = True
     try:
         dropped = (drop_held_tables(model) if prepared is None
                    else drop_held_tables(model, prepared=prepared))
@@ -560,9 +567,11 @@ def _drop(h: _Holder) -> int:
                      exc_info=True)
         dropped = h.nbytes
     finally:
+        h.in_drop = False
         if prepared is not None:
             prepared.close()
     if dropped:
+        _settle()
         _log.warning("[tables] the tables held in memory, %.1f GB, are "
                      "read from the file: another load or cache needs the "
                      "room", dropped / 1e9)
@@ -580,6 +589,28 @@ def _drop(h: _Holder) -> int:
             _log.debug("[tables] the reads of the held rows did not start",
                        exc_info=True)
     return h.nbytes if dropped else 0
+
+
+def _settle() -> None:
+    """On the worker, after its drop and before the waiter is told: wait
+    for the steps the worker had on the GPU at its boundary (the next
+    decode step a double-buffered loop submits ahead, a speculative
+    round's verify). They read the old map and keep it in MLX's active
+    memory until they are done; a waiter that measures the memory then
+    finds it gone. A plain decode steps on the worker's default stream, a
+    speculative round on a stream of its own
+    (``gmlx.spec.helpers.generation_stream``)."""
+    try:
+        import mlx.core as mx
+
+        mx.synchronize()
+        spec = sys.modules.get("gmlx.spec.helpers")
+        stream = getattr(spec, "generation_stream", None)
+        if stream is not None:
+            mx.synchronize(stream)
+    except Exception:
+        _log.debug("[tables] waiting for a dropped table's steps failed",
+                   exc_info=True)
 
 
 def at_step_boundary(wake=None, idle: bool = False, waiting=None) -> None:
