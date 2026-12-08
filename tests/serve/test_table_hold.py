@@ -1340,6 +1340,64 @@ def test_a_flush_s_next_step_waits_on_a_cache_lock_between_two_passes(
         th.released(hy)
 
 
+def test_a_spec_step_s_retirement_store_drops_the_holder_s_own_table(
+        monkeypatch):
+    # Qwen4's worker (this thread) holds its 14 GB table and serves a B=1
+    # MTP request. The last round's verify reads the table, and the
+    # rounds leave the request's close and prompt cache store for the
+    # step's end (GMLX_SPEC_RETIRE_AFTER_FINAL). The store, beside 10 GB
+    # free, makes 20 GB of room under its cache's lock. The round synced
+    # its verify before the step went on: the store drops the worker's
+    # own table, as main does, and the stock make_room reads the 24 GB
+    # then free.
+    import gmlx.spec.speculative as sp
+    from gmlx._vendor.mlx_vlm import apc
+    from gmlx._vendor.mlx_vlm.generate import ar
+    from gmlx._vendor.mlx_vlm.server.generation import ResponseGenerator
+    from gmlx.cache.apc_manager import GmlxAPCManager
+    from test_spec_engine_release import _make_batch
+
+    free = {"b": 10 * GB}
+    seen: list = []
+    monkeypatch.setattr(apc.APCManager, "_make_room",
+                        lambda self, n, retain_bytes=0: seen.append(
+                            (n, self._memory_headroom(), free["b"])) or True)
+    q4 = type("Model", (), {})()
+    drops = _one_table(monkeypatch, {id(q4): 14 * GB}, free)
+    mgr = GmlxAPCManager(num_blocks=8, block_size=16)
+    mgr.memory_reserve_bytes = 0
+    monkeypatch.setattr(mgr, "_memory_headroom", _headroom(mgr, free, "b"))
+    out: dict = {}
+
+    def store():
+        with mgr.lock:
+            out["made"] = mgr._make_room(20 * GB)
+
+    def rounds(model, draft_model, prompt_cache, hidden, **kw):
+        yield [11], None
+        th.reading()
+        sp.step_end_queue().append(store)
+        yield [12], None
+
+    monkeypatch.setattr(ar, "run_speculative_server_rounds", rounds)
+    batch = _make_batch(ar, max_tokens=3)
+    th.hold(q4, 14 * GB)
+    th.at_step_boundary()
+    try:
+        batch.next()                                # first token
+        batch.next()                                # 11
+        th.at_step_boundary()
+        gen = types.SimpleNamespace(next=lambda **kw: ([], batch.next()))
+        ResponseGenerator._step(
+            types.SimpleNamespace(_log_prefill_progress=lambda *a: None),
+            gen, {})
+        assert out["made"]
+        assert drops == [threading.get_ident()]
+        assert seen == [(20 * GB, 24 * GB, 24 * GB)], seen
+    finally:
+        th.released(q4)
+
+
 @pytest.mark.parametrize("asked_before", [False, True],
                          ids=["unasked", "asked_before"])
 def test_a_holder_in_a_pass_asks_a_free_table_past_one_that_waits_on_it(
