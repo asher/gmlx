@@ -9,7 +9,6 @@ only what is still short, as with the table read from its file.
 """
 
 import threading
-import time
 from types import SimpleNamespace
 
 import mlx.core as mx
@@ -20,6 +19,7 @@ import gmlx.spec.mtp_prefill as mtp_prefill
 import gmlx.stream.table_hold as th
 import gmlx.stream.table_pread as tpr
 from gmlx._vendor.mlx_vlm.generate import ar
+from helpers import blocked_waits
 from prefill_loop import Model, install, run
 
 GB = 1024**3
@@ -199,10 +199,10 @@ def test_a_store_on_a_chunk_not_yet_evaluated_keeps_the_table(
     monkeypatch.setattr(ar, "_pass_submitted", lambda: None)
     model = held.hold(63 * GB)
     held.room["need"] = 20 * GB
+    waited = blocked_waits(th._HOLDERS[id(model)].done)
     try:
-        t0 = time.monotonic()
         held.prefill("plain")
-        assert time.monotonic() - t0 < 1.0
+        assert waited == []
         assert held.drops == [] and held.at and not any(held.at)
         assert held.seen == [(20 * GB, 10 * GB, 10 * GB)] * len(held.at)
     finally:

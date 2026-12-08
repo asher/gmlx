@@ -17,6 +17,7 @@ import gmlx.serve.capacity as cap
 import gmlx.stream.table_hold as th
 import gmlx.stream.table_pread as tpr
 from gmlx.serve.residency import _ResidencyPool, _RuntimeProxy
+from helpers import blocked_waits
 from test_governor import FakeGen, rig  # noqa: F401  (the rig fixture)
 
 # The pool's budgets are those of a Mac of 256 GiB.
@@ -985,6 +986,31 @@ def test_a_cache_waits_only_for_the_drops_its_need_takes(monkeypatch):
         t.join(10)
 
 
+class _WatchedLock:
+    """A prompt cache lock's inner lock, telling a thread that found it
+    taken: ``missed`` at a try that did not get it, ``blocked`` as a wait
+    for it with no timeout begins, the wait of main."""
+
+    def __init__(self, serving):
+        self._lock = serving._lock
+        self.missed, self.blocked = threading.Event(), threading.Event()
+        serving._lock = self
+
+    def acquire(self, blocking=True, timeout=-1):
+        if blocking and timeout == -1:
+            self.blocked.set()
+        got = self._lock.acquire(blocking, timeout)
+        if not got:
+            self.missed.set()
+        return got
+
+    def release(self):
+        self._lock.release()
+
+    def _is_owned(self):
+        return self._lock._is_owned()
+
+
 def _a_real_cache(monkeypatch, free):
     """A prompt cache with its own lock, whose memory is ``free["b"]``,
     and what its stock make_room reads, as ``_cache_beside``."""
@@ -1044,6 +1070,7 @@ def test_a_cache_waiting_under_its_lock_lets_the_holder_s_tick_drop(
     a.start()
     assert ready.wait(5)
     locked, proceed = threading.Event(), threading.Event()
+    lock = _WatchedLock(mgr.lock)
     out: dict = {}
 
     def store():
@@ -1060,7 +1087,8 @@ def test_a_cache_waiting_under_its_lock_lets_the_holder_s_tick_drop(
         b.start()
         assert locked.wait(5)
         go.set()
-        time.sleep(0.2)
+        # Qwen4's tick found the lock taken and waits for it.
+        assert lock.missed.wait(5)
         proceed.set()
         b.join(10)
         a.join(10)
@@ -1107,6 +1135,7 @@ def test_a_worker_blocked_on_a_cache_lock_drops_its_table_between_passes(
     model = type("Model", (), {})()
     drops = _one_table(monkeypatch, {id(model): TABLE}, {"b": 0})
     ready, done = threading.Event(), threading.Event()
+    lock = _WatchedLock(mgr.lock)
 
     def worker():
         th.hold(model, TABLE, early=True)
@@ -1122,9 +1151,13 @@ def test_a_worker_blocked_on_a_cache_lock_drops_its_table_between_passes(
         with mgr.lock:
             t.start()
             assert ready.wait(5)
-            time.sleep(0.05)
+            # The worker found the lock taken: mid pass it waits as on
+            # main, with no timeout, and looks at no ask from there.
+            assert lock.missed.wait(5)
+            assert not mid_pass or lock.blocked.wait(5)
+            h = th._HOLDERS[id(model)]
             _asked_by_load(TABLE)
-            time.sleep(0.2)
+            assert mid_pass or h.done.wait(5)
             assert not done.is_set()
             assert drops == ([] if mid_pass else [t.ident])
         t.join(5)
@@ -2988,15 +3021,14 @@ def test_a_prep_thread_that_does_not_start_delays_no_drop(monkeypatch):
 
     drops: list = []
     go, stop, t = _owing_holder(monkeypatch, TABLE, drops)
+    (h,) = th._HOLDERS.values()
     monkeypatch.setattr(threading.Thread, "start", failing)
     try:
         assert th.reclaim_held_tables(TABLE, wait=False) == 0
-        t0 = time.monotonic()
+        # The drop waits for no maps: none are being made.
+        assert h.prep is None or h.prep[0].is_set()
         go.set()
-        until = t0 + 5
-        while not drops and time.monotonic() < until:
-            time.sleep(0.002)
-        assert drops and time.monotonic() - t0 < 2.0
+        assert h.done.wait(5) and drops == [t.ident]
     finally:
         go.set()
         stop.set()
@@ -3160,7 +3192,7 @@ def test_an_idle_worker_drops_its_table_before_a_held_store_runs(
     rg = _response_generator(monkeypatch)
     model = type("Model", (), {})()
     events: list = []
-    stored = threading.Event()
+    stored, reclaimed = threading.Event(), threading.Event()
 
     def drop(m):
         events.append("drop")
@@ -3168,8 +3200,9 @@ def test_an_idle_worker_drops_its_table_before_a_held_store_runs(
         return TABLE
 
     def run_held_stores(when):
+        # A store that lasts until the reclaim is back.
         events.append("store")
-        time.sleep(1.0)
+        events.append(reclaimed.wait(10))
         stored.set()
 
     monkeypatch.setattr(tpr, "drop_held_tables", drop)
@@ -3184,11 +3217,11 @@ def test_an_idle_worker_drops_its_table_before_a_held_store_runs(
     thread.start()
     try:
         assert rg._ready.wait(5)
-        t0 = time.monotonic()
         assert th.reclaim_held_tables(TABLE) == TABLE
-        assert time.monotonic() - t0 < 0.5
-        assert stored.wait(5) and events == ["drop", "store"]
+        reclaimed.set()
+        assert stored.wait(5) and events == ["drop", "store", True]
     finally:
+        reclaimed.set()
         _stop(rg, thread)
 
 
@@ -3206,7 +3239,6 @@ def test_a_reclaim_queues_no_wake_behind_a_full_batch(monkeypatch):
 
     class _Decode(_Batch):
         def next(self, **kw):
-            time.sleep(0.002)
             return [], [types.SimpleNamespace(
                 uid=self.uid, token=7, token_logprob=None,
                 finish_reason="stop" if finish.is_set() else None)]
@@ -3414,10 +3446,10 @@ def test_a_pool_load_does_not_wait_for_the_drop_it_asked_for(monkeypatch):
     pool, torn, _ = _pool(monkeypatch, 256, {HY: 163, OTHER: 100})
     pool.release(pool.acquire(HY, None, "auto"))
     model, t, stop = _holding_thread(TABLE, early=True)
+    waited = blocked_waits(th._HOLDERS[id(model)].done)
     try:
-        t0 = time.monotonic()
         pool.release(pool.acquire(OTHER, None, "auto"))
-        assert time.monotonic() - t0 < 2.0
+        assert waited == []
         assert _resident(pool) == {HY, OTHER} and torn == []
         assert th.dropping() == TABLE and th.reclaimable_bytes() == 0
     finally:
@@ -3621,7 +3653,10 @@ def test_a_tick_whose_table_drop_did_not_run_reads_the_band_as_main(
     import gmlx.serve.governor as gov
 
     box = request.getfixturevalue("rig")
-    monkeypatch.setattr(th, "_WAIT_S", 0.3)
+    # The hold's clock, which the test moves past the wait.
+    late = [0.0]
+    monkeypatch.setattr(th, "time", types.SimpleNamespace(
+        monotonic=lambda: time.monotonic() + late[0]))
     monkeypatch.setattr(gov, "_headroom_and_ws", lambda margin: (
         box["head"] + th.reclaimable_bytes() - margin * box["ws"],
         box["ws"]))
@@ -3638,7 +3673,7 @@ def test_a_tick_whose_table_drop_did_not_run_reads_the_band_as_main(
     try:
         assert band() == gov.GREEN
         assert th._HOLDERS[id(model)].asked
-        time.sleep(0.35)
+        late[0] = th._WAIT_S + 1
         assert band() == main
     finally:
         stop.set()

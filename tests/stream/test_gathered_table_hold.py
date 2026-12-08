@@ -310,7 +310,6 @@ def test_a_worker_that_waits_on_the_drops_maps_gathers_on_its_own_thread(
     gathers the same rows, with the read-ahead on or off: the map it gets
     holds no work of the other thread's stream."""
     import threading
-    import time
 
     import mlx_kquant as kq
 
@@ -331,19 +330,27 @@ def test_a_worker_that_waits_on_the_drops_maps_gathers_on_its_own_thread(
     def late_map(held, old):
         # The worker is in the drop, waiting on this map.
         assert in_drop.wait(10)
-        time.sleep(0.2)
         return mapped(held, old)
 
     monkeypatch.setattr(ts, "_map_untracked", late_map)
     drop = th._drop
 
     def entered(h):
-        in_drop.set()
+        # The drop's wait for the map tells the map's thread it began.
+        made, wait = h.prep[0], h.prep[0].wait
+
+        def waiting(timeout=None):
+            waited.append(made.is_set())
+            in_drop.set()
+            return wait(timeout)
+
+        made.wait = waiting
         return drop(h)
 
     monkeypatch.setattr(th, "_drop", entered)
     ready, go, done = threading.Event(), threading.Event(), threading.Event()
     box: dict = {"rows": [], "errors": []}
+    waited: list = []
 
     def worker():
         th.hold(model, table)
@@ -371,6 +378,8 @@ def test_a_worker_that_waits_on_the_drops_maps_gathers_on_its_own_thread(
         assert done.wait(20)
         assert box["errors"] == []
         assert box["rows"] == [True, True, True]
+        # The worker began its wait before the map was made.
+        assert waited == [False]
         emb = model.model.ple_embed
         assert emb._kq_table_untracked and emb._kq_table_streamed
         assert h_box[0].done.is_set() and h_box[0].freed

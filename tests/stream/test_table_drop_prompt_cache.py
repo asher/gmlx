@@ -21,7 +21,7 @@ import gmlx.stream.table_stream as ts
 from gmlx._vendor.mlx_vlm import apc
 from gmlx.cache.apc_manager import GmlxAPCManager
 from gmlx.cache.kv_cache import KVCache
-from helpers import _real_apple_gpu
+from helpers import _real_apple_gpu, blocked_waits
 from test_table_drop_in_flight import _Model, _fresh, _load, q4_gguf  # noqa: F401
 
 pytestmark = pytest.mark.skipif(not _real_apple_gpu(),
@@ -267,8 +267,8 @@ def test_on_qwen4_s_own_worker_the_cache_drops_the_table_inline(
     (h,) = th._HOLDERS.values()
     stored = _prompt(9)
     _short_by(m, 16 * MB)
-    t0 = time.monotonic()
+    waited = blocked_waits(h.done)
     assert m.store_exact_cache(*stored)
-    assert time.monotonic() - t0 < 2.0
+    assert waited == []
     assert h.done.is_set() and h.freed
     assert not m.stats.memory_evictions

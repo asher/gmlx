@@ -617,10 +617,12 @@ def test_host_work_between_rounds_sets_no_verdict_in_the_loop(monkeypatch):
     steps of their own. Through the window the consumer spends 20 ms
     between yields (a queued prompt's prefill chunks), against a plain
     step of 5 ms: the window parks the batch, but no verdict is set, and
-    the next batch of two arms."""
-    import time
+    the next batch of two arms. Time is the patched clock's, not the
+    wall's."""
     from types import SimpleNamespace
     from test_mtp_preempt_resume import _FakeCache
+    clock = _Clock()
+    monkeypatch.setattr(spec, "time", clock)
     monkeypatch.setattr(spec, "_PARK_WINDOW", 12)
     monkeypatch.setattr(spec, "_PARK_PROBE", 12)
     monkeypatch.setattr(spec, "_PARK_COOLDOWN", 256)
@@ -636,7 +638,7 @@ def test_host_work_between_rounds_sets_no_verdict_in_the_loop(monkeypatch):
         max_tokens=120, sampler=None, draft_block_size=None)
     for i, _ in enumerate(gen):
         if 3 <= i < 40:
-            time.sleep(0.02)
+            clock.now += 0.02
     assert lm.plain_widths, "the window did not park the batch"
     assert not spec._park_never(lm, 2)
     d2 = _EchoDrafter(cap=0)
@@ -657,10 +659,12 @@ class _SpecClocked(_BatchPark):
 def test_parked_steps_held_by_the_host_judge_nothing(monkeypatch):
     """The consumer holds every parked step 20 ms (a queued prompt's
     prefill chunks): no step times the plain step, so no window's bound
-    is judged, though 2 such steps take less than its 100 ms round."""
-    import time
+    is judged, though 2 such steps take less than its 100 ms round. Time
+    is the patched clock's, not the wall's."""
     from types import SimpleNamespace
     from test_mtp_preempt_resume import _FakeCache
+    clock = _Clock()
+    monkeypatch.setattr(spec, "time", clock)
     monkeypatch.setattr(spec, "_BatchPark", _SpecClocked)
     monkeypatch.setattr(spec, "_RESUME_MIN_REMAINING", 0)
     lm = _VerifyEchoLM()
@@ -673,7 +677,7 @@ def test_parked_steps_held_by_the_host_judge_nothing(monkeypatch):
         max_tokens=30, sampler=None, draft_block_size=None)
     for _ in gen:
         if lm.plain_widths:
-            time.sleep(0.02)
+            clock.now += 0.02
     assert len(lm.plain_widths) >= spec._PARK_PROBE
     assert not spec._park_never(lm, 2)
 
