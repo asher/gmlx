@@ -724,19 +724,24 @@ def test_the_prompt_cache_waits_on_an_asked_drop_and_asks_no_other_table(
         hy.stop()
 
 
-def test_the_prompt_cache_short_past_the_held_table_asks_and_does_not_wait(
+def test_the_prompt_cache_short_past_the_held_table_waits_for_its_drop(
         monkeypatch):
     # 80 GB is 70 GB short without the table, more than its drop frees:
-    # the call asks for the drop and the stock make_room reads the room
-    # at once, the table room no more; the holder's next step drops it.
+    # the call asks for the drop and waits for the holder's next step, and
+    # the stock make_room then reads the room the drop freed, as with the
+    # table read from the file, and evicts only the 7 GB still short.
     mgr, q4, seen = _beside_a_held_table(monkeypatch)
     try:
-        made, took = _quick(mgr._make_room, 80 * GB)
-        assert made and took < 1.0
-        assert q4.holder.asked and q4.drops == []
-        assert seen == [(80 * GB, 10 * GB)]
+        out: list = []
+        t = threading.Thread(target=lambda: out.append(
+            mgr._make_room(80 * GB)), daemon=True)
+        t.start()
+        t.join(0.3)
+        assert t.is_alive() and q4.holder.asked and seen == []
         q4.step()
-        assert len(q4.drops) == 1
+        t.join(5)
+        assert out == [True] and len(q4.drops) == 1
+        assert seen == [(80 * GB, 10 * GB + TABLE)]
     finally:
         q4.stop()
 
