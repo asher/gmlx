@@ -2226,6 +2226,21 @@ def _gdn_fused_verify_call(
     return _gdn_fused_verify_body(self, inputs, mask, cache, gdn_sink)
 
 
+def _verify_conv_state(state, inputs, qkv):
+    """The conv state a fused verify concatenates with its ``qkv`` rows.
+    A wide verify runs 16-bit streams (bf16 past 8 rows) on a state the
+    narrow float32 calls before it left float32; concatenated, it would
+    run the conv, the output and the streams after it float32, where the
+    hc prefill kernels decline, so the state takes the rows' dtype, as
+    the plain call's does (_conv_state_in). A float32 call keeps the state
+    the concatenation promotes: its k-quant rows are bf16 off float32
+    inputs, and a cast to them would round a wider state."""
+    if (inputs.dtype in (mx.bfloat16, mx.float16) and qkv.dtype == inputs.dtype
+            and state.dtype.size > inputs.dtype.size):
+        return state.astype(inputs.dtype)
+    return state
+
+
 def _gdn_fused_verify_body(self, inputs, mask, cache, gdn_sink, *, records=False,
                            v2=False):
     """Fused multi-position verify forward, shared by the class patch
@@ -2311,13 +2326,8 @@ def _gdn_fused_verify_body(self, inputs, mask, cache, gdn_sink, *, records=False
             axis=-1,
         )
     z = z.reshape(B, S, self.num_v_heads, Dv)
-    # Narrow float32 calls leave a float32 conv state. Concatenated with
-    # 16-bit rows it would run the conv, the output and the streams after
-    # it float32, where the hc prefill kernels decline. The state takes the
-    # rows' dtype, as the plain call's does (_conv_state_in).
-    if (cache is not None and cache[0] is not None
-            and cache[0].dtype != mixed_qkv.dtype):
-        cache[0] = cache[0].astype(mixed_qkv.dtype)
+    if cache is not None and cache[0] is not None:
+        cache[0] = _verify_conv_state(cache[0], inputs, mixed_qkv)
     if v2:
         out = _gdn_verify_v2(self, inputs, mixed_qkv, ba, z, mask, cache, gdn_sink,
                              ba_weight=cba[1] if ba is None else None)
