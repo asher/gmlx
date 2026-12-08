@@ -189,14 +189,15 @@ rows while speculation does not pay:
    times; a winning window resets it. A row left alone by the others
    finishing re-arms at once.
 
-A parked batch keeps its drafter's context. On a target whose plain step
-can return the capture a verify returns (Qwen4), each parked step keeps
-that capture and the token it fed, for each row's last 128 positions. A
-row that joins a parked batch starts with its prompt's trailing positions,
-and a row that finishes is dropped at once. The re-arm seeds the drafter
-from those positions and the capture round's own, so the rounds after it
-draft about as well as the rounds at a batch start; seeded from the one
-position of the capture round, they drafted worse for a dozen rounds.
+A parked batch re-seeds its drafter when it re-arms. On a target whose
+plain step can return the capture a verify returns (Qwen4), each parked
+step keeps that capture and the token it fed, for each row's last 128
+positions. A row that joins a parked batch starts with its prompt's
+trailing positions, and a row that finishes is dropped at once. The
+re-arm seeds the drafter from those positions and the capture round's own,
+so the rounds after it draft about as well as the rounds at a batch start;
+seeded from the one position of the capture round, they drafted worse for
+a dozen rounds.
 
 The first two plain steps after a switch are not timed, and the median
 keeps a slow step, such as the one a finishing row ends on, from moving

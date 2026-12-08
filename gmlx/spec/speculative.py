@@ -1135,8 +1135,10 @@ def _seeded_batch_draw(sampler, logprobs, base_pos, n_pos: int):
     """Target draws for a batch, ``[R * n_pos]`` rows in row order. With a
     seeded row bound, row r's position j draws with its own key at
     ``base_pos[r] + 1 + j``, as _seeded_target_draw does for a lone row, so
-    a seeded row draws the same tokens in a batch as alone. Otherwise the
-    process stream, as before."""
+    a seeded row's draws do not depend on the rows beside it. Its tokens
+    equal the lone row's only under exact-match rounds: a batch's rounds
+    are exact match, while a lone row's take the stochastic walk unless
+    GMLX_MTP_STOCH_ACCEPT=0. Otherwise the process stream, as before."""
     rows = getattr(sampler, "rows", None)
     target = getattr(sampler, "sample_target", None)
     if (base_pos is None or not callable(target) or not callable(rows)

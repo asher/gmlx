@@ -166,9 +166,9 @@ Qwen3.8-27B keeps its native head until you pass `--draft-gguf`.
 The block is the size the checkpoint was trained with, 8 on Qwen3.8 and 16
 on Muse Glimmer, so a round drafts 7 or 15 tokens. `--draft-block-size`
 makes it smaller. The drafter handles one request at a time, so its server
-width cap is 1. On Qwen4 it drafts every request of a batch of up to 8 in
-one pass, with blocks of at most 4 tokens, 3 at 5 requests and 2 at 6
-to 8.
+width cap is 1. On Qwen4 it drafts every request of a batch of up to 2 in
+one pass, and of up to 8 when `speculative_width_cap` raises its cap, with
+blocks of at most 4 tokens, 3 at 5 requests and 2 at 6 to 8.
 
 gmlx also runs the community DSpark drafters for Ternary Bonsai 2 27B,
 which draft a block in one pass too. The loader reports them as
