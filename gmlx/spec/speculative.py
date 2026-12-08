@@ -1089,10 +1089,10 @@ class _RoundKeys:
     request draws from never holds the row's keys."""
 
     def __init__(self, seed: int):
-        from gmlx._vendor.mlx_vlm.server.generation import _position_seed
+        from gmlx.spec.engine import position_seed
 
         self._key = functools.partial(
-            _position_seed, int(seed) ^ _ROUND_KEY_SALT, 0)
+            position_seed, int(seed) ^ _ROUND_KEY_SALT, 0)
         self._held: list[mx.array] | None = None
         self._paused: list[mx.array] | None = None
 

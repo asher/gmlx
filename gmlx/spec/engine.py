@@ -55,6 +55,14 @@ def _debug_note(msg: str) -> None:
         print(msg, file=sys.stderr, flush=True)
 
 
+def position_seed(seed: int, row_id: int, position: int) -> int:
+    """The served seed of row ``row_id``'s draw at ``position``, as plain
+    decode keys it (the copied server's ``_position_seed``)."""
+    from gmlx._vendor.mlx_vlm.server.generation import _position_seed
+
+    return _position_seed(seed, row_id, position)
+
+
 def _get_spec_prefix_cache(model):
     """Lazy-create a SpecPrefixCache on the model, or return None if disabled.
     A new cache registers with the memory governor, which evicts it under
