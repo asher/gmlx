@@ -493,6 +493,9 @@ class _EchoDrafter(_ArmableDrafter):
         self.draft_calls.append(int(b.shape[0]))
         return ((b + 1) % VOCAB)[:, None].astype(dtype)
 
+    def batch_block_ceiling(self, block_size, rows):
+        return 2
+
 
 class _CaptureEchoLM(_VerifyEchoLM):
     """Echo target with plain step capture: a parked batch's steps would
@@ -655,6 +658,79 @@ def test_a_cap_gated_batch_draining_into_a_never_width_stays_plain(
     _drive_armless(d, B=3, max_tokens=40, lm=lm, stop_check=finish_row0)
     assert 2 in lm.plain_widths
     assert d.prefill_calls == [] and lm.verify_widths == []
+
+
+class _ShortEchoDrafter(_EchoDrafter):
+    """Drafts 1 token a round, as Qwen4's ladder does on low-confidence
+    rows, where its width allows blocks of 3."""
+
+    def batch_block_ceiling(self, block_size, rows):
+        return 3
+
+
+class _Clocked21(_Clocked):
+    spec_ms, plain_ms = 21.0, 10.0
+
+
+def test_a_width_is_bounded_by_the_block_its_rows_can_emit(monkeypatch):
+    """Four rows of 2 tokens a round at 21 ms against a 10 ms plain step:
+    the window parks the batch, but the drafter emits blocks of 3 at that
+    width, which win unless a round costs 29.4 ms. No verdict, and the
+    batch speculates again after its cooldown."""
+    monkeypatch.setattr(spec, "_RESUME_MIN_REMAINING", 0)
+    monkeypatch.setattr(spec, "_BatchPark", _Clocked21)
+    lm = _VerifyEchoLM()
+    spec._PLAIN_STEP_MS[(spec._plain_key(lm), 4)] = [10.0]
+    d = _ShortEchoDrafter(cap=0)
+    d.batch_park = True
+    _drive_armless(d, B=4, max_tokens=40, lm=lm)
+    assert 4 in lm.plain_widths
+    assert not spec._park_never(lm, 4)
+    assert len(d.prefill_calls) >= 2
+
+
+class _BareEchoDrafter(_EchoDrafter):
+    """Declares no ceiling: the blocks its rows can emit are unknown."""
+
+    batch_block_ceiling = None
+
+
+def test_a_drafter_that_declares_no_ceiling_bounds_no_width(monkeypatch):
+    """Rounds of 2 tokens a row at 31.6 ms against 15.62 ms plain steps,
+    on a drafter that does not say how many tokens its rows can emit: the
+    window parks the batch, but no width verdict is set."""
+    monkeypatch.setattr(spec, "_RESUME_MIN_REMAINING", 0)
+    monkeypatch.setattr(spec, "_BatchPark", _Clocked)
+    lm = _VerifyEchoLM()
+    spec._PLAIN_STEP_MS[(spec._plain_key(lm), 2)] = [15.62]
+    d = _BareEchoDrafter(cap=0)
+    d.batch_park = True
+    _drive_armless(d, B=2, max_tokens=40, lm=lm)
+    assert 2 in lm.plain_widths
+    assert not spec._park_never(lm, 2)
+
+
+@pytest.mark.parametrize("rows, ladder, ceiling", [
+    (2, "0.5:2,0:1", 3), (4, "0.5:2,0:1", 3), (5, "0.5:2,0:1", 3),
+    (6, "0.5:2,0:1", 2), (8, "0.5:2,0:1", 2),
+    (2, "", 4), (4, "", 4), (5, "", 3), (8, "", 2),
+    (2, "0.5:2", 4), (4, "0.9:1,0.2:2", 4)])
+def test_qwen4_mtp_rows_emit_at_most_their_ceiling(rows, ladder, ceiling):
+    """Blocks of 4 within a 16-row verify, and the ladder's most drafts
+    where every confidence takes a step of it."""
+    from types import SimpleNamespace
+    from gmlx.models.qwen4_exp import mtp as q4mtp
+    steps = q4mtp._parse_ladder(ladder) if ladder else ()
+    drafter = SimpleNamespace(_ladder=steps)
+    assert q4mtp.Qwen4ExpMTPDrafter.batch_block_ceiling(
+        drafter, 4, rows) == ceiling
+
+
+@pytest.mark.parametrize("block, rows, ceiling", [
+    (4, 2, 4), (4, 4, 4), (4, 5, 3), (4, 8, 2), (3, 2, 3), (8, 2, 4)])
+def test_dflash2_rows_emit_their_whole_block(block, rows, ceiling):
+    from gmlx.spec.dflash_drafter import DFlash2Drafter
+    assert DFlash2Drafter.batch_block_ceiling(None, block, rows) == ceiling
 
 
 def test_a_row_joining_into_a_width_no_acceptance_wins_trips_first():

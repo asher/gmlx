@@ -393,6 +393,19 @@ def _verify_row_budget() -> int:
     against 8 rows of 2), so a wider batch drafts fewer tokens a row."""
     return max(2, env_int("GMLX_Q4_MTP_VERIFY_ROWS", 16))
 
+def batch_block_ceiling(block_size: int, rows: int, ladder: tuple) -> int:
+    """The most tokens a row, drafts and bonus, a round of ``rows`` rows
+    emits with blocks of ``block_size`` (draft_block): the row budget's
+    block and, where every confidence takes a ladder step, the ladder's
+    most drafts. The streak cap only lowers it."""
+    if rows > 1:
+        block_size = min(block_size, max(2, _verify_row_budget() // rows))
+    n = block_size - 1
+    if ladder and min(c for c, _ in ladder) <= 0:
+        n = min(n, max(d for _, d in ladder))
+    return 1 + max(1, n)
+
+
 class Qwen4ExpMTPDrafter(QwenMTPDrafter):
     """Single MTP head on the four-stream hidden; full-prompt KV
     (teacher-forced at prefill), seed precomputed at accept."""
@@ -714,6 +727,11 @@ class Qwen4ExpMTPDrafter(QwenMTPDrafter):
             if accepted < drafted:
                 n = min(n, self._streak_cap)
         return max(1, n)
+
+    def batch_block_ceiling(self, block_size: int, rows: int) -> int:
+        """The most tokens a row a batched round of ``rows`` rows emits
+        (batch_block_ceiling), which bounds the batch park's width."""
+        return batch_block_ceiling(block_size, rows, self._ladder)
 
     def draft_block(self, last_bonus, hidden: mx.array, cache, block_size: int,
                     sampler, token_dtype: mx.Dtype = mx.int32,

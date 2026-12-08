@@ -137,6 +137,14 @@ _BATCH_ROWS = max(2, env_int("GMLX_DFLASH_BATCH_ROWS", 16))
 # Block of a batched round, bonus row included. Qwen4 Q4_K_S, code, 2
 # streams: blocks of 4 run 332 to 349 tok/s against 277 to 293 at 8.
 _BATCH_BLOCK = max(2, env_int("GMLX_DFLASH_BATCH_BLOCK", 4))
+
+
+def _batch_block(block_size: int, rows: int) -> int:
+    """The block of a batched round of ``rows`` rows, bonus row included:
+    at most _BATCH_BLOCK, and _BATCH_ROWS over the rows (and two)."""
+    return min(int(block_size), _BATCH_BLOCK,
+               max(2, _BATCH_ROWS // max(int(rows), 1)))
+
 # A run shorter than this share of the vocabulary is not skipped.
 _HEAD_SKIP_MIN = 1 / 8
 
@@ -2204,11 +2212,16 @@ class DFlash2Drafter(DFlashDrafter):
         return super().row_context_adopt(ctx, sampler, token_dtype, greedy,
                                          stash)
 
+    def batch_block_ceiling(self, block_size: int, rows: int) -> int:
+        """The most tokens a row a batched round of ``rows`` rows emits:
+        its whole block (_batch_block), which bounds the batch park's
+        width."""
+        return _batch_block(block_size, rows)
+
     def _draft_rows(self, last_bonus, block_size: int, token_dtype) -> mx.array:
         rows = self._rows or []
         B = len(rows)
-        bs = min(int(block_size), _BATCH_BLOCK,
-                 max(2, _BATCH_ROWS // max(B, 1)))
+        bs = _batch_block(block_size, B)
         if bs > self._native_block_size:
             raise RuntimeError(
                 f"{type(self).__name__} drafts at most "

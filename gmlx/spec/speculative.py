@@ -4323,6 +4323,15 @@ def _park_never(lm, width: int) -> bool:
     return (_plain_key(lm), width) in _PARK_NEVER
 
 
+def _batch_block_ceiling(drafter, block_total: int, rows: int) -> int:
+    """The most tokens a row a batched round of ``rows`` rows emits on
+    ``drafter`` with blocks of ``block_total`` (its batch_block_ceiling,
+    which a drafter that drafts short blocks declares); 0 when it does not
+    say, which bounds no width."""
+    fn = getattr(drafter, "batch_block_ceiling", None)
+    return int(fn(block_total, rows)) if callable(fn) else 0
+
+
 def _park_quiet(ms: float, host: float) -> bool:
     """Whether a round of ``ms`` wall time, ``host`` of it the host's work
     (before the round began, and while its consumer held it at a yield),
@@ -6148,10 +6157,13 @@ def _owned_decode_rounds_batch(
             if kind == "plain" and parked_batch:
                 park.plain_round(n_active, ms, host)
             elif kind == "spec" and not gated:
+                # A width is bounded by the most its rows can emit, not by
+                # the blocks this window happened to draft.
+                ceiling = _batch_block_ceiling(drafter, block_total, n_active)
                 lost = park.spec_round(
                     n_active, ms,
-                    sum(len(t) for t in new_tokens_list) / n_active, bs,
-                    host)
+                    sum(len(t) for t in new_tokens_list) / n_active,
+                    max(bs, ceiling) if ceiling else 0, host)
                 if lost is not None:
                     parked_batch = True
                     # One line a width; the window's rate is in the round log.
