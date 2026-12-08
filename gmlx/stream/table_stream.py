@@ -1305,9 +1305,10 @@ def drop_gathered_tables(model, alone: bool = True,
 
 
 # Rows a model keeps between two forwards, which may still be a graph
-# that reads its table: Qwen4's verify rows (``_kept_rows``) and the rows
-# read ahead for its next step (``_rows_ahead``).
-_ROW_KEEPERS = ("_kept_rows", "_rows_ahead")
+# that reads its table: Qwen4's verify rows (``_kept_rows``), those of each
+# verify built ahead (``_built_rows``), of which the caller takes one up in
+# a later step, and the rows read ahead for its next step (``_rows_ahead``).
+_ROW_KEEPERS = ("_kept_rows", "_built_rows", "_rows_ahead")
 
 
 def _eval_kept_rows(host) -> None:

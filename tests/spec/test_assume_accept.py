@@ -638,6 +638,56 @@ def test_builds_ahead_that_hold_their_rows_leave_the_rounds_as_they_were(
 
 
 @pytest.mark.parametrize("sampled", MODES)
+def test_the_model_keeps_the_rows_of_the_builds_ahead_until_the_next_ones(
+        monkeypatch, sampled):
+    """keep_built_verify_rows: turned on before the builds ahead of a
+    round, of up to three counts, and off once they are built, never left
+    on; the round's own verifies are built while it is off. Never turned
+    on with no build ahead. The rounds and the state are those of a model
+    that does not offer it."""
+    cls = type(_target())
+    monkeypatch.setattr(sp, "_prebuilt_seen", {})
+    off = _run_prebuilt(monkeypatch, 3, 2, True, n=64, floor=0.5,
+                        **_kw(monkeypatch, sampled))
+    events: list = []
+    inner = cls.speculative_verify_hidden
+
+    def spy(self, *a, **k):
+        events.append("build")
+        return inner(self, *a, **k)
+
+    monkeypatch.setattr(cls, "keep_built_verify_rows",
+                        lambda self, on: events.append(bool(on)),
+                        raising=False)
+    monkeypatch.setattr(cls, "speculative_verify_hidden", spy)
+    for prebuilt in (0, 3):
+        events.clear()
+        monkeypatch.setattr(sp, "_prebuilt_seen", {})
+        on = _run_prebuilt(monkeypatch, prebuilt, 2, True, n=64, floor=0.5,
+                           **_kw(monkeypatch, sampled))
+        _same(off, on)
+        if not prebuilt:
+            assert "build" in events and True not in events
+            continue
+        assert on["stats"]["prebuilt"] > 0
+        keeping, ahead, own = False, 0, 0
+        for e in events:
+            if e == "build":
+                if keeping:
+                    ahead += 1
+                else:
+                    own += 1
+            elif e:
+                assert not keeping and ahead == 0
+                keeping = True
+            else:
+                assert keeping and 1 <= ahead <= 3
+                keeping, ahead = False, 0
+        assert not keeping and own > 0
+        assert events.count(True) > 1
+
+
+@pytest.mark.parametrize("sampled", MODES)
 def test_only_the_rounds_own_verify_is_built_as_submitted_at_once(
         monkeypatch, sampled):
     """verify_submit.now: a build ahead for a count the round may not

@@ -258,6 +258,19 @@ class Qwen4ExpSpecHooks:
             if "ple" in layer:
                 object.__setattr__(layer.ple, "_hold_rows", bool(on))
 
+    def keep_built_verify_rows(self, on: bool) -> None:
+        """While on, the PLE layers keep the table rows of every verify
+        built on this model, not only the last one's, until it is turned
+        on again: then they let those go. For verifies built ahead, of
+        which the caller takes one up in a later step: a drop of a held
+        table between the two evaluates the rows of each, which would
+        otherwise keep the dropped map in memory."""
+        for layer in self.model.layers:
+            if "ple" in layer:
+                if on:
+                    object.__setattr__(layer.ple, "_built_rows", ())
+                object.__setattr__(layer.ple, "_keep_built", bool(on))
+
     def speculative_verify_hidden(self, verify_input: mx.array, prompt_cache,
                                   rope_deltas=None):
         """The single verify forward (qL = drafts + 1). Returns the hidden

@@ -1242,10 +1242,11 @@ def test_two_holder_workers_in_a_pass_short_into_each_other_s_table(
         monkeypatch):
     # The same two workers, each in a pass that read its table: neither
     # drops its table before its next step boundary. Hy4-flash's cache
-    # waits for Qwen4's drop; Qwen4's then asks for Hy4-flash's table and,
-    # its own waited on, does not wait: it evicts what is short of the
-    # memory free. At its next boundary Qwen4 drops its table, which
-    # Hy4-flash's cache waited for; at Hy4-flash's, Hy4-flash's drops.
+    # waits for Qwen4's drop; Qwen4's, its own table waited on, neither
+    # waits for Hy4-flash's worker nor asks for its table, whose drop it
+    # could not use: it evicts what is short of the memory free. At its
+    # next boundary Qwen4 drops its table, which Hy4-flash's cache waited
+    # for; Hy4-flash keeps its own.
     monkeypatch.setattr(th, "_WAIT_S", 5.0)
     free = {"b": 10 * GB}
     two = _two_holders(monkeypatch, free, mid_pass=True)
@@ -1256,11 +1257,166 @@ def test_two_holder_workers_in_a_pass_short_into_each_other_s_table(
         assert _until(lambda: len(two.out) == 2, 4.0)
         assert all(made and took < 1.0 for made, took in two.out.values()), \
             two.out
-        assert _until(lambda: not th._HOLDERS) and free["b"] == 87 * GB
+        assert _until(lambda: two.holder("q4") is None)
+        assert not two.holder("hy").asked and free["b"] == 24 * GB
         assert two.seen == [(40 * GB, 10 * GB, 10 * GB),
                             (20 * GB, 24 * GB, 24 * GB)], two.seen
     finally:
         two.stop()
+
+
+def test_a_flush_s_next_step_waits_on_a_cache_lock_between_two_passes(
+        monkeypatch):
+    # Qwen4's worker (this thread) holds its 14 GB table and drains its
+    # pending prompts before a media request, two steps in a row; the
+    # first reads the table. Hy4-flash's worker, beside 10 GB free, makes
+    # 20 GB of room under its prompt cache's lock and waits for Qwen4's
+    # drop. The flush reaches a step boundary after each step, as the
+    # loop does between its own: Qwen4's table drops there, and the next
+    # step's governor tick, which reads Hy4-flash's cache under its lock,
+    # waits for it no longer than the make_room. Hy4-flash's stock
+    # make_room reads the 24 GB then free.
+    from gmlx._vendor.mlx_vlm import apc
+    from gmlx._vendor.mlx_vlm.server.generation import ResponseGenerator
+    from gmlx.cache.apc_manager import GmlxAPCManager
+
+    monkeypatch.setattr(th, "_WAIT_S", 3.0)
+    free = {"b": 10 * GB}
+    seen: list = []
+    monkeypatch.setattr(apc.APCManager, "_make_room",
+                        lambda self, n, retain_bytes=0: seen.append(
+                            (n, self._memory_headroom(), free["b"])) or True)
+    q4, hy = type("Model", (), {})(), type("Model", (), {})()
+    drops = _one_table(monkeypatch, {id(q4): 14 * GB, id(hy): 63 * GB},
+                       free)
+    mgr = GmlxAPCManager(num_blocks=8, block_size=16)
+    mgr.memory_reserve_bytes = 0
+    monkeypatch.setattr(mgr, "_memory_headroom", _headroom(mgr, free, "b"))
+    th.hold(q4, 14 * GB, early=True)
+    th.at_step_boundary()
+    go, out = threading.Event(), {}
+
+    def hy_worker():
+        th.hold(hy, 63 * GB)
+        th.at_step_boundary()
+        assert go.wait(10)
+        t0 = time.monotonic()
+        with mgr.lock:
+            out["made"] = mgr._make_room(20 * GB)
+            out["took"] = time.monotonic() - t0
+        th.at_step_boundary()
+
+    class Batch:
+        left = 2
+
+        @property
+        def has_pending_prompts(self):
+            return self.left > 0
+
+    batch = Batch()
+
+    def step(batch_gen, active):
+        if batch_gen.left == 2:
+            th.reading()
+            go.set()
+            assert _until(lambda: th._HOLDERS[id(q4)].asked)
+        else:
+            with mgr.lock:
+                pass
+        batch_gen.left -= 1
+
+    t = threading.Thread(target=hy_worker, daemon=True)
+    t.start()
+    try:
+        ResponseGenerator._flush(types.SimpleNamespace(_step=step), batch, {})
+        t.join(10)
+        assert out["made"] and out["took"] < 1.0, out
+        assert drops == [threading.get_ident()]
+        assert seen == [(20 * GB, 24 * GB, 24 * GB)], seen
+    finally:
+        go.set()
+        t.join(10)
+        th.released(q4)
+        th.released(hy)
+
+
+@pytest.mark.parametrize("asked_before", [False, True],
+                         ids=["unasked", "asked_before"])
+def test_a_holder_in_a_pass_asks_a_free_table_past_one_that_waits_on_it(
+        monkeypatch, asked_before):
+    # This thread's worker holds its 20 GB table and reads it for a pass
+    # it has not submitted, beside 10 GB free. Qwen4's worker holds its
+    # 14 GB table, marked early, and waits under its own prompt cache lock
+    # for this worker's table. A third worker holds a 30 GB table and
+    # steps. This worker's prompt cache, 10 GB short, cannot wait on
+    # Qwen4's worker, which waits on it: it asks for the third table, as
+    # main would, waits for its step and evicts nothing. Qwen4's table is
+    # not asked for; or this worker asked for it before Qwen4's wait
+    # began, and that drop, which cannot come before this worker's own,
+    # counts nothing.
+    from gmlx._vendor.mlx_vlm import apc
+    from gmlx.cache.apc_manager import GmlxAPCManager
+
+    monkeypatch.setattr(th, "_WAIT_S", 3.0)
+    free = {"b": 10 * GB}
+    seen: list = []
+    monkeypatch.setattr(apc.APCManager, "_make_room",
+                        lambda self, n, retain_bytes=0: seen.append(
+                            (n, self._memory_headroom(), free["b"])) or True)
+    mgrs = []
+    for _ in range(2):
+        mgr = GmlxAPCManager(num_blocks=8, block_size=16)
+        mgr.memory_reserve_bytes = 0
+        monkeypatch.setattr(mgr, "_memory_headroom",
+                            _headroom(mgr, free, "b"))
+        mgrs.append(mgr)
+    mine, q4 = type("Model", (), {})(), type("Model", (), {})()
+    th.hold(mine, 20 * GB)
+    th.at_step_boundary()
+    free3 = _Paced(monkeypatch, 30 * GB, free)
+    tpr.drop_held_tables.sizes.update({id(mine): 20 * GB, id(q4): 14 * GB})
+    out: dict = {}
+    held, asked = threading.Event(), threading.Event()
+
+    def q4_worker():
+        th.hold(q4, 14 * GB, early=True)
+        th.at_step_boundary()
+        held.set()
+        asked.wait(5)
+        th.reading()
+        with mgrs[1].lock:
+            out["q4"] = mgrs[1]._make_room(25 * GB)
+        th.at_step_boundary()
+
+    t = threading.Thread(target=q4_worker, daemon=True)
+    step = threading.Timer(0.3, free3.step)
+    try:
+        t.start()
+        assert held.wait(5)
+        if asked_before:
+            assert th.reclaim_held_tables(14 * GB, wait=False,
+                                          early=True) == 0
+            assert th._HOLDERS[id(q4)].asked
+        asked.set()
+        assert _until(lambda: id(mine) in th._HOLDERS
+                      and th._HOLDERS[id(mine)].asked)
+        th.reading()
+        step.start()
+        made, took = _quick(mgrs[0]._make_room, 20 * GB)
+        assert made and took < 2.0
+        assert free3.holder.asked and free3.holder.done.is_set()
+        assert th._HOLDERS[id(q4)].asked == asked_before
+        assert seen[0] == (20 * GB, 40 * GB, 40 * GB), seen
+        th.at_step_boundary()
+        t.join(5)
+        assert out["q4"] and not th._HOLDERS.get(id(mine))
+    finally:
+        asked.set()
+        step.join()
+        free3.stop()
+        th.released(mine)
+        t.join(5)
+        th.released(q4)
 
 
 def test_a_read_of_a_held_table_ends_the_worker_s_time_between_passes():
@@ -1646,13 +1802,18 @@ def test_a_red_tick_beside_another_worker_s_held_table_does_as_main(
     assert held[:3] == main[:3] and held[3] < 1.0
 
 
-def _orange_beside(box, monkeypatch, step_between, asked_by=None):
+def _orange_beside(box, monkeypatch, step_between, asked_by=None,
+                   then=False):
     """Two ticks on a worker beside another worker's 10 GB table: the
     first is orange, evicts the registered caches, which refill by the
     next tick, and asks for the table; the holder's step drops it before
-    the second tick or after it. ``asked_by``: "load", a load on another
-    thread asked for the table before the first tick; "join", a join on
-    the worker did. The rows the two ticks shed."""
+    the second tick or after it; "in_drop": the holder's drop of a
+    load's ask is under way at the first tick, and its memory goes before
+    the second. ``asked_by``: "load", a load on another thread asked for
+    the table before the first tick; "join", a join on the worker did.
+    The rows the two ticks shed. ``then``: the second
+    tick shed a row; the holder steps and a third tick runs. Also the
+    recovery it measured for the second's shed."""
     import gmlx.serve.governor as gov
     import gmlx.serve.tick_guard as tg
 
@@ -1663,9 +1824,16 @@ def _orange_beside(box, monkeypatch, step_between, asked_by=None):
     free = {"b": 34e9}
     monkeypatch.setattr(gov, "_headroom_and_ws", lambda margin: (
         free["b"] + th.reclaimable_bytes() - margin * box["ws"], box["ws"]))
-    q4 = _Stepper(monkeypatch, int(held), on_drop=lambda: (
-        free.__setitem__("b", free["b"] + held),
-        box.__setitem__("active", box["active"] - held)))
+    in_drop, gone = threading.Event(), threading.Event()
+
+    def on_drop():
+        if step_between == "in_drop":
+            in_drop.set()
+            assert gone.wait(10)
+        free["b"] += held
+        box["active"] -= held
+
+    q4 = _Stepper(monkeypatch, int(held), on_drop=on_drop)
     gov._REG.clear()
     gov.register_cache("pool", lambda: 50e9, lambda fraction: 5e9)
     gen = FakeGen(rows=2, rate=2e9, live=30e9)
@@ -1674,19 +1842,35 @@ def _orange_beside(box, monkeypatch, step_between, asked_by=None):
     tg_st = tg._state(gen)
     tg_st.ledger[0] = tg._Row([1] * 8, 64, {}, None, None)
     tg_st.ledger[1] = tg._Row([1] * 4, 64, {}, None, None)
+    stepping = None
     try:
         if asked_by == "load":
             _asked_by_load(int(held))
         elif asked_by == "join":
             assert th.reclaim_held_tables(int(held), wait=False) == 0
         assert q4.holder.asked == (asked_by is not None)
+        if step_between == "in_drop":
+            stepping = threading.Thread(target=q4.step)
+            stepping.start()
+            assert in_drop.wait(5)
         gov._governor_tick(gen)
         assert st.band == gov.ORANGE and q4.holder.asked
-        if step_between:
+        if step_between == "in_drop":
+            gone.set()
+            stepping.join(5)
+        elif step_between:
             q4.step()
         gov._governor_tick(gen)
+        if then:
+            assert failed and st.band == gov.RED
+            q4.step()
+            gov._governor_tick(gen)
+            return failed, gov._STATS["last_recovered_bytes"]
         return failed
     finally:
+        gone.set()
+        if stepping is not None:
+            stepping.join(5)
         q4.stop()
 
 
@@ -1704,29 +1888,51 @@ def test_an_orange_shed_counts_the_drop_it_asked_for_as_recovered(
     assert _orange_beside(box, monkeypatch, False) == []
 
 
+@pytest.mark.parametrize("step_between", [False, True, "in_drop"],
+                         ids=["pending", "dropped", "in_drop"])
 def test_an_orange_shed_counts_no_drop_a_load_asked_for_as_recovered(
-        request, monkeypatch):
+        request, monkeypatch, step_between):
     # A load asked for the table before the orange tick, and its drop
-    # waits for the holder's next step boundary. On main that load waits
-    # for the drop with the table in memory, and the next tick measures
-    # nothing recovered: the shed fails over to a row. The load's drop is
-    # no recovery of the shed's here either.
+    # waits for the holder's next step boundary, which comes after the
+    # next tick or before it, or is under way at the orange tick and
+    # done before the next. On main that load waits for the drop with
+    # the table in memory, and the next tick measures nothing recovered:
+    # the shed fails over to a row. The load's drop is no recovery of the
+    # shed's here either, pending or dropped.
     box = request.getfixturevalue("rig")
     monkeypatch.setenv("GMLX_GOV_MIN_DWELL_S", "0")
     monkeypatch.setattr(th, "_WAIT_S", 3.0)
-    assert _orange_beside(box, monkeypatch, False, asked_by="load")
+    assert _orange_beside(box, monkeypatch, step_between, asked_by="load")
 
 
+@pytest.mark.parametrize("step_between", [False, True],
+                         ids=["pending", "dropped"])
 def test_an_orange_shed_counts_no_drop_its_join_asked_for_as_recovered(
-        request, monkeypatch):
+        request, monkeypatch, step_between):
     # A join on this worker asked for the table before the orange tick,
     # for the room of its own rows. The shed finds it asked and asks for
-    # nothing: the join's drop is no recovery of the shed's, and the next
-    # tick, which measures nothing recovered, sheds a row as on main.
+    # nothing: the join's drop, pending at the next tick or dropped before
+    # it, is no recovery of the shed's, and that tick, which measures
+    # nothing recovered, sheds a row as on main.
     box = request.getfixturevalue("rig")
     monkeypatch.setenv("GMLX_GOV_MIN_DWELL_S", "0")
     monkeypatch.setattr(th, "_WAIT_S", 3.0)
-    assert _orange_beside(box, monkeypatch, False, asked_by="join")
+    assert _orange_beside(box, monkeypatch, step_between, asked_by="join")
+
+
+def test_a_red_shed_counts_no_drop_a_load_asked_for_as_recovered(
+        request, monkeypatch):
+    # The orange shed beside a table a load asked for fails over to a row
+    # while the load's drop waits for the holder's step, which comes
+    # before the next tick. On main the load's drop ran before the first
+    # tick, and the red shed's recovery, as the governor reports it,
+    # counts nothing of the table. Here it counts none of it either.
+    box = request.getfixturevalue("rig")
+    monkeypatch.setenv("GMLX_GOV_MIN_DWELL_S", "0")
+    monkeypatch.setattr(th, "_WAIT_S", 3.0)
+    failed, recovered = _orange_beside(box, monkeypatch, False,
+                                       asked_by="load", then=True)
+    assert failed and recovered <= 0
 
 
 def test_a_kernel_floor_tick_beside_a_held_table_it_asked_for_sheds_nothing(

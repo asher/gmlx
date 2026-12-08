@@ -5338,6 +5338,11 @@ class PLELayer(nn.Module):
                 object.__setattr__(self, "_kept_rows", (prev, emb))
         if gdn_sink is not None:
             object.__setattr__(self, "_take_rows", None)
+            if vars(self).get("_keep_built"):
+                # keep_built_verify_rows: the rows of each verify built
+                # ahead, beside the last one's.
+                object.__setattr__(self, "_built_rows",
+                                   vars(self).get("_built_rows", ()) + (emb,))
         if (gdn_sink is not None and _ple_early()
                 and not vars(self).get("_hold_rows")):
             # A verify: the rows depend on the tokens alone, and a

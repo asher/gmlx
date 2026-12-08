@@ -494,3 +494,82 @@ def test_a_cut_block_takes_the_rows_of_the_whole_one(monkeypatch, fused):
         return out
 
     _equal(run(False), run(True))
+
+
+@pytest.mark.parametrize("fused", [False, True])
+@pytest.mark.parametrize("hold", [False, True])
+def test_the_ple_layers_keep_the_rows_of_each_verify_built_ahead(
+        monkeypatch, fused, hold):
+    """keep_built_verify_rows: while on, each PLE layer keeps the table
+    rows of every verify built from one cache state, the last one's also
+    as its kept rows; turned off, a verify adds none and those kept stay
+    until it is turned on again. The hiddens are those of a model never
+    told."""
+    import copy
+
+    def run(keep):
+        monkeypatch.setattr(q4, "_VERIFY_FUSED", fused)
+        monkeypatch.setattr(q4, "_PLE_EARLY", True)
+        kq.env_cache(fused)
+        lm, args = _lm(True)
+        lm.eval()
+        ples = [layer.ple for layer in lm.model.layers if "ple" in layer]
+        assert ples
+        rows: dict = {}
+        emb = type(ples[0].embedding)
+        real = emb.__call__
+
+        def read(self, *a, **k):
+            out = real(self, *a, **k)
+            rows.setdefault(id(self), []).append(out)
+            return out
+
+        monkeypatch.setattr(emb, "__call__", read)
+        mx.random.seed(13)
+        cache = lm.make_cache()
+        mx.eval(lm(mx.random.randint(0, args.vocab_size, (1, 9)),
+                   cache=cache).logits)
+        block = mx.random.randint(0, args.vocab_size, (1, 4))
+        snap = [(c, dict(vars(c))) for c in cache]
+
+        def restore():
+            for c, state in snap:
+                vars(c).clear()
+                vars(c).update({k: (copy.copy(v) if isinstance(v, list)
+                                    else v) for k, v in state.items()})
+
+        if keep:
+            lm.keep_built_verify_rows(True)
+        hids = []
+        for width in (4, 2):
+            restore()
+            lm.hold_verify_rows(hold)
+            hids.append(lm.speculative_verify_hidden(block[:, :width],
+                                                     cache)[0])
+            lm.hold_verify_rows(False)
+        if keep:
+            lm.keep_built_verify_rows(False)
+            for ple in ples:
+                built = vars(ple)["_built_rows"]
+                got = rows[id(ple.embedding)][-2:]
+                assert len(built) == 2
+                assert all(a is b for a, b in zip(built, got))
+                assert vars(ple)["_kept_rows"][1] is got[1]
+        else:
+            assert all(vars(ple).get("_built_rows") is None for ple in ples)
+        # A round after the walk, from the same state.
+        restore()
+        hids.append(lm.speculative_verify_hidden(block[:, :1], cache)[0])
+        if keep:
+            for ple in ples:
+                assert len(vars(ple)["_built_rows"]) == 2
+            lm.keep_built_verify_rows(True)
+            assert all(vars(ple)["_built_rows"] == () for ple in ples)
+            lm.keep_built_verify_rows(False)
+        mx.eval(hids)
+        return [np.array(h.astype(mx.float32)) for h in hids]
+
+    try:
+        _equal(run(False), run(True))
+    finally:
+        kq.env_cache(False)
