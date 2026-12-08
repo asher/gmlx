@@ -50,6 +50,8 @@ def _fresh(monkeypatch):
         monkeypatch.setattr(ts, name, value)
     monkeypatch.setattr(th, "_HOLDERS", {})
     monkeypatch.setattr(th, "_REPLAYS", {})
+    monkeypatch.setattr(th, "_PASSES", threading.local())
+    monkeypatch.setattr(th, "_BLOCKED", {})
     for name in ("_STREAMED_TRACKED", "_STREAMED_CAP", "_BUILD_CREDIT"):
         monkeypatch.setattr(pd, name, {})
     monkeypatch.delenv("GMLX_STREAM_PLE", raising=False)
@@ -431,6 +433,32 @@ def test_a_dropped_array_of_file_bytes_left_the_mlx_cache_for_its_waiter(
         go.set()
         t.join(60)
         w.join(60)
+        src = getattr(table, "_kq_table_source", None)
+        if src is not None:
+            src.close()
+
+
+def test_a_read_of_hy4_flash_s_held_table_ends_the_time_between_passes(
+        hy_gguf):
+    """Hy4-flash's engram table held in memory as an array of the file's
+    bytes: the gather that reads it for a graph ends its worker's time
+    between passes, and its next step boundary starts it again."""
+    import gmlx.stream.table_pread as tpr
+
+    model = _HyModel()
+    table = model.model.engram_embed
+    try:
+        sources = tpr.load_table_sources([hy_gguf], "hy_v4_flash")
+        tpr.install_deferred_tables(model, sources)
+        assert getattr(table, "_kq_table_in_ram", False)
+        th.at_step_boundary()
+        assert th.between_passes()
+        rows = table(mx.array(IDS, dtype=mx.int32))
+        assert not th.between_passes()
+        mx.eval(rows)
+        th.at_step_boundary()
+        assert th.between_passes()
+    finally:
         src = getattr(table, "_kq_table_source", None)
         if src is not None:
             src.close()

@@ -58,6 +58,7 @@ from gmlx.cache.kv_cache import ArraysCache, KVCache, _BaseCache
 from gmlx.envflags import env_bool, env_int
 from gmlx.gen import deferred_clear
 from gmlx.models.kq_levers import RecordTable, lever_cache_on
+from gmlx.stream.table_hold import reading as _table_read
 from gmlx.tune.attention import blocked_attention
 from gmlx.tune.gdn import training_gated_delta_update
 from gmlx._vendor.mlx_lm.models.switch_layers import SwitchGLU, SwitchLinear
@@ -4131,6 +4132,9 @@ class PLEEmbedding(nn.Module):
             mx.async_eval(got)
             emb = table.kq_decode_rows(got)
         else:
+            # A table held in memory: until the worker's next step
+            # boundary, the graph built here reads it.
+            _table_read()
             emb = table(rows)
         return emb.reshape(*emb.shape[:-2], -1)
 

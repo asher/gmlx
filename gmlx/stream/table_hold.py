@@ -62,6 +62,15 @@ _REAP_S = 0.05
 # drop reads their rows into the row cache, 16 a token on Qwen4, each a
 # page read.
 _RECORD_TOKENS = 4096
+# How often a worker that waits between its passes, on a drop or on a
+# prompt cache's lock, drops its own tables a reclaim asked for.
+_SERVE_S = 0.002
+# Per thread: whether it is between two passes of the models it steps
+# (``between_passes``).
+_PASSES = threading.local()
+# Thread -> the threads whose tables it waits on while it cannot drop its
+# own (``give_way``): a wait that would close a cycle is not taken.
+_BLOCKED: dict[int, frozenset] = {}
 
 
 class _Holder:
@@ -240,6 +249,173 @@ def _wait_done(h: _Holder) -> bool:
             return True
         if left <= 0:
             return False
+
+
+def between_passes() -> bool:
+    """Whether the calling thread is between two passes of the models it
+    steps: its last step boundary (``at_step_boundary``) came after the
+    last read of a held table on it (``reading``). Every step it submitted
+    then reads the table on the GPU or not at all, and a drop waits for
+    those steps (``_settle``)."""
+    return getattr(_PASSES, "between", False)
+
+
+def reading() -> None:
+    """A read of a held table starts on the calling thread: the graph it
+    builds reads the table until the thread submits it, so the thread
+    drops no table inline (``_serve_asks``) until its next step
+    boundary."""
+    _PASSES.between = False
+
+
+def holding() -> bool:
+    """Whether any model holds a table this module prices."""
+    _reap()
+    return bool(_HOLDERS)
+
+
+def _serve_asks() -> bool:
+    """Between the calling thread's passes, drop its tables a reclaim
+    asked for, as its step boundary does. True when it holds a table
+    there, so a wait it is in looks again soon."""
+    if not between_passes() or not _HOLDERS:
+        return False
+    me = threading.get_ident()
+    with _LOCK:
+        mine = [h for h in _HOLDERS.values() if h.thread == me]
+    for h in mine:
+        if h.asked and h.steps and not h.in_drop:
+            _drop(h)
+    with _LOCK:
+        return any(h.thread == me for h in _HOLDERS.values())
+
+
+class ServingLock:
+    """A reentrant lock whose blocking acquire, on a thread between its
+    passes, drops that thread's tables a reclaim asked for while it waits
+    (``_serve_asks``). A prompt cache that waits for a drop under its own
+    lock then never waits on the worker that waits for that lock: the
+    governor tick of a model that holds a table reads every model's
+    prompt cache under its lock."""
+
+    def __init__(self):
+        self._lock = threading.RLock()
+
+    def acquire(self, blocking: bool = True, timeout: float = -1) -> bool:
+        lock = self._lock
+        if not blocking or timeout != -1:
+            return lock.acquire(blocking, timeout)
+        if lock.acquire(blocking=False):
+            return True
+        while _serve_asks():
+            if lock.acquire(timeout=_SERVE_S):
+                return True
+        return lock.acquire()
+
+    def release(self) -> None:
+        self._lock.release()
+
+    def __enter__(self):
+        self.acquire()
+        return self
+
+    def __exit__(self, *exc) -> None:
+        self._lock.release()
+
+    def _is_owned(self) -> bool:
+        return self._lock._is_owned()
+
+
+def give_way(need: int) -> int:
+    """For a prompt cache ``need`` bytes short, with no held table counted
+    as room: free them from held tables before it evicts. The drops the
+    calling thread asked for and that have not run give their room
+    first; held tables are asked for the rest, those ``hold`` marked
+    early first, then the caller's own, then the oldest, none asked for
+    twice. A table another reclaim asked for is that reclaim's room. The
+    call waits for every drop it counts on, at most ``_WAIT_S`` in all,
+    and stops once the bytes freed cover ``need``. Between its passes
+    the caller drops its own tables inline, and those other reclaims ask
+    for while it waits. A caller that holds a table and is not between
+    its passes neither drops it nor waits on a worker that waits on it.
+    Returns the bytes freed."""
+    if need <= 0 or not holding():
+        return 0
+    me = threading.get_ident()
+    serving = between_passes()
+    now = time.monotonic()
+    end = now + _WAIT_S
+    with _LOCK:
+        hs = list(_HOLDERS.values())
+        counted = [h for h in hs
+                   if h.asked and h.steps and h.asker == me
+                   and h.asked_at > now - _WAIT_S
+                   and (serving or h.thread != me)]
+        got = sum(h.nbytes for h in counted)
+        picks = []
+        for h in sorted(hs, key=lambda h: (not h.early, h.thread != me,
+                                           h.seq)):
+            if got >= need:
+                break
+            if (h.asked or h.ref() is None or not h.steps
+                    or (h.thread == me and not serving)):
+                continue
+            h.asked = True
+            h.asked_at = now
+            h.asker = me
+            got += h.nbytes
+            picks.append(h)
+        counted += picks
+        if not serving and any(h.thread == me for h in hs):
+            # Its own tables wait for its next boundary: a worker that
+            # waits on them is not waited on.
+            others = {h.thread for h in counted if h.thread != me}
+            cycle = {t for t in others if _reaches(t, me)}
+            counted = [h for h in counted if h.thread not in cycle]
+            _BLOCKED[me] = frozenset(others - cycle)
+    for h in picks:
+        if h.thread != me:
+            _prepare(h)
+            if h.wake is not None:
+                h.wake()
+    try:
+        while True:
+            _reap()
+            freed = sum(h.nbytes for h in counted
+                        if h.done.is_set() and h.freed)
+            covered = freed >= need or all(h.done.is_set() for h in counted)
+            # After the look: a drop it saw ran after the asks made before
+            # it, and those of its own tables are dropped before it goes
+            # on, so their waiter waits for no pass of its.
+            fast = _serve_asks()
+            if covered:
+                return freed
+            left = end - time.monotonic()
+            if left <= 0:
+                _log.warning("[tables] a held table's worker did not reach "
+                             "a step boundary in %.0f s", _WAIT_S)
+                return freed
+            h = next((h for h in counted if not h.done.is_set()), None)
+            if h is not None:
+                h.done.wait(min(_SERVE_S if fast else _REAP_S, left))
+    finally:
+        with _LOCK:
+            _BLOCKED.pop(me, None)
+
+
+def _reaches(start: int, me: int) -> bool:
+    """Under ``_LOCK``: whether thread ``start`` waits, through workers
+    that cannot drop their tables, on a table of ``me``."""
+    seen, todo = set(), [start]
+    while todo:
+        t = todo.pop()
+        if t == me:
+            return True
+        if t in seen:
+            continue
+        seen.add(t)
+        todo.extend(_BLOCKED.get(t, ()))
+    return False
 
 
 def released(model) -> None:
@@ -672,6 +848,9 @@ def at_step_boundary(wake=None, idle: bool = False, waiting=None) -> None:
     (``loading``), it reads the rows of a dropped table's token records
     into the row cache, a slice at a time, until ``waiting`` says a
     request came or a load starts."""
+    # Every step the worker submitted reads a table on the GPU or not at
+    # all: it may drop its tables inline until its next read of one.
+    _PASSES.between = True
     if not _HOLDERS and not _REPLAYS:
         return
     _reap()

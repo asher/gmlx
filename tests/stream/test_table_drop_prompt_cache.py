@@ -209,19 +209,24 @@ def test_a_need_past_the_table_s_room_waits_and_evicts_only_the_rest(held):
         q4.stop()
 
 
-def test_a_store_waits_for_a_drop_another_reclaim_asked_for(held):
+def test_a_store_waits_for_a_drop_its_worker_asked_for(held):
     model, nbytes = held
     m = _manager()
     q4 = _Qwen4(model, nbytes)
-    try:
-        # The governor asked for the drop and did not wait.
+    stored = _prompt(9)
+
+    def store():
+        # The worker's governor asked for the drop and did not wait.
         assert th.reclaim_held_tables(nbytes, wait=False) == 0
         assert q4.holder.prep[0].wait(10)
-        stored = _prompt(9)
         _short_by(m, 16 * MB)
-        t, out = _in_thread(lambda: m.store_exact_cache(*stored))
+        return m.store_exact_cache(*stored)
+
+    try:
+        t, out = _in_thread(store)
         t.join(0.5)
-        assert t.is_alive() and not m.stats.memory_evictions
+        assert t.is_alive() and q4.holder.asked
+        assert not m.stats.memory_evictions
         q4.step()
         t.join(30)
         assert not t.is_alive() and out["value"]
