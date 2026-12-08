@@ -899,6 +899,35 @@ def _warn_stale_stream_marks(cfg, path) -> None:
               "sync-models to keep them in memory.", file=sys.stderr)
 
 
+def _read_hold_headers(cfg) -> None:
+    """At the start, in the background, the header figures of the rule by
+    which an arch holds its per-layer tables (``capacity._hold_header``)
+    for each configured model, so the first load of one reads no header
+    for it. A read that fails says nothing."""
+    import threading
+
+    paths = []
+    for m in (getattr(cfg, "models", None) or {}).values():
+        try:
+            paths.append(str(resolve_path(m.path, cfg.model_dirs)))
+        except Exception:                              # noqa: BLE001 - advisory
+            continue
+
+    def read():
+        from .capacity import _hold_header
+
+        for p in paths:
+            if p.endswith(".gguf"):
+                try:
+                    _hold_header(p)
+                except Exception:                      # noqa: BLE001 - advisory
+                    continue
+
+    if paths:
+        threading.Thread(target=read, name="gmlx-hold-headers",
+                         daemon=True).start()
+
+
 def _marked_key(node, key, note: str) -> bool:
     """Whether ``key`` of the ruamel map ``node`` carries ``note`` in its
     end-of-line comment: the mark that tells a key gmlx wrote from one
@@ -3546,6 +3575,7 @@ def _serve(cfg: ServerCfg, a, reload_fn) -> int:
           + (f", preloading {preload} in background" if preload else ""))
     _print_models(cfg.models)
     _warn_stale_stream_marks(cfg, config_given)
+    _read_hold_headers(cfg)
     if cfg.stt:
         from .stt import is_native
         from .subservice import service_display

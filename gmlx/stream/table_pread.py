@@ -220,11 +220,13 @@ class TableSource:
             os.close(fd)
 
 
-def _table_sources(shards: list[str], arch: str | None,
-                   cap: int | None) -> tuple[dict[str, TableSource], set]:
+def _table_sources(shards: list[str], arch: str | None, cap: int | None,
+                   scans: dict | None = None,
+                   ) -> tuple[dict[str, TableSource], set]:
     """Every streamable table of ``arch`` in ``shards`` as wire name ->
     source, and the names no array can hold: past the device ceiling,
-    or MXFP8 when mlx-kquant cannot hold it."""
+    or MXFP8 when mlx-kquant cannot hold it. ``scans`` holds headers
+    already read, by shard."""
     from .table_stream import streamable_table_names
 
     pattern = streamable_table_names(arch)
@@ -236,7 +238,7 @@ def _table_sources(shards: list[str], arch: str | None,
     out: dict[str, TableSource] = {}
     held: set = set()
     for shard in shards:
-        h = scan_gguf(shard, array_limit=0)
+        h = (scans or {}).get(shard) or scan_gguf(shard, array_limit=0)
         for t in h.tensors:
             if not pattern.fullmatch(t.name):
                 continue
@@ -777,14 +779,26 @@ def held_table_params(model) -> set[str]:
             if getattr(mod, "_kq_table_in_ram", False)}
 
 
-def drop_held_tables(model) -> int:
+def prepare_drop(model):
+    """What ``drop_held_tables`` maps and reads ahead for ``model``, made
+    off its worker (``table_stream.prepare_gathered_drop``), or None. A
+    table held as its file bytes needs none."""
+    from .table_stream import prepare_gathered_drop
+
+    return prepare_gathered_drop(model)
+
+
+def drop_held_tables(model, prepared=None) -> int:
     """Read every table ``install_deferred_tables`` holds in memory from
     the file instead, and free its bytes: a load whose resident wire
     stopped streams its experts, and the memory the wire found short
-    holds no table either. Returns the bytes dropped."""
-    from .table_stream import streamable_tables_for
+    holds no table either. The per-layer tables a load holds by its
+    arch's rule go too (``table_stream.drop_gathered_tables``), through
+    the maps ``prepare_drop`` made for them (``prepared``). Returns the
+    bytes dropped."""
+    from .table_stream import drop_gathered_tables, streamable_tables_for
 
-    dropped = 0
+    gathered = dropped = drop_gathered_tables(model, prepared=prepared)
     for _, mod in streamable_tables_for(model, include_in_ram=True):
         if not getattr(mod, "_kq_table_in_ram", False):
             continue
@@ -800,6 +814,8 @@ def drop_held_tables(model) -> int:
         from .table_hold import released
 
         released(model)
+    if dropped > gathered:
+        # An array of the file's bytes goes to MLX's cache when freed.
         mx.clear_cache()
     return dropped
 

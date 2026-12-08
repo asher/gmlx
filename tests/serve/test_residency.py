@@ -661,10 +661,10 @@ def test_a_table_only_build_with_an_untracked_table_leaves_the_limit_free(
     monkeypatch.setattr(cap, "_CAP", decided)
     untracked = supported and decided
     monkeypatch.setattr(cap, "gathered_table_bytes",
-                        lambda p, budget=None, env=None: int(table))
+                        lambda p, budget=None, env=None, hold=None: int(table))
     monkeypatch.setattr(cap, "held_table_bytes", lambda p: 0)
-    monkeypatch.setattr(rb, "_plain_footprint",
-                        lambda p, footprint, env=None: int(rest))
+    monkeypatch.setattr(rb, "_plain_parts",
+                        lambda p, footprint, env=None: (int(rest), 0))
     monkeypatch.setattr(rb, "_latch_guarded_wire", lambda *a, **k: False)
     monkeypatch.setattr(rb, "_say_tables_offloaded", lambda *a: None)
     monkeypatch.setattr(cap, "install_boot_table",
@@ -1456,11 +1456,14 @@ def _table_only_header(monkeypatch, budget=130 * GB, unwired=1000 * GB,
         bmod, "kv_room_bytes", lambda *a, resident=False, **k: SimpleNamespace(
             bytes=room if resident else room + 50 * GB, priced=False, depth=0))
     monkeypatch.setattr(ts, "_EXPERTS_FOR_MEMORY", {})
+    monkeypatch.setattr(ts, "_HOLD_ALLOWED", set())
     monkeypatch.setattr(ts, "untracked_tables_supported", lambda: False)
 
     monkeypatch.setattr(cap, "streamed_expert_bytes", lambda p: 100 * GB)
     monkeypatch.setattr(cap, "streamed_table_bytes", lambda p: 30 * GB)
     monkeypatch.setattr(cap, "_table_shards", lambda p: ([p], "qwen4exp"))
+    # The page cache holds the table.
+    monkeypatch.setattr(cap, "table_pages_cached", lambda p: True)
     monkeypatch.setattr(disc, "text_tensor_bytes", lambda p: 150 * GB)
     monkeypatch.setattr(dev, "stream_budget_bytes", lambda: budget)
     monkeypatch.setattr(ts, "table_streaming_active",
@@ -1511,15 +1514,18 @@ def test_a_plain_build_whose_table_brings_it_under_prices_the_resident_experts(
     """Over the budget, a table that alone brings the model under it
     streams and the experts stay resident: admission, the entry, the boot
     table and the build credit discount the table alone. ``whole``: the
-    150 GB file under a 160 GB budget: the table streams all the same, on
-    the budget step, so the gate never judges the file with its table and
-    no step is latched for the memory free now."""
+    150 GB file under a 160 GB budget, whose check clears the whole set:
+    the load holds the table, which a reclaim can drop, so admission, the
+    entry and the boot table price it as room, as for the table read from
+    the file, the gate never judges the file with its table, nothing is
+    credited and no line says the table is offloaded. No step is latched
+    for the memory free now."""
     import gmlx.serve.capacity as cap
     import gmlx.stream.table_stream as ts
 
     monkeypatch.setattr(ts, "_FOR_MEMORY", set())
     _table_only_header(monkeypatch, budget=(160 if whole else 130) * GB)
-    model = SimpleNamespace(_kq_streaming=False, tables=True)
+    model = SimpleNamespace(_kq_streaming=False, tables=not whole)
     pool, tables, credits, asked = _table_only_pool(monkeypatch, model)
 
     def gate(gate_bytes, *a, quiet=False, **k):
@@ -1534,11 +1540,13 @@ def test_a_plain_build_whose_table_brings_it_under_prices_the_resident_experts(
     assert asked == [120 * GB]   # no arena or ring
     assert entry.footprint == 120 * GB
     assert tables == [120 * GB]
-    assert [c[1] for c in credits[0].values()] == [30 * GB]
+    assert [c[1] for c in credits[0].values()] == ([] if whole
+                                                    else [30 * GB])
     assert not ts.tables_for_memory("a.gguf")
     line = ("[stream] a.gguf: per-layer embedding table of "
             f"{30 * GB / 1e9:.1f} GB offloaded to disk")
-    assert caplog.text.count(line) == 1
+    lines = 0 if whole else 1
+    assert caplog.text.count(line) == lines
     # Unloaded, then deferred: a build the gate defers logs no line.
     assert pool.evict("a.gguf")
     assert not ts.tables_for_memory("a.gguf")
@@ -1551,9 +1559,9 @@ def test_a_plain_build_whose_table_brings_it_under_prices_the_resident_experts(
             pytest.raises(cap.LoadDeferred):
         pool.acquire("a.gguf", None, "auto",
                      build_spec=SimpleNamespace(stream=None))
-    assert caplog.text.count(line) == 1
+    assert caplog.text.count(line) == lines
     if whole:
-        # Then built with the memory to hold it whole: the table streams
+        # Then built with the memory to hold it whole: the table is held
         # again, and the build is priced the same.
         monkeypatch.setattr(cap, "preload_gate", lambda *a, **k: None)
         with caplog.at_level("WARNING", logger="gmlx.serve.residency"):
@@ -1562,8 +1570,104 @@ def test_a_plain_build_whose_table_brings_it_under_prices_the_resident_experts(
         pool.release(entry)
         assert asked[1:] == [120 * GB] * 2
         assert entry.footprint == 120 * GB
-        assert caplog.text.count(line) == 2
+        assert ts.table_hold_allowed("a.gguf")
+        assert caplog.text.count(line) == 0
         assert "re-pricing" not in caplog.text
+
+
+@pytest.mark.parametrize("budget_gb,cached,holds", [
+    (200, True, True), (140, True, False), (200, False, False)])
+def test_a_build_holds_the_per_layer_table_inside_the_budget_from_the_cache(
+        monkeypatch, caplog, budget_gb, cached, holds):
+    """The 150 GB file under a 160 GB stream budget, whose check clears the
+    whole set: the load holds its 30 GB per-layer table only when the
+    loaded models stay inside the pool's budget with it (the 120 GB
+    footprint and the table: 150 GB), and the page cache holds it, since
+    a table read from the disk before the first token costs seconds a
+    load that reads it from the file starts without. Otherwise the load
+    reads the table from the file, as main does: the same price, the
+    same credit, and the same line."""
+    import gmlx.serve.capacity as cap
+    import gmlx.stream.table_stream as ts
+
+    monkeypatch.setattr(ts, "_FOR_MEMORY", set())
+    _table_only_header(monkeypatch, budget=160 * GB)
+    monkeypatch.setattr(cap, "table_pages_cached", lambda p: cached)
+    model = SimpleNamespace(_kq_streaming=False, tables=not holds)
+    pool, tables, credits, asked = _table_only_pool(monkeypatch, model)
+    pool._budget = int(budget_gb * GB)
+    with caplog.at_level("INFO", logger="gmlx.serve.residency"):
+        entry = pool.acquire("a.gguf", None, "auto",
+                             build_spec=SimpleNamespace(stream=None))
+    pool.release(entry)
+    assert ts.table_hold_allowed("a.gguf") == holds
+    assert entry.footprint == 120 * GB and tables == [120 * GB]
+    assert [c[1] for c in credits[0].values()] == ([] if holds
+                                                    else [30 * GB])
+    line = ("[stream] a.gguf: per-layer embedding table of "
+            f"{30 * GB / 1e9:.1f} GB offloaded to disk")
+    assert caplog.text.count(line) == (0 if holds else 1)
+    why = ("the page cache does not hold it" if not cached
+           else "with it, the loaded models pass the "
+           f"{budget_gb * GB / 1e9:.1f} GB budget")
+    assert caplog.text.count(why) == (0 if holds else 1)
+
+
+@pytest.mark.parametrize("tables,experts", [
+    (None, True), ("disk", True), (None, False)])
+def test_a_hy4_flash_build_says_where_its_engram_table_is(
+        monkeypatch, caplog, tmp_path, tables, experts):
+    """A plain build of Hy4-flash whose check clears the whole model holds
+    its engram table in memory as its bytes: the build never logs it as
+    offloaded to disk, which it did before (its worker says it is held:
+    ``test_table_hold``). ``tables: disk`` reads it from the file, and so
+    does a load no check cleared (here a header without experts, which
+    none judges), and the log says so."""
+    from helpers import mint_type43_gguf
+
+    import gmlx.device as dev
+    import gmlx.serve.capacity as cap
+    import gmlx.stream.budget as bmod
+    import gmlx.stream.plan as plan
+    import gmlx.stream.table_stream as ts
+
+    path = str(tmp_path / "hy.gguf")
+    ffn = "ffn_up_exps" if experts else "ffn_up"
+    mint_type43_gguf(path, [
+        (f"blk.1.{ffn}.weight", (1 << 16,), "STQ1_0", None),
+        ("per_layer_token_embd.weight", (96, 1 << 20), "F8_E4M3", None)],
+        arch="hy_v4_flash")
+    table = 96 << 20
+    monkeypatch.setattr(bmod, "unwired_ram_bytes", lambda: 1000 * GB)
+    monkeypatch.setattr(bmod, "kernel_floor_bytes", lambda: 0.0)
+    monkeypatch.setattr(cap, "_SETTLE_STEP_S", 0)
+    monkeypatch.setattr(
+        bmod, "kv_room_bytes", lambda *a, **k: SimpleNamespace(
+            bytes=0, priced=False, depth=0))
+    monkeypatch.setattr(dev, "stream_budget_bytes", lambda: 100 * GB)
+    monkeypatch.setattr(plan, "plan_path", lambda p: None)
+    for name in ("_FOR_MEMORY", "_HOLD_ALLOWED"):
+        monkeypatch.setattr(ts, name, set())
+    monkeypatch.setattr(ts, "_EXPERTS_FOR_MEMORY", {})
+    monkeypatch.setattr(ts, "_FORCED", False)
+    for name in ("GMLX_STREAM_PLE", "GMLX_STREAM_PLE_COMPOSE",
+                 "GMLX_DECODE_ARENA_GB"):
+        monkeypatch.delenv(name, raising=False)
+    if tables:
+        monkeypatch.setenv("GMLX_STREAM_PLE", tables)
+    assert bool(cap.streamed_expert_bytes(path)) == experts
+    pool, *_ = _table_only_pool(
+        monkeypatch, SimpleNamespace(_kq_streaming=False, tables=False))
+    with caplog.at_level("WARNING", logger="gmlx.serve.residency"):
+        entry = pool.acquire(path, None, "auto",
+                             build_spec=SimpleNamespace(stream=None))
+    pool.release(entry)
+    holds = experts and not tables
+    assert ts.table_hold_allowed(path) == experts
+    assert caplog.text.count("offloaded to disk") == (0 if holds else 1)
+    assert caplog.text.count(
+        f"engram table of {table / 1e9:.1f} GB offloaded to disk") == (
+            0 if holds else 1)
 
 
 @pytest.mark.parametrize("experts,stream,arch", [
@@ -1719,9 +1823,9 @@ def test_a_plain_moe_build_is_judged_with_its_kv_room_before_the_load(
 def test_a_build_right_after_an_unload_keeps_its_experts_in_memory(
         monkeypatch):
     """The check reads 130 GB not wired while the model unloaded for the
-    build unwires its pages, and 200 GB once they land: the 120 GB set
+    build unwires its pages, and 200 GB once they land: the 150 GB set
     beside its 20 GB room is judged on the memory that landed, and its
-    experts stay in memory."""
+    experts stay in memory, its table held as the room a reclaim frees."""
     import gmlx.serve.capacity as cap
     import gmlx.stream.table_stream as ts
 
@@ -1736,12 +1840,12 @@ def test_a_build_right_after_an_unload_keeps_its_experts_in_memory(
         return sample()
 
     monkeypatch.setattr(cap, "_settle_unwired", settle)
-    model = SimpleNamespace(_kq_streaming=False, tables=True)
+    model = SimpleNamespace(_kq_streaming=False, tables=False)
     pool, tables, _credits, _asked = _table_only_pool(monkeypatch, model)
     entry = pool.acquire("a.gguf", None, "auto",
                          build_spec=SimpleNamespace(stream=None))
     pool.release(entry)
-    assert landed
+    assert landed and ts.table_hold_allowed("a.gguf")
     assert entry.footprint == 120 * GB and tables == [120 * GB]
 
 
@@ -2588,6 +2692,8 @@ def test_text_adapters_price_twice_their_files_in_every_figure(monkeypatch,
     for mod in ("residency_pool", "residency_build"):
         monkeypatch.setattr(f"gmlx.serve.{mod}._plain_footprint",
                             lambda p, f, env=None: f)
+    monkeypatch.setattr("gmlx.serve.residency_build._plain_parts",
+                        lambda p, f, env=None: (f, 0))
     _proxy, pool, _ = make_pool(64, {"m": 10, "n": 10})
     base = 10 * GB
     assert pool._price("m", "auto", spec, None, 0) == (base, base + add)

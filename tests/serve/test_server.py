@@ -1479,8 +1479,8 @@ def test_the_start_warns_of_a_mark_the_model_fits_without(monkeypatch,
                                                           keep_table, own):
     """An old discovery mark streams Flash-Next's experts on every start
     until sync-models drops it: the start says so once, in the server log.
-    ``whole``: the config moved to a Mac the whole model fits, where the
-    table is read from the file all the same. ``keep_table``: a shell
+    ``whole``: the config moved to a Mac the whole model fits, where a
+    load the check clears holds the table. ``keep_table``: a shell
     GMLX_STREAM_PLE=0 keeps the table there, and the line says the model
     fits in memory, unless the model's own ``tables`` key (``own``)
     reads it from the file. Where the model fits only with its table read
@@ -1514,7 +1514,7 @@ def test_the_start_warns_of_a_mark_the_model_fits_without(monkeypatch,
         monkeypatch.setenv("GMLX_STREAM_PLE", "0")
         monkeypatch.setattr(config_mod, "SHELL_STREAM_PLE", "0")
     srv._warn_stale_stream_marks(load_config(str(cfg_path)), str(cfg_path))
-    fits = ("fits in memory" if keep_table and not own
+    fits = ("fits in memory" if whole or (keep_table and not own)
             else "fits with its table read from the file")
     line = ("[server] warning: flash-next: a folder scan set stream: "
             f"experts, and the model now {fits}, so its experts stream. Run "

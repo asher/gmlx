@@ -9,6 +9,7 @@ from collections import OrderedDict
 from typing import Any, Callable
 
 import gmlx.load.loadlog as loadlog
+from gmlx.stream import table_hold as _table_hold
 
 from .capacity import _defer
 from .residency_build import _clear_table_step
@@ -101,6 +102,9 @@ class _PoolCore:
         # its check at each teardown and measure.
         self._seam = None
         self.figures = _Figures(budget=self._budget)
+        # The check a held table's failed drop starts (``_refit_tables``).
+        self._refit: threading.Thread | None = None
+        _table_hold.on_drop_failed(self._table_drop_failed)
 
     # public
     def acquire(self, model_path, adapter_path, model_kind, *,
@@ -159,10 +163,14 @@ class _PoolCore:
             # that attempt evicts nothing and the next takes the
             # reservation of that entry's worker, and no other.
             force: frozenset = frozenset()
+            from gmlx.stream.table_hold import loading
+
             for _attempt in range(len(_WORKER_ORDER) + 1):
+                # A table a reclaim drops for the build reads its rows
+                # into the row cache once the build ends (``loading``).
                 with self._worker_for(model_kind, incoming=incoming,
                                       force=force), \
-                        self._build_lock:
+                        self._build_lock, loading():
                     released: list = []
                     torn: list = []
                     with self._lock:
@@ -325,8 +333,8 @@ class _PoolCore:
         torn: list = []
         try:
             try:
-                # A table not dropped defers the request and unloads the
-                # new model, as a fit that cannot evict does.
+                # A table whose drop failed defers the request and
+                # unloads the new model, as a fit that cannot evict does.
                 self._reclaim_tables(entry.footprint - self._building)
                 with self._lock:
                     # The build counts at its new price once, in this hold.
@@ -388,7 +396,8 @@ class _PoolCore:
 
     def _entry_bytes(self, e) -> int:
         led = e.lora
-        return e.footprint + (0 if led is None else led.held + led.pending)
+        return (e.footprint + _failed_table_bytes(e)
+                + (0 if led is None else led.held + led.pending))
 
     def release(self, entry: _Entry) -> None:
         """Drop one in-flight reference taken by :meth:`acquire`. At zero the
@@ -731,7 +740,14 @@ class _PoolCore:
         """With no pool lock: drop the tables resident models hold in
         memory (``stream.table_hold``) that ``incoming`` more bytes need.
         The footprints leave them out, as room; they go before any model
-        is evicted for room."""
+        is evicted for room. Tables a load that cannot hold them reads
+        from the file (``table_hold.hold``, early) go first, and the load
+        does not wait for a drop its ask leaves to another worker's next
+        step boundary, such as one a prefill chunk holds up: the load
+        reads its memory with the table in it, and waits for the drop
+        only when that memory is short (``capacity.preload_gate``,
+        ``_ChatBuild._keep_check``). Any other table drops after them,
+        the load waiting for it."""
         from gmlx.stream.table_hold import Held, reclaim_held_tables
 
         tables = Held()
@@ -742,13 +758,77 @@ class _PoolCore:
         if need <= 0:
             return
         want = min(need, held)
-        if tables.freed() < want:
-            reclaim_held_tables(want - tables.freed())
-        if tables.freed() < want:
+        first = tables.only(early=True)
+        if first.nbytes and tables.freed() < want:
+            from .residency_keepalive import stop_for_load
+
+            stop_for_load()
+            reclaim_held_tables(want - tables.freed(), wait=False,
+                                early=True)
+        if tables.freed() + first.dropping() < want:
+            reclaim_held_tables(want - tables.freed() - first.dropping(),
+                                early=False)
+        if tables.freed() + first.dropping() < want:
             # The footprints leave out a table still in memory.
             _defer(f"model load deferred: {incoming / 1e9:.1f} GB wait for "
                    "a lookup table another model holds in memory to be "
                    "dropped. Retry shortly.")
+
+    def _table_drop_failed(self) -> None:
+        """A held table's drop failed (``table_hold.on_drop_failed``): it
+        stays in memory, a weight from then on (``_entry_bytes``), where a
+        load that asked for it went on with its room. Judge the budget
+        again at once, on a thread of its own: the failing worker must not
+        wait for the build lock."""
+        t = threading.Thread(target=self._refit_tables, daemon=True,
+                             name="gmlx-table-refit")
+        self._refit = t
+        t.start()
+
+    def _refit_tables(self) -> None:
+        """Fit the pool's byte budget with the tables whose drop failed,
+        as a load over the budget does: the tables other models hold in
+        memory count, and are asked to drop first, without a wait; then
+        LRU idle models are evicted for what those drops leave over. A
+        pinned or busy model is never taken: with only those left, the
+        pool stays over, as a load beside them does, and the next load
+        judges it."""
+        if not self._budget:
+            return
+        from gmlx.stream.table_hold import Held, reclaim_held_tables
+
+        tables = Held()
+        over = self._resident_bytes() + tables.nbytes - self._budget
+        if over > 0 and tables.nbytes:
+            reclaim_held_tables(min(over, tables.nbytes), wait=False)
+        released: list = []
+        torn: list = []
+        with self._teardown_window(released):
+            try:
+                with self._lock:
+                    try:
+                        while self._resident_bytes() > self._budget:
+                            victim = min(
+                                (e for e in self._entries.values()
+                                 if not e.pinned and e.busy == 0),
+                                key=lambda e: e.seq, default=None)
+                            if victim is None:
+                                _log.warning(
+                                    "a held table's drop failed: %.1f GB "
+                                    "resident exceed the %.1f GB budget "
+                                    "beside pinned or busy models only",
+                                    self._resident_bytes() / 1e9,
+                                    self._budget / 1e9)
+                                break
+                            _log.info("evicting LRU model (%.1f GB) for a "
+                                      "held table whose drop failed: %s",
+                                      victim.footprint / 1e9,
+                                      victim.model_path)
+                            self._detach(victim, torn)
+                    finally:
+                        self._publish()
+            finally:
+                self._teardown_all(torn, released)
 
     def _over_capacity(self, incoming: int, held: int | None = None,
                        count: int | None = None) -> bool:
@@ -889,6 +969,16 @@ class _PoolCore:
                       pinned=model_path in self._pinned_paths,
                       footprint=footprint, ttl=ttl,
                       last_access=self._time_fn(), **fields)
+
+
+def _failed_table_bytes(entry) -> int:
+    """Bytes of the held tables of ``entry``'s model whose drop failed
+    (``table_hold.failed_bytes``): in memory, a weight. The hold names the
+    text tower, which is the model or its ``language_model``."""
+    top = getattr(entry.response_generator, "model", None)
+    if top is None:
+        return 0
+    return _table_hold.failed_bytes(top, getattr(top, "language_model", None))
 
 
 def _default_lora_figures(entry):

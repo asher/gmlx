@@ -840,16 +840,17 @@ def note_streamed_tracked_bytes(nbytes: float, key: object = None,
 
 
 def _note_streamed_locked(nbytes: float, key: object, source: str,
-                          cap: float | None) -> None:
+                          cap: float | None, window: bool = True) -> None:
     _STREAMED_TRACKED.setdefault(key, {}).setdefault(source, float(nbytes))
     if cap is not None:
         _STREAMED_CAP[key] = max(_STREAMED_CAP.get(key, 0.0), float(cap))
-    if _WEIGHTS_OWNER is not None:
+    if window and _WEIGHTS_OWNER is not None:
         _UNTRACKED_OWNERS.setdefault(key, set()).add(_WEIGHTS_OWNER)
 
 
 def credit_streamed(key: object, nbytes: float, tracked: float,
-                    source: str, prior: float = 0.0) -> float:
+                    source: str, prior: float = 0.0,
+                    window: bool = True) -> float:
     """Account ``nbytes`` of ``source`` streamed out of a load whose
     allocator-tracked weight bytes are ``tracked``, of which ``prior`` an
     earlier source already credited: credit the share the tracker counts,
@@ -857,24 +858,27 @@ def credit_streamed(key: object, nbytes: float, tracked: float,
     once in every regime. The open build credit shrinks by ``nbytes``, so
     the bytes not yet accounted stay covered until
     :func:`end_build_credit` closes it after the install's last step.
-    Returns the credit."""
+    ``window`` False leaves the open window's owner out: a model loaded
+    before it streams a table it held (``table_stream.drop_gathered_tables``)
+    while another model builds. Returns the credit."""
     credit = min(float(nbytes), max(0.0, float(tracked) - prior))
     with _UNTRACKED_LOCK:
         if key is not None:
             if credit > 0:
-                _note_streamed_locked(credit, key, source, tracked)
+                _note_streamed_locked(credit, key, source, tracked, window)
             _deduct_locked(float(nbytes) - credit, key)
-        for owner in _build_owners_locked(key):
+        for owner in _build_owners_locked(key, window):
             active0, cap = _BUILD_CREDIT[owner]
             _BUILD_CREDIT[owner] = (active0, max(0.0, cap - float(nbytes)))
     return credit
 
 
-def end_build_credit(key: object) -> None:
-    """End the build credit of ``key``'s owners and of the open owner: the
-    install has accounted every streamed byte."""
+def end_build_credit(key: object, window: bool = True) -> None:
+    """End the build credit of ``key``'s owners and, unless ``window`` is
+    False, of the open owner: the install has accounted every streamed
+    byte."""
     with _UNTRACKED_LOCK:
-        _end_build_credit_locked(key)
+        _end_build_credit_locked(key, window)
 
 
 def release_streamed_tracked_bytes(nbytes: float, key: object,
@@ -941,17 +945,18 @@ def add_build_credit(owner: object, nbytes: float,
         _BUILD_CREDIT[owner] = (start, cap + float(nbytes))
 
 
-def _build_owners_locked(key: object) -> list:
+def _build_owners_locked(key: object, window: bool = True) -> list:
     """The owners with an open build credit that ``key``'s install ends:
-    the key's owners and the open window's owner."""
+    the key's owners and, unless ``window`` is False, the open window's
+    owner."""
     owners: set[object] = set(_UNTRACKED_OWNERS.get(key, ()))
-    if _WEIGHTS_OWNER is not None:
+    if window and _WEIGHTS_OWNER is not None:
         owners.add(_WEIGHTS_OWNER)
     return [o for o in owners if o in _BUILD_CREDIT]
 
 
-def _end_build_credit_locked(key: object) -> None:
-    for owner in _build_owners_locked(key):
+def _end_build_credit_locked(key: object, window: bool = True) -> None:
+    for owner in _build_owners_locked(key, window):
         _BUILD_CREDIT.pop(owner, None)
 
 
