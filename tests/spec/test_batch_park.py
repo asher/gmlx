@@ -638,6 +638,25 @@ def test_parked_steps_held_by_the_host_judge_nothing(monkeypatch):
     assert not spec._park_never(lm, 2)
 
 
+def test_a_cap_gated_batch_draining_into_a_never_width_stays_plain(
+        monkeypatch):
+    """Cap 2: a batch of three forms gated by the cap, and 2 rows is a
+    width no acceptance wins. Row 0 finishes: the 2 rows left stay plain,
+    with no capture round and no drafter seed."""
+    monkeypatch.setattr(spec, "_RESUME_MIN_REMAINING", 0)
+    lm = _VerifyEchoLM()
+    spec._PARK_NEVER[(spec._plain_key(lm), 2)] = [10**9, 31.6, 2, 15.62]
+    d = _ArmableDrafter(cap=2)
+    d.batch_park = True
+
+    def finish_row0(orig, tok):
+        return orig == 0 and len(lm.plain_widths) >= 3
+
+    _drive_armless(d, B=3, max_tokens=40, lm=lm, stop_check=finish_row0)
+    assert 2 in lm.plain_widths
+    assert d.prefill_calls == [] and lm.verify_widths == []
+
+
 def test_a_row_joining_into_a_width_no_acceptance_wins_trips_first():
     """A batch of three speculates; a row joins into four rows, a width
     no acceptance wins on the target: the batch trips to plain decode

@@ -5325,7 +5325,11 @@ def _owned_decode_rounds_batch(
     def _resume_ready() -> bool:
         """A gated batch back under the cap may re-arm and speculate again,
         once a park (_BatchPark) has run its steps. A park holds a batch of
-        two or more rows: a row left alone re-arms at once."""
+        two or more rows: a row left alone re-arms at once. No batch
+        re-arms at a width no acceptance wins, whatever gated it."""
+        if (park is not None and len(active_idx) >= 2
+                and park.never(len(active_idx))):
+            return False
         parked = park is not None and parked_batch
         if parked:
             if len(active_idx) >= 2 and not park.ready(len(active_idx)):
