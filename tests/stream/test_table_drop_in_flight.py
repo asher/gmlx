@@ -50,6 +50,8 @@ def _fresh(monkeypatch):
         monkeypatch.setattr(ts, name, value)
     monkeypatch.setattr(th, "_HOLDERS", {})
     monkeypatch.setattr(th, "_REPLAYS", {})
+    monkeypatch.setattr(th, "_PASSES", threading.local())
+    monkeypatch.setattr(th, "_BLOCKED", {})
     for name in ("_STREAMED_TRACKED", "_STREAMED_CAP", "_BUILD_CREDIT"):
         monkeypatch.setattr(pd, name, {})
     monkeypatch.delenv("GMLX_STREAM_PLE", raising=False)
@@ -298,6 +300,43 @@ def test_a_drop_in_a_speculative_round_waits_for_the_default_stream_step(
     assert out["left"] >= 0.9 * held, (out["left"], held)
 
 
+def test_a_dropped_map_leaves_the_mlx_cache_other_models_allocate_from(
+        q4_gguf):
+    """Qwen4's per-layer map is no MLX allocation, so its drop gives
+    nothing to MLX's cache: the buffers there, which the other models
+    allocate from, stay."""
+    path, table = q4_gguf
+    assert capacity.decide_cap([(path, None)])
+    ts.allow_table_hold(path)
+    arrays = _load(path)
+    model = _Model(arrays)
+    del arrays
+    mx.eval(model.parameters())
+    held = ts.hold_gathered_tables(model, path)
+    assert held == table
+    out: dict = {}
+
+    def worker():
+        th.hold(model, held, early=True)
+        th.at_step_boundary()
+        # 64 MB another model freed into MLX's cache, once the step that
+        # wrote it is done.
+        x = mx.arange(1 << 24, dtype=mx.float32)
+        mx.eval(x)
+        del x
+        mx.synchronize()
+        out["before"] = mx.get_cache_memory()
+        out["freed"] = th.reclaim_held_tables(held)
+        out["after"] = mx.get_cache_memory()
+
+    t = threading.Thread(target=worker, daemon=True)
+    t.start()
+    t.join(60)
+    assert not t.is_alive()
+    assert out["freed"] == held and out["before"] >= 1 << 26
+    assert out["after"] >= out["before"], out
+
+
 # 128 MiB of F8_E4M3 rows: well above the noise of MLX's cache.
 HY_ROWS, HY_DIMS = 1 << 17, 1024
 
@@ -394,6 +433,32 @@ def test_a_dropped_array_of_file_bytes_left_the_mlx_cache_for_its_waiter(
         go.set()
         t.join(60)
         w.join(60)
+        src = getattr(table, "_kq_table_source", None)
+        if src is not None:
+            src.close()
+
+
+def test_a_read_of_hy4_flash_s_held_table_ends_the_time_between_passes(
+        hy_gguf):
+    """Hy4-flash's engram table held in memory as an array of the file's
+    bytes: the gather that reads it for a graph ends its worker's time
+    between passes, and its next step boundary starts it again."""
+    import gmlx.stream.table_pread as tpr
+
+    model = _HyModel()
+    table = model.model.engram_embed
+    try:
+        sources = tpr.load_table_sources([hy_gguf], "hy_v4_flash")
+        tpr.install_deferred_tables(model, sources)
+        assert getattr(table, "_kq_table_in_ram", False)
+        th.at_step_boundary()
+        assert th.between_passes()
+        rows = table(mx.array(IDS, dtype=mx.int32))
+        assert not th.between_passes()
+        mx.eval(rows)
+        th.at_step_boundary()
+        assert th.between_passes()
+    finally:
         src = getattr(table, "_kq_table_source", None)
         if src is not None:
             src.close()

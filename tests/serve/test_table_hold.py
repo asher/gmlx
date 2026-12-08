@@ -9,6 +9,7 @@ import os
 import queue
 import threading
 import time
+import types
 
 import pytest
 
@@ -157,6 +158,8 @@ def _no_holders(monkeypatch):
     monkeypatch.setattr(th, "_FAILED", {})
     monkeypatch.setattr(th, "_ON_FAILED", [])
     monkeypatch.setattr(th, "_WAIT_S", 10.0)
+    monkeypatch.setattr(th, "_PASSES", threading.local())
+    monkeypatch.setattr(th, "_BLOCKED", {})
     monkeypatch.delenv("GMLX_STREAM_PLE", raising=False)
 
 
@@ -622,14 +625,21 @@ def _beside_a_held_table(monkeypatch):
     seen: list = []
     mgr = object.__new__(GmlxAPCManager)
     mgr.memory_reserve_bytes = 0
-    monkeypatch.setattr(mgr, "_memory_headroom", lambda: int(
-        free["now"] + th.reclaimable_bytes()))
+    monkeypatch.setattr(mgr, "_memory_headroom", _headroom(mgr, free, "now"))
     monkeypatch.setattr(apc.APCManager, "_make_room",
                         lambda self, n, retain_bytes=0: seen.append(
                             (n, mgr._memory_headroom())) or True)
     q4 = _Stepper(monkeypatch, TABLE, on_drop=lambda: free.__setitem__(
         "now", 10 * GB + TABLE))
     return mgr, q4, seen
+
+
+def _headroom(mgr, free, key):
+    """The prompt cache's headroom: ``free[key]``, with the held tables a
+    reclaim drops as room unless its room making reads it without them."""
+    return lambda: int(free[key] + (
+        th.reclaimable_bytes()
+        if getattr(mgr, "_gmlx_tables_room", True) else 0))
 
 
 def test_the_prompt_cache_waits_for_the_held_table_s_drop_that_covers_it(
@@ -650,31 +660,35 @@ def test_the_prompt_cache_waits_for_the_held_table_s_drop_that_covers_it(
         q4.step()
         t.join(5)
         assert out == [True] and len(q4.drops) == 1
-        assert seen == [(5 * GB, 10 * GB + TABLE), (20 * GB, 10 * GB + TABLE)]
+        # The stock make_room reads the memory as it is, no held table as
+        # room: the 5 GB fit without the table.
+        assert seen == [(5 * GB, 10 * GB), (20 * GB, 10 * GB + TABLE)]
     finally:
         q4.stop()
 
 
-def test_the_prompt_cache_waits_for_a_drop_another_reclaim_asked_for(
+def test_the_prompt_cache_waits_for_a_drop_its_worker_asked_for(
         monkeypatch):
-    # The governor asked for the drop and did not wait. 20 GB is 10 GB
-    # short beside the table still in memory: the call waits for the
-    # holder's next step, then reads the free RAM again, which the drop
-    # raised, as the stock make_room reads it with the table read from
-    # the file.
+    # The worker's governor asked for the drop and did not wait. 20 GB is
+    # 10 GB short beside the table still in memory: the call waits for
+    # the holder's next step, then reads the free RAM again, which the
+    # drop raised, as the stock make_room reads it with the table read
+    # from the file.
     import gmlx.cache.apc_manager as am
 
     mgr, q4, seen = _beside_a_held_table(monkeypatch)
     ram = {"read": 10 * GB}
-    monkeypatch.setattr(mgr, "_memory_headroom", lambda: int(
-        ram["read"] + th.reclaimable_bytes()))
+    monkeypatch.setattr(mgr, "_memory_headroom", _headroom(mgr, ram, "read"))
     monkeypatch.setattr(am, "_invalidate_free_ram", lambda: ram.__setitem__(
         "read", 10 * GB + TABLE * bool(q4.drops)))
     try:
-        assert th.reclaim_held_tables(TABLE, wait=False) == 0
         out: list = []
-        t = threading.Thread(target=lambda: out.append(
-            mgr._make_room(20 * GB)), daemon=True)
+
+        def worker():
+            assert th.reclaim_held_tables(TABLE, wait=False) == 0
+            out.append(mgr._make_room(20 * GB))
+
+        t = threading.Thread(target=worker, daemon=True)
         t.start()
         t.join(0.3)
         assert t.is_alive() and q4.drops == []
@@ -688,10 +702,10 @@ def test_the_prompt_cache_waits_for_a_drop_another_reclaim_asked_for(
 def test_the_prompt_cache_waits_on_an_asked_drop_and_asks_no_other_table(
         monkeypatch):
     # 10 GB free beside two other workers' tables: Qwen4's 14 GB, which
-    # another reclaim asked for and its worker has not dropped yet, and
-    # Hy4-flash's 63 GB. 20 GB is 10 GB short without them, and Qwen4's
-    # drop covers it: the call waits for Qwen4's step and asks for no
-    # other table. Hy4-flash keeps its table, as on main.
+    # this worker's governor asked for and its worker has not dropped yet,
+    # and Hy4-flash's 63 GB. 20 GB is 10 GB short without them, and
+    # Qwen4's drop covers it: the call waits for Qwen4's step and asks for
+    # no other table. Hy4-flash keeps its table, as on main.
     from gmlx._vendor.mlx_vlm import apc
     from gmlx.cache.apc_manager import GmlxAPCManager
 
@@ -700,25 +714,28 @@ def test_the_prompt_cache_waits_on_an_asked_drop_and_asks_no_other_table(
     seen: list = []
     mgr = object.__new__(GmlxAPCManager)
     mgr.memory_reserve_bytes = 0
-    monkeypatch.setattr(mgr, "_memory_headroom", lambda: int(
-        free["b"] + th.reclaimable_bytes()))
+    monkeypatch.setattr(mgr, "_memory_headroom", _headroom(mgr, free, "b"))
     monkeypatch.setattr(apc.APCManager, "_make_room",
                         lambda self, n, retain_bytes=0: seen.append(
                             (n, mgr._memory_headroom())) or True)
     hy = _Paced(monkeypatch, 63 * GB, free)
     q4 = _Paced(monkeypatch, 14 * GB, free, early=True)
     try:
-        assert th.reclaim_held_tables(14 * GB, wait=False, early=True) == 0
         out: list = []
-        t = threading.Thread(target=lambda: out.append(
-            mgr._make_room(20 * GB)), daemon=True)
+
+        def worker():
+            assert th.reclaim_held_tables(14 * GB, wait=False,
+                                          early=True) == 0
+            out.append(mgr._make_room(20 * GB))
+
+        t = threading.Thread(target=worker, daemon=True)
         t.start()
         t.join(0.3)
-        assert t.is_alive() and not hy.holder.asked
+        assert t.is_alive() and q4.holder.asked and not hy.holder.asked
         q4.step()
         t.join(5)
         assert out == [True] and not hy.holder.asked
-        assert seen == [(20 * GB, 24 * GB + 63 * GB)]
+        assert seen == [(20 * GB, 24 * GB)]
     finally:
         q4.stop()
         hy.stop()
@@ -744,6 +761,493 @@ def test_the_prompt_cache_short_past_the_held_table_waits_for_its_drop(
         assert seen == [(80 * GB, 10 * GB + TABLE)]
     finally:
         q4.stop()
+
+
+def _cache_beside(monkeypatch, free):
+    """A prompt cache whose memory is ``free["b"]``, and what its stock
+    make_room reads: the room asked for, the headroom and the memory
+    free."""
+    from gmlx._vendor.mlx_vlm import apc
+    from gmlx.cache.apc_manager import GmlxAPCManager
+
+    seen: list = []
+    mgr = object.__new__(GmlxAPCManager)
+    mgr.memory_reserve_bytes = 0
+    monkeypatch.setattr(mgr, "_memory_headroom", _headroom(mgr, free, "b"))
+    monkeypatch.setattr(apc.APCManager, "_make_room",
+                        lambda self, n, retain_bytes=0: seen.append(
+                            (n, mgr._memory_headroom(), free["b"])) or True)
+    return mgr, seen
+
+
+def _held_here(nbytes, early=False):
+    """A model this thread's worker loaded, holding ``nbytes`` of tables
+    whose drop (``_Paced``'s) frees them into ``free["b"]``; the worker
+    is between two steps."""
+    model = type("Model", (), {})()
+    tpr.drop_held_tables.sizes[id(model)] = nbytes
+    th.hold(model, nbytes, early=early)
+    th.at_step_boundary()
+    return model
+
+
+def test_the_prompt_cache_reads_no_table_it_did_not_ask_for_as_room(
+        monkeypatch):
+    # Qwen4's worker (this thread) holds its 14 GB table, which a load
+    # asked for; Hy4-flash's 63 GB table is on another worker; 10 GB free.
+    # A 30 GB need is 20 GB short. Qwen4's drop is the load's room: the
+    # call drops it for the load and asks for Hy4-flash's table, and waits
+    # for its step. The stock make_room reads the memory as it is, no
+    # table counted as room.
+    monkeypatch.setattr(th, "_WAIT_S", 3.0)
+    free = {"b": 10 * GB}
+    mgr, seen = _cache_beside(monkeypatch, free)
+    hy = _Paced(monkeypatch, 63 * GB, free)
+    q4 = _held_here(14 * GB, early=True)
+    step = threading.Timer(0.3, hy.step)
+    try:
+        _asked_by_load(14 * GB)
+        assert th._HOLDERS[id(q4)].asked and not hy.holder.asked
+        step.start()
+        assert mgr._make_room(30 * GB)
+        assert hy.holder.asked and hy.holder.done.is_set()
+        assert seen == [(30 * GB, 87 * GB, 87 * GB)]
+    finally:
+        step.join()
+        hy.stop()
+        th.released(q4)
+
+
+def test_a_holder_worker_s_cache_waits_for_another_table_and_keeps_its_own(
+        monkeypatch):
+    # Hy4-flash's worker (this thread) holds its 63 GB table; Qwen4's
+    # 14 GB table is on another worker; 10 GB free. A 20 GB need is 10 GB
+    # short, which Qwen4's drop covers, as on main, where Qwen4's table is
+    # read from the file: the call asks for Qwen4's table, waits for its
+    # step and keeps Hy4-flash's. The stock make_room reads the 24 GB
+    # free.
+    monkeypatch.setattr(th, "_WAIT_S", 3.0)
+    free = {"b": 10 * GB}
+    mgr, seen = _cache_beside(monkeypatch, free)
+    q4 = _Paced(monkeypatch, 14 * GB, free, early=True)
+    hy = _held_here(63 * GB)
+    step = threading.Timer(0.3, q4.step)
+    try:
+        step.start()
+        made, took = _quick(mgr._make_room, 20 * GB)
+        assert made and took < 2.0
+        assert q4.holder.done.is_set() and id(hy) in th._HOLDERS
+        assert seen == [(20 * GB, 24 * GB, 24 * GB)]
+    finally:
+        step.join()
+        q4.stop()
+        th.released(hy)
+
+
+def test_the_prompt_cache_asks_for_an_early_table_before_an_older_one(
+        monkeypatch):
+    # Hy4-flash's 63 GB table, held first, and Qwen4's 14 GB one, which a
+    # load that cannot hold it reads from the file, on two other workers.
+    # A cache 10 GB short asks for Qwen4's table alone and waits for its
+    # step.
+    monkeypatch.setattr(th, "_WAIT_S", 3.0)
+    free = {"b": 10 * GB}
+    mgr, seen = _cache_beside(monkeypatch, free)
+    hy = _Paced(monkeypatch, 63 * GB, free)
+    q4 = _Paced(monkeypatch, 14 * GB, free, early=True)
+    step = threading.Timer(0.3, q4.step)
+    try:
+        step.start()
+        made, took = _quick(mgr._make_room, 20 * GB)
+        assert made and took < 2.0 and not hy.holder.asked
+        assert seen == [(20 * GB, 24 * GB, 24 * GB)]
+    finally:
+        step.join()
+        q4.stop()
+        hy.stop()
+
+
+def test_a_holder_in_a_pass_keeps_its_table_and_evicts_what_is_short(
+        monkeypatch):
+    # Hy4-flash's worker (this thread) read its 63 GB table for a pass it
+    # has not submitted, beside 10 GB free and no other table. Its prompt
+    # cache, 10 GB short, cannot have the table dropped before the next
+    # step boundary: it neither asks for it nor waits, and evicts what is
+    # short of the memory free.
+    monkeypatch.setattr(th, "_WAIT_S", 3.0)
+    free = {"b": 10 * GB}
+    mgr, seen = _cache_beside(monkeypatch, free)
+    model = type("Model", (), {})()
+    _one_table(monkeypatch, {id(model): 63 * GB}, free)
+    th.hold(model, 63 * GB)
+    th.at_step_boundary()
+    th.reading()
+    try:
+        made, took = _quick(mgr._make_room, 20 * GB)
+        assert made and took < 1.0
+        assert not th._HOLDERS[id(model)].asked
+        assert seen == [(20 * GB, 10 * GB, 10 * GB)]
+    finally:
+        th.released(model)
+
+
+def test_the_prompt_cache_takes_no_room_of_a_drop_a_load_asked_for(
+        monkeypatch):
+    # A load asked for the table, and waits for its drop. On main the
+    # prompt cache reads a table asked for as room no more and evicts at
+    # once: here too, without waiting for the load's drop or taking its
+    # room.
+    mgr, q4, seen = _beside_a_held_table(monkeypatch)
+    try:
+        _asked_by_load(TABLE)
+        made, took = _quick(mgr._make_room, 20 * GB)
+        assert made and took < 1.0 and q4.drops == []
+        assert seen == [(20 * GB, 10 * GB)]
+    finally:
+        q4.stop()
+
+
+def test_a_cache_waits_one_wait_s_in_all_on_holders_that_do_not_step(
+        monkeypatch):
+    # This worker's governor asked for Qwen4's 14 GB table, and the prompt
+    # cache is 30 GB short, past it: the call asks for Hy4-flash's 63 GB
+    # table too. Neither worker steps: the call waits _WAIT_S in all, not
+    # once a drop, then evicts what is short, as main does.
+    monkeypatch.setattr(th, "_WAIT_S", 1.0)
+    free = {"b": 10 * GB}
+    mgr, seen = _cache_beside(monkeypatch, free)
+    hy = _Paced(monkeypatch, 63 * GB, free)
+    q4 = _Paced(monkeypatch, 14 * GB, free, early=True)
+    try:
+        assert th.reclaim_held_tables(14 * GB, wait=False, early=True) == 0
+        made, took = _quick(mgr._make_room, 40 * GB)
+        assert made and 0.9 <= took < 1.6, took
+        assert hy.holder.asked and seen == [(40 * GB, 10 * GB, 10 * GB)]
+    finally:
+        q4.stop()
+        hy.stop()
+
+
+def test_a_cache_waits_only_for_the_drops_its_need_takes(monkeypatch):
+    # This worker's governor asked for Qwen4's 14 GB table and Hy4-flash's
+    # 63 GB one. A cache 5 GB short is covered by Qwen4's drop alone: the
+    # call goes on after Qwen4's step, without waiting for Hy4-flash's.
+    monkeypatch.setattr(th, "_WAIT_S", 5.0)
+    free = {"b": 10 * GB}
+    mgr, seen = _cache_beside(monkeypatch, free)
+    hy = _Paced(monkeypatch, 63 * GB, free)
+    q4 = _Paced(monkeypatch, 14 * GB, free, early=True)
+    out: list = []
+
+    def worker():
+        assert th.reclaim_held_tables(77 * GB, wait=False) == 0
+        out.append(mgr._make_room(15 * GB))
+
+    t = threading.Thread(target=worker, daemon=True)
+    try:
+        t.start()
+        t.join(0.3)
+        assert t.is_alive() and hy.holder.asked and q4.holder.asked
+        q4.step()
+        t.join(2.0)
+        assert not t.is_alive() and out == [True]
+        assert not hy.holder.done.is_set()
+        assert seen == [(15 * GB, 24 * GB, 24 * GB)]
+    finally:
+        q4.stop()
+        hy.stop()
+        t.join(10)
+
+
+def _a_real_cache(monkeypatch, free):
+    """A prompt cache with its own lock, whose memory is ``free["b"]``,
+    and what its stock make_room reads, as ``_cache_beside``."""
+    from gmlx._vendor.mlx_vlm import apc
+    from gmlx.cache.apc_manager import GmlxAPCManager
+
+    seen: list = []
+    mgr = GmlxAPCManager(num_blocks=8, block_size=16)
+    mgr.memory_reserve_bytes = 0
+    monkeypatch.setattr(mgr, "_memory_headroom", _headroom(mgr, free, "b"))
+    monkeypatch.setattr(apc.APCManager, "_make_room",
+                        lambda self, n, retain_bytes=0: seen.append(
+                            (n, self._memory_headroom(), free["b"])) or True)
+    return mgr, seen
+
+
+def test_a_cache_waiting_under_its_lock_lets_the_holder_s_tick_drop(
+        monkeypatch):
+    # Qwen4's worker holds its table and, after its step boundary, runs
+    # its governor tick, which reads every model's prompt cache under that
+    # cache's lock. Another model's ckpt store holds its cache's lock
+    # while its room making waits for Qwen4's drop. Waiting for the lock,
+    # Qwen4's worker drops its table, so the store goes on at once and
+    # Qwen4's tick right after it.
+    import gmlx.serve.governor as gov
+
+    monkeypatch.setattr(th, "_WAIT_S", 3.0)
+    free = {"b": 10 * GB}
+    mgr, seen = _a_real_cache(monkeypatch, free)
+    gov._REG.clear()
+    gov._maybe_register_apc(types.SimpleNamespace(apc_manager=mgr))
+    st = gov._GovState()
+    st.tick_no, st.reg_sampled_tick = 16, 0
+    model = type("Model", (), {})()
+    dropped: list = []
+
+    def drop(m, prepared=None):
+        dropped.append(time.monotonic())
+        free["b"] += TABLE
+        th.released(m)
+        return TABLE
+
+    monkeypatch.setattr(tpr, "drop_held_tables", drop)
+    ready, go = threading.Event(), threading.Event()
+    ticked: list = []
+
+    def qwen4():
+        th.hold(model, TABLE, early=True)
+        th.at_step_boundary()
+        ready.set()
+        go.wait(10)
+        gov._sample_registered(st)
+        ticked.append(time.monotonic())
+        th.at_step_boundary()
+
+    a = threading.Thread(target=qwen4, daemon=True)
+    a.start()
+    assert ready.wait(5)
+    locked, proceed = threading.Event(), threading.Event()
+    out: dict = {}
+
+    def store():
+        with mgr.lock:
+            locked.set()
+            proceed.wait(10)
+            t0 = time.monotonic()
+            out["made"] = mgr._make_room(20 * GB)
+            out["took"] = time.monotonic() - t0
+            out["end"] = time.monotonic()
+
+    b = threading.Thread(target=store, daemon=True)
+    try:
+        b.start()
+        assert locked.wait(5)
+        go.set()
+        time.sleep(0.2)
+        proceed.set()
+        b.join(10)
+        a.join(10)
+        assert out["made"] and out["took"] < 1.0, out
+        assert dropped and dropped[0] <= out["end"] <= ticked[0]
+        assert seen == [(20 * GB, 10 * GB + TABLE, 10 * GB + TABLE)]
+    finally:
+        go.set()
+        proceed.set()
+        b.join(10)
+        a.join(10)
+        th.released(model)
+        gov._REG.clear()
+
+
+def _one_table(monkeypatch, sizes, free):
+    """``drop_held_tables`` for models of ``sizes`` (id -> bytes), each
+    drop freeing its bytes into ``free["b"]``, and the threads the drops
+    ran on."""
+    lock = threading.Lock()
+    drops: list = []
+
+    def drop(m, prepared=None):
+        with lock:
+            free["b"] += sizes[id(m)]
+            drops.append(threading.get_ident())
+        th.released(m)
+        return sizes[id(m)]
+
+    monkeypatch.setattr(tpr, "drop_held_tables", drop)
+    return drops
+
+
+@pytest.mark.parametrize("mid_pass", [True, False])
+def test_a_worker_blocked_on_a_cache_lock_drops_its_table_between_passes(
+        monkeypatch, mid_pass):
+    # Qwen4's worker waits for another model's prompt cache lock, and a
+    # reclaim asks for its table. Between two passes it drops the table
+    # while it waits. After a read of the table, whose graph it has not
+    # submitted, it drops nothing and waits for the lock as on main.
+    from gmlx.cache.apc_manager import GmlxAPCManager
+
+    mgr = GmlxAPCManager(num_blocks=8, block_size=16)
+    model = type("Model", (), {})()
+    drops = _one_table(monkeypatch, {id(model): TABLE}, {"b": 0})
+    ready, done = threading.Event(), threading.Event()
+
+    def worker():
+        th.hold(model, TABLE, early=True)
+        th.at_step_boundary()
+        if mid_pass:
+            th.reading()
+        ready.set()
+        with mgr.lock:
+            done.set()
+
+    t = threading.Thread(target=worker, daemon=True)
+    try:
+        with mgr.lock:
+            t.start()
+            assert ready.wait(5)
+            time.sleep(0.05)
+            _asked_by_load(TABLE)
+            time.sleep(0.2)
+            assert not done.is_set()
+            assert drops == ([] if mid_pass else [t.ident])
+        t.join(5)
+        assert done.is_set()
+    finally:
+        t.join(5)
+        th.released(model)
+
+
+def _two_holders(monkeypatch, free, mid_pass):
+    """Qwen4's worker holding its 14 GB table and Hy4-flash's its 63 GB
+    one, each with its prompt cache; ``mid_pass``: each read its table
+    for a pass it has not submitted. ``run(name, need)`` makes room for
+    ``need`` in that model's cache, under its lock, on its worker, which
+    then reaches its next step boundary; ``out[name]`` is what it made
+    and the seconds it took. What the stock make_rooms read."""
+    from gmlx._vendor.mlx_vlm import apc
+    from gmlx.cache.apc_manager import GmlxAPCManager
+
+    seen: list = []
+    monkeypatch.setattr(apc.APCManager, "_make_room",
+                        lambda self, n, retain_bytes=0: seen.append(
+                            (n, self._memory_headroom(), free["b"])) or True)
+    models = {"q4": type("Model", (), {})(), "hy": type("Model", (), {})()}
+    sizes = {id(models["q4"]): 14 * GB, id(models["hy"]): 63 * GB}
+    _one_table(monkeypatch, sizes, free)
+    mgrs = {}
+    for name in models:
+        mgrs[name] = GmlxAPCManager(num_blocks=8, block_size=16)
+        mgrs[name].memory_reserve_bytes = 0
+        monkeypatch.setattr(mgrs[name], "_memory_headroom",
+                            _headroom(mgrs[name], free, "b"))
+    held = {k: threading.Event() for k in models}
+    go: dict = {k: queue.Queue() for k in models}
+    out: dict = {}
+
+    def worker(name):
+        th.hold(models[name], sizes[id(models[name])], early=name == "q4")
+        th.at_step_boundary()
+        if mid_pass:
+            th.reading()
+        held[name].set()
+        need = go[name].get(timeout=10)
+        if need is None:
+            return
+        t0 = time.monotonic()
+        with mgrs[name].lock:
+            out[name] = (mgrs[name]._make_room(need), time.monotonic() - t0)
+        th.at_step_boundary()
+
+    ts = {k: threading.Thread(target=worker, args=(k,), daemon=True)
+          for k in models}
+    for t in ts.values():
+        t.start()
+    assert all(e.wait(5) for e in held.values())
+
+    def run(name, need):
+        go[name].put(need)
+
+    def stop():
+        for q in go.values():
+            q.put(None)
+        for t in ts.values():
+            t.join(10)
+        for m in models.values():
+            th.released(m)
+
+    return types.SimpleNamespace(
+        run=run, stop=stop, out=out, seen=seen, threads=ts,
+        holder=lambda name: th._HOLDERS.get(id(models[name])))
+
+
+def _until(cond, s=5.0):
+    until = time.monotonic() + s
+    while not cond() and time.monotonic() < until:
+        time.sleep(0.002)
+    return cond()
+
+
+def test_two_holder_workers_short_into_each_other_s_table_both_finish(
+        monkeypatch):
+    # Qwen4's worker holds its 14 GB table and Hy4-flash's its 63 GB one,
+    # beside 10 GB free, both between two passes. Each one's prompt cache,
+    # under its own lock, is short into the other's table: Hy4-flash's
+    # 20 GB asks for Qwen4's table and waits, then Qwen4's 40 GB asks for
+    # Hy4-flash's and waits. Each drops its table for the other while it
+    # waits: both go on far inside _WAIT_S, both tables drop, and no stock
+    # make_room reads more room than is free.
+    monkeypatch.setattr(th, "_WAIT_S", 5.0)
+    free = {"b": 10 * GB}
+    two = _two_holders(monkeypatch, free, mid_pass=False)
+    try:
+        two.run("hy", 20 * GB)
+        assert _until(lambda: two.holder("q4").asked)
+        two.run("q4", 40 * GB)
+        assert _until(lambda: len(two.out) == 2, 4.0)
+        assert all(made and took < 1.0 for made, took in two.out.values()), \
+            two.out
+        assert free["b"] == 87 * GB and not th._HOLDERS
+        assert sorted(two.seen) == [(20 * GB, 87 * GB, 87 * GB),
+                                    (40 * GB, 87 * GB, 87 * GB)], two.seen
+    finally:
+        two.stop()
+
+
+def test_two_holder_workers_in_a_pass_short_into_each_other_s_table(
+        monkeypatch):
+    # The same two workers, each in a pass that read its table: neither
+    # drops its table before its next step boundary. Hy4-flash's cache
+    # waits for Qwen4's drop; Qwen4's then asks for Hy4-flash's table and,
+    # its own waited on, does not wait: it evicts what is short of the
+    # memory free. At its next boundary Qwen4 drops its table, which
+    # Hy4-flash's cache waited for; at Hy4-flash's, Hy4-flash's drops.
+    monkeypatch.setattr(th, "_WAIT_S", 5.0)
+    free = {"b": 10 * GB}
+    two = _two_holders(monkeypatch, free, mid_pass=True)
+    try:
+        two.run("hy", 20 * GB)
+        assert _until(lambda: two.holder("q4").asked)
+        two.run("q4", 40 * GB)
+        assert _until(lambda: len(two.out) == 2, 4.0)
+        assert all(made and took < 1.0 for made, took in two.out.values()), \
+            two.out
+        assert _until(lambda: not th._HOLDERS) and free["b"] == 87 * GB
+        assert two.seen == [(40 * GB, 10 * GB, 10 * GB),
+                            (20 * GB, 24 * GB, 24 * GB)], two.seen
+    finally:
+        two.stop()
+
+
+def test_a_read_of_a_held_table_ends_the_worker_s_time_between_passes():
+    # Qwen4's per-layer embedding reads the held table for the graph it
+    # builds: from then on to its next step boundary the worker drops no
+    # table inline.
+    import mlx.core as mx
+
+    from gmlx.models.qwen4_exp.model import PLEEmbedding
+
+    th.at_step_boundary()
+    assert th.between_passes()
+    ple = types.SimpleNamespace(
+        row_ids=lambda ids, cache, prev=None: ids,
+        reads_ahead=PLEEmbedding.reads_ahead)
+    emb = PLEEmbedding.__call__(ple, mx.zeros((1, 2, 3), dtype=mx.int32),
+                                None, lambda rows: mx.zeros(rows.shape + (4,)))
+    assert emb.shape == (1, 2, 12)
+    assert not th.between_passes()
+    th.at_step_boundary()
+    assert th.between_passes()
 
 
 def test_a_tick_asks_for_a_held_table_where_the_memory_without_it_is_yellow(
@@ -1108,13 +1612,13 @@ def test_a_red_tick_beside_another_worker_s_held_table_does_as_main(
     assert held[:3] == main[:3] and held[3] < 1.0
 
 
-def _orange_beside(box, monkeypatch, step_between, asked_by_load=False):
+def _orange_beside(box, monkeypatch, step_between, asked_by=None):
     """Two ticks on a worker beside another worker's 10 GB table: the
     first is orange, evicts the registered caches, which refill by the
     next tick, and asks for the table; the holder's step drops it before
-    the second tick or after it. ``asked_by_load``: a load on another
-    thread asked for the table before the first tick. The rows the two
-    ticks shed."""
+    the second tick or after it. ``asked_by``: "load", a load on another
+    thread asked for the table before the first tick; "join", a join on
+    the worker did. The rows the two ticks shed."""
     import gmlx.serve.governor as gov
     import gmlx.serve.tick_guard as tg
 
@@ -1137,12 +1641,11 @@ def _orange_beside(box, monkeypatch, step_between, asked_by_load=False):
     tg_st.ledger[0] = tg._Row([1] * 8, 64, {}, None, None)
     tg_st.ledger[1] = tg._Row([1] * 4, 64, {}, None, None)
     try:
-        if asked_by_load:
-            load = threading.Thread(
-                target=lambda: th.reclaim_held_tables(int(held), wait=False))
-            load.start()
-            load.join(5)
-            assert q4.holder.asked
+        if asked_by == "load":
+            _asked_by_load(int(held))
+        elif asked_by == "join":
+            assert th.reclaim_held_tables(int(held), wait=False) == 0
+        assert q4.holder.asked == (asked_by is not None)
         gov._governor_tick(gen)
         assert st.band == gov.ORANGE and q4.holder.asked
         if step_between:
@@ -1177,7 +1680,19 @@ def test_an_orange_shed_counts_no_drop_a_load_asked_for_as_recovered(
     box = request.getfixturevalue("rig")
     monkeypatch.setenv("GMLX_GOV_MIN_DWELL_S", "0")
     monkeypatch.setattr(th, "_WAIT_S", 3.0)
-    assert _orange_beside(box, monkeypatch, False, asked_by_load=True)
+    assert _orange_beside(box, monkeypatch, False, asked_by="load")
+
+
+def test_an_orange_shed_counts_no_drop_its_join_asked_for_as_recovered(
+        request, monkeypatch):
+    # A join on this worker asked for the table before the orange tick,
+    # for the room of its own rows. The shed finds it asked and asks for
+    # nothing: the join's drop is no recovery of the shed's, and the next
+    # tick, which measures nothing recovered, sheds a row as on main.
+    box = request.getfixturevalue("rig")
+    monkeypatch.setenv("GMLX_GOV_MIN_DWELL_S", "0")
+    monkeypatch.setattr(th, "_WAIT_S", 3.0)
+    assert _orange_beside(box, monkeypatch, False, asked_by="join")
 
 
 def test_a_kernel_floor_tick_beside_a_held_table_it_asked_for_sheds_nothing(
@@ -1456,8 +1971,8 @@ def test_on_its_own_worker_the_prompt_cache_reads_room_after_the_drop(
     mgr.memory_reserve_bytes = 0
     drops: list = []
     model = _own(monkeypatch, TABLE, drops)  # noqa: F841
-    monkeypatch.setattr(mgr, "_memory_headroom", lambda: int(
-        10 * GB + th.reclaimable_bytes()))
+    monkeypatch.setattr(mgr, "_memory_headroom",
+                        _headroom(mgr, {"b": 10 * GB}, "b"))
     assert mgr._make_room(20 * GB)
     assert drops == [threading.get_ident()]
     assert seen == ["free RAM read again", (20 * GB, 0)]

@@ -749,11 +749,14 @@ def _in_ram_class(cls):
     sub = _IN_RAM_CACHE.get(cls)
     if sub is not None:
         return sub
+    from .table_hold import reading
 
     class _TableInRam(cls):
         _kq_table_in_ram = True
 
         def __call__(self, x):
+            # Until the worker's next step boundary, a graph reads it.
+            reading()
             return _decode_rows(self.weight[x], self._kq_table_rows)
 
         def as_linear(self, x):
