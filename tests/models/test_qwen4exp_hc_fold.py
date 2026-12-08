@@ -18,7 +18,9 @@ its front (hc_fold). hc_fold copies kq's kernels for that mixer, so:
   them again;
 - with a copy asked for, the epilogue also writes the float32 row in the
   gain's dtype, the cast's bits, and a GDN layer's decode step gets it.
-Run on an Apple M5 Ultra (tensor-op units), each form forced by its lever.
+Run on an Apple M5 Ultra (tensor-op units), each form forced by its lever,
+with ``GMLX_Q4_HC_REGROUP=0``: the regrouped form, the default there, has
+its own file (test_qwen4exp_hc_fold_regroup.py).
 """
 from __future__ import annotations
 
@@ -50,6 +52,7 @@ _LEVERS = ("KQ_HC_EPI_LPR", "KQ_HC_MIX_FN", "KQ_HC_EPI_MMA",
 def _clean(monkeypatch):
     for k in _LEVERS:
         monkeypatch.delenv(k, raising=False)
+    monkeypatch.setenv("GMLX_Q4_HC_REGROUP", "0")
     real = hf._kernels
     real.cache_clear()
     hf._fold_fn.cache_clear()

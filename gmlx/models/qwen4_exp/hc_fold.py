@@ -23,6 +23,17 @@ would run another form (a lever off its default, more than one row),
 ``hc_fold_mix`` returns None and the caller runs the combine and the kq
 op. ``GMLX_Q4_HC_FOLD=0`` turns the fold off.
 
+On GPUs with the tensor-op units, where kq's default is the fn front at
+8 lanes, the fold runs a regrouped form of the same mixer instead
+(``GMLX_Q4_HC_REGROUP=0`` keeps kq's): the same products, kq's groups of
+8 and 4 and its roundings to the gain's dtype, with the float32 sums taken
+in another order over more threadgroups. Its outputs differ from kq's
+where a sum rounds otherwise; the combined streams and the 16-bit copy of
+the row are exact. tests/models/test_qwen4exp_hc_fold_regroup.py bounds
+its distance from a float64 run of the mixer by that of the widest of
+kq's forms, and checks that it gives kq's bits where every float32 sum
+is exact.
+
 A mixer's ``plan`` checks its weights and reads the form once; ``run``
 then checks the row and calls the plan's two kernels under mx.compile,
 which replays them without writing their source again.
@@ -289,6 +300,164 @@ _LANE_EPI_SRC = r"""
     mixed[d] = MT(m * 0.25f);
 """
 
+# The regrouped form ("reg"). Front: a threadgroup a stream and run of
+# RPT down rows, and one a stream for the 4 inject rows; thread t takes
+# the stream's inputs 8 t to 8 t + 7 (in turn by 2048 past D 2048), with
+# kq's fma chain of 8 and fma(d, partial, acc); simd_sum, then the 8
+# simdgroups in order. It writes each stream's dots [4, LR + 4] (the
+# inject's last) and its sum of squares, and the inject threadgroups write
+# the combined streams.
+_REG_FRONT_SRC = r"""
+    const int lane = int(thread_index_in_simdgroup);
+    const int sg = int(simdgroup_index_in_threadgroup);
+    const int t = sg * 32 + lane;
+    constexpr int K = 4 * D;
+    constexpr int ROWB = K / 32 * 34;
+    constexpr int NG = LRR / RPT;
+    constexpr int NRUN = D / 8;
+    constexpr int PS = LRR + 4;
+    const int g = int(threadgroup_position_in_grid.x);
+    const int s = int(threadgroup_position_in_grid.y);
+    const bool down = g < NG;
+    const int r0 = g * RPT;
+    const device H* gs = gamma + s * D;
+    float ssq = 0.0f;
+    float res[RPT];
+    #pragma unroll
+    for (int r = 0; r < RPT; r++) res[r] = 0.0f;
+    for (int run = t; run < NRUN; run += 256) {
+        const int kk = run * 8;
+        const int kg = s * D + kk;
+        float x[8];
+        #pragma unroll
+        for (int i = 0; i < 8; i++) {
+            const float hv = /*LOAD*/;
+/*STORE*/
+            ssq = metal::fma(hv, hv, ssq);
+            x[i] = hv * float(gs[kk + i]);
+        }
+        if (down) {
+            const int blk = kg / 32;
+            const int within = kg - blk * 32;
+            #pragma unroll
+            for (int r = 0; r < RPT; r++) {
+                const device uint8_t* ba = wd + (size_t)(r0 + r) * ROWB + blk * 34;
+                const float dq = float(*(const device half*)ba);
+                const device char* qp = (const device char*)(ba + 2) + within;
+                float partial = 0.0f;
+                #pragma unroll
+                for (int i = 0; i < 8; i++) partial = metal::fma(x[i], float(qp[i]), partial);
+                res[r] = metal::fma(dq, partial, res[r]);
+            }
+        } else {
+            #pragma unroll
+            for (int r = 0; r < 4; r++) {
+                const device float* wr = wi + (size_t)r * K + kg;
+                float partial = 0.0f;
+                #pragma unroll
+                for (int i = 0; i < 8; i++) partial = metal::fma(x[i], wr[i], partial);
+                res[r] += partial;
+            }
+        }
+    }
+    threadgroup float part[8][RPT];
+    threadgroup float sq[8];
+    ssq = simd_sum(ssq);
+    #pragma unroll
+    for (int r = 0; r < RPT; r++) res[r] = simd_sum(res[r]);
+    if (lane == 0) {
+        sq[sg] = ssq;
+        #pragma unroll
+        for (int r = 0; r < RPT; r++) part[sg][r] = res[r];
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (t < (down ? RPT : 4)) {
+        float tot = part[0][t];
+        for (int u = 1; u < 8; u++) tot += part[u][t];
+        pt[s * PS + (down ? r0 + t : LRR + t)] = tot;
+    }
+    if (g == 0 && t == 0) {
+        float ss = sq[0];
+        for (int u = 1; u < 8; u++) ss += sq[u];
+        sqo[s] = ss;
+    }
+"""
+
+# Its epilogue: each threadgroup first rebuilds inv, lo and (threadgroup
+# 0) the inject from the dots with kq's last steps (the four streams in
+# order, the gain-dtype roundings); then a simdgroup an output d, lanes
+# 8 s to 8 s + 7 taking stream s's q8_0 blocks in turn, kq's mr chunk of
+# 4 (an fma chain, then fma(scale, dot4, acc)), an xor butterfly of the 8,
+# and kq's gate and mean over the four streams in order at lane 0.
+_REG_EPI_SRC = r"""
+    const int lane = int(thread_index_in_simdgroup);
+    const int sg = int(simdgroup_index_in_threadgroup);
+    const int tid = sg * 32 + lane;
+    constexpr int NB = LRR / 32;
+    constexpr int ROWB = NB * 34;
+    constexpr int PS = LRR + 4;
+    const int q = lane % 8;
+    const int s = lane / 8;
+    const int d = int(threadgroup_position_in_grid.x) * ESG + sg;
+    const device uint8_t* wrow = wu + (size_t)(s * D + d) * ROWB;
+    float iv[4];
+    #pragma unroll
+    for (int u = 0; u < 4; u++)
+        iv[u] = metal::precise::rsqrt(metal::precise::divide(sqo[u], float(D)) + eps[0]);
+    threadgroup vec<H, 4> los4[LRR / 4];
+    threadgroup H* los = (threadgroup H*)los4;
+    for (int r = tid; r < LRR; r += 32 * ESG) {
+        float tot = 0.0f;
+        #pragma unroll
+        for (int u = 0; u < 4; u++) tot = metal::fma(iv[u], pt[u * PS + r], tot);
+        const float tt = float(H(tot)) * 0.25f;
+        const float sig = float(H(metal::precise::divide(1.0f, 1.0f + metal::precise::exp(-tt))));
+        los[r] = H(tt * sig);
+    }
+    if (threadgroup_position_in_grid.x == 0 && tid < 4) {
+        float tot = 0.0f;
+        #pragma unroll
+        for (int u = 0; u < 4; u++) tot = metal::fma(iv[u], pt[u * PS + LRR + tid], tot);
+        inj[tid] = 2.0f * metal::precise::divide(1.0f, 1.0f + metal::precise::exp(-(tot * 0.25f)));
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float acc = 0.0f;
+    for (int b = q; b < NB; b += 8) {
+        const device uint8_t* ba = wrow + b * 34;
+        const float dsc = float(*(const device half*)ba);
+        #pragma unroll
+        for (int c = 0; c < 8; c++) {
+            const packed_char4 w4 = *((const device packed_char4*)(ba + 2 + c * 4));
+            const float4 wq = float4(float(w4.x), float(w4.y), float(w4.z), float(w4.w));
+            const float4 l = float4(los4[b * 8 + c]);
+            const float dt = metal::fma(l.w, wq.w, metal::fma(
+                l.z, wq.z, metal::fma(l.y, wq.y, l.x * wq.x)));
+            acc = metal::fma(dsc, dt, acc);
+        }
+    }
+    #pragma unroll
+    for (int o = 1; o < 8; o *= 2) acc += simd_shuffle_xor(acc, ushort(o));
+    float gv = 0.0f;
+    float xv = 0.0f;
+    if (q == 0) {
+        gv = float(H(metal::precise::divide(1.0f, 1.0f + metal::precise::exp(-float(H(acc))))));
+        xv = h[s * D + d] * iv[s] * float(gamma[s * D + d]);
+    }
+    float m = 0.0f;
+    #pragma unroll
+    for (int u = 0; u < 4; u++)
+        m = metal::fma(simd_shuffle(gv, ushort(8 * u)), simd_shuffle(xv, ushort(8 * u)), m);
+    if (lane == 0) {
+        mixed[d] = MT(m * 0.25f);
+    }
+"""
+_REG_STORE = "            if (!down) hn[s * D + kk + i] = hv;\n"
+# The regrouped form's launch: down rows a front threadgroup, simdgroups
+# an epilogue threadgroup (Z2 hc-lane probe, Apple M5 Ultra).
+_REG = ("reg", 0)
+_RPT = 4
+_ESG = 16
+
 # The epilogues' row, and with a copy that row once more in the gain's
 # dtype, as a cast of the float32 row rounds it.
 _WRITE = "mixed[d] = MT(m * 0.25f);\n"
@@ -372,6 +541,16 @@ def _kernels():
         return mk(f"gmlx_q4_hcf_{kind}_front" + ("_comb" if comb else ""),
                   ins, outs, src)
 
+    def reg_front(comb):
+        load = _LOAD_COMB if comb else _LOAD_H
+        src = _REG_FRONT_SRC.replace(
+            "/*LOAD*/", load.format(r="0", i="s * D + kk + i"))
+        src = src.replace("/*STORE*/\n", _REG_STORE if comb else "")
+        ins = ["h", "gamma", "wd", "wi"] + (["cout", "cinj"] if comb else [])
+        outs = ["pt", "sqo"] + (["hn"] if comb else [])
+        return mk("gmlx_q4_hcf_reg_front" + ("_comb" if comb else ""), ins,
+                  outs, src)
+
     epi_ins = ["lo", "wu", "h", "inv", "gamma"]
     k = {(f, c): front(f, c) for f in ("fn", "jit") for c in (False, True)}
     for name, src in (("mr", _MR_EPI_SRC), ("lane", _LANE_EPI_SRC)):
@@ -380,6 +559,15 @@ def _kernels():
         k[name + "16"] = mk(f"gmlx_q4_hcf_{name}_epi16", epi_ins,
                             ["mixed", "mixed16"],
                             src.replace(_WRITE, _WRITE + _WRITE16))
+    for c in (False, True):
+        k[("reg", c)] = reg_front(c)
+    reg_ins = ["pt", "sqo", "wu", "h", "gamma", "eps"]
+    assert _REG_EPI_SRC.count(_WRITE) == 1
+    k["reg"] = mk("gmlx_q4_hcf_reg_epi", reg_ins, ["mixed", "inj"],
+                  _REG_EPI_SRC)
+    k["reg16"] = mk("gmlx_q4_hcf_reg_epi16", reg_ins,
+                    ["mixed", "inj", "mixed16"],
+                    _REG_EPI_SRC.replace(_WRITE, _WRITE + _WRITE16))
     return k
 
 
@@ -391,6 +579,8 @@ def _calls(kind: str, lanes: int, comb: bool, mt, both: bool, h, gamma, wd,
     has checked: (mixed, inject), then the streams with a combine, then
     the copy with ``both``."""
     kern = _kernels()
+    if kind == "reg":
+        return _reg_calls(kern, comb, mt, both, h, gamma, wd, wi, e, wu, *c)
     D = h.shape[-1]
     LR = wd.shape[0]
     H = gamma.dtype
@@ -435,6 +625,31 @@ def _calls(kind: str, lanes: int, comb: bool, mt, both: bool, h, gamma, wd,
     return (m[0], inj) + ((outs[3],) if comb else ()) + tuple(m[1:])
 
 
+def _reg_calls(kern, comb, mt, both, h, gamma, wd, wi, e, wu, *c):
+    """_calls of the regrouped form."""
+    D = h.shape[-1]
+    LR = wd.shape[0]
+    H = gamma.dtype
+    hshape = h.shape
+    f32 = mx.float32
+    outs = kern[("reg", comb)](
+        inputs=[h, gamma, wd, wi, *c],
+        template=[("D", D), ("LRR", LR), ("H", H), ("RPT", _RPT)],
+        grid=(32 * (LR // _RPT + 1), 8 * 4, 1), threadgroup=(32, 8, 1),
+        output_shapes=[(4, LR + 4), (4,)] + ([hshape] if comb else []),
+        output_dtypes=[f32, f32] + ([f32] if comb else []))
+    hs = outs[2] if comb else h
+    shape = (*hshape[:-2], D)
+    m = kern["reg16" if both else "reg"](
+        inputs=[outs[0], outs[1], wu, hs, gamma, e],
+        template=[("D", D), ("LRR", LR), ("H", H), ("MT", mt),
+                  ("ESG", _ESG)],
+        grid=(32 * (D // _ESG), _ESG, 1), threadgroup=(32, _ESG, 1),
+        output_shapes=[shape, (*hshape[:-2], 4)] + ([shape] if both else []),
+        output_dtypes=[mt, f32] + ([H] if both else []))
+    return (m[0], m[1]) + ((outs[2],) if comb else ()) + tuple(m[2:])
+
+
 @functools.lru_cache(maxsize=None)
 def _fold_fn(kind: str, lanes: int, comb: bool, mt, both: bool = False):
     """_calls compiled: a repeat call replays its two kernels, with no
@@ -460,8 +675,9 @@ class FoldPlan(NamedTuple):
 
 def plan(gamma, wd, wi, wu, eps, mixed_dtype=None, form=None):
     """The FoldPlan of a mixer's weights (norm gain ``gamma``, q8_0 down
-    ``wd`` and up ``wu``, float32 inject ``wi``) for ``form`` (kq_form()'s,
-    read now when None), its row in ``mixed_dtype`` (the gain's) or
+    ``wd`` and up ``wu``, float32 inject ``wi``) for ``form`` (a kq form,
+    or the regrouped one; kq_form()'s, read now, when None), its row in
+    ``mixed_dtype`` (the gain's) or
     float32; None where kq runs a form not copied here or the kernels do
     not take the weights."""
     if _kernels() is None:
@@ -535,9 +751,15 @@ def hc_fold_mix(h, gamma, wd, wi, wu, eps, mixed_dtype=None, comb=None,
 
 
 def fold_form():
-    """kq_form() where the fold's kernels are built (``GMLX_Q4_HC_FOLD``,
-    Metal) and the default device is the GPU, else None: read once, by
+    """The fold's form where its kernels are built (``GMLX_Q4_HC_FOLD``,
+    Metal) and the default device is the GPU, else None: the regrouped
+    form where kq's would be its default on a GPU with the tensor-op units
+    and ``GMLX_Q4_HC_REGROUP`` is not off, else kq_form(). Read once, by
     the model's load (prepare_runtime)."""
     if _kernels() is None or mx.default_device().type != mx.DeviceType.gpu:
         return None
-    return kq_form()
+    from gmlx.envflags import env_bool
+    form = kq_form()
+    if form == ("fn", 8) and _nax() and env_bool("GMLX_Q4_HC_REGROUP", True):
+        return _REG
+    return form
