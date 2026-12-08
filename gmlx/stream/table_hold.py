@@ -67,7 +67,7 @@ _RECORD_TOKENS = 4096
 class _Holder:
     __slots__ = ("ref", "key", "nbytes", "seq", "thread", "steps", "asked",
                  "done", "freed", "wake", "record", "records", "recorded",
-                 "prep", "early", "in_drop", "__weakref__")
+                 "prep", "early", "in_drop", "asked_at", "__weakref__")
 
     def __init__(self, model, nbytes: int, record=None, early=False):
         self.ref = weakref.ref(model)
@@ -78,8 +78,9 @@ class _Holder:
         self.thread = threading.get_ident()
         self.steps = False
         # Set by a reclaim: the worker drops the tables at its next
-        # boundary, and they are room no more.
+        # boundary, and they are room no more. When (``dropping``).
         self.asked = False
+        self.asked_at = 0.0
         # Set when the holder leaves; ``freed`` says whether its bytes
         # left memory (a drop that ran, or the model collected).
         self.done = threading.Event()
@@ -431,6 +432,7 @@ def reclaim_held_tables(need: int, wait: bool = True,
                 skipped.append(h)
                 continue
             h.asked = True
+            h.asked_at = time.monotonic()
             asked += h.nbytes
             picks.append(h)
     for h in picks:
@@ -463,11 +465,15 @@ def reclaim_held_tables(need: int, wait: bool = True,
 def dropping(early: bool | None = None) -> int:
     """Bytes of held tables a reclaim asked for whose drop has not run
     yet: room no more, and still in memory until their worker's next step
-    boundary. ``early`` as in ``reclaimable_bytes``."""
+    boundary. One whose worker has not reached it within ``_WAIT_S`` of
+    the ask is not counted, as a reclaim that waited for it would have
+    stopped waiting. ``early`` as in ``reclaimable_bytes``."""
     _reap()
+    since = time.monotonic() - _WAIT_S
     with _LOCK:
         return sum(h.nbytes for h in _HOLDERS.values()
-                   if h.asked and h.steps and _of(h, early))
+                   if h.asked and h.steps and _of(h, early)
+                   and h.asked_at > since)
 
 
 def await_dropping(early: bool | None = None) -> int:
