@@ -55,6 +55,8 @@ adhere to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   seed, as it does alone.
 - A seeded request with speculative decoding repeats its reply when run again
   from the same prompt cache state.
+- `speculative_width_cap` no longer lets Qwen3.8-Flash-Next's MTP head
+  speculate for more than one request at a time.
 - `serve` logged Hy4-flash's engram table as offloaded to disk when it held
   the table in memory; the log now says the table is held.
 - Hy4-flash and GLM-5.3-Flash replies on long prompts after a prompt cache hit
