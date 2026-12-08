@@ -299,9 +299,11 @@ is unsure. Greedy requests match a run without speculation. On
 Nemotron-H, an explicit `--stochastic-mtp` or `stochastic_mtp: true` takes
 a faster verify, and a greedy request can then differ on a near tie.
 
-A seeded request draws the same text each time it runs alone: its drafts
-and its acceptance draws come from keys of its seed and position. It is
-not token-identical to the same run without speculation. To accept only
+A seeded request run alone draws its drafts and its acceptance draws from
+keys of its seed and position, so it gives the same text on each run that
+starts from the same prompt cache state. A prompt cache hit can change the
+drafts, and with them the text. It is not token-identical to the same run
+without speculation. To accept only
 drafts that match the token the model would sample, turn stochastic
 acceptance off:
 
