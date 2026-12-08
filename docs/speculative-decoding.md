@@ -116,19 +116,20 @@ before its token limit.
 |---------|-------------|
 | A native head on a dense Qwen model, the gemma-4 assistant drafter, and any family without a default of its own | 2 |
 | Any mixture-of-experts model, except Qwen4 | 1 |
-| The native head and the DFlash 2 drafter of Qwen4 | 8, which no setting raises for the DFlash 2 drafter |
+| The native head of Qwen4 | 8 |
+| The DFlash 2 drafter of Qwen4 | 2, which a setting raises to 8 at most |
 | The heads of Hy3, DeepSeek-V4, Muse Glimmer, Nemotron-H, Qwen3.8-Flash-Next and GLM-5.3-Flash, every other DFlash drafter and the DFly2 drafters of Hy4 and Hy4-flash | 1, which no setting raises |
 
 A DFlash drafter other than Qwen4's therefore drafts only for a request
 that decodes alone, and two or more requests decode without speculation.
 The native head of a dense Qwen model drafts for up to 2 requests, and 3
 or more decode without speculation. On Qwen4, up to 8 requests speculate
-together, and a batch whose rounds give fewer tokens a second than plain
-decode would switches to plain decode for a while, then tries again
+together with the native head and up to 2 with the DFlash 2 drafter. A
+batch whose rounds give fewer tokens a second than plain decode would
+switches to plain decode for a while, then tries again
 ([parking](internals/speculative-batching.md#parking-a-batch-that-speculates-slower)).
-At 2 to 4 requests, code decodes 18 to 36% faster than without
-speculation and prose up to 3% slower, the cost of the rounds that find
-out it loses.
+At 2 to 8 requests, code decodes 15 to 37% faster than without
+speculation, and prose about as fast or up to 9% faster.
 
 [`speculative_width_cap`](config.md#modelsspeculative_width_cap) sets the
 cap for one model, and `0` removes it. `gmlx serve --speculative-width-cap N`

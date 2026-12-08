@@ -38,6 +38,10 @@ row's own ring. It holds rows times block to 16, so blocks are 4 tokens
 up to 4 rows, 3 at 5 rows and 2 at 6 to 8. A row's draft is the one it
 would draft alone at the same block without the row cut, to the rounding
 of a wider matmul; alone, a row drafts its full block with the row cut.
+Its width cap is 2 rows: at 4 rows its batch decodes prose slower than
+plain decode, and at 8 rows every text measured. A
+[`speculative_width_cap`](../config.md#modelsspeculative_width_cap) up to
+8 widens it.
 
 New requests join between verify rounds, when the loop drains an injection
 queue. It checks the cap against the width the admission would reach,

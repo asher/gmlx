@@ -18,7 +18,8 @@ from gmlx.load.config_synth import synthesize_config
 from gmlx.models.qwen4_exp.model import ModelArgs, ensure_registered
 from gmlx.models.qwen4_exp.mtp import Qwen4ExpSpecLM
 from gmlx.spec.dflash_drafter import DFlash2Drafter, DFlashConfig
-from gmlx.spec.mtp_load import (_DFLASH2_BATCH_CAP, _QWEN4_MTP_BATCH_CAP,
+from gmlx.spec.mtp_load import (_QWEN4_MTP_BATCH_CAP,
+                                _stamp_dflash2_width_cap,
                                 _stamp_mtp_width_cap)
 from test_config_synth import _QWEN4EXP_SHAPES, _qwen4exp_meta
 
@@ -149,16 +150,25 @@ def test_rows_filter_keep_their_rings_and_a_batch_holds_the_row_budget(
     assert d._rows is None
 
 
-def test_the_qwen4_dflash2_drafter_stamps_its_batch_width():
+def _quiet(*a, **k):
+    pass
+
+
+def test_the_qwen4_dflash2_drafter_stamps_its_batch_width(monkeypatch):
     lm = _target()
     d = _drafter(lm)
-    assert _DFLASH2_BATCH_CAP["qwen4_exp"] == 8
-    _stamp_mtp_width_cap(d, "qwen4_exp", target=lm, hard_limit=8,
-                         measured_cap=8, log=lambda *a, **k: None)
-    assert (d.mtp_width_cap, d.mtp_width_limit) == (8, 8)
-    assert spec._mtp_width_cap(d, lm) == 8 and d.batch_park
-    _stamp_mtp_width_cap(d, "qwen4_exp", target=lm, hard_limit=1,
-                         log=lambda *a, **k: None)
+    monkeypatch.delenv("MLX_VLM_GGUF_SPEC_WIDTH_CAP", raising=False)
+    _stamp_dflash2_width_cap(d, "qwen4_exp", target=lm, log=_quiet)
+    assert (d.mtp_width_cap, d.mtp_width_limit) == (2, 8)
+    assert spec._mtp_width_cap(d, lm) == 2 and d.batch_park
+    # A model's speculative_width_cap widens it up to the drafter's 8 rows.
+    for raw, cap in (("4", 4), ("12", 8), ("0", 8)):
+        monkeypatch.setenv("MLX_VLM_GGUF_SPEC_WIDTH_CAP", raw)
+        _stamp_dflash2_width_cap(d, "qwen4_exp", target=lm, log=_quiet)
+        assert d.mtp_width_cap == cap, raw
+    monkeypatch.delenv("MLX_VLM_GGUF_SPEC_WIDTH_CAP")
+    # Another family's DFlash 2 drafter drafts one row.
+    _stamp_dflash2_width_cap(d, "qwen3_5_moe", target=lm, log=_quiet)
     assert (d.mtp_width_cap, d.mtp_width_limit) == (1, 1)
     assert not d.batch_park
     # The native head: the routed-expert cap of 1 gives way to the measured
@@ -255,6 +265,49 @@ def test_the_batched_loop_emits_each_rows_greedy_tokens(monkeypatch, oracle):
     for o in range(3):
         assert hist[o][:budget[o]] == refs[o], o
     assert max(seen_rows) == 3 and min(seen_rows) >= 1
+
+
+@pytest.mark.parametrize("rows", [2, 3])
+def test_a_qwen4_dflash2_batch_of_three_decodes_plain(monkeypatch, rows):
+    """At the loader's width cap a Qwen4 DFlash 2 batch of 2 speculates and
+    a batch of 3 decodes plain; each row emits its own greedy tokens."""
+    lm = _target()
+    d = _drafter(lm)
+    monkeypatch.delenv("MLX_VLM_GGUF_SPEC_WIDTH_CAP", raising=False)
+    _stamp_dflash2_width_cap(d, "qwen4_exp", target=lm, log=_quiet)
+    drafted = []
+    real = DFlash2Drafter._draft_rows
+
+    def draft_rows(self, *a, **k):
+        drafted.append(len(self._rows))
+        return real(self, *a, **k)
+
+    monkeypatch.setattr(DFlash2Drafter, "_draft_rows", draft_rows)
+    vocab = lm.model.args.vocab_size
+    rng = np.random.default_rng(5)
+    prompts = [rng.integers(1, vocab, n).tolist() for n in (11, 6, 8)][:rows]
+    n = 12
+    refs = [_alone(lm, p, n) for p in prompts]
+    singles, bonus = [], []
+    for p in prompts:
+        c = lm.make_cache()
+        bonus.append(int(mx.argmax(lm(mx.array([p]), cache=c).logits[0, -1]).item()))
+        singles.append(c)
+    cache = [layer[0].merge(list(layer)) for layer in zip(*singles)]
+    hist = [[t] for t in bonus]
+    gen = spec._owned_decode_rounds_batch(
+        SimpleNamespace(language_model=lm), d, lm, cache, hidden=None,
+        b=bonus, shared_kv=None, seed_tokens=None, emitted=[1] * rows,
+        max_tokens=n, sampler=None, draft_block_size=None)
+    for tokens, _ in gen:
+        for o, t in enumerate(tokens):
+            if t is not None:
+                hist[o].append(int(t))
+    assert hist == refs
+    if rows == 2:
+        assert drafted and set(drafted) == {2}
+    else:
+        assert drafted == []
 
 
 def test_the_live_ring_filters_to_its_row_or_to_none():

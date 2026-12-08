@@ -106,7 +106,7 @@ _MTP_WIDTH_LIMIT_BY_MODEL_TYPE = {
     # HyV4FlashMTPDrafter.make_cache raises on batched left_padding.
     "hy_v4_flash": 1,
     # The DFlash2 loader stamps hard_limit=1 for every target outside
-    # _DFLASH2_BATCH_CAP.
+    # _DFLASH2_BATCH_LIMIT.
     "ricursive": 1,
 }
 # The qwen4_exp native head batches up to 8 rows: its verify goes out in
@@ -1749,11 +1749,28 @@ _DFLASH2_ROW_FLOOR = {
 
 
 # DFlash 2 batch width by target family: the drafter keeps one ring a row
-# and drafts every row in one forward, B x block within _BATCH_ROWS. Other
-# families stay one row (hard limit 1).
-_DFLASH2_BATCH_CAP = {
+# and drafts every row in one forward, B x block within _BATCH_ROWS, up to
+# the limit. Other families stay one row (hard limit 1).
+_DFLASH2_BATCH_LIMIT = {
     "qwen4_exp": 8,
 }
+# The widest batch that speculates by default. Qwen4 Q4_K_S, summed tok/s
+# over plain: 2 streams code 1.37x, prose 1.00x; 4 streams code 1.19x,
+# prose 0.97x; 8 streams 0.97x to 1.00x. speculative_width_cap widens it
+# to the limit.
+_DFLASH2_BATCH_CAP = {
+    "qwen4_exp": 2,
+}
+
+
+def _stamp_dflash2_width_cap(drafter, family: str, *, target=None,
+                             log=loadlog.verbose_print):
+    """The DFlash 2 drafter's width cap and limit on a ``family`` target."""
+    limit = _DFLASH2_BATCH_LIMIT.get(family)
+    return _stamp_mtp_width_cap(
+        drafter, family, target=target, hard_limit=limit or 1,
+        measured_cap=_DFLASH2_BATCH_CAP.get(family) if limit else None,
+        log=log)
 
 
 def _dflash2_row_floor(model_type) -> float:
@@ -1840,10 +1857,7 @@ def _load_dflash2_drafter(
         + (f"; row floor {drafter.row_floor:g}" if drafter.row_floor else ""))
     _patch_draft_head_quantized(drafter, "lm_head")
     family = str(target_config_dict.get("model_type") or "dflash2")
-    batch_cap = _DFLASH2_BATCH_CAP.get(family)
-    _stamp_mtp_width_cap(
-        drafter, family, target=target, hard_limit=batch_cap or 1,
-        measured_cap=batch_cap, log=log)
+    _stamp_dflash2_width_cap(drafter, family, target=target, log=log)
     return drafter
 
 
