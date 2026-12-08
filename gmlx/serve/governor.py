@@ -361,10 +361,14 @@ _SHORTFALL_RETRY_S = 1.0
 def _admission_shortfall(gen, st: "_GovState", projected: float):
     """Bytes a join of ``projected`` is over the budget by yellow's own
     test: what the clock needs with the join charged, less the headroom
-    there is. Negative when the join fits. None without a reading."""
+    there is, a held table this worker asked for counted as room until its
+    drop. Negative when the join fits. None without a reading."""
     head, _ = _headroom_and_ws(_env_f("GMLX_GOV_MARGIN", 0.05))
     if head is None:
         return None
+    from gmlx.stream.table_hold import dropping
+
+    head += dropping(mine=True)
     rate, _ = _demand_bytes(gen, st)
     rate = min(rate, max(8.0 * st.obs_delta_ema, 64e6))
     ky = _env_f("GMLX_GOV_KY", 16.0)
@@ -423,12 +427,17 @@ def cover_admission_shortfall(gen, projected: float, slack: float) -> bool:
     from gmlx.stream.table_hold import (dropping, reclaim_held_tables,
                                         reclaimable_bytes)
 
-    # The headroom counts the tables held in memory as room: they are
-    # dropped before the prompt cache gives any. The ask does not wait, so
-    # the model's running rows go on; the join is judged again at a later
-    # tick, once the drop ran.
-    reclaim_held_tables(reclaimable_bytes(), wait=False)
-    if dropping():
+    # The headroom counts the tables held in memory as room, and those
+    # this worker asked for until they drop: they are dropped before the
+    # prompt cache gives any. The ask does not wait, so the model's
+    # running rows go on; a join that counts on the room of a drop this
+    # worker asked for is judged again at a later tick, once it ran. The
+    # room of a drop another load or cache asked for is theirs: the join
+    # neither counts on it nor waits for it.
+    held = reclaimable_bytes()
+    if held:
+        reclaim_held_tables(held, wait=False)
+    if dropping(mine=True):
         return False
     room = ((mgr.reclaimable_bytes() if mgr is not None else 0)
             + (spec.governor_bytes() if spec is not None else 0))
@@ -1259,7 +1268,11 @@ def _governor_tick(gen) -> None:
     # refill of an evicted cache makes the byte delta negative with
     # the pressure gone.
     if st.shed_measure_from is not None:
-        recovered = st.shed_measure_from - float(mx.get_active_memory())
+        # A table the shed asked for counts as recovered while its drop
+        # waits for its holder's next step boundary, as where the evict
+        # waited for the drop.
+        recovered = (st.shed_measure_from - float(mx.get_active_memory())
+                     + dropping(mine=True))
         _STATS["last_recovered_bytes"] = int(recovered)
         if recovered <= 0 and st.band == ORANGE and orange_now:
             st.orange_failed = True

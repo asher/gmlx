@@ -67,7 +67,8 @@ _RECORD_TOKENS = 4096
 class _Holder:
     __slots__ = ("ref", "key", "nbytes", "seq", "thread", "steps", "asked",
                  "done", "freed", "wake", "record", "records", "recorded",
-                 "prep", "early", "in_drop", "asked_at", "__weakref__")
+                 "prep", "early", "in_drop", "asked_at", "asker",
+                 "stream", "__weakref__")
 
     def __init__(self, model, nbytes: int, record=None, early=False):
         self.ref = weakref.ref(model)
@@ -78,9 +79,11 @@ class _Holder:
         self.thread = threading.get_ident()
         self.steps = False
         # Set by a reclaim: the worker drops the tables at its next
-        # boundary, and they are room no more. When (``dropping``).
+        # boundary, and they are room no more. When, and the thread that
+        # asked (``dropping``).
         self.asked = False
         self.asked_at = 0.0
+        self.asker = None
         # Set when the holder leaves; ``freed`` says whether its bytes
         # left memory (a drop that ran, or the model collected).
         self.done = threading.Event()
@@ -102,6 +105,9 @@ class _Holder:
         # Set while its worker drops the tables (``_drop``), which tells
         # the waiters itself once the bytes left memory.
         self.in_drop = False
+        # Its worker's default stream, read at its step boundaries: the
+        # drop waits for the steps on it (``_settle``).
+        self.stream = None
 
 
 _HOLDERS: dict[int, _Holder] = {}
@@ -433,6 +439,7 @@ def reclaim_held_tables(need: int, wait: bool = True,
                 continue
             h.asked = True
             h.asked_at = time.monotonic()
+            h.asker = me
             asked += h.nbytes
             picks.append(h)
     for h in picks:
@@ -462,18 +469,20 @@ def reclaim_held_tables(need: int, wait: bool = True,
     return freed
 
 
-def dropping(early: bool | None = None) -> int:
+def dropping(early: bool | None = None, mine: bool = False) -> int:
     """Bytes of held tables a reclaim asked for whose drop has not run
     yet: room no more, and still in memory until their worker's next step
     boundary. One whose worker has not reached it within ``_WAIT_S`` of
     the ask is not counted, as a reclaim that waited for it would have
-    stopped waiting. ``early`` as in ``reclaimable_bytes``."""
+    stopped waiting. ``early`` as in ``reclaimable_bytes``; ``mine``: only
+    those the calling thread asked for."""
     _reap()
     since = time.monotonic() - _WAIT_S
+    me = threading.get_ident()
     with _LOCK:
         return sum(h.nbytes for h in _HOLDERS.values()
                    if h.asked and h.steps and _of(h, early)
-                   and h.asked_at > since)
+                   and h.asked_at > since and (not mine or h.asker == me))
 
 
 def await_dropping(early: bool | None = None) -> int:
@@ -577,7 +586,7 @@ def _drop(h: _Holder) -> int:
         if prepared is not None:
             prepared.close()
     if dropped:
-        _settle()
+        _settle(h.stream)
         _log.warning("[tables] the tables held in memory, %.1f GB, are "
                      "read from the file: another load or cache needs the "
                      "room", dropped / 1e9)
@@ -597,26 +606,42 @@ def _drop(h: _Holder) -> int:
     return h.nbytes if dropped else 0
 
 
-def _settle() -> None:
+def _settle(stream=None) -> None:
     """On the worker, after its drop and before the waiter is told: wait
     for the steps the worker had on the GPU at its boundary (the next
     decode step a double-buffered loop submits ahead, a speculative
-    round's verify). They read the old map and keep it in MLX's active
+    round's verify). They read the old table and keep it in MLX's active
     memory until they are done; a waiter that measures the memory then
-    finds it gone. A plain decode steps on the worker's default stream, a
+    finds it gone. A plain decode steps on the worker's default stream
+    (``stream``, also when the drop runs in another stream's context), a
     speculative round on a stream of its own
-    (``gmlx.spec.helpers.generation_stream``)."""
+    (``gmlx.spec.helpers.generation_stream``). A table that is an array
+    of the file's bytes goes to MLX's cache when its last step ends, and
+    the cache gives it back here."""
     try:
         import mlx.core as mx
 
         mx.synchronize()
-        spec = sys.modules.get("gmlx.spec.helpers")
-        stream = getattr(spec, "generation_stream", None)
         if stream is not None:
             mx.synchronize(stream)
+        spec = sys.modules.get("gmlx.spec.helpers")
+        gen = getattr(spec, "generation_stream", None)
+        if gen is not None:
+            mx.synchronize(gen)
+        mx.clear_cache()
     except Exception:
         _log.debug("[tables] waiting for a dropped table's steps failed",
                    exc_info=True)
+
+
+def _default_stream():
+    """The calling thread's default stream, or None."""
+    try:
+        import mlx.core as mx
+
+        return mx.default_stream(mx.default_device())
+    except Exception:
+        return None
 
 
 def at_step_boundary(wake=None, idle: bool = False, waiting=None) -> None:
@@ -633,7 +658,9 @@ def at_step_boundary(wake=None, idle: bool = False, waiting=None) -> None:
     me = threading.get_ident()
     with _LOCK:
         mine = [h for h in _HOLDERS.values() if h.thread == me]
+    stream = _default_stream() if mine else None
     for h in mine:
+        h.stream = stream
         if not h.steps:
             # From here a reclaim can drop them.
             _log.info("[tables] the tables held in memory, %.1f GB, are "

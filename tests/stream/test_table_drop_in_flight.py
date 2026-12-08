@@ -256,3 +256,144 @@ def test_a_load_that_waits_for_the_drop_measures_the_table_gone(
         ticking.clear()
         go.set()
         t.join(30)
+
+
+
+def test_a_drop_in_a_speculative_round_waits_for_the_default_stream_step(
+        q4_gguf):
+    """The worker drops its table inline from inside a speculative round's
+    stream context, with the decode step it submitted on its default
+    stream still gathering from the held map. The drop returns once that
+    step left the GPU and the map's bytes left MLX's active memory."""
+    path, table = q4_gguf
+    assert capacity.decide_cap([(path, None)])
+    ts.allow_table_hold(path)
+    arrays = _load(path)
+    model = _Model(arrays)
+    del arrays
+    mx.eval(model.parameters())
+    held = ts.hold_gathered_tables(model, path)
+    assert held == table
+    launches, iters = _launches_for(STEP_S)
+    out: dict = {}
+
+    def worker():
+        th.hold(model, held, early=True)
+        th.at_step_boundary()
+        ids = mx.array(IDS, dtype=mx.int32)
+        ids = ids + _busy(launches, iters).astype(mx.int32)
+        rows = model.model.ple_embed(ids)
+        mx.async_eval(rows)
+        before = mx.get_active_memory()
+        with mx.stream(spec_helpers.generation_stream):
+            out["freed"] = th.reclaim_held_tables(held)
+        out["left"] = before - mx.get_active_memory()
+        mx.eval(rows)
+
+    t = threading.Thread(target=worker, daemon=True)
+    t.start()
+    t.join(60)
+    assert not t.is_alive()
+    assert out["freed"] == held
+    assert out["left"] >= 0.9 * held, (out["left"], held)
+
+
+# 128 MiB of F8_E4M3 rows: well above the noise of MLX's cache.
+HY_ROWS, HY_DIMS = 1 << 17, 1024
+
+
+@pytest.fixture
+def hy_gguf(tmp_path, monkeypatch):
+    """Hy4-flash's engram table as F8_E4M3 bytes, which a load that fits
+    holds in memory as an MLX array of them."""
+    from helpers import mint_type43_gguf
+
+    from gmlx.load.discovery import text_tensor_bytes
+
+    raw = np.random.default_rng(5).integers(0, 64, size=(HY_ROWS, HY_DIMS),
+                                            dtype=np.uint8)
+    path = str(tmp_path / "hy.gguf")
+    mint_type43_gguf(path, [("blk.0.ffn_up.weight", (1024,), "STQ1_0", None),
+                            (TABLE, (HY_DIMS, HY_ROWS), "F8_E4M3",
+                             raw.tobytes())], arch="hy_v4_flash")
+    monkeypatch.setenv("GMLX_TABLE_MAX_BUFFER", str(1 << 40))
+    monkeypatch.setattr(device, "stream_budget_bytes",
+                        lambda: text_tensor_bytes(path))
+    monkeypatch.setattr(th, "_WAIT_S", 20.0)
+    ts.allow_table_hold(path)
+    return path
+
+
+class _HyModel:
+    """Where hy_v4_flash keeps its engram table."""
+    model_type = "hy_v4_flash"
+
+    def __init__(self):
+        import types
+
+        from gmlx.models.deepseek_v41.model import EngramTable
+
+        self.model = types.SimpleNamespace(
+            engram_embed=EngramTable(HY_ROWS, HY_DIMS))
+
+
+def test_a_dropped_array_of_file_bytes_left_the_mlx_cache_for_its_waiter(
+        hy_gguf):
+    """Hy4-flash's engram table, an MLX array of the file's bytes, while
+    the decode step submitted before the boundary still gathers from it.
+    That step frees the array into MLX's cache when it ends; the waiter
+    goes on once the cache gave the bytes back."""
+    import gmlx.stream.table_pread as tpr
+
+    model = _HyModel()
+    table = model.model.engram_embed
+    launches, iters = _launches_for(STEP_S)
+    ready, go = threading.Event(), threading.Event()
+
+    def worker():
+        # The load holds the table on its worker, as a serve load does.
+        sources = tpr.load_table_sources([hy_gguf], "hy_v4_flash")
+        assert [s.in_ram for s in sources.values()] == [True]
+        tpr.install_deferred_tables(model, sources)
+        th.at_step_boundary()
+        ready.set()
+        go.wait(30)
+        ids = mx.array(IDS, dtype=mx.int32)
+        ids = ids + _busy(launches, iters).astype(mx.int32)
+        rows = table(ids % HY_ROWS)
+        mx.async_eval(rows)
+        th.at_step_boundary()
+        mx.eval(rows)
+
+    got: dict = {}
+
+    def waiter():
+        got["freed"] = th.reclaim_held_tables(1)
+        got["cache"] = mx.get_cache_memory()
+
+    t = threading.Thread(target=worker, daemon=True)
+    t.start()
+    w = threading.Thread(target=waiter, daemon=True)
+    try:
+        assert ready.wait(30)
+        (h,) = th._HOLDERS.values()
+        nbytes = h.nbytes
+        assert nbytes >= HY_ROWS * HY_DIMS
+        mx.clear_cache()
+        w.start()
+        until = time.monotonic() + 10
+        while not h.asked and time.monotonic() < until:
+            time.sleep(0.001)
+        assert h.asked
+        go.set()
+        w.join(60)
+        assert not w.is_alive()
+        assert got["freed"] == nbytes
+        assert got["cache"] < nbytes / 2, (got["cache"], nbytes)
+    finally:
+        go.set()
+        t.join(60)
+        w.join(60)
+        src = getattr(table, "_kq_table_source", None)
+        if src is not None:
+            src.close()

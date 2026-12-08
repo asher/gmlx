@@ -82,7 +82,7 @@ class ArchTables(NamedTuple):
     file_rows_cache_bytes: int = 0
     # A row read from the file still costs a step its wait on the read
     # (hy_v4_flash: 0.5 ms a decode token, a fifth of a prefill chunk;
-    # qwen4exp: 2 to 3% of a decode step or speculative round), so
+    # qwen4exp: 2 to 6% of a decode step or speculative round), so
     # the load holds the tables in memory whenever the whole of it fits
     # the budget, and reads them from the file only when it is over
     # (``tables_bring_under``), a stream flag or GMLX_STREAM_PLE=1 asks,

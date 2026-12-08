@@ -152,7 +152,9 @@ waiting for that drop, and waits for it only when the memory it measures
 is short with the table in it. A load that needs the table's memory waits
 for the model's current prefill chunk or decode step to finish. A request
 joining another model's batch that needs the table's memory waits the
-same way, while that batch's running requests go on. A load
+same way, while that batch's running requests go on. Another model's
+prompt cache that needs the table's memory waits the same way, and that
+model's running requests wait with it. A load
 beside Hy4-flash waits for the drop, and Hy4-flash keeps its table when
 the memory is enough once settled. A drop that fails leaves the
 table in memory, counted against `budget_gb`, and `serve` then unloads the

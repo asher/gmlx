@@ -246,16 +246,19 @@ def _fits_with_tables(projected: float, headroom: float, tables) -> bool:
     ``tables`` (a ``table_hold.Held`` read before it) as room. A join that
     fits only in their room asks for their drop without waiting, and
     waits for a later tick: the model's running rows go on decoding while
-    the holder's worker reaches its next step boundary."""
+    the holder's worker reaches its next step boundary. A drop this
+    worker asked for already gives its room first, and only the rest asks
+    for another table."""
     if projected > headroom:
         return False
-    from gmlx.stream.table_hold import reclaim_held_tables
+    from gmlx.stream.table_hold import dropping, reclaim_held_tables
 
     want = int(projected - (headroom - tables.nbytes))
     if want <= 0:
         return True
-    if tables.freed() < want:
-        reclaim_held_tables(want - tables.freed(), wait=False)
+    ask = want - tables.freed() - dropping(mine=True)
+    if ask > 0:
+        reclaim_held_tables(ask, wait=False)
     return tables.freed() >= want
 
 
