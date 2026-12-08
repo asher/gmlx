@@ -2209,6 +2209,138 @@ def test_a_drop_that_fails_partway_reports_the_bytes_that_left(monkeypatch):
     assert h.done.is_set() and not h.freed and th._HOLDERS == {}
 
 
+def test_a_drop_that_fails_partway_leaves_unfreed_only_what_stays(
+        monkeypatch):
+    # A caller that priced the table as room reads as still in memory the
+    # part the failed drop left there, not the part that went.
+    import gmlx.stream.table_stream as ts
+
+    held, part = int(10e9), int(4e9)
+
+    def drop(m, **k):
+        raise ts.DropError(part)
+
+    model, h = _own_holder(monkeypatch, held, drop,
+                           arrays=lambda: [_Bytes()])
+    tables = th.Held()
+    assert tables.nbytes == held and tables.unfreed() == 0
+    assert th.reclaim_held_tables(held) == 0
+    assert tables.unfreed() == held - part and tables.freed() == 0
+
+
+def test_a_load_s_drop_whose_release_raises_ends_its_watch(monkeypatch):
+    # The load's own drop tells the holder released, and that raises: the
+    # drop lets go of the table all the same, and no watch lists the
+    # holder for it from then on.
+    import gmlx.stream.table_stream as ts
+
+    held = int(10e9)
+    monkeypatch.setattr(th, "_LETTING_GO", [])
+    monkeypatch.setattr(ts, "drop_gathered_tables",
+                        lambda model, prepared=None: held)
+    monkeypatch.setattr(ts, "streamable_tables_for", lambda *a, **k: [])
+    model = type("Model", (), {})()
+    th.hold(model, held)
+    h = th._HOLDERS[id(model)]
+
+    def raises(m):
+        assert any(h is g for g in th._LETTING_GO)
+        raise RuntimeError("injected: the release raises")
+
+    monkeypatch.setattr(th, "released", raises)
+    with pytest.raises(RuntimeError, match="injected"):
+        tpr.drop_held_tables(model)
+    assert th._LETTING_GO == []
+    del th._HOLDERS[id(model)]
+    assert th.watch_drops() == []
+
+
+@pytest.mark.parametrize("leaving", [True, False])
+def test_a_shed_measured_while_a_table_leaves_fails_no_row(
+        request, monkeypatch, leaving):
+    # Another worker's drop is letting go of its 2 GB table, half of it out of memory, when the orange shed measures
+    # the memory and watches the drops. The other half leaves before the
+    # next tick, which reads the whole table back as that worker's drop:
+    # more than left the measure, so the shed's recovery is not measured
+    # and no row fails for it. A shed that measured before the drop
+    # marked the table gone reads its recovery whole, and fails no row
+    # either.
+    import gmlx.serve.governor as gov
+    import gmlx.serve.tick_guard as tg
+
+    box = request.getfixturevalue("rig")
+    monkeypatch.setenv("GMLX_GOV_MIN_DWELL_S", "0")
+    monkeypatch.setattr(th, "_LETTING_GO", [])
+    failed: list = []
+    monkeypatch.setattr(tg, "_row_failed_callbacks",
+                        [lambda uid, info: failed.append(uid)])
+    held, evicts = 2e9, 0.5e9
+    in_release, go, ready = (threading.Event(), threading.Event(),
+                             threading.Event())
+    hold_back = threading.Event()
+
+    def on_release():
+        box["active"] -= held / 2
+        in_release.set()
+        assert go.wait(10)
+        box["active"] -= held / 2
+
+    def drop(m, **k):
+        if not leaving:
+            # Not gone yet: the whole table is in the memory measured.
+            in_release.set()
+            assert hold_back.wait(10)
+        return int(held)
+
+    def evict(fraction):
+        box["active"] -= evicts
+        # Not dry: a dry evict fails over by itself.
+        return 50e9
+
+    gov._REG.clear()
+    gov.register_cache("pool", lambda: 50e9, evict)
+    gen = FakeGen(rows=2, rate=2e9, live=30e9)
+    st = gov._state(gen)
+    st.obs_delta_ema = 1e9
+    tg_st = tg._state(gen)
+    tg_st.ledger[0] = tg._Row([1] * 8, 64, {}, None, None)
+    tg_st.ledger[1] = tg._Row([1] * 4, 64, {}, None, None)
+    box["head"] = 44e9
+    out: dict = {}
+
+    def worker():
+        model, h = _own_holder(
+            monkeypatch, int(held), drop,
+            arrays=lambda: [_Bytes(on_release if leaving else None)])
+        out["h"] = h
+        ready.set()
+        th.reclaim_held_tables(int(held))
+        if not leaving:
+            box["active"] -= held
+
+    t = threading.Thread(target=worker, daemon=True)
+    t.start()
+    try:
+        assert ready.wait(5) and in_release.wait(5)
+        h = out["h"]
+        assert h.gone == leaving and not h.released
+        gov._governor_tick(gen)
+        assert st.band == gov.ORANGE and st.shed_measure_from is not None
+        assert any(h is w for w in st.shed_watch)
+        assert st.shed_watch.leaving == leaving
+        go.set()
+        hold_back.set()
+        t.join(5)
+        assert h.released and h.done.is_set()
+        gov._governor_tick(gen)
+        assert not st.orange_failed and failed == []
+        assert st.band == gov.ORANGE
+    finally:
+        go.set()
+        hold_back.set()
+        t.join(5)
+
+
 def test_a_drop_whose_arrays_cannot_be_told_reports_none_as_left(
         monkeypatch):
     # The walk of the model's tables failed, so the drop cannot tell
