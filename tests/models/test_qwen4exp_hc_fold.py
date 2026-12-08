@@ -285,6 +285,26 @@ def test_inputs_the_kernels_do_not_take_decline():
     assert not m.foldable()
 
 
+def test_a_plan_made_off_the_gpu_declines():
+    """With the CPU as the default device a plan declines, so a mixer whose
+    first fold runs there keeps the combine and kq's op."""
+    m = _mixer(512, 64)
+    form = hf.kq_form()
+    w = (m.norm.weight, m.down.weight, m.inject.weight, m.up.weight,
+         m.norm.eps)
+    assert hf.plan(*w, form=form) is not None
+    gpu = mx.default_device()
+    mx.set_default_device(mx.cpu)
+    try:
+        assert hf.plan(*w, form=form) is None
+        m.arm_fold(form)
+        assert not m.foldable()
+    finally:
+        mx.set_default_device(gpu)
+    m.arm_fold(form)
+    assert m.foldable()
+
+
 def test_a_repeat_call_replays_the_kernels_without_building_them(
         monkeypatch):
     m = _mixer(512, 64)
