@@ -3,8 +3,8 @@ the bits of the form that runs one threadgroup a head.
 
 The one-threadgroup form is built here from the template the spread form
 is cut from (``_gdn_decode_src``) and launched as the decode body launched
-it. Both forms run on the same inputs, the spread one several times on
-one set of counters, so a counter that drifted off 0 mod P would show.
+it. Both forms run on the same inputs, the spread one on the counters the
+decode body takes for a call.
 """
 
 from __future__ import annotations
@@ -90,20 +90,16 @@ def test_spread_decode_has_the_bits_of_one_threadgroup_a_head(
     assert P <= parts
     spread = (gp._gdn_split_decode_kernels[int(replay)] if split else
               gp._gdn_fused_decode_replay_kernel if replay else gp._gdn_fused_decode_kernel)
-    class Layer:
-        pass
-
-    cnt = gp._gdn_decode_counts(Layer(), B * hv)
     for seed in range(3):
         ins, cd = _inputs(B, hk, hv, D, replay, split, seed, dt)
         want = _run(_one_tg(replay, split), ins, B, hk, hv, D, cd, split, tiled, 1, SG, SG)
-        for _ in range(2):
-            got = _run(spread, ins, B, hk, hv, D, cd, split, tiled, P, S, SG, cnt)
-            mx.eval(got, want)
-            for g, w in zip(got, want, strict=True):
-                assert g.dtype == w.dtype and mx.array_equal(g, w).item()
-    used = cnt[:B * hv]
-    assert (used % P == 0).all().item() and int(used.sum().item()) == 6 * P * B * hv
+        cnt = gp._gdn_decode_counts(B * hv)
+        got = _run(spread, ins, B, hk, hv, D, cd, split, tiled, P, S, SG, cnt)
+        mx.eval(got, want)
+        for g, w in zip(got, want, strict=True):
+            assert g.dtype == w.dtype and mx.array_equal(g, w).item()
+        # Every threadgroup of a head counted once.
+        assert (cnt[:B * hv] == P).all().item()
 
 
 def test_launch_takes_eight_simdgroups_of_two_rows_at_128(monkeypatch):
@@ -117,14 +113,39 @@ def test_launch_takes_eight_simdgroups_of_two_rows_at_128(monkeypatch):
         gp.gdn_decode_parts.cache_clear()
 
 
-def test_counters_grow_without_a_copy():
-    class M:
-        pass
-
-    m = M()
-    a = gp._gdn_decode_counts(m, 32)
-    assert gp._gdn_decode_counts(m, 16) is a
-    b = gp._gdn_decode_counts(m, 64)
-    assert b is not a and b.size == 64 and not b.any().item()
+def test_each_call_takes_its_own_zeroed_counters():
+    a = gp._gdn_decode_counts(32)
+    b = gp._gdn_decode_counts(32)
+    assert a is not b and a.size == 32 and not (a.any() or b.any()).item()
     # metal_kernel binds an input of fewer than 8 values in constant memory.
-    assert gp._gdn_decode_counts(M(), 6).size == 8
+    assert gp._gdn_decode_counts(6).size == 8
+
+
+def test_calls_in_flight_together_count_apart():
+    """Decode calls in flight at once, as independent calls in one command
+    buffer or calls on the generation stream beside the default stream,
+    have the bits each has alone. A head's threadgroups count on the
+    call's counters: on an array two calls shared, the last threadgroup of
+    a head could be another call's and take the norm before its rows were
+    written."""
+    B, hk, hv, D = 1, 16, 32, 128
+    SG = gp.gdn_sg(B)
+    P, S = gp._gdn_decode_launch(D, SG)
+    assert P > 1
+    cases = [_inputs(B, hk, hv, D, False, False, seed, mx.bfloat16) for seed in range(8)]
+    mx.eval(cases)
+    want = [_run(_one_tg(False, False), ins, B, hk, hv, D, cd, False, 1, 1, SG, SG)
+            for ins, cd in cases]
+    mx.eval(want)
+    gen = mx.new_thread_local_stream(mx.gpu)
+    for trial in range(8):
+        got = []
+        for i, (ins, cd) in enumerate(cases):
+            on_gen = trial % 2 == 1 and i % 2 == 1
+            with mx.stream(gen if on_gen else mx.default_stream(mx.gpu)):
+                got.append(_run(gp._gdn_fused_decode_kernel, ins, B, hk, hv, D, cd,
+                                False, 1, P, S, SG, gp._gdn_decode_counts(B * hv)))
+        mx.eval(got)
+        for g2, w2 in zip(got, want, strict=True):
+            for g, w in zip(g2, w2, strict=True):
+                assert mx.array_equal(g, w).item()

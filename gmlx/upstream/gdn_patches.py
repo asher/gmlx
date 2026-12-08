@@ -507,9 +507,8 @@ def _gdn_decode_src(replay: bool, split: bool) -> str:
 # taking Dv / (P * SG) state rows, the row's float ops those of the form
 # above. A head's rows meet only in the gated output norm, so every
 # threadgroup writes its rows' outputs (o_raw), and the last threadgroup of
-# the head to finish takes the norm: a device counter a (row, head), added
-# to once by every threadgroup and read mod P, so it is never reset (P is a
-# power of two, which divides the counter's wrap). The norm adds the
+# the head to finish takes the norm: a device counter a (row, head), zeroed
+# for the call and added to once by every threadgroup. The norm adds the
 # squares in the one-threadgroup form's order: NG groups of GS rows, a
 # group's squares in turn, then the groups in turn. Outputs, states and
 # windows are that form's bits.
@@ -521,7 +520,7 @@ _GDN_SPREAD_NORM = r"""
         atomic_thread_fence(mem_flags::mem_device, memory_order_seq_cst, thread_scope_device);
         uint old = atomic_fetch_add_explicit(
             ((device atomic_uint*)cnt) + n, 1u, memory_order_relaxed);
-        last_sh = (old % (uint)P) == (uint)(P - 1) ? 1u : 0u;
+        last_sh = old == (uint)(P - 1) ? 1u : 0u;
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
     if (last_sh == 0u) return;
@@ -643,17 +642,14 @@ def _gdn_decode_launch(Dv: int, SG: int) -> tuple[int, int]:
     return 1, SG
 
 
-def _gdn_decode_counts(gdn, n: int) -> mx.array:
-    """The layer's decode counters (uint32, at least ``n``), kept on it.
-    Each call adds P to every slot it uses, so a slot is 0 mod P between
-    calls and a larger array needs no copy. At least 8: metal_kernel binds
-    a smaller input in constant memory, which the kernel cannot write."""
-    c = gdn.__dict__.get("_gdn_decode_cnt")
-    if c is None or c.size < n:
-        c = mx.zeros((max(n, 8),), dtype=mx.uint32)
-        mx.eval(c)
-        gdn.__dict__["_gdn_decode_cnt"] = c
-    return c
+def _gdn_decode_counts(n: int) -> mx.array:
+    """Zeroed decode counters (uint32, at least ``n``) for one call. A
+    head's threadgroups count in its slot and the last one takes the norm,
+    so calls in flight at once (independent calls in one command buffer,
+    or two streams) must not share an array: each call has its own. At
+    least 8: metal_kernel binds a smaller input in constant memory, which
+    the kernel cannot write."""
+    return mx.zeros((max(n, 8),), dtype=mx.uint32)
 
 _FUSED_DECODE_PATCH = ClassPatch()
 
@@ -833,7 +829,7 @@ def _gdn_fused_decode_body(self, inputs, cache, *, vlm_cache_advance=False,
             z,
             self.norm.weight,
             *replay,
-            _gdn_decode_counts(self, B * Hv),
+            _gdn_decode_counts(B * Hv),
         ],
         template=[
             ("InT", in_dt),
