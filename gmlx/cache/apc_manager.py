@@ -240,20 +240,34 @@ class GmlxAPCManager(_apc.APCManager):
         prompt_step clears the MLX cache after every chunk, so only this
         call's own eviction or cache clear drops the cached free-RAM
         reading."""
-        from gmlx.stream.table_hold import Held, reclaim_held_tables
+        from gmlx.stream.table_hold import (Held, await_dropping, dropping,
+                                            reclaim_held_tables)
 
         tables = Held()
-        held = tables.nbytes
-        if held and self._memory_headroom() - held < (
-                self.memory_reserve_bytes + self._prefill_reserve_bytes
-                + allocation_bytes):
+        pending = dropping()
+        room = tables.nbytes + pending
+        if room:
+            required = self.memory_reserve_bytes + (
+                self._prefill_reserve_bytes + allocation_bytes
+                if retain_bytes
+                else max(self._prefill_reserve_bytes, allocation_bytes))
+            short = required - (self._memory_headroom() - tables.nbytes)
             # The headroom counts the tables held in memory as room: they
-            # are asked for before the prompt cache gives any. The ask does
-            # not wait, so the worker's running rows go on: a table asked
-            # for and not dropped yet is room no more, and one dropped on
-            # this worker or since the read is freed.
-            if reclaim_held_tables(held, wait=False) or tables.freed():
-                _invalidate_free_ram()
+            # are asked for before the prompt cache gives any. A table asked
+            # for is room no more, and holds its memory until its worker's
+            # next step boundary. A need the drops cover waits for that
+            # boundary, at most _WAIT_S, so the cache evicts no more than
+            # with the tables read from the file; a greater need evicts at
+            # once. A drop asked for already gives its room first, and
+            # only the rest asks for another table. On the holder's own
+            # worker the drop runs here.
+            wait = 0 < short <= room
+            if short > 0:
+                freed = reclaim_held_tables(short - pending, wait=wait)
+                if wait and pending:
+                    freed += await_dropping()
+                if freed or tables.freed():
+                    _invalidate_free_ram()
         self._gmlx_making_room, self._gmlx_headroom_mark = True, None
         try:
             return super()._make_room(allocation_bytes,

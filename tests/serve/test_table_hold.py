@@ -124,6 +124,25 @@ class _Stepper:
         th.released(self.model)
 
 
+class _Paced(_Stepper):
+    """A ``_Stepper`` beside others: each drop frees its own ``nbytes``
+    into ``free["b"]``, the memory the headroom reads."""
+
+    def __init__(self, monkeypatch, nbytes, free, early=False):
+        sizes = getattr(tpr.drop_held_tables, "sizes", {})
+
+        def drop(model, prepared=None):
+            n = sizes[id(model)]
+            free["b"] += n
+            th.released(model)
+            return n
+
+        drop.sizes = sizes
+        super().__init__(monkeypatch, nbytes, early=early)
+        sizes[id(self.model)] = nbytes
+        monkeypatch.setattr(tpr, "drop_held_tables", drop)
+
+
 def _quick(call, *args):
     """``call(*args)`` and the seconds it took."""
     t0 = time.monotonic()
@@ -591,32 +610,131 @@ def test_the_governor_asks_for_a_held_table_and_evicts_the_caches_as_main(
         q4.stop()
 
 
-def test_the_prompt_cache_asks_for_the_held_table_and_does_not_wait(
-        monkeypatch):
-    # 10 GB free beside a 63 GB table another model's worker holds: 5 GB
-    # of room leaves the table. 20 GB asks for it without waiting, so the
-    # worker's running rows go on, and the stock make_room reads the
-    # table as room no more; the holder's next step drops it.
+def _beside_a_held_table(monkeypatch):
+    """A prompt cache with 10 GB free beside a 63 GB table another model's
+    worker holds, and what the stock make_room reads: the room asked for
+    and the headroom."""
     from gmlx._vendor.mlx_vlm import apc
     from gmlx.cache.apc_manager import GmlxAPCManager
 
     monkeypatch.setattr(th, "_WAIT_S", 3.0)
-    seen = []
-    monkeypatch.setattr(apc.APCManager, "_make_room",
-                        lambda self, n, retain_bytes=0: seen.append(
-                            (n, th.reclaimable_bytes())) or True)
+    free = {"now": 10 * GB}
+    seen: list = []
     mgr = object.__new__(GmlxAPCManager)
     mgr.memory_reserve_bytes = 0
     monkeypatch.setattr(mgr, "_memory_headroom", lambda: int(
-        10 * GB + th.reclaimable_bytes()))
-    q4 = _Stepper(monkeypatch, TABLE)
+        free["now"] + th.reclaimable_bytes()))
+    monkeypatch.setattr(apc.APCManager, "_make_room",
+                        lambda self, n, retain_bytes=0: seen.append(
+                            (n, mgr._memory_headroom())) or True)
+    q4 = _Stepper(monkeypatch, TABLE, on_drop=lambda: free.__setitem__(
+        "now", 10 * GB + TABLE))
+    return mgr, q4, seen
+
+
+def test_the_prompt_cache_waits_for_the_held_table_s_drop_that_covers_it(
+        monkeypatch):
+    # 5 GB of room leaves the table. 20 GB is 10 GB short without it:
+    # the call asks for the drop and waits for the holder's next step,
+    # then the stock make_room reads the room the drop freed.
+    mgr, q4, seen = _beside_a_held_table(monkeypatch)
     try:
         assert mgr._make_room(5 * GB)
         assert not q4.holder.asked
-        made, took = _quick(mgr._make_room, 20 * GB)
+        out: list = []
+        t = threading.Thread(target=lambda: out.append(
+            mgr._make_room(20 * GB)), daemon=True)
+        t.start()
+        t.join(0.3)
+        assert t.is_alive() and q4.holder.asked and q4.drops == []
+        q4.step()
+        t.join(5)
+        assert out == [True] and len(q4.drops) == 1
+        assert seen == [(5 * GB, 10 * GB + TABLE), (20 * GB, 10 * GB + TABLE)]
+    finally:
+        q4.stop()
+
+
+def test_the_prompt_cache_waits_for_a_drop_another_reclaim_asked_for(
+        monkeypatch):
+    # The governor asked for the drop and did not wait. 20 GB is 10 GB
+    # short beside the table still in memory: the call waits for the
+    # holder's next step, then reads the free RAM again, which the drop
+    # raised, as the stock make_room reads it with the table read from
+    # the file.
+    import gmlx.cache.apc_manager as am
+
+    mgr, q4, seen = _beside_a_held_table(monkeypatch)
+    ram = {"read": 10 * GB}
+    monkeypatch.setattr(mgr, "_memory_headroom", lambda: int(
+        ram["read"] + th.reclaimable_bytes()))
+    monkeypatch.setattr(am, "_invalidate_free_ram", lambda: ram.__setitem__(
+        "read", 10 * GB + TABLE * bool(q4.drops)))
+    try:
+        assert th.reclaim_held_tables(TABLE, wait=False) == 0
+        out: list = []
+        t = threading.Thread(target=lambda: out.append(
+            mgr._make_room(20 * GB)), daemon=True)
+        t.start()
+        t.join(0.3)
+        assert t.is_alive() and q4.drops == []
+        q4.step()
+        t.join(5)
+        assert out == [True] and seen == [(20 * GB, 10 * GB + TABLE)]
+    finally:
+        q4.stop()
+
+
+def test_the_prompt_cache_waits_on_an_asked_drop_and_asks_no_other_table(
+        monkeypatch):
+    # 10 GB free beside two other workers' tables: Qwen4's 14 GB, which
+    # another reclaim asked for and its worker has not dropped yet, and
+    # Hy4-flash's 63 GB. 20 GB is 10 GB short without them, and Qwen4's
+    # drop covers it: the call waits for Qwen4's step and asks for no
+    # other table. Hy4-flash keeps its table, as on main.
+    from gmlx._vendor.mlx_vlm import apc
+    from gmlx.cache.apc_manager import GmlxAPCManager
+
+    monkeypatch.setattr(th, "_WAIT_S", 3.0)
+    free = {"b": 10 * GB}
+    seen: list = []
+    mgr = object.__new__(GmlxAPCManager)
+    mgr.memory_reserve_bytes = 0
+    monkeypatch.setattr(mgr, "_memory_headroom", lambda: int(
+        free["b"] + th.reclaimable_bytes()))
+    monkeypatch.setattr(apc.APCManager, "_make_room",
+                        lambda self, n, retain_bytes=0: seen.append(
+                            (n, mgr._memory_headroom())) or True)
+    hy = _Paced(monkeypatch, 63 * GB, free)
+    q4 = _Paced(monkeypatch, 14 * GB, free, early=True)
+    try:
+        assert th.reclaim_held_tables(14 * GB, wait=False, early=True) == 0
+        out: list = []
+        t = threading.Thread(target=lambda: out.append(
+            mgr._make_room(20 * GB)), daemon=True)
+        t.start()
+        t.join(0.3)
+        assert t.is_alive() and not hy.holder.asked
+        q4.step()
+        t.join(5)
+        assert out == [True] and not hy.holder.asked
+        assert seen == [(20 * GB, 24 * GB + 63 * GB)]
+    finally:
+        q4.stop()
+        hy.stop()
+
+
+def test_the_prompt_cache_short_past_the_held_table_asks_and_does_not_wait(
+        monkeypatch):
+    # 80 GB is 70 GB short without the table, more than its drop frees:
+    # the call asks for the drop and the stock make_room reads the room
+    # at once, the table room no more; the holder's next step drops it.
+    mgr, q4, seen = _beside_a_held_table(monkeypatch)
+    try:
+        made, took = _quick(mgr._make_room, 80 * GB)
         assert made and took < 1.0
         assert q4.holder.asked and q4.drops == []
-        assert seen == [(5 * GB, TABLE), (20 * GB, 0)]
+        assert seen == [(80 * GB, 10 * GB)]
         q4.step()
         assert len(q4.drops) == 1
     finally:
