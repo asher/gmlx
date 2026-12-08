@@ -116,6 +116,25 @@ def test_a_width_without_a_plain_step_probes_one():
     assert spec._plain_step_ms((id(lm), 3)) == pytest.approx(9.0)
 
 
+def test_a_targets_plain_steps_go_with_it():
+    """A model loaded later, at the id of one gone, starts with no plain
+    step: a target's steps are dropped when it is collected."""
+    import gc
+
+    class LM:
+        pass
+
+    lm = LM()
+    key = id(lm)
+    p = _BatchPark(lm)
+    p.plain_round(2, 10.0)
+    assert spec._plain_step_ms((key, 2)) == pytest.approx(10.0)
+    del p, lm
+    gc.collect()
+    assert not any(k[0] == key for k in spec._PLAIN_STEP_MS)
+    assert key not in spec._PLAIN_OWNERS
+
+
 def test_a_drafter_without_a_measured_width_never_parks():
     lm = _VerifyEchoLM()
     spec._PLAIN_STEP_MS[(id(lm), 2)] = [1e-6]

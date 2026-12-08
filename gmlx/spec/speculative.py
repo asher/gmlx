@@ -31,6 +31,7 @@ import statistics
 import sys
 import threading
 import time
+import weakref
 from typing import Any, ParamSpec
 from collections.abc import Callable, Iterator
 
@@ -4271,9 +4272,30 @@ _PARK_RING = max(0, env_int("GMLX_SPEC_PARK_RING", 128))
 # Plain step ms by (target id, width) for the process: a width's plain step
 # does not depend on the text, so one batch's measure serves the next. The
 # median of the last _PLAIN_KEEP steps: the step a batch ends on holds its
-# rows' retirement.
+# rows' retirement. A target's steps go with it (_plain_key), so a model
+# loaded later at the same id starts with none.
 _PLAIN_STEP_MS: dict = {}
 _PLAIN_KEEP = 15
+_PLAIN_OWNERS: dict = {}
+
+
+def _plain_key(lm) -> int:
+    """``id(lm)``, the key of its steps in _PLAIN_STEP_MS, which are
+    dropped when ``lm`` is collected."""
+    key = id(lm)
+    if key not in _PLAIN_OWNERS:
+        try:
+            _PLAIN_OWNERS[key] = weakref.ref(
+                lm, functools.partial(_plain_target_gone, key))
+        except TypeError:
+            pass  # not weakly referenced: a stand-in object
+    return key
+
+
+def _plain_target_gone(key, _ref=None) -> None:
+    _PLAIN_OWNERS.pop(key, None)
+    for k in [k for k in _PLAIN_STEP_MS if k[0] == key]:
+        del _PLAIN_STEP_MS[k]
 
 
 def _window_rate(rounds) -> float:
@@ -4305,7 +4327,7 @@ class _BatchPark:
     so it holds the host's whole round."""
 
     def __init__(self, lm):
-        self.key = id(lm)
+        self.key = _plain_key(lm)
         self.width = 0
         self.rounds: list = []
         self.left = 0
