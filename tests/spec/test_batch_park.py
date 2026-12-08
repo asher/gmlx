@@ -949,14 +949,29 @@ class _FastPlainClocked(_BatchPark):
         return super().plain_round(width, 1.0, 0.0)
 
 
+class _Clock:
+    """The loop's clock, read as time.perf_counter: each read takes 0.1
+    ms, so a round's own time is a fixed count of reads, under 5 ms."""
+
+    def __init__(self):
+        self.now = 0.0
+
+    def perf_counter(self):
+        self.now += 1e-4
+        return self.now
+
+
 class _BusyModel:
-    """A host whose drain before each round does 10 ms of work (a queued
-    prompt's prefill chunk), none of it at a yield."""
+    """A host whose drain before each round does 10 ms of work on the
+    loop's clock (a queued prompt's prefill chunk), none of it at a
+    yield."""
+
+    def __init__(self, clock):
+        self.clock = clock
 
     @property
     def _generator_injections(self):
-        import time
-        time.sleep(0.01)
+        self.clock.now += 0.01
         return None
 
 
@@ -965,7 +980,9 @@ def test_host_work_before_a_round_sets_no_verdict_in_the_loop(monkeypatch):
     steps of their own. The host works 10 ms before each round, between
     the last round's end and this one's start, against a plain step of 1
     ms: the window parks the batch, but that work is not the round's, and
-    no verdict is set."""
+    no verdict is set. Time is the patched clock's, not the wall's."""
+    clock = _Clock()
+    monkeypatch.setattr(spec, "time", clock)
     monkeypatch.setattr(spec, "_BatchPark", _FastPlainClocked)
     lm = _VerifyEchoLM()
     spec._PLAIN_STEP_MS[(spec._plain_key(lm), 2)] = [1.0]
@@ -974,7 +991,7 @@ def test_host_work_before_a_round_sets_no_verdict_in_the_loop(monkeypatch):
     lines = []
     monkeypatch.setattr(spec, "_round_log_note",
                         lambda msg: lines.append(msg))
-    _drive_armless(d, B=2, max_tokens=40, lm=lm, model=_BusyModel())
+    _drive_armless(d, B=2, max_tokens=40, lm=lm, model=_BusyModel(clock))
     assert len(lm.plain_widths) >= spec._PARK_PROBE
     # A first verdict would have run out by the batch's end: read the log.
     assert not [m for m in lines if m.startswith("park never")]
