@@ -1243,7 +1243,8 @@ class GatedDeltaNet(nn.Module):
 
             rec: list = []
             out = _gp._gdn_fused_verify_body(self, inputs, mask, cache, rec,
-                                             v2=self._verify_v2)
+                                             v2=self._verify_v2,
+                                             stream_dtype=stream_dtype)
             entry = {
                 "kind": "gdn", "layer": self, "cache": cache, "pre": pre,
                 "inputs": inputs, "mask": mask, "conv_input": rec[-1][9],
@@ -2056,13 +2057,18 @@ _kv_gather_kernel = None
 _kv_gather_sel_kernel = None
 
 
-def _kv_narrows(dtype, *arrays) -> bool:
-    """Whether reading ``arrays`` in ``dtype`` narrows them. The gather
-    kernels copy by plain assignment, which Metal does not compile from
-    float to a 16-bit type: a float32 base (a first write of 8 rows or
-    fewer, which run float32 off the hc residual) read by a 16-bit query
-    takes the op path, which casts."""
-    return dtype is not None and any(dtype.size < a.dtype.size for a in arrays)
+def _kv_copy_fails(dtype, *arrays) -> bool:
+    """Whether the gather kernels' copy of ``arrays`` into ``dtype`` fails
+    to compile. They copy by plain assignment, which Metal makes into the
+    same type, into float from either 16-bit type and into half from
+    float, and no other way: a float32 base (a first write of 8 rows or
+    fewer, which run float32 off the hc residual) read by a bf16 query, or
+    a read across the two 16-bit types, takes the op path, which casts."""
+    if dtype is None or dtype == mx.float32:
+        return False
+    return any(a.dtype != dtype
+               and not (dtype == mx.float16 and a.dtype == mx.float32)
+               for a in arrays)
 
 
 def _kv_gather_sel():
@@ -2484,7 +2490,7 @@ class QSAKVCache(KVCache):
         kern = _kv_gather()
         if (kern is not None and D % 16 == 0 and vb.shape == kb.shape
                 and kt.dtype == kb.dtype and vt.dtype == vb.dtype
-                and not _kv_narrows(dtype, kb, vb)):
+                and not _kv_copy_fails(dtype, kb, vb)):
             total = B * H * n * (D // 16)
             ko, vo = kern(
                 inputs=[kb, kt, vb, vt, rows,
@@ -2517,7 +2523,7 @@ class QSAKVCache(KVCache):
         kern = _kv_gather_sel()
         if (kern is None or kt is None or kb.shape[3] % 16
                 or vb.shape != kb.shape or kt.dtype != kb.dtype
-                or vt.dtype != vb.dtype or _kv_narrows(dtype, kb, vb)):
+                or vt.dtype != vb.dtype or _kv_copy_fails(dtype, kb, vb)):
             return None
         B, H, _, D = kb.shape
         L, r = tail.shape

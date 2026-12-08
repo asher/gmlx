@@ -794,12 +794,14 @@ class Qwen4ExpMTPDrafter(QwenMTPDrafter):
         return rows, mx.concatenate(toks), mx.concatenate(hids), conf
 
     def _seed_hidden_in(self, hidden: mx.array) -> mx.array:
-        """A seed's hidden in the 16-bit dtype of the target's rows. A
-        prompt seeds the head off its prefill's bf16 rows; a park re-arm
-        seeds it off the float32 rows plain decode steps captured, and the
-        head's KV would keep float32 from then on, where a batched accept
-        past 8 rows runs bf16 streams and its attention widens them to
-        float32 again. With narrow rows off the head keeps float32."""
+        """A batch row's seed hidden in the 16-bit dtype of the target's
+        rows. A prompt seeds the head off its prefill's bf16 rows; a park
+        re-arm, or a parked row's context, seeds it off the float32 rows
+        plain decode steps captured, and the row's head KV would keep
+        float32 from then on, where a batched accept past 8 rows runs bf16
+        streams and the row widens the batch's attention to float32 again.
+        One row alone keeps the dtype it was captured in. With narrow rows
+        off the head keeps float32."""
         if (hidden.dtype != mx.float32
                 or not getattr(self.layers[0], "_rows_narrow", False)):
             return hidden
@@ -811,10 +813,10 @@ class Qwen4ExpMTPDrafter(QwenMTPDrafter):
                                    greedy=False) -> None:
         """One row as the base seeds it; a batch row by row, each on its own
         cache, joined into the live batch cache."""
-        hidden = self._seed_hidden_in(hidden)
         if int(hidden.shape[0]) == 1:
             return super().prefill_from_target_hidden(
                 input_ids, hidden, bonus_token, sampler, token_dtype, greedy)
+        hidden = self._seed_hidden_in(hidden)
         rows, tok, hid, conf = self._seed_rows(
             input_ids, hidden, bonus_token, sampler, token_dtype, greedy)
         self._cache = [q4.BatchQSAKVCache(rows)]
@@ -849,6 +851,19 @@ class Qwen4ExpMTPDrafter(QwenMTPDrafter):
         super().filter_batch(keep)
         if self._seed_conf is not None:
             self._seed_conf = self._seed_conf[keep]
+
+    def row_context_open(self, input_ids, hidden, bonus_token, kv=None,
+                         token_dtype=mx.int32) -> dict:
+        """The base's, off the hidden a batch row seeds from
+        (_seed_hidden_in): the context joins the live batch."""
+        return super().row_context_open(input_ids, self._seed_hidden_in(hidden),
+                                        bonus_token, kv, token_dtype)
+
+    def row_context_ingest(self, ctx: dict, verify_hidden, new_tokens,
+                           accepted) -> None:
+        """The base's, off the hidden a batch row seeds from."""
+        super().row_context_ingest(ctx, self._seed_hidden_in(verify_hidden),
+                                   new_tokens, accepted)
 
     def row_context_extend(self, ctx: dict, sampler, token_dtype=mx.int32,
                            greedy: bool = False) -> None:

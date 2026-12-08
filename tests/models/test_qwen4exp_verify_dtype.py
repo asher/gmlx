@@ -12,8 +12,10 @@ A prompt of 8 tokens or fewer prefills float32 too, and its QSA keys keep
 that dtype. A verify reads them in its 16-bit query's dtype.
 
 The MTP head: a parked batch re-arms it off the float32 rows its plain
-decode steps captured. Its KV takes the 16-bit dtype a prompt seed leaves,
-so its batched accept past 8 rows keeps bf16 streams too.
+decode steps captured, and a parked row's context opens and ingests off
+them. A batch row's head KV takes the 16-bit dtype a prompt seed leaves,
+so its batched accept past 8 rows keeps bf16 streams too. One row alone
+keeps the dtype it was captured in.
 
 The hc prefill kernels and the fused GDN verify are Metal only."""
 
@@ -98,16 +100,28 @@ def test_a_wide_verify_reads_the_float32_keys_of_a_short_prompt(lm):
         lm.rollback_speculative_cache(cache, sink, 2, 3)
 
 
-def test_a_rearmed_head_accepts_a_wide_verify_in_bf16(lm):
-    class _Wrap(nn.Module):
-        def __init__(self, inner):
-            super().__init__()
-            self.language_model = inner
+def _dtypes(cache):
+    """The key dtype of each row of a head KV."""
+    rows = getattr(cache, "rows", None)
+    return [r._kb.dtype for r in rows] if rows is not None else [cache._kb.dtype]
 
+
+class _Wrap(nn.Module):
+    def __init__(self, inner):
+        super().__init__()
+        self.language_model = inner
+
+
+def _head(lm):
     head = Qwen4ExpMTPDrafter(Qwen4ExpMTPConfig(text=lm.args, block_size=3))
     _bf16(head, head.layers, 3)
     head.prepare_runtime()
     head.reset(_Wrap(lm))
+    return head
+
+
+def test_a_rearmed_head_accepts_a_wide_verify_in_bf16(lm):
+    head = _head(lm)
     V = lm.args.vocab_size
     cache = _decoded_batch(lm, (40, 33, 28, 36))
     # The park ring: the hiddens of plain decode steps, float32.
@@ -134,3 +148,51 @@ def test_a_rearmed_head_accepts_a_wide_verify_in_bf16(lm):
                                  for r in range(4)], None, greedy=True)
     mx.eval(head._seed_hidden)
     assert head._seed_hidden.dtype == mx.bfloat16
+
+
+@pytest.mark.parametrize("n", [5, 8, 12])
+def test_a_one_row_seed_keeps_its_captured_dtype(lm, n):
+    """A prompt of 8 tokens or fewer prefills float32: one row alone seeds
+    the head off it in float32, as it seeded before the batch cast."""
+    head = _head(lm)
+    mx.random.seed(7)
+    prompt = mx.random.randint(3, lm.args.vocab_size, (1, n))
+    cache = lm.make_cache()
+    out = lm(prompt, cache=cache, return_hidden=True)
+    h = out.hidden_states[-1]
+    bonus = mx.argmax(out.logits[:, -1], axis=-1).astype(mx.int32)
+    head.prefill_from_target_hidden(prompt, h, bonus, None, greedy=True)
+    mx.eval(head._seed_hidden)
+    assert h.dtype == (mx.float32 if n <= 8 else mx.bfloat16)
+    assert _dtypes(head._cache[0]) == [h.dtype]
+    assert head._seed_hidden.dtype == h.dtype
+
+
+def test_parked_rows_join_the_batch_in_bf16(lm):
+    """A mixed re-arm: a capture round of 4 rows, two seeded live and two
+    parked on contexts of their own, one opened off the capture and one
+    empty, which a plain round's hidden then writes first. Both join the
+    live batch. A one-row head forward runs float32 streams, so the seeds
+    stay float32 as the live rows' do; the KV takes the batch's dtype."""
+    head = _head(lm)
+    V = lm.args.vocab_size
+    cache = _decoded_batch(lm, (40, 33, 28, 36))
+    b = mx.random.randint(3, V, (4, 1)).astype(mx.int32)
+    hid = lm(b, cache=cache, return_hidden=True).hidden_states[-1]
+    assert hid.dtype == mx.float32
+    nb = mx.random.randint(3, V, (4,)).astype(mx.int32)
+    head.prefill_from_target_hidden(b[:2], hid[:2], nb[:2], None, greedy=True)
+    opened = head.row_context_open(b[2:3], hid[2:3], nb[2:3])
+    empty = head.row_context_open(b[3:4], hid[3:4, :0], nb[3:4])
+    assert empty["h"] is None
+
+    t = mx.random.randint(3, V, (4, 1))
+    step = lm(t, cache=cache, return_hidden=True).hidden_states[-1]
+    assert step.dtype == mx.float32
+    for r, ctx in ((2, opened), (3, empty)):
+        head.row_context_ingest(ctx, step[r:r + 1], [int(t[r, 0])], 0)
+        mx.eval(ctx["h"])
+        assert _dtypes(ctx["kv"][0]) == [mx.bfloat16]
+    for ctx in (opened, empty):
+        head.row_context_extend(ctx, None, greedy=True)
+    assert _dtypes(head._cache[0]) == [mx.bfloat16] * 4

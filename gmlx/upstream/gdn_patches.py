@@ -2226,8 +2226,27 @@ def _gdn_fused_verify_call(
     return _gdn_fused_verify_body(self, inputs, mask, cache, gdn_sink)
 
 
+def _verify_conv_state(state, inputs, qkv, stream_dtype=None):
+    """The conv state a fused verify concatenates with its ``qkv`` rows.
+    A wide verify runs 16-bit streams (bf16 past 8 rows) on a state the
+    narrow float32 calls before it left float32; concatenated, it would
+    run the conv, the output and the streams after it float32, where the
+    hc prefill kernels decline, so the state takes the rows' dtype, as
+    the plain call's does (_conv_state_in). The dtype is the streams'
+    (``stream_dtype``, where the hc mixer narrowed ``inputs`` from
+    float32 streams) or the inputs', as the plain call decides it. A
+    float32 call keeps the state the concatenation promotes: its k-quant
+    rows are bf16 off float32 inputs, and a cast to them would round a
+    wider state."""
+    dt = stream_dtype or inputs.dtype
+    if (dt in (mx.bfloat16, mx.float16) and qkv.dtype == dt
+            and state.dtype.size > dt.size):
+        return state.astype(dt)
+    return state
+
+
 def _gdn_fused_verify_body(self, inputs, mask, cache, gdn_sink, *, records=False,
-                           v2=False):
+                           v2=False, stream_dtype=None):
     """Fused multi-position verify forward, shared by the class patch
     (stock fallback loads) and the owned GatedDeltaNet class. Callers
     guarantee the route conditions: sink set, S>1, kernel available,
@@ -2239,7 +2258,10 @@ def _gdn_fused_verify_body(self, inputs, mask, cache, gdn_sink, *, records=False
 
     ``v2`` runs the one-kernel form where it applies (_gdn_verify_v2): the
     sink carries a GdnRecords and a GdnConvRows, which the caller's
-    rollback must know (the qwen4_exp one does)."""
+    rollback must know (the qwen4_exp one does).
+
+    ``stream_dtype``: the residual streams' dtype where the hc mixer
+    narrowed ``inputs`` from it (_verify_conv_state)."""
     B, S, _ = inputs.shape
     Dv = self.head_v_dim
 
@@ -2311,13 +2333,9 @@ def _gdn_fused_verify_body(self, inputs, mask, cache, gdn_sink, *, records=False
             axis=-1,
         )
     z = z.reshape(B, S, self.num_v_heads, Dv)
-    # Narrow float32 calls leave a float32 conv state. Concatenated with
-    # 16-bit rows it would run the conv, the output and the streams after
-    # it float32, where the hc prefill kernels decline. The state takes the
-    # rows' dtype, as the plain call's does (_conv_state_in).
-    if (cache is not None and cache[0] is not None
-            and cache[0].dtype != mixed_qkv.dtype):
-        cache[0] = cache[0].astype(mixed_qkv.dtype)
+    if cache is not None and cache[0] is not None:
+        cache[0] = _verify_conv_state(cache[0], inputs, mixed_qkv,
+                                      stream_dtype)
     if v2:
         out = _gdn_verify_v2(self, inputs, mixed_qkv, ba, z, mask, cache, gdn_sink,
                              ba_weight=cba[1] if ba is None else None)

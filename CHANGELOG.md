@@ -40,7 +40,8 @@ adhere to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - Qwen4 with a DFlash 2 drafter decodes about 25 to 30% faster with one
   request.
 - Qwen4 speculates for up to 8 requests at once with its MTP head, which
-  decodes code 15 to 35% faster, and for up to 2 with a DFlash 2 drafter.
+  decodes code up to 35% faster, and for up to 2 with a DFlash 2 drafter.
+  A batch size where speculation cannot win decodes without it.
 - With `context_copy: true`, a model with a DFlash 2 drafter no longer
   decodes 15 to 30% slower on text it does not copy.
 - With `context_copy: true`, Qwen4 decodes 20 to 40% faster on text that

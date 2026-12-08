@@ -4279,6 +4279,13 @@ _PARK_RING = max(0, env_int("GMLX_SPEC_PARK_RING", 128))
 _PLAIN_STEP_MS: dict = {}
 _PLAIN_KEEP = 15
 _PLAIN_OWNERS: dict = {}
+# Widths no acceptance wins, by (target id, width): a window whose median
+# round took longer than the block of plain steps its rows can emit at
+# most, by _PARK_MARGIN, as 8 rows of 2 tokens do on UD-Q8_K_XL (31.6 ms
+# against 2 x 15.6 ms). Such a width decodes plain for the process, as a
+# width over the cap does; the verdict goes with its target, as its plain
+# steps do.
+_PARK_NEVER: dict = {}
 
 
 def _plain_key(lm) -> int:
@@ -4298,6 +4305,13 @@ def _plain_target_gone(key, _ref=None) -> None:
     _PLAIN_OWNERS.pop(key, None)
     for k in [k for k in _PLAIN_STEP_MS if k[0] == key]:
         del _PLAIN_STEP_MS[k]
+    for k in [k for k in _PARK_NEVER if k[0] == key]:
+        del _PARK_NEVER[k]
+
+
+def _park_never(lm, width: int) -> bool:
+    """Whether no acceptance wins ``width`` rows on ``lm`` (_PARK_NEVER)."""
+    return (_plain_key(lm), width) in _PARK_NEVER
 
 
 def _window_rate(rounds) -> float:
@@ -4324,9 +4338,12 @@ class _BatchPark:
     With no plain step known, the batch parks _PARK_PROBE steps to measure
     one, then speculates again unless the window lost. A window that loses
     by _PARK_MARGIN parks the batch for a cooldown that doubles each time
-    it loses again; a winning window resets the cooldown. A new width
-    starts a new window. Wall time runs from one round's end to the next,
-    so it holds the host's whole round."""
+    it loses again; a winning window resets the cooldown. A window whose
+    median round takes longer than its block of plain steps loses at any
+    acceptance: its width decodes plain for the process (_PARK_NEVER),
+    this batch's and every later one's. A new width starts a new window.
+    Wall time runs from one round's end to the next, so it holds the
+    host's whole round."""
 
     def __init__(self, lm):
         self.key = _plain_key(lm)
@@ -4336,14 +4353,22 @@ class _BatchPark:
         self.skip = 0
         self.cool = _PARK_COOLDOWN
         self.pending = None
+        self.bound = None
+        self.block = 0
         self.warm = _PARK_WARMUP
 
-    def ready(self) -> bool:
-        return self.left <= 0
+    def ready(self, width: int = 0) -> bool:
+        """Whether a parked batch of ``width`` rows may speculate again."""
+        return self.left <= 0 and not self.never(width)
 
-    def spec_round(self, width: int, ms: float, tokens: float):
-        """Book a speculative round; the window's rate when it parks the
-        batch, else None."""
+    def never(self, width: int) -> bool:
+        """Whether no acceptance wins ``width`` rows (_PARK_NEVER)."""
+        return (self.key, width) in _PARK_NEVER
+
+    def spec_round(self, width: int, ms: float, tokens: float,
+                   block: int = 0):
+        """Book a speculative round whose rows emit at most ``block``
+        tokens; the window's rate when it parks the batch, else None."""
         if width < 2:
             return None
         # A probe runs only while parked: a speculative round ends any.
@@ -4352,23 +4377,41 @@ class _BatchPark:
             self.warm -= 1
             return None
         if width != self.width:
-            self.width, self.rounds = width, []
+            self.width, self.rounds, self.block = width, [], 0
         self.rounds.append((ms, tokens))
+        self.block = max(self.block, int(block))
         if len(self.rounds) < _PARK_WINDOW:
             return None
         rounds, self.rounds = self.rounds, []
+        bound = (statistics.median(m for m, _ in rounds), self.block)
+        self.block = 0
         rate = _window_rate(rounds)
         plain = _plain_step_ms((self.key, width))
         self.skip = _PARK_SKIP
         _round_log_note(f"park window B={width} rate={rate:.4f} tok/ms "
                         f"plain step {plain} ms")
         if plain is None:
-            self.pending, self.left = rate, _PARK_PROBE
+            self.pending, self.bound, self.left = rate, bound, _PARK_PROBE
             return rate
+        if self._never(width, bound, plain):
+            return self._lose(rate)
         if rate * plain >= 1.0 + _PARK_MARGIN:
             self.cool = _PARK_COOLDOWN
             return None
         return self._lose(rate)
+
+    def _never(self, width: int, bound, plain: float) -> bool:
+        """Whether a window of median round ``ms`` whose rows emit at most
+        ``block`` tokens (``bound``) loses to ``block`` plain steps by
+        _PARK_MARGIN, which no acceptance wins: the width then decodes
+        plain for the process."""
+        ms, block = bound
+        if block < 2 or block * plain >= ms * (1.0 + _PARK_MARGIN):
+            return False
+        _PARK_NEVER[(self.key, width)] = (ms, block, plain)
+        _round_log_note(f"park never B={width} round {ms:.2f} ms against "
+                        f"{block} plain steps of {plain:.2f} ms")
+        return True
 
     def _lose(self, rate: float) -> float:
         self.left, self.cool = self.cool, min(self.cool * 2, 64 * _PARK_COOLDOWN)
@@ -4395,7 +4438,9 @@ class _BatchPark:
         if self.left <= 0 and self.pending is not None:
             # The probe's end: the window before it decides.
             plain = _plain_step_ms((self.key, width))
-            if plain is not None and self.pending * plain < 1.0 + _PARK_MARGIN:
+            if plain is not None and (
+                    self._never(width, self.bound, plain)
+                    or self.pending * plain < 1.0 + _PARK_MARGIN):
                 self._lose(self.pending)
             self.pending = None
 
@@ -4781,6 +4826,19 @@ def _owned_decode_rounds_batch(
         _log_width_cap_once(
             f"gate: batch B={len(b)} > cap={cap} at formation; plain decode "
             f"until the batch drains")
+    # Batches of two or more rows park while plain decode outpaces them, on
+    # a drafter whose batch width was measured (batch_park, mtp_load). A
+    # width no acceptance wins forms parked, as one over the cap forms
+    # gated.
+    park_on = (_PARK_ON and not mixed
+               and getattr(drafter, "batch_park", False))
+    formed_parked = (not gated and park_on and len(b) >= 2
+                     and _park_never(lm, len(b)))
+    if formed_parked:
+        gated = True
+        _log_width_cap_once(
+            f"park: B={len(b)} at formation; no acceptance beats plain "
+            f"decode at this width")
     if packed_gate and not gated:
         gated = True
         _log_width_cap_once(
@@ -5204,7 +5262,7 @@ def _owned_decode_rounds_batch(
         two or more rows: a row left alone re-arms at once."""
         parked = park is not None and parked_batch
         if parked:
-            if len(active_idx) >= 2 and not park.ready():
+            if len(active_idx) >= 2 and not park.ready(len(active_idx)):
                 return False
         elif not cap:
             return False
@@ -5287,7 +5345,7 @@ def _owned_decode_rounds_batch(
     def _drain_injections():
         # continuous-batch injection
         nonlocal hidden, B_orig, _gated_pending, _inject_hold, block_total
-        nonlocal row_deltas
+        nonlocal row_deltas, parked_batch
         gen_inj = getattr(model, "_generator_injections", None)
         if gen_inj:
             if forced_queue:
@@ -5311,10 +5369,16 @@ def _owned_decode_rounds_batch(
             # inject_rows, which teacher-forces the whole injected prompt
             # through a drafter this batch will never use again. The queue can
             # hold several entries, so admissions sum.
+            incoming = sum(len(inj["uids"]) for inj in gen_inj)
             if not gated and cap and not mixed:
-                incoming = sum(len(inj["uids"]) for inj in gen_inj)
                 if len(active_idx) + incoming > cap:
                     _trip_width_gate(len(active_idx) + incoming)
+            if (not gated and park is not None
+                    and park.never(len(active_idx) + incoming)):
+                parked_batch = True
+                _trip_width_gate(len(active_idx) + incoming,
+                                 "no acceptance beats plain decode at this "
+                                 "width; plain decode")
             for inj in gen_inj:
                 B_new = len(inj["uids"])
                 row_deltas = _join_deltas(
@@ -5449,11 +5513,8 @@ def _owned_decode_rounds_batch(
 
     _round_log_session(max(positions) if positions else 0, max_tokens)
     _prev_end = time.perf_counter()
-    # Batches of two or more rows park while plain decode outpaces them, on
-    # a drafter whose batch width was measured (batch_park, mtp_load).
-    park = (_BatchPark(lm) if _PARK_ON and not mixed
-            and getattr(drafter, "batch_park", False) else None)
-    parked_batch = False
+    park = _BatchPark(lm) if park_on else None
+    parked_batch = formed_parked
     # A parked batch's steps keep their capture to re-arm warm.
     ring = (ParkRing(_PARK_RING) if park is not None and _PARK_RING
             and getattr(lm, "plain_step_capture", False)
@@ -5468,6 +5529,12 @@ def _owned_decode_rounds_batch(
         # ratio), so re-check even without an admission.
         if not gated and cap and not mixed and len(active_idx) > cap:
             _trip_width_gate(len(active_idx))
+        elif (not gated and park is not None and len(active_idx) >= 2
+                and park.never(len(active_idx))):
+            # A row left the batch at a width no acceptance wins.
+            parked_batch = True
+            _trip_width_gate(len(active_idx), "no acceptance beats plain "
+                             "decode at this width; plain decode")
         # Resume: a gated batch drained back under the cap re-enters
         # speculation via a capture round. The gated double buffer holds a
         # dispatched next step whose input KV is already in the cache, so it
@@ -5536,7 +5603,8 @@ def _owned_decode_rounds_batch(
             # A parked batch under the cap keeps each step's capture; any
             # other plain step breaks the ring's run of positions.
             keep = (ring is not None and parked_batch
-                    and (not cap or n_active <= cap))
+                    and (not cap or n_active <= cap)
+                    and not park.never(n_active))
             if ring is not None and not keep:
                 ring.clear()
             step_kw = dict(step_greedy=greedy, step_sampler=eff,
@@ -6007,7 +6075,7 @@ def _owned_decode_rounds_batch(
             elif kind == "spec" and not gated:
                 lost = park.spec_round(
                     n_active, ms,
-                    sum(len(t) for t in new_tokens_list) / n_active)
+                    sum(len(t) for t in new_tokens_list) / n_active, bs)
                 if lost is not None:
                     parked_batch = True
                     # One line a width; the window's rate is in the round log.
