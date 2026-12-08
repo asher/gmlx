@@ -224,6 +224,10 @@ def test_a_busy_qwen4_drops_its_table_between_two_steps(
     monkeypatch.setattr(_GEN, "_ServerTokenStreamer", lambda *a: None)
     monkeypatch.setattr(_GEN, "make_streaming_detokenizer", lambda p: None)
     path, load = table_gguf
+    # The drop's first row read sets mlx-kquant's row cache bound for the
+    # process: here it sets a copy, and the process keeps its own.
+    monkeypatch.setattr(ts, "_KQ_ENV", dict(os.environ))
+    monkeypatch.setattr(ts, "_ROWS_CACHE_SET", ts._ROWS_CACHE_SET)
     if capped:
         if not ts.untracked_tables_supported():
             pytest.skip("mlx-kquant has no load_gguf(untracked=...)")
