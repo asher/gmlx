@@ -588,6 +588,47 @@ def test_a_dropped_array_of_file_bytes_left_the_mlx_cache_for_its_waiter(
             src.close()
 
 
+def test_a_load_s_drop_of_an_array_of_file_bytes_is_gone_before_it_leaves(
+        hy_gguf, monkeypatch):
+    """A load holds Hy4-flash's engram table as an MLX array of the
+    file's bytes, then its wire stops and it drops the table on its own
+    thread (``expert_streaming``), outside any worker's drop. A shed on
+    another worker that measures the memory and watches the drops as the
+    drop tells the holder finds the table in the memory it measured while
+    the watch lists it; after the drop the table is out of both."""
+    import gmlx.stream.table_pread as tpr
+
+    model = _HyModel()
+    table = model.model.engram_embed
+    try:
+        sources = tpr.load_table_sources([hy_gguf], "hy_v4_flash")
+        tpr.install_deferred_tables(model, sources)
+        (h,) = th._HOLDERS.values()
+        nbytes = h.nbytes
+        assert nbytes >= HY_ROWS * HY_DIMS
+        mx.clear_cache()
+        full = mx.get_active_memory()
+        seen: list = []
+        released = th.released
+
+        def told(m):
+            seen.append((mx.get_active_memory(), h in th.watch_drops()))
+            released(m)
+
+        monkeypatch.setattr(th, "released", told)
+        assert tpr.drop_held_tables(model) == nbytes
+        assert len(seen) == 1
+        measured, listed = seen[0]
+        assert listed and measured >= full - nbytes / 2, (
+            listed, full - measured, nbytes)
+        assert h not in th.watch_drops() and h.left == nbytes
+        assert full - mx.get_active_memory() >= 0.9 * nbytes
+    finally:
+        src = getattr(table, "_kq_table_source", None)
+        if src is not None:
+            src.close()
+
+
 def test_a_read_of_hy4_flash_s_held_table_ends_the_time_between_passes(
         hy_gguf):
     """Hy4-flash's engram table held in memory as an array of the file's
