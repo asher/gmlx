@@ -17,6 +17,7 @@ def _park(monkeypatch):
         monkeypatch.delenv(var, raising=False)
     monkeypatch.setattr(spec, "_PLAIN_STEP_MS", {})
     monkeypatch.setattr(spec, "_PARK_NEVER", {})
+    monkeypatch.setattr(spec, "_PARK_NEVER_LEN", {})
     monkeypatch.setattr(spec, "_PARK_ON", True)
     monkeypatch.setattr(spec, "_PARK_WINDOW", 3)
     monkeypatch.setattr(spec, "_PARK_PROBE", 4)
@@ -475,9 +476,9 @@ def test_a_round_holding_its_consumers_work_times_its_own(share, never):
 
 
 def test_a_verdict_runs_out_and_the_width_is_judged_again():
-    """A width no acceptance wins decodes plain for the park's longest
-    cooldown of plain steps at that width, this batch's and later ones';
-    then a parked batch of that width may speculate again."""
+    """A width no acceptance wins decodes plain for one cooldown of plain
+    steps at that width, this batch's and later ones'; then a parked batch
+    of that width may speculate again."""
     lm = object()
     spec._PLAIN_STEP_MS[(id(lm), 8)] = [15.62]
     p = _BatchPark(lm)
@@ -487,8 +488,7 @@ def test_a_verdict_runs_out_and_the_width_is_judged_again():
         p.plain_round(8, 15.62)
     assert p.never(8)
     later = _BatchPark(lm)
-    steps = spec._PARK_COOL_MAX * spec._PARK_COOLDOWN
-    for _ in range(steps - 1):
+    for _ in range(spec._PARK_COOLDOWN - 1):
         later.plain_round(8, 15.62)
         later.plain_round(7, 14.83)       # another width counts nothing
     assert later.never(8) and not later.ready(8)
@@ -576,6 +576,8 @@ def test_the_loop_runs_a_width_no_acceptance_wins_plain(monkeypatch):
     monkeypatch.setattr(spec, "_BatchPark", _Clocked)
     lm = _CaptureEchoLM()
     spec._PLAIN_STEP_MS[(id(lm), 2)] = [1e-6]
+    # The width was judged before: its next verdict outlasts both batches.
+    spec._PARK_NEVER_LEN[(spec._plain_key(lm), 2)] = 10**6
     d = _EchoDrafter(cap=0)
     d.batch_park = True
     out, lm, _ = _drive_armless(d, B=2, max_tokens=60, lm=lm)

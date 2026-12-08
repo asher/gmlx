@@ -4290,11 +4290,15 @@ _PLAIN_OWNERS: dict = {}
 # round took longer than the block of plain steps its rows can emit at
 # most, by _PARK_MARGIN, as 8 rows of 2 tokens do on UD-Q8_K_XL (31.6 ms
 # against 2 x 15.6 ms). Such a width decodes plain for the process, as a
-# width over the cap does, for the plain steps of the park's longest
-# cooldown at that width; then it is judged again. The verdict goes with
-# its target, as its plain steps do. Values: [steps left, round ms, block,
-# plain step ms].
+# width over the cap does, for one cooldown of plain steps at that width;
+# then it is judged again. The verdict goes with its target, as its plain
+# steps do. Values: [steps left, round ms, block, plain step ms].
 _PARK_NEVER: dict = {}
+# Plain steps the next verdict of a (target id, width) lasts: a verdict
+# doubles it, up to the park's longest cooldown, as a width judged again
+# after another worker's load stretched its rounds must not stay plain for
+# long. A window that wins, or a bound judged otherwise, drops it.
+_PARK_NEVER_LEN: dict = {}
 
 
 def _plain_key(lm) -> int:
@@ -4316,7 +4320,7 @@ def _plain_target_gone(key, _ref=None) -> None:
     model's worker may book its own: it walks a copy of each table's keys,
     taken whole under the GIL."""
     _PLAIN_OWNERS.pop(key, None)
-    for table in (_PLAIN_STEP_MS, _PARK_NEVER):
+    for table in (_PLAIN_STEP_MS, _PARK_NEVER, _PARK_NEVER_LEN):
         for k in tuple(table):
             if k[0] == key:
                 table.pop(k, None)
@@ -4381,8 +4385,11 @@ class _BatchPark:
     judge it by, measured beside the window rather than at another depth
     or load. A round longer than ``block`` of those steps, by _PARK_MARGIN,
     loses at any acceptance: the width decodes plain for the process
-    (_PARK_NEVER), this batch's and every later one's, for _PARK_COOL_MAX
-    cooldowns of plain steps at that width."""
+    (_PARK_NEVER), this batch's and every later one's, for one cooldown
+    of plain steps at that width. Judged the same again once that runs
+    out, it decodes plain for twice as long, up to _PARK_COOL_MAX
+    cooldowns (_PARK_NEVER_LEN); a window that wins, or
+    a bound its steps beat, starts it over."""
 
     def __init__(self, lm):
         self.key = _plain_key(lm)
@@ -4439,6 +4446,7 @@ class _BatchPark:
                         f"plain step {plain} ms")
         if plain is not None and rate * plain >= 1.0 + _PARK_MARGIN:
             self.cool = _PARK_COOLDOWN
+            _PARK_NEVER_LEN.pop((self.key, width), None)
             return None
         # The window parks the batch; its quiet rounds bound the width.
         self.bound, self.own, self.bound_left = None, [], 0
@@ -4463,9 +4471,13 @@ class _BatchPark:
             return
         plain = statistics.median(own)
         if block * plain >= ms * (1.0 + _PARK_MARGIN):
+            _PARK_NEVER_LEN.pop((self.key, width), None)
             return
-        _PARK_NEVER[(self.key, width)] = [
-            _PARK_COOL_MAX * _PARK_COOLDOWN, ms, block, plain]
+        # A first verdict lasts one cooldown; each one after it doubles.
+        steps = _PARK_NEVER_LEN.get((self.key, width), _PARK_COOLDOWN)
+        _PARK_NEVER_LEN[(self.key, width)] = min(
+            steps * 2, _PARK_COOL_MAX * _PARK_COOLDOWN)
+        _PARK_NEVER[(self.key, width)] = [steps, ms, block, plain]
         _round_log_note(f"park never B={width} round {ms:.2f} ms against "
                         f"{block} plain steps of {plain:.2f} ms")
 
