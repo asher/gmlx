@@ -314,7 +314,12 @@ def test_a_record_serves_every_width_of_the_round_before(monkeypatch):
 def test_the_record_table_is_bounded(monkeypatch):
     """Over the bound the least recently used records are released; a
     released layout records again at its next use, with the same bits."""
+    import gc
+
     _, plain = _walk(monkeypatch, False, rounds=MIXED)
+    # An earlier test's tables, released when collected, would count down
+    # this test's handles.
+    gc.collect()
     monkeypatch.setattr(q4, "_FUSED_LIMITS", (8, 256 << 20))
     monkeypatch.setattr(q4, "_FUSED_HELD", [0, 0, 0])
     lm, fused = _walk(monkeypatch, True, rounds=MIXED)
@@ -324,6 +329,7 @@ def test_the_record_table_is_bounded(monkeypatch):
     assert 0 < stats["records"] <= 8 + 2
     # The byte bound, with every table entry priced at 1 MiB (the small
     # model's graphs keep no program).
+    gc.collect()
     monkeypatch.setattr(q4, "_FUSED_LIMITS", (4096, 4 << 20))
     monkeypatch.setattr(q4, "_FUSED_HELD", [0, 0, 0])
     monkeypatch.setattr(q4, "_FUSED_CHECK_EVERY", 2)
