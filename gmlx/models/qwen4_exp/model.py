@@ -2055,6 +2055,15 @@ _kv_gather_kernel = None
 _kv_gather_sel_kernel = None
 
 
+def _kv_narrows(dtype, *arrays) -> bool:
+    """Whether reading ``arrays`` in ``dtype`` narrows them. The gather
+    kernels copy by plain assignment, which Metal does not compile from
+    float to a 16-bit type: a float32 base (a first write of 8 rows or
+    fewer, which run float32 off the hc residual) read by a 16-bit query
+    takes the op path, which casts."""
+    return dtype is not None and any(dtype.size < a.dtype.size for a in arrays)
+
+
 def _kv_gather_sel():
     """The gather kernel that makes its rows from the selection, or None.
     ``GMLX_Q4_GATHER_SEL=0`` disables."""
@@ -2473,7 +2482,8 @@ class QSAKVCache(KVCache):
         n = rows.shape[1]
         kern = _kv_gather()
         if (kern is not None and D % 16 == 0 and vb.shape == kb.shape
-                and kt.dtype == kb.dtype and vt.dtype == vb.dtype):
+                and kt.dtype == kb.dtype and vt.dtype == vb.dtype
+                and not _kv_narrows(dtype, kb, vb)):
             total = B * H * n * (D // 16)
             ko, vo = kern(
                 inputs=[kb, kt, vb, vt, rows,
@@ -2506,7 +2516,7 @@ class QSAKVCache(KVCache):
         kern = _kv_gather_sel()
         if (kern is None or kt is None or kb.shape[3] % 16
                 or vb.shape != kb.shape or kt.dtype != kb.dtype
-                or vt.dtype != vb.dtype):
+                or vt.dtype != vb.dtype or _kv_narrows(dtype, kb, vb)):
             return None
         B, H, _, D = kb.shape
         L, r = tail.shape
