@@ -331,8 +331,9 @@ def test_a_width_no_acceptance_wins_decodes_plain_for_the_process(cls,
                                                                   tokens):
     """A window whose median round takes longer than the 2 plain steps its
     rows emit at most loses whatever its drafts accept: on UD-Q8_K_XL 8
-    rows decode plain for the process, this batch and every later one.
-    On Q4_K_S, and at 7 rows, the window's acceptance decides."""
+    rows decode plain for the process, this batch and every later one,
+    once the batch's own parked steps show it. On Q4_K_S, and at 7 rows,
+    the window's acceptance decides."""
     width, round_ms, plain_ms, never = CLASSES[cls]
     lm = object()
     spec._PLAIN_STEP_MS[(id(lm), width)] = [plain_ms]
@@ -341,6 +342,9 @@ def test_a_width_no_acceptance_wins_decodes_plain_for_the_process(cls,
         assert p.spec_round(width, round_ms, tokens, 2) is None
     lost = p.spec_round(width, round_ms, tokens, 2)
     assert (lost is not None) == never
+    assert not p.never(width)
+    for _ in range(spec._PARK_PROBE):
+        p.plain_round(width, plain_ms)
     assert p.never(width) == never
     later = _BatchPark(lm)
     assert later.never(width) == never and later.ready(width) != never
@@ -350,6 +354,111 @@ def test_a_width_no_acceptance_wins_decodes_plain_for_the_process(cls,
         for _ in range(p.left):
             p.plain_round(width, plain_ms)
         assert p.left <= 0 and not p.ready(width)
+
+
+def test_a_width_is_judged_by_the_batchs_own_parked_steps():
+    """The process's plain step of the width was measured at another depth
+    (5 ms). The batch's own steps after the window take 20 ms: 2 of them
+    beat its 31.6 ms round, so the width is not one no acceptance wins,
+    though the window parks the batch against the stale step."""
+    lm = object()
+    spec._PLAIN_STEP_MS[(id(lm), 8)] = [5.0] * 15
+    p = _BatchPark(lm)
+    for _ in range(3):
+        lost = p.spec_round(8, 31.6, 2.0, 2)
+    assert lost is not None and not p.never(8)
+    for _ in range(spec._PARK_PROBE):
+        p.plain_round(8, 20.0)
+    assert not p.never(8)
+    # The same window against its own 15.62 ms steps: no acceptance wins.
+    p.left = 0
+    p.rearm()
+    for _ in range(3):
+        p.spec_round(8, 31.6, 2.0, 2)
+    for _ in range(spec._PARK_PROBE):
+        p.plain_round(8, 15.62)
+    assert p.never(8)
+
+
+def test_host_work_before_rounds_times_no_bound():
+    """Rounds whose wall time is mostly the host's (a queued prompt's
+    prefill chunks before each) bound no width: their own time is 10 ms,
+    under 2 plain steps, and only a window of quiet rounds is judged. A
+    plain step after host work is not one of the batch's own either."""
+    lm = object()
+    spec._PLAIN_STEP_MS[(id(lm), 8)] = [15.62]
+    p = _BatchPark(lm)
+    for _ in range(3):
+        lost = p.spec_round(8, 40.0, 2.0, 2, host=30.0)
+    assert lost is not None
+    for _ in range(spec._PARK_PROBE):
+        p.plain_round(8, 15.62)
+    assert not p.never(8)
+    # A round's own time leaves out the host's work, however small: 31.0
+    # ms of its own against 2 steps of 15.9 ms is no verdict.
+    p.left = 0
+    p.rearm()
+    for _ in range(3):
+        p.spec_round(8, 31.6, 2.0, 2, host=0.6)
+    for _ in range(spec._PARK_PROBE):
+        p.plain_round(8, 15.9)
+    assert not p.never(8)
+    # Quiet rounds, then parked steps timed after host work: too few of
+    # the batch's own steps to judge by.
+    p.left = 0
+    p.rearm()
+    for _ in range(3):
+        p.spec_round(8, 31.6, 2.0, 2, host=0.01)
+    for _ in range(spec._PARK_PROBE):
+        p.plain_round(8, 25.0, host=20.0)
+    assert not p.never(8)
+    # One quiet step of the batch's own among them is too few.
+    p.left = 0
+    p.rearm()
+    for _ in range(3):
+        p.spec_round(8, 31.6, 2.0, 2)
+    steps = [(25.0, 20.0)] * spec._PARK_SKIP + [(15.62, 0.0)]
+    steps += [(25.0, 20.0)] * (spec._PARK_PROBE - len(steps))
+    for ms, host in steps:
+        p.plain_round(8, ms, host=host)
+    assert not p.never(8)
+
+
+@pytest.mark.parametrize("share, never", [(0.15, True), (0.25, False)])
+def test_a_round_holding_its_consumers_work_times_its_own(share, never):
+    """Served rounds hold up to 15% of their own time in the consumer's
+    work at their yields: such a round is timed by its own 30 ms, against
+    2 steps of 14 ms. A round holding 25% (a prefill chunk) is not."""
+    lm = object()
+    spec._PLAIN_STEP_MS[(id(lm), 8)] = [14.0]
+    p = _BatchPark(lm)
+    for _ in range(3):
+        p.spec_round(8, 30.0 * (1 + share), 2.0, 2, host=30.0 * share)
+    for _ in range(spec._PARK_PROBE):
+        p.plain_round(8, 14.0 * (1 + share), host=14.0 * share)
+    assert p.never(8) == never
+
+
+def test_a_verdict_runs_out_and_the_width_is_judged_again():
+    """A width no acceptance wins decodes plain for the park's longest
+    cooldown of plain steps at that width, this batch's and later ones';
+    then a parked batch of that width may speculate again."""
+    lm = object()
+    spec._PLAIN_STEP_MS[(id(lm), 8)] = [15.62]
+    p = _BatchPark(lm)
+    for _ in range(3):
+        p.spec_round(8, 31.6, 2.0, 2)
+    for _ in range(spec._PARK_PROBE):
+        p.plain_round(8, 15.62)
+    assert p.never(8)
+    later = _BatchPark(lm)
+    steps = spec._PARK_COOL_MAX * spec._PARK_COOLDOWN
+    for _ in range(steps - 1):
+        later.plain_round(8, 15.62)
+        later.plain_round(7, 14.83)       # another width counts nothing
+    assert later.never(8) and not later.ready(8)
+    later.plain_round(8, 15.62)
+    assert not later.never(8) and later.ready(8)
 
 
 def test_a_probe_finds_a_width_no_acceptance_wins():
@@ -405,14 +514,28 @@ class _CaptureEchoLM(_VerifyEchoLM):
         return out
 
 
+class _Clocked(_BatchPark):
+    """The loop's park, booking served times (``spec_ms`` a speculative
+    round, ``plain_ms`` a plain step, no host work) for the fake target's."""
+
+    spec_ms, plain_ms = 31.6, 15.62
+
+    def spec_round(self, width, ms, tokens, block=0, host=0.0):
+        return super().spec_round(width, self.spec_ms, tokens, block, 0.0)
+
+    def plain_round(self, width, ms, host=0.0):
+        return super().plain_round(width, self.plain_ms, 0.0)
+
+
 def test_the_loop_runs_a_width_no_acceptance_wins_plain(monkeypatch):
     """A batch of two whose rounds of 2 tokens a row lose to 2 plain steps
-    decodes plain to its end after its window, as a batch over the cap
-    does: no re-arm, no capture with its steps. The next batch of two on
-    the target forms plain and never arms. Every row stays the echo
-    chain."""
+    decodes plain to its end after its window and the parked steps that
+    judge it, as a batch over the cap does: no re-arm, no capture with its
+    steps once judged. The next batch of two on the target forms plain and
+    never arms. Every row stays the echo chain."""
     monkeypatch.setattr(spec, "_PARK_COOLDOWN", 2)
     monkeypatch.setattr(spec, "_RESUME_MIN_REMAINING", 0)
+    monkeypatch.setattr(spec, "_BatchPark", _Clocked)
     lm = _CaptureEchoLM()
     spec._PLAIN_STEP_MS[(id(lm), 2)] = [1e-6]
     d = _EchoDrafter(cap=0)
@@ -425,17 +548,94 @@ def test_the_loop_runs_a_width_no_acceptance_wins_plain(monkeypatch):
     assert spec._park_never(lm, 2)
     assert len(d.prefill_calls) == 1
     assert len(lm.plain_widths) > 10 and set(lm.plain_widths) == {2}
-    assert lm.capture_widths == []
+    # The judging steps keep their capture, and the step dispatched
+    # behind them; none after the verdict.
+    assert len(lm.capture_widths) <= spec._PARK_PROBE + 1
     spec._width_cap_logged.clear()
     d2 = _EchoDrafter(cap=0)
     d2.batch_park = True
     lm.plain_widths.clear()
     lm.verify_widths.clear()
+    lm.capture_widths.clear()
     out, _, _ = _drive_armless(d2, B=2, max_tokens=20, lm=lm)
     assert d2.prefill_calls == [] and d2.draft_calls == []
     assert lm.verify_widths == [] and lm.capture_widths == []
     assert set(lm.plain_widths) == {2}
     assert any("at formation" in m for m in spec._width_cap_logged)
+
+
+class _PlainClocked(_BatchPark):
+    """The loop's park, booking a served plain step (5 ms, no host work)
+    for the fake target's; speculative rounds keep the loop's times."""
+
+    def plain_round(self, width, ms, host=0.0):
+        return super().plain_round(width, 5.0, 0.0)
+
+
+def test_host_work_between_rounds_sets_no_verdict_in_the_loop(monkeypatch):
+    """Every draft accepted: rounds of 2 tokens a row well under 2 plain
+    steps of their own. Through the window the consumer spends 20 ms
+    between yields (a queued prompt's prefill chunks), against a plain
+    step of 5 ms: the window parks the batch, but no verdict is set, and
+    the next batch of two arms."""
+    import time
+    from types import SimpleNamespace
+    from test_mtp_preempt_resume import _FakeCache
+    monkeypatch.setattr(spec, "_PARK_WINDOW", 12)
+    monkeypatch.setattr(spec, "_PARK_PROBE", 12)
+    monkeypatch.setattr(spec, "_PARK_COOLDOWN", 256)
+    monkeypatch.setattr(spec, "_PARK_WARMUP", 4)
+    monkeypatch.setattr(spec, "_BatchPark", _PlainClocked)
+    lm = _VerifyEchoLM()
+    spec._PLAIN_STEP_MS[(spec._plain_key(lm), 2)] = [5.0] * 15
+    d = _EchoDrafter(cap=0)
+    d.batch_park = True
+    gen = spec._owned_decode_rounds_batch(
+        SimpleNamespace(), d, lm, [_FakeCache(width=2)], hidden=None,
+        b=[1, 2], shared_kv=None, seed_tokens=None, emitted=[1, 1],
+        max_tokens=120, sampler=None, draft_block_size=None)
+    for i, _ in enumerate(gen):
+        if 3 <= i < 40:
+            time.sleep(0.02)
+    assert lm.plain_widths, "the window did not park the batch"
+    assert not spec._park_never(lm, 2)
+    d2 = _EchoDrafter(cap=0)
+    d2.batch_park = True
+    lm.verify_widths.clear()
+    _drive_armless(d2, B=2, max_tokens=20, lm=lm, rounds=4)
+    assert d2.prefill_calls and 2 in lm.verify_widths
+
+
+class _SpecClocked(_BatchPark):
+    """The loop's park, booking a served speculative round (100 ms, no
+    host work) for the fake target's; plain steps keep the loop's times."""
+
+    def spec_round(self, width, ms, tokens, block=0, host=0.0):
+        return super().spec_round(width, 100.0, tokens, block, 0.0)
+
+
+def test_parked_steps_held_by_the_host_judge_nothing(monkeypatch):
+    """The consumer holds every parked step 20 ms (a queued prompt's
+    prefill chunks): no step times the plain step, so no window's bound
+    is judged, though 2 such steps take less than its 100 ms round."""
+    import time
+    from types import SimpleNamespace
+    from test_mtp_preempt_resume import _FakeCache
+    monkeypatch.setattr(spec, "_BatchPark", _SpecClocked)
+    monkeypatch.setattr(spec, "_RESUME_MIN_REMAINING", 0)
+    lm = _VerifyEchoLM()
+    spec._PLAIN_STEP_MS[(spec._plain_key(lm), 2)] = [10.0]
+    d = _EchoDrafter(cap=0)
+    d.batch_park = True
+    gen = spec._owned_decode_rounds_batch(
+        SimpleNamespace(), d, lm, [_FakeCache(width=2)], hidden=None,
+        b=[1, 2], shared_kv=None, seed_tokens=None, emitted=[1, 1],
+        max_tokens=30, sampler=None, draft_block_size=None)
+    for _ in gen:
+        if lm.plain_widths:
+            time.sleep(0.02)
+    assert len(lm.plain_widths) >= spec._PARK_PROBE
+    assert not spec._park_never(lm, 2)
 
 
 def test_a_row_joining_into_a_width_no_acceptance_wins_trips_first():
@@ -451,7 +651,7 @@ def test_a_row_joining_into_a_width_no_acceptance_wins_trips_first():
     d.batch_park = True
     model = SimpleNamespace()
     lm = _FakeLM()
-    spec._PARK_NEVER[(spec._plain_key(lm), 4)] = (31.6, 2, 15.62)
+    spec._PARK_NEVER[(spec._plain_key(lm), 4)] = [10**9, 31.6, 2, 15.62]
     _queue_injection(model, lm)
     out, _, _ = _drive(d, B=3, max_tokens=4, model=model, lm=lm,
                        prompt_cache=[_FakeCache(width=3)])
