@@ -129,10 +129,12 @@ def test_a_targets_plain_steps_go_with_it():
     key = id(lm)
     p = _BatchPark(lm)
     p.plain_round(2, 10.0)
+    spec._PARK_NEVER[(key, 8)] = [10**9, 31.6, 2, 15.62]
     assert spec._plain_step_ms((key, 2)) == pytest.approx(10.0)
     del p, lm
     gc.collect()
     assert not any(k[0] == key for k in spec._PLAIN_STEP_MS)
+    assert not any(k[0] == key for k in spec._PARK_NEVER)
     assert key not in spec._PLAIN_OWNERS
 
 
@@ -639,6 +641,32 @@ def test_parked_steps_held_by_the_host_judge_nothing(monkeypatch):
             time.sleep(0.02)
     assert len(lm.plain_widths) >= spec._PARK_PROBE
     assert not spec._park_never(lm, 2)
+
+
+def test_a_batch_shrinking_into_a_width_no_acceptance_wins_trips(
+        monkeypatch):
+    """A batch of three speculates; row 0 finishes, leaving 2 rows, a
+    width no acceptance wins on the target: the 2 rows decode plain, with
+    no further verify and no re-arm."""
+    monkeypatch.setattr(spec, "_RESUME_MIN_REMAINING", 0)
+    lm = _VerifyEchoLM()
+    key = spec._plain_key(lm)
+    spec._PLAIN_STEP_MS[(key, 3)] = [1e6]
+    spec._PARK_NEVER[(key, 2)] = [10**9, 31.6, 2, 15.62]
+    d = _EchoDrafter(cap=0)
+    d.batch_park = True
+
+    def finish_row0(orig, tok):
+        return orig == 0 and len(lm.verify_widths) >= 4
+
+    out, _, _ = _drive_armless(d, B=3, max_tokens=40, lm=lm,
+                               stop_check=finish_row0)
+    assert set(lm.verify_widths) == {3}
+    assert 2 in lm.plain_widths and len(d.prefill_calls) == 1
+    for r in (1, 2):
+        seq = [t[r] for t, _ in out if t[r] is not None]
+        assert seq == [(r + 2 + i) % VOCAB for i in range(len(seq))], r
+    assert any("B=2" in m for m in spec._width_cap_logged)
 
 
 def test_a_cap_gated_batch_draining_into_a_never_width_stays_plain(
