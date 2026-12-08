@@ -2594,8 +2594,15 @@ class ResponseGenerator:
 
     def _flush(self, batch_gen, active):
         """Drain all pending text-only prompts before inserting an image request."""
+        # gmlx: a step boundary after each step, as the worker loop has
+        # between its steps: the tables a reclaim asked for drop there, and
+        # the next step's governor tick, which may wait for another
+        # model's prompt cache lock, waits between two passes.
+        from gmlx.stream.table_hold import at_step_boundary
+
         while batch_gen.has_pending_prompts:
             self._step(batch_gen, active)
+            at_step_boundary()
 
     def validate_context_budget(
         self,

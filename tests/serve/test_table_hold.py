@@ -1263,6 +1263,81 @@ def test_two_holder_workers_in_a_pass_short_into_each_other_s_table(
         two.stop()
 
 
+def test_a_flush_s_next_step_waits_on_a_cache_lock_between_two_passes(
+        monkeypatch):
+    # Qwen4's worker (this thread) holds its 14 GB table and drains its
+    # pending prompts before a media request, two steps in a row; the
+    # first reads the table. Hy4-flash's worker, beside 10 GB free, makes
+    # 20 GB of room under its prompt cache's lock and waits for Qwen4's
+    # drop. The flush reaches a step boundary after each step, as the
+    # loop does between its own: Qwen4's table drops there, and the next
+    # step's governor tick, which reads Hy4-flash's cache under its lock,
+    # waits for it no longer than the make_room. Hy4-flash's stock
+    # make_room reads the 24 GB then free.
+    from gmlx._vendor.mlx_vlm import apc
+    from gmlx._vendor.mlx_vlm.server.generation import ResponseGenerator
+    from gmlx.cache.apc_manager import GmlxAPCManager
+
+    monkeypatch.setattr(th, "_WAIT_S", 3.0)
+    free = {"b": 10 * GB}
+    seen: list = []
+    monkeypatch.setattr(apc.APCManager, "_make_room",
+                        lambda self, n, retain_bytes=0: seen.append(
+                            (n, self._memory_headroom(), free["b"])) or True)
+    q4, hy = type("Model", (), {})(), type("Model", (), {})()
+    drops = _one_table(monkeypatch, {id(q4): 14 * GB, id(hy): 63 * GB},
+                       free)
+    mgr = GmlxAPCManager(num_blocks=8, block_size=16)
+    mgr.memory_reserve_bytes = 0
+    monkeypatch.setattr(mgr, "_memory_headroom", _headroom(mgr, free, "b"))
+    th.hold(q4, 14 * GB, early=True)
+    th.at_step_boundary()
+    go, out = threading.Event(), {}
+
+    def hy_worker():
+        th.hold(hy, 63 * GB)
+        th.at_step_boundary()
+        assert go.wait(10)
+        t0 = time.monotonic()
+        with mgr.lock:
+            out["made"] = mgr._make_room(20 * GB)
+            out["took"] = time.monotonic() - t0
+        th.at_step_boundary()
+
+    class Batch:
+        left = 2
+
+        @property
+        def has_pending_prompts(self):
+            return self.left > 0
+
+    batch = Batch()
+
+    def step(batch_gen, active):
+        if batch_gen.left == 2:
+            th.reading()
+            go.set()
+            assert _until(lambda: th._HOLDERS[id(q4)].asked)
+        else:
+            with mgr.lock:
+                pass
+        batch_gen.left -= 1
+
+    t = threading.Thread(target=hy_worker, daemon=True)
+    t.start()
+    try:
+        ResponseGenerator._flush(types.SimpleNamespace(_step=step), batch, {})
+        t.join(10)
+        assert out["made"] and out["took"] < 1.0, out
+        assert drops == [threading.get_ident()]
+        assert seen == [(20 * GB, 24 * GB, 24 * GB)], seen
+    finally:
+        go.set()
+        t.join(10)
+        th.released(q4)
+        th.released(hy)
+
+
 def test_a_read_of_a_held_table_ends_the_worker_s_time_between_passes():
     # Qwen4's per-layer embedding reads the held table for the graph it
     # builds: from then on to its next step boundary the worker drops no
