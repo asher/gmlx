@@ -4311,11 +4311,15 @@ def _plain_key(lm) -> int:
 
 
 def _plain_target_gone(key, _ref=None) -> None:
+    """Drop a collected target's plain steps and verdicts. A weakref
+    callback runs on whichever thread lets the target go, while another
+    model's worker may book its own: it walks a copy of each table's keys,
+    taken whole under the GIL."""
     _PLAIN_OWNERS.pop(key, None)
-    for k in [k for k in _PLAIN_STEP_MS if k[0] == key]:
-        del _PLAIN_STEP_MS[k]
-    for k in [k for k in _PARK_NEVER if k[0] == key]:
-        del _PARK_NEVER[k]
+    for table in (_PLAIN_STEP_MS, _PARK_NEVER):
+        for k in tuple(table):
+            if k[0] == key:
+                table.pop(k, None)
 
 
 def _park_never(lm, width: int) -> bool:

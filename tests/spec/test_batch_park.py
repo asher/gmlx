@@ -138,6 +138,39 @@ def test_a_targets_plain_steps_go_with_it():
     assert key not in spec._PLAIN_OWNERS
 
 
+def test_a_target_gone_while_another_worker_books_steps():
+    """A target's steps and verdicts are dropped by a weakref callback, on
+    whichever thread lets it go, while another model's worker books its
+    own: the drop takes every entry of its target and raises nothing."""
+    import sys
+    import threading
+    gone, other = -1, -2
+    for w in range(20000):
+        spec._PLAIN_STEP_MS[(gone, w)] = [1.0]
+        spec._PARK_NEVER[(gone, w)] = [1, 31.6, 2, 15.62]
+    stop = threading.Event()
+
+    def worker():
+        i = 0
+        while not stop.is_set():
+            spec._PLAIN_STEP_MS[(other, i)] = [1.0]
+            spec._PARK_NEVER[(other, i)] = [1, 31.6, 2, 15.62]
+            i += 1
+
+    interval = sys.getswitchinterval()
+    sys.setswitchinterval(1e-6)
+    t = threading.Thread(target=worker)
+    t.start()
+    try:
+        spec._plain_target_gone(gone)
+    finally:
+        stop.set()
+        t.join()
+        sys.setswitchinterval(interval)
+    assert not any(k[0] == gone for k in spec._PLAIN_STEP_MS)
+    assert not any(k[0] == gone for k in spec._PARK_NEVER)
+
+
 def test_a_drafter_without_a_measured_width_never_parks():
     lm = _VerifyEchoLM()
     spec._PLAIN_STEP_MS[(id(lm), 2)] = [1e-6]
