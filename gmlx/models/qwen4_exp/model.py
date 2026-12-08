@@ -3469,6 +3469,13 @@ class Attention(nn.Module):
         """The layer's projections of ``x``: q (normed, not roped), the
         output gate, k (normed, not roped), v, and the raw indexer keys
         (None on a layer without an indexer)."""
+        q, gate, k, v, ik = self._project_view(x)
+        return q, gate.reshape(*x.shape[:2], -1), k, v, ik
+
+    def _project_view(self, x: mx.array):
+        """``_project`` with the gate where it sits in q_proj's rows,
+        ``[B, L, H, D]``: an elementwise reader takes it in place, with no
+        copy of it."""
         B, L, _ = x.shape
         H, Hkv, D = self.num_attention_heads, self.num_key_value_heads, self.head_dim
         from gmlx.upstream.gdn_patches import kquant_multi_or
@@ -3479,7 +3486,6 @@ class Attention(nn.Module):
         qg, k, v = qkv if qkv is not None else (lin(x) for lin in lins)
         qg = qg.reshape(B, L, H, 2 * D)
         q, gate = mx.split(qg, 2, axis=-1)
-        gate = gate.reshape(B, L, -1)
         q = self.q_norm(q).transpose(0, 2, 1, 3)
         k = self.k_norm(k.reshape(B, L, Hkv, D)).transpose(0, 2, 1, 3)
         v = v.reshape(B, L, Hkv, D).transpose(0, 2, 1, 3)
@@ -3492,7 +3498,10 @@ class Attention(nn.Module):
         """``positions`` is the ``[3, B, L]`` mrope position block for this
         window (VLM loads); ``None`` takes the scalar-offset text path."""
         B, L, _ = x.shape
-        q, gate, k, v, ik = self._project(x)
+        q, gate, k, v, ik = self._project_view(x)
+        # The sigmoid reads the gate in place in q_proj's rows: the values
+        # of the reshaped gate's, without its copy.
+        gate = mx.sigmoid(gate).reshape(B, L, -1)
         if isinstance(cache, BatchQSAKVCache):
             out = self._attend_rows(x, q, k, v, ik, cache, positions)
         else:
@@ -3502,7 +3511,7 @@ class Attention(nn.Module):
             import time
             t0 = time.perf_counter()
         out = out.transpose(0, 2, 1, 3).reshape(B, L, -1)
-        out = self.o_proj(out * mx.sigmoid(gate))
+        out = self.o_proj(out * gate)
         if prof:
             _prof_mark("a.out", self._li, out, t0)
         return out
