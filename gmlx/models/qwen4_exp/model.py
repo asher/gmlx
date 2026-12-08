@@ -103,7 +103,7 @@ class ModelArgs(BaseModelArgs):
     # Dense FFN width when num_experts is 0 (Qwen4 dense): one per layer.
     intermediate_size: Optional[Union[int, List[int]]] = None
     mtp_intermediate_size: Optional[int] = None
-    # The GGUF's tokenizer.ggml.pre; "qwen4" marks a Qwen4 file.
+    # The GGUF's tokenizer.ggml.pre; QWEN4_PRE marks a Qwen4 file.
     tokenizer_pre: str = ""
     moe_intermediate_size: int = 640
     shared_expert_intermediate_size: int = 640
@@ -154,6 +154,25 @@ class ModelArgs(BaseModelArgs):
         """The dense FFN width of ``layer_idx`` (a model with no experts)."""
         ff = self.intermediate_size
         return ff[layer_idx] if isinstance(ff, list) else int(ff)
+
+
+# The tokenizer.ggml.pre of a Qwen4 file. Qwen4 and Qwen3.8-Flash-Next share
+# the GGUF arch qwen4exp and the model_type qwen4_exp; Flash-Next's files
+# carry "qwen35".
+QWEN4_PRE = "qwen4"
+
+
+def is_qwen4(config) -> bool:
+    """Whether ``config`` (ModelArgs, or a config dict, its text_config
+    read too) is a Qwen4 file's rather than Qwen3.8-Flash-Next's, for the
+    defaults measured on Qwen4 alone."""
+    if isinstance(config, dict):
+        text = config.get("text_config")
+        pre = config.get("tokenizer_pre") or (
+            text.get("tokenizer_pre") if isinstance(text, dict) else None)
+    else:
+        pre = getattr(config, "tokenizer_pre", None)
+    return pre == QWEN4_PRE
 
 
 # Norms

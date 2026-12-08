@@ -19,18 +19,29 @@ from gmlx.models.qwen4_exp.model import ModelArgs, ensure_registered
 from gmlx.models.qwen4_exp.mtp import Qwen4ExpSpecLM
 from gmlx.spec.dflash_drafter import DFlash2Drafter, DFlashConfig
 from gmlx.spec.mtp_load import (_QWEN4_MTP_BATCH_CAP,
+                                _dflash2_width_family,
                                 _stamp_dflash2_width_cap,
-                                _stamp_mtp_width_cap)
+                                _stamp_qwen4exp_mtp_width_cap)
 from test_config_synth import _QWEN4EXP_SHAPES, _qwen4exp_meta
 
 CAPTURE = (1, 2)
 BLOCK = 4
 
 
-def _target():
+# tokenizer.ggml.pre of a Qwen4 file and of a Qwen3.8-Flash-Next one, which
+# share the arch and model_type.
+QWEN4, FLASH_NEXT = "qwen4", "qwen35"
+
+
+def _config(pre=QWEN4):
+    meta = _qwen4exp_meta(True, True)
+    meta["tokenizer.ggml.pre"] = pre
+    return synthesize_config(meta, _QWEN4EXP_SHAPES)
+
+
+def _target(pre=QWEN4):
     ensure_registered()
-    cfg = synthesize_config(_qwen4exp_meta(True, True), _QWEN4EXP_SHAPES)
-    lm = Qwen4ExpSpecLM(ModelArgs.from_dict(cfg))
+    lm = Qwen4ExpSpecLM(ModelArgs.from_dict(_config(pre)))
     mx.random.seed(0)
     flat = [(k, (mx.random.normal(v.shape) * 0.1).astype(v.dtype))
             for k, v in nn.utils.tree_flatten(lm.parameters())]
@@ -158,13 +169,14 @@ def test_the_qwen4_dflash2_drafter_stamps_its_batch_width(monkeypatch):
     lm = _target()
     d = _drafter(lm)
     monkeypatch.delenv("MLX_VLM_GGUF_SPEC_WIDTH_CAP", raising=False)
-    _stamp_dflash2_width_cap(d, "qwen4_exp", target=lm, log=_quiet)
+    family = _dflash2_width_family(_config())
+    _stamp_dflash2_width_cap(d, family, target=lm, log=_quiet)
     assert (d.mtp_width_cap, d.mtp_width_limit) == (2, 8)
     assert spec._mtp_width_cap(d, lm) == 2 and d.batch_park
     # A model's speculative_width_cap widens it up to the drafter's 8 rows.
     for raw, cap in (("4", 4), ("12", 8), ("0", 8)):
         monkeypatch.setenv("MLX_VLM_GGUF_SPEC_WIDTH_CAP", raw)
-        _stamp_dflash2_width_cap(d, "qwen4_exp", target=lm, log=_quiet)
+        _stamp_dflash2_width_cap(d, family, target=lm, log=_quiet)
         assert d.mtp_width_cap == cap, raw
     monkeypatch.delenv("MLX_VLM_GGUF_SPEC_WIDTH_CAP")
     # Another family's DFlash 2 drafter drafts one row.
@@ -173,12 +185,31 @@ def test_the_qwen4_dflash2_drafter_stamps_its_batch_width(monkeypatch):
     assert not d.batch_park
     # The native head: the routed-expert cap of 1 gives way to the measured
     # one.
-    _stamp_mtp_width_cap(d, "qwen4_exp", target=lm, log=lambda *a, **k: None)
-    assert d.mtp_width_cap == 1
-    _stamp_mtp_width_cap(d, "qwen4_exp", target=lm,
-                         measured_cap=_QWEN4_MTP_BATCH_CAP,
-                         log=lambda *a, **k: None)
-    assert d.mtp_width_cap == _QWEN4_MTP_BATCH_CAP == 8
+    _stamp_qwen4exp_mtp_width_cap(d, _config(), target=lm, log=_quiet)
+    assert d.mtp_width_cap == _QWEN4_MTP_BATCH_CAP == 8 and d.batch_park
+
+
+@pytest.mark.parametrize("width", ["", "4"])
+def test_flash_next_keeps_one_request_with_either_drafter(monkeypatch, width):
+    """Qwen3.8-Flash-Next shares Qwen4's model_type, not its measured
+    widths: its MTP head and DFlash 2 drafter speculate for one request,
+    which no setting raises."""
+    lm = _target(FLASH_NEXT)
+    d = _drafter(lm)
+    monkeypatch.setenv("MLX_VLM_GGUF_SPEC_WIDTH_CAP", width)
+    cfg = _config(FLASH_NEXT)
+    _stamp_dflash2_width_cap(d, _dflash2_width_family(cfg), target=lm,
+                             log=_quiet)
+    assert (d.mtp_width_cap, d.mtp_width_limit) == (1, 1)
+    assert spec._mtp_width_cap(d, lm) == 1 and not d.batch_park
+    _stamp_qwen4exp_mtp_width_cap(d, cfg, target=lm, log=_quiet)
+    assert (d.mtp_width_cap, d.mtp_width_limit) == (1, 1)
+    assert spec._mtp_width_cap(d, lm) == 1 and not d.batch_park
+    # A VLM config nests the text config.
+    assert _dflash2_width_family({"model_type": "qwen4_exp",
+                                  "text_config": _config()}) == "qwen4"
+    assert _dflash2_width_family({"model_type": "qwen4_exp",
+                                  "text_config": cfg}) == "qwen4_exp"
 
 
 def _alone(lm, prompt, n, pick=None):
@@ -267,14 +298,16 @@ def test_the_batched_loop_emits_each_rows_greedy_tokens(monkeypatch, oracle):
     assert max(seen_rows) == 3 and min(seen_rows) >= 1
 
 
-@pytest.mark.parametrize("rows", [2, 3])
-def test_a_qwen4_dflash2_batch_of_three_decodes_plain(monkeypatch, rows):
+@pytest.mark.parametrize("pre, rows", [(QWEN4, 2), (QWEN4, 3), (FLASH_NEXT, 2)])
+def test_a_qwen4_dflash2_batch_of_three_decodes_plain(monkeypatch, pre, rows):
     """At the loader's width cap a Qwen4 DFlash 2 batch of 2 speculates and
-    a batch of 3 decodes plain; each row emits its own greedy tokens."""
-    lm = _target()
+    a batch of 3 decodes plain, as a Qwen3.8-Flash-Next batch of 2 does;
+    each row emits its own greedy tokens."""
+    lm = _target(pre)
     d = _drafter(lm)
     monkeypatch.delenv("MLX_VLM_GGUF_SPEC_WIDTH_CAP", raising=False)
-    _stamp_dflash2_width_cap(d, "qwen4_exp", target=lm, log=_quiet)
+    _stamp_dflash2_width_cap(d, _dflash2_width_family(_config(pre)),
+                             target=lm, log=_quiet)
     drafted = []
     real = DFlash2Drafter._draft_rows
 
@@ -304,7 +337,7 @@ def test_a_qwen4_dflash2_batch_of_three_decodes_plain(monkeypatch, rows):
             if t is not None:
                 hist[o].append(int(t))
     assert hist == refs
-    if rows == 2:
+    if rows == 2 and pre == QWEN4:
         assert drafted and set(drafted) == {2}
     else:
         assert drafted == []

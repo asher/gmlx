@@ -72,7 +72,7 @@ MTP_ARCH = "qwen4exp-mtp"
 # (0 lifts the cap). An empty ladder drafts the fixed block.
 DRAFT_LADDER_DEFAULT = "0.9:5,0.5:3,0:1"
 # By the target file's tokenizer pre-type: a Qwen4 head drafts two at most.
-DRAFT_LADDER_BY_PRE = {"qwen4": "0.5:2,0:1"}
+DRAFT_LADDER_BY_PRE = {q4.QWEN4_PRE: "0.5:2,0:1"}
 STREAK_CAP_DEFAULT = 3
 BLOCK_LADDER = 6
 BLOCK_FIXED = 4
@@ -167,9 +167,12 @@ class Qwen4ExpSpecHooks:
     # prefix and the width the first call kept: the trims add up and the
     # recurrent leaves are set from the sink.
     speculative_rollback_repeatable = True
-    # A verify past 8 rows steps to slower kernels, at 9 rows and again at
-    # 17, which cost a long context copy more than it adds.
-    spec_copy_rows = 8
+    @property
+    def spec_copy_rows(self) -> Optional[int]:
+        """On Qwen4 a verify past 8 rows steps to slower kernels, at 9 rows
+        and again at 17, which cost a long context copy more than it adds.
+        Not measured on Qwen3.8-Flash-Next, which keeps the default."""
+        return 8 if q4.is_qwen4(self.model.args) else None
 
     @property
     def ragged_spec_rollback(self) -> bool:
