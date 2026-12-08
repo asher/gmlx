@@ -43,6 +43,19 @@ class _Reading(Model):
         return super().__call__(*a, **kw)
 
 
+class _Generating(_Reading):
+    """The stub model with the logits a first token and a decode step
+    sample, and the drafter's hidden, its forward's last layer."""
+
+    def __call__(self, *a, **kw):
+        out = super().__call__(*a, **kw)
+        self.hidden = mx.zeros((1, 1, 4)) + 1
+        out.logits = mx.zeros((1, 1, 8))
+        out.hidden_states = [self.hidden]
+        out.shared_kv_states = None
+        return out
+
+
 def _logged(monkeypatch, log):
     """Log each evaluation and each mark of a pass submitted."""
     for name in ("eval", "async_eval"):
@@ -115,6 +128,9 @@ def held(monkeypatch):
         return True
 
     monkeypatch.setattr(snapshot, "ckpt_store", store)
+    monkeypatch.setattr(snapshot, "retirement_store",
+                        lambda manager, mode, seq, cache, **kw: store(
+                            manager, seq, cache))
     drops: list = []
     sizes: dict = {}
 
@@ -126,9 +142,10 @@ def held(monkeypatch):
 
     monkeypatch.setattr(tpr, "drop_held_tables", drop)
 
-    def prefill(loop):
+    def prefill(loop, cls=None):
         folds, mtp = LOOPS[loop]
-        run(monkeypatch, _Reading(log, folds), N, R, mtp=mtp)
+        return run(monkeypatch, (cls or _Reading)(log, folds), N, R,
+                   mtp=mtp)["batch"]
 
     def hold(nbytes):
         model = type("Model", (), {})()
@@ -228,3 +245,101 @@ def test_the_generate_step_chunk_loop_stores_after_the_chunk_s_evaluation(
     gen.close()
     assert held.at == [True, True], log
     assert _in_order(log), log
+
+
+def _greedy(x):
+    return mx.argmax(x, axis=-1)
+
+
+def _retiring(monkeypatch, batch):
+    """The stash the plain checkpoint arm leaves on the batch's first
+    cache: generate() stores the whole prompt from it, and the decode's
+    filter the retiring row."""
+    import gmlx.cache.retire_key as rk
+
+    monkeypatch.setattr(snapshot, "ckpt_replay_stands_in",
+                        lambda *a, **k: False)
+    monkeypatch.setattr(snapshot, "ckpt_full_store_redundant",
+                        lambda m: False)
+    monkeypatch.setattr(snapshot, "ckpt_supported", lambda *a, **k: True)
+    monkeypatch.setattr(snapshot, "decode_ckpt_tick", lambda *a, **k: None)
+    monkeypatch.setattr(rk, "next_turn_lcp", lambda *a, **k: None)
+    batch.prompt_cache[0]._kq_apc_retire = {
+        "full_ids": list(range(N)), "extra_hash": 0, "mode": "ckpt",
+        "apc_meta": batch._apc_meta[0], "render_ctx": None,
+        "manager": batch._apc_manager, "gen": []}
+
+
+@pytest.mark.parametrize("loop", ["plain", "fold"])
+def test_a_holder_drops_its_own_table_at_the_whole_prompt_store(
+        held, monkeypatch, loop):
+    # generate() forwards the prompt's last column, which reads the held
+    # table, and evaluates it with the first token before the whole-prompt
+    # store a continuation restores from. Hy4-flash's worker (this thread)
+    # holds its 63 GB table beside 10 GB free: the store, 10 GB short with
+    # no table as room, drops the table inline, as on main, and its stock
+    # make_room reads 73 GB free.
+    batch = held.prefill(loop, _Generating)
+    _retiring(monkeypatch, batch)
+    model = held.hold(63 * GB)
+    held.room["need"] = 20 * GB
+    stores = len(held.at)
+    try:
+        batch.generate(_greedy, lambda tok: False)
+        assert held.at[stores:] == [True], held.log
+        assert held.drops == [threading.get_ident()]
+        assert held.seen == [(20 * GB, 73 * GB, 73 * GB)]
+    finally:
+        th.released(model)
+
+
+def test_a_holder_drops_its_own_table_at_a_row_s_retirement_store(
+        held, monkeypatch):
+    # A row decodes a step, whose forward reads the held table, and ends
+    # on the next emit, which forwards nothing. The batch's filter runs the
+    # row's retirement store, which the next turn restores from: 10 GB
+    # short with no table as room, it drops the worker's own table inline,
+    # as on main, and its stock make_room reads 73 GB free.
+    batch = held.prefill("plain", _Generating)
+    _retiring(monkeypatch, batch)
+    batch.max_tokens = [2]
+    gen = batch.generate(_greedy, lambda tok: False)
+    model = held.hold(63 * GB)
+    held.room["need"] = 20 * GB
+    stores = len(held.at)
+    try:
+        assert [r.finish_reason for r in gen.next()] == [None]
+        assert [r.finish_reason for r in gen.next()] == ["length"]
+        assert held.at[stores:] == [True], held.log
+        assert held.drops == [threading.get_ident()]
+        assert held.seen == [(20 * GB, 73 * GB, 73 * GB)]
+    finally:
+        th.released(model)
+
+
+def test_generate_evaluates_the_drafter_s_hidden_before_the_stores(
+        held, monkeypatch):
+    # On a speculative batch the drafter's hidden is the last column's
+    # forward too, which reads the held table. generate() evaluates it
+    # with the first token and the cache, in the one evaluation it runs,
+    # before it marks the pass for the stores after it.
+    from gmlx._vendor.mlx_vlm.generate.ar import PromptProcessingBatch
+    from gmlx.upstream.patching import root
+    from prefill_loop import make_batch
+
+    model = _Generating(held.log, False)
+    batch = make_batch(model, 1, mtp=True)
+    batch._apc_harvest_enabled = False
+    real = mx.eval
+
+    def evaluated(*a, **k):
+        if any(x is getattr(model, "hidden", None) for x in a):
+            held.log.append("hidden")
+        return real(*a, **k)
+
+    monkeypatch.setattr(mx, "eval", evaluated)
+    gen = root(PromptProcessingBatch.generate)(batch, _greedy,
+                                               lambda tok: False)
+    log = held.log
+    assert gen.hidden is model.hidden
+    assert "hidden" in log and log.index("hidden") < log.index("mark"), log

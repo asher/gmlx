@@ -1803,6 +1803,9 @@ class GenerationBatch:
         # gmlx: the rows' settings as of the tokens this step emits.
         rows = _rows_for(self, self.uids)
         tokens, lp_list, top_idx_list, top_lp_list = self._step()
+        # gmlx: the step submitted its forward, so the retirement store of
+        # a row that leaves the batch may drop a held table.
+        _pass_submitted()
 
         keep = []
         responses = []
@@ -2890,7 +2893,14 @@ class PromptProcessingBatch:
         eval_targets.extend(a for a in (first_lps, top_idx, top_lp) if a is not None)
         if rope_deltas is not None:
             eval_targets.append(rope_deltas)
+        # gmlx: the drafter's hidden is the forward's too, which reads a
+        # held table: evaluated here with the rest, not in the first round.
+        if speculative and gen_batch.hidden is not None:
+            eval_targets.append(gen_batch.hidden)
         mx.eval(*eval_targets)
+        # gmlx: every read of a held table this forward built has run, so
+        # the prompt cache stores below and after may drop it.
+        _pass_submitted()
 
         # APC: harvest the post-prefill K/V into hashed blocks. Done after the
         # final prefill forward but before the cache references are released
