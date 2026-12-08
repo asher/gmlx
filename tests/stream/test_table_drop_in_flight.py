@@ -334,9 +334,10 @@ def test_a_drop_a_watch_lists_is_in_the_memory_measured_before_it(
     or a decode step that gathers from the held map. Another
     thread, as the governor's tick does, measures MLX's active memory and
     then watches the drops (``watch_drops``): each time it lists the
-    table, the table's bytes were in the memory it measured, also while
-    the drop waits for the worker's steps. Once the drop is done it lists
-    it no more, and the bytes are out of memory."""
+    table before the drop marked it gone, the table's bytes were in the
+    memory it measured, also while the drop waits for the worker's steps.
+    Once the drop is done it lists it no more, and the bytes are out of
+    memory."""
     path, table = q4_gguf
     assert capacity.decide_cap([(path, None)])
     ts.allow_table_hold(path)
@@ -382,7 +383,9 @@ def test_a_drop_a_watch_lists_is_in_the_memory_measured_before_it(
         listed = 0
         while not done.is_set():
             m = mx.get_active_memory()
-            if h in th.watch_drops():
+            # A table gone and not yet released is watched while its
+            # bytes leave: the measure may hold a part of them.
+            if h in th.watch_drops() and not h.gone:
                 listed += 1
                 assert m >= full - held / 2, (listed, full - m, held)
             time.sleep(0.001)
@@ -669,6 +672,46 @@ def test_a_load_s_drop_of_an_array_of_file_bytes_is_gone_before_it_leaves(
         assert listed and measured >= full - nbytes / 2, (
             listed, full - measured, nbytes)
         assert h not in th.watch_drops() and h.left == nbytes
+        assert full - mx.get_active_memory() >= 0.9 * nbytes
+    finally:
+        src = getattr(table, "_kq_table_source", None)
+        if src is not None:
+            src.close()
+
+
+def test_a_load_s_drop_is_watched_until_its_array_of_file_bytes_leaves(
+        hy_gguf, monkeypatch):
+    """The load's own drop of Hy4-flash's table told the holder gone and
+    still holds the array of the file's bytes: a shed that measures the
+    memory then finds the table in it, and its watch lists the table, so
+    its bytes read back as the load's drop. After the drop the watch
+    lists it no more."""
+    import gmlx.stream.table_pread as tpr
+
+    monkeypatch.setattr(th, "_LETTING_GO", [], raising=False)
+    model = _HyModel()
+    table = model.model.engram_embed
+    try:
+        sources = tpr.load_table_sources([hy_gguf], "hy_v4_flash")
+        tpr.install_deferred_tables(model, sources)
+        (h,) = th._HOLDERS.values()
+        nbytes = h.nbytes
+        mx.clear_cache()
+        full = mx.get_active_memory()
+        seen: list = []
+        released = th.released
+
+        def told(m):
+            released(m)
+            seen.append((h.gone, mx.get_active_memory(), th.watch_drops()))
+
+        monkeypatch.setattr(th, "released", told)
+        assert tpr.drop_held_tables(model) == nbytes
+        (gone, measured, watched), = seen
+        assert gone and measured >= full - nbytes / 2
+        assert any(h is w for w in watched)
+        assert th.dropped_for_others(watched, None) == nbytes
+        assert th.watch_drops() == [] and th._LETTING_GO == []
         assert full - mx.get_active_memory() >= 0.9 * nbytes
     finally:
         src = getattr(table, "_kq_table_source", None)
