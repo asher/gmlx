@@ -1060,8 +1060,9 @@ def _retire_largest(gen, st: _GovState) -> RetireOutcome:
     if victim is None:
         return RetireOutcome.NONE
     st.shed_asked_from = st.tick_asked_from
-    st.shed_watch = watch_drops()
+    # The memory first: a table watched after it was in it.
     before = mx.get_active_memory()
+    st.shed_watch = watch_drops()
     pending = _shed_transient_bytes(gen, st)
     if not tg._rebuild_row(gen, tg_st, victim):
         _refused(st, "retire", victim)
@@ -1097,8 +1098,9 @@ def _fail_largest(gen, st: _GovState, why: str) -> bool:
     if victim is None:
         return False
     st.shed_asked_from = st.tick_asked_from
-    st.shed_watch = watch_drops()
+    # The memory first: a table watched after it was in it.
     before = mx.get_active_memory()
+    st.shed_watch = watch_drops()
     if not tg._fail_row_permanently(gen, tg_st, victim, why):
         _refused(st, "red fail", victim)
         return False
@@ -1449,8 +1451,9 @@ def _governor_tick(gen) -> None:
         _enter(gen, st, ORANGE, ws, margin)
         if not _refusal_backoff(st) and _shed_allowed(st):
             st.shed_asked_from = st.tick_asked_from
-            st.shed_watch = watch_drops()
+            # The memory first: a table watched after it was in it.
             before = mx.get_active_memory()
+            st.shed_watch = watch_drops()
             freed = _evict_registered(st.evict_fraction)
             mx.clear_cache()
             _STATS["orange_evictions"] += 1
