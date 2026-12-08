@@ -16,6 +16,7 @@ def _park(monkeypatch):
                 "GMLX_MTP_RESUME"):
         monkeypatch.delenv(var, raising=False)
     monkeypatch.setattr(spec, "_PLAIN_STEP_MS", {})
+    monkeypatch.setattr(spec, "_PARK_NEVER", {})
     monkeypatch.setattr(spec, "_PARK_ON", True)
     monkeypatch.setattr(spec, "_PARK_WINDOW", 3)
     monkeypatch.setattr(spec, "_PARK_PROBE", 4)
@@ -312,3 +313,150 @@ def test_a_parked_batch_rearms_with_resume_off(monkeypatch):
     _drive_armless(d, B=2, max_tokens=60, lm=lm, rounds=16)
     assert set(lm.plain_widths) == {2}
     assert len(d.prefill_calls) >= 2
+
+
+# Served rounds of 2 tokens a row and the plain step of their width, by
+# file class (FX, M5 Max): 8 rows on UD-Q8_K_XL (BF16 projections), 8 rows
+# on Q4_K_S (k-quant ones), 7 rows on UD-Q8_K_XL.
+CLASSES = {
+    "bf16-8": (8, 31.6, 15.62, True),
+    "kquant-8": (8, 20.7, 12.23, False),
+    "bf16-7": (7, 26.2, 14.83, False),
+}
+
+
+@pytest.mark.parametrize("tokens", [1.83, 2.0])
+@pytest.mark.parametrize("cls", list(CLASSES))
+def test_a_width_no_acceptance_wins_decodes_plain_for_the_process(cls,
+                                                                  tokens):
+    """A window whose median round takes longer than the 2 plain steps its
+    rows emit at most loses whatever its drafts accept: on UD-Q8_K_XL 8
+    rows decode plain for the process, this batch and every later one.
+    On Q4_K_S, and at 7 rows, the window's acceptance decides."""
+    width, round_ms, plain_ms, never = CLASSES[cls]
+    lm = object()
+    spec._PLAIN_STEP_MS[(id(lm), width)] = [plain_ms]
+    p = _BatchPark(lm)
+    for _ in range(2):
+        assert p.spec_round(width, round_ms, tokens, 2) is None
+    lost = p.spec_round(width, round_ms, tokens, 2)
+    assert (lost is not None) == never
+    assert p.never(width) == never
+    later = _BatchPark(lm)
+    assert later.never(width) == never and later.ready(width) != never
+    assert not later.never(width - 1) and later.ready(width - 1)
+    if never:
+        # The cooldown runs out; the width stays plain.
+        for _ in range(p.left):
+            p.plain_round(width, plain_ms)
+        assert p.left <= 0 and not p.ready(width)
+
+
+def test_a_probe_finds_a_width_no_acceptance_wins():
+    """No plain step known: the window parks for a probe, and the probe's
+    steps show the round lost at any acceptance."""
+    lm = object()
+    p = _BatchPark(lm)
+    for _ in range(3):
+        p.spec_round(8, 31.6, 2.0, 2)
+    assert p.pending is not None and not p.never(8)
+    for _ in range(p.left):
+        p.plain_round(8, 15.62)
+    assert p.never(8) and not p.ready(8)
+
+
+def test_a_block_of_one_is_never_judged_by_its_bound():
+    """A round with no drafts emits one token a row whatever it costs: its
+    window's acceptance decides."""
+    lm = object()
+    spec._PLAIN_STEP_MS[(id(lm), 2)] = [1e-6]
+    p = _BatchPark(lm)
+    for _ in range(3):
+        lost = p.spec_round(2, 25.0, 1.0, 1)
+    assert lost is not None and not p.never(2)
+
+
+class _EchoDrafter(_ArmableDrafter):
+    """Drafts the echo target's next token, so every draft is accepted:
+    rounds of 2 tokens a row."""
+
+    def draft_block(self, b, hidden, kv, n, sampler, dtype, **kw):
+        self.draft_calls.append(int(b.shape[0]))
+        return ((b + 1) % VOCAB)[:, None].astype(dtype)
+
+
+class _CaptureEchoLM(_VerifyEchoLM):
+    """Echo target with plain step capture: a parked batch's steps would
+    come with their capture (counted apart from plain steps)."""
+
+    plain_step_capture = True
+
+    def __init__(self):
+        super().__init__()
+        self.capture_widths = []
+
+    def __call__(self, x, cache=None, return_hidden=False,
+                 return_shared_kv=False, **kw):
+        out = super().__call__(x, cache, return_hidden=return_hidden,
+                               return_shared_kv=return_shared_kv, **kw)
+        if return_hidden and not return_shared_kv:
+            self.verify_widths.pop()
+            self.capture_widths.append(int(x.shape[0]))
+        return out
+
+
+def test_the_loop_runs_a_width_no_acceptance_wins_plain(monkeypatch):
+    """A batch of two whose rounds of 2 tokens a row lose to 2 plain steps
+    decodes plain to its end after its window, as a batch over the cap
+    does: no re-arm, no capture with its steps. The next batch of two on
+    the target forms plain and never arms. Every row stays the echo
+    chain."""
+    monkeypatch.setattr(spec, "_PARK_COOLDOWN", 2)
+    monkeypatch.setattr(spec, "_RESUME_MIN_REMAINING", 0)
+    lm = _CaptureEchoLM()
+    spec._PLAIN_STEP_MS[(id(lm), 2)] = [1e-6]
+    d = _EchoDrafter(cap=0)
+    d.batch_park = True
+    out, lm, _ = _drive_armless(d, B=2, max_tokens=60, lm=lm)
+    for r in range(2):
+        seq = [t[r] for t, _ in out if t[r] is not None]
+        assert seq == [(r + 2 + i) % VOCAB for i in range(len(seq))], r
+    assert [m["round_len"] for _, m in out[1:7]] == [2] * 6
+    assert spec._park_never(lm, 2)
+    assert len(d.prefill_calls) == 1
+    assert len(lm.plain_widths) > 10 and set(lm.plain_widths) == {2}
+    assert lm.capture_widths == []
+    spec._width_cap_logged.clear()
+    d2 = _EchoDrafter(cap=0)
+    d2.batch_park = True
+    lm.plain_widths.clear()
+    lm.verify_widths.clear()
+    out, _, _ = _drive_armless(d2, B=2, max_tokens=20, lm=lm)
+    assert d2.prefill_calls == [] and d2.draft_calls == []
+    assert lm.verify_widths == [] and lm.capture_widths == []
+    assert set(lm.plain_widths) == {2}
+    assert any("at formation" in m for m in spec._width_cap_logged)
+
+
+def test_a_row_joining_into_a_width_no_acceptance_wins_trips_first():
+    """A batch of three speculates; a row joins into four rows, a width
+    no acceptance wins on the target: the batch trips to plain decode
+    before the join pays a seed, and the joined row streams with the
+    others."""
+    from test_mtp_width_cap import (_drive, _FakeCache, _FakeLM,
+                                    _queue_injection, _StrictDrafter)
+    from types import SimpleNamespace
+
+    d = _StrictDrafter(cap=8)
+    d.batch_park = True
+    model = SimpleNamespace()
+    lm = _FakeLM()
+    spec._PARK_NEVER[(spec._plain_key(lm), 4)] = (31.6, 2, 15.62)
+    _queue_injection(model, lm)
+    out, _, _ = _drive(d, B=3, max_tokens=4, model=model, lm=lm,
+                       prompt_cache=[_FakeCache(width=3)])
+    assert d.shared_kv_calls == 1         # armed at formation (3 rows)
+    assert d.forward_calls == []          # then never drafted or seeded
+    assert out and all(meta["round_len"] == 1 for _, meta in out)
+    assert len(out[0][0]) == 4
+    assert any("park: B=4" in m for m in spec._width_cap_logged)
