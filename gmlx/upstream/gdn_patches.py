@@ -357,7 +357,8 @@ def _patch_qwen3next_split_gdn(model) -> None:
 # The gated-delta kernels of this file write their math out:
 # metal::fast::exp, log and rsqrt, and metal::precise::divide, the forms
 # MLX's JIT gives the bare calls and "/" (the same bits on every float32
-# input), so their bits do not depend on the compile mode.
+# input), and the decode norm's squares as metal::fma, the form it
+# contracts them to, so their bits do not depend on the compile mode.
 
 _GDN_FUSED_DECODE_TEMPLATE = r"""
     constexpr int n_per_t = Dk / 32;
@@ -430,7 +431,7 @@ _GDN_FUSED_DECODE_TEMPLATE = r"""
         out = simd_sum(out);
         for (int i = 0; i < n_per_t; ++i) o_state[n_per_t * lane + i] = (StT)state[i];
         my_out[td] = out;
-        if (lane == 0) my_sumsq += out * out;
+        if (lane == 0) my_sumsq = metal::fma(out, out, my_sumsq);
     }
 
     if (lane == 0) sumsq_sh[sg] = my_sumsq;
@@ -542,7 +543,7 @@ _GDN_SPREAD_NORM = r"""
     threadgroup_barrier(mem_flags::mem_threadgroup);
     if (t < (uint)NG) {
         float s = 0.0f;
-        for (int i = 0; i < GS; ++i) { float o = o_sh[t * GS + i]; s += o * o; }
+        for (int i = 0; i < GS; ++i) { float o = o_sh[t * GS + i]; s = metal::fma(o, o, s); }
         g_sh[t] = s;
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -584,7 +585,8 @@ def _gdn_spread_src(replay: bool, split: bool) -> str:
         rows,
         ("    float my_sumsq = 0.0f;\n", ""),
         ("int dv = sg * n_dv + td;", "int dv = part * rows_tg + sg * n_dv + td;"),
-        ("        my_out[td] = out;\n        if (lane == 0) my_sumsq += out * out;\n",
+        ("        my_out[td] = out;\n"
+         "        if (lane == 0) my_sumsq = metal::fma(out, out, my_sumsq);\n",
          "        if (lane == 0)\n            atomic_store_explicit(((device atomic_float*)o_raw)"
          " + n * Dv + dv, out, memory_order_relaxed);\n"))
     cs = (_sub(_GDN_CS_QK, ("&& sg == 0)", "&& sg == 0 && part == 0)"))
