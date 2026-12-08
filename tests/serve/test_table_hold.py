@@ -871,6 +871,188 @@ def test_a_join_on_another_model_into_the_table_s_room_waits_for_its_step(
         q4.stop()
 
 
+def _join_beside(monkeypatch, free, projected, pool=0):
+    """A join of ``projected`` on a third model's worker. The gate's
+    projection and the governor read ``free["b"]`` with the held tables as
+    room; the prompt cache pool has ``pool`` bytes to give, which its
+    evict frees into ``free["b"]``. The bytes evicted, a list."""
+    import types
+
+    import gmlx.serve.governor as gov
+    import gmlx.serve.memory as sm
+
+    monkeypatch.setattr(sm, "project_admission", lambda gen, cands: (
+        projected, free["b"] + th.reclaimable_bytes(), "kv"))
+    monkeypatch.setattr(gov, "shortfall_eviction_due", lambda gen: True)
+    monkeypatch.setattr(gov, "_headroom_and_ws", lambda margin: (
+        free["b"] + th.reclaimable_bytes(), 120e9))
+    monkeypatch.setattr(gov, "_demand_bytes", lambda gen, st: (0.0, 0.0))
+    monkeypatch.setattr(gov, "_shortfall_spec", lambda gen: None)
+    monkeypatch.setattr(gov.mx, "clear_cache", lambda: None)
+    evicted: list = []
+
+    def evict(n):
+        n = min(n, pool - sum(evicted))
+        evicted.append(n)
+        free["b"] += n
+        return n
+
+    mgr = types.SimpleNamespace(
+        reclaimable_bytes=lambda: pool - sum(evicted), evict_bytes=evict)
+    monkeypatch.setattr(gov, "_shortfall_pool", lambda gen: mgr)
+    return evicted
+
+
+def _asked_by_load(nbytes):
+    """A load on another thread asks for ``nbytes`` of held tables
+    without waiting."""
+    load = threading.Thread(
+        target=lambda: th.reclaim_held_tables(nbytes, wait=False))
+    load.start()
+    load.join(5)
+
+
+@pytest.mark.parametrize("hy_gb", [63, 5])
+def test_a_join_waits_on_the_drop_it_asked_for_and_asks_no_other_table(
+        monkeypatch, hy_gb):
+    # 10 GB free beside two other workers' tables, Qwen4's 14 GB and
+    # Hy4-flash's. A 20 GB join on a third model fits once Qwen4's table
+    # drops: the gate asks for it and declines, and declines again while
+    # Qwen4's step runs, asking for no other table; with Hy4-flash's table
+    # the smaller, the governor's read counts the drop as room too. On
+    # main, with Qwen4's table read from the file, the join is admitted at
+    # once and Hy4-flash keeps its table; here it is admitted after
+    # Qwen4's step, and Hy4-flash keeps its table too.
+    import gmlx.serve.admit_gate as ag
+    import gmlx.serve.governor as gov
+    from test_admit_gate import FakeGen as AdmitGen
+
+    monkeypatch.setattr(th, "_WAIT_S", 3.0)
+    free = {"b": 10 * GB}
+    evicted = _join_beside(monkeypatch, free, 20 * GB)
+    hy = _Paced(monkeypatch, hy_gb * GB, free)
+    q4 = _Paced(monkeypatch, 14 * GB, free, early=True)
+    gen = AdmitGen(rows=1)
+    gen._kq_governor = gov._GovState()
+    try:
+        assert ag._should_decline(gen) is True
+        assert q4.holder.asked and not hy.holder.asked
+        assert ag._should_decline(gen) is True
+        assert not hy.holder.asked
+        q4.step()
+        assert ag._should_decline(gen) is False
+        assert not hy.holder.asked and evicted == []
+    finally:
+        q4.stop()
+        hy.stop()
+
+
+def test_a_join_the_pool_covers_beside_a_drop_a_load_asked_for_is_admitted(
+        monkeypatch):
+    # A load asked for Hy4-flash's 63 GB table, which drops at Hy4-flash's
+    # next step. A join on a third model is 2 GB short beside it, which
+    # the prompt cache pool covers. The join does not count on that
+    # drop: the pool gives the 2 GB and the join is admitted now, as on
+    # main.
+    import types
+
+    import gmlx.serve.governor as gov
+
+    monkeypatch.setattr(th, "_WAIT_S", 3.0)
+    short = {"b": 2e9}
+    monkeypatch.setattr(gov, "shortfall_eviction_due", lambda gen: True)
+    monkeypatch.setattr(gov, "_admission_shortfall",
+                        lambda gen, st, projected: short["b"])
+    monkeypatch.setattr(gov, "_shortfall_spec", lambda gen: None)
+    monkeypatch.setattr(gov.mx, "clear_cache", lambda: None)
+    evicted: list = []
+
+    def evict(n):
+        evicted.append(n)
+        short["b"] = -1.0
+        return n
+
+    gen = types.SimpleNamespace(
+        _kq_governor=gov._GovState(),
+        apc_manager=types.SimpleNamespace(reclaimable_bytes=lambda: 10e9,
+                                          evict_bytes=evict))
+    hy = _Stepper(monkeypatch, TABLE)
+    try:
+        load = threading.Thread(
+            target=lambda: th.reclaim_held_tables(TABLE, wait=False))
+        load.start()
+        load.join(5)
+        assert hy.holder.asked and th.reclaimable_bytes() == 0
+        fits, took = _quick(gov.cover_admission_shortfall, gen, 5e9, 0.0)
+        assert fits is True and took < 1.0 and evicted == [2e9]
+        assert hy.drops == []
+    finally:
+        hy.stop()
+
+
+def test_a_join_beside_a_drop_a_load_asked_for_takes_the_pool_now(
+        monkeypatch):
+    # A load asked for Hy4-flash's 63 GB table, which drops at Hy4-flash's
+    # next step. A 12 GB join on a third model beside 10 GB free is 2 GB
+    # short, which the prompt cache pool covers. On main, where that load
+    # waits for the drop with the table in memory, the cover evicts the
+    # 2 GB and the join is admitted now: here too, and the room of the
+    # load's drop stays the load's.
+    import gmlx.serve.admit_gate as ag
+    import gmlx.serve.governor as gov
+    from test_admit_gate import FakeGen as AdmitGen
+
+    import gmlx.serve.memory as sm
+
+    monkeypatch.setattr(th, "_WAIT_S", 3.0)
+    monkeypatch.setattr(sm, "admission_slack_bytes", lambda gen, n: GB / 2)
+    free = {"b": 10 * GB}
+    evicted = _join_beside(monkeypatch, free, 12 * GB, pool=10 * GB)
+    hy = _Paced(monkeypatch, 63 * GB, free)
+    gen = AdmitGen(rows=1)
+    gen._kq_governor = gov._GovState()
+    try:
+        _asked_by_load(63 * GB)
+        assert hy.holder.asked
+        declined, took = _quick(ag._should_decline, gen)
+        assert declined is False and took < 1.0
+        assert evicted == [2.5 * GB]
+        assert not hy.holder.done.is_set()
+    finally:
+        hy.stop()
+
+
+def test_a_join_beside_a_drop_a_load_asked_for_asks_for_the_room_it_needs(
+        monkeypatch):
+    # A load asked for Hy4-flash's 63 GB table. A 20 GB join on a third
+    # model beside 10 GB free and Qwen4's 14 GB table needs Qwen4's room,
+    # which on main is free: the gate asks for Qwen4's table, the load's
+    # drop counted as no room of the join's, and admits the join after
+    # Qwen4's step.
+    import gmlx.serve.admit_gate as ag
+    import gmlx.serve.governor as gov
+    from test_admit_gate import FakeGen as AdmitGen
+
+    monkeypatch.setattr(th, "_WAIT_S", 3.0)
+    free = {"b": 10 * GB}
+    evicted = _join_beside(monkeypatch, free, 20 * GB)
+    hy = _Paced(monkeypatch, 63 * GB, free)
+    _asked_by_load(63 * GB)
+    q4 = _Paced(monkeypatch, 14 * GB, free, early=True)
+    gen = AdmitGen(rows=1)
+    gen._kq_governor = gov._GovState()
+    try:
+        assert hy.holder.asked and not q4.holder.asked
+        assert ag._should_decline(gen) is True
+        assert q4.holder.asked
+        q4.step()
+        assert ag._should_decline(gen) is False
+        assert evicted == [] and not hy.holder.done.is_set()
+    finally:
+        q4.stop()
+        hy.stop()
+
+
 def _red_beside(box, monkeypatch, held):
     """``_red`` on a worker beside another worker's table of ``held``
     bytes, whose memory the headroom reads as what the table leaves free,
@@ -919,6 +1101,78 @@ def test_a_red_tick_beside_another_worker_s_held_table_does_as_main(
     assert main[0] == [] and "shed skipped" in main[2]
     held = _red_beside(box, monkeypatch, int(100e9))
     assert held[:3] == main[:3] and held[3] < 1.0
+
+
+def _orange_beside(box, monkeypatch, step_between, asked_by_load=False):
+    """Two ticks on a worker beside another worker's 10 GB table: the
+    first is orange, evicts the registered caches, which refill by the
+    next tick, and asks for the table; the holder's step drops it before
+    the second tick or after it. ``asked_by_load``: a load on another
+    thread asked for the table before the first tick. The rows the two
+    ticks shed."""
+    import gmlx.serve.governor as gov
+    import gmlx.serve.tick_guard as tg
+
+    failed: list = []
+    monkeypatch.setattr(tg, "_row_failed_callbacks",
+                        [lambda uid, info: failed.append(uid)])
+    held = 10e9
+    free = {"b": 34e9}
+    monkeypatch.setattr(gov, "_headroom_and_ws", lambda margin: (
+        free["b"] + th.reclaimable_bytes() - margin * box["ws"], box["ws"]))
+    q4 = _Stepper(monkeypatch, int(held), on_drop=lambda: (
+        free.__setitem__("b", free["b"] + held),
+        box.__setitem__("active", box["active"] - held)))
+    gov._REG.clear()
+    gov.register_cache("pool", lambda: 50e9, lambda fraction: 5e9)
+    gen = FakeGen(rows=2, rate=2e9, live=30e9)
+    st = gov._state(gen)
+    st.obs_delta_ema = 1e9
+    tg_st = tg._state(gen)
+    tg_st.ledger[0] = tg._Row([1] * 8, 64, {}, None, None)
+    tg_st.ledger[1] = tg._Row([1] * 4, 64, {}, None, None)
+    try:
+        if asked_by_load:
+            load = threading.Thread(
+                target=lambda: th.reclaim_held_tables(int(held), wait=False))
+            load.start()
+            load.join(5)
+            assert q4.holder.asked
+        gov._governor_tick(gen)
+        assert st.band == gov.ORANGE and q4.holder.asked
+        if step_between:
+            q4.step()
+        gov._governor_tick(gen)
+        return failed
+    finally:
+        q4.stop()
+
+
+def test_an_orange_shed_counts_the_drop_it_asked_for_as_recovered(
+        request, monkeypatch):
+    # On main the orange evict waits for the drop, and the next tick
+    # measures the table's 10 GB as recovered: no row is shed. Here the
+    # drop runs at the holder's next step boundary, after that tick, and
+    # the tick counts the asked bytes still in memory as recovered: no row
+    # is shed either.
+    box = request.getfixturevalue("rig")
+    monkeypatch.setenv("GMLX_GOV_MIN_DWELL_S", "0")
+    monkeypatch.setattr(th, "_WAIT_S", 3.0)
+    assert _orange_beside(box, monkeypatch, True) == []
+    assert _orange_beside(box, monkeypatch, False) == []
+
+
+def test_an_orange_shed_counts_no_drop_a_load_asked_for_as_recovered(
+        request, monkeypatch):
+    # A load asked for the table before the orange tick, and its drop
+    # waits for the holder's next step boundary. On main that load waits
+    # for the drop with the table in memory, and the next tick measures
+    # nothing recovered: the shed fails over to a row. The load's drop is
+    # no recovery of the shed's here either.
+    box = request.getfixturevalue("rig")
+    monkeypatch.setenv("GMLX_GOV_MIN_DWELL_S", "0")
+    monkeypatch.setattr(th, "_WAIT_S", 3.0)
+    assert _orange_beside(box, monkeypatch, False, asked_by_load=True)
 
 
 def test_a_kernel_floor_tick_beside_a_held_table_it_asked_for_sheds_nothing(
