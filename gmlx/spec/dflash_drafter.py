@@ -2119,7 +2119,9 @@ class DFlash2Drafter(DFlashDrafter):
         if path is not None:
             object.__setattr__(self, "_round_path", _cut_path(path, n))
 
-    def _walk_greedy(self, rows: tuple, floor: float):
+    def _walk_greedy(
+            self, rows: tuple[mx.array, mx.array, mx.array, Optional[tuple]],
+            floor: float):
         """The greedy selector walk of one block row set ``(hidden, logits,
         anchor, skip)``: ``(tokens [1, n], path, keep)``; ``keep`` is the
         floor's count where the walk gives one."""
