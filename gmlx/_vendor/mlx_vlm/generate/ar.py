@@ -80,6 +80,7 @@ from gmlx.envflags import env_bool as _env_bool
 # cache beside its forward.
 from gmlx.stream.table_readahead import plan_rows_ahead as _plan_rows_ahead
 from gmlx.stream.table_readahead import read_ahead as _table_read_ahead
+from gmlx.stream.table_hold import pass_submitted as _pass_submitted
 
 logger = logging.getLogger("gmlx._vendor.mlx_vlm.generate")
 
@@ -566,6 +567,9 @@ def generate_step(
                     del chunk_output
                     quantize_cache_fn(prompt_cache)
                     mx.eval([c.state for c in prompt_cache])
+                    # gmlx: the chunk's reads of a held table have run, so
+                    # the checkpoint store's room making may drop it.
+                    _pass_submitted()
                     processed_tokens += n_to_process
                     if checkpoint_lengths and processed_tokens == checkpoint_lengths[0]:
                         prompt_cache_checkpoint(processed_tokens, prompt_cache)
@@ -2632,6 +2636,9 @@ class PromptProcessingBatch:
         eval_targets = [c.state for c in self.prompt_cache]
         eval_targets.extend(self._finished_prompt_logits[i] for i in finished_rows)
         mx.async_eval(eval_targets)
+        # gmlx: the chunk's reads of a held table are submitted with the
+        # cache states, so the checkpoint store's room making may drop it.
+        _pass_submitted()
         self._processed_prompt_columns += n
         if self._apc_coordinator is not None:
             self._apc_coordinator.observe_cache(

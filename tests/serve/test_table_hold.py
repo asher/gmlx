@@ -891,6 +891,32 @@ def test_a_holder_in_a_pass_keeps_its_table_and_evicts_what_is_short(
         th.released(model)
 
 
+@pytest.mark.parametrize("need_gb", [20, 100])
+def test_a_holder_between_prefill_chunks_drops_its_own_table(
+        monkeypatch, need_gb):
+    # Hy4-flash's worker (this thread) read its 63 GB table for a prefill
+    # chunk, then evaluated the chunk, beside 10 GB free and no other
+    # table. The chunk's checkpoint store, short only into the table,
+    # drops it inline, as main does, and the stock make_room reads the
+    # 73 GB then free: it evicts nothing for 20 GB, and 27 GB for 100 GB.
+    monkeypatch.setattr(th, "_WAIT_S", 3.0)
+    free = {"b": 10 * GB}
+    mgr, seen = _cache_beside(monkeypatch, free)
+    model = type("Model", (), {})()
+    drops = _one_table(monkeypatch, {id(model): 63 * GB}, free)
+    th.hold(model, 63 * GB)
+    th.at_step_boundary()
+    th.reading()
+    th.pass_submitted()
+    try:
+        made, took = _quick(mgr._make_room, need_gb * GB)
+        assert made and took < 1.0
+        assert drops == [threading.get_ident()] and not th._HOLDERS
+        assert seen == [(need_gb * GB, 73 * GB, 73 * GB)]
+    finally:
+        th.released(model)
+
+
 def test_the_prompt_cache_takes_no_room_of_a_drop_a_load_asked_for(
         monkeypatch):
     # A load asked for the table, and waits for its drop. On main the
@@ -1108,13 +1134,15 @@ def test_a_worker_blocked_on_a_cache_lock_drops_its_table_between_passes(
         th.released(model)
 
 
-def _two_holders(monkeypatch, free, mid_pass):
+def _two_holders(monkeypatch, free, mid_pass, submitted=False):
     """Qwen4's worker holding its 14 GB table and Hy4-flash's its 63 GB
     one, each with its prompt cache; ``mid_pass``: each read its table
-    for a pass it has not submitted. ``run(name, need)`` makes room for
-    ``need`` in that model's cache, under its lock, on its worker, which
-    then reaches its next step boundary; ``out[name]`` is what it made
-    and the seconds it took. What the stock make_rooms read."""
+    for a pass it has not submitted; ``submitted``: then evaluated it, as
+    a prefill chunk before its checkpoint store. ``run(name, need)``
+    makes room for ``need`` in that model's cache, under its lock, on its
+    worker, which then reaches its next step boundary; ``out[name]`` is
+    what it made and the seconds it took. What the stock make_rooms
+    read."""
     from gmlx._vendor.mlx_vlm import apc
     from gmlx.cache.apc_manager import GmlxAPCManager
 
@@ -1140,6 +1168,8 @@ def _two_holders(monkeypatch, free, mid_pass):
         th.at_step_boundary()
         if mid_pass:
             th.reading()
+        if submitted:
+            th.pass_submitted()
         held[name].set()
         need = go[name].get(timeout=10)
         if need is None:
@@ -1178,18 +1208,22 @@ def _until(cond, s=5.0):
     return cond()
 
 
+@pytest.mark.parametrize("chunk", [False, True],
+                         ids=["step_boundary", "prefill_chunk"])
 def test_two_holder_workers_short_into_each_other_s_table_both_finish(
-        monkeypatch):
+        monkeypatch, chunk):
     # Qwen4's worker holds its 14 GB table and Hy4-flash's its 63 GB one,
-    # beside 10 GB free, both between two passes. Each one's prompt cache,
-    # under its own lock, is short into the other's table: Hy4-flash's
-    # 20 GB asks for Qwen4's table and waits, then Qwen4's 40 GB asks for
-    # Hy4-flash's and waits. Each drops its table for the other while it
-    # waits: both go on far inside _WAIT_S, both tables drop, and no stock
-    # make_room reads more room than is free.
+    # beside 10 GB free, both between two passes: at a step boundary, or
+    # mid-prefill after a chunk that read the table was evaluated, before
+    # its checkpoint store. Each one's prompt cache, under its own lock, is
+    # short into the other's table: Hy4-flash's 20 GB asks for Qwen4's
+    # table and waits, then Qwen4's 40 GB asks for Hy4-flash's and waits.
+    # Each drops its table for the other while it waits: both go on far
+    # inside _WAIT_S, both tables drop, and no stock make_room reads more
+    # room than is free.
     monkeypatch.setattr(th, "_WAIT_S", 5.0)
     free = {"b": 10 * GB}
-    two = _two_holders(monkeypatch, free, mid_pass=False)
+    two = _two_holders(monkeypatch, free, mid_pass=chunk, submitted=chunk)
     try:
         two.run("hy", 20 * GB)
         assert _until(lambda: two.holder("q4").asked)

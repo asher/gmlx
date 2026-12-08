@@ -268,6 +268,17 @@ def reading() -> None:
     _PASSES.between = False
 
 
+def pass_submitted() -> None:
+    """The calling thread evaluated the graph of the pass it built, or
+    submitted it for evaluation: a prefill chunk's, before the prompt
+    cache stores a checkpoint of it. Every read of a held table in that
+    graph runs on the GPU or has run, as at a step boundary
+    (``between_passes``), and a drop waits for it (``_settle``), so a
+    room making before the thread's next read may drop its tables
+    inline. Nothing is dropped here."""
+    _PASSES.between = True
+
+
 def holding() -> bool:
     """Whether any model holds a table this module prices."""
     _reap()
