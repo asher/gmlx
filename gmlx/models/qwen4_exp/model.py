@@ -1242,7 +1242,8 @@ class GatedDeltaNet(nn.Module):
 
             rec: list = []
             out = _gp._gdn_fused_verify_body(self, inputs, mask, cache, rec,
-                                             v2=self._verify_v2)
+                                             v2=self._verify_v2,
+                                             stream_dtype=stream_dtype)
             entry = {
                 "kind": "gdn", "layer": self, "cache": cache, "pre": pre,
                 "inputs": inputs, "mask": mask, "conv_input": rec[-1][9],

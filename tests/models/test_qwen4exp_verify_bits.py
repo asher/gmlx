@@ -3,7 +3,9 @@ its conv state only for a wide call's 16-bit rows (_verify_conv_state).
 Every other verify, and the plain steps after it, runs the bits it runs
 with no cast at all: on both layouts a file stores (bf16 projections, as
 UD-Q8_K_XL; q8_0 GDN and attention projections, whose rows are bf16 off
-float32 inputs, as Q4_K_S) and on both 16-bit defaults. The served
+float32 inputs, as Q4_K_S), on a third whose GDN b and a are q8_0 too and
+whose hc mixers take the one op (lowrank 32), which narrows a GDN's
+inputs to bf16 off float32 streams, and on both 16-bit defaults. The served
 sequence: prompts short and long, then verifies of 3 and 4 tokens, each
 rolled back to its accept, some followed by a plain step."""
 
@@ -54,7 +56,10 @@ def _kq(lin):
 
 @functools.lru_cache(maxsize=None)
 def _lm(layout: str, default: str):
-    m = Qwen4ExpSpecLM(_args())
+    args = _args()
+    if layout == "q4n":
+        args.hc_lowrank = 32
+    m = Qwen4ExpSpecLM(args)
     mx.random.seed(0)
     m.load_weights([(k, (mx.random.normal(v.shape) * 0.1).astype(v.dtype))
                     for k, v in nn.utils.tree_flatten(m.parameters())],
@@ -63,15 +68,19 @@ def _lm(layout: str, default: str):
     for layer in m.model.layers:
         for hc in (layer.hc_attn, layer.hc_ffn):
             hc.inject.weight = hc.inject.weight.astype(mx.float32)
-    if layout == "q4":
+    if layout in ("q4", "q4n"):
         for layer in m.model.layers:
             if layer.is_linear:
                 g = layer.linear_attn
                 g.in_proj_qkv = _kq(g.in_proj_qkv)
                 g.in_proj_z = _kq(g.in_proj_z)
                 g.out_proj = _kq(g.out_proj)
-                g.in_proj_b.weight = g.in_proj_b.weight.astype(mx.float32)
-                g.in_proj_a.weight = g.in_proj_a.weight.astype(mx.float32)
+                if layout == "q4n":
+                    g.in_proj_b = _kq(g.in_proj_b)
+                    g.in_proj_a = _kq(g.in_proj_a)
+                else:
+                    g.in_proj_b.weight = g.in_proj_b.weight.astype(mx.float32)
+                    g.in_proj_a.weight = g.in_proj_a.weight.astype(mx.float32)
             else:
                 a = layer.self_attn
                 for n in ("q_proj", "k_proj", "v_proj", "o_proj"):
@@ -80,6 +89,8 @@ def _lm(layout: str, default: str):
     m.eval()
     mx.eval(m.parameters())
     q4.prepare_runtime(m)
+    if layout == "q4n":
+        assert all(layer.hc_attn._readers_cast() for layer in m.model.layers)
     return m
 
 
@@ -115,7 +126,7 @@ def _serve(lm, lengths, rounds):
 
 @pytest.mark.parametrize("case", list(CASES))
 @pytest.mark.parametrize("default", ["bfloat16", "float16"])
-@pytest.mark.parametrize("layout", ["q8", "q4"])
+@pytest.mark.parametrize("layout", ["q8", "q4", "q4n"])
 def test_verify_bits_match_the_uncast_state(monkeypatch, layout, default, case):
     lm = _lm(layout, default)
     lengths, rounds = CASES[case]
@@ -129,7 +140,8 @@ def test_verify_bits_match_the_uncast_state(monkeypatch, layout, default, case):
         if case == "b4-wide":
             assert {h for h, _ in dtypes} == {dt}
         return
-    monkeypatch.setattr(gp, "_verify_conv_state", lambda state, inputs, qkv: state)
+    monkeypatch.setattr(gp, "_verify_conv_state",
+                        lambda state, inputs, qkv, stream_dtype=None: state)
     ref, _ = _serve(lm, lengths, rounds)
     assert len(got) == len(ref)
     for a, b in zip(got, ref):
