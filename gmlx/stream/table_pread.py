@@ -818,11 +818,15 @@ def drop_held_tables(model, prepared=None) -> int:
         mod.__class__ = _pread_class(base)
         weakref.finalize(mod, src.close, False)
         dropped += src.nbytes
+    going = None
     if dropped:
-        from .table_hold import released
+        from . import table_hold
 
-        released(model)
+        going = table_hold.letting_go(model)
+        table_hold.released(model)
     held.clear()
+    if dropped:
+        table_hold.let_go(going)
     if dropped > gathered:
         # An array of the file's bytes goes to MLX's cache when freed.
         mx.clear_cache()
