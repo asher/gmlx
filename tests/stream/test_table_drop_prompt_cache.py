@@ -2,9 +2,9 @@
 in memory. A store, a restore or a prefill whose need the table's drop
 covers waits for Qwen4's worker to reach its next step boundary, where the
 drop runs, and evicts no entry that it keeps with the table read from the
-file. It waits at most ``_WAIT_S``, then evicts what is still short. A
-need the drop does not cover asks for the drop and evicts at once. On
-Qwen4's own worker the drop runs inline."""
+file. It waits at most ``_WAIT_S``, then evicts what is still short: a
+need past the table's room evicts only what main evicts. On Qwen4's own
+worker the drop runs inline."""
 from __future__ import annotations
 
 import gc
@@ -180,20 +180,31 @@ def test_another_worker_s_cache_waits_for_the_drop_and_evicts_nothing(
         q4.stop()
 
 
-def test_a_need_past_the_table_s_room_evicts_at_once(held):
+def test_a_need_past_the_table_s_room_waits_and_evicts_only_the_rest(held):
+    # The prefill is 48 MB more short than the table frees. It waits for
+    # Qwen4's step, then evicts what main evicts with the table read from
+    # the file: the 48 MB, within one entry.
+    from gmlx._vendor.mlx_vlm.models.cache import cache_nbytes
+
     model, nbytes = held
     m = _manager()
+    sizes = {e.token_ids: cache_nbytes(e.prompt_cache)
+             for e in m._exact_cache.values()}
     q4 = _Qwen4(model, nbytes)
     try:
-        # 64 MB more than the table frees.
-        _short_by(m, nbytes + 64 * MB)
+        _short_by(m, nbytes + 48 * MB)
         t, out = _in_thread(lambda: m.prepare_prefill(0))
-        t.join(5)
-        assert not t.is_alive() and out["took"] < 1.0
-        assert q4.holder.asked and not q4.holder.done.is_set()
-        assert m.stats.memory_evictions
+        t.join(0.5)
+        assert t.is_alive() and q4.holder.asked
+        assert not m.stats.memory_evictions
         q4.step()
+        t.join(30)
+        assert not t.is_alive()
         assert q4.holder.done.is_set() and q4.holder.freed
+        kept = {e.token_ids for e in m._exact_cache.values()}
+        evicted = sum(n for ids, n in sizes.items() if ids not in kept)
+        entry = max(sizes.values())
+        assert 48 * MB <= evicted < 48 * MB + entry, evicted
     finally:
         q4.stop()
 

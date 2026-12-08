@@ -255,16 +255,15 @@ class GmlxAPCManager(_apc.APCManager):
             # The headroom counts the tables held in memory as room: they
             # are asked for before the prompt cache gives any. A table asked
             # for is room no more, and holds its memory until its worker's
-            # next step boundary. A need the drops cover waits for that
-            # boundary, at most _WAIT_S, so the cache evicts no more than
-            # with the tables read from the file; a greater need evicts at
-            # once. A drop asked for already gives its room first, and
-            # only the rest asks for another table. On the holder's own
-            # worker the drop runs here.
-            wait = 0 < short <= room
+            # next step boundary. The call waits for that boundary, at most
+            # _WAIT_S, and the stock make_room then evicts only what is
+            # still short, as with the tables read from the file. A drop
+            # asked for already gives its room first, and only the rest
+            # asks for another table. On the holder's own worker the drop
+            # runs here.
             if short > 0:
-                freed = reclaim_held_tables(short - pending, wait=wait)
-                if wait and pending:
+                freed = reclaim_held_tables(short - pending, wait=True)
+                if pending:
                     freed += await_dropping()
                 if freed or tables.freed():
                     _invalidate_free_ram()
