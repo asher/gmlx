@@ -144,7 +144,7 @@ never gives them up, and `disk` always reads them from the file. Without
 the key, Hy4-flash holds its engram table, and Qwen4 and
 Qwen3.8-Flash-Next their per-layer embedding table, when the whole model
 fits, since a decode step waits on the rows it reads from the file: Qwen4
-decodes 2 to 3% faster with its table held. The held table gives way:
+decodes 2 to 6% faster with its table held. The held table gives way:
 when `serve` needs the memory for another model or the prompt cache, it
 drops the table between two forward passes and reads it from the file
 from then on. A load beside Qwen4 or Qwen3.8-Flash-Next starts without

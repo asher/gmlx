@@ -45,7 +45,7 @@ adhere to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   decodes 15 to 30% slower on text it does not copy.
 - With `context_copy: true`, Qwen4 decodes 20 to 40% faster on text that
   repeats the prompt, such as code it edits.
-- Qwen4 decodes 2 to 3% faster when it fits inside `budget_gb` with its file in
+- Qwen4 decodes 2 to 6% faster when it fits inside `budget_gb` with its file in
   the page cache: its per-layer table stays in memory until room is needed.
 - Requires mlx-kquant 0.5.20.
 
