@@ -264,10 +264,12 @@ def test_a_preempt_tail_carries_its_entries():
 # owned_server_rounds, the B=1 serve path.
 
 
-def _server(row, *, sampler=None, greedy_sampling=True, uid=4, max_tokens=7):
+def _server(row, *, sampler=None, greedy_sampling=True, uid=4, max_tokens=7,
+            drafter=None, between=None):
     model = SimpleNamespace(language_model=_TableLM(), _kq_row_uids=[uid])
     gen = spec.owned_server_rounds(
-        model, _ChainDrafter(cap=0, block_size=3), [_FakeCache(width=1)],
+        model, drafter or _ChainDrafter(cap=0, block_size=3),
+        [_FakeCache(width=1)],
         mx.zeros((1, 4, 8)), first_bonus=3, max_tokens=max_tokens,
         sampler=sampler, shared_kv_states=None, prompt_tokens=None,
         greedy_sampling=greedy_sampling, row_settings={uid: row},
@@ -276,6 +278,8 @@ def _server(row, *, sampler=None, greedy_sampling=True, uid=4, max_tokens=7):
     for tok_list, meta in gen:
         toks.append(tok_list[0])
         entries.append(meta.get("logprobs", [None])[0])
+        if between is not None:
+            between()
     return toks, entries
 
 
@@ -302,6 +306,113 @@ def test_a_seeded_lone_row_replays():
 
     assert run(1234) == run(1234)
     assert run(1234) != run(99)
+
+
+# A draft head near the target's, so a stochastic walk accepts some drafts.
+_DRAFT_TABLE = (TABLE.astype(mx.float32) + mx.array(
+    _rng.standard_normal((V, V)).astype(np.float32)))
+
+
+class _SampledDrafter(_ChainDrafter):
+    """Draws each draft from its head's logits with the sampler it is
+    given, as an MTP head does."""
+
+    def draft_block(self, b, hidden, kv, n, sampler, dtype, **kw):
+        t = mx.array(b).reshape(-1)
+        out = []
+        for _ in range(n - 1):
+            t = sampler(_DRAFT_TABLE[t][:, None, :]).reshape(-1)
+            out.append(t.astype(dtype))
+        self.draft_calls.append(1)
+        return mx.stack(out, axis=1)
+
+
+@pytest.fixture
+def stoch_walks(monkeypatch):
+    """Stochastic acceptance on; counts the rounds that took its walk."""
+    monkeypatch.setattr(spec, "_STOCH_ACCEPT", True)
+    walks = []
+    orig = spec._stoch_walk_graph
+    monkeypatch.setattr(spec, "_stoch_walk_graph",
+                        lambda *a, **k: walks.append(1) or orig(*a, **k))
+    return walks
+
+
+def _stoch_run(seed, process_seed, between=None):
+    """A lone sampled row through stochastic rounds, the process stream
+    seeded with ``process_seed`` first."""
+    from gmlx.serve.patches.sampling import _FastPositionedSampler
+    from gmlx.serve.row_sampling import register_seed
+
+    mx.random.seed(process_seed)
+    s = _FastPositionedSampler(temperature=1.0)
+    register_seed(s, 4, seed)
+    return _server(RowSettings(sampler=s, seed=seed, key=("t",)),
+                   max_tokens=40, between=between,
+                   drafter=_SampledDrafter(cap=0, block_size=4))[0]
+
+
+def test_a_seeded_lone_row_replays_through_stochastic_rounds(stoch_walks):
+    """The drafter's draws and the walk's come from keys of the row's seed
+    and position, not from the process stream."""
+    first = _stoch_run(1234, 1)
+    assert len(stoch_walks) >= 8 and len(first) == 39
+    assert _stoch_run(1234, 2) == first
+    assert _stoch_run(99, 1) != first
+
+
+def test_draws_between_deliveries_change_no_seeded_token(stoch_walks):
+    """Whatever draws from the process stream while a round's tokens go
+    out draws from the process's stream and leaves the row's tokens."""
+    def run(process_seed):
+        drawn = []
+        toks = _stoch_run(1234, process_seed, between=lambda: drawn.append(
+            mx.random.uniform(shape=(2,)).tolist()))
+        return toks, drawn
+
+    toks1, drawn1 = run(1)
+    toks2, drawn2 = run(2)
+    assert toks1 == toks2 == _stoch_run(1234, 3)
+    assert drawn1 != drawn2
+    # The process stream's own draws, as with no seeded row in between.
+    mx.random.seed(1)
+    assert drawn1[0] == mx.random.uniform(shape=(2,)).tolist()
+
+
+def test_a_seeded_row_leaves_the_process_stream_where_it_was(stoch_walks):
+    _stoch_run(1234, 5)
+    after = mx.random.uniform(shape=(4,)).tolist()
+    mx.random.seed(5)
+    assert after == mx.random.uniform(shape=(4,)).tolist()
+    assert stoch_walks
+
+
+def test_a_failed_round_gives_the_process_key_back(stoch_walks):
+    from gmlx.serve.patches.sampling import _FastPositionedSampler
+    from gmlx.serve.row_sampling import register_seed
+
+    class _Fails(_SampledDrafter):
+        def draft_block(self, *a, **kw):
+            if len(self.draft_calls) == 3:
+                raise RuntimeError("draft failed")
+            return super().draft_block(*a, **kw)
+
+    mx.random.seed(5)
+    s = _FastPositionedSampler(temperature=1.0)
+    register_seed(s, 4, 1234)
+    with pytest.raises(RuntimeError, match="draft failed"):
+        _server(RowSettings(sampler=s, seed=1234, key=("t",)), max_tokens=40,
+                drafter=_Fails(cap=0, block_size=4))
+    after = mx.random.uniform(shape=(4,)).tolist()
+    mx.random.seed(5)
+    assert after == mx.random.uniform(shape=(4,)).tolist()
+
+
+def test_an_unseeded_lone_row_draws_from_the_process_stream(stoch_walks):
+    first = _stoch_run(None, 1)
+    assert stoch_walks
+    assert _stoch_run(None, 1) == first
+    assert _stoch_run(None, 2) != first
 
 
 # The batch loop.

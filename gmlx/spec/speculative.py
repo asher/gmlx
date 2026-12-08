@@ -1075,6 +1075,46 @@ def _seeded_target_draw(sampler, logprobs, base_pos):
         sampler._kq_rows = saved
 
 
+# Salt of a round key, so no round key is a key of the row's target draws
+# (_seeded_target_draw hashes the bare seed).
+_ROUND_KEY_SALT = 0x5EC0DE5
+
+
+class _RoundKeys:
+    """The draws of a seeded lone row's stochastic rounds. From one delivery
+    to the next, every draw the drafter and the walk make comes from the
+    process key ``take`` set from the row's seed and position; ``give`` puts
+    the process key back before the tokens go out, so the stream an unseeded
+    request draws from never holds the row's keys."""
+
+    def __init__(self, seed: int):
+        from gmlx._vendor.mlx_vlm.server.generation import _position_seed
+
+        self._key = functools.partial(
+            _position_seed, int(seed) ^ _ROUND_KEY_SALT, 0)
+        self._held: list[mx.array] | None = None
+
+    @classmethod
+    def of(cls, sampler) -> "_RoundKeys | None":
+        """The row's keys when ``sampler`` draws for one seeded row."""
+        rows = getattr(sampler, "_kq_rows", None)
+        seeds = getattr(sampler, "_kq_row_seeds", None)
+        if not rows or not seeds or len(set(rows)) != 1:
+            return None
+        seed = seeds.get(rows[0])
+        return None if seed is None else cls(seed)
+
+    def take(self, position: int) -> None:
+        if self._held is None:
+            self._held = _copy_rng_state()
+        mx.random.seed(self._key(int(position)))
+
+    def give(self) -> None:
+        if self._held is not None:
+            _restore_rng_state(self._held)
+            self._held = None
+
+
 def _seeded_batch_draw(sampler, logprobs, base_pos, n_pos: int):
     """Target draws for a batch, ``[R * n_pos]`` rows in row order. With a
     seeded row bound, row r's position j draws with its own key at
@@ -1615,6 +1655,10 @@ def _owned_decode_rounds(
         say("stochastic MTP: sampler's effective distribution is not "
             "reconstructable (opaque sampler); using exact-match")
 
+    # A seeded row draws its stochastic rounds from keys of its seed and
+    # position (_RoundKeys); an unseeded row from the process stream.
+    round_keys = _RoundKeys.of(sampler) if stoch else None
+
     # Draft and target share a per-round RNG start state. (Gating on a
     # positioned-target sampler would decouple them and lower acceptance.)
     # The stochastic path needs no coupling: min(1, p/q) acceptance only
@@ -1723,6 +1767,8 @@ def _owned_decode_rounds(
                 "streamed seed KV offset %d != streamed len %d; dropped "
                 "(cold reseed of the captured residual only)", _off, _seed_len)
 
+    if round_keys is not None:
+        round_keys.take(emitted)
     # Native MTP head: seed the head's KV from the captured target hidden.
     prefill_draft = getattr(drafter, "prefill_from_target_hidden", None)
     if callable(prefill_draft) and seed_tokens is not None:
@@ -1995,7 +2041,7 @@ def _owned_decode_rounds(
                     _rollback_fn(prompt_cache, *held[3])
             _assume_stats["prebuilt_miss"] += 1
 
-    if _SESSION_SEED >= 0:
+    if _SESSION_SEED >= 0 and round_keys is None:
         mx.random.seed(_SESSION_SEED)
     _round_log_session(kv_offset, max_tokens)
     if _pre_stamp[0] is not None:
@@ -2656,6 +2702,8 @@ def _owned_decode_rounds(
                     early = (mark, rng_mark)
             if early is not None and early[1] is not None:
                 left_rng = _copy_rng_state()
+            if round_keys is not None:
+                round_keys.give()
             delivered = 0
             try:
                 for tok in new_tokens:
@@ -2773,6 +2821,8 @@ def _owned_decode_rounds(
                                (time.perf_counter() - _t1) * 1e3, 0.0,
                                accepted, bs, gap_ms=_gap, copied=0, rows=1)
                 return
+            if round_keys is not None:
+                round_keys.take(emitted)
             _t2 = time.perf_counter()
 
             # Stage stamps of the round the next row logs: start, verify
@@ -2835,6 +2885,8 @@ def _owned_decode_rounds(
             _prev_end = time.perf_counter()
 
     finally:
+        if round_keys is not None:
+            round_keys.give()
         if _clear_held is not None:
             # Booked in the last round: no round came to run it.
             _run_held_clear(_clear_held)

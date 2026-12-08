@@ -299,9 +299,11 @@ is unsure. Greedy requests match a run without speculation. On
 Nemotron-H, an explicit `--stochastic-mtp` or `stochastic_mtp: true` takes
 a faster verify, and a greedy request can then differ on a near tie.
 
-A seeded sampled run is not token-identical to the same run without
-speculation. To accept only drafts that match the token the model would
-sample, turn stochastic acceptance off:
+A seeded request draws the same text each time it runs alone: its drafts
+and its acceptance draws come from keys of its seed and position. It is
+not token-identical to the same run without speculation. To accept only
+drafts that match the token the model would sample, turn stochastic
+acceptance off:
 
 ```sh
 gmlx run model.gguf --no-stochastic-mtp --temp 0.7 --seed 7 --prompt "Hello"
