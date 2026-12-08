@@ -66,27 +66,41 @@ def _x(t, seed=1):
 _ROUTER_OPS = ("moe_router_topk", "moe_router_matmul_topk")
 
 
+def _with_copy(monkeypatch, name, wrap):
+    """Wrap kq's router op ``name`` with ``wrap(real, name)``; for
+    moe_router_matmul_topk also gmlx's one-kernel copy of it
+    (router_one.router_topk, the op's bits), which takes one row in its
+    place and counts as the op."""
+    import mlx_kquant as kq
+
+    import gmlx.load.router_one as ro
+
+    real = getattr(kq, name, None)
+    if real is None:
+        return
+    monkeypatch.setattr(kq, name, wrap(real, name))
+    if name == "moe_router_matmul_topk":
+        monkeypatch.setattr(ro, "router_topk", wrap(ro.router_topk, name))
+
+
 @pytest.fixture
 def calls(monkeypatch):
     """Counts the router calls (the router on logits, and the one that
     computes them) and keeps the experts each picked."""
     import functools
 
-    import mlx_kquant as kq
-
     seen = []
-    for name in _ROUTER_OPS:
-        real = getattr(kq, name, None)
-        if real is None:
-            continue
 
+    def wrap(real, name):
         @functools.wraps(real)
-        def spy(*a, _real=real, **kw):
-            out = _real(*a, **kw)
+        def spy(*a, **kw):
+            out = real(*a, **kw)
             seen.append(out[0])
             return out
+        return spy
 
-        monkeypatch.setattr(kq, name, spy)
+    for name in _ROUTER_OPS:
+        _with_copy(monkeypatch, name, wrap)
     return seen
 
 
@@ -95,20 +109,17 @@ def router_ops(monkeypatch):
     """The kq router and skinny_matmul calls of a forward, by name."""
     import functools
 
-    import mlx_kquant as kq
-
     seen = []
-    for name in (*_ROUTER_OPS, "skinny_matmul"):
-        real = getattr(kq, name, None)
-        if real is None:
-            continue
 
+    def wrap(real, name):
         @functools.wraps(real)
-        def spy(*a, _real=real, _name=name, **kw):
-            seen.append(_name)
-            return _real(*a, **kw)
+        def spy(*a, **kw):
+            seen.append(name)
+            return real(*a, **kw)
+        return spy
 
-        monkeypatch.setattr(kq, name, spy)
+    for name in (*_ROUTER_OPS, "skinny_matmul"):
+        _with_copy(monkeypatch, name, wrap)
     return seen
 
 
@@ -283,7 +294,8 @@ def test_verify_width_takes_the_fused_block(calls):
 @pytest.fixture
 def router_seen(monkeypatch):
     """The router's logits, picks and scores, a call each. The one-op
-    router (kq.moe_router_matmul_topk) computes its logits inside: None."""
+    router (kq.moe_router_matmul_topk, or gmlx's copy) computes its logits
+    inside: None."""
     import mlx_kquant as kq
 
     seen = []
@@ -295,14 +307,15 @@ def router_seen(monkeypatch):
         return out
 
     monkeypatch.setattr(kq, "moe_router_topk", spy)
-    real_mm = getattr(kq, "moe_router_matmul_topk", None)
-    if real_mm is not None:
+
+    def wrap(real_mm, name):
         def spy_mm(*a, **kw):
             out = real_mm(*a, **kw)
             seen.append((None, out[0], out[1]))
             return out
+        return spy_mm
 
-        monkeypatch.setattr(kq, "moe_router_matmul_topk", spy_mm)
+    _with_copy(monkeypatch, "moe_router_matmul_topk", wrap)
     return seen
 
 

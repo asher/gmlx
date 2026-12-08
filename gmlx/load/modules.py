@@ -50,6 +50,7 @@ from .dtypes import activation_dtype
 from gmlx.envflags import (env_auto_bool, env_bool, env_choice, env_float,
                            env_int)
 from .transforms import qk_permute_wire
+from . import router_one as _router_one
 
 _SWITCH_TYPES = None
 
@@ -229,8 +230,17 @@ _FUSED_MOE_ROUTER_MM = env_bool("GMLX_KQ_ROUTER_MM", True)
 def _router_topk(kq, xf: mx.array, rc: mx.array, top_k: int, norm: bool,
                  mm: bool = False):
     """The fused router's picks and scores for ``xf`` [t, D]: experts
-    ``[t, top_k]`` and scores ``[t, top_k + 1]``, the shared gate last."""
+    ``[t, top_k]`` and scores ``[t, top_k + 1]``, the shared gate last.
+    One row of a block that opts in takes gmlx's one-kernel copy of
+    kq.moe_router_matmul_topk (router_one), with the op's bits."""
     t = xf.shape[0]
+    if (
+        mm
+        and _FUSED_MOE_ROUTER_MM
+        and _FUSED_MOE_SKINNY_ROUTER
+        and _router_one.takes(xf, rc, top_k)
+    ):
+        return _router_one.router_topk(xf, rc, top_k, norm)
     if (
         mm
         and _FUSED_MOE_ROUTER_MM
