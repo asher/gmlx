@@ -1304,6 +1304,29 @@ def drop_gathered_tables(model, alone: bool = True,
         raise
 
 
+# Rows a model keeps between two forwards, which may still be a graph
+# that reads its table: Qwen4's verify rows (``_kept_rows``) and the rows
+# read ahead for its next step (``_rows_ahead``).
+_ROW_KEEPERS = ("_kept_rows", "_rows_ahead")
+
+
+def _eval_kept_rows(host) -> None:
+    """Evaluate the rows ``host``'s modules keep between forwards
+    (``_ROW_KEEPERS``). A verify built ahead (GMLX_SPEC_VERIFY_PREBUILT)
+    keeps its rows unevaluated: built before a drop, they read the held
+    map and would keep it in memory until a later forward evaluated or
+    replaced them."""
+    rows = []
+    for m in host.modules():
+        for k in _ROW_KEEPERS:
+            v = vars(m).get(k)
+            for x in (v if isinstance(v, (tuple, list)) else (v,)):
+                if isinstance(x, mx.array):
+                    rows.append(x)
+    if rows:
+        mx.eval(rows)
+
+
 def _drop_gathered(model, alone, prepared, freed) -> int:
     """``drop_gathered_tables``; adds to ``freed[0]`` the bytes of each
     table whose memory went."""
@@ -1312,6 +1335,9 @@ def _drop_gathered(model, alone, prepared, freed) -> int:
     untracked = False
     for host in _table_hosts(model):
         here = 0
+        if any(getattr(mod, "_kq_table_held", None) is not None
+               for _, mod in streamable_tables_for(host)):
+            _eval_kept_rows(host)
         for _, mod in streamable_tables_for(host):
             held = getattr(mod, "_kq_table_held", None)
             if held is None:
