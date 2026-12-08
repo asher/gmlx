@@ -75,9 +75,9 @@ _BLOCKED: dict[int, frozenset] = {}
 
 class _Holder:
     __slots__ = ("ref", "key", "nbytes", "seq", "thread", "steps", "asked",
-                 "done", "freed", "wake", "record", "records", "recorded",
-                 "prep", "early", "in_drop", "asked_at", "asker",
-                 "stream", "__weakref__")
+                 "done", "freed", "gone", "wake", "record", "records",
+                 "recorded", "prep", "early", "in_drop", "asked_at",
+                 "asker", "stream", "__weakref__")
 
     def __init__(self, model, nbytes: int, record=None, early=False):
         self.ref = weakref.ref(model)
@@ -97,6 +97,9 @@ class _Holder:
         # left memory (a drop that ran, or the model collected).
         self.done = threading.Event()
         self.freed = False
+        # Set when its tables' bytes left memory: by its drop, under the
+        # lock at once with their release (``_drop``), or with its model.
+        self.gone = False
         # Wakes the worker from its wait for a request (``at_step_boundary``).
         self.wake = None
         # (tokens of history a row hashes, the id that fills a short one),
@@ -202,6 +205,8 @@ def _leave(h: _Holder, freed: bool) -> None:
             return
         del _HOLDERS[h.key]
         h.freed = freed
+        if freed:
+            h.gone = True
         made = None
         if h.prep is not None:
             made, h.prep[1] = h.prep[1], None
@@ -681,12 +686,15 @@ def dropping(early: bool | None = None, mine: bool = False,
 
 
 def watch_drops() -> list:
-    """The held tables not dropped yet, for ``dropped_for_others``: a
-    caller that measures the memory now and again later reads back the
-    bytes of those that left it in between for another asker."""
+    """The held tables whose bytes are in memory, for
+    ``dropped_for_others``: a caller that measured the memory just before
+    reads back later the bytes of those that left it in between for
+    another asker. A drop lets go of a table's bytes and marks it gone at
+    once (``_drop``), so each table watched was in the memory measured."""
     _reap()
     with _LOCK:
-        return [h for h in _HOLDERS.values() if not h.done.is_set()]
+        return [h for h in _HOLDERS.values()
+                if not h.gone and h.ref() is not None]
 
 
 def dropped_for_others(watched, since: float | None) -> int:
@@ -694,12 +702,12 @@ def dropped_for_others(watched, since: float | None) -> int:
     since the watch, other than those the calling thread asked for at or
     after ``since``: room a load, a cache or a request asked for, or the
     caller itself before ``since``."""
+    _reap()
     me = threading.get_ident()
     with _LOCK:
         return sum(h.nbytes for h in watched or ()
-                   if h.done.is_set() and h.freed
-                   and not (h.asker == me and since is not None
-                            and h.asked_at >= since))
+                   if h.gone and not (h.asker == me and since is not None
+                                      and h.asked_at >= since))
 
 
 def await_dropping(early: bool | None = None) -> int:
@@ -781,6 +789,10 @@ def _drop(h: _Holder) -> int:
         with _LOCK:
             prepared, h.prep[1] = h.prep[1], None
     arrays = _holds_arrays(model)
+    # The tables' arrays, held here until the drop's steps are done:
+    # their bytes leave memory where the drop lets go of them, under the
+    # lock at once with ``gone``, which a watch reads (``watch_drops``).
+    keep = _held_arrays(model)
     h.in_drop = True
     try:
         dropped = (drop_held_tables(model) if prepared is None
@@ -793,6 +805,7 @@ def _drop(h: _Holder) -> int:
             _log.warning("[tables] dropping a held table failed; %.1f GB "
                          "of it stay in memory", (h.nbytes - gone) / 1e9,
                          exc_info=True)
+            keep.clear()
             _failed(h, model, h.nbytes - gone)
             return 0
         _log.warning("[tables] a held table's drop raised after its "
@@ -804,7 +817,13 @@ def _drop(h: _Holder) -> int:
         if prepared is not None:
             prepared.close()
     if dropped:
-        _settle(h.stream, clear=arrays)
+        _settle(h.stream)
+    with _LOCK:
+        keep.clear()
+        h.gone = bool(dropped)
+    if dropped:
+        if arrays:
+            _clear_cache()
         _log.warning("[tables] the tables held in memory, %.1f GB, are "
                      "read from the file: another load or cache needs the "
                      "room", dropped / 1e9)
@@ -838,19 +857,16 @@ def _holds_arrays(model) -> bool:
         return True
 
 
-def _settle(stream=None, clear: bool = False) -> None:
+def _settle(stream=None) -> None:
     """On the worker, after its drop and before the waiter is told: wait
     for the steps the worker had on the GPU at its boundary (the next
     decode step a double-buffered loop submits ahead, a speculative
-    round's verify). They read the old table and keep it in MLX's active
-    memory until they are done; a waiter that measures the memory then
-    finds it gone. A plain decode steps on the worker's default stream
+    round's verify). They read the old table; once they are done the drop
+    lets go of it, and a waiter that measures the memory then finds it
+    gone. A plain decode steps on the worker's default stream
     (``stream``, also when the drop runs in another stream's context), a
     speculative round on a stream of its own
-    (``gmlx.spec.helpers.generation_stream``). A table that is an array
-    of the file's bytes goes to MLX's cache when its last step ends, and
-    with ``clear`` the cache gives it back here; the cache other models
-    allocate from stays otherwise."""
+    (``gmlx.spec.helpers.generation_stream``)."""
     try:
         import mlx.core as mx
 
@@ -861,11 +877,33 @@ def _settle(stream=None, clear: bool = False) -> None:
         gen = getattr(spec, "generation_stream", None)
         if gen is not None:
             mx.synchronize(gen)
-        if clear:
-            mx.clear_cache()
     except Exception:
         _log.debug("[tables] waiting for a dropped table's steps failed",
                    exc_info=True)
+
+
+def _clear_cache() -> None:
+    """A table that is an array of the file's bytes went to MLX's cache
+    when its drop let go of it: the cache gives it back here, before the
+    waiter is told. The cache other models allocate from stays
+    otherwise."""
+    try:
+        import mlx.core as mx
+
+        mx.clear_cache()
+    except Exception:
+        _log.debug("[tables] clearing a dropped table from mlx's cache "
+                   "failed", exc_info=True)
+
+
+def _held_arrays(model) -> list:
+    """``table_stream.held_table_arrays`` of ``model``, or none."""
+    try:
+        from .table_stream import held_table_arrays
+
+        return held_table_arrays(model)
+    except Exception:
+        return []
 
 
 def _default_stream():

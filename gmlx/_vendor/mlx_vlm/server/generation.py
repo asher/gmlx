@@ -47,6 +47,7 @@ from ..tokenizer_utils import _ServerTokenStreamer, make_streaming_detokenizer
 from ..utils import ThinkingBudgetCriteria, load, prepare_inputs, resolve_eos_token_ids
 from .runtime import runtime
 from gmlx.envflags import env_float
+from gmlx.stream.table_hold import pass_submitted as _pass_submitted
 
 if TYPE_CHECKING:
     from gmlx.gen.thinking_budget import ThinkMarkers
@@ -2495,6 +2496,11 @@ class ResponseGenerator:
     def _step_body(self, batch_gen, active, gen_kwargs=None):
         kwargs = gen_kwargs or {}
         prompt_responses, responses = batch_gen.next(**kwargs)
+        # gmlx: every pass the step built is evaluated or submitted (a
+        # speculative round syncs its verify, and the rows of the verifies
+        # built ahead are kept where a drop evaluates them), so the stores
+        # its end runs may drop a held table, as between two steps.
+        _pass_submitted()
         self._log_prefill_progress(batch_gen, active)
         for prompt_response in prompt_responses:
             if prompt_response.uid in active:

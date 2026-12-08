@@ -1304,6 +1304,27 @@ def drop_gathered_tables(model, alone: bool = True,
         raise
 
 
+def held_table_arrays(model) -> list:
+    """The arrays that hold the bytes of the tables ``model`` holds in
+    memory: the maps of its per-layer tables (``drop_gathered_tables``)
+    and its arrays of the file's bytes (``table_pread.drop_held_tables``).
+    A drop that keeps them until its steps are done sets the moment their
+    bytes leave memory."""
+    out, seen = [], set()
+    for host in [model] + _table_hosts(model):
+        for _, mod in streamable_tables_for(host, include_in_ram=True):
+            if id(mod) in seen:
+                continue
+            seen.add(id(mod))
+            if (getattr(mod, "_kq_table_held", None) is None
+                    and not getattr(mod, "_kq_table_in_ram", False)):
+                continue
+            w = mod.get("weight") if isinstance(mod, dict) else None
+            if isinstance(w, mx.array):
+                out.append(w)
+    return out
+
+
 # Rows a model keeps between two forwards, which may still be a graph
 # that reads its table: Qwen4's verify rows (``_kept_rows``), those of each
 # verify built ahead (``_built_rows``), of which the caller takes one up in

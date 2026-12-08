@@ -326,6 +326,75 @@ def test_a_drop_in_a_speculative_round_waits_for_the_default_stream_step(
     assert out["left"] >= 0.9 * held, (out["left"], held)
 
 
+@pytest.mark.parametrize("step", ["evaluated", "decode"])
+def test_a_drop_a_watch_lists_is_in_the_memory_measured_before_it(
+        q4_gguf, step):
+    """At the boundary where a pool's ask drops its table, the worker has
+    GPU work in flight: work after its step's rows, evaluated already,
+    or a decode step that gathers from the held map. Another
+    thread, as the governor's tick does, measures MLX's active memory and
+    then watches the drops (``watch_drops``): each time it lists the
+    table, the table's bytes were in the memory it measured, also while
+    the drop waits for the worker's steps. Once the drop is done it lists
+    it no more, and the bytes are out of memory."""
+    path, table = q4_gguf
+    assert capacity.decide_cap([(path, None)])
+    ts.allow_table_hold(path)
+    arrays = _load(path)
+    model = _Model(arrays)
+    del arrays
+    mx.eval(model.parameters())
+    held = ts.hold_gathered_tables(model, path)
+    assert held == table
+    launches, iters = _launches_for(STEP_S)
+    ready, go, boundary = (threading.Event(), threading.Event(),
+                           threading.Event())
+    done = threading.Event()
+
+    def worker():
+        th.hold(model, held, early=True)
+        th.at_step_boundary()
+        ready.set()
+        go.wait(30)
+        ids = mx.array(IDS, dtype=mx.int32)
+        if step == "evaluated":
+            mx.eval(model.model.ple_embed(ids))
+            busy = _busy(launches, iters)
+        else:
+            ids = ids + _busy(launches, iters).astype(mx.int32)
+            busy = model.model.ple_embed(ids)
+        mx.async_eval(busy)
+        boundary.set()
+        th.at_step_boundary()
+        mx.eval(busy)
+        done.set()
+
+    t = threading.Thread(target=worker, daemon=True)
+    t.start()
+    try:
+        assert ready.wait(10)
+        assert th.reclaim_held_tables(held, wait=False) == 0
+        (h,) = th._HOLDERS.values()
+        assert h.prep[0].wait(10)
+        full = mx.get_active_memory()
+        go.set()
+        assert boundary.wait(30)
+        listed = 0
+        while not done.is_set():
+            m = mx.get_active_memory()
+            if h in th.watch_drops():
+                listed += 1
+                assert m >= full - held / 2, (listed, full - m, held)
+            time.sleep(0.001)
+        assert listed >= 10, listed
+        assert h not in th.watch_drops()
+        assert h.done.is_set() and h.freed
+        assert full - mx.get_active_memory() >= 0.9 * held
+    finally:
+        go.set()
+        t.join(30)
+
+
 def test_a_dropped_map_leaves_the_mlx_cache_other_models_allocate_from(
         q4_gguf):
     """Qwen4's per-layer map is no MLX allocation, so its drop gives
