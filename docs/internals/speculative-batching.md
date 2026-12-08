@@ -188,11 +188,17 @@ rows while speculation does not pay:
    above. Each further losing window doubles the cooldown, up to 64
    times; a winning window resets it. A row left alone by the others
    finishing re-arms at once.
-4. A window whose median round takes longer than the plain steps for its
-   block, by the same 2%, loses at any acceptance. That width decodes
-   plain until the model unloads, as a width over the cap does. On
-   UD-Q8_K_XL, 8 rows of 2 tokens take 31.6 ms against two plain steps
-   of 15.6 ms.
+4. A window that parks the batch also checks whether its width can win
+   at all. It compares its median round, without the time the server
+   spent on other work, to the batch's next parked steps, timed the same
+   way. Each row emits at most a block of tokens a round. When the round
+   does not beat a block of plain steps by the same 2%, no acceptance
+   rate wins at that width. On UD-Q8_K_XL, 8 rows of 2 tokens take
+   31.6 ms against two plain steps of 15.6 ms.
+5. Such a width decodes plain for 256 steps, for this batch and any
+   later one on that model, then is judged again. Each repeat of the
+   verdict doubles its length, up to 64 times. A winning window starts
+   it over, and the verdict goes when the model unloads.
 
 A parked batch re-seeds its drafter when it re-arms. On a target whose
 plain step can return the capture a verify returns (Qwen4), each parked
