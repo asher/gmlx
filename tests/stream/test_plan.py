@@ -233,12 +233,13 @@ def test_flash_next_streams_from_32_gib_and_keeps_its_experts_from_128(
         monkeypatch):
     """Qwen3.8-Flash-Next UD-Q4_K_XL across the memory classes at the
     planner's working set and the default room: page_cache at 24 GiB,
-    streams from 32 to 96 and tables_from_file from 128. The table is
-    read from the file on every class whose budget holds the rest, so no
-    class is resident. A walk that counted only resident and streams
-    would find no class that holds its experts. The refresh script
-    records this ladder as streams_from_gib. GMLX_STREAM_PLE=0 keeps the
-    table: the model streams at 128 and is resident from 192."""
+    streams from 32 to 96, tables_from_file at 128 and resident from
+    192. The table is read from the file on every class whose budget
+    holds the rest but not the whole, and held where the whole fits. A
+    walk that counted only resident and streams would find no class
+    from 128 to 192 that holds its experts. The refresh script records
+    this ladder as streams_from_gib. GMLX_STREAM_PLE=0 keeps the table:
+    the model streams at 128 and is resident from 192."""
     from gmlx.serve.capacity import working_set_for_ram
 
     for var in ("GMLX_STREAM_PLE", "GMLX_GOV_MARGIN", "GMLX_GOV_RESERVE_GB",
@@ -267,8 +268,8 @@ def test_flash_next_streams_from_32_gib_and_keeps_its_experts_from_128(
         16: sp.VERDICT_TOO_BIG, 24: sp.VERDICT_PAGE_CACHE,
         32: sp.VERDICT_STREAMS, 48: sp.VERDICT_STREAMS,
         64: sp.VERDICT_STREAMS, 96: sp.VERDICT_STREAMS,
-        128: sp.VERDICT_TABLES, 192: sp.VERDICT_TABLES,
-        256: sp.VERDICT_TABLES}
+        128: sp.VERDICT_TABLES, 192: sp.VERDICT_RESIDENT,
+        256: sp.VERDICT_RESIDENT}
     monkeypatch.setenv("GMLX_STREAM_PLE", "0")
     assert ladder((128, 192, 256)) == {
         128: sp.VERDICT_STREAMS, 192: sp.VERDICT_RESIDENT,

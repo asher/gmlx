@@ -1037,10 +1037,11 @@ def check_stream_marks(cfg, path) -> dict | None:
 
 def _deferred_table_bytes(path: str, model_dirs: list[str]) -> int:
     import gmlx.config as cfgmod
-    from gmlx.serve.capacity import deferred_table_bytes
+    from gmlx.serve.capacity import deferred_table_bytes, gathered_hold_bytes
     try:
         resolved = cfgmod.resolve_path(path, model_dirs)
-        return deferred_table_bytes(resolved) if resolved else 0
+        return (deferred_table_bytes(resolved) + gathered_hold_bytes(resolved)
+                if resolved else 0)
     except Exception:                                  # noqa: BLE001 - advisory
         return 0
 

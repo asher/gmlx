@@ -1,8 +1,9 @@
 """A qwen4exp GDN layer's one-row in_proj_qkv and in_proj_z run as one
 k-quant call on the file's merged attn_qkv_gate rows, which both members
-view: no copy, the bits of the two calls. Other row counts keep the two
-calls. The merged tensor goes through the load's own split. A float32
-row's 16-bit copy (the mixer's) is read in place of the row's cast."""
+view: no copy, the bits of the two calls, in each codec the join takes.
+Other row counts and codecs keep the two calls. The merged tensor goes
+through the load's own split. A float32 row's 16-bit copy (the mixer's)
+is read in place of the row's cast."""
 from __future__ import annotations
 
 import os
@@ -32,9 +33,9 @@ PROMPT = [3, 17, 5, 22, 9, 30, 11, 4]
 FORCED = [7, 19, 2, 25]
 
 
-def _merged_load(gdns):
-    """Each GDN layer's two members as the load leaves them: a q8_0
-    attn_qkv_gate tensor a layer, split by
+def _merged_load(gdns, codec="q8_0"):
+    """Each GDN layer's two members as the load leaves them: an
+    attn_qkv_gate tensor a layer in ``codec``, split by
     gguf_layout.split_shared_input. Returns the merged arrays by layer."""
     arrays, kmeta = {}, {}
     D = gdns[0].hidden_size
@@ -42,23 +43,23 @@ def _merged_load(gdns):
     for li, g in enumerate(gdns):
         rows = g.in_proj_qkv.weight.shape[0] + n_z
         name = f"blk.{li}.attn_qkv_gate.weight"
-        arrays[name] = kq.quantize(mx.random.normal((rows, D)) * 0.05, "q8_0")[0]
+        arrays[name] = kq.quantize(mx.random.normal((rows, D)) * 0.05, codec)[0]
         arrays[f"blk.{li}.attn_qkv_gate.scales"] = mx.zeros((1,), dtype=mx.uint8)
-        kmeta[name] = "q8_0"
+        kmeta[name] = codec
     mx.eval(arrays)
     meta = {"qwen4exp.ssm.inner_size": n_z}
     gguf_layout.split_shared_input(arrays, kmeta, meta, {}, "qwen4exp")
     merged = {}
     for li, g in enumerate(gdns):
         for attr, part in (("in_proj_qkv", "attn_qkv"), ("in_proj_z", "attn_gate")):
-            lin = KQuantLinear(D, getattr(g, attr).weight.shape[0], False, "q8_0")
+            lin = KQuantLinear(D, getattr(g, attr).weight.shape[0], False, codec)
             lin.weight = arrays[f"blk.{li}.{part}.weight"]
             setattr(g, attr, lin)
         merged[id(g)] = gguf_layout._JOINED_ROWS[id(g.in_proj_qkv.weight)][0]
     return merged
 
 
-def _model(monkeypatch, rows_on=True):
+def _model(monkeypatch, rows_on=True, codec="q8_0"):
     if not rows_on:
         monkeypatch.setenv("GMLX_Q4_QKVZ_ROWS", "0")
     else:
@@ -83,7 +84,7 @@ def _model(monkeypatch, rows_on=True):
     gdns = [mod for mod in m.modules() if isinstance(mod, q4.GatedDeltaNet)]
     mx.random.seed(1)
     gguf_layout.clear_joined_rows()
-    merged = _merged_load(gdns)
+    merged = _merged_load(gdns, codec)
     mx.eval(m.parameters())
     counts = q4.prepare_runtime(m)
     assert gguf_layout._JOINED_ROWS == {}
@@ -114,8 +115,9 @@ def _spy(monkeypatch):
     return seen
 
 
-def test_a_one_row_step_runs_one_call_on_the_files_rows(monkeypatch):
-    m, gdns, merged, counts = _model(monkeypatch)
+@pytest.mark.parametrize("codec", sorted(q4._QKVZ_CODECS))
+def test_a_one_row_step_runs_one_call_on_the_files_rows(monkeypatch, codec):
+    m, gdns, merged, counts = _model(monkeypatch, codec=codec)
     assert counts["gdn_fused"] == len(gdns) > 0
     assert counts["gdn_qkvz_rows"] == len(gdns)
     for g in gdns:
@@ -143,6 +145,12 @@ def test_the_lever_and_other_rows_keep_the_two_calls(monkeypatch):
     qkv, z = gp._qkvz_one_row(g, x1)
     assert mx.array_equal(qkv, g.in_proj_qkv(x1)).item()
     assert mx.array_equal(z, g.in_proj_z(x1)).item()
+
+
+def test_a_codec_outside_the_checked_ones_keeps_the_two_calls(monkeypatch):
+    m, gdns, _merged, counts = _model(monkeypatch, codec="q4_0")
+    assert "gdn_qkvz_rows" not in counts
+    assert all("_qkvz_rows" not in g.__dict__ for g in gdns)
 
 
 def test_a_replaced_member_takes_the_two_calls(monkeypatch):

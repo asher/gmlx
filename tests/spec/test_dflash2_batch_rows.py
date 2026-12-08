@@ -18,18 +18,30 @@ from gmlx.load.config_synth import synthesize_config
 from gmlx.models.qwen4_exp.model import ModelArgs, ensure_registered
 from gmlx.models.qwen4_exp.mtp import Qwen4ExpSpecLM
 from gmlx.spec.dflash_drafter import DFlash2Drafter, DFlashConfig
-from gmlx.spec.mtp_load import (_DFLASH2_BATCH_CAP, _QWEN4_MTP_BATCH_CAP,
-                                _stamp_mtp_width_cap)
+from gmlx.spec.mtp_load import (_QWEN4_MTP_BATCH_CAP,
+                                _dflash2_width_family,
+                                _stamp_dflash2_width_cap,
+                                _stamp_qwen4exp_mtp_width_cap)
 from test_config_synth import _QWEN4EXP_SHAPES, _qwen4exp_meta
 
 CAPTURE = (1, 2)
 BLOCK = 4
 
 
-def _target():
+# tokenizer.ggml.pre of a Qwen4 file and of a Qwen3.8-Flash-Next one, which
+# share the arch and model_type.
+QWEN4, FLASH_NEXT = "qwen4", "qwen35"
+
+
+def _config(pre=QWEN4):
+    meta = _qwen4exp_meta(True, True)
+    meta["tokenizer.ggml.pre"] = pre
+    return synthesize_config(meta, _QWEN4EXP_SHAPES)
+
+
+def _target(pre=QWEN4):
     ensure_registered()
-    cfg = synthesize_config(_qwen4exp_meta(True, True), _QWEN4EXP_SHAPES)
-    lm = Qwen4ExpSpecLM(ModelArgs.from_dict(cfg))
+    lm = Qwen4ExpSpecLM(ModelArgs.from_dict(_config(pre)))
     mx.random.seed(0)
     flat = [(k, (mx.random.normal(v.shape) * 0.1).astype(v.dtype))
             for k, v in nn.utils.tree_flatten(lm.parameters())]
@@ -149,34 +161,67 @@ def test_rows_filter_keep_their_rings_and_a_batch_holds_the_row_budget(
     assert d._rows is None
 
 
-def test_the_qwen4_dflash2_drafter_stamps_its_batch_width():
+def _quiet(*a, **k):
+    pass
+
+
+def test_the_qwen4_dflash2_drafter_stamps_its_batch_width(monkeypatch):
     lm = _target()
     d = _drafter(lm)
-    assert _DFLASH2_BATCH_CAP["qwen4_exp"] == 8
-    _stamp_mtp_width_cap(d, "qwen4_exp", target=lm, hard_limit=8,
-                         measured_cap=8, log=lambda *a, **k: None)
-    assert (d.mtp_width_cap, d.mtp_width_limit) == (8, 8)
-    assert spec._mtp_width_cap(d, lm) == 8 and d.batch_park
-    _stamp_mtp_width_cap(d, "qwen4_exp", target=lm, hard_limit=1,
-                         log=lambda *a, **k: None)
+    monkeypatch.delenv("MLX_VLM_GGUF_SPEC_WIDTH_CAP", raising=False)
+    family = _dflash2_width_family(_config())
+    _stamp_dflash2_width_cap(d, family, target=lm, log=_quiet)
+    assert (d.mtp_width_cap, d.mtp_width_limit) == (2, 8)
+    assert spec._mtp_width_cap(d, lm) == 2 and d.batch_park
+    # A model's speculative_width_cap widens it up to the drafter's 8 rows.
+    for raw, cap in (("4", 4), ("12", 8), ("0", 8)):
+        monkeypatch.setenv("MLX_VLM_GGUF_SPEC_WIDTH_CAP", raw)
+        _stamp_dflash2_width_cap(d, family, target=lm, log=_quiet)
+        assert d.mtp_width_cap == cap, raw
+    monkeypatch.delenv("MLX_VLM_GGUF_SPEC_WIDTH_CAP")
+    # Another family's DFlash 2 drafter drafts one row.
+    _stamp_dflash2_width_cap(d, "qwen3_5_moe", target=lm, log=_quiet)
     assert (d.mtp_width_cap, d.mtp_width_limit) == (1, 1)
     assert not d.batch_park
     # The native head: the routed-expert cap of 1 gives way to the measured
     # one.
-    _stamp_mtp_width_cap(d, "qwen4_exp", target=lm, log=lambda *a, **k: None)
-    assert d.mtp_width_cap == 1
-    _stamp_mtp_width_cap(d, "qwen4_exp", target=lm,
-                         measured_cap=_QWEN4_MTP_BATCH_CAP,
-                         log=lambda *a, **k: None)
-    assert d.mtp_width_cap == _QWEN4_MTP_BATCH_CAP == 8
+    _stamp_qwen4exp_mtp_width_cap(d, _config(), target=lm, log=_quiet)
+    assert d.mtp_width_cap == _QWEN4_MTP_BATCH_CAP == 8 and d.batch_park
 
 
-def _alone(lm, prompt, n):
+@pytest.mark.parametrize("width", ["", "4"])
+def test_flash_next_keeps_one_request_with_either_drafter(monkeypatch, width):
+    """Qwen3.8-Flash-Next shares Qwen4's model_type, not its measured
+    widths: its MTP head and DFlash 2 drafter speculate for one request,
+    which no setting raises."""
+    lm = _target(FLASH_NEXT)
+    d = _drafter(lm)
+    monkeypatch.setenv("MLX_VLM_GGUF_SPEC_WIDTH_CAP", width)
+    cfg = _config(FLASH_NEXT)
+    _stamp_dflash2_width_cap(d, _dflash2_width_family(cfg), target=lm,
+                             log=_quiet)
+    assert (d.mtp_width_cap, d.mtp_width_limit) == (1, 1)
+    assert spec._mtp_width_cap(d, lm) == 1 and not d.batch_park
+    _stamp_qwen4exp_mtp_width_cap(d, cfg, target=lm, log=_quiet)
+    assert (d.mtp_width_cap, d.mtp_width_limit) == (1, 1)
+    assert spec._mtp_width_cap(d, lm) == 1 and not d.batch_park
+    # A VLM config nests the text config.
+    assert _dflash2_width_family({"model_type": "qwen4_exp",
+                                  "text_config": _config()}) == "qwen4"
+    assert _dflash2_width_family({"model_type": "qwen4_exp",
+                                  "text_config": cfg}) == "qwen4_exp"
+
+
+def _alone(lm, prompt, n, pick=None):
+    def take(logits):
+        x = logits[0, -1:]
+        return int((pick(x) if pick else mx.argmax(x, axis=-1)).item())
+
     c = lm.make_cache()
-    t = int(mx.argmax(lm(mx.array([prompt]), cache=c).logits[0, -1]).item())
+    t = take(lm(mx.array([prompt]), cache=c).logits)
     out = [t]
     while len(out) < n:
-        t = int(mx.argmax(lm(mx.array([[t]]), cache=c).logits[0, -1]).item())
+        t = take(lm(mx.array([[t]]), cache=c).logits)
         out.append(t)
     return out
 
@@ -251,3 +296,239 @@ def test_the_batched_loop_emits_each_rows_greedy_tokens(monkeypatch, oracle):
     for o in range(3):
         assert hist[o][:budget[o]] == refs[o], o
     assert max(seen_rows) == 3 and min(seen_rows) >= 1
+
+
+@pytest.mark.parametrize("pre, rows", [(QWEN4, 2), (QWEN4, 3), (FLASH_NEXT, 2)])
+def test_a_qwen4_dflash2_batch_of_three_decodes_plain(monkeypatch, pre, rows):
+    """At the loader's width cap a Qwen4 DFlash 2 batch of 2 speculates and
+    a batch of 3 decodes plain, as a Qwen3.8-Flash-Next batch of 2 does;
+    each row emits its own greedy tokens."""
+    lm = _target(pre)
+    d = _drafter(lm)
+    monkeypatch.delenv("MLX_VLM_GGUF_SPEC_WIDTH_CAP", raising=False)
+    _stamp_dflash2_width_cap(d, _dflash2_width_family(_config(pre)),
+                             target=lm, log=_quiet)
+    drafted = []
+    real = DFlash2Drafter._draft_rows
+
+    def draft_rows(self, *a, **k):
+        drafted.append(len(self._rows))
+        return real(self, *a, **k)
+
+    monkeypatch.setattr(DFlash2Drafter, "_draft_rows", draft_rows)
+    vocab = lm.model.args.vocab_size
+    rng = np.random.default_rng(5)
+    prompts = [rng.integers(1, vocab, n).tolist() for n in (11, 6, 8)][:rows]
+    n = 12
+    refs = [_alone(lm, p, n) for p in prompts]
+    singles, bonus = [], []
+    for p in prompts:
+        c = lm.make_cache()
+        bonus.append(int(mx.argmax(lm(mx.array([p]), cache=c).logits[0, -1]).item()))
+        singles.append(c)
+    cache = [layer[0].merge(list(layer)) for layer in zip(*singles)]
+    hist = [[t] for t in bonus]
+    gen = spec._owned_decode_rounds_batch(
+        SimpleNamespace(language_model=lm), d, lm, cache, hidden=None,
+        b=bonus, shared_kv=None, seed_tokens=None, emitted=[1] * rows,
+        max_tokens=n, sampler=None, draft_block_size=None)
+    for tokens, _ in gen:
+        for o, t in enumerate(tokens):
+            if t is not None:
+                hist[o].append(int(t))
+    assert hist == refs
+    if rows == 2 and pre == QWEN4:
+        assert drafted and set(drafted) == {2}
+    else:
+        assert drafted == []
+
+
+def test_the_live_ring_filters_to_its_row_or_to_none():
+    """One row on the live ring: keeping it is a no-op, an empty keep drops
+    it, and a row that joins next opens the batch alone. A batch's rings
+    leave no live ring beside them."""
+    lm = _target()
+    d = _drafter(lm)
+    vocab = lm.model.args.vocab_size
+    rng = np.random.default_rng(6)
+    ids = [mx.array([rng.integers(0, vocab, n).tolist()]) for n in (9, 7)]
+    d.prefill_from_target_hidden(ids[0], _packed(lm, 9, 40), 3, None)
+    ring = d._cache
+    d.filter_batch(mx.array([0]))
+    assert d._rows is None and d._cache is ring
+    d.filter_batch(mx.array([], dtype=mx.int32))
+    assert d._rows == [] and d._cache == []
+    d.inject_rows(ids[1], _packed(lm, 7, 41), mx.array([5]), None)
+    assert len(d._rows) == 1 and d._rows[0] is not ring
+    out = d.draft_block(mx.array([5]), None, None, BLOCK, None, greedy=True)
+    assert out.shape == (1, BLOCK - 1)
+    d.reset(lm, left_padding=[0, 0])
+    assert len(d._rows) == 2 and d._cache == []
+
+
+def test_a_lone_row_that_finishes_hands_the_drafter_to_a_joining_row():
+    """A row decoding alone on the live ring (a preempted scalar row
+    rebuilt into the batch loop) finishes in the round a request's
+    injection is queued: the joining row decodes its own greedy tokens."""
+    lm = _target()
+    d = _drafter(lm)
+    d.mtp_width_cap, d.mtp_width_limit = 8, 8
+    vocab = lm.model.args.vocab_size
+    rng = np.random.default_rng(4)
+    prompts = [rng.integers(1, vocab, n).tolist() for n in (11, 8)]
+    budget = (6, 10)
+    refs = [_alone(lm, p, n) for p, n in zip(prompts, budget)]
+    c = lm.make_cache()
+    b0 = int(mx.argmax(lm(mx.array([prompts[0]]), cache=c).logits[0, -1]).item())
+    cache = [layer.merge([layer]) for layer in c]
+    joining = lm.make_cache()
+    _, jh = lm._spec_forward(mx.array([prompts[1]]), joining)
+    jb = int(mx.argmax(lm.speculative_logits_from_hidden(jh)[0, -1]).item())
+    model = SimpleNamespace(language_model=lm)
+    gen = spec._owned_decode_rounds_batch(
+        model, d, lm, cache, hidden=None, b=[b0], shared_kv=None,
+        seed_tokens=None, emitted=[1], max_tokens=budget[0],
+        sampler=None, draft_block_size=None)
+    hist = [[b0], []]
+    for tokens, meta in gen:
+        for o, t in enumerate(tokens):
+            if t is not None:
+                hist[o].append(int(t))
+        if not hist[1] and len(hist[0]) >= budget[0]:
+            model._generator_injections = [{
+                "uids": [None], "prompt_cache": joining,
+                "prompt_tokens": mx.array([prompts[1]]), "hidden": jh,
+                "first_tokens": mx.array([jb]), "first_tokens_list": [jb],
+                "max_tokens": [budget[1]]}]
+            hist[1].append(jb)
+    assert hist[0] == refs[0]
+    assert hist[1] == refs[1]
+
+
+def test_rows_with_their_own_budgets_finish_mid_block(monkeypatch):
+    """Every draft right, so each round would take a whole block: a row
+    whose budget ends inside a block stops there, the others go on, and a
+    row that joins with a budget of its own does the same."""
+    lm = _target()
+    d = _drafter(lm)
+    d.mtp_width_cap, d.mtp_width_limit = 8, 8
+    vocab = lm.model.args.vocab_size
+    rng = np.random.default_rng(5)
+    prompts = [rng.integers(1, vocab, n).tolist() for n in (10, 7, 9)]
+    # Row 1 starts with 4 tokens out of 14, so 11 in all: after the arm
+    # round's one and two blocks of 4, its last block holds 1. The joining
+    # row takes 7: 4, then 2 of a block.
+    total = (14, 11, 7)
+    refs = [_alone(lm, p, n + 8) for p, n in zip(prompts, total)]
+    hist = [[], [], []]
+    order = [0, 1]
+    real = DFlash2Drafter._draft_rows
+
+    def draft_rows(self, last_bonus, block_size, token_dtype):
+        out = real(self, last_bonus, block_size, token_dtype)
+        n = int(out.shape[1])
+        return mx.array([refs[o][len(hist[o]):len(hist[o]) + n]
+                         for o in order], dtype=out.dtype)
+
+    monkeypatch.setattr(DFlash2Drafter, "_draft_rows", draft_rows)
+    singles, bonus = [], []
+    for p in prompts[:2]:
+        c = lm.make_cache()
+        bonus.append(int(mx.argmax(lm(mx.array([p]), cache=c).logits[0, -1]).item()))
+        singles.append(c)
+    cache = [layer[0].merge(list(layer)) for layer in zip(*singles)]
+    joining = lm.make_cache()
+    _, jh = lm._spec_forward(mx.array([prompts[2]]), joining)
+    jb = int(mx.argmax(lm.speculative_logits_from_hidden(jh)[0, -1]).item())
+    for r in (0, 1):
+        hist[r].append(bonus[r])
+    model = SimpleNamespace(language_model=lm)
+    gen = spec._owned_decode_rounds_batch(
+        model, d, lm, cache, hidden=None, b=bonus, shared_kv=None,
+        seed_tokens=None, emitted=[1, 4], max_tokens=total[0],
+        sampler=None, draft_block_size=None)
+    rounds = 0
+    for tokens, meta in gen:
+        for o, t in enumerate(tokens):
+            if t is not None:
+                hist[o].append(int(t))
+        if meta["round_pos"] == meta["round_len"] - 1:
+            rounds += 1
+            order = [o for o in order if len(hist[o]) < total[o]]
+            if rounds == 2:
+                model._generator_injections = [{
+                    "uids": [None], "prompt_cache": joining,
+                    "prompt_tokens": mx.array([prompts[2]]), "hidden": jh,
+                    "first_tokens": mx.array([jb]), "first_tokens_list": [jb],
+                    "max_tokens": [total[2]]}]
+                hist[2].append(jb)
+                order.append(2)
+    assert hist[0] == refs[0][:14]
+    assert hist[1] == refs[1][:11]
+    assert hist[2] == refs[2][:7]
+
+
+def test_rows_draw_through_their_own_samplers_as_alone():
+    """A row whose sampler never takes the argmax beside a greedy row, on
+    one DFlash2 drafter: each row draws through its own sampler key and
+    emits what it emits decoding alone with that sampler."""
+    from gmlx.serve.row_sampling import RowSettings
+
+    lm = _target()
+    d = _drafter(lm)
+    d.mtp_width_cap, d.mtp_width_limit = 8, 8
+    vocab = lm.model.args.vocab_size
+
+    def shift(lp):
+        return ((mx.argmax(lp, axis=-1) + 1) % vocab).astype(mx.int32)
+
+    rng = np.random.default_rng(7)
+    prompts = [rng.integers(1, vocab, n).tolist() for n in (10, 7)]
+    refs = [_alone(lm, prompts[0], 14, pick=shift), _alone(lm, prompts[1], 14)]
+    assert refs[0] != _alone(lm, prompts[0], 14)
+    singles = []
+    for p in prompts:
+        c = lm.make_cache()
+        lm(mx.array([p]), cache=c)
+        singles.append(c)
+    cache = [layer[0].merge(list(layer)) for layer in zip(*singles)]
+    uids = [31, 32]
+    model = SimpleNamespace(language_model=lm, _kq_row_uids=list(uids))
+    gen = spec._owned_decode_rounds_batch(
+        model, d, lm, cache, hidden=None, b=[r[0] for r in refs],
+        shared_kv=None, seed_tokens=None, emitted=[1, 1], max_tokens=14,
+        sampler=None, draft_block_size=None,
+        row_settings={31: RowSettings(sampler=shift, key=("shift",)),
+                      32: RowSettings()},
+        default_row=RowSettings(), uids=list(uids))
+    hist = [[r[0]] for r in refs]
+    for tokens, meta in gen:
+        for o, t in enumerate(tokens):
+            if t is not None:
+                hist[o].append(int(t))
+    assert hist == refs
+
+
+@pytest.mark.parametrize("pad", ["left", "ragged"])
+def test_rows_apart_refuse_a_padded_batch(pad):
+    """A batch formed with padding columns would seed each row's cache with
+    them: a left-padded cache, or a capture wider than a row's cache (a
+    ragged cache beside a padded prefill). Drafters that keep rows apart
+    refuse it."""
+    from test_mtp_preempt_resume import _ArmableDrafter, _VerifyEchoLM
+    from test_mtp_width_cap import _FakeCache
+
+    d = _ArmableDrafter(cap=0)
+    d.keeps_rows_apart = True
+    c = _FakeCache(width=2)
+    if pad == "left":
+        c.left_padding = mx.array([0, 3])
+    else:
+        c.offset = mx.array([4, 2])
+    gen = spec._owned_decode_rounds_batch(
+        SimpleNamespace(), d, _VerifyEchoLM(), [c],
+        hidden=mx.zeros((2, 4, 8)), b=[1, 2], shared_kv=None,
+        seed_tokens=None, emitted=[1, 1], max_tokens=8, sampler=None,
+        draft_block_size=None)
+    with pytest.raises(NotImplementedError, match="padded batch"):
+        next(gen)

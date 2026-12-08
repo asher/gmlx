@@ -137,6 +137,14 @@ _BATCH_ROWS = max(2, env_int("GMLX_DFLASH_BATCH_ROWS", 16))
 # Block of a batched round, bonus row included. Qwen4 Q4_K_S, code, 2
 # streams: blocks of 4 run 332 to 349 tok/s against 277 to 293 at 8.
 _BATCH_BLOCK = max(2, env_int("GMLX_DFLASH_BATCH_BLOCK", 4))
+
+
+def _batch_block(block_size: int, rows: int) -> int:
+    """The block of a batched round of ``rows`` rows, bonus row included:
+    at most _BATCH_BLOCK, and _BATCH_ROWS over the rows (and two)."""
+    return min(int(block_size), _BATCH_BLOCK,
+               max(2, _BATCH_ROWS // max(int(rows), 1)))
+
 # A run shorter than this share of the vocabulary is not skipped.
 _HEAD_SKIP_MIN = 1 / 8
 
@@ -2111,7 +2119,9 @@ class DFlash2Drafter(DFlashDrafter):
         if path is not None:
             object.__setattr__(self, "_round_path", _cut_path(path, n))
 
-    def _walk_greedy(self, rows: tuple, floor: float):
+    def _walk_greedy(
+            self, rows: tuple[mx.array, mx.array, mx.array, Optional[tuple]],
+            floor: float):
         """The greedy selector walk of one block row set ``(hidden, logits,
         anchor, skip)``: ``(tokens [1, n], path, keep)``; ``keep`` is the
         floor's count where the walk gives one."""
@@ -2157,6 +2167,8 @@ class DFlash2Drafter(DFlashDrafter):
                 f"{type(self).__name__} rows carry no left padding")
         super().reset(target_model)
         object.__setattr__(self, "_tail", None)
+        # The rows' rings are the batch; no live ring beside them.
+        self._cache = []
         object.__setattr__(self, "_rows", [self.make_cache() for _ in left_padding])
         return self._cache
 
@@ -2166,6 +2178,8 @@ class DFlash2Drafter(DFlashDrafter):
             object.__setattr__(self, "_rows", [self._cache] if self._cache else [])
             object.__setattr__(self, "_tail", None)
             self.discard_block()
+            # The batch holds the ring now: a row that leaves frees it.
+            self._cache = []
         return self._rows  # pyright: ignore[reportReturnType]
 
     def draft_eval_state(self) -> List[Any]:
@@ -2185,12 +2199,14 @@ class DFlash2Drafter(DFlashDrafter):
                 hidden[r:r + 1], None))
 
     def filter_batch(self, keep) -> None:
-        """Keep the rows ``keep`` names. The live ring of one row is left
-        as it is: it has no batch to filter."""
-        if self._rows is None:
-            return
+        """Keep the rows ``keep`` names. The live ring of one row stays
+        live when kept, and an empty ``keep`` drops it, so a row that joins
+        next opens the batch alone."""
         idx = np.asarray(keep).reshape(-1).astype(np.int64).tolist()
-        object.__setattr__(self, "_rows", [self._rows[i] for i in idx])
+        if self._rows is None and idx == [0]:
+            return
+        rows = self._rows_live()
+        object.__setattr__(self, "_rows", [rows[i] for i in idx])
 
     def row_context_adopt(self, ctx: list, sampler, token_dtype=mx.int32,
                           greedy: bool = False, stash=None) -> None:
@@ -2198,11 +2214,16 @@ class DFlash2Drafter(DFlashDrafter):
         return super().row_context_adopt(ctx, sampler, token_dtype, greedy,
                                          stash)
 
+    def batch_block_ceiling(self, block_size: int, rows: int) -> int:
+        """The most tokens a row a batched round of ``rows`` rows emits:
+        its whole block (_batch_block), which bounds the batch park's
+        width."""
+        return _batch_block(block_size, rows)
+
     def _draft_rows(self, last_bonus, block_size: int, token_dtype) -> mx.array:
         rows = self._rows or []
         B = len(rows)
-        bs = min(int(block_size), _BATCH_BLOCK,
-                 max(2, _BATCH_ROWS // max(B, 1)))
+        bs = _batch_block(block_size, B)
         if bs > self._native_block_size:
             raise RuntimeError(
                 f"{type(self).__name__} drafts at most "

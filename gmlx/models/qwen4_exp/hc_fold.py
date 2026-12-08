@@ -678,9 +678,10 @@ def plan(gamma, wd, wi, wu, eps, mixed_dtype=None, form=None):
     ``wd`` and up ``wu``, float32 inject ``wi``) for ``form`` (a kq form,
     or the regrouped one; kq_form()'s, read now, when None), its row in
     ``mixed_dtype`` (the gain's) or
-    float32; None where kq runs a form not copied here or the kernels do
-    not take the weights."""
-    if _kernels() is None:
+    float32; None where kq runs a form not copied here, the kernels do
+    not take the weights, or the default device is not the GPU (a CPU
+    call keeps the combine and kq's op)."""
+    if _kernels() is None or mx.default_device().type != mx.DeviceType.gpu:
         return None
     K = gamma.size
     D = K // 4
@@ -741,8 +742,6 @@ def hc_fold_mix(h, gamma, wd, wi, wu, eps, mixed_dtype=None, comb=None,
     run appended. ``form``: kq_form()'s, read now when None. None where kq
     runs a form not copied here or the kernels do not take the inputs:
     plan, then run."""
-    if mx.default_device().type != mx.DeviceType.gpu:
-        return None
     p = plan(gamma, wd, wi, wu, eps, mixed_dtype, form)
     if p is None:
         return None

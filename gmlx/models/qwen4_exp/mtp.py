@@ -72,7 +72,7 @@ MTP_ARCH = "qwen4exp-mtp"
 # (0 lifts the cap). An empty ladder drafts the fixed block.
 DRAFT_LADDER_DEFAULT = "0.9:5,0.5:3,0:1"
 # By the target file's tokenizer pre-type: a Qwen4 head drafts two at most.
-DRAFT_LADDER_BY_PRE = {"qwen4": "0.5:2,0:1"}
+DRAFT_LADDER_BY_PRE = {q4.QWEN4_PRE: "0.5:2,0:1"}
 STREAK_CAP_DEFAULT = 3
 BLOCK_LADDER = 6
 BLOCK_FIXED = 4
@@ -167,9 +167,12 @@ class Qwen4ExpSpecHooks:
     # prefix and the width the first call kept: the trims add up and the
     # recurrent leaves are set from the sink.
     speculative_rollback_repeatable = True
-    # A verify past 8 rows steps to slower kernels, at 9 rows and again at
-    # 17, which cost a long context copy more than it adds.
-    spec_copy_rows = 8
+    @property
+    def spec_copy_rows(self) -> Optional[int]:
+        """On Qwen4 a verify past 8 rows steps to slower kernels, at 9 rows
+        and again at 17, which cost a long context copy more than it adds.
+        Not measured on Qwen3.8-Flash-Next, which keeps the default."""
+        return 8 if q4.is_qwen4(self.model.args) else None
 
     @property
     def ragged_spec_rollback(self) -> bool:
@@ -184,6 +187,10 @@ class Qwen4ExpSpecHooks:
     # A speculative prefill's last chunk runs the prompt's last token too
     # (mtp_prefill, GMLX_SPEC_LAST_IN_CHUNK unset).
     prefill_last_in_chunk = True
+    # A plain step called with return_hidden returns in hidden_states[0]
+    # the capture a verify returns (_spec_forward both): a parked batch
+    # keeps it to re-arm its drafter (speculative ParkRing).
+    plain_step_capture = True
 
     def set_dflash_capture(self, layer_ids) -> None:
         # nn.Module.__setattr__ would put the tuple in the parameter dict.
@@ -250,6 +257,19 @@ class Qwen4ExpSpecHooks:
         for layer in self.model.layers:
             if "ple" in layer:
                 object.__setattr__(layer.ple, "_hold_rows", bool(on))
+
+    def keep_built_verify_rows(self, on: bool) -> None:
+        """While on, the PLE layers keep the table rows of every verify
+        built on this model, not only the last one's, until it is turned
+        on again: then they let those go. For verifies built ahead, of
+        which the caller takes one up in a later step: a drop of a held
+        table between the two evaluates the rows of each, which would
+        otherwise keep the dropped map in memory."""
+        for layer in self.model.layers:
+            if "ple" in layer:
+                if on:
+                    object.__setattr__(layer.ple, "_built_rows", ())
+                object.__setattr__(layer.ple, "_keep_built", bool(on))
 
     def speculative_verify_hidden(self, verify_input: mx.array, prompt_cache,
                                   rope_deltas=None):
@@ -385,6 +405,19 @@ def _verify_row_budget() -> int:
     verify past 16 rows costs nearly twice one of 16 (8 rows of 3 tokens
     against 8 rows of 2), so a wider batch drafts fewer tokens a row."""
     return max(2, env_int("GMLX_Q4_MTP_VERIFY_ROWS", 16))
+
+def batch_block_ceiling(block_size: int, rows: int, ladder: tuple) -> int:
+    """The most tokens a row, drafts and bonus, a round of ``rows`` rows
+    emits with blocks of ``block_size`` (draft_block): the row budget's
+    block and, where every confidence takes a ladder step, the ladder's
+    most drafts. The streak cap only lowers it."""
+    if rows > 1:
+        block_size = min(block_size, max(2, _verify_row_budget() // rows))
+    n = block_size - 1
+    if ladder and min(c for c, _ in ladder) <= 0:
+        n = min(n, max(d for _, d in ladder))
+    return 1 + max(1, n)
+
 
 class Qwen4ExpMTPDrafter(QwenMTPDrafter):
     """Single MTP head on the four-stream hidden; full-prompt KV
@@ -708,6 +741,11 @@ class Qwen4ExpMTPDrafter(QwenMTPDrafter):
                 n = min(n, self._streak_cap)
         return max(1, n)
 
+    def batch_block_ceiling(self, block_size: int, rows: int) -> int:
+        """The most tokens a row a batched round of ``rows`` rows emits
+        (batch_block_ceiling), which bounds the batch park's width."""
+        return batch_block_ceiling(block_size, rows, self._ladder)
+
     def draft_block(self, last_bonus, hidden: mx.array, cache, block_size: int,
                     sampler, token_dtype: mx.Dtype = mx.int32,
                     greedy: bool = False) -> mx.array:
@@ -786,6 +824,21 @@ class Qwen4ExpMTPDrafter(QwenMTPDrafter):
                 else None)
         return rows, mx.concatenate(toks), mx.concatenate(hids), conf
 
+    def _seed_hidden_in(self, hidden: mx.array) -> mx.array:
+        """A batch row's seed hidden in the 16-bit dtype of the target's
+        rows. A prompt seeds the head off its prefill's bf16 rows; a park
+        re-arm, or a parked row's context, seeds it off the float32 rows
+        plain decode steps captured, and the row's head KV would keep
+        float32 from then on, where a batched accept past 8 rows runs bf16
+        streams and the row widens the batch's attention to float32 again.
+        One row alone keeps the dtype it was captured in. With narrow rows
+        off the head keeps float32."""
+        if (hidden.dtype != mx.float32
+                or not getattr(self.layers[0], "_rows_narrow", False)):
+            return hidden
+        dt = self._input_embed(mx.zeros((1, 1), dtype=mx.int32)).dtype
+        return hidden.astype(dt) if dt in (mx.bfloat16, mx.float16) else hidden
+
     def prefill_from_target_hidden(self, input_ids, hidden, bonus_token,
                                    sampler, token_dtype=mx.int32,
                                    greedy=False) -> None:
@@ -794,6 +847,7 @@ class Qwen4ExpMTPDrafter(QwenMTPDrafter):
         if int(hidden.shape[0]) == 1:
             return super().prefill_from_target_hidden(
                 input_ids, hidden, bonus_token, sampler, token_dtype, greedy)
+        hidden = self._seed_hidden_in(hidden)
         rows, tok, hid, conf = self._seed_rows(
             input_ids, hidden, bonus_token, sampler, token_dtype, greedy)
         self._cache = [q4.BatchQSAKVCache(rows)]
@@ -805,6 +859,7 @@ class Qwen4ExpMTPDrafter(QwenMTPDrafter):
         """Seed new rows on caches of their own and append them to the live
         batch. ``seed_kv``: one row's streamed head KV (_seed_rows)."""
         self._seed_ready = False
+        hidden = self._seed_hidden_in(hidden)
         live = self._batch_cache()
         rows, tok, hid, conf = self._seed_rows(
             prompt_tokens, hidden, first_tokens, sampler, token_dtype, greedy,
@@ -827,6 +882,19 @@ class Qwen4ExpMTPDrafter(QwenMTPDrafter):
         super().filter_batch(keep)
         if self._seed_conf is not None:
             self._seed_conf = self._seed_conf[keep]
+
+    def row_context_open(self, input_ids, hidden, bonus_token, kv=None,
+                         token_dtype=mx.int32) -> dict:
+        """The base's, off the hidden a batch row seeds from
+        (_seed_hidden_in): the context joins the live batch."""
+        return super().row_context_open(input_ids, self._seed_hidden_in(hidden),
+                                        bonus_token, kv, token_dtype)
+
+    def row_context_ingest(self, ctx: dict, verify_hidden, new_tokens,
+                           accepted) -> None:
+        """The base's, off the hidden a batch row seeds from."""
+        super().row_context_ingest(ctx, self._seed_hidden_in(verify_hidden),
+                                   new_tokens, accepted)
 
     def row_context_extend(self, ctx: dict, sampler, token_dtype=mx.int32,
                            greedy: bool = False) -> None:

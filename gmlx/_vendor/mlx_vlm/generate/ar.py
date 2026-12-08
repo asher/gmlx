@@ -80,6 +80,7 @@ from gmlx.envflags import env_bool as _env_bool
 # cache beside its forward.
 from gmlx.stream.table_readahead import plan_rows_ahead as _plan_rows_ahead
 from gmlx.stream.table_readahead import read_ahead as _table_read_ahead
+from gmlx.stream.table_hold import pass_submitted as _pass_submitted
 
 logger = logging.getLogger("gmlx._vendor.mlx_vlm.generate")
 
@@ -566,6 +567,9 @@ def generate_step(
                     del chunk_output
                     quantize_cache_fn(prompt_cache)
                     mx.eval([c.state for c in prompt_cache])
+                    # gmlx: the chunk's reads of a held table have run, so
+                    # the checkpoint store's room making may drop it.
+                    _pass_submitted()
                     processed_tokens += n_to_process
                     if checkpoint_lengths and processed_tokens == checkpoint_lengths[0]:
                         prompt_cache_checkpoint(processed_tokens, prompt_cache)
@@ -1799,6 +1803,9 @@ class GenerationBatch:
         # gmlx: the rows' settings as of the tokens this step emits.
         rows = _rows_for(self, self.uids)
         tokens, lp_list, top_idx_list, top_lp_list = self._step()
+        # gmlx: the step submitted its forward, so the retirement store of
+        # a row that leaves the batch may drop a held table.
+        _pass_submitted()
 
         keep = []
         responses = []
@@ -2632,6 +2639,9 @@ class PromptProcessingBatch:
         eval_targets = [c.state for c in self.prompt_cache]
         eval_targets.extend(self._finished_prompt_logits[i] for i in finished_rows)
         mx.async_eval(eval_targets)
+        # gmlx: the chunk's reads of a held table are submitted with the
+        # cache states, so the checkpoint store's room making may drop it.
+        _pass_submitted()
         self._processed_prompt_columns += n
         if self._apc_coordinator is not None:
             self._apc_coordinator.observe_cache(
@@ -2883,7 +2893,14 @@ class PromptProcessingBatch:
         eval_targets.extend(a for a in (first_lps, top_idx, top_lp) if a is not None)
         if rope_deltas is not None:
             eval_targets.append(rope_deltas)
+        # gmlx: the drafter's hidden is the forward's too, which reads a
+        # held table: evaluated here with the rest, not in the first round.
+        if speculative and gen_batch.hidden is not None:
+            eval_targets.append(gen_batch.hidden)
         mx.eval(*eval_targets)
+        # gmlx: every read of a held table this forward built has run, so
+        # the prompt cache stores below and after may drop it.
+        _pass_submitted()
 
         # APC: harvest the post-prefill K/V into hashed blocks. Done after the
         # final prefill forward but before the cache references are released

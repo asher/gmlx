@@ -3487,10 +3487,13 @@ class APCManager:
             # MLX's allocator cache can be released, unlike live model/cache state.
             limits.append(available + mx.get_cache_memory())
         # gmlx: a table a model holds in memory is room a reclaim drops
-        # (gmlx.stream.table_hold), as when it is read from the file.
+        # (gmlx.stream.table_hold), as when it is read from the file. The
+        # prompt cache's own room making reads it without them
+        # (``_gmlx_tables_room``): it asks for the tables it needs first.
         from gmlx.stream.table_hold import reclaimable_bytes
 
-        held = reclaimable_bytes()
+        held = reclaimable_bytes() if getattr(
+            self, "_gmlx_tables_room", True) else 0
         limits = [v + held for v in limits]
         return (
             min(limits) if limits else self.memory_max_bytes + self.memory_reserve_bytes

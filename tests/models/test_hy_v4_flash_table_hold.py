@@ -181,6 +181,9 @@ def test_a_busy_hy4_flash_drops_its_table_between_two_steps(
         while len(steps) < ASKED_AT and time.monotonic() < until:
             time.sleep(0.005)
         assert th.reclaimable_bytes() == held
+        # Any load holds it: it gives way as on main, once the settled
+        # memory is short.
+        assert th.reclaimable_bytes(early=False) == held
         # From this thread, as a load or a cache asks: it waits for the
         # worker's drop at its next step boundary.
         assert th.reclaim_held_tables(1) == held

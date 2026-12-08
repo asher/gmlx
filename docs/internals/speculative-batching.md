@@ -35,8 +35,13 @@ The Qwen4 DFlash 2 drafter keeps one context ring a row, as a parked
 context is kept, and drafts every row in one forward: its projections,
 norms, convs and MLP take all rows at once, and attention reads each
 row's own ring. It holds rows times block to 16, so blocks are 4 tokens
-up to 4 rows, 3 at 5 rows and 2 at 6 to 8. Its rows draft as they would
-alone, to the rounding of a wider matmul.
+up to 4 rows, 3 at 5 rows and 2 at 6 to 8. A row's draft is the one it
+would draft alone at the same block without the row cut, to the rounding
+of a wider matmul; alone, a row drafts its full block with the row cut.
+Its width cap is 2 rows: at 4 rows its batch decodes prose slower than
+plain decode, and at 8 rows every text measured. A
+[`speculative_width_cap`](../config.md#modelsspeculative_width_cap) up to
+8 widens it.
 
 New requests join between verify rounds, when the loop drains an injection
 queue. It checks the cap against the width the admission would reach,
@@ -149,7 +154,8 @@ sequence again instead of reusing per-row state:
 2. The capture round runs a one-position verify forward of each row's
    pending bonus token with hidden-state and shared-KV capture on, and
    emits one token per row at plain-decode cost.
-3. The drafter resets and cold-starts from the capture.
+3. The drafter resets and cold-starts from the capture, and after a park
+   from the positions the park kept as well (below).
 4. Later rounds speculate normally at the drained width.
 
 A batch whose rows are close to their budgets does not re-arm, since the
@@ -170,16 +176,39 @@ rows while speculation does not pay:
    before, and the tokens it emits a row. Every 12 rounds at one width
    give the batch's rate: their tokens a row over 12 times their median
    round, so a round that holds a joining prompt's prefill does not
-   decide the window.
+   decide the window. The first 4 rounds after the batch arms or re-arms
+   count in no window, since a drafter drafts below its steady rate for
+   its first rounds after a seed.
 2. The plain rate at that width is one token a row a plain step, the
    median of the last 15 plain steps the process timed at that width on
    that model. With no plain step known, the batch parks for 12 steps to
    time some.
 3. A window that does not beat the plain rate by 2% parks the batch: it
-   decodes plain for 64 steps, then re-arms through the capture round
+   decodes plain for 256 steps, then re-arms through the capture round
    above. Each further losing window doubles the cooldown, up to 64
    times; a winning window resets it. A row left alone by the others
    finishing re-arms at once.
+4. A window that parks the batch also checks whether its width can win
+   at all. It compares its median round, without the time the server
+   spent on other work, to the batch's next parked steps, timed the same
+   way. Each row emits at most a block of tokens a round. When the round
+   does not beat a block of plain steps by the same 2%, no acceptance
+   rate wins at that width. On UD-Q8_K_XL, 8 rows of 2 tokens take
+   31.6 ms against two plain steps of 15.6 ms.
+5. Such a width decodes plain for 256 steps, for this batch and any
+   later one on that model, then is judged again. Each repeat of the
+   verdict doubles its length, up to 64 times. A winning window starts
+   it over, and the verdict goes when the model unloads.
+
+A parked batch re-seeds its drafter when it re-arms. On a target whose
+plain step can return the capture a verify returns (Qwen4), each parked
+step keeps that capture and the token it fed, for each row's last 128
+positions. A row that joins a parked batch starts with its prompt's
+trailing positions, and a row that finishes is dropped at once. The
+re-arm seeds the drafter from those positions and the capture round's own,
+so the rounds after it draft about as well as the rounds at a batch start;
+seeded from the one position of the capture round, they drafted worse for
+a dozen rounds.
 
 The first two plain steps after a switch are not timed, and the median
 keeps a slow step, such as the one a finishing row ends on, from moving

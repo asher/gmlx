@@ -58,6 +58,7 @@ from gmlx.cache.kv_cache import ArraysCache, KVCache, _BaseCache
 from gmlx.envflags import env_bool, env_int
 from gmlx.gen import deferred_clear
 from gmlx.models.kq_levers import RecordTable, lever_cache_on
+from gmlx.stream.table_hold import reading as _table_read
 from gmlx.tune.attention import blocked_attention
 from gmlx.tune.gdn import training_gated_delta_update
 from gmlx._vendor.mlx_lm.models.switch_layers import SwitchGLU, SwitchLinear
@@ -103,7 +104,7 @@ class ModelArgs(BaseModelArgs):
     # Dense FFN width when num_experts is 0 (Qwen4 dense): one per layer.
     intermediate_size: Optional[Union[int, List[int]]] = None
     mtp_intermediate_size: Optional[int] = None
-    # The GGUF's tokenizer.ggml.pre; "qwen4" marks a Qwen4 file.
+    # The GGUF's tokenizer.ggml.pre; QWEN4_PRE marks a Qwen4 file.
     tokenizer_pre: str = ""
     moe_intermediate_size: int = 640
     shared_expert_intermediate_size: int = 640
@@ -154,6 +155,25 @@ class ModelArgs(BaseModelArgs):
         """The dense FFN width of ``layer_idx`` (a model with no experts)."""
         ff = self.intermediate_size
         return ff[layer_idx] if isinstance(ff, list) else int(ff)
+
+
+# The tokenizer.ggml.pre of a Qwen4 file. Qwen4 and Qwen3.8-Flash-Next share
+# the GGUF arch qwen4exp and the model_type qwen4_exp; Flash-Next's files
+# carry "qwen35".
+QWEN4_PRE = "qwen4"
+
+
+def is_qwen4(config) -> bool:
+    """Whether ``config`` (ModelArgs, or a config dict, its text_config
+    read too) is a Qwen4 file's rather than Qwen3.8-Flash-Next's, for the
+    defaults measured on Qwen4 alone."""
+    if isinstance(config, dict):
+        text = config.get("text_config")
+        pre = config.get("tokenizer_pre") or (
+            text.get("tokenizer_pre") if isinstance(text, dict) else None)
+    else:
+        pre = getattr(config, "tokenizer_pre", None)
+    return pre == QWEN4_PRE
 
 
 # Norms
@@ -1223,7 +1243,8 @@ class GatedDeltaNet(nn.Module):
 
             rec: list = []
             out = _gp._gdn_fused_verify_body(self, inputs, mask, cache, rec,
-                                             v2=self._verify_v2)
+                                             v2=self._verify_v2,
+                                             stream_dtype=stream_dtype)
             entry = {
                 "kind": "gdn", "layer": self, "cache": cache, "pre": pre,
                 "inputs": inputs, "mask": mask, "conv_input": rec[-1][9],
@@ -2036,6 +2057,20 @@ _kv_gather_kernel = None
 _kv_gather_sel_kernel = None
 
 
+def _kv_copy_fails(dtype, *arrays) -> bool:
+    """Whether the gather kernels' copy of ``arrays`` into ``dtype`` fails
+    to compile. They copy by plain assignment, which Metal makes into the
+    same type, into float from either 16-bit type and into half from
+    float, and no other way: a float32 base (a first write of 8 rows or
+    fewer, which run float32 off the hc residual) read by a bf16 query, or
+    a read across the two 16-bit types, takes the op path, which casts."""
+    if dtype is None or dtype == mx.float32:
+        return False
+    return any(a.dtype != dtype
+               and not (dtype == mx.float16 and a.dtype == mx.float32)
+               for a in arrays)
+
+
 def _kv_gather_sel():
     """The gather kernel that makes its rows from the selection, or None.
     ``GMLX_Q4_GATHER_SEL=0`` disables."""
@@ -2454,7 +2489,8 @@ class QSAKVCache(KVCache):
         n = rows.shape[1]
         kern = _kv_gather()
         if (kern is not None and D % 16 == 0 and vb.shape == kb.shape
-                and kt.dtype == kb.dtype and vt.dtype == vb.dtype):
+                and kt.dtype == kb.dtype and vt.dtype == vb.dtype
+                and not _kv_copy_fails(dtype, kb, vb)):
             total = B * H * n * (D // 16)
             ko, vo = kern(
                 inputs=[kb, kt, vb, vt, rows,
@@ -2487,7 +2523,7 @@ class QSAKVCache(KVCache):
         kern = _kv_gather_sel()
         if (kern is None or kt is None or kb.shape[3] % 16
                 or vb.shape != kb.shape or kt.dtype != kb.dtype
-                or vt.dtype != vb.dtype):
+                or vt.dtype != vb.dtype or _kv_copy_fails(dtype, kb, vb)):
             return None
         B, H, _, D = kb.shape
         L, r = tail.shape
@@ -4235,6 +4271,9 @@ class PLEEmbedding(nn.Module):
             mx.async_eval(got)
             emb = table.kq_decode_rows(got)
         else:
+            # A table held in memory: until the worker's next step
+            # boundary, the graph built here reads it.
+            _table_read()
             emb = table(rows)
         return emb.reshape(*emb.shape[:-2], -1)
 
@@ -5308,6 +5347,11 @@ class PLELayer(nn.Module):
                 object.__setattr__(self, "_kept_rows", (prev, emb))
         if gdn_sink is not None:
             object.__setattr__(self, "_take_rows", None)
+            if vars(self).get("_keep_built"):
+                # keep_built_verify_rows: the rows of each verify built
+                # ahead, beside the last one's.
+                object.__setattr__(self, "_built_rows",
+                                   vars(self).get("_built_rows", ()) + (emb,))
         if (gdn_sink is not None and _ple_early()
                 and not vars(self).get("_hold_rows")):
             # A verify: the rows depend on the tokens alone, and a
@@ -5537,12 +5581,18 @@ def _f32_row_linears(model, owners=(None,)) -> int:
     return n
 
 
+# The codecs of attn_qkv_gate whose joined call is checked for the bits of
+# the two calls (test_qwen4exp_qkvz_rows); others keep the two calls. A
+# float file's rows are not joined.
+_QKVZ_CODECS = frozenset({"q8_0", "q6_k", "q5_k", "q4_k"})
+
+
 def _join_qkvz_rows(gdn) -> bool:
     """Arm a GDN layer's one-row in_proj_qkv and in_proj_z as one k-quant
     call on the file's merged attn_qkv_gate rows, which the two members
     view (gguf_layout.take_joined_rows): no copy, no added memory, the
-    bits of the two calls. Other rows keep their routes.
-    ``GMLX_Q4_QKVZ_ROWS=0`` keeps the two calls."""
+    bits of the two calls. Other rows, and codecs outside _QKVZ_CODECS,
+    keep their routes. ``GMLX_Q4_QKVZ_ROWS=0`` keeps the two calls."""
     from gmlx.envflags import env_bool
     from gmlx.load.gguf_layout import take_joined_rows
     from gmlx.load.row_fusion import view_kquant_rows
@@ -5559,7 +5609,7 @@ def _join_qkvz_rows(gdn) -> bool:
     if merged is None or not env_bool("GMLX_Q4_QKVZ_ROWS", True):
         return False
     fused = view_kquant_rows((qm, zm), merged, gdn.hidden_size)
-    if fused is None:
+    if fused is None or fused.kquant_type not in _QKVZ_CODECS:
         return False
     gdn.__dict__["_qkvz_rows"] = (fused, wq.shape[0], qm, zm, wq, wz)
     return True
