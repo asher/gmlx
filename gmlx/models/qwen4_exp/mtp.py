@@ -793,11 +793,25 @@ class Qwen4ExpMTPDrafter(QwenMTPDrafter):
                 else None)
         return rows, mx.concatenate(toks), mx.concatenate(hids), conf
 
+    def _seed_hidden_in(self, hidden: mx.array) -> mx.array:
+        """A seed's hidden in the 16-bit dtype of the target's rows. A
+        prompt seeds the head off its prefill's bf16 rows; a park re-arm
+        seeds it off the float32 rows plain decode steps captured, and the
+        head's KV would keep float32 from then on, where a batched accept
+        past 8 rows runs bf16 streams and its attention widens them to
+        float32 again. With narrow rows off the head keeps float32."""
+        if (hidden.dtype != mx.float32
+                or not getattr(self.layers[0], "_rows_narrow", False)):
+            return hidden
+        dt = self._input_embed(mx.zeros((1, 1), dtype=mx.int32)).dtype
+        return hidden.astype(dt) if dt in (mx.bfloat16, mx.float16) else hidden
+
     def prefill_from_target_hidden(self, input_ids, hidden, bonus_token,
                                    sampler, token_dtype=mx.int32,
                                    greedy=False) -> None:
         """One row as the base seeds it; a batch row by row, each on its own
         cache, joined into the live batch cache."""
+        hidden = self._seed_hidden_in(hidden)
         if int(hidden.shape[0]) == 1:
             return super().prefill_from_target_hidden(
                 input_ids, hidden, bonus_token, sampler, token_dtype, greedy)
@@ -812,6 +826,7 @@ class Qwen4ExpMTPDrafter(QwenMTPDrafter):
         """Seed new rows on caches of their own and append them to the live
         batch. ``seed_kv``: one row's streamed head KV (_seed_rows)."""
         self._seed_ready = False
+        hidden = self._seed_hidden_in(hidden)
         live = self._batch_cache()
         rows, tok, hid, conf = self._seed_rows(
             prompt_tokens, hidden, first_tokens, sampler, token_dtype, greedy,
