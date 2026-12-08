@@ -4389,7 +4389,9 @@ class _BatchPark:
     of plain steps at that width. Judged the same again once that runs
     out, it decodes plain for twice as long, up to _PARK_COOL_MAX
     cooldowns (_PARK_NEVER_LEN); a window that wins, or
-    a bound its steps beat, starts it over."""
+    a bound its steps beat, starts it over. A parked step after one the
+    host held is not one of the batch's own: its forward ran under the
+    hold."""
 
     def __init__(self, lm):
         self.key = _plain_key(lm)
@@ -4406,6 +4408,8 @@ class _BatchPark:
         self.bound = None
         self.own: list = []
         self.bound_left = 0
+        # Whether the last parked step was quiet (_park_quiet).
+        self.prev_quiet = True
         self.warm = _PARK_WARMUP
 
     def ready(self, width: int = 0) -> bool:
@@ -4450,6 +4454,7 @@ class _BatchPark:
             return None
         # The window parks the batch; its quiet rounds bound the width.
         self.bound, self.own, self.bound_left = None, [], 0
+        self.prev_quiet = True
         if block >= 2 and 2 * len(quiet) >= _PARK_WINDOW:
             self.bound = (width, statistics.median(quiet), block)
             self.bound_left = _PARK_PROBE
@@ -4502,6 +4507,7 @@ class _BatchPark:
         probe or bound in flight no longer stands."""
         self.rounds, self.pending, self.left, self.skip = [], None, 0, 0
         self.quiet, self.bound, self.own = [], None, []
+        self.prev_quiet = True
         self.warm = _PARK_WARMUP
 
     def plain_round(self, width: int, ms: float, host: float = 0.0) -> None:
@@ -4520,8 +4526,12 @@ class _BatchPark:
         self.left -= 1
         if width >= 2:
             self._never_step(width)
+        # A step after one the host held finished its forward under the
+        # hold: its wall time is not a step's.
+        quiet = _park_quiet(ms, host)
+        prev_quiet, self.prev_quiet = self.prev_quiet, quiet
         if self.bound is not None:
-            if not skipped and _park_quiet(ms, host):
+            if not skipped and quiet and prev_quiet:
                 self.own.append(ms - host)
             self.bound_left -= 1
             if self.bound_left <= 0:
