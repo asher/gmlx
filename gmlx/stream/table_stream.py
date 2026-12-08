@@ -1241,6 +1241,7 @@ def prepare_gathered_drop(model) -> PreparedDrop | None:
     lock the load beside it holds. Each map is evaluated here, so the
     worker gets no array of this thread's stream. None when there is
     none to make."""
+    from gmlx.eval_guard import guard
     from .table_readahead import table_readahead_ahead
 
     out = PreparedDrop()
@@ -1256,7 +1257,7 @@ def prepare_gathered_drop(model) -> PreparedDrop | None:
                 # An MLX stream belongs to its thread: unevaluated, the
                 # map would reach the worker on this thread's stream, and
                 # every gather there would raise.
-                mx.eval(new)
+                guard.eval(new, site="table-drop-map", owner="scratch")
                 out.maps[id(mod)] = new
                 ra = table_readahead_ahead(host, mod, held.path, new,
                                            held.sources or {})
