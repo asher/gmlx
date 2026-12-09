@@ -221,7 +221,9 @@ def test_reply_stable_lcp_is_what_a_real_next_turn_keeps(name, kw, short):
     kept = retire_key.reply_stable_lcp(ctx, ids)
     assert kept == len(ids) - short
     assert kept == _real_next_turn(ctx, ids)
-    assert retire_key.reply_stable_lcp(ctx, ids) == kept   # memoized
+    assert ctx["_reply_stable"] == kept
+    ctx["render"] = None   # the second call reads the memo
+    assert retire_key.reply_stable_lcp(ctx, ids) == kept
 
 
 def test_reply_stable_lcp_declines_tools_media_and_prefill_renders():

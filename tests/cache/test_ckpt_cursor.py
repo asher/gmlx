@@ -601,8 +601,14 @@ def test_arr_turn_record_cases_that_keep_the_replay(monkeypatch):
     # A rotating window keeps its own rule, and the kill switch its word.
     meta = _arm_meta(300, ("rot:128:0", "arr", "kv"))
     assert meta["ckpt_boundaries"] == [(299, "replay")]
+    # Restored from the turn record with the replay past the gap: the
+    # replay still lands.
+    meta = _arm_meta(300, ("kv", "arr"), restored=200)
+    assert meta["ckpt_boundaries"] == [(299, "replay")]
+    assert not ckpt_full_store_redundant(meta)
     monkeypatch.setenv("GMLX_APC_CKPT_TURN", "0")
-    for restored in (0, 200):
+    _stub_reply_stable(monkeypatch, 296)
+    for restored in (0, 296):
         meta = _arm_meta(300, ("kv", "arr"), restored=restored)
         assert meta["ckpt_boundaries"] == [(299, "replay")]
         assert not ckpt_full_store_redundant(meta)

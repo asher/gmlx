@@ -988,12 +988,10 @@ def _ckpt_arm_schedule(batch, meta, guard: int, restored: int,
             batch, p_stable, restored, block_size, grid)
 
     # The render behind the exact turn record runs only where it can
-    # matter: a grid with no turn point, or a restore within the replay
-    # gap of the prompt's end.
-    near = replay is not None and 0 < restored \
-        and replay - restored <= _EXACT_TURN_REPLAY_GAP
+    # matter: a grid with no turn point. A restore from that record
+    # leaves none, since the grid's points sit below it.
     kept = _ckpt_exact_turn(batch, meta, replay, block_size) \
-        if near or not all(grid_turn(g) for g in grids) else None
+        if not all(grid_turn(g) for g in grids) else None
     exact = kept if kept is not None and kept > max(0, restored) \
         and safe(kept) else None
     # A resend that restored from its prompt's turn record stores nothing:
