@@ -8,6 +8,8 @@ of router_one with each logit summed in another order, on bfloat16 rows.
 - The picks and scores are kq.moe_router_topk's on those logits.
 - Each logit is within a stated bound of the exact dot product, and so is
   kq's float32 router's: the two differ by rounding only.
+- Up to 16 rows take it, each row with the sums, picks and scores it has
+  alone.
 - Rows that are not bfloat16 values, or other widths, keep kq's form, and
   so does a Qwen4 block under GMLX_Q4_ROUTER_F32.
 Run on an Apple M5 Ultra (tensor-op units).
@@ -88,12 +90,33 @@ def test_the_logits_sum_in_the_lane_order_and_route_as_the_op(E, R, K, dt, norm)
         w16 = ro.lane_rows(w)
         assert w16 is not None and w16.dtype == mx.bfloat16
         assert ro.takes_lane(x, w16, R)
-        inds, sc, lg = ro._call_lane(E + 1, K, R, norm, x.dtype, x, w16)
+        inds, sc, lg = ro._call_lane(1, E + 1, K, R, norm, x.dtype, x, w16)
         want = mx.array(_lane_sums(x, w))
         assert mx.array_equal(lg, want).item()
         ki, ks = kq.moe_router_topk(want[None], R, norm)
         assert mx.array_equal(inds, ki).item()
         assert _ulps(sc, ks) == 0
+
+
+@pytest.mark.parametrize("M", [2, 3, 7, 16])
+@pytest.mark.parametrize("E,R,K", [(256, 8, 2048), (500, 10, 1024)])
+def test_each_of_several_rows_routes_as_it_does_alone(M, E, R, K):
+    """A batch row or a verify window's row has the logits, picks and
+    scores of the row alone."""
+    _, w = _rows(E, K, mx.bfloat16, 0)
+    w16 = ro.lane_rows(w)
+    xs = [_rows(E, K, mx.bfloat16, 200 + i)[0] for i in range(M)]
+    x = mx.concatenate(xs)
+    assert ro.takes_lane(x, w16, R)
+    inds, sc, lg = ro._call_lane(M, E + 1, K, R, True, x.dtype, x, w16)
+    gi, gs = ro.router_topk_lane(x, w16, R, True)
+    assert mx.array_equal(gi, inds).item() and _ulps(gs, sc) == 0
+    for m, xr in enumerate(xs):
+        want = mx.array(_lane_sums(xr, w))
+        assert mx.array_equal(lg.reshape(M, E + 1)[m], want).item()
+        ai, asc = ro.router_topk_lane(xr, w16, R, True)
+        assert mx.array_equal(inds[m:m + 1], ai).item()
+        assert _ulps(sc[m:m + 1], asc) == 0
 
 
 def test_the_lane_logits_and_kq_s_are_within_rounding_of_the_dot_product():
@@ -102,7 +125,7 @@ def test_the_lane_logits_and_kq_s_are_within_rounding_of_the_dot_product():
     taken as 2048 for both forms."""
     for seed in range(8):
         x, w = _rows(256, 2048, mx.bfloat16, 40 + seed)
-        lane = np.array(ro._call_lane(257, 2048, 8, True, x.dtype, x,
+        lane = np.array(ro._call_lane(1, 257, 2048, 8, True, x.dtype, x,
                                       ro.lane_rows(w))[2]).astype(np.float64)
         skinny = np.array(kq.skinny_matmul(x, w))[0].astype(np.float64)
         xa = np.array(x.astype(mx.float32)).astype(np.float64)[0]
@@ -131,7 +154,7 @@ def test_calls_in_flight_at_once_count_apart():
     outs = []
     for i, (x, w) in enumerate(rows):
         with mx.stream(s2 if i % 2 else mx.default_stream(mx.gpu)):
-            outs.append(ro._call_lane(257, 2048, 8, True, x.dtype, x,
+            outs.append(ro._call_lane(1, 257, 2048, 8, True, x.dtype, x,
                                       ro.lane_rows(w)))
     mx.eval(outs)
     for (x, w), (inds, sc, _) in zip(rows, outs):
@@ -147,7 +170,8 @@ def test_rows_and_calls_the_lane_form_does_not_take(monkeypatch):
     assert ro.lane_rows(w + 1e-5) is None          # not bfloat16 values
     assert ro.lane_rows(_rows(256, 2056, mx.bfloat16, 0)[1]) is None
     assert ro.lane_rows(w16) is None                # the float32 rows only
-    assert not ro.takes_lane(mx.concatenate([x, x]), w16, 8)
+    assert ro.takes_lane(mx.concatenate([x] * 16), w16, 8)
+    assert not ro.takes_lane(mx.concatenate([x] * 17), w16, 8)
     assert not ro.takes_lane(x.astype(mx.float32), w16, 8)
     assert not ro.takes_lane(x, w16, 17)
     monkeypatch.setenv("GMLX_ROUTER_ONE", "0")
@@ -172,17 +196,22 @@ def test_the_fused_router_takes_the_lane_form_for_one_row_with_lane_rows(
     ki, ks = kq.moe_router_topk(mx.array(_lane_sums(x, w))[None], 8, True)
     assert mx.array_equal(got[0], ki).item() and _ulps(got[1], ks) == 0
     assert seen == [1]
-    # Two rows or no lane rows: kq's bits. A block that does not opt in
-    # routes as it does without lane rows.
+    # Two rows take it too, each row as alone.
     x2 = mx.concatenate([x, x])
-    for xs, r16 in ((x2, w16), (x, None)):
+    g = mods._router_topk(kq, x2, w, 8, True, True, rc16=w16)
+    assert mx.array_equal(g[0][1:], ki).item() and _ulps(g[1][1:], ks) == 0
+    assert seen == [1, 2]
+    # Past 16 rows or with no lane rows: kq's bits. A block that does not
+    # opt in routes as it does without lane rows.
+    x17 = mx.concatenate([x] * 17)
+    for xs, r16 in ((x17, w16), (x, None)):
         g = mods._router_topk(kq, xs, w, 8, True, True, rc16=r16)
-        k = kq.moe_router_matmul_topk(xs, w, 8, True)
+        k = mods._router_topk(kq, xs, w, 8, True, True)
         assert mx.array_equal(g[0], k[0]).item() and _ulps(g[1], k[1]) == 0
     g = mods._router_topk(kq, x, w, 8, True, False, rc16=w16)
     k = mods._router_topk(kq, x, w, 8, True, False)
     assert mx.array_equal(g[0], k[0]).item() and _ulps(g[1], k[1]) == 0
-    assert seen == [1]
+    assert seen == [1, 2]
 
 
 D, N, E, TOP = 256, 128, 16, 4
@@ -225,11 +254,15 @@ def test_a_qwen4_block_routes_one_row_in_the_lane_form_and_the_lever_keeps_kq_s(
         monkeypatch):
     mx.random.seed(9)
     x = mx.random.normal((1, 1, D)).astype(mx.bfloat16)
+    ran = []
+    real = ro.router_topk_lane
+    monkeypatch.setattr(ro, "router_topk_lane",
+                        lambda *a: ran.append(a[0].shape[0]) or real(*a))
     y, seen = _routed(monkeypatch, _block(), x)
-    assert seen == [(1, True)]
+    assert seen == [(1, True)] and ran == [1]
     monkeypatch.setattr(q4, "_ROUTER_F32", True)
     y32, seen32 = _routed(monkeypatch, _block(), x)
-    assert seen32 == [(1, False)]
+    assert seen32 == [(1, False)] and ran == [1]
     # The two routes differ by logit rounding: the same experts here, and
     # outputs a half-float step apart at most.
     a = np.array(y.astype(mx.float32)).astype(np.float64)
@@ -320,8 +353,50 @@ def test_a_k_quant_qwen4_block_routes_one_row_in_the_lane_form(monkeypatch):
 
 def test_a_k_quant_qwen4_block_keeps_kq_s_form_off_the_lane_case(monkeypatch):
     mx.random.seed(11)
-    x = mx.random.normal((1, 2, D)).astype(mx.bfloat16)
-    _, seen = _routed(monkeypatch, _kq_block(), x)
-    assert seen == [(2, False)]
-    _, seen = _routed(monkeypatch, _kq_block(exact=False), x[:, :1])
+    x = mx.random.normal((1, 1, D)).astype(mx.bfloat16)
+    _, seen = _routed(monkeypatch, _kq_block(exact=False), x)
     assert seen == [(1, False)]
+
+
+@pytest.mark.parametrize("dt", [mx.bfloat16, mx.float32])
+def test_a_k_quant_qwen4_block_routes_a_row_the_same_alone_and_in_a_batch(
+        monkeypatch, dt):
+    """A request decodes with the experts it has alone next to concurrent
+    ones and in a drafter's verify window. float32 is the hyper-connection
+    stream's dtype, which the block casts before it routes."""
+    picks = []
+    real = ro.router_topk_lane
+
+    def spy(xf, rc16, top_k, norm):
+        out = real(xf, rc16, top_k, norm)
+        picks.append(out)
+        return out
+
+    monkeypatch.setattr(ro, "router_topk_lane", spy)
+    b = _kq_block()
+    mx.random.seed(13)
+    x = mx.random.normal((1, 5, D)).astype(mx.bfloat16).astype(dt)
+    y = b(x)
+    mx.eval(y)
+    assert len(picks) == 1 and picks[0][0].shape == (5, TOP)
+    for m in range(5):
+        ym = b(x[:, m:m + 1])
+        mx.eval(ym)
+        ai, asc = picks[-1]
+        assert mx.array_equal(picks[0][0][m:m + 1], ai).item()
+        assert _ulps(picks[0][1][m:m + 1], asc) == 0
+    assert len(picks) == 6
+
+
+def test_the_flag_read_at_import_keeps_kq_s_form_on_both_blocks():
+    import subprocess
+    import sys
+
+    code = ("import gmlx.models.qwen4_exp.model as q4;"
+            "print(q4._ROUTER_F32, q4.SparseMoeBlock.kq_router_lane)")
+    for val, want in (("1", "True False"), ("0", "False True")):
+        r = subprocess.run([sys.executable, "-c", code], capture_output=True,
+                           text=True,
+                           env={**os.environ, "GMLX_Q4_ROUTER_F32": val})
+        assert r.returncode == 0, r.stderr
+        assert r.stdout.split("\n")[-2] == want, r.stdout

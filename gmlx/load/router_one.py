@@ -22,8 +22,9 @@ scores. ``GMLX_ROUTER_ONE=0`` keeps the op. Both levers are read once.
 
 The lane form (``router_topk_lane``) is the same kernel with the logits
 summed in another order, on bfloat16 rows: the logits' low float32 bits
-differ from kq's, so a near-tied expert can change. A model opts in by
-passing ``lane_rows`` of its router.
+differ from kq's, so a near-tied expert can change. It takes 1 to 16
+rows, each with the sums it has alone. A model opts in by passing
+``lane_rows`` of its router.
 """
 
 from __future__ import annotations
@@ -441,34 +442,39 @@ _SRC = r"""
 """
 
 # The lane form's logits, in place of the MMA traversal: a simdgroup an
-# expert on bfloat16 rows, lane l over columns l * 4 + 128 * i in turn,
-# each product added in float32, then a shuffle-down tree over the lanes.
-# The products of half-float inputs are exact in float32, so the sum has
-# one value whether or not the compiler contracts it.
+# expert of a row on bfloat16 rows, lane l over columns l * 4 + 128 * i in
+# turn, each product added in float32, then a shuffle-down tree over the
+# lanes. The products of half-float inputs are exact in float32, so the
+# sum has one value whether or not the compiler contracts it. A row's
+# logits take the same sums at any row count.
 _LANE_MM = r"""
   {
-    const int col = int(threadgroup_position_in_grid.x) * 8 + int(simd_gid);
-    if (col < N) {
-      const device WT* w = wr + (int64_t)col * K;
+    const int sg = int(threadgroup_position_in_grid.x) * 8 + int(simd_gid);
+    if (sg < N * M) {
+      const device WT* w = wr + (int64_t)(sg % N) * K;
+      const device XT* xr = x + (int64_t)(sg / N) * K;
       float r = 0.0f;
       for (int i = 0; i < K / 128; ++i) {
         const int bn = int(simd_lid) * 4 + i * 128;
 #pragma unroll
         for (int tn = 0; tn < 4; ++tn) {
-          r += float(w[bn + tn]) * float(x[bn + tn]);
+          r += float(w[bn + tn]) * float(xr[bn + tn]);
         }
       }
       for (ushort sn = 16; sn >= 1; sn >>= 1) {
         r += simd_shuffle_down(r, sn);
       }
       if (simd_lid == 0) {
-        atomic_store_explicit((device atomic_float*)logits + col, r, memory_order_relaxed);
+        atomic_store_explicit((device atomic_float*)logits + sg, r, memory_order_relaxed);
       }
     }
   }
 """
-_SRC_LANE = (_SRC[:_SRC.index("  threadgroup float2 parts")] + _LANE_MM
+_G = "constexpr int G = (N + 7) / 8;"
+_SRC_LANE = (_SRC[:_SRC.index("  threadgroup float2 parts")].replace(
+                 _G, "constexpr int G = (N * M + 7) / 8;") + _LANE_MM
              + _SRC[_SRC.index("  // The last threadgroup to finish"):])
+assert _G in _SRC
 
 
 def _flag(name: str):
@@ -554,6 +560,11 @@ def router_topk(xf: mx.array, rc: mx.array, top_k: int, norm: bool):
     return out[0], out[1]
 
 
+# The most rows the lane form takes: the widths a fused block decodes and
+# verifies at.
+LANE_ROWS = 16
+
+
 def lane_rows(rc: mx.array):
     """A bfloat16 copy of the float32 router rows ``rc`` [E + 1, K] for
     the lane form, or None where it does not run: rows that are not
@@ -569,9 +580,9 @@ def lane_rows(rc: mx.array):
 
 
 def takes_lane(xf: mx.array, rc16: mx.array, top_k: int) -> bool:
-    """Whether the lane form takes the router of ``xf`` [1, K] on
-    ``rc16`` (lane_rows): one row of half floats."""
-    if xf.ndim != 2 or xf.shape[0] != 1 or rc16.ndim != 2:
+    """Whether the lane form takes the router of ``xf`` [t, K] on
+    ``rc16`` (lane_rows): 1 to ``LANE_ROWS`` rows of half floats."""
+    if xf.ndim != 2 or not 1 <= xf.shape[0] <= LANE_ROWS or rc16.ndim != 2:
         return False
     K, E = xf.shape[1], rc16.shape[0] - 1
     return (K % 128 == 0 and rc16.shape[1] == K and rc16.dtype == mx.bfloat16
@@ -587,26 +598,26 @@ def _kernel_lane():
         header=_HDR)
 
 
-def _call_lane(N: int, K: int, R: int, norm: bool, dt, xf, rc16):
-    """The lane kernel's (indices, scores, logits) of one row, on a
+def _call_lane(M: int, N: int, K: int, R: int, norm: bool, dt, xf, rc16):
+    """The lane kernel's (indices, scores, logits) of M rows, on a
     counter zeroed for the call (see ``_call``)."""
     return _kernel_lane()(
         inputs=[xf, rc16, mx.zeros((8,), dtype=mx.uint32)],
-        template=[("XT", dt), ("WT", rc16.dtype), ("M", 1), ("N", N), ("K", K),
+        template=[("XT", dt), ("WT", rc16.dtype), ("M", M), ("N", N), ("K", K),
                   ("E", N - 1), ("R", R), ("NORM", int(norm))],
-        grid=(256 * ((N + 7) // 8), 1, 1), threadgroup=(256, 1, 1),
-        output_shapes=[(1, R), (1, R + 1), (N,)],
+        grid=(256 * ((N * M + 7) // 8), 1, 1), threadgroup=(256, 1, 1),
+        output_shapes=[(M, R), (M, R + 1), (M * N,)],
         output_dtypes=[mx.uint32, mx.float32, mx.float32])
 
 
 @functools.lru_cache(maxsize=None)
-def _compiled_lane(N: int, K: int, R: int, norm: bool, dt):
-    return mx.compile(functools.partial(_call_lane, N, K, R, norm, dt))
+def _compiled_lane(M: int, N: int, K: int, R: int, norm: bool, dt):
+    return mx.compile(functools.partial(_call_lane, M, N, K, R, norm, dt))
 
 
 def router_topk_lane(xf: mx.array, rc16: mx.array, top_k: int, norm: bool):
     """router_topk on the lane form's logits: the same softmax, picks and
     scores, of logits whose float32 sums run in the lane order."""
-    out = _compiled_lane(rc16.shape[0], xf.shape[1], top_k, bool(norm),
-                         xf.dtype)(xf, rc16)
+    out = _compiled_lane(xf.shape[0], rc16.shape[0], xf.shape[1], top_k,
+                         bool(norm), xf.dtype)(xf, rc16)
     return out[0], out[1]

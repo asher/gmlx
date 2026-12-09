@@ -232,7 +232,9 @@ def _router_topk(kq, xf: mx.array, rc: mx.array, top_k: int, norm: bool,
     """The fused router's picks and scores for ``xf`` [t, D]: experts
     ``[t, top_k]`` and scores ``[t, top_k + 1]``, the shared gate last.
     One row of a block that opts in takes gmlx's one-kernel copy of
-    kq.moe_router_matmul_topk (router_one), with the op's bits."""
+    kq.moe_router_matmul_topk (router_one), with the op's bits. With
+    lane rows (``rc16``), up to 16 rows take that kernel's lane form,
+    whose logits round in another order."""
     t = xf.shape[0]
     if (
         mm
@@ -242,7 +244,7 @@ def _router_topk(kq, xf: mx.array, rc: mx.array, top_k: int, norm: bool,
         and _router_one.takes_lane(xf, rc16, top_k)
     ):
         # A model that passes its lane rows (router_one.lane_rows) takes
-        # the logits in the lane order at one row.
+        # the logits in the lane order, each row as it routes alone.
         return _router_one.router_topk_lane(xf, rc16, top_k, norm)
     if (
         mm
@@ -1822,7 +1824,8 @@ def _make_fused_block(base_cls, caps):
                 inds, sc = _router_topk(
                     kq, xf, rc, self.top_k, bool(self.norm_topk_prob),
                     getattr(self, "kq_router_mm", False),
-                    rc16=self._kq_router_lane(rc) if t == 1 else None)
+                    rc16=self._kq_router_lane(rc)
+                    if t <= _router_one.LANE_ROWS else None)
             else:
                 gates = mx.softmax(
                     self.gate(xf), axis=-1, precise=True)
@@ -3602,7 +3605,8 @@ def install_lora_adapter(model: nn.Module, plan,
 # (gdn_patches.py) are concatenated at load, before any install, and only a
 # wrapped member invalidates them. Their builders and readers refuse a
 # wrapped member, so a cleared cat stays cleared.
-_FUSED_WIRE_SLOTS = ("_kq_wqkv", "_kq_bqkv", "_kq_wgu", "_kq_wdn", "_kq_router_cat")
+_FUSED_WIRE_SLOTS = ("_kq_wqkv", "_kq_bqkv", "_kq_wgu", "_kq_wdn",
+                     "_kq_router_cat", "_kq_router_cat16")
 _FUSED_CAT_SLOTS = {
     "_gdn_zba_weight": ("in_proj_z", "in_proj_b", "in_proj_a"),
     "_gdn_ba_weight": ("in_proj_b", "in_proj_a"),
