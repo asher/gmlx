@@ -246,3 +246,82 @@ def test_a_qwen4_block_whose_rows_are_not_bfloat16_values_keeps_kq_s_form(
     x = mx.random.normal((1, 1, D)).astype(mx.bfloat16)
     _, seen = _routed(monkeypatch, b, x)
     assert seen == [(1, False)]
+
+
+def _kq_block(seed=5, exact=True):
+    """A Qwen4 block as a k-quant file loads it: q8_0 expert stacks behind
+    the fused block, a float32 router of bfloat16 values."""
+    from types import SimpleNamespace
+
+    import mlx.nn as nn
+    from mlx_kquant.nn import KQuantSwitchLinear
+
+    class _Layer(nn.Module):
+        def __init__(self, block):
+            super().__init__()
+            self.mlp = block
+
+    mx.random.seed(seed)
+    rng = np.random.default_rng(seed)
+    b = q4.SparseMoeBlock(SimpleNamespace(
+        hidden_size=D, moe_intermediate_size=N,
+        shared_expert_intermediate_size=N, norm_topk_prob=True,
+        num_experts=E, num_experts_per_tok=TOP))
+    for name, (o, i) in (("gate_proj", (N, D)), ("up_proj", (N, D)),
+                         ("down_proj", (D, N))):
+        leaf = KQuantSwitchLinear(E, o, i, False, "q8_0")
+        w = mx.array((rng.standard_normal((E, o, i)) * 0.05).astype(np.float32))
+        leaf.weight, leaf.scales = kq.quantize(w, "q8_0")
+        setattr(b.switch_mlp, name, leaf)
+    b.shared_expert.set_dtype(mx.bfloat16)
+    b.gate.weight = (b.gate.weight * 8.0).astype(mx.bfloat16).astype(mx.float32)
+    b.shared_expert_gate.weight = b.shared_expert_gate.weight.astype(
+        mx.bfloat16).astype(mx.float32)
+    if not exact:
+        b.gate.weight = b.gate.weight + 1e-5
+    b.eval()
+    layer = _Layer(b)
+    mods.install_fused_moe_glu(layer)
+    mx.eval(layer.parameters())
+    assert type(layer.mlp).__name__ == "_FusedKQuantMoeBlock"
+    return layer.mlp
+
+
+def test_a_k_quant_qwen4_block_routes_one_row_in_the_lane_form(monkeypatch):
+    mx.random.seed(11)
+    x = mx.random.normal((1, 1, D)).astype(mx.bfloat16)
+    picks = []
+    real = ro.router_topk_lane
+
+    def spy(xf, rc16, top_k, norm):
+        out = real(xf, rc16, top_k, norm)
+        picks.append((xf, rc16, out))
+        return out
+
+    monkeypatch.setattr(ro, "router_topk_lane", spy)
+    b = _kq_block()
+    y, seen = _routed(monkeypatch, b, x)
+    assert seen == [(1, True)] and len(picks) == 1
+    xf, rc16, (inds, sc) = picks[0]
+    ki, ks = kq.moe_router_topk(
+        mx.array(_lane_sums(xf, rc16.astype(mx.float32)))[None], TOP, True)
+    assert mx.array_equal(inds, ki).item() and _ulps(sc, ks) == 0
+    # The lane rows are made once for the block's router rows.
+    _, again = _routed(monkeypatch, b, x)
+    assert again == [(1, True)] and picks[1][1] is rc16
+    # The lever: kq's sums, an output a logit rounding away at most.
+    monkeypatch.setattr(q4.SparseMoeBlock, "kq_router_lane", False)
+    y32, seen32 = _routed(monkeypatch, _kq_block(), x)
+    assert seen32 == [(1, False)] and len(picks) == 2
+    a = np.array(y.astype(mx.float32)).astype(np.float64)
+    c = np.array(y32.astype(mx.float32)).astype(np.float64)
+    assert np.linalg.norm(a - c) <= 1e-2 * np.linalg.norm(c)
+
+
+def test_a_k_quant_qwen4_block_keeps_kq_s_form_off_the_lane_case(monkeypatch):
+    mx.random.seed(11)
+    x = mx.random.normal((1, 2, D)).astype(mx.bfloat16)
+    _, seen = _routed(monkeypatch, _kq_block(), x)
+    assert seen == [(2, False)]
+    _, seen = _routed(monkeypatch, _kq_block(exact=False), x[:, :1])
+    assert seen == [(1, False)]
