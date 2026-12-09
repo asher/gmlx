@@ -23,8 +23,9 @@ scores. ``GMLX_ROUTER_ONE=0`` keeps the op. Both levers are read once.
 The lane form (``router_topk_lane``) is the same kernel with the logits
 summed in another order, on bfloat16 rows: the logits' low float32 bits
 differ from kq's, so a near-tied expert can change. It takes 1 to 16
-rows, each with the sums it has alone. A model opts in by passing
-``lane_rows`` of its router.
+rows, each with the sums it has alone; past one row the logits and kq's
+top-k are two kernels. A model opts in by passing ``lane_rows`` of its
+router.
 """
 
 from __future__ import annotations
@@ -598,9 +599,40 @@ def _kernel_lane():
         header=_HDR)
 
 
+# The lane logits alone, for more than one row: the one-kernel form runs
+# its top-k a row at a time in one threadgroup, and from three rows kq's
+# top-k kernel on these logits is faster, with the same picks and scores.
+_SRC_LANE_LOGITS = r"""
+  const uint simd_gid = simdgroup_index_in_threadgroup;
+  const uint simd_lid = thread_index_in_simdgroup;
+""" + _LANE_MM.replace(
+    "atomic_store_explicit((device atomic_float*)logits + sg, r, "
+    "memory_order_relaxed);", "logits[sg] = r;")
+assert "logits[sg] = r;" in _SRC_LANE_LOGITS
+
+
+@functools.lru_cache(maxsize=1)
+def _kernel_lane_logits():
+    return mx.fast.metal_kernel(
+        name="gmlx_moe_router_lane_logits", input_names=["x", "wr"],
+        output_names=["logits"], source=_SRC_LANE_LOGITS)
+
+
 def _call_lane(M: int, N: int, K: int, R: int, norm: bool, dt, xf, rc16):
-    """The lane kernel's (indices, scores, logits) of M rows, on a
-    counter zeroed for the call (see ``_call``)."""
+    """The lane form's (indices, scores, logits) of M rows: one row in
+    the one kernel, on a counter zeroed for the call (see ``_call``);
+    more rows as the logits kernel, then kq's top-k."""
+    if M > 1:
+        import mlx_kquant as kq
+
+        lg = _kernel_lane_logits()(
+            inputs=[xf, rc16],
+            template=[("XT", dt), ("WT", rc16.dtype), ("M", M), ("N", N),
+                      ("K", K)],
+            grid=(256 * ((N * M + 7) // 8), 1, 1), threadgroup=(256, 1, 1),
+            output_shapes=[(M, N)], output_dtypes=[mx.float32])[0]
+        inds, sc = kq.moe_router_topk(lg, R, norm)
+        return inds, sc, lg.reshape(-1)
     return _kernel_lane()(
         inputs=[xf, rc16, mx.zeros((8,), dtype=mx.uint32)],
         template=[("XT", dt), ("WT", rc16.dtype), ("M", M), ("N", N), ("K", K),
