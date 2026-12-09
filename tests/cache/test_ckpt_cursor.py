@@ -598,17 +598,31 @@ def test_arr_turn_record_cases_that_keep_the_replay(monkeypatch):
     meta = _arm_meta(300, ("kv", "arr"), restored=250)
     assert meta["ckpt_boundaries"] == [(299, "replay")]
     assert not ckpt_full_store_redundant(meta)
-    # A rotating window keeps its own rule.
+    # A rotating window keeps its own rule, and the kill switch its word.
     meta = _arm_meta(300, ("rot:128:0", "arr", "kv"))
-    assert (296, "boundary") not in meta["ckpt_boundaries"]
+    assert meta["ckpt_boundaries"] == [(299, "replay")]
+    monkeypatch.setenv("GMLX_APC_CKPT_TURN", "0")
+    for restored in (0, 200):
+        meta = _arm_meta(300, ("kv", "arr"), restored=restored)
+        assert meta["ckpt_boundaries"] == [(299, "replay")]
+        assert not ckpt_full_store_redundant(meta)
+    monkeypatch.delenv("GMLX_APC_CKPT_TURN")
     # The old floor arms neither.
     monkeypatch.setenv("GMLX_APC_CKPT_REPLAY_MIN", "1024")
     assert _arm_meta(300, ("kv", "arr"))["ckpt_boundaries"] == []
 
 
 def test_arr_turn_record_yields_to_a_grid_point(monkeypatch):
-    _stub_reply_stable(monkeypatch, 4990)
+    """With a grid point below the stable length the grid and the replay
+    stand, and the reply render is not run."""
     import gmlx.cache.retire_key as retire_key
+
+    def boom(ctx, ids):
+        raise AssertionError("reply render run beside a grid turn point")
+
+    monkeypatch.setattr(retire_key, "lookup_render_ctx",
+                        lambda ids: {"stub": True})
+    monkeypatch.setattr(retire_key, "reply_stable_lcp", boom)
     monkeypatch.setattr(retire_key, "prompt_stable_lcp",
                         lambda ctx, ids: 4990)
     meta = _arm_meta(5000, ("kv", "arr"))

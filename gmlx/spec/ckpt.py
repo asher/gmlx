@@ -684,9 +684,10 @@ def _ckpt_replay_boundary(batch, meta, restored: int,
     in one forward, so there the boundary costs a split at N-1 and
     changes the chunk shape. arr layouts gate on a minimum N
     (GMLX_APC_CKPT_REPLAY_MIN): recurrent state is
-    prompt-length-independent (>100 MB per record on 27B-class), so the
-    store keeps only a few records that serve nothing but the resend of
-    a short prompt (snapshot._CKPT_SHORT_REPLAYS). Rotating layouts
+    prompt-length-independent (>100 MB per record on 27B-class). A
+    short prompt's replay stands in as its record once prefill ends; the
+    store caps the ones that stay replays
+    (snapshot._CKPT_SHORT_REPLAYS). Rotating layouts
     arm N-1 only at or past the window, though the store keeps a rot
     tail below it. Kill switch: GMLX_APC_CKPT_REPLAY=0.
 
@@ -797,8 +798,9 @@ def _ckpt_exact_turn(batch, meta, replay: int | None,
     (``reply_stable_lcp``): off the grid, as the replay is. A template
     that keeps the whole prompt needs none: its replay and its
     retirement serve the next turn. Layouts with a rotating window keep
-    their own rule."""
-    if replay is None:
+    their own rule. GMLX_APC_CKPT_TURN=0 turns it off with the other
+    turn records."""
+    if replay is None or env_int("GMLX_APC_CKPT_TURN", 1) == 0:
         return None
     tags = _ckpt_layout_live(batch, block_size) or ()
     if "arr" not in tags or any(t.startswith("rot") for t in tags):
@@ -980,7 +982,18 @@ def _ckpt_arm_schedule(batch, meta, guard: int, restored: int,
     grids, priced = _ckpt_grids(batch, restored, block_size, anchor, ids)
     p_stable = _ckpt_p_stable(batch, meta, block_size,
                               min(u for _, u in grids))
-    kept = _ckpt_exact_turn(batch, meta, replay, block_size)
+
+    def grid_turn(grid):
+        return [] if p_stable is None else _ckpt_turn_points(
+            batch, p_stable, restored, block_size, grid)
+
+    # The render behind the exact turn record runs only where it can
+    # matter: a grid with no turn point, or a restore within the replay
+    # gap of the prompt's end.
+    near = replay is not None and 0 < restored \
+        and replay - restored <= _EXACT_TURN_REPLAY_GAP
+    kept = _ckpt_exact_turn(batch, meta, replay, block_size) \
+        if near or not all(grid_turn(g) for g in grids) else None
     exact = kept if kept is not None and kept > max(0, restored) \
         and safe(kept) else None
     # A resend that restored from its prompt's turn record stores nothing:
@@ -999,8 +1012,7 @@ def _ckpt_arm_schedule(batch, meta, guard: int, restored: int,
     def build(grid):
         bounds, terminal, interval = _ckpt_cursor_init(
             batch, guard, restored, block_size, grid)
-        turn = [] if p_stable is None else _ckpt_turn_points(
-            batch, p_stable, restored, block_size, grid)
+        turn = grid_turn(grid)
         at_turn = exact is not None and not turn
         if at_turn:
             turn = [exact]
