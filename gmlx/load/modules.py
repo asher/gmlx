@@ -228,12 +228,22 @@ _FUSED_MOE_ROUTER_MM = env_bool("GMLX_KQ_ROUTER_MM", True)
 
 
 def _router_topk(kq, xf: mx.array, rc: mx.array, top_k: int, norm: bool,
-                 mm: bool = False):
+                 mm: bool = False, rc16=None):
     """The fused router's picks and scores for ``xf`` [t, D]: experts
     ``[t, top_k]`` and scores ``[t, top_k + 1]``, the shared gate last.
     One row of a block that opts in takes gmlx's one-kernel copy of
     kq.moe_router_matmul_topk (router_one), with the op's bits."""
     t = xf.shape[0]
+    if (
+        mm
+        and rc16 is not None
+        and _FUSED_MOE_ROUTER_MM
+        and _FUSED_MOE_SKINNY_ROUTER
+        and _router_one.takes_lane(xf, rc16, top_k)
+    ):
+        # A model that passes its lane rows (router_one.lane_rows) takes
+        # the logits in the lane order at one row.
+        return _router_one.router_topk_lane(xf, rc16, top_k, norm)
     if (
         mm
         and _FUSED_MOE_ROUTER_MM
@@ -255,6 +265,8 @@ def _router_topk(kq, xf: mx.array, rc: mx.array, top_k: int, norm: bool,
         return kq.moe_router_matmul_topk(xf, rc, top_k, norm)
     return kq.moe_router_topk(_router_logits(kq, xf, rc), top_k, norm)
 
+
+router_lane_rows = _router_one.lane_rows
 
 # Decoder-layer glue fusion (fused residual+rmsnorm dispatch cuts around the
 # gemma-4 layer body) on top of _FUSED_MOE_ENABLED; separate for A/B

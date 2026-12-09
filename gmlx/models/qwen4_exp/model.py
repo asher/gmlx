@@ -3882,8 +3882,15 @@ def _plain_moe_kernels():
             output_names=["y"], source=_PLAIN_MOE_DOWN_SRC))
 
 
+# One row's router logits sum in oMLX's order on bfloat16 rows
+# (router_one's lane form), where the file's rows are bfloat16 values.
+# GMLX_Q4_ROUTER_F32=1, read once, keeps the float32 router's sums.
+_ROUTER_F32 = env_bool("GMLX_Q4_ROUTER_F32", False)
+
+
 def _plain_moe_plan(block, mods):
-    """(expert weights, router rows) when the kernels read the block:
+    """(expert weights, router rows, their lane copy or None) when the
+    kernels read the block:
     plain half-float stacks and a shared expert of one dtype and width, no
     biases, whole 128-input steps, a float32 router. Else False."""
     stacks, shared = mods[:3], mods[3:6]
@@ -3916,7 +3923,8 @@ def _plain_moe_plan(block, mods):
     rc = _lm._build_router_cat(block)
     if rc is False or rc.dtype != mx.float32 or rc.shape[1] != K:
         return False
-    return ws, rc
+    rc16 = None if _ROUTER_F32 else _lm.router_lane_rows(rc)
+    return ws, rc, rc16
 
 
 def _plain_moe_kern(block, x: mx.array):
@@ -3946,11 +3954,11 @@ def _plain_moe_kern(block, x: mx.array):
                          lambda: _plain_moe_plan(block, mods))
     if got is False or got[1].shape[1] != K:
         return None
-    (gw, uw, dw, sgw, suw, sdw), rc = got
+    (gw, uw, dw, sgw, suw, sdw), rc, rc16 = got
     import mlx_kquant as _kq
     xf = x.reshape(T, K)
     inds, scores = _lm._router_topk(
-        _kq, xf, rc, block.top_k, block.norm_topk_prob, mm=True)
+        _kq, xf, rc, block.top_k, block.norm_topk_prob, mm=True, rc16=rc16)
     N = gw.shape[1]
     S = block.top_k + 1
     glu, down = _plain_moe_kernels()
