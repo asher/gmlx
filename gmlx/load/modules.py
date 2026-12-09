@@ -1704,6 +1704,17 @@ def _make_fused_block(base_cls, caps):
                 object.__setattr__(self, "_kq_router_cat", rc)
             return None if rc is None or rc is False else rc
 
+        def _kq_router_lane(self, rc):
+            """The lane rows of ``rc`` (router_one.lane_rows) for a block
+            that opts in (kq_router_lane), or None."""
+            if not getattr(self, "kq_router_lane", False):
+                return None
+            got = getattr(self, "_kq_router_cat16", None)
+            if got is None or got[0] is not rc:
+                got = (rc, _router_one.lane_rows(rc))
+                object.__setattr__(self, "_kq_router_cat16", got)
+            return got[1]
+
         def __call__(self, x):
             return self._kq_forward(x)
 
@@ -1810,7 +1821,8 @@ def _make_fused_block(base_cls, caps):
             if rc is not None:
                 inds, sc = _router_topk(
                     kq, xf, rc, self.top_k, bool(self.norm_topk_prob),
-                    getattr(self, "kq_router_mm", False))
+                    getattr(self, "kq_router_mm", False),
+                    rc16=self._kq_router_lane(rc) if t == 1 else None)
             else:
                 gates = mx.softmax(
                     self.gate(xf), axis=-1, precise=True)

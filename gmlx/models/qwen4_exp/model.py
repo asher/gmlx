@@ -3980,6 +3980,8 @@ class SparseMoeBlock(nn.Module):
     # The fused block's router is one kq op at every width it runs
     # (modules._router_topk).
     kq_router_mm = True
+    # One row takes its router logits in the lane order on bfloat16 rows.
+    kq_router_lane = not _ROUTER_F32
 
     def __init__(self, args: ModelArgs):
         super().__init__()
