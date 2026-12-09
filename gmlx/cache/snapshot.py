@@ -757,6 +757,12 @@ _CKPT_HEAVY_PER_CHAIN = max(1, env_int("GMLX_APC_CKPT_HEAVY", 2))
 # Decision records a manager keeps, so a stream of decisions on new states
 # cannot push the chat records out.
 _CKPT_DECISION_ENTRIES = 8
+# Replay records of a recurrent layout below _CKPT_SHORT_TOKENS: each
+# holds the whole recurrent state whatever its prompt's length, so a
+# manager keeps this many, the least recently used going first, and a
+# stream of short prompts cannot push the conversation records out.
+_CKPT_SHORT_TOKENS = 1024
+_CKPT_SHORT_REPLAYS = max(1, env_int("GMLX_APC_CKPT_SHORT_REPLAYS", 8))
 # Records-only byte budget for record-owned payload (recurrent states, KV
 # tails, indexer keys). A GDN record can carry >100 MB of state, so a count
 # bound alone silently pins gigabytes. It bounds the records of a manager
@@ -937,12 +943,14 @@ class _CkptRecord:
     # strip-on-extend kept for the next turn (see _record_insert).
     # stood_in: a replay that stands in beside its prompt's render-stable
     # boundary, a replay again once a record past it lands.
+    # short: stored as the replay of a short prompt on a recurrent
+    # layout (_CKPT_SHORT_REPLAYS), whatever kind it stands in as since.
     # rot_tails: an off-grid p below the window, the rotating rows past
     # the window chain's whole blocks, one clone per rotating layer.
     __slots__ = ("ids", "extra_hash", "p", "b_full", "layout",
                  "main_blocks", "bounded_blocks", "rot_meta", "states",
                  "tails", "rot_tails", "qsa", "nbytes", "kind", "spared",
-                 "stood_in")
+                 "stood_in", "short")
 
     def __init__(self, **kw):
         for k in self.__slots__:
@@ -1661,6 +1669,10 @@ def _record_insert(manager, rec, keep: int | None = None,
     _CKPT_DECISION_ENTRIES releases the least recently used decision
     record. Eviction ranks them with the non-anchors.
 
+    Short replays: a replay of a prompt under _CKPT_SHORT_TOKENS on a
+    recurrent layout past _CKPT_SHORT_REPLAYS releases the least recently
+    used one, whatever kind it stands in as.
+
     Bytes: the records, with the pool's committed blocks on an autosized
     manager, stay within the room (``_fit_record_room``).
 
@@ -1689,6 +1701,9 @@ def _record_insert(manager, rec, keep: int | None = None,
     idx = _ckpt_records(manager)
     key = (rec.ids, rec.extra_hash)
     rec.nbytes = _rec_nbytes(rec)
+    if rec.short is None:
+        rec.short = (rec.kind == "replay" and "arr" in (rec.layout or ())
+                     and rec.p < _CKPT_SHORT_TOKENS)
 
     def cleared() -> bool:
         return (gen is not None
@@ -1755,6 +1770,10 @@ def _record_insert(manager, rec, keep: int | None = None,
         if rec.kind == "decision":
             decisions = [k for k, r in idx.items() if r.kind == "decision"]
             for k in decisions[:-_CKPT_DECISION_ENTRIES]:
+                _drop_record(manager, idx.pop(k))
+        if rec.short:
+            short = [k for k, r in idx.items() if r.short]
+            for k in short[:-_CKPT_SHORT_REPLAYS]:
                 _drop_record(manager, idx.pop(k))
         while len(idx) > _CKPT_RECORD_ENTRIES:
             _evict_lru_record(manager, idx, key)

@@ -596,7 +596,8 @@ def test_cursor_skeleton_policy(monkeypatch):
         model=SimpleNamespace(_kq_apc_ckpt_layout=tags),
         _row_real_tokens_processed=lambda i: meta["checkpoint_len"])
     ckpt._ckpt_arm_schedule(batch, meta, 80, 0, 16)
-    assert meta["ckpt_boundaries"] == [(32, "boundary"), (64, "boundary")]
+    assert meta["ckpt_boundaries"] == [(32, "boundary"), (64, "boundary"),
+                                       (95, "replay")]
     ckpt._ckpt_mid_prefill_store(batch)   # boundary 32: interval
     ckpt._ckpt_mid_prefill_store(batch)   # boundary 64: terminal
     assert seen == [(32, False), (64, True)]

@@ -391,6 +391,12 @@ def _resident_run_step(batch, model, step: int, block_size: int) -> int:
         return step
 
 
+# The shortest prompt of a recurrent layout that stores the N-1 replay
+# record for an identical resend. The system-prefix anchor keeps its own
+# floor of 1024 unless GMLX_APC_CKPT_REPLAY_MIN is set.
+_REPLAY_MIN_TOKENS = 32
+
+
 def _lcm_unit(step: int, block_size: int) -> int:
     return block_size if step <= 0 else \
         step * block_size // _gcd(step, block_size)
@@ -676,10 +682,12 @@ def _ckpt_replay_boundary(batch, meta, restored: int,
     the MTP body, and a model that projects every column. A model that
     keeps only the last logits runs the last chunk and the first token
     in one forward, so there the boundary costs a split at N-1 and
-    changes the chunk shape. arr layouts gate on a minimum N:
-    recurrent state is prompt-length-independent (>100 MB per record on
-    27B-class), and short-prompt records would churn the LRU out of the
-    deep-conversation records it exists to protect. Rotating layouts
+    changes the chunk shape. arr layouts gate on a minimum N
+    (GMLX_APC_CKPT_REPLAY_MIN): recurrent state is
+    prompt-length-independent (>100 MB per record on 27B-class), so the
+    store keeps only a few replay records of short prompts
+    (snapshot._CKPT_SHORT_REPLAYS) and they cannot churn the LRU out of
+    the deep-conversation records it exists to protect. Rotating layouts
     arm N-1 only at or past the window, though the store keeps a rot
     tail below it. Kill switch: GMLX_APC_CKPT_REPLAY=0.
 
@@ -696,7 +704,8 @@ def _ckpt_replay_boundary(batch, meta, restored: int,
     if replay < 2 or replay <= max(0, restored):
         return None
     tags = _ckpt_layout_live(batch, block_size) or ()
-    if "arr" in tags and n < env_int("GMLX_APC_CKPT_REPLAY_MIN", 1024):
+    if "arr" in tags and n < env_int("GMLX_APC_CKPT_REPLAY_MIN",
+                                     _REPLAY_MIN_TOKENS):
         return None
     for t in tags:
         if t.startswith("rot") and replay < int(t.split(":")[1]):

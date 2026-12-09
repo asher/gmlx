@@ -113,10 +113,10 @@ def _expected(man, p_stable, query_len):
 
 
 @pytest.mark.parametrize("tags,n,resend,turn2", [
-    # GDN: replay floor (GMLX_APC_CKPT_REPLAY_MIN=1024) and the 2048
-    # chunk grid bound what short prompts can keep; both misses below
-    # are the documented cost of not churning >100 MB records.
-    (GDN_TAGS, 300, 0, 0),
+    # GDN: the replay serves a resend from 32 tokens
+    # (GMLX_APC_CKPT_REPLAY_MIN); the 2048 chunk grid bounds what a
+    # re-rendered turn of a short prompt can keep.
+    (GDN_TAGS, 300, 299, 0),
     (GDN_TAGS, 1500, 1499, 0),
     (GDN_TAGS, 5000, 4999, "grid"),
     # SWA: window clones are cheap, so replay has no byte floor and the

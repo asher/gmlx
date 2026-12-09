@@ -169,12 +169,16 @@ def test_replay_boundary_short_prompt_arr():
 
 
 def test_replay_boundary_arr_floor(monkeypatch):
-    # Below GMLX_APC_CKPT_REPLAY_MIN a GDN clone costs the same >100 MB
-    # as a deep one; the boundary is not armed.
-    assert _arm_meta(500, ("kv", "arr"))["ckpt_boundaries"] == []
-    monkeypatch.setenv("GMLX_APC_CKPT_REPLAY_MIN", "100")
+    # A recurrent layout arms the replay from GMLX_APC_CKPT_REPLAY_MIN
+    # tokens, 32 by default; the store caps how many short ones stay.
+    monkeypatch.delenv("GMLX_APC_CKPT_REPLAY_MIN", raising=False)
+    assert _arm_meta(31, ("kv", "arr"))["ckpt_boundaries"] == []
+    assert _arm_meta(32, ("kv", "arr"))["ckpt_boundaries"] == [
+        (31, "replay")]
     assert _arm_meta(500, ("kv", "arr"))["ckpt_boundaries"] == [
         (499, "replay")]
+    monkeypatch.setenv("GMLX_APC_CKPT_REPLAY_MIN", "1024")
+    assert _arm_meta(500, ("kv", "arr"))["ckpt_boundaries"] == []
 
 
 def test_replay_boundary_rot_window_floor():

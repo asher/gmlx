@@ -55,8 +55,10 @@ recurrent layer of the Qwen3.5, Qwen3.6 and Qwen3.8 hybrids.
 | Pure recurrent and multi-cache models, such as Falcon-H1 and DeepSeek-V4 | The whole prompt is reused. | The whole conversation is reused, because each turn extends it unchanged. | Nothing is reused, and an edited conversation prefills from the start. |
 
 Hybrid models save checkpoints along the prompt and at the end of each
-turn. A prompt shorter than 1024 tokens saves no checkpoint for an
-identical resend, because it prefills quickly anyway.
+turn. A prompt shorter than 32 tokens saves no checkpoint for an
+identical resend. The cache keeps the checkpoints of the 8 most recent
+prompts under 1024 tokens, so short prompts never push out a long
+conversation.
 
 In three cases, the cache reuses less than the table shows. A
 sliding-window model under speculative decoding keeps no record of the

@@ -40,7 +40,7 @@ N_DECODE = 8
 # Arch keys verified against the GGUF headers on disk (conftest's index
 # derives them from general.architecture, not directory names). ckpt rows
 # use identical-resend reuse (the N-1 replay record; prompts must clear
-# GMLX_APC_CKPT_REPLAY_MIN=1024), block/exact rows use shared-prefix
+# GMLX_APC_CKPT_REPLAY_MIN), block/exact rows use shared-prefix
 # reuse (their tiers serve partial prefixes). The kvarn row re-runs the
 # gdn family under KV_QUANT_SCHEME=kvarn: the ckpt tier engaging only on
 # dense/fp16 is the exact coverage hole this bug class hid in.
