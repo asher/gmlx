@@ -1,4 +1,4 @@
-"""The one-row MoE router's lane form (gmlx.load.router_one): the kernel
+"""The MoE router's lane form (gmlx.load.router_one): the kernel
 of router_one with each logit summed in another order, on bfloat16 rows.
 
 - A logit is the float32 sum the module states: lane l of 32 adds the
@@ -99,22 +99,26 @@ def test_the_logits_sum_in_the_lane_order_and_route_as_the_op(E, R, K, dt, norm)
 
 
 @pytest.mark.parametrize("M", [2, 3, 7, 16])
-@pytest.mark.parametrize("E,R,K", [(256, 8, 2048), (500, 10, 1024)])
-def test_each_of_several_rows_routes_as_it_does_alone(M, E, R, K):
+@pytest.mark.parametrize("E,R,K,dt,norm", [
+    (256, 8, 2048, mx.bfloat16, True),
+    (500, 10, 1024, mx.bfloat16, True),
+    (256, 8, 2048, mx.float16, False),
+])
+def test_each_of_several_rows_routes_as_it_does_alone(M, E, R, K, dt, norm):
     """A batch row or a verify window's row has the logits, picks and
     scores of the row alone."""
-    _, w = _rows(E, K, mx.bfloat16, 0)
+    _, w = _rows(E, K, dt, 0)
     w16 = ro.lane_rows(w)
-    xs = [_rows(E, K, mx.bfloat16, 200 + i)[0] for i in range(M)]
+    xs = [_rows(E, K, dt, 200 + i)[0] for i in range(M)]
     x = mx.concatenate(xs)
     assert ro.takes_lane(x, w16, R)
-    inds, sc, lg = ro._call_lane(M, E + 1, K, R, True, x.dtype, x, w16)
-    gi, gs = ro.router_topk_lane(x, w16, R, True)
+    inds, sc, lg = ro._call_lane(M, E + 1, K, R, norm, x.dtype, x, w16)
+    gi, gs = ro.router_topk_lane(x, w16, R, norm)
     assert mx.array_equal(gi, inds).item() and _ulps(gs, sc) == 0
     for m, xr in enumerate(xs):
         want = mx.array(_lane_sums(xr, w))
         assert mx.array_equal(lg.reshape(M, E + 1)[m], want).item()
-        ai, asc = ro.router_topk_lane(xr, w16, R, True)
+        ai, asc = ro.router_topk_lane(xr, w16, R, norm)
         assert mx.array_equal(inds[m:m + 1], ai).item()
         assert _ulps(sc[m:m + 1], asc) == 0
 
@@ -180,7 +184,7 @@ def test_rows_and_calls_the_lane_form_does_not_take(monkeypatch):
     assert not ro.takes_lane(x, w16, 8)
 
 
-def test_the_fused_router_takes_the_lane_form_for_one_row_with_lane_rows(
+def test_the_fused_router_takes_the_lane_form_with_lane_rows(
         monkeypatch):
     seen = []
     real = ro.router_topk_lane
@@ -361,9 +365,10 @@ def test_a_k_quant_qwen4_block_keeps_kq_s_form_off_the_lane_case(monkeypatch):
 @pytest.mark.parametrize("dt", [mx.bfloat16, mx.float32])
 def test_a_k_quant_qwen4_block_routes_a_row_the_same_alone_and_in_a_batch(
         monkeypatch, dt):
-    """A request decodes with the experts it has alone next to concurrent
-    ones and in a drafter's verify window. float32 is the hyper-connection
-    stream's dtype, which the block casts before it routes."""
+    """In a call of up to 16 rows (concurrent requests, a drafter's verify
+    window) a request decodes with the experts it has alone. float32 is the
+    hyper-connection stream's dtype, which the block casts before it
+    routes."""
     picks = []
     real = ro.router_topk_lane
 
@@ -400,3 +405,51 @@ def test_the_flag_read_at_import_keeps_kq_s_form_on_both_blocks():
                            env={**os.environ, "GMLX_Q4_ROUTER_F32": val})
         assert r.returncode == 0, r.stderr
         assert r.stdout.split("\n")[-2] == want, r.stdout
+
+
+@pytest.mark.parametrize("rows,lane", [(16, True), (17, False)])
+def test_the_blocks_pass_lane_rows_through_16_rows(monkeypatch, rows, lane):
+    """Both blocks take the lane form through 16 rows a call and kq's or
+    the stock router past it."""
+    ran = []
+    real = ro.router_topk_lane
+    monkeypatch.setattr(ro, "router_topk_lane",
+                        lambda *a: ran.append(a[0].shape[0]) or real(*a))
+    mx.random.seed(17)
+    x = mx.random.normal((1, rows, D)).astype(mx.bfloat16)
+    for b in (_kq_block(), _block()):
+        ran.clear()
+        y = b(x)
+        mx.eval(y)
+        assert ran == ([rows] if lane else []), (type(b).__name__, ran)
+
+
+def test_a_plain_qwen4_block_routes_a_row_the_same_alone_and_in_a_batch(
+        monkeypatch):
+    picks = []
+    real = ro.router_topk_lane
+
+    def spy(xf, rc16, top_k, norm):
+        out = real(xf, rc16, top_k, norm)
+        picks.append(out)
+        return out
+
+    monkeypatch.setattr(ro, "router_topk_lane", spy)
+    b = _block()
+    mx.random.seed(19)
+    x = mx.random.normal((1, 5, D)).astype(mx.bfloat16)
+    mx.eval(b(x))
+    assert len(picks) == 1 and picks[0][0].shape == (5, TOP)
+    for m in range(5):
+        mx.eval(b(x[:, m:m + 1]))
+        ai, asc = picks[-1]
+        assert mx.array_equal(picks[0][0][m:m + 1], ai).item()
+        assert _ulps(picks[0][1][m:m + 1], asc) == 0
+
+
+def test_dropping_the_fused_wires_drops_the_lane_rows():
+    b = _kq_block()
+    mx.random.seed(11)
+    mx.eval(b(mx.random.normal((1, 1, D)).astype(mx.bfloat16)))
+    assert vars(b).get("_kq_router_cat16") is not None
+    assert "_kq_router_cat16" in mods._FUSED_WIRE_SLOTS

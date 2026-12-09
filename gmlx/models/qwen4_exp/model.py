@@ -3882,10 +3882,10 @@ def _plain_moe_kernels():
             output_names=["y"], source=_PLAIN_MOE_DOWN_SRC))
 
 
-# A row's router logits sum in oMLX's order on bfloat16 rows, up to 16
-# rows a call
-# (router_one's lane form), where the file's rows are bfloat16 values.
-# GMLX_Q4_ROUTER_F32=1, read once, keeps the float32 router's sums.
+# At 1 to 16 rows a call, a row's router logits sum in oMLX's order on
+# bfloat16 rows (router_one's lane form), where the file's rows are
+# bfloat16 values. GMLX_Q4_ROUTER_F32=1, read once, keeps the float32
+# router's sums.
 _ROUTER_F32 = env_bool("GMLX_Q4_ROUTER_F32", False)
 
 
@@ -3981,8 +3981,8 @@ class SparseMoeBlock(nn.Module):
     # The fused block's router is one kq op at every width it runs
     # (modules._router_topk).
     kq_router_mm = True
-    # Its rows take their router logits in the lane order on bfloat16
-    # rows, each as it routes alone.
+    # A call of up to 16 rows takes its router logits in the lane order
+    # on bfloat16 rows, each row as it routes alone.
     kq_router_lane = not _ROUTER_F32
 
     def __init__(self, args: ModelArgs):

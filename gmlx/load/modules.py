@@ -244,7 +244,8 @@ def _router_topk(kq, xf: mx.array, rc: mx.array, top_k: int, norm: bool,
         and _router_one.takes_lane(xf, rc16, top_k)
     ):
         # A model that passes its lane rows (router_one.lane_rows) takes
-        # the logits in the lane order, each row as it routes alone.
+        # the logits in the lane order, each row of up to 16 as it routes
+        # alone.
         return _router_one.router_topk_lane(xf, rc16, top_k, norm)
     if (
         mm

@@ -600,8 +600,8 @@ def _kernel_lane():
 
 
 # The lane logits alone, for more than one row: the one-kernel form runs
-# its top-k a row at a time in one threadgroup, and from three rows kq's
-# top-k kernel on these logits is faster, with the same picks and scores.
+# its top-k a row at a time in one threadgroup, which kq's top-k kernel
+# on these logits does not, with the same picks and scores.
 _SRC_LANE_LOGITS = r"""
   const uint simd_gid = simdgroup_index_in_threadgroup;
   const uint simd_lid = thread_index_in_simdgroup;

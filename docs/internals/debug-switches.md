@@ -309,9 +309,9 @@ fusions.
 | `GMLX_HADAMARD_TRACE=1` | Count the rotations on a folded file since the last `hadamard_modules.reset_rotation_count` call, read back through `hadamard_modules.rotation_count`. |
 | `GMLX_HADAMARD_ROTATE=0` | Skip the Hadamard-fold rotation. The model produces garbage, and a benchmark measures the whole cost of the rotation. |
 | `GMLX_KQ_OUT_SCALE=0` | Apply NVFP4 weight scales in a multiply after each projection instead of inside the mlx-kquant kernels. The fusions then skip the scaled projections. |
-| `GMLX_KQ_ROUTER_MM=0` | Run the Qwen4 MoE router as a matmul and a router op at 1 to 16 rows, instead of the one mlx-kquant op that computes its logits itself. |
-| `GMLX_ROUTER_ONE=0` | Run a fused MoE router as kq's op, two kernels, not gmlx's one-kernel copy. Same bits, except on Qwen4, whose logits then sum in kq's order. |
-| `GMLX_Q4_ROUTER_F32=1` | Sum Qwen4's MoE router logits on the float32 rows in mlx-kquant's order at every row count, not in the lane order on bfloat16 rows. Read once at load. |
+| `GMLX_KQ_ROUTER_MM=0` | Run the Qwen4 MoE router as a matmul and a router op at 1 to 16 rows, with kq's sums, not the lane form or the one mlx-kquant op. |
+| `GMLX_ROUTER_ONE=0` | Run a one-row fused MoE router as kq's op, not gmlx's one-kernel copy, with the same bits. On Qwen4 it also turns the lane form off at 1 to 16 rows. |
+| `GMLX_Q4_ROUTER_F32=1` | Sum Qwen4's MoE router logits at 1 to 16 rows on the float32 rows in mlx-kquant's order, not in the lane order on bfloat16 rows. Read once at load. |
 | `GMLX_KQ_SKINNY=0` | Run the routers and dense projections that take the mlx-kquant skinny matmul at a few rows, and the Qwen4 one-op router at 1 to 16, on the stock matmul. |
 | `GMLX_MOE_GATEUP_CONCAT=0` | Disable the prefill gate and up expert concat, which trades a second resident copy of the wire bytes for one gather. |
 | `GMLX_MOE_GATEUP_CONCAT_MAX_MB` | Cap the concat copies at this many MB, stamping layers in order until the cap is reached. |

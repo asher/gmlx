@@ -48,8 +48,8 @@ adhere to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   repeats the prompt, such as code it edits.
 - Qwen4 decodes 2 to 6% faster when it fits inside `budget_gb` with its file in
   the page cache: its per-layer table stays in memory until room is needed.
-- Qwen4 decodes about 10% faster with one request and no drafter on an M5 Ultra. A near-tied
-  token can differ from earlier releases; `GMLX_Q4_HC_REGROUP=0` and `GMLX_Q4_ROUTER_F32=1` undo it.
+- Qwen4 decodes about 10% faster with one request and no drafter on an M5
+  Ultra, and a near-tied token can differ from earlier releases on M5 GPUs.
 - Requires mlx-kquant 0.5.20.
 
 ### Fixed
