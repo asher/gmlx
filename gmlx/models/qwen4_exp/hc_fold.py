@@ -48,6 +48,7 @@ from typing import NamedTuple
 
 import mlx.core as mx
 
+from ...eval_guard import guard
 from . import hc_jit as _hj
 
 # The kernels write their math out as kq's build compiles it:
@@ -675,8 +676,9 @@ def _reg_launches(gamma, wd, wi, e, wu, mt, both: bool) -> bool:
         try:
             for comb, b16 in ((False, False), (True, False)) + (
                     ((True, True),) if both else ()):
-                mx.eval(_calls("reg", 0, comb, mt, b16, h, gamma, wd, wi, e,
-                               wu, *(c if comb else ())))
+                guard.eval(_calls("reg", 0, comb, mt, b16, h, gamma, wd, wi,
+                                  e, wu, *(c if comb else ())),
+                           site="hc-fold-probe", owner="scratch")
             ok = True
         except Exception:  # noqa: BLE001  (MLX raises at eval)
             ok = False
