@@ -292,6 +292,43 @@ def test_a_repeat_call_replays_the_kernels_without_building_them(
     assert len(built) == 2
 
 
+@pytest.mark.parametrize("gain", [mx.bfloat16, mx.float16])
+def test_a_gpu_that_cannot_launch_the_regrouped_kernels_keeps_kq_s_form(
+        monkeypatch, gain):
+    """Where the regrouped epilogue's launch raises (a pipeline compiled
+    to a lower thread ceiling), the plan is kq's form and the fold gives
+    its bits; the launch is tried once a shape."""
+    form = hf.kq_form()
+    if form is None:
+        pytest.skip("kq runs a form the fold does not copy")
+    m = _mixer(512, 64, gain)
+    h0, out, inj = _inputs(512)
+    want = _fold(m, h0, (out, inj), form=form)
+    mx.eval(want)
+    monkeypatch.setattr(hf, "_REG_OK", {})
+    assert _fold(m, h0, (out, inj)) is not None and len(hf._REG_OK) == 1
+    assert all(hf._REG_OK.values())
+    real = hf._kernels()
+    tried = []
+
+    def raising(*a, **kw):
+        tried.append(1)
+        raise RuntimeError("[metal_kernel] Threadgroup size too large")
+
+    hf._kernels.cache_clear()
+    hf._fold_fn.cache_clear()
+    monkeypatch.setattr(hf, "_kernels", lambda: {
+        **real, "reg": raising, "reg16": raising})
+    monkeypatch.setattr(hf, "_REG_OK", {})
+    got = _fold(m, h0, (out, inj))
+    mx.eval(got)
+    assert tried == [1] and list(hf._REG_OK.values()) == [False]
+    for g, w in zip(got, want):
+        assert mx.array_equal(g, w).item()
+    mx.eval(_fold(m, h0, (out, inj)))
+    assert tried == [1]
+
+
 @pytest.mark.skipif(not _NAX, reason="the default needs the tensor-op units")
 def test_a_model_loads_the_regrouped_form(monkeypatch):
     """Loaded with no lever, every one-row mixer that folds runs the

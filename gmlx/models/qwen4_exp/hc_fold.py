@@ -657,6 +657,33 @@ def _fold_fn(kind: str, lanes: int, comb: bool, mt, both: bool = False):
     return mx.compile(functools.partial(_calls, kind, lanes, comb, mt, both))
 
 
+# Whether the regrouped kernels launch for a mixer's shapes and dtypes.
+_REG_OK: dict = {}
+
+
+def _reg_launches(gamma, wd, wi, e, wu, mt, both: bool) -> bool:
+    """Whether the regrouped form's kernels run on this GPU for these
+    weights' shapes and dtypes, tried once: its epilogue launches
+    threadgroups of 32 * _ESG threads, and a pipeline compiled to a lower
+    ceiling raises at eval. A mixer whose launch fails keeps kq's form."""
+    D = gamma.size // 4
+    key = (D, wd.shape[0], gamma.dtype, mt, both)
+    ok = _REG_OK.get(key)
+    if ok is None:
+        h = mx.zeros((4, D), dtype=mx.float32)
+        c = (mx.zeros((D,), dtype=mt), mx.zeros((4,), dtype=mx.float32))
+        try:
+            for comb, b16 in ((False, False), (True, False)) + (
+                    ((True, True),) if both else ()):
+                mx.eval(_calls("reg", 0, comb, mt, b16, h, gamma, wd, wi, e,
+                               wu, *(c if comb else ())))
+            ok = True
+        except Exception:  # noqa: BLE001  (MLX raises at eval)
+            ok = False
+        _REG_OK[key] = ok
+    return ok
+
+
 class FoldPlan(NamedTuple):
     """What a mixer's fold reads, checked once (``plan``): the compiled
     calls with and without a combine, and with a combine and the 16-bit
@@ -678,7 +705,8 @@ def plan(gamma, wd, wi, wu, eps, mixed_dtype=None, form=None):
     ``wd`` and up ``wu``, float32 inject ``wi``) for ``form`` (a kq form,
     or the regrouped one; kq_form()'s, read now, when None), its row in
     ``mixed_dtype`` (the gain's) or
-    float32; None where kq runs a form not copied here, the kernels do
+    float32, kq's form where the regrouped kernels do not launch on this
+    GPU (_reg_launches); None where kq runs a form not copied here, the kernels do
     not take the weights, or the default device is not the GPU (a CPU
     call keeps the combine and kq's op)."""
     if _kernels() is None or mx.default_device().type != mx.DeviceType.gpu:
@@ -703,6 +731,12 @@ def plan(gamma, wd, wi, wu, eps, mixed_dtype=None, form=None):
     e = _EPS.get(eps)
     if e is None:
         e = _EPS[eps] = mx.array([eps], dtype=mx.float32)
+    if kind == "reg" and not _reg_launches(gamma, wd, wi, e, wu, mt,
+                                           mixed_dtype is None):
+        form = kq_form()
+        if form is None:
+            return None
+        kind, lanes = form
     return FoldPlan(
         _fold_fn(kind, lanes, True, mt), _fold_fn(kind, lanes, False, mt),
         _fold_fn(kind, lanes, True, mt, True) if mixed_dtype is None else None,
