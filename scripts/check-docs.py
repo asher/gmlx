@@ -20,7 +20,7 @@ Report-only modes, never failures:
                 docs/env-vars.md and docs/internals/debug-switches.md
   --style       banned words and phrases from the writing contract
 
-  python scripts/check-docs.py             # lint README.md, CONTRIBUTING.md, docs/**
+  python scripts/check-docs.py             # lint README.md, CONTRIBUTING.md, AGENTS.md, docs/**
   python scripts/check-docs.py --ownership
   python scripts/check-docs.py --style
 Stdlib only, so the CI lint job can run it without installing the package.
@@ -55,7 +55,7 @@ _FLAG_OWNER = "docs/cli.md"
 
 
 def doc_files() -> list:
-    files = [_REPO / "README.md", _REPO / "CONTRIBUTING.md"]
+    files = [_REPO / "README.md", _REPO / "CONTRIBUTING.md", _REPO / "AGENTS.md"]
     files += sorted((_REPO / "docs").rglob("*.md"))
     return [f for f in files if f.is_file()]
 
