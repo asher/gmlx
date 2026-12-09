@@ -1011,15 +1011,15 @@ def _ckpt_arm_schedule(batch, meta, guard: int, restored: int,
         bounds, terminal, interval = _ckpt_cursor_init(
             batch, guard, restored, block_size, grid)
         turn = grid_turn(grid)
-        at_turn = exact is not None and not turn
-        if at_turn:
-            turn = [exact]
+        at = exact if not turn else None
+        if at is not None:
+            turn = [at]
         for pos in turn:
             _sched_insert(bounds, pos, "boundary")
         if sysb is not None:
             _sched_insert(bounds, sysb, "anchor", upgrade=True)
         if replay is not None and not (
-                at_turn and replay - exact <= _EXACT_TURN_REPLAY_GAP):
+                at is not None and replay - at <= _EXACT_TURN_REPLAY_GAP):
             # Colliding with the anchor keeps the anchor (default
             # no-upgrade): it adopts identical resends freely, replay
             # semantics add nothing.
