@@ -1,8 +1,8 @@
 # Working on gmlx and mlx-kquant
 
 This file is the same in [gmlx](https://github.com/asher/gmlx) and
-[mlx-kquant](https://github.com/asher/mlx-kquant). Change it in both repos
-together. It holds the rules a coding agent needs on every task. Each
+[mlx-kquant](https://github.com/asher/mlx-kquant). The copy in gmlx is the
+source: change it there, and a maintainer copies it to mlx-kquant. It holds the rules a coding agent needs on every task. Each
 repo's `CONTRIBUTING.md` and the docs linked below hold the full detail.
 
 Contents:
@@ -157,9 +157,7 @@ and kq's `CONTRIBUTING.md`. The rules agents break most:
   a child process.
 - Hang guards: gmlx's pytest-timeout fails a hung test on SIGALRM, so do
   not call `signal.alarm` there; use `@pytest.mark.timeout(n)` for a
-  tighter bound. kq has no pytest timeout: use `signal.alarm` with
-  `faulthandler.register(signal.SIGALRM, chain=True)`, because pytest
-  cancels `faulthandler.dump_traceback_later` on the first failure.
+  tighter bound.
 - Report skip counts (`pytest -rs`). Integration tests skip without their
   `KQUANT_TEST_*` variables, so "all green" alone says little.
 - Send a long run's output to a log file, and read the log. Piping pytest
@@ -248,6 +246,10 @@ then structure and features.
   repo's `docs/upstream-defects.md`.
 - Before you delete owned code because upstream now seems to cover it,
   A/B the real serve path: kernel routing, output and speed.
+- Copy code from another project only if its license is MIT, BSD or
+  Apache 2.0, and keep its notice. Never copy from a GPL, LGPL or AGPL
+  project, or from code with no license. Each repo's `CONTRIBUTING.md` has
+  the rule.
 - A new architecture follows
   [Adding a GGUF architecture](https://github.com/asher/gmlx/blob/main/docs/internals/adding-architectures.md),
   including long-context parity against llama.cpp. Use `llama-completion`
@@ -292,9 +294,6 @@ Product rules for gmlx memory code:
   evict or fail requests over it.
 - No standing threads, pollers or timers in the server for a risk nobody
   has measured.
-- LoRA and model memory is decided on the owning worker, at the job's
-  turn, under the pool lock. Request threads never book memory. Never
-  hold the pool lock across teardown.
 
 ## Kernels
 
@@ -347,8 +346,7 @@ Design rules:
 - Soak the GPU under the cell's own load before timing; boost clocks fade.
   For an in-process A/B, put the arms in one process and interleave them
   in Thue-Morse order (ABBABAAB). The served benchmark alternates server
-  order by round instead. A lever that shapes the page cache is measured
-  per arm at steady state.
+  order by round instead.
 - Report each arm's spread beside its median, and explain a wider spread
   before you claim a win. A comparison is never one run.
 - Every tok/s states its prompts, sampling, drafter on or off, cold or
@@ -374,12 +372,8 @@ Design rules:
   (`KQ_DISABLE_NAX=1` forces ALU). Cycle distinct buffers larger than the
   cache, chain layer outputs so calls cannot overlap, and keep an untouched
   codec as a control.
-- Judge a kernel by its share of peak memory bandwidth, not only by
-  beating llama.cpp.
 - There is no percentage bar. Any lossless win confirmed on the served
   benchmark counts, and small wins add up.
-- Byte-compile a venv built by uv before timing in it
-  (`python -m compileall`). Missing `.pyc` files slow every child process.
 
 ## Diagnose
 
