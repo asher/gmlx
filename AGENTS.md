@@ -31,7 +31,9 @@ Contents:
 gmlx depends on kq, never the reverse. kq's op layer knows nothing of
 models or serving, and its model-level quantization helpers stay behind
 the `[tools]` extra. Metallib kernels, codec kernels and anything shared
-across models go in kq. A small model-specific JIT kernel
+across models go in kq, where the Metal kernels are in `metal/`, the host
+code in `src/` and the Python bindings in `bindings.cpp`. A small
+model-specific JIT kernel
 (`mx.fast.metal_kernel`) may live with its model in gmlx, with a CPU
 fallback.
 
@@ -73,8 +75,9 @@ pip install -e path/to/mlx-kquant --no-build-isolation
 ```
 
 The local kq version (`mlx_kquant/_version.py`) must fall inside the range
-gmlx's `pyproject.toml` asks for, or pip swaps your build for the PyPI
-wheel. After a kernel edit, rebuild in the kq tree:
+gmlx's `pyproject.toml` asks for. Outside it, pip reports a conflict, and
+the next install of gmlx swaps your build for the PyPI wheel. After a
+kernel edit, rebuild in the kq tree:
 
 ```sh
 python setup.py build_ext --inplace
@@ -188,11 +191,11 @@ explains the gate):
 ```sh
 python scripts/affected_tests.py --run   # while you work
 ruff check . && python scripts/check-docs.py && python scripts/check-test-timing.py
-pip install "pyright[nodejs]==1.1.414" && pyright   # once; needs the all extra
+pyright                                  # install line and pin are in CONTRIBUTING.md
 python scripts/gate.py setup             # once per clone
 git commit ...                           # the gate refuses uncommitted changes
 python scripts/gate.py run               # on the final commit
-git push                                 # a bare push carries the gate result
+git push                                 # only on your user's go; a bare push carries the gate result
 ```
 
 kq:
@@ -216,7 +219,8 @@ Both repos:
 - A user-visible change adds a bullet under `[Unreleased]` in
   `CHANGELOG.md`.
 - Commit subjects are one line, `type(scope): lowercase summary`, with
-  type `feat`, `fix`, `perf`, `docs`, `test` or `chore`. Releases are
+  type `feat`, `fix`, `perf`, `docs`, `test` or `chore`. A gmlx commit
+  is the subject alone, with no body and no trailers. Releases are
   `release: X.Y.Z` in gmlx and `chore(release): X.Y.Z` in kq.
 - Pull requests squash-merge. To see whether a branch's work is on main,
   look for its lines in main's files; `git log main..branch` cannot tell
@@ -237,7 +241,7 @@ then structure and features.
 - gmlx carries copies of mlx-lm and mlx-vlm in `gmlx/_vendor`. That copy
   is gmlx code: fix a bug in place, marked `# gmlx:`, with a test that
   fails without the fix. Port an upstream fix whenever the bug applies to
-  the copy. Never install mlx-lm or mlx-vlm from git. The rules are in
+  the copy. The rules are in
   [Upstream releases](https://github.com/asher/gmlx/blob/main/docs/internals/upstream-upgrades.md).
 - For a bug in a dependency that is still stock (mlx, transformers), add a
   guard in owned code, a test that fails without it, and an entry in that
@@ -248,7 +252,7 @@ then structure and features.
   [Adding a GGUF architecture](https://github.com/asher/gmlx/blob/main/docs/internals/adding-architectures.md),
   including long-context parity against llama.cpp. Use `llama-completion`
   as the reference binary.
-- Platform features (prompt cache, paged KV, memory policy, batching) are
+- Platform features (prompt cache, memory policy, batching) are
   designed and tested across model families. One model's quirks never
   set their limits.
 - A new image model ships with ComfyUI support: its step adapter, a
@@ -331,8 +335,6 @@ Design rules:
 - A chip-gated path gets a force variable, so any Mac can test both sides
   against a float64 reference. Keep the chip decision a pure function of
   the architecture string, with a test.
-- Wrap a kq function only with `functools.wraps`. gmlx reads kq
-  docstrings to turn fused paths on.
 
 ## Performance numbers
 
@@ -367,8 +369,9 @@ Design rules:
 - Count graph primitives and dispatches at the real shape before you
   estimate a fusion win. `mx.compile` does not fuse across gathers or
   reductions.
-- In a kernel microbench, confirm which kernel dispatches (NAX or ALU;
-  `KQ_DISABLE_NAX=1` forces ALU). Cycle distinct buffers larger than the
+- In a kernel microbench, confirm which kernel dispatches: the NAX one
+  for the matrix unit, or the ALU one that runs on every chip
+  (`KQ_DISABLE_NAX=1` forces ALU). Cycle distinct buffers larger than the
   cache, chain layer outputs so calls cannot overlap, and keep an untouched
   codec as a control.
 - Judge a kernel by its share of peak memory bandwidth, not only by
@@ -396,11 +399,12 @@ Design rules:
   can load them. For per-tensor codecs, read the header with the `gguf`
   package.
 - Before starting a test server, free its port, and check the log shows
-  the build you expect. A server started from a dev tree sets
-  `XDG_DATA_HOME` and `GMLX_COMFY_SETTINGS` to a scratch folder, or it
-  overwrites the user's ComfyUI node pack.
+  the build you expect. When you start a server from a dev tree, set
+  `XDG_DATA_HOME` and `GMLX_COMFY_SETTINGS` to a scratch folder first.
+  Otherwise it overwrites the user's ComfyUI node pack.
 - Recompute every number you report from the raw log, and say what it
-  measures. Never invent a mechanism to explain a result.
+  measures. Never invent a mechanism to explain a result, in a report or
+  in docs.
 
 ## Write
 
@@ -415,7 +419,7 @@ commit messages.
   the model card, the GGUF keys, the public API. Never coin a term.
 - Docs teach the feature and how to choose. They are not a session
   report: no dates, issue numbers or measurement stories. Present a
-  measurement as a scoped data point, and never invent a reason.
+  measurement as a scoped data point.
 - Fix a doc finding by rewriting its section after reading the whole
   page, by hand. Scripted find-and-replace produces mechanical prose.
 - Run every command a doc shows, and grep for the old value after you
@@ -423,7 +427,7 @@ commit messages.
 - Comments are rare and short, in plain technical English, and say what
   the code cannot. No incident stories, numbers or history.
 - A changelog bullet is one or two lines of what changed for the user.
-  The mechanism goes in the commit.
+  The mechanism goes in the pull request description.
 - `--help` says what a flag does, its values and its default.
 - Error messages say what was expected, what was found and what to do.
 - Keep local paths, usernames and private plan names out of code, comments
@@ -465,6 +469,8 @@ MLX and Metal:
   `mx.set_cache_limit(0)`, eager and compiled.
 - Evaluate an expensive fixture before the op under test. If it stays
   lazy, it shares the op's command buffer and times out in CI.
+- Wrap a kq function only with `functools.wraps`. gmlx reads kq
+  docstrings to turn fused paths on.
 - A deterministic result is not a correct one. Compare a kernel against
   dequantize plus matmul, or another kernel.
 
