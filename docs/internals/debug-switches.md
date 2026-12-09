@@ -211,7 +211,7 @@ layers.
 | `GMLX_APC_CKPT_INTERVAL` | Space prefill checkpoints this many tokens apart. `0` saves only the final checkpoint. |
 | `GMLX_APC_CKPT_REPLAY=0` | Disable the replay checkpoint, so an identical resend prefills cold again. |
 | `GMLX_APC_CKPT_REPLAY_MIN` | Take a replay checkpoint on a recurrent model only for a prompt of at least this many tokens. The default is `32`. |
-| `GMLX_APC_CKPT_SHORT_REPLAYS` | Keep the replay checkpoints of this many prompts under 1024 tokens. The default is `8`. |
+| `GMLX_APC_CKPT_SHORT_REPLAYS` | Keep this many checkpoints that serve only the resend of an earlier turn under 1024 tokens. The default is `8`. |
 | `GMLX_APC_CKPT_TURN=0` | Disable the turn checkpoint, so next-turn reuse falls back to the interval grid. |
 | `GMLX_APC_CKPT_SYS=0` | Disable the system-prompt anchor on both tiers. |
 | `GMLX_APC_CKPT_SYS_MIN` | Anchor a system prompt only past this many tokens of shared prefix. |

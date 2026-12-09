@@ -82,6 +82,9 @@ def _run_request(man, tags, ids, p_stable, monkeypatch):
                         lambda i: {"stub": True})
     monkeypatch.setattr(retire_key, "prompt_stable_lcp",
                         lambda ctx, i: p_stable)
+    # This template drops the tail from history, reply or none.
+    monkeypatch.setattr(retire_key, "reply_stable_lcp",
+                        lambda ctx, i: p_stable)
     meta = {"full_input_ids": list(ids), "prefix_len": 0, "extra_hash": 0}
     batch = SimpleNamespace(
         prefill_step_size=2048, _kq_ckpt_armed=True, _apc_manager=man,
@@ -113,11 +116,13 @@ def _expected(man, p_stable, query_len):
 
 
 @pytest.mark.parametrize("tags,n,resend,turn2", [
-    # GDN: the replay serves a resend from 32 tokens
-    # (GMLX_APC_CKPT_REPLAY_MIN); the 2048 chunk grid bounds what a
-    # re-rendered turn of a short prompt can keep.
-    (GDN_TAGS, 300, 299, 0),
-    (GDN_TAGS, 1500, 1499, 0),
+    # GDN: from 32 tokens (GMLX_APC_CKPT_REPLAY_MIN) a prompt whose
+    # template drops its tail, with no grid point below, keeps one record
+    # at what the next turn keeps: the turn and the resend restore there.
+    # Past a grid point the replay serves the resend and the grid the
+    # turn.
+    (GDN_TAGS, 300, 293, "exact"),
+    (GDN_TAGS, 1500, 1493, "exact"),
     (GDN_TAGS, 5000, 4999, "grid"),
     # SWA: window clones are cheap, so replay has no byte floor and the
     # exact off-grid turn boundary keeps the full stable prefix.
@@ -128,7 +133,7 @@ def _expected(man, p_stable, query_len):
     # rot gates key on their own tags): kvarn+arr behaves like GDN,
     # kvarn+rot like SWA, and the three-kind (plamo2-shaped) layout runs
     # both gates at once.
-    (KVARN_GDN_TAGS, 1500, 1499, 0),
+    (KVARN_GDN_TAGS, 1500, 1493, "exact"),
     (KVARN_GDN_TAGS, 5000, 4999, "grid"),
     (KVARN_SWA_TAGS, 300, 299, "exact"),
     (KVARN_SWA_TAGS, 5000, 4999, "exact"),

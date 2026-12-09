@@ -944,7 +944,7 @@ class _CkptRecord:
     # stood_in: a replay that stands in beside its prompt's render-stable
     # boundary, a replay again once a record past it lands.
     # short: stored as the replay of a short prompt on a recurrent
-    # layout (_CKPT_SHORT_REPLAYS), whatever kind it stands in as since.
+    # layout; _CKPT_SHORT_REPLAYS caps those that are replays still.
     # rot_tails: an off-grid p below the window, the rotating rows past
     # the window chain's whole blocks, one clone per rotating layer.
     __slots__ = ("ids", "extra_hash", "p", "b_full", "layout",
@@ -1103,6 +1103,9 @@ def ckpt_full_store_redundant(meta) -> bool:
     continuation a retirement leaves unstored, and adds no record."""
     if not meta:
         return False
+    if meta.get("ckpt_turn_held"):
+        # The request restored from its prompt's own turn record.
+        return True
     stored = meta.get("ckpt_stored_boundaries") or ()
     return any(b in stored for b in meta.get("ckpt_p_stable_bounds") or ())
 
@@ -1135,8 +1138,9 @@ def ckpt_replay_stands_in(manager, token_ids, prompt_cache=None, *,
     lands, the replay is a replay again (``_record_insert``): it serves
     the resend, and strip-on-extend keeps the boundary for the branches
     it serves.
-    False when no replay landed: the p=N store runs unless the boundary
-    makes it redundant."""
+    True as well for a resend of a short prompt on a recurrent layout
+    whose replay stands in already. False when no replay landed: the p=N
+    store runs unless the boundary makes it redundant."""
     if manager is None or token_ids is None:
         return False
     try:
@@ -1149,6 +1153,12 @@ def ckpt_replay_stands_in(manager, token_ids, prompt_cache=None, *,
         win: list[Any] = []
         with manager.lock:
             rec = idx.get(key)
+            if (rec is not None and rec.short
+                    and rec.kind in ("boundary", "anchor")):
+                # A resend of a short prompt: its replay stands in
+                # already, and a p=N record beside it would be a second
+                # record for the one prompt.
+                return True
             if rec is None or rec.kind != "replay":
                 return False
             promote = "arr" in rec.layout
@@ -1669,9 +1679,10 @@ def _record_insert(manager, rec, keep: int | None = None,
     _CKPT_DECISION_ENTRIES releases the least recently used decision
     record. Eviction ranks them with the non-anchors.
 
-    Short replays: a replay of a prompt under _CKPT_SHORT_TOKENS on a
-    recurrent layout past _CKPT_SHORT_REPLAYS releases the least recently
-    used one, whatever kind it stands in as.
+    Short replays: past _CKPT_SHORT_REPLAYS replay records of prompts
+    under _CKPT_SHORT_TOKENS on a recurrent layout, the least recently
+    used one goes. One that stands in as a boundary or an anchor is not
+    counted: its conversation continues from it.
 
     Bytes: the records, with the pool's committed blocks on an autosized
     manager, stay within the room (``_fit_record_room``).
@@ -1703,7 +1714,7 @@ def _record_insert(manager, rec, keep: int | None = None,
     rec.nbytes = _rec_nbytes(rec)
     if rec.short is None:
         rec.short = (rec.kind == "replay" and "arr" in (rec.layout or ())
-                     and rec.p < _CKPT_SHORT_TOKENS)
+                     and rec.p + 1 < _CKPT_SHORT_TOKENS)
 
     def cleared() -> bool:
         return (gen is not None
@@ -1771,10 +1782,11 @@ def _record_insert(manager, rec, keep: int | None = None,
             decisions = [k for k, r in idx.items() if r.kind == "decision"]
             for k in decisions[:-_CKPT_DECISION_ENTRIES]:
                 _drop_record(manager, idx.pop(k))
-        if rec.short:
-            short = [k for k, r in idx.items() if r.short]
-            for k in short[:-_CKPT_SHORT_REPLAYS]:
-                _drop_record(manager, idx.pop(k))
+        # A short replay that stands in as a boundary or an anchor is the
+        # record its conversation continues from, and stays out of the cap.
+        short = [k for k, r in idx.items() if r.short and r.kind == "replay"]
+        for k in short[:-_CKPT_SHORT_REPLAYS]:
+            _drop_record(manager, idx.pop(k))
         while len(idx) > _CKPT_RECORD_ENTRIES:
             _evict_lru_record(manager, idx, key)
         victims, note = _fit_record_room(manager, idx, key)

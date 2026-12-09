@@ -1888,33 +1888,76 @@ def test_a_short_replay_served_again_outlives_an_older_one(monkeypatch):
     assert [r.ids[0] for r in cs._ckpt_records(man).values()] == [300, 500]
 
 
-def test_a_short_replay_that_stands_in_as_a_boundary_still_counts(monkeypatch):
-    """A replay on a recurrent layout becomes a boundary once its prefill
-    ends; the cap follows the record, not its kind."""
+def _stood_in(man, base, n=33, seed=2):
+    """A prompt of n tokens as a prefill leaves it: the replay at n - 1,
+    standing in as the prompt's record."""
+    import gmlx.cache.snapshot as cs
+
+    ids = list(range(base, base + n))
+    cache = make_hybrid_cache(n - 1, seed=seed)
+    assert ckpt_store(man, ids[:-1], cache, extra_hash=0, kind="replay")
+    assert cs.ckpt_replay_stands_in(man, ids, cache, extra_hash=0)
+    return ids
+
+
+def test_a_short_replay_that_stands_in_is_not_capped(monkeypatch):
+    """The record a short conversation continues from keeps the retention
+    it has without the cap: twelve short prompts hold twelve records."""
     import gmlx.cache.snapshot as cs
 
     monkeypatch.setattr(cs, "_CKPT_SHORT_REPLAYS", 2)
-    man = APCManager(num_blocks=96, block_size=16)
-    for i in range(4):
-        base = 300 + 100 * i
-        ids = list(range(base, base + 33))
-        cache = make_hybrid_cache(32, seed=2 + i)
-        assert ckpt_store(man, ids[:32], cache, extra_hash=0, kind="replay")
-        assert cs.ckpt_replay_stands_in(man, ids, cache, extra_hash=0)
+    man = APCManager(num_blocks=512, block_size=16)
+    turns = [_stood_in(man, 1000 * (i + 1), seed=i) for i in range(12)]
     recs = list(cs._ckpt_records(man).values())
-    assert [r.ids[0] for r in recs] == [500, 600]
-    assert all(r.kind != "replay" and r.short for r in recs)
+    assert len(recs) == 12 and all(r.short and r.kind != "replay" for r in recs)
+    for ids in turns:
+        _, got = ckpt_lookup(man, ids + [7, 8, 9], extra_hash=0,
+                             min_prefix_tokens=16)
+        assert got == 32
+
+
+def test_a_conversation_that_began_short_keeps_its_first_turn(monkeypatch):
+    import gmlx.cache.snapshot as cs
+
+    monkeypatch.setattr(cs, "_CKPT_SHORT_REPLAYS", 2)
+    man = APCManager(num_blocks=512, block_size=16)
+    first = _stood_in(man, 50000, n=49)
+    _stood_in(man, 50000, n=160, seed=3)
+    for i in range(6):
+        _stood_in(man, 1000 * (i + 1), seed=10 + i)
+    _, got = ckpt_lookup(man, first[:48] + [7, 8, 9], extra_hash=0,
+                         min_prefix_tokens=16)
+    assert got == 48
+
+
+def test_a_resend_of_a_short_prompt_stores_no_second_record():
+    import gmlx.cache.snapshot as cs
+
+    man = APCManager(num_blocks=96, block_size=16)
+    ids = _stood_in(man, 300)
+    _, got = ckpt_lookup(man, ids, extra_hash=0, min_prefix_tokens=16)
+    assert got == 32
+    # The caller stores p=N only where this is False.
+    assert cs.ckpt_replay_stands_in(man, ids, make_hybrid_cache(33),
+                                    extra_hash=0)
+    assert [r.p for r in cs._ckpt_records(man).values()] == [32]
 
 
 def test_a_replay_at_the_short_length_or_past_it_is_not_capped(monkeypatch):
+    """Short is by the prompt's length: a record at p is a prompt of
+    p + 1 tokens."""
     import gmlx.cache.snapshot as cs
 
     monkeypatch.setattr(cs, "_CKPT_SHORT_REPLAYS", 1)
-    monkeypatch.setattr(cs, "_CKPT_SHORT_TOKENS", 32)
+    monkeypatch.setattr(cs, "_CKPT_SHORT_TOKENS", 33)
     man = APCManager(num_blocks=96, block_size=16)
     _short_replays(man, 3)
     assert [r.ids[0] for r in cs._ckpt_records(man).values()] == [300, 400, 500]
     assert not any(r.short for r in cs._ckpt_records(man).values())
+    monkeypatch.setattr(cs, "_CKPT_SHORT_TOKENS", 34)
+    _short_replays(man, 2, first=700)
+    assert [r.ids[0] for r in cs._ckpt_records(man).values()] == [
+        300, 400, 500, 800]
 
 
 
