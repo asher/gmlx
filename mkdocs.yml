@@ -1,5 +1,5 @@
 site_name: gmlx
-site_description: Run GGUF models on Apple Silicon.
+site_description: Run, serve and fine-tune GGUF models natively on Apple Silicon.
 site_url: https://asher.github.io/gmlx/
 repo_url: https://github.com/asher/gmlx
 repo_name: asher/gmlx

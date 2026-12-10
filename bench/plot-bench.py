@@ -774,12 +774,13 @@ def chart_mtp_lift(args):
     order = sorted(gm, key=lambda m: gm[m][max(gm[m])], reverse=True)
     color = {m: pal[i % len(pal)] for i, m in enumerate(order)}
     depths = sorted({d for pts in gm.values() for d in pts})
-    fig = Fig(args, "Speculative (MTP) decode lift vs KV depth")
+    fig = Fig(args, "Speculative (MTP) decode lift vs KV depth" if ll
+              else "gmlx: speculative (MTP) decode lift vs KV depth")
     rmargin = max(est_w(_mlabel(m), fig.fs * 0.82) for m in order)
     # legend conveys the style grammar only; per-model identity is direct-labeled
-    items = [("gmlx (per-model color)", t["ink2"], "line", "circle")]
-    if ll:
-        items.append(("llama.cpp (gray)", ref_gray(t), "dash", "circle"))
+    items = ([("gmlx (per-model color)", t["ink2"], "line", "circle"),
+              ("llama.cpp (gray)", ref_gray(t), "dash", "circle")]
+             if ll else [])
     pleft, top, pright, pbottom = fig.layout(
         items, left=fig.fs * 3.6, right=rmargin + fig.fs * 1.2)
     fx = log_x(depths, pleft, pright)

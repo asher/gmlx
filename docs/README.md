@@ -118,8 +118,8 @@ These pages are the starting points:
   context take.
 - [KV cache quantization](kv-quantization.md): Storing the context in fewer
   bits.
-- [Benchmarks](benchmarks.md): gmlx against llama.cpp on the same files, with
-  the method.
+- [Benchmarks](benchmarks.md): prefill, decode, speculative, image and KV
+  cache measurements on Apple Silicon.
 
 ## Help
 
