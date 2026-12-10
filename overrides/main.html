@@ -6,6 +6,9 @@
 {% block extrahead %}
   <link rel="icon" type="image/svg+xml" sizes="any" href="{{ 'assets/favicon.svg' | url }}">
   {%- if page %}
+  {%- if page.meta and page.meta.redirect_to %}
+  <meta http-equiv="refresh" content="0; url={{ page.meta.redirect_to }}">
+  {%- endif %}
   {%- if page.title and not page.is_homepage %}
     {%- set card_title = (page.title | striptags) ~ " - " ~ config.site_name %}
   {%- else %}

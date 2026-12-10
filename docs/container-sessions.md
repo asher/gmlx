@@ -41,7 +41,7 @@ folder inside it:
 gmlx launch claude-code --container
 ```
 
-```
+```text
 [launch] joining the running claude-code session for ~/src/app
 ```
 
@@ -85,7 +85,7 @@ terminal:
 gmlx launch open-webui --detach
 ```
 
-```
+```text
 [launch] open-webui runs in the background at http://[::1]:<port>/.
 [launch] its output goes to ~/.cache/gmlx/launch/output-open-webui-default.log. gmlx launch --list shows the running sessions, and gmlx launch open-webui --stop in this folder ends this one.
 ```
@@ -100,7 +100,7 @@ shows.
 
 `gmlx launch --list` shows every session, and the command that ends each one:
 
-```
+```text
 TARGET       PROJECT            STATE    LAUNCH      ADDRESS               STARTED
 claude-code  ~/src/app          running  foreground  -                     14:02
 open-webui   (default project)  running  detached    http://[::1]:<port>/  13:40
@@ -112,7 +112,9 @@ open-webui   (default project)  running  detached    http://[::1]:<port>/  13:40
 `gmlx launch <name> --list` shows the sessions of one client, and
 `gmlx status` lists them too.
 
-To end a session, run `--stop` from the project folder:
+To end a session, run `--stop` from the project folder (or copy the exact
+command `--list` prints if the session was started with custom mount
+flags):
 
 ```sh
 gmlx launch claude-code --stop

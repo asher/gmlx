@@ -8,14 +8,21 @@ in `gmlx run` and in `gmlx chat`.
 - [Create the file](#create-the-file)
 - [Where gmlx looks](#where-gmlx-looks)
 - [What the file contains](#what-the-file-contains)
-- [Models](#models), [Aliases](#aliases), [Profiles](#profiles),
-  [Rules](#rules)
-- [Sampling](#sampling), [Model loading](#model-loading),
-  [Prompt cache](#prompt-cache)
+- [Models](#models)
+- [Image models](#image-models)
+- [Video models](#video-models)
+- [Aliases](#aliases)
+- [Profiles](#profiles)
+- [Rules](#rules)
+- [Sampling](#sampling)
+- [Model loading](#model-loading)
+- [Prompt cache](#prompt-cache)
 - [Model discovery](#model-discovery)
 - [Server](#server)
-- [Voice](#voice), [Assistant](#assistant), [Launch](#launch),
-  [Chat themes](#chat-themes)
+- [Voice](#voice)
+- [Assistant](#assistant)
+- [Launch](#launch)
+- [Chat themes](#chat-themes)
 - [Changing the file](#changing-the-file)
 - [Flags and environment variables](#flags-and-environment-variables)
 - [Complete example](#complete-example)
@@ -623,7 +630,7 @@ An image DiT becomes an [image model](#image-models) when the scan also
 finds its family's text encoder and VAE. Files are matched by their
 weights, not their names, and the nearest match to the DiT wins. A text
 encoder that is also a chat model, scanned or configured without
-adapters, is shared by its id; for the Qwen-Image models the chat model
+adapters, is shared by its id. For the Qwen-Image models the chat model
 must also have its `mmproj`. A DiT without its encoder or VAE is
 reported with the `gmlx pull` command that fetches them.
 
@@ -717,16 +724,19 @@ also has a [`gmlx serve` flag](cli.md#gmlx-serve).
 
 | Key | Default | Meaning |
 |-----|---------|---------|
-| <a id="serverprefill_step_size"></a>`prefill_step_size` | `2048`, `4096` for a sparse MoE from the M5 on when memory allows, `8192` when streaming, `4096` for HY4 when streaming | Prompt chunk size in tokens. A lower value lowers a long prompt's memory peak and slows prefill. |
+| <a id="serverprefill_step_size"></a>`prefill_step_size` | `2048` (see below) | Prompt chunk size in tokens. A lower value lowers a long prompt's memory peak and slows prefill. |
 | <a id="serverdtype"></a>`dtype` | `auto` | Type of activations, unquantized weights and KV cache: `bfloat16`, `float16`, or `auto` (`float16` on M1 and M2) |
 | <a id="serverdecode_prefill_ratio"></a>`decode_prefill_ratio` | `auto` | How a new prompt's prefill shares the GPU with generating requests. `auto` keeps generation above half its speed. |
 | <a id="serverprefill_tick_ms"></a>`prefill_tick_ms` | `500` | Longest prefill chunk, in ms, while other requests generate. A longer chunk is halved, except on a streamed model. `0` turns off the halving. |
 | <a id="servertoken_queue_timeout_s"></a>`token_queue_timeout_s` | `1800` | Seconds a request may wait for its next token before it fails. `0` waits forever. |
 
-`decode_prefill_ratio` also takes a number, such as `1.0`, which makes each
-prefill chunk wait until the generating requests have had that multiple of
-its GPU time. `0` runs one chunk per generation step.
-[Concurrent requests](concurrency.md) shows the effect.
+`prefill_step_size` defaults to `2048`, rising to `4096` for sparse MoE
+models on M5 and newer Macs when memory allows, `8192` when streaming
+experts, and `4096` when streaming Hy4. `decode_prefill_ratio` also takes a
+number, such as `1.0`, which makes each prefill chunk wait until the
+generating requests have had that multiple of its GPU time. `0` runs one
+chunk per generation step. [Concurrent requests](concurrency.md) shows the
+effect.
 
 ### Features
 
@@ -734,9 +744,9 @@ its GPU time. `0` runs one chunk per generation step.
 |-----|---------|---------|
 | <a id="serverfamily_defaults"></a>`family_defaults` | `true` | Start each request from its [family defaults](family-defaults.md) and offer the intents. `false` turns off both. |
 | <a id="serverstochastic_mtp"></a>`stochastic_mtp` | `true` | Accept more speculative tokens by rejection sampling. Sampled output is not token-identical. A reload does not apply it. |
-| <a id="servergpu_keepwarm"></a>`gpu_keepwarm` | on | Keep the GPU clock up between tokens of a streamed model with a decode feeder. `false` turns it off. |
+| <a id="servergpu_keepwarm"></a>`gpu_keepwarm` | `true` | Keep the GPU clock up between tokens of a streamed model with a decode feeder. `false` turns it off. |
 | <a id="servermenubar"></a>`menubar` | `true` | Let a server started in the background open the [menu bar app](menubar.md) |
-| <a id="servercache"></a>`cache` | off | [Prompt cache](#prompt-cache) settings for every model |
+| <a id="servercache"></a>`cache` | `false` | [Prompt cache](#prompt-cache) settings for every model |
 
 [Stochastic acceptance](speculative-decoding.md#stochastic-acceptance)
 describes `stochastic_mtp`.

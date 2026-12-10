@@ -1,3 +1,9 @@
+---
+search:
+  exclude: true
+redirect_to: quickstart.html
+---
+
 # Getting started
 
 This page has moved. [Installation](installation.md) covers the install,

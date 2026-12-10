@@ -1,8 +1,8 @@
 # Container access
 
 A client in a container sees only what you give it. This page covers each
-way to give it more: shared folders, its private home, volumes, services on
-the Mac, pasted files and SSH.
+way to give it more: shared folders, its private home, volumes, forwarded
+ports, pasted files, instructions and skills.
 
 - [Shares](#shares)
 - [The private home](#the-private-home)

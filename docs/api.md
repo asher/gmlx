@@ -42,11 +42,16 @@ sets up the server is in [Configuration](config.md).
 ```
 
 A field in the request, such as `temperature`, overrides the profile. An
-empty `model` uses the server's default model, or its only model. An unknown id gets a 404 of
-type `model_not_found` that lists the served ids, and an unknown profile
-gets a 400 of type `unknown_profile`. A chat route that names one of the
-[image models](config.md#image-models) gets a 400 of type
-`wrong_model_kind`, and so does an image route that names a chat model.
+empty `model` uses the server's default model, or its only model. An
+unknown id gets a 404 of type `model_not_found` that lists the served ids,
+and an unknown profile gets a 400 of type `unknown_profile`. A chat route
+that names one of the [image models](config.md#image-models) gets a 400 of
+type `wrong_model_kind`, and so does an image route that names a chat
+model. Errors return a JSON object with `error.type` and `error.message`:
+
+```json
+{"error": {"message": "Unknown model 'missing'. Served: qwen3.8-27b", "type": "model_not_found"}}
+```
 
 ## Endpoints
 
@@ -69,7 +74,7 @@ gets a 400 of type `unknown_profile`. A chat route that names one of the
 | `POST /v1/reload` | Re-read the config file and keep models whose load settings did not change |
 | `POST /v1/audio/transcriptions`, `/v1/audio/translations` | Speech to text, with `stt` set up as in [Speech, embeddings and rerank](services.md), or a served model that hears audio |
 | `POST /v1/audio/speech` | Text to speech, with `tts` set up, or a served model that speaks. `GET /v1/audio/voices` lists the voices. |
-| `POST /v1/embeddings` | Text embeddings, with `embeddings` set up |
+| `POST /v1/embeddings` | Text and multimodal (image, audio, video) embeddings, with `embeddings` set up |
 | `POST /v1/rerank` | Document reranking, with `rerank` set up |
 | `POST /v1/images/generations`, `/v1/images/edits`, `/v1/images/variations` | Image generation, with [image models](config.md#image-models) set up, as the [Image API](image-api.md) shows |
 | `POST /v1/videos`, `GET` and `DELETE /v1/videos/{id}`, `GET /v1/videos/{id}/content` | Video jobs, with [video models](config.md#video-models) set up, as the [Video API](video-api.md) shows. These answer only with the `/v1` prefix. |
@@ -103,8 +108,6 @@ has one. Most routes also answer without the `/v1` prefix. Every route takes
 a JSON body, except the two audio upload routes and image variations, which
 take a form, and image edits and `POST /v1/videos`, which take a form or a
 JSON body.
-
-[Text completions](#text-completions) covers `/v1/completions`.
 
 ## Request features
 

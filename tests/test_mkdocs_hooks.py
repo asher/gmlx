@@ -44,3 +44,24 @@ def test_description_stops_at_a_sentence_end_under_the_cap():
 
 def test_no_paragraph_gives_none():
     assert hooks.page_description("<h1>Only a title</h1>") is None
+
+
+def test_drop_contents_list_handles_nested_and_multi_link_items():
+    md = (
+        "# Title\n\nIntro.\n\n"
+        "- [One](#one)\n  - [Sub](#sub)\n- [Two](#two), [Three](#three)\n\n"
+        "## One\n\nBody."
+    )
+    assert hooks._drop_contents_list(md) == "# Title\n\nIntro.\n\n## One\n\nBody."
+
+
+def test_rewrite_dark_pictures_emits_light_and_dark_images():
+    md = (
+        "<picture>\n"
+        '  <source media="(prefers-color-scheme: dark)" srcset="assets/a-dark.svg">\n'
+        '  <img src="assets/a.svg" alt="Chart A">\n'
+        "</picture>"
+    )
+    out = hooks._rewrite_dark_pictures(md)
+    assert '<img src="assets/a.svg" alt="Chart A" class="gmlx-only-light">' in out
+    assert '<img src="assets/a-dark.svg" alt="Chart A" class="gmlx-only-dark">' in out

@@ -101,11 +101,13 @@ The recording runs at true speed, with a 27B model in a local server.
   for a local RAG and voice stack. See
   [Speech, embeddings and rerank](https://asher.github.io/gmlx/services.html).
 - Image generation from Z-Image, Qwen-Image 2.1, Krea 2 Turbo, MOSS-Image,
-  FLUX.2 klein and FLUX.3 klein GGUFs, on the command line, on the OpenAI image routes
-  and in ComfyUI. It needs an M3 chip or newer. See
+  FLUX.2 klein, FLUX.3 klein and MiniMax-H3-Image GGUFs, on the command line,
+  on the OpenAI image routes and in ComfyUI. It needs an M3 chip or newer
+  (and 32 GB of memory for MiniMax-H3-Image). See
   [Image generation](https://asher.github.io/gmlx/images.html).
-- Video clips with sound from a text prompt with MiniMax-H3, on the command
-  line and in ComfyUI. It needs an M3 chip or newer and 32 GB of memory. See
+- Video clips with sound from a text prompt with MiniMax-H3 and FastH3, on
+  the command line, on the OpenAI video routes and in ComfyUI. It needs an
+  M3 chip or newer and 32 GB of memory (M5 or newer for FastH3). See
   [Video generation](https://asher.github.io/gmlx/video.html).
 - A decision API at `/v1/systemone` that returns a probability for each
   answer to yes-or-no, choice and score questions about a text. See
@@ -134,7 +136,7 @@ back.
 
 - Llama, Mistral, Phi-3, SmolLM3, Seed-OSS and ERNIE-4.5
 - Qwen 2 through 3.8, dense and MoE, with the hybrid attention families
-- Gemma 1 through 4, except the 3n variant, whose GGUFs are broken upstream
+- Gemma 1 through 4
 - DeepSeek V3, R1, V4-Flash and V4.1-Flash
 - GLM 4 through 5.3, Kimi-K3, MiniMax M2 and M3, and gpt-oss
 - Hunyuan, Hy3, HY4, Muse Glimmer and Muse Spark

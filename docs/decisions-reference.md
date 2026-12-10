@@ -182,20 +182,20 @@ and every question's prompt summed, on the letter readout and d1.
 DiffusionGemma, and is 0 on the letter readout and d1, as OpenJev's own
 server and llama-server report.
 
-`diagnostics` describes how the decision ran. Both readouts report the
-`stages`, the `skipped` questions and the `timing`. DiffusionGemma adds the
-`chunks`, the `thought`, the `samples`, each question's entropies and the
-settings it used. The letter readout adds `"readout": "letters"`, the option
-`orderings` and the `prefix` that [Repeated states](#repeated-states)
-describes. A model's own decision prompt reports the same fields, with
-`"readout": "template"`. A d1 model reports `"readout": "d1"`, the
-`forwards` it ran and the `timing`.
+`diagnostics` describes how the decision ran. DiffusionGemma, the letter
+readout and the template readout report `stages`, `skipped` questions and
+`timing`. DiffusionGemma adds `chunks`, `thought`, `samples`, each
+question's entropies and the settings it used. The letter readout adds
+`"readout": "letters"`, option `orderings` and the `prefix` that
+[Repeated states](#repeated-states) describes. A model's own decision
+prompt reports the same fields, with `"readout": "template"`. A d1 model
+reports `"readout": "d1"`, the `forwards` it ran and `timing`.
 
 | Field | Readout | Meaning |
 |-------|---------|---------|
 | `samples.tops` | DiffusionGemma | One entry per read. Maps each question to its top label as the answer template writes it, that label's probability and the read's entropy. |
 | `passes` | Letter readout | How many question prompts ran. |
-| `timing.reads` | Both | How many model runs the decision took. On the letter readout, one run can hold several prompts. |
+| `timing.reads` | DiffusionGemma, letter, template | How many model runs the decision took. On the letter readout, one run can hold several prompts. |
 | `prompt_tokens` | Letter readout | Every prompt counted in full. |
 | `computed_tokens` | Letter readout | Only the tokens the model ran. The state part counts once, and not at all when the cache had it. |
 | `prefix.tokens` | Letter readout | The length of the state part in tokens. |

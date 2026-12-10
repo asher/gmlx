@@ -134,39 +134,35 @@ In the last two cases, `run` and `chat` print why:
 [stream] the experts stream because the model is over its memory budget: holding them takes 12.1 GB, past the 10.3 GB budget. GMLX_OVERCOMMIT=1 keeps them in memory unless the memory the kernel can reclaim runs out while they wire.
 ```
 
-A model that fits the budget without its lookup tables, such as
-Qwen3.8-Flash-Next UD-Q4_K_XL on a Mac with 128 GB, reads those tables from
-the file and keeps its experts in memory without the flag, and a folder
-scan leaves its entry without `stream: experts`. `GMLX_STREAM_PLE=0` keeps
-the tables in memory. A model's [`tables`](config.md#modelstables) key sets
-this per model: `memory` holds the tables whenever the whole model fits and
-never gives them up, and `disk` always reads them from the file. Without
-the key, Hy4-flash holds its engram table, and Qwen4 and
-Qwen3.8-Flash-Next their per-layer embedding table, when the whole model
-fits, since a decode step waits on the rows it reads from the file: Qwen4
-decodes 2 to 6% faster with its table held. The held table gives way:
-when `serve` needs the memory for another model or the prompt cache, it
-drops the table between two forward passes and reads it from the file
-from then on. A load beside Qwen4 or Qwen3.8-Flash-Next starts without
-waiting for that drop, and waits for it only when the memory it measures
-is short with the table in it. A load that needs the table's memory waits
-for the model's current prefill chunk or decode step to finish. A request
-joining another model's batch that needs the table's memory waits the
-same way, while that batch's running requests go on. Another model's
-prompt cache that needs the table's memory waits the same way, and that
-model's running requests wait with it. A load
-beside Hy4-flash waits for the drop, and Hy4-flash keeps its table when
-the memory is enough once settled. A drop that fails leaves the
-table in memory, counted against `budget_gb`, and `serve` then unloads the
-least recently used idle model to stay inside it. A command that judges
-no memory before its load, such as `gmlx kld` or `train`, reads the table
-from the file. Qwen4 and Qwen3.8-Flash-Next hold their table only when the page
-cache holds it already, so a first load from the disk starts as soon as
-one that reads the table from the file, and in `serve` only when the
-loaded models stay inside `budget_gb` with it. Other models read their
-tables from the file whenever the rest fits the budget, whole file over it
-or not, since a table read costs them a few KB per token. Each load that
-reads its tables from the file says so:
+### Lookup tables
+
+Some large models carry multi-gigabyte lookup tables (such as per-layer
+embeddings on Qwen4 and Qwen3.8-Flash-Next, or engram tables on
+Hy4-flash). You can control whether they stay in RAM or stream from the
+GGUF on disk with [`models.*.tables`](config.md#modelstables) (`memory` or
+`disk`) or `GMLX_STREAM_PLE=0` (keep tables in memory).
+
+When `tables` is unset:
+
+- If a model fits its budget only without its lookup tables (such as
+  Qwen3.8-Flash-Next UD-Q4_K_XL on a 128 GB Mac), gmlx streams the tables
+  from the file and keeps experts in memory, without setting
+  `stream: experts`.
+- Hy4-flash holds its engram table, and Qwen4 and Qwen3.8-Flash-Next hold
+  their per-layer embedding tables, whenever the whole model fits inside
+  `budget_gb` (and for Qwen4 / Qwen3.8-Flash-Next, when the OS page cache
+  already holds the table). Holding the table avoids per-step disk waits
+  (Qwen4 decodes 2 to 6% faster with its table held).
+- If `serve` later needs that memory for another model, a joining batch
+  request or the prompt cache, it drops the held table between forward
+  passes and reads from disk from then on. If a drop fails, the table
+  stays counted against `budget_gb` and `serve` evicts idle models as
+  usual.
+- Commands without a pre-load memory check (such as `gmlx kld` and
+  `gmlx train`) and other model families whose table reads are only a few
+  KB per token always read their tables from disk.
+
+Each load that reads its tables from the file says so:
 
 ```text
 [stream] per-layer embedding table of 28.8 GB offloaded to disk

@@ -43,7 +43,7 @@ model, and no context figures.
 | `prompt` | What to make. Required on generations and edits. |
 | `model` | An image model id. `default`, no model, and a name that starts with `gpt-image-`, `dall-e-` or `chatgpt-image` take the default image model. |
 | `n` | Images to make, 1 to 10, at seeds `seed`, `seed` plus 1 and so on. |
-| `size` | `WxH`, or `auto` for the entry's default size. Sides are multiples of the model's size step, at most 4096, and an image at most 2048x2048 pixels. |
+| `size` | `WxH` or `auto` for the entry's default. Sides are multiples of the size step, up to 4096 and 2048x2048 pixels (models can override, see below). |
 | `quality` | `low`, `medium`, `high` or `auto`, each a step count. `standard` reads as `medium`, and `hd` as `high`. |
 | `steps` | [Steps](glossary.md#steps), 1 to 200, in place of `quality`. `sigmas` hold at most 201 values, for the same 200 steps. |
 | `sigmas` | Noise levels, first to last, as `[1, 0.9230769, 0]`, in place of `quality` and `steps`. Unset, a LoRA's [schedule](images.md#adapter-schedules) or the model's. |
@@ -84,8 +84,10 @@ that a request names, so `output_path`, `output_dir` and `response_format:
 
 On an entry with an [upsampler](images.md#prompt-upsampling), each
 image of the answer carries the caption the prompt was rewritten to as
-`revised_prompt`, as does a stream's `completed` event. An edit or a
-variation runs its prompt as typed and ignores `prompt_upsampling`.
+`revised_prompt`, as does a stream's `completed` event. Edits and
+variations run their prompt as typed and ignore `prompt_upsampling`, except
+on MiniMax-H3-Image edits, which rewrite the prompt with its prompt
+expander and reference images unless `prompt_upsampling` is `false`.
 
 ## Edits and variations
 

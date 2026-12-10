@@ -42,6 +42,8 @@ or exact output.
 
 [Memory and the KV cache](memory.md) shows how much memory a model and its
 context take, and which settings limit that memory.
+[Capacity and metrics](capacity.md) covers live server telemetry, readiness
+checks and estimating whether concurrent requests fit.
 
 ## Measuring
 
@@ -100,7 +102,8 @@ rules:
   decodes faster and is more accurate, and the mixed file's only advantage is
   that it uses less memory.
 - Check before you download. `gmlx validate <ref>` lists the codecs in a
-  file, and a file with one K-quant codec throughout is the fastest.
+  file, and a file with one K-quant codec throughout decodes faster than a
+  mixed build.
 - Use a mixed low-bit build only when memory requires it.
 
 ## Sparse attention at depth

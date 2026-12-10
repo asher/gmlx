@@ -89,7 +89,7 @@ wrote musician.mp4 in 427 s
 Without `--output`, the clip goes to `gmlx-<time>-<seed>.mp4` in the
 current folder. Without `--seed`, each run picks a seed and prints it.
 Pass it back with `--seed` to make the same clip again.
-[`gmlx video generate`](cli.md#video-generate) lists every flag.
+[`gmlx video generate`](media-cli.md#video-generate) lists every flag.
 
 ## Choose a recipe
 
@@ -99,8 +99,8 @@ model files, so pulling a second one downloads at most one more LoRA.
 
 | Recipe | Steps | Use |
 |--------|-------|-----|
-| `h3` | 8 | The default, with lightx2v's Turbo 8-step [LoRA](#licenses). |
-| `h3-fast` | 4 | Drafts in about half the time on the Turbo 4-step [LoRA](#licenses), with softer motion. |
+| `h3` | 8 | The default, with lightx2v's Turbo 8-step LoRA (see [Licenses](#licenses)). |
+| `h3-fast` | 4 | Drafts in about half the time on the Turbo 4-step LoRA (see [Licenses](#licenses)), with softer motion. |
 | `h3-base` | 20 | The model with no LoRA. Slower, and it fits larger clips. |
 | `fasth3` | 8 | [FastH3](#fasth3), on an M5 or newer. Each step takes about half the time of an `h3` step. |
 
@@ -286,7 +286,7 @@ A longer prompt takes more, and a clip that does not fit stops before it
 loads a model, as [`this clip does not fit in
 memory`](troubleshooting.md#this-clip-does-not-fit-in-memory) describes.
 
-[`gmlx video bench`](cli.md#video-bench) measures the time and memory of
+[`gmlx video bench`](media-cli.md#video-bench) measures the time and memory of
 a few clip shapes on your Mac.
 
 ## Dialogue
@@ -311,7 +311,7 @@ gmlx video generate h3 --size 768x768 --first-frame fox.png --output fox.mp4 \
 ```
 
 Give each image the clip's shape. The
-[`video generate`](cli.md#video-generate) flags say how one of another
+[`video generate`](media-cli.md#video-generate) flags say how one of another
 shape is fitted. The prompt reads both images through the text encoder's
 vision tower, the `mmproj` file that `pull` downloads with the model, so
 write what happens in the clip.
@@ -378,7 +378,7 @@ video_models:
     upsampler: qwen3.5-9b
 ```
 
-[`--upsampler`](cli.md#video-generate) names a chat model for one run,
+[`--upsampler`](media-cli.md#video-generate) names a chat model for one run,
 `--no-upsample` runs the prompt as typed, and `--upsample-prompt FILE`
 reads another guide. With `--json` the record holds your prompt as
 `prompt` and the caption as `revised_prompt`. The upsampler is told the
@@ -449,15 +449,17 @@ and about twice its size otherwise. A LoRA on `h3` or `h3-fast` stacks on
 the recipe's LoRA, so both take twice.
 
 A `gmlx serve` entry keeps its DiT and LoRAs loaded through the decode,
-so it has less room than `gmlx video generate`. A LoRA a request sends is
-booked when its step runs, in the memory free beside the loaded entry.
-On a 32 GB Mac, with a 5 second clip at 768x768:
+so it has less room than `gmlx video generate`. In ComfyUI step requests,
+a LoRA sent on a step is booked when that step runs, in the memory free
+beside the loaded entry (the OpenAI `POST /v1/videos` route uses the
+entry's configured `adapters` and ignores per-request `adapters`). On a
+32 GB Mac, with a 5 second clip at 768x768:
 
 | LoRA | Beside `h3-base` | Beside `h3` |
 |------|------------------|-------------|
 | `--adapter` on `gmlx video generate` | A bf16 file of up to 5 GB | A bf16 file of up to 800 MB |
 | The `adapters` of a `gmlx serve` entry with that default clip | A bf16 file of up to 3 GB | None |
-| A LoRA a request sends to that entry | About 1.4 GB of memory free | About 1.2 GB of memory free |
+| A ComfyUI step LoRA sent to that entry | About 1.4 GB of memory free | About 1.2 GB of memory free |
 
 A LoRA that does not fit is refused with the memory it needs, as the
 [LoRA refusal](troubleshooting.md#a-lora-is-refused-for-memory)

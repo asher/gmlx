@@ -38,6 +38,8 @@ setup is in the [contributing guide](../../CONTRIBUTING.md).
   gate run on a Mac, and what each CI leg runs.
 - [Upstream releases](upstream-upgrades.md): The copy of mlx-vlm and
   mlx-lm that gmlx carries, how it takes upstream changes, and moving mlx.
+- [Upstream defects](../upstream-defects.md): Defects in stock dependencies
+  that gmlx guards against, each with its repro and its test.
 - [Debug switches](debug-switches.md): Environment variables for isolating
   defects, including the prompt cache switches.
 

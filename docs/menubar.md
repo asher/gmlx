@@ -31,8 +31,11 @@ time until an idle model unloads. Select a model to unload it.
 | Stop server | Stops a background server |
 | Restart server | Restarts the server |
 | Reload config | Makes the server read its configuration file again |
+| Edit config | Opens the server's configuration file in an editor panel |
 | Copy server URL | Copies the server's address |
 | Open logs | Shows recent log lines from the server and the app, also while the server is down |
+| Talk to ... / Talk in a terminal | Starts a voice session in the app or in a terminal (shown when speech services are active) |
+| Tap-to-talk with `<key>` + Space | Enables the global push-to-talk shortcut (needs the `talk` extra) |
 | Quit | Quits the app. The server keeps running. |
 
 ## Starting and stopping the app
@@ -83,13 +86,14 @@ chat. With the [assistant](assistant.md) memory on, it also offers Show
 memory and Clear memory.
 
 Settings come from the [`talk`](config.md#voice) block of the configuration
-file. The `ptt` and `text` modes need a keyboard, so the app runs them as
-`wake`. To change the microphone level, use the macOS Sound settings.
+file. The [`ptt`](glossary.md#ptt) and `text` modes need a keyboard, so the
+app runs them as `wake`. To change the microphone level, use the macOS
+Sound settings.
 
 An app started from a terminal asks for the microphone in the terminal's
 name, and the login item from [`gmlx service install`](cli.md#gmlx-service)
 asks in the name of gmlx. To change it later, open System Settings, Privacy
-and Security, Microphone.
+& Security, Microphone.
 
 ### Tap-to-talk hotkey
 
@@ -101,7 +105,7 @@ as a symbol. It needs the `talk` extra.
 |---------------|-------|
 | No session | Starts one |
 | Idle | Opens the microphone |
-| Listening | Closes the microphone. In `vad` mode it does nothing. |
+| Listening | Closes the microphone. In [`vad`](glossary.md#vad) mode it does nothing. |
 | Capturing an utterance | Ends the utterance |
 | Transcribing, thinking or speaking | Interrupts the reply and opens the microphone |
 
@@ -116,5 +120,5 @@ talk:
 
 The hotkey needs the Accessibility permission, which the app asks for when
 you turn the hotkey on. It goes to the same app as the microphone, under
-Privacy and Security, Accessibility. If the item then says to quit and
+Privacy & Security, Accessibility. If the item then says to quit and
 reopen the menu bar, do that.

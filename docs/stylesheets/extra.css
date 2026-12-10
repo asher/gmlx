@@ -20,3 +20,8 @@
   --md-accent-bg-color--light: #121418b3;
   --md-typeset-a-color: #ffb224;
 }
+
+/* Switch themed charts with Material's active light/dark palette toggle. */
+.gmlx-only-dark { display: none; }
+[data-md-color-scheme="slate"] .gmlx-only-light { display: none; }
+[data-md-color-scheme="slate"] .gmlx-only-dark { display: inline-block; }
