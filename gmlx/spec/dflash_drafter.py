@@ -2189,9 +2189,16 @@ class DFlash2Drafter(DFlashDrafter):
             union |= o
         return _longest_free_run(union, int(self.config.vocab_size))
 
-    def _draft_logits(self, h: mx.array, skip_override=False):
+    def _draft_logits(
+        self,
+        h: mx.array,
+        skip: Optional[tuple] = None,
+        *,
+        use_skip: bool = False,
+    ) -> tuple[mx.array, Optional[tuple]]:
         """Draft-row logits and the id range they lack (None: all ids)."""
-        skip = self._head_skip() if skip_override is False else skip_override
+        if not use_skip:
+            skip = self._head_skip()
         if skip is not None:
             logits = head_rows(self.lm_head, h, *skip)
             if logits is not None:
@@ -2394,7 +2401,7 @@ class DFlash2Drafter(DFlashDrafter):
             h = layer.draft_rows(h, self.rope, [ring[li] for ring in rows])
         h = self.norm(h)[:, 1:]
         skip = self._head_skip_rows(rows)
-        logits, skip = self._draft_logits(h, skip_override=skip)
+        logits, skip = self._draft_logits(h, skip, use_skip=True)
         out = [
             self._walk_greedy((h[r], logits[r], block[r, 0], skip), 0.0)[0]
             for r in range(B)
