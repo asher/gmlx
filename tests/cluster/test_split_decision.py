@@ -318,6 +318,22 @@ def test_the_static_check_names_a_model_over_the_working_budget(macs, monkeypatc
     assert pool._wont_fit(path, 1000 * GB, None, Spec()) is None
 
 
+def test_a_table_held_by_the_arch_s_rule_comes_off_the_static_check_once(macs, monkeypatch):
+    """A table the arch holds when the model fits, which the table step
+    reads from the file, comes off the weights the static check reads
+    once: weights over the budget without it still name the budget."""
+    pool, path = macs.alpha.pool, macs.path
+    monkeypatch.delenv("GMLX_STREAM_PLE", raising=False)
+    monkeypatch.setattr(capacity, "working_budget_bytes", lambda: 64 * GB)
+    monkeypatch.setattr(capacity, "streamed_expert_bytes", lambda *a, **k: 0)
+    monkeypatch.setattr(capacity, "streamed_table_bytes", lambda *a, **k: 100 * GB)
+    monkeypatch.setattr(capacity, "deferred_table_bytes", lambda *a, **k: 0)
+    monkeypatch.setattr(capacity, "reclaimable_table_bytes", lambda *a, **k: 100 * GB)
+    assert pool._wont_fit(path, 200 * GB, None, Spec()) == (
+        "its weights, 107.4 GB, exceed this Mac's working budget of 68.7 GB")
+    assert pool._wont_fit(path, 160 * GB, None, Spec()) is None
+
+
 @pytest.fixture
 def other(tmp_path_factory):
     """Another model, of two layers, to sit idle in alpha's pool."""

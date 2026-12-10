@@ -508,11 +508,12 @@ class _ChatBuild:
         if (getattr(build_spec, "stream", None) is not None
                 or not (isinstance(model_path, str) and model_path.endswith(".gguf"))):
             return None
-        gate_bytes = (_plain_footprint(model_path, footprint, env)
-                      + text_adapter_bytes(build_spec))
+        gate_bytes, held = _plain_parts(model_path, footprint, env)
+        gate_bytes += text_adapter_bytes(build_spec)
         if stream_ple_env(env) != "0":
+            # The footprint took off the tables held by the arch's rule.
             gate_bytes -= max(0, streamed_table_bytes(model_path)
-                              - deferred_table_bytes(model_path, env=env))
+                              - deferred_table_bytes(model_path, env=env) - held)
         budget = over_budget(gate_bytes)
         if budget is None:
             return None
