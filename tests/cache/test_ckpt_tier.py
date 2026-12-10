@@ -1852,6 +1852,115 @@ def test_decision_records_have_their_own_cap(monkeypatch):
     assert kept == [(100, "anchor"), (400, "decision"), (500, "decision")]
 
 
+def _short_replays(man, n, first=300):
+    """n replay records of n short prompts, each its own chain."""
+    for i in range(n):
+        base = first + 100 * i
+        assert ckpt_store(man, list(range(base, base + 32)),
+                          make_hybrid_cache(32, seed=2 + i), extra_hash=0,
+                          kind="replay")
+
+
+def test_short_replay_records_have_their_own_cap(monkeypatch):
+    """A stream of short prompts keeps _CKPT_SHORT_REPLAYS replay records,
+    the newest, and leaves a conversation's record alone."""
+    import gmlx.cache.snapshot as cs
+
+    monkeypatch.setattr(cs, "_CKPT_SHORT_REPLAYS", 2)
+    man = APCManager(num_blocks=96, block_size=16)
+    assert ckpt_store(man, list(range(100, 196)), make_hybrid_cache(96, seed=1),
+                      extra_hash=0)
+    _short_replays(man, 4)
+    kept = [(r.ids[0], r.kind) for r in cs._ckpt_records(man).values()]
+    assert kept == [(100, "anchor"), (500, "replay"), (600, "replay")]
+
+
+def test_a_short_replay_served_again_outlives_an_older_one(monkeypatch):
+    import gmlx.cache.snapshot as cs
+
+    monkeypatch.setattr(cs, "_CKPT_SHORT_REPLAYS", 2)
+    man = APCManager(num_blocks=96, block_size=16)
+    _short_replays(man, 2)
+    warm, got = ckpt_lookup(man, list(range(300, 333)), extra_hash=0,
+                            min_prefix_tokens=31)
+    assert got == 32
+    _short_replays(man, 1, first=500)
+    assert [r.ids[0] for r in cs._ckpt_records(man).values()] == [300, 500]
+
+
+def _stood_in(man, base, n=33, seed=2):
+    """A prompt of n tokens as a prefill leaves it: the replay at n - 1,
+    standing in as the prompt's record."""
+    import gmlx.cache.snapshot as cs
+
+    ids = list(range(base, base + n))
+    cache = make_hybrid_cache(n - 1, seed=seed)
+    assert ckpt_store(man, ids[:-1], cache, extra_hash=0, kind="replay")
+    assert cs.ckpt_replay_stands_in(man, ids, cache, extra_hash=0)
+    return ids
+
+
+def test_a_short_replay_that_stands_in_is_not_capped(monkeypatch):
+    """The record a short conversation continues from keeps the retention
+    it has without the cap: twelve short prompts hold twelve records."""
+    import gmlx.cache.snapshot as cs
+
+    monkeypatch.setattr(cs, "_CKPT_SHORT_REPLAYS", 2)
+    man = APCManager(num_blocks=512, block_size=16)
+    turns = [_stood_in(man, 1000 * (i + 1), seed=i) for i in range(12)]
+    recs = list(cs._ckpt_records(man).values())
+    assert len(recs) == 12 and all(r.short and r.kind != "replay" for r in recs)
+    for ids in turns:
+        _, got = ckpt_lookup(man, ids + [7, 8, 9], extra_hash=0,
+                             min_prefix_tokens=16)
+        assert got == 32
+
+
+def test_a_conversation_that_began_short_keeps_its_first_turn(monkeypatch):
+    import gmlx.cache.snapshot as cs
+
+    monkeypatch.setattr(cs, "_CKPT_SHORT_REPLAYS", 2)
+    man = APCManager(num_blocks=512, block_size=16)
+    first = _stood_in(man, 50000, n=49)
+    _stood_in(man, 50000, n=160, seed=3)
+    for i in range(6):
+        _stood_in(man, 1000 * (i + 1), seed=10 + i)
+    _, got = ckpt_lookup(man, first[:48] + [7, 8, 9], extra_hash=0,
+                         min_prefix_tokens=16)
+    assert got == 48
+
+
+def test_a_resend_of_a_short_prompt_stores_no_second_record():
+    import gmlx.cache.snapshot as cs
+
+    man = APCManager(num_blocks=96, block_size=16)
+    ids = _stood_in(man, 300)
+    _, got = ckpt_lookup(man, ids, extra_hash=0, min_prefix_tokens=16)
+    assert got == 32
+    # The caller stores p=N only where this is False.
+    assert cs.ckpt_replay_stands_in(man, ids, make_hybrid_cache(33),
+                                    extra_hash=0)
+    assert [r.p for r in cs._ckpt_records(man).values()] == [32]
+
+
+def test_a_replay_at_the_short_length_or_past_it_is_not_capped(monkeypatch):
+    """Short is by the prompt's length: a record at p is a prompt of
+    p + 1 tokens."""
+    import gmlx.cache.snapshot as cs
+
+    monkeypatch.setattr(cs, "_CKPT_SHORT_REPLAYS", 1)
+    monkeypatch.setattr(cs, "_CKPT_SHORT_TOKENS", 33)
+    man = APCManager(num_blocks=96, block_size=16)
+    _short_replays(man, 3)
+    assert [r.ids[0] for r in cs._ckpt_records(man).values()] == [300, 400, 500]
+    assert not any(r.short for r in cs._ckpt_records(man).values())
+    monkeypatch.setattr(cs, "_CKPT_SHORT_TOKENS", 34)
+    _short_replays(man, 2, first=700)
+    assert [r.ids[0] for r in cs._ckpt_records(man).values()] == [
+        300, 400, 500, 800]
+
+
+
 def test_an_unknown_kind_stores_nothing():
     import gmlx.cache.snapshot as cs
 

@@ -217,14 +217,14 @@ def test_each_schedule_condition_names_a_declared_cron():
 
 
 def test_the_gate_status_posts_for_a_fork_without_running_its_code():
-    """pull_request_target gives a fork's pull request a token that can
-    post, and runs main's gate.py. The job checks out main only, keeps the
-    token out of .git/config, and reads the pull request's commits with git.
-    Called from test.yml, a fork's run has a read-only token, so it skips
-    the post instead of failing."""
+    """test.yml calls the gate, and a dispatch runs main's gate.py with a
+    token that can post for a fork. No pull request event starts it on its
+    own. The job keeps the token out of .git/config and reads the pull
+    request's commits with git. Called from test.yml, a fork's run has a
+    read-only token, so it skips the post instead of failing."""
     gate = _yaml("gate.yml")
     on = gate.get("on") or gate[True]
-    assert "pull_request_target" in on and "pull_request" not in on
+    assert set(on) == {"workflow_call", "workflow_dispatch"}, on
     steps = gate["jobs"]["gate-status"]["steps"]
     checkout = next(s for s in steps if str(s.get("uses", "")).startswith("actions/checkout"))
     assert "ref" not in checkout["with"]

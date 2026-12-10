@@ -15,6 +15,11 @@ adhere to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Changed
 
+- Qwen3.5, Qwen3.6 and other hybrid models reuse an identical prompt of 32
+  tokens or more from the prompt cache, where a prompt under 1024 tokens
+  prefilled again.
+- Qwen3.5 and Qwen3.6 reuse the conversation on the next turn of a chat
+  without tools under 2048 tokens, where they prefilled the whole chat again.
 - Hy4-flash decodes concurrent requests in one batch, including requests with
   images, where two concurrent requests both failed.
 - DeepSeek-V4, DeepSeek-V4.1 and GLM-5.3-Flash prompts already in the disk
