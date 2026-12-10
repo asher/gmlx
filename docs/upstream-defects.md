@@ -615,7 +615,7 @@ utils.load_audio("t.wav", sample_rate=24000)  # 0.6.8: TypeError: ... 'duration'
 
 ## A thread that ran `mx.compile` crashes the exit when it ends after finalization
 
-- Dependency: mlx 0.32.3 with Python 3.12, macOS. Seen on the serve path only.
+- Dependency: mlx 0.32.3 and 0.32.5 with Python 3.12, macOS. Seen on the serve path only.
 - Affected: a daemon thread that ran a function from `mx.compile` and is still alive when the
   interpreter finalizes. The serve's generation worker is one: it compiles through the model
   code and then waits for requests with a timeout.
@@ -671,7 +671,8 @@ signal.alarm(2)  # ends with SIGSEGV, where a clean exit ends with SIGALRM
 
 It ended with SIGSEGV on 3 runs of 3 with the stack above. With the worker stopped and its
 thread joined from an `atexit` hook (`stop_at_exit`) it ended with SIGALRM on 3 of 3. A 1 ms
-poll never crashes, since the thread then wakes before the GIL state is torn down.
+poll never crashes, since the thread then wakes before the GIL state is torn down. On mlx
+0.32.5 the repro ended with SIGSEGV on 3 runs of 3 as well.
 
 - Related: `tests/test_mlx_exit.py` runs, with no guard, the exits mlx 0.32.2 fixed (a
   compiled wrapper alive at exit, worker threads that end before it); this one is a thread
