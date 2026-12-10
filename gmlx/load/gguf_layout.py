@@ -13,6 +13,12 @@ output rows: ``attn_qkv_gate`` is ``attn_qkv`` then ``attn_gate``,
 output row is whole in the wire bytes, so a row slice gives the two original
 tensors exactly. Older files keep the split names and pass through.
 
+The inject rows of a merged ``hc_*_down_inject`` come out as float32, the
+values their wire holds, as Flash-Next's split F32 inject rows load: the
+inject scales the residual streams, so a float32 inject is what runs the
+streams float32 and the mixer on its two-kernel form.
+``GMLX_Q4_HC_INJECT_F32=0`` keeps the wire rows.
+
 Looped layouts. A ``sensenova_loop`` file writes the physical layers before
 the loop end under their own block, the layers after it under their visit
 index, and the NextN head after the last visit. ``fold_sensenova_loop``
@@ -25,6 +31,8 @@ from __future__ import annotations
 import re
 
 import mlx.core as mx
+
+from gmlx.envflags import env_bool
 
 from .gguf_meta import read_int, read_string
 
@@ -75,10 +83,40 @@ def shared_input_rows(name: str, total: int, meta: dict,
     return total - n_second, n_second
 
 
+# The merged k-quant ``attn_qkv_gate`` tensors of the latest load, by the
+# id of their first part: (merged, first part, second part). Each part is
+# a row view of the merged array, so a qwen4_exp install can run both
+# parts as one call on the file's rows with no copy (take_joined_rows).
+# Each load with merged tensors starts it over; an install empties it.
+_JOINED_ROWS: dict = {}
+
+
+def take_joined_rows(first: mx.array, second: mx.array) -> mx.array | None:
+    """The merged array whose rows ``first`` then ``second`` are, as the
+    load cut them, or None. Takes it from the record."""
+    e = _JOINED_ROWS.pop(id(first), None)
+    if e is None or e[1] is not first or e[2] is not second:
+        return None
+    return e[0]
+
+
+def clear_joined_rows() -> None:
+    _JOINED_ROWS.clear()
+
+
+def _float_inject(name: str) -> bool:
+    """Whether merged tensor ``name`` holds hyper-connection inject rows
+    that load as float32."""
+    return (_MERGE_RE.match(name).group(2).startswith("hc_")
+            and env_bool("GMLX_Q4_HC_INJECT_F32", True))
+
+
 def split_shared_input(arrays: dict, kquant_meta: dict, meta: dict,
                        shapes: dict, arch: str | None) -> int:
     """Split every merged shared-input tensor in place. Returns the count."""
     merged = [n for n in arrays if _MERGE_RE.match(n)]
+    if merged:
+        _JOINED_ROWS.clear()
     for name in merged:
         a_name, b_name = shared_input_parts(name)
         arr = arrays.pop(name)
@@ -89,9 +127,22 @@ def split_shared_input(arrays: dict, kquant_meta: dict, meta: dict,
         codec = kquant_meta.pop(name, None)
         if codec is not None:
             arrays.pop(_scales_name(name), None)
-            for part in (a_name, b_name):
+            parts = [a_name, b_name]
+            if _float_inject(name):
+                import mlx_kquant as kq
+
+                arrays[b_name] = kq.dequantize(
+                    arrays[b_name], mx.zeros((1,), dtype=mx.uint8), codec,
+                    dtype=mx.float32)
+                parts = [a_name]
+            for part in parts:
                 kquant_meta[part] = codec
                 arrays[_scales_name(part)] = mx.zeros((1,), dtype=mx.uint8)
+            if _MERGE_RE.match(name).group(2) == "attn_qkv_gate":
+                _JOINED_ROWS[id(arrays[a_name])] = (
+                    arr, arrays[a_name], arrays[b_name])
+        elif _float_inject(name) and arrays[b_name].dtype != mx.float32:
+            arrays[b_name] = arrays[b_name].astype(mx.float32)
         shape = shapes.pop(name, None)
         if shape is not None:
             shape = list(shape)

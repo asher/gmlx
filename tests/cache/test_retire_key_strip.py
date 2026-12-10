@@ -151,3 +151,86 @@ def test_preserve_thinking_kwarg_keeps_reasoning_in_echo():
     ctx["render"] = keep_render
     lcp = retire_key.next_turn_lcp(ctx, seq, gen)
     assert lcp == len("U:hi;A:")
+
+
+# -- reply_stable_lcp on the real templates --
+
+def _fixture_ctx(name, msgs, **kw):
+    """A render ctx over a real chat template and a stand-in tokenizer
+    that keeps the template's markers whole."""
+    import json
+    import pathlib
+    import re
+
+    import jinja2
+    from jinja2.sandbox import ImmutableSandboxedEnvironment
+
+    def raise_exception(m):
+        raise jinja2.TemplateError(m)
+
+    env = ImmutableSandboxedEnvironment(
+        trim_blocks=True, lstrip_blocks=True,
+        extensions=["jinja2.ext.loopcontrols"])
+    env.globals["raise_exception"] = raise_exception
+    env.filters["tojson"] = lambda x, **k: json.dumps(x, ensure_ascii=False)
+    path = pathlib.Path(__file__).parent.parent / "fixtures" / name
+    tpl = env.from_string(path.read_text())
+    voc = {}
+
+    def tok(text):
+        parts = re.findall(
+            r"<\|[^>]+\|>|</?think>|\n+|[A-Za-z0-9]+|[^\sA-Za-z0-9]| +", text)
+        return [voc.setdefault(p, len(voc)) for p in parts]
+
+    def render(processor, config, m, **k):
+        return tpl.render(messages=m, **k)
+
+    ids = tok(render(None, None, msgs, add_generation_prompt=True, **kw))
+    return {"render": render, "preprocess": tok, "processor": None,
+            "config": None, "messages": msgs, "kw": dict(kw)}, ids
+
+
+_USER = [{"role": "user", "content": "What is the capital of France?"}]
+
+
+def _real_next_turn(ctx, ids):
+    nxt = ctx["preprocess"](ctx["render"](
+        None, None, ctx["messages"] + [
+            {"role": "assistant", "content": "Paris."},
+            {"role": "user", "content": "And Spain?"}],
+        add_generation_prompt=True, **ctx["kw"]))
+    return retire_key._lcp_len(ids, nxt)
+
+
+import pytest  # noqa: E402
+
+
+@pytest.mark.parametrize("name,kw,short", [
+    # Qwen3.5 and Qwen3.6 render a past reply without the think block the
+    # generation prompt opened, so the next turn keeps less than N - 1.
+    ("qwen35_template.jinja", {"enable_thinking": False}, 4),
+    ("qwen35_template.jinja", {"enable_thinking": True}, 2),
+    ("qwen36_template.jinja", {"enable_thinking": False}, 4),
+    ("qwen36_template.jinja", {"enable_thinking": True}, 2),
+    # Qwen3.8 keeps the whole prompt with thinking off.
+    ("qwen38_template.jinja", {"enable_thinking": False}, 0),
+    ("qwen38_template.jinja", {"enable_thinking": True}, 1),
+])
+def test_reply_stable_lcp_is_what_a_real_next_turn_keeps(name, kw, short):
+    ctx, ids = _fixture_ctx(name, _USER, **kw)
+    kept = retire_key.reply_stable_lcp(ctx, ids)
+    assert kept == len(ids) - short
+    assert kept == _real_next_turn(ctx, ids)
+    assert ctx["_reply_stable"] == kept
+    ctx["render"] = None   # the second call reads the memo
+    assert retire_key.reply_stable_lcp(ctx, ids) == kept
+
+
+def test_reply_stable_lcp_declines_tools_media_and_prefill_renders():
+    ctx, ids = _fixture_ctx("qwen35_template.jinja", _USER)
+    for extra in ({"media": True}, {"prefill": True}):
+        assert retire_key.reply_stable_lcp({**ctx, **extra}, ids) is None
+    tools = {**ctx, "kw": {"tools": [{"type": "function", "function": {
+        "name": "f", "parameters": {}}}]}}
+    assert retire_key.reply_stable_lcp(tools, ids) is None
+    assert retire_key.reply_stable_lcp(None, ids) is None

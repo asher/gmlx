@@ -180,3 +180,14 @@ out when the change has no single home, as in `docs: fix audit findings`.
 Subjects from the history include `feat(kvarn): KVarN variance-normalized
 KV cache`, `fix(tokenizer): drop <|end|> from the harmony stop set for
 gpt-oss` and `release: 0.4.10`. A revert is `chore(scope): revert <what>`.
+
+## License
+
+gmlx is licensed under Apache 2.0, and a contribution is accepted under
+the same license. The files copied from mlx-lm and mlx-vlm in
+`gmlx/_vendor` stay MIT and keep their headers, as `LICENSE-MIT` explains.
+
+Code brought in from another project must carry an MIT, BSD or Apache 2.0
+license. Keep its copyright notice, and add the project to
+`THIRD_PARTY_NOTICES.md` and its license text to `licenses/`. Never copy
+code from a GPL, LGPL or AGPL project, or code that has no license.

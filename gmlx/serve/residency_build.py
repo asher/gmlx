@@ -6,7 +6,8 @@ import contextlib
 import os
 
 from .residency_footprint import (_decode_feeder_of, _drafter_bytes,
-                                  _plain_footprint, _prefill_ring_of,
+                                  _plain_footprint, _plain_parts,
+                                  _prefill_ring_of,
                                   _stamp_apc_mode, _stamp_boot_kv_costs,
                                   _streamed_shares, text_adapter_bytes)
 from gmlx.cluster.errors import NeedsPeers, SplitYielded
@@ -29,11 +30,11 @@ def _no_drafter_to_find(model_path, build_spec) -> str | None:
             and isinstance(model_path, str) and model_path.endswith(".gguf")):
         return None
     try:
-        import gmlx.load.arch_table as arch_table
-        from gmlx.load.discovery import companion_drafter, header_model_type
+        from gmlx.load.discovery import (companion_drafter, companion_only,
+                                         header_model_type)
 
         family = header_model_type(model_path)
-        if family not in arch_table.MTP_COMPANION_AUTO_MODEL_TYPES:
+        if not companion_only(family, model_path):
             return None
         return family if companion_drafter(family, model_path) is None else None
     except Exception:                                      # noqa: BLE001
@@ -146,7 +147,7 @@ class _ChatBuild:
             retried=False)
 
     def _keep_check(self, model_path: str, env=None, build_spec=None, *,
-                    freeing: int = 0, ask: bool = False):
+                    freeing: int = 0, ask: bool = False, settle: bool = True):
         """The check a run makes before it loads a MoE
         (``budget.check_wire_with_tables``), for a plain build: its
         resident set beside the mmproj and the MTP drafter that load with
@@ -159,16 +160,20 @@ class _ChatBuild:
         guard keeps too (``_latch_guarded_wire``). An auto drafter
         (``speculative_auto``) loads only when the experts fit in memory
         beside it, as run's auto drafter does. None for a dense model or
-        an unreadable header. A check that fails logs its line.
-        ``freeing`` bytes, of an entry the caller would take out first,
-        read as not wired. ``ask`` judges once, for a question before a
-        load: no wait for the memory not wired to settle, and no line."""
+        an unreadable header. A DFly2 drafter keeps the experts in memory
+        past the stream budget when the pair fits the free RAM
+        (``budget.check_wire_beside_drafter``). A check that fails logs its
+        line. ``freeing`` bytes, of an entry the caller would take out
+        first, read as not wired. ``ask`` judges once, for a question
+        before a load: no wait for the memory not wired to settle, and no
+        line. ``settle`` False judges the memory once too, with no line."""
         from gmlx.device import stream_budget_bytes
-        from gmlx.load.discovery import text_tensor_bytes
+        from gmlx.load.discovery import drafter_holds_experts, text_tensor_bytes
         from gmlx.stream import budget as bmod
         from gmlx.stream.table_stream import stream_ple_env
 
-        from .capacity import (deferred_table_bytes, freeing_now, streamed_expert_bytes,
+        from .capacity import (deferred_table_bytes, freeing_now,
+                               gathered_hold_bytes, streamed_expert_bytes,
                                streamed_table_bytes)
 
         if not streamed_expert_bytes(model_path):
@@ -187,22 +192,63 @@ class _ChatBuild:
         held, _ceiling, host, _floor = self._stream_reservations()
         drafter = _drafter_bytes(model_path, build_spec)
         auto = bool(getattr(build_spec, "speculative_auto", False))
+        hold = bool(drafter) and drafter_holds_experts(
+            getattr(build_spec, "draft_gguf", None) or "")
+        held_tables = bool(tables) and bool(
+            gathered_hold_bytes(model_path, env=env))
+        once_only = ask or not settle
+
         # The peer snapshots taken and not yet dropped read as unwired.
         def judge(coming):
             def once():
                 return bmod.check_wire_with_tables(
                     text - deferred + extra, tables, drafter, auto=auto,
                     room_bytes=room.bytes + held + host,
-                    budget=stream_budget_bytes(), freeing_bytes=freed)
+                    budget=stream_budget_bytes(), freeing_bytes=freed,
+                    hold=hold, held_tables=held_tables)
 
             def freed():
                 return freeing_now(coming) + freeing
 
-            return once() if ask else bmod.settled_wire_check(once, freeing_bytes=freed)
+            return (once() if once_only
+                    else bmod.settled_wire_check(once, freeing_bytes=freed))
         check = self._coming_free(judge)
-        if not check.fits and not ask:
+        if not check.fits and not once_only:
             _log.warning("[stream] %s: %s", model_path, check.line(room))
         return check, room, held + host
+
+    def _holds_tables(self, model_path: str, gate_bytes: int,
+                      env=None) -> bool:
+        """Whether a build whose check cleared its whole set holds the
+        per-layer tables its arch holds when they fit
+        (``capacity.gathered_hold_bytes``): the loaded models stay inside
+        the budget with them, beside the footprints, ``gate_bytes`` of
+        this build among them, and the tables others hold, and the page
+        cache holds them (``capacity.table_pages_cached``). Otherwise the
+        load reads them from the file, as one that holds none. True on an
+        arch that holds no such tables."""
+        from gmlx.stream.table_hold import Held
+
+        from .capacity import (gathered_hold_bytes, table_label,
+                               table_pages_cached)
+
+        tables = gathered_hold_bytes(model_path, env=env)
+        if not tables:
+            return True
+        why = ""
+        budget = getattr(self, "_budget", 0)
+        if budget:
+            others = max(0, self._resident_bytes() - self._building)
+            if others + gate_bytes + Held().nbytes + tables > budget:
+                why = (f"with it, the loaded models pass the "
+                       f"{budget / 1e9:.1f} GB budget")
+        if not why and not table_pages_cached(model_path):
+            why = "the page cache does not hold it"
+        if why:
+            _log.info("[tables] %s: the %s, %.1f GB, is read from the "
+                      "file: %s", model_path, table_label(model_path),
+                      tables / 1e9, why)
+        return not why
 
     def _tables_for_memory(self, model_path: str, gate_bytes: int,
                            env=None) -> bool:
@@ -217,12 +263,15 @@ class _ChatBuild:
         from gmlx.stream.table_stream import (stream_ple_env,
                                               stream_tables_for_memory)
 
-        from .capacity import deferred_table_bytes, streamed_table_bytes
+        from .capacity import (deferred_table_bytes, gathered_hold_bytes,
+                               streamed_table_bytes)
 
         if stream_ple_env(env) == "0":
             return False
+        # A table held by its arch's rule is room in gate_bytes already.
         tables = (streamed_table_bytes(model_path)
-                  - deferred_table_bytes(model_path, env=env))
+                  - deferred_table_bytes(model_path, env=env)
+                  - gathered_hold_bytes(model_path, env=env))
         if tables <= 0:
             return False
         short = self._gate_short(gate_bytes, model_path)
@@ -258,9 +307,14 @@ class _ChatBuild:
         # Before the load, as in the CLI: both stream placements stream
         # the tables and the experts, and the warm touch must not wire
         # them first. Set per build, so a later resident model is touched.
-        from gmlx.stream.table_stream import (force_table_stream,
+        from gmlx.stream.table_hold import (await_dropping, dropping,
+                                            reclaim_held_tables,
+                                            reclaimable_bytes)
+        from gmlx.stream.table_stream import (allow_table_hold,
+                                              force_table_stream,
                                               stream_experts_for_memory,
-                                              stream_tables_for_memory)
+                                              stream_tables_for_memory,
+                                              table_hold_allowed)
 
         force_table_stream(
             getattr(build_spec, "stream", None) in ("cpu", "experts"))
@@ -282,6 +336,9 @@ class _ChatBuild:
                       "MTP folder; serving it without speculative decoding",
                       model_path, family)
             env = dict(env or {}, MLX_VLM_GGUF_SPECULATIVE="0")
+        # Only this build's own check below can latch the table hold.
+        if isinstance(model_path, str) and model_path.endswith(".gguf"):
+            allow_table_hold(model_path, False)
         # The text adapters' bytes, added where each figure is used: the
         # repricing below resets gate_bytes from the base.
         adapter_bytes = text_adapter_bytes(build_spec)
@@ -289,6 +346,9 @@ class _ChatBuild:
         streamed = 0
         shares = (0, 0)
         offloaded = 0
+        # The bytes of gate_bytes's file priced as room for the tables a
+        # load holds by its arch's rule (``_plain_parts``).
+        held_tables = 0
         # Tables whose build fits the budget without them, or the memory
         # free now, on an arch that gathers them per layer: the
         # load maps them and the bridge's install serves them from the
@@ -303,13 +363,40 @@ class _ChatBuild:
         if getattr(build_spec, "stream", None) is None:
             # Each build judges the memory free now afresh.
             _clear_table_step(model_path)
-            gate_bytes = _plain_footprint(model_path, footprint, env)
+            gate_bytes, held_tables = _plain_parts(model_path, footprint, env)
             if isinstance(model_path, str) and model_path.endswith(".gguf"):
                 # The keep check measures the memory not wired: the
                 # segments the governor took and the snapshots taken free
                 # theirs first, as for the gate.
                 self._shed_settled()
-                judged = self._keep_check(model_path, env, build_spec)
+                def short(j):
+                    return j is not None and (not j[0].fits
+                                              or j[0].table_bytes
+                                              or j[0].mtp_off)
+
+                # Beside tables a load that cannot hold them reads from
+                # the file (``table_hold.hold``, early), held or asked
+                # for, the memory is judged first as it is now: a load
+                # they leave short has them dropped before any wait for
+                # memory to settle, and is judged as beside such a load.
+                early = bool(reclaimable_bytes(early=True)
+                             or dropping(early=True))
+                judged = self._keep_check(model_path, env, build_spec,
+                                          settle=not early)
+                if early and short(judged):
+                    from .residency_keepalive import stop_for_load
+
+                    stop_for_load()
+                    reclaim_held_tables(reclaimable_bytes(early=True),
+                                        early=True)
+                    await_dropping(early=True)
+                    judged = self._keep_check(model_path, env, build_spec)
+                if short(judged) and reclaimable_bytes():
+                    # The tables resident models hold in memory give
+                    # their room before this load streams or leaves its
+                    # drafter out for want of it.
+                    reclaim_held_tables(reclaimable_bytes())
+                    judged = self._keep_check(model_path, env, build_spec)
                 keep, kept = ((None, (None, 0)) if judged is None
                               else (judged[0], judged[1:]))
                 self._keep_room(keep, model_path)
@@ -320,16 +407,24 @@ class _ChatBuild:
                         _log.warning("[mtp] %s: %s", model_path,
                                      keep.mtp_off_line("speculative: true"))
                     env = dict(env or {}, MLX_VLM_GGUF_SPECULATIVE="0")
+                if (keep is not None and keep.fits and not keep.table_bytes
+                        and self._holds_tables(model_path,
+                                               gate_bytes + adapter_bytes,
+                                               env)):
+                    # The check judged the live memory with the tables
+                    # the load holds as their bytes.
+                    allow_table_hold(model_path)
                 if keep is not None and not keep.fits:
                     for_memory = keep.reason
                 elif keep is not None and keep.table_bytes:
                     if not gathered_table_bytes(model_path, env=env):
                         stream_tables_for_memory(model_path)
-                        gate_bytes = _plain_footprint(model_path, footprint,
-                                                      env)
+                        gate_bytes, held_tables = _plain_parts(
+                            model_path, footprint, env)
                 elif self._tables_for_memory(model_path,
                                              gate_bytes + adapter_bytes, env):
-                    gate_bytes = _plain_footprint(model_path, footprint, env)
+                    gate_bytes, held_tables = _plain_parts(
+                        model_path, footprint, env)
             # A MoE whose resident set does not fit splits across the
             # paired Macs that are up, ahead of the expert streaming it
             # takes without them: the acquire makes the split with no lock
@@ -355,6 +450,10 @@ class _ChatBuild:
                 shares = (gathered, 0)
                 streamed = gathered
                 offloaded = footprint - gate_bytes
+                if table_hold_allowed(model_path):
+                    # Priced as room, but held in memory until a reclaim
+                    # drops them (``table_hold``), which says so.
+                    offloaded = max(0, offloaded - held_tables)
         elif getattr(build_spec, "stream", None) == "experts":
             # What the install will stream, by its own ladder: the
             # experts, and the tables with them.
@@ -749,16 +848,19 @@ def _say_tables_offloaded(model_path, table_bytes: int) -> None:
 
 
 def _clear_table_step(model_path) -> None:
-    """Drop the table-only step a plain build latched for ``model_path``
-    (``_ResidencyPool._tables_for_memory``). It holds while the model it
+    """Drop the table-only step and the table hold a plain build latched
+    for ``model_path`` (``_ResidencyPool._tables_for_memory``,
+    ``table_stream.allow_table_hold``). They hold while the model it
     judged is resident, so admission prices a later build of the path
     from its file."""
     if isinstance(model_path, str) and model_path.endswith(".gguf"):
-        from gmlx.stream.table_stream import (stream_experts_for_memory,
+        from gmlx.stream.table_stream import (allow_table_hold,
+                                              stream_experts_for_memory,
                                               stream_tables_for_memory)
 
         stream_tables_for_memory(model_path, False)
         stream_experts_for_memory(model_path)
+        allow_table_hold(model_path, False)
 
 
 def _latch_guarded_wire(model_path, plain: bool, room=None,

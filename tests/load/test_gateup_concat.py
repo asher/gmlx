@@ -34,30 +34,41 @@ def _q8_wire(rng, rows, cols):
     return quants.quantize(wf, GT.Q8_0).astype(np.uint8)
 
 
-def _write_wire(rng, model):
+def _wire(rng, rows, cols, codec):
+    if codec == "q8_0":
+        return _q8_wire(rng, rows, cols)
+    import mlx_kquant as kq
+    w, _ = kq.quantize(mx.array(
+        rng.standard_normal((rows, cols), dtype=np.float32)), codec)
+    return np.array(w)
+
+
+def _write_wire(rng, model, codec="q8_0"):
     for proj, cols in (("gate_proj", DIM), ("up_proj", DIM),
                        ("down_proj", HID)):
         leaf = getattr(model.experts, proj)
+        rows = leaf.weight.shape[1]
         wire = np.stack(
-            [_q8_wire(rng, leaf.weight.shape[1], cols) for _ in range(E)], 0)
+            [_wire(rng, rows, cols, codec) for _ in range(E)], 0)
+        assert wire.shape == tuple(leaf.weight.shape)
         leaf.weight = mx.array(wire)
 
 
-def _build(rng, weights_after_install=False):
+def _build(rng, weights_after_install=False, codec="q8_0"):
     import mlx_kquant as kq
     if not hasattr(kq, "moe_glu_gather_kq"):
         pytest.skip("mlx_kquant without fused MoE kernels")
     model = _Holder(SwitchGLU(DIM, HID, E))
     model.eval()  # training=True would skip the concat path entirely
-    meta = {f"experts.{p}.weight": "q8_0"
+    meta = {f"experts.{p}.weight": codec
             for p in ("gate_proj", "up_proj", "down_proj")}
     modules.install_kquant_modules(model, meta)
     if weights_after_install:
         # loader order: module install first, weight update afterwards
         assert modules.install_fused_moe_glu(model) == 1
-        _write_wire(rng, model)
+        _write_wire(rng, model, codec)
     else:
-        _write_wire(rng, model)
+        _write_wire(rng, model, codec)
         assert modules.install_fused_moe_glu(model) == 1
     return model
 
@@ -253,3 +264,41 @@ def test_prefill_row_map_matches_the_sorted_copy(concat, batch, monkeypatch):
     assert not any(mapped)
     assert y_map.shape == y_copy.shape == (batch, 150, DIM)
     assert mx.array_equal(y_map, y_copy).item()
+
+
+@pytest.mark.parametrize("concat", [True, False])
+@pytest.mark.parametrize("codec,mapped", [
+    ("q8_0", True), ("q4_1", True), ("q4_k", False), ("q6_k", False)])
+def test_the_sorted_copy_is_the_default_on_q4_k_and_q6_k(
+        codec, mapped, concat, monkeypatch):
+    """Unset, the sorted prefill builds the sorted copy for q4_k and q6_k
+    experts, where it measured faster, and reads the other codecs through
+    the row map; GMLX_MOE_ROW_MAP=1 maps every codec and 0 copies for
+    every codec. Every way writes the same bits."""
+    from mlx_kquant.nn import KQuantSwitchLinear
+    if not getattr(KQuantSwitchLinear, "takes_x_rows", False):
+        pytest.skip("mlx_kquant without x_rows")
+    monkeypatch.setattr(modules, "_GATEUP_CONCAT_ENABLED", concat)
+    monkeypatch.setattr(modules, "_ROW_MAP_ENABLED", None)
+    rng = np.random.default_rng(17)
+    model = _build(rng, codec=codec)
+    x = mx.array(rng.standard_normal((1, 150, DIM)).astype(np.float16))
+    inds = mx.array(rng.integers(0, E, (1, 150, 4)).astype(np.uint32))
+    scores = mx.array(rng.random((1, 150, 4)).astype(np.float16))
+    seen = []
+    real = KQuantSwitchLinear._sorted_expert_gemm
+
+    def spy(self, x, indices, x_rows=None):
+        seen.append(x_rows is not None)
+        return real(self, x, indices, x_rows)
+
+    monkeypatch.setattr(KQuantSwitchLinear, "_sorted_expert_gemm", spy)
+    gates = 1 if concat else 2
+    outs = []
+    for lever, want in ((None, mapped), (True, True), (False, False)):
+        monkeypatch.setattr(modules, "_ROW_MAP_ENABLED", lever)
+        seen.clear()
+        outs.append(model.experts(x, inds, scores))
+        mx.eval(outs[-1])
+        assert seen == [want] * gates + [False], (lever, seen)
+    assert all(mx.array_equal(outs[0], y).item() for y in outs[1:])

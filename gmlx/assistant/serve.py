@@ -669,8 +669,9 @@ def _build_state(cfg) -> _AssistantState:
         print(f"[server] assistant '{aid}' -> {alias.model}  tools: {tools}"
               + ("  memory: on" if alias.memory else ""), flush=True)
     if state.memories:
-        import atexit
-        atexit.register(state.close_memories)
+        # Also when a stop lands during a model load (exit_join.at_exit).
+        from gmlx.serve.exit_join import at_exit
+        at_exit(state.close_memories, first=True)
     return state
 
 

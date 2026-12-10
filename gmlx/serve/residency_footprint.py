@@ -132,14 +132,25 @@ def text_adapter_bytes(build_spec) -> int:
 def _plain_footprint(model_path, file_bytes: int, env=None) -> int:
     """Resident bytes of a model loaded without a stream placement: its
     file, less the lookup tables the load reads from the file instead of
-    mapping (``capacity.deferred_table_bytes``). A model over the budget
-    whose tables alone bring it under loads that way, with its experts
+    mapping (``capacity.deferred_table_bytes``) and those it holds in
+    memory by its arch's rule, which are reclaimable
+    (``capacity.reclaimable_table_bytes``). A model over the budget whose
+    tables alone bring it under loads that way, with its experts
     resident."""
-    from .capacity import deferred_table_bytes
+    return _plain_parts(model_path, file_bytes, env)[0]
+
+
+def _plain_parts(model_path, file_bytes: int, env=None) -> tuple[int, int]:
+    """``_plain_footprint``, and the bytes it takes off the file for the
+    tables held by the arch's rule (``capacity.reclaimable_table_bytes``),
+    which a load the check before it cleared holds in memory."""
+    from .capacity import deferred_table_bytes, reclaimable_table_bytes
 
     if not isinstance(model_path, str) or not model_path.endswith(".gguf"):
-        return int(file_bytes)
-    return max(0, int(file_bytes) - deferred_table_bytes(model_path, env=env))
+        return int(file_bytes), 0
+    deferred = deferred_table_bytes(model_path, env=env)
+    held = reclaimable_table_bytes(model_path, env=env)
+    return max(0, int(file_bytes) - deferred - held), held
 
 
 def _streaming_footprint(model_path, file_bytes: int, env=None,

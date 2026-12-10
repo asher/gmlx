@@ -94,9 +94,6 @@ class LanguageModel(HyV4FlashSpecHooks, nn.Module):
     with the speculative hooks of the text-only MTP target, so an mmproj
     and the draft block load on one model."""
 
-    # As the text model's: the server decodes one request at a time.
-    decodes_one_row = True
-
     def __init__(self, config: TextConfig,
                  image_token_id: int = IMAGE_PAD_TOKEN_ID):
         super().__init__()

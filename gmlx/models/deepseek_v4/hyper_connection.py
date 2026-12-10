@@ -386,10 +386,13 @@ class HyperConnection(nn.Module):
     def front_wide(self, x):
         """The front at prefill width: one GEMM over the f32 rows and one
         norm pass. The per-row kernel rereads fn for every row."""
-        fn_t = fn_transposed(self)
         y = x.astype(mx.float32).flatten(-2)
         ssq = mx.square(mx.linalg.norm(y, axis=-1, keepdims=True))
-        return y @ fn_t, ssq
+        if y.shape[-2] <= 16:
+            # A decode batch or a verify block: the rows at float32, as
+            # the per-row kernel runs each one alone.
+            return mix_matmul(y, self.fn), ssq
+        return y @ fn_transposed(self), ssq
 
     def _collapse_m1(self, x, mixes_raw, ssq, norm_weight):
         B, L, H, D = x.shape
@@ -545,8 +548,12 @@ class HyperConnection(nn.Module):
 
 @mx.compile
 def _hc_expand_op(x, residual, post, comb):
+    # The stream mix is hc multiply-adds a row, unrolled: as a matmul it
+    # runs at TF32 on an M5, 1e-3 off the float32 mix the kernels run.
+    r = residual.astype(mx.float32)
     y = post[..., None] * x[:, :, None, :].astype(mx.float32)
-    y = y + mx.matmul(comb.swapaxes(-1, -2), residual.astype(mx.float32))
+    for j in range(comb.shape[-2]):
+        y = y + comb[..., j, :, None] * r[:, :, j:j + 1, :]
     return y.astype(x.dtype)
 
 
@@ -1419,6 +1426,31 @@ def _kq_skinny_available() -> bool:
     return ok
 
 
+def mix_matmul(z, fn, training: bool = False):
+    """``z @ fn.T`` for a float32 mix ``fn``, at float32 wherever a step's
+    rows are few. MLX runs one row as a float32 GEMV and two or more as a
+    GEMM, at TF32 on an M5, so a decode batch's row would mix its streams
+    other than it does alone. The skinny kernel accumulates in float32 at
+    any row count up to 16 a sequence, and one row keeps the GEMV. It has
+    no backward, so a training step takes the matmul."""
+    rows = z.size // z.shape[-1]
+    if (
+        rows >= 2
+        and (rows <= 16 or z.shape[-2] <= 16)
+        and not training
+        and z.shape[-1] % 4 == 0
+        and mx.default_device() == mx.gpu
+        and _kq_skinny_available()
+    ):
+        import mlx_kquant as kq
+
+        if rows <= 16:
+            return kq.skinny_matmul(
+                z.reshape(1, rows, z.shape[-1]), fn
+            ).reshape(*z.shape[:-1], fn.shape[0])
+        return kq.skinny_matmul(z, fn)
+    return z @ fn.T
+
 
 class HyperHead(nn.Module):
     def __init__(self, config):
@@ -1435,18 +1467,6 @@ class HyperHead(nn.Module):
     def __call__(self, x: mx.array):
         y = x.astype(mx.float32)
         z = mx.fast.rms_norm(y.flatten(-2), None, self.norm_eps)
-        # The skinny kernel has no backward, so a training step takes the
-        # matmul.
-        if (
-            2 <= z.shape[-2] <= 16
-            and not self.training
-            and mx.default_device() == mx.gpu
-            and _kq_skinny_available()
-        ):
-            import mlx_kquant as kq
-
-            mixes = kq.skinny_matmul(z, self.fn)
-        else:
-            mixes = z @ fn_transposed(self)
+        mixes = mix_matmul(z, self.fn, self.training)
         pre = mx.sigmoid(mixes * self.scale + self.base) + self.hc_eps
         return (pre[..., None] * y).sum(axis=2).astype(x.dtype)

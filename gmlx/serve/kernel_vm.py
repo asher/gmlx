@@ -164,8 +164,12 @@ def unwired_bytes() -> int | None:
     the kernel can compress or drop. A wire that stays under them leaves
     the kernel pages to reclaim. Firmware carve-outs (hw.memsize less
     hw.memsize_usable) and a few kernel pages fall outside all three
-    counts, so this reads up to about 2 GB under RAM less the wired and
-    compressor pages. None off Darwin or when a read fails."""
+    counts, and on a Mac with memory tagging so do the free tag-storage
+    pages (vm_stat's "Pages tag-storage free"). There the pageable pages
+    that sit in tag storage count here although a wire cannot take them:
+    up to vm_stat's "Pages tag-storage non-tag pageable" less
+    vm.mte.compress_ts_pages_used, about 2 GB on a 256 GB M5 Ultra. None
+    off Darwin or when a read fails."""
     if sys.platform != "darwin":
         return None
     pages = 0

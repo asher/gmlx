@@ -58,6 +58,31 @@ def fuse_kquant_rows(mods: Sequence, in_dims: int) -> Optional[nn.Module]:
     return fused
 
 
+def view_kquant_rows(mods: Sequence, weight: mx.array,
+                     in_dims: int) -> Optional[nn.Module]:
+    """One KQuantLinear on ``weight``, an array whose rows the weights of
+    ``mods`` already view in order (a file's merged tensor), with no copy;
+    None when ``mods`` are not plain KQuantLinears of one codec, without a
+    bias or an output scale, whose rows add up to ``weight``'s."""
+    try:
+        from mlx_kquant.nn import KQuantLinear
+    except Exception:
+        return None
+    if len(mods) < 2 or any(type(m) is not KQuantLinear for m in mods):
+        return None
+    codec = mods[0].kquant_type
+    if any(m.kquant_type != codec or "bias" in m or has_out_scale(m)
+           or m.weight.ndim != 2 or m.weight.shape[1] != weight.shape[1]
+           for m in mods):
+        return None
+    if weight.ndim != 2 or sum(m.weight.shape[0] for m in mods) != weight.shape[0]:
+        return None
+    fused = KQuantLinear(in_dims, weight.shape[0], bias=False, codec=codec)
+    fused.weight = weight
+    fused.scales = mods[0].scales
+    return fused
+
+
 def fuse_float_rows(mods: Sequence) -> Optional[nn.Module]:
     """One nn.Linear serving the rows of ``mods`` in order; None when they
     are not all plain bias-free nn.Linears of one dtype and input size."""

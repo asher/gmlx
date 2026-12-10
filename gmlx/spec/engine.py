@@ -55,6 +55,14 @@ def _debug_note(msg: str) -> None:
         print(msg, file=sys.stderr, flush=True)
 
 
+def position_seed(seed: int, row_id: int, position: int) -> int:
+    """The served seed of row ``row_id``'s draw at ``position``, as plain
+    decode keys it (the copied server's ``_position_seed``)."""
+    from gmlx._vendor.mlx_vlm.server.generation import _position_seed
+
+    return _position_seed(seed, row_id, position)
+
+
 def _get_spec_prefix_cache(model):
     """Lazy-create a SpecPrefixCache on the model, or return None if disabled.
     A new cache registers with the memory governor, which evicts it under
@@ -180,6 +188,16 @@ def _install_apc_manager_stash() -> None:
                     "APC OFF for this model: manager stash failed -- "
                     "every request prefills cold", exc_info=True)
         _orig_init(self, model, processor, **kwargs)
+        # A model whose cache refuses to_batch prefills one request at a
+        # time; its rows still decode in one batch (gmlx.cache.refusals).
+        from gmlx.cache.refusals import prefills_one_row
+
+        try:
+            if prefills_one_row(model):
+                self.prefill_batch_size = 1
+        except Exception:
+            _log.warning("one-row cache probe failed; continuing",
+                         exc_info=True)
         pbs = getattr(self, "prefill_batch_size", None)
         cbs = getattr(self, "completion_batch_size", None)
         if pbs is not None and cbs is not None:

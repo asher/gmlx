@@ -6,7 +6,9 @@ The ops path materializes the [B, 32, L, S] per-head score tensor before
 the head reduction: 2.1 GB at a 4096-token chunk against 4096 keys, on a
 model that is already streaming its experts through what memory is left.
 ``kq.dsa_indexer_scores`` reduces the heads inside a steel GEMM and emits
-[B, 1, L, S]; ``kq.dsa_topk_indices`` runs a radix select over it.
+[B, 1, L, S]; ``kq.dsa_topk_indices`` runs a radix select over it. A chunk
+off the kernels' 64-row tile, such as a prompt's tail or a chunk after a
+prefix-cache hit, is padded to it rather than sent to the ops path.
 
 The selected set is not identical to ``argpartition``'s. Both admit ties at
 the threshold in scan order, and the kernel reduces the heads at the score
@@ -41,31 +43,69 @@ def _enabled() -> bool:
     return os.environ.get("GMLX_HY4_IDX_KERNEL", "1") != "0"
 
 
+def chunk_route(n_heads, head_dim, topk) -> bool:
+    """Whether ``select`` takes a chunk of an indexer of these widths on
+    this device, where no per-head score tensor exists."""
+    return bool(_HAVE and _enabled() and mx.default_device() == mx.gpu
+                and topk in _TOPK and n_heads in _HEADS and head_dim == 128)
+
+
 def select(q, k, weights, topk, offset, mask):
     """Top-``topk`` key indices per query row, or None to use the ops path.
 
     ``q`` [B, H, L, 128], ``k`` [B, 1, S, 128], ``weights`` [B, L, H].
     ``mask`` is HY4's plain causal array; the kernels rebuild it from
     ``offset``, so a mask of any other shape declines the route.
+
+    A decode batch passes each row's offset as an array and a [B, 1, L, S]
+    mask. Its rows sit left-padded in one key buffer, every row's queries
+    in the last L columns, so the kernels take that column as the offset
+    and the mask then hides each row's padding.
     """
-    if not (_HAVE and _enabled() and mx.default_device() == mx.gpu):
-        return None
     B, H, L, hd = q.shape
     S = k.shape[2]
-    if (topk not in _TOPK or H not in _HEADS or hd != 128
+    if (not chunk_route(H, hd, topk)
             or q.dtype not in (mx.float16, mx.bfloat16) or S < topk):
         return None
     if mask is not None and mask.shape[-2:] != (L, S):
         return None
+    rows = not isinstance(offset, int)
+    if rows:
+        if mask is None:
+            return None
+        offset = S - L
+
+    def hide(scores, mask):
+        if not rows:
+            return scores
+        return mx.where(mask, scores, mx.finfo(scores.dtype).min)
 
     w = weights.astype(q.dtype)
     if L == 1 or (L <= _DECODE_MAX_L and mask is not None):
         scores = _kq.dsa_indexer_score_decode(
             q, k.reshape(B, S, hd), w, offset, 1)
-        return mx.stop_gradient(_kq.dsa_topk_indices(scores, topk))
+        return mx.stop_gradient(
+            _kq.dsa_topk_indices(hide(scores, mask), topk))
 
-    if L % _TILE or S % _TILE:
+    if S != offset + L:
         return None
-    scores = _kq.dsa_indexer_scores(q, k, w, True, causal_q_offset=offset)
-    return mx.stop_gradient(
-        _kq.dsa_topk_indices(scores, topk, causal_valid_prefix=True))
+    # The kernels take tile multiples, and the top-k scans row r to its
+    # causal prefix K - L + r + 1. Zero rows in front of the queries and
+    # behind both the queries and the keys keep K - L at the offset less
+    # the front rows, so a real row's prefix still ends at its own key and
+    # no padded key is ever scanned. The padded rows are sliced off.
+    front = offset % _TILE
+    back = -S % _TILE
+    if front or back:
+        q = mx.pad(q, [(0, 0), (0, 0), (front, back), (0, 0)])
+        w = mx.pad(w, [(0, 0), (front, back), (0, 0)])
+        k = mx.pad(k, [(0, 0), (0, 0), (0, back), (0, 0)])
+    scores = _kq.dsa_indexer_scores(
+        q, k, w, True, causal_q_offset=offset - front)
+    if rows and (front or back):
+        mask = mx.pad(mask, [(0, 0), (0, 0), (front, back), (0, back)])
+    sel = mx.stop_gradient(_kq.dsa_topk_indices(
+        hide(scores, mask), topk, causal_valid_prefix=True))
+    if front or back:
+        sel = sel[:, :, front:front + L]
+    return sel

@@ -166,11 +166,13 @@ def register_score_profile(model_type: str, provider: Callable) -> None:
 
 class TransientDeclaration(NamedTuple):
     """What a model type states from its config alone: its prefill
-    attention is stock SDPA at this head dim, on plain 16-bit KV. A reader
-    with no model and no cache (the boot table, the fit check, the pull
-    picker, an idle engine) prices the fused transient from it."""
+    attention is stock SDPA at this head dim, on plain 16-bit KV, or a
+    ``profile`` of what its own kernels hold for one prompt. A reader with
+    no model and no cache (the boot table, the fit check, the pull picker,
+    an idle engine, the streaming KV room) prices the transient from it."""
 
-    head_dim: int
+    head_dim: int = 0
+    profile: ScoreTransientProfile | None = None
 
 
 # model_type -> from_config(config) -> TransientDeclaration | None. Only a
@@ -286,11 +288,28 @@ def declared_transient_bytes(decl: TransientDeclaration | None, heads: int,
     The runtime price drops by half at each context where the cap halves
     the step. ``hold_at_cap`` keeps the price at the cap from the first
     such context on, so it never falls as ``ctx`` grows. A reader that
-    searches for the largest context that fits needs that."""
+    searches for the largest context that fits needs that.
+
+    A ``profile`` declaration prices one prompt at the runtime's price of
+    that profile; a batch cache disarms the kernels it describes, so the
+    dense price stands for more rows."""
     if decl is None or not kv_fp16 or not heads:
         return None
     if not env_bool("GMLX_PREFILL_SCORE_PROFILE", True):
         return None
+    if decl.profile is not None:
+        p = decl.profile
+        if rows > 1:
+            return None
+        if cap is None:
+            cap = _body_cap_bytes()
+        price = _transient_price(p, int(ctx), int(heads), int(base), cap)
+        undecayed = (p.heads * _live_rows(int(base), p.rows)
+                     * (int(ctx) + int(base)) * p.bytes_per_elem
+                     / p.depth_divisor)
+        if hold_at_cap and undecayed > cap:
+            price = max(price, float(cap))
+        return price
     fused = fused_min_rows(decl.head_dim)
     if not fused:
         return None
@@ -843,16 +862,17 @@ def note_streamed_tracked_bytes(nbytes: float, key: object = None,
 
 
 def _note_streamed_locked(nbytes: float, key: object, source: str,
-                          cap: float | None) -> None:
+                          cap: float | None, window: bool = True) -> None:
     _STREAMED_TRACKED.setdefault(key, {}).setdefault(source, float(nbytes))
     if cap is not None:
         _STREAMED_CAP[key] = max(_STREAMED_CAP.get(key, 0.0), float(cap))
-    if _WEIGHTS_OWNER is not None:
+    if window and _WEIGHTS_OWNER is not None:
         _UNTRACKED_OWNERS.setdefault(key, set()).add(_WEIGHTS_OWNER)
 
 
 def credit_streamed(key: object, nbytes: float, tracked: float,
-                    source: str, prior: float = 0.0) -> float:
+                    source: str, prior: float = 0.0,
+                    window: bool = True) -> float:
     """Account ``nbytes`` of ``source`` streamed out of a load whose
     allocator-tracked weight bytes are ``tracked``, of which ``prior`` an
     earlier source already credited: credit the share the tracker counts,
@@ -860,24 +880,27 @@ def credit_streamed(key: object, nbytes: float, tracked: float,
     once in every regime. The open build credit shrinks by ``nbytes``, so
     the bytes not yet accounted stay covered until
     :func:`end_build_credit` closes it after the install's last step.
-    Returns the credit."""
+    ``window`` False leaves the open window's owner out: a model loaded
+    before it streams a table it held (``table_stream.drop_gathered_tables``)
+    while another model builds. Returns the credit."""
     credit = min(float(nbytes), max(0.0, float(tracked) - prior))
     with _UNTRACKED_LOCK:
         if key is not None:
             if credit > 0:
-                _note_streamed_locked(credit, key, source, tracked)
+                _note_streamed_locked(credit, key, source, tracked, window)
             _deduct_locked(float(nbytes) - credit, key)
-        for owner in _build_owners_locked(key):
+        for owner in _build_owners_locked(key, window):
             active0, cap = _BUILD_CREDIT[owner]
             _BUILD_CREDIT[owner] = (active0, max(0.0, cap - float(nbytes)))
     return credit
 
 
-def end_build_credit(key: object) -> None:
-    """End the build credit of ``key``'s owners and of the open owner: the
-    install has accounted every streamed byte."""
+def end_build_credit(key: object, window: bool = True) -> None:
+    """End the build credit of ``key``'s owners and, unless ``window`` is
+    False, of the open owner: the install has accounted every streamed
+    byte."""
     with _UNTRACKED_LOCK:
-        _end_build_credit_locked(key)
+        _end_build_credit_locked(key, window)
 
 
 def release_streamed_tracked_bytes(nbytes: float, key: object,
@@ -944,17 +967,18 @@ def add_build_credit(owner: object, nbytes: float,
         _BUILD_CREDIT[owner] = (start, cap + float(nbytes))
 
 
-def _build_owners_locked(key: object) -> list:
+def _build_owners_locked(key: object, window: bool = True) -> list:
     """The owners with an open build credit that ``key``'s install ends:
-    the key's owners and the open window's owner."""
+    the key's owners and, unless ``window`` is False, the open window's
+    owner."""
     owners: set[object] = set(_UNTRACKED_OWNERS.get(key, ()))
-    if _WEIGHTS_OWNER is not None:
+    if window and _WEIGHTS_OWNER is not None:
         owners.add(_WEIGHTS_OWNER)
     return [o for o in owners if o in _BUILD_CREDIT]
 
 
-def _end_build_credit_locked(key: object) -> None:
-    for owner in _build_owners_locked(key):
+def _end_build_credit_locked(key: object, window: bool = True) -> None:
+    for owner in _build_owners_locked(key, window):
         _BUILD_CREDIT.pop(owner, None)
 
 
@@ -989,7 +1013,8 @@ def streamed_tracked_bytes() -> float:
 def headroom_bytes(m: float | None = None) -> float | None:
     """Estimated live free working set: recommended working set minus
     zero-copy weights minus MLX-tracked allocations, plus the streamed
-    expert bytes the tracker counts but the pager can reclaim and the
+    expert bytes the tracker counts but the pager can reclaim, the tables
+    held in memory that a reclaim drops (``stream.table_hold``) and the
     open build credit. The buffer cache counts as free (the allocator
     evicts it under pressure). In a process under the wired cap
     (``capacity.cap_applies``), it is measured under the cap instead
@@ -1018,8 +1043,10 @@ def headroom_bytes(m: float | None = None) -> float | None:
         return None
     with _UNTRACKED_LOCK:
         build = _build_credit_locked(active)
+    from gmlx.stream.table_hold import reclaimable_bytes
+
     return (base - untracked_weight_bytes() + streamed_tracked_bytes()
-            + build - active - cache)
+            + reclaimable_bytes() + build - active - cache)
 
 
 _headroom_bytes = headroom_bytes

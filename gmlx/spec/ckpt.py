@@ -232,13 +232,18 @@ def _l1_lookup_and_arm_store(batch, manager, mode, l0_prefix) -> int:
             # types. With no live config (MTP batches run float KV under
             # uniform KV_BITS), packed rows from the B=1 round recover to
             # float first.
+            # A cold B=1 batch on single-stream caches (the owned MTP
+            # build) takes the clone as it is: the classes of its own
+            # prefill, which a model whose caches refuse batching (Hy4)
+            # needs, and its drafter's taps read.
             from gmlx._vendor.mlx_vlm import apc as _apc
             cfg = _live_kv_quant_config(batch.model)
             if cfg is None:
                 from gmlx.spec.kv_quant import dequantize_exact_row
                 warm = dequantize_exact_row(warm)
-            warm, _ = _apc.make_warm_batch_exact_cache_multi(
-                [warm], prefix_lens=[prefix_len], kv_quant_config=cfg)
+            if _apc._prompt_cache_is_batch_shaped(batch.prompt_cache):
+                warm, _ = _apc.make_warm_batch_exact_cache_multi(
+                    [warm], prefix_lens=[prefix_len], kv_quant_config=cfg)
         if warm and 0 < prefix_len < len(ids_list):
             # The formation stamp sits on the caches this restore replaces;
             # a plain batch restores before it is stamped, this one after.
@@ -272,7 +277,8 @@ def _l1_lookup_and_arm_store(batch, manager, mode, l0_prefix) -> int:
                 side = drafter_sidecar_lookup(
                     manager, ids_list, prefix_len, extra_hash)
                 if side:
-                    batch.prompt_cache[0]._kq_apc_drafter_warm = side
+                    head: Any = batch.prompt_cache[0]
+                    head._kq_apc_drafter_warm = side
                     _log.info("APC sidecar hit: prefix=%d", prefix_len)
         elif blocks:
             manager.release(blocks)
@@ -385,6 +391,12 @@ def _resident_run_step(batch, model, step: int, block_size: int) -> int:
         return step
 
 
+# The shortest prompt of a recurrent layout that stores the N-1 replay
+# record for an identical resend. The system-prefix anchor keeps its own
+# floor of 1024 unless GMLX_APC_CKPT_REPLAY_MIN is set.
+_REPLAY_MIN_TOKENS = 32
+
+
 def _lcm_unit(step: int, block_size: int) -> int:
     return block_size if step <= 0 else \
         step * block_size // _gcd(step, block_size)
@@ -404,9 +416,9 @@ def _ckpt_origin(batch, restored: int, block_size: int,
     system prefix ``anchor`` when one cuts the prompt above it. The arm
     prices this grid against the others and keeps the cheapest.
     Recurrent layouts keep the absolute grid, since off-grid chunking
-    drifts their state. Below a rotating window the store takes only
-    block-aligned positions, so an off-block prefix there snaps down to
-    its block."""
+    drifts their state. An off-block prefix below a rotating window
+    snaps down to its block, though the store keeps a rot tail there
+    too."""
     start = max(restored, anchor or 0)
     if start <= 0:
         return 0
@@ -670,12 +682,14 @@ def _ckpt_replay_boundary(batch, meta, restored: int,
     the MTP body, and a model that projects every column. A model that
     keeps only the last logits runs the last chunk and the first token
     in one forward, so there the boundary costs a split at N-1 and
-    changes the chunk shape. arr layouts gate on a minimum N:
-    recurrent state is prompt-length-independent (>100 MB per record on
-    27B-class), and short-prompt records would churn the LRU out of the
-    deep-conversation records it exists to protect. Rotating layouts
-    need N-1 at or past the window (below it the store's grid gate
-    declines). Kill switch: GMLX_APC_CKPT_REPLAY=0.
+    changes the chunk shape. arr layouts gate on a minimum N
+    (GMLX_APC_CKPT_REPLAY_MIN): recurrent state is
+    prompt-length-independent (>100 MB per record on 27B-class). A
+    short prompt's replay stands in as its record once prefill ends; the
+    store caps the ones that stay replays
+    (snapshot._CKPT_SHORT_REPLAYS). Rotating layouts
+    arm N-1 only at or past the window, though the store keeps a rot
+    tail below it. Kill switch: GMLX_APC_CKPT_REPLAY=0.
 
     An MTP batch whose last chunk runs the last token
     (GMLX_SPEC_LAST_IN_CHUNK) has no pause at N-1: its first cache level
@@ -690,7 +704,8 @@ def _ckpt_replay_boundary(batch, meta, restored: int,
     if replay < 2 or replay <= max(0, restored):
         return None
     tags = _ckpt_layout_live(batch, block_size) or ()
-    if "arr" in tags and n < env_int("GMLX_APC_CKPT_REPLAY_MIN", 1024):
+    if "arr" in tags and n < env_int("GMLX_APC_CKPT_REPLAY_MIN",
+                                     _REPLAY_MIN_TOKENS):
         return None
     for t in tags:
         if t.startswith("rot") and replay < int(t.split(":")[1]):
@@ -707,8 +722,9 @@ def _ckpt_turn_boundaries(batch, meta, restored: int, block_size: int,
     stored only above it can never serve turn 2 (how multi-turn adoption
     silently died). Every layout gets the grid point at or below
     p_stable (drift-free for chunk-shape-sensitive state); rot-only
-    layouts also pause exactly at p_stable (attention splits exactly;
-    needs the window wrapped). GMLX_APC_CKPT_TURN=0 disables these and
+    layouts also pause exactly at p_stable (attention splits exactly),
+    armed only once the window has wrapped, though the store keeps a rot
+    tail below the wrap. GMLX_APC_CKPT_TURN=0 disables these and
     with them the p=N drop gate. ``grid`` as in ``_ckpt_cursor_init``.
     """
     grid = grid or (_ckpt_origin(batch, restored, block_size),
@@ -764,6 +780,40 @@ def _ckpt_turn_points(batch, p_stable: int, restored: int, block_size: int,
     return out
 
 
+# A replay this near the turn record gives way to it: the resend
+# forwards the few tokens between in its one chunk.
+_EXACT_TURN_REPLAY_GAP = 16
+
+
+def _ckpt_exact_turn(batch, meta, replay: int | None,
+                     block_size: int) -> int | None:
+    """Where the next turn's record goes on a recurrent layout whose
+    template drops part of the generation prompt from history, or None.
+
+    Such a template (an empty think block the past turn renders without)
+    leaves the N-1 replay past what the next turn shares, the retirement
+    record diverges the same way, and recurrent state cannot be cut
+    back. Where the grid holds no turn point (``_ckpt_turn_points``),
+    the record lands at the length the next turn keeps
+    (``reply_stable_lcp``): off the grid, as the replay is. A template
+    that keeps the whole prompt needs none: its replay and its
+    retirement serve the next turn. Layouts with a rotating window keep
+    their own rule. GMLX_APC_CKPT_TURN=0 turns it off with the other
+    turn records."""
+    if replay is None or env_int("GMLX_APC_CKPT_TURN", 1) == 0:
+        return None
+    tags = _ckpt_layout_live(batch, block_size) or ()
+    if "arr" not in tags or any(t.startswith("rot") for t in tags):
+        return None
+    ids = meta.get("full_input_ids") or ()
+    from gmlx.cache.retire_key import lookup_render_ctx, reply_stable_lcp
+    ctx = lookup_render_ctx(ids)
+    kept = reply_stable_lcp(ctx, ids) if ctx else None
+    if kept is None or kept >= replay or kept < 2:
+        return None
+    return int(kept)
+
+
 def _ckpt_sys_boundary(batch, meta, restored: int,
                        block_size: int) -> int | None:
     """Anchor stop at the end of the shared system prefix.
@@ -777,8 +827,7 @@ def _ckpt_sys_boundary(batch, meta, restored: int,
     the chunk grid (off-grid chunking drifts GDN state) and keep the
     replay byte floor (recurrent state is prompt-length-independent, so
     a tiny anchor costs the same >100 MB clone as a deep one);
-    attention layouts snap to the block grid, which also satisfies the
-    rotating store's below-window grid gate. GMLX_APC_CKPT_SYS=0
+    attention layouts snap to the block grid. GMLX_APC_CKPT_SYS=0
     disables; GMLX_APC_CKPT_SYS_MIN floors the position (a sub-floor
     shared prefix re-prefills in milliseconds and is not worth a
     record).
@@ -933,6 +982,25 @@ def _ckpt_arm_schedule(batch, meta, guard: int, restored: int,
     grids, priced = _ckpt_grids(batch, restored, block_size, anchor, ids)
     p_stable = _ckpt_p_stable(batch, meta, block_size,
                               min(u for _, u in grids))
+
+    def grid_turn(grid):
+        return [] if p_stable is None else _ckpt_turn_points(
+            batch, p_stable, restored, block_size, grid)
+
+    # The render behind the exact turn record runs only where it can
+    # matter: a grid with no turn point. A restore from that record
+    # leaves none, since the grid's points sit below it.
+    kept = _ckpt_exact_turn(batch, meta, replay, block_size) \
+        if not all(grid_turn(g) for g in grids) else None
+    exact = kept if kept is not None and kept > max(0, restored) \
+        and safe(kept) else None
+    # A resend that restored from its prompt's turn record stores nothing:
+    # the replay and the whole-prompt record would be second records of
+    # the one prompt (ckpt_full_store_redundant).
+    held = kept is not None and kept == restored \
+        and replay - kept <= _EXACT_TURN_REPLAY_GAP
+    if held:
+        replay = None
     if priced and p_stable is None and replay is None:
         # With no turn record and no replay record, nothing shows which
         # record a longer next prompt restores, and dropping one can cost
@@ -942,13 +1010,16 @@ def _ckpt_arm_schedule(batch, meta, guard: int, restored: int,
     def build(grid):
         bounds, terminal, interval = _ckpt_cursor_init(
             batch, guard, restored, block_size, grid)
-        turn = [] if p_stable is None else _ckpt_turn_points(
-            batch, p_stable, restored, block_size, grid)
+        turn = grid_turn(grid)
+        at = exact if not turn else None
+        if at is not None:
+            turn = [at]
         for pos in turn:
             _sched_insert(bounds, pos, "boundary")
         if sysb is not None:
             _sched_insert(bounds, sysb, "anchor", upgrade=True)
-        if replay is not None:
+        if replay is not None and not (
+                at is not None and replay - at <= _EXACT_TURN_REPLAY_GAP):
             # Colliding with the anchor keeps the anchor (default
             # no-upgrade): it adopts identical resends freely, replay
             # semantics add nothing.
@@ -999,6 +1070,7 @@ def _ckpt_arm_schedule(batch, meta, guard: int, restored: int,
     meta["ckpt_last_stored"] = 0
     meta["ckpt_stored_boundaries"] = []
     meta["ckpt_p_stable_bounds"] = turn
+    meta["ckpt_turn_held"] = bool(held)
 
 
 def _ckpt_mid_prefill_store(batch) -> None:
@@ -1089,10 +1161,7 @@ def _snap_fields(batch, manager) -> dict:
     but only while one grid unit fits inside the snapshot interval; a
     serve-sized step (2048) would otherwise push the first snapshot far
     past prompt end + interval, so it falls back to the block size (the
-    off-grid restore is the scoped-benign case). ``snap_align`` is the
-    block alignment a rotating window store requires below the window;
-    ``snap_offgrid_min`` (= W) is where the store gate stops caring --
-    a wrapped window is whole blocks at any p. ``layout`` is the signature
+    off-grid restore is the scoped-benign case). ``layout`` is the signature
     the request's lookup signed with, which its retirement must match to
     be of any use (``snapshot._ckpt_retirement``); None when the live
     cache had no supported signature, which checks nothing.
@@ -1106,17 +1175,10 @@ def _snap_fields(batch, manager) -> dict:
     grid = math.lcm(step, bs) if step > 0 else bs
     if grid > env_int("GMLX_APC_DECODE_CKPT", _DECODE_CKPT_DEFAULT):
         grid = bs
-    rot_w = 0
-    for t in tags:
-        if t.startswith("rot"):
-            rot_w = int(t.split(":")[1])
-            break
     return {
         "layout": tags if tags and tags != _LAYOUT_UNSUPPORTED else None,
         "snap_ok": bool(tags),
         "snap_grid": grid,
-        "snap_align": bs if rot_w else 1,
-        "snap_offgrid_min": rot_w,
     }
 
 

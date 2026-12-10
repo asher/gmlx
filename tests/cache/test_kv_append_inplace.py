@@ -411,6 +411,29 @@ def test_indexer_depends_keeps_the_append_in_place(inplace):
     _same(c, ref)
 
 
+def test_a_rooted_empty_value_slot_keeps_the_key_append_in_place(inplace):
+    # A cache that stores keys alone roots its zero-width value slot after
+    # each update (Hy4, Hy4-flash): no write is left behind the slot, and
+    # its keys still append in place.
+    import io
+
+    c, want = owned.KVCache(), []
+    for i, n in enumerate((37, 1, 1, 1)):
+        k, _ = _rows(n, i)
+        c.update_and_fetch(k, mx.zeros((1, H, n, 0), mx.float16))
+        kv_append.root_values(c)
+        want.append(np.asarray(k))
+        if i == 0:
+            inplace.clear()
+    dot = io.StringIO()
+    mx.export_to_dot(dot, c.values)
+    assert "shape=rectangle" not in dot.getvalue()
+    assert len(inplace) == 6
+    assert c.values.shape == (1, H, c.keys.shape[2], 0)
+    np.testing.assert_array_equal(np.asarray(c.state[0]),
+                                  np.concatenate(want, axis=2))
+
+
 def test_disk_store_from_the_writer_thread(tmp_path, inplace):
     c, ref = _filled()
     saved = ref.copy()

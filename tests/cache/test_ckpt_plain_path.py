@@ -60,8 +60,8 @@ def test_plain_init_arms_cold_batch():
     stash = b.prompt_cache[0]._kq_apc_retire
     assert stash["mode"] == "ckpt" and stash["manager"] is man
     assert stash["snap_ok"] and stash["gen"] == []
-    # Ring parameters: chunk-grid anchor, no rotating layers -> align 1.
-    assert stash["snap_grid"] == 16 and stash["snap_align"] == 1
+    # Ring parameters: chunk-grid anchor.
+    assert stash["snap_grid"] == 16
     # Cold: no trim happened.
     assert b._processed_prompt_columns == 0
     assert b._input_ids.shape[1] == len(ids)

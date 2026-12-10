@@ -26,8 +26,13 @@ GREEDY_TIE_TOL = 1e-2
 
 
 @pytest.fixture(autouse=True)
-def _on_cpu():
+def _on_cpu(monkeypatch):
     # Exact fp32, as test_hy_v4_flash_model.py.
+    # The rounds run on the engine's stream, which a module imported
+    # first may have made on the GPU.
+    import gmlx.spec.speculative as spec
+
+    monkeypatch.setattr(spec, "generation_stream", mx.cpu)
     prev = mx.default_device()
     mx.set_default_device(mx.cpu)
     yield
@@ -92,6 +97,34 @@ def test_a_rejected_draft_leaves_the_caches_of_the_accepted_prefix(
     slot_a = lm.model._history_slot(cache_a)
     slot_b = lm.model._history_slot(cache_b)
     assert mx.array_equal(slot_a[0], slot_b[0]).item()
+
+
+def test_a_rollback_leaves_no_value_slot_write_to_grow_unevaluated():
+    # A ring's rollback restores its value slot from before the verify,
+    # which holds the last rollback's write, and replays the kept rows into
+    # it. Nothing reads a value slot, so evaluating only each round's
+    # verify, as a round does, must leave no write behind the ring slots
+    # to chain from round to round until the next full eval.
+    from gmlx.cache.kv_cache import RotatingKVCache
+    from test_hy_v4_flash_model import _pending_nodes
+
+    lm = _lm()
+    vocab = lm.args.vocab_size
+    mx.random.seed(2)
+    cache = lm.make_cache()
+    lm(mx.random.randint(0, vocab, (1, 12)), cache=cache)
+    mx.eval([c.state for c in cache])
+    rings = [leaf for e in cache for leaf in getattr(e, "caches", None) or (e,)
+             if isinstance(leaf, RotatingKVCache)]
+    assert rings
+    pending = []
+    for _ in range(6):
+        hidden, _, sink = lm.speculative_verify_hidden(
+            mx.random.randint(0, vocab, (1, MTP_UNDO_WIDTH)), cache)
+        mx.eval(hidden)
+        lm.rollback_speculative_cache(cache, sink, 0, MTP_UNDO_WIDTH)
+        pending.append(_pending_nodes([r.values for r in rings]))
+    assert set(pending) == {0}
 
 
 def test_a_rollback_without_its_undo_log_fails():

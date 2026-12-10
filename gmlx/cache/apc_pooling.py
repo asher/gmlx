@@ -57,6 +57,8 @@ def install_pooling_apc_support() -> None:
             f"surface lacks a name it claims ({e}); see "
             "gmlx.upstream.claims") from e
 
+    import mlx.core as mx
+
     from gmlx.models.deepseek_v4.cache import DS4BatchPoolingCache, DS4PoolingCache
 
     # The prefix-cache plan (APCCoordinator) marks a stack restorable only
@@ -81,7 +83,7 @@ def install_pooling_apc_support() -> None:
                 min_capacity_tokens=min_capacity_tokens,
                 eval_targets=eval_targets,
             )
-        out = DS4PoolingCache(c.ratio)
+        out = DS4PoolingCache(c.ratio, lookback=c.lookback)
         out.quantizable = c.quantizable
         out._qbits = c._qbits
         out._qgroup = c._qgroup
@@ -92,7 +94,13 @@ def install_pooling_apc_support() -> None:
             # satisfies accumulate_windows' invariants as-is.
             out.buf_kv = _copy(c.buf_kv)
             out.buf_gate = _copy(c.buf_gate)
-            out.remainder = c.remainder
+            remainder = c.remainder
+            if (isinstance(remainder, mx.array) and not remainder.ndim
+                    and mx.issubdtype(remainder.dtype, mx.integer)):
+                # Read here, on the enqueueing thread: the disk writer
+                # cannot evaluate an array made on another thread.
+                remainder = int(remainder)
+            out.remainder = remainder
             eval_targets.extend([out.buf_kv, out.buf_gate])
         if c._plen > 0:
             if isinstance(c._pbuf, tuple):
@@ -128,9 +136,18 @@ def install_pooling_apc_support() -> None:
                             "shape": list(a.shape),
                         })
             return ok
+        remainder = c.remainder
+        if remainder is None or (isinstance(remainder, mx.array) and (
+                remainder.ndim
+                or not mx.issubdtype(remainder.dtype, mx.integer))):
+            # The open group's row count, a host or 0-d integer; a cache
+            # without one holds no state a shard can restore.
+            return False
+        remainder = int(remainder)
         metadata[f"{prefix}_kind"] = "kq_pooling"
         metadata[f"{prefix}_ratio"] = str(int(c.ratio))
-        metadata[f"{prefix}_remainder"] = str(int(c.remainder))
+        metadata[f"{prefix}_lookback"] = "1" if c.lookback else "0"
+        metadata[f"{prefix}_remainder"] = str(remainder)
         metadata[f"{prefix}_plen"] = str(int(c._plen))
         metadata[f"{prefix}_qbits"] = str(int(c._qbits or 0))
         metadata[f"{prefix}_qgroup"] = str(int(c._qgroup))
@@ -138,9 +155,9 @@ def install_pooling_apc_support() -> None:
         metadata[f"{prefix}_fp4"] = (
             str(c._fp4_dtype).split(".")[-1] if c._fp4 else ""
         )
-        if c.buf_kv is not None and c.remainder > 0:
-            arrays[f"{prefix}_rk"] = c.buf_kv[:, : c.remainder]
-            arrays[f"{prefix}_rg"] = c.buf_gate[:, : c.remainder]
+        if c.buf_kv is not None and remainder > 0:
+            arrays[f"{prefix}_rk"] = c.buf_kv[:, :remainder]
+            arrays[f"{prefix}_rg"] = c.buf_gate[:, :remainder]
         if c._plen > 0:
             if isinstance(c._pbuf, tuple):
                 for name, b in zip(("pq", "ps", "pb"), c._pbuf):
@@ -196,7 +213,13 @@ def install_pooling_apc_support() -> None:
             qgroup = int(metadata.get(f"{prefix}_qgroup", "64"))
         except (KeyError, TypeError, ValueError):
             return None
-        out = DS4PoolingCache(ratio)
+        # Lookback holds only at ratio 4. A ratio-4 shard written before
+        # the flag does not say which form its pool took (the disjoint
+        # pools of hy_v4_flash and glm5_next take none), so it is a miss.
+        lookback = metadata.get(f"{prefix}_lookback")
+        if lookback is None and ratio == 4:
+            return None
+        out = DS4PoolingCache(ratio, lookback=lookback == "1")
         out.quantizable = metadata.get(f"{prefix}_quantizable", "1") != "0"
         fp4 = metadata.get(f"{prefix}_fp4", "")
         if qbits:
@@ -543,57 +566,22 @@ def install_pooled_prefill_batch_gate() -> None:
     BatchGenerator.__init__ = link(_gated_init, _orig_init)
 
 
-def decodes_one_row(model) -> bool:
-    """True if a module along ``model``'s wrapper chain sets
-    ``decodes_one_row``: its attention takes one row's positions."""
-    from gmlx.stream.installs import wrapper_chain
-
-    return any(getattr(m, "decodes_one_row", False) is True
-               for m in wrapper_chain(model))
-
-
-def install_one_row_decode_gate() -> None:
-    """Admit a request on a model that decodes one row at a time only when
-    no other request decodes.
-
-    A batched step on such a model (Hy4-flash) fails every request in
-    flight, so a second request waits for the first instead, with or
-    without a drafter. Idempotent.
-    """
-    from gmlx._vendor.mlx_vlm.generate.ar import BatchGenerator
-
-    if wrapped_with(BatchGenerator.__init__, "_kq_one_row_decode"):
-        return
-
-    _orig_init = BatchGenerator.__init__
-
-    def _one_row_init(self, model, processor, **kwargs):
-        _orig_init(self, model, processor, **kwargs)
-        if decodes_one_row(model):
-            self.completion_batch_size = 1
-            self.prefill_batch_size = 1
-            self._kq_short_group_width = 1
-
-    _one_row_init.__dict__["_kq_one_row_decode"] = True
-    BatchGenerator.__init__ = link(_one_row_init, _orig_init)
-
-
 def _is_batched_cache(c) -> bool:
     """True if ``c`` already holds batch rows.
 
     Batch caches carry ``left_padding``; their scalar counterparts do not.
-    A CacheList carries nothing of its own, so ask its members. Another
-    Mac's layers join on that Mac, whose extend takes a single row as
-    well, so they pass unmerged, as stock's test passes them.
+    A CacheList carries nothing of its own, so ask its members. An
+    ArraysCache carries ``left_padding`` in either form, so it answers only
+    for a list of nothing else. Another Mac's layers join on that Mac,
+    whose extend takes a single row as well, so they pass unmerged, as
+    stock's test passes them.
     """
     subs = getattr(c, "caches", None)
     if subs is not None:
-        from gmlx.cache.kv_cache import ArraysCache
+        from .kv_cache import ArraysCache
 
-        # An ArraysCache has left_padding as one row as well, so it says
-        # nothing; the list is batched when its other members are.
-        subs = [s for s in subs if not isinstance(s, ArraysCache)] or subs
-        return any(_is_batched_cache(s) for s in subs)
+        keyed = [s for s in subs if not isinstance(s, ArraysCache)]
+        return any(_is_batched_cache(s) for s in keyed or subs)
     if getattr(c, "cluster_remote", False):
         return True
     return hasattr(c, "left_padding")

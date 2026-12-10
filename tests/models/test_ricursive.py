@@ -374,3 +374,65 @@ def test_synth_config_builds_this_model():
     assert attn.gate_proj.weight.shape == (8 * 16, 64)
     assert attn.vres_lambda.shape == (1,)
     assert [ly.mlp.swiglu_limit for ly in model.layers] == [20.0] * 5
+
+
+@pytest.mark.skipif(mx.default_device() != mx.gpu,
+                    reason="kq's GQA decode is Metal-only")
+@pytest.mark.parametrize("path", ["merge", "serve", "filter"])
+def test_a_one_row_batch_decodes_as_the_request_alone(monkeypatch, path):
+    # The serve decodes one request as a one-row batch. Its rotating cache
+    # handed the sliding layers an all-true mask array, which sent them,
+    # once the window held 1024 keys (Ripple's 80/8 at head_dim 128), from
+    # kq's GQA decode to stock SDPA, while the request alone takes kq's
+    # kernel. A decode step over unpadded rows now takes no mask.
+    import mlx_kquant as kq
+
+    from helpers import production_dtypes
+
+    from gmlx._vendor.mlx_vlm.generate import ar
+    from gmlx.upstream import attn_hd512
+
+    if not (attn_hd512._HAS_GQA_DECODE and attn_hd512.install_hd512_sdpa()):
+        pytest.skip("this kquant build has no GQA decode kernel")
+    if not attn_hd512._gqa_wide_ok(mx.bfloat16, 128, 10):
+        pytest.skip("this GPU runs no GQA decode at a group of 10")
+    monkeypatch.setattr(attn_hd512, "_GQA_MIN_KV_128", 16)
+    calls = []
+    real = kq.sdpa_decode_gqa
+
+    def spy(*a, **kw):
+        calls.append(a[1].shape[0])
+        return real(*a, **kw)
+
+    monkeypatch.setattr(kq, "sdpa_decode_gqa", spy)
+    args = _tiny_args(num_attention_heads=20, num_key_value_heads=2,
+                      head_dim=128, sliding_window=24)
+    model = production_dtypes(_randomize(Model(args), seed=5))
+    rng = np.random.default_rng(6)
+    prompt = mx.array([rng.integers(1, args.vocab_size, 30).tolist()])
+    solo = model.make_cache()
+    model(prompt, cache=solo)
+    if path == "merge":
+        batch = model.make_cache()
+        model(prompt, cache=batch)
+        batch = [c.merge([c]) for c in batch]
+    elif path == "filter":
+        # A request left alone once the longer one it was batched with
+        # finishes.
+        longer = mx.array([rng.integers(1, args.vocab_size, 40).tolist()])
+        mine, other = model.make_cache(), model.make_cache()
+        model(prompt, cache=mine)
+        model(longer, cache=other)
+        batch = [a.merge([a, b]) for a, b in zip(mine, other)]
+        for c in batch:
+            c.filter(mx.array([0]))
+    else:
+        batch = ar._make_cache(model, [0])
+        model(prompt, cache=batch)
+    for t in rng.integers(1, args.vocab_size, 6).tolist():
+        calls.clear()
+        alone = model(mx.array([[t]]), cache=solo)
+        batched = model(mx.array([[t]]), cache=batch)
+        mx.eval(alone, batched)
+        assert calls == [1] * (2 * args.num_hidden_layers)
+        np.testing.assert_array_equal(_np(batched), _np(alone))

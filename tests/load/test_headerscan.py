@@ -401,3 +401,22 @@ def test_a_whole_tokenizer_is_read_with_the_memory_free_ample_or_short(tmp_path,
     kv = scan_gguf(p, include_tensors=False, array_limit=1 << 62).kv
     assert (len(kv["tokenizer.ggml.tokens"]), len(kv["tokenizer.ggml.merges"])) == (tokens, merges)
     assert kv["tokenizer.ggml.merges"][-1] == f"tok{merges - 1} tok{merges}"
+
+
+def test_a_scan_to_a_key_parses_nothing_past_it(tmp_path):
+    """A scan that stops at the arch, which a GGUF writes first, reads
+    nothing after it: a header cut off just past the arch still gives it,
+    where a whole scan of that header fails."""
+    import struct
+
+    p = _mint(tmp_path / "m.gguf", big_arrays=True)
+    arch = "general.architecture"
+    assert scan_gguf(p, kv_until=arch).kv == {arch: "llama"}
+    cut = tmp_path / "cut.gguf"
+    data = open(p, "rb").read()
+    cut.write_bytes(data[:data.index(b"llama") + len(b"llama")])
+    got = scan_gguf(str(cut), include_tensors=False, array_limit=0,
+                    kv_until=arch)
+    assert got.kv == {arch: "llama"} and got.tensors == []
+    with pytest.raises((ValueError, struct.error)):
+        scan_gguf(str(cut), include_tensors=False, array_limit=0)

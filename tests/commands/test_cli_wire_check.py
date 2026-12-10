@@ -33,6 +33,7 @@ def _fresh_table_latch(monkeypatch):
 
     monkeypatch.setattr(ts, "_FOR_MEMORY", set())
     monkeypatch.setattr(ts, "_GUARDED", {})
+    monkeypatch.setattr(ts, "_HOLD_ALLOWED", set())
     # A short check settles on scripted counters without a wait.
     monkeypatch.setattr(cap, "_SETTLE_STEP_S", 0)
 
@@ -98,6 +99,26 @@ def test_a_moe_that_does_not_fit_streams_its_experts(header, capsys):
         f"quit another model or close other apps. {budget.OVERCOMMIT_LEVER}")
     assert budget.wire_room_depth() == 4096
     assert not ts.resident_wire_guarded(path)
+
+
+def test_a_run_holds_its_tables_only_after_a_check_that_passed(header):
+    """A load holds a table as its bytes only when the check before it
+    judged the live memory and passed (``table_stream.allow_table_hold``).
+    A check that streams the experts, and a stream placement that runs
+    none, clear what an earlier load of the path latched."""
+    path = header(82.5e9, experts=77.0e9, budget_bytes=int(108.2e9),
+                  room=8.1 * GiB)
+    box = host_box.mac(128)[0]
+    _box(box, unwired=105 * GiB)
+    cli.preload_wire_check(_args(path), depth=4096)
+    assert ts.table_hold_allowed(path)
+    _box(box, unwired=85 * GiB)
+    args = _args(path)
+    cli.preload_wire_check(args, depth=4096)
+    assert args.stream_experts and not ts.table_hold_allowed(path)
+    ts.allow_table_hold(path)
+    cli.preload_wire_check(_args(path, stream_experts=True), depth=4096)
+    assert not ts.table_hold_allowed(path)
 
 
 def test_a_run_started_as_the_last_one_exits_keeps_its_experts(
@@ -201,6 +222,53 @@ def test_a_run_whose_tables_must_go_to_the_file_settles_too(
     cli.preload_wire_check(args, depth=4096)
     assert not args.stream_experts
     assert ts.tables_for_memory(path)
+
+
+def test_a_run_short_of_its_held_table_waits_no_settle_for_it(
+        header, monkeypatch):
+    # Qwen4's 62 GB set, 22 GB of it the per-layer table its arch holds
+    # when the whole fits, with the memory not wired short of the whole
+    # and not of the rest. Main reads the table from the file, so its
+    # check fits at once: this one reads it from the file at once too,
+    # without the wait for memory still being freed.
+    import gmlx.serve.capacity as cap
+
+    path = header(62e9, experts=40e9, tables=22e9, budget_bytes=int(100e9),
+                  room=4 * GiB)
+    monkeypatch.setattr(cap, "gathered_hold_bytes", lambda p, *a, **k: 22e9)
+    monkeypatch.setattr(cap, "table_pages_cached", lambda p: True)
+    _box(host_box.mac(128)[0], unwired=60e9)
+    settles: list = []
+    monkeypatch.setattr(cap, "_settle_unwired",
+                        lambda sample, free, need: settles.append(need)
+                        or free)
+    args = _args(path)
+    cli.preload_wire_check(args, depth=4096)
+    assert settles == [] and not args.stream_experts
+    assert ts.tables_for_memory(path) and not ts.table_hold_allowed(path)
+
+
+@pytest.mark.parametrize("cached", [True, False])
+def test_a_run_holds_its_per_layer_table_only_from_the_page_cache(
+        header, monkeypatch, capsys, cached):
+    # The same set with the memory to hold it whole: the table is held
+    # when the page cache holds it. From the disk, the hold would read
+    # 22 GB before the first token; the run reads it from the file as
+    # main does, and says so.
+    import gmlx.serve.capacity as cap
+
+    path = header(62e9, experts=40e9, tables=22e9, budget_bytes=int(100e9),
+                  room=4 * GiB)
+    monkeypatch.setattr(cap, "gathered_hold_bytes", lambda p, *a, **k: 22e9)
+    monkeypatch.setattr(cap, "table_pages_cached", lambda p: cached)
+    monkeypatch.setattr(cap, "table_label", lambda p: "per-layer table")
+    _box(host_box.mac(128)[0], unwired=110e9)
+    args = _args(path)
+    cli.preload_wire_check(args, depth=4096)
+    assert not args.stream_experts and not ts.tables_for_memory(path)
+    assert ts.table_hold_allowed(path) is cached
+    said = "per-layer table of 22.0 GB offloaded to disk"
+    assert (said in capsys.readouterr().err) is not cached
 
 
 @pytest.mark.parametrize("drafter", [0, 4e9])
@@ -644,6 +712,67 @@ def test_a_head_a_flag_asks_for_streams_the_experts_beside_it(
     assert cli.resolve_speculative(args, glm_head)[0] is True
 
 
+def _dfly2_file(tmp_path):
+    """A Hy4 DFly2 drafter of 1 MiB whose bind builds a q4_0 copy of the
+    target's 120832 x 6144 float head (0.42 GB)."""
+    import json
+
+    import gguf
+    import numpy as np
+
+    path = tmp_path / "Hy4-DFly2-Q4_K-Mixed.gguf"
+    w = gguf.GGUFWriter(str(path), "hy_v4_dfly2")
+    w.add_uint32("hy_v4_dfly2.embedding_length", 6144)
+    w.add_string("hy_v4_dfly2.hf_config", json.dumps({"vocab_size": 120832}))
+    w.add_tensor("model.dfly_layers.0.input_layernorm.weight",
+                 np.zeros(1 << 18, np.float32))
+    w.write_header_to_file()
+    w.write_kv_data_to_file()
+    w.write_tensors_to_file()
+    w.close()
+    return str(path)
+
+
+@pytest.mark.parametrize("asked", [False, True])
+@pytest.mark.parametrize("unwired,held", [(120 * GiB, True), (74.2e9, False)])
+def test_a_hy4_dfly2_pair_past_the_budget_stays_in_memory_when_ram_holds_it(
+        header, tmp_path, monkeypatch, capsys, asked, unwired, held):
+    # A 128 GB Mac with a 70.3 GB stream budget and a 4 GB kernel floor.
+    # Hy4 holds its experts alone; the drafter and its head copy put the
+    # pair 0.1 GB past the budget. With 116 GB free the pair stays in
+    # memory, found in the folder or named. With 70.2 GB free past the
+    # floor only Hy4 fits: the folder's drafter is left out, and a named
+    # one streams the experts and says it tipped them.
+    drafter = _dfly2_file(tmp_path)
+    monkeypatch.setattr(cli, "_has_native_mtp_head", lambda p: False)
+    # The companion the load finds, which the wire check prices
+    # (discovery.speculative_drafter_bytes) and the auto path takes.
+    monkeypatch.setattr("gmlx.load.discovery.companion_drafter",
+                        lambda model_type, p: drafter)
+    monkeypatch.delenv("GMLX_DRAFT_HEAD", raising=False)
+    path = header(70e9, experts=60e9, budget_bytes=70.3e9, room=0)
+    _box(host_box.mac(128)[0], unwired=unwired)
+    args = _args(path, draft_gguf=drafter if asked else None)
+    cli.preload_wire_check(args, depth=None)
+    err = capsys.readouterr().err
+    assert args.stream_experts is (asked and not held)
+    assert args.draft_gguf == (drafter if asked else None)
+    assert cli.resolve_speculative(args, path)[0] is (asked or held)
+    if held:                                 # 70.4 <= 116.0
+        assert err == ""
+    elif not asked:                          # 70.0 <= 70.2 < 70.4
+        assert err == (
+            "[mtp] auto MTP is off: the experts stay in memory, and the 0.4 "
+            "GB MTP drafter does not fit beside them. --speculative streams "
+            "the experts to keep it.\n")
+    else:
+        assert err.startswith(
+            f"[stream] {budget.STREAM_OVER_BUDGET}: holding them takes 70.4 "
+            "GB, past the 70.3 GB budget. The 0.4 GB MTP drafter asked for "
+            "tips them over, and without it they stay in memory. "
+            "GMLX_OVERCOMMIT=1")
+
+
 @pytest.mark.parametrize("image", ["", "cat.png"])
 def test_a_vlm_run_counts_the_head_only_for_a_text_only_run(glm_head,
                                                              tmp_path, image):
@@ -682,7 +811,8 @@ def test_a_table_gathered_per_layer_that_brings_the_model_under_is_not_wired(
     # chunks, which GMLX_OVERCOMMIT=1 still stops. The minted headers are
     # small, so the exemption is off. ``whole``: the whole file under the
     # budget, where the memory free now is short of it with its table: the
-    # table reads from the file all the same, and the load prices it so.
+    # arch's rule would hold the table, but it reads from the file all the
+    # same, and the load prices it so.
     import gmlx.device as device
     import gmlx.load.discovery as discovery
     import gmlx.serve.capacity as cap
@@ -703,7 +833,8 @@ def test_a_table_gathered_per_layer_that_brings_the_model_under_is_not_wired(
         text = discovery.text_tensor_bytes(path)
         monkeypatch.setattr(discovery, "_stream_budget_bytes", lambda: text)
         monkeypatch.setattr(device, "stream_budget_bytes", lambda: text)
-        assert cap.deferred_table_bytes(path) == table
+        assert cap.deferred_table_bytes(path) == 0
+        assert cap.gathered_hold_bytes(path) == table
         _box(host_box.mac(128)[0], unwired=budget.kernel_floor_bytes() + text - table // 2)
     args = _args(path, no_speculative=True)
     cli.preload_wire_check(args, depth=None)

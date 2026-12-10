@@ -31,3 +31,8 @@ venv/
 
 # scripts/stress_tests.py writes its reports here by default
 /stress-out/
+
+# Personal agent settings (shared ones may be committed)
+.claude/settings.local.json
+CLAUDE.local.md
+AGENTS.override.md

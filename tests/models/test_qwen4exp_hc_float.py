@@ -3,6 +3,7 @@ kernels at decode width. They must agree with the eager op chain to within
 its own rounding, in its dtypes."""
 from __future__ import annotations
 
+import functools
 import os
 
 import mlx.core as mx
@@ -112,3 +113,130 @@ def test_env_switch_turns_the_route_off(monkeypatch):
     assert not m._hcfl_ok(mx.bfloat16)
     mixed, _ = m(mx.random.normal((1, 1, 4, 128)).astype(mx.bfloat16))
     assert mixed.shape == (1, 1, 128)
+
+
+def _spy_one_op(monkeypatch):
+    real, shapes = q4._kq_hc_mix(), []
+
+    @functools.wraps(real)
+    def mix(h, *args, **kwargs):
+        shapes.append(h.shape)
+        return real(h, *args, **kwargs)
+
+    monkeypatch.setattr(q4, "_kq_hc_mix", lambda: mix)
+    return shapes
+
+
+@pytest.mark.parametrize("rows", [8, 9, 16])
+def test_a_decode_batch_takes_the_one_op_mixer_up_to_16_rows(monkeypatch, rows):
+    """Each row of the batch gets what it gets alone."""
+    m = _mixer(128, 32, mx.bfloat16, mx.float32)
+    if q4._kq_hc_mix() is None or m._hcmix_types(mx.bfloat16) is None:
+        pytest.skip("needs the kq one-op mixer for float weights")
+    shapes = _spy_one_op(monkeypatch)
+    h = mx.random.normal((rows, 1, 4, 128)).astype(mx.bfloat16)
+    mixed, inj = m(h)
+    assert shapes == [h.shape]
+    for r in (0, rows - 1):
+        one_mixed, one_inj = m(h[r:r + 1])
+        assert mx.array_equal(one_mixed[0], mixed[r]).item()
+        assert mx.array_equal(one_inj[0], inj[r]).item()
+
+
+def _q8_mixer(D, LR, seed=0):
+    """The mixer of a quantized file: q8_0 down and up, float32 inject,
+    bf16 norm gain."""
+    import mlx_kquant as kq
+    from mlx_kquant.nn import KQuantLinear
+
+    mx.random.seed(seed)
+    m = q4.HyperConnection(D, 4, LR, 1e-6)
+    K = 4 * D
+    m.norm.weight = (1.0 + 0.1 * mx.random.normal((K,))).astype(mx.bfloat16)
+    for name, (o, i), scale in (("down", (LR, K), 0.02), ("up", (K, LR), 0.05)):
+        lin = KQuantLinear(i, o, bias=False, codec="q8_0")
+        lin.weight = kq.quantize(scale * mx.random.normal((o, i)), "q8_0")[0]
+        setattr(m, name, lin)
+    m.inject.weight = 0.02 * mx.random.normal((4, K))
+    m.eval()
+    mx.eval(m.parameters())
+    return m
+
+
+@pytest.mark.parametrize("rows", [9, 16])
+@pytest.mark.parametrize("shape", [(128, 32), (128, 64), (2048, 320)])
+def test_a_quantized_decode_batch_agrees_with_the_three_ops(monkeypatch, rows,
+                                                            shape):
+    """Float32 streams over q8_0 weights, as a quantized file decodes: the
+    one op at 9 to 16 rows against the norm, front and epilogue ops a row
+    at a time. A rank that 64 divides (320 in the model) takes another
+    epilogue kernel in the batch than a row alone. The mixed row is kept
+    float32 here; its narrowing has its own test."""
+    monkeypatch.setenv("GMLX_Q4_HC_MIX_NARROW", "0")
+    m = _q8_mixer(*shape)
+    if q4._kq_hc_mix() is None or m._hcmix_types(mx.float32) is None:
+        pytest.skip("needs the kq one-op mixer")
+    assert m._hclr_ok(mx.float32)
+    shapes = _spy_one_op(monkeypatch)
+    h = mx.random.normal((rows, 1, 4, shape[0]))
+    mixed, inj = m(h)
+    mx.eval(mixed, inj)
+    assert shapes == [h.shape]
+    norm, front, epi = q4._kq_hc()
+    for r in range(rows):
+        xn = norm(h[r:r + 1], m.norm.weight, m.norm.eps)
+        lo, want_inj = front(xn, m.down.weight, m.inject.weight,
+                             m.norm.weight.dtype)
+        want = epi(lo, m.up.weight, xn)
+        assert mixed[r].dtype == want.dtype and inj[r].dtype == want_inj.dtype
+        for got, ref in ((mixed[r], want[0]), (inj[r], want_inj[0])):
+            g = np.array(got.astype(mx.float32))
+            w = np.array(ref.astype(mx.float32))
+            assert np.abs(g - w).max() <= 1e-5 * np.abs(w).max()
+
+
+def _read_by_casts(m):
+    """Mark a mixer outside a layer as one whose readers all cast a
+    float32 row to bfloat16."""
+    m.__dict__["_hcmix_readers"] = (q4._VERIFY_EPOCH, True)
+    return m
+
+
+@pytest.mark.parametrize("rows", [1, 4, 16])
+def test_a_mixer_narrows_the_mixed_row_of_float32_streams(monkeypatch, rows):
+    """Where every reader casts: the row is the float32 row narrowed, and
+    the inject scale is the same. GMLX_Q4_HC_MIX_NARROW=0 keeps the float32
+    row, and so do a mixer outside a prepared layer and a float16 norm
+    gain."""
+    m = _read_by_casts(_q8_mixer(128, 64))
+    if (q4._kq_hc_mix() is None or m._hcmix_types(mx.float32) is None
+            or not q4._hc_mix_narrow()):
+        pytest.skip("needs the kq one-op mixer with mixed_dtype")
+    h = mx.random.normal((rows, 1, 4, 128))
+    mixed, inj = m(h)
+    assert mixed.dtype == mx.bfloat16 and inj.dtype == mx.float32
+    monkeypatch.setenv("GMLX_Q4_HC_MIX_NARROW", "0")
+    wide, wide_inj = m(h)
+    assert wide.dtype == mx.float32
+    assert mx.array_equal(mixed, wide.astype(mx.bfloat16)).item()
+    assert mx.array_equal(inj, wide_inj).item()
+    monkeypatch.delenv("GMLX_Q4_HC_MIX_NARROW")
+    # bf16 streams (a prefill) keep their dtype either way
+    assert m(h.astype(mx.bfloat16))[0].dtype == mx.bfloat16
+    assert _q8_mixer(128, 64)(h)[0].dtype == mx.float32
+    # The readers cast a float32 row to bfloat16, never float16.
+    g = _read_by_casts(_q8_mixer(128, 64))
+    g.norm.weight = g.norm.weight.astype(mx.float16)
+    assert g._hcmix_types(mx.float32) is not None
+    assert g(h)[0].dtype == mx.float32
+
+
+@pytest.mark.parametrize("shape", [(17, 1), (1, 9), (2, 5)])
+def test_wider_batches_and_verify_blocks_keep_their_path(monkeypatch, shape):
+    m = _mixer(128, 32, mx.bfloat16, mx.float32)
+    if q4._kq_hc_mix() is None or m._hcmix_types(mx.bfloat16) is None:
+        pytest.skip("needs the kq one-op mixer for float weights")
+    shapes = _spy_one_op(monkeypatch)
+    mixed, _ = m(mx.random.normal((*shape, 4, 128)).astype(mx.bfloat16))
+    mx.eval(mixed)
+    assert not shapes and mixed.shape == (*shape, 128)

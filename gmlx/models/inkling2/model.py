@@ -69,6 +69,10 @@ _BIAS_ELEMENTS = 1 << 25
 # no gather index, so it holds more elements in fewer bytes.
 _BANDED_ELEMENTS = 1 << 26
 
+# A depth mix that feeds a norm runs as one kernel with it (row_kernels.
+# mix_norm, same bits). GMLX_INKLING2_MIX_NORM=0 runs the two kernels.
+_MIX_NORM = env_bool("GMLX_INKLING2_MIX_NORM", True)
+
 # The epsilon of the unweighted norms in the depth mix and the controllers.
 _MIX_EPS = 1e-6
 
@@ -276,6 +280,22 @@ def _depth_mix(blocks: tuple, cur: mx.array, query: mx.array) -> mx.array:
     scores = (q @ mx.swapaxes(states, -1, -2)) * (
         states.shape[-1] ** -0.5)                      # [B, L, nq, n]
     return mx.softmax(scores, axis=-1) @ states        # [B, L, nq, D]
+
+
+def _mix_norms(blocks: List[mx.array], cur: mx.array, query: mx.array,
+               norms: tuple, dtype) -> Optional[List[mx.array]]:
+    """``norms[j](mix_rows(blocks, cur, query, dtype)[j])`` for each query
+    row j in one dispatch, with the bits of the two kernels; None where the
+    fused kernel does not apply (then the caller runs mix and norms)."""
+    if not _MIX_NORM:
+        return None
+    weights = [n.weight for n in norms]
+    eps = {float(n.eps) for n in norms}
+    if (len(eps) != 1 or dtype != cur.dtype
+            or not row_kernels.mix_norm_eligible(blocks, cur, query, weights)):
+        return None
+    return row_kernels.mix_norm(blocks, cur, query, weights, _MIX_EPS,
+                                eps.pop(), dtype, _depth_mix)
 
 
 def push_block(blocks: List[mx.array], state: mx.array) -> None:
@@ -769,7 +789,15 @@ class Layer(nn.Module):
         attn = self.self_attn
         B, L, D = h.shape
 
-        if hasattr(self, "attn_res_query"):
+        norms = ((self.input_layernorm,) if self.is_sliding else
+                 (self.q_inp_norm, self.k_inp_norm, self.v_inp_norm))
+        fused = (None if messages is not None
+                 or not hasattr(self, "attn_res_query")
+                 else _mix_norms(blocks, h, self.attn_res_query, norms,
+                                 h.dtype))
+        if fused is not None:
+            inputs = fused * 3 if self.is_sliding else fused
+        elif hasattr(self, "attn_res_query"):
             mixed = mix_rows(blocks, h, self.attn_res_query, h.dtype)
             if self.is_sliding:
                 inputs = [mixed[0]] * 3
@@ -783,7 +811,9 @@ class Layer(nn.Module):
             inputs = [c(x, messages[j]) for j, (c, x) in
                       enumerate(zip(ctrl, inputs))]
 
-        if self.is_sliding:
+        if fused is not None:
+            pass
+        elif self.is_sliding:
             if messages is not None:
                 inputs = [self.input_layernorm(x) for x in inputs]
             else:
@@ -856,10 +886,16 @@ class Layer(nn.Module):
             push_block(blocks, inp_sa)
         ffn_inp = h
 
-        x = mix_rows(blocks, h, self.ffn_res_query, dtype)[0]
-        if messages is not None:
-            x = self.loop.ffn(x, messages[3])
-        x = self.post_attention_layernorm(x)
+        fused = (None if messages is not None else
+                 _mix_norms(blocks, h, self.ffn_res_query,
+                            (self.post_attention_layernorm,), dtype))
+        if fused is not None:
+            x = fused[0]
+        else:
+            x = mix_rows(blocks, h, self.ffn_res_query, dtype)[0]
+            if messages is not None:
+                x = self.loop.ffn(x, messages[3])
+            x = self.post_attention_layernorm(x)
         x = self.mlp(x)
         return self._convolve(x, self.ffn_post_conv, None, conv_cache, 3,
                               pad_mask, conv_sink, ffn_inp)

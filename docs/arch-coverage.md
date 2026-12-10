@@ -50,9 +50,9 @@ family, backend, status and caveat:
 | `graniteswitch` | granite | mlx-lm | loadable | The GGUF has no MTP head, so speculative decoding is not available. |
 | `hunyuan-moe` | hunyuan | mlx-lm | loadable |  |
 | `hy_v3` | hunyuan | mlx-lm | loadable | Early GGUFs whose arch is hy-v3 with a dash are not mapped. Reconvert them. |
-| `hy_v4` | hunyuan | mlx-lm | loadable | No MTP head, so no speculative decoding. `--kv-bits` has no effect; the KV cache stays fp16. STQ1_0 files need mlx-kquant 0.5.15 or later. |
-| `hy_v4_flash` | hunyuan | mlx-lm | loadable | MTP drafts one sequence at a time. The engram table is always read from the file. `--kv-bits` has no effect. Rope run options are refused. |
-| `hyv4` | hunyuan | mlx-lm | loadable | The GGUF has no MTP head, so speculative decoding is not available. `--kv-bits` has no effect, and the KV cache stays fp16. |
+| `hy_v4` | hunyuan | mlx-lm | loadable | Drafts with DFly2 (arch hy_v4_dfly2) beside it or from `--draft-gguf`, one sequence at a time. `--kv-bits` has no effect. STQ1_0 needs mlx-kquant 0.5.15. |
+| `hy_v4_flash` | hunyuan | mlx-lm | loadable | Drafts with MTP or DFly2; batched rows decode without it. Holds its engram table if the model fits its memory budget. Ignores `--kv-bits`; refuses rope options. |
+| `hyv4` | hunyuan | mlx-lm | loadable | Drafts with DFly2 (arch hy_v4_dfly2) beside it or from `--draft-gguf`. `--kv-bits` has no effect, and the KV cache stays fp16. |
 | `inkling2` | inkling | mlx-lm | loadable | The hybrid cache cannot rewind, so after `/retry` or `/undo` chat reads the earlier conversation again with the next message. `--kv-bits` has no effect. |
 | `inkling2_loop` | inkling | mlx-lm | loadable | The hybrid cache cannot rewind, so after `/retry` or `/undo` chat reads the earlier conversation again with the next message. `--kv-bits` has no effect. |
 | `k2-horizon` | k2-horizon | mlx-lm | loadable | The GGUF has no MTP head, so speculative decoding is not available. |
@@ -75,7 +75,7 @@ family, backend, status and caveat:
 | `qwen3next` | qwen | mlx-lm | loadable |  |
 | `qwen3vl` | qwen3 | mlx-lm | loadable |  |
 | `qwen3vlmoe` | qwen3 | mlx-lm | loadable |  |
-| `qwen4exp` | qwen3 | mlx-lm | loadable | Speculative decoding needs a companion MTP GGUF beside the model or in an `MTP` folder, or named with `--draft-gguf`. |
+| `qwen4exp` | qwen3 | mlx-lm | loadable | Qwen3.8-Flash-Next and Qwen4. Drafts from the file's MTP head, else an MTP GGUF beside it, in `MTP`, or `--draft-gguf`. Holds its per-layer table if it fits. |
 | `ricursive` | ripple | mlx-lm | loadable | Speculative decoding needs the DFlash2 drafter GGUF: `gmlx pull ripple-65b` pairs it; otherwise name it with `--draft-gguf`. |
 | `seed_oss` | seed_oss | mlx-lm | loadable |  |
 | `sensenova_loop` | qwen3 | mlx-lm | loadable |  |

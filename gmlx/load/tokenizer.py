@@ -251,6 +251,8 @@ PRE_TOKENIZERS: dict[str, PreTokenizer] = {
     **_group("f2llmv2 kormo megrez grok-2 hunyuan solar-open stablelm2",
              _entry(QWEN2_PATTERN)),
     **_group("qwen35 qwen35moe", _entry(QWEN35_PATTERN, nfc=True)),
+    # llama-vocab.cpp:2585-2590: the qwen35 split over a tiktoken vocab.
+    "qwen4": _entry(QWEN35_PATTERN, ignore_merges=True),
     # llama-vocab.cpp:2481-2496 sets ignore_merges and add_bos.
     **_group("llama-bpe llama3 llama-v3 falcon3 falcon-h1 midm-2.0 "
              "jina-v5-nano lfm2",
@@ -269,9 +271,10 @@ PRE_TOKENIZERS: dict[str, PreTokenizer] = {
              _entry(TEKKEN_PATTERN, ignore_merges=True, add_bos=True)),
     "tekken-num3": _entry(TEKKEN_NUM3_PATTERN, ignore_merges=True,
                           add_bos=True),
-    # llama-vocab.cpp:2665-2675 (inkling2: GPT4O, no BOS).
-    **_group("gpt-4o llama4 kanana2 talkie minimax-m2 inkling2",
+    # llama-vocab.cpp:2677-2693 (inkling2: GPT4O, ignore_merges, no BOS).
+    **_group("gpt-4o llama4 kanana2 talkie minimax-m2",
              _entry(O200K_PATTERN)),
+    "inkling2": _entry(O200K_PATTERN, ignore_merges=True),
     **_group("deepseek-v3 joyai-llm hunyuan-dense hy_v4 hyv4",
              _entry(_DEEPSEEK3_PATTERNS)),
     "kimi-k2": _entry(KIMI_K2_PATTERN),

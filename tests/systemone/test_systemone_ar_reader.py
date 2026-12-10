@@ -405,3 +405,39 @@ def test_a_vlm_processor_encodes_with_its_tokenizer():
     assert tokens.render("hi") == "<user>hi"
     for cls in (TemplateTokens, ChatTokens):
         assert cls(processor).wrapper is processor.tokenizer
+
+
+def test_a_prefix_store_runs_after_the_last_chunk_s_evaluation(monkeypatch):
+    # Each prefix chunk's forward reads a held table. The reader evaluates
+    # the chunk before it yields, so the prefix store after the last one
+    # runs between the worker's passes and its room making may drop the
+    # table.
+    import threading
+    from types import SimpleNamespace
+
+    import gmlx.stream.table_hold as th
+
+    monkeypatch.setattr(th, "_PASSES", threading.local())
+    log: list = []
+    real_eval, real_mark = mx.eval, ar_reader.pass_submitted
+    monkeypatch.setattr(mx, "eval", lambda *a, **k: (log.append("eval"),
+                                                      real_eval(*a, **k))[1])
+    monkeypatch.setattr(ar_reader, "pass_submitted",
+                        lambda: (log.append("mark"), real_mark())[1])
+    reader = object.__new__(LetterReader)
+    reader.path, reader.forwards = "logits", 0
+    reader._full = lambda x, cache: (th.reading(), log.append("read"))
+    reader.make_cache = lambda: [SimpleNamespace(state=mx.array(0.0))]
+
+    class Kept:
+        def lookup(self, ids):
+            return None
+
+        def store(self, ids, cache):
+            log.append(("store", th.between_passes()))
+            return True
+
+    ids = list(range(2 * ar_reader.FORWARD_TOKENS + 1))
+    _cache, reused, stored = run_to_end(ar_reader._prefix(reader, Kept(), ids))
+    assert stored and not reused
+    assert log == ["read", "eval", "mark"] * 3 + [("store", True)], log

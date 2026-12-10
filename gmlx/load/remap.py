@@ -1620,6 +1620,10 @@ ARCH_PRIORITY_OVERRIDES: dict[str, list[tuple[re.Pattern, str | None, str]]] = {
         # (the depthwise conv weight is [K, C] on the wire like ssm_conv1d);
         # QSA indexer (index_qk_proj split at conversion); MoE targets as
         # QWEN35MOE. The shared qwen35 tensors ride the canonical map.
+        # The in-file MTP head's stream mixer loads with the drafter
+        # (QWEN4EXP_NEXTN_MAP), never the trunk.
+        (re.compile(r"^blk\.(\d+)\.nextn\.hc_head_(?:norm|down|up)\.weight$"),
+         None, "passthrough"),
         (re.compile(r"^blk\.(\d+)\.hc_attn_norm\.weight$"),
          "model.layers.{bid}.hc_attn.norm.weight", "passthrough"),
         (re.compile(r"^blk\.(\d+)\.hc_attn_down\.weight$"),

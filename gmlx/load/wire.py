@@ -261,9 +261,10 @@ def _deferred_table_names(shards: list[str], arch: str | None,
                           extra_skip=()) -> list[str]:
     """Wire names of the streamable tables the load reads from the file:
     too large for one array, or read there to bring the load under the
-    stream budget. A load that skips ``extra_skip`` prices what it
-    holds."""
-    from gmlx.stream.table_pread import deferred_tables
+    stream budget; and of those it holds as their bytes, which it reads
+    itself (``table_pread.load_table_sources``). A load that skips
+    ``extra_skip`` prices what it holds."""
+    from gmlx.stream.table_pread import load_table_sources
 
     if arch is None:
         from .headerscan import scan_gguf
@@ -272,7 +273,7 @@ def _deferred_table_names(shards: list[str], arch: str | None,
         ).kv.get("general.architecture")
     skipped = frozenset(extra_skip)
     holds = (lambda name: name not in skipped) if skipped else None
-    return sorted(deferred_tables(shards, arch, holds=holds))
+    return sorted(load_table_sources(shards, arch, holds=holds))
 
 
 # Tensor-name remap + layout transforms

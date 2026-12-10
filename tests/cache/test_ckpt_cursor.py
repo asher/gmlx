@@ -149,6 +149,9 @@ def test_grid_follows_the_profile_step_the_loop_runs(monkeypatch):
 
 # -- Stage 5: replay boundary at N-1 --
 
+from gmlx.cache.snapshot import ckpt_full_store_redundant  # noqa: E402
+
+
 def _arm_meta(n, tags, restored=0, guard=None, step=2048):
     batch = SimpleNamespace(
         prefill_step_size=step,
@@ -169,12 +172,16 @@ def test_replay_boundary_short_prompt_arr():
 
 
 def test_replay_boundary_arr_floor(monkeypatch):
-    # Below GMLX_APC_CKPT_REPLAY_MIN a GDN clone costs the same >100 MB
-    # as a deep one; the boundary is not armed.
-    assert _arm_meta(500, ("kv", "arr"))["ckpt_boundaries"] == []
-    monkeypatch.setenv("GMLX_APC_CKPT_REPLAY_MIN", "100")
+    # A recurrent layout arms the replay from GMLX_APC_CKPT_REPLAY_MIN
+    # tokens, 32 by default; the store caps how many short ones stay.
+    monkeypatch.delenv("GMLX_APC_CKPT_REPLAY_MIN", raising=False)
+    assert _arm_meta(31, ("kv", "arr"))["ckpt_boundaries"] == []
+    assert _arm_meta(32, ("kv", "arr"))["ckpt_boundaries"] == [
+        (31, "replay")]
     assert _arm_meta(500, ("kv", "arr"))["ckpt_boundaries"] == [
         (499, "replay")]
+    monkeypatch.setenv("GMLX_APC_CKPT_REPLAY_MIN", "1024")
+    assert _arm_meta(500, ("kv", "arr"))["ckpt_boundaries"] == []
 
 
 def test_replay_boundary_rot_window_floor():
@@ -231,6 +238,16 @@ def _stub_p_stable(monkeypatch, p_stable):
                         lambda ids: {"stub": True})
     monkeypatch.setattr(retire_key, "prompt_stable_lcp",
                         lambda ctx, ids: p_stable)
+
+
+def _stub_reply_stable(monkeypatch, kept):
+    """A template whose next turn keeps ``kept`` tokens of the prompt once
+    a reply follows it."""
+    import gmlx.cache.retire_key as retire_key
+    monkeypatch.setattr(retire_key, "lookup_render_ctx",
+                        lambda ids: {"stub": True})
+    monkeypatch.setattr(retire_key, "reply_stable_lcp",
+                        lambda ctx, ids: kept)
 
 
 def test_turn_boundary_grid_all_layouts(monkeypatch):
@@ -525,15 +542,97 @@ def test_turn_boundary_small_prompt_skips_prediction(monkeypatch):
         raise AssertionError("render ctx consulted below the arm floor")
 
     monkeypatch.setattr(retire_key, "lookup_render_ctx", _boom)
-    # Floors: turn needs one chunk (arr) or the window (rot-only); the
-    # system anchor floors at GMLX_APC_CKPT_SYS_MIN (256), raised to the
-    # replay byte floor (1024) on arr layouts.
-    assert _arm_meta(1000, ("kv", "arr"))["ckpt_p_stable_bounds"] == []
+    # Floors: turn needs a replay armed (arr, 32 tokens) or the window
+    # (rot-only); the system anchor floors at GMLX_APC_CKPT_SYS_MIN (256),
+    # raised to 1024 on arr layouts.
+    assert _arm_meta(31, ("kv", "arr"))["ckpt_p_stable_bounds"] == []
     assert _arm_meta(250, ("rot:512:0", "kv"))["ckpt_p_stable_bounds"] == []
     # At the floor the prediction runs again.
     _stub_p_stable(monkeypatch, 550)
     meta = _arm_meta(600, ("rot:512:0", "kv"))
     assert meta["ckpt_p_stable_bounds"] == [550]
+
+
+def test_arr_turn_record_where_the_template_drops_the_prompt_tail(
+        monkeypatch):
+    """A recurrent layout's next turn restores from the length it keeps
+    of the prompt when the template drops the tail and no grid point sits
+    below. A replay within 16 tokens gives way to that record; one
+    farther stays for the resend."""
+    _stub_reply_stable(monkeypatch, 296)
+    meta = _arm_meta(300, ("kv", "arr"))
+    assert meta["ckpt_boundaries"] == [(296, "boundary")]
+    assert meta["ckpt_p_stable_bounds"] == [296]
+    _stub_reply_stable(monkeypatch, 200)
+    meta = _arm_meta(300, ("kv", "arr"))
+    assert meta["ckpt_boundaries"] == [(200, "boundary"), (299, "replay")]
+    assert meta["ckpt_p_stable_bounds"] == [200]
+    # A turn that restored from the grid has no grid point above it.
+    _stub_reply_stable(monkeypatch, 9796)
+    meta = _arm_meta(9800, ("kv", "arr"), restored=8192)
+    assert meta["ckpt_boundaries"] == [(9796, "boundary")]
+    assert meta["ckpt_p_stable_bounds"] == [9796]
+
+
+def test_a_resend_restored_from_its_turn_record_stores_nothing(monkeypatch):
+    """The resend of a prompt whose record sits where the next turn keeps
+    it adds no replay and no whole-prompt record beside that one."""
+    _stub_reply_stable(monkeypatch, 296)
+    meta = _arm_meta(300, ("kv", "arr"), restored=296)
+    assert meta["ckpt_boundaries"] == []
+    assert ckpt_full_store_redundant(meta)
+    # Restored from the grid below it, the turn record still lands.
+    meta = _arm_meta(300, ("kv", "arr"), restored=128)
+    assert meta["ckpt_boundaries"] == [(296, "boundary")]
+    assert not ckpt_full_store_redundant(meta)
+
+
+def test_arr_turn_record_cases_that_keep_the_replay(monkeypatch):
+    # The template keeps the whole prompt: the replay is the record.
+    for kept in (300, 299, None):
+        _stub_reply_stable(monkeypatch, kept)
+        meta = _arm_meta(300, ("kv", "arr"))
+        assert meta["ckpt_boundaries"] == [(299, "replay")]
+    # Restored past what the next turn keeps: the replay serves a resend.
+    _stub_reply_stable(monkeypatch, 200)
+    meta = _arm_meta(300, ("kv", "arr"), restored=250)
+    assert meta["ckpt_boundaries"] == [(299, "replay")]
+    assert not ckpt_full_store_redundant(meta)
+    # A rotating window keeps its own rule, and the kill switch its word.
+    meta = _arm_meta(300, ("rot:128:0", "arr", "kv"))
+    assert meta["ckpt_boundaries"] == [(299, "replay")]
+    # Restored from the turn record with the replay past the gap: the
+    # replay still lands.
+    meta = _arm_meta(300, ("kv", "arr"), restored=200)
+    assert meta["ckpt_boundaries"] == [(299, "replay")]
+    assert not ckpt_full_store_redundant(meta)
+    monkeypatch.setenv("GMLX_APC_CKPT_TURN", "0")
+    _stub_reply_stable(monkeypatch, 296)
+    for restored in (0, 296):
+        meta = _arm_meta(300, ("kv", "arr"), restored=restored)
+        assert meta["ckpt_boundaries"] == [(299, "replay")]
+        assert not ckpt_full_store_redundant(meta)
+    monkeypatch.delenv("GMLX_APC_CKPT_TURN")
+    # The old floor arms neither.
+    monkeypatch.setenv("GMLX_APC_CKPT_REPLAY_MIN", "1024")
+    assert _arm_meta(300, ("kv", "arr"))["ckpt_boundaries"] == []
+
+
+def test_arr_turn_record_yields_to_a_grid_point(monkeypatch):
+    """With a grid point below the stable length the grid and the replay
+    stand, and the reply render is not run."""
+    import gmlx.cache.retire_key as retire_key
+
+    def boom(ctx, ids):
+        raise AssertionError("reply render run beside a grid turn point")
+
+    monkeypatch.setattr(retire_key, "lookup_render_ctx",
+                        lambda ids: {"stub": True})
+    monkeypatch.setattr(retire_key, "reply_stable_lcp", boom)
+    monkeypatch.setattr(retire_key, "prompt_stable_lcp",
+                        lambda ctx, ids: 4990)
+    meta = _arm_meta(5000, ("kv", "arr"))
+    assert meta["ckpt_boundaries"] == [(4096, "boundary"), (4999, "replay")]
 
 
 # -- advance + latch across a schedule --

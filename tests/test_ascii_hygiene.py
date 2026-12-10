@@ -58,7 +58,7 @@ def test_code_non_ascii_only_in_glyph_allowlist():
 
 
 def test_docs_are_pure_ascii():
-    files = [_ROOT / "README.md", _ROOT / "CONTRIBUTING.md"]
+    files = [_ROOT / "README.md", _ROOT / "CONTRIBUTING.md", _ROOT / "AGENTS.md"]
     files += [p for p in sorted((_ROOT / "docs").rglob("*"))
               if p.suffix in (".md", ".tape")]
     bad = [f.relative_to(_ROOT).as_posix() for f in files

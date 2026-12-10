@@ -529,10 +529,10 @@ def _routed(q, k, v, mask, **kw):
     (32, 8, [0]), (32, 8, [0, 900]), (32, 4, [0]), (32, 4, [900, 0])])
 def test_a_served_hd128_decode_takes_the_kernel_with_the_masks_row_starts(
         hq, hkv, pads, monkeypatch):
-    """Served decode passes the batch cache's bool mask, one row included.
-    A group of 4 (32/8) or 8 (32/4) takes kq.sdpa_decode_gqa with the
-    cache's left padding as the row starts, and matches stock under the
-    mask."""
+    """Served decode passes the batch cache's bool mask when a row holds
+    padding, and no mask when none does (BatchKVCache.make_mask). A group
+    of 4 (32/8) or 8 (32/4) takes kq.sdpa_decode_gqa, with the cache's
+    left padding as the row starts under a mask, and matches stock."""
     import functools
 
     stock = _stock_sdpa()
@@ -549,9 +549,11 @@ def test_a_served_hd128_decode_takes_the_kernel_with_the_masks_row_starts(
 
     monkeypatch.setattr(kq, "sdpa_decode_gqa", spy)
     q, k, v, mask = _served_step(len(pads), hq, hkv, 4096, pads)
+    assert (mask is None) is not any(pads)
     out, grew = _routed(q, k, v, mask)
     assert grew == ["gqa_decode"], grew
-    assert [s.tolist() for s in starts] == [pads]
+    assert [s if s is None else s.tolist() for s in starts] == [
+        pads if any(pads) else None]
     want = stock(q, k, v, scale=128**-0.5, mask=mask)
     err = mx.abs(out.astype(mx.float32) - want.astype(mx.float32)).max().item()
     assert err < 2e-2, f"{hq}/{hkv} pads={pads} err={err}"
@@ -1131,3 +1133,22 @@ def test_a_sliding_window_takes_the_stock_op(monkeypatch):
     full, grew = routed()
     assert grew == ["chunked_prefill"], grew
     assert not mx.allclose(full, want, atol=1e-3).item()
+
+
+def test_kq_routes_leave_a_query_their_kernels_refuse_to_stock(monkeypatch):
+    # The kq kernels raise on a float32 query (a verify of float32 streams)
+    # and on keys of another dtype; the routes leave those calls to stock
+    # instead of failing on every call.
+    def qkv(hq, hkv, qL, kL, dq=mx.bfloat16, dk=mx.bfloat16):
+        k = mx.zeros((1, hkv, kL, 256), dk)
+        return mx.zeros((1, hq, qL, 256), dq), k, k
+
+    monkeypatch.setattr(attn_hd512, "_FA_DECODE_MIN_KV", 1024)
+    for ok, shape in ((attn_hd512._fa_verify_eligible, (16, 2, 4, 1500)),
+                      (attn_hd512._fa_decode_eligible, (32, 2, 1, 2048)),
+                      (attn_hd512._eligible, (16, 2, 4, 8192))):
+        assert ok(*qkv(*shape), "causal"), ok.__name__
+        assert ok(*qkv(*shape, mx.float16, mx.float16), "causal"), ok.__name__
+        assert not ok(*qkv(*shape, mx.float32), "causal"), ok.__name__
+        assert not ok(*qkv(*shape, mx.float32, mx.float32), "causal"), ok.__name__
+        assert not ok(*qkv(*shape, mx.bfloat16, mx.float16), "causal"), ok.__name__

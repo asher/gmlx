@@ -22,6 +22,7 @@ import contextvars
 import mmap
 import os
 import struct
+import threading
 from dataclasses import dataclass
 
 _MAGIC = b"GGUF"
@@ -430,19 +431,52 @@ class _Skipped(int):
     """Element count of an array that was seeked past, not read."""
 
 
+# The scans of the open ``scan_memo`` on each thread, by path:
+# (scan, include_tensors, array_limit).
+_MEMO = threading.local()
+
+
+@contextlib.contextmanager
+def scan_memo():
+    """Inside, on the calling thread, each file's header is parsed once: a
+    later ``scan_gguf`` of it gets the first parse when that one read as
+    much (the tensor table, arrays up to the same limit)."""
+    outer = getattr(_MEMO, "scans", None)
+    if outer is None:
+        _MEMO.scans = {}
+    try:
+        yield
+    finally:
+        if outer is None:
+            _MEMO.scans = None
+
+
 def scan_gguf(path: str, *, include_tensors: bool = True,
-              array_limit: int = _LIMIT) -> HeaderScan:
+              array_limit: int = _LIMIT,
+              kv_until: str | None = None) -> HeaderScan:
     """Parse a GGUF's KV block (and optionally tensor infos) without touching
     tensor data. Raises ``ValueError`` on a malformed header, and
     ``HeaderEnds``, a ``ValueError`` too, when it runs past the end of the
-    file."""
+    file. ``kv_until`` stops at that key: the KVs up to it, no tensors, no
+    parse of the rest (``general.architecture``, which a GGUF writes
+    first)."""
+    memo = getattr(_MEMO, "scans", None)
+    if memo is not None:
+        got = memo.get(path)
+        if (got is not None and (got[1] or not include_tensors)
+                and got[2] >= array_limit):
+            return got[0]
     size = os.path.getsize(path)
     with open(path, "rb") as f:
         buf = mmap.mmap(f.fileno(), 0, prot=mmap.PROT_READ)
         try:
-            return _scan(buf, path, size, include_tensors, array_limit, whole=True)
+            scan = _scan(buf, path, size, include_tensors, array_limit,
+                         kv_until, whole=True)
         finally:
             buf.close()
+    if memo is not None and kv_until is None:
+        memo[path] = (scan, include_tensors, array_limit)
+    return scan
 
 
 def scan_shards(paths: list[str], *, array_limit: int = _LIMIT) -> list[HeaderScan]:
@@ -465,7 +499,8 @@ def scan_bytes(buf: bytes, path: str, size: int, *,
     return _scan(buf, path, size, True, array_limit, whole=bool(size) and len(buf) >= size)
 
 
-def _scan(buf, path, size, include_tensors, limit, *, whole: bool) -> HeaderScan:
+def _scan(buf, path, size, include_tensors, limit,
+          until=None, *, whole: bool) -> HeaderScan:
     if buf[:4] != _MAGIC:
         raise ValueError(f"{path}: not a GGUF (bad magic)")
     h = _Header(buf, path, whole)
@@ -487,6 +522,9 @@ def _scan(buf, path, size, include_tensors, limit, *, whole: bool) -> HeaderScan
             skipped[key] = int(v)
         else:
             kv[key] = v
+        if key == until:
+            include_tensors = False
+            break
 
     tensors: list[TensorMeta] = []
     expected = 0

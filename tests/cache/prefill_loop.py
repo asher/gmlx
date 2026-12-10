@@ -21,6 +21,8 @@ _ONE = mx.array(0.0)
 class Cols:
     """Stand-in for the [1, L, ...] ids and embeddings: slices and shape."""
 
+    dtype = mx.int32
+
     def __init__(self, a, b):
         self.a, self.b = a, b
 
@@ -165,8 +167,8 @@ def drain(batch, limit=10000):
 def run(mp, model, n, restored, *, mtp=False, step=8192, arm=None):
     """Prefill ``n`` tokens past a ``restored`` prefix with the schedule
     ``arm(batch, meta, guard, restored)`` sets (default: the shipped one).
-    Returns the chunks, the armed meta and the chunks ``_ckpt_chunks``
-    predicted at arm time."""
+    Returns the chunks, the armed meta, the chunks ``_ckpt_chunks``
+    predicted at arm time and the batch, left for generate()."""
     import gmlx.spec.ckpt as ckpt
     import gmlx.spec.engine as engine
     import gmlx.spec.mtp_prefill as mtp_prefill
@@ -213,6 +215,7 @@ def run(mp, model, n, restored, *, mtp=False, step=8192, arm=None):
             batch._processed_prompt_columns = restored
         arm_here(batch)
     out["chunks"] = drain(batch)
+    out["batch"] = batch
     return out
 
 

@@ -168,6 +168,12 @@ def test_a_model_just_under_the_budget_takes_the_table_only_step(monkeypatch):
     ("0", False, False),
     (None, True, True),
     (None, False, False),
+    # The words of a model's tables key; the whole load is over here.
+    ("disk", False, True),
+    ("auto", True, True),
+    ("auto", False, False),
+    ("memory", True, True),
+    ("memory", False, False),
 ])
 def test_the_unflagged_table_step_honors_the_env(monkeypatch, ple, rest_fits,
                                                  expected):
@@ -184,6 +190,33 @@ def test_the_unflagged_table_step_honors_the_env(monkeypatch, ple, rest_fits,
                                       env) is expected
     # A model with no declared table has no step to take.
     assert not ts.unflagged_tables_stream("m.gguf", 150, 0, budget, env)
+
+
+def test_tables_memory_holds_the_tables_while_the_whole_load_fits(
+        monkeypatch):
+    """A load that fits whole reads its tables from the file to keep its
+    experts in memory, unless its arch holds them or its model is set to
+    ``tables: memory``. Over the budget, both read them from the file."""
+    monkeypatch.delenv("GMLX_STREAM_PLE", raising=False)
+    memory = {"GMLX_STREAM_PLE": "memory"}
+    assert ts.tables_bring_under(150, 30, 160)
+    assert not ts.tables_bring_under(150, 30, 160, memory)
+    assert not ts.tables_bring_under(150, 30, 160, arch="hy_v4_flash")
+    assert ts.tables_bring_under(150, 30, 130, memory)
+    assert ts.tables_bring_under(150, 30, 130, arch="hy_v4_flash")
+    # The ladder's selection reads the same rule.
+    assert ts._selected(30, 150, 160, False)
+    assert not ts._selected(30, 150, 160, False, arch="hy_v4_flash")
+    assert ts._selected(30, 150, 130, False, arch="hy_v4_flash")
+    assert ts.holds_tables("hy_v4_flash") and not ts.holds_tables("deepseek41")
+    # qwen4exp gathers its table per layer and holds it the same way.
+    assert ts.holds_tables("qwen4exp")
+    assert not ts.tables_bring_under(150, 30, 160, arch="qwen4exp")
+    assert ts.tables_bring_under(150, 30, 130, arch="qwen4exp")
+    assert ts.holds_tables("deepseek41", memory)
+    for word, value in ((" Disk ", "1"), ("AUTO", ""), ("memory", "memory"),
+                        ("1", "1"), ("0", "0")):
+        assert ts.stream_ple_env({"GMLX_STREAM_PLE": word}) == value
 
 
 def test_selection_forced_by_stream_cpu(monkeypatch):
@@ -234,6 +267,50 @@ def test_wrapped_table_gather_is_bit_exact():
     mx.eval(out)
     assert out.dtype == ref.dtype
     assert bool(mx.all(out == ref))  # bit-exact, not allclose
+
+
+@pytest.mark.parametrize("kind", ["kquant", "float", "bytes"])
+def test_the_row_read_and_what_follows_it_are_the_forward(kind):
+    """A caller may submit the read on the table stream ahead of the rest
+    (kq_gather_rows, then kq_decode_rows): together they are __call__.
+    The tables: k-quant rows, float rows, and byte rows the table decodes
+    itself (a DeepSeek engram table)."""
+    import mlx.nn as nn
+
+    model = _table_model()
+    if kind == "float":
+        mx.random.seed(3)
+        model.model.ple_embed = nn.Embedding(8, 32)
+    elif kind == "bytes":
+        from gmlx.models.deepseek_v41.model import EngramTable
+
+        table = EngramTable(8, 32, "e4m3_e8m0_32_row33")
+        rng = np.random.default_rng(5)
+        raw = rng.integers(0x30, 0x48, (8, 33)).astype(np.uint8)
+        raw[:, 0] = rng.integers(120, 135, 8)
+        table.weight = mx.array(raw)
+        model = _engram_model(layer_ids=(1,))
+        model.model.layers[1].engram.embed = table
+    emb = (model.model.layers[1].engram.embed if kind == "bytes"
+           else model.model.ple_embed)
+    rows = mx.array([[0, 3, 7], [5, 1, 2]], dtype=mx.int32)
+    ref = emb(rows)
+    mx.eval(ref)
+    ts.install_table_streaming(model)
+    assert emb.__class__.__name__.endswith("_TableStream")
+    read = emb.kq_gather_rows(rows)
+    mx.eval(read)
+    # the stored rows, on the table stream: bytes but for a float table
+    stored = emb["weight"]
+    assert read.dtype == stored.dtype
+    assert read.shape == (2, 3, stored.shape[-1])
+    assert mx.array_equal(read, stored[rows]).item()
+    out = emb.kq_decode_rows(read)
+    assert out.dtype == ref.dtype and mx.array_equal(out, ref).item()
+    if kind != "float":
+        assert out.shape[-1] != read.shape[-1]
+    got = emb(rows)
+    assert got.dtype == ref.dtype and mx.array_equal(got, ref).item()
 
 
 def test_a_gather_only_table_streams_at_its_output_dtype():
@@ -303,6 +380,9 @@ def test_flash_next_table_reads_keep_a_row_cache(monkeypatch, model_type,
     env = dict(user)
     monkeypatch.setattr(ts, "_KQ_ENV", env)
     monkeypatch.setattr(ts, "_FILE_ROWS_MAX", None)
+    # The fresh latch takes the stand-in's count of 0 as the count seen;
+    # the process's own comes back when the test ends.
+    monkeypatch.setattr(ts, "_FILE_ROWS_FAILED", ts._FILE_ROWS_FAILED)
     monkeypatch.setattr(ts, "_ROWS_CACHE_SET", False)
     seen = []
     fake = SimpleNamespace(
@@ -322,6 +402,105 @@ def test_flash_next_table_reads_keep_a_row_cache(monkeypatch, model_type,
         _closed=False, path="t.gguf", offset=0, row_bytes=34, rows=8)
     assert ts._file_rows(mod, mx.array([1, 2]), fake) == "rows"
     assert seen == [want]
+
+
+class _ReadTable:
+    """A table module that streams with a read-ahead; weakly held."""
+
+    def __init__(self, cache_bytes=0):
+        from types import SimpleNamespace
+
+        self._kq_table_streamed = True
+        self._kq_rows_cache = cache_bytes
+        self._kq_table_readahead = SimpleNamespace(
+            _closed=False, path="t.gguf", offset=0, row_bytes=92, rows=1000)
+
+
+def test_the_replay_reads_no_more_rows_than_the_row_cache_keeps(monkeypatch):
+    """A dropped table's rows go to the row cache newest last, each once,
+    and no more of them than it keeps: the rest would only evict them.
+    A table whose rows go through no cache reads none."""
+    import numpy as np
+    from types import SimpleNamespace
+
+    mod = _ReadTable(cache_bytes=10 * (92 + 8))
+    tier = SimpleNamespace(param_path="t")
+    # One token of history; a token's row is its id.
+    host = SimpleNamespace(table_row_hashes=lambda: {
+        "t": lambda ids: ids[:, 1:, None]})
+    monkeypatch.setattr(ts, "_table_hosts", lambda m: [host])
+    monkeypatch.setattr(ts, "streamable_tables_for", lambda h: [(tier, mod)])
+    monkeypatch.setattr(ts, "_KQ_ENV", {})
+    records = [np.arange(0, 30), np.array([0, 3, 2])]
+    (ref, rows), = ts._replayed_rows(object(), records)
+    assert ref() is mod
+    assert rows.tolist() == list(range(22, 30)) + [3, 2]
+    monkeypatch.setattr(ts, "_KQ_ENV", {"KQ_FILE_ROWS_CACHE_BYTES": "200"})
+    assert ts._replayed_rows(object(), records)[0][1].tolist() == [3, 2]
+    monkeypatch.setattr(ts, "_KQ_ENV", {"KQ_FILE_ROWS_CACHE": "0"})
+    assert ts._replayed_rows(object(), records) == []
+
+
+def test_the_replay_hashes_its_records_at_its_first_read(monkeypatch):
+    """The drop runs between two steps of a request: the hash of the held
+    rows waits for the idle worker's first read of them, and a model gone
+    by then reads none."""
+    hashed: list = []
+    monkeypatch.setattr(ts, "_replayed_rows",
+                        lambda m, records: hashed.append(records) or [])
+
+    class _Model:
+        pass
+
+    model = _Model()
+    replay = ts.replay_table_rows(model, ["record"])
+    assert hashed == []
+    assert list(replay) == [None]
+    assert hashed == [["record"]]
+    gone = ts.replay_table_rows(_Model(), ["record"])
+    assert list(gone) == [] and len(hashed) == 1
+
+
+def test_the_replay_and_a_decode_report_their_own_row_failures(monkeypatch):
+    """A row read that fails comes back as zeros and moves one counter for
+    every reader. The replay's own failures stop it and are not reported
+    to the decode after it. A decode's failure still to be reported stops
+    the replay before it reads, and the decode's next read reports it."""
+    import weakref
+
+    import mlx_kquant as kq
+    import numpy as np
+
+    count = {"n": 0}
+    bad = {2}
+    reads: list = []
+
+    def file_rows(x, path, offset, row_bytes, rows, stream=None):
+        ids = np.array(x).reshape(-1).tolist()
+        reads.append(ids)
+        count["n"] += sum(i in bad for i in ids)
+        return mx.array([[0 if i in bad else 1] * row_bytes for i in ids],
+                        dtype=mx.uint8)
+
+    monkeypatch.setattr(kq, "file_rows", file_rows)
+    monkeypatch.setattr(kq, "file_rows_failures", lambda: count["n"])
+    monkeypatch.setattr(ts, "_FILE_ROWS_MAX", 2)
+    monkeypatch.setattr(ts, "_FILE_ROWS_FAILED", 0)
+    monkeypatch.setattr(ts, "_KQ_ENV", {})
+    mod = _ReadTable()
+    replay = [(weakref.ref(mod), np.array([1, 2, 3, 4], dtype=np.int32))]
+    assert list(ts._replay(replay)) == []
+    assert reads == [[1, 2]] and ts._FILE_ROWS_FAILED == 1
+    # The decode after it reads on.
+    ts._file_rows(mod, mx.array([5]), kq)
+    # A decode's read fails: the replay reads nothing, and the decode's
+    # next read reports it.
+    bad.add(6)
+    ts._file_rows(mod, mx.array([6]), kq)
+    reads.clear()
+    assert list(ts._replay(replay)) == [] and reads == []
+    with pytest.raises(OSError, match="1 table rows"):
+        ts._file_rows(mod, mx.array([7]), kq)
 
 
 # --- warm-touch exclusion -------------------------------------------------
@@ -1102,6 +1281,40 @@ def test_table_stream_is_dedicated_and_does_not_leak_default():
     out = model.model.ple_embed(mx.array([[0, 1]], dtype=mx.int32))
     mx.eval(out)
     assert mx.default_stream(mx.cpu) == before
+
+
+def test_a_gather_on_another_thread_reads_on_that_thread_s_stream():
+    """A serve model reads its table on its generation worker, and a
+    reload or a second model reads on another: each thread's gathers go
+    on a stream of its own. On the stream another thread made, MLX
+    refuses the gather or never runs it."""
+    import threading
+
+    model = _table_model()
+    ts.install_table_streaming(model)
+    table = model.model.ple_embed
+    ids = mx.array([[0, 1]], dtype=mx.int32)
+    want = table(ids)
+    mx.eval(want)
+    mine = ts.table_stream()
+    got = {}
+
+    def read():
+        try:
+            got["stream"] = ts.table_stream()
+            out = table(ids)
+            mx.eval(out)
+            got["out"] = out
+        except Exception as e:  # the stream of the main thread
+            got["error"] = e
+
+    worker = threading.Thread(target=read, daemon=True)
+    worker.start()
+    worker.join(30)
+    assert not worker.is_alive(), "the gather never ran"
+    assert "error" not in got, got["error"]
+    assert got["stream"] != mine
+    assert mx.array_equal(got["out"], want)
 
 
 def _iq4nl_table(rows=8, dims=32, seed=11):

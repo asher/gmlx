@@ -43,6 +43,7 @@ from gmlx.load.loader import (
     materialize_module_arrays,
     model_is_moe,
     print_inventory,
+    warm_family_kernels,
     weights_source_key,
 )
 from gmlx.load.mtp_target import (
@@ -60,7 +61,7 @@ from gmlx.load.native_fp import _strip_weight
 import gmlx.load.arch_table as _arch_table
 from gmlx.load.populate import maybe_populate_for_load
 from gmlx.load.populate import wait_for as wait_for_populate
-from gmlx.load.preflight import preflight
+from gmlx.load.preflight import preflight, widen_eval_tape
 from gmlx.models.qwen35.gdn import prepare_gdn
 from gmlx.models.qwen35.owned import is_owned_language_model
 from gmlx.load.transforms import coalesce_split_experts
@@ -91,6 +92,7 @@ _MTP_WIDTH_CAP_BY_MODEL_TYPE = {
     "qwen3_5_moe": 1,
     "qwen3_5_moe_text": 1,
     "gemma4_assistant": 2,
+    "qwen4_exp": 1,
 }
 # B=1-only drafters: DeepseekV4MTPDrafter.reset and HyV3MTPDrafter.make_cache
 # both raise on batched left_padding (hy_v3's inject_rows raises outright).
@@ -99,15 +101,20 @@ _MTP_WIDTH_LIMIT_BY_MODEL_TYPE = {
     "deepseek_v4": 1,
     "deepseek4": 1,
     "muse_glimmer": 1,
-    # Qwen4ExpMTPDrafter.make_cache raises on batched left_padding.
-    "qwen4_exp": 1,
     # Glm5NextMTPDrafter.make_cache raises on batched left_padding.
     "glm5_next": 1,
     # HyV4FlashMTPDrafter.make_cache raises on batched left_padding.
     "hy_v4_flash": 1,
-    # The DFlash2 loader stamps hard_limit=1 for every target.
+    # The DFlash2 loader stamps hard_limit=1 for every target outside
+    # _DFLASH2_BATCH_LIMIT.
     "ricursive": 1,
 }
+# The Qwen4 native head batches up to 8 rows: its verify goes out in layer
+# groups as it is built and keeps B x block within 16 rows. Q4_K_S, summed
+# tok/s over plain: code 1.35x at 2 streams, 1.23x at 4, 1.15x at 8; prose
+# 1.01x to 1.09x. Qwen3.8-Flash-Next, the same model_type, is not measured
+# there and keeps 1 (_qwen4exp_width_family).
+_QWEN4_MTP_BATCH_CAP = 8
 # Unknown arch: cap conservatively rather than opting a new family into the
 # losing regime. Uncapped is earned by measurement, not inherited by default.
 _MTP_WIDTH_CAP_FALLBACK = 2
@@ -154,6 +161,7 @@ def _drafter_block_depths(native_total, preferred_total=None) -> tuple[int, int]
 
 def _stamp_mtp_width_cap(drafter, model_type: str, *, target=None,
                          hard_limit: int | None = None,
+                         measured_cap: int | None = None,
                          log=loadlog.verbose_print):
     """Stamp mtp_width_cap / mtp_width_limit for the runtime gate.
 
@@ -161,7 +169,9 @@ def _stamp_mtp_width_cap(drafter, model_type: str, *, target=None,
     forwards attribute reads but a setattr would land on the wrapper.
     A routed-expert ``target`` caps at 1 whatever its family default says.
     ``hard_limit`` is a drafter-imposed ceiling (the B=1-only DFlash
-    drafters) that replaces the family's table row.
+    drafters) that replaces the family's table row. ``measured_cap`` is a
+    cap a served A/B earned for this drafter on this target; it replaces the
+    family row and the routed-expert cap.
     MLX_VLM_GGUF_SPEC_WIDTH_CAP (per-model config, load-window env) overrides
     both and is itself clamped by the hard limit. MLX_VLM_GGUF_CONTEXT_COPY
     (same window) stamps the model's context_copy key: ``1`` on, ``0`` off,
@@ -181,7 +191,9 @@ def _stamp_mtp_width_cap(drafter, model_type: str, *, target=None,
     # both measured MoE families lose the trade above B=1. Structural, so a new
     # MoE arch inherits it without a table row; dense stays family-defaulted.
     target_moe = target is not None and model_is_moe(target)
-    if cap != 1 and target_moe:
+    if measured_cap is not None:
+        cap = int(measured_cap)
+    elif cap != 1 and target_moe:
         log(f"[mtp] width cap: routed-expert target -> 1 "
             f"(family default was {cap or 'uncapped'})")
         cap = 1
@@ -199,6 +211,9 @@ def _stamp_mtp_width_cap(drafter, model_type: str, *, target=None,
     try:
         drafter.mtp_width_cap = cap
         drafter.mtp_width_limit = limit
+        # A measured batch width also parks a batch that stops paying
+        # (speculative._BatchPark).
+        drafter.batch_park = measured_cap is not None and cap != 1
         # Read by the mixed-batch policy (speculative._mixed_policy).
         drafter.mtp_target_moe = bool(target_moe)
         # The model's context_copy config key (load-window env), read by
@@ -299,6 +314,11 @@ def _load_mtp_drafter(
     first_mtp_block = int(config_dict["num_hidden_layers"])
     model_type = config_dict.get("model_type", "")
 
+    if model_type == "qwen4_exp":
+        return _build_qwen4exp_mtp_drafter(
+            arrays, kquant_meta, arch, {}, target, config_dict,
+            source="the model file", source_key=source_key, n_head=n_head,
+            n_head_kv=n_head_kv, log=log)
     if model_type == "hy_v3":
         from gmlx.models.hy_v3.model import ModelArgs
         from gmlx.models.hy_v3.mtp import HyV3MTPConfig, HyV3MTPDrafter
@@ -476,8 +496,23 @@ def _mtp_dbg(msg: str) -> None:
         print(msg, file=sys.stderr, flush=True)
 
 
-def _patch_draft_head_quantized(drafter, head_attr: str = "_lm_head_fn") -> None:
-    """Swap the drafter's lm_head for a q8_0-encoded draft-side copy.
+# The draft-head copy of the Hy4 DFly2 drafter: q4_0 drafts level with
+# q8_0 on Hy4 and holds 0.37 GB less beside the experts.
+_DFLY2_DRAFT_HEAD = "q4"
+
+
+def draft_head_codec(default: str = "q8") -> str | None:
+    """The kq codec of a drafter's draft-side head copy: GMLX_DRAFT_HEAD,
+    else ``default``; None keeps the stock head (``f16``)."""
+    return {"q8": "q8_0", "q4": "q4_0"}.get(
+        os.environ.get("GMLX_DRAFT_HEAD", default))
+
+
+def _patch_draft_head_quantized(drafter, head_attr: str = "_lm_head_fn",
+                                default: str = "q8") -> None:
+    """Swap the drafter's lm_head for a quantized draft-side copy, q8_0
+    unless ``default`` or GMLX_DRAFT_HEAD names another
+    (``draft_head_codec``).
 
     The draft proposal only needs argmax/sample fidelity; verify keeps the
     target's own head, so emitted tokens are unchanged (lossless). On targets
@@ -488,10 +523,7 @@ def _patch_draft_head_quantized(drafter, head_attr: str = "_lm_head_fn") -> None
     bytes for acceptance risk (measurement-gated).
     ``head_attr`` names the drafter attribute its bind sets to the head.
     """
-    mode = os.environ.get("GMLX_DRAFT_HEAD", "q8")
-    if mode == "f16":
-        return
-    codec = {"q8": "q8_0", "q4": "q4_0"}.get(mode)
+    codec = draft_head_codec(default)
     if codec is None:
         return
     orig_bind = drafter.bind
@@ -899,6 +931,41 @@ def _load_qwen4exp_mtp_drafter(
     arrays, kquant_meta, d_arch, meta, _shapes = load_gguf_wire_bytes(
         draft_gguf_path, zero_copy=zero_copy
     )
+    return _build_qwen4exp_mtp_drafter(
+        arrays, kquant_meta, d_arch, meta, target, target_config_dict,
+        source=draft_gguf_path, source_key=weights_source_key(draft_gguf_path),
+        active_before=active_before, log=log)
+
+
+def _qwen4exp_width_family(config) -> str:
+    """The batch width family of a qwen4_exp target: "qwen4" for a Qwen4
+    file, whose widths are measured, else "qwen4_exp" (Qwen3.8-Flash-Next),
+    which speculates for one request."""
+    from gmlx.models.qwen4_exp.model import is_qwen4
+
+    return "qwen4" if is_qwen4(config) else "qwen4_exp"
+
+
+def _stamp_qwen4exp_mtp_width_cap(drafter, config, *, target=None,
+                                  log=loadlog.verbose_print):
+    """The qwen4exp MTP head's width cap on the target of ``config``:
+    _QWEN4_MTP_BATCH_CAP on Qwen4, 1 that no setting raises on
+    Qwen3.8-Flash-Next."""
+    if _qwen4exp_width_family(config) == "qwen4":
+        return _stamp_mtp_width_cap(drafter, "qwen4_exp", target=target,
+                                    measured_cap=_QWEN4_MTP_BATCH_CAP, log=log)
+    return _stamp_mtp_width_cap(drafter, "qwen4_exp", target=target,
+                                hard_limit=1, log=log)
+
+
+def _build_qwen4exp_mtp_drafter(arrays, kquant_meta, d_arch: str | None, meta,
+                                target, target_config_dict: dict, *, source,
+                                source_key, active_before=None, n_head=None,
+                                n_head_kv=None, log=loadlog.verbose_print):
+    """The qwen4exp drafter from read arrays: a companion's, or a target
+    GGUF's own head, which has the sidecar's layout (Qwen4 files keep it in
+    the model file)."""
+    draft_gguf_path = source
     from gmlx.models.qwen4_exp.model import ModelArgs, ensure_registered
     from gmlx.models.qwen4_exp.mtp import (
         MTP_ARCH,
@@ -923,7 +990,9 @@ def _load_qwen4exp_mtp_drafter(
             f"{draft_gguf_path}: no blk.{first_block}.nextn.* tensors - not "
             f"an MTP sidecar for this target (trunk depth mismatch?)"
         )
-    log(f"[mtp] drafter gguf ({d_arch}{' sidecar' if sidecar else ''}): "
+    kind = ("MTP head in the model file" if source == "the model file"
+            else f"{d_arch}{' sidecar' if sidecar else ''}")
+    log(f"[mtp] drafter gguf ({kind}): "
         f"{len(arrays)} arrays, {len(kquant_meta)} kquant")
 
     ensure_registered()
@@ -936,7 +1005,9 @@ def _load_qwen4exp_mtp_drafter(
     else:
         ratio = int(meta.get(f"{MTP_ARCH}.attention.compress_ratio", 4) or 0)
     drafter = Qwen4ExpMTPDrafter(Qwen4ExpMTPConfig(
-        text=args, block_size=env_int("GMLX_Q4_MTP_BLOCK", default_block_size()),
+        text=args, block_size=env_int(
+            "GMLX_Q4_MTP_BLOCK",
+            default_block_size(getattr(args, "tokenizer_pre", "") or "")),
         compress_ratio=ratio, fused_eh_proj=sidecar))
     log(f"[mtp] drafter: qwen4exp MTP layer, QSA ratio={ratio} "
         f"block_size={drafter.config.block_size} "
@@ -946,8 +1017,8 @@ def _load_qwen4exp_mtp_drafter(
     if sidecar:
         d_weights, d_meta, d_stats = remap_mtp_arrays(
             arrays, kquant_meta, d_arch, first_mtp_block=first_block,
-            n_head=read_int(meta, f"{d_arch}.attention.head_count"),
-            n_head_kv=first_nonzero_int(
+            n_head=n_head or read_int(meta, f"{d_arch}.attention.head_count"),
+            n_head_kv=n_head_kv or first_nonzero_int(
                 meta, f"{d_arch}.attention.head_count_kv"),
             nextn_map=QWEN4EXP_NEXTN_MAP)
     else:
@@ -966,7 +1037,7 @@ def _load_qwen4exp_mtp_drafter(
         log=log,
         sanitize=False,
         fp32_keep=_FP32_KEEP_BY_MODEL_TYPE["qwen4_exp"],
-        source_key=weights_source_key(draft_gguf_path),
+        source_key=source_key,
         active_before=active_before,
     )
     drafter.bind(target)
@@ -976,7 +1047,9 @@ def _load_qwen4exp_mtp_drafter(
     validate_drafter(drafter)
     log("[mtp] drafter bound to target embeddings + LM head")
     _patch_draft_head_quantized(drafter)
-    _stamp_mtp_width_cap(drafter, "qwen4_exp", target=target, log=log)
+    _stamp_qwen4exp_mtp_width_cap(drafter, target_config_dict, target=target,
+                                  log=log)
+    log(f"[mtp] drafter: {drafter.prepare_runtime()} float32-row projections")
     return drafter
 
 
@@ -1161,6 +1234,7 @@ _DFLASH2_ROOT = {
     "selector_hidden": "candidate_selector.hidden_projection.weight",
     "selector_predecessor": "candidate_selector.predecessor_codebook.weight",
     "selector_successor": "candidate_selector.successor_codebook.weight",
+    "token_embd_norm": "token_norm.weight",
 }
 # DSpark on the DFlash backbone: the bigram and confidence heads, and the
 # noise-level embedding of a log-SNR-conditioned drafter. ``conf_proj`` is
@@ -1363,9 +1437,13 @@ def _dflash_config_from_meta(
             f"tokenizer.ggml.mask_token_id missing - re-run the converter"
         )
     inkling2 = container == "dflash_dspark_inkling2"
-    if inkling2:
+    # Any drafter on an Inkling 2 target taps layer-visit inputs and drafts
+    # over the unpadded vocabulary; the DSpark head checks stay DSpark's.
+    inkling_target = inkling2 or family == "inkling2"
+    if inkling_target:
         # Layer-visit inputs, as the Inkling 2 capture seam takes them;
-        # index len(layer_visits) is the normed final hidden state.
+        # index len(layer_visits) is the normed final hidden state. The
+        # Inkling 2 DSpark and DFlash 2 GGUFs both write [5, 23, 41, 48].
         layer_ids = tuple(int(i) for i in layers)
         n_target_layers = len(target_config_dict.get("layer_visits") or ())
         top = n_target_layers
@@ -1381,7 +1459,7 @@ def _dflash_config_from_meta(
     ):
         raise ValueError(
             f"{draft_gguf_path}: dflash.target_layers {layers} must be "
-            f"strictly increasing and within [{0 if inkling2 else 1}, "
+            f"strictly increasing and within [{0 if inkling_target else 1}, "
             f"{n_target_layers}]"
         )
     hidden = int(target_config_dict["hidden_size"])
@@ -1394,7 +1472,7 @@ def _dflash_config_from_meta(
     vocab = int(target_config_dict["vocab_size"])
     padded_vocab = None
     mainline = inkling2 and "markov_w2.weight" in arrays
-    if inkling2:
+    if inkling_target:
         # Drafts are drawn over the unpadded vocabulary; the head keeps the
         # padded rows, and so does the Unsloth layout's markov table.
         padded_vocab = vocab
@@ -1516,6 +1594,8 @@ def _dflash_config_from_meta(
         conv_group_size=int(meta.get("dflash.conv_group_size") or 0),
         selector_rank=int(meta.get("dflash.selector_rank") or 0),
         selector_top_k=int(meta.get("dflash.selector_top_k") or 0),
+        selector_softcap_post=bool(
+            meta.get("dflash.selector_softcap_after_correction") or False),
         markov_rank=markov_rank,
         confidence_head=confidence,
         log_snr_range=snr_range,
@@ -1523,6 +1603,9 @@ def _dflash_config_from_meta(
         padded_vocab_size=padded_vocab,
         inkling2_mainline=mainline,
         attention_sinks=any(n.endswith(".attn_sinks.weight") for n in arrays),
+        # DSpark's mask-block embedding takes no token norm (llama.cpp).
+        token_norm=(container == "dflash2"
+                    and "token_embd_norm.weight" in arrays),
         **(_lilicorr_head_keys(draft_gguf_path, meta)
            if container == "lilicorr" else {}),
     )
@@ -1676,12 +1759,50 @@ def _load_plain_dflash_drafter(
     return drafter
 
 
-# DFlash 2 row cut by target family (DFlash2Drafter.row_floor): the chance
-# under which a draft is not worth its verify row. A row costs most where
-# the target is a mixture of experts, since each row routes its own.
+# DFlash 2 and DFly2 row cut by target family (``row_floor`` of
+# DFlash2Drafter and HyV4DFly2Drafter): the chance under which a draft is
+# not worth its verify row. A row costs most where the target is a mixture
+# of experts, since each row routes its own.
 _DFLASH2_ROW_FLOOR = {
     "qwen4_exp": 0.3,
+    "hy_v4": 0.3,
+    "hy_v4_flash": 0.3,
 }
+
+
+# DFlash 2 batch width by target family (_dflash2_width_family): the
+# drafter keeps one ring a row and drafts every row in one forward, B x
+# block within _BATCH_ROWS, up to the limit. Other families, Qwen3.8-Flash-
+# Next included, stay one row (hard limit 1).
+_DFLASH2_BATCH_LIMIT = {
+    "qwen4": 8,
+}
+# The widest batch that speculates by default. Qwen4 Q4_K_S, summed tok/s
+# over plain: 2 streams code 1.37x, prose 1.00x; 4 streams code 1.19x,
+# prose 0.97x; 8 streams 0.97x to 1.00x. speculative_width_cap widens it
+# to the limit.
+_DFLASH2_BATCH_CAP = {
+    "qwen4": 2,
+}
+
+
+def _dflash2_width_family(target_config_dict: dict) -> str:
+    """The key of a DFlash 2 target in the batch width tables: its
+    model_type, or _qwen4exp_width_family's for a qwen4_exp target."""
+    family = str(target_config_dict.get("model_type") or "dflash2")
+    if family == "qwen4_exp":
+        return _qwen4exp_width_family(target_config_dict)
+    return family
+
+
+def _stamp_dflash2_width_cap(drafter, family: str, *, target=None,
+                             log=loadlog.verbose_print):
+    """The DFlash 2 drafter's width cap and limit on a ``family`` target."""
+    limit = _DFLASH2_BATCH_LIMIT.get(family)
+    return _stamp_mtp_width_cap(
+        drafter, family, target=target, hard_limit=limit or 1,
+        measured_cap=_DFLASH2_BATCH_CAP.get(family) if limit else None,
+        log=log)
 
 
 def _dflash2_row_floor(model_type) -> float:
@@ -1689,6 +1810,24 @@ def _dflash2_row_floor(model_type) -> float:
     floor = env_float("GMLX_DFLASH_ROW_FLOOR", -1.0)
     if floor < 0:
         floor = _DFLASH2_ROW_FLOOR.get(str(model_type), 0.0)
+    return min(max(float(floor), 0.0), 1.0)
+
+
+# DFly2 row cut on the drafter's confidence head (``conf_floor`` of
+# HyV4DFly2Drafter): rows stay while the product of the head's chances
+# holds at or above it. It takes the cut over the row floor, which stays
+# the cut of a drafter with no head.
+_DFLY2_CONF_FLOOR = {
+    "hy_v4": 0.5,
+}
+
+
+def _dfly2_conf_floor(model_type) -> float:
+    """GMLX_DFLY2_CONF_FLOOR, else the family's row, else 0 (no cut on the
+    head)."""
+    floor = env_float("GMLX_DFLY2_CONF_FLOOR", -1.0)
+    if floor < 0:
+        floor = _DFLY2_CONF_FLOOR.get(str(model_type), 0.0)
     return min(max(float(floor), 0.0), 1.0)
 
 
@@ -1749,9 +1888,8 @@ def _load_dflash2_drafter(
     log("[mtp] dflash2 drafter bound; target capture layers wired"
         + (f"; row floor {drafter.row_floor:g}" if drafter.row_floor else ""))
     _patch_draft_head_quantized(drafter, "lm_head")
-    _stamp_mtp_width_cap(
-        drafter, str(target_config_dict.get("model_type") or "dflash2"),
-        target=target, hard_limit=1, log=log)
+    _stamp_dflash2_width_cap(drafter, _dflash2_width_family(target_config_dict),
+                             target=target, log=log)
     return drafter
 
 
@@ -1965,6 +2103,7 @@ def _load_dflash_drafter(
         "dflash": _load_plain_dflash_drafter,
         "lilicorr": _load_lilicorr_drafter,
         "dflash_dspark_inkling2": _load_inkling2_dspark_drafter,
+        "dfly2": _load_hy_v4_flash_dfly2_drafter,
     }
     loader = loaders.get(container)
     if loader is None:
@@ -1998,12 +2137,15 @@ def _drafter_header_arch(draft_gguf_path: str) -> str | None:
 def _assistant_kind(model_type: str | None, draft_gguf_path: str) -> str:
     """Which companion loader a ``--draft-gguf`` takes: ``deepseek4`` for a
     deepseek_v4 target (its drafters share the ``dflash`` tag with DSpark),
-    ``nemotron`` for a nemotron_h MTP sidecar, ``dflash`` for a muse_glimmer
+    ``nemotron`` for a nemotron_h MTP sidecar, ``hy_v4_dfly2`` for a Hy4
+    target or a DFly2 header, ``dflash`` for a muse_glimmer
     target or any ``dflash`` header, else ``gemma4``. Each loader validates
     the pairing it is handed."""
     if model_type == "deepseek_v4":
         return "deepseek4"
     header_arch = _drafter_header_arch(draft_gguf_path)
+    if model_type == "hy_v4" or header_arch == "hy_v4_dfly2":
+        return "hy_v4_dfly2"
     if model_type == "qwen4_exp" and header_arch != "dflash":
         return "qwen4exp"
     if model_type == "nemotron_h" and header_arch != "dflash":
@@ -2230,6 +2372,265 @@ def _load_deepseek4_dspark_drafter(
     return drafter
 
 
+def _check_mla_lengths(path: str, meta: dict, pre: str, args) -> None:
+    """A DFly2 drafter attends over the target's cached keys, so its MLA
+    shape is the target's: refuse a file whose lengths, where it records
+    them, differ."""
+    for key, want in (
+            ("attention.kv_lora_rank", args.kv_lora_rank),
+            ("attention.q_lora_rank", args.q_lora_rank),
+            ("rope.dimension_count", args.qk_rope_head_dim),
+            ("attention.key_length_mla",
+             int(args.qk_nope_head_dim) + int(args.qk_rope_head_dim)),
+            ("attention.value_length_mla", args.v_head_dim)):
+        got = read_int(meta, pre + key)
+        if got is not None and got != int(want):
+            raise ValueError(f"{path}: {pre}{key} {got} != target {want}")
+
+
+def _load_hy_v4_dfly2_drafter(
+    draft_gguf_path: str,
+    target,
+    target_config_dict: dict,
+    *,
+    zero_copy: bool = True,
+    log=loadlog.verbose_print,
+):
+    """Build, load and bind the Hy4 DFly2 drafter (arch ``hy_v4_dfly2``):
+    five dense MLA layers over the target's own cached keys at the layers
+    the file names, an MTP fusion on the anchor slot and a hidden-state
+    correction before the target's head. The rope rows go to the target's
+    order (``remap_dfly2_arrays``)."""
+    from gmlx.models.hy_v4.dfly2 import (
+        HyV4DFly2Config,
+        HyV4DFly2Drafter,
+        check_weights,
+        remap_dfly2_arrays,
+    )
+    from gmlx.models.hy_v4.model import ModelArgs
+
+    if target_config_dict.get("model_type") not in ("hy_v4", "hy_v4_vl"):
+        raise ValueError(
+            f"{draft_gguf_path}: a hy_v4_dfly2 drafter drives a Hy4 target, "
+            f"not {target_config_dict.get('model_type')!r}")
+    active_before = _active_now()
+    arrays, kquant_meta, d_arch, meta, shapes = load_gguf_wire_bytes(
+        draft_gguf_path, zero_copy=zero_copy)
+    if d_arch != "hy_v4_dfly2":
+        raise ValueError(
+            f"{draft_gguf_path}: expected a hy_v4_dfly2 drafter GGUF for a "
+            f"Hy4 target, got arch {d_arch!r}")
+    args = ModelArgs.from_dict(target_config_dict)
+    pre = "hy_v4_dfly2."
+    hidden = read_int(meta, pre + "embedding_length")
+    if hidden != int(args.hidden_size):
+        raise ValueError(
+            f"{draft_gguf_path}: drafter width {hidden} != target "
+            f"{args.hidden_size}")
+    _check_mla_lengths(draft_gguf_path, meta, pre, args)
+    kv_layers = tuple(int(i) for i in meta.get(pre + "target_kv_layers") or ())
+    index_layers = tuple(
+        int(i) for i in meta.get(pre + "target_index_layers") or kv_layers)
+    n_layers = read_int(meta, pre + "block_count") or 0
+    mask_id = read_int(meta, pre + "mask_token_id")
+    if (not kv_layers or len(kv_layers) != n_layers or mask_id is None
+            or len(index_layers) != n_layers):
+        raise ValueError(
+            f"{draft_gguf_path}: hy_v4_dfly2 metadata is incomplete "
+            f"(target_kv_layers={kv_layers}, block_count={n_layers}, "
+            f"mask_token_id={mask_id})")
+    native_total, block_total = _drafter_block_depths(
+        read_int(meta, pre + "block_size") or 7)
+    mlp = "model.dfly_layers.0.mlp.gate_proj.weight"
+    corr = "model.dfly_layers.hidden_correction.down_proj.weight"
+    drafter = HyV4DFly2Drafter(HyV4DFly2Config(
+        text=args,
+        kv_layers=kv_layers,
+        index_layers=index_layers,
+        mask_token_id=int(mask_id),
+        top_k=int(read_int(meta, pre + "target_index_top_k")
+                  or args.index_topk),
+        intermediate_size=int(shapes[mlp][-1]),
+        correction_size=int(shapes[corr][0]),
+        native_block_size=native_total,
+        block_size=block_total,
+        confidence_head=(
+            "model.dfly_layers.confidence_head.proj.weight" in arrays),
+    ))
+    split_rope = not bool(args.rope_traditional)
+    drafter.row_floor = _dflash2_row_floor("hy_v4")
+    if drafter.config.confidence_head:
+        drafter.conf_floor = _dfly2_conf_floor("hy_v4")
+    if drafter.conf_floor:
+        cut = f"; confidence floor {drafter.conf_floor:g}"
+    elif drafter.row_floor:
+        cut = f"; row floor {drafter.row_floor:g}"
+    else:
+        cut = ""
+    log(f"[mtp] drafter: hy_v4 dfly2 layers={n_layers} reads={kv_layers} "
+        f"block_total={block_total} "
+        f"rope={'neox' if split_rope else 'interleaved'}" + cut)
+    sources: dict = {}
+    d_weights, d_meta = remap_dfly2_arrays(
+        arrays, kquant_meta, args=args, n_layers=n_layers,
+        split_rope=split_rope, sources=sources)
+    check_weights(drafter, d_weights, d_meta, path=draft_gguf_path,
+                  shapes=shapes, sources=sources)
+    _install_and_load(
+        drafter,
+        d_weights,
+        d_meta,
+        log=log,
+        sanitize=False,
+        fp32_keep=("self_attn.sinks", "confidence."),
+        source_key=weights_source_key(draft_gguf_path),
+        active_before=active_before,
+    )
+    drafter.bind(target)
+
+    from .drafter_protocol import validate_drafter
+
+    validate_drafter(drafter)
+    _patch_draft_head_quantized(drafter, default=_DFLY2_DRAFT_HEAD)
+    _stamp_mtp_width_cap(drafter, "hy_v4", target=target, hard_limit=1,
+                         log=log)
+    return drafter
+
+
+def _load_hy_v4_flash_dfly2_drafter(
+    draft_gguf_path: str,
+    target,
+    target_config_dict: dict,
+    *,
+    arrays: dict,
+    kquant_meta: dict,
+    meta: dict,
+    shapes: dict | None = None,
+    active_before: float | None = None,
+    log=loadlog.verbose_print,
+):
+    """Build, load and bind the Hy4-flash DFly2 drafter (``dflash`` with
+    ``dflash.kind`` dfly2): MoE MLA layers over the target's own cached
+    keys at the layers the file names, an MTP fusion on the anchor slot
+    and a hidden correction with an attentive read before the target's
+    head. The block trains causal (AngelSpec's Hy4 DFly2 recipes), which
+    the file's ``dflash.attention.causal`` does not record."""
+    from gmlx.models.hy_v4.dfly2 import check_weights
+    from gmlx.models.hy_v4_flash.dfly2 import (
+        FP32_KEEP,
+        HyV4FlashDFly2Config,
+        HyV4FlashDFly2Drafter,
+        file_names,
+        remap_flash_dfly2_arrays,
+    )
+    from gmlx.models.hy_v4_flash.model import ModelArgs
+
+    family = target_config_dict.get("model_type")
+    if (not isinstance(family, str)
+            or family not in _arch_table.DFLASH_CONTAINER_TARGETS["dfly2"]):
+        raise ValueError(
+            f"{draft_gguf_path}: a dfly2 drafter drives a Hy4-flash target, "
+            f"not {family!r}")
+    kind = meta.get("dflash.kind")
+    if kind not in (None, "dfly2"):
+        raise ValueError(f"{draft_gguf_path}: dflash.kind {kind!r} is not "
+                         "dfly2")
+    args = ModelArgs.from_dict(target_config_dict)
+    if not args.rope_traditional:
+        raise ValueError(
+            f"{draft_gguf_path}: the target rotates NeoX halves; the dfly2 "
+            "drafter's rope rows are interleaved")
+    pre = "dflash."
+    hidden = read_int(meta, pre + "embedding_length")
+    if hidden != int(args.hidden_size):
+        raise ValueError(
+            f"{draft_gguf_path}: drafter width {hidden} != target "
+            f"{args.hidden_size}")
+    _check_mla_lengths(draft_gguf_path, meta, pre, args)
+    kv_layers = tuple(int(i) for i in meta.get(pre + "target_kv_layers") or ())
+    index_layers = tuple(
+        int(i) for i in meta.get(pre + "target_index_layers") or kv_layers)
+    n_layers = read_int(meta, pre + "block_count") or 0
+    mask_id = read_int(meta, "tokenizer.ggml.mask_token_id")
+    if (not kv_layers or len(kv_layers) != n_layers or mask_id is None
+            or len(index_layers) != n_layers):
+        raise ValueError(
+            f"{draft_gguf_path}: dfly2 metadata is incomplete "
+            f"(target_kv_layers={kv_layers}, block_count={n_layers}, "
+            f"mask_token_id={mask_id})")
+    if meta.get(pre + "sample_from_anchor"):
+        raise ValueError(f"{draft_gguf_path}: a dfly2 drafter that samples "
+                         "from the anchor is not supported")
+    native_total, block_total = _drafter_block_depths(
+        read_int(meta, pre + "block_size") or 6)
+    heads = read_int(meta, pre + "attention.head_count") or 32
+    # GGUF order: the SwiGLU's gate is [2 * hidden, intermediate].
+    corr = shapes.get("corr.ffn_gate.weight") if shapes else None
+    config = HyV4FlashDFly2Config(
+        text=args,
+        kv_layers=kv_layers,
+        index_layers=index_layers,
+        mask_token_id=int(mask_id),
+        num_heads=int(heads),
+        top_k=int(read_int(meta, pre + "attention.indexer.top_k")
+                  or args.index_topk),
+        n_routed_experts=int(read_int(meta, pre + "expert_count") or 128),
+        num_experts_per_tok=int(read_int(meta, pre + "expert_used_count")
+                                or 3),
+        moe_intermediate_size=int(
+            read_int(meta, pre + "expert_feed_forward_length") or 1536),
+        moe_latent_size=int(read_int(meta, pre + "expert_latent_length")
+                            or 0),
+        n_shared_experts=int(read_int(meta, pre + "expert_shared_count")
+                             or 1),
+        routed_scaling_factor=float(
+            meta.get(pre + "expert_weights_scale") or 1.0),
+        swiglu_limit=float((meta.get(pre + "swiglu_clamp_exp") or [0.0])[0]),
+        correction_size=int(corr[-1]) if corr else int(args.hidden_size),
+        native_block_size=native_total,
+        block_size=block_total,
+        confidence_head=bool(meta.get(pre + "has_confidence_head")),
+    )
+    if config.confidence_head:
+        raise ValueError(f"{draft_gguf_path}: a dfly2 confidence head is not "
+                         "supported on Hy4-flash")
+    drafter = HyV4FlashDFly2Drafter(config)
+    drafter.row_floor = _dflash2_row_floor(family)
+    log(f"[mtp] drafter: hy_v4_flash dfly2 layers={n_layers} reads={kv_layers} "
+        f"experts={config.n_routed_experts}x{config.num_experts_per_tok} "
+        f"block_total={block_total}"
+        + (f"; row floor {drafter.row_floor:g}" if drafter.row_floor else ""))
+    sources: dict = {}
+    d_weights, d_meta = remap_flash_dfly2_arrays(
+        arrays, kquant_meta, args=args, n_layers=n_layers,
+        num_heads=config.num_heads, sources=sources)
+    check_weights(drafter, d_weights, d_meta, path=draft_gguf_path,
+                  shapes=shapes, sources=sources,
+                  file_names=file_names(n_layers))
+    _install_and_load(
+        drafter,
+        d_weights,
+        d_meta,
+        log=log,
+        sanitize=False,
+        fp32_keep=FP32_KEEP,
+        source_key=weights_source_key(draft_gguf_path),
+        active_before=active_before,
+    )
+    drafter.bind(target)
+    from gmlx.models.hy_v4_flash.row_kernels import warm_router_rows
+
+    warm_router_rows(drafter, activation_dtype(family))
+
+    from .drafter_protocol import validate_drafter
+
+    validate_drafter(drafter)
+    _patch_draft_head_quantized(drafter, default=_DFLY2_DRAFT_HEAD)
+    _stamp_mtp_width_cap(drafter, family, target=target, hard_limit=1,
+                         log=log)
+    return drafter
+
+
 # Companion-container hints for the required-and-missing error, one per
 # family in arch_table.MTP_COMPANION_AUTO_MODEL_TYPES. deepseek_v4 never
 # carries an in-GGUF nextn block even though its metadata advertises
@@ -2239,22 +2640,28 @@ _COMPANION_REQUIRED_HINTS = {
     "deepseek_v4": "arch deepseek4-dspark or deepseek4_mtp_support",
     "qwen4_exp": "arch qwen4exp-mtp, or a llama.cpp mtp-*.gguf sidecar",
     "muse_glimmer": "arch dflash",
+    "hy_v4": "arch hy_v4_dfly2",
 }
 
 
-def _resolve_companion_drafter(model_type: str | None, gguf_path: str, *, log):
+def _resolve_companion_drafter(model_type: str | None, gguf_path: str, *, log,
+                               native_head: bool = False):
     """Autodetect the companion drafter GGUF for a companion-only family.
 
-    For model_types in ``arch_table.MTP_COMPANION_AUTO_MODEL_TYPES`` the
-    native-head extraction cannot serve the target, so a missing companion
-    raises the family error rather than falling into a misleading
-    no-native-head message. In every other family, a target with no native
-    head takes its NextN sidecar or the drafter of a marked sibling repo;
-    else None (drafts come from the in-GGUF head, or ``--draft-gguf``).
-    Shared by the text and VLM loaders."""
+    For model_types in ``arch_table.MTP_COMPANION_AUTO_MODEL_TYPES`` a
+    target whose file carries its own head (``native_head``, read off the
+    tensors; Qwen4 files do) drafts with it, as native-head families do.
+    Otherwise a missing companion raises the family error rather than a
+    misleading no-native-head message.
+    In every other family, a target with no native head takes its NextN
+    sidecar or the drafter of a marked sibling repo; else None (drafts come
+    from the in-GGUF head, or ``--draft-gguf``). Shared by the text and VLM
+    loaders."""
     import gmlx.load.arch_table as arch_table
     from gmlx.load.discovery import companion_drafter
 
+    if native_head and model_type in arch_table.IN_FILE_HEAD_MODEL_TYPES:
+        return None
     path = companion_drafter(model_type, gguf_path)
     if model_type not in arch_table.MTP_COMPANION_AUTO_MODEL_TYPES:
         if path is not None:
@@ -2288,14 +2695,20 @@ def _load_family(gguf_path: str, arch: str | None) -> str | None:
 
 
 def _named_drafter_note(model_type: str | None, head_layers: int,
-                        draft_gguf_path: str) -> str | None:
+                        draft_gguf_path: str,
+                        target: str | None = None) -> str | None:
     """The line a load that drafts with ``draft_gguf_path`` prints when its
     target declares a head it could draft with instead (``--native-mtp``),
     or None. A companion-only family never drafts with the head its header
-    declares, so it gets none."""
-    if (head_layers < 1
-            or model_type in _arch_table.MTP_COMPANION_AUTO_MODEL_TYPES):
+    declares, so it gets none, unless the ``target`` file carries a head
+    its load drafts with (``discovery.companion_only``)."""
+    if head_layers < 1:
         return None
+    if model_type in _arch_table.MTP_COMPANION_AUTO_MODEL_TYPES:
+        from gmlx.load.discovery import companion_only
+
+        if target is None or companion_only(model_type, target):
+            return None
     return (f"[mtp] native MTP head present; using external drafter "
             f"{os.path.basename(draft_gguf_path)} (pass --native-mtp to use "
             f"the head)")
@@ -2323,6 +2736,11 @@ def _load_assistant_drafter(draft_gguf_path: str, model, text_config_dict: dict,
     if kind == "dflash":
         return _load_dflash_drafter(
             draft_gguf_path, model, text_config_dict, zero_copy=zero_copy, log=log
+        )
+    if kind == "hy_v4_dfly2":
+        return _load_hy_v4_dfly2_drafter(
+            draft_gguf_path, model, text_config_dict, zero_copy=zero_copy,
+            log=log,
         )
     return _load_gemma4_assistant_drafter(
         draft_gguf_path, model, zero_copy=zero_copy, log=log,
@@ -2376,6 +2794,7 @@ def load_mtp_model(
     pf = preflight(gguf_path, arch=arch)
     pf.refuse_decision()
     arch = pf.arch
+    widen_eval_tape(arch)
     loadlog.fact("arch", arch)
     loadlog.fact_file_size(pf.shards)
     _log(f"[arch] {arch}")
@@ -2384,8 +2803,10 @@ def load_mtp_model(
     # before the tensors are read, so a missing one refuses first. The arch
     # (the header's, or --arch) names the family the synthesized config does.
     if draft_gguf_path is None:
+        from gmlx.load.discovery import companion_only
+
         family = _load_family(gguf_path, arch)
-        if family in _arch_table.MTP_COMPANION_AUTO_MODEL_TYPES:
+        if companion_only(family, gguf_path):
             draft_gguf_path = _resolve_companion_drafter(
                 family, gguf_path, log=_log)
 
@@ -2405,7 +2826,9 @@ def load_mtp_model(
     assistant = draft_gguf_path is not None
     if not assistant:
         draft_gguf_path = _resolve_companion_drafter(
-            config_dict.get("model_type"), gguf_path, log=_log)
+            config_dict.get("model_type"), gguf_path, log=_log,
+            native_head=(int(config_dict.get("mtp_num_hidden_layers", 0)) >= 1
+                         and any(".nextn." in n for n in arrays)))
         assistant = draft_gguf_path is not None
     if not assistant and int(config_dict.get("mtp_num_hidden_layers", 0)) < 1:
         raise ValueError(
@@ -2455,7 +2878,7 @@ def load_mtp_model(
     # keep sanitize=False (seam 2: GGUF norms already raw).
     _mt = config_dict.get("model_type") or ""
     from gmlx.load.hadamard import hadamard_targets_for
-    from gmlx.stream.table_pread import deferred_tables
+    from gmlx.stream.table_pread import load_table_sources
 
     with _touch_left_to_install(gguf_path, wire):
         _install_and_load(
@@ -2470,9 +2893,10 @@ def load_mtp_model(
             fp32_cast=_FP32_CAST_BY_MODEL_TYPE.get(_mt, ()),
             source_key=weights_source_key(*pf.shards),
             active_before=active_before,
-            # The tables the wire load skipped: past the buffer ceiling, or
-            # read from the file to bring the load under the budget.
-            deferred_tables=deferred_tables(pf.shards, arch),
+            # The tables the wire load skipped: past the buffer ceiling,
+            # read from the file to bring the load under the budget, or
+            # held as their bytes.
+            deferred_tables=load_table_sources(pf.shards, arch),
             hadamard=hadamard_targets_for(meta, arch, tensor_shapes),
         )
     from gmlx.load import expert_store
@@ -2495,7 +2919,7 @@ def load_mtp_model(
     if draft_gguf_path is not None:
         note = _named_drafter_note(
             _mt, int(config_dict.get("mtp_num_hidden_layers", 0)),
-            draft_gguf_path)
+            draft_gguf_path, gguf_path)
         if note:
             _log(note)
         drafter = _load_assistant_drafter(
@@ -2536,6 +2960,9 @@ def load_mtp_model(
     tokenizer = TokenizerWrapper(raw_tokenizer, eos_token_ids=eos_ids)
 
     materialize_module_arrays(model, drafter)
+    # The text target's kernel warms, as load_model's (load_vlm_mtp_model
+    # gets them from load_vlm_model).
+    warm_family_kernels(model, _mt, activation_dtype(_mt), _log)
     if before_wire is not None:
         loadlog.stage("applying adapter")
         before_wire(model.language_model, config)
@@ -2640,8 +3067,10 @@ def load_vlm_mtp_model(
     #    before any build, so a missing one refuses first. The arch (--arch,
     #    else the header's) names the family its text config does.
     if not draft_gguf_path:
+        from gmlx.load.discovery import companion_only
+
         family = _load_family(gguf_path, arch)
-        if family in _arch_table.MTP_COMPANION_AUTO_MODEL_TYPES:
+        if companion_only(family, gguf_path):
             draft_gguf_path = _resolve_companion_drafter(
                 family, gguf_path, log=_log)
 
@@ -2692,13 +3121,17 @@ def load_vlm_mtp_model(
     #    companion-only families) or native head (nextn inside the LLM GGUF).
     loadlog.stage("loading drafter")
     if not draft_gguf_path:
+        from gmlx.load.discovery import carries_nextn_block
+
         draft_gguf_path = _resolve_companion_drafter(
-            text_model_type, gguf_path, log=_log)
+            text_model_type, gguf_path, log=_log,
+            native_head=(int(text_config.get("mtp_num_hidden_layers", 0)) >= 1
+                         and carries_nextn_block(gguf_path)))
     loadlog.fact("drafter", "assistant" if draft_gguf_path else "native-head")
     if draft_gguf_path:
         note = _named_drafter_note(
             text_model_type, int(text_config.get("mtp_num_hidden_layers", 0)),
-            draft_gguf_path)
+            draft_gguf_path, gguf_path)
         if note:
             _log(note)
         tc = dict(text_config)

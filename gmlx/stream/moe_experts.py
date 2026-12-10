@@ -202,6 +202,25 @@ def expert_controls_active(mod) -> bool:
     return any(getattr(mod, a, None) is not None for a in _CONTROL_ATTRS)
 
 
+def control_dicts(owner) -> list:
+    """The instance dicts the installers set control attrs in for the MoE
+    block ``owner``: its own and its gate submodule's (``_hook_target``).
+    A check on every call reads them with ``controls_on``, past a module's
+    attribute lookup."""
+    gate = _gate_submodule(owner)
+    return [vars(owner)] + ([] if gate is None else [vars(gate)])
+
+
+def controls_on(dicts) -> bool:
+    """Whether an installer set a control attr in any of ``dicts``
+    (``control_dicts``)."""
+    for d in dicts:
+        for a in _CONTROL_ATTRS:
+            if d.get(a) is not None:
+                return True
+    return False
+
+
 def _apply_expert_controls(mod, inds, weights, reweight=None):
     """Shared post-selection hook, driven by attrs the installers set on
     ``mod``: route replay (ids swapped for the recorded set, weights from

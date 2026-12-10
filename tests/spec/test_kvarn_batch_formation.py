@@ -13,7 +13,7 @@ from types import SimpleNamespace
 import mlx.core as mx
 import pytest
 
-from gmlx.spec.speculative import _owned_decode_rounds_batch, _width_cap_logged
+from gmlx.spec.speculative import _owned_decode_rounds_batch
 import gmlx.spec.speculative as spec
 
 from test_mtp_preempt_resume import _ArmableDrafter, _VerifyEchoLM
@@ -26,10 +26,10 @@ def _clean_env(monkeypatch):
                 "GMLX_MTP_PREEMPT", "GMLX_MTP_RESUME"):
         monkeypatch.delenv(var, raising=False)
     spec._width_cap_memo = ("", None)
-    _width_cap_logged.clear()
+    spec._width_cap_logged.clear()
     yield
     spec._width_cap_memo = ("", None)
-    _width_cap_logged.clear()
+    spec._width_cap_logged.clear()
 
 
 class _KvarnBatchFake(_FakeCache):

@@ -38,7 +38,9 @@ physical RAM. Four things share the ceiling, in this order:
 1. The every-token weights come first.
 2. The KV room comes next. It holds the KV cache for 32768 tokens, or the
    trained context when that is shorter. It adds room for the prefill
-   attention scores, the larger of 2 GB and 5% of the working set, and a
+   attention scores, the larger of 2 GB and 5% of the working set, or
+   what one chunk holds at that depth for a model whose prefill kernels
+   say so from its header (Hy4 on mlx-kquant's indexer kernel), and a
    reserve for admitting requests, priced from the model's KV layout:
    one layer's cache for a batch at the decode batch cap at that depth,
    plus one row's share of a layer, at least 1 GB. It also holds one

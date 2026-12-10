@@ -569,3 +569,25 @@ def test_residual_stream_stays_bf16_and_feeds_the_fused_moe(monkeypatch):
     assert outs and set(outs) == {mx.bfloat16}
     assert len(verdicts) == n_moe
     assert all(v == (mx.bfloat16, True) for v in verdicts), verdicts
+
+
+# A decode batch ran the float32 router as one GEMM, at TF32 on an M5 from
+# two rows, where a row alone runs the float32 GEMV, so a row's routing
+# weights moved beside another request. The batch now keeps float32.
+def test_a_batched_request_decodes_as_it_does_alone(monkeypatch):
+    from helpers import served_batched_gap
+
+    a = [(7 * i + 3) % 35 + 3 for i in range(30)]
+    b = [(5 * i + 11) % 35 + 3 for i in range(19)]
+    model = _randomize(Model(_tiny_args()), seed=0)
+    gaps, widest = served_batched_gap(monkeypatch, model, [a, b], 8)
+    assert widest == 2
+    assert max(gaps) < 1e-4, gaps
+
+
+def test_a_wide_router_routes_each_batch_row_as_alone():
+    from helpers import gate_rows_match_alone
+
+    gate_rows_match_alone(BeamGate(_tiny_args(
+        hidden_size=2048, num_experts=256, num_experts_per_tok=8,
+        n_group=8, topk_group=4)), 2048)

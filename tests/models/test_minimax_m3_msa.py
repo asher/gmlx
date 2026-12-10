@@ -104,6 +104,32 @@ def test_make_cache_all_plain_when_msa_off():
     assert all(type(c) is KVCache for c in m.make_cache())
 
 
+def test_an_apc_disk_restore_decodes_as_the_cache_it_stored(tmp_path):
+    # The disk prompt cache stores each MSA layer's indexer keys with its
+    # keys and values, and the restore decodes as the cache it stored, bit
+    # for bit. On the CPU, for exact fp32.
+    from helpers import apc_disk_restore
+
+    from gmlx._vendor.mlx_vlm.apc import model_apc_mode
+
+    ids = [int(v) for v in np.random.default_rng(3).integers(0, 90, 18)]
+    prev = mx.default_device()
+    mx.set_default_device(mx.cpu)
+    try:
+        model = _model()
+        assert model_apc_mode(model) == "exact"
+        cache = model.make_cache()
+        mx.eval(model(mx.array([ids[:12]]), cache=cache))
+        restored = apc_disk_restore(tmp_path, cache, ids[:12])
+        assert [type(c) for c in restored] == [type(c) for c in cache]
+        for t in ids[12:]:
+            want = model(mx.array([[t]]), cache=cache)
+            got = model(mx.array([[t]]), cache=restored)
+            assert np.array_equal(np.array(got), np.array(want))
+    finally:
+        mx.set_default_device(prev)
+
+
 def test_msa_cache_refuses_quantization():
     c = MSAKVCache()
     assert c.kv_quant_unsupported
