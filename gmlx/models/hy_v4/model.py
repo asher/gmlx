@@ -331,6 +331,12 @@ def _one_row_entry(entry, template):
     from gmlx.cache.kv_cache import BatchKVCache, BatchRotatingKVCache
     from gmlx.models.deepseek_v4.cache import DS4BatchPoolingCache
 
+    if isinstance(entry, BatchHyV4KVCache):
+        # Each row already is the row's own entry (gmlx.cache.row_batch).
+        if len(entry.rows) != 1:
+            raise ValueError(f"hy_v4: a batch of {len(entry.rows)} rows, "
+                             "not one")
+        return entry.rows[0]
     inner = getattr(entry, "caches", None)
     if inner is not None:
         entry.caches = tuple(_one_row_entry(c, t)
