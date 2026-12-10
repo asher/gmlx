@@ -5,6 +5,7 @@ or a consumer that stops inside a round, leaves the target cache, the drafter
 ring and the RNG key as the plain order leaves them."""
 
 import mlx.core as mx
+import mlx.nn as nn
 import numpy as np
 import pytest
 
@@ -169,15 +170,39 @@ def _close(a, b, exact=True):
 
 # --- counted: the accepted count read on the GPU, no assumption ---------------
 
-def _run_counted(monkeypatch, on, window=8, causal=None, **kw):
+class _RowLinear(nn.Linear):
+    """A Linear that runs each row of its input on its own, so a row
+    rounds the same at any batch width. On the GPU a float32 matmul of 2
+    or more rows runs its GEMM at tf32, about 1e-3 from the same row
+    alone."""
+
+    def __call__(self, x):
+        if x.ndim < 2 or x.shape[-2] == 1:
+            return nn.Linear.__call__(self, x)
+        return mx.concatenate([nn.Linear.__call__(self, x[..., i:i + 1, :])
+                               for i in range(x.shape[-2])], axis=-2)
+
+
+def _rows_alone(drafter):
+    for _, m in drafter.named_modules():
+        if type(m) is nn.Linear:
+            m.__class__ = _RowLinear
+    return drafter
+
+
+def _run_counted(monkeypatch, on, window=8, causal=None, rows_alone=False,
+                 **kw):
     """A short window, so the ring is full a few rounds in: the counted
-    form reads a full window behind the live rows."""
+    form reads a full window behind the live rows. ``rows_alone``: the
+    drafter's Linears run one row at a time (``_RowLinear``)."""
     import test_early_draft
 
+    def make(lm):
+        drafter = _drafter(lm, window=window, is_causal=causal)
+        return _rows_alone(drafter) if rows_alone else drafter
+
     monkeypatch.setattr(sp, "_ACCEPT_COUNTED", on)
-    monkeypatch.setattr(test_early_draft, "_drafter",
-                        lambda lm: _drafter(lm, window=window,
-                                            is_causal=causal))
+    monkeypatch.setattr(test_early_draft, "_drafter", make)
     return _run(monkeypatch, False, **kw)
 
 
@@ -777,15 +802,24 @@ def _early_stats(monkeypatch, early, **kw):
 
 def _copy_pair(monkeypatch, lever, sampled, **kw):
     """The plain order's walk and ``lever``'s, each with every other round
-    copying the greedy chain ahead."""
+    copying the greedy chain ahead. The counted lever commits a round's
+    rows as one batch of the block's width and drops the dead ones, where
+    the plain order commits only the kept rows, so its ring rows round
+    apart and the drafter's proposal rows with them. A serve sampler's
+    accept test reads those rows, and a draw within that rounding of its
+    bound flips. Under that sampler both runs take their drafter's
+    Linears one row at a time, and the ring is held to the bit."""
     kw["copy_every"] = 2
+    alone = sampled is True
     pair = {
         "early": (lambda **k: _early_stats(monkeypatch, False, **k),
                   lambda **k: _early_stats(monkeypatch, True, **k)),
         "assume": (lambda **k: _run(monkeypatch, False, **k),
                    lambda **k: _run(monkeypatch, True, **k)),
-        "counted": (lambda **k: _run_counted(monkeypatch, False, **k),
-                    lambda **k: _run_counted(monkeypatch, True, **k)),
+        "counted": (lambda **k: _run_counted(monkeypatch, False,
+                                             rows_alone=alone, **k),
+                    lambda **k: _run_counted(monkeypatch, True,
+                                             rows_alone=alone, **k)),
         "ahead": (lambda **k: _run_ahead(monkeypatch, 0, **k),
                   lambda **k: _run_ahead(monkeypatch, 2, True, **k)),
     }[lever]
@@ -811,6 +845,9 @@ def test_a_copy_takes_the_place_of_a_block_drafted_ahead(
         _same(plain, on)
     else:
         _close(plain, on, exact=lever == "counted" or _cut_exact())
+    if lever == "counted" and sampled is True:
+        for x, y in zip(plain["ring"], on["ring"]):
+            assert np.array_equal(x, y)
     assert on["copies"] == plain["copies"]
     if stop_after is not None:
         return
