@@ -778,7 +778,7 @@ def _prefills_one_row(adapter, model, spec) -> bool:
         return False
 
 
-_FLOATS =(protocol.Dtype.FLOAT16, protocol.Dtype.FLOAT32, protocol.Dtype.BFLOAT16)
+_FLOATS = (protocol.Dtype.FLOAT16, protocol.Dtype.FLOAT32, protocol.Dtype.BFLOAT16)
 # A carry holds floats, token ids, key picks or a mask.
 _CARRY = _FLOATS + (protocol.Dtype.INT32, protocol.Dtype.INT64, protocol.Dtype.UINT32,
                     protocol.Dtype.BOOL)

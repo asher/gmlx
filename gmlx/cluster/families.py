@@ -258,11 +258,23 @@ class _HunyuanLoop(PlainLoop):
 
 
 class _MiniMaxM3Loop(PlainLoop):
+    """One mask for every layer, as the trunk builds it from layer 0's
+    cache, a plain layer's. A decode batch holds a cache per row on an MSA
+    layer (BatchMSAKVCache), whose rows each build their own mask, so a
+    segment builds its mask from its first plain layer's cache."""
+
     def begin(self, trunk, inputs, cache, kw):
         if kw.get("mask") is not None:
             raise ValueError("a split MiniMax-M3 trunk builds its own mask; "
                              "it takes none from the caller")
         return super().begin(trunk, inputs, cache, kw)
+
+    def local_aux(self, trunk, h, cache_seg, start, end, carry):
+        caches = segment_caches(cache_seg, start, end)
+        plain = [c for i, c in zip(range(start, end), caches)
+                 if not getattr(trunk.layers[i].self_attn, "msa", False)]
+        mod = trunk_module(trunk, self.trunk_classes)
+        return {FULL: mod.create_attention_mask(h, (plain or caches)[0])}
 
     def layer_cache(self, owner, trunk, i):
         from gmlx.cache.kv_cache import KVCache
@@ -635,6 +647,37 @@ _PICK_BYTES = 4
 _ROW_BYTES = 8
 
 
+def _no_picks(like):
+    """A row of no key picks, shaped and typed as ``like``: every entry -1
+    in its dtype, which no key index reaches."""
+    return mx.full(like.shape, -1, mx.int32).astype(like.dtype)
+
+
+def _picks_wire(picks):
+    """A decode batch's key picks by row, a list as the Hy4 trunk returns
+    them for a cache per row, as one carry tensor: the rows in order, a row
+    with no picks (its keys within ``index_topk``) as :func:`_no_picks`.
+    None when no row has picks; picks already one tensor pass as they are."""
+    if not isinstance(picks, (list, tuple)):
+        return picks
+    have = [p for p in picks if p is not None]
+    if not have:
+        return None
+    none = _no_picks(have[0])
+    return mx.concatenate([none if p is None else p for p in picks], axis=0)
+
+
+def _picks_by_row(picks, n: int):
+    """:func:`_picks_wire`'s tensor as the list by row the trunk reads, or
+    None when no row has picks."""
+    if picks is None:
+        return None
+    if picks.shape[0] != n:
+        raise ClusterProtocolError(f"key picks of {picks.shape[0]} rows for a batch of {n}")
+    empty = mx.all((picks == _no_picks(picks[:1])).reshape(n, -1), axis=1).tolist()
+    return [None if e else picks[i:i + 1] for i, e in enumerate(empty)]
+
+
 def _engram_bytes(trunk) -> int:
     """A token's n-gram row ids, ``[modules, cols]`` as the hash's offsets
     are shaped, or 0 without engram layers."""
@@ -738,7 +781,10 @@ class _DeepseekV4Loop(_WideLoop):
 class _HyV4Loop(_WideLoop):
     """A layer without an indexer reuses the key picks of the indexer
     layer before it, so the picks ride as carry. One mask from the
-    segment's first latent cache."""
+    segment's first latent cache. A decode batch holds an entry per row
+    (BatchHyV4KVCache), where the trunk plans a mask per row and picks
+    keys per row (HyV4Model.row_plans); a segment does the same, and the
+    picks cross a cut as one tensor (``_picks_wire``)."""
 
     def begin(self, trunk, inputs, cache, kw):
         mod = trunk_module(trunk, self.trunk_classes)
@@ -757,17 +803,27 @@ class _HyV4Loop(_WideLoop):
 
     def local_aux(self, trunk, h, cache_seg, start, end, carry):
         mod = trunk_module(trunk, self.trunk_classes)
-        latent, _ = mod.split_cache(segment_caches(cache_seg, start, end)[0])
+        first = segment_caches(cache_seg, start, end)[0]
+        if isinstance(first, mod.BatchHyV4KVCache):
+            return trunk.row_plans(h[:, :, 0, :], first.rows)[0]
+        latent, _ = mod.split_cache(first)
         return mod.create_attention_mask(h[:, :, 0, :], latent, return_array=True)
 
     def layers(self, trunk, h, cache_seg, start, end, aux, carry):
+        mod = trunk_module(trunk, self.trunk_classes)
+        caches = segment_caches(cache_seg, start, end)
+        rows = isinstance(caches[0], mod.BatchHyV4KVCache)
         top_k = carry.get("top_k")
+        if rows:
+            top_k = _picks_by_row(top_k, len(caches[0].rows))
         pending = prev = None
-        for i, c in zip(range(start, end), segment_caches(cache_seg, start, end)):
+        for i, c in zip(range(start, end), caches):
             prev = trunk.layers[i]
             pending, top_k = prev.body(h, pending, aux, c, top_k=top_k)
         if pending is not None:
             h = prev.close(pending)
+        if rows:
+            top_k = _picks_wire(top_k)
         return h, {} if top_k is None else {"top_k": top_k}
 
     def end(self, trunk, h, carry, kw):

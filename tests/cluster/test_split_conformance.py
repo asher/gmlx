@@ -34,13 +34,16 @@ IDENT = "ab" * 32
 P1 = [5, 9, 30, 41, 7, 60, 12]
 P2 = [3, 8, 22, 17, 50, 2, 33]
 P3 = [14, 27, 4, 55, 9]
-# MiniMax M3's sparse attention selects blocks per row from its own cache
-# state and takes one row at a time. The wide families' caches have no
-# batch form: the engine prefills their rows one at a time and merges
+# MiniMax M3's sparse attention layers and the wide families' caches have
+# no batch form: the engine prefills their rows one at a time and merges
 # them (MERGED), or decodes one request at a time (HY4-Flash, whose
 # attention takes one row's positions).
 BATCHED = sorted(set(CONFIGS) - {"minimax_m3"} - WIDE)
-MERGED = ["deepseek_v4", "deepseek_v41", "glm5_next", "hy_v4"]
+MERGED = ["deepseek_v4", "deepseek_v41", "glm5_next", "hy_v4", "minimax_m3"]
+# Families whose merged rows decode on a cache per row (BatchHyV4KVCache,
+# BatchMSAKVCache), each with its own mask and key picks: a segment may
+# open on such a layer, so they run at every cut.
+ROWS = ["hy_v4", "minimax_m3"]
 # Families whose trunk takes keep_last itself and whose adapter cuts the
 # columns in the trunk's own order.
 TRUNK_ORDER = frozenset({"gemma4_text"})
@@ -388,10 +391,13 @@ def merged_rows(model, step=_step):
     return outs
 
 
-@pytest.mark.parametrize("fam", MERGED)
-def test_rows_prefilled_one_at_a_time_and_merged_run_as_the_whole_model(split_env, fam):
-    # Cut 2 puts pooled layers on both sides.
-    env = split_env(fam, 2, mx.float32)
+# Cut 2 puts pooled layers on both sides; ROWS run at every cut.
+MERGED_CUTS = [(f, c) for f in MERGED for c in (_cuts(f) if f in ROWS else [2])]
+
+
+@pytest.mark.parametrize("fam,cut", MERGED_CUTS, ids=[f"{f}-cut{c}" for f, c in MERGED_CUTS])
+def test_rows_prefilled_one_at_a_time_and_merged_run_as_the_whole_model(split_env, fam, cut):
+    env = split_env(fam, cut, mx.float32)
     _same(merged_rows(env.ref), merged_rows(env.head), "merged")
 
 
@@ -546,23 +552,12 @@ def test_a_request_joining_a_split_through_a_state_slot_list_decodes_as_the_whol
     assert got == want
 
 
-# Splits whose pooled layers all sit on the follower: the coordinator's
-# own layers hold no pooled cache.
-POOLS_THERE = [("deepseek_v4", 1), ("deepseek_v41", 2), ("glm5_next", 1)]
-
-
-@pytest.mark.parametrize("fam,cut", POOLS_THERE, ids=[f"{f}-cut{c}" for f, c in POOLS_THERE])
-def test_a_split_whose_pooled_layers_are_all_on_the_follower_prefills_one_row(
-        split_env, monkeypatch, fam, cut):
-    """A pooled cache has no batch form, so the serve admission forms the
-    prompt batches of a model that holds one a row at a time. At a decode
-    width of 16 two requests arriving together would share a prompt batch;
-    the follower's answer for its own caches, which the LOAD's reply
-    carries, keeps the split at one row, and it serves as the whole
-    model."""
+def _serve_gates(monkeypatch):
+    """The serve admission at a decode width of 16, its gates installed in
+    the order serve installs them."""
     from gmlx.cache.apc_pooling import (install_batched_cachelist_admission,
                                         install_one_row_decode_gate,
-                                        install_pooled_prefill_batch_gate, model_has_pools)
+                                        install_pooled_prefill_batch_gate)
     from gmlx.spec import engine as spec_engine
 
     monkeypatch.setattr(ar, "_extend_cache", ar._extend_cache)
@@ -574,19 +569,60 @@ def test_a_split_whose_pooled_layers_are_all_on_the_follower_prefills_one_row(
     # tail, and the armed whole runs fewer rows in its last layers; a
     # split runs every row, so it is compared with the unarmed whole.
     monkeypatch.setenv("GMLX_DS41_PREFILL_TAIL", "0")
-    # In the order serve installs them.
     spec_engine._install_apc_manager_stash()
     install_pooled_prefill_batch_gate()
     install_one_row_decode_gate()
     install_batched_cachelist_admission()
-    env = split_env(fam, cut, mx.float32)
-    assert not model_has_pools(env.head)
+
+
+def _wide_join_as_whole(env):
+    """Two requests arriving together and a third joining their decode,
+    under :func:`_serve_gates`: prompt batches of one row, and the split's
+    tokens and logprobs the whole model's."""
     first = [(P1 + P2, 6), (P3[:3], 3)]
     want = _serve_join(_served(env.ref), first)
     got = _serve_join(_served(env.head), first)
     assert want[0] == got[0] == (16, 1)
     assert [len(r) for r in got[1]] == [6, 3, 4]
     assert got == want
+
+
+# Splits whose layers with no batch form (pooled, MSA) all sit on the
+# follower: the coordinator's own layers hold none.
+POOLS_THERE = [("deepseek_v4", 1), ("deepseek_v41", 2), ("glm5_next", 1), ("minimax_m3", 1)]
+
+
+@pytest.mark.parametrize("fam,cut", POOLS_THERE, ids=[f"{f}-cut{c}" for f, c in POOLS_THERE])
+def test_a_split_whose_layers_with_no_batch_form_are_all_on_the_follower_prefills_one_row(
+        split_env, monkeypatch, fam, cut):
+    """A pooled or MSA cache has no batch form, so the serve admission
+    forms the prompt batches of a model that holds one a row at a time. At
+    a decode width of 16 two requests arriving together would share a
+    prompt batch; the follower's answer for its own caches, which the
+    LOAD's reply carries, keeps the split at one row, and it serves as the
+    whole model."""
+    from gmlx.cache.apc_pooling import refuses_prompt_batch
+
+    _serve_gates(monkeypatch)
+    env = split_env(fam, cut, mx.float32)
+    assert not refuses_prompt_batch(env.head.make_cache())
+    _wide_join_as_whole(env)
+
+
+# ROWS at every cut that POOLS_THERE does not run.
+ROW_CUTS = [(f, c) for f in ROWS for c in _cuts(f) if (f, c) not in POOLS_THERE]
+
+
+@pytest.mark.parametrize("fam,cut", ROW_CUTS, ids=[f"{f}-cut{c}" for f, c in ROW_CUTS])
+def test_requests_decoding_on_a_cache_per_row_across_a_split_decode_as_the_whole_model(
+        split_env, monkeypatch, fam, cut):
+    """Under the serve admission at a decode width of 16, the rows of Hy4
+    and of MiniMax-M3's MSA layers join the decode batch as a cache per
+    row, and a short row reaches Hy4's index_topk keys later than a long
+    one. Each segment builds the masks and passes the key picks the whole
+    model does, at every cut."""
+    _serve_gates(monkeypatch)
+    _wide_join_as_whole(split_env(fam, cut, mx.float32))
 
 
 def test_a_prefix_copy_of_a_segment_of_recurrent_layers_only_restores_as_the_whole_model(
