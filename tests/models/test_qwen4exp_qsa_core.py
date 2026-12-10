@@ -6,6 +6,9 @@ from __future__ import annotations
 
 import functools
 import os
+import subprocess
+import sys
+from pathlib import Path
 
 import mlx.core as mx
 import numpy as np
@@ -130,11 +133,30 @@ def test_a_masked_tail_row_is_not_read():
     assert _same(qc.qsa_core_attend(*args), _gathered(*args))
 
 
+# A child per override: MLX reads MLX_SDPA_BLOCKS once, at its first
+# sdpa, as the kernels do. It then sets another, which neither follows.
+_OVERRIDE_CHILD = r"""
+import os
+import sys
+
+sys.path.insert(0, sys.argv[1])
+import test_qwen4exp_qsa_core as t
+
+for _ in range(2):
+    args = t._case(seed=11)
+    if not t._same(t.qc.qsa_core_attend(*args), t._gathered(*args)):
+        sys.exit(f"MLX_SDPA_BLOCKS={os.environ['MLX_SDPA_BLOCKS']}")
+    os.environ["MLX_SDPA_BLOCKS"] = "96"
+"""
+
+
 @pytest.mark.parametrize("blocks", ["64", "200"])
-def test_the_mlx_block_override_is_followed(monkeypatch, blocks):
-    monkeypatch.setenv("MLX_SDPA_BLOCKS", blocks)
-    args = _case(seed=11)
-    assert _same(qc.qsa_core_attend(*args), _gathered(*args))
+def test_the_mlx_block_override_is_followed(blocks):
+    env = {**os.environ, "MLX_SDPA_BLOCKS": blocks}
+    r = subprocess.run(
+        [sys.executable, "-c", _OVERRIDE_CHILD, str(Path(__file__).parent)],
+        env=env, capture_output=True, text=True, timeout=600)
+    assert r.returncode == 0, r.stderr[-3000:]
 
 
 def test_inputs_the_kernels_do_not_read_are_declined(monkeypatch):

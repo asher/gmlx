@@ -13,6 +13,7 @@ cache. ``qsa_dense_attend`` reads them in place the same way, with the
 arithmetic of the kernel MLX takes for that key count (one pass, or the two
 passes), in place of sdpa over a float32 copy of the whole K and V.
 """
+import functools
 import os
 
 import mlx.core as mx
@@ -330,13 +331,20 @@ def _two_pass_blocks(n_simds: int, n_keys: int):
                 blocks = 512
             elif n_keys >= 65536:
                 blocks = 1024
-    try:
-        forced = int(os.environ.get("MLX_SDPA_BLOCKS", "0") or 0)
-    except ValueError:
-        forced = 0
+    forced = _forced_blocks()
     if forced > 0:
         blocks = (forced + 31) // 32 * 32
     return blocks
+
+
+@functools.cache
+def _forced_blocks() -> int:
+    """``MLX_SDPA_BLOCKS``, read once: MLX keeps its first read of the
+    variable for the process, so a later change moves neither."""
+    try:
+        return int(os.environ.get("MLX_SDPA_BLOCKS", "0") or 0)
+    except ValueError:
+        return 0
 
 
 _HALF = (mx.bfloat16, mx.float16)
