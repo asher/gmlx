@@ -306,7 +306,7 @@ def test_the_keep_check_measures_after_the_shed_settles(monkeypatch):
     pool._seam = seam
     seen: list = []
 
-    def keep_check(model_path, env=None, build_spec=None):
+    def keep_check(model_path, env=None, build_spec=None, settle=True):
         seen.append(pool.shed_segment_bytes())
         go.set()
     monkeypatch.setattr(pool, "_keep_check", keep_check)

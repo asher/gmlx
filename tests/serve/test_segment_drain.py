@@ -368,7 +368,7 @@ def test_a_mode_check_short_by_busy_segments_drains_them_and_keeps_all_in_memory
     def short() -> bool:
         return seg is None or not seg.gone.is_set()
     if step == "experts":
-        def keep_check(model_path, env=None, build_spec=None):
+        def keep_check(model_path, env=None, build_spec=None, settle=True):
             if not short():
                 return budget.WireCheck(8 * GB, 20 * GB, 0, None), None, 0
             return (budget.WireCheck(8 * GB, 20 * GB, 0, None, reason="unwired",
