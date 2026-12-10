@@ -512,7 +512,9 @@ def _scan(buf, path, size, include_tensors, limit,
     h.hold(_BASE)
     kv: dict = {}
     skipped: dict = {}
-    h.need(off, n_kv * _LEAST_KV, f"{n_kv} keys")
+    if until is None:
+        # A scan to a key reads no further, and each read checks its end.
+        h.need(off, n_kv * _LEAST_KV, f"{n_kv} keys")
     for _ in range(n_kv):
         key, off = h.string(off, "a key")
         (vtype,) = h.unpack("<I", off, "a value type")
