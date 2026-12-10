@@ -36,8 +36,8 @@ P2 = [3, 8, 22, 17, 50, 2, 33]
 P3 = [14, 27, 4, 55, 9]
 # MiniMax M3's sparse attention layers and the wide families' caches have
 # no batch form: the engine prefills their rows one at a time and merges
-# them (MERGED), or decodes one request at a time (HY4-Flash, whose
-# attention takes one row's positions).
+# them (MERGED). HY4-Flash's rows decode in one batch, each at its own
+# position (FLASH_CUTS).
 BATCHED = sorted(set(CONFIGS) - {"minimax_m3"} - WIDE)
 MERGED = ["deepseek_v4", "deepseek_v41", "glm5_next", "hy_v4", "minimax_m3"]
 # Families whose merged rows decode on a cache per row (BatchHyV4KVCache,
@@ -556,7 +556,6 @@ def _serve_gates(monkeypatch):
     """The serve admission at a decode width of 16, its gates installed in
     the order serve installs them."""
     from gmlx.cache.apc_pooling import (install_batched_cachelist_admission,
-                                        install_one_row_decode_gate,
                                         install_pooled_prefill_batch_gate)
     from gmlx.spec import engine as spec_engine
 
@@ -571,7 +570,6 @@ def _serve_gates(monkeypatch):
     monkeypatch.setenv("GMLX_DS41_PREFILL_TAIL", "0")
     spec_engine._install_apc_manager_stash()
     install_pooled_prefill_batch_gate()
-    install_one_row_decode_gate()
     install_batched_cachelist_admission()
 
 
@@ -623,6 +621,27 @@ def test_requests_decoding_on_a_cache_per_row_across_a_split_decode_as_the_whole
     model does, at every cut."""
     _serve_gates(monkeypatch)
     _wide_join_as_whole(split_env(fam, cut, mx.float32))
+
+
+# Every cut of HY4-Flash, past its first engram layer.
+FLASH_CUTS = [("hy_v4_flash", c) for c in _cuts("hy_v4_flash")]
+
+
+@pytest.mark.parametrize("fam,cut", FLASH_CUTS, ids=[f"{f}-cut{c}" for f, c in FLASH_CUTS])
+def test_hy4_flash_requests_decoding_together_across_a_split_decode_as_the_whole_model(
+        split_env, monkeypatch, fam, cut):
+    """Under the serve admission at a decode width of 16, two HY4-Flash
+    requests decode in one batch and a third joins it, each row at its
+    own position on the full and the sliding layers. Each segment reads
+    the rows' positions as the whole model does, at every cut."""
+    _serve_gates(monkeypatch)
+    env = split_env(fam, cut, mx.float32)
+    first = [(P1 + P2, 6), (P3[:3], 3)]
+    want = _serve_join(_served(env.ref), first)
+    got = _serve_join(_served(env.head), first)
+    assert want[0][0] == got[0][0] == 16
+    assert [len(r) for r in got[1]] == [6, 3, 4]
+    assert got == want
 
 
 def test_a_prefix_copy_of_a_segment_of_recurrent_layers_only_restores_as_the_whole_model(
