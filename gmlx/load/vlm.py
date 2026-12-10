@@ -6496,7 +6496,9 @@ def load_vlm_model(
                       **float_dtype_rules(model_type),
                       source_key=source_key,
                       active_before=active_before,
-                      deferred_tables=load_table_sources(pf.shards, llm_arch),
+                      deferred_tables=load_table_sources(
+                          pf.shards, llm_arch,
+                          holds=None if segment is None else segment.holds),
                       hadamard=hadamard_targets_for(
                           llm_meta, llm_arch, llm_shapes),
                       before_load=before_load)

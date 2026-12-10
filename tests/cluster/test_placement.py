@@ -421,6 +421,45 @@ def test_an_engram_table_a_segment_reads_from_the_file_is_held_by_no_mac(engram_
     assert priced().shared_bytes == TABLE
 
 
+def test_an_f8_engram_table_a_whole_load_holds_is_read_from_the_file_by_a_segment(
+        tmp_path, monkeypatch):
+    """A whole Hy4-flash load that fits holds its F8_E4M3 engram table as
+    its bytes. A segment's load reads it from the file, even one cleared
+    to hold tables, and the planner prices it held by no Mac."""
+    import gmlx.device as device
+    import gmlx.stream.table_stream as ts
+    from gmlx.stream.table_pread import deferred_tables, load_table_sources, ram_tables
+    from helpers import mint_type43_gguf
+
+    name, rows, dims, layer = "per_layer_token_embd.weight", 64, 96, 4 * 42
+    path = str(tmp_path / "hy.gguf")
+    mint_type43_gguf(path, [*[(f"blk.{i}.ffn_up.weight", (1024,), "STQ1_0", None)
+                              for i in range(4)],
+                            (name, (dims, rows), "F8_E4M3", None)], arch="hy_v4_flash")
+    monkeypatch.setenv("GMLX_TABLE_MAX_BUFFER", str(1 << 40))
+    monkeypatch.delenv("GMLX_STREAM_PLE", raising=False)
+    monkeypatch.setattr(ts, "_FOR_MEMORY", set())
+    monkeypatch.setattr(device, "stream_budget_bytes", lambda: 1 << 40)
+    monkeypatch.setattr(placement, "_per_layer_kv", lambda cfg, costs, n: (((),) * n, ()))
+    spec = _spec(4, (2, 3))
+    kw = dict(budget=1 << 40, latched=False)
+    assert (deferred_tables([path], "hy_v4_flash", **kw),
+            list(ram_tables([path], "hy_v4_flash", **kw))) == ({}, [name])
+
+    follower = segment.Segment.of(spec, 2, 4)
+    assert list(deferred_tables([path], "hy_v4_flash", holds=follower.holds, **kw)) == [name]
+    assert ram_tables([path], "hy_v4_flash", holds=follower.holds, **kw) == {}
+    src = load_table_sources([path], "hy_v4_flash", hold=True, holds=follower.holds)
+    assert list(src) == [name] and not src[name].in_ram
+    assert segment.held_bytes([path], follower) == 2 * layer
+    costs = placement.layer_costs_of(path, spec, ctx=64, priced=({}, None, None, False))
+    assert (costs.weights, costs.shared_bytes) == ((layer,) * 4, 0)
+    # A model set to keep its tables in memory holds it on every Mac.
+    memory = {"GMLX_STREAM_PLE": "memory"}
+    assert placement.layer_costs_of(path, spec, ctx=64, env=memory,
+                                    priced=({}, None, None, False)).shared_bytes == rows * dims
+
+
 def test_a_model_type_that_is_not_split_plans_local(llama, monkeypatch):
     import gmlx.cluster.contract as contract
 

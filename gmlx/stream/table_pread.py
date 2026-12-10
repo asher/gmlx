@@ -300,9 +300,12 @@ def deferred_tables(shards: list[str], arch: str | None,
     check before it cleared for the hold. ``budget`` defaults to the
     device stream budget. ``holds``, a test on tensor names, is a load of
     part of the file (a split model's segment): its tables and the bytes
-    it reads stand for the file's. A function of the files, the build and
-    the budget: the wire load calls it for the skip list, the model
-    install for the sources."""
+    it reads stand for the file's, and no arch's hold rule applies to it
+    (``table_stream.holds_tables``), so it reads them from the file
+    whenever the rest of it fits, as the planner prices each range; a
+    model set to ``tables: memory`` still holds them. A function of the
+    files, the build and the budget: the wire load calls it for the skip
+    list, the model install for the sources."""
     from .table_stream import latched as table_latch
     from .table_stream import tables_read_ahead, unflagged_tables_stream
 
@@ -316,10 +319,12 @@ def deferred_tables(shards: list[str], arch: str | None,
         return {}
     if latched is None:
         latched = table_latch()
+    # The arch whose hold rule the load follows: none for a segment.
+    rule = arch if holds is None else None
     # The tables the load may hold as their bytes, when nothing reads them
     # from the file: a stream flag leaves them to the file, as before.
     ram = (set() if latched or not hold else
-           {n for n in held if _ram_candidate(arch, sources[n], cap, env)})
+           {n for n in held if _ram_candidate(rule, sources[n], cap, env)})
     if (not latched and len(held) - len(ram) < len(sources)
             and tables_read_ahead(arch)):
         if budget is None:
@@ -334,7 +339,7 @@ def deferred_tables(shards: list[str], arch: str | None,
             text = _held_bytes(shards, holds)
         tbytes = sum(s.nbytes for s in sources.values())
         if text and unflagged_tables_stream(shards[0], text, tbytes, budget,
-                                            env, arch):
+                                            env, rule):
             return sources
         if budget is None or not text or text > budget:
             # A load over the budget whole reads them from the file.
