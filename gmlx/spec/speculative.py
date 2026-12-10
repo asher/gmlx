@@ -4234,11 +4234,18 @@ def _lift_live_cache(cache):
     mid-decode admission ('BufferedRotatingKVCache' object has no
     attribute 'extend', 2026-08-25 soak). Lift through the class's own
     merge, as _lift_injected_cache does for the incoming side; CacheList
-    members lift individually so the list object survives."""
+    members lift individually so the list object survives. A list whose
+    lead member sets ``merge_entries`` (hy_v4's latent with its indexer
+    cache) lifts whole instead, as ``CacheList.merge`` takes it: the entry
+    becomes the one row of the batch, where a member lifted alone left the
+    row form inside a list the attention does not read."""
     members = getattr(cache, "caches", None)
     if isinstance(members, (tuple, list)):
-        if not all(_batch_capable(m) for m in members):
-            cache.caches = tuple(_lift_live_cache(m) for m in members)
+        if all(_batch_capable(m) for m in members):
+            return cache
+        if getattr(type(members[0]), "merge_entries", None) is not None:
+            return type(cache).merge([cache])
+        cache.caches = tuple(_lift_live_cache(m) for m in members)
         return cache
     if _packed_single(cache):
         from gmlx.spec.kv_quant import lift_single_cache
