@@ -100,6 +100,40 @@ def test_the_read_ahead_touches_its_pages_in_the_file_and_in_the_table(
     assert ra.stats["pages"] == len(want)
 
 
+def test_a_drop_s_read_ahead_reads_on_two_readers_while_a_load_runs(
+        tmp_path, monkeypatch):
+    """A read-ahead a held table's drop built splits each submission over
+    2 readers while a model load runs, and over all 16 once the load
+    ends. Any other read-ahead reads on all 16 throughout."""
+    import gmlx.stream.table_hold as th
+
+    monkeypatch.setattr(th, "_LOADS", 0)
+    page = os.sysconf("SC_PAGE_SIZE")
+    path = tmp_path / "table.gguf"
+    path.write_bytes(b"\0" * (page * 64))
+    tokens = list(range(64))
+
+    def readers(ra):
+        calls: list = []
+        read = ra._read
+        ra._read = lambda pages: calls.append(len(pages)) or read(pages)
+        ra.submit([(tokens, 1, len(tokens))])
+        assert ra.wait(10.0)
+        return len(calls)
+
+    drop = tra.TableReadAhead(str(path), 0, 64, page, _RowIsToken(),
+                              workers=16, for_drop=True)
+    other = tra.TableReadAhead(str(path), 0, 64, page, _RowIsToken(),
+                               workers=16)
+    try:
+        with th.loading():
+            assert readers(drop) == 2 and readers(other) == 16
+        assert readers(drop) == 16 and readers(other) == 16
+    finally:
+        drop.close()
+        other.close()
+
+
 def test_a_close_waits_for_a_reader_on_the_mapping(tmp_path):
     """A worker reads the mapped file itself, so the file stays mapped
     until it is back."""

@@ -384,6 +384,17 @@ def _kq_env_reads_live():
 
 
 @pytest.fixture(autouse=True)
+def _row_cache_bound_stays_out_of_the_process(monkeypatch):
+    # A streamed table's first row read sets mlx-kquant's row cache bound
+    # in the environment, which kq reads once: a test's read sets a copy,
+    # and the process keeps its own bound.
+    import gmlx.stream.table_stream as ts
+
+    monkeypatch.setattr(ts, "_KQ_ENV", dict(os.environ))
+    yield
+
+
+@pytest.fixture(autouse=True)
 def _no_hf_cache_writes():
     # The guard refuses each write; this fails the test that tried one,
     # even when its code caught the error.

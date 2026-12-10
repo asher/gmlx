@@ -105,9 +105,16 @@ _MTP_WIDTH_LIMIT_BY_MODEL_TYPE = {
     "glm5_next": 1,
     # HyV4FlashMTPDrafter.make_cache raises on batched left_padding.
     "hy_v4_flash": 1,
-    # The DFlash2 loader stamps hard_limit=1 for every target.
+    # The DFlash2 loader stamps hard_limit=1 for every target outside
+    # _DFLASH2_BATCH_LIMIT.
     "ricursive": 1,
 }
+# The Qwen4 native head batches up to 8 rows: its verify goes out in layer
+# groups as it is built and keeps B x block within 16 rows. Q4_K_S, summed
+# tok/s over plain: code 1.35x at 2 streams, 1.23x at 4, 1.15x at 8; prose
+# 1.01x to 1.09x. Qwen3.8-Flash-Next, the same model_type, is not measured
+# there and keeps 1 (_qwen4exp_width_family).
+_QWEN4_MTP_BATCH_CAP = 8
 # Unknown arch: cap conservatively rather than opting a new family into the
 # losing regime. Uncapped is earned by measurement, not inherited by default.
 _MTP_WIDTH_CAP_FALLBACK = 2
@@ -154,6 +161,7 @@ def _drafter_block_depths(native_total, preferred_total=None) -> tuple[int, int]
 
 def _stamp_mtp_width_cap(drafter, model_type: str, *, target=None,
                          hard_limit: int | None = None,
+                         measured_cap: int | None = None,
                          log=loadlog.verbose_print):
     """Stamp mtp_width_cap / mtp_width_limit for the runtime gate.
 
@@ -161,7 +169,9 @@ def _stamp_mtp_width_cap(drafter, model_type: str, *, target=None,
     forwards attribute reads but a setattr would land on the wrapper.
     A routed-expert ``target`` caps at 1 whatever its family default says.
     ``hard_limit`` is a drafter-imposed ceiling (the B=1-only DFlash
-    drafters) that replaces the family's table row.
+    drafters) that replaces the family's table row. ``measured_cap`` is a
+    cap a served A/B earned for this drafter on this target; it replaces the
+    family row and the routed-expert cap.
     MLX_VLM_GGUF_SPEC_WIDTH_CAP (per-model config, load-window env) overrides
     both and is itself clamped by the hard limit. MLX_VLM_GGUF_CONTEXT_COPY
     (same window) stamps the model's context_copy key: ``1`` on, ``0`` off,
@@ -181,7 +191,9 @@ def _stamp_mtp_width_cap(drafter, model_type: str, *, target=None,
     # both measured MoE families lose the trade above B=1. Structural, so a new
     # MoE arch inherits it without a table row; dense stays family-defaulted.
     target_moe = target is not None and model_is_moe(target)
-    if cap != 1 and target_moe:
+    if measured_cap is not None:
+        cap = int(measured_cap)
+    elif cap != 1 and target_moe:
         log(f"[mtp] width cap: routed-expert target -> 1 "
             f"(family default was {cap or 'uncapped'})")
         cap = 1
@@ -199,6 +211,9 @@ def _stamp_mtp_width_cap(drafter, model_type: str, *, target=None,
     try:
         drafter.mtp_width_cap = cap
         drafter.mtp_width_limit = limit
+        # A measured batch width also parks a batch that stops paying
+        # (speculative._BatchPark).
+        drafter.batch_park = measured_cap is not None and cap != 1
         # Read by the mixed-batch policy (speculative._mixed_policy).
         drafter.mtp_target_moe = bool(target_moe)
         # The model's context_copy config key (load-window env), read by
@@ -922,6 +937,27 @@ def _load_qwen4exp_mtp_drafter(
         active_before=active_before, log=log)
 
 
+def _qwen4exp_width_family(config) -> str:
+    """The batch width family of a qwen4_exp target: "qwen4" for a Qwen4
+    file, whose widths are measured, else "qwen4_exp" (Qwen3.8-Flash-Next),
+    which speculates for one request."""
+    from gmlx.models.qwen4_exp.model import is_qwen4
+
+    return "qwen4" if is_qwen4(config) else "qwen4_exp"
+
+
+def _stamp_qwen4exp_mtp_width_cap(drafter, config, *, target=None,
+                                  log=loadlog.verbose_print):
+    """The qwen4exp MTP head's width cap on the target of ``config``:
+    _QWEN4_MTP_BATCH_CAP on Qwen4, 1 that no setting raises on
+    Qwen3.8-Flash-Next."""
+    if _qwen4exp_width_family(config) == "qwen4":
+        return _stamp_mtp_width_cap(drafter, "qwen4_exp", target=target,
+                                    measured_cap=_QWEN4_MTP_BATCH_CAP, log=log)
+    return _stamp_mtp_width_cap(drafter, "qwen4_exp", target=target,
+                                hard_limit=1, log=log)
+
+
 def _build_qwen4exp_mtp_drafter(arrays, kquant_meta, d_arch: str | None, meta,
                                 target, target_config_dict: dict, *, source,
                                 source_key, active_before=None, n_head=None,
@@ -1011,7 +1047,8 @@ def _build_qwen4exp_mtp_drafter(arrays, kquant_meta, d_arch: str | None, meta,
     validate_drafter(drafter)
     log("[mtp] drafter bound to target embeddings + LM head")
     _patch_draft_head_quantized(drafter)
-    _stamp_mtp_width_cap(drafter, "qwen4_exp", target=target, log=log)
+    _stamp_qwen4exp_mtp_width_cap(drafter, target_config_dict, target=target,
+                                  log=log)
     log(f"[mtp] drafter: {drafter.prepare_runtime()} float32-row projections")
     return drafter
 
@@ -1733,6 +1770,41 @@ _DFLASH2_ROW_FLOOR = {
 }
 
 
+# DFlash 2 batch width by target family (_dflash2_width_family): the
+# drafter keeps one ring a row and drafts every row in one forward, B x
+# block within _BATCH_ROWS, up to the limit. Other families, Qwen3.8-Flash-
+# Next included, stay one row (hard limit 1).
+_DFLASH2_BATCH_LIMIT = {
+    "qwen4": 8,
+}
+# The widest batch that speculates by default. Qwen4 Q4_K_S, summed tok/s
+# over plain: 2 streams code 1.37x, prose 1.00x; 4 streams code 1.19x,
+# prose 0.97x; 8 streams 0.97x to 1.00x. speculative_width_cap widens it
+# to the limit.
+_DFLASH2_BATCH_CAP = {
+    "qwen4": 2,
+}
+
+
+def _dflash2_width_family(target_config_dict: dict) -> str:
+    """The key of a DFlash 2 target in the batch width tables: its
+    model_type, or _qwen4exp_width_family's for a qwen4_exp target."""
+    family = str(target_config_dict.get("model_type") or "dflash2")
+    if family == "qwen4_exp":
+        return _qwen4exp_width_family(target_config_dict)
+    return family
+
+
+def _stamp_dflash2_width_cap(drafter, family: str, *, target=None,
+                             log=loadlog.verbose_print):
+    """The DFlash 2 drafter's width cap and limit on a ``family`` target."""
+    limit = _DFLASH2_BATCH_LIMIT.get(family)
+    return _stamp_mtp_width_cap(
+        drafter, family, target=target, hard_limit=limit or 1,
+        measured_cap=_DFLASH2_BATCH_CAP.get(family) if limit else None,
+        log=log)
+
+
 def _dflash2_row_floor(model_type) -> float:
     """GMLX_DFLASH_ROW_FLOOR, else the family's row, else 0 (no cut)."""
     floor = env_float("GMLX_DFLASH_ROW_FLOOR", -1.0)
@@ -1816,9 +1888,8 @@ def _load_dflash2_drafter(
     log("[mtp] dflash2 drafter bound; target capture layers wired"
         + (f"; row floor {drafter.row_floor:g}" if drafter.row_floor else ""))
     _patch_draft_head_quantized(drafter, "lm_head")
-    _stamp_mtp_width_cap(
-        drafter, str(target_config_dict.get("model_type") or "dflash2"),
-        target=target, hard_limit=1, log=log)
+    _stamp_dflash2_width_cap(drafter, _dflash2_width_family(target_config_dict),
+                             target=target, log=log)
     return drafter
 
 

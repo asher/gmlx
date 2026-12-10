@@ -115,13 +115,21 @@ before its token limit.
 | Drafter | Default cap |
 |---------|-------------|
 | A native head on a dense Qwen model, the gemma-4 assistant drafter, and any family without a default of its own | 2 |
-| Any mixture-of-experts model | 1 |
-| The heads of Hy3, DeepSeek-V4, Muse Glimmer, Nemotron-H, Qwen3.8-Flash-Next and GLM-5.3-Flash, every DFlash drafter and the DFly2 drafters of Hy4 and Hy4-flash | 1, which no setting raises |
+| Any mixture-of-experts model, except Qwen4 | 1 |
+| The native head of Qwen4 | 8 |
+| The DFlash 2 drafter of Qwen4 | 2, which a setting raises to 8 at most |
+| The heads of Hy3, DeepSeek-V4, Muse Glimmer, Nemotron-H, Qwen3.8-Flash-Next and GLM-5.3-Flash, other DFlash drafters, Hy4 DFly2 drafters | 1, which no setting raises |
 
-A DFlash drafter therefore drafts only for a request that decodes alone,
-and two or more requests decode without speculation. The native head of a
-dense Qwen model drafts for up to 2 requests, and 3 or more decode without
-speculation.
+A DFlash drafter other than Qwen4's therefore drafts only for a request
+that decodes alone, and two or more requests decode without speculation.
+The native head of a dense Qwen model drafts for up to 2 requests, and 3
+or more decode without speculation. On Qwen4, up to 8 requests speculate
+together with the native head and up to 2 with the DFlash 2 drafter. A
+batch whose rounds give fewer tokens a second than plain decode would
+switches to plain decode for a while, then tries again
+([parking](internals/speculative-batching.md#parking-a-batch-that-speculates-slower)).
+At 2 to 8 requests, code decodes up to 37% faster than without
+speculation, and prose about as fast or up to 9% faster.
 
 [`speculative_width_cap`](config.md#modelsspeculative_width_cap) sets the
 cap for one model, and `0` removes it. `gmlx serve --speculative-width-cap N`
@@ -158,7 +166,9 @@ Qwen3.8-27B keeps its native head until you pass `--draft-gguf`.
 The block is the size the checkpoint was trained with, 8 on Qwen3.8 and 16
 on Muse Glimmer, so a round drafts 7 or 15 tokens. `--draft-block-size`
 makes it smaller. The drafter handles one request at a time, so its server
-width cap is 1.
+width cap is 1. On Qwen4 it drafts every request of a batch of up to 2 in
+one pass, and of up to 8 when `speculative_width_cap` raises its cap, with
+blocks of at most 4 tokens, 3 at 5 requests and 2 at 6 to 8.
 
 gmlx also runs the community DSpark drafters for Ternary Bonsai 2 27B,
 which draft a block in one pass too. The loader reports them as
@@ -228,26 +238,36 @@ the round checks the prompt tokens that follow in place of the drafter's
 draft. The model accepts them by the same rule as any draft. The drafter
 learns the accepted tokens and drafts the next round as usual.
 
-A copy can run longer than the drafter's draft, up to 24 tokens. The model
-checks a longer copy with other kernels than a drafter round uses, and
+A copy can run longer than the drafter's draft, up to 24 tokens, or up to
+`GMLX_CONTEXT_COPY_MAX`, at most 31. Some models copy less:
+
+- Qwen4 copies at most 7 tokens unless `GMLX_CONTEXT_COPY_MAX` is set. A
+  longer copy costs it more time than the extra tokens bring.
+- DeepSeek-V4 and GLM-5.3-Flash copy at most 5 tokens, the most they can
+  take back after a rejected draft.
+
+The model checks a longer copy with other kernels than a drafter round uses, and
 their rounding can change which token wins where the model's top two
 candidates are almost equally likely. From such a token on, the output can
 differ from a run without context copy. For a block drafter,
 `GMLX_CONTEXT_COPY_MAX` set to its draft length, 7 for a DFlash 2 drafter
 with blocks of 8, keeps the output token-identical to a run without copies.
+Qwen4 is the exception: there, copies of 7 tokens can still change
+near-tied tokens.
+
 A copy shorter than 4 tokens is not worth a round, so a value under 4
 turns copying off. A native head that drafts 2 or 3 tokens therefore has
 no copy length that keeps the output identical, other than no copies at
-all. DeepSeek-V4 and GLM-5.3-Flash copy at most 5 tokens a round, the most
-they can take back after a rejected draft.
+all.
 
 When the model rejects most of a copy, or a copy round makes tokens more
 slowly than the drafter's rounds, copying pauses for a while, longer after
-each such round in a row. At temperature 0, a copy starts at 8 tokens, or
-at one less than twice the tokens of an average drafter round when that is
-more, and doubles each time the model accepts one whole, up to that limit.
-So a copy round can add at least twice the tokens of an average drafter
-round, and a drafter that already predicts the text well keeps its rounds. When
+each such round in a row. At temperature 0, a copy starts at 8 tokens (7 on
+Qwen4), or at one less than twice the tokens of an average drafter round
+when that is more, and doubles each time the model accepts one whole, up to
+that limit. So a copy round can add at least twice the tokens of an average
+drafter round, and a drafter that already predicts the text well keeps its
+rounds. When
 sampling, the model keeps a copied token only as often as it would pick
 that token, so the copy length follows the chance that a copied token is
 kept. A copy stops where that chance gets low, and a copy runs only when
@@ -280,9 +300,13 @@ is unsure. Greedy requests match a run without speculation. On
 Nemotron-H, an explicit `--stochastic-mtp` or `stochastic_mtp: true` takes
 a faster verify, and a greedy request can then differ on a near tie.
 
-A seeded sampled run is not token-identical to the same run without
-speculation. To accept only drafts that match the token the model would
-sample, turn stochastic acceptance off:
+A seeded request run alone draws its drafts and its acceptance draws from
+keys of its seed and position, so it gives the same text on each run that
+starts from the same prompt cache state. A prompt cache hit can change the
+drafts, and with them the text. It is not token-identical to the same run
+without speculation. To accept only
+drafts that match the token the model would sample, turn stochastic
+acceptance off:
 
 ```sh
 gmlx run model.gguf --no-stochastic-mtp --temp 0.7 --seed 7 --prompt "Hello"

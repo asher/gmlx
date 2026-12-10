@@ -3036,8 +3036,9 @@ def preload_wire_check(args, *, depth: int | None,
     not wired is judged again once that memory stops rising
     (``budget.settled_wire_check``). A set that stays in memory wires in
     chunks at its install (``table_stream.guard_resident_wire``), and may
-    hold its tables as their bytes (``table_stream.allow_table_hold``).
-    A dense model, a streamed placement and GMLX_OVERCOMMIT=1 load as
+    hold its tables as their bytes (``table_stream.allow_table_hold``):
+    a per-layer table only when the page cache holds it
+    (``capacity.table_pages_cached``). A dense model, a streamed placement and GMLX_OVERCOMMIT=1 load as
     asked. Every load prices its install's own check at the depth of the
     load it makes, and names the tables it reads from the file
     (``say_tables_offloaded``)."""
@@ -3068,7 +3069,10 @@ def preload_wire_check(args, *, depth: int | None,
         return
     from gmlx.device import stream_budget_bytes
     from gmlx.load.discovery import text_tensor_bytes
-    from gmlx.serve.capacity import deferred_table_bytes, streamed_table_bytes
+    from gmlx.serve.capacity import (deferred_table_bytes,
+                                     gathered_hold_bytes,
+                                     streamed_table_bytes,
+                                     table_pages_cached)
     from gmlx.stream.table_stream import stream_ple_env
 
     text = text_tensor_bytes(path)
@@ -3097,11 +3101,16 @@ def preload_wire_check(args, *, depth: int | None,
              else bmod.kv_room_bytes(path, step=plain, depth=depth_without_mtp,
                                      resident=True))
     hold = bool(drafter) and _drafter_holds_experts(args, path)
+    # A per-layer table held by the arch's rule is held only on a set
+    # that fits whole, and only from the page cache: from the disk, the
+    # load reads it from the file, and its read-ahead fills the cache.
+    gathered = gathered_hold_bytes(path) if tables else 0
     check = bmod.settled_wire_check(lambda: bmod.check_wire_with_tables(
         text - deferred + extra, tables, drafter,
         auto=auto, room_bytes=room.bytes, alone_room_bytes=alone.bytes,
         kept_streamed=_run_mode(args) == "vlm_mtp",
-        budget=stream_budget_bytes(), hold=hold))
+        budget=stream_budget_bytes(), hold=hold,
+        held_tables=bool(gathered)))
     from gmlx.load import loadlog
 
     if check.mtp_off:
@@ -3115,8 +3124,11 @@ def preload_wire_check(args, *, depth: int | None,
     if check.fits:
         guard_resident_wire(path, room=room)
         # Judged with the tables the load holds as their bytes.
-        allow_table_hold(path, not check.table_bytes)
-        say_tables_offloaded(path, deferred + check.table_bytes)
+        cold = (bool(gathered) and not check.table_bytes
+                and not table_pages_cached(path))
+        allow_table_hold(path, not check.table_bytes and not cold)
+        say_tables_offloaded(path, deferred + check.table_bytes
+                             + (gathered if cold else 0))
         if check.mtp_off:
             loadlog.warn(f"[mtp] {check.mtp_off_line()}")
             args.no_speculative = True

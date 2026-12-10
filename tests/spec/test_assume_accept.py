@@ -5,11 +5,12 @@ or a consumer that stops inside a round, leaves the target cache, the drafter
 ring and the RNG key as the plain order leaves them."""
 
 import mlx.core as mx
+import numpy as np
 import pytest
 
 import gmlx.spec.speculative as sp
 
-from test_dflash2_drafter import (N_GEN, _annotated, _drafter,
+from test_dflash2_drafter import (N_GEN, SEED, _annotated, _drafter,
                                   _engine_reference, _target)
 from test_early_draft import PROMPT, _plain_rounds, _rng_keys, _run as _early_run, _same  # noqa: F401
 
@@ -157,14 +158,15 @@ def _close(a, b, exact=True):
 
 # --- counted: the accepted count read on the GPU, no assumption ---------------
 
-def _run_counted(monkeypatch, on, window=8, **kw):
+def _run_counted(monkeypatch, on, window=8, causal=None, **kw):
     """A short window, so the ring is full a few rounds in: the counted
     form reads a full window behind the live rows."""
     import test_early_draft
 
     monkeypatch.setattr(sp, "_ACCEPT_COUNTED", on)
     monkeypatch.setattr(test_early_draft, "_drafter",
-                        lambda lm: _drafter(lm, window=window))
+                        lambda lm: _drafter(lm, window=window,
+                                            is_causal=causal))
     return _run(monkeypatch, False, **kw)
 
 
@@ -204,6 +206,53 @@ def test_counted_rounds_keep_the_plain_tokens_and_state(monkeypatch, sampled,
     # Every round past the ring's fill is counted, whatever it accepted.
     assert on["stats"]["counted"] > 0
     assert on["stats"]["hit"] == 0
+
+
+@pytest.mark.parametrize("window,sampled", [(8, m) for m in MODES]
+                         + [(4096, False), (4096, "sharp")])
+def test_counted_rounds_of_a_causal_drafter_keep_the_plain_tokens_and_state(
+        monkeypatch, sampled, window):
+    """A causal drafter (a block row sees the block rows up to its own)
+    has its rounds counted on a full ring and on one shorter than the
+    window, with the plain order's tokens and state. On the short ring the
+    counted block is the plain one to rounding only (see
+    test_a_counted_block_on_a_short_ring_is_the_plain_block_to_rounding),
+    so only greedy and near-greedy draws are held to the plain tokens."""
+    import gmlx.spec.dflash_drafter as dd
+
+    monkeypatch.setattr(dd, "_COUNTED_SHORT", True)
+    plain = _run_counted(monkeypatch, False, n=96, floor=0.5, window=window,
+                         causal=True, **_kw(monkeypatch, sampled))
+    on = _run_counted(monkeypatch, True, n=96, floor=0.5, window=window,
+                      causal=True, **_kw(monkeypatch, sampled))
+    _close(plain, on)
+    assert on["stats"]["counted"] > 0
+
+
+@pytest.mark.parametrize("causal", [True, False])
+def test_counted_rounds_across_the_end_of_the_ring_buffer(monkeypatch, causal):
+    """A buffer that ends a few rows past the window: a round whose block
+    would run past its end is not counted, and the rounds keep the plain
+    order's tokens and state. A causal drafter, and one with the row index
+    forms off, read the ring only through the mask."""
+    import gmlx.spec.dflash_drafter as dd
+
+    monkeypatch.setattr(dd, "_RING_SLACK", 16)
+    monkeypatch.setattr(dd, "_COUNTED_GATHER", False)
+    real, ends = dd.DFlashAttention.ring_counted_ok, []
+
+    def spy(self, cache, block, most, ahead=0):
+        ok = real(self, cache, block, most, ahead)
+        if not ok and int(cache._idx) + ahead + block > int(cache.keys.shape[2]):
+            ends.append(int(cache._idx))
+        return ok
+
+    monkeypatch.setattr(dd.DFlashAttention, "ring_counted_ok", spy)
+    kw = dict(n=320, floor=0.5, window=241, causal=causal)
+    plain = _run_counted(monkeypatch, False, **kw)
+    on = _run_counted(monkeypatch, True, **kw)
+    _close(plain, on)
+    assert on["stats"]["counted"] > 0 and ends
 
 
 @pytest.mark.parametrize("sampled", MODES)
@@ -316,6 +365,69 @@ def test_a_counted_block_is_the_block_drafted_after_the_trim(monkeypatch, form):
             # Same sums in another key order: equal to rounding.
             assert np.allclose(g, w, rtol=2e-3, atol=2e-4)
         drafter.accept_undo(kept)
+
+
+@pytest.mark.parametrize("window,ctx", [(8, 11), (4096, 11)])
+def test_a_causal_counted_block_is_the_block_drafted_after_the_trim(
+        monkeypatch, window, ctx):
+    """A causal drafter's counted draft, on a full ring (the masked form:
+    the row index forms are for a block whose rows all see each other) and
+    on one shorter than the window, against the plain draft of the same
+    ring after the trim, for every count of dead rows: equal to
+    rounding."""
+    import numpy as np
+
+    import gmlx.spec.dflash_drafter as dd
+    from test_dflash2_drafter import BLOCK, CAPTURE
+
+    monkeypatch.setattr(dd, "_COUNTED_SHORT", True)
+    lm = _target()
+    drafter = _drafter(lm, window=window, is_causal=True)
+    assert all(layer.self_attn.is_causal for layer in drafter.layers)
+    lm.set_dflash_capture(CAPTURE)
+    drafter.reset(lm)
+    hidden = int(drafter._hidden) * (1 + drafter._n_targets)
+    mx.random.seed(3)
+    drafter.append_context(drafter._captures(
+        mx.random.normal((1, ctx, hidden))))
+    rows = mx.random.normal((1, BLOCK, hidden))
+    block = mx.array([[5] + [int(drafter.config.mask_token_id)] * (BLOCK - 1)])
+    most = BLOCK - 1
+    mark = drafter.accept_mark(BLOCK)
+    assert mark is not None and drafter.counted_ok(BLOCK, most, BLOCK)
+    for dead in range(BLOCK):
+        drafter.append_context(drafter._captures(rows))
+        got = drafter._draft_hidden(block, (mx.array(dead), most))
+        mx.eval(got)
+        kept = drafter.accept_trim(mark, dead)
+        want = drafter._draft_hidden(block)
+        assert np.allclose(np.array(got.astype(mx.float32)),
+                           np.array(want.astype(mx.float32)),
+                           rtol=2e-3, atol=2e-4), dead
+        drafter.accept_undo(kept)
+
+
+def test_a_causal_counted_block_is_not_the_block_every_row_sees():
+    """The causal term is live: the plain draft of a causal drafter
+    differs from the same weights drafting without it, so the test above
+    tells the two masks apart."""
+    import numpy as np
+
+    from test_dflash2_drafter import BLOCK, CAPTURE
+
+    lm = _target()
+    lm.set_dflash_capture(CAPTURE)
+    outs = []
+    for causal in (True, False):
+        mx.random.seed(11)
+        drafter = _drafter(lm, window=8, is_causal=causal)
+        hidden = int(drafter._hidden) * (1 + drafter._n_targets)
+        mx.random.seed(3)
+        drafter.append_context(drafter._captures(
+            mx.random.normal((1, 11, hidden))))
+        block = mx.array([[5] + [int(drafter.config.mask_token_id)] * (BLOCK - 1)])
+        outs.append(np.array(drafter._draft_hidden(block).astype(mx.float32)))
+    assert not np.allclose(outs[0], outs[1], rtol=2e-3, atol=2e-4)
 
 
 @pytest.mark.parametrize("gather", [True, False])
@@ -526,6 +638,56 @@ def test_builds_ahead_that_hold_their_rows_leave_the_rounds_as_they_were(
 
 
 @pytest.mark.parametrize("sampled", MODES)
+def test_the_model_keeps_the_rows_of_the_builds_ahead_until_the_next_ones(
+        monkeypatch, sampled):
+    """keep_built_verify_rows: turned on before the builds ahead of a
+    round, of up to three counts, and off once they are built, never left
+    on; the round's own verifies are built while it is off. Never turned
+    on with no build ahead. The rounds and the state are those of a model
+    that does not offer it."""
+    cls = type(_target())
+    monkeypatch.setattr(sp, "_prebuilt_seen", {})
+    off = _run_prebuilt(monkeypatch, 3, 2, True, n=64, floor=0.5,
+                        **_kw(monkeypatch, sampled))
+    events: list = []
+    inner = cls.speculative_verify_hidden
+
+    def spy(self, *a, **k):
+        events.append("build")
+        return inner(self, *a, **k)
+
+    monkeypatch.setattr(cls, "keep_built_verify_rows",
+                        lambda self, on: events.append(bool(on)),
+                        raising=False)
+    monkeypatch.setattr(cls, "speculative_verify_hidden", spy)
+    for prebuilt in (0, 3):
+        events.clear()
+        monkeypatch.setattr(sp, "_prebuilt_seen", {})
+        on = _run_prebuilt(monkeypatch, prebuilt, 2, True, n=64, floor=0.5,
+                           **_kw(monkeypatch, sampled))
+        _same(off, on)
+        if not prebuilt:
+            assert "build" in events and True not in events
+            continue
+        assert on["stats"]["prebuilt"] > 0
+        keeping, ahead, own = False, 0, 0
+        for e in events:
+            if e == "build":
+                if keeping:
+                    ahead += 1
+                else:
+                    own += 1
+            elif e:
+                assert not keeping and ahead == 0
+                keeping = True
+            else:
+                assert keeping and 1 <= ahead <= 3
+                keeping, ahead = False, 0
+        assert not keeping and own > 0
+        assert events.count(True) > 1
+
+
+@pytest.mark.parametrize("sampled", MODES)
 def test_only_the_rounds_own_verify_is_built_as_submitted_at_once(
         monkeypatch, sampled):
     """verify_submit.now: a build ahead for a count the round may not
@@ -588,3 +750,115 @@ def test_a_build_ahead_at_a_predicted_width_leaves_the_rounds_as_they_were(
     on = _run_prebuilt(monkeypatch, 3, 2, counted, n=64, floor=0.5,
                        stop_after=stop_after, **_kw(monkeypatch, sampled))
     _same(off, on)
+
+
+# --- context copy beside rounds that run ahead -----------------------------
+
+def _early_stats(monkeypatch, early, **kw):
+    monkeypatch.setattr(sp, "_ASSUME_ACCEPT", False)
+    for k in sp._assume_stats:
+        sp._assume_stats[k] = 0
+    out = _early_run(monkeypatch, early, **kw)
+    out["stats"] = dict(sp._assume_stats)
+    return out
+
+
+def _copy_pair(monkeypatch, lever, sampled, **kw):
+    """The plain order's walk and ``lever``'s, each with every other round
+    copying the greedy chain ahead."""
+    kw["copy_every"] = 2
+    pair = {
+        "early": (lambda **k: _early_stats(monkeypatch, False, **k),
+                  lambda **k: _early_stats(monkeypatch, True, **k)),
+        "assume": (lambda **k: _run(monkeypatch, False, **k),
+                   lambda **k: _run(monkeypatch, True, **k)),
+        "counted": (lambda **k: _run_counted(monkeypatch, False, **k),
+                    lambda **k: _run_counted(monkeypatch, True, **k)),
+        "ahead": (lambda **k: _run_ahead(monkeypatch, 0, **k),
+                  lambda **k: _run_ahead(monkeypatch, 2, True, **k)),
+    }[lever]
+    return [run(**kw, **_kw(monkeypatch, sampled)) for run in pair]
+
+
+@pytest.mark.parametrize("sampled", MODES)
+@pytest.mark.parametrize("lever", ["early", "assume", "counted", "ahead"])
+@pytest.mark.parametrize("stop_after", [None, 9, 30])
+def test_a_copy_takes_the_place_of_a_block_drafted_ahead(
+        monkeypatch, sampled, lever, stop_after):
+    """A copy found once the next block is drafted verifies in its place.
+    Tokens, copy rounds and state are the plain order's, the RNG key
+    included, and the rounds between copies still run ahead. A sampled
+    round ahead of its cut draws other keys, so that lever runs greedy."""
+    if lever == "ahead" and sampled:
+        pytest.skip("rounds ahead of a sampled cut draw other keys")
+    kw = dict(n=64, floor=0.5)
+    if stop_after is not None:
+        kw["stop_after"] = stop_after
+    plain, on = _copy_pair(monkeypatch, lever, sampled, **kw)
+    if lever in ("early", "assume"):
+        _same(plain, on)
+    else:
+        _close(plain, on, exact=lever == "counted" or _cut_exact())
+    assert on["copies"] == plain["copies"]
+    if stop_after is not None:
+        return
+    assert plain["copies"]
+    # The early lever keeps no stats: its drafts ahead show in the count.
+    ran = {"early": True,
+           "assume": on["stats"]["hit"] + on["stats"]["miss"] > 0,
+           "counted": on["stats"]["counted"] > 0,
+           "ahead": on["stats"]["ahead"] > 0}[lever]
+    if sampled is not True:
+        assert ran
+    # Assumed accept drafts ahead only after a whole accept, which a random
+    # target seldom gives; the others draft ahead after every round.
+    if sampled is not True and lever != "assume":
+        # Blocks drafted ahead that a copy replaced, past the redrafts.
+        assert len(on["drafts"]) > (len(plain["drafts"]) + on["stats"]["miss"]
+                                    + on["stats"]["skip"])
+
+
+def _key_chain(n=8192):
+    """Each key's place on the chain ``mx.random.seed(SEED)`` starts."""
+    mx.random.seed(SEED)
+    s, keys = mx.array(np.array(mx.random.state[0])), []
+    for _ in range(n):
+        keys.append(s)
+        s = mx.random.split(s)[0]
+    mx.eval(keys)
+    return {np.array(k).tobytes(): i for i, k in enumerate(keys)}
+
+
+@pytest.mark.parametrize("sampled", [True, "sharp"])
+@pytest.mark.parametrize("lever", ["early", "counted"])
+def test_a_copy_hands_out_no_key_the_caller_drew_between_rounds(
+        monkeypatch, sampled, lever):
+    """A caller that draws while a round's tokens go out, as another request
+    on the thread can, keeps its keys: a copy in place of a block drafted
+    ahead gives the block's draws back only when nothing drew since. The
+    caller draws after every fifth token, so some rounds go out with no
+    draw and give theirs back."""
+    chain = _key_chain()
+    seen, restored, n = [], [], [0]
+    restore = sp._restore_rng_state
+
+    def spy(state):
+        restored.append((len(seen), chain.get(np.array(state[0]).tobytes())))
+        restore(state)
+
+    def consumer():
+        n[0] += 1
+        if n[0] % 5 == 0:
+            seen.append(chain.get(np.array(mx.random.state[0]).tobytes()))
+            mx.eval(mx.random.uniform())
+
+    monkeypatch.setattr(sp, "_restore_rng_state", spy)
+    kw = dict(n=64, floor=0.5, copy_every=2, consumer=consumer,
+              **_kw(monkeypatch, sampled))
+    out = (_early_stats(monkeypatch, True, **kw) if lever == "early"
+           else _run_counted(monkeypatch, True, **kw))
+    assert out["copies"] and seen and None not in seen
+    assert restored
+    for drawn, place in restored:
+        assert place is not None
+        assert all(place > k for k in seen[:drawn])

@@ -18,6 +18,10 @@ import mlx.core as mx
 
 _HDR = "#include <metal_simdgroup>\nusing namespace metal;\n"
 
+# The kernels write their math out as kq's build compiles it:
+# metal::precise::exp, rsqrt and divide, so their bits do not depend on
+# the JIT's compile mode.
+
 # Thread t of a 256-thread group sums k = t, t + 256, ... of each stream
 # (loads first), a simdgroup adds its lanes, and the 8 partials add in
 # order: kq_hc_lowrank_norm's sum of squares. Down row out = 8 tg + sg:
@@ -56,7 +60,7 @@ _FRONT_SRC = r"""
         float ssq = 0.0f;
         #pragma unroll
         for (int i = 0; i < 8; ++i) ssq += part[tid][i];
-        const float v = metal::precise::rsqrt(ssq / float(D) + eps[0]);
+        const float v = metal::precise::rsqrt(metal::precise::divide(ssq, float(D)) + eps[0]);
         invs[tid] = v;
         if (tgx == 0) inv[r * 4 + tid] = v;
     }
@@ -97,7 +101,7 @@ _FRONT_SRC = r"""
         if (lane == 0) {
             const float t = float(H(sum)) * 0.25f;
             const float sig =
-                float(H(1.0f / (1.0f + metal::precise::exp(-t))));
+                float(H(metal::precise::divide(1.0f, 1.0f + metal::precise::exp(-t))));
             lo[(size_t)r * LRR + out] = H(t * sig);
         }
     } else if (sg < 4) {
@@ -128,7 +132,7 @@ _FRONT_SRC = r"""
         const float sum = simd_sum(result);
         if (lane == 0)
             inj[r * 4 + sg] = 2.0f
-                * (1.0f / (1.0f + metal::precise::exp(-(sum * 0.25f))));
+                * metal::precise::divide(1.0f, 1.0f + metal::precise::exp(-(sum * 0.25f)));
     }
 """
 
@@ -178,7 +182,7 @@ _EPI_SRC = r"""
         #pragma unroll
         for (int s = 0; s < 4; s++) {
             const float g = float(H(
-                1.0f / (1.0f + metal::precise::exp(-float(H(acc[s]))))));
+                metal::precise::divide(1.0f, 1.0f + metal::precise::exp(-float(H(acc[s]))))));
             const float x = float(h[(size_t)r * K + s * D + d]
                                   * inv[r * 4 + s] * float(gamma[s * D + d]));
             m = metal::fma(g, x, m);

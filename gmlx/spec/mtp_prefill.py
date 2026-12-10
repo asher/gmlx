@@ -46,6 +46,7 @@ from gmlx.spec.engine import (
     _resolve_l1,
     _trim_prompt_columns,
 )
+from gmlx.stream.table_hold import pass_submitted
 from gmlx.stream.table_readahead import read_ahead
 from gmlx.upstream.patching import link, wrapped_with
 
@@ -988,6 +989,10 @@ def install_full_prompt_mtp_prefill() -> None:
                     + [self._finished_prompt_logits[i] for i in finished]
                     + ([c.state for c in seed_ctx["kv"]] if streamed else []))
             waited = True
+        # Each branch submits the chunk's reads of a held table, with the
+        # cache states or the hidden that reads them (the draft heads read
+        # none): the checkpoint store's room making may drop it.
+        pass_submitted()
         self._processed_prompt_columns += nb
         # Stock prompt_step reports the cache after each chunk to the APC
         # memory plan, which evicts idle entries ahead of the growth.

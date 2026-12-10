@@ -61,13 +61,26 @@ def _plain_round_levers(monkeypatch):
 
 
 def _run(monkeypatch, early, *, stop_after=None, sampler=None, n=N_GEN,
-         floor=0.0):
+         floor=0.0, copy_every=None, consumer=None):
     """Tokens, target cache arrays, ring arrays and ring counters of one
-    walk; ``stop_after`` closes the generator after that many tokens."""
+    walk; ``stop_after`` closes the generator after that many tokens.
+    ``copy_every``: every that many rounds copy the greedy chain ahead
+    (``test_context_copy._Scripted``), whose records come back as
+    ``copies``. ``consumer`` runs after each token, as the generator's
+    caller does."""
     monkeypatch.setattr(sp, "_DRAFT_EARLY", early)
     lm = _target()
     monkeypatch.setattr(type(lm), "speculative_rollback_repeatable", True,
                         raising=False)
+    script = None
+    if copy_every is not None:
+        from test_context_copy import _Scripted
+
+        script = _Scripted(_engine_reference(lm, mx.array(PROMPT), n),
+                           every=copy_every)
+        monkeypatch.setenv("GMLX_CONTEXT_COPY", "1")
+        monkeypatch.delenv("GMLX_CONTEXT_COPY_MAX", raising=False)
+        monkeypatch.setattr(sp, "PromptCopy", lambda p, **k: script)
     drafter = _drafter(lm)
     object.__setattr__(drafter, "row_floor", floor)
     drafts = []
@@ -91,10 +104,13 @@ def _run(monkeypatch, early, *, stop_after=None, sampler=None, n=N_GEN,
     gen = sp._owned_decode_rounds(
         lm, drafter, lm, cache, hidden=out.hidden_states[-1], b=b,
         shared_kv=out.shared_kv_states, seed_tokens=prompt, emitted=1,
-        max_tokens=n, sampler=sampler, draft_block_size=BLOCK)
+        max_tokens=n, sampler=sampler, draft_block_size=BLOCK,
+        copy_prompt=PROMPT[0] if script is not None else None)
     kept = None
     for t in gen:
         toks.append(t)
+        if consumer is not None:
+            consumer()
         if stop_after is not None and len(toks) - 1 >= stop_after:
             before = [np.array(x) for x in mx.random.state]
             gen.close()
@@ -112,6 +128,7 @@ def _run(monkeypatch, early, *, stop_after=None, sampler=None, n=N_GEN,
         "rng": [np.array(x) for x in mx.random.state],
         "kept": kept,
         "pending": drafter.row_cut_pending,
+        "copies": None if script is None else list(script.records),
     }
 
 

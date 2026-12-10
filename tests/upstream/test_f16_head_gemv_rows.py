@@ -35,11 +35,13 @@ def _first_kernel(x, w):
 @pytest.mark.parametrize("xdt,wdt", [(mx.float32, mx.bfloat16),
                                      (mx.float32, mx.float16),
                                      (mx.bfloat16, mx.bfloat16)])
-@pytest.mark.parametrize("K,N", [(64, 13), (72, 6), (512, 96), (2048, 260)])
+@pytest.mark.parametrize("K,N", [(64, 13), (72, 6), (512, 96), (2048, 260),
+                                 (2048, 8192)])
 @pytest.mark.parametrize("B", [1, 2])
 def test_row_passes_have_the_first_kernels_bits(B, K, N, xdt, wdt):
     """Every width the plan splits differently (1 to 16 rows), K short of
-    a whole 64-input step, and N off the 4-row tile."""
+    a whole 64-input step, N off the 4-row tile, and N wide enough for
+    one pass at 5 to 8 rows."""
     for M in range(1, 17):
         mx.random.seed(M * 31 + K)
         x = mx.random.normal((B, M, K)).astype(xdt)
@@ -73,8 +75,10 @@ def test_the_first_kernel_keeps_k_off_eight_and_the_lever(monkeypatch, K,
     assert seen == [want]
 
 
-@pytest.mark.parametrize("M,plan", [(1, (1, 2, 4)), (4, (4, 2, 4)),
-                                    (5, (4, 2, 4)), (8, (4, 2, 4)),
-                                    (9, (8, 1, 2)), (16, (8, 1, 2))])
-def test_row_pass_plan(M, plan):
-    assert gp._head_rows_plan(M) == plan
+@pytest.mark.parametrize("M,N,plan", [
+    (1, 512, (1, 2, 4)), (4, 8192, (4, 2, 4)), (5, 2048, (3, 2, 4)),
+    (6, 4096, (3, 2, 4)), (7, 2048, (2, 2, 4)), (8, 2048, (4, 2, 4)),
+    (5, 8192, (5, 1, 2)), (8, 8192, (8, 1, 2)), (9, 8192, (8, 1, 2)),
+    (16, 512, (8, 1, 2))])
+def test_row_pass_plan(M, N, plan):
+    assert gp._head_rows_plan(M, N) == plan

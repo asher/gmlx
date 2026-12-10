@@ -140,13 +140,14 @@ def estimate(gguf_path: str, ctx_tokens: int | None = None, *,
     sits."""
     try:
         from gmlx.serve.capacity import (cap_applies, deferred_table_bytes,
-                                         wired_cap_bytes)
+                                         gathered_hold_bytes, wired_cap_bytes)
 
         shards = _shards(gguf_path)
         # The load maps the wire bytes, less the lookup tables it reads
-        # from the file.
+        # from the file, and less those it holds only when they fit.
         weights = float(sum(os.path.getsize(p) for p in shards)
-                        - deferred_table_bytes(shards[0]))
+                        - deferred_table_bytes(shards[0])
+                        - gathered_hold_bytes(shards[0]))
         cfg = _synth_config(shards[0])
         costs = _kv_costs(cfg)
         against = "GPU working set" if limit is None else "RAM"

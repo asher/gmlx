@@ -42,10 +42,31 @@ adhere to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   (Hy4-flash by about 3.5%, gemma-4-26B-A4B UD-Q4_K_XL by about 1%).
 - Hy4-flash decodes slightly faster with its DFly2 drafter: while a round
   waits for the draft, the verify's first layer is built for each width.
+- Qwen4 with a DFlash 2 drafter decodes about 25 to 30% faster with one
+  request.
+- Qwen4 speculates for up to 8 requests at once with its MTP head, which
+  decodes code up to 35% faster, and for up to 2 with a DFlash 2 drafter.
+  A batch size where speculation cannot win decodes without it.
+- With `context_copy: true`, a model with a DFlash 2 drafter no longer
+  decodes 15 to 30% slower on text it does not copy.
+- With `context_copy: true`, Qwen4 decodes 20 to 40% faster on text that
+  repeats the prompt, such as code it edits.
+- Qwen4 decodes 2 to 6% faster when it fits inside `budget_gb` with its file in
+  the page cache: its per-layer table stays in memory until room is needed.
+- Qwen4 decodes about 10% faster with one request and no drafter on an M5
+  Ultra, and a near-tied token can differ from earlier releases on M5 GPUs.
 - Requires mlx-kquant 0.5.20.
 
 ### Fixed
 
+- A seeded request that speculates beside other requests now samples by its
+  seed, as it does alone.
+- A seeded request with speculative decoding repeats its reply when run again
+  from the same prompt cache state.
+- `speculative_width_cap` no longer lets Qwen3.8-Flash-Next's MTP head
+  speculate for more than one request at a time.
+- `serve` logged Hy4-flash's engram table as offloaded to disk when it held
+  the table in memory; the log now says the table is held.
 - Hy4-flash and GLM-5.3-Flash replies on long prompts after a prompt cache hit
   now match the same request without the cache.
 - Hy4-flash reuses its prompt cache on a repeated prompt or a later chat turn

@@ -50,6 +50,7 @@ from .dtypes import activation_dtype
 from gmlx.envflags import (env_auto_bool, env_bool, env_choice, env_float,
                            env_int)
 from .transforms import qk_permute_wire
+from . import router_one as _router_one
 
 _SWITCH_TYPES = None
 
@@ -227,10 +228,32 @@ _FUSED_MOE_ROUTER_MM = env_bool("GMLX_KQ_ROUTER_MM", True)
 
 
 def _router_topk(kq, xf: mx.array, rc: mx.array, top_k: int, norm: bool,
-                 mm: bool = False):
+                 mm: bool = False, rc16=None):
     """The fused router's picks and scores for ``xf`` [t, D]: experts
-    ``[t, top_k]`` and scores ``[t, top_k + 1]``, the shared gate last."""
+    ``[t, top_k]`` and scores ``[t, top_k + 1]``, the shared gate last.
+    One row of a block that opts in takes gmlx's one-kernel copy of
+    kq.moe_router_matmul_topk (router_one), with the op's bits. With
+    lane rows (``rc16``), up to 16 rows take that kernel's lane form,
+    whose logits round in another order."""
     t = xf.shape[0]
+    if (
+        mm
+        and rc16 is not None
+        and _FUSED_MOE_ROUTER_MM
+        and _FUSED_MOE_SKINNY_ROUTER
+        and _router_one.takes_lane(xf, rc16, top_k)
+    ):
+        # A model that passes its lane rows (router_one.lane_rows) takes
+        # the logits in the lane order, each row of up to 16 as it routes
+        # alone.
+        return _router_one.router_topk_lane(xf, rc16, top_k, norm)
+    if (
+        mm
+        and _FUSED_MOE_ROUTER_MM
+        and _FUSED_MOE_SKINNY_ROUTER
+        and _router_one.takes(xf, rc, top_k)
+    ):
+        return _router_one.router_topk(xf, rc, top_k, norm)
     if (
         mm
         and _FUSED_MOE_ROUTER_MM
@@ -245,6 +268,8 @@ def _router_topk(kq, xf: mx.array, rc: mx.array, top_k: int, norm: bool,
         return kq.moe_router_matmul_topk(xf, rc, top_k, norm)
     return kq.moe_router_topk(_router_logits(kq, xf, rc), top_k, norm)
 
+
+router_lane_rows = _router_one.lane_rows
 
 # Decoder-layer glue fusion (fused residual+rmsnorm dispatch cuts around the
 # gemma-4 layer body) on top of _FUSED_MOE_ENABLED; separate for A/B
@@ -1682,6 +1707,17 @@ def _make_fused_block(base_cls, caps):
                 object.__setattr__(self, "_kq_router_cat", rc)
             return None if rc is None or rc is False else rc
 
+        def _kq_router_lane(self, rc):
+            """The lane rows of ``rc`` (router_one.lane_rows) for a block
+            that opts in (kq_router_lane), or None."""
+            if not getattr(self, "kq_router_lane", False):
+                return None
+            got = getattr(self, "_kq_router_cat16", None)
+            if got is None or got[0] is not rc:
+                got = (rc, _router_one.lane_rows(rc))
+                object.__setattr__(self, "_kq_router_cat16", got)
+            return got[1]
+
         def __call__(self, x):
             return self._kq_forward(x)
 
@@ -1788,7 +1824,9 @@ def _make_fused_block(base_cls, caps):
             if rc is not None:
                 inds, sc = _router_topk(
                     kq, xf, rc, self.top_k, bool(self.norm_topk_prob),
-                    getattr(self, "kq_router_mm", False))
+                    getattr(self, "kq_router_mm", False),
+                    rc16=self._kq_router_lane(rc)
+                    if t <= _router_one.LANE_ROWS else None)
             else:
                 gates = mx.softmax(
                     self.gate(xf), axis=-1, precise=True)
@@ -3568,7 +3606,8 @@ def install_lora_adapter(model: nn.Module, plan,
 # (gdn_patches.py) are concatenated at load, before any install, and only a
 # wrapped member invalidates them. Their builders and readers refuse a
 # wrapped member, so a cleared cat stays cleared.
-_FUSED_WIRE_SLOTS = ("_kq_wqkv", "_kq_bqkv", "_kq_wgu", "_kq_wdn", "_kq_router_cat")
+_FUSED_WIRE_SLOTS = ("_kq_wqkv", "_kq_bqkv", "_kq_wgu", "_kq_wdn",
+                     "_kq_router_cat", "_kq_router_cat16")
 _FUSED_CAT_SLOTS = {
     "_gdn_zba_weight": ("in_proj_z", "in_proj_b", "in_proj_a"),
     "_gdn_ba_weight": ("in_proj_b", "in_proj_a"),

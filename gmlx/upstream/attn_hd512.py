@@ -252,6 +252,14 @@ def _causal_str(mask):
     return mask is None or (isinstance(mask, str) and mask == "causal")
 
 
+def _kq_dtypes(q, k, v):
+    # The kq kernels take a 16-bit query with keys and values of its dtype
+    # and raise on anything else, so a float32 verify query (float32
+    # streams) would fail and fall back on every call.
+    return (q.dtype in (mx.float16, mx.bfloat16) and k.dtype == q.dtype
+            and v.dtype == q.dtype)
+
+
 # head_dim 512 route table, from per-call sweeps over the five gemma-4
 # global-layer shapes (12b 16/1, e2b 8/1, e4b 8/2, 26b-a4b 16/2, 31b 32/4),
 # chained over 16 layers, bf16, qL 1..8, depths from 128 to 65536 keys.
@@ -305,7 +313,7 @@ def _hd512_route(q, k):
 def _eligible(q, k, v, mask):
     # B==1, a kq.sdpa_vector head_dim (q and v), verify/decode width, deep enough,
     # causal/full mask.
-    if q.shape[0] != 1 or q.ndim != 4:
+    if q.shape[0] != 1 or q.ndim != 4 or not _kq_dtypes(q, k, v):
         return False
     hd = q.shape[-1]
     if hd not in _KQ_HD or v.shape[-1] != hd:
@@ -503,7 +511,8 @@ def _fa_chunks(g, qL, cap=None):
 def _fa_decode_eligible(q, k, v, mask):
     # B==1 hd256 decode with a wide GQA group (> 8, beyond the FMA kernels'
     # compute knee); the group must fit one fa tile (<= 64 rows).
-    if q.ndim != 4 or q.shape[0] != 1 or q.shape[2] != 1 or q.shape[-1] != 256:
+    if (q.ndim != 4 or q.shape[0] != 1 or q.shape[2] != 1 or q.shape[-1] != 256
+            or not _kq_dtypes(q, k, v)):
         return False
     if v.shape[-1] != 256 or k.shape[-1] != 256:
         return False
@@ -557,7 +566,7 @@ def _fa_verify_eligible(q, k, v, mask):
     # along the GQA group. hd128 = nemotron-h, llama-class; hd256 = qwen3.x
     # full-attn; hd512 = gemma-4 global layers, one 32-row tile where
     # _hd512_route picks fa.
-    if q.ndim != 4 or q.shape[0] != 1:
+    if q.ndim != 4 or q.shape[0] != 1 or not _kq_dtypes(q, k, v):
         return False
     hd = q.shape[-1]
     if hd not in (128, 256, 512) or v.shape[-1] != hd or k.shape[-1] != hd:
