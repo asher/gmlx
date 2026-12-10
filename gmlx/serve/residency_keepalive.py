@@ -14,7 +14,9 @@ memory unwires, once other apps are being squeezed: the compressor has
 grown past where it stood at the first beat by more than about 1% of RAM,
 or free and reclaimable memory is under the governor's kernel floor. A
 model load first stops it and waits out the lapse, so the load measures
-what it measured without it. The next step of any engine starts it again.
+what it measured without it. A load that has a held table dropped first
+stops it before the drop, so no beat lands while the drop runs for the
+load to wait out. The next step of any engine starts it again.
 """
 
 from __future__ import annotations
@@ -57,6 +59,15 @@ def note_active(now: float | None = None) -> None:
     _last_active = time.monotonic() if now is None else now
     _yielded = False
     _baseline = None
+
+
+def stop_for_load() -> None:
+    """Stop the beats until the next step, without waiting: a model load
+    about to have held tables dropped (``table_hold``), whose gate then
+    waits out only the beats before this (``yield_for_load``)."""
+    global _yielded
+    with _lock:
+        _yielded = True
 
 
 def _pressure() -> bool:

@@ -1018,7 +1018,8 @@ def check_wire_with_tables(set_bytes: int, table_bytes: int,
                            alone_room_bytes: int | None = None,
                            kept_streamed: bool = False,
                            budget: int | None = None,
-                           hold: bool = False) -> WireCheck:
+                           hold: bool = False,
+                           held_tables: bool = False) -> WireCheck:
     """``check_wire_beside_drafter`` with the table-only step first. A set
     that does not keep its experts and its auto drafter in memory, and
     holds ``table_bytes`` of streamable tables, is judged again without
@@ -1026,7 +1027,12 @@ def check_wire_with_tables(set_bytes: int, table_bytes: int,
     requires for a table-only plan. That check stands, with
     ``table_bytes`` set, when it keeps more in memory: the experts, then
     the auto drafter. A table serves a few KB a token from the file;
-    streamed experts or no drafter cost decode speed."""
+    streamed experts or no drafter cost decode speed. ``held_tables``:
+    the tables are ones a load holds only when the whole set fits, and
+    reads from the file from the start otherwise
+    (``capacity.gathered_hold_bytes``); the check then waits out no
+    settle (``settled_wire_check``) for them, only for the set without
+    them."""
     def judge(n: int) -> WireCheck:
         return check_wire_beside_drafter(
             n, drafter_bytes, auto=auto, room_bytes=room_bytes,
@@ -1038,7 +1044,8 @@ def check_wire_with_tables(set_bytes: int, table_bytes: int,
             or (budget is not None and set_bytes - table_bytes > budget)):
         return check
     lean = judge(set_bytes - table_bytes)
-    settle = max(check.settle_bytes, lean.settle_bytes)
+    settle = (lean.settle_bytes if held_tables
+              else max(check.settle_bytes, lean.settle_bytes))
     if _kept_in_memory(lean) > _kept_in_memory(check):
         return replace(lean, table_bytes=table_bytes, settle_bytes=settle)
     return replace(check, settle_bytes=settle)

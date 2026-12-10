@@ -110,10 +110,16 @@ _governor_states: weakref.WeakSet = weakref.WeakSet()
 # KQ_FUSED_DIRECT_ANY: kq_env_flag at each direct_reset of a fused record
 # (src/kquant_fused_graph.cpp), live while kq's env cache is off, which
 # conftest's _kq_env_reads_live sets after each test.
-# KQ_HC_MIX_FN: kq_env_lever_from at each hc_lowrank_mix dispatch
-# (src/kquant_hc_lowrank.cpp), live the same way.
+# KQ_HC_MIX_FN, KQ_HC_EPI_LPR, KQ_HC_EPI_MMA, KQ_HC_FRONT_MMA,
+# KQ_HC_FRONT_FN_NO, KQ_HC_FRONT_FN_SPS: kq_env_lever_from at each
+# hc_lowrank_mix dispatch (src/kquant_hc_lowrank.cpp), live the same way.
+# KQ_SKINNY_MMA: kq_env_flag at each skinny matmul
+# (src/kquant_skinny_mv.cpp), live the same way.
 _KQ_READ_EACH_CALL = frozenset({"KQ_GQA_NAX", "KQ_SWITCH_GEMM_MIN_ROWS",
-                                "KQ_FUSED_DIRECT_ANY", "KQ_HC_MIX_FN"})
+                                "KQ_FUSED_DIRECT_ANY", "KQ_HC_MIX_FN",
+                                "KQ_HC_EPI_LPR", "KQ_HC_EPI_MMA",
+                                "KQ_HC_FRONT_MMA", "KQ_HC_FRONT_FN_NO",
+                                "KQ_HC_FRONT_FN_SPS", "KQ_SKINNY_MMA"})
 # (test node id, key) for each other KQ_* key a test set, changed or
 # removed.
 KQ_TOUCHED: list = []

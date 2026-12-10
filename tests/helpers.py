@@ -473,3 +473,19 @@ def apc_disk_restore(tmp_path, prompt_cache, token_ids, edit=None):
         if callable(stop):
             stop()
     return None if loaded is None else loaded[2]
+
+
+def blocked_waits(event) -> list:
+    """Record each wait on ``event`` made while it is unset, which blocks
+    its caller: the timeouts of those waits, in order. A test that pins
+    that nothing waited on a drop reads the list empty, with no clock."""
+    blocked: list = []
+    wait = event.wait
+
+    def recorded(timeout=None):
+        if not event.is_set():
+            blocked.append(timeout)
+        return wait(timeout)
+
+    event.wait = recorded
+    return blocked

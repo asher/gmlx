@@ -220,11 +220,13 @@ class TableSource:
             os.close(fd)
 
 
-def _table_sources(shards: list[str], arch: str | None,
-                   cap: int | None) -> tuple[dict[str, TableSource], set]:
+def _table_sources(shards: list[str], arch: str | None, cap: int | None,
+                   scans: dict | None = None,
+                   ) -> tuple[dict[str, TableSource], set]:
     """Every streamable table of ``arch`` in ``shards`` as wire name ->
     source, and the names no array can hold: past the device ceiling,
-    or MXFP8 when mlx-kquant cannot hold it."""
+    or MXFP8 when mlx-kquant cannot hold it. ``scans`` holds headers
+    already read, by shard."""
     from .table_stream import streamable_table_names
 
     pattern = streamable_table_names(arch)
@@ -236,7 +238,7 @@ def _table_sources(shards: list[str], arch: str | None,
     out: dict[str, TableSource] = {}
     held: set = set()
     for shard in shards:
-        h = scan_gguf(shard, array_limit=0)
+        h = (scans or {}).get(shard) or scan_gguf(shard, array_limit=0)
         for t in h.tensors:
             if not pattern.fullmatch(t.name):
                 continue
@@ -747,11 +749,14 @@ def _in_ram_class(cls):
     sub = _IN_RAM_CACHE.get(cls)
     if sub is not None:
         return sub
+    from .table_hold import reading
 
     class _TableInRam(cls):
         _kq_table_in_ram = True
 
         def __call__(self, x):
+            # Until the worker's next step boundary, a graph reads it.
+            reading()
             return _decode_rows(self.weight[x], self._kq_table_rows)
 
         def as_linear(self, x):
@@ -777,29 +782,56 @@ def held_table_params(model) -> set[str]:
             if getattr(mod, "_kq_table_in_ram", False)}
 
 
-def drop_held_tables(model) -> int:
+def prepare_drop(model):
+    """What ``drop_held_tables`` maps and reads ahead for ``model``, made
+    off its worker (``table_stream.prepare_gathered_drop``), or None. A
+    table held as its file bytes needs none."""
+    from .table_stream import prepare_gathered_drop
+
+    return prepare_gathered_drop(model)
+
+
+def drop_held_tables(model, prepared=None) -> int:
     """Read every table ``install_deferred_tables`` holds in memory from
     the file instead, and free its bytes: a load whose resident wire
     stopped streams its experts, and the memory the wire found short
-    holds no table either. Returns the bytes dropped."""
-    from .table_stream import streamable_tables_for
+    holds no table either. The per-layer tables a load holds by its
+    arch's rule go too (``table_stream.drop_gathered_tables``), through
+    the maps ``prepare_drop`` made for them (``prepared``). Returns the
+    bytes dropped."""
+    from .table_stream import drop_gathered_tables, streamable_tables_for
 
-    dropped = 0
+    gathered = dropped = drop_gathered_tables(model, prepared=prepared)
+    # The arrays of the file's bytes, held until the holder is told: a
+    # shed that watches the drops finds it gone once they leave memory
+    # (``table_hold.watch_drops``).
+    held = []
     for _, mod in streamable_tables_for(model, include_in_ram=True):
         if not getattr(mod, "_kq_table_in_ram", False):
             continue
         src = mod._kq_table_rows
         base = type(mod).__bases__[0]
+        held.append(mod["weight"])
         del mod["weight"]
         src.in_ram = False
         mod._kq_table_source = src
         mod.__class__ = _pread_class(base)
         weakref.finalize(mod, src.close, False)
         dropped += src.nbytes
+    going = None
     if dropped:
-        from .table_hold import released
+        from . import table_hold
 
-        released(model)
+        going = table_hold.letting_go(model)
+    try:
+        if dropped:
+            table_hold.released(model)
+        held.clear()
+    finally:
+        if dropped:
+            table_hold.let_go(going)
+    if dropped > gathered:
+        # An array of the file's bytes goes to MLX's cache when freed.
         mx.clear_cache()
     return dropped
 

@@ -36,12 +36,15 @@ the tables resident and streams only the experts.
 """
 from __future__ import annotations
 
+import logging
 import os
 import re
 import threading
 from typing import Any, Callable, NamedTuple, Union
 
 import mlx.core as mx
+
+_log = logging.getLogger(__name__)
 
 
 class StreamableTable(NamedTuple):
@@ -78,7 +81,8 @@ class ArchTables(NamedTuple):
     # KQ_FILE_ROWS_CACHE_BYTES), when the user set neither cache variable.
     file_rows_cache_bytes: int = 0
     # A row read from the file still costs a step its wait on the read
-    # (hy_v4_flash: 0.5 ms a decode token, a fifth of a prefill chunk), so
+    # (hy_v4_flash: 0.5 ms a decode token, a fifth of a prefill chunk;
+    # qwen4exp: 2 to 6% of a decode step or speculative round), so
     # the load holds the tables in memory whenever the whole of it fits
     # the budget, and reads them from the file only when it is over
     # (``tables_bring_under``), a stream flag or GMLX_STREAM_PLE=1 asks,
@@ -120,6 +124,7 @@ STREAMABLE_TABLES: dict[str, ArchTables] = {
                                "per_layer_token_embd.weight"),),
         label="per-layer embedding table",
         file_rows_cache_bytes=256 << 20,
+        holds_when_fits=True,
     ),
     "deepseek_v41": ArchTables(
         arch="deepseek41",
@@ -341,10 +346,11 @@ _HOLD_ALLOWED: set[str] = set()
 def allow_table_hold(path: str, on: bool = True) -> None:
     """Latch, for the loads of ``path``, that the check before the load
     (a run's, or a serve build's) judged the live memory and passed with
-    the tables it holds as their bytes. A load holds a table only under
-    it (``table_pread.load_table_sources``); a load no such check ran
-    before, as ``gmlx kld`` or ``train``, reads the table from the file.
-    Each check sets or clears it before the weights load."""
+    the tables it holds. A load holds a table by its arch's rule only
+    under it (``table_pread.load_table_sources``, ``rule_arch``); a load
+    no such check ran before, as ``gmlx kld`` or ``train``, reads the
+    table from the file. Each check sets or clears it before the weights
+    load."""
     (_HOLD_ALLOWED.add if on else _HOLD_ALLOWED.discard)(_key(path))
 
 
@@ -352,6 +358,22 @@ def table_hold_allowed(path: str | None) -> bool:
     """Whether the check before the load latched the hold for ``path``
     (``allow_table_hold``)."""
     return bool(path) and _key(path) in _HOLD_ALLOWED
+
+
+def rule_arch(arch: str | None, path: str | None,
+              hold: bool | None = None) -> str | None:
+    """The arch whose table rule a load of ``path`` follows. An arch that
+    gathers its tables per layer follows its own rule only on a load the
+    check before it cleared to hold them (``hold``, read from
+    ``table_hold_allowed`` when None); any other load of it follows no
+    arch's rule (None) and reads them from the file whenever the rest of
+    it fits. An arch that reads its tables ahead keeps its rule: its
+    loader reads the latch itself (``table_pread.load_table_sources``)."""
+    if tables_read_ahead(arch):
+        return arch
+    if hold is None:
+        hold = table_hold_allowed(path)
+    return arch if hold else None
 
 
 # Real paths of the GGUFs whose next load its install wires in chunks,
@@ -431,7 +453,8 @@ def unflagged_tables_stream(path: str | None, total_bytes: int, tbytes: int,
 
 
 def table_stream_selected(model, total_bytes: int, budget: int | None,
-                          force_stream: bool = False) -> bool:
+                          force_stream: bool = False,
+                          hold: bool = False) -> bool:
     """The selection ladder's step-1 test, shared by the loader and the
     load-time warm touch so both see the same decision: stream the
     declared tables iff forced (``GMLX_STREAM_PLE=1``, or ``--stream-cpu``,
@@ -439,23 +462,25 @@ def table_stream_selected(model, total_bytes: int, budget: int | None,
     model fits the budget without them, or the model is over budget. When
     the rest fits, the experts go resident (table-only); otherwise the
     experts stream too (compose; ``GMLX_STREAM_PLE_COMPOSE=0`` keeps the
-    table resident instead)."""
+    table resident instead). ``hold``: the check before the load cleared
+    the tables' hold (``rule_arch``)."""
     spec = STREAMABLE_TABLES.get(getattr(model, "model_type", None))
+    arch = spec.arch if spec is not None else None
     return _selected(table_bytes(model), total_bytes, budget, force_stream,
-                     arch=spec.arch if spec is not None else None)
+                     arch=rule_arch(arch, None, hold))
 
 
 def tables_bring_under(total_bytes: int, tbytes: int, budget: int | None,
                        env=None, arch: str | None = None) -> bool:
     """The ladder's table-only step: a load whose declared tables leave
     the rest of it under ``budget``, whether or not the whole load is
-    over. The tables then serve from disk and the experts stay resident.
-    A table gather reads a few KB a token, so holding the table buys
-    nothing, and a load that fits whole only just would lose its experts
-    to a short wire. An ``arch`` that holds its tables when they fit, or
-    a model set to ``tables: memory`` (``holds_tables``), takes the step
-    only when the whole load is over ``budget``. ``GMLX_STREAM_PLE=0``
-    keeps the tables resident."""
+    over. The tables then serve from disk and the experts stay resident,
+    since a load that fits whole only just would lose its experts to a
+    short wire. An ``arch`` that holds its tables when they fit, or a
+    model set to ``tables: memory`` (``holds_tables``), takes the step
+    only when the whole load is over ``budget``: a row read from the
+    file still costs each step its wait. ``GMLX_STREAM_PLE=0`` keeps the
+    tables resident."""
     if stream_ple_env(env) == "0" or not tbytes or budget is None:
         return False
     if holds_tables(arch, env) and total_bytes <= budget:
@@ -797,7 +822,9 @@ def streamed_table_ranges(shards: list[str], budget: int | None,
     total = sum(t.nbytes for h in scans for t in h.tensors)
     tbytes = sum(n for *_, n in tables)
     latch = any(tables_for_memory(p) for p in shards)
-    if _selected(tbytes, total, budget, latch, env, arch):
+    hold = any(table_hold_allowed(p) for p in shards)
+    if _selected(tbytes, total, budget, latch, env,
+                 rule_arch(arch, None, hold)):
         keep = {name for _, name, _, _ in tables}
     else:
         # The tables a load holds as their file bytes it reads itself.
@@ -879,10 +906,10 @@ _ROWS_CACHE_SET = False
 _KQ_ENV = os.environ
 
 
-def _file_rows(mod, x, kq):
-    """The rows of ``x`` read from the table's file, or None for the
-    gather over the mapped table."""
-    global _FILE_ROWS_MAX, _FILE_ROWS_FAILED, _ROWS_CACHE_SET
+def _file_rows_max(kq) -> int:
+    """The most rows a gather reads from the file (GMLX_TABLE_FILE_ROWS),
+    0 when none does."""
+    global _FILE_ROWS_MAX, _FILE_ROWS_FAILED
     if _FILE_ROWS_MAX is None:
         from gmlx.envflags import env_int
 
@@ -892,10 +919,57 @@ def _file_rows(mod, x, kq):
             # Failures counted before the first gather here belong to
             # another reader of the same counter.
             _FILE_ROWS_FAILED = kq.file_rows_failures()
-    if not _FILE_ROWS_MAX or x.size > _FILE_ROWS_MAX:
-        return None
+    return _FILE_ROWS_MAX
+
+
+_ROW_CACHE_VARS = ("KQ_FILE_ROWS_CACHE", "KQ_FILE_ROWS_CACHE_BYTES")
+
+
+def _open_readahead(mod):
+    """The read-ahead of ``mod``'s table, or None when it has none open."""
     ra = getattr(mod, "_kq_table_readahead", None)
-    if ra is None or getattr(ra, "_closed", True):
+    return None if ra is None or getattr(ra, "_closed", True) else ra
+
+
+def _read_rows(mod, ra, x, kq):
+    """``kq.file_rows`` of the rows of ``x`` from ``ra``'s table, with the
+    row cache bound the table asks for set before mlx-kquant's first row
+    read, which reads it once."""
+    global _ROWS_CACHE_SET
+    want = getattr(mod, "_kq_rows_cache", 0)
+    if want and not _ROWS_CACHE_SET:
+        _ROWS_CACHE_SET = True
+        if not set(_ROW_CACHE_VARS) & _KQ_ENV.keys():
+            _KQ_ENV["KQ_FILE_ROWS_CACHE_BYTES"] = str(want)
+    return kq.file_rows(x, ra.path, ra.offset, ra.row_bytes, ra.rows,
+                        stream=table_stream())
+
+
+def _row_cache_slots(mod, row_bytes: int) -> int:
+    """The rows mlx-kquant's row cache keeps of ``mod``'s table, whose
+    rows are ``row_bytes``, as ``_read_rows`` sets its bound: 0 when it
+    keeps none."""
+    def num(name: str) -> int:
+        try:
+            return max(0, int(_KQ_ENV.get(name) or 0))
+        except ValueError:
+            return 0
+
+    if set(_ROW_CACHE_VARS) & _KQ_ENV.keys():
+        nbytes = num("KQ_FILE_ROWS_CACHE_BYTES")
+        return (nbytes // (row_bytes + 8) if nbytes
+                else num("KQ_FILE_ROWS_CACHE"))
+    return int(getattr(mod, "_kq_rows_cache", 0) or 0) // (row_bytes + 8)
+
+
+def _file_rows(mod, x, kq):
+    """The rows of ``x`` read from the table's file, or None for the
+    gather over the mapped table."""
+    global _FILE_ROWS_FAILED
+    if not _file_rows_max(kq) or x.size > _FILE_ROWS_MAX:
+        return None
+    ra = _open_readahead(mod)
+    if ra is None:
         return None
     # A row file_rows cannot read comes back as zeros and is counted; the
     # count moves one call late, since this call's reads have not run.
@@ -906,15 +980,7 @@ def _file_rows(mod, x, kq):
             f"{bad} table rows could not be read from "
             f"{os.path.basename(ra.path)}; the output since the last "
             "check is not valid")
-    want = getattr(mod, "_kq_rows_cache", 0)
-    if want and not _ROWS_CACHE_SET:
-        # mlx-kquant reads the bound once, at its first row read.
-        _ROWS_CACHE_SET = True
-        if not ({"KQ_FILE_ROWS_CACHE", "KQ_FILE_ROWS_CACHE_BYTES"}
-                & _KQ_ENV.keys()):
-            _KQ_ENV["KQ_FILE_ROWS_CACHE_BYTES"] = str(want)
-    return kq.file_rows(x, ra.path, ra.offset, ra.row_bytes, ra.rows,
-                        stream=table_stream())
+    return _read_rows(mod, ra, x, kq)
 
 
 def _wrapped_class(cls, kquant: bool):
@@ -1033,6 +1099,445 @@ def install_table_streaming(model) -> tuple[int, list[str]]:
     return offloaded, names
 
 
+class _HeldTable:
+    """Where a table held by its arch's rule sits: the model's GGUF, the
+    shard that holds the table, and its wire name. Read from the headers
+    at the hold, so the drop reads none: the shard's other tensors, which
+    its map skips, and the tables' sources, which the read-ahead reads."""
+
+    __slots__ = ("path", "shard", "name", "skip", "sources")
+
+    def __init__(self, path: str, shard: str, name: str,
+                 skip: list | None = None, sources: dict | None = None):
+        self.path, self.shard, self.name = path, shard, name
+        self.skip, self.sources = skip, sources
+
+
+def hold_gathered_tables(model, gguf_path: str | None) -> int:
+    """Mark the per-layer tables of ``model`` that its load holds in
+    memory by its arch's rule (``capacity.gathered_hold_bytes``): a load
+    the check before it cleared to hold them
+    (``table_hold_allowed``), where any other load reads them from the
+    file. ``drop_gathered_tables`` reads them from the file later.
+    Returns their bytes, 0 for any other load."""
+    from gmlx.serve.capacity import gathered_hold_bytes
+
+    specs = [STREAMABLE_TABLES.get(getattr(h, "model_type", None))
+             for h in _table_hosts(model)]
+    if (not gguf_path or not table_hold_allowed(gguf_path)
+            or not any(s is not None and s.holds_when_fits
+                       and not s.reads_ahead for s in specs)
+            or not gathered_hold_bytes(gguf_path)):
+        return 0
+    from gmlx.load.headerscan import scan_gguf
+    from gmlx.load.preflight import find_split_shards
+
+    from .table_pread import _table_sources
+
+    where: dict[str, str] = {}
+    names: dict[str, list] = {}
+    sources: dict = {}
+    held = 0
+    for host in _table_hosts(model):
+        spec = STREAMABLE_TABLES.get(getattr(host, "model_type", None))
+        for tier, mod in streamable_tables_for(host):
+            if (getattr(mod, "_kq_table_streamed", False)
+                    or getattr(mod, "_kq_table_held", None) is not None
+                    or getattr(mod, "weight", None) is None):
+                continue
+            if not where and spec is not None:
+                pattern = re.compile(spec.name_pattern)
+                shards = find_split_shards(gguf_path) or [gguf_path]
+                scans = {s: scan_gguf(s, array_limit=0) for s in shards}
+                for s, h in scans.items():
+                    names[s] = [t.name for t in h.tensors]
+                    where.update((n, s) for n in names[s]
+                                 if pattern.fullmatch(n))
+                sources = _table_sources(shards, spec.arch, None, scans)[0]
+            shard = where.get(tier.gguf_name)
+            if shard is None:
+                continue
+            skip = [n for n in names[shard] if n != tier.gguf_name]
+            object.__setattr__(mod, "_kq_table_held", _HeldTable(
+                gguf_path, shard, tier.gguf_name, skip, sources))
+            held += resident_table_bytes(mod)
+    return held
+
+
+def _map_untracked(held: _HeldTable, old):
+    """``held``'s table mapped again outside MLX's tracker, as the wire
+    load of a table that streams for sure maps it, or None: the process
+    is not under the wired cap (``capacity.cap_applies``), mlx-kquant
+    cannot map it so, or the map differs from ``old``."""
+    from gmlx.serve.capacity import cap_applies
+
+    if not (cap_applies() and untracked_tables_supported()):
+        return None
+    import mlx_kquant as kq
+
+    from gmlx.load.headerscan import scan_gguf
+
+    try:
+        skip = held.skip
+        if skip is None:
+            skip = [t.name for t in
+                    scan_gguf(held.shard, array_limit=0).tensors
+                    if t.name != held.name]
+        new = kq.load_gguf(held.shard, True, skip,
+                           untracked=[held.name])[0].get(held.name)
+    except Exception:
+        _log.warning("[tables] %s does not map outside MLX's tracker; it "
+                     "stays tracked", held.name, exc_info=True)
+        return None
+    if new is None or new.shape != old.shape or new.dtype != old.dtype:
+        return None
+    return new
+
+
+def _erase_resident(model, arr) -> None:
+    """Take ``arr`` out of the residency set a wire on ``model`` left it
+    in (``expert_streaming._install_gpu_residency``)."""
+    from .installs import wrapper_chain
+
+    for cur in wrapper_chain(model):
+        arrays = getattr(cur, "_kq_resident_arrays", None)
+        if not arrays or not any(a is arr for a in arrays):
+            continue
+        import mlx_kquant as kq
+
+        kq.residency_erase(arr)
+        kq.residency_commit()
+        arrays[:] = [a for a in arrays if a is not arr]
+
+
+class PreparedDrop:
+    """What a drop of ``model``'s held tables maps and reads ahead, made
+    before it by ``prepare_gathered_drop`` off the worker that steps the
+    model: by ``id`` of each table, its map outside MLX's tracker
+    (``maps``) and its read-ahead (``aheads``). The drop takes them;
+    ``close`` lets go of the read-aheads it did not take."""
+
+    def __init__(self):
+        self.maps: dict = {}
+        self.aheads: dict = {}
+
+    def close(self) -> None:
+        aheads, self.aheads = self.aheads, {}
+        self.maps = {}
+        for ra in aheads.values():
+            try:
+                ra.close()
+            except Exception:
+                _log.debug("[tables] a read-ahead made for a drop did not "
+                           "close", exc_info=True)
+
+
+def prepare_gathered_drop(model) -> PreparedDrop | None:
+    """Map the tables ``hold_gathered_tables`` marked on ``model`` outside
+    MLX's tracker, as ``drop_gathered_tables`` does, and make their
+    read-aheads, on the calling thread: a reclaim's, while the model's
+    worker steps on with the held map. The drop then only swaps them in,
+    so a request on that worker waits for no map, no thread start and no
+    lock the load beside it holds. Each map is evaluated here, so the
+    worker gets no array of this thread's stream. None when there is
+    none to make."""
+    from gmlx.eval_guard import guard
+    from .table_readahead import table_readahead_ahead
+
+    out = PreparedDrop()
+    try:
+        for host in _table_hosts(model):
+            for _, mod in streamable_tables_for(host):
+                held = getattr(mod, "_kq_table_held", None)
+                if held is None:
+                    continue
+                new = _map_untracked(held, mod["weight"])
+                if new is None:
+                    continue
+                # An MLX stream belongs to its thread: unevaluated, the
+                # map would reach the worker on this thread's stream, and
+                # every gather there would raise.
+                guard.eval(new, site="table-drop-map", owner="scratch")
+                out.maps[id(mod)] = new
+                ra = table_readahead_ahead(host, mod, held.path, new,
+                                           held.sources or {})
+                if ra is not None:
+                    out.aheads[id(mod)] = ra
+    except BaseException:
+        out.close()
+        raise
+    if not out.maps:
+        return None
+    return out
+
+
+class DropError(RuntimeError):
+    """A drop that raised after some of its tables left memory: ``freed``
+    of their bytes, read from the file from then on."""
+
+    def __init__(self, freed: int):
+        super().__init__(f"a table drop raised after {freed} bytes of its "
+                         "tables left memory")
+        self.freed = int(freed)
+
+
+def drop_gathered_tables(model, alone: bool = True,
+                         prepared: PreparedDrop | None = None) -> int:
+    """Read the tables ``hold_gathered_tables`` marked on ``model`` from
+    the file from now on, as a load that streams them reads them, and let
+    go of the memory they held. In a process under the wired cap each
+    maps again outside MLX's tracker, with its rows read ahead
+    (``table_readahead``), and the held map is freed. Elsewhere, or when
+    that map fails, the held map stays MLX-tracked, its bytes are
+    credited as streamed, and the wired limit is pinned, as for any
+    tracked table that streams. ``alone`` False leaves the read-ahead and
+    the credit to the install that follows
+    (``expert_streaming.install_expert_streaming``). ``prepared``: the
+    maps and read-aheads ``prepare_gathered_drop`` made for it already,
+    which it takes. Returns the bytes dropped. One that raises once a
+    table's memory went raises ``DropError`` with those bytes."""
+    freed = [0]
+    try:
+        return _drop_gathered(model, alone, prepared, freed)
+    except Exception as exc:
+        if freed[0]:
+            raise DropError(freed[0]) from exc
+        raise
+
+
+def held_table_arrays(model, every: bool = False) -> list:
+    """The arrays that hold the bytes of the tables ``model`` holds in
+    memory: the maps of its per-layer tables (``drop_gathered_tables``)
+    and its arrays of the file's bytes (``table_pread.drop_held_tables``).
+    A drop that keeps them until its steps are done sets the moment their
+    bytes leave memory. ``every``: the weight of each table, held or
+    not."""
+    out, seen = [], set()
+    for host in [model] + _table_hosts(model):
+        for _, mod in streamable_tables_for(host, include_in_ram=True):
+            if id(mod) in seen:
+                continue
+            seen.add(id(mod))
+            if (not every
+                    and getattr(mod, "_kq_table_held", None) is None
+                    and not getattr(mod, "_kq_table_in_ram", False)):
+                continue
+            w = mod.get("weight") if isinstance(mod, dict) else None
+            if isinstance(w, mx.array):
+                out.append(w)
+    return out
+
+
+# Rows a model keeps between two forwards, which may still be a graph
+# that reads its table: Qwen4's verify rows (``_kept_rows``), those of each
+# verify built ahead (``_built_rows``), of which the caller takes one up in
+# a later step, and the rows read ahead for its next step (``_rows_ahead``).
+_ROW_KEEPERS = ("_kept_rows", "_built_rows", "_rows_ahead")
+
+
+def _eval_kept_rows(host) -> None:
+    """Evaluate the rows ``host``'s modules keep between forwards
+    (``_ROW_KEEPERS``). A verify built ahead (GMLX_SPEC_VERIFY_PREBUILT)
+    keeps its rows unevaluated: built before a drop, they read the held
+    map and would keep it in memory until a later forward evaluated or
+    replaced them."""
+    rows = []
+    for m in host.modules():
+        for k in _ROW_KEEPERS:
+            v = vars(m).get(k)
+            for x in (v if isinstance(v, (tuple, list)) else (v,)):
+                if isinstance(x, mx.array):
+                    rows.append(x)
+    if rows:
+        mx.eval(rows)
+
+
+def _drop_gathered(model, alone, prepared, freed) -> int:
+    """``drop_gathered_tables``; adds to ``freed[0]`` the bytes of each
+    table whose memory went."""
+    dropped = tracked = 0
+    path = sources = None
+    untracked = False
+    for host in _table_hosts(model):
+        here = 0
+        if any(getattr(mod, "_kq_table_held", None) is not None
+               for _, mod in streamable_tables_for(host)):
+            _eval_kept_rows(host)
+        for _, mod in streamable_tables_for(host):
+            held = getattr(mod, "_kq_table_held", None)
+            if held is None:
+                continue
+            path, sources = held.path, held.sources
+            old = mod["weight"]
+            new = (None if prepared is None
+                   else prepared.maps.pop(id(mod), None))
+            if new is None:
+                new = _map_untracked(held, old)
+            if new is None:
+                tracked += int(old.nbytes)
+            else:
+                _erase_resident(model, old)
+                mod.weight = new
+                mod._kq_table_untracked = True
+                untracked = True
+                freed[0] += int(old.nbytes)
+            # Held until here: a drop that raises before leaves it so.
+            object.__setattr__(mod, "_kq_table_held", None)
+            here += int(old.nbytes)
+            del old
+        if here:
+            install_table_streaming(host)
+            dropped += here
+    if not dropped:
+        return 0
+    if tracked and alone:
+        _credit_tracked_drop(model, tracked)
+    # No clear of MLX's cache: the held map is none of its buffers, and
+    # between two prefill chunks a clear here would only free the chunk's
+    # scratch, which the next chunk frees while the GPU runs.
+    if untracked and alone:
+        from .table_readahead import attach_table_readahead
+
+        # No warm: the held map kept the table's pages in the page cache,
+        # and a walk of them would only take the worker's time.
+        attach_table_readahead(model, path, warm=False, sources=sources,
+                               ready=None if prepared is None
+                               else prepared.aheads, for_drop=True)
+    return dropped
+
+
+def table_row_record(model):
+    """``(context, fill)`` of the row hash of the per-layer tables of
+    ``model`` (``table_row_hashes``): the tokens of history before a
+    token that its rows hash, and the id that fills a history the prompt
+    is too short for. None when it has none: its rows, read from the
+    file, go through no row cache."""
+    for host in _table_hosts(model):
+        hashes = getattr(host, "table_row_hashes", None)
+        if not callable(hashes):
+            continue
+        try:
+            hashers = list(hashes().values())
+        except Exception:
+            return None
+        if hashers:
+            return (max(int(h.context_len) for h in hashers),
+                    int(hashers[0].eos_token_id))
+    return None
+
+
+def _replayed_rows(model, records) -> list:
+    """(weak reference to the table module, int32 rows) of each table of
+    ``model`` that streams with a read-ahead through a row cache: the rows
+    a decode of ``records`` reads from it, each once, in the order of its
+    newest read, and no more than the cache keeps, the newest."""
+    import weakref
+
+    import numpy as np
+
+    out = []
+    for host in _table_hosts(model):
+        hashes = getattr(host, "table_row_hashes", None)
+        if not callable(hashes):
+            continue
+        hashers = hashes()
+        for tier, mod in streamable_tables_for(host):
+            ra = getattr(mod, "_kq_table_readahead", None)
+            hasher = hashers.get(tier.param_path)
+            if (ra is None or hasher is None
+                    or not getattr(mod, "_kq_table_streamed", False)):
+                continue
+            slots = _row_cache_slots(mod, ra.row_bytes)
+            if not slots:
+                continue
+            rows = np.concatenate([
+                hasher(np.asarray(r, dtype=np.int64)[None])[0].reshape(-1)
+                for r in records])
+            rows = rows[(rows >= 0) & (rows < ra.rows)]
+            _, last = np.unique(rows[::-1], return_index=True)
+            rows = rows[np.sort(rows.size - 1 - last)][-slots:]
+            out.append((weakref.ref(mod), rows.astype(np.int32)))
+    return out
+
+
+def replay_table_rows(model, records):
+    """The reads of the rows a decode of ``records`` reads from each table
+    of ``model`` that streams with a read-ahead, through the reads of
+    ``_file_rows``, so mlx-kquant's row cache holds them as it would had
+    the decode read the table from the file. ``records``: token id
+    arrays, each the history its first row hashes, then the tokens its
+    steps read (``table_hold.row_record``). Oldest first, so a row read
+    again later keeps its slot, as in the decode. A generator that yields
+    after it hashes the records and after each read of at most
+    ``_FILE_ROWS_MAX`` rows; it holds the model and the tables only
+    weakly. It stops at a row read that failed, and counts as reported
+    only the failures of its own reads: a decode's next read reports the
+    others (``_file_rows``)."""
+    import weakref
+
+    ref = weakref.ref(model)
+
+    def run():
+        # The hash runs at the first read, on the idle worker, not in
+        # the drop between two steps of a request.
+        model = ref()
+        if model is None:
+            return
+        tables = _replayed_rows(model, records)
+        del model
+        yield
+        yield from _replay(tables)
+
+    return run()
+
+
+def _replay(tables):
+    global _FILE_ROWS_FAILED
+    import mlx_kquant as kq
+
+    step = _file_rows_max(kq)
+    for ref, rows in tables if step else ():
+        for i in range(0, rows.size, step):
+            mod = ref()
+            ra = None if mod is None else _open_readahead(mod)
+            if ra is None or kq.file_rows_failures() != _FILE_ROWS_FAILED:
+                # A decode's failed reads stay for its next read to report.
+                return
+            got = _read_rows(mod, ra, mx.array(rows[i:i + step]), kq)
+            del mod, ra
+            mx.eval(got)
+            n = kq.file_rows_failures()
+            if n != _FILE_ROWS_FAILED:
+                # A failed row comes back as zeros: as many of the new
+                # failures are this read's own.
+                own = int(mx.sum(mx.all(got == 0, axis=-1)).item())
+                _FILE_ROWS_FAILED += min(own, n - _FILE_ROWS_FAILED)
+                _log.debug("[tables] %d rows of the held rows' reads "
+                           "failed; the reads stop", own)
+                return
+            del got
+            yield
+
+
+def _credit_tracked_drop(model, nbytes: int) -> None:
+    """Credit ``nbytes`` of tables that stream from an MLX-tracked map
+    as the install of such a table does
+    (``expert_streaming.install_expert_streaming``): the pager reclaims
+    their pages, so the memory accounting reads them as room. The drop
+    runs while another model may build: its build credit stays."""
+    from mlx.utils import tree_flatten
+
+    from gmlx.gen.prefill_decay import (credit_streamed, end_build_credit,
+                                        untracked_weight_bytes_for)
+
+    key = getattr(model, "_kq_weights_key", None)
+    total = sum(a.nbytes for _, a in tree_flatten(model.parameters()))
+    tracked_total = max(0.0, total - untracked_table_bytes(model)
+                        - untracked_weight_bytes_for(key))
+    credit_streamed(key, nbytes, tracked_total, "table", window=False)
+    end_build_credit(key, window=False)
+
+
 def table_streaming_active(model) -> bool:
     return any(getattr(m, "_kq_table_streamed", False)
                for _, m in streamable_tables_for(model))
@@ -1070,7 +1575,9 @@ def warm_touch_exclusions(model, total_bytes: int, budget: int | None,
         return {id(a) for _, a in tree_flatten(model.parameters())}
     out: set[int] = set()
     latched = any(tables_for_memory(p) for p in paths or ())
-    if table_stream_selected(model, total_bytes, budget, force_stream=latched):
+    hold = any(table_hold_allowed(p) for p in paths or ())
+    if table_stream_selected(model, total_bytes, budget, force_stream=latched,
+                             hold=hold):
         for _, mod in streamable_tables_for(model):
             for attr in ("weight", "scales"):
                 a = getattr(mod, attr, None)

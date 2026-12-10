@@ -296,6 +296,15 @@ class _GovState:
         self.shed_times: list = []
         self.pending_shed_bytes = 0.0
         self.shed_measure_from = None
+        # time.monotonic() when the last tick, and the last shed's tick,
+        # began asking for table drops: a shed counts as recovered only
+        # the drops asked at or after its tick began.
+        self.tick_asked_from = None
+        self.shed_asked_from = None
+        # The held tables whose drop had not begun at the last shed
+        # (``watch_drops``): one that drops before the next tick for
+        # another asker is no recovery of the shed's.
+        self.shed_watch = None
         # observed per-tick active growth (EMA); clamps claimed rate
         self.obs_delta_ema = 0.0
         self.last_active = None
@@ -361,10 +370,14 @@ _SHORTFALL_RETRY_S = 1.0
 def _admission_shortfall(gen, st: "_GovState", projected: float):
     """Bytes a join of ``projected`` is over the budget by yellow's own
     test: what the clock needs with the join charged, less the headroom
-    there is. Negative when the join fits. None without a reading."""
+    there is, a held table this worker asked for counted as room until its
+    drop. Negative when the join fits. None without a reading."""
     head, _ = _headroom_and_ws(_env_f("GMLX_GOV_MARGIN", 0.05))
     if head is None:
         return None
+    from gmlx.stream.table_hold import dropping
+
+    head += dropping(mine=True)
     rate, _ = _demand_bytes(gen, st)
     rate = min(rate, max(8.0 * st.obs_delta_ema, 64e6))
     ky = _env_f("GMLX_GOV_KY", 16.0)
@@ -420,11 +433,21 @@ def cover_admission_shortfall(gen, projected: float, slack: float) -> bool:
         return False
     now = time.perf_counter()
     want = short + max(0.0, slack)
-    from gmlx.stream.table_hold import reclaim_held_tables, reclaimable_bytes
+    from gmlx.stream.table_hold import (dropping, reclaim_held_tables,
+                                        reclaimable_bytes)
 
-    # The headroom counts the tables held in memory as room: they are
-    # dropped before the prompt cache gives any.
-    reclaim_held_tables(reclaimable_bytes())
+    # The headroom counts the tables held in memory as room, and those
+    # this worker asked for until they drop: they are dropped before the
+    # prompt cache gives any. The ask does not wait, so the model's
+    # running rows go on; a join that counts on the room of a drop this
+    # worker asked for is judged again at a later tick, once it ran. The
+    # room of a drop another load or cache asked for is theirs: the join
+    # neither counts on it nor waits for it.
+    held = reclaimable_bytes()
+    if held:
+        reclaim_held_tables(held, wait=False)
+    if dropping(mine=True):
+        return False
     room = ((mgr.reclaimable_bytes() if mgr is not None else 0)
             + (spec.governor_bytes() if spec is not None else 0))
     if room < want:
@@ -502,6 +525,18 @@ def _headroom_and_ws(margin: float):
     # headroom_bytes is measured against the full WS; shift it down to
     # the governed ceiling
     return head - (ws - _ceiling_bytes(ws, margin)), ws
+
+
+def _headroom_again(margin: float):
+    """The headroom read again within a tick, a held table asked for
+    counted as room until its holder's next step boundary drops it, as
+    in the tick's first read."""
+    head, _ = _headroom_and_ws(margin)
+    if head is None:
+        return None
+    from gmlx.stream.table_hold import dropping
+
+    return head + dropping()
 
 
 def _floor_collapsing(cur: float, prev, floor: float) -> bool:
@@ -688,9 +723,7 @@ def _arm_throttle(gen, st: _GovState, ws: float, margin: float) -> None:
             # expert bytes sit inside it without occupying working set, so
             # a limit that ignores them would refuse every allocation on
             # an over-RAM streaming model.
-            from gmlx.stream.table_hold import reclaimable_bytes
-
-            tables = reclaimable_bytes()
+            tables = _tables_in_memory_as_room()
             limit = _throttle_limit(ws, margin, tables)
             try:
                 st.saved_mem_limit = mx.set_memory_limit(limit)
@@ -719,6 +752,15 @@ def _arm_throttle(gen, st: _GovState, ws: float, margin: float) -> None:
             _HOLDERS.append(st)
 
 
+def _tables_in_memory_as_room() -> int:
+    """Bytes of the tables held in memory that count as room: those a
+    reclaim can drop, and those a reclaim asked for that are still in
+    memory until their holder's next step boundary."""
+    from gmlx.stream.table_hold import dropping, reclaimable_bytes
+
+    return reclaimable_bytes() + dropping()
+
+
 def _throttle_limit(ws: float, margin: float, tables: int) -> int:
     """The throttle's MLX memory limit: the governed ceiling in allocator
     terms. Allocator-tracked streamed expert bytes sit inside it without
@@ -734,10 +776,9 @@ def _rearm_throttle(st: _GovState) -> None:
     """An armed throttle's limit follows the held tables: one dropped
     since the arm leaves the room it stood for. The other terms keep
     their values from the arm."""
-    from gmlx.stream.table_hold import reclaimable_bytes
     from gmlx.stream.wired_limit import LIMIT_LOCK
 
-    tables = reclaimable_bytes()
+    tables = _tables_in_memory_as_room()
     with _HOLDERS_LOCK, LIMIT_LOCK:
         ours = st.throttle_mem_limit
         if ours is None or tables == st.throttle_table_bytes:
@@ -957,15 +998,17 @@ def _floor_evict_fraction(recl: float, floor: float) -> float:
 
 
 def _evict_registered(fraction: float) -> float:
-    """Evict ``fraction`` of each registered cache, after dropping the
-    tables models hold in memory. The headroom counted those as room
-    already, so the caches give what the caller needs, as on main.
-    Returns the bytes the caches freed."""
+    """Evict ``fraction`` of each registered cache, after asking for the
+    drop of the tables models hold in memory. The headroom counted those
+    as room already, so the caches give what the caller needs, as on
+    main. Returns the bytes the caches freed."""
     from gmlx.stream.table_hold import reclaim_held_tables, reclaimable_bytes
 
+    # Asked without a wait: the worker's running rows go on, and the
+    # tables leave at their holder's next step boundary.
     held = reclaimable_bytes()
     if held:
-        reclaim_held_tables(held)
+        reclaim_held_tables(held, wait=False)
     freed = 0.0
     for name in list(_REG):
         entry = _REG.get(name)
@@ -1007,6 +1050,8 @@ def _retire_largest(gen, st: _GovState) -> RetireOutcome:
     replay, so a retire would end its reply. Returns REFUSED when the
     allocator refused the removal at every try and the row still
     decodes."""
+    from gmlx.stream.table_hold import watch_drops
+
     from . import tick_guard as tg
 
     tg_st = tg._state(gen)
@@ -1014,7 +1059,10 @@ def _retire_largest(gen, st: _GovState) -> RetireOutcome:
                              spare_uid=lambda uid: tg.speaks(gen, uid))
     if victim is None:
         return RetireOutcome.NONE
+    st.shed_asked_from = st.tick_asked_from
+    # The memory first: a table watched after it was in it.
     before = mx.get_active_memory()
+    st.shed_watch = watch_drops()
     pending = _shed_transient_bytes(gen, st)
     if not tg._rebuild_row(gen, tg_st, victim):
         _refused(st, "retire", victim)
@@ -1041,13 +1089,18 @@ def _fail_largest(gen, st: _GovState, why: str) -> bool:
     """Red: fail the largest decode row for good. False when there is
     none, or when the allocator refused its removal at every try and the
     row still decodes; nothing is booked then."""
+    from gmlx.stream.table_hold import watch_drops
+
     from . import tick_guard as tg
 
     tg_st = tg._state(gen)
     victim = tg._pick_victim(gen, tg_st)
     if victim is None:
         return False
+    st.shed_asked_from = st.tick_asked_from
+    # The memory first: a table watched after it was in it.
     before = mx.get_active_memory()
+    st.shed_watch = watch_drops()
     if not tg._fail_row_permanently(gen, tg_st, victim, why):
         _refused(st, "red fail", victim)
         return False
@@ -1183,6 +1236,13 @@ def _governor_tick(gen) -> None:
     head, ws = _headroom_and_ws(margin)
     if head is None:
         return
+    from gmlx.stream.table_hold import (dropped_for_others, dropping,
+                                        reclaim_held_tables,
+                                        reclaimable_bytes, watch_drops)
+
+    # A held table asked for is room until its holder's next step
+    # boundary drops it, as it was before the ask (``_headroom_again``).
+    head += dropping()
     _sample_registered(st)
     rate, oneshot = _demand_bytes(gen, st)
     # observation clamp: claimed rate may exceed measured growth by at
@@ -1196,16 +1256,12 @@ def _governor_tick(gen) -> None:
     rate = min(rate, max(8.0 * st.obs_delta_ema, 64e6))
     demand = rate + oneshot
     # The headroom counts the tables held in memory as room. Where the
-    # memory without them would read yellow, they are dropped first.
-    from gmlx.stream.table_hold import reclaim_held_tables, reclaimable_bytes
-
+    # memory without them would read yellow, they are asked for first,
+    # without a wait: the worker's running rows go on.
+    st.tick_asked_from = time.monotonic()
     held = reclaimable_bytes()
     if held and max(0.0, head - held - oneshot) / max(rate, 1.0) <= ky:
-        if reclaim_held_tables(held) < held:
-            # A table asked for and not dropped yet is room no more.
-            head, ws = _headroom_and_ws(margin)
-            if head is None:
-                return
+        reclaim_held_tables(held, wait=False)
     if st.throttle_mem_limit is not None:
         _rearm_throttle(st)
     # ttc: recurring growth against the headroom left after the
@@ -1233,12 +1289,26 @@ def _governor_tick(gen) -> None:
     # refill of an evicted cache makes the byte delta negative with
     # the pressure gone.
     if st.shed_measure_from is not None:
-        recovered = st.shed_measure_from - float(mx.get_active_memory())
+        # A table the shed asked for counts as recovered while its drop
+        # waits for its holder's next step boundary, as where the evict
+        # waited for the drop. One another load or cache asked for, or
+        # this worker before the shed's tick, for a join, is no recovery
+        # of the shed's, pending or dropped since.
+        recovered = (st.shed_measure_from - float(mx.get_active_memory())
+                     + dropping(mine=True, since=st.shed_asked_from)
+                     - dropped_for_others(st.shed_watch,
+                                          st.shed_asked_from))
         _STATS["last_recovered_bytes"] = int(recovered)
-        if recovered <= 0 and st.band == ORANGE and orange_now:
+        # A watch made while a table's bytes were leaving reads back more
+        # than left the shed's measure (``watch_drops``): its recovery is
+        # not measured, and no row fails for it.
+        unmeasured = getattr(st.shed_watch, "leaving", False)
+        if (recovered <= 0 and st.band == ORANGE and orange_now
+                and not unmeasured):
             st.orange_failed = True
             red_now = True
         st.shed_measure_from = None
+        st.shed_watch = None
         st.pending_shed_bytes = 0.0
 
     forced = _fire_injections(st)
@@ -1279,6 +1349,10 @@ def _governor_tick(gen) -> None:
             freed = _evict_registered(frac)
             mx.clear_cache()
             unw2 = _kernel_unwired()
+            if unw2 is not None:
+                # A table the evict asked for leaves at its holder's next
+                # step boundary, as if it had left now.
+                unw2 += dropping()
             st.kernel_last = unw2
         else:
             freed = 0.0
@@ -1342,7 +1416,7 @@ def _governor_tick(gen) -> None:
                 # orange-failed path already ran and failed an evict.
                 freed = _evict_registered(1.0)
                 mx.clear_cache()
-                head2, _ = _headroom_and_ws(margin)
+                head2 = _headroom_again(margin)
                 if head2 is not None and head2 - demand >= 0.0:
                     _STATS["last_action"] = (
                         f"red reclaim freed {freed / 1e9:.2f} GB, "
@@ -1360,7 +1434,7 @@ def _governor_tick(gen) -> None:
                 # sheds.
                 freed = _evict_registered(1.0)
                 mx.clear_cache()
-                head2, _ = _headroom_and_ws(margin)
+                head2 = _headroom_again(margin)
                 if (head2 is not None and head2 - demand >= 0.0
                         and head2 - oneshot - ko * rate
                         >= _shed_transient_bytes(gen, st) + reserve):
@@ -1381,7 +1455,10 @@ def _governor_tick(gen) -> None:
     if orange_now and batch_rows(gen) > 0:
         _enter(gen, st, ORANGE, ws, margin)
         if not _refusal_backoff(st) and _shed_allowed(st):
+            st.shed_asked_from = st.tick_asked_from
+            # The memory first: a table watched after it was in it.
             before = mx.get_active_memory()
+            st.shed_watch = watch_drops()
             freed = _evict_registered(st.evict_fraction)
             mx.clear_cache()
             _STATS["orange_evictions"] += 1

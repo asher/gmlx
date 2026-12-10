@@ -953,8 +953,11 @@ def test_a_table_gathered_per_layer_that_brings_the_model_under_gets_no_mark(
     every-token weights. Discovery writes no mark, and the run preflight
     and a plain serve entry price the model without the table. Past the
     budget without it, the mark stays and nothing is taken off. A model
-    that fits whole reads its table from the file too: no mark, and the
-    table taken off. GMLX_STREAM_PLE=0 keeps the table of such a model."""
+    that fits whole holds its table on a load the check before it
+    cleared, and the serve entry prices it as reclaimable room, so the
+    entry is main's. A load no check cleared, a check that found the
+    memory free now short of it, or GMLX_STREAM_PLE=1 reads it from the
+    file."""
     from types import SimpleNamespace
 
     import gmlx.device as dev
@@ -962,6 +965,7 @@ def test_a_table_gathered_per_layer_that_brings_the_model_under_gets_no_mark(
     import gmlx.load.headerscan as hs
     import gmlx.load.preflight as pre
     import gmlx.stream.table_pread as tpr
+    import gmlx.stream.table_stream as ts
     from gmlx.serve.residency import _plain_footprint
 
     name, path = "per_layer_token_embd.weight", "/m/QN-Q4.gguf"
@@ -977,28 +981,46 @@ def test_a_table_gathered_per_layer_that_brings_the_model_under_gets_no_mark(
     monkeypatch.setattr(disc, "_gguf_set_bytes", lambda p: rest + table)
     entry = disc.ClassifiedGguf(path, "model", "qwen4_exp", False, "Q4",
                                 True)
-    def check(budget, off, marked):
+    def check(budget, off, marked, gathered=None, room=0):
         monkeypatch.setattr(disc, "_stream_budget_bytes", lambda: budget)
         monkeypatch.setattr(dev, "stream_budget_bytes", lambda: budget)
         assert cap.deferred_table_bytes(path) == off
-        assert cap.gathered_table_bytes(path) == off
-        assert _plain_footprint(path, rest + table) == rest + table - off
+        assert cap.gathered_table_bytes(path) == (
+            off if gathered is None else gathered)
+        assert cap.reclaimable_table_bytes(path) == room
+        assert _plain_footprint(path, rest + table) == (
+            rest + table - off - room)
         assert (disc._over_budget(entry) is not None) == marked
 
     check(int(budget_gb * GB), table, False)
     check(rest - 1, 0, True)
-    check(rest + table + 1, table, False)
+    whole = rest + table + 1
+    check(whole, 0, False, gathered=table, room=table)
+    ts.allow_table_hold(path)
+    try:
+        check(whole, 0, False, room=table)
+    finally:
+        ts.allow_table_hold(path, False)
     assert cap.held_table_bytes(path) == (table if held else 0)
-    monkeypatch.setenv("GMLX_STREAM_PLE", "0")
-    check(rest + table + 1, 0, False)
+    ts.stream_tables_for_memory(path)
+    try:
+        check(whole, table, False)
+    finally:
+        ts.stream_tables_for_memory(path, False)
+    monkeypatch.setenv("GMLX_STREAM_PLE", "1")
+    check(whole, table, False)
 
 
-def test_a_per_layer_table_of_a_file_under_the_budget_is_read_from_the_file(
+def test_a_per_layer_table_is_read_from_the_file_only_when_the_file_is_over(
         tmp_path, monkeypatch):
-    """A qwen4exp header whose whole file is under the stream budget: the
-    table is gathered from the file all the same, and the header-level
-    sizes report its bytes. Past the budget without the table, or with
-    GMLX_STREAM_PLE=0, they report none."""
+    """A qwen4exp header whose whole file is under the stream budget holds
+    its table on a load the check before it cleared: the pricing takes
+    off no table bytes and counts them reclaimable, and only a load no
+    check cleared gathers it. Over the budget whole with the rest under
+    it, the table is gathered from the file and they report its bytes.
+    Past the budget without the table, or with GMLX_STREAM_PLE=0, they
+    report none."""
+    import gmlx.stream.table_stream as ts
     import numpy as np
 
     gguf = pytest.importorskip("gguf")
@@ -1014,12 +1036,22 @@ def test_a_per_layer_table_of_a_file_under_the_budget_is_read_from_the_file(
     w.close()
     table, rest = 1000 * 33, 4 * 8 * 4
     monkeypatch.delenv("GMLX_STREAM_PLE", raising=False)
-    whole = 2 * (table + rest)
+    whole, over = 2 * (table + rest), rest + table // 2
     assert cap.streamed_table_bytes(path) == table
     assert cap.gathered_table_bytes(path, budget=whole) == table
-    assert cap.deferred_table_bytes(path, budget=whole) == table
+    assert cap.deferred_table_bytes(path, budget=whole) == 0
+    assert cap.gathered_hold_bytes(path, budget=whole) == table
+    ts.allow_table_hold(path)
+    try:
+        assert cap.gathered_table_bytes(path, budget=whole) == 0
+        assert cap.deferred_table_bytes(path, budget=whole) == 0
+    finally:
+        ts.allow_table_hold(path, False)
+    assert cap.gathered_table_bytes(path, budget=over) == table
+    assert cap.deferred_table_bytes(path, budget=over) == table
+    assert cap.gathered_hold_bytes(path, budget=over) == 0
     assert cap.gathered_table_bytes(path, budget=rest - 1) == 0
     assert cap.deferred_table_bytes(path, budget=rest - 1) == 0
     off = {"GMLX_STREAM_PLE": "0"}
-    assert cap.gathered_table_bytes(path, budget=whole, env=off) == 0
-    assert cap.deferred_table_bytes(path, budget=whole, env=off) == 0
+    assert cap.gathered_table_bytes(path, budget=over, env=off) == 0
+    assert cap.deferred_table_bytes(path, budget=over, env=off) == 0

@@ -81,9 +81,9 @@ is already running does not see a variable you export later.
 | `GMLX_SPEC_ACCEPT_AHEAD=0` | A B=1 round runs its drafter's accept after the walk is read, not behind the verify on the tokens each row emits. Same tokens. |
 | `GMLX_SPEC_ASSUME_ACCEPT=1` | B=1 round submits its commit and next draft behind the verify as if all drafts pass; a miss or a stop is undone. Same bits. |
 | `GMLX_SPEC_REUSE_ROWS=1` | A verify rebuilt after a missed deferred row cut takes the table rows the whole block read (model reuse_verify_rows). Same bits. |
-| `GMLX_SPEC_ACCEPT_COUNTED=0` | Read a B=1 round's accepted count on the host before its commit and next draft go out. On, DFlash 2 on Flash-Next and DFly2 on Hy4 models read it on the GPU. |
+| `GMLX_SPEC_ACCEPT_COUNTED=0` | Read a B=1 round's accepted count on the host before its commit and next draft go out. On, DFlash 2 drafts and DFly2 on Hy4 models read it on the GPU. |
 | `GMLX_DFLASH_COUNTED_F32=0` | A counted draft (GMLX_SPEC_ACCEPT_COUNTED) keeps the ring's stored dtype in its attention in place of float32. |
-| `GMLX_DFLASH_COUNTED_GATHER=0` | A counted draft masks the ring buffer rows (stock attention), not reading them by row index in the plain key order or in place. |
+| `GMLX_DFLASH_COUNTED_GATHER=0` | A counted draft masks the ring buffer rows (stock attention), not reading them by row index in the plain key order or in place. A causal drafter always masks. |
 | `GMLX_DFLASH_COUNTED_IN_PLACE=0` | A counted draft gathers its ring rows and joins the block, not reading the ring in place within bounds the GPU holds. Rounding differs. |
 | `GMLX_DFLASH_COUNTED_ONE_TAKE=0` | A counted round the in-place layout does not fit gathers the ring rows and joins the block, not one take. Same bits on the GPU. |
 | `GMLX_SPEC_VERIFY_AHEAD=N` | Submit a B=1 verify before the row cut is read: 1 after a whole round, 2 always, 0 never. The default depends on the drafter, as below the table. |
@@ -116,6 +116,7 @@ is already running does not see a variable you export later.
 | `GMLX_DFLASH_CONV_KERNEL=0` | Run the DFlash draft's grouped conv as an op chain, not the fused kernels. |
 | `GMLX_SPEC_TOKEN_TRACE=1` | With GMLX_ROUND_LOG: a note per B=1 round with drafts, tokens out and the target's top two ids and logits. Adds a head pass. |
 | `GMLX_SPEC_SESSION_SEED=N` | Seeds the process RNG stream at each B=1 speculative session start, so two servers write the same sampled text for a request. |
+| `GMLX_Q4_VERIFY_PIPELINE=N` | A qwen4_exp verify of two or more rows submits its layers to the GPU every N layers as it builds them (4); `0` submits the whole forward at its end. Same bits. |
 | `GMLX_Q4_VERIFY_FUSED=0` | Run a qwen4_exp verify's layers as plain calls, not recorded kq graphs that replay their Metal calls. Same bits. A LoRA or streamed experts run plain anyway. |
 | `GMLX_Q4_VERIFY_FUSED_QSA=0` | With `GMLX_Q4_VERIFY_FUSED` on, keep the attention layers of the verify on the plain call. |
 | `GMLX_Q4_VERIFY_FUSED_CAP=0` | With `GMLX_Q4_VERIFY_FUSED` on, keep per-width record arrays in the gated-delta verify (one record layout per pair of round widths). |
@@ -153,9 +154,15 @@ is already running does not see a variable you export later.
 | `GMLX_HY4_MTP_LADDER` | Drafts per Hy4-flash round by the confidence in the first, as `conf:drafts` steps; a step of 0 drafts runs a plain step. Default `0`: a fixed two drafts. |
 | `GMLX_HY4_MTP_STREAK_CAP=N` | With a Hy4-flash ladder, draft at most N tokens after a round where the model rejected a draft. Default `0`: no cap. |
 | `GMLX_MTP_PREEMPT=0` | Make queued requests wait for a lone speculating request to finish, instead of moving it onto the batch loop so they can join. |
-| `GMLX_MTP_RESUME=0` | Keep speculation off on a batch that grew past the width cap, instead of turning it back on when the batch shrinks within the cap. |
+| `GMLX_MTP_RESUME=0` | A batch that grew past the width cap keeps speculation off after it shrinks back. A parked batch still re-arms after its cooldown. |
 | `GMLX_MTP_MIXED` | `1` runs a batch past the width cap as a [mixed batch](speculative-batching.md#mixed-batches), `auto` does except on MoE targets. Default `0`, plain decode. |
 | `GMLX_MTP_MIXED_BLOCK=N` | Verify blocks of N positions in a mixed batch round, instead of the size picked from the batch width. |
+| `GMLX_SPEC_BATCH_PARK=0` | A batch within the width cap speculates whatever its rounds cost, and is never [parked](speculative-batching.md#parking-a-batch-that-speculates-slower). |
+| `GMLX_SPEC_PARK_WINDOW=N`, `GMLX_SPEC_PARK_PROBE=N`, `GMLX_SPEC_PARK_COOLDOWN=N`, `GMLX_SPEC_PARK_MARGIN=F` | Rounds a window (12), probe steps (12), first cooldown steps (256), margin over plain (0.02). |
+| `GMLX_SPEC_PARK_WARMUP=N` | Speculative rounds after a batch arms or re-arms that count in no park window (4). |
+| `GMLX_SPEC_PARK_RING=N` | A parked batch keeps each row's last N positions (128) and its drafter re-arms from them. `0` re-arms from one position, as a batch did before. |
+| `GMLX_DFLASH_BATCH_ROWS=N` | A Qwen4 DFlash 2 draft of two or more rows holds rows times block to N (16), at least 2 tokens a row. |
+| `GMLX_DFLASH_BATCH_BLOCK=N` | The largest Qwen4 DFlash 2 block at two or more rows (4). |
 
 By default a speculative round's allocator clear runs in the next round
 while the GPU works, and a finished batch's after the step's responses are
@@ -265,8 +272,10 @@ fusions.
 | `GMLX_Q4_MOE_BLOCK_ROWS=N` | Widest Flash-Next MoE call that runs the fused kq block (16). `0` keeps the stock bound of 64 gathered rows, 6 rows at top_k 10. |
 | `GMLX_Q4_HC_MIX=0` | Run the Flash-Next low-rank hyper-connection mix as three ops, not one kq op. |
 | `GMLX_Q4_HC_JIT=0` | Run the Qwen4 hyper-connection mix (q8_0 down, float up) as the kq op, not two kernels built for its shapes. Same bits, slower decode. |
+| `GMLX_Q4_HC_FOLD=0` | A one-row Qwen4 step adds each layer output to the streams in a kernel of its own, then runs the kq mix. Same bits, slower decode. |
+| `GMLX_Q4_HC_REGROUP=0` | On tensor-op GPUs a one-row Qwen4 step folds the mix in kq's form, not the regrouped sums. Low bits change, slower decode. |
 | `GMLX_Q4_QSA_CORE=0` | Run the Qwen4 decode attention of a float32 query over a float32 copy of the cache rows it reads, not in place. Same bits, slower decode. |
-| `GMLX_Q4_MIXED16=0` | The Qwen4 decode mixer writes no 16-bit copy of its row for the GDN b and a rows. Same bits, slower decode. |
+| `GMLX_Q4_MIXED16=0` | The Qwen4 decode mixer writes no 16-bit row copy for the GDN's k-quant rows, which cast it themselves. Same bits, slower decode. |
 | `MLX_BFS_MAX_WIDTH=20` | A Qwen4 model keeps MLX's default eval tape width, not 64. Same bits, slower decode at 4 and 8 rows. Read at the process's first eval. |
 | `GMLX_Q4_HC_MIX_NARROW=0` | The Qwen4 and Flash-Next one-op mix keeps its mixed row float32 at decode. Past 2,048 tokens a few selected blocks differ. |
 | `GMLX_Q4_MTP_VERIFY_ROWS=N` | A Qwen4 or Flash-Next MTP batch drafts no more than keeps its verify within N rows, all rows together, and at least one token a row. Default 16. |
@@ -283,11 +292,13 @@ fusions.
 | `GMLX_Q4_GATHER_SEL=0` | A Qwen4 sparse decode gathers K and V through a row index built first, not from the block selection inside the gather kernel. Same bits. |
 | `GMLX_Q4_ATTN_Q16=1` | Round a Qwen4 decode or verify query of float32 streams to the cache's 16-bit dtype before attention. Faster at 4 to 8 rows. Its low bits change. |
 | `GMLX_Q4_FUSED_PAIRS=N` | Most row and expert pairs a Qwen4 MoE call keeps on the fused expert gathers. Default `GMLX_Q4_MOE_BLOCK_ROWS` times top_k, plus one. |
+| `GMLX_Q4_QKVZ_ROWS=0` | A one-row Qwen4 or Flash-Next GDN step runs `in_proj_qkv` and `in_proj_z` as two calls, not one on `attn_qkv_gate`. Same bits, slower. |
 | `GMLX_Q4_MOE_TAIL=0` | A Qwen4 MoE layer mixes its experts and shared expert, then adds the result to the residual streams, as separate ops, not one kernel. Same bits, slower. |
-| `GMLX_Q4_MOE_DOWN_TAIL=0` | A Qwen4 MoE layer of 2 to 4 rows runs its q8_0 down gather and the mix after it as two kernels, not one. Same bits, slower decode. |
+| `GMLX_Q4_MOE_DOWN_TAIL=0` | A Qwen4 MoE layer of 2 to 8 rows runs its q8_0 down gather and the mix after it as two kernels, not one. Same bits, slower decode. |
 | `GMLX_Q4_SILU_MUL=0` | The Qwen4 shared expert of 1 to 4 rows runs its activation and product as separate ops, not one compiled op. Same bits, slower decode. |
 | `GMLX_Q4_MTP_NARROW=0` | The Qwen4 draft head's hyper-connection mixers keep float32 rows for its float projections. Slower drafts. Served tokens are the same: the target verifies them. |
 | `GMLX_GDN_SPLIT_CONV=0` | The fused gated-delta decode joins the conv window into one array first, not reading the cached rows and the new row in place. Same bits. |
+| `GMLX_GDN_DECODE_PARTS=N` | Most threadgroups a value head of the fused gated-delta decode, a power of two (default 8). `=1` runs one threadgroup a head. Same bits; 1 is slower. |
 | `GMLX_F16_HEAD_ROWS=0` | The 2 to 16 row gemv of 16-bit weights (Qwen4 and gated-delta projections, verify heads) runs its first kernel. Same bits, slower. |
 | `GMLX_FUSED_MOE_SWIGLU_OAI=0` | Run MiniMax-M3 MoE layers on the stock expert gathers, with the shared expert as its own MLP. `=1` fuses every codec, even where that is slower. |
 | `GMLX_FUSED_MOE_SITU=0` | Run Kimi K3 and Inkling 2 experts on the stock gathers instead of the fused situ gate and up gather. |
@@ -298,7 +309,9 @@ fusions.
 | `GMLX_HADAMARD_TRACE=1` | Count the rotations on a folded file since the last `hadamard_modules.reset_rotation_count` call, read back through `hadamard_modules.rotation_count`. |
 | `GMLX_HADAMARD_ROTATE=0` | Skip the Hadamard-fold rotation. The model produces garbage, and a benchmark measures the whole cost of the rotation. |
 | `GMLX_KQ_OUT_SCALE=0` | Apply NVFP4 weight scales in a multiply after each projection instead of inside the mlx-kquant kernels. The fusions then skip the scaled projections. |
-| `GMLX_KQ_ROUTER_MM=0` | Run the Qwen4 MoE router as a matmul and a router op at 1 to 16 rows, instead of the one mlx-kquant op that computes its logits itself. |
+| `GMLX_KQ_ROUTER_MM=0` | Run the Qwen4 MoE router as a matmul and a router op at 1 to 16 rows, with kq's sums, not the lane form or the one mlx-kquant op. |
+| `GMLX_ROUTER_ONE=0` | Run a one-row fused MoE router as kq's op, not gmlx's one-kernel copy, with the same bits. On Qwen4 it also turns the lane form off at 1 to 16 rows. |
+| `GMLX_Q4_ROUTER_F32=1` | Sum Qwen4's MoE router logits at 1 to 16 rows on the float32 rows in mlx-kquant's order, not in the lane order on bfloat16 rows. Read once at load. |
 | `GMLX_KQ_SKINNY=0` | Run the routers and dense projections that take the mlx-kquant skinny matmul at a few rows, and the Qwen4 one-op router at 1 to 16, on the stock matmul. |
 | `GMLX_MOE_GATEUP_CONCAT=0` | Disable the prefill gate and up expert concat, which trades a second resident copy of the wire bytes for one gather. |
 | `GMLX_MOE_GATEUP_CONCAT_MAX_MB` | Cap the concat copies at this many MB, stamping layers in order until the cap is reached. |
@@ -443,7 +456,7 @@ other layer adds its delta on stock ops.
 | `GMLX_TABLE_FILE_ROWS=N` | Largest row gather of a streamed mapped table read from the file by parallel reads. The default is `512`, and `0` turns it off. |
 | `KQ_FILE_ROWS_CACHE_BYTES=B` | Bytes of rows each table keeps from mlx-kquant's reads from the file. Flash-Next's table keeps 256 MiB unless you set it; `0` turns it off. |
 | `GMLX_TABLE_READAHEAD=0` | Stop reading a lookup table's rows a prefill chunk ahead: into the page cache for a mapped table, held in memory for a table read from its file. |
-| `GMLX_TABLE_READAHEAD_WORKERS` | Reader threads for the table read-ahead. The default is `16`. |
+| `GMLX_TABLE_READAHEAD_WORKERS` | Reader threads for the table read-ahead. The default is `16`. A held table's drop reads ahead on 2 of them while a model load runs. |
 | `GMLX_TABLE_WARM=0` | Stop reading a mapped lookup table whole into the page cache, which starts with the first prompt (done when the experts stay in memory and free memory allows). |
 | `GMLX_TABLE_READAHEAD_COUNT=1` | Read a mapped table's pages ahead one by one and count the ones read from disk. Slower, and the chunk's own read then takes each page fault. |
 | `GMLX_DECODE_FAST_DISK` | The `stream_fast_disk` policy, `auto`, `on` or `off`, as `--stream-fast-disk` sets. |

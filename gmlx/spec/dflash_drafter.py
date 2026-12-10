@@ -131,6 +131,20 @@ _LAYER_CODEC = env_choice("GMLX_DFLASH_DRAFT_CODEC", "", ("q4_k", "q5_k", "q4_0"
 _KEEP_TAIL = env_bool("GMLX_SPEC_APC_LONGER", False)
 # Head rows are tracked in blocks of this many token ids.
 _HEAD_BLOCK = 128
+# Rows a batched DFlash 2 round verifies at most, every row's block
+# together: a batch of B rows drafts at most this over B a row (and two).
+_BATCH_ROWS = max(2, env_int("GMLX_DFLASH_BATCH_ROWS", 16))
+# Block of a batched round, bonus row included. Qwen4 Q4_K_S, code, 2
+# streams: blocks of 4 run 332 to 349 tok/s against 277 to 293 at 8.
+_BATCH_BLOCK = max(2, env_int("GMLX_DFLASH_BATCH_BLOCK", 4))
+
+
+def _batch_block(block_size: int, rows: int) -> int:
+    """The block of a batched round of ``rows`` rows, bonus row included:
+    at most _BATCH_BLOCK, and _BATCH_ROWS over the rows (and two)."""
+    return min(int(block_size), _BATCH_BLOCK,
+               max(2, _BATCH_ROWS // max(int(rows), 1)))
+
 # A run shorter than this share of the vocabulary is not skipped.
 _HEAD_SKIP_MIN = 1 / 8
 
@@ -1287,7 +1301,7 @@ class DFlashAttention(nn.Module):
         of ``block`` rows with up to ``most`` trailing ring rows not live,
         once ``ahead`` more rows are in the ring."""
         if (not _RING_IN_PLACE or type(cache) is not BufferedRotatingKVCache
-                or cache.keep or cache.keys is None or self.is_causal
+                or cache.keep or cache.keys is None
                 or "sinks" in self or self.context_window is not None
                 or self.sliding_window is None):
             return False
@@ -1296,8 +1310,10 @@ class DFlashAttention(nn.Module):
             # A ring shorter than the window: the masked form, behind its
             # lever.
             return _COUNTED_SHORT and idx - most >= 1
-        # Read by row index the block is not written into the buffer.
-        return _COUNTED_GATHER or idx + block <= cap
+        # Read by row index the block is not written into the buffer. The
+        # row index forms lay out a block every row of which sees every
+        # other: not a causal one.
+        return (_COUNTED_GATHER and not self.is_causal) or idx + block <= cap
 
     def _ring_counted(self, cache, q, k, v, counted):
         """Keys, values and mask for a block drafted while the count of
@@ -1308,7 +1324,8 @@ class DFlashAttention(nn.Module):
         buffer's rows every such count can see, then the block in the spare
         rows after them, at host-known places; ``dead`` only enters the
         mask. Block row ``i`` sees ring rows ``[live - (window - 1) + i,
-        live)`` with ``live = idx - dead``, and every block row."""
+        live)`` with ``live = idx - dead``, and every block row, or in a
+        causal drafter the block rows up to its own."""
         dead, most = counted
         idx, L = int(cache._idx), int(k.shape[2])
         w1 = int(self.sliding_window or 1) - 1
@@ -1325,12 +1342,15 @@ class DFlashAttention(nn.Module):
             live = idx - dead
             col = mx.arange(idx + L)[None, :]
             row = mx.arange(L)[:, None]
-            mask = (((col < live) & (live + row - col < w1 + 1))
-                    | (col >= idx))
+            blk = col >= idx
+            if self.is_causal:
+                blk = blk & (col - idx <= row)
+            mask = ((col < live) & (live + row - col < w1 + 1)) | blk
             return (q, mx.concatenate([cache.keys[..., :idx, :], k], axis=2),
                     mx.concatenate([cache.values[..., :idx, :], v], axis=2),
                     mask, False)
-        if (_COUNTED_GATHER and L > 1 and w1 >= L - 1
+        gather = _COUNTED_GATHER and not self.is_causal
+        if (gather and L > 1 and w1 >= L - 1
                 and idx + 2 * L - 1 <= int(cache.keys.shape[2])
                 and _bounded_ok(q, k, v)):
             # The plain layout of _ring_in_place at ring index
@@ -1346,7 +1366,7 @@ class DFlashAttention(nn.Module):
             a, b = idx - most - w1 + L - 1, idx + 2 * L - 1
             return (q[:, :, ::-1, :], cache.keys[..., a:b, :],
                     cache.values[..., a:b, :], (starts, ends), True)
-        if _COUNTED_GATHER and L > 1 and w1 >= L - 1:
+        if gather and L > 1 and w1 >= L - 1:
             # The plain layout of _ring_in_place at ring index
             # ``idx - dead``, read by row index: the rows every block row
             # sees, the block, then the L - 1 oldest rows newest first.
@@ -1381,7 +1401,10 @@ class DFlashAttention(nn.Module):
         col = mx.arange(n_ring + L)[None, :]
         row = mx.arange(L)[:, None]
         first = (most - dead) + row                 # live - w1 + i - lo
-        mask = ((col >= first) & (col < n_ring - dead)) | (col >= n_ring)
+        blk = col >= n_ring
+        if self.is_causal:
+            blk = blk & (col - n_ring <= row)
+        mask = ((col >= first) & (col < n_ring - dead)) | blk
         keys = cache.keys[..., lo:idx + L, :]
         values = cache.values[..., lo:idx + L, :]
         if _COUNTED_F32:
@@ -1396,10 +1419,33 @@ class DFlashAttention(nn.Module):
         K/V never enters the ring. ``counted`` is ``(dead, most)`` of
         ``_ring_counted``."""
         B, L, _ = x.shape
+        q, k, v = self._block_qkv(x)
+        o = self._attend(q, k, v, rope, cache, counted, x.dtype)
+        return self.o_proj(o.transpose(0, 2, 1, 3).reshape(B, L, -1))
+
+    def draft_rows(self, x: mx.array, rope, caches: list) -> mx.array:
+        """``draft`` of a batch whose row ``r`` holds its context in
+        ``caches[r]``: the projections take every row at once, each row
+        attends its own ring."""
+        B, L, _ = x.shape
+        q, k, v = self._block_qkv(x)
+        o = mx.concatenate(
+            [self._attend(q[r:r + 1], k[r:r + 1], v[r:r + 1], rope, c, None,
+                          x.dtype) for r, c in enumerate(caches)], axis=0)
+        return self.o_proj(o.transpose(0, 2, 1, 3).reshape(B, L, -1))
+
+    def _block_qkv(self, x: mx.array):
+        B, L, _ = x.shape
         q, k, v = _shared_input((self.q_proj, self.k_proj, self.v_proj), x)
         q = self.q_norm(q.reshape(B, L, self.n_heads, -1)).transpose(0, 2, 1, 3)
         k = self.k_norm(k.reshape(B, L, self.n_kv_heads, -1)).transpose(0, 2, 1, 3)
         v = v.reshape(B, L, self.n_kv_heads, -1).transpose(0, 2, 1, 3)
+        return q, k, v
+
+    def _attend(self, q, k, v, rope, cache, counted, dtype) -> mx.array:
+        """The block's attention output [B, heads, L, head_dim] on one
+        context ``cache``."""
+        L = int(q.shape[2])
         if self.use_rope:
             at = (cache.offset if counted is None
                   else int(cache.offset) - counted[0])
@@ -1431,9 +1477,9 @@ class DFlashAttention(nn.Module):
                 q, k, v, scale=self.scale, mask=mask, sinks=sinks)
         if flipped:
             o = o[:, :, ::-1, :]
-        if o.dtype != x.dtype:
-            o = o.astype(x.dtype)
-        return self.o_proj(o.transpose(0, 2, 1, 3).reshape(B, L, -1))
+        if o.dtype != dtype:
+            o = o.astype(dtype)
+        return o
 
 
 class Qwen3MLP(nn.Module):
@@ -1464,6 +1510,10 @@ class DFlashDecoderLayer(nn.Module):
                                      counted)
         return h + self.mlp(self.post_attention_layernorm(h))
 
+    def draft_rows(self, h: mx.array, rope, caches: list) -> mx.array:
+        h = h + self.self_attn.draft_rows(self.input_layernorm(h), rope, caches)
+        return h + self.mlp(self.post_attention_layernorm(h))
+
 
 class DFlash2DecoderLayer(DFlashDecoderLayer):
     def __init__(self, config: DFlashConfig, layer_idx: int):
@@ -1477,6 +1527,13 @@ class DFlash2DecoderLayer(DFlashDecoderLayer):
         x, kernel = self.attention_conv.prepare(self.input_layernorm(h))
         h = self.attention_conv.finish(
             self.self_attn.draft(x, rope, cache, counted), kernel, h)
+        x, kernel = self.mlp_conv.prepare(self.post_attention_layernorm(h))
+        return self.mlp_conv.finish(self.mlp(x), kernel, h)
+
+    def draft_rows(self, h: mx.array, rope, caches: list) -> mx.array:
+        x, kernel = self.attention_conv.prepare(self.input_layernorm(h))
+        h = self.attention_conv.finish(
+            self.self_attn.draft_rows(x, rope, caches), kernel, h)
         x, kernel = self.mlp_conv.prepare(self.post_attention_layernorm(h))
         return self.mlp_conv.finish(self.mlp(x), kernel, h)
 
@@ -1949,6 +2006,12 @@ class DFlash2Drafter(DFlashDrafter):
     def prefill_from_target_hidden(self, input_ids, hidden, bonus_token,
                                    sampler, token_dtype=mx.int32,
                                    greedy=False, stash=None) -> None:
+        if self._rows is not None:
+            # A batch: each row on a ring of its own, seeded from its row.
+            object.__setattr__(self, "_rows", [self.row_context_open(
+                None if input_ids is None else input_ids[r:r + 1],
+                hidden[r:r + 1], None) for r in range(int(hidden.shape[0]))])
+            return None
         _open_ring(self._cache, int(self.config.vocab_size), input_ids)
         return super().prefill_from_target_hidden(
             input_ids, hidden, bonus_token, sampler, token_dtype, greedy, stash)
@@ -2056,6 +2119,171 @@ class DFlash2Drafter(DFlashDrafter):
         if path is not None:
             object.__setattr__(self, "_round_path", _cut_path(path, n))
 
+    def _walk_greedy(
+            self, rows: tuple[mx.array, mx.array, mx.array, Optional[tuple]],
+            floor: float):
+        """The greedy selector walk of one block row set ``(hidden, logits,
+        anchor, skip)``: ``(tokens [1, n], path, keep)``; ``keep`` is the
+        floor's count where the walk gives one."""
+        selector = self.candidate_selector
+        walked = selector.walk(*rows, floor)
+        first = edges = None
+        if walked is not None:
+            cands, toks, sel, lp, keep = walked[:5]
+            toks = toks[None]
+        else:
+            cands, first, edges = selector.lattice(*rows)
+            walked = selector_walk(cands, first, edges, floor)
+            if walked is not None:
+                toks, sel, lp, keep = walked[0][None], walked[1], walked[2], walked[3]
+            else:
+                sel = greedy_path(first, edges)
+                toks = mx.take_along_axis(cands, sel[:, None], axis=-1).reshape(1, -1)
+                lp = keep = None
+        return toks, (first, edges, sel, lp), keep
+
+    # --- batched rows -----------------------------------------------------------
+    #
+    # A batch of B > 1 rows keeps one ring a row (``_rows``, each as a parked
+    # context is) and drafts every row in one forward: the linear layers,
+    # norms, convs and MLP take the rows together, attention runs a row at a
+    # time on the row's ring, and the head and the greedy walk run a row at
+    # a time with the row's own head id range. A batch verifies whole
+    # blocks (no row cut) of _BATCH_BLOCK, at most _BATCH_ROWS rows in all.
+    # One row stays on the live ring (``_rows`` None) as a scalar
+    # generation runs it.
+
+    keeps_rows_apart = True
+    _rows: Optional[list] = None
+
+    def reset(self, target_model, left_padding: Optional[List[int]] = None) -> list:
+        object.__setattr__(self, "_rows", None)
+        if left_padding is None or len(left_padding) == 1:
+            # One row: the scalar ring (a list of one raises as before; the
+            # engine then arms it bare).
+            return super().reset(target_model, left_padding)
+        if any(int(p) for p in left_padding):
+            raise NotImplementedError(
+                f"{type(self).__name__} rows carry no left padding")
+        super().reset(target_model)
+        object.__setattr__(self, "_tail", None)
+        # The rows' rings are the batch; no live ring beside them.
+        self._cache = []
+        object.__setattr__(self, "_rows", [self.make_cache() for _ in left_padding])
+        return self._cache
+
+    def _rows_live(self) -> list:
+        """The batch's rings; the live ring becomes the first row of one."""
+        if self._rows is None:
+            object.__setattr__(self, "_rows", [self._cache] if self._cache else [])
+            object.__setattr__(self, "_tail", None)
+            self.discard_block()
+            # The batch holds the ring now: a row that leaves frees it.
+            self._cache = []
+        return self._rows  # pyright: ignore[reportReturnType]
+
+    def draft_eval_state(self) -> List[Any]:
+        if self._rows is None:
+            return super().draft_eval_state()
+        return [c.state for ring in self._rows for c in ring]
+
+    def inject_rows(self, prompt_tokens, hidden, first_tokens, sampler,
+                    token_dtype=mx.int32, greedy=True, seed_kv=None) -> None:
+        """Seed new rows on rings of their own from their prompt capture and
+        append them to the batch."""
+        del first_tokens, sampler, token_dtype, greedy, seed_kv
+        rows = self._rows_live()
+        for r in range(int(hidden.shape[0])):
+            rows.append(self.row_context_open(
+                None if prompt_tokens is None else prompt_tokens[r:r + 1],
+                hidden[r:r + 1], None))
+
+    def filter_batch(self, keep) -> None:
+        """Keep the rows ``keep`` names. The live ring of one row stays
+        live when kept, and an empty ``keep`` drops it, so a row that joins
+        next opens the batch alone."""
+        idx = np.asarray(keep).reshape(-1).astype(np.int64).tolist()
+        if self._rows is None and idx == [0]:
+            return
+        rows = self._rows_live()
+        object.__setattr__(self, "_rows", [rows[i] for i in idx])
+
+    def row_context_adopt(self, ctx: list, sampler, token_dtype=mx.int32,
+                          greedy: bool = False, stash=None) -> None:
+        object.__setattr__(self, "_rows", None)
+        return super().row_context_adopt(ctx, sampler, token_dtype, greedy,
+                                         stash)
+
+    def batch_block_ceiling(self, block_size: int, rows: int) -> int:
+        """The most tokens a row a batched round of ``rows`` rows emits:
+        its whole block (_batch_block), which bounds the batch park's
+        width."""
+        return _batch_block(block_size, rows)
+
+    def _draft_rows(self, last_bonus, block_size: int, token_dtype) -> mx.array:
+        rows = self._rows or []
+        B = len(rows)
+        bs = _batch_block(block_size, B)
+        if bs > self._native_block_size:
+            raise RuntimeError(
+                f"{type(self).__name__} drafts at most "
+                f"{self._native_block_size - 1} token(s)/round; got "
+                f"block_size={bs}")
+        mask_id = int(self.config.mask_token_id)
+        bonus = [int(t) for t in np.asarray(last_bonus).reshape(-1)]
+        if len(bonus) != B:
+            raise ValueError(f"{len(bonus)} bonus tokens for {B} rows")
+        block = mx.array([[t] + [mask_id] * (bs - 1) for t in bonus],
+                         dtype=token_dtype)
+        for ring, t in zip(rows, bonus):
+            _note_tokens(ring, [t])
+        h = self._embed_input_tokens(block)
+        for li, layer in enumerate(self.layers):
+            h = layer.draft_rows(h, self.rope, [ring[li] for ring in rows])
+        h = self.norm(h)[:, 1:]
+        live, out = self._cache, []
+        try:
+            for r, ring in enumerate(rows):
+                # The head reads the row's own id range (_head_skip).
+                self._cache = ring
+                logits, skip = self._draft_logits(h[r:r + 1])
+                out.append(self._walk_greedy(
+                    (h[r], logits[0], block[r, 0], skip), 0.0)[0])
+        finally:
+            self._cache = live
+        return mx.concatenate(out, axis=0)
+
+    def accept_verified_tokens_batch(self, verify_hidden, draft_tokens,
+                                     accepted, new_tokens, sampler,
+                                     token_dtype=mx.int32, greedy=False,
+                                     stash=None) -> None:
+        """Each row's committed positions into its ring: the fc and the
+        context K/V projections take every row at once."""
+        if self._rows is None:
+            if len(accepted) != 1:
+                raise RuntimeError(
+                    f"{len(accepted)} rows accepted into one live ring")
+            return self.accept_verified_tokens(
+                verify_hidden, draft_tokens, int(accepted[0]), new_tokens[0],
+                sampler, token_dtype, greedy, stash)
+        rows = self._rows
+        acc = [int(a) for a in accepted]
+        if not rows:
+            return
+        n = max(acc) + 1
+        h_ctx = self.hidden_norm(self.fc(self._captures(verify_hidden[:, :n])))
+        kv = self._context_kv(h_ctx)
+        for r, ring in enumerate(rows):
+            if new_tokens[r]:
+                _note_tokens(ring, new_tokens[r])
+            m = acc[r] + 1
+            for layer, c, pair in zip(self.layers, ring, kv):
+                layer.inject(h_ctx[r:r + 1, :m], self.rope, c,
+                             None if pair is None else
+                             (pair[0][r:r + 1, :m], pair[1][r:r + 1, :m]))
+        if _COMMIT_ASYNC:
+            mx.async_eval([a for ring in rows for a in _cache_arrays(ring)])
+
     def draft_block(
         self,
         last_bonus,
@@ -2087,6 +2315,8 @@ class DFlash2Drafter(DFlashDrafter):
         del hidden, cache
         object.__setattr__(self, "_round_path", None)
         object.__setattr__(self, "_pending_cut", None)
+        if self._rows is not None:
+            return self._draft_rows(last_bonus, block_size, token_dtype)
         if stash is not None:
             stash.cut = None
         if lazy_bonus:
@@ -2112,24 +2342,10 @@ class DFlash2Drafter(DFlashDrafter):
             # A greedy draft keeps its cut.
             floor = 0.0
         if greedy and stash is None:
-            walked = selector.walk(*rows, floor)
-            first = edges = None
-            if walked is not None:
-                cands, toks, sel, lp, keep = walked[:5]
-                toks = toks[None]
-            else:
-                cands, first, edges = selector.lattice(*rows)
-                walked = selector_walk(cands, first, edges, floor)
-                if walked is not None:
-                    toks, sel, lp, keep = walked[0][None], walked[1], walked[2], walked[3]
-                else:
-                    sel = greedy_path(first, edges)
-                    toks = mx.take_along_axis(cands, sel[:, None], axis=-1).reshape(1, -1)
-                    lp = keep = None
-            path = (first, edges, sel, lp)
+            toks, path, keep = self._walk_greedy(rows, floor)
             if floor > 0:
                 if keep is None:
-                    keep = rows_over_floor(path_logprobs(first, edges, sel), floor)  # pyright: ignore[reportArgumentType]
+                    keep = rows_over_floor(path_logprobs(*path[:3]), floor)  # pyright: ignore[reportArgumentType]
                 if defer_cut:
                     mx.async_eval(toks, keep)
                     object.__setattr__(self, "_round_path", path)
