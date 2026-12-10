@@ -712,17 +712,17 @@ def _kv_heads_tiled(gdn) -> int:
 
 
 def _qkvz_one_row(gdn, inputs, x16=None):
-    """(qkv, z) as one call on the file's merged ``attn_qkv_gate`` rows,
-    which both members view (``_qkvz_rows``, set at install), else None:
-    more than 8 rows, or a member replaced or wrapped since (an adapter,
-    a CPU pin). ``x16``: float32 ``inputs`` already in the 16-bit dtype a
-    k-quant call casts them to (``_x16_serves``), read in their place."""
+    """(qkv, z) of one row as one k-quant call on the file's merged
+    ``attn_qkv_gate`` rows, which both members view (``_qkvz_rows``, set
+    at install), else None: more rows, or a member replaced or wrapped
+    since (an adapter, a CPU pin). ``x16``: float32 ``inputs`` already in
+    the 16-bit dtype the call casts them to (``_x16_serves``), read in
+    their place."""
     r = gdn.__dict__.get("_qkvz_rows")
     rows = inputs.size // inputs.shape[-1] if inputs.ndim >= 2 else 0
     if r is None or not (1 <= rows <= 8):
         return None
     fused, n, qm, zm, wq, wz = r
-    is_kq = getattr(qm, "kquant_type", None) is not None
     if (gdn.in_proj_qkv is not qm or gdn.in_proj_z is not zm
             or qm["weight"] is not wq or zm["weight"] is not wz):
         return None
@@ -730,7 +730,7 @@ def _qkvz_one_row(gdn, inputs, x16=None):
 
     if not _kq_fused_device_ok(qm, zm):
         return None
-    y = fused(x16 if (is_kq and _x16_serves(x16, inputs)) else inputs)
+    y = fused(x16 if _x16_serves(x16, inputs) else inputs)
     return y[..., :n], y[..., n:]
 
 

@@ -21,8 +21,8 @@ adhere to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 - MoE models with K-quant routed experts and bfloat16 or float16 shared
   experts (such as Qwen4-35B-A3B UD-Q8_K_XL) fold their shared experts into
-  the fused MoE gathers, run half-float GDN qkv+z decode projections in one
-  zero-copy call, and avoid per-batch weight rereads in verify projections.
+  the fused MoE gathers and avoid per-batch weight rereads in verify
+  projections.
 - Qwen4-35B-A3B prefills long prompts 6 to 11% faster on Apple Silicon with
   chunk-parallel NAX GDN scans, fused prefill hyper-connection kernels,
   vectorized GDN prep/gate kernels, and GPU router top-k.

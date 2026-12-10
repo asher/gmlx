@@ -6103,20 +6103,18 @@ def _f32_row_linears(model, owners=(None,)) -> int:
 
 
 # The codecs of attn_qkv_gate whose joined call is checked for the bits of
-# the two calls (test_qwen4exp_qkvz_rows); others keep the two calls. Half-
-# float attn_qkv_gate weights are joined separately via view_float_rows.
+# the two calls (test_qwen4exp_qkvz_rows); others keep the two calls.
 _QKVZ_CODECS = frozenset({"q8_0", "q6_k", "q5_k", "q4_k"})
 
 
 def _join_qkvz_rows(gdn) -> bool:
-    """Arm a GDN layer's decode in_proj_qkv and in_proj_z as one call on
+    """Arm a GDN layer's one-row in_proj_qkv and in_proj_z as one call on
     the file's merged attn_qkv_gate rows, which the two members view
     (gguf_layout.take_joined_rows): no copy, no added memory, the bits of
-    the two calls. Covers codecs in _QKVZ_CODECS and half-float weights
-    at 1 to 8 decode rows. ``GMLX_Q4_QKVZ_ROWS=0`` keeps the two calls."""
+    the two calls. ``GMLX_Q4_QKVZ_ROWS=0`` keeps the two calls."""
     from gmlx.envflags import env_bool
     from gmlx.load.gguf_layout import take_joined_rows
-    from gmlx.load.row_fusion import view_float_rows, view_kquant_rows
+    from gmlx.load.row_fusion import view_kquant_rows
 
     if "_qkvz_rows" in gdn.__dict__:
         return True
@@ -6130,18 +6128,9 @@ def _join_qkvz_rows(gdn) -> bool:
     if merged is None or not env_bool("GMLX_Q4_QKVZ_ROWS", True):
         return False
     fused = view_kquant_rows((qm, zm), merged, gdn.hidden_size)
-    if fused is not None:
-        if fused.kquant_type not in _QKVZ_CODECS:
-            return False
-        fused.eval()
-    elif merged.dtype in (mx.bfloat16, mx.float16):
-        fused = view_float_rows((qm, zm), merged)
-        if fused is None:
-            return False
-        if env_bool("GMLX_Q4_F32_SKINNY", True):
-            fused.__class__ = _F32RowLinear
-    else:
+    if fused is None or fused.kquant_type not in _QKVZ_CODECS:
         return False
+    fused.eval()
     gdn.__dict__["_qkvz_rows"] = (fused, wq.shape[0], qm, zm, wq, wz)
     return True
 
@@ -6184,8 +6173,8 @@ def prepare_runtime(model) -> dict:
     clear_joined_rows()
     counts["f32_row_linear"] = _f32_row_linears(model)
     # On qwen4exp blocks with q8_0 routed experts and a half-float shared
-    # expert, _moe_tail_kern (1 row) and _moe_down_tail_kern (2..7 rows when
-    # inter is a non-zero multiple of 256) fuse the HC combine; from 8 rows
+    # expert, _moe_tail_kern (1 row) and _moe_down_tail_kern (2..8 rows when
+    # inter is a non-zero multiple of 256) fuse the HC combine; from 9 rows
     # up, expert grouping in the folded bf16/f16 MoE kernels wins instead.
     has_tail = _moe_tail_kernel() is not None
     has_down_tail = _moe_down_tail_kernel() is not None
@@ -6198,7 +6187,7 @@ def prepare_runtime(model) -> dict:
                     and isinstance(m.shared_expert.down_proj, nn.Linear)):
                 inter = m.switch_mlp.gate_proj.weight.shape[1]
                 skip_t = ((1,) if has_tail else ()) + (
-                    (2, 3, 4, 5, 6, 7)
+                    (2, 3, 4, 5, 6, 7, 8)
                     if has_down_tail and inter >= 256 and inter % 256 == 0
                     else ()
                 )

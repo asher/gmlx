@@ -83,8 +83,8 @@ def shared_input_rows(name: str, total: int, meta: dict,
     return total - n_second, n_second
 
 
-# The merged ``attn_qkv_gate`` tensors (k-quant or half-float) of the latest
-# load, by the id of their first part: (merged, first part, second part). Each
+# The merged k-quant ``attn_qkv_gate`` tensors of the latest load, by the
+# id of their first part: (merged, first part, second part). Each part is
 # a row view of the merged array, so a qwen4_exp install can run both
 # parts as one call on the file's rows with no copy (take_joined_rows).
 # Each load with merged tensors starts it over; an install empties it.
@@ -143,10 +143,6 @@ def split_shared_input(arrays: dict, kquant_meta: dict, meta: dict,
                     arr, arrays[a_name], arrays[b_name])
         elif _float_inject(name) and arrays[b_name].dtype != mx.float32:
             arrays[b_name] = arrays[b_name].astype(mx.float32)
-        elif (_MERGE_RE.match(name).group(2) == "attn_qkv_gate"
-              and arr.dtype in (mx.bfloat16, mx.float16)):
-            _JOINED_ROWS[id(arrays[a_name])] = (
-                arr, arrays[a_name], arrays[b_name])
         shape = shapes.pop(name, None)
         if shape is not None:
             shape = list(shape)

@@ -83,26 +83,6 @@ def view_kquant_rows(mods: Sequence, weight: mx.array,
     return fused
 
 
-def view_float_rows(mods: Sequence, weight: mx.array) -> Optional[nn.Module]:
-    """One nn.Linear on ``weight``, an array whose rows the weights of
-    ``mods`` already view in order (a file's merged tensor), with no copy;
-    None when ``mods`` are not plain bias-free nn.Linears of ``weight``'s
-    dtype whose rows add up to ``weight``'s."""
-    if (len(mods) < 2 or weight.ndim != 2
-            or any(type(m) is not nn.Linear for m in mods)):
-        return None
-    if any("bias" in m or has_out_scale(m) or m.weight.dtype != weight.dtype
-           or m.weight.ndim != 2 or m.weight.shape[1] != weight.shape[1]
-           for m in mods):
-        return None
-    if sum(m.weight.shape[0] for m in mods) != weight.shape[0]:
-        return None
-    fused = nn.Linear(weight.shape[1], weight.shape[0], bias=False)
-    fused.weight = weight
-    fused.eval()
-    return fused
-
-
 def fuse_float_rows(mods: Sequence) -> Optional[nn.Module]:
     """One nn.Linear serving the rows of ``mods`` in order; None when they
     are not all plain bias-free nn.Linears of one dtype and input size."""

@@ -173,21 +173,21 @@ def test_regime3_guards_decline_ineligible_shexp(monkeypatch, why):
 
 @gpu_only
 def test_qwen4exp_prepare_runtime_skips_fold_for_tail_widths(monkeypatch):
-    """On qwen4exp q8_0 + bf16 blocks, prepare_runtime keeps 1..7 rows on
-    the HC-fusing tail kernels and folds 8..16 rows."""
+    """On qwen4exp q8_0 + bf16 blocks, prepare_runtime keeps 1..8 rows on
+    the HC-fusing tail kernels and folds 9..16 rows."""
     if not _has_shexp_float():
         pytest.skip("mlx-kquant build lacks half-float shared-expert kernels")
     shell, _ = _make_qwen4_block(codec="q8_0", se_dtype=mx.bfloat16)
     q4.prepare_runtime(shell)
-    assert shell.mlp._kq_fold_skip_t == (1, 2, 3, 4, 5, 6, 7)
+    assert shell.mlp._kq_fold_skip_t == (1, 2, 3, 4, 5, 6, 7, 8)
     seen = _spy_fold(monkeypatch)
-    for t in (1, 4, 7):
+    for t in (1, 4, 8):
         seen.clear()
         x = (mx.random.normal((1, t, D)) * 0.5).astype(mx.bfloat16)
         r = shell.mlp.kq_down_tail_parts(x) if t >= 2 else shell.mlp.kq_tail_parts(x)
         assert isinstance(r, tuple)
         assert seen == []
-    for t in (8, 16):
+    for t in (9, 16):
         seen.clear()
         x = (mx.random.normal((1, t, D)) * 0.5).astype(mx.bfloat16)
         r = shell.mlp.kq_down_tail_parts(x)
