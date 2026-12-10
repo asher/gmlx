@@ -259,12 +259,23 @@ def test_a_step_leaves_no_cache_write_to_grow_unevaluated(monkeypatch, rows):
     assert idx0[-1] > max(idx0[:half]), idx0
 
 
+def _leaves(entry):
+    """The caches of ``entry``: a list's members, and each row of a decode
+    batch that keeps a cache per row (gmlx.cache.row_batch)."""
+    if getattr(entry, "holds_row_caches", False):
+        return [c for row in entry.rows for c in _leaves(row)]
+    inner = getattr(entry, "caches", None)
+    if inner:
+        return [c for m in inner for c in _leaves(m)]
+    return [entry]
+
+
 def _held(cache):
     """The keys of every cache, as numpy arrays, and the widths of the
     value slots."""
     keys, widths = [], set()
     for entry in cache:
-        for c in getattr(entry, "caches", None) or (entry,):
+        for c in _leaves(entry):
             keys.append(np.array(c.state[0]))
             widths.add(c.values.shape[-1])
     return keys, widths
