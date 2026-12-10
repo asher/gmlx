@@ -463,8 +463,7 @@ jobs:
 
   gate:
     # The gate/gpu status once the test legs end, so a result pushed while
-    # they ran counts without a dispatch. gate.yml also runs on its own
-    # when the pull request is pushed. A red test leg still posts.
+    # they ran counts without a dispatch. A red test leg still posts.
     needs: [test]
     if: ${{ !cancelled() && github.event_name == 'pull_request' }}
     # A called workflow gets no more than its caller grants.
