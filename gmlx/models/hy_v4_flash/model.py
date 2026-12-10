@@ -1770,10 +1770,9 @@ class HyV4FlashKVCache(HyV4KVCache):
 
     _kv_routed = True
     _kv_grid = True
-    # The model decodes one row at a time (``Model.decodes_one_row``), so
-    # its rows never join a decode batch. A lift of the one row keeps the
-    # padded class, and a full layer's list merges member by member, as
-    # before HyV4KVCache took its rows whole.
+    # A decode batch reads a BatchKVCache row by row, where Hy4's rows
+    # join whole (BatchHyV4KVCache). A lift keeps the padded class, and a
+    # full layer's list merges member by member.
     merge_entries = None
 
     @classmethod
@@ -2241,10 +2240,6 @@ class HyV4FlashModel(nn.Module):
 
 
 class Model(nn.Module):
-    # The attention takes one row's positions, so the server decodes one
-    # request at a time (apc_pooling.install_one_row_decode_gate).
-    decodes_one_row = True
-
     def __init__(self, args: ModelArgs):
         super().__init__()
         self.args = args
