@@ -176,7 +176,8 @@ def test_turn_two_restores_the_prefix_before_its_new_image(serve,
     pos.take()
     warm = _run(model, m, [_request(model, turn2, [_img(1), _img(2)])])
     warm_pos = pos.take()
-    assert _matched(m) - before == len(turn1)
+    # A recurrent layout restores from the turn's N-1 record.
+    assert _matched(m) - before == len(turn1) - 1
     cold = _run(model, _manager(),
                 [_request(model, turn2, [_img(1), _img(2)])])
     cold_pos = pos.take()
@@ -189,7 +190,7 @@ def test_turn_two_restores_the_prefix_before_its_new_image(serve,
                               axis=-1)
 
     assert np.array_equal(prefill(warm_pos),
-                          prefill(cold_pos)[..., len(turn1):])
+                          prefill(cold_pos)[..., len(turn1) - 1:])
     decode_w = [(p, d) for n, p, d, _h in warm_pos if n == 1]
     decode_c = [(p, d) for n, p, d, _h in cold_pos if n == 1]
     assert len(decode_w) == len(decode_c) >= 3
@@ -209,7 +210,7 @@ def test_a_mixed_batch_restores_one_row_and_prefills_the_other(serve):
     before = _matched(m)
     pair = _run(model, m, [_request(model, turn2, [_img(1), _img(2)]),
                            _request(model, other, [_img(5)])])
-    assert _matched(m) - before == len(turn1)
+    assert _matched(m) - before == len(turn1) - 1
     _assert_same(pair[0], _run(model, _manager(), [
         _request(model, turn2, [_img(1), _img(2)])])[0], _ATOL_B2)
     _assert_same(pair[1], _run(model, _manager(), [
@@ -317,12 +318,13 @@ def test_the_mtp_target_restores_the_prefix_before_its_new_image(
     warm = _run(model, m, [_request(model, turn2, [_img(1), _img(2)])],
                 head=head)
     warm_calls = pos.take()
-    # The prefix cache's entry ends one token before turn 1 does.
-    kept = len(turn1) - (tier == "l0")
+    # The prefix cache's entry ends one token before turn 1 does, and so
+    # does the checkpoint tier's record on a recurrent layout.
+    kept = len(turn1) - 1
     if tier == "l0":
         assert hits == [kept]
     else:
-        assert hits == [0] and _matched(m) - before == len(turn1)
+        assert hits == [0] and _matched(m) - before == kept
     lm._spec_prefix_cache = None
     cold = _run(model, _manager(),
                 [_request(model, turn2, [_img(1), _img(2)])], head=head)

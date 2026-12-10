@@ -112,6 +112,12 @@ class GmlxAPCManager(_apc.APCManager):
 
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
+        # A thread that waits for this lock between its passes drops its
+        # own tables a reclaim asked for meanwhile: a room making that
+        # waits for a drop under it never waits on the dropping worker.
+        from gmlx.stream.table_hold import ServingLock
+
+        self.lock = ServingLock()
         # The stock checkpoint defaults changed to a 1-token guard plus a
         # checkpoint every 2048 tokens. gmlx keeps the 16-token guard and
         # schedules intermediate checkpoints in its own ckpt tier, so
@@ -233,19 +239,47 @@ class GmlxAPCManager(_apc.APCManager):
     # running `_make_room`.
     _gmlx_headroom_mark: tuple[int, int] | None = None
     _gmlx_making_room = False
+    # Whether the headroom counts the held tables a reclaim drops as room
+    # (``_make_room`` reads it without them).
+    _gmlx_tables_room = True
 
     def _make_room(self, allocation_bytes: int = 0, *,
                    retain_bytes: int = 0) -> bool:
         """Stock `_make_room`, with the headroom marks scoped to the call.
         prompt_step clears the MLX cache after every chunk, so only this
         call's own eviction or cache clear drops the cached free-RAM
-        reading."""
+        reading. Beside held tables, what is short with none of them as
+        room is freed from them first (``table_hold.give_way``), and the
+        stock call reads the memory with none of them as room."""
+        from gmlx.stream.table_hold import Held, give_way, holding
+
+        tables = Held()
+        if holding():
+            required = self.memory_reserve_bytes + (
+                self._prefill_reserve_bytes + allocation_bytes
+                if retain_bytes
+                else max(self._prefill_reserve_bytes, allocation_bytes))
+            self._gmlx_tables_room = False
+            try:
+                short = required - self._memory_headroom()
+            finally:
+                self._gmlx_tables_room = True
+            # What is short with no held table as room is asked of the
+            # held tables before the prompt cache gives any, and the call
+            # waits for their drops (``give_way``). The stock make_room
+            # then reads the memory as it is, no table counted, and evicts
+            # only what is still short: what it evicts with the tables
+            # read from the file.
+            if short > 0 and (give_way(short) or tables.freed()):
+                _invalidate_free_ram()
         self._gmlx_making_room, self._gmlx_headroom_mark = True, None
+        self._gmlx_tables_room = False
         try:
             return super()._make_room(allocation_bytes,
                                       retain_bytes=retain_bytes)
         finally:
             self._gmlx_making_room, self._gmlx_headroom_mark = False, None
+            self._gmlx_tables_room = True
 
     def _memory_headroom(self) -> int:
         """Stock headroom, with a cached free-RAM reading dropped once
@@ -394,6 +428,10 @@ class GmlxAPCManager(_apc.APCManager):
             val = getattr(self.stats, key, None)
             if val is not None:
                 snap[key] = int(val)
+        # Hits a prompt batch dropped because its rows' caches do not merge
+        # into batch caches (ar._apc_hits_dropped): those rows prefill cold.
+        for key in ("hits_dropped", "hit_tokens_dropped"):
+            snap[key] = int(getattr(self.stats, key, 0))
         return snap
 
     def reset_stats(self) -> None:
@@ -1061,8 +1099,12 @@ def _cache_room_bytes(budget: float) -> float:
         untracked_weight_bytes,
     )
 
+    from gmlx.stream.table_hold import reclaimable_bytes
+
+    # A table held in memory is room: a reclaim drops it before the
+    # prompt cache gives any (``_make_room``).
     held = (float(mx.get_active_memory()) + untracked_weight_bytes()
-            - streamed_tracked_bytes())
+            - streamed_tracked_bytes() - reclaimable_bytes())
     return max(0.0, budget - held)
 
 

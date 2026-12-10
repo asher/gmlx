@@ -47,6 +47,7 @@ from ..tokenizer_utils import _ServerTokenStreamer, make_streaming_detokenizer
 from ..utils import ThinkingBudgetCriteria, load, prepare_inputs, resolve_eos_token_ids
 from .runtime import runtime
 from gmlx.envflags import env_float
+from gmlx.stream.table_hold import pass_submitted as _pass_submitted
 
 if TYPE_CHECKING:
     from gmlx.gen.thinking_budget import ThinkMarkers
@@ -1081,8 +1082,21 @@ class ResponseGenerator:
         # gmlx: requests inside generate() that are not queued yet.
         self._kq_arriving = 0
         self._kq_arriving_lock = Lock()
-        self._thread = Thread(target=self._run, daemon=True)
+        self._thread = Thread(target=self._run, daemon=True,
+                              name=f"gmlx-generation {model_path}")
         self._thread.start()
+        # gmlx: the worker ends before the interpreter finalizes, or MLX's
+        # per-thread compile cache crashes the exit (gmlx.serve.exit_join).
+        # Its shutdown in _run then runs at every exit that runs atexit
+        # (Ctrl-C, and gmlx serve stop's SIGTERM; not a SIGKILL), not only
+        # on unload: the held prompt cache stores (block copies into the APC
+        # pool) and the APC close, which with a disk tier drains the disk
+        # writer's queue, so blocks queued for disk are written before the
+        # exit, and without one does nothing. A worker still busy when the
+        # join times out is left behind, and the exit can cut those short.
+        from gmlx.serve.exit_join import stop_at_exit
+
+        stop_at_exit(self.stop_and_join, self.loading)
 
     def _effective_prefill_step_size(self) -> int:
         prefill_step_size = getattr(self, "prefill_step_size", None)
@@ -1092,15 +1106,35 @@ class ResponseGenerator:
             else int(prefill_step_size)
         )
 
-    def stop_and_join(self, timeout: float = 10.0):
+    def loading(self) -> bool:
+        """gmlx: whether the worker is still loading its model."""
+        return self._thread.is_alive() and not self._ready.is_set()
+
+    def stop_and_join(self, timeout: float = 10.0) -> bool:
+        """Stop the worker and join its thread for up to ``timeout`` s.
+        gmlx: returns whether the thread has ended."""
         self._stop = True
         self.requests.put(None)
+        from gmlx.serve.exit_join import exiting
+
+        if exiting() and self.loading():
+            logger.warning("%s still loading its model at exit; exiting "
+                           "without it.", self._thread.name)
+            return False
         self._thread.join(timeout=timeout)
         if self._thread.is_alive():
-            logger.info(
-                "Generation thread still draining in-flight requests; "
-                "letting it finish in the background."
+            # gmlx: at exit the process does not wait for the worker.
+            logger.warning(
+                "%s not joined after %g s at exit; exiting without it, so "
+                "its prompt cache stores and APC disk writes may not "
+                "finish." if exiting() else
+                "%s still draining in-flight requests after %g s; "
+                "letting it finish in the background.",
+                self._thread.name,
+                timeout,
             )
+            return False
+        return True
 
     def wait_until_ready(self, timeout: Optional[float] = None):
         if not self._ready.wait(timeout):
@@ -2025,6 +2059,10 @@ class ResponseGenerator:
                 from gmlx.serve.cb_phase import clear_thread
 
                 clear_thread()
+                # gmlx: no boundary drops this worker's held tables now.
+                from gmlx.stream.table_hold import worker_exited
+
+                worker_exited()
                 clear_mlx_streams()
 
     def _run_impl(self):
@@ -2037,18 +2075,43 @@ class ResponseGenerator:
             logger.exception("Error loading model in generation thread: %s", e)
             return
 
-        self._ready.set()
+        # gmlx: the load registered its own exit hooks (a stream's feeder
+        # and prefetcher closes); stopping this worker comes before them.
+        from gmlx.serve.exit_join import run_first
+
+        run_first()
+        from gmlx.stream.table_hold import at_step_boundary, row_record
+
+        # uid -> {rqueue, tokens, gen_kwargs}
+        active: dict = {}
+
+        # gmlx: a reclaim that asks for a table this worker's load holds
+        # ends the worker's wait for a request with this. A worker with
+        # requests reaches its next boundary without it, and the None
+        # would stay queued behind a full batch.
+        def wake():
+            if not active:
+                self.requests.put(None)
+
+        def waiting():
+            return not self.requests.empty()
 
         # Diffusion models cannot run through the AR batch generator.
-        if is_diffusion_model(self.model):
+        diffusion = is_diffusion_model(self.model)
+        if not diffusion:
+            # gmlx: the pool prices the tables this load holds as room
+            # once the model is ready, so a reclaim can drop them from
+            # then on.
+            at_step_boundary(wake)
+        self._ready.set()
+
+        if diffusion:
             self._run_diffusion()
             return
 
         generation_stream = mx.default_stream(mx.default_device())
 
         batch_gen = None
-        # uid -> {rqueue, tokens, gen_kwargs}
-        active: dict = {}
         max_num_seqs = get_max_num_seqs()
         # gmlx: an engine with no request in flight is in no decode phase,
         # so another engine's prefill goes back to its own caps.
@@ -2081,9 +2144,16 @@ class ResponseGenerator:
                     coalesce_s=coalesce_s,
                     idle_timeout=spec.held_store_grace_s() if held else 0.1,
                 )
+                # gmlx: tables this worker's load holds in memory, which a
+                # reclaim asked for, are dropped here, between two steps,
+                # before a held store keeps the load that asked waiting.
+                at_step_boundary(wake)
                 if (held and not new_items and not active
                         and getattr(self, "_kq_arriving", 0) <= 0):
                     spec.run_held_stores("idle")
+                # An idle worker reads the rows a dropped table served
+                # into the row cache.
+                at_step_boundary(wake, not active and not new_items, waiting)
                 if should_stop and not active:
                     break
 
@@ -2200,6 +2270,9 @@ class ResponseGenerator:
                             uid=uid, prompt_tokens=prompt_tokens, prompt_ids=prompt_ids
                         )
                     )
+                    # gmlx: the tokens of a request a held table serves
+                    # (table_hold.row_record), or None.
+                    rows = row_record(prompt_ids)
                     prompt_ids = None
                     active[uid] = {
                         "rqueue": rqueue,
@@ -2215,6 +2288,7 @@ class ResponseGenerator:
                             if self.draft_model is not None
                             else None
                         ),
+                        "kq_rows": rows,
                         **log_state,
                     }
 
@@ -2414,12 +2488,13 @@ class ResponseGenerator:
             spec = sys.modules.get("gmlx.spec.speculative")
             # A first token this step queued goes out to its client before
             # the worker runs more Python (GMLX_SERVE_FIRST_YIELD_US).
-            if _FIRST_YIELD_S and any(
+            yielded = bool(_FIRST_YIELD_S) and any(
                 info.get("kq_first_step") == step for info in active.values()
-            ):
+            )
+            if yielded:
                 time.sleep(_FIRST_YIELD_S)
             if spec is not None:
-                spec.run_step_end()
+                spec.run_step_end(yielded)
             # A held store runs a step after every row's first token, so
             # the first token goes out before it.
             if (spec is not None and spec.has_held_stores() and active
@@ -2430,6 +2505,11 @@ class ResponseGenerator:
     def _step_body(self, batch_gen, active, gen_kwargs=None):
         kwargs = gen_kwargs or {}
         prompt_responses, responses = batch_gen.next(**kwargs)
+        # gmlx: every pass the step built is evaluated or submitted (a
+        # speculative round syncs its verify, and the rows of the verifies
+        # built ahead are kept where a drop evaluates them), so the stores
+        # its end runs may drop a held table, as between two steps.
+        _pass_submitted()
         self._log_prefill_progress(batch_gen, active)
         for prompt_response in prompt_responses:
             if prompt_response.uid in active:
@@ -2469,6 +2549,9 @@ class ResponseGenerator:
                 text = self._stream_text(info, tok, r.finish_reason)
 
             lp = r.token_logprob
+            rows = info.get("kq_rows")
+            if rows is not None and token_count:
+                rows.append(tok)
 
             emitted_at = self._log_decode_progress(
                 r.uid,
@@ -2515,6 +2598,10 @@ class ResponseGenerator:
             if r.finish_reason is not None:
                 rqueue.put(None)
                 del active[r.uid]
+                if rows is not None:
+                    from gmlx.stream.table_hold import row_record_done
+
+                    row_record_done(rows)
 
     def _stream_text(self, info: dict, token: int, finish_reason: Optional[str]) -> str:
         """Convert one generated token into a streaming text segment."""
@@ -2522,8 +2609,15 @@ class ResponseGenerator:
 
     def _flush(self, batch_gen, active):
         """Drain all pending text-only prompts before inserting an image request."""
+        # gmlx: a step boundary after each step, as the worker loop has
+        # between its steps: the tables a reclaim asked for drop there, and
+        # the next step's governor tick, which may wait for another
+        # model's prompt cache lock, waits between two passes.
+        from gmlx.stream.table_hold import at_step_boundary
+
         while batch_gen.has_pending_prompts:
             self._step(batch_gen, active)
+            at_step_boundary()
 
     def validate_context_budget(
         self,

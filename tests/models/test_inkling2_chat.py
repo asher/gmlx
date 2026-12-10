@@ -78,15 +78,15 @@ def test_an_unknown_effort_is_dropped_with_a_warning():
 
 def _stash(profile=None, req_kw=None, effort=None, switch=None,
            request_switch=False):
-    """``_inkling_effort_kwargs`` on ``merged`` = the profile's kwargs.
+    """``_dialect_effort_kwargs`` on ``merged`` = the profile's kwargs.
     ``effort`` is the request's top-level effort, ``switch`` the resolved
     thinking switch."""
-    from gmlx.serve.patches.chat_behavior import _inkling_effort_kwargs
+    from gmlx.serve.patches.chat_behavior import _dialect_effort_kwargs
 
     request = SimpleNamespace(chat_template_kwargs=req_kw)
     args = SimpleNamespace(reasoning_effort=effort)
     merged = {**(profile or {}), **(req_kw or {})}
-    _inkling_effort_kwargs(args, request, merged, TEMPLATE, switch=switch,
+    _dialect_effort_kwargs(args, request, merged, TEMPLATE, switch=switch,
                            request_switch=request_switch)
     return merged.get("reasoning_effort")
 

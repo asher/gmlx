@@ -39,7 +39,7 @@ from test_gemma4_mlx_checkpoint import _checkpoint, _vlm_checkpoint
 from test_loader_api import _mint_tiny_llama
 
 _CHILD = textwrap.dedent('''
-    import functools, hashlib, importlib, json, marshal, sys, types
+    import functools, hashlib, importlib, json, sys, types
 
     import mlx.core as mx
 
@@ -228,9 +228,28 @@ _CHILD = textwrap.dedent('''
                     out["called"].append(name)
         return out
 
+    # The code by its fields, not its marshal bytes: on 3.11 a module
+    # compiled from source and the same module read from its .pyc marshal
+    # apart, and a frozenset constant iterates in hash-seed order.
+    def canon(c):
+        def const(k):
+            if isinstance(k, types.CodeType):
+                return canon(k)
+            if isinstance(k, frozenset):
+                return ["frozenset", sorted(repr(x) for x in k)]
+            if isinstance(k, tuple):
+                return ["tuple", [const(x) for x in k]]
+            return repr(k)
+        return [c.co_code.hex(), list(c.co_names), list(c.co_varnames),
+                list(c.co_freevars), list(c.co_cellvars), c.co_flags,
+                c.co_argcount, c.co_posonlyargcount, c.co_kwonlyargcount,
+                [const(k) for k in c.co_consts]]
+
     def code(fn):
         c = getattr(fn, "__code__", None)
-        return hashlib.sha256(marshal.dumps(c)).hexdigest()[:16] if c else None
+        if c is None:
+            return None
+        return hashlib.sha256(json.dumps(canon(c)).encode()).hexdigest()[:16]
 
     def key(v):
         return json.dumps(v, sort_keys=True)

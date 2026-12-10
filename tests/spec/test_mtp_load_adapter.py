@@ -91,7 +91,7 @@ def fake_load(monkeypatch):
     monkeypatch.setattr(ml, "build_model", lambda cfg, mtp=False: (model, cfg))
     monkeypatch.setattr(ml.rope_swap, "apply", lambda *a: 0)
     monkeypatch.setattr(hadamard, "hadamard_targets_for", nothing)
-    monkeypatch.setattr(table_pread, "deferred_tables", nothing)
+    monkeypatch.setattr(table_pread, "load_table_sources", nothing)
     monkeypatch.setattr(ml, "_install_and_load", nothing)
     monkeypatch.setattr(ml, "_arm_spec_target", nothing)
     monkeypatch.setattr(ml, "_load_mtp_drafter", lambda *a, **k: SimpleNamespace())

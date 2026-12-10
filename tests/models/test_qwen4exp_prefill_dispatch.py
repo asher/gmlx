@@ -225,6 +225,98 @@ def test_qsa_ragged_all_sparse_matches_dense_mask():
     _assert_close(got, ref, 2e-2)
 
 
+def _qsa16_layer(dtype=mx.bfloat16):
+    """16 heads on 2 KV heads, the Qwen4 35B grouping: the paged-rows
+    kernel takes it, the block-sparse kernel (12 a KV head) does not."""
+    args = ModelArgs(hidden_size=128, num_hidden_layers=1,
+                     num_attention_heads=16, num_key_value_heads=2,
+                     head_dim=256, indexer_budget=8, compress_ratios=[4],
+                     layer_types=["full_attention"])
+    mx.random.seed(13)
+    layer = Attention(args, 0)
+    layer.set_dtype(dtype)
+    for lin in (layer.q_proj, layer.k_proj, layer.v_proj, layer.o_proj,
+                layer.indexer.q_proj, layer.indexer.k_proj):
+        lin.weight = (mx.random.normal(lin.weight.shape) * 0.05).astype(dtype)
+    return layer
+
+
+@pytest.fixture
+def qsa_paths(monkeypatch):
+    seen = []
+    for name in ("_split_regime_prefill", "_rows_attention"):
+        real = getattr(Attention, name)
+
+        def spy(self, *a, _real=real, _name=name, **kw):
+            seen.append(_name)
+            return _real(self, *a, **kw)
+
+        monkeypatch.setattr(Attention, name, spy)
+    mask = q4._qsa_token_mask
+
+    def mask_spy(*a, **kw):
+        seen.append("dense_mask")
+        return mask(*a, **kw)
+
+    monkeypatch.setattr(q4, "_qsa_token_mask", mask_spy)
+    return seen
+
+
+def _windows(layer, xs):
+    cache = QSAKVCache(ratio=4)
+    outs = [layer(x, mask="causal", cache=cache) for x in xs]
+    mx.eval(*outs)
+    return outs
+
+
+def _x(L, seed, dtype=mx.bfloat16):
+    mx.random.seed(seed)
+    return mx.random.normal((1, L, 128)).astype(dtype)
+
+
+@gpu_only
+@pytest.mark.parametrize("lens", [(44,), (45,), (301,), (5, 44), (9, 300)])
+def test_qsa_boundary_window_splits_for_a_rows_head_grouping(
+        monkeypatch, qsa_paths, lens):
+    """A window that spans the causal to sparse boundary runs its causal
+    queries dense and the rest through the paged-rows kernel, for a head
+    grouping the block-sparse kernel does not take; the dense token mask
+    is the reference."""
+    if not q4._kq_rows_prefill() or q4._kq_paged_rows() is None:
+        pytest.skip("kq paged-rows prefill kernel unavailable")
+    layer = _qsa16_layer()
+    xs = [_x(L, 17 + i) for i, L in enumerate(lens)]
+    got = _windows(layer, xs)
+    assert qsa_paths[-2:] == ["_split_regime_prefill", "_rows_attention"]
+    assert "dense_mask" not in qsa_paths
+    qsa_paths.clear()
+    monkeypatch.setenv("GMLX_Q4_QSA_SPLIT_ROWS", "0")
+    ref = _windows(layer, xs)
+    assert qsa_paths[-1] == "dense_mask"
+    assert "_split_regime_prefill" not in qsa_paths
+    _assert_close(got[-1], ref[-1], 2e-2)
+    # The window has sparse queries: a causal mask alone is another output.
+    d = mx.abs(got[-1].astype(mx.float32) - ref[-1].astype(mx.float32)).max()
+    causal = mx.abs(got[-1].astype(mx.float32)).max()
+    assert float(d) < 0.05 * float(causal)
+
+
+@gpu_only
+@pytest.mark.parametrize("why", ["float32", "few_sparse", "all_causal"])
+def test_qsa_boundary_window_keeps_the_dense_mask_off_the_rows_guard(
+        qsa_paths, why):
+    if not q4._kq_rows_prefill() or q4._kq_paged_rows() is None:
+        pytest.skip("kq paged-rows prefill kernel unavailable")
+    # 11 causal queries, then sparse ones: 16 of them are not a prefill
+    # block for the rows kernel.
+    dtype = mx.float32 if why == "float32" else mx.bfloat16
+    L = {"float32": 44, "few_sparse": 27, "all_causal": 13}[why]
+    layer = _qsa16_layer(dtype)
+    _windows(layer, [_x(L, 17, dtype)])
+    assert "_split_regime_prefill" not in qsa_paths
+    assert qsa_paths.count("dense_mask") == 1
+
+
 @gpu_only
 def test_qsa_sparse_prefill_page_bound_has_the_bits_of_the_host_read(
         monkeypatch):
@@ -248,9 +340,10 @@ def test_qsa_sparse_prefill_page_bound_has_the_bits_of_the_host_read(
 @gpu_only
 def test_prefill_forward_submits_each_layer_with_the_same_bits(monkeypatch):
     """A forward of prefill width submits its table rows, then each layer
-    as it is built; a decode step does not; GMLX_Q4_PLE_EARLY=0 leaves the
-    rows to their layer and GMLX_Q4_PREFILL_PIPELINE=0 builds the forward
-    whole, each with the same output."""
+    but the last as it is built; a decode step does not;
+    GMLX_Q4_LAST_LAZY=0 submits the last layer too, GMLX_Q4_PLE_EARLY=0
+    leaves the rows to their layer and GMLX_Q4_PREFILL_PIPELINE=0 builds
+    the forward whole, each with the same output."""
     m = _train_model()
     m.eval()
     assert sum("ple" in layer for layer in m.layers) == 1
@@ -262,16 +355,24 @@ def test_prefill_forward_submits_each_layer_with_the_same_bits(monkeypatch):
                         lambda *a: calls.append(len(a)) or real(*a))
     monkeypatch.delenv("GMLX_Q4_PREFILL_PIPELINE", raising=False)
     monkeypatch.delenv("GMLX_Q4_PLE_EARLY", raising=False)
+    monkeypatch.setenv("GMLX_Q4_LAST_LAZY", "1")
     monkeypatch.setattr(q4, "_PLE_EARLY", None)
     got = m(ids, cache=m.make_cache())
     mx.eval(got)
-    assert len(calls) == len(m.layers) + 1
+    assert len(calls) == len(m.layers)
     del calls[:]
+    monkeypatch.setenv("GMLX_Q4_LAST_LAZY", "0")
+    every = m(ids, cache=m.make_cache())
+    mx.eval(every)
+    assert len(calls) == len(m.layers) + 1
+    assert mx.array_equal(got, every).item()
+    del calls[:]
+    monkeypatch.delenv("GMLX_Q4_LAST_LAZY")
     monkeypatch.setenv("GMLX_Q4_PLE_EARLY", "0")
     monkeypatch.setattr(q4, "_PLE_EARLY", None)
     late = m(ids, cache=m.make_cache())
     mx.eval(late)
-    assert len(calls) == len(m.layers)
+    assert len(calls) == len(m.layers) - 1
     assert mx.array_equal(got, late).item()
     del calls[:]
     c = m.make_cache()
@@ -311,6 +412,58 @@ def test_prefill_forward_submits_a_drafter_tap_with_its_layer(monkeypatch):
     assert len(whole) == len(caps) == len(taps)
     for g, r in zip(caps, whole):
         assert mx.array_equal(g, r).item()
+
+
+def _leaves(tree):
+    return [v for _, v in tree_flatten(tree)]
+
+
+@gpu_only
+def test_prefill_forward_leaves_its_last_layer_to_the_caller(monkeypatch):
+    """Two prefill chunks that evaluate only the cache states, as a served
+    prompt does: the last layer is not submitted, the states have the bits
+    of chunks that ran it, and so does each chunk's output, read after the
+    next chunk. A drafter tap below the last layer changes nothing."""
+    m = _train_model()
+    m.eval()
+    mx.random.seed(31)
+    ids = mx.random.randint(0, 32, (1, 76))
+    last = len(m.layers) - 1
+    subs = []
+    real = mx.async_eval
+    monkeypatch.setattr(q4.mx, "async_eval",
+                        lambda *a: subs.append(a) or real(*a))
+    monkeypatch.setenv("GMLX_Q4_PLE_EARLY", "0")
+    monkeypatch.setattr(q4, "_PLE_EARLY", None)
+    monkeypatch.delenv("GMLX_Q4_PREFILL_PIPELINE", raising=False)
+
+    def chunks(lazy, taps=()):
+        monkeypatch.setenv("GMLX_Q4_LAST_LAZY", "1" if lazy else "0")
+        del subs[:]
+        cache, outs, caps, counts = m.make_cache(), [], [], []
+        for part in (ids[:, :40], ids[:, 40:]):
+            n = len(subs)
+            outs.append(m.model(part, cache, capture=(taps, caps)))
+            counts.append([len(sub) for sub in subs[n:]])
+            mx.eval([c.state for c in cache])
+        states = _leaves([c.state for c in cache])
+        mx.eval(outs, caps)
+        return outs, states, caps, counts
+
+    got, got_states, _, counts = chunks(True)
+    assert counts == [[1] * last] * 2
+    ref, ref_states, _, counts = chunks(False)
+    assert counts == [[1] * (last + 1)] * 2
+    assert len(got_states) == len(ref_states) > 0
+    for g, r in zip(got_states + got, ref_states + ref):
+        assert g.dtype == r.dtype and mx.array_equal(g, r).item()
+    # the chunks differ and the second reads the first's cache
+    assert not mx.array_equal(got[0][:, :36], got[1]).item()
+    tapped, _, caps, counts = chunks(True, taps=(1,))
+    assert counts == [[2 if i == 1 else 1 for i in range(last)]] * 2
+    for g, r in zip(tapped, ref):
+        assert mx.array_equal(g, r).item()
+    assert len(caps) == 2
 
 
 @gpu_only
@@ -500,3 +653,131 @@ def test_qsa_one_row_training_batch_takes_blocked_attention(monkeypatch, L):
         ref = float(mx.abs(g_s[k].astype(mx.float32)).max())
         err = float(mx.abs(g_b[k].astype(mx.float32) - g_s[k].astype(mx.float32)).max())
         assert err <= 5e-2 * ref + 1e-12, (k, err, ref)
+
+
+def _streamed(m):
+    """The model's lookup table as a streamed load wraps it: the row read
+    on the table stream, apart from what the block does with the rows."""
+    import gmlx.stream.table_stream as ts
+
+    t = m.model.ple_embed
+    t.__class__ = ts._wrapped_class(type(t), hasattr(t, "kquant_type"))
+    assert q4.PLEEmbedding.reads_ahead(t)
+    return t
+
+
+def _submits(monkeypatch):
+    """What a forward submits, and the row reads of a streamed table
+    (call it once the table is wrapped)."""
+    import gmlx.stream.table_stream as ts
+
+    calls, reads = [], []
+    real = mx.async_eval
+    monkeypatch.setattr(q4.mx, "async_eval",
+                        lambda *a: calls.append(a) or real(*a))
+    for kquant in (False, True):
+        for cls in [c for (_, k), c in ts._WRAP_CACHE.items() if k == kquant]:
+            read = cls.kq_gather_rows
+            monkeypatch.setattr(
+                cls, "kq_gather_rows",
+                lambda self, x, read=read: reads.append(read(self, x))
+                or reads[-1])
+    monkeypatch.delenv("GMLX_Q4_PREFILL_PIPELINE", raising=False)
+    monkeypatch.delenv("GMLX_Q4_PLE_EARLY", raising=False)
+    monkeypatch.delenv("GMLX_Q4_LAST_LAZY", raising=False)
+    monkeypatch.setattr(q4, "_PLE_EARLY", None)
+    return calls, reads
+
+
+_SPANS = ((0, 40), (40, 41), (41, 42), (42, 47), (47, 48))
+
+
+def _spans(m, ids):
+    """A prefill chunk, two decode steps, a narrow prefill and a step."""
+    c = m.make_cache()
+    outs = [m(ids[:, a:b], cache=c) for a, b in _SPANS]
+    mx.eval(outs)
+    return outs
+
+
+def test_a_streamed_table_submits_its_row_read_alone(monkeypatch):
+    """Each forward of a model with a streamed lookup table submits the
+    row read as its PLE block is built (a prefill chunk before its first
+    layer), alone: the wait for the rows then sits with the block that
+    reads them, behind the layers below it. The bits are those of the
+    table in memory, and of GMLX_Q4_PLE_EARLY=0, which submits no read."""
+    m = _train_model()
+    m.eval()
+    mx.random.seed(31)
+    ids = mx.random.randint(0, 32, (1, 48))
+    want = _spans(m, ids)
+    _streamed(m)
+    calls, reads = _submits(monkeypatch)
+    c = m.make_cache()
+    outs = []
+    for (a, b), n in zip(_SPANS, (len(m.layers), 1, 1, 1, 1)):
+        outs.append(m(ids[:, a:b], cache=c))
+        assert len(calls) == n and len(reads) == 1
+        # the read, and nothing with it; then the layers of a chunk
+        assert len(calls[0]) == 1 and calls[0][0] is reads[0]
+        assert all(x is not reads[0] for call in calls[1:] for x in call)
+        del calls[:], reads[:]
+    mx.eval(outs)
+    for got, ref in zip(outs, want):
+        assert mx.array_equal(got, ref).item()
+    monkeypatch.setenv("GMLX_Q4_PLE_EARLY", "0")
+    monkeypatch.setattr(q4, "_PLE_EARLY", None)
+    c = m.make_cache()
+    late = []
+    for (a, b), n in zip(_SPANS, (len(m.layers) - 1, 0, 0, 0, 0)):
+        late.append(m(ids[:, a:b], cache=c))
+        assert len(calls) == n and len(reads) == 1
+        assert all(x is not reads[0] for call in calls for x in call)
+        del calls[:], reads[:]
+    mx.eval(late)
+    for got, ref in zip(late, want):
+        assert mx.array_equal(got, ref).item()
+
+
+@pytest.mark.parametrize("why", ["no_cache", "training", "verify",
+                                 "table_in_memory"])
+def test_a_block_that_is_not_a_decode_of_a_streamed_table_reads_with_its_rows(
+        monkeypatch, why):
+    m = _train_model()
+    m.eval()
+    li, layer = next((i, x) for i, x in enumerate(m.layers) if "ple" in x)
+    table = m.model.ple_embed
+    if why != "table_in_memory":
+        table = _streamed(m)
+    calls, reads = _submits(monkeypatch)
+    mx.random.seed(5)
+    ids = mx.random.randint(0, 32, (1, 3))
+    h = mx.random.normal((1, 3, m.model.hc, m.args.hidden_size))
+    c = m.make_cache()[li]
+    out = layer.ple(h, ids, c, table)
+    mx.eval(out)
+    if why == "table_in_memory":
+        assert not calls and not reads
+        return
+    # a decode block of the streamed table: the read goes out
+    assert len(calls) == 1 and calls[0][0] is reads[0]
+    del calls[:], reads[:]
+    sink = None
+    if why == "no_cache":
+        c = None
+    elif why == "training":
+        layer.ple.train()
+        c = m.make_cache()[li]
+    elif why == "verify":
+        sink = []
+        c = m.make_cache()[li]
+    got = layer.ple(h, ids, c, table, gdn_sink=sink)
+    assert len(reads) == 1
+    if why == "verify":
+        # a verify submits the rows it reads, as before: not the read alone
+        assert len(calls) == 1 and calls[0][0] is not reads[0]
+    else:
+        assert not calls
+    mx.eval(got)
+    if why != "training":
+        assert mx.array_equal(got, out).item()

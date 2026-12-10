@@ -250,13 +250,40 @@ def test_other_apps_memory_counts_as_unwired(monkeypatch):
     assert unwired() is None
 
 
+def _free_tag_storage_bytes() -> int:
+    """host_statistics64's free tag-storage pages (vm_stat's "Pages
+    tag-storage free"), which no sysctl count holds. 0 on a Mac without
+    memory tagging, whose kernel leaves the field unwritten."""
+    import ctypes
+
+    from gmlx.serve import kernel_vm
+
+    class _Rev3(kernel_vm._VMStat64):
+        _fields_ = [(name, ctypes.c_uint64) for name in (
+            "swapped_count", "total_tag_storage_pages",
+            "nontag_pageable_tag_storage_pages",
+            "nontag_wired_tag_storage_pages", "free_tag_storage_pages",
+            "tag_storing_tag_storage_pages", "total_tagged_pages",
+            "resident_tagged_pages", "compressed_tagged_pages",
+            "tagged_compressions", "tagged_decompressions",
+            "compressed_tag_storage_bytes")]
+
+    kernel_vm._bind()
+    st = _Rev3()
+    count = ctypes.c_uint(ctypes.sizeof(_Rev3) // 4)
+    assert kernel_vm._libc.host_statistics64(
+        kernel_vm._host, kernel_vm._HOST_VM_INFO64, ctypes.byref(st),
+        ctypes.byref(count)) == 0
+    return st.free_tag_storage_pages * kernel_vm._PAGE
+
+
 @pytest.mark.skipif(sys.platform != "darwin", reason="the sysctl counts")
 def test_the_unwired_read_matches_this_mac_s_mach_counters():
     # Usable RAM (RAM less the firmware carve-outs) less the wired and
-    # compressor pages, within the few kernel pages no pageable count
-    # holds. A misnamed count would leave every wire on the fallback. The
-    # mach counters refresh about once a second, so the first of a few
-    # pairs to agree counts.
+    # compressor pages and the free tag storage, within the few kernel
+    # pages no pageable count holds. A misnamed count would leave every
+    # wire on the fallback. The mach counters refresh about once a second,
+    # so the first of a few pairs to agree counts.
     import time
 
     from gmlx.serve import kernel_vm
@@ -266,7 +293,9 @@ def test_the_unwired_read_matches_this_mac_s_mach_counters():
         real = host_box.real("snapshot")()
         unwired = host_box.real("unwired")()
         assert unwired is not None
-        gap = abs(unwired - (usable - real["wired"] - real["compressor"]))
+        ram = (usable - real["wired"] - real["compressor"]
+               - _free_tag_storage_bytes())
+        gap = abs(unwired - ram)
         if gap <= 3 * GiB:
             break
         time.sleep(0.3)

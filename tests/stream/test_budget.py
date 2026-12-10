@@ -246,6 +246,47 @@ def test_room_holds_the_chunk_and_a_2_gib_pool(header, monkeypatch):
     assert small.fit_bytes == room.fit_bytes
 
 
+# Hy4's header widths.
+HY4_CFG = {"model_type": "hy_v4", "hidden_size": 6144,
+           "num_attention_heads": 64, "head_dim": 256, "hc_mult": 4,
+           "n_routed_experts": 256, "num_experts_per_tok": 8,
+           "moe_intermediate_size": 2048, "kv_lora_rank": 512,
+           "qk_rope_head_dim": 64, "index_n_heads": 32,
+           "index_head_dim": 128, "index_topk": 2048}
+
+
+@pytest.mark.parametrize("resident", [True, False])
+def test_a_hy4_room_prices_the_indexer_scores_its_prefill_holds(
+        header, monkeypatch, resident):
+    """On kq's kernels a Hy4 prefill chunk holds the indexer's one score per
+    query and key, so its room prices that at the room's depth and chunk,
+    not the score cap. Without the kernels it keeps the cap."""
+    import gmlx.commands.tool_preflight as tp
+    import gmlx.models.hy_v4 as hy
+
+    cfg = dict(CFG, **HY4_CFG)
+    monkeypatch.setattr(tp, "_synth_config", lambda p: dict(cfg))
+    monkeypatch.setattr(hy, "_kernel_route", lambda c: True)
+    room = budget.kv_room_bytes(header, resident=resident)
+    step = budget.chunk_rows(cfg, None, resident)
+    assert room.transient_bytes == int(step * (room.depth + step) * 4)
+    assert room.transient_bytes < 3.0 * GB
+    monkeypatch.setattr(hy, "_kernel_route", lambda c: False)
+    assert budget.kv_room_bytes(
+        header, resident=resident).transient_bytes == int(3.0 * GB)
+
+
+def test_a_head_dim_declaration_keeps_the_room_at_the_cap(header,
+                                                          monkeypatch):
+    # A fused-SDPA declaration prices one prompt; the room is a serve
+    # reader, whose prefill may batch.
+    import gmlx.commands.tool_preflight as tp
+
+    monkeypatch.setattr(tp, "_synth_config", lambda p: dict(
+        CFG, model_type="lfm3"))
+    assert budget.kv_room_bytes(header).transient_bytes == int(3.0 * GB)
+
+
 def test_room_reserve_covers_a_batch_at_the_decode_cap(header, monkeypatch):
     """Serve decodes up to the decode batch cap on a streamed model, so the
     room's admission reserve prices that many rows at the room's depth."""

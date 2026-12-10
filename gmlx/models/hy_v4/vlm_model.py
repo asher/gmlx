@@ -36,6 +36,7 @@ from gmlx.models.hy_v4_flash.vision import VisionConfig, VisionModel
 from .model import HyV4Model, ModelArgs
 from .model import Model as _TextModel
 from .model import ensure_registered as _text_ensure_registered
+from .mtp import HyV4SpecHooks, _SpecOutput
 
 TextConfig = ModelArgs
 
@@ -81,8 +82,10 @@ class ModelConfig(BaseModelConfig):
                 int(self.vocab_size) + k for k in range(N_SLOT_KINDS)]
 
 
-class LanguageModel(nn.Module):
-    """The hy_v4 text tower under mlx-vlm's language-model contract."""
+class LanguageModel(HyV4SpecHooks, nn.Module):
+    """The hy_v4 text tower under mlx-vlm's language-model contract, with
+    the speculative hooks of the text-only target, so an mmproj and the
+    DFly2 drafter load on one model."""
 
     def __init__(self, config: TextConfig,
                  image_token_id: int = IMAGE_PAD_TOKEN_ID):
@@ -99,7 +102,8 @@ class LanguageModel(nn.Module):
                 config.hidden_size, config.vocab_size, bias=False)
 
     def __call__(self, inputs, cache=None, inputs_embeds=None, mask=None,
-                 n_to_process=None, **kwargs):
+                 n_to_process=None, return_hidden: bool = False,
+                 return_shared_kv: bool = False, **kwargs):
         # mlx-vlm's chunked prefill calls this chunk by chunk, so the slot
         # kinds come from the ids. Only a prefill call carries embeddings:
         # a decode step's ids are sampled, never image slots.
@@ -118,12 +122,9 @@ class LanguageModel(nn.Module):
                       for t in host]], dtype=inputs.dtype)
         out = self.model(inputs, cache, input_embeddings=inputs_embeds,
                          slot_kinds=kinds)
-        if skip_logits:
-            return LanguageModelOutput(logits=None)
-        if self.lm_head is None:
-            logits = self.model.embed_tokens.as_linear(out)
-        else:
-            logits = self.lm_head(out)
+        logits = None if skip_logits else self._head(out)
+        if return_hidden or return_shared_kv:
+            return _SpecOutput(logits=logits, hidden_states=[out])
         return LanguageModelOutput(logits=logits)
 
     @property

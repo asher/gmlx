@@ -83,6 +83,7 @@ from gmlx.envflags import env_bool as _env_bool
 # cache beside its forward.
 from gmlx.stream.table_readahead import plan_rows_ahead as _plan_rows_ahead
 from gmlx.stream.table_readahead import read_ahead as _table_read_ahead
+from gmlx.stream.table_hold import pass_submitted as _pass_submitted
 
 logger = logging.getLogger("gmlx._vendor.mlx_vlm.generate")
 
@@ -569,6 +570,9 @@ def generate_step(
                     del chunk_output
                     quantize_cache_fn(prompt_cache)
                     mx.eval([c.state for c in prompt_cache])
+                    # gmlx: the chunk's reads of a held table have run, so
+                    # the checkpoint store's room making may drop it.
+                    _pass_submitted()
                     processed_tokens += n_to_process
                     if checkpoint_lengths and processed_tokens == checkpoint_lengths[0]:
                         prompt_cache_checkpoint(processed_tokens, prompt_cache)
@@ -1100,6 +1104,27 @@ def _extend_cache(cache_a, cache_b):
         _eval_cache(ca)
         extended.append(ca)
     return extended
+
+
+def _apc_hits_dropped(manager, picks) -> None:
+    """Count, and log at INFO, the APC hits of a prompt batch whose caches
+    did not merge into batch caches: the rows prefill cold instead."""
+    warm = [p for p in picks if p is not None]
+    if not warm:
+        return
+    tokens = sum(int(p.get("prefix_len") or 0) for p in warm)
+    stats = getattr(manager, "stats", None)
+    if stats is not None:
+        with manager.lock:
+            stats.hits_dropped = getattr(stats, "hits_dropped", 0) + len(warm)
+            stats.hit_tokens_dropped = (
+                getattr(stats, "hit_tokens_dropped", 0) + tokens)
+    kinds = sorted({type(c).__name__ for p in warm
+                    for c in (p.get("warm_cache") or ())})
+    logger.info(
+        "APC hit dropped: %d warm row(s) of %d, %d tokens: the caches (%s) "
+        "do not merge into a batch, so the rows prefill cold",
+        len(warm), len(picks), tokens, ", ".join(kinds) or "blocks")
 
 
 def _make_cache(
@@ -1922,6 +1947,9 @@ class GenerationBatch:
         # gmlx: the rows' settings as of the tokens this step emits.
         rows = _rows_for(self, self.uids)
         tokens, lp_list, top_idx_list, top_lp_list = self._step()
+        # gmlx: the step submitted its forward, so the retirement store of
+        # a row that leaves the batch may drop a held table.
+        _pass_submitted()
 
         keep = []
         responses = []
@@ -2456,6 +2484,12 @@ class PromptProcessingBatch:
 
         # APC metadata used for post-prefill block harvest (per-row).
         self._apc_meta = apc_meta or []
+        # gmlx: the whole prompts of a batch that starts from no cache and
+        # has no prompt-cache metadata: what the table read-ahead plans
+        # from on a server with the prompt cache off.
+        self._cold_prompt_ids = (
+            list(input_ids) if warm_cache is None and not apc_meta else None
+        )
         self._apc_manager = apc_manager
         self._apc_coordinator = apc_coordinator
         self._apc_mode = apc_mode
@@ -2752,6 +2786,9 @@ class PromptProcessingBatch:
         eval_targets = [c.state for c in self.prompt_cache]
         eval_targets.extend(self._finished_prompt_logits[i] for i in finished_rows)
         mx.async_eval(eval_targets)
+        # gmlx: the chunk's reads of a held table are submitted with the
+        # cache states, so the checkpoint store's room making may drop it.
+        _pass_submitted()
         self._processed_prompt_columns += n
         if self._apc_coordinator is not None:
             self._apc_coordinator.observe_cache(
@@ -3005,7 +3042,14 @@ class PromptProcessingBatch:
         eval_targets.extend(a for a in (first_lps, top_idx, top_lp) if a is not None)
         if rope_deltas is not None:
             eval_targets.append(rope_deltas)
+        # gmlx: the drafter's hidden is the forward's too, which reads a
+        # held table: evaluated here with the rest, not in the first round.
+        if speculative and gen_batch.hidden is not None:
+            eval_targets.append(gen_batch.hidden)
         mx.eval(*eval_targets)
+        # gmlx: every read of a held table this forward built has run, so
+        # the prompt cache stores below and after may drop it.
+        _pass_submitted()
 
         # APC: harvest the post-prefill K/V into hashed blocks. Done after the
         # final prefill forward but before the cache references are released
@@ -3355,6 +3399,36 @@ class BatchGenerator:
             **lookup_kwargs,
         )
 
+    def _kq_lone_warm_cache(self, picks) -> Optional[List[Any]]:
+        """The single-row caches of a lone exact hit, for its suffix
+        prefill, where the prompt batch would give a lone fresh request the
+        model's own caches (one row, no KV quantization, no drafter); else
+        None. The lookup handed out a clone, so the batch owns it."""
+        if len(picks) != 1 or picks[0] is None:
+            return None
+        warm = picks[0].get("warm_cache")
+        if (warm is None or picks[0].get("matched_blocks")
+                or self.kv_bits is not None
+                or getattr(self, "draft_model", None) is not None
+                or not hasattr(self.model, "make_cache")
+                or _apc._prompt_cache_is_batch_shaped(warm)):
+            return None
+        return list(warm)
+
+    def _kq_owned_ladder_restores(self, sequences: List[tuple]) -> bool:
+        """Whether the owned MTP ladder looks this one request up instead:
+        a model whose layer caches refuse batching (Hy4) merges no hit into
+        batch caches here, and the ladder restores it on the cold batch's
+        single-stream caches. A lookup here would report it dropped."""
+        from gmlx.cache.refusals import prefills_one_row
+        from gmlx.spec.engine import _FULL_PREFILL_FLAG
+
+        return (len(sequences) == 1
+                and self.draft_kind == "mtp"
+                and self.draft_model is not None
+                and getattr(PromptProcessingBatch, _FULL_PREFILL_FLAG, False)
+                and prefills_one_row(self.model))
+
     def _build_mixed_prompt_batch(
         self, sequences: List[tuple]
     ) -> Optional["PromptProcessingBatch"]:
@@ -3369,6 +3443,8 @@ class BatchGenerator:
         use the cold-only path).
         """
         if self.apc_manager is None:
+            return None
+        if self._kq_owned_ladder_restores(sequences):
             return None
 
         # gmlx: a lookup sees every queued disk write, and a restore inside
@@ -3488,7 +3564,20 @@ class BatchGenerator:
         )
         _quant_cfg = _quant_policy.to_config() if _quant_policy is not None else None
         coordinator = getattr(self, "apc", None)
-        if coordinator is not None:
+        lone = self._kq_lone_warm_cache(picks)
+        if lone is not None:
+            # gmlx: a lone warm request prefills its suffix on the hit's own
+            # single-row clone, as a lone fresh request prefills on the
+            # model's caches: no batch cache to build, and a cache class
+            # that does not merge keeps its hit.
+            if coordinator is not None:
+                coordinator.prepare_prefill(
+                    [len(ids) for ids in full_ids],
+                    prefill_step_size=self.prefill_step_size,
+                    prefix_lengths=prefix_lens,
+                )
+            warm_cache = lone
+        elif coordinator is not None:
             warm_cache, _ = coordinator.merge_rows(
                 picks,
                 prefix_lens,
@@ -3518,6 +3607,9 @@ class BatchGenerator:
                 kv_quant_config=_quant_cfg,
             )
         if warm_cache is None:
+            # gmlx: the rows' caches do not merge into a batch, so the hits
+            # are dropped and every row prefills cold. Count and say so.
+            _apc_hits_dropped(manager, picks)
             return None
 
         apc_meta = [
@@ -3881,6 +3973,13 @@ class BatchGenerator:
 
         if len(self._generation_batch) >= self.completion_batch_size:
             return prompt_responses, generation_responses
+
+        if self._prompt_batch is not None or self._unprocessed_sequences:
+            # gmlx: a release clear held for the step's end
+            # (GMLX_SPEC_CLEAR_IN_FLIGHT) runs before a prefill allocates.
+            from gmlx.gen import deferred_clear as _deferred_clear
+
+            _deferred_clear.run_step_end()
 
         try:
             return self._prefill_arm(prompt_responses, generation_responses)

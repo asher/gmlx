@@ -462,6 +462,47 @@ def test_copy_limit_follows_the_targets_rollback_width(monkeypatch):
     assert cc.copy_limit(ns()) is None
 
 
+def test_copy_limit_keeps_a_copy_within_the_targets_narrow_rows(monkeypatch):
+    """A target that declares the rows its verify runs at their narrow
+    cost caps a copy one under them; GMLX_CONTEXT_COPY_MAX, when set,
+    replaces that cap and the rollback width still binds."""
+    ns = SimpleNamespace
+    assert cc.copy_limit(ns(spec_copy_rows=8)) == 7
+    assert cc.copy_limit(ns(spec_copy_rows=8, spec_rollback_width=6)) == 5
+    assert cc.copy_limit(ns(spec_copy_rows=4)) is None
+    assert "rows" in cc.copy_off_reason(ns(spec_copy_rows=4))
+    assert "roll back" in cc.copy_off_reason(ns(spec_rollback_width=4))
+    monkeypatch.setenv("GMLX_CONTEXT_COPY_MAX", "24")
+    assert cc.copy_limit(ns(spec_copy_rows=8)) == 24
+    assert cc.copy_limit(ns(spec_copy_rows=4)) == 24
+    monkeypatch.setenv("GMLX_CONTEXT_COPY_MAX", "12")
+    assert cc.copy_limit(ns(spec_copy_rows=8, spec_rollback_width=6)) == 5
+    # A value that is not a number is not set.
+    monkeypatch.setenv("GMLX_CONTEXT_COPY_MAX", "auto")
+    assert cc.copy_limit(ns(spec_copy_rows=8)) == 7
+
+
+@pytest.mark.parametrize("pre, rows", [("qwen4", 8), ("qwen35", None), ("", None)])
+def test_qwen4_copies_within_its_eight_row_verify(monkeypatch, pre, rows):
+    """A Qwen4 file's text and VLM targets copy within 8 verify rows;
+    Qwen3.8-Flash-Next (tokenizer pre qwen35), the same model_type, keeps
+    the default."""
+    from gmlx.load.config_synth import synthesize_config
+    from gmlx.models.qwen4_exp.model import ModelArgs, ensure_registered
+    from gmlx.models.qwen4_exp.mtp import Qwen4ExpSpecLM
+    from gmlx.models.qwen4_exp.vlm_model import LanguageModel
+    from test_config_synth import _QWEN4EXP_SHAPES, _qwen4exp_meta
+
+    monkeypatch.delenv("GMLX_CONTEXT_COPY_MAX", raising=False)
+    ensure_registered()
+    meta = _qwen4exp_meta(True, True)
+    meta["tokenizer.ggml.pre"] = pre
+    args = ModelArgs.from_dict(synthesize_config(meta, _QWEN4EXP_SHAPES))
+    for lm in (Qwen4ExpSpecLM(args), LanguageModel(args, None)):
+        assert cc.target_copy_rows(lm) == rows
+        assert cc.copy_limit(lm) == (cc.LONGEST if rows is None else rows - 1)
+
+
 def test_a_narrow_target_gets_no_copier(monkeypatch):
     made = []
     monkeypatch.setattr(spec, "PromptCopy",

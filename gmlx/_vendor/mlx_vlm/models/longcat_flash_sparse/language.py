@@ -147,6 +147,13 @@ class Indexer(nn.Module):
         k = self.k_norm(self.wk(x)).reshape(b, 1, s, self.head_dim)
 
         offset = cache.offset if cache is not None else 0
+        # gmlx: a decode batch's offset is an mx.array a row, which the
+        # update below advances in place; its rows' query positions are
+        # taken before it.
+        batch = isinstance(offset, mx.array)
+        if batch:
+            row_pos = offset[:, None] + mx.arange(s)[None]
+            left_padding = cache.left_padding
         q = self.rope(q, offset=offset)
         k = self.rope(k, offset=offset)
         if cache is not None:
@@ -165,7 +172,21 @@ class Indexer(nn.Module):
             w = (wp * scale).swapaxes(-1, -2)[..., None]
             scores = (scores * w).sum(axis=1, keepdims=True)
 
-        if self.index_init_tokens > 0 or self.index_local_tokens > 0:
+        if batch and (self.index_init_tokens > 0 or self.index_local_tokens > 0):
+            # gmlx: key column c of row b holds position c - left_padding[b];
+            # each row forces its own sink and local window, [B, 1, s, S].
+            kpos = (mx.arange(seqlen)[None, :] - left_padding[:, None])[:, None, :]
+            forced = (kpos >= 0) & (kpos < self.index_init_tokens)
+            if self.index_local_tokens > 0:
+                q_pos = row_pos[:, :, None]
+                forced = forced | (
+                    (kpos <= q_pos) & (kpos > q_pos - self.index_local_tokens)
+                )
+            forced = mx.broadcast_to(forced, (b, s, seqlen))
+            scores = mx.where(
+                forced[:, None], mx.array(float("inf"), scores.dtype), scores
+            )
+        elif self.index_init_tokens > 0 or self.index_local_tokens > 0:
             col = mx.arange(seqlen)
             forced = col[None, :] < self.index_init_tokens
             if self.index_local_tokens > 0:

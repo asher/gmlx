@@ -23,6 +23,7 @@ import mlx.core as mx
 import mlx.nn as nn
 
 from gmlx.gen.generation import encode_prompt
+from gmlx.stream.table_hold import pass_submitted
 
 from . import letters
 
@@ -345,6 +346,9 @@ class LetterReader:
         """Run ``x`` into ``cache`` without reading scores."""
         (self._hidden if self.path == "rows" else self._full)(x, cache)
         mx.eval([c.state for c in cache])
+        # Its reads of a held table have run: the prefix store's room
+        # making may drop the table.
+        pass_submitted()
 
     def _scores(self, x, cache, last: list[int]) -> mx.array:
         """``(rows, 52)`` float32 letter scores at position ``last[r]``."""

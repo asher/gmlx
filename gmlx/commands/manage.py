@@ -1936,8 +1936,8 @@ def _run_plan(plan, a, dest: Destination, box) -> int:
         print(pc.plan_command(plan, box))
     listing_cache: dict = {}
 
-    def listing(repo):
-        files = _repo_files(repo, "main", listing_cache)
+    def listing(repo, revision="main"):
+        files = _repo_files(repo, revision, listing_cache)
         return None if files is None else {p: size for p, (size, _sha) in files.items()}
 
     try:
@@ -2071,7 +2071,7 @@ def _pick_row(m, dp, box, dest: Destination, free: int):
         toggles.append(pick.Toggle(
             id="drafter", label="faster replies", size_label=pc.human_gb(d.bytes),
             on=bool(base and base.drafter), hide_when_streaming=True,
-            on_disk=done[f"hf:{d.repo}/{d.file}"]))
+            on_disk=done[pc.drafter_ref(d)]))
     _on, remaining, _per = pc.local_state(dp, dest.base_dir, dest.nest)
     return pick.Row(
         id=m.name, title=m.title, params=m.params, tags=tuple(pc.tags(m)),

@@ -47,7 +47,11 @@ def _strings_and_code(text: str):
             i += 1
             out = []
             while text[i] != '"':
-                if text[i] == "\\":
+                if text[i] == "\\" and text[i + 1] in "uU":
+                    width = 4 if text[i + 1] == "u" else 8
+                    out.append(chr(int(text[i + 2:i + 2 + width], 16)))
+                    i += 2 + width
+                elif text[i] == "\\":
                     out.append(_ESCAPES[text[i + 1]])
                     i += 2
                 else:

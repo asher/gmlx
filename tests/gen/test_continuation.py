@@ -104,6 +104,7 @@ _HANDLERS = {
     "smollm2_template.jinja": "autoparser",
     "hy4_flash_template.jinja": "autoparser",
     "inkling2_template.jinja": "inkling",
+    "qwen4_template.jinja": "qwen3-coder",
 }
 
 
@@ -184,6 +185,19 @@ def test_qwen3_coder_recipe(mode, template, tail):
     got = cont.continued_prompt(_c("qwen3-coder", mode), template,
                                 _render("H", "<gen>"))
     assert got == "H" + tail
+
+
+@pytest.mark.parametrize("mode,tail", [
+    ("content", "<|im_start|>assistant\n<think>I'm thinking</think>Hello, "),
+    ("reasoning_content", "<|im_start|>assistant\n<think>I'm thinking"),
+])
+def test_qwen4_continues_in_its_compact_think_block(mode, tail):
+    """llama.cpp's Qwen4 cases in tests/test-chat.cpp: no separators."""
+    template = (_FIXTURES / "qwen4_template.jinja").read_text()
+    c = cont.Continuation(mode, "Hello, ", "I'm thinking", "qwen3-coder")
+    assert cont.compact_think(template)
+    assert not cont.compact_think((_FIXTURES / "qwen35_template.jinja").read_text())
+    assert cont.continued_prompt(c, template, _render("H", "<gen>")) == "H" + tail
 
 
 @pytest.mark.parametrize("base,mode,tail", [

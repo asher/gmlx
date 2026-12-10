@@ -582,6 +582,151 @@ def depth_mix(blocks, cur: mx.array, query: mx.array, eps: float, ops,
     return _mix_fn(ops, float(eps), len(blocks), dtype)(*blocks, cur, query)
 
 
+# Depth mix then a weighted RMS norm of each query's row, in one dispatch:
+# the mix kernel's passes, then the norm kernel's reduction over the rounded
+# mix rows. Both kernels map element d to thread d % 256 and sum in the same
+# order, so the result has the bits of depth_mix followed by rms_norm.
+_MIX_NORM_TAIL = """
+        threadgroup float nsums[NQ][32];
+        threadgroup float ninv[NQ];
+        float held[NQ][(D + 255) / 256];
+        float nacc[NQ];
+        for (int j = 0; j < NQ; j++) {
+            nacc[j] = 0.0f;
+        }
+        {
+            int k = 0;
+            for (uint d = tid; d < D; d += threads_per_threadgroup.x, k++) {
+                float cv = static_cast<float>(c[d]) * inv;
+                for (int j = 0; j < NQ; j++) {
+                    float v = p[j][NB] * cv;
+                    for (int b = 0; b < NB; b++) {
+                        v += p[j][b] * s[b][d];
+                    }
+                    float o = static_cast<float>(static_cast<O>(v));
+                    held[j][k] = o;
+                    nacc[j] += o * o;
+                }
+            }
+        }
+        for (int j = 0; j < NQ; j++) {
+            float acc = simd_sum(nacc[j]);
+            if (sg == 0) {
+                nsums[j][lane] = 0.0f;
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            if (lane == 0) {
+                nsums[j][sg] = acc;
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            if (sg == 0) {
+                acc = simd_sum(lane < n_sg ? nsums[j][lane] : 0.0f);
+                if (lane == 0) {
+                    ninv[j] = metal::precise::rsqrt(acc / float(D) + neps[0]);
+                }
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        {
+            int k = 0;
+            for (uint d = tid; d < D; d += threads_per_threadgroup.x, k++) {
+                for (int j = 0; j < NQ; j++) {
+                    float v = held[j][k] * ninv[j];
+                    v = static_cast<float>(NW[j][d]) * v;
+                    out[(j * ROWS + row) * D + d] = static_cast<O>(v);
+                }
+            }
+        }
+"""
+
+
+@functools.lru_cache(maxsize=None)
+def _mix_norm_kernel_for(n_blocks: int, nq: int):
+    names = [f"b{i}" for i in range(n_blocks)]
+    wn = [f"w{j}" for j in range(nq)]
+    if n_blocks:
+        states = ("const device float* s[NB] = {"
+                  + ", ".join(f"{n} + row * D" for n in names) + "};")
+    else:
+        states = "const device float* const* s = nullptr;"
+    head = _MIX[:_MIX.index("        // Query-major output")]
+    src = (head.replace("STATES", states)
+           + "        const device float* NW[NQ] = {" + ", ".join(wn) + "};\n"
+           + _MIX_NORM_TAIL)
+    return mx.fast.metal_kernel(
+        name=f"inkling2_mix_norm_{n_blocks}_{nq}",
+        input_names=[*names, "cur", "query", "eps", *wn, "neps"],
+        output_names=["out"],
+        source=src,
+        ensure_row_contiguous=True,
+    )
+
+
+def mix_norm_eligible(blocks, cur: mx.array, query: mx.array,
+                      weights) -> bool:
+    D = cur.shape[-1]
+    return (mix_eligible(blocks, cur, query) and D >= NORM_THREADS
+            and MIX_THREADS == NORM_THREADS
+            and len(weights) == query.shape[0]
+            and all(w is not None and w.shape == (D,)
+                    and w.dtype == mx.float32 for w in weights))
+
+
+def _mix_norm_kernel(blocks, cur, query, weights, eps, neps, dtype):
+    B, L, D = cur.shape
+    nq = query.shape[0]
+    return _mix_norm_kernel_for(len(blocks), nq)(
+        inputs=[*blocks, cur, query.astype(mx.float32), _scalar(float(eps)),
+                *weights, _scalar(float(neps))],
+        template=[("T", cur.dtype), ("O", dtype), ("D", D),
+                  ("NB", len(blocks)), ("NQ", nq)],
+        grid=(B * L * MIX_THREADS, 1, 1),
+        threadgroup=(MIX_THREADS, 1, 1),
+        output_shapes=[(nq, B, L, D)],
+        output_dtypes=[dtype],
+    )[0]
+
+
+@functools.lru_cache(maxsize=None)
+def _mix_norm_fn(ops, eps: float, neps: float, n_blocks: int, nq: int,
+                 dtype):
+    @_Kernel
+    def run(*args):
+        blocks, rest = args[:n_blocks], args[n_blocks:]
+        cur, query, weights = rest[0], rest[1], rest[2:]
+        return _mix_norm_kernel(blocks, cur, query, weights, eps, neps, dtype)
+
+    @run.vjp
+    def run_vjp(primals, cotangent, _output):
+        def f(*args):
+            blocks, rest = args[:n_blocks], args[n_blocks:]
+            cur, query, weights = rest[0], rest[1], rest[2:]
+            mixed = ops(tuple(blocks), cur, query).transpose(
+                2, 0, 1, 3).astype(dtype)
+            return mx.stack([
+                mx.fast.rms_norm(mixed[j].astype(mx.float32), weights[j],
+                                 neps).astype(dtype) for j in range(nq)])
+
+        _, grads = mx.vjp(f, list(primals), [cotangent])
+        return tuple(grads)
+
+    return run
+
+
+def mix_norm(blocks, cur: mx.array, query: mx.array, weights, eps: float,
+             neps: float, dtype, ops=None) -> list:
+    """``depth_mix`` of ``query``'s rows in ``dtype``, each then RMS-normed
+    with its float32 weight (``rms_norm(x, w, neps, dtype)``), in one
+    dispatch with the bits of the two kernels. One [B, L, D] per query.
+    ``ops`` is the mix's ops path for the gradient (``model._depth_mix``)."""
+    if ops is None:
+        from gmlx.models.inkling2.model import _depth_mix as ops
+    run = _mix_norm_fn(ops, float(eps), float(neps), len(blocks),
+                       query.shape[0], dtype)
+    slab: mx.array = run(*blocks, cur, query, *weights)  # pyright: ignore[reportAssignmentType, reportCallIssue]
+    return [r.squeeze(0) for r in mx.split(slab, slab.shape[0], axis=0)]
+
+
 # Loop controller: kernel one runs one threadgroup per rank row r and
 # returns h = down [rms(cur); rms(msg)] for every input row; kernel two
 # runs one thread per output element and blends.

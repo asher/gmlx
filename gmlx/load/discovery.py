@@ -35,8 +35,9 @@ from gmlx import DOCS_URL
 from gmlx.textfmt import plural_s
 import gmlx.gen.profiles as _family_profiles
 from gmlx.config import DiscoverSpec, ModelCfg
-from .config_synth import supported_arches
+from .config_synth import GGUF_ARCH_TO_MODEL_TYPE, supported_arches
 from .gguf_meta import read_int, read_string
+from .preflight import find_split_shards
 from .preflight import is_first_shard as _is_first_shard
 from .preflight import shard_names as _shard_names
 from .preflight import strip_shard_suffix as _strip_shard_suffix
@@ -46,7 +47,7 @@ from . import arch_table as _arch_table
 # hidden size it carries as a "backbone" field). The set is the fast path; the
 # backbone-field probe in `_looks_like_drafter` catches future naming.
 _DRAFTER_ARCHES = frozenset({"gemma4_assistant", "gemma4-assistant", "gemma4_mtp",
-                             "deepseek4-dspark",
+                             "deepseek4-dspark", "hy_v4_dfly2",
                              "dflash"})  # llama.cpp's arch name for DSpark
 _BACKBONE_FIELDS = ("backbone_embedding_length", "embedding_length_out",
                     "n_embd_backbone")
@@ -323,6 +324,37 @@ def _probe_mtp_only(path: str, kv) -> bool:
         return False
     return (any(".nextn." in n for n in names)
             and not any(n.startswith("blk.0.") for n in names))
+
+
+def carries_nextn_block(path: str) -> bool:
+    """Whether the model file at ``path`` (every shard of a split set)
+    carries ``nextn.*`` tensors. The header key alone can outlive them: a
+    quant may strip the head. Tensor tables only."""
+    from .headerscan import scan_gguf
+
+    try:
+        shards = find_split_shards(path)
+    except Exception:
+        return False
+    for shard in reversed(shards):  # the head is in the last blocks
+        try:
+            tensors = scan_gguf(shard, include_tensors=True).tensors
+        except Exception:
+            return False
+        if any(".nextn." in t.name for t in tensors):
+            return True
+    return False
+
+
+def _head_beats_drafter(dr: ClassifiedGguf, c: ClassifiedGguf) -> bool:
+    """A target whose own file carries its MTP head drafts with it: a
+    companion beside it does not pair (:data:`arch_table.IN_FILE_HEAD_MODEL_TYPES`),
+    except a DFlash 2 drafter, which pairs over any incumbent."""
+    if not c.mtp or dr.drafter_kind == "dflash2":
+        return False
+    model_type = GGUF_ARCH_TO_MODEL_TYPE.get(c.arch or "")
+    return (model_type in _arch_table.IN_FILE_HEAD_MODEL_TYPES
+            and carries_nextn_block(c.path))
 
 
 def _probe_dflash_container(path: str, kv) -> str | None:
@@ -1496,14 +1528,42 @@ def _layer_codec_bytes(scan) -> int:
     return total
 
 
+def _dfly2_head_bytes(scan) -> int:
+    """The draft-side copy of the target's head a Hy4 DFly2 drafter builds
+    at bind (``mtp_load._patch_draft_head_quantized``), at its codec. Priced
+    as for a float target head, which the Hy4 files ship; a quantized head
+    builds none."""
+    import json
+
+    from gmlx.spec.mtp_load import _DFLY2_DRAFT_HEAD, draft_head_codec
+
+    codec = draft_head_codec(_DFLY2_DRAFT_HEAD)
+    hidden = read_int(scan.kv, "hy_v4_dfly2.embedding_length") or 0
+    try:
+        cfg = json.loads(read_string(scan.kv, "hy_v4_dfly2.hf_config") or "{}")
+    except ValueError:
+        cfg = {}
+    vocab = int(cfg.get("vocab_size")
+                or (cfg.get("text_config") or {}).get("vocab_size") or 0)
+    if codec is None or not hidden or not vocab:
+        return 0
+    from mlx_kquant.codec_geometry import CODEC_GEOMETRY
+
+    _, _, block_bytes, block_n = CODEC_GEOMETRY[codec]
+    return vocab * hidden // block_n * block_bytes
+
+
 def drafter_derived_bytes(scan) -> int:
     """Bytes a drafter builds beyond its file: the Inkling 2 DSpark
     drafter derives its folded head and a draft copy of the target's head
     (``gmlx.models.inkling2.dspark.derived_bytes``); in llama.cpp's
     mainline layout the file carries the folded head (``markov_w2``,
     [rank, unpadded vocab]). A DFlash 2 drafter under the codec lever
-    builds its re-encoded linears (``_layer_codec_bytes``). 0 for every
+    builds its re-encoded linears (``_layer_codec_bytes``), and a Hy4
+    DFly2 drafter its head copy (``_dfly2_head_bytes``). 0 for every
     other drafter."""
+    if read_string(scan.kv, "general.architecture") == "hy_v4_dfly2":
+        return _dfly2_head_bytes(scan)
     codec = _layer_codec_bytes(scan)
     if codec:
         return codec
@@ -1521,6 +1581,14 @@ def drafter_derived_bytes(scan) -> int:
     return derived_bytes(hidden,
                          read_int(scan.kv, "dflash.dspark.markov_rank") or 0,
                          read_int(scan.kv, "dflash.vocab_size") or 0)
+
+
+def drafter_holds_experts(path: str) -> bool:
+    """Whether the drafter at ``path`` keeps a MoE target's experts in
+    memory past the stream budget when the pair fits the free RAM
+    (``arch_table.HELD_EXPERT_DRAFTER_ARCHES``). Header peek only."""
+    meta = header_meta(path) if path else None
+    return bool(meta) and meta.get("arch") in _arch_table.HELD_EXPERT_DRAFTER_ARCHES
 
 
 def drafter_resident_bytes(path: str) -> int:
@@ -1571,7 +1639,8 @@ def speculative_drafter_bytes(path: str, draft_gguf: str | None = None) -> int:
     return mtp_block_bytes(path)
 
 
-def _over_budget(c: ClassifiedGguf) -> tuple[int, int] | None:
+def _over_budget(c: ClassifiedGguf, env: dict | None = None
+                 ) -> tuple[int, int] | None:
     """``(resident bytes, budget)`` when the model is over the stream
     budget, else None. The resident bytes are the text bytes less the
     lookup tables a load serves from the file (``deferred_table_bytes``):
@@ -1579,7 +1648,8 @@ def _over_budget(c: ClassifiedGguf) -> tuple[int, int] | None:
     it loads with its experts resident, and on an arch that reads them
     ahead of its layers, a table no array holds. The file size bounds the
     text bytes, so only a file over the budget pays for the tensor-table
-    scan."""
+    scan. ``env`` is a configured model's tables key
+    (``config.table_env``), else the shell's value decides."""
     total, budget = _gguf_set_bytes(c.path), _stream_budget_bytes()
     if not total or not budget or total <= budget:
         return None
@@ -1587,18 +1657,19 @@ def _over_budget(c: ClassifiedGguf) -> tuple[int, int] | None:
     if text is not None:
         from gmlx.serve.capacity import deferred_table_bytes
 
-        total = text - deferred_table_bytes(c.path, budget=budget)
+        total = text - deferred_table_bytes(c.path, budget=budget, env=env)
     return (total, budget) if total > budget else None
 
 
-def _fit_in_memory(mc: ModelCfg, c: ClassifiedGguf) -> None:
+def _fit_in_memory(mc: ModelCfg, c: ClassifiedGguf,
+                   env: dict | None = None) -> None:
     """Wire the over-RAM placement for a model whose weights can't sit resident:
     a MoE gets ``stream: experts`` (and loses ``speculative``, since a
     speculative head needs a fully-resident base); a dense over-RAM model just
     gets a stderr hint (whole-model CPU streaming is a big enough behavior
     change to leave opt-in). The lines say "faster replies" for speculative
     decoding, as every line a catalog pull prints does."""
-    over = _over_budget(c)
+    over = _over_budget(c, env)
     if over is None:
         return
     total, budget = over
@@ -1628,16 +1699,17 @@ COMPANION_MARK_NOTE = "added by sync-models"
 PULL_ALIAS_NOTE = "set by gmlx pull"
 
 
-def rescan_entry(path: str) -> dict | None:
+def rescan_entry(path: str, env: dict | None = None) -> dict | None:
     """The ``stream`` and ``speculative`` values a fresh scan gives the
     model at ``path`` (as :func:`_emit_dir` does with the default spec),
-    or None when the file is not a readable chat model."""
+    or None when the file is not a readable chat model. ``env`` is the
+    entry's tables key (``config.table_env``)."""
     c = classify_gguf(path)
     if c is None or c.kind != "model" or not c.loadable:
         return None
     mc = ModelCfg(id="", path=c.path,
                   speculative=bool(c.mtp) and _arch_table.mtp_wired(c.arch))
-    _fit_in_memory(mc, c)
+    _fit_in_memory(mc, c, env)
     return {"stream": mc.stream, "speculative": mc.speculative}
 
 
@@ -2208,7 +2280,8 @@ def _drafter_fits(dr: ClassifiedGguf, mc, c: ClassifiedGguf) -> bool:
             and not getattr(c, "decision", False)
             and _arch_table.drafter_serves(dr.arch, c.arch) is not False
             and _arch_table.container_serves(dr.container, c.arch)
-            and not (dr.n_embd and c.n_embd and dr.n_embd != c.n_embd))
+            and not (dr.n_embd and c.n_embd and dr.n_embd != c.n_embd)
+            and not _head_beats_drafter(dr, c))
 
 
 def _load_companion(mc, c: ClassifiedGguf) -> ClassifiedGguf | None:

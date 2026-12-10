@@ -59,14 +59,13 @@ LM_SAME = {
                   "filter", "finalize", "from_state", "is_trimmable", "merge",
                   "meta_state", "meta_state.setter", "nbytes", "prepare",
                   "size", "state", "state.setter", "trim"},
-    "BatchKVCache": {"empty", "extend", "extract", "is_trimmable",
-                     "make_mask", "nbytes", "prepare", "size", "trim",
-                     "update_and_fetch"},
-    "BatchRotatingKVCache": {"_temporal_order", "_trim", "_update_concat",
-                             "_update_in_place", "empty", "extend", "extract",
-                             "finalize", "is_trimmable", "meta_state",
-                             "meta_state.setter", "nbytes", "prepare", "size",
-                             "state", "state.setter", "to_quantized", "trim"},
+    "BatchKVCache": {"empty", "extend", "extract", "is_trimmable", "nbytes",
+                     "size", "trim", "update_and_fetch"},
+    "BatchRotatingKVCache": {"_temporal_order", "_trim", "_update_in_place",
+                             "empty", "extend", "extract", "finalize",
+                             "is_trimmable", "meta_state",
+                             "meta_state.setter", "nbytes", "size", "state",
+                             "state.setter", "to_quantized", "trim"},
 }
 # Methods each class overrides with a body that differs from mlx-lm, or
 # that mlx-lm lacks; the _BaseCache entry does not apply to them.
@@ -78,10 +77,10 @@ LM_OWN = {
                     "nbytes", "left_padding", "lengths"},
     "ChunkedKVCache": {"maybe_trim_front"},
     "BatchKVCache": {"filter", "finalize", "merge", "state", "state.setter",
-                     "batch_size", "is_single_row"},
+                     "batch_size", "is_single_row", "make_mask", "prepare"},
     "BatchRotatingKVCache": {"filter", "make_mask", "merge",
                              "update_and_fetch", "batch_size",
-                             "is_single_row"},
+                             "is_single_row", "_update_concat", "prepare"},
 }
 # Record names that call more than one method.
 LM_CALLS = {"from_state": {"from_state", "state.setter", "meta_state.setter"},
@@ -115,7 +114,14 @@ OWNED_FIXES = {
             "021 view", "022 after trim", "029 state", "032 extract 0",
             "033 extract 1", "034 filter", "035 extend", "039 deepcopy")}
     # from_state seeds _lengths, which the stock restore leaves unset.
-    | {"BatchRotatingKVCache/031 from_state"},
+    | {"BatchRotatingKVCache/031 from_state"}
+    # A decode step over unpadded rows takes no mask.
+    | {"BatchRotatingKVCache/014 make_mask (1,) "
+       "[('return_array', False), ('window_size', None)]"},
+    # A decode mask reads the rows' host padding bound, which the cache
+    # keeps as an attribute.
+    "BatchKVCache": {f"BatchKVCache/{k}" for k in (
+        "021 view", "034 filter", "035 extend", "039 deepcopy")},
     "CacheList": {"CacheList/009 nbytes", "CacheList/013 deepcopy"}
     | {"CacheList/024 batch from_state"},
     # The profile of a cache that grows on the capacity grid carries it.
@@ -133,9 +139,23 @@ OWNED_FIXES = {
 }
 
 
+def _child_env() -> dict:
+    """The environment of the driver's child: the parent's, with the tree
+    of the gmlx under test first on its path. The child's path starts at
+    the driver's folder, so without it an installed gmlx from another
+    tree would answer for the owned run."""
+    import gmlx
+
+    root = str(Path(gmlx.__file__).resolve().parents[1])
+    env = dict(os.environ)
+    env["PYTHONPATH"] = os.pathsep.join(
+        [root] + [p for p in env.get("PYTHONPATH", "").split(os.pathsep) if p])
+    return env
+
+
 def _child(mode: str) -> dict:
     r = subprocess.run([sys.executable, str(DRIVER), mode], capture_output=True,
-                       text=True, env=dict(os.environ), timeout=600)
+                       text=True, env=_child_env(), timeout=600)
     assert r.returncode == 0, r.stderr[-4000:]
     return json.loads(r.stdout)
 
@@ -166,6 +186,23 @@ def _lm_same(cls: str, method: str) -> bool:
     same, own = LM_SAME[cls], LM_OWN.get(cls, set())
     return all(m in same or (m in LM_SAME["_BaseCache"] and m not in own)
                for m in LM_CALLS.get(method, {method}))
+
+
+def test_the_child_imports_the_gmlx_under_test(tmp_path, monkeypatch):
+    # Another gmlx first on PYTHONPATH, as an editable install of another
+    # checkout is: the driver's child still imports this tree's.
+    import gmlx
+
+    other = tmp_path / "other" / "gmlx"
+    other.mkdir(parents=True)
+    (other / "__init__.py").write_text("")
+    monkeypatch.setenv("PYTHONPATH", str(other.parent))
+    r = subprocess.run(
+        [sys.executable, "-c", "import gmlx; print(gmlx.__file__)"],
+        capture_output=True, text=True, env=_child_env(), cwd=DRIVER.parent,
+        timeout=120)
+    assert r.returncode == 0, r.stderr[-2000:]
+    assert Path(r.stdout.strip()).resolve() == Path(gmlx.__file__).resolve()
 
 
 def test_children_load_one_package_each(runs):

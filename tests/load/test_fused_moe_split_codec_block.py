@@ -148,7 +148,10 @@ def test_widths_two_and_three_fuse_the_router_alone(t, monkeypatch):
     x = _x(t)
     want = stock.__call__(block, x)
     glu = _calls(monkeypatch, "moe_glu_gather_shexp_kq")
-    router = _calls(monkeypatch, "moe_router_topk")
+    # The qwen4 block's router computes its logits inside the op on a kq
+    # that has it.
+    router = _calls(monkeypatch, "moe_router_matmul_topk" if hasattr(
+        kq, "moe_router_matmul_topk") else "moe_router_topk")
     got = block(x)
     mx.eval(got, want)
     assert glu == [] and len(router) == 1

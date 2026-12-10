@@ -750,9 +750,10 @@ def _mtp_hard_incompatible(args) -> str | None:
 
 
 def _has_native_mtp_head(gguf_path: str) -> bool:
-    """Header-only peek (cheap on multi-GB files): does this GGUF carry a native MTP
-    head ('nextn' layers)? Rides discovery's stat-validated header cache, so this
-    and the family-defaults probe share one read; the verdict matches
+    """Header peek (cheap on multi-GB files; Qwen4 files also read the
+    tensor tables): does this GGUF carry a native MTP head ('nextn'
+    layers)? Rides discovery's stat-validated header cache, so this and the
+    family-defaults probe share one read; the verdict matches
     serve/discovery exactly."""
     try:
         from gmlx.load.discovery import header_meta
@@ -760,7 +761,18 @@ def _has_native_mtp_head(gguf_path: str) -> bool:
         meta = header_meta(gguf_path)
     except Exception:
         return False
-    return bool(meta and meta.get("kind") == "model" and meta.get("mtp"))
+    if not (meta and meta.get("kind") == "model" and meta.get("mtp")):
+        return False
+    # A Qwen4 quant may strip the head and keep the header key; the loader
+    # then takes a companion, so the tensors decide here too.
+    import gmlx.load.arch_table as arch_table
+    from gmlx.load.config_synth import GGUF_ARCH_TO_MODEL_TYPE
+    from gmlx.load.discovery import carries_nextn_block
+
+    model_type = GGUF_ARCH_TO_MODEL_TYPE.get(meta.get("arch") or "")
+    if model_type in arch_table.IN_FILE_HEAD_MODEL_TYPES:
+        return carries_nextn_block(gguf_path)
+    return True
 
 
 def resolve_speculative(args, gguf_path: str) -> tuple[bool, str]:
@@ -2404,7 +2416,33 @@ def _apply_resolved_to_args(args, rm, explicit: set) -> list[str]:
                 and hasattr(args, dest)):
             setattr(args, dest, getattr(rm, dest))
             applied.append(label)
+    # No flag: the load sets it over GMLX_STREAM_PLE (_apply_tables_key).
+    if getattr(rm, "tables", None) is not None:
+        args.tables = rm.tables
+        applied.append("tables")
     return applied
+
+
+# GMLX_STREAM_PLE as the shell set it, read at the first load whose
+# config entry sets ``tables``.
+_PLE_SHELL: list = []
+
+
+def _apply_tables_key(args) -> None:
+    """Set the config entry's ``tables`` key (``args.tables``) for this
+    load as GMLX_STREAM_PLE, which every table decision reads, as a serve
+    build's env window sets it: the key wins over the shell's variable.
+    A later load with no key gets the shell's value back."""
+    tables = getattr(args, "tables", None)
+    if tables is None and not _PLE_SHELL:
+        return
+    if not _PLE_SHELL:
+        _PLE_SHELL.append(os.environ.get("GMLX_STREAM_PLE"))
+    value = tables if tables is not None else _PLE_SHELL[0]
+    if value is None:
+        os.environ.pop("GMLX_STREAM_PLE", None)
+    else:
+        os.environ["GMLX_STREAM_PLE"] = value
 
 
 def split_path_intent(args) -> None:
@@ -2637,18 +2675,25 @@ def _decide_table_cap(args) -> None:
     the wired cap (``capacity.decide_cap``). Before the first fit: the
     check before the load (``preload_wire_check``) and the run preflight
     read the decision. `run --report-only` builds no model and installs
-    nothing."""
+    nothing. First it sets the config entry's ``tables`` key for the
+    load (``_apply_tables_key``)."""
+    _apply_tables_key(args)
     if getattr(args, "report_only", False):
         return
     from gmlx.serve.capacity import decide_cap
     from gmlx.stream.table_stream import table_install_follows
 
     path = getattr(args, "gguf", None)
-    stream = ("cpu" if getattr(args, "stream_cpu", False)
-              else "experts" if getattr(args, "stream_experts", False)
-              else None)
     table_install_follows(path)
-    decide_cap([(path, stream)])
+    decide_cap([(path, stream_placement(args))])
+
+
+def stream_placement(args) -> str | None:
+    """The stream placement the flags of ``args`` ask for: ``"cpu"``,
+    ``"experts"`` or None."""
+    return ("cpu" if getattr(args, "stream_cpu", False)
+            else "experts" if getattr(args, "stream_experts", False)
+            else None)
 
 
 def _lift_live_cb_caps() -> None:
@@ -2973,6 +3018,23 @@ def _drafter_bytes(args, path: str) -> int:
     return speculative_drafter_bytes(path, draft)
 
 
+def _drafter_holds_experts(args, path: str) -> bool:
+    """Whether the drafter file a run loads beside the model keeps its
+    experts in memory past the stream budget
+    (``discovery.drafter_holds_experts``). False for the model's own head."""
+    draft = None if getattr(args, "native_mtp", False) else getattr(
+        args, "draft_gguf", None)
+    if not draft and (getattr(args, "native_mtp", False)
+                      or _has_native_mtp_head(path)):
+        return False
+    draft = draft or _companion_drafter(path)
+    if not draft:
+        return False
+    from gmlx.load.discovery import drafter_holds_experts
+
+    return drafter_holds_experts(os.path.expanduser(draft))
+
+
 def _mtp_auto(args) -> bool:
     """Whether a drafter that loads (``_mtp_loads``) comes from the auto
     path: no --speculative, --draft-gguf or --native-mtp asked for it. A
@@ -3010,16 +3072,21 @@ def preload_wire_check(args, *, depth: int | None,
     memory. An auto drafter that tips it over is dropped
     (``check_wire_beside_drafter``), and the set is judged alone at
     ``depth_without_mtp`` (``depth`` unless given): the experts stay in
-    memory with auto MTP off, or they stream. A set short of the memory
+    memory with auto MTP off, or they stream. A DFly2 drafter keeps the
+    experts in memory past the stream budget when the pair fits the free
+    RAM (``_drafter_holds_experts``). A set short of the memory
     not wired is judged again once that memory stops rising
     (``budget.settled_wire_check``). A set that stays in memory wires in
-    chunks at its install (``table_stream.guard_resident_wire``).
-    A dense model, a streamed placement and GMLX_OVERCOMMIT=1 load as
+    chunks at its install (``table_stream.guard_resident_wire``), and may
+    hold its tables as their bytes (``table_stream.allow_table_hold``):
+    a per-layer table only when the page cache holds it
+    (``capacity.table_pages_cached``). A dense model, a streamed placement and GMLX_OVERCOMMIT=1 load as
     asked. Every load prices its install's own check at the depth of the
     load it makes, and names the tables it reads from the file
     (``say_tables_offloaded``)."""
     from gmlx.stream import budget as bmod
-    from gmlx.stream.table_stream import (guard_resident_wire,
+    from gmlx.stream.table_stream import (allow_table_hold,
+                                          guard_resident_wire,
                                           stream_tables_for_memory)
 
     if depth_without_mtp is _Same.DEPTH:
@@ -3029,6 +3096,7 @@ def preload_wire_check(args, *, depth: int | None,
     if path:
         stream_tables_for_memory(path, False)
         guard_resident_wire(path, False)
+        allow_table_hold(path, False)
     if getattr(args, "stream_cpu", False):
         return
     if getattr(args, "stream_experts", False):
@@ -3043,7 +3111,10 @@ def preload_wire_check(args, *, depth: int | None,
         return
     from gmlx.device import stream_budget_bytes
     from gmlx.load.discovery import text_tensor_bytes
-    from gmlx.serve.capacity import deferred_table_bytes, streamed_table_bytes
+    from gmlx.serve.capacity import (deferred_table_bytes,
+                                     gathered_hold_bytes,
+                                     streamed_table_bytes,
+                                     table_pages_cached)
     from gmlx.stream.table_stream import stream_ple_env
 
     text = text_tensor_bytes(path)
@@ -3071,11 +3142,17 @@ def preload_wire_check(args, *, depth: int | None,
     alone = (room if depth_without_mtp == depth and not drafter
              else bmod.kv_room_bytes(path, step=plain, depth=depth_without_mtp,
                                      resident=True))
+    hold = bool(drafter) and _drafter_holds_experts(args, path)
+    # A per-layer table held by the arch's rule is held only on a set
+    # that fits whole, and only from the page cache: from the disk, the
+    # load reads it from the file, and its read-ahead fills the cache.
+    gathered = gathered_hold_bytes(path) if tables else 0
     check = bmod.settled_wire_check(lambda: bmod.check_wire_with_tables(
         text - deferred + extra, tables, drafter,
         auto=auto, room_bytes=room.bytes, alone_room_bytes=alone.bytes,
         kept_streamed=_run_mode(args) == "vlm_mtp",
-        budget=stream_budget_bytes()))
+        budget=stream_budget_bytes(), hold=hold,
+        held_tables=bool(gathered)))
     from gmlx.load import loadlog
 
     if check.mtp_off:
@@ -3088,7 +3165,12 @@ def preload_wire_check(args, *, depth: int | None,
         stream_tables_for_memory(path)
     if check.fits:
         guard_resident_wire(path, room=room)
-        say_tables_offloaded(path, deferred + check.table_bytes)
+        # Judged with the tables the load holds as their bytes.
+        cold = (bool(gathered) and not check.table_bytes
+                and not table_pages_cached(path))
+        allow_table_hold(path, not check.table_bytes and not cold)
+        say_tables_offloaded(path, deferred + check.table_bytes
+                             + (gathered if cold else 0))
         if check.mtp_off:
             loadlog.warn(f"[mtp] {check.mtp_off_line()}")
             args.no_speculative = True
@@ -3288,7 +3370,8 @@ def _main(argv: list[str] | None, prog: str | None) -> int:
         from gmlx.serve.memory import apply_local_cache_limit
 
         apply_local_cache_limit((args.gguf, args.mmproj, args.draft_gguf),
-                                verbose=args.verbose)
+                                verbose=args.verbose,
+                                stream=stream_placement(args))
         # A loaded VLM serves text-only requests in place: route a text-only
         # request through the MTP path when a drafter is available
         # (--draft-gguf companion, a native head, or an autodetected

@@ -13,6 +13,7 @@ from types import SimpleNamespace
 import mlx.core as mx
 import pytest
 from gmlx._vendor.mlx_vlm.models.cache import BatchKVCache
+from mlx.utils import tree_flatten
 
 from gmlx.models.gemma4.language import LanguageModel as Gemma4LanguageModel
 
@@ -138,7 +139,8 @@ def test_an_mtp_chunk_books_what_it_held_before_its_clear(ar, monkeypatch):
         apc_coordinator=_Coordinator(), suffix_lens=[8],
         draft_model=object(), draft_kind="mtp")
     assert batch.prompt_step() > 0
-    # By default the clear waits for the next submit; it books first.
+    # The clear runs at the chunk's end or at the next submit; it books
+    # first either way.
     from gmlx.gen import deferred_clear
 
     deferred_clear.run()
@@ -190,6 +192,8 @@ def test_an_async_checkpoint_store_runs_before_the_chunk_wait(
     import gmlx.spec.mtp_prefill as mtp_prefill
 
     monkeypatch.setattr(mtp_prefill, "_CKPT_ASYNC", on)
+    # Off, the chunk waits as one that ends at a checkpoint does.
+    monkeypatch.setattr(mtp_prefill, "_QUIET_CHUNKS", False)
     order = []
 
     @contextmanager
@@ -218,6 +222,123 @@ def test_an_async_checkpoint_store_runs_before_the_chunk_wait(
     assert order[at:at + len(want)] == want
     if on:
         assert "eval" not in order[at + len(want):]
+
+
+@pytest.mark.parametrize("quiet,checkpoint,want", [
+    (True, None, "submit"), (False, None, "eval"), (True, 2, "eval")])
+def test_a_chunk_nothing_reads_back_goes_without_a_wait(
+        ar, monkeypatch, quiet, checkpoint, want):
+    # A chunk with prompt columns after it, no checkpoint at its end and no
+    # row ending in it is submitted as the stock prompt step submits it, so
+    # the host builds the next chunk while the GPU runs this one. A chunk
+    # that ends at a checkpoint still waits for its forward before the
+    # store, and GMLX_SPEC_QUIET_CHUNKS=0 makes every chunk wait.
+    import gmlx.spec.mtp_prefill as mtp_prefill
+
+    monkeypatch.setattr(mtp_prefill, "_CKPT_ASYNC", False)
+    monkeypatch.setattr(mtp_prefill, "_QUIET_CHUNKS", quiet)
+    monkeypatch.setenv("PREFILL_STEP_SIZE", "4")
+    monkeypatch.setenv("GMLX_PREFILL_MIN_TAIL", "0")
+    order = []
+    real_eval, real_submit = mx.eval, mx.async_eval
+    monkeypatch.setattr(
+        mx, "eval", lambda *a, **k: order.append("eval") or real_eval(*a, **k))
+    monkeypatch.setattr(
+        mx, "async_eval",
+        lambda *a, **k: order.append("submit") or real_submit(*a, **k))
+    rows = [list(range(1, 9))]
+    batch = ar.PromptProcessingBatch(
+        _Model(), [0], rows, [4], _embeds(rows, 8), {},
+        warm_cache=[BatchKVCache(left_padding=[0])],
+        apc_coordinator=_Coordinator(), suffix_lens=[8],
+        draft_model=object(), draft_kind="mtp")
+    batch._next_apc_checkpoint_column = lambda: checkpoint
+    batch._store_apc_exact_checkpoints = lambda: order.append("store")
+    assert batch.prompt_step() == (checkpoint or 4)
+    at = order.index("store")
+    assert order[at - 1] == want
+    if want == "submit":
+        assert "eval" not in order
+
+
+def _clear_batch(ar, monkeypatch, quiet, ckpt_async, rows, **kw):
+    """A batch of ``rows`` whose clears land in the returned list, with the
+    deferred clear on and nothing left waiting."""
+    import gmlx.spec.mtp_prefill as mtp_prefill
+    from gmlx.gen import deferred_clear
+
+    monkeypatch.setattr(mtp_prefill, "_CKPT_ASYNC", ckpt_async)
+    monkeypatch.setattr(mtp_prefill, "_QUIET_CHUNKS", quiet)
+    monkeypatch.setattr(deferred_clear, "_ENABLED", True)
+    monkeypatch.setattr(deferred_clear, "_pending", False)
+    monkeypatch.setenv("GMLX_PREFILL_MIN_TAIL", "0")
+    order = []
+    monkeypatch.setattr(mx, "clear_cache", lambda: order.append("clear"))
+    width = max(len(r) for r in rows)
+    batch = ar.PromptProcessingBatch(
+        _Model(), list(range(len(rows))), rows, [4] * len(rows),
+        _embeds(rows, width), {},
+        warm_cache=[BatchKVCache(left_padding=[0] * len(rows))],
+        apc_coordinator=_Coordinator(), draft_model=object(),
+        draft_kind="mtp", **kw)
+    batch._store_apc_exact_checkpoints = lambda: None
+    return batch, order
+
+
+@pytest.mark.parametrize("quiet,ckpt_async,checkpoint,cleared", [
+    (True, False, None, True), (False, False, None, False),
+    (True, False, 2, False), (False, True, None, True),
+    (True, True, 2, True)])
+def test_a_chunk_the_gpu_still_runs_clears_at_its_end(
+        ar, monkeypatch, quiet, ckpt_async, checkpoint, cleared):
+    # A chunk submitted without a wait clears at its end, under its own
+    # work, as the stock prompt step does. Held for the next chunk's first
+    # submit, the clear runs with the GPU idle where a forward submits
+    # nothing as it is built. A chunk that waited holds its clear. With
+    # the async store a chunk at a checkpoint does not wait.
+    from gmlx.gen import deferred_clear
+
+    monkeypatch.setenv("PREFILL_STEP_SIZE", "4")
+    batch, order = _clear_batch(ar, monkeypatch, quiet, ckpt_async,
+                                [list(range(1, 9))], suffix_lens=[8])
+    batch._next_apc_checkpoint_column = lambda: checkpoint
+    assert batch.prompt_step() == (checkpoint or 4)
+    assert order == (["clear"] if cleared else [])
+    assert deferred_clear.pending() == (not cleared)
+
+
+def test_an_async_store_chunk_that_reads_back_holds_its_clear(
+        ar, monkeypatch):
+    # With the async store, a chunk that ends a row waits for its forward
+    # before it returns, so its clear is held for the next submit.
+    from gmlx.gen import deferred_clear
+
+    monkeypatch.setenv("PREFILL_STEP_SIZE", "16")
+    rows = [[5, 6, 7], [11, 12, 13, 14, 15, 16, 17]]
+    batch, order = _clear_batch(
+        ar, monkeypatch, True, True, rows,
+        right_pad_per_row=[4, 0], suffix_lens=[3, 7])
+    assert batch.prompt_step() == 3
+    assert order == [] and deferred_clear.pending()
+
+
+def test_the_last_chunk_also_holds_a_clear_for_the_store_and_first_round(
+        ar, monkeypatch):
+    # The last chunk clears under its own work too, and still leaves a
+    # clear waiting: the whole-prompt store runs it before its copy, and
+    # the first decode round frees the last chunk's scratch.
+    from gmlx.gen import deferred_clear
+
+    monkeypatch.setenv("PREFILL_STEP_SIZE", "4")
+    batch, order = _clear_batch(ar, monkeypatch, True, False,
+                                [list(range(1, 9))], suffix_lens=[8])
+    assert batch.prompt_step() == 4
+    assert order == ["clear"] and not deferred_clear.pending()
+    assert batch.prompt_step() == 3
+    assert not batch.needs_processing()
+    assert order == ["clear", "clear"] and deferred_clear.pending()
+    deferred_clear.run()
+    assert order == ["clear"] * 3 and not deferred_clear.pending()
 
 
 def test_mrope_position_ids_slice_on_the_sequence_axis(ar, monkeypatch):
@@ -409,6 +530,68 @@ def test_a_checkpoint_one_token_short_keeps_the_last_token_alone(
     _, gen = _run(_one_row(ar, model, list(range(1, 9))))
     assert [c["n"] for c in model.calls] == [7, 1]
     assert gen.first_tokens.tolist() == [8]
+
+
+class _NewestRowDrafter:
+    """A drafter with no prefill_from_target_hidden: it reads the target's
+    cache and the newest hidden row (DFly2, the gemma-4 assistant)."""
+
+
+class _RecordingModel(_HeadModel):
+    def __init__(self):
+        super().__init__()
+        self.hiddens = []
+
+    def __call__(self, *args, **kwargs):
+        out = super().__call__(*args, **kwargs)
+        self.hiddens.append(out.hidden_states[-1])
+        return out
+
+
+@pytest.mark.parametrize("last_in", [False, True])
+def test_a_chunk_ahead_of_the_last_leaves_its_hidden_unevaluated(
+        ar, monkeypatch, last_in):
+    # A drafter that keeps only the newest chunk's hidden never reads an
+    # earlier chunk's: the next chunk replaces it. Such a chunk evaluates
+    # the cache alone, as a plain prefill chunk does, so the forward's
+    # last layer skips the work only the hidden needs. The rounds get the
+    # same first token, hidden, tokens and cache depth as when every
+    # chunk's hidden is computed (GMLX_SPEC_SKIP_UNREAD_HIDDEN=0).
+    import gmlx.spec.mtp_prefill as mtp_prefill
+
+    monkeypatch.setenv("PREFILL_STEP_SIZE", "3")
+    monkeypatch.setenv("GMLX_PREFILL_MIN_TAIL", "0")
+    monkeypatch.setattr(mtp_prefill, "_LAST_IN_CHUNK", last_in)
+    monkeypatch.setattr(mtp_prefill, "_CKPT_ASYNC", False)
+    # The arrays themselves, not their ids: a cache's state is a fresh
+    # slice freed after its evaluation, and a freed id can come back.
+    seen = []
+    real_eval, real_submit = mx.eval, mx.async_eval
+
+    def spy(real):
+        def call(*args, **kwargs):
+            seen.extend(v for _, v in tree_flatten(list(args)))
+            return real(*args, **kwargs)
+        return call
+
+    monkeypatch.setattr(mx, "eval", spy(real_eval))
+    monkeypatch.setattr(mx, "async_eval", spy(real_submit))
+    ids = list(range(1, 9))
+    got = {}
+    for unread in (True, False):
+        monkeypatch.setattr(mtp_prefill, "_SKIP_UNREAD_HIDDEN", not unread)
+        seen.clear()
+        model = _RecordingModel()
+        batch = ar.PromptProcessingBatch(
+            model, [0], [ids], [4], _embeds([ids], 8), {},
+            warm_cache=[BatchKVCache(left_padding=[0])], suffix_lens=[8],
+            draft_model=_NewestRowDrafter(), draft_kind="mtp")
+        _, gen = _run(batch)
+        assert [c["n"] for c in model.calls][:2] == [3, 3]
+        early = [any(h is v for v in seen) for h in model.hiddens[:2]]
+        assert early == [unread, unread]
+        got[unread] = _handed(gen)
+    assert got[False] == got[True]
 
 
 @pytest.mark.parametrize("draft", ["shared_kv", "no_head", "two_rows"])

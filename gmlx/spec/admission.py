@@ -6,6 +6,8 @@ Split out of ``gmlx.spec.engine``.
 from __future__ import annotations
 
 import logging
+import sys
+import time
 
 import mlx.core as mx
 
@@ -22,6 +24,38 @@ _log = logging.getLogger(__name__)
 _CONTINUOUS_BATCH_FLAG = "_kq_gguf_continuous_batch"
 _RELEASED_FLAG = "_kq_gguf_spec_released"
 _RELEASE_PENDING_FLAG = "_kq_gguf_spec_release_pending"
+
+
+def _release_clear() -> None:
+    """The allocator clear at a finished batch's release. With
+    GMLX_SPEC_CLEAR_IN_FLIGHT inside a serve step it waits for the step's
+    end, first of the jobs queued there: the step's responses, a request's
+    final token among them, are queued before it, and the request's close
+    and prompt cache store run after it, as before. A prefill in the same
+    step runs it before it allocates (gmlx.gen.deferred_clear)."""
+    from gmlx.spec import speculative as spec
+
+    queue = spec.step_end_queue() if spec._clear_in_flight() else None
+    if queue is None:
+        mx.clear_cache()
+        deferred_clear.settled()
+    elif deferred_clear.hold_to_step_end():
+        queue.insert(0, _step_end_clear)
+
+
+def _step_end_clear() -> None:
+    from gmlx.spec import speculative as spec
+
+    if deferred_clear.step_end_held() and not spec.step_end_yielded():
+        # mx.clear_cache holds the GIL: the thread that sends the step's
+        # responses takes it first (GMLX_SERVE_FIRST_YIELD_US), unless the
+        # step already yielded for a first token.
+        gen = sys.modules.get("gmlx._vendor.mlx_vlm.server.generation")
+        wait = getattr(gen, "_FIRST_YIELD_S", 0.0)
+        if wait:
+            time.sleep(wait)
+    deferred_clear.run_step_end()
+
 
 def install_continuous_batch_admission() -> None:
     """Let new requests prefill and inject during speculative decode.
@@ -101,8 +135,7 @@ def install_continuous_batch_admission() -> None:
         setattr(self, _RELEASED_FLAG, True)
         setattr(self, _RELEASE_PENDING_FLAG, False)
         if not env_bool("GMLX_SPEC_KEEP_BUFFERS", False):
-            mx.clear_cache()
-            deferred_clear.settled()
+            _release_clear()
         return True
 
     # The tick guard drops a batch whose state a failed command buffer
@@ -191,6 +224,11 @@ def install_continuous_batch_admission() -> None:
 
     # 3. Auto-promote buffered batches when current is done
     def _len_with_promotion(self):
+        """A release an abort raced (_release_heavy_state) is retried here.
+        With GMLX_SPEC_CLEAR_IN_FLIGHT its clear then waits for the step's
+        end, so a buffered batch promoted below runs its decode round beside
+        the released batch's cache, reusing those buffers: the bound is
+        today's peak plus one round's working set."""
         if getattr(self, _RELEASE_PENDING_FLAG, False) and _orig_len(self) == 0:
             _release_heavy_state(self)
         active = _orig_len(self)

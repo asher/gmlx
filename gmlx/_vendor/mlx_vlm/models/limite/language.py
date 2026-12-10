@@ -98,6 +98,23 @@ def _causal_window_mask(
     return mx.where(keep, mx.array(0.0, dtype), mx.array(-mx.inf, dtype))
 
 
+def _batch_window_mask(
+    positions: mx.array, left_padding: mx.array, n_keys: int,
+    window: Optional[int], dtype
+) -> mx.array:
+    """gmlx: the mask of a decode batch, [B, 1, L, n_keys]. ``positions``
+    [B, L] are the rows' query positions and a key column c of row b holds
+    position c - left_padding[b]: causal, the model's inclusive window, the
+    pad columns masked. A pad query (a negative position) keeps its own
+    column, so no row is all -inf."""
+    q = positions[:, :, None]
+    k = (mx.arange(n_keys) - left_padding[:, None])[:, None, :]
+    keep = (k <= q) & ((k >= 0) | (k == q))
+    if window is not None:
+        keep = keep & (k >= q - window)
+    return mx.where(keep, mx.array(0.0, dtype), mx.array(-mx.inf, dtype))[:, None]
+
+
 class Attention(nn.Module):
     def __init__(self, config: ModelConfig, layer_idx: int, rotary: Rotary):
         super().__init__()
@@ -172,9 +189,16 @@ class Attention(nn.Module):
         k = k.transpose(0, 2, 1, 3)
         v = v.transpose(0, 2, 1, 3)
         offset = cache.offset if cache is not None else 0
+        # gmlx: a decode batch's offset is an mx.array [B] that its update
+        # advances in place; its mask comes from the rows' positions.
+        batch = isinstance(offset, mx.array)
         if cache is not None:
             k, v = cache.update_and_fetch(k, v)
-        mask = _causal_window_mask(L, offset, self.window, q.dtype)
+        if batch:
+            mask = _batch_window_mask(positions, cache.left_padding, k.shape[2],
+                                      self.window, q.dtype)
+        else:
+            mask = _causal_window_mask(L, offset, self.window, q.dtype)
         y = scaled_dot_product_attention(
             q, k, v, cache=cache, scale=self.scale, mask=mask
         )
@@ -273,8 +297,12 @@ class LimiteModel(nn.Module):
             offset = (
                 cache[0].offset if cache is not None and cache[0] is not None else 0
             )
-            positions = mx.arange(offset, offset + inputs.shape[1])
-            positions = mx.broadcast_to(positions, inputs.shape)
+            if isinstance(offset, mx.array):
+                # gmlx: a decode batch's rows, each at its own position.
+                positions = offset[:, None] + mx.arange(inputs.shape[1])[None]
+            else:
+                positions = mx.arange(offset, offset + inputs.shape[1])
+                positions = mx.broadcast_to(positions, inputs.shape)
         if cache is None:
             cache = [None] * len(self.layers)
 

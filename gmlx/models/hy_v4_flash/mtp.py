@@ -37,6 +37,7 @@ import mlx.nn as nn
 
 from . import model as hy
 from . import positions as rope_positions
+from gmlx.cache.kv_append import root_values
 from gmlx.cache.kv_cache import (
     MTP_UNDO_WIDTH,
     ArraysCache,
@@ -154,6 +155,11 @@ class HyV4FlashSpecHooks:
     # Widest verify the rollback can undo: the pooling caches and the
     # rotating stash keep an undo log only up to this width.
     spec_rollback_width = MTP_UNDO_WIDTH
+    # rollback_speculative_cache may run again on one verify with a shorter
+    # prefix and the width the first call kept: the window watermark, the
+    # latent offset and the pool trims add up, and the token history and
+    # the walk are rebuilt from the sink.
+    speculative_rollback_repeatable = True
 
     def _head(self, out: mx.array) -> mx.array:
         if self.lm_head is None:
@@ -170,6 +176,18 @@ class HyV4FlashSpecHooks:
     def speculative_argmax_from_hidden(self, hidden: mx.array) -> mx.array:
         return mx.argmax(self._head(hidden), axis=-1)
 
+    def speculative_head_start(self, verify_input: mx.array,
+                               prompt_cache) -> bool:
+        """Builds the top and the first layer's front of the verify of
+        ``verify_input`` now (``HyV4FlashModel.head_start``): the verify of
+        that array takes them up. False where it would not."""
+        return self.model.head_start(verify_input, prompt_cache)
+
+    def speculative_drop_head_starts(self) -> None:
+        """Release the head starts no verify took up, at the request's
+        end, not at the model's next call."""
+        self.model.drop_head_starts()
+
     def speculative_verify_hidden(self, verify_input: mx.array, prompt_cache):
         """The verify forward, with what a rollback needs: the rotating
         undo stash armed, and the engram history and the image position
@@ -183,6 +201,15 @@ class HyV4FlashSpecHooks:
         finally:
             set_undo_armed(False)
         return out, {}, sink
+
+    def one_row_cache(self, prompt_cache: list) -> None:
+        """Re-lay a decode batch of one row as the caches of one sequence,
+        in place (``hy_v4.model.one_row_cache``): the engine calls this
+        before it arms a drafter on a batch drained to one row. The batch
+        step takes one token a row, and a verify takes several."""
+        from gmlx.models.hy_v4.model import one_row_cache
+
+        prompt_cache[:] = one_row_cache(prompt_cache, self.make_cache())
 
     def rollback_speculative_cache(
         self, prompt_cache, gdn_states, accepted, block_size: int
@@ -218,6 +245,11 @@ class HyV4FlashSpecHooks:
                     f"hy_v4_flash MTP rollback: {type(leaf).__name__}.trim"
                     f"({rejected}) refused after is_trimmable(); the cache "
                     "state is now inconsistent")
+            # A ring's trim restores the value slot from before the verify,
+            # which holds the last trim's write, and replays the kept rows
+            # into it; nothing reads the slot, so drop that write too.
+            if hasattr(leaf, "values"):
+                root_values(leaf)
         slot = self.model._history_slot(prompt_cache)
         if slot is not None and gdn_states:
             history, tokens, walk = gdn_states[0]

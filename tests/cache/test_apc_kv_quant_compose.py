@@ -94,7 +94,8 @@ def test_owned_l1_recovers_packed_rows_when_mtp_batches_run_fp16():
     # Under uniform KV_BITS with MTP the B=1 round packs its KV and its
     # retirement stores packed exact rows, while batches run fp16 (the
     # batched verdict drops, so the live merge config is None). An L1 hit
-    # must come back as fp16 batch rows, or the row cannot join a batch.
+    # must come back as fp16 rows that join a batch. The cold B=1 batch
+    # holds single-stream caches, so the hit keeps the clone's own classes.
     from types import SimpleNamespace
 
     from gmlx._vendor.mlx_vlm.apc import APCManager
@@ -139,7 +140,7 @@ def test_owned_l1_recovers_packed_rows_when_mtp_batches_run_fp16():
                     "checkpoint_len": 0}])
     mtp_prefill._mtp_prefill_init(batch)
     assert batch._mtp_l1_prefix_len == len(prefix)
-    assert [type(c) for c in batch.prompt_cache] == [BatchKVCache] * 3
+    assert [type(c) for c in batch.prompt_cache] == [KVCache] * 3
     want = mx.dequantize(*(t[..., :len(prefix), :] for t in stored[0].keys),
                          group_size=32, bits=8)
     got = batch.prompt_cache[0].keys[..., :len(prefix), :]

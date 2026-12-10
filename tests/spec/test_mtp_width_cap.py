@@ -17,7 +17,6 @@ import pytest
 from gmlx.spec.speculative import (
     _mtp_width_cap,
     _owned_decode_rounds_batch,
-    _width_cap_logged,
 )
 import gmlx.spec.speculative as spec
 
@@ -29,10 +28,10 @@ def _clean_width_cap_env(monkeypatch):
     monkeypatch.delenv("GMLX_MTP_WIDTH_CAP", raising=False)
     monkeypatch.delenv("MLX_VLM_GGUF_SPEC_WIDTH_CAP", raising=False)
     spec._width_cap_memo = ("", None)
-    _width_cap_logged.clear()
+    spec._width_cap_logged.clear()
     yield
     spec._width_cap_memo = ("", None)
-    _width_cap_logged.clear()
+    spec._width_cap_logged.clear()
 
 
 class _FakeCache:
@@ -387,7 +386,8 @@ def test_a_target_that_rolls_back_one_row_caps_at_1(monkeypatch):
 
 
 # The MTP target classes whose rollback takes the per-row accept list.
-PER_ROW_TARGETS = {"qwen3_5", "qwen3_5_moe", "gemma4_text", "sensenova_loop"}
+PER_ROW_TARGETS = {"qwen3_5", "qwen3_5_moe", "gemma4_text", "sensenova_loop",
+                   "qwen4_exp"}
 
 
 def test_target_classes_declare_a_per_row_rollback():
@@ -409,9 +409,9 @@ def test_target_classes_declare_a_per_row_rollback():
         assert getattr(cls, "ragged_spec_rollback", False) is True, cls
     assert PER_ROW_TARGETS <= MTP_WIRED_MODEL_TYPES
     one_row = MTP_WIRED_MODEL_TYPES - PER_ROW_TARGETS
-    assert one_row == {"deepseek_v4", "hy_v3", "muse_glimmer", "qwen4_exp",
+    assert one_row == {"deepseek_v4", "hy_v3", "muse_glimmer",
                        "glm5_next", "nemotron_h", "ricursive", "hy_v4_flash",
-                       "inkling2"}
+                       "inkling2", "hy_v4"}
     for model_type in sorted(MTP_WIRED_MODEL_TYPES):
         cls, _build = _mtp_target_classes(model_type)
         assert callable(getattr(cls, "rollback_speculative_cache", None))

@@ -39,6 +39,7 @@ from gmlx.cache.attention import (
     scaled_dot_product_attention,
 )
 from gmlx.cache.kv_cache import ArraysCache, KVCache
+from gmlx.models.f32_router import router_logits
 
 # llama.cpp build_moe_ffn clamps the weight sum here before dividing.
 _WEIGHT_SUM_FLOOR = 6.103515625e-5
@@ -429,7 +430,7 @@ class MoEGate(nn.Module):
 
     def __call__(self, x):
         return group_expert_select(
-            x.astype(mx.float32) @ self.weight.T.astype(mx.float32),
+            router_logits(x, self.weight, self.training),
             self.e_score_correction_bias,
             self.top_k,
             self.n_group,

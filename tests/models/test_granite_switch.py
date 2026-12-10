@@ -484,6 +484,29 @@ def test_apc_takes_the_checkpoint_strategy():
     assert model_apc_mode(_model()) == "exact"
 
 
+def test_an_apc_disk_restore_decodes_as_the_cache_it_stored(tmp_path):
+    # The disk prompt cache stores the router cache beside the attention
+    # caches, and the restore decodes as the cache it stored, bit for bit.
+    # On the CPU, for exact fp32.
+    from helpers import apc_disk_restore
+
+    ids = [int(v) for v in np.random.default_rng(3).integers(0, VOCAB, 18)]
+    prev = mx.default_device()
+    mx.set_default_device(mx.cpu)
+    try:
+        model = _model()
+        cache = model.make_cache()
+        mx.eval(model(mx.array([ids[:12]]), cache=cache))
+        restored = apc_disk_restore(tmp_path, cache, ids[:12])
+        assert [type(c) for c in restored] == [type(c) for c in cache]
+        for t in ids[12:]:
+            want = model(mx.array([[t]]), cache=cache)
+            got = model(mx.array([[t]]), cache=restored)
+            assert np.array_equal(np.array(got), np.array(want))
+    finally:
+        mx.set_default_device(prev)
+
+
 # Decisions through the systemone template
 
 class _CharTokens:

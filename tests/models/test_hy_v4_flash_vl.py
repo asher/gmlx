@@ -24,7 +24,12 @@ T = rp.TEXT
 
 
 @pytest.fixture(autouse=True)
-def _on_cpu():
+def _on_cpu(monkeypatch):
+    # The rounds run on the engine's stream, which a module imported
+    # first may have made on the GPU.
+    import gmlx.spec.speculative as spec
+
+    monkeypatch.setattr(spec, "generation_stream", mx.cpu)
     prev = mx.default_device()
     mx.set_default_device(mx.cpu)
     yield
@@ -396,3 +401,50 @@ def test_the_serve_engine_sees_the_image_slot_ids():
     model = _container()
     ids = multimodal_token_ids_from_config(model.language_model.config)
     assert {VOCAB + k for k in range(rp.N_SLOT_KINDS)} <= set(ids)
+
+
+@pytest.mark.parametrize("image_first", [True, False])
+def test_a_request_past_an_image_decodes_in_a_batch_as_it_does_alone(
+        image_first):
+    # A decode batch took no image positions, so a request past an image
+    # failed the step of any batch it joined. Each row's walk now moves on
+    # by its own token: beside a text row, which a merge gives zeros, a row
+    # past an image decodes the logits it decodes alone, through pools
+    # whose first slot is the image's.
+    from gmlx._vendor.mlx_vlm.generate.ar import _extend_cache
+
+    model = _container()
+    lm = model.language_model
+    rows, cols = 3, 4
+    img = _prompt(rows, cols, lead=5, tail=1)
+    txt = [int(t) for t in np.random.default_rng(4).integers(3, PAD, 11)]
+    mx.random.seed(1)
+    pv = mx.random.normal((2 * rows * 2 * cols, 3 * 2 * 2))
+    emb = model.get_input_embeddings(
+        mx.array([img]), pv,
+        image_patch_grid=[[2 * rows, 2 * cols]]).inputs_embeds
+    mx.eval(emb)
+    steps = ([(7 * i + 3) % 80 + 3 for i in range(7)],
+             [(5 * i + 11) % 80 + 3 for i in range(7)])
+
+    def prefill(ids, e):
+        cache = model.make_cache()
+        lm(mx.array([ids]), cache=cache, inputs_embeds=e)
+        return cache
+
+    def alone(ids, e, toks):
+        cache = prefill(ids, e)
+        return [lm(mx.array([[t]]), cache=cache).logits[0, -1] for t in toks]
+
+    want = (alone(img, emb, steps[0]), alone(txt, None, steps[1]))
+    pair = [(img, emb, steps[0], want[0]), (txt, None, steps[1], want[1])]
+    if not image_first:
+        pair.reverse()
+    cache = _extend_cache(prefill(*pair[0][:2]), prefill(*pair[1][:2]))
+    assert rp.active(lm.model._history_slot(cache))
+    for i in range(len(steps[0])):
+        out = lm(mx.array([[pair[0][2][i]], [pair[1][2][i]]]),
+                 cache=cache).logits[:, -1]
+        for b in range(2):
+            assert mx.allclose(out[b], pair[b][3][i],
+                               atol=1e-5, rtol=1e-5).item(), (i, b)

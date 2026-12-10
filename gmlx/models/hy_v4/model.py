@@ -31,12 +31,14 @@ mlx-lm has no hy_v4 class. The runtime follows the llama.cpp reference
      renormalized then scaled) with clamped SwiGLU on the routed experts
      only. The leading dense layer and the shared expert are unclamped.
 
-The model has no MTP block: the converter drops the nextn layers, so this
-family cannot drive speculative decoding.
+The model has no MTP block: the converter drops the nextn layers. It
+drafts with the DFly2 companion (:mod:`gmlx.models.hy_v4.dfly2`), which
+reads five layers' cached keys and selections through ``layer_tap``.
 """
 
 import functools
 import math
+import operator
 import os
 from dataclasses import dataclass, field
 from typing import Any, Dict, List, Optional
@@ -51,9 +53,9 @@ from gmlx._vendor.mlx_lm.models.rope_utils import initialize_rope
 from gmlx._vendor.mlx_lm.models.switch_layers import SwitchGLU
 
 from gmlx.cache import refusals
-from gmlx.envflags import env_bool
+from gmlx.envflags import env_bool, env_int
 from gmlx.cache.attention import create_attention_mask
-from gmlx.cache.kv_append import depends_keys
+from gmlx.cache.kv_append import depends_keys, root_values
 from gmlx.cache.kv_cache import ArraysCache, CacheList, KVCache
 from gmlx.cache.row_batch import RowBatchCache
 from gmlx.models.deepseek_v4.hyper_connection import HyperHead
@@ -72,19 +74,36 @@ from gmlx.models.hy_v4_flash import row_kernels
 # router: decode, and a DFly2 verify of 7 rows at 8 experts.
 _ROUTER_KQ_PAIRS = 64
 
+# Slot for the speculative round loop (gmlx.spec.verify_submit): called as
+# hook(layer index, array) ahead of each layer of a verify forward and
+# returns the array, which it may pass through a kq commit mark or submit.
+_VERIFY_LAYER_HOOK = None
+# The verify goes in one submission only where the drafter asks for it
+# (DFly2), at the drafter's marks: the round loop's other drafters keep
+# the stock caps.
+_VERIFY_ON_REQUEST = True
+
 
 @functools.cache
-def _kq_router_kernel():
-    """kq.moe_router_topk when the mlx_kquant build has its sigmoid arm,
-    else None."""
+def _kq_router_ready() -> bool:
+    """Whether the mlx_kquant build's moe_router_topk has its sigmoid arm."""
     try:
         import mlx_kquant as kq
     except ImportError:
-        return None
+        return False
     fn = getattr(kq, "moe_router_topk", None)
-    if fn is None or "sigmoid" not in (fn.__doc__ or ""):
+    return fn is not None and "sigmoid" in (fn.__doc__ or "")
+
+
+def _kq_router_kernel():
+    """kq.moe_router_topk when the mlx_kquant build has its sigmoid arm,
+    else None. Read from the module at each call, so a wrapper installed
+    after the first call still sees every pick."""
+    if not _kq_router_ready():
         return None
-    return fn
+    import mlx_kquant as kq
+
+    return kq.moe_router_topk
 
 
 @functools.cache
@@ -102,9 +121,15 @@ def _kq_tail_kernel(name: str):
     return fn
 
 
-# Queries per call that reuse one evaluated zero value slot: a decode step,
-# or a speculative verify block.
-_KQ_MAX_L = 8
+def sparse_kq_ready(kv_lora_rank, rope_head_dim) -> bool:
+    """Whether attention at these latent widths runs on kq's sparse decode
+    kernel on this device, which holds no score tensor at any chunk."""
+    return (_kq_tail_kernel("sdpa_sparse_decode") is not None
+            and kv_lora_rank == 512 and rope_head_dim == 64
+            and mx.default_device().type == mx.DeviceType.gpu
+            and env_bool("GMLX_HY4_SPARSE_KQ", True))
+
+
 # Queries per call of kq's sparse decode kernel (its limit). A longer prefill
 # chunk runs in blocks of this many.
 _KQ_BLOCK = 4096
@@ -127,20 +152,18 @@ def _no_window(L: int) -> mx.array:
     return out
 
 
-@functools.cache
-def _zero_values_const(B: int, L: int, dtype) -> mx.array:
-    out = mx.zeros((B, 1, L, 1), dtype=dtype)
-    mx.eval(out)
-    return out
-
-
 def _zero_values(B: int, L: int, dtype) -> mx.array:
-    """What the unused value slot of a cache takes. A decode step gets one
-    evaluated constant behind a fresh handle, since a cache may keep the
-    array it is handed and write into it; a chunk gets its own zeros."""
-    if L > _KQ_MAX_L:
-        return mx.zeros((B, 1, L, 1), dtype=dtype)
-    return _zero_values_const(B, L, dtype).__copy__()
+    """What the value slot of a cache that stores keys alone takes: rows of
+    zero width. ``root_values`` drops the write after each update."""
+    return mx.zeros((B, 1, L, 0), dtype=dtype)
+
+
+def _keep_writes(kv_cache, idx_cache) -> None:
+    """Below the selection width no step reads the indexer's key write, so
+    hang it on the keys of ``kv_cache``, which the next step reads, before
+    it chains to the step-block eval."""
+    if idx_cache is not None and idx_cache.keys is not None:
+        depends_keys(kv_cache, [idx_cache.keys])
 
 
 @functools.partial(mx.compile, shapeless=True)
@@ -228,8 +251,8 @@ class HyV4KVCache(KVCache):
     """MLA key rows that refuse ``--kv-bits``.
 
     Each key row is the latent then its rope half (``split_rows``), so
-    kq's sparse attention reads the rows in place; the value slot holds
-    one zero column. The rows append in place: a slice write copies the
+    kq's sparse attention reads the rows in place; the value slot has zero
+    width. The rows append in place: a slice write copies the
     whole buffer whenever the step before still holds it, which is every
     step of a pipelined decode (gmlx/cache/kv_append.py).
 
@@ -291,6 +314,56 @@ def positions_slot(cache):
         return None
     member = inner[-1]
     return member if isinstance(member, ArraysCache) else None
+
+
+def one_row_cache(cache: list, template: list) -> list:
+    """A decode batch's cache of one row as the caches of one sequence:
+    each entry of ``template`` (the model's own ``make_cache``) holding
+    that row, its keys past the row's left padding, its window unrolled,
+    its pools and its token history and image walk as the row's own. A
+    verify of several tokens a row runs on these, as after the row's own
+    prefill, and a later join lifts them back into a batch through each
+    class's ``merge``. An entry already of one sequence is kept."""
+    return [_one_row_entry(c, t) for c, t in zip(cache, template)]
+
+
+def _one_row_entry(entry, template):
+    from gmlx.cache.kv_cache import BatchKVCache, BatchRotatingKVCache
+    from gmlx.models.deepseek_v4.cache import DS4BatchPoolingCache
+
+    inner = getattr(entry, "caches", None)
+    if inner is not None:
+        entry.caches = tuple(_one_row_entry(c, t)
+                             for c, t in zip(inner, template.caches))
+        return entry
+    if isinstance(entry, ArraysCache):
+        rows = {int(c.shape[0]) for c in entry.cache if c is not None}
+        if rows - {1}:
+            raise ValueError(f"hy_v4: {sorted(rows)} rows, not one")
+        # The slots as they stand: extract slices each one, and an image
+        # walk's slot is None before the first image.
+        template.cache = list(entry.cache)
+        return template
+    if not isinstance(entry, (BatchKVCache, BatchRotatingKVCache,
+                              DS4BatchPoolingCache)):
+        return entry
+    rows = (len(entry.remainder) if isinstance(entry, DS4BatchPoolingCache)
+            else int(entry.left_padding.shape[0]))
+    if rows != 1:
+        raise ValueError(f"hy_v4: a batch of {rows} rows, not one")
+    solo = entry.extract(0)
+    if type(solo) is not type(template):
+        # A full layer's BatchKVCache gives a KVCache: the model's own
+        # class holds the rows, for its append and its refusals.
+        if not (isinstance(template, KVCache) and type(solo) is KVCache):
+            raise TypeError(f"hy_v4: a {type(solo).__name__} row for a "
+                            f"{type(template).__name__} layer")
+        template.keys, template.values = solo.keys, solo.values
+        template.offset = solo.offset
+        return template
+    if hasattr(template, "quantizable"):
+        solo.quantizable = template.quantizable
+    return solo
 
 
 def rope_at(x: mx.array, positions: mx.array, base: float,
@@ -448,11 +521,66 @@ class IndependentHyperConnection(nn.Module):
 
     def expand(self, y: mx.array, residual: mx.array, post: mx.array):
         """``y`` [B, L, D] scaled by ``post`` into each residual stream."""
-        if not self.training and ihc_kernels.eligible(residual, self.hc_mult):
+        # The kernel reads the streams in y's type.
+        if (not self.training and y.dtype == residual.dtype
+                and ihc_kernels.eligible(residual, self.hc_mult)):
             return ihc_kernels.expand(y, residual, post)
         out = (residual.astype(mx.float32)
                + post[..., None] * y.astype(mx.float32)[..., None, :])
         return out.astype(residual.dtype)
+
+    def expand_head(self, y: mx.array, residual: mx.array, post: mx.array,
+                    head: HyperHead, norm: nn.RMSNorm) -> mx.array:
+        """``norm(head(self.expand(y, residual, post)))``: the trunk's last
+        expand, then the head's mix of the streams and the final norm. The
+        head's mix is a collapse with no post gate, so where the kernels
+        apply it is ``expand_pre_norm``'s dispatches with the head's mix
+        padded to 2*hc rows, and the norm folds into the collapse's
+        rounding as there (not the ops' bits). GMLX_HY4_HEAD_KERNEL=0, or
+        GMLX_HY4_IHC_FUSE=0 as for ``expand_pre_norm``, takes the ops."""
+        w = norm.weight
+        if (not self.training and not head.training
+                and y.dtype == residual.dtype == w.dtype
+                and head.hc_mult == self.hc_mult
+                and head.norm_eps == norm.eps
+                and env_bool("GMLX_HY4_HEAD_KERNEL", True)
+                and os.environ.get("GMLX_HY4_IHC_FUSE", "1") != "0"
+                and ihc_kernels.eligible(residual, head.hc_mult, (head.fn,))):
+            fn_t, scale, base = _head_mix(head)
+            return ihc_kernels.expand_front_collapse(
+                y, residual, post, fn_t, scale, base, w, head.hc_eps,
+                head.norm_eps, 1.0)[1]
+        return norm(head(self.expand(y, residual, post)))
+
+
+def _head_mix(head: HyperHead):
+    """The head's mix as the iHC kernels read it: ``fn`` [hc, hc*D] with
+    hc rows of zeros below, transposed, and ``scale`` and ``base`` padded
+    to match. The padded post gates come out unread. Built once and kept
+    while ``fn``, ``scale`` and ``base`` are the same arrays."""
+    got = vars(head).get("_ihc_mix")
+    if got is None or not all(map(operator.is_, got[0],
+                                  (head.fn, head.scale, head.base))):
+        hc = head.hc_mult
+        fn_t = mx.contiguous(
+            mx.concatenate([head.fn, mx.zeros_like(head.fn)]).T)
+        scale = mx.concatenate([head.scale.reshape(-1)[:1].astype(
+            mx.float32), mx.ones((1,), dtype=mx.float32)])
+        base = mx.concatenate([head.base.astype(mx.float32),
+                               mx.zeros((hc,), dtype=mx.float32)])
+        mx.eval(fn_t, scale, base)
+        got = ((head.fn, head.scale, head.base), fn_t, scale, base)
+        object.__setattr__(head, "_ihc_mix", got)
+    return got[1:]
+
+
+# Rows up to which the indexer's float32 weights projection runs as one
+# matrix-vector product a row, joined, as it does at one row: the same bits
+# as one row at a time. MLX's matmul of a bf16 input by the float32 weight
+# at 2 rows or more takes about 60 us a layer against about 18 at 2 rows
+# this way (a speculative verify). GMLX_HY4_WPROJ_GEMV_ROWS=1 takes the
+# matmul from 2 rows.
+_WPROJ_GEMV_ROWS = env_int("GMLX_HY4_WPROJ_GEMV_ROWS", 8)
 
 
 class HyV4Indexer(nn.Module):
@@ -512,11 +640,21 @@ class HyV4Indexer(nn.Module):
         k = self._rope_tail(k, offset, pos)
 
         if cache is not None:
-            k, _ = cache.update_and_fetch(k, mx.zeros([B, 1, L, 0], k.dtype))
+            k, _ = cache.update_and_fetch(k, _zero_values(B, L, k.dtype))
+            root_values(cache)
         if k.shape[2] <= self.index_topk:
             return None
 
-        weights = self.weights_proj(x) * self.weight_scale
+        if (1 < B * L <= _WPROJ_GEMV_ROWS
+                and type(self.weights_proj) is nn.Linear):
+            w = self.weights_proj.weight.T
+            rows = x.reshape(B * L, -1)
+            weights = mx.concatenate(
+                [rows[r:r + 1] @ w for r in range(B * L)],
+                axis=0).reshape(B, L, -1)
+        else:
+            weights = self.weights_proj(x)
+        weights = weights * self.weight_scale
         sel = idx_kernels.select(
             q, k, weights, self.index_topk, offset, mask)
         if sel is not None:
@@ -675,11 +813,8 @@ class HyV4Attention(nn.Module):
         )
 
     def _kq_ok(self, kv: mx.array) -> bool:
-        return (_kq_tail_kernel("sdpa_sparse_decode") is not None
-                and self.kv_lora_rank == 512 and self.qk_rope_head_dim == 64
-                and kv.dtype in (mx.float16, mx.bfloat16)
-                and mx.default_device().type == mx.DeviceType.gpu
-                and env_bool("GMLX_HY4_SPARSE_KQ", True))
+        return (kv.dtype in (mx.float16, mx.bfloat16)
+                and sparse_kq_ready(self.kv_lora_rank, self.qk_rope_head_dim))
 
     def _sinks_as(self, dtype):
         """The sinks in ``dtype``, cast once. The kernel casts them to the
@@ -808,6 +943,7 @@ class HyV4Attention(nn.Module):
         if kv_cache is not None:
             kv, _ = kv_cache.update_and_fetch(
                 kv, _zero_values(B, L, kv.dtype))
+            root_values(kv_cache)
 
         if self.indexer is not None:
             top_k = self.indexer(x, qr, mask, cache=idx_cache, pos=pos)
@@ -819,11 +955,8 @@ class HyV4Attention(nn.Module):
             # whole point of the comparison.
             top_k = None
 
-        # Keep the indexer cache write on the graph even when the selection
-        # goes unused, so the graph does not grow across steps.
-        if kv_cache is not None and idx_cache is not None \
-                and idx_cache.keys is not None:
-            depends_keys(kv_cache, (idx_cache.keys, idx_cache.values))
+        if kv_cache is not None:
+            _keep_writes(kv_cache, idx_cache)
 
         if mask_ok and self._kq_ok(kv):
             out = self._step_kq(q_nope, q_pe, kv, top_k, mask, q=q_rows)
@@ -937,7 +1070,8 @@ class HyV4MoEGate(nn.Module):
             (args.n_routed_experts,), dtype=mx.float32)
 
     def __call__(self, x: mx.array):
-        if not self.training and row_kernels.router_eligible(x, self.weight):
+        if not self.training and row_kernels.batch_router_eligible(
+                x, self.weight):
             logits = row_kernels.router_logits(x, self.weight)
         else:
             logits = x.astype(mx.float32) @ self.weight.T
@@ -1066,6 +1200,9 @@ class HyV4Model(nn.Module):
                        for i in range(args.num_hidden_layers)]
         self.hc_head = HyperHead(args)
         self.norm = nn.RMSNorm(args.hidden_size, eps=args.rms_norm_eps)
+        # Called as tap(layer, cache entry, top_k) after each layer: the
+        # DFly2 drafter reads its paired layers' keys and selections.
+        self.layer_tap = None
 
     def __call__(
         self,
@@ -1098,9 +1235,19 @@ class HyV4Model(nn.Module):
 
         # Each layer's last expand rides in the next layer's first collapse.
         top_k = pending = prev = None
-        for layer, layer_cache in zip(self.layers, cache):
+        tap = self.layer_tap
+        hook = _VERIFY_LAYER_HOOK
+        for i, (layer, layer_cache) in enumerate(zip(self.layers, cache)):
+            if hook is not None:
+                # The layer reads the last one's pending output first.
+                if pending is not None:
+                    pending = (hook(i, pending[0]),) + tuple(pending[1:])
+                else:
+                    h = hook(i, h)
             pending, top_k = layer.body(h, pending, mask, layer_cache,
                                         top_k=top_k, pos=pos)
+            if tap is not None:
+                tap(i, layer_cache, top_k)
             prev = layer
         if pending is not None:
             h = prev.close(pending)

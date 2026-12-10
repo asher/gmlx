@@ -30,6 +30,7 @@ from gmlx._vendor.mlx_vlm.models.rope_utils import initialize_rope
 
 from gmlx.cache import window_sdpa
 from gmlx.cache.attention import create_attention_mask
+from gmlx.cache.host_rows import HostRow
 from gmlx.cache.kv_cache import KVCache, RotatingKVCache, create_causal_mask
 
 # gmlx: the attention dispatch, whose claims run before the base.
@@ -253,10 +254,12 @@ class Attention(nn.Module):
                 values = self.v_proj(x).reshape(B, L, self.n_kv_heads, self.head_dim)
 
             # gmlx: an int offset reaches rope as is, with no device upload.
-            # An array offset is copied, since update_and_fetch advances
+            # An array offset is copied, since update_and_fetch can advance
             # cache.offset in place between the key rope and the query rope.
+            # A batch cache that moves it on the host binds a new array.
             offset = cache.offset if cache is not None else 0
-            if isinstance(offset, mx.array):
+            if isinstance(offset, mx.array) and not isinstance(
+                    getattr(type(cache), "offset", None), HostRow):
                 offset = mx.array(offset)
 
             keys = self.k_norm(keys)
@@ -645,8 +648,11 @@ class Gemma4TextModel(nn.Module):
                 if l.layer_type == "full_attention":
                     # Full attention can use MLX's causal mask even when
                     # prefilling against an existing KV prefix. Only materialize
-                    # a mask for batch left-padding.
-                    return_array = getattr(c, "left_padding", None) is not None
+                    # a mask for batch left-padding. gmlx: a decode step takes
+                    # the mask its batch cache makes, none over unpadded rows,
+                    # so a one-row batch runs the kernels a solo step runs.
+                    return_array = (h.shape[1] > 1
+                                    and getattr(c, "left_padding", None) is not None)
                     mask["full_attention"] = create_attention_mask(
                         h, c, return_array=return_array
                     )

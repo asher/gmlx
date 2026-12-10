@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import importlib
 import types
+from pathlib import Path
 
 import pytest
 
@@ -816,7 +817,7 @@ _SWITCH_TEMPLATE = "{% if enable_thinking %}<think>{% endif %}"
 
 
 def _build_with_server_thinking(monkeypatch, req, *, sampling=None,
-                                env=None):
+                                env=None, template=_SWITCH_TEMPLATE):
     """Run the installed gen-args chain (profile injection, then the
     template-kwargs stash) with a server-side enable_thinking from the
     profile sampling block or MLX_VLM_ENABLE_THINKING."""
@@ -830,7 +831,7 @@ def _build_with_server_thinking(monkeypatch, req, *, sampling=None,
         # mlx-vlm: the request field, else the environment variable.
         flag = (request.enable_thinking
                 if "enable_thinking" in request.model_fields_set
-                else env is not None)
+                else gen.get_server_enable_thinking())
         return gen.GenerationArguments(enable_thinking=flag)
 
     monkeypatch.setattr(_APP, "_build_gen_args", stub)
@@ -839,7 +840,7 @@ def _build_with_server_thinking(monkeypatch, req, *, sampling=None,
     spec = ResolvedModel(id="m", path="/p", sampling=sampling or {}, load={},
                          cache={}, system=None, speculative=False,
                          mmproj=None, draft_gguf=None, pin=False, ttl_s=None)
-    proc = types.SimpleNamespace(chat_template=_SWITCH_TEMPLATE)
+    proc = types.SimpleNamespace(chat_template=template)
     tok = serving.set_active_spec(spec)
     try:
         return _APP._build_gen_args(req, proc)
@@ -882,6 +883,87 @@ def test_request_enable_thinking_beats_request_thinking_control(monkeypatch):
         monkeypatch, req, sampling={"enable_thinking": False})
     assert args.enable_thinking is True
     assert args.to_template_kwargs()["enable_thinking"] is True
+
+
+# Hy4's chat template, byte for byte the one Hy4-Flash and full Hy4 carry.
+_HY4_TEMPLATE = Path(__file__).parents[1] / "fixtures" / "hy4_flash_template.jinja"
+
+
+def _hy4_system_line(args) -> str:
+    """The reasoning line Hy4's own template renders for ``args``."""
+    from transformers.utils.chat_template_utils import render_jinja_template
+
+    out = render_jinja_template(
+        [[{"role": "user", "content": "hi"}]],
+        chat_template=_HY4_TEMPLATE.read_text(),
+        add_generation_prompt=True, **args.to_template_kwargs())
+    rendered = out[0] if isinstance(out, tuple) else out
+    text = rendered[0] if isinstance(rendered, list) else rendered
+    return text.split("reasoning_effort:")[1][:8]
+
+
+@pytest.mark.parametrize("fields, server, effort", [
+    # The request's enable_thinking, over its own reasoning_effort.
+    ({"enable_thinking": False}, {}, "no_think"),
+    ({"enable_thinking": False, "reasoning_effort": "high"}, {}, "no_think"),
+    ({"enable_thinking": True, "reasoning_effort": "no_think"}, {}, "high"),
+    ({"enable_thinking": True, "reasoning_effort": "low"}, {}, "low"),
+    # The server's, under the request's controls.
+    ({}, {"sampling": {"enable_thinking": False}}, "no_think"),
+    ({}, {"env": "0"}, "no_think"),
+    ({"reasoning_effort": "low"}, {"env": "0"}, "low"),
+    ({"thinking": "on"}, {"sampling": {"enable_thinking": False}}, "high"),
+])
+def test_enable_thinking_reaches_hy4_as_its_reasoning_effort(
+        monkeypatch, fields, server, effort):
+    """Hy4's template reads no enable_thinking: its off is reasoning_effort
+    no_think. An enable_thinking from the request or the server lands
+    there, as thinking on/off does."""
+    req = types.SimpleNamespace(model_fields_set=set(fields),
+                                chat_template_kwargs=None, **fields)
+    args = _build_with_server_thinking(
+        monkeypatch, req, template=_HY4_TEMPLATE.read_text(), **server)
+    assert _hy4_system_line(args).startswith(effort)
+
+
+@pytest.mark.parametrize("fields, kwargs, effort", [
+    # The vLLM and OpenAI client spelling.
+    ({}, {"enable_thinking": False}, "no_think"),
+    ({}, {"enable_thinking": "false"}, "no_think"),
+    ({}, {"thinking": {"type": "disabled"}}, "no_think"),
+    # Over the request's top-level controls.
+    ({"enable_thinking": True}, {"enable_thinking": False}, "no_think"),
+    ({"reasoning_effort": "low"}, {"enable_thinking": False}, "no_think"),
+    ({"enable_thinking": False}, {"enable_thinking": True}, "high"),
+    # A switch the same kwargs name stays as they set it.
+    ({}, {"enable_thinking": False, "reasoning_effort": "low"}, "low"),
+])
+def test_template_kwarg_enable_thinking_reaches_hy4_as_its_reasoning_effort(
+        monkeypatch, fields, kwargs, effort):
+    """chat_template_kwargs enable_thinking lands on Hy4's reasoning_effort
+    as the top-level field does."""
+    req = types.SimpleNamespace(model_fields_set=set(fields),
+                                chat_template_kwargs=kwargs, **fields)
+    args = _build_with_server_thinking(
+        monkeypatch, req, template=_HY4_TEMPLATE.read_text())
+    assert _hy4_system_line(args).startswith(effort)
+
+
+@pytest.mark.parametrize("fields, kwargs, mode", [
+    ({"enable_thinking": False}, None, "disabled"),
+    ({"enable_thinking": True}, None, "enabled"),
+    ({}, {"enable_thinking": False}, "disabled"),
+    ({}, {"enable_thinking": False, "thinking_mode": "adaptive"}, "adaptive"),
+])
+def test_enable_thinking_reaches_a_thinking_mode_template(
+        monkeypatch, fields, kwargs, mode):
+    """A template that reads thinking_mode in place of enable_thinking."""
+    req = types.SimpleNamespace(model_fields_set=set(fields),
+                                chat_template_kwargs=kwargs, **fields)
+    args = _build_with_server_thinking(
+        monkeypatch, req,
+        template='{% if thinking_mode == "adaptive" %}{% endif %}')
+    assert args.to_template_kwargs()["thinking_mode"] == mode
 
 
 class _RecordingTok:

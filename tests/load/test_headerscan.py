@@ -112,3 +112,22 @@ def test_bad_magic_raises(tmp_path):
     with pytest.raises(ValueError, match="bad magic"):
         scan_gguf(str(p))
 
+
+
+def test_a_scan_to_a_key_parses_nothing_past_it(tmp_path):
+    """A scan that stops at the arch, which a GGUF writes first, reads
+    nothing after it: a header cut off just past the arch still gives it,
+    where a whole scan of that header fails."""
+    import struct
+
+    p = _mint(tmp_path / "m.gguf", big_arrays=True)
+    arch = "general.architecture"
+    assert scan_gguf(p, kv_until=arch).kv == {arch: "llama"}
+    cut = tmp_path / "cut.gguf"
+    data = open(p, "rb").read()
+    cut.write_bytes(data[:data.index(b"llama") + len(b"llama")])
+    got = scan_gguf(str(cut), include_tensors=False, array_limit=0,
+                    kv_until=arch)
+    assert got.kv == {arch: "llama"} and got.tensors == []
+    with pytest.raises((ValueError, struct.error)):
+        scan_gguf(str(cut), include_tensors=False, array_limit=0)

@@ -609,3 +609,25 @@ def test_a_typed_adapter_replaces_the_entry_adapters(tmp_path):
     rc, args = _resolve(["m", "--config", cfg, "--adapter",
                          f"{tmp_path / 'b.gguf'}:0.5"])
     assert rc is None and args.adapter == [(str(tmp_path / "b.gguf"), 0.5)]
+
+
+def test_the_tables_key_reaches_the_load_over_the_shell_variable(
+        tmp_path, monkeypatch):
+    """run and chat set a config entry's ``tables`` key as GMLX_STREAM_PLE
+    for its load, over the shell's value, which a later load with no key
+    gets back."""
+    import argparse
+    import os
+
+    cfg, _ = _config(tmp_path, body=(
+        f"server:\n  model_dirs: [{tmp_path}]\n"
+        "models:\n  m: {path: m-Q4_K_M.gguf, tables: memory}\n"))
+    monkeypatch.setenv("GMLX_STREAM_PLE", "1")
+    monkeypatch.setattr(cli, "_PLE_SHELL", [])
+    rc, args = _resolve(["m", "--config", cfg])
+    assert rc is None and args.tables == "memory"
+    args.report_only = True
+    cli._decide_table_cap(args)
+    assert os.environ["GMLX_STREAM_PLE"] == "memory"
+    cli._apply_tables_key(argparse.Namespace())
+    assert os.environ["GMLX_STREAM_PLE"] == "1"

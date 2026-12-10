@@ -102,7 +102,7 @@ class ServerProc:
         except OSError:
             return "(no log)"
 
-    def stop(self, grace: float = 8.0) -> None:
+    def stop(self, grace: float = 15.0) -> None:
         if self.proc is None:
             return
         if self.proc.poll() is None:

@@ -169,6 +169,22 @@ class Preflight:
             raise DecisionModelOnly("this GGUF")
 
 
+# Archs whose decode batches run more independent rows abreast than MLX's
+# default eval tape holds.
+_WIDE_TAPE_ARCHS = frozenset({"qwen4exp"})
+
+
+def widen_eval_tape(arch: str | None) -> None:
+    """MLX orders an eval's ops breadth first while the walk is at most 20
+    arrays wide and depth first past that, which puts the independent rows
+    of a decode batch into separate barrier stages. 64 holds 8 rows. MLX
+    reads ``MLX_BFS_MAX_WIDTH`` once, at the process's first eval, so a
+    load sets it when the header names the arch, before it reads a tensor;
+    a value in the environment wins."""
+    if arch in _WIDE_TAPE_ARCHS:
+        os.environ.setdefault("MLX_BFS_MAX_WIDTH", "64")
+
+
 def preflight(gguf_path: str, *, arch: str | None = None,
               hf_source: str | None = None) -> Preflight:
     """Validate a GGUF before loading: discover shards, refuse IQ/unsupported

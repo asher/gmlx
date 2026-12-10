@@ -481,6 +481,37 @@ def prompt_stable_lcp(ctx: dict, prompt_ids) -> int | None:
     return lcp
 
 
+def reply_stable_lcp(ctx: dict | None, prompt_ids) -> int | None:
+    """Longest prefix of the live prompt render that a next turn keeps
+    once a reply follows it: the same messages, a stand-in reply and a
+    new user message. It reaches the end of the prompt where the
+    template renders a past reply as it opened this one, and stops short
+    where it drops part of the generation prompt from history (an empty
+    think block). Memoized on the ctx. None when the context is missing,
+    carries media or tools, comes from a prefill render, or the render
+    fails."""
+    if not ctx or ctx.get("media") or ctx.get("prefill"):
+        return None
+    memo = ctx.get("_reply_stable")
+    if memo is not None:
+        return memo if memo >= 0 else None
+    lcp = None
+    try:
+        if not (ctx.get("kw") or {}).get("tools"):
+            nxt = _render_ids(ctx, list(ctx["messages"]) + [
+                {"role": "assistant", "content": "0"},
+                {"role": "user", "content": "0"}])
+            if nxt:
+                lcp = _lcp_len(prompt_ids, nxt)
+    except Exception:
+        _log.debug("reply-stable prediction failed", exc_info=True)
+    try:
+        ctx["_reply_stable"] = -1 if lcp is None else lcp
+    except TypeError:
+        pass
+    return lcp
+
+
 def next_turn_lcp(ctx: dict | None, seq: list[int], generated: list[int],
                   *, partial: bool = False) -> int | None:
     """Longest common prefix of ``seq`` with the predicted next-turn render.

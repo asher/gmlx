@@ -2,24 +2,19 @@ name: gate
 
 # Sets the gate/gpu commit status of a pull request from the GPU gate
 # results that scripts/gate.py records on a Mac and pushes to origin as
-# refs/gmlx-gate/<tree>/<run>. It runs when the pull request is pushed,
-# and test.yml calls it again when its test legs end. Pushing results
-# alone starts no workflow, so after a push of results that comes later,
-# refresh the status with:
+# refs/gmlx-gate/<tree>/<run>. test.yml calls it when its test legs end.
+# Pushing results alone starts no workflow, so after a push of results
+# that comes later, or for a pull request from a fork, refresh the status
+# with:
 #
 #   gh workflow run gate.yml -f pr=<number>
 #
 # The results come from this repository's refs, never a fork's, and the
 # decision is scripts/gate.py decide, which docs/internals/testing.md
-# describes.
-#
-# pull_request_target runs main's copy of this file and of gate.py with a
-# token that can post a status, so a fork's pull request gets one too. The
-# job only reads the pull request's commits with git. Never check out or
-# run its code here.
+# describes. The job only reads the pull request's commits with git. Never
+# check out or run its code here.
 
 on:
-  pull_request_target:
   workflow_call:
   workflow_dispatch:
     inputs:
@@ -57,8 +52,7 @@ jobs:
           python3 scripts/gate.py decide --head "$HEAD_SHA" --base "$BASE" | tee status.json
       - name: Post
         # Called from test.yml, the job runs with a fork pull request's
-        # read-only token and cannot post. The pull_request_target run and
-        # a dispatch post for a fork.
+        # read-only token and cannot post. A dispatch posts for a fork.
         if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
         env:
           GH_TOKEN: ${{ github.token }}

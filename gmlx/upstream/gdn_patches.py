@@ -38,7 +38,9 @@ def gpu_active() -> bool:
 
 @lru_cache(maxsize=None)
 def gdn_sg(B: int) -> int:
-    """Simdgroups per (batch, head) tile of the fused GDN decode kernel.
+    """Simdgroups per (batch, head) tile of the fused GDN decode kernel's
+    one-threadgroup form, and so the order of its norm's sums, which the
+    spread form keeps (``_gdn_decode_launch``).
 
     ``mx.fast.metal_kernel`` emits no ``max_total_threads_per_threadgroup``
     launch bound, so the compiled pipeline's thread ceiling is register-
@@ -351,6 +353,12 @@ def _patch_qwen3next_split_gdn(model) -> None:
 # of the stock scan kernel; it is fp32-accurate (it tracks an fp32 reference to
 # ~1e-7 on the state) rather than bit-identical to the stock bf16-intermediate
 # path, so greedy output can differ from stock only at near-ties.
+#
+# The gated-delta kernels of this file write their math out:
+# metal::fast::exp, log and rsqrt, and metal::precise::divide, the forms
+# MLX's JIT gives the bare calls and "/" (the same bits on every float32
+# input), and the decode norm's squares as metal::fma, the form it
+# contracts them to, so their bits do not depend on the compile mode.
 
 _GDN_FUSED_DECODE_TEMPLATE = r"""
     constexpr int n_per_t = Dk / 32;
@@ -358,7 +366,7 @@ _GDN_FUSED_DECODE_TEMPLATE = r"""
     constexpr int value_dim = Hv * Dv;
     constexpr int conv_dim = 2 * key_dim + value_dim;
     constexpr int n_dv = Dv / SG;
-    const float inv_scale = rsqrt((float)Dk);
+    const float inv_scale = metal::fast::rsqrt((float)Dk);
 
     uint lane = thread_position_in_threadgroup.x;
     uint sg   = thread_position_in_threadgroup.y;
@@ -370,11 +378,12 @@ _GDN_FUSED_DECODE_TEMPLATE = r"""
     threadgroup float sumsq_sh[SG];
 
     float ab = (float)a[b_idx * Hv + hv_idx] + dt_bias[hv_idx];
-    float sp = ab > 20.0f ? ab : log(1.0f + exp(ab));
-    float g = exp(-exp(A_log[hv_idx]) * sp);
-    float beta = 1.0f / (1.0f + exp(-(float)b[b_idx * Hv + hv_idx]));
+    float sp = ab > 20.0f ? ab : metal::fast::log(1.0f + metal::fast::exp(ab));
+    float g = metal::fast::exp(-metal::fast::exp(A_log[hv_idx]) * sp);
+    float beta = metal::precise::divide(
+        1.0f, 1.0f + metal::fast::exp(-(float)b[b_idx * Hv + hv_idx]));
 
-    auto ci = conv_input + b_idx * K_size * conv_dim;
+/*CI*/
     float qn[n_per_t], kn[n_per_t];
     float qsq = 0.0f, ksq = 0.0f;
     for (int i = 0; i < n_per_t; ++i) {
@@ -383,17 +392,19 @@ _GDN_FUSED_DECODE_TEMPLATE = r"""
         int kch = key_dim + hk_idx * Dk + dk;
         float qa = 0.0f, ka = 0.0f;
         for (int w = 0; w < K_size; ++w) {
-            qa += (float)ci[w * conv_dim + qch] * conv_weight[w * conv_dim + qch];
-            ka += (float)ci[w * conv_dim + kch] * conv_weight[w * conv_dim + kch];
+            qa += CI(w, qch) * conv_weight[w * conv_dim + qch];
+            ka += CI(w, kch) * conv_weight[w * conv_dim + kch];
         }
         if (CONV_BF16) { qa = (float)(InT)qa; ka = (float)(InT)ka; }
-        float qs = qa * (1.0f / (1.0f + exp(-qa)));
-        float ks = ka * (1.0f / (1.0f + exp(-ka)));
+        float qs = qa * metal::precise::divide(1.0f, 1.0f + metal::fast::exp(-qa));
+        float ks = ka * metal::precise::divide(1.0f, 1.0f + metal::fast::exp(-ka));
         qn[i] = qs; kn[i] = ks; qsq += qs * qs; ksq += ks * ks;
     }
     qsq = simd_sum(qsq); ksq = simd_sum(ksq);
-    float qscale = inv_scale * inv_scale * rsqrt(qsq / (float)Dk + 1e-6f);
-    float kscale = inv_scale * rsqrt(ksq / (float)Dk + 1e-6f);
+    float qscale = inv_scale * inv_scale
+        * metal::fast::rsqrt(metal::precise::divide(qsq, (float)Dk) + 1e-6f);
+    float kscale = inv_scale
+        * metal::fast::rsqrt(metal::precise::divide(ksq, (float)Dk) + 1e-6f);
     for (int i = 0; i < n_per_t; ++i) { qn[i] *= qscale; kn[i] *= kscale; }
 
     float my_out[n_dv];
@@ -408,9 +419,9 @@ _GDN_FUSED_DECODE_TEMPLATE = r"""
         int vch = 2 * key_dim + hv_idx * Dv + dv;
         float va = 0.0f;
         for (int w = 0; w < K_size; ++w)
-            va += (float)ci[w * conv_dim + vch] * conv_weight[w * conv_dim + vch];
+            va += CI(w, vch) * conv_weight[w * conv_dim + vch];
         if (CONV_BF16) va = (float)(InT)va;
-        float v_val = va * (1.0f / (1.0f + exp(-va)));
+        float v_val = va * metal::precise::divide(1.0f, 1.0f + metal::fast::exp(-va));
         float kv_mem = 0.0f;
         for (int i = 0; i < n_per_t; ++i) { state[i] *= g; kv_mem += state[i] * kn[i]; }
         kv_mem = simd_sum(kv_mem);
@@ -420,26 +431,26 @@ _GDN_FUSED_DECODE_TEMPLATE = r"""
         out = simd_sum(out);
         for (int i = 0; i < n_per_t; ++i) o_state[n_per_t * lane + i] = (StT)state[i];
         my_out[td] = out;
-        if (lane == 0) my_sumsq += out * out;
+        if (lane == 0) my_sumsq = metal::fma(out, out, my_sumsq);
     }
 
     if (lane == 0) sumsq_sh[sg] = my_sumsq;
     threadgroup_barrier(mem_flags::mem_threadgroup);
     float tot = 0.0f;
     for (int s = 0; s < SG; ++s) tot += sumsq_sh[s];
-    float rms_denom = rsqrt(tot / (float)Dv + 1e-6f);
+    float rms_denom = metal::fast::rsqrt(metal::precise::divide(tot, (float)Dv) + 1e-6f);
 
     if (lane == 0) {
         for (int td = 0; td < n_dv; ++td) {
             int dv = sg * n_dv + td;
             float xn = my_out[td] * rms_denom * (float)norm_weight[dv];
             float zv = (float)z[(b_idx * Hv + hv_idx) * Dv + dv];
-            float sig = 1.0f / (1.0f + exp(-zv));
+            float sig = metal::precise::divide(1.0f, 1.0f + metal::fast::exp(-zv));
             float gate = GATE_SIGMOID ? sig : zv * sig;
             y[(b_idx * Hv + hv_idx) * Dv + dv] = (InT)(gate * xn);
         }
     }
-"""
+/*CS*/"""
 
 # The decode step after a verify round whose state is still a pending
 # replay (see set_gdn_replay): each state row first replays the R recorded
@@ -456,57 +467,209 @@ _GDN_DECODE_REPLAY = r"""
         }
 """
 
-_GDN_FUSED_DECODE_SRC = _GDN_FUSED_DECODE_TEMPLATE.replace("/*REPLAY*/\n", "")
-_GDN_FUSED_DECODE_REPLAY_SRC = _GDN_FUSED_DECODE_TEMPLATE.replace(
-    "/*REPLAY*/\n", _GDN_DECODE_REPLAY)
+# The conv window: one [K, C] input (conv_input), or the cached K - 1 rows
+# (conv_state) and the step's row (qkv) read in place, with the next
+# window's rows written to conv_out by one thread a channel, last. The same
+# float ops either way; the split form drops the concatenate and slice
+# copies.
+_GDN_CI_JOINED = """    auto ci = conv_input + b_idx * K_size * conv_dim;
+#define CI(w, ch) ((float)ci[(w) * conv_dim + (ch)])
+"""
+_GDN_CI_SPLIT = """    auto cs = conv_state + b_idx * (K_size - 1) * conv_dim;
+    auto cq = qkv + b_idx * conv_dim;
+    auto co = conv_out + b_idx * (K_size - 1) * conv_dim;
+#define CI(w, ch) ((w) < K_size - 1 ? (float)cs[(w) * conv_dim + (ch)] \\
+                                    : (float)cq[(ch)])
+"""
+_GDN_CS_QK = """    if ((TILED ? hv_idx < (uint)Hk : hv_idx % (Hv / Hk) == 0) && sg == 0) {
+        for (int i = 0; i < n_per_t; ++i) {
+            int qch = hk_idx * Dk + n_per_t * lane + i;
+            int kch = key_dim + qch;
+            for (int w = 0; w + 1 < K_size; ++w) {
+                co[w * conv_dim + qch] = (InT)CI(w + 1, qch);
+                co[w * conv_dim + kch] = (InT)CI(w + 1, kch);
+            }
+        }
+    }
+"""
+_GDN_CS_V = """    if (lane == 0) {
+        for (int td = 0; td < n_dv; ++td) {
+            int vch = 2 * key_dim + hv_idx * Dv + sg * n_dv + td;
+            for (int w = 0; w + 1 < K_size; ++w)
+                co[w * conv_dim + vch] = (InT)CI(w + 1, vch);
+        }
+    }
+"""
+
+
+def _gdn_decode_src(replay: bool, split: bool) -> str:
+    """The one-threadgroup-a-head form: a simdgroup takes Dv / SG rows in
+    turn and the threadgroup takes the gated norm. The spread form below
+    is built from it and keeps its bits."""
+    src = _GDN_FUSED_DECODE_TEMPLATE.replace(
+        "/*REPLAY*/\n", _GDN_DECODE_REPLAY if replay else "")
+    src = src.replace("/*CI*/\n", _GDN_CI_SPLIT if split else _GDN_CI_JOINED)
+    return src.replace("/*CS*/", _GDN_CS_QK + _GDN_CS_V if split else "")
+
+
+# The decode step over P threadgroups a value head, of SG simdgroups each
+# taking Dv / (P * SG) state rows, the row's float ops those of the form
+# above. A head's rows meet only in the gated output norm, so every
+# threadgroup writes its rows' outputs (o_raw), and the last threadgroup of
+# the head to finish takes the norm: a device counter a (row, head), zeroed
+# for the call and added to once by every threadgroup. The norm adds the
+# squares in the one-threadgroup form's order: NG groups of GS rows, a
+# group's squares in turn, then the groups in turn. Outputs, states and
+# windows are that form's bits.
+_GDN_SPREAD_NORM = r"""
+    atomic_thread_fence(mem_flags::mem_device, memory_order_seq_cst, thread_scope_device);
+    threadgroup uint last_sh;
+    threadgroup_barrier(mem_flags::mem_device);
+    if (lane == 0 && sg == 0) {
+        atomic_thread_fence(mem_flags::mem_device, memory_order_seq_cst, thread_scope_device);
+        uint old = atomic_fetch_add_explicit(
+            ((device atomic_uint*)cnt) + n, 1u, memory_order_relaxed);
+        last_sh = old == (uint)(P - 1) ? 1u : 0u;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (last_sh == 0u) return;
+    atomic_thread_fence(mem_flags::mem_device, memory_order_seq_cst, thread_scope_device);
+    threadgroup float o_sh[Dv];
+    threadgroup float g_sh[NG];
+    uint t = sg * 32 + lane;
+    for (uint r = t; r < (uint)Dv; r += SG * 32)
+        o_sh[r] = atomic_load_explicit(
+            ((device atomic_float*)o_raw) + n * Dv + r, memory_order_relaxed);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (t < (uint)NG) {
+        float s = 0.0f;
+        for (int i = 0; i < GS; ++i) { float o = o_sh[t * GS + i]; s = metal::fma(o, o, s); }
+        g_sh[t] = s;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float tot = 0.0f;
+    for (int s = 0; s < NG; ++s) tot += g_sh[s];
+    float rms_denom = metal::fast::rsqrt(metal::precise::divide(tot, (float)Dv) + 1e-6f);
+    for (uint r = t; r < (uint)Dv; r += SG * 32) {
+        float xn = o_sh[r] * rms_denom * (float)norm_weight[r];
+        float zv = (float)z[n * Dv + r];
+        float sig = metal::precise::divide(1.0f, 1.0f + metal::fast::exp(-zv));
+        float gate = GATE_SIGMOID ? sig : zv * sig;
+        y[n * Dv + r] = (InT)(gate * xn);
+    }
+"""
+
+
+def _sub(text: str, *pairs) -> str:
+    """``text`` with each (old, new) of ``pairs`` replaced, every old
+    found once."""
+    for a, b in pairs:
+        assert text.count(a) == 1, a
+        text = text.replace(a, b)
+    return text
+
+
+def _gdn_spread_src(replay: bool, split: bool) -> str:
+    head, rest = _GDN_FUSED_DECODE_TEMPLATE.split("    float my_out[n_dv];\n")
+    rows, tail = rest.split("    if (lane == 0) sumsq_sh[sg] = my_sumsq;\n")
+    assert tail.endswith("/*CS*/")
+    head = _sub(
+        head,
+        ("uint n = thread_position_in_grid.z;",
+         "uint part = thread_position_in_grid.z % P;\n"
+         "    uint n = thread_position_in_grid.z / P;"),
+        ("constexpr int n_dv = Dv / SG;",
+         "constexpr int rows_tg = Dv / P;\n    constexpr int n_dv = rows_tg / SG;"),
+        ("    threadgroup float sumsq_sh[SG];\n", ""))
+    rows = _sub(
+        rows,
+        ("    float my_sumsq = 0.0f;\n", ""),
+        ("int dv = sg * n_dv + td;", "int dv = part * rows_tg + sg * n_dv + td;"),
+        ("        my_out[td] = out;\n"
+         "        if (lane == 0) my_sumsq = metal::fma(out, out, my_sumsq);\n",
+         "        if (lane == 0)\n            atomic_store_explicit(((device atomic_float*)o_raw)"
+         " + n * Dv + dv, out, memory_order_relaxed);\n"))
+    cs = (_sub(_GDN_CS_QK, ("&& sg == 0)", "&& sg == 0 && part == 0)"))
+          + _sub(_GDN_CS_V, ("hv_idx * Dv + sg * n_dv + td;",
+                             "hv_idx * Dv + part * rows_tg + sg * n_dv + td;"))
+          if split else "")
+    src = head + rows + cs + _GDN_SPREAD_NORM
+    src = src.replace("/*REPLAY*/\n", _GDN_DECODE_REPLAY if replay else "")
+    return src.replace("/*CI*/\n", _GDN_CI_SPLIT if split else _GDN_CI_JOINED)
+
+
+_GDN_JOINED_INPUTS = ["conv_input", "conv_weight", "a", "b", "A_log",
+                      "dt_bias", "state_in", "z", "norm_weight"]
+_GDN_SPLIT_INPUTS = ["conv_state", "qkv", "conv_weight", "a", "b", "A_log",
+                     "dt_bias", "state_in", "z", "norm_weight"]
+_GDN_REPLAY_INPUTS = ["rd", "rk", "rg", "R"]
+
+
+def _gdn_decode_kernel(replay: bool, split: bool):
+    """The spread decode kernel: the window joined or split, with or
+    without a pending replay. Outputs y, the state, the next window (split
+    only) and o_raw, the rows' outputs before the norm."""
+    return _metal_kernel(
+        name=("gmlx_gated_delta_split_decode" if split
+              else "gmlx_gated_delta_fused_decode") + ("_replay" if replay else ""),
+        input_names=(_GDN_SPLIT_INPUTS if split else _GDN_JOINED_INPUTS)
+        + (_GDN_REPLAY_INPUTS if replay else []) + ["cnt"],
+        output_names=["y", "state_out"] + (["conv_out"] if split else []) + ["o_raw"],
+        source=_gdn_spread_src(replay, split),
+    )
+
 
 _gdn_fused_decode_kernel = (
-    _metal_kernel(
-        name="gmlx_gated_delta_fused_decode",
-        input_names=[
-            "conv_input",
-            "conv_weight",
-            "a",
-            "b",
-            "A_log",
-            "dt_bias",
-            "state_in",
-            "z",
-            "norm_weight",
-        ],
-        output_names=["y", "state_out"],
-        source=_GDN_FUSED_DECODE_SRC,
-    )
+    _gdn_decode_kernel(False, False) if mx.metal.is_available() else None)
+_gdn_fused_decode_replay_kernel = (
+    _gdn_decode_kernel(True, False) if mx.metal.is_available() else None)
+_gdn_split_decode_kernels = (
+    tuple(_gdn_decode_kernel(r, True) for r in (False, True))
     if mx.metal.is_available()
     else None
 )
 
-_gdn_fused_decode_replay_kernel = (
-    _metal_kernel(
-        name="gmlx_gated_delta_fused_decode_replay",
-        input_names=[
-            "conv_input",
-            "conv_weight",
-            "a",
-            "b",
-            "A_log",
-            "dt_bias",
-            "state_in",
-            "z",
-            "norm_weight",
-            "rd",
-            "rk",
-            "rg",
-            "R",
-        ],
-        output_names=["y", "state_out"],
-        source=_GDN_FUSED_DECODE_REPLAY_SRC,
-    )
-    if mx.metal.is_available()
-    else None
-)
+
+@lru_cache(maxsize=None)
+def gdn_decode_parts() -> int:
+    """Threadgroups a value head of the decode kernel at most
+    (``GMLX_GDN_DECODE_PARTS``, a power of two; 1 takes one threadgroup a
+    head)."""
+    n = env_int("GMLX_GDN_DECODE_PARTS", 8)
+    return n if n >= 1 and n & (n - 1) == 0 else 8
+
+
+def _gdn_decode_launch(Dv: int, SG: int) -> tuple[int, int]:
+    """(P, simdgroups) of the decode kernel: P threadgroups a head of 8
+    simdgroups, two rows a simdgroup at Dv = 128, P halved until 8
+    simdgroups split the head's share; else one threadgroup a head of the
+    norm order's SG simdgroups."""
+    P = gdn_decode_parts()
+    while P > 1:
+        if Dv % (P * 8) == 0:
+            return P, 8
+        P //= 2
+    return 1, SG
+
+
+def _gdn_decode_counts(n: int) -> mx.array:
+    """Zeroed decode counters (uint32, at least ``n``) for one call. A
+    head's threadgroups count in its slot and the last one takes the norm,
+    so calls in flight at once (independent calls in one command buffer,
+    or two streams) must not share an array: each call has its own. At
+    least 8: metal_kernel binds a smaller input in constant memory, which
+    the kernel cannot write."""
+    return mx.zeros((max(n, 8),), dtype=mx.uint32)
 
 _FUSED_DECODE_PATCH = ClassPatch()
+
+
+@lru_cache(maxsize=None)
+def _gdn_split_conv_on() -> bool:
+    """The split-window decode kernel (``GMLX_GDN_SPLIT_CONV=0`` keeps the
+    concatenated window)."""
+    from gmlx.envflags import env_bool
+    return env_bool("GMLX_GDN_SPLIT_CONV", True)
 
 
 def _live_cat(gdn, slot, members):
@@ -531,7 +694,37 @@ def _kv_heads_tiled(gdn) -> int:
     return int(bool(getattr(gdn, "gdn_kv_tiled", False)))
 
 
-def _gdn_fused_decode_body(self, inputs, cache, *, vlm_cache_advance=False):
+def _qkvz_one_row(gdn, inputs, x16=None):
+    """(qkv, z) of one row as one k-quant call on the file's merged
+    ``attn_qkv_gate`` rows, which both members view (``_qkvz_rows``, set
+    at install), else None: more rows, or a member replaced or wrapped
+    since (an adapter, a CPU pin). ``x16``: float32 ``inputs`` already in
+    the 16-bit dtype the call casts them to (``_x16_serves``), read in
+    their place."""
+    r = gdn.__dict__.get("_qkvz_rows")
+    if r is None or inputs.size != inputs.shape[-1]:
+        return None
+    fused, n, qm, zm, wq, wz = r
+    if (gdn.in_proj_qkv is not qm or gdn.in_proj_z is not zm
+            or qm["weight"] is not wq or zm["weight"] is not wz):
+        return None
+    from gmlx.load.modules import _kq_fused_device_ok
+
+    if not _kq_fused_device_ok(qm, zm):
+        return None
+    y = fused(x16 if _x16_serves(x16, inputs) else inputs)
+    return y[..., :n], y[..., n:]
+
+
+def _x16_serves(x16, inputs) -> bool:
+    """Whether ``x16`` stands for float32 ``inputs`` at a k-quant matmul,
+    which reads a float32 activation as bfloat16."""
+    return (x16 is not None and inputs.dtype == mx.float32
+            and x16.dtype == mx.bfloat16 and x16.shape == inputs.shape)
+
+
+def _gdn_fused_decode_body(self, inputs, cache, *, vlm_cache_advance=False,
+                           x16=None):
     """Shared fused S=1 gated-delta decode step. mlx-lm's ``GatedDeltaNet`` and
     mlx-vlm's ``Qwen3_5GatedDeltaNet`` share the attribute + cache layout, so both
     the text path and the (non-MTP) decode through the mlx-vlm target reuse this:
@@ -556,7 +749,10 @@ def _gdn_fused_decode_body(self, inputs, cache, *, vlm_cache_advance=False):
         a = zba[..., vd + hv:]
     else:
         # One rotation feeds both projections on a Hadamard-folded file.
-        qkv, z = shared_linears((self.in_proj_qkv, self.in_proj_z), inputs)
+        qkv_z = _qkvz_one_row(self, inputs, x16)
+        if qkv_z is None:
+            qkv_z = shared_linears((self.in_proj_qkv, self.in_proj_z), inputs)
+        qkv, z = qkv_z
         z = z.reshape(B, S, self.num_v_heads, self.head_v_dim)
         ba_w = _live_cat(self, "_gdn_ba_weight", ("in_proj_b", "in_proj_a"))
         if ba_w is not None:
@@ -576,7 +772,9 @@ def _gdn_fused_decode_body(self, inputs, cache, *, vlm_cache_advance=False):
             b = ba[..., :hv]
             a = ba[..., hv:]
         elif (ba_kq := _gdn_ba_kq(self)) is not None:
-            ba = ba_kq(inputs)
+            # ``x16`` (qwen4_exp): float32 ``inputs`` already in the
+            # 16-bit dtype the k-quant rows cast them to.
+            ba = ba_kq(x16 if _x16_serves(x16, inputs) else inputs)
             hv = self.num_v_heads
             b = ba[..., :hv]
             a = ba[..., hv:]
@@ -589,15 +787,26 @@ def _gdn_fused_decode_body(self, inputs, cache, *, vlm_cache_advance=False):
         if (cache is not None and cache[0] is not None)
         else mx.zeros((B, self.conv_kernel_size - 1, self.conv_dim), dtype=inputs.dtype)
     )
-    conv_input = mx.concatenate([conv_state, qkv], axis=1)
-    if cache is not None:
-        n_keep = self.conv_kernel_size - 1
-        if cache.lengths is not None:
-            ends = mx.clip(cache.lengths, 0, S)
-            positions = (ends[:, None] + mx.arange(n_keep))[..., None]
-            cache[0] = mx.take_along_axis(conv_input, positions, axis=1)
-        else:
-            cache[0] = mx.contiguous(conv_input[:, -n_keep:, :])
+    # The split window reads the cached rows and the step's row in place
+    # and writes the next window (GMLX_GDN_SPLIT_CONV=0 concatenates).
+    split = (_gdn_split_decode_kernels is not None and cache is not None
+             and getattr(cache, "lengths", None) is None
+             and _gdn_split_conv_on())
+    if split:
+        win = [conv_state, qkv]
+        in_dt = (conv_state[:0, :0] + qkv[:0, :0]).dtype
+    else:
+        conv_input = mx.concatenate([conv_state, qkv], axis=1)
+        win = [conv_input]
+        in_dt = conv_input.dtype
+        if cache is not None:
+            n_keep = self.conv_kernel_size - 1
+            if cache.lengths is not None:
+                ends = mx.clip(cache.lengths, 0, S)
+                positions = (ends[:, None] + mx.arange(n_keep))[..., None]
+                cache[0] = mx.take_along_axis(conv_input, positions, axis=1)
+            else:
+                cache[0] = mx.contiguous(conv_input[:, -n_keep:, :])
 
     cw = getattr(self, "_gdn_decode_conv_weight", None)
     if cw is None or cw[0] != id(self.conv1d.weight):
@@ -613,10 +822,14 @@ def _gdn_fused_decode_body(self, inputs, cache, *, vlm_cache_advance=False):
     if pend is not None:
         state, records, steps = pend
         kernel, replay = _gdn_fused_decode_replay_kernel, [*records, steps]
+    if split:
+        kernel = _gdn_split_decode_kernels[int(pend is not None)]
     tiled = _kv_heads_tiled(self)
-    y, state = kernel(
+    Hv = self.num_v_heads
+    P, SGL = _gdn_decode_launch(Dv, SG)
+    outs = kernel(
         inputs=[
-            conv_input,
+            *win,
             conv_weight,
             a,
             b,
@@ -626,26 +839,37 @@ def _gdn_fused_decode_body(self, inputs, cache, *, vlm_cache_advance=False):
             z,
             self.norm.weight,
             *replay,
+            _gdn_decode_counts(B * Hv),
         ],
         template=[
-            ("InT", conv_input.dtype),
+            ("InT", in_dt),
             ("StT", state.dtype),
             ("Dk", self.head_k_dim),
             ("Dv", Dv),
             ("Hk", self.num_k_heads),
-            ("Hv", self.num_v_heads),
+            ("Hv", Hv),
             ("K_size", self.conv_kernel_size),
-            ("SG", SG),
+            ("P", P),
+            ("SG", SGL),
+            # The norm's order: SG groups of Dv / SG rows.
+            ("NG", SG),
+            ("GS", Dv // SG),
             ("TILED", tiled),
             ("CONV_BF16", 1),
             # output gate: silu(z) (qwen3.5) or sigmoid(z) (qwen4exp)
             ("GATE_SIGMOID", int(bool(getattr(self, "gdn_gate_sigmoid", False)))),
         ],
-        grid=(32, SG, B * self.num_v_heads),
-        threadgroup=(32, SG, 1),
-        output_shapes=[(B, 1, self.num_v_heads, Dv), state.shape],
-        output_dtypes=[conv_input.dtype, state.dtype],
+        grid=(32, SGL, B * Hv * P),
+        threadgroup=(32, SGL, 1),
+        output_shapes=[(B, 1, Hv, Dv), state.shape] + (
+            [(B, self.conv_kernel_size - 1, self.conv_dim)] if split else [])
+        + [(B * Hv * Dv,)],
+        output_dtypes=[in_dt, state.dtype] + ([in_dt] if split else [])
+        + [mx.float32],
     )
+    y, state = outs[0], outs[1]
+    if split:
+        cache[0] = outs[2]
     if cache is not None:
         cache[1] = state
         cache.advance(S)
@@ -957,7 +1181,7 @@ _GDN_VERIFY_SCAN_TEMPLATE = r"""
     constexpr int conv_dim = 2 * key_dim + value_dim;
     constexpr int rows_per_tg = SGS * RPS;
     constexpr int NTG = Dv / rows_per_tg;
-    const float inv_scale = rsqrt((float)Dk);
+    const float inv_scale = metal::fast::rsqrt((float)Dk);
 
     uint lane = thread_position_in_threadgroup.x;
     uint sgl  = thread_position_in_threadgroup.y;
@@ -970,7 +1194,7 @@ _GDN_VERIFY_SCAN_TEMPLATE = r"""
     uint Tn = (uint)T;
     int row0 = (int)(part * rows_per_tg + sgl * RPS);
 
-    float A = exp((float)A_log[hv_idx]);
+    float A = metal::fast::exp((float)A_log[hv_idx]);
     float dtb = (float)dt_bias[hv_idx];
 
     uint Tin = Tn + (K_size - 1);
@@ -987,9 +1211,10 @@ _GDN_VERIFY_SCAN_TEMPLATE = r"""
         // one combined gemv upstream instead of two tiny dispatches.
         uint ba_base = ((b_idx * Tn + t) * 2) * Hv;
         float ab = (float)ba[ba_base + Hv + hv_idx] + dtb;
-        float sp = ab > 20.0f ? ab : log(1.0f + exp(ab));
-        float g = exp(-A * sp);
-        float beta = 1.0f / (1.0f + exp(-(float)ba[ba_base + hv_idx]));
+        float sp = ab > 20.0f ? ab : metal::fast::log(1.0f + metal::fast::exp(ab));
+        float g = metal::fast::exp(-A * sp);
+        float beta = metal::precise::divide(
+            1.0f, 1.0f + metal::fast::exp(-(float)ba[ba_base + hv_idx]));
 
         auto ci_t = ci_b + t * conv_dim;
         float qn[n_per_t], kn[n_per_t];
@@ -1004,13 +1229,15 @@ _GDN_VERIFY_SCAN_TEMPLATE = r"""
                 ka += (float)ci_t[w * conv_dim + kch] * conv_weight[w * conv_dim + kch];
             }
             if (CONV_BF16) { qa = (float)(InT)qa; ka = (float)(InT)ka; }
-            float qs = qa * (1.0f / (1.0f + exp(-qa)));
-            float ks = ka * (1.0f / (1.0f + exp(-ka)));
+            float qs = qa * metal::precise::divide(1.0f, 1.0f + metal::fast::exp(-qa));
+            float ks = ka * metal::precise::divide(1.0f, 1.0f + metal::fast::exp(-ka));
             qn[i] = qs; kn[i] = ks; qsq += qs * qs; ksq += ks * ks;
         }
         qsq = simd_sum(qsq); ksq = simd_sum(ksq);
-        float qscale = inv_scale * inv_scale * rsqrt(qsq / (float)Dk + 1e-6f);
-        float kscale = inv_scale * rsqrt(ksq / (float)Dk + 1e-6f);
+        float qscale = inv_scale * inv_scale
+            * metal::fast::rsqrt(metal::precise::divide(qsq, (float)Dk) + 1e-6f);
+        float kscale = inv_scale
+            * metal::fast::rsqrt(metal::precise::divide(ksq, (float)Dk) + 1e-6f);
         for (int i = 0; i < n_per_t; ++i) { qn[i] *= qscale; kn[i] *= kscale; }
 /*STEP*/
         for (int r = 0; r < RPS; ++r) {
@@ -1020,7 +1247,7 @@ _GDN_VERIFY_SCAN_TEMPLATE = r"""
             for (int w = 0; w < K_size; ++w)
                 va += (float)ci_t[w * conv_dim + vch] * conv_weight[w * conv_dim + vch];
             if (CONV_BF16) va = (float)(InT)va;
-            float v_val = va * (1.0f / (1.0f + exp(-va)));
+            float v_val = va * metal::precise::divide(1.0f, 1.0f + metal::fast::exp(-va));
             float kv_mem = 0.0f;
             for (int i = 0; i < n_per_t; ++i) { st[r][i] *= g; kv_mem += st[r][i] * kn[i]; }
             kv_mem = simd_sum(kv_mem);
@@ -1140,11 +1367,11 @@ _GDN_VERIFY_GATE_SRC = r"""
     float ss = 0.0f;
     for (int i = 0; i < n_per_t; ++i) { v[i] = prow[i]; ss += v[i] * v[i]; }
     ss = simd_sum(ss);
-    float rms_denom = rsqrt(ss / (float)Dv + 1e-6f);
+    float rms_denom = metal::fast::rsqrt(metal::precise::divide(ss, (float)Dv) + 1e-6f);
     for (int i = 0; i < n_per_t; ++i) {
         float xn = v[i] * rms_denom * (float)norm_weight[n_per_t * lane + i];
         float zv = (float)zrow[i];
-        float sig = 1.0f / (1.0f + exp(-zv));
+        float sig = metal::precise::divide(1.0f, 1.0f + metal::fast::exp(-zv));
         float gate = GATE_SIGMOID ? sig : zv * sig;
         y[(size_t)row * Dv + n_per_t * lane + i] = (InT)(gate * xn);
     }
@@ -1347,7 +1574,7 @@ _GDN_VERIFY_V2_SRC = r"""
     constexpr int RPSG = Dv / NSG;
     constexpr int PASSES = (SMAX + NSG - 1) / NSG;
     constexpr int KEEP = K_size - 1;
-    const float inv_scale = rsqrt((float)Dk);
+    const float inv_scale = metal::fast::rsqrt((float)Dk);
 
     uint lane = thread_position_in_threadgroup.x;
     uint sg   = thread_position_in_threadgroup.y;
@@ -1367,7 +1594,7 @@ _GDN_VERIFY_V2_SRC = r"""
     threadgroup float g_sh[SMAX];
     threadgroup float beta_sh[SMAX];
 
-    float A = exp((float)A_log[hv_idx]);
+    float A = metal::fast::exp((float)A_log[hv_idx]);
     float dtb = (float)dt_bias[hv_idx];
     auto cb = conv_base + (uint)b_idx * KEEP * conv_dim;
     auto pqb = pq + (uint)b_idx * (uint)pq_shape[1] * conv_dim;
@@ -1436,9 +1663,9 @@ _GDN_VERIFY_V2_SRC = r"""
             bv = (float)ba[ba_base + hv_idx]; av = (float)ba[ba_base + Hv + hv_idx];
         }
         float ab = av + dtb;
-        float sp = ab > 20.0f ? ab : log(1.0f + exp(ab));
-        float g = exp(-A * sp);
-        float beta = 1.0f / (1.0f + exp(-bv));
+        float sp = ab > 20.0f ? ab : metal::fast::log(1.0f + metal::fast::exp(ab));
+        float g = metal::fast::exp(-A * sp);
+        float beta = metal::precise::divide(1.0f, 1.0f + metal::fast::exp(-bv));
 
         float qn[n_per_t], kn[n_per_t];
         float qsq = 0.0f, ksq = 0.0f;
@@ -1452,8 +1679,8 @@ _GDN_VERIFY_V2_SRC = r"""
                 ka += (float)tap[w][kch] * conv_weight[w * conv_dim + kch];
             }
             if (CONV_BF16) { qa = (float)(InT)qa; ka = (float)(InT)ka; }
-            float qs = qa * (1.0f / (1.0f + exp(-qa)));
-            float ks = ka * (1.0f / (1.0f + exp(-ka)));
+            float qs = qa * metal::precise::divide(1.0f, 1.0f + metal::fast::exp(-qa));
+            float ks = ka * metal::precise::divide(1.0f, 1.0f + metal::fast::exp(-ka));
             qn[i] = qs; kn[i] = ks; qsq += qs * qs; ksq += ks * ks;
         }
         float vv[v_per_t];
@@ -1463,11 +1690,13 @@ _GDN_VERIFY_V2_SRC = r"""
             for (int w = 0; w < K_size; ++w)
                 va += (float)tap[w][vch] * conv_weight[w * conv_dim + vch];
             if (CONV_BF16) va = (float)(InT)va;
-            vv[i] = va * (1.0f / (1.0f + exp(-va)));
+            vv[i] = va * metal::precise::divide(1.0f, 1.0f + metal::fast::exp(-va));
         }
         qsq = simd_sum(qsq); ksq = simd_sum(ksq);
-        float qscale = inv_scale * inv_scale * rsqrt(qsq / (float)Dk + 1e-6f);
-        float kscale = inv_scale * rsqrt(ksq / (float)Dk + 1e-6f);
+        float qscale = inv_scale * inv_scale
+            * metal::fast::rsqrt(metal::precise::divide(qsq, (float)Dk) + 1e-6f);
+        float kscale = inv_scale
+            * metal::fast::rsqrt(metal::precise::divide(ksq, (float)Dk) + 1e-6f);
         uint rt = ((uint)b_idx * RSTRIDE + t) * Hv + hv_idx;
         for (int i = 0; i < n_per_t; ++i) {
             qn[i] *= qscale; kn[i] *= kscale;
@@ -1569,12 +1798,12 @@ _GDN_VERIFY_V2_SRC = r"""
             ss += ov[i] * ov[i];
         }
         ss = simd_sum(ss);
-        float rms_denom = rsqrt(ss / (float)Dv + 1e-6f);
+        float rms_denom = metal::fast::rsqrt(metal::precise::divide(ss, (float)Dv) + 1e-6f);
         uint row = ((uint)b_idx * Tn + t) * Hv + hv_idx;
         for (int i = 0; i < v_per_t; ++i) {
             float xn = ov[i] * rms_denom * (float)norm_weight[v_per_t * lane + i];
             float zv = (float)z[row * Dv + v_per_t * lane + i];
-            float sig = 1.0f / (1.0f + exp(-zv));
+            float sig = metal::precise::divide(1.0f, 1.0f + metal::fast::exp(-zv));
             float gate = GATE_SIGMOID ? sig : zv * sig;
             y[row * Dv + v_per_t * lane + i] = (InT)(gate * xn);
         }
@@ -1668,6 +1897,8 @@ def gdn_conv_window(base: mx.array, rows: mx.array, steps) -> mx.array:
     hist = mx.concatenate([base, rows], axis=1)
     if isinstance(steps, int):
         return mx.contiguous(hist[:, steps:steps + keep])
+    if not isinstance(steps, mx.array):
+        steps = mx.array([int(t) for t in steps], dtype=mx.int32)
     idx = steps[:, None] + mx.arange(keep, dtype=mx.int32)[None, :]
     return mx.take_along_axis(hist, idx[..., None], axis=1)
 
@@ -1922,6 +2153,93 @@ _F16_HEAD_GEMV = (
 )
 
 
+# The head gemv's sums (8 lanes a row, 8 inputs a lane a 64-input step,
+# summed in order, then the 3-level shuffle) with whole 8-input loads, U
+# steps of weight loads issued ahead, S simdgroups a threadgroup, and the
+# M rows taken T at a time across the grid, which keeps a lane's
+# registers off the stack from 9 rows up. A row's sums are those of
+# _F16_HEAD_GEMV whatever U, S and T are. K a multiple of 8.
+_F16_HEAD_ROWS = (
+    _metal_kernel(
+        name="gmlx_f16_head_gemv_rows",
+        input_names=["x", "w"],
+        output_names=["y"],
+        header="#include <metal_simdgroup>\nusing namespace metal;\n",
+        source=r"""
+        constexpr int KSTEP = 64;
+        const int sg = int(simdgroup_index_in_threadgroup);
+        const int lid = int(thread_index_in_simdgroup);
+        const int lane = lid % 8;
+        const int row = (int(threadgroup_position_in_grid.y) * S + sg) * 4 + lid / 8;
+        const int b_idx = int(threadgroup_position_in_grid.z) / PASSES;
+        const int t0 = (int(threadgroup_position_in_grid.z) % PASSES) * T;
+        const device TX* xb = x + (b_idx * M + t0) * K + lane * 8;
+        const device TW* wb = w + (size_t)min(row, N_SIZE - 1) * K + lane * 8;
+        float res[T];
+        for (int t = 0; t < T; ++t) res[t] = 0.0f;
+        for (int k0 = 0; k0 < K; k0 += KSTEP * U) {
+            float wv[U][8];
+            for (int u = 0; u < U; ++u) {
+                const int k = k0 + u * KSTEP;
+                if (k + lane * 8 < K) {
+                    const vec<TW, 4> lo = *(const device vec<TW, 4>*)(wb + k);
+                    const vec<TW, 4> hi = *(const device vec<TW, 4>*)(wb + k + 4);
+                    for (int j = 0; j < 4; ++j) {
+                        wv[u][j] = float(lo[j]);
+                        wv[u][4 + j] = float(hi[j]);
+                    }
+                }
+            }
+            for (int u = 0; u < U; ++u) {
+                const int k = k0 + u * KSTEP;
+                if (k + lane * 8 < K) {
+                    for (int t = 0; t < T; ++t) {
+                        if (t0 + t < M) {
+                            const float4 xl = float4(*(const device vec<TX, 4>*)(xb + t * K + k));
+                            const float4 xh = float4(*(const device vec<TX, 4>*)(xb + t * K + k + 4));
+                            const float xv[8] = {xl[0], xl[1], xl[2], xl[3],
+                                                 xh[0], xh[1], xh[2], xh[3]};
+                            float acc = 0.0f;
+                            for (int j = 0; j < 8; ++j) acc += wv[u][j] * xv[j];
+                            res[t] += acc;
+                        }
+                    }
+                }
+            }
+        }
+        for (int t = 0; t < T; ++t) {
+            float s = res[t];
+            for (int off = 4; off >= 1; off >>= 1) s += simd_shuffle_down(s, off);
+            if (lane == 0 && row < N_SIZE && t0 + t < M)
+                y[(b_idx * M + t0 + t) * N_SIZE + row] = TX(s);
+        }
+        """,
+    )
+    if mx.metal.is_available()
+    else None
+)
+
+
+# GMLX_F16_HEAD_ROWS=0 keeps the first head gemv kernel (same sums).
+_HEAD_ROWS_ON = env_bool("GMLX_F16_HEAD_ROWS", True)
+
+
+def _head_rows_plan(M: int, N: int = 0) -> tuple[int, int, int]:
+    """(rows a pass T, weight steps ahead U, simdgroups S) for M rows of
+    N outputs. A 4-row pass that ends short of 4 rows is two to three
+    times slower than these plans at 5 to 7 rows, and from 8192 outputs
+    one pass is the fastest at 5 to 8 rows."""
+    if M <= 4:
+        return M, 2, 4
+    if M <= 8:
+        if N >= 8192:
+            return M, 1, 2
+        if M <= 6:
+            return 3, 2, 4
+        return (2, 2, 4) if M == 7 else (4, 2, 4)
+    return 8, 1, 2
+
+
 def _f16_head_gemv(x, w):
     """x [B, M, K], w [N, K] (dense bf16/f16) -> [B, M, N] == x @ w.T.
     M-stationary GEMV-ext; ~95% of peak at M=2..8 where mx.matmul is ~68%."""
@@ -1929,6 +2247,20 @@ def _f16_head_gemv(x, w):
         return x @ w.T
     B, M, Kd = x.shape
     Nd = w.shape[0]
+    if _HEAD_ROWS_ON and _F16_HEAD_ROWS is not None and Kd % 8 == 0:
+        T, U, S = _head_rows_plan(int(M), int(Nd))
+        passes = (M + T - 1) // T
+        tiles = (Nd + 4 * S - 1) // (4 * S)
+        return _F16_HEAD_ROWS(
+            inputs=[mx.contiguous(x), w],
+            template=[("TX", x.dtype), ("TW", w.dtype), ("M", int(M)),
+                      ("K", int(Kd)), ("N_SIZE", int(Nd)), ("T", T), ("U", U),
+                      ("S", S), ("PASSES", passes)],
+            grid=(32, S * tiles, B * passes),
+            threadgroup=(32, S, 1),
+            output_shapes=[(B, M, Nd)],
+            output_dtypes=[x.dtype],
+        )[0]
     BN = (32 // 8) * 2  # ROWS_PER_SG * NSG
     n_groups = (Nd + BN - 1) // BN
     return _F16_HEAD_GEMV(
@@ -2015,8 +2347,27 @@ def _gdn_fused_verify_call(
     return _gdn_fused_verify_body(self, inputs, mask, cache, gdn_sink)
 
 
+def _verify_conv_state(state, inputs, qkv, stream_dtype=None):
+    """The conv state a fused verify concatenates with its ``qkv`` rows.
+    A wide verify runs 16-bit streams (bf16 past 8 rows) on a state the
+    narrow float32 calls before it left float32; concatenated, it would
+    run the conv, the output and the streams after it float32, where the
+    hc prefill kernels decline, so the state takes the rows' dtype, as
+    the plain call's does (_conv_state_in). The dtype is the streams'
+    (``stream_dtype``, where the hc mixer narrowed ``inputs`` from
+    float32 streams) or the inputs', as the plain call decides it. A
+    float32 call keeps the state the concatenation promotes: its k-quant
+    rows are bf16 off float32 inputs, and a cast to them would round a
+    wider state."""
+    dt = stream_dtype or inputs.dtype
+    if (dt in (mx.bfloat16, mx.float16) and qkv.dtype == dt
+            and state.dtype.size > dt.size):
+        return state.astype(dt)
+    return state
+
+
 def _gdn_fused_verify_body(self, inputs, mask, cache, gdn_sink, *, records=False,
-                           v2=False):
+                           v2=False, stream_dtype=None):
     """Fused multi-position verify forward, shared by the class patch
     (stock fallback loads) and the owned GatedDeltaNet class. Callers
     guarantee the route conditions: sink set, S>1, kernel available,
@@ -2028,7 +2379,10 @@ def _gdn_fused_verify_body(self, inputs, mask, cache, gdn_sink, *, records=False
 
     ``v2`` runs the one-kernel form where it applies (_gdn_verify_v2): the
     sink carries a GdnRecords and a GdnConvRows, which the caller's
-    rollback must know (the qwen4_exp one does)."""
+    rollback must know (the qwen4_exp one does).
+
+    ``stream_dtype``: the residual streams' dtype where the hc mixer
+    narrowed ``inputs`` from it (_verify_conv_state)."""
     B, S, _ = inputs.shape
     Dv = self.head_v_dim
 
@@ -2100,6 +2454,9 @@ def _gdn_fused_verify_body(self, inputs, mask, cache, gdn_sink, *, records=False
             axis=-1,
         )
     z = z.reshape(B, S, self.num_v_heads, Dv)
+    if cache is not None and cache[0] is not None:
+        cache[0] = _verify_conv_state(cache[0], inputs, mixed_qkv,
+                                      stream_dtype)
     if v2:
         out = _gdn_verify_v2(self, inputs, mixed_qkv, ba, z, mask, cache, gdn_sink,
                              ba_weight=cba[1] if ba is None else None)

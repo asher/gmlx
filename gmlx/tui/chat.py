@@ -1493,8 +1493,15 @@ def _slash_thinking(cmd, arg, state):
                         if k in tkw), "on" if state.thinking_prefill else "default")
         print(f"[chat] thinking = {current}")
         return None
+    from .reasoning import effort_dialect
+
     for k in _THINKING_SWITCH_KEYS:
         tkw.pop(k, None)
+    # Where off is an effort level (Inkling, Qwen4), it is the switch too.
+    dialect = effort_dialect(state.template_text)
+    if (dialect is not None and dialect[1] is not None
+            and tkw.get("reasoning_effort") == dialect[1]):
+        tkw.pop("reasoning_effort")
     state.thinking_prefill = ""
     if state.thinking_off_budget:
         state.thinking_budget = None
@@ -3618,11 +3625,13 @@ def _load_chat_backend(args, kv_kwargs, *, speculative: bool,
     check_or_exit(args.gguf,
                   streaming=getattr(args, "stream_experts", False),
                   kv_fp16=args_kv_fp16(args))
+    from gmlx.commands.cli import stream_placement
     from gmlx.serve.memory import apply_local_cache_limit
 
     apply_local_cache_limit(
         (args.gguf, args.mmproj, getattr(args, "draft_gguf", None)),
-        verbose=getattr(args, "verbose", False))
+        verbose=getattr(args, "verbose", False),
+        stream=stream_placement(args))
     if vlm_mtp:
         return _backend_vlm_mtp(args, kv_kwargs)
     if args.mmproj is not None:

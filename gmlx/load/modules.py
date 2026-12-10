@@ -47,8 +47,10 @@ from . import expert_store
 import gmlx.lora_rows as lora_rows
 from gmlx import mlx_guards
 from .dtypes import activation_dtype
-from gmlx.envflags import env_bool, env_choice, env_float, env_int
+from gmlx.envflags import (env_auto_bool, env_bool, env_choice, env_float,
+                           env_int)
 from .transforms import qk_permute_wire
+from . import router_one as _router_one
 
 _SWITCH_TYPES = None
 
@@ -190,19 +192,84 @@ _FUSED_MOE_F32_ACT = mx.bfloat16
 ABSENT_ID = 0x80000000
 
 
+# Rows up to which the float32 router runs as 16-row skinny chunks; past
+# it the chunks' weight rereads cost more than the TF32 GEMM.
+_ROUTER_F32_MAX_ROWS = 64
+
+
 def _router_logits(kq, xf: mx.array, rc: mx.array) -> mx.array:
-    """``xf @ rc.T`` in float32 for the fused router, ``xf`` [t, D]."""
+    """``xf @ rc.T`` in float32 for the fused router, ``xf`` [t, D]. Past
+    16 rows, up to _ROUTER_F32_MAX_ROWS, the skinny kernel runs a 16-row
+    chunk at a time: the f32 matmul there is TF32, and a row in a wide
+    decode batch picked other experts than it does alone."""
     t = xf.shape[0]
     if (
         _FUSED_MOE_SKINNY_ROUTER
-        and 2 <= t <= 16
+        and 2 <= t <= _ROUTER_F32_MAX_ROWS
         and xf.shape[-1] % 4 == 0
         and rc.dtype == mx.float32
         and xf.dtype in (mx.float16, mx.bfloat16, mx.float32)
         and hasattr(kq, "skinny_matmul")
     ):
-        return kq.skinny_matmul(xf, rc)
+        if t <= 16:
+            return kq.skinny_matmul(xf, rc)
+        return mx.concatenate([kq.skinny_matmul(xf[i:i + 16], rc)
+                               for i in range(0, t, 16)], axis=0)
     return xf.astype(rc.dtype) @ rc.T
+
+# The fused router at token widths up to 16 as one op
+# (kq.moe_router_matmul_topk: the skinny_matmul kernels and the router
+# epilogue, with no logits array), for a block class that opts in
+# (kq_router_mm). At 2..16 rows its outputs are those of the two ops it
+# replaces. At one row the logits leave MLX's matvec for the kernel that
+# wider calls already run, a rounding-level change that saves a cast and
+# a matmul launch a layer. GMLX_KQ_ROUTER_MM=0 keeps the two ops.
+_FUSED_MOE_ROUTER_MM = env_bool("GMLX_KQ_ROUTER_MM", True)
+
+
+def _router_topk(kq, xf: mx.array, rc: mx.array, top_k: int, norm: bool,
+                 mm: bool = False, rc16=None):
+    """The fused router's picks and scores for ``xf`` [t, D]: experts
+    ``[t, top_k]`` and scores ``[t, top_k + 1]``, the shared gate last.
+    One row of a block that opts in takes gmlx's one-kernel copy of
+    kq.moe_router_matmul_topk (router_one), with the op's bits. With
+    lane rows (``rc16``), up to 16 rows take that kernel's lane form,
+    whose logits round in another order."""
+    t = xf.shape[0]
+    if (
+        mm
+        and rc16 is not None
+        and _FUSED_MOE_ROUTER_MM
+        and _FUSED_MOE_SKINNY_ROUTER
+        and _router_one.takes_lane(xf, rc16, top_k)
+    ):
+        # A model that passes its lane rows (router_one.lane_rows) takes
+        # the logits in the lane order, each row of up to 16 as it routes
+        # alone.
+        return _router_one.router_topk_lane(xf, rc16, top_k, norm)
+    if (
+        mm
+        and _FUSED_MOE_ROUTER_MM
+        and _FUSED_MOE_SKINNY_ROUTER
+        and _router_one.takes(xf, rc, top_k)
+    ):
+        return _router_one.router_topk(xf, rc, top_k, norm)
+    if (
+        mm
+        and _FUSED_MOE_ROUTER_MM
+        and _FUSED_MOE_SKINNY_ROUTER
+        and t <= 16
+        and xf.shape[-1] % 4 == 0
+        and rc.dtype == mx.float32
+        and rc.shape[0] <= 1025
+        and xf.dtype in (mx.float16, mx.bfloat16, mx.float32)
+        and hasattr(kq, "moe_router_matmul_topk")
+    ):
+        return kq.moe_router_matmul_topk(xf, rc, top_k, norm)
+    return kq.moe_router_topk(_router_logits(kq, xf, rc), top_k, norm)
+
+
+router_lane_rows = _router_one.lane_rows
 
 # Decoder-layer glue fusion (fused residual+rmsnorm dispatch cuts around the
 # gemma-4 layer body) on top of _FUSED_MOE_ENABLED; separate for A/B
@@ -228,10 +295,19 @@ _GATEUP_CONCAT_ENABLED = env_bool("GMLX_MOE_GATEUP_CONCAT", True)
 # (gather_mix) after the down gather. GMLX_MOE_MIX_PREFILL=0 keeps the
 # eager unsort and mix.
 _MIX_PREFILL_ENABLED = env_bool("GMLX_MOE_MIX_PREFILL", True)
+# Sorted-prefill MoE of a block that mixes in the activation dtype: the
+# same three steps as one kernel with the op chain's bits
+# (kq_prefill_mixed). GMLX_MOE_MIX_BITS=0 keeps the ops.
+_MIX_BITS_ENABLED = env_bool("GMLX_MOE_MIX_BITS", True)
 # Sorted-prefill MoE: the gate and up gathers read each token's row through
-# the sort's row map instead of a sorted copy of the activations, where the
-# installed mlx-kquant takes x_rows. GMLX_MOE_ROW_MAP=0 builds the copy.
-_ROW_MAP_ENABLED = env_bool("GMLX_MOE_ROW_MAP", True)
+# the sort's row map, where the installed mlx-kquant takes x_rows, or a
+# sorted copy of the activations. The copy measured faster on q4_k and q6_k
+# experts (gemma-4-26B-A4B UD-Q4_K_XL by 1%, Hy4-flash Q6_K by 3.5%) and
+# slower on q4_1 (flint, by 3.6%), so unset, those two codecs take the copy
+# and every other codec the map. GMLX_MOE_ROW_MAP=1 maps every codec, 0
+# copies for every codec.
+_ROW_MAP_ENABLED = env_auto_bool("GMLX_MOE_ROW_MAP")
+_ROW_COPY_CODECS = frozenset({"q4_k", "q6_k"})
 _GATEUP_CONCAT_MAX_MB = env_int("GMLX_MOE_GATEUP_CONCAT_MAX_MB", 2048)
 # The copy is built at the first sorted-prefill call, when the weights are
 # resident and the live memory is known. It must leave this much room under
@@ -1046,6 +1122,33 @@ def _make_fused_kquant(base_cls, caps):
                 **_down_scale_kw(down))
             return y.reshape(t, k, y.shape[-1])
 
+        def kq_h_down(self, x, indices):
+            """``(h, down weight, idx, ydown)`` of a call ``__call__`` runs
+            as the GLU gather and the plain q8_0 down gather: the GLU rows
+            ``h`` [t, k, I] and their ids ``idx`` [t, k], for a caller that
+            runs the down gather in a kernel of its own, and ``ydown()``,
+            the call's result. None for any other call."""
+            down = self.down_proj
+            k = indices.shape[-1]
+            if (not self._kq_fused_forward(indices.size // k)
+                    or not self._fused_ok(x, indices)
+                    or down.kquant_type != "q8_0" or "bias" in down
+                    or getattr(down, "out_scale", None) is not None
+                    or getattr(down, "_kq_lora", None) is not None
+                    or getattr(self, "_kq_arena_rows", False)
+                    or getattr(self, "_kq_weights_swapped", False)):
+                return None
+            if x.dtype == mx.float32:
+                x = x.astype(_FUSED_MOE_F32_ACT)
+            idx = indices.reshape(indices.size // k, k)
+            hx = self._fused_h(x.reshape(idx.shape[0], x.shape[-1]), idx)
+
+            def ydown():
+                y = self._fused_down(hx, idx)
+                return y.reshape(*indices.shape, y.shape[-1])
+
+            return hx, down.weight, idx, ydown
+
         def _fused_rows(self, x, idx):
             """Unmixed ``(t, k, N)`` through kernels that give each row
             the same result at every call width. The GLU and down gathers
@@ -1125,6 +1228,26 @@ def _make_fused_kquant(base_cls, caps):
             GMLX_MOE_MIX_PREFILL the unsort and the score-weighted sum
             run as one dispatch (kq.gather_mix) and the result comes back
             mixed, [..., N]."""
+            gu = self._kq_gate_up_concat(indices)
+            if gu is None:
+                return None
+            from gmlx._vendor.mlx_lm.models.switch_layers import (
+                _scatter_unsort)
+            xs, idx, inv_order, rkw = _sorted_rows(x, indices, (gu,))
+            h = gu(xs, idx, sorted_indices=True, **rkw)
+            half = h.shape[-1] // 2
+            x_gate, x_up = h[..., :half], h[..., half:]
+            y = self.down_proj(
+                self.activation(x_up, x_gate), idx, sorted_indices=True)
+            if self._kq_mix_prefill_ok(indices, scores):
+                return self._kq_mix_sorted(x, y, inv_order, indices, scores)
+            y = _scatter_unsort(y, inv_order, indices.shape)
+            return y.squeeze(-2)
+
+        def _kq_gate_up_concat(self, indices):
+            """The concatenated gate+up stack a sorted-prefill call of
+            ``indices`` gathers once, built on the first eligible call,
+            or None (two gathers)."""
             if (not _GATEUP_CONCAT_ENABLED or indices.size < 64
                     or self.training
                     or getattr(self, "_kq_weights_swapped", False)):
@@ -1144,18 +1267,66 @@ def _make_fused_kquant(base_cls, caps):
                 gu = _build_gateup_concat(self)
                 object.__setattr__(self, "_kq_gate_up", gu)
                 object.__setattr__(self, "_kq_gate_up_pending", False)
-            from gmlx._vendor.mlx_lm.models.switch_layers import (
-                _scatter_unsort)
-            xs, idx, inv_order, rkw = _sorted_rows(x, indices, (gu,))
-            h = gu(xs, idx, sorted_indices=True, **rkw)
-            half = h.shape[-1] // 2
-            x_gate, x_up = h[..., :half], h[..., half:]
+            return gu
+
+        def _kq_fused_forward(self, n_tokens: int) -> bool:
+            """Whether ``__call__`` of ``n_tokens`` runs this class's
+            forward and nothing else: its own, or a streaming wrapper's
+            that hands such a call on as it is (``_kq_plain_call``: the
+            experts in memory, the width on the GPU). Not another
+            subclass's forward, and not a wrapper that stages, sheds or
+            counts."""
+            cls = type(self)
+            if cls.__call__ is _FusedKQuantSwitchGLU.__call__:
+                return not getattr(self, "_kq_scores_sink", False)
+            base = vars(cls).get("_kq_offload_base")
+            return (base is not None
+                    and base.__call__ is _FusedKQuantSwitchGLU.__call__
+                    and self._kq_plain_call(n_tokens))
+
+        def kq_prefill_mixed(self, x, indices, scores):
+            """A sorted-prefill forward with the unsort, the score product
+            and the sum over the routed slots as one kernel that has the
+            op chain's bits (expert_store.wide_combine):
+            ``(self(x, indices) * scores[..., None]).sum(-2)``, for a
+            block that mixes in the activation dtype. The gathers read
+            each token's row through the sort's row map where they take
+            one and the map is on for their codec (_ROW_MAP_ENABLED). None
+            where ``__call__`` runs another form (a fused
+            width, the arena rows, a store, a token split, a stamped
+            shared expert, a subclass with its own forward) or the kernel
+            does not take the inputs. GMLX_MOE_MIX_BITS=0 turns it off."""
+            k = indices.shape[-1]
+            if (not _MIX_BITS_ENABLED or indices.size < 64 or self.training
+                    or not self._kq_fused_forward(indices.size // k)
+                    or self._fused_ok(x, indices)
+                    or getattr(self, "_kq_arena_rows", False)
+                    or getattr(self, "_kq_in_split", False)
+                    or getattr(self, "_kq_shexp_mod", None) is not None
+                    or self.__dict__.get("_kq_wide_store") is not None
+                    or scores.dtype not in (mx.bfloat16, mx.float16)
+                    or x.dtype != scores.dtype
+                    or scores.shape != indices.shape
+                    or mx.default_device() != mx.gpu):
+                return None
+            gu = self._kq_gate_up_concat(indices)
+            projs = (gu,) if gu is not None else (self.up_proj, self.gate_proj)
+            xs, idx, order, rkw = _sorted_rows_order(x, indices, projs)
+            if gu is not None:
+                h = gu(xs, idx, sorted_indices=True, **rkw)
+                half = h.shape[-1] // 2
+                x_gate, x_up = h[..., :half], h[..., half:]
+            else:
+                x_up = self.up_proj(xs, idx, sorted_indices=True, **rkw)
+                x_gate = self.gate_proj(xs, idx, sorted_indices=True, **rkw)
             y = self.down_proj(
                 self.activation(x_up, x_gate), idx, sorted_indices=True)
-            if self._kq_mix_prefill_ok(indices, scores):
-                return self._kq_mix_sorted(x, y, inv_order, indices, scores)
-            y = _scatter_unsort(y, inv_order, indices.shape)
-            return y.squeeze(-2)
+            if y.dtype != scores.dtype:
+                return None
+            t = indices.size // k
+            out = expert_store.wide_combine(
+                y.reshape(idx.size, y.shape[-1]), order, scores.reshape(t, k))
+            return out.reshape(*indices.shape[:-1], y.shape[-1])
 
         def _kq_mix_prefill_ok(self, indices, scores) -> bool:
             """Whether a sorted-prefill call returns mixed through
@@ -1208,18 +1379,26 @@ def _make_fused_kquant(base_cls, caps):
 def _sorted_rows(x, indices, projs):
     """mlx-lm's _gather_sort for sorted-prefill expert gathers: (input,
     sorted ids, inverse order, call kwargs). Where every one of ``projs``
-    takes x_rows, the input is x unsorted and the kwargs carry the row map;
-    else it is the sorted copy of x."""
+    takes x_rows and the map is on for their codecs (_ROW_MAP_ENABLED), the
+    input is x unsorted and the kwargs carry the row map; else it is the
+    sorted copy of x."""
+    xs, idx, order, rkw = _sorted_rows_order(x, indices, projs)
+    return xs, idx, mx.argsort(order), rkw
+
+
+def _sorted_rows_order(x, indices, projs):
+    """``_sorted_rows`` with the sort order in place of its inverse."""
     k = indices.shape[-1]
     flat = indices.flatten()
     order = mx.argsort(flat)
-    inv_order = mx.argsort(order)
     rows = mlx_guards.floor_divide(order, k)
-    if _ROW_MAP_ENABLED and all(
-            getattr(p, "takes_x_rows", False) for p in projs):
-        return x, flat[order], inv_order, {"x_rows": rows}
+    mapped = (_ROW_MAP_ENABLED if _ROW_MAP_ENABLED is not None
+              else not all(getattr(p, "kquant_type", None) in _ROW_COPY_CODECS
+                           for p in projs))
+    if mapped and all(getattr(p, "takes_x_rows", False) for p in projs):
+        return x, flat[order], order, {"x_rows": rows}
     xs = mx.expand_dims(x, (-2, -3)).flatten(0, -3)[rows]
-    return xs, flat[order], inv_order, {}
+    return xs, flat[order], order, {}
 
 
 def _install_kquant_glu_fusion(model, caps) -> int:
@@ -1500,6 +1679,9 @@ def _make_fused_block(base_cls, caps):
         # The children whose projections the fold reads in place of
         # calling them. An adapter install records its slots on the block.
         _kq_lora_gate = ("switch_mlp", "shared_expert")
+        # The dtype the block computes a float32 input in: a mixer may
+        # hand it that row (qwen4_exp _mixed_row_readers_cast).
+        kq_f32_act = _FUSED_MOE_F32_ACT
 
         def _kq_fold_projs(self):
             """The six projections the fold reads, or None when an adapted
@@ -1525,7 +1707,36 @@ def _make_fused_block(base_cls, caps):
                 object.__setattr__(self, "_kq_router_cat", rc)
             return None if rc is None or rc is False else rc
 
+        def _kq_router_lane(self, rc):
+            """The lane rows of ``rc`` (router_one.lane_rows) for a block
+            that opts in (kq_router_lane), or None."""
+            if not getattr(self, "kq_router_lane", False):
+                return None
+            got = getattr(self, "_kq_router_cat16", None)
+            if got is None or got[0] is not rc:
+                got = (rc, _router_one.lane_rows(rc))
+                object.__setattr__(self, "_kq_router_cat16", got)
+            return got[1]
+
         def __call__(self, x):
+            return self._kq_forward(x)
+
+        def kq_tail_parts(self, x):
+            """The forward with the router-only tail left to the caller:
+            ``(y, sc, sh)``, the routed outputs ``[*rows, k, d]``, the mix
+            weights with the shared gate last, and the shared expert's
+            output, for a caller that folds the mix into its epilogue.
+            Any other path gives the block's output."""
+            return self._kq_forward(x, parts=True)
+
+        def kq_down_tail_parts(self, x):
+            """``kq_tail_parts`` with the down gather left to the caller
+            too where the member can hand it over (kq_h_down): ``(h, down
+            weight, idx, ydown, sc, sh)``. ``ydown()`` gives the routed
+            outputs for a caller that turns the gather down."""
+            return self._kq_forward(x, parts="down")
+
+        def _kq_forward(self, x, parts: bool | str = False):
             d = x.shape[-1]
             t = x.size // d
             from gmlx.stream.moe_experts import expert_controls_active
@@ -1611,9 +1822,11 @@ def _make_fused_block(base_cls, caps):
             xf = x.reshape(t, d)
             rc = self._kq_router()
             if rc is not None:
-                logits = _router_logits(kq, xf, rc)
-                inds, sc = kq.moe_router_topk(
-                    logits, self.top_k, bool(self.norm_topk_prob))
+                inds, sc = _router_topk(
+                    kq, xf, rc, self.top_k, bool(self.norm_topk_prob),
+                    getattr(self, "kq_router_mm", False),
+                    rc16=self._kq_router_lane(rc)
+                    if t <= _router_one.LANE_ROWS else None)
             else:
                 gates = mx.softmax(
                     self.gate(xf), axis=-1, precise=True)
@@ -1642,8 +1855,15 @@ def _make_fused_block(base_cls, caps):
             if projs is None:
                 k = self.top_k
                 rows = x.shape[:-1]
-                w = sc.astype(x.dtype)
+                if parts == "down":
+                    hd = getattr(self.switch_mlp, "kq_h_down", None)
+                    hd = hd(x, inds.reshape(*rows, k)) if hd else None
+                    if hd is not None:
+                        return (*hd, sc, self.shared_expert(x))
                 y = self.switch_mlp(x, inds.reshape(*rows, k))
+                if parts:
+                    return y, sc, self.shared_expert(x)
+                w = sc.astype(x.dtype)
                 y = (y * w[..., :k].reshape(*rows, k, 1)).sum(axis=-2)
                 return y + w[..., k:].reshape(*rows, 1) * self.shared_expert(x)
             wg, wu, wd, sg, su, sd = projs
@@ -1694,19 +1914,54 @@ def _make_fused_block(base_cls, caps):
     return _FusedKQuantMoeBlock
 
 
+def _make_f32_router_gate(base_cls, caps):
+    kq = caps.kq
+
+    class _F32RouterGate(base_cls):
+        """A fused block's softmax router, a bias-free nn.Linear on a
+        float32 weight, through _router_logits at 2 to
+        _ROUTER_F32_MAX_ROWS rows, on the input the fused route gives its
+        router: a float32 input rounded to _FUSED_MOE_F32_ACT. The
+        block's stock forward, at the widths the fused route leaves to
+        it, ran the router as one GEMM, TF32 on an M5, on the float32
+        input, where a row alone runs a float32 GEMV on the rounded one,
+        so a row in a decode batch picked other experts than it does
+        alone."""
+
+        def __call__(self, x):
+            w = self["weight"]
+            d = x.shape[-1]
+            t = x.size // d
+            if (2 <= t <= _ROUTER_F32_MAX_ROWS and w.dtype == mx.float32
+                    and "bias" not in self and not self.training
+                    and _kq_fused_device_ok(self)):
+                xf = x.reshape(t, d)
+                if xf.dtype == mx.float32:
+                    xf = xf.astype(_FUSED_MOE_F32_ACT)
+                y = _router_logits(kq, xf, w)
+                return y.reshape(*x.shape[:-1], w.shape[0])
+            return super().__call__(x)
+
+    _F32RouterGate.__name__ = "_F32RouterGate"
+    return _F32RouterGate
+
+
 def _install_kq_block_fusion(model, caps) -> int:
     if not caps.block_env_on:
         return 0
     classes: dict = {}
+    gates: dict = {}
     n = 0
     for _, m in model.named_modules():
         fold = _eligible_kq_block(m, caps)
         if not fold and not _eligible_kq_router_block(m, caps):
             continue
         _swap_class(m, classes, _make_fused_block, caps)
+        if type(m.gate) is nn.Linear and hasattr(caps.kq, "skinny_matmul"):
+            _swap_class(m.gate, gates, _make_f32_router_gate, caps)
         object.__setattr__(m, "_kq_router_want", caps.router_ok)
         if fold:
-            expert_store.register(m, expert_store.model_type_of(model))
+            expert_store.register(m, expert_store.default_type_of(model))
         if not fold:
             object.__setattr__(m, "_kq_shexp_fold", False)
         elif _kq_split_fold_skips(m, caps):
@@ -3247,9 +3502,11 @@ def install_lora_adapter(model: nn.Module, plan,
     if q4 is not None:
         # Recorded verify graphs were taken over the unwrapped modules.
         q4.invalidate_verify_compile()
-    ink = sys.modules.get("gmlx.models.inkling2.records")
-    if ink is not None:
-        ink.invalidate()
+    for name in ("gmlx.models.inkling2.records",
+                 "gmlx.models.hy_v4_flash.records"):
+        recs = sys.modules.get(name)
+        if recs is not None:
+            recs.invalidate()
 
     targets = dict(plan.modules)   # module_path -> LoraModule
     wrapped: set[str] = set()
@@ -3349,7 +3606,8 @@ def install_lora_adapter(model: nn.Module, plan,
 # (gdn_patches.py) are concatenated at load, before any install, and only a
 # wrapped member invalidates them. Their builders and readers refuse a
 # wrapped member, so a cleared cat stays cleared.
-_FUSED_WIRE_SLOTS = ("_kq_wqkv", "_kq_bqkv", "_kq_wgu", "_kq_wdn", "_kq_router_cat")
+_FUSED_WIRE_SLOTS = ("_kq_wqkv", "_kq_bqkv", "_kq_wgu", "_kq_wdn",
+                     "_kq_router_cat", "_kq_router_cat16")
 _FUSED_CAT_SLOTS = {
     "_gdn_zba_weight": ("in_proj_z", "in_proj_b", "in_proj_a"),
     "_gdn_ba_weight": ("in_proj_b", "in_proj_a"),
