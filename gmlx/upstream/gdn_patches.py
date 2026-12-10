@@ -619,6 +619,23 @@ def _gdn_decode_kernel(replay: bool, split: bool):
     )
 
 
+def _gdn_ba_q8_weight(self, x: mx.array):
+    """Return q8_0 ba_kq weight when eligible for inline BA_Q8 fold, else None."""
+    ba_kq = _gdn_ba_kq(self)
+    if (ba_kq is None
+            or getattr(ba_kq, "kquant_type", None) != "q8_0"
+            or getattr(ba_kq, "bias", None) is not None
+            or getattr(ba_kq, "out_scale", None) is not None
+            or x.shape[-1] % 128 != 0):
+        return None
+    w = getattr(ba_kq, "weight", None)
+    if (w is None or w.dtype != mx.uint8 or w.ndim != 2
+            or w.shape[0] != 2 * self.num_v_heads
+            or w.shape[1] != (x.shape[-1] // 32) * 34):
+        return None
+    return w
+
+
 _gdn_fused_decode_kernel = (
     _gdn_decode_kernel(False, False) if mx.metal.is_available() else None)
 _gdn_fused_decode_replay_kernel = (
@@ -702,7 +719,8 @@ def _qkvz_one_row(gdn, inputs, x16=None):
     the 16-bit dtype the call casts them to (``_x16_serves``), read in
     their place."""
     r = gdn.__dict__.get("_qkvz_rows")
-    if r is None or inputs.size != inputs.shape[-1]:
+    rows = inputs.size // inputs.shape[-1] if inputs.ndim >= 2 else 0
+    if r is None or not (1 <= rows <= 8):
         return None
     fused, n, qm, zm, wq, wz = r
     if (gdn.in_proj_qkv is not qm or gdn.in_proj_z is not zm
@@ -739,6 +757,9 @@ def _gdn_fused_decode_body(self, inputs, cache, *, vlm_cache_advance=False,
     Dv = self.head_v_dim
     SG = gdn_sg(B)
 
+    split = (_gdn_split_decode_kernels is not None and cache is not None
+             and getattr(cache, "lengths", None) is None
+             and _gdn_split_conv_on())
     zba_w = _live_cat(self, "_gdn_zba_weight", ("in_proj_z", "in_proj_b", "in_proj_a"))
     if zba_w is not None:
         qkv = self.in_proj_qkv(inputs)
@@ -756,12 +777,6 @@ def _gdn_fused_decode_body(self, inputs, cache, *, vlm_cache_advance=False,
         z = z.reshape(B, S, self.num_v_heads, self.head_v_dim)
         ba_w = _live_cat(self, "_gdn_ba_weight", ("in_proj_b", "in_proj_a"))
         if ba_w is not None:
-            # One [2*Hv, K] matvec for the two tiny decay/gate rows. At
-            # M=B*S in [2, 8] the M-stationary head kernel matters: stock
-            # mlx routes each [M, K] @ [K, Hv] through a steel GEMM tile
-            # that costs ~70 us wall for ~1 MB of weights (measured B=2:
-            # b/a alone add 6.9 ms/step across 48 layers; this path
-            # recovers all of it, cat-without-kernel only ~1.7 ms).
             if 2 <= B * S <= 8 and _F16_HEAD_GEMV is not None:
                 ba = _f16_head_gemv(
                     inputs.reshape(1, B * S, -1), ba_w
@@ -787,11 +802,6 @@ def _gdn_fused_decode_body(self, inputs, cache, *, vlm_cache_advance=False,
         if (cache is not None and cache[0] is not None)
         else mx.zeros((B, self.conv_kernel_size - 1, self.conv_dim), dtype=inputs.dtype)
     )
-    # The split window reads the cached rows and the step's row in place
-    # and writes the next window (GMLX_GDN_SPLIT_CONV=0 concatenates).
-    split = (_gdn_split_decode_kernels is not None and cache is not None
-             and getattr(cache, "lengths", None) is None
-             and _gdn_split_conv_on())
     if split:
         win = [conv_state, qkv]
         in_dt = (conv_state[:0, :0] + qkv[:0, :0]).dtype
@@ -817,15 +827,16 @@ def _gdn_fused_decode_body(self, inputs, cache, *, vlm_cache_advance=False,
     conv_weight = cw[1]
 
     state = cache[1]
-    kernel, replay = _gdn_fused_decode_kernel, []
     pend = take_gdn_replay(cache) if cache is not None else None
+    replay = []
     if pend is not None:
         state, records, steps = pend
-        kernel, replay = _gdn_fused_decode_replay_kernel, [*records, steps]
-    if split:
-        kernel = _gdn_split_decode_kernels[int(pend is not None)]
+        replay = [*records, steps]
     tiled = _kv_heads_tiled(self)
     Hv = self.num_v_heads
+    kernel = _gdn_fused_decode_replay_kernel if pend is not None else _gdn_fused_decode_kernel
+    if split:
+        kernel = _gdn_split_decode_kernels[int(pend is not None)]
     P, SGL = _gdn_decode_launch(Dv, SG)
     outs = kernel(
         inputs=[
@@ -1067,19 +1078,20 @@ def _kquant_linear_cls():
     return importlib.import_module("mlx_kquant.nn").KQuantLinear
 
 
-def kquant_multi(linears, x: mx.array, prefill: bool = False):
+def kquant_multi(linears, x: mx.array, prefill: bool = False, *,
+                 small_rows=None):
     """The outputs of ``linears`` on ``x`` from ``kq.quantized_matmul_multi``
     calls, one per codec, or None where none applies.
 
-    It applies at 2 to 8 rows of ``x``, the verify widths, or with
-    ``prefill`` past 128 rows, to plain unbiased KQuantLinears: the op runs
-    the weights of one codec that share ``x`` in one dispatch, each read
-    from its own buffer, with the bits of a call per weight. Members are
-    grouped by codec, and a codec with two or more members runs as one
-    call. The other members, those an adapter or a fold wraps, float ones
-    and a codec's only member, come back as None for the caller to run.
-    None on an mlx-kquant without the op, so callers keep their per-weight
-    calls."""
+    It applies at 2 to 8 rows of ``x``, the verify widths, ``small_rows``
+    when given, or with ``prefill`` past 128 rows, to plain unbiased
+    KQuantLinears: the op runs the weights of one codec that share ``x`` in
+    one dispatch, each read from its own buffer, with the bits of a call per
+    weight. Members are grouped by codec, and a codec with two or more
+    members runs as one call. The other members, those an adapter or a fold
+    wraps, float ones and a codec's only member, come back as None for the
+    caller to run. None on an mlx-kquant without the op, so callers keep
+    their per-weight calls."""
     import importlib
 
     multi = getattr(importlib.import_module("mlx_kquant"),
@@ -1087,10 +1099,12 @@ def kquant_multi(linears, x: mx.array, prefill: bool = False):
     if multi is None or len(linears) < 2 or x.ndim < 2:
         return None
     rows = x.size // x.shape[-1]
-    if prefill and (rows <= 128
-                    or os.environ.get("GMLX_KQ_MULTI_PREFILL", "1") == "0"):
-        return None
-    if not prefill and not 2 <= rows <= 8:
+    if small_rows is not None and small_rows[0] <= rows <= small_rows[1]:
+        pass
+    elif prefill:
+        if rows <= 128 or os.environ.get("GMLX_KQ_MULTI_PREFILL", "1") == "0":
+            return None
+    elif not 2 <= rows <= 8:
         return None
     cls = _kquant_linear_cls()
     groups: dict = {}
@@ -1112,11 +1126,12 @@ def kquant_multi(linears, x: mx.array, prefill: bool = False):
     return tuple(out) if ran else None
 
 
-def kquant_multi_or(linears, x: mx.array, rest, prefill: bool = False):
+def kquant_multi_or(linears, x: mx.array, rest, prefill: bool = False, *,
+                    small_rows=None):
     """``kquant_multi`` with the members it leaves out run by
     ``rest(members)``, which returns their outputs in order. None where
     ``kquant_multi`` is None."""
-    out = kquant_multi(linears, x, prefill)
+    out = kquant_multi(linears, x, prefill, small_rows=small_rows)
     if out is None:
         return None
     left = [lin for lin, o in zip(linears, out) if o is None]
@@ -1629,7 +1644,33 @@ _GDN_VERIFY_V2_SRC = r"""
             }
         }
         float bv, av;
-        if (BA_FOLD) {
+        if (BA_FOLD == 2) {
+            // q8_0 ba_weight [2 * Hv, XK / 32 * 34]: lanes 0..15 compute b,
+            // lanes 16..31 compute a.
+            const int is_a = lane >= 16 ? 1 : 0;
+            const int lr = (int)lane & 15;
+            const int row_bytes = (XK / 32) * 34;
+            const device uint8_t* wr = ((const device uint8_t*)ba)
+                + (size_t)(is_a * Hv + hv_idx) * row_bytes;
+            auto xr = x + ((uint)b_idx * Tn + t) * XK;
+            float res = 0.0f;
+            for (int k0 = 0; k0 < XK; k0 += 128) {
+                const int kg = k0 + lr * 8;
+                const int blk = kg >> 5;
+                const int within = kg & 31;
+                const device uint8_t* blk_p = wr + blk * 34;
+                const float d = float(*(const device half*)blk_p);
+                const device char* qp = (const device char*)(blk_p + 2 + within);
+                float partial = 0.0f;
+                #pragma unroll
+                for (int j = 0; j < 8; ++j)
+                    partial = metal::fma((float)xr[kg + j], (float)qp[j], partial);
+                res = metal::fma(d, partial, res);
+            }
+            for (int off = 8; off >= 1; off >>= 1) res += simd_shuffle_xor(res, (ushort)off);
+            float ra = simd_shuffle_down(res, (ushort)16);
+            bv = (float)(InT)res; av = (float)(InT)ra;
+        } else if (BA_FOLD == 1) {
             // b and a of position t from x and the b/a weight (in ba): lanes
             // 0..7 take row hv and lanes 8..15 row Hv + hv, in the head
             // GEMV's order, so the bits are its bits.
@@ -2014,7 +2055,7 @@ def _gdn_verify_v2(self, inputs, mixed_qkv, ba, z, mask, cache, gdn_sink,
             conv_state, _no_conv_rows(dtype), replay_steps(0, B, 1))
     else:
         conv_base, conv_rows, conv_steps = pend_conv
-    fold = ba_weight is not None
+    fold = 0 if ba_weight is None else (2 if ba_weight.dtype == mx.uint8 else 1)
     x = mx.contiguous(inputs) if fold else _no_conv_rows(dtype)
     # Fixed row capacity form: see _GDN_V2_CAP_ROWS.
     cap = bool(getattr(self, "_verify_row_cap", False))
@@ -2040,7 +2081,7 @@ def _gdn_verify_v2(self, inputs, mixed_qkv, ba, z, mask, cache, gdn_sink,
             ("NSG", NSG),
             ("RIF", RIF),
             ("SMAX", smax),
-            ("BA_FOLD", int(fold)),
+            ("BA_FOLD", fold),
             ("XK", int(x.shape[-1])),
             ("TX", x.dtype),
         ],
@@ -2389,7 +2430,7 @@ def _gdn_fused_verify_body(self, inputs, mask, cache, gdn_sink, *, records=False
             (self.in_proj_qkv, self.in_proj_z)
             + ((ba_kq,) if ba_kq is not None
                else (self.in_proj_b, self.in_proj_a)),
-            inputs)
+            inputs, small_rows=(1, 16))
         if multi is not None and multi[0] is not None:
             mixed_qkv = multi[0]
         else:
@@ -2422,6 +2463,7 @@ def _gdn_fused_verify_body(self, inputs, mask, cache, gdn_sink, *, records=False
             mx.eval(wba)
         cba = (ba_key, wba)
         self._gdn_verify_ba_weight = cba
+    ba_q8_verify_w = None
     ba_multi = multi[2:] if multi is not None else ()
     if ba_multi and all(o is not None for o in ba_multi):
         ba = (ba_multi[0] if len(ba_multi) == 1
@@ -2436,7 +2478,10 @@ def _gdn_fused_verify_body(self, inputs, mask, cache, gdn_sink, *, records=False
         # The one-kernel verify computes b and a itself.
         ba = None if v2 else _f16_head_gemv(inputs, cba[1])
     elif (ba_kq := _gdn_ba_kq(self)) is not None:
-        ba = ba_kq(inputs)
+        if v2 and (ba_q8_verify_w := _gdn_ba_q8_weight(self, inputs)) is not None:
+            ba = None
+        else:
+            ba = ba_kq(inputs)
     else:
         ba = mx.concatenate(
             [
@@ -2450,12 +2495,16 @@ def _gdn_fused_verify_body(self, inputs, mask, cache, gdn_sink, *, records=False
         cache[0] = _verify_conv_state(cache[0], inputs, mixed_qkv,
                                       stream_dtype)
     if v2:
+        ba_w_arg = (cba[1] if cba[1] is not None else ba_q8_verify_w) if ba is None else None
         out = _gdn_verify_v2(self, inputs, mixed_qkv, ba, z, mask, cache, gdn_sink,
-                             ba_weight=cba[1] if ba is None else None)
+                             ba_weight=ba_w_arg)
         if out is not None:
             return out
     if ba is None:
-        ba = _f16_head_gemv(inputs, cba[1])
+        if cba[1] is not None:
+            ba = _f16_head_gemv(inputs, cba[1])
+        else:
+            ba = _gdn_ba_kq(self)(inputs)
     b = ba[..., : self.num_v_heads]
     a = ba[..., self.num_v_heads :]
 

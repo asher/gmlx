@@ -489,7 +489,149 @@ _HIER_MIN_V = HIER_MIN_V
 _topk_ids = topk_ids
 
 
+_TOPK_FILTER_SRC = r"""
+    const int b = (int)threadgroup_position_in_grid.y;
+    const int tid = (int)thread_position_in_threadgroup.x;
+    const int lane = (int)thread_index_in_simdgroup;
+    const int sg = (int)simdgroup_index_in_threadgroup;
+    const device InT* lrow = logits + (size_t)b * V;
+    const device InT* rmax = row_max + (size_t)b * NROWS;
+
+    threadgroup float sg_val[8];
+    threadgroup int sg_idx[8];
+    threadgroup int top_rows[K];
+    threadgroup float rm_sh[2048];
+    for (int i = tid; i < NROWS; i += 256) rm_sh[i] = (float)rmax[i];
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    for (int r = 0; r < K; ++r) {
+        float best_v = -INFINITY;
+        int best_i = -1;
+        for (int i = tid; i < NROWS; i += 256) {
+            float v = rm_sh[i];
+            if (v > best_v) { best_v = v; best_i = i; }
+        }
+        for (int off = 16; off >= 1; off >>= 1) {
+            float ov = simd_shuffle_down(best_v, (ushort)off);
+            int oi = simd_shuffle_down(best_i, (ushort)off);
+            if (ov > best_v || (ov == best_v && oi >= 0 && (best_i < 0 || oi < best_i))) {
+                best_v = ov; best_i = oi;
+            }
+        }
+        if (lane == 0) { sg_val[sg] = best_v; sg_idx[sg] = best_i; }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (tid == 0) {
+            float bv = -INFINITY; int bi = -1;
+            for (int s = 0; s < 8; ++s) {
+                if (sg_val[s] > bv || (sg_val[s] == bv && sg_idx[s] >= 0 && (bi < 0 || sg_idx[s] < bi))) {
+                    bv = sg_val[s]; bi = sg_idx[s];
+                }
+            }
+            top_rows[r] = bi;
+            if (bi >= 0) rm_sh[bi] = -INFINITY;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    const int n_cand = K * 128;
+    threadgroup float c_val[K * 128];
+    for (int idx = tid; idx < n_cand; idx += 256) {
+        int r = idx >> 7;
+        int off = idx & 127;
+        int tr = top_rows[r];
+        int vid = tr * 128 + off;
+        c_val[idx] = (tr >= 0 && vid < V) ? (float)lrow[vid] : -INFINITY;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    threadgroup float top_v[K];
+    threadgroup int top_id[K];
+    for (int r = 0; r < K; ++r) {
+        float best_v = -INFINITY;
+        int best_i = -1;
+        for (int idx = tid; idx < n_cand; idx += 256) {
+            float v = c_val[idx];
+            if (v > best_v) { best_v = v; best_i = idx; }
+        }
+        for (int off = 16; off >= 1; off >>= 1) {
+            float ov = simd_shuffle_down(best_v, (ushort)off);
+            int oi = simd_shuffle_down(best_i, (ushort)off);
+            if (ov > best_v || (ov == best_v && oi >= 0 && (best_i < 0 || oi < best_i))) {
+                best_v = ov; best_i = oi;
+            }
+        }
+        if (lane == 0) { sg_val[sg] = best_v; sg_idx[sg] = best_i; }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (tid == 0) {
+            float bv = -INFINITY; int bi = -1;
+            for (int s = 0; s < 8; ++s) {
+                if (sg_val[s] > bv || (sg_val[s] == bv && sg_idx[s] >= 0 && (bi < 0 || sg_idx[s] < bi))) {
+                    bv = sg_val[s]; bi = sg_idx[s];
+                }
+            }
+            if (bi >= 0) {
+                top_v[r] = bv;
+                top_id[r] = top_rows[bi >> 7] * 128 + (bi & 127);
+                c_val[bi] = -INFINITY;
+            } else {
+                top_v[r] = -INFINITY;
+                top_id[r] = 0;
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    if (tid == 0) {
+        const float inv_t = par[0];
+        const float top_p = par[1];
+        const float min_p = par[2];
+        const float vmax = (top_v[0] > -INFINITY) ? top_v[0] : 0.0f;
+        float sum_e = 0.0f;
+        float probs[K];
+        for (int i = 0; i < K; ++i) {
+            float e = (top_v[i] > -INFINITY) ? metal::fast::exp(top_v[i] - vmax) : 0.0f;
+            probs[i] = e;
+            sum_e += e;
+        }
+        const float inv_s = (sum_e > 0.0f) ? (1.0f / sum_e) : 0.0f;
+        for (int i = 0; i < K; ++i) probs[i] *= inv_s;
+        const float p0 = probs[0];
+        float cum = 0.0f;
+        for (int i = 0; i < K; ++i) {
+            bool keep = (i == 0);
+            if (!keep) {
+                bool ok_p = (top_p >= 1.0f) || (cum < top_p);
+                bool ok_m = (min_p <= 0.0f) || (probs[i] >= p0 * min_p);
+                keep = ok_p && ok_m;
+            }
+            cum += probs[i];
+            masked[b * K + i] = keep ? (top_v[i] * inv_t) : -INFINITY;
+            ids[b * K + i] = top_id[i];
+        }
+    }
+"""
+
+_TOPK_FILTER_KERN = None
+
+
+def _topk_filter_kernel():
+    global _TOPK_FILTER_KERN
+    if _TOPK_FILTER_KERN is None:
+        import mlx.core as mx
+        if mx.metal.is_available():
+            _TOPK_FILTER_KERN = mx.fast.metal_kernel(
+                name="gmlx_fast_sample_topk_filter",
+                input_names=["logits", "row_max", "par"],
+                output_names=["masked", "ids"],
+                source=_TOPK_FILTER_SRC,
+            )
+        else:
+            _TOPK_FILTER_KERN = False
+    return _TOPK_FILTER_KERN or None
+
+
 class _FastPositionedSampler:
+    accepts_raw_logits = True
     """top_k / min_p aware drop-in for mlx-vlm's _PositionedTargetSampler.
 
     Consumed purely by duck typing (``sample_target`` for ragged verification,
@@ -536,17 +678,45 @@ class _FastPositionedSampler:
     def _filtered(self, logprobs):
         # logprobs [B, V] -> (masked [B, k] temp-scaled logits, part, order) where
         # part [B, k] holds the k survivors' vocab ids and order sorts them by prob
-        # desc, so a sampled rank maps back to a vocab id via _resolve. Bounds the
-        # sort to k instead of the full vocab.
+        # desc (or None when part is already sorted), so a sampled rank maps back
+        # to a vocab id via _resolve. Bounds the sort to k instead of the full vocab.
         import mlx.core as mx
-        lp = logprobs.astype(mx.float32)
-        v = lp.shape[-1]
+        b, v = logprobs.shape
         k = self.top_k if 0 < self.top_k < v else min(_TOPP_ONLY_CAP, v)
+        if (1 <= k <= 32 and v >= _HIER_MIN_V and v % 128 == 0
+                and v // 128 <= 2048
+                and mx.default_device().type == mx.DeviceType.gpu
+                and logprobs.dtype in (mx.bfloat16, mx.float16, mx.float32)):
+            kern = _topk_filter_kernel()
+            if kern is not None:
+                n_rows = v // 128
+                rm = logprobs.reshape(b, n_rows, 128).max(axis=2)
+                par_key = (self.temperature, self.top_p, self.min_p)
+                cached = getattr(self, "_filter_par", None)
+                if cached is None or cached[0] != par_key:
+                    par = mx.array(
+                        [1.0 / self.temperature, self.top_p, self.min_p],
+                        dtype=mx.float32,
+                    )
+                    self._filter_par = (par_key, par)
+                else:
+                    par = cached[1]
+                masked, ids = kern(
+                    inputs=[logprobs, rm, par],
+                    template=[("InT", logprobs.dtype), ("V", v),
+                              ("NROWS", n_rows), ("K", k)],
+                    grid=(256, b, 1), threadgroup=(256, 1, 1),
+                    output_shapes=[(b, k), (b, k)],
+                    output_dtypes=[mx.float32, mx.int32],
+                )
+                return masked, ids, None
         if k <= 64 and v >= _HIER_MIN_V:
-            part = _topk_ids(lp, k)                              # [B, k] ids
+            part = _topk_ids(logprobs, k)                        # [B, k] ids
+            cand = mx.take_along_axis(logprobs, part, axis=-1).astype(mx.float32)
         else:
+            lp = logprobs.astype(mx.float32)
             part = mx.argpartition(-lp, kth=k - 1, axis=-1)[:, :k]  # [B, k] ids
-        cand = mx.take_along_axis(lp, part, axis=-1)             # [B, k] raw logits
+            cand = mx.take_along_axis(lp, part, axis=-1)         # [B, k] raw logits
         probs = mx.softmax(cand, axis=-1)                       # over the survivors
         order = mx.argsort(-probs, axis=-1)                    # [B, k] desc by prob
         sp = mx.take_along_axis(probs, order, axis=-1)
@@ -566,6 +736,8 @@ class _FastPositionedSampler:
     @staticmethod
     def _resolve(part, order, pos):
         import mlx.core as mx
+        if order is None:
+            return mx.take_along_axis(part, pos[:, None], axis=-1)[:, 0]
         chosen = mx.take_along_axis(order, pos[:, None], axis=-1)   # rank -> sorted
         return mx.take_along_axis(part, chosen, axis=-1)[:, 0]      # -> vocab id
 

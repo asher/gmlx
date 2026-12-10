@@ -2324,7 +2324,7 @@ def test_a_qwen4_file_keeps_mapped_experts_and_drafts_two(monkeypatch):
     monkeypatch.delenv("GMLX_MOE_EXPERT_STORE", raising=False)
     monkeypatch.delenv("GMLX_Q4_MTP_LADDER", raising=False)
     models = {}
-    for pre, mode, ladder in (("qwen4", None, ((0.5, 2), (0.0, 1))),
+    for pre, mode, ladder in (("qwen4", None, ((0.9, 3), (0.5, 2), (0.0, 1))),
                               ("qwen35", ("full", 0), mtp.draft_ladder())):
         m = _qwen4exp_meta()
         m["tokenizer.ggml.pre"] = pre

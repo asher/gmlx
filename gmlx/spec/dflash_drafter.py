@@ -118,6 +118,9 @@ _COMMIT_ASYNC = env_bool("GMLX_DFLASH_COMMIT_ASYNC", True)
 # The lattice takes its candidates from the hierarchical top-k.
 # GMLX_DFLASH_LATTICE_TOPK=0 runs a full-width argpartition.
 _LATTICE_TOPK = env_bool("GMLX_DFLASH_LATTICE_TOPK", True)
+# DFlash 2 layers record their static front/back ends with kq.fuse_graph.
+# GMLX_DFLASH_FUSE_GRAPH=0 keeps eager layer dispatch.
+_FUSE_GRAPH = env_bool("GMLX_DFLASH_FUSE_GRAPH", True)
 # DFlash 2 drafts skip the head rows of the longest run of token ids that
 # the request's context has not used (DFlash2Drafter._head_skip).
 # GMLX_DFLASH_HEAD_SUBSET=0 reads the whole head every round.
@@ -288,7 +291,7 @@ def head_rows(head, x: mx.array, lo: int, hi: int) -> Optional[mx.array]:
     if w is None or w.ndim != 2:
         return None
     n = int(w.shape[0])
-    if not 0 <= lo < hi <= n:
+    if not 0 <= lo < hi <= n or hi - lo >= n:
         return None
     parts = [(0, lo), (hi, n)]
     kind = type(mod).__name__
@@ -407,7 +410,7 @@ def _shared_input(linears, x: mx.array) -> list:
     if _QMM_MULTI:
         from gmlx.upstream.gdn_patches import kquant_multi
 
-        out = kquant_multi(linears, x)
+        out = kquant_multi(linears, x, small_rows=(1, 16))
         if out is not None:
             return [lin(x) if o is None else o for lin, o in zip(linears, out)]
     return [lin(x) for lin in linears]
@@ -1170,6 +1173,55 @@ def _sample_rows(sampler, rows: mx.array, support: Optional[mx.array], vocab: in
     return _pick(support, idx), idx
 
 
+class SparseQRow:
+    """Compact top-k proposal probability row (probs [k], ids [k], vocab).
+
+    Avoids scattering [L, k] into a full [L, vocab] float32 buffer on every
+    stochastic DFlash2 round while remaining array-compatible when indexed
+    or converted with np.array().
+    """
+
+    __slots__ = ("probs", "ids", "vocab")
+
+    def __init__(self, probs: mx.array, ids: mx.array, vocab: int):
+        self.probs = probs
+        self.ids = ids
+        self.vocab = int(vocab)
+
+    @property
+    def shape(self) -> tuple[int, ...]:
+        return (self.vocab,)
+
+    @property
+    def dtype(self):
+        return self.probs.dtype
+
+    def to_dense(self, dtype=None) -> mx.array:
+        p = self.probs if dtype is None else self.probs.astype(dtype)
+        return _scatter(p[None], self.ids[None], 0.0, self.vocab)[0]
+
+    def astype(self, dtype) -> mx.array:
+        return self.to_dense(dtype)
+
+    def __array__(self, dtype=None, copy=None):
+        arr = np.array(self.to_dense())
+        return arr if dtype is None else arr.astype(dtype)
+
+    def __getitem__(self, idx):
+        if isinstance(idx, (int, np.integer)):
+            t = int(idx)
+            m = self.ids == t
+            return mx.where(m, self.probs, 0.0).sum()
+        return self.to_dense()[idx]
+
+
+def _sparse_q_rows(probs: mx.array, ids: Optional[mx.array], vocab: int) -> list:
+    if ids is None:
+        return [probs[i] for i in range(int(probs.shape[0]))]
+    return [SparseQRow(probs[i], ids[i], vocab)
+            for i in range(int(probs.shape[0]))]
+
+
 def draw_rows(rows: mx.array, support: Optional[mx.array], *, vocab: int,
               greedy: bool, sampler, stash: Optional[DraftStash]):
     """Draw one draft token per row and record the round's instrument rows.
@@ -1189,7 +1241,7 @@ def draw_rows(rows: mx.array, support: Optional[mx.array], *, vocab: int,
 
         idx, q = _sharp_draw(rows, *_STOCH_DRAFT)
         toks = _pick(support, idx)
-        stash.q.extend(_scatter(q, support, 0.0, vocab))
+        stash.q.extend(_sparse_q_rows(q, support, vocab))
     else:
         toks, idx = _sample_rows(sampler, rows, support, vocab)
     if stash is not None:
@@ -1523,7 +1575,86 @@ class DFlash2DecoderLayer(DFlashDecoderLayer):
         self.mlp_conv = GroupedDynamicConv(
             config.hidden_size, config.conv_kernel_size, config.conv_group_size)
 
+    def _fused_pair(self, h: mx.array):
+        """Cached (front_id, back_id) kq.fuse_graph records for ``h``'s shape
+        and dtype, or None when unavailable or ineligible."""
+        if (not _FUSE_GRAPH or self.training
+                or mx.default_device().type != mx.DeviceType.gpu
+                or h.ndim != 3 or h.shape[0] > 4):
+            return None
+        try:
+            import mlx_kquant as kq
+        except ImportError:
+            return None
+        if not (hasattr(kq, "fuse_graph") and hasattr(kq, "fused_call")):
+            return None
+        from gmlx.models.qwen4_exp.model import (
+            RecordTable,
+            _layer_has_lora,
+            _layer_leaves,
+        )
+
+        def _release_pairs(tab: dict) -> None:
+            rel = getattr(kq, "fuse_release", None)
+            if rel is not None:
+                for pair in tab.values():
+                    if isinstance(pair, tuple):
+                        for rid in pair[:2]:
+                            if isinstance(rid, int) and not isinstance(rid, bool):
+                                rel(rid)
+            tab.clear()
+
+        cache = self.__dict__.get("_fuse_recs")
+        if cache is None or not all(d[k] is v for d, k, v in cache[0]):
+            if cache is not None:
+                _release_pairs(cache[1])
+            cache = (_layer_leaves(self, []), RecordTable(_release_pairs))
+            object.__setattr__(self, "_fuse_recs", cache)
+        table = cache[1]
+        key = (tuple(h.shape), h.dtype)
+        rec = table.get(key)
+        if rec is None:
+            if _layer_has_lora(self) or len(table) >= 16:
+                table[key] = "plain"
+                return None
+            # First call records nothing so one-off shapes pay no record cost.
+            table[key] = False
+            return None
+        if rec == "plain":
+            return None
+        if rec is False:
+            table[key] = "plain"
+            B, L, _ = h.shape
+            f_id = None
+            try:
+                h_in = mx.zeros_like(h)
+                x, kern = self.attention_conv.prepare(self.input_layernorm(h_in))
+                q, k, v = self.self_attn._block_qkv(x)
+                f_id = kq.fuse_graph([h_in], [q, k, v, kern], direct=True)
+                o_in = mx.zeros(q.shape, dtype=x.dtype)
+                k_in = mx.zeros_like(kern)
+                h_in2 = mx.zeros_like(h)
+                ao = self.self_attn.o_proj(
+                    o_in.transpose(0, 2, 1, 3).reshape(B, L, -1))
+                h2 = self.attention_conv.finish(ao, k_in, h_in2)
+                xm, mk = self.mlp_conv.prepare(self.post_attention_layernorm(h2))
+                h_out = self.mlp_conv.finish(self.mlp(xm), mk, h2)
+                b_id = kq.fuse_graph([o_in, k_in, h_in2], [h_out], direct=True)
+            except (ValueError, RuntimeError, TypeError):
+                if f_id is not None and hasattr(kq, "fuse_release"):
+                    kq.fuse_release(f_id)
+                return None
+            rec = (f_id, b_id, x.dtype)
+            table[key] = rec
+        return rec
+
     def draft(self, h: mx.array, rope, cache, counted=None) -> mx.array:
+        pair = self._fused_pair(h)
+        if pair is not None:
+            import mlx_kquant as kq
+            q, k, v, kernel = kq.fused_call(pair[0], [h])
+            o = self.self_attn._attend(q, k, v, rope, cache, counted, pair[2])
+            return kq.fused_call(pair[1], [o, kernel, h])[0]
         x, kernel = self.attention_conv.prepare(self.input_layernorm(h))
         h = self.attention_conv.finish(
             self.self_attn.draft(x, rope, cache, counted), kernel, h)
@@ -1531,6 +1662,15 @@ class DFlash2DecoderLayer(DFlashDecoderLayer):
         return self.mlp_conv.finish(self.mlp(x), kernel, h)
 
     def draft_rows(self, h: mx.array, rope, caches: list) -> mx.array:
+        pair = self._fused_pair(h)
+        if pair is not None:
+            import mlx_kquant as kq
+            q, k, v, kernel = kq.fused_call(pair[0], [h])
+            o = mx.concatenate(
+                [self.self_attn._attend(q[r:r + 1], k[r:r + 1], v[r:r + 1],
+                                        rope, c, None, pair[2])
+                 for r, c in enumerate(caches)], axis=0)
+            return kq.fused_call(pair[1], [o, kernel, h])[0]
         x, kernel = self.attention_conv.prepare(self.input_layernorm(h))
         h = self.attention_conv.finish(
             self.self_attn.draft_rows(x, rope, caches), kernel, h)
@@ -2037,9 +2177,21 @@ class DFlash2Drafter(DFlashDrafter):
             ring.skip = _longest_free_run(ring.occ, int(self.config.vocab_size)) or ()
         return ring.skip or None
 
-    def _draft_logits(self, h: mx.array):
+    def _head_skip_rows(self, rows: list) -> Optional[tuple]:
+        """Common unused token-id range across all rings in a batch."""
+        if not _HEAD_SUBSET or not rows:
+            return None
+        occs = [getattr(r, "occ", None) for r in rows]
+        if any(o is None for o in occs):
+            return None
+        union = occs[0].copy()
+        for o in occs[1:]:
+            union |= o
+        return _longest_free_run(union, int(self.config.vocab_size))
+
+    def _draft_logits(self, h: mx.array, skip_override=False):
         """Draft-row logits and the id range they lack (None: all ids)."""
-        skip = self._head_skip()
+        skip = self._head_skip() if skip_override is False else skip_override
         if skip is not None:
             logits = head_rows(self.lm_head, h, *skip)
             if logits is not None:
@@ -2147,8 +2299,8 @@ class DFlash2Drafter(DFlashDrafter):
     # A batch of B > 1 rows keeps one ring a row (``_rows``, each as a parked
     # context is) and drafts every row in one forward: the linear layers,
     # norms, convs and MLP take the rows together, attention runs a row at a
-    # time on the row's ring, and the head and the greedy walk run a row at
-    # a time with the row's own head id range. A batch verifies whole
+    # time on the row's ring, and the head runs batched over the union of the
+    # rows' unused vocab ranges (with greedy walks per row). A batch verifies whole
     # blocks (no row cut) of _BATCH_BLOCK, at most _BATCH_ROWS rows in all.
     # One row stays on the live ring (``_rows`` None) as a scalar
     # generation runs it.
@@ -2241,16 +2393,12 @@ class DFlash2Drafter(DFlashDrafter):
         for li, layer in enumerate(self.layers):
             h = layer.draft_rows(h, self.rope, [ring[li] for ring in rows])
         h = self.norm(h)[:, 1:]
-        live, out = self._cache, []
-        try:
-            for r, ring in enumerate(rows):
-                # The head reads the row's own id range (_head_skip).
-                self._cache = ring
-                logits, skip = self._draft_logits(h[r:r + 1])
-                out.append(self._walk_greedy(
-                    (h[r], logits[0], block[r, 0], skip), 0.0)[0])
-        finally:
-            self._cache = live
+        skip = self._head_skip_rows(rows)
+        logits, skip = self._draft_logits(h, skip_override=skip)
+        out = [
+            self._walk_greedy((h[r], logits[r], block[r, 0], skip), 0.0)[0]
+            for r in range(B)
+        ]
         return mx.concatenate(out, axis=0)
 
     def accept_verified_tokens_batch(self, verify_hidden, draft_tokens,
@@ -2373,8 +2521,8 @@ class DFlash2Drafter(DFlashDrafter):
             if stoch:
                 walked = selector_walk(cands, first, edges, floor, _STOCH_DRAFT)
         if walked is not None:
-            # The proposal rows the draws used, widened for the verifier.
-            stash.q.extend(_scatter(walked[4], cands, 0.0, vocab))  # pyright: ignore[reportArgumentType, reportPossiblyUnboundVariable]
+            # Keep proposal rows sparse so the verifier looks up only top-k ids.
+            stash.q.extend(_sparse_q_rows(walked[4], cands, vocab))  # pyright: ignore[reportArgumentType, reportPossiblyUnboundVariable]
             out, keep = walked[0][None], walked[3]
         else:
             toks, lps = [], []

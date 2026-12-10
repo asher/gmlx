@@ -231,7 +231,7 @@ def test_a_mixer_narrows_the_mixed_row_of_float32_streams(monkeypatch, rows):
     assert g(h)[0].dtype == mx.float32
 
 
-@pytest.mark.parametrize("shape", [(17, 1), (1, 9), (2, 5)])
+@pytest.mark.parametrize("shape", [(17, 1), (1, 17), (3, 6)])
 def test_wider_batches_and_verify_blocks_keep_their_path(monkeypatch, shape):
     m = _mixer(128, 32, mx.bfloat16, mx.float32)
     if q4._kq_hc_mix() is None or m._hcmix_types(mx.bfloat16) is None:

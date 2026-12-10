@@ -1531,11 +1531,17 @@ class GenerationBatch:
                 processed_logits.append(sample_logits)
             logits = mx.concatenate(processed_logits, axis=0)
 
-        logprobs = logits - mx.logsumexp(logits, axis=-1, keepdims=True)
         row_sampler = _row_sampler(self)
         with row_sampler.bind(self.uids):
+            # gmlx: shift-invariant samplers take raw logits directly and skip
+            # the full-vocab logsumexp pass.
+            lp_in = (
+                logits
+                if getattr(row_sampler, "accepts_raw_logits", False)
+                else logits - mx.logsumexp(logits, axis=-1, keepdims=True)
+            )
             sampled = row_sampler.sample_target(
-                logprobs,
+                lp_in,
                 row_ids=[0] * len(self.uids),
                 positions=[n + 1 for n in self._num_tokens],
             )
