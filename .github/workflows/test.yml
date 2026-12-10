@@ -181,8 +181,8 @@ jobs:
         # surface does not vary by Python version.
         if: env.CODE == 'true' && matrix.python-version == '3.14'
         run: |
-          pip install "pyright[nodejs]==1.1.414"
-          pyright
+          pip install --group lint
+          python scripts/check_static.py --typed
       - name: Build the guest entry
         # Once, before the tests, so their workers do not each build it.
         if: env.CODE == 'true'
@@ -352,20 +352,12 @@ jobs:
       - uses: actions/setup-python@v6
         with:
           python-version: "3.12"
-      # Pinned: a new ruff's new default rules shouldn't fail an untouched repo.
+      # Pinned to [dependency-groups].lint; test_ci_pins.py keeps them equal.
       - run: pip install ruff==0.15.20
-      - run: ruff check .
-      - name: Copy check
-        # gmlx/_vendor holds mlx-vlm and mlx-lm as copied. Every reference to
-        # them must name the copy, every copied file must match its manifest
-        # entry, and ruff's E9, F821 and F811 rules must find only what the
-        # baseline records.
-        run: |
-          python scripts/vendor_upstream.py rewrite --check
-          python scripts/vendor_upstream.py verify
-          python scripts/vendor_upstream.py lint
-      - run: python scripts/check-docs.py
-      - run: python scripts/check-test-timing.py
+      - name: Static checks (deps-free)
+        # Runs ruff, the gmlx/_vendor copy checks, check-docs and
+        # check-test-timing through one entry point shared with local runs.
+        run: python scripts/check_static.py --deps-free
       - name: Docs site build
         # The release workflow publishes this site. --strict fails on a link,
         # anchor or nav entry the site cannot resolve.

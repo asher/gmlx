@@ -247,3 +247,19 @@ def test_the_gate_job_follows_the_test_legs_of_a_pull_request():
     assert job["permissions"] == {"contents": "read", "statuses": "write", "pull-requests": "read"}
     gate = _yaml("gate.yml")
     assert "workflow_call" in (gate.get("on") or gate[True])
+
+
+def test_lint_group_pins_ruff_and_pyright_matching_workflow():
+    """[dependency-groups].lint is the single source of truth for static tool
+    pins: it pins both ruff and pyright, the lint job's ruff pin matches it,
+    and the 3.14 pyright step installs --group lint."""
+    with open(_ROOT / "pyproject.toml", "rb") as f:
+        groups = tomllib.load(f)["dependency-groups"]
+    lint = {_canonical(Requirement(s).name): Requirement(s) for s in groups["lint"]}
+    assert "ruff" in lint and _exact(lint["ruff"]) is not None, lint
+    assert "pyright" in lint and _exact(lint["pyright"]) is not None, lint
+    assert _exact(_ci_pins()["ruff"]) == _exact(lint["ruff"])
+    pyright_run = _run("test", "Type check (pyright)")
+    assert "--group lint" in pyright_run and "check_static.py --typed" in pyright_run
+    lint_run = _run("lint", "Static checks (deps-free)")
+    assert "check_static.py --deps-free" in lint_run

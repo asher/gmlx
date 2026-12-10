@@ -188,11 +188,10 @@ explains the gate):
 
 ```sh
 python scripts/affected_tests.py --run   # while you work
-ruff check . && python scripts/check-docs.py && python scripts/check-test-timing.py
-pyright                                  # install line and pin are in CONTRIBUTING.md
+python scripts/check_static.py --tests   # lint, vendor, docs, coverage, pyright and scanners
 python scripts/gate.py setup             # once per clone
 git commit ...                           # the gate refuses uncommitted changes
-python scripts/gate.py run               # on the final commit
+python scripts/gate.py run               # runs check_static.py, then the GPU gate
 git push                                 # only on your user's go; a bare push carries the gate result
 ```
 

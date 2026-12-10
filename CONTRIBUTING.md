@@ -87,11 +87,11 @@ tests, in
 ## Lint
 
 ```sh
-ruff check .
-python scripts/check-docs.py   # docs style and link check, also a CI step
-pip install --group docs && mkdocs serve   # preview the docs site locally
-pre-commit install             # optional, runs ruff on each commit
-pip install "pyright[nodejs]==1.1.414" && pyright   # calls into the copy, needs the deps installed
+pip install --group lint                 # pinned ruff and pyright
+python scripts/check_static.py           # ruff, vendor copy, docs, timing, coverage, pyright
+python scripts/check_static.py --tests   # adds top-level scanner and affected tests
+pip install --group docs && mkdocs serve # preview the docs site locally
+pre-commit install                       # optional, runs ruff on each commit
 ```
 
 pyright type-checks gmlx's calls into the copied mlx-vlm and mlx-lm, and it
