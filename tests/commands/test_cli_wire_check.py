@@ -745,7 +745,10 @@ def test_a_hy4_dfly2_pair_past_the_budget_stays_in_memory_when_ram_holds_it(
     # one streams the experts and says it tipped them.
     drafter = _dfly2_file(tmp_path)
     monkeypatch.setattr(cli, "_has_native_mtp_head", lambda p: False)
-    monkeypatch.setattr(cli, "_companion_drafter", lambda p: drafter)
+    # The companion the load finds, which the wire check prices
+    # (discovery.speculative_drafter_bytes) and the auto path takes.
+    monkeypatch.setattr("gmlx.load.discovery.companion_drafter",
+                        lambda model_type, p: drafter)
     monkeypatch.delenv("GMLX_DRAFT_HEAD", raising=False)
     path = header(70e9, experts=60e9, budget_bytes=70.3e9, room=0)
     _box(host_box.mac(128)[0], unwired=unwired)
