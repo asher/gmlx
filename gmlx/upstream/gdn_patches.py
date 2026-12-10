@@ -712,17 +712,17 @@ def _kv_heads_tiled(gdn) -> int:
 
 
 def _qkvz_one_row(gdn, inputs, x16=None):
-    """(qkv, z) of one row as one k-quant call on the file's merged
-    ``attn_qkv_gate`` rows, which both members view (``_qkvz_rows``, set
-    at install), else None: more rows, or a member replaced or wrapped
-    since (an adapter, a CPU pin). ``x16``: float32 ``inputs`` already in
-    the 16-bit dtype the call casts them to (``_x16_serves``), read in
-    their place."""
+    """(qkv, z) as one call on the file's merged ``attn_qkv_gate`` rows,
+    which both members view (``_qkvz_rows``, set at install), else None:
+    more than 8 rows, or a member replaced or wrapped since (an adapter,
+    a CPU pin). ``x16``: float32 ``inputs`` already in the 16-bit dtype a
+    k-quant call casts them to (``_x16_serves``), read in their place."""
     r = gdn.__dict__.get("_qkvz_rows")
     rows = inputs.size // inputs.shape[-1] if inputs.ndim >= 2 else 0
     if r is None or not (1 <= rows <= 8):
         return None
     fused, n, qm, zm, wq, wz = r
+    is_kq = getattr(qm, "kquant_type", None) is not None
     if (gdn.in_proj_qkv is not qm or gdn.in_proj_z is not zm
             or qm["weight"] is not wq or zm["weight"] is not wz):
         return None
@@ -730,7 +730,7 @@ def _qkvz_one_row(gdn, inputs, x16=None):
 
     if not _kq_fused_device_ok(qm, zm):
         return None
-    y = fused(x16 if _x16_serves(x16, inputs) else inputs)
+    y = fused(x16 if (is_kq and _x16_serves(x16, inputs)) else inputs)
     return y[..., :n], y[..., n:]
 
 
@@ -2316,11 +2316,20 @@ def _float_weight(linear):
 
 
 def _bf16_verify_linear(linear, x):
-    """Route bf16 nn.Linear through _f16_head_gemv at M>1.  At M=1, when the
-    Metal kernel is unavailable, or for a linear without a float weight,
-    falls back to the module's own forward."""
-    if x.shape[1] > 1 and _F16_HEAD_GEMV is not None and _float_weight(linear) is not None:
-        out = _f16_head_gemv(x, linear.weight)
+    """Route plain nn.Linear through _f16_head_gemv at M>1. Subclasses that
+    own a faster small-row route (such as _F32RowLinear) keep their own
+    forward; when B > 1 and B * M <= 8, flatten B into the row axis so the
+    weight is read once across the batch."""
+    if (type(linear) is nn.Linear and x.shape[1] > 1
+            and _F16_HEAD_GEMV is not None
+            and _float_weight(linear) is not None):
+        B, M, Kd = x.shape
+        if B > 1 and B * M <= 8:
+            out = _f16_head_gemv(
+                x.reshape(1, B * M, Kd), linear.weight
+            ).reshape(B, M, -1)
+        else:
+            out = _f16_head_gemv(x, linear.weight)
         b = getattr(linear, "bias", None)
         if b is not None:
             out = out + b
@@ -2476,7 +2485,10 @@ def _gdn_fused_verify_body(self, inputs, mask, cache, gdn_sink, *, records=False
             axis=-1)
     elif cba[1] is not None:
         # The one-kernel verify computes b and a itself.
-        ba = None if v2 else _f16_head_gemv(inputs, cba[1])
+        ba = (None if v2
+              else (_f16_head_gemv(inputs.reshape(1, B * S, -1), cba[1]).reshape(B, S, -1)
+                    if B > 1 and B * S <= 8
+                    else _f16_head_gemv(inputs, cba[1])))
     elif (ba_kq := _gdn_ba_kq(self)) is not None:
         if v2 and (ba_q8_verify_w := _gdn_ba_q8_weight(self, inputs)) is not None:
             ba = None
@@ -2502,7 +2514,9 @@ def _gdn_fused_verify_body(self, inputs, mask, cache, gdn_sink, *, records=False
             return out
     if ba is None:
         if cba[1] is not None:
-            ba = _f16_head_gemv(inputs, cba[1])
+            ba = (_f16_head_gemv(inputs.reshape(1, B * S, -1), cba[1]).reshape(B, S, -1)
+                  if B > 1 and B * S <= 8
+                  else _f16_head_gemv(inputs, cba[1]))
         else:
             ba = _gdn_ba_kq(self)(inputs)
     b = ba[..., : self.num_v_heads]
