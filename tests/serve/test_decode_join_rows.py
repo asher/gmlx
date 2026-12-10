@@ -46,6 +46,8 @@ import threading
 import types
 
 tests, mode = sys.argv[1], sys.argv[2]
+# The tests folder too: the model test modules import its helpers.
+sys.path.insert(0, tests)
 for sub in ("models", "load"):
     sys.path.insert(0, os.path.join(tests, sub))
 os.environ["GMLX_PREFILL_DECAY"] = "0"
