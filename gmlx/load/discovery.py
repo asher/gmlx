@@ -661,6 +661,18 @@ def companion_drafter(model_type: str | None, path: str) -> str | None:
     return find_mtp_companion(path, _arch_table.drafter_arches(model_type))
 
 
+def companion_only(model_type: str | None, path: str) -> bool:
+    """Whether a load of the GGUF at ``path``, of ``model_type``, drafts
+    only with a companion drafter and refuses without one
+    (``MTP_COMPANION_AUTO_MODEL_TYPES``). A file of
+    ``IN_FILE_HEAD_MODEL_TYPES`` that carries its head (Qwen4) drafts with
+    the head, as the load does."""
+    if model_type not in _arch_table.MTP_COMPANION_AUTO_MODEL_TYPES:
+        return False
+    return not (model_type in _arch_table.IN_FILE_HEAD_MODEL_TYPES
+                and carries_nextn_block(path))
+
+
 def header_model_type(path: str) -> str | None:
     """The model type a load of the GGUF at ``path`` builds, from the arch
     its header names, or None for a missing or unreadable file."""
@@ -1625,16 +1637,20 @@ def mtp_block_bytes(path: str) -> int:
 def speculative_drafter_bytes(path: str, draft_gguf: str | None = None) -> int:
     """Bytes of the drafter a speculative load of the model at ``path``
     holds, taken in the load's order: the ``draft_gguf`` file when one is
-    named, else the companion the load finds (:func:`companion_drafter`),
-    else the model's own NextN blocks. A companion-only family with no
-    companion found prices 0, since its load refuses."""
+    named, else the head a Qwen4 file carries, else the companion the load
+    finds (:func:`companion_drafter`), else the model's own NextN blocks. A
+    companion-only family with no companion found prices 0, since its load
+    refuses."""
     if draft_gguf:
         return drafter_resident_bytes(os.path.expanduser(draft_gguf))
     model_type = header_model_type(path)
+    only = companion_only(model_type, path)
+    if model_type in _arch_table.MTP_COMPANION_AUTO_MODEL_TYPES and not only:
+        return mtp_block_bytes(path)
     found = companion_drafter(model_type, path)
     if found is not None:
         return drafter_resident_bytes(found)
-    if model_type in _arch_table.MTP_COMPANION_AUTO_MODEL_TYPES:
+    if only:
         return 0
     return mtp_block_bytes(path)
 

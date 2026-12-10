@@ -657,6 +657,69 @@ def test_only_a_companion_family_looks_for_its_drafter_before_the_read(
     assert searched == ([] if family == "qwen35" else ["deepseek_v4"])
 
 
+def _qwen4(root, *, head):
+    """A Qwen4 GGUF whose header declares an MTP head, with the head's
+    tensors in the file when ``head`` (a quant may strip them)."""
+    import numpy as np
+    from gguf import GGUFWriter
+
+    path = root / "Qwen4-35B-A3B-GGUF" / "Qwen4-35B-A3B-Q4_K_M.gguf"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    w = GGUFWriter(str(path), "qwen4exp")
+    w.add_uint32("qwen4exp.block_count", 2)
+    w.add_uint32("qwen4exp.embedding_length", 4096)
+    w.add_uint32("qwen4exp.nextn_predict_layers", 1)
+    w.add_tensor("token_embd.weight", np.zeros((64, 4), np.float32))
+    if head:
+        w.add_tensor("blk.1.nextn.eh_proj.weight", np.zeros((8, 4), np.float32))
+    w.write_header_to_file()
+    w.write_kv_data_to_file()
+    w.write_tensors_to_file()
+    w.close()
+    return str(path)
+
+
+@pytest.mark.parametrize("vlm", [False, True])
+@pytest.mark.parametrize("head", [True, False])
+def test_a_qwen4_file_that_carries_its_head_drafts_with_it(
+        head, vlm, mmproj, monkeypatch, tmp_path):
+    # Qwen4's family drafts with a companion, but a file that carries its
+    # head drafts with the head. With no companion beside it, run, chat and
+    # serve keep it speculative, the load searches for no companion before
+    # the read, and the fit check prices the head. A quant that stripped
+    # the head drafts only with a companion, so with none it loads plain.
+    from types import SimpleNamespace
+
+    import gmlx.load.discovery as discovery
+    import gmlx.spec.mtp_load as mtp_load
+    from gmlx.serve.residency_build import _no_drafter_to_find
+
+    monkeypatch.setenv("XDG_CACHE_HOME", str(tmp_path / "cache"))
+    target = _qwen4(tmp_path, head=head)
+    assert cli._companion_only(target) is not head
+    spec = SimpleNamespace(speculative=True, speculative_auto=True,
+                           draft_gguf=None)
+    assert _no_drafter_to_find(target, spec) == (None if head else "qwen4_exp")
+    assert discovery.speculative_drafter_bytes(target) == (
+        discovery.mtp_block_bytes(target) if head else 0)
+    if head:
+        assert discovery.mtp_block_bytes(target) > 0
+    # A named drafter's line points at the head only where the head drafts.
+    note = mtp_load._named_drafter_note("qwen4_exp", 1, "/m/d.gguf", target)
+    assert (note is not None) is head
+    reached = _stop_at_the_read_and_the_build(monkeypatch)
+    load = (lambda: mtp_load.load_vlm_mtp_model(target, mmproj) if vlm
+            else mtp_load.load_mtp_model(target))
+    if head:
+        with pytest.raises(_Loaded):
+            load()
+        assert reached == ["build" if vlm else "read"]
+    else:
+        with pytest.raises(ValueError, match="needs its companion drafter"):
+            load()
+        assert reached == []
+
+
 def test_a_named_drafter_points_at_the_head_only_where_the_head_drafts():
     # A load with --draft-gguf on a file that declares a head says
     # --native-mtp would use it. DeepSeek-V4's head never drafts, so its

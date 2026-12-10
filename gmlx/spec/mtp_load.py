@@ -2695,14 +2695,20 @@ def _load_family(gguf_path: str, arch: str | None) -> str | None:
 
 
 def _named_drafter_note(model_type: str | None, head_layers: int,
-                        draft_gguf_path: str) -> str | None:
+                        draft_gguf_path: str,
+                        target: str | None = None) -> str | None:
     """The line a load that drafts with ``draft_gguf_path`` prints when its
     target declares a head it could draft with instead (``--native-mtp``),
     or None. A companion-only family never drafts with the head its header
-    declares, so it gets none."""
-    if (head_layers < 1
-            or model_type in _arch_table.MTP_COMPANION_AUTO_MODEL_TYPES):
+    declares, so it gets none, unless the ``target`` file carries a head
+    its load drafts with (``discovery.companion_only``)."""
+    if head_layers < 1:
         return None
+    if model_type in _arch_table.MTP_COMPANION_AUTO_MODEL_TYPES:
+        from gmlx.load.discovery import companion_only
+
+        if target is None or companion_only(model_type, target):
+            return None
     return (f"[mtp] native MTP head present; using external drafter "
             f"{os.path.basename(draft_gguf_path)} (pass --native-mtp to use "
             f"the head)")
@@ -2797,8 +2803,10 @@ def load_mtp_model(
     # before the tensors are read, so a missing one refuses first. The arch
     # (the header's, or --arch) names the family the synthesized config does.
     if draft_gguf_path is None:
+        from gmlx.load.discovery import companion_only
+
         family = _load_family(gguf_path, arch)
-        if family in _arch_table.MTP_COMPANION_AUTO_MODEL_TYPES:
+        if companion_only(family, gguf_path):
             draft_gguf_path = _resolve_companion_drafter(
                 family, gguf_path, log=_log)
 
@@ -2911,7 +2919,7 @@ def load_mtp_model(
     if draft_gguf_path is not None:
         note = _named_drafter_note(
             _mt, int(config_dict.get("mtp_num_hidden_layers", 0)),
-            draft_gguf_path)
+            draft_gguf_path, gguf_path)
         if note:
             _log(note)
         drafter = _load_assistant_drafter(
@@ -3059,8 +3067,10 @@ def load_vlm_mtp_model(
     #    before any build, so a missing one refuses first. The arch (--arch,
     #    else the header's) names the family its text config does.
     if not draft_gguf_path:
+        from gmlx.load.discovery import companion_only
+
         family = _load_family(gguf_path, arch)
-        if family in _arch_table.MTP_COMPANION_AUTO_MODEL_TYPES:
+        if companion_only(family, gguf_path):
             draft_gguf_path = _resolve_companion_drafter(
                 family, gguf_path, log=_log)
 
@@ -3121,7 +3131,7 @@ def load_vlm_mtp_model(
     if draft_gguf_path:
         note = _named_drafter_note(
             text_model_type, int(text_config.get("mtp_num_hidden_layers", 0)),
-            draft_gguf_path)
+            draft_gguf_path, gguf_path)
         if note:
             _log(note)
         tc = dict(text_config)

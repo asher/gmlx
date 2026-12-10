@@ -898,13 +898,13 @@ def _companion_drafter(gguf_path: str) -> str | None:
 def _companion_only(gguf_path: str) -> bool:
     """Whether the GGUF is of a family whose MTP load always takes a
     companion drafter (``MTP_COMPANION_AUTO_MODEL_TYPES``) and refuses
-    without one, whatever head its header declares. Header-cache peek."""
+    without one, whatever head its header declares, unless the file
+    carries a head its load drafts with (``discovery.companion_only``).
+    Header-cache peek."""
     try:
-        import gmlx.load.arch_table as arch_table
-        from gmlx.load.discovery import header_model_type
+        from gmlx.load.discovery import companion_only, header_model_type
 
-        return (header_model_type(gguf_path)
-                in arch_table.MTP_COMPANION_AUTO_MODEL_TYPES)
+        return companion_only(header_model_type(gguf_path), gguf_path)
     except Exception:
         return False
 

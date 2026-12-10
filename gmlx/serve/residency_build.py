@@ -26,11 +26,11 @@ def _no_drafter_to_find(model_path, build_spec) -> str | None:
             and isinstance(model_path, str) and model_path.endswith(".gguf")):
         return None
     try:
-        import gmlx.load.arch_table as arch_table
-        from gmlx.load.discovery import companion_drafter, header_model_type
+        from gmlx.load.discovery import (companion_drafter, companion_only,
+                                         header_model_type)
 
         family = header_model_type(model_path)
-        if family not in arch_table.MTP_COMPANION_AUTO_MODEL_TYPES:
+        if not companion_only(family, model_path):
             return None
         return family if companion_drafter(family, model_path) is None else None
     except Exception:                                      # noqa: BLE001
