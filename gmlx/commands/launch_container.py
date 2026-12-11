@@ -31,10 +31,10 @@ import urllib.parse
 from pathlib import Path
 from typing import Callable, Collection
 
-from gmlx.config import (AGENT_DEPS_TARGET, LAUNCH_RUNTIMES, ConfigError, LaunchCfg,
-                         agent_deps_volume, agent_name, config_key, launch_block_enables,
-                         load_launch_settings, normal_guest_target, parse_volume_spec,
-                         target_label)
+from gmlx.config import (AGENT_DEPS_TARGET, LAUNCH_CLIENTS, LAUNCH_RUNTIMES, ConfigError,
+                         LaunchCfg, agent_deps_volume, agent_name, config_key,
+                         launch_block_enables, load_launch_settings, normal_guest_target,
+                         parse_volume_spec, target_label)
 from gmlx.container import cli, confine, images, notices, runtime, session, settings, web_ports
 from gmlx.container.cli import ContainerError
 from gmlx.container.settings import Mount, SettingsError
@@ -42,9 +42,9 @@ from gmlx.container.text import printable, printable_lines
 
 # Flags that only mean something in container mode, by argparse dest.
 CONTAINER_FLAGS = {"mount": "--mount", "mount_cwd": "--mount-cwd", "image": "--image",
-                   "rebuild": "--rebuild", "reseed": "--reseed", "network": "--network",
-                   "cpus": "--cpus", "memory": "--memory", "env": "--env",
-                   "forward": "--forward",
+                   "rebuild": "--rebuild", "update": "--update", "reseed": "--reseed",
+                   "network": "--network", "cpus": "--cpus", "memory": "--memory",
+                   "env": "--env", "forward": "--forward",
                    "shell": "--shell", "remove_home": "--remove-home", "detach": "--detach",
                    "stop": "--stop", "seed_instructions": "--seed-instructions"}
 # Flags a launch that joins a running session ignores, since that session
@@ -2179,6 +2179,147 @@ def _shown_url(url: str | None) -> str | None:
     return urllib.parse.urlunsplit((parts.scheme, parts.netloc, parts.path, "", ""))
 
 
+def update_images(target: str | None, launch_cfg: LaunchCfg, *,
+                  rebuild: bool = False, dry: bool = False) -> int:
+    """Update already-installed shipped container images (and any already-built
+    custom ``build:`` images) to the current pins, or only ``target`` when
+    named, without starting a model server or launching a client. With
+    ``rebuild``, rebuilds every matched image from scratch even when its tag
+    already matches. With ``dry``, only prints what would be updated."""
+    from gmlx.commands import launch as L
+
+    say = _say
+    try:
+        prereqs = _Prereqs()
+        if dry:
+            say("[launch] container update dry run: no image is built or pulled.")
+            for line in prereqs.report():
+                say(line)
+            if not prereqs.running:
+                say("[launch] start the container service to inspect installed images.")
+                return 0
+        else:
+            prereqs.require_installed()
+            prereqs.ready_service(say, None)
+
+        plans: list[tuple[str, images.ImagePlan]] = []
+        plan_errors: list[tuple[str, str]] = []
+        with cli.memoized(), images.walk_once():
+            if target is not None:
+                cfg = launch_cfg.for_target(target)
+                stage = images.stage_for(launch_cfg, target)
+                plan = images.resolve_image(target, cfg, launch_cfg.container, stage=stage)
+                plans.append((target_label(target), plan))
+            else:
+                built_repos = {images.repository_of(name) for name, _ in cli.image_names()}
+                seen_stages: set[str] = set()
+                # Check configured targets with custom build: images that already exist.
+                for t in sorted(launch_cfg.targets()):
+                    cfg = launch_cfg.for_target(t)
+                    if cfg.build and images.build_repo(t) in built_repos:
+                        stage = images.stage_for(launch_cfg, t)
+                        try:
+                            plan = images.resolve_image(t, cfg, launch_cfg.container, stage=stage)
+                        except (images.ImageError, SettingsError) as e:
+                            plan_errors.append((target_label(t), str(e)))
+                            continue
+                        plans.append((target_label(t), plan))
+                        seen_stages.update(plan.bases)
+                # Check all installed shipped client and runtime stages.
+                for stage in images.installed_shipped_stages():
+                    if stage in seen_stages:
+                        continue
+                    if stage in LAUNCH_CLIENTS:
+                        cfg = launch_cfg.container.for_client(stage)
+                        if cfg.image or cfg.build:
+                            continue
+                        plan = images.ImagePlan("shipped", stage, packages=list(cfg.packages),
+                                                version=cfg.version, sha256=cfg.sha256)
+                    else:
+                        plan = images.ImagePlan("shipped", stage)
+                    plans.append((images._label(stage), plan))
+                    seen_stages.add(stage)
+
+            if not plans and not plan_errors:
+                say("[launch] no container images are installed yet.")
+                return 0
+
+            due: list[tuple[str, images.ImagePlan, str]] = []
+            current: list[tuple[str, images.ImagePlan]] = []
+            for label, plan in plans:
+                work = images.pending_work(plan, rebuild)
+                if work is None:
+                    current.append((label, plan))
+                else:
+                    due.append((label, plan, work))
+
+            if not due and not plan_errors:
+                if target is not None:
+                    say(f"[launch] {plans[0][0]} is already up to date.")
+                else:
+                    n = len(current)
+                    noun = "image is" if n == 1 else "images are"
+                    say(f"[launch] all {n} installed container {noun} up to date.")
+                return 0
+
+            if dry:
+                for label, plan, _work in due:
+                    _, state_line, _ = _image_state(plan, rebuild, True)
+                    for line in state_line.splitlines():
+                        say(line)
+                for label, plan in current:
+                    say(f"[launch] {label}: up to date")
+                for label, err in plan_errors:
+                    _err(f"[launch] {label}: {err}")
+                return 1 if plan_errors else 0
+
+            results = []
+            if due:
+                if any(work == "build" for _, _, work in due):
+                    _check_builder_rosetta()
+                notice = images.builder_notice(
+                    say=say, settle=not any(work == "build" for _, _, work in due))
+                if notice:
+                    say(notice)
+
+                with _signals_raise():
+                    results = images.ensure_images_batch(
+                        [p for _, p, _ in due], rebuild=rebuild, say=say)
+            images.forget_unnamed(launch_cfg, say)
+
+        updated, failed = 0, len(plan_errors)
+        for label, err in plan_errors:
+            _err(f"[launch] {label}: {err}")
+        for (label, _, _), (_, ready, error) in zip(due, results):
+            if error is not None:
+                failed += 1
+                _err(f"[launch] {label}: {error}")
+            elif ready is not None:
+                updated += 1
+                say(images.describe(ready))
+        parts = []
+        if updated:
+            parts.append(f"updated {updated} container image{'s' if updated != 1 else ''}")
+        if current:
+            parts.append(f"{len(current)} already up to date")
+        if failed:
+            parts.append(f"{failed} failed")
+        if parts:
+            say(f"[launch] {', '.join(parts)}.")
+        return 1 if failed else 0
+    except (L.LaunchError, SettingsError, ContainerError, ConfigError,
+            confine.ConfinedError) as e:
+        _err(f"[launch] {cli.report(e)}")
+        return L.exit_code(e)
+    except OSError as e:
+        why = f"cannot use {e.filename} ({e.strerror})." if e.filename and e.strerror else e
+        _err(f"[launch] {why}")
+        return 1
+    except _Signalled as e:
+        _err(f"[launch] stopped by signal {e.signum} before the update finished.")
+        return 128 + e.signum
+
+
 def list_sessions(client: str | None, agents: Collection[str] | None = None) -> int:
     """Print the sessions of ``client``, or of every launch target, that
     start, run or end, and the containers left over from a launch that is
@@ -2291,6 +2432,7 @@ def _agent_env(plan) -> dict:
     if plan.runtime_kind == "node":
         env = {"GMLX_AGENT_SOURCE": plan.source_guest,
                "NPM_CONFIG_CACHE": f"{AGENT_DEPS_TARGET}/npm-cache",
+               "NPM_CONFIG_UPDATE_NOTIFIER": "false",
                "PNPM_HOME": f"{AGENT_DEPS_TARGET}/pnpm",
                "PNPM_STORE_DIR": f"{AGENT_DEPS_TARGET}/pnpm-store"}
         if plan.network == "none":
@@ -2881,9 +3023,40 @@ def _run_locked(a, launch_cfg, cfg, prereqs, held, exec_fn, say, project: str,
             # the first time or builds or pulls an image.
             if pending and not first_run:
                 steps = 2
+
+            def _confirm_rebuild(stage: str, reason: str | None, old_version: str | None,
+                                 new_version: str | None) -> bool:
+                if reason:
+                    say(reason)
+                lbl = images._label(stage)
+                keep = (old_version if old_version and old_version != new_version
+                        else "the current image")
+                try:
+                    answer = input(f"[launch] Rebuild the {lbl} image now, or keep {keep} "
+                                   "for this session? [Y/n] ")
+                except EOFError:
+                    print()
+                    return False
+                except KeyboardInterrupt:
+                    print()
+                    raise L.LaunchError("launch stopped at the rebuild question, and nothing "
+                                        "was built.", 130) from None
+                return answer.strip().lower() not in ("n", "no")
+
+            can_prompt = (session.stdin_is_terminal()
+                          and getattr(a, "detach_events", None) is None)
             ready = images.ensure_image(
                 image_plan, rebuild=a.rebuild, say=say,
-                step=f"step {steps - 1} of {steps}" if pending else None)
+                step=f"step {steps - 1} of {steps}" if pending else None,
+                confirm_rebuild=_confirm_rebuild if can_prompt else None)
+            if pending and ready.action == "found":
+                if first_run:
+                    say(f"[launch] step 2 of 3: kept {ready.tag} in the image store")
+                else:
+                    steps = 0
+                after = images.builder_notice(say=say, settle=True)
+                if after:
+                    say(after)
             if first_run and not pending:
                 say(f"[launch] step 2 of 3: found {ready.tag} in the image store")
             images.forget_unnamed(launch_cfg, say)

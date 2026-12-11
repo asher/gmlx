@@ -112,10 +112,11 @@ def parse_containerfile(text: str) -> list[Pin]:
             stage = new_stage
             stage_args = {}
             stage_lines = []
-            if stage == "common" and "@sha256:" in ref:
+            if stage in ("common", "node") and "@sha256:" in ref:
                 repo_tag, digest = ref.split("@", 1)
                 tag = repo_tag.partition(":")[2] or "digest"
-                pins.append(Pin("base", "docker", repo_tag, tag, current_sha256=digest))
+                pin_name = "base-debian" if stage == "common" else "base-node"
+                pins.append(Pin(pin_name, "docker", repo_tag, tag, current_sha256=digest))
             continue
         m_arg = _ARG_RE.match(line)
         if m_arg:

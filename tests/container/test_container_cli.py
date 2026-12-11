@@ -1493,7 +1493,7 @@ def test_shipped_containerfile_stays_under_the_limit_and_covers_every_client():
     from gmlx.config import LAUNCH_CLIENTS
     preamble, named, last = images._stages(text)
     # A CLIENT without a stage would name an image on Docker Hub.
-    shared = {"common", "python", "python-3.12"}
+    shared = {"common", "node", "python", "python-3.12"}
     assert set(named) == {*LAUNCH_CLIENTS, *images.RUNTIME_STAGES.values(), *shared}
     assert preamble[0] == "ARG CLIENT=common" and last[0] == "FROM ${CLIENT}"
     assert all(line.startswith("ARG ") for line in preamble)
@@ -2172,10 +2172,12 @@ def test_the_node_download_is_named_only_when_it_happens(fake_container):
 
 
 def test_the_shipped_image_installs_only_pinned_versions():
-    """The base by digest, each client by version, each download by version
+    """The bases by digest, each client by version, each download by version
     and sha256, so a build installs what gmlx names."""
     import re
     text = images.SHIPPED_CONTAINERFILE.read_text()
+    assert re.fullmatch(r"docker\.io/library/debian:trixie-slim@sha256:[0-9a-f]{64}",
+                        images._debian_base())
     assert re.fullmatch(r"docker\.io/library/node:26-trixie-slim@sha256:[0-9a-f]{64}",
                         images._node_base())
     assert re.search(r"^ARG PIP_VERSION=\d+(\.\d+)+$", text, re.M)
@@ -2204,17 +2206,23 @@ def test_the_shipped_image_installs_only_pinned_versions():
 
 
 def test_the_shipped_image_upgrades_the_base_packages():
-    """The digest fixes the base image, so only an upgrade brings the
-    security updates of its own packages, such as libc6, to a rebuild."""
+    """The digest fixes the base images, so only an upgrade brings the
+    security updates of their own packages, such as libc6, to a rebuild."""
     _, named, _ = images._stages(images.SHIPPED_CONTAINERFILE.read_text())
-    run = " ".join(named["common"][1])
-    assert 0 <= run.find("apt-get update;") < run.find("apt-get upgrade -y;") < run.find(
-        "apt-get install")
+    for base in ("common", "node"):
+        run = " ".join(named[base][1])
+        assert 0 <= run.find("apt-get update;") < run.find("apt-get upgrade -y;") < run.find(
+            "apt-get install"), base
 
 
 def test_the_shipped_layers_share_the_common_packages():
     _, named, last = images._stages(images.SHIPPED_CONTAINERFILE.read_text())
-    assert named["common"][0] == images._node_base() and named["python"][0] == "common"
+    assert named["common"][0] == images._debian_base()
+    assert named["node"][0] == images._node_base()
+    assert named["python"][0] == "common"
+    assert {named[c][0] for c in ("omp", "goose", "aichat")} == {"common"}
+    assert {named[c][0] for c in ("opencode", "claude-code", "codex", "pi", "dsh",
+                                  "runtime-node")} == {"node"}
     assert {named[c][0] for c in ("hermes", "runtime-python")} == {"python"}
     # Elia and Open WebUI need a Python older than Debian's, and the uv of
     # the runtime stage installs it.
@@ -2268,6 +2276,18 @@ def test_one_clients_pin_moves_only_its_own_tag(tmp_path, monkeypatch):
     _recipe(tmp_path, monkeypatch, (f"ARG UV_VERSION={uv_ver}", "ARG UV_VERSION=9.9.9"))
     assert {c for c in LAUNCH_CLIENTS
             if images.shipped_hash(c, []) != before[c]} == {"elia", "open-webui"}
+    # Moving the Node base moves only Node clients, leaving Python and binary clients untouched.
+    node_digest = images._node_base().split("@")[1]
+    _recipe(tmp_path, monkeypatch, (node_digest, "sha256:" + "0" * 64))
+    assert {c for c in LAUNCH_CLIENTS
+            if images.shipped_hash(c, []) != before[c]} == {
+        "opencode", "claude-code", "codex", "pi", "dsh"}
+    # Moving the Debian base moves only non-Node clients.
+    deb_digest = images._debian_base().split("@")[1]
+    _recipe(tmp_path, monkeypatch, (deb_digest, "sha256:" + "0" * 64))
+    assert {c for c in LAUNCH_CLIENTS
+            if images.shipped_hash(c, []) != before[c]} == {
+        "omp", "goose", "aichat", "hermes", "elia", "open-webui"}
     _recipe(tmp_path, monkeypatch, ("less procps", "less procps jq"))
     assert all(images.shipped_hash(c, []) != before[c] for c in LAUNCH_CLIENTS)
 
@@ -2315,13 +2335,20 @@ def test_the_node_download_is_named_until_a_build_completes(fake_container, tmp_
     images.ensure_image(images.ImagePlan("shipped", "pi"), say=said.append)
     assert any("downloads about 80 MB" in line for line in said)
     said.clear()
+    images.ensure_image(images.ImagePlan("shipped", "codex"), say=said.append)
+    assert any("building the codex image" in line for line in said)
+    assert not any("downloads" in line for line in said)
+    said.clear()
     images.ensure_image(images.ImagePlan("shipped", "omp"), say=said.append)
-    assert any("building the omp image" in line for line in said)
+    assert any("downloads about 30 MB" in line for line in said)
+    said.clear()
+    images.ensure_image(images.ImagePlan("shipped", "goose"), say=said.append)
+    assert any("building the goose image" in line for line in said)
     assert not any("downloads" in line for line in said)
     said.clear()
     digest = images._node_base().split("@")[1]
     _recipe(tmp_path, monkeypatch, (digest, "sha256:" + "0" * 64))
-    images.ensure_image(images.ImagePlan("shipped", "omp"), say=said.append)
+    images.ensure_image(images.ImagePlan("shipped", "pi"), say=said.append)
     assert any("downloads about 80 MB" in line for line in said)
 
 
@@ -2692,7 +2719,8 @@ def test_check_container_pins_parses_shipped_containerfile():
 
     pins = mod.parse_containerfile(images.SHIPPED_CONTAINERFILE.read_text())
     names = {p.name for p in pins}
-    assert {"base", "pip", "runtime-python", "runtime-node", "open-webui:torch"} <= names
+    assert {"base-debian", "base-node", "pip", "runtime-python", "runtime-node",
+            "open-webui:torch"} <= names
     assert set(LAUNCH_CLIENTS) <= names
     by_name = {p.name: p for p in pins}
     for bin_client in ("runtime-python", "omp", "goose", "aichat"):
@@ -2709,3 +2737,63 @@ def test_node_runtime_command_hint_and_version_build_failure():
         "pi", [], 1, version="1.9.2")
     assert "check version and sha256 in your config" in images._shipped_build_failure(
         "omp", [], 1, version="19.5.0")
+
+
+def test_confirm_rebuild_keeps_or_rebuilds_existing_shipped_image(
+        fake_container, tmp_path, monkeypatch):
+    from datetime import datetime, timedelta, timezone
+    from gmlx.container.state import FileLock
+
+    pi_ver = images.shipped_version("pi")
+    first = images.ensure_image(images.ImagePlan("shipped", "pi"), say=_quiet)
+    assert len(fake_container.calls("build")) == 1
+    # Backdate the recorded pin 5 days so keeping :base must preserve the age.
+    pins = images._read_pins()
+    old_at = (datetime.now(timezone.utc) - timedelta(days=5)).timestamp()
+    pins[first.tag]["at"] = old_at
+    images._write_private(images._pins_path(), json.dumps(pins, indent=1, sort_keys=True))
+
+    _recipe(tmp_path, monkeypatch, (f"ARG VERSION={pi_ver}", "ARG VERSION=9.9.9"))
+    asked = []
+    said = []
+
+    def decline(client, reason, old_ver, new_ver):
+        # Prompt must run without holding the exclusive repo lock.
+        lock = FileLock(images._lock_path(images.recipe_repo(client)), blocking=False)
+        lock.release()
+        asked.append((client, reason, old_ver, new_ver))
+        return False
+
+    kept = images.ensure_image(images.ImagePlan("shipped", "pi"), say=said.append,
+                               confirm_rebuild=decline)
+    assert len(fake_container.calls("build")) == 1              # no rebuild ran
+    assert kept.action == "found" and kept.info.digest == first.info.digest
+    assert kept.version == pi_ver
+    desc = images.describe(kept)
+    assert f"with pi {pi_ver}" in desc and "5 days ago" in desc
+    assert asked == [("pi", f"[launch] rebuilding because gmlx moved pi from {pi_ver} to 9.9.9",
+                      pi_ver, "9.9.9")]
+    assert any("keeping the current pi image" in line and f'"{pi_ver}"' in line for line in said)
+
+    # Binary-download client hint also mentions sha256 so following it is valid.
+    omp_ver = images.shipped_version("omp")
+    images.ensure_image(images.ImagePlan("shipped", "omp"), say=_quiet)
+    _recipe(tmp_path, monkeypatch, (f"ARG VERSION={omp_ver}", "ARG VERSION=99.0.0"))
+    said.clear()
+    images.ensure_image(images.ImagePlan("shipped", "omp"), say=said.append,
+                        confirm_rebuild=decline)
+    assert any("(and sha256)" in line for line in said)
+
+    # User-initiated packages change bypasses the keep prompt and rebuilds directly.
+    asked.clear()
+    rebuilt = images.ensure_image(images.ImagePlan("shipped", "pi", packages=["jq"]),
+                                  say=_quiet, confirm_rebuild=decline)
+    assert asked == [] and rebuilt.action == "built"
+
+    # A minimum reuse version above the installed version also forces a rebuild.
+    _recipe(tmp_path, monkeypatch, (f"ARG VERSION={pi_ver}", "ARG VERSION=10.0.0"))
+    monkeypatch.setitem(images._MIN_REUSE_VERSION, "pi", (10, 0, 0))
+    asked.clear()
+    forced = images.ensure_image(images.ImagePlan("shipped", "pi", packages=["jq"]),
+                                 say=_quiet, confirm_rebuild=decline)
+    assert asked == [] and forced.action == "built"

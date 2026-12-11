@@ -2728,24 +2728,24 @@ def _ensure_server(a) -> int | None:
 
 
 def _check_session_flags(ap, a) -> None:
-    """Refuse the session flags that cannot go together. --stop, --list and
-    --remove-home start nothing, and --detach starts a session that runs
-    with no terminal."""
+    """Refuse the session flags that cannot go together. --stop, --list,
+    --update and --remove-home start nothing, and --detach starts a session
+    that runs with no terminal."""
     alone = [f for f, on in (("--detach", a.detach), ("--stop", a.stop), ("--list", a.list),
-                             ("--remove-home", a.remove_home)) if on]
+                             ("--remove-home", a.remove_home), ("--update", a.update)) if on]
     if len(alone) > 1:
         ap.error(f"{alone[0]} and {alone[1]} cannot go together")
     if not alone or alone[0] == "--remove-home":
         return
     if a.shell:
         ap.error(f"--shell and {alone[0]} cannot go together")
-    if a.config_only:
+    if a.config_only and alone[0] != "--update":
         ap.error(f"--config-only and {alone[0]} cannot go together")
     if a.passthrough and alone[0] != "--detach":
         ap.error(f"the arguments after -- go to the client, and {alone[0]} starts none")
     if a.stop:
         # --mount and --mount-cwd pick the project whose session it ends.
-        for flag, on in (("--image", a.image), ("--rebuild", a.rebuild),
+        for flag, on in (("--image", a.image is not None), ("--rebuild", a.rebuild),
                          ("--reseed", a.reseed), ("--seed-instructions", a.seed_instructions),
                          ("--network", a.network), ("--cpus", a.cpus is not None),
                          ("--memory", a.memory is not None), ("--env", a.env),
@@ -2753,6 +2753,19 @@ def _check_session_flags(ap, a) -> None:
             if on:
                 ap.error(f"--stop ends a session and starts nothing, so it cannot go "
                          f"with {flag}")
+    if a.update:
+        if a.container is False:
+            ap.error("--update updates container images, so --no-container does not apply")
+        for flag, on in (("--image", a.image is not None), ("--mount", a.mount),
+                         ("--mount-cwd" if a.mount_cwd else "--no-mount-cwd",
+                          a.mount_cwd is not None),
+                         ("--reseed", a.reseed), ("--seed-instructions", a.seed_instructions),
+                         ("--network", a.network), ("--cpus", a.cpus is not None),
+                         ("--memory", a.memory is not None), ("--env", a.env),
+                         ("--forward", a.forward)):
+            if on:
+                ap.error(f"--update updates container images and starts nothing, so it cannot "
+                         f"go with {flag}")
 
 
 def _forget_share(ap, a, argv: list) -> int:
@@ -2906,6 +2919,10 @@ def cmd_launch(argv: list, *, exec_fn=_default_exec,
                      help="Run this image instead of the configured or shipped one.")
     box.add_argument("--rebuild", action="store_true",
                      help="Rebuild the client's image, or pull an image: reference again.")
+    box.add_argument("--update", action="store_true",
+                     help="Update already-installed shipped container images (or only the "
+                          "named client or agent), and start nothing. Combine with --rebuild "
+                          "to force a fresh rebuild, or --config-only to preview.")
     box.add_argument("--reseed", action="store_true",
                      help="Copy every seed file into the private home again, replacing "
                           "the copies there.")
@@ -2976,6 +2993,8 @@ def cmd_launch(argv: list, *, exec_fn=_default_exec,
     a.argv_given = argv_given
     if a.forget_share is not None:
         return _forget_share(ap, a, argv_given)
+    if "--container" in argv and "--no-container" in argv:
+        ap.error("--container and --no-container cannot go together")
     _check_session_flags(ap, a)
 
     # Bare `gmlx launch` -> long-form help, not an argparse "required" error.
@@ -2986,6 +3005,14 @@ def cmd_launch(argv: list, *, exec_fn=_default_exec,
         if config_error is not None:
             return _list_unloaded(None, config_error)
         return list_sessions(None, agents)
+    if a.harness is None and a.update:
+        from .launch_container import update_images
+        if config_error is not None:
+            sys.stdout.flush()
+            print(printable_lines(f"[launch] {config_error}"), file=sys.stderr)
+            return EXIT_CONFIG
+        assert launch_cfg is not None
+        return update_images(None, launch_cfg, rebuild=a.rebuild, dry=a.config_only)
     if a.harness is None:
         named = next((f for f, on in (("--detach", a.detach), ("--stop", a.stop),
                                       ("--remove-home", a.remove_home)) if on), None)
@@ -3040,6 +3067,20 @@ def cmd_launch(argv: list, *, exec_fn=_default_exec,
                 return _list_unloaded(a.harness, e)
         return list_sessions(config.agent_key(a.harness) if agent is not None else a.harness,
                              agents)
+    if a.update:
+        from .launch_container import update_images
+        if a.harness in HOST_ONLY:
+            ap.error(f"{a.harness} runs on the Mac, where it uses the GPU, so --update does "
+                     "not apply")
+        if launch_cfg is None:
+            try:
+                launch_cfg = config.load_launch_settings(note_local=False)
+            except ConfigError as e:
+                sys.stdout.flush()
+                print(printable_lines(f"[launch] {e}"), file=sys.stderr)
+                return EXIT_CONFIG
+        target = config.agent_key(a.harness) if agent is not None else a.harness
+        return update_images(target, launch_cfg, rebuild=a.rebuild, dry=a.config_only)
     if a.dsh_profile is not None and a.harness != "dsh":
         ap.error("--dsh-profile applies only to dsh")
     if a.comfyui_dir is not None and a.harness != "comfyui":
@@ -3055,8 +3096,6 @@ def cmd_launch(argv: list, *, exec_fn=_default_exec,
             ap.error(f"--config-path does not apply to {a.harness}; --comfyui-dir names "
                      "its folder")
         a.container = False
-    if "--container" in argv and "--no-container" in argv:
-        ap.error("--container and --no-container cannot go together")
     from .launch_container import container_mode, run_container
     if agent is not None:
         if a.container is False:

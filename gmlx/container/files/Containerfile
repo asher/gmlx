@@ -9,7 +9,7 @@
 # the build arguments, so moving one client's pin rebuilds only that
 # client. A custom agent with runtime: python builds runtime-python, which
 # adds uv to python, and runtime: node builds runtime-node, which adds pnpm
-# to common; dependencies install at run time on the agent's volume.
+# to node. Dependencies install at run time on the agent's volume.
 # Elia and Open WebUI need a Python older than the one Debian ships, so
 # their stages start from python-3.12, which makes /opt/venv again with the
 # Python 3.12 that the uv of runtime-python downloads. uv checks that
@@ -17,9 +17,11 @@
 # that Python, and a new uv pin, not a Debian update, brings its security
 # fixes.
 #
-# The layers go from the most shared to the least: the common packages are
-# one layer for every client, the Python clients share one more, and a
-# packages: change rebuilds only the last layer, never the client install.
+# The layers go from the most shared to the least: non-Node clients share
+# the Debian common stage, Node clients share the Node stage (so a Node
+# update never rebuilds Python or binary clients), Python clients share one
+# more layer, and a packages: change rebuilds only the last layer, never the
+# client install.
 #
 # The base image is pinned by digest, each client by the VERSION at the top
 # of its stage, and each release download by that version and its sha256,
@@ -34,7 +36,15 @@
 ARG CLIENT=common
 ARG PIP_VERSION=26.3.1
 
-FROM docker.io/library/node:26-trixie-slim@sha256:d1bc497dd8ceb2b022365a924f667bca16d1cfe64079911ede70f426a8346818 AS common
+FROM docker.io/library/debian:trixie-slim@sha256:8aa5a7bf5a1955bddbe7d74fcdd0b91ab30e74362a8b73af672b0481b35b44a0 AS common
+RUN set -eux; \
+    apt-get update; \
+    apt-get upgrade -y; \
+    apt-get install -y --no-install-recommends \
+        git ripgrep ca-certificates curl openssh-client less procps bzip2; \
+    rm -rf /var/lib/apt/lists/*
+
+FROM docker.io/library/node:26-trixie-slim@sha256:d1bc497dd8ceb2b022365a924f667bca16d1cfe64079911ede70f426a8346818 AS node
 RUN set -eux; \
     apt-get update; \
     apt-get upgrade -y; \
@@ -63,33 +73,33 @@ RUN set -eux; \
         uv-aarch64-unknown-linux-gnu/uv uv-aarch64-unknown-linux-gnu/uvx; \
     rm /tmp/uv.tar.gz
 
-FROM common AS runtime-node
+FROM node AS runtime-node
 ARG PNPM_VERSION=12.29.0
 RUN npm install -g pnpm@$PNPM_VERSION && npm cache clean --force
 
-FROM common AS opencode
+FROM node AS opencode
 ARG VERSION=1.19.6
 RUN npm install -g opencode-ai@$VERSION && npm cache clean --force
 
-FROM common AS claude-code
+FROM node AS claude-code
 ARG VERSION=2.1.341
 RUN npm install -g @anthropic-ai/claude-code@$VERSION && npm cache clean --force
 
-FROM common AS codex
+FROM node AS codex
 ARG VERSION=0.177.1
 RUN npm install -g @openai/codex@$VERSION && npm cache clean --force
 
-FROM common AS pi
+FROM node AS pi
 ARG VERSION=1.9.1
 RUN npm install -g @earendil-works/pi-coding-agent@$VERSION && npm cache clean --force
 
-FROM common AS dsh
+FROM node AS dsh
 ARG VERSION=0.2.2-rc.5
 RUN npm install -g @deepseek-ai/dsh@$VERSION && npm cache clean --force
 
 FROM common AS omp
-ARG VERSION=19.4.11
-ARG SHA256=ec7a53418562a4975026276d9c6750a81cf1cc2570071a5def56a0110afe6566
+ARG VERSION=19.5.0
+ARG SHA256=133f47568ac5cdaa4490f1b4b4a62766a11f94d8674902efa518efcf77cc0345
 RUN set -eux; \
     curl -fsSL -o /usr/local/bin/omp \
         "https://github.com/can1357/oh-my-pi/releases/download/v$VERSION/omp-linux-arm64"; \

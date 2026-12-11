@@ -399,10 +399,28 @@ def _shipped_args(client: str, packages: list[str], *,
     return args
 
 
+def _base_for(client: str) -> tuple[str, int]:
+    """The external base image that ``client`` builds from, and its download
+    size in MB for the first-build notice."""
+    _, named, _ = _stages(SHIPPED_CONTAINERFILE.read_text())
+    stage = client
+    seen: set[str] = set()
+    while stage in named and stage not in seen:
+        seen.add(stage)
+        stage = named[stage][0]
+    ref = stage if stage and stage not in named else ""
+    mb = cli.NODE_BASE_DOWNLOAD_MB if "node:" in ref else cli.DEBIAN_BASE_DOWNLOAD_MB
+    return ref, mb
+
+
 def _node_base() -> str:
-    """The base image the shipped Containerfile names."""
-    m = re.search(r"^FROM\s+(\S+)", SHIPPED_CONTAINERFILE.read_text(), re.M)
-    return m[1] if m else ""
+    """The Node base image the shipped Containerfile names."""
+    return _base_for("node")[0]
+
+
+def _debian_base() -> str:
+    """The Debian base image the shipped Containerfile names."""
+    return _base_for("common")[0]
 
 
 def _shown_base(ref: str) -> str:
@@ -547,8 +565,70 @@ def _manifest_path(repo: str, kind: str = "context") -> Path:
 
 
 def _node_base_path() -> Path:
-    """Holds the base image of the last shipped build that completed."""
+    """Holds the base images of shipped builds that completed (one per line)."""
     return images_dir() / "node-base"
+
+
+def _downloaded_bases() -> set[str]:
+    try:
+        return {line.strip() for line in _node_base_path().read_text().splitlines()
+                if line.strip()}
+    except OSError:
+        return set()
+
+
+def _record_downloaded_base(ref: str) -> None:
+    if not ref:
+        return
+    bases = _downloaded_bases()
+    if ref not in bases:
+        bases.add(ref)
+        _write_private(_node_base_path(), "\n".join(sorted(bases)) + "\n")
+
+
+def _read_recipe(repo: str) -> dict | None:
+    try:
+        old = json.loads(_manifest_path(repo, "recipe").read_text())
+    except (OSError, ValueError, RecursionError):
+        return None
+    return old if isinstance(old, dict) else None
+
+
+# Optional per-client minimum version that can still be reused when a newer
+# shipped recipe is available. Add an entry here only when a config change in
+# launch.py cannot be read by an older client version.
+_MIN_REUSE_VERSION: dict[str, tuple[int, ...]] = {}
+
+
+def _version_tuple(text: str | None) -> tuple[int, ...] | None:
+    if not text:
+        return None
+    nums = [int(n) for n in re.findall(r"\d+", text)[:3]]
+    return tuple(nums) if nums else None
+
+
+def _can_reuse_existing(client: str, old: dict | None, recipe: dict,
+                        packages: list[str], version: str | None) -> bool:
+    """Whether an existing local shipped image can be offered as a keep option
+    when gmlx moved its shipped recipe. False when the user changed packages
+    or version/sha256 themselves, or when the existing client version is below
+    :data:`_MIN_REUSE_VERSION`."""
+    if old is not None:
+        if (old.get("packages") != recipe["packages"]
+                or old.get("version_override") != recipe["version_override"]
+                or old.get("sha256_override") != recipe["sha256_override"]):
+            return False
+    elif packages or version:
+        return False
+    floor = _MIN_REUSE_VERSION.get(client)
+    if floor is not None:
+        have = _version_tuple(old.get("version") if isinstance(old, dict) else None)
+        if have is None or have < floor:
+            return False
+    return True
+
+
+ConfirmRebuild = Callable[[str, str | None, str | None, str | None], bool]
 
 
 def _recipe_manifest(client: str, packages: list[str], *,
@@ -802,7 +882,12 @@ def _write_pin(ref: str, run_ref: str, *, fetched: bool, pulled: bool = False) -
         if not fetched and old is not None and old["pin"] == run_ref:
             return
         pulled = pulled or bool(old is not None and old.get("pulled"))
-        pins[ref] = {"pin": run_ref, "at": time.time(), **({"pulled": True} if pulled else {})}
+        at = time.time()
+        if not fetched:
+            earlier = [n["at"] for n in pins.values() if n["pin"] == run_ref]
+            if earlier:
+                at = min(earlier)
+        pins[ref] = {"pin": run_ref, "at": at, **({"pulled": True} if pulled else {})}
         _write_private(_pins_path(), json.dumps(pins, indent=1, sort_keys=True))
 
 
@@ -1193,18 +1278,54 @@ def _shipped_build_failure(client: str, packages: list[str], returncode: int, *,
 
 def _ensure_shipped(client: str, packages: list[str], *, rebuild: bool,
                     say: Say, announce: _Announce | None = None,
-                    version: str | None = None, sha256: str | None = None) -> ReadyImage:
+                    version: str | None = None, sha256: str | None = None,
+                    confirm_rebuild: ConfirmRebuild | None = None) -> ReadyImage:
     announce = announce or _Announce(say, None)
     repo = recipe_repo(client)
     tag = shipped_tag(client, packages, version=version, sha256=sha256)
     base = base_ref(client)
+    recipe = _recipe_manifest(client, packages, version=version, sha256=sha256)
+
+    # Ask before acquiring repo_lock so an open prompt never blocks another
+    # launch or --update in a second terminal.
+    prompted = False
+    keep_existing = False
+    if not rebuild and confirm_rebuild is not None and _find(tag)[0] is None:
+        old = _read_recipe(repo)
+        if _can_reuse_existing(client, old, recipe, packages, version):
+            if cli.image_info(base) is not None:
+                old_ver = old.get("version") if isinstance(old, dict) else None
+                reason = _recipe_reason(repo, client, recipe)
+                prompted = True
+                keep_existing = not confirm_rebuild(client, reason, old_ver, recipe["version"])
+                # Drop any memoized image lookups from before the unlocked prompt.
+                cli._forget(images=True)
+
     with repo_lock(repo, say=say):
         info, pinned = (None, None) if rebuild else _find(tag)
         action = "found"
+        if info is None and keep_existing:
+            existing = cli.image_info(base)
+            if existing is not None:
+                old = _read_recipe(repo)
+                old_ver = old.get("version") if isinstance(old, dict) else None
+                run_ref = _pin_and_clean(
+                    base, repo, existing, client, pinned=None, keep={base},
+                    tags=False, say=say, fetched=False)
+                ver_note = f" ({old_ver})" if old_ver else ""
+                extra = " (and sha256)" if client in LAUNCH_BINARY_CLIENTS else ""
+                pin_hint = (f", or set {config_key(client, 'version')}: "
+                            f"{json.dumps(old_ver)}{extra} to stay on it"
+                            if client in LAUNCH_CLIENTS and old_ver
+                            and old_ver != recipe["version"] else "")
+                say(f"[launch] keeping the current {_label(client)} image{ver_note} "
+                    "for this session. Run gmlx launch --update or launch with "
+                    f"--rebuild to update{pin_hint}.")
+                return ReadyImage("shipped", base, existing, run_ref, "found", client,
+                                  _fetched(base), version=old_ver)
         if info is None:
-            node = _node_base()
-            recipe = _recipe_manifest(client, packages, version=version, sha256=sha256)
-            if not rebuild:
+            base_img, base_mb = _base_for(client)
+            if not rebuild and not prompted:
                 reason = _recipe_reason(repo, client, recipe)
                 if reason:
                     say(reason)
@@ -1212,10 +1333,10 @@ def _ensure_shipped(client: str, packages: list[str], *, rebuild: bool,
                      "launches reuse it.")
             # The builder keeps the base it downloaded, which never reaches
             # the image store, so a completed build records it.
-            if (node and _read_date(_node_base_path()) != node
-                    and cli.image_info(node) is None):
-                say(f"[launch] the build first downloads about {cli.NODE_BASE_DOWNLOAD_MB} MB "
-                    f"for the {_shown_base(node)} base image")
+            if (base_img and base_img not in _downloaded_bases()
+                    and cli.image_info(base_img) is None):
+                say(f"[launch] the build first downloads about {base_mb} MB "
+                    f"for the {_shown_base(base_img)} base image")
             try:
                 _build(str(SHIPPED_CONTAINERFILE.parent), say=say, announce=announce,
                        file=str(SHIPPED_CONTAINERFILE),
@@ -1232,7 +1353,7 @@ def _ensure_shipped(client: str, packages: list[str], *, rebuild: bool,
             action = "built"
             try:
                 _write_private(_manifest_path(repo, "recipe"), json.dumps(recipe, sort_keys=True))
-                _write_private(_node_base_path(), node + "\n")
+                _record_downloaded_base(base_img)
             except OSError as e:
                 say(f"[launch] warning: could not record the recipe of the build ({e}).")
         else:
@@ -1541,10 +1662,25 @@ def _used_names(launch_cfg: LaunchCfg, names: list[str]) -> set[str]:
     return used
 
 
+def installed_shipped_stages() -> list[str]:
+    """The shipped client and runtime stages that already have an image in
+    the local image store, in a deterministic order."""
+    known = (*LAUNCH_CLIENTS, *RUNTIME_STAGES.values())
+    by_repo = {recipe_repo(s): s for s in known}
+    found = {by_repo[repo] for name, _ in cli.image_names()
+             if (repo := repository_of(name)) in by_repo}
+    return sorted(found)
+
+
 def ensure_image(plan: ImagePlan, *, rebuild: bool = False, say: Say = _say,
-                 step: str | None = None) -> ReadyImage:
+                 step: str | None = None,
+                 confirm_rebuild: ConfirmRebuild | None = None) -> ReadyImage:
     """Build, pull or find the planned image and pin it by digest. ``step``,
     such as ``"step 2 of 3"``, goes on the first build or pull line.
+
+    When ``confirm_rebuild`` is given for a shipped image whose recipe changed
+    since the last build, it is asked before rebuilding, and returning False
+    reuses the previous local image instead.
 
     An exception with a true ``ends_cleanup`` attribute skips the stop of
     the image builder, and the next launch stops it. Launch sets it on a
@@ -1556,7 +1692,8 @@ def ensure_image(plan: ImagePlan, *, rebuild: bool = False, say: Say = _say,
     try:
         if plan.kind == "shipped":
             return _ensure_shipped(plan.client, plan.packages, rebuild=rebuild, say=say,
-                                   announce=announce, version=plan.version, sha256=plan.sha256)
+                                   announce=announce, version=plan.version, sha256=plan.sha256,
+                                   confirm_rebuild=confirm_rebuild)
         if plan.kind == "build":
             return _ensure_build(plan, rebuild=rebuild, say=say, announce=announce)
         return _ensure_pulled(plan, rebuild=rebuild, say=say, announce=announce)
@@ -1575,6 +1712,46 @@ def ensure_image(plan: ImagePlan, *, rebuild: bool = False, say: Say = _say,
             finally:
                 if not settled:
                     _left_running(say)
+
+
+def ensure_images_batch(plans: Sequence[ImagePlan], *, rebuild: bool = False,
+                        say: Say = _say
+                        ) -> list[tuple[ImagePlan, ReadyImage | None, str | None]]:
+    """Ensure every image in ``plans`` in one builder session, settling the
+    builder once at the end. Returns ``(plan, ready, error)`` per plan so one
+    failure does not skip the remaining images."""
+    announce = _Announce(say, None)
+    results: list[tuple[ImagePlan, ReadyImage | None, str | None]] = []
+    settle = True
+    try:
+        for plan in plans:
+            try:
+                if plan.kind == "shipped":
+                    ready = _ensure_shipped(plan.client, plan.packages, rebuild=rebuild, say=say,
+                                            announce=announce, version=plan.version,
+                                            sha256=plan.sha256)
+                elif plan.kind == "build":
+                    ready = _ensure_build(plan, rebuild=rebuild, say=say, announce=announce)
+                else:
+                    ready = _ensure_pulled(plan, rebuild=rebuild, say=say, announce=announce)
+            except ContainerError as e:
+                results.append((plan, None, str(e)))
+            else:
+                results.append((plan, ready, None))
+    except BaseException as e:
+        settle = not getattr(e, "ends_cleanup", False)
+        raise
+    finally:
+        if announce.built:
+            settled = False
+            try:
+                if settle:
+                    _settle_builder(say)
+                    settled = True
+            finally:
+                if not settled:
+                    _left_running(say)
+    return results
 
 
 def _left_running(say: Say) -> None:
@@ -1720,7 +1897,9 @@ def describe(ready: ReadyImage, now: datetime | None = None) -> str:
     """The summary line that names the image by its readable reference,
     and the client version a shipped image installs, or the tool version of
     a runtime image, such as ``with uv 0.13.14``."""
-    version = (ready.version or shipped_version(ready.client)) if ready.kind == "shipped" else None
+    kept_base = ready.tag.endswith(":base") and ready.version is None
+    version = (None if kept_base else (ready.version or shipped_version(ready.client))
+               if ready.kind == "shipped" else None)
     tool = RUNTIME_BINARY.get(ready.client, ready.client)
     line = f"[launch] image {ready.tag}" + (f" with {tool} {version}" if version else "")
     days = _age_days(ready, now)

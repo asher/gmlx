@@ -1,9 +1,10 @@
 # Custom container images
 
-The image gmlx builds for a client holds the client, Node.js, git, ripgrep,
-curl and ssh. When a project needs more, such as `python3`, `make` or a
-database, this page shows how to add it, from one line of config to an image
-of your own. [Container recipes](container-recipes.md) has complete setups.
+The image gmlx builds for a client holds the client, git, ripgrep, curl and
+ssh, plus Node.js 26 for Node.js clients. When a project needs more, such as
+`python3`, `make` or a database, this page shows how to add it, from one
+line of config to an image of your own.
+[Container recipes](container-recipes.md) has complete setups.
 
 - [Extra packages](#extra-packages)
 - [Your own Containerfile](#your-own-containerfile)
@@ -77,8 +78,14 @@ build folder that a client could change.
 ## A newer client
 
 The image gmlx builds pins each client at one version, and a gmlx release
-brings newer ones. To run another version sooner, set
-[`version`](config.md#launchcontainerclientsversion) under the client:
+brings newer ones. When a gmlx upgrade updates an already-installed shipped
+image, `launch` asks on a terminal whether to rebuild now or keep the
+current image for that session. Run `gmlx launch --update` to update all
+already-installed images in one pass (or `gmlx launch <client> --update` for
+one client, with `--config-only` to preview or `--rebuild` to rebuild from
+scratch). To run another version sooner or hold a client at an older
+version, set [`version`](config.md#launchcontainerclientsversion) under the
+client:
 
 ```yaml
 launch:

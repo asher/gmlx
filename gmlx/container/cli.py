@@ -31,6 +31,7 @@ from .terminal import open_pty
 CONTAINER_MIN = (1, 5, 0)
 # Download sizes for the first-run steps, in MB.
 KERNEL_DOWNLOAD_MB = 700
+DEBIAN_BASE_DOWNLOAD_MB = 30
 NODE_BASE_DOWNLOAD_MB = 80
 QUERY_TIMEOUT = 60.0
 DELETE_TIMEOUT = 600.0

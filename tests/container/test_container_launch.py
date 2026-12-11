@@ -3428,7 +3428,7 @@ def test_attach_defaults_match_the_parser(monkeypatch, tmp_path):
         assert getattr(a, dest) == default, dest
     rest = set(vars(a)) - set(defaults) - {"harness", "container", "shell", "passthrough",
                                            "argv_given", "remove_home", "detach", "stop",
-                                           "list", "mount_cwd", "dsh_profile",
+                                           "list", "update", "mount_cwd", "dsh_profile",
                                            "comfyui_dir", "forget_share"}
     assert rest == set(), rest
 
@@ -6922,3 +6922,92 @@ def test_remove_home_handles_user_owned_active_runtime_volume(env, capsys):
     assert _run(["jsbot", "--remove-home", "--no-mount-cwd"]) == 0
     out = capsys.readouterr().out
     assert "nothing was removed" in out and "container volume delete" not in out
+
+
+def test_tty_launch_asks_before_rebuilding_existing_shipped_image(
+        env, tmp_path, monkeypatch, capsys):
+    from gmlx.container import images
+
+    assert _run(["pi", "--container"]) == 0
+    first_builds = len(env.calls("build"))
+    pi_ver = images.shipped_version("pi")
+    moved = tmp_path / "Containerfile"
+    moved.write_text(images.SHIPPED_CONTAINERFILE.read_text().replace(
+        f"ARG VERSION={pi_ver}", "ARG VERSION=9.9.9"))
+    monkeypatch.setattr(images, "SHIPPED_CONTAINERFILE", moved)
+
+    asked = _terminal(monkeypatch, "n")
+    capsys.readouterr()
+    assert _run(["pi", "--container"]) == 0
+    assert len(env.calls("build")) == first_builds             # kept existing image
+    assert len(asked) == 1 and f"keep {pi_ver} for this session? [Y/n]" in asked[0]
+    out = capsys.readouterr().out
+    assert "keeping the current pi image" in out
+    assert "step 2 of 2" not in out
+
+    # Ctrl-C at the rebuild prompt exits cleanly with code 130.
+    monkeypatch.setattr(session, "stdin_is_terminal", lambda: True)
+    monkeypatch.setattr("builtins.input", lambda prompt: (_ for _ in ()).throw(KeyboardInterrupt))
+    assert _run(["pi", "--container"]) == 130
+    assert "stopped at the rebuild question" in capsys.readouterr().err
+
+    # Answering Enter (default Y) rebuilds the image.
+    asked = _terminal(monkeypatch, "")
+    assert _run(["pi", "--container"]) == 0
+    assert len(env.calls("build")) == first_builds + 1
+    assert len(asked) == 1
+
+
+def test_update_updates_installed_images_and_validates_flags(
+        env, tmp_path, monkeypatch, capsys):
+    from gmlx.container import images
+
+    # With nothing installed yet, --update reports cleanly.
+    assert _run(["--update"]) == 0
+    assert "no container images are installed yet." in capsys.readouterr().out
+
+    # Install pi and omp, then bump only pi's pin.
+    assert _run(["pi", "--container"]) == 0
+    assert _run(["omp", "--container"]) == 0
+    builds_before = len(env.calls("build"))
+    pi_ver = images.shipped_version("pi")
+    moved = tmp_path / "Containerfile"
+    moved.write_text(images.SHIPPED_CONTAINERFILE.read_text().replace(
+        f"ARG VERSION={pi_ver}", "ARG VERSION=9.9.9"))
+    monkeypatch.setattr(images, "SHIPPED_CONTAINERFILE", moved)
+
+    # --config-only previews without building.
+    capsys.readouterr()
+    assert _run(["--update", "--config-only"]) == 0
+    out = capsys.readouterr().out
+    assert "would be built" in out and "omp: up to date" in out
+    assert len(env.calls("build")) == builds_before
+
+    # --update builds only pi and skips omp.
+    capsys.readouterr()
+    assert _run(["--update"]) == 0
+    out = capsys.readouterr().out
+    assert len(env.calls("build")) == builds_before + 1
+    assert "updated 1 container image, 1 already up to date." in out
+
+    # Running --update again finds all images up to date.
+    capsys.readouterr()
+    assert _run(["--update"]) == 0
+    assert "all 2 installed container images are up to date." in capsys.readouterr().out
+    assert len(env.calls("build")) == builds_before + 1
+
+    # Single-client --update and --rebuild work too.
+    capsys.readouterr()
+    assert _run(["pi", "--update"]) == 0
+    assert "pi is already up to date." in capsys.readouterr().out
+    assert _run(["pi", "--update", "--rebuild"]) == 0
+    assert len(env.calls("build")) == builds_before + 2
+
+    # Flag conflicts exit 2 cleanly.
+    for bad in (["--update", "--list"], ["--update", "--no-container"],
+                ["--update", "--container", "--no-container"],
+                ["--update", "--image", ""],
+                ["pi", "--update", "--cpus", "4"], ["comfyui", "--update"]):
+        with pytest.raises(SystemExit) as e:
+            launch.cmd_launch(bad)
+        assert e.value.code == 2

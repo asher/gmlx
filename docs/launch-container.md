@@ -44,14 +44,21 @@ The first launch takes a few minutes:
 3. The client starts and takes over the terminal. Wait for its prompt before
    you type, because the container drops input that arrives before it starts.
 
-Later launches start in about a second. If a step fails, the message says
-what to do, and [Container and agent troubleshooting](container-troubleshooting.md) covers
+Later launches start in about a second. When a gmlx upgrade updates a
+client's shipped image and an earlier local image already exists, `launch`
+asks on a terminal whether to rebuild now or keep the current image for that
+session. To update all already-installed container images in one pass, run
+`gmlx launch --update`. If a step fails, the message says what to do, and
+[Container and agent troubleshooting](container-troubleshooting.md) covers
 the common causes.
 
-The image holds the client, Node.js, git, ripgrep, curl and ssh. Add the
-tools your project needs, such as `python3`, `make` or `cargo`, with
-[`packages`](container-images.md#extra-packages) before you let an agent run
-your tests.
+Node.js clients (`claude-code`, `codex`, `opencode`, `pi`, `dsh`) share a
+Node.js 26 base image with git, ripgrep, curl and ssh. Python and binary
+clients (`omp`, `goose`, `aichat`, `hermes`, `elia`, `open-webui`) share a
+Debian base image with the same tools, so Node.js updates do not rebuild
+them. Add the tools your project needs, such as `python3`, `make` or
+`cargo`, with [`packages`](container-images.md#extra-packages) before you
+let an agent run your tests.
 
 ## Turning on container mode
 

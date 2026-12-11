@@ -17,6 +17,10 @@ adhere to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   one-off container overrides, and `launch.container.clients.<client>`
   accepts `version` (with `sha256` for verified release binaries) to pin a
   different client version in the shipped image.
+- `gmlx launch --update` updates all already-installed shipped container
+  images (or a single named client or agent) in one builder session without
+  starting a server or client, and interactive launches now ask `[Y/n]`
+  before rebuilding when a gmlx upgrade moves an existing local image.
 - `scripts/check_container_pins.py` checks pinned base image digests, tools
   and client versions in the shipped `Containerfile` against upstream
   releases.
@@ -41,12 +45,12 @@ adhere to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Changed
 
-- Updated the shipped container image pins to Node.js 26 (`node:26-trixie-slim`),
-  `pip` 26.3.1, `uv` 0.13.14, `opencode-ai` 1.19.6, `claude-code` 2.1.341,
-  `pi` 1.9.1, `omp` 19.4.11, `goose` 1.63.0, `dsh` 0.2.2-rc.5, `open-webui`
-  0.14.0 and CPU `torch` 2.15.0, updated OpenCode's Homebrew install hint
-  to `anomalyco/tap/opencode`, and bumped the tested ComfyUI release to
-  `0.48.2`.
+- Updated the shipped container image pins and split non-Node clients onto
+  `debian:trixie-slim` while Node.js clients use `node:26-trixie-slim`,
+  bumping `pip` 26.3.1, `uv` 0.13.14, `opencode-ai` 1.19.6, `claude-code`
+  2.1.341, `pi` 1.9.1, `omp` 19.5.0, `goose` 1.63.0, `dsh` 0.2.2-rc.5,
+  `open-webui` 0.14.0, CPU `torch` 2.15.0, OpenCode's Homebrew tap
+  (`anomalyco/tap/opencode`) and the tested ComfyUI release (`0.48.2`).
 - `gmlx launch opencode`, `gmlx launch pi` and `gmlx launch omp` now pass
   vision modality for VLMs, `opencode` and `omp` pass each model's context
   window and output limit, `omp` passes API keys through `GMLX_API_KEY`, and
