@@ -2,8 +2,8 @@
 
 This page has the details of the gmlx nodes for ComfyUI: what
 `gmlx launch comfyui` does with its options, how the nodes find the server,
-how they share the work with ComfyUI, the model loader's attention and what
-they refuse. The guide is [ComfyUI](comfyui.md).
+how they share the work with ComfyUI, the model loader's int8 setting and
+what they refuse. The guide is [ComfyUI](comfyui.md).
 
 ## Launch options
 

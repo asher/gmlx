@@ -122,7 +122,7 @@ launch:
 An image must be for Linux on arm64 and contain the command that runs.
 `launch` checks this before the first session and stops with a message when
 the command is missing.
-[A command is not in the image](troubleshooting.md#a-command-is-not-in-the-image)
+[A command is not in the image](container-troubleshooting.md#a-command-is-not-in-the-image)
 covers the fixes.
 
 ### The command that runs

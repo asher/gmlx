@@ -273,18 +273,28 @@ client. A few points add to the rest of this page:
 of most of them only warns, but a mount of your home folder, `$TMPDIR` or
 gmlx's own folders is refused too.
 
-| Kind | Folders |
-|------|---------|
-| Home and system | your home folder and any folder that holds it, `/`, `/Users`, `/Volumes`, `/private`, `/tmp`, `/var`, `/opt`, `/usr`, `/Library`, `/System`, `/Applications` |
-| Temporary files | `$TMPDIR` and `/private/var/folders`. A scratch project under `/private/tmp` is fine. |
-| Credentials | `~/.ssh`, `~/.gnupg`, `~/.aws`, `~/.azure`, `~/.config/gcloud`, `~/.kube`, `~/.docker`, `~/.password-store`, `~/Library/Keychains` |
-| More credentials | `~/.netrc`, `~/.config/gh`, `~/.npmrc`, `~/.git-credentials`, `~/.config/gmlx`, `~/.cache/huggingface`, `~/.codex` |
-| Programs the Mac runs | `~/Library/LaunchAgents`, `~/.config/git`, `~/.local/bin`, `~/bin`, `~/Library/Application Support`, `~/.cargo`, `/opt/homebrew`, `/usr/local` |
-| More programs | `~/.local/share/claude` |
-| Shell and editor settings | `~/.config/fish`, `~/.vim`, `~/.config/vim`, `~/.config/nvim`, `~/.local/share/nvim`, `~/.config/tmux`, `~/.emacs.d`, `~/.config/emacs` |
-| Client settings | `~/.claude`, `~/.pi`, `~/.omp`, `~/.hermes`, `~/.open-webui`, `~/.dsh`, `~/.config/goose`, `~/.config/elia`, `~/.config/aichat` |
-| More client settings | `~/.config/opencode`, `~/.local/share/opencode`, `~/.cache/opencode`, `~/.opencode`, `~/Library/Application Support/aichat` |
-| gmlx data | `~/.cache/gmlx` and `~/.local/share/gmlx` |
+- Home and system: your home folder and any folder that holds it, `/`,
+  `/Users`, `/Volumes`, `/private`, `/tmp`, `/var`, `/opt`, `/usr`,
+  `/Library`, `/System`, `/Applications`.
+- Temporary files: `$TMPDIR` and `/private/var/folders`. A scratch project
+  under `/private/tmp` is fine.
+- Credentials: `~/.ssh`, `~/.gnupg`, `~/.aws`, `~/.azure`,
+  `~/.config/gcloud`, `~/.kube`, `~/.docker`, `~/.password-store`,
+  `~/Library/Keychains`, `~/.netrc`, `~/.config/gh`, `~/.npmrc`,
+  `~/.git-credentials`, `~/.config/gmlx`, `~/.cache/huggingface`,
+  `~/.codex`.
+- Programs the Mac runs: `~/Library/LaunchAgents`, `~/.config/git`,
+  `~/.local/bin`, `~/bin`, `~/Library/Application Support`, `~/.cargo`,
+  `/opt/homebrew`, `/usr/local`, `~/.local/share/claude`.
+- Shell and editor settings: `~/.config/fish`, `~/.vim`, `~/.config/vim`,
+  `~/.config/nvim`, `~/.local/share/nvim`, `~/.config/tmux`, `~/.emacs.d`,
+  `~/.config/emacs`.
+- Client settings: `~/.claude`, `~/.pi`, `~/.omp`, `~/.hermes`,
+  `~/.open-webui`, `~/.dsh`, `~/.config/goose`, `~/.config/elia`,
+  `~/.config/aichat`, `~/.config/opencode`, `~/.local/share/opencode`,
+  `~/.cache/opencode`, `~/.opencode`,
+  `~/Library/Application Support/aichat`.
+- gmlx data: `~/.cache/gmlx` and `~/.local/share/gmlx`.
 
 Apart from the home and system folders, the rule also covers folders
 inside these and folders that hold them. It follows variables such as

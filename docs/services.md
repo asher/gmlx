@@ -156,8 +156,8 @@ hf download unsloth/Llama-3.2-1B --include "*.json"
 ```
 
 `gmlx launch open-webui` sets Open WebUI's voice to `af_heart`. With another
-speech model, export `AUDIO_TTS_VOICE` with one of its voices before the
-launch.
+speech model, export Open WebUI's `AUDIO_TTS_VOICE` variable with one of
+its voices before the launch.
 
 ### A served model that speaks
 
@@ -184,9 +184,10 @@ queues as a chat model.
 
 Embeddings turn text, and with EmbeddingGemma 2 also images, audio and
 video, into vectors for search. Video input needs ffmpeg or the
-[`video` extra](installation.md#optional-features). `gmlx init` sets up
-EmbeddingGemma 2, a GGUF that the server never downloads, so pull it and
-its media projector first. On M3 and later Macs:
+[`video` extra](installation.md#optional-features). `gmlx init` configures
+EmbeddingGemma 2 (while `embeddings: true` defaults to
+`qwen3-embed-0.6b`). Both are GGUF files that the server never downloads,
+so pull the file and any media projector first. On M3 and later Macs:
 
 ```sh
 gmlx pull hf:unsloth/embeddinggemma-2-GGUF/embeddinggemma-2-Q8_0.gguf mmproj-BF16.gguf
@@ -209,13 +210,6 @@ curl localhost:8080/v1/embeddings -H 'content-type: application/json' \
 `encoding_format` is `float` (the default) or `base64`. Vectors come back
 normalized to length 1. Input longer than the model's context is cut to
 fit.
-
-- [Images, audio and video](#images-audio-and-video)
-- [Search prompts and shorter vectors](#search-prompts-and-shorter-vectors)
-- [Image detail and audio length](#image-detail-and-audio-length)
-- [Chat messages and vLLM requests](#chat-messages-and-vllm-requests)
-- [Text-only EmbeddingGemma 2](#text-only-embeddinggemma-2)
-- [Embeddings models](#embeddings-models)
 
 ### Images, audio and video
 
@@ -393,24 +387,23 @@ Choose a GGUF model unless you want an encoder for its size or languages.
 
 ### How the server checks a model
 
-The server checks the model at startup, from a safetensors encoder's
-`config.json` or from a GGUF's header, and a model that fails the check
-does not load. A safetensors encoder fails for another model type, and for
-a Gemma 3 or Qwen3 chat model, which shares its model type with
-EmbeddingGemma or Qwen3-Embedding. It also fails when its `config.json` or
-`modules.json` cannot be read or is not valid JSON. A GGUF is an embeddings
-model when it is of an encoder architecture, sets `<arch>.pooling_type` to 1
-or more, or has `embed` or `embedding` as a word of its file name, as the
-Qwen3-Embedding GGUFs do and a chat model does not. Any other GGUF fails.
-So does a reranker, by its file name or a pooling type of 4, a GGUF of a
-pooling type over 4, and a GGUF of an encoder architecture that gmlx cannot
-run, which is every encoder architecture but EmbeddingGemma's. A GGUF of
-EmbeddingGemma's architecture fails when it sets a pooling type other than
-1, since that encoder takes the mean. A GGUF that sets
-`<arch>.attention.causal` to false fails unless it is of the llama,
-mistral3, qwen2 or qwen3 architecture and has no sliding window. The server
-still starts, and the server log and every `/v1/embeddings` response give
-the reason with a 501 status.
+The server checks the model at startup from a safetensors encoder's
+`config.json` or a GGUF header, and skips loading models that fail:
+
+- A safetensors encoder fails if its model type is unsupported, if it is a
+  Gemma 3 or Qwen3 chat model sharing an embedder model type, or if
+  `config.json` or `modules.json` is unreadable or invalid JSON.
+- A GGUF loads as an embedder when it is an EmbeddingGemma encoder
+  architecture (with `<arch>.pooling_type` set to `1`), sets
+  `<arch>.pooling_type` to `1` through `3`, or includes `embed` or
+  `embedding` as a word in its file name (as Qwen3-Embedding GGUFs do).
+- Rerankers (by file name or pooling type `4`), pooling types above `4`,
+  other encoder architectures, and non-causal models (`<arch>.attention.causal`
+  false) outside `llama`, `mistral3`, `qwen2` and `qwen3` (or with sliding
+  windows) fail the check.
+
+The server still starts, and both the log and `/v1/embeddings` responses
+report the reason with HTTP 501.
 
 A Qwen3 checkpoint is Qwen3-Embedding when its `modules.json` lists a
 sentence-transformers Pooling module, or when its repository, folder name or
@@ -426,32 +419,30 @@ Qwen3-Embedding uses the last token, and the other models use the mean over
 the tokens, as sentence-transformers does. The server log names the pooling
 it chose.
 
-A GGUF embedder that sets `<arch>.pooling_type` to 1 takes the mean over
-the tokens, one that sets 2 the first token, and one that sets 3 the last
-token. One that sets no pooling type, or sets 0, uses the last token and
-appends an EOS to an input that does not end in one, as Qwen3-Embedding
-does. One that sets `<arch>.attention.causal` to false, as Nemotron-3-Embed
-does, runs without the causal mask, so each token attends to the whole
-input.
+GGUF pooling types map as follows:
+
+| `<arch>.pooling_type` | Pooling |
+|-----------------------|---------|
+| Unset or `0` | Last token, appending EOS if missing (as Qwen3-Embedding does) |
+| `1` | Mean over tokens |
+| `2` | First token |
+| `3` | Last token |
+
+A GGUF that sets `<arch>.attention.causal` to false, such as
+Nemotron-3-Embed, runs without the causal mask so each token attends to
+the whole input.
 
 EmbeddingGemma 1 and 2 never run in float16, which their model cards rule
 out. They run in bfloat16, or in float32 where [`server.dtype`](config.md#serverdtype)
 gives float16.
 
-A cached encoder loads with no network access when its own files or its
-name settle how it pools. Otherwise the server fetches the model card and
-the sentence-transformers module files that the cached copy lacks, at the
-commit of the copy, so the copy stays the one in use. Each file gets one
-try, and the fetch stops after 5 seconds in all. Once the Hub has answered
-for each file, or the fetch has timed out before the Hub answered any
-request, the server leaves a mark in the cache,
-`models--<org>--<name>/.gmlx-fetched/<commit>`, and does not fetch for that
-copy again. To fetch again, delete the mark, which the log names when a
-file is not fetched, and restart the server. A fetch that finds no
-connection, or that times out after the Hub answered a request, as on a
-slow connection, leaves no mark. The files it fetched stay, and the next
-start asks for the others. With `HF_HUB_OFFLINE=1`, or in a cache the
-server cannot write, the server fetches nothing.
+A cached encoder loads offline when its local files or name already settle
+pooling. Otherwise the server fetches any missing model card and
+sentence-transformers module files at the cached commit (one try per file,
+5 seconds total) and records a marker at
+`models--<org>--<name>/.gmlx-fetched/<commit>` so future starts stay
+offline. Delete that marker and restart to retry a fetch, or set
+`HF_HUB_OFFLINE=1` to skip fetching altogether.
 
 ## Reranking
 

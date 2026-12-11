@@ -79,7 +79,7 @@ ranked = httpx.post(f"{base}/rerank",
 passage = shortlist[ranked["results"][0]["index"]]
 
 answer = client.chat.completions.create(
-    model="qwen3.8-27b-ud-q6",
+    model="qwen3.8-27b",  # replace with your configured model id
     messages=[{"role": "system", "content": f"Answer from this passage:\n{passage}"},
               {"role": "user", "content": question}],
 )

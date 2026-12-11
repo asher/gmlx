@@ -32,7 +32,7 @@ is internal and may change between releases.
 | `GMLX_PULL_RETRIES` | `10` | Failed attempts in a row that `pull` accepts on one file. An attempt that moves bytes resets the count, and `0` fails at once. |
 | `GMLX_PULL_TIMEOUT` | `60` | Socket timeout of `pull` in seconds, which also bounds one stalled read. |
 | `GMLX_TOOL_PREFLIGHT` | `1` | `0` skips the fit checks that `run`, `chat` and `image generate` make before a load. `run` and `chat` refuse with `cannot fit:`. |
-| `GMLX_OVERCOMMIT` | `0` | `1` skips the memory checks before a load in `run`, `chat`, `image generate` and `video`. Past RAM, `run`, `chat` and the upsampler still stream or refuse. |
+| `GMLX_OVERCOMMIT` | `0` | `1` skips load-time memory checks in `run`, `chat`, `image generate`, `video` and `serve` (see [Server](#server)). Past RAM, streaming or refusals still apply. |
 | `GMLX_NO_FAMILY_DEFAULTS` | Unset | Any value turns off the family sampling defaults on bare-path `run` and `chat`, as `--no-family-defaults` does. |
 | `GMLX_BASE_URL` | The settings file's `base_url`, else the address `gmlx status` reports, else `http://127.0.0.1:8080` | Server root that the [ComfyUI node pack](comfyui.md) calls. `gmlx launch comfyui` sets it, and the pack also reads `GMLX_API_KEY`. |
 | `GMLX_COMFY_SETTINGS` | `~/.config/gmlx/comfyui.json` | The ComfyUI node pack's settings: `base_url`, `api_key` and the install record. ComfyUI must see the same value, which Comfy Desktop cannot get from a shell. |
@@ -48,11 +48,13 @@ is internal and may change between releases.
 | `MLX_VLM_MAX_RESIDENT_MODELS` | Unset | Most models resident at once when neither `--max-models` nor `server.max_models` sets a cap. |
 | `MLX_VLM_PINNED_MODELS` | Unset | Comma-separated model paths to pin, added to `--pin` and `pin: true` entries. |
 | `MLX_VLM_TOKEN_QUEUE_TIMEOUT` | `1800` | Seconds without a next token before a request fails. `server.token_queue_timeout_s` sets the same limit and wins. |
-| `TOP_LOGPROBS_K` | `20` | Most `top_logprobs` a request may get, up to 100. Chat clamps a larger request; `/v1/completions` answers 400. [Logprobs](api.md#logprobs) has more. |
+| `MLX_VLM_THINKING_BUDGET` | Unset | Default reasoning token budget for served models when neither a request, profile, override nor `--thinking-budget` sets one. |
+| `MLX_VLM_DRAFT_MODEL` | Unset | Draft model path passed to the served engine for speculative decoding when not configured per model. |
+| `TOP_LOGPROBS_K` | `20` | Most `top_logprobs` a request may get, up to 100. Chat clamps larger requests, and `/v1/completions` answers 400. [Logprobs](api.md#logprobs) has more. |
 | `GMLX_DECODE_BATCH` | `8` | Requests that decode together in a step, and `1` serves one at a time. A model near capacity starts lower. `0` restores the upstream 32. |
 | `GMLX_QUEUE_DEPTH_CAP` | Twice the decode batch | Waiting requests the server admits before it answers 503. `0` disables the cap. |
 | `GMLX_PREFLIGHT_MEM` | `1` | `0` turns off the memory check that answers 400 when a prompt cannot fit. |
-| `GMLX_OVERCOMMIT` | `0` | `1` skips the memory checks before a load, so a MoE [keeps its experts in memory](streaming.md#when-a-moe-streams-its-experts), except as that page says. |
+| `GMLX_OVERCOMMIT` | `0` | `1` skips load-time memory checks (see [Commands](#commands)), so a MoE [keeps experts in memory](streaming.md#when-a-moe-streams-its-experts). |
 | `GMLX_MTP_WIDTH_CAP` | Each drafter's default | Speculative width cap for every model, over each model's `speculative_width_cap`. `0` removes the cap. |
 | `GMLX_CONTEXT_COPY` | Unset | `1` turns on [context copy](speculative-decoding.md#context-copy) for every model, `0` turns it off. Unset, each model's `context_copy` decides. |
 | `GMLX_CONTEXT_COPY_MAX` | `24` | Longest context copy in tokens, up to 31, in place of 24, or 7 on Qwen4. Under 4 turns copying off. |
@@ -88,20 +90,20 @@ instead. `PREFILL_STEP_SIZE` is set the same way for the whole server.
 
 | Variable | Config key |
 |----------|------------|
-| `KV_BITS` | `load.kv_bits` |
-| `KV_GROUP_SIZE` | `load.kv_group_size` |
-| `KV_QUANT_SCHEME` | `load.kv_quant_scheme` |
-| `KV_TAIL_TOKENS` | `load.kv_tail_tokens` |
-| `MAX_KV_SIZE` | `load.max_kv_size` |
-| `QUANTIZED_KV_START` | `load.quantized_kv_start` |
-| `APC_ENABLED` | `cache.enabled` |
-| `APC_BLOCK_SIZE` | `cache.block_size` |
-| `APC_NUM_BLOCKS` | `cache.num_blocks` |
-| `APC_EXACT_CACHE_ENTRIES` | `cache.exact_entries` |
-| `APC_HASH` | `cache.hash` |
-| `APC_DISK_PATH` | `cache.disk.path` |
-| `APC_DISK_MAX_GB` | `cache.disk.max_gb` |
-| `APC_DISK_WORKERS` | `cache.disk.workers` |
-| `APC_DISK_READ_MODE` | `cache.disk.read_mode` |
-| `APC_DISK_NAMESPACE` | `cache.disk.namespace` |
-| `PREFILL_STEP_SIZE` | `server.prefill_step_size` |
+| `KV_BITS` | [`load.kv_bits`](config.md#loadkv_bits) |
+| `KV_GROUP_SIZE` | [`load.kv_group_size`](config.md#loadkv_group_size) |
+| `KV_QUANT_SCHEME` | [`load.kv_quant_scheme`](config.md#loadkv_quant_scheme) |
+| `KV_TAIL_TOKENS` | [`load.kv_tail_tokens`](config.md#loadkv_tail_tokens) |
+| `MAX_KV_SIZE` | [`load.max_kv_size`](config.md#loadmax_kv_size) |
+| `QUANTIZED_KV_START` | [`load.quantized_kv_start`](config.md#loadquantized_kv_start) |
+| `APC_ENABLED` | [`cache.enabled`](config.md#cacheenabled) |
+| `APC_BLOCK_SIZE` | [`cache.block_size`](config.md#cacheblock_size) |
+| `APC_NUM_BLOCKS` | [`cache.num_blocks`](config.md#cachenum_blocks) |
+| `APC_EXACT_CACHE_ENTRIES` | [`cache.exact_entries`](config.md#cacheexact_entries) |
+| `APC_HASH` | [`cache.hash`](config.md#cachehash) |
+| `APC_DISK_PATH` | [`cache.disk.path`](config.md#cachediskpath) |
+| `APC_DISK_MAX_GB` | [`cache.disk.max_gb`](config.md#cachediskmax_gb) |
+| `APC_DISK_WORKERS` | [`cache.disk.workers`](config.md#cachediskworkers) |
+| `APC_DISK_READ_MODE` | [`cache.disk.read_mode`](config.md#cachediskread_mode) |
+| `APC_DISK_NAMESPACE` | [`cache.disk.namespace`](config.md#cachedisknamespace) |
+| `PREFILL_STEP_SIZE` | [`server.prefill_step_size`](config.md#serverprefill_step_size) |

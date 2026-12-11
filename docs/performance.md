@@ -42,6 +42,8 @@ or exact output.
 
 [Memory and the KV cache](memory.md) shows how much memory a model and its
 context take, and which settings limit that memory.
+[Capacity and metrics](capacity.md) covers live server telemetry, readiness
+checks and estimating whether concurrent requests fit.
 
 ## Measuring
 
@@ -62,7 +64,7 @@ starts on a hotter chip.
 
 Prefill speed at a 512-token prompt is the usual benchmark figure, but it
 describes short prompts only. If your real work is a coding agent with a
-30K-token prompt, compare engines and models at that depth.
+30K-token prompt, measure models at that depth.
 
 When a speed at depth is unexpected, check first which attention kernel
 runs. Deep decoding and speculative verification should run on fused
@@ -76,9 +78,9 @@ while the ratios between models and quants stay the same.
 
 The kernels were tuned on M3 and M5 GPUs, and M5 and later chips also get
 a path through the GPU's neural accelerators. M1 and M2 run the same
-kernels, but they have not been tuned or compared with llama.cpp.
-[Benchmarks](benchmarks.md) compares gmlx with llama.cpp on the same
-files, across many models and up to 200K tokens of context.
+kernels, but they have not been tuned or benchmarked.
+[Benchmarks](benchmarks.md) lists measured prefill and decode throughput
+across models and context depths up to 500K tokens.
 
 ## Choosing a quant for speed
 
@@ -100,7 +102,8 @@ rules:
   decodes faster and is more accurate, and the mixed file's only advantage is
   that it uses less memory.
 - Check before you download. `gmlx validate <ref>` lists the codecs in a
-  file, and a file with one K-quant codec throughout is the fastest.
+  file, and a file with one K-quant codec throughout decodes faster than a
+  mixed build.
 - Use a mixed low-bit build only when memory requires it.
 
 ## Sparse attention at depth

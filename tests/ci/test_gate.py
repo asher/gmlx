@@ -78,15 +78,41 @@ def test_setup_is_idempotent(clones, monkeypatch, capsys):
 
 def test_each_run_records_a_result_under_a_name_of_its_own(clones, monkeypatch):
     """The ref names the tree and the run, never the machine."""
+    monkeypatch.setattr(gate, "_run_static", lambda log: (0, 0.5))
     monkeypatch.setattr(gate, "run_tier", lambda tier, workers, log: (0, 90.0))
     monkeypatch.setattr(gate, "_changed_since_main", lambda: [])
     for _ in range(2):
-        assert gate.run(SimpleNamespace(workers=1, full=False, stress=None)) == 0
+        assert gate.run(SimpleNamespace(workers=1, full=False, stress=None, static=True)) == 0
     tree = _git(clones[0], "rev-parse", "HEAD^{tree}")
     found = gate.results(clones[0])
     runs = [run for (t, run) in found if t == tree]
     assert len(runs) == 2 and all(len(run) == 12 and int(run, 16) >= 0 for run in runs)
     assert all(r["pass"] is True and r["ref"].startswith(f"{gate.MINE}/{tree}/") for r in found.values())
+
+
+def test_run_aborts_before_gpu_when_static_preflight_fails(clones, monkeypatch):
+    """A failing static check stops gate.py before GPU tiers run and records no ref."""
+    ran_gpu = []
+
+    def fail_static(log):
+        log.write_text("pyright: FAILED (exit 1)\n")
+        return 1, 0.2
+
+    monkeypatch.setattr(gate, "_run_static", fail_static)
+    monkeypatch.setattr(gate, "run_tier", lambda tier, workers, log: ran_gpu.append(tier) or (0, 1.0))
+    monkeypatch.setattr(gate, "_changed_since_main", lambda: [])
+    assert gate.run(SimpleNamespace(workers=1, full=False, stress=None, static=True)) == 1
+    assert ran_gpu == []
+    assert gate.results(clones[0]) == {}
+
+
+def test_run_skips_static_preflight_with_no_static(clones, monkeypatch):
+    ran_static = []
+    monkeypatch.setattr(gate, "_run_static", lambda log: ran_static.append(True) or (1, 0.1))
+    monkeypatch.setattr(gate, "run_tier", lambda tier, workers, log: (0, 1.0))
+    monkeypatch.setattr(gate, "_changed_since_main", lambda: [])
+    assert gate.run(SimpleNamespace(workers=1, full=False, stress=None, static=False)) == 0
+    assert ran_static == []
 
 
 def test_run_refuses_a_dirty_tree(clones):
@@ -130,9 +156,10 @@ def test_an_unpushed_result_survives_the_pruning_fetch(clones):
 def test_run_drops_its_own_expired_results_before_recording(clones, monkeypatch):
     a, _ = clones
     gate.record(_result(when=datetime.now(timezone.utc) - timedelta(days=40)), "0" * 40, cwd=a)
+    monkeypatch.setattr(gate, "_run_static", lambda log: (0, 0.5))
     monkeypatch.setattr(gate, "run_tier", lambda tier, workers, log: (0, 1.0))
     monkeypatch.setattr(gate, "_changed_since_main", lambda: [])
-    gate.run(SimpleNamespace(workers=1, full=False, stress=None))
+    gate.run(SimpleNamespace(workers=1, full=False, stress=None, static=True))
     assert all(tree != "0" * 40 for tree, _ in gate.results(a))
 
 
@@ -279,10 +306,11 @@ def test_a_full_run_writes_the_test_map(clones, monkeypatch):
             data.write()
         return 0, 1.0
 
+    monkeypatch.setattr(gate, "_run_static", lambda log: (0, 0.5))
     monkeypatch.setattr(gate, "run_tier", fake_tier)
     monkeypatch.setattr(gate, "_changed_since_main", lambda: [])
     monkeypatch.setattr(gate.affected_tests, "ROOT", clones[0])
-    assert gate.run(SimpleNamespace(workers=1, full=True, stress=None)) == 0
+    assert gate.run(SimpleNamespace(workers=1, full=True, stress=None, static=True)) == 0
     test_map, _ = gate.affected_tests.load_map(clones[0])
     assert test_map["tests"] == ["tests/test_a.py"]
     assert test_map["files"] == {"gmlx/a.py": [0]}

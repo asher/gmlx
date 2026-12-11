@@ -27,7 +27,17 @@ import re
 _REPO_URL = "https://github.com/asher/gmlx"
 _FENCE = re.compile(r"^\s*(```|~~~)")
 _DOCTEST_MARKER = "# doctest: build"
-_CONTENTS_ITEM = re.compile(r"[-*] \[[^\]]+\]\(#[^)\s]+\)", re.DOTALL)
+_CONTENTS_ITEM = re.compile(
+    r"\s*[-*] \[[^\]]+\]\(#[^)\s]+\)(?:,\s*\[[^\]]+\]\(#[^)\s]+\))*",
+    re.DOTALL,
+)
+_DARK_PICTURE = re.compile(
+    r"<picture>\s*"
+    r'<source\s+media="\(prefers-color-scheme:\s*dark\)"\s+srcset="([^"]+)">\s*'
+    r'<img\s+src="([^"]+)"\s+alt="([^"]*)">\s*'
+    r"</picture>",
+    re.DOTALL,
+)
 _LINK = re.compile(r"(\]\(|\b(?:src|href)=\")([^)\"\s#]+)(#[^)\"\s]*)?")
 _PARAGRAPH = re.compile(r"<p>(.*?)</p>", re.DOTALL)
 _TAG = re.compile(r"<[^>]+>")
@@ -60,14 +70,27 @@ def _drop_contents_list(markdown: str) -> str:
     for i, block in enumerate(blocks):
         if block.startswith("## "):
             break
-        items = re.split(r"\n(?=[-*] )", block)
+        items = re.split(r"\n(?=\s*[-*] )", block)
         if all(_CONTENTS_ITEM.fullmatch(item) for item in items):
             return "\n\n".join(blocks[:i] + blocks[i + 1 :])
     return markdown
 
 
+def _rewrite_dark_pictures(markdown: str) -> str:
+    """Replace prefers-color-scheme <picture> blocks with light/dark image
+    pairs so Material's manual palette toggle switches themed charts."""
+    def repl(m: re.Match[str]) -> str:
+        dark_src, light_src, alt = m.group(1), m.group(2), m.group(3)
+        return (
+            f'<img src="{light_src}" alt="{alt}" class="gmlx-only-light">\n'
+            f'<img src="{dark_src}" alt="{alt}" class="gmlx-only-dark">'
+        )
+    return _DARK_PICTURE.sub(repl, markdown)
+
+
 def on_page_markdown(markdown, page, config, files):
     markdown = _drop_contents_list(markdown)
+    markdown = _rewrite_dark_pictures(markdown)
     docs_dir = config["docs_dir"]
     out = []
     in_fence = False

@@ -280,6 +280,18 @@ class HyperConnection(nn.Module):
             return epi(lo, up.weight, xn), inj
         if kern and B * T <= 8 and plain and self._hcfl_ok(h.dtype):
             return _hc_float_mix(self, h)
+        ni = (_hc_norm_inject_kern(h, self.norm.weight, self.norm.eps,
+                                   inject.weight)
+              if kern and inject is not None and "weight" in inject else None)
+        if ni is not None:
+            xn, inj_out = ni
+            xf = xn.reshape(B, T, hc * D)
+            lo = nn.silu(down(xf) * (1.0 / hc))
+            up_out = up(lo)
+            r = _hc_epi_kern(up_out, xn, inj_out)
+            if r is not None:
+                return r
+            return _hc_mix(up_out, xn), 2.0 * mx.sigmoid(inj_out * (1.0 / hc))
         xn = _hc_norm_kern(h, self.norm.weight, self.norm.eps) if kern else None
         if xn is None:
             xn = self.norm(h)
@@ -298,6 +310,43 @@ class HyperConnection(nn.Module):
         # inj stays eager: compiling this sigmoid shifts its fp32 lsb and
         # the drift compounds across 96 combines per token
         return _hc_mix(up_out, xn), 2.0 * mx.sigmoid(inj_out * (1.0 / hc))
+
+    def fold_prefill_ok(self, h_dtype, hc: int, D: int) -> bool:
+        """Whether fold_prefill can take a [B, T, hc, D] stream of h_dtype."""
+        if (self.training or _hc_kerns() is None or hc != 4
+                or D % 1024 != 0 or not (1 <= D // 1024 <= 4)
+                or h_dtype not in (mx.float16, mx.bfloat16)
+                or "inject" not in self or "weight" not in self.inject):
+            return False
+        w_inj = self.inject.weight
+        return (w_inj.dtype == mx.float32
+                and w_inj.shape == (hc, hc * D)
+                and self.norm.weight.shape == (hc * D,))
+
+    def fold_prefill(self, h: mx.array, out: mx.array, prev_inj: mx.array):
+        """Prefill-width combine + norm + inject fusion: returns
+        (h_new, mixed, inject), or None when ineligible."""
+        if self.training or "inject" not in self:
+            return None
+        inject = self.inject
+        if "weight" not in inject:
+            return None
+        r = _hc_combine_norm_inject_kern(
+            h, out, prev_inj, self.norm.weight, self.norm.eps, inject.weight)
+        if r is None:
+            return None
+        hn, xn, inj_out = r
+        B, T, hc, D = hn.shape
+        xf = xn.reshape(B, T, hc * D)
+        lo = nn.silu(self.down(xf) * (1.0 / hc))
+        up_out = self.up(lo)
+        epi = _hc_epi_kern(up_out, xn, inj_out)
+        if epi is not None:
+            mixed, inj = epi
+        else:
+            mixed = _hc_mix(up_out, xn)
+            inj = 2.0 * mx.sigmoid(inj_out * (1.0 / hc))
+        return hn, mixed, inj
 
     def _hclr_ok(self, h_dtype) -> bool:
         """Fused-path eligibility: kq hc_lowrank ops present, q8_0 down/up
@@ -640,9 +689,9 @@ _HC_NORM_SRC = r"""
 
     threadgroup float ssq[SGS];
     float acc = 0.0f;
-    for (uint d = flat; d < (uint)D; d += SGS * 32) {
-        float xv = (float)x_[d];
-        acc += xv * xv;
+    for (uint d = flat * 4; d < (uint)D; d += SGS * 128) {
+        float4 xv = float4(*reinterpret_cast<const device vec<InT, 4>*>(x_ + d));
+        acc += metal::dot(xv, xv);
     }
     acc = simd_sum(acc);
     if (lane == 0) ssq[sg] = acc;
@@ -652,43 +701,109 @@ _HC_NORM_SRC = r"""
     float scale = rsqrt(tot / (float)D + eps[0]);
     // normalized value rounds to InT before the gain multiply, matching
     // mx.fast.rms_norm's rounding points
-    for (uint d = flat; d < (uint)D; d += SGS * 32)
-        y_[d] = (InT)((float)(InT)((float)x_[d] * scale) * (float)g_[d]);
+    for (uint d = flat * 4; d < (uint)D; d += SGS * 128) {
+        vec<InT, 4> xv = *reinterpret_cast<const device vec<InT, 4>*>(x_ + d);
+        vec<InT, 4> gv = *reinterpret_cast<const device vec<InT, 4>*>(g_ + d);
+        vec<InT, 4> yv;
+        for (int j = 0; j < 4; ++j)
+            yv[j] = (InT)((float)(InT)((float)xv[j] * scale) * (float)gv[j]);
+        *reinterpret_cast<device vec<InT, 4>*>(y_ + d) = yv;
+    }
 """
 
 _HC_EPI_SRC = r"""
-    uint gid = thread_position_in_grid.x;       // b*T*D + ...
-    uint bt = gid / D;
-    uint d = gid % D;
+    uint gid = thread_position_in_grid.x;       // b*T*(D/4) + ...
+    constexpr uint D4 = D / 4;
+    uint bt = gid / D4;
+    uint d4 = gid % D4;
+    uint d = d4 * 4;
     auto u_ = upo + (size_t)bt * HC * D + d;
     auto x_ = xn + (size_t)bt * HC * D + d;
     // InT casts mirror the eager op chain's per-op rounding (sigmoid ->
     // InT gate, gate*xn -> InT product, fp32 mean); without them the
     // fp32 drift compounds across the 96 combines per token
-    float acc = 0.0f;
+    float4 acc = float4(0.0f);
     for (int s = 0; s < HC; ++s) {
-        float uv = (float)u_[(size_t)s * D];
-        float sig = (float)(InT)(1.0f / (1.0f + metal::precise::exp(-uv)));
-        acc += (float)(InT)(sig * (float)x_[(size_t)s * D]);
+        vec<InT, 4> uv = *reinterpret_cast<const device vec<InT, 4>*>(
+            u_ + (size_t)s * D);
+        vec<InT, 4> xv = *reinterpret_cast<const device vec<InT, 4>*>(
+            x_ + (size_t)s * D);
+        for (int j = 0; j < 4; ++j) {
+            float sig = (float)(InT)(1.0f / (1.0f + metal::precise::exp(-(float)uv[j])));
+            acc[j] += (float)(InT)(sig * (float)xv[j]);
+        }
     }
-    mixed[gid] = (InT)(acc * (1.0f / (float)HC));
-    if (d < (uint)HC) {
-        float iv = (float)(InT)(injo[(size_t)bt * HC + d]
-                                * (1.0f / (float)HC));
-        inj[(size_t)bt * HC + d] =
-            2.0f * (float)(InT)(1.0f / (1.0f + metal::precise::exp(-iv)));
+    vec<InT, 4> mv;
+    for (int j = 0; j < 4; ++j) mv[j] = (InT)(acc[j] * (1.0f / (float)HC));
+    *reinterpret_cast<device vec<InT, 4>*>(mixed + (size_t)bt * D + d) = mv;
+    if (d4 == 0) {
+        for (int c = 0; c < HC; ++c) {
+            float iv = (float)(InT)(injo[(size_t)bt * HC + c]
+                                    * (1.0f / (float)HC));
+            inj[(size_t)bt * HC + c] =
+                2.0f * (float)(InT)(1.0f / (1.0f + metal::precise::exp(-iv)));
+        }
+    }
+"""
+
+_HC_EPI_V8_SRC = r"""
+    uint gid = thread_position_in_grid.x;       // b*T*(D/8) + ...
+    constexpr uint D8 = D / 8;
+    uint bt = gid / D8;
+    uint d8 = gid % D8;
+    uint d = d8 * 8;
+    auto u_ = upo + (size_t)bt * HC * D + d;
+    auto x_ = xn + (size_t)bt * HC * D + d;
+    const float inv = 1.0f / (float)HC;
+    float4 acc0 = float4(0.0f);
+    float4 acc1 = float4(0.0f);
+    for (int s = 0; s < HC; ++s) {
+        uint4 ur = *reinterpret_cast<const device uint4*>(u_ + (size_t)s * D);
+        uint4 xr = *reinterpret_cast<const device uint4*>(x_ + (size_t)s * D);
+        vec<InT, 4> u0 = as_type<vec<InT, 4>>(ur.xy);
+        vec<InT, 4> u1 = as_type<vec<InT, 4>>(ur.zw);
+        vec<InT, 4> x0 = as_type<vec<InT, 4>>(xr.xy);
+        vec<InT, 4> x1 = as_type<vec<InT, 4>>(xr.zw);
+        for (int j = 0; j < 4; ++j) {
+            float s0 = (float)(InT)(1.0f / (1.0f + metal::precise::exp(-(float)u0[j])));
+            float s1 = (float)(InT)(1.0f / (1.0f + metal::precise::exp(-(float)u1[j])));
+            acc0[j] += (float)(InT)(s0 * (float)x0[j]);
+            acc1[j] += (float)(InT)(s1 * (float)x1[j]);
+        }
+    }
+    vec<InT, 4> m0, m1;
+    for (int j = 0; j < 4; ++j) {
+        m0[j] = (InT)(acc0[j] * inv);
+        m1[j] = (InT)(acc1[j] * inv);
+    }
+    uint4 mr = uint4(as_type<uint2>(m0), as_type<uint2>(m1));
+    *reinterpret_cast<device uint4*>(mixed + (size_t)bt * D + d) = mr;
+    if (d8 == 0) {
+        for (int c = 0; c < HC; ++c) {
+            float iv = (float)(InT)(injo[(size_t)bt * HC + c] * inv);
+            inj[(size_t)bt * HC + c] =
+                2.0f * (float)(InT)(1.0f / (1.0f + metal::precise::exp(-iv)));
+        }
     }
 """
 
 _HC_COMBINE_SRC = r"""
-    uint gid = thread_position_in_grid.x;       // b*T*hc*D + ...
-    uint d = gid % D;
-    uint s_idx = (gid / D) % HC;
-    uint bt = gid / (HC * D);
+    uint gid = thread_position_in_grid.x;       // b*T*(D/4) + ...
+    constexpr uint D4 = D / 4;
+    uint bt = gid / D4;
+    uint d = (gid % D4) * 4;
+    vec<InT, 4> ov = *reinterpret_cast<const device vec<InT, 4>*>(
+        out + (size_t)bt * D + d);
     // product rounds to InT before the add, mirroring the eager ops
-    yn[gid] = (InT)((float)h[gid]
-        + (float)(InT)((float)out[(size_t)bt * D + d]
-                       * inj[(size_t)bt * HC + s_idx]));
+    for (int s = 0; s < HC; ++s) {
+        float ij = inj[(size_t)bt * HC + s];
+        size_t off = (size_t)(bt * HC + s) * D + d;
+        vec<InT, 4> hv = *reinterpret_cast<const device vec<InT, 4>*>(h + off);
+        vec<InT, 4> yv;
+        for (int j = 0; j < 4; ++j)
+            yv[j] = (InT)((float)hv[j] + (float)(InT)((float)ov[j] * ij));
+        *reinterpret_cast<device vec<InT, 4>*>(yn + off) = yv;
+    }
 """
 
 _HC_INJECT_SRC = r"""
@@ -704,10 +819,11 @@ _HC_INJECT_SRC = r"""
     threadgroup float part[SGS * HC];
     float acc[HC];
     for (int s = 0; s < HC; ++s) acc[s] = 0.0f;
-    for (uint i = flat; i < (uint)N; i += SGS * 32) {
-        float xv = (float)x_[i];
+    for (uint i = flat * 4; i < (uint)N; i += SGS * 128) {
+        float4 xv = float4(*reinterpret_cast<const device vec<InT, 4>*>(x_ + i));
         for (int s = 0; s < HC; ++s)
-            acc[s] += xv * w[(size_t)s * N + i];
+            acc[s] += metal::dot(
+                xv, *reinterpret_cast<const device float4*>(w + (size_t)s * N + i));
     }
     for (int s = 0; s < HC; ++s) {
         float v = simd_sum(acc[s]);
@@ -721,41 +837,204 @@ _HC_INJECT_SRC = r"""
     }
 """
 
+# Fused norm + inject in one pass: holds the stream slices in registers so
+# neither h nor xn is re-read from DRAM.
+_HC_NORM_INJECT_SRC = r"""
+    uint lane = thread_position_in_threadgroup.x;
+    uint sg   = thread_position_in_threadgroup.y;
+    uint bt   = thread_position_in_grid.z;
+    uint flat = sg * 32 + lane;
+    constexpr uint K_ITERS = D / (SGS * 128);
+    constexpr uint N = HC * D;
+
+    vec<InT, 4> hv[HC][K_ITERS];
+    float ssq[HC];
+    for (int s = 0; s < HC; ++s) ssq[s] = 0.0f;
+    for (uint it = 0; it < K_ITERS; ++it) {
+        uint d0 = (it * SGS * 32 + flat) * 4;
+        for (int s = 0; s < HC; ++s) {
+            size_t off = (size_t)(bt * HC + s) * D + d0;
+            vec<InT, 4> v = *reinterpret_cast<const device vec<InT, 4>*>(h + off);
+            hv[s][it] = v;
+            float4 vf = float4(v);
+            ssq[s] += metal::dot(vf, vf);
+        }
+    }
+    threadgroup float red[SGS * HC];
+    for (int s = 0; s < HC; ++s) {
+        float v = simd_sum(ssq[s]);
+        if (lane == 0) red[sg * HC + s] = v;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float scale[HC];
+    for (int s = 0; s < HC; ++s) {
+        float tot = 0.0f;
+        for (int g = 0; g < SGS; ++g) tot += red[g * HC + s];
+        scale[s] = rsqrt(tot / (float)D + eps[0]);
+    }
+    float iacc[HC];
+    for (int c = 0; c < HC; ++c) iacc[c] = 0.0f;
+    for (int s = 0; s < HC; ++s) {
+        float sc = scale[s];
+        for (uint it = 0; it < K_ITERS; ++it) {
+            uint d0 = (it * SGS * 32 + flat) * 4;
+            uint col = (uint)s * D + d0;
+            vec<InT, 4> gv = *reinterpret_cast<const device vec<InT, 4>*>(gamma + col);
+            vec<InT, 4> v = hv[s][it];
+            vec<InT, 4> xv;
+            for (int j = 0; j < 4; ++j)
+                xv[j] = (InT)((float)(InT)((float)v[j] * sc) * (float)gv[j]);
+            size_t off = (size_t)(bt * HC + s) * D + d0;
+            *reinterpret_cast<device vec<InT, 4>*>(xn + off) = xv;
+            float4 xf = float4(xv);
+            for (int c = 0; c < HC; ++c)
+                iacc[c] += metal::dot(
+                    xf, *reinterpret_cast<const device float4*>(
+                        w + (size_t)c * N + col));
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (int c = 0; c < HC; ++c) {
+        float v = simd_sum(iacc[c]);
+        if (lane == 0) red[sg * HC + c] = v;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (sg == 0 && lane < (uint)HC) {
+        float tot = 0.0f;
+        for (int g = 0; g < SGS; ++g) tot += red[g * HC + lane];
+        inj_out[(size_t)bt * HC + lane] = tot;
+    }
+"""
+
+# Fused combine + norm + inject in one pass: computes h_new in registers,
+# writes h_new and xn once each, and accumulates inject without re-reading
+# h_new or xn from DRAM.
+_HC_COMBINE_NORM_INJECT_SRC = r"""
+    uint lane = thread_position_in_threadgroup.x;
+    uint sg   = thread_position_in_threadgroup.y;
+    uint bt   = thread_position_in_grid.z;
+    uint flat = sg * 32 + lane;
+    constexpr uint K_ITERS = D / (SGS * 128);
+    constexpr uint N = HC * D;
+
+    float pinj[HC];
+    for (int s = 0; s < HC; ++s) pinj[s] = prev_inj[(size_t)bt * HC + s];
+
+    vec<InT, 4> hn[HC][K_ITERS];
+    float ssq[HC];
+    for (int s = 0; s < HC; ++s) ssq[s] = 0.0f;
+    for (uint it = 0; it < K_ITERS; ++it) {
+        uint d0 = (it * SGS * 32 + flat) * 4;
+        vec<InT, 4> ov = *reinterpret_cast<const device vec<InT, 4>*>(
+            out + (size_t)bt * D + d0);
+        for (int s = 0; s < HC; ++s) {
+            size_t off = (size_t)(bt * HC + s) * D + d0;
+            vec<InT, 4> hv = *reinterpret_cast<const device vec<InT, 4>*>(h + off);
+            vec<InT, 4> yv;
+            float ij = pinj[s];
+            for (int j = 0; j < 4; ++j)
+                yv[j] = (InT)((float)hv[j] + (float)(InT)((float)ov[j] * ij));
+            *reinterpret_cast<device vec<InT, 4>*>(yn + off) = yv;
+            hn[s][it] = yv;
+            float4 yf = float4(yv);
+            ssq[s] += metal::dot(yf, yf);
+        }
+    }
+    threadgroup float red[SGS * HC];
+    for (int s = 0; s < HC; ++s) {
+        float v = simd_sum(ssq[s]);
+        if (lane == 0) red[sg * HC + s] = v;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float scale[HC];
+    for (int s = 0; s < HC; ++s) {
+        float tot = 0.0f;
+        for (int g = 0; g < SGS; ++g) tot += red[g * HC + s];
+        scale[s] = rsqrt(tot / (float)D + eps[0]);
+    }
+    float iacc[HC];
+    for (int c = 0; c < HC; ++c) iacc[c] = 0.0f;
+    for (int s = 0; s < HC; ++s) {
+        float sc = scale[s];
+        for (uint it = 0; it < K_ITERS; ++it) {
+            uint d0 = (it * SGS * 32 + flat) * 4;
+            uint col = (uint)s * D + d0;
+            vec<InT, 4> gv = *reinterpret_cast<const device vec<InT, 4>*>(gamma + col);
+            vec<InT, 4> v = hn[s][it];
+            vec<InT, 4> xv;
+            for (int j = 0; j < 4; ++j)
+                xv[j] = (InT)((float)(InT)((float)v[j] * sc) * (float)gv[j]);
+            size_t off = (size_t)(bt * HC + s) * D + d0;
+            *reinterpret_cast<device vec<InT, 4>*>(xn + off) = xv;
+            float4 xf = float4(xv);
+            for (int c = 0; c < HC; ++c)
+                iacc[c] += metal::dot(
+                    xf, *reinterpret_cast<const device float4*>(
+                        w + (size_t)c * N + col));
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    for (int c = 0; c < HC; ++c) {
+        float v = simd_sum(iacc[c]);
+        if (lane == 0) red[sg * HC + c] = v;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (sg == 0 && lane < (uint)HC) {
+        float tot = 0.0f;
+        for (int g = 0; g < SGS; ++g) tot += red[g * HC + lane];
+        inj_out[(size_t)bt * HC + lane] = tot;
+    }
+"""
+
 _hc_prefill_kerns = None
 
 
 def _hc_kerns():
-    """The prefill-width HC kernels (norm, epi, combine, inject), or None."""
+    """The prefill-width HC kernels, or None."""
+    if not mx.metal.is_available() or mx.default_device().type != mx.DeviceType.gpu:
+        return None
     global _hc_prefill_kerns
     if _hc_prefill_kerns is None:
         from gmlx.envflags import env_bool
-        if (env_bool("GMLX_Q4_HC_PREFILL_KERN", True)
-                and mx.metal.is_available()
-                and mx.default_device().type == mx.DeviceType.gpu):
+        if env_bool("GMLX_Q4_HC_PREFILL_KERN", True):
             _hc_prefill_kerns = (
                 mx.fast.metal_kernel(
-                    name="gmlx_hc_norm",
+                    name="gmlx_hc_norm_v4",
                     input_names=["x", "gamma", "eps"],
                     output_names=["y"], source=_HC_NORM_SRC),
                 mx.fast.metal_kernel(
-                    name="gmlx_hc_epi",
+                    name="gmlx_hc_epi_v4",
                     input_names=["upo", "xn", "injo"],
                     output_names=["mixed", "inj"], source=_HC_EPI_SRC),
                 mx.fast.metal_kernel(
-                    name="gmlx_hc_combine",
+                    name="gmlx_hc_combine_v4",
                     input_names=["h", "out", "inj"],
                     output_names=["yn"], source=_HC_COMBINE_SRC),
                 mx.fast.metal_kernel(
-                    name="gmlx_hc_inject",
+                    name="gmlx_hc_inject_v4",
                     input_names=["x", "w"],
                     output_names=["y"], source=_HC_INJECT_SRC),
+                mx.fast.metal_kernel(
+                    name="gmlx_hc_norm_inject_v4",
+                    input_names=["h", "gamma", "eps", "w"],
+                    output_names=["xn", "inj_out"],
+                    source=_HC_NORM_INJECT_SRC),
+                mx.fast.metal_kernel(
+                    name="gmlx_hc_combine_norm_inject_v4",
+                    input_names=["h", "out", "prev_inj", "gamma", "eps", "w"],
+                    output_names=["yn", "xn", "inj_out"],
+                    source=_HC_COMBINE_NORM_INJECT_SRC),
+                mx.fast.metal_kernel(
+                    name="gmlx_hc_epi_v8",
+                    input_names=["upo", "xn", "injo"],
+                    output_names=["mixed", "inj"], source=_HC_EPI_V8_SRC),
             )
         else:
             _hc_prefill_kerns = False
     return _hc_prefill_kerns or None
 
 
-def _hc_norm_kern(x: mx.array, weight: mx.array, eps: float) -> mx.array:
+def _hc_norm_kern(x: mx.array, weight: mx.array, eps: float):
     B, T, hc, D = x.shape
     kerns = _hc_kerns()
     SGS = 8
@@ -772,13 +1051,20 @@ def _hc_norm_kern(x: mx.array, weight: mx.array, eps: float) -> mx.array:
 def _hc_epi_kern(up_out: mx.array, xn: mx.array, inj_out: mx.array):
     B, T, hc, D = xn.shape
     kerns = _hc_kerns()
-    if (kerns is None or B * T <= 8 or D < hc
-            or xn.dtype not in (mx.float16, mx.bfloat16)):
+    if (kerns is None or B * T <= 8 or D < hc or D % 4
+            or xn.dtype not in (mx.float16, mx.bfloat16)
+            or up_out.dtype != xn.dtype):
         return None
-    return kerns[1](
+    if D % 8 == 0:
+        n = B * T * (D // 8)
+        kern = kerns[6]
+    else:
+        n = B * T * (D // 4)
+        kern = kerns[1]
+    return kern(
         inputs=[up_out, xn, inj_out.astype(mx.float32)],
         template=[("InT", xn.dtype), ("D", D), ("HC", hc)],
-        grid=(B * T * D, 1, 1), threadgroup=(min(256, B * T * D), 1, 1),
+        grid=(n, 1, 1), threadgroup=(min(256, n), 1, 1),
         output_shapes=[(B, T, D), (B, T, hc)],
         output_dtypes=[xn.dtype, mx.float32])
 
@@ -802,16 +1088,61 @@ def _hc_inject_kern(xf: mx.array, weight: mx.array):
 def _hc_combine_kern(h: mx.array, out: mx.array, inject: mx.array):
     B, T, hc, D = h.shape
     kerns = _hc_kerns()
-    if (kerns is None or h.dtype not in (mx.float16, mx.bfloat16)
+    if (kerns is None or D % 4 or h.dtype not in (mx.float16, mx.bfloat16)
             or out.dtype != h.dtype or inject.dtype != mx.float32
             or inject.shape != (B, T, hc)):
         return None
-    n = B * T * hc * D
+    n = B * T * (D // 4)
     return kerns[2](
         inputs=[h, out, inject],
         template=[("InT", h.dtype), ("D", D), ("HC", hc)],
         grid=(n, 1, 1), threadgroup=(min(256, n), 1, 1),
         output_shapes=[h.shape], output_dtypes=[h.dtype])[0]
+
+
+def _hc_norm_inject_kern(h: mx.array, gamma: mx.array, eps: float,
+                         w_inj: mx.array):
+    B, T, hc, D = h.shape
+    kerns = _hc_kerns()
+    SGS = 8
+    step = SGS * 128
+    if (kerns is None or B * T <= 8 or hc != 4 or D % step != 0
+            or not (1 <= D // step <= 4)
+            or h.dtype not in (mx.float16, mx.bfloat16)
+            or gamma.shape != (hc * D,)
+            or w_inj.dtype != mx.float32 or w_inj.shape != (hc, hc * D)):
+        return None
+    return kerns[4](
+        inputs=[h, gamma.astype(h.dtype),
+                mx.array([eps], dtype=mx.float32), w_inj],
+        template=[("InT", h.dtype), ("D", D), ("HC", hc), ("SGS", SGS)],
+        grid=(32, SGS, B * T), threadgroup=(32, SGS, 1),
+        output_shapes=[h.shape, (B, T, hc)],
+        output_dtypes=[h.dtype, mx.float32])
+
+
+def _hc_combine_norm_inject_kern(h: mx.array, out: mx.array,
+                                 prev_inj: mx.array, gamma: mx.array,
+                                 eps: float, w_inj: mx.array):
+    B, T, hc, D = h.shape
+    kerns = _hc_kerns()
+    SGS = 8
+    step = SGS * 128
+    if (kerns is None or B * T <= 16 or hc != 4 or D % step != 0
+            or not (1 <= D // step <= 4)
+            or h.dtype not in (mx.float16, mx.bfloat16)
+            or gamma.shape != (hc * D,)
+            or out.dtype != h.dtype or out.shape != (B, T, D)
+            or prev_inj.dtype != mx.float32 or prev_inj.shape != (B, T, hc)
+            or w_inj.dtype != mx.float32 or w_inj.shape != (hc, hc * D)):
+        return None
+    return kerns[5](
+        inputs=[h, out, prev_inj, gamma.astype(h.dtype),
+                mx.array([eps], dtype=mx.float32), w_inj],
+        template=[("InT", h.dtype), ("D", D), ("HC", hc), ("SGS", SGS)],
+        grid=(32, SGS, B * T), threadgroup=(32, SGS, 1),
+        output_shapes=[h.shape, h.shape, (B, T, hc)],
+        output_dtypes=[h.dtype, h.dtype, mx.float32])
 
 
 @mx.compile
@@ -851,9 +1182,14 @@ def _mix_after(hc, h: mx.array, out: mx.array, inject: mx.array,
                x16=None, kern: bool = True, form=None):
     """(streams, mixed, inject) of ``hc(_hc_combine(h, out, inject))``.
     With ``form`` (the model's, from hc_fold.fold_form at load) one row
-    folds the combine into the mixer (HyperConnection.fold)."""
+    folds the combine into the mixer (HyperConnection.fold); prefill rows
+    fold combine + norm + inject in HyperConnection.fold_prefill."""
     if form is not None and kern and h.shape[0] * h.shape[1] == 1:
         r = hc.fold(h, out, inject, x16)
+        if r is not None:
+            return r
+    if kern and h.shape[0] * h.shape[1] > 16:
+        r = hc.fold_prefill(h, out, inject)
         if r is not None:
             return r
     h = _hc_combine(h, out, inject, kern=kern)
@@ -1373,6 +1709,8 @@ class GatedDeltaNet(nn.Module):
 
 _KQ_TOPK_UNSET = object()
 _kq_topk_fn = _KQ_TOPK_UNSET
+_kq_indexer_topk_fn = _KQ_TOPK_UNSET
+_kq_batch_sparse_fns = _KQ_TOPK_UNSET
 _kq_score_fn = _KQ_TOPK_UNSET
 _kq_hc_fns = _KQ_TOPK_UNSET
 _kq_hc_mix_fn = _KQ_TOPK_UNSET
@@ -1621,8 +1959,11 @@ _kq_score_w: dict = {}
 
 def _kq_score_weights(B: int, L: int, n_heads: int, head_dim: int, dtype):
     """Head weights of the fused scorer, ``[B, L, H]`` of
-    ``1 / sqrt(head_dim)``. Kept per shape: a fill per call is one more GPU
-    dispatch in every indexer layer of every token."""
+    ``1 / sqrt(head_dim)``. Cached for decode/verify widths (L <= 8) to
+    avoid one fill dispatch per indexer layer; prefill widths allocate
+    fresh so arbitrary prompt lengths do not accumulate."""
+    if L > 8:
+        return mx.full((B, L, n_heads), 1.0 / math.sqrt(head_dim), dtype=dtype)
     key = (B, L, n_heads, head_dim, dtype)
     w = _kq_score_w.get(key)
     if w is None:
@@ -1671,6 +2012,50 @@ def _kq_topk():
                 pass
         _kq_topk_fn = fn
     return _kq_topk_fn
+
+
+def _kq_indexer_topk():
+    """kq streaming slab-wise indexer scorer and online top-k
+    (dsa_indexer_topk), or None on CPU or older kq builds.
+    ``GMLX_Q4_QSA_KQ_INDEXER_TOPK=0`` disables."""
+    if mx.default_device().type != mx.DeviceType.gpu:
+        return None
+    global _kq_indexer_topk_fn
+    if _kq_indexer_topk_fn is _KQ_TOPK_UNSET:
+        from gmlx.envflags import env_bool
+        fn = None
+        if env_bool("GMLX_Q4_QSA_KQ_INDEXER_TOPK", True):
+            try:
+                import mlx_kquant as _kq
+                fn = getattr(_kq, "dsa_indexer_topk", None)
+            except ImportError:
+                pass
+        _kq_indexer_topk_fn = fn
+    return _kq_indexer_topk_fn
+
+
+def _kq_batch_sparse():
+    """kq concurrent batched sparse QSA ops (kv_append_batch,
+    qsa_batch_sparse_select, qsa_batch_sparse_attend), or None on CPU or
+    older kq builds. ``GMLX_Q4_QSA_BATCH_SPARSE=0`` disables."""
+    if mx.default_device().type != mx.DeviceType.gpu:
+        return None
+    global _kq_batch_sparse_fns
+    if _kq_batch_sparse_fns is _KQ_TOPK_UNSET:
+        from gmlx.envflags import env_bool
+        fns = None
+        if env_bool("GMLX_Q4_QSA_BATCH_SPARSE", True):
+            try:
+                import mlx_kquant as _kq
+                app = getattr(_kq, "kv_append_batch", None)
+                sel = getattr(_kq, "qsa_batch_sparse_select", None)
+                att = getattr(_kq, "qsa_batch_sparse_attend", None)
+                if app is not None and sel is not None and att is not None:
+                    fns = (app, sel, att)
+            except ImportError:
+                pass
+        _kq_batch_sparse_fns = fns
+    return _kq_batch_sparse_fns
 
 
 def _kq_score():
@@ -3101,6 +3486,25 @@ class QSAIndexer(nn.Module):
             return sel, complete
         if btail is not None:
             blocks = mx.concatenate([blocks, btail], axis=1)
+        idx_topk = _kq_indexer_topk()
+        if (idx_topk is not None and sdt is not None and L > 8
+                and B >= 1 and r >= 1
+                and k in (512, 2048) and n_blocks >= k
+                and self.n_heads in (4, 16, 32, 64)
+                and self.head_dim == 128
+                and isinstance(offset, int) and offset >= 0
+                and not (self.training and cache is None)):
+            q = (self._fused_queries(x, offset, sdt, qp) if cos is None
+                 else None)
+            if q is None:
+                q = self._queries(x, offset, cos, sin, qp).astype(sdt)
+            w = _kq_score_weights(B, L, self.n_heads, self.head_dim, mx.float32)
+            sel = idx_topk(
+                q, blocks.astype(sdt)[:, None], w,
+                topk=k, causal=True, causal_q_offset=offset, causal_ratio=r)
+            if prof:
+                _prof_mark("a.idx_topk", self._li, sel, t0)
+            return mx.stop_gradient(sel[:, 0].view(mx.int32)), complete
         if kq_ok and not (self.training and cache is None):
             # The ops after the head matmul in one kernel, their bits.
             from .indexer_jit import score_tail
@@ -3687,6 +4091,165 @@ class Attention(nn.Module):
             q, kbs, new_kts, vbs, new_vts, bls, lens, self.scale,
             causal=(L > 1))
 
+    def _attend_rows_batch_sparse(self, x, q, k, v, ik, rows, offs):
+        """Batched sparse decode/verify over B independent QSAKVCache rows in
+        three kv_append_batch calls, one concurrent qsa_batch_sparse_select and
+        one concurrent qsa_batch_sparse_attend. Returns None when any row is
+        still dense or ineligible."""
+        B, L, _ = x.shape
+        fns = _kq_batch_sparse()
+        if (fns is None or self.training or B <= 0 or L <= 0 or L > 8
+                or len(rows) != B or len({id(r) for r in rows}) != B
+                or self._rope_scaled is not None
+                or "indexer" not in self or ik is None):
+            return None
+        from gmlx.cache import kv_append as _kva
+        if not _kva.INPLACE:
+            return None
+        append_b, select_b, attend_b = fns
+        idx = self.indexer
+        ratio = self.ratio
+        topk = idx.block_topk
+        if (self.head_dim <= 0 or self.head_dim > 256
+                or self.head_dim % 32 != 0
+                or self.num_attention_heads <= 0
+                or self.num_key_value_heads <= 0
+                or self.num_attention_heads % self.num_key_value_heads != 0
+                or ratio <= 0 or topk not in (511, 512, 2048)
+                or idx.n_heads not in (4, 16, 32, 64)
+                or idx.head_dim != 128 or idx._rope_scaled is not None):
+            return None
+        if (k.ndim != 4 or v.ndim != 4 or ik.ndim != 3
+                or k.shape != (B, self.num_key_value_heads, L, self.head_dim)
+                or v.shape != k.shape
+                or ik.shape != (B, L, idx.head_dim)):
+            return None
+        half = (mx.bfloat16, mx.float16)
+        r0 = rows[0]
+        if (type(r0) is not QSAKVCache or r0._kb is None or r0._vb is None
+                or r0._ib is None):
+            return None
+        kdt = r0._kb.dtype
+        idt0 = r0._ib.dtype
+        if kdt not in half or q.dtype not in (mx.float32, kdt):
+            return None
+        sdt = (idt0 if idt0 in half
+               else (x.dtype if x.dtype in half else None))
+        if sdt is None:
+            return None
+        # Phase 1: read-only validation over every row so a later guard never
+        # leaves earlier rows mutated.
+        need_fresh: list[bool] = []
+        caps: list[int] = []
+        for r in rows:
+            if (type(r) is not QSAKVCache or not isinstance(r.offset, int)
+                    or r.ratio != ratio
+                    or r._kb is None or r._vb is None or r._ib is None
+                    or r._kb.ndim != 4 or r._vb.ndim != 4 or r._ib.ndim != 3
+                    or r._kb.shape != r._vb.shape
+                    or r._kb.shape[0] != 1
+                    or r._kb.shape[1] != self.num_key_value_heads
+                    or r._kb.shape[3] != self.head_dim
+                    or r._ib.shape[0] != 1
+                    or r._ib.shape[2] != idx.head_dim
+                    or r._kb.dtype != kdt or r._vb.dtype != kdt
+                    or r._ib.dtype != idt0
+                    or r._tl < 0 or r._tl > r.offset
+                    or (r.offset - r._tl) > r._kb.shape[2]
+                    or (r.offset - r._tl) > r._ib.shape[1]
+                    or r.pos is not None or r._fence is not None):
+                return None
+            # Every query in the window must already be past the sparse cut.
+            if (r.offset + 1) // ratio <= topk:
+                return None
+            cap = r._tail_rows()
+            if L > cap:
+                return None
+            tail_valid = (
+                r._kt is not None and r._vt is not None and r._it is not None
+                and r._kt.ndim == 4 and r._vt.ndim == 4 and r._it.ndim == 3
+                and r._kt.shape == (1, k.shape[1], r._kt.shape[2], k.shape[3])
+                and r._vt.shape == r._kt.shape
+                and r._it.shape == (1, r._kt.shape[2], idx.head_dim)
+                and r._kt.dtype == kdt and r._vt.dtype == kdt
+                and r._it.dtype == idt0)
+            if r._tl > 0 and not tail_valid:
+                return None
+            if tail_valid and r._tl + L <= r._kt.shape[2]:
+                own = getattr(r, "_tail_own", None)
+                if (own is None or own[0] != id(r) or own[1] is not r._kt
+                        or own[2] is not r._vt or own[3] is not r._it
+                        or getattr(r, "_tail_hw", None) != r._tl):
+                    return None
+                need_fresh.append(False)
+            else:
+                # Either no tail yet or r._tl + L exceeds current tail capacity.
+                # Phase 2 folds any live tail into base and allocates fresh
+                # tail buffers so _fold()'s lazy reads never alias append_b.
+                need_fresh.append(True)
+            caps.append(cap)
+        # Phase 2: mutate only after every row passed validation.
+        kts, vts, its, tls = [], [], [], []
+        for r, fresh, cap in zip(rows, need_fresh, caps):
+            if fresh:
+                if r._tl:
+                    r._fold()
+                r._kt = mx.zeros((1, k.shape[1], cap, k.shape[3]), kdt)
+                r._vt = mx.zeros((1, v.shape[1], cap, v.shape[3]), kdt)
+                r._it = mx.zeros((1, cap, idx.head_dim), idt0)
+                r._tail_own = (id(r), r._kt, r._vt, r._it)
+                r._tail_hw = 0
+            kts.append(r._kt)
+            vts.append(r._vt)
+            its.append(r._it)
+            tls.append(r._tl)
+        if L <= 16 and q.dtype == mx.float32 and _attn_q16():
+            q = q.astype(kdt)
+        q_offs = [r.offset for r in rows]
+        k_in = k if k.dtype == kdt else k.astype(kdt)
+        v_in = v if v.dtype == kdt else v.astype(kdt)
+        idt = its[0].dtype
+        i_in = ik if ik.dtype == idt else ik.astype(idt)
+        new_kts = append_b(kts, k_in, tls)
+        new_vts = append_b(vts, v_in, tls)
+        its4 = [it.reshape(1, 1, it.shape[1], it.shape[2]) for it in its]
+        new_its4 = append_b(its4, i_in.reshape(B, 1, L, -1), tls)
+        new_its = [it4.reshape(it.shape) for it4, it in zip(new_its4, its)]
+        kbs, vbs, bls, lens = [], [], [], []
+        bbs, bts = [], []
+        empty_bt = mx.zeros((1, 0, idx.head_dim), dtype=sdt)
+        for idx_r, r in enumerate(rows):
+            tl = tls[idx_r] + L
+            r._kt = new_kts[idx_r]
+            r._vt = new_vts[idx_r]
+            r._it = new_its[idx_r]
+            r._tail_own = (id(r), r._kt, r._vt, r._it)
+            r._tail_hw = tl
+            r._tl = tl
+            r.offset += L
+            kbs.append(r._kb)
+            vbs.append(r._vb)
+            bls.append(r.offset - tl)
+            lens.append(r.offset)
+            bb, bt = r.block_segments(r.offset // ratio, idx.finish_blocks)
+            bbs.append(bb if bb.dtype == sdt else bb.astype(sdt))
+            if bt is None:
+                bts.append(empty_bt)
+            else:
+                bts.append(bt if bt.dtype == sdt else bt.astype(sdt))
+        iq = _indexer_proj_rows(idx.q_proj, x) if L == 1 else None
+        if iq is None:
+            iq = _indexer_proj(idx.q_proj, x)
+        q_idx = idx.q_norm(
+            iq.reshape(B, L, idx.n_heads, idx.head_dim)).transpose(0, 2, 1, 3)
+        q_idx = idx._rope(q_idx, offs).astype(sdt)
+        w = _kq_score_weights(B, L, idx.n_heads, idx.head_dim, sdt)
+        pages = mx.stop_gradient(
+            select_b(q_idx, bbs, bts, w, q_offs, ratio, topk))
+        return attend_b(
+            q, kbs, new_kts, vbs, new_vts, bls, lens, pages, self.scale,
+            page_rows=ratio, tail_page=True, causal=(L > 1))
+
     def _attend_rows(self, x, q, k, v, ik, cache, positions) -> mx.array:
         """A decode batch on a BatchQSAKVCache: each row's attention is the
         single-row path on that row's slice of the projections, over the
@@ -3709,6 +4272,10 @@ class Attention(nn.Module):
             k, v, ik = _rows_cache_dtypes(rows, k, v, ik)
             if not _subprof_on(x.shape[1]):
                 fast = self._attend_rows_batch_dense(x, q, k, v, ik, rows)
+                if fast is not None:
+                    return fast
+                fast = self._attend_rows_batch_sparse(
+                    x, q, k, v, ik, rows, offs)
                 if fast is not None:
                     return fast
         # One indexer query projection for every row, bit for bit the
@@ -4118,6 +4685,25 @@ def _plain_moe_kern(block, x: mx.array):
     return y.reshape(*x.shape[:-1], K)
 
 
+_KQ_ROUTER_UNSET = object()
+_kq_router_mod = _KQ_ROUTER_UNSET
+
+
+def _kq_router_topk():
+    if not env_bool("GMLX_Q4_ROUTER_TOPK", True):
+        return None
+    global _kq_router_mod
+    if _kq_router_mod is _KQ_ROUTER_UNSET:
+        try:
+            import mlx_kquant as kq
+            _kq_router_mod = kq
+        except ImportError:
+            _kq_router_mod = None
+    if _kq_router_mod is None:
+        return None
+    return getattr(_kq_router_mod, "moe_router_topk", None)
+
+
 class SparseMoeBlock(nn.Module):
     # The fused k-quant block runs up to this many rows. Its default bound
     # (64 gathered rows) stops at 6 with top_k 10; a speculative verify of
@@ -4176,16 +4762,30 @@ class SparseMoeBlock(nn.Module):
             if y is not None:
                 return y
         gates = self.gate(x)
-        gates = mx.softmax(gates, axis=-1, precise=True)
         k = self.top_k
-        inds = mx.stop_gradient(mx.argpartition(gates, kth=-k, axis=-1)[..., -k:])
-        scores = mx.take_along_axis(gates, inds, axis=-1)
-        if self.norm_topk_prob:
-            scores = scores / scores.sum(axis=-1, keepdims=True)
-        # Routing math runs fp32 (kept router weights); the weighted sum
-        # returns to the activation dtype so the fp32 scores do not
-        # promote the residual stream for every downstream layer.
-        scores = scores.astype(x.dtype)
+        e = gates.shape[-1]
+        rows = gates.size // e if e > 0 else 0
+        if (not self.training and mx.default_device() == mx.gpu
+                and gates.ndim >= 2 and rows > 64
+                and 1 <= k <= min(e, 16) and e <= 1024
+                and gates.dtype in (mx.float32, mx.float16, mx.bfloat16)
+                and (rtopk := _kq_router_topk()) is not None):
+            inds, scores = rtopk(
+                gates.reshape(-1, e), k,
+                norm_topk_prob=self.norm_topk_prob, shared_gate=False)
+            inds = inds.reshape(*gates.shape[:-1], k)
+            scores = scores.astype(x.dtype).reshape(*gates.shape[:-1], k)
+        else:
+            gates = mx.softmax(gates, axis=-1, precise=True)
+            inds = mx.stop_gradient(
+                mx.argpartition(gates, kth=-k, axis=-1)[..., -k:])
+            scores = mx.take_along_axis(gates, inds, axis=-1)
+            if self.norm_topk_prob:
+                scores = scores / scores.sum(axis=-1, keepdims=True)
+            # Routing math runs fp32 (kept router weights); the weighted sum
+            # returns to the activation dtype so the fp32 scores do not
+            # promote the residual stream for every downstream layer.
+            scores = scores.astype(x.dtype)
         y = None
         if self.switch_mlp.__dict__.get("_kq_wide_store") is not None:
             # A full expert store's wide form mixes in its last kernel.
@@ -4570,7 +5170,7 @@ _DECODE_FUSED = None
 
 
 def _decode_fused() -> bool:
-    """Whether a decode step of one token (1 <= B <= 8) runs its gated-delta
+    """Whether a decode step of one token (1 <= B <= 16) runs its gated-delta
     and attention layers as recorded kq graphs (``GMLX_Q4_DECODE_FUSED=1``),
     under the rules of _verify_fused."""
     global _DECODE_FUSED
@@ -5784,17 +6384,15 @@ def _f32_row_linears(model, owners=(None,)) -> int:
 
 
 # The codecs of attn_qkv_gate whose joined call is checked for the bits of
-# the two calls (test_qwen4exp_qkvz_rows); others keep the two calls. A
-# float file's rows are not joined.
+# the two calls (test_qwen4exp_qkvz_rows); others keep the two calls.
 _QKVZ_CODECS = frozenset({"q8_0", "q6_k", "q5_k", "q4_k"})
 
 
 def _join_qkvz_rows(gdn) -> bool:
-    """Arm a GDN layer's one-row in_proj_qkv and in_proj_z as one k-quant
-    call on the file's merged attn_qkv_gate rows, which the two members
-    view (gguf_layout.take_joined_rows): no copy, no added memory, the
-    bits of the two calls. Other rows, and codecs outside _QKVZ_CODECS,
-    keep their routes. ``GMLX_Q4_QKVZ_ROWS=0`` keeps the two calls."""
+    """Arm a GDN layer's one-row in_proj_qkv and in_proj_z as one call on
+    the file's merged attn_qkv_gate rows, which the two members view
+    (gguf_layout.take_joined_rows): no copy, no added memory, the bits of
+    the two calls. ``GMLX_Q4_QKVZ_ROWS=0`` keeps the two calls."""
     from gmlx.envflags import env_bool
     from gmlx.load.gguf_layout import take_joined_rows
     from gmlx.load.row_fusion import view_kquant_rows
@@ -5813,6 +6411,7 @@ def _join_qkvz_rows(gdn) -> bool:
     fused = view_kquant_rows((qm, zm), merged, gdn.hidden_size)
     if fused is None or fused.kquant_type not in _QKVZ_CODECS:
         return False
+    fused.eval()
     gdn.__dict__["_qkvz_rows"] = (fused, wq.shape[0], qm, zm, wq, wz)
     return True
 
@@ -5854,6 +6453,27 @@ def prepare_runtime(model) -> dict:
 
     clear_joined_rows()
     counts["f32_row_linear"] = _f32_row_linears(model)
+    # On qwen4exp blocks with q8_0 routed experts and a half-float shared
+    # expert, _moe_tail_kern (1 row) and _moe_down_tail_kern (2..8 rows when
+    # inter is a non-zero multiple of 256) fuse the HC combine; from 9 rows
+    # up, expert grouping in the folded bf16/f16 MoE kernels wins instead.
+    has_tail = _moe_tail_kernel() is not None
+    has_down_tail = _moe_down_tail_kernel() is not None
+    if has_tail or has_down_tail:
+        for m in model.modules():
+            if (type(m).__name__ == "_FusedKQuantMoeBlock"
+                    and getattr(m, "_kq_shexp_fold", True)
+                    and not getattr(m, "_kq_fold_skip_t", ())
+                    and getattr(m.switch_mlp.down_proj, "kquant_type", None) == "q8_0"
+                    and isinstance(m.shared_expert.down_proj, nn.Linear)):
+                inter = m.switch_mlp.gate_proj.weight.shape[1]
+                skip_t = ((1,) if has_tail else ()) + (
+                    (2, 3, 4, 5, 6, 7, 8)
+                    if has_down_tail and inter >= 256 and inter % 256 == 0
+                    else ()
+                )
+                if skip_t:
+                    object.__setattr__(m, "_kq_fold_skip_t", skip_t)
     counts["hc_fold"] = arm_fold(model)
     return counts
 
@@ -6013,8 +6633,13 @@ class DecoderLayer(nn.Module):
         a _Pending."""
         comb = None
         if isinstance(h, _Pending):
-            if ("ple" in self or self.training or fold is None
-                    or _prof_on(h.h.shape[1])):
+            prefill_pend = (
+                not self.training and not _prof_on(h.h.shape[1])
+                and h.h.shape[0] * h.h.shape[1] > 16
+                and self.hc_attn.fold_prefill_ok(
+                    h.h.dtype, h.h.shape[2], h.h.shape[3]))
+            if ("ple" in self or self.training or _prof_on(h.h.shape[1])
+                    or (fold is None and not prefill_pend)):
                 h = h.resolve(kern=not self.training)
             else:
                 comb, h = h, h.h
@@ -6054,9 +6679,12 @@ class DecoderLayer(nn.Module):
         if not prof:
             h, mixed, inject = _mix_after(self.hc_ffn, h, out, inject,
                                           kern=not self.training, form=fold)
-            return _mlp_combine(self, h, mixed, inject,
-                                kern=not self.training,
-                                pend=pend and fold is not None)
+            return _mlp_combine(
+                self, h, mixed, inject, kern=not self.training,
+                pend=pend and (fold is not None
+                               or (h.shape[0] * h.shape[1] > 16
+                                   and h.dtype in (mx.float16, mx.bfloat16)
+                                   and _hc_kerns() is not None)))
         h = _hc_combine(h, out, inject, kern=not self.training)
         mixed, inject = self.hc_ffn(h)
         t0 = _prof_mark("hc", li, (h, mixed, inject), t0)
@@ -6157,7 +6785,7 @@ class Qwen4ExpModel(nn.Module):
         # Read once a forward, so the records off cost a layer one test; a
         # weight swap inside a layer call still turns them off at once.
         decode = (_DECODE_FUSED is not False and gdn_sink is None and T == 1
-                  and 1 <= B <= 8 and _decode_fused())
+                  and 1 <= B <= 16 and _decode_fused())
         # One plain row: a layer's last combine goes to the next layer's
         # mixer as a _Pending (HyperConnection.fold), where that layer
         # takes the plain call below, has no PLE block and no tap reads
@@ -6285,7 +6913,17 @@ class Qwen4ExpModel(nn.Module):
                             h = h.resolve()
                         cap_sink.append(h.mean(axis=2))
                     continue
-            pend = (fold is not None and nxt[li] and li not in cap_ids)
+            h_cur = h.h if isinstance(h, _Pending) else h
+            prefill_pend = (
+                gdn_sink is None and B * T > 16
+                and not self.training and not _prof_on(T)
+                and li + 1 < n_layers
+                and "ple" not in self.layers[li + 1]
+                and li not in cap_ids
+                and self.layers[li + 1].hc_attn.fold_prefill_ok(
+                    h_cur.dtype, h_cur.shape[2], h_cur.shape[3]))
+            pend = ((fold is not None and nxt[li] and li not in cap_ids)
+                    or prefill_pend)
             h = layer(h, inputs, mask=mask, cache=c, ple_table=table,
                       gdn_sink=gdn_sink, positions=position_ids, fold=fold,
                       pend=pend)
@@ -6297,7 +6935,10 @@ class Qwen4ExpModel(nn.Module):
             if pipeline and (li != lazy or tap is not None):
                 # A tap goes with its layer: left lazy, it would hold the
                 # layer's streams to the forward's end.
-                mx.async_eval(*((h,) if tap is None else (h, tap)))
+                if isinstance(h, _Pending):
+                    mx.async_eval(h.h, h.out, h.inject)
+                else:
+                    mx.async_eval(*((h,) if tap is None else (h, tap)))
                 # The clear a chunk before this one left for the GPU's
                 # next work (gmlx.gen.deferred_clear).
                 deferred_clear.run()
@@ -6381,10 +7022,26 @@ def _q4_base_step() -> Optional[int]:
 
 _prefill_decay = importlib.import_module("gmlx.gen.prefill_decay")
 
+_Q4_INDEXER_TOPK_BUDGET = 128 * 1024 * 1024
+
+
+def _q4_score_profile():
+    base = _q4_base_step()
+    if _kq_indexer_topk() is not None:
+        if _kq_rows_prefill():
+            return _prefill_decay.ScoreTransientProfile(
+                heads=1, bytes_per_elem=2, depth_divisor=4,
+                base_step=base, fixed_bytes=_Q4_INDEXER_TOPK_BUDGET)
+        # Non-NAX GPUs run _block_sparse_prefill, whose int32 lut scales
+        # linearly with depth (~2 * L * (depth + L) / 4 bytes during build).
+        return _prefill_decay.ScoreTransientProfile(
+            heads=1, bytes_per_elem=2, depth_divisor=4, base_step=base)
+    return _prefill_decay.ScoreTransientProfile(
+        heads=4, bytes_per_elem=4, depth_divisor=4, base_step=base)
+
+
 _prefill_score_profile = _prefill_decay.build_score_profile(
-    profile=lambda: _prefill_decay.ScoreTransientProfile(
-        heads=4, bytes_per_elem=4, depth_divisor=4,
-        base_step=_q4_base_step()),
+    profile=_q4_score_profile,
     kernels_armed=lambda: _kq_bs_prefill() is not None,
     require_cache=QSAKVCache,
 )

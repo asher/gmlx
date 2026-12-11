@@ -1,3 +1,9 @@
+---
+search:
+  exclude: true
+redirect_to: lora.html#serving-one-base-with-many-adapters
+---
+
 # Adapter serving
 
 This page has moved. Serving one quantized base with many LoRA adapters is

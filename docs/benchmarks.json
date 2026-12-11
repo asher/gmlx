@@ -2,14 +2,7 @@
   "hardware": "Apple M5 Max, 128 GB unified memory (MacBook Pro)",
   "builds": {
     "gmlx": "0.1.0",
-    "mlx-kquant": "0.3.5",
-    "llama.cpp": "b9967",
-    "ds4-server": {
-      "deepseek-v4-flash-antirez-iq2xxs": "b030961",
-      "deepseek-v4.1-flash-antirez-q2": "8db1d1d"
-    },
-    "omlx": "0.7.2",
-    "mtplx": "2.12.2"
+    "mlx-kquant": "0.3.5"
   },
   "order": [
     "qwen3.5-122b-a10b-ud-q5km",
@@ -28,22 +21,19 @@
     "deepseek-v4-flash-antirez-iq2xxs",
     "deepseek-v4.1-flash-antirez-q2",
     "flint-int4-q4_1",
-    "flint-int4-q4_1-omlx",
-    "qwen3.8-27b-q4_0-mtplx",
+    "qwen3.8-27b-q4_0",
     "qwen38-flash-next-udq3kxl"
   ],
   "models": {
     "qwen3.5-122b-a10b-ud-q5km": {
       "label": "Qwen3.5-122B-A10B UD-Q5_K_M",
-      "comparison": "llama.cpp",
       "mtp": true,
       "mtp_kind": "native",
       "gguf": "Qwen3.5-122B-A10B-UD-Q5_K_M-00001-of-00003.gguf",
       "source": "https://huggingface.co/unsloth/Qwen3.5-122B-A10B-MTP-GGUF",
       "builds": {
         "gmlx": "0.1.0",
-        "mlx-kquant": "0.3.5",
-        "llama.cpp": "b9967"
+        "mlx-kquant": "0.3.5"
       },
       "measured": "2026-07-18",
       "rows": [
@@ -51,10 +41,7 @@
           "depth": 512,
           "gmlx_decode_base": 47.8,
           "gmlx_decode_mtp": 59.0,
-          "llama_decode_base": 38.4,
-          "llama_decode_mtp": 47.8,
           "gmlx_prefill_base": 643.9,
-          "llama_prefill_base": 568.8,
           "range": {
             "gmlx_decode_base": [
               47.4,
@@ -64,21 +51,9 @@
               55.6,
               67.3
             ],
-            "llama_decode_base": [
-              38.0,
-              38.5
-            ],
-            "llama_decode_mtp": [
-              42.3,
-              51.0
-            ],
             "gmlx_prefill_base": [
               482.2,
               706.7
-            ],
-            "llama_prefill_base": [
-              546.6,
-              612.4
             ]
           }
         },
@@ -86,10 +61,7 @@
           "depth": 4300,
           "gmlx_decode_base": 45.9,
           "gmlx_decode_mtp": 58.3,
-          "llama_decode_base": 37.3,
-          "llama_decode_mtp": 46.4,
           "gmlx_prefill_base": 950.3,
-          "llama_prefill_base": 555.0,
           "range": {
             "gmlx_decode_base": [
               45.7,
@@ -99,21 +71,9 @@
               55.6,
               62.8
             ],
-            "llama_decode_base": [
-              37.1,
-              37.5
-            ],
-            "llama_decode_mtp": [
-              44.7,
-              48.0
-            ],
             "gmlx_prefill_base": [
               935.3,
               956.4
-            ],
-            "llama_prefill_base": [
-              496.5,
-              607.6
             ]
           }
         },
@@ -121,10 +81,7 @@
           "depth": 17000,
           "gmlx_decode_base": 42.2,
           "gmlx_decode_mtp": 56.0,
-          "llama_decode_base": 33.8,
-          "llama_decode_mtp": 38.6,
           "gmlx_prefill_base": 957.6,
-          "llama_prefill_base": 476.3,
           "range": {
             "gmlx_decode_base": [
               42.1,
@@ -134,21 +91,9 @@
               46.6,
               61.2
             ],
-            "llama_decode_base": [
-              33.7,
-              34.0
-            ],
-            "llama_decode_mtp": [
-              37.4,
-              40.7
-            ],
             "gmlx_prefill_base": [
               945.2,
               968.5
-            ],
-            "llama_prefill_base": [
-              449.9,
-              491.7
             ]
           }
         },
@@ -156,10 +101,7 @@
           "depth": 67000,
           "gmlx_decode_base": 33.6,
           "gmlx_decode_mtp": 42.0,
-          "llama_decode_base": 25.6,
-          "llama_decode_mtp": 25.4,
           "gmlx_prefill_base": 649.5,
-          "llama_prefill_base": 284.8,
           "range": {
             "gmlx_decode_base": [
               32.8,
@@ -169,21 +111,9 @@
               38.5,
               44.7
             ],
-            "llama_decode_base": [
-              25.4,
-              25.8
-            ],
-            "llama_decode_mtp": [
-              24.4,
-              31.2
-            ],
             "gmlx_prefill_base": [
               628.0,
               654.5
-            ],
-            "llama_prefill_base": [
-              276.0,
-              289.7
             ]
           }
         },
@@ -191,10 +121,7 @@
           "depth": 110000,
           "gmlx_decode_base": 28.4,
           "gmlx_decode_mtp": 36.7,
-          "llama_decode_base": 21.1,
-          "llama_decode_mtp": 21.9,
           "gmlx_prefill_base": 474.2,
-          "llama_prefill_base": 202.2,
           "range": {
             "gmlx_decode_base": [
               27.9,
@@ -204,21 +131,9 @@
               34.4,
               38.2
             ],
-            "llama_decode_base": [
-              21.0,
-              21.1
-            ],
-            "llama_decode_mtp": [
-              21.1,
-              24.7
-            ],
             "gmlx_prefill_base": [
               463.2,
               478.4
-            ],
-            "llama_prefill_base": [
-              201.2,
-              207.3
             ]
           }
         },
@@ -226,10 +141,7 @@
           "depth": 200000,
           "gmlx_decode_base": 21.9,
           "gmlx_decode_mtp": 22.0,
-          "llama_decode_base": 15.6,
-          "llama_decode_mtp": 14.4,
           "gmlx_prefill_base": 300.3,
-          "llama_prefill_base": 129.9,
           "range": {
             "gmlx_decode_base": [
               21.8,
@@ -239,21 +151,9 @@
               20.6,
               23.8
             ],
-            "llama_decode_base": [
-              15.5,
-              15.8
-            ],
-            "llama_decode_mtp": [
-              13.9,
-              15.9
-            ],
             "gmlx_prefill_base": [
               297.5,
               301.3
-            ],
-            "llama_prefill_base": [
-              129.3,
-              130.0
             ]
           }
         }
@@ -261,15 +161,13 @@
     },
     "qwen3.6-35b-a3b-heretic-q6k": {
       "label": "Qwen3.6-35B-A3B Q6_K",
-      "comparison": "llama.cpp",
       "mtp": true,
       "mtp_kind": "native",
       "gguf": "Qwen3.6-35B-A3B-uncensored-heretic-Native-MTP-Preserved-Q6_K.gguf",
       "source": "https://huggingface.co/llmfan46/Qwen3.6-35B-A3B-uncensored-heretic-Native-MTP-Preserved-GGUF",
       "builds": {
         "gmlx": "0.1.0",
-        "mlx-kquant": "0.3.5",
-        "llama.cpp": "b9967"
+        "mlx-kquant": "0.3.5"
       },
       "measured": "2026-07-18",
       "rows": [
@@ -277,10 +175,7 @@
           "depth": 512,
           "gmlx_decode_base": 128.8,
           "gmlx_decode_mtp": 138.1,
-          "llama_decode_base": 89.3,
-          "llama_decode_mtp": 110.1,
           "gmlx_prefill_base": 2106.6,
-          "llama_prefill_base": 1737.9,
           "range": {
             "gmlx_decode_base": [
               126.7,
@@ -290,21 +185,9 @@
               131.4,
               143.1
             ],
-            "llama_decode_base": [
-              88.2,
-              94.8
-            ],
-            "llama_decode_mtp": [
-              99.9,
-              115.3
-            ],
             "gmlx_prefill_base": [
               1554.9,
               2319.9
-            ],
-            "llama_prefill_base": [
-              1166.7,
-              1756.3
             ]
           }
         },
@@ -312,10 +195,7 @@
           "depth": 4300,
           "gmlx_decode_base": 128.1,
           "gmlx_decode_mtp": 139.0,
-          "llama_decode_base": 94.4,
-          "llama_decode_mtp": 104.0,
           "gmlx_prefill_base": 2764.5,
-          "llama_prefill_base": 1722.3,
           "range": {
             "gmlx_decode_base": [
               127.5,
@@ -325,21 +205,9 @@
               123.1,
               151.3
             ],
-            "llama_decode_base": [
-              93.2,
-              95.3
-            ],
-            "llama_decode_mtp": [
-              96.9,
-              111.1
-            ],
             "gmlx_prefill_base": [
               2636.6,
               2849.5
-            ],
-            "llama_prefill_base": [
-              1478.8,
-              1823.7
             ]
           }
         },
@@ -347,10 +215,7 @@
           "depth": 17000,
           "gmlx_decode_base": 114.3,
           "gmlx_decode_mtp": 118.8,
-          "llama_decode_base": 85.7,
-          "llama_decode_mtp": 87.4,
           "gmlx_prefill_base": 2736.4,
-          "llama_prefill_base": 1440.5,
           "range": {
             "gmlx_decode_base": [
               113.9,
@@ -360,21 +225,9 @@
               117.1,
               130.5
             ],
-            "llama_decode_base": [
-              85.2,
-              86.4
-            ],
-            "llama_decode_mtp": [
-              83.4,
-              103.3
-            ],
             "gmlx_prefill_base": [
               2685.6,
               2761.8
-            ],
-            "llama_prefill_base": [
-              1403.8,
-              1459.5
             ]
           }
         },
@@ -382,10 +235,7 @@
           "depth": 67000,
           "gmlx_decode_base": 83.4,
           "gmlx_decode_mtp": 85.0,
-          "llama_decode_base": 58.4,
-          "llama_decode_mtp": 63.2,
           "gmlx_prefill_base": 1841.4,
-          "llama_prefill_base": 739.0,
           "range": {
             "gmlx_decode_base": [
               82.8,
@@ -395,21 +245,9 @@
               80.7,
               89.8
             ],
-            "llama_decode_base": [
-              57.6,
-              59.9
-            ],
-            "llama_decode_mtp": [
-              52.4,
-              70.1
-            ],
             "gmlx_prefill_base": [
               1834.8,
               1849.8
-            ],
-            "llama_prefill_base": [
-              727.1,
-              798.2
             ]
           }
         },
@@ -417,10 +255,7 @@
           "depth": 110000,
           "gmlx_decode_base": 68.5,
           "gmlx_decode_mtp": 72.6,
-          "llama_decode_base": 47.3,
-          "llama_decode_mtp": 48.6,
           "gmlx_prefill_base": 1364.7,
-          "llama_prefill_base": 537.6,
           "range": {
             "gmlx_decode_base": [
               68.4,
@@ -430,21 +265,9 @@
               66.0,
               80.3
             ],
-            "llama_decode_base": [
-              46.9,
-              48.8
-            ],
-            "llama_decode_mtp": [
-              40.9,
-              50.8
-            ],
             "gmlx_prefill_base": [
               1338.3,
               1374.4
-            ],
-            "llama_prefill_base": [
-              517.0,
-              561.6
             ]
           }
         },
@@ -452,10 +275,7 @@
           "depth": 200000,
           "gmlx_decode_base": 46.8,
           "gmlx_decode_mtp": 48.3,
-          "llama_decode_base": 33.9,
-          "llama_decode_mtp": 31.3,
           "gmlx_prefill_base": 805.1,
-          "llama_prefill_base": 321.1,
           "range": {
             "gmlx_decode_base": [
               46.5,
@@ -465,21 +285,9 @@
               46.2,
               50.7
             ],
-            "llama_decode_base": [
-              33.6,
-              34.3
-            ],
-            "llama_decode_mtp": [
-              27.2,
-              36.3
-            ],
             "gmlx_prefill_base": [
               785.0,
               835.0
-            ],
-            "llama_prefill_base": [
-              315.8,
-              324.3
             ]
           }
         }
@@ -487,15 +295,13 @@
     },
     "qwen3.6-27b-q6k": {
       "label": "Qwen3.6-27B Q6_K",
-      "comparison": "llama.cpp",
       "mtp": true,
       "mtp_kind": "native",
       "gguf": "Qwen_Qwen3.6-27B-Q6_K.gguf",
       "source": "https://huggingface.co/bartowski/Qwen_Qwen3.6-27B-GGUF",
       "builds": {
         "gmlx": "0.1.0",
-        "mlx-kquant": "0.3.5",
-        "llama.cpp": "b9967"
+        "mlx-kquant": "0.3.5"
       },
       "measured": "2026-07-18",
       "rows": [
@@ -503,10 +309,7 @@
           "depth": 512,
           "gmlx_decode_base": 20.7,
           "gmlx_decode_mtp": 36.8,
-          "llama_decode_base": 18.7,
-          "llama_decode_mtp": 31.5,
           "gmlx_prefill_base": 430.2,
-          "llama_prefill_base": 394.6,
           "range": {
             "gmlx_decode_base": [
               20.7,
@@ -516,21 +319,9 @@
               35.1,
               39.9
             ],
-            "llama_decode_base": [
-              18.6,
-              19.2
-            ],
-            "llama_decode_mtp": [
-              31.1,
-              32.6
-            ],
             "gmlx_prefill_base": [
               407.4,
               489.8
-            ],
-            "llama_prefill_base": [
-              335.7,
-              446.8
             ]
           }
         },
@@ -538,10 +329,7 @@
           "depth": 4300,
           "gmlx_decode_base": 19.8,
           "gmlx_decode_mtp": 37.1,
-          "llama_decode_base": 18.1,
-          "llama_decode_mtp": 28.7,
           "gmlx_prefill_base": 600.9,
-          "llama_prefill_base": 443.9,
           "range": {
             "gmlx_decode_base": [
               19.7,
@@ -551,21 +339,9 @@
               33.9,
               47.0
             ],
-            "llama_decode_base": [
-              18.0,
-              18.3
-            ],
-            "llama_decode_mtp": [
-              27.5,
-              56.4
-            ],
             "gmlx_prefill_base": [
               596.0,
               606.2
-            ],
-            "llama_prefill_base": [
-              412.5,
-              464.4
             ]
           }
         },
@@ -573,10 +349,7 @@
           "depth": 17000,
           "gmlx_decode_base": 18.8,
           "gmlx_decode_mtp": 34.1,
-          "llama_decode_base": 17.3,
-          "llama_decode_mtp": 25.6,
           "gmlx_prefill_base": 575.9,
-          "llama_prefill_base": 405.4,
           "range": {
             "gmlx_decode_base": [
               18.7,
@@ -586,21 +359,9 @@
               29.5,
               39.3
             ],
-            "llama_decode_base": [
-              17.3,
-              17.4
-            ],
-            "llama_decode_mtp": [
-              24.1,
-              29.8
-            ],
             "gmlx_prefill_base": [
               570.1,
               587.6
-            ],
-            "llama_prefill_base": [
-              399.7,
-              425.8
             ]
           }
         },
@@ -608,10 +369,7 @@
           "depth": 67000,
           "gmlx_decode_base": 15.8,
           "gmlx_decode_mtp": 24.6,
-          "llama_decode_base": 14.1,
-          "llama_decode_mtp": 18.8,
           "gmlx_prefill_base": 454.5,
-          "llama_prefill_base": 252.1,
           "range": {
             "gmlx_decode_base": [
               15.5,
@@ -621,21 +379,9 @@
               21.8,
               31.3
             ],
-            "llama_decode_base": [
-              14.0,
-              14.1
-            ],
-            "llama_decode_mtp": [
-              17.6,
-              21.6
-            ],
             "gmlx_prefill_base": [
               436.6,
               466.1
-            ],
-            "llama_prefill_base": [
-              247.9,
-              255.7
             ]
           }
         },
@@ -643,10 +389,7 @@
           "depth": 110000,
           "gmlx_decode_base": 14.5,
           "gmlx_decode_mtp": 22.2,
-          "llama_decode_base": 12.1,
-          "llama_decode_mtp": 16.9,
           "gmlx_prefill_base": 387.7,
-          "llama_prefill_base": 182.6,
           "range": {
             "gmlx_decode_base": [
               14.5,
@@ -656,21 +399,9 @@
               18.5,
               23.8
             ],
-            "llama_decode_base": [
-              10.9,
-              12.2
-            ],
-            "llama_decode_mtp": [
-              13.1,
-              18.5
-            ],
             "gmlx_prefill_base": [
               384.6,
               389.3
-            ],
-            "llama_prefill_base": [
-              160.3,
-              185.0
             ]
           }
         },
@@ -678,10 +409,7 @@
           "depth": 200000,
           "gmlx_decode_base": 12.1,
           "gmlx_decode_mtp": 16.3,
-          "llama_decode_base": 9.6,
-          "llama_decode_mtp": 13.5,
           "gmlx_prefill_base": 280.3,
-          "llama_prefill_base": 112.8,
           "range": {
             "gmlx_decode_base": [
               11.7,
@@ -691,21 +419,9 @@
               15.3,
               17.1
             ],
-            "llama_decode_base": [
-              9.6,
-              9.6
-            ],
-            "llama_decode_mtp": [
-              11.2,
-              14.8
-            ],
             "gmlx_prefill_base": [
               273.1,
               285.8
-            ],
-            "llama_prefill_base": [
-              112.5,
-              114.5
             ]
           }
         }
@@ -713,15 +429,13 @@
     },
     "qwen3.5-9b-q6k": {
       "label": "Qwen3.5-9B Q6_K",
-      "comparison": "llama.cpp",
       "mtp": true,
       "mtp_kind": "native",
       "gguf": "Qwen3.5-9B-Q6_K.gguf",
       "source": "https://huggingface.co/unsloth/Qwen3.5-9B-MTP-GGUF",
       "builds": {
         "gmlx": "0.1.0",
-        "mlx-kquant": "0.3.5",
-        "llama.cpp": "b9967"
+        "mlx-kquant": "0.3.5"
       },
       "measured": "2026-07-18",
       "rows": [
@@ -729,10 +443,7 @@
           "depth": 512,
           "gmlx_decode_base": 70.3,
           "gmlx_decode_mtp": 111.9,
-          "llama_decode_base": 58.1,
-          "llama_decode_mtp": 75.8,
           "gmlx_prefill_base": 1595.0,
-          "llama_prefill_base": 1136.4,
           "range": {
             "gmlx_decode_base": [
               69.1,
@@ -742,21 +453,9 @@
               102.9,
               126.7
             ],
-            "llama_decode_base": [
-              57.5,
-              58.3
-            ],
-            "llama_decode_mtp": [
-              72.8,
-              80.9
-            ],
             "gmlx_prefill_base": [
               1407.5,
               2267.2
-            ],
-            "llama_prefill_base": [
-              1075.4,
-              1142.4
             ]
           }
         },
@@ -764,10 +463,7 @@
           "depth": 4300,
           "gmlx_decode_base": 69.1,
           "gmlx_decode_mtp": 96.6,
-          "llama_decode_base": 58.2,
-          "llama_decode_mtp": 76.8,
           "gmlx_prefill_base": 1817.4,
-          "llama_prefill_base": 1424.0,
           "range": {
             "gmlx_decode_base": [
               69.0,
@@ -777,21 +473,9 @@
               85.7,
               103.0
             ],
-            "llama_decode_base": [
-              58.0,
-              59.2
-            ],
-            "llama_decode_mtp": [
-              69.5,
-              86.7
-            ],
             "gmlx_prefill_base": [
               1786.1,
               1916.4
-            ],
-            "llama_prefill_base": [
-              1342.0,
-              1582.0
             ]
           }
         },
@@ -799,10 +483,7 @@
           "depth": 17000,
           "gmlx_decode_base": 62.7,
           "gmlx_decode_mtp": 85.1,
-          "llama_decode_base": 53.4,
-          "llama_decode_mtp": 68.4,
           "gmlx_prefill_base": 1962.4,
-          "llama_prefill_base": 1350.5,
           "range": {
             "gmlx_decode_base": [
               62.0,
@@ -812,21 +493,9 @@
               76.7,
               91.9
             ],
-            "llama_decode_base": [
-              53.3,
-              53.7
-            ],
-            "llama_decode_mtp": [
-              61.3,
-              73.6
-            ],
             "gmlx_prefill_base": [
               1920.0,
               1997.6
-            ],
-            "llama_prefill_base": [
-              1306.0,
-              1375.9
             ]
           }
         },
@@ -834,10 +503,7 @@
           "depth": 67000,
           "gmlx_decode_base": 49.8,
           "gmlx_decode_mtp": 58.5,
-          "llama_decode_base": 39.6,
-          "llama_decode_mtp": 49.4,
           "gmlx_prefill_base": 1551.7,
-          "llama_prefill_base": 758.7,
           "range": {
             "gmlx_decode_base": [
               49.3,
@@ -847,21 +513,9 @@
               52.5,
               64.1
             ],
-            "llama_decode_base": [
-              39.0,
-              40.8
-            ],
-            "llama_decode_mtp": [
-              43.9,
-              59.4
-            ],
             "gmlx_prefill_base": [
               1540.2,
               1600.1
-            ],
-            "llama_prefill_base": [
-              740.7,
-              798.9
             ]
           }
         }
@@ -869,15 +523,13 @@
     },
     "gemma-4-31b-q6k": {
       "label": "gemma-4-31B-it Q6_K",
-      "comparison": "llama.cpp",
       "mtp": true,
       "mtp_kind": "drafter",
       "gguf": "gemma-4-31B-it-Q6_K.gguf",
       "source": null,
       "builds": {
         "gmlx": "0.1.0",
-        "mlx-kquant": "0.3.5",
-        "llama.cpp": "b9967"
+        "mlx-kquant": "0.3.5"
       },
       "measured": "2026-07-18",
       "rows": [
@@ -885,10 +537,7 @@
           "depth": 512,
           "gmlx_decode_base": 17.8,
           "gmlx_decode_mtp": 34.5,
-          "llama_decode_base": 16.4,
-          "llama_decode_mtp": 28.4,
           "gmlx_prefill_base": 367.5,
-          "llama_prefill_base": 281.1,
           "range": {
             "gmlx_decode_base": [
               17.6,
@@ -898,21 +547,9 @@
               32.5,
               37.5
             ],
-            "llama_decode_base": [
-              16.4,
-              16.9
-            ],
-            "llama_decode_mtp": [
-              25.1,
-              28.8
-            ],
             "gmlx_prefill_base": [
               360.3,
               384.2
-            ],
-            "llama_prefill_base": [
-              261.0,
-              283.8
             ]
           }
         },
@@ -920,10 +557,7 @@
           "depth": 4300,
           "gmlx_decode_base": 16.1,
           "gmlx_decode_mtp": 30.0,
-          "llama_decode_base": 15.6,
-          "llama_decode_mtp": 24.8,
           "gmlx_prefill_base": 461.8,
-          "llama_prefill_base": 341.7,
           "range": {
             "gmlx_decode_base": [
               15.2,
@@ -933,21 +567,9 @@
               26.5,
               31.7
             ],
-            "llama_decode_base": [
-              15.5,
-              15.8
-            ],
-            "llama_decode_mtp": [
-              21.5,
-              27.1
-            ],
             "gmlx_prefill_base": [
               439.0,
               490.4
-            ],
-            "llama_prefill_base": [
-              317.1,
-              354.5
             ]
           }
         },
@@ -955,10 +577,7 @@
           "depth": 17000,
           "gmlx_decode_base": 15.2,
           "gmlx_decode_mtp": 29.1,
-          "llama_decode_base": 14.5,
-          "llama_decode_mtp": 21.5,
           "gmlx_prefill_base": 439.0,
-          "llama_prefill_base": 292.4,
           "range": {
             "gmlx_decode_base": [
               13.9,
@@ -968,21 +587,9 @@
               27.4,
               34.4
             ],
-            "llama_decode_base": [
-              14.4,
-              14.7
-            ],
-            "llama_decode_mtp": [
-              18.6,
-              25.6
-            ],
             "gmlx_prefill_base": [
               407.9,
               463.6
-            ],
-            "llama_prefill_base": [
-              284.9,
-              295.8
             ]
           }
         },
@@ -990,10 +597,7 @@
           "depth": 67000,
           "gmlx_decode_base": 12.4,
           "gmlx_decode_mtp": 23.6,
-          "llama_decode_base": 11.1,
-          "llama_decode_mtp": 14.1,
           "gmlx_prefill_base": 343.1,
-          "llama_prefill_base": 166.0,
           "range": {
             "gmlx_decode_base": [
               11.1,
@@ -1003,21 +607,9 @@
               19.9,
               25.5
             ],
-            "llama_decode_base": [
-              11.1,
-              11.2
-            ],
-            "llama_decode_mtp": [
-              13.2,
-              18.2
-            ],
             "gmlx_prefill_base": [
               319.2,
               363.7
-            ],
-            "llama_prefill_base": [
-              163.9,
-              166.7
             ]
           }
         },
@@ -1025,10 +617,7 @@
           "depth": 110000,
           "gmlx_decode_base": 11.3,
           "gmlx_decode_mtp": 18.2,
-          "llama_decode_base": 9.5,
-          "llama_decode_mtp": 10.3,
           "gmlx_prefill_base": 292.3,
-          "llama_prefill_base": 118.7,
           "range": {
             "gmlx_decode_base": [
               11.2,
@@ -1038,21 +627,9 @@
               17.0,
               19.6
             ],
-            "llama_decode_base": [
-              9.5,
-              9.8
-            ],
-            "llama_decode_mtp": [
-              9.6,
-              13.5
-            ],
             "gmlx_prefill_base": [
               290.5,
               293.3
-            ],
-            "llama_prefill_base": [
-              116.9,
-              122.8
             ]
           }
         },
@@ -1060,10 +637,7 @@
           "depth": 200000,
           "gmlx_decode_base": 9.0,
           "gmlx_decode_mtp": 12.4,
-          "llama_decode_base": 7.3,
-          "llama_decode_mtp": 6.4,
           "gmlx_prefill_base": 204.2,
-          "llama_prefill_base": 74.1,
           "range": {
             "gmlx_decode_base": [
               9.0,
@@ -1073,21 +647,9 @@
               11.8,
               13.5
             ],
-            "llama_decode_base": [
-              6.9,
-              7.7
-            ],
-            "llama_decode_mtp": [
-              6.0,
-              8.2
-            ],
             "gmlx_prefill_base": [
               192.2,
               207.7
-            ],
-            "llama_prefill_base": [
-              72.1,
-              75.4
             ]
           }
         }
@@ -1095,15 +657,13 @@
     },
     "gemma-4-26b-a4b-q6k": {
       "label": "gemma-4-26B-A4B-it Q6_K",
-      "comparison": "llama.cpp",
       "mtp": true,
       "mtp_kind": "drafter",
       "gguf": "google_gemma-4-26B-A4B-it-Q6_K.gguf",
       "source": "https://huggingface.co/bartowski/google_gemma-4-26B-A4B-it-GGUF",
       "builds": {
         "gmlx": "0.1.0",
-        "mlx-kquant": "0.3.5",
-        "llama.cpp": "b9967"
+        "mlx-kquant": "0.3.5"
       },
       "measured": "2026-07-18",
       "rows": [
@@ -1111,10 +671,7 @@
           "depth": 512,
           "gmlx_decode_base": 97.8,
           "gmlx_decode_mtp": 113.9,
-          "llama_decode_base": 82.6,
-          "llama_decode_mtp": 93.0,
           "gmlx_prefill_base": 1821.3,
-          "llama_prefill_base": 1268.3,
           "range": {
             "gmlx_decode_base": [
               96.9,
@@ -1124,21 +681,9 @@
               104.2,
               127.1
             ],
-            "llama_decode_base": [
-              80.0,
-              82.6
-            ],
-            "llama_decode_mtp": [
-              90.4,
-              93.5
-            ],
             "gmlx_prefill_base": [
               1531.2,
               2125.0
-            ],
-            "llama_prefill_base": [
-              1104.3,
-              1480.1
             ]
           }
         },
@@ -1146,10 +691,7 @@
           "depth": 4300,
           "gmlx_decode_base": 97.2,
           "gmlx_decode_mtp": 107.1,
-          "llama_decode_base": 85.5,
-          "llama_decode_mtp": 96.3,
           "gmlx_prefill_base": 2610.2,
-          "llama_prefill_base": 1549.2,
           "range": {
             "gmlx_decode_base": [
               97.1,
@@ -1159,21 +701,9 @@
               98.1,
               117.7
             ],
-            "llama_decode_base": [
-              81.9,
-              90.5
-            ],
-            "llama_decode_mtp": [
-              79.2,
-              109.9
-            ],
             "gmlx_prefill_base": [
               2514.4,
               2668.2
-            ],
-            "llama_prefill_base": [
-              1400.0,
-              1650.7
             ]
           }
         },
@@ -1181,10 +711,7 @@
           "depth": 17000,
           "gmlx_decode_base": 90.4,
           "gmlx_decode_mtp": 95.9,
-          "llama_decode_base": 75.9,
-          "llama_decode_mtp": 77.2,
           "gmlx_prefill_base": 2679.4,
-          "llama_prefill_base": 1355.5,
           "range": {
             "gmlx_decode_base": [
               90.1,
@@ -1194,21 +721,9 @@
               89.5,
               124.4
             ],
-            "llama_decode_base": [
-              72.7,
-              78.5
-            ],
-            "llama_decode_mtp": [
-              65.6,
-              97.0
-            ],
             "gmlx_prefill_base": [
               2647.9,
               2731.0
-            ],
-            "llama_prefill_base": [
-              1281.5,
-              1413.2
             ]
           }
         },
@@ -1216,10 +731,7 @@
           "depth": 67000,
           "gmlx_decode_base": 68.6,
           "gmlx_decode_mtp": 69.7,
-          "llama_decode_base": 50.5,
-          "llama_decode_mtp": 40.2,
           "gmlx_prefill_base": 1992.6,
-          "llama_prefill_base": 676.3,
           "range": {
             "gmlx_decode_base": [
               67.9,
@@ -1229,21 +741,9 @@
               65.7,
               75.5
             ],
-            "llama_decode_base": [
-              49.4,
-              51.0
-            ],
-            "llama_decode_mtp": [
-              36.1,
-              47.8
-            ],
             "gmlx_prefill_base": [
               1964.0,
               2010.6
-            ],
-            "llama_prefill_base": [
-              622.2,
-              722.3
             ]
           }
         },
@@ -1251,10 +751,7 @@
           "depth": 110000,
           "gmlx_decode_base": 57.9,
           "gmlx_decode_mtp": 53.8,
-          "llama_decode_base": 41.3,
-          "llama_decode_mtp": 32.8,
           "gmlx_prefill_base": 1558.0,
-          "llama_prefill_base": 502.0,
           "range": {
             "gmlx_decode_base": [
               57.5,
@@ -1264,21 +761,9 @@
               49.9,
               70.2
             ],
-            "llama_decode_base": [
-              41.1,
-              43.0
-            ],
-            "llama_decode_mtp": [
-              30.0,
-              33.6
-            ],
             "gmlx_prefill_base": [
               1541.4,
               1564.8
-            ],
-            "llama_prefill_base": [
-              491.3,
-              533.6
             ]
           }
         }
@@ -1286,15 +771,13 @@
     },
     "gemma-4-12b-q6k": {
       "label": "gemma-4-12B-it Q6_K",
-      "comparison": "llama.cpp",
       "mtp": true,
       "mtp_kind": "drafter",
       "gguf": "gemma-4-12b-it-Q6_K.gguf",
       "source": null,
       "builds": {
         "gmlx": "0.1.0",
-        "mlx-kquant": "0.3.5",
-        "llama.cpp": "b9967"
+        "mlx-kquant": "0.3.5"
       },
       "measured": "2026-07-18",
       "rows": [
@@ -1302,10 +785,7 @@
           "depth": 512,
           "gmlx_decode_base": 43.9,
           "gmlx_decode_mtp": 71.9,
-          "llama_decode_base": 39.9,
-          "llama_decode_mtp": 54.0,
           "gmlx_prefill_base": 854.4,
-          "llama_prefill_base": 726.2,
           "range": {
             "gmlx_decode_base": [
               43.3,
@@ -1315,21 +795,9 @@
               66.3,
               87.3
             ],
-            "llama_decode_base": [
-              38.5,
-              40.4
-            ],
-            "llama_decode_mtp": [
-              51.4,
-              55.3
-            ],
             "gmlx_prefill_base": [
               808.8,
               965.4
-            ],
-            "llama_prefill_base": [
-              589.4,
-              773.2
             ]
           }
         },
@@ -1337,10 +805,7 @@
           "depth": 4300,
           "gmlx_decode_base": 42.9,
           "gmlx_decode_mtp": 67.1,
-          "llama_decode_base": 39.8,
-          "llama_decode_mtp": 57.5,
           "gmlx_prefill_base": 1208.0,
-          "llama_prefill_base": 856.8,
           "range": {
             "gmlx_decode_base": [
               42.8,
@@ -1350,21 +815,9 @@
               62.9,
               76.9
             ],
-            "llama_decode_base": [
-              39.2,
-              40.8
-            ],
-            "llama_decode_mtp": [
-              52.4,
-              65.4
-            ],
             "gmlx_prefill_base": [
               1185.8,
               1228.8
-            ],
-            "llama_prefill_base": [
-              772.5,
-              899.7
             ]
           }
         },
@@ -1372,10 +825,7 @@
           "depth": 17000,
           "gmlx_decode_base": 40.2,
           "gmlx_decode_mtp": 67.6,
-          "llama_decode_base": 35.7,
-          "llama_decode_mtp": 52.7,
           "gmlx_prefill_base": 1219.7,
-          "llama_prefill_base": 771.2,
           "range": {
             "gmlx_decode_base": [
               40.0,
@@ -1385,21 +835,9 @@
               63.8,
               77.0
             ],
-            "llama_decode_base": [
-              35.1,
-              36.7
-            ],
-            "llama_decode_mtp": [
-              46.9,
-              56.5
-            ],
             "gmlx_prefill_base": [
               1209.2,
               1239.5
-            ],
-            "llama_prefill_base": [
-              761.8,
-              811.0
             ]
           }
         },
@@ -1407,10 +845,7 @@
           "depth": 67000,
           "gmlx_decode_base": 34.4,
           "gmlx_decode_mtp": 50.1,
-          "llama_decode_base": 26.9,
-          "llama_decode_mtp": 27.5,
           "gmlx_prefill_base": 961.2,
-          "llama_prefill_base": 431.9,
           "range": {
             "gmlx_decode_base": [
               33.9,
@@ -1420,21 +855,9 @@
               47.1,
               66.6
             ],
-            "llama_decode_base": [
-              26.4,
-              27.1
-            ],
-            "llama_decode_mtp": [
-              23.7,
-              33.2
-            ],
             "gmlx_prefill_base": [
               944.2,
               976.6
-            ],
-            "llama_prefill_base": [
-              411.5,
-              438.0
             ]
           }
         },
@@ -1442,10 +865,7 @@
           "depth": 110000,
           "gmlx_decode_base": 30.1,
           "gmlx_decode_mtp": 46.2,
-          "llama_decode_base": 22.3,
-          "llama_decode_mtp": 21.5,
           "gmlx_prefill_base": 821.0,
-          "llama_prefill_base": 310.1,
           "range": {
             "gmlx_decode_base": [
               30.0,
@@ -1455,21 +875,9 @@
               38.6,
               53.1
             ],
-            "llama_decode_base": [
-              22.2,
-              22.5
-            ],
-            "llama_decode_mtp": [
-              17.9,
-              22.8
-            ],
             "gmlx_prefill_base": [
               806.1,
               827.9
-            ],
-            "llama_prefill_base": [
-              306.7,
-              326.3
             ]
           }
         }
@@ -1477,15 +885,13 @@
     },
     "gemma-4-e4b-q6k": {
       "label": "gemma-4-E4B-it Q6_K",
-      "comparison": "llama.cpp",
       "mtp": false,
       "mtp_kind": null,
       "gguf": "gemma-4-E4B-it-Q6_K.gguf",
       "source": null,
       "builds": {
         "gmlx": "0.1.0",
-        "mlx-kquant": "0.3.5",
-        "llama.cpp": "b9967"
+        "mlx-kquant": "0.3.5"
       },
       "measured": "2026-07-18",
       "rows": [
@@ -1493,28 +899,15 @@
           "depth": 512,
           "gmlx_decode_base": 91.9,
           "gmlx_decode_mtp": null,
-          "llama_decode_base": 92.6,
-          "llama_decode_mtp": null,
           "gmlx_prefill_base": 2317.7,
-          "llama_prefill_base": 2168.9,
           "range": {
             "gmlx_decode_base": [
               91.2,
               92.1
             ],
-            "gmlx_decode_mtp": null,
-            "llama_decode_base": [
-              92.3,
-              93.5
-            ],
-            "llama_decode_mtp": null,
             "gmlx_prefill_base": [
               2223.7,
               2456.6
-            ],
-            "llama_prefill_base": [
-              1974.8,
-              2547.6
             ]
           }
         },
@@ -1522,28 +915,15 @@
           "depth": 4300,
           "gmlx_decode_base": 91.3,
           "gmlx_decode_mtp": null,
-          "llama_decode_base": 89.9,
-          "llama_decode_mtp": null,
           "gmlx_prefill_base": 4564.5,
-          "llama_prefill_base": 2984.5,
           "range": {
             "gmlx_decode_base": [
               90.2,
               91.8
             ],
-            "gmlx_decode_mtp": null,
-            "llama_decode_base": [
-              85.9,
-              90.8
-            ],
-            "llama_decode_mtp": null,
             "gmlx_prefill_base": [
               4367.5,
               4613.2
-            ],
-            "llama_prefill_base": [
-              2769.6,
-              3247.5
             ]
           }
         },
@@ -1551,28 +931,15 @@
           "depth": 17000,
           "gmlx_decode_base": 84.1,
           "gmlx_decode_mtp": null,
-          "llama_decode_base": 75.5,
-          "llama_decode_mtp": null,
           "gmlx_prefill_base": 4810.2,
-          "llama_prefill_base": 2221.4,
           "range": {
             "gmlx_decode_base": [
               82.9,
               85.0
             ],
-            "gmlx_decode_mtp": null,
-            "llama_decode_base": [
-              74.3,
-              81.1
-            ],
-            "llama_decode_mtp": null,
             "gmlx_prefill_base": [
               4662.7,
               4954.0
-            ],
-            "llama_prefill_base": [
-              2200.4,
-              2314.9
             ]
           }
         },
@@ -1580,28 +947,15 @@
           "depth": 67000,
           "gmlx_decode_base": 62.8,
           "gmlx_decode_mtp": null,
-          "llama_decode_base": 57.1,
-          "llama_decode_mtp": null,
           "gmlx_prefill_base": 4095.1,
-          "llama_prefill_base": 1119.9,
           "range": {
             "gmlx_decode_base": [
               61.1,
               63.5
             ],
-            "gmlx_decode_mtp": null,
-            "llama_decode_base": [
-              54.2,
-              60.9
-            ],
-            "llama_decode_mtp": null,
             "gmlx_prefill_base": [
               4031.9,
               4239.9
-            ],
-            "llama_prefill_base": [
-              1084.2,
-              1159.4
             ]
           }
         },
@@ -1609,28 +963,15 @@
           "depth": 110000,
           "gmlx_decode_base": 51.9,
           "gmlx_decode_mtp": null,
-          "llama_decode_base": 45.7,
-          "llama_decode_mtp": null,
           "gmlx_prefill_base": 3326.1,
-          "llama_prefill_base": 754.2,
           "range": {
             "gmlx_decode_base": [
               51.2,
               52.2
             ],
-            "gmlx_decode_mtp": null,
-            "llama_decode_base": [
-              45.2,
-              46.0
-            ],
-            "llama_decode_mtp": null,
             "gmlx_prefill_base": [
               3266.9,
               3420.2
-            ],
-            "llama_prefill_base": [
-              717.8,
-              783.8
             ]
           }
         }
@@ -1638,15 +979,13 @@
     },
     "gemma-4-e2b-q6kxl": {
       "label": "gemma-4-E2B-it UD-Q6_K_XL",
-      "comparison": "llama.cpp",
       "mtp": false,
       "mtp_kind": null,
       "gguf": "gemma-4-E2B-it-UD-Q6_K_XL.gguf",
       "source": null,
       "builds": {
         "gmlx": "0.1.0",
-        "mlx-kquant": "0.3.5",
-        "llama.cpp": "b9967"
+        "mlx-kquant": "0.3.5"
       },
       "measured": "2026-07-18",
       "rows": [
@@ -1654,28 +993,15 @@
           "depth": 512,
           "gmlx_decode_base": 155.3,
           "gmlx_decode_mtp": null,
-          "llama_decode_base": 145.1,
-          "llama_decode_mtp": null,
           "gmlx_prefill_base": 5217.0,
-          "llama_prefill_base": 3273.8,
           "range": {
             "gmlx_decode_base": [
               155.0,
               156.0
             ],
-            "gmlx_decode_mtp": null,
-            "llama_decode_base": [
-              143.7,
-              146.0
-            ],
-            "llama_decode_mtp": null,
             "gmlx_prefill_base": [
               5037.3,
               5527.0
-            ],
-            "llama_prefill_base": [
-              3080.6,
-              3759.2
             ]
           }
         },
@@ -1683,28 +1009,15 @@
           "depth": 4300,
           "gmlx_decode_base": 153.9,
           "gmlx_decode_mtp": null,
-          "llama_decode_base": 140.1,
-          "llama_decode_mtp": null,
           "gmlx_prefill_base": 16620.1,
-          "llama_prefill_base": 5212.7,
           "range": {
             "gmlx_decode_base": [
               153.7,
               163.0
             ],
-            "gmlx_decode_mtp": null,
-            "llama_decode_base": [
-              138.9,
-              141.5
-            ],
-            "llama_decode_mtp": null,
             "gmlx_prefill_base": [
               16156.5,
               17589.0
-            ],
-            "llama_prefill_base": [
-              5061.9,
-              5636.2
             ]
           }
         },
@@ -1712,28 +1025,15 @@
           "depth": 17000,
           "gmlx_decode_base": 140.4,
           "gmlx_decode_mtp": null,
-          "llama_decode_base": 123.4,
-          "llama_decode_mtp": null,
           "gmlx_prefill_base": 16188.3,
-          "llama_prefill_base": 3469.4,
           "range": {
             "gmlx_decode_base": [
               139.6,
               141.8
             ],
-            "gmlx_decode_mtp": null,
-            "llama_decode_base": [
-              120.5,
-              124.1
-            ],
-            "llama_decode_mtp": null,
             "gmlx_prefill_base": [
               15211.5,
               19019.1
-            ],
-            "llama_prefill_base": [
-              3412.9,
-              3619.4
             ]
           }
         },
@@ -1741,28 +1041,15 @@
           "depth": 67000,
           "gmlx_decode_base": 107.2,
           "gmlx_decode_mtp": null,
-          "llama_decode_base": 84.6,
-          "llama_decode_mtp": null,
           "gmlx_prefill_base": 10403.4,
-          "llama_prefill_base": 1460.4,
           "range": {
             "gmlx_decode_base": [
               106.6,
               107.7
             ],
-            "gmlx_decode_mtp": null,
-            "llama_decode_base": [
-              83.4,
-              85.0
-            ],
-            "llama_decode_mtp": null,
             "gmlx_prefill_base": [
               9910.2,
               11056.5
-            ],
-            "llama_prefill_base": [
-              1417.8,
-              1464.6
             ]
           }
         },
@@ -1770,28 +1057,15 @@
           "depth": 110000,
           "gmlx_decode_base": 88.6,
           "gmlx_decode_mtp": null,
-          "llama_decode_base": 65.0,
-          "llama_decode_mtp": null,
           "gmlx_prefill_base": 7706.8,
-          "llama_prefill_base": 975.4,
           "range": {
             "gmlx_decode_base": [
               84.6,
               90.2
             ],
-            "gmlx_decode_mtp": null,
-            "llama_decode_base": [
-              64.3,
-              65.5
-            ],
-            "llama_decode_mtp": null,
             "gmlx_prefill_base": [
               7288.2,
               8190.8
-            ],
-            "llama_prefill_base": [
-              966.9,
-              983.2
             ]
           }
         }
@@ -1799,15 +1073,13 @@
     },
     "gpt-oss-120b-heretic-mxfp4": {
       "label": "gpt-oss-120b MXFP4",
-      "comparison": "llama.cpp",
       "mtp": false,
       "mtp_kind": null,
       "gguf": "gpt-oss-120b-heretic-v2-MXFP4.gguf",
       "source": "https://huggingface.co/llmfan46/gpt-oss-120b-heretic-v2-GGUF",
       "builds": {
         "gmlx": "0.1.0",
-        "mlx-kquant": "0.3.5",
-        "llama.cpp": "b9967"
+        "mlx-kquant": "0.3.5"
       },
       "measured": "2026-07-18",
       "rows": [
@@ -1815,28 +1087,15 @@
           "depth": 512,
           "gmlx_decode_base": 89.9,
           "gmlx_decode_mtp": null,
-          "llama_decode_base": 83.7,
-          "llama_decode_mtp": null,
           "gmlx_prefill_base": 875.5,
-          "llama_prefill_base": 601.1,
           "range": {
             "gmlx_decode_base": [
               87.6,
               91.2
             ],
-            "gmlx_decode_mtp": null,
-            "llama_decode_base": [
-              83.7,
-              84.1
-            ],
-            "llama_decode_mtp": null,
             "gmlx_prefill_base": [
               764.8,
               1078.1
-            ],
-            "llama_prefill_base": [
-              581.9,
-              622.7
             ]
           }
         },
@@ -1844,28 +1103,15 @@
           "depth": 4300,
           "gmlx_decode_base": 88.5,
           "gmlx_decode_mtp": null,
-          "llama_decode_base": 66.3,
-          "llama_decode_mtp": null,
           "gmlx_prefill_base": 1502.4,
-          "llama_prefill_base": 827.5,
           "range": {
             "gmlx_decode_base": [
               86.8,
               91.6
             ],
-            "gmlx_decode_mtp": null,
-            "llama_decode_base": [
-              65.6,
-              69.6
-            ],
-            "llama_decode_mtp": null,
             "gmlx_prefill_base": [
               1423.3,
               1558.5
-            ],
-            "llama_prefill_base": [
-              780.3,
-              870.2
             ]
           }
         },
@@ -1873,28 +1119,15 @@
           "depth": 17000,
           "gmlx_decode_base": 77.9,
           "gmlx_decode_mtp": null,
-          "llama_decode_base": 59.2,
-          "llama_decode_mtp": null,
           "gmlx_prefill_base": 1658.1,
-          "llama_prefill_base": 709.5,
           "range": {
             "gmlx_decode_base": [
               76.7,
               78.5
             ],
-            "gmlx_decode_mtp": null,
-            "llama_decode_base": [
-              58.5,
-              59.7
-            ],
-            "llama_decode_mtp": null,
             "gmlx_prefill_base": [
               1579.1,
               1676.7
-            ],
-            "llama_prefill_base": [
-              683.0,
-              737.3
             ]
           }
         },
@@ -1902,28 +1135,15 @@
           "depth": 67000,
           "gmlx_decode_base": 57.0,
           "gmlx_decode_mtp": null,
-          "llama_decode_base": 40.9,
-          "llama_decode_mtp": null,
           "gmlx_prefill_base": 1374.5,
-          "llama_prefill_base": 391.8,
           "range": {
             "gmlx_decode_base": [
               54.0,
               65.9
             ],
-            "gmlx_decode_mtp": null,
-            "llama_decode_base": [
-              39.6,
-              41.4
-            ],
-            "llama_decode_mtp": null,
             "gmlx_prefill_base": [
               1340.1,
               1386.8
-            ],
-            "llama_prefill_base": [
-              386.9,
-              395.4
             ]
           }
         },
@@ -1931,28 +1151,15 @@
           "depth": 90000,
           "gmlx_decode_base": 49.8,
           "gmlx_decode_mtp": null,
-          "llama_decode_base": 35.9,
-          "llama_decode_mtp": null,
           "gmlx_prefill_base": 1229.0,
-          "llama_prefill_base": 315.2,
           "range": {
             "gmlx_decode_base": [
               48.7,
               51.3
             ],
-            "gmlx_decode_mtp": null,
-            "llama_decode_base": [
-              35.9,
-              35.9
-            ],
-            "llama_decode_mtp": null,
             "gmlx_prefill_base": [
               1219.9,
               1241.3
-            ],
-            "llama_prefill_base": [
-              308.4,
-              321.2
             ]
           }
         }
@@ -1960,15 +1167,13 @@
     },
     "gpt-oss-20b-mxfp4": {
       "label": "gpt-oss-20b MXFP4",
-      "comparison": "llama.cpp",
       "mtp": false,
       "mtp_kind": null,
       "gguf": "gpt-oss-20b-mxfp4.gguf",
       "source": null,
       "builds": {
         "gmlx": "0.1.0",
-        "mlx-kquant": "0.3.5",
-        "llama.cpp": "b9967"
+        "mlx-kquant": "0.3.5"
       },
       "measured": "2026-07-18",
       "rows": [
@@ -1976,28 +1181,15 @@
           "depth": 512,
           "gmlx_decode_base": 128.4,
           "gmlx_decode_mtp": null,
-          "llama_decode_base": 122.0,
-          "llama_decode_mtp": null,
           "gmlx_prefill_base": 2307.5,
-          "llama_prefill_base": 1235.5,
           "range": {
             "gmlx_decode_base": [
               126.5,
               130.5
             ],
-            "gmlx_decode_mtp": null,
-            "llama_decode_base": [
-              116.0,
-              122.0
-            ],
-            "llama_decode_mtp": null,
             "gmlx_prefill_base": [
               2149.1,
               2689.5
-            ],
-            "llama_prefill_base": [
-              1055.5,
-              1666.8
             ]
           }
         },
@@ -2005,28 +1197,15 @@
           "depth": 4300,
           "gmlx_decode_base": 133.4,
           "gmlx_decode_mtp": null,
-          "llama_decode_base": 119.1,
-          "llama_decode_mtp": null,
           "gmlx_prefill_base": 3441.8,
-          "llama_prefill_base": 1937.4,
           "range": {
             "gmlx_decode_base": [
               131.3,
               135.1
             ],
-            "gmlx_decode_mtp": null,
-            "llama_decode_base": [
-              112.9,
-              121.6
-            ],
-            "llama_decode_mtp": null,
             "gmlx_prefill_base": [
               3269.6,
               3525.8
-            ],
-            "llama_prefill_base": [
-              1717.7,
-              1973.9
             ]
           }
         },
@@ -2034,28 +1213,15 @@
           "depth": 17000,
           "gmlx_decode_base": 121.7,
           "gmlx_decode_mtp": null,
-          "llama_decode_base": 107.0,
-          "llama_decode_mtp": null,
           "gmlx_prefill_base": 3520.6,
-          "llama_prefill_base": 1529.7,
           "range": {
             "gmlx_decode_base": [
               119.7,
               122.6
             ],
-            "gmlx_decode_mtp": null,
-            "llama_decode_base": [
-              104.0,
-              107.8
-            ],
-            "llama_decode_mtp": null,
             "gmlx_prefill_base": [
               3354.2,
               3607.7
-            ],
-            "llama_prefill_base": [
-              1507.3,
-              1553.0
             ]
           }
         },
@@ -2063,28 +1229,15 @@
           "depth": 67000,
           "gmlx_decode_base": 88.2,
           "gmlx_decode_mtp": null,
-          "llama_decode_base": 65.8,
-          "llama_decode_mtp": null,
           "gmlx_prefill_base": 2636.2,
-          "llama_prefill_base": 662.8,
           "range": {
             "gmlx_decode_base": [
               84.2,
               92.7
             ],
-            "gmlx_decode_mtp": null,
-            "llama_decode_base": [
-              64.6,
-              68.6
-            ],
-            "llama_decode_mtp": null,
             "gmlx_prefill_base": [
               2453.0,
               2655.5
-            ],
-            "llama_prefill_base": [
-              653.4,
-              703.2
             ]
           }
         },
@@ -2092,28 +1245,15 @@
           "depth": 90000,
           "gmlx_decode_base": 77.5,
           "gmlx_decode_mtp": null,
-          "llama_decode_base": 56.4,
-          "llama_decode_mtp": null,
           "gmlx_prefill_base": 2285.5,
-          "llama_prefill_base": 520.9,
           "range": {
             "gmlx_decode_base": [
               74.8,
               82.8
             ],
-            "gmlx_decode_mtp": null,
-            "llama_decode_base": [
-              55.7,
-              57.9
-            ],
-            "llama_decode_mtp": null,
             "gmlx_prefill_base": [
               2258.9,
               2333.2
-            ],
-            "llama_prefill_base": [
-              517.3,
-              547.0
             ]
           }
         }
@@ -2121,15 +1261,13 @@
     },
     "dolphin3-llama3.1-8b-q6k": {
       "label": "Dolphin3.0-Llama3.1-8B Q6_K",
-      "comparison": "llama.cpp",
       "mtp": false,
       "mtp_kind": null,
       "gguf": "Dolphin3.0-Llama3.1-8B-abliterated.Q6_K.gguf",
       "source": "https://huggingface.co/RavichandranJ/Dolphin3-Cyber-8B-GGUF",
       "builds": {
         "gmlx": "0.1.0",
-        "mlx-kquant": "0.3.5",
-        "llama.cpp": "b9967"
+        "mlx-kquant": "0.3.5"
       },
       "measured": "2026-07-18",
       "rows": [
@@ -2137,28 +1275,15 @@
           "depth": 512,
           "gmlx_decode_base": 80.2,
           "gmlx_decode_mtp": null,
-          "llama_decode_base": 76.7,
-          "llama_decode_mtp": null,
           "gmlx_prefill_base": 2384.4,
-          "llama_prefill_base": 2290.8,
           "range": {
             "gmlx_decode_base": [
               78.9,
               82.1
             ],
-            "gmlx_decode_mtp": null,
-            "llama_decode_base": [
-              75.3,
-              78.7
-            ],
-            "llama_decode_mtp": null,
             "gmlx_prefill_base": [
               2279.7,
               2462.6
-            ],
-            "llama_prefill_base": [
-              2206.5,
-              2481.0
             ]
           }
         },
@@ -2166,28 +1291,15 @@
           "depth": 4300,
           "gmlx_decode_base": 71.3,
           "gmlx_decode_mtp": null,
-          "llama_decode_base": 67.9,
-          "llama_decode_mtp": null,
           "gmlx_prefill_base": 2120.1,
-          "llama_prefill_base": 1669.2,
           "range": {
             "gmlx_decode_base": [
               70.5,
               71.8
             ],
-            "gmlx_decode_mtp": null,
-            "llama_decode_base": [
-              65.3,
-              70.2
-            ],
-            "llama_decode_mtp": null,
             "gmlx_prefill_base": [
               1940.1,
               2236.3
-            ],
-            "llama_prefill_base": [
-              1566.4,
-              1810.8
             ]
           }
         },
@@ -2195,28 +1307,15 @@
           "depth": 17000,
           "gmlx_decode_base": 53.4,
           "gmlx_decode_mtp": null,
-          "llama_decode_base": 50.1,
-          "llama_decode_mtp": null,
           "gmlx_prefill_base": 1846.2,
-          "llama_prefill_base": 980.1,
           "range": {
             "gmlx_decode_base": [
               52.7,
               54.6
             ],
-            "gmlx_decode_mtp": null,
-            "llama_decode_base": [
-              48.9,
-              50.4
-            ],
-            "llama_decode_mtp": null,
             "gmlx_prefill_base": [
               1752.2,
               1902.3
-            ],
-            "llama_prefill_base": [
-              943.4,
-              1006.4
             ]
           }
         },
@@ -2224,28 +1323,15 @@
           "depth": 67000,
           "gmlx_decode_base": 28.7,
           "gmlx_decode_mtp": null,
-          "llama_decode_base": 26.6,
-          "llama_decode_mtp": null,
           "gmlx_prefill_base": 1065.5,
-          "llama_prefill_base": 326.4,
           "range": {
             "gmlx_decode_base": [
               26.7,
               29.1
             ],
-            "gmlx_decode_mtp": null,
-            "llama_decode_base": [
-              23.3,
-              27.4
-            ],
-            "llama_decode_mtp": null,
             "gmlx_prefill_base": [
               1009.8,
               1087.3
-            ],
-            "llama_prefill_base": [
-              308.1,
-              345.4
             ]
           }
         },
@@ -2253,28 +1339,15 @@
           "depth": 110000,
           "gmlx_decode_base": 20.7,
           "gmlx_decode_mtp": null,
-          "llama_decode_base": 17.4,
-          "llama_decode_mtp": null,
           "gmlx_prefill_base": 765.6,
-          "llama_prefill_base": 205.9,
           "range": {
             "gmlx_decode_base": [
               19.4,
               21.9
             ],
-            "gmlx_decode_mtp": null,
-            "llama_decode_base": [
-              16.6,
-              17.6
-            ],
-            "llama_decode_mtp": null,
             "gmlx_prefill_base": [
               742.2,
               776.3
-            ],
-            "llama_prefill_base": [
-              200.7,
-              208.8
             ]
           }
         }
@@ -2282,15 +1355,13 @@
     },
     "deepseek-v4-flash-unsloth-udiq3xxs": {
       "label": "DeepSeek-V4-Flash UD-IQ3_XXS",
-      "comparison": "llama.cpp",
       "mtp": false,
       "mtp_kind": null,
       "gguf": "DeepSeek-V4-Flash-UD-IQ3_XXS-00001-of-00004.gguf",
       "source": "https://huggingface.co/unsloth/DeepSeek-V4-Flash-GGUF",
       "builds": {
         "gmlx": "0.1.0",
-        "mlx-kquant": "0.3.5",
-        "llama.cpp": "b9967"
+        "mlx-kquant": "0.3.5"
       },
       "measured": "2026-07-13",
       "rows": [
@@ -2298,28 +1369,15 @@
           "depth": 512,
           "gmlx_decode_base": 34.9,
           "gmlx_decode_mtp": null,
-          "llama_decode_base": 12.9,
-          "llama_decode_mtp": null,
           "gmlx_prefill_base": 377.9,
-          "llama_prefill_base": 312.5,
           "range": {
             "gmlx_decode_base": [
               34.1,
               35.0
             ],
-            "gmlx_decode_mtp": null,
-            "llama_decode_base": [
-              12.7,
-              13.1
-            ],
-            "llama_decode_mtp": null,
             "gmlx_prefill_base": [
               334.7,
               438.4
-            ],
-            "llama_prefill_base": [
-              280.6,
-              336.8
             ]
           }
         },
@@ -2327,28 +1385,15 @@
           "depth": 4300,
           "gmlx_decode_base": 32.5,
           "gmlx_decode_mtp": null,
-          "llama_decode_base": 12.5,
-          "llama_decode_mtp": null,
           "gmlx_prefill_base": 572.3,
-          "llama_prefill_base": 356.7,
           "range": {
             "gmlx_decode_base": [
               32.3,
               32.7
             ],
-            "gmlx_decode_mtp": null,
-            "llama_decode_base": [
-              12.4,
-              12.7
-            ],
-            "llama_decode_mtp": null,
             "gmlx_prefill_base": [
               567.3,
               582.8
-            ],
-            "llama_prefill_base": [
-              342.2,
-              370.7
             ]
           }
         },
@@ -2356,28 +1401,15 @@
           "depth": 17000,
           "gmlx_decode_base": 31.0,
           "gmlx_decode_mtp": null,
-          "llama_decode_base": 12.4,
-          "llama_decode_mtp": null,
           "gmlx_prefill_base": 614.1,
-          "llama_prefill_base": 265.7,
           "range": {
             "gmlx_decode_base": [
               30.6,
               31.8
             ],
-            "gmlx_decode_mtp": null,
-            "llama_decode_base": [
-              12.0,
-              12.5
-            ],
-            "llama_decode_mtp": null,
             "gmlx_prefill_base": [
               610.0,
               619.6
-            ],
-            "llama_prefill_base": [
-              248.9,
-              279.8
             ]
           }
         },
@@ -2385,28 +1417,15 @@
           "depth": 67000,
           "gmlx_decode_base": 30.1,
           "gmlx_decode_mtp": null,
-          "llama_decode_base": 10.9,
-          "llama_decode_mtp": null,
           "gmlx_prefill_base": 597.4,
-          "llama_prefill_base": 152.1,
           "range": {
             "gmlx_decode_base": [
               29.1,
               30.5
             ],
-            "gmlx_decode_mtp": null,
-            "llama_decode_base": [
-              10.6,
-              10.9
-            ],
-            "llama_decode_mtp": null,
             "gmlx_prefill_base": [
               591.0,
               610.5
-            ],
-            "llama_prefill_base": [
-              142.2,
-              157.1
             ]
           }
         },
@@ -2414,28 +1433,15 @@
           "depth": 110000,
           "gmlx_decode_base": 28.3,
           "gmlx_decode_mtp": null,
-          "llama_decode_base": 9.9,
-          "llama_decode_mtp": null,
           "gmlx_prefill_base": 543.8,
-          "llama_prefill_base": 116.5,
           "range": {
             "gmlx_decode_base": [
               28.0,
               28.9
             ],
-            "gmlx_decode_mtp": null,
-            "llama_decode_base": [
-              9.7,
-              9.9
-            ],
-            "llama_decode_mtp": null,
             "gmlx_prefill_base": [
               492.2,
               569.6
-            ],
-            "llama_prefill_base": [
-              112.0,
-              118.7
             ]
           }
         },
@@ -2443,61 +1449,45 @@
           "depth": 200000,
           "gmlx_decode_base": 24.9,
           "gmlx_decode_mtp": null,
-          "llama_decode_base": null,
-          "llama_decode_mtp": null,
           "gmlx_prefill_base": 484.3,
-          "llama_prefill_base": null,
           "range": {
             "gmlx_decode_base": [
               24.8,
               25.1
             ],
-            "gmlx_decode_mtp": null,
-            "llama_decode_base": null,
-            "llama_decode_mtp": null,
             "gmlx_prefill_base": [
               450.0,
               493.2
-            ],
-            "llama_prefill_base": null
+            ]
           }
         },
         {
           "depth": 384000,
           "gmlx_decode_base": 22.3,
           "gmlx_decode_mtp": null,
-          "llama_decode_base": null,
-          "llama_decode_mtp": null,
           "gmlx_prefill_base": 411.1,
-          "llama_prefill_base": null,
           "range": {
             "gmlx_decode_base": [
               20.7,
               22.9
             ],
-            "gmlx_decode_mtp": null,
-            "llama_decode_base": null,
-            "llama_decode_mtp": null,
             "gmlx_prefill_base": [
               397.2,
               431.8
-            ],
-            "llama_prefill_base": null
+            ]
           }
         }
       ]
     },
     "deepseek-v4-flash-antirez-iq2xxs": {
       "label": "DeepSeek-V4-Flash IQ2_XXS",
-      "comparison": "ds4-server",
       "mtp": false,
       "mtp_kind": null,
       "gguf": "DeepSeek-V4-Flash-IQ2XXS-w2Q2K-AProjQ8-SExpQ8-OutQ8-chat-v2-imatrix-0731.gguf",
       "source": "https://huggingface.co/antirez/deepseek-v4-gguf",
       "builds": {
         "gmlx": "0.2.2",
-        "mlx-kquant": "0.3.11",
-        "ds4-server": "b030961"
+        "mlx-kquant": "0.3.11"
       },
       "measured": "2026-08-09",
       "rows": [
@@ -2505,28 +1495,15 @@
           "depth": 512,
           "gmlx_decode_base": 42.6,
           "gmlx_decode_mtp": null,
-          "ds4_decode_base": 40.5,
-          "ds4_decode_mtp": null,
           "gmlx_prefill_base": 541.6,
-          "ds4_prefill_base": 489.7,
           "range": {
             "gmlx_decode_base": [
               42.3,
               43.1
             ],
-            "gmlx_decode_mtp": null,
-            "ds4_decode_base": [
-              39.6,
-              40.7
-            ],
-            "ds4_decode_mtp": null,
             "gmlx_prefill_base": [
               541.5,
               548.3
-            ],
-            "ds4_prefill_base": [
-              482.0,
-              492.1
             ]
           }
         },
@@ -2534,28 +1511,15 @@
           "depth": 4300,
           "gmlx_decode_base": 38.8,
           "gmlx_decode_mtp": null,
-          "ds4_decode_base": 33.4,
-          "ds4_decode_mtp": null,
           "gmlx_prefill_base": 783.5,
-          "ds4_prefill_base": 609.5,
           "range": {
             "gmlx_decode_base": [
               37.9,
               39.7
             ],
-            "gmlx_decode_mtp": null,
-            "ds4_decode_base": [
-              33.4,
-              34.6
-            ],
-            "ds4_decode_mtp": null,
             "gmlx_prefill_base": [
               733.9,
               803.4
-            ],
-            "ds4_prefill_base": [
-              572.3,
-              612.9
             ]
           }
         },
@@ -2563,28 +1527,15 @@
           "depth": 17000,
           "gmlx_decode_base": 36.9,
           "gmlx_decode_mtp": null,
-          "ds4_decode_base": 31.4,
-          "ds4_decode_mtp": null,
           "gmlx_prefill_base": 774.3,
-          "ds4_prefill_base": 567.9,
           "range": {
             "gmlx_decode_base": [
               34.8,
               37.4
             ],
-            "gmlx_decode_mtp": null,
-            "ds4_decode_base": [
-              30.8,
-              31.8
-            ],
-            "ds4_decode_mtp": null,
             "gmlx_prefill_base": [
               726.3,
               789.7
-            ],
-            "ds4_prefill_base": [
-              524.6,
-              568.4
             ]
           }
         },
@@ -2592,28 +1543,15 @@
           "depth": 50000,
           "gmlx_decode_base": 34.7,
           "gmlx_decode_mtp": null,
-          "ds4_decode_base": 28.5,
-          "ds4_decode_mtp": null,
           "gmlx_prefill_base": 765.7,
-          "ds4_prefill_base": 525.7,
           "range": {
             "gmlx_decode_base": [
               34.6,
               35.2
             ],
-            "gmlx_decode_mtp": null,
-            "ds4_decode_base": [
-              27.8,
-              28.5
-            ],
-            "ds4_decode_mtp": null,
             "gmlx_prefill_base": [
               756.4,
               767.4
-            ],
-            "ds4_prefill_base": [
-              520.6,
-              525.9
             ]
           }
         },
@@ -2621,28 +1559,15 @@
           "depth": 67000,
           "gmlx_decode_base": 33.8,
           "gmlx_decode_mtp": null,
-          "ds4_decode_base": 27.3,
-          "ds4_decode_mtp": null,
           "gmlx_prefill_base": 718.2,
-          "ds4_prefill_base": 490.6,
           "range": {
             "gmlx_decode_base": [
               32.2,
               34.3
             ],
-            "gmlx_decode_mtp": null,
-            "ds4_decode_base": [
-              27.2,
-              28.1
-            ],
-            "ds4_decode_mtp": null,
             "gmlx_prefill_base": [
               651.3,
               725.6
-            ],
-            "ds4_prefill_base": [
-              450.2,
-              492.4
             ]
           }
         },
@@ -2650,28 +1575,15 @@
           "depth": 110000,
           "gmlx_decode_base": 32.2,
           "gmlx_decode_mtp": null,
-          "ds4_decode_base": 25.1,
-          "ds4_decode_mtp": null,
           "gmlx_prefill_base": 672.0,
-          "ds4_prefill_base": 432.4,
           "range": {
             "gmlx_decode_base": [
               31.8,
               32.9
             ],
-            "gmlx_decode_mtp": null,
-            "ds4_decode_base": [
-              24.1,
-              25.7
-            ],
-            "ds4_decode_mtp": null,
             "gmlx_prefill_base": [
               629.1,
               680.0
-            ],
-            "ds4_prefill_base": [
-              411.8,
-              443.4
             ]
           }
         },
@@ -2679,28 +1591,15 @@
           "depth": 200000,
           "gmlx_decode_base": 30.1,
           "gmlx_decode_mtp": null,
-          "ds4_decode_base": 21.9,
-          "ds4_decode_mtp": null,
           "gmlx_prefill_base": 602.9,
-          "ds4_prefill_base": 357.1,
           "range": {
             "gmlx_decode_base": [
               29.5,
               30.2
             ],
-            "gmlx_decode_mtp": null,
-            "ds4_decode_base": [
-              21.3,
-              21.9
-            ],
-            "ds4_decode_mtp": null,
             "gmlx_prefill_base": [
               583.8,
               619.1
-            ],
-            "ds4_prefill_base": [
-              347.8,
-              365.8
             ]
           }
         },
@@ -2708,28 +1607,15 @@
           "depth": 300000,
           "gmlx_decode_base": 27.6,
           "gmlx_decode_mtp": null,
-          "ds4_decode_base": 18.0,
-          "ds4_decode_mtp": null,
           "gmlx_prefill_base": 542.4,
-          "ds4_prefill_base": 315.8,
           "range": {
             "gmlx_decode_base": [
               27.5,
               27.7
             ],
-            "gmlx_decode_mtp": null,
-            "ds4_decode_base": [
-              18.0,
-              18.5
-            ],
-            "ds4_decode_mtp": null,
             "gmlx_prefill_base": [
               540.8,
               542.8
-            ],
-            "ds4_prefill_base": [
-              312.4,
-              321.2
             ]
           }
         },
@@ -2737,28 +1623,15 @@
           "depth": 384000,
           "gmlx_decode_base": 24.9,
           "gmlx_decode_mtp": null,
-          "ds4_decode_base": 16.2,
-          "ds4_decode_mtp": null,
           "gmlx_prefill_base": 495.4,
-          "ds4_prefill_base": 275.9,
           "range": {
             "gmlx_decode_base": [
               24.8,
               25.0
             ],
-            "gmlx_decode_mtp": null,
-            "ds4_decode_base": [
-              16.2,
-              16.2
-            ],
-            "ds4_decode_mtp": null,
             "gmlx_prefill_base": [
               493.8,
               496.9
-            ],
-            "ds4_prefill_base": [
-              275.8,
-              276.1
             ]
           }
         },
@@ -2766,28 +1639,15 @@
           "depth": 500000,
           "gmlx_decode_base": 22.6,
           "gmlx_decode_mtp": null,
-          "ds4_decode_base": 14.2,
-          "ds4_decode_mtp": null,
           "gmlx_prefill_base": 440.7,
-          "ds4_prefill_base": 236.9,
           "range": {
             "gmlx_decode_base": [
               22.6,
               22.7
             ],
-            "gmlx_decode_mtp": null,
-            "ds4_decode_base": [
-              14.2,
-              14.2
-            ],
-            "ds4_decode_mtp": null,
             "gmlx_prefill_base": [
               438.9,
               442.5
-            ],
-            "ds4_prefill_base": [
-              236.5,
-              237.3
             ]
           }
         }
@@ -2795,15 +1655,13 @@
     },
     "deepseek-v4.1-flash-antirez-q2": {
       "label": "DeepSeek-V4.1-Flash Q2",
-      "comparison": "ds4-server",
       "mtp": false,
       "mtp_kind": null,
       "gguf": "DeepSeek-V4.1-Flash-Q2.gguf",
       "source": "https://huggingface.co/antirez/deepseek-v4.1-flash-gguf",
       "builds": {
         "gmlx": "0.4.13+ds41",
-        "mlx-kquant": "0.4.11",
-        "ds4-server": "8db1d1d"
+        "mlx-kquant": "0.4.11"
       },
       "measured": "2026-09-18",
       "rows": [
@@ -2811,28 +1669,15 @@
           "depth": 512,
           "gmlx_decode_base": 20.8,
           "gmlx_decode_mtp": null,
-          "ds4_decode_base": 15.5,
-          "ds4_decode_mtp": null,
           "gmlx_prefill_base": 53.3,
-          "ds4_prefill_base": 34.8,
           "range": {
             "gmlx_decode_base": [
               18.3,
               20.9
             ],
-            "gmlx_decode_mtp": null,
-            "ds4_decode_base": [
-              15.0,
-              16.1
-            ],
-            "ds4_decode_mtp": null,
             "gmlx_prefill_base": [
               47.1,
               84.6
-            ],
-            "ds4_prefill_base": [
-              30.4,
-              59.2
             ]
           }
         },
@@ -2840,28 +1685,15 @@
           "depth": 4300,
           "gmlx_decode_base": 18.1,
           "gmlx_decode_mtp": null,
-          "ds4_decode_base": 15.1,
-          "ds4_decode_mtp": null,
           "gmlx_prefill_base": 332.6,
-          "ds4_prefill_base": 113.9,
           "range": {
             "gmlx_decode_base": [
               17.6,
               19.0
             ],
-            "gmlx_decode_mtp": null,
-            "ds4_decode_base": [
-              14.2,
-              16.1
-            ],
-            "ds4_decode_mtp": null,
             "gmlx_prefill_base": [
               322.8,
               354.5
-            ],
-            "ds4_prefill_base": [
-              76.0,
-              118.8
             ]
           }
         },
@@ -2869,28 +1701,15 @@
           "depth": 17000,
           "gmlx_decode_base": 18.6,
           "gmlx_decode_mtp": null,
-          "ds4_decode_base": 14.5,
-          "ds4_decode_mtp": null,
           "gmlx_prefill_base": 611.4,
-          "ds4_prefill_base": 189.9,
           "range": {
             "gmlx_decode_base": [
               18.2,
               20.6
             ],
-            "gmlx_decode_mtp": null,
-            "ds4_decode_base": [
-              14.0,
-              16.1
-            ],
-            "ds4_decode_mtp": null,
             "gmlx_prefill_base": [
               485.1,
               620.6
-            ],
-            "ds4_prefill_base": [
-              176.5,
-              335.0
             ]
           }
         },
@@ -2898,28 +1717,15 @@
           "depth": 50000,
           "gmlx_decode_base": 18.7,
           "gmlx_decode_mtp": null,
-          "ds4_decode_base": 14.7,
-          "ds4_decode_mtp": null,
           "gmlx_prefill_base": 668.8,
-          "ds4_prefill_base": 507.5,
           "range": {
             "gmlx_decode_base": [
               17.0,
               20.5
             ],
-            "gmlx_decode_mtp": null,
-            "ds4_decode_base": [
-              13.3,
-              15.8
-            ],
-            "ds4_decode_mtp": null,
             "gmlx_prefill_base": [
               662.9,
               685.0
-            ],
-            "ds4_prefill_base": [
-              489.5,
-              519.0
             ]
           }
         },
@@ -2927,28 +1733,15 @@
           "depth": 67000,
           "gmlx_decode_base": 19.2,
           "gmlx_decode_mtp": null,
-          "ds4_decode_base": 14.9,
-          "ds4_decode_mtp": null,
           "gmlx_prefill_base": 719.7,
-          "ds4_prefill_base": 511.0,
           "range": {
             "gmlx_decode_base": [
               17.1,
               21.0
             ],
-            "gmlx_decode_mtp": null,
-            "ds4_decode_base": [
-              14.5,
-              15.6
-            ],
-            "ds4_decode_mtp": null,
             "gmlx_prefill_base": [
               716.4,
               727.8
-            ],
-            "ds4_prefill_base": [
-              483.0,
-              548.0
             ]
           }
         },
@@ -2956,28 +1749,15 @@
           "depth": 110000,
           "gmlx_decode_base": 19.6,
           "gmlx_decode_mtp": null,
-          "ds4_decode_base": 14.8,
-          "ds4_decode_mtp": null,
           "gmlx_prefill_base": 798.5,
-          "ds4_prefill_base": 626.8,
           "range": {
             "gmlx_decode_base": [
               18.9,
               20.5
             ],
-            "gmlx_decode_mtp": null,
-            "ds4_decode_base": [
-              13.4,
-              15.1
-            ],
-            "ds4_decode_mtp": null,
             "gmlx_prefill_base": [
               759.8,
               835.1
-            ],
-            "ds4_prefill_base": [
-              585.8,
-              632.0
             ]
           }
         },
@@ -2985,28 +1765,15 @@
           "depth": 200000,
           "gmlx_decode_base": 18.7,
           "gmlx_decode_mtp": null,
-          "ds4_decode_base": 13.1,
-          "ds4_decode_mtp": null,
           "gmlx_prefill_base": 807.9,
-          "ds4_prefill_base": 556.5,
           "range": {
             "gmlx_decode_base": [
               18.1,
               18.9
             ],
-            "gmlx_decode_mtp": null,
-            "ds4_decode_base": [
-              12.9,
-              13.4
-            ],
-            "ds4_decode_mtp": null,
             "gmlx_prefill_base": [
               782.1,
               831.4
-            ],
-            "ds4_prefill_base": [
-              536.1,
-              564.9
             ]
           }
         },
@@ -3014,28 +1781,15 @@
           "depth": 384000,
           "gmlx_decode_base": 17.4,
           "gmlx_decode_mtp": null,
-          "ds4_decode_base": 12.2,
-          "ds4_decode_mtp": null,
           "gmlx_prefill_base": 796.9,
-          "ds4_prefill_base": 612.5,
           "range": {
             "gmlx_decode_base": [
               12.9,
               18.2
             ],
-            "gmlx_decode_mtp": null,
-            "ds4_decode_base": [
-              10.6,
-              12.7
-            ],
-            "ds4_decode_mtp": null,
             "gmlx_prefill_base": [
               790.7,
               807.7
-            ],
-            "ds4_prefill_base": [
-              592.9,
-              633.5
             ]
           }
         }
@@ -3043,15 +1797,13 @@
     },
     "flint-int4-q4_1": {
       "label": "Flint INT4 Q4_1",
-      "comparison": "llama.cpp",
       "mtp": false,
       "mtp_kind": null,
       "gguf": "flint-int4-q4_1.gguf",
       "source": "https://huggingface.co/RecursiveSI/flint-int4-gguf",
       "builds": {
         "gmlx": "0.5.1+flint-perf",
-        "mlx-kquant": "0.5.6",
-        "llama.cpp": "b11829"
+        "mlx-kquant": "0.5.6"
       },
       "measured": "2026-10-24",
       "rows": [
@@ -3059,28 +1811,15 @@
           "depth": 512,
           "gmlx_decode_base": 157.2,
           "gmlx_decode_mtp": null,
-          "llama_decode_base": 120.2,
-          "llama_decode_mtp": null,
           "gmlx_prefill_base": 3227.1,
-          "llama_prefill_base": 1743.0,
           "range": {
             "gmlx_decode_base": [
               150.0,
               163.4
             ],
-            "gmlx_decode_mtp": null,
-            "llama_decode_base": [
-              118.3,
-              122.9
-            ],
-            "llama_decode_mtp": null,
             "gmlx_prefill_base": [
               2711.2,
               3695.8
-            ],
-            "llama_prefill_base": [
-              1517.9,
-              2440.0
             ]
           }
         },
@@ -3088,28 +1827,15 @@
           "depth": 4300,
           "gmlx_decode_base": 153.4,
           "gmlx_decode_mtp": null,
-          "llama_decode_base": 116.0,
-          "llama_decode_mtp": null,
           "gmlx_prefill_base": 5177.2,
-          "llama_prefill_base": 2343.7,
           "range": {
             "gmlx_decode_base": [
               151.8,
               156.3
             ],
-            "gmlx_decode_mtp": null,
-            "llama_decode_base": [
-              115.9,
-              117.0
-            ],
-            "llama_decode_mtp": null,
             "gmlx_prefill_base": [
               4876.0,
               5539.7
-            ],
-            "llama_prefill_base": [
-              2131.6,
-              2387.6
             ]
           }
         },
@@ -3117,28 +1843,15 @@
           "depth": 17000,
           "gmlx_decode_base": 145.2,
           "gmlx_decode_mtp": null,
-          "llama_decode_base": 101.5,
-          "llama_decode_mtp": null,
           "gmlx_prefill_base": 4708.7,
-          "llama_prefill_base": 2001.1,
           "range": {
             "gmlx_decode_base": [
               142.2,
               148.3
             ],
-            "gmlx_decode_mtp": null,
-            "llama_decode_base": [
-              98.7,
-              103.0
-            ],
-            "llama_decode_mtp": null,
             "gmlx_prefill_base": [
               4410.1,
               4984.0
-            ],
-            "llama_prefill_base": [
-              1986.6,
-              2041.7
             ]
           }
         },
@@ -3146,28 +1859,15 @@
           "depth": 67000,
           "gmlx_decode_base": 107.7,
           "gmlx_decode_mtp": null,
-          "llama_decode_base": 63.8,
-          "llama_decode_mtp": null,
           "gmlx_prefill_base": 2755.7,
-          "llama_prefill_base": 1140.2,
           "range": {
             "gmlx_decode_base": [
               103.4,
               109.5
             ],
-            "gmlx_decode_mtp": null,
-            "llama_decode_base": [
-              62.9,
-              64.5
-            ],
-            "llama_decode_mtp": null,
             "gmlx_prefill_base": [
               2577.5,
               3030.6
-            ],
-            "llama_prefill_base": [
-              1131.5,
-              1152.5
             ]
           }
         },
@@ -3175,28 +1875,15 @@
           "depth": 110000,
           "gmlx_decode_base": 86.4,
           "gmlx_decode_mtp": null,
-          "llama_decode_base": 48.7,
-          "llama_decode_mtp": null,
           "gmlx_prefill_base": 1963.1,
-          "llama_prefill_base": 849.3,
           "range": {
             "gmlx_decode_base": [
               85.5,
               87.6
             ],
-            "gmlx_decode_mtp": null,
-            "llama_decode_base": [
-              48.2,
-              49.2
-            ],
-            "llama_decode_mtp": null,
             "gmlx_prefill_base": [
               1902.7,
               2031.8
-            ],
-            "llama_prefill_base": [
-              838.9,
-              852.4
             ]
           }
         },
@@ -3204,238 +1891,29 @@
           "depth": 200000,
           "gmlx_decode_base": 60.9,
           "gmlx_decode_mtp": null,
-          "llama_decode_base": 31.8,
-          "llama_decode_mtp": null,
           "gmlx_prefill_base": 1242.8,
-          "llama_prefill_base": 537.3,
           "range": {
             "gmlx_decode_base": [
               60.9,
               61.2
             ],
-            "gmlx_decode_mtp": null,
-            "llama_decode_base": [
-              31.5,
-              31.9
-            ],
-            "llama_decode_mtp": null,
             "gmlx_prefill_base": [
               1238.2,
               1247.8
-            ],
-            "llama_prefill_base": [
-              535.8,
-              538.3
             ]
           }
         }
       ]
     },
-    "flint-int4-q4_1-omlx": {
-      "label": "Flint INT4",
-      "comparison": "oMLX",
-      "mtp": false,
-      "mtp_kind": null,
-      "gguf": "flint-int4-q4_1.gguf",
-      "source": "https://huggingface.co/RecursiveSI/flint-int4-gguf",
-      "builds": {
-        "gmlx": "0.5.1+flint-perf",
-        "mlx-kquant": "0.5.6",
-        "omlx": "0.7.2"
-      },
-      "measured": "2026-10-24",
-      "rows": [
-        {
-          "depth": 512,
-          "gmlx_decode_base": 160.2,
-          "gmlx_decode_mtp": null,
-          "omlx_decode_base": 147.9,
-          "omlx_decode_mtp": null,
-          "gmlx_prefill_base": 3139.2,
-          "omlx_prefill_base": 2091.5,
-          "range": {
-            "gmlx_decode_base": [
-              148.9,
-              163.6
-            ],
-            "gmlx_decode_mtp": null,
-            "omlx_decode_base": [
-              142.9,
-              149.7
-            ],
-            "omlx_decode_mtp": null,
-            "gmlx_prefill_base": [
-              2825.2,
-              3354.5
-            ],
-            "omlx_prefill_base": [
-              1144.8,
-              2546.3
-            ]
-          }
-        },
-        {
-          "depth": 4300,
-          "gmlx_decode_base": 155.8,
-          "gmlx_decode_mtp": null,
-          "omlx_decode_base": 141.9,
-          "omlx_decode_mtp": null,
-          "gmlx_prefill_base": 5497.3,
-          "omlx_prefill_base": 3721.0,
-          "range": {
-            "gmlx_decode_base": [
-              154.9,
-              156.5
-            ],
-            "gmlx_decode_mtp": null,
-            "omlx_decode_base": [
-              141.1,
-              142.4
-            ],
-            "omlx_decode_mtp": null,
-            "gmlx_prefill_base": [
-              5198.9,
-              5536.0
-            ],
-            "omlx_prefill_base": [
-              3428.9,
-              3855.8
-            ]
-          }
-        },
-        {
-          "depth": 17000,
-          "gmlx_decode_base": 148.0,
-          "gmlx_decode_mtp": null,
-          "omlx_decode_base": 127.3,
-          "omlx_decode_mtp": null,
-          "gmlx_prefill_base": 4967.6,
-          "omlx_prefill_base": 3578.9,
-          "range": {
-            "gmlx_decode_base": [
-              147.3,
-              148.9
-            ],
-            "gmlx_decode_mtp": null,
-            "omlx_decode_base": [
-              124.1,
-              127.8
-            ],
-            "omlx_decode_mtp": null,
-            "gmlx_prefill_base": [
-              4887.6,
-              5006.6
-            ],
-            "omlx_prefill_base": [
-              3558.3,
-              3605.7
-            ]
-          }
-        },
-        {
-          "depth": 67000,
-          "gmlx_decode_base": 109.1,
-          "gmlx_decode_mtp": null,
-          "omlx_decode_base": 87.7,
-          "omlx_decode_mtp": null,
-          "gmlx_prefill_base": 2945.2,
-          "omlx_prefill_base": 2338.9,
-          "range": {
-            "gmlx_decode_base": [
-              108.3,
-              109.3
-            ],
-            "gmlx_decode_mtp": null,
-            "omlx_decode_base": [
-              86.6,
-              89.2
-            ],
-            "omlx_decode_mtp": null,
-            "gmlx_prefill_base": [
-              2853.1,
-              3038.5
-            ],
-            "omlx_prefill_base": [
-              2269.0,
-              2423.4
-            ]
-          }
-        },
-        {
-          "depth": 110000,
-          "gmlx_decode_base": 87.0,
-          "gmlx_decode_mtp": null,
-          "omlx_decode_base": 66.5,
-          "omlx_decode_mtp": null,
-          "gmlx_prefill_base": 1990.6,
-          "omlx_prefill_base": 1692.0,
-          "range": {
-            "gmlx_decode_base": [
-              85.9,
-              87.4
-            ],
-            "gmlx_decode_mtp": null,
-            "omlx_decode_base": [
-              66.1,
-              67.3
-            ],
-            "omlx_decode_mtp": null,
-            "gmlx_prefill_base": [
-              1965.7,
-              2052.6
-            ],
-            "omlx_prefill_base": [
-              1672.8,
-              1704.2
-            ]
-          }
-        },
-        {
-          "depth": 200000,
-          "gmlx_decode_base": 60.9,
-          "gmlx_decode_mtp": null,
-          "omlx_decode_base": 45.4,
-          "omlx_decode_mtp": null,
-          "gmlx_prefill_base": 1243.2,
-          "omlx_prefill_base": 1113.7,
-          "range": {
-            "gmlx_decode_base": [
-              60.6,
-              61.3
-            ],
-            "gmlx_decode_mtp": null,
-            "omlx_decode_base": [
-              44.9,
-              46.2
-            ],
-            "omlx_decode_mtp": null,
-            "gmlx_prefill_base": [
-              1213.3,
-              1248.8
-            ],
-            "omlx_prefill_base": [
-              1108.3,
-              1117.3
-            ]
-          }
-        }
-      ],
-      "omlx_weights": {
-        "source": "https://huggingface.co/RecursiveSI/flint-int4",
-        "note": "relabeled from U8 to uint32 storage with its 8-bit embedding declared in config.json, bytes unchanged"
-      }
-    },
-    "qwen3.8-27b-q4_0-mtplx": {
-      "label": "Qwen3.8-27B 4-bit",
-      "comparison": "MTPLX",
+    "qwen3.8-27b-q4_0": {
+      "label": "Qwen3.8-27B Q4_0",
       "mtp": true,
       "mtp_kind": "native, drafter",
       "gguf": "Qwen3.8-27B-Q4_0.gguf",
       "source": "https://huggingface.co/quark75/Qwen3.8-27B-Q4_0.gguf",
       "builds": {
         "gmlx": "0.5.1+#225",
-        "mlx-kquant": "0.5.6",
-        "mtplx": "2.12.2"
+        "mlx-kquant": "0.5.6"
       },
       "measured": "2026-10-25",
       "rows": [
@@ -3443,9 +1921,7 @@
           "depth": 512,
           "gmlx_mtp_decode": 66.2,
           "gmlx_dflash_decode": 80.9,
-          "mtplx_mtp_decode": 61.7,
           "gmlx_prefill": 577.1,
-          "mtplx_prefill": 490.0,
           "range": {
             "gmlx_mtp_decode": [
               53.9,
@@ -3455,17 +1931,9 @@
               63.9,
               140.0
             ],
-            "mtplx_mtp_decode": [
-              54.9,
-              90.9
-            ],
             "gmlx_prefill": [
               547.5,
               618.8
-            ],
-            "mtplx_prefill": [
-              418.6,
-              556.9
             ]
           }
         },
@@ -3473,9 +1941,7 @@
           "depth": 4300,
           "gmlx_mtp_decode": 69.8,
           "gmlx_dflash_decode": 76.3,
-          "mtplx_mtp_decode": 54.5,
           "gmlx_prefill": 737.0,
-          "mtplx_prefill": 670.6,
           "range": {
             "gmlx_mtp_decode": [
               58.4,
@@ -3485,17 +1951,9 @@
               45.1,
               113.2
             ],
-            "mtplx_mtp_decode": [
-              46.5,
-              60.9
-            ],
             "gmlx_prefill": [
               726.9,
               748.4
-            ],
-            "mtplx_prefill": [
-              660.3,
-              684.1
             ]
           }
         },
@@ -3503,9 +1961,7 @@
           "depth": 17000,
           "gmlx_mtp_decode": 59.0,
           "gmlx_dflash_decode": 71.8,
-          "mtplx_mtp_decode": 52.6,
           "gmlx_prefill": 712.6,
-          "mtplx_prefill": 659.6,
           "range": {
             "gmlx_mtp_decode": [
               51.8,
@@ -3515,17 +1971,9 @@
               38.5,
               124.8
             ],
-            "mtplx_mtp_decode": [
-              43.8,
-              61.7
-            ],
             "gmlx_prefill": [
               687.6,
               726.5
-            ],
-            "mtplx_prefill": [
-              643.5,
-              679.9
             ]
           }
         },
@@ -3533,9 +1981,7 @@
           "depth": 67000,
           "gmlx_mtp_decode": 48.8,
           "gmlx_dflash_decode": 63.8,
-          "mtplx_mtp_decode": 38.0,
           "gmlx_prefill": 548.2,
-          "mtplx_prefill": 534.3,
           "range": {
             "gmlx_mtp_decode": [
               42.0,
@@ -3545,17 +1991,9 @@
               52.8,
               85.1
             ],
-            "mtplx_mtp_decode": [
-              37.3,
-              53.1
-            ],
             "gmlx_prefill": [
               542.2,
               551.3
-            ],
-            "mtplx_prefill": [
-              526.5,
-              536.5
             ]
           }
         },
@@ -3563,9 +2001,7 @@
           "depth": 110000,
           "gmlx_mtp_decode": 44.5,
           "gmlx_dflash_decode": 58.9,
-          "mtplx_mtp_decode": 35.5,
           "gmlx_prefill": 472.2,
-          "mtplx_prefill": 460.4,
           "range": {
             "gmlx_mtp_decode": [
               40.6,
@@ -3575,17 +2011,9 @@
               40.7,
               61.0
             ],
-            "mtplx_mtp_decode": [
-              33.8,
-              37.7
-            ],
             "gmlx_prefill": [
               471.0,
               480.5
-            ],
-            "mtplx_prefill": [
-              436.8,
-              463.1
             ]
           }
         },
@@ -3593,9 +2021,7 @@
           "depth": 200000,
           "gmlx_mtp_decode": 37.3,
           "gmlx_dflash_decode": 47.3,
-          "mtplx_mtp_decode": 23.7,
           "gmlx_prefill": 358.7,
-          "mtplx_prefill": 318.5,
           "range": {
             "gmlx_mtp_decode": [
               33.2,
@@ -3605,58 +2031,23 @@
               41.9,
               55.4
             ],
-            "mtplx_mtp_decode": [
-              21.3,
-              26.1
-            ],
             "gmlx_prefill": [
               355.9,
               361.2
-            ],
-            "mtplx_prefill": [
-              313.0,
-              353.9
             ]
           }
         }
-      ],
-      "gguf_note": "Q6_K output tensor requantized to Q4_0",
-      "mtplx_weights": {
-        "source": "https://huggingface.co/Youssofal/Qwen3.8-27B-MTPLX-Bare-Speed",
-        "note": "MLX 4-bit affine weights in groups of 64 and a 4-bit MTP head"
-      },
-      "mtplx_measured": "2026-10-14",
-      "arms": {
-        "gmlx_mtp": {
-          "runtime": "gmlx",
-          "method": "native MTP head",
-          "draft_tokens": 5
-        },
-        "gmlx_dflash": {
-          "runtime": "gmlx",
-          "method": "DFlash 2 drafter",
-          "draft_tokens": 7,
-          "drafter": "Qwen3.8-27B-DFlash2-Q4_0.gguf",
-          "source": "https://huggingface.co/incoai/Qwen3.8-27B-DFlash2-GGUF"
-        },
-        "mtplx_mtp": {
-          "runtime": "mtplx",
-          "method": "native MTP head",
-          "draft_tokens": 3
-        }
-      }
+      ]
     },
     "qwen38-flash-next-udq3kxl": {
       "label": "Qwen3.8-Flash-Next UD-Q3_K_XL",
-      "comparison": "llama.cpp",
       "mtp": true,
       "mtp_kind": "native",
       "gguf": "Qwen3.8-Flash-Next-UD-Q3_K_XL-00001-of-00003.gguf",
       "source": "https://huggingface.co/unsloth/Qwen3.8-Flash-Next-GGUF",
       "builds": {
         "gmlx": "0.4.5+#98",
-        "mlx-kquant": "0.4.3",
-        "llama.cpp": "b10636+pr27742"
+        "mlx-kquant": "0.4.3"
       },
       "measured": "2026-08-29",
       "rows": [
@@ -3664,10 +2055,7 @@
           "depth": 512,
           "gmlx_decode_base": 50.4,
           "gmlx_decode_mtp": 61.0,
-          "llama_decode_base": 35.4,
-          "llama_decode_mtp": null,
           "gmlx_prefill_base": 743.0,
-          "llama_prefill_base": 536.1,
           "range": {
             "gmlx_decode_base": [
               48.1,
@@ -3677,18 +2065,9 @@
               51.7,
               67.5
             ],
-            "llama_decode_base": [
-              35.2,
-              35.5
-            ],
-            "llama_decode_mtp": null,
             "gmlx_prefill_base": [
               637.0,
               842.2
-            ],
-            "llama_prefill_base": [
-              402.5,
-              567.3
             ]
           }
         },
@@ -3696,10 +2075,7 @@
           "depth": 4300,
           "gmlx_decode_base": 47.8,
           "gmlx_decode_mtp": 54.3,
-          "llama_decode_base": 33.5,
-          "llama_decode_mtp": null,
           "gmlx_prefill_base": 1338.6,
-          "llama_prefill_base": 688.6,
           "range": {
             "gmlx_decode_base": [
               46.2,
@@ -3709,18 +2085,9 @@
               47.5,
               57.5
             ],
-            "llama_decode_base": [
-              33.0,
-              33.9
-            ],
-            "llama_decode_mtp": null,
             "gmlx_prefill_base": [
               1249.5,
               1392.2
-            ],
-            "llama_prefill_base": [
-              666.5,
-              710.7
             ]
           }
         },
@@ -3728,10 +2095,7 @@
           "depth": 17000,
           "gmlx_decode_base": 44.9,
           "gmlx_decode_mtp": 54.1,
-          "llama_decode_base": 29.8,
-          "llama_decode_mtp": null,
           "gmlx_prefill_base": 1516.1,
-          "llama_prefill_base": 600.3,
           "range": {
             "gmlx_decode_base": [
               44.4,
@@ -3741,18 +2105,9 @@
               49.6,
               58.3
             ],
-            "llama_decode_base": [
-              28.1,
-              30.4
-            ],
-            "llama_decode_mtp": null,
             "gmlx_prefill_base": [
               1485.9,
               1559.4
-            ],
-            "llama_prefill_base": [
-              573.5,
-              614.6
             ]
           }
         },
@@ -3760,10 +2115,7 @@
           "depth": 67000,
           "gmlx_decode_base": 36.8,
           "gmlx_decode_mtp": 51.4,
-          "llama_decode_base": 21.1,
-          "llama_decode_mtp": null,
           "gmlx_prefill_base": 1447.8,
-          "llama_prefill_base": 394.7,
           "range": {
             "gmlx_decode_base": [
               36.4,
@@ -3773,18 +2125,9 @@
               47.7,
               58.1
             ],
-            "llama_decode_base": [
-              20.5,
-              21.2
-            ],
-            "llama_decode_mtp": null,
             "gmlx_prefill_base": [
               1408.1,
               1489.7
-            ],
-            "llama_prefill_base": [
-              386.0,
-              412.0
             ]
           }
         },
@@ -3792,10 +2135,7 @@
           "depth": 110000,
           "gmlx_decode_base": 31.7,
           "gmlx_decode_mtp": 49.8,
-          "llama_decode_base": 16.5,
-          "llama_decode_mtp": null,
           "gmlx_prefill_base": 1379.9,
-          "llama_prefill_base": 288.7,
           "range": {
             "gmlx_decode_base": [
               31.0,
@@ -3805,18 +2145,9 @@
               46.0,
               55.4
             ],
-            "llama_decode_base": [
-              16.4,
-              16.7
-            ],
-            "llama_decode_mtp": null,
             "gmlx_prefill_base": [
               1354.6,
               1461.2
-            ],
-            "llama_prefill_base": [
-              282.4,
-              292.4
             ]
           }
         },
@@ -3824,10 +2155,7 @@
           "depth": 200000,
           "gmlx_decode_base": 25.3,
           "gmlx_decode_mtp": 46.8,
-          "llama_decode_base": 11.9,
-          "llama_decode_mtp": null,
           "gmlx_prefill_base": 1250.0,
-          "llama_prefill_base": 210.8,
           "range": {
             "gmlx_decode_base": [
               25.3,
@@ -3837,18 +2165,9 @@
               44.9,
               49.7
             ],
-            "llama_decode_base": [
-              11.8,
-              12.0
-            ],
-            "llama_decode_mtp": null,
             "gmlx_prefill_base": [
               1234.9,
               1275.6
-            ],
-            "llama_prefill_base": [
-              207.0,
-              217.1
             ]
           }
         }
@@ -3864,48 +2183,14 @@
         "size": 1024,
         "rows": [
           {
-            "engine": "ComfyUI with ComfyUI-GGUF",
             "weights": "z-image-turbo-Q4_K_M.gguf",
-            "step_s": 2.74,
-            "image_s": 22.45,
-            "gmlx_weights": "z-image-turbo-Q4_K_M.gguf",
-            "gmlx_step_s": 1.476,
-            "gmlx_image_s": 12.21,
-            "speedup_step": 1.86,
-            "speedup_image": 1.84
+            "step_s": 1.476,
+            "image_s": 12.21
           },
           {
-            "engine": "stable-diffusion.cpp",
-            "weights": "z-image-turbo-Q4_K_M.gguf",
-            "step_s": 4.65,
-            "image_s": 41.01,
-            "gmlx_weights": "z-image-turbo-Q4_K_M.gguf",
-            "gmlx_step_s": 1.476,
-            "gmlx_image_s": 12.21,
-            "speedup_step": 3.15,
-            "speedup_image": 3.36
-          },
-          {
-            "engine": "mflux",
-            "weights": "mflux 4-bit",
-            "step_s": 2.22,
-            "image_s": 17.77,
-            "gmlx_weights": "z-image-turbo-Q4_K_M.gguf",
-            "gmlx_step_s": 1.476,
-            "gmlx_image_s": 12.21,
-            "speedup_step": 1.5,
-            "speedup_image": 1.46
-          },
-          {
-            "engine": "mflux",
-            "weights": "mflux 8-bit",
-            "step_s": 2.401,
-            "image_s": 19.2,
-            "gmlx_weights": "z-image-turbo-Q8_0.gguf",
-            "gmlx_step_s": 1.501,
-            "gmlx_image_s": 12.45,
-            "speedup_step": 1.6,
-            "speedup_image": 1.54
+            "weights": "z-image-turbo-Q8_0.gguf",
+            "step_s": 1.501,
+            "image_s": 12.45
           }
         ]
       },
@@ -3915,26 +2200,9 @@
         "size": 1024,
         "rows": [
           {
-            "engine": "ComfyUI with ComfyUI-GGUF",
             "weights": "Qwen-Image-2.1-Turbo-AD-Q4_K.gguf",
-            "step_s": 3.185,
-            "image_s": 28.03,
-            "gmlx_weights": "Qwen-Image-2.1-Turbo-AD-Q4_K.gguf",
-            "gmlx_step_s": 1.756,
-            "gmlx_image_s": 14.71,
-            "speedup_step": 1.81,
-            "speedup_image": 1.91
-          },
-          {
-            "engine": "stable-diffusion.cpp",
-            "weights": "Qwen-Image-2.1-Turbo-AD-Q4_K.gguf",
-            "step_s": 5.62,
-            "image_s": 49.49,
-            "gmlx_weights": "Qwen-Image-2.1-Turbo-AD-Q4_K.gguf",
-            "gmlx_step_s": 1.756,
-            "gmlx_image_s": 14.71,
-            "speedup_step": 3.2,
-            "speedup_image": 3.37
+            "step_s": 1.756,
+            "image_s": 14.71
           }
         ]
       },
@@ -3944,26 +2212,9 @@
         "size": 1024,
         "rows": [
           {
-            "engine": "ComfyUI with ComfyUI-GGUF",
             "weights": "qwen-image-2.1-Q4_K_M.gguf",
-            "step_s": 3.063,
-            "image_s": 125.14,
-            "gmlx_weights": "qwen-image-2.1-Q4_K_M.gguf",
-            "gmlx_step_s": 1.664,
-            "gmlx_image_s": 66.55,
-            "speedup_step": 1.84,
-            "speedup_image": 1.88
-          },
-          {
-            "engine": "stable-diffusion.cpp",
-            "weights": "qwen-image-2.1-Q4_K_M.gguf",
-            "step_s": 5.39,
-            "image_s": 221.11,
-            "gmlx_weights": "qwen-image-2.1-Q4_K_M.gguf",
-            "gmlx_step_s": 1.664,
-            "gmlx_image_s": 66.55,
-            "speedup_step": 3.24,
-            "speedup_image": 3.32
+            "step_s": 1.664,
+            "image_s": 66.55
           }
         ]
       },
@@ -3973,15 +2224,9 @@
         "size": 1024,
         "rows": [
           {
-            "engine": "ComfyUI with ComfyUI-GGUF",
             "weights": "Krea-2-Turbo-Q4_K_M.gguf",
-            "step_s": 5.555,
-            "image_s": 45.12,
-            "gmlx_weights": "Krea-2-Turbo-Q4_K_M.gguf",
-            "gmlx_step_s": 2.888,
-            "gmlx_image_s": 23.39,
-            "speedup_step": 1.92,
-            "speedup_image": 1.93
+            "step_s": 2.888,
+            "image_s": 23.39
           }
         ]
       },
@@ -3991,26 +2236,9 @@
         "size": 1024,
         "rows": [
           {
-            "engine": "ComfyUI with ComfyUI-GGUF",
             "weights": "minimax_h3_image_pruned-UD-Q4_K_XL.gguf",
-            "step_s": 5.06,
-            "image_s": 31.07,
-            "gmlx_weights": "minimax_h3_image_pruned-UD-Q4_K_XL.gguf",
-            "gmlx_step_s": 1.15,
-            "gmlx_image_s": 7.29,
-            "speedup_step": 4.4,
-            "speedup_image": 4.26
-          },
-          {
-            "engine": "stable-diffusion.cpp",
-            "weights": "minimax_h3_image_pruned-UD-Q4_K_XL.gguf",
-            "step_s": 2.12,
-            "image_s": 13.97,
-            "gmlx_weights": "minimax_h3_image_pruned-UD-Q4_K_XL.gguf",
-            "gmlx_step_s": 1.191,
-            "gmlx_image_s": 7.54,
-            "speedup_step": 1.78,
-            "speedup_image": 1.85
+            "step_s": 1.191,
+            "image_s": 7.54
           }
         ],
         "gmlx_int8": [
@@ -4050,26 +2278,9 @@
         "size": 4096,
         "rows": [
           {
-            "engine": "ComfyUI with ComfyUI-GGUF",
             "weights": "minimax_h3_image_pruned-UD-Q4_K_XL.gguf",
-            "step_s": 39.213,
-            "image_s": 239.16,
-            "gmlx_weights": "minimax_h3_image_pruned-UD-Q4_K_XL.gguf",
-            "gmlx_step_s": 30.557,
-            "gmlx_image_s": 187.97,
-            "speedup_step": 1.28,
-            "speedup_image": 1.27
-          },
-          {
-            "engine": "stable-diffusion.cpp",
-            "weights": "minimax_h3_image_pruned-UD-Q4_K_XL.gguf",
-            "step_s": 91.045,
-            "image_s": 570.67,
-            "gmlx_weights": "minimax_h3_image_pruned-UD-Q4_K_XL.gguf",
-            "gmlx_step_s": 30.598,
-            "gmlx_image_s": 187.97,
-            "speedup_step": 2.98,
-            "speedup_image": 3.04
+            "step_s": 30.598,
+            "image_s": 187.97
           }
         ],
         "gmlx_int8": [

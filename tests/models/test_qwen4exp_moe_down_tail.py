@@ -169,8 +169,8 @@ class _cpu_default:
         mx.set_default_device(self.dev)
 
 
-# A real router-only block: q8_0 experts, a bf16 shared expert that cannot
-# ride the gathers.
+# A real router-only block: q8_0 experts, a narrower bf16 shared expert
+# that cannot ride the gathers.
 D, INTER, E, K = 256, 256, 32, 8
 
 
@@ -188,7 +188,7 @@ def _layer(seed=0, down="q8_0"):
     rng = np.random.default_rng(seed)
     block = M.SparseMoeBlock(SimpleNamespace(
         hidden_size=D, moe_intermediate_size=INTER,
-        shared_expert_intermediate_size=INTER, norm_topk_prob=True,
+        shared_expert_intermediate_size=INTER // 2, norm_topk_prob=True,
         num_experts=E, num_experts_per_tok=K))
     for name, (o, i) in (("gate_proj", (INTER, D)), ("up_proj", (INTER, D)),
                          ("down_proj", (D, INTER))):

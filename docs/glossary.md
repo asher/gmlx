@@ -58,9 +58,10 @@ with its mmproj and drafter. `gmlx init` and `gmlx sync-models` use it. See
 
 ## DiT
 
-The diffusion transformer, the file of an image model that makes the image.
-Starting from random noise, it predicts a little more of the image at each
-[step](#steps), guided by the prompt. See [Image generation](images.md).
+The diffusion transformer, the core weight file of an image or video model
+that turns random noise into a picture or clip. At each [step](#steps) it
+predicts less noise, guided by the prompt. See
+[Image generation](images.md) and [Video generation](video.md).
 
 ## Drafter
 
@@ -152,10 +153,17 @@ weights. It grows with the context. See
 
 ## kvarn
 
-The KV cache quantization scheme with the best accuracy for each bit.
-gmlx picks it for recurrent and sliding-window models, and
+A KV cache quantization scheme that normalizes keys and values before
+rounding, keeping output closer to fp16 than uniform affine quantization at
+low bit widths. gmlx picks it for recurrent and sliding-window models, and
 `--kv-quant-scheme kvarn` names it for any model. See
 [KV cache quantization](kv-quantization.md).
+
+## Lookup table
+
+A large per-layer or token-indexed embedding table (such as an engram table
+in DeepSeek-V4.1 or Hy4-flash) that can stay in memory or stream from the
+GGUF on disk. See [`models.*.tables`](config.md#modelstables).
 
 ## Letter readout
 
@@ -183,6 +191,12 @@ accept images or audio. See [Vision and audio](vlm.md#supported-families).
 
 A small prediction layer inside a model's own GGUF that drafts tokens for
 speculative decoding. The `[load]` line shows `drafter native-head`.
+
+## NAX
+
+Neural Accelerators, the matrix-multiply units in Apple M5 and newer GPUs.
+gmlx uses NAX kernels automatically on M5+ chips for quantized weights and
+int8 diffusion steps.
 
 ## Prefill and decode
 
@@ -219,6 +233,12 @@ The server's store of prefilled prompts. A request that starts like an
 earlier one skips prefilling the shared part. See
 [Prompt cache](prompt-cache.md).
 
+## PTT
+
+Push-to-talk, a listening mode in [`gmlx talk`](talk.md) and the
+[menu bar app](menubar.md) where you hold or press a key to speak instead
+of using a wake phrase.
+
 ## Quant
 
 A compressed version of a model. The GGUF name suffix, such as `Q4_K_M`,
@@ -229,6 +249,12 @@ smaller file that loses more quality.
 
 Loaded and ready to answer. Several models can be resident within the
 [budget](#budget), and `gmlx ps` lists them.
+
+## RoPE and YaRN
+
+Rotary position embeddings (RoPE) encode token positions in attention.
+YaRN is a scaling method that extends a model past its trained context
+length. See [Long context](long-context.md).
 
 ## Sampler
 
@@ -249,9 +275,9 @@ one pass, with the same output. gmlx's flags and logs call this MTP. See
 
 ## Steps
 
-The number of times an image model runs the [DiT](#dit) to make one image.
-Turbo models take 8 and Qwen-Image 2.1 takes 40. Each step takes about the
-same time, so more steps make a slower image.
+The number of times an image or video model runs the [DiT](#dit) to make
+one output. Turbo models take 4 to 8 steps and full models take 20 to 40.
+Each step takes about the same time, so more steps take longer.
 
 ## Stream
 
@@ -267,25 +293,31 @@ once, limited to each question's labels.
 
 ## Text encoder
 
-The language model that reads the prompt of an image model and passes what
-it reads to the [DiT](#dit). Each image model needs the one it was trained
-with, such as Qwen3-4B for Z-Image-Turbo.
+The language model that reads the prompt of an image or video model and
+passes what it reads to the [DiT](#dit). Each model needs the encoder it
+was trained with, such as Qwen3-4B for Z-Image-Turbo.
 
 ## Thinking model
 
 A model that reasons before it answers, between markers such as `<think>`
-and `</think>`. The chat client shows the reasoning under a label.
+and `</think>`. The chat client shows the reasoning in a collapsible frame.
 
 ## Token
 
 The unit that models read and write, about three quarters of an English
 word. Speeds are in tokens per second.
 
+## VAD
+
+Voice activity detection, a listening mode in [`gmlx talk`](talk.md) that
+listens continuously and detects when you start and stop speaking without a
+wake phrase or key press.
+
 ## VAE
 
-The part of an image model that turns the [DiT](#dit)'s result, a small grid
-of numbers called latents, into pixels. It also turns an input image into
-latents for an edit.
+The part of an image or video model that turns the [DiT](#dit)'s result, a
+small grid of numbers called latents, into pixels or audio. It also turns
+an input image or frame into latents for editing.
 
 ## Wired memory
 

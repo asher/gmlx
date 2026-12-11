@@ -34,10 +34,13 @@ are examples:
 ```
 
 - `ok` is the memory answer, from the capacity table the server builds at
-  start. It is `null` without a table or with `GMLX_OVERCOMMIT=1`.
+  start. It is `null` without a table or with
+  [`GMLX_OVERCOMMIT=1`](env-vars.md#server).
 - `admit_now` is the timing answer. It needs `ok` not false, the memory
-  [governor](glossary.md#governor) below orange, nothing waiting, and `W`
-  free decode slots. Under a yellow band, only one slot counts as free.
+  [governor](glossary.md#governor) in `green` or `yellow` (the governor
+  tracks memory pressure in four bands: `green`, `yellow`, `orange` and
+  `red`), nothing waiting, and `W` free decode slots. Under `yellow`, only
+  one slot counts as free.
 - `reason` names the first check that fails, such as
   `depth 32768 exceeds max context 16384 at width 4`, `governor orange`,
   `2 waiting for a slot` or `3 free slot(s) of 8, need 4`.
@@ -89,7 +92,7 @@ A resident model with [KV quantization](kv-quantization.md) adds a
 
 | Field | Meaning |
 |-------|---------|
-| `scheme`, `bits`, `group_size` | The scheme, `uniform` or `kvarn`, and its width and group size. Under kvarn, `bits` is the key width. |
+| `scheme`, `bits`, `group_size` | The scheme, `uniform` (affine) or `kvarn`, and its width and group size. Under kvarn, `bits` is the key width. |
 | `layers_quantized`, `layers_fp16` | How many layers store a quantized cache, and how many stay fp16. |
 | `verdict` | `full`, `partial` or `dropped` for one stream. `dropped` means the cache runs fp16, and `reason` says why. |
 | `verdict_batched` | The verdict when requests run batched. A speculative model under `uniform` runs fp16 when batched, so it reports `dropped` here. |
@@ -131,7 +134,7 @@ sections and fields.
 | `memory` | Active and cached bytes, free working set, and for a [streamed](streaming.md) model its [arena](glossary.md#arena). |
 | `capacity` | The capacity table that the plan route reads. |
 | `rates` | Decode rate now, means over recent requests, and the lifetime mean. |
-| `images` | Jobs of the OpenAI image routes done, failed and cancelled, running and waiting, and the median seconds per image and per step. Step route work is not counted. |
+| `images` | OpenAI image route job counts (done, failed, cancelled, active) and median times. Excludes [step route](internals/image-steps.md) work. |
 | `videos` | Jobs of `POST /v1/videos` done, failed and cancelled, queued and running, the queue's bound and the median seconds per clip. A restart's failed jobs count. |
 
 In a request row, `cache.tier` is where its prefix hit in the

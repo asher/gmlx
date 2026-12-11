@@ -4,41 +4,34 @@
 <line x1="21.0" y1="68.9" x2="47.3" y2="68.9" stroke="#0072b2" stroke-width="2.5"/>
 <circle cx="34.2" cy="68.9" r="4.5" fill="#0072b2" stroke="#fcfcfb" stroke-width="1.5"/>
 <text x="55.4" y="75.0" font-size="20.2" fill="#52514e">gmlx</text>
-<line x1="136.8" y1="68.9" x2="163.2" y2="68.9" stroke="#6f6f6d" stroke-width="2.5"/>
-<circle cx="150.0" cy="68.9" r="4.5" fill="#6f6f6d" stroke="#fcfcfb" stroke-width="1.5"/>
-<text x="171.3" y="75.0" font-size="20.2" fill="#52514e">llama.cpp</text>
-<line x1="75.0" y1="343.5" x2="939.0" y2="343.5" stroke="#e1e0d9" stroke-width="1.0"/>
-<text x="67.5" y="348.7" font-size="13.5" fill="#898781" text-anchor="end" style="font-variant-numeric: tabular-nums">0</text>
-<line x1="75.0" y1="253.2" x2="939.0" y2="253.2" stroke="#e1e0d9" stroke-width="1.0"/>
-<text x="67.5" y="258.4" font-size="13.5" fill="#898781" text-anchor="end" style="font-variant-numeric: tabular-nums">1000</text>
-<line x1="75.0" y1="162.9" x2="939.0" y2="162.9" stroke="#e1e0d9" stroke-width="1.0"/>
-<text x="67.5" y="168.1" font-size="13.5" fill="#898781" text-anchor="end" style="font-variant-numeric: tabular-nums">2000</text>
+<line x1="75.0" y1="298.4" x2="939.0" y2="298.4" stroke="#e1e0d9" stroke-width="1.0"/>
+<text x="67.5" y="303.6" font-size="13.5" fill="#898781" text-anchor="end" style="font-variant-numeric: tabular-nums">1000</text>
+<line x1="75.0" y1="236.5" x2="939.0" y2="236.5" stroke="#e1e0d9" stroke-width="1.0"/>
+<text x="67.5" y="241.7" font-size="13.5" fill="#898781" text-anchor="end" style="font-variant-numeric: tabular-nums">1500</text>
+<line x1="75.0" y1="174.6" x2="939.0" y2="174.6" stroke="#e1e0d9" stroke-width="1.0"/>
+<text x="67.5" y="179.8" font-size="13.5" fill="#898781" text-anchor="end" style="font-variant-numeric: tabular-nums">2000</text>
+<line x1="75.0" y1="112.6" x2="939.0" y2="112.6" stroke="#e1e0d9" stroke-width="1.0"/>
+<text x="67.5" y="117.9" font-size="13.5" fill="#898781" text-anchor="end" style="font-variant-numeric: tabular-nums">2500</text>
 <line x1="75.0" y1="343.5" x2="939.0" y2="343.5" stroke="#c3c2b7" stroke-width="1.2"/>
 <line x1="126.8" y1="343.5" x2="126.8" y2="343.5" stroke="#c3c2b7" stroke-width="1.0"/>
 <line x1="428.1" y1="343.5" x2="428.1" y2="343.5" stroke="#c3c2b7" stroke-width="1.0"/>
 <line x1="622.8" y1="343.5" x2="622.8" y2="343.5" stroke="#c3c2b7" stroke-width="1.0"/>
 <line x1="817.0" y1="343.5" x2="817.0" y2="343.5" stroke="#c3c2b7" stroke-width="1.0"/>
 <line x1="887.2" y1="343.5" x2="887.2" y2="343.5" stroke="#c3c2b7" stroke-width="1.0"/>
-<path d="M126.8,128.2 L428.1,152.0 L622.8,176.7 L817.0,247.2 L887.2,274.3" fill="none" stroke="#0072b2" stroke-width="2.4" stroke-linejoin="round" stroke-linecap="round"/>
-<circle cx="126.8" cy="128.2" r="3.9" fill="#0072b2" stroke="#fcfcfb" stroke-width="2.0"/>
-<circle cx="428.1" cy="152.0" r="3.9" fill="#0072b2" stroke="#fcfcfb" stroke-width="2.0"/>
-<circle cx="622.8" cy="176.7" r="3.9" fill="#0072b2" stroke="#fcfcfb" stroke-width="2.0"/>
-<circle cx="817.0" cy="247.2" r="3.9" fill="#0072b2" stroke="#fcfcfb" stroke-width="2.0"/>
-<circle cx="887.2" cy="274.3" r="3.9" fill="#0072b2" stroke="#fcfcfb" stroke-width="2.0"/>
-<text x="894.7" y="267.6" font-size="12.8" fill="#0072b2" font-weight="600" style="font-variant-numeric: tabular-nums">766</text>
-<path d="M126.8,136.6 L428.1,192.7 L622.8,255.0 L817.0,314.0 L887.2,324.9" fill="none" stroke="#6f6f6d" stroke-width="2.4" stroke-linejoin="round" stroke-linecap="round"/>
-<circle cx="126.8" cy="136.6" r="3.9" fill="#6f6f6d" stroke="#fcfcfb" stroke-width="2.0"/>
-<circle cx="428.1" cy="192.7" r="3.9" fill="#6f6f6d" stroke="#fcfcfb" stroke-width="2.0"/>
-<circle cx="622.8" cy="255.0" r="3.9" fill="#6f6f6d" stroke="#fcfcfb" stroke-width="2.0"/>
-<circle cx="817.0" cy="314.0" r="3.9" fill="#6f6f6d" stroke="#fcfcfb" stroke-width="2.0"/>
-<circle cx="887.2" cy="324.9" r="3.9" fill="#6f6f6d" stroke="#fcfcfb" stroke-width="2.0"/>
+<path d="M126.8,127.0 L428.1,159.7 L622.8,193.6 L817.0,290.3 L887.2,327.4" fill="none" stroke="#0072b2" stroke-width="2.4" stroke-linejoin="round" stroke-linecap="round"/>
+<circle cx="126.8" cy="127.0" r="3.9" fill="#0072b2" stroke="#fcfcfb" stroke-width="2.0"/>
+<circle cx="428.1" cy="159.7" r="3.9" fill="#0072b2" stroke="#fcfcfb" stroke-width="2.0"/>
+<circle cx="622.8" cy="193.6" r="3.9" fill="#0072b2" stroke="#fcfcfb" stroke-width="2.0"/>
+<circle cx="817.0" cy="290.3" r="3.9" fill="#0072b2" stroke="#fcfcfb" stroke-width="2.0"/>
+<circle cx="887.2" cy="327.4" r="3.9" fill="#0072b2" stroke="#fcfcfb" stroke-width="2.0"/>
+<text x="894.7" y="320.7" font-size="12.8" fill="#0072b2" font-weight="600" style="font-variant-numeric: tabular-nums">766</text>
 <text x="30.0" y="227.2" font-size="14.2" fill="#898781" text-anchor="middle" transform="rotate(-90.0 30.0 227.2)">prefill tok/s (baseline)</text>
-<line x1="75.0" y1="596.6" x2="939.0" y2="596.6" stroke="#e1e0d9" stroke-width="1.0"/>
-<text x="67.5" y="601.8" font-size="13.5" fill="#898781" text-anchor="end" style="font-variant-numeric: tabular-nums">20</text>
-<line x1="75.0" y1="532.8" x2="939.0" y2="532.8" stroke="#e1e0d9" stroke-width="1.0"/>
-<text x="67.5" y="538.0" font-size="13.5" fill="#898781" text-anchor="end" style="font-variant-numeric: tabular-nums">40</text>
-<line x1="75.0" y1="469.0" x2="939.0" y2="469.0" stroke="#e1e0d9" stroke-width="1.0"/>
-<text x="67.5" y="474.2" font-size="13.5" fill="#898781" text-anchor="end" style="font-variant-numeric: tabular-nums">60</text>
+<line x1="75.0" y1="607.3" x2="939.0" y2="607.3" stroke="#e1e0d9" stroke-width="1.0"/>
+<text x="67.5" y="612.6" font-size="13.5" fill="#898781" text-anchor="end" style="font-variant-numeric: tabular-nums">20</text>
+<line x1="75.0" y1="539.9" x2="939.0" y2="539.9" stroke="#e1e0d9" stroke-width="1.0"/>
+<text x="67.5" y="545.2" font-size="13.5" fill="#898781" text-anchor="end" style="font-variant-numeric: tabular-nums">40</text>
+<line x1="75.0" y1="472.6" x2="939.0" y2="472.6" stroke="#e1e0d9" stroke-width="1.0"/>
+<text x="67.5" y="477.8" font-size="13.5" fill="#898781" text-anchor="end" style="font-variant-numeric: tabular-nums">60</text>
 <line x1="75.0" y1="405.2" x2="939.0" y2="405.2" stroke="#e1e0d9" stroke-width="1.0"/>
 <text x="67.5" y="410.4" font-size="13.5" fill="#898781" text-anchor="end" style="font-variant-numeric: tabular-nums">80</text>
 <line x1="75.0" y1="621.0" x2="939.0" y2="621.0" stroke="#c3c2b7" stroke-width="1.2"/>
@@ -52,19 +45,13 @@
 <text x="817.0" y="642.0" font-size="12.8" fill="#898781" text-anchor="middle" style="font-variant-numeric: tabular-nums">67k</text>
 <line x1="887.2" y1="621.0" x2="887.2" y2="626.2" stroke="#c3c2b7" stroke-width="1.0"/>
 <text x="887.2" y="642.0" font-size="12.8" fill="#898781" text-anchor="middle" style="font-variant-numeric: tabular-nums">110k</text>
-<path d="M126.8,404.5 L428.1,432.9 L622.8,489.9 L817.0,569.0 L887.2,594.2" fill="none" stroke="#0072b2" stroke-width="2.4" stroke-linejoin="round" stroke-linecap="round"/>
+<path d="M126.8,404.5 L428.1,434.5 L622.8,494.8 L817.0,578.0 L887.2,605.0" fill="none" stroke="#0072b2" stroke-width="2.4" stroke-linejoin="round" stroke-linecap="round"/>
 <circle cx="126.8" cy="404.5" r="3.9" fill="#0072b2" stroke="#fcfcfb" stroke-width="2.0"/>
-<circle cx="428.1" cy="432.9" r="3.9" fill="#0072b2" stroke="#fcfcfb" stroke-width="2.0"/>
-<circle cx="622.8" cy="489.9" r="3.9" fill="#0072b2" stroke="#fcfcfb" stroke-width="2.0"/>
-<circle cx="817.0" cy="569.0" r="3.9" fill="#0072b2" stroke="#fcfcfb" stroke-width="2.0"/>
-<circle cx="887.2" cy="594.2" r="3.9" fill="#0072b2" stroke="#fcfcfb" stroke-width="2.0"/>
-<text x="894.7" y="587.5" font-size="12.8" fill="#0072b2" font-weight="600" style="font-variant-numeric: tabular-nums">20.7</text>
-<path d="M126.8,415.6 L428.1,443.8 L622.8,500.6 L817.0,575.5 L887.2,605.0" fill="none" stroke="#6f6f6d" stroke-width="2.4" stroke-linejoin="round" stroke-linecap="round"/>
-<circle cx="126.8" cy="415.6" r="3.9" fill="#6f6f6d" stroke="#fcfcfb" stroke-width="2.0"/>
-<circle cx="428.1" cy="443.8" r="3.9" fill="#6f6f6d" stroke="#fcfcfb" stroke-width="2.0"/>
-<circle cx="622.8" cy="500.6" r="3.9" fill="#6f6f6d" stroke="#fcfcfb" stroke-width="2.0"/>
-<circle cx="817.0" cy="575.5" r="3.9" fill="#6f6f6d" stroke="#fcfcfb" stroke-width="2.0"/>
-<circle cx="887.2" cy="605.0" r="3.9" fill="#6f6f6d" stroke="#fcfcfb" stroke-width="2.0"/>
+<circle cx="428.1" cy="434.5" r="3.9" fill="#0072b2" stroke="#fcfcfb" stroke-width="2.0"/>
+<circle cx="622.8" cy="494.8" r="3.9" fill="#0072b2" stroke="#fcfcfb" stroke-width="2.0"/>
+<circle cx="817.0" cy="578.0" r="3.9" fill="#0072b2" stroke="#fcfcfb" stroke-width="2.0"/>
+<circle cx="887.2" cy="605.0" r="3.9" fill="#0072b2" stroke="#fcfcfb" stroke-width="2.0"/>
+<text x="894.7" y="598.2" font-size="12.8" fill="#0072b2" font-weight="600" style="font-variant-numeric: tabular-nums">20.7</text>
 <text x="30.0" y="504.7" font-size="14.2" fill="#898781" text-anchor="middle" transform="rotate(-90.0 30.0 504.7)">decode tok/s</text>
 <text x="507.0" y="660.0" font-size="14.2" fill="#898781" text-anchor="middle">KV depth (tokens, log scale)</text>
 </svg>

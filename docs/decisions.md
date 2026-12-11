@@ -43,7 +43,7 @@ The d1 models are in `gmlx pull` as `d1-2b` and `d1-omni-2b`, as
 [Images, video and sound](#images-video-and-sound) shows.
 
 Name a decision model in your config and start the server. This file,
-saved as `decisions.yaml`, serves both recommended models:
+saved as `decisions.yaml`, serves DiffusionGemma and OpenJev:
 
 ```yaml
 models:
@@ -60,12 +60,12 @@ server:
 gmlx serve --config decisions.yaml
 ```
 
-On a chat model that is not one of the two, the answers are the model's
-own picks and hold up on clear questions. The `confidence` does not: a stock
-model reports 0.99 or more on nearly every answer, the ones it gets wrong
-included, because its readout has not been calibrated as OpenJev's and
-DiffusionGemma's have. Use its confidence to rank answers, not as a
-probability.
+On a general chat model other than the dedicated decision models above,
+the answers are the model's own picks and hold up on clear questions. The
+`confidence` does not: a stock model reports 0.99 or more on nearly every
+answer, the ones it gets wrong included, because its readout has not been
+calibrated as OpenJev's and DiffusionGemma's have. Use its confidence to
+rank answers, not as a probability.
 
 [Granite Switch](granite-switch.md), in 8B or 30B, answers through
 its own decision prompt and its `decision` adapter, which IBM trained to

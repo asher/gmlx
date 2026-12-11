@@ -244,9 +244,41 @@ def gates_supported(q, v, ba, A_log, dt_bias) -> bool:
             and A_log.dtype in (mx.float32, mx.float16, mx.bfloat16))
 
 
+_KQ_GDN_UNSET = object()
+_kq_gdn_gates = _KQ_GDN_UNSET
+
+
+def _chunk_gates_fn():
+    if not env_bool("GMLX_GDN_CHUNK_NAX", True):
+        return None
+    if mx.default_device() != mx.gpu:
+        return None
+    global _kq_gdn_gates
+    if _kq_gdn_gates is _KQ_GDN_UNSET:
+        fn = None
+        try:
+            import mlx_kquant as kq
+            if (hasattr(kq, "gdn_chunk_gates")
+                    and hasattr(kq, "nax_available")
+                    and kq.nax_available()):
+                fn = kq.gdn_chunk_gates
+        except ImportError:
+            pass
+        _kq_gdn_gates = fn
+    return _kq_gdn_gates
+
+
 def scan_staged_gates(q, k, v, ba, A_log, dt_bias, state, tiled=True):
     """scan_staged with g = compute_g(A_log, a, dt_bias) and beta = sigmoid(b)
     computed in the kernel from ba [1, T, 2 Hv], b's columns then a's."""
+    if (q.shape[0] == 1 and q.shape[1] >= 128 and q.shape[-1] == 128
+            and v.shape[-1] == 128
+            and q.dtype in (mx.bfloat16, mx.float16)
+            and k.dtype == q.dtype and v.dtype == q.dtype
+            and ba.dtype == q.dtype
+            and state.dtype == mx.float32
+            and (fn := _chunk_gates_fn()) is not None):
+        return fn(q, k, v, ba, A_log, dt_bias, state, tiled=tiled)
     return _launch(_kernel(tiled, raw=True), q, k, v, [ba, A_log, dt_bias], state)
 
 
