@@ -1211,3 +1211,38 @@ def test_a_prefill_beside_a_decode_reads_the_buffers_its_last_step_freed_as_room
     assert pd.beside_cap_mb(2048) == 2048
     mx.clear_cache()
     assert pd.beside_cap_mb(2048) == 2048
+
+
+@pytest.mark.parametrize("held", ["table", "build"])
+def test_a_prefill_beside_a_decode_spends_no_room_a_held_table_or_build_holds(
+        held, monkeypatch):
+    """The headroom counts the tables held in memory and the open build
+    credit as room, for the callers that reclaim them first. A prefill
+    beside a decode drops neither before its step allocates, so its size
+    cap is priced on the memory free without them: 2 GiB free beside a
+    63 GiB table or credit takes the prefill caps, as 2 GiB free alone
+    does, and 63 GiB really free takes the top."""
+    import mlx.core as mx
+
+    import gmlx.serve.capacity as capacity
+    import gmlx.stream.table_hold as table_hold
+
+    monkeypatch.setenv("GMLX_PREFILL_SCORE_CAP_GB", "1")
+    monkeypatch.setattr(pd, "untracked_weight_bytes", lambda: 0.0)
+    monkeypatch.setattr(pd, "streamed_tracked_bytes", lambda: 0.0)
+    monkeypatch.setattr(capacity, "_CAP", False)
+    free = {"bytes": 0.0}
+    monkeypatch.setattr(
+        pd, "metal_value",
+        lambda k: (free["bytes"] + mx.get_active_memory()
+                   if k == "max_recommended_working_set_size" else None))
+    hold = 63 * GIB
+    monkeypatch.setattr(table_hold, "reclaimable_bytes",
+                        lambda early=None: hold if held == "table" else 0)
+    monkeypatch.setattr(pd, "_build_credit_locked",
+                        lambda active: hold if held == "build" else 0.0)
+    free["bytes"] = 2 * GIB
+    assert pd.headroom_bytes() == pytest.approx(65 * GIB, rel=1e-3)
+    assert pd.beside_cap_mb(2048) is None
+    free["bytes"] = 63 * GIB
+    assert pd.beside_cap_mb(2048) == 2048
