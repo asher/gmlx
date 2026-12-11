@@ -19,6 +19,7 @@ so generalizing architecture coverage never touches this file.
 
 from __future__ import annotations
 
+import functools
 import os
 import re
 
@@ -42,7 +43,7 @@ from mlx_kquant.nn import (
 )
 
 from .native_fp import NATIVE_FP_CODECS, NATIVE_FP_GEOMETRY
-from .out_scale import wrapped_scale
+from .out_scale import has_out_scale, wrapped_scale
 from . import expert_store
 import gmlx.lora_rows as lora_rows
 from gmlx import mlx_guards
@@ -418,12 +419,10 @@ class _FusedMoeCaps:
         # codecs); absent on older kq builds. GMLX_FUSED_MOE_SHEXP_SPLIT=0
         # keeps such blocks on the fused router alone.
         split_on = os.environ.get("GMLX_FUSED_MOE_SHEXP_SPLIT", "1") != "0"
-        self.shexp_glu_combo = (
-            getattr(kq, "shexp_glu_combo_has_kernel", None)
-            if split_on else None)
-        self.shexp_mix_combo = (
-            getattr(kq, "shexp_mix_combo_has_kernel", None)
-            if split_on else None)
+        self._shexp_glu_fn = getattr(kq, "shexp_glu_combo_has_kernel", None)
+        self._shexp_mix_fn = getattr(kq, "shexp_mix_combo_has_kernel", None)
+        self.shexp_glu_combo = self._shexp_glu_fn if split_on else None
+        self.shexp_mix_combo = self._shexp_mix_fn if split_on else None
         # Whether the folded down gather of a codec pair runs slot-parallel
         # at verify widths; absent on older kq builds.
         self.shexp_mix_sp = getattr(kq, "shexp_mix_slot_parallel", None)
@@ -511,6 +510,46 @@ class _FusedMoeCaps:
         False for a projection with no codec (float experts)."""
         return (self._moe_qf is not None and isinstance(codec, str)
                 and bool(self._moe_qf(codec)))
+
+    @functools.cached_property
+    def shexp_float(self) -> tuple[str, ...]:
+        """Half-float shared-expert codecs supported by this kq build
+        (``("bf16", "f16")`` or empty on older builds). Probed lazily so
+        models with K-quant shared experts never invoke the combo probes."""
+        if self._shexp_glu_fn is None or self._shexp_mix_fn is None:
+            return ()
+        out = []
+        for st in ("bf16", "f16"):
+            try:
+                if (self._shexp_glu_fn("q8_0", st, st)
+                        and self._shexp_mix_fn("q8_0", st)):
+                    out.append(st)
+            except (TypeError, ValueError):
+                continue
+        return tuple(out)
+
+    def shexp_float_ok(self, ec, dc, sg, sd=None, shared_slots=1,
+                       slot_width=0) -> bool:
+        """Whether the kq build folds a half-float shared expert (``sg`` for
+        gate/up and ``sd`` for down) over routed codecs ``ec`` and ``dc``."""
+        sd = sg if sd is None else sd
+        if (not self.shexp_float or sg not in self.shexp_float
+                or sd not in self.shexp_float):
+            return False
+        if self._shexp_glu_fn is None or self._shexp_mix_fn is None:
+            return False
+        try:
+            if shared_slots > 1:
+                return bool(
+                    self._shexp_glu_fn(ec, sg, sg, shared_slots=shared_slots)
+                    and self._shexp_mix_fn(
+                        dc, sd, shared_slots=shared_slots,
+                        slot_width=slot_width))
+            return bool(
+                self._shexp_glu_fn(ec, sg, sg)
+                and self._shexp_mix_fn(dc, sd))
+        except (TypeError, ValueError):
+            return False
 
 
 def _swap_class(m, cache, factory, caps) -> None:
@@ -689,6 +728,99 @@ def _down_scale_kw(down, shexp_down=None):
         if s is not None:
             kw["shexp_scale"] = s
     return kw
+
+
+def _shexp_float_linear(p, *, off: bool = False) -> bool:
+    """Whether ``p`` is a plain bias-free nn.Linear (or _F32RowLinear)
+    without an output scale or active LoRA wrapper."""
+    return ((type(p) is nn.Linear
+             or (isinstance(p, nn.Linear)
+                 and type(p).__name__ == "_F32RowLinear"))
+            and "bias" not in p
+            and not has_out_scale(p)
+            and not wrapped_scale(p)
+            and (off or getattr(p, "_kq_lora", None) is None))
+
+
+def _shexp_codec(p, allow_float: bool = False, *, off: bool = False):
+    """The kq codec string for a shared-expert projection leaf: its
+    ``kquant_type`` for a KQuantLinear, or ``"bf16"`` / ``"f16"`` for a
+    plain half-float nn.Linear when ``allow_float`` is True."""
+    c = getattr(p, "kquant_type", None)
+    if c is not None:
+        return c
+    if not allow_float or not _shexp_float_linear(p, off=off):
+        return None
+    w = getattr(p, "weight", None)
+    if not isinstance(w, mx.array) or w.ndim != 2:
+        return None
+    if w.dtype == mx.bfloat16:
+        return "bf16"
+    if w.dtype == mx.float16:
+        return "f16"
+    return None
+
+
+def _kq_shexp_float_projs(sw, se, caps, *, multi: bool = False,
+                          off: bool = False):
+    """Live half-float shared-expert projections ``(sg, su, sd)`` verified
+    against ``sw``'s routed codecs and geometry, or None."""
+    projs = []
+    for attr in ("gate_proj", "up_proj", "down_proj"):
+        p = getattr(se, attr, None)
+        if isinstance(p, LoRAKQuantLinear) and off:
+            p = p.base
+        projs.append(p)
+    sg, su, sd = projs
+    if not (_shexp_float_linear(sg, off=off)
+            and _shexp_float_linear(su, off=off)
+            and _shexp_float_linear(sd, off=off)):
+        return None
+    # Fast path: reuse verified tuple while modules and weights are unchanged.
+    hit = sw.__dict__.get("_kq_float_shexp_hit")
+    if (hit is not None
+            and hit[0] is sg and hit[1] is su and hit[2] is sd
+            and hit[3] is sg.weight and hit[4] is su.weight
+            and hit[5] is sd.weight
+            and hit[6] is sw.gate_proj.weight and hit[7] is sw.up_proj.weight
+            and hit[8] is sw.down_proj.weight
+            and hit[9] == multi):
+        return sg, su, sd
+    if not caps.shexp_float:
+        return None
+    gc = _shexp_codec(sg, True, off=off)
+    uc = _shexp_codec(su, True, off=off)
+    sdc = _shexp_codec(sd, True, off=off)
+    if gc is None or gc != uc or sdc is None:
+        return None
+    if gc not in caps.shexp_float or sdc not in caps.shexp_float:
+        return None
+    ec = getattr(sw.gate_proj, "kquant_type", None)
+    dc = getattr(sw.down_proj, "kquant_type", None)
+    if (ec is None or dc is None
+            or ec != getattr(sw.up_proj, "kquant_type", None)
+            or sw.up_proj.weight.shape != sw.gate_proj.weight.shape):
+        return None
+    d_in = _kq_wire_k(sw.gate_proj.weight, ec)
+    inter = sw.gate_proj.weight.shape[1]
+    d_out = sw.down_proj.weight.shape[1]
+    if d_in <= 0 or d_in % 32 or inter % 32 or d_out % 8:
+        return None
+    k = sg.weight.shape[0] // inter
+    if k < 1 or (not multi and k != 1):
+        return None
+    if (sg.weight.shape != (k * inter, d_in)
+            or su.weight.shape != (k * inter, d_in)
+            or sd.weight.shape != (d_out, k * inter)):
+        return None
+    if not caps.shexp_float_ok(ec, dc, gc, sdc, shared_slots=k,
+                               slot_width=inter):
+        return None
+    object.__setattr__(
+        sw, "_kq_float_shexp_hit",
+        (sg, su, sd, sg.weight, su.weight, sd.weight,
+         sw.gate_proj.weight, sw.up_proj.weight, sw.down_proj.weight, multi))
+    return sg, su, sd
 
 
 def _kq_member_projs(*owners, off=False):
@@ -1013,13 +1145,16 @@ def _make_fused_kquant(base_cls, caps):
 
         def _kq_shexp_projs(self):
             """The stamped shared expert's projections, or None without a
-            stamp. A stamp whose shared expert holds an adapted projection
-            is dropped here, so this call and every later one leave the
-            shared expert to the caller, which calls it with its adapter."""
+            stamp. A stamp whose shared expert holds an adapted or
+            unsupported projection is dropped here, so this call and every
+            later one leave the shared expert to the caller, which calls it
+            with its adapter."""
             se = getattr(self, "_kq_shexp_mod", None)
             if se is None:
                 return None
             projs = _kq_member_projs(se)
+            if projs is None:
+                projs = _kq_shexp_float_projs(self, se, caps, multi=True)
             if projs is None:
                 object.__setattr__(self, "_kq_shexp_mod", None)
             return projs
@@ -1065,8 +1200,9 @@ def _make_fused_kquant(base_cls, caps):
             se = self._kq_shexp_projs() if scores is not None else None
             if se is not None:
                 sg, su, _ = se
-                skw = ({"shexp_kquant_type": sg.kquant_type}
-                       if sg.kquant_type != gate.kquant_type else {})
+                sgc = _shexp_codec(sg, True, off=True)
+                skw = ({"shexp_kquant_type": sgc}
+                       if sgc != gate.kquant_type else {})
                 return kq.moe_glu_gather_shexp_kq(
                     x.reshape(t, d_in), gate.weight, up.weight,
                     sg.weight, su.weight,
@@ -1100,8 +1236,9 @@ def _make_fused_kquant(base_cls, caps):
                         [sc, mx.ones((t, h.shape[1] - k), dtype=sc.dtype)],
                         axis=-1)
                 sd = se[2]
-                skw = ({"shexp_kquant_type": sd.kquant_type}
-                       if sd.kquant_type != down.kquant_type else {})
+                sdc = _shexp_codec(sd, True, off=True)
+                skw = ({"shexp_kquant_type": sdc}
+                       if sdc != down.kquant_type else {})
                 y = kq.gather_qmv_mix_kq(
                     h, down.weight, sd.weight,
                     down.kquant_type, idx, sc, **skw,
@@ -1567,8 +1704,10 @@ def _kq_shexp_glu_split(m, caps):
     """Whether a foldable block's shared gate and up tensors need the
     split-codec GLU gather (codecs outside the experts' own and the
     upcast set)."""
-    gc = m.shared_expert.gate_proj.kquant_type
-    uc = m.shared_expert.up_proj.kquant_type
+    gc = getattr(m.shared_expert.gate_proj, "kquant_type", None)
+    uc = getattr(m.shared_expert.up_proj, "kquant_type", None)
+    if gc is None or uc is None:
+        return False
     return not (gc == uc and gc in (
         m.switch_mlp.gate_proj.kquant_type,) + caps.shexp_upcast)
 
@@ -1621,32 +1760,45 @@ def _eligible_kq_block(m, caps):
     if _kq_wire_k(sw.down_proj.weight, sw.down_proj.kquant_type) != inter:
         return False
     se = m.shared_expert
-    # unquantized shared expert (e.g. the qwen4exp MTP companion keeps its
-    # dense tensors bf16) stays on the unfused path
-    for attr in ("gate_proj", "up_proj", "down_proj"):
-        if not hasattr(getattr(se, attr), "kquant_type"):
-            return False
     ec, dc = sw.gate_proj.kquant_type, sw.down_proj.kquant_type
-    gc, uc = se.gate_proj.kquant_type, se.up_proj.kquant_type
-    sdc = se.down_proj.kquant_type
-    if not (gc == uc and gc in (ec,) + _KQ_SHEXP_UPCAST):
-        if caps.shexp_glu_combo is None or not caps.shexp_glu_combo(ec, gc, uc):
-            return False
-    if sdc not in (dc,) + _KQ_SHEXP_UPCAST:
-        if caps.shexp_mix_combo is None or not caps.shexp_mix_combo(dc, sdc):
-            return False
-    for proj, stack in ((se.gate_proj, sw.gate_proj),
-                        (se.up_proj, sw.up_proj),
-                        (se.down_proj, sw.down_proj)):
-        if not _kq_dense(proj, (proj.kquant_type,)):
-            return False
-        # shape-matched in each side's own codec wire bytes
-        if proj.weight.shape[0] != stack.weight.shape[1]:
-            return False
-        if (_kq_wire_k(proj.weight, proj.kquant_type)
-                != _kq_wire_k(stack.weight, stack.kquant_type)):
-            return False
-    return True
+    if all(hasattr(getattr(se, a), "kquant_type")
+           for a in ("gate_proj", "up_proj", "down_proj")):
+        gc, uc = se.gate_proj.kquant_type, se.up_proj.kquant_type
+        sdc = se.down_proj.kquant_type
+        if not (gc == uc and gc in (ec,) + _KQ_SHEXP_UPCAST):
+            if caps.shexp_glu_combo is None or not caps.shexp_glu_combo(ec, gc, uc):
+                return False
+        if sdc not in (dc,) + _KQ_SHEXP_UPCAST:
+            if caps.shexp_mix_combo is None or not caps.shexp_mix_combo(dc, sdc):
+                return False
+        for proj, stack in ((se.gate_proj, sw.gate_proj),
+                            (se.up_proj, sw.up_proj),
+                            (se.down_proj, sw.down_proj)):
+            if not _kq_dense(proj, (proj.kquant_type,)):
+                return False
+            # shape-matched in each side's own codec wire bytes
+            if proj.weight.shape[0] != stack.weight.shape[1]:
+                return False
+            if (_kq_wire_k(proj.weight, proj.kquant_type)
+                    != _kq_wire_k(stack.weight, stack.kquant_type)):
+                return False
+        return True
+    # Half-float shared expert (bf16 / f16): install runs before load_weights
+    # when the projections hold float32 placeholders, so geometry and kernel
+    # availability are checked here and live dtypes are checked at forward.
+    if not caps.shexp_float or d_in % 32 or inter % 32:
+        return False
+    if sw.up_proj.weight.shape != sw.gate_proj.weight.shape:
+        return False
+    if not any(caps.shexp_float_ok(ec, dc, st) for st in caps.shexp_float):
+        return False
+    if not all(_shexp_float_linear(getattr(se, a))
+               for a in ("gate_proj", "up_proj", "down_proj")):
+        return False
+    d_out = sw.down_proj.weight.shape[1]
+    return (se.gate_proj.weight.shape == (inter, d_in)
+            and se.up_proj.weight.shape == (inter, d_in)
+            and se.down_proj.weight.shape == (d_out, inter))
 
 
 def _eligible_kq_router_block(m, caps):
@@ -1685,14 +1837,23 @@ def _make_fused_block(base_cls, caps):
 
         def _kq_fold_projs(self):
             """The six projections the fold reads, or None when an adapted
-            member has a slot on in this forward."""
+            member has a slot on in this forward or a float shared expert's
+            live weight dtype is not half-float."""
             slots = self.__dict__.get("_kq_lora_slots")
-            if slots is None:
-                return _kq_member_projs(self.switch_mlp, self.shared_expert)
-            if not lora_rows.all_off(slots):
+            off = False
+            if slots is not None:
+                if not lora_rows.all_off(slots):
+                    return None
+                off = True
+            sw_projs = _kq_member_projs(self.switch_mlp, off=off)
+            if sw_projs is None:
                 return None
-            return _kq_member_projs(
-                self.switch_mlp, self.shared_expert, off=True)
+            se_projs = _kq_member_projs(self.shared_expert, off=off)
+            if se_projs is not None:
+                return sw_projs + se_projs
+            se_projs = _kq_shexp_float_projs(
+                self.switch_mlp, self.shared_expert, caps, off=off)
+            return None if se_projs is None else sw_projs + se_projs
 
         def _kq_router(self):
             """The router + shared-gate weight for the one-dispatch router,
@@ -1892,19 +2053,22 @@ def _make_fused_block(base_cls, caps):
                     h, store.dw, sd.weight, wd.kquant_type, inds, sc,
                     store.slots, store.d, shexp_kquant_type=sd.kquant_type)
                 return y.reshape(x.shape)
+            sgc = _shexp_codec(sg, True, off=True)
+            suc = _shexp_codec(su, True, off=True)
+            sdc = _shexp_codec(sd, True, off=True)
             skw = {}
-            if sg.kquant_type != wg.kquant_type:
-                skw = {"shexp_kquant_type": sg.kquant_type}
-            if su.kquant_type != sg.kquant_type:
-                skw = {"shexp_kquant_type": sg.kquant_type,
-                       "shexp_up_kquant_type": su.kquant_type}
+            if sgc != wg.kquant_type:
+                skw = {"shexp_kquant_type": sgc}
+            if suc != sgc:
+                skw = {"shexp_kquant_type": sgc,
+                       "shexp_up_kquant_type": suc}
             h = kq.moe_glu_gather_shexp_kq(
                 xf, wg.weight, wu.weight, sg.weight, su.weight,
                 wg.kquant_type, inds, act="silu", **skw,
                 **_glu_scale_kw(self, wg, wu, (sg, su)))
             skw = {}
-            if sd.kquant_type != wd.kquant_type:
-                skw = {"shexp_kquant_type": sd.kquant_type}
+            if sdc != wd.kquant_type:
+                skw = {"shexp_kquant_type": sdc}
             y = kq.gather_qmv_mix_kq(
                 h, wd.weight, sd.weight, wd.kquant_type, inds, sc, **skw,
                 **_down_scale_kw(wd, sd))
@@ -1960,7 +2124,7 @@ def _install_kq_block_fusion(model, caps) -> int:
         if type(m.gate) is nn.Linear and hasattr(caps.kq, "skinny_matmul"):
             _swap_class(m.gate, gates, _make_f32_router_gate, caps)
         object.__setattr__(m, "_kq_router_want", caps.router_ok)
-        if fold:
+        if fold and hasattr(m.shared_expert.gate_proj, "kquant_type"):
             expert_store.register(m, expert_store.default_type_of(model))
         if not fold:
             object.__setattr__(m, "_kq_shexp_fold", False)
@@ -2006,13 +2170,31 @@ def _shexp_fold_ok(sw, se, caps):
     # act(gate) * up with the kernel epilogue's own activation only
     if hasattr(se, "activation"):
         return False
-    # the GLU gather runs both shexp slots with one codec
-    if se.gate_proj.kquant_type != se.up_proj.kquant_type:
-        return False
     # A shared expert k routed experts wide (Flint: 1024 next to 512) rides
     # the gathers as k slots, where the kq build has those kernels.
     k = se.gate_proj.weight.shape[0] // inter
     if k < 1 or se.gate_proj.weight.shape[0] != k * inter:
+        return False
+    if not all(hasattr(getattr(se, a), "kquant_type")
+               for a in ("gate_proj", "up_proj", "down_proj")):
+        ec, dc = sw.gate_proj.kquant_type, sw.down_proj.kquant_type
+        if (not caps.shexp_float or ec != sw.up_proj.kquant_type
+                or sw.up_proj.weight.shape != sw.gate_proj.weight.shape
+                or d_in % 32 or inter % 32):
+            return False
+        if not all(_shexp_float_linear(getattr(se, a))
+                   for a in ("gate_proj", "up_proj", "down_proj")):
+            return False
+        d_out = sw.down_proj.weight.shape[1]
+        if (se.gate_proj.weight.shape != (k * inter, d_in)
+                or se.up_proj.weight.shape != (k * inter, d_in)
+                or se.down_proj.weight.shape != (d_out, k * inter)):
+            return False
+        return any(caps.shexp_float_ok(ec, dc, st, shared_slots=k,
+                                       slot_width=inter)
+                   for st in caps.shexp_float)
+    # the GLU gather runs both shexp slots with one codec
+    if se.gate_proj.kquant_type != se.up_proj.kquant_type:
         return False
     # Routed gate and up in different codecs: the build lists the pair
     # with this shared expert.

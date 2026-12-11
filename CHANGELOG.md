@@ -8,6 +8,10 @@ adhere to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- `scripts/check_static.py` runs the CI static suite locally (ruff, vendor
+  checks, docs, test timing, coverage, and pyright, with optional `--docs`
+  and `--tests` modes), and `scripts/gate.py run` runs the static checks
+  before the GPU gate.
 - Hy4-flash drafts with its DFly2 drafter, from `--draft-gguf` or the
   model's folder, which decodes code output about a third faster.
 - A model's `tables` key picks where its lookup tables live: `memory` holds
@@ -15,6 +19,13 @@ adhere to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Changed
 
+- MoE models with K-quant routed experts and bfloat16 or float16 shared
+  experts (such as Qwen4-35B-A3B UD-Q8_K_XL) fold their shared experts into
+  the fused MoE gathers and avoid per-batch weight rereads in verify
+  projections.
+- Qwen4-35B-A3B prefills long prompts 6 to 11% faster on Apple Silicon with
+  chunk-parallel NAX GDN scans, fused prefill hyper-connection kernels,
+  vectorized GDN prep/gate kernels, and GPU router top-k.
 - Qwen4-35B-A3B decodes faster at single-stream and concurrent batches across
   plain, native MTP and DFlash 2 modes on Apple Silicon.
 - Qwen3.5, Qwen3.6 and other hybrid models reuse an identical prompt of 32

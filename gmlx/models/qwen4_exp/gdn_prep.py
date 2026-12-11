@@ -30,24 +30,27 @@ _PREPARE = """
     const uint keep = uint(Kn) - 1u;
     const uint c0 = tid * 4u;
     const uint head = c0 / 128u;
-    InT act[4];
+    float conv[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    for (uint j = 0; j < uint(Kn); ++j) {
+      const uint r = t + j;
+      const vec<InT, 4> xv = *reinterpret_cast<const device vec<InT, 4> *>(
+          r < keep ? (conv_state + size_t(r) * C + c0)
+                   : (rows + size_t(r - keep) * C + c0));
+      for (uint i = 0; i < 4u; ++i)
+        conv[i] += static_cast<float>(xv[i]) * w[(c0 + i) * uint(Kn) + j];
+    }
+    vec<InT, 4> act;
     float acc = 0.0f;
     for (uint i = 0; i < 4u; ++i) {
-      const uint c = c0 + i;
-      float conv = 0.0f;
-      for (uint j = 0; j < uint(Kn); ++j) {
-        const uint r = t + j;
-        const InT xin = r < keep ? conv_state[size_t(r) * C + c] : rows[size_t(r - keep) * C + c];
-        conv += static_cast<float>(xin) * w[c * uint(Kn) + j];
-      }
-      const InT x = static_cast<InT>(conv);
-      act[i] = x * gdnp_sigmoid(x);
-      const float xf = act[i];
+      const InT x = static_cast<InT>(conv[i]);
+      const InT a = x * gdnp_sigmoid(x);
+      act[i] = a;
+      const float xf = a;
       acc += xf * xf;
     }
     if (head >= 2u * uint(Hk)) {
       const size_t base = size_t(t) * (C - 2u * uint(Hk) * 128u) + (c0 - 2u * uint(Hk) * 128u);
-      for (uint i = 0; i < 4u; ++i) v[base + i] = act[i];
+      *reinterpret_cast<device vec<InT, 4> *>(v + base) = act;
       return;
     }
     acc = simd_sum(acc);
@@ -55,14 +58,12 @@ _PREPARE = """
     const bool is_q = head < uint(Hk);
     const InT scale = is_q ? sq : sk;
     const uint hk = is_q ? head : head - uint(Hk);
-    InT n[4];
+    vec<InT, 4> n;
     for (uint i = 0; i < 4u; ++i) n[i] = scale * static_cast<InT>(act[i] * inv);
     // Value head hv reads key head hv % Hk: Rn copies, Hk heads apart.
     for (uint rep = 0; rep < uint(Rn); ++rep) {
       const size_t base = ((size_t(t) * uint(Rn) + rep) * uint(Hk) + hk) * 128u + c0 % 128u;
-      for (uint i = 0; i < 4u; ++i) {
-        if (is_q) q[base + i] = n[i]; else k[base + i] = n[i];
-      }
+      *reinterpret_cast<device vec<InT, 4> *>((is_q ? q : k) + base) = n;
     }
 """
 
@@ -71,17 +72,22 @@ _GATE = """
     const uint t = thread_position_in_grid.y;
     const size_t base = (size_t(t) * uint(Hv) * 32u + tid) * 4u;
     const uint d0 = (tid % 32u) * 4u;
+    const vec<InT, 4> yv = *reinterpret_cast<const device vec<InT, 4> *>(y + base);
+    const vec<InT, 4> zv = *reinterpret_cast<const device vec<InT, 4> *>(z + base);
+    const vec<InT, 4> wv = *reinterpret_cast<const device vec<InT, 4> *>(wt + d0);
     float acc = 0.0f;
     for (uint i = 0; i < 4u; ++i) {
-      const float xi = y[base + i];
+      const float xi = yv[i];
       acc += xi * xi;
     }
     acc = simd_sum(acc);
     const float inv = metal::precise::rsqrt(acc / 128u + eps);
+    vec<InT, 4> ov;
     for (uint i = 0; i < 4u; ++i) {
-      const InT n = wt[d0 + i] * static_cast<InT>(y[base + i] * inv);
-      out[base + i] = n * gdnp_sigmoid(z[base + i]);
+      const InT n = wv[i] * static_cast<InT>(yv[i] * inv);
+      ov[i] = n * gdnp_sigmoid(zv[i]);
     }
+    *reinterpret_cast<device vec<InT, 4> *>(out + base) = ov;
 """
 
 _DTYPES = (mx.bfloat16, mx.float16)
@@ -121,12 +127,13 @@ def prepare(conv_state, rows, weight, hk, eps, q_scale, k_scale, tile=1):
     kern = _kernel("gdn_prefill_prepare",
                    ["conv_state", "rows", "w", "eps", "sq", "sk"],
                    ["q", "k", "v"], _PREPARE)
+    tg = 128 if (C // 4) % 128 == 0 else 32
     return kern(
         inputs=[conv_state, rows, weight, mx.array(eps, dtype=mx.float32),
                 mx.array(q_scale, dtype=dt), mx.array(k_scale, dtype=dt)],
         template=[("InT", dt), ("Cn", C), ("Kn", weight.shape[1]),
                   ("Hk", hk), ("Rn", tile)],
-        grid=(C // 4, T, 1), threadgroup=(32, 1, 1),
+        grid=(C // 4, T, 1), threadgroup=(tg, 1, 1),
         output_shapes=[(1, T, hk * tile, 128), (1, T, hk * tile, 128),
                        (1, T, C // 128 - 2 * hk, 128)],
         output_dtypes=[dt, dt, dt],
@@ -145,9 +152,10 @@ def gate(y, z, weight, eps):
     """rms_norm(y, weight) * sigmoid(z) on y, z [1, T, Hv, 128]."""
     _, T, hv, _ = y.shape
     kern = _kernel("gdn_prefill_gate", ["y", "z", "wt", "eps"], ["out"], _GATE)
+    tg = 128 if (hv * 32) % 128 == 0 else 32
     return kern(
         inputs=[y, z, weight, mx.array(eps, dtype=mx.float32)],
         template=[("InT", y.dtype), ("Hv", hv)],
-        grid=(hv * 32, T, 1), threadgroup=(32, 1, 1),
+        grid=(hv * 32, T, 1), threadgroup=(tg, 1, 1),
         output_shapes=[y.shape], output_dtypes=[y.dtype],
     )[0]

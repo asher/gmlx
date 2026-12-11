@@ -26,9 +26,14 @@ python scripts/gate.py run      # meanwhile, on the Mac
 git push                        # publishes the result
 ```
 
-`run` tests the committed HEAD, so commit first. It records a pass or a
-failure for the commit's tree, and the second `git push` publishes it. When
-CI ends, it reads the result and sets `gate/gpu`.
+`run` tests the committed HEAD, so commit first. It runs
+`scripts/check_static.py` (ruff, vendor copy checks, docs and timing
+checks, arch coverage and pyright) before starting the GPU suite, so a
+static failure aborts right away without recording a gate result. Pass
+`--no-static` only when you need to skip that preflight. Once the GPU
+suite finishes, `run` records a pass or a failure for the commit's tree,
+and the second `git push` publishes it. When CI ends, it reads the result
+and sets `gate/gpu`.
 
 When the gate ends after CI, nothing reads the result yet. Push again, or
 refresh the status:

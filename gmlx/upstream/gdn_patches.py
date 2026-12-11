@@ -2316,11 +2316,20 @@ def _float_weight(linear):
 
 
 def _bf16_verify_linear(linear, x):
-    """Route bf16 nn.Linear through _f16_head_gemv at M>1.  At M=1, when the
-    Metal kernel is unavailable, or for a linear without a float weight,
-    falls back to the module's own forward."""
-    if x.shape[1] > 1 and _F16_HEAD_GEMV is not None and _float_weight(linear) is not None:
-        out = _f16_head_gemv(x, linear.weight)
+    """Route plain nn.Linear through _f16_head_gemv at M>1. Subclasses that
+    own a faster small-row route (such as _F32RowLinear) keep their own
+    forward; when B > 1 and B * M <= 8, flatten B into the row axis so the
+    weight is read once across the batch."""
+    if (type(linear) is nn.Linear and x.shape[1] > 1
+            and _F16_HEAD_GEMV is not None
+            and _float_weight(linear) is not None):
+        B, M, Kd = x.shape
+        if B > 1 and B * M <= 8:
+            out = _f16_head_gemv(
+                x.reshape(1, B * M, Kd), linear.weight
+            ).reshape(B, M, -1)
+        else:
+            out = _f16_head_gemv(x, linear.weight)
         b = getattr(linear, "bias", None)
         if b is not None:
             out = out + b
@@ -2476,7 +2485,10 @@ def _gdn_fused_verify_body(self, inputs, mask, cache, gdn_sink, *, records=False
             axis=-1)
     elif cba[1] is not None:
         # The one-kernel verify computes b and a itself.
-        ba = None if v2 else _f16_head_gemv(inputs, cba[1])
+        ba = (None if v2
+              else (_f16_head_gemv(inputs.reshape(1, B * S, -1), cba[1]).reshape(B, S, -1)
+                    if B > 1 and B * S <= 8
+                    else _f16_head_gemv(inputs, cba[1])))
     elif (ba_kq := _gdn_ba_kq(self)) is not None:
         if v2 and (ba_q8_verify_w := _gdn_ba_q8_weight(self, inputs)) is not None:
             ba = None
@@ -2502,7 +2514,9 @@ def _gdn_fused_verify_body(self, inputs, mask, cache, gdn_sink, *, records=False
             return out
     if ba is None:
         if cba[1] is not None:
-            ba = _f16_head_gemv(inputs, cba[1])
+            ba = (_f16_head_gemv(inputs.reshape(1, B * S, -1), cba[1]).reshape(B, S, -1)
+                  if B > 1 and B * S <= 8
+                  else _f16_head_gemv(inputs, cba[1]))
         else:
             ba = _gdn_ba_kq(self)(inputs)
     b = ba[..., : self.num_v_heads]

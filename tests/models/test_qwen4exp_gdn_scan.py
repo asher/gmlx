@@ -81,10 +81,13 @@ def test_shapes_the_staged_scan_does_not_take():
 @pytest.mark.parametrize("dtype", [mx.bfloat16, mx.float16, mx.float32])
 @pytest.mark.parametrize("t", [2, 17, 45, 300])
 @pytest.mark.parametrize("tiled", [True, False])
-def test_scan_gates_have_the_bits_of_compute_g_and_sigmoid(t, tiled, dtype):
+def test_scan_gates_have_the_bits_of_compute_g_and_sigmoid(
+        t, tiled, dtype, monkeypatch):
     """The gates computed in the kernel from the joined b | a rows, over
     softplus inputs from deep negative to deep positive."""
     from gmlx._vendor.mlx_lm.models.gated_delta import compute_g
+
+    monkeypatch.setenv("GMLX_GDN_CHUNK_NAX", "0")
 
     q, k, v, _, _, s0 = _inputs(t, seed=t + 7, dtype=dtype)
     rng = np.random.default_rng(t)

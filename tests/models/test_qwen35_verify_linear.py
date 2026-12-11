@@ -264,3 +264,47 @@ def test_an_adapted_linear_takes_its_own_forward(monkeypatch):
         fn(base)
         assert len(calls) == 1
         calls.clear()
+
+
+def test_bf16_verify_linear_delegates_subclasses_and_flattens_small_batches(
+        monkeypatch):
+    """Subclasses of nn.Linear keep their own forward; plain nn.Linear
+    flattens B > 1 with B * M <= 8 into one batch so the weight is read
+    once."""
+    gemv_shapes = []
+    sub_calls = []
+
+    def gemv(x, w):
+        gemv_shapes.append(x.shape)
+        return x @ w.T
+
+    class _SubLinear(nn.Linear):
+        def __call__(self, x):
+            sub_calls.append(x.shape)
+            return super().__call__(x)
+
+    monkeypatch.setattr(gp, "_F16_HEAD_GEMV", object())
+    monkeypatch.setattr(gp, "_f16_head_gemv", gemv)
+    mx.random.seed(11)
+    plain = nn.Linear(64, 128, bias=False)
+    plain.weight = plain.weight.astype(mx.bfloat16)
+    sub = _SubLinear(64, 128, bias=False)
+    sub.weight = plain.weight
+
+    x_small = mx.random.normal((4, 2, 64)).astype(mx.bfloat16)
+    out_sub = gp._bf16_verify_linear(sub, x_small)
+    assert gemv_shapes == []
+    assert sub_calls == [(4, 2, 64)]
+    assert mx.allclose(out_sub, plain(x_small)).item()
+
+    out_flat = gp._bf16_verify_linear(plain, x_small)
+    assert gemv_shapes == [(1, 8, 64)]
+    assert out_flat.shape == (4, 2, 128)
+    assert mx.allclose(out_flat, plain(x_small)).item()
+
+    gemv_shapes.clear()
+    x_wide = mx.random.normal((4, 4, 64)).astype(mx.bfloat16)
+    out_wide = gp._bf16_verify_linear(plain, x_wide)
+    assert gemv_shapes == [(4, 4, 64)]
+    assert out_wide.shape == (4, 4, 128)
+    assert mx.allclose(out_wide, plain(x_wide)).item()
