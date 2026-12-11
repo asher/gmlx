@@ -246,3 +246,50 @@ def test_a_sampler_without_row_keys_keeps_the_seed_in_its_key(monkeypatch):
     rs = _RG()._row_settings(GenerationArguments(temperature=0.7, seed=9))
     assert rs.sampler.seed == 9 and rs.seed is None
     assert rs.key[-1] == ("seed", 9)
+
+
+def test_generation_batch_skips_logsumexp_when_row_sampler_accepts_raw_logits(
+        monkeypatch):
+    """Verify ar.py skips full-vocab logsumexp when all bound samplers are
+    shift-invariant (accepts_raw_logits=True), and runs it otherwise."""
+    from types import SimpleNamespace
+    import mlx.core as mx
+    from gmlx._vendor.mlx_vlm.generate import ar
+
+    calls = []
+    real_lse = mx.logsumexp
+
+    def spy_lse(*a, **kw):
+        calls.append(a[0].shape)
+        return real_lse(*a, **kw)
+
+    monkeypatch.setattr(ar.mx, "logsumexp", spy_lse)
+
+    def run_once(accepts_raw: bool):
+        calls.clear()
+
+        class _Samp:
+            accepts_raw_logits = accepts_raw
+
+            def __call__(self, lp):
+                return mx.argmax(lp, axis=-1)
+
+        rs = RowSettings(key=("s", accepts_raw), sampler=_Samp())
+        batch = object.__new__(ar.GenerationBatch)
+        batch.uids = [1]
+        batch._row_settings = {1: rs}
+        batch._default_row_settings = rs
+        batch.prompt_cache = []
+        batch.logits_processors = []
+        batch._num_tokens = [0]
+        batch._language_model = lambda x, cache=None, **kw: SimpleNamespace(
+            logits=mx.zeros((1, 1, 16), dtype=mx.bfloat16)
+        )
+        toks, raw = batch._forward_and_sample(
+            mx.array([0], dtype=mx.int32), {}, wants_lp=False, k=0
+        )
+        mx.eval(toks)
+        return len(calls), raw
+
+    assert run_once(True) == (0, None)
+    assert run_once(False) == (1, None)

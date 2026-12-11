@@ -452,6 +452,36 @@ _REG_EPI_SRC = r"""
         mixed[d] = MT(m * 0.25f);
     }
 """
+_REG_EPI_HALF_SRC = _REG_EPI_SRC.replace(
+    "    constexpr int ROWB = NB * 34;\n", ""
+).replace(
+    "    const device uint8_t* wrow = wu + (size_t)(s * D + d) * ROWB;\n",
+    "    const device H* wrow = wu + (size_t)(s * D + d) * LRR;\n"
+).replace(
+    r"""    for (int b = q; b < NB; b += 8) {
+        const device uint8_t* ba = wrow + b * 34;
+        const float dsc = float(*(const device half*)ba);
+        #pragma unroll
+        for (int c = 0; c < 8; c++) {
+            const packed_char4 w4 = *((const device packed_char4*)(ba + 2 + c * 4));
+            const float4 wq = float4(float(w4.x), float(w4.y), float(w4.z), float(w4.w));
+            const float4 l = float4(los4[b * 8 + c]);
+            const float dt = metal::fma(l.w, wq.w, metal::fma(
+                l.z, wq.z, metal::fma(l.y, wq.y, l.x * wq.x)));
+            acc = metal::fma(dsc, dt, acc);
+        }
+    }""",
+    r"""    for (int b = q; b < NB; b += 8) {
+        const device vec<H, 4>* wb = (const device vec<H, 4>*)(wrow + b * 32);
+        #pragma unroll
+        for (int c = 0; c < 8; c++) {
+            const float4 wq = float4(wb[c]);
+            const float4 l = float4(los4[b * 8 + c]);
+            acc = metal::fma(l.w, wq.w, metal::fma(
+                l.z, wq.z, metal::fma(l.y, wq.y, metal::fma(l.x, wq.x, acc))));
+        }
+    }"""
+)
 _REG_STORE = "            if (!down) hn[s * D + kk + i] = hv;\n"
 # The regrouped form's launch: down rows a front threadgroup, simdgroups
 # an epilogue threadgroup (Z2 hc-lane probe, Apple M5 Ultra).
@@ -569,6 +599,11 @@ def _kernels():
     k["reg16"] = mk("gmlx_q4_hcf_reg_epi16", reg_ins,
                     ["mixed", "inj", "mixed16"],
                     _REG_EPI_SRC.replace(_WRITE, _WRITE + _WRITE16))
+    k["reg_half"] = mk("gmlx_q4_hcf_reg_epi_half", reg_ins, ["mixed", "inj"],
+                       _REG_EPI_HALF_SRC)
+    k["reg_half16"] = mk("gmlx_q4_hcf_reg_epi_half16", reg_ins,
+                         ["mixed", "inj", "mixed16"],
+                         _REG_EPI_HALF_SRC.replace(_WRITE, _WRITE + _WRITE16))
     return k
 
 
@@ -580,8 +615,9 @@ def _calls(kind: str, lanes: int, comb: bool, mt, both: bool, h, gamma, wd,
     has checked: (mixed, inject), then the streams with a combine, then
     the copy with ``both``."""
     kern = _kernels()
-    if kind == "reg":
-        return _reg_calls(kern, comb, mt, both, h, gamma, wd, wi, e, wu, *c)
+    if kind in ("reg", "reg_half"):
+        return _reg_calls(kern, kind == "reg_half", comb, mt, both, h, gamma,
+                          wd, wi, e, wu, *c)
     D = h.shape[-1]
     LR = wd.shape[0]
     H = gamma.dtype
@@ -626,7 +662,7 @@ def _calls(kind: str, lanes: int, comb: bool, mt, both: bool, h, gamma, wd,
     return (m[0], inj) + ((outs[3],) if comb else ()) + tuple(m[1:])
 
 
-def _reg_calls(kern, comb, mt, both, h, gamma, wd, wi, e, wu, *c):
+def _reg_calls(kern, wu_half, comb, mt, both, h, gamma, wd, wi, e, wu, *c):
     """_calls of the regrouped form."""
     D = h.shape[-1]
     LR = wd.shape[0]
@@ -641,7 +677,9 @@ def _reg_calls(kern, comb, mt, both, h, gamma, wd, wi, e, wu, *c):
         output_dtypes=[f32, f32] + ([f32] if comb else []))
     hs = outs[2] if comb else h
     shape = (*hshape[:-2], D)
-    m = kern["reg16" if both else "reg"](
+    ek = ("reg_half16" if both else "reg_half") if wu_half else (
+        "reg16" if both else "reg")
+    m = kern[ek](
         inputs=[outs[0], outs[1], wu, hs, gamma, e],
         template=[("D", D), ("LRR", LR), ("H", H), ("MT", mt),
                   ("ESG", _ESG)],
@@ -662,21 +700,23 @@ def _fold_fn(kind: str, lanes: int, comb: bool, mt, both: bool = False):
 _REG_OK: dict = {}
 
 
-def _reg_launches(gamma, wd, wi, e, wu, mt, both: bool) -> bool:
+def _reg_launches(gamma, wd, wi, e, wu, mt, both: bool,
+                  wu_half: bool = False) -> bool:
     """Whether the regrouped form's kernels run on this GPU for these
     weights' shapes and dtypes, tried once: its epilogue launches
     threadgroups of 32 * _ESG threads, and a pipeline compiled to a lower
     ceiling raises at eval. A mixer whose launch fails keeps kq's form."""
     D = gamma.size // 4
-    key = (D, wd.shape[0], gamma.dtype, mt, both)
+    key = (D, wd.shape[0], gamma.dtype, wu.dtype, mt, both)
     ok = _REG_OK.get(key)
     if ok is None:
         h = mx.zeros((4, D), dtype=mx.float32)
         c = (mx.zeros((D,), dtype=mt), mx.zeros((4,), dtype=mx.float32))
+        rk = "reg_half" if wu_half else "reg"
         try:
             for comb, b16 in ((False, False), (True, False)) + (
                     ((True, True),) if both else ()):
-                guard.eval(_calls("reg", 0, comb, mt, b16, h, gamma, wd, wi,
+                guard.eval(_calls(rk, 0, comb, mt, b16, h, gamma, wd, wi,
                                   e, wu, *(c if comb else ())),
                            site="hc-fold-probe", owner="scratch")
             ok = True
@@ -717,11 +757,13 @@ def plan(gamma, wd, wi, wu, eps, mixed_dtype=None, form=None):
     D = K // 4
     LR = wd.shape[0] if wd.ndim == 2 else 0
     H = gamma.dtype
+    wu_q8 = wu.dtype == mx.uint8 and wu.shape == (K, LR // 32 * 34)
+    wu_half = wu.dtype == H and wu.shape == (K, LR)
     if (K % 4 or D % 256 or not 256 <= D <= 4096
             or LR % 32 or not 32 <= LR <= 512 or H not in _HALF
             or wd.dtype != mx.uint8 or wd.shape != (LR, K // 32 * 34)
             or wi.dtype != mx.float32 or wi.shape != (4, K)
-            or wu.dtype != mx.uint8 or wu.shape != (K, LR // 32 * 34)
+            or not (wu_q8 or wu_half)
             or (mixed_dtype is not None and mixed_dtype != H)):
         return None
     if form is None:
@@ -729,16 +771,23 @@ def plan(gamma, wd, wi, wu, eps, mixed_dtype=None, form=None):
         if form is None:
             return None
     kind, lanes = form
+    if wu_half and kind != "reg":
+        return None
     mt = mx.float32 if mixed_dtype is None else mixed_dtype
     e = _EPS.get(eps)
     if e is None:
         e = _EPS[eps] = mx.array([eps], dtype=mx.float32)
-    if kind == "reg" and not _reg_launches(gamma, wd, wi, e, wu, mt,
-                                           mixed_dtype is None):
-        form = kq_form()
-        if form is None:
-            return None
-        kind, lanes = form
+    if kind == "reg":
+        if not _reg_launches(gamma, wd, wi, e, wu, mt, mixed_dtype is None,
+                             wu_half=wu_half):
+            if wu_half:
+                return None
+            form = kq_form()
+            if form is None:
+                return None
+            kind, lanes = form
+        elif wu_half:
+            kind = "reg_half"
     return FoldPlan(
         _fold_fn(kind, lanes, True, mt), _fold_fn(kind, lanes, False, mt),
         _fold_fn(kind, lanes, True, mt, True) if mixed_dtype is None else None,

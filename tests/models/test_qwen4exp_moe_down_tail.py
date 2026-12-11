@@ -241,7 +241,8 @@ def _reference(layer, h, x, inj):
 @gpu_only
 @pytest.mark.parametrize("B,T", [(2, 1), (3, 1), (4, 1), (1, 2), (1, 4),
                                  (2, 2), (5, 1), (8, 1), (1, 5), (1, 8),
-                                 (2, 3), (2, 4)])
+                                 (2, 3), (2, 4), (9, 1), (16, 1), (1, 9),
+                                 (3, 3)])
 def test_a_router_only_block_and_its_combine_keep_their_bits(kern_calls, B,
                                                              T):
     layer = _layer()
@@ -252,18 +253,22 @@ def test_a_router_only_block_and_its_combine_keep_their_bits(kern_calls, B,
 
 
 @gpu_only
-@pytest.mark.parametrize("B,T", [(1, 1), (9, 1), (16, 1), (1, 9), (3, 3)])
-def test_one_row_and_past_eight_rows_stay_two_kernels(
+@pytest.mark.parametrize("B,T", [(1, 1), (17, 1), (1, 17), (5, 4)])
+def test_one_row_and_past_sixteen_rows_stay_two_kernels(
         kern_calls, monkeypatch, B, T):
     layer = _layer()
     h, x, inj = _hx(B, T)
     got = M._mlp_combine(layer, h, x, inj, kern=True)
-    assert kern_calls == {"down_tail": [], "tail": [True]}
-    # the same call through the one kernel has the same bits
-    monkeypatch.setattr(M, "_MOE_DOWN_TAIL_ROWS", (B * T, B * T))
-    one = M._mlp_combine(layer, h, x, inj, kern=True)
-    assert kern_calls == {"down_tail": [True], "tail": [True]}
-    assert mx.array_equal(one, got).item()
+    if B * T == 1:
+        assert kern_calls == {"down_tail": [], "tail": [True]}
+        # the same call through the one kernel has the same bits
+        monkeypatch.setattr(M, "_MOE_DOWN_TAIL_ROWS", (1, 1))
+        one = M._mlp_combine(layer, h, x, inj, kern=True)
+        assert kern_calls == {"down_tail": [True], "tail": [True]}
+        assert mx.array_equal(one, got).item()
+    else:
+        assert kern_calls == {"down_tail": [], "tail": []}
+        assert mx.array_equal(got, _reference(layer, h, x, inj)).item()
 
 
 def _placed(layer):

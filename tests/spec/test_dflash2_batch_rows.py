@@ -171,8 +171,8 @@ def test_the_qwen4_dflash2_drafter_stamps_its_batch_width(monkeypatch):
     monkeypatch.delenv("MLX_VLM_GGUF_SPEC_WIDTH_CAP", raising=False)
     family = _dflash2_width_family(_config())
     _stamp_dflash2_width_cap(d, family, target=lm, log=_quiet)
-    assert (d.mtp_width_cap, d.mtp_width_limit) == (2, 8)
-    assert spec._mtp_width_cap(d, lm) == 2 and d.batch_park
+    assert (d.mtp_width_cap, d.mtp_width_limit) == (4, 8)
+    assert spec._mtp_width_cap(d, lm) == 4 and d.batch_park
     # A model's speculative_width_cap widens it up to the drafter's 8 rows.
     for raw, cap in (("4", 4), ("12", 8), ("0", 8)):
         monkeypatch.setenv("MLX_VLM_GGUF_SPEC_WIDTH_CAP", raw)
@@ -298,10 +298,10 @@ def test_the_batched_loop_emits_each_rows_greedy_tokens(monkeypatch, oracle):
     assert max(seen_rows) == 3 and min(seen_rows) >= 1
 
 
-@pytest.mark.parametrize("pre, rows", [(QWEN4, 2), (QWEN4, 3), (FLASH_NEXT, 2)])
+@pytest.mark.parametrize("pre, rows", [(QWEN4, 4), (QWEN4, 5), (FLASH_NEXT, 2)])
 def test_a_qwen4_dflash2_batch_of_three_decodes_plain(monkeypatch, pre, rows):
-    """At the loader's width cap a Qwen4 DFlash 2 batch of 2 speculates and
-    a batch of 3 decodes plain, as a Qwen3.8-Flash-Next batch of 2 does;
+    """At the loader's width cap a Qwen4 DFlash 2 batch of 4 speculates and
+    a batch of 5 decodes plain, as a Qwen3.8-Flash-Next batch of 2 does;
     each row emits its own greedy tokens."""
     lm = _target(pre)
     d = _drafter(lm)
@@ -318,7 +318,8 @@ def test_a_qwen4_dflash2_batch_of_three_decodes_plain(monkeypatch, pre, rows):
     monkeypatch.setattr(DFlash2Drafter, "_draft_rows", draft_rows)
     vocab = lm.model.args.vocab_size
     rng = np.random.default_rng(5)
-    prompts = [rng.integers(1, vocab, n).tolist() for n in (11, 6, 8)][:rows]
+    prompts = [rng.integers(1, vocab, n).tolist()
+               for n in (11, 6, 8, 9, 7)][:rows]
     n = 12
     refs = [_alone(lm, p, n) for p in prompts]
     singles, bonus = [], []
@@ -337,8 +338,8 @@ def test_a_qwen4_dflash2_batch_of_three_decodes_plain(monkeypatch, pre, rows):
             if t is not None:
                 hist[o].append(int(t))
     assert hist == refs
-    if rows == 2 and pre == QWEN4:
-        assert drafted and set(drafted) == {2}
+    if rows == 4 and pre == QWEN4:
+        assert drafted and set(drafted) == {4}
     else:
         assert drafted == []
 
@@ -532,3 +533,141 @@ def test_rows_apart_refuse_a_padded_batch(pad):
         draft_block_size=None)
     with pytest.raises(NotImplementedError, match="padded batch"):
         next(gen)
+
+
+def test_sparse_q_row_matches_dense_in_stoch_walk():
+    """SparseQRow produces identical acceptance and bonus tokens to dense
+    draft probabilities in both _stoch_walk_graph and _stoch_walk_graph_cand."""
+    from gmlx.serve.patches import sampling as ps
+    from gmlx.spec.dflash_drafter import SparseQRow
+
+    rng = np.random.default_rng(77)
+    L, V, K = 4, 64, 8
+    draft_ids = mx.array(rng.integers(0, V, size=(L,), dtype=np.int32))
+    raw_q = rng.uniform(0.01, 1.0, size=(L, K)).astype(np.float32)
+    raw_q /= raw_q.sum(axis=-1, keepdims=True)
+    cands = np.zeros((L, K), dtype=np.int32)
+    dense_q = np.zeros((L, V), dtype=np.float32)
+    for j in range(L):
+        pool = [int(draft_ids[j].item())]
+        for x in rng.permutation(V):
+            if int(x) not in pool:
+                pool.append(int(x))
+                if len(pool) == K:
+                    break
+        cands[j] = pool
+        dense_q[j, cands[j]] = raw_q[j]
+    sparse = [
+        SparseQRow(mx.array(raw_q[j]), mx.array(cands[j]), V) for j in range(L)
+    ]
+    dense = [mx.array(dense_q[j]) for j in range(L)]
+
+    p_logits = mx.array(rng.standard_normal((L + 1, V)).astype(np.float32))
+    mx.eval(draft_ids, dense, [s.ids for s in sparse], [s.probs for s in sparse], p_logits)
+
+    for j in range(L):
+        np.testing.assert_allclose(
+            np.array(sparse[j].to_dense()), dense_q[j], rtol=1e-6, atol=1e-6
+        )
+
+    # Full-vocab walk (plain temperature sampler, no _filtered) with and without cut.
+    plain_sampler = SimpleNamespace(
+        gmlx_sampling_params={
+            "temp": 0.8, "top_p": 1.0, "min_p": 0.0, "top_k": 0
+        }
+    )
+    cut_tok = mx.array(int(draft_ids[0].item()), dtype=mx.int32)
+    for use_cut in (False, True):
+        c_d = (cut_tok, dense[0]) if use_cut else None
+        c_s = (cut_tok, sparse[0]) if use_cut else None
+        mx.random.seed(9)
+        r1 = spec._stoch_walk_graph(plain_sampler, p_logits, draft_ids, dense, cut=c_d)
+        mx.eval(*r1)
+        mx.random.seed(9)
+        r2 = spec._stoch_walk_graph(plain_sampler, p_logits, draft_ids, sparse, cut=c_s)
+        mx.eval(*r2)
+        for a, b in zip(r1, r2):
+            assert mx.array_equal(a, b).item()
+
+    # Candidate-space walk (_FastPositionedSampler with top_k).
+    fast_sampler = ps._FastPositionedSampler(temperature=0.8, top_p=0.95, min_p=0.0, top_k=K)
+    for use_cut in (False, True):
+        c_d = (cut_tok, dense[0]) if use_cut else None
+        c_s = (cut_tok, sparse[0]) if use_cut else None
+        mx.random.seed(11)
+        c1 = spec._stoch_walk_graph_cand(fast_sampler, p_logits, draft_ids, dense, cut=c_d)
+        mx.eval(*c1)
+        mx.random.seed(11)
+        c2 = spec._stoch_walk_graph_cand(fast_sampler, p_logits, draft_ids, sparse, cut=c_s)
+        mx.eval(*c2)
+        for a, b in zip(c1, c2):
+            assert mx.array_equal(a, b).item()
+
+
+def test_dflash2_decoder_layer_fused_pair_invalidation_and_fallback(monkeypatch):
+    """DFlash2DecoderLayer._fused_pair matches eager draft(), invalidates on
+    weight swap, and falls back cleanly when fuse_graph raises."""
+    if not mx.metal.is_available() or mx.default_device().type != mx.DeviceType.gpu:
+        pytest.skip("fuse_graph requires Metal GPU")
+    import mlx_kquant as kq
+    from gmlx.spec import dflash_drafter as dd
+
+    lm = _target()
+    d = _drafter(lm)
+    layer = d.layers[0]
+    layer.eval()
+    D = d.config.hidden_size
+    rope = d.rope
+    cap = mx.random.normal((1, 4, D * len(d.config.target_layer_ids))).astype(mx.bfloat16)
+
+    def make_cache():
+        cs = d.make_cache()
+        d.append_context(cap, cache=cs)
+        return cs[0]
+
+    h1 = mx.random.normal((1, 4, D)).astype(mx.bfloat16)
+    h2 = mx.random.normal((1, 4, D)).astype(mx.bfloat16)
+    mx.eval(h1, h2, cap)
+
+    # Eager reference.
+    with monkeypatch.context() as mp:
+        mp.setattr(dd, "_FUSE_GRAPH", False)
+        ref = layer.draft(h2, rope, make_cache())
+        mx.eval(ref)
+
+    # Call 1 (warmup) -> Call 2 (record) -> Call 3 (replay).
+    with monkeypatch.context() as mp:
+        mp.setattr(dd, "_FUSE_GRAPH", True)
+        _ = layer.draft(h1, rope, make_cache())
+        _ = layer.draft(h1, rope, make_cache())
+        got = layer.draft(h2, rope, make_cache())
+        mx.eval(got)
+        np.testing.assert_allclose(
+            np.array(got.astype(mx.float32)),
+            np.array(ref.astype(mx.float32)),
+            rtol=1e-3, atol=1e-3,
+        )
+        assert "_fuse_recs" in layer.__dict__
+        old_table = layer.__dict__["_fuse_recs"][1]
+        assert any(isinstance(v, tuple) for v in old_table.values())
+
+        # Weight swap on a non-q/o/gate/down leaf (e.g. input_layernorm) invalidates.
+        layer.input_layernorm.weight = layer.input_layernorm.weight * 1.0
+        mx.eval(layer.input_layernorm.weight)
+        _ = layer.draft(h2, rope, make_cache())
+        assert layer.__dict__["_fuse_recs"][1] is not old_table
+
+        # Fallback when kq.fuse_graph raises.
+        def boom(*a, **k):
+            raise TypeError("direct not supported")
+
+        mp.setattr(kq, "fuse_graph", boom)
+        layer.input_layernorm.weight = layer.input_layernorm.weight * 1.0
+        _ = layer.draft(h2, rope, make_cache())  # warmup
+        out_fb = layer.draft(h2, rope, make_cache())  # tries record, falls back
+        mx.eval(out_fb)
+        np.testing.assert_allclose(
+            np.array(out_fb.astype(mx.float32)),
+            np.array(ref.astype(mx.float32)),
+            rtol=1e-3, atol=1e-3,
+        )

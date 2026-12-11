@@ -272,8 +272,10 @@ def _routes(monkeypatch):
 
 @pytest.mark.parametrize("lever", [False, True])
 def test_float32_rows_take_their_kernel(monkeypatch, row1_lever, lever):
-    """One row takes kq.skinny_matmul (the head gemv under
-    GMLX_Q4_ROW1_GEMV), 2 to 16 the head gemv, anything else nn.Linear."""
+    """Float32 rows take kq.skinny_matmul at 1 (head gemv under
+    GMLX_Q4_ROW1_GEMV) and 9..16, head gemv at 2..8; bfloat16 rows take
+    kq.skinny_matmul at 1 and 8..16 (and 2..7 for large square/wide
+    weights); anything else nn.Linear."""
     if lever:
         monkeypatch.setenv("GMLX_Q4_ROW1_GEMV", "1")
     seen = _routes(monkeypatch)
@@ -281,10 +283,12 @@ def test_float32_rows_take_their_kernel(monkeypatch, row1_lever, lever):
     cases = [
         ((1, 1, 64), mx.float32, "gemv" if lever else "skinny"),
         ((1, 7, 64), mx.float32, "gemv"),
-        ((4, 4, 64), mx.float32, "gemv"),
+        ((4, 4, 64), mx.float32, "skinny"),
         ((17, 1, 64), mx.float32, None),
         ((64,), mx.float32, None),
-        ((1, 1, 64), mx.bfloat16, None),
+        ((1, 1, 64), mx.bfloat16, "skinny"),
+        ((1, 4, 64), mx.bfloat16, None),
+        ((2, 4, 64), mx.bfloat16, "skinny"),
     ]
     for shape, dtype, route in cases:
         seen.clear()
@@ -412,3 +416,61 @@ def test_float32_row_swap_keeps_a_cut_and_a_borrowed_head(slot):
     assert type(gdn.in_proj_qkv) is q4._F32RowLinear
     assert type(gdn._head) is nn.Linear
     assert _live_cat(gdn, slot, members) is cut
+
+
+@gpu_only
+def test_gdn_verify_v2_ba_q8_fold_matches_plain():
+    """BA_FOLD == 2 (inline q8_0 ba_weight in _gdn_verify_v2) matches
+    running ba_kq(inputs) separately before _gdn_verify_v2."""
+    import mlx_kquant as kq
+    from mlx_kquant.nn import KQuantLinear
+    from gmlx.upstream import gdn_patches as gp
+
+    mx.random.seed(17)
+    args = q4.ModelArgs(
+        hidden_size=256, num_hidden_layers=1, num_attention_heads=4,
+        num_key_value_heads=2, head_dim=64, linear_num_key_heads=2,
+        linear_num_value_heads=4, linear_key_head_dim=128,
+        linear_value_head_dim=128, linear_conv_kernel_dim=4,
+        layer_types=["linear_attention"], vocab_size=32,
+    )
+    gdn = q4.GatedDeltaNet(args)
+    gdn.set_dtype(mx.bfloat16)
+    gdn.eval()
+    # Replace b/a with q8_0 KQuantLinears and _gdn_ba_kq matching Qwen4 GGUF loads.
+    w_ba = mx.random.normal((2 * gdn.num_v_heads, args.hidden_size)) * 0.05
+    wq, _ = kq.quantize(w_ba, "q8_0")
+    ba_lin = KQuantLinear(args.hidden_size, 2 * gdn.num_v_heads, False, "q8_0")
+    ba_lin.weight = wq
+    gdn.in_proj_b = KQuantLinear(args.hidden_size, gdn.num_v_heads, False, "q8_0")
+    gdn.in_proj_a = KQuantLinear(args.hidden_size, gdn.num_v_heads, False, "q8_0")
+    object.__setattr__(gdn, "_gdn_ba_kq", ba_lin)
+    mx.eval(gdn.parameters(), ba_lin.weight)
+
+    B, S = 2, 4
+    x = (mx.random.normal((B, S, args.hidden_size)) * 0.1).astype(mx.bfloat16)
+    qkv = gdn.in_proj_qkv(x)
+    z = gdn.in_proj_z(x).reshape(B, S, gdn.num_v_heads, gdn.head_v_dim)
+    ba = ba_lin(x)
+    conv0 = mx.zeros((B, gdn.conv_kernel_size - 1, gdn.conv_dim), dtype=mx.bfloat16)
+    state0 = mx.zeros(
+        (B, gdn.num_v_heads, gdn.head_v_dim, gdn.head_k_dim), dtype=mx.float32
+    )
+    mx.eval(x, qkv, z, ba, conv0, state0)
+
+    from gmlx.cache.kv_cache import ArraysCache
+
+    c_ref = ArraysCache(2)
+    c_ref[0], c_ref[1] = conv0, state0
+    c_fold = ArraysCache(2)
+    c_fold[0], c_fold[1] = conv0, state0
+    w_q8 = gp._gdn_ba_q8_weight(gdn, x)
+    assert w_q8 is ba_lin.weight
+    y_ref = gp._gdn_verify_v2(gdn, x, qkv, ba, z, None, c_ref, [], ba_weight=None)
+    y_fold = gp._gdn_verify_v2(gdn, x, qkv, None, z, None, c_fold, [], ba_weight=w_q8)
+    mx.eval(y_ref, y_fold, c_ref[0], c_fold[0])
+    np.testing.assert_allclose(
+        np.array(y_fold.astype(mx.float32)),
+        np.array(y_ref.astype(mx.float32)),
+        rtol=2e-2, atol=2e-2,
+    )
