@@ -93,9 +93,25 @@ def msa_block(path: str) -> dict | None:
             "file": os.path.basename(side) if side else None}
 
 
+# The table settings a LOAD carries (``table_stream.stream_ple_env``):
+# automatic, the tables in memory, from the file, and resident.
+TABLE_SETTINGS = ("", "memory", "1", "0")
+
+
+def tables_block(env) -> str:
+    """The table setting a load under the env window ``env`` follows, as a
+    LOAD carries it: the model's ``tables`` key, else the shell's
+    GMLX_STREAM_PLE. A value the loader reads as automatic is ``""``."""
+    from gmlx.stream.table_stream import stream_ple_env
+
+    value = stream_ple_env(env)
+    return value if value in TABLE_SETTINGS else ""
+
+
 def load(link, *, identity: str, file: str, start: int, end: int, kv_bytes: int,
          settings: dict | None = None, on_continue=None, vlm: dict | None = None,
-         rope: dict | None = None, msa: dict | None = None) -> "Hop":
+         rope: dict | None = None, msa: dict | None = None,
+         tables: str | None = None) -> "Hop":
     """Load layers ``[start, end)`` of the GGUF of ``identity``, which the
     follower finds by its basename ``file``, on ``link``'s follower with
     ``kv_bytes`` of KV room, and return its hop. ``settings`` are the
@@ -106,7 +122,9 @@ def load(link, *, identity: str, file: str, start: int, end: int, kv_bytes: int,
     (:func:`rope_block`) is the load's rope options, which the follower
     applies as an unsplit load does. ``msa`` (:func:`msa_block`) is how the
     coordinator's load runs its sparse attention, which the follower's
-    must run alike. The hop keeps the reply's ``one_row_prefill``, the
+    must run alike. ``tables`` (:func:`tables_block`) is the model's table
+    setting, which the follower's load prices and follows. The hop keeps
+    the reply's ``one_row_prefill``, the
     follower's answer for its caches. Raises what the LOAD raises; a
     reply for another range closes the link."""
     req = {"identity": identity, "file": file, "start": int(start), "end": int(end),
@@ -119,6 +137,8 @@ def load(link, *, identity: str, file: str, start: int, end: int, kv_bytes: int,
         req["rope"] = rope
     if msa is not None:
         req["msa"] = msa
+    if tables is not None:
+        req["tables"] = tables
     reply = link.request(Op.LOAD, meta=req, on_continue=on_continue)
     meta = reply.meta or {}
     if not reply.model or (meta.get("start"), meta.get("end")) != (int(start), int(end)):

@@ -109,6 +109,20 @@ def _names(entries) -> str:
                      f"{e.cache_key[3]}-{e.cache_key[4]}" for e in entries)
 
 
+def _hold_tables(model_path, tables):
+    """Under the LOAD's table setting ``tables``, latch for the segment's
+    load whether it may hold its tables in memory: the gate it passed
+    priced them so under ``memory`` (``table_stream.allow_table_hold``).
+    Returns what puts the latch back, or None with no setting."""
+    if tables is None or not isinstance(model_path, str):
+        return None
+    from gmlx.stream.table_stream import allow_table_hold, table_hold_allowed
+
+    before = table_hold_allowed(model_path)
+    allow_table_hold(model_path, tables == "memory")
+    return lambda: allow_table_hold(model_path, before)
+
+
 class _Snap:
     """One peer snapshot on a segment: its handle and bytes, and whether
     its clone has landed. One whose clone runs is never taken."""
@@ -948,6 +962,8 @@ class _Segments:
         # The window reaches the segment's thread as a chat build's reaches
         # the engine's; the build lock keeps one open at a time.
         set_untracked_weights_owner(cache_key)
+        saved_env = self._apply_env(getattr(build_spec, "env", None))
+        held = _hold_tables(model_path, getattr(build_spec, "tables", None))
         try:
             host.load()
         except BaseException:
@@ -958,6 +974,9 @@ class _Segments:
             raise
         finally:
             set_untracked_weights_owner(None)
+            self._restore_env(saved_env)
+            if held is not None:
+                held()
         entry = self._new_entry(cache_key, model_path, footprint, ttl,
                                 kind=SEGMENT_KIND, segment=host)
         host.snapshot_room = SnapshotRoom(self, entry)

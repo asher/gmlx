@@ -454,10 +454,13 @@ def test_an_f8_engram_table_a_whole_load_holds_is_read_from_the_file_by_a_segmen
     assert segment.held_bytes([path], follower) == 2 * layer
     costs = placement.layer_costs_of(path, spec, ctx=64, priced=({}, None, None, False))
     assert (costs.weights, costs.shared_bytes) == ((layer,) * 4, 0)
-    # A model set to keep its tables in memory holds it on every Mac.
+    # A model set to keep its tables in memory holds it on every Mac: the
+    # follower that LOAD tells so prices it as the planner does.
     memory = {"GMLX_STREAM_PLE": "memory"}
     assert placement.layer_costs_of(path, spec, ctx=64, env=memory,
                                     priced=({}, None, None, False)).shared_bytes == rows * dims
+    assert segment.held_bytes([path], follower, env=memory) == 2 * layer + rows * dims
+    assert segment.held_bytes([path], follower) == 2 * layer
 
 
 def test_a_model_type_that_is_not_split_plans_local(llama, monkeypatch):

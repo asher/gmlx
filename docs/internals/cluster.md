@@ -1016,7 +1016,14 @@ file names show only in the refusal. A LOAD with no `msa` is of a
 model that takes no sidecar, as linked Macs run the same source, so the
 follower reads nothing for it. The one exception is two dev trees of
 one version linked under `GMLX_CLUSTER_ALLOW_SKEW`, whose sources may
-differ in which architectures send `msa`. The follower looks in its model
+differ in which architectures send `msa`. `tables` is the table setting
+the coordinator's plan priced the lookup tables under (`hop.tables_block`):
+the model's `tables:` key, else the shell's `GMLX_STREAM_PLE`, as `""`
+(automatic), `memory`, `1` (disk) or `0`. The follower prices the range
+under it, loads it with `GMLX_STREAM_PLE` set to it, and under `memory`
+holds the tables its gate priced in memory, so it keeps the tables where
+the plan put them. It keys the pool entry by it, and a value of another
+form is `E_PROTO`. The follower looks in its model
 folders for a file of that basename and identity, and answers
 `E_NOT_FOUND` when it has none. Every identity, the coordinator's (the
 make, the plan, the profile it reads) and the follower's, is

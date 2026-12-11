@@ -124,7 +124,9 @@ class SegmentSpec:
     GGUF. ``vlm``, the LOAD's (``gmlx.cluster.vision``), makes the layers
     those of a container's language model, built from its config.
     ``rope``, the LOAD's rope options (``gmlx.cluster.hop.rope_block``),
-    rotates them as an unsplit load under those options does."""
+    rotates them as an unsplit load under those options does. ``tables``,
+    the LOAD's table setting (``gmlx.cluster.hop.tables_block``), is the
+    one the load prices and follows; None follows this Mac's own."""
 
     path: str
     identity: str
@@ -136,6 +138,12 @@ class SegmentSpec:
     loader: Callable[["SegmentSpec"], tuple] | None = None
     vlm: dict | None = None
     rope: dict | None = None
+    tables: str | None = None
+
+    @property
+    def env(self) -> dict | None:
+        """The env window the load runs under: the LOAD's table setting."""
+        return None if self.tables is None else {"GMLX_STREAM_PLE": self.tables}
 
     @property
     def kind(self) -> str | None:
@@ -150,9 +158,9 @@ class SegmentSpec:
     @property
     def variant(self) -> str | None:
         """A key of the carried config and rope options, or None with
-        neither: layers built from another config or rotated under other
-        options are another model."""
-        return _variant(self.vlm, self.rope)
+        neither: layers built from another config, rotated under other
+        options or holding their tables otherwise are another model."""
+        return _variant(self.vlm, self.rope, self.tables)
 
     @property
     def start(self) -> int:
@@ -1129,8 +1137,9 @@ class Hosting:
         vlm = _vlm_meta(req.meta or {})
         rope = _rope_meta(req.meta or {})
         msa = _msa_meta(req.meta or {})
+        tables = _tables_meta(req.meta or {})
         kind = None if vlm is None else vlm["model_type"]
-        want = (identity, start, end, kind, _variant(vlm, rope))
+        want = (identity, start, end, kind, _variant(vlm, rope, tables))
         link = self._link(s)
         for mid, entry in link.models.items():
             spec = entry.segment.spec
@@ -1155,7 +1164,7 @@ class Hosting:
         if coordinates is not None:
             raise SegmentOpError(Status.E_COORDINATOR, *coordinates)
         _check_msa(path, name, msa)
-        spec = _spec(path, identity, start, end, kv_bytes, vlm=vlm, rope=rope)
+        spec = _spec(path, identity, start, end, kv_bytes, vlm=vlm, rope=rope, tables=tables)
         _check_settings(settings, spec.model_type)
         entry = self._acquire(s, req, spec)
         try:
@@ -1558,6 +1567,21 @@ def _msa_meta(meta: dict) -> dict | None:
     return dict(msa)
 
 
+def _tables_meta(meta: dict) -> str | None:
+    """A LOAD's ``tables`` (``hop.tables_block``): the table setting the
+    coordinator priced the layers under, or None."""
+    from .hop import TABLE_SETTINGS
+
+    tables = meta.get("tables")
+    if tables is None:
+        return None
+    if tables not in TABLE_SETTINGS:
+        raise SegmentOpError(Status.E_PROTO, (
+            f"a LOAD's tables is one of {', '.join(map(repr, TABLE_SETTINGS))}, "
+            f"not {tables!r}"))
+    return tables
+
+
 def _msa_words(msa: dict | None) -> str:
     if msa is None:
         return "no MSA settings"
@@ -1607,13 +1631,16 @@ def _override(rope: dict | None):
     return None if rope is None else RopeOverride.from_config(rope)
 
 
-def _variant(vlm: dict | None, rope: dict | None) -> str | None:
-    if vlm is None and rope is None:
+def _variant(vlm: dict | None, rope: dict | None, tables: str | None = None) -> str | None:
+    if vlm is None and rope is None and not tables:
         return None
     import hashlib
     import json
 
-    text = json.dumps({"vlm": vlm and vlm["config"], "rope": rope}, sort_keys=True)
+    doc = {"vlm": vlm and vlm["config"], "rope": rope}
+    if tables:
+        doc["tables"] = tables
+    text = json.dumps(doc, sort_keys=True)
     return hashlib.sha256(text.encode()).hexdigest()[:16]
 
 
@@ -1687,13 +1714,15 @@ def _check_carried(path: str, vlm: dict, rope: dict | None) -> None:
 
 
 def _spec(path: str, identity: str, start: int, end: int, kv_bytes: int, *,
-          vlm: dict | None = None, rope: dict | None = None) -> SegmentSpec:
+          vlm: dict | None = None, rope: dict | None = None,
+          tables: str | None = None) -> SegmentSpec:
     """The spec of layers ``[start, end)`` of the GGUF at ``path``, from its
     headers, or with ``vlm`` of the language model its config builds, under
     the rope options ``rope``. A range that is no segment of it, one that
     holds layer 0, which stays on the coordinator, a carried config this
     copy of the GGUF does not make, and options its architecture does not
-    take are refused."""
+    take are refused. ``tables`` is the table setting the layers are
+    priced under, None this Mac's own."""
     from gmlx.commands.tool_preflight import _shards
     from gmlx.load import rope_scaling as rs
 
@@ -1726,9 +1755,10 @@ def _spec(path: str, identity: str, start: int, end: int, kv_bytes: int, *,
                              f"cuts are {_ranges(cspec.cuts)}")
     except (ClusterRefusal, ValueError, NotImplementedError) as e:
         raise SegmentOpError(Status.E_REFUSED, str(e)) from None
-    return SegmentSpec(path=path, identity=identity, segment=seg, model_type=model_type,
-                       weight_bytes=held_bytes(_shards(path), seg), kv_bytes=kv_bytes,
-                       vlm=vlm, rope=rope)
+    spec = SegmentSpec(path=path, identity=identity, segment=seg, model_type=model_type,
+                       weight_bytes=0, kv_bytes=kv_bytes, vlm=vlm, rope=rope, tables=tables)
+    spec.weight_bytes = held_bytes(_shards(path), seg, env=spec.env)
+    return spec
 
 
 def _arch(path: str) -> str:

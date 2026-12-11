@@ -1010,7 +1010,8 @@ def test_each_load_of_a_split_says_how_the_coordinators_load_runs_the_attention(
     monkeypatch.setenv("GMLX_MSA_DISABLE", "1" if dense else "0")
     seen: list = []
     monkeypatch.setattr(hop, "load", lambda link, **kw: seen.append(kw) or SimpleNamespace())
-    prep = SimpleNamespace(model_path=model, vision=None, rope=None, identity="ab" * 32,
+    prep = SimpleNamespace(model_path=model, vision=None, rope=None, env=None,
+                           identity="ab" * 32,
                            priced=SimpleNamespace(facts={"model_type": "minimax_m3"}))
     plan = SimpleNamespace(placements=[None, *[SimpleNamespace(node=n, start=s, end=e,
                                                                kv_bytes=0)
@@ -1020,6 +1021,73 @@ def test_each_load_of_a_split_says_how_the_coordinators_load_runs_the_attention(
     assert [kw["msa"] for kw in seen] == [
         {"dense": True, "sidecar": None, "file": None} if dense else
         {"dense": False, "sidecar": side, "file": "m-indexer.gguf"}] * 2
+
+
+@pytest.mark.parametrize("env,want", [
+    ({"GMLX_STREAM_PLE": "memory"}, "memory"), ({"GMLX_STREAM_PLE": "disk"}, "1"),
+    ({"GMLX_STREAM_PLE": "0"}, "0"), ({"GMLX_STREAM_PLE": ""}, ""), ({}, "")])
+def test_each_load_of_a_split_carries_the_models_table_setting(monkeypatch, env, want):
+    """The plan prices the tables under the model's env window, its
+    ``tables`` key or the shell's GMLX_STREAM_PLE: each remote LOAD
+    carries that setting."""
+    from gmlx.cluster import hop, prepare
+
+    monkeypatch.delenv("GMLX_STREAM_PLE", raising=False)
+    seen: list = []
+    monkeypatch.setattr(hop, "load", lambda link, **kw: seen.append(kw) or SimpleNamespace())
+    monkeypatch.setattr(hop, "msa_block", lambda path: None)
+    prep = SimpleNamespace(model_path="/m.gguf", vision=None, rope=None, env=env,
+                           identity="ab" * 32,
+                           priced=SimpleNamespace(facts={"model_type": "llama"}))
+    plan = SimpleNamespace(placements=[None, SimpleNamespace(node="beta", start=2, end=4,
+                                                             kv_bytes=0)])
+    assert prepare.Splits._load(None, prep, plan, {"beta": None}) is None
+    assert [kw["tables"] for kw in seen] == [want]
+
+
+@pytest.mark.parametrize("tables", ["memory", None])
+def test_a_follower_prices_and_loads_the_layers_under_the_loads_table_setting(
+        follower, monkeypatch, tables):
+    """The LOAD's table setting, not this Mac's own, is the one its gate
+    prices the layers under and its load follows: the load runs in its
+    window, latched to hold the tables the gate priced in memory, and both
+    go back after it. Without one the layers follow this Mac's own."""
+    import gmlx.stream.table_pread as tp
+    from gmlx.stream.table_stream import stream_ple_env, table_hold_allowed
+
+    f = follower
+    monkeypatch.delenv("GMLX_STREAM_PLE", raising=False)
+    priced, loaded = [], []
+    real_deferred, real_sources = tp.deferred_tables, tp.load_table_sources
+
+    def deferred(shards, arch, *a, **kw):
+        if kw.get("holds") is not None and "hold" not in kw:
+            priced.append(stream_ple_env(kw.get("env")))
+        return real_deferred(shards, arch, *a, **kw)
+
+    def sources(shards, arch, *a, **kw):
+        loaded.append((stream_ple_env(kw.get("env")), table_hold_allowed(shards[0])))
+        return real_sources(shards, arch, *a, **kw)
+    monkeypatch.setattr(tp, "deferred_tables", deferred)
+    monkeypatch.setattr(tp, "load_table_sources", sources)
+    meta = {"identity": f.ident, "file": "tiny.gguf", "start": 2, "end": 4,
+            "kv_bytes": 1 << 20}
+    if tables is not None:
+        meta["tables"] = tables
+    f.link.request(Op.LOAD, meta=meta)
+    own = tables or ""
+    assert priced == [own] and loaded and set(loaded) == {(own, tables == "memory")}
+    assert "GMLX_STREAM_PLE" not in os.environ and not table_hold_allowed(f.path)
+
+
+def test_a_load_with_a_table_setting_of_another_form_is_refused(follower):
+    f = follower
+    meta = {"identity": f.ident, "file": "tiny.gguf", "start": 2, "end": 4,
+            "kv_bytes": 1 << 20, "tables": "ram"}
+    with pytest.raises(ClusterRemoteError) as e:
+        f.link.request(Op.LOAD, meta=meta)
+    assert e.value.status == Status.E_PROTO and "'ram'" in e.value.message
+    assert _segments(f.pool) == []
 
 
 def test_a_split_whose_own_sidecar_cannot_be_read_closes_its_links_and_is_declined(
@@ -1036,7 +1104,8 @@ def test_a_split_whose_own_sidecar_cannot_be_read_closes_its_links_and_is_declin
     monkeypatch.setattr(hop, "load", lambda link, **kw: seen.append(kw))
     closed: list = []
     links = {n: SimpleNamespace(bye=lambda n=n: closed.append(n)) for n in ("beta", "gamma")}
-    prep = SimpleNamespace(model_path=model, vision=None, rope=None, identity="ab" * 32,
+    prep = SimpleNamespace(model_path=model, vision=None, rope=None, env=None,
+                           identity="ab" * 32,
                            priced=SimpleNamespace(facts={"model_type": "minimax_m3"}))
     plan = SimpleNamespace(placements=[None, *[SimpleNamespace(node=n, start=s, end=e,
                                                                kv_bytes=0)

@@ -777,7 +777,7 @@ class Splits:
         with every link closed, when this Mac cannot read the indexer
         sidecar its own load would merge."""
         from .contract import adapter_for
-        from .hop import load, msa_block, rope_block
+        from .hop import load, msa_block, rope_block, tables_block
 
         remote = plan.placements[1:]
         out: list = [None] * len(remote)
@@ -787,6 +787,9 @@ class Splits:
         settings = adapter.settings() if adapter is not None else {}
         vlm = prep.vision.load_meta() if prep.vision is not None else None
         rope = rope_block(prep.rope)
+        # The setting the plan priced the tables under, which each
+        # follower's load holds them by.
+        tables = tables_block(prep.env)
         try:
             # This Mac's segment merges its own indexer sidecar: each
             # follower's must merge the same, under the same settings.
@@ -799,7 +802,8 @@ class Splits:
             try:
                 out[i] = load(links[p.node], identity=prep.identity, file=name,
                               start=p.start, end=p.end, kv_bytes=int(p.kv_bytes),
-                              settings=settings, vlm=vlm, rope=rope, msa=msa)
+                              settings=settings, vlm=vlm, rope=rope, msa=msa,
+                              tables=tables)
             except Exception as e:  # noqa: BLE001 - that Mac is left out of the plan
                 errors[i] = e
         threads = [threading.Thread(target=one, args=(i, p), daemon=True,
