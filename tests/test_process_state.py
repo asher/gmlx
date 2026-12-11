@@ -162,6 +162,26 @@ def test_f2_a_restore_puts_back_the_global_under_the_threads_own_caps():
     assert process_state.cb_caps() == own
 
 
+def test_f3_the_global_caps_read_starts_no_thread_per_call(monkeypatch):
+    # capture and restore read the global table around every test, on a
+    # thread with no caps of its own; the reads share one such thread.
+    if process_state.global_cb_caps() is None:
+        pytest.skip("needs command buffer caps")
+    import threading
+
+    started = []
+    start = threading.Thread.start
+    monkeypatch.setattr(threading.Thread, "start",
+                        lambda self: (started.append(self), start(self))[1])
+    reads = [process_state.global_cb_caps() for _ in range(5)]
+    assert started == []
+    probe = []
+    t = threading.Thread(target=lambda: probe.append(tuple(kq.get_cb_caps())))
+    start(t)
+    t.join()
+    assert reads == probe * 5
+
+
 # The Python-side copies of the MLX settings. Each pair changes one group
 # the way a library entry point does and checks that the next test finds
 # it as the first found it.

@@ -64,6 +64,7 @@ from __future__ import annotations
 
 import importlib
 import os
+import queue
 import sys
 import threading
 import warnings
@@ -225,19 +226,41 @@ def cb_caps():
     return tuple(get())
 
 
+# The reader global_cb_caps asks: one thread that never takes caps of its
+# own, started at the first read in each process, with its request queue.
+_CB_READER: dict = {"pid": None, "ask": None}
+_CB_READER_LOCK = threading.Lock()
+
+
+def _cb_reader_loop(ask: queue.SimpleQueue) -> None:
+    while True:
+        get, reply = ask.get()
+        try:
+            reply.put(tuple(get()))
+        except BaseException as e:  # noqa: BLE001
+            reply.put(e)
+
+
 def global_cb_caps():
     """The global command buffer caps table, which a thread with no caps
-    of its own runs on, or None without the caps. Read on a thread of its
-    own: get_cb_caps answers with the calling thread's caps when it holds
-    some, and a write to read it would reach every other thread."""
+    of its own runs on, or None without the caps. Read on a thread that
+    holds none: get_cb_caps answers with the calling thread's caps when it
+    holds some, and a write to read it would reach every other thread."""
     get = _setters.get("get_cb_caps")
     if get is None or not _gpu():
         return None
-    out: list = []
-    th = threading.Thread(target=lambda: out.append(tuple(get())))
-    th.start()
-    th.join()
-    return out[0]
+    with _CB_READER_LOCK:
+        if _CB_READER["pid"] != os.getpid():
+            ask: queue.SimpleQueue = queue.SimpleQueue()
+            threading.Thread(target=_cb_reader_loop, args=(ask,),
+                             name="cb-caps-reader", daemon=True).start()
+            _CB_READER.update(pid=os.getpid(), ask=ask)
+        reply: queue.SimpleQueue = queue.SimpleQueue()
+        _CB_READER["ask"].put((get, reply))
+        out = reply.get()
+    if isinstance(out, BaseException):
+        raise out
+    return out
 
 
 # The cb_phase fields this module hands back, as its import leaves them:
