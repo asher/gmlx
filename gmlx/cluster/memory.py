@@ -27,11 +27,11 @@ frees, not at the room its load was priced at: the zero-copy weights it
 alone holds, its weights held as copies, and the caches it holds. A
 segment taken this way leaves the pool at once and tears down on a thread
 of its own; its bytes are pending until that teardown ends, the copies and
-caches only until it drops them. Pending bytes count as freed only for the
-consumer they were taken for, the ``owner`` each take names: a join of the
-governor's, a load, a LoRA turn, an upload or a shed (:class:`Shed`). A
-shed's take counts for none of the others, and as freed in the governor's
-reads of memory after that shed.
+caches only until it has let go of them and cleared MLX's cache. Pending
+bytes count as freed only for the consumer they were taken for, the
+``owner`` each take names: a join of the governor's, a load, a LoRA turn,
+an upload or a shed (:class:`Shed`). A shed's take counts for none of the
+others, and as freed in the governor's reads of memory after that shed.
 
 Each take of this Mac's own that lands (a snapshot dropped, a segment torn
 down, a store's room made) moves :func:`peer_landings` and marks MLX's
@@ -257,16 +257,25 @@ def peer_pending_bytes(owner=ANY) -> int:
         return 0
 
 
-def peer_unlanded_weights(owner) -> int:
-    """The zero-copy weight bytes of the segments taken for ``owner`` whose
-    teardown has not landed, a take that counts as used again included."""
+def peer_shed_figures(owners) -> list[tuple[int, int]]:
+    """For each of ``owners``, each a :class:`Shed`, ``(pending, landed)``:
+    its peer bytes not yet back, as :func:`peer_pending_bytes` counts
+    them, and the zero-copy weights of the segments taken for it whose
+    teardown landed. One read of the pool's takes: a take landing while
+    it runs counts in one of the two, never in neither."""
+    owners = list(owners)
     try:
-        pool = _pool()
-        return int(pool.shed_unlanded_weights(owner)) if pool is not None else 0
+        store, pool = _snapshots, _pool()
+        figs = (pool.shed_figures(owners) if pool is not None
+                else [(0, 0)] * len(owners))
+        if store is not None and getattr(store, "pool", None) is not pool:
+            figs = [(p + int(store.pending(o)), n)
+                    for (p, n), o in zip(figs, owners)]
+        return [(int(p), int(n)) for p, n in figs]
     except Exception:
-        _log.warning("unlanded peer weights unreadable; counting none",
+        _log.warning("pending peer bytes unreadable; counting none",
                      exc_info=True)
-        return 0
+        return [(0, 0)] * len(owners)
 
 
 def evict_peer_bytes(want: int, owner=None) -> tuple[int, int]:

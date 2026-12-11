@@ -232,6 +232,9 @@ class SegmentHost:
         self.on_evicted: Callable[[list], Any] | None = None
         self.on_died: Callable[[], Any] | None = None
         self.stopped = False
+        # Set once the teardown has let go of the caches and layers and
+        # cleared MLX's cache: a take of the pool counts them until then.
+        self.dropped = False
         # Set when the thread ended on an error rather than at a stop.
         self.died = False
         self._spec_cache = None
@@ -366,9 +369,13 @@ class SegmentHost:
         self.held.clear()
         self.priced.clear()
         self.model = self.adapter = self._spec_cache = None
-        self.live = self.handles = self.cache_bytes = 0
-        gc.collect()
-        _clear_cache()
+        self.live = self.handles = 0
+        try:
+            gc.collect()
+            _clear_cache()
+        finally:
+            self.dropped = True
+            self.cache_bytes = 0
 
     # The load.
 

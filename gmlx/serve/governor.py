@@ -810,12 +810,13 @@ def _headroom_again(margin: float):
     """The headroom read again within a tick, a held table asked for
     counted as room until its holder's next step boundary drops it, and a
     shed's peer bytes until they are back, as in the tick's first read."""
+    back = _shed_pending()
     head, _ = _headroom_and_ws(margin)
     if head is None:
         return None
     from gmlx.stream.table_hold import dropping
 
-    return head + dropping() + _shed_pending()
+    return head + dropping() + back
 
 
 def _floor_collapsing(cur: float, prev, floor: float) -> bool:
@@ -1299,15 +1300,15 @@ def _shed_pending() -> int:
     """The peer bytes the governor's sheds took that are still coming back:
     segments tearing down, snapshots not dropped yet. Every read of the
     memory after a shed counts them as freed, as it counts a held table
-    asked for. A shed none of whose takes is coming back leaves the book.
-    0 without a cluster."""
+    asked for, and reads them first: a byte that leaves memory between the
+    two reads counts twice, never not at all. A shed none of whose takes
+    is coming back leaves the book. 0 without a cluster."""
     if not _SHEDS:
         return 0
     with _SHEDS_LOCK:
         sheds = list(_SHEDS)
     total, done = 0, []
-    for shed in sheds:
-        n = cluster_memory.peer_pending_bytes(owner=shed)
+    for shed, (n, _) in zip(sheds, cluster_memory.peer_shed_figures(sheds)):
         total += n
         if n <= 0:
             done.append(shed)
@@ -1321,12 +1322,12 @@ def _peer_recovered(shed) -> float:
     """The peer bytes ``shed`` freed that MLX's active bytes do not show:
     its takes still coming back, which count as freed, and the zero-copy
     weights of its segments whose teardown landed, which MLX's active
-    bytes never held. A take that counts as used again adds nothing. 0
-    for None."""
+    bytes never held, read as one. A take that counts as used again adds
+    nothing. 0 for None."""
     if shed is None:
         return 0.0
-    landed = shed.weights - cluster_memory.peer_unlanded_weights(shed)
-    return float(cluster_memory.peer_pending_bytes(owner=shed) + landed)
+    (pending, landed), = cluster_memory.peer_shed_figures([shed])
+    return float(pending + landed)
 
 
 def _took_peer_bytes(shed) -> bool:
@@ -1608,6 +1609,7 @@ def _governor_tick(gen) -> None:
     _maybe_register_snaps()
     _read_outside_wired()
     _clear_landed()
+    back = _shed_pending()
     head, ws = _headroom_and_ws(margin)
     if head is None:
         return
@@ -1618,7 +1620,7 @@ def _governor_tick(gen) -> None:
     # A held table asked for is room until its holder's next step
     # boundary drops it, as it was before the ask, and so are the peer
     # bytes a shed took until they are back (``_headroom_again``).
-    head += dropping() + _shed_pending()
+    head += dropping() + back
     _sample_registered(st)
     rate, oneshot = _demand_bytes(gen, st)
     # observation clamp: claimed rate may exceed measured growth by at
@@ -1671,12 +1673,14 @@ def _governor_tick(gen) -> None:
         # this worker before the shed's tick, for a join, is no recovery
         # of the shed's, pending or dropped since.
         # Peer bytes the shed took count wherever they are: still
-        # coming back, or gone from the zero-copy weight bytes.
+        # coming back, or gone from the zero-copy weight bytes. Read
+        # before MLX's active bytes, as the headroom reads them.
+        peer = _peer_recovered(st.shed_peer_from)
         recovered = (st.shed_measure_from - float(mx.get_active_memory())
                      + dropping(mine=True, since=st.shed_asked_from)
                      - dropped_for_others(st.shed_watch,
                                           st.shed_asked_from)
-                     + _peer_recovered(st.shed_peer_from))
+                     + peer)
         _STATS["last_recovered_bytes"] = int(recovered)
         # A watch made while a table's bytes were leaving reads back more
         # than left the shed's measure (``watch_drops``): its recovery is
@@ -1713,12 +1717,13 @@ def _governor_tick(gen) -> None:
     # hundred MB from a livelock (2026-08-24: active 87 GB + cache 27 GB
     # on a 128 GB box, governor green throughout).
     floor = _kernel_floor_bytes()
+    back = _shed_pending() if floor > 0 else 0
     unw = _kernel_sample(gen, st, floor)
     _STATS["kernel_unwired_bytes"] = None if unw is None else int(unw)
     if unw is not None:
         # The peer bytes a shed took count as not wired until they are
         # back, as if they had left now.
-        unw += _shed_pending()
+        unw += back
     if unw is not None and unw < floor:
         _STATS["kernel_floor_reds"] += 1
         # Reclaim on the first sub-floor sample and while collapsing. A
@@ -1731,6 +1736,7 @@ def _governor_tick(gen) -> None:
             freed = (_evict_registered(1.0) if collapsing
                      else _evict_registered(want=_floor_deficit(unw, floor)))
             mx.clear_cache()
+            back = _shed_pending()
             unw2 = _kernel_unwired()
             if unw2 is not None:
                 # A table the evict asked for leaves at its holder's next
@@ -1738,7 +1744,7 @@ def _governor_tick(gen) -> None:
                 unw2 += dropping()
             st.kernel_last = unw2
             if unw2 is not None:
-                unw2 += _shed_pending()
+                unw2 += back
         else:
             freed = 0.0
             unw2 = unw

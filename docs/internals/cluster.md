@@ -1333,8 +1333,10 @@ frees them:
 - `peer_pending_bytes()`: the bytes freed and not yet back. A segment the
   governor takes leaves the pool at once and tears down on a thread of
   its own (`gmlx-segment-shed`). Its copies and caches count here until
-  the teardown drops them, its zero-copy weights until it lands, which is
-  before they leave the weight estimate, so no read counts them twice.
+  the teardown has let go of them and cleared MLX's cache, its zero-copy
+  weights until it lands, which is before they leave the weight estimate,
+  under the pool's lock. A segment whose teardown would free nothing, its
+  weights shared and no cache held, is not taken.
   A snapshot taken on it and not dropped yet counts once, as the
   snapshot's. A segment the pool evicts or drains for a load is that
   load's room, and never counts here.
@@ -1409,8 +1411,12 @@ shed still coming back as freed: the tick's headroom, the headroom a red
 reclaim reads again, and the kernel floor's memory not wired, on its
 reclaim and on each later sample. A shed's measured recovery adds its
 own takes still coming back and the zero-copy weights of its own
-segments that landed, which MLX's active bytes never held. Nothing else
-in the weight estimate moves it: a model that loads in the window is no
+segments that landed, which MLX's active bytes never held.
+`peer_shed_figures()` reads both for each shed under the pool's lock,
+and each read of memory takes them first: a byte that leaves memory
+between the two reads counts as freed twice, never not at all, and a
+take that lands between them counts as landed or as pending, never as
+neither. Nothing else in the weight estimate moves it: a model that loads in the window is no
 loss of the shed's, one that unloads no recovery of it, and another
 shed's take that lands or counts as used again is neither. So no shed
 met by a slow teardown reads as failed, and red fails no row for bytes

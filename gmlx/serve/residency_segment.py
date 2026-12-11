@@ -185,12 +185,17 @@ def _snaps_taken_on(host, takes) -> int:
 
 def _seg_take_bytes(t: _Take, takes) -> int:
     """What segment take ``t`` has still to free: its zero-copy weights
-    until it lands, and its copies and caches until its host drops them,
-    the snapshots taken on it aside, which their own takes count."""
+    until it lands, and its copies and caches until its host has let go of
+    them and cleared MLX's cache (``dropped``), the snapshots taken on it
+    aside, which their own takes count."""
     host = getattr(t.key, "segment", None)
-    if host is None or host.model is None:
+    if host is None:
         return t.weights
-    caches = max(0, int(host.cache_bytes) - _snaps_taken_on(host, takes))
+    # Read before ``dropped``, which the teardown sets before it zeroes it.
+    held = int(host.cache_bytes)
+    if host.dropped:
+        return t.weights
+    caches = max(0, held - _snaps_taken_on(host, takes))
     return t.weights + t.tracked + caches
 
 
@@ -686,12 +691,24 @@ class _Segments:
                    and not (coming and t.freeing)
                    and self._fresh(t, now, limit))
 
-    def shed_unlanded_weights(self, owner) -> int:
-        """The zero-copy weight bytes of the segment takes booked to
-        ``owner`` that have not landed, stale ones included. Reads the
-        takes with no lock."""
-        return sum(t.weights for t in self._takes
-                   if t.seg and t.owner is owner)
+    def shed_figures(self, owners) -> list[tuple[int, int]]:
+        """For each of ``owners``, ``(pending, landed)``: the bytes of its
+        fresh takes of both kinds, and the zero-copy weights of the
+        segments taken for it whose teardown landed, ``owner.weights`` less
+        those of its segment takes still here, stale ones included. Read
+        under the lock as one: no take lands between two figures, nor
+        between a landing and the forget of its weights."""
+        with self._lock:
+            takes = self._takes
+            now, limit = time.monotonic(), self._drain_wait_limit()
+            out = []
+            for o in owners:
+                mine = [t for t in takes if t.owner is o]
+                pending = sum(_seg_take_bytes(t, takes) if t.seg else t.nbytes
+                              for t in mine if self._fresh(t, now, limit))
+                here = sum(t.weights for t in mine if t.seg)
+                out.append((pending, int(getattr(o, "weights", 0)) - here))
+            return out
 
     def _land(self, match, *, cleared: bool = False) -> None:
         """Under _lock: the takes ``match(take)`` names are back, and
@@ -919,6 +936,10 @@ class _Segments:
                 t = _Take(e, 0, owner, now, seg=True, weights=weights,
                           tracked=tracked)
                 t.nbytes = _seg_take_bytes(t, self._takes)
+                if t.nbytes <= 0:
+                    # Its weights are another's too and it holds nothing
+                    # else: its teardown would free nothing.
+                    continue
                 self._detach(e, taken)
                 new.append(t)
                 got += t.nbytes

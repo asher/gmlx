@@ -1150,6 +1150,154 @@ def test_a_teardown_never_counts_a_segments_bytes_twice(rig, zero_copy):
     assert seen == [("dropped", w, w), ("weights", w, 0)]
 
 
+@pytest.mark.parametrize("held", ["nothing", "a load's teardown"])
+def test_a_shed_that_frees_nothing_still_goes_red(rig, held):
+    """Orange's shed frees nothing: the registered cache gives no byte back.
+    Bytes a load took from the peer segments and still tears down are not
+    the shed's, in the headroom or in its measure: the next tick measures
+    no recovery, goes red and fails the largest row."""
+    segs = [_peer_segment(rig, "/peer0.gguf", 4)] if held != "nothing" else []
+    gov._REG["dry"] = (lambda: 0, lambda f: 0)
+    g, _, failed = _governed(rig, segs)
+    st = gov._state(g)
+    with _teardowns_held(rig.pool):
+        if segs:
+            assert cm.evict_peer_bytes(4 * GB, owner=object()) == (0, 4 * GB)
+        gov._governor_tick(g)
+        assert st.band == gov.ORANGE
+        gov._governor_tick(g)
+        assert gov._STATS["last_recovered_bytes"] == 0
+        assert st.band == gov.RED and failed == [0]
+
+
+def _lands_at_read(rig, at):
+    """Hold the teardowns of the segments the governor takes, and let the
+    ones taken so far run to their end right after the ``at``-th read of
+    memory this thread makes: the headroom, MLX's active bytes, the memory
+    not wired, or the peer bytes coming back. Ones taken later are held
+    again. Call after ``_governed``. Returns the function that lets every
+    one go."""
+    gate = {"now": threading.Event()}
+    me = threading.current_thread()
+    reads = {"n": 0}
+
+    def seam(name):
+        if (name == "teardown"
+                and threading.current_thread().name == "gmlx-segment-shed"):
+            assert gate["now"].wait(30)
+
+    def wrap(fn):
+        def read(*a, **k):
+            v = fn(*a, **k)
+            if threading.current_thread() is me:
+                reads["n"] += 1
+                if reads["n"] == at:
+                    gate["now"].set()
+                    _landed()
+                    gate["now"] = threading.Event()
+            return v
+        return read
+    for mod, name in ((gov, "_headroom_and_ws"), (gov, "_kernel_unwired"),
+                      (gov.mx, "get_active_memory"),
+                      (cm, "peer_pending_bytes"), (cm, "peer_shed_figures"),
+                      (cm, "peer_unlanded_weights")):
+        fn = getattr(mod, name, None)
+        if fn is not None:
+            rig.mp.setattr(mod, name, wrap(fn))
+    rig.pool._seam = seam
+
+    def release():
+        gate["now"].set()
+        _landed()
+        rig.pool._seam = None
+    return release
+
+
+@pytest.mark.parametrize("at", range(1, 14))
+@pytest.mark.parametrize("zero_copy", [True, False], ids=["zero-copy", "copies"])
+@pytest.mark.parametrize("read", ["measure", "headroom", "floor", "red"])
+def test_a_teardown_ending_between_two_reads_of_memory_is_no_loss(
+        rig, read, zero_copy, at):
+    """A shed segment's teardown ends between two reads of memory, wherever
+    it falls: its bytes count as freed in at least one of them, never in
+    neither. ``measure``: orange holds after taking one of two idle 1 GB
+    segments, and the next tick's measure reads the shed's 1 GB at least.
+    ``headroom``: orange took one of two 4 GB segments, enough to leave
+    its test, and sheds no more. ``floor``: the kernel floor's reclaim
+    takes one of two 5 GB segments, clears the floor, and the next sample
+    takes no more. ``red``: red's reclaim takes a 4 GB segment and the
+    headroom it reads again counts it. No row fails in any."""
+    if read == "red":
+        segs = [_peer_segment(rig, "/peer0.gguf", 4, zero_copy=zero_copy)]
+        g, _, failed = _governed(rig, segs, head_gb=8)
+        g._kq_admit_kv_rates = {"k": {"rate": 5e9, "window": None}}
+        gov._state(g).obs_delta_ema = 2e9
+    else:
+        gb, head, kernel, floor = {"measure": (1, 26, 40, 0),
+                                   "headroom": (4, 28, 40, 0),
+                                   "floor": (5, 100, 1.9, 4)}[read]
+        segs = [_peer_segment(rig, f"/peer{i}.gguf", gb, zero_copy=zero_copy)
+                for i in range(2)]
+        g, _, failed = _governed(rig, segs, head_gb=head, kernel_gb=kernel,
+                                 floor_gb=floor)
+    st = gov._state(g)
+    release = _lands_at_read(rig, at)
+    try:
+        gov._governor_tick(g)
+        if read == "floor":
+            assert "kernel floor reclaim" in gov._STATS["last_action"]
+        if read != "red":
+            assert not rig.pool._in_pool(segs[0])
+            assert rig.pool._in_pool(segs[1])
+            gov._governor_tick(g)
+    finally:
+        release()
+    assert failed == []
+    if read == "measure":
+        assert gov._STATS["last_recovered_bytes"] >= 1 * GB
+        assert st.band == gov.ORANGE
+    elif read == "red":
+        assert "shed skipped" in gov._STATS["last_action"]
+    else:
+        assert rig.pool._in_pool(segs[1])
+    if read == "headroom":
+        assert st.band != gov.RED and gov._STATS["orange_evictions"] == 1
+    if read == "floor":
+        assert st.floor_prev is None
+
+
+def test_a_segment_whose_teardown_would_free_nothing_is_not_taken(rig):
+    """An idle peer segment whose zero-copy layers a model of this Mac's
+    own maps too, and which holds no cache: its teardown would free
+    nothing, so no shed takes it."""
+    seg = _peer_segment(rig, "/peer0.gguf", 1)
+    pd.set_untracked_weights_owner("local")
+    pd.note_untracked_weights(1 * GB, key=("layers", "/peer0.gguf"))
+    pd.set_untracked_weights_owner(None)
+    assert cm.peer_reclaimable_bytes() == 0
+    assert cm.evict_peer_bytes(4 * GB, owner=cm.Shed()) == (0, 0)
+    assert rig.pool._in_pool(seg)
+
+
+def test_a_shed_segments_copies_count_until_its_host_cleared_mlxs_cache(rig):
+    """A shed segment's layers held as copies count as coming back until
+    its host has let go of them and cleared MLX's cache: a gate that waits
+    for the shed's bytes measures after both."""
+    import gmlx.cluster.host as host_mod
+
+    _peer_segment(rig, "/peer0.gguf", 1, zero_copy=False)
+    seen = []
+    clear = host_mod._clear_cache
+
+    def at_clear():
+        seen.append(rig.pool.shed_segment_bytes())
+        clear()
+    rig.mp.setattr(host_mod, "_clear_cache", at_clear)
+    assert cm.evict_peer_bytes(4 * GB, owner=cm.Shed()) == (0, 1 * GB)
+    _landed()
+    assert seen == [1 * GB] and cm.peer_pending_bytes() == 0
+
+
 def test_a_red_reclaim_met_by_a_teardown_coming_back_fails_no_row(rig):
     """Next-tick demand passes the headroom: red takes every peer byte
     first, an idle 4 GB segment whose teardown is slow. The headroom it
