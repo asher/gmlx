@@ -32,8 +32,8 @@ EmbeddingGemma 2 also embeds images, audio and video, so one index can
 hold photos and recordings beside your documents. See
 [Images, audio and video](services.md#images-audio-and-video).
 
-A server that was running without the files turns the services on at a
-[reload](config.md#changing-the-file) as well.
+If the server was already running before you pulled the files, a
+[reload](config.md#changing-the-file) enables the services too.
 
 To create a new configuration file with both services, run
 `gmlx init --models-dir ~/models --with-embeddings --with-rerank`, or answer
@@ -96,10 +96,10 @@ as an `Authorization: Bearer` header to httpx.
 ## Open WebUI
 
 `gmlx launch open-webui` points Open WebUI's document embedder at the
-server. When the server runs a reranker, the command also turns on Open WebUI's
-hybrid search and points Open WebUI's external reranker at the server. Documents
-that you upload in Open WebUI are then indexed and searched on your
-server. [Open WebUI](launch.md#open-webui) lists what the launch sets.
+server. When the server runs a reranker, the command also turns on Open
+WebUI's hybrid search and points Open WebUI's external reranker at the
+server. Documents uploaded in Open WebUI are then indexed and searched on
+your server. [Open WebUI](launch.md#open-webui) lists what the launch sets.
 
 ## Other tools
 
@@ -107,5 +107,5 @@ Any RAG framework that supports an OpenAI-compatible embeddings endpoint
 works with the base URL `http://127.0.0.1:8080/v1`, and any API key unless
 the server has one. The built-in [assistant](assistant.md) uses the same
 endpoints for its long-term memory. To give the assistant a search over
-your documents as a tool, add a vector store as an MCP server, as
-[Tool examples](assistant.md#tool-examples) shows.
+your documents as a tool, add a vector store as an MCP server (see
+[Tool examples](assistant.md#tool-examples)).

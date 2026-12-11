@@ -1,12 +1,12 @@
 # Chat
 
-`gmlx chat` is a terminal chat with a model. It saves each conversation, and
-renders replies as markdown while they stream:
+`gmlx chat` runs an interactive chat session in the terminal, streaming
+replies as markdown and saving every conversation:
 
 ```sh
-gmlx chat model.gguf                   # load a GGUF file in this process
-gmlx chat --server qwen3.8-27b-ud-q6   # chat with a model the server serves
-gmlx chat model.gguf --resume          # continue this model's last chat
+gmlx chat model.gguf               # load a GGUF file in this process
+gmlx chat --server qwen3.8-27b     # chat through a running server
+gmlx chat model.gguf --resume      # continue this model's last chat
 ```
 
 Type `/help` in a chat for the commands. Esc or Ctrl-C stops a reply, and
@@ -26,27 +26,26 @@ install it with uv or pip.
 
 ## Where the model runs
 
-Chat loads the model in its own process, or sends each turn to the gmlx
-server:
+`gmlx chat` either loads the model in its own process or sends each turn to
+the gmlx server:
 
-- A GGUF path always loads in the chat process.
-- A configured model id goes to the server when the server is running and
-  serves that id. Otherwise chat loads the model itself.
-- With no model, chat uses the default model of a server that is already
-  running.
-- `--server` sends each turn to the server, and starts the server if it is
-  down. `--host`, `--port` and `--api-key` do the same. `--base-url` and
-  `--no-start` use only a server that is already running.
+- A GGUF path always loads locally in the chat process.
+- A configured model id goes to the server when it is running and has that
+  id loaded or configured. Otherwise `gmlx chat` loads the model locally.
+- With no model argument, `gmlx chat` uses the default model of a running
+  server.
+- `--server` routes turns through the server and starts it if it is down.
+  `--host`, `--port` and `--api-key` do the same. `--base-url` and
+  `--no-start` connect only to a server that is already running.
 - `--assistant` works like `--server` and adds the assistant's
   [tools and memory](assistant.md#text-chat).
 - `--local` always loads the model in the chat process.
 
 With a server model, the server owns the model and its chat template, so
-chat refuses `--adapter`, `--mmproj`, `--no-mmproj` and the chat template
-flags. The model's served [profile](config.md#profiles) sets the sampling.
-`/image`, `/audio`, `/speak`, `/adapter`, `/thinking-budget` and Ctrl-T
-need a model loaded in the chat process (pass `--local` for a configured
-model).
+`gmlx chat` refuses `--adapter`, `--mmproj`, `--no-mmproj` and chat
+template flags. The model's served [profile](config.md#profiles) sets the
+sampling. `/image`, `/audio`, `/speak`, `/adapter`, `/thinking-budget` and
+Ctrl-T require a local model (pass `--local` for a configured model).
 
 ## Commands
 
@@ -57,7 +56,7 @@ model).
 | `/reset`, `/clear` | Starts the conversation again. `/clear` also clears the screen. |
 | `/system [text\|off]` | Shows or sets the system prompt, and starts again |
 | `/retry`, `/undo` | Generates the last reply again, or removes the last exchange |
-| `/temp`, `/top-p`, ... | Changes the sampling, as [Sampling](#sampling) lists. `/sampling` shows the values. |
+| `/temp`, `/top-p`, ... | Changes sampling settings (see [Sampling](#sampling)). `/sampling` prints the active values. |
 | `/thinking [on\|off\|adaptive\|default]` | Turns a thinking model's reasoning on or off |
 | `/thinking-budget [N\|off]` | Limits each reply's reasoning tokens |
 | `/reasoning show\|hide\|raw` | How reasoning is shown |
@@ -72,7 +71,7 @@ model).
 | `/! <command>` | Runs a shell command and attaches its output to the next message |
 | `/drop` | Discards what is attached |
 | `/image <file>`, `/audio <file>` | Attaches a file to the next message on a multimodal model |
-| `/speak [on\|off\|save DIR]` | Has a model with speech output, such as [LFM3-Omni-2B](lfm3.md#spoken-replies-in-chat), speak its replies |
+| `/speak [on\|off\|save DIR]` | Speaks replies aloud on a speech-capable model such as [LFM3-Omni-2B](lfm3.md#spoken-replies-in-chat) |
 | `/copy` | Copies the last answer, without its reasoning |
 | `/memory` | Shows or edits the [assistant's memory](assistant.md#memory), with `--assistant` |
 
@@ -103,26 +102,26 @@ recommends fits on the command line:
 gmlx chat model.gguf --temp 0.7 --top-p 0.8 --top-k 20
 ```
 
-Chat starts from the model's [family defaults](family-defaults.md). A suffix
-picks an intent, as in `model.gguf@creative`, and a configured model id
-takes a [profile](config.md#profiles) from your config file after the `@`.
-`/max-tokens 0` removes the reply length limit.
+`gmlx chat` starts from the model's [family defaults](family-defaults.md).
+A suffix picks an intent, as in `model.gguf@creative`, and a configured
+model id accepts a [profile](config.md#profiles) from your configuration
+file after the `@`. `/max-tokens 0` removes the reply length limit.
 
-Models with an MTP head use
-[speculative decoding](speculative-decoding.md) on their own. While it is
-on, only temperature, top-p, top-k and min-p apply, and chat warns at start
-about the settings it drops.
+Models with an MTP head turn on
+[speculative decoding](speculative-decoding.md) automatically. While it is
+active, only temperature, top-p, top-k and min-p apply, and `gmlx chat`
+warns at startup about any dropped settings.
 
 ## Undo, retry and sessions
 
-`/retry` and `/undo` rewind the KV cache to before the last turn, so the
-earlier conversation is not read again. A cancelled reply stays in the
-conversation, so `/retry` generates it again and `/undo` removes it.
-For some models, chat prints that it rebuilt the cache, and the next message
-takes longer.
+`/retry` and `/undo` rewind the KV cache to before the last turn so the
+earlier conversation does not need to be re-processed. A cancelled reply
+stays in the conversation, so `/retry` regenerates it and `/undo` removes
+it. For some hybrid models, `gmlx chat` prints that it rebuilt the cache
+and the next message takes longer.
 
-Chat saves each session in `~/.local/share/gmlx/chats` after every turn.
-`--no-autosave` turns this off, and `/reset` starts a new file.
+Sessions save automatically in `~/.local/share/gmlx/chats` after every
+turn. `--no-autosave` turns this off, and `/reset` starts a new file.
 
 - `--resume` restores the model's latest session, and `--resume NAME` a
   named one.
@@ -130,8 +129,8 @@ Chat saves each session in `~/.local/share/gmlx/chats` after every turn.
   from inside a chat.
 - A session recorded with another model is refused.
 
-The first message after a restore takes longer, because chat reads the
-restored conversation into the model with it.
+The first message after a restore takes longer because the model reads the
+restored conversation back into its cache.
 
 With a server model, `/model` lists the served ids, and `/model <id>` sends
 the next turns to another one and keeps the conversation. A base model and
@@ -159,15 +158,16 @@ and file types.
 
 ## Reasoning and rendering
 
-For a thinking model, chat shows the reasoning in a frame, closed by a line
-with how long the model thought. Ctrl-O folds or unfolds the frame during a
-reply, and Ctrl-T ends the reasoning so the answer starts.
+For a thinking model, `gmlx chat` shows reasoning inside a frame closed by
+a line with how long the model thought. Ctrl-O folds or unfolds the frame
+during a reply, and Ctrl-T cuts reasoning short so the answer starts.
 
 `--reasoning hide` shows a spinner instead. `--reasoning raw` prints the
-output unchanged, which helps when chat does not recognize a model's
-reasoning markers. The model always reads its full output in the next turn.
+output unchanged, which helps when a model's reasoning markers are not
+recognized. The model always reads its full output in the next turn.
 
-Chat picks a renderer, and `--render` or `/render` overrides it:
+`gmlx chat` chooses a renderer automatically, and `--render` or `/render`
+overrides it:
 
 | Mode | Chosen when | Shows |
 |------|-------------|-------|
@@ -210,4 +210,4 @@ two colors:
   more
 - `fg16`, an ANSI code from 30 to 37 or 90 to 97, for 16-color terminals
 
-A theme that chat cannot read prints a warning at start and is skipped.
+A theme that `gmlx chat` cannot read prints a warning at startup and is skipped.

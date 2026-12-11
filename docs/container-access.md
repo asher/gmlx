@@ -171,10 +171,10 @@ that does not ask the terminal to mark pastes gets the Mac path.
 
 A few pastes keep their Mac path:
 
-- folders and links;
-- files the container already sees, such as files in the project folder;
-- files in folders `launch` never shares, such as `~/.ssh`;
-- a path inside other text, such as a log line that names a file.
+- folders and links
+- files the container already sees, such as files in the project folder
+- files in folders `launch` never shares, such as `~/.ssh`
+- a path inside other text, such as a log line that mentions a file
 
 A file on the Mac's main disk appears at once and takes no extra space. A
 file on another disk is copied, up to

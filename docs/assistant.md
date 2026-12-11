@@ -1,8 +1,8 @@
 # Assistant
 
-The built-in assistant gives a model tools and a long-term memory. Name the
-tools in the `assistant` block of the [configuration file](config.md), and
-chat with it:
+The built-in assistant gives a model tools and long-term memory. Configure
+its tools in the `assistant` block of the [configuration file](config.md)
+and start chatting:
 
 ```yaml
 assistant:
@@ -16,17 +16,16 @@ gmlx chat --assistant
 ```
 
 This gives the model web search with no API key. Tools need the `assistant`
-extra (Homebrew includes it), and
-[Optional features](installation.md#optional-features) shows how to
-install it with uv or pip. Memory needs an embeddings service, as
-[Memory](#memory) describes.
+extra, which Homebrew includes (see
+[Optional features](installation.md#optional-features) for uv or pip).
+Memory requires an embeddings service (see [Memory](#memory)).
 
 The same `assistant` block works in three places:
 
 | Where | How to start it | Where tools run |
 |-------|-----------------|-----------------|
 | Text | `gmlx chat --assistant` | On your Mac, as you |
-| Voice | `gmlx talk` with `talk.brain: assistant`, as [The assistant by voice](talk.md#the-assistant-by-voice) shows | On your Mac, as you |
+| Voice | `gmlx talk` with `talk.brain: assistant` (see [The assistant by voice](talk.md#the-assistant-by-voice)) | On your Mac, as you |
 | API | A served assistant id from `server.assistants` | On the server host |
 
 The assistant suits short tasks: looking something up, chaining a few tool
@@ -92,7 +91,7 @@ assistant:
 
 ### Web search on your own SearXNG
 
-A [SearXNG](https://docs.searxng.org) instance that you run keeps your
+A self-hosted [SearXNG](https://docs.searxng.org) instance keeps your
 queries local. Add `json` to `search.formats` in its settings:
 
 ```yaml
@@ -238,18 +237,19 @@ size.
 ## Text chat
 
 `gmlx chat --assistant` sends each turn through the server and starts the
-server if it is down. Name a served model id, or none for the server's
-default model:
+server if it is down. Pass a served model id, or omit it to use the
+server's default model:
 
 ```sh
 gmlx chat --assistant
-gmlx chat qwen3.8-27b-ud-q6 --assistant
+gmlx chat qwen3.8-27b --assistant
 ```
 
-Chat works as it does [with a server model](chat.md#where-the-model-runs).
-While the model uses a tool, a status line shows `[assistant] using NAME...`.
-`/retry` and `/undo` go back over whole tool rounds, and `/model <id>`
-switches models and keeps the conversation.
+`gmlx chat` works here just as it does
+[with a server model](chat.md#where-the-model-runs). While the model runs a
+tool, a status line shows `[assistant] using NAME...`. `/retry` and `/undo`
+step back over whole tool rounds, and `/model <id>` switches models while
+keeping the conversation.
 
 ## Served assistants
 
@@ -284,26 +284,26 @@ curl localhost:8080/v1/chat/completions -H 'content-type: application/json' -d '
 }'
 ```
 
-At start, the server prints a line such as
+At startup, the server prints a line such as
 `[server] assistant 'helper' -> qwen3.8-27b-ud-q6  tools: ...` for each id.
-`/v1/models` lists each id with `"assistant": true`, and `alias_of` names
-the model that answers.
+`/v1/models` lists each id with `"assistant": true` and `alias_of` set to
+the underlying model.
 
 - Assistant ids work only on `/v1/chat/completions`.
-- A request that sends its own `tools` goes to the underlying model
-  unchanged, so a client with its own tool loop keeps it. An empty
-  `tools: []` list counts as no tools, so the server runs the loop.
-- The server builds each turn from the messages that the client sends. The
-  reply carries only the answer, so tool results from earlier turns are
-  not kept.
-- `response_format` is not sent to the rounds, because it would stop tool
-  calls. A request for JSON gets prose.
-- `max_tokens` limits each round, and defaults to 4096.
-- A streaming reply carries a comment line such as `: assistant using NAME`
-  for each tool call.
-- A server runs at most 4 assistant turns at a time, and at most 2 for each
+- A request that sends its own `tools` passes straight to the underlying
+  model, so a client with its own tool loop keeps it. An empty `tools: []`
+  list counts as no tools, so the server runs the loop.
+- The server builds each turn from the messages the client sends. The reply
+  contains only the final answer, so tool results from earlier turns are
+  not retained.
+- `response_format` is not forwarded to tool rounds because it would block
+  tool calls. A request for JSON returns prose.
+- `max_tokens` limits each round and defaults to 4096.
+- A streaming reply emits an SSE comment line such as
+  `: assistant using NAME` for each tool call.
+- The server runs at most 4 assistant turns at a time, and at most 2 per
   [launch container session](container-security.md#what-the-client-reaches-on-the-server).
-  A request over either limit gets a 429 at once.
+  Requests over either limit return HTTP 429 immediately.
 
 With `memory: true`, each id has its own store,
 `~/.local/share/gmlx/assistant-<id>.db`, that every client of the id
