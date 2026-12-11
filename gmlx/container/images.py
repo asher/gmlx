@@ -1128,7 +1128,7 @@ class _Announce:
         self.say(f"[launch] {prefix}{text}")
 
 
-BUILD_FAILED_URL = f"{DOCS_URL}troubleshooting.html#the-image-build-fails"
+BUILD_FAILED_URL = f"{DOCS_URL}container-troubleshooting.html#the-image-build-fails"
 
 
 def _shipped_build_failure(client: str, packages: list[str], returncode: int) -> str:

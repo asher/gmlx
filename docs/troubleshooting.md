@@ -217,9 +217,7 @@ The weights plus the KV cache need more memory than the GPU may use.
 To try anyway on `run` and `chat`, set
 [`GMLX_TOOL_PREFLIGHT=0`](env-vars.md#commands).
 
-### Experts stream from disk automatically
-
-Logged as `the experts stream because the model is over its memory budget` or `the experts stream because they do not fit in the memory free now`.
+### `the experts stream because the model is over its memory budget` or `the experts stream because they do not fit in the memory free now`
 
 A MoE model's experts did not fit in memory, so they stream from disk and
 decode slower. The line gives the memory the experts need and the memory

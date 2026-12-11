@@ -188,7 +188,7 @@ def test_a_bare_pack_takes_the_label_the_help_and_the_cli_page_name(
     assert label == OTHER
     help_text = " ".join(_pack_vae_parser("p").format_help().split())
     assert f"and {label} for the FLUX.2 autoencoder" in help_text
-    page = (Path(__file__).resolve().parents[2] / "docs" / "cli.md").read_text()
+    page = (Path(__file__).resolve().parents[2] / "docs" / "media-cli.md").read_text()
     section = page.split("### image pack-vae", 1)[1].split("\n## ", 1)[0]
     assert f"without `--family` is labeled `{label}`" in " ".join(
         section.split())
