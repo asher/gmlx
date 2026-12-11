@@ -126,8 +126,8 @@ Open ComfyUI in the browser, or in the app, then open the example workflow:
 
 Or drag `custom_nodes/comfyui-gmlx/example_workflows/z-image-turbo-t2i.json`
 onto the page. Press Run. The first run waits while the server loads the
-model. If you skipped `gmlx pull`, the run stops with an error that gives
-the pull command; run it, then press Run again.
+model. If you skipped `gmlx pull`, the run stops with an error showing the
+pull command. Run it, then press Run again.
 
 The image shows in the `Save Image` node, and ComfyUI saves it as
 `gmlx/z-image-turbo_00001_.png` in its `output` folder, counting up with
@@ -179,108 +179,102 @@ negative prompt and a higher `cfg`.
 
 ### FLUX.2 klein
 
-FLUX.2 klein reads its prompt the same way, with the Qwen3-4B GGUF on the
-server. Its workflows take the three gmlx loaders with `flux-2-klein` or
-`flux-2-klein-base` in `model_name`, `Empty Flux 2 Latent` for the image's
-size, and `Flux2Scheduler` for the sigmas, which `SamplerCustomAdvanced`
-samples on with a `CFGGuider` and a `KSamplerSelect`. `Flux2Scheduler`
-gives the schedule FLUX.2 klein is made for, which follows the image size,
-so give it the latent's width and height. The schedulers of `KSampler` run
-on another schedule. An edit scales each reference image to one megapixel
-with `Scale Image to Total Pixels` (`ImageScaleToTotalPixels`), encodes it
-with a `VAE Encode`, and puts it on the prompt and on the negative with a
-`Set Reference Latent` (`ReferenceLatent`). A `Get Image Size` of the
-first scaled image gives `Empty Flux 2 Latent` and `Flux2Scheduler` their
-width and height. FLUX.2 klein samples at `cfg` 1, so its negative can be a
-`Conditioning Zero Out` of the positive. FLUX.2 klein Base takes a negative
-prompt and a higher `cfg`. FLUX.2 klein places its reference images by the
-`index` method, and an `Edit Model Reference Method`
-(`FluxKontextMultiReferenceLatentMethod`) set to another method is refused
-with the node's name.
+FLUX.2 klein encodes prompts on the server with Qwen3-4B. Its workflows
+pair the three gmlx loaders (`flux-2-klein` or `flux-2-klein-base`) with
+`Empty Flux 2 Latent` for image size and `Flux2Scheduler` wired into
+`SamplerCustomAdvanced`, `CFGGuider` and `KSamplerSelect`. Pass the
+latent's width and height to `Flux2Scheduler` because FLUX.2 klein's noise
+schedule depends on resolution (the built-in `KSampler` schedulers use a
+different schedule).
 
-The FLUX.2 klein 9B models take the same nodes and workflows with
-`flux-2-klein-9b` or `flux-2-klein-base-9b` in `model_name`, and read
-their prompt with the Qwen3-8B GGUF on the server. On a Mac with 16 GB
-they make a 1024x1024 image from a prompt, and an edit from 1024x1024
-references needs 24 GB or more. Their license allows non-commercial use
-only.
+For edits, scale each reference image to one megapixel with `Scale Image to
+Total Pixels` (`ImageScaleToTotalPixels`), encode it with `VAE Encode`, and
+attach it to both positive and negative conditioning with `Set Reference
+Latent` (`ReferenceLatent`). Feed `Get Image Size` from the first scaled
+image into `Empty Flux 2 Latent` and `Flux2Scheduler`. Distilled FLUX.2
+klein samples at `cfg` 1 (so negative conditioning can be `Conditioning
+Zero Out`), while FLUX.2 klein Base takes a negative prompt and higher
+`cfg`. FLUX.2 klein uses the `index` reference method, so setting `Edit
+Model Reference Method` (`FluxKontextMultiReferenceLatentMethod`) to
+another mode returns an error.
 
-FLUX.2 klein 9B KV takes the same nodes and workflows with
-`flux-2-klein-9b-kv` in `model_name`. Put ComfyUI's `Flux KV Cache`
-(`FluxKVCache`) between `gmlx Model Loader` and the guider. The first step
-of an edit then keeps the keys and values of the reference images on the
-server, and the later steps reuse them, so they run faster. Without the
-node, every step runs the reference images again. An edit from 1024x1024
-references on FLUX.2 klein 9B KV needs a Mac with 24 GB or more, and its
-license allows non-commercial use only.
+The FLUX.2 klein 9B models use the same workflows with `flux-2-klein-9b` or
+`flux-2-klein-base-9b` and encode prompts with Qwen3-8B on the server. On
+16 GB Macs they generate 1024x1024 text-to-image outputs, while 1024x1024
+edits need 24 GB or more. Both are non-commercial only.
+
+For FLUX.2 klein 9B KV (`flux-2-klein-9b-kv`), insert ComfyUI's `Flux KV
+Cache` (`FluxKVCache`) between `gmlx Model Loader` and the guider. The
+first edit step caches the reference keys and values on the server so later
+steps run faster. Without that node, every step re-encodes the references.
+1024x1024 edits need 24 GB or more, and the model is non-commercial only.
 
 ### Krea 2 Turbo
 
-Krea 2 Turbo reads its prompt with the Qwen3-VL-4B-Instruct GGUF on the
-server. Its workflow, `krea-2-turbo-t2i`, takes the three gmlx loaders with
-`krea-2-turbo` in `model_name`, `EmptySD3LatentImage` for the image's size,
-and `BasicScheduler` for the sigmas, which `SamplerCustomAdvanced` samples
-on with a `CFGGuider` and a `KSamplerSelect`. Krea 2 Turbo samples at `cfg`
-1, so its negative can be a `Conditioning Zero Out` of the positive. No
-Krea 2 quant fits a 1024x1024 image on a Mac with 16 GB, so set the latent
-to 512x512 there.
+Krea 2 Turbo encodes prompts with Qwen3-VL-4B-Instruct on the server. Its
+workflow (`krea-2-turbo-t2i`) uses the three gmlx loaders (`krea-2-turbo`),
+`EmptySD3LatentImage` and `BasicScheduler` wired into
+`SamplerCustomAdvanced`, `CFGGuider` and `KSamplerSelect`. It samples at
+`cfg` 1, so negative conditioning can be `Conditioning Zero Out`. On a
+16 GB Mac, set the latent size to 512x512 because 1024x1024 does not fit.
 
 ### MOSS-Image
 
-MOSS-Image reads its prompt with the Qwen3.5-9B GGUF on the server, and
-the gmlx nodes run it on the Mac's GPU without the OpenMOSS ComfyUI plugin
-or the ComfyUI-MOSS-GGUF bridge. Its workflow, `moss-image-t2i`, takes the
-three gmlx loaders with `moss-image` or `moss-image-base` in `model_name`,
-`Empty Flux 2 Latent` for the image's size, `ModelSamplingSD3` at shift 5,
-and `SkipLayerGuidanceDiTSimple` with `single_layers` set to 22, which
-leaves block 22 out of the negative pass, as the OpenMOSS workflow does.
-`KSampler` samples 50 steps at `cfg` 3 with `euler` and `sgm_uniform`.
-That is ComfyUI's schedule, not the release's schedule that
-`gmlx image generate` and the server run.
+MOSS-Image encodes prompts with Qwen3.5-9B on the server and runs on Apple
+Silicon without the OpenMOSS ComfyUI plugin or ComfyUI-MOSS-GGUF bridge.
+Its workflow (`moss-image-t2i`) uses the three gmlx loaders (`moss-image`
+or `moss-image-base`), `Empty Flux 2 Latent`, `ModelSamplingSD3` at shift
+5, and `SkipLayerGuidanceDiTSimple` with `single_layers` set to 22 (to omit
+block 22 from the negative pass, matching OpenMOSS). `KSampler` runs 50
+steps at `cfg` 3 with `euler` and `sgm_uniform`, which is ComfyUI's
+schedule rather than the release schedule used by `gmlx image generate` and
+`gmlx serve`.
 
 ### MiniMax-H3-Image
 
-MiniMax-H3-Image reads its prompt with the Qwen3-VL-32B-Instruct GGUF on
-the server, and needs ComfyUI 0.45 or newer and a Mac with 32 GB or more.
-Its workflows take the three gmlx loaders with `minimax-h3-image` in
-`model_name` and ComfyUI's own `MiniMax H3 Image Conditioning`
-(`MiniMaxH3ImageConditioning`), which takes the prompt and the image's
-`width` and `height` and gives the latent. `KSampler` samples 6 steps at
-`cfg` 1 with `euler` and `simple`, and the negative can be a
-`Conditioning Zero Out` of the positive. For a larger image, set `width`
-and `height`, such as 4096 each in the `minimax-h3-image-t2i-4096`
-workflow. An edit gives the node up to 16 pictures, each from a
-`Load Image`, with the gmlx VAE in its `vae` input: `image_1` is the
-picture to edit, the prompt names them as Picture 1, Picture 2 and so on,
-and a `width` and `height` of 0 take the size of Picture 1. A LoRA in
-either set of names applies, as [LoRAs](#loras) says, and the `int8`
-input of `gmlx Model Loader` runs parts of the DiT in int8 on an M5 or
-newer, as [The model loader's int8](comfyui-reference.md#the-model-loaders-int8)
-describes.
+MiniMax-H3-Image encodes prompts with Qwen3-VL-32B-Instruct on the server
+and requires ComfyUI 0.45 or newer and a Mac with at least 32 GB of memory.
+Its workflows use the three gmlx loaders (`minimax-h3-image`) and ComfyUI's
+`MiniMax H3 Image Conditioning` (`MiniMaxH3ImageConditioning`) for prompt,
+width, height and latent setup. `KSampler` runs 6 steps at `cfg` 1 with
+`euler` and `simple`, with `Conditioning Zero Out` for the negative.
+
+- For 4096x4096 output, set `width` and `height` to 4096 (as in
+  `minimax-h3-image-t2i-4096`).
+- For edits, pass up to 16 `Load Image` inputs along with the gmlx VAE:
+  `image_1` is the primary image, refer to them as Picture 1, Picture 2 and
+  so on in the prompt, and leave `width` and `height` at 0 to match
+  Picture 1.
+- Both MiniMax and diffusers LoRA naming conventions work (see
+  [LoRAs](#loras)), and `gmlx Model Loader`'s `int8` input enables int8 on
+  M5 or newer Macs (see
+  [The model loader's int8](comfyui-reference.md#the-model-loaders-int8)).
 
 ### Schedule and head nodes
 
-There are three more gmlx nodes. `gmlx Sigmas` gives the fixed schedule of a
-distilled model such as Qwen-Image 2.1 Turbo, for `SamplerCustom` or
-`SamplerCustomAdvanced`, though `KSampler` works on every model. The
-schedule of FLUX.2 klein and of Qwen-Image 2.1 follows the image size, so
-on those `gmlx Sigmas` takes the image's `width` and `height` and stops
-without them.
-`gmlx PDD Heads` sets how a MiniMax-H3-Image model reads its six step
-heads. With `heads_in_order` on, step i of the sampler's schedule reads
-head i, as diffusers samples it, which a LoRA such as pDMD-2steps needs
-on its own schedule. Off, each step reads the heads of the steps it
-spans, as stock ComfyUI does. Put it between the model and the sampler,
-with the schedule from `ManualSigmas`. A server older than the node
-stops the run and asks for an update. The
-`minimax-h3-image-pdmd-2steps-t2i` workflow loads pDMD-2steps as
-`minimax-h3-image-pdmd-2steps.safetensors` in `models/loras`: the
-`pytorch_lora_weights.safetensors` of
-`linoyts/MiniMax-H3-Image-pDMD-2steps`, renamed.
-`gmlx Server Status` shows whether a model is loaded, the memory it holds
-and the gmlx version of the nodes. The
-[ComfyUI reference](comfyui-reference.md#how-the-work-is-shared) says which
-stock nodes work with a gmlx model and what runs where.
+Three additional gmlx nodes handle custom schedules, MiniMax step heads and
+server status:
+
+- `gmlx Sigmas`: Supplies the fixed noise schedule for distilled models
+  such as Qwen-Image 2.1 Turbo when using `SamplerCustom` or
+  `SamplerCustomAdvanced` (`KSampler` also works on every model). Because
+  FLUX.2 klein and Qwen-Image 2.1 schedules depend on resolution, pass
+  `width` and `height` for those models.
+- `gmlx PDD Heads`: Controls how MiniMax-H3-Image selects its six step
+  heads. Place it between the model loader and sampler alongside
+  `ManualSigmas`. When `heads_in_order` is enabled, step i reads head i
+  (matching diffusers, required by LoRAs such as pDMD-2steps). When
+  disabled, each step blends the default heads it spans (matching stock
+  ComfyUI). See `minimax-h3-image-pdmd-2steps-t2i`, which expects
+  `pytorch_lora_weights.safetensors` from
+  `linoyts/MiniMax-H3-Image-pDMD-2steps` saved in `models/loras` as
+  `minimax-h3-image-pdmd-2steps.safetensors`.
+- `gmlx Server Status`: Displays whether a model is loaded, its memory
+  usage and the node pack version.
+
+See [How the work is shared](comfyui-reference.md#how-the-work-is-shared)
+for which stock ComfyUI nodes work with gmlx models and where each step
+runs.
 
 ## Make a video
 
@@ -327,26 +321,26 @@ server before its first step.
 [Clip length, size and memory](video.md#clip-length-size-and-memory)
 lists the largest clip each Mac makes.
 
-To start the clip at an image, open the `minimax-h3-i2v` workflow. Its
-`First frame` node, a stock `Load Image`, feeds `first_frame` of
-`Prompt and clip size`, and an image in `last_frame` ends the clip at it.
-The prompt reads both images through the text encoder's vision tower, and
-the gmlx video VAE encodes them on the server.
-`Add Guide for MiniMax H3` anchors an image, a video or a sound at a
-frame of the clip, as `--guide` does on the command line. A guide video
-runs when the Mac's memory holds its encode beside the models: the nodes
-send a long one to the server a few seconds at a time, and one that does
-not fit stops with
+To start a clip from an image, open `minimax-h3-i2v`. Its `First frame`
+(`Load Image`) connects to `first_frame` on `Prompt and clip size`, and an
+image on `last_frame` sets the ending frame. The text encoder reads both
+images through its vision tower while the gmlx video VAE encodes them on
+the server.
+
+`Add Guide for MiniMax H3` anchors an image, video or audio clip at any
+frame, matching `--guide` on the command line (see
+[Keyframes and guides](video.md#keyframes-and-guides)). Long guide videos
+upload to the server a few seconds at a time, and one that still exceeds
+available memory stops with
 [`a video encode ... does not fit in memory`](comfyui-troubleshooting.md#video-encode-does-not-fit-in-memory).
-[Keyframes and guides](video.md#keyframes-and-guides) describes each,
-and [Clip length, size and memory](video.md#clip-length-size-and-memory)
-the memory they take on the command line. Through the nodes, a step is
-priced beside the caches the server holds, at the share its model's entry
-books. On a 32 GB Mac at 1344x768, a step with a first frame, a last
-frame or an image guide runs beside the caches, a step with a 5-frame guide
-video and its sound runs only while the caches are empty, and a step with both
-keyframes needs a larger Mac. At 768x768, a step with both keyframes runs
-beside the caches on a 32 GB Mac.
+
+Because ComfyUI steps share memory with the server's active caches,
+available headroom is slightly tighter than on the CLI (see
+[Clip length, size and memory](video.md#clip-length-size-and-memory)). On a
+32 GB Mac at 1344x768, a first frame, last frame or image guide runs
+alongside active caches, a 5-frame guide video with audio runs when caches
+are empty, and using both keyframes together needs more RAM. At 768x768,
+both keyframes run alongside active caches on 32 GB.
 
 On an entry with an [upsampler](video.md#prompt-upsampling), the server
 rewrites the prompt of `Prompt and clip size` before it encodes it, as
@@ -410,36 +404,33 @@ with the commands that install the gmlx nodes and pull its model.
 | `minimax-h3-i2v` | The same clip started at an image, which `Load Image` gives to `first_frame` | `gmlx video pull h3`, a Mac with 32 GB or more, and `first-frame.png` in ComfyUI's `input` folder |
 | `fasth3-t2v` | A FastH3 clip with sound from a text prompt, 5 seconds at 1344x768 on its 8 trained noise levels, through `gmlx Sigmas` | `gmlx video pull fasth3`, and a Mac with an M5 chip or newer and 36 GB or more |
 | `minimax-h3-image-t2i` | MiniMax-H3-Image text to image at 2048x2048 in 6 steps, through `MiniMax H3 Image Conditioning` | `gmlx pull minimax-h3-image`, ComfyUI 0.45 or newer, and a Mac with 32 GB or more |
-| `minimax-h3-image-t2i-4096` | The same at 4096x4096 | `gmlx pull minimax-h3-image`, ComfyUI 0.45 or newer, and the memory the server prices it at |
+| `minimax-h3-image-t2i-4096` | The same at 4096x4096 | `gmlx pull minimax-h3-image`, ComfyUI 0.45 or newer, and enough free memory for 4096x4096 |
 | `minimax-h3-image-pdmd-2steps-t2i` | MiniMax-H3-Image text to image at 1024x1024 in 2 steps through the pDMD-2steps LoRA, on its schedule from `ManualSigmas` with `gmlx PDD Heads` | `gmlx pull minimax-h3-image`, ComfyUI 0.45 or newer, a Mac with 32 GB or more, and the pDMD-2steps file from [Schedule and head nodes](#schedule-and-head-nodes) |
 | `minimax-h3-image-edit-two-references` | A MiniMax-H3-Image edit of one picture with a second as a reference, in 6 steps, through `MiniMax H3 Image Conditioning` with the gmlx VAE | `gmlx pull minimax-h3-image`, ComfyUI 0.45 or newer, a Mac with 32 GB or more, and `reference-1.png` and `reference-2.png` in ComfyUI's `input` folder |
 
 ## LoRAs
 
-Put a LoRA's `.safetensors` file in ComfyUI's `models/loras` folder. A file
-added while ComfyUI runs shows in the lists after a restart.
-[Use a LoRA](images.md#use-a-lora) says which LoRAs fit a model. To add one
-to a workflow, double-click an empty part of the canvas, search for
-`Load LoRA (Model and CLIP)`, which is `LoraLoader`, and add it. Connect
-the MODEL and CLIP outputs of the gmlx loaders to its inputs, and its
-outputs to the nodes that the loaders fed before. The gmlx nodes send each
-LoRA to the server once, so a change of strength costs one small request.
-A LoRA runs when the Mac has the memory for it. One that does not fit is
-refused with the memory it needs, as
-[A LoRA is refused for memory](troubleshooting.md#a-lora-is-refused-for-memory)
-describes. A 503 means the memory is not free yet, and its message says
-what to wait for or what to free: queue the prompt again when that
-finishes, or unload a model or close an app as the message says.
-A LoRA stacks on the LoRA that `gmlx Model Loader` loads with a recipe
-that has one, as `--adapter` does. A `LoraLoader` of the recipe's own
-LoRA file sets its strength in place of the recipe's, so that LoRA
-applies once.
-`LoraLoader` works at any `strength_model`. The text encoder half of a
-LoRA is not applied in ComfyUI, so set `strength_clip` to 0. To apply both
-halves, use the LoRA with [`gmlx image generate`](images.md#use-a-lora).
-A MiniMax-H3-Image LoRA works in either set of names: the release's
-own, such as `blocks.0.attn.qkv_proj`, or diffusers', such as
-`transformer_blocks.0.attn.to_q`. The gmlx nodes apply both sets of names.
+Place `.safetensors` LoRA files in ComfyUI's `models/loras` folder and
+restart ComfyUI if it was already running (see
+[Use a LoRA](images.md#use-a-lora) for compatible formats). To wire one
+into a workflow, add `Load LoRA (Model and CLIP)` (`LoraLoader`) between
+the gmlx loaders and downstream nodes.
+
+- The nodes upload each LoRA to the server once, so adjusting strength
+  costs only a small request.
+- If a LoRA does not fit in memory, the server rejects it with the memory
+  required (see [A LoRA is refused for memory](troubleshooting.md#a-lora-is-refused-for-memory)).
+  HTTP 503 means active models are temporarily holding the memory: queue
+  the workflow again once they finish, or unload idle models.
+- On recipes that already include a LoRA, `LoraLoader` stacks on top of it
+  (selecting the recipe's own LoRA file overrides its strength instead of
+  applying it twice).
+- ComfyUI applies `strength_model` only and ignores text-encoder weights,
+  so leave `strength_clip` at 0. To apply both halves, use
+  [`gmlx image generate`](images.md#use-a-lora).
+- MiniMax-H3-Image LoRAs work in either MiniMax naming
+  (`blocks.0.attn.qkv_proj`) or diffusers naming
+  (`transformer_blocks.0.attn.to_q`).
 
 ## Upgrades
 

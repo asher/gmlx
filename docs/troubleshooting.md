@@ -79,12 +79,12 @@ because its `loadable` verdict does not cover the fold.
 
 ## Starting the server
 
-### `gmlx` no longer reads `./gmlx.yaml`
+### `./gmlx.yaml` is ignored
 
-Move the file to `~/.config/gmlx/gmlx.yaml`. gmlx does not read a config
-from the current folder, because a client in a container could write one
-there. When a login item still points at the old file, the `login start`
-row of `gmlx doctor` gives the commands that fix it.
+Move the file to `~/.config/gmlx/gmlx.yaml`. gmlx does not load a config
+from the current folder because a client in a container could write one
+there. If a login item still points to the old path, the `login start` row
+of `gmlx doctor` prints the commands to update it.
 
 ### `gmlx status` reports 0 models served
 

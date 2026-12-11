@@ -85,18 +85,18 @@ hf download ashbash/granite-speech-5.0-470m-turboctc-GGUF
 ```
 
 gmlx pairs it with a Granite Switch model in `run`, `chat` and `serve` when
-the two are in the same place:
+the two are found together:
 
-- in the folders that `gmlx pull` makes;
-- both in the Hugging Face cache, as `hf download` leaves them;
-- the companion in the model's own folder;
-- the companion in a folder named
-  `<org>__granite-speech-5.0-470m-turboctc-GGUF` beside the model's folder.
+- in the folders created by `gmlx pull`
+- both in the Hugging Face cache, as `hf download` leaves them
+- with the companion inside the model's folder
+- with the companion in a sibling folder named
+  `<org>__granite-speech-5.0-470m-turboctc-GGUF`
 
-`--asr PATH` or the [`asr`](config.md#modelsasr) config key names the file
-instead, and `--no-asr` or `asr: false` turns pairing off. The repo also
-holds `scripts/convert_granite_speech5_ctc.py` to build the file from
-IBM's checkpoint.
+Use `--asr PATH` or the [`asr`](config.md#modelsasr) config key to specify
+a different path, and `--no-asr` or `asr: false` to disable pairing. The
+repository also includes `scripts/convert_granite_speech5_ctc.py` to build
+the GGUF from IBM's checkpoint.
 
 Send a clip as an `input_audio` part:
 
@@ -115,8 +115,8 @@ From the command line, `gmlx run model.gguf --audio clip.wav --prompt
 to your next message. Clips longer than two minutes are transcribed in
 overlapping windows.
 
-The companion can also serve `/v1/audio/transcriptions`, as
-[Granite Speech](services.md#granite-speech) shows.
+The companion can also serve `/v1/audio/transcriptions` (see
+[Granite Speech](services.md#granite-speech)).
 
 ## A voice assistant that decides
 
@@ -128,9 +128,9 @@ answer and its score.
 
 Save the decide tool from
 [Decisions as a tool](assistant.md#decisions-as-a-tool) as
-`/Users/you/decide-tool.py`. Then name Granite Switch as the talk model, the
-decision model and the source of speech recognition. Put the speech
-companion beside the model GGUF, as [Audio](#audio) shows:
+`/Users/you/decide-tool.py`. Then configure Granite Switch as the talk
+model, decision model and speech-to-text model, with the speech companion
+beside the model GGUF (see [Audio](#audio)):
 
 ```yaml
 server:

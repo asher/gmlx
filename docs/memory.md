@@ -9,8 +9,8 @@ gmlx validate hf:unsloth/Qwen3.8-27B-GGUF/Qwen3.8-27B-UD-Q6_K.gguf
 gmlx run model.gguf --kv-bits 8    # about half the KV cache
 ```
 
-A MoE model larger than memory can stream its experts from disk, as
-[Models larger than memory](streaming.md) describes.
+A MoE model larger than memory can still run by streaming its experts from
+disk (see [Models larger than memory](streaming.md)).
 
 ## The weights and the KV cache
 
@@ -32,9 +32,9 @@ Qwen3.6-27B uses 2.1 GB at 32K. [MLA](glossary.md#mla) models, such as the
 DeepSeek family, store a compressed cache.
 
 On a running server, the `memory` and `capacity` sections of
-`GET /v1/metrics` show the live numbers, and `POST /v1/estimate` tells you
-whether a request fits before you send it, as
-[Capacity and metrics](capacity.md) describes.
+`GET /v1/metrics` show live usage, and `POST /v1/estimate` checks whether
+a request fits before you send it. See
+[Capacity and metrics](capacity.md).
 
 ## Settings that limit memory
 
@@ -52,10 +52,9 @@ These steps reduce memory, the cheapest first:
 - Shrink the prefill chunk. A smaller `--prefill-step-size` lowers the
   memory peak of a long prompt and slows prefill.
 
-Speculative decoding, which some families turn on by default, drops some of
-these settings with a warning, as
-[Settings that speculation drops](speculative-decoding.md#settings-that-speculation-drops)
-lists.
+Speculative decoding, which some families enable by default, drops a few
+of these settings with a warning. See
+[Settings that speculation drops](speculative-decoding.md#settings-that-speculation-drops).
 
 ## Several models on one server
 
@@ -70,11 +69,10 @@ the least recently used model that is not pinned.
 | Kept | `POST /v1/keep`, `gmlx launch --model`, a talk session | Only when the budget needs the room |
 | Idle or preloaded | Any request, `server.defaults.preload` | After `ttl_s` seconds without a request, or when the budget needs the room |
 
-A model never unloads during a generation. `POST /v1/keep` with
-`{"keep": false}` releases a kept model, and `POST /unload` unloads one at
-once. A streamed model counts differently, as
-[Residency of a streamed model](streaming.md#residency-of-a-streamed-model)
-describes.
+A model never unloads during generation. `POST /v1/keep` with
+`{"keep": false}` releases a kept model, and `POST /unload` unloads a
+model immediately. Streamed models follow separate residency rules (see
+[Residency of a streamed model](streaming.md#residency-of-a-streamed-model)).
 
 Two model ids that point to the same GGUF share one loaded copy. A second
 copy loads, and takes its own share of the budget, when the ids differ in
@@ -85,50 +83,53 @@ how the model is built:
 - `stream` and the streaming keys
 
 A profile that sets `load`, `cache` or `chat_template` also loads its own
-copy when a request uses it. Sampling, `system` and `ttl_s` never cause a
-second copy. Ids that differ only in `adapter` share one copy, as
-[LoRA adapters](lora.md#serving-one-base-with-many-adapters) describes.
-To offer one model several ways without doubling its memory, vary only
-those, for example with [profiles](config.md#profiles) of sampling
-settings. When you do need two
-build settings, check that both copies fit `server.budget_gb`.
+copy when used. Sampling, `system` and `ttl_s` never trigger a second
+copy, and ids that differ only in `adapter` share one base copy (see
+[LoRA adapters](lora.md#serving-one-base-with-many-adapters)). To expose
+several presets for one model without doubling memory, vary only sampling
+settings with [profiles](config.md#profiles). When you do need two load
+configurations, check that both copies fit inside `server.budget_gb`.
 
 ## The GPU memory limit
 
-macOS lets the GPU wire only a share of RAM, which depends on the machine.
-If one dense model and its cache sit right at that limit on a Mac with a
-lot of RAM, `sudo sysctl iogpu.wired_limit_mb=<MB>` raises the limit until
-the next restart, at your own risk. Leave several GB for macOS.
+macOS lets the GPU wire only a share of RAM, depending on the machine. If
+a single dense model and its KV cache sit right at that ceiling on a
+high-RAM Mac, `sudo sysctl iogpu.wired_limit_mb=<MB>` raises the limit
+until reboot, at your own risk. Leave several GB for macOS.
 
-A server or command started with a model that streams a lookup table
-from disk without MLX counting it, such as Qwen3.8-Flash-Next with an
-mlx-kquant that maps the table untracked, runs under a wired cap for as
-long as it runs. gmlx decides this before the first load, from the models
-it starts with. The cap is the GPU working set less 5%, or RAM less a
-reserve (the larger of 2 GB and 10% of RAM) and less the memory wired
-outside gmlx when it starts, whichever is lower. macOS's own working set
-leaves room for the system, so the memory wired elsewhere lowers the cap
-only on a Mac with a raised limit. gmlx wires at most the cap, plans every
-model it holds and their KV caches under it, and MLX frees buffers from
-its buffer cache before they together pass it. A server or command
-started without such a model plans and limits as before, and a model
-added to that server later loads its table counted by MLX. The same holds
-for `gmlx run` or `gmlx chat` given no stream flag on a Mac where the rest
-of the model does not fit: gmlx decides before the check that falls back
-to streaming the experts, and that load counts its table.
-`GMLX_GOV_RESERVE_GB` sets the reserve, as
-[Debug switches](internals/debug-switches.md) lists.
+### Wired cap for untracked lookup tables
+
+If a server or CLI command starts with a model that streams a lookup table
+from disk outside MLX's memory accounting (such as Qwen3.8-Flash-Next on
+an mlx-kquant build with untracked table mappings), gmlx enforces a wired
+memory cap for the lifetime of the process:
+
+- The cap is the lower of two bounds: 95% of the GPU recommended working
+  set, or physical RAM minus a system reserve (the larger of 2 GB and 10%
+  of RAM, configurable via `GMLX_GOV_RESERVE_GB` in
+  [Debug switches](internals/debug-switches.md)) and minus memory already
+  wired outside gmlx at startup.
+- On Macs with a stock wired limit, macOS's working set already leaves
+  system headroom, so external wired memory only lowers the cap when you
+  have raised `iogpu.wired_limit_mb`.
+- gmlx plans all resident models and KV caches under this cap and lets MLX
+  reclaim cached buffers before the combined total exceeds it.
+
+Processes started without such a model use normal planning (any such model
+added later loads its table inside MLX accounting). The same applies to
+`gmlx run` and `gmlx chat` without an explicit stream flag when a model
+falls back to expert streaming automatically.
 
 ## The MLX buffer cache
 
-MLX keeps freed GPU buffers in a pool for reuse. This buffer cache is
-separate from the KV cache and the prompt cache. At deep contexts it can
-grow to tens of GB, and without a limit it can use up the Mac's free memory
-and freeze it instead of failing with an error.
+MLX keeps freed GPU buffers in a pool for reuse, separate from the KV
+cache and prompt cache. At deep contexts this pool can grow to tens of GB
+and, uncapped, can exhaust free memory and freeze macOS instead of failing
+cleanly.
 
-The server limits the pool by default, to between 4 and 12 GiB, and logs
-the limit on a `[serve] MLX cache limit:` line. `gmlx run` and `gmlx chat`
-set the same default limit, and `--verbose` prints it.
+By default, the server caps the pool between 4 and 12 GB and logs it on a
+`[serve] MLX cache limit:` line. `gmlx run` and `gmlx chat` apply the same
+default (printed with `--verbose`). Override it with
 [`server.cache_limit_gb`](config.md#servercache_limit_gb) or
-[`GMLX_CACHE_LIMIT_GB`](env-vars.md#runtime) sets it. Set a fixed limit for
-benchmarks, so that the runs are comparable.
+[`GMLX_CACHE_LIMIT_GB`](env-vars.md#runtime). Pin a fixed limit when
+running benchmarks so runs stay comparable.

@@ -1,11 +1,12 @@
 # gmlx
 
 Run, serve and fine-tune GGUF models natively on Apple Silicon. gmlx loads
-community K-quant and IQ-quant GGUF files without conversion, running them
-on Metal kernels for Apple's MLX framework. One command, `gmlx`, chats with
-a model in the terminal, serves it over OpenAI and Anthropic compatible
-APIs, connects coding agents, talks by voice, generates images and video,
-and trains LoRA adapters.
+community K-quant and IQ-quant GGUF files without conversion and runs them
+on Metal kernels from [mlx-kquant](https://github.com/asher/mlx-kquant) for
+Apple's MLX framework. Chat with an open model in the terminal or your
+browser, serve it over OpenAI and Anthropic compatible APIs, launch coding
+agents against it, talk by voice, generate images and video, and fine-tune
+with LoRA.
 
 These pages are the starting points:
 
@@ -105,7 +106,7 @@ These pages are the starting points:
 - [LFM3](lfm3.md): Liquid AI's small models that hear, see and speak, for
   a voice conversation on one model.
 - [Nemotron 3.5 Transcribe](nemotron-transcribe.md): NVIDIA's speech model
-  for transcripts, translations, speakers and word times.
+  for transcripts, translations, speaker labels and word timestamps.
 - [Distillation](distill.md): Teaching a small model a document or a larger
   model's behavior.
 - [Distillation walkthrough](distill-walkthrough.md): One distillation task
@@ -145,12 +146,12 @@ These pages are the starting points:
   `gmlx image` and `gmlx video`.
 - [Distillation reference](distill-reference.md): The flags of every
   `gmlx distill` action.
-- [ComfyUI reference](comfyui-reference.md): The launch options of
-  ComfyUI, how the gmlx nodes find the server and what they refuse.
+- [ComfyUI reference](comfyui-reference.md): ComfyUI launch options, how
+  the gmlx nodes find the server and what they refuse.
 - [Structured decisions reference](decisions-reference.md): Every field of a
   decision request and response.
 - [HTTP API](api.md): The endpoints and request features.
-- [Environment variables](env-vars.md): The variables a user can set.
+- [Environment variables](env-vars.md): Environment variables you can set.
 - [Family defaults](family-defaults.md): The sampling defaults and intents of
   each model family.
 - [Python API](python.md): Using gmlx from Python.

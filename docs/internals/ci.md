@@ -48,7 +48,7 @@ on, so it needs no run.
 
 ## Gate a pull request from a fork
 
-A contributor's fork can't push gate results, so a maintainer can gate the
+A contributor's fork cannot push gate results, so a maintainer can gate the
 pull request's tree. The gate runs the pull request's code and tests as you
 on your Mac, so read the whole diff first, tests and scripts included.
 Then run the gate on a worktree of it, push the results on their own and
@@ -72,9 +72,9 @@ The gate runs the tests whose results depend on the device, on the GPU,
 with 8 workers:
 
 - the numerics folders under `tests/`: `models`, `cache`, `image`, `gen`,
-  `spec`, `distill`, `tune`, `load` and `stream`;
+  `spec`, `distill`, `tune`, `load` and `stream`
 - every other test file that imports `mlx` or `mlx_kquant`, or runs code
-  that does in a child interpreter.
+  that does in a child interpreter
 
 CI runs everything else. To list the gate's tests:
 
@@ -172,7 +172,7 @@ Docs are `docs/`, `overrides/`, `mkdocs.yml` and Markdown files outside
 
 When tests fail, CI reruns the failed ones alone. A test that passes on
 the rerun is flaky: the leg passes with a warning, and CI opens an issue
-labelled `flaky` for the test, quoting the failure. The issue closes itself
+labeled `flaky` for the test, quoting the failure. The issue closes itself
 after 20 green runs in a row on main, or after 5 daily runs that no longer
 have the test.
 

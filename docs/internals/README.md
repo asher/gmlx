@@ -23,25 +23,26 @@ setup is in the [contributing guide](../../CONTRIBUTING.md).
   name picks the word split and flags that llama.cpp uses.
 - [Distillation internals](distill.md): How the teacher pass and the
   training head bound their memory, and the costs of the worked run.
-- [Image serving](image-serving.md): How image jobs share the GPU with chat
-  replies, and how the server plans their memory.
-- [Image step routes](image-steps.md): The contract that lets a sampler in
-  another program, such as ComfyUI, run an image model one step at a time.
+- [Image serving](image-serving.md): How image and video jobs share the GPU
+  with chat replies, and how the server plans their memory.
+- [Image step routes](image-steps.md): The HTTP step contract that lets an
+  external sampler such as ComfyUI run image and video models one step at a
+  time.
 
 ## Working on gmlx
 
 - [Adding a GGUF architecture](adding-architectures.md): What supporting a
   model family involves, and its acceptance gate.
-- [Testing](testing.md): The test tiers, GGUF-gated runs and the end-to-end
-  harnesses.
+- [Testing](testing.md): Test tiers, CI host simulation, GGUF-gated runs,
+  image oracle fixtures, ComfyUI suites and end-to-end harnesses.
 - [CI and the GPU gate](ci.md): What a pull request needs to merge, the GPU
   gate run on a Mac, and what each CI leg runs.
-- [Upstream releases](upstream-upgrades.md): The copy of mlx-vlm and
-  mlx-lm that gmlx carries, how it takes upstream changes, and moving mlx.
+- [Upstream releases](upstream-upgrades.md): The vendored copies of mlx-vlm
+  and mlx-lm, how gmlx takes upstream changes, and upgrading mlx.
 - [Upstream defects](../upstream-defects.md): Defects in stock dependencies
   that gmlx guards against, each with its repro and its test.
-- [Debug switches](debug-switches.md): Environment variables for isolating
-  defects, including the prompt cache switches.
+- [Debug switches](debug-switches.md): Internal environment variables for
+  isolating kernel, serving, prompt cache and speculative decoding defects.
 
 ## Measurements
 

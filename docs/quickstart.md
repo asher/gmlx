@@ -9,15 +9,15 @@ gmlx pull
 ```
 
 `gmlx init` writes a [configuration file](config.md) that lists your models
-and the folders that hold them. Run it with no flags for a wizard that scans
-the folders where you already keep models. `gmlx pull` with no name opens an
-interactive picker of recommended models that fit this Mac's memory, or pass
-a model name directly (for example `gmlx pull gemma-4-12b` on a 16 GB Mac,
-or `gmlx pull qwen3.8-27b` on a 32 GB or larger Mac). See
-[Choosing a model](#choosing-a-model) for each memory tier. `pull`
-registers the model under its short alias (such as `qwen3.8-27b`) beside
-its file-derived id (such as `qwen3.8-27b-ud-q6`), and every command accepts
-either name in place of a file path.
+and model folders. Run it with no flags for an interactive wizard that scans
+the folders where you already keep models.
+
+`gmlx pull` with no name opens a picker of recommended models sized for your
+Mac's memory. You can also pull by name, such as `gmlx pull gemma-4-12b` on
+a 16 GB Mac or `gmlx pull qwen3.8-27b` on 32 GB and up. `pull` registers
+each model under a short alias (`qwen3.8-27b`) beside its file-derived id
+(`qwen3.8-27b-ud-q6`), and every command accepts either name in place of a
+file path. See [Choosing a model](#choosing-a-model) for each memory tier.
 
 - [Running a model](#running-a-model)
 - [Serving models](#serving-models)
@@ -35,10 +35,10 @@ gmlx run qwen3.8-27b --prompt "Explain entropy in one paragraph."
 gmlx chat qwen3.8-27b
 ```
 
-In the chat, type `/help` for the commands, press Esc to stop a reply, and
-type `/exit` to quit. Both commands also take the path of a
-[GGUF](glossary.md#gguf) file, with no configuration file.
-[Chat](chat.md) describes the rest.
+In chat, type `/help` for commands, press Esc to stop a reply, and type
+`/exit` to quit. Both commands also accept the path of a
+[GGUF](glossary.md#gguf) file with no configuration file. See
+[Chat](chat.md) for sessions, media attachment and themes.
 
 Both start from the sampling values that the model's publisher recommends.
 An intent after the id picks the values for one kind of task:
@@ -72,10 +72,10 @@ available at once. These commands manage it:
 ## Sending requests
 
 The server answers the OpenAI Chat Completions, OpenAI Responses and
-Anthropic Messages APIs on one port. A request names its model by id:
+Anthropic Messages APIs on one port. Send a request with the model's id:
 
 ```sh
-curl localhost:8080/v1/chat/completions -d '{
+curl localhost:8080/v1/chat/completions -H "Content-Type: application/json" -d '{
   "model": "qwen3.8-27b",
   "messages": [{"role": "user", "content": "Explain entropy in one paragraph."}]
 }'
@@ -96,14 +96,14 @@ reply = client.chat.completions.create(
 print(reply.choices[0].message.content)
 ```
 
-Tool calls, structured output, log probabilities and images also work, as
-the [HTTP API](api.md) describes.
+Tool calls, structured output, log probabilities and images also work. See
+the [HTTP API](api.md) for every route and request field.
 
 ## Choosing a model
 
-`gmlx pull` with no name opens a picker of recommended models that fit
-this Mac. Each shows its size, whether it reads images, and how much
-context it leaves room for. Pick one, or pull it by name and chat with it:
+Running `gmlx pull` with no arguments shows each recommended model's
+download size, whether it reads images, and how much context it leaves room
+for on your Mac. Pick one interactively, or pull by name:
 
 ```sh
 gmlx pull
@@ -126,11 +126,11 @@ The first recommendation at each memory size:
 and what it is good for, and the [pull reference](cli.md#gmlx-pull) lists
 them all.
 
-A model needs memory for about its file size, plus its
-[KV cache](glossary.md#kv-cache), which grows with the conversation. [Memory and the KV cache](memory.md) shows how
-to estimate and shrink it. A mixture-of-experts model larger than memory
-can still run from the SSD, as [Models larger than memory](streaming.md)
-describes.
+A model needs memory for roughly its file size plus its
+[KV cache](glossary.md#kv-cache), which grows with the conversation.
+[Memory and the KV cache](memory.md) shows how to estimate and shrink it.
+Mixture-of-experts models larger than RAM still run by streaming experts
+from disk. See [Models larger than memory](streaming.md).
 
 Any GGUF on Hugging Face pulls by reference. To see which files of a
 repository fit your Mac before you download one:
@@ -139,35 +139,34 @@ repository fit your Mac before you download one:
 gmlx validate hf:unsloth/Qwen3-4B-GGUF
 ```
 
-A gated repository needs a Hugging Face token, as
-[Troubleshooting](troubleshooting.md#a-gated-or-private-repo-will-not-download)
-describes. Models you already have from LM Studio or llama.cpp run as they
-are, and [Migrating from other tools](migrating.md) says what else carries
-over.
+Gated repositories need a Hugging Face token (see
+[Troubleshooting](troubleshooting.md#a-gated-or-private-repo-will-not-download)).
+Models you already have from LM Studio or llama.cpp run as they are. See
+[Migrating from other tools](migrating.md) for what else carries over.
 
 ## Connecting a client
 
-`gmlx launch` connects an app to your server. pi is a coding agent that you
-install separately. These commands install it and connect it:
+`gmlx launch` connects a coding agent or chat app to your server. For
+example, install the pi coding agent and launch it against your local model:
 
 ```sh
 npm install -g @earendil-works/pi-coding-agent
 gmlx launch pi --model qwen3.8-27b
 ```
 
-`launch` starts the server if it is not running, adds the server to pi's
-settings, and starts pi. The same command connects the other coding agents
-and chat apps, as [Agents and chat apps](launch.md) describes.
+`launch` starts the server if it is not running, writes the server into
+pi's settings, and starts pi. See [Agents and chat apps](launch.md) for the
+other supported clients.
 
-To run pi in an Apple container instead, add `--container`:
+To run pi in an Apple container instead, pass `--container`:
 
 ```sh
 gmlx launch pi --container --model qwen3.8-27b
 ```
 
-The container sees only the current folder, and gmlx installs pi in it for
-you. This needs [Apple container](installation.md#apple-container), and
-[Container mode](launch-container.md) covers the rest.
+The container sees only the current folder, and gmlx preinstalls pi inside
+it. This requires [Apple container](installation.md#apple-container). See
+[Container mode](launch-container.md) for details.
 
 ## Next steps
 

@@ -1,10 +1,10 @@
 # Structured decisions
 
-`POST /v1/systemone` asks a model a fixed set of questions about a piece of
-text, an image, a video or a sound, and returns a probability for every
-allowed answer. A support tool can
-use it to route a ticket, and an agent can use it to pick its next tool.
-Your code branches on a number, so there is no reply text to parse.
+Structured decisions let you ask a model a fixed set of questions about
+text, images, video or audio through `POST /v1/systemone` and get back a
+calibrated probability for every allowed answer. A support tool can use it
+to route tickets, and an agent can use it to pick its next tool. Because
+your code branches on numbers, there is no free-form reply text to parse.
 
 ```sh
 curl localhost:8080/v1/systemone -d @ticket.json   # ask the server
@@ -35,12 +35,12 @@ Four models are recommended, and any other text chat model also works:
 |-------|------------|----------------|
 | DiffusionGemma | `unsloth/diffusiongemma-26B-A4B-it-GGUF` | Speed matters. Three to five times as fast as OpenJev, but misses about one question in eight. |
 | OpenJev | `openjev/openjev-GGUF` | Accuracy matters, or a question has more than 26 options. Licensed CC BY-NC 4.0, non-commercial only. |
-| d1-2B | `LiquidAI/d1-2B-GGUF` | The state holds images or video, or memory is short. A 2B model that answers decisions only. |
-| d1-Omni-2B | `LiquidAI/d1-Omni-2B-GGUF` | The state holds audio, or a question is spoken. Reads images and video too. |
-| Any other text chat model | Your own | You already serve it. The answers are usable, the confidence is not calibrated. |
+| d1-2B | `LiquidAI/d1-2B-GGUF` | The state contains images or video, or memory is tight. A 2B model that answers decisions only. |
+| d1-Omni-2B | `LiquidAI/d1-Omni-2B-GGUF` | The state contains audio, or a question is spoken. Reads images and video too. |
+| Any other text chat model | Your own | You already serve it. The answers are usable, though the confidence is not calibrated. |
 
-The d1 models are in `gmlx pull` as `d1-2b` and `d1-omni-2b`, as
-[Images, video and sound](#images-video-and-sound) shows.
+The d1 models are available in `gmlx pull` as `d1-2b` and `d1-omni-2b`
+(see [Images, video and sound](#images-video-and-sound)).
 
 Name a decision model in your config and start the server. This file,
 saved as `decisions.yaml`, serves DiffusionGemma and OpenJev:
@@ -135,10 +135,10 @@ numbers rounded. The numbers depend on the model file.
 - `noul`, a yes or no question. The value is the probability of yes, so
   the ticket is not urgent (0.022) and asks for a refund (0.9997).
 - `choice`, one of several named options. `choice` is the most probable
-  option, and `probabilities` holds every option's share.
+  option, and `probabilities` gives every option's probability.
 - `score`, one of several ordered levels. `probabilities` is keyed by level
-  index from 0, and `legend` names each index. `score` is the expected
-  index, so 0.96 is medium.
+  index from 0, and `legend` maps each index to its label. `score` is the
+  expected index, so 0.96 is medium.
 
 `confidence` runs from 0, when the weight is spread evenly, to 1, when one
 answer has all of it. The same request gives the same numbers on the same
@@ -148,10 +148,10 @@ A d1 model reads `score` and `confidence` as llama-server does. `score` is
 the median level, a whole index, and `confidence` is the largest
 probability.
 
-A question with `ask_if` is asked only when an earlier answer fits. Here
-`refund` is asked because `team` is `billing`. A skipped question's answer is
-`null`, as [Stages and skipped questions](decisions-reference.md#stages-and-skipped-questions)
-shows.
+A question with `ask_if` runs only when an earlier answer matches. Here
+`refund` runs because `team` is `billing`. A skipped question's answer is
+`null` (see
+[Stages and skipped questions](decisions-reference.md#stages-and-skipped-questions)).
 
 ## Images, video and sound
 
@@ -189,31 +189,30 @@ out and the numbers rounded:
  "usage": {"input_tokens": 665, "output_tokens": 0}}
 ```
 
-On d1-Omni-2B, a question can be a spoken clip, as
-[Media on d1](decisions-reference.md#media-on-d1) shows. A request holds
-up to 8 media items. A video's frames are read, not its sound.
+On d1-Omni-2B, a question can be a spoken clip (see
+[Media on d1](decisions-reference.md#media-on-d1)). A request accepts up to
+8 media items. For video, the model reads frames only, not audio.
 
-The pull fetches the projector file that reads media. Without it, a d1
+The pull fetches the media projector file automatically. Without it, a d1
 model answers text states only. `gmlx systemone --model` also reads text
 states only, so send media through the server.
 
-Each question's prompt, the state and its media included, holds at most
-65,536 tokens. d1 answers every question of a request, and ignores
-`ask_if`.
+Each question's prompt, including the state and its media, can be at most
+65,536 tokens. d1 answers every question in a request and ignores `ask_if`.
 
 The server runs one d1 decision at a time. A second request waits for the
-first, and gets a 503 `decision_busy` if the wait passes
+first and returns HTTP 503 `decision_busy` if the wait exceeds
 [`server.token_queue_timeout_s`](config.md#servertoken_queue_timeout_s),
 600 seconds by default. Each question's prompt is read in full, and a
-question of 65,536 tokens takes about 45 seconds on an M3 Max. A request
-with many long questions can pass the same timeout and get a 504. Raise
-`server.token_queue_timeout_s` if your requests do.
+65,536-token question takes about 45 seconds on an M3 Max. A request with
+many long questions can hit the same timeout and return HTTP 504. Raise
+`server.token_queue_timeout_s` if your workload needs longer.
 
 ## Examples
 
-Each example gives a `questions` map and the answers that DiffusionGemma
-gives for a few states, with the default settings. Post the map with a
-`state`, as in [A first decision](#a-first-decision).
+Each example below shows a `questions` map and the answers DiffusionGemma
+returns for a few sample states using default settings. Post the map with a
+`state` as in [A first decision](#a-first-decision).
 
 ### Gate on priority
 
@@ -281,7 +280,7 @@ the state holds only the question and the answer:
 
 | Question | Answer | `grade` |
 |----------|--------|---------|
-| Why is the sky blue? | Because it reflects the colour of the ocean. | `wrong`, 0.983 |
+| Why is the sky blue? | Because it reflects the color of the ocean. | `wrong`, 0.983 |
 | Why is the sky blue? | Air molecules scatter short blue wavelengths of sunlight much more than long red ones. | `correct`, 0.993 |
 | At what temperature does water boil? | 100 degrees Celsius, always, anywhere on Earth. | `partly right`, 0.988 |
 
@@ -339,16 +338,17 @@ do not fix it. These changes do, from the cheapest:
 3. On DiffusionGemma, send `"think": "auto"`, as the next section shows.
 4. Answer with OpenJev, the most accurate and the slowest.
 
-Before your code acts on the numbers, run states whose answers you know and
-choose each threshold from how the model scores them. Some answers stay
-wrong even with a thought, and a thought can make a wrong answer confident.
-Send an answer that matters to a person when it is unsure.
+Before your code acts on the numbers, test states whose answers you know
+and pick each threshold from how the model scores them. Some answers stay
+wrong even with reasoning enabled, and reasoning can make a wrong answer
+overconfident. Route high-stakes decisions to a human when confidence is
+low.
 
 ## Thinking on uncertain answers
 
-With `"think": "auto"`, DiffusionGemma runs a decision again with a short
-thought when an answer is unsure. That run takes several times as long as a
-plain decision, so use it for questions that need recalled facts.
+With `"think": "auto"`, DiffusionGemma reruns an uncertain decision with a
+short reasoning pass. That run takes several times as long as a plain
+decision, so reserve it for questions that need recalled facts.
 [`server.systemone.think`](config.md#serversystemonethink) is 0 by default,
 so a request thinks only when it asks to. Set it to `"auto"` to turn this on
 for every request, so that a Jev client gets it without sending the field.

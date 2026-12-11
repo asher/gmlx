@@ -42,9 +42,9 @@ print(mx.addmm(mx.contiguous(c), a, b).reshape(-1))  # GPU: [3, 10, 17]
   `mx.contiguous(c)` is not enough: a transposed row is consecutive in memory, so it passes
   through unchanged and is still misread. A c of two or more columns, or of one row, goes in as
   it is, so the graph of a layer wider than one output is unchanged.
-- Test: `tests/test_mlx_guards.py`. It holds the guard on each kind of view, a text LoRA layer
+- Test: `tests/test_mlx_guards.py`. It verifies the guard on each kind of view, a text LoRA layer
   of one output over a column of a wider array and an image LoRA band of one output column
-  against a float64 sum, and it holds that a wider c reaches the stock op as the same array.
+  against a float64 sum, and checks that a wider c reaches the stock op as the same array.
 
 ## `mx.pad` misplaces its input past 2^31 output elements on the GPU
 
@@ -275,8 +275,8 @@ for s in (mx.cpu, mx.gpu):
   CPU a group of a large image reads a long row. The MiniMax-H3-Image encoder's fp32 self-test
   read 0.93 of its gate on the CPU against 0.53 on the GPU.
 - Guard: `layer_norm` in `gmlx/mlx_guards.py`, which `group_norm` in
-  `gmlx/image/vae/group_norm.py` uses. On the CPU it takes the statistics in float64; on a GPU
-  stream it is the stock op.
+  `gmlx/image/vae/group_norm.py` uses. On the CPU it computes statistics in float64, and on a GPU
+  stream it delegates to the stock op.
 - Test: `test_layer_norm_on_the_cpu_takes_its_statistics_in_float64` in `tests/test_mlx_guards.py`.
 
 ## Integer floor division runs as eight GPU kernels
@@ -285,7 +285,7 @@ for s in (mx.cpu, mx.gpu):
 - Affected: `a // k` and `mx.floor_divide` on integer arrays, unsigned ones included.
 - What goes wrong: the op is built as a divide plus a sign fix of seven more ops (remainder,
   compares, a logical and, a cast, a subtract), each its own kernel. The values are right. For an
-  unsigned array the fix never changes a value, so seven kernels a call do no work.
+  unsigned array the fix never changes a value, so seven kernels per call do no work.
 
 Smallest repro:
 
@@ -298,11 +298,12 @@ mx.export_to_dot(f, mx.array(list(range(20)), dtype=mx.uint32) // 10)
 print(f.getvalue().count("shape=rectangle"))  # 14 ops, 8 of them kernels
 ```
 
-- Where gmlx meets it: every sorted MoE forward takes the token row of each route as
-  `order // k`, once a MoE layer.
+- Where gmlx meets it: every sorted MoE forward computes the token row of each route as
+  `order // k`, once per MoE layer.
 - Guard: `floor_divide` in `gmlx/mlx_guards.py` compiles an unsigned array's floor division
-  into one kernel with the stock op's values; anything else is the stock op. The sorted expert
-  paths of `gmlx/load/expert_store.py`, `gmlx/load/modules.py` and `gmlx/lora_rows.py` use it.
+  into one kernel matching the stock op's values, and delegates everything else to the stock op.
+  The sorted expert paths of `gmlx/load/expert_store.py`, `gmlx/load/modules.py` and
+  `gmlx/lora_rows.py` use it.
 - Test: `test_floor_divide_of_sorted_route_ids_is_one_kernel` in `tests/test_mlx_guards.py`.
 
 ## The diffusers single-file loader leaves a BF16 tensor outside a linear layer undecoded
@@ -375,15 +376,15 @@ python -c "import torch.distributed.elastic.multiprocessing"
 
 - Dependency: mlx 0.32.3 with Python 3.12, macOS. Seen on the serve path only.
 - Affected: a daemon thread that ran a function from `mx.compile` and is still alive when the
-  interpreter finalizes. The serve's generation worker is one: it compiles through the model
+  interpreter finalizes. The server's generation worker is one: it compiles through the model
   code and then waits for requests with a timeout.
 - What goes wrong: MLX keeps one compile cache per thread, whose entries hold Python objects,
   and empties it under the GIL as the thread ends. A daemon thread that wakes after
-  `Py_FinalizeEx` has returned exits inside its next take of the GIL; the thread's own exit
-  then destroys the cache, whose entry asks for the GIL through `PyGILState_Ensure`, and that
-  builds a thread state on an interpreter that is gone. The process dies with SIGSEGV (exit
-  code -11) after a clean shutdown, once its last log line is written. Nothing is lost, but a
-  supervisor reads the exit as a crash.
+  `Py_FinalizeEx` returns exits on its next attempt to acquire the GIL. Thread teardown then
+  destroys the cache, whose entry calls `PyGILState_Ensure` and tries to build a thread state on
+  an interpreter that is gone. The process dies with SIGSEGV (exit code -11) after a clean
+  shutdown, once its last log line is written. Nothing is lost, but a supervisor reads the exit
+  as a crash.
 - When it shows: only while the process's own teardown after the interpreter (library
   destructors, the release of a large model's memory) lasts longer than the thread's wait, so
   in a large server and not in a small script: 30 runs of a small script with such a thread
@@ -432,36 +433,34 @@ thread joined from an `atexit` hook (`stop_at_exit`) it ended with SIGALRM on 3 
 poll never crashes, since the thread then wakes before the GIL state is torn down.
 
 - Related: `tests/test_mlx_exit.py` runs, with no guard, the exits mlx 0.32.2 fixed (a
-  compiled wrapper alive at exit, worker threads that end before it); this one is a thread
-  that ends after the finalization, which those children do not reach.
+  compiled wrapper alive at exit, worker threads that end before it). This case is a thread that
+  ends after finalization, which those children do not reach.
 - Guard: `stop_at_exit` in `gmlx/serve/exit_join.py` calls registered stop methods from an
-  `atexit` hook, which runs before the interpreter finalizes. `ResponseGenerator` in
-  `gmlx/_vendor/mlx_vlm/server/generation.py` registers its `stop_and_join`, so its worker
-  returns and its thread is joined, and the cache is emptied, while Python still runs. The
-  serve's SIGTERM handler (`exit_on_sigterm`) takes `gmlx serve stop` through atexit too. A
-  join waits up to 10 s, and the joins take at most 12 s of serve stop's 15 s; a worker not
-  joined is logged by name and the exit goes on, and a second Ctrl-C during a join leaves the
-  hook, and the exit goes on. A load does not stop, so when the serve ends with a worker
-  still loading in the background (a preload or a keep-warm load), `end_if_loading` stops the
-  ready workers, runs the hooks registered with `at_exit` (the assistant's queued memory
-  writes first, then a streamed model's page cache release) and ends the process with
-  `os._exit` within 14 s, ahead of Python's wait for queued thread pool work and of the
-  finalization. That end comes after uvicorn's graceful shutdown, which waits, as before, for
-  every open request, one waiting on an on-demand load or a long stream included, until serve
-  stop's SIGKILL at 15 s. Any other exit that leaves a worker running ends from the last
-  atexit hook, registered when `exit_join` is imported, with the serve's exit status.
-- Test: `tests/serve/test_exit_join.py` starts a generation worker that runs a compiled
-  function and waits for requests, and holds that the exit hook stops and joins it
-  (`test_the_generation_worker_is_stopped_and_joined_at_exit`), that a stuck worker is logged
-  by name and a Ctrl-C during the join ends it, that the joins end at their total and name
-  each worker left (`test_the_exit_joins_end_at_their_total_and_name_each_worker_left`), that
-  a ready worker stops before the hooks its load registered
-  (`test_a_ready_worker_stops_before_the_hooks_its_load_registered`), that a SIGTERM stop
-  exits through atexit (`test_a_sigterm_stop_exits_through_atexit`), that a SIGTERM during a
-  background load stops the ready worker, runs the `at_exit` hooks in order and ends with 143
-  before a thread pool's queued work drains
-  (`test_a_sigterm_during_a_load_ends_before_queued_work_drains`), that an error that ends the
-  serve during a load is logged with its traceback
+  `atexit` hook before the interpreter finalizes. `ResponseGenerator` in
+  `gmlx/_vendor/mlx_vlm/server/generation.py` registers `stop_and_join` so its worker returns,
+  its thread joins, and its cache empties while Python still runs. The server's SIGTERM handler
+  (`exit_on_sigterm`) routes `gmlx stop` through `atexit` too. Each join waits up to 10 s (12 s
+  total within `gmlx stop`'s 15 s budget). Any worker that does not join is logged by name and
+  shutdown continues, and a second Ctrl-C during a join exits the hook immediately. Because an
+  in-flight load cannot be interrupted, when the server exits while a worker is still loading in
+  the background (preload or keep-warm), `end_if_loading` stops ready workers, runs `at_exit`
+  hooks (assistant memory writes first, then streamed model page-cache release) and exits with
+  `os._exit` within 14 s, ahead of thread-pool teardown and interpreter finalization. That runs
+  after uvicorn's graceful shutdown, which still waits for open requests (including on-demand
+  loads and active streams) until `gmlx stop`'s SIGKILL at 15 s. Any other exit leaving a worker
+  running terminates from the final `atexit` hook (registered when `exit_join` is imported) with
+  the server's exit status.
+- Test: `tests/serve/test_exit_join.py` starts a generation worker that runs a compiled function
+  and waits for requests, verifying that the exit hook stops and joins it
+  (`test_the_generation_worker_is_stopped_and_joined_at_exit`), that a stuck worker is logged by
+  name and Ctrl-C aborts the join, that joins cap at the total budget and log remaining workers
+  (`test_the_exit_joins_end_at_their_total_and_name_each_worker_left`), that ready workers stop
+  before load-registered hooks (`test_a_ready_worker_stops_before_the_hooks_its_load_registered`),
+  that SIGTERM exits through `atexit` (`test_a_sigterm_stop_exits_through_atexit`), that SIGTERM
+  during a background load stops ready workers, runs `at_exit` hooks in order and exits 143
+  before queued thread-pool work drains
+  (`test_a_sigterm_during_a_load_ends_before_queued_work_drains`), that errors ending the server
+  during a load are logged with tracebacks
   (`test_an_error_that_ends_the_serve_during_a_load_is_logged`), and that an exit leaving a
-  worker running ends from the last hook with the serve's status
+  worker running ends from the final hook with the server's status
   (`test_an_exit_that_leaves_a_worker_running_ends_before_finalizing`).

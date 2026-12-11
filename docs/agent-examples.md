@@ -63,7 +63,7 @@ your Mac browser:
 4. Launch it from the project folder:
 
    ```sh
-   gmlx launch chat-desk --model qwen3.8-27b-ud-q6@instruct --detach
+   gmlx launch chat-desk --model qwen3.8-27b@instruct --detach
    ```
 
 `launch` opens the page once Streamlit answers. End the session with

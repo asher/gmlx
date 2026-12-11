@@ -5,8 +5,8 @@ port: speech-to-text, text-to-speech, embeddings and reranking. The voice
 client [`gmlx talk`](talk.md), [RAG pipelines](rag.md) and apps such as
 [Open WebUI](launch.md#open-webui) use them.
 
-To turn a service on, name its model in the server block of the
-[configuration file](config.md#services), then
+To turn a service on, set its model in the `server` block of the
+[configuration file](config.md), then
 [reload](config.md#changing-the-file) the server or run `gmlx restart`:
 
 ```yaml
@@ -17,10 +17,9 @@ server:
   rerank: qwen3-rerank-0.6b
 ```
 
-`true` selects each service's default model, the one shown here. The
-embeddings and rerank models here are GGUF files that the server never
-downloads, so pull them first, as [Embeddings](#embeddings) and
-[Reranking](#reranking) show.
+`true` selects each service's default model, shown above. The embeddings
+and rerank models are GGUF files that the server never downloads, so pull
+them first (see [Embeddings](#embeddings) and [Reranking](#reranking)).
 
 - [Speech-to-text](#speech-to-text)
 - [Text-to-speech](#text-to-speech)
@@ -76,36 +75,34 @@ server:
   stt: granite-speech
 ```
 
-It transcribes only. It gives the `json` and `text` formats, and it
-ignores `language`, `prompt` and `temperature`. The other formats and
-`/v1/audio/translations` get a 400. The chat models and this route share
-one loaded copy of the companion.
+It transcribes only, returning `json` or `text`, and ignores `language`,
+`prompt` and `temperature`. Other formats and `/v1/audio/translations`
+return HTTP 400. Chat models and this route share one loaded copy of the
+companion.
 
 ### A served model that hears audio
 
-A chat model that hears audio through its own speech encoder, such as
-[Nemotron 3.5 Transcribe](nemotron-transcribe.md), answers both routes
-itself, without mlx-whisper. Name it by its id or alias:
+A chat model with its own speech encoder, such as
+[Nemotron 3.5 Transcribe](nemotron-transcribe.md), handles both routes
+directly without mlx-whisper. Point `server.stt` to its id or alias:
 
 ```yaml
 server:
   stt: nemotron-3.5-transcribe
 ```
 
-With `server.stt` unset, the server picks such a model by itself: the
-default model when it hears audio, else the one configured model that
-does. `stt: false` turns speech-to-text off. Such a model also gives
-speakers and word times, as
-[Transcription and translation](api.md#transcription-and-translation)
-shows.
+When `server.stt` is unset, the server picks an audio-capable model
+automatically: the default model if it supports audio, or the single
+configured model that does. `stt: false` turns speech-to-text off.
+Audio-capable models can also return speaker labels and word timestamps
+(see [Transcription and translation](api.md#transcription-and-translation)).
 
 Unlike the other service models, this one is a chat model. It loads,
-counts against `server.budget_gb` and unloads as chat models do, and a
-transcription waits in the same queue as chat requests.
+counts against `server.budget_gb` and unloads like any chat model, and
+transcriptions wait in the same queue as chat requests.
 
-An [LFM3](lfm3.md) model with audio input answers both routes the same
-way. It gives the `json` and `text` formats, with no word times and no
-speakers.
+An [LFM3](lfm3.md) model with audio input handles both routes the same
+way. It returns `json` or `text` without word timestamps or speaker labels.
 
 ## Text-to-speech
 
@@ -161,19 +158,20 @@ its voices before the launch.
 
 ### A served model that speaks
 
-A chat model with speech output, such as [LFM3-Omni-2B](lfm3.md), answers
-`/v1/audio/speech` itself, without mlx-audio and the `tts` extra. Name it
-by its id or alias:
+A chat model with speech output, such as [LFM3-Omni-2B](lfm3.md), handles
+`/v1/audio/speech` directly without mlx-audio or the `tts` extra. Point
+`server.tts` to its id or alias:
 
 ```yaml
 server:
   tts: lfm3-omni-2b
 ```
 
-With `server.tts` unset, the server picks such a model by itself: the
-default model when it speaks, else the one configured model that does.
-`tts: false` turns text-to-speech off. A request that names the served
-model in `model` goes to that model, even beside another speech service.
+When `server.tts` is unset, the server picks a speech-capable model
+automatically: the default model if it speaks, or the single configured
+model that does. `tts: false` turns text-to-speech off. A request that
+specifies the served model in `model` routes to that model even alongside
+another speech service.
 
 The model's voices are `female` and `male`, and `speed` must be 1.0 or
 left out. [Speech on the server](lfm3.md#speech-on-the-server) lists the
@@ -300,9 +298,10 @@ it. To embed a longer clip, up to about 5 minutes in one item, lift the cut:
 {"mm_processor_kwargs": {"audio_kwargs": {"truncation": false}}}
 ```
 
-With the projector loaded, EmbeddingGemma 2 holds about 1.2 GB. A request
-at the default settings adds up to about 0.5 GB while it runs, an image at
-1120 adds about 1.1 GB, and a long clip with the cut lifted about 1.6 GB.
+With the projector loaded, EmbeddingGemma 2 uses about 1.2 GB of memory. A
+request at the default settings adds up to about 0.5 GB while it runs, an
+image at 1120 adds about 1.1 GB, and a long clip with truncation disabled
+adds about 1.6 GB.
 
 ### Chat messages and vLLM requests
 
@@ -324,7 +323,7 @@ A few behaviors differ from vLLM:
 - An input longer than the context is cut whether `truncate_prompt_tokens`
   is unset or -1. vLLM refuses it when the field is unset.
 - A vLLM field set to a value gmlx cannot honor, such as `embed_dtype` or
-  `truncation_side: left`, gets a 400 that names the field.
+  `truncation_side: left`, returns HTTP 400 naming the unsupported field.
 
 ### Text-only EmbeddingGemma 2
 
@@ -383,7 +382,8 @@ are not in the cache:
 An EmbeddingGemma 2 checkpoint carries its own media towers, so it takes no
 projector setting.
 
-Choose a GGUF model unless you want an encoder for its size or languages.
+Choose a GGUF embedder unless you want a specific safetensors/MLX encoder
+for its size or language coverage.
 
 ### How the server checks a model
 
@@ -415,9 +415,9 @@ and Chinese BGE v1 and v1.5 models, mxbai-embed-large-v1 and
 mxbai-embed-2d-large-v1 use the first token, as their upstream
 configurations do. The server knows these models by the name in
 `config.json` or in the model card, or by the repository or folder name.
-Qwen3-Embedding uses the last token, and the other models use the mean over
-the tokens, as sentence-transformers does. The server log names the pooling
-it chose.
+Qwen3-Embedding uses the last token, and other models use the mean over
+tokens, matching sentence-transformers. The server log records the pooling
+strategy it chose.
 
 GGUF pooling types map as follows:
 
@@ -433,8 +433,8 @@ Nemotron-3-Embed, runs without the causal mask so each token attends to
 the whole input.
 
 EmbeddingGemma 1 and 2 never run in float16, which their model cards rule
-out. They run in bfloat16, or in float32 where [`server.dtype`](config.md#serverdtype)
-gives float16.
+out. They run in bfloat16, or in float32 when [`server.dtype`](config.md#serverdtype)
+is set to float16.
 
 A cached encoder loads offline when its local files or name already settle
 pooling. Otherwise the server fetches any missing model card and
@@ -462,10 +462,10 @@ curl localhost:8080/v1/rerank -H 'content-type: application/json' \
   -d '{"query": "how do I cancel?", "documents": ["Billing FAQ ...", "Setup guide ..."]}'
 ```
 
-The request and response have the shape that Cohere and Jina use, and
-`/rerank` works too. The response holds `results`, best first, each with
-its `index` and `relevance_score`. The score is the probability that the
-model gives to yes over no, from 0 to 1, so you can drop documents below a
+The request and response match the Cohere and Jina format, and `/rerank`
+works too. The response contains `results`, best first, each with its
+`index` and `relevance_score`. The score is the probability the model
+assigns to yes over no, from 0 to 1, so you can drop documents below a
 threshold. The fields are:
 
 | Field | Default | Meaning |
@@ -500,17 +500,18 @@ A request may leave out `model`, or send a name that OpenAI clients use.
 | Embeddings | `text-embedding-3-small`, `text-embedding-3-large`, `text-embedding-ada-002` |
 | Reranking | `reranker`, or any name |
 
-A request never makes the server download a model. The models you name in
-the config download at start, except GGUF models, which you pull, as
-[Hugging Face policy](api.md#hugging-face-policy) explains.
+A request never triggers a model download. Models listed in the
+configuration download at startup, except GGUF models, which you pull
+yourself (see [Hugging Face policy](api.md#hugging-face-policy)).
 
-A service that is not configured answers 404 with the key to set. When the
-extra of a speech service in the config is missing, the server starts
-without that service and logs a warning, which `gmlx serve` repeats, and
-its routes answer 404 with the command that installs the extra. A reload of
-the config turns the service off the same way, and the server stays up.
-With `--stt` or `--tts`, a missing extra stops the server from starting. When an embeddings or rerank model
-file is missing, the server runs without that service. Pull the file, then
+A service that is not configured returns HTTP 404 naming the config key to
+set. If a configured speech service is missing its optional extra, the
+server starts without that service, logs a warning (repeated by
+`gmlx serve`), and returns HTTP 404 with the install command on its routes.
+A config reload disables the service the same way without stopping the
+server. Passing `--stt` or `--tts` on the command line with a missing extra
+prevents the server from starting. When an embeddings or rerank model file
+is missing, the server starts without that service. Pull the file, then
 reload the server or run `gmlx restart`.
 
 The server finds ffmpeg on its `PATH` or in the Homebrew and system

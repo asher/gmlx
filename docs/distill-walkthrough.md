@@ -350,6 +350,6 @@ gmlx distill train --view view-r1/ --view view-r2/ --student Qwen3.5-9B-Q6_K.ggu
 ```
 
 `train` takes both views and starts again from the base weights, so
-`--iters` grows with the rows. Give the row-count one-liner both view
-directories. Here it counted 1016 rows and 678 steps. Measure `r2.gguf`
-with the same recipe and new output names.
+`--iters` grows with the rows. Pass both view folders to the row-count
+one-liner (in the sample run it counted 1016 rows and 678 steps). Measure
+`r2.gguf` with the same recipe and new output names.

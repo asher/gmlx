@@ -192,7 +192,7 @@ and 0 or no value counts all of them. The other fields differ by route:
 | `logprobs` | An integer: the alternatives at each position. Above `TOP_LOGPROBS_K`, a 400. `true` gets a 400. |
 | `echo` | Puts the prompt before the completion. With `logprobs`, also scores the prompt, as [Text completions](#text-completions) shows. |
 | `return_tokens_as_token_ids` | Names each logprob token as `token_id:<id>` |
-| `add_special_tokens` | Honored. Default true. A string prompt is tokenized with the flag; a token-id prompt ignores it. |
+| `add_special_tokens` | Honored (default true). Applied to string prompts and ignored for token-id prompts. |
 | `stop` | Trims the text at the first stop string. The logprob entries keep every generated token. |
 | `stream_options` | `include_usage` adds a final usage chunk |
 
@@ -629,35 +629,29 @@ cannot change it.
 | A model cannot load beside the pinned or busy models | 503 `model_load_deferred`, with `Retry-After` | `GMLX_OVERCOMMIT=1` |
 | Memory runs out while a request streams | The [governor](glossary.md#governor) ends the largest request: `server_overloaded_shed`, `finish_reason` `shed` | `GMLX_GOVERNOR=0` |
 | A body over 64 MiB, or an audio form over 1024 MiB, to a route other than the image API, `POST /v1/videos` and the step routes | 413 before the body is read | None |
-| A body to the [image API](image-api.md), or a JSON body to [`POST /v1/videos`](video-api.md), whose read and parse need more than the memory free | 413 before the body is parsed, an image form's files are read, or an image decodes, with the body's size or the image's pixels and the memory free | `GMLX_OVERCOMMIT=1` |
-| A JSON body to the [image API](image-api.md) or [`POST /v1/videos`](video-api.md) that fits the memory free alone, but not beside the other bodies being read | 503 with `Retry-After`, before the body is parsed, with what those bodies hold | `GMLX_OVERCOMMIT=1` |
-| An [image API](image-api.md) form, or a [`POST /v1/videos`](video-api.md) form's text, that fits the memory free alone but not beside other bodies being read | 503 with `Retry-After`, with what those bodies hold | `GMLX_OVERCOMMIT=1` |
-| The text fields of an [image API](image-api.md) or [`POST /v1/videos`](video-api.md) form past the memory free | 413 once the text read passes the memory free, with the memory free | `GMLX_OVERCOMMIT=1` |
-| The files of a [`POST /v1/videos`](video-api.md) form larger than the room left in the video job store | 413 before the files are read, with their size and the room | [`video.store_max_bytes`](config.md#video-jobs) |
-| A JSON body or a form to the [image API](image-api.md) or [`POST /v1/videos`](video-api.md) that sends nothing for 60 s before its end | 408 | None |
-| From a [launch session](container-security.md#what-the-client-reaches-on-the-server), a body over 32 MiB, or 64 MiB for audio | 413 before the body is read | None |
-| More than 64 media items, more than 256 Mi pixels in all, or audio over 128 Mi samples or with a sample rate over 384 kHz | 400 before decoding | None |
+| A body to the [image API](image-api.md), or a JSON body to [`POST /v1/videos`](video-api.md), whose read and parse exceed free memory | 413 before parsing, reading image form files, or decoding images (reports body/pixel size and free memory) | `GMLX_OVERCOMMIT=1` |
+| A JSON body to the [image API](image-api.md) or [`POST /v1/videos`](video-api.md) that fits in free memory alone, but not beside other active uploads | 503 with `Retry-After` before parsing, reporting in-flight upload memory | `GMLX_OVERCOMMIT=1` |
+| An [image API](image-api.md) form, or [`POST /v1/videos`](video-api.md) form text, that fits in free memory alone but not beside other active uploads | 503 with `Retry-After`, reporting in-flight upload memory | `GMLX_OVERCOMMIT=1` |
+| Form text fields on the [image API](image-api.md) or [`POST /v1/videos`](video-api.md) exceeding free memory | 413 once text exceeds free memory | `GMLX_OVERCOMMIT=1` |
+| Multipart files on [`POST /v1/videos`](video-api.md) exceeding remaining video job store quota | 413 before reading files, reporting file size and remaining space | [`video.store_max_bytes`](config.md#video-jobs) |
+| An [image API](image-api.md) or [`POST /v1/videos`](video-api.md) request that sends no data for 60 s | 408 | None |
+| From a [launch session](container-security.md#what-the-client-reaches-on-the-server), a body over 32 MiB (64 MiB for audio) | 413 before the body is read | None |
+| More than 64 media items, 256 Mi total pixels, or audio over 128 Mi samples or 384 kHz | 400 before decoding | None |
 
-The read and the parse of a body hold more than its bytes, so its price
-counts what they hold at their peak. A JSON body is read into one buffer
-and parsed once, which holds about twice its size. A data URL that the
-route decodes adds its payload and the bytes it decodes to, and twice those
-bytes for an image that an edit or a variation checks with Pillow. Each
-value the body parses to adds 80 bytes, counted from its commas, colons
-and opening brackets and braces before the parse. Each string counts at the
-width of its own characters: a byte a character when it is plain ASCII,
-up to four when it is not or holds a `\u` escape, so a prompt that is not
-ASCII leaves an inline image at a byte a character. The text fields of a
-form are priced one at a time as they arrive, each at about twice its
-size when it is plain ASCII and up to about seven times when it is not,
-and an image form adds the largest of its files, which the route reads
-whole.
-With `GMLX_OVERCOMMIT=1`, or with no model pool or memory budget, the
-server reads the bodies it prices from free memory with no bound, and a
-video form's files still take the job store's room. The step routes that the [ComfyUI nodes](comfyui.md) call
-take a body of up to one 1 GiB tensor and its header, and price the work
-it asks for from the memory free. The nodes send a video's frames in
-windows that fit.
+Media routes estimate peak request memory from free memory before parsing:
+
+- JSON bodies are buffered and parsed (roughly 2x body size, plus ~80 bytes
+  per parsed value and per-string character width of 1 byte per ASCII
+  character or up to 4 bytes for non-ASCII/`\u` escapes). Inline data URLs
+  add decoded bytes (2x when Pillow inspects an edit or variation image).
+- Multipart form text fields are sized as they arrive (roughly 2x for
+  ASCII, up to 7x for non-ASCII), and image forms include the largest
+  uploaded file.
+- With `GMLX_OVERCOMMIT=1` (or without a memory budget), free-memory body
+  checks are skipped, though video uploads still honor the job store quota.
+- ComfyUI [step routes](internals/image-steps.md) accept up to one 1 GiB
+  tensor plus header, check requested work against free memory, and stream
+  long video frames in chunks that fit.
 
 Both 400s for a prompt that does not fit start with `prompt is too long`,
 so agent clients such as pi compact the conversation and retry.
