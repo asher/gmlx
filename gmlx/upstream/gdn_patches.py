@@ -1394,7 +1394,7 @@ def kquant_multi(linears, x: mx.array, prefill: bool = False, *,
     cls = _kquant_linear_cls()
     groups: dict = {}
     for i, lin in enumerate(linears):
-        if type(lin) is cls and "bias" not in lin:
+        if type(lin) is cls and "bias" not in lin and "_gmlx_site_name" not in lin.__dict__:
             groups.setdefault(lin.kquant_type, []).append(i)
     out: list = [None] * len(linears)
     ran = False

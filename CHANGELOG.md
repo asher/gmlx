@@ -8,6 +8,11 @@ adhere to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- `gmlx capture --sites` records input and output pairs of named linear
+  modules (selected by GGUF tensor suffix and optional `--layers` range)
+  streamed into a memory-mapped safetensors file for weight editing,
+  low-rank fitting and probe training, with `--f32` for float32 storage.
+- `gmlx kld --text` can be repeated to score several texts in one model load.
 - Zero-copy planar INT8 GGUF loading (`GGML_TYPE_I8` + `.qscale`), including
   fused MoE decode and prefill, `attn_qkv_gate` views, MTP/DFlash 2 heads, and
   a user guide in `docs/planar-int8.md`.
@@ -105,6 +110,8 @@ adhere to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- `gmlx kld --reference` no longer refuses two GGUFs with the same vocabulary
+  when they name different padding tokens.
 - DFlash 2 drafters now accept tokens under `float16` (`dtype: auto` on M1
   and M2) instead of producing NaN drafts or failing the counted-draft guard.
 - Qwen4 models with BF16 PLE weights stay in `float16` through prefill on M1

@@ -347,3 +347,165 @@ def test_a_long_prompt_runs_in_chunks(positions, step, widths):
         got = np.array(block_outputs(model, _IDS, rec, step=step))
     assert [w for w in trunk.seen if w is not None] == widths
     np.testing.assert_allclose(got, _reference(trunk, positions), rtol=1e-5, atol=1e-6)
+
+
+class _LinearBlock(nn.Module):
+    def __init__(self, seed: int, *, scaled: bool = False, flat: bool = False):
+        super().__init__()
+        self.proj = _ScaledLinear(seed) if scaled else _PlainLinear(seed)
+        self.flat = flat
+
+    def __call__(self, x, mask=None, cache=None):
+        if self.flat:
+            b, t, d = x.shape
+            y = self.proj(x.reshape(b * t, d)).reshape(b, t, d)
+        else:
+            y = self.proj(x)
+        return x + y
+
+
+class _PlainLinear(nn.Module):
+    def __init__(self, seed: int):
+        super().__init__()
+        self.w = _weight(seed)
+
+    def __call__(self, x):
+        return x @ self.w
+
+
+class _ScaledLinear(_PlainLinear):
+    """Calls its base through super() and scales the result, as OutScaled* does."""
+
+    def __call__(self, x):
+        return super().__call__(x) * 0.5
+
+
+def test_site_capture_chunks_reentrancy_and_flat_layout():
+    from gmlx.tune.capture import site_capture
+
+    b0 = _LinearBlock(0, scaled=False)
+    b1 = _LinearBlock(1, scaled=True)
+    b2 = _LinearBlock(2, flat=True)
+    trunk = _WidthTrunk([b0, b1, b2])
+    model = TextOnlyModel(_ChunkLM(trunk), config={"model_type": "toy"})
+    sites = {"blk.0.p": b0.proj, "blk.1.p": b1.proj, "blk.2.p": b2.proj}
+
+    with layer_capture(capture_layers(model), 2) as rec, site_capture(sites, 2, model=model) as srec:
+        block_outputs(model, _IDS, rec, step=None)
+        whole = {k: (np.array(x), np.array(y)) for k, (x, y) in srec.rows.items()}
+        block_outputs(model, _IDS, rec, step=3)
+        chunked = {k: (np.array(x), np.array(y)) for k, (x, y) in srec.rows.items()}
+
+    for name in sites:
+        np.testing.assert_allclose(chunked[name][0], whole[name][0], rtol=1e-5, atol=1e-6)
+        np.testing.assert_allclose(chunked[name][1], whole[name][1], rtol=1e-5, atol=1e-6)
+    # Scaled linear recorded the outer scaled output, not the inner unscaled one.
+    np.testing.assert_allclose(
+        whole["blk.1.p"][1],
+        whole["blk.1.p"][0] @ np.array(b1.proj.w) * 0.5,
+        rtol=1e-5, atol=1e-6)
+
+
+class _FakeFusedMoe(nn.Module):
+    def __init__(self, seed: int):
+        super().__init__()
+        self.shared_expert = _LinearBlock(seed)
+
+    def _kq_fold_projs(self):
+        return True
+
+    def __call__(self, x, mask=None, cache=None):
+        if getattr(self, "_kq_shexp_fold", True):
+            # Folded path bypasses shared_expert.proj.__call__.
+            return x + x @ self.shared_expert.proj.w
+        return self.shared_expert(x)
+
+
+def test_site_capture_disables_and_restores_shexp_fold():
+    from gmlx.tune.capture import site_capture
+
+    moe = _FakeFusedMoe(4)
+    trunk = _Trunk([moe])
+    model = _wrap(trunk)
+    sites = {"blk.0.ffn_down_shexp": moe.shared_expert.proj}
+    assert "_kq_shexp_fold" not in moe.__dict__
+    with layer_capture(capture_layers(model), 1) as rec, site_capture(sites, 1, model=model) as srec:
+        assert moe._kq_shexp_fold is False
+        block_outputs(model, _IDS, rec)
+        x, y = srec.rows["blk.0.ffn_down_shexp"]
+        np.testing.assert_allclose(np.array(y), np.array(x) @ np.array(moe.shared_expert.proj.w),
+                                   rtol=1e-5, atol=1e-6)
+    assert "_kq_shexp_fold" not in moe.__dict__
+
+
+def test_site_capture_fails_when_site_runs_zero_or_twice():
+    from gmlx.tune.capture import site_capture
+
+    b0, b1 = _LinearBlock(0), _LinearBlock(1)
+    trunk = _Trunk([b0, b1], run=1)
+    model = _wrap(trunk)
+    with layer_capture(capture_layers(model, 1), 1) as rec, \
+            site_capture({"blk.1.p": b1.proj}, 1, model=model):
+        with pytest.raises(RuntimeError, match=r"blk\.1\.p \(0x\)"):
+            block_outputs(model, _IDS, rec)
+
+    # Site called twice within one layer forward.
+    class _DoubleCallBlock(nn.Module):
+        def __init__(self, proj):
+            super().__init__()
+            self.proj = proj
+
+        def __call__(self, x, mask=None, cache=None):
+            return x + self.proj(x) + self.proj(x)
+
+    trunk2 = _Trunk([_DoubleCallBlock(b0.proj)])
+    model2 = _wrap(trunk2)
+    with layer_capture(capture_layers(model2), 1) as rec, \
+            site_capture({"blk.0.p": b0.proj}, 1, model=model2):
+        with pytest.raises(RuntimeError, match=r"blk\.0\.p \(2x\)"):
+            block_outputs(model2, _IDS, rec)
+
+
+def test_site_capture_disables_other_fusions_and_refuses_duplicates():
+    from gmlx.tune.capture import site_capture
+
+    class _FakeFusedOwner(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.shared_expert = _LinearBlock(2)
+            self.q_proj = _PlainLinear(3)
+            self.in_proj_b = _PlainLinear(4)
+            self.in_proj_qkv = _PlainLinear(7)
+            self.wq_a = _PlainLinear(5)
+            self._qa_kv_fused = _PlainLinear(6)
+            object.__setattr__(self, "_kq_shexp_mod", self.shared_expert)
+            object.__setattr__(self, "_kq_qkv_off", False)
+            object.__setattr__(self, "_gdn_ba_weight", mx.zeros((2, 2)))
+            object.__setattr__(self, "_qkvz_rows", mx.zeros((2, 2)))
+
+    owner = _FakeFusedOwner()
+    model = _wrap(_Trunk([owner]))
+    sites = {
+        "blk.0.shexp": owner.shared_expert.proj,
+        "blk.0.q": owner.q_proj,
+        "blk.0.b": owner.in_proj_b,
+        "blk.0.qkv": owner.in_proj_qkv,
+        "blk.0.qa": owner.wq_a,
+    }
+    fused_child = owner["_qa_kv_fused"]
+    with site_capture(sites, 1, model=model):
+        assert owner._kq_shexp_mod is None
+        assert owner._kq_qkv_off is True
+        assert owner._gdn_ba_weight is None
+        assert owner._qkvz_rows is None
+        assert owner._qa_kv_fused is None
+    assert owner._kq_shexp_mod is owner.shared_expert
+    assert owner._kq_qkv_off is False
+    assert owner._gdn_ba_weight is not None
+    assert owner._qkvz_rows is not None
+    assert owner._qa_kv_fused is fused_child
+    assert owner["_qa_kv_fused"] is fused_child
+
+    with pytest.raises(ValueError, match="duplicate site module"):
+        with site_capture({"a": owner.q_proj, "b": owner.q_proj}, 1, model=model):
+            pass

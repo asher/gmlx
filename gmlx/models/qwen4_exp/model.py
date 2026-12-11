@@ -5095,7 +5095,8 @@ def _plain_moe_kern(block, x: mx.array):
     sw, se = block.switch_mlp, block.shared_expert
     mods = (sw.gate_proj, sw.up_proj, sw.down_proj, se.gate_proj,
             se.up_proj, se.down_proj, block.gate, block.shared_expert_gate)
-    if not all("weight" in m for m in mods):  # a LoRA wrapper has none
+    if (not all("weight" in m for m in mods)
+            or any("_gmlx_site_name" in m.__dict__ for m in mods)):  # a LoRA wrapper or site hook
         return None
     if (vars(type(sw)).get("_kq_offload_base") is not None
             and not sw._kq_plain_call(T)):
