@@ -1036,3 +1036,17 @@ def test_a_rearm_drops_the_bound_in_flight():
     for _ in range(spec._PARK_PROBE):
         p.plain_round(8, 5.0)
     assert not p.never(8)
+
+
+def test_plain_round_ignores_host_spike():
+    """A plain probe step with a large host pause (e.g. clear_cache or
+    retirement) must not poison _PLAIN_STEP_MS."""
+    lm = object()
+    p = _BatchPark(lm)
+    p.width = 8
+    p.skip = 0
+    p.plain_round(8, 10.5, host=0.4)
+    p.plain_round(8, 41.0, host=29.2)
+    p.plain_round(8, 16.0, host=0.5)  # step right after host spike: ignored
+    p.plain_round(8, 10.7, host=0.4)
+    assert spec._PLAIN_STEP_MS[(id(lm), 8)] == [10.5, 10.7]

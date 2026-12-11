@@ -961,7 +961,8 @@ def _stoch_walk_graph(sampler, logits: mx.array, draft_row: mx.array,
         q = (mx.arange(p.shape[-1])[None, :]
              == draft_row[:, None]).astype(p.dtype)
     else:
-        q = mx.stack(q_rows)                                  # [n_draft, V]
+        q = mx.stack([r.to_dense(p.dtype) if hasattr(r, "to_dense") else r
+                      for r in q_rows])                       # [n_draft, V]
     p_at = mx.take_along_axis(p_n, draft_row[:, None], axis=-1)[:, 0]
     q_at = mx.take_along_axis(q, draft_row[:, None], axis=-1)[:, 0]
     u = mx.random.uniform(shape=(n_draft,))
@@ -972,7 +973,8 @@ def _stoch_walk_graph(sampler, logits: mx.array, draft_row: mx.array,
     res_tokens = mx.random.categorical(mx.log(res), axis=-1)  # [n_draft]
     if cut is not None and q_rows is not None:
         # The dropped draft against the row the plain draw would read.
-        tok, q_cut = mx.array([int(cut[0])]), cut[1].astype(p.dtype)[None]
+        qc_raw = cut[1].to_dense(p.dtype) if hasattr(cut[1], "to_dense") else cut[1].astype(p.dtype)
+        tok, q_cut = mx.array([int(cut[0])]), qc_raw[None]
         p_l = p[n_draft:]
         ok = (mx.random.uniform(shape=(1,))
               * mx.take_along_axis(q_cut, tok[:, None], axis=-1)[:, 0]
@@ -995,8 +997,8 @@ def _stoch_walk_graph_cand(sampler, logits: mx.array, draft_row: mx.array,
     walk reads q at them and samples over k, with no full-vocab pass after
     the top-k selection. Same law as the dense walk."""
     n_draft = int(draft_row.shape[0])
-    masked, part, order = sampler._filtered(logits.astype(mx.float32))
-    ids = mx.take_along_axis(part, order, axis=-1)            # [n_draft+1, k]
+    masked, part, order = sampler._filtered(logits)
+    ids = part if order is None else mx.take_along_axis(part, order, axis=-1)  # [n_draft+1, k]
     pc = mx.softmax(masked, axis=-1)                          # p on the ids
     ids_n, p_n = ids[:n_draft], pc[:n_draft]
     hit = ids_n == draft_row[:, None]
@@ -1004,6 +1006,12 @@ def _stoch_walk_graph_cand(sampler, logits: mx.array, draft_row: mx.array,
     if q_rows is None:
         q_c = hit.astype(p_n.dtype)
         q_at = mx.ones_like(p_at)
+    elif q_rows and hasattr(q_rows[0], "probs") and hasattr(q_rows[0], "ids"):
+        qp = mx.stack([r.probs for r in q_rows]).astype(p_n.dtype)  # [n_draft, S]
+        qi = mx.stack([r.ids for r in q_rows])                      # [n_draft, S]
+        q_c = mx.where(ids_n[:, :, None] == qi[:, None, :],
+                       qp[:, None, :], 0.0).sum(axis=-1)
+        q_at = mx.where(draft_row[:, None] == qi, qp, 0.0).sum(axis=-1)
     else:
         q = mx.stack(q_rows)                                  # [n_draft, V]
         q_c = mx.take_along_axis(q, ids_n, axis=-1).astype(p_n.dtype)
@@ -1017,14 +1025,21 @@ def _stoch_walk_graph_cand(sampler, logits: mx.array, draft_row: mx.array,
     res_tokens = mx.take_along_axis(ids_n, res_at[:, None], axis=-1)[:, 0]
     if cut is not None and q_rows is not None:
         # The dropped draft against the row the plain draw would read.
-        tok, q_cut = mx.array([int(cut[0])]), cut[1][None]
+        tok = mx.array([int(cut[0])])
         ids_l, p_l = ids[n_draft:], pc[n_draft:]
         p_tok = mx.where(ids_l == tok[:, None], p_l, 0.0).sum(axis=-1)
-        q_tok = mx.take_along_axis(q_cut, tok[:, None], axis=-1)[:, 0]
+        if hasattr(cut[1], "probs") and hasattr(cut[1], "ids"):
+            qp_c = cut[1].probs.astype(p_l.dtype)[None]             # [1, S]
+            qi_c = cut[1].ids[None]                                 # [1, S]
+            q_tok = mx.where(tok[:, None] == qi_c, qp_c, 0.0).sum(axis=-1)
+            q_l = mx.where(ids_l[:, :, None] == qi_c[:, None, :],
+                           qp_c[:, None, :], 0.0).sum(axis=-1)
+        else:
+            q_cut = cut[1][None]
+            q_tok = mx.take_along_axis(q_cut, tok[:, None], axis=-1)[:, 0]
+            q_l = mx.take_along_axis(q_cut, ids_l, axis=-1).astype(p_l.dtype)
         ok = mx.random.uniform(shape=(1,)) * q_tok < p_tok
-        r = mx.maximum(
-            p_l - mx.take_along_axis(q_cut, ids_l, axis=-1).astype(p_l.dtype),
-            0.0)
+        r = mx.maximum(p_l - q_l, 0.0)
         z = r.sum(axis=-1, keepdims=True)
         r = mx.where(z > 0, r / z, p_l)
         r_at = mx.random.categorical(mx.log(r), axis=-1)
@@ -1189,13 +1204,16 @@ def _coupled_walk(lm, verify, draft_tokens: mx.array, sampler, budget: int,
                     pq_arr = _pq_graph(logits[:n_draft], pq)
                 else:
                     _pq_stats["misaligned"] += 1
-            logits = logits.astype(mx.float32)  # 16-bit logprob math skews sampled verify
             if process is not None:
-                logits = process(logits)
-            logprobs = logits - mx.logsumexp(logits, axis=-1, keepdims=True)
+                logits = process(logits.astype(mx.float32))
             if sampler is None:
-                target = mx.argmax(logprobs, axis=-1)                 # [n_pos]
+                target = mx.argmax(logits, axis=-1)                   # [n_pos]
+            elif getattr(sampler, "accepts_raw_logits", False):
+                target = _seeded_target_draw(
+                    sampler, logits, base_pos).reshape(-1)            # [n_pos]
             else:
+                logits = logits.astype(mx.float32)  # 16-bit logprob math skews sampled verify
+                logprobs = logits - mx.logsumexp(logits, axis=-1, keepdims=True)
                 target = _seeded_target_draw(
                     sampler, logprobs, base_pos).reshape(-1)          # [n_pos]
         draft_row = draft_tokens.reshape(-1)
@@ -1268,13 +1286,17 @@ def _coupled_walk_batch(
             target = verify.target_tokens                                # [B, n_pos]
         else:
             logits = _verify_logits(lm, verify)                          # [B, n_pos, V]
-            logits = logits.astype(mx.float32)  # 16-bit logprob math skews sampled verify
             if process is not None:
-                logits = _process_rows(logits, process)
-            logprobs = logits - mx.logsumexp(logits, axis=-1, keepdims=True)
+                logits = _process_rows(logits.astype(mx.float32), process)
             if sampler is None:
-                target = mx.argmax(logprobs, axis=-1)                    # [B, n_pos]
+                target = mx.argmax(logits, axis=-1)                      # [B, n_pos]
+            elif getattr(sampler, "accepts_raw_logits", False):
+                flat = logits.reshape(-1, logits.shape[-1])              # [B*n_pos, V]
+                target = _seeded_batch_draw(
+                    sampler, flat, base_pos, n_pos).reshape(B, n_pos)    # [B, n_pos]
             else:
+                logits = logits.astype(mx.float32)  # 16-bit logprob math skews sampled verify
+                logprobs = logits - mx.logsumexp(logits, axis=-1, keepdims=True)
                 flat = logprobs.reshape(-1, logprobs.shape[-1])          # [B*n_pos, V]
                 target = _seeded_batch_draw(
                     sampler, flat, base_pos, n_pos).reshape(B, n_pos)    # [B, n_pos]
@@ -4531,19 +4553,19 @@ class _BatchPark:
             # A probe or bound judges the window of its own width.
             self.pending, self.bound = None, None
         skipped = self.skip > 0
+        # A step after one the host held finished its forward under the
+        # hold: its wall time is not a step's.
+        quiet = _park_quiet(ms, host)
+        prev_quiet, self.prev_quiet = self.prev_quiet, quiet
         if skipped:
             self.skip -= 1
-        elif width >= 2:
+        elif width >= 2 and quiet and prev_quiet:
             steps = _PLAIN_STEP_MS.setdefault((self.key, width), [])
             steps.append(float(ms))
             del steps[:-_PLAIN_KEEP]
         self.left -= 1
         if width >= 2:
             self.never_step(width)
-        # A step after one the host held finished its forward under the
-        # hold: its wall time is not a step's.
-        quiet = _park_quiet(ms, host)
-        prev_quiet, self.prev_quiet = self.prev_quiet, quiet
         if self.bound is not None:
             if not skipped and quiet and prev_quiet:
                 self.own.append(ms - host)
@@ -5287,10 +5309,13 @@ def _owned_decode_rounds_batch(
                     logits.astype(mx.float32)[:, None, :], process)[:, 0, :]
             if step_greedy:
                 return mx.argmax(logits, axis=-1).astype(token_dtype), rl
-            logits = logits.astype(mx.float32)  # 16-bit logprob math skews sampled verify
-            logprobs = logits - mx.logsumexp(logits, axis=-1, keepdims=True)
+            if getattr(step_sampler, "accepts_raw_logits", False):
+                lp_in = logits
+            else:
+                logits = logits.astype(mx.float32)  # 16-bit logprob math skews sampled verify
+                lp_in = logits - mx.logsumexp(logits, axis=-1, keepdims=True)
             return _seeded_batch_draw(
-                step_sampler, logprobs, base_pos, 1).reshape(-1).astype(
+                step_sampler, lp_in, base_pos, 1).reshape(-1).astype(
                     token_dtype), rl
 
     def _pending_arrays(pending) -> list:
@@ -6193,7 +6218,9 @@ def _owned_decode_rounds_batch(
             park.rearm()
         elif park is not None and n_active >= 2:
             ms = (_now - _prev_end) * 1e3
-            host = _gap + _held * 1e3
+            # Include book time (clear_cache / retire) so a GC or retirement
+            # spike does not poison plain or speculative step medians.
+            host = _gap + (_held + (_now - _t2)) * 1e3
             if kind == "plain" and parked_batch:
                 park.plain_round(n_active, ms, host)
             elif kind == "plain":

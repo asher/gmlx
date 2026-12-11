@@ -71,8 +71,9 @@ MTP_ARCH = "qwen4exp-mtp"
 # round accepted every draft, the count is capped at GMLX_Q4_MTP_STREAK_CAP
 # (0 lifts the cap). An empty ladder drafts the fixed block.
 DRAFT_LADDER_DEFAULT = "0.9:5,0.5:3,0:1"
-# By the target file's tokenizer pre-type: a Qwen4 head drafts two at most.
-DRAFT_LADDER_BY_PRE = {q4.QWEN4_PRE: "0.5:2,0:1"}
+# By the target file's tokenizer pre-type: Qwen4 drafts up to three on high
+# seed confidence, two at mid confidence, and one otherwise.
+DRAFT_LADDER_BY_PRE = {q4.QWEN4_PRE: "0.9:3,0.5:2,0:1"}
 STREAK_CAP_DEFAULT = 3
 BLOCK_LADDER = 6
 BLOCK_FIXED = 4
@@ -526,6 +527,7 @@ class Qwen4ExpMTPDrafter(QwenMTPDrafter):
                     weakref.ref(layer), "attn")
                 layer.hc_ffn.__dict__["_hcmix_owner"] = (
                     weakref.ref(layer), "ffn")
+        q4.arm_fold(self)
         return q4._f32_row_linears(self, owners=(type(self),))
 
     def make_cache(self, left_padding: Optional[List[int]] = None) -> List[Any]:
@@ -582,17 +584,120 @@ class Qwen4ExpMTPDrafter(QwenMTPDrafter):
             x = self.fc_hidden(h) + self.fc_embedding(e)[:, :, None, :]
         c = (self._cache if cache is None else cache)[0]
         mask = create_attention_mask(x[:, :, 0, :], c)
-        return self.layers[0](x, tokens, mask=mask, cache=c,
-                              positions=self._draft_positions(tokens, c))
+        pos = self._draft_positions(tokens, c)
+        if (not self.training and pos is None
+                and x.shape[0] * x.shape[1] <= 16
+                and type(c) in (q4.QSAKVCache, q4.BatchQSAKVCache)
+                and "indexer" in self.layers[0].self_attn
+                and q4._verify_fused_qsa()):
+            fused = q4._fused_qsa_verify(self.layers[0], x, c, mask, None)
+            if fused is not None:
+                return fused
+        return self.layers[0](x, tokens, mask=mask, cache=c, positions=pos)
 
     # --- draft length policy ----------------------------------------------
 
     @staticmethod
     def _conf(logits: mx.array) -> mx.array:
         """The argmax probability of each row, [B]."""
-        lp = logits.astype(mx.float32)
-        lp = lp - mx.logsumexp(lp, axis=-1, keepdims=True)
-        return mx.exp(lp.max(axis=-1)).reshape(-1)
+        f = logits.astype(mx.float32)
+        return mx.exp(f.max(axis=-1) - mx.logsumexp(f, axis=-1)).reshape(-1)
+
+    def _head_vocab_size(self) -> Optional[int]:
+        head = self._lm_head_fn
+        obj = getattr(head, "__self__", None)
+        mod = obj if (obj is not None and getattr(head, "__name__", "") == "as_linear") else head
+        w = getattr(mod, "weight", None)
+        if w is not None and getattr(w, "ndim", 0) == 2:
+            return int(w.shape[0])
+        return None
+
+    def _init_occ(self, cache_obj, tokens) -> None:
+        if not env_bool("GMLX_Q4_MTP_HEAD_SUBSET", True):
+            return
+        from gmlx.spec.dflash_drafter import _HEAD_BLOCK
+        vocab = self._head_vocab_size()
+        if not vocab or vocab < 2 * _HEAD_BLOCK:
+            return
+        import numpy as np
+        occ = np.zeros((vocab + _HEAD_BLOCK - 1) // _HEAD_BLOCK, dtype=bool)
+        cache_obj._mtp_occ = occ
+        cache_obj._mtp_skip = None
+        if tokens is not None:
+            self._note_occ(cache_obj, tokens)
+
+    @staticmethod
+    def _note_occ(cache_obj, tokens) -> None:
+        occ = getattr(cache_obj, "_mtp_occ", None)
+        if occ is None or tokens is None:
+            return
+        import numpy as np
+        from gmlx.spec.dflash_drafter import _HEAD_BLOCK
+        if isinstance(tokens, mx.array):
+            tokens = np.array(tokens)
+        blk = np.asarray(tokens, dtype=np.int64).reshape(-1) // _HEAD_BLOCK
+        blk = blk[(blk >= 0) & (blk < occ.shape[0])]
+        if blk.size == 0:
+            return
+        skip = getattr(cache_obj, "_mtp_skip", None)
+        if skip and bool(((blk * _HEAD_BLOCK >= skip[0])
+                          & (blk * _HEAD_BLOCK < skip[1])).any()):
+            cache_obj._mtp_skip = None
+        occ[blk] = True
+
+    def _head_skip(self) -> Optional[tuple]:
+        if not env_bool("GMLX_Q4_MTP_HEAD_SUBSET", True) or not self._cache:
+            return None
+        vocab = self._head_vocab_size()
+        if not vocab:
+            return None
+        from gmlx.spec.dflash_drafter import _HEAD_BLOCK, _longest_free_run
+        if vocab < 2 * _HEAD_BLOCK:
+            return None
+        c = self._cache[0]
+        if isinstance(c, q4.BatchQSAKVCache):
+            rows = c.rows
+            if not rows:
+                return None
+            occs = [getattr(r, "_mtp_occ", None) for r in rows]
+            if any(o is None for o in occs):
+                return None
+            union = occs[0].copy()
+            for o in occs[1:]:
+                union |= o
+            skip = _longest_free_run(union, vocab)
+            return skip if (skip and skip[1] - skip[0] < vocab) else None
+        occ = getattr(c, "_mtp_occ", None)
+        if occ is None:
+            return None
+        skip = getattr(c, "_mtp_skip", None)
+        if skip is None:
+            got = _longest_free_run(occ, vocab)
+            skip = got if (got and got[1] - got[0] < vocab) else ()
+            c._mtp_skip = skip
+        return skip or None
+
+    @staticmethod
+    def _can_skip_head(sampler, greedy: bool) -> bool:
+        return bool(
+            greedy or sampler is None
+            or getattr(sampler, "accepts_raw_logits", False)
+        )
+
+    def _logits_with_skip(self, h: mx.array, skip: Optional[tuple]):
+        if skip is not None:
+            from gmlx.spec.dflash_drafter import head_rows
+            lg = head_rows(self._lm_head_fn, self.hyper_connection_mixer(h), *skip)
+            if lg is not None:
+                return lg, skip
+        return self._logits(h), None
+
+    @staticmethod
+    def _remap_skip(tok: mx.array, skip: Optional[tuple]) -> mx.array:
+        if skip is None:
+            return tok
+        lo, hi = skip
+        return tok + (tok >= lo).astype(tok.dtype) * (hi - lo)
 
     def reset(self, target_model, left_padding=None):
         self._seed_conf = None
@@ -602,10 +707,15 @@ class Qwen4ExpMTPDrafter(QwenMTPDrafter):
         return super().reset(target_model, left_padding)
 
     def _set_seed(self, h_prenorm: mx.array, sampler, greedy: bool) -> None:
-        logits = self._logits(h_prenorm)
-        self._seed_token = self._pick(logits, sampler, greedy)
+        skip = self._head_skip() if self._can_skip_head(sampler, greedy) else None
+        logits, skip = self._logits_with_skip(h_prenorm, skip)
+        self._seed_token = self._remap_skip(
+            self._pick(logits, sampler, greedy), skip)
         self._seed_hidden = self._next_hidden(h_prenorm)
-        self._seed_conf = self._conf(logits) if self._ladder else None
+        rows = int(h_prenorm.shape[0])
+        need_conf = bool(self._ladder) and (
+            rows <= 1 or rows * 2 < _verify_row_budget())
+        self._seed_conf = self._conf(logits) if need_conf else None
         self._seed_ready = False
 
     def draft_eval_state(self) -> list:
@@ -643,7 +753,6 @@ class Qwen4ExpMTPDrafter(QwenMTPDrafter):
         the seed from row k. The head's logits go out with it, and a greedy
         round's picks and confidences, which the accept then reads with no
         step of the GPU's."""
-        del sampler
         if self._ahead is not None:
             return
         rows = int(draft_tokens.shape[1]) + 1
@@ -657,10 +766,12 @@ class Qwen4ExpMTPDrafter(QwenMTPDrafter):
             self._round_appended = 0
         h = self._forward(emit.reshape(1, rows).astype(token_dtype),
                           verify_hidden)
-        logits = self._logits(h)
+        skip = (self._head_skip()
+                if self._can_skip_head(sampler, greedy) else None)
+        logits, skip = self._logits_with_skip(h, skip)
         tok = conf = None
         if greedy:
-            tok = mx.argmax(logits, axis=-1)
+            tok = self._remap_skip(mx.argmax(logits, axis=-1), skip)
             conf = self._conf(logits) if self._ladder else None
             out = [h, tok] + ([] if conf is None else [conf])
             logits = None
@@ -669,7 +780,7 @@ class Qwen4ExpMTPDrafter(QwenMTPDrafter):
         for cache in self._cache:
             out.extend(cache.lazy_arrays())
         self._ahead = (verify_hidden, draft_tokens, emit, rows, h, logits,
-                       tok, conf)
+                       tok, conf, skip)
         mx.async_eval(*out)
 
     def accept_ahead_drop(self) -> None:
@@ -684,7 +795,7 @@ class Qwen4ExpMTPDrafter(QwenMTPDrafter):
                            greedy: bool) -> bool:
         """Keep the rows of an accept ahead this accept asks for; False,
         with all of its rows taken back, when it ran other rows."""
-        key, drafts, emit, rows, h, logits, tok, conf = ahead
+        key, drafts, emit, rows, h, logits, tok, conf, skip = ahead
         k = int(accepted)
         hit = key is verify_hidden and bool(new_tokens)
         if hit:
@@ -706,13 +817,16 @@ class Qwen4ExpMTPDrafter(QwenMTPDrafter):
             self._seed_ready = True
         else:
             row = logits[:, k:k + 1]
-            self._seed_token = self._pick(row, sampler, greedy)
+            self._seed_token = self._remap_skip(
+                self._pick(row, sampler, greedy), skip)
             self._seed_conf = self._conf(row) if self._ladder else None
         return True
 
     def accept_verified_tokens(self, verify_hidden, draft_tokens, accepted,
                                new_tokens, sampler, token_dtype=mx.int32,
                                greedy=False):
+        if self._cache and new_tokens:
+            self._note_occ(self._cache[0], new_tokens)
         self._last_round = (int(draft_tokens.shape[1]), int(accepted))
         ahead, self._ahead = self._ahead, None
         if ahead is not None and self._accept_from_ahead(
@@ -772,19 +886,23 @@ class Qwen4ExpMTPDrafter(QwenMTPDrafter):
         self._seed_hidden = None
         self._seed_conf = None
         self._round_appended = 0
-        if not ready:
+        if not ready and block_size > 2:
             # Wait for the seed (see QwenMTPDrafter.draft_block); the seed's
-            # confidence was evaluated with it. A seed read from an accept
-            # ahead has nothing left to wait for.
+            # confidence was evaluated with it. When block_size <= 2 (n == 1)
+            # we return tok directly without syncing on host.
             mx.eval(tok, h_prev)
-        n = self._draft_count(conf, block_size)
+        n = 1 if block_size <= 2 else self._draft_count(conf, block_size)
         tokens = [tok]
-        while len(tokens) < n:
-            h = self._forward(tok, h_prev)
-            self._round_appended += 1
-            tok = self._pick(self._logits(h), sampler, greedy)
-            h_prev = self._next_hidden(h)
-            tokens.append(tok)
+        if n > 1:
+            skip = (self._head_skip()
+                    if self._can_skip_head(sampler, greedy) else None)
+            while len(tokens) < n:
+                h = self._forward(tok, h_prev)
+                self._round_appended += 1
+                lg, skip = self._logits_with_skip(h, skip)
+                tok = self._remap_skip(self._pick(lg, sampler, greedy), skip)
+                h_prev = self._next_hidden(h)
+                tokens.append(tok)
         return tok if len(tokens) == 1 else mx.concatenate(tokens, axis=1)
 
     # --- batched rows ------------------------------------------------------
@@ -806,6 +924,8 @@ class Qwen4ExpMTPDrafter(QwenMTPDrafter):
             for r in range(B):
                 self._cache = (list(seed_kv) if seed_kv and B == 1 else
                                [q4.QSAKVCache(int(self.config.compress_ratio))])
+                self._init_occ(self._cache[0], input_ids[r:r + 1])
+                self._note_occ(self._cache[0], bonus[r:r + 1])
                 self._seed_token = self._seed_hidden = self._seed_conf = None
                 QwenMTPDrafter.prefill_from_target_hidden(
                     self, input_ids[r:r + 1], hidden[r:r + 1], bonus[r:r + 1],
@@ -845,6 +965,9 @@ class Qwen4ExpMTPDrafter(QwenMTPDrafter):
         """One row as the base seeds it; a batch row by row, each on its own
         cache, joined into the live batch cache."""
         if int(hidden.shape[0]) == 1:
+            if self._cache:
+                self._init_occ(self._cache[0], input_ids)
+                self._note_occ(self._cache[0], bonus_token)
             return super().prefill_from_target_hidden(
                 input_ids, hidden, bonus_token, sampler, token_dtype, greedy)
         hidden = self._seed_hidden_in(hidden)
@@ -887,12 +1010,18 @@ class Qwen4ExpMTPDrafter(QwenMTPDrafter):
                          token_dtype=mx.int32) -> dict:
         """The base's, off the hidden a batch row seeds from
         (_seed_hidden_in): the context joins the live batch."""
-        return super().row_context_open(input_ids, self._seed_hidden_in(hidden),
-                                        bonus_token, kv, token_dtype)
+        ctx = super().row_context_open(input_ids, self._seed_hidden_in(hidden),
+                                       bonus_token, kv, token_dtype)
+        if ctx.get("cache"):
+            self._init_occ(ctx["cache"][0], input_ids)
+            self._note_occ(ctx["cache"][0], bonus_token)
+        return ctx
 
     def row_context_ingest(self, ctx: dict, verify_hidden, new_tokens,
                            accepted) -> None:
         """The base's, off the hidden a batch row seeds from."""
+        if ctx.get("cache") and new_tokens:
+            self._note_occ(ctx["cache"][0], new_tokens)
         super().row_context_ingest(ctx, self._seed_hidden_in(verify_hidden),
                                    new_tokens, accepted)
 
@@ -918,6 +1047,9 @@ class Qwen4ExpMTPDrafter(QwenMTPDrafter):
         acc = [int(a) for a in accepted]
         self._last_round = (int(draft_tokens.shape[1]), max(acc))
         c = self._batch_cache()
+        for r, toks_r in enumerate(new_tokens):
+            if toks_r and r < len(c.rows):
+                self._note_occ(c.rows[r], toks_r)
         if self._round_appended > 0:
             c.trim(self._round_appended)
         self._round_appended = 0

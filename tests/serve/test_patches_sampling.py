@@ -1080,3 +1080,69 @@ def test_a_dropped_hook_that_owes_a_close_says_so(_first_token, caplog):
         ar.PromptProcessingBatch.generate(_prompt_batch(crits), None)
     assert caplog.text.count("in the middle of its forced close") == 1
     assert all(h.done and not h.closing() for h in hooks)
+
+
+@pytest.mark.parametrize("dtype", [mx.bfloat16, mx.float16, mx.float32])
+@pytest.mark.parametrize("B,k", [(1, 1), (1, 20), (4, 8)])
+def test_topk_filter_kernel_parity_and_sparse_row0(monkeypatch, dtype, B, k):
+    """Fused Metal top-k/top-p/min-p filter matches the Python reference,
+    including when fewer than K blocks hold finite logits and row 0 is live."""
+    if not mx.metal.is_available() or mx.default_device().type != mx.DeviceType.gpu:
+        pytest.skip("fused top-k filter kernel requires Metal GPU")
+    import numpy as np
+    from gmlx.serve.patches import sampling as ps
+
+    V = 8192
+    rng = np.random.default_rng(101 + B + k)
+    logits = mx.array(
+        (rng.standard_normal((B, V)) * 2.0).astype(np.float32)
+    ).astype(dtype)
+    sampler = ps._FastPositionedSampler(
+        temperature=0.6, top_p=0.9, min_p=0.05, top_k=k
+    )
+    masked_gpu, ids_gpu, order_gpu = sampler._filtered(logits)
+    assert order_gpu is None
+    mx.eval(masked_gpu, ids_gpu)
+
+    with monkeypatch.context() as mp:
+        mp.setattr(ps, "_topk_filter_kernel", lambda: None)
+        masked_ref, part_ref, order_ref = sampler._filtered(logits)
+        ids_ref = (
+            mx.take_along_axis(part_ref, order_ref, axis=-1)
+            if order_ref is not None else part_ref
+        )
+        mx.eval(masked_ref, ids_ref)
+
+    np.testing.assert_array_equal(np.array(ids_gpu), np.array(ids_ref))
+    np.testing.assert_allclose(
+        np.array(masked_gpu), np.array(masked_ref), rtol=1e-4, atol=1e-4
+    )
+
+    # Fewer than K blocks have finite logits, with live tokens in row 0
+    # ([0..127]): row 0 must never be duplicated in the candidate set.
+    if k >= 8:
+        sparse = np.full((B, V), -np.inf, dtype=np.float32)
+        for row in range(B):
+            sparse[row, 3] = 5.0
+            sparse[row, 17] = 4.2
+            sparse[row, 512 + row] = 3.8
+        sl = mx.array(sparse).astype(dtype)
+        m_g, i_g, _ = sampler._filtered(sl)
+        mx.eval(m_g, i_g)
+        ids_np = np.array(i_g)
+        m_np = np.array(m_g)
+        for row in range(B):
+            live = [int(ids_np[row, j]) for j in range(k) if np.isfinite(m_np[row, j])]
+            assert live == [3, 17, 512 + row]
+            assert len(set(live)) == len(live)
+
+    # Mutating sampler params invalidates cached kernel parameters.
+    sampler.temperature = 1.2
+    m_gpu2, _, _ = sampler._filtered(logits)
+    with monkeypatch.context() as mp:
+        mp.setattr(ps, "_topk_filter_kernel", lambda: None)
+        m_ref2, _, _ = sampler._filtered(logits)
+    mx.eval(m_gpu2, m_ref2)
+    np.testing.assert_allclose(
+        np.array(m_gpu2), np.array(m_ref2), rtol=1e-4, atol=1e-4
+    )

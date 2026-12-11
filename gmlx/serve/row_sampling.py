@@ -135,6 +135,15 @@ class RowSampler:
     def rows(self) -> list[RowSettings]:
         return [self.row(u) for u in (self._uids or ())]
 
+    @property
+    def accepts_raw_logits(self) -> bool:
+        """True when every bound row's sampler is shift-invariant (greedy or
+        accepts raw logits directly without a full-vocab logsumexp)."""
+        return all(
+            r.sampler is None or getattr(r.sampler, "accepts_raw_logits", False)
+            for r in self.rows()
+        )
+
     def effective(self) -> RowSampler | Callable | None:
         """None when every bound row is greedy; the one sampler when every
         row shares its config and no row is seeded; else this sampler."""

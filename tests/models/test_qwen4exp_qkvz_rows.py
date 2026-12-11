@@ -139,12 +139,13 @@ def test_the_lever_and_other_rows_keep_the_two_calls(monkeypatch):
     assert all("_qkvz_rows" not in g.__dict__ for g in gdns)
     m, gdns, _merged, _ = _model(monkeypatch)
     g = gdns[0]
-    x = mx.random.normal((1, 2, g.hidden_size)).astype(mx.bfloat16)
-    assert gp._qkvz_one_row(g, x) is None
-    x1 = x[:, :1]
-    qkv, z = gp._qkvz_one_row(g, x1)
-    assert mx.array_equal(qkv, g.in_proj_qkv(x1)).item()
-    assert mx.array_equal(z, g.in_proj_z(x1)).item()
+    x9 = mx.random.normal((1, 9, g.hidden_size)).astype(mx.bfloat16)
+    assert gp._qkvz_one_row(g, x9) is None
+    for rows in (1, 2, 8):
+        xr = x9[:, :rows]
+        qkv, z = gp._qkvz_one_row(g, xr)
+        assert mx.array_equal(qkv, g.in_proj_qkv(xr)).item()
+        assert mx.array_equal(z, g.in_proj_z(xr)).item()
 
 
 def test_a_codec_outside_the_checked_ones_keeps_the_two_calls(monkeypatch):
