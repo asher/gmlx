@@ -2134,8 +2134,10 @@ def test_the_503_of_a_turn_that_never_started_measures_without_a_wait(
     pool = make_pool(monkeypatch, 10)
     pool.drain_wait_s = 0.5
     image(pool, "x", 4, busy=True)
-    pool._takes = (_Take(SimpleNamespace(model_path="/shed.gguf"), GB, None,
-                         time.monotonic(), seg=True),)
+    # A shed segment whose host dropped its caches: its zero-copy weights
+    # are coming back until its teardown lands.
+    pool._takes = (_Take(SimpleNamespace(model_path="/shed.gguf", segment=None),
+                         GB, None, time.monotonic(), seg=True, weights=GB),)
     deadlines = _Deadlines(monkeypatch, pool)
     try:
         with pytest.raises(LoraRefused) as e:
