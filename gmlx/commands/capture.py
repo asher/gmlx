@@ -366,7 +366,11 @@ def resolve_sites(model, gguf_path: str, arch: str, kinds: list[str],
                     f"{type(container).__name__} is not a SwitchGLU")
             parent = by_path.get(cpath.rpartition(".")[0])
             for m in (container, parent):
-                if m is not None and any("_CPUOffload" in cls.__name__ for cls in type(m).__mro__):
+                if m is not None and (
+                    getattr(m, "_kq_cpu_only", False)
+                    or getattr(m, "_kq_feeder", None) is not None
+                    or getattr(m, "_kq_decode_feeder", None) is not None
+                ):
                     raise ValueError(
                         f"--sites: {stem} uses streamed experts ({type(m).__name__}); "
                         "capture routed experts with resident weights "

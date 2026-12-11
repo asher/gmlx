@@ -576,15 +576,25 @@ def test_sites_argument_and_guard_refusals(tiny, capsys, monkeypatch):
         pass
 
     off_sw = _CPUOffloadSwitchGLU(_HID, _HID, 4)
+    object.__setattr__(off_sw, "_kq_cpu_only", True)
     model.language_model._model.model.layers[0].mlp = off_sw
     with pytest.raises(ValueError, match="streamed experts"):
         resolve_sites(model, path, "llama", ["ffn_down"], layers={0}, n_layer=2)
+
+    # Resident _CPUOffload wrapper (no _kq_cpu_only / feeders) resolves cleanly.
+    res_sw = _CPUOffloadSwitchGLU(_HID, _HID, 4)
+    object.__setattr__(res_sw, "_kq_gpu_tokens_default", 1)
+    model.language_model._model.model.layers[0].mlp = res_sw
+    resolved_res = resolve_sites(model, path, "llama", ["ffn_down"], layers={0}, n_layer=2)
+    from gmlx.tune.capture import ExpertSite
+
+    assert isinstance(resolved_res["blk.0.ffn_down"], ExpertSite)
+    assert resolved_res["blk.0.ffn_down"].num_experts == 4
 
     # Valid SwitchGLU.down_proj resolves to ExpertSite and streams 3D + I32 tensors.
     good_sw = SwitchGLU(_HID, _HID, 4)
     model.language_model._model.model.layers[0].mlp = good_sw
     resolved = resolve_sites(model, path, "llama", ["ffn_down"], layers={0}, n_layer=2)
-    from gmlx.tune.capture import ExpertSite
 
     assert isinstance(resolved["blk.0.ffn_down"], ExpertSite)
     assert resolved["blk.0.ffn_down"].num_experts == 4

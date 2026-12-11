@@ -1422,6 +1422,9 @@ def _make_fused_kquant(base_cls, caps):
             experts in memory, the width on the GPU). Not another
             subclass's forward, and not a wrapper that stages, sheds or
             counts."""
+            if ("_gmlx_expert_site_name" in self.__dict__
+                    or "_gmlx_site_name" in self.down_proj.__dict__):
+                return False
             cls = type(self)
             if cls.__call__ is _FusedKQuantSwitchGLU.__call__:
                 return not getattr(self, "_kq_scores_sink", False)
