@@ -35,21 +35,6 @@ def _is_integer_mask(mask: mx.array) -> bool:
     }
 
 
-# gmlx: the keys a step attends over, read off the cache after its update. A
-# packed cache hands back (packed, scales, biases) and a kvarn cache a view,
-# neither of them an array of keys. A batch cache counts to its write index,
-# a single one the rows it holds.
-def _attended_keys(keys, cache) -> int:
-    if isinstance(keys, mx.array) or cache is None:
-        return keys.shape[2]
-    held = getattr(cache, "_idx", None)
-    if held is None:
-        held = getattr(cache, "visible", None)
-    if held is None:
-        held = cache.offset
-    return int(held)
-
-
 def _is_empty_kv_state(state) -> bool:
     return state is None or (
         isinstance(state, (tuple, list))
@@ -1554,9 +1539,10 @@ class MiniMaxAttention(nn.Module):
                     q_positions,
                 )
         else:
-            # gmlx: the key count comes from the cache. The dense layers
-            # raised on a packed cache's tuple and on a kvarn cache's view.
-            n_keys = _attended_keys(keys, cache)
+            # gmlx: a quantized cache hands back (packed, scales, biases) for
+            # each side; the packed keys carry the length. The dense layers
+            # raised on it under --kv-bits.
+            n_keys = (keys[0] if isinstance(keys, tuple) else keys).shape[2]
             mask = self._normalize_attention_mask(mask, B, L, n_keys, causal=True)
 
         output = scaled_dot_product_attention(
