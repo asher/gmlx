@@ -140,10 +140,10 @@ project without changing its own code. Three things follow:
   are fine, while setuptools is not.
 
 Troubleshooting covers each error:
-[the lockfile](troubleshooting.md#uv-says-the-lockfile-needs-to-be-updated),
-[`No module named`](troubleshooting.md#a-source-elsewhere-fails-with-no-module-named)
+[the lockfile](container-troubleshooting.md#uv-says-the-lockfile-needs-to-be-updated),
+[`No module named`](container-troubleshooting.md#a-source-elsewhere-fails-with-no-module-named)
 and
-[`Read-only file system`](troubleshooting.md#a-read-only-source-fails-with-read-only-file-system).
+[`Read-only file system`](container-troubleshooting.md#a-read-only-source-fails-with-read-only-file-system).
 
 A relative command, such as `agent.py` or `bin/start`, is looked up in the
 folder you launch from and then in the source. A script in the source
@@ -179,7 +179,7 @@ any folder.
 With [`network: none`](config.md#launchcontainernetwork), uv cannot
 download anything. Launch the agent once with the network in each project
 folder before you turn it off, as
-[troubleshooting](troubleshooting.md#an-agents-first-launch-fails-under-network-none)
+[An agent's first launch fails under network none](container-troubleshooting.md#an-agents-first-launch-fails-under-network-none)
 explains.
 
 ## Your own image

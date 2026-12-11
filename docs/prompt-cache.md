@@ -58,19 +58,22 @@ Hybrid models save checkpoints along the prompt and at the end of each
 turn. A prompt shorter than 32 tokens saves no checkpoint for an
 identical resend.
 
-In three cases, the cache reuses less than the table shows. A
-sliding-window model under speculative decoding keeps no record of the
-tokens it generated, so the next turn reuses only up to the end of the
-previous prompt, and the reply is read again. Under a
-[kvarn KV cache](kv-quantization.md), dense models reuse whole prompts
-only, as the pure recurrent models do, because the cache blocks cannot
-split kvarn records. Under affine KV quantization, the GDN hybrids and
-sliding-window models reuse nothing, and the server log says
-`APC ckpt tier off` once for each such model. gmlx picks kvarn for these
-models, which keeps the reuse, unless you name affine, set an affine-only
-flag such as `kv_group_size`, or run a sliding-window model with
-speculative decoding. [KV cache quantization](kv-quantization.md#the-scheme-gmlx-picks)
-lists the cases.
+In three cases, the cache reuses less than the table shows:
+
+- A sliding-window model under speculative decoding keeps no record of the
+  tokens it generated, so the next turn reuses only up to the end of the
+  previous prompt, and the reply is read again.
+- Under a [kvarn KV cache](kv-quantization.md), dense models reuse whole
+  prompts only, as pure recurrent models do, because cache blocks cannot
+  split kvarn records.
+- Under affine (`uniform`) KV quantization, GDN hybrids and sliding-window
+  models reuse nothing, and the server log prints `APC ckpt tier off` once
+  for each such model ([APC](glossary.md#apc) is the prompt cache). gmlx
+  picks kvarn for these models, which keeps reuse, unless you name affine,
+  set an affine-only flag such as `kv_group_size`, or run a sliding-window
+  model with speculative decoding.
+  [KV cache quantization](kv-quantization.md#the-scheme-gmlx-picks) lists
+  the cases.
 
 Some thinking models remove the reasoning of earlier turns when the chat
 template renders the conversation again. The rendered text then changes

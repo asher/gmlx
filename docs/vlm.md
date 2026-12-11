@@ -19,8 +19,8 @@ gmlx pull hf:unsloth/Qwen3.8-27B-GGUF/Qwen3.8-27B-UD-Q6_K.gguf mmproj-BF16.gguf
 ```
 
 A model pulled by name, as in `gmlx pull qwen3.8-27b`, comes with its
-companion unless you pass `--no-vision`. A model that runs from the SSD
-takes its companion in `run` and `serve`, not in `chat`.
+companion unless you pass `--no-vision`. A model whose experts stream from
+the SSD takes its companion in `run`, `chat` and `serve`.
 
 Pick the `BF16` or `F16` companion when the repository has one, because it
 reads media most accurately. A quantized companion, such as
@@ -109,11 +109,11 @@ projector and architecture that it found. gmlx supports these families:
 | Muse Glimmer | `muse-glimmer` | Muse-Glimmer-30B | |
 | MiniCPM-V 4.6 and 4.7 | `minicpmv4_6` or `minicpmv4_7` with `qwen35` or `qwen35moe` | MiniCPM-V-4.6, MiniCPM-V-4.7-35B-A3B, MiniCPM-V-4.7-1B | Video input is refused. |
 | Nemotron 3.5 Bolt and Super VL | `nemotron_omni` with `nemotron_h_moe` | NVIDIA-Nemotron-3.5-Bolt-74B-A9B, NVIDIA-Nemotron-3.5-Super-VL-120B-A12B | Each image becomes 256 to 3328 tokens. Video input is refused. |
-| MiniMax-M3.1-Flash | `minimax_m3` with `minimax-m3` | MiniMax-M3.1-Flash | Each image becomes 8 to 576 tokens. Video input is refused. It is larger than RAM on most Macs, so it needs `--stream-experts`. |
+| MiniMax-M3.1-Flash | `minimax_m3` with `minimax-m3` | MiniMax-M3.1-Flash | Each image becomes 8 to 576 tokens. Video input is refused. Larger than RAM on most Macs. Its experts stream from disk automatically when over budget. |
 | LFM3 | `lfm3vl` or `lfm3a` with `lfm3` | LFM3-Omni-2B, LFM3-VL-2B, LFM3-Audio-2B | Each image becomes at most 4,096 tokens. Omni and Audio read audio and [answer in speech](lfm3.md). |
 | Nemotron 3.5 Transcribe | `pee` with `nemotron_h_moe` | NVIDIA-Nemotron-3.5-Transcribe-30B-A4B | It reads audio only, up to six clips and an hour in all. |
-| Muse Spark | `muse-glimmer` and `muse-spark-audio` with `muse-spark` | Muse-Spark-Open-816B-A42B | It reads images and audio. It is larger than RAM on most Macs, so it needs `--stream-experts`. |
-| Kimi K2.5 and K2.7 | `kimik25` with `deepseek2` | Kimi-K2.5, Kimi-K2.7-Code | It is larger than RAM on most Macs, so it needs `--stream-experts`. |
+| Muse Spark | `muse-glimmer` and `muse-spark-audio` with `muse-spark` | Muse-Spark-Open-816B-A42B | It reads images and audio. Larger than RAM on most Macs. Its experts stream from disk automatically when over budget. |
+| Kimi K2.5 and K2.7 | `kimik25` with `deepseek2` | Kimi-K2.5, Kimi-K2.7-Code | Larger than RAM on most Macs. Its experts stream from disk automatically when over budget. |
 | Inkling 2 | `inkling2v` with `inkling2` or `inkling2_loop` | Inkling-2-Mini | Each image becomes at most 4,096 tokens. |
 | Hy4-flash | `hy_v4_flash` with `hy_v4_flash` | Hy4-flash | No companion file is published yet. gmlx reads one in the layout of llama.cpp's `hy_v4_flash` projector. |
 | Hy4 | `hy_v4_vl` with `hy_v4` | Hy4 | Each image becomes at most 5,120 tokens. It is larger than RAM on most Macs, so its experts stream from disk. |

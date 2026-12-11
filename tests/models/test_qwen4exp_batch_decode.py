@@ -246,6 +246,7 @@ def _route(monkeypatch, kernels):
     argpartition, the take gather and stock SDPA."""
     if not kernels:
         for name in ("_kq_topk", "_kq_score", "_kq_paged", "_kq_paged_rows",
+                     "_kq_indexer_topk", "_kq_batch_sparse",
                      "_kv_gather", "_norm_rope"):
             monkeypatch.setattr(q4, name, lambda: None)
 
@@ -276,6 +277,9 @@ def test_a_batched_row_core_is_the_row_alone(monkeypatch, route):
     join and leave the batch on the way, and no row's buffers are padded
     or widened for another."""
     layer, alone, rows = _core_case(monkeypatch, route)
+    # Keep the per-row loop invariant bit-exact; the batched sparse kernel
+    # route is validated separately in test_qwen4exp_c16_prefill.py.
+    monkeypatch.setattr(q4, "_kq_batch_sparse_fns", None)
     dtype = layer.q_proj.weight.dtype
     live = [0, 1, 2]
     batch = BatchQSAKVCache.merge([rows[i] for i in live])

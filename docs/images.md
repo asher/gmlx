@@ -4,11 +4,21 @@ gmlx makes images from a text prompt, and edits images you give it, with
 the Z-Image-Turbo, Qwen-Image 2.1, Krea 2 Turbo, MOSS-Image, FLUX.2 klein,
 FLUX.3 klein and MiniMax-H3-Image models. You can run them from the command
 line, call them from an app through the OpenAI image API, or use them in
-[ComfyUI](comfyui.md). Image generation came with gmlx 0.5 and needs a Mac
-with an M3 chip or newer and 16 GB of memory or more, and 32 GB for
-[MiniMax-H3-Image](#minimax-h3-image).
-[An M1 or M2](troubleshooting.md#needs-an-m3-or-newer) runs only
-Z-Image-Turbo, in float16, when you allow it.
+[ComfyUI](comfyui.md). Image generation needs a Mac with an M3 chip or
+newer and 16 GB of memory or more, and 32 GB for
+[MiniMax-H3-Image](#minimax-h3-image). On an M1 or M2, see
+[Needs an M3 or newer](troubleshooting.md#needs-an-m3-or-newer) in
+Troubleshooting (only Z-Image-Turbo in float16 is available there).
+
+- [Choose a model](#choose-a-model)
+- [Make your first image](#make-your-first-image)
+- [Call it from an app](#call-it-from-an-app)
+- [Use a LoRA](#use-a-lora)
+- [Prompt upsampling](#prompt-upsampling)
+- [ComfyUI](#comfyui)
+- [MiniMax-H3-Image](#minimax-h3-image)
+- [Models and quants](#models-and-quants)
+- [Licenses](#licenses)
 
 ## Choose a model
 
@@ -79,142 +89,10 @@ writes `gmlx-<time>-<seed>.png` in the current folder. The PNG keeps the
 prompt, the seed and the settings it was made with. Each `generate` loads
 the model before its first step, which takes a while on every run.
 
-[`gmlx image generate`](cli.md#image-generate) has the flags for size,
+[`gmlx image generate`](media-cli.md#image-generate) has the flags for size,
 steps, edits from an image and several images at once. When a command
 stops with an error, [Troubleshooting](troubleshooting.md#image-generation)
 has the fix.
-
-- [MiniMax-H3-Image](#minimax-h3-image)
-- [Call it from an app](#call-it-from-an-app)
-- [Use a LoRA](#use-a-lora)
-- [Prompt upsampling](#prompt-upsampling)
-- [ComfyUI](#comfyui)
-- [Models and quants](#models-and-quants)
-- [Licenses](#licenses)
-
-## MiniMax-H3-Image
-
-MiniMax-H3-Image makes large, detailed images in 6 steps, 2048x2048 when
-you ask for no size, and edits up to 16 pictures. It needs a Mac with
-32 GB or more. Its license grants nothing in the United States, the
-European Union, the United Kingdom or South Korea without a separate
-license from MiniMax, as [Licenses](#licenses) says. Download it and make
-an image:
-
-```sh
-gmlx pull minimax-h3-image
-gmlx image generate minimax-h3-image --seed 3 --output cabin.png \
-    --prompt "a log cabin in a snowy pine forest at dusk, warm light in its windows, smoke rising from the chimney, photograph"
-```
-
-`pull` downloads the DiT, the Qwen3-VL-32B-Instruct text encoder with its
-vision tower, the VAE, and MiniMax's prompts for its
-[prompt expander](#prompt-expander). The model runs the 6 steps it was
-distilled to, at guidance 1, and refuses another guidance, or another
-step count without `--sigmas`. A LoRA such as pDMD-2steps brings steps of
-its own, as [Adapter schedules](#adapter-schedules) describes.
-
-### Larger images
-
-`--size` sets a larger image, up to 20 megapixels, such as 4096x4096:
-
-```sh
-gmlx image generate minimax-h3-image --size 4096x4096 --seed 1 --output cabin-4096.png \
-    --prompt "a log cabin in a snowy pine forest at dusk, warm light in its windows, smoke rising from the chimney, photograph"
-```
-
-A size has from 655,360 to 20,000,000 pixels, each side a multiple of 32
-and at most 7712, at a shape from 1:3 to 3:1, and another size exits 2.
-On a 32 GB Mac the DiT that `pull` takes makes 4096x4096 images.
-`image generate` and the server refuse a size that does not fit this
-Mac's memory, with the memory it needs.
-
-### Edit pictures
-
-`--ref` gives the model up to 16 pictures. The first is the picture to
-edit, and the prompt names them as Picture 1, Picture 2 and so on:
-
-```sh
-gmlx image generate minimax-h3-image --ref sofa.png --ref cat.png --seed 1 --output edit.png \
-    --prompt "Put the cat from Picture 2 on the sofa in Picture 1"
-```
-
-Without `--size` the output has the size of Picture 1, its short side
-scaled into 1024 to 2048 pixels. The text encoder reads the pictures
-through its vision tower, which `pull` sets as the entry's
-`encoder_mmproj`. A picture outside 1:3 to 3:1 exits 2. On the server an
-edit goes to the edits route, as
-[Edits and variations](image-api.md#edits-and-variations) describes.
-
-### Prompt expander
-
-MiniMax's prompt expander is a chat model of its own that rewrites your
-prompt as a detailed caption, and sees the pictures of an edit. Download
-its GGUF, 17.9 GB at Q5_K_M, and its vision tower from
-`mradermacher/MiniMax-H3-Image-PE-GGUF`. `pull` adds it to your
-configuration as `minimax-h3-image-pe`, with the tower as its `mmproj`:
-
-```sh
-gmlx pull hf:mradermacher/MiniMax-H3-Image-PE-GGUF/MiniMax-H3-Image-PE.Q5_K_M.gguf MiniMax-H3-Image-PE.mmproj-f16.gguf
-```
-
-Then name it as the entry's `upsampler`:
-
-```yaml
-image_models:
-  minimax-h3-image:
-    # the rest of the entry that pull wrote
-    upsampler: minimax-h3-image-pe
-```
-
-Every prompt of the entry is then rewritten, and `--no-upsample` runs one
-as typed. [The prompt expander](#minimax-h3-image-prompt-expander) under
-Prompt upsampling says how it reads an edit and how it samples.
-
-### Faster images with int8
-
-On an M5 or newer, `--int8` runs parts of the DiT in 8-bit integer math
-in place of its default float math. It is off unless you set it. The image
-changes: it is not the one `off` makes from the same seed.
-
-```sh
-gmlx image generate minimax-h3-image --int8 linears --prompt "..."
-```
-
-| `--int8` | Runs in int8 | DiT memory |
-|---|---|---|
-| `off` | nothing (the default) | the file's |
-| `attention` | the attention | the file's |
-| `linears` | the linear layers of each block | 5.9 GB more on the UD-Q4_K_XL file |
-| `all` | the attention and the linear layers | 5.9 GB more on the UD-Q4_K_XL file |
-
-[Benchmarks](benchmarks.md#minimax-h3-image-pruned-6-steps) has the time
-of a step at each value. For `linears` and `all`, gmlx converts the
-weights of those layers as the DiT loads, and the memory check counts
-them, so a size that fits at `off` can be refused at `linears`. Set
-`int8` in the entry's [`defaults`](config.md#image_modelsdefaults) to run
-every image of the entry at one value. A server request's `int8` changes
-the attention alone, since the linear layers are set when the DiT loads,
-and in ComfyUI the `int8` input of `gmlx Model Loader` does the same, as
-[The model loader's int8](comfyui-reference.md#the-model-loaders-int8)
-says.
-
-### LoRA files
-
-A MiniMax-H3-Image LoRA can name MiniMax's modules, such as
-`blocks.0.attn.qkv_proj`, the names ComfyUI reads, or diffusers' modules,
-such as `transformer_blocks.0.attn.to_q`, bare or under `transformer.`,
-as pDMD-2steps does. gmlx applies both, and so do the gmlx nodes in
-ComfyUI. A LoRA in DiffSynth's form, one that sets a
-module's config and one that grows the output head into a bank of heads
-are refused with the reason. [Use a LoRA](#use-a-lora) has the commands.
-
-### In ComfyUI
-
-The gmlx nodes run MiniMax-H3-Image in ComfyUI 0.45 or newer, with
-workflows for 2048x2048, 4096x4096, an edit of two pictures and
-pDMD-2steps, as [The example workflows](comfyui.md#the-example-workflows)
-lists.
 
 ## Call it from an app
 
@@ -323,7 +201,7 @@ gmlx image generate minimax-h3-image \
     --output cabin.png
 ```
 
-```
+```text
 [image] adapter schedule of pDMD-2steps (gmlx's table of known adapters, linoyts/MiniMax-H3-Image-pDMD-2steps): sigmas 1, 0.923077, 0, heads in order, default size 1024x1024
 ```
 
@@ -529,6 +407,130 @@ for; the aspect ratio in the reply is not used.
 
 [ComfyUI](comfyui.md) builds image workflows from nodes in a browser. The
 gmlx node pack runs these image models in it, on the gmlx server.
+
+## MiniMax-H3-Image
+
+MiniMax-H3-Image makes large, detailed images in 6 steps, 2048x2048 when
+you ask for no size, and edits up to 16 pictures. It needs a Mac with
+32 GB or more. Its license grants nothing in the United States, the
+European Union, the United Kingdom or South Korea without a separate
+license from MiniMax, as [Licenses](#licenses) says. Download it and make
+an image:
+
+```sh
+gmlx pull minimax-h3-image
+gmlx image generate minimax-h3-image --seed 3 --output cabin.png \
+    --prompt "a log cabin in a snowy pine forest at dusk, warm light in its windows, smoke rising from the chimney, photograph"
+```
+
+`pull` downloads the DiT, the Qwen3-VL-32B-Instruct text encoder with its
+vision tower, the VAE, and MiniMax's prompts for its
+[prompt expander](#prompt-expander). The model runs the 6 steps it was
+distilled to, at guidance 1, and refuses another guidance, or another
+step count without `--sigmas`. A LoRA such as pDMD-2steps brings steps of
+its own, as [Adapter schedules](#adapter-schedules) describes.
+
+### Larger images
+
+`--size` sets a larger image, up to 20 megapixels, such as 4096x4096:
+
+```sh
+gmlx image generate minimax-h3-image --size 4096x4096 --seed 1 --output cabin-4096.png \
+    --prompt "a log cabin in a snowy pine forest at dusk, warm light in its windows, smoke rising from the chimney, photograph"
+```
+
+A size has from 655,360 to 20,000,000 pixels, each side a multiple of 32
+and at most 7712, at a shape from 1:3 to 3:1, and another size exits 2.
+On a 32 GB Mac the DiT that `pull` takes makes 4096x4096 images.
+`image generate` and the server refuse a size that does not fit this
+Mac's memory, with the memory it needs.
+
+### Edit pictures
+
+`--ref` gives the model up to 16 pictures. The first is the picture to
+edit, and the prompt names them as Picture 1, Picture 2 and so on:
+
+```sh
+gmlx image generate minimax-h3-image --ref sofa.png --ref cat.png --seed 1 --output edit.png \
+    --prompt "Put the cat from Picture 2 on the sofa in Picture 1"
+```
+
+Without `--size` the output has the size of Picture 1, its short side
+scaled into 1024 to 2048 pixels. The text encoder reads the pictures
+through its vision tower, which `pull` sets as the entry's
+`encoder_mmproj`. A picture outside 1:3 to 3:1 exits 2. On the server an
+edit goes to the edits route, as
+[Edits and variations](image-api.md#edits-and-variations) describes.
+
+### Prompt expander
+
+MiniMax's prompt expander is a chat model of its own that rewrites your
+prompt as a detailed caption, and sees the pictures of an edit. Download
+its GGUF, 17.9 GB at Q5_K_M, and its vision tower from
+`mradermacher/MiniMax-H3-Image-PE-GGUF`. `pull` adds it to your
+configuration as `minimax-h3-image-pe`, with the tower as its `mmproj`:
+
+```sh
+gmlx pull hf:mradermacher/MiniMax-H3-Image-PE-GGUF/MiniMax-H3-Image-PE.Q5_K_M.gguf MiniMax-H3-Image-PE.mmproj-f16.gguf
+```
+
+Then name it as the entry's `upsampler`:
+
+```yaml
+image_models:
+  minimax-h3-image:
+    # the rest of the entry that pull wrote
+    upsampler: minimax-h3-image-pe
+```
+
+Every prompt of the entry is then rewritten, and `--no-upsample` runs one
+as typed. [The prompt expander](#minimax-h3-image-prompt-expander) under
+Prompt upsampling says how it reads an edit and how it samples.
+
+### Faster images with int8
+
+On an M5 or newer, `--int8` runs parts of the DiT in 8-bit integer math
+in place of its default float math. It is off unless you set it. The image
+changes: it is not the one `off` makes from the same seed.
+
+```sh
+gmlx image generate minimax-h3-image --int8 linears --prompt "..."
+```
+
+| `--int8` | Runs in int8 | DiT memory |
+|---|---|---|
+| `off` | nothing (the default) | the file's |
+| `attention` | the attention | the file's |
+| `linears` | the linear layers of each block | 5.9 GB more on the UD-Q4_K_XL file |
+| `all` | the attention and the linear layers | 5.9 GB more on the UD-Q4_K_XL file |
+
+[Benchmarks](benchmarks.md#minimax-h3-image-pruned-6-steps) has the time
+of a step at each value. For `linears` and `all`, gmlx converts the
+weights of those layers as the DiT loads, and the memory check counts
+them, so a size that fits at `off` can be refused at `linears`. Set
+`int8` in the entry's [`defaults`](config.md#image_modelsdefaults) to run
+every image of the entry at one value. A server request's `int8` changes
+the attention alone, since the linear layers are set when the DiT loads,
+and in ComfyUI the `int8` input of `gmlx Model Loader` does the same, as
+[The model loader's int8](comfyui-reference.md#the-model-loaders-int8)
+says.
+
+### LoRA files
+
+A MiniMax-H3-Image LoRA can name MiniMax's modules, such as
+`blocks.0.attn.qkv_proj`, the names ComfyUI reads, or diffusers' modules,
+such as `transformer_blocks.0.attn.to_q`, bare or under `transformer.`,
+as pDMD-2steps does. gmlx applies both, and so do the gmlx nodes in
+ComfyUI. A LoRA in DiffSynth's form, one that sets a
+module's config and one that grows the output head into a bank of heads
+are refused with the reason. [Use a LoRA](#use-a-lora) has the commands.
+
+### In ComfyUI
+
+The gmlx nodes run MiniMax-H3-Image in ComfyUI 0.45 or newer, with
+workflows for 2048x2048, 4096x4096, an edit of two pictures and
+pDMD-2steps, as [The example workflows](comfyui.md#the-example-workflows)
+lists.
 
 ## Models and quants
 

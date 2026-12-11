@@ -825,7 +825,7 @@ def test_a_failed_shipped_build_names_the_next_step(fake_container, no_other_bui
                      f"the failing step. {next_step}")
     assert link == f"See {images.BUILD_FAILED_URL}"
     anchor = images.BUILD_FAILED_URL.rsplit("#", 1)[1]
-    headings = (Path(__file__).parents[2] / "docs" / "troubleshooting.md").read_text()
+    headings = (Path(__file__).parents[2] / "docs" / "container-troubleshooting.md").read_text()
     assert f"### {anchor.replace('-', ' ').capitalize()}\n" in headings
     assert "Unable to locate package" in capsys.readouterr().err
 

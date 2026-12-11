@@ -4,6 +4,10 @@ gmlx runs the same GGUF files as llama.cpp, LM Studio and Ollama, so a model
 needs no conversion. Most of those tools' commands, flags and settings have
 a gmlx equivalent, and an LM Studio library runs without a new download.
 
+- [llama.cpp](#llamacpp)
+- [Ollama](#ollama)
+- [LM Studio](#lm-studio)
+
 ## llama.cpp
 
 `gmlx chat model.gguf` is the equivalent of `llama-cli -m model.gguf`, and

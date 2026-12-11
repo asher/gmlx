@@ -454,16 +454,18 @@ def test_an_arena_swap_maps_each_slot_to_its_owner_expert():
 QE, QK = 64, 6
 
 
-def _qwen4exp_block(quant_shared, seed=0):
-    """A qwen4exp block: fp32 router, q8_0 expert stacks, and a bf16 shared
-    expert (router-only) or a q8_0 one (fold)."""
+def _qwen4exp_block(shared_mode, seed=0):
+    """A qwen4exp block: fp32 router, q8_0 expert stacks, and either a
+    narrower bf16 shared expert (router_only), a q8_0 one (fold), or a
+    width-matched bf16 one (bf16_fold)."""
     from gmlx.models.qwen4_exp.model import SparseMoeBlock
 
     mx.random.seed(seed)
     rng = np.random.default_rng(seed)
+    se_inter = INTER // 2 if shared_mode == "router_only" else INTER
     block = SparseMoeBlock(SimpleNamespace(
         hidden_size=D, moe_intermediate_size=INTER,
-        shared_expert_intermediate_size=INTER, norm_topk_prob=True,
+        shared_expert_intermediate_size=se_inter, norm_topk_prob=True,
         num_experts=QE, num_experts_per_tok=QK))
     from mlx_kquant.nn import KQuantSwitchLinear
 
@@ -471,7 +473,7 @@ def _qwen4exp_block(quant_shared, seed=0):
                          ("down_proj", (D, INTER))):
         setattr(block.switch_mlp, name, _quantized(
             KQuantSwitchLinear(QE, o, i, False, "q8_0"), (QE, o, i), rng))
-    if quant_shared:
+    if shared_mode == "fold":
         _quantize_mlp(block.shared_expert, rng)
     else:
         block.shared_expert.set_dtype(mx.bfloat16)
@@ -481,15 +483,19 @@ def _qwen4exp_block(quant_shared, seed=0):
     modules.install_fused_moe_glu(shell)
     if type(shell.mlp).__name__ != "_FusedKQuantMoeBlock":
         pytest.skip("the fused MoE block is not installable in this build")
-    assert getattr(shell.mlp, "_kq_shexp_fold", True) is quant_shared
+    want_fold = shared_mode != "router_only"
+    if shared_mode == "bf16_fold" and not getattr(shell.mlp, "_kq_shexp_fold", True):
+        pytest.skip("bf16 shared-expert fold needs a newer mlx-kquant build")
+    assert getattr(shell.mlp, "_kq_shexp_fold", True) is want_fold
     mx.eval(shell.parameters())
     return shell
 
 
-@pytest.mark.parametrize("quant_shared", [False, True], ids=["router_only", "fold"])
+@pytest.mark.parametrize("shared_mode", ["router_only", "fold", "bf16_fold"])
 def test_qwen4exp_expert_adapter_matches_the_stock_forward(
-        quant_shared, kq_calls, monkeypatch):
-    shell = _qwen4exp_block(quant_shared)
+        shared_mode, kq_calls, monkeypatch):
+    shell = _qwen4exp_block(shared_mode)
+    want_fold = shared_mode != "router_only"
     mx.random.seed(4)
     x = mx.random.normal((1, 2, D)) * 0.5
     on = _rows(1, u1=(1.0,), u0=(0.0,))
@@ -497,7 +503,7 @@ def test_qwen4exp_expert_adapter_matches_the_stock_forward(
     _install(shell, EXPERT_PATHS)
     _reset(kq_calls)
     off = _run(on, [0], lambda: shell.mlp(x))
-    assert len(kq_calls["fold"]) == (1 if quant_shared else 0)
+    assert len(kq_calls["fold"]) == (1 if want_fold else 0)
     assert mx.array_equal(off, pre)
     y = _run(on, [1], lambda: shell.mlp(x))
     ref = _run(on, [1], lambda: _stock(shell, x, monkeypatch))

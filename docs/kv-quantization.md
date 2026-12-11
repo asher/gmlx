@@ -1,9 +1,10 @@
 # KV cache quantization
 
-Quantizing the KV cache stores a request's context in fewer bits, so a
-long context uses less memory. gmlx offers two schemes, affine and kvarn,
-and picks one for each model unless you name it. Both cost a little
-quality, and on some models a little speed.
+Quantizing the [KV cache](glossary.md#kv-cache) stores a request's context
+in fewer bits, so a long context uses less memory. gmlx offers two schemes,
+affine (selected as `uniform` in flags, config and API fields) and
+[kvarn](glossary.md#kvarn), and picks one for each model unless you name
+it. Both cost a little quality, and on some models a little speed.
 
 ```sh
 gmlx run model.gguf --kv-bits 8                           # gmlx picks the scheme for this model
@@ -62,14 +63,14 @@ cache of `run` and `chat` in fp16.
 
 ## Options
 
-| Name | Default | Meaning |
-|------|---------|---------|
-| `--kv-bits N` | off, or 6 under kvarn | Width. Affine takes 2, 3, 4, 6 or 8. kvarn takes 2, 3, 4, 5, 6 or 8. |
-| `--kv-quant-scheme` | `auto` | `auto` picks for the model. `uniform` is affine. `kvarn` normalizes the values before rounding them. |
-| `--kv-group-size` | `64` | Affine group size, 32, 64 or 128. Each group stores an fp16 scale and offset. |
-| `--quantized-kv-start N` | `0` | Affine only. Keeps the cache fp16 until it holds N tokens. |
-| `--kv-tail-tokens N` | `1024` | kvarn only. The newest N tokens stay fp16. A multiple of 128, or 0. |
-| [`GMLX_KVARN_BITS`](env-vars.md#runtime) | none | kvarn only. Separate widths for keys and values, such as `k6v5`. |
+| Flag / variable | Config key | Default | Meaning |
+|-----------------|------------|---------|---------|
+| `--kv-bits N` | [`load.kv_bits`](config.md#loadkv_bits) | off, or 6 under kvarn | Width. Affine takes 2, 3, 4, 6 or 8. kvarn takes 2, 3, 4, 5, 6 or 8. |
+| `--kv-quant-scheme` | [`load.kv_quant_scheme`](config.md#loadkv_quant_scheme) | `auto` | `auto` picks for the model. `uniform` is affine. `kvarn` normalizes the values before rounding them. |
+| `--kv-group-size` | [`load.kv_group_size`](config.md#loadkv_group_size) | `64` | Affine group size, 32, 64 or 128. Each group stores an fp16 scale and offset. |
+| `--quantized-kv-start N` | [`load.quantized_kv_start`](config.md#loadquantized_kv_start) | `0` | Affine only. Keeps the cache fp16 until it holds N tokens. |
+| `--kv-tail-tokens N` | [`load.kv_tail_tokens`](config.md#loadkv_tail_tokens) | `1024` | kvarn only. The newest N tokens stay fp16. A multiple of 128, or 0. |
+| [`GMLX_KVARN_BITS`](env-vars.md#runtime) | none | none | kvarn only. Separate widths for keys and values, such as `k6v5`. |
 
 Under kvarn, the first 128 tokens and the tail that `--kv-tail-tokens` sets
 stay fp16. At 6 bits, the rest takes about 40% of the memory of fp16.

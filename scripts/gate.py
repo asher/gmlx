@@ -335,6 +335,19 @@ def run_tier(tier: str, workers: int, log: Path) -> tuple[int, float]:
     return code, time.monotonic() - start
 
 
+def _run_static(log: Path) -> tuple[int, float]:
+    """Run scripts/check_static.py before the GPU tiers."""
+    cmd = [sys.executable, str(ROOT / "scripts" / "check_static.py")]
+    start = time.monotonic()
+    with open(log, "w") as f:
+        f.write("+ " + " ".join(cmd) + "\n")
+        f.flush()
+        code = subprocess.run(cmd, cwd=ROOT, stdout=f, stderr=subprocess.STDOUT).returncode
+    with open(log, "a") as f:
+        f.write(f"exit {code}\n")
+    return code, time.monotonic() - start
+
+
 def run(a) -> int:
     if git("status", "--porcelain"):
         raise SystemExit("the tree has uncommitted changes; commit or stash them first")
@@ -342,6 +355,15 @@ def run(a) -> int:
     tree = git("rev-parse", "HEAD^{tree}")
     logs = _state_dir() / "logs"
     logs.mkdir(parents=True, exist_ok=True)
+    if getattr(a, "static", True):
+        slog = logs / f"{tree[:12]}-static.log"
+        print(f"static: log {slog}", flush=True)
+        scode, stook = _run_static(slog)
+        print(f"static: exit {scode} in {stook:.1f}s", flush=True)
+        if scode != 0:
+            print(slog.read_text(errors="replace"), flush=True)
+            print("static checks failed; fix them before running the GPU gate.", flush=True)
+            return 1
     tiers = _tiers(_changed_since_main(), full=a.full, stress=a.stress)
     print(f"gating {head[:10]} (tree {tree[:10]}): {', '.join(tiers)}", flush=True)
     done, total, passed = [], 0.0, True
@@ -428,6 +450,8 @@ def main(argv: list[str] | None = None) -> int:
                    help="every test on the GPU with coverage, then on the CPU, and the scope check")
     r.add_argument("--stress", action=argparse.BooleanOptionalAction, default=None,
                    help="force the stress tier on or off (default: when concurrency paths change)")
+    r.add_argument("--static", action=argparse.BooleanOptionalAction, default=True,
+                   help="run scripts/check_static.py before the GPU tests (default on)")
     s = sub.add_parser("status")
     s.add_argument("sha", nargs="?", default="HEAD")
     s.add_argument("--offline", action="store_true", help="skip the fetch from origin")

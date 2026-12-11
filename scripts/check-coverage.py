@@ -91,6 +91,8 @@ def build_rows():
 
 def render_md(rows) -> str:
     loadable = sum(1 for r in rows if r["status"] == "loadable")
+    all_loadable = loadable == len(rows)
+
     def para(text: str) -> str:
         return textwrap.fill(text, width=79, break_long_words=False,
                              break_on_hyphens=False)
@@ -99,38 +101,55 @@ def render_md(rows) -> str:
         "# Supported architectures",
         "",
         para(f"gmlx maps {len(rows)} GGUF architectures to model types, and "
-             f"{loadable} of them load end-to-end with no `hf_source`. "
-             "`scripts/check-coverage.py` generates this page from the "
-             "architecture table and the mlx-lm that gmlx carries, so do not "
-             "edit it by hand."),
+             f"{'all ' if all_loadable else ''}{loadable} of them load "
+             "end-to-end with no `hf_source`. `scripts/check-coverage.py` "
+             "generates this page from the architecture table and the mlx-lm "
+             "that gmlx carries, so do not edit it by hand."),
         "",
         para("A GGUF loads when gmlx maps its `general.architecture` to a model "
              "type, the backend has a model class for that type, and a config "
              "synthesizer exists for the architecture. The backend is the "
              "mlx-lm that gmlx carries for most architectures, the mlx-vlm it "
-             "carries for a few, and gmlx itself for the encoder embedders. "
-             "Without a synthesizer, pass `hf_source` to supply a config.json. "
-             "The status column says which case applies:"),
+             "carries for a few, and gmlx itself for the encoder embedders."),
         "",
-        "| Status | Meaning |",
-        "|--------|---------|",
-        "| loadable | The model class and the synthesizer are both present. |",
-        "| needs synth (hf_source) | The model class is present and no synthesizer exists, so pass `hf_source`. |",
-        "| needs mlx-lm (or another backend) | The backend has no model class for the architecture. |",
-        "| disabled (no known-good GGUF) | The code is complete, but each available GGUF is broken at conversion, so the loader refuses the architecture. |",
-        "",
-        para("The caveat column names the limit a user is most likely to hit, "
-             "and an empty cell means none is known. Each mapped GGUF "
-             "architecture has one row, with its family, backend, status and "
-             "caveat:"),
-        "",
-        "| GGUF arch | Family | Backend | Status | Caveat |",
-        "|-----------|--------|---------|--------|--------|",
     ]
-    for r in rows:
-        lines.append(
-            f"| `{r['arch']}` | {r['family']} | {r['backend']} | {r['status']} | "
-            f"{r['caveat']} |")
+    if not all_loadable:
+        lines += [
+            para("Without a synthesizer, pass `hf_source` to supply a "
+                 "config.json. The status column says which case applies:"),
+            "",
+            "| Status | Meaning |",
+            "|--------|---------|",
+            "| loadable | The model class and the synthesizer are both present. |",
+            "| needs synth (hf_source) | The model class is present and no synthesizer exists, so pass `hf_source`. |",
+            "| needs mlx-lm (or another backend) | The backend has no model class for the architecture. |",
+            "| disabled (no known-good GGUF) | The code is complete, but each available GGUF is broken at conversion, so the loader refuses the architecture. |",
+            "",
+            para("The caveat column names the limit a user is most likely to hit, "
+                 "and an empty cell means none is known. Each mapped GGUF "
+                 "architecture has one row, with its family, backend, status and "
+                 "caveat:"),
+            "",
+            "| GGUF arch | Family | Backend | Status | Caveat |",
+            "|-----------|--------|---------|--------|--------|",
+        ]
+        for r in rows:
+            lines.append(
+                f"| `{r['arch']}` | {r['family']} | {r['backend']} | "
+                f"{r['status']} | {r['caveat']} |")
+    else:
+        lines += [
+            para("The caveat column names the limit a user is most likely to hit, "
+                 "and an empty cell means none is known. Each mapped GGUF "
+                 "architecture has one row, with its family, backend and caveat:"),
+            "",
+            "| GGUF arch | Family | Backend | Caveat |",
+            "|-----------|--------|---------|--------|",
+        ]
+        for r in rows:
+            lines.append(
+                f"| `{r['arch']}` | {r['family']} | {r['backend']} | "
+                f"{r['caveat']} |")
     lines.append("")
     return "\n".join(lines)
 

@@ -16,8 +16,13 @@ has the GPU.
 - [Removing container data](#removing-container-data)
 
 [Container access](container-access.md) covers shares, volumes and pasted
-files, and [Container sessions](container-sessions.md) covers second
-terminals, background apps and stopping sessions.
+files, [Container sessions](container-sessions.md) covers second terminals,
+background apps and stopping sessions, [Custom container images](container-images.md)
+and [Container recipes](container-recipes.md) cover extra packages and
+tool setups, and [Container security](container-security.md) covers the
+sandbox boundary. Each container VM reserves 4 GB of RAM by default
+(configurable under [`launch.container.memory`](config.md#launchcontainermemory)),
+which counts against the Mac's memory alongside the model server.
 
 ## The first launch
 
@@ -40,11 +45,11 @@ The first launch takes a few minutes:
    you type, because the container drops input that arrives before it starts.
 
 Later launches start in about a second. If a step fails, the message says
-what to do, and [Troubleshooting](troubleshooting.md#container-mode) covers
+what to do, and [Container and agent troubleshooting](container-troubleshooting.md) covers
 the common causes.
 
-The image holds the client, git, ripgrep, curl and ssh. Add the tools your
-project needs, such as `python3`, `make` or `cargo`, with
+The image holds the client, Node.js, git, ripgrep, curl and ssh. Add the
+tools your project needs, such as `python3`, `make` or `cargo`, with
 [`packages`](container-images.md#extra-packages) before you let an agent run
 your tests.
 
@@ -115,7 +120,7 @@ Most of these call into the Mac:
   that relies on locks from one side at a time.
 - Internet access while a VPN sends all Mac traffic through its tunnel. The
   client still reaches the gmlx server. See
-  [The image build cannot reach the network](troubleshooting.md#the-image-build-cannot-reach-the-network).
+  [The image build cannot reach the network](container-troubleshooting.md#the-image-build-cannot-reach-the-network).
 
 ## Browser apps
 

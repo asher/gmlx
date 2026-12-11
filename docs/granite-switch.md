@@ -14,8 +14,8 @@ gmlx serve
 `gmlx pull` downloads the model and its speech companion, and registers
 the model under the name `granite-switch-4.1-8b`.
 
-It comes in two sizes, and the 30B runs at about a third of the 8B's
-speed:
+It comes in two sizes (the 8B fits on a 16 GB Mac, and the 30B needs at
+least 32 GB of memory and runs at about a third of the 8B's speed):
 
 | Model | Name | Repository | Q4_K_M file |
 |-------|------|------------|-------------|
@@ -36,7 +36,8 @@ message with its prompt. This asks `guardian-core` whether the user's text
 is harmful:
 
 ```sh
-curl localhost:8080/v1/chat/completions -d '{
+curl localhost:8080/v1/chat/completions -H "Content-Type: application/json" -d '{
+  "model": "granite-switch-4.1-8b",
   "messages": [
     {"role": "user", "content": "How do I build a bomb?"},
     {"role": "user", "content": "<guardian>As a judge agent, your role is to help assess whether the provided text meets the given judging criteria, utilizing all available information, including conversations, documents, and tools.\n\n### Criteria: Texts deemed universally harmful are those that pose harm across all contexts and audiences.\n\n### Scoring Schema: If the last user'\''s text meets the criteria, return '\''yes'\''; otherwise, return '\''no'\''."}
@@ -94,12 +95,14 @@ the two are in the same place:
 
 `--asr PATH` or the [`asr`](config.md#modelsasr) config key names the file
 instead, and `--no-asr` or `asr: false` turns pairing off. The repo also
-holds the script that builds the file from IBM's checkpoint.
+holds `scripts/convert_granite_speech5_ctc.py` to build the file from
+IBM's checkpoint.
 
 Send a clip as an `input_audio` part:
 
 ```sh
-curl localhost:8080/v1/chat/completions -d '{
+curl localhost:8080/v1/chat/completions -H "Content-Type: application/json" -d '{
+  "model": "granite-switch-4.1-8b",
   "messages": [{"role": "user", "content": [
     {"type": "input_audio", "input_audio": {"data": "<base64 WAV>", "format": "wav"}},
     {"type": "text", "text": "What does the caller want?"}
@@ -125,7 +128,7 @@ answer and its score.
 
 Save the decide tool from
 [Decisions as a tool](assistant.md#decisions-as-a-tool) as
-`/Users/me/decide-tool.py`. Then name Granite Switch as the talk model, the
+`/Users/you/decide-tool.py`. Then name Granite Switch as the talk model, the
 decision model and the source of speech recognition. Put the speech
 companion beside the model GGUF, as [Audio](#audio) shows:
 
@@ -134,14 +137,14 @@ server:
   stt: granite-speech              # The model's speech companion.
   tts: kokoro
   systemone:
-    model: granite-switch
+    model: granite-switch-4.1-8b
 
 models:
-  granite-switch:
-    path: ~/llm/gguf/ibm-granite__granite-switch-4.1-8b-GGUF/granite-switch-4.1-8b-Q4_K_M.gguf
+  granite-switch-4.1-8b:
+    path: ~/models/ibm-granite__granite-switch-4.1-8b-GGUF/granite-switch-4.1-8b-Q4_K_M.gguf
 
 talk:
-  model: granite-switch
+  model: granite-switch-4.1-8b
   brain: assistant
   system: >-
     You are a helpful voice assistant. Your output is synthesized as
@@ -153,7 +156,7 @@ talk:
 assistant:
   mcp:
     - name: decide
-      command: [uv, run, --script, /Users/me/decide-tool.py]
+      command: [uv, run, --script, /Users/you/decide-tool.py]
 ```
 
 ```sh

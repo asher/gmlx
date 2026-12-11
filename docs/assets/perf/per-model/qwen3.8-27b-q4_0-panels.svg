@@ -1,0 +1,70 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="960" height="720" viewBox="0 0 960 720" font-family="system-ui, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif">
+<rect x="0" y="0" width="960" height="720" fill="#fcfcfb"/>
+<text x="21.0" y="40.5" font-size="21.8" fill="#0b0b0b" font-weight="600">Qwen3.8-27B Q4_0: prefill &amp; decode vs KV depth</text>
+<line x1="21.0" y1="68.9" x2="47.3" y2="68.9" stroke="#0072b2" stroke-width="2.5" stroke-dasharray="5,4"/>
+<path d="M 34.2,62.2 L 40.3,72.3 L 28.0,72.3 Z" fill="#0072b2" stroke="#fcfcfb" stroke-width="1.1" stroke-linejoin="round" stroke-linecap="round"/>
+<text x="55.4" y="75.0" font-size="20.2" fill="#52514e">gmlx native MTP head</text>
+<line x1="324.8" y1="68.9" x2="351.1" y2="68.9" stroke="#0072b2" stroke-width="2.5" stroke-dasharray="5,4"/>
+<circle cx="337.9" cy="68.9" r="4.5" fill="#0072b2" stroke="#fcfcfb" stroke-width="1.5"/>
+<text x="359.2" y="75.0" font-size="20.2" fill="#52514e">gmlx DFlash 2 drafter</text>
+<line x1="75.0" y1="305.5" x2="939.0" y2="305.5" stroke="#e1e0d9" stroke-width="1.0"/>
+<text x="67.5" y="310.8" font-size="13.5" fill="#898781" text-anchor="end" style="font-variant-numeric: tabular-nums">400</text>
+<line x1="75.0" y1="252.5" x2="939.0" y2="252.5" stroke="#e1e0d9" stroke-width="1.0"/>
+<text x="67.5" y="257.8" font-size="13.5" fill="#898781" text-anchor="end" style="font-variant-numeric: tabular-nums">500</text>
+<line x1="75.0" y1="199.6" x2="939.0" y2="199.6" stroke="#e1e0d9" stroke-width="1.0"/>
+<text x="67.5" y="204.8" font-size="13.5" fill="#898781" text-anchor="end" style="font-variant-numeric: tabular-nums">600</text>
+<line x1="75.0" y1="146.6" x2="939.0" y2="146.6" stroke="#e1e0d9" stroke-width="1.0"/>
+<text x="67.5" y="151.8" font-size="13.5" fill="#898781" text-anchor="end" style="font-variant-numeric: tabular-nums">700</text>
+<line x1="75.0" y1="343.5" x2="939.0" y2="343.5" stroke="#c3c2b7" stroke-width="1.2"/>
+<line x1="126.8" y1="343.5" x2="126.8" y2="343.5" stroke="#c3c2b7" stroke-width="1.0"/>
+<line x1="398.0" y1="343.5" x2="398.0" y2="343.5" stroke="#c3c2b7" stroke-width="1.0"/>
+<line x1="573.1" y1="343.5" x2="573.1" y2="343.5" stroke="#c3c2b7" stroke-width="1.0"/>
+<line x1="747.8" y1="343.5" x2="747.8" y2="343.5" stroke="#c3c2b7" stroke-width="1.0"/>
+<line x1="811.0" y1="343.5" x2="811.0" y2="343.5" stroke="#c3c2b7" stroke-width="1.0"/>
+<line x1="887.2" y1="343.5" x2="887.2" y2="343.5" stroke="#c3c2b7" stroke-width="1.0"/>
+<path d="M126.8,211.7 L398.0,127.0 L573.1,139.9 L747.8,227.0 L811.0,267.3 L887.2,327.4" fill="none" stroke="#0072b2" stroke-width="2.4" stroke-dasharray="6,5" stroke-linejoin="round" stroke-linecap="round"/>
+<path d="M 126.8,205.8 L 132.2,214.6 L 121.5,214.6 Z" fill="#0072b2" stroke="#fcfcfb" stroke-width="1.5" stroke-linejoin="round" stroke-linecap="round"/>
+<path d="M 398.0,121.1 L 403.3,129.9 L 392.6,129.9 Z" fill="#0072b2" stroke="#fcfcfb" stroke-width="1.5" stroke-linejoin="round" stroke-linecap="round"/>
+<path d="M 573.1,134.0 L 578.5,142.8 L 567.7,142.8 Z" fill="#0072b2" stroke="#fcfcfb" stroke-width="1.5" stroke-linejoin="round" stroke-linecap="round"/>
+<path d="M 747.8,221.2 L 753.2,229.9 L 742.4,229.9 Z" fill="#0072b2" stroke="#fcfcfb" stroke-width="1.5" stroke-linejoin="round" stroke-linecap="round"/>
+<path d="M 811.0,261.4 L 816.4,270.2 L 805.6,270.2 Z" fill="#0072b2" stroke="#fcfcfb" stroke-width="1.5" stroke-linejoin="round" stroke-linecap="round"/>
+<path d="M 887.2,321.6 L 892.5,330.4 L 881.8,330.4 Z" fill="#0072b2" stroke="#fcfcfb" stroke-width="1.5" stroke-linejoin="round" stroke-linecap="round"/>
+<text x="894.7" y="320.7" font-size="12.8" fill="#0072b2" font-weight="600" style="font-variant-numeric: tabular-nums">359</text>
+<text x="30.0" y="227.2" font-size="14.2" fill="#898781" text-anchor="middle" transform="rotate(-90.0 30.0 227.2)">prefill tok/s</text>
+<line x1="75.0" y1="592.5" x2="939.0" y2="592.5" stroke="#e1e0d9" stroke-width="1.0"/>
+<text x="67.5" y="597.8" font-size="13.5" fill="#898781" text-anchor="end" style="font-variant-numeric: tabular-nums">40</text>
+<line x1="75.0" y1="500.6" x2="939.0" y2="500.6" stroke="#e1e0d9" stroke-width="1.0"/>
+<text x="67.5" y="505.8" font-size="13.5" fill="#898781" text-anchor="end" style="font-variant-numeric: tabular-nums">60</text>
+<line x1="75.0" y1="408.6" x2="939.0" y2="408.6" stroke="#e1e0d9" stroke-width="1.0"/>
+<text x="67.5" y="413.9" font-size="13.5" fill="#898781" text-anchor="end" style="font-variant-numeric: tabular-nums">80</text>
+<line x1="75.0" y1="621.0" x2="939.0" y2="621.0" stroke="#c3c2b7" stroke-width="1.2"/>
+<line x1="126.8" y1="621.0" x2="126.8" y2="626.2" stroke="#c3c2b7" stroke-width="1.0"/>
+<text x="126.8" y="642.0" font-size="12.8" fill="#898781" text-anchor="middle" style="font-variant-numeric: tabular-nums">512</text>
+<line x1="398.0" y1="621.0" x2="398.0" y2="626.2" stroke="#c3c2b7" stroke-width="1.0"/>
+<text x="398.0" y="642.0" font-size="12.8" fill="#898781" text-anchor="middle" style="font-variant-numeric: tabular-nums">4.3k</text>
+<line x1="573.1" y1="621.0" x2="573.1" y2="626.2" stroke="#c3c2b7" stroke-width="1.0"/>
+<text x="573.1" y="642.0" font-size="12.8" fill="#898781" text-anchor="middle" style="font-variant-numeric: tabular-nums">17k</text>
+<line x1="747.8" y1="621.0" x2="747.8" y2="626.2" stroke="#c3c2b7" stroke-width="1.0"/>
+<text x="747.8" y="642.0" font-size="12.8" fill="#898781" text-anchor="middle" style="font-variant-numeric: tabular-nums">67k</text>
+<line x1="811.0" y1="621.0" x2="811.0" y2="626.2" stroke="#c3c2b7" stroke-width="1.0"/>
+<text x="811.0" y="642.0" font-size="12.8" fill="#898781" text-anchor="middle" style="font-variant-numeric: tabular-nums">110k</text>
+<line x1="887.2" y1="621.0" x2="887.2" y2="626.2" stroke="#c3c2b7" stroke-width="1.0"/>
+<text x="887.2" y="642.0" font-size="12.8" fill="#898781" text-anchor="middle" style="font-variant-numeric: tabular-nums">200k</text>
+<path d="M126.8,472.1 L398.0,455.5 L573.1,505.2 L747.8,552.1 L811.0,571.9 L887.2,605.0" fill="none" stroke="#0072b2" stroke-width="2.4" stroke-dasharray="6,5" stroke-linejoin="round" stroke-linecap="round"/>
+<path d="M 126.8,466.2 L 132.2,475.0 L 121.5,475.0 Z" fill="#0072b2" stroke="#fcfcfb" stroke-width="1.5" stroke-linejoin="round" stroke-linecap="round"/>
+<path d="M 398.0,449.7 L 403.3,458.5 L 392.6,458.5 Z" fill="#0072b2" stroke="#fcfcfb" stroke-width="1.5" stroke-linejoin="round" stroke-linecap="round"/>
+<path d="M 573.1,499.3 L 578.5,508.1 L 567.7,508.1 Z" fill="#0072b2" stroke="#fcfcfb" stroke-width="1.5" stroke-linejoin="round" stroke-linecap="round"/>
+<path d="M 747.8,546.2 L 753.2,555.0 L 742.4,555.0 Z" fill="#0072b2" stroke="#fcfcfb" stroke-width="1.5" stroke-linejoin="round" stroke-linecap="round"/>
+<path d="M 811.0,566.0 L 816.4,574.8 L 805.6,574.8 Z" fill="#0072b2" stroke="#fcfcfb" stroke-width="1.5" stroke-linejoin="round" stroke-linecap="round"/>
+<path d="M 887.2,599.1 L 892.5,607.9 L 881.8,607.9 Z" fill="#0072b2" stroke="#fcfcfb" stroke-width="1.5" stroke-linejoin="round" stroke-linecap="round"/>
+<path d="M126.8,404.5 L398.0,425.6 L573.1,446.3 L747.8,483.1 L811.0,505.7 L887.2,559.0" fill="none" stroke="#0072b2" stroke-width="2.4" stroke-dasharray="6,5" stroke-linejoin="round" stroke-linecap="round"/>
+<circle cx="126.8" cy="404.5" r="3.9" fill="#0072b2" stroke="#fcfcfb" stroke-width="2.0"/>
+<circle cx="398.0" cy="425.6" r="3.9" fill="#0072b2" stroke="#fcfcfb" stroke-width="2.0"/>
+<circle cx="573.1" cy="446.3" r="3.9" fill="#0072b2" stroke="#fcfcfb" stroke-width="2.0"/>
+<circle cx="747.8" cy="483.1" r="3.9" fill="#0072b2" stroke="#fcfcfb" stroke-width="2.0"/>
+<circle cx="811.0" cy="505.7" r="3.9" fill="#0072b2" stroke="#fcfcfb" stroke-width="2.0"/>
+<circle cx="887.2" cy="559.0" r="3.9" fill="#0072b2" stroke="#fcfcfb" stroke-width="2.0"/>
+<text x="894.7" y="552.2" font-size="12.8" fill="#0072b2" font-weight="600" style="font-variant-numeric: tabular-nums">47.3</text>
+<text x="30.0" y="504.7" font-size="14.2" fill="#898781" text-anchor="middle" transform="rotate(-90.0 30.0 504.7)">decode tok/s</text>
+<text x="507.0" y="660.0" font-size="14.2" fill="#898781" text-anchor="middle">KV depth (tokens, log scale)</text>
+</svg>

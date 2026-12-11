@@ -29,8 +29,8 @@ class _Shell(nn.Module):
 
 def _block(seed=0, cls=None, k=K):
     """A qwen4exp block (or another block class of the same shape): fp32
-    router, q8_0 expert stacks, bf16 shared expert (not quantized, so it
-    cannot be folded into the gathers)."""
+    router, q8_0 expert stacks, and a narrower bf16 shared expert whose
+    width does not match the expert stacks (so it cannot ride the gathers)."""
     import mlx_kquant as kq
     from mlx_kquant.nn import KQuantSwitchLinear
 
@@ -40,7 +40,7 @@ def _block(seed=0, cls=None, k=K):
     rng = np.random.default_rng(seed)
     block = (cls or SparseMoeBlock)(SimpleNamespace(
         hidden_size=D, moe_intermediate_size=INTER,
-        shared_expert_intermediate_size=INTER, norm_topk_prob=True,
+        shared_expert_intermediate_size=INTER // 2, norm_topk_prob=True,
         num_experts=E, num_experts_per_tok=k))
     for name, (o, i) in (("gate_proj", (INTER, D)), ("up_proj", (INTER, D)),
                          ("down_proj", (D, INTER))):
