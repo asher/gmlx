@@ -98,7 +98,7 @@ def split_env(nodes, make_node, monkeypatch):
         n = adapter.spec(adapter.trunk_of(ref)).n_layers
         bounds = list(zip(cuts, cuts[1:] + (n,)))
 
-        def spec(path, identity, start, end, kv, *, vlm=None, rope=None):
+        def spec(path, identity, start, end, kv, *, vlm=None, rope=None, tables=None):
             assert vlm is None and rope is None
 
             def load(s):
@@ -106,7 +106,8 @@ def split_env(nodes, make_node, monkeypatch):
                 adapter.prune(t, Segment(start, end, n))
                 return t, adapter
             return SegmentSpec(path=path, identity=identity, segment=Segment(start, end, n),
-                               model_type=fam, weight_bytes=1 << 20, kv_bytes=kv, loader=load)
+                               model_type=fam, weight_bytes=1 << 20, kv_bytes=kv, loader=load,
+                               tables=tables)
         monkeypatch.setattr(host_mod, "_spec", spec)
         hops, parts = [], []
         for j, (s, e) in enumerate(bounds):

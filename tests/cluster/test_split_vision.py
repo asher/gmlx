@@ -421,10 +421,11 @@ def test_a_language_model_split_at_its_boundary_runs_as_the_whole_model(
     adapter.prune(vision.owner_of(tail, kind), Segment(cut, n, n))
     carried = {"model_type": kind, "config": config}
 
-    def spec(path, identity, start, end, kv, *, vlm=None, rope=None):
+    def spec(path, identity, start, end, kv, *, vlm=None, rope=None, tables=None):
         assert vlm == carried and rope is None
         return SegmentSpec(path=path, identity=identity, segment=Segment(start, end, n),
                            model_type=kind, weight_bytes=1 << 20, kv_bytes=kv, vlm=vlm,
+                           tables=tables,
                            loader=lambda s: (vision.owner_of(tail, kind), adapter))
     monkeypatch.setattr(host_mod, "_spec", spec)
     a, b = nodes
