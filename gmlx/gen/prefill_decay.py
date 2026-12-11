@@ -131,6 +131,7 @@ class ScoreTransientProfile(NamedTuple):
     rows: int = 0  # live score rows under per-block evaluation (0 = the chunk)
     fused_min_step: int = 0  # chunks this wide or wider run fused (0 = never)
     fused_mask_bytes: int = 0  # mask bytes per score element of a fused chunk
+    fixed_bytes: int = 0  # depth-independent streaming transient cap (0 = linear)
 
 
 # model_type -> provider(model, prompt_cache) -> profile | None. A provider
@@ -285,7 +286,8 @@ def declared_transient_bytes(decl: TransientDeclaration | None, heads: int,
         if cap is None:
             cap = _body_cap_bytes()
         price = _transient_price(p, int(ctx), int(heads), int(base), cap)
-        undecayed = (p.heads * _live_rows(int(base), p.rows)
+        undecayed = (float(p.fixed_bytes) if p.fixed_bytes else
+                     p.heads * _live_rows(int(base), p.rows)
                      * (int(ctx) + int(base)) * p.bytes_per_elem
                      / p.depth_divisor)
         if hold_at_cap and undecayed > cap:
@@ -632,6 +634,8 @@ def decayed_step(base: int, depth: int, heads: int,
     one; without a profile the fit test is unchanged."""
     if not base or base <= 0:
         return base
+    if profile is not None and profile.fixed_bytes:
+        return int(base)
     min_step = max(1, env_int("GMLX_PREFILL_MIN_STEP", 256))
     if cap is None:
         cap = _body_cap_bytes()
@@ -1118,6 +1122,8 @@ def _transient_price(profile: ScoreTransientProfile | None, depth: int,
     """``cap`` is the body score cap, None for this Mac's."""
     if cap is None:
         cap = _body_cap_bytes()
+    if profile is not None and profile.fixed_bytes:
+        return float(profile.fixed_bytes)
     step = decayed_step(base, depth, heads, cap=cap, profile=profile)
     if profile is not None:
         h, bpe, div = (profile.heads, profile.bytes_per_elem,

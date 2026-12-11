@@ -23,11 +23,10 @@ adhere to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   experts (such as Qwen4-35B-A3B UD-Q8_K_XL) fold their shared experts into
   the fused MoE gathers and avoid per-batch weight rereads in verify
   projections.
-- Qwen4-35B-A3B prefills long prompts 6 to 11% faster on Apple Silicon with
-  chunk-parallel NAX GDN scans, fused prefill hyper-connection kernels,
-  vectorized GDN prep/gate kernels, and GPU router top-k.
-- Qwen4-35B-A3B decodes faster at single-stream and concurrent batches across
-  plain, native MTP and DFlash 2 modes on Apple Silicon.
+- Qwen4-35B-A3B prefills long prompts faster and in bounded score memory on
+  Apple Silicon, with faster hyper-connection, GDN and streaming QSA indexing.
+- Qwen4-35B-A3B decodes faster at single-stream and concurrent batches up to 16
+  rows across plain, native MTP and DFlash 2 modes on Apple Silicon.
 - Qwen3.5, Qwen3.6 and other hybrid models reuse an identical prompt of 32
   tokens or more from the prompt cache, where a prompt under 1024 tokens
   prefilled again.
