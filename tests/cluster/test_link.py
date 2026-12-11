@@ -3,13 +3,16 @@ refusals, the request lock, CONTINUE frames and the deadlines. The
 deadline arithmetic runs on synthetic times. CPU only."""
 from __future__ import annotations
 
+import gc
 import logging
 import mmap
+import queue
 import socket
 import sys
 import threading
 import time
 import tracemalloc
+import weakref
 
 import numpy as np
 import pytest
@@ -837,3 +840,54 @@ def test_a_slow_peer_holds_up_only_its_own_links_frees():
     finally:
         release.set()
     assert slow_conn.sent.wait(30) and slow_conn.frees == [P.make_handle(1, 5)]
+
+
+class _WatchedQueue:
+    """The flusher's queue, counting each wait for a first link."""
+
+    def __init__(self):
+        self.q = queue.SimpleQueue()
+        self.idle = threading.Semaphore(0)
+
+    def put(self, item):
+        self.q.put(item)
+
+    def get(self, timeout=None):
+        if timeout is None:
+            self.idle.release()
+            return self.q.get()
+        return self.q.get(timeout=timeout)
+
+
+def test_a_closed_link_and_its_hop_are_freed_while_the_flusher_waits(monkeypatch):
+    """Once a link's frees are sent and its hop unloaded, neither the frees
+    thread waiting on its empty queue nor the closed link keeps the link,
+    the hop or its ledger alive."""
+    from gmlx.cluster import hop as hop_mod
+    from gmlx.cluster import link as link_mod
+
+    flusher = link_mod._FreeFlusher()
+    flusher._q = watched = _WatchedQueue()
+    monkeypatch.setattr(link_mod, "_FLUSHER", flusher)
+    monkeypatch.setattr(link_mod, "FREE_FLUSH_S", 0.05)
+    conn = _FreeConn()
+    link = Link(conn, peer="beta")
+    seg = hop_mod.Hop(link, 1, 2, 4)
+    link.on_draining = seg.unload
+    assert watched.idle.acquire(timeout=30)
+    link.queue_free(P.make_handle(1, 5))
+    assert conn.sent.wait(30) and conn.frees == [P.make_handle(1, 5)]
+    assert watched.idle.acquire(timeout=30)       # waiting again, the window sent
+    for t in threading.enumerate():
+        if t.name == "gmlx-cluster-frees-beta":
+            t.join(30)
+    link.close("evicted")                         # as the follower's eviction does
+    seg.unload()
+    hop_refs = [weakref.ref(seg), weakref.ref(seg.ledger)]
+    del seg
+    gc.collect()
+    assert link.closed and [r() for r in hop_refs] == [None, None]
+    link_ref = weakref.ref(link)
+    del link
+    gc.collect()
+    assert link_ref() is None

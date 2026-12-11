@@ -194,27 +194,35 @@ class _FreeFlusher:
         self._q.put(link)
 
     def _run(self) -> None:
+        # The window's links live in the calls' frames only, so the wait on
+        # an empty queue holds no closed link alive.
         while True:
-            due = {self._q.get()}
-            end = time.monotonic() + FREE_FLUSH_S
-            while (left := end - time.monotonic()) > 0:
-                try:
-                    due.add(self._q.get(timeout=left))
-                except queue.Empty:
-                    break
-            for link in due:
-                if link._flushing or not link._frees:
-                    # Its own thread sends what is queued, this too.
-                    continue
-                link._flushing = True
-                try:
-                    threading.Thread(target=self._flush, args=(link,), daemon=True,
-                                     name=f"gmlx-cluster-frees-{link.peer}").start()
-                except Exception:  # noqa: BLE001 - the thread keeps going
-                    link._flushing = False
-                    self._q.put(link)
-                    _log.warning("cluster: queued frees to %s wait for a thread", link.peer,
-                                 exc_info=True)
+            self._dispatch(self._gather())
+
+    def _gather(self) -> set:
+        due = {self._q.get()}
+        end = time.monotonic() + FREE_FLUSH_S
+        while (left := end - time.monotonic()) > 0:
+            try:
+                due.add(self._q.get(timeout=left))
+            except queue.Empty:
+                break
+        return due
+
+    def _dispatch(self, due: set) -> None:
+        for link in due:
+            if link._flushing or not link._frees:
+                # Its own thread sends what is queued, this too.
+                continue
+            link._flushing = True
+            try:
+                threading.Thread(target=self._flush, args=(link,), daemon=True,
+                                 name=f"gmlx-cluster-frees-{link.peer}").start()
+            except Exception:  # noqa: BLE001 - the thread keeps going
+                link._flushing = False
+                self._q.put(link)
+                _log.warning("cluster: queued frees to %s wait for a thread", link.peer,
+                             exc_info=True)
 
     def _flush(self, link: "Link") -> None:
         """One link's flush, on a thread of its own. A request that took the

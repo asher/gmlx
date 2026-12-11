@@ -328,3 +328,5 @@ class Hop(SegmentRef):
                       self.start, self.end, self.peer, e)
         finally:
             self.link.bye()
+            # A closed link may outlive the split; it keeps no hop alive.
+            self.link.on_evicted = self.link.on_draining = None
