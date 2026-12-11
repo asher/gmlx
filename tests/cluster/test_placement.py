@@ -72,6 +72,81 @@ def test_one_mac_that_fits_the_whole_model_gets_a_thin_coordinator():
     assert not _plan([_me(4), _peer("gamma", 250)]).thin
 
 
+def _most_here(plan, room_gb):
+    """As many layers on this Mac as its room holds; one more would not fit."""
+    first = plan.cuts[0]
+    assert plan.placements[0].fits
+    assert (first + 1) * 3 * GB + 2 * GB + (first + 1) * 10**6 > room_gb * GB
+    return first
+
+
+def test_a_faster_coordinator_beats_the_thin_coordinator():
+    # gamma holds the whole model, and the profile times this Mac faster:
+    # the times decide, not the thin coordinator.
+    offers = [_me(100), _peer("gamma", 250)]
+    fast_here = Profile(layer_s={"alpha": 1e-3, "gamma": 2e-3}, hop_s={"gamma": 5e-4})
+    plan = _plan(offers, profile=fast_here)
+    assert plan.kind == "split" and not plan.thin and plan.nodes == ("alpha", "gamma")
+    first = _most_here(plan, 100)
+    assert first > 1
+    thin_s = 1 * 1e-3 + 59 * 2e-3 + 5e-4
+    assert plan.est_token_s == pytest.approx(first * 1e-3 + (60 - first) * 2e-3 + 5e-4)
+    assert plan.est_token_s < thin_s
+    assert not any("thin coordinator" in r for r in plan.reasons)
+
+
+def test_optimize_prefill_gives_a_faster_coordinator_its_room():
+    # Decode favors gamma and prefill favors this Mac.
+    offers = [_me(100), _peer("gamma", 250)]
+    prof = Profile(layer_s={"alpha": 2e-3, "gamma": 1e-3},
+                   prefill_s={"alpha": 1e-5, "gamma": 4e-5}, hop_s={"gamma": 5e-4})
+    prefill = _plan(offers, profile=prof, objective="prefill")
+    assert prefill.objective == "prefill" and not prefill.thin
+    assert _most_here(prefill, 100) > 1
+    decode = _plan(offers, profile=prof, objective="decode")
+    assert decode.thin and decode.cuts == (1,)
+
+
+def test_a_faster_peer_still_gets_the_thin_cut_from_the_times():
+    offers = [_me(100), _peer("gamma", 250)]
+    fast_peer = Profile(layer_s={"alpha": 2e-3, "gamma": 1e-3}, hop_s={"gamma": 5e-4})
+    plan = _plan(offers, profile=fast_peer)
+    assert plan.thin and plan.nodes == ("alpha", "gamma") and plan.cuts == (1,)
+    assert plan.est_token_s == pytest.approx(1 * 2e-3 + 59 * 1e-3 + 5e-4)
+    assert any("least estimated token time from the profile, then the most layers" in r
+               for r in plan.reasons)
+    assert "gamma fits the whole model: a thin coordinator" in plan.reasons[-1]
+
+
+def test_the_thin_coordinator_breaks_a_tie_of_the_times():
+    offers = [_me(100), _peer("gamma", 250)]
+    # One chip, no profile: nothing ranks the cuts.
+    plain = _plan(offers)
+    assert plain.thin and plain.cuts == (1,) and plain.est_token_s is None
+    assert "no profile covers these Macs: a thin coordinator" in plain.reasons
+    # A profile that times both Macs the same ties every cut.
+    same = Profile(layer_s={"alpha": 1e-3, "gamma": 1e-3}, hop_s={"gamma": 5e-4})
+    tied = _plan(offers, profile=same)
+    assert tied.thin and tied.cuts == (1,)
+    assert any("which does not tell them apart: a thin coordinator" in r
+               for r in tied.reasons)
+    # Pinned nodes keep the tie-break; pinned cuts are never thin.
+    assert _plan(offers, pins=Pins(("alpha", "gamma"), ())).thin
+    assert not _plan(offers, pins=Pins((), (1,))).thin
+
+
+def test_a_fast_pair_beats_a_slow_mac_that_holds_the_whole_model():
+    # gamma holds the model whole and is slow; beta needs this Mac's help
+    # and is as fast as it.
+    offers = [_me(100), _peer("beta", 120), _peer("gamma", 250)]
+    prof = Profile(layer_s={"alpha": 1e-3, "beta": 1e-3, "gamma": 4e-3},
+                   hop_s={"beta": 5e-4, "gamma": 5e-4})
+    plan = _plan(offers, profile=prof)
+    assert plan.kind == "split" and not plan.thin and plan.nodes == ("alpha", "beta")
+    _covers(plan, 60)
+    assert plan.est_token_s == pytest.approx(60 * 1e-3 + 5e-4)
+
+
 @pytest.mark.parametrize("coord, peer", [(100, 220), (220, 100)], ids=["128-256", "256-128"])
 def test_unequal_macs_put_the_most_layers_on_the_coordinator(coord, peer):
     costs = _costs(n=80, layer=3 * GB)          # 242 GB: neither Mac holds it whole

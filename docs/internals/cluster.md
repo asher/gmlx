@@ -1427,16 +1427,22 @@ prices a split coordinator's capacity table.
 - This Mac's room is the serve budget less the admission reserve. A peer's
   is the `offer_bytes` its STAT quotes, or, when it quotes none, the
   budget of a Mac of its RAM, marked estimated.
-- The order: no split when it fits here (`auto`); a thin coordinator when
-  one Mac fits the whole model; the fewest Macs; the least time from a
-  profile's per-node layer and hop times, or the chip estimates
-  (Profiles, below), by the objective; the most layers on this
-  Mac, then on each Mac in turn; then the node names. For each order of
-  the Macs a search over the legal cuts finds the best cuts, so the plan
-  depends only on its inputs. Times rank only when every order of that
-  many Macs that fits (every Mac that fits the whole model, for a thin
-  coordinator) has them; else each order is ranked as without a profile,
-  the plan has no estimates and its reason says the profile is not read.
+- The order: no split when it fits here (`auto`); the fewest Macs; the
+  least time from a profile's per-node layer and hop times, or the chip
+  estimates (Profiles, below), by the objective; a thin coordinator (this
+  Mac holds the embedding, the head and layers up to the first legal cut,
+  and a Mac that fits the whole model holds the rest; never with pinned
+  cuts); the most layers on this Mac, then on each Mac in turn; then the
+  node names. The thin coordinator only breaks a tie of the times, as
+  between two Macs of one chip with no profile, or when nothing times
+  them; it never overrides a time difference, `optimize` or a pin. A
+  faster peer that fits the whole model gets the thin cut from the times
+  alone (`_best_cuts`), and `Plan.thin` is set either way. For each order
+  of the Macs a search over the legal cuts finds the best cuts, so the
+  plan depends only on its inputs. Times rank only when every order of
+  that many Macs that fits has them; else each order is ranked as without
+  a profile, the plan has no estimates and its reason says the profile is
+  not read.
 - A split always has two Macs or more: this Mac first, holding layer 0,
   and at least one paired Mac. `nodes` names this Mac too, so one name is
   refused by the config, by `gmlx cluster plan --nodes` and by

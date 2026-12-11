@@ -97,11 +97,14 @@ gmlx cluster plan big --nodes studio,laptop --cuts 40
 A model that fits this Mac stays here. Otherwise the plan prefers, in
 order:
 
-1. One Mac that fits the whole model: this Mac keeps the embedding, the
-   output head and the fewest layers it may, and that Mac holds the rest.
-2. The fewest Macs.
-3. With a [profile](#tune-a-split) of the model, the least estimated
-   token time.
+1. The fewest Macs.
+2. The least estimated time, from a [profile](#tune-a-split) of the
+   model or the chips' estimates, for what `optimize` favors.
+3. When the times do not tell the cuts apart, for example two Macs of one
+   chip and no profile, one Mac that fits the whole model: this Mac keeps
+   the embedding, the output head and the fewest layers it may, and that
+   Mac holds the rest. A paired Mac faster than this one that fits the
+   whole model gets this cut from the times.
 4. The most layers on this Mac.
 
 The KV of each layer is priced at the model's context, or at `--ctx`, for
@@ -385,10 +388,10 @@ the model as it does with no Mac paired. Once a split starts to build on
 a Mac, that Mac coordinates the model. A copy of the file under another
 name or in another folder is the same model.
 
-When one paired Mac fits the whole model, this Mac keeps the fewest
-layers it can and the line says so. A request sent to that Mac instead
-loads the model there whole, with nothing sent across the cable, once
-the requests on this Mac's split finish.
+When the plan has this Mac keep the fewest layers it can and one paired
+Mac that fits the whole model hold the rest, the line says so. A request
+sent to that Mac instead loads the model there whole, with nothing sent
+across the cable, once the requests on this Mac's split finish.
 
 A model that split because memory was short, for example while another
 app held it, loads whole on this Mac once it fits here again. When the

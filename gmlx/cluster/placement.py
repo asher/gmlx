@@ -11,11 +11,8 @@ back to the coordinator in turn, so the Macs form a star.
 The preference order:
 
 1. No split when the model fits this Mac (``split: auto``).
-2. A thin coordinator when one paired Mac fits the whole model: this Mac
-   keeps the embedding, the head and the fewest layers it may, and that
-   Mac holds every other layer.
-3. The fewest Macs.
-4. The least estimated time, from a profile's per-node layer times and,
+2. The fewest Macs.
+3. The least estimated time, from a profile's per-node layer times and,
    for a Mac it does not cover, the chip estimates (``gmlx.cluster.prior``):
    by ``objective``, the time of a decode token, of a prefill chunk, or
    (``balanced``) their weighted sum, each over its time on this Mac
@@ -24,6 +21,10 @@ The preference order:
    family's carry for that hop's layers, ``ClusterSpec.hop``) at the
    link's rate. Without a profile, Macs of one chip tie here, as do Macs
    of a chip the estimates do not know.
+4. A thin coordinator when one paired Mac fits the whole model: this Mac
+   keeps the embedding, the head and the fewest layers it may, and that
+   Mac holds every other layer. Where that Mac is the faster, the times
+   reach this cut by themselves.
 5. The most layers on the coordinator, then on each Mac in turn.
 
 Ties after that break on the node names, so the same inputs always give
@@ -358,6 +359,13 @@ def _token_ns(pr: _Pricer, times, order_len: int, bounds) -> int:
                for j, (a, b) in enumerate(bounds[:order_len]))
 
 
+def _rank(pr: _Pricer, order: Sequence[Offer], cuts: Sequence[int], timed: bool = True):
+    """The rank :func:`_best_cuts` gives ``cuts`` of ``order``."""
+    t = pr.times(order) if timed else None
+    bounds = list(zip((0, *cuts), (*cuts, pr.n)))
+    return (0, _token_ns(pr, t, len(order), bounds)) if t else (1, 0)
+
+
 def _best_cuts(pr: _Pricer, order: Sequence[Offer], legal: Sequence[int], timed: bool = True):
     """The cuts of ``order`` (coordinator first) that fit, by the least
     token time when ``timed``, then the most layers early. ``(rank,
@@ -532,29 +540,14 @@ def plan_split(layer_costs: LayerCosts, spec: ClusterSpec, offers: Sequence[Offe
         reasons.append(f"cuts pinned: {', '.join(map(str, pins.cuts))}")
     reasons += _room_notes(peers)
 
-    # A thin coordinator: one Mac fits the whole model.
-    if not pins.cuts and (orders is None or len(orders[0]) == 1):
-        cands = [p for p in (orders[0] if orders else peers)
-                 if pr.place(p, 0, n, True).fits]
-        c0 = spec.cuts[0]
-        if cands and pr.fits(me, 0, c0, True):
-            # Times rank the Macs only when the profile times each of them.
-            thin_timed = all(pr.times((me, p)) is not None for p in cands)
+    # A thin coordinator: this Mac keeps the fewest layers it may and one
+    # Mac that fits the whole model holds the rest. It breaks a tie of the
+    # times, never a difference; pinned cuts are never thin.
+    c0 = spec.cuts[0]
 
-            def thin_rank(p):
-                t = pr.times((me, p)) if thin_timed else None
-                return ((0, _token_ns(pr, t, 2, [(0, c0), (c0, n)])) if t else (1, 0), p.name)
-
-            peer = min(cands, key=thin_rank)
-            reasons.append(
-                f"{peer.name} fits the whole model: a thin coordinator, this Mac keeps the "
-                f"embedding, the head and {_span((0, c0))}; {peer.name} holds the rest")
-            if profile is not None and not thin_timed and any(
-                    pr.times((me, p)) is not None for p in cands):
-                reasons.append(f"the {profile.source} does not time every Mac a split here "
-                               "could use, so it is not read: the first such Mac by name")
-            return _split_plan(pr, (me, peer), (c0,), ctx, width, True, reasons, thin=True,
-                               timed=thin_timed)
+    def thin_ok(order) -> bool:
+        return (not pins.cuts and len(order) == 1 and pr.place(order[0], 0, n, True).fits
+                and pr.fits(me, 0, c0, True))
 
     if pins.cuts:
         counts = [len(pins.cuts) + 1]
@@ -568,11 +561,17 @@ def plan_split(layer_costs: LayerCosts, spec: ClusterSpec, offers: Sequence[Offe
         pool = orders if orders is not None else itertools.permutations(peers, k - 1)
 
         def ranked(full, timed: bool):
-            if not pins.cuts:
-                return _best_cuts(pr, full, spec.cuts, timed)
-            t = pr.times(full) if timed else None
-            bounds = list(zip((0, *pins.cuts), (*pins.cuts, n)))
-            return ((0, _token_ns(pr, t, len(full), bounds)) if t else (1, 0)), tuple(pins.cuts)
+            """``(rank, thin, cuts, broke)``: ``thin`` 0 for a thin
+            coordinator whose rank ties the best cuts', else 1; ``broke``
+            when that tie replaced other cuts."""
+            if pins.cuts:
+                return _rank(pr, full, pins.cuts, timed), 1, tuple(pins.cuts), False
+            got = _best_cuts(pr, full, spec.cuts, timed)
+            if got is None:
+                return None
+            if thin_ok(full[1:]) and _rank(pr, full, (c0,), timed) == got[0]:
+                return got[0], 0, (c0,), got[1] != (c0,)
+            return got[0], 1, got[1], False
 
         found = []
         for order in pool:
@@ -597,27 +596,37 @@ def plan_split(layer_costs: LayerCosts, spec: ClusterSpec, offers: Sequence[Offe
         for order, full, got in found:
             if not all(timed):
                 got = ranked(full, False)
-            key = (got[0], tuple(-c for c in got[1]), tuple(o.name for o in order))
+            # The times first, then a thin coordinator, then the most
+            # layers early.
+            key = (got[0], got[1], tuple(-c for c in got[2]), tuple(o.name for o in order))
             if best is None or key < best[0]:
-                best = (key, full, got[1])
+                best = (key, full, got[2], got[3])
         if best is not None:
-            _key, full, cuts = best
+            _key, full, cuts, tie = best
+            thin = thin_ok(full[1:]) and tuple(cuts) == (c0,)
+            then = "a thin coordinator" if thin else "the most layers on this Mac"
             if orders is None:
                 reasons.append(f"the fewest Macs that hold it: {k}")
             if profile is not None and all(timed):
                 reasons.append(f"cuts chosen for {_chose(pr)} from the {profile.source}, "
-                               "then the most layers on this Mac")
+                               + ("which does not tell them apart: a thin coordinator"
+                                  if tie else "then the most layers on this Mac"))
                 if pr.objective != objective:
                     reasons.append(f"the {profile.source} has no prefill time for every Mac, "
                                    f"so the cuts are chosen for decode, not {objective}")
             elif profile is not None and any(timed):
                 reasons.append(f"the {profile.source} does not time every Mac a split here "
                                "could use, so it is not read: "
-                               + ("the cuts are pinned" if pins.cuts else
-                                  "the most layers on this Mac"))
+                               + ("the cuts are pinned" if pins.cuts else then))
             elif not pins.cuts:
-                reasons.append("no profile covers these Macs: the most layers on this Mac")
-            return _split_plan(pr, full, cuts, ctx, width, True, reasons, timed=all(timed))
+                reasons.append(f"no profile covers these Macs: {then}")
+            if thin:
+                peer = full[1].name
+                reasons.append(f"{peer} fits the whole model: a thin coordinator, this Mac "
+                               f"keeps the embedding, the head and {_span((0, c0))}; "
+                               f"{peer} holds the rest")
+            return _split_plan(pr, full, cuts, ctx, width, True, reasons, thin=thin,
+                               timed=all(timed))
     rooms = ", ".join(f"{o.name} {_gb(o.room_bytes)}" for o in (me, *peers))
     return local(whole.fits, *reasons, f"no split over the paired Macs holds it {at} "
                  f"(rooms: {rooms}; the model needs {_gb(whole.need_bytes)})")
