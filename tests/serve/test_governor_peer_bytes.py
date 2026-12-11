@@ -1105,6 +1105,26 @@ def test_a_take_that_counts_as_used_again_is_no_loss_of_a_later_shed(rig):
         assert st.band != gov.RED and failed == []
 
 
+def test_a_take_that_hangs_past_the_drain_limit_is_no_recovery(rig):
+    """Orange takes the only idle peer segment, 1 GB of zero-copy layers,
+    and its teardown hangs past the drain limit before the next tick: its
+    bytes count as used again, in the headroom and in the shed's measure.
+    The shed recovered nothing, goes red and fails the largest row."""
+    seg = _peer_segment(rig, "/peer0.gguf", 1)
+    gov._REG["dry"] = (lambda: 0, lambda f: 0)
+    g, _, failed = _governed(rig, [seg], head_gb=26)
+    st = gov._state(g)
+    with _teardowns_held(rig.pool):
+        gov._governor_tick(g)
+        assert st.band == gov.ORANGE and not rig.pool._in_pool(seg)
+        for t in rig.pool._takes:
+            t.at -= 1e6
+        assert cm.peer_pending_bytes() == 0
+        gov._governor_tick(g)
+        assert gov._STATS["last_recovered_bytes"] == 0
+        assert st.band == gov.RED and failed == [0]
+
+
 @pytest.mark.parametrize("zero_copy", [True, False], ids=["zero-copy", "copies"])
 def test_a_teardown_never_counts_a_segments_bytes_twice(rig, zero_copy):
     """A shed segment's take counts its copies and caches only until its
