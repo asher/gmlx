@@ -78,9 +78,10 @@ and red reclaim decode speed before they fail a row. A drafter's
 prefix layer (SpecPrefixCache, whole-prompt snapshots and hiddens)
 registers when it comes up (register_spec_prefix) and evicts least
 recently used first. Peer bytes are not registered: every shed takes
-them first, up to its need (fraction x the registered bytes), and the
-registered caches shed only what is left of it; a full-fraction shed
-takes all of both. Registered
+them first, up to its need (the floor dip's byte deficit, else its
+fraction of the registered and peer bytes), and the registered caches
+shed only what is left of it; a full-fraction shed takes all of both.
+With no peer bytes each cache sheds the fraction as given. Registered
 bytes are sampled on a slow cadence (every 16 ticks and at band
 transitions), and so is the kernel's unwired count while it sits above
 twice the floor with no prompt step near; the per-tick trajectory rides
@@ -1259,44 +1260,41 @@ def _registered_bytes() -> float:
     return total
 
 
-def _floor_evict_fraction(recl: float, floor: float) -> float:
-    """Share of the registered caches a first sub-floor sample reclaims:
-    the deficit plus half a floor of margin, over what is registered. A
-    decode arena is tens of GB; taking all of it for a 50 MB dip costs
-    every later token."""
-    have = _registered_bytes()
+def _floor_deficit(recl: float, floor: float) -> float:
+    """Bytes a first sub-floor sample reclaims: the deficit plus half a
+    floor of margin. A decode arena is tens of GB; taking all of it for a
+    50 MB dip costs every later token."""
+    return (floor - recl) + 0.5 * floor
+
+
+def _bytes_fraction(want: float, have: float) -> float:
+    """Share of ``have`` registered bytes that frees ``want``: all of it
+    with nothing registered."""
     if have <= 0:
         return 1.0
-    want = (floor - recl) + 0.5 * floor
     return min(1.0, max(0.0, want / have))
 
 
-def _evict_peer_first(fraction: float) -> tuple:
-    """Peer bytes a shed of ``fraction`` takes first, and the fraction
-    the registered caches then shed: the need is ``fraction`` of the
-    registered bytes, the peer bytes go up to it and the caches shed the
-    remainder. A full fraction takes all of both. A segment in teardown
+def _evict_peer_first(want: float, local: float) -> tuple:
+    """Take up to ``want`` bytes of peer bytes, then the fraction of the
+    ``local`` registered bytes that sheds the rest. A segment in teardown
     counts as freed."""
-    if fraction >= 1.0:
-        freed, pending = cluster_memory.evict_peer_bytes(
-            cluster_memory.peer_reclaimable_bytes())
-        return float(freed + pending), fraction
-    local = _registered_bytes()
-    need = fraction * local
-    if need <= 0:
-        return 0.0, fraction
-    freed, pending = cluster_memory.evict_peer_bytes(math.ceil(need))
+    freed, pending = cluster_memory.evict_peer_bytes(math.ceil(want))
     took = float(freed + pending)
-    if not took:
-        return 0.0, fraction
-    return took, max(0.0, need - took) / local
+    rest = want - took
+    if rest <= 0 or local <= 0:
+        return took, 0.0
+    return took, min(1.0, rest / local)
 
 
-def _evict_registered(fraction: float) -> float:
-    """Evict ``fraction`` of each registered cache, after asking for the
-    drop of the tables models hold in memory. The headroom counted those
-    as room already, so the caches give what the caller needs, as on
-    main. Returns the bytes the caches freed."""
+def _evict_registered(fraction: float | None = None, *,
+                      want: float | None = None) -> float:
+    """Shed the registered caches, after asking for the drop of the tables
+    models hold in memory. The headroom counted those as room already, so
+    the caches give what the caller needs, as on main. The need is
+    ``want`` bytes, or ``fraction`` of the registered and peer reclaimable
+    bytes. Peer bytes go first and the caches shed the rest; a full
+    fraction takes all of both. Returns the bytes freed."""
     from gmlx.stream.table_hold import reclaim_held_tables, reclaimable_bytes
 
     # Asked without a wait: the worker's running rows go on, and the
@@ -1305,10 +1303,19 @@ def _evict_registered(fraction: float) -> float:
     if held:
         reclaim_held_tables(held, wait=False)
     freed = 0.0
-    if cluster_memory.peer_reclaimable_bytes() > 0:
-        freed, fraction = _evict_peer_first(fraction)
-        if fraction <= 0.0:
-            return freed
+    peer = cluster_memory.peer_reclaimable_bytes()
+    if peer > 0:
+        local = _registered_bytes()
+        if want is None and fraction >= 1.0:
+            got, pending = cluster_memory.evict_peer_bytes(peer)
+            freed = float(got + pending)
+        else:
+            need = want if want is not None else fraction * (local + peer)
+            freed, fraction = _evict_peer_first(need, local)
+            if fraction <= 0.0:
+                return freed
+    elif want is not None:
+        fraction = _bytes_fraction(want, _registered_bytes())
     for name in list(_REG):
         entry = _REG.get(name)
         if entry is None:
@@ -1648,9 +1655,8 @@ def _governor_tick(gen) -> None:
         collapsing = _floor_collapsing(unw, prev, floor)
         if prev is None or collapsing:
             # A collapse takes everything; a first dip takes the deficit.
-            frac = (1.0 if collapsing
-                    else _floor_evict_fraction(unw, floor))
-            freed = _evict_registered(frac)
+            freed = (_evict_registered(1.0) if collapsing
+                     else _evict_registered(want=_floor_deficit(unw, floor)))
             mx.clear_cache()
             unw2 = _kernel_unwired()
             if unw2 is not None:

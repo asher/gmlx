@@ -1375,10 +1375,14 @@ queue, however they left it, and when the generator closes, so the next
 join's first pass is a normal pass.
 
 Sheds. Every shed of the registered caches (`_evict_registered`) takes
-peer bytes first, up to its need, which is its fraction of the
-registered bytes. The registered caches then shed only the remainder. A
-segment in teardown counts as freed, and the tick does not wait for it.
-A full fraction takes all of both.
+peer bytes first, up to its need. A first dip under the kernel floor
+needs its deficit in bytes. The other sheds need their fraction of the
+registered bytes and the peer reclaimable bytes together, so a Mac with
+no caches of its own still frees peer bytes. The registered caches then
+shed only the remainder, as a share of their own bytes. A segment in
+teardown counts as freed, and the tick does not wait for it. A full
+fraction takes all of both. With no peer bytes, each shed frees what it
+frees with no cluster.
 
 `tests/serve/test_governor_peer_bytes.py` covers both paths on a pool
 with real segments and a stand-in snapshot store, and that with no

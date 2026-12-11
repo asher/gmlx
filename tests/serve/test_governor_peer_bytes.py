@@ -511,28 +511,81 @@ def test_a_landing_that_fits_clears_the_retry_stamp_of_the_wait(rig):
 
 
 def test_a_shed_takes_peer_bytes_first_and_the_caches_only_the_rest(rig):
-    """Half of 8 GB of registered caches is a need of 4 GB. The 1 GB
-    snapshot and a 2 GB segment give 3 GB, the segment counted as freed
-    while it tears down, and the caches shed the last 1 GB of it."""
+    """Half of 8 GB of registered caches and 3 GB of peer bytes is a need
+    of 5.5 GB. The 1 GB snapshot and a 2 GB segment give 3 GB, the segment
+    counted as freed while it tears down, and the caches shed the last
+    2.5 GB of it."""
     store, segs = _peers(rig, snaps=(1,), segs=(2,))
     reg = _Registered(8)
     rig.mp.setattr(gov, "_REG", {"local": (reg.nbytes, reg.evict)})
     with _teardowns_held(rig.pool):
-        assert gov._evict_registered(0.5) == 4 * GB
+        assert gov._evict_registered(0.5) == 5.5 * GB
         assert cm.peer_pending_bytes() == 2 * GB
-    assert reg.asked == [0.125]
+    assert reg.asked == [2.5 / 8]
     assert store.held == [] and not rig.pool._in_pool(segs[0])
 
 
 def test_peer_bytes_that_cover_the_need_spare_the_caches(rig):
-    """A quarter of 8 GB is 2 GB: the snapshot and the least recently used
-    segment cover it, and the caches and the other segment stay."""
-    store, segs = _peers(rig, snaps=(1,), segs=(2, 2))
+    """A quarter of 8 GB of caches and 4 GB of peer bytes is 3 GB: the
+    snapshot and the least recently used segment cover it, and the caches
+    and the other segment stay."""
+    store, segs = _peers(rig, snaps=(1,), segs=(2, 1))
     reg = _Registered(8)
     rig.mp.setattr(gov, "_REG", {"local": (reg.nbytes, reg.evict)})
     assert gov._evict_registered(0.25) == 3 * GB
     assert reg.asked == [] and store.held == []
     assert [rig.pool._in_pool(e) for e in segs] == [False, True]
+
+
+def test_a_shed_with_no_local_caches_frees_peer_bytes(rig):
+    """With no registered cache, an orange shed of half still frees half of
+    the peer bytes: the least recently used of two idle 4 GB segments."""
+    _, segs = _peers(rig, segs=(4, 4))
+    with _teardowns_held(rig.pool):
+        assert gov._evict_registered(0.5) == 4 * GB
+    assert [rig.pool._in_pool(e) for e in segs] == [False, True]
+
+
+def test_a_byte_deficit_that_peer_bytes_cover_spares_the_caches(rig):
+    """A first dip under the kernel floor needs its deficit and half a
+    floor. Its bytes are more than the 1 GB of registered caches, so as a
+    share of them alone it would take every cache and every peer byte.
+    By bytes, the 3 GB snapshot covers it and the rest stays."""
+    store, segs = _peers(rig, snaps=(3,), segs=(4,))
+    reg = _Registered(1)
+    rig.mp.setattr(gov, "_REG", {"local": (reg.nbytes, reg.evict)})
+    want = gov._floor_deficit(3.5 * GB, 4 * GB)
+    assert 1 * GB < want <= 3 * GB
+    assert gov._evict_registered(want=want) == 3 * GB
+    assert reg.asked == [] and store.held == []
+    assert rig.pool._in_pool(segs[0])
+
+
+def test_a_byte_deficit_past_the_peer_bytes_sheds_the_rest_of_the_caches(rig):
+    store, segs = _peers(rig, snaps=(1,))
+    reg = _Registered(8)
+    rig.mp.setattr(gov, "_REG", {"local": (reg.nbytes, reg.evict)})
+    assert gov._evict_registered(want=3 * GB) == 3 * GB
+    assert reg.asked == [2 / 8] and store.held == []
+
+
+def test_a_first_floor_dip_frees_its_deficit_from_peer_bytes(rig):
+    """The tick's first sample under the kernel floor sheds its deficit by
+    bytes: the snapshot covers it and the registered caches stay whole."""
+    rig.mp.setattr(gov, "_ARMED_FLOOR", gov._ARMED_FLOOR)
+    rig.mp.setitem(gov._STATS, "kernel_floor", gov._STATS.get("kernel_floor"))
+    rig.mp.setenv("GMLX_GOV_KERNEL_FLOOR_GB", "4")
+    store, _ = _peers(rig, snaps=(3, 1))
+    reg = _Registered(1)
+    rig.mp.setattr(gov, "_REG", {"local": (reg.nbytes, reg.evict)})
+    unw = iter([3.5e9, 6e9])
+    rig.mp.setattr(gov, "_kernel_unwired", lambda: next(unw))
+    rig.mp.setattr(gov, "_headroom_and_ws", lambda margin: (50 * GB, 100e9))
+    g = FakeGen(rows=1)
+    st = gov._state(g)
+    gov._governor_tick(g)
+    assert st.band == gov.RED
+    assert reg.asked == [] and store.held == [1 * GB]
 
 
 def test_a_full_shed_takes_every_peer_byte_and_every_cache(rig):
@@ -582,6 +635,10 @@ def test_no_cluster_means_todays_numbers(monkeypatch, server):
         reg.held = 8.0 * GB
         assert gov._evict_registered(f) == f * 8.0 * GB
         assert reg.asked[-1] is f
+    for want, f in ((2 * GB, 0.25), (12 * GB, 1.0)):
+        reg.held = 8.0 * GB
+        assert gov._evict_registered(want=want) == f * 8.0 * GB
+        assert reg.asked[-1] == min(1.0, max(0.0, want / (8.0 * GB)))
 
     prompt = _PromptPool(4)
     monkeypatch.setattr(gov, "_headroom_and_ws", lambda margin: (
@@ -718,7 +775,7 @@ def test_the_bytes_a_shed_took_count_for_no_join(rig):
     st = gov._state(g)
     gates = _held_per_segment(rig, segs)
     try:
-        assert gov._evict_registered(0.5) == 4 * GB    # the shed takes one
+        assert gov._evict_registered(0.25) == 4 * GB   # the shed takes one
         assert cm.peer_pending_bytes() == cm.peer_pending_bytes(owner=None) == 4 * GB
         _pass(rig, g)
         assert [rig.pool._in_pool(e) for e in segs] == [False, False]

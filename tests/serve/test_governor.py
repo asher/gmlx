@@ -1462,7 +1462,8 @@ def test_governor_stats_samples_the_kernel_live(monkeypatch):
 
 def test_floor_evict_fraction_without_registrants_is_full():
     gov._REG.clear()
-    assert gov._floor_evict_fraction(3.9e9, 4e9) == 1.0
+    assert gov._bytes_fraction(gov._floor_deficit(3.9e9, 4e9),
+                               gov._registered_bytes()) == 1.0
 
 
 def test_kernel_floor_off_never_samples(rig, monkeypatch):
