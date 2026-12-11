@@ -171,6 +171,7 @@ def tails(monkeypatch):
         calls.append(None if out is None else out.shape)
         return out
 
+    monkeypatch.setattr(q4, "_kq_indexer_topk_fn", None)
     monkeypatch.setattr(ij, "score_tail", spy)
     return calls
 

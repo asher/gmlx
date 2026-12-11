@@ -746,6 +746,47 @@ _HC_EPI_SRC = r"""
     }
 """
 
+_HC_EPI_V8_SRC = r"""
+    uint gid = thread_position_in_grid.x;       // b*T*(D/8) + ...
+    constexpr uint D8 = D / 8;
+    uint bt = gid / D8;
+    uint d8 = gid % D8;
+    uint d = d8 * 8;
+    auto u_ = upo + (size_t)bt * HC * D + d;
+    auto x_ = xn + (size_t)bt * HC * D + d;
+    const float inv = 1.0f / (float)HC;
+    float4 acc0 = float4(0.0f);
+    float4 acc1 = float4(0.0f);
+    for (int s = 0; s < HC; ++s) {
+        uint4 ur = *reinterpret_cast<const device uint4*>(u_ + (size_t)s * D);
+        uint4 xr = *reinterpret_cast<const device uint4*>(x_ + (size_t)s * D);
+        vec<InT, 4> u0 = as_type<vec<InT, 4>>(ur.xy);
+        vec<InT, 4> u1 = as_type<vec<InT, 4>>(ur.zw);
+        vec<InT, 4> x0 = as_type<vec<InT, 4>>(xr.xy);
+        vec<InT, 4> x1 = as_type<vec<InT, 4>>(xr.zw);
+        for (int j = 0; j < 4; ++j) {
+            float s0 = (float)(InT)(1.0f / (1.0f + metal::precise::exp(-(float)u0[j])));
+            float s1 = (float)(InT)(1.0f / (1.0f + metal::precise::exp(-(float)u1[j])));
+            acc0[j] += (float)(InT)(s0 * (float)x0[j]);
+            acc1[j] += (float)(InT)(s1 * (float)x1[j]);
+        }
+    }
+    vec<InT, 4> m0, m1;
+    for (int j = 0; j < 4; ++j) {
+        m0[j] = (InT)(acc0[j] * inv);
+        m1[j] = (InT)(acc1[j] * inv);
+    }
+    uint4 mr = uint4(as_type<uint2>(m0), as_type<uint2>(m1));
+    *reinterpret_cast<device uint4*>(mixed + (size_t)bt * D + d) = mr;
+    if (d8 == 0) {
+        for (int c = 0; c < HC; ++c) {
+            float iv = (float)(InT)(injo[(size_t)bt * HC + c] * inv);
+            inj[(size_t)bt * HC + c] =
+                2.0f * (float)(InT)(1.0f / (1.0f + metal::precise::exp(-iv)));
+        }
+    }
+"""
+
 _HC_COMBINE_SRC = r"""
     uint gid = thread_position_in_grid.x;       // b*T*(D/4) + ...
     constexpr uint D4 = D / 4;
@@ -983,6 +1024,10 @@ def _hc_kerns():
                     input_names=["h", "out", "prev_inj", "gamma", "eps", "w"],
                     output_names=["yn", "xn", "inj_out"],
                     source=_HC_COMBINE_NORM_INJECT_SRC),
+                mx.fast.metal_kernel(
+                    name="gmlx_hc_epi_v8",
+                    input_names=["upo", "xn", "injo"],
+                    output_names=["mixed", "inj"], source=_HC_EPI_V8_SRC),
             )
         else:
             _hc_prefill_kerns = False
@@ -1010,8 +1055,13 @@ def _hc_epi_kern(up_out: mx.array, xn: mx.array, inj_out: mx.array):
             or xn.dtype not in (mx.float16, mx.bfloat16)
             or up_out.dtype != xn.dtype):
         return None
-    n = B * T * (D // 4)
-    return kerns[1](
+    if D % 8 == 0:
+        n = B * T * (D // 8)
+        kern = kerns[6]
+    else:
+        n = B * T * (D // 4)
+        kern = kerns[1]
+    return kern(
         inputs=[up_out, xn, inj_out.astype(mx.float32)],
         template=[("InT", xn.dtype), ("D", D), ("HC", hc)],
         grid=(n, 1, 1), threadgroup=(min(256, n), 1, 1),
@@ -1659,6 +1709,8 @@ class GatedDeltaNet(nn.Module):
 
 _KQ_TOPK_UNSET = object()
 _kq_topk_fn = _KQ_TOPK_UNSET
+_kq_indexer_topk_fn = _KQ_TOPK_UNSET
+_kq_batch_sparse_fns = _KQ_TOPK_UNSET
 _kq_score_fn = _KQ_TOPK_UNSET
 _kq_hc_fns = _KQ_TOPK_UNSET
 _kq_hc_mix_fn = _KQ_TOPK_UNSET
@@ -1907,8 +1959,11 @@ _kq_score_w: dict = {}
 
 def _kq_score_weights(B: int, L: int, n_heads: int, head_dim: int, dtype):
     """Head weights of the fused scorer, ``[B, L, H]`` of
-    ``1 / sqrt(head_dim)``. Kept per shape: a fill per call is one more GPU
-    dispatch in every indexer layer of every token."""
+    ``1 / sqrt(head_dim)``. Cached for decode/verify widths (L <= 8) to
+    avoid one fill dispatch per indexer layer; prefill widths allocate
+    fresh so arbitrary prompt lengths do not accumulate."""
+    if L > 8:
+        return mx.full((B, L, n_heads), 1.0 / math.sqrt(head_dim), dtype=dtype)
     key = (B, L, n_heads, head_dim, dtype)
     w = _kq_score_w.get(key)
     if w is None:
@@ -1957,6 +2012,50 @@ def _kq_topk():
                 pass
         _kq_topk_fn = fn
     return _kq_topk_fn
+
+
+def _kq_indexer_topk():
+    """kq streaming slab-wise indexer scorer and online top-k
+    (dsa_indexer_topk), or None on CPU or older kq builds.
+    ``GMLX_Q4_QSA_KQ_INDEXER_TOPK=0`` disables."""
+    if mx.default_device().type != mx.DeviceType.gpu:
+        return None
+    global _kq_indexer_topk_fn
+    if _kq_indexer_topk_fn is _KQ_TOPK_UNSET:
+        from gmlx.envflags import env_bool
+        fn = None
+        if env_bool("GMLX_Q4_QSA_KQ_INDEXER_TOPK", True):
+            try:
+                import mlx_kquant as _kq
+                fn = getattr(_kq, "dsa_indexer_topk", None)
+            except ImportError:
+                pass
+        _kq_indexer_topk_fn = fn
+    return _kq_indexer_topk_fn
+
+
+def _kq_batch_sparse():
+    """kq concurrent batched sparse QSA ops (kv_append_batch,
+    qsa_batch_sparse_select, qsa_batch_sparse_attend), or None on CPU or
+    older kq builds. ``GMLX_Q4_QSA_BATCH_SPARSE=0`` disables."""
+    if mx.default_device().type != mx.DeviceType.gpu:
+        return None
+    global _kq_batch_sparse_fns
+    if _kq_batch_sparse_fns is _KQ_TOPK_UNSET:
+        from gmlx.envflags import env_bool
+        fns = None
+        if env_bool("GMLX_Q4_QSA_BATCH_SPARSE", True):
+            try:
+                import mlx_kquant as _kq
+                app = getattr(_kq, "kv_append_batch", None)
+                sel = getattr(_kq, "qsa_batch_sparse_select", None)
+                att = getattr(_kq, "qsa_batch_sparse_attend", None)
+                if app is not None and sel is not None and att is not None:
+                    fns = (app, sel, att)
+            except ImportError:
+                pass
+        _kq_batch_sparse_fns = fns
+    return _kq_batch_sparse_fns
 
 
 def _kq_score():
@@ -3387,6 +3486,25 @@ class QSAIndexer(nn.Module):
             return sel, complete
         if btail is not None:
             blocks = mx.concatenate([blocks, btail], axis=1)
+        idx_topk = _kq_indexer_topk()
+        if (idx_topk is not None and sdt is not None and L > 8
+                and B >= 1 and r >= 1
+                and k in (512, 2048) and n_blocks >= k
+                and self.n_heads in (4, 16, 32, 64)
+                and self.head_dim == 128
+                and isinstance(offset, int) and offset >= 0
+                and not (self.training and cache is None)):
+            q = (self._fused_queries(x, offset, sdt, qp) if cos is None
+                 else None)
+            if q is None:
+                q = self._queries(x, offset, cos, sin, qp).astype(sdt)
+            w = _kq_score_weights(B, L, self.n_heads, self.head_dim, mx.float32)
+            sel = idx_topk(
+                q, blocks.astype(sdt)[:, None], w,
+                topk=k, causal=True, causal_q_offset=offset, causal_ratio=r)
+            if prof:
+                _prof_mark("a.idx_topk", self._li, sel, t0)
+            return mx.stop_gradient(sel[:, 0].view(mx.int32)), complete
         if kq_ok and not (self.training and cache is None):
             # The ops after the head matmul in one kernel, their bits.
             from .indexer_jit import score_tail
@@ -3973,6 +4091,165 @@ class Attention(nn.Module):
             q, kbs, new_kts, vbs, new_vts, bls, lens, self.scale,
             causal=(L > 1))
 
+    def _attend_rows_batch_sparse(self, x, q, k, v, ik, rows, offs):
+        """Batched sparse decode/verify over B independent QSAKVCache rows in
+        three kv_append_batch calls, one concurrent qsa_batch_sparse_select and
+        one concurrent qsa_batch_sparse_attend. Returns None when any row is
+        still dense or ineligible."""
+        B, L, _ = x.shape
+        fns = _kq_batch_sparse()
+        if (fns is None or self.training or B <= 0 or L <= 0 or L > 8
+                or len(rows) != B or len({id(r) for r in rows}) != B
+                or self._rope_scaled is not None
+                or "indexer" not in self or ik is None):
+            return None
+        from gmlx.cache import kv_append as _kva
+        if not _kva.INPLACE:
+            return None
+        append_b, select_b, attend_b = fns
+        idx = self.indexer
+        ratio = self.ratio
+        topk = idx.block_topk
+        if (self.head_dim <= 0 or self.head_dim > 256
+                or self.head_dim % 32 != 0
+                or self.num_attention_heads <= 0
+                or self.num_key_value_heads <= 0
+                or self.num_attention_heads % self.num_key_value_heads != 0
+                or ratio <= 0 or topk not in (511, 512, 2048)
+                or idx.n_heads not in (4, 16, 32, 64)
+                or idx.head_dim != 128 or idx._rope_scaled is not None):
+            return None
+        if (k.ndim != 4 or v.ndim != 4 or ik.ndim != 3
+                or k.shape != (B, self.num_key_value_heads, L, self.head_dim)
+                or v.shape != k.shape
+                or ik.shape != (B, L, idx.head_dim)):
+            return None
+        half = (mx.bfloat16, mx.float16)
+        r0 = rows[0]
+        if (type(r0) is not QSAKVCache or r0._kb is None or r0._vb is None
+                or r0._ib is None):
+            return None
+        kdt = r0._kb.dtype
+        idt0 = r0._ib.dtype
+        if kdt not in half or q.dtype not in (mx.float32, kdt):
+            return None
+        sdt = (idt0 if idt0 in half
+               else (x.dtype if x.dtype in half else None))
+        if sdt is None:
+            return None
+        # Phase 1: read-only validation over every row so a later guard never
+        # leaves earlier rows mutated.
+        need_fresh: list[bool] = []
+        caps: list[int] = []
+        for r in rows:
+            if (type(r) is not QSAKVCache or not isinstance(r.offset, int)
+                    or r.ratio != ratio
+                    or r._kb is None or r._vb is None or r._ib is None
+                    or r._kb.ndim != 4 or r._vb.ndim != 4 or r._ib.ndim != 3
+                    or r._kb.shape != r._vb.shape
+                    or r._kb.shape[0] != 1
+                    or r._kb.shape[1] != self.num_key_value_heads
+                    or r._kb.shape[3] != self.head_dim
+                    or r._ib.shape[0] != 1
+                    or r._ib.shape[2] != idx.head_dim
+                    or r._kb.dtype != kdt or r._vb.dtype != kdt
+                    or r._ib.dtype != idt0
+                    or r._tl < 0 or r._tl > r.offset
+                    or (r.offset - r._tl) > r._kb.shape[2]
+                    or (r.offset - r._tl) > r._ib.shape[1]
+                    or r.pos is not None or r._fence is not None):
+                return None
+            # Every query in the window must already be past the sparse cut.
+            if (r.offset + 1) // ratio <= topk:
+                return None
+            cap = r._tail_rows()
+            if L > cap:
+                return None
+            tail_valid = (
+                r._kt is not None and r._vt is not None and r._it is not None
+                and r._kt.ndim == 4 and r._vt.ndim == 4 and r._it.ndim == 3
+                and r._kt.shape == (1, k.shape[1], r._kt.shape[2], k.shape[3])
+                and r._vt.shape == r._kt.shape
+                and r._it.shape == (1, r._kt.shape[2], idx.head_dim)
+                and r._kt.dtype == kdt and r._vt.dtype == kdt
+                and r._it.dtype == idt0)
+            if r._tl > 0 and not tail_valid:
+                return None
+            if tail_valid and r._tl + L <= r._kt.shape[2]:
+                own = getattr(r, "_tail_own", None)
+                if (own is None or own[0] != id(r) or own[1] is not r._kt
+                        or own[2] is not r._vt or own[3] is not r._it
+                        or getattr(r, "_tail_hw", None) != r._tl):
+                    return None
+                need_fresh.append(False)
+            else:
+                # Either no tail yet or r._tl + L exceeds current tail capacity.
+                # Phase 2 folds any live tail into base and allocates fresh
+                # tail buffers so _fold()'s lazy reads never alias append_b.
+                need_fresh.append(True)
+            caps.append(cap)
+        # Phase 2: mutate only after every row passed validation.
+        kts, vts, its, tls = [], [], [], []
+        for r, fresh, cap in zip(rows, need_fresh, caps):
+            if fresh:
+                if r._tl:
+                    r._fold()
+                r._kt = mx.zeros((1, k.shape[1], cap, k.shape[3]), kdt)
+                r._vt = mx.zeros((1, v.shape[1], cap, v.shape[3]), kdt)
+                r._it = mx.zeros((1, cap, idx.head_dim), idt0)
+                r._tail_own = (id(r), r._kt, r._vt, r._it)
+                r._tail_hw = 0
+            kts.append(r._kt)
+            vts.append(r._vt)
+            its.append(r._it)
+            tls.append(r._tl)
+        if L <= 16 and q.dtype == mx.float32 and _attn_q16():
+            q = q.astype(kdt)
+        q_offs = [r.offset for r in rows]
+        k_in = k if k.dtype == kdt else k.astype(kdt)
+        v_in = v if v.dtype == kdt else v.astype(kdt)
+        idt = its[0].dtype
+        i_in = ik if ik.dtype == idt else ik.astype(idt)
+        new_kts = append_b(kts, k_in, tls)
+        new_vts = append_b(vts, v_in, tls)
+        its4 = [it.reshape(1, 1, it.shape[1], it.shape[2]) for it in its]
+        new_its4 = append_b(its4, i_in.reshape(B, 1, L, -1), tls)
+        new_its = [it4.reshape(it.shape) for it4, it in zip(new_its4, its)]
+        kbs, vbs, bls, lens = [], [], [], []
+        bbs, bts = [], []
+        empty_bt = mx.zeros((1, 0, idx.head_dim), dtype=sdt)
+        for idx_r, r in enumerate(rows):
+            tl = tls[idx_r] + L
+            r._kt = new_kts[idx_r]
+            r._vt = new_vts[idx_r]
+            r._it = new_its[idx_r]
+            r._tail_own = (id(r), r._kt, r._vt, r._it)
+            r._tail_hw = tl
+            r._tl = tl
+            r.offset += L
+            kbs.append(r._kb)
+            vbs.append(r._vb)
+            bls.append(r.offset - tl)
+            lens.append(r.offset)
+            bb, bt = r.block_segments(r.offset // ratio, idx.finish_blocks)
+            bbs.append(bb if bb.dtype == sdt else bb.astype(sdt))
+            if bt is None:
+                bts.append(empty_bt)
+            else:
+                bts.append(bt if bt.dtype == sdt else bt.astype(sdt))
+        iq = _indexer_proj_rows(idx.q_proj, x) if L == 1 else None
+        if iq is None:
+            iq = _indexer_proj(idx.q_proj, x)
+        q_idx = idx.q_norm(
+            iq.reshape(B, L, idx.n_heads, idx.head_dim)).transpose(0, 2, 1, 3)
+        q_idx = idx._rope(q_idx, offs).astype(sdt)
+        w = _kq_score_weights(B, L, idx.n_heads, idx.head_dim, sdt)
+        pages = mx.stop_gradient(
+            select_b(q_idx, bbs, bts, w, q_offs, ratio, topk))
+        return attend_b(
+            q, kbs, new_kts, vbs, new_vts, bls, lens, pages, self.scale,
+            page_rows=ratio, tail_page=True, causal=(L > 1))
+
     def _attend_rows(self, x, q, k, v, ik, cache, positions) -> mx.array:
         """A decode batch on a BatchQSAKVCache: each row's attention is the
         single-row path on that row's slice of the projections, over the
@@ -3995,6 +4272,10 @@ class Attention(nn.Module):
             k, v, ik = _rows_cache_dtypes(rows, k, v, ik)
             if not _subprof_on(x.shape[1]):
                 fast = self._attend_rows_batch_dense(x, q, k, v, ik, rows)
+                if fast is not None:
+                    return fast
+                fast = self._attend_rows_batch_sparse(
+                    x, q, k, v, ik, rows, offs)
                 if fast is not None:
                     return fast
         # One indexer query projection for every row, bit for bit the
@@ -4889,7 +5170,7 @@ _DECODE_FUSED = None
 
 
 def _decode_fused() -> bool:
-    """Whether a decode step of one token (1 <= B <= 8) runs its gated-delta
+    """Whether a decode step of one token (1 <= B <= 16) runs its gated-delta
     and attention layers as recorded kq graphs (``GMLX_Q4_DECODE_FUSED=1``),
     under the rules of _verify_fused."""
     global _DECODE_FUSED
@@ -6504,7 +6785,7 @@ class Qwen4ExpModel(nn.Module):
         # Read once a forward, so the records off cost a layer one test; a
         # weight swap inside a layer call still turns them off at once.
         decode = (_DECODE_FUSED is not False and gdn_sink is None and T == 1
-                  and 1 <= B <= 8 and _decode_fused())
+                  and 1 <= B <= 16 and _decode_fused())
         # One plain row: a layer's last combine goes to the next layer's
         # mixer as a _Pending (HyperConnection.fold), where that layer
         # takes the plain call below, has no PLE block and no tap reads
@@ -6741,10 +7022,26 @@ def _q4_base_step() -> Optional[int]:
 
 _prefill_decay = importlib.import_module("gmlx.gen.prefill_decay")
 
+_Q4_INDEXER_TOPK_BUDGET = 128 * 1024 * 1024
+
+
+def _q4_score_profile():
+    base = _q4_base_step()
+    if _kq_indexer_topk() is not None:
+        if _kq_rows_prefill():
+            return _prefill_decay.ScoreTransientProfile(
+                heads=1, bytes_per_elem=2, depth_divisor=4,
+                base_step=base, fixed_bytes=_Q4_INDEXER_TOPK_BUDGET)
+        # Non-NAX GPUs run _block_sparse_prefill, whose int32 lut scales
+        # linearly with depth (~2 * L * (depth + L) / 4 bytes during build).
+        return _prefill_decay.ScoreTransientProfile(
+            heads=1, bytes_per_elem=2, depth_divisor=4, base_step=base)
+    return _prefill_decay.ScoreTransientProfile(
+        heads=4, bytes_per_elem=4, depth_divisor=4, base_step=base)
+
+
 _prefill_score_profile = _prefill_decay.build_score_profile(
-    profile=lambda: _prefill_decay.ScoreTransientProfile(
-        heads=4, bytes_per_elem=4, depth_divisor=4,
-        base_step=_q4_base_step()),
+    profile=_q4_score_profile,
     kernels_armed=lambda: _kq_bs_prefill() is not None,
     require_cache=QSAKVCache,
 )

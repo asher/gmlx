@@ -120,7 +120,7 @@ is already running does not see a variable you export later.
 | `GMLX_Q4_VERIFY_FUSED=0` | Run a qwen4_exp verify's layers as plain calls, not recorded kq graphs that replay their Metal calls. Same bits. A LoRA or streamed experts run plain anyway. |
 | `GMLX_Q4_VERIFY_FUSED_QSA=0` | With `GMLX_Q4_VERIFY_FUSED` on, keep the attention layers of the verify on the plain call. |
 | `GMLX_Q4_VERIFY_FUSED_CAP=0` | With `GMLX_Q4_VERIFY_FUSED` on, keep per-width record arrays in the gated-delta verify (one record layout per pair of round widths). |
-| `GMLX_Q4_DECODE_FUSED=1` | Run a B=1 one-token qwen4_exp decode step's layers as recorded kq graphs, as `GMLX_Q4_VERIFY_FUSED` does. Same bits. Off by default: it slows served decode. |
+| `GMLX_Q4_DECODE_FUSED=1` | Run a 1 to 16 row one-token qwen4_exp decode step as recorded kq graphs, like `GMLX_Q4_VERIFY_FUSED`. Same bits. Off by default: it slows served decode. |
 | `GMLX_Q4_VERIFY_FUSED_MAX_RECORDS`, `GMLX_Q4_VERIFY_FUSED_MAX_MB` | Bound on the recorded verify graphs of the process (4096 handles, 256 MB of programs); the least recently used go first. |
 | `GMLX_SPEC_VERIFY_BOUND=0` | A B=1 qwen4_exp verify submitted at once goes to mlx as one graph, not encoding its records on kq command buffers of its own as they are reached. Same bits. |
 | `GMLX_Q4_VERIFY_FUSED_WHOLE=0` | A qwen4_exp verify records each attention layer and PLE block in parts, not whole. Same bits. On by default where the bound verify runs, off elsewhere. |
@@ -286,6 +286,8 @@ fusions.
 | `GMLX_Q4_QSA_ROWS_DECODE=0` | A Qwen4 or Flash-Next decode step past the sparse boundary keeps the paged decode kernel, not kq paged rows. Its low bits change. |
 | `GMLX_Q4_QSA_ROWS_PREFILL=0` | A Flash-Next prefill chunk past the sparse boundary keeps the block-sparse kernel, not kq paged rows, on a GPU with tensor-op units. |
 | `GMLX_Q4_QSA_SPLIT_ROWS=0` | A Qwen4 prefill window that crosses the sparse boundary runs one dense token mask, not causal attention then kq paged rows. Slower, low bits change. |
+| `GMLX_Q4_QSA_KQ_INDEXER_TOPK=0` | Run the Qwen4 prefill indexer through the materialized score matrix and top-k, not kq streaming `dsa_indexer_topk`. Uses more memory at long contexts. |
+| `GMLX_Q4_QSA_BATCH_SPARSE=0` | Run a concurrent sparse Qwen4 decode batch row by row, not through `qsa_batch_sparse_select` and `qsa_batch_sparse_attend`. Slower past 2,048 tokens. |
 | `GMLX_Q4_SCORE_TAIL=0` | The Qwen4 indexer's prefill block scores run relu, the head sum, the scale, the mask and the cast as ops, not one kernel. Same bits, slower prefill. |
 | `GMLX_Q4_F32_SKINNY=0` | A Qwen4 projection with a 16-bit weight reads a float32 decode row through MLX's matmul, which copies the whole weight to float32 on each call. Much slower. |
 | `GMLX_Q4_ROW1_MLX=0` | A one-row Qwen4 float32 projection runs kq `skinny_matmul`, not the kernel that keeps the bits of MLX's float32 matmul. Slower, and its low bits change. |
