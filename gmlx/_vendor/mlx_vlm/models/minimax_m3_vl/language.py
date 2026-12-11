@@ -1553,18 +1553,6 @@ class MiniMaxAttention(nn.Module):
                     queries.dtype,
                     q_positions,
                 )
-            elif sparse_q_positions is not None and L > 1:
-                # gmlx: no blocks selected (every key fits the top-k), so the
-                # layer attends densely. A batch passes its positions, the
-                # mask above took no causal part, and a short prompt batch
-                # attended to later tokens of its own prompt.
-                mask = (
-                    "causal"
-                    if mask is None
-                    else self._normalize_attention_mask(
-                        mask, B, L, keys.shape[2], causal=True
-                    )
-                )
         else:
             # gmlx: the key count comes from the cache. The dense layers
             # raised on a packed cache's tuple and on a kvarn cache's view.
