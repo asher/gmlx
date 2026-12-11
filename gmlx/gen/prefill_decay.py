@@ -1095,7 +1095,9 @@ def beside_cap_mb(top: int) -> int | None:
     decode, each with its score transient, fit that room. None when none fits,
     and the prefill takes its prefill caps; ``top`` when the headroom
     cannot be read. Read at each prefill step, from this Mac's headroom
-    alone, the score transient cap too."""
+    alone, the score transient cap too. Under GMLX_PREFILL_HEADROOM_CAP=1
+    with a noted cache limit of half the room or more, the score cap is
+    half the room, and every prefill beside a decode takes its prefill caps."""
     room = _beside_room()
     if room is None:
         return top
