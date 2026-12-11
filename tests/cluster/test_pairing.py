@@ -17,7 +17,7 @@ from gmlx.cluster import identity, pairing
 from gmlx.cluster import protocol as P
 from gmlx.cluster.errors import ClusterLinkError, ClusterRemoteError, Status
 from gmlx.cluster.link import pair_with
-from gmlx.cluster.listener import LOOPBACK
+from gmlx.cluster.listener import LOOPBACK, Listener
 from gmlx.cluster.transport import TcpTransport
 from gmlx.process_start import process_start
 
@@ -682,6 +682,54 @@ def test_the_peer_store_is_read_again_only_when_it_changes(tmp_path, monkeypatch
     assert reads.count(home.peers_path) == 3
     home.peers_path.unlink()
     assert home.peers() == []
+
+
+def _dropped_after_a_read(name):
+    """A cache another connection thread drops right after this one finds
+    it filled by an earlier call, as a stat that finds the file gone
+    does."""
+    def get(self):
+        v, fresh = self.__dict__.get(name, (None, False))
+        self.__dict__[name] = (None if v is not None and not fresh else v, False)
+        return v
+
+    def put(self, v):
+        self.__dict__[name] = (v, True)
+    return property(get, put)
+
+
+class _RacedHome(pairing.ClusterHome):
+    _peers_cache = _dropped_after_a_read("_raced_peers")
+    _pending_cache = _dropped_after_a_read("_raced_pending")
+
+
+def test_a_cache_another_thread_drops_meanwhile_still_answers(tmp_path):
+    """The listener shares one home across its connection threads: a read
+    of the peers or the pending folder that finds its cache dropped
+    between the test and the use still answers from what it read."""
+    home = _RacedHome(tmp_path)
+    home.add_peer(_rec("n1", "studio"))
+    key = pairing.pair_key("K7QD2MX9PT", home.node_id())
+    home.write_pending(key, time.time() + 600)
+    for _ in range(3):
+        assert [p.name for p in home.peers()] == ["studio"]
+        assert home.pending_keys() == [(key, None)]
+
+
+def test_a_code_set_while_the_folder_is_listed_hides_no_handed_pairing(tmp_path):
+    """The listener filters the handed pairings by the code it read under
+    its lock, so a code set while the pending folder is listed neither
+    lists the old code twice nor hides the new one."""
+    home = pairing.ClusterHome(tmp_path / "beta")
+    lst = Listener(home, name="beta", port=0, addresses=[LOOPBACK])
+    old, new = b"o" * 32, b"n" * 32
+    lst.expect_pairing(old, time.time() + 600)
+
+    def listed():
+        lst.expect_pairing(new, time.time() + 600)
+        return [(old, None), (new, None)]
+    home.pending_keys = listed
+    assert lst._pairing_keys() == [(old, None, False), (new, None, True)]
 
 
 def test_find_id_matches_a_node_id_and_never_a_name(tmp_path):

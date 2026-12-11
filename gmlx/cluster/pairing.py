@@ -286,14 +286,17 @@ class ClusterHome:
         except OSError as e:
             raise PairingError(f"cannot read {self.peers_path}: {e}") from None
         stamp = (st.st_dev, st.st_ino, st.st_mtime_ns, st.st_size)
-        if self._peers_cache is None or self._peers_cache[0] != stamp:
+        # One read of the cache: connection threads share this object, and
+        # another may drop it between a test and a use.
+        cache = self._peers_cache
+        if cache is None or cache[0] != stamp:
             try:
                 rows = self._parse_peers(self._read_json(self.peers_path, {"peers": []},
                                                          PEERS_FILE_MAX))
             except PairingError as e:
                 rows = e
-            self._peers_cache = (stamp, rows)
-        rows = self._peers_cache[1]
+            cache = self._peers_cache = (stamp, rows)
+        rows = cache[1]
         if isinstance(rows, PairingError):
             raise PairingError(str(rows))
         return [PeerRecord(**copy.deepcopy(row)) for row in rows]
@@ -518,14 +521,15 @@ class ClusterHome:
         if stamp is None:
             self._pending_cache = None
             return []
-        if self._pending_cache is None or self._pending_cache[0] != stamp:
+        cache = self._pending_cache
+        if cache is None or cache[0] != stamp:
             with self.locked():
                 docs = self._pending_docs()
                 stamp = self._pending_stamp()   # after the sweep; writers wait on the lock
-            self._pending_cache = (stamp, docs)
+            cache = self._pending_cache = (stamp, docs)
         now = time.time()
         out = []
-        for doc in self._pending_cache[1]:
+        for doc in cache[1]:
             if doc["expires"] >= now:
                 name = doc.get("name")
                 out.append((bytes.fromhex(doc["key"]), name if isinstance(name, str) else None))

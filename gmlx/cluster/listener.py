@@ -470,7 +470,7 @@ class Listener:
             handed = self.home.pending_keys()
         except (pairing.PairingError, OSError):
             handed = []
-        out += [(k, n, True) for k, n in handed if k != self._pair_key]
+        out += [(k, n, True) for k, n in handed if k != own[0]]
         return out
 
     def _send(self, conn: Conn, frame: Frame) -> None:
