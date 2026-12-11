@@ -73,13 +73,16 @@ A prefill beside another thread's decode runs on larger command buffers
 size cap. beside_cap_mb prices that transient at BESIDE_TRANSIENT_PER_CAP
 (12) times the cap, over the worst of four measured models (10.18 times on
 a MoE, 9.8 dense, 8.19 hybrid, 6.95 dense), and halves the cap, down to BESIDE_FLOOR_MB, until it fits
-half this Mac's free working set less the score transient cap. When none
-fits, the prefill takes its own prefill caps. It reads this Mac's headroom,
-never a split's floor, for the score transient cap too: the caps size the
-buffers of a thread here, and the thread of a segment on a follower prices
-its own Mac's room. Under the wired cap, where the headroom counts MLX's
-buffer cache as used, the pricing reads the cache as room: a step's
-transient goes back to it, and the next step reuses those buffers.
+half this Mac's free working set less the score transient cap, so two
+prefills beside a decode, each with its own score transient, fit the room
+together. When none fits, the prefill takes its own prefill caps. It reads
+this Mac's headroom, never a split's floor, for the score transient cap
+too: the caps size the buffers of a thread here, and the thread of a
+segment on a follower prices its own Mac's room. The room leaves out the
+held tables and the open build credit the headroom counts: nothing drops
+them before a step spends it. Under the wired cap, where the headroom
+counts MLX's buffer cache as used, the pricing reads the cache as room: a
+step's transient goes back to it, and the next step reuses those buffers.
 
 Knobs:
     GMLX_PREFILL_DECAY=0        kill switch, both terms (default on)
@@ -1087,13 +1090,19 @@ def beside_transient_bytes(mb: int) -> float:
 
 def _beside_room() -> float | None:
     """This Mac's free working set for a prefill beside a decode: its
-    headroom, with MLX's buffer cache read as room under the wired cap,
-    where the headroom counts it as used. A step's transient goes back to
-    that cache, and the next step's reuses those buffers."""
+    headroom less the held tables and the open build credit it counts,
+    which no reclaim drops before the step allocates, with MLX's buffer
+    cache read as room under the wired cap, where the headroom counts it
+    as used. A step's transient goes back to that cache, and the next
+    step's reuses those buffers."""
     from gmlx.serve.capacity import cap_applies
+    from gmlx.stream.table_hold import reclaimable_bytes
 
     room = _headroom_bytes()
-    if room is None or not cap_applies():
+    if room is None:
+        return None
+    room -= float(reclaimable_bytes()) + build_credit_bytes()
+    if not cap_applies():
         return room
     try:
         return room + float(mx.get_cache_memory())
@@ -1105,14 +1114,17 @@ def beside_cap_mb(top: int) -> int | None:
     """The buffer size cap, in MB, of a prefill beside a decode: the
     largest of ``top`` and the powers of two under it, down to
     BESIDE_FLOOR_MB, whose transient fits half this Mac's free working set
-    (``_beside_room``) less the score transient cap. None when none fits,
+    (``_beside_room``) less the score transient cap: two prefills beside a
+    decode, each with its score transient, fit that room. None when none fits,
     and the prefill takes its prefill caps; ``top`` when the headroom
     cannot be read. Read at each prefill step, from this Mac's headroom
-    alone, the score transient cap too."""
+    alone, the score transient cap too. Under GMLX_PREFILL_HEADROOM_CAP=1
+    with a noted cache limit of half the room or more, the score cap is
+    half the room, and every prefill beside a decode takes its prefill caps."""
     room = _beside_room()
     if room is None:
         return top
-    budget = _HEADROOM_FRACTION * (room - _body_cap_bytes(room))
+    budget = _HEADROOM_FRACTION * room - _body_cap_bytes(room)
     mb = top
     while beside_transient_bytes(mb) > budget:
         if mb <= BESIDE_FLOOR_MB:

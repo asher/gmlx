@@ -573,10 +573,11 @@ def test_a_prefill_beside_a_decode_takes_the_size_cap_its_free_memory_prices(
         monkeypatch, fake_kq):
     """Beside a decode, a prefill of a model in RAM takes the largest size
     cap, from its top down by halves to 128 MB, whose transient, twelve
-    times the cap, fits half the free working set less the score transient cap,
-    and FINE when none fits. It is read at each step: the cap steps down
-    as the free memory falls and back up as memory frees. A headroom that
-    cannot be read keeps the top, and GMLX_CB_BESIDE_MB sets the top."""
+    times the cap, fits half the free working set less the score transient
+    cap, so two such prefills fit it together, and FINE when none fits.
+    It is read at each step: the cap steps down as the free memory falls
+    and back up as memory frees. A headroom that cannot be read keeps the
+    top, and GMLX_CB_BESIDE_MB sets the top."""
     import gmlx.serve.cb_phase as cb_phase
 
     decoding, done = threading.Event(), threading.Event()
@@ -589,12 +590,14 @@ def test_a_prefill_beside_a_decode_takes_the_size_cap_its_free_memory_prices(
 
     ops = cb_phase.RAM_DECODE[0]
     # (GMLX_CB_BESIDE_MB, free GiB, caps). Half the free less the 2 GB
-    # score cap holds 31 GiB at 64 free, 14 at 30, 3.07 at 8 and 1.07 at
-    # 4; 2048 MB takes 24 GiB, 1024 12, 300 3.52, 256 3 and 128 1.5.
+    # score cap holds 30.1 GiB at 64 free, 13.1 at 30, 3.14 at 10, 2.14 at
+    # 8 and 0.14 at 4; 2048 MB takes 24 GiB, 1024 12, 300 3.52, 256 3 and
+    # 128 1.5.
     steps = [(None, 64, (ops, 2048)), (None, 30, (ops, 1024)),
-             (None, 8, (ops, 256)), (None, 4, cb_phase.FINE),
-             (None, 30, (ops, 1024)), (None, None, (ops, 2048)),
-             ("4096", 120, (ops, 4096)), ("300", 8, (ops, 256))]
+             (None, 10, (ops, 256)), (None, 8, (ops, 128)),
+             (None, 4, cb_phase.FINE), (None, 30, (ops, 1024)),
+             (None, None, (ops, 2048)), ("4096", 120, (ops, 4096)),
+             ("300", 10, (ops, 256))]
     other = threading.Thread(target=engine)
     other.start()
     try:
@@ -634,7 +637,7 @@ def test_a_segment_prefill_beside_a_decode_takes_the_cap_this_macs_memory_prices
     try:
         host.load()
         seen = []
-        for free in (64, 8, 4):
+        for free in (64, 10, 4):
             _room(monkeypatch, free * GIB)
             seen.append(host.call(fake_kq.get_cb_caps, phase="prefill"))
         assert seen == [(ops, 2048), (ops, 256), cb_phase.FINE]

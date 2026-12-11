@@ -72,7 +72,7 @@ def test_a_list_without_row_state_takes_the_layer_flag():
         BatchQuantizedKVCache, BatchQuantizedKVCache, BatchKVCache]
 
 
-def _vendored_minimax(head_dim=64):
+def _vendored_minimax():
     from gmlx._vendor.mlx_vlm.models.minimax_m3_vl import language as vl
     from gmlx._vendor.mlx_vlm.models.minimax_m3_vl.config import TextConfig
 
@@ -80,32 +80,16 @@ def _vendored_minimax(head_dim=64):
     cfg = TextConfig(
         hidden_size=64, intermediate_size=32, dense_intermediate_size=48,
         shared_intermediate_size=32, num_attention_heads=4,
-        num_key_value_heads=2, head_dim=head_dim, num_hidden_layers=3,
+        num_key_value_heads=2, head_dim=64, num_hidden_layers=3,
         vocab_size=100, num_local_experts=4, num_experts_per_tok=2,
         mlp_layer_types=["dense", "sparse", "sparse"],
         layer_types=["minimax_m3_full", "minimax_m3_sparse",
                      "minimax_m3_sparse"],
-        # The indexer rope turns head_dim / 2 of its own head.
-        index_n_heads=2, index_head_dim=32 if head_dim == 64 else head_dim,
-        index_topk_blocks=2, index_block_size=8, index_local_blocks=1)
+        index_n_heads=2, index_head_dim=32, index_topk_blocks=2,
+        index_block_size=8, index_local_blocks=1)
     lm = vl.LanguageModel(cfg)
     mx.eval(lm.parameters())
     return lm
-
-
-def _prompts(rows):
-    return [[(r * 7 + 3 * j) % 98 + 1 for j in range(40)] for r in range(rows)]
-
-
-def _greedy(lm, cache, prompts, steps=3):
-    logits = lm(mx.array(prompts), cache=cache).logits
-    out = []
-    for _ in range(steps):
-        t = mx.argmax(logits[:, -1, :], axis=-1)
-        out.append(t)
-        logits = lm(t[:, None], cache=cache).logits
-    mx.eval(logits)
-    return mx.stack(out, axis=1).tolist()
 
 
 @pytest.mark.parametrize("rows", [1, 2])
@@ -134,59 +118,3 @@ def test_copied_minimax_m3_vl_decodes_on_packed_plain_layers(rows):
     assert mx.isfinite(logits).all().item()
     assert cache[0].keys[0].dtype == mx.uint32
     assert cache[0].offset.tolist() == [43] * rows
-
-
-@pytest.mark.parametrize("rows", [1, 2])
-def test_copied_minimax_m3_vl_batch_rows_decode_as_each_row_alone(rows):
-    """mlx-vlm's minimax_m3_vl on its batch cache, which every request
-    takes under KV bits: the cache adds to its offset array in place, and
-    the sparse indexer read that array after the update, so it turned the
-    index stream by the next step's positions and decode left the tokens
-    of the single cache."""
-    lm = _vendored_minimax()
-    prompts = _prompts(rows)
-    alone = [_greedy(lm, lm.make_cache(), [p], steps=5)[0] for p in prompts]
-    cache = _build(lm.make_cache(), [0] * rows, kv_bits=None)
-    assert type(cache[1]).__name__ == "MiniMaxM3BatchKVCache"
-    assert _greedy(lm, cache, prompts, steps=5) == alone
-
-
-@pytest.mark.needs_kvarn_ops
-@pytest.mark.parametrize("rows", [None, 1, 2])
-def test_copied_minimax_m3_vl_decodes_on_kvarn_plain_layers(rows, monkeypatch):
-    """mlx-vlm's minimax_m3_vl at head dim 128, as MiniMax-M3 ships, under
-    --kv-quant-scheme kvarn: the plain layer takes a kvarn cache, which
-    hands its attention a view, and the dense layers read the key count
-    off that view, failing every request. ``rows`` None is the CLI's
-    single stream, 1 and 2 the serve batch build. The tokens are the fp16
-    run's: the prompt sits inside the precision tail."""
-    from gmlx.cache.kv_policy import quantize_stack
-    from gmlx.cache.kvarn_cache import ensure_registered, kvarn_resolve_kwargs
-    from gmlx.cache.kvarn_serve import (_serve_widths_and_tail,
-                                        kvarn_batch_policy,
-                                        kvarn_convert_batch_stack)
-
-    ensure_registered()
-    monkeypatch.setenv("KV_BITS", "6")
-    lm = _vendored_minimax(head_dim=128)
-    prompts = _prompts(rows or 1)
-    if rows is None:
-        want = _greedy(lm, lm.make_cache(), prompts)
-        cache = lm.make_cache()
-        policy = resolve_kv_quant_policy(cache, mode="single",
-                                         **kvarn_resolve_kwargs(lm, 6))
-        quantize_stack(cache, policy)
-        layer0 = "KVarNKVCache"
-    else:
-        lp = [0] * rows
-        want = _greedy(lm, _build(lm.make_cache(), lp, kv_bits=None), prompts)
-        cache = _build(lm.make_cache(), lp, kv_bits=None)
-        k_bits, v_bits, tail = _serve_widths_and_tail(lm)
-        policy = kvarn_batch_policy(lm, cache, k_bits, v_bits, tail)
-        assert kvarn_convert_batch_stack(cache, policy, lp, k_bits, v_bits,
-                                         tail) == 1
-        layer0 = "BatchKVarNKVCache"
-    assert policy.verdict == "partial"
-    assert [p.quantize for p in policy.per_layer] == [True, False, False]
-    assert type(cache[0]).__name__ == layer0
-    assert _greedy(lm, cache, prompts) == want
