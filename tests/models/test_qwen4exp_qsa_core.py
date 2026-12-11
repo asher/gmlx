@@ -133,20 +133,33 @@ def test_a_masked_tail_row_is_not_read():
     assert _same(qc.qsa_core_attend(*args), _gathered(*args))
 
 
-# A child per override: MLX reads MLX_SDPA_BLOCKS once, at its first
-# sdpa, as the kernels do. It then sets another, which neither follows.
+# A child per override: MLX reads MLX_SDPA_BLOCKS from the environment
+# once, at its first sdpa, as the kernels do, and a later change of the
+# variable moves neither. An mx.config update or scoped update moves both.
 _OVERRIDE_CHILD = r"""
 import os
 import sys
 
+import mlx.core as mx
+
 sys.path.insert(0, sys.argv[1])
 import test_qwen4exp_qsa_core as t
 
-for _ in range(2):
+
+def check(step):
     args = t._case(seed=11)
     if not t._same(t.qc.qsa_core_attend(*args), t._gathered(*args)):
-        sys.exit(f"MLX_SDPA_BLOCKS={os.environ['MLX_SDPA_BLOCKS']}")
-    os.environ["MLX_SDPA_BLOCKS"] = "96"
+        sys.exit(f"{step}: MLX_SDPA_BLOCKS={mx.config.get('MLX_SDPA_BLOCKS', 0)}")
+
+
+check("environment")
+os.environ["MLX_SDPA_BLOCKS"] = "96"
+check("environment changed")
+mx.config.update("MLX_SDPA_BLOCKS", 160)
+check("update")
+with mx.config.scoped_update(MLX_SDPA_BLOCKS=96):
+    check("scoped update")
+check("scope left")
 """
 
 
