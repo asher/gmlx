@@ -1,3 +1,4 @@
+import asyncio  # gmlx: event-loop wakeup bridge for _AsyncBridgeQueue
 import gc
 import logging
 import os
@@ -942,6 +943,36 @@ def _diffusion_block_chunks(results) -> "Generator[StreamingToken, None, None]":
                 return
 
 
+class _AsyncBridgeQueue(Queue):
+    """gmlx: stdlib Queue that wakes an asyncio consumer via
+    call_soon_threadsafe without per-token asyncio.to_thread bounces."""
+
+    def __init__(self):
+        super().__init__()
+        self._async_lock = Lock()
+        self._loop = None
+        self._event = None
+
+    def bind_loop(self, loop):
+        with self._async_lock:
+            self._loop = loop
+            self._event = asyncio.Event()
+            if not self.empty():
+                self._event.set()
+            return self._event
+
+    def put(self, item, block=True, timeout=None):
+        super().put(item, block=block, timeout=timeout)
+        with self._async_lock:
+            loop = self._loop
+            event = self._event
+        if loop is not None and event is not None and not loop.is_closed():
+            try:
+                loop.call_soon_threadsafe(event.set)
+            except RuntimeError:
+                pass
+
+
 class _TokenIterator:
     """Closeable iterator over queued tokens for one generation request.
 
@@ -961,28 +992,11 @@ class _TokenIterator:
     def __iter__(self):
         return self
 
-    def __next__(self):
-        if self._ended:
-            raise StopIteration
-        try:
-            item = self._rqueue.get(timeout=self._queue_timeout)
-        except QueueEmpty as exc:
-            # Consumer is stalled or upstream is wedged — treat as cancel.
-            self.close()
-            label = (
-                "without a timeout"
-                if self._queue_timeout is None
-                else f"for {self._queue_timeout:g}s"
-            )
-            raise RuntimeError(
-                "Timed out waiting "
-                f"{label} for the next generated token. "
-                "Increase MLX_VLM_TOKEN_QUEUE_TIMEOUT for long "
-                "prefills, or reduce the prompt size."
-            ) from exc
+    # gmlx: shared item unwrap and timeout helpers for __next__ and anext.
+    def _unwrap_item(self, item):
         if item is None:
             self._ended = True
-            raise StopIteration
+            return None
         if isinstance(item, Exception):
             self._ended = True
             # gmlx: the local goes, so the raised traceback is no cycle.
@@ -993,6 +1007,74 @@ class _TokenIterator:
         if getattr(item, "finish_reason", None):
             self._ended = True
         return item
+
+    def _timeout_error(self) -> RuntimeError:
+        self.close()
+        label = (
+            "without a timeout"
+            if self._queue_timeout is None
+            else f"for {self._queue_timeout:g}s"
+        )
+        return RuntimeError(
+            "Timed out waiting "
+            f"{label} for the next generated token. "
+            "Increase MLX_VLM_TOKEN_QUEUE_TIMEOUT for long "
+            "prefills, or reduce the prompt size."
+        )
+
+    def __next__(self):
+        if self._ended:
+            raise StopIteration
+        try:
+            item = self._rqueue.get(timeout=self._queue_timeout)
+        except QueueEmpty as exc:
+            # Consumer is stalled or upstream is wedged — treat as cancel.
+            raise self._timeout_error() from exc
+        try:
+            out = self._unwrap_item(item)
+        finally:
+            item = None
+        if out is None:
+            raise StopIteration
+        return out
+
+    async def anext(self):
+        """gmlx: await the next token on the event loop without spawning a
+        per-token threadpool call when backed by _AsyncBridgeQueue."""
+        if self._ended or self._closed:
+            return None
+        q = self._rqueue
+        if not isinstance(q, _AsyncBridgeQueue):
+            def _sync():
+                try:
+                    return next(self)
+                except StopIteration:
+                    return None
+
+            return await asyncio.to_thread(_sync)
+        loop = asyncio.get_running_loop()
+        event = q._event
+        if event is None or q._loop is not loop:
+            event = q.bind_loop(loop)
+        while True:
+            try:
+                item = q.get_nowait()
+                break
+            except QueueEmpty:
+                event.clear()
+                try:
+                    item = q.get_nowait()
+                    break
+                except QueueEmpty:
+                    pass
+                try:
+                    await asyncio.wait_for(event.wait(), timeout=self._queue_timeout)
+                except asyncio.TimeoutError as exc:
+                    raise self._timeout_error() from exc
+        try:
+            return self._unwrap_item(item)
+        finally:
+            item = None
 
     def close(self):
         with self._lock:
@@ -1350,7 +1432,8 @@ class ResponseGenerator:
             raise ValueError(
                 "thinking_budget is not supported with speculative decoding in the server."
             )
-        rqueue: Queue = Queue()
+        # gmlx: use async-capable queue for zero-to_thread SSE streaming.
+        rqueue: Queue = _AsyncBridgeQueue()
         request_started_at = time.perf_counter()
 
         # CPU preprocessing and thinking-token resolution share tokenizer state.

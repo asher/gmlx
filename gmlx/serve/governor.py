@@ -1173,9 +1173,8 @@ def _measure_rung(gen, st: _GovState) -> None:
 
 def _prompt_may_step(gen) -> bool:
     """A prompt chunk can run on this tick: one is in flight, or the queue
-    holds a prompt the gate is not holding and the batch has room to admit
-    it (ar.py admits when completion_batch_size minus the active rows is
-    at least prefill_batch_size)."""
+    holds a prompt the gate is not holding and the batch has at least one
+    free decode slot."""
     if getattr(gen, "_prompt_batch", None) is not None:
         return True
     if not getattr(gen, "_unprocessed_sequences", None):
@@ -1185,7 +1184,7 @@ def _prompt_may_step(gen) -> bool:
     room = getattr(gen, "completion_batch_size", None)
     if room is None:
         return True
-    if room - batch_rows(gen) < getattr(gen, "prefill_batch_size", 1):
+    if room - batch_rows(gen) <= 0:
         return False
     admit_group(gen)
     return True

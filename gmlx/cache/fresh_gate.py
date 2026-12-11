@@ -162,13 +162,13 @@ def _keep_count(gen):
     if manager is None or len(pending) < 2 or gen._prompt_batch is not None:
         return None
     num_to_add = gen.completion_batch_size - batch_rows(gen)
-    if num_to_add < gen.prefill_batch_size:
+    if num_to_add <= 0:
         return None
     admit_group(gen)
     wait = _wait_ms()
     if wait <= 0:
         return None
-    n = min(admit_width(gen), len(pending))
+    n = min(admit_width(gen), num_to_add, len(pending))
     if n < 2:
         return None
     floor = _hold_min()

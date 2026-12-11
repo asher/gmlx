@@ -21,8 +21,18 @@ adhere to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Changed
 
-- Qwen4-35B-A3B and flat bfloat16 GGUF models fuse hyper-connection combines,
-  `in_proj_qkv` and `in_proj_z` row views, and single-threadgroup GDN decode.
+- Served decode with presence or frequency penalties stays asynchronous on the
+  GPU without host synchronization stalls, and streaming plain-text SSE replies
+  use an async bridge queue with lightweight JSON framing.
+- Concurrent cold prompt bursts on Qwen4-35B-A3B and other models prefill
+  together through left-padded batched QSA caches and admit into partial free
+  decode slots without waiting for a full prefill batch width to open.
+- Qwen4-35B-A3B prefills faster on Apple Silicon with `logits_to_keep`, NAX
+  hyper-connection epilogues, bool-masked sparse QSA attention at moderate
+  contexts, and fused planar INT8 segmented and shared-expert GLU projections.
+- Qwen4-35B-A3B and flat bfloat16 GGUF models fuse hyper-connection combines on
+  both float32 and half-float streams, `in_proj_qkv` and `in_proj_z` row views,
+  contiguous GDN conv weights, and single-threadgroup GDN decode.
 - MoE models with K-quant routed experts and bfloat16 or float16 shared
   experts (such as Qwen4-35B-A3B UD-Q8_K_XL) fold their shared experts into
   the fused MoE gathers and avoid per-batch weight rereads in verify

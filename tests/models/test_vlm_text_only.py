@@ -190,3 +190,99 @@ def test_prefill_from_embeddings_matches_prefill_from_ids(name):
     got = lm(ids, cache=lm.make_cache(), inputs_embeds=embeds).logits
     assert got.shape == want.shape
     assert mx.array_equal(got, want).item()
+
+
+def test_qwen4exp_supports_logits_to_keep_and_matches_full_last_column():
+    """qwen4_exp text, MTP target, and VLM wrappers declare
+    supports_logits_to_keep and produce the same last column as a full pass."""
+    import mlx.core as mx
+    import numpy as np
+
+    from gmlx.models.qwen4_exp import model as q4
+    from gmlx.models.qwen4_exp.mtp import Qwen4ExpSpecLM
+
+    mx.random.seed(0)
+    args = q4.ModelArgs(
+        model_type="qwen4_exp",
+        hidden_size=64,
+        num_hidden_layers=2,
+        intermediate_size=128,
+        num_attention_heads=2,
+        num_key_value_heads=1,
+        head_dim=32,
+        rms_norm_eps=1e-6,
+        vocab_size=64,
+        layer_types=["linear_attention", "full_attention"],
+        linear_num_key_heads=2,
+        linear_num_value_heads=2,
+        linear_key_head_dim=32,
+        linear_value_head_dim=32,
+        linear_conv_kernel_dim=4,
+        hc_count=4,
+        hc_lowrank=32,
+        num_experts=0,
+        compress_ratios=[0, 4],
+        indexer_n_heads=2,
+        indexer_head_dim=32,
+        indexer_budget=16,
+    )
+    ids = mx.array([[1, 5, 2, 7, 3]])
+    text_lm = LanguageModel(q4.Model(args))
+    mx.eval(text_lm.parameters())
+    assert text_lm.supports_logits_to_keep
+    full = text_lm(ids, cache=text_lm.make_cache()).logits
+    kept = text_lm(ids, cache=text_lm.make_cache(), logits_to_keep=1).logits
+    assert kept.shape == (1, 1, 64)
+    np.testing.assert_allclose(np.array(kept), np.array(full[:, -1:]), atol=2e-3)
+    # Bare q4.Model also honors logits_to_keep directly.
+    bare_kept = text_lm._model(ids, cache=text_lm._model.make_cache(), logits_to_keep=1)
+    assert bare_kept.shape == (1, 1, 64)
+    np.testing.assert_allclose(np.array(bare_kept), np.array(full[:, -1:]), atol=2e-3)
+
+    spec_lm = Qwen4ExpSpecLM(args)
+    spec_lm.update(text_lm._model.parameters())
+    mx.eval(spec_lm.parameters())
+    assert spec_lm.supports_logits_to_keep
+    full_s = spec_lm(ids, cache=spec_lm.make_cache()).logits
+    kept_s = spec_lm(ids, cache=spec_lm.make_cache(), logits_to_keep=1).logits
+    assert kept_s.shape == (1, 1, 64)
+    np.testing.assert_allclose(np.array(kept_s), np.array(full_s[:, -1:]), atol=2e-3)
+    # return_hidden=True also honors logits_to_keep on _head while returning full hidden.
+    spec_rh = spec_lm(
+        ids, cache=spec_lm.make_cache(), return_hidden=True, logits_to_keep=1
+    )
+    assert spec_rh.logits.shape == (1, 1, 64)
+    assert spec_rh.hidden_states[0].shape[1] == ids.shape[1]
+    np.testing.assert_allclose(
+        np.array(spec_rh.logits), np.array(full_s[:, -1:]), atol=2e-3
+    )
+
+    # VLM LanguageModel and Model.__call__ forward logits_to_keep too.
+    from gmlx._vendor.mlx_vlm.models.qwen3_5.config import VisionConfig
+    from gmlx.models.qwen4_exp import vlm_model as q4_vlm
+
+    vlm_cfg = q4_vlm.ModelConfig(
+        text_config=args,
+        vision_config=VisionConfig(
+            depth=1, hidden_size=32, intermediate_size=32, num_heads=2,
+            in_channels=3, patch_size=14, spatial_merge_size=2,
+            temporal_patch_size=2, out_hidden_size=64,
+        ),
+        vocab_size=64,
+    )
+    vlm = q4_vlm.Model(vlm_cfg)
+    vlm.language_model.update(text_lm._model.parameters())
+    mx.eval(vlm.parameters())
+    assert vlm.language_model.supports_logits_to_keep
+    vlm_full = vlm(ids, cache=vlm.make_cache()).logits
+    vlm_kept = vlm(ids, cache=vlm.make_cache(), logits_to_keep=1).logits
+    assert vlm_kept.shape == (1, 1, 64)
+    np.testing.assert_allclose(np.array(vlm_kept), np.array(vlm_full[:, -1:]), atol=2e-3)
+    vlm_rh = vlm.language_model(
+        ids, cache=vlm.make_cache(), return_hidden=True, logits_to_keep=1
+    )
+    assert vlm_rh.logits.shape == (1, 1, 64)
+    assert vlm_rh.hidden_states[0].shape[1] == ids.shape[1]
+    np.testing.assert_allclose(
+        np.array(vlm_rh.logits), np.array(vlm_full[:, -1:]), atol=2e-3
+    )

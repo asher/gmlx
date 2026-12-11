@@ -111,6 +111,65 @@ def _has_non_empty_text(value: Any) -> bool:
     return isinstance(value, str) and bool(value.strip())
 
 
+# gmlx: fast plain-delta SSE serializer honoring install_vanilla_stream_chunks.
+def _sse_fast_mode() -> Optional[bool]:
+    fn = ChatStreamChunk.model_dump_json
+    if getattr(fn, "_kq_gguf_server_patches", False):
+        return True
+    if fn is ChatStreamChunk.__mro__[1].model_dump_json:
+        return False
+    return None
+
+
+def _format_plain_sse_delta(
+    req_id_json: str,
+    model_json: str,
+    created: int,
+    content: Optional[str],
+    reasoning: Optional[str],
+    rate: Optional[float],
+    *,
+    exclude_none: bool,
+) -> str:
+    rate_str = None if rate is None else str(float(rate))
+    if exclude_none:
+        delta = '{"role":"assistant"'
+        if content is not None:
+            delta += ',"content":' + json.dumps(content, ensure_ascii=False)
+        if reasoning is not None:
+            r_json = json.dumps(reasoning, ensure_ascii=False)
+            delta += ',"reasoning_content":' + r_json + ',"reasoning":' + r_json
+        delta += "}"
+        timings = (
+            '{"predicted_per_second":' + rate_str + "}"
+            if rate_str is not None
+            else "{}"
+        )
+        return (
+            'data: {"id":' + req_id_json
+            + ',"object":"chat.completion.chunk","created":' + str(created)
+            + ',"model":' + model_json
+            + ',"choices":[{"index":0,"delta":' + delta + '}]'
+            + ',"timings":' + timings + '}\n\n'
+        )
+    c_json = "null" if content is None else json.dumps(content, ensure_ascii=False)
+    r_json = "null" if reasoning is None else json.dumps(reasoning, ensure_ascii=False)
+    rate_json = "null" if rate_str is None else rate_str
+    return (
+        'data: {"id":' + req_id_json
+        + ',"object":"chat.completion.chunk","created":' + str(created)
+        + ',"model":' + model_json
+        + ',"choices":[{"index":0,"finish_reason":null,"delta":'
+        + '{"role":"assistant","content":' + c_json
+        + ',"reasoning_content":' + r_json
+        + ',"reasoning":' + r_json
+        + ',"tool_calls":null,"tool_call_id":null,"name":null},'
+        + '"logprobs":null,"token_ids":null}],"usage":null,'
+        + '"timings":{"predicted_per_second":' + rate_json
+        + '},"prompt_token_ids":null}\n\n'
+    )
+
+
 def _content_has_effective_input(content: Any) -> bool:
     if _has_non_empty_text(content):
         return True
@@ -1873,6 +1932,11 @@ async def chat_completions_endpoint(request: ChatRequest, http_request: Request)
 
                         output_tokens = 0
                         request_id = f"chatcmpl-{uuid.uuid4()}"
+                        # gmlx: pre-encoded static fields for plain text SSE deltas.
+                        _sse_req_id_json = json.dumps(request_id, ensure_ascii=False)
+                        _sse_model_json = json.dumps(request.model, ensure_ascii=False)
+                        _sse_exclude_none = _sse_fast_mode()
+                        _use_anext = hasattr(token_iter, "anext")
                         # gmlx: the first chunk carries the prompt's ids.
                         pending_prompt_ids = (
                             getattr(ctx, "prompt_ids", None)
@@ -1903,7 +1967,12 @@ async def chat_completions_endpoint(request: ChatRequest, http_request: Request)
                                 return None
 
                         while True:
-                            token = await asyncio.to_thread(_next_token)
+                            # gmlx: await queue wakeup directly when supported.
+                            token = (
+                                await token_iter.anext()
+                                if _use_anext
+                                else await asyncio.to_thread(_next_token)
+                            )
                             if token is None:
                                 break
                             output_tokens += getattr(token, "token_count", 1)
@@ -1969,35 +2038,62 @@ async def chat_completions_endpoint(request: ChatRequest, http_request: Request)
                                 or delta_audio is not None
                             )
                             if has_payload:
-                                choices = [
-                                    ChatStreamChoice(
-                                        delta=ChatMessage(
-                                            role="assistant",
-                                            content=delta_content,
-                                            reasoning=delta_reasoning,
-                                            **(
-                                                {"audio": delta_audio}
-                                                if delta_audio is not None
-                                                else {}
-                                            ),
-                                        ),
-                                        logprobs=chunk_logprobs,
-                                        token_ids=chunk_ids,
+                                # gmlx: plain text/reasoning deltas skip 4 Pydantic
+                                # model allocations while honoring exclude_none.
+                                if (
+                                    _sse_exclude_none is not None
+                                    and chunk_logprobs is None
+                                    and chunk_ids is None
+                                    and delta_audio is None
+                                    and pending_prompt_ids is None
+                                    and (
+                                        chunk_rate is None
+                                        or (
+                                            chunk_rate == chunk_rate
+                                            and chunk_rate
+                                            not in (float("inf"), float("-inf"))
+                                        )
                                     )
-                                ]
-                                chunk_data = ChatStreamChunk(
-                                    id=request_id,
-                                    created=int(time.time()),
-                                    model=request.model,
-                                    choices=choices,
-                                    timings=StreamingTimings(
-                                        predicted_per_second=chunk_rate
-                                    ),
-                                    prompt_token_ids=pending_prompt_ids,
-                                )
-                                pending_prompt_ids = None
+                                ):
+                                    yield _format_plain_sse_delta(
+                                        _sse_req_id_json,
+                                        _sse_model_json,
+                                        int(time.time()),
+                                        delta_content,
+                                        delta_reasoning,
+                                        chunk_rate,
+                                        exclude_none=_sse_exclude_none,
+                                    )
+                                else:
+                                    choices = [
+                                        ChatStreamChoice(
+                                            delta=ChatMessage(
+                                                role="assistant",
+                                                content=delta_content,
+                                                reasoning=delta_reasoning,
+                                                **(
+                                                    {"audio": delta_audio}
+                                                    if delta_audio is not None
+                                                    else {}
+                                                ),
+                                            ),
+                                            logprobs=chunk_logprobs,
+                                            token_ids=chunk_ids,
+                                        )
+                                    ]
+                                    chunk_data = ChatStreamChunk(
+                                        id=request_id,
+                                        created=int(time.time()),
+                                        model=request.model,
+                                        choices=choices,
+                                        timings=StreamingTimings(
+                                            predicted_per_second=chunk_rate
+                                        ),
+                                        prompt_token_ids=pending_prompt_ids,
+                                    )
+                                    pending_prompt_ids = None
 
-                                yield f"data: {chunk_data.model_dump_json()}\n\n"
+                                    yield f"data: {chunk_data.model_dump_json()}\n\n"
 
                             if token.finish_reason:
                                 finish_reason = token.finish_reason

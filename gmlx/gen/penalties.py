@@ -57,6 +57,7 @@ class OutputPenalty:
         self._counts = None     # [width] int32 counts of the generated tokens
         self._width = 0
         self._tail = []         # window: last generated ids outside the history
+        self._seeded = []       # ids counted via _take() before _roll()
 
     def clone(self) -> OutputPenalty:
         return OutputPenalty(self.penalty, self.context_size,
@@ -90,6 +91,7 @@ class OutputPenalty:
         if self.context_size is not None:
             self._tail = (self._tail + ids)[-self.context_size:]
             return
+        self._seeded.extend(ids)
         self._fit(max(ids) + 1)
         self._counts = self._counts.at[mx.array(ids, dtype=mx.int32)].add(1)
 
@@ -123,10 +125,43 @@ class OutputPenalty:
             counts = counts.at[tokens[start:n]].add(1)
         return self._apply(logits, counts)
 
+    def can_step_array(self) -> bool:
+        """Whether ``step_array`` can advance this processor lazily on a
+        single-token GPU array without host synchronization."""
+        return (self.context_size is None
+                and self._anchor is None
+                and self._base is not None)
+
+    def step_array(self, last_token: mx.array,
+                   logits: mx.array) -> tuple[mx.array, mx.array]:
+        """Count one lazy token array and apply the penalty without syncing
+        to the host. Returns ``(penalized_logits, updated_counts)`` so the
+        caller can evaluate ``updated_counts`` with the step's async eval."""
+        self._fit(logits.shape[-1])
+        tok = last_token.reshape((1,)).astype(mx.int32)
+        counts = self._counts.at[tok].add(1)
+        self._counts = counts
+        self._seen += 1
+        self._hist = None
+        return self._apply(logits, counts), counts
+
+    def apply_only(self, logits: mx.array) -> mx.array:
+        """Apply current counts to ``logits`` without recording a new token."""
+        self._fit(logits.shape[-1])
+        return self._apply(logits, self._counts)
+
     def _roll(self, tokens, n) -> None:
         lo = max(self._base, self._seen if n > self._seen else n - 1)
         counts = self._counts
         if lo < self._seen:
+            if self._hist is None:
+                counts = mx.zeros((self._width,), dtype=mx.int32)
+                if self._seeded:
+                    counts = counts.at[mx.array(self._seeded, dtype=mx.int32)].add(1)
+                if n > self._base:
+                    counts = counts.at[tokens[self._base:n].astype(mx.int32)].add(1)
+                self._counts, self._seen, self._hist = counts, n, tokens
+                return
             counts = counts.at[self._hist[lo:self._seen]].add(-1)
         if lo < n:
             counts = counts.at[tokens[lo:n]].add(1)

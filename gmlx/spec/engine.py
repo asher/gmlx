@@ -207,6 +207,7 @@ def _install_apc_manager_stash() -> None:
         # ckpt formation gate below).
         if pbs is not None and cbs is not None and pbs >= cbs:
             self.prefill_batch_size = 1
+            self._kq_pbs_clamped = True
         # Ckpt-tier models form prompt batches one request at a time: the
         # owned APC declines B>1 prefill, so a coalesced burst would go
         # all-cold, and B>1 prompt batching is not a throughput win anyway

@@ -576,7 +576,7 @@ _GDN_FUSED_DECODE_TEMPLATE = r"""
 
     for (uint r = t; r < (uint)Dv; r += SG * 32) {
         float xn = v_sh[r] * rms_denom * (float)norm_weight[r];
-        float zv = (float)z[(size_t)n * Dv + r];
+        float zv = Z_AT(r);
         float sig = metal::precise::divide(1.0f, 1.0f + metal::fast::exp(-zv));
         float gate = GATE_SIGMOID ? sig : zv * sig;
         y[(size_t)n * Dv + r] = (InT)(gate * xn);
@@ -610,12 +610,21 @@ _GDN_DECODE_REPLAY = r"""
 # copies.
 _GDN_CI_JOINED = """    auto ci = conv_input + (size_t)b_idx * K_size * conv_dim;
 #define CI(w, ch) ((float)ci[(w) * conv_dim + (ch)])
+#define Z_AT(r) ((float)z[(size_t)n * Dv + (r)])
 """
 _GDN_CI_SPLIT = """    auto cs = conv_state + (size_t)b_idx * (K_size - 1) * conv_dim;
     auto cq = qkv + (size_t)b_idx * conv_dim;
     auto co = conv_out + (size_t)b_idx * (K_size - 1) * conv_dim;
 #define CI(w, ch) ((w) < K_size - 1 ? (float)cs[(w) * conv_dim + (ch)] \\
                                     : (float)cq[(ch)])
+#define Z_AT(r) ((float)z[(size_t)n * Dv + (r)])
+"""
+_GDN_CI_SPLIT_PACKED = """    auto cs = conv_state + (size_t)b_idx * (K_size - 1) * conv_dim;
+    auto cq = qkv + (size_t)b_idx * (conv_dim + Hv * Dv);
+    auto co = conv_out + (size_t)b_idx * (K_size - 1) * conv_dim;
+#define CI(w, ch) ((w) < K_size - 1 ? (float)cs[(w) * conv_dim + (ch)] \\
+                                    : (float)cq[(ch)])
+#define Z_AT(r) ((float)cq[conv_dim + hv_idx * Dv + (r)])
 """
 _GDN_CS_QK = """        if (TILED ? hv_idx < (uint)Hk : hv_idx % (Hv / Hk) == 0) {
             for (int i = 0; i < n_per_t; ++i) {
@@ -633,12 +642,13 @@ _GDN_CS_V = """        for (int w = 0; w + 1 < K_size; ++w)
 """
 
 
-def _gdn_decode_src(replay: bool, split: bool) -> str:
+def _gdn_decode_src(replay: bool, split: bool, packed: bool = False) -> str:
     """Single-threadgroup-a-head decode kernel with software-pipelined state
     loads (RIF), shared q/k/v staging, and optional inline b/a projection."""
     src = _GDN_FUSED_DECODE_TEMPLATE.replace(
         "/*REPLAY*/\n", _GDN_DECODE_REPLAY if replay else "")
-    src = src.replace("/*CI*/\n", _GDN_CI_SPLIT if split else _GDN_CI_JOINED)
+    ci = (_GDN_CI_SPLIT_PACKED if packed else _GDN_CI_SPLIT) if split else _GDN_CI_JOINED
+    src = src.replace("/*CI*/\n", ci)
     src = src.replace("/*CS_QK*/\n", _GDN_CS_QK if split else "")
     return src.replace("/*CS_V*/\n", _GDN_CS_V if split else "")
 
@@ -650,17 +660,19 @@ _GDN_SPLIT_INPUTS = ["conv_state", "qkv", "conv_weight", "a", "b", "A_log",
 _GDN_REPLAY_INPUTS = ["rd", "rk", "rg", "R"]
 
 
-def _gdn_decode_kernel(replay: bool, split: bool):
+def _gdn_decode_kernel(replay: bool, split: bool, packed: bool = False):
     """The single-threadgroup RIF decode kernel: the window joined or split,
     with or without a pending replay. Outputs y, the state, and the next
     window (split only)."""
     return _metal_kernel(
         name=("gmlx_gated_delta_split_decode" if split
-              else "gmlx_gated_delta_fused_decode") + ("_replay" if replay else ""),
+              else "gmlx_gated_delta_fused_decode")
+        + ("_packed" if packed else "")
+        + ("_replay" if replay else ""),
         input_names=(_GDN_SPLIT_INPUTS if split else _GDN_JOINED_INPUTS)
         + (_GDN_REPLAY_INPUTS if replay else []) + ["ba_in", "x_in"],
         output_names=["y", "state_out"] + (["conv_out"] if split else []),
-        source=_gdn_decode_src(replay, split),
+        source=_gdn_decode_src(replay, split, packed=packed),
     )
 
 
@@ -687,6 +699,11 @@ _gdn_fused_decode_replay_kernel = (
     _gdn_decode_kernel(True, False) if mx.metal.is_available() else None)
 _gdn_split_decode_kernels = (
     tuple(_gdn_decode_kernel(r, True) for r in (False, True))
+    if mx.metal.is_available()
+    else None
+)
+_gdn_split_packed_decode_kernels = (
+    tuple(_gdn_decode_kernel(r, True, packed=True) for r in (False, True))
     if mx.metal.is_available()
     else None
 )
@@ -740,6 +757,9 @@ def _kv_heads_tiled(gdn) -> int:
     return int(bool(getattr(gdn, "gdn_kv_tiled", False)))
 
 
+_QKVZ_PACK_TLS = threading.local()
+
+
 def _qkvz_one_row(gdn, inputs, x16=None):
     """(qkv, z) of 1 to 16 rows as one call on the file's merged
     ``attn_qkv_gate`` rows, which both members view (``_qkvz_rows``, set
@@ -764,6 +784,9 @@ def _qkvz_one_row(gdn, inputs, x16=None):
             return None
     use_x16 = (is_kq or is_pi8) and _x16_serves(x16, inputs)
     y = fused(x16 if use_x16 else inputs)
+    if getattr(_QKVZ_PACK_TLS, "want", False):
+        _QKVZ_PACK_TLS.packed = (y, n)
+        return y, None
     return y[..., :n], y[..., n:]
 
 
@@ -817,6 +840,7 @@ def _gdn_fused_decode_body(self, inputs, cache, *, vlm_cache_advance=False,
     ba_fold = 0
     ba_in = None
     x_ba = None
+    qkvz_packed = 0
     if zba_w is not None:
         qkv = self.in_proj_qkv(inputs)
         zba = inputs @ zba_w.T
@@ -827,17 +851,36 @@ def _gdn_fused_decode_body(self, inputs, cache, *, vlm_cache_advance=False,
     else:
         # One rotation feeds both projections on a Hadamard-folded file.
         x_q = x16 if x16 is not None and _x16_serves(x16, inputs) else inputs
-        qkv_z = _qkvz_one_row(self, inputs, x16)
-        if (qkv_z is None and not is_folded(self.in_proj_qkv)
-                and not is_folded(self.in_proj_z)):
-            multi = kquant_multi(
-                (self.in_proj_qkv, self.in_proj_z), x_q, small_rows=(1, 16))
-            if multi is not None and multi[0] is not None and multi[1] is not None:
-                qkv_z = (multi[0], multi[1])
-        if qkv_z is None:
-            qkv_z = shared_linears((self.in_proj_qkv, self.in_proj_z), inputs)
-        qkv, z = qkv_z
-        z = z.reshape(B, S, self.num_v_heads, self.head_v_dim)
+        _QKVZ_PACK_TLS.packed = None
+        _QKVZ_PACK_TLS.want = bool(
+            split and _gdn_split_packed_decode_kernels is not None
+        )
+        try:
+            qkv_z = _qkvz_one_row(self, inputs, x16)
+        finally:
+            _QKVZ_PACK_TLS.want = False
+            packed = _QKVZ_PACK_TLS.packed
+            _QKVZ_PACK_TLS.packed = None
+        if (packed is not None
+                and packed[1] == self.conv_dim
+                and packed[0].shape[-1] == self.conv_dim + self.num_v_heads * Dv):
+            qkv = packed[0]
+            z = None
+            qkvz_packed = 1
+        else:
+            if packed is not None:
+                qkv_z = (packed[0][..., :packed[1]], packed[0][..., packed[1]:])
+            if (qkv_z is None and not is_folded(self.in_proj_qkv)
+                    and not is_folded(self.in_proj_z)):
+                multi = kquant_multi(
+                    (self.in_proj_qkv, self.in_proj_z), x_q, small_rows=(1, 16))
+                if multi is not None and multi[0] is not None and multi[1] is not None:
+                    qkv_z = (multi[0], multi[1])
+            if qkv_z is None:
+                qkv_z = shared_linears((self.in_proj_qkv, self.in_proj_z), inputs)
+            qkv, z = qkv_z
+            assert z is not None
+            z = z.reshape(B, S, self.num_v_heads, self.head_v_dim)
         ba_w = _live_cat(self, "_gdn_ba_weight", ("in_proj_b", "in_proj_a"))
         if ba_w is not None:
             ba_fold = 1
@@ -870,7 +913,8 @@ def _gdn_fused_decode_body(self, inputs, cache, *, vlm_cache_advance=False,
     )
     if split:
         win = [conv_state, qkv]
-        in_dt = (conv_state[:0, :0] + qkv[:0, :0]).dtype
+        in_dt = (conv_state.dtype if conv_state.dtype == qkv.dtype
+                 else (conv_state[:0, :0, :0] + qkv[:0, :0, :0]).dtype)
     else:
         conv_input = mx.concatenate([conv_state, qkv], axis=1)
         win = [conv_input]
@@ -886,7 +930,7 @@ def _gdn_fused_decode_body(self, inputs, cache, *, vlm_cache_advance=False,
 
     cw = getattr(self, "_gdn_decode_conv_weight", None)
     if cw is None or cw[0] != id(self.conv1d.weight):
-        w = self.conv1d.weight[:, :, 0].T.astype(mx.float32)
+        w = mx.contiguous(self.conv1d.weight[:, :, 0].T.astype(mx.float32))
         mx.eval(w)
         cw = (id(self.conv1d.weight), w)
         self._gdn_decode_conv_weight = cw
@@ -902,13 +946,20 @@ def _gdn_fused_decode_body(self, inputs, cache, *, vlm_cache_advance=False,
     Hv = self.num_v_heads
     kernel = _gdn_fused_decode_replay_kernel if pend is not None else _gdn_fused_decode_kernel
     if split:
-        kernel = _gdn_split_decode_kernels[int(pend is not None)]
+        pair = (
+            _gdn_split_packed_decode_kernels
+            if qkvz_packed and _gdn_split_packed_decode_kernels is not None
+            else _gdn_split_decode_kernels
+        )
+        assert pair is not None
+        kernel = pair[int(pend is not None)]
     SGL = _gdn_decode_sg(B, Hv, Dv)
     rif = 2 if (Dv // SGL) % 2 == 0 else 1
     vec4 = int(state.dtype == mx.float32 and self.head_k_dim == 128)
     dummy = _no_conv_rows(in_dt)
     a_arg = dummy if a is None else a
     b_arg = dummy if b is None else b
+    z_arg = dummy if z is None else z
     ba_arg = dummy if ba_in is None else ba_in
     x_arg = dummy if x_ba is None else x_ba
     tx_dt = (
@@ -925,7 +976,7 @@ def _gdn_fused_decode_body(self, inputs, cache, *, vlm_cache_advance=False,
             self.A_log,
             self.dt_bias,
             state,
-            z,
+            z_arg,
             self.norm.weight,
             *replay,
             ba_arg,

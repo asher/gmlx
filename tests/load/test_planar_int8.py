@@ -486,3 +486,108 @@ def test_moe_fusion_rejects_unsupported_block_shapes():
         # Pass 1 must NOT swap the outer MoE block; Pass 2 fuses switch_mlp alone.
         assert type(blk) is orig_cls
         assert getattr(blk.switch_mlp, "_is_fused_pi8", False) is True
+
+
+@pytest.mark.parametrize("group_size", [0, 128])
+def test_planar_int8_moe_prefill_fused_glu_and_fallback(monkeypatch, group_size):
+    """Covers prefill fused planar_int8_gather_seg_glu + shared-x8 reuse into
+    planar_int8_glu_matmul (rows >= 4096 and rows < 4096), plus graceful
+    fallback when those newer kq ops are absent."""
+    rng = np.random.default_rng(99 + group_size)
+    e, d_hid, d_int, top_k = 8, 256, 128, 8
+
+    class _Shared(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.gate_proj = nn.Linear(d_hid, d_int, bias=False)
+            self.up_proj = nn.Linear(d_hid, d_int, bias=False)
+            self.down_proj = nn.Linear(d_int, d_hid, bias=False)
+
+        def __call__(self, x):
+            return self.down_proj(nn.silu(self.gate_proj(x)) * self.up_proj(x))
+
+    class _MoeBlock(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.top_k = top_k
+            self.norm_topk_prob = True
+            self.gate = nn.Linear(d_hid, e, bias=False)
+            self.switch_mlp = SwitchGLU(d_hid, d_int, e)
+            self.shared_expert = _Shared()
+            self.shared_expert_gate = nn.Linear(d_hid, 1, bias=False)
+
+        def __call__(self, x):
+            gates = mx.softmax(self.gate(x), axis=-1, precise=True)
+            inds = mx.argpartition(gates, kth=-self.top_k, axis=-1)[..., -self.top_k :]
+            scores = mx.take_along_axis(gates, inds, axis=-1)
+            scores = scores / mx.sum(scores, axis=-1, keepdims=True)
+            y = self.switch_mlp(x, inds)
+            y = (y * scores[..., None]).sum(axis=-2)
+            sh = mx.sigmoid(self.shared_expert_gate(x)) * self.shared_expert(x)
+            return y + sh
+
+    blk = _MoeBlock()
+    meta = {
+        "switch_mlp.gate_proj.weight": PLANAR_INT8_CODEC,
+        "switch_mlp.up_proj.weight": PLANAR_INT8_CODEC,
+        "switch_mlp.down_proj.weight": PLANAR_INT8_CODEC,
+        "shared_expert.gate_proj.weight": PLANAR_INT8_CODEC,
+        "shared_expert.up_proj.weight": PLANAR_INT8_CODEC,
+        "shared_expert.down_proj.weight": PLANAR_INT8_CODEC,
+    }
+    wg, sg, wg_ref = _quant_np(rng, (e, d_int, d_hid), group_size)
+    wu, su, wu_ref = _quant_np(rng, (e, d_int, d_hid), group_size)
+    wd, sd, wd_ref = _quant_np(rng, (e, d_hid, d_int), group_size)
+    swg, ssg, swg_ref = _quant_np(rng, (d_int, d_hid), group_size)
+    swu, ssu, swu_ref = _quant_np(rng, (d_int, d_hid), group_size)
+    swd, ssd, swd_ref = _quant_np(rng, (d_hid, d_int), group_size)
+    weights = {
+        "switch_mlp.gate_proj.weight": wg,
+        "switch_mlp.gate_proj.qscale": sg,
+        "switch_mlp.up_proj.weight": wu,
+        "switch_mlp.up_proj.qscale": su,
+        "switch_mlp.down_proj.weight": wd,
+        "switch_mlp.down_proj.qscale": sd,
+        "shared_expert.gate_proj.weight": swg,
+        "shared_expert.gate_proj.qscale": ssg,
+        "shared_expert.up_proj.weight": swu,
+        "shared_expert.up_proj.qscale": ssu,
+        "shared_expert.down_proj.weight": swd,
+        "shared_expert.down_proj.qscale": ssd,
+        "gate.weight": mx.array(rng.standard_normal((e, d_hid)).astype(np.float32) * 0.1),
+        "shared_expert_gate.weight": mx.array(rng.standard_normal((1, d_hid)).astype(np.float32) * 0.1),
+    }
+    assert install_kquant_modules(blk, meta, hf_weights=weights) == 6
+    blk.load_weights(list(weights.items()), strict=True)
+    blk.eval()
+    assert install_fused_moe_glu(blk) == 1
+
+    ref_blk = _MoeBlock()
+    ref_blk.gate.weight = weights["gate.weight"]
+    ref_blk.shared_expert_gate.weight = weights["shared_expert_gate.weight"]
+    ref_blk.switch_mlp.gate_proj.weight = mx.array(wg_ref, dtype=mx.float32)
+    ref_blk.switch_mlp.up_proj.weight = mx.array(wu_ref, dtype=mx.float32)
+    ref_blk.switch_mlp.down_proj.weight = mx.array(wd_ref, dtype=mx.float32)
+    ref_blk.shared_expert.gate_proj.weight = mx.array(swg_ref, dtype=mx.float32)
+    ref_blk.shared_expert.up_proj.weight = mx.array(swu_ref, dtype=mx.float32)
+    ref_blk.shared_expert.down_proj.weight = mx.array(swd_ref, dtype=mx.float32)
+    ref_blk.eval()
+
+    # t=32 -> rows=256 (< 4096); t=512 -> rows=4096 (hits single-quant shared-x8 fast path).
+    for t in (32, 512):
+        x = mx.array(rng.standard_normal((1, t, d_hid)).astype(np.float32) * 0.4).astype(mx.bfloat16)
+        mx.eval(x)
+        ref = ref_blk(x.astype(mx.float32))
+        got = blk(x)
+        mx.eval(got, ref)
+        assert _rel(got, np.array(ref.astype(mx.float32))) < 4e-2, f"fused t={t}"
+
+    # Verify older-kq fallback when planar_int8_gather_seg_glu / glu_matmul are absent.
+    x_fb = mx.array(rng.standard_normal((1, 64, d_hid)).astype(np.float32) * 0.4).astype(mx.bfloat16)
+    mx.eval(x_fb)
+    ref_fb = ref_blk(x_fb.astype(mx.float32))
+    monkeypatch.delattr(kq, "planar_int8_gather_seg_glu", raising=False)
+    monkeypatch.delattr(kq, "planar_int8_glu_matmul", raising=False)
+    got_fb = blk(x_fb)
+    mx.eval(got_fb, ref_fb)
+    assert _rel(got_fb, np.array(ref_fb.astype(mx.float32))) < 4e-2

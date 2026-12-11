@@ -784,3 +784,167 @@ def test_off_the_ckpt_tier_a_short_row_runs_as_before(monkeypatch, tier,
     assert short[3] + short[4] > 0
     if width == 32:
         assert max(short[1]) > 1
+
+
+def test_cold_burst_of_normal_rows_groups_and_retires_checkpoints(ckpt):
+    """A contiguous burst of cold non-short-lived rows on a checkpoint-tier
+    model prefills in one group and still stores retirement checkpoints, while
+    a subsequent warm prompt restores alone at B=1."""
+    m = ckpt.manager()
+    prompts = [_prompt(40, i + 1) for i in range(4)]
+    grouped = ckpt.run(m, prompts, [_long() for _ in prompts], max_tokens=2)
+    assert ckpt.widths() == [4]
+    stores, hits = _ckpt_stats(m)
+    assert stores >= 1
+    # A turn-2 continuation of one of the burst rows prefills alone and hits
+    # the stored retirement checkpoint.
+    turn2 = prompts[0] + [tok for tok, _ in grouped[0]] + [9, 10]
+    ckpt.clear()
+    ckpt.run(m, [turn2], [_long()], max_tokens=2)
+    assert ckpt.widths() == [1]
+    assert _ckpt_stats(m)[1] > hits
+    # Each cold-burst row matches prefilling alone.
+    m_ref = ckpt.manager()
+    alone = [ckpt.run(m_ref, [p], [_long()], max_tokens=2)[0] for p in prompts]
+    for g, a in zip(grouped, alone):
+        _close(g, a, _ATOL[mx.float32])
+
+
+def test_qsa_batch_prefill_with_left_padding_matches_single_row():
+    """QSAKVCache.to_batch left-padded prefill keeps padding out of each row's
+    QSAKVCache across multi-chunk prefill (drop >= L, 0 < drop < L, drop == 0),
+    masks left-pad tokens in PLELayer, maintains _prefill_left_pad across
+    filter/extend/merge, and matches single-row prefill logits."""
+    import numpy as np
+
+    from gmlx.models.qwen4_exp import model as q4
+
+    mx.random.seed(0)
+    args = q4.ModelArgs(
+        model_type="qwen4_exp",
+        hidden_size=64,
+        num_hidden_layers=2,
+        intermediate_size=128,
+        num_attention_heads=2,
+        num_key_value_heads=1,
+        head_dim=32,
+        rms_norm_eps=1e-6,
+        vocab_size=64,
+        layer_types=["linear_attention", "full_attention"],
+        linear_num_key_heads=2,
+        linear_num_value_heads=2,
+        linear_key_head_dim=32,
+        linear_value_head_dim=32,
+        linear_conv_kernel_dim=4,
+        hc_count=4,
+        hc_lowrank=32,
+        num_experts=0,
+        compress_ratios=[0, 4],
+        indexer_n_heads=2,
+        indexer_head_dim=32,
+        indexer_budget=16,
+        ple_layer_ids=[0],
+        ple_embed_dim=8,
+        ple_ngram_size=3,
+        ple_heads_per_ngram=4,
+        ple_conv_kernel=4,
+        ple_table_rows=160,
+        ple_layer_multipliers=[23703573157769, 20109073645365, 8052911324071],
+        ple_head_offsets=list(range(0, 160, 20)),
+        ple_head_vocab_sizes=[20] * 8,
+        ple_eos_token_id=63,
+    )
+    m = q4.Model(args)
+    mx.eval(m.parameters())
+    # Row 0: 9 tokens (lpad=0 -> drop == 0 across all chunks).
+    # Row 1: 4 tokens (lpad=5 -> chunk 1 of 3 has drop >= L, chunk 2 of 3 has
+    # 0 < drop < L, chunk 3 of 3 has drop == 0).
+    prompts = [[1, 5, 9, 2, 7, 3, 11, 13, 15], [4, 8, 6, 12]]
+    lpad = [0, 5]
+    padded = mx.array(
+        [[1, 5, 9, 2, 7, 3, 11, 13, 15], [0, 0, 0, 0, 0, 4, 8, 6, 12]],
+        dtype=mx.int32,
+    )
+    bc = ar._make_cache(m, lpad)
+    # Process in 3 chunks of length 3 to hit drop >= L, 0 < drop < L, drop == 0.
+    for c0 in (0, 3, 6):
+        out_b = m(padded[:, c0:c0 + 3], cache=bc)
+    mx.eval(out_b)
+    assert bc[1].offset.tolist() == [9, 4]
+    assert bc[1]._prefill_left_pad is None
+    for i, p in enumerate(prompts):
+        c1 = m.make_cache()
+        out_1 = m(mx.array([p], dtype=mx.int32), cache=c1)
+        mx.eval(out_1)
+        np.testing.assert_allclose(
+            np.array(out_b[i, -1]), np.array(out_1[0, -1]), atol=2e-3)
+
+    # BatchQSAKVCache.filter / extend / merge preserve _prefill_left_pad.
+    b_qsa = q4.BatchQSAKVCache(
+        [q4.QSAKVCache(4), q4.QSAKVCache(4)], prefill_left_pad=[0, 5]
+    )
+    b_qsa.extend(q4.QSAKVCache(4))
+    assert b_qsa._prefill_left_pad == [0, 5, 0]
+    b_qsa.filter([1, 2])
+    assert b_qsa._prefill_left_pad == [5, 0]
+    merged = q4.BatchQSAKVCache.merge([q4.QSAKVCache(4), b_qsa])
+    assert merged._prefill_left_pad == [0, 5, 0]
+    b_qsa.filter([1])
+    assert b_qsa._prefill_left_pad is None
+
+
+def test_plain_ckpt_init_cold_burst_rejects_quantized_kv_and_keeps_step_grid():
+    """_plain_ckpt_init on a B>1 cold burst rejects BatchQuantizedKVCache
+    (--kv-bits) and preserves batch.prefill_step_size in snap_grid for valid
+    BatchKVCache + ArraysCache stacks."""
+    from types import SimpleNamespace
+
+    from gmlx.cache.kv_cache import (
+        ArraysCache,
+        BatchKVCache,
+        BatchQuantizedKVCache,
+        KVCache,
+    )
+    from gmlx.spec.ckpt import _plain_ckpt_init
+
+    class _HybridModel:
+        def make_cache(self):
+            return [KVCache(), ArraysCache(size=2)]
+
+    model = _HybridModel()
+    manager = SimpleNamespace(block_size=16)
+
+    def _make_batch(live_caches, *, step_size=64):
+        meta = [
+            {"prefix_len": 0, "full_input_ids": list(range(1, 25))},
+            {"prefix_len": 0, "full_input_ids": list(range(25, 49))},
+        ]
+        return SimpleNamespace(
+            model=model,
+            uids=[1, 2],
+            prompt_cache=live_caches,
+            prefill_step_size=step_size,
+            _apc_manager=manager,
+            _apc_mode="exact",
+            _apc_meta=meta,
+            _apc_harvest_enabled=True,
+            _right_pad_per_row=None,
+            _inputs_embeds=mx.zeros((2, 24, 8)),
+        )
+
+    # 1. Quantized live KV cache (--kv-bits) must be rejected (no stashes).
+    q_batch = _make_batch(
+        [BatchQuantizedKVCache([0, 0], group_size=64, bits=8), ArraysCache(size=2)]
+    )
+    _plain_ckpt_init(q_batch)
+    assert q_batch._apc_harvest_enabled is False
+    assert getattr(q_batch.prompt_cache[0], "_kq_apc_retire_multi", None) is None
+
+    # 2. Unquantized BatchKVCache + ArraysCache arms stashes with lcm(step, bs).
+    ok_batch = _make_batch([BatchKVCache([0, 0]), ArraysCache(size=2)], step_size=64)
+    _plain_ckpt_init(ok_batch)
+    assert ok_batch._apc_harvest_enabled is False
+    stashes = getattr(ok_batch.prompt_cache[0], "_kq_apc_retire_multi", None)
+    assert stashes is not None and set(stashes) == {1, 2}
+    assert stashes[1]["layout"] == ("kv", "arr")
+    assert stashes[1]["snap_grid"] == 64

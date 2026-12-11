@@ -306,6 +306,8 @@ def _pi8_seg_glu_down(
     scores: mx.array,
     sm: Any,
     act: str,
+    x8_u: Optional[mx.array] = None,
+    xs_u: Optional[mx.array] = None,
 ) -> mx.array:
     """Sorted segmented MoE prefill for planar INT8 experts."""
     wg, sg = sm.gate_proj["weight"], sm.gate_proj["qscale"]
@@ -322,22 +324,41 @@ def _pi8_seg_glu_down(
     tr = 32 if t_tokens <= 512 else 64
     tmap, cnt = kq.expert_tile_map(sorted_e, e, tile_rows=tr)
 
-    # Quantize unique x rows once and gather into sorted order for both gate and up.
+    # Quantize unique x rows once for gate+up (reusing caller's x8_u if given).
     gate_g = sg.shape[-1] if sg.ndim == 3 else 1
     up_g = su.shape[-1] if su.ndim == 3 else 1
-    nax_fn = getattr(kq, "nax_available", None)
-    use_preq = (
-        mx.default_device().type == mx.DeviceType.gpu
-        and callable(nax_fn)
-        and bool(nax_fn())
-        and hasattr(kq, "int8_quantize_rows")
+    if x8_u is None or xs_u is None:
+        nax_fn = getattr(kq, "nax_available", None)
+        use_preq = (
+            mx.default_device().type == mx.DeviceType.gpu
+            and callable(nax_fn)
+            and bool(nax_fn())
+            and hasattr(kq, "int8_quantize_rows")
+            and gate_g == up_g
+            and rows >= 4096
+            and x_act.dtype in (mx.bfloat16, mx.float16, mx.float32)
+        )
+        if use_preq:
+            gs_opt = (k_in // gate_g) if gate_g > 1 else None
+            x8_u, xs_u = kq.int8_quantize_rows(x_act, group_size=gs_opt)
+
+    if (
+        hasattr(kq, "planar_int8_gather_seg_glu")
         and gate_g == up_g
-        and rows >= 4096
-        and x_act.dtype in (mx.bfloat16, mx.float16, mx.float32)
-    )
-    if use_preq:
-        gs_opt = (k_in // gate_g) if gate_g > 1 else None
-        x8_u, xs_u = kq.int8_quantize_rows(x_act, group_size=gs_opt)
+        and sg.dtype == su.dtype
+    ):
+        if x8_u is not None and xs_u is not None:
+            h = kq.planar_int8_gather_seg_glu(
+                x_act, wg, sg, wu, su, tmap, cnt,
+                tile_rows=tr, activation=act,
+                x_rows=x_rows, x8=x8_u, x_scales=xs_u,
+            )
+        else:
+            h = kq.planar_int8_gather_seg_glu(
+                x_act, wg, sg, wu, su, tmap, cnt,
+                tile_rows=tr, activation=act, x_rows=x_rows,
+            )
+    elif x8_u is not None and xs_u is not None:
         x8_s = mx.take(x8_u, x_rows, axis=0)
         xs_s = mx.take(xs_u, x_rows, axis=0)
         g = kq.planar_int8_gather_seg(
@@ -346,6 +367,7 @@ def _pi8_seg_glu_down(
         u = kq.planar_int8_gather_seg(
             x_act, wu, su, tmap, cnt, tile_rows=tr, x8=x8_s, x_scales=xs_s
         )
+        h = _apply_act(g, u, act)
     else:
         g = kq.planar_int8_gather_seg(
             x_act, wg, sg, tmap, cnt, tile_rows=tr, x_rows=x_rows
@@ -353,8 +375,8 @@ def _pi8_seg_glu_down(
         u = kq.planar_int8_gather_seg(
             x_act, wu, su, tmap, cnt, tile_rows=tr, x_rows=x_rows
         )
+        h = _apply_act(g, u, act)
 
-    h = _apply_act(g, u, act)
     y_sorted = kq.planar_int8_gather_seg(h, wd, sd, tmap, cnt, tile_rows=tr)
     inv_order = mx.argsort(order)
     if hasattr(kq, "gather_mix") and y_sorted.dtype in (mx.bfloat16, mx.float16) and y_sorted.shape[-1] % 4 == 0:
@@ -527,12 +549,74 @@ def install_planar_int8_moe_fusion(model: nn.Module) -> int:
                             scores[:, : self.top_k],
                         )
                 else:
-                    y = _pi8_seg_glu_down(kq, x_act, inds, scores, sm, act)
+                    # Quantize unique x_act rows once when NAX W8A8 runs and
+                    # share (x8_u, xs_u) across routed MoE and shared expert.
+                    sg = sm.gate_proj["qscale"]
+                    su = sm.up_proj["qscale"]
+                    gate_g = sg.shape[-1] if sg.ndim == 3 else 1
+                    up_g = su.shape[-1] if su.ndim == 3 else 1
+                    nax_fn = getattr(kq, "nax_available", None)
+                    x8_u = xs_u = None
+                    if (
+                        mx.default_device().type == mx.DeviceType.gpu
+                        and callable(nax_fn)
+                        and bool(nax_fn())
+                        and hasattr(kq, "int8_quantize_rows")
+                        and gate_g == up_g
+                        and t_tokens * self.top_k >= 4096
+                        and x_act.dtype in (mx.bfloat16, mx.float16, mx.float32)
+                    ):
+                        k_in = sm.gate_proj["weight"].shape[-1]
+                        gs_opt = (k_in // gate_g) if gate_g > 1 else None
+                        x8_u, xs_u = kq.int8_quantize_rows(x_act, group_size=gs_opt)
+
+                    y = _pi8_seg_glu_down(
+                        kq, x_act, inds, scores, sm, act, x8_u=x8_u, xs_u=xs_u
+                    )
                     if with_shexp:
                         sh = self.shared_expert
-                        sh_y = sh.down_proj(
-                            _apply_act(sh.gate_proj(x_act), sh.up_proj(x_act), act)
+                        sh_pi8 = (
+                            "qscale" in sh.gate_proj
+                            and "qscale" in sh.up_proj
+                            and hasattr(kq, "planar_int8_glu_matmul")
                         )
+                        sh_sg = sh.gate_proj["qscale"] if sh_pi8 else None
+                        sh_su = sh.up_proj["qscale"] if sh_pi8 else None
+                        sh_g = (sh_sg.shape[-1] if sh_sg.ndim == 2 else 1) if sh_sg is not None else 0
+                        sh_u = (sh_su.shape[-1] if sh_su.ndim == 2 else 1) if sh_su is not None else -1
+                        if (
+                            sh_sg is not None
+                            and sh_su is not None
+                            and sh_g == sh_u
+                            and sh_sg.dtype == sh_su.dtype
+                        ):
+                            if x8_u is not None and sh_g == gate_g:
+                                sh_h = kq.planar_int8_glu_matmul(
+                                    x_act,
+                                    sh.gate_proj["weight"],
+                                    sh_sg,
+                                    sh.up_proj["weight"],
+                                    sh_su,
+                                    activation=act,
+                                    x8=x8_u,
+                                    x_scales=xs_u,
+                                )
+                            else:
+                                sh_h = kq.planar_int8_glu_matmul(
+                                    x_act,
+                                    sh.gate_proj["weight"],
+                                    sh_sg,
+                                    sh.up_proj["weight"],
+                                    sh_su,
+                                    activation=act,
+                                )
+                            sh_y = sh.down_proj(sh_h)
+                        else:
+                            sh_y = sh.down_proj(
+                                _apply_act(
+                                    sh.gate_proj(x_act), sh.up_proj(x_act), act
+                                )
+                            )
                         if scores.shape[-1] > self.top_k:
                             sh_y = sh_y * scores[:, self.top_k : self.top_k + 1].astype(
                                 sh_y.dtype
