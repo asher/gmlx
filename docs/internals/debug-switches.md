@@ -276,7 +276,7 @@ fusions.
 | `GMLX_Q4_MOE_BLOCK_ROWS=N` | Widest Flash-Next MoE call that runs the fused kq block (16). `0` keeps the stock bound of 64 gathered rows, 6 rows at top_k 10. |
 | `GMLX_Q4_HC_MIX=0` | Run the Flash-Next low-rank hyper-connection mix as three ops, not one kq op. |
 | `GMLX_Q4_HC_JIT=0` | Run the Qwen4 hyper-connection mix (q8_0 down, float up) as the kq op, not two kernels built for its shapes. Same bits, slower decode. |
-| `GMLX_Q4_HC_FOLD=0` | A one-row Qwen4 step adds each layer output to the streams in a kernel of its own, then runs the kq mix. Same bits, slower decode. |
+| `GMLX_Q4_HC_FOLD=0` | A Qwen4 decode step of 1 to 16 rows adds each layer output to the streams in a kernel of its own, then runs the kq mix. Same bits, slower decode. |
 | `GMLX_Q4_HC_REGROUP=0` | On tensor-op GPUs a one-row Qwen4 step folds the mix in kq's form, not the regrouped sums. Low bits change, slower decode. |
 | `GMLX_Q4_QSA_CORE=0` | Run the Qwen4 decode attention of a float32 query over a float32 copy of the cache rows it reads, not in place. Same bits, slower decode. |
 | `GMLX_Q4_MIXED16=0` | The Qwen4 decode mixer writes no 16-bit row copy for the GDN's k-quant rows, which cast it themselves. Same bits, slower decode. |
@@ -298,13 +298,13 @@ fusions.
 | `GMLX_Q4_GATHER_SEL=0` | A Qwen4 sparse decode gathers K and V through a row index built first, not from the block selection inside the gather kernel. Same bits. |
 | `GMLX_Q4_ATTN_Q16=1` | Round a Qwen4 decode or verify query of float32 streams to the cache's 16-bit dtype before attention. Faster at 4 to 8 rows. Its low bits change. |
 | `GMLX_Q4_FUSED_PAIRS=N` | Most row and expert pairs a Qwen4 MoE call keeps on the fused expert gathers. Default `GMLX_Q4_MOE_BLOCK_ROWS` times top_k, plus one. |
-| `GMLX_Q4_QKVZ_ROWS=0` | A one-row Qwen4 or Flash-Next GDN step runs `in_proj_qkv` and `in_proj_z` as two calls, not one on `attn_qkv_gate`. Same bits, slower. |
+| `GMLX_Q4_QKVZ_ROWS=0` | A Qwen4 or Flash-Next GDN decode or prefill step runs `in_proj_qkv` and `in_proj_z` as two calls, not one on `attn_qkv_gate`. Same bits, slower. |
 | `GMLX_Q4_MOE_TAIL=0` | A Qwen4 MoE layer mixes its experts and shared expert, then adds the result to the residual streams, as separate ops, not one kernel. Same bits, slower. |
 | `GMLX_Q4_MOE_DOWN_TAIL=0` | A Qwen4 MoE layer of 2 to 8 rows runs its q8_0 down gather and the mix after it as two kernels, not one. Same bits, slower decode. |
 | `GMLX_Q4_SILU_MUL=0` | The Qwen4 shared expert of 1 to 4 rows runs its activation and product as separate ops, not one compiled op. Same bits, slower decode. |
 | `GMLX_Q4_MTP_NARROW=0` | The Qwen4 draft head's hyper-connection mixers keep float32 rows for its float projections. Slower drafts. Served tokens are the same: the target verifies them. |
 | `GMLX_GDN_SPLIT_CONV=0` | The fused gated-delta decode joins the conv window into one array first, not reading the cached rows and the new row in place. Same bits. |
-| `GMLX_GDN_DECODE_PARTS=N` | Most threadgroups a value head of the fused gated-delta decode, a power of two (default 8). `=1` runs one threadgroup a head. Same bits; 1 is slower. |
+| `GMLX_GDN_SG=N` | Simdgroups per value head in the fused gated-delta decode kernel (1 to 16, dividing value head dim). Defaults to 8, or 16 on M3+ for small head counts. |
 | `GMLX_F16_HEAD_ROWS=0` | The 2 to 16 row gemv of 16-bit weights (Qwen4 and gated-delta projections, verify heads) runs its first kernel. Same bits, slower. |
 | `GMLX_FUSED_MOE_SWIGLU_OAI=0` | Run MiniMax-M3 MoE layers on the stock expert gathers, with the shared expert as its own MLP. `=1` fuses every codec, even where that is slower. |
 | `GMLX_FUSED_MOE_SITU=0` | Run Kimi K3 and Inkling 2 experts on the stock gathers instead of the fused situ gate and up gather. |

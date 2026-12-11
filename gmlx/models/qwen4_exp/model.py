@@ -250,9 +250,20 @@ class HyperConnection(nn.Module):
                           and self._readers_cast() and _hc_mix_narrow())
                 # A q8_0 down, float32 inject and float up on float32
                 # streams: two kernels built for the shapes, the op's bits.
-                if (types.get("down_type") == "q8_0"
-                        and types.get("inject_type") == ""
-                        and types.get("up_type") == ""):
+                # On kq builds with the half-float MMA epilogue (which also
+                # supports combine_out), kq.hc_lowrank_mix reads up weights
+                # once across B=2..16, so keep hc_jit_mix for rows == 1 (or
+                # mismatched half dtypes, or older kq builds without half-float
+                # MMA).
+                use_jit = (
+                    types.get("down_type") == "q8_0"
+                    and types.get("inject_type") == ""
+                    and types.get("up_type") == ""
+                    and (B * T == 1
+                         or up.weight.dtype != self.norm.weight.dtype
+                         or not _kq_hc_mix_can_combine())
+                )
+                if use_jit:
                     r = _hc_jit_mix(
                         h, self.norm.weight, down.weight, inject.weight,
                         up.weight, self.norm.eps,
@@ -461,6 +472,50 @@ class HyperConnection(nn.Module):
     def foldable(self) -> bool:
         """Whether the mixer has a plan to fold a combine into."""
         return self._fold_plan() is not None
+
+    def kq_foldable(self) -> bool:
+        """Whether kq.hc_lowrank_mix can fold a preceding combine into this
+        mixer on float32 streams (any codec it reads, 1 to 16 rows)."""
+        if self.training or not _kq_hc_mix_has_combine():
+            return False
+        down, up = self.down, self.up
+        inject = self.inject if "inject" in self else None
+        if not ("weight" in down and "weight" in up
+                and inject is not None and "weight" in inject):
+            return False
+        return self._hcmix_types(mx.float32) is not None
+
+    def fold_kq(self, h: mx.array, out: mx.array, prev_inj: mx.array):
+        """Combine ``h + out * prev_inj`` inside ``kq.hc_lowrank_mix`` for
+        1 to 16 rows on float32 streams: returns ``(hn, mixed, inject)``,
+        or None when ineligible."""
+        B, T, hc, D = h.shape
+        if (self.training or not _kq_hc_mix_has_combine()
+                or not (1 <= B * T <= 16)
+                or h.dtype != mx.float32
+                or prev_inj.dtype != mx.float32
+                or prev_inj.shape != (B, T, hc)
+                or out.shape != (B, T, D)):
+            return None
+        down, up = self.down, self.up
+        inject = self.inject if "inject" in self else None
+        if not ("weight" in down and "weight" in up
+                and inject is not None and "weight" in inject):
+            return None
+        types = self._hcmix_types(h.dtype)
+        if types is None:
+            return None
+        if out.dtype != mx.float32 and out.dtype != self.norm.weight.dtype:
+            return None
+        narrow = (self.norm.weight.dtype == mx.bfloat16
+                  and self._readers_cast() and _hc_mix_narrow())
+        kw = dict(types, combine_out=out, combine_inj=prev_inj)
+        if narrow:
+            kw["mixed_dtype"] = self.norm.weight.dtype
+        mixed, inj, hn = _kq_hc_mix()(
+            h, self.norm.weight, down.weight, inject.weight, up.weight,
+            self.norm.eps, **kw)
+        return hn, mixed, inj
 
     def fold(self, h: mx.array, out: mx.array, inject: mx.array, x16=None):
         """``self(_hc_combine(h, out, inject), x16=x16)`` of one row in
@@ -1179,16 +1234,23 @@ class _Pending(NamedTuple):
 
 
 def _mix_after(hc, h: mx.array, out: mx.array, inject: mx.array,
-               x16=None, kern: bool = True, form=None):
+               x16=None, kern: bool = True, form=None, kq_fold: bool = False):
     """(streams, mixed, inject) of ``hc(_hc_combine(h, out, inject))``.
     With ``form`` (the model's, from hc_fold.fold_form at load) one row
-    folds the combine into the mixer (HyperConnection.fold); prefill rows
-    fold combine + norm + inject in HyperConnection.fold_prefill."""
-    if form is not None and kern and h.shape[0] * h.shape[1] == 1:
+    folds the combine into the mixer (HyperConnection.fold); with ``kq_fold``
+    1 to 16 rows on float32 streams fold into ``kq.hc_lowrank_mix``
+    (HyperConnection.fold_kq); prefill rows fold combine + norm + inject in
+    HyperConnection.fold_prefill."""
+    rows = h.shape[0] * h.shape[1]
+    if form is not None and kern and rows == 1:
         r = hc.fold(h, out, inject, x16)
         if r is not None:
             return r
-    if kern and h.shape[0] * h.shape[1] > 16:
+    if kq_fold and kern and 1 <= rows <= 16:
+        r = hc.fold_kq(h, out, inject)
+        if r is not None:
+            return r
+    if kern and rows > 16:
         r = hc.fold_prefill(h, out, inject)
         if r is not None:
             return r
@@ -1473,10 +1535,11 @@ class GatedDeltaNet(nn.Module):
         if not (self._fused_decode and S == 1 and cache is not None
                 and cache[1] is not None and cache[1].shape[0] == B):
             return False
-        if mask is not None and isinstance(mask, mx.array):
-            return False
         import gmlx.upstream.gdn_patches as _gp
 
+        if (mask is not None and isinstance(mask, mx.array)
+                and not _gp._mask_excludes_nothing(mask, cache)):
+            return False
         return (
             _gp._gdn_fused_decode_kernel is not None and _gp.gpu_active()
             and self.head_v_dim % _gp.gdn_sg(B) == 0
@@ -1591,12 +1654,14 @@ class GatedDeltaNet(nn.Module):
                              conv=rec[-1][9], records=rec[-1][11])
             gdn_sink.append(entry)
             return out
-        from gmlx.upstream.gdn_patches import kquant_multi_or
+        from gmlx.upstream.gdn_patches import _qkvz_prefill, kquant_multi_or
 
-        qz = kquant_multi_or(
-            (self.in_proj_qkv, self.in_proj_z), inputs,
-            lambda left: [lin(inputs) for lin in left], prefill=True,
-            small_rows=(1, 16))
+        qz = _qkvz_prefill(self, inputs)
+        if qz is None:
+            qz = kquant_multi_or(
+                (self.in_proj_qkv, self.in_proj_z), inputs,
+                lambda left: [lin(inputs) for lin in left], prefill=True,
+                small_rows=(1, 16))
         qkv, z = qz if qz is not None else (self.in_proj_qkv(inputs),
                                             self.in_proj_z(inputs))
         z = z.reshape(B, S, self.num_v_heads, self.head_v_dim)
@@ -1758,6 +1823,29 @@ def _kq_hc_mix():
 
 
 _kq_hc_mix_narrows = None
+_kq_hc_mix_combines = None
+
+
+def _kq_hc_mix_can_combine() -> bool:
+    """True when kq's hc_lowrank_mix accepts combine_out/combine_inj (and
+    includes the half-float front_fn/epilogue_mma fast paths)."""
+    global _kq_hc_mix_combines
+    if _kq_hc_mix_combines is None:
+        ok = False
+        if _kq_hc_mix() is not None:
+            import mlx_kquant as _kq
+            ok = "combine_out" in (_kq.hc_lowrank_mix.__doc__ or "")
+        _kq_hc_mix_combines = ok
+    return _kq_hc_mix_combines
+
+
+def _kq_hc_mix_has_combine() -> bool:
+    """True when kq's hc_lowrank_mix supports combine folding and HC fold
+    is enabled (``GMLX_Q4_HC_FOLD=0`` disables)."""
+    if not _kq_hc_mix_can_combine():
+        return False
+    from gmlx.envflags import env_bool
+    return env_bool("GMLX_Q4_HC_FOLD", True)
 
 
 def _hc_mix_narrow() -> bool:
@@ -1794,6 +1882,7 @@ def _mixed_row_readers_cast(layer, which: str) -> bool:
     reads 16-bit queries and block keys either way, so a bfloat16 row only
     moves selections near the cut, past the sparse boundary. A GDN's op
     chain keeps its conv state in the stream dtype (``_gdn_stream``)."""
+    from gmlx.load.planar_int8 import KQuantInt8Linear
     from gmlx.upstream.gdn_patches import _kquant_linear_cls
 
     if layer.__dict__.get("_rows_narrow", False):
@@ -1801,7 +1890,7 @@ def _mixed_row_readers_cast(layer, which: str) -> bool:
     wire = _kquant_linear_cls()
 
     def cast(*mods) -> bool:
-        return all(type(m) is wire for m in mods)
+        return all(type(m) in (wire, KQuantInt8Linear) for m in mods)
 
     if which == "ffn":
         act = getattr(layer.mlp, "kq_f32_act", None)
@@ -5804,7 +5893,8 @@ def _fused_qsa_whole(layer, h, c, mask, positions, table):
     return W.commit(c, outs, L, nb_new)
 
 
-def _fused_gdn_decode(layer, h, c, *, pend: bool = False, fold=None):
+def _fused_gdn_decode(layer, h, c, *, pend: bool = False, fold=None,
+                      kq_fold: bool = False):
     """One gated-delta layer of a one-token decode step through its
     recorded graph, or None where the plain call must run (the cases of
     _fused_gdn_verify, and a step the one-kernel decode does not take).
@@ -5842,8 +5932,8 @@ def _fused_gdn_decode(layer, h, c, *, pend: bool = False, fold=None):
     cand = ([h.h, h.out, h.inject] if is_pend_in else [h]) + [slots[0], slots[1]]
     if rp is not None:
         cand += [rp[1], *rp[2], rp[3]]
-    key = ("decode", is_pend_in, pend, fold is not None, rp is not None,
-           tuple((a.shape, a.dtype) for a in cand))
+    key = ("decode", is_pend_in, pend, fold is not None, bool(kq_fold),
+           rp is not None, tuple((a.shape, a.dtype) for a in cand))
     rec = table.get(key)
     if rec is None:
         table[key] = "plain" if _layer_has_lora(layer) else False
@@ -5856,14 +5946,14 @@ def _fused_gdn_decode(layer, h, c, *, pend: bool = False, fold=None):
         if is_pend_in:
             hp, mixed, inject = _mix_after(
                 layer.hc_attn, h.h, h.out, h.inject, x16=x16, kern=True,
-                form=fold)
+                form=fold, kq_fold=kq_fold)
         else:
             hp = h
             mixed, inject = layer.hc_attn(h, x16=x16)
         gout = gdn(mixed, mask=None, cache=c,
                    x16=x16[0] if x16 else None)
         h2, mixed, inject = _mix_after(layer.hc_ffn, hp, gout, inject,
-                                       kern=True, form=fold)
+                                       kern=True, form=fold, kq_fold=kq_fold)
         out = _mlp_combine(layer, h2, mixed, inject, kern=True, pend=pend)
         if getattr(c, "_gdn_replay", None) is not None:
             return out
@@ -6389,13 +6479,15 @@ _QKVZ_CODECS = frozenset({"q8_0", "q6_k", "q5_k", "q4_k"})
 
 
 def _join_qkvz_rows(gdn) -> bool:
-    """Arm a GDN layer's one-row in_proj_qkv and in_proj_z as one call on
-    the file's merged attn_qkv_gate rows, which the two members view
+    """Arm a GDN layer's in_proj_qkv and in_proj_z as one call on the
+    file's merged attn_qkv_gate rows, which the two members view
     (gguf_layout.take_joined_rows): no copy, no added memory, the bits of
-    the two calls. ``GMLX_Q4_QKVZ_ROWS=0`` keeps the two calls."""
+    the two calls. Supports k-quant and flat half-float linears.
+    ``GMLX_Q4_QKVZ_ROWS=0`` keeps the two calls."""
     from gmlx.envflags import env_bool
     from gmlx.load.gguf_layout import take_joined_rows
-    from gmlx.load.row_fusion import view_kquant_rows
+    from gmlx.load.planar_int8 import KQuantInt8Linear, view_int8_rows
+    from gmlx.load.row_fusion import view_float_rows, view_kquant_rows
 
     if "_qkvz_rows" in gdn.__dict__:
         return True
@@ -6409,8 +6501,18 @@ def _join_qkvz_rows(gdn) -> bool:
     if merged is None or not env_bool("GMLX_Q4_QKVZ_ROWS", True):
         return False
     fused = view_kquant_rows((qm, zm), merged, gdn.hidden_size)
-    if fused is None or fused.kquant_type not in _QKVZ_CODECS:
-        return False
+    if fused is not None:
+        if fused.kquant_type not in _QKVZ_CODECS:
+            return False
+    elif type(qm) is KQuantInt8Linear and type(zm) is KQuantInt8Linear:
+        merged_qs = take_joined_rows(qm.qscale, zm.qscale)
+        fused = view_int8_rows((qm, zm), merged, merged_qs)
+        if fused is None:
+            return False
+    else:
+        fused = view_float_rows((qm, zm), merged, (nn.Linear, _F32RowLinear))
+        if fused is None:
+            return False
     fused.eval()
     gdn.__dict__["_qkvz_rows"] = (fused, wq.shape[0], qm, zm, wq, wz)
     return True
@@ -6447,12 +6549,13 @@ def prepare_runtime(model) -> dict:
             counts["gdn_fused_verify"] += int(fused_verify)
             if fused and cat_ba and _gp._gdn_try_cat_ba(m):
                 counts["gdn_ba_cat"] += 1
-            if fused and _join_qkvz_rows(m):
-                counts["gdn_qkvz_rows"] = counts.get("gdn_qkvz_rows", 0) + 1
+    counts["f32_row_linear"] = _f32_row_linears(model)
+    for m in model.modules():
+        if isinstance(m, GatedDeltaNet) and fused and _join_qkvz_rows(m):
+            counts["gdn_qkvz_rows"] = counts.get("gdn_qkvz_rows", 0) + 1
     from gmlx.load.gguf_layout import clear_joined_rows
 
     clear_joined_rows()
-    counts["f32_row_linear"] = _f32_row_linears(model)
     # On qwen4exp blocks with q8_0 routed experts and a half-float shared
     # expert, _moe_tail_kern (1 row) and _moe_down_tail_kern (2..8 rows when
     # inter is a non-zero multiple of 256) fuse the HC combine; from 9 rows
@@ -6625,21 +6728,28 @@ class DecoderLayer(nn.Module):
 
     def __call__(self, h, input_ids: mx.array, mask=None, cache=None,
                  ple_table=None, gdn_sink=None, positions=None,
-                 fold=None, pend: bool = False):
+                 fold=None, pend: bool = False, kq_fold: bool = False):
         """``h``: the streams, or the layer before's last combine as a
         _Pending, which the first mixer folds in. ``fold``: the form of
         hc_fold the model read for this forward of one row, or None for
-        no fold. With ``pend`` this layer's last combine may come back as
-        a _Pending."""
+        no fold. ``kq_fold``: fold combines into kq.hc_lowrank_mix for
+        1 to 16 rows. With ``pend`` this layer's last combine may come
+        back as a _Pending."""
         comb = None
         if isinstance(h, _Pending):
+            rows_p = h.h.shape[0] * h.h.shape[1]
             prefill_pend = (
                 not self.training and not _prof_on(h.h.shape[1])
-                and h.h.shape[0] * h.h.shape[1] > 16
+                and rows_p > 16
                 and self.hc_attn.fold_prefill_ok(
                     h.h.dtype, h.h.shape[2], h.h.shape[3]))
+            kq_pend = (
+                kq_fold and not self.training and not _prof_on(h.h.shape[1])
+                and 1 <= rows_p <= 16
+                and h.h.dtype == mx.float32
+                and self.hc_attn.kq_foldable())
             if ("ple" in self or self.training or _prof_on(h.h.shape[1])
-                    or (fold is None and not prefill_pend)):
+                    or (fold is None and not kq_pend and not prefill_pend)):
                 h = h.resolve(kern=not self.training)
             else:
                 comb, h = h, h.h
@@ -6661,7 +6771,7 @@ class DecoderLayer(nn.Module):
                and not self.training and _mixed16() else None)
         if comb is not None:
             h, mixed, inject = _mix_after(self.hc_attn, *comb, x16=x16,
-                                          form=fold)
+                                          form=fold, kq_fold=kq_fold)
         else:
             mixed, inject = self.hc_attn(h, x16=x16)
         if prof:
@@ -6678,10 +6788,13 @@ class DecoderLayer(nn.Module):
             t0 = _prof_mark("gdn" if self.is_linear else "attn", li, out, t0)
         if not prof:
             h, mixed, inject = _mix_after(self.hc_ffn, h, out, inject,
-                                          kern=not self.training, form=fold)
+                                          kern=not self.training, form=fold,
+                                          kq_fold=kq_fold)
             return _mlp_combine(
                 self, h, mixed, inject, kern=not self.training,
                 pend=pend and (fold is not None
+                               or (kq_fold and 1 <= h.shape[0] * h.shape[1] <= 16
+                                   and h.dtype == mx.float32)
                                or (h.shape[0] * h.shape[1] > 16
                                    and h.dtype in (mx.float16, mx.bfloat16)
                                    and _hc_kerns() is not None)))
@@ -6735,6 +6848,18 @@ class Qwen4ExpModel(nn.Module):
                 i + 1 < len(ls) and "ple" not in ls[i + 1]
                 and ls[i + 1].hc_attn.foldable() for i in range(len(ls))))
             self.__dict__["_hc_fold_next"] = c
+        return c[1]
+
+    def _kq_fold_next(self) -> tuple:
+        """Per layer, whether its last combine may fold into the next layer's
+        hc_attn via kq.hc_lowrank_mix(combine_out=..., combine_inj=...)."""
+        c = self.__dict__.get("_hc_kq_fold_next")
+        if c is None or c[0] != _VERIFY_EPOCH:
+            ls = self.layers
+            c = (_VERIFY_EPOCH, tuple(
+                i + 1 < len(ls) and "ple" not in ls[i + 1]
+                and ls[i + 1].hc_attn.kq_foldable() for i in range(len(ls))))
+            self.__dict__["_hc_kq_fold_next"] = c
         return c[1]
 
     def __call__(self, inputs: mx.array, cache=None, input_embeddings=None,
@@ -6794,6 +6919,10 @@ class Qwen4ExpModel(nn.Module):
                 and T == 1 and B == 1 and not pipeline
                 and not vpipe and not self.training else None)
         nxt = self._fold_next() if fold is not None else None
+        kq_fold = (gdn_sink is None and 1 <= B * T <= 16
+                   and not pipeline and not vpipe and not self.training
+                   and _kq_hc_mix_has_combine())
+        kq_nxt = self._kq_fold_next() if kq_fold else None
         from gmlx.upstream.gdn_patches import _mask_excludes_nothing as _gdn_noop
         n_layers = len(self.layers)
         for li, (layer, c) in enumerate(zip(self.layers, cache)):
@@ -6816,7 +6945,8 @@ class Qwen4ExpModel(nn.Module):
                     h = h.resolve()
                 h = _VERIFY_LAYER_HOOK(li, h)
             next_gdn_fold = (
-                fold is not None and nxt[li] and li + 1 < n_layers
+                ((fold is not None and nxt[li]) or (kq_fold and kq_nxt[li]))
+                and li + 1 < n_layers
                 and li not in cap_ids
                 and self.layers[li + 1].is_linear
                 and "ple" not in self.layers[li + 1])
@@ -6888,18 +7018,22 @@ class Qwen4ExpModel(nn.Module):
                     else:
                         hp = h
                     out = _fused_gdn_decode(layer, hp, c, pend=next_gdn_fold,
-                                            fold=fold)
+                                            fold=fold, kq_fold=kq_fold)
                     if out is None and "ple" in layer:
                         # The PLE block has run: the rest of the layer.
-                        mixed, inject = layer.hc_attn(hp)
+                        x16 = ([] if B == 1 and _mixed16() else None)
+                        mixed, inject = layer.hc_attn(hp, x16=x16)
                         gout = layer.linear_attn(
                             mixed, mask=None, cache=c,
-                            stream_dtype=_gdn_stream(layer, hp, mixed))
+                            stream_dtype=_gdn_stream(layer, hp, mixed),
+                            x16=x16[0] if x16 else None)
                         out, mixed, inject = _mix_after(
                             layer.hc_ffn, hp, gout, inject,
-                            kern=not layer.training)
+                            kern=not layer.training, form=fold,
+                            kq_fold=kq_fold)
                         out = _mlp_combine(layer, out, mixed, inject,
-                                           kern=not layer.training)
+                                           kern=not layer.training,
+                                           pend=next_gdn_fold)
                 elif (not layer.is_linear and "ple" not in layer
                         and type(c) in (QSAKVCache, BatchQSAKVCache)
                         and "indexer" in layer.self_attn):
@@ -6923,10 +7057,11 @@ class Qwen4ExpModel(nn.Module):
                 and self.layers[li + 1].hc_attn.fold_prefill_ok(
                     h_cur.dtype, h_cur.shape[2], h_cur.shape[3]))
             pend = ((fold is not None and nxt[li] and li not in cap_ids)
+                    or (kq_fold and kq_nxt[li] and li not in cap_ids)
                     or prefill_pend)
             h = layer(h, inputs, mask=mask, cache=c, ple_table=table,
                       gdn_sink=gdn_sink, positions=position_ids, fold=fold,
-                      pend=pend)
+                      pend=pend, kq_fold=kq_fold)
             if isinstance(h, _Pending) and not pend:
                 h = h.resolve()
             tap = h.mean(axis=2) if li in cap_ids else None

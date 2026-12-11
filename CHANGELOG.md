@@ -8,6 +8,8 @@ adhere to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- Zero-copy planar INT8 GGUF loading (`GGML_TYPE_I8` + `.qscale`), including
+  fused MoE decode and prefill, `attn_qkv_gate` views, and MTP/DFlash 2 heads.
 - `scripts/check_static.py` runs the CI static suite locally (ruff, vendor
   checks, docs, test timing, coverage, and pyright, with optional `--docs`
   and `--tests` modes), and `scripts/gate.py run` runs the static checks
@@ -19,6 +21,8 @@ adhere to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Changed
 
+- Qwen4-35B-A3B and flat bfloat16 GGUF models fuse hyper-connection combines,
+  `in_proj_qkv` and `in_proj_z` row views, and single-threadgroup GDN decode.
 - MoE models with K-quant routed experts and bfloat16 or float16 shared
   experts (such as Qwen4-35B-A3B UD-Q8_K_XL) fold their shared experts into
   the fused MoE gathers and avoid per-batch weight rereads in verify
