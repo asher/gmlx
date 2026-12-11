@@ -31,9 +31,10 @@ import urllib.parse
 from pathlib import Path
 from typing import Callable, Collection
 
-from gmlx.config import (AGENT_DEPS_TARGET, ConfigError, LaunchCfg, agent_deps_volume,
-                         agent_name, config_key, launch_block_enables, load_launch_settings,
-                         normal_guest_target, parse_volume_spec, target_label)
+from gmlx.config import (AGENT_DEPS_TARGET, LAUNCH_RUNTIMES, ConfigError, LaunchCfg,
+                         agent_deps_volume, agent_name, config_key, launch_block_enables,
+                         load_launch_settings, normal_guest_target, parse_volume_spec,
+                         target_label)
 from gmlx.container import cli, confine, images, notices, runtime, session, settings, web_ports
 from gmlx.container.cli import ContainerError
 from gmlx.container.settings import Mount, SettingsError
@@ -42,6 +43,8 @@ from gmlx.container.text import printable, printable_lines
 # Flags that only mean something in container mode, by argparse dest.
 CONTAINER_FLAGS = {"mount": "--mount", "mount_cwd": "--mount-cwd", "image": "--image",
                    "rebuild": "--rebuild", "reseed": "--reseed", "network": "--network",
+                   "cpus": "--cpus", "memory": "--memory", "env": "--env",
+                   "forward": "--forward",
                    "shell": "--shell", "remove_home": "--remove-home", "detach": "--detach",
                    "stop": "--stop", "seed_instructions": "--seed-instructions"}
 # Flags a launch that joins a running session ignores, since that session
@@ -57,6 +60,7 @@ _JOIN_IGNORED = {
 _JOIN_REFUSED = {
     "provider_id": "gmlx", "config_path": None, "config_only": False,
     "mount": [], "image": None, "rebuild": False, "reseed": False, "network": None,
+    "cpus": None, "memory": None, "env": [], "forward": [],
     "seed_instructions": False,
 }
 # Printable ASCII up to the end of the line, so a URL with a terminal
@@ -106,7 +110,7 @@ def _listed(words: list[str]) -> str:
 
 def _flag_set(a, dest: str) -> bool:
     value = getattr(a, dest, None)
-    if dest == "mount_cwd":           # --mount-cwd and --no-mount-cwd both count
+    if dest in ("mount_cwd", "cpus"):     # --no-mount-cwd sets False; --cpus 0 is int 0
         return value is not None
     return value not in (None, False, [])
 
@@ -180,7 +184,7 @@ def guest_home(home: Path):
     """Point ``HOME`` at the private home while a handler runs, and hide the
     variables that would send it to the user's own files. gmlx's own cache
     and data folders stay on the Mac."""
-    hidden = ("DSH_HOME", "HERMES_HOME")
+    hidden = ("DSH_HOME", "HERMES_HOME", "CODEX_HOME")
     pinned = {"XDG_CACHE_HOME": os.environ.get("XDG_CACHE_HOME") or "~/.cache",
               "XDG_DATA_HOME": os.environ.get("XDG_DATA_HOME") or "~/.local/share"}
     saved = {k: os.environ.get(k) for k in ("HOME", *pinned, *hidden)}
@@ -1513,29 +1517,46 @@ def _remove_home(a, launch_cfg: LaunchCfg, project: str, folder: str | None,
     target = settings.project_dir_path(client, project)
     home = target / "home"
     have_home = home.is_dir() and not home.is_symlink()
-    deps = _deps_volume_offered(launch_cfg, client, project)
-    wanted = [*([deps] if deps else []), *_project_only_volumes(launch_cfg, client, project, deps)]
+    deps = _deps_volumes_offered(launch_cfg, client, project)
+    project_only = _project_only_volumes(launch_cfg, client, project, set(deps))
+    wanted = [*deps, *project_only]
+    # When the service is stopped we cannot check which runtime's volume
+    # exists, so name only the active runtime's volume when configured.
+    agent_rt = _runtime_agent(launch_cfg, client)
+    if agent_rt is not None and agent_rt.runtime:
+        active = _deps_volume_name(client, agent_rt.runtime, project)
+        unchecked_deps = [d for d in deps if d == active]
+    else:
+        unchecked_deps = deps
+    unchecked_wanted = [*unchecked_deps, *project_only]
     # The volumes are looked for only when the service runs, since a stopped
     # service cannot delete them either.
     found: list[cli.Volume] = []
     unchecked = None
     if wanted:
-        one = len(wanted) == 1
-        what = (f"the dependency volume {deps}" if wanted == [deps]
-                else f"the volume{'' if one else 's'} {_listed(wanted)}")
-        was = "was" if one else "were"
         if not _checked_program():
-            unchecked = (f"[launch] Apple container is not installed, so {what} {was} not "
-                         "looked for. Install it with: brew install container. Then run "
-                         "--remove-home again.")
+            if unchecked_wanted:
+                one = len(unchecked_wanted) == 1
+                what = (f"the dependency volume {unchecked_deps[0]}"
+                        if len(unchecked_deps) == 1 and unchecked_wanted == unchecked_deps
+                        else f"the volume{'' if one else 's'} {_listed(unchecked_wanted)}")
+                was = "was" if one else "were"
+                unchecked = (f"[launch] Apple container is not installed, so {what} {was} not "
+                             "looked for. Install it with: brew install container. Then run "
+                             "--remove-home again.")
         elif cli.service().running:
             have = {v.name: v for v in cli.volume_list() if v.labels.get(cli.LAUNCH_LABEL) == "1"}
             found = [have[name] for name in wanted if name in have]
-        else:
+        elif unchecked_wanted:
+            one = len(unchecked_wanted) == 1
+            what = (f"the dependency volume {unchecked_deps[0]}"
+                    if len(unchecked_deps) == 1 and unchecked_wanted == unchecked_deps
+                    else f"the volume{'' if one else 's'} {_listed(unchecked_wanted)}")
+            was = "was" if one else "were"
             unchecked = (f"[launch] the container service is stopped, so {what} {was} not "
                          "looked for. Start it with: container system start. Then run "
                          f"--remove-home again, or delete {'the volume' if one else 'them'} "
-                         f"with: container volume delete {' '.join(wanted)}")
+                         f"with: container volume delete {' '.join(unchecked_wanted)}")
     if not have_home and not found:
         say(f"[launch] {label} has no private home{where}, so nothing was removed.")
         if unchecked:
@@ -1555,7 +1576,7 @@ def _remove_home(a, launch_cfg: LaunchCfg, project: str, folder: str | None,
         if found:
             # Taken as a launch takes them, so a session that mounts one of
             # the volumes refuses the question, and nothing is removed.
-            mounts = [Mount(v.name, AGENT_DEPS_TARGET if v.name == deps else "/", kind="volume")
+            mounts = [Mount(v.name, AGENT_DEPS_TARGET if v.name in deps else "/", kind="volume")
                       for v in found]
             held.extend(session.lock_volumes(mounts))
             session.check_volumes_free(mounts, cli.containers())
@@ -1580,7 +1601,7 @@ def _remove_home(a, launch_cfg: LaunchCfg, project: str, folder: str | None,
         volumes_part = ""
         if len(found) == 1:
             name = names[0]
-            kind = "its dependency volume" if name == deps else "the volume"
+            kind = "its dependency volume" if name in deps else "the volume"
             volumes_part = f"{kind} {name}, {sizes[name]} on the Mac"
         elif found:
             volumes_part = (f"the volumes {_listed([f'{n} ({sizes[n]})' for n in names])} "
@@ -2261,13 +2282,21 @@ def _client_env(client: str, plan, ready, command_cfg, web_port: int | None, *,
 
 
 def _agent_env(plan) -> dict:
-    """The uv variables of a runtime agent, by value: the project folder in
-    the guest, the environment, the cache and the managed Pythons on the
-    dependency volume, the lock rule of a read-only source, and offline
-    mode without a network, so an environment that was never synced fails
-    at once with uv's message. A client plan sets none."""
+    """The runtime variables of a runtime agent, by value: the project folder
+    in the guest, the environment and caches on the dependency volume, the
+    lock rule of a read-only source, and offline mode without a network. A
+    client plan sets none."""
     if plan.source_guest is None:
         return {}
+    if plan.runtime_kind == "node":
+        env = {"GMLX_AGENT_SOURCE": plan.source_guest,
+               "NPM_CONFIG_CACHE": f"{AGENT_DEPS_TARGET}/npm-cache",
+               "PNPM_HOME": f"{AGENT_DEPS_TARGET}/pnpm",
+               "PNPM_STORE_DIR": f"{AGENT_DEPS_TARGET}/pnpm-store"}
+        if plan.network == "none":
+            env["NPM_CONFIG_OFFLINE"] = "true"
+            env["npm_config_offline"] = "true"
+        return env
     env = {"UV_PROJECT": plan.source_guest,
            "UV_PROJECT_ENVIRONMENT": f"{AGENT_DEPS_TARGET}/venv",
            "UV_CACHE_DIR": f"{AGENT_DEPS_TARGET}/cache",
@@ -2310,23 +2339,32 @@ def _runtime_agent(launch_cfg: LaunchCfg, client: str):
     return agent if agent.runtime else None
 
 
-def _deps_volume_offered(launch_cfg: LaunchCfg, client: str, project: str) -> str | None:
-    """The name that launch gives the dependency volume of an agent's
-    project, which --remove-home offers to delete when it exists.
-    The name does not depend on the settings, so a volume that launch made
-    while the agent had runtime is offered after runtime is gone too. None
-    for a client, and for a name that the agent's volumes list at the
-    dependency folder, which is the user's."""
-    if agent_name(client) is None:
-        return None
-    name = parse_volume_spec(agent_deps_volume(client))[0]
+def _deps_volume_name(client: str, runtime: str, project: str) -> str:
+    name = parse_volume_spec(agent_deps_volume(client, runtime))[0]
     if project != settings.PROJECT_DEFAULT:
         name = settings.project_volume_name(name, project)
+    return name
+
+
+def _deps_volumes_offered(launch_cfg: LaunchCfg, client: str, project: str) -> list[str]:
+    """The names that launch gives the dependency volume of an agent's
+    project across runtimes, which --remove-home offers to delete when they
+    exist. Checking every runtime catches a volume that launch made before
+    runtime was changed or removed. Empty for a client, and omits any name
+    that the agent's volumes explicitly list at the dependency folder."""
+    if agent_name(client) is None:
+        return []
+    candidates: list[str] = []
+    for rt in LAUNCH_RUNTIMES:
+        name = _deps_volume_name(client, rt, project)
+        if name not in candidates:
+            candidates.append(name)
     try:
         configured = [*launch_cfg.container.volumes, *launch_cfg.agent(client).volumes]
     except KeyError:
-        return name
+        return candidates
     named = set(_project_volumes(launch_cfg, client, project))
+    user_owned: set[str] = set()
     for spec in configured:
         try:
             volume, target, _ = parse_volume_spec(spec)
@@ -2334,13 +2372,13 @@ def _deps_volume_offered(launch_cfg: LaunchCfg, client: str, project: str) -> st
             continue
         if spec in named:
             volume = settings.project_volume_name(volume, project)
-        if volume == name and normal_guest_target(target) == AGENT_DEPS_TARGET:
-            return None
-    return name
+        if normal_guest_target(target) == AGENT_DEPS_TARGET:
+            user_owned.add(volume)
+    return [name for name in candidates if name not in user_owned]
 
 
 def _project_only_volumes(launch_cfg: LaunchCfg, client: str, project: str,
-                          offered: str | None) -> list[str]:
+                          offered: Collection[str]) -> list[str]:
     """The names of the volumes, other than ``offered``, that a volumes
     entry of the target's own names for this project, and that no other
     target or project uses. --remove-home deletes them with the home. The
@@ -2354,7 +2392,7 @@ def _project_only_volumes(launch_cfg: LaunchCfg, client: str, project: str,
             name = settings.project_volume_name(parse_volume_spec(spec)[0], project)
         except ConfigError:
             continue
-        if name != offered and users.get(name, set()) <= {(client, project)}:
+        if name not in offered and users.get(name, set()) <= {(client, project)}:
             names.append(name)
     return list(dict.fromkeys(names))
 
@@ -2389,21 +2427,25 @@ def volume_users(launch_cfg: LaunchCfg) -> dict[str, set[tuple[str, str]]]:
 
 
 def _ignored_env_lines(launch_cfg: LaunchCfg, client: str, names: list[str],
-                       env_values: dict[str, str]) -> list[str]:
+                       env_values: dict[str, str],
+                       cli_env: Collection[str] = ()) -> list[str]:
     """One line for each env entry whose name launch sets in the container
-    itself, so the entry has no effect. An entry of the target's own block
-    should go, and its line prints at every launch. An entry of
-    launch.container.env can serve other targets, so its line prints once
-    and asks for nothing."""
+    itself, so the entry has no effect. An entry from --env or the target's
+    own block prints at every launch. An entry of launch.container.env can
+    serve other targets, so its line prints once and asks for nothing."""
     try:
         own_block = launch_cfg.agent(client)
     except KeyError:
         own_block = launch_cfg.container.clients.get(client)
     own = set(_split_env(own_block.env)[0]) if own_block is not None else set()
+    cli_names = {n.strip() for n in _split_env(list(cli_env))[0]}
     label = target_label(client)
     lines: list[str] = []
     for name in dict.fromkeys(n for n in names if n in env_values):
-        if name in own:
+        if name in cli_names:
+            lines.append(f"[launch] --env {name} has no effect, because launch sets {name} "
+                         f"in the container for {label}.")
+        elif name in own:
             lines.append(f"[launch] the entry {name} in {config_key(client, 'env')} has no "
                          f"effect, because launch sets {name} in the container for {label}. "
                          "Remove the entry.")
@@ -2422,6 +2464,10 @@ def _split_env(entries: list[str]) -> tuple[list[str], dict[str, str]]:
         names.append(name)
         if sep:
             values[name] = value
+        else:
+            # A later bare NAME (such as --env FOO) takes the Mac's value,
+            # replacing an earlier NAME=VALUE from config.
+            values.pop(name, None)
     return names, values
 
 
@@ -2445,14 +2491,16 @@ def _dsh_profile_is_web(a) -> bool:
 
 
 def _web_port(client: str, project: str, cfg, server_port: int, dry: bool,
-              say, targets: Collection[str], moved_line: bool = True) -> web_ports.Choice:
+              say, targets: Collection[str], moved_line: bool = True,
+              extra_forward: Collection[int] = ()) -> web_ports.Choice:
     """The Mac port of the project's web app, from the range of
     :mod:`gmlx.container.web_ports`. The gmlx server's port and the
     forwarded ports are never used. The dry run records nothing. Without
     ``moved_line`` a move from the recorded port prints no line.
     ``targets`` are the configured launch targets, which gmlx launch can
     name in the step that frees a port."""
-    choice = web_ports.choose(client, project, avoid={int(server_port), *cfg.forward},
+    choice = web_ports.choose(client, project,
+                              avoid={int(server_port), *cfg.forward, *extra_forward},
                               record=not dry, configured=set(targets).__contains__)
     port = choice.port
     if choice.moved and moved_line:
@@ -2488,14 +2536,17 @@ def _image_state(image_plan, rebuild: bool, running: bool
     kind, client = image_plan.kind, image_plan.client
     if not running:
         tag = (image_plan.ref if kind == "image"
-               else images.shipped_tag(client, image_plan.packages)
+               else images.shipped_tag(client, image_plan.packages,
+                                       version=image_plan.version, sha256=image_plan.sha256)
                if kind == "shipped" else images.build_repo(client))
         return tag, f"[launch] image {tag}: its state is unknown until the service runs", None
     lines = []
     bases_ready = True
     digests: dict[str, str] = {}
     for base in sorted(image_plan.bases) if kind == "build" else []:
-        info = cli.image_info(images.shipped_tag(base, image_plan.base_packages.get(base, [])))
+        bver, bsha = image_plan.base_versions.get(base, (None, None))
+        info = cli.image_info(images.shipped_tag(base, image_plan.base_packages.get(base, []),
+                                                 version=bver, sha256=bsha))
         if info is not None:
             digests[base] = info.digest
         bases_ready = bases_ready and info is not None
@@ -2506,7 +2557,8 @@ def _image_state(image_plan, rebuild: bool, running: bool
         tag = image_plan.ref
         verb = "pulled again"
     elif kind == "shipped":
-        tag = images.shipped_tag(client, image_plan.packages)
+        tag = images.shipped_tag(client, image_plan.packages,
+                                 version=image_plan.version, sha256=image_plan.sha256)
         verb = "rebuilt"
     elif bases_ready and not rebuild:
         # The tag hashes the build context and the base digests, which
@@ -2528,7 +2580,8 @@ def _image_state(image_plan, rebuild: bool, running: bool
     if info is None:
         return tag, "\n".join(lines), None
     ref = f"{images.repository_of(info.name or tag)}@{info.digest}"
-    return ref, "\n".join(lines), images.ReadyImage(kind, tag, info, ref, "found", client)
+    return ref, "\n".join(lines), images.ReadyImage(kind, tag, info, ref, "found", client,
+                                                    version=image_plan.version)
 
 
 # The checks of the shares and the seeds in one launch share their tables
@@ -2687,7 +2740,9 @@ def _run_locked(a, launch_cfg, cfg, prereqs, held, exec_fn, say, project: str,
     if check.rc is not None:
         return check.rc
     web = _is_web(a)
-    web_choice = (_web_port(client, project, cfg, port, dry, say, launch_cfg.targets())
+    cli_forward = getattr(a, "forward", None) or ()
+    web_choice = (_web_port(client, project, cfg, port, dry, say, launch_cfg.targets(),
+                            extra_forward=cli_forward)
                   if web else None)
     web_port = web_choice.port if web_choice else None
     guest_web_port = _guest_web_port(a, web_port, api_port)
@@ -2705,7 +2760,11 @@ def _run_locked(a, launch_cfg, cfg, prereqs, held, exec_fn, say, project: str,
                                  project=project,
                                  project_volumes=_project_volumes(launch_cfg, client, project),
                                  source=agent.source if agent else None,
-                                 runtime=agent is not None)
+                                 runtime=agent.runtime if agent else False,
+                                 cli_cpus=getattr(a, "cpus", None),
+                                 cli_memory=getattr(a, "memory", None),
+                                 cli_env=getattr(a, "env", None) or (),
+                                 cli_forward=getattr(a, "forward", None) or ())
     settings.check_program(prereqs.binary, [m.source for m in plan.shares if not m.readonly])
     if getattr(a, "seed_instructions", False):
         _add_instruction_seeds(client, plan, say)
@@ -2829,8 +2888,9 @@ def _run_locked(a, launch_cfg, cfg, prereqs, held, exec_fn, say, project: str,
                 say(f"[launch] step 2 of 3: found {ready.tag} in the image store")
             images.forget_unnamed(launch_cfg, say)
             try:
-                # A runtime agent's command is a shell script that runs uv.
-                words = (["uv", "sh"] if agent is not None
+                # A runtime agent's command is a shell script that runs its runtime tool.
+                words = ((["node", "sh"] if agent.runtime == "node" else ["uv", "sh"])
+                         if agent is not None
                          else [cfg.command[0]] if isinstance(cfg.command, list)
                          else [images.image_command(ready, "image", [], a.passthrough)[0][0]]
                          if cfg.command == "image" else [images.CLIENT_BINARY[client]])
@@ -2841,7 +2901,7 @@ def _run_locked(a, launch_cfg, cfg, prereqs, held, exec_fn, say, project: str,
             else:
                 for word in words:
                     images.check_command(ready, word, str(runtime_dir), shell=a.shell,
-                                         say=say, runtime=agent is not None)
+                                         say=say, runtime=agent.runtime if agent is not None else False)
     # Step 9. A server that step 6 started is ready.
     if not started:
         with procname.child_path(server_path):
@@ -2864,7 +2924,8 @@ def _run_locked(a, launch_cfg, cfg, prereqs, held, exec_fn, say, project: str,
             # app had no address before, so the move needs no line.
             web_choice = _web_port(client, project, cfg, int(a.port), dry, say,
                                    launch_cfg.targets(),
-                                   moved_line=web_choice.before is not None)
+                                   moved_line=web_choice.before is not None,
+                                   extra_forward=cli_forward)
             web_port = web_choice.port
             reused = reused or web_choice.reused
         guest_web_port = _guest_web_port(a, web_port, api_port)
@@ -2959,7 +3020,8 @@ def _run_locked(a, launch_cfg, cfg, prereqs, held, exec_fn, say, project: str,
                   **_agent_env(plan)}
     pair_names = [n for n in captured["pairs"] if n not in env_values]
     env_names = list(dict.fromkeys([*pair_names, *(n for n in names if n not in env_values)]))
-    for line in notices.due(_ignored_env_lines(launch_cfg, client, names, env_values),
+    for line in notices.due(_ignored_env_lines(launch_cfg, client, names, env_values,
+                                               cli_env=getattr(a, "env", None) or ()),
                             record=not dry):
         say(line)
     child_env = {**captured["pairs"], **values}

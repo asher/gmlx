@@ -2158,7 +2158,7 @@ def test_the_step_goes_on_the_first_build_line_only(fake_container, tmp_path):
                          "minutes. Later launches reuse it.")
     assert builds[1].startswith("[launch] building ")
     assert sum("step 2 of 3" in line for line in said) == 1
-    assert ("[launch] the build first downloads about 80 MB for the node:24-trixie-slim "
+    assert ("[launch] the build first downloads about 80 MB for the node:26-trixie-slim "
             "base image") in said
 
 
@@ -2176,15 +2176,15 @@ def test_the_shipped_image_installs_only_pinned_versions():
     and sha256, so a build installs what gmlx names."""
     import re
     text = images.SHIPPED_CONTAINERFILE.read_text()
-    assert re.fullmatch(r"docker\.io/library/node:24-trixie-slim@sha256:[0-9a-f]{64}",
+    assert re.fullmatch(r"docker\.io/library/node:26-trixie-slim@sha256:[0-9a-f]{64}",
                         images._node_base())
     assert re.search(r"^ARG PIP_VERSION=\d+(\.\d+)+$", text, re.M)
     assert "releases/latest" not in text and "url_effective" not in text
-    for version in re.findall(r"^ARG VERSION=(\S+)$", text, re.M):
+    for version in re.findall(r"^ARG (?:UV_|PNPM_)?VERSION=(\S+)$", text, re.M):
         assert re.fullmatch(r"\d[\w.-]*", version), version
     for line in re.findall(r"npm install -g [^&;]*", text):
         for pkg in line.split()[3:]:
-            assert re.search(r".@\$VERSION$", pkg), pkg
+            assert re.search(r".@\$\w*VERSION$", pkg), pkg
     installs = re.findall(r"pip install (?:--no-cache-dir|--python \S+) [^;\n]*", text)
     assert len(installs) == 6, installs
     for line in installs:
@@ -2196,9 +2196,11 @@ def test_the_shipped_image_installs_only_pinned_versions():
         assert pkgs and all(re.fullmatch(rf'[\w-]+{pin}|"[\w-]+\[[\w,-]+\]{pin}"', w)
                             for w in pkgs), line
     urls = re.findall(r'"(https://github\.com/[^"]+)"', text)
-    assert len(urls) == 4 and all(re.search(r"/releases/download/v?\$VERSION/", u)
+    assert len(urls) == 4 and all(re.search(r"/releases/download/v?\$(?:UV_)?VERSION/", u)
                                   for u in urls), urls
-    assert len(re.findall(r'echo "[0-9a-f]{64}  \S+" \\\n\s*\| sha256sum -c -', text)) == 4
+    shas = re.findall(r"^ARG (?:UV_)?SHA256=([0-9a-f]{64})$", text, re.M)
+    assert len(shas) == 4
+    assert len(re.findall(r'echo "\$(?:UV_)?SHA256  \S+" \\\n\s*\| sha256sum -c -', text)) == 4
 
 
 def test_the_shipped_image_upgrades_the_base_packages():
@@ -2229,7 +2231,7 @@ def test_the_install_table_matches_the_shipped_recipe():
     table = (Path(__file__).parents[2] / "docs" / "container-images.md").read_text()
     rows = dict(re.findall(r"^\| `([a-z-]+)` \| `([^`]+)` \|$", table, re.M))
     _, named, _ = images._stages(images.SHIPPED_CONTAINERFILE.read_text())
-    assert len(rows) == 7
+    assert len(rows) == 8
     for client, line in rows.items():
         stage = "\n".join(named[client][1])
         assert line.replace("<version>", "$VERSION") in stage, client
@@ -2254,14 +2256,16 @@ def _recipe(tmp_path, monkeypatch, *edits):
 def test_one_clients_pin_moves_only_its_own_tag(tmp_path, monkeypatch):
     from gmlx.config import LAUNCH_CLIENTS
     before = {c: images.shipped_hash(c, []) for c in LAUNCH_CLIENTS}
-    _recipe(tmp_path, monkeypatch, ("ARG VERSION=2.1.283", "ARG VERSION=2.1.290"),
+    cc_ver = images.shipped_version("claude-code")
+    _recipe(tmp_path, monkeypatch, (f"ARG VERSION={cc_ver}", "ARG VERSION=9.9.9"),
             ("# The image `gmlx", "# A comment changes nothing.\n# The image `gmlx"))
     after = {c: images.shipped_hash(c, []) for c in LAUNCH_CLIENTS}
     assert [c for c in LAUNCH_CLIENTS if after[c] != before[c]] == ["claude-code"]
     _recipe(tmp_path, monkeypatch, ("python3 python3-venv", "python3 python3-venv make"))
     moved = {c for c in LAUNCH_CLIENTS if images.shipped_hash(c, []) != before[c]}
     assert moved == {"hermes", "elia", "open-webui"}
-    _recipe(tmp_path, monkeypatch, ("ARG VERSION=0.12.22", "ARG VERSION=0.12.23"))
+    uv_ver = images.shipped_version("runtime-python")
+    _recipe(tmp_path, monkeypatch, (f"ARG UV_VERSION={uv_ver}", "ARG UV_VERSION=9.9.9"))
     assert {c for c in LAUNCH_CLIENTS
             if images.shipped_hash(c, []) != before[c]} == {"elia", "open-webui"}
     _recipe(tmp_path, monkeypatch, ("less procps", "less procps jq"))
@@ -2270,15 +2274,16 @@ def test_one_clients_pin_moves_only_its_own_tag(tmp_path, monkeypatch):
 
 def test_a_shipped_rebuild_says_why(fake_container, tmp_path, monkeypatch):
     said = []
+    pi_ver = images.shipped_version("pi")
     images.ensure_image(images.ImagePlan("shipped", "pi"), say=said.append)
     assert not any("rebuilding" in line for line in said)      # a first build
     said.clear()
-    _recipe(tmp_path, monkeypatch, ("ARG VERSION=1.0.1", "ARG VERSION=1.0.2"))
+    _recipe(tmp_path, monkeypatch, (f"ARG VERSION={pi_ver}", "ARG VERSION=9.9.9"))
     images.ensure_image(images.ImagePlan("shipped", "pi", packages=["make"]), say=said.append)
-    assert said[0] == ("[launch] rebuilding because gmlx moved pi from 1.0.1 to 1.0.2 and the "
+    assert said[0] == (f"[launch] rebuilding because gmlx moved pi from {pi_ver} to 9.9.9 and the "
                        "packages list changed")
     said.clear()
-    _recipe(tmp_path, monkeypatch, ("ARG VERSION=1.0.1", "ARG VERSION=1.0.2"),
+    _recipe(tmp_path, monkeypatch, (f"ARG VERSION={pi_ver}", "ARG VERSION=9.9.9"),
             ("less procps", "less procps jq"))
     images.ensure_image(images.ImagePlan("shipped", "pi", packages=["make"]), say=said.append)
     assert said[0] == ("[launch] rebuilding because gmlx updated the layers that pi shares "
@@ -2653,3 +2658,54 @@ def test_no_container_call_reads_stdin(fake_container, monkeypatch):
     cli.system_start(kernel=True)
     cli.kernel_set_recommended()
     assert seen == {"system start": subprocess.DEVNULL, "system kernel": subprocess.DEVNULL}
+
+
+def test_client_version_override_passes_build_args_and_rebuilds(fake_container):
+    said = []
+    base_tag = images.shipped_tag("pi", [])
+    override_tag = images.shipped_tag("pi", [], version="9.9.9")
+    assert base_tag != override_tag
+    ready = images.ensure_image(images.ImagePlan("shipped", "pi", version="9.9.9"),
+                                say=said.append)
+    build_cmd = fake_container.calls("build")[-1]
+    assert "VERSION=9.9.9" in build_cmd
+    assert "with pi 9.9.9" in images.describe(ready)
+
+    said.clear()
+    sha = "b" * 64
+    images.ensure_image(images.ImagePlan("shipped", "omp", version="99.0.0", sha256=sha),
+                        say=said.append)
+    omp_build = fake_container.calls("build")[-1]
+    assert "VERSION=99.0.0" in omp_build and f"SHA256={sha}" in omp_build
+
+
+def test_check_container_pins_parses_shipped_containerfile():
+    import importlib.util
+
+    script = Path(__file__).parents[2] / "scripts" / "check_container_pins.py"
+    spec = importlib.util.spec_from_file_location("check_container_pins", script)
+    assert spec and spec.loader
+    mod = importlib.util.module_from_spec(spec)
+    import sys
+    sys.modules["check_container_pins"] = mod
+    spec.loader.exec_module(mod)
+
+    pins = mod.parse_containerfile(images.SHIPPED_CONTAINERFILE.read_text())
+    names = {p.name for p in pins}
+    assert {"base", "pip", "runtime-python", "runtime-node", "open-webui:torch"} <= names
+    assert set(LAUNCH_CLIENTS) <= names
+    by_name = {p.name: p for p in pins}
+    for bin_client in ("runtime-python", "omp", "goose", "aichat"):
+        assert by_name[bin_client].kind == "github"
+        assert by_name[bin_client].current_sha256 and len(by_name[bin_client].current_sha256) == 64
+
+
+def test_node_runtime_command_hint_and_version_build_failure():
+    line = "node is not in this image, " + images._GENERIC_COMMAND_HINT
+    assert "without the Node.js runtime." in images._command_hint(
+        line, "agent-jsbot", runtime="node")
+    assert "without uv." in images._command_hint(line, "agent-pybot", runtime="python")
+    assert "check version in your config" in images._shipped_build_failure(
+        "pi", [], 1, version="1.9.2")
+    assert "check version and sha256 in your config" in images._shipped_build_failure(
+        "omp", [], 1, version="19.5.0")

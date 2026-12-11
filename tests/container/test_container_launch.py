@@ -4768,9 +4768,11 @@ def test_a_runtime_agent_runs_under_the_sync_script_with_the_uv_variables_and_it
     assert [(m.source, m.target, m.size) for m in spec.plan.volumes] == [(name, "/opt/agent", "32G")]
     assert env.calls("volume", "create")[0][-1] == name
     assert not any("--check" in c for c in env.calls("run"))         # uv is the runtime's binary
+    from gmlx.container import images
     summary = env.runs[0]["summary"]
-    assert any(re.match(r"\[launch\] image gmlx\.invalid/launch-runtime-python:[0-9a-f]+ with uv "
-                        r"0\.12\.22", line) for line in summary)
+    uv_ver = re.escape(images.shipped_version("runtime-python") or "")
+    assert any(re.match(rf"\[launch\] image gmlx\.invalid/launch-runtime-python:[0-9a-f]+ with uv "
+                        rf"{uv_ver}", line) for line in summary)
     assert any(line.startswith(f"[launch] volume {name} at /opt/agent (32G limit, ")
                for line in summary)
     assert spec.workdir == proj
@@ -6831,3 +6833,92 @@ def test_a_launch_that_builds_walks_the_build_context_once(env, capsys, monkeypa
     assert env.calls("build") and walks == [ctx]
     # The line of the walk prints once, from the build.
     assert capsys.readouterr().out.count("every context file counts") == 1
+
+
+def test_cli_container_overrides_cpus_memory_env_and_forward(env):
+    assert _run(["pi", "--cpus", "6", "--memory", "8G",
+                 "--env", "FOO=bar", "--env", "BAZ",
+                 "--forward", "5432"]) == 0
+    spec = env.runs[0]["spec"]
+    assert spec.plan.cpus == 6
+    assert spec.plan.memory == "8G"
+    assert "FOO" in spec.env_names and spec.child_env["FOO"] == "bar"
+    assert "BAZ" in spec.env_names
+    assert 5432 in spec.plan.forward
+
+
+def test_cli_container_overrides_validate_and_reject_conflicts(env, capsys):
+    assert _run(["pi", "--cpus", "0"]) != 0
+    assert "--cpus must be a whole number" in capsys.readouterr().err
+    assert _run(["pi", "--memory", "not-a-size"]) != 0
+    assert "not a size" in capsys.readouterr().err
+    assert _run(["pi", "--env", "HOME=/tmp"]) != 0
+    assert "launch sets HOME" in capsys.readouterr().err
+    assert _run(["pi", "--forward", "70000"]) != 0
+    assert "1 to 65535" in capsys.readouterr().err
+    with pytest.raises(SystemExit) as e:
+        launch.cmd_launch(["pi", "--no-container", "--memory", "8G"])
+    assert e.value.code == 2
+
+
+def test_node_runtime_agent_runs_under_node_script_and_volume(env):
+    from gmlx.config import AGENT_NODE_RUN_SCRIPT
+    from gmlx.container import images
+
+    _user_config(env.home, "launch:\n  agents:\n    jsbot:\n      runtime: node\n"
+                           "      command: [index.ts]\n")
+    assert _run(["jsbot"]) == 0
+    spec = env.runs[0]["spec"]
+    proj = os.path.realpath(env.proj)
+    assert spec.command == ["sh", "-c", AGENT_NODE_RUN_SCRIPT, "jsbot", "index.ts"]
+    assert spec.image_ref.startswith("gmlx.invalid/launch-runtime-node@sha256:")
+    assert spec.env_values["GMLX_AGENT_SOURCE"] == proj
+    assert spec.env_values["NPM_CONFIG_CACHE"] == "/opt/agent/npm-cache"
+    assert spec.env_values["PNPM_STORE_DIR"] == "/opt/agent/pnpm-store"
+    assert spec.plan.volumes[0].source.startswith("gmlx-agent-jsbot-node")
+    pnpm_ver = re.escape(images.shipped_version("runtime-node") or "")
+    assert any(re.match(rf"\[launch\] image gmlx\.invalid/launch-runtime-node:[0-9a-f]+ with pnpm "
+                        rf"{pnpm_ver}", line) for line in env.runs[0]["summary"])
+
+
+def test_cli_env_overrides_config_value_and_ignored_notice_cites_cli_flag(
+        env, monkeypatch, capsys):
+    _user_config(env.home, "launch:\n  container:\n    env: [MY_VAR=from-cfg]\n")
+    monkeypatch.setenv("MY_VAR", "from-host")
+    assert _run(["claude-code", "--env", "MY_VAR", "--env", " IS_SANDBOX =0"]) == 0
+    spec = env.runs[0]["spec"]
+    assert "MY_VAR" in spec.env_names and "MY_VAR" not in spec.child_env
+    out = capsys.readouterr().out
+    assert "--env IS_SANDBOX has no effect" in out
+
+
+def test_web_port_avoids_cli_forward_port(env):
+    assert _run(["dsh", "--container", "--forward", "3100"]) == 0
+    assert env.runs[0]["spec"].web_port != 3100
+
+
+def test_remove_home_offers_node_deps_volume_after_runtime_removed(env, monkeypatch):
+    _user_config(env.home, "launch:\n  agents:\n    jsbot:\n      runtime: node\n"
+                           "      command: [index.ts]\n")
+    assert _run(["jsbot"]) == 0
+    vol = settings.project_volume_name("gmlx-agent-jsbot-node", env.project)
+    assert any(v["name"] == vol for v in env.load()["volumes"])
+    # Removing runtime from the agent config still offers its node deps volume.
+    _user_config(env.home, "launch:\n  agents:\n    jsbot:\n      image: docker.io/me/jsbot:1\n"
+                           "      command: [node, index.js]\n")
+    asked = _terminal(monkeypatch, "y")
+    assert _run(["jsbot", "--remove-home"]) == 0
+    assert f"and its dependency volume {vol}" in asked[0]
+    assert not any(v["name"] == vol for v in env.load()["volumes"])
+
+
+def test_remove_home_handles_user_owned_active_runtime_volume(env, capsys):
+    _user_config(env.home, "launch:\n  agents:\n    jsbot:\n      runtime: node\n"
+                           "      command: [index.ts]\n"
+                           "      volumes: [gmlx-agent-jsbot-node:/opt/agent]\n")
+    assert _run(["jsbot", "--remove-home", "--no-mount-cwd"]) == 0
+    assert "nothing was removed" in capsys.readouterr().out
+    env.update(running=False)
+    assert _run(["jsbot", "--remove-home", "--no-mount-cwd"]) == 0
+    out = capsys.readouterr().out
+    assert "nothing was removed" in out and "container volume delete" not in out

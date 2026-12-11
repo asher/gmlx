@@ -36,7 +36,7 @@ from pathlib import Path
 from typing import Callable
 
 from gmlx import safe_path
-from gmlx.config import AGENT_RUN_SCRIPT, parse_size_bytes, target_label
+from gmlx.config import AGENT_NODE_RUN_SCRIPT, AGENT_RUN_SCRIPT, parse_size_bytes, target_label
 from gmlx.rlimit import low_limit_warning, raise_nofile_limit
 from gmlx.serve.session_paths import SESSION_CONNECTIONS_MAX, SOCKET_PATH_MAX
 
@@ -1064,11 +1064,13 @@ def agent_script(command: list[str] | None, workdir: str, shares: list[dict],
     The guest resolves a link in its own file system, so the Mac cannot
     tell which file it reaches. The files are looked at on the Mac through
     ``shares``, and no link is followed."""
-    if not command or command[:3] != ["sh", "-c", AGENT_RUN_SCRIPT] or len(command) < 5:
+    if not command or len(command) < 5 or command[:2] != ["sh", "-c"] \
+            or command[2] not in (AGENT_RUN_SCRIPT, AGENT_NODE_RUN_SCRIPT):
         return None
     word = command[4]
-    if word.startswith("/") or not ("/" in word
-                                    or word.lower().endswith((".py", ".pyc", ".pyw"))):
+    exts = ((".js", ".mjs", ".cjs", ".ts", ".mts", ".cts")
+            if command[2] == AGENT_NODE_RUN_SCRIPT else (".py", ".pyc", ".pyw"))
+    if word.startswith("/") or not ("/" in word or word.lower().endswith(exts)):
         return None
     here = f"{workdir.rstrip('/')}/{word}"
     found = _guest_file(here, shares)
@@ -1150,6 +1152,11 @@ def shell_start(record: dict) -> str:
         script = record.get("script")
         start = ["uv", "run", script if isinstance(script, str) and script else start[4],
                  *start[5:]]
+    elif start[:3] == ["sh", "-c", AGENT_NODE_RUN_SCRIPT] and len(start) > 4:
+        script = record.get("script")
+        word = script if isinstance(script, str) and script else start[4]
+        is_node_file = word.lower().endswith((".js", ".mjs", ".cjs", ".ts", ".mts", ".cts"))
+        start = ["node", word, *start[5:]] if is_node_file else [word, *start[5:]]
     text = shlex.join(start)
     if isinstance(folder, str) and folder:
         text = f"cd {shlex.quote(folder)} && {text}"

@@ -195,6 +195,7 @@ files.
 | Client | Files and folders |
 |--------|-------------------|
 | `claude-code` | `~/.claude/CLAUDE.md`, and `rules`, `skills`, `commands`, `agents` and `output-styles` in `~/.claude` |
+| `codex` | `~/.codex/AGENTS.md`, `~/.codex/AGENTS.override.md`, `~/.codex/skills` and `~/.agents/skills` |
 | `opencode` | `~/.config/opencode/AGENTS.md`, its `skill(s)`, `command(s)`, `agent(s)` and `mode(s)` folders, `~/.claude/CLAUDE.md`, `~/.claude/skills`, `~/.agents/skills` |
 | `pi` | `AGENTS.md`, `CLAUDE.md`, `SYSTEM.md`, `APPEND_SYSTEM.md`, `skills` and `prompts` in `~/.pi/agent`, and `~/.agents/skills` |
 | `omp` | `AGENTS.md`, `SYSTEM.md`, `RULES.md` and its folders in `~/.omp/agent`, and `AGENTS.md` and its folders in `~/.agents` |

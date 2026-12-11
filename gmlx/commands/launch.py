@@ -15,9 +15,9 @@ preloads a model the wait spans that model's load. With no config anywhere it po
 the user at ``gmlx init``. ``--no-start`` opts out; an explicit ``--base-url`` is
 never auto-started.
 
-Supports ten surfaces, each via its own native config - coding harnesses (opencode,
-pi, omp, claude-code), agent runtimes (hermes, goose), two chat-focused terminal UIs
-that are *not* coding harnesses (aichat, elia), a browser chat app (open-webui), and
+Supports eleven surfaces, each via its own native config - coding harnesses (opencode,
+pi, omp, claude-code, codex), agent runtimes (hermes, goose), two chat-focused terminal
+UIs that are *not* coding harnesses (aichat, elia), a browser chat app (open-webui), and
 the DeepSeek Harness web app (dsh):
 
 - **opencode** - a custom OpenAI-compatible provider, injected via ``OPENCODE_CONFIG``
@@ -39,6 +39,10 @@ the DeepSeek Harness web app (dsh):
   OpenAI credential we must not overwrite).
 - **claude-code** (Anthropic Claude Code) - pure env injection (``ANTHROPIC_BASE_URL`` /
   ``ANTHROPIC_MODEL`` / ``ANTHROPIC_AUTH_TOKEN``); ``~/.claude`` is never touched.
+- **codex** (OpenAI Codex CLI) - ``config.toml`` with a custom Responses API provider
+  (``wire_api = "responses"``) and ``env_key = "GMLX_API_KEY"``. On the Mac, injected via
+  ``CODEX_HOME`` so ``~/.codex`` is untouched; in container mode, written to ``~/.codex``
+  in the private home so ``--seed-instructions`` and seeds land where Codex reads them.
 - **aichat** (sigoden/aichat) - a chat-REPL with tools/agents, not a coding harness.
   An ``openai-compatible`` client injected via ``AICHAT_CONFIG_DIR``; every served id is
   flagged ``supports_function_calling`` so its tools work against the server's tool-call
@@ -137,7 +141,8 @@ def exit_code(e: BaseException) -> int:
 # a formula. A fourth item, when present, is one more line of advice.
 CLIENT_INSTALL: dict[str, tuple[str, ...]] = {
     "claude-code": ("claude", "Claude Code", "brew install --cask claude-code"),
-    "opencode": ("opencode", "opencode", "brew install sst/tap/opencode"),
+    "codex": ("codex", "Codex", "brew install --cask codex"),
+    "opencode": ("opencode", "opencode", "brew install anomalyco/tap/opencode"),
     "pi": ("pi", "pi", "npm install -g @earendil-works/pi-coding-agent"),
     "omp": ("omp", "omp (oh-my-pi)", "brew install can1357/tap/omp"),
     "hermes": ("hermes", "hermes",
@@ -147,12 +152,13 @@ CLIENT_INSTALL: dict[str, tuple[str, ...]] = {
     "elia": ("elia", "elia", "uv tool install elia-chat"),
     "open-webui": ("open-webui", "Open WebUI", "uv tool install --python 3.12 open-webui",
                    "Open WebUI needs Python 3.11 or 3.12."),
-    "dsh": ("dsh", "dsh (DeepSeek Harness)", "npm install -g @deepseek-ai/dsh@next"),
+    "dsh": ("dsh", "dsh (DeepSeek Harness)", "npm install -g @deepseek-ai/dsh"),
 }
 
 
 # The section of docs/launch.md about each client.
-_CLIENT_ANCHOR = {"claude-code": "claude-code", "opencode": "opencode-pi-and-omp",
+_CLIENT_ANCHOR = {"claude-code": "claude-code", "codex": "codex",
+                  "opencode": "opencode-pi-and-omp",
                   "pi": "opencode-pi-and-omp", "omp": "opencode-pi-and-omp",
                   "hermes": "hermes", "goose": "goose", "aichat": "aichat", "elia": "elia",
                   "open-webui": "open-webui", "dsh": "dsh"}
@@ -197,7 +203,8 @@ def _help_epilog(client: str | None, launch_cfg=None) -> str:
         else:
             source = f"the shipped {agent.runtime} runtime image"
         if agent.runtime:
-            source += (f", where uv installs the dependencies of "
+            installer = "npm or pnpm" if agent.runtime == "node" else "uv"
+            source += (f", where {installer} installs the dependencies of "
                        f"{agent.source or 'the current folder'}")
         command = (shlex.join(agent.command) if isinstance(agent.command, list)
                    else "the image's own ENTRYPOINT and CMD")
@@ -259,9 +266,11 @@ def _find_binary(client: str, a):
 
 
 # Clients that cannot start without a default model, by the setting their
-# refusal names. dsh also takes the server's only chat model.
-_NEEDS_DEFAULT = {"claude-code": "ANTHROPIC_MODEL", "goose": "GOOSE_MODEL",
-                  "hermes": "model.default", "dsh": "agent-default-model"}
+# refusal names. When the server marks no default but offers only one chat
+# model, that model becomes the default.
+_NEEDS_DEFAULT = {"claude-code": "ANTHROPIC_MODEL", "codex": "model",
+                  "goose": "GOOSE_MODEL", "hermes": "model.default",
+                  "dsh": "agent-default-model"}
 
 
 def check_model_choice(client: str | None, models: list,
@@ -270,7 +279,7 @@ def check_model_choice(client: str | None, models: list,
     ``models``, after the checks every launch makes: ``--model`` must be
     served, and a client that needs a default model must get one."""
     default_model = _pick_default(models, requested, origin)
-    if default_model is None and client == "dsh":
+    if default_model is None and client in _NEEDS_DEFAULT:
         chat = chat_models(models)
         if len(chat) == 1:
             default_model = chat[0]["id"]
@@ -559,9 +568,18 @@ def build_opencode_config(base_url: str, models: list, *,
                           default_model: str | None = None,
                           api_key: str | None = None) -> dict:
     """The opencode config that registers gmlx as a custom OpenAI-compatible
-    provider with every served id (real models + alias presets) as a pickable model.
-    ``apiKey`` only when the server requires one. Pure - no IO."""
-    model_map = {m["id"]: {"name": _display_name(m)} for m in chat_models(models)}
+    provider with every served id (real models + alias presets) as a pickable model,
+    sized with each model's context window and output limit when ``/v1/models``
+    reports them. ``apiKey`` only when the server requires one. Pure - no IO."""
+    model_map: dict = {}
+    for m in chat_models(models):
+        entry: dict = {"name": _display_name(m)}
+        capacity = model_capacity(m)
+        if capacity:
+            entry["limit"] = {"context": capacity[0], "output": capacity[1]}
+        if m.get("vlm"):
+            entry["modalities"] = {"input": ["text", "image"], "output": ["text"]}
+        model_map[m["id"]] = entry
     options: dict = {"baseURL": base_url}
     if api_key:
         options["apiKey"] = api_key
@@ -804,11 +822,14 @@ def model_window(models: list, model_id: str | None) -> int | None:
 
 def pi_model_entry(m: dict) -> dict:
     """One ``models[]`` entry for pi's ``models.json``: the id, plus
-    ``contextWindow`` / ``maxTokens`` when ``/v1/models`` sizes the model."""
-    entry = {"id": m["id"]}
+    ``contextWindow`` / ``maxTokens`` when ``/v1/models`` sizes the model and
+    ``input`` when it accepts images."""
+    entry: dict = {"id": m["id"]}
     capacity = model_capacity(m)
     if capacity:
         entry["contextWindow"], entry["maxTokens"] = capacity
+    if m.get("vlm"):
+        entry["input"] = ["text", "image"]
     return entry
 
 
@@ -868,6 +889,7 @@ def _launch_pi(a, *, exec_fn) -> int:
 # pi, no config-injection env var, so we merge into the user's own files,
 # preserving every other provider/role.
 _OMP_AGENT_HOME = "~/.omp/agent"
+_OMP_KEY_ENV = "GMLX_API_KEY"
 
 
 def _load_yaml(path: Path) -> dict:
@@ -903,21 +925,36 @@ def _load_yaml(path: Path) -> dict:
 def build_omp_configs(base_url: str, models: list, *,
                       provider_id: str = _PROVIDER_ID,
                       default_model: str | None = None,
+                      api_key: str | None = None,
                       existing_models: dict | None = None,
                       existing_config: dict | None = None) -> tuple:
     """The merged ``(models.yml, config.yml)`` omp documents. Registers gmlx as
-    an unauthenticated ``openai-completions`` provider with every served id, and (if
-    a default is known) pins ``modelRoles.default`` to it. Preserves any other
-    providers/roles. Pure - no IO."""
+    an ``openai-completions`` provider with every served id (sized with context
+    window and output limit when known), references ``GMLX_API_KEY`` when the
+    server needs a key (so no secret or ``!``-prefixed value is written to
+    disk), and (if a default is known) pins ``modelRoles.default`` to it.
+    Preserves any other providers/roles. Pure - no IO."""
     models_doc = dict(existing_models or {})
     providers = _submap(models_doc, "providers", "omp's models.yml")
-    providers[provider_id] = {
+    entries = []
+    for m in chat_models(models):
+        entry: dict = {"id": m["id"], "name": _display_name(m)}
+        capacity = model_capacity(m)
+        if capacity:
+            entry["contextWindow"], entry["maxTokens"] = capacity
+        if m.get("vlm"):
+            entry["input"] = ["text", "image"]
+        entries.append(entry)
+    provider: dict = {
         "baseUrl": base_url,
         "api": "openai-completions",
-        "auth": "none",                        # local server is unauthenticated
-        "models": [{"id": m["id"], "name": _display_name(m)}
-                   for m in chat_models(models)],
+        "auth": "apiKey" if api_key else "none",
+        "compat": dict(_PI_AI_COMPAT),
+        "models": entries,
     }
+    if api_key:
+        provider["apiKey"] = _OMP_KEY_ENV
+    providers[provider_id] = provider
     models_doc["providers"] = providers
 
     config_doc = dict(existing_config or {})
@@ -929,18 +966,16 @@ def build_omp_configs(base_url: str, models: list, *,
 
 
 def _launch_omp(a, *, exec_fn) -> int:
-    if a.api_key and _client_key(a) == a.api_key:
-        print("[launch] note: launch cannot write an API key into omp's provider "
-              "registry, so set up omp's own auth when the server needs a key.",
-              file=sys.stderr)
     binary = _find_binary("omp", a)
     base_url, models, default_model = _probe_target(a)
 
+    key = _client_key(a)
     agent_dir = Path(os.path.expanduser(a.config_path or _OMP_AGENT_HOME))
     models_path = agent_dir / "models.yml"
     config_path = agent_dir / "config.yml"
     models_doc, config_doc = build_omp_configs(
         base_url, models, provider_id=a.provider_id, default_model=default_model,
+        api_key=key,
         existing_models=_load_yaml(models_path),
         existing_config=_load_yaml(config_path))
 
@@ -948,9 +983,10 @@ def _launch_omp(a, *, exec_fn) -> int:
     _write_text_atomic(models_path, yaml.safe_dump(models_doc, sort_keys=False))
     _write_text_atomic(config_path, yaml.safe_dump(config_doc, sort_keys=False))
 
+    pairs = {_OMP_KEY_ENV: key} if key else {}
     print(_summary("omp", base_url, models, default_model)
           + "\n" + _files_line(a, "merged", models_path, config_path))
-    return _finish(a, binary, ["omp"], {}, exec_fn=exec_fn)
+    return _finish(a, binary, ["omp"], pairs, exec_fn=exec_fn)
 
 
 # hermes  (NousResearch hermes-agent - https://github.com/NousResearch/hermes-agent)
@@ -2154,6 +2190,78 @@ def _launch_agent(a, *, exec_fn) -> int:
     return _finish(a, None, argv, pairs, exec_fn=exec_fn)
 
 
+# codex  (OpenAI Codex CLI - https://github.com/openai/codex)
+# Codex reads ``$CODEX_HOME/config.toml`` and speaks the OpenAI Responses API
+# (``/v1/responses``), which gmlx serves on both TCP and container session
+# sockets. Setting ``CODEX_HOME`` keeps the user's own ``~/.codex`` untouched,
+# and ``env_key`` passes the API key through the environment rather than disk.
+_CODEX_CONFIG_HOME = f"{_CONFIG_HOME}/codex"
+_CODEX_KEY_ENV = "GMLX_API_KEY"
+_TOML_BARE_KEY = re.compile(r"[A-Za-z0-9_-]+")
+
+
+def _toml_key(s: str) -> str:
+    return s if _TOML_BARE_KEY.fullmatch(s) else _toml_basic_string(s)
+
+
+def build_codex_config(base_url: str, models: list, *,
+                       provider_id: str = _PROVIDER_ID,
+                       default_model: str,
+                       disable_update_check: bool = False) -> str:
+    """The Codex ``config.toml`` text registering gmlx as a custom Responses
+    API provider, sized with the active model's context window when known.
+    Pure - returns the document text."""
+    lines = [
+        "# Written by `gmlx launch codex` - points codex at a gmlx server.",
+        "# Your own ~/.codex/config.toml is untouched.",
+        "",
+        f"model_provider = {_toml_basic_string(provider_id)}",
+        f"model = {_toml_basic_string(default_model)}",
+    ]
+    window = model_window(models, default_model)
+    if window is not None:
+        lines.append(f"model_context_window = {window}")
+    if disable_update_check:
+        lines.append("check_for_update_on_startup = false")
+    lines += [
+        "",
+        f"[model_providers.{_toml_key(provider_id)}]",
+        'name = "gmlx (local)"',
+        f"base_url = {_toml_basic_string(base_url)}",
+        'wire_api = "responses"',
+        f"env_key = {_toml_basic_string(_CODEX_KEY_ENV)}",
+        "requires_openai_auth = false",
+        "",
+    ]
+    return "\n".join(lines)
+
+
+def _launch_codex(a, *, exec_fn) -> int:
+    binary = _find_binary("codex", a)
+    base_url, models, default_model = _probe_target(a)
+    assert default_model is not None                 # check_model_choice made sure
+    in_container = bool(getattr(a, "container_mode", False))
+    toml_text = build_codex_config(
+        base_url, models, provider_id=a.provider_id, default_model=default_model,
+        disable_update_check=in_container)
+
+    # In container mode HOME is already the private home, so writing to ~/.codex
+    # lets --seed-instructions and seed: [~/.codex/...] land where Codex reads them.
+    default_home = "~/.codex" if in_container else _CODEX_CONFIG_HOME
+    codex_home = Path(os.path.expanduser(a.config_path or default_home))
+    _mkdirs(codex_home)
+    out = codex_home / "config.toml"
+    _write_text_atomic(out, toml_text)
+
+    key = _client_key(a) or _PROVIDER_ID
+    pairs = {_CODEX_KEY_ENV: key}
+    if not in_container:
+        pairs["CODEX_HOME"] = str(codex_home)
+    print(_summary("codex", base_url, models, default_model)
+          + "\n" + _files_line(a, "wrote", out))
+    return _finish(a, binary, ["codex"], pairs, exec_fn=exec_fn)
+
+
 _HARNESSES = {
     "opencode": _launch_opencode,
     "pi": _launch_pi,
@@ -2161,6 +2269,7 @@ _HARNESSES = {
     "hermes": _launch_hermes,
     "goose": _launch_goose,
     "claude-code": _launch_claude_code,
+    "codex": _launch_codex,
     "aichat": _launch_aichat,
     "elia": _launch_elia,
     "open-webui": _launch_open_webui,
@@ -2638,7 +2747,9 @@ def _check_session_flags(ap, a) -> None:
         # --mount and --mount-cwd pick the project whose session it ends.
         for flag, on in (("--image", a.image), ("--rebuild", a.rebuild),
                          ("--reseed", a.reseed), ("--seed-instructions", a.seed_instructions),
-                         ("--network", a.network)):
+                         ("--network", a.network), ("--cpus", a.cpus is not None),
+                         ("--memory", a.memory is not None), ("--env", a.env),
+                         ("--forward", a.forward)):
             if on:
                 ap.error(f"--stop ends a session and starts nothing, so it cannot go "
                          f"with {flag}")
@@ -2742,7 +2853,7 @@ def cmd_launch(argv: list, *, exec_fn=_default_exec,
                          f"(default {_PROVIDER_ID}).")
     ap.add_argument("--config-path", default=None,
                     help=f"Write the client's config at this path. By default it goes "
-                         f"under {_CONFIG_HOME} for opencode, aichat, elia and dsh, "
+                         f"under {_CONFIG_HOME} for opencode, codex, aichat, elia and dsh, "
                          f"into the client's own files for pi ({_PI_AGENT_HOME}), omp "
                          f"({_OMP_AGENT_HOME}) and goose ({_GOOSE_CONFIG}), and into "
                          f"{_OPEN_WEBUI_DATA_HOME} for open-webui. claude-code writes no "
@@ -2808,6 +2919,20 @@ def cmd_launch(argv: list, *, exec_fn=_default_exec,
                           "internet and your local network, and with none, only the "
                           "gmlx server and the forwarded ports. launch.container.network "
                           "sets the default.")
+    box.add_argument("--cpus", type=int, default=None, metavar="N",
+                     help="Override the number of CPUs given to the container VM for "
+                          "this launch (default: launch.container.cpus, else 4).")
+    box.add_argument("--memory", default=None, metavar="SIZE",
+                     help="Override the memory given to the container VM for this "
+                          "launch, such as 8G or 6144M (default: "
+                          "launch.container.memory, else 4G).")
+    box.add_argument("--env", action="append", default=[], metavar="NAME[=VALUE]",
+                     help="Pass an environment variable into the container for this "
+                          "launch, as NAME (copied from the Mac) or NAME=VALUE. "
+                          "Repeatable, and added to launch.container.env.")
+    box.add_argument("--forward", action="append", type=int, default=[], metavar="PORT",
+                     help="Forward a Mac loopback port into the container for this "
+                          "launch. Repeatable, and added to launch.container.forward.")
     box.add_argument("--shell", action="store_true",
                      help="Open a shell in the container instead of the client, or in "
                           "the running session's container.")
@@ -2938,8 +3063,8 @@ def cmd_launch(argv: list, *, exec_fn=_default_exec,
             ap.error(f"{a.harness} is a custom agent from launch.agents, and agents run only "
                      "in a container, so --no-container does not apply")
         if a.provider_id != _PROVIDER_ID:
-            ap.error("--provider-id names the provider entry that opencode, pi and omp "
-                     f"write, and the agent {a.harness} gets no such entry")
+            ap.error("--provider-id names the provider entry that opencode, pi, omp and "
+                     f"codex write, and the agent {a.harness} gets no such entry")
         if a.config_path:
             ap.error("--config-path moves the configuration file that launch writes for a "
                      f"client, and the agent {a.harness} gets none")

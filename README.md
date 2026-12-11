@@ -122,7 +122,7 @@ install method, upgrading and
 ### Agents and containers
 
 - One-command setup with [`gmlx launch`](https://asher.github.io/gmlx/launch.html)
-  for 11 clients: Claude Code, OpenCode, pi, oh-my-pi, hermes, Goose,
+  for 12 clients: Claude Code, Codex, OpenCode, pi, oh-my-pi, hermes, Goose,
   aichat, Elia, Open WebUI, DeepSeek Harness and ComfyUI.
 - [Apple container mode](https://asher.github.io/gmlx/launch-container.html)
   (`--container`) runs clients or your own

@@ -2684,7 +2684,7 @@ def test_launch_unknown_keys_and_clients_are_hard_errors():
     with pytest.raises(ConfigError, match="unknown key"):
         _launch({"clients": {"pi": {"imagee": "x"}}})
     with pytest.raises(ConfigError, match=r"not a launch client \(known: aichat, "
-                                          r"claude-code, dsh, elia, goose, hermes, omp, "
+                                          r"claude-code, codex, dsh, elia, goose, hermes, omp, "
                                           r"open-webui, opencode, pi\)$"):
         _launch({"clients": {"cursor": {}}})
     with pytest.raises(ConfigError, match="unknown key"):
@@ -3243,9 +3243,10 @@ def test_agent_image_sources():
         _agents({"bot": {"image": "ghcr.io/x/bot", "build": "~/b", **cmd}})
     with pytest.raises(ConfigError, match="set runtime: python.*or one of image and build"):
         _agents({"bot": cmd})
-    with pytest.raises(ConfigError, match="runtime: 'node' is not one of python"):
-        _agents({"bot": {"runtime": "node", **cmd}})
-    with pytest.raises(ConfigError, match="runtime takes python, not true or false"):
+    assert _agents({"bot": {"runtime": "node", **cmd}}).agents["bot"].runtime == "node"
+    with pytest.raises(ConfigError, match="runtime: 'ruby' is not one of python/node"):
+        _agents({"bot": {"runtime": "ruby", **cmd}})
+    with pytest.raises(ConfigError, match="runtime takes python or node, not true or false"):
         _agents({"bot": {"runtime": True, **cmd}})
 
 
@@ -4019,3 +4020,39 @@ def test_video_models_round_trip_through_print_config():
         upsampler="chat", upsample_prompt="/m/guide.md"))
     again = build_config(yaml.safe_load(srv._dump_cfg_yaml(cfg)))
     assert again.video_models == cfg.video_models
+
+
+def test_launch_client_version_and_sha256_validation():
+    sha = "a" * 64
+    cfg = _launch({"clients": {
+        "pi": {"version": "1.9.2"},
+        "omp": {"version": "19.5.0", "sha256": sha},
+    }})
+    assert cfg.for_client("pi").version == "1.9.2"
+    assert cfg.for_client("omp").version == "19.5.0"
+    assert cfg.for_client("omp").sha256 == sha
+
+    with pytest.raises(ConfigError, match="not latest"):
+        _launch({"clients": {"pi": {"version": "latest"}}})
+    with pytest.raises(ConfigError, match="version applies only to the image gmlx builds"):
+        _launch({"clients": {"pi": {"image": "debian:12", "version": "1.9.2"}}})
+    with pytest.raises(ConfigError, match="sha256 requires version"):
+        _launch({"clients": {"omp": {"sha256": sha}}})
+    with pytest.raises(ConfigError, match="version also requires sha256"):
+        _launch({"clients": {"omp": {"version": "19.5.0"}}})
+    with pytest.raises(ConfigError, match="sha256 applies only to release-binary clients"):
+        _launch({"clients": {"pi": {"version": "1.9.2", "sha256": sha}}})
+    with pytest.raises(ConfigError, match="64-character lowercase hex sha256"):
+        _launch({"clients": {"omp": {"version": "19.5.0", "sha256": "ABCD"}}})
+
+
+def test_node_runtime_agent_uses_node_script_and_volume():
+    cfg = _agents({"jsbot": {"runtime": "node", "command": ["index.ts"]}})
+    view = cfg.for_target("agent-jsbot")
+    assert view.command == ["sh", "-c", cfgmod.AGENT_NODE_RUN_SCRIPT, "jsbot", "index.ts"]
+    assert "gmlx-agent-jsbot-node:/opt/agent" in view.volumes
+
+
+def test_launch_env_normalizes_whitespace_around_key():
+    cfg = _launch({"env": [" FOO =bar", " BAZ "]})
+    assert cfg.env == ["FOO=bar", "BAZ"]

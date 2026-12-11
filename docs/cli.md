@@ -624,6 +624,10 @@ gmlx launch claude-code -- --continue
 | `--reseed` | Off | Copy each [seed](config.md#launchcontainerclientsseed) into the [private home](glossary.md#private-home) again, over its old copy. |
 | `--seed-instructions` | Off | Also seed the client's instruction and skill files, as [Instructions and skills](container-access.md#instructions-and-skills) lists. |
 | `--network {default,none}` | The config's [`network`](config.md#launchcontainernetwork) | Set the container's network for this launch. |
+| `--cpus N` | The config's [`cpus`](config.md#launchcontainercpus) | Override the CPU count for the container VM for this launch. |
+| `--memory SIZE` | The config's [`memory`](config.md#launchcontainermemory) | Override the memory size for the container VM, such as `8G` or `6144M`. |
+| `--env NAME[=VALUE]` | None | Pass an environment variable into the container, beside [`env`](config.md#launchcontainerenv). Repeatable. |
+| `--forward PORT` | None | Forward a Mac loopback port into the container, beside [`forward`](config.md#launchcontainerforward). Repeatable. |
 | `--shell` | Off | Open a shell instead of the client, in the project's running session if any. |
 | `--remove-home` | Off | Ask, then remove the project's private home and the volumes only it uses, and start nothing. |
 | `--detach` | Off | Start the session of Open WebUI, a dsh web profile or a custom agent in the background. |

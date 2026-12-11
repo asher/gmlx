@@ -71,11 +71,13 @@ container mode by themselves.
 
 A container gets 4 CPUs and 4G of memory unless
 [`cpus`](config.md#launchcontainercpus) and
-[`memory`](config.md#launchcontainermemory) say otherwise. It can reach the
-internet and your local network. Set
+[`memory`](config.md#launchcontainermemory) (or `--cpus` and `--memory`) say
+otherwise. It can reach the internet and your local network. Set
 [`network: none`](config.md#launchcontainernetwork), or pass
 `--network none`, to leave it only the gmlx server and the
-[forwarded ports](container-access.md#forwarded-ports).
+[forwarded ports](container-access.md#forwarded-ports). `--env` and
+`--forward` add one-off environment variables and forwarded ports for a
+single launch.
 
 ## What the client sees
 
@@ -148,7 +150,7 @@ launch:
   container:
     clients:
       open-webui:
-        image: ghcr.io/open-webui/open-webui:v0.11.4
+        image: ghcr.io/open-webui/open-webui:v0.14.0
         command: image
 ```
 
@@ -158,11 +160,12 @@ Your own `command` for a browser app must listen on `127.0.0.1:$PORT`.
 ## Clients in a container
 
 Each client gets the same configuration as on the Mac, written into its
-private home. Three clients change further:
+private home. Four clients change further:
 
 | Client | In a container |
 |--------|----------------|
 | `claude-code` | `-- --dangerously-skip-permissions` works, and the auto-updater is off. |
+| `codex` | Startup update checks are turned off (`check_for_update_on_startup = false`). |
 | `open-webui` | Opens as a [browser app](#browser-apps). Its chats are separate from the app on the Mac. |
 | `dsh` | The `gmlx` and `web` profiles open as browser apps. `headless` and your own profiles run in the terminal. |
 

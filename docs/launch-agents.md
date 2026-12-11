@@ -105,6 +105,16 @@ the command in the project's environment. A command can be a script from
 `[project.scripts]`, `[python, -m, mypackage]`, or a `.py` file. To skip the
 sync, add `UV_NO_SYNC=1` to the agent's `env`.
 
+With `runtime: node`, the agent runs in an image with Node.js 26 and pnpm.
+When the project holds a `package.json`, `launch` installs its dependencies
+into the agent's dependency volume with `pnpm install --frozen-lockfile` (for
+`pnpm-lock.yaml`), `npm ci` (for `package-lock.json`), or `npm install`, so
+Linux `node_modules` never touches the shared Mac folder. Subsequent launches
+reuse the installed dependencies until `package.json` or the lockfile
+changes. A `.js`, `.mjs`, `.cjs` or `.ts` file runs with `node` (Node.js 26
+runs TypeScript natively). Set `GMLX_NO_SYNC=1` in `env` to skip dependency
+sync.
+
 The first runtime agent on a Mac builds that image once, in about three
 minutes. The first launch in each project folder then installs the
 dependencies, about a minute for a LangChain project.
@@ -190,8 +200,9 @@ for a client, as [Custom container images](container-images.md) shows. An
 agent's Containerfile can start from any client's image, such as
 `gmlx.invalid/launch-claude-code:base`.
 
-To add system packages to a runtime agent, start from the runtime base and
-keep `runtime: python`:
+To add system packages to a runtime agent, start from the runtime base
+(`gmlx.invalid/launch-runtime-python:base` or
+`gmlx.invalid/launch-runtime-node:base`) and keep `runtime`:
 
 ```dockerfile
 FROM gmlx.invalid/launch-runtime-python:base

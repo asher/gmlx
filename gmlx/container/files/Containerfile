@@ -2,12 +2,14 @@
 # image: nor build:. Each client installs in a stage named after it, and
 # the CLIENT build argument picks the stage that the last stage starts
 # from, so a build runs only the stages of that one client. EXTRA_PACKAGES
-# carries the launch config's packages: list. gmlx tags the result
-# gmlx.invalid/launch-<client>:<hash> and :base. The hash covers the lines
-# outside the client stages and that client's own stage, so moving one
-# client's pin rebuilds only that client. A custom agent with runtime:
-# python builds the runtime-python stage the same way, which adds uv to the
-# python stage, and uv installs the agent's dependencies at run time.
+# carries the launch config's packages: list, and VERSION (with SHA256 for
+# release downloads) carries an optional per-client version override. gmlx
+# tags the result gmlx.invalid/launch-<client>:<hash> and :base. The hash
+# covers the lines outside the client stages, that client's own stage and
+# the build arguments, so moving one client's pin rebuilds only that
+# client. A custom agent with runtime: python builds runtime-python, which
+# adds uv to python, and runtime: node builds runtime-node, which adds pnpm
+# to common; dependencies install at run time on the agent's volume.
 # Elia and Open WebUI need a Python older than the one Debian ships, so
 # their stages start from python-3.12, which makes /opt/venv again with the
 # Python 3.12 that the uv of runtime-python downloads. uv checks that
@@ -30,9 +32,9 @@
 # version and its sha256 together: the digest of a GitHub release asset is
 # on its release page.
 ARG CLIENT=common
-ARG PIP_VERSION=26.2.1
+ARG PIP_VERSION=26.3.1
 
-FROM docker.io/library/node:24-trixie-slim@sha256:8ec5d7557396cfe32d21c3f9c13072355ceab22b584578ca4bb28af31120cffe AS common
+FROM docker.io/library/node:26-trixie-slim@sha256:d1bc497dd8ceb2b022365a924f667bca16d1cfe64079911ede70f426a8346818 AS common
 RUN set -eux; \
     apt-get update; \
     apt-get upgrade -y; \
@@ -50,61 +52,74 @@ RUN set -eux; \
     /opt/venv/bin/pip install --no-cache-dir pip==$PIP_VERSION
 
 FROM python AS runtime-python
-ARG VERSION=0.12.22
+ARG UV_VERSION=0.13.14
+ARG UV_SHA256=491d65a789c851fd4c05d7bcd053086bcfd0c949f4bacf80dff267da2d2b16bc
 RUN set -eux; \
     curl -fsSL -o /tmp/uv.tar.gz \
-        "https://github.com/astral-sh/uv/releases/download/$VERSION/uv-aarch64-unknown-linux-gnu.tar.gz"; \
-    echo "6f66a14e8239871fb477f9746c941fedfa77e8fe28a8bc7c07e1dc7f53a66712  /tmp/uv.tar.gz" \
+        "https://github.com/astral-sh/uv/releases/download/$UV_VERSION/uv-aarch64-unknown-linux-gnu.tar.gz"; \
+    echo "$UV_SHA256  /tmp/uv.tar.gz" \
         | sha256sum -c -; \
     tar -xzf /tmp/uv.tar.gz -C /usr/local/bin --strip-components=1 --no-same-owner \
         uv-aarch64-unknown-linux-gnu/uv uv-aarch64-unknown-linux-gnu/uvx; \
     rm /tmp/uv.tar.gz
 
+FROM common AS runtime-node
+ARG PNPM_VERSION=12.29.0
+RUN npm install -g pnpm@$PNPM_VERSION && npm cache clean --force
+
 FROM common AS opencode
-ARG VERSION=1.18.32
+ARG VERSION=1.19.6
 RUN npm install -g opencode-ai@$VERSION && npm cache clean --force
 
 FROM common AS claude-code
-ARG VERSION=2.1.283
+ARG VERSION=2.1.341
 RUN npm install -g @anthropic-ai/claude-code@$VERSION && npm cache clean --force
 
+FROM common AS codex
+ARG VERSION=0.177.1
+RUN npm install -g @openai/codex@$VERSION && npm cache clean --force
+
 FROM common AS pi
-ARG VERSION=1.0.1
+ARG VERSION=1.9.1
 RUN npm install -g @earendil-works/pi-coding-agent@$VERSION && npm cache clean --force
 
 FROM common AS dsh
-ARG VERSION=0.2.0-rc.2
+ARG VERSION=0.2.2-rc.5
 RUN npm install -g @deepseek-ai/dsh@$VERSION && npm cache clean --force
 
 FROM common AS omp
-ARG VERSION=18.4.0
+ARG VERSION=19.4.11
+ARG SHA256=ec7a53418562a4975026276d9c6750a81cf1cc2570071a5def56a0110afe6566
 RUN set -eux; \
     curl -fsSL -o /usr/local/bin/omp \
         "https://github.com/can1357/oh-my-pi/releases/download/v$VERSION/omp-linux-arm64"; \
-    echo "8ade0ab092b569c73a3be3ce7c5f74f8107d4528b85fd9767ed68dc029b062e1  /usr/local/bin/omp" \
+    echo "$SHA256  /usr/local/bin/omp" \
         | sha256sum -c -; \
     chmod 755 /usr/local/bin/omp
 
 FROM common AS goose
-ARG VERSION=1.52.0
+ARG VERSION=1.63.0
+ARG SHA256=a4e35328b62deabc9032be8c70a260d50d9362645ab9c801b3435355059755aa
 RUN set -eux; \
     curl -fsSL -o /tmp/goose.tar.bz2 \
         "https://github.com/aaif-goose/goose/releases/download/v$VERSION/goose-aarch64-unknown-linux-musl.tar.bz2"; \
-    echo "ff8f21ac5740c4bf45905dd310b331037f0fe8bdf148c468945ba3ac14b6089a  /tmp/goose.tar.bz2" \
+    echo "$SHA256  /tmp/goose.tar.bz2" \
         | sha256sum -c -; \
     tar -xjf /tmp/goose.tar.bz2 -C /usr/local/bin ./goose; \
     rm /tmp/goose.tar.bz2
 
 FROM common AS aichat
 ARG VERSION=0.30.0
+ARG SHA256=eb1cd0948569404c5d9d01c10b32b902e11f8231073315456454dec246bdf26e
 RUN set -eux; \
     curl -fsSL -o /tmp/aichat.tar.gz \
         "https://github.com/sigoden/aichat/releases/download/v$VERSION/aichat-v$VERSION-aarch64-unknown-linux-musl.tar.gz"; \
-    echo "eb1cd0948569404c5d9d01c10b32b902e11f8231073315456454dec246bdf26e  /tmp/aichat.tar.gz" \
+    echo "$SHA256  /tmp/aichat.tar.gz" \
         | sha256sum -c -; \
     tar -xzf /tmp/aichat.tar.gz -C /usr/local/bin aichat; \
     rm /tmp/aichat.tar.gz
 
+# PyPI hermes-agent is at 0.19.0. GitHub v1.0.x targets Python 3.14 and a new config schema.
 FROM python AS hermes
 ARG VERSION=0.19.0
 RUN /opt/venv/bin/pip install --no-cache-dir "hermes-agent[mcp]==$VERSION"
@@ -121,9 +136,9 @@ ARG VERSION=1.10.0
 RUN /opt/venv/bin/pip install --no-cache-dir elia-chat==$VERSION
 
 FROM python-3.12 AS open-webui
-ARG VERSION=0.11.4
+ARG VERSION=0.14.0
 RUN set -eux; \
-    /opt/venv/bin/pip install --no-cache-dir torch==2.14.0 \
+    /opt/venv/bin/pip install --no-cache-dir torch==2.15.0 \
         --index-url https://download.pytorch.org/whl/cpu; \
     /opt/venv/bin/pip install --no-cache-dir open-webui==$VERSION
 

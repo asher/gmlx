@@ -22,7 +22,7 @@ the image to have it in every project, with no network needed:
 
    ```dockerfile
    FROM gmlx.invalid/launch-pi:base
-   RUN npm install --prefix /opt/pi-packages --legacy-peer-deps pi-btw@0.7.1 \
+   RUN npm install --prefix /opt/pi-packages --legacy-peer-deps pi-btw@0.9.1 \
     && npm cache clean --force
    ```
 
@@ -51,7 +51,7 @@ into the private home:
 
 ```sh
 cd ~/src/my-project
-gmlx launch pi --shell -- -c "pi install npm:pi-btw@0.7.1"
+gmlx launch pi --shell -- -c "pi install npm:pi-btw@0.9.1"
 ```
 
 pi checks for updates to packages without a version, which fails under
@@ -82,7 +82,7 @@ its own:
 
    ```dockerfile
    FROM gmlx.invalid/launch-dsh:base
-   RUN npm install -g pnpm@11.28.2 && npm cache clean --force
+   RUN npm install -g pnpm@12.29.0 && npm cache clean --force
    ```
 
 2. Name its folder with [`build`](config.md#launchcontainerclientsbuild):
@@ -103,7 +103,7 @@ its own:
 
    ```sh
    cd ~/src/my-project
-   gmlx launch dsh --shell -- -c "dsh plugin --profile gmlx add dsh-context@0.62.3"
+   gmlx launch dsh --shell -- -c "dsh plugin --profile gmlx add dsh-context@0.93.0"
    ```
 
 The example installs
@@ -156,7 +156,7 @@ server:
 cd ~/src/my-project
 gmlx launch pi --shell -- -c 'pi mcp add memory \
   --env MEMORY_FILE_PATH=$HOME/.pi/memory.jsonl \
-  -- npx -y @modelcontextprotocol/server-memory@2026.8.31'
+  -- npx -y @modelcontextprotocol/server-memory@2.2.3'
 ```
 
 The single quotes keep `$HOME` for the shell in the container, so the
@@ -176,7 +176,7 @@ Playwright tool server:
    RUN apt-get update \
     && apt-get install -y --no-install-recommends chromium fonts-liberation fonts-noto-color-emoji \
     && rm -rf /var/lib/apt/lists/*
-   RUN npm install -g @playwright/mcp@0.0.83 && npm cache clean --force
+   RUN npm install -g @playwright/mcp@0.0.87 && npm cache clean --force
    COPY mcp.json /etc/mcp/claude.json
    ```
 
@@ -304,7 +304,7 @@ runs in the same container, with no account at a search provider.
 
    ```dockerfile
    FROM gmlx.invalid/launch-open-webui:base
-   ARG SEARXNG_COMMIT=19ffbcd30686e4008392e93de164200510dfb9d8
+   ARG SEARXNG_COMMIT=41017942909eb759cf3f0ed820d7b8001582ef0a
    RUN set -eux; \
        mkdir -p /opt/searxng/src; \
        cd /opt/searxng/src; \

@@ -781,8 +781,8 @@ class Builder:
     # When the builder last started, as whole-second UTC text. A new start
     # gives a new value, so it identifies one start of the builder.
     started: str | None = None
-    # The builder's BUILDKIT_COLORS and NO_COLOR entries, which 1.4.1
-    # compares with the build command's own environment.
+    # The builder's BUILDKIT_COLORS and NO_COLOR entries, which Apple
+    # container compares with the build command's own environment.
     colors: tuple[str, ...] = ()
 
 
@@ -810,10 +810,10 @@ def builder(*, own_group: bool = False) -> Builder | None:
 
 def builder_build_args(running: Builder) -> list[str]:
     """The ``container build`` options that match a running builder. A build
-    with other settings makes 1.4.1 stop, delete and create the builder
-    again, which ends any build that runs on it. ``--ssh`` is never passed,
-    since it would give the Containerfile every key in the Mac's SSH agent,
-    so a builder that forwards the agent cannot be matched and launch
+    with other settings makes Apple container stop, delete and create the
+    builder again, which ends any build that runs on it. ``--ssh`` is never
+    passed, since it would give the Containerfile every key in the Mac's SSH
+    agent, so a builder that forwards the agent cannot be matched and launch
     refuses to build on it."""
     args = []
     if running.cpus:
@@ -826,9 +826,9 @@ def builder_build_args(running: Builder) -> list[str]:
 
 def builder_build_env(running: Builder) -> dict[str, str]:
     """The environment for ``container build`` that matches a running
-    builder. 1.4.1 gives the builder ``BUILDKIT_COLORS`` from the build
-    command's environment, and ``NO_COLOR=true`` when that environment sets
-    ``NO_COLOR``, and it creates the builder again when these differ."""
+    builder. Apple container gives the builder ``BUILDKIT_COLORS`` from the
+    build command's environment, and ``NO_COLOR=true`` when that environment
+    sets ``NO_COLOR``, and it creates the builder again when these differ."""
     env = {k: v for k, v in os.environ.items() if k not in ("BUILDKIT_COLORS", "NO_COLOR")}
     for entry in running.colors:
         name, _, value = entry.partition("=")

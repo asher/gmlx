@@ -8,6 +8,18 @@ adhere to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Added
 
+- `gmlx launch codex` connects OpenAI's Codex CLI to the server's
+  `/v1/responses` endpoint, on the Mac or in a container.
+- Custom agents under `launch.agents` now accept `runtime: node` (Node.js 26
+  with npm and pnpm), installing `package.json` dependencies onto the agent's
+  volume without modifying the Mac project folder.
+- `gmlx launch` accepts `--cpus`, `--memory`, `--env` and `--forward` for
+  one-off container overrides, and `launch.container.clients.<client>`
+  accepts `version` (with `sha256` for verified release binaries) to pin a
+  different client version in the shipped image.
+- `scripts/check_container_pins.py` checks pinned base image digests, tools
+  and client versions in the shipped `Containerfile` against upstream
+  releases.
 - `gmlx capture --sites` records input and output pairs of named linear and
   routed-expert `down_proj` modules (selected by GGUF tensor suffix and
   optional `--layers` range), including streamed MoE models under
@@ -29,6 +41,16 @@ adhere to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Changed
 
+- Updated the shipped container image pins to Node.js 26 (`node:26-trixie-slim`),
+  `pip` 26.3.1, `uv` 0.13.14, `opencode-ai` 1.19.6, `claude-code` 2.1.341,
+  `pi` 1.9.1, `omp` 19.4.11, `goose` 1.63.0, `dsh` 0.2.2-rc.5, `open-webui`
+  0.14.0 and CPU `torch` 2.15.0, and updated OpenCode's Homebrew install hint
+  to `anomalyco/tap/opencode`.
+- `gmlx launch opencode`, `gmlx launch pi` and `gmlx launch omp` now pass
+  vision modality for VLMs, `opencode` and `omp` pass each model's context
+  window and output limit, `omp` passes API keys through `GMLX_API_KEY`, and
+  every client that needs a default model falls back to the server's sole
+  chat model when no default is marked.
 - Deep-context concurrent serving admits and retires requests faster by avoiding
   redundant full-prompt re-tokenization, prefix scans, and suppressed retirement
   cache copies.
