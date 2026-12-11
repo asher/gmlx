@@ -312,8 +312,8 @@ class _GovState:
         self.shed_times: list = []
         self.pending_shed_bytes = 0.0
         self.shed_measure_from = None
-        # what the last shed's measure reads its peer bytes from
-        # (``_peer_baseline``), or None
+        # the ``cluster_memory.Shed`` the last shed booked its peer bytes
+        # to, which its measure reads, or None
         self.shed_peer_from = None
         # time.monotonic() when the last tick, and the last shed's tick,
         # began asking for table drops: a shed counts as recovered only
@@ -1282,63 +1282,63 @@ def _bytes_fraction(want: float, have: float) -> float:
     return min(1.0, max(0.0, want / have))
 
 
-class _Shed:
-    """The consumer the governor's sheds book their takes of peer bytes to
-    (``cluster_memory.evict_peer_bytes``). Those bytes count as coming back
-    for no join, load, LoRA turn or upload, and as freed in the governor's
-    own reads of the memory after a shed (``_shed_pending``)."""
-
-    __slots__ = ()
-
-    def __repr__(self) -> str:
-        return "governor shed"
+# The sheds whose takes of peer bytes are still coming back
+# (``cluster_memory.Shed``), oldest first.
+_SHEDS: list = []
+_SHEDS_LOCK = threading.Lock()
 
 
-_SHED = _Shed()
+def _book_shed(shed) -> None:
+    """Keep ``shed`` while any of its takes is coming back."""
+    if cluster_memory.peer_pending_bytes(owner=shed) > 0:
+        with _SHEDS_LOCK:
+            _SHEDS.append(shed)
 
 
 def _shed_pending() -> int:
     """The peer bytes the governor's sheds took that are still coming back:
     segments tearing down, snapshots not dropped yet. Every read of the
     memory after a shed counts them as freed, as it counts a held table
-    asked for. 0 without a cluster."""
-    return cluster_memory.peer_pending_bytes(owner=_SHED)
+    asked for. A shed none of whose takes is coming back leaves the book.
+    0 without a cluster."""
+    if not _SHEDS:
+        return 0
+    with _SHEDS_LOCK:
+        sheds = list(_SHEDS)
+    total, done = 0, []
+    for shed in sheds:
+        n = cluster_memory.peer_pending_bytes(owner=shed)
+        total += n
+        if n <= 0:
+            done.append(shed)
+    if done:
+        with _SHEDS_LOCK:
+            _SHEDS[:] = [x for x in _SHEDS if not any(x is d for d in done)]
+    return total
 
 
-def _peer_baseline():
-    """What a shed's measured recovery reads its peer bytes from, taken
-    before the shed: the zero-copy weight bytes and ``_shed_pending``.
-    None when this Mac holds no peer bytes and has none of a shed's coming
-    back: the shed is measured by MLX's active bytes alone, as without a
-    cluster."""
-    pending = _shed_pending()
-    if pending <= 0 and cluster_memory.peer_reclaimable_bytes() <= 0:
-        return None
-    from gmlx.gen.prefill_decay import untracked_weight_bytes
-
-    return float(untracked_weight_bytes()), pending
-
-
-def _peer_recovered(base) -> float:
-    """The peer bytes freed since ``base`` (``_peer_baseline``) that MLX's
-    active bytes do not show: a torn down segment's zero-copy weights,
-    and the bytes of the sheds' takes still coming back, which count as
-    freed. A take that landed meanwhile moves none of it: its bytes leave
-    the pending count as they leave the memory. 0 for None."""
-    if base is None:
+def _peer_recovered(shed) -> float:
+    """The peer bytes ``shed`` freed that MLX's active bytes do not show:
+    its takes still coming back, which count as freed, and the zero-copy
+    weights of its segments whose teardown landed, which MLX's active
+    bytes never held. A take that counts as used again adds nothing. 0
+    for None."""
+    if shed is None:
         return 0.0
-    from gmlx.gen.prefill_decay import untracked_weight_bytes
-
-    weights, pending = base
-    return (weights - float(untracked_weight_bytes())
-            + _shed_pending() - pending)
+    landed = shed.weights - cluster_memory.peer_unlanded_weights(shed)
+    return float(cluster_memory.peer_pending_bytes(owner=shed) + landed)
 
 
-def _evict_peer_first(want: float, local: float) -> tuple:
-    """Take up to ``want`` bytes of peer bytes, then the fraction of the
-    ``local`` registered bytes that sheds the rest. A segment in teardown
-    counts as freed."""
-    freed, pending = cluster_memory.evict_peer_bytes(math.ceil(want), _SHED)
+def _took_peer_bytes(shed) -> bool:
+    """Whether ``shed`` took any peer bytes."""
+    return shed.weights > 0 or cluster_memory.peer_pending_bytes(owner=shed) > 0
+
+
+def _evict_peer_first(want: float, local: float, shed) -> tuple:
+    """Take up to ``want`` bytes of peer bytes for ``shed``, then the
+    fraction of the ``local`` registered bytes that sheds the rest. A
+    segment in teardown counts as freed."""
+    freed, pending = cluster_memory.evict_peer_bytes(math.ceil(want), shed)
     took = float(freed + pending)
     rest = want - took
     if rest <= 0 or local <= 0:
@@ -1347,13 +1347,14 @@ def _evict_peer_first(want: float, local: float) -> tuple:
 
 
 def _evict_registered(fraction: float | None = None, *,
-                      want: float | None = None) -> float:
+                      want: float | None = None, shed=None) -> float:
     """Shed the registered caches, after asking for the drop of the tables
     models hold in memory. The headroom counted those as room already, so
     the caches give what the caller needs, as on main. The need is
     ``want`` bytes, or ``fraction`` of the registered and peer reclaimable
-    bytes. Peer bytes go first and the caches shed the rest; a full
-    fraction takes all of both. Returns the bytes freed."""
+    bytes. Peer bytes go first, booked to ``shed`` (a fresh
+    ``cluster_memory.Shed`` when None), and the caches shed the rest; a
+    full fraction takes all of both. Returns the bytes freed."""
     from gmlx.stream.table_hold import reclaim_held_tables, reclaimable_bytes
 
     # Asked without a wait: the worker's running rows go on, and the
@@ -1365,14 +1366,17 @@ def _evict_registered(fraction: float | None = None, *,
     peer = cluster_memory.peer_reclaimable_bytes()
     if peer > 0:
         local = _registered_bytes()
+        if shed is None:
+            shed = cluster_memory.Shed()
         if want is None and fraction >= 1.0:
-            got, pending = cluster_memory.evict_peer_bytes(peer, _SHED)
+            got, pending = cluster_memory.evict_peer_bytes(peer, shed)
             freed = float(got + pending)
         else:
             need = want if want is not None else fraction * (local + peer)
-            freed, fraction = _evict_peer_first(need, local)
-            if fraction <= 0.0:
-                return freed
+            freed, fraction = _evict_peer_first(need, local, shed)
+        _book_shed(shed)
+        if fraction <= 0.0:
+            return freed
     elif want is not None:
         fraction = _bytes_fraction(want, _registered_bytes())
     for name in list(_REG):
@@ -1840,8 +1844,9 @@ def _governor_tick(gen) -> None:
             # The memory first: a table watched after it was in it.
             before = mx.get_active_memory()
             st.shed_watch = watch_drops()
-            st.shed_peer_from = _peer_baseline()
-            freed = _evict_registered(st.evict_fraction)
+            shed = cluster_memory.Shed()
+            freed = _evict_registered(st.evict_fraction, shed=shed)
+            st.shed_peer_from = shed if _took_peer_bytes(shed) else None
             mx.clear_cache()
             _STATS["orange_evictions"] += 1
             _STATS["last_action"] = (

@@ -162,14 +162,18 @@ def test_a_shed_segment_tears_down_off_the_build_lock_and_an_unload_under_it():
     shed = _segment(pool, "/shed.gguf", 4)
     kept = _segment(pool, "/kept.gguf", 4)
     locked = {}
+    go = threading.Event()
 
     def seam(name):
         if name == "teardown":
             locked[threading.current_thread().name] = pool._build_lock.locked()
+            if threading.current_thread().name == "gmlx-segment-shed":
+                assert go.wait(60)
     pool._seam = seam
     with pool._build_lock:                      # a cold build in flight
         assert pool.shed_segments(1) == 4 * GB
         assert pool.shed_segment_bytes() == 4 * GB
+        go.set()
         _shed_threads_joined()
         assert shed.gone.is_set() and pool.shed_segment_bytes() == 0
     assert pool.unload_segment(kept)
@@ -226,21 +230,20 @@ def test_a_load_that_measures_while_a_shed_segment_frees_waits_for_it(
 
 def test_a_gate_woken_before_the_shed_bytes_leave_wakes_again_when_they_do(
         monkeypatch):
-    """The teardown's own release wakes a gate that waits, and the gate can
-    look before the shed thread takes the bytes off. It waits again, and
-    the shed thread's end wakes it, not the drain wait's limit."""
+    """Another release wakes a gate that waits while the shed segment's
+    teardown has not begun: the gate looks, waits again, and the landing
+    of the shed segment's bytes wakes it, not the drain wait's limit."""
     _, pool, _ = make_pool(64, {"/new.gguf": 8})
     pool.drain_wait_s = 3600.0
     shed = _segment(pool, "/shed.gguf", 4)
-    go, held, reached, rewait = (threading.Event() for _ in range(4))
+    go, held, reached, first, rewait = (threading.Event() for _ in range(5))
     waits = []
 
     class _Counted(threading.Condition):
         def wait(self, timeout=None):
             if threading.current_thread().name == "gate":
                 waits.append(timeout)
-                if len(waits) == 2:
-                    rewait.set()
+                (first if len(waits) == 1 else rewait).set()
             return super().wait(timeout)
     pool._idle = _Counted(pool._lock)
 
@@ -252,13 +255,6 @@ def test_a_gate_woken_before_the_shed_bytes_leave_wakes_again_when_they_do(
         elif name == "shed-wait":
             reached.set()
     pool._seam = seam
-    teardown_all = pool._teardown_all
-
-    def torn_then_held(torn, released):
-        teardown_all(torn, released)
-        if threading.current_thread().name == "gmlx-segment-shed":
-            assert rewait.wait(60)
-    pool._teardown_all = torn_then_held
     monkeypatch.setattr(capacity, "preload_gate", lambda *a, **k: None)
     assert pool.shed_segments(1) == 4 * GB
     assert held.wait(60)
@@ -272,6 +268,10 @@ def test_a_gate_woken_before_the_shed_bytes_leave_wakes_again_when_they_do(
     t = threading.Thread(target=load, daemon=True, name="gate")
     t.start()
     assert reached.wait(60)
+    assert first.wait(60)
+    with pool._lock:                            # another release
+        pool._idle.notify_all()
+    assert rewait.wait(60)
     go.set()
     _shed_threads_joined()
     t.join(60)

@@ -142,12 +142,16 @@ class _Take:
     a segment the governor took whose teardown runs (``seg``), ``key`` its
     entry. Only ``owner``, the consumer it was taken for, counts it as
     coming free; None is no one. ``freeing``: its drop is letting go of
-    the arrays, and no measure reads it as coming free from then on."""
+    the arrays, and no measure reads it as coming free from then on. A
+    segment's take holds ``weights``, the zero-copy weight bytes it alone
+    holds, and ``tracked``, its weights held as copies (``_seg_frees``);
+    its caches are read off its host (``_seg_take_bytes``)."""
 
-    __slots__ = ("key", "nbytes", "owner", "at", "seg", "freeing", "stale")
+    __slots__ = ("key", "nbytes", "owner", "at", "seg", "freeing", "stale",
+                 "weights", "tracked")
 
     def __init__(self, key, nbytes: int, owner, at: float, *,
-                 seg: bool = False):
+                 seg: bool = False, weights: int = 0, tracked: int = 0):
         self.key = key
         self.nbytes = int(nbytes)
         self.owner = owner
@@ -155,6 +159,39 @@ class _Take:
         self.seg = seg
         self.freeing = False
         self.stale = False
+        self.weights = int(weights)
+        self.tracked = int(tracked)
+
+
+def _seg_frees(e: _Entry) -> tuple[int, int]:
+    """``(weights, tracked)`` of segment ``e``: the zero-copy weight bytes
+    it alone holds, which its teardown takes out of the weight estimate,
+    and its weights held as copies in MLX's active bytes, its layers'
+    bytes past every zero-copy byte attributed to it. Its caches aside."""
+    from gmlx.gen.prefill_decay import untracked_weight_bytes_of
+
+    sole, held = untracked_weight_bytes_of(e.cache_key)
+    host = e.segment
+    spec = getattr(host, "spec", None)
+    layers = int(getattr(spec, "weight_bytes", 0) or 0)
+    return int(sole), max(0, layers - int(held))
+
+
+def _snaps_taken_on(host, takes) -> int:
+    """The bytes of the snapshot takes of ``takes`` on ``host`` not yet
+    dropped: its caches still hold them, and their takes count them."""
+    return sum(t.nbytes for t in takes if not t.seg and t.key[0] is host)
+
+
+def _seg_take_bytes(t: _Take, takes) -> int:
+    """What segment take ``t`` has still to free: its zero-copy weights
+    until it lands, and its copies and caches until its host drops them,
+    the snapshots taken on it aside, which their own takes count."""
+    host = getattr(t.key, "segment", None)
+    if host is None or host.model is None:
+        return t.weights
+    caches = max(0, int(host.cache_bytes) - _snaps_taken_on(host, takes))
+    return t.weights + t.tracked + caches
 
 
 class SnapshotRoom:
@@ -524,12 +561,23 @@ class _Segments:
         return True
 
     def idle_segment_bytes(self) -> int:
-        """The bytes of the idle segments the governor may take, as of
-        ``figures``, their snapshots aside, which it counts first: read
-        with no lock, as the governor runs on an engine thread.
-        ``shed_segments`` checks each one again under the lock."""
-        return sum(self._entry_bytes(e) - e.snapshot_bytes
-                   for e in self.figures.entries if _sheddable(e))
+        """The bytes the idle segments the governor may take would free, as
+        of ``figures`` (``_seg_frees`` and the caches each holds), their
+        snapshots aside, which it counts first, and so are the ones taken
+        and not dropped: read with no lock, as the governor runs on an
+        engine thread. ``shed_segments`` checks each one again under the
+        lock."""
+        takes = self._takes
+        total = 0
+        for e in self.figures.entries:
+            if not _sheddable(e):
+                continue
+            weights, tracked = _seg_frees(e)
+            host = e.segment
+            caches = int(getattr(host, "cache_bytes", 0) or 0)
+            total += weights + tracked + max(
+                0, caches - e.snapshot_bytes - _snaps_taken_on(host, takes))
+        return total
 
     # Peer snapshots.
 
@@ -632,10 +680,18 @@ class _Segments:
         if not takes:
             return 0
         now, limit = time.monotonic(), self._drain_wait_limit()
-        return sum(t.nbytes for t in takes
+        return sum(_seg_take_bytes(t, takes) if seg else t.nbytes
+                   for t in takes
                    if t.seg is seg and (owner is ANY or t.owner is owner)
                    and not (coming and t.freeing)
                    and self._fresh(t, now, limit))
+
+    def shed_unlanded_weights(self, owner) -> int:
+        """The zero-copy weight bytes of the segment takes booked to
+        ``owner`` that have not landed, stale ones included. Reads the
+        takes with no lock."""
+        return sum(t.weights for t in self._takes
+                   if t.seg and t.owner is owner)
 
     def _land(self, match, *, cleared: bool = False) -> None:
         """Under _lock: the takes ``match(take)`` names are back, and
@@ -841,28 +897,37 @@ class _Segments:
 
     def shed_segments(self, want: int, owner=None) -> int:
         """Take idle segments out of the pool, least recently used first,
-        until their bytes cover ``want``, for the governor, booked to
-        ``owner``, a join of its or its sheds. Each tears down on a thread
-        of its own with no build lock, and its bytes are pending until that
-        ends (``shed_pending_bytes``); neither the caller nor the teardown
-        waits for a build. Returns the bytes taken."""
+        until what their teardowns free (``_seg_frees`` and their caches)
+        covers ``want``, for the governor, booked to ``owner``, a join of
+        its or one of its sheds, which keeps their zero-copy weight bytes.
+        Each tears down on a thread of its own with no build lock, and its
+        bytes are pending until that ends (``shed_pending_bytes``); neither
+        the caller nor the teardown waits for a build. Returns the bytes
+        taken."""
         if want <= 0:
             return 0
         taken: list = []
         with self._lock:
             got = 0
+            new: list = []
+            now = time.monotonic()
             for e in sorted((e for e in self._entries.values()
                              if _sheddable(e)), key=_victim_order):
                 if got >= want:
                     break
+                weights, tracked = _seg_frees(e)
+                t = _Take(e, 0, owner, now, seg=True, weights=weights,
+                          tracked=tracked)
+                t.nbytes = _seg_take_bytes(t, self._takes)
                 self._detach(e, taken)
-                got += e.tearing
+                new.append(t)
+                got += t.nbytes
+                if isinstance(owner, cluster_memory.Shed):
+                    owner.weights += weights
             if not taken:
                 return 0
-            sizes = [(e, e.tearing) for e in taken]
-            now = time.monotonic()
-            self._takes = (*self._takes, *(
-                _Take(e, n, owner, now, seg=True) for e, n in sizes))
+            sizes = [(t.key, t.nbytes) for t in new]
+            self._takes = (*self._takes, *new)
             self._publish()
         names = _names(taken)
         _log.info("memory governor: evicting %d idle segment(s) of other "
@@ -1021,7 +1086,14 @@ class _Segments:
                 host.stop()
         finally:
             self._forget_snapshots(entry)
-            forget_untracked_weights(entry.cache_key)
+            with self._lock:
+                # The governor's take of it lands before its weights leave
+                # the estimate, and a gate it wakes measures after both: no
+                # measure counts them twice.
+                try:
+                    self._land(lambda t: t.seg and t.key is entry, cleared=True)
+                finally:
+                    forget_untracked_weights(entry.cache_key)
 
     def segment_rows(self, entry: _Entry, delta: int) -> bool:
         """Count ``delta`` more live request caches on segment ``entry``. A

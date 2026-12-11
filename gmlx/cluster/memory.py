@@ -22,13 +22,16 @@ Peer bytes are the prefix-cache snapshots held here for the segments other
 Macs placed on this Mac, and those segments while they are idle. The
 governor frees them before this Mac's own caches, by bytes: snapshots oldest
 first, then a whole idle segment, least recently used first, only when the
-snapshots cannot cover the need. A segment taken this way leaves the pool at
-once and tears down on a thread of its own; its bytes are pending until that
-teardown ends. Pending bytes count as freed only for the consumer they were
-taken for, the ``owner`` each take names: a join of the governor's, a load,
-a LoRA turn or an upload. A shed's take names the governor's sheds: it
-counts for none of those, and as freed in the governor's reads of memory
-after a shed.
+snapshots cannot cover the need. A segment counts at what its teardown
+frees, not at the room its load was priced at: the zero-copy weights it
+alone holds, its weights held as copies, and the caches it holds. A
+segment taken this way leaves the pool at once and tears down on a thread
+of its own; its bytes are pending until that teardown ends, the copies and
+caches only until it drops them. Pending bytes count as freed only for the
+consumer they were taken for, the ``owner`` each take names: a join of the
+governor's, a load, a LoRA turn, an upload or a shed (:class:`Shed`). A
+shed's take counts for none of the others, and as freed in the governor's
+reads of memory after that shed.
 
 Each take of this Mac's own that lands (a snapshot dropped, a segment torn
 down, a store's room made) moves :func:`peer_landings` and marks MLX's
@@ -174,6 +177,21 @@ def worst_node(model, kv_bytes: float, transient: float, projected: float, head:
 ANY = object()
 
 
+class Shed:
+    """The consumer one shed of the governor's books its takes of peer
+    bytes to. ``weights`` adds up the zero-copy weight bytes of the
+    segments taken for it, as the pool takes them: what their teardowns
+    take out of the weight estimate, which MLX's active bytes never held."""
+
+    __slots__ = ("weights",)
+
+    def __init__(self) -> None:
+        self.weights = 0
+
+    def __repr__(self) -> str:
+        return f"governor shed ({self.weights / 1e9:.2f} GB of weights)"
+
+
 class SnapshotStore(Protocol):
     """The prefix-cache snapshots this Mac holds for its peers."""
 
@@ -235,6 +253,18 @@ def peer_pending_bytes(owner=ANY) -> int:
                    else 0))
     except Exception:
         _log.warning("pending peer bytes unreadable; counting none",
+                     exc_info=True)
+        return 0
+
+
+def peer_unlanded_weights(owner) -> int:
+    """The zero-copy weight bytes of the segments taken for ``owner`` whose
+    teardown has not landed, a take that counts as used again included."""
+    try:
+        pool = _pool()
+        return int(pool.shed_unlanded_weights(owner)) if pool is not None else 0
+    except Exception:
+        _log.warning("unlanded peer weights unreadable; counting none",
                      exc_info=True)
         return 0
 

@@ -838,6 +838,21 @@ def untracked_weight_bytes_for(key: object) -> float:
         return _UNTRACKED_WEIGHTS.get(key, 0.0)
 
 
+def untracked_weight_bytes_of(owner: object) -> tuple[float, float]:
+    """``(sole, held)`` for ``owner``: the bytes of the keys it alone
+    holds, which its teardown's forget takes out of the estimate, and the
+    bytes of every key attributed to it, shared ones included."""
+    sole = held = 0.0
+    with _UNTRACKED_LOCK:
+        for key, owners in _UNTRACKED_OWNERS.items():
+            if owner in owners:
+                n = _UNTRACKED_WEIGHTS.get(key, 0.0)
+                held += n
+                if len(owners) == 1:
+                    sole += n
+    return sole, held
+
+
 # The untracked registry's mirror image: bytes mx.get_active_memory counts
 # that are not live working set. A streamed model's expert stacks can load
 # as allocator-tracked zero-copy arrays; their pages are file-backed and

@@ -1325,12 +1325,19 @@ those segments while they are idle. `gmlx/cluster/memory.py` reads and
 frees them:
 
 - `peer_reclaimable_bytes()`: the snapshots, and the idle segments that
-  are neither draining nor pinned.
+  are neither draining nor pinned. A segment counts at what its teardown
+  frees, not at the room its load was priced at: the zero-copy weights
+  it alone holds, its weights held as copies, and the caches it holds
+  past its snapshots. An idle segment holds no KV room: a request makes
+  its caches.
 - `peer_pending_bytes()`: the bytes freed and not yet back. A segment the
   governor takes leaves the pool at once and tears down on a thread of
-  its own (`gmlx-segment-shed`). Its bytes count here until that teardown
-  ends. A segment the pool evicts or drains for a load is that load's
-  room, and never counts here.
+  its own (`gmlx-segment-shed`). Its copies and caches count here until
+  the teardown drops them, its zero-copy weights until it lands, which is
+  before they leave the weight estimate, so no read counts them twice.
+  A snapshot taken on it and not dropped yet counts once, as the
+  snapshot's. A segment the pool evicts or drains for a load is that
+  load's room, and never counts here.
 - That teardown takes no build lock, which a cold build holds for as
   long as it loads; the join the governor frees the bytes for would wait
   that long, and past the defer ceiling every cache would go. A gate that
@@ -1395,17 +1402,21 @@ teardown counts as freed, and the tick does not wait for it. A full
 fraction takes all of both. With no peer bytes, each shed frees what it
 frees with no cluster.
 
-A shed books its peer bytes to the governor's sheds, so they count for
-no join, load, LoRA turn or upload. Every read of the memory after a
-shed counts the bytes still coming back as freed: the tick's headroom,
-the headroom a red reclaim reads again, and the kernel floor's memory
-not wired, on its reclaim and on each later sample. A shed's measured
-recovery adds the zero-copy weights of the segments it tore down, which
-MLX's active bytes never held, and the bytes still coming back. So no
-shed met by a slow teardown reads as failed, and red fails no row for
-bytes on their way back. A shed that frees nothing still goes red. With
-no peer bytes held and none of a shed's coming back, the recovery is
-measured by MLX's active bytes alone, as with no cluster.
+Each shed books its peer bytes to a consumer of its own
+(`cluster_memory.Shed`), so they count for no join, load, LoRA turn or
+upload. Every read of the memory after a shed counts the bytes of every
+shed still coming back as freed: the tick's headroom, the headroom a red
+reclaim reads again, and the kernel floor's memory not wired, on its
+reclaim and on each later sample. A shed's measured recovery adds its
+own takes still coming back and the zero-copy weights of its own
+segments that landed, which MLX's active bytes never held. Nothing else
+in the weight estimate moves it: a model that loads in the window is no
+loss of the shed's, one that unloads no recovery of it, and another
+shed's take that lands or counts as used again is neither. So no shed
+met by a slow teardown reads as failed, and red fails no row for bytes
+on their way back. A shed that frees nothing still goes red. A shed that
+took no peer bytes is measured by MLX's active bytes alone, as with no
+cluster.
 
 `tests/serve/test_governor_peer_bytes.py` covers both paths on a pool
 with real segments and a stand-in snapshot store, and that with no
