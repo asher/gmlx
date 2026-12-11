@@ -188,11 +188,15 @@ def test_one_row_never_parks():
 
 
 @pytest.mark.parametrize("plain_ms, parks", [(1e-6, True), (1e6, False)])
-def test_the_loop_parks_a_losing_batch_and_rearms_after(plain_ms, parks):
+def test_the_loop_parks_a_losing_batch_and_rearms_after(plain_ms, parks,
+                                                        monkeypatch):
     """An uncapped batch of two: three speculative rounds against a plain
     step it cannot beat park it; plain rounds run the cooldown, then a
     capture round re-arms it. Against a plain step it beats it never parks.
-    Every row's stream stays the echo chain through the switches."""
+    Every row's stream stays the echo chain through the switches. Parked
+    steps book a served step's time: the fake target's take next to none,
+    so under a slow host (coverage) none would count as quiet."""
+    monkeypatch.setattr(spec, "_BatchPark", _PlainClocked)
     lm = _VerifyEchoLM()
     spec._PLAIN_STEP_MS[(id(lm), 2)] = [plain_ms]
     d = _ArmableDrafter(cap=0)
