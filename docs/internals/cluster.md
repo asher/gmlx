@@ -663,8 +663,11 @@ others cut at any layer. A split Hy4 or Hy4-flash trunk refuses
 image positions, a split DeepSeek-V4 trunk refuses image spans and
 layer captures, and a split GLM-5 Next trunk refuses the delta-state
 rollback. deepseek_v4, glm5_next and hy_v4 caches have no batch form,
-so the engine prefills their rows one at a time and merges them; the
-server decodes hy_v4_flash one request at a time. deepseek_v41's source
+so the engine prefills their rows one at a time and merges them.
+hy_v4_flash requests decode in one batch, each row at its own position.
+A segment's sliding layers read the rows' positions off its first full
+layer, as the whole model does, and a segment of sliding layers alone is
+sent the coordinator's positions as carry. deepseek_v41's source
 layers publish compressed KV, index keys, top-k picks and candidates
 that its compressed layers read within one forward, so a cut lands
 where every stream a later layer reads is published again at or after

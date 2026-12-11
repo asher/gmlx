@@ -633,15 +633,47 @@ def test_hy4_flash_requests_decoding_together_across_a_split_decode_as_the_whole
     """Under the serve admission at a decode width of 16, two HY4-Flash
     requests decode in one batch and a third joins it, each row at its
     own position on the full and the sliding layers. Each segment reads
-    the rows' positions as the whole model does, at every cut."""
+    the rows' positions as the whole model does, at every cut: off a full
+    layer's host counters, never off a sliding cache's offsets, which
+    waits on the step before."""
+    from gmlx.models.hy_v4_flash import model as flash
+
     _serve_gates(monkeypatch)
     env = split_env(fam, cut, mx.float32)
+    real, read = flash.batch_rows, []
+
+    def counted(kv_cache):
+        if (isinstance(kv_cache, flash.BatchRotatingKVCache)
+                and kv_cache.__dict__.get("_hy4_at") is None):
+            read.append(kv_cache)
+        return real(kv_cache)
+    monkeypatch.setattr(flash, "batch_rows", counted)
     first = [(P1 + P2, 6), (P3[:3], 3)]
     want = _serve_join(_served(env.ref), first)
+    assert read == []
     got = _serve_join(_served(env.head), first)
     assert want[0][0] == got[0][0] == 16
     assert [len(r) for r in got[1]] == [6, 3, 4]
     assert got == want
+    assert read == []
+
+
+def test_hy4_flash_row_positions_go_only_to_a_segment_of_sliding_layers_and_stay():
+    """Layer 2 is a full layer and layer 3 a sliding one: the coordinator's
+    row positions go to a segment of layer 3 alone, and a reply that
+    sends them back is a protocol error."""
+    from gmlx.cluster.errors import ClusterProtocolError
+
+    ad = contract.adapter_for("hy_v4_flash")
+    trunk = ad.trunk_of(build("hy_v4_flash"))
+    ids = mx.zeros((2, 1, 2), mx.int64)
+    carry = {"engram_ids": ids, "rows_at": mx.array([3, 5], mx.int32)}
+    assert set(ad.carry_for(trunk, carry, 2, 4)) == {"engram_ids"}
+    assert set(ad.carry_for(trunk, carry, 3, 4)) == {"engram_ids", "rows_at"}
+    back = {"engram_ids": ids}
+    assert ad.merge_carry(trunk, carry, back, 3, 4)["rows_at"] is carry["rows_at"]
+    with pytest.raises(ClusterProtocolError, match="positions"):
+        ad.merge_carry(trunk, carry, {**back, "rows_at": carry["rows_at"]}, 3, 4)
 
 
 def test_a_prefix_copy_of_a_segment_of_recurrent_layers_only_restores_as_the_whole_model(

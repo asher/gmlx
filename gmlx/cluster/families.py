@@ -846,7 +846,12 @@ class _HyV4FlashLoop(_WideLoop):
     The row ids, the live mask and a prefill chunk's ids of the next chunk
     ride as carry. Each segment reads its own engram layers' rows from the
     table, which every segment holds, then holds the next chunk's, in the
-    whole model's order."""
+    whole model's order.
+
+    A decode batch's sliding layers take the rows' positions from a full
+    layer's host counters, as the whole model stamps them (``stamp_rows``).
+    A segment with no full layer is sent the coordinator's (``rows_at``),
+    which it does not send back."""
 
     def cut_ok(self, trunk, c):
         ids = trunk.args.engram_layer_ids
@@ -854,7 +859,9 @@ class _HyV4FlashLoop(_WideLoop):
 
     def carry_wire(self, trunk, wire, value_bytes):
         # The row ids and the live flag, out and back. A table that holds
-        # the next chunk's rows sends their ids too, which this leaves out.
+        # the next chunk's rows sends their ids too, and a decode batch the
+        # rows' positions to a segment of sliding layers alone, which this
+        # leaves out.
         rows = _engram_bytes(trunk)
         return replace(wire, each=wire.each + (rows + 1 if rows else 0))
 
@@ -874,7 +881,23 @@ class _HyV4FlashLoop(_WideLoop):
             ahead = trunk.rows_ahead(inputs, history)
             if ahead is not None:
                 carry["engram_ahead"] = ahead
+        at = mod.stamp_rows(cache) if cache is not None else None
+        if at is not None and inputs.shape[1] == 1:
+            carry["rows_at"] = mx.array(at, dtype=mx.int32)
         return self.widen(trunk, kw, inputs), carry
+
+    def carry_for(self, trunk, carry, start, end):
+        if "rows_at" in carry and not all(trunk.args.is_swa(i) for i in range(start, end)):
+            return {k: v for k, v in carry.items() if k != "rows_at"}
+        return carry
+
+    def merge_carry(self, trunk, carry, back, start, end):
+        if "rows_at" in back:
+            raise ClusterProtocolError(f"a reply for layers {start}-{end} carries the rows' "
+                                       "positions, which no segment sends back")
+        if "rows_at" in carry:
+            return {**back, "rows_at": carry["rows_at"]}
+        return back
 
     def local_aux(self, trunk, h, cache_seg, start, end, carry):
         """This segment's engram rows by slot, read as the whole model
@@ -900,9 +923,17 @@ class _HyV4FlashLoop(_WideLoop):
         return rows
 
     def layers(self, trunk, h, cache_seg, start, end, aux, carry):
+        mod = trunk_module(trunk, self.trunk_classes)
+        caches = segment_caches(cache_seg, start, end)
+        if mod.stamp_rows(caches) is None and "rows_at" in carry:
+            at = tuple(carry["rows_at"].tolist())
+            for c in caches:
+                latent, _ = mod.split_cache(c)
+                if isinstance(latent, mod.BatchRotatingKVCache):
+                    latent.__dict__["_hy4_at"] = at
         live = carry.get("engram_live")
         pending = prev = None
-        for i, c in zip(range(start, end), segment_caches(cache_seg, start, end)):
+        for i, c in zip(range(start, end), caches):
             layer = trunk.layers[i]
             if layer.engram is not None and live is not None:
                 if pending is not None:
@@ -911,7 +942,7 @@ class _HyV4FlashLoop(_WideLoop):
             pending, prev = layer.body(h, pending, c, None), layer
         if pending is not None:
             h = prev.close(pending)
-        return h, carry
+        return h, {k: v for k, v in carry.items() if k != "rows_at"}
 
     def end(self, trunk, h, carry, kw):
         return trunk.norm(trunk.hc_head(h))
@@ -1127,7 +1158,8 @@ def _wide() -> dict:
                                        carry=("input_ids",), head_tensors=_HC_HEAD),
         "hy_v4": _HyV4Loop("hy_v4.model.HyV4Model", carry=("top_k",), head_tensors=_HC_HEAD),
         "hy_v4_flash": _HyV4FlashLoop("hy_v4_flash.model.HyV4FlashModel",
-                                      carry=("engram_ids", "engram_live", "engram_ahead"),
+                                      carry=("engram_ids", "engram_live", "engram_ahead",
+                                             "rows_at"),
                                       head_tensors=_HC_HEAD),
         "glm5_next": _Glm5NextLoop("glm5_next.model.Glm5NextModel"),
         "deepseek_v41": _DeepseekV41Loop("deepseek_v41.model.DeepseekV41Model",
