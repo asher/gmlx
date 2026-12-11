@@ -121,23 +121,20 @@ is already running does not see a variable you export later.
 | `GMLX_Q4_VERIFY_FUSED_QSA=0` | With `GMLX_Q4_VERIFY_FUSED` on, keep the attention layers of the verify on the plain call. |
 | `GMLX_Q4_VERIFY_FUSED_CAP=0` | With `GMLX_Q4_VERIFY_FUSED` on, keep per-width record arrays in the gated-delta verify (one record layout per pair of round widths). |
 | `GMLX_Q4_DECODE_FUSED=1` | Run a 1 to 16 row one-token qwen4_exp decode step as recorded kq graphs, like `GMLX_Q4_VERIFY_FUSED`. Same bits. Off by default: it slows served decode. |
-| `GMLX_Q4_VERIFY_FUSED_MAX_RECORDS`, `GMLX_Q4_VERIFY_FUSED_MAX_MB` | Bound on the recorded verify graphs of the process (4096 handles, 256 MB of programs); the least recently used go first. |
+| `GMLX_Q4_VERIFY_FUSED_MAX_RECORDS`, `GMLX_Q4_VERIFY_FUSED_MAX_MB` | Cap on recorded verify graphs per process (4096 handles, 256 MB of programs), evicting least recently used first. |
 | `GMLX_SPEC_VERIFY_BOUND=0` | A B=1 qwen4_exp verify submitted at once goes to mlx as one graph, not encoding its records on kq command buffers of its own as they are reached. Same bits. |
 | `GMLX_Q4_VERIFY_FUSED_WHOLE=0` | A qwen4_exp verify records each attention layer and PLE block in parts, not whole. Same bits. On by default where the bound verify runs, off elsewhere. |
 | `GMLX_SPEC_VERIFY_BOUND_MARKS=1,2,4,8,16,32` | With `GMLX_SPEC_VERIFY_BOUND`, the layers a bound command buffer is committed ahead of. |
 | `GMLX_SPEC_VERIFY_BOUND_STATS=1` | With `GMLX_SPEC_VERIFY_BOUND`, print bound and lazy record calls and where verifies left the bound path at exit. |
 | `GMLX_SPEC_VERIFY_BOUND_TRACE=PATH` | With `GMLX_SPEC_VERIFY_BOUND`, append a line per session commit and mlx submission (perf_counter seconds) to PATH. |
-| `GMLX_MOE_EXPERT_STORE=0` | Keep a Flash-Next load's routed experts as zero-copy views of the GGUF, not in the kq store layout. Other models, Qwen4 included, keep the views by default. |
+| `GMLX_MOE_EXPERT_STORE=0` | Keep a Flash-Next load's routed experts as zero-copy views of the GGUF instead of the kq store layout. Other models, Qwen4 included, keep views by default. |
 | `GMLX_MOE_EXPERT_STORE=full` | Hold the routed experts of every fused MoE block in the kq store layout, on any model. |
-| `GMLX_MOE_EXPERT_STORE`, load | A store load reads each stack from the file past the page cache and never wires the mapped copy. Outputs differ from the views in rounding. |
-| `GMLX_MOE_EXPERT_STORE`, limits | Training, a CPU device, a sharded or over-budget load and streamed experts build no store. |
-| `GMLX_MOE_EXPERT_STORE`, adapters | Blocks whose experts or shared expert an adapter takes build no store. An adapter attached later, or whose header the load cannot read, gives it up at install. |
 | `GMLX_MOE_EXPERT_STORE=down` | Hold only the down stacks in the store. Gate and up stay mapped and run the in-place kernels with their bits. Built and limited as `full`. |
 | `GMLX_MOE_EXPERT_STORE_WIDE_ROWS=160` | Full store: rows of a forward from which the block runs its wide form on the store. 0 keeps the tile kernels at every width. |
 | `GMLX_MOE_WIDE_COMBINE=0` | Full store, wide form: unsort the expert rows, weigh them and sum them as three ops, not in one kernel. Output is bit-identical. |
 | `GMLX_MOE_WIDE_PAIR=0` | Full store, wide form: run gate and up as two kernels and the SwiGLU as its own op, not as one kernel. Output is bit-identical. |
 | `GMLX_KQ_MULTI_PREFILL=0` | Prefill past 128 rows: run projections that share an input (GDN qkv and z, attention q, k, v, shared gate and up) one call each. Same bits. |
-| `GMLX_MOE_EXPERT_STORE_WARM=0` | Full store: do not build the store kernels' pipelines on a thread during the load; each builds at its first use. |
+| `GMLX_MOE_EXPERT_STORE_WARM=0` | Full store: do not build the store kernels' pipelines on a thread during the load (each builds on first use). |
 | `GMLX_MOE_EXPERT_STORE_BLOCKS=N` | Build the stores of the first N blocks only (a staged memory test). |
 | `GMLX_MOE_EXPERT_STORE_FILE_READ=0` | Pack the store through the file mapping, instead of reading each stack from the file past the page cache. |
 | `GMLX_MOE_EXPERT_STORE_DROP_CACHE=0` | Keep the page cache's copy of the stacks the store holds. With free memory short, the kernel then compresses memory during the build. |
@@ -149,20 +146,26 @@ is already running does not see a variable you export later.
 | `GMLX_DRAFT_HEAD` | `q8` or `q4` drafts through a `q8_0` or `q4_0` copy of a float target head, `f16` through the head as is. `q8` unless the drafter sets one (`q4` on Hy4 DFly2). |
 | `GMLX_DRAFT_BLOCK_SIZE` | Block size of each speculative round for `serve`, as `--draft-block-size` sets. A round drafts one token fewer. |
 | `GMLX_NEM_MTP_BLOCK=N` | Block of a Nemotron-H native head, drafts plus one: 8 on Nemotron 3.5 Transcribe, 3 on the others. `--draft-block-size` cannot go deeper. |
-| `GMLX_Q4_MTP_LADDER` | Drafts per round by the confidence in the first, as `conf:drafts` steps. Default `0.9:5,0.5:3,0:1` (Flash-Next), `0.5:2,0:1` (Qwen4); `0` drafts a fixed three. |
+| `GMLX_Q4_MTP_LADDER` | Drafts per round by first-token confidence (`conf:drafts` steps). Default `0.9:5,0.5:3,0:1` (Flash-Next), `0.5:2,0:1` (Qwen4). `0` drafts a fixed three. |
 | `GMLX_Q4_MTP_STREAK_CAP=N` | After a Qwen3.8-Flash-Next round where the model rejected a draft, draft at most N tokens. The default is 3, and `0` lifts the cap. |
-| `GMLX_HY4_MTP_LADDER` | Drafts per Hy4-flash round by the confidence in the first, as `conf:drafts` steps; a step of 0 drafts runs a plain step. Default `0`: a fixed two drafts. |
+| `GMLX_HY4_MTP_LADDER` | Drafts per Hy4-flash round by first-token confidence (`conf:drafts` steps, where 0 runs a plain step). Default `0` (fixed two drafts). |
 | `GMLX_HY4_MTP_STREAK_CAP=N` | With a Hy4-flash ladder, draft at most N tokens after a round where the model rejected a draft. Default `0`: no cap. |
 | `GMLX_MTP_PREEMPT=0` | Make queued requests wait for a lone speculating request to finish, instead of moving it onto the batch loop so they can join. |
 | `GMLX_MTP_RESUME=0` | A batch that grew past the width cap keeps speculation off after it shrinks back. A parked batch still re-arms after its cooldown. |
 | `GMLX_MTP_MIXED` | `1` runs a batch past the width cap as a [mixed batch](speculative-batching.md#mixed-batches), `auto` does except on MoE targets. Default `0`, plain decode. |
 | `GMLX_MTP_MIXED_BLOCK=N` | Verify blocks of N positions in a mixed batch round, instead of the size picked from the batch width. |
 | `GMLX_SPEC_BATCH_PARK=0` | A batch within the width cap speculates whatever its rounds cost, and is never [parked](speculative-batching.md#parking-a-batch-that-speculates-slower). |
-| `GMLX_SPEC_PARK_WINDOW=N`, `GMLX_SPEC_PARK_PROBE=N`, `GMLX_SPEC_PARK_COOLDOWN=N`, `GMLX_SPEC_PARK_MARGIN=F` | Rounds a window (12), probe steps (12), first cooldown steps (256), margin over plain (0.02). |
-| `GMLX_SPEC_PARK_WARMUP=N` | Speculative rounds after a batch arms or re-arms that count in no park window (4). |
-| `GMLX_SPEC_PARK_RING=N` | A parked batch keeps each row's last N positions (128) and its drafter re-arms from them. `0` re-arms from one position, as a batch did before. |
-| `GMLX_DFLASH_BATCH_ROWS=N` | A Qwen4 DFlash 2 draft of two or more rows holds rows times block to N (16), at least 2 tokens a row. |
-| `GMLX_DFLASH_BATCH_BLOCK=N` | The largest Qwen4 DFlash 2 block at two or more rows (4). |
+| `GMLX_SPEC_PARK_WINDOW=N`, `GMLX_SPEC_PARK_PROBE=N`, `GMLX_SPEC_PARK_COOLDOWN=N`, `GMLX_SPEC_PARK_MARGIN=F` | Rounds per window (12), probe steps (12), first cooldown steps (256), margin over plain (0.02). |
+| `GMLX_SPEC_PARK_WARMUP=N` | Speculative rounds after a batch arms or re-arms excluded from park windows (4). |
+| `GMLX_SPEC_PARK_RING=N` | Number of trailing positions per row kept by a parked batch for re-arming (128). `0` re-arms from a single position. |
+| `GMLX_DFLASH_BATCH_ROWS=N` | Caps `rows * block` for multi-row Qwen4 DFlash 2 drafts to N (16), at least 2 tokens per row. |
+| `GMLX_DFLASH_BATCH_BLOCK=N` | Maximum Qwen4 DFlash 2 block size for multi-row batches (4). |
+
+`GMLX_MOE_EXPERT_STORE` loads read each stack past the page cache without
+wiring the mapped copy (outputs differ slightly in rounding from views).
+No store is built during training, on CPU, on sharded/over-budget loads,
+with streamed experts, or on blocks with expert/shared-expert adapters
+(later adapter installs drop the store).
 
 By default a speculative round's allocator clear runs in the next round
 while the GPU works, and a finished batch's after the step's responses are
@@ -405,7 +408,7 @@ changed while the process runs does not reach the recorded steps.
 
 The image routes are on when the installed mlx-kquant has the kernels, and
 `GMLX_IMAGE_KQ_ROUTES` is read once, when the image pipeline is imported.
-It takes `0`, `1`, or a comma list of the routes to keep; another value
+It takes `0`, `1`, or a comma list of routes to keep. Any other value
 warns and keeps every route.
 
 | Route | What runs on an mlx-kquant kernel |
@@ -448,7 +451,7 @@ other layer adds its delta on stock ops.
 | `GMLX_RELEASE_PAGECACHE=0` | Keep a released over-RAM model's pages in the page cache at exit or unload. |
 | `GMLX_STREAM_GPU_TOKENS` | On a fitting model with `stream` set, expert calls of this many tokens or more run on the GPU. The default is `1`, and `0` keeps them on the CPU. |
 | `GMLX_STREAM_PREFETCH=0` | Disable sequential expert prefetch, which reads the experts of the next two layers into the page cache on prefill-sized calls. |
-| `GMLX_STREAM_CACHE_GB` | MLX buffer cache of a streamed model in GiB, in the KV room. The default is `2`; `4` without widths; a flat room's size. |
+| `GMLX_STREAM_CACHE_GB` | MLX buffer cache of a streamed model in GiB inside the KV room (default `2`, or `4` without widths, or flat room size). |
 | `GMLX_STREAM_ALLOC_LIMITS=0` | Keep the MLX allocator's default limits on a streamed model. With the file-backed weights past the MLX memory limit, each eval waits for the GPU work in flight. |
 | `GMLX_STREAM_KV_WIDTH` | Concurrent streams the KV room is sized for. The default is `1`, and each extra stream takes its KV room out of the arena. |
 | `GMLX_STREAM_UNMAP_STACKS=0` | Keep the expert stacks' Metal buffers after the feeders take a layer, instead of dropping them. |
@@ -457,7 +460,7 @@ other layer adds its delta on stock ops.
 | `GMLX_TABLE_MAX_BUFFER` | Bytes a lookup table may hold in one GPU buffer. The default is the device limit, and a larger table is read row by row. |
 | `GMLX_TABLE_PREAD_WORKERS` | Reader threads for each file-backed lookup table. The default is `32`. |
 | `GMLX_TABLE_FILE_ROWS=N` | Largest row gather of a streamed mapped table read from the file by parallel reads. The default is `512`, and `0` turns it off. |
-| `KQ_FILE_ROWS_CACHE_BYTES=B` | Bytes of rows each table keeps from mlx-kquant's reads from the file. Flash-Next's table keeps 256 MiB unless you set it; `0` turns it off. |
+| `KQ_FILE_ROWS_CACHE_BYTES=B` | Bytes of rows each table caches from mlx-kquant file reads (Flash-Next defaults to 256 MiB, `0` disables). |
 | `GMLX_TABLE_READAHEAD=0` | Stop reading a lookup table's rows a prefill chunk ahead: into the page cache for a mapped table, held in memory for a table read from its file. |
 | `GMLX_TABLE_READAHEAD_WORKERS` | Reader threads for the table read-ahead. The default is `16`. A held table's drop reads ahead on 2 of them while a model load runs. |
 | `GMLX_TABLE_WARM=0` | Stop reading a mapped lookup table whole into the page cache, which starts with the first prompt (done when the experts stay in memory and free memory allows). |
@@ -492,7 +495,7 @@ other layer adds its delta on stock ops.
 | `GMLX_DECODE_LOOKAHEAD_WORKERS` | Threads in the prestage read pool. The default is `6`. |
 | `GMLX_DECODE_LOOKAHEAD_NORM` | Prediction input, `ratio` or `raw`. `raw` skips the norm-gain rescale. The default is `ratio`. |
 | `GMLX_DECODE_LOOKAHEAD_MIN_P` | Reliability floor under which a prediction rank stops being submitted. The default is `0.5`. |
-| `GMLX_DECODE_LOOKAHEAD_CANCEL=0` | Let unrouted predictions read to completion instead of cancelling the unstarted ones. |
+| `GMLX_DECODE_LOOKAHEAD_CANCEL=0` | Let unrouted predictions read to completion instead of canceling the unstarted ones. |
 | `GMLX_DECODE_LOOKAHEAD_IOPOL=0` | Run the prestage pool at default disk priority instead of utility priority on a disk that is not fast. |
 
 `GMLX_STREAM_PLE=1` or `disk` streams the lookup tables as

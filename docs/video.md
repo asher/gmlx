@@ -363,7 +363,7 @@ MiniMax-H3 follows structured three-part prompts (scene, camera and sound)
 better than short prompts. MiniMax's
 [prompt guide](https://huggingface.co/MiniMaxAI/MiniMax-H3/blob/main/docs/VIDEO_PROMPT_WRITING_GUIDE_base_en.md)
 describes that format. Prompt upsampling uses a chat model of your choice
-to rewrite your prompt in that format before encoding, just like
+to rewrite your prompt in that format before encoding, as in
 [image prompt upsampling](images.md#prompt-upsampling). `gmlx video pull h3`
 downloads the guide with the model and sets `upsample_prompt` on the entry
 (gmlx does not bundle its text). Add your chat model as `upsampler`

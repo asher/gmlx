@@ -245,7 +245,7 @@ gmlx chat --assistant
 gmlx chat qwen3.8-27b --assistant
 ```
 
-`gmlx chat` works here just as it does
+`gmlx chat` works here the same way as it does
 [with a server model](chat.md#where-the-model-runs). While the model runs a
 tool, a status line shows `[assistant] using NAME...`. `/retry` and `/undo`
 step back over whole tool rounds, and `/model <id>` switches models while

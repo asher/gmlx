@@ -334,7 +334,7 @@ families run prompts as typed without a warning.
 
 Set `upsample_prompt` on an entry (or pass `--upsample-prompt FILE` for one
 CLI run) to replace the family's system prompt with your own text file.
-Relative paths resolve through `model_dirs`, just like model files. The
+Relative paths resolve through `model_dirs`, like model files. The
 server reads the file on each request, so edits take effect immediately and
 invalidate cached captions.
 

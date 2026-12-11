@@ -162,22 +162,22 @@ When `tables` is unset:
   `gmlx train`) and other model families whose table reads are only a few
   KB per token always read their tables from disk.
 
-Each load that reads its tables from the file says so:
+Loads that stream tables from disk log:
 
 ```text
 [stream] per-layer embedding table of 28.8 GB offloaded to disk
 ```
 
-A `serve` load that holds its table says that instead:
+A `serve` load that keeps its table in memory logs:
 
 ```text
 [tables] the tables held in memory, 63.4 GB, are read from the file once another load or cache needs the room
 ```
 
-When the memory free at load does not hold the experts even without the
-tables, they stream, and `serve` logs why. An entry that an older scan
-marked `stream: experts` streams them until `gmlx sync-models` drops the
-key, and `serve` warns about it at its start.
+If free memory at load time cannot fit the experts even without lookup
+tables, experts stream and `serve` logs the reason. An entry marked
+`stream: experts` by an earlier scan keeps streaming until
+`gmlx sync-models` removes the key (with a warning at startup).
 
 To see which case applies before a load, and to keep the experts in memory
 anyway:
@@ -209,14 +209,14 @@ experts and decodes without the drafter:
 [mtp] auto MTP is off: the experts stay in memory, and the 2.8 GB MTP drafter does not fit beside them. --speculative streams the experts to keep it.
 ```
 
-A Hy4 DFly2 drafter keeps the experts in memory past the stream budget
-while the memory free now holds both, less the kernel floor and the KV
-room, because its rounds verify several rows and streamed experts would be
-read once a row.
+A Hy4 DFly2 drafter keeps experts resident past the stream budget as long
+as free memory fits both (minus the kernel floor and KV room), because
+verification evaluates several rows per round and streaming would re-read
+experts for each row.
 
-A drafter that a flag or `speculative: true` asked for loads, and the
-experts stream. When they would stay in memory without it, the stream line
-says so:
+An explicitly requested drafter (via flag or `speculative: true`) always
+loads and falls back to expert streaming if needed, logging when the
+drafter pushed experts over budget:
 
 ```text
 [stream] the experts stream because the model is over its memory budget: holding them takes 235.0 GB, past the 232.7 GB budget. The 4.6 GB MTP drafter asked for tips them over, and without it they stay in memory. GMLX_OVERCOMMIT=1 keeps them in memory unless the memory the kernel can reclaim runs out while they wire.
@@ -345,13 +345,16 @@ A `stream: experts` entry counts against
 its arena and its prefill ring. A `stream: cpu` entry counts at the full
 size of its file.
 
-The arena takes what the ceiling leaves, so a streamed model can fill the
-budget by itself. To keep a second model loaded beside it, set
-[`GMLX_DECODE_ARENA_GB`](env-vars.md#runtime) to an arena size in GiB that
-leaves room for both. A load beside a streamed model leaves that model's KV
-room and released prefill ring free under the memory ceiling, and those
-with the host floor and host overhead its arena was sized around free in
-RAM, or the server defers the load. Its weights count there in full, even
-when they are already in the page cache, since the GPU wires the pages it
-reads. Streaming also lowers the wired memory limit for the rest of the
-process, so a dense model loaded later wires only the pages it reads.
+The arena claims whatever headroom remains under the memory ceiling, so a
+streamed model can fill the budget on its own. To keep a second model
+resident alongside it, cap the arena with
+[`GMLX_DECODE_ARENA_GB`](env-vars.md#runtime) (in GiB).
+
+When loading another model beside a streamed model, the server requires
+enough headroom under the memory ceiling for the streamed model's KV room
+and prefill ring, plus enough free RAM for those alongside the host floor
+and host overhead. Otherwise the load is deferred. A second model's weights
+count in full even if already in the macOS page cache, because the GPU
+wires every page it reads. Streaming also lowers the wired memory cap for
+the rest of the process, so any dense model loaded afterward wires only the
+pages it touches.

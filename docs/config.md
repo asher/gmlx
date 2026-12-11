@@ -1,9 +1,9 @@
 # Configuration
 
-`gmlx.yaml` names the models gmlx can run, the settings each one runs with,
-and the server's own settings. Every key has a default, so a file holds only
-the keys you want to change. A model name from the file works in a request,
-in `gmlx run` and in `gmlx chat`.
+`gmlx.yaml` defines the models gmlx can run, their settings, and the
+server's configuration. Every key has a default, so you only need to
+include the keys you want to change. Any model id from the file works in
+requests, `gmlx run` and `gmlx chat`.
 
 - [Create the file](#create-the-file)
 - [Where gmlx looks](#where-gmlx-looks)
@@ -155,15 +155,14 @@ keeps running. `gmlx sync-models` removes such entries.
 | <a id="modelsstream"></a>`stream` | none | Run a model larger than memory. `experts` streams the routed experts from disk, `cpu` runs the whole model on the CPU. |
 | <a id="modelstables"></a>`tables` | `auto` | Where lookup tables such as engram live: `memory`, `disk` or `auto`, as the paragraph under this table describes. |
 
-`tables: memory` holds a model's lookup tables when the whole model fits
-its memory budget, 90% of the GPU working set, and keeps them there, and
-`disk` reads them from the GGUF. Under `auto`, Hy4-flash, Qwen4 and
-Qwen3.8-Flash-Next hold their tables when the whole model fits, and other
-models read them from the GGUF when the rest of the model fits the budget.
-Qwen4 and Qwen3.8-Flash-Next hold theirs only when the loaded models stay
-inside [`budget_gb`](#serverbudget_gb) with them. A table held under `auto`
-gives way to another model's load or the prompt cache, and is read from
-the GGUF after.
+`tables: memory` keeps a model's lookup tables in RAM whenever the full
+model fits its budget (90% of the GPU working set), while `disk` always
+reads them from the GGUF. Under `auto`, Hy4-flash, Qwen4 and
+Qwen3.8-Flash-Next keep tables in RAM when the full model fits (and, for
+Qwen4 and Qwen3.8-Flash-Next, stays within [`budget_gb`](#serverbudget_gb)),
+while other models stream tables from disk. A table kept under `auto`
+yields to another model load or the prompt cache and streams from the GGUF
+thereafter.
 
 Each drafter has its own default `speculative_width_cap`, which
 [Several requests at once](speculative-decoding.md#several-requests-at-once)
@@ -439,13 +438,13 @@ Horizon and MiniMax-M3.1. On these, `off` closes each thinking block as soon
 as it opens. A [`thinking_budget`](#samplingthinking_budget) you set wins
 over it.
 
-A request's `enable_thinking`, `thinking` or `reasoning_effort` field wins
-over the profile. An `enable_thinking` from the request, its
-`chat_template_kwargs`, a profile's `sampling` or `MLX_VLM_ENABLE_THINKING`
-maps onto a template that reads another switch the way `thinking` does, so
-`false` is `no_think` on Hy4. A switch the request's `chat_template_kwargs`
-name themselves stays as they set it. `gmlx run` and `gmlx chat` take
-`--thinking` and `--reasoning-effort`.
+Request fields (`enable_thinking`, `thinking` or `reasoning_effort`)
+override the profile. An `enable_thinking` setting from the request,
+`chat_template_kwargs`, a profile's `sampling` block or
+`MLX_VLM_ENABLE_THINKING` automatically maps onto family-specific template
+switches (for example, `false` sets `no_think` on Hy4), unless the request
+already sets that family switch explicitly in `chat_template_kwargs`.
+`gmlx run` and `gmlx chat` accept `--thinking` and `--reasoning-effort`.
 
 A request's `thinking` also takes the z.ai form, `{"type": "enabled"}` or
 `{"type": "disabled"}`. In that form, `clear_thinking: false` keeps earlier
@@ -563,7 +562,7 @@ server:
 | Key | Default | Meaning |
 |-----|---------|---------|
 | <a id="cacheenabled"></a>`enabled` | `false` | Turns the prompt cache on. `gmlx init` writes `true`, and `gmlx serve model.gguf` runs with it on. |
-| <a id="cacheblock_size"></a>`block_size` | `128` | Tokens per cache block. A model whose sliding window 128 does not divide takes a smaller size. MLX checkpoints use 16. |
+| <a id="cacheblock_size"></a>`block_size` | `128` | Tokens per cache block. Models whose sliding window is not divisible by 128 use a smaller size. MLX checkpoints use 16. |
 | <a id="cachenum_blocks"></a>`num_blocks` | grows to fit | Blocks in the pool shared by cached prompts and [checkpoints](prompt-cache.md). When full, the oldest go first, and each conversation's newest checkpoint last. |
 | <a id="cacheexact_entries"></a>`exact_entries` | `16`, `8` with `disk.path` | Whole-prompt copies kept for hybrid and recurrent models. Each copy is a full cache. |
 | <a id="cachehash"></a>`hash` | `fast` | How blocks are identified. `sha256` is stable across processes and costs more per token. |
@@ -767,16 +766,16 @@ under [`image_models`](#image-models).
 | <a id="serverimagesteps_api"></a>`image.steps_api` | `true` | Serve the [image step routes](internals/image-steps.md) that the ComfyUI node pack and `gmlx image bench --via-steps` call. |
 | <a id="serverimagesteps_remote"></a>`image.steps_remote` | `false` | Take step route requests from clients beyond loopback. The routes take uploads of any bytes, so they answer loopback clients alone by default. |
 
-The memory gmlx counts for an image model includes its tensor caches at
-their full size: two of `image.tensor_cache_mb`, and a third while the step
-routes are on. A video model with an `upsampler` keeps room past
-`image.tensor_cache_mb` for one encoded caption as long as the upsampler
-writes, about 120 MiB for MiniMax-H3, so the ComfyUI nodes' encode of a long
-caption is not refused. Request LoRAs are counted when their jobs run, as the
-[LoRA refusal](troubleshooting.md#a-lora-is-refused-for-memory) describes,
-and a LoRA over a set `image.adapter_cache_mb` is refused with a message
-that names the key. At the defaults, one model of any family still fits on
-a 16 GB Mac at its default quant and size.
+Memory accounting for an image model includes its tensor caches at full
+size: two `image.tensor_cache_mb` pools, plus a third while step routes
+are enabled. A video model with an `upsampler` reserves additional space
+beyond `image.tensor_cache_mb` for one long encoded caption (about 120 MiB
+on MiniMax-H3) so ComfyUI caption encodes are not rejected. Request LoRAs
+are checked when their jobs run (see
+[A LoRA is refused for memory](troubleshooting.md#a-lora-is-refused-for-memory)),
+and any LoRA exceeding `image.adapter_cache_mb` is rejected with an error
+naming that key. At default settings, one model of any family still fits
+on a 16 GB Mac at its default quant and size.
 
 ### Video jobs
 

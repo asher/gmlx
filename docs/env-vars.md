@@ -11,12 +11,11 @@ GMLX_STREAM_KV_CTX=16384 gmlx validate model-00001-of-00004.gguf
 
 An exported variable applies to every model the process loads and to every
 server started from that shell. When a flag or config key also sets the
-value, the flag wins, then the key, then the variable, except for the two
-variables that
-[Flags and environment variables](config.md#flags-and-environment-variables)
-names. Tuning and debug variables are in
-[Debug switches](internals/debug-switches.md). Any variable on neither page
-is internal and may change between releases.
+value, the flag overrides the key, and the key overrides the variable,
+except for the two variables listed in
+[Flags and environment variables](config.md#flags-and-environment-variables).
+Tuning and debug variables are in [Debug switches](internals/debug-switches.md).
+Any variable not on either page is internal and may change between releases.
 
 - [Commands](#commands)
 - [Server](#server)
@@ -34,11 +33,11 @@ is internal and may change between releases.
 | `GMLX_TOOL_PREFLIGHT` | `1` | `0` skips the fit checks that `run`, `chat` and `image generate` make before a load. `run` and `chat` refuse with `cannot fit:`. |
 | `GMLX_OVERCOMMIT` | `0` | `1` skips load-time memory checks in `run`, `chat`, `image generate`, `video` and `serve` (see [Server](#server)). Past RAM, streaming or refusals still apply. |
 | `GMLX_NO_FAMILY_DEFAULTS` | Unset | Any value turns off the family sampling defaults on bare-path `run` and `chat`, as `--no-family-defaults` does. |
-| `GMLX_BASE_URL` | The settings file's `base_url`, else the address `gmlx status` reports, else `http://127.0.0.1:8080` | Server root that the [ComfyUI node pack](comfyui.md) calls. `gmlx launch comfyui` sets it, and the pack also reads `GMLX_API_KEY`. |
-| `GMLX_COMFY_SETTINGS` | `~/.config/gmlx/comfyui.json` | The ComfyUI node pack's settings: `base_url`, `api_key` and the install record. ComfyUI must see the same value, which Comfy Desktop cannot get from a shell. |
-| `GMLX_DEFAULT_IMAGE_MODEL` | The model `gmlx comfyui install` recorded, else `z-image-turbo` | Image model that the ComfyUI node pack selects first. `gmlx launch comfyui` sets it. |
-| `XDG_CACHE_HOME` | `~/.cache` | Root of the `gmlx/` cache directory, which [Where files are on disk](troubleshooting.md#where-files-are-on-disk) lists. |
-| `XDG_DATA_HOME` | `~/.local/share` | Root of the `gmlx/` data directory, with saved chat sessions, the assistant's memory and the copy of the ComfyUI node pack. |
+| `GMLX_BASE_URL` | Settings `base_url`, `gmlx status` address, or `http://127.0.0.1:8080` | Server URL that the [ComfyUI node pack](comfyui.md) calls. `gmlx launch comfyui` sets it, and the pack also reads `GMLX_API_KEY`. |
+| `GMLX_COMFY_SETTINGS` | `~/.config/gmlx/comfyui.json` | ComfyUI node pack settings (`base_url`, `api_key`, install record). ComfyUI must see the same value, which Comfy Desktop cannot inherit from a shell. |
+| `GMLX_DEFAULT_IMAGE_MODEL` | Model recorded by `gmlx comfyui install`, or `z-image-turbo` | Default image model selected by the ComfyUI node pack. `gmlx launch comfyui` sets it. |
+| `XDG_CACHE_HOME` | `~/.cache` | Root of the `gmlx/` cache folder (see [Where files are on disk](troubleshooting.md#where-files-are-on-disk)). |
+| `XDG_DATA_HOME` | `~/.local/share` | Root of the `gmlx/` data folder, storing saved chat sessions, assistant memory and the ComfyUI node pack copy. |
 
 ## Server
 
@@ -50,15 +49,15 @@ is internal and may change between releases.
 | `MLX_VLM_TOKEN_QUEUE_TIMEOUT` | `1800` | Seconds without a next token before a request fails. `server.token_queue_timeout_s` sets the same limit and wins. |
 | `MLX_VLM_THINKING_BUDGET` | Unset | Default reasoning token budget for served models when neither a request, profile, override nor `--thinking-budget` sets one. |
 | `MLX_VLM_DRAFT_MODEL` | Unset | Draft model path passed to the served engine for speculative decoding when not configured per model. |
-| `TOP_LOGPROBS_K` | `20` | Most `top_logprobs` a request may get, up to 100. Chat clamps larger requests, and `/v1/completions` answers 400. [Logprobs](api.md#logprobs) has more. |
-| `GMLX_DECODE_BATCH` | `8` | Requests that decode together in a step, and `1` serves one at a time. A model near capacity starts lower. `0` restores the upstream 32. |
-| `GMLX_QUEUE_DEPTH_CAP` | Twice the decode batch | Waiting requests the server admits before it answers 503. `0` disables the cap. |
-| `GMLX_PREFLIGHT_MEM` | `1` | `0` turns off the memory check that answers 400 when a prompt cannot fit. |
-| `GMLX_OVERCOMMIT` | `0` | `1` skips load-time memory checks (see [Commands](#commands)), so a MoE [keeps experts in memory](streaming.md#when-a-moe-streams-its-experts). |
-| `GMLX_MTP_WIDTH_CAP` | Each drafter's default | Speculative width cap for every model, over each model's `speculative_width_cap`. `0` removes the cap. |
-| `GMLX_CONTEXT_COPY` | Unset | `1` turns on [context copy](speculative-decoding.md#context-copy) for every model, `0` turns it off. Unset, each model's `context_copy` decides. |
-| `GMLX_CONTEXT_COPY_MAX` | `24` | Longest context copy in tokens, up to 31, in place of 24, or 7 on Qwen4. Under 4 turns copying off. |
-| `GMLX_RESIDENCY_KEEPALIVE_S` | `600` | Seconds an idle server keeps model memory wired after a request, so the next starts at once. Yields to memory pressure and loads. `0` off. |
+| `TOP_LOGPROBS_K` | `20` | Maximum `top_logprobs` allowed, up to 100. Chat clamps higher values, and `/v1/completions` returns HTTP 400 (see [Logprobs](api.md#logprobs)). |
+| `GMLX_DECODE_BATCH` | `8` | Requests decoded together per step (`1` serves one at a time, `0` restores upstream 32). Models near capacity start lower. |
+| `GMLX_QUEUE_DEPTH_CAP` | Twice the decode batch | Maximum queued requests before returning HTTP 503. `0` disables the cap. |
+| `GMLX_PREFLIGHT_MEM` | `1` | `0` disables the memory check that returns HTTP 400 when a prompt cannot fit. |
+| `GMLX_OVERCOMMIT` | `0` | `1` skips load-time memory checks (see [Commands](#commands)), letting a MoE [keep experts in memory](streaming.md#when-a-moe-streams-its-experts). |
+| `GMLX_MTP_WIDTH_CAP` | Each drafter's default | Global speculative width cap overriding per-model `speculative_width_cap`. `0` removes the cap. |
+| `GMLX_CONTEXT_COPY` | Unset | `1` enables [context copy](speculative-decoding.md#context-copy) globally, `0` disables it. When unset, each model's `context_copy` applies. |
+| `GMLX_CONTEXT_COPY_MAX` | `24` | Maximum context copy length in tokens (up to 31, replacing 24 or 7 on Qwen4). Values under 4 disable copying. |
+| `GMLX_RESIDENCY_KEEPALIVE_S` | `600` | Seconds an idle server keeps model memory wired after a request so the next starts immediately. Yields to memory pressure and loads. `0` disables. |
 | `GMLX_IMAGE_CHAT_SHARE` | `0.5` | Chat's GPU share while an image runs, `0` to `0.9`, or `off`. A clip gives chat more, as [Video jobs](internals/image-serving.md#video-jobs) says. |
 
 ## Runtime

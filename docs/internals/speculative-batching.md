@@ -31,17 +31,17 @@ becomes a mixed batch, described below, when `GMLX_MTP_MIXED` turns that
 on. A batch within the cap can also park, decoding plain while its
 rounds are slower than plain decode, described below.
 
-The Qwen4 DFlash 2 drafter keeps one context ring a row, as a parked
-context is kept, and drafts every row in one forward: its projections,
-norms, convs and MLP take all rows at once, and attention reads each
-row's own ring. It holds rows times block to 16, so blocks are 4 tokens
-up to 4 rows, 3 at 5 rows and 2 at 6 to 8. A row's draft is the one it
-would draft alone at the same block without the row cut, to the rounding
-of a wider matmul; alone, a row drafts its full block with the row cut.
-Its width cap is 2 rows: at 4 rows its batch decodes prose slower than
-plain decode, and at 8 rows every text measured. A
+The Qwen4 DFlash 2 drafter keeps one context ring per row (matching a
+parked context) and drafts every row in one forward pass: projections,
+norms, convs and MLP process all rows together while attention reads each
+row's ring. It bounds `rows * block` to 16, giving blocks of 4 tokens up
+to 4 rows, 3 at 5 rows and 2 at 6 to 8 rows. Each row's draft matches a
+solo draft at that block size (within wider-matmul rounding), whereas a
+solo row drafts its full block with the row cut. Its width cap is 2 rows
+because wider batches decode prose slower than plain decode at 4 rows (and
+all tested text at 8 rows). Set
 [`speculative_width_cap`](../config.md#modelsspeculative_width_cap) up to
-8 widens it.
+8 to widen it.
 
 New requests join between verify rounds, when the loop drains an injection
 queue. It checks the cap against the width the admission would reach,
@@ -172,43 +172,37 @@ often. A drafter whose width cap was measured on its target (the Qwen4
 native head and DFlash 2 drafter) therefore parks a batch of two or more
 rows while speculation does not pay:
 
-1. Each speculative round books its wall time, from the end of the round
-   before, and the tokens it emits a row. Every 12 rounds at one width
-   give the batch's rate: their tokens a row over 12 times their median
-   round, so a round that holds a joining prompt's prefill does not
-   decide the window. The first 4 rounds after the batch arms or re-arms
-   count in no window, since a drafter drafts below its steady rate for
-   its first rounds after a seed.
-2. The plain rate at that width is one token a row a plain step, the
-   median of the last 15 plain steps the process timed at that width on
-   that model. With no plain step known, the batch parks for 12 steps to
-   time some.
-3. A window that does not beat the plain rate by 2% parks the batch: it
-   decodes plain for 256 steps, then re-arms through the capture round
-   above. Each further losing window doubles the cooldown, up to 64
-   times; a winning window resets it. A row left alone by the others
-   finishing re-arms at once.
-4. A window that parks the batch also checks whether its width can win
-   at all. It compares its median round, without the time the server
-   spent on other work, to the batch's next parked steps, timed the same
-   way. Each row emits at most a block of tokens a round. When the round
-   does not beat a block of plain steps by the same 2%, no acceptance
-   rate wins at that width. On UD-Q8_K_XL, 8 rows of 2 tokens take
-   31.6 ms against two plain steps of 15.6 ms.
-5. Such a width decodes plain for 256 steps, for this batch and any
-   later one on that model, then is judged again. Each repeat of the
-   verdict doubles its length, up to 64 times. A winning window starts
-   it over, and the verdict goes when the model unloads.
+1. Each speculative round records its wall time (from the end of the
+   previous round) and tokens emitted per row. Every 12 rounds at one width
+   yield the batch's rate: total tokens per row divided by 12 times the
+   median round time, so a round delayed by a joining prompt's prefill does
+   not skew the window. The first 4 rounds after arming or re-arming are
+   excluded while the drafter warms up.
+2. The plain rate at that width is one token per row per plain step, based
+   on the median of the last 15 timed plain steps at that width. If no
+   plain timing exists yet, the batch parks for 12 steps to measure it.
+3. A window that fails to beat the plain rate by 2% parks the batch for
+   256 plain steps before re-arming through the capture round above. Each
+   consecutive losing window doubles the cooldown up to 64x, and a winning
+   window resets it. A single remaining row re-arms immediately once the
+   others finish.
+4. When a window parks the batch, it also checks whether that width can
+   win at all by comparing its isolated median round time against parked
+   plain steps. Because each row emits at most one block of tokens per
+   round, if the round does not beat a block of plain steps by 2%, no
+   acceptance rate can win at that width (on UD-Q8_K_XL, 8 rows of 2
+   tokens take 31.6 ms versus 31.2 ms for two plain steps).
+5. Such a width decodes plain for 256 steps across batches on that model
+   before re-evaluating. Repeated verdicts double the cooldown up to 64x,
+   a winning window resets it, and unloading the model clears it.
 
-A parked batch re-seeds its drafter when it re-arms. On a target whose
-plain step can return the capture a verify returns (Qwen4), each parked
-step keeps that capture and the token it fed, for each row's last 128
-positions. A row that joins a parked batch starts with its prompt's
-trailing positions, and a row that finishes is dropped at once. The
-re-arm seeds the drafter from those positions and the capture round's own,
-so the rounds after it draft about as well as the rounds at a batch start;
-seeded from the one position of the capture round, they drafted worse for
-a dozen rounds.
+A parked batch re-seeds its drafter when re-arming. On targets whose plain
+step returns verify-style captures (Qwen4), each parked step keeps the
+capture and token for the last 128 positions per row. Joining rows start
+with trailing prompt positions, and finished rows drop immediately.
+Re-arming seeds the drafter from those positions plus the capture round so
+subsequent rounds start at full acceptance rather than degrading for a
+dozen rounds as happens from a single capture position.
 
 The first two plain steps after a switch are not timed, and the median
 keeps a slow step, such as the one a finishing row ends on, from moving

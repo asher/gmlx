@@ -186,7 +186,7 @@ to be done because the symlink still points to gmlx's current node copy.
 
 If the ComfyUI install is gone permanently, run `gmlx comfyui install` to
 prune it from the record and refresh any remaining installs (or run
-`gmlx comfyui uninstall --comfyui-dir DIR` to remove just that entry from
+`gmlx comfyui uninstall --comfyui-dir DIR` to remove only that entry from
 the record without installing elsewhere). If you restore the folder later,
 run `gmlx comfyui install --comfyui-dir DIR` to register it again.
 

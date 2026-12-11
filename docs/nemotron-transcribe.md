@@ -1,9 +1,10 @@
 # Nemotron 3.5 Transcribe
 
-NVIDIA's Nemotron 3.5 Transcribe is a speech model. It hears audio through
-its own speech encoder, and it writes a transcript, translates the speech,
-or answers a question about it. In `gmlx serve` it also answers the
-OpenAI transcription and translation routes, with word times and speakers.
+NVIDIA's Nemotron 3.5 Transcribe is a speech model. It reads audio through
+its own speech encoder and can transcribe, translate, or answer questions
+about a recording. In `gmlx serve` it also handles the OpenAI
+transcription and translation routes, with word timestamps and speaker
+labels.
 
 ```sh
 gmlx pull nemotron-3.5-transcribe
@@ -32,7 +33,7 @@ the two files are in the same folder, `run`, `chat`, `serve` and a
 - [Chat about a recording](#chat-about-a-recording)
 - [Send audio to the server](#send-audio-to-the-server)
 - [Transcription and translation routes](#transcription-and-translation-routes)
-- [Speakers and word times](#speakers-and-word-times)
+- [Speakers and word timestamps](#speakers-and-word-times)
 - [A voice session on one model](#a-voice-session-on-one-model)
 - [Speculative decoding](#speculative-decoding)
 - [Limits](#limits)
@@ -45,9 +46,9 @@ Pass the recording with `--audio` and no prompt:
 gmlx run nemotron-3.5-transcribe --audio meeting.wav
 ```
 
-`run` then uses the model card's transcription instruction, greedy
-decoding, no thinking, and a token budget that fits the length of the
-recording. It says so on stderr:
+`run` then applies the model card's transcription instruction with greedy
+decoding, thinking off, and a token budget sized to the recording, and logs
+this to stderr:
 
 ```text
 [asr] transcribing: the model card's instruction, greedy, no thinking (--prompt to ask something else)
@@ -101,9 +102,10 @@ without thinking, or type a question about it. Later turns can ask about
 the same clip. With speculation on, audio turns speculate as text turns
 do.
 
-A conversation holds at most six clips, and it must fit in the model's
-65,536-token context. When it does not, chat says so and does not send the
-message. `/reset` starts a new conversation. The model reads no images.
+A conversation accepts up to six clips and must fit within the model's
+65,536-token context. If a message exceeds either limit, `gmlx chat` warns
+you and skips sending it. `/reset` starts a new conversation. The model
+does not accept images.
 
 ## Send audio to the server
 
@@ -120,67 +122,67 @@ curl localhost:8080/v1/chat/completions -H "Content-Type: application/json" -d '
 }'
 ```
 
-The `@instruct` intent decodes greedily without thinking. Without it, the
-model thinks first. Each clip goes where the message put it. The server
-keeps recent encoded clips, so a follow-up turn about the same clip skips
-the encoder. With the card's speaker instruction, the reply holds
-`<spk:N>` speaker tags as written.
+The `@instruct` intent decodes greedily without thinking (without it, the
+model thinks first). Each clip stays at its position in the message. The
+server caches recent encoded clips so follow-up turns about the same clip
+skip the encoder. With the model card's speaker instruction, the reply
+includes `<spk:N>` tags.
 
-A chat completion can also return the time of each word, as
-[Word timestamps in chat](api.md#word-timestamps-in-chat) shows.
+Chat completions can also return per-word timestamps (see
+[Word timestamps in chat](api.md#word-timestamps-in-chat)).
 
 ## Transcription and translation routes
 
-The server answers `/v1/audio/transcriptions` and `/v1/audio/translations`
-with this model, with no Whisper and no `stt` extra. The server needs
-ffmpeg on its PATH (`brew install ffmpeg`) to decode the upload.
+The server handles `/v1/audio/transcriptions` and `/v1/audio/translations`
+directly with this model, without Whisper or the `stt` extra. The server
+still needs ffmpeg on its PATH (`brew install ffmpeg`) to decode uploads.
 
 ```sh
 curl localhost:8080/v1/audio/transcriptions -F file=@meeting.wav -F model=whisper-1
 curl localhost:8080/v1/audio/translations -F file=@interview.ogg -F model=whisper-1
 ```
 
-A translation is always into English. The server picks the model at
-start and names it by its id:
+Translations always target English. At startup, the server logs the model
+id handling speech-to-text:
 
 ```text
 [server] stt: nemotron-3.5-transcribe  (POST /v1/audio/transcriptions, the served model itself)
 ```
 
-[`server.stt`](config.md#serverstt) decides which model answers:
+[`server.stt`](config.md#serverstt) selects which model handles the routes:
 
 | Value | Meaning |
 |-------|---------|
-| Unset | The default model when it hears audio, else the one configured model that does. With two or more and neither the default, no model is picked. |
-| `nemotron-3.5-transcribe` | The configured model with this id or alias. A model that hears no audio is a config error. |
-| `false` | No speech-to-text. The routes answer 404. |
+| Unset | Uses the default model if it supports audio, or the single configured model that does. With two or more and neither as default, none is selected. |
+| `nemotron-3.5-transcribe` | Uses the configured model with this id or alias. Choosing a model without audio support is a config error. |
+| `false` | Disables speech-to-text. The routes return HTTP 404. |
 
-A request whose `model` is `whisper-1`, `default`,
-`gpt-4o-transcribe-diarize` or empty goes to the `server.stt` model. A
-request that names a served model which hears audio goes to that model.
+Requests whose `model` is `whisper-1`, `default`,
+`gpt-4o-transcribe-diarize` or empty route to `server.stt`. Requests naming
+a specific audio-capable model route directly to that model.
 
-The routes take these form fields:
+The routes accept these form fields:
 
 | Name | Default | Meaning |
 |------|---------|---------|
-| `response_format` | `json` | `json`, `text`, `verbose_json`, `srt` or `vtt`, and `diarized_json` on transcriptions |
-| `language` | None | Transcriptions only. A code such as `en` or `pt-BR` adds a language hint, and a code the model has no hint for adds none. |
-| `diarization` | `false` | `true` labels the speakers, as [Speakers and word times](#speakers-and-word-times) shows |
-| `timestamp_granularities[]` | None | `word` adds `words` to `verbose_json`. Segments are always there. |
-| `temperature` | `0` | Sampling temperature, 0 to 2 |
-| `prompt` | None | Ignored |
-| `chunking_strategy` | None | Ignored |
-| `known_speaker_names[]`, `known_speaker_references[]` | None | A 400: the server does not enroll speakers |
+| `response_format` | `json` | `json`, `text`, `verbose_json`, `srt` or `vtt`, plus `diarized_json` on transcriptions. |
+| `language` | None | Transcriptions only. Codes such as `en` or `pt-BR` add a language hint when supported. |
+| `diarization` | `false` | `true` labels speakers (see [Speakers and word timestamps](#speakers-and-word-times)). |
+| `timestamp_granularities[]` | None | `word` adds `words` to `verbose_json`. Segments are always included. |
+| `temperature` | `0` | Sampling temperature, 0 to 2. |
+| `prompt` | None | Ignored. |
+| `chunking_strategy` | None | Ignored. |
+| `known_speaker_names[]`, `known_speaker_references[]` | None | Returns HTTP 400 (speaker enrollment is unsupported). |
 
-A recording of near-digital silence, or one where the encoder hears no
-speaker, gets an empty transcript. The model's event and style tags never
-appear in the text. Transcriptions and translations do not stream.
+Recordings of near-digital silence, or where no speech is detected, return
+an empty transcript. Event and style tags are stripped from the output.
+Transcriptions and translations do not stream.
 
 ## Speakers and word times
 
-`diarization=true` switches to the card's speaker instruction and labels
-each speaker. It works with `verbose_json`, `srt`, `vtt` and
-`diarized_json`, and `json` or `text` get a 400:
+`diarization=true` switches to the model card's speaker instruction and
+labels each speaker. It works with `verbose_json`, `srt`, `vtt` and
+`diarized_json`, while `json` and `text` return HTTP 400:
 
 ```sh
 curl localhost:8080/v1/audio/transcriptions -F file=@meeting.wav -F model=whisper-1 \
@@ -193,23 +195,24 @@ curl localhost:8080/v1/audio/transcriptions -F file=@meeting.wav -F model=whispe
  "words": [{"word": "He", "start": 0.36, "end": 0.524, "speaker": 1}, ...]}
 ```
 
-Times are in seconds. Each format names the speakers in its own way:
+Timestamps are in seconds. Each format represents speakers differently:
 
 | Format | Speakers |
 |--------|----------|
-| `verbose_json` | `speaker`, a number from 1, on each segment and word. Without `diarization`, the key is left out. |
-| `srt` | `Speaker 1: ` before the first cue of each turn |
-| `vtt` | A voice tag on each cue, such as `<v Speaker 1>` |
-| `diarized_json` | OpenAI's diarized shape: one segment per turn, with speakers `A`, `B` and on in order of first speech |
+| `verbose_json` | `speaker` (numbered from 1) on each segment and word, omitted without `diarization`. |
+| `srt` | `Speaker 1: ` prefix before the first cue of each turn. |
+| `vtt` | Voice tag on each cue, such as `<v Speaker 1>`. |
+| `diarized_json` | OpenAI diarized format: one segment per turn with speakers `A`, `B` and so on in order of first speech. |
 
-`response_format=diarized_json` turns diarization on by itself, and
-`timestamp_granularities[]` with it gets a 400. The speaker tags never
-appear in the text of any format.
+`response_format=diarized_json` enables diarization automatically, and
+passing `timestamp_granularities[]` with it returns HTTP 400. Raw speaker
+tags never appear in the transcript text.
 
-A transcript that the aligner cannot time still returns with a 200. In
-`verbose_json` and `diarized_json`, `words` and `segments` are empty and
-`alignment_error` names the reason. In `srt` and `vtt`, one cue spans the
-whole recording. A Thai transcript gets no word times.
+If the aligner cannot time a transcript, the request still returns HTTP
+200: `verbose_json` and `diarized_json` return empty `words` and `segments`
+with `alignment_error` explaining why, while `srt` and `vtt` emit one cue
+spanning the whole recording. Thai transcripts do not include word
+timestamps.
 
 The model writes at most four speaker tags, `<spk:0>` to `<spk:3>`, so a
 recording with more than four speakers gets at most four labels.
@@ -251,14 +254,14 @@ needs. From 48 GB up, the pull leaves speculation on.
 
 | Limit | Value |
 |-------|-------|
-| Clips in one request or chat conversation | 6. A seventh is refused, with a hint to start a new conversation. |
-| Audio in one request | 3600 seconds in all |
-| Context | 65,536 tokens. Each second of audio is 12.5 tokens, so an hour is 45,000. |
+| Clips per request or chat conversation | 6 (a seventh is rejected with a prompt to start a new conversation) |
+| Audio per request | 3600 seconds total |
+| Context | 65,536 tokens (12.5 tokens per second of audio, so one hour is 45,000 tokens) |
 | Speakers | 4 labels |
-| Word times in chat | One clip and `n` of 1 |
+| Word timestamps in chat | One clip and `n` of 1 |
 
-The server checks memory before the encoder runs, and refuses with a 400
-a request that does not fit. Word times hold extra memory until the words
-are timed, so on a 32 GB Mac a long recording can fit as plain text and
-not with word times. Message text that holds one of the model's control
-tokens also gets a 400.
+The server checks memory before running the encoder and returns HTTP 400 if
+a request does not fit. Word timestamps use extra memory during alignment,
+so on a 32 GB Mac a long recording may fit as plain text but not with
+timestamps. Message text containing one of the model's control tokens also
+returns HTTP 400.

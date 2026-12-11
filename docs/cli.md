@@ -50,8 +50,8 @@ and [environment variables](env-vars.md) combine is in
 
 ## gmlx init
 
-`gmlx init` scans your model directories and writes a starter config. Run
-bare on a terminal, it opens a wizard that lets you rename models, set a
+`gmlx init` scans your model folders and writes a starter config. Run bare
+on a terminal, it opens a wizard that lets you rename models, set a
 default and aliases, and enable the prompt cache and the speech, embedding
 and rerank services. With flags it writes the file without asking.
 
@@ -64,9 +64,9 @@ gmlx init --from-hf-cache                  # models already in the Hugging Face 
 
 | Flag | Default | Meaning |
 |------|---------|---------|
-| `--models-dir DIR` | Required unless `--from-hf-cache` | Scan this directory. Repeat the flag for more directories. |
+| `--models-dir DIR` | Required unless `--from-hf-cache` | Scan this folder. Repeat the flag for more folders. |
 | `--from-hf-cache`, `--hf-cache` | Off | Also scan the local Hugging Face cache and write portable `hf:` entries. |
-| `-r`, `--recursive`, `--no-recursive` | Shallow | Descend into subdirectories. |
+| `-r`, `--recursive`, `--no-recursive` | Shallow | Descend into subfolders. |
 | `--out FILE` | `~/.config/gmlx/gmlx.yaml` | Write the config to this file. |
 | `--force` | Off | Overwrite an existing file. |
 | `-i`, `--interactive` | On a terminal with no other flags | Run the wizard even with flags, which pre-fill its answers. |
@@ -769,37 +769,31 @@ The recommended models:
 | `deepseek-v4.1-flash-1017` | 748B-A16B | MIT | code and agents, 1M context |
 | `glm-5.3` | 754B | GLM-5.3 License | top coding and agents |
 
-An image model name, `z-image-turbo`, `qwen-image`, `qwen-image-turbo`,
+Image model names (`z-image-turbo`, `qwen-image`, `qwen-image-turbo`,
 `krea-2-turbo`, `flux-2-klein`, `flux-2-klein-base`, `flux-2-klein-9b`,
 `flux-2-klein-base-9b`, `flux-2-klein-9b-kv`, `flux-3-klein`,
-`flux-3-klein-base`, `moss-image`, `moss-image-base` or
-`minimax-h3-image`, pulls its DiT, text encoder and VAE, checks the VAE
-against its published sha256, packs it to GGUF, and adds an
-`image_models` entry. The quants default to
-the ones for this Mac's memory, and an encoder already on disk is used
-again when its weights match. `gmlx pull <image model name> --list`
-prints its quants with their downloads for this Mac and downloads nothing.
-On a Mac with less than 16 GB, where no image model makes an image, `pull`
-downloads nothing, names 16 GB, and takes a DiT only when `--quant` names
-it, and so does a `minimax-h3-image` pull on a Mac with less than 32 GB,
-naming 32 GB. When the three parts do not fit the Mac's memory together, or an image
-does not fit at all, the plan gives the peak of an image at the entry's
-size, as `image generate` plans it. A VAE GGUF on disk packed from the recipe's
-source is used again. Without one, a pack from another source serves when
-it is labeled for the family or for one that decodes with the same
-autoencoder, such as an earlier F32 pack of the FLUX.2 VAE, and the plan
-names the pack it reuses.
-[Models and quants](images.md#models-and-quants) has the quants for each
-Mac. `pull` prints each model's license before it downloads, and the
-license of `flux-2-klein-9b`, `flux-2-klein-base-9b` and
-`flux-2-klein-9b-kv` allows non-commercial use only, as
-[Licenses](images.md#licenses) says.
+`flux-3-klein-base`, `moss-image`, `moss-image-base`, `minimax-h3-image`)
+download their DiT, text encoder and VAE, verify the VAE sha256, pack it
+to GGUF, and register an `image_models` entry:
 
-Of several encoders on disk, `pull` takes the quant for this Mac first,
-then a chat model, then the file nearest the DiT. A chat model taken as
-the encoder is shared by its id, so the server holds its weights once. For
-Qwen-Image 2.1 that chat model needs its `mmproj`. Without one, the entry
-names the encoder file and the vision tower that `pull` adds.
+- Quants default to your Mac's memory class (see
+  [Models and quants](images.md#models-and-quants)), and
+  `gmlx pull <name> --list` prints available quants and download sizes
+  without downloading.
+- On Macs under 16 GB (or under 32 GB for `minimax-h3-image`), `pull`
+  stops and reports the memory requirement unless `--quant` is passed. If
+  the parts exceed memory together, the plan shows peak image memory.
+- Matching text encoders and packed VAE GGUFs already on disk (including
+  shared autoencoders such as an earlier F32 FLUX.2 VAE pack) are reused.
+- `pull` prints each model's license before downloading. `flux-2-klein-9b`,
+  `flux-2-klein-base-9b` and `flux-2-klein-9b-kv` are non-commercial only
+  (see [Licenses](images.md#licenses)).
+
+When multiple matching encoders exist on disk, `pull` prefers the quant
+for your Mac, then an existing chat model (shared by id so the server
+loads its weights once), then the file nearest the DiT. For Qwen-Image
+2.1, sharing a chat model requires its `mmproj`. Otherwise the entry
+records the encoder path and the vision tower that `pull` downloads.
 
 | Flag | Default | Meaning |
 |------|---------|---------|
@@ -809,7 +803,7 @@ names the encoder file and the vision tower that `pull` adds.
 | `--quant QUANT` | The tier for this Mac | A model name: a quality tier, `fastest`, `balanced`, `high` or `xhigh`, or a quant name such as `Q6_K`. An image model name: the DiT quant. |
 | `--vision`, `--no-vision` | On where it fits | Download the model's projector for image input, or leave it out. On a model that hears or speaks, it also carries audio and speech. |
 | `--drafter`, `--no-drafter` | On where it fits | Download the model's companion file for faster replies, or leave it out. |
-| `--to DIR`, `--out DIR` | The first `model_dirs` root | Download into this directory instead, with no repo subfolder. A file outside every `model_dirs` root is not added to the config. |
+| `--to DIR`, `--out DIR` | The first `model_dirs` root | Download into this folder instead, with no repo subfolder. A file outside every `model_dirs` root is not added to the config. |
 | `--config FILE` | The first default location | Read `model_dirs` from this config. With no config at all, a pull by name or from the picker asks for a model folder and writes one. |
 | `--force` | Off | Download even when the header check, the disk-space check or the chip check of an image model fails. |
 | `--no-register` | Off | Do not add the file to the config. |
@@ -838,9 +832,9 @@ complete:
 ```
 
 An update needs room for the new copy beside the old one until the
-download completes; when the disk cannot hold both, the pull refuses before
-downloading, names the shortfall, and gives the `gmlx rm` command, or the
-files to delete, that frees room for the new copy.
+download completes. If the disk cannot fit both, `pull` stops before
+downloading, reports the shortfall, and prints the `gmlx rm` command or
+files to delete to free space.
 
 A publisher can also change a file without changing its size. `--verify`
 catches that by checking each file's sha256, which reads every file in
@@ -1348,7 +1342,7 @@ again, it refreshes the copy and the links it made before.
 `uninstall` removes the links, the copy and the record. With
 `--comfyui-dir DIR` it removes the link from that ComfyUI only. `status`
 prints the copy, the gmlx command the nodes run and each ComfyUI with its
-version; `--json` prints the same as JSON.
+version, and `--json` prints the same as JSON.
 
 ## gmlx doctor
 
