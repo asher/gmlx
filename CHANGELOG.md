@@ -44,8 +44,9 @@ adhere to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - Updated the shipped container image pins to Node.js 26 (`node:26-trixie-slim`),
   `pip` 26.3.1, `uv` 0.13.14, `opencode-ai` 1.19.6, `claude-code` 2.1.341,
   `pi` 1.9.1, `omp` 19.4.11, `goose` 1.63.0, `dsh` 0.2.2-rc.5, `open-webui`
-  0.14.0 and CPU `torch` 2.15.0, and updated OpenCode's Homebrew install hint
-  to `anomalyco/tap/opencode`.
+  0.14.0 and CPU `torch` 2.15.0, updated OpenCode's Homebrew install hint
+  to `anomalyco/tap/opencode`, and bumped the tested ComfyUI release to
+  `0.48.2`.
 - `gmlx launch opencode`, `gmlx launch pi` and `gmlx launch omp` now pass
   vision modality for VLMs, `opencode` and `omp` pass each model's context
   window and output limit, `omp` passes API keys through `GMLX_API_KEY`, and
