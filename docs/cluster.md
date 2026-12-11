@@ -74,22 +74,7 @@ Local Network.
 Launchd daemons, programs run as root, and tools run from Terminal or
 over SSH need no Local Network permission. An app or a login item, such
 as the menu bar app or the agent of `gmlx service install --headless`,
-does. On a Mac where no one answers the alert for it, such as a headless
-Mac that logs in automatically, an admin can exempt the link-local
-networks from the Local Network check instead. It needs macOS 15.5 or
-later:
-
-```sh
-sudo defaults write com.apple.network.local-network \
-  AllowedEthernetLocalNetworkAddresses -array "fe80::/10" "169.254.0.0/16"
-```
-
-`fe80::/10` is the IPv6 link-local range the cluster talks over on the
-Thunderbolt Bridge, and `169.254.0.0/16` the IPv4 one.
-`AllowedWiFiLocalNetworkAddresses` takes the same values for Wi-Fi.
-Restart the Mac itself, not only the server, for the setting to take
-effect. It exempts every program on those networks from the Local
-Network check, not only gmlx.
+does.
 
 To forget a Mac, remove it by name on each side:
 
