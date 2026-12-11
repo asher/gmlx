@@ -1782,7 +1782,7 @@ _DFLASH2_BATCH_LIMIT = {
 # prose 0.97x; 8 streams 0.97x to 1.00x. speculative_width_cap widens it
 # to the limit.
 _DFLASH2_BATCH_CAP = {
-    "qwen4": 2,
+    "qwen4": 4,
 }
 
 

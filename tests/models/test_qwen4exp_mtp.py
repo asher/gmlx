@@ -487,7 +487,7 @@ def test_a_qwen4_head_takes_the_two_draft_ladder(monkeypatch):
         Qwen4ExpMTPConfig(text=_args(tokenizer_pre="qwen4")))
     assert flash._ladder == mtp.draft_ladder() == (
         (0.9, 5), (0.5, 3), (0.0, 1))
-    assert qwen4._ladder == ((0.5, 2), (0.0, 1))
+    assert qwen4._ladder == ((0.9, 3), (0.5, 2), (0.0, 1))
 
 
 def test_default_block_follows_the_ladder(monkeypatch):
@@ -767,3 +767,47 @@ def test_an_adapter_installed_after_verifies_stops_their_sessions(monkeypatch):
     before = verifies(2)
     _lora_every_layer(lm)
     assert (before, verifies(2) - before) == (2, 0)
+
+
+def test_qwen4_mtp_head_skip_and_fast_conf(monkeypatch):
+    """Head-row skipping drops unused 128-token blocks while keeping exact
+    argmax remapping, invalidates when a token lands in the skipped range,
+    and fast _conf matches float32 softmax max."""
+    args = _args()
+    args.vocab_size = 512
+    target = Qwen4ExpSpecLM(args)
+    _randomize(target, seed=11)
+    drafter = Qwen4ExpMTPDrafter(Qwen4ExpMTPConfig(text=args, block_size=3))
+    _randomize(drafter, seed=12)
+
+    class _Wrap(nn.Module):
+        def __init__(self, lm):
+            super().__init__()
+            self.language_model = lm
+
+    drafter.reset(_Wrap(target))
+    # Prompt tokens all in block 0 ([0..127]): blocks 1..3 ([128..512)) skipped.
+    prompt = mx.array([[1, 5, 17, 42]], dtype=mx.int32)
+    drafter._init_occ(drafter._cache[0], prompt)
+    skip = drafter._head_skip()
+    assert skip == (128, 512), skip
+
+    # Fast _conf matches reference softmax max.
+    logits = mx.random.normal((2, 1, 512)).astype(mx.bfloat16)
+    got_conf = drafter._conf(logits)
+    ref_lp = logits.astype(mx.float32)
+    ref_conf = mx.exp((ref_lp - mx.logsumexp(ref_lp, axis=-1, keepdims=True)).max(axis=-1)).reshape(-1)
+    mx.eval(got_conf, ref_conf)
+    assert mx.allclose(got_conf, ref_conf, atol=1e-6).item()
+
+    # Seeing a token in [128..255] invalidates the cached skip.
+    drafter._note_occ(drafter._cache[0], [200])
+    skip2 = drafter._head_skip()
+    assert skip2 == (256, 512), skip2
+
+    # Remap restores full vocab IDs past lo.
+    lo, hi = skip2
+    toks = mx.array([[10, 255, 256]], dtype=mx.int32)
+    remapped = drafter._remap_skip(toks, (lo, hi))
+    mx.eval(remapped)
+    assert remapped.tolist() == [[10, 255, 512]]

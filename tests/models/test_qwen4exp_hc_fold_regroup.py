@@ -345,3 +345,45 @@ def test_a_model_loads_the_regrouped_form(monkeypatch):
     assert set(calls) == {("reg", True), "reg", "reg16"}
     q4.arm_fold(m)
     assert m.model.__dict__["_hc_fold"] == ("fn", 8)
+
+
+@pytest.mark.skipif(not _NAX, reason="regrouped fold needs tensor-op units")
+@pytest.mark.parametrize("wu_dtype", [mx.bfloat16, mx.float16], ids=str)
+def test_half_weight_up_regrouped_fold_matches_plain(wu_dtype):
+    """Half-weight up projections (Q8_K_XL layout) take the reg_half/reg_half16
+    epilogue and match the plain combine + mixer."""
+    if mx.default_device().type != mx.DeviceType.gpu:
+        pytest.skip("hc_fold requires Metal GPU")
+    import mlx.nn as nn
+
+    D, R = 256, 32
+    m = _mixer(D, R, wu_dtype)
+    up = nn.Linear(R, 4 * D, bias=False)
+    up.weight = (mx.random.normal((4 * D, R)) * 0.05).astype(wu_dtype)
+    m.up = up
+    m.arm_fold(hf._REG)
+    h, out, inj = _inputs(D)
+    mx.eval(h, out, inj, m.parameters())
+
+    plan = m._fold_plan()
+    assert plan is not None
+
+    comb = q4._hc_combine(h, out, inj, kern=False)
+    want_mixed, want_inj = m(comb)
+    mx.eval(comb, want_mixed, want_inj)
+
+    x16 = []
+    got_h, got_mixed, got_inj = m.fold(h, out, inj, x16=x16)
+    mx.eval(got_h, got_mixed, got_inj, x16[0])
+    assert _same(got_h, comb)
+    np.testing.assert_allclose(
+        np.array(got_mixed.astype(mx.float32)),
+        np.array(want_mixed.astype(mx.float32)),
+        rtol=2e-2, atol=2e-2,
+    )
+    np.testing.assert_allclose(
+        np.array(got_inj.astype(mx.float32)),
+        np.array(want_inj.astype(mx.float32)),
+        rtol=2e-2, atol=2e-2,
+    )
+    assert _same(x16[0], got_mixed.astype(wu_dtype))

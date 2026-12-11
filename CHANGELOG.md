@@ -15,6 +15,8 @@ adhere to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Changed
 
+- Qwen4-35B-A3B decodes faster at single-stream and concurrent batches across
+  plain, native MTP and DFlash 2 modes on Apple Silicon.
 - Qwen3.5, Qwen3.6 and other hybrid models reuse an identical prompt of 32
   tokens or more from the prompt cache, where a prompt under 1024 tokens
   prefilled again.
@@ -45,7 +47,7 @@ adhere to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 - Qwen4 with a DFlash 2 drafter decodes about 25 to 30% faster with one
   request.
 - Qwen4 speculates for up to 8 requests at once with its MTP head, which
-  decodes code up to 35% faster, and for up to 2 with a DFlash 2 drafter.
+  decodes code up to 35% faster, and for up to 4 with a DFlash 2 drafter.
   A batch size where speculation cannot win decodes without it.
 - With `context_copy: true`, a model with a DFlash 2 drafter no longer
   decodes 15 to 30% slower on text it does not copy.

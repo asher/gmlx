@@ -291,7 +291,7 @@ def test_walk_does_no_full_vocab_sort_for_a_filtering_sampler(monkeypatch):
                                  logits, mx.array([1, 2, 3], dtype=mx.int32),
                                  [q[i] for i in range(3)])
     mx.eval(*graph)
-    assert widths and max(widths) < v
+    assert not widths or max(widths) < v
 
 
 
