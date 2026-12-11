@@ -776,7 +776,8 @@ def test_the_bytes_a_shed_took_count_for_no_join(rig):
     gates = _held_per_segment(rig, segs)
     try:
         assert gov._evict_registered(0.25) == 4 * GB   # the shed takes one
-        assert cm.peer_pending_bytes() == cm.peer_pending_bytes(owner=None) == 4 * GB
+        assert cm.peer_pending_bytes() == cm.peer_pending_bytes(owner=gov._SHED) == 4 * GB
+        assert cm.peer_pending_bytes(owner=None) == 0
         _pass(rig, g)
         assert [rig.pool._in_pool(e) for e in segs] == [False, False]
         assert st.shortfall_pending == {1} and gov._own_pending(st, {1}) == 4 * GB
@@ -817,3 +818,191 @@ def test_a_generator_that_goes_takes_its_joins_booking_with_it(rig, how):
             assert st.gone and gov._booked(st)
             gov.drop_gone_throttles()
         assert not gov._booked(st) and gov._PEER_BOOK == []
+
+
+# A shed's peer bytes come back after the tick that took them: a segment
+# tears down on its own thread, and its zero-copy weights leave the weight
+# bytes, not MLX's active memory. The ticks after it count them as freed.
+
+def _governed(rig, segs=(), head_gb=28.0, kernel_gb=40.0, floor_gb=0.0):
+    """Script the tick's counters for a decode of two rows: the headroom
+    reads ``head_gb`` plus the weights of each segment torn down, which
+    leave the zero-copy weight bytes; MLX's active bytes stay. Returns the
+    generator, the counters and the uids each red failure took."""
+    import gmlx.gen.prefill_decay as pd
+    import gmlx.serve.tick_guard as tg
+    from test_governor import FakeGen as DecodeGen
+
+    box = SimpleNamespace(head=head_gb * GB, active=20e9, untracked=50 * GB,
+                          kernel=kernel_gb * GB, mem=0, cache=7)
+
+    def back():
+        return sum(e.footprint for e in segs if e.gone.is_set())
+    rig.mp.setattr(gov, "_headroom_and_ws",
+                   lambda margin: (box.head + back(), 120e9))
+    rig.mp.setattr(pd, "untracked_weight_bytes", lambda: box.untracked - back())
+    rig.mp.setattr(gov.mx, "get_active_memory", lambda: box.active)
+    rig.mp.setattr(gov.mx, "get_peak_memory", lambda: box.active)
+    rig.mp.setattr(gov.mx, "reset_peak_memory", lambda: None)
+    rig.mp.setattr(gov.mx, "clear_cache", lambda: None)
+    rig.mp.setattr(gov.mx, "device_info", lambda *a, **k: {
+        "max_recommended_working_set_size": 120e9, "memory_size": 120e9 / 0.875})
+    rig.mp.setattr(gov.mx, "set_memory_limit",
+                   lambda v: (box.mem, setattr(box, "mem", v))[0])
+    rig.mp.setattr(gov.mx, "set_cache_limit",
+                   lambda v: (box.cache, setattr(box, "cache", v))[0])
+    rig.mp.setattr(gov.mx, "get_memory_limit", lambda: box.mem)
+    rig.mp.setattr(gov, "_HOLDERS", [])
+    rig.mp.setattr(gov, "_maybe_register_apc", lambda g: None)
+    rig.mp.setattr(gov, "_maybe_register_arena", lambda g: None)
+    rig.mp.setattr(gov, "_maybe_register_snaps", lambda: None)
+    rig.mp.setattr(gov, "_kernel_unwired", lambda: box.kernel)
+    rig.mp.setenv("GMLX_GOV_KERNEL_FLOOR_GB", str(floor_gb))
+    rig.mp.setenv("GMLX_GOV_MIN_DWELL_S", "0")
+    rig.mp.delenv("GMLX_OOM_INJECT", raising=False)
+    rig.mp.setattr(sm, "admit_reserve_bytes", lambda ws, gen=None: 2e9)
+    rig.mp.setattr(gov, "_STATS", {k: (0 if isinstance(v, int) else v)
+                                   for k, v in gov._STATS.items()})
+    failed: list = []
+    rig.mp.setattr(tg, "_row_failed_callbacks",
+                   [lambda uid, info: failed.append(uid)])
+    g = DecodeGen(rows=2, rate=1e9, live=21e9)
+    st = gov._state(g)
+    st.obs_delta_ema = 0.3e9
+    tg_st = tg._state(g)
+    tg_st.ledger[0] = tg._Row([1] * 8, 64, {}, None, None)
+    tg_st.ledger[1] = tg._Row([1] * 4, 64, {}, None, None)
+    return g, box, failed
+
+
+def test_an_orange_shed_met_by_a_teardown_coming_back_goes_no_further(rig):
+    """Orange sheds half: the least recently used of two idle 4 GB peer
+    segments, whose teardown is slow. The next tick counts its bytes as
+    freed: the band leaves orange's test, nothing more is shed, no row
+    fails and the other segment stays."""
+    _, segs = _peers(rig, segs=(4, 4))
+    g, _, failed = _governed(rig, segs)
+    st = gov._state(g)
+    with _teardowns_held(rig.pool):
+        gov._governor_tick(g)
+        assert st.band == gov.ORANGE and gov._STATS["orange_evictions"] == 1
+        assert cm.peer_pending_bytes() == 4 * GB
+        gov._governor_tick(g)
+        assert failed == [] and gov._STATS["red_failures"] == 0
+        assert st.band != gov.RED and not st.orange_failed
+        assert gov._STATS["orange_evictions"] == 1
+        assert rig.pool._in_pool(segs[1])
+
+
+def test_a_teardown_coming_back_is_the_sheds_recovery_while_orange_holds(rig):
+    """Orange sheds half of two idle 1 GB peer segments, too little to
+    leave its test. The next tick measures the 1 GB still tearing down as
+    the shed's recovery: orange sheds again, the other segment, and no row
+    fails."""
+    _, segs = _peers(rig, segs=(1, 1))
+    g, _, failed = _governed(rig, segs, head_gb=26)
+    st = gov._state(g)
+    with _teardowns_held(rig.pool):
+        gov._governor_tick(g)
+        assert st.band == gov.ORANGE and not rig.pool._in_pool(segs[0])
+        gov._governor_tick(g)
+        assert gov._STATS["last_recovered_bytes"] == 1 * GB
+        assert st.band == gov.ORANGE and failed == []
+        assert gov._STATS["orange_evictions"] == 2
+        assert not rig.pool._in_pool(segs[1])
+
+
+def test_a_landed_segments_weights_are_the_sheds_recovery(rig):
+    """The segment orange took tears down before the next tick: its
+    weights leave the zero-copy weight bytes, which MLX's active memory
+    never held. They are the shed's recovery: orange, which still holds,
+    sheds again, and no row fails."""
+    _, segs = _peers(rig, segs=(1, 1))
+    g, _, failed = _governed(rig, segs, head_gb=26)
+    st = gov._state(g)
+    gov._governor_tick(g)
+    _landed()
+    assert segs[0].gone.is_set() and cm.peer_pending_bytes() == 0
+    gov._governor_tick(g)
+    assert gov._STATS["last_recovered_bytes"] == 1 * GB
+    assert st.band == gov.ORANGE and failed == []
+    assert gov._STATS["orange_evictions"] == 2
+
+
+@pytest.mark.parametrize("held", ["nothing", "a load's teardown"])
+def test_a_shed_that_frees_nothing_still_goes_red(rig, held):
+    """Orange's shed frees nothing: the registered cache gives no byte back.
+    Bytes a load took from the peer segments and still tears down are not
+    the shed's: the next tick measures no recovery, goes red and fails the
+    largest row."""
+    _, segs = _peers(rig, segs=(4,) if held != "nothing" else ())
+    gov._REG["dry"] = (lambda: 0, lambda f: 0)
+    g, _, failed = _governed(rig, segs)
+    st = gov._state(g)
+    with _teardowns_held(rig.pool):
+        if segs:
+            assert cm.evict_peer_bytes(4 * GB, owner=object()) == (0, 4 * GB)
+        gov._governor_tick(g)
+        assert st.band == gov.ORANGE
+        gov._governor_tick(g)
+        assert gov._STATS["last_recovered_bytes"] == 0
+        assert st.band == gov.RED and failed == [0]
+
+
+def test_a_red_reclaim_met_by_a_teardown_coming_back_fails_no_row(rig):
+    """Next-tick demand passes the headroom: red takes every peer byte
+    first, an idle 4 GB segment whose teardown is slow. The headroom it
+    reads again counts those bytes as freed, so no row fails."""
+    _, segs = _peers(rig, segs=(4,))
+    g, _, failed = _governed(rig, segs, head_gb=8)
+    g._kq_admit_kv_rates = {"k": {"rate": 5e9, "window": None}}
+    gov._state(g).obs_delta_ema = 2e9
+    with _teardowns_held(rig.pool):
+        gov._governor_tick(g)
+        assert gov._state(g).band == gov.RED and not rig.pool._in_pool(segs[0])
+        assert failed == [] and "shed skipped" in gov._STATS["last_action"]
+
+
+def test_the_kernel_floor_counts_a_teardown_coming_back_as_freed(rig):
+    """The memory not wired dips under the 4 GB floor. The reclaim takes
+    its deficit, the least recently used idle 5 GB peer segment, whose
+    teardown is slow, and counts it as freed: the reclaim clears the floor.
+    The next tick reads the same, the segment still tearing down, and
+    neither sheds again nor fails a row."""
+    _, segs = _peers(rig, segs=(5, 5))
+    g, _, failed = _governed(rig, segs, head_gb=100, kernel_gb=1.9,
+                             floor_gb=4.0)
+    st = gov._state(g)
+    with _teardowns_held(rig.pool):
+        gov._governor_tick(g)
+        assert "kernel floor reclaim" in gov._STATS["last_action"]
+        assert st.floor_prev is None and not rig.pool._in_pool(segs[0])
+        gov._governor_tick(g)
+        assert failed == [] and rig.pool._in_pool(segs[1])
+        assert st.floor_prev is None
+
+
+@pytest.mark.parametrize("server", ["none", "own-models-only"])
+def test_no_cluster_means_todays_tick(rig, server):
+    """With no segment hosted and no snapshot store, a shed is measured by
+    MLX's active bytes alone, as without a cluster: another model's
+    weights leaving the zero-copy weight bytes between the ticks are no
+    recovery of the shed's. Orange's shed of a cache that gives nothing
+    back reads the active bytes' growth, goes red and fails the largest
+    row; the kernel floor reads the sample as it is."""
+    if server == "none":
+        rig.mp.setattr(cm, "_pool", lambda: None)
+    else:
+        acquire(rig.pool, "/own.gguf")
+    gov._REG["dry"] = (lambda: 0, lambda f: 0)
+    g, box, failed = _governed(rig, floor_gb=4.0)
+    st = gov._state(g)
+    assert gov._shed_pending() == 0 and gov._peer_baseline() is None
+    gov._governor_tick(g)
+    assert st.band == gov.ORANGE and st.shed_peer_from is None
+    box.untracked -= 4 * GB
+    box.active += 0.1e9
+    gov._governor_tick(g)
+    assert gov._STATS["last_recovered_bytes"] == int(-0.1e9)
+    assert gov._STATS["kernel_unwired_bytes"] == int(40 * GB)
+    assert st.band == gov.RED and failed == [0]

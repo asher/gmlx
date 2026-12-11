@@ -1395,6 +1395,18 @@ teardown counts as freed, and the tick does not wait for it. A full
 fraction takes all of both. With no peer bytes, each shed frees what it
 frees with no cluster.
 
+A shed books its peer bytes to the governor's sheds, so they count for
+no join, load, LoRA turn or upload. Every read of the memory after a
+shed counts the bytes still coming back as freed: the tick's headroom,
+the headroom a red reclaim reads again, and the kernel floor's memory
+not wired, on its reclaim and on each later sample. A shed's measured
+recovery adds the zero-copy weights of the segments it tore down, which
+MLX's active bytes never held, and the bytes still coming back. So no
+shed met by a slow teardown reads as failed, and red fails no row for
+bytes on their way back. A shed that frees nothing still goes red. With
+no peer bytes held and none of a shed's coming back, the recovery is
+measured by MLX's active bytes alone, as with no cluster.
+
 `tests/serve/test_governor_peer_bytes.py` covers both paths on a pool
 with real segments and a stand-in snapshot store, and that with no
 cluster the governor's numbers do not change.

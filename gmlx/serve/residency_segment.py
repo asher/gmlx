@@ -801,8 +801,8 @@ class _Segments:
     def evict_snapshots(self, want: int, owner=None) -> int:
         """Take peer snapshots oldest first until their bytes cover
         ``want``, for the governor, booked to ``owner``, a join of its or
-        None. Each segment's thread drops its own; their bytes are pending
-        until it has. Returns the bytes taken."""
+        its sheds. Each segment's thread drops its own; their bytes are
+        pending until it has. Returns the bytes taken."""
         if want <= 0:
             return 0
         with self._lock:
@@ -842,8 +842,8 @@ class _Segments:
     def shed_segments(self, want: int, owner=None) -> int:
         """Take idle segments out of the pool, least recently used first,
         until their bytes cover ``want``, for the governor, booked to
-        ``owner``, a join of its or None. Each tears down on a thread of
-        its own with no build lock, and its bytes are pending until that
+        ``owner``, a join of its or its sheds. Each tears down on a thread
+        of its own with no build lock, and its bytes are pending until that
         ends (``shed_pending_bytes``); neither the caller nor the teardown
         waits for a build. Returns the bytes taken."""
         if want <= 0:

@@ -26,7 +26,9 @@ snapshots cannot cover the need. A segment taken this way leaves the pool at
 once and tears down on a thread of its own; its bytes are pending until that
 teardown ends. Pending bytes count as freed only for the consumer they were
 taken for, the ``owner`` each take names: a join of the governor's, a load,
-a LoRA turn or an upload. A shed's take names none, and counts for no one.
+a LoRA turn or an upload. A shed's take names the governor's sheds: it
+counts for none of those, and as freed in the governor's reads of memory
+after a shed.
 
 Each take of this Mac's own that lands (a snapshot dropped, a segment torn
 down, a store's room made) moves :func:`peer_landings` and marks MLX's
