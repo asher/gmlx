@@ -38,6 +38,7 @@ from __future__ import annotations
 import contextlib
 import contextvars
 from collections.abc import Mapping
+from dataclasses import dataclass
 
 import mlx.core as mx
 
@@ -50,8 +51,19 @@ _RECORDER: contextvars.ContextVar = contextvars.ContextVar(
     "gmlx_capture_recorder", default=None)
 _SITE_FLAG = "_gmlx_site_capture"
 _SITE_NAME = "_gmlx_site_name"
+_EXPERT_SITE_FLAG = "_gmlx_expert_site_capture"
+_EXPERT_SITE_NAME = "_gmlx_expert_site_name"
 _SITE_RECORDER: contextvars.ContextVar = contextvars.ContextVar(
     "gmlx_site_recorder", default=None)
+
+
+@dataclass(frozen=True)
+class ExpertSite:
+    """A routed-expert ``down_proj`` site inside a ``SwitchGLU`` container."""
+
+    container: object
+    down_proj: object
+    num_experts: int
 
 
 def summarize(h: mx.array, positions: int, tokens: int) -> mx.array:
@@ -255,8 +267,60 @@ def summarize_site(a: mx.array, positions: int, tokens: int) -> mx.array:
     return rows.mean(axis=0)
 
 
+def summarize_expert_site(
+    container,
+    x: mx.array,
+    indices: mx.array,
+    positions: int,
+    tokens: int,
+) -> tuple[mx.array, mx.array, mx.array]:
+    """Per-token routed-expert ``down_proj`` inputs, outputs and expert ids
+    over the last ``positions`` tokens of a ``tokens``-column chunk.
+
+    Returns ``(in_rows [S, d_in], out_rows [S, d_out], expert_ids [S])``
+    where ``S = positions * k``. When ``tokens < positions``, leading slots
+    are zero-padded with expert id ``-1``."""
+    xs, is_ = tuple(x.shape), tuple(indices.shape)
+    if x.ndim == 3 and xs[:2] == (1, tokens) and indices.ndim == 3 and is_[:2] == (1, tokens):
+        x3, idx3 = x, indices
+    elif x.ndim == 2 and xs[0] == tokens and indices.ndim == 2 and is_[0] == tokens:
+        x3, idx3 = x[None, :, :], indices[None, :, :]
+    else:
+        raise RuntimeError(
+            f"expert site capture cannot read shapes x={xs}, indices={is_} "
+            f"for a {tokens}-token chunk")
+    t_eff = min(tokens, positions)
+    t0 = tokens - t_eff
+    x_tail = x3[:, t0:]
+    idx_tail = idx3[:, t0:]
+    k = int(idx_tail.shape[-1])
+    xe = mx.expand_dims(x_tail, (-2, -3))
+    x_up = container.up_proj(xe, idx_tail, sorted_indices=False)
+    x_gate = container.gate_proj(xe, idx_tail, sorted_indices=False)
+    h_tail = container.activation(x_up, x_gate)
+    y_tail = container.down_proj(h_tail, idx_tail, sorted_indices=False)
+    if getattr(container.down_proj, "_kq_lora", None) is not None:
+        from gmlx.load.modules import expert_lora_delta
+
+        delta = expert_lora_delta(container.down_proj, h_tail, idx_tail, idx_tail, None)
+        if delta is not None:
+            y_tail = y_tail + delta.reshape(y_tail.shape).astype(y_tail.dtype)
+    h_flat = h_tail.reshape(t_eff * k, -1).astype(mx.float32)
+    y_flat = y_tail.reshape(t_eff * k, -1).astype(mx.float32)
+    e_flat = idx_tail.reshape(t_eff * k).astype(mx.int32)
+    if t_eff < positions:
+        pad = (positions - t_eff) * k
+        h_flat = mx.concatenate(
+            [mx.zeros((pad, h_flat.shape[1]), dtype=mx.float32), h_flat], axis=0)
+        y_flat = mx.concatenate(
+            [mx.zeros((pad, y_flat.shape[1]), dtype=mx.float32), y_flat], axis=0)
+        e_flat = mx.concatenate(
+            [mx.full((pad,), -1, dtype=mx.int32), e_flat], axis=0)
+    return h_flat, y_flat, e_flat
+
+
 class SiteRecorder:
-    """Inputs and outputs of named linear modules for one forward."""
+    """Inputs and outputs of named linear and routed-expert modules for one forward."""
 
     def __init__(self, names: list[str], positions: int):
         self.names = list(names)
@@ -268,6 +332,7 @@ class SiteRecorder:
         """Start recording the final chunk of ``tokens`` columns."""
         self.tokens = tokens
         self.rows: dict[str, tuple[mx.array, mx.array]] = {}
+        self.expert_rows: dict[str, tuple[mx.array, mx.array, mx.array]] = {}
         self.calls: dict[str, int] = {n: 0 for n in self.names}
 
     def record(self, name: str, x: mx.array, y: mx.array) -> None:
@@ -277,9 +342,13 @@ class SiteRecorder:
             summarize_site(y, self.positions, self.tokens),
         )
 
+    def record_expert(self, name: str, container, x: mx.array, indices: mx.array) -> None:
+        self.calls[name] = self.calls.get(name, 0) + 1
+        self.expert_rows[name] = summarize_expert_site(
+            container, x, indices, self.positions, self.tokens)
+
     def finish(self) -> dict[str, tuple[mx.array, mx.array]]:
-        """``{site: (in_row, out_row)}`` f32. Raises RuntimeError unless
-        every site ran exactly once."""
+        """Verify every site ran exactly once and return dense ``rows``."""
         bad = [(n, self.calls.get(n, 0)) for n in self.names
                if self.calls.get(n, 0) != 1]
         if bad:
@@ -304,6 +373,22 @@ def _wrap_site(fn):
         rec.record(name, x, y)
         return y
     return link(captured, fn, _SITE_FLAG)
+
+
+def _wrap_expert_site(fn):
+    def captured(self, x, indices, *args, **kwargs):
+        rec = _SITE_RECORDER.get()
+        name = self.__dict__.get(_EXPERT_SITE_NAME)
+        if rec is None or name is None or name in rec.active:
+            return fn(self, x, indices, *args, **kwargs)
+        rec.active.add(name)
+        try:
+            y = fn(self, x, indices, *args, **kwargs)
+            rec.record_expert(name, self, x, indices)
+        finally:
+            rec.active.discard(name)
+        return y
+    return link(captured, fn, _EXPERT_SITE_FLAG)
 
 
 _FUSED_CAT_SLOTS = (
@@ -338,10 +423,15 @@ def _disable_fused_bypasses(model, mod_ids: set[int]) -> list:
     for _, m in model.named_modules():
         # Regime 3 MoE shared-expert fold and fused router.
         if hasattr(m, "_kq_fold_projs"):
-            se = getattr(m, "shared_expert", None) or getattr(m, "shared_experts", None)
-            if se is not None and any(id(c) in mod_ids for _, c in se.named_modules()):
-                if getattr(m, "_kq_shexp_fold", True):
-                    _set_attr_saved(saved, m, "_kq_shexp_fold", False)
+            for attr in ("shared_expert", "shared_experts", "switch_mlp"):
+                sub = getattr(m, attr, None)
+                if sub is not None and (
+                    id(sub) in mod_ids
+                    or any(id(c) in mod_ids for _, c in sub.named_modules())
+                ):
+                    if getattr(m, "_kq_shexp_fold", True):
+                        _set_attr_saved(saved, m, "_kq_shexp_fold", False)
+                    break
             for r_attr in ("gate", "shared_expert_gate"):
                 rm = getattr(m, r_attr, None)
                 if rm is not None and id(rm) in mod_ids:
@@ -354,7 +444,11 @@ def _disable_fused_bypasses(model, mod_ids: set[int]) -> list:
 
         # Regime 3b shared-expert stamp on switch_mlp.
         se_mod = getattr(m, "_kq_shexp_mod", None)
-        if se_mod is not None and any(id(c) in mod_ids for _, c in se_mod.named_modules()):
+        if se_mod is not None and (
+            id(m) in mod_ids
+            or id(getattr(m, "down_proj", None)) in mod_ids
+            or any(id(c) in mod_ids for _, c in se_mod.named_modules())
+        ):
             _set_attr_saved(saved, m, "_kq_shexp_mod", None)
 
         # Fused QKV single-row attention wire.
@@ -392,40 +486,58 @@ def _restore_fused_bypasses(saved: list) -> None:
 
 @contextlib.contextmanager
 def site_capture(sites: Mapping[str, object], positions: int, model=None):
-    """Mark ``sites`` (``{gguf_site_name: module}``) and wrap their classes
-    for the block. Yields the active ``SiteRecorder``."""
+    """Mark ``sites`` (``{gguf_site_name: module | ExpertSite}``) and wrap
+    their classes for the block. Yields the active ``SiteRecorder``."""
     names = list(sites)
     seen_ids: dict[int, str] = {}
-    for name, mod in sites.items():
-        mid = id(mod)
+    mod_ids: set[int] = set()
+    for name, target in sites.items():
+        if isinstance(target, ExpertSite):
+            key_mod = target.down_proj
+            mod_ids.add(id(target.container))
+        else:
+            key_mod = target
+        mid = id(key_mod)
         if mid in seen_ids:
             raise ValueError(
                 f"duplicate site module for {seen_ids[mid]!r} and {name!r}")
         seen_ids[mid] = name
-    mod_ids = set(seen_ids)
+        mod_ids.add(mid)
     folds: list = []
-    marked: list = []
+    marked: list[tuple[object, str]] = []
     wrapped: list = []
     tok = None
     try:
         folds = _disable_fused_bypasses(model, mod_ids)
-        for name, mod in sites.items():
-            mod.__dict__[_SITE_NAME] = name
-            marked.append(mod)
-            cls = type(mod)
-            if not wrapped_with(cls.__call__, _SITE_FLAG):
-                own = "__call__" in cls.__dict__
-                orig = cls.__call__
-                cls.__call__ = _wrap_site(orig)
-                wrapped.append((cls, orig, own))
+        for name, target in sites.items():
+            if isinstance(target, ExpertSite):
+                target.down_proj.__dict__[_SITE_NAME] = name
+                marked.append((target.down_proj, _SITE_NAME))
+                target.container.__dict__[_EXPERT_SITE_NAME] = name
+                marked.append((target.container, _EXPERT_SITE_NAME))
+                cls = type(target.container)
+                if not wrapped_with(cls.__call__, _EXPERT_SITE_FLAG):
+                    own = "__call__" in cls.__dict__
+                    orig = cls.__call__
+                    cls.__call__ = _wrap_expert_site(orig)
+                    wrapped.append((cls, orig, own))
+            else:
+                target.__dict__[_SITE_NAME] = name
+                marked.append((target, _SITE_NAME))
+                cls = type(target)
+                if not wrapped_with(cls.__call__, _SITE_FLAG):
+                    own = "__call__" in cls.__dict__
+                    orig = cls.__call__
+                    cls.__call__ = _wrap_site(orig)
+                    wrapped.append((cls, orig, own))
         rec = SiteRecorder(names, positions)
         tok = _SITE_RECORDER.set(rec)
         yield rec
     finally:
         if tok is not None:
             _SITE_RECORDER.reset(tok)
-        for mod in marked:
-            mod.__dict__.pop(_SITE_NAME, None)
+        for mod, attr in marked:
+            mod.__dict__.pop(attr, None)
         for cls, orig, own in reversed(wrapped):
             if cls.__dict__.get("__call__", None) is None:
                 continue
@@ -468,7 +580,12 @@ def block_outputs(model, ids, rec: Recorder, step: int | None = None) -> mx.arra
     out = rec.finish()
     if srec is not None:
         srows = srec.finish()
-        mx.eval(out, *(v for pair in srows.values() for v in pair))
+        to_eval = [out]
+        for pair in srows.values():
+            to_eval.extend(pair)
+        for triple in srec.expert_rows.values():
+            to_eval.extend(triple)
+        mx.eval(*to_eval)
     else:
         mx.eval(out)
     return out

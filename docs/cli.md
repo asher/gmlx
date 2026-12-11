@@ -1142,7 +1142,7 @@ count is the GGUF's block count less its nextn layers.
 | `--out FILE` | Required | Write the safetensors file here. |
 | `--positions N` | `1` | Average each block output over the last N prompt tokens. |
 | `--rows SET` | None | Also write the per-prompt rows of this set. Repeat the flag, or give a comma list. |
-| `--sites KIND[,KIND...]` | None | Record input and output pairs of linear modules by GGUF suffix (such as `ffn_down,attn_output,ssm_out`). Repeat or pass a comma list. |
+| `--sites KIND[,KIND...]` | None | Record input and output pairs of linear and routed `down_proj` modules by GGUF suffix (such as `ffn_down,ffn_down_exps,attn_output`). |
 | `--layers SPEC` | Every trunk layer | With `--sites`, restrict block indices to these layers or inclusive ranges, such as `20-60` or `0,4-8`. |
 | `--f32` | Off | With `--sites`, store site inputs and outputs in float32 instead of float16. |
 | `--limit N` | All | Use only the first N prompts of each set. |
@@ -1165,13 +1165,15 @@ The file holds these tensors:
 |------|----------------|---------|
 | `<set>.mean` | `[n_layer, n_embd]` float32 | The mean over the set's prompts. Every set has one. |
 | `<set>.rows` | `[n_layer, n_prompts, n_embd]` float16 | One row for each prompt. Only the sets named in `--rows` have one. A value past the float16 range stops the run. |
-| `<set>.<tensor>.in` | `[n_prompts, n_in]` float16 or float32 | Module input averaged over the last `--positions` tokens for each `--sites` tensor (float16 overflow stops unless `--f32` is passed). |
-| `<set>.<tensor>.out` | `[n_prompts, n_out]` float16 or float32 | Module output averaged over the last `--positions` tokens, including any `--adapter` delta (float16 overflow stops unless `--f32` is passed). |
+| `<set>.<tensor>.in` | `[n_prompts, n_in]` or `[n_prompts, S, n_in]` float16 or float32 | Module input for each `--sites` tensor (averaged over `--positions` for dense sites, or per-slot `S = positions * top_k` for routed experts). |
+| `<set>.<tensor>.out` | `[n_prompts, n_out]` or `[n_prompts, S, n_out]` float16 or float32 | Module output for each `--sites` tensor, including any `--adapter` delta (float16 overflow stops unless `--f32` is passed). |
+| `<set>.<tensor>.experts` | `[n_prompts, S]` int32 | Routed expert ids for routed-expert `down_proj` sites (`-1` for padded slots when a prompt is shorter than `--positions`). |
 
 With `--sites`, rows stream into a pre-sized memory-mapped safetensors file so
 large captures stay out of RAM. Non-passthrough weight transforms,
-Hadamard-folded weights, merged tensors and routed expert stacks are refused.
-Every selected site must run once on the last prefill chunk.
+Hadamard-folded weights, merged tensors, streamed experts and non-`down_proj`
+routed expert stacks are refused. Every selected site must run once on the
+last prefill chunk.
 
 The file's metadata holds these keys, each a string:
 
@@ -1185,6 +1187,7 @@ The file's metadata holds these keys, each a string:
 | `think` | `on`, `off`, `default`, or the thinking mode of a config entry |
 | `adapters` | A JSON list with the `file` name, `strength` and loaded `sha256` of each adapter, or `[]` |
 | `sites`, `site_dtype` | With `--sites`, a JSON list of captured GGUF site names and their dtype (`F16` or `F32`) |
+| `expert_sites` | When `--sites` includes routed-expert `down_proj` sites, a JSON map from site name to expert count |
 | `gmlx_version` | The gmlx version that wrote the file |
 
 With `--json`, every line on stdout is a JSON object with an `event` key,

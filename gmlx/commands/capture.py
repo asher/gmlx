@@ -66,9 +66,9 @@ def _build_parser(prog: str) -> argparse.ArgumentParser:
     ap.add_argument("--sites", action="append", default=[],
                     metavar="KIND[,KIND...]",
                     help="Also record input and output pairs of named linear "
-                         "modules by GGUF tensor suffix, such as "
-                         "ffn_down,attn_output,ssm_out. Repeat or give a "
-                         "comma list.")
+                         "and routed-expert down_proj modules by GGUF tensor "
+                         "suffix, such as ffn_down,ffn_down_exps,attn_output,"
+                         "ssm_out. Repeat or give a comma list.")
     ap.add_argument("--layers", default=None, metavar="SPEC",
                     help="With --sites, restrict block indices to these "
                          "layers or inclusive ranges, such as 20-60 or "
@@ -317,42 +317,62 @@ def resolve_sites(model, gguf_path: str, arch: str, kinds: list[str],
                   layers: set[int] | None = None,
                   n_layer: int | None = None,
                   planned: list[tuple[str, str, str]] | None = None) -> dict[str, object]:
-    """``{gguf_site_stem: module}`` for linear sites matching ``kinds`` and
-    ``layers``. Refuses missing kinds, non-block tensors, merged tensors,
-    non-passthrough transforms, Hadamard-folded weights and routed expert
-    stacks."""
+    """``{gguf_site_stem: module | ExpertSite}`` for linear and routed-expert
+    ``down_proj`` sites matching ``kinds`` and ``layers``. Refuses missing
+    kinds, non-block tensors, merged tensors, non-passthrough transforms,
+    Hadamard-folded weights, offloaded experts, and non-``down_proj`` routed
+    expert stacks."""
     import mlx.nn as nn
     from mlx_kquant.nn import KQuantLinear, KQuantSwitchLinear
 
     from gmlx.load.modules import NativeFPSwitchLinear, switch_layer_types
+    from gmlx.tune.capture import ExpertSite
 
     if planned is None:
         planned = plan_sites(gguf_path, arch, kinds, layers=layers, n_layer=n_layer)
 
     root = _site_text_root(model)
     by_path = dict(root.named_modules())
-    switch_types, _ = switch_layer_types()
+    switch_types, glu_types = switch_layer_types()
     routed_types = tuple(switch_types) + (KQuantSwitchLinear, NativeFPSwitchLinear)
     linear_types = (nn.Linear, nn.QuantizedLinear, KQuantLinear)
 
     sites: dict[str, object] = {}
     for stem, name, mod_path in planned:
-        mod = by_path.get(mod_path)
-        if mod is None and mod_path.startswith("language_model."):
-            mod = by_path.get(mod_path[len("language_model."):])
+        resolved_path = mod_path
+        mod = by_path.get(resolved_path)
+        if mod is None and resolved_path.startswith("language_model."):
+            resolved_path = resolved_path[len("language_model."):]
+            mod = by_path.get(resolved_path)
         if mod is None:
             raise ValueError(
                 f"--sites: {name} maps to {mod_path!r}, which was not found "
                 "in the loaded model")
         inner = getattr(mod, "base", mod)
-        if isinstance(inner, routed_types):
-            raise ValueError(
-                f"--sites: {stem} is a routed expert stack, which --sites "
-                "does not support")
         if getattr(mod, "_hadamard", None) is not None or getattr(inner, "_hadamard", None) is not None:
             raise ValueError(
                 f"--sites: {stem} is Hadamard-folded, which --sites does not "
                 "support")
+        if isinstance(inner, routed_types):
+            cpath, _, proj = resolved_path.rpartition(".")
+            if proj != "down_proj":
+                raise ValueError(
+                    f"--sites: {stem} is a routed expert stack ({resolved_path}); "
+                    "only down_proj routed expert sites are supported")
+            container = by_path.get(cpath)
+            if container is None or not isinstance(container, glu_types):
+                raise ValueError(
+                    f"--sites: {stem} is a routed expert stack whose owner "
+                    f"{type(container).__name__} is not a SwitchGLU")
+            parent = by_path.get(cpath.rpartition(".")[0])
+            for m in (container, parent):
+                if m is not None and any("_CPUOffload" in cls.__name__ for cls in type(m).__mro__):
+                    raise ValueError(
+                        f"--sites: {stem} uses streamed experts ({type(m).__name__}); "
+                        "capture routed experts with resident weights "
+                        "(without --stream-experts or --stream-cpu)")
+            sites[stem] = ExpertSite(container, mod, int(inner.weight.shape[0]))
+            continue
         if not isinstance(inner, linear_types):
             raise ValueError(
                 f"--sites: {stem} ({type(inner).__name__}) is not a supported "
@@ -376,7 +396,7 @@ class _MmapSafetensors:
     so large site captures stream row by row without holding all arrays in
     RAM."""
 
-    _NP_DTYPE = {"F32": np.dtype("<f4"), "F16": np.dtype("<f2")}
+    _NP_DTYPE = {"F32": np.dtype("<f4"), "F16": np.dtype("<f2"), "I32": np.dtype("<i4")}
 
     def __init__(self, path: str, specs: dict[str, tuple[str, tuple[int, ...]]],
                  metadata: dict[str, str]):
@@ -731,6 +751,7 @@ def run_site_capture(model, processor, config, sets, *, positions: int,
                     with lora_rows.published([0] if reg is not None else []):
                         out = block_outputs(model, ids, rec, step=_STOCK_BASE)
                     srows = srec.rows
+                    erows = srec.expert_rows
                     if writer is None:
                         n_embd = int(out.shape[1])
                         specs: dict[str, tuple[str, tuple[int, ...]]] = {}
@@ -742,6 +763,12 @@ def run_site_capture(model, processor, config, sets, *, positions: int,
                             for site, (sx, sy) in srows.items():
                                 specs[f"{sname}.{site}.in"] = (site_dtype, (cnt, int(sx.shape[0])))
                                 specs[f"{sname}.{site}.out"] = (site_dtype, (cnt, int(sy.shape[0])))
+                            for site, (hx, hy, eids) in erows.items():
+                                specs[f"{sname}.{site}.in"] = (
+                                    site_dtype, (cnt, int(hx.shape[0]), int(hx.shape[1])))
+                                specs[f"{sname}.{site}.out"] = (
+                                    site_dtype, (cnt, int(hy.shape[0]), int(hy.shape[1])))
+                                specs[f"{sname}.{site}.experts"] = ("I32", (cnt, int(eids.shape[0])))
                         writer = _MmapSafetensors(out_path, specs, metadata)
                     total = out if total is None else total + out
                     if name in rows:
@@ -756,6 +783,15 @@ def run_site_capture(model, processor, config, sets, *, positions: int,
                             ny = _check_site_f16(ny, name, i + 1, site, "out")
                         writer.write_row(f"{name}.{site}.in", i, nx)
                         writer.write_row(f"{name}.{site}.out", i, ny)
+                    for site, (hx, hy, eids) in erows.items():
+                        nx = np.array(hx, dtype=np.float32)
+                        ny = np.array(hy, dtype=np.float32)
+                        if not f32:
+                            nx = _check_site_f16(nx, name, i + 1, site, "in")
+                            ny = _check_site_f16(ny, name, i + 1, site, "out")
+                        writer.write_row(f"{name}.{site}.in", i, nx)
+                        writer.write_row(f"{name}.{site}.out", i, ny)
+                        writer.write_row(f"{name}.{site}.experts", i, np.array(eids, dtype=np.int32))
                     mx.eval(total)
                     emit.progress(name, i + 1, len(prompts), len(ids))
                 assert writer is not None and total is not None
@@ -918,9 +954,14 @@ def cmd_capture(argv: list | None = None, prog: str = "gmlx capture") -> int:
             except ValueError as e:
                 print(f"error: {e}", file=sys.stderr)
                 return 2
+            from gmlx.tune.capture import ExpertSite
+
             site_names = list(site_mods)
             metadata["sites"] = json.dumps(site_names)
             metadata["site_dtype"] = "F32" if args.f32 else "F16"
+            expert_meta = {k: v.num_experts for k, v in site_mods.items() if isinstance(v, ExpertSite)}
+            if expert_meta:
+                metadata["expert_sites"] = json.dumps(expert_meta)
             sizes, n_embd, n_layer = run_site_capture(
                 model, processor, config, sets, positions=args.positions,
                 rows=rows, system=system, think=think,

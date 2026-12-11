@@ -561,8 +561,61 @@ def test_sites_argument_and_guard_refusals(tiny, capsys, monkeypatch):
             pass
 
     model.language_model._model.model.layers[0].mlp.down_proj = _FakeSwitch()
-    with pytest.raises(ValueError, match="routed expert stack"):
+    with pytest.raises(ValueError, match="not a SwitchGLU"):
         resolve_sites(model, path, "llama", ["ffn_down"], layers={0}, n_layer=2)
+
+    # Non-down_proj routed stack and streamed _CPUOffload SwitchGLU are refused.
+    from gmlx._vendor.mlx_lm.models.switch_layers import SwitchGLU
+
+    sw = SwitchGLU(_HID, _HID, 4)
+    model.language_model._model.model.layers[0].mlp.gate_proj = sw.gate_proj
+    with pytest.raises(ValueError, match="only down_proj routed expert sites"):
+        resolve_sites(model, path, "llama", ["ffn_gate"], layers={0}, n_layer=2)
+
+    class _CPUOffloadSwitchGLU(SwitchGLU):
+        pass
+
+    off_sw = _CPUOffloadSwitchGLU(_HID, _HID, 4)
+    model.language_model._model.model.layers[0].mlp = off_sw
+    with pytest.raises(ValueError, match="streamed experts"):
+        resolve_sites(model, path, "llama", ["ffn_down"], layers={0}, n_layer=2)
+
+    # Valid SwitchGLU.down_proj resolves to ExpertSite and streams 3D + I32 tensors.
+    good_sw = SwitchGLU(_HID, _HID, 4)
+    model.language_model._model.model.layers[0].mlp = good_sw
+    resolved = resolve_sites(model, path, "llama", ["ffn_down"], layers={0}, n_layer=2)
+    from gmlx.tune.capture import ExpertSite
+
+    assert isinstance(resolved["blk.0.ffn_down"], ExpertSite)
+    assert resolved["blk.0.ffn_down"].num_experts == 4
+
+    out_exp = str(tmp / "expert-stream.safetensors")
+    w_exp = _MmapSafetensors(
+        out_exp,
+        {
+            "a.mean": ("F32", (1, 4)),
+            "a.blk.0.ffn_down_exps.in": ("F16", (2, 2, 3)),
+            "a.blk.0.ffn_down_exps.out": ("F16", (2, 2, 4)),
+            "a.blk.0.ffn_down_exps.experts": ("I32", (2, 2)),
+        },
+        {"expert_sites": json.dumps({"blk.0.ffn_down_exps": 4})},
+    )
+    w_exp.write_array("a.mean", np.zeros((1, 4), dtype=np.float32))
+    w_exp.write_row("a.blk.0.ffn_down_exps.in", 0, np.ones((2, 3), dtype=np.float16))
+    w_exp.write_row("a.blk.0.ffn_down_exps.in", 1, np.full((2, 3), 2.0, dtype=np.float16))
+    w_exp.write_row("a.blk.0.ffn_down_exps.out", 0, np.ones((2, 4), dtype=np.float16))
+    w_exp.write_row("a.blk.0.ffn_down_exps.out", 1, np.full((2, 4), 3.0, dtype=np.float16))
+    w_exp.write_row("a.blk.0.ffn_down_exps.experts", 0, np.array([1, 3], dtype=np.int32))
+    w_exp.write_row("a.blk.0.ffn_down_exps.experts", 1, np.array([0, 2], dtype=np.int32))
+    w_exp.commit()
+    loaded_exp, meta_exp = mx.load(out_exp, format="safetensors", return_metadata=True)
+    assert loaded_exp["a.blk.0.ffn_down_exps.in"].shape == (2, 2, 3)
+    assert loaded_exp["a.blk.0.ffn_down_exps.experts"].dtype == mx.int32
+    np.testing.assert_array_equal(
+        np.array(loaded_exp["a.blk.0.ffn_down_exps.experts"]),
+        np.array([[1, 3], [0, 2]], dtype=np.int32),
+    )
+    assert json.loads(meta_exp["expert_sites"]) == {"blk.0.ffn_down_exps": 4}
 
     # f16 site overflow guard and mmap bounds + abort cleanup.
     with pytest.raises(RuntimeError, match="past the float16 range; pass --f32"):
@@ -575,6 +628,105 @@ def test_sites_argument_and_guard_refusals(tiny, capsys, monkeypatch):
     tmp_file = w.tmp
     w.abort()
     assert not os.path.exists(tmp_file) and not os.path.exists(out_abort)
+
+
+def test_routed_expert_run_site_capture_end_to_end_gpu_and_cpu(tmp_path):
+    """End-to-end run_site_capture on a toy SwitchGLU MoE model covering both
+    unsorted (short prompt) and sorted (indices.size >= 64) SwitchGLU paths on
+    the active default device (Metal GPU on Mac, CPU under KQUANT_FORCE_CPU)."""
+    import mlx.nn as nn
+    from gmlx._vendor.mlx_lm.models.switch_layers import SwitchGLU
+    from gmlx.commands.capture import _Emitter, run_site_capture
+    from gmlx.models.vlm_text_only import TextOnlyModel
+    from gmlx.tune.capture import ExpertSite
+
+    dim, hid, n_exp, top_k = 16, 12, 6, 4
+
+    class _MoeLayer(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.router = nn.Linear(dim, n_exp, bias=False)
+            self.switch_mlp = SwitchGLU(dim, hid, n_exp)
+
+        def __call__(self, x, mask=None, cache=None):
+            logits = self.router(x)
+            inds = mx.argpartition(logits, kth=-top_k, axis=-1)[..., -top_k:]
+            scores = mx.softmax(mx.take_along_axis(logits, inds, axis=-1), axis=-1)
+            y = self.switch_mlp(x, inds)
+            return x + (y * scores[..., None]).sum(axis=-2)
+
+    class _Trunk(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.embed_tokens = nn.Embedding(32, dim)
+            self.layers = [_MoeLayer()]
+
+        def __call__(self, inputs, cache=None, keep_last=0):
+            h = self.embed_tokens(inputs)
+            for i, layer in enumerate(self.layers):
+                h = layer(h, cache=None if cache is None else cache[i])
+            return h
+
+    class _LM(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.model = _Trunk()
+
+        @property
+        def layers(self):
+            return self.model.layers
+
+        def __call__(self, inputs, cache=None):
+            return self.model(inputs, cache=cache)
+
+    mx.random.seed(19)
+    lm = _LM()
+    mx.eval(lm.parameters())
+    model = TextOnlyModel(lm, config={"model_type": "toy_moe"})
+    w_down = np.array(lm.layers[0].switch_mlp.down_proj.weight, dtype=np.float64)
+    es = ExpertSite(lm.layers[0].switch_mlp, lm.layers[0].switch_mlp.down_proj, n_exp)
+
+    # Short prompt (3 tokens -> 12 pairs < 64, unsorted) and long prompt (20 tokens -> 80 pairs >= 64, sorted).
+    prompts = {"short": [1, 2, 3], "long": list(range(1, 21))}
+    out = str(tmp_path / "moe-sites.safetensors")
+    meta = {
+        "format": "gmlx.capture",
+        "arch": "toy_moe",
+        "sites": json.dumps(["blk.0.ffn_down_exps"]),
+        "expert_sites": json.dumps({"blk.0.ffn_down_exps": n_exp}),
+        "site_dtype": "F32",
+    }
+    import gmlx.commands.capture as cap_mod
+
+    orig_ids = cap_mod.prompt_ids
+    orig_kw = cap_mod.template_kwargs
+    cap_mod.prompt_ids = lambda _m, _p, _c, text, _s, _kw: prompts[text]
+    cap_mod.template_kwargs = lambda _p, _t, _e, _ex: {}
+    try:
+        sizes, n_embd, n_layer = run_site_capture(
+            model, None, {}, [("harmful", ["short", "long"]), ("harmless", ["long", "short"])],
+            positions=1, rows=set(), system=None, think=False, n_layer=1,
+            emit=_Emitter(False), site_mods={"blk.0.ffn_down_exps": es},
+            out_path=out, metadata=meta, f32=True,
+        )
+    finally:
+        cap_mod.prompt_ids = orig_ids
+        cap_mod.template_kwargs = orig_kw
+
+    assert (sizes, n_embd, n_layer) == ({"harmful": 2, "harmless": 2}, dim, 1)
+    arr, got_meta = mx.load(out, format="safetensors", return_metadata=True)
+    assert json.loads(got_meta["expert_sites"]) == {"blk.0.ffn_down_exps": n_exp}
+    for sname in ("harmful", "harmless"):
+        x = np.array(arr[f"{sname}.blk.0.ffn_down_exps.in"], dtype=np.float64)
+        y = np.array(arr[f"{sname}.blk.0.ffn_down_exps.out"], dtype=np.float64)
+        eids = np.array(arr[f"{sname}.blk.0.ffn_down_exps.experts"], dtype=np.int32)
+        assert x.shape == (2, top_k, hid) and y.shape == (2, top_k, dim) and eids.shape == (2, top_k)
+        for pi in range(2):
+            for si in range(top_k):
+                e = int(eids[pi, si])
+                assert 0 <= e < n_exp
+                rel = np.linalg.norm(x[pi, si] @ w_down[e].T - y[pi, si]) / (np.linalg.norm(y[pi, si]) + 1e-12)
+                assert rel < 2e-3, f"{sname}[{pi},{si}] e={e}: rel err {rel:.2e}"
 
 
 @pytest.mark.integration

@@ -509,3 +509,119 @@ def test_site_capture_disables_other_fusions_and_refuses_duplicates():
     with pytest.raises(ValueError, match="duplicate site module"):
         with site_capture({"a": owner.q_proj, "b": owner.q_proj}, 1, model=model):
             pass
+
+
+class _ToySwitchMoeBlock(nn.Module):
+    def __init__(self, num_experts: int = 6, top_k: int = 2, hidden: int = 12):
+        super().__init__()
+        from gmlx._vendor.mlx_lm.models.switch_layers import SwitchGLU
+
+        self.router = nn.Linear(_D, num_experts, bias=False)
+        self.switch_mlp = SwitchGLU(_D, hidden, num_experts)
+        self.top_k = top_k
+
+    def __call__(self, x, mask=None, cache=None):
+        logits = self.router(x)
+        inds = mx.argpartition(logits, kth=-self.top_k, axis=-1)[..., -self.top_k:]
+        scores = mx.softmax(mx.take_along_axis(logits, inds, axis=-1), axis=-1)
+        y = self.switch_mlp(x, inds)
+        return x + (y * scores[..., None]).sum(axis=-2)
+
+
+def test_expert_site_capture_records_exact_routed_pairs_chunks_and_lora():
+    from gmlx import lora_rows
+    from gmlx.load.modules import ExpertLoRA, _make_lora_switch_glu
+    from gmlx.tune.capture import ExpertSite, site_capture
+
+    mx.random.seed(11)
+    moe = _ToySwitchMoeBlock(num_experts=6, top_k=2, hidden=12)
+    mx.eval(moe.parameters())
+    trunk = _WidthTrunk([moe])
+    model = TextOnlyModel(_ChunkLM(trunk), config={"model_type": "toy"})
+    w_down = np.array(moe.switch_mlp.down_proj.weight, dtype=np.float64)
+    es = ExpertSite(moe.switch_mlp, moe.switch_mlp.down_proj, 6)
+    sites = {"blk.0.ffn_down_exps": es}
+
+    # Baseline forward without site capture matches capture output bit-for-bit.
+    with layer_capture(capture_layers(model), 2) as rec:
+        base_out = np.array(block_outputs(model, _IDS, rec, step=None))
+
+    with layer_capture(capture_layers(model), 2) as rec, site_capture(sites, 2, model=model) as srec:
+        got_whole = np.array(block_outputs(model, _IDS, rec, step=None))
+        hx, hy, eids = (np.array(a) for a in srec.expert_rows["blk.0.ffn_down_exps"])
+        block_outputs(model, _IDS, rec, step=3)
+        hx_c, hy_c, eids_c = (np.array(a) for a in srec.expert_rows["blk.0.ffn_down_exps"])
+        # Short prompt (< positions) left-pads with -1 sentinel and zeros.
+        block_outputs(model, _IDS[:1], rec, step=None)
+        hx_s, hy_s, eids_s = (np.array(a) for a in srec.expert_rows["blk.0.ffn_down_exps"])
+
+    np.testing.assert_allclose(got_whole, base_out, rtol=1e-5, atol=1e-6)
+    assert hx.shape == (4, 12) and hy.shape == (4, _D) and eids.shape == (4,)
+    np.testing.assert_array_equal(eids_c, eids)
+    np.testing.assert_allclose(hx_c, hx, rtol=1e-5, atol=1e-6)
+    np.testing.assert_allclose(hy_c, hy, rtol=1e-5, atol=1e-6)
+    for j in range(4):
+        e = int(eids[j])
+        assert 0 <= e < 6
+        np.testing.assert_allclose(
+            hy[j], hx[j].astype(np.float64) @ w_down[e].T, rtol=1e-5, atol=1e-5)
+    assert list(eids_s[:2]) == [-1, -1]
+    assert np.all(hx_s[:2] == 0) and np.all(hy_s[:2] == 0)
+    for j in (2, 3):
+        e = int(eids_s[j])
+        np.testing.assert_allclose(
+            hy_s[j], hx_s[j].astype(np.float64) @ w_down[e].T, rtol=1e-5, atol=1e-5)
+
+    # With an ExpertLoRA installed, captured outputs include the adapter delta.
+    rng = np.random.default_rng(7)
+    a_np = rng.standard_normal((6, 2, 12)).astype(np.float32) * 0.2
+    b_np = rng.standard_normal((6, _D, 2)).astype(np.float32) * 0.2
+    a_t = mx.array(np.swapaxes(a_np, 1, 2))
+    b_t = mx.array(np.swapaxes(b_np, 1, 2))
+    mx.eval(a_t, b_t)
+    object.__setattr__(moe.switch_mlp.down_proj, "_kq_lora", ExpertLoRA(a_t, b_t, 0.5, 0))
+    object.__setattr__(moe.switch_mlp.down_proj, "_kq_lora_extra", [])
+    moe.switch_mlp.__class__ = _make_lora_switch_glu(type(moe.switch_mlp))
+    reg = lora_rows.UidRegistry()
+    reg.register(0, (0.5,))
+    lora_rows.configure("rows", 1)
+    try:
+        with lora_rows.bind(reg), lora_rows.published([0]), \
+                layer_capture(capture_layers(model), 1) as rec, \
+                site_capture(sites, 1, model=model) as srec:
+            block_outputs(model, _IDS, rec, step=None)
+            hx_l, hy_l, eids_l = (np.array(a) for a in srec.expert_rows["blk.0.ffn_down_exps"])
+    finally:
+        lora_rows.configure("static", 1)
+    for j in range(2):
+        e = int(eids_l[j])
+        w_eff = w_down[e] + 0.5 * 0.5 * (b_np[e].astype(np.float64) @ a_np[e].astype(np.float64))
+        np.testing.assert_allclose(
+            hy_l[j], hx_l[j].astype(np.float64) @ w_eff.T, rtol=1e-4, atol=1e-4)
+
+
+def test_expert_site_capture_disables_and_restores_moe_bypasses():
+    from gmlx._vendor.mlx_lm.models.switch_layers import SwitchGLU
+    from gmlx.tune.capture import ExpertSite, site_capture
+
+    class _FakeFusedSwitchOwner(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.switch_mlp = SwitchGLU(_D, 12, 4)
+            object.__setattr__(self.switch_mlp, "_kq_shexp_mod", _PlainLinear(1))
+
+        def _kq_fold_projs(self):
+            return True
+
+    owner = _FakeFusedSwitchOwner()
+    model = _wrap(_Trunk([owner]))
+    es = ExpertSite(owner.switch_mlp, owner.switch_mlp.down_proj, 4)
+    shexp_ref = owner.switch_mlp._kq_shexp_mod
+    assert "_kq_shexp_fold" not in owner.__dict__
+    with site_capture({"blk.0.ffn_down_exps": es}, 1, model=model):
+        assert owner._kq_shexp_fold is False
+        assert owner.switch_mlp._kq_shexp_mod is None
+        assert owner.switch_mlp.down_proj.__dict__.get("_gmlx_site_name") == "blk.0.ffn_down_exps"
+    assert "_kq_shexp_fold" not in owner.__dict__
+    assert owner.switch_mlp._kq_shexp_mod is shexp_ref
+    assert "_gmlx_site_name" not in owner.switch_mlp.down_proj.__dict__
