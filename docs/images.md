@@ -22,10 +22,10 @@ Troubleshooting (only Z-Image-Turbo in float16 is available there).
 
 ## Choose a model
 
-Every model but MiniMax-H3-Image runs on a Mac with 16 GB. `pull`
-downloads the quant that suits your Mac's memory, so the download is
-larger on a Mac with more. The image size is the one you get when you ask
-for none.
+Every model except MiniMax-H3-Image runs on a 16 GB Mac. `pull`
+downloads the quant sized for your Mac's memory, so downloads are larger on
+Macs with more RAM. The image size column shows the default output size
+when you do not pass `--size`.
 
 | Model | Download, 16 GB Mac | Download, 24 GB Mac | Image size | License |
 |-------|---------------------|---------------------|------------|---------|
@@ -57,8 +57,8 @@ any use. [Models and quants](#models-and-quants) lists the
 
 ## Make your first image
 
-Create a configuration with [`gmlx init`](cli.md#gmlx-init) if you have
-none, then download the model and make an image:
+Create a configuration file with [`gmlx init`](cli.md#gmlx-init) if you do
+not have one yet, then download a model and generate an image:
 
 ```sh
 gmlx pull z-image-turbo
@@ -96,15 +96,15 @@ has the fix.
 
 ## Call it from an app
 
-`gmlx serve` answers the OpenAI image routes with the image models of
-your configuration. Start it, and keep it running in its own terminal:
+`gmlx serve` answers the OpenAI image routes using the image models in
+your configuration. Start the server in the background:
 
 ```sh
 gmlx serve
 ```
 
-A request names the model and the prompt. The answer holds the image as
-base64, which this command decodes into a PNG:
+Send a request with the model id and prompt. The response returns the image
+as base64, which this command decodes to a PNG:
 
 ```sh
 curl -s localhost:8080/v1/images/generations \
@@ -171,28 +171,27 @@ adapter, which sets that adapter's strength for the request:
  "adapters": [{"id": "loras/watercolor.safetensors", "strength": 0.8}]}
 ```
 
-An absolute path gets 400, and so does a file name that two entry adapters
-share. A request LoRA with text encoder layers also gets 400. List that one
-in the entry's `adapters`, where both halves apply.
-LoHa, LoKr, DoRA and the other kinds that are not plain LoRA pairs are
-refused by name, as is a LoRA of another model. The server books a
-request LoRA's memory when its job runs, before it reads the file, and
-refuses one that does not fit with the memory it needs, as
-[A LoRA is refused for memory](troubleshooting.md#a-lora-is-refused-for-memory)
-describes. ComfyUI takes LoRAs as [LoRAs](comfyui.md#loras) describes.
-Chat models take the same id forms, as
-[Mixing adapters per request](lora.md#mixing-adapters-per-request)
-describes.
+An absolute path returns HTTP 400, and so does a filename shared by two
+entry adapters. A request LoRA with text encoder layers also returns 400.
+List that adapter in the entry's `adapters` instead, where both halves
+apply. LoHa, LoKr, DoRA and other non-LoRA formats are rejected with an
+error, as is a LoRA built for a different model.
+
+The server reserves memory for a request LoRA when the job runs, before
+reading the file, and rejects one that does not fit with the memory
+required (see [A LoRA is refused for memory](troubleshooting.md#a-lora-is-refused-for-memory)).
+For ComfyUI LoRAs, see [LoRAs](comfyui.md#loras). Chat models use the same
+id rules (see [Mixing adapters per request](lora.md#mixing-adapters-per-request)).
 
 ### Adapter schedules
 
-Some LoRAs are trained to sample on a schedule of their own. pDMD-2steps,
-a MiniMax-H3-Image LoRA that makes an image in 2 steps, samples at the
-noise levels, or sigmas, 1, 12/13 and 0, at 1024x1024. gmlx knows that
-file by its sha256, so it runs on that schedule unless you give another,
-and the command prints a line that names the adapter and what it sets.
-The file is `pytorch_lora_weights.safetensors` in the Hugging Face
-repository `linoyts/MiniMax-H3-Image-pDMD-2steps`, here renamed:
+Some LoRAs are trained for a custom sampling schedule. pDMD-2steps, a
+MiniMax-H3-Image LoRA that generates an image in 2 steps, samples at noise
+levels (sigmas) 1, 12/13 and 0 at 1024x1024. gmlx recognizes that file by
+its sha256, applies that schedule automatically unless you override it, and
+prints the adapter and schedule settings. The file is
+`pytorch_lora_weights.safetensors` in the Hugging Face repository
+`linoyts/MiniMax-H3-Image-pDMD-2steps`, renamed below:
 
 ```sh
 gmlx image generate minimax-h3-image \
@@ -211,38 +210,36 @@ give it a long, descriptive prompt or turn on the
 ghosted shapes and white bars at its edges.
 
 MiniMax-H3-Image has six step heads, one trained for each of its six
-steps. On a schedule of its own, step 1 reads head 1, step 2 reads head 2
-and so on, as diffusers samples it. A schedule names three things, each
-optional:
+steps. On a custom schedule, step 1 uses head 1, step 2 uses head 2 and so
+on, matching diffusers. A schedule can specify three optional fields:
 
 | Field | Meaning |
 |-------|---------|
-| `sigmas` | The noise levels from the first to the last, one step between each two |
-| `heads` | `in_order`: step i reads head i, as `sigmas` imply. `span`: a step reads the heads of the default steps it spans, by its share of each, as ComfyUI does |
-| `size` | The image size, `WxH`, when the request gives none |
+| `sigmas` | Noise levels from first to last, one step between each pair |
+| `heads` | `in_order`: step i reads head i, as `sigmas` imply. `span`: each step blends the default heads it spans, matching ComfyUI |
+| `size` | Default image size (`WxH`) when the request does not set one |
 
-Each field comes from the first of these that sets it:
+Each field comes from the first source that sets it:
 
-1. The request: `--sigmas`, `--steps` and `--size`, or `sigmas`, `steps`
-   or `quality`, and `size` on the server. A step count runs the model's
-   own schedule. The size of an edit's or an init image and the entry's
-   `defaults.size` count as the request's size.
-2. The adapter's item in the entry's
-   [`adapters`](config.md#image_modelsadapters), which takes `sigmas`,
-   `heads` and `size` beside `path`.
-3. The adapter's sidecar, a file named as the adapter with `.gmlx.json`
-   added, such as `pdmd-v2.safetensors.gmlx.json`.
-4. gmlx's table of known adapters, which holds pDMD-2steps.
-5. The model's own schedule and size.
+1. The request (`--sigmas`, `--steps`, `--size`, or `sigmas`, `steps`,
+   `quality` and `size` on the server). Setting a step count runs the
+   model's default schedule. An edit or init image size and the entry's
+   `defaults.size` count as a request size.
+2. The adapter entry under [`adapters`](config.md#image_modelsadapters),
+   which accepts `sigmas`, `heads` and `size` alongside `path`.
+3. The adapter's sidecar file, `<adapter>.gmlx.json` (for example,
+   `pdmd-v2.safetensors.gmlx.json`).
+4. gmlx's built-in table of known adapters, which includes pDMD-2steps.
+5. The model's default schedule and size.
 
-Two adapters that set different values are refused, with a message that
-names both and the flag that chooses. An adapter at strength 0 sets
-nothing.
+If two active adapters specify conflicting schedules, gmlx rejects the
+request and lists both adapters along with the flag to override them. An
+adapter at strength 0 does not contribute a schedule.
 
-To declare the schedule of a new LoRA, or of a new version of one, run it
-once with `--save-adapter-schedule`. The command writes the sidecar from
-`--sigmas` and `--size`, then makes the image, and every later run of that
-file, on the command line or the server, takes the schedule:
+To record the schedule for a new LoRA or a new version, run it once with
+`--save-adapter-schedule`. gmlx writes the sidecar from `--sigmas` and
+`--size`, then generates the image, and later CLI or server runs pick up
+the schedule automatically:
 
 ```sh
 gmlx image generate minimax-h3-image \
@@ -251,11 +248,11 @@ gmlx image generate minimax-h3-image \
     --sigmas 1,12/13,0 --size 1024x1024 --save-adapter-schedule
 ```
 
-The sidecar holds the file's sha256. A sidecar of another file is refused
-with its path, as is one that does not read: write it again or delete it.
-ComfyUI reads no sidecar. Give it the schedule with `ManualSigmas` and the
-heads with `gmlx PDD Heads`, as the `minimax-h3-image-pdmd-2steps-t2i`
-workflow does.
+Each sidecar records the adapter's sha256. A sidecar belonging to a
+different file or containing invalid JSON is rejected with its path.
+Regenerate or delete it. ComfyUI does not read sidecars. Pass the schedule
+there with `ManualSigmas` and `gmlx PDD Heads`, as in the
+`minimax-h3-image-pdmd-2steps-t2i` workflow.
 
 ## Prompt upsampling
 
@@ -277,15 +274,15 @@ most with short prompts and with text in the image.
 | Qwen-Image 2.1, Qwen-Image 2.1 Turbo | Your own file, as [Qwen-Image 2.1](#qwen-image-21-rewriter-prompt) describes |
 | MiniMax-H3-Image | MiniMax's, as [MiniMax-H3-Image](#minimax-h3-image-prompt-expander) describes |
 
-OpenMOSS publishes its prompt enhancer as an agent skill, not a system
-prompt, so gmlx's MOSS-Image prompt follows the skill's rules for a
-caption and writes prose only. It writes no layout boxes, so run a layout
-JSON prompt with `--no-upsample`.
+OpenMOSS publishes its prompt enhancer as an agent skill rather than a
+system prompt, so gmlx's MOSS-Image prompt follows the skill's caption
+rules and outputs prose only. It does not output layout boxes, so pass
+`--no-upsample` when sending a layout JSON prompt.
 
-Qwen3.5-9B writes captions close to those of BFL's own FLUX.3 upsampler,
-and its Q6_K GGUF is a good choice for every family. Any chat model of your
-configuration can write them. Add it under `models`, and name it as the
-`upsampler` of the image model's entry:
+Qwen3.5-9B writes captions close to BFL's own FLUX.3 upsampler, and its
+Q6_K GGUF works well across families. Any chat model in your configuration
+can act as an upsampler. Add it under `models` and reference it as the
+`upsampler` on the image model entry:
 
 ```yaml
 models:
@@ -299,50 +296,47 @@ image_models:
     upsampler: qwen3.5-9b
 ```
 
-With an upsampler set, each prompt is rewritten:
+With an upsampler configured, prompts are rewritten automatically:
 
 - `gmlx image generate flux-3-klein` loads the chat model, writes the
-  caption, and unloads the chat model before the image model loads.
-  `--upsampler` names a chat model, a GGUF or a `models` id, for one run.
-- `gmlx serve` writes the caption with the chat model, which loads and
-  unloads as it does for a chat request, and returns the caption as
-  `revised_prompt` with the image. A request with the same prompt and
-  another seed reuses the caption, except on MiniMax-H3-Image. With the
-  [prompt cache](config.md#prompt-cache) on, a new prompt reuses the
-  system prompt's prefill. The first caption also loads the chat model,
-  which `pin: true` on its `models` entry keeps loaded.
-- The ComfyUI pack rewrites the prompt of its text encode node, and
-  ComfyUI's log shows the caption.
+  caption, and unloads the chat model before loading the image model. Pass
+  `--upsampler` with a GGUF path or `models` id to override it for one run.
+- `gmlx serve` runs the chat model through its normal residency pool and
+  returns the caption in `revised_prompt`. Repeated requests with the same
+  prompt and a different seed reuse the cached caption, except on
+  MiniMax-H3-Image. With the [prompt cache](config.md#prompt-cache)
+  enabled, new prompts reuse the system prompt's prefill. Add `pin: true`
+  on the chat model's `models` entry to keep it resident.
+- The ComfyUI node pack rewrites the prompt in its text encode node and
+  logs the caption in ComfyUI's output.
 
-The chat model writes the same caption for the same prompt.
-MiniMax-H3-Image's expander samples, so the same prompt and seed rerun
-its caption on the surface that wrote it: the CLI and the server write
-different captions for one seed. In ComfyUI the expander writes at a
-fixed seed, so a graph reruns its caption at any sampler seed. The PNG
-keeps the caption beside your prompt. A prompt with reference images or
-an init image runs as typed, except a MiniMax-H3-Image edit, and the
-negative prompt is never rewritten. In ComfyUI the text encode node does
-not see the references of an edit, so the server also encodes the prompt
-as typed, and the pack samples an edit and a negative prompt on that
-encoding. MiniMax-H3-Image's conditioning node shows the expander the
-edit's pictures, so that edit samples on the caption.
+For most families, caption generation is deterministic: the same prompt
+produces the same caption. MiniMax-H3-Image's expander samples instead,
+seeded by the image seed on the CLI and server (and by a fixed seed in
+ComfyUI so a graph reproduces its caption across sampler seeds). The saved
+PNG embeds the caption alongside your original prompt.
 
-To run a prompt as typed, pass `--no-upsample`, send
-`"prompt_upsampling": false` in the request, or set `upsample: false` on
-the entry, which a request with `"prompt_upsampling": true` turns back on.
-Without an upsampler, FLUX.3 klein runs each prompt as typed and prints a
-warning that names the `upsampler` setting and Qwen3.5-9B, unless the
-entry has `upsample: false`. The other families run it as typed without a
-warning.
+Prompts with reference images or an init image are sent as typed, except on
+MiniMax-H3-Image edits, and negative prompts are never rewritten. In
+ComfyUI, the text encode node does not see edit references, so the server
+also encodes the raw prompt for edits and negative prompts.
+MiniMax-H3-Image's conditioning node passes the edit images to the
+expander, so those edits use the expanded caption.
+
+To skip rewriting for one prompt, pass `--no-upsample` or send
+`"prompt_upsampling": false`. Setting `upsample: false` on the entry
+disables rewriting by default while still letting a request opt in with
+`"prompt_upsampling": true`. Without an upsampler configured, FLUX.3 klein
+runs prompts as typed and warns unless `upsample: false` is set. Other
+families run prompts as typed without a warning.
 
 ### Your own system prompt
 
-`upsample_prompt` on an entry names a text file whose system prompt the
-upsampler takes in place of the family's, and `--upsample-prompt FILE`
-does the same for one `gmlx image generate` run. A relative path is found
-in `model_dirs`, as a model path is. The server reads the file for each
-request, so an edit to it takes effect on the next prompt, and captions
-written with the old file are not reused.
+Set `upsample_prompt` on an entry (or pass `--upsample-prompt FILE` for one
+CLI run) to replace the family's system prompt with your own text file.
+Relative paths resolve through `model_dirs`, just like model files. The
+server reads the file on each request, so edits take effect immediately and
+invalidate cached captions.
 
 ```yaml
 image_models:
@@ -354,54 +348,55 @@ image_models:
     upsample_prompt: prompts/krea-2-short.txt
 ```
 
-The reply is read without its reasoning, as the family's own system prompt
-asks for it: the caption as written on FLUX.3 klein and FLUX.2 klein, the
-last paragraph on Krea 2, `rewritten_prompt` of a JSON object on
-Qwen-Image 2.1, or the reply as written when it has no `{`, and the
-caption as written, or `revised_prompt` of a JSON block, on Z-Image. A
-Qwen-Image reply with a `{` but no `rewritten_prompt` in it, such as one
-cut off at the token limit, is an error. On Z-Image, a `{prompt}` in your
-file is replaced by the typed prompt. Your file should ask for the same
-form.
+gmlx strips reasoning from the upsampler's reply and extracts the caption
+in the format each family expects: plain text for FLUX.3 klein and FLUX.2
+klein, the last paragraph for Krea 2, `rewritten_prompt` from a JSON object
+(or plain text if there is no `{`) for Qwen-Image 2.1, and plain text or a
+JSON `revised_prompt` field for Z-Image. On Qwen-Image, a reply containing
+`{` without `rewritten_prompt` (for example, truncated at the token limit)
+returns an error. On Z-Image, `{prompt}` in your file is replaced by the
+user prompt. Match the family's expected format in custom prompt files.
 
 ### Qwen-Image 2.1 rewriter prompt
 
-Qwen publishes the system prompt of its text to image rewriter as
-`system_prompt.txt` in the Hugging Face repository
-`Qwen/Qwen-Image-2.1-PE-T2I`, under the Qwen Research License, which
-allows non-commercial use only. gmlx does not ship it.
-`gmlx pull qwen-image` downloads it next to the model's other files, says
-its license, and names it as the entry's `upsample_prompt`, so setting an
-`upsampler` is all that is left to do. A file of that name already there
-that is not Qwen's, such as your own prompt, stays as it is, and the pull
-says to move or delete it. A new entry then goes without it, and an entry
-that already names the file keeps naming it, as the warning says. Without
-the file, a Qwen-Image request with an upsampler set is refused with a
-message that says where to get it. The rewrite keeps the image size you ask for; the aspect ratio in
-Qwen's reply is not used.
+Qwen publishes its text-to-image rewriter prompt as `system_prompt.txt` in
+`Qwen/Qwen-Image-2.1-PE-T2I` under the Qwen Research License
+(non-commercial use only). gmlx does not bundle it.
+
+`gmlx pull qwen-image` downloads the file alongside the model weights,
+prints its license, and sets `upsample_prompt` on the entry so you only
+need to add an `upsampler`. If a different file with that name already
+exists (such as your own prompt), `pull` leaves it untouched and prints a
+warning so you can move or delete it. New entries then omit
+`upsample_prompt`, while existing entries keep their current path.
+
+If an upsampler is configured on Qwen-Image without the prompt file, gmlx
+rejects the request with instructions to fetch it. Prompt rewriting keeps
+the image size you requested and ignores any aspect ratio in Qwen's reply.
 
 ### MiniMax-H3-Image prompt expander
 
-MiniMax's prompt expander, `MiniMaxAI/MiniMax-H3-Image-PE`, is a chat
-model of its own, a Qwen3.8-27B fine-tune: set its GGUF as the
-`upsampler`. `mradermacher/MiniMax-H3-Image-PE-GGUF` has GGUF files of
-it, which `gmlx pull minimax-h3-image` does not fetch; `gmlx pull hf:`
-fetches them, as [Prompt expander](#prompt-expander) shows. Its prompts
-are under the MiniMax-H3-Image Community License, and gmlx ships none of
-them. `gmlx pull minimax-h3-image` downloads `prompt/manifest.json` and the
-files it lists, and names the manifest as the entry's `upsample_prompt`.
+MiniMax's prompt expander (`MiniMaxAI/MiniMax-H3-Image-PE`) is a
+Qwen3.8-27B fine-tune that runs as a regular chat model. Download a GGUF
+from `mradermacher/MiniMax-H3-Image-PE-GGUF` with `gmlx pull hf:` (see
+[Prompt expander](#prompt-expander)) and set it as the entry's `upsampler`.
+Its system prompts are under the MiniMax-H3-Image Community License and are
+not bundled with gmlx. `gmlx pull minimax-h3-image` downloads
+`prompt/manifest.json` and the prompt files it lists, and points
+`upsample_prompt` to the manifest.
 
-The expander also sees the reference images of an edit, through the
-vision tower that `mmproj` on its `models` entry names, or
-`--upsampler-mmproj` for one run. The expander's own mmproj and
-Qwen3.8-27B's are the same tower, every tensor equal, so either serves.
-An edit with prompt upsampling and no tower is refused. It samples as
-MiniMax's request does, seeded by the image's seed, so the same prompt
-and seed write the same caption and another seed writes another; in
-ComfyUI it writes at a fixed seed. It thinks before it answers: the thinking
-closes after 3072 tokens, and the reply has 2048 more. The caption is
-`expanded_caption` of its JSON reply. The image keeps the size you ask
-for; the aspect ratio in the reply is not used.
+For edits, the expander inspects the reference images through the vision
+tower configured as `mmproj` on its `models` entry (or `--upsampler-mmproj`
+for one run). The expander's mmproj and Qwen3.8-27B's mmproj are identical,
+so either works. An edit with upsampling enabled and no vision tower is
+rejected.
+
+The expander samples using the image seed, so the same prompt and seed
+produce the same caption while a different seed produces a new one (in
+ComfyUI it uses a fixed seed). It thinks for up to 3072 tokens before
+writing up to 2048 tokens of reply, and gmlx reads `expanded_caption` from
+its JSON output. The image keeps the requested size and ignores any aspect
+ratio in the reply.
 
 ## ComfyUI
 
@@ -499,21 +494,20 @@ gmlx image generate minimax-h3-image --int8 linears --prompt "..."
 
 | `--int8` | Runs in int8 | DiT memory |
 |---|---|---|
-| `off` | nothing (the default) | the file's |
-| `attention` | the attention | the file's |
-| `linears` | the linear layers of each block | 5.9 GB more on the UD-Q4_K_XL file |
-| `all` | the attention and the linear layers | 5.9 GB more on the UD-Q4_K_XL file |
+| `off` | Nothing (default) | Same as the GGUF file |
+| `attention` | Attention layers | Same as the GGUF file |
+| `linears` | Linear layers in each block | +5.9 GB on the UD-Q4_K_XL file |
+| `all` | Attention and linear layers | +5.9 GB on the UD-Q4_K_XL file |
 
-[Benchmarks](benchmarks.md#minimax-h3-image-pruned-6-steps) has the time
-of a step at each value. For `linears` and `all`, gmlx converts the
-weights of those layers as the DiT loads, and the memory check counts
-them, so a size that fits at `off` can be refused at `linears`. Set
-`int8` in the entry's [`defaults`](config.md#image_modelsdefaults) to run
-every image of the entry at one value. A server request's `int8` changes
-the attention alone, since the linear layers are set when the DiT loads,
-and in ComfyUI the `int8` input of `gmlx Model Loader` does the same, as
-[The model loader's int8](comfyui-reference.md#the-model-loaders-int8)
-says.
+See [Benchmarks](benchmarks.md#minimax-h3-image-pruned-6-steps) for step
+timings at each setting. For `linears` and `all`, gmlx converts those
+layer weights when the DiT loads and includes the extra memory in its
+preflight check, so a size that fits at `off` may not fit at `linears`. Set
+`int8` in the entry's [`defaults`](config.md#image_modelsdefaults) to apply
+it to every request. A per-request `int8` value changes attention only
+because linear layers are fixed at load time, and `gmlx Model Loader` in
+ComfyUI behaves the same way (see
+[The model loader's int8](comfyui-reference.md#the-model-loaders-int8)).
 
 ### LoRA files
 
@@ -570,13 +564,12 @@ models run the 4B models' steps and edit rules, with Qwen3-8B as the text
 encoder, and their license allows non-commercial use only, as
 [Licenses](#licenses) says.
 
-FLUX.2 klein 9B KV is a version of FLUX.2 klein 9B made for faster edits.
-Its reference images attend to each other alone, at time zero, so the
-first step of an edit computes their keys and values in every block, and
-the later steps reuse them and run the image and the prompt alone. A
-1024x1024 edit from two 1024x1024 references takes about half the time it
-takes on FLUX.2 klein 9B. Without reference images it runs as FLUX.2
-klein 9B does.
+FLUX.2 klein 9B KV is a variant of FLUX.2 klein 9B tuned for faster edits.
+Its reference images attend only to each other at time zero, so the first
+step caches their keys and values in every block and later steps run on the
+generated image and prompt alone. A 1024x1024 edit from two 1024x1024
+references takes about half as long as on FLUX.2 klein 9B. Without
+reference images it runs identically to FLUX.2 klein 9B.
 
 MOSS-Image is OpenMOSS's fine-tuned model, and MOSS-Image Base the model
 it is tuned from. Both run 50 steps at guidance 3, and leave block 22 out
@@ -589,10 +582,9 @@ guidance 1 with one output head trained for each step. It reads the
 prompt with Qwen3-VL-32B-Instruct, the text encoder of MiniMax-H3 video,
 and the pictures of an edit with that encoder's vision tower.
 
-`pull` takes the DiT at the quant for your Mac's memory, and the text
-encoder at Q8_0. A Mac takes the column of the largest class its memory
-holds. `--quant` and `--encoder-quant` pick others, and
-[`gmlx pull`](cli.md#gmlx-pull) lists every flag.
+`pull` picks the DiT quant for your Mac's memory class and pulls the text
+encoder at Q8_0. Pass `--quant` and `--encoder-quant` to choose other
+quants (see [`gmlx pull`](cli.md#gmlx-pull)).
 
 | Model | 16 GB | 24 GB | 32 GB | 64 GB or more |
 |-------|-------|-------|-------|---------------|
@@ -611,29 +603,30 @@ holds. `--quant` and `--encoder-quant` pick others, and
 | `flux-3-klein-base` | Q4_K_M | Q8_0 | Q8_0 | Q8_0 |
 | `minimax-h3-image` | None | None | UD-Q4_K_XL | Q8_0 |
 
-No Krea 2 quant fits a 1024x1024 image on 16 GB, so a pull of the 16 GB
-default sets the entry's default size to 512x512, and a pull with another
-`--quant` sets none. Of Krea 2, gmlx runs Turbo, and it refuses a Krea 2
-Raw GGUF by name.
+No Krea 2 quant fits a 1024x1024 image on 16 GB, so pulling the 16 GB
+default sets the entry's default size to 512x512 (pulling with a custom
+`--quant` leaves the default size unset). gmlx supports Krea 2 Turbo only
+and rejects Krea 2 Raw GGUFs.
 
-On 16 GB a MOSS-Image pull takes the encoder at Q4_K_M, since the Q8_0
-encoder leaves too little memory for the DiT there.
+On 16 GB Macs, pulling MOSS-Image selects the Q4_K_M text encoder so the
+DiT still fits in memory.
 
-A MiniMax-H3-Image pull takes the encoder at Q4_K_M, the one quant it
-pulls. On a Mac with less than 32 GB it downloads nothing and names
-32 GB, unless `--quant` names a DiT. On 32 GB the UD-Q4_K_XL DiT makes
-4096x4096 images, and a Q5_K_M DiT makes 2048x2048 but not 4096x4096.
+MiniMax-H3-Image always pulls the Q4_K_M text encoder. On Macs with less
+than 32 GB, `pull` stops and reports the 32 GB requirement unless you pass
+`--quant` explicitly. On 32 GB, the UD-Q4_K_XL DiT supports up to
+4096x4096 images, while Q5_K_M supports 2048x2048.
 
-On 16 GB the FLUX.2 klein 9B models make a 1024x1024 image from a prompt.
-An edit there fits at a smaller size: a 768x768 image from one 768x768
-reference, or a 640x640 image from two of that size. `image generate` and
-the server refuse a larger edit with the memory it needs. On 24 GB the
-Q4_K_M DiT makes a 1024x1024 image from up to four 1024x1024 references,
-and a Q8_0 one from one at most. FLUX.2 klein 9B KV keeps the keys and
-values of its references, so its edits take more memory. On 16 GB it
-makes a 640x640 image from one 640x640 reference, or a 512x512 image from
-two of that size. On 24 GB its Q4_K_M DiT takes up to two 1024x1024
-references and its Q8_0 DiT none, and on 32 GB its Q8_0 DiT takes two.
+Memory limits for FLUX.2 klein 9B edits depend on RAM and quant:
+
+- On 16 GB, text-to-image fits at 1024x1024. Edits fit up to 768x768 with
+  one 768x768 reference, or 640x640 with two. Larger edits are rejected
+  with the memory required.
+- On 24 GB, the Q4_K_M DiT handles 1024x1024 edits with up to four
+  1024x1024 references, while Q8_0 handles one.
+- FLUX.2 klein 9B KV caches reference keys and values, so edits use more
+  memory. On 16 GB, it handles up to 640x640 with one reference or 512x512
+  with two. On 24 GB, Q4_K_M handles up to two 1024x1024 references (Q8_0
+  handles text-to-image only). On 32 GB, Q8_0 handles two.
 
 ## Licenses
 

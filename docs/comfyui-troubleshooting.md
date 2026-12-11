@@ -9,42 +9,43 @@ check each ComfyUI install. General server and model issues are in
 
 Triggered by `a video encode ... does not fit in memory beside the models now loaded`.
 
-The server answers 400 when the gmlx video VAE cannot encode a first or
-last frame or an image guide, or a part of a guide video, beside the
-models it holds. The nodes send a long guide video in parts of up to 124
-frames, and the message gives the memory the frame or the part needs,
-the memory free and, for a part, the largest part that fits now. The
-nodes then send the parts that remain, from the first frame of the
-refused part on, in parts of that size, and stop if one is refused
-again. When no part fits, unload chat models with
-[`POST /unload`](api.md#endpoints) or make the clip smaller.
+The server returns HTTP 400 when the gmlx video VAE cannot encode a
+keyframe, image guide or guide-video chunk alongside loaded models.
+
+The nodes upload long guide videos in chunks of up to 124 frames. If a
+chunk does not fit, the error reports the required memory, free memory and
+the largest chunk that currently fits, and the nodes automatically retry
+from that frame using the smaller chunk size. If even the minimum chunk
+cannot fit, unload chat models with [`POST /unload`](api.md#endpoints) or
+reduce the clip size.
 
 ## `no ComfyUI found`
 
 `gmlx comfyui install` and `gmlx launch comfyui` found no ComfyUI in the
-places that [Put the gmlx nodes into ComfyUI](comfyui.md#put-the-gmlx-nodes-into-comfyui)
-lists. Get ComfyUI as [Get ComfyUI](comfyui.md#get-comfyui) shows, or pass
-`--comfyui-dir` with the folder that holds it.
+default locations (see
+[Put the gmlx nodes into ComfyUI](comfyui.md#put-the-gmlx-nodes-into-comfyui)).
+Install ComfyUI first (see [Get ComfyUI](comfyui.md#get-comfyui)), or pass
+`--comfyui-dir` pointing to your ComfyUI folder.
 
 ## `found ... ComfyUI installs`
 
-More than one ComfyUI is on this Mac. Run the command again with
-`--comfyui-dir` and one of the folders it lists, once for each ComfyUI that
-should have the gmlx nodes.
+More than one ComfyUI install exists on your Mac. Run the command again
+with `--comfyui-dir` for each folder you want to install the gmlx nodes
+into.
 
 ## `is not a ComfyUI folder`
 
-The folder that `--comfyui-dir` names has neither ComfyUI's `main.py` nor a
-`custom_nodes` folder. Pass the folder you cloned ComfyUI into, or a Comfy
+The folder passed to `--comfyui-dir` contains neither ComfyUI's `main.py`
+nor a `custom_nodes` folder. Pass your ComfyUI clone folder or Comfy
 Desktop install folder.
 
 ## `comfyui.json is not a JSON object`
 
-The settings file that the gmlx nodes read, `~/.config/gmlx/comfyui.json`
-or the file that `GMLX_COMFY_SETTINGS` names, does not parse, often after
-a hand edit left a trailing comma. It may hold your own `base_url` and
-`api_key`, so `gmlx comfyui` leaves it as it is. Fix the file, or move it
-aside, and run the command again.
+The node settings file (`~/.config/gmlx/comfyui.json` or the path in
+`GMLX_COMFY_SETTINGS`) failed to parse, often because of a trailing comma
+from a manual edit. Because it may contain your own `base_url` and
+`api_key`, `gmlx comfyui` leaves it untouched. Fix the JSON or move the
+file aside, then rerun the command.
 
 ## `has no Python environment of its own`
 
@@ -60,21 +61,23 @@ update that far, so install Comfy Desktop in its place.
 
 ## `is older than ..., which the nodes need`
 
-`gmlx comfyui status` and `gmlx doctor` found a ComfyUI that has the gmlx
-nodes but is older than they need, such as after a gmlx upgrade raised the
-oldest ComfyUI they run on. The nodes may show as `(not loaded)` there.
-Update that ComfyUI as [`is older than ..., the oldest the gmlx nodes run on`](#is-older-than--the-oldest-the-gmlx-nodes-run-on) describes, then restart it.
+`gmlx comfyui status` and `gmlx doctor` found a ComfyUI install whose
+version is older than the gmlx nodes require (for example after a gmlx
+upgrade raised the minimum ComfyUI version). The nodes may show as
+`(not loaded)`. Update ComfyUI using the steps under
+[`is older than ..., the oldest the gmlx nodes run on`](#is-older-than--the-oldest-the-gmlx-nodes-run-on),
+then restart it.
 
 ## `the ComfyUI version in ... is unknown`
 
 The ComfyUI folder has no `comfyui_version.py`, so `install` cannot check
-the version. The nodes are installed, and they load on ComfyUI 0.37 or
-newer.
+its version. The nodes still install and load on ComfyUI 0.37 or newer.
 
 ## `is newer than ..., the newest this gmlx was tested on`
 
-The nodes are installed and usually work. When a change in that ComfyUI
-breaks them, they show as `(not loaded)`, as [`do not load on ComfyUI`](#do-not-load-on-comfyui-and-the-gmlx-nodes-show-not-loaded) describes.
+The nodes install and usually work. If a ComfyUI change breaks them, they
+appear as `(not loaded)` (see
+[`do not load on ComfyUI`](#do-not-load-on-comfyui-and-the-gmlx-nodes-show-not-loaded)).
 
 ## `carries a signed policy`
 
@@ -177,17 +180,15 @@ from another gmlx version than the one that runs. Run
 
 ## `folder missing; run gmlx comfyui install`
 
-A ComfyUI that the record lists is gone: deleted, moved, or on a drive that
-is not mounted. A drive that comes back needs nothing, since its link
-points at the copy that gmlx keeps current. For a ComfyUI that is gone for
-good, run `gmlx comfyui install`. It removes the folder from the record and
-says so, then installs into the other ComfyUI folders it has or finds.
-When it finds no other ComfyUI, it stops with `no ComfyUI found`, and when
-it finds several, it lists them. The record is clean either way, so status
-and `gmlx doctor` stop naming the folder. Running
-`gmlx comfyui uninstall --comfyui-dir DIR` with its path removes it from
-the record without installing anything. If the folder comes back, run
-`gmlx comfyui install --comfyui-dir DIR` to record it again.
+A recorded ComfyUI folder is missing because it was deleted, moved, or
+lives on an unmounted drive. If the drive comes back later, nothing needs
+to be done because the symlink still points to gmlx's current node copy.
+
+If the ComfyUI install is gone permanently, run `gmlx comfyui install` to
+prune it from the record and refresh any remaining installs (or run
+`gmlx comfyui uninstall --comfyui-dir DIR` to remove just that entry from
+the record without installing elsewhere). If you restore the folder later,
+run `gmlx comfyui install --comfyui-dir DIR` to register it again.
 
 ## Broken or replaced comfyui-gmlx link in custom_nodes
 

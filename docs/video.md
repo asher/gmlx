@@ -1,11 +1,11 @@
 # Video generation
 
 gmlx makes short video clips with sound from a text prompt, with the
-MiniMax-H3 model. A clip runs up to 15 seconds at 24 frames a second, and
-the model makes the sound with the picture: speech, music and the noises
-of the scene. A clip can also start or end at an image, or follow an
-image, a video or a sound at a frame you pick. Video runs from the
-command line, and in ComfyUI through the
+MiniMax-H3 model. A clip runs up to 15 seconds at 24 frames per second, and the model
+generates synchronized sound alongside the video: speech, music and ambient
+noise. A clip can also start or end on an image, or follow an image, video
+or audio guide anchored at any frame. Video runs from the command line,
+over the OpenAI video routes in `gmlx serve` and in ComfyUI through the
 [gmlx nodes](comfyui.md#make-a-video).
 
 ```sh
@@ -43,8 +43,8 @@ it. With uv or pip, install it yourself:
 brew install ffmpeg
 ```
 
-Create a configuration with [`gmlx init`](cli.md#gmlx-init) if you have
-none, then download the model:
+Create a configuration file with [`gmlx init`](cli.md#gmlx-init) if you do
+not have one yet, then download the model:
 
 ```sh
 gmlx video pull h3
@@ -167,8 +167,9 @@ as [FastH3 in ComfyUI](comfyui.md#fasth3) shows.
 ## Faster clips with int8
 
 On an M5 or newer, `--int8` runs parts of MiniMax-H3's DiT in 8-bit
-integer math in place of the default products. The clip changes: it is
-not the one `off` makes from the same seed.
+integer math instead of floating-point math. It is off by default. Because
+quantized math changes numerics slightly, the output differs from `off`
+even with the same seed.
 
 ```sh
 gmlx video generate h3 --int8 attention --prompt "..."
@@ -176,24 +177,25 @@ gmlx video generate h3 --int8 attention --prompt "..."
 
 | `--int8` | Runs in int8 | DiT memory |
 |---|---|---|
-| `off` | nothing (the default) | the file's |
-| `attention` | the attention | the file's |
-| `linears` | the linear layers of each block, and FastH3's attention gates | 8.4 GB more on the Q4_K file, 9.3 GB on `fasth3`'s |
-| `all` | the attention and the linear layers | 8.4 GB more on the Q4_K file |
+| `off` | Nothing (default) | Same as the GGUF file |
+| `attention` | Attention layers | Same as the GGUF file |
+| `linears` | Linear layers in each block, plus FastH3's attention gates | +8.4 GB on the Q4_K file, +9.3 GB on `fasth3` |
+| `all` | Attention and linear layers | +8.4 GB on the Q4_K file |
 
-With `attention`, a step takes less time on a large or long clip, such
-as 1344x768 for 5 s or 672x384 for 12 s. On a short, small clip, such as
-672x384 for 5 s, the gain is small.
+`attention` speeds up steps on large or long clips, such as 1344x768 for
+5 s or 672x384 for 12 s. On small, short clips such as 672x384 for 5 s,
+the gain is modest.
 
-On an M5 Max, a 1344x768 clip of 5 seconds takes about a tenth less time
-at `linears` and about a fifth less at `all`. On `fasth3` it takes about a
-sixth less at `linears`.
+On an M5 Max, a 5-second 1344x768 clip finishes roughly 10% faster with
+`linears` and 20% faster with `all`. On `fasth3`, `linears` cuts time by
+roughly a sixth.
 
-For `linears` and `all`, gmlx converts the weights of those layers to
-int8 as the DiT loads, which is where the extra memory goes. The memory
-check counts it, so a clip that fits at `off` can be refused at
-`linears`. `fasth3` runs at `linears` and refuses `attention` and `all`,
-since int8 attention replaces dense attention and FastH3's is sparse.
+For `linears` and `all`, gmlx converts those layer weights to int8 when
+the DiT loads, which accounts for the extra memory. The preflight check
+includes this overhead, so a clip that fits at `off` may not fit at
+`linears`. `fasth3` supports `linears` only and rejects `attention` and
+`all`, because int8 attention replaces dense attention while FastH3 uses
+sparse attention.
 
 ### Run an entry in int8
 
@@ -225,10 +227,10 @@ refused. Run it on a [second entry](#run-an-entry-in-int8) instead.
 
 ## Clip length, size and memory
 
-`--seconds` sets the length, up to 15, and `--size` the width and
-height, in multiples of 32. A clip has 17 k + 5 frames at 24 a second, so
-its length rounds up: 5 seconds is 124 frames, 10 is 243 and 15 is 362.
-A clip is 1344x768 for 5 seconds when you set neither:
+`--seconds` sets clip length (up to 15 seconds) and `--size` sets width
+and height in multiples of 32. Clips have `17k + 5` frames at 24 fps, so
+durations round up: 5 seconds is 124 frames, 10 is 243 and 15 is 362. By
+default, clips are 1344x768 and 5 seconds:
 
 ```sh
 gmlx video generate h3 --size 768x1344 --seconds 10 --prompt "..."
@@ -310,11 +312,11 @@ gmlx video generate h3 --size 768x768 --first-frame fox.png --output fox.mp4 \
     --prompt "The red fox in the snow lifts its head, turns and runs off between the pines."
 ```
 
-Give each image the clip's shape. The
-[`video generate`](media-cli.md#video-generate) flags say how one of another
-shape is fitted. The prompt reads both images through the text encoder's
-vision tower, the `mmproj` file that `pull` downloads with the model, so
-write what happens in the clip.
+Match each image to the clip's aspect ratio. See
+[`video generate`](media-cli.md#video-generate) for how mismatched images
+are fitted. The prompt reads both images through the text encoder's vision
+tower (the `mmproj` file that `pull` downloads with the model), so describe
+what happens in the clip.
 
 `--guide` anchors an image, or a video with its sound, at a frame of the
 clip, and `--guide-audio` anchors a sound. The frame goes after an `@`,
@@ -357,15 +359,15 @@ FastH3 runs text to video only, so `fasth3` refuses keyframes and guides.
 
 ## Prompt upsampling
 
-MiniMax-H3 follows a long prompt laid out in three parts, the scene, the
-camera and the sound, better than a short one. MiniMax's
+MiniMax-H3 follows structured three-part prompts (scene, camera and sound)
+better than short prompts. MiniMax's
 [prompt guide](https://huggingface.co/MiniMaxAI/MiniMax-H3/blob/main/docs/VIDEO_PROMPT_WRITING_GUIDE_base_en.md)
-describes that form. Prompt upsampling has a chat model of your choice
-rewrite your prompt in it before the text encoder reads it, as
-[Prompt upsampling](images.md#prompt-upsampling) does for images.
-`gmlx video pull h3` downloads the guide with the model and names it as
-the entry's `upsample_prompt`. gmlx ships none of its text. Name the chat
-model as the entry's `upsampler`. Qwen3.5-9B writes good captions:
+describes that format. Prompt upsampling uses a chat model of your choice
+to rewrite your prompt in that format before encoding, just like
+[image prompt upsampling](images.md#prompt-upsampling). `gmlx video pull h3`
+downloads the guide with the model and sets `upsample_prompt` on the entry
+(gmlx does not bundle its text). Add your chat model as `upsampler`
+(Qwen3.5-9B works well):
 
 ```yaml
 models:
@@ -378,31 +380,30 @@ video_models:
     upsampler: qwen3.5-9b
 ```
 
-[`--upsampler`](media-cli.md#video-generate) names a chat model for one run,
-`--no-upsample` runs the prompt as typed, and `--upsample-prompt FILE`
-reads another guide. With `--json` the record holds your prompt as
-`prompt` and the caption as `revised_prompt`. The upsampler is told the
-clip's length and which keyframes it has. With a first or a last frame,
-the caption opens with the instruction line of that task, which names the
-length, so the same prompt gives another caption at another length. The
-chat model sees no image.
+Pass [`--upsampler`](media-cli.md#video-generate) to pick a chat model for
+one run, `--no-upsample` to send the prompt as typed, or
+`--upsample-prompt FILE` to use a different prompt guide. With `--json`,
+the record stores your prompt in `prompt` and the expanded text in
+`revised_prompt`. The upsampler receives the clip length and whether a
+first or last frame is attached (it does not see the images). With a
+keyframe, the rewritten prompt opens with the task's instruction line
+including the duration, so changing clip length produces a different
+caption.
 
-`gmlx video generate` loads the chat model, writes the caption and lets
-the chat model go before the text encoder loads. `gmlx serve` lets the
-chat model go before it loads the video model, so on a Mac without room
-for both, each prompt loads the upsampler or the text encoder again. A
-caption can take 6,144 tokens, and a served entry with an upsampler keeps
-room for one. On a 32 GB Mac an `h3` entry with an upsampler loads at
-768x768 and not at its 1344x768 default, so set `defaults.size:
-768x768` there, and on a 36 GB Mac it loads at 1344x768.
+`gmlx video generate` loads the chat model, writes the caption and unloads
+the chat model before loading the text encoder. `gmlx serve` also unloads
+the chat model before loading the video model, so on Macs without room for
+both, each prompt swaps them. Because captions can reach 6,144 tokens, a
+served entry with an upsampler reserves extra memory. On a 32 GB Mac, an
+`h3` entry with an upsampler fits at 768x768 (set `defaults.size: 768x768`)
+rather than 1344x768, while 36 GB Macs fit 1344x768.
 
-[`POST /v1/videos`](video-api.md) rewrites every prompt as the command
-line does, and so does the server for the `gmlx MiniMax-H3 Image to Video`
-node of the [ComfyUI nodes](comfyui.md#make-a-video), which tells it the
-clip's length and which keyframes it has. ComfyUI's own
-`MiniMax H3 Image to Video` tells it neither: a prompt without keyframes
-is rewritten as the guide's text to video form, which names no length,
-and a prompt with keyframes is encoded as typed.
+[`POST /v1/videos`](video-api.md) rewrites prompts the same way as the CLI,
+and so does the server for the `gmlx MiniMax-H3 Image to Video` node in
+[ComfyUI](comfyui.md#make-a-video), which passes clip length and keyframe
+presence. ComfyUI's stock `MiniMax H3 Image to Video` node passes neither,
+so text-to-video prompts rewrite without a length and keyframe prompts are
+encoded as typed.
 
 ## Use the preview decoder
 
