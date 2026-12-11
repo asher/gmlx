@@ -1194,7 +1194,7 @@ def test_a_prefill_beside_a_decode_reads_the_buffers_its_last_step_freed_as_room
     mx.clear_cache()
     mx.synchronize()
     # Room for 2048 MB with half a GiB to spare, which a freed GiB uses up.
-    need = 2 * pd.beside_transient_bytes(2048) + pd._body_cap_bytes() + 0.5 * GIB
+    need = 2 * (pd.beside_transient_bytes(2048) + pd._body_cap_bytes()) + 0.5 * GIB
     base = need + mx.get_active_memory() + mx.get_cache_memory()
     if under_cap:
         monkeypatch.setattr(capacity, "_CAP", True)
