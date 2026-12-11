@@ -767,8 +767,9 @@ types of its pair: `qwen3_vl`, `qwen3_omni_moe`, `kimi_k25`,
   split. `plan_doc` and `routes._check_pin` follow the same rule.
 - The image rows are built on the coordinator, into the input
   embeddings. Qwen3-VL and Qwen3-Omni rotate by three-axis positions
-  that the image's grid sets: they cross each cut as a float32 carry
-  (`position_ids`), exact for every position under 2^24. The deepstack
+  that the image's grid sets: they go to each follower as an int32
+  carry (`position_ids`), which it does not send back, and they are
+  priced one way (`HopWire.out_each`). The deepstack
   features of Qwen3-VL join its first layers, so those layers stay on
   the coordinator: the adapter's `min_head_layers` is their count.
 - The mmproj's tensor bytes are priced in the coordinator's head bytes.

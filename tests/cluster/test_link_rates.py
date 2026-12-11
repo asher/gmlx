@@ -188,10 +188,13 @@ def test_a_gguf_is_priced_at_its_adapters_hop_at_this_macs_activation_dtype(
 GEMMA = HopWire(each=64, out_layer=(16,) * 8)
 BANK = tuple(64 if i % 3 == 0 else 0 for i in range(8))
 KIMI = HopWire(each=64, out_before=BANK, back_layer=BANK)
+# Qwen3-VL shaped: three positions sent with each token, none sent back.
+VL = HopWire(each=64, out_each=12)
 
 
 @pytest.mark.parametrize("wire,cuts", [(GEMMA, (2, 5)), (GEMMA, (1,)), (KIMI, (2, 5)),
-                                       (KIMI, (2, 4)), (KIMI, (2, 6)), (KIMI, (1,))])
+                                       (KIMI, (2, 4)), (KIMI, (2, 6)), (KIMI, (1,)),
+                                       (VL, (2, 5))])
 def test_each_hop_is_charged_for_what_its_layers_carry(wire, cuts):
     """The cuts pinned over three Macs of one link rate: each hop pays its
     round trip and what a chunk crosses it as at the rate."""

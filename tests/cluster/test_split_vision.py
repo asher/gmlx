@@ -200,9 +200,9 @@ def test_the_coordinator_prices_the_mmproj_beside_its_head(tmp_path):
     assert with_vision.costs.weights == plain.costs.weights
     assert with_vision.costs.kv == plain.costs.kv
     # A hop carries the language model's hidden state, as the text
-    # model's does, and a token's three positions at float32.
+    # model's does, and sends a token's three positions at int32.
     assert plain.costs.hop.each > 0
-    assert with_vision.costs.hop == HopWire(each=plain.costs.hop.each + 3 * 4)
+    assert with_vision.costs.hop == HopWire(each=plain.costs.hop.each, out_each=3 * 4)
     # The deepstack layers stay on the coordinator.
     assert with_vision.spec.cuts == (2, 3) and plain.spec.cuts == (1, 2, 3)
 
@@ -210,10 +210,10 @@ def test_the_coordinator_prices_the_mmproj_beside_its_head(tmp_path):
 def test_each_hop_of_a_qwen3_vl_split_carries_per_token_what_its_plan_prices(vl_macs, tmp_path):
     """An image turn's prefill, then two decode tokens: each hop of the
     prefill is sent and sends back, per token, what the plan prices for
-    its layers, the hidden state at the activation dtype and the three
-    positions at float32, and nothing per frame. A decode token crosses
-    with one position; the plan prices a decode hop at its round trip
-    alone."""
+    its layers, the hidden state at the activation dtype both ways and
+    the three positions at int32 out, and nothing per frame. A decode
+    token is sent with one position; the plan prices a decode hop at its
+    round trip alone."""
     from gmlx.load.dtypes import activation_dtype
 
     m = vl_macs
@@ -221,7 +221,7 @@ def test_each_hop_of_a_qwen3_vl_split_carries_per_token_what_its_plan_prices(vl_
     vis = vision.vision_split(text, mmproj)
     _kind, spec = vision.spec_of(vis)
     width = vis.config["text_config"]["hidden_size"]
-    assert spec.hop == HopWire(each=width * activation_dtype(kind).size + 3 * 4)
+    assert spec.hop == HopWire(each=width * activation_dtype(kind).size, out_each=3 * 4)
     entry = m.alpha.acquire(text, Spec(cluster=ModelClusterCfg(cuts=(least,)), mmproj=mmproj))
     split = entry.split
     assert split is not None and split.hops
@@ -234,8 +234,25 @@ def test_each_hop_of_a_qwen3_vl_split_carries_per_token_what_its_plan_prices(vl_
         got = (prefill["bytes_out"]["p50"], prefill["bytes_in"]["p50"])
         assert tokens > 1 and got == (tokens * priced[0], tokens * priced[1]), (h.start, h.end)
         assert decode["tokens"]["p50"] == 1
-        one = (priced[0] - 2 * 4, priced[1] - 2 * 4)
+        one = (priced[0] - 2 * 4, priced[1])
         assert (decode["bytes_out"]["p50"], decode["bytes_in"]["p50"]) == one
+
+
+def test_qwen3_vl_positions_go_to_a_follower_as_int32_and_stay_on_the_coordinator():
+    """The positions a turn built go to each follower as int32, the
+    coordinator keeps its own for every later hop, and a reply that sends
+    them back is a protocol error."""
+    from gmlx.cluster.errors import ClusterProtocolError
+
+    ad = vision.vision_adapter(vision.QWEN3_VL, {})
+    pos = mx.arange(3 * 5, dtype=mx.int64).reshape(3, 1, 5)
+    h, carry = ad.begin(None, None, None, {"inputs_embeds": mx.zeros((1, 5, 8)),
+                                            "position_ids": pos})
+    sent = carry[vision.POSITIONS]
+    assert sent.dtype == mx.int32 and sent.tolist() == pos.tolist()
+    assert ad.merge_carry(None, carry, {}, 2, 4) == {vision.POSITIONS: sent}
+    with pytest.raises(ClusterProtocolError, match="positions"):
+        ad.merge_carry(None, carry, {vision.POSITIONS: sent}, 2, 4)
 
 
 def test_the_first_hop_of_an_image_prefill_times_no_tower_op(vl_macs, tmp_path, monkeypatch):

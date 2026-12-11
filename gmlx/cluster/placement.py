@@ -271,7 +271,7 @@ class _Pricer:
         # A hop's bytes per token out and back: a part per layer before
         # its range and a part per layer in it.
         hw = costs.hop
-        self.hop_each = 2 * int(hw.each)
+        self.hop_each = 2 * int(hw.each) + int(hw.out_each)
         self.before = [0] * (n + 1)
         self.inside = [0] * (n + 1)
         for i in range(n):

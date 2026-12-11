@@ -36,7 +36,7 @@ import mlx.core as mx
 
 from .contract import (ClusterSpec, LayerLoop, PlainLoop, PrunedModule, adapter_for,
                        segment_caches, trunk_module)
-from .errors import ClusterRefusal
+from .errors import ClusterProtocolError, ClusterRefusal
 
 QWEN3_VL = "qwen3_vl"
 QWEN3_OMNI = "qwen3_omni_moe"
@@ -362,10 +362,10 @@ class _KimiLoop(LayerLoop):
 
 class _Qwen3VLLoop(LayerLoop):
     """Three-axis rope and deepstack. The trunk takes the positions the
-    language model built; they cross each cut as a float carry, which
-    holds every position under 2**24 exactly, and each node builds the
-    rotation from them as the trunk does once. The deepstack features
-    join layers the coordinator holds."""
+    language model built; they go to each follower as an int32 carry,
+    which it does not send back, and each node builds the rotation from
+    them as the trunk does once. The deepstack features join layers the
+    coordinator holds."""
 
     def spec(self, trunk) -> ClusterSpec:
         n = len(trunk.layers)
@@ -374,12 +374,11 @@ class _Qwen3VLLoop(LayerLoop):
                            carry_roles=(POSITIONS,))
 
     def carry_wire(self, trunk, wire, value_bytes):
-        # An image turn's prefill token crosses each cut with three
-        # positions at float32, to the follower and back; a text turn's
-        # with one, so the price is 8 bytes over there. A decode token
-        # sends one, and the plan prices a decode hop at its round trip
-        # alone.
-        return replace(wire, each=wire.each + 3 * mx.float32.size)
+        # An image turn's prefill token goes to the follower with three
+        # positions at int32, a text turn's with one, so the price is 8
+        # bytes over there. A decode token sends one, and the plan prices
+        # a decode hop at its round trip alone.
+        return replace(wire, out_each=wire.out_each + 3 * mx.int32.size)
 
     def _refuse(self, kw) -> None:
         if kw.get("mask") is not None:
@@ -394,7 +393,7 @@ class _Qwen3VLLoop(LayerLoop):
         carry: dict = {}
         pos = kw.get("position_ids")
         if pos is not None:
-            carry[POSITIONS] = pos.astype(mx.float32)
+            carry[POSITIONS] = pos.astype(mx.int32)
             carry["_positions"] = pos
         deep = self._deepstack(kw)
         if deep is not None:
@@ -410,8 +409,8 @@ class _Qwen3VLLoop(LayerLoop):
         mask_fn = trunk_module(trunk, self.trunk_classes).create_attention_mask
         aux = {"full": mask_fn(h, caches[0])}
         pos = carry.get("_positions")
-        if pos is None and POSITIONS in carry:
-            pos = carry[POSITIONS].astype(mx.int32)
+        if pos is None:
+            pos = carry.get(POSITIONS)
         aux["pos"] = pos
         aux["pe"] = None
         if pos is not None and not trunk.layers[start].self_attn.rotary_emb.fused_apply:
@@ -427,9 +426,17 @@ class _Qwen3VLLoop(LayerLoop):
             h = trunk.layers[i](h, aux["full"], c, aux["pos"], aux["pe"])
             if deep is not None and i < len(deep[1]):
                 h = trunk._deepstack_process(h, deep[0], self._feature(deep[1], i))
-        # The positions as built and the deepstack features stay here; the
-        # positions cross the cut as the float carry.
-        return h, {k: v for k, v in carry.items() if not k.startswith("_")}
+        # The positions and the deepstack features stay where they are.
+        return h, {k: v for k, v in carry.items()
+                   if not k.startswith("_") and k != POSITIONS}
+
+    def merge_carry(self, trunk, carry, back, start, end):
+        if POSITIONS in back:
+            raise ClusterProtocolError(f"a reply for layers {start}-{end} carries the "
+                                       "positions, which no segment sends back")
+        if POSITIONS in carry:
+            return {**back, POSITIONS: carry[POSITIONS]}
+        return back
 
     def _feature(self, deep, i):
         return deep[i]

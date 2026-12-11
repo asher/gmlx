@@ -41,18 +41,20 @@ from .errors import ClusterRefusal
 @dataclass(frozen=True)
 class HopWire:
     """The bytes one token crosses a hop of layers ``[a, b)`` as: sent to
-    it, ``each`` plus ``out_before`` of each layer before ``a`` and
-    ``out_layer`` of each layer in the range; sent back, ``each`` plus
-    ``back_layer`` of each layer in the range. A tuple holds one entry per
-    layer, or none for 0."""
+    it, ``each`` and ``out_each`` plus ``out_before`` of each layer before
+    ``a`` and ``out_layer`` of each layer in the range; sent back, ``each``
+    plus ``back_layer`` of each layer in the range. A tuple holds one entry
+    per layer, or none for 0."""
 
     each: int = 0
     out_before: tuple[int, ...] = ()
     out_layer: tuple[int, ...] = ()
     back_layer: tuple[int, ...] = ()
+    out_each: int = 0
 
     def sent(self, a: int, b: int) -> int:
-        return self.each + sum(self.out_before[:a]) + sum(self.out_layer[a:b])
+        return (self.each + self.out_each + sum(self.out_before[:a])
+                + sum(self.out_layer[a:b]))
 
     def returned(self, a: int, b: int) -> int:
         return self.each + sum(self.back_layer[a:b])
