@@ -11,10 +11,11 @@ gmlx run nemotron-3.5-transcribe --audio meeting.wav
 ```
 
 `gmlx pull` downloads two files from
-`AtomicChat/NVIDIA-Nemotron-3.5-Transcribe-30B-A4B-GGUF`, and registers the
-model under the name `nemotron-3.5-transcribe` with the encoder as its
-`mmproj`. `nemotron-transcribe` is a shorter name for the pull. The license
-is OpenMDW-1.1.
+`AtomicChat/NVIDIA-Nemotron-3.5-Transcribe-30B-A4B-GGUF` (21.4 GB total),
+and registers the model under the name `nemotron-3.5-transcribe` with the
+encoder as its `mmproj`. `nemotron-transcribe` is a shorter name for the
+pull. It needs a Mac with at least 32 GB of memory (48 GB or more for
+speculative decoding. See [Limits](#limits)). The license is OpenMDW-1.1.
 
 | File | Name | Size |
 |------|------|------|
@@ -110,7 +111,7 @@ The model reads `input_audio` parts on `/v1/chat/completions` and
 `/v1/responses`:
 
 ```sh
-curl localhost:8080/v1/chat/completions -d '{
+curl localhost:8080/v1/chat/completions -H "Content-Type: application/json" -d '{
   "model": "nemotron-3.5-transcribe@instruct",
   "messages": [{"role": "user", "content": [
     {"type": "text", "text": "Summarize this call in two sentences."},
@@ -143,7 +144,7 @@ A translation is always into English. The server picks the model at
 start and names it by its id:
 
 ```text
-[server] stt: nvidia-nemotron-3.5-transcribe-30b-a4b-ad  (POST /v1/audio/transcriptions, the served model itself)
+[server] stt: nemotron-3.5-transcribe  (POST /v1/audio/transcriptions, the served model itself)
 ```
 
 [`server.stt`](config.md#serverstt) decides which model answers:

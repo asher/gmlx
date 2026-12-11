@@ -1,5 +1,5 @@
 site_name: gmlx
-site_description: Run GGUF models on Apple Silicon.
+site_description: Run, serve and fine-tune GGUF models natively on Apple Silicon.
 site_url: https://asher.github.io/gmlx/
 repo_url: https://github.com/asher/gmlx
 repo_name: asher/gmlx
@@ -39,12 +39,17 @@ theme:
     - content.code.copy
     - navigation.footer
     - navigation.indexes
-    - navigation.sections
+    - navigation.path
     - navigation.tabs
     - navigation.tabs.sticky
     - navigation.top
     - search.highlight
+    - search.suggest
     - toc.follow
+
+plugins:
+  - search:
+      separator: '[\s\-\_]+'
 
 hooks:
   - scripts/mkdocs_hooks.py
@@ -101,18 +106,24 @@ nav:
       - Getting started:
           - installation.md
           - quickstart.md
-          - images.md
-          - video.md
           - migrating.md
+      - Clients:
+          - chat.md
+          - talk.md
+          - assistant.md
+          - menubar.md
       - Serving:
           - config.md
-          - menubar.md
           - services.md
-          - image-api.md
-          - video-api.md
-          - comfyui.md
           - rag.md
           - decisions.md
+      - Images and video:
+          - images.md
+          - video.md
+          - comfyui.md
+          - image-api.md
+          - video-api.md
+          - comfyui-troubleshooting.md
       - Agents and containers:
           - launch.md
           - launch-container.md
@@ -123,22 +134,21 @@ nav:
           - launch-agents.md
           - agent-examples.md
           - container-security.md
-      - Clients:
-          - chat.md
-          - talk.md
-          - assistant.md
+          - container-troubleshooting.md
       - Models:
           - arch-coverage.md
           - vlm.md
-          - granite-switch.md
-          - lfm3.md
-          - nemotron-transcribe.md
           - streaming.md
           - long-context.md
           - lora.md
-          - distill.md
-          - distill-walkthrough.md
-          - distill-troubleshooting.md
+          - Model guides:
+              - granite-switch.md
+              - lfm3.md
+              - nemotron-transcribe.md
+          - Distillation:
+              - distill.md
+              - distill-walkthrough.md
+              - distill-troubleshooting.md
       - Performance:
           - performance.md
           - speculative-decoding.md
@@ -152,32 +162,36 @@ nav:
           - glossary.md
   - Reference:
       - cli.md
+      - media-cli.md
       - distill-reference.md
       - comfyui-reference.md
-      - family-defaults.md
-      - api.md
       - decisions-reference.md
+      - api.md
       - env-vars.md
+      - family-defaults.md
       - python.md
   - Benchmarks: benchmarks.md
   - Developer guide:
       - internals/README.md
-      - internals/serving-architecture.md
-      - internals/speculative-batching.md
-      - internals/prompt-cache.md
-      - internals/adding-architectures.md
-      - internals/testing.md
-      - internals/ci.md
-      - internals/upstream-upgrades.md
-      - upstream-defects.md
-      - internals/streaming-measurements.md
-      - internals/structured-reads.md
-      - internals/letter-readout.md
-      - internals/structured-read-measurements.md
-      - internals/hadamard-fold.md
-      - internals/pre-tokenizers.md
-      - internals/debug-switches.md
-      - internals/distill.md
-      - internals/image-serving.md
-      - internals/image-steps.md
-      - Contributing: https://github.com/asher/gmlx/blob/main/CONTRIBUTING.md
+      - How it works:
+          - internals/serving-architecture.md
+          - internals/speculative-batching.md
+          - internals/prompt-cache.md
+          - internals/structured-reads.md
+          - internals/letter-readout.md
+          - internals/hadamard-fold.md
+          - internals/pre-tokenizers.md
+          - internals/distill.md
+          - internals/image-serving.md
+          - internals/image-steps.md
+      - Working on gmlx:
+          - internals/adding-architectures.md
+          - internals/testing.md
+          - internals/ci.md
+          - internals/upstream-upgrades.md
+          - upstream-defects.md
+          - internals/debug-switches.md
+          - Contributing: https://github.com/asher/gmlx/blob/main/CONTRIBUTING.md
+      - Measurements:
+          - internals/streaming-measurements.md
+          - internals/structured-read-measurements.md

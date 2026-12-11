@@ -1,8 +1,9 @@
 # Installation
 
 gmlx needs an Apple Silicon Mac with macOS 26.2 or newer. It does not run on
-Intel Macs or Linux, and [image generation](images.md) needs an M3 chip or
-newer. Install it with Homebrew:
+Intel Macs or Linux. [Image generation](images.md) needs an M3 chip or
+newer, and [video generation](video.md) needs an M3 chip or newer and at
+least 32 GB of memory. Install gmlx with Homebrew:
 
 ```sh
 brew install asher/gmlx/gmlx
@@ -25,19 +26,23 @@ shows. Next, follow the [Quickstart](quickstart.md).
 
 ## uv
 
-To install without Homebrew, use [uv](https://docs.astral.sh/uv/). This
-installs every optional feature, and [Optional features](#optional-features)
-shows how to choose them:
+To install with [uv](https://docs.astral.sh/uv/) instead of the Homebrew
+formula, install uv with its standalone installer (or `brew install uv`)
+and then install gmlx:
 
 ```sh
-brew install uv
+curl -LsSf https://astral.sh/uv/install.sh | sh
 uv tool install "gmlx[all]"
-brew install ffmpeg
 ```
+
+`gmlx[all]` installs every optional feature except `video` (OpenCV).
+[Optional features](#optional-features) shows how to choose individual
+extras.
 
 uv puts the `gmlx` command on your PATH and downloads a Python when your
 system has none. Voice, speech-to-text on the server, speech output in a
-format other than WAV or PCM, and video generation need ffmpeg. Video input
+format other than WAV or PCM, and video generation also need ffmpeg
+(`brew install ffmpeg` or a static macOS build on your PATH). Video input
 needs ffmpeg or the `video` extra.
 
 ## pip
@@ -113,11 +118,11 @@ For bash, add `eval "$(gmlx completion bash)"` to `~/.bashrc`. For fish, add
 |---------|-----------------|
 | Homebrew | `brew upgrade gmlx` |
 | uv | `uv tool upgrade gmlx` |
-| pip | `pip install -U gmlx pillow opencv-python` in its environment |
+| pip | `pip install -U gmlx pillow` in its environment (add `opencv-python` if you installed `gmlx[video]`) |
 
-The pip command also names pillow and opencv-python, the image and video
-decoders that the server runs on files clients send, because
-`pip install -U gmlx` keeps their installed versions.
+The pip command also names pillow (and opencv-python when the `video` extra
+is installed), the image and video decoders that the server runs on files
+clients send, because `pip install -U gmlx` keeps their installed versions.
 
 Before you upgrade, read the Changed, Removed and Security sections of each
 newer release in the

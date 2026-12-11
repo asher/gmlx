@@ -1,19 +1,23 @@
 # Quickstart
 
 With gmlx [installed](installation.md), create a configuration file and
-download a model:
+pick a model that fits your Mac:
 
 ```sh
 gmlx init --models-dir ~/models
-gmlx pull qwen3.8-27b
+gmlx pull
 ```
 
 `gmlx init` writes a [configuration file](config.md) that lists your models
 and the folders that hold them. Run it with no flags for a wizard that scans
-the folders where you already keep models. `gmlx pull` downloads Qwen3.8-27B
-at the quality tier that suits this Mac, with image input and faster
-replies, a 23 GB download on a 64 GB Mac. It registers the model under the
-name `qwen3.8-27b`, which every command accepts in place of a path.
+the folders where you already keep models. `gmlx pull` with no name opens an
+interactive picker of recommended models that fit this Mac's memory, or pass
+a model name directly (for example `gmlx pull gemma-4-12b` on a 16 GB Mac,
+or `gmlx pull qwen3.8-27b` on a 32 GB or larger Mac). See
+[Choosing a model](#choosing-a-model) for each memory tier. `pull`
+registers the model under its short alias (such as `qwen3.8-27b`) beside
+its file-derived id (such as `qwen3.8-27b-ud-q6`), and every command accepts
+either name in place of a file path.
 
 - [Running a model](#running-a-model)
 - [Serving models](#serving-models)
@@ -32,8 +36,9 @@ gmlx chat qwen3.8-27b
 ```
 
 In the chat, type `/help` for the commands, press Esc to stop a reply, and
-type `/exit` to quit. Both commands also take the path of a GGUF file, with
-no configuration file. [Chat](chat.md) describes the rest.
+type `/exit` to quit. Both commands also take the path of a
+[GGUF](glossary.md#gguf) file, with no configuration file.
+[Chat](chat.md) describes the rest.
 
 Both start from the sampling values that the model's publisher recommends.
 An intent after the id picks the values for one kind of task:
@@ -121,8 +126,8 @@ The first recommendation at each memory size:
 and what it is good for, and the [pull reference](cli.md#gmlx-pull) lists
 them all.
 
-A model needs memory for about its file size, plus its KV cache, which
-grows with the conversation. [Memory and the KV cache](memory.md) shows how
+A model needs memory for about its file size, plus its
+[KV cache](glossary.md#kv-cache), which grows with the conversation. [Memory and the KV cache](memory.md) shows how
 to estimate and shrink it. A mixture-of-experts model larger than memory
 can still run from the SSD, as [Models larger than memory](streaming.md)
 describes.

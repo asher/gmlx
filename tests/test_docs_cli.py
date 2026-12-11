@@ -14,6 +14,7 @@ import pytest
 
 _DOC = Path(__file__).resolve().parent.parent / "docs" / "cli.md"
 _DISTILL_DOC = _DOC.parent / "distill-reference.md"
+_MEDIA_DOC = _DOC.parent / "media-cli.md"
 
 # Gaps the doc has today. Phase 3 of the docs overhaul empties both sets; a
 # flag or heading listed here that the doc later covers fails below so the
@@ -184,6 +185,8 @@ def test_verb_flags_documented(verb, capture):
     flags = {f for f in flags if not _UNDOCUMENTED.match(f)}
     if verb == "distill":
         section = _DISTILL_DOC.read_text()
+    elif verb in ("image", "video"):
+        section = _MEDIA_DOC.read_text()
     else:
         section = _section_for(verb, _sections())
     assert section, f"no section found for {verb}"

@@ -211,8 +211,13 @@ def check_file(path: Path, anchor_cache: dict) -> list:
 
 
 def _has_moved(page: Path) -> bool:
-    """A moved page is a title and a first paragraph that says so."""
-    paras = page.read_text().split("\n\n")
+    """A moved page is a title and a first paragraph that says so, with
+    optional YAML frontmatter at the top."""
+    text = page.read_text()
+    if text.startswith("---\n"):
+        _, _, rest = text.partition("\n---\n")
+        text = rest.lstrip("\n")
+    paras = text.split("\n\n")
     return len(paras) > 1 and paras[1].startswith("This page has moved")
 
 

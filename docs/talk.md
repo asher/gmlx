@@ -31,7 +31,15 @@ does the work while the microphone and speakers stay on your Mac.
    speech packages. A Homebrew install already has it, and
    [Optional features](installation.md#optional-features) shows how to add
    it to a uv or pip install.
-2. Turn on the server's [speech services](services.md):
+2. Configure the server's [speech services](services.md) and voice settings
+   in one of two ways:
+
+   - Run `gmlx init` to walk through setting up `stt`, `tts`, the voice,
+     the wake phrase, the listening mode and the menu bar app's hotkey.
+     The wizard writes `gmlx.yaml` and offers to install a missing `talk`
+     extra.
+   - Or, if you already have a `gmlx.yaml` you want to keep, add the
+     speech services to it directly:
 
     ```yaml
     server:
@@ -39,10 +47,7 @@ does the work while the microphone and speakers stay on your Mac.
       tts: kokoro
     ```
 
-3. Run `gmlx init` to choose the voice, the wake phrase, the listening mode
-   and the menu bar app's hotkey. The wizard asks when it sets up both
-   speech services, and offers to install a missing `talk` extra.
-4. Run `gmlx restart` so that the server starts the services, and then run
+3. Run `gmlx restart` so that the server starts the services, and then run
    `gmlx talk`.
 
 A served model that hears audio, such as
@@ -71,10 +76,11 @@ gmlx pull lfm3-omni-2b
 gmlx talk lfm3-omni-2b
 ```
 
-The server needs no `stt` and no `tts` service, and no speech extras. The
-model transcribes what you say, hears the recording itself, and speaks its
-reply as it writes it. talk picks this mode when the model's entry in
-`/v1/models` lists both `audio` and `speech`.
+The server needs no `stt` and no `tts` service (the client still needs the
+`talk` extra for microphone capture and wake-phrase detection, which
+Homebrew includes). The model transcribes what you say, hears the recording
+itself, and speaks its reply as it writes it. talk picks this mode when the
+model's entry in `/v1/models` lists both `audio` and `speech`.
 
 A session differs from the two-service pipeline in these ways:
 
@@ -180,8 +186,9 @@ interrupt from the keyboard.
 
 With `talk.brain: assistant`, the [assistant](assistant.md) answers
 instead of the plain model. It can call tools from MCP servers during a
-turn, and it can remember facts across sessions. This example adds two
-MCP servers that need no API keys, and turns on memory:
+turn, and it can remember facts across sessions when `server.embeddings` is
+configured (memory is enabled by default once embeddings are set). This
+example adds two MCP servers that need no API keys and enables memory:
 
 ```yaml
 server:
@@ -197,14 +204,16 @@ talk:
 assistant:
   mcp:
     - name: files
-      command: [npx, -y, "@modelcontextprotocol/server-filesystem", "/Users/me/notes"]
+      command: [npx, -y, "@modelcontextprotocol/server-filesystem", "/Users/you/notes"]
     - name: web
       command: [uvx, mcp-server-fetch]
   memory:
     enabled: true
 ```
 
-The filesystem server needs Node, and the fetch server needs uv.
+Use an absolute path in `command` (gmlx does not expand `~` in MCP server
+commands or `env` values). The filesystem server needs Node, and the fetch
+server needs uv.
 [Assistant](assistant.md) covers choosing a model, the tools and the
 memory store.
 [Decisions as a tool](assistant.md#decisions-as-a-tool) adds a tool that

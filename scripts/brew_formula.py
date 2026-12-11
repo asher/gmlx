@@ -198,7 +198,7 @@ def render(source: dict, resources: list[dict], python: str) -> str:
 class Gmlx < Formula
   include Language::Python::Virtualenv
 
-  desc "Run, serve and fine-tune GGUF models natively on MLX"
+  desc "Run, serve and fine-tune GGUF models natively on Apple Silicon"
   homepage "https://asher.github.io/gmlx/"
   url "{source["url"]}"
   sha256 "{source["sha256"]}"

@@ -40,7 +40,7 @@ different place:
 | `elia` | A terminal chat app | `~/.config/gmlx/elia-xdg`, through `XDG_CONFIG_HOME` |
 | `open-webui` | A chat app in the browser | `OPENAI_API_BASE_URL` and related variables |
 | `dsh` | DeepSeek Harness, an agent app in the browser | `~/.config/gmlx/dsh/gmlx.cordis.yml`, through `--patch` |
-| `comfyui` | ComfyUI, a node editor for image workflows | `GMLX_BASE_URL` and related variables, which the gmlx node pack reads |
+| `comfyui` | ComfyUI, a node editor for image and video workflows | `GMLX_BASE_URL` and related variables, which the gmlx node pack reads |
 
 Where `launch` adds a provider to a tool's own file, it keeps everything
 else in the file. It refuses to change a file it cannot parse, and never
@@ -79,8 +79,12 @@ container, and your own files are not touched.
 
 - [Container mode](launch-container.md) covers the first launch and what
   works in a container.
-- [Custom agents](launch-agents.md) runs a program of your own in a
-  container against the server.
+- [Container access](container-access.md), [Container sessions](container-sessions.md),
+  [Custom container images](container-images.md) and
+  [Container recipes](container-recipes.md) cover shares, shells, custom
+  images and ready-made tool setups.
+- [Custom agents](launch-agents.md) and [Agent examples](agent-examples.md)
+  run a program of your own in a container against the server.
 - [Container security](container-security.md) covers running a tool on
   code you do not trust.
 
@@ -242,8 +246,8 @@ sending feedback conversations to DeepSeek.
 
 ### comfyui
 
-ComfyUI is a node editor for image workflows, and the gmlx node pack runs
-the server's image models in its graphs. `launch` runs ComfyUI from the
+ComfyUI is a node editor for image and video workflows, and the gmlx node
+pack runs the server's image and video models in its graphs. `launch` runs ComfyUI from the
 folder `--comfyui-dir` names, else the folder it used last, else
 `~/ComfyUI`, else the ComfyUI it finds, on that folder's own Python
 environment, and passes it the server's address, API key and image model.

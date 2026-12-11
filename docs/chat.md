@@ -12,9 +12,9 @@ gmlx chat model.gguf --resume          # continue this model's last chat
 Type `/help` in a chat for the commands. Esc or Ctrl-C stops a reply, and
 Ctrl-D quits. The flags are in the [CLI reference](cli.md#gmlx-chat).
 
-The optional `chat` extra adds styled markdown.
+The optional `chat` extra adds styled markdown (Homebrew includes it).
 [Optional features](installation.md#optional-features) shows how to
-install it.
+install it with uv or pip.
 
 - [Where the model runs](#where-the-model-runs)
 - [Commands](#commands)
@@ -42,10 +42,11 @@ server:
 - `--local` always loads the model in the chat process.
 
 With a server model, the server owns the model and its chat template, so
-chat refuses `--adapter`, `--mmproj`, `--no-mmproj` and the chat template flags. The
-model's served [profile](config.md#profiles) sets the sampling. `/image`,
-`/audio`, `/thinking-budget` and Ctrl-T need a model loaded in the chat
-process.
+chat refuses `--adapter`, `--mmproj`, `--no-mmproj` and the chat template
+flags. The model's served [profile](config.md#profiles) sets the sampling.
+`/image`, `/audio`, `/speak`, `/adapter`, `/thinking-budget` and Ctrl-T
+need a model loaded in the chat process (pass `--local` for a configured
+model).
 
 ## Commands
 
@@ -76,8 +77,7 @@ process.
 | `/memory` | Shows or edits the [assistant's memory](assistant.md#memory), with `--assistant` |
 
 The up arrow recalls earlier prompts, saved across sessions in
-`~/.cache/gmlx/chat_history.ptk`. The first chat after an upgrade copies
-the old `chat_history` file over. `--no-history` keeps a chat out of it.
+`~/.cache/gmlx/chat_history.ptk`. `--no-history` keeps a chat out of it.
 Alt-Enter inserts a newline, and a multi-line paste keeps its line breaks.
 
 Tab completes command names. After a command, it completes the argument:
@@ -151,10 +151,11 @@ outputs, and Enter on an empty prompt sends them alone. Very long output is
 cut in the middle. The command gets no input, so an interactive program
 cannot hang the chat.
 
-With `--mmproj`, `/image` and `/audio` attach media the same way, and so
-does dragging a file from Finder into the terminal. A later question can
-refer to an earlier image. [Vision and audio](vlm.md) lists the models and
-file types.
+With a local multimodal model (via `--mmproj` or a configured `mmproj`
+loaded with `--local`), `/image` and `/audio` attach media the same way,
+and so does dragging a file from Finder into the terminal. A later question
+can refer to an earlier image. [Vision and audio](vlm.md) lists the models
+and file types.
 
 ## Reasoning and rendering
 

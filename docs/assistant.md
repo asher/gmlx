@@ -16,9 +16,10 @@ gmlx chat --assistant
 ```
 
 This gives the model web search with no API key. Tools need the `assistant`
-extra, which [Optional features](installation.md#optional-features) shows
-how to install. Memory needs an embeddings service, as [Memory](#memory)
-describes.
+extra (Homebrew includes it), and
+[Optional features](installation.md#optional-features) shows how to
+install it with uv or pip. Memory needs an embeddings service, as
+[Memory](#memory) describes.
 
 The same `assistant` block works in three places:
 
@@ -205,10 +206,18 @@ asks the model for up to three lasting facts from the exchange, such as
 turn, it finds the stored facts closest to your message and adds them to
 that request only.
 
-Memory needs [`server.embeddings`](config.md#serverembeddings). When the
-server also runs a [reranker](services.md#reranking), it picks the best
-facts when many match. Without embeddings, the assistant prints a
-`memory disabled` warning and runs without memory.
+Memory is enabled by default once [`server.embeddings`](config.md#serverembeddings)
+is configured:
+
+```yaml
+server:
+  embeddings: qwen3-embed-0.6b
+```
+
+When the server also runs a [reranker](services.md#reranking), it picks the
+best facts when many match. Set `assistant.memory.enabled: false` to keep
+embeddings on without storing assistant memory. Without embeddings, the
+assistant prints a `memory disabled` warning and runs without memory.
 
 `gmlx talk` and `gmlx chat --assistant` share one store, so a fact you say
 by voice is known in text chat too. Manage it from either client:
