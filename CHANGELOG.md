@@ -28,8 +28,13 @@ adhere to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
   together through left-padded batched QSA caches and admit into partial free
   decode slots without waiting for a full prefill batch width to open.
 - Qwen4-35B-A3B prefills faster on Apple Silicon with `logits_to_keep`, NAX
-  hyper-connection epilogues, bool-masked sparse QSA attention at moderate
-  contexts, and fused planar INT8 segmented and shared-expert GLU projections.
+  hyper-connection epilogues, block-mask-skipping sparse QSA attention, causal
+  indexer prefix slicing, GDN Stage-3 fused output gating, and fused planar
+  INT8 segmented and shared-expert GLU projections.
+- Concurrent batched Qwen4-35B-A3B decode uses fixed-slot ping-pong
+  `ArraysCache` pools, GQA-shared dense attention, and GIL-released bound
+  decode chains at wide batches (`B >= 12`), improving continuous-churn
+  throughput and lowering cache memory overhead.
 - Qwen4-35B-A3B and flat bfloat16 GGUF models fuse hyper-connection combines on
   both float32 and half-float streams, `in_proj_qkv` and `in_proj_z` row views,
   contiguous GDN conv weights, and single-threadgroup GDN decode.

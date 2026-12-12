@@ -946,6 +946,25 @@ def _is_batch_cache_entry(entry) -> bool:
     )
 
 
+# gmlx: helper for no-copy batch cache evaluation.
+def _collect_no_copy_eval(entry, out: list) -> bool:
+    """Collect arrays to batch-evaluate for cache types whose extend/filter do
+    not create temporary whole-layer copies (pooled ArraysCache and row-list
+    BatchQSAKVCache). Returns True if handled."""
+    if getattr(entry, "is_pooled", False):
+        out.extend(entry.pool_eval_arrays())
+        return True
+    if getattr(entry, "holds_row_caches", False):
+        for r in entry.rows:
+            for v in (getattr(r, "__dict__", None) or {}).values():
+                if isinstance(v, mx.array):
+                    out.append(v)
+                elif isinstance(v, (tuple, list)):
+                    out.extend(a for a in v if isinstance(a, mx.array))
+        return True
+    return False
+
+
 def _extend_cache(cache_a, cache_b):
     """Extend cache_a with cache_b along the batch dimension."""
     if not cache_a:
@@ -953,6 +972,9 @@ def _extend_cache(cache_a, cache_b):
     if not cache_b:
         return cache_a
     extended = []
+    # gmlx: pooled ArraysCache and row-list BatchQSAKVCache do not allocate
+    # temporary whole-layer copies, so evaluate all of them in one batch.
+    pooled_eval = []
     for ca, cb in zip(cache_a, cache_b):
         if not _is_batch_cache_entry(ca) and hasattr(ca.__class__, "merge"):
             ca = ca.__class__.merge([ca])
@@ -962,10 +984,13 @@ def _extend_cache(cache_a, cache_b):
             if not callable(getattr(entry, "extend", None)):
                 raise ValueError(f"{type(entry)} does not yet support batching")
         ca.extend(cb)
-        # gmlx: one layer's joined copy at a time, not every layer's at the
-        # next step.
-        _eval_cache(ca)
+        if not _collect_no_copy_eval(ca, pooled_eval):
+            # gmlx: one layer's joined copy at a time, not every layer's at the
+            # next step.
+            _eval_cache(ca)
         extended.append(ca)
+    if pooled_eval:
+        mx.eval(pooled_eval)
     return extended
 
 
@@ -1314,7 +1339,13 @@ class GenerationBatch:
         return len(self.uids)
 
     def cache_states(self):
-        return [c.state for c in self.prompt_cache if hasattr(c, "state")]
+        # gmlx: pooled ArraysCache returns its backing pools directly so
+        # periodic async_eval does not materialize gathered copies.
+        return [
+            c.pool_eval_arrays() if getattr(c, "is_pooled", False) else c.state
+            for c in self.prompt_cache
+            if hasattr(c, "state")
+        ]
 
     def _ensure_logits_processor_slots(self, *, force: bool = False):
         if not (force or (self.logits_processors and any(self.logits_processors))):
@@ -1414,6 +1445,14 @@ class GenerationBatch:
             self._kq_owed_lazy_quiet = None
             out = self._emit(inputs, self._current_lps, prev_top_idx, prev_top_lp)
             self._kq_owed = None
+            # gmlx: settle completed bound-decode buffers before final emit.
+            _vb_mod = sys.modules.get("gmlx.models.qwen4_exp.verify_bound")
+            if _vb_mod is not None:
+                try:
+                    _vb_mod.check()
+                except BaseException as e:
+                    _mark_broken(e, self.uids)
+                    raise
             return out
 
         fwd_kwargs = {}
@@ -1462,6 +1501,14 @@ class GenerationBatch:
             mx.async_eval(self._next_tokens)
             out = self._emit(inputs, None, None, None)
             self._kq_owed = None
+            # gmlx: non-blockingly reap completed bound-decode buffers and surface Metal errors.
+            _vb_mod = sys.modules.get("gmlx.models.qwen4_exp.verify_bound")
+            if _vb_mod is not None:
+                try:
+                    _vb_mod.poll()
+                except BaseException as e:
+                    _mark_broken(e, self.uids)
+                    raise
             return out
 
         self._next_tokens = sampled
@@ -1498,6 +1545,14 @@ class GenerationBatch:
         out = self._emit(inputs, self._current_lps, prev_top_idx, prev_top_lp)
         self._kq_owed = None
         self._kq_owed_lazy_quiet = None
+        # gmlx: non-blockingly reap completed bound-decode buffers and surface Metal errors.
+        _vb_mod = sys.modules.get("gmlx.models.qwen4_exp.verify_bound")
+        if _vb_mod is not None:
+            try:
+                _vb_mod.poll()
+            except BaseException as e:
+                _mark_broken(e, self.uids)
+                raise
         if lazy_proc_quiet is not None:
             # gmlx: mirror the emitted tokens into token_context after the
             # overlapped GPU sync so later non-lazy rows see exact history.
@@ -1642,6 +1697,10 @@ class GenerationBatch:
             getattr(self, "_kq_owed", None),
         ]
         for c in self.prompt_cache:
+            # gmlx: avoid gather copies on pooled ArraysCache during extend/filter.
+            if getattr(c, "is_pooled", False):
+                stack.append(c.pool_eval_arrays())
+                continue
             try:
                 stack.append(c.state)
             except (AttributeError, TypeError):
@@ -1809,6 +1868,10 @@ class GenerationBatch:
             self.thinking_budget_criteria = []
             self._kq_filter_lazy = False
         else:
+            # gmlx: pooled ArraysCache filters slots in-place without copying
+            # GDN state, so batch-eval any small metadata arrays once after the
+            # loop instead of syncing 30 times per filter.
+            pooled_eval = []
             for c in self.prompt_cache:
                 try:
                     c.filter(keep_arr)
@@ -1820,13 +1883,24 @@ class GenerationBatch:
                     _mark_broken(e, self.uids)
                     failed = None
                     raise
-                # gmlx: one layer's kept rows at a time, not every layer's
-                # at the next step.
                 if failed is None:
-                    try:
-                        _eval_cache(c)
-                    except BaseException as e:
-                        failed = e
+                    if not _collect_no_copy_eval(c, pooled_eval):
+                        # gmlx: one layer's kept rows at a time, not every
+                        # layer's at the next step.
+                        try:
+                            _eval_cache(c)
+                        except BaseException as e:
+                            failed = e
+            if failed is None and pooled_eval:
+                # gmlx: route guarded eval through eval_guard so any failure drains safely.
+                from gmlx.eval_guard import guard as _eval_guard
+
+                try:
+                    _eval_guard.eval(
+                        *pooled_eval, site="batch-filter-pool", owner="owned"
+                    )
+                except BaseException as e:
+                    failed = e
             if self._next_tokens is not None:
                 self._next_tokens = self._next_tokens[keep_arr]
             if self._next_lps is not None:
@@ -2126,7 +2200,13 @@ class SpeculativeGenerationBatch:
         self._refresh_uids()
 
     def cache_states(self):
-        return [c.state for c in self.prompt_cache if hasattr(c, "state")]
+        # gmlx: pooled ArraysCache returns its backing pools directly so
+        # periodic async_eval does not materialize gathered copies.
+        return [
+            c.pool_eval_arrays() if getattr(c, "is_pooled", False) else c.state
+            for c in self.prompt_cache
+            if hasattr(c, "state")
+        ]
 
     def _finish_reason(self, row: int, token: int) -> Optional[str]:
         if self.stop_criteria(token):
@@ -3869,8 +3949,14 @@ class BatchGenerator:
                 if callable(cache_states):
                     mx.async_eval(cache_states())
                 else:
+                    # gmlx: avoid gather copies on pooled ArraysCache.
                     mx.async_eval(
-                        [c.state for c in self._generation_batch.prompt_cache]
+                        [
+                            c.pool_eval_arrays()
+                            if getattr(c, "is_pooled", False)
+                            else c.state
+                            for c in self._generation_batch.prompt_cache
+                        ]
                     )
                 # gmlx: book what the process held before the clear.
                 _note_own_before_clear()

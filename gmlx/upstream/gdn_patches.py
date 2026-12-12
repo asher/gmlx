@@ -17,7 +17,7 @@ import os
 import sys
 import threading
 from functools import lru_cache
-from typing import Callable, NamedTuple, cast
+from typing import Any, Callable, NamedTuple, cast
 
 import gmlx.load.loadlog as loadlog
 from gmlx.envflags import env_bool, env_int
@@ -719,7 +719,14 @@ def _gdn_decode_sg(B: int, Hv: int, Dv: int) -> int:
     from gmlx.load.dtypes import gpu_arch_gen
 
     gen = gpu_arch_gen()
-    want = 8 if (0 < gen < 15) else (16 if B * Hv <= 16 and Dv % 32 == 0 else 8)
+    if 0 < gen < 15:
+        want = 8
+    elif B * Hv <= 16 and Dv % 32 == 0:
+        want = 16
+    elif B * Hv >= 384 and Dv % 4 == 0:
+        want = 4
+    else:
+        want = 8
     while want > 1 and Dv % want != 0:
         want //= 2
     return want
@@ -906,6 +913,129 @@ def _gdn_fused_decode_body(self, inputs, cache, *, vlm_cache_advance=False,
             b = self.in_proj_b(inputs)
             a = self.in_proj_a(inputs)
 
+    cw = getattr(self, "_gdn_decode_conv_weight", None)
+    if cw is None or cw[0] != id(self.conv1d.weight):
+        w = mx.contiguous(self.conv1d.weight[:, :, 0].T.astype(mx.float32))
+        mx.eval(w)
+        cw = (id(self.conv1d.weight), w)
+        self._gdn_decode_conv_weight = cw
+    conv_weight = cw[1]
+
+    slotted = (
+        cache.slotted_gdn()
+        if (split and cache is not None and hasattr(cache, "slotted_gdn"))
+        else None
+    )
+    pend = take_gdn_replay(cache) if cache is not None else None
+    if slotted is not None and pend is None:
+        conv_in, conv_alt, state_pool, state_alt, slots_arr = slotted
+        in_dt = qkv.dtype
+        kq_slotted = _kq_gdn_decode_slotted()
+        Hv = self.num_v_heads
+        SGL = _gdn_decode_sg(B, Hv, Dv)
+        nw = self.norm.weight
+        ba_ok = (
+            (ba_fold == 0 and a is not None and b is not None
+             and a.dtype == b.dtype and a.dtype in (in_dt, mx.float32))
+            or (ba_fold == 1 and ba_in is not None and x_ba is not None
+                and ba_in.dtype == in_dt and x_ba.dtype in (in_dt, mx.float32))
+            or (ba_fold == 2 and ba_in is not None and x_ba is not None
+                and ba_in.dtype == mx.uint8 and x_ba.dtype == in_dt
+                and x_ba.shape[-1] % 128 == 0)
+        )
+        z_ok = bool(qkvz_packed) or (
+            z is not None and z.dtype == in_dt and z.size == B * Hv * Dv
+        )
+        pool_ok = (
+            self.conv_kernel_size >= 2
+            and slots_arr.ndim == 1
+            and slots_arr.shape[0] == B
+            and state_pool.ndim == 4
+            and state_pool.shape[0] > 0
+            and state_pool.shape[1:] == (Hv, Dv, self.head_k_dim)
+            and conv_in.ndim == 3
+            and conv_in.shape
+            == (state_pool.shape[0], self.conv_kernel_size - 1, self.conv_dim)
+            and conv_alt.shape == conv_in.shape
+            and state_alt.shape == state_pool.shape
+        )
+        if (
+            kq_slotted is not None
+            and in_dt in (mx.bfloat16, mx.float16)
+            and conv_in.dtype == in_dt
+            and conv_alt.dtype == in_dt
+            and state_pool.dtype in (mx.float32, in_dt)
+            and state_alt.dtype == state_pool.dtype
+            and nw.dtype in (mx.float32, in_dt)
+            and self.head_k_dim <= 128
+            and self.head_k_dim % 32 == 0
+            and Dv <= 128
+            and Dv % SGL == 0
+            and Dv % SG == 0
+            and Hv % self.num_k_heads == 0
+            and SG <= 32
+            and ba_ok
+            and z_ok
+            and pool_ok
+        ):
+            dummy = _no_conv_rows(in_dt)
+            a_log_f32 = (
+                self.A_log
+                if self.A_log.dtype == mx.float32
+                else self.A_log.astype(mx.float32)
+            )
+            dt_bias_f32 = (
+                self.dt_bias
+                if self.dt_bias.dtype == mx.float32
+                else self.dt_bias.astype(mx.float32)
+            )
+            outs = kq_slotted(
+                conv_in,
+                conv_alt,
+                qkv,
+                conv_weight,
+                dummy if a is None else a,
+                dummy if b is None else b,
+                a_log_f32,
+                dt_bias_f32,
+                state_pool,
+                dummy if z is None else z,
+                nw,
+                slots_arr,
+                dummy if ba_in is None else ba_in,
+                dummy if x_ba is None else x_ba,
+                self.num_k_heads,
+                Hv,
+                self.head_k_dim,
+                Dv,
+                self.conv_kernel_size,
+                SGL,
+                SG,
+                tiled=bool(_kv_heads_tiled(self)),
+                gate_sigmoid=bool(getattr(self, "gdn_gate_sigmoid", False)),
+                qkvz_packed=bool(qkvz_packed),
+                ba_fold=ba_fold,
+                norm_eps=float(getattr(self, "eps", 1e-6)),
+                state_out_buf=state_alt,
+            )
+            y, state_out, conv_out = outs[0], outs[1], outs[2]
+            cache.commit_slotted_gdn(conv_out, state_out)
+            cache.advance(S)
+            if vlm_cache_advance:
+                from gmlx.models.qwen35.owned import (
+                    _qwen3_5_advance_left_padding_info,
+                    _qwen3_5_advance_lengths_info,
+                )
+
+                _qwen3_5_advance_left_padding_info(cache, S)
+                _qwen3_5_advance_lengths_info(cache, S)
+            return self.out_proj(y.reshape(B, S, -1))
+        if conv_in.dtype != in_dt and hasattr(cache, "_unpool"):
+            # Short raw prefills (<= 8 tokens) can leave conv_state in float32;
+            # unpool once instead of gathering and scattering the whole state
+            # pool on every decode step.
+            cache._unpool()
+
     conv_state = (
         cache[0]
         if (cache is not None and cache[0] is not None)
@@ -928,16 +1058,7 @@ def _gdn_fused_decode_body(self, inputs, cache, *, vlm_cache_advance=False,
             else:
                 cache[0] = mx.contiguous(conv_input[:, -n_keep:, :])
 
-    cw = getattr(self, "_gdn_decode_conv_weight", None)
-    if cw is None or cw[0] != id(self.conv1d.weight):
-        w = mx.contiguous(self.conv1d.weight[:, :, 0].T.astype(mx.float32))
-        mx.eval(w)
-        cw = (id(self.conv1d.weight), w)
-        self._gdn_decode_conv_weight = cw
-    conv_weight = cw[1]
-
     state = cache[1]
-    pend = take_gdn_replay(cache) if cache is not None else None
     replay = []
     if pend is not None:
         state, records, steps = pend
@@ -1027,13 +1148,45 @@ def _gdn_fused_decode_body(self, inputs, cache, *, vlm_cache_advance=False,
     return self.out_proj(y.reshape(B, S, -1))
 
 
+_KQ_GDN_SLOTTED_UNSET = object()
+_kq_gdn_slotted_cached: Any = _KQ_GDN_SLOTTED_UNSET
+
+
+def _kq_gdn_decode_slotted() -> Callable[..., Any] | None:
+    global _kq_gdn_slotted_cached
+    if _kq_gdn_slotted_cached is _KQ_GDN_SLOTTED_UNSET:
+        fn = None
+        try:
+            import mlx_kquant as _kq
+
+            cand = getattr(_kq, "gdn_decode_slotted", None)
+            if cand is not None and "state_out_buf" in (
+                getattr(cand, "__doc__", None) or ""
+            ):
+                fn = cand
+        except ImportError:
+            fn = None
+        _kq_gdn_slotted_cached = fn
+    return _kq_gdn_slotted_cached
+
+
 def _gdn_fused_decode_call(self, inputs, mask=None, cache=None):
     """Patched mlx-lm ``GatedDeltaNet.__call__`` routing the S=1 decode step through
     the fused kernel. Falls back to the stock implementation for prefill (S>1), when
     the fused path is disabled on this instance, when no recurrent state exists yet,
     or when the head dims don't tile evenly onto the kernel grid."""
     B, S, _ = inputs.shape
-    state = cache[1] if cache else None
+    has_state = (
+        cache is not None
+        and (
+            (
+                hasattr(cache, "slotted_gdn")
+                and getattr(cache, "batch_size", None) == B
+                and cache.slotted_gdn() is not None
+            )
+            or cache[1] is not None
+        )
+    )
     Dv = self.head_v_dim
     SG = gdn_sg(B)
     # A mask that excludes nothing must not cost the fused kernel: BatchGenerator
@@ -1046,7 +1199,7 @@ def _gdn_fused_decode_call(self, inputs, mask=None, cache=None):
         or (mask is not None
             and not (isinstance(mask, mx.array)
                      and _mask_excludes_nothing(mask, cache)))
-        or state is None
+        or not has_state
         or _gdn_fused_decode_kernel is None
         or Dv % SG != 0
         or self.head_k_dim % 32 != 0
