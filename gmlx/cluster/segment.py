@@ -30,6 +30,9 @@ def block_of(name: str) -> int | None:
 
 
 def _matches(name: str, patterns) -> bool:
+    # A planar INT8 weight's scales (``X.qscale``) go where ``X.weight`` goes.
+    if name.endswith(".qscale"):
+        name = name[: -len(".qscale")] + ".weight"
     return any(fnmatch.fnmatchcase(name, p) for p in patterns)
 
 

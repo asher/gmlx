@@ -43,6 +43,17 @@ def test_a_segment_holds_its_blocks_and_the_coordinator_the_head():
     assert extra.holds("blk.0.attn_k.weight") and not extra.holds("blk.0.attn_v.weight")
 
 
+def test_planar_int8_scales_go_where_their_weights_go():
+    head, tail = Segment(0, 2, 4), Segment(2, 4, 4)
+    names = ["token_embd.weight", "token_embd.qscale", "output.weight", "output.qscale",
+             "blk.1.ffn_up.qscale", "blk.2.ffn_up.qscale"]
+    assert head.skip(names) == ["blk.2.ffn_up.qscale"]
+    assert tail.skip(names) == ["blk.1.ffn_up.qscale", "output.qscale", "output.weight",
+                                "token_embd.qscale", "token_embd.weight"]
+    extra = Segment(2, 4, 4, extra_tensors=("blk.0.attn_k.weight",))
+    assert extra.holds("blk.0.attn_k.qscale") and not extra.holds("blk.0.attn_v.qscale")
+
+
 def test_split_takes_only_legal_rising_cuts():
     spec = ClusterSpec(n_layers=6, cuts=(2, 4))
     segs = split(spec, [2, 4])
