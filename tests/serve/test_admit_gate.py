@@ -1073,3 +1073,64 @@ def test_a_join_still_held_in_yellow_keeps_its_projection_stamp(
     wrapped(g)
     assert g.admitted == [1]
     assert g._kq_admit_last_projection[1] == 7 * block
+
+
+def test_partial_free_slots_admit_without_starving():
+    """When 0 < free < prefill_batch_size (e.g. 9/16 active with pbs=8),
+    ar.BatchGenerator, admit_gate and governor admit up to free slots instead
+    of starving pending requests until prefill_batch_size slots open."""
+    from types import SimpleNamespace
+
+    from gmlx._vendor.mlx_vlm.generate import ar
+    from gmlx.serve import admit_gate, governor
+
+    class _GenBatch:
+        def __init__(self, n: int):
+            self.uids = list(range(n))
+
+        def __len__(self) -> int:
+            return len(self.uids)
+
+    gen = SimpleNamespace(
+        completion_batch_size=16,
+        prefill_batch_size=8,
+        _prompt_batch=None,
+        _generation_batch=_GenBatch(9),
+        _unprocessed_sequences=[
+            (100 + i, [1, 2, 3], 4, {}, None, None) for i in range(10)
+        ],
+    )
+    assert admit_gate._candidate_uids(gen) == [100 + i for i in range(7)]
+    assert governor._prompt_may_step(gen) is True
+
+    # Exercise ar.BatchGenerator._prefill_arm directly with a minimal fake
+    # (would skip admission before the # gmlx: fix).
+    seen = []
+
+    class _MinGen(ar.BatchGenerator):
+        def __init__(self):
+            self.completion_batch_size = 16
+            self.prefill_batch_size = 8
+            self.prefill_step_size = 2048
+            self._prompt_batch = None
+            self._generation_batch = _GenBatch(9)
+            self._unprocessed_sequences = [
+                (200 + i, [1, 2, 3], 4, {}, None, None) for i in range(10)
+            ]
+            self.apc_manager = None
+            self.compute_logprobs = False
+            self.top_logprobs_k = 0
+            self.sampler = None
+            self.tokenizer = SimpleNamespace(stopping_criteria=[])
+            self._prompt_tokens_counter = 0
+            self._prompt_time_counter = 0.0
+            self._wire_stack = None
+
+        def _build_mixed_prompt_batch(self, seqs):
+            seen.extend(s[0] for s in seqs)
+            raise RuntimeError("stop-after-admit")
+
+    mg = _MinGen()
+    with pytest.raises(RuntimeError, match="stop-after-admit"):
+        mg._prefill_arm([], [])
+    assert seen == [200 + i for i in range(7)]

@@ -17,6 +17,7 @@ import mlx_kquant as kq
 from . import loadlog
 from .gguf_meta import read_int
 from .native_fp import _strip_weight
+from .planar_int8 import PLANAR_INT8_CODEC
 from .preflight import find_split_shards
 from .remap import RemapDecision, is_weight_scale, parse_gguf_name
 from .transforms import qk_permute_wire, retarget, split_fused_gate_up_kquant
@@ -99,6 +100,10 @@ def load_gguf_wire_bytes(
         loadlog.verbose_print(
             f"[gguf] loaded {len(shards)} shards, {len(arrays)} total tensors"
         )
+    for tname, tarr in arrays.items():
+        if (tname.endswith(".weight") and tarr.dtype == mx.int8
+                and (_strip_weight(tname) + ".qscale") in arrays):
+            kquant_meta[tname] = PLANAR_INT8_CODEC
     if expect_quant and not kquant_meta:
         loadlog.warn(
             "WARNING: no quantized tensors found - is this actually a K-quant GGUF?"
@@ -260,6 +265,22 @@ def _deferred_table_names(shards: list[str], arch: str | None) -> list[str]:
     return sorted(load_table_sources(shards, arch))
 
 
+def _split_qscale_gate_up(qs: mx.array) -> tuple[mx.array, mx.array]:
+    """Split a fused [..., 2*inter] or [..., 2*inter, G] qscale into gate/up."""
+    if qs.ndim == 2:
+        half = qs.shape[-1] // 2
+        return mx.contiguous(qs[:, :half]), mx.contiguous(qs[:, half:])
+    half = qs.shape[-2] // 2
+    return mx.contiguous(qs[..., :half, :]), mx.contiguous(qs[..., half:, :])
+
+
+def _qk_permute_qscale(qs: mx.array, n_heads: int) -> mx.array:
+    """Apply the same head-row permutation as qk_permute_wire to a qscale."""
+    if qs.ndim == 1:
+        return qk_permute_wire(qs[:, None], n_heads).squeeze(-1)
+    return qk_permute_wire(qs, n_heads)
+
+
 # Tensor-name remap + layout transforms
 
 
@@ -335,10 +356,10 @@ def remap_arrays(
         "gemma_norm_minus_one": 0,
     }
 
-    # We process weight tensors; .scales sibling placeholders produced by the
-    # wire-byte loader get re-emitted alongside their weight under the HF name.
+    # We process weight tensors; .scales / .qscale sibling tensors get
+    # re-emitted alongside their weight under the HF name.
     for name, arr in arrays.items():
-        if name.endswith(".scales") or name.endswith(".biases"):
+        if name.endswith((".scales", ".biases", ".qscale")):
             continue
         codec = kquant_meta.get(name)
 
@@ -363,7 +384,12 @@ def remap_arrays(
 
         if transform == "passthrough":
             hf_weights[hf_name] = arr
-            if codec is not None:
+            if codec == PLANAR_INT8_CODEC:
+                hf_weights[_strip_weight(hf_name) + ".qscale"] = arrays[
+                    _strip_weight(name) + ".qscale"
+                ]
+                hf_kquant_meta[hf_name] = codec
+            elif codec is not None:
                 hf_weights[_strip_weight(hf_name) + ".scales"] = arrays[
                     _strip_weight(name) + ".scales"
                 ]
@@ -378,7 +404,15 @@ def remap_arrays(
             gate, up = split_fused_gate_up_kquant(arr)
             hf_weights[gate_name] = gate
             hf_weights[up_name] = up
-            if codec is not None:
+            if codec == PLANAR_INT8_CODEC:
+                gs, us = _split_qscale_gate_up(
+                    arrays[_strip_weight(name) + ".qscale"]
+                )
+                hf_weights[_strip_weight(gate_name) + ".qscale"] = gs
+                hf_weights[_strip_weight(up_name) + ".qscale"] = us
+                hf_kquant_meta[gate_name] = codec
+                hf_kquant_meta[up_name] = codec
+            elif codec is not None:
                 # Both halves get a vestigial scales entry under their own name.
                 hf_weights[_strip_weight(gate_name) + ".scales"] = mx.zeros(
                     (1,), dtype=mx.uint8
@@ -423,7 +457,15 @@ def remap_arrays(
                 stats["qk_permute_applied"] += 1
                 if owned_names is not None:
                     owned_names.add(hf_name)
-            if codec is not None:
+            if codec == PLANAR_INT8_CODEC:
+                qs = arrays[_strip_weight(name) + ".qscale"]
+                if n_heads_for is not None:
+                    qs = _qk_permute_qscale(qs, n_heads_for)
+                    if owned_names is not None:
+                        owned_names.add(_strip_weight(hf_name) + ".qscale")
+                hf_weights[_strip_weight(hf_name) + ".qscale"] = qs
+                hf_kquant_meta[hf_name] = codec
+            elif codec is not None:
                 hf_weights[_strip_weight(hf_name) + ".scales"] = arrays[
                     _strip_weight(name) + ".scales"
                 ]
@@ -592,7 +634,12 @@ def remap_mtp_arrays(
     def _emit(hf_name: str, transform: str, arr, codec, src_name: str) -> None:
         if transform == "passthrough":
             hf_weights[hf_name] = arr
-            if codec is not None:
+            if codec == PLANAR_INT8_CODEC:
+                hf_weights[_strip_weight(hf_name) + ".qscale"] = arrays[
+                    _strip_weight(src_name) + ".qscale"
+                ]
+                hf_kquant_meta[hf_name] = codec
+            elif codec is not None:
                 hf_weights[_strip_weight(hf_name) + ".scales"] = arrays[
                     _strip_weight(src_name) + ".scales"
                 ]
@@ -606,7 +653,15 @@ def remap_mtp_arrays(
             gate, up = split_fused_gate_up_kquant(arr)
             hf_weights[gate_name] = gate
             hf_weights[up_name] = up
-            if codec is not None:
+            if codec == PLANAR_INT8_CODEC:
+                gs, us = _split_qscale_gate_up(
+                    arrays[_strip_weight(src_name) + ".qscale"]
+                )
+                hf_weights[_strip_weight(gate_name) + ".qscale"] = gs
+                hf_weights[_strip_weight(up_name) + ".qscale"] = us
+                hf_kquant_meta[gate_name] = codec
+                hf_kquant_meta[up_name] = codec
+            elif codec is not None:
                 hf_weights[_strip_weight(gate_name) + ".scales"] = mx.zeros(
                     (1,), dtype=mx.uint8
                 )
@@ -637,7 +692,13 @@ def remap_mtp_arrays(
             else:
                 hf_weights[hf_name] = qk_permute_wire(arr, nh)
                 stats["qk_permute_applied"] += 1
-            if codec is not None:
+            if codec == PLANAR_INT8_CODEC:
+                qs = arrays[_strip_weight(src_name) + ".qscale"]
+                if nh is not None:
+                    qs = _qk_permute_qscale(qs, nh)
+                hf_weights[_strip_weight(hf_name) + ".qscale"] = qs
+                hf_kquant_meta[hf_name] = codec
+            elif codec is not None:
                 hf_weights[_strip_weight(hf_name) + ".scales"] = arrays[
                     _strip_weight(src_name) + ".scales"
                 ]
@@ -654,7 +715,7 @@ def remap_mtp_arrays(
 
     mtp_blocks = {first_mtp_block + i: i for i in range(num_mtp_layers)}
     for name, arr in arrays.items():
-        if name.endswith(".scales") or name.endswith(".biases"):
+        if name.endswith((".scales", ".biases", ".qscale")):
             continue
         m = re.match(r"^blk\.(\d+)\.(.+)$", name)
         if not m:
@@ -716,7 +777,7 @@ def remap_gemma4_assistant_arrays(arrays: dict, kquant_meta: dict):
     hf_kquant_meta: dict[str, str] = {}
     stats = {"mapped": 0, "skipped": 0}
     for name, arr in arrays.items():
-        if name.endswith(".scales") or name.endswith(".biases"):
+        if name.endswith((".scales", ".biases", ".qscale")):
             continue
         base = name[: -len(".weight")] if name.endswith(".weight") else name
         if base.endswith("pre_proj") or base.endswith("pre_projection"):
@@ -747,7 +808,12 @@ def remap_gemma4_assistant_arrays(arrays: dict, kquant_meta: dict):
             hf = dec.hf_name
         codec = kquant_meta.get(name)
         hf_weights[hf] = arr
-        if codec is not None:
+        if codec == PLANAR_INT8_CODEC:
+            hf_weights[_strip_weight(hf) + ".qscale"] = arrays[
+                _strip_weight(name) + ".qscale"
+            ]
+            hf_kquant_meta[hf] = codec
+        elif codec is not None:
             hf_weights[_strip_weight(hf) + ".scales"] = arrays[
                 _strip_weight(name) + ".scales"
             ]

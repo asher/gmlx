@@ -1463,7 +1463,7 @@ def _install_and_load(
         new_meta: dict[str, str] = {}
         unmatched_meta = set(hf_kquant_meta)
         for new_k in hf_weights:
-            if new_k.endswith(".scales") or new_k.endswith(".biases"):
+            if new_k.endswith((".scales", ".biases", ".qscale")):
                 continue
             for old_k in list(unmatched_meta):
                 if new_k == old_k or new_k.endswith("." + old_k):
@@ -1500,7 +1500,8 @@ def _install_and_load(
             + ", ".join(dequant[:3])
             + (f" (+{len(dequant) - 3} more)" if len(dequant) > 3 else ""))
     n_replaced = install_kquant_modules(
-        model, hf_kquant_meta, native_fp_wire=native_fp_wire)
+        model, hf_kquant_meta, native_fp_wire=native_fp_wire,
+        hf_weights=hf_weights)
     log(f"[install] replaced {n_replaced} leaves with kquant modules")
     _install_hadamard(model, hadamard, log)
     install_out_scales(model, hf_weights, hf_kquant_meta)
@@ -1537,6 +1538,8 @@ def _install_and_load(
     act_name = dtype_name(act_dtype)
     n_cast = n_fp32 = 0
     for k in list(loadable):
+        if k.endswith(".qscale"):
+            continue
         v = loadable[k]
         if (fp32_cast and k not in hf_kquant_meta
                 and v.dtype in (mx.float32, mx.float16, mx.bfloat16)
@@ -1982,7 +1985,7 @@ def load_model(
         new_meta: dict[str, str] = {}
         unmatched_meta = set(hf_kquant_meta)
         for new_k in hf_weights:
-            if new_k.endswith(".scales") or new_k.endswith(".biases"):
+            if new_k.endswith((".scales", ".biases", ".qscale")):
                 continue
             for old_k in list(unmatched_meta):
                 if new_k == old_k or new_k.endswith("." + old_k):
@@ -2027,7 +2030,8 @@ def load_model(
              + (f" (+{len(dequant) - 3} more)" if len(dequant) > 3 else ""))
     n_replaced = install_kquant_modules(
         model, hf_kquant_meta, native_fp_wire=native_fp_wire,
-        act_dtype=activation_dtype(config.get("model_type")))
+        act_dtype=activation_dtype(config.get("model_type")),
+        hf_weights=hf_weights)
     _log(f"[install] replaced {n_replaced} leaves with kquant modules")
     _install_hadamard(model, hadamard_targets, _log)
     install_out_scales(model, hf_weights, hf_kquant_meta)
@@ -2114,6 +2118,8 @@ def load_model(
     act_name = activation_dtype_name(config.get("model_type"))
     n_cast = 0
     for k in list(loadable):
+        if k.endswith(".qscale"):
+            continue
         v = loadable[k]
         if (fp32_cast and k not in hf_kquant_meta
                 and v.dtype in (mx.float16, mx.bfloat16)

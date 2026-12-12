@@ -34,7 +34,9 @@ _is_text_model_arch = True
 _COPY_MODELS = "gmlx._vendor.mlx_lm.models."
 # The owned text models that run the same way. The copy's gemma4_text path
 # is an alias of the first, whose classes keep the owned module name.
-_OWNED_MODELS = frozenset({"gmlx.models.gemma4.text"})
+_OWNED_MODELS = frozenset({
+    "gmlx.models.gemma4.text",
+})
 
 
 class _KeptColumns:
@@ -82,9 +84,11 @@ def trunk_owner(module, *, layers: bool = False):
 
 def _keeps_columns(module) -> bool:
     """True when ``module`` runs only per-column steps around its trunk:
-    one of the copy's mlx-lm models or an owned text model."""
+    one of the copy's mlx-lm models, an owned text model, or a model that
+    declares ``supports_logits_to_keep``."""
     name = type(module).__module__
-    return name.startswith(_COPY_MODELS) or name in _OWNED_MODELS
+    return (name.startswith(_COPY_MODELS) or name in _OWNED_MODELS
+            or bool(getattr(module, "supports_logits_to_keep", False)))
 
 
 @functools.lru_cache(maxsize=None)

@@ -55,6 +55,10 @@ def _scales_name(weight_name: str) -> str:
     return weight_name[: -len(".weight")] + ".scales"
 
 
+def _qscale_name(weight_name: str) -> str:
+    return weight_name[: -len(".weight")] + ".qscale"
+
+
 def shared_input_parts(name: str) -> tuple[str, str] | None:
     """The two tensors a merged shared-input tensor ``name`` holds, first
     rows first, or None for any other name."""
@@ -125,7 +129,9 @@ def split_shared_input(arrays: dict, kquant_meta: dict, meta: dict,
         arrays[a_name] = arr[..., :n_first, :]
         arrays[b_name] = arr[..., n_first:, :]
         codec = kquant_meta.pop(name, None)
-        if codec is not None:
+        qscale_key = _qscale_name(name)
+        qscale = arrays.pop(qscale_key, None)
+        if codec is not None and qscale is None:
             arrays.pop(_scales_name(name), None)
             parts = [a_name, b_name]
             if _float_inject(name):
@@ -141,8 +147,39 @@ def split_shared_input(arrays: dict, kquant_meta: dict, meta: dict,
             if _MERGE_RE.match(name).group(2) == "attn_qkv_gate":
                 _JOINED_ROWS[id(arrays[a_name])] = (
                     arr, arrays[a_name], arrays[b_name])
+        elif qscale is not None:
+            # Planar INT8 merged weight + .qscale: split both zero-copy.
+            a_qs_name, b_qs_name = _qscale_name(a_name), _qscale_name(b_name)
+            a_qs = qscale[:n_first]
+            b_qs = qscale[n_first:]
+            arrays[a_qs_name] = a_qs
+            if codec is not None:
+                kquant_meta[a_name] = codec
+            if _float_inject(name):
+                from .planar_int8 import _require_kq_planar_int8
+
+                kq = _require_kq_planar_int8()
+                arrays[b_name] = kq.planar_int8_dequantize(
+                    arrays[b_name], b_qs, dtype=mx.float32)
+            else:
+                arrays[b_qs_name] = b_qs
+                if codec is not None:
+                    kquant_meta[b_name] = codec
+            if _MERGE_RE.match(name).group(2) == "attn_qkv_gate" and arr.ndim == 2:
+                _JOINED_ROWS[id(arrays[a_name])] = (
+                    arr, arrays[a_name], arrays[b_name])
+                _JOINED_ROWS[id(a_qs)] = (qscale, a_qs, b_qs)
+            qs_shape = shapes.pop(qscale_key, None)
+            if qs_shape is not None:
+                qs_shape = list(qs_shape)
+                shapes[a_qs_name] = qs_shape[:-1] + [n_first]
+                if not _float_inject(name):
+                    shapes[b_qs_name] = qs_shape[:-1] + [n_second]
         elif _float_inject(name) and arrays[b_name].dtype != mx.float32:
             arrays[b_name] = arrays[b_name].astype(mx.float32)
+        elif _MERGE_RE.match(name).group(2) == "attn_qkv_gate" and arr.ndim == 2:
+            _JOINED_ROWS[id(arrays[a_name])] = (
+                arr, arrays[a_name], arrays[b_name])
         shape = shapes.pop(name, None)
         if shape is not None:
             shape = list(shape)

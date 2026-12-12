@@ -44,6 +44,14 @@ from mlx_kquant.nn import (
 
 from .native_fp import NATIVE_FP_CODECS, NATIVE_FP_GEOMETRY
 from .out_scale import has_out_scale, wrapped_scale
+from .planar_int8 import (
+    PLANAR_INT8_CODEC,
+    KQuantInt8Embedding,
+    KQuantInt8Linear,
+    KQuantInt8SwitchLinear,
+    _require_kq_planar_int8,
+    install_planar_int8_moe_fusion,
+)
 from . import expert_store
 import gmlx.lora_rows as lora_rows
 from gmlx import mlx_guards
@@ -2873,6 +2881,7 @@ def install_fused_moe_glu(model) -> int:
         + _install_kquant_glu_fusion(model, caps)
         + _install_kq_block_fusion(model, caps)
         + _install_gemma_fusion(model, caps)
+        + install_planar_int8_moe_fusion(model)
     )
 
 
@@ -3886,7 +3895,8 @@ def dequantize_unattachable_leaves(model: nn.Module,
 
     _switch_linear_types, _ = switch_layer_types()
     attachable = [nn.Linear, nn.Embedding, KQuantLinear, KQuantEmbedding,
-                  KQuantSwitchLinear, KQuantMultiLinear, NativeFPSwitchLinear]
+                  KQuantSwitchLinear, KQuantMultiLinear, NativeFPSwitchLinear,
+                  KQuantInt8Linear, KQuantInt8Embedding, KQuantInt8SwitchLinear]
     attachable.extend(_switch_linear_types)
     if MultiLinear is not None:
         attachable.append(MultiLinear)
@@ -3902,24 +3912,33 @@ def dequantize_unattachable_leaves(model: nn.Module,
                 continue
             weight_key = f"{path}.{attr}" if path else attr
             codec = hf_kquant_meta.get(weight_key)
-            if codec is None or codec not in known_codecs:
+            if codec is None or (codec != PLANAR_INT8_CODEC
+                                 and codec not in known_codecs):
                 continue
             if target.size * 4 > max_bytes:
                 raise ValueError(
                     f"quantized wire tensor {weight_key} ({codec}) lands on a "
                     f"raw array leaf too large to dequantize "
                     f"({target.size * 4} bytes f32 > {max_bytes})")
-            # Wire scales for ``X.weight`` live at ``X.scales``; for any
-            # other leaf name at ``<key>.scales`` (loader _strip_weight).
-            scales_key = (f"{path}.scales" if attr == "weight" and path
-                          else f"{weight_key}.scales")
-            scales = hf_weights.get(scales_key)
-            if scales is None:
-                scales = mx.zeros((1,), dtype=mx.uint8)
+            if codec == PLANAR_INT8_CODEC:
+                pi8_kq = _require_kq_planar_int8()
+                qs_key = (f"{path}.qscale" if attr == "weight" and path
+                          else f"{weight_key}.qscale")
+                qs = hf_weights.pop(qs_key)
+                deq = getattr(pi8_kq, "planar_int8_dequantize")(
+                    hf_weights[weight_key], qs, dtype=mx.float32)
             else:
-                del hf_weights[scales_key]
-            deq = kq.dequantize(
-                hf_weights[weight_key], scales, codec, mx.float32)
+                # Wire scales for ``X.weight`` live at ``X.scales``; for any
+                # other leaf name at ``<key>.scales`` (loader _strip_weight).
+                scales_key = (f"{path}.scales" if attr == "weight" and path
+                              else f"{weight_key}.scales")
+                scales = hf_weights.get(scales_key)
+                if scales is None:
+                    scales = mx.zeros((1,), dtype=mx.uint8)
+                else:
+                    del hf_weights[scales_key]
+                deq = kq.dequantize(
+                    hf_weights[weight_key], scales, codec, mx.float32)
             del hf_weights[weight_key]
             hf_weights[weight_key] = deq.reshape(target.shape)
             del hf_kquant_meta[weight_key]
@@ -3933,7 +3952,8 @@ def dequantize_unattachable_leaves(model: nn.Module,
 def install_kquant_modules(model: nn.Module,
                            hf_kquant_meta: dict[str, str],
                            native_fp_wire: bool = False,
-                           act_dtype: mx.Dtype | None = None) -> int:
+                           act_dtype: mx.Dtype | None = None,
+                           hf_weights: dict | None = None) -> int:
     """Swap leaf modules for kquant equivalents.
 
     Walks ``model.leaf_modules()``; replaces each ``Linear`` / ``Embedding`` /
@@ -3963,6 +3983,36 @@ def install_kquant_modules(model: nn.Module,
         weight_key = f"{path}.weight"
         codec = hf_kquant_meta.get(weight_key)
         if codec is None:
+            return module
+        if codec == PLANAR_INT8_CODEC:
+            _require_kq_planar_int8()
+            qs = (hf_weights.get(f"{path}.qscale")
+                  if hf_weights is not None else None)
+            qs_shape = tuple(qs.shape) if isinstance(qs, mx.array) else None
+            qs_dtype = qs.dtype if isinstance(qs, mx.array) else mx.float32
+            if isinstance(module, nn.Linear):
+                out_dims, in_dims = module.weight.shape
+                n_replaced += 1
+                return KQuantInt8Linear(
+                    in_dims, out_dims, "bias" in module, qs_shape, qs_dtype)
+            if isinstance(module, nn.Embedding):
+                num_emb, dims = module.weight.shape
+                n_replaced += 1
+                return KQuantInt8Embedding(
+                    num_emb, dims, qs_shape, qs_dtype,
+                    out_dtype=act_dtype or activation_dtype())
+            if isinstance(module, _switch_linear_types):
+                n_experts, out_dims, in_dims = module.weight.shape
+                n_replaced += 1
+                return KQuantInt8SwitchLinear(
+                    n_experts, out_dims, in_dims, "bias" in module,
+                    qs_shape, qs_dtype)
+            if isinstance(module, (KQuantInt8Linear, KQuantInt8Embedding,
+                                   KQuantInt8SwitchLinear)):
+                return module
+            unmatched.append(
+                f"{path} ({type(module).__module__}.{type(module).__name__}, "
+                f"codec {codec!r})")
             return module
         if codec in NATIVE_FP_CODECS:
             # Micro-scaling float codec. The SwitchGLU expert path (gpt-oss,
@@ -4027,7 +4077,8 @@ def install_kquant_modules(model: nn.Module,
             return KQuantMultiLinear(in_dims, out_dims, num_heads, codec)
         if isinstance(module, (KQuantLinear, KQuantEmbedding,
                                KQuantSwitchLinear, KQuantMultiLinear,
-                               NativeFPSwitchLinear)):
+                               NativeFPSwitchLinear, KQuantInt8Linear,
+                               KQuantInt8Embedding, KQuantInt8SwitchLinear)):
             return module  # already swapped (repeat install)
         unmatched.append(
             f"{path} ({type(module).__module__}.{type(module).__name__}, "

@@ -366,6 +366,8 @@ class Qwen4ExpSpecHooks:
 class Qwen4ExpSpecLM(Qwen4ExpSpecHooks, q4.Model):
     """Vendored qwen4exp ``Model`` + the shared spec hooks."""
 
+    supports_logits_to_keep = True
+
     def _head(self, out: mx.array) -> mx.array:
         if self.args.tie_word_embeddings:
             return self.model.embed_tokens.as_linear(out)
@@ -386,16 +388,20 @@ class Qwen4ExpSpecLM(Qwen4ExpSpecHooks, q4.Model):
         # skip_logits leaves out the head; speculative_logits_from_hidden
         # projects the returned streams.
         skip_logits = kwargs.pop("skip_logits", False)
+        keep = kwargs.pop("logits_to_keep", None)
         del n_to_process, kwargs
+        keep_last = int(keep) if keep and int(keep) > 0 else None
         if not (return_hidden or return_shared_kv):
             from gmlx._vendor.mlx_vlm.models.base import LanguageModelOutput
 
-            out = self.model(inputs, cache, input_embeddings=inputs_embeds)
+            out = self.model(inputs, cache, input_embeddings=inputs_embeds,
+                             keep_last=keep_last)
             return LanguageModelOutput(
                 logits=None if skip_logits else self._head(out))
         out, hidden = self._spec_forward(
             inputs, cache, input_embeddings=inputs_embeds)
-        logits = None if skip_logits else self._head(out)
+        head_in = out[:, -keep_last:] if keep_last is not None else out
+        logits = None if skip_logits else self._head(head_in)
         return _SpecOutput(logits=logits, hidden_states=[hidden])
 
 

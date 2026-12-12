@@ -88,6 +88,7 @@ class LanguageModel(Qwen4ExpSpecHooks, nn.Module):
     # Same interleaved-mrope position derivation as qwen3.5 (the configs
     # share every field it reads).
     get_rope_index = _Q35LanguageModel.get_rope_index
+    supports_logits_to_keep = True
 
     def __init__(self, text_config: TextConfig, config: ModelConfig):
         super().__init__()
@@ -163,17 +164,20 @@ class LanguageModel(Qwen4ExpSpecHooks, nn.Module):
     ):
         # skip_logits leaves out the head, as in Qwen4ExpSpecLM.
         skip_logits = kwargs.pop("skip_logits", False)
+        keep = kwargs.pop("logits_to_keep", None)
         del mask, kwargs  # the backbone builds masks from the caches
         positions = self._resolve_positions(
             inputs, cache, position_ids, rope_deltas)
+        keep_last = int(keep) if keep and int(keep) > 0 else None
         if return_hidden or return_shared_kv:
             out, hidden = self._spec_forward(
                 inputs, cache, input_embeddings=inputs_embeds,
                 position_ids=positions)
-            logits = None if skip_logits else self._head(out)
+            head_in = out[:, -keep_last:] if keep_last is not None else out
+            logits = None if skip_logits else self._head(head_in)
             return _SpecOutput(logits=logits, hidden_states=[hidden])
         out = self.model(inputs, cache, input_embeddings=inputs_embeds,
-                         position_ids=positions)
+                         position_ids=positions, keep_last=keep_last)
         return LanguageModelOutput(
             logits=None if skip_logits else self._head(out))
 
@@ -253,13 +257,14 @@ class Model(_Qwen3VLModel):
         cache=None,
         **kwargs,
     ):
+        logits_to_keep = kwargs.pop("logits_to_keep", None)
         features = self.get_input_embeddings(input_ids, pixel_values, **kwargs)
         kwargs.pop("position_ids", None)
         kwargs.pop("rope_deltas", None)
         return self.language_model(
             input_ids, inputs_embeds=features.inputs_embeds, mask=mask,
             cache=cache, position_ids=features.position_ids,
-            rope_deltas=features.rope_deltas)
+            rope_deltas=features.rope_deltas, logits_to_keep=logits_to_keep)
 
     def sanitize(self, weights):
         return weights

@@ -150,9 +150,10 @@ When `tables` is unset:
   `stream: experts`.
 - Hy4-flash holds its engram table, and Qwen4 and Qwen3.8-Flash-Next hold
   their per-layer embedding tables, whenever the whole model fits inside
-  `budget_gb` (and for Qwen4 / Qwen3.8-Flash-Next, when the OS page cache
-  already holds the table). Holding the table avoids per-step disk waits
-  (Qwen4 decodes 2 to 6% faster with its table held).
+  `budget_gb` (in one-shot `gmlx run`, Qwen4 and Qwen3.8-Flash-Next also
+  require the OS page cache to hold the table already). Holding the table
+  avoids per-step disk waits (Qwen4 decodes 2 to 6% faster with its table
+  held).
 - If `serve` later needs that memory for another model, a joining batch
   request or the prompt cache, it drops the held table between forward
   passes and reads from disk from then on. If a drop fails, the table

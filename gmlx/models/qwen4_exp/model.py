@@ -250,9 +250,20 @@ class HyperConnection(nn.Module):
                           and self._readers_cast() and _hc_mix_narrow())
                 # A q8_0 down, float32 inject and float up on float32
                 # streams: two kernels built for the shapes, the op's bits.
-                if (types.get("down_type") == "q8_0"
-                        and types.get("inject_type") == ""
-                        and types.get("up_type") == ""):
+                # On kq builds with the half-float MMA epilogue (which also
+                # supports combine_out), kq.hc_lowrank_mix reads up weights
+                # once across B=2..16, so keep hc_jit_mix for rows == 1 (or
+                # mismatched half dtypes, or older kq builds without half-float
+                # MMA).
+                use_jit = (
+                    types.get("down_type") == "q8_0"
+                    and types.get("inject_type") == ""
+                    and types.get("up_type") == ""
+                    and (B * T == 1
+                         or up.weight.dtype != self.norm.weight.dtype
+                         or not _kq_hc_mix_can_combine())
+                )
+                if use_jit:
                     r = _hc_jit_mix(
                         h, self.norm.weight, down.weight, inject.weight,
                         up.weight, self.norm.eps,
@@ -280,14 +291,20 @@ class HyperConnection(nn.Module):
             return epi(lo, up.weight, xn), inj
         if kern and B * T <= 8 and plain and self._hcfl_ok(h.dtype):
             return _hc_float_mix(self, h)
+        use_epi_nax = (kern and plain and B * T > 16
+                       and self._hcepi_nax_ok(h.dtype))
         ni = (_hc_norm_inject_kern(h, self.norm.weight, self.norm.eps,
-                                   inject.weight)
+                                   inject.weight, sig_inj=use_epi_nax)
               if kern and inject is not None and "weight" in inject else None)
         if ni is not None:
             xn, inj_out = ni
             xf = xn.reshape(B, T, hc * D)
             lo = nn.silu(down(xf) * (1.0 / hc))
+            if use_epi_nax and lo.dtype == xn.dtype:
+                return _kq_hc()[2](lo, up.weight, xn), inj_out
             up_out = up(lo)
+            if use_epi_nax:
+                return _hc_mix(up_out, xn), inj_out
             r = _hc_epi_kern(up_out, xn, inj_out)
             if r is not None:
                 return r
@@ -323,6 +340,26 @@ class HyperConnection(nn.Module):
                 and w_inj.shape == (hc, hc * D)
                 and self.norm.weight.shape == (hc * D,))
 
+    def _hcepi_nax_ok(self, h_dtype) -> bool:
+        """True when kq.hc_lowrank_epilogue's NAX prefill kernel takes this
+        mixer's q8_0 up projection on half-float streams."""
+        from gmlx.envflags import env_bool
+        if (not _kq_hc_epi_has_nax()
+                or not env_bool("GMLX_Q4_HC_EPI_NAX", True)):
+            return False
+        if (self.hc != 4 or h_dtype not in (mx.float16, mx.bfloat16)
+                or self.hidden % 64 != 0
+                or "weight" not in self.up or "weight" not in self.down
+                or getattr(self.up, "kquant_type", None) != "q8_0"):
+            return False
+        if (getattr(self.down, "kquant_type", None) is None
+                and self.down.weight.dtype != h_dtype):
+            return False
+        lr = self.down.weight.shape[0]
+        return (lr % 64 == 0 and lr <= 512
+                and self.up.weight.shape[0] == 4 * self.hidden
+                and self.up.weight.shape[1] == (lr // 32) * 34)
+
     def fold_prefill(self, h: mx.array, out: mx.array, prev_inj: mx.array):
         """Prefill-width combine + norm + inject fusion: returns
         (h_new, mixed, inject), or None when ineligible."""
@@ -331,15 +368,21 @@ class HyperConnection(nn.Module):
         inject = self.inject
         if "weight" not in inject:
             return None
+        use_epi_nax = self._hcepi_nax_ok(h.dtype)
         r = _hc_combine_norm_inject_kern(
-            h, out, prev_inj, self.norm.weight, self.norm.eps, inject.weight)
+            h, out, prev_inj, self.norm.weight, self.norm.eps, inject.weight,
+            sig_inj=use_epi_nax)
         if r is None:
             return None
         hn, xn, inj_out = r
         B, T, hc, D = hn.shape
         xf = xn.reshape(B, T, hc * D)
         lo = nn.silu(self.down(xf) * (1.0 / hc))
+        if use_epi_nax and lo.dtype == xn.dtype:
+            return hn, _kq_hc()[2](lo, self.up.weight, xn), inj_out
         up_out = self.up(lo)
+        if use_epi_nax:
+            return hn, _hc_mix(up_out, xn), inj_out
         epi = _hc_epi_kern(up_out, xn, inj_out)
         if epi is not None:
             mixed, inj = epi
@@ -461,6 +504,58 @@ class HyperConnection(nn.Module):
     def foldable(self) -> bool:
         """Whether the mixer has a plan to fold a combine into."""
         return self._fold_plan() is not None
+
+    def kq_foldable(self) -> bool:
+        """Whether kq.hc_lowrank_mix can fold a preceding combine into this
+        mixer on float32 streams (any codec it reads, 1 to 16 rows)."""
+        if self.training or not _kq_hc_mix_has_combine():
+            return False
+        down, up = self.down, self.up
+        inject = self.inject if "inject" in self else None
+        if not ("weight" in down and "weight" in up
+                and inject is not None and "weight" in inject):
+            return False
+        return self._hcmix_types(mx.float32) is not None
+
+    def fold_kq(self, h: mx.array, out: mx.array, prev_inj: mx.array):
+        """Combine ``h + out * prev_inj`` inside ``kq.hc_lowrank_mix`` for
+        1 to 16 rows on float32 or half-float streams: returns
+        ``(hn, mixed, inject)``, or None when ineligible."""
+        B, T, hc, D = h.shape
+        # Half-float streams stay half-float only when rows > 8 (matching
+        # _hc_combine_kern); rows <= 8 promote to float32 in _hc_combine_ops.
+        h_ok = (h.dtype == mx.float32
+                or (B * T > 8 and _kq_hc_mix_can_combine_half()
+                    and h.dtype == self.norm.weight.dtype))
+        if (self.training or not _kq_hc_mix_has_combine()
+                or not (1 <= B * T <= 16)
+                or not h_ok
+                or prev_inj.dtype != mx.float32
+                or prev_inj.shape != (B, T, hc)
+                or out.shape != (B, T, D)):
+            return None
+        down, up = self.down, self.up
+        inject = self.inject if "inject" in self else None
+        if not ("weight" in down and "weight" in up
+                and inject is not None and "weight" in inject):
+            return None
+        types = self._hcmix_types(h.dtype)
+        if types is None:
+            return None
+        if (out.dtype != h.dtype
+                and not (h.dtype == mx.float32
+                         and out.dtype == self.norm.weight.dtype)):
+            return None
+        narrow = (h.dtype == mx.float32
+                  and self.norm.weight.dtype == mx.bfloat16
+                  and self._readers_cast() and _hc_mix_narrow())
+        kw = dict(types, combine_out=out, combine_inj=prev_inj)
+        if narrow:
+            kw["mixed_dtype"] = self.norm.weight.dtype
+        mixed, inj, hn = _kq_hc_mix()(
+            h, self.norm.weight, down.weight, inject.weight, up.weight,
+            self.norm.eps, **kw)
+        return hn, mixed, inj
 
     def fold(self, h: mx.array, out: mx.array, inject: mx.array, x16=None):
         """``self(_hc_combine(h, out, inject), x16=x16)`` of one row in
@@ -902,6 +997,7 @@ _HC_NORM_INJECT_SRC = r"""
     if (sg == 0 && lane < (uint)HC) {
         float tot = 0.0f;
         for (int g = 0; g < SGS; ++g) tot += red[g * HC + lane];
+        if (SIG_INJ) tot = 2.0f / (1.0f + metal::precise::exp(-tot * (1.0f / (float)HC)));
         inj_out[(size_t)bt * HC + lane] = tot;
     }
 """
@@ -982,6 +1078,7 @@ _HC_COMBINE_NORM_INJECT_SRC = r"""
     if (sg == 0 && lane < (uint)HC) {
         float tot = 0.0f;
         for (int g = 0; g < SGS; ++g) tot += red[g * HC + lane];
+        if (SIG_INJ) tot = 2.0f / (1.0f + metal::precise::exp(-tot * (1.0f / (float)HC)));
         inj_out[(size_t)bt * HC + lane] = tot;
     }
 """
@@ -1101,7 +1198,7 @@ def _hc_combine_kern(h: mx.array, out: mx.array, inject: mx.array):
 
 
 def _hc_norm_inject_kern(h: mx.array, gamma: mx.array, eps: float,
-                         w_inj: mx.array):
+                         w_inj: mx.array, sig_inj: bool = False):
     B, T, hc, D = h.shape
     kerns = _hc_kerns()
     SGS = 8
@@ -1115,7 +1212,8 @@ def _hc_norm_inject_kern(h: mx.array, gamma: mx.array, eps: float,
     return kerns[4](
         inputs=[h, gamma.astype(h.dtype),
                 mx.array([eps], dtype=mx.float32), w_inj],
-        template=[("InT", h.dtype), ("D", D), ("HC", hc), ("SGS", SGS)],
+        template=[("InT", h.dtype), ("D", D), ("HC", hc), ("SGS", SGS),
+                  ("SIG_INJ", 1 if sig_inj else 0)],
         grid=(32, SGS, B * T), threadgroup=(32, SGS, 1),
         output_shapes=[h.shape, (B, T, hc)],
         output_dtypes=[h.dtype, mx.float32])
@@ -1123,7 +1221,8 @@ def _hc_norm_inject_kern(h: mx.array, gamma: mx.array, eps: float,
 
 def _hc_combine_norm_inject_kern(h: mx.array, out: mx.array,
                                  prev_inj: mx.array, gamma: mx.array,
-                                 eps: float, w_inj: mx.array):
+                                 eps: float, w_inj: mx.array,
+                                 sig_inj: bool = False):
     B, T, hc, D = h.shape
     kerns = _hc_kerns()
     SGS = 8
@@ -1139,7 +1238,8 @@ def _hc_combine_norm_inject_kern(h: mx.array, out: mx.array,
     return kerns[5](
         inputs=[h, out, prev_inj, gamma.astype(h.dtype),
                 mx.array([eps], dtype=mx.float32), w_inj],
-        template=[("InT", h.dtype), ("D", D), ("HC", hc), ("SGS", SGS)],
+        template=[("InT", h.dtype), ("D", D), ("HC", hc), ("SGS", SGS),
+                  ("SIG_INJ", 1 if sig_inj else 0)],
         grid=(32, SGS, B * T), threadgroup=(32, SGS, 1),
         output_shapes=[h.shape, h.shape, (B, T, hc)],
         output_dtypes=[h.dtype, h.dtype, mx.float32])
@@ -1179,16 +1279,23 @@ class _Pending(NamedTuple):
 
 
 def _mix_after(hc, h: mx.array, out: mx.array, inject: mx.array,
-               x16=None, kern: bool = True, form=None):
+               x16=None, kern: bool = True, form=None, kq_fold: bool = False):
     """(streams, mixed, inject) of ``hc(_hc_combine(h, out, inject))``.
     With ``form`` (the model's, from hc_fold.fold_form at load) one row
-    folds the combine into the mixer (HyperConnection.fold); prefill rows
-    fold combine + norm + inject in HyperConnection.fold_prefill."""
-    if form is not None and kern and h.shape[0] * h.shape[1] == 1:
+    folds the combine into the mixer (HyperConnection.fold); with ``kq_fold``
+    1 to 16 rows on float32 streams fold into ``kq.hc_lowrank_mix``
+    (HyperConnection.fold_kq); prefill rows fold combine + norm + inject in
+    HyperConnection.fold_prefill."""
+    rows = h.shape[0] * h.shape[1]
+    if form is not None and kern and rows == 1:
         r = hc.fold(h, out, inject, x16)
         if r is not None:
             return r
-    if kern and h.shape[0] * h.shape[1] > 16:
+    if kq_fold and kern and 1 <= rows <= 16:
+        r = hc.fold_kq(h, out, inject)
+        if r is not None:
+            return r
+    if kern and rows > 16:
         r = hc.fold_prefill(h, out, inject)
         if r is not None:
             return r
@@ -1470,13 +1577,21 @@ class GatedDeltaNet(nn.Module):
         self.out_proj = nn.Linear(self.value_dim, self.hidden_size, bias=False)
 
     def _fused_decode_ok(self, B, S, mask, cache) -> bool:
-        if not (self._fused_decode and S == 1 and cache is not None
-                and cache[1] is not None and cache[1].shape[0] == B):
+        if not (self._fused_decode and S == 1 and cache is not None):
             return False
-        if mask is not None and isinstance(mask, mx.array):
+        slotted = (
+            cache.slotted_gdn() if hasattr(cache, "slotted_gdn") else None
+        )
+        if slotted is not None:
+            if cache.batch_size != B:
+                return False
+        elif cache[1] is None or cache[1].shape[0] != B:
             return False
         import gmlx.upstream.gdn_patches as _gp
 
+        if (mask is not None and isinstance(mask, mx.array)
+                and not _gp._mask_excludes_nothing(mask, cache)):
+            return False
         return (
             _gp._gdn_fused_decode_kernel is not None and _gp.gpu_active()
             and self.head_v_dim % _gp.gdn_sg(B) == 0
@@ -1517,10 +1632,12 @@ class GatedDeltaNet(nn.Module):
         return gdn_prep.enabled() and gdn_prep.prepare_supported(
             conv_state, qkv, self.conv1d.weight, self.head_k_dim)
 
-    def _staged_scan(self, q, k, v, a, b, state, mask, ba=None):
+    def _staged_scan(self, q, k, v, a, b, state, mask, ba=None, z=None):
         """The staged prefill scan on untiled q and k, or None when it does
         not take this call (the stock scan then). ``ba`` is the joined
-        b | a product, from which the scan computes its gates itself."""
+        b | a product, from which the scan computes its gates itself. When
+        ``z`` is given and the chunked NAX kernel supports fused output gating,
+        returns ``(out, state, True)`` so the caller skips ``gdn_prep.gate``."""
         from gmlx.models.qwen4_exp import gdn_scan
         if not self._staged_scan_on(q.shape[1], mask):
             return None
@@ -1533,6 +1650,13 @@ class GatedDeltaNet(nn.Module):
         if (ba is not None and gdn_scan.gates_enabled()
                 and gdn_scan.gates_supported(q, v, ba, self.A_log,
                                              self.dt_bias)):
+            if z is not None:
+                res = gdn_scan.scan_staged_gates_out(
+                    q, k, v, ba, self.A_log, self.dt_bias, state,
+                    z, self.norm.weight, self.norm.eps,
+                    tiled=self.gdn_kv_tiled)
+                if res is not None:
+                    return res[0], res[1], True
             return gdn_scan.scan_staged_gates(q, k, v, ba, self.A_log,
                                               self.dt_bias, state,
                                               tiled=self.gdn_kv_tiled)
@@ -1591,12 +1715,14 @@ class GatedDeltaNet(nn.Module):
                              conv=rec[-1][9], records=rec[-1][11])
             gdn_sink.append(entry)
             return out
-        from gmlx.upstream.gdn_patches import kquant_multi_or
+        from gmlx.upstream.gdn_patches import _qkvz_prefill, kquant_multi_or
 
-        qz = kquant_multi_or(
-            (self.in_proj_qkv, self.in_proj_z), inputs,
-            lambda left: [lin(inputs) for lin in left], prefill=True,
-            small_rows=(1, 16))
+        qz = _qkvz_prefill(self, inputs)
+        if qz is None:
+            qz = kquant_multi_or(
+                (self.in_proj_qkv, self.in_proj_z), inputs,
+                lambda left: [lin(inputs) for lin in left], prefill=True,
+                small_rows=(1, 16))
         qkv, z = qz if qz is not None else (self.in_proj_qkv(inputs),
                                             self.in_proj_z(inputs))
         z = z.reshape(B, S, self.num_v_heads, self.head_v_dim)
@@ -1635,7 +1761,7 @@ class GatedDeltaNet(nn.Module):
             v = v.reshape(B, S, self.num_v_heads, self.head_v_dim)
             if cache is not None:
                 cache[0] = mx.contiguous(qkv[:, -n_keep:, :])
-            staged = (self._staged_scan(q, k, v, a, b, state, mask, ba)
+            staged = (self._staged_scan(q, k, v, a, b, state, mask, ba, z=z)
                       if scan else None)
             return self._scan_and_gate(q, k, v, z, a, b, state, mask, cache,
                                        staged, fused=True)
@@ -1683,8 +1809,10 @@ class GatedDeltaNet(nn.Module):
             q = mx.tile(q, [1, 1, r, 1])
             k = mx.tile(k, [1, 1, r, 1])
 
+        out_gated = False
         if staged is not None:
-            out, state = staged
+            out, state = staged[0], staged[1]
+            out_gated = len(staged) >= 3 and bool(staged[2])
         elif self.training and cache is None:
             out, state = training_gated_delta_update(
                 q, k, v, a, b, self.A_log, self.dt_bias, state, mask
@@ -1698,6 +1826,8 @@ class GatedDeltaNet(nn.Module):
             cache[1] = state
             if hasattr(cache, "advance"):
                 cache.advance(S)
+        if out_gated:
+            return self.out_proj(out.reshape(B, S, -1))
         if fused:
             from gmlx.models.qwen4_exp import gdn_prep
             if gdn_prep.gate_supported(out, z, self.norm.weight):
@@ -1758,6 +1888,58 @@ def _kq_hc_mix():
 
 
 _kq_hc_mix_narrows = None
+_kq_hc_mix_combines = None
+_kq_hc_mix_combines_half = None
+_kq_hc_epi_nax = None
+
+
+def _kq_hc_epi_has_nax() -> bool:
+    """True when kq.hc_lowrank_epilogue includes the NAX prefill kernel."""
+    global _kq_hc_epi_nax
+    if _kq_hc_epi_nax is None:
+        ok = False
+        if _kq_hc() is not None:
+            import mlx_kquant as _kq
+            nax = getattr(_kq, "nax_available", None)
+            ok = (callable(nax) and bool(nax())
+                  and "NAX" in (_kq.hc_lowrank_epilogue.__doc__ or ""))
+        _kq_hc_epi_nax = ok
+    return _kq_hc_epi_nax
+
+
+def _kq_hc_mix_can_combine() -> bool:
+    """True when kq's hc_lowrank_mix accepts combine_out/combine_inj (and
+    includes the half-float front_fn/epilogue_mma fast paths)."""
+    global _kq_hc_mix_combines
+    if _kq_hc_mix_combines is None:
+        ok = False
+        if _kq_hc_mix() is not None:
+            import mlx_kquant as _kq
+            ok = "combine_out" in (_kq.hc_lowrank_mix.__doc__ or "")
+        _kq_hc_mix_combines = ok
+    return _kq_hc_mix_combines
+
+
+def _kq_hc_mix_can_combine_half() -> bool:
+    """True when kq's hc_lowrank_mix accepts combine_out/combine_inj on
+    half-float streams."""
+    global _kq_hc_mix_combines_half
+    if _kq_hc_mix_combines_half is None:
+        ok = False
+        if _kq_hc_mix_can_combine():
+            import mlx_kquant as _kq
+            ok = "half-float streams" in (_kq.hc_lowrank_mix.__doc__ or "")
+        _kq_hc_mix_combines_half = ok
+    return _kq_hc_mix_combines_half
+
+
+def _kq_hc_mix_has_combine() -> bool:
+    """True when kq's hc_lowrank_mix supports combine folding and HC fold
+    is enabled (``GMLX_Q4_HC_FOLD=0`` disables)."""
+    if not _kq_hc_mix_can_combine():
+        return False
+    from gmlx.envflags import env_bool
+    return env_bool("GMLX_Q4_HC_FOLD", True)
 
 
 def _hc_mix_narrow() -> bool:
@@ -1794,6 +1976,7 @@ def _mixed_row_readers_cast(layer, which: str) -> bool:
     reads 16-bit queries and block keys either way, so a bfloat16 row only
     moves selections near the cut, past the sparse boundary. A GDN's op
     chain keeps its conv state in the stream dtype (``_gdn_stream``)."""
+    from gmlx.load.planar_int8 import KQuantInt8Linear
     from gmlx.upstream.gdn_patches import _kquant_linear_cls
 
     if layer.__dict__.get("_rows_narrow", False):
@@ -1801,7 +1984,7 @@ def _mixed_row_readers_cast(layer, which: str) -> bool:
     wire = _kquant_linear_cls()
 
     def cast(*mods) -> bool:
-        return all(type(m) is wire for m in mods)
+        return all(type(m) in (wire, KQuantInt8Linear) for m in mods)
 
     if which == "ffn":
         act = getattr(layer.mlp, "kq_f32_act", None)
@@ -1911,6 +2094,26 @@ def _kq_paged_rows():
 
 
 _kq_nax_ok = None
+_kq_rows_bmask_ok = None
+
+
+def _kq_rows_has_bmask() -> bool:
+    """True when the loaded mlx-kquant metallib includes the 1-pass NAX
+    block-mask prefill kernel (``kq_sdpa_qsa_bmask_nax_bfloat16_t_256``)."""
+    global _kq_rows_bmask_ok
+    if mx.default_device() != mx.gpu:
+        return False
+    if _kq_rows_bmask_ok is None:
+        ok = False
+        try:
+            import mlx_kquant as _kq
+            if (hasattr(_kq, "nax_available") and _kq.nax_available()
+                    and hasattr(_kq, "metallib_kernels")):
+                ok = "kq_sdpa_qsa_bmask_nax_bfloat16_t_256" in _kq.metallib_kernels()
+        except Exception:
+            ok = False
+        _kq_rows_bmask_ok = ok
+    return _kq_rows_bmask_ok
 
 
 def _qsa_rows_decode() -> bool:
@@ -2669,10 +2872,19 @@ class QSAKVCache(KVCache):
     # The indexer keys and the block keys grow beside K and V; the config
     # prices them as this layer's pools (mem_preflight.pool_bytes_per_token).
     holds_config_pools = True
-    # Kept out of batching and the stock KV quant arms (gmlx.cache.refusals).
-    to_batch = refusals.refuse_batch
+    # Kept out of stock KV quant arms and single-row extract (gmlx.cache.refusals).
     preserve_auxiliary_kv_state = True
     extract = refusals.no_extract
+
+    def to_batch(self, left_padding):
+        """Build a BatchQSAKVCache of empty single-row QSA caches carrying
+        per-row left-padding counts for batched cold prefill."""
+        if self.dense_lift:
+            return refusals.refuse_batch(self, left_padding)
+        return BatchQSAKVCache(
+            [QSAKVCache(self.ratio) for _ in range(len(left_padding))],
+            prefill_left_pad=[int(p) for p in left_padding],
+        )
 
     _kb = _vb = _ib = None  # base segments
     _kt = _vt = _it = None  # decode tails
@@ -3142,8 +3354,13 @@ class BatchQSAKVCache(_BaseCache):
     preserve_auxiliary_kv_state = True
     holds_row_caches = True
 
-    def __init__(self, rows=()):
+    def __init__(self, rows=(), *, prefill_left_pad=None):
         self.rows = list(rows)
+        self._prefill_left_pad = (
+            [int(p) for p in prefill_left_pad]
+            if prefill_left_pad is not None and any(int(p) > 0 for p in prefill_left_pad)
+            else None
+        )
 
     @property
     def left_padding(self):
@@ -3157,18 +3374,41 @@ class BatchQSAKVCache(_BaseCache):
     def merge(cls, caches):
         """Single rows and containers joined, in order, with no copy."""
         rows = []
+        lpad = []
+        has_lpad = False
         for c in caches:
-            rows.extend(c.rows if isinstance(c, BatchQSAKVCache) else [c])
-        return cls(rows)
+            if isinstance(c, BatchQSAKVCache):
+                rows.extend(c.rows)
+                if c._prefill_left_pad is not None:
+                    has_lpad = True
+                    lpad.extend(c._prefill_left_pad)
+                else:
+                    lpad.extend([0] * len(c.rows))
+            else:
+                rows.append(c)
+                lpad.append(0)
+        return cls(rows, prefill_left_pad=lpad if has_lpad else None)
 
     def extend(self, other):
-        self.rows.extend(other.rows if isinstance(other, BatchQSAKVCache)
-                         else [other])
+        other_rows = other.rows if isinstance(other, BatchQSAKVCache) else [other]
+        n_self = len(self.rows)
+        n_other = len(other_rows)
+        other_lpad = (other._prefill_left_pad
+                      if isinstance(other, BatchQSAKVCache) else None)
+        if self._prefill_left_pad is not None or other_lpad is not None:
+            lpad = (list(self._prefill_left_pad)
+                    if self._prefill_left_pad is not None else [0] * n_self)
+            lpad.extend(list(other_lpad) if other_lpad is not None else [0] * n_other)
+            self._prefill_left_pad = lpad if any(p > 0 for p in lpad) else None
+        self.rows.extend(other_rows)
 
     def filter(self, batch_indices):
         keep = (batch_indices.tolist() if isinstance(batch_indices, mx.array)
                 else list(batch_indices))
         self.rows = [self.rows[int(i)] for i in keep]
+        if self._prefill_left_pad is not None:
+            lpad = [self._prefill_left_pad[int(i)] for i in keep]
+            self._prefill_left_pad = lpad if any(p > 0 for p in lpad) else None
 
     def extract(self, idx):
         """Row ``idx`` as a single-row QSAKVCache on the row's buffers, so
@@ -3667,6 +3907,71 @@ def _qsa_token_mask(sel, complete, offset, L, key_len, ratio, topk):
     return m[:, None]
 
 
+# Compact Metal kernel building the [B, 1, Ls, key_len] bool attention mask
+# directly from QSA selected block ids for all-sparse prefill queries.
+_QSA_SPARSE_BMASK_SRC = r"""
+    uint row = threadgroup_position_in_grid.x;
+    uint b   = threadgroup_position_in_grid.y;
+    uint lid = thread_position_in_threadgroup.x;
+    const int key_len  = meta[0];
+    const int ls       = meta[1];
+    const int topk     = meta[2];
+    const int offset_s = meta[3];
+    const int nb = key_len / RATIO;
+    const int nb_tok = nb * RATIO;
+    threadgroup uint8_t bflag[2048];
+    for (int i = (int)lid; i < nb; i += 256) bflag[i] = 0;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const size_t sbase = ((size_t)b * (size_t)ls + (size_t)row) * (size_t)topk;
+    for (int i = (int)lid; i < topk; i += 256) {
+        uint blk = sel[sbase + (size_t)i];
+        if (blk < (uint)nb) bflag[blk] = 1;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    const int qpos = offset_s + (int)row;
+    const int comp = (qpos + 1) / RATIO;
+    const int tail_start = comp * RATIO;
+    const int q_end = qpos + 1;
+    const size_t obase = ((size_t)b * (size_t)ls + (size_t)row) * (size_t)key_len;
+    for (int j = (int)lid; j < key_len; j += 256) {
+        bool hit = (j < nb_tok && bflag[j / RATIO] != 0)
+                   || (j >= tail_start && j < q_end);
+        out[obase + (size_t)j] = hit;
+    }
+"""
+
+_qsa_sparse_bmask_kern = None
+
+
+def _qsa_sparse_bool_mask(sel: mx.array, offset_s: int, key_len: int,
+                          ratio: int) -> mx.array:
+    """Boolean ``[B, 1, Ls, key_len]`` mask for all-sparse QSA queries."""
+    B, Ls, topk = sel.shape
+    if (mx.default_device().type != mx.DeviceType.gpu
+            or key_len // ratio > 2048):
+        complete = _complete_blocks(offset_s, Ls, ratio)
+        return _qsa_token_mask(sel, complete, offset_s, Ls, key_len, ratio, 0)
+    global _qsa_sparse_bmask_kern
+    if _qsa_sparse_bmask_kern is None:
+        _qsa_sparse_bmask_kern = mx.fast.metal_kernel(
+            name="gmlx_qsa_sparse_bmask_v2",
+            input_names=["sel", "meta"],
+            output_names=["out"],
+            source=_QSA_SPARSE_BMASK_SRC,
+            ensure_row_contiguous=True,
+        )
+    sel_u = sel if sel.dtype == mx.uint32 else sel.astype(mx.uint32)
+    meta = mx.array([key_len, Ls, topk, offset_s], dtype=mx.int32)
+    return _qsa_sparse_bmask_kern(
+        inputs=[sel_u, meta],
+        template=[("RATIO", ratio)],
+        grid=(Ls * 256, B, 1),
+        threadgroup=(256, 1, 1),
+        output_shapes=[(B, 1, Ls, key_len)],
+        output_dtypes=[mx.bool_],
+    )[0]
+
+
 class Attention(nn.Module):
     def __init__(self, args: ModelArgs, layer_idx: int):
         super().__init__()
@@ -3855,8 +4160,29 @@ class Attention(nn.Module):
         return (n > 16 and _qsa_split_rows()
                 and self._rows_kernel(q, k, v, None, False, n) is not None)
 
+    def _bool_mask_sparse_ok(self, q, k, v, n_sparse: int,
+                             key_len: int) -> bool:
+        """True when MLX bool-masked FlashAttention beats sdpa_paged_rows on
+        all-sparse prefill queries (older kq builds without the 1-pass NAX
+        bmask/paged_rows prefill kernels). ``GMLX_Q4_QSA_BOOL_MASK_MAX_K``
+        overrides the ceiling (0 disables)."""
+        from gmlx.envflags import env_int
+        default_max = 0 if _kq_rows_has_bmask() else 6144
+        max_k = env_int("GMLX_Q4_QSA_BOOL_MASK_MAX_K", default_max)
+        if (max_k <= 0 or n_sparse < 256 or key_len > max_k
+                or not _kq_rows_prefill()
+                or mx.default_device().type != mx.DeviceType.gpu):
+            return False
+        r = self.ratio
+        topk = self.indexer.block_topk
+        if (r <= 0 or key_len // r > 2048 or key_len > 4 * topk * r
+                or q.dtype not in (mx.bfloat16, mx.float16)
+                or k.dtype != q.dtype or v.dtype != q.dtype):
+            return False
+        return True
+
     def _split_regime_prefill(self, q, k, v, sel, complete, offset, L,
-                              key_len, bs):
+                              key_len, bs, sel_offset: int = 0):
         """Mixed prefill window spanning the causal/sparse boundary
         (a query is sparse once its complete-block count exceeds
         block_topk): split the query axis exactly at the boundary and give
@@ -3870,25 +4196,32 @@ class Attention(nn.Module):
         r = self.ratio
         c = self._split_causal(offset, L)
         s = min(L, -(-c // r) * r)
+        sc = c - sel_offset
+        ss = s - sel_offset
         outs = []
         if c > 0:
             outs.append(mx.fast.scaled_dot_product_attention(
                 q[..., :c, :], k[..., :offset + c, :],
                 v[..., :offset + c, :], scale=self.scale, mask="causal"))
+        if self._bool_mask_sparse_ok(q, k, v, L - c, key_len):
+            bm = _qsa_sparse_bool_mask(sel[:, sc:], offset + c, key_len, r)
+            outs.append(mx.fast.scaled_dot_product_attention(
+                q[..., c:, :], k, v, scale=self.scale, mask=bm))
+            return mx.concatenate(outs, axis=2) if len(outs) > 1 else outs[0]
         rows = (self._rows_kernel(q, k, v, None, False, L - c)
                 if L - c > 16 else None)
         if rows is not None:
             outs.append(self._rows_attention(
-                q[..., c:, :], k, v, None, False, sel[:, c:], complete[c:],
+                q[..., c:, :], k, v, None, False, sel[:, sc:], complete[sc:],
                 offset + c, L - c, rows))
             return mx.concatenate(outs, axis=2) if len(outs) > 1 else outs[0]
         if s > c:
             outs.append(self._gathered_attention(
-                q[..., c:s, :], k, v, sel[:, c:s], complete[c:s],
+                q[..., c:s, :], k, v, sel[:, sc:ss], complete[sc:ss],
                 offset + c, s - c))
         if L > s:
             outs.append(self._block_sparse_prefill(
-                q[..., s:, :], k, v, sel[:, s:], offset + s, key_len, bs))
+                q[..., s:, :], k, v, sel[:, ss:], offset + s, key_len, bs))
         return mx.concatenate(outs, axis=2) if len(outs) > 1 else outs[0]
 
     def _segmented_attention(self, q, cache, sel, complete, offset, L,
@@ -4260,6 +4593,36 @@ class Attention(nn.Module):
             raise ValueError(
                 f"BatchQSAKVCache holds {len(rows)} rows for a batch of "
                 f"{x.shape[0]}")
+        L = x.shape[1]
+        lpad = getattr(cache, "_prefill_left_pad", None)
+        if lpad is not None and any(p > 0 for p in lpad):
+            # Left-padded batched prefill: each row attends only its own real
+            # tokens starting at RoPE offset 0 so zero padding enters QSAKVCache.
+            H, D = self.num_attention_heads, self.head_dim
+            outs = []
+            for i, row in enumerate(rows):
+                p = lpad[i]
+                drop = min(p, L)
+                lpad[i] = p - drop
+                if drop >= L:
+                    outs.append(mx.zeros((1, H, L, D), dtype=q.dtype))
+                    continue
+                s_i = slice(i, i + 1)
+                t_s = slice(drop, L)
+                xi = x[s_i, t_s]
+                out_i = self._attend(
+                    xi, q[s_i, :, t_s], k[s_i, :, t_s], v[s_i, :, t_s],
+                    None if ik is None else ik[s_i, t_s],
+                    create_attention_mask(xi, row), row,
+                    None if positions is None else positions[:, s_i, t_s],
+                    roped=False, iq=None)
+                if drop > 0:
+                    pad_z = mx.zeros((1, H, drop, D), dtype=out_i.dtype)
+                    out_i = mx.concatenate([pad_z, out_i], axis=2)
+                outs.append(out_i)
+            if not any(p > 0 for p in lpad):
+                cache._prefill_left_pad = None
+            return outs[0] if len(outs) == 1 else mx.concatenate(outs, axis=0)
         roped = False
         if (positions is None and self._rope_scaled is None
                 and all(isinstance(r.offset, int) for r in rows)):
@@ -4330,6 +4693,7 @@ class Attention(nn.Module):
             t0 = _prof_mark("a.proj", self._li, (q, k, v),
                             time.perf_counter())
         selection = None
+        sel_offset = 0
         seg = False
         if "indexer" in self:
             if cache is not None and hasattr(cache, "update_and_fetch_qsa"):
@@ -4339,20 +4703,69 @@ class Attention(nn.Module):
                         "a.cache", self._li,
                         (cache._kt, cache._vt, cache._it) if seg else
                         (cache._kb, cache._vb, cache._ib), t0)
-                selection = self.indexer.select(
-                    x, None, cache, offset, cos=cos, sin=sin,
-                    pos_all=cache.pos, selector=self._mrope_selector,
-                    key_len=cache.offset, qp=iq)
                 if not seg:
                     k, v = cache.kv_full()
+                # Mixed causal/sparse prefill: slice off the causal prefix
+                # ahead of indexer query projection and top-k when the
+                # attention core will split at `c`.
+                if (not seg and not self.training and B == 1 and L > 8
+                        and isinstance(offset, int)
+                        and not isinstance(mask, mx.array)
+                        and (c_cut := self._split_causal(offset, L)) > 0
+                        and c_cut < L):
+                    can_bs = (
+                        offset % 4 == 0 and self.ratio == 4 and D == 256
+                        and H == 12 * Hkv
+                        and q.dtype in (mx.bfloat16, mx.float16)
+                        and (L % 4 == 0
+                             or (offset + (L - L % 4) + 1) // self.ratio
+                             > self.indexer.block_topk)
+                        and _kq_bs_prefill() is not None)
+                    if can_bs or self._split_rows_ok(q, k, v, offset, L):
+                        sel_offset = c_cut
+                if sel_offset > 0:
+                    selection = self.indexer.select(
+                        x[:, sel_offset:], None, cache, offset + sel_offset,
+                        cos=None if cos is None else cos[:, sel_offset:],
+                        sin=None if sin is None else sin[:, sel_offset:],
+                        pos_all=cache.pos, selector=self._mrope_selector,
+                        key_len=cache.offset,
+                        qp=None if iq is None else iq[:, sel_offset:])
+                else:
+                    selection = self.indexer.select(
+                        x, None, cache, offset, cos=cos, sin=sin,
+                        pos_all=cache.pos, selector=self._mrope_selector,
+                        key_len=cache.offset, qp=iq)
             elif cache is not None:
                 k, v = cache.update_and_fetch(k, v)
             else:
-                selection = self.indexer.select(
-                    x, ik, None, 0, cos=cos, sin=sin,
-                    pos_all=(positions.astype(mx.int32)
-                             if positions is not None else None),
-                    selector=self._mrope_selector)
+                if (not self.training and B == 1 and L > 8
+                        and not isinstance(mask, mx.array)
+                        and (c_cut := self._split_causal(0, L)) > 0
+                        and c_cut < L):
+                    can_bs = (
+                        self.ratio == 4 and D == 256 and H == 12 * Hkv
+                        and q.dtype in (mx.bfloat16, mx.float16)
+                        and (L % 4 == 0
+                             or ((L - L % 4) + 1) // self.ratio
+                             > self.indexer.block_topk)
+                        and _kq_bs_prefill() is not None)
+                    if can_bs or self._split_rows_ok(q, k, v, 0, L):
+                        sel_offset = c_cut
+                if sel_offset > 0:
+                    selection = self.indexer.select(
+                        x[:, sel_offset:], ik, None, sel_offset,
+                        cos=None if cos is None else cos[:, sel_offset:],
+                        sin=None if sin is None else sin[:, sel_offset:],
+                        pos_all=(positions.astype(mx.int32)
+                                 if positions is not None else None),
+                        selector=self._mrope_selector, key_len=L)
+                else:
+                    selection = self.indexer.select(
+                        x, ik, None, 0, cos=cos, sin=sin,
+                        pos_all=(positions.astype(mx.int32)
+                                 if positions is not None else None),
+                        selector=self._mrope_selector)
         elif cache is not None:
             k, v = cache.update_and_fetch(k, v)
 
@@ -4383,9 +4796,21 @@ class Attention(nn.Module):
             rows = self._rows_kernel(q, k, v, cache, seg, L) if (
                 kern and cache is not None and all_sparse
                 and not isinstance(mask, mx.array)) else None
+            bm_sparse = (kern and all_sparse and isinstance(offset, int)
+                         and not isinstance(mask, mx.array)
+                         and not seg and self._bool_mask_sparse_ok(
+                             q, k, v, L, key_len))
             if seg and not seg_ok and rows is None:
                 k, v = cache.kv_full()
-            if rows is not None:
+                bm_sparse = (kern and all_sparse and isinstance(offset, int)
+                             and not isinstance(mask, mx.array)
+                             and self._bool_mask_sparse_ok(
+                                 q, k, v, L, key_len))
+            if bm_sparse:
+                bm = _qsa_sparse_bool_mask(sel, offset, key_len, self.ratio)
+                out = mx.fast.scaled_dot_product_attention(
+                    q, k, v, scale=self.scale, mask=bm)
+            elif rows is not None:
                 out = self._rows_attention(q, k, v, cache, seg, sel,
                                            complete, offset, L, rows)
             elif seg_ok:
@@ -4407,8 +4832,9 @@ class Attention(nn.Module):
                   and self.ratio == 4 and D == 256 and H == 12 * Hkv
                   and q.dtype in (mx.bfloat16, mx.float16)
                   and (bs := _kq_bs_prefill()) is not None):
-                out = self._split_regime_prefill(q, k, v, sel, complete,
-                                                 offset, L, key_len, bs)
+                out = self._split_regime_prefill(
+                    q, k, v, sel, complete, offset, L, key_len, bs,
+                    sel_offset=sel_offset)
             elif (kern and B == 1 and L > 8 and L % 4 != 0
                   and not isinstance(mask, mx.array)
                   and (all_sparse or offset % 4 == 0)
@@ -4423,16 +4849,17 @@ class Attention(nn.Module):
                 # path. Without this the whole chunk pays the dense token
                 # mask.
                 Lh = L - L % 4
+                sh = Lh - sel_offset
                 if all_sparse:
                     head = self._block_sparse_prefill(
                         q[..., :Lh, :], k, v, sel[:, :Lh], offset,
                         key_len, bs)
                 else:
                     head = self._split_regime_prefill(
-                        q[..., :Lh, :], k, v, sel[:, :Lh], complete[:Lh],
-                        offset, Lh, key_len, bs)
+                        q[..., :Lh, :], k, v, sel[:, :sh], complete[:sh],
+                        offset, Lh, key_len, bs, sel_offset=sel_offset)
                 tail = self._gathered_attention(
-                    q[..., Lh:, :], k, v, sel[:, Lh:], complete[Lh:],
+                    q[..., Lh:, :], k, v, sel[:, sh:], complete[sh:],
                     offset + Lh, L - Lh)
                 out = mx.concatenate([head, tail], axis=2)
             elif (kern and B == 1 and not all_sparse and L > 8
@@ -4440,8 +4867,9 @@ class Attention(nn.Module):
                   and self._split_rows_ok(q, k, v, offset, L)):
                 # A head grouping the block-sparse kernel does not take, on
                 # the paged-rows kernel.
-                out = self._split_regime_prefill(q, k, v, sel, complete,
-                                                 offset, L, key_len, None)
+                out = self._split_regime_prefill(
+                    q, k, v, sel, complete, offset, L, key_len, None,
+                    sel_offset=sel_offset)
             else:
                 qsa = _qsa_token_mask(sel, complete, offset, L, key_len,
                                       self.ratio, self.indexer.block_topk)
@@ -5169,21 +5597,39 @@ def _verify_fused() -> bool:
 _DECODE_FUSED = None
 
 
-def _decode_fused() -> bool:
+def _decode_fused(B: int = 1) -> bool:
     """Whether a decode step of one token (1 <= B <= 16) runs its gated-delta
-    and attention layers as recorded kq graphs (``GMLX_Q4_DECODE_FUSED=1``),
-    under the rules of _verify_fused."""
+    and attention layers as recorded kq graphs, under the rules of
+    _verify_fused. ``GMLX_Q4_DECODE_FUSED=1`` forces it on from B=1, ``0``
+    turns it off, and unset enables it from B>=12 when bound decode sessions are
+    available (where GIL-released replay wins on wide concurrent serving)."""
     global _DECODE_FUSED
-    if _DECODE_FUSED is None:
-        on = env_bool("GMLX_Q4_DECODE_FUSED", False)
-        if on:
-            import mlx_kquant as kq
+    if _VERIFY_BLOCKED:
+        return False
+    val = _DECODE_FUSED
+    if val is False:
+        return False
+    if val is True:
+        return True
+    if val is None:
+        import mlx_kquant as kq
 
-            on = hasattr(kq, "fuse_graph") and hasattr(kq, "env_cache")
-            if on:
-                lever_cache_on()
-        _DECODE_FUSED = on
-    return _DECODE_FUSED and not _VERIFY_BLOCKED
+        has_kq = hasattr(kq, "fuse_graph") and hasattr(kq, "env_cache")
+        raw = os.environ.get("GMLX_Q4_DECODE_FUSED")
+        if raw is not None:
+            on = has_kq and env_bool("GMLX_Q4_DECODE_FUSED", False)
+            val = 1 if on else False
+        elif has_kq and _vb.decode_on():
+            from gmlx.envflags import env_int
+
+            val = max(1, env_int("GMLX_Q4_DECODE_FUSED_MIN_B", 12))
+        else:
+            val = False
+        _DECODE_FUSED = val
+    if val is False or B < int(val):
+        return False
+    lever_cache_on()
+    return True
 
 
 _VERIFY_FUSED_QSA = None
@@ -5804,7 +6250,8 @@ def _fused_qsa_whole(layer, h, c, mask, positions, table):
     return W.commit(c, outs, L, nb_new)
 
 
-def _fused_gdn_decode(layer, h, c, *, pend: bool = False, fold=None):
+def _fused_gdn_decode(layer, h, c, *, pend: bool = False, fold=None,
+                      kq_fold: bool = False):
     """One gated-delta layer of a one-token decode step through its
     recorded graph, or None where the plain call must run (the cases of
     _fused_gdn_verify, and a step the one-kernel decode does not take).
@@ -5815,12 +6262,19 @@ def _fused_gdn_decode(layer, h, c, *, pend: bool = False, fold=None):
     h_arr = h.h if is_pend_in else h
     B = int(h_arr.shape[0])
     gdn = layer.linear_attn
-    slots = list(c.cache)[:2]
-    if (len(slots) != 2 or not all(isinstance(a, mx.array) for a in slots)
-            or layer.training or _prof_on(1)
-            or getattr(c, "lengths", None) is not None
-            or not gdn._fused_decode_ok(B, 1, None, c)):
-        return None
+    slotted = c.slotted_gdn() if hasattr(c, "slotted_gdn") else None
+    if slotted is None:
+        slots = list(c.cache)[:2]
+        if (len(slots) != 2 or not all(isinstance(a, mx.array) for a in slots)
+                or layer.training or _prof_on(1)
+                or getattr(c, "lengths", None) is not None
+                or not gdn._fused_decode_ok(B, 1, None, c)):
+            return None
+    else:
+        if (layer.training or _prof_on(1)
+                or getattr(c, "lengths", None) is not None
+                or not gdn._fused_decode_ok(B, 1, None, c)):
+            return None
     recs = vars(layer).get("_verify_fused")
     if (recs is None or recs[0] != _VERIFY_EPOCH
             or not all(d[k] is v for d, k, v in recs[2])):
@@ -5837,12 +6291,20 @@ def _fused_gdn_decode(layer, h, c, *, pend: bool = False, fold=None):
     # The pending replay as the decode kernel's take would see it. A
     # pending conv window is read through cache[0], the lazy window.
     rp = getattr(c, "_gdn_replay", None)
-    if rp is not None and rp[0] is not slots[1]:
-        rp = None
-    cand = ([h.h, h.out, h.inject] if is_pend_in else [h]) + [slots[0], slots[1]]
-    if rp is not None:
-        cand += [rp[1], *rp[2], rp[3]]
-    key = ("decode", is_pend_in, pend, fold is not None, rp is not None,
+    if slotted is not None:
+        if rp is not None and rp[0] is not slotted[2]:
+            rp = None
+        if rp is not None:
+            return None
+        cand = ([h.h, h.out, h.inject] if is_pend_in else [h]) + list(slotted)
+    else:
+        if rp is not None and rp[0] is not slots[1]:
+            rp = None
+        cand = ([h.h, h.out, h.inject] if is_pend_in else [h]) + [slots[0], slots[1]]
+        if rp is not None:
+            cand += [rp[1], *rp[2], rp[3]]
+    key = ("decode", is_pend_in, pend, fold is not None, bool(kq_fold),
+           rp is not None, slotted is not None,
            tuple((a.shape, a.dtype) for a in cand))
     rec = table.get(key)
     if rec is None:
@@ -5856,20 +6318,29 @@ def _fused_gdn_decode(layer, h, c, *, pend: bool = False, fold=None):
         if is_pend_in:
             hp, mixed, inject = _mix_after(
                 layer.hc_attn, h.h, h.out, h.inject, x16=x16, kern=True,
-                form=fold)
+                form=fold, kq_fold=kq_fold)
         else:
             hp = h
             mixed, inject = layer.hc_attn(h, x16=x16)
         gout = gdn(mixed, mask=None, cache=c,
                    x16=x16[0] if x16 else None)
         h2, mixed, inject = _mix_after(layer.hc_ffn, hp, gout, inject,
-                                       kern=True, form=fold)
+                                       kern=True, form=fold, kq_fold=kq_fold)
         out = _mlp_combine(layer, h2, mixed, inject, kern=True, pend=pend)
         if getattr(c, "_gdn_replay", None) is not None:
             return out
+        if slotted is not None:
+            used_slotted = (
+                c.is_pooled
+                and c._conv_alt is slotted[0]
+                and c._state_alt is slotted[2]
+            )
+            if not used_slotted:
+                return out
         is_pend_out = isinstance(out, _Pending)
+        cache_outs = [c._pool[0], c._pool[1]] if slotted is not None else [c[0], c[1]]
         want = (([out.h, out.out, out.inject] if is_pend_out else [out])
-                + [c[0], c[1]])
+                + cache_outs)
         ins = {id(a): i for i, a in enumerate(cand)}
         if len(ins) != len(cand) or any(id(a) in ins for a in want):
             return out
@@ -5878,19 +6349,23 @@ def _fused_gdn_decode(layer, h, c, *, pend: bool = False, fold=None):
             used = kq.fused_info(probe)[2]
             kq.fuse_release(probe)
             pick = [i for i, u in enumerate(used) if u or i == 0]
-            # A decode record is no verify record: the whole forms' level
-            # and the bound verify's keywords (_fused_kw) are not for it.
+            # Record with bound=True when the session is available so bound
+            # decode sessions can replay directly too.
             handle = kq.fuse_graph([cand[i] for i in pick], want,
-                                   direct=True, level=2)
+                                   direct=True, level=2, **_vb.record_kw())
         except (ValueError, RuntimeError, TypeError):
             return out
-        table[key] = (handle, None, pick, is_pend_out, _fused_use())
+        carry_n = 3 if is_pend_out else 1
+        out_carry_meta = tuple((a.shape, a.dtype) for a in want[:carry_n])
+        table[key] = (
+            handle, None, pick, is_pend_out, out_carry_meta, _fused_use()
+        )
         _fused_note_new(1)
         return out
-    handle, _, pick, is_pend_out, use = rec
+    handle, _, pick, is_pend_out, _, use = rec
     _FUSED_TICK[0] += 1
     use[0] = _FUSED_TICK[0]
-    res = kq.fused_call(handle, [cand[i] for i in pick])
+    res = _vb.call(handle, [cand[i] for i in pick])
     if is_pend_out:
         out = _Pending(res[0], res[1], res[2])
         conv, state = res[3], res[4]
@@ -5899,13 +6374,134 @@ def _fused_gdn_decode(layer, h, c, *, pend: bool = False, fold=None):
     # As _gdn_fused_decode_body leaves the cache.
     if rp is not None:
         c._gdn_replay = None
-    c[0] = conv
-    c[1] = state
+    if slotted is not None:
+        c.commit_slotted_gdn(conv, state)
+    else:
+        c[0] = conv
+        c[1] = state
     c.advance(1)
     return out
 
 
-def _fused_qsa_verify(layer, h, c, mask, positions):
+def _try_bound_gdn_chain(
+    model, start_li: int, h, cache, ssm_mask, fold, nxt, kq_fold, kq_nxt,
+    cap_ids, db, gdn_noop,
+):
+    """Execute 2+ consecutive warmed GDN decode layers in one GIL-released
+    ``bound_call_chain`` call. Returns ``(consumed, new_h)``; ``consumed == 0``
+    falls back to the per-layer path."""
+    layers = model.layers
+    n_layers = len(layers)
+    handles: list = []
+    step_extras: list = []
+    out_carry_counts: list = []
+    commit_before: list = []
+    meta_steps: list = []  # (cache, slotted, use, is_pend_out)
+
+    cur_pend = isinstance(h, _Pending)
+    cur_carry_meta = (
+        ((h.h.shape, h.h.dtype), (h.out.shape, h.out.dtype),
+         (h.inject.shape, h.inject.dtype))
+        if cur_pend
+        else ((h.shape, h.dtype),)
+    )
+    B = int((h.h if cur_pend else h).shape[0])
+    j = start_li
+    while j < n_layers:
+        layer = layers[j]
+        c = cache[j]
+        if (not layer.is_linear or "ple" in layer or c is None
+                or j in cap_ids or layer.training
+                or getattr(c, "lengths", None) is not None
+                or getattr(c, "_gdn_replay", None) is not None):
+            break
+        if ssm_mask is not None and not (
+            isinstance(ssm_mask, mx.array) and gdn_noop(ssm_mask, c)
+        ):
+            break
+        recs = vars(layer).get("_verify_fused")
+        if (recs is None or recs[0] != _VERIFY_EPOCH
+                or not all(d[k] is v for d, k, v in recs[2])):
+            break
+        slotted = c.slotted_gdn() if hasattr(c, "slotted_gdn") else None
+        if slotted is not None:
+            if c.batch_size != B:
+                break
+            c_arrs = list(slotted)
+        else:
+            slots = list(c.cache)[:2]
+            if len(slots) != 2 or not all(isinstance(a, mx.array) for a in slots):
+                break
+            if slots[1].shape[0] != B:
+                break
+            c_arrs = slots
+        next_qsa_fold = (
+            kq_fold and kq_nxt[j]
+            and j + 1 < n_layers
+            and j not in cap_ids
+            and not layers[j + 1].is_linear
+            and "ple" not in layers[j + 1]
+            and type(cache[j + 1]) is BatchQSAKVCache
+            and "indexer" in layers[j + 1].self_attn
+        )
+        next_gdn_fold = (
+            next_qsa_fold
+            or (((fold is not None and nxt[j]) or (kq_fold and kq_nxt[j]))
+                and j + 1 < n_layers
+                and j not in cap_ids
+                and layers[j + 1].is_linear
+                and "ple" not in layers[j + 1])
+        )
+        cand_meta = cur_carry_meta + tuple((a.shape, a.dtype) for a in c_arrs)
+        key = ("decode", cur_pend, next_gdn_fold, fold is not None,
+               bool(kq_fold), False, slotted is not None, cand_meta)
+        rec = recs[1].get(key)
+        if not isinstance(rec, tuple) or len(rec) < 6:
+            break
+        handle, _, pick, is_pend_out, out_carry_meta, use = rec
+        carry_in_n = 3 if cur_pend else 1
+        # Chain requires the carry inputs to occupy leading pick positions 0..carry_in_n-1.
+        if (len(pick) < carry_in_n
+                or any(pick[k] != k for k in range(carry_in_n))):
+            break
+        extras = [c_arrs[idx - carry_in_n] for idx in pick[carry_in_n:]]
+        handles.append(handle)
+        step_extras.append(extras)
+        out_carry_counts.append(3 if is_pend_out else 1)
+        commit_before.append(False if db.pipelined else (j in _vb._MARKS))
+        meta_steps.append((c, slotted is not None, use, is_pend_out))
+        cur_pend = is_pend_out
+        cur_carry_meta = out_carry_meta
+        j += 1
+
+    if len(handles) < 2:
+        return 0, h
+
+    init_carry = [h.h, h.out, h.inject] if isinstance(h, _Pending) else [h]
+    done, _, carry, all_extras = db.call_chain(
+        handles, init_carry, step_extras, out_carry_counts, commit_before
+    )
+    if done == 0:
+        return 0, h
+    db.li = start_li + done - 1
+    for k in range(done):
+        c_k, is_slot_k, use_k, _ = meta_steps[k]
+        _FUSED_TICK[0] += 1
+        use_k[0] = _FUSED_TICK[0]
+        conv, state = all_extras[k][0], all_extras[k][1]
+        if is_slot_k:
+            c_k.commit_slotted_gdn(conv, state)
+        else:
+            c_k[0] = conv
+            c_k[1] = state
+        c_k.advance(1)
+    last_pend = meta_steps[done - 1][3]
+    out_h = _Pending(carry[0], carry[1], carry[2]) if last_pend else carry[0]
+    return done, out_h
+
+
+def _fused_qsa_verify(layer, h, c, mask, positions, *, pend: bool = False,
+                      kq_fold: bool = False):
     """One attention layer of a verify, or of a decode step (_decode_fused),
     with its two ends as recorded graphs, or None where the plain call must
     run. The first record is the stream mix and the projections but the
@@ -5918,7 +6514,9 @@ def _fused_qsa_verify(layer, h, c, mask, positions):
     level and keywords."""
     import mlx_kquant as kq
 
-    if layer.training or _prof_on(h.shape[1]):
+    is_pend_in = isinstance(h, _Pending)
+    h_arr = h.h if is_pend_in else h
+    if layer.training or _prof_on(h_arr.shape[1]):
         return None
     recs = vars(layer).get("_verify_fused")
     if (recs is None or recs[0] != _VERIFY_EPOCH
@@ -5933,11 +6531,15 @@ def _fused_qsa_verify(layer, h, c, mask, positions):
                 _layer_leaves(layer, []))
         object.__setattr__(layer, "_verify_fused", recs)
     table = recs[1]
-    if _fused_whole() and not isinstance(c, BatchQSAKVCache):
-        out = _fused_qsa_whole(layer, h, c, mask, positions, table)
+    if _fused_whole() and not isinstance(c, BatchQSAKVCache) and not is_pend_in:
+        out = _fused_qsa_whole(layer, h_arr, c, mask, positions, table)
         if out is not None:
             return out
-    key = (h.shape, h.dtype)
+    key = ((h_arr.shape, h_arr.dtype)
+           if (not is_pend_in and not pend and not kq_fold)
+           else (is_pend_in, bool(pend), bool(kq_fold), h_arr.shape,
+                 h_arr.dtype,
+                 (h.out.dtype, h.inject.dtype) if is_pend_in else None))
     rec = table.get(key)
     if rec is None:
         table[key] = "plain" if _layer_has_lora(layer) else False
@@ -5945,52 +6547,74 @@ def _fused_qsa_verify(layer, h, c, mask, positions):
     if rec == "plain":
         return None
     attn = layer.self_attn
-    B, L = h.shape[0], h.shape[1]
+    B, L = h_arr.shape[0], h_arr.shape[1]
 
-    def tail(core, gate, inject):
+    def tail(hp_in, core, gate, inject):
         out = core.transpose(0, 2, 1, 3).reshape(B, L, -1)
         out = attn.o_proj(out * mx.sigmoid(gate))
-        hp, mixed, inj = _mix_after(layer.hc_ffn, h, out, inject, kern=True)
-        return _mlp_combine(layer, hp, mixed, inj, kern=True)
+        hp, mixed, inj = _mix_after(layer.hc_ffn, hp_in, out, inject,
+                                    kern=True, kq_fold=kq_fold)
+        return _mlp_combine(layer, hp, mixed, inj, kern=True, pend=pend)
 
     is_batch_qsa = isinstance(c, BatchQSAKVCache)
     if rec is False:
         table[key] = "plain"
-        mixed, inject = layer.hc_attn(h)
+        if is_pend_in:
+            hp_in, mixed, inject = _mix_after(
+                layer.hc_attn, h.h, h.out, h.inject, kern=True,
+                kq_fold=kq_fold)
+        else:
+            hp_in = h
+            mixed, inject = layer.hc_attn(h)
         q, gate, k, v, ik = attn._project(mixed)
         # The indexer keys stay a lazy node outside the record, as the plain
         # call leaves them: below the sparse depth only a cache evaluation
         # reads them.
         try:
-            ha = kq.fuse_graph([h], [mixed, inject, q, gate, k, v], **_fused_kw())
+            if is_pend_in:
+                ha = kq.fuse_graph(
+                    [h.h, h.out, h.inject],
+                    [hp_in, mixed, inject, q, gate, k, v], **_fused_kw())
+            else:
+                ha = kq.fuse_graph(
+                    [h], [mixed, inject, q, gate, k, v], **_fused_kw())
         except (ValueError, RuntimeError, TypeError):
             ha = None
         core = (attn._attend_rows(mixed, q, k, v, ik, c, positions)
                 if is_batch_qsa
                 else attn._attend(mixed, q, k, v, ik, mask, c, positions))
-        out = tail(core, gate, inject)
+        out = tail(hp_in, core, gate, inject)
         if ha is None:
             return out
+        is_pend_out = isinstance(out, _Pending)
+        want_b = [out.h, out.out, out.inject] if is_pend_out else [out]
         try:
-            hb = kq.fuse_graph([h, core, gate, inject], [out], **_fused_kw())
+            hb = kq.fuse_graph([hp_in, core, gate, inject], want_b,
+                               **_fused_kw())
         except (ValueError, RuntimeError, TypeError):
             kq.fuse_release(ha)
             return out
         table[key] = (ha, hb, ik is None, (core.shape, core.dtype),
-                      _fused_use())
+                      is_pend_out, _fused_use())
         _fused_note_new(2)
         return out
-    ha, hb, no_ik, core_key, use = rec
+    ha, hb, no_ik, core_key, is_pend_out, use = rec
     _FUSED_TICK[0] += 1
     use[0] = _FUSED_TICK[0]
-    mixed, inject, q, gate, k, v = _vb.call(ha, [h])
+    if is_pend_in:
+        hp_in, mixed, inject, q, gate, k, v = _vb.call(
+            ha, [h.h, h.out, h.inject])
+    else:
+        hp_in = h
+        mixed, inject, q, gate, k, v = _vb.call(ha, [h])
     ik = None if no_ik else _indexer_proj(attn.indexer.k_proj, mixed)
     core = (attn._attend_rows(mixed, q, k, v, ik, c, positions)
             if is_batch_qsa
             else attn._attend(mixed, q, k, v, ik, mask, c, positions))
     if (core.shape, core.dtype) != core_key:
-        return tail(core, gate, inject)
-    return _vb.call(hb, [h, core, gate, inject])[0]
+        return tail(hp_in, core, gate, inject)
+    res_b = _vb.call(hb, [hp_in, core, gate, inject])
+    return _Pending(res_b[0], res_b[1], res_b[2]) if is_pend_out else res_b[0]
 
 
 def verify_fused_stats(model) -> dict:
@@ -6077,14 +6701,18 @@ class PLELayer(nn.Module):
             cache[2] = mx.contiguous(conv_input[:, -self.conv_state_len:])
         return nn.silu(self.conv1d(conv_input)), conv_input
 
-    def rows_ahead(self, input_ids: mx.array, cache, table) -> None:
+    def rows_ahead(self, input_ids: mx.array, cache, table, mask=None) -> None:
         """Read the table rows of the call that follows with these ids and
         this cache, ahead of it. A prefill forward calls this before it
         builds its first layer: a streamed table reads the rows on the
         table stream, beside the layers ahead of this one, and what the
         block does with them is left to its own submission."""
-        prev = self.embedding.prev_history(cache, input_ids.shape[0])
-        emb = self.embedding(input_ids, cache, table, prev=prev, ahead=True)
+        eff_ids = input_ids
+        if (isinstance(mask, mx.array) and mask.ndim == 2
+                and mask.shape == input_ids.shape):
+            eff_ids = mx.where(mask, input_ids, self.embedding.eos_token_id)
+        prev = self.embedding.prev_history(cache, eff_ids.shape[0])
+        emb = self.embedding(eff_ids, cache, table, prev=prev, ahead=True)
         object.__setattr__(self, "_rows_ahead", (input_ids, emb))
         if not self.embedding.reads_ahead(table):
             mx.async_eval(emb)
@@ -6131,9 +6759,14 @@ class PLELayer(nn.Module):
             emb = kept[1][:, :T]
         else:
             # A decode step or a narrow prefill of a streamed table: the
-            # row read goes out as the block is built.
+            # row read goes out as the block is built. Mask left-padding to
+            # EOS so batched cold prefill matches single-row n-gram hashes.
+            eff_ids = input_ids
+            if (isinstance(mask, mx.array) and mask.ndim == 2
+                    and mask.shape == input_ids.shape):
+                eff_ids = mx.where(mask, input_ids, self.embedding.eos_token_id)
             emb = self.embedding(
-                input_ids, cache, table, prev=prev,
+                eff_ids, cache, table, prev=prev,
                 ahead=(gdn_sink is None and cache is not None
                        and not self.training and _ple_early()))
             if gdn_sink is not None:
@@ -6389,13 +7022,15 @@ _QKVZ_CODECS = frozenset({"q8_0", "q6_k", "q5_k", "q4_k"})
 
 
 def _join_qkvz_rows(gdn) -> bool:
-    """Arm a GDN layer's one-row in_proj_qkv and in_proj_z as one call on
-    the file's merged attn_qkv_gate rows, which the two members view
+    """Arm a GDN layer's in_proj_qkv and in_proj_z as one call on the
+    file's merged attn_qkv_gate rows, which the two members view
     (gguf_layout.take_joined_rows): no copy, no added memory, the bits of
-    the two calls. ``GMLX_Q4_QKVZ_ROWS=0`` keeps the two calls."""
+    the two calls. Supports k-quant and flat half-float linears.
+    ``GMLX_Q4_QKVZ_ROWS=0`` keeps the two calls."""
     from gmlx.envflags import env_bool
     from gmlx.load.gguf_layout import take_joined_rows
-    from gmlx.load.row_fusion import view_kquant_rows
+    from gmlx.load.planar_int8 import KQuantInt8Linear, view_int8_rows
+    from gmlx.load.row_fusion import view_float_rows, view_kquant_rows
 
     if "_qkvz_rows" in gdn.__dict__:
         return True
@@ -6409,8 +7044,18 @@ def _join_qkvz_rows(gdn) -> bool:
     if merged is None or not env_bool("GMLX_Q4_QKVZ_ROWS", True):
         return False
     fused = view_kquant_rows((qm, zm), merged, gdn.hidden_size)
-    if fused is None or fused.kquant_type not in _QKVZ_CODECS:
-        return False
+    if fused is not None:
+        if fused.kquant_type not in _QKVZ_CODECS:
+            return False
+    elif type(qm) is KQuantInt8Linear and type(zm) is KQuantInt8Linear:
+        merged_qs = take_joined_rows(qm.qscale, zm.qscale)
+        fused = view_int8_rows((qm, zm), merged, merged_qs)
+        if fused is None:
+            return False
+    else:
+        fused = view_float_rows((qm, zm), merged, (nn.Linear, _F32RowLinear))
+        if fused is None:
+            return False
     fused.eval()
     gdn.__dict__["_qkvz_rows"] = (fused, wq.shape[0], qm, zm, wq, wz)
     return True
@@ -6447,12 +7092,13 @@ def prepare_runtime(model) -> dict:
             counts["gdn_fused_verify"] += int(fused_verify)
             if fused and cat_ba and _gp._gdn_try_cat_ba(m):
                 counts["gdn_ba_cat"] += 1
-            if fused and _join_qkvz_rows(m):
-                counts["gdn_qkvz_rows"] = counts.get("gdn_qkvz_rows", 0) + 1
+    counts["f32_row_linear"] = _f32_row_linears(model)
+    for m in model.modules():
+        if isinstance(m, GatedDeltaNet) and fused and _join_qkvz_rows(m):
+            counts["gdn_qkvz_rows"] = counts.get("gdn_qkvz_rows", 0) + 1
     from gmlx.load.gguf_layout import clear_joined_rows
 
     clear_joined_rows()
-    counts["f32_row_linear"] = _f32_row_linears(model)
     # On qwen4exp blocks with q8_0 routed experts and a half-float shared
     # expert, _moe_tail_kern (1 row) and _moe_down_tail_kern (2..8 rows when
     # inter is a non-zero multiple of 256) fuse the HC combine; from 9 rows
@@ -6625,21 +7271,30 @@ class DecoderLayer(nn.Module):
 
     def __call__(self, h, input_ids: mx.array, mask=None, cache=None,
                  ple_table=None, gdn_sink=None, positions=None,
-                 fold=None, pend: bool = False):
+                 fold=None, pend: bool = False, kq_fold: bool = False):
         """``h``: the streams, or the layer before's last combine as a
         _Pending, which the first mixer folds in. ``fold``: the form of
         hc_fold the model read for this forward of one row, or None for
-        no fold. With ``pend`` this layer's last combine may come back as
-        a _Pending."""
+        no fold. ``kq_fold``: fold combines into kq.hc_lowrank_mix for
+        1 to 16 rows. With ``pend`` this layer's last combine may come
+        back as a _Pending."""
         comb = None
         if isinstance(h, _Pending):
+            rows_p = h.h.shape[0] * h.h.shape[1]
             prefill_pend = (
                 not self.training and not _prof_on(h.h.shape[1])
-                and h.h.shape[0] * h.h.shape[1] > 16
+                and rows_p > 16
                 and self.hc_attn.fold_prefill_ok(
                     h.h.dtype, h.h.shape[2], h.h.shape[3]))
+            kq_pend = (
+                kq_fold and not self.training and not _prof_on(h.h.shape[1])
+                and 1 <= rows_p <= 16
+                and (h.h.dtype == mx.float32
+                     or (rows_p > 8 and _kq_hc_mix_can_combine_half()
+                         and h.h.dtype == self.hc_attn.norm.weight.dtype))
+                and self.hc_attn.kq_foldable())
             if ("ple" in self or self.training or _prof_on(h.h.shape[1])
-                    or (fold is None and not prefill_pend)):
+                    or (fold is None and not kq_pend and not prefill_pend)):
                 h = h.resolve(kern=not self.training)
             else:
                 comb, h = h, h.h
@@ -6661,7 +7316,7 @@ class DecoderLayer(nn.Module):
                and not self.training and _mixed16() else None)
         if comb is not None:
             h, mixed, inject = _mix_after(self.hc_attn, *comb, x16=x16,
-                                          form=fold)
+                                          form=fold, kq_fold=kq_fold)
         else:
             mixed, inject = self.hc_attn(h, x16=x16)
         if prof:
@@ -6678,10 +7333,16 @@ class DecoderLayer(nn.Module):
             t0 = _prof_mark("gdn" if self.is_linear else "attn", li, out, t0)
         if not prof:
             h, mixed, inject = _mix_after(self.hc_ffn, h, out, inject,
-                                          kern=not self.training, form=fold)
+                                          kern=not self.training, form=fold,
+                                          kq_fold=kq_fold)
             return _mlp_combine(
                 self, h, mixed, inject, kern=not self.training,
                 pend=pend and (fold is not None
+                               or (kq_fold and 1 <= h.shape[0] * h.shape[1] <= 16
+                                   and (h.dtype == mx.float32
+                                        or (h.shape[0] * h.shape[1] > 8
+                                            and _kq_hc_mix_can_combine_half()
+                                            and h.dtype == self.hc_ffn.norm.weight.dtype)))
                                or (h.shape[0] * h.shape[1] > 16
                                    and h.dtype in (mx.float16, mx.bfloat16)
                                    and _hc_kerns() is not None)))
@@ -6737,9 +7398,21 @@ class Qwen4ExpModel(nn.Module):
             self.__dict__["_hc_fold_next"] = c
         return c[1]
 
+    def _kq_fold_next(self) -> tuple:
+        """Per layer, whether its last combine may fold into the next layer's
+        hc_attn via kq.hc_lowrank_mix(combine_out=..., combine_inj=...)."""
+        c = self.__dict__.get("_hc_kq_fold_next")
+        if c is None or c[0] != _VERIFY_EPOCH:
+            ls = self.layers
+            c = (_VERIFY_EPOCH, tuple(
+                i + 1 < len(ls) and "ple" not in ls[i + 1]
+                and ls[i + 1].hc_attn.kq_foldable() for i in range(len(ls))))
+            self.__dict__["_hc_kq_fold_next"] = c
+        return c[1]
+
     def __call__(self, inputs: mx.array, cache=None, input_embeddings=None,
                  return_streams: bool = False, gdn_sink=None, position_ids=None,
-                 capture=None):
+                 capture=None, keep_last: int | None = None):
         """``capture`` is ``(layer_ids, sink)``: the output of each listed
         layer, averaged over its streams, is appended to ``sink`` (the
         DFlash drafter's taps, llama.cpp's hc_stream_mean)."""
@@ -6781,11 +7454,18 @@ class Qwen4ExpModel(nn.Module):
         if pipeline and _ple_early():
             for layer, c in zip(self.layers, cache):
                 if "ple" in layer:
-                    layer.ple.rows_ahead(inputs, c, table)
+                    layer.ple.rows_ahead(inputs, c, table, mask=ssm_mask)
         # Read once a forward, so the records off cost a layer one test; a
         # weight swap inside a layer call still turns them off at once.
         decode = (_DECODE_FUSED is not False and gdn_sink is None and T == 1
-                  and 1 <= B <= 16 and _decode_fused())
+                  and 1 <= B <= 16 and _decode_fused(B))
+        db = None
+        if (vb is None and decode and not self.training
+                and not _prof_on(1) and not _VERIFY_BLOCKED):
+            db = _vb.begin_decode(B)
+            if db is not None:
+                vb = db
+                vb.submit([h])
         # One plain row: a layer's last combine goes to the next layer's
         # mixer as a _Pending (HyperConnection.fold), where that layer
         # takes the plain call below, has no PLE block and no tap reads
@@ -6794,158 +7474,207 @@ class Qwen4ExpModel(nn.Module):
                 and T == 1 and B == 1 and not pipeline
                 and not vpipe and not self.training else None)
         nxt = self._fold_next() if fold is not None else None
+        kq_fold = (gdn_sink is None and 1 <= B * T <= 16
+                   and not pipeline and not vpipe and not self.training
+                   and _kq_hc_mix_has_combine())
+        kq_nxt = self._kq_fold_next() if kq_fold else None
         from gmlx.upstream.gdn_patches import _mask_excludes_nothing as _gdn_noop
         n_layers = len(self.layers)
-        for li, (layer, c) in enumerate(zip(self.layers, cache)):
-            mask = ssm_mask if layer.is_linear else fa_mask
-            ssm_ok = (mask is None or (isinstance(mask, mx.array)
-                                       and _gdn_noop(mask, c)))
-            if vb is not None:
-                vb.layer(li)
-                if li == self.fa_idx:
-                    # Here, not ahead of the first layer: the GPU runs the
-                    # layers below while the host prepares.
-                    _vb.prepare(_bound_prepare, self, cache,
-                                h.h if isinstance(h, _Pending) else h, vb)
-            if (_VERIFY_LAYER_HOOK is not None and gdn_sink is not None
-                    and not (vb is not None and vb.live)):
-                # Not under a bound verify: a mark is a lazy node, the
-                # session sets its own boundaries, and a streamed mark's
-                # submit would read the session's open buffer.
-                if isinstance(h, _Pending):
-                    h = h.resolve()
-                h = _VERIFY_LAYER_HOOK(li, h)
-            next_gdn_fold = (
-                fold is not None and nxt[li] and li + 1 < n_layers
-                and li not in cap_ids
-                and self.layers[li + 1].is_linear
-                and "ple" not in self.layers[li + 1])
-            if (gdn_sink is not None and layer.is_linear and ssm_ok
-                    and B * T <= 16 and "ple" in layer and _verify_fused()
-                    and not _prof_on(T)):
-                if isinstance(h, _Pending):
-                    h = h.resolve()
-                # The PLE block as the plain call runs it (or as its
-                # record), then the rest of the layer through its record.
+        try:
+            li = 0
+            while li < n_layers:
+                if (db is not None and db.live and decode
+                        and not _VERIFY_BLOCKED and not cap_ids):
+                    consumed, h = _try_bound_gdn_chain(
+                        self, li, h, cache, ssm_mask, fold, nxt, kq_fold,
+                        kq_nxt, cap_ids, db, _gdn_noop,
+                    )
+                    if consumed > 0:
+                        li += consumed
+                        continue
+                layer = self.layers[li]
+                c = cache[li]
+                mask = ssm_mask if layer.is_linear else fa_mask
+                ssm_ok = (mask is None or (isinstance(mask, mx.array)
+                                           and _gdn_noop(mask, c)))
                 if vb is not None:
-                    # The block submits its table rows through mlx.
-                    vb.flush()
-                hp = layer.ple(
-                    h, inputs, c, table, mask, gdn_sink=gdn_sink,
-                    record=(functools.partial(_fused_ple_verify, layer)
-                            if _fused_whole() and B == 1 else None))
-                out = _fused_gdn_verify(layer, hp, c, gdn_sink)
-                if out is None:
-                    kern = not layer.training
-                    mixed, inject = layer.hc_attn(hp)
-                    gout = layer.linear_attn(
-                        mixed, mask=None, cache=c, gdn_sink=gdn_sink,
-                        stream_dtype=_gdn_stream(layer, hp, mixed))
-                    out, mixed, inject = _mix_after(
-                        layer.hc_ffn, hp, gout, inject, kern=kern)
-                    out = _mlp_combine(layer, out, mixed, inject,
-                                       kern=kern)
-                h = out
-                if li in cap_ids:
-                    cap_sink.append(h.mean(axis=2))
-                if vpipe and (li + 1) % vpipe == 0 and li + 1 < len(self.layers):
-                    mx.async_eval(h, *(cap_sink or ()))
-                continue
-            if (gdn_sink is not None and layer.is_linear and ssm_ok
-                    and B * T <= 16 and "ple" not in layer
-                    and _verify_fused()):
-                if isinstance(h, _Pending):
-                    h = h.resolve()
-                out = _fused_gdn_verify(layer, h, c, gdn_sink)
-                if out is not None:
-                    h = out
-                    if li in cap_ids:
-                        cap_sink.append(h.mean(axis=2))
-                    if vpipe and (li + 1) % vpipe == 0 and li + 1 < len(self.layers):
-                        mx.async_eval(h, *(cap_sink or ()))
-                    continue
-            elif (gdn_sink is not None and not layer.is_linear and B * T <= 16
-                    and "ple" not in layer
-                    and type(c) in (QSAKVCache, BatchQSAKVCache)
-                    and "indexer" in layer.self_attn and _verify_fused_qsa()):
-                if isinstance(h, _Pending):
-                    h = h.resolve()
-                out = _fused_qsa_verify(layer, h, c, mask, position_ids)
-                if out is not None:
-                    h = out
-                    if li in cap_ids:
-                        cap_sink.append(h.mean(axis=2))
-                    if vpipe and (li + 1) % vpipe == 0 and li + 1 < len(self.layers):
-                        mx.async_eval(h, *(cap_sink or ()))
-                    continue
-            elif decode and c is not None and not _VERIFY_BLOCKED:
-                out = None
-                if layer.is_linear and ssm_ok:
-                    if "ple" in layer:
-                        if isinstance(h, _Pending):
-                            h = h.resolve()
-                        hp = layer.ple(h, inputs, c, table, mask)
-                    else:
-                        hp = h
-                    out = _fused_gdn_decode(layer, hp, c, pend=next_gdn_fold,
-                                            fold=fold)
-                    if out is None and "ple" in layer:
-                        # The PLE block has run: the rest of the layer.
+                    vb.layer(li)
+                    if li == self.fa_idx and type(c) is QSAKVCache:
+                        # Here, not ahead of the first layer: the GPU runs the
+                        # layers below while the host prepares.
+                        _vb.prepare(_bound_prepare, self, cache,
+                                    h.h if isinstance(h, _Pending) else h, vb)
+                if (_VERIFY_LAYER_HOOK is not None and gdn_sink is not None
+                        and not (vb is not None and vb.live)):
+                    # Not under a bound verify: a mark is a lazy node, the
+                    # session sets its own boundaries, and a streamed mark's
+                    # submit would read the session's open buffer.
+                    if isinstance(h, _Pending):
+                        h = h.resolve()
+                    h = _VERIFY_LAYER_HOOK(li, h)
+                next_qsa_fold = (
+                    kq_fold and kq_nxt[li]
+                    and li + 1 < n_layers
+                    and li not in cap_ids
+                    and not self.layers[li + 1].is_linear
+                    and "ple" not in self.layers[li + 1]
+                    and type(cache[li + 1]) is BatchQSAKVCache
+                    and "indexer" in self.layers[li + 1].self_attn)
+                next_gdn_fold = (
+                    next_qsa_fold
+                    or (((fold is not None and nxt[li]) or (kq_fold and kq_nxt[li]))
+                        and li + 1 < n_layers
+                        and li not in cap_ids
+                        and self.layers[li + 1].is_linear
+                        and "ple" not in self.layers[li + 1]))
+                if (gdn_sink is not None and layer.is_linear and ssm_ok
+                        and B * T <= 16 and "ple" in layer and _verify_fused()
+                        and not _prof_on(T)):
+                    if isinstance(h, _Pending):
+                        h = h.resolve()
+                    # The PLE block as the plain call runs it (or as its
+                    # record), then the rest of the layer through its record.
+                    if vb is not None:
+                        # The block submits its table rows through mlx.
+                        vb.flush()
+                    hp = layer.ple(
+                        h, inputs, c, table, mask, gdn_sink=gdn_sink,
+                        record=(functools.partial(_fused_ple_verify, layer)
+                                if _fused_whole() and B == 1 else None))
+                    out = _fused_gdn_verify(layer, hp, c, gdn_sink)
+                    if out is None:
+                        kern = not layer.training
                         mixed, inject = layer.hc_attn(hp)
                         gout = layer.linear_attn(
-                            mixed, mask=None, cache=c,
+                            mixed, mask=None, cache=c, gdn_sink=gdn_sink,
                             stream_dtype=_gdn_stream(layer, hp, mixed))
                         out, mixed, inject = _mix_after(
-                            layer.hc_ffn, hp, gout, inject,
-                            kern=not layer.training)
+                            layer.hc_ffn, hp, gout, inject, kern=kern)
                         out = _mlp_combine(layer, out, mixed, inject,
-                                           kern=not layer.training)
-                elif (not layer.is_linear and "ple" not in layer
+                                           kern=kern)
+                    h = out
+                    if li in cap_ids:
+                        cap_sink.append(h.mean(axis=2))
+                    if vpipe and (li + 1) % vpipe == 0 and li + 1 < len(self.layers):
+                        mx.async_eval(h, *(cap_sink or ()))
+                    li += 1
+                    continue
+                if (gdn_sink is not None and layer.is_linear and ssm_ok
+                        and B * T <= 16 and "ple" not in layer
+                        and _verify_fused()):
+                    if isinstance(h, _Pending):
+                        h = h.resolve()
+                    out = _fused_gdn_verify(layer, h, c, gdn_sink)
+                    if out is not None:
+                        h = out
+                        if li in cap_ids:
+                            cap_sink.append(h.mean(axis=2))
+                        if vpipe and (li + 1) % vpipe == 0 and li + 1 < len(self.layers):
+                            mx.async_eval(h, *(cap_sink or ()))
+                        li += 1
+                        continue
+                elif (gdn_sink is not None and not layer.is_linear and B * T <= 16
+                        and "ple" not in layer
                         and type(c) in (QSAKVCache, BatchQSAKVCache)
-                        and "indexer" in layer.self_attn):
+                        and "indexer" in layer.self_attn and _verify_fused_qsa()):
                     if isinstance(h, _Pending):
                         h = h.resolve()
                     out = _fused_qsa_verify(layer, h, c, mask, position_ids)
-                if out is not None:
-                    h = out
-                    if li in cap_ids:
-                        if isinstance(h, _Pending):
+                    if out is not None:
+                        h = out
+                        if li in cap_ids:
+                            cap_sink.append(h.mean(axis=2))
+                        if vpipe and (li + 1) % vpipe == 0 and li + 1 < len(self.layers):
+                            mx.async_eval(h, *(cap_sink or ()))
+                        li += 1
+                        continue
+                elif decode and c is not None and not _VERIFY_BLOCKED:
+                    out = None
+                    if layer.is_linear and ssm_ok:
+                        if "ple" in layer:
+                            if isinstance(h, _Pending):
+                                h = h.resolve()
+                            if vb is not None:
+                                vb.flush()
+                            hp = layer.ple(h, inputs, c, table, mask)
+                        else:
+                            hp = h
+                        out = _fused_gdn_decode(layer, hp, c, pend=next_gdn_fold,
+                                                fold=fold, kq_fold=kq_fold)
+                        if out is None and "ple" in layer:
+                            # The PLE block has run: the rest of the layer.
+                            x16 = ([] if B == 1 and _mixed16() else None)
+                            mixed, inject = layer.hc_attn(hp, x16=x16)
+                            gout = layer.linear_attn(
+                                mixed, mask=None, cache=c,
+                                stream_dtype=_gdn_stream(layer, hp, mixed),
+                                x16=x16[0] if x16 else None)
+                            out, mixed, inject = _mix_after(
+                                layer.hc_ffn, hp, gout, inject,
+                                kern=not layer.training, form=fold,
+                                kq_fold=kq_fold)
+                            out = _mlp_combine(layer, out, mixed, inject,
+                                               kern=not layer.training,
+                                               pend=next_gdn_fold)
+                    elif (not layer.is_linear and "ple" not in layer
+                            and type(c) in (QSAKVCache, BatchQSAKVCache)
+                            and "indexer" in layer.self_attn):
+                        if isinstance(h, _Pending) and not (
+                                kq_fold and isinstance(c, BatchQSAKVCache)):
                             h = h.resolve()
-                        cap_sink.append(h.mean(axis=2))
-                    continue
-            h_cur = h.h if isinstance(h, _Pending) else h
-            prefill_pend = (
-                gdn_sink is None and B * T > 16
-                and not self.training and not _prof_on(T)
-                and li + 1 < n_layers
-                and "ple" not in self.layers[li + 1]
-                and li not in cap_ids
-                and self.layers[li + 1].hc_attn.fold_prefill_ok(
-                    h_cur.dtype, h_cur.shape[2], h_cur.shape[3]))
-            pend = ((fold is not None and nxt[li] and li not in cap_ids)
-                    or prefill_pend)
-            h = layer(h, inputs, mask=mask, cache=c, ple_table=table,
-                      gdn_sink=gdn_sink, positions=position_ids, fold=fold,
-                      pend=pend)
-            if isinstance(h, _Pending) and not pend:
-                h = h.resolve()
-            tap = h.mean(axis=2) if li in cap_ids else None
-            if tap is not None:
-                cap_sink.append(tap)
-            if pipeline and (li != lazy or tap is not None):
-                # A tap goes with its layer: left lazy, it would hold the
-                # layer's streams to the forward's end.
-                if isinstance(h, _Pending):
-                    mx.async_eval(h.h, h.out, h.inject)
-                else:
-                    mx.async_eval(*((h,) if tap is None else (h, tap)))
-                # The clear a chunk before this one left for the GPU's
-                # next work (gmlx.gen.deferred_clear).
-                deferred_clear.run()
-            elif vpipe and (li + 1) % vpipe == 0 and li + 1 < len(self.layers):
-                mx.async_eval(h, *(cap_sink or ()))
+                        out = _fused_qsa_verify(
+                            layer, h, c, mask, position_ids,
+                            pend=next_gdn_fold if isinstance(c, BatchQSAKVCache) else False,
+                            kq_fold=kq_fold and isinstance(c, BatchQSAKVCache))
+                    if out is not None:
+                        h = out
+                        if li in cap_ids:
+                            if isinstance(h, _Pending):
+                                h = h.resolve()
+                            cap_sink.append(h.mean(axis=2))
+                        li += 1
+                        continue
+                h_cur = h.h if isinstance(h, _Pending) else h
+                prefill_pend = (
+                    gdn_sink is None and B * T > 16
+                    and not self.training and not _prof_on(T)
+                    and li + 1 < n_layers
+                    and "ple" not in self.layers[li + 1]
+                    and li not in cap_ids
+                    and self.layers[li + 1].hc_attn.fold_prefill_ok(
+                        h_cur.dtype, h_cur.shape[2], h_cur.shape[3]))
+                pend = ((fold is not None and nxt[li] and li not in cap_ids)
+                        or (kq_fold and kq_nxt[li] and li not in cap_ids)
+                        or prefill_pend)
+                h = layer(h, inputs, mask=mask, cache=c, ple_table=table,
+                          gdn_sink=gdn_sink, positions=position_ids, fold=fold,
+                          pend=pend, kq_fold=kq_fold)
+                if isinstance(h, _Pending) and not pend:
+                    h = h.resolve()
+                tap = h.mean(axis=2) if li in cap_ids else None
+                if tap is not None:
+                    cap_sink.append(tap)
+                if pipeline and (li != lazy or tap is not None):
+                    # A tap goes with its layer: left lazy, it would hold the
+                    # layer's streams to the forward's end.
+                    if isinstance(h, _Pending):
+                        mx.async_eval(h.h, h.out, h.inject)
+                    else:
+                        mx.async_eval(*((h,) if tap is None else (h, tap)))
+                    # The clear a chunk before this one left for the GPU's
+                    # next work (gmlx.gen.deferred_clear).
+                    deferred_clear.run()
+                elif vpipe and (li + 1) % vpipe == 0 and li + 1 < len(self.layers):
+                    mx.async_eval(h, *(cap_sink or ()))
+                li += 1
+        finally:
+            if db is not None:
+                _vb.end(db)
         if isinstance(h, _Pending):
             h = h.resolve()
+        if (keep_last is not None and keep_last > 0 and not return_streams
+                and h.shape[1] > keep_last):
+            h = h[:, -int(keep_last):, :, :]
         out = self.hc_head(h)
         if return_streams:
             return out, h
@@ -6953,6 +7682,8 @@ class Qwen4ExpModel(nn.Module):
 
 
 class Model(nn.Module):
+    supports_logits_to_keep = True
+
     def __init__(self, args: ModelArgs):
         super().__init__()
         self.args = args
@@ -6961,8 +7692,13 @@ class Model(nn.Module):
         if not args.tie_word_embeddings:
             self.lm_head = nn.Linear(args.hidden_size, args.vocab_size, bias=False)
 
-    def __call__(self, inputs: mx.array, cache=None, input_embeddings=None):
-        out = self.model(inputs, cache, input_embeddings=input_embeddings)
+    def __call__(self, inputs: mx.array, cache=None, input_embeddings=None,
+                 logits_to_keep: Optional[int] = None):
+        if logits_to_keep and int(logits_to_keep) > 0:
+            out = self.model(inputs, cache, input_embeddings=input_embeddings,
+                             keep_last=int(logits_to_keep))
+        else:
+            out = self.model(inputs, cache, input_embeddings=input_embeddings)
         if self.args.tie_word_embeddings:
             return self.model.embed_tokens.as_linear(out)
         return self.lm_head(out)
@@ -6987,7 +7723,9 @@ class Model(nn.Module):
         caches: List[Any] = []
         for layer in self.layers:
             if layer.is_linear:
-                caches.append(ArraysCache(size=4 if "ple" in layer else 2))
+                caches.append(
+                    ArraysCache(size=4 if "ple" in layer else 2, pooled=True)
+                )
             elif layer.self_attn.ratio > 0:
                 c = QSAKVCache(layer.self_attn.ratio)
                 c.dense_lift = self.model._qsa_dense_batch

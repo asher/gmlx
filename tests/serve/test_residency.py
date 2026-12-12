@@ -1576,17 +1576,18 @@ def test_a_plain_build_whose_table_brings_it_under_prices_the_resident_experts(
 
 
 @pytest.mark.parametrize("budget_gb,cached,holds", [
-    (200, True, True), (140, True, False), (200, False, False)])
-def test_a_build_holds_the_per_layer_table_inside_the_budget_from_the_cache(
+    (200, True, True), (200, False, True), (140, True, False),
+    (140, False, False)])
+def test_a_build_holds_the_per_layer_table_inside_the_budget(
         monkeypatch, caplog, budget_gb, cached, holds):
     """The 150 GB file under a 160 GB stream budget, whose check clears the
-    whole set: the load holds its 30 GB per-layer table only when the
+    whole set: a serve build holds its 30 GB per-layer table whenever the
     loaded models stay inside the pool's budget with it (the 120 GB
-    footprint and the table: 150 GB), and the page cache holds it, since
-    a table read from the disk before the first token costs seconds a
-    load that reads it from the file starts without. Otherwise the load
-    reads the table from the file, as main does: the same price, the
-    same credit, and the same line."""
+    footprint and the table: 150 GB), whether or not the OS page cache
+    already holds the file, so a long-lived server does not stay on
+    disk-backed table gathers after a cold start. Over the pool's budget
+    the load reads the table from the file, with the same price, credit,
+    and log line."""
     import gmlx.serve.capacity as cap
     import gmlx.stream.table_stream as ts
 
@@ -1607,8 +1608,7 @@ def test_a_build_holds_the_per_layer_table_inside_the_budget_from_the_cache(
     line = ("[stream] a.gguf: per-layer embedding table of "
             f"{30 * GB / 1e9:.1f} GB offloaded to disk")
     assert caplog.text.count(line) == (0 if holds else 1)
-    why = ("the page cache does not hold it" if not cached
-           else "with it, the loaded models pass the "
+    why = (f"with it, the loaded models pass the "
            f"{budget_gb * GB / 1e9:.1f} GB budget")
     assert caplog.text.count(why) == (0 if holds else 1)
 

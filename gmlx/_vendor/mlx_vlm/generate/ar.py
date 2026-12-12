@@ -946,6 +946,25 @@ def _is_batch_cache_entry(entry) -> bool:
     )
 
 
+# gmlx: helper for no-copy batch cache evaluation.
+def _collect_no_copy_eval(entry, out: list) -> bool:
+    """Collect arrays to batch-evaluate for cache types whose extend/filter do
+    not create temporary whole-layer copies (pooled ArraysCache and row-list
+    BatchQSAKVCache). Returns True if handled."""
+    if getattr(entry, "is_pooled", False):
+        out.extend(entry.pool_eval_arrays())
+        return True
+    if getattr(entry, "holds_row_caches", False):
+        for r in entry.rows:
+            for v in (getattr(r, "__dict__", None) or {}).values():
+                if isinstance(v, mx.array):
+                    out.append(v)
+                elif isinstance(v, (tuple, list)):
+                    out.extend(a for a in v if isinstance(a, mx.array))
+        return True
+    return False
+
+
 def _extend_cache(cache_a, cache_b):
     """Extend cache_a with cache_b along the batch dimension."""
     if not cache_a:
@@ -953,6 +972,9 @@ def _extend_cache(cache_a, cache_b):
     if not cache_b:
         return cache_a
     extended = []
+    # gmlx: pooled ArraysCache and row-list BatchQSAKVCache do not allocate
+    # temporary whole-layer copies, so evaluate all of them in one batch.
+    pooled_eval = []
     for ca, cb in zip(cache_a, cache_b):
         if not _is_batch_cache_entry(ca) and hasattr(ca.__class__, "merge"):
             ca = ca.__class__.merge([ca])
@@ -962,10 +984,13 @@ def _extend_cache(cache_a, cache_b):
             if not callable(getattr(entry, "extend", None)):
                 raise ValueError(f"{type(entry)} does not yet support batching")
         ca.extend(cb)
-        # gmlx: one layer's joined copy at a time, not every layer's at the
-        # next step.
-        _eval_cache(ca)
+        if not _collect_no_copy_eval(ca, pooled_eval):
+            # gmlx: one layer's joined copy at a time, not every layer's at the
+            # next step.
+            _eval_cache(ca)
         extended.append(ca)
+    if pooled_eval:
+        mx.eval(pooled_eval)
     return extended
 
 
@@ -1314,7 +1339,13 @@ class GenerationBatch:
         return len(self.uids)
 
     def cache_states(self):
-        return [c.state for c in self.prompt_cache if hasattr(c, "state")]
+        # gmlx: pooled ArraysCache returns its backing pools directly so
+        # periodic async_eval does not materialize gathered copies.
+        return [
+            c.pool_eval_arrays() if getattr(c, "is_pooled", False) else c.state
+            for c in self.prompt_cache
+            if hasattr(c, "state")
+        ]
 
     def _ensure_logits_processor_slots(self, *, force: bool = False):
         if not (force or (self.logits_processors and any(self.logits_processors))):
@@ -1388,6 +1419,14 @@ class GenerationBatch:
                 mx.async_eval(*pending)
             out = self._emit(*owed)
             self._kq_owed = None
+            # gmlx: mirror lazy penalty tokens if the previous _emit failed.
+            owed_quiet = getattr(self, "_kq_owed_lazy_quiet", None)
+            self._kq_owed_lazy_quiet = None
+            if owed_quiet is not None:
+                self._ensure_token_context()
+                for i, token in enumerate(out[0]):
+                    if i not in owed_quiet:
+                        self.token_context[i].append(token)
             return out
         self._current_tokens = self._next_tokens
         self._current_lps = self._next_lps
@@ -1403,8 +1442,17 @@ class GenerationBatch:
             self._next_top_lp = None
             self._next_raw = None
             self._kq_owed = (inputs, self._current_lps, prev_top_idx, prev_top_lp)
+            self._kq_owed_lazy_quiet = None
             out = self._emit(inputs, self._current_lps, prev_top_idx, prev_top_lp)
             self._kq_owed = None
+            # gmlx: settle completed bound-decode buffers before final emit.
+            _vb_mod = sys.modules.get("gmlx.models.qwen4_exp.verify_bound")
+            if _vb_mod is not None:
+                try:
+                    _vb_mod.check()
+                except BaseException as e:
+                    _mark_broken(e, self.uids)
+                    raise
             return out
 
         fwd_kwargs = {}
@@ -1435,6 +1483,11 @@ class GenerationBatch:
                 fused = False
             else:
                 fused = True
+            # gmlx: lazy penalty states recorded by _forward_and_sample.
+            lazy_proc_states = getattr(self, "_kq_lazy_proc_states", ())
+            lazy_proc_quiet = getattr(self, "_kq_lazy_proc_quiet", None)
+            self._kq_lazy_proc_states = ()
+            self._kq_lazy_proc_quiet = None
         except BaseException as e:
             _mark_broken(e, self.uids)
             raise
@@ -1444,9 +1497,18 @@ class GenerationBatch:
             self._next_top_idx = None
             self._next_top_lp = None
             self._kq_owed = (inputs, None, None, None)
+            self._kq_owed_lazy_quiet = None
             mx.async_eval(self._next_tokens)
             out = self._emit(inputs, None, None, None)
             self._kq_owed = None
+            # gmlx: non-blockingly reap completed bound-decode buffers and surface Metal errors.
+            _vb_mod = sys.modules.get("gmlx.models.qwen4_exp.verify_bound")
+            if _vb_mod is not None:
+                try:
+                    _vb_mod.poll()
+                except BaseException as e:
+                    _mark_broken(e, self.uids)
+                    raise
             return out
 
         self._next_tokens = sampled
@@ -1454,6 +1516,9 @@ class GenerationBatch:
         prev_top_lp = self._next_top_lp
 
         eval_targets = [self._next_tokens]
+        if lazy_proc_states:
+            # gmlx: keep lazy penalty counts bounded in graph depth.
+            eval_targets.extend(lazy_proc_states)
         if wants_lp:
             self._next_lps = raw[mx.arange(sampled.shape[0]), sampled]
             eval_targets.append(self._next_lps)
@@ -1475,9 +1540,26 @@ class GenerationBatch:
         # gmlx: the new sample is in place. A failure from here on owes
         # ``inputs``, which the next call returns without a forward.
         self._kq_owed = (inputs, self._current_lps, prev_top_idx, prev_top_lp)
+        self._kq_owed_lazy_quiet = lazy_proc_quiet
         mx.async_eval(*eval_targets)
         out = self._emit(inputs, self._current_lps, prev_top_idx, prev_top_lp)
         self._kq_owed = None
+        self._kq_owed_lazy_quiet = None
+        # gmlx: non-blockingly reap completed bound-decode buffers and surface Metal errors.
+        _vb_mod = sys.modules.get("gmlx.models.qwen4_exp.verify_bound")
+        if _vb_mod is not None:
+            try:
+                _vb_mod.poll()
+            except BaseException as e:
+                _mark_broken(e, self.uids)
+                raise
+        if lazy_proc_quiet is not None:
+            # gmlx: mirror the emitted tokens into token_context after the
+            # overlapped GPU sync so later non-lazy rows see exact history.
+            self._ensure_token_context()
+            for i, token in enumerate(out[0]):
+                if i not in lazy_proc_quiet:
+                    self.token_context[i].append(token)
         return out
 
     def _ends_on_this_emit(self) -> bool:
@@ -1506,30 +1588,59 @@ class GenerationBatch:
             logits = logits[:, -1, :]
         raw = raw_logprobs(logits) if (wants_lp or k) else None
 
+        lazy_proc_states: list = []
+        lazy_proc_quiet = None
         if self.logits_processors and any(self.logits_processors):
-            last_tokens = inputs.tolist()
-            self._ensure_token_context()
-            for i, token in enumerate(last_tokens):
-                # gmlx: a speaking row's processors read its text slots
-                # only, not its marker or its frames.
-                if i not in quiet:
-                    self.token_context[i].append(token)
+            # gmlx: when every active processor supports lazy GPU updates
+            # (OutputPenalty with unbounded context), skip the pre-eval
+            # inputs.tolist() sync so async_eval keeps CPU/GPU overlap intact.
+            all_lazy = all(
+                callable(getattr(p, "can_step_array", None)) and p.can_step_array()
+                for procs in self.logits_processors
+                for p in (procs or ())
+            )
+            if all_lazy:
+                processed_logits = []
+                for i in range(logits.shape[0]):
+                    sample_logits = logits[i : i + 1]
+                    processors = self.logits_processors[i] or []
+                    if processors:
+                        tok_i = inputs[i : i + 1]
+                        for processor in processors:
+                            if i in quiet:
+                                sample_logits = processor.apply_only(sample_logits)
+                            else:
+                                sample_logits, st = processor.step_array(
+                                    tok_i, sample_logits
+                                )
+                                lazy_proc_states.append(st)
+                    processed_logits.append(sample_logits)
+                logits = mx.concatenate(processed_logits, axis=0)
+                lazy_proc_quiet = quiet
+            else:
+                last_tokens = inputs.tolist()
+                self._ensure_token_context()
+                for i, token in enumerate(last_tokens):
+                    # gmlx: a speaking row's processors read its text slots
+                    # only, not its marker or its frames.
+                    if i not in quiet:
+                        self.token_context[i].append(token)
 
-            processed_logits = []
-            for i in range(logits.shape[0]):
-                sample_logits = logits[i : i + 1]
-                processors = self.logits_processors[i] or []
-                for processor in processors:
-                    if hasattr(processor, "process_last_token"):
-                        sample_logits = processor.process_last_token(
-                            last_tokens[i], sample_logits
-                        )
-                    else:
-                        sample_logits = processor(
-                            mx.array(self.token_context[i]), sample_logits
-                        )
-                processed_logits.append(sample_logits)
-            logits = mx.concatenate(processed_logits, axis=0)
+                processed_logits = []
+                for i in range(logits.shape[0]):
+                    sample_logits = logits[i : i + 1]
+                    processors = self.logits_processors[i] or []
+                    for processor in processors:
+                        if hasattr(processor, "process_last_token"):
+                            sample_logits = processor.process_last_token(
+                                last_tokens[i], sample_logits
+                            )
+                        else:
+                            sample_logits = processor(
+                                mx.array(self.token_context[i]), sample_logits
+                            )
+                    processed_logits.append(sample_logits)
+                logits = mx.concatenate(processed_logits, axis=0)
 
         row_sampler = _row_sampler(self)
         with row_sampler.bind(self.uids):
@@ -1548,6 +1659,9 @@ class GenerationBatch:
         if speaking:
             # gmlx: a frame for the rows whose next slot is one.
             sampled = _speech_rows.sample_frames(self, sampled, hidden, speaking)
+        # gmlx: expose lazy penalty state to _step for async_eval and mirroring.
+        self._kq_lazy_proc_states = tuple(lazy_proc_states)
+        self._kq_lazy_proc_quiet = lazy_proc_quiet
         return sampled, raw
 
     def _emit(self, inputs, current_lps, prev_top_idx, prev_top_lp):
@@ -1583,6 +1697,10 @@ class GenerationBatch:
             getattr(self, "_kq_owed", None),
         ]
         for c in self.prompt_cache:
+            # gmlx: avoid gather copies on pooled ArraysCache during extend/filter.
+            if getattr(c, "is_pooled", False):
+                stack.append(c.pool_eval_arrays())
+                continue
             try:
                 stack.append(c.state)
             except (AttributeError, TypeError):
@@ -1735,6 +1853,7 @@ class GenerationBatch:
 
         if not keep:
             self._kq_owed = None
+            self._kq_owed_lazy_quiet = None  # gmlx: clear pending lazy mirror
             self.prompt_cache.clear()
             self._current_tokens = None
             self._current_lps = None
@@ -1749,6 +1868,10 @@ class GenerationBatch:
             self.thinking_budget_criteria = []
             self._kq_filter_lazy = False
         else:
+            # gmlx: pooled ArraysCache filters slots in-place without copying
+            # GDN state, so batch-eval any small metadata arrays once after the
+            # loop instead of syncing 30 times per filter.
+            pooled_eval = []
             for c in self.prompt_cache:
                 try:
                     c.filter(keep_arr)
@@ -1760,13 +1883,24 @@ class GenerationBatch:
                     _mark_broken(e, self.uids)
                     failed = None
                     raise
-                # gmlx: one layer's kept rows at a time, not every layer's
-                # at the next step.
                 if failed is None:
-                    try:
-                        _eval_cache(c)
-                    except BaseException as e:
-                        failed = e
+                    if not _collect_no_copy_eval(c, pooled_eval):
+                        # gmlx: one layer's kept rows at a time, not every
+                        # layer's at the next step.
+                        try:
+                            _eval_cache(c)
+                        except BaseException as e:
+                            failed = e
+            if failed is None and pooled_eval:
+                # gmlx: route guarded eval through eval_guard so any failure drains safely.
+                from gmlx.eval_guard import guard as _eval_guard
+
+                try:
+                    _eval_guard.eval(
+                        *pooled_eval, site="batch-filter-pool", owner="owned"
+                    )
+                except BaseException as e:
+                    failed = e
             if self._next_tokens is not None:
                 self._next_tokens = self._next_tokens[keep_arr]
             if self._next_lps is not None:
@@ -1781,6 +1915,12 @@ class GenerationBatch:
                 self._kq_owed = tuple(
                     a[keep_arr] if a is not None else None for a in owed
                 )
+            # gmlx: keep pending lazy penalty quiet indices aligned with keep.
+            owed_quiet = getattr(self, "_kq_owed_lazy_quiet", None)
+            if owed_quiet is not None:
+                self._kq_owed_lazy_quiet = {
+                    new_i for new_i, old_i in enumerate(keep) if old_i in owed_quiet
+                }
             if failed is not None:
                 self._kq_filter_lazy = True
         if failed is not None:
@@ -2060,7 +2200,13 @@ class SpeculativeGenerationBatch:
         self._refresh_uids()
 
     def cache_states(self):
-        return [c.state for c in self.prompt_cache if hasattr(c, "state")]
+        # gmlx: pooled ArraysCache returns its backing pools directly so
+        # periodic async_eval does not materialize gathered copies.
+        return [
+            c.pool_eval_arrays() if getattr(c, "is_pooled", False) else c.state
+            for c in self.prompt_cache
+            if hasattr(c, "state")
+        ]
 
     def _finish_reason(self, row: int, token: int) -> Optional[str]:
         if self.stop_criteria(token):
@@ -3284,7 +3430,8 @@ class BatchGenerator:
                 and self.draft_kind == "mtp"
                 and self.draft_model is not None
                 and getattr(PromptProcessingBatch, _FULL_PREFILL_FLAG, False)
-                and prefills_one_row(self.model))
+                and (prefills_one_row(self.model)
+                     or getattr(self, "_kq_ckpt_tier", False)))
 
     def _build_mixed_prompt_batch(
         self, sequences: List[tuple]
@@ -3802,8 +3949,14 @@ class BatchGenerator:
                 if callable(cache_states):
                     mx.async_eval(cache_states())
                 else:
+                    # gmlx: avoid gather copies on pooled ArraysCache.
                     mx.async_eval(
-                        [c.state for c in self._generation_batch.prompt_cache]
+                        [
+                            c.pool_eval_arrays()
+                            if getattr(c, "is_pooled", False)
+                            else c.state
+                            for c in self._generation_batch.prompt_cache
+                        ]
                     )
                 # gmlx: book what the process held before the clear.
                 _note_own_before_clear()
@@ -3887,14 +4040,21 @@ class BatchGenerator:
 
         num_active = len(self._generation_batch)
         num_to_add = self.completion_batch_size - num_active
-        if self._unprocessed_sequences and num_to_add >= self.prefill_batch_size:
-            # Take up to prefill_batch_size pending sequences. If APC is on
-            # and at least one of them has a prefix hit, build a mixed
-            # warm/cold PromptProcessingBatch with right-padded suffixes so
-            # warm and cold rows prefill in a single forward pass.
+        # gmlx: admit whenever at least one decode slot is free, capping the
+        # prompt batch at num_to_add instead of starving until
+        # prefill_batch_size slots open.
+        if self._unprocessed_sequences and num_to_add > 0:
+            # Take up to min(prefill_batch_size, num_to_add) pending sequences.
+            # If APC is on and at least one of them has a prefix hit, build a
+            # mixed warm/cold PromptProcessingBatch with right-padded suffixes
+            # so warm and cold rows prefill in a single forward pass.
             # gmlx: on the checkpoint tier, a group of short-lived rows.
             _short_rows.admit_group(self)
-            n = min(_short_rows.admit_width(self), len(self._unprocessed_sequences))
+            n = min(
+                _short_rows.admit_width(self),
+                num_to_add,
+                len(self._unprocessed_sequences),
+            )
             sequences = self._unprocessed_sequences[:n]
             if logger.isEnabledFor(logging.DEBUG) and os.environ.get("APC_DEBUG"):
                 logger.warning(

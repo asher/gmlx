@@ -1125,8 +1125,60 @@ class RotatingKVCache(_BaseCache):
         return self.keys.nbytes + self.values.nbytes
 
 
+_ARRAYS_POOL_OK = None
+
+
+def _arrays_pool_enabled() -> bool:
+    """True when fixed-slot ArraysCache pooling is enabled and supported by
+    mlx-kquant (``GMLX_ARRAYS_CACHE_POOL=0`` disables)."""
+    global _ARRAYS_POOL_OK
+    if _ARRAYS_POOL_OK is None:
+        ok = False
+        if os.environ.get("GMLX_ARRAYS_CACHE_POOL", "1") not in (
+            "0",
+            "false",
+            "False",
+            "no",
+            "off",
+            "",
+        ):
+            try:
+                import mlx_kquant as _kq
+
+                ok = hasattr(_kq, "slot_write") and hasattr(
+                    _kq, "gdn_decode_slotted"
+                )
+            except ImportError:
+                ok = False
+        _ARRAYS_POOL_OK = ok
+    return _ARRAYS_POOL_OK
+
+
+def _pool_cap_for(needed: int) -> int:
+    cap = 8
+    while cap < needed:
+        cap *= 2
+    return cap
+
+
 class ArraysCache(_BaseCache):
+    _pooled = False
+    _pool = None
+    _conv_alt = None
+    _state_alt = None
+    _slots = None
+    _free = None
+    _slots_arr = None
+    _pool_cap = 0
+
     def memory_profile(self, token_count):
+        if self._slots is not None:
+            size = self.nbytes
+            return CacheMemory(
+                source_bytes=size,
+                fixed_bytes=size,
+                bytes_per_token=0.0,
+            )
         size = cache_nbytes(self)
         fixed = cache_nbytes(self.state)
         return CacheMemory(
@@ -1146,8 +1198,16 @@ class ArraysCache(_BaseCache):
         instance.metadata_revision = 0
         return instance
 
-    def __init__(self, size, left_padding: Optional[List[int]] = None):
+    def __init__(
+        self,
+        size,
+        left_padding: Optional[List[int]] = None,
+        *,
+        pooled: bool = False,
+    ):
         self.cache = [None] * size
+        if pooled and _arrays_pool_enabled():
+            self._pooled = True
         if left_padding:
             self.left_padding = mx.array(left_padding)
 
@@ -1178,7 +1238,13 @@ class ArraysCache(_BaseCache):
         self._lengths_advance = 0
 
     @property
+    def is_pooled(self) -> bool:
+        return self._slots is not None
+
+    @property
     def batch_size(self):
+        if self._slots is not None:
+            return len(self._slots)
         for c in self.cache:
             if c is not None:
                 return c.shape[0]
@@ -1189,11 +1255,223 @@ class ArraysCache(_BaseCache):
         else:
             return 1
 
+    def _ensure_slots_arr(self) -> mx.array:
+        arr = self._slots_arr
+        if arr is None:
+            arr = mx.array(self._slots, dtype=mx.int32)
+            self._slots_arr = arr
+        return arr
+
+    def _init_pool(self, min_cap: int) -> None:
+        import mlx_kquant as kq
+
+        B = self.batch_size
+        cap = _pool_cap_for(max(min_cap, B))
+        n = len(self.cache)
+        n_pool = min(2, n)
+        pool: List[Optional[mx.array]] = [None] * n_pool
+        conv_alt = None
+        state_alt = None
+        init_slots = mx.arange(B, dtype=mx.int32) if B > 0 else None
+        for e in range(n_pool):
+            arr = self.cache[e]
+            if arr is None:
+                continue
+            buf = mx.zeros((cap, *arr.shape[1:]), dtype=arr.dtype)
+            if B > 0:
+                buf = kq.slot_write(buf, arr, init_slots)
+            pool[e] = buf
+            if e == 0:
+                conv_alt = mx.zeros((cap, *arr.shape[1:]), dtype=arr.dtype)
+            elif e == 1:
+                state_alt = mx.zeros((cap, *arr.shape[1:]), dtype=arr.dtype)
+            self.cache[e] = None
+        self._pool = pool
+        self._conv_alt = conv_alt
+        self._state_alt = state_alt
+        self._slots = list(range(B))
+        self._free = list(range(B, cap))
+        self._slots_arr = None
+        self._pool_cap = cap
+
+    def _grow_pool(self, min_cap: int) -> None:
+        import mlx_kquant as kq
+
+        B = len(self._slots)
+        new_cap = _pool_cap_for(max(min_cap, B))
+        old_slots = self._ensure_slots_arr() if B > 0 else None
+        new_slots = mx.arange(B, dtype=mx.int32) if B > 0 else None
+        new_pool: List[Optional[mx.array]] = [None] * len(self._pool)
+        conv_alt = None
+        state_alt = None
+        for e, p in enumerate(self._pool):
+            if p is None:
+                continue
+            buf = mx.zeros((new_cap, *p.shape[1:]), dtype=p.dtype)
+            if B > 0:
+                active = mx.take(p, old_slots, axis=0)
+                buf = kq.slot_write(buf, active, new_slots)
+            new_pool[e] = buf
+            if e == 0:
+                conv_alt = mx.zeros((new_cap, *p.shape[1:]), dtype=p.dtype)
+            elif e == 1:
+                state_alt = mx.zeros((new_cap, *p.shape[1:]), dtype=p.dtype)
+        self._pool = new_pool
+        self._conv_alt = conv_alt
+        self._state_alt = state_alt
+        self._slots = list(range(B))
+        self._free = list(range(B, new_cap))
+        self._slots_arr = None
+        self._pool_cap = new_cap
+
+    def _unpool(self) -> None:
+        if self._slots is None:
+            return
+        B = len(self._slots)
+        n_pool = len(self._pool)
+        if B == 0:
+            for e in range(n_pool):
+                p = self._pool[e]
+                self.cache[e] = (
+                    mx.zeros((0, *p.shape[1:]), dtype=p.dtype)
+                    if p is not None
+                    else None
+                )
+        else:
+            sa = self._ensure_slots_arr()
+            for e in range(n_pool):
+                p = self._pool[e]
+                self.cache[e] = (
+                    mx.take(p, sa, axis=0) if p is not None else None
+                )
+        self._pool = None
+        self._conv_alt = None
+        self._state_alt = None
+        self._slots = None
+        self._free = None
+        self._slots_arr = None
+        self._pool_cap = 0
+
+    def slotted_gdn(self):
+        """Return ``(conv_in, conv_alt, state_in, state_alt, slots_arr)`` when
+        this cache is in fixed-slot pool mode and ready for ping-pong slotted
+        GDN decode, else ``None``."""
+        if (
+            self._slots is None
+            or self._pool is None
+            or len(self._pool) < 2
+            or self._pool[0] is None
+            or self._pool[1] is None
+            or self._conv_alt is None
+            or self._state_alt is None
+            or self._speculation is not None
+            or self._lengths is not None
+        ):
+            return None
+        return (
+            self._pool[0],
+            self._conv_alt,
+            self._pool[1],
+            self._state_alt,
+            self._ensure_slots_arr(),
+        )
+
+    def commit_slotted_gdn(self, conv_out: mx.array, state_out: mx.array) -> None:
+        """Commit outputs of a slotted GDN decode step, swapping both the
+        ping-pong conv and recurrent state pool buffers."""
+        old_conv = self._pool[0]
+        self._pool[0] = conv_out
+        self._conv_alt = old_conv
+        old_state = self._pool[1]
+        self._pool[1] = state_out
+        self._state_alt = old_state
+
+    def pool_eval_arrays(self) -> list:
+        """Return all backing arrays of this cache without triggering gather
+        copies on pooled slots."""
+        if self._slots is None:
+            out = [a for a in self.cache if isinstance(a, mx.array)]
+            if isinstance(self._left_padding, mx.array):
+                out.append(self._left_padding)
+            if isinstance(self._lengths, mx.array):
+                out.append(self._lengths)
+            return out
+        out = [a for a in self._pool if isinstance(a, mx.array)]
+        out.extend(a for a in self.cache[len(self._pool):] if isinstance(a, mx.array))
+        if isinstance(self._conv_alt, mx.array):
+            out.append(self._conv_alt)
+        if isinstance(self._state_alt, mx.array):
+            out.append(self._state_alt)
+        if isinstance(self._slots_arr, mx.array):
+            out.append(self._slots_arr)
+        if isinstance(self._left_padding, mx.array):
+            out.append(self._left_padding)
+        if isinstance(self._lengths, mx.array):
+            out.append(self._lengths)
+        return out
+
     def __setitem__(self, idx, value):
-        self.cache[idx] = value
+        if self._slots is None:
+            self.cache[idx] = value
+            return
+        if isinstance(idx, slice):
+            self._unpool()
+            self.cache[idx] = value
+            return
+        orig_idx = idx
+        if idx < 0:
+            idx += len(self.cache)
+        if not (0 <= idx < len(self._pool)):
+            self.cache[orig_idx] = value
+            return
+        if value is None:
+            self._pool[idx] = None
+            if idx == 0:
+                self._conv_alt = None
+            elif idx == 1:
+                self._state_alt = None
+            return
+        if value.shape[0] != len(self._slots):
+            self._unpool()
+            self.cache[idx] = value
+            return
+        import mlx_kquant as kq
+
+        p = self._pool[idx]
+        if (
+            p is None
+            or p.shape[1:] != value.shape[1:]
+            or p.dtype != value.dtype
+        ):
+            p = mx.zeros((self._pool_cap, *value.shape[1:]), dtype=value.dtype)
+            if idx == 0:
+                self._conv_alt = mx.zeros(
+                    (self._pool_cap, *value.shape[1:]), dtype=value.dtype
+                )
+            elif idx == 1:
+                self._state_alt = mx.zeros(
+                    (self._pool_cap, *value.shape[1:]), dtype=value.dtype
+                )
+        if len(self._slots) > 0:
+            p = kq.slot_write(p, value, self._ensure_slots_arr())
+        self._pool[idx] = p
 
     def __getitem__(self, idx):
-        return self.cache[idx]
+        if self._slots is None:
+            return self.cache[idx]
+        if isinstance(idx, slice):
+            return [self[i] for i in range(*idx.indices(len(self.cache)))]
+        orig_idx = idx
+        if idx < 0:
+            idx += len(self.cache)
+        if not (0 <= idx < len(self._pool)):
+            return self.cache[orig_idx]
+        p = self._pool[idx]
+        if p is None:
+            return None
+        if len(self._slots) == 0:
+            return mx.zeros((0, *p.shape[1:]), dtype=p.dtype)
+        return mx.take(p, self._ensure_slots_arr(), axis=0)
 
     @property
     def is_speculating(self):
@@ -1221,6 +1499,8 @@ class ArraysCache(_BaseCache):
         cache owns whether and how many to retain. Both one block update and
         several smaller updates can fill the same bounded window.
         """
+        if self._slots is not None:
+            self._unpool()
         if length < 1:
             raise ValueError("Recurrent updates must contain at least one token.")
         if self.history_capacity:
@@ -1243,6 +1523,8 @@ class ArraysCache(_BaseCache):
 
     def update_window(self, index, source, width, *, lengths=None):
         """Store the trailing causal window and retain its temporal views."""
+        if self._slots is not None:
+            self._unpool()
         width = int(width)
         length = source.shape[1] - width
         if width < 0 or length < 0:
@@ -1266,6 +1548,8 @@ class ArraysCache(_BaseCache):
         The records exist only for the active block and are discarded when the
         next block starts or the transaction is committed.
         """
+        if self._slots is not None:
+            self._unpool()
         length = int(length)
         if length < 1:
             raise ValueError("Speculative cache length must be positive.")
@@ -1498,13 +1782,25 @@ class ArraysCache(_BaseCache):
 
     @property
     def state(self):
+        if self._slots is not None:
+            return [self[i] for i in range(len(self.cache))]
         return self.cache
 
     @state.setter
     def state(self, v):
+        if self._slots is not None:
+            self._pool = None
+            self._conv_alt = None
+            self._state_alt = None
+            self._slots = None
+            self._free = None
+            self._slots_arr = None
+            self._pool_cap = 0
         self.cache = v
 
     def prefix_cache_snapshot(self):
+        if self._slots is not None:
+            self._unpool()
         return {
             "state": self.state,
             "meta_state": self.meta_state,
@@ -1526,6 +1822,45 @@ class ArraysCache(_BaseCache):
         """
         In-place filter to keep just the given indices in the cache.
         """
+        if self._slots is not None:
+            raw_keep = (
+                batch_indices.tolist()
+                if isinstance(batch_indices, mx.array)
+                else list(batch_indices)
+            )
+            n_cur = len(self._slots)
+            keep = [int(i) + n_cur if int(i) < 0 else int(i) for i in raw_keep]
+            kept_set = set(keep)
+            if len(kept_set) != len(keep):
+                # Duplicate indices cannot alias one physical pool slot safely.
+                self._unpool()
+                self.cache = [
+                    c[batch_indices] if c is not None else None for c in self.cache
+                ]
+                if self.left_padding is not None:
+                    self.left_padding = self.left_padding[batch_indices]
+                if self.lengths is not None:
+                    self.lengths = self.lengths[batch_indices]
+                return
+            freed = [
+                self._slots[i]
+                for i in range(n_cur)
+                if i not in kept_set
+            ]
+            self._slots = [self._slots[i] for i in keep]
+            if freed:
+                self._free.extend(freed)
+                self._free.sort()
+            self._slots_arr = None
+            n_pool = len(self._pool)
+            for e in range(n_pool, len(self.cache)):
+                if self.cache[e] is not None:
+                    self.cache[e] = self.cache[e][batch_indices]
+            if self.left_padding is not None:
+                self.left_padding = self.left_padding[batch_indices]
+            if self.lengths is not None:
+                self.lengths = self.lengths[batch_indices]
+            return
         self.cache = [c[batch_indices] if c is not None else None for c in self.cache]
         if self.left_padding is not None:
             self.left_padding = self.left_padding[batch_indices]
@@ -1559,12 +1894,82 @@ class ArraysCache(_BaseCache):
 
             return mx.concatenate([a, b])
 
-        self.cache = [cat(c, o) for c, o in zip(self.cache, other.cache)]
+        if (
+            self._pooled
+            and self._speculation is None
+            and not other.is_speculating
+            and self._lengths is None
+            and other._lengths is None
+            and len(self.cache) == len(other.cache)
+        ):
+            import mlx_kquant as kq
+
+            if self._slots is None:
+                self._init_pool(a_batch + b_batch)
+            elif len(self._slots) + b_batch > self._pool_cap:
+                self._grow_pool(len(self._slots) + b_batch)
+            dst_slots = [self._free.pop(0) for _ in range(b_batch)]
+            dst_arr = mx.array(dst_slots, dtype=mx.int32) if b_batch > 0 else None
+            n_pool = len(self._pool)
+            for e in range(n_pool):
+                p = self._pool[e]
+                o = other[e]
+                if p is None and o is None:
+                    continue
+                if p is None:
+                    p = mx.zeros((self._pool_cap, *o.shape[1:]), dtype=o.dtype)
+                    if e == 0:
+                        self._conv_alt = mx.zeros(
+                            (self._pool_cap, *o.shape[1:]), dtype=o.dtype
+                        )
+                    elif e == 1:
+                        self._state_alt = mx.zeros(
+                            (self._pool_cap, *o.shape[1:]), dtype=o.dtype
+                        )
+                if o is None:
+                    o = mx.zeros((b_batch, *p.shape[1:]), dtype=p.dtype)
+                elif o.dtype != p.dtype:
+                    o = o.astype(p.dtype)
+                if b_batch > 0:
+                    p = kq.slot_write(p, o, dst_arr)
+                self._pool[e] = p
+            for e in range(n_pool, len(self.cache)):
+                self.cache[e] = cat(self.cache[e], other[e])
+            self._slots.extend(dst_slots)
+            self._slots_arr = None
+            self.left_padding = cat(self.left_padding, other.left_padding)
+            self.lengths = cat(self.lengths, other.lengths)
+            return
+
+        if self._slots is not None:
+            self._unpool()
+        self.cache = [cat(c, other[i]) for i, c in enumerate(self.cache)]
         self.left_padding = cat(self.left_padding, other.left_padding)
         self.lengths = cat(self.lengths, other.lengths)
 
     def extract(self, idx):
-        cache = type(self)(len(self.cache))
+        if self._slots is not None:
+            if idx < 0:
+                idx += len(self._slots)
+            if not (0 <= idx < len(self._slots)):
+                raise IndexError(idx)
+            s = self._slots[idx]
+            n_pool = len(self._pool)
+            s_arr = mx.array([s], dtype=mx.int32)
+            cache = type(self)(len(self.cache), pooled=self._pooled)
+            cache.cache = [
+                mx.take(p, s_arr, axis=0) if p is not None else None
+                for p in self._pool
+            ] + [
+                c[idx : idx + 1] if c is not None else None
+                for c in self.cache[n_pool:]
+            ]
+            return cache
+        cache = (
+            type(self)(len(self.cache), pooled=True)
+            if self._pooled
+            else type(self)(len(self.cache))
+        )
         cache.cache = [c[idx : idx + 1] for c in self.cache]
         return cache
 
@@ -1663,7 +2068,8 @@ class ArraysCache(_BaseCache):
     def merge(cls, caches):
         n_state = len(caches[0].cache)
         B = len(caches)
-        cache = cls(n_state)
+        want_pool = any(c._pooled for c in caches)
+        cache = cls(n_state, pooled=True) if want_pool else cls(n_state)
 
         # All caches are empty so return early
         if all(c.empty() for c in caches):
@@ -1684,10 +2090,26 @@ class ArraysCache(_BaseCache):
         return cache
 
     def empty(self):
+        if self._slots is not None:
+            return all(state is None for state in self._pool) and all(
+                state is None for state in self.cache[len(self._pool):]
+            )
         return all(state is None for state in self.cache)
 
     @property
     def nbytes(self):
+        if self._slots is not None:
+            arrays = {
+                id(c): c for c in self._pool if isinstance(c, mx.array)
+            }
+            for c in self.cache[len(self._pool):]:
+                if isinstance(c, mx.array):
+                    arrays[id(c)] = c
+            if isinstance(self._conv_alt, mx.array):
+                arrays[id(self._conv_alt)] = self._conv_alt
+            if isinstance(self._state_alt, mx.array):
+                arrays[id(self._state_alt)] = self._state_alt
+            return sum(array.nbytes for array in arrays.values())
         arrays = {id(c): c for c in self.cache if isinstance(c, mx.array)}
         if self._speculation is not None:
             for value in self._speculation["initial_state"]:
