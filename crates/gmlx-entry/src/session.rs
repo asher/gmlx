@@ -454,21 +454,33 @@ pub fn exit_code(status: libc::c_int) -> i32 {
 
 static RESUMED: AtomicBool = AtomicBool::new(false);
 
+/// The children [`reap`] has resumed and not reaped since, which each
+/// SIGCHLD resumes again on macOS. There, a stop can show in waitpid before
+/// the kernel suspends the child, and a SIGCONT sent in between is lost:
+/// the child stays suspended but no longer shows as stopped. The SIGCHLD
+/// of that stop comes after the suspend.
+static RESUMED_PIDS: Mutex<Vec<libc::pid_t>> = Mutex::new(Vec::new());
+
 /// Reaps every child that has exited, and returns the exit code of `pid`
 /// when it is one of them. A child that Ctrl-Z or SIGSTOP stopped is
 /// resumed, and the first time this happens the entry says why. A child
 /// stopped by a terminal read or write from the background stays stopped,
 /// since it would stop again at once, and the shell that owns the terminal
-/// resumes it.
-pub fn reap(pid: libc::pid_t) -> Option<i32> {
+/// resumes it. `sigchld` says a SIGCHLD came: on macOS, each child resumed
+/// before that has no change to report is resumed again (RESUMED_PIDS).
+pub fn reap(pid: libc::pid_t, sigchld: bool) -> Option<i32> {
     let mut found = None;
+    let mut changed = Vec::new();
+    let mut resumed = RESUMED_PIDS.lock().unwrap_or_else(|e| e.into_inner());
     loop {
         let mut status = 0;
         // SAFETY: status is valid for the call.
         let got = unsafe { libc::waitpid(-1, &mut status, libc::WNOHANG | libc::WUNTRACED) };
         if got <= 0 {
-            return found;
+            break;
         }
+        changed.push(got);
+        resumed.retain(|&p| p != got);
         if libc::WIFSTOPPED(status) {
             if matches!(libc::WSTOPSIG(status), libc::SIGTSTP | libc::SIGSTOP) {
                 if !RESUMED.swap(true, Ordering::Relaxed) {
@@ -476,6 +488,9 @@ pub fn reap(pid: libc::pid_t) -> Option<i32> {
                          on running.");
                 }
                 resume(got);
+                if cfg!(target_os = "macos") {
+                    resumed.push(got);
+                }
             }
             continue;
         }
@@ -483,6 +498,12 @@ pub fn reap(pid: libc::pid_t) -> Option<i32> {
             found = Some(exit_code(status));
         }
     }
+    if sigchld {
+        for &p in resumed.iter().filter(|p| !changed.contains(p)) {
+            resume(p);
+        }
+    }
+    found
 }
 
 /// Sends SIGCONT to the process group of `pid`, so the processes that
@@ -653,7 +674,7 @@ pub fn wait_client(pid: libc::pid_t, own_group: bool, on_stop: impl Fn()) -> Out
     loop {
         let sig = next_signal();
         if sig == libc::SIGCHLD {
-            if let Some(code) = reap(pid) {
+            if let Some(code) = reap(pid, true) {
                 return Outcome { code, stopping };
             }
             continue;
@@ -661,7 +682,7 @@ pub fn wait_client(pid: libc::pid_t, own_group: bool, on_stop: impl Fn()) -> Out
         if job_control(sig) {
             continue;
         }
-        if let Some(code) = reap(pid) {
+        if let Some(code) = reap(pid, false) {
             put_back(sig);
             return Outcome { code, stopping };
         }
@@ -739,7 +760,7 @@ pub fn wait_for_copies(dir: PathBuf, lock: File, name: &OsStr, code: i32) -> ! {
     loop {
         match next_signal() {
             libc::SIGCHLD => {
-                reap(0);
+                reap(0, true);
             }
             libc::SIGTSTP if !ending && !suspended => {
                 suspended = true;
@@ -781,7 +802,7 @@ pub fn wait_for_stopped(dir: PathBuf, lock: File, code: i32, since: Instant) -> 
     loop {
         match next_signal() {
             libc::SIGCHLD => {
-                reap(0);
+                reap(0, true);
             }
             sig if job_control(sig) => {}
             _ => finish(code),
@@ -998,17 +1019,49 @@ mod tests {
         let mut code = None;
         for _ in 0..10 {
             wait_change(pid);
-            code = reap(pid);
+            code = reap(pid, false);
             if code.is_some() {
                 break;
             }
         }
         if code.is_none() {
             forward(pid, libc::SIGKILL);
-            reap(pid);
+            reap(pid, false);
         }
         assert_eq!(code, Some(7));
         assert!(RESUMED.load(std::sync::atomic::Ordering::Relaxed));
+    }
+
+    #[test]
+    #[cfg(target_os = "macos")]
+    #[allow(clippy::zombie_processes)]
+    fn a_sigchld_resumes_again_a_client_whose_resume_was_lost() {
+        // On macOS, a reap can see a stop before the kernel suspends the
+        // client, and its SIGCONT is then lost. The test takes the second
+        // stop itself, as such a reap would, and the SIGCHLD that follows
+        // must resume the client.
+        let _forks = test_forks().write().unwrap_or_else(|e| e.into_inner());
+        use std::os::unix::process::CommandExt;
+        let child = Command::new("sh").arg("-c").arg("kill -STOP $$; kill -STOP $$; exit 7")
+            .process_group(0).spawn().unwrap();
+        let pid = child.id() as libc::pid_t;
+        wait_change(pid);
+        assert_eq!(reap(pid, false), None);
+        let mut status = 0;
+        // SAFETY: status is valid for the call.
+        unsafe { libc::waitpid(pid, &mut status, libc::WUNTRACED) };
+        assert!(libc::WIFSTOPPED(status));
+        let mut code = reap(pid, true);
+        let end = Instant::now() + Duration::from_secs(10);
+        while code.is_none() && Instant::now() < end {
+            std::thread::sleep(Duration::from_millis(10));
+            code = reap(pid, false);
+        }
+        if code.is_none() {
+            forward(pid, libc::SIGKILL);
+            reap(pid, false);
+        }
+        assert_eq!(code, Some(7), "the client stayed stopped");
     }
 
     /// The running threads and the context switches of the process `pid`.
