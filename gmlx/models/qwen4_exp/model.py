@@ -5520,6 +5520,13 @@ def _last_lazy() -> bool:
     return os.environ.get("GMLX_Q4_LAST_LAZY", "1") != "0"
 
 
+def _ple_f16_cast() -> bool:
+    """Whether a float16 PLE layer narrows a promoted value projection back
+    to float16 so BF16 PLE weights do not promote the rest of prefill to
+    float32. ``GMLX_Q4_PLE_F16_CAST=0`` keeps the promoted float32."""
+    return env_bool("GMLX_Q4_PLE_F16_CAST", True)
+
+
 def _ple_early() -> bool:
     """Whether a verify submits its table rows as its PLE layer is built,
     a prefill forward before its first layer, and a decode step the row
@@ -6043,7 +6050,7 @@ def _fused_ple_verify(layer, ple, h, emb, cache):
         return None
     table = recs[1]
     key = ("ple", h.shape, h.dtype, emb.shape, emb.dtype, state.shape,
-           state.dtype)
+           state.dtype, h.dtype == mx.float16 and _ple_f16_cast())
     rec = table.get(key)
     if rec is None:
         table[key] = "plain" if _layer_has_lora(layer) else False
@@ -6734,6 +6741,13 @@ class PLELayer(nn.Module):
         if not self.embedding.reads_ahead(table):
             mx.async_eval(emb)
 
+    def _values(self, emb: mx.array, h_dtype) -> mx.array:
+        values = self.value_proj(emb)
+        if (h_dtype == mx.float16 and values.dtype != mx.float16
+                and _ple_f16_cast()):
+            values = values.astype(mx.float16)
+        return values
+
     def _math(self, h: mx.array, emb: mx.array, state: mx.array):
         """The block from its table rows on, as a function of the stream,
         the rows and the conv state alone (no mask): the output, the conv
@@ -6741,7 +6755,7 @@ class PLELayer(nn.Module):
         verify; the form a verify records (_fused_ple_verify)."""
         B, T, hc, D = h.shape
         keys = self.norm_key(self.key_proj(emb).reshape(B, T, hc, D))
-        values = self.value_proj(emb)
+        values = self._values(emb, h.dtype)
         queries = self.norm_query(h)
         gate = (keys.astype(mx.float32) * queries.astype(mx.float32)).sum(
             axis=-1, keepdims=True) * (1.0 / math.sqrt(D))
@@ -6816,7 +6830,7 @@ class PLELayer(nn.Module):
                 })
                 return got[0]
         keys = self.norm_key(self.key_proj(emb).reshape(B, T, hc, D))
-        values = self.value_proj(emb)
+        values = self._values(emb, h.dtype)
         queries = self.norm_query(h)
         gate = (keys.astype(mx.float32) * queries.astype(mx.float32)).sum(
             axis=-1, keepdims=True) * (1.0 / math.sqrt(D))

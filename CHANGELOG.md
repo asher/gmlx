@@ -107,6 +107,8 @@ adhere to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 - DFlash 2 drafters now accept tokens under `float16` (`dtype: auto` on M1
   and M2) instead of producing NaN drafts or failing the counted-draft guard.
+- Qwen4 models with BF16 PLE weights stay in `float16` through prefill on M1
+  and M2 (`GMLX_Q4_PLE_F16_CAST=0` restores the float32 promotion).
 - A seeded request that speculates beside other requests now samples by its
   seed, as it does alone.
 - A seeded request with speculative decoding repeats its reply when run again

@@ -61,6 +61,7 @@ is already running does not see a variable you export later.
 | `GMLX_Q4_GDN_PREFILL_FUSE=0` | Run a Flash-Next prefill's gated-delta conv, norms and output gate as separate ops, not one kernel each. Output is bit-identical. |
 | `GMLX_GDN_SCAN_GATES=0` | Compute a Flash-Next prefill's gated-delta decay and beta as ops before the scan, not inside it. Output is bit-identical. |
 | `GMLX_Q4_PLE_PREFILL_FUSE=0` | Run a Flash-Next prefill's PLE conv and silu as separate ops, not one kernel. Output is bit-identical. |
+| `GMLX_Q4_PLE_F16_CAST=0` | Leave a float16 Qwen4 PLE value projection in float32 when its GGUF weight is BF16, instead of narrowing back to float16 for the rest of prefill. |
 | `GMLX_Q4_QSA_BS_STATIC_PAGES=0` | Size the page lists of a sparse prefill attention by a host read of the widest one, which stops the forward at each layer. Same bits. |
 | `GMLX_Q4_PLE_EARLY=0` | Read the lookup-table rows of a Flash-Next verify, prefill chunk or decode step with the layer that uses them, not ahead of it. Output is the same either way. |
 | `GMLX_Q4_LAST_LAZY=0` | Submit the last layer of a Qwen4 or Flash-Next prefill chunk too. A chunk that reads only the cache then runs it whole. Same bits, slower prefill. |
