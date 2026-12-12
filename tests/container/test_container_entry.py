@@ -1227,6 +1227,26 @@ def test_ctrl_z_and_sigstop_cannot_suspend_the_client(entry):
         _end(init, master, client, main)
 
 
+def test_a_client_that_stops_itself_as_it_resumes_goes_on_running(entry):
+    """Each stop comes as the entry resumes the last one. On macOS, waitpid
+    can show a stop before the kernel suspends the client, and a SIGCONT
+    sent in between is lost, so the client would stay suspended. The race
+    is rare on an idle machine, so this is a smoke check; the crate's unit
+    test a_sigchld_resumes_again_a_client_whose_resume_was_lost sets up the
+    lost resume every time."""
+    init, master, (client, main), out = _in_terminal(
+        entry, INIT, "sh", "-c",
+        "echo pid $$ $PPID; i=0; while [ $i -lt 300 ]; do kill -STOP $$; i=$((i+1)); done; "
+        "echo stopped $i; exit 5")
+    try:
+        with no_stall():
+            out = _read_until(master, b"stopped 300\r\n", seen=out)
+        assert init.wait(10) == 5
+        assert out.count(RESUMED) == 1
+    finally:
+        _end(init, master, client, main)
+
+
 def test_ctrl_z_cannot_suspend_the_main_entry_while_it_waits_for_copies(entry):
     init, master, (client, main), _ = _in_terminal(
         entry, INIT, "sh", "-c", "echo pid $$ $PPID; read x; exit 3")
