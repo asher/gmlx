@@ -147,14 +147,12 @@ class _ChatBuild:
         per-layer tables its arch holds when they fit
         (``capacity.gathered_hold_bytes``): the loaded models stay inside
         the budget with them, beside the footprints, ``gate_bytes`` of
-        this build among them, and the tables others hold, and the page
-        cache holds them (``capacity.table_pages_cached``). Otherwise the
+        this build among them, and the tables others hold. Otherwise the
         load reads them from the file, as one that holds none. True on an
         arch that holds no such tables."""
         from gmlx.stream.table_hold import Held
 
-        from .capacity import (gathered_hold_bytes, table_label,
-                               table_pages_cached)
+        from .capacity import gathered_hold_bytes, table_label
 
         tables = gathered_hold_bytes(model_path, env=env)
         if not tables:
@@ -166,8 +164,6 @@ class _ChatBuild:
             if others + gate_bytes + Held().nbytes + tables > budget:
                 why = (f"with it, the loaded models pass the "
                        f"{budget / 1e9:.1f} GB budget")
-        if not why and not table_pages_cached(model_path):
-            why = "the page cache does not hold it"
         if why:
             _log.info("[tables] %s: the %s, %.1f GB, is read from the "
                       "file: %s", model_path, table_label(model_path),

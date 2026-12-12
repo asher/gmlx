@@ -21,6 +21,9 @@ adhere to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Changed
 
+- `gmlx serve` holds Qwen4 and Qwen3.8-Flash-Next per-layer embedding tables
+  in memory whenever they fit the budget, without requiring the file to be
+  warm in the OS page cache first.
 - Served decode with presence or frequency penalties stays asynchronous on the
   GPU without host synchronization stalls, and streaming plain-text SSE replies
   use an async bridge queue with lightweight JSON framing.
