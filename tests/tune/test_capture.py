@@ -747,3 +747,717 @@ def test_qwen4_exp_hc_and_indexer_sites_bypass_fused_weight_reads():
         assert not _layer_has_lora(holder)
     finally:
         mx.set_default_device(prev_dev)
+
+
+def test_streamed_expert_capture_cpu_stream_half_and_remapped(monkeypatch):
+    """Streamed _CPUOffload SwitchGLU on the CPU stream: float32 remapped
+    stacks with zeroed placeholders, BF16 stacks through _switch_glu_cpu
+    (including bias), and exact restoration of all temporary hooks."""
+    from gmlx._vendor.mlx_lm.models.switch_layers import SwitchGLU
+    from gmlx.stream import expert_streaming, stack_unmap
+    from gmlx.tune.capture import ExpertSite, site_capture
+
+    mx.random.seed(31)
+    b_f32 = _ToySwitchMoeBlock(num_experts=6, top_k=2, hidden=12)
+    b_bf16 = _ToySwitchMoeBlock(num_experts=6, top_k=2, hidden=12)
+    b_bf16.switch_mlp = SwitchGLU(_D, 12, 6, bias=True)
+    for proj in (b_bf16.switch_mlp.gate_proj, b_bf16.switch_mlp.up_proj,
+                 b_bf16.switch_mlp.down_proj):
+        proj.weight = proj.weight.astype(mx.bfloat16)
+        proj.bias = proj.bias.astype(mx.bfloat16)
+    mx.eval(b_f32.parameters(), b_bf16.parameters())
+
+    true_f32 = {
+        "gate": mx.array(b_f32.switch_mlp.gate_proj.weight),
+        "up": mx.array(b_f32.switch_mlp.up_proj.weight),
+        "down": mx.array(b_f32.switch_mlp.down_proj.weight),
+    }
+    w_down_f32 = np.array(true_f32["down"], dtype=np.float64)
+    w_down_bf16 = np.array(b_bf16.switch_mlp.down_proj.weight.astype(mx.float32),
+                           dtype=np.float64)
+    b_down_bf16 = np.array(b_bf16.switch_mlp.down_proj.bias.astype(mx.float32),
+                           dtype=np.float64)
+
+    trunk = _Trunk([b_f32, b_bf16])
+    model = _wrap(trunk)
+    n_wrapped, _ = expert_streaming.install_expert_streaming(
+        trunk, force_stream=True, feeder_prefill=False, feeder_decode=False)
+    assert n_wrapped == 2
+
+    # Unmap layer 0 stacks to zero placeholders and supply true weights only
+    # inside stacks_remapped, proving capture never reads placeholders.
+    sw0 = b_f32.switch_mlp
+    sw1 = b_bf16.switch_mlp
+    for attr in ("gate_proj", "up_proj", "down_proj"):
+        proj = getattr(sw0, attr)
+        proj.weight = stack_unmap.placeholder(proj.weight)
+    fake_files = {"gate": ("f", "g", tuple(true_f32["gate"].shape), None),
+                  "up": ("f", "u", tuple(true_f32["up"].shape), None),
+                  "down": ("f", "d", tuple(true_f32["down"].shape), None)}
+    object.__setattr__(sw0, stack_unmap.STAMP, fake_files)
+    remap_calls = 0
+
+    def _fake_remap(files, skips=None):
+        nonlocal remap_calls
+        assert files is fake_files
+        remap_calls += 1
+        return {k: mx.array(v) for k, v in true_f32.items()}
+
+    monkeypatch.setattr(stack_unmap, "_remap", _fake_remap)
+
+    orig_offload_call = type(sw0).__call__
+    orig_base_call = SwitchGLU.__call__
+    orig_unsorted = expert_streaming._glu_unsorted_call
+    orig_cpu_glu = expert_streaming._switch_glu_cpu
+
+    sites = {
+        "blk.0.ffn_down_exps": ExpertSite(sw0, sw0.down_proj, 6),
+        "blk.1.ffn_down_exps": ExpertSite(sw1, sw1.down_proj, 6),
+    }
+    with layer_capture(capture_layers(model), 2) as rec, \
+            site_capture(sites, 2, model=model) as srec:
+        block_outputs(model, _IDS, rec)
+        hx0, hy0, e0 = (np.array(a) for a in srec.expert_rows["blk.0.ffn_down_exps"])
+        hx1, hy1, e1 = (np.array(a) for a in srec.expert_rows["blk.1.ffn_down_exps"])
+
+    assert remap_calls == 1
+    # Placeholders stayed zeroed and every hook restored identically.
+    assert float(mx.abs(sw0.down_proj.weight).max()) == 0.0
+    assert type(sw0).__call__ is orig_offload_call
+    assert SwitchGLU.__call__ is orig_base_call
+    assert expert_streaming._glu_unsorted_call is orig_unsorted
+    assert expert_streaming._switch_glu_cpu is orig_cpu_glu
+
+    assert hx0.shape == (4, 12) and hy0.shape == (4, _D) and e0.shape == (4,)
+    assert hx1.shape == (4, 12) and hy1.shape == (4, _D) and e1.shape == (4,)
+    for j in range(4):
+        idx0 = int(e0[j])
+        assert 0 <= idx0 < 6
+        np.testing.assert_allclose(
+            hy0[j], hx0[j].astype(np.float64) @ w_down_f32[idx0].T,
+            rtol=1e-5, atol=1e-5)
+        idx1 = int(e1[j])
+        assert 0 <= idx1 < 6
+        want1 = hx1[j].astype(np.float64) @ w_down_bf16[idx1].T + b_down_bf16[idx1]
+        np.testing.assert_allclose(hy1[j], want1, rtol=1e-4, atol=1e-4)
+
+
+def test_streamed_expert_capture_ring_arena_split_lora_and_restore():
+    """Streamed _CPUOffload on Metal GPU across prefill ring (full and partial,
+    with slot overwrite immediately after swap exit), decode arena with
+    non-identity slot_owner remapping, multi-piece arena token splits,
+    _glu_unsorted_call, ExpertLoRA with lo.owner, shed suppression, and full
+    zero-overhead restoration."""
+    import contextlib
+    import os
+
+    from helpers import _real_apple_gpu
+
+    from gmlx import lora_rows
+    from gmlx._vendor.mlx_lm.models.switch_layers import SwitchGLU
+    from gmlx.load.modules import ExpertLoRA, _make_lora_switch_glu
+    from gmlx.stream import expert_streaming, stack_unmap
+    from gmlx.stream.feeder_common import slot_view, swapped_weights
+    from gmlx.tune.capture import ExpertSite, site_capture
+    import mlx_kquant as kq
+
+    if os.environ.get("KQUANT_FORCE_CPU") or not _real_apple_gpu():
+        pytest.skip("Metal GPU required for ring and arena streaming paths")
+
+    prev_dev = mx.default_device()
+    mx.set_default_device(mx.gpu)
+    try:
+        mx.random.seed(41)
+        n_exp, top_k, hid = 6, 2, 12
+        b0 = _ToySwitchMoeBlock(num_experts=n_exp, top_k=top_k, hidden=hid)
+        b1 = _ToySwitchMoeBlock(num_experts=n_exp, top_k=top_k, hidden=hid)
+        b2 = _ToySwitchMoeBlock(num_experts=n_exp, top_k=top_k, hidden=hid)
+        blocks = (b0, b1, b2)
+        mx.eval(*(b.parameters() for b in blocks))
+        trunk = _Trunk(list(blocks))
+        model = _wrap(trunk)
+
+        true_w = [
+            {
+                "gate": np.array(b.switch_mlp.gate_proj.weight, dtype=np.float32),
+                "up": np.array(b.switch_mlp.up_proj.weight, dtype=np.float32),
+                "down": np.array(b.switch_mlp.down_proj.weight, dtype=np.float32),
+            }
+            for b in blocks
+        ]
+
+        # Capture resident baseline before installing streaming.
+        res_sites = {
+            f"blk.{i}.ffn_down_exps": ExpertSite(b.switch_mlp, b.switch_mlp.down_proj, n_exp)
+            for i, b in enumerate(blocks)
+        }
+        with layer_capture(capture_layers(model), 5) as rec, \
+                site_capture(res_sites, 5, model=model) as srec:
+            base_out = np.array(block_outputs(model, _IDS, rec))
+            base_exp = {
+                k: tuple(np.array(a) for a in v)
+                for k, v in srec.expert_rows.items()
+            }
+
+        # Install real _CPUOffload wrappers and replace weights with zero
+        # placeholders so any read outside a feeder swap fails immediately.
+        n_wrapped, _ = expert_streaming.install_expert_streaming(
+            trunk, force_stream=True, feeder_prefill=False, feeder_decode=False)
+        assert n_wrapped == 3
+        for b in blocks:
+            for attr in ("gate_proj", "up_proj", "down_proj"):
+                proj = getattr(b.switch_mlp, attr)
+                proj.weight = stack_unmap.placeholder(proj.weight)
+
+        # 1) Prefill ring feeder: 2 shared kq.arena_alloc parity slots across
+        # 3 layers so layer 2 overwrites layer 0's Metal buffer in place.
+        class _FakePrefillFeeder:
+            def __init__(self, mods, weights):
+                self._mods = mods
+                self._weights = weights
+                self._slots = [
+                    {k: kq.arena_alloc([arr.nbytes]) for k, arr in weights[0].items()}
+                    for _ in range(2)
+                ]
+                self._views = [
+                    {
+                        k: slot_view(self._slots[s][k][0], arr.nbytes, arr.shape, mx.float32)
+                        for k, arr in weights[0].items()
+                    }
+                    for s in range(2)
+                ]
+                self.partial_calls = 0
+                self.full_calls = 0
+
+            def covers(self, li):
+                return li in self._mods
+
+            def ring_live(self):
+                return True
+
+            def staged_ahead(self, li):
+                return True
+
+            @contextlib.contextmanager
+            def _run(self, li, only_ids=None):
+                mod = self._mods[li]
+                parity = li % 2
+                entry = {k: (mod,) for k in ("gate", "up", "down")}
+                for k, arr in self._weights[li].items():
+                    buf = np.full_like(arr, 999.0) if only_ids is not None else arr
+                    if only_ids is not None:
+                        for e in only_ids:
+                            buf[e] = arr[e]
+                    self._slots[parity][k][1][:] = np.ascontiguousarray(buf).view(np.uint8).reshape(-1)
+                with swapped_weights(entry, self._views[parity]):
+                    yield
+
+            @contextlib.contextmanager
+            def prefill_partial_call(self, module, li, ids, routing=None):
+                self.partial_calls += 1
+                with self._run(li, only_ids=ids):
+                    yield
+
+            @contextlib.contextmanager
+            def prefill_call(self, module, li, ids=None):
+                self.full_calls += 1
+                with self._run(li, only_ids=None):
+                    yield
+
+        fdr = _FakePrefillFeeder({i: b.switch_mlp for i, b in enumerate(blocks)}, true_w)
+        for li, b in enumerate(blocks):
+            object.__setattr__(b.switch_mlp, "_kq_feeder", fdr)
+            object.__setattr__(b.switch_mlp, "_kq_li", li)
+
+        # Prompt in [_STREAM_PREFETCH_MIN_TOKENS, _arena_stage_max_tokens]
+        # triggers prefill_partial_call; wider than _arena_stage_max_tokens
+        # triggers full prefill_call. Both share 2 parity slots across 3 layers
+        # so layer 2 overwrites layer 0's buffer in place before block_outputs ends.
+        n_partial = expert_streaming._STREAM_PREFETCH_MIN_TOKENS
+        ids_partial = (_IDS * (n_partial // len(_IDS) + 1))[:n_partial]
+        with layer_capture(capture_layers(model), 3) as rec, \
+                site_capture(res_sites, 3, model=model) as srec:
+            block_outputs(model, ids_partial, rec)
+            ring_partial = {
+                k: tuple(np.array(a) for a in v)
+                for k, v in srec.expert_rows.items()
+            }
+        assert fdr.partial_calls == 3
+        for li in range(3):
+            hx, hy, eids = ring_partial[f"blk.{li}.ffn_down_exps"]
+            w_d = true_w[li]["down"].astype(np.float64)
+            for j in range(hx.shape[0]):
+                e = int(eids[j])
+                assert 0 <= e < n_exp
+                np.testing.assert_allclose(
+                    hy[j], hx[j].astype(np.float64) @ w_d[e].T, rtol=1e-4, atol=1e-4)
+
+        n_full = expert_streaming._arena_stage_max_tokens() + 1
+        ids_full = (_IDS * (n_full // len(_IDS) + 1))[:n_full]
+        with layer_capture(capture_layers(model), 2) as rec, \
+                site_capture(res_sites, 2, model=model) as srec:
+            block_outputs(model, ids_full, rec)
+            ring_full = {
+                k: tuple(np.array(a) for a in v)
+                for k, v in srec.expert_rows.items()
+            }
+        assert fdr.full_calls == 3
+        for li in range(3):
+            hx, hy, eids = ring_full[f"blk.{li}.ffn_down_exps"]
+            w_d = true_w[li]["down"].astype(np.float64)
+            for j in range(hx.shape[0]):
+                e = int(eids[j])
+                assert 0 <= e < n_exp
+                np.testing.assert_allclose(
+                    hy[j], hx[j].astype(np.float64) @ w_d[e].T, rtol=1e-4, atol=1e-4)
+
+        # 2) Decode arena feeder: small 4-slot arena backed by one mutable
+        # kq.arena_alloc buffer per layer forces token splits on a 7-token
+        # prompt, overwrites the same Metal buffer in place on every split
+        # piece, and uses reversed non-identity slot_owner mapping.
+        class _FakeDecodeFeeder:
+            def __init__(self, mods, weights, n_slots=4):
+                self._mods = mods
+                self._weights = weights
+                self._n_slots = n_slots
+                self._owner = {li: np.full(n_slots, -1, dtype=np.int32) for li in mods}
+                self._bufs = {}
+                self._views = {}
+                self.zero_expert = None
+                for li in mods:
+                    self._bufs[li] = {}
+                    self._views[li] = {}
+                    for k, arr in weights[li].items():
+                        shp = (n_slots,) + arr.shape[1:]
+                        nb = int(np.prod(shp)) * 4
+                        a, mv = kq.arena_alloc([nb])
+                        self._bufs[li][k] = (a, mv)
+                        self._views[li][k] = slot_view(a, nb, shp, mx.float32)
+                self.stages = 0
+                self.layer_stages = {li: 0 for li in mods}
+
+            def covers(self, li):
+                return li in self._mods
+
+            def forward_start(self, li):
+                pass
+
+            def ensure_wired(self):
+                pass
+
+            def repay_at(self, li, ids, ring_ok=False):
+                return False
+
+            def can_stage_smaller(self, li):
+                return True
+
+            def note_split_rule(self, split, ahead):
+                pass
+
+            def wedged_at(self, li):
+                return False
+
+            def stage(self, li, ids):
+                uniq = np.unique(ids).tolist()
+                if len(uniq) > self._n_slots:
+                    return None
+                # Place experts in reversed arena slots so slot != expert id.
+                own = np.full(self._n_slots, -1, dtype=np.int32)
+                e2s = {}
+                for pos, e in enumerate(uniq):
+                    slot = self._n_slots - 1 - pos
+                    own[slot] = -3 if self.zero_expert == int(e) else int(e)
+                    e2s[int(e)] = slot
+                self._owner[li] = own
+                for k, arr in self._weights[li].items():
+                    buf = np.full((self._n_slots,) + arr.shape[1:], 777.0, dtype=np.float32)
+                    for e, s in e2s.items():
+                        buf[s] = 0.0 if self.zero_expert == int(e) else arr[e]
+                    self._bufs[li][k][1][:] = np.ascontiguousarray(buf).view(np.uint8).reshape(-1)
+                self.stages += 1
+                self.layer_stages[li] += 1
+                mapped = np.vectorize(e2s.__getitem__, otypes=[np.int32])(ids)
+                return mapped
+
+            @contextlib.contextmanager
+            def swapped(self, li):
+                mod = self._mods[li]
+                entry = {k: (mod,) for k in ("gate", "up", "down")}
+                with swapped_weights(entry, self._views[li],
+                                     slot_owner=lambda: self._owner[li]):
+                    yield
+                # Clobber owner table after swap exit to verify capture read it in-scope.
+                self._owner[li] = np.full(self._n_slots, -1, dtype=np.int32)
+
+        # Detach prefill feeder so arena + split handles the 7-token prompt.
+        dfr = _FakeDecodeFeeder({i: b.switch_mlp for i, b in enumerate(blocks)}, true_w, n_slots=3)
+        for li, b in enumerate(blocks):
+            object.__setattr__(b.switch_mlp, "_kq_feeder", None)
+            object.__setattr__(b.switch_mlp, "_kq_decode_feeder", dfr)
+            object.__setattr__(b.switch_mlp, "_kq_miss_shed", 0.5)
+            object.__setattr__(b.switch_mlp, "_kq_layer_shed", 1.0)
+            object.__setattr__(b.switch_mlp, "_kq_gpu_token", object())
+            object.__setattr__(b.switch_mlp, "_kq_lookahead", object())
+
+        saved_shed = [
+            (
+                b.switch_mlp._kq_miss_shed,
+                b.switch_mlp._kq_layer_shed,
+                b.switch_mlp._kq_gpu_token,
+                b.switch_mlp._kq_lookahead,
+            )
+            for b in blocks
+        ]
+        orig_offload_call = type(b0.switch_mlp).__call__
+        orig_base_call = SwitchGLU.__call__
+        orig_swapped = _FakeDecodeFeeder.swapped
+        orig_unsorted = expert_streaming._glu_unsorted_call
+        orig_cpu_glu = expert_streaming._switch_glu_cpu
+
+        # positions=5 spans across the [0:3] and [3:7] arena split boundary.
+        with layer_capture(capture_layers(model), 5) as rec, \
+                site_capture(res_sites, 5, model=model) as srec:
+            for b in blocks:
+                assert b.switch_mlp._kq_miss_shed is None
+                assert b.switch_mlp._kq_layer_shed is None
+                assert b.switch_mlp._kq_gpu_token is None
+                assert b.switch_mlp._kq_lookahead is None
+            got_out = np.array(block_outputs(model, _IDS, rec))
+            arena_exp = {
+                k: tuple(np.array(a) for a in v)
+                for k, v in srec.expert_rows.items()
+            }
+            assert srec.calls == {f"blk.{i}.ffn_down_exps": 1 for i in range(3)}
+            assert all(c >= 2 for c in dfr.layer_stages.values())
+            # Short 1-token prompt left-pads leading slots with -1 and zeros.
+            block_outputs(model, _IDS[:1], rec)
+            short_exp = {
+                k: tuple(np.array(a) for a in v)
+                for k, v in srec.expert_rows.items()
+            }
+
+        # Exact match against resident baseline (real expert ids, not arena slots!).
+        np.testing.assert_allclose(got_out, base_out, rtol=1e-4, atol=1e-4)
+        for k in res_sites:
+            hx, hy, eids = arena_exp[k]
+            bx, by, beids = base_exp[k]
+            np.testing.assert_array_equal(eids, beids)
+            np.testing.assert_allclose(hx, bx, rtol=1e-4, atol=1e-4)
+            np.testing.assert_allclose(hy, by, rtol=1e-4, atol=1e-4)
+            shx, shy, seids = short_exp[k]
+            assert list(seids[:8]) == [-1] * 8
+            assert np.all(shx[:8] == 0) and np.all(shy[:8] == 0)
+
+        # Verify zero-overhead restoration of every class, module hook, and shed attr.
+        assert type(b0.switch_mlp).__call__ is orig_offload_call
+        assert SwitchGLU.__call__ is orig_base_call
+        assert _FakeDecodeFeeder.swapped is orig_swapped
+        assert expert_streaming._glu_unsorted_call is orig_unsorted
+        assert expert_streaming._switch_glu_cpu is orig_cpu_glu
+        for b, (ms, ls, gt, la) in zip(blocks, saved_shed):
+            assert b.switch_mlp._kq_miss_shed == ms
+            assert b.switch_mlp._kq_layer_shed == ls
+            assert b.switch_mlp._kq_gpu_token is gt
+            assert b.switch_mlp._kq_lookahead is la
+
+        # Verify strict round-trip restoration when _glu_unsorted_call starts as None.
+        expert_streaming._glu_unsorted_call = None
+        try:
+            with site_capture({"blk.0.ffn_down_exps": res_sites["blk.0.ffn_down_exps"]},
+                              1, model=model):
+                assert expert_streaming._glu_unsorted_call is not None
+            assert expert_streaming._glu_unsorted_call is None
+        finally:
+            expert_streaming._glu_unsorted_call = orig_unsorted
+
+        # 3) Multi-adapter ExpertLoRA (_kq_lora + _kq_lora_extra) and negative
+        # zeroed-slot sentinel (-3 -> -1) on streamed arena container.
+        rng = np.random.default_rng(13)
+        a_np = rng.standard_normal((n_exp, 2, hid)).astype(np.float32) * 0.25
+        b_np = rng.standard_normal((n_exp, _D, 2)).astype(np.float32) * 0.25
+        a2_np = rng.standard_normal((n_exp, 2, hid)).astype(np.float32) * 0.15
+        b2_np = rng.standard_normal((n_exp, _D, 2)).astype(np.float32) * 0.15
+        a_t, b_t = mx.array(np.swapaxes(a_np, 1, 2)), mx.array(np.swapaxes(b_np, 1, 2))
+        a2_t, b2_t = mx.array(np.swapaxes(a2_np, 1, 2)), mx.array(np.swapaxes(b2_np, 1, 2))
+        mx.eval(a_t, b_t, a2_t, b2_t)
+        lora_cls = _make_lora_switch_glu(SwitchGLU)
+        b0.switch_mlp.__class__ = lora_cls
+        object.__setattr__(b0.switch_mlp.down_proj, "_kq_lora", ExpertLoRA(a_t, b_t, 0.5, 0))
+        object.__setattr__(b0.switch_mlp.down_proj, "_kq_lora_extra", [ExpertLoRA(a2_t, b2_t, 0.25, 1)])
+        # Re-wrap layer 0 with _CPUOffload over _LoRASwitchGLU.
+        expert_streaming.install_expert_streaming(
+            trunk, n_layers=1, force_stream=True,
+            feeder_prefill=False, feeder_decode=False)
+        object.__setattr__(b0.switch_mlp, "_kq_decode_feeder", dfr)
+        object.__setattr__(b0.switch_mlp, "_kq_li", 0)
+        zeroed_e = int(base_exp["blk.0.ffn_down_exps"][2][-1])
+        dfr.zero_expert = zeroed_e
+        reg = lora_rows.UidRegistry()
+        reg.register(0, (0.5, 0.4))
+        lora_rows.configure("rows", 2)
+        try:
+            with lora_rows.bind(reg), lora_rows.published([0]), \
+                    layer_capture(capture_layers(model), 5) as rec, \
+                    site_capture({"blk.0.ffn_down_exps": res_sites["blk.0.ffn_down_exps"]},
+                                 5, model=model) as srec:
+                block_outputs(model, _IDS, rec)
+                hx_l, hy_l, eids_l = (np.array(a) for a in srec.expert_rows["blk.0.ffn_down_exps"])
+        finally:
+            dfr.zero_expert = None
+            lora_rows.configure("static", 1)
+
+        w_d0 = true_w[0]["down"].astype(np.float64)
+        assert int(np.sum(eids_l == -1)) >= 1
+        assert not np.any(eids_l < -1)
+        for j in range(10):
+            e = int(eids_l[j])
+            if e == -1:
+                # Zeroed slot (-3 owner) normalizes to -1 and masks both base and LoRA deltas.
+                np.testing.assert_allclose(hy_l[j], 0.0, rtol=0, atol=1e-6)
+                continue
+            assert 0 <= e < n_exp
+            w_eff = (
+                w_d0[e]
+                + 0.5 * 0.5 * (b_np[e].astype(np.float64) @ a_np[e].astype(np.float64))
+                + 0.25 * 0.4 * (b2_np[e].astype(np.float64) @ a2_np[e].astype(np.float64))
+            )
+            np.testing.assert_allclose(
+                hy_l[j], hx_l[j].astype(np.float64) @ w_eff.T, rtol=1e-4, atol=1e-4)
+        # Placeholders stayed untouched throughout all streaming modes.
+        for b in blocks:
+            assert float(mx.abs(b.switch_mlp.down_proj.weight).max()) == 0.0
+    finally:
+        mx.set_default_device(prev_dev)
+
+
+def test_streamed_expert_capture_fused_kquant_with_scores_and_cpu():
+    """Streamed _CPUOffload(_FusedKQuantSwitchGLU) with q8_0 KQuantSwitchLinear
+    weights, routing scores mix seam, bfloat16 activations, reversed arena
+    slot_owner + splits on Metal GPU, and CPU-stream KQuant + ExpertLoRA."""
+    import contextlib
+    import os
+
+    from helpers import _real_apple_gpu
+    import mlx_kquant as kq
+    from mlx_kquant.nn import KQuantSwitchLinear
+
+    from gmlx import lora_rows
+    from gmlx._vendor.mlx_lm.models.switch_layers import SwitchGLU
+    from gmlx.load import modules
+    from gmlx.load.modules import ExpertLoRA, _make_lora_switch_glu
+    from gmlx.stream import expert_streaming, stack_unmap
+    from gmlx.stream.feeder_common import slot_view, swapped_weights
+    from gmlx.tune.capture import ExpertSite, site_capture
+
+    if os.environ.get("KQUANT_FORCE_CPU") or not _real_apple_gpu():
+        pytest.skip("Metal GPU required for fused K-quant MoE streaming test")
+
+    prev_dev = mx.default_device()
+    mx.set_default_device(mx.gpu)
+    try:
+        dim, inter, n_exp, top_k = 64, 64, 6, 2
+
+        class _KqMoeBlock(nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.router = nn.Linear(dim, n_exp, bias=False)
+                glu = SwitchGLU(dim, inter, n_exp)
+                for i, (attr, (o, k)) in enumerate((
+                    ("gate_proj", (inter, dim)),
+                    ("up_proj", (inter, dim)),
+                    ("down_proj", (dim, inter)),
+                )):
+                    p = KQuantSwitchLinear(n_exp, o, k, False, "q8_0")
+                    mx.random.seed(60 + i)
+                    w = kq.quantize(mx.random.normal((n_exp * o, k)) * 0.05, "q8_0")[0]
+                    p.weight = w.reshape(n_exp, o, w.shape[-1])
+                    mx.eval(p.weight)
+                    setattr(glu, attr, p)
+                self.switch_mlp = glu
+
+            def __call__(self, x, mask=None, cache=None):
+                logits = self.router(x)
+                inds = mx.argpartition(logits, kth=-top_k, axis=-1)[..., -top_k:]
+                scores = mx.softmax(mx.take_along_axis(logits, inds, axis=-1), axis=-1)
+                y = self.switch_mlp(x, inds, scores)
+                if y.ndim == x.ndim + 1:
+                    y = (y * scores[..., None]).sum(axis=-2)
+                return x + y
+
+        class _KqTrunk(nn.Module):
+            def __init__(self, layer):
+                super().__init__()
+                mx.random.seed(65)
+                self.embed = mx.random.normal((_VOCAB, dim), dtype=mx.bfloat16) * 0.2
+                self.layers = [layer]
+
+            def __call__(self, inputs, cache=None, keep_last=0):
+                h = self.embed[inputs]
+                for layer in self.layers:
+                    h = layer(h)
+                return h
+
+        mx.random.seed(59)
+        blk = _KqMoeBlock()
+        blk.router.weight = blk.router.weight.astype(mx.bfloat16)
+        blk.eval()
+        mx.eval(blk.parameters())
+        trunk = _KqTrunk(blk)
+        model = _wrap(trunk)
+        if modules.install_fused_moe_glu(trunk) != 1:
+            pytest.skip("fused MoE glu not installable in this build")
+
+        sw = blk.switch_mlp
+        raw_w = {
+            "gate": np.array(sw.gate_proj.weight, dtype=np.uint8),
+            "up": np.array(sw.up_proj.weight, dtype=np.uint8),
+            "down": np.array(sw.down_proj.weight, dtype=np.uint8),
+        }
+        w_down_f64 = np.stack([
+            np.array(kq.dequantize(
+                sw.down_proj.weight[e], sw.down_proj.scales, "q8_0", mx.float32),
+                dtype=np.float64)
+            for e in range(n_exp)
+        ])
+
+        es = ExpertSite(sw, sw.down_proj, n_exp)
+        sites = {"blk.0.ffn_down_exps": es}
+        with layer_capture(capture_layers(model), 3) as rec, \
+                site_capture(sites, 3, model=model) as srec:
+            base_out = np.array(block_outputs(model, _IDS, rec))
+            base_hx, base_hy, base_e = (
+                np.array(a) for a in srec.expert_rows["blk.0.ffn_down_exps"]
+            )
+
+        n_wrapped, _ = expert_streaming.install_expert_streaming(
+            trunk, force_stream=True, feeder_prefill=False, feeder_decode=False)
+        assert n_wrapped == 1
+
+        # 1) Pure CPU-stream K-quant + bfloat16 activations + ExpertLoRA.
+        rng = np.random.default_rng(71)
+        a_np = rng.standard_normal((n_exp, 2, inter)).astype(np.float32) * 0.2
+        b_np = rng.standard_normal((n_exp, dim, 2)).astype(np.float32) * 0.2
+        a_t = mx.array(np.swapaxes(a_np, 1, 2))
+        b_t = mx.array(np.swapaxes(b_np, 1, 2))
+        mx.eval(a_t, b_t)
+        base_fused_cls = vars(type(sw))["_kq_offload_base"]
+        lora_cls = _make_lora_switch_glu(base_fused_cls)
+        sw.__class__ = lora_cls
+        object.__setattr__(sw.down_proj, "_kq_lora", ExpertLoRA(a_t, b_t, 0.5, 0))
+        object.__setattr__(sw.down_proj, "_kq_lora_extra", [])
+        expert_streaming.install_expert_streaming(
+            trunk, force_stream=True, feeder_prefill=False, feeder_decode=False)
+
+        reg = lora_rows.UidRegistry()
+        reg.register(0, (0.5,))
+        lora_rows.configure("rows", 1)
+        try:
+            with lora_rows.bind(reg), lora_rows.published([0]), \
+                    layer_capture(capture_layers(model), 2) as rec, \
+                    site_capture(sites, 2, model=model) as srec:
+                block_outputs(model, _IDS, rec)
+                hx_c, hy_c, e_c = (
+                    np.array(a) for a in srec.expert_rows["blk.0.ffn_down_exps"]
+                )
+        finally:
+            lora_rows.configure("static", 1)
+            del sw.down_proj.__dict__["_kq_lora"]
+            del sw.down_proj.__dict__["_kq_lora_extra"]
+
+        for j in range(4):
+            e = int(e_c[j])
+            assert 0 <= e < n_exp
+            w_eff = w_down_f64[e] + 0.5 * 0.5 * (b_np[e].astype(np.float64) @ a_np[e].astype(np.float64))
+            want = hx_c[j].astype(np.float64) @ w_eff.T
+            rel = np.linalg.norm(hy_c[j] - want) / (np.linalg.norm(want) + 1e-12)
+            assert rel < 2e-2, f"cpu kq lora slot {j}: rel err {rel:.2e}"
+
+        # 2) GPU arena + scores mix seam + reversed slot_owner + splits + placeholders.
+        sw.__class__ = base_fused_cls
+        expert_streaming.install_expert_streaming(
+            trunk, force_stream=True, feeder_prefill=False, feeder_decode=False)
+        for attr in ("gate_proj", "up_proj", "down_proj"):
+            proj = getattr(sw, attr)
+            proj.weight = stack_unmap.placeholder(proj.weight)
+
+        class _KqArena:
+            def __init__(self, mod, weights, n_slots=4):
+                self._mod = mod
+                self._weights = weights
+                self._n_slots = n_slots
+                self._owner = {0: np.full(n_slots, -1, dtype=np.int32)}
+                self._bufs = {}
+                self._views = {}
+                for k, arr in weights.items():
+                    shp = (n_slots,) + arr.shape[1:]
+                    nb = int(np.prod(shp))
+                    a, mv = kq.arena_alloc([nb])
+                    self._bufs[k] = (a, mv)
+                    self._views[k] = slot_view(a, nb, shp, mx.uint8)
+                self.stages = 0
+
+            def covers(self, li):
+                return li == 0
+
+            def forward_start(self, li):
+                pass
+
+            def ensure_wired(self):
+                pass
+
+            def repay_at(self, li, ids, ring_ok=False):
+                return False
+
+            def can_stage_smaller(self, li):
+                return True
+
+            def note_split_rule(self, split, ahead):
+                pass
+
+            def wedged_at(self, li):
+                return False
+
+            def stage(self, li, ids):
+                uniq = np.unique(ids).tolist()
+                if len(uniq) > self._n_slots:
+                    return None
+                own = np.full(self._n_slots, -1, dtype=np.int32)
+                e2s = {}
+                for pos, e in enumerate(uniq):
+                    slot = self._n_slots - 1 - pos
+                    own[slot] = int(e)
+                    e2s[int(e)] = slot
+                self._owner[0] = own
+                for k, arr in self._weights.items():
+                    buf = np.zeros((self._n_slots,) + arr.shape[1:], dtype=np.uint8)
+                    for e, s in e2s.items():
+                        buf[s] = arr[e]
+                    self._bufs[k][1][:] = np.ascontiguousarray(buf).reshape(-1)
+                self.stages += 1
+                return np.vectorize(e2s.__getitem__, otypes=[np.int32])(ids)
+
+            @contextlib.contextmanager
+            def swapped(self, li):
+                entry = {k: (self._mod,) for k in ("gate", "up", "down")}
+                with swapped_weights(entry, self._views, slot_owner=lambda: self._owner[0]):
+                    yield
+                self._owner[0] = np.full(self._n_slots, -1, dtype=np.int32)
+
+        arena = _KqArena(sw, raw_w, n_slots=3)
+        object.__setattr__(sw, "_kq_decode_feeder", arena)
+        object.__setattr__(sw, "_kq_li", 0)
+        with layer_capture(capture_layers(model), 3) as rec, \
+                site_capture(sites, 3, model=model) as srec:
+            got_out = np.array(block_outputs(model, _IDS, rec))
+            hx_a, hy_a, e_a = (
+                np.array(a) for a in srec.expert_rows["blk.0.ffn_down_exps"]
+            )
+
+        assert arena.stages > 1
+        np.testing.assert_allclose(got_out, base_out, rtol=2e-2, atol=2e-2)
+        np.testing.assert_array_equal(e_a, base_e)
+        np.testing.assert_allclose(hx_a, base_hx, rtol=2e-2, atol=2e-2)
+        np.testing.assert_allclose(hy_a, base_hy, rtol=2e-2, atol=2e-2)
+        assert float(mx.abs(sw.down_proj.weight).max()) == 0.0
+    finally:
+        mx.set_default_device(prev_dev)

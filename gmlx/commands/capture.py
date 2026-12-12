@@ -320,8 +320,7 @@ def resolve_sites(model, gguf_path: str, arch: str, kinds: list[str],
     """``{gguf_site_stem: module | ExpertSite}`` for linear and routed-expert
     ``down_proj`` sites matching ``kinds`` and ``layers``. Refuses missing
     kinds, non-block tensors, merged tensors, non-passthrough transforms,
-    Hadamard-folded weights, offloaded experts, and non-``down_proj`` routed
-    expert stacks."""
+    Hadamard-folded weights, and non-``down_proj`` routed expert stacks."""
     import mlx.nn as nn
     from mlx_kquant.nn import KQuantLinear, KQuantSwitchLinear
 
@@ -364,17 +363,6 @@ def resolve_sites(model, gguf_path: str, arch: str, kinds: list[str],
                 raise ValueError(
                     f"--sites: {stem} is a routed expert stack whose owner "
                     f"{type(container).__name__} is not a SwitchGLU")
-            parent = by_path.get(cpath.rpartition(".")[0])
-            for m in (container, parent):
-                if m is not None and (
-                    getattr(m, "_kq_cpu_only", False)
-                    or getattr(m, "_kq_feeder", None) is not None
-                    or getattr(m, "_kq_decode_feeder", None) is not None
-                ):
-                    raise ValueError(
-                        f"--sites: {stem} uses streamed experts ({type(m).__name__}); "
-                        "capture routed experts with resident weights "
-                        "(without --stream-experts or --stream-cpu)")
             sites[stem] = ExpertSite(container, mod, int(inner.weight.shape[0]))
             continue
         if not isinstance(inner, linear_types):

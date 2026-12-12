@@ -10,9 +10,10 @@ adhere to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 - `gmlx capture --sites` records input and output pairs of named linear and
   routed-expert `down_proj` modules (selected by GGUF tensor suffix and
-  optional `--layers` range) streamed into a memory-mapped safetensors file
-  for weight editing, low-rank fitting and probe training, with `--f32` for
-  float32 storage.
+  optional `--layers` range), including streamed MoE models under
+  `--stream-experts` and `--stream-cpu`, written row by row into a
+  memory-mapped safetensors file for weight editing, low-rank fitting and
+  probe training, with `--f32` for float32 storage.
 - `gmlx kld --text` can be repeated to score several texts in one model load.
 - Zero-copy planar INT8 GGUF loading (`GGML_TYPE_I8` + `.qscale`), including
   fused MoE decode and prefill, `attn_qkv_gate` views, MTP/DFlash 2 heads, and

@@ -1170,10 +1170,12 @@ The file holds these tensors:
 | `<set>.<tensor>.experts` | `[n_prompts, S]` int32 | Routed expert ids for routed-expert `down_proj` sites (`-1` for padded slots when a prompt is shorter than `--positions`). |
 
 With `--sites`, rows stream into a pre-sized memory-mapped safetensors file so
-large captures stay out of RAM. Non-passthrough weight transforms,
-Hadamard-folded weights, merged tensors, streamed experts and non-`down_proj`
-routed expert stacks are refused. Every selected site must run once on the
-last prefill chunk.
+large captures stay out of RAM. Streamed MoE models (`--stream-experts` and
+`--stream-cpu`) capture routed-expert sites directly from the active ring,
+arena or CPU stream without wiring the full stacks. Non-passthrough weight
+transforms, Hadamard-folded weights, merged tensors and non-`down_proj` routed
+expert stacks are refused. Every selected site must run once on the last
+prefill chunk.
 
 The file's metadata holds these keys, each a string:
 

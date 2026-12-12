@@ -650,6 +650,11 @@ def _switch_glu_cpu(module, x, indices):
     return y.squeeze(-2).astype(x.dtype)
 
 
+# Bound to gmlx.load.modules.glu_unsorted_call on install_expert_streaming so
+# the arena unsorted path resolves at module scope without adding hot-path work.
+_glu_unsorted_call = None
+
+
 def _valid_expert_ids(module, indices):
     """Router ids as a host array, with out-of-range entries replaced in
     both the host copy and the device array. The kq router kernel wrote
@@ -747,6 +752,10 @@ def install_expert_streaming(
         switch_layer_types,
         switch_mlp_types,
     )
+
+    global _glu_unsorted_call
+    if _glu_unsorted_call is None:
+        _glu_unsorted_call = glu_unsorted_call
 
     _, glu_types = switch_layer_types()
     # SwitchMLP (fc1/fc2, no gate) stacks stream too; the wrapper below
@@ -1332,7 +1341,7 @@ def install_expert_streaming(
                                     with mx.stream(mx.gpu):
                                         if (rows and _stock_body
                                                 and not args and not kwargs):
-                                            y = glu_unsorted_call(
+                                            y = _glu_unsorted_call(
                                                 self, x, mx.array(slots))
                                         else:
                                             y = super().__call__(
