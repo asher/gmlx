@@ -995,15 +995,35 @@ mod tests {
         assert_eq!(code("kill -TERM $$"), 128 + libc::SIGTERM);
     }
 
-    /// Blocks until the child `pid` stops or exits, and leaves that state
-    /// for `reap` to collect.
-    fn wait_change(pid: libc::pid_t) {
-        let mut info = MaybeUninit::<libc::siginfo_t>::zeroed();
-        // SAFETY: info is valid for the call.
-        unsafe {
-            libc::waitid(libc::P_PID, pid as libc::id_t, info.as_mut_ptr(),
-                         libc::WEXITED | libc::WSTOPPED | libc::WNOWAIT)
-        };
+    /// Waits up to 10 s for the child `pid` to stop or exit, and leaves
+    /// that state for `reap` to collect. False when it did neither, so a
+    /// client left suspended fails the test instead of hanging it.
+    fn wait_change(pid: libc::pid_t) -> bool {
+        let end = Instant::now() + Duration::from_secs(10);
+        loop {
+            let mut info = MaybeUninit::<libc::siginfo_t>::zeroed();
+            // SAFETY: info is valid for the call.
+            let got = unsafe {
+                libc::waitid(libc::P_PID, pid as libc::id_t, info.as_mut_ptr(),
+                             libc::WEXITED | libc::WSTOPPED | libc::WNOWAIT | libc::WNOHANG)
+            };
+            // SAFETY: waitid zeroed or wrote info.
+            if got != 0 || unsafe { info.assume_init().si_pid() } != 0 {
+                return true;
+            }
+            if Instant::now() >= end {
+                return false;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    /// Kills the child `pid` and collects it, for a test that gives up.
+    fn kill_child(pid: libc::pid_t) {
+        forward(pid, libc::SIGKILL);
+        let mut status = 0;
+        // SAFETY: status is valid for the call.
+        unsafe { libc::waitpid(pid, &mut status, 0) };
     }
 
     #[test]
@@ -1018,7 +1038,9 @@ mod tests {
         let pid = child.id() as libc::pid_t;
         let mut code = None;
         for _ in 0..10 {
-            wait_change(pid);
+            if !wait_change(pid) {
+                break;
+            }
             code = reap(pid, false);
             if code.is_some() {
                 break;
@@ -1045,12 +1067,16 @@ mod tests {
         let child = Command::new("sh").arg("-c").arg("kill -STOP $$; kill -STOP $$; exit 7")
             .process_group(0).spawn().unwrap();
         let pid = child.id() as libc::pid_t;
-        wait_change(pid);
-        assert_eq!(reap(pid, false), None);
+        let stopped_twice = wait_change(pid) && reap(pid, false).is_none() && wait_change(pid);
         let mut status = 0;
-        // SAFETY: status is valid for the call.
-        unsafe { libc::waitpid(pid, &mut status, libc::WUNTRACED) };
-        assert!(libc::WIFSTOPPED(status));
+        if stopped_twice {
+            // SAFETY: status is valid for the call.
+            unsafe { libc::waitpid(pid, &mut status, libc::WNOHANG | libc::WUNTRACED) };
+        }
+        if !stopped_twice || !libc::WIFSTOPPED(status) {
+            kill_child(pid);
+            panic!("the client did not stop twice");
+        }
         let mut code = reap(pid, true);
         let end = Instant::now() + Duration::from_secs(10);
         while code.is_none() && Instant::now() < end {

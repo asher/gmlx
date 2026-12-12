@@ -150,6 +150,7 @@ def test_ring_off_rearms_from_one_position(parking, monkeypatch):
     d = parking(lm)
     _drive_armless(d, B=2, max_tokens=60, lm=lm, rounds=16)
     assert lm.capture_widths == [] and set(lm.plain_widths) == {2}
+    assert len(d.seeds) >= 2
     assert [len(t[0]) for t, _, _ in d.seeds[1:]] == [1] * (len(d.seeds) - 1)
 
 
