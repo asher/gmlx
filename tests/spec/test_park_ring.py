@@ -9,7 +9,7 @@ import pytest
 import gmlx.spec.speculative as spec
 from gmlx.spec.park_ring import ParkRing
 
-from test_batch_park import _park  # noqa: F401  (autouse fixture)
+from test_batch_park import _Clocked, _park  # noqa: F401  (autouse fixture)
 from test_mtp_preempt_resume import (VOCAB, _ArmableDrafter, _drive_armless,
                                      _VerifyEchoLM)
 from test_mtp_width_cap import _FakeCache
@@ -77,11 +77,14 @@ class _Rings(ParkRing):
 
 @pytest.fixture
 def parking(monkeypatch):
-    """A drafter whose batch always loses to plain decode."""
+    """A drafter whose batch always loses to plain decode. The loop's park
+    books served times (_Clocked): rounds of one token a row at 31.6 ms
+    against 15.62 ms plain steps, so a slow host decides no window."""
     monkeypatch.setattr(spec, "_PARK_RING", 4)
     monkeypatch.setattr(spec, "_PARK_COOLDOWN", 6)
     monkeypatch.setattr(spec, "_RESUME_MIN_REMAINING", 0)
     monkeypatch.setattr(spec, "ParkRing", _Rings)
+    monkeypatch.setattr(spec, "_BatchPark", _Clocked)
     _Rings.seen = []
 
     def make(lm):
