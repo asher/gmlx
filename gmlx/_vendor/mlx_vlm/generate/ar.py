@@ -1092,12 +1092,10 @@ def _collect_no_copy_eval(entry, out: list) -> bool:
         out.extend(entry.pool_eval_arrays())
         return True
     if getattr(entry, "holds_row_caches", False):
-        for r in entry.rows:
-            for v in (getattr(r, "__dict__", None) or {}).values():
-                if isinstance(v, mx.array):
-                    out.append(v)
-                elif isinstance(v, (tuple, list)):
-                    out.extend(a for a in v if isinstance(a, mx.array))
+        # gmlx: through the rows' members too (a Hy4 row is a CacheList).
+        from gmlx.cache.kv_append import cache_arrays
+
+        out.extend(cache_arrays(entry))
         return True
     return False
 

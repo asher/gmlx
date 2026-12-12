@@ -3,8 +3,9 @@ rows keep their own state.
 
 With KV bits on, mlx-vlm's batch constructor (``ar._make_cache``) builds
 the cache of every request, one alone included: the single-row build is
-skipped. It raised on MSAKVCache, QSAKVCache and HyV4KVCache layers, and
-on the copied MiniMaxM3KVCache, so MiniMax-M3 failed every request. The
+skipped. It raised on MSAKVCache, HyV4KVCache and dense-lift QSAKVCache
+layers, and on the copied MiniMaxM3KVCache, so MiniMax-M3 failed every
+request. The
 layers that opt out of KV quantization now build fp16 while the plain
 layers pack, and one row of a layer that keeps its own rows is the cache
 itself, as the single-row build makes it.
@@ -35,8 +36,10 @@ def _row_state_stack():
     from gmlx.models.minimax_m3 import MSAKVCache
     from gmlx.models.qwen4_exp.model import QSAKVCache
 
+    qsa = QSAKVCache(4)
+    qsa.dense_lift = True
     return [KVCache(), MSAKVCache(), CacheList(HyV4KVCache(), KVCache()),
-            (MSAKVCache(), KVCache()), QSAKVCache(4), KVCache(), KVCache()]
+            (MSAKVCache(), KVCache()), qsa, KVCache(), KVCache()]
 
 
 @pytest.mark.parametrize("kv_bits", [8, None])
@@ -49,10 +52,20 @@ def test_one_row_packs_the_plain_layers_and_keeps_the_rest_as_built(kv_bits):
     assert type(out[0]) is plain and type(out[5]) is plain
     # The last layer of a deep stack stays fp16.
     assert type(out[6]) is BatchKVCache
-    # MSA, a Hy4 list with its indexer cache, a tuple holding MSA, QSA:
-    # the entries make_cache built, whole.
+    # MSA, a Hy4 list with its indexer cache, a tuple holding MSA, a
+    # dense-lift QSA: the entries make_cache built, whole.
     for i in (1, 2, 3, 4):
         assert out[i] is stack[i]
+
+
+def test_one_row_of_batching_qsa_takes_its_batch_class():
+    """A QSA cache whose rows stay their own builds its batch class for one
+    row too, beside packed plain layers."""
+    from gmlx.models.qwen4_exp.model import BatchQSAKVCache, QSAKVCache
+
+    out = _build([KVCache(), QSAKVCache(4), KVCache()], [0], 8)
+    assert type(out[0]) is BatchQuantizedKVCache
+    assert type(out[1]) is BatchQSAKVCache
 
 
 @pytest.mark.parametrize("left_padding", [[0, 0], [2]])

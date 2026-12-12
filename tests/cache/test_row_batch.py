@@ -177,3 +177,18 @@ def test_msa_merge_keeps_each_row_and_declines_the_prefix_arm():
     # mlx-vlm's prefix cache calls merge(entries, prefix_lens): None, as
     # before the class defined a merge.
     assert MSAKVCache.merge(rows, [0, 0]) is None
+
+
+def test_a_join_collects_the_arrays_of_list_rows_for_its_eval():
+    """The join's one eval of the no-copy layers takes the arrays of a row
+    that is a cache list (Hy4), as it does a plain row's."""
+    from gmlx._vendor.mlx_vlm.generate import ar
+
+    k = mx.zeros((1, 2, 4, 8))
+    row = CacheList(KVCache(), KVCache())
+    row.caches[0].update_and_fetch(k, k)
+    out = []
+    assert ar._collect_no_copy_eval(RowBatchCache([row]), out)
+    held = {id(v) for v in vars(row.caches[0]).values()
+            if isinstance(v, mx.array)}
+    assert held and held <= {id(a) for a in out}
