@@ -562,7 +562,7 @@ def test_ring_read_in_place_matches_the_ring_copy(monkeypatch, kw, n_rows):
 
 
 @_NEEDS_GPU
-@pytest.mark.parametrize("dtype", [mx.bfloat16, mx.float32])
+@pytest.mark.parametrize("dtype", [mx.bfloat16, mx.float16, mx.float32])
 def test_ring_read_in_place_at_the_served_attention_shape(monkeypatch, dtype):
     """Head dim 128 with 32 heads over 8 KV heads and a full 2047-row ring:
     the shape the attention kernels route by. The in-place view is strided
@@ -667,7 +667,7 @@ def _lattice(rows, k, dtype, seed):
 
 
 @_NEEDS_GPU
-@pytest.mark.parametrize("dtype", [mx.bfloat16, mx.float32])
+@pytest.mark.parametrize("dtype", [mx.bfloat16, mx.float16, mx.float32])
 @pytest.mark.parametrize("rows, k, floor", [(7, 16, 0.5), (7, 16, 0.0),
                                             (2, 4, 0.05), (15, 16, 0.01)])
 def test_walk_kernel_takes_the_argmax_path(dtype, rows, k, floor):
@@ -794,7 +794,7 @@ def _path_rows(first, edges, sel):
 
 
 @_NEEDS_GPU
-@pytest.mark.parametrize("dtype", [mx.bfloat16, mx.float32])
+@pytest.mark.parametrize("dtype", [mx.bfloat16, mx.float16, mx.float32])
 @pytest.mark.parametrize("floor", [0.5, 0.0])
 @pytest.mark.parametrize("cap", [0.0, 3.0])
 def test_lattice_walk_takes_the_argmax_path_of_the_lattice(dtype, floor, cap):
@@ -819,7 +819,7 @@ def test_lattice_walk_takes_the_argmax_path_of_the_lattice(dtype, floor, cap):
                        atol=tol + 1e-4)
     want_keep = 7 if floor <= 0 else int(dd.rows_over_floor(lp, floor).item())
     assert int(keep.item()) == want_keep
-    if dtype == mx.bfloat16:
+    if dtype in (mx.bfloat16, mx.float16):
         assert cols.tolist() == dd.greedy_path(first, edges).tolist()
 
 
@@ -1905,3 +1905,228 @@ def test_a_padded_head_drafts_raw_unpadded_logits_with_the_score_softcap(
     cands, first, edges = real_lattice(hidden, mx.array(raw), anchor, skip)
     assert float(mx.abs(first).max().item()) <= 3.0
     assert toks.tolist()[0] == greedy_walk(cands, first, edges).tolist()
+
+
+def _q8_linear(lin: nn.Linear):
+    import mlx_kquant as kq
+    from mlx_kquant.nn import KQuantLinear
+
+    w = lin.weight.astype(mx.float32)
+    wq, sc = kq.quantize(w, "q8_0")
+    ql = KQuantLinear(int(w.shape[1]), int(w.shape[0]), "bias" in lin, "q8_0")
+    ql.weight = wq
+    ql.scales = sc
+    if "bias" in lin:
+        ql.bias = lin.bias
+    return ql
+
+
+def _float16_kq_dflash2(*, seed: int = 13, mlp_down_scale: float = 1.0):
+    """Tiny DFlash2 drafter in float16 with q8_0 KQuantLinear projections."""
+    mx.random.seed(seed)
+    H, inter, V = 64, 128, 32
+    cfg = DFlashConfig(
+        hidden_size=H, intermediate_size=inter, num_hidden_layers=2,
+        num_attention_heads=4, num_key_value_heads=2, head_dim=16,
+        rms_norm_eps=1e-6, vocab_size=V, max_position_embeddings=512,
+        rope_theta=10000.0, block_size=BLOCK, mask_token_id=7,
+        target_layer_ids=[0, 1], num_target_layers=4,
+        layer_types=["sliding_attention", "sliding_attention"],
+        sliding_window=32, conv_kernel_size=2, conv_group_size=16,
+        selector_rank=16, selector_top_k=4,
+    )
+    dr = DFlash2Drafter(cfg)
+    dr.load_weights(
+        [(k, (mx.random.normal(v.shape) * 0.1).astype(mx.float32))
+         for k, v in nn.utils.tree_flatten(dr.parameters())],
+        strict=False,
+    )
+    for layer in dr.layers:
+        layer.attention_conv.base_kernel = mx.ones_like(
+            layer.attention_conv.base_kernel) * 0.5
+        layer.mlp_conv.base_kernel = mx.ones_like(
+            layer.mlp_conv.base_kernel) * 0.5
+        if mlp_down_scale != 1.0:
+            layer.mlp.down_proj.weight = (
+                layer.mlp.down_proj.weight * mlp_down_scale
+            )
+
+    class _Target(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.embed_tokens = nn.Embedding(V, H)
+            self.lm_head = nn.Linear(H, V, bias=False)
+            self.embed_tokens.weight = mx.random.normal((V, H)) * 0.1
+            self.lm_head.weight = mx.random.normal((V, H)) * 0.1
+
+    tgt = _Target()
+    # Keep an unquantized float32 copy of the weights for reference comparison.
+    dr_f32 = DFlash2Drafter(cfg)
+    dr_f32.update(dr.parameters())
+    tgt_f32 = _Target()
+    tgt_f32.update(tgt.parameters())
+
+    dr.set_dtype(mx.float16)
+    tgt.set_dtype(mx.float16)
+    dr.fc = _q8_linear(dr.fc)
+    for layer in dr.layers:
+        for name in ("q_proj", "k_proj", "v_proj", "o_proj"):
+            setattr(layer.self_attn, name,
+                    _q8_linear(getattr(layer.self_attn, name)))
+        for name in ("gate_proj", "up_proj", "down_proj"):
+            setattr(layer.mlp, name, _q8_linear(getattr(layer.mlp, name)))
+    dr.eval()
+    tgt.eval()
+    dr_f32.eval()
+    tgt_f32.eval()
+    mx.eval(dr.parameters(), tgt.parameters(),
+            dr_f32.parameters(), tgt_f32.parameters())
+    dr.reset(tgt)
+    dr_f32.reset(tgt_f32)
+    return dr, tgt, dr_f32
+
+
+def test_float16_kquant_ring_stays_float16_on_float32_captures():
+    """Float32 target captures (including values past float16's ceiling) feed
+    a float16 KQuantLinear DFlash2 drafter without writing a mixed f32/bf16
+    ring, so both in-place and counted drafts stay in float16."""
+    dr, _, _ = _float16_kq_dflash2(seed=21)
+    H = dr.config.hidden_size
+    mx.random.seed(22)
+    packed = mx.random.normal((1, 10, H * 3), dtype=mx.float32)
+    # Put a value past float16 max in the capture tail to confirm fc + norm
+    # stay finite before narrowing to float16.
+    packed = packed.at[0, 0, H].add(1.0e5)
+    prompt = mx.arange(1, 11, dtype=mx.int32)[None]
+    dr.prefill_from_target_hidden(prompt, packed, 10, None, greedy=True)
+    mx.eval([c.state for c in dr._cache])
+    for c in dr._cache:
+        assert c.keys.dtype == mx.float16
+        assert c.values.dtype == mx.float16
+        assert mx.isfinite(c.keys).all().item()
+        assert mx.isfinite(c.values).all().item()
+    assert dr.counted_ok(BLOCK, BLOCK - 1, BLOCK)
+    plain = dr.draft_block(10, packed, None, BLOCK, None, greedy=True)
+    dead = mx.array(1, dtype=mx.int32)
+    counted = dr.draft_block(
+        10, packed, None, BLOCK, None, greedy=True,
+        counted=(dead, BLOCK - 1))
+    mx.eval(plain, counted)
+    assert plain.shape == (1, BLOCK - 1)
+    assert counted.shape == (1, BLOCK - 1)
+
+
+def test_ring_counted_ok_refuses_mismatched_ring_dtypes():
+    """counted_ok returns False when a ring holds another dtype than the
+    drafter's half-float norms, rather than failing inside _attend."""
+    dr, _, _ = _float16_kq_dflash2(seed=23)
+    H = dr.config.hidden_size
+    packed = mx.ones((1, 8, H * 3), dtype=mx.float16)
+    dr.prefill_from_target_hidden(
+        mx.arange(1, 9, dtype=mx.int32)[None], packed, 8, None, greedy=True)
+    assert dr.counted_ok(BLOCK, BLOCK - 1, BLOCK)
+    c0 = dr._cache[0]
+    orig_k, orig_v = c0.keys, c0.values
+    # Keys-only mismatch.
+    c0.keys = orig_k.astype(mx.float32)
+    assert not dr.counted_ok(BLOCK, BLOCK - 1, BLOCK)
+    # Values-only mismatch.
+    c0.keys = orig_k
+    c0.values = orig_v.astype(mx.bfloat16)
+    assert not dr.counted_ok(BLOCK, BLOCK - 1, BLOCK)
+    c0.values = orig_v
+    assert dr.counted_ok(BLOCK, BLOCK - 1, BLOCK)
+
+
+def test_dflash2_float16_wide_residual_avoids_mlp_overflow():
+    """When a DFlash2 layer's MLP output passes float16's 65504 ceiling,
+    holding the residual in float32 keeps float16 sublayers and the ring
+    finite and close to the float32 reference across eager, fused and
+    batched paths."""
+    # Scale MLP down_proj and post_attention_layernorm so mo exceeds 65504
+    # and the residual passes 2e5.
+    dr, tgt, dr_f32 = _float16_kq_dflash2(seed=25, mlp_down_scale=800.0)
+    for m in (dr, dr_f32):
+        for layer in m.layers:
+            layer.post_attention_layernorm.weight = (
+                layer.post_attention_layernorm.weight * 25.0
+            )
+    mx.eval(dr.parameters(), dr_f32.parameters())
+
+    H = dr.config.hidden_size
+    mx.random.seed(26)
+    packed_f32 = mx.random.normal((1, 12, H * 3), dtype=mx.float32)
+    prompt = mx.arange(1, 13, dtype=mx.int32)[None]
+    dr.prefill_from_target_hidden(prompt, packed_f32, 12, None, greedy=True)
+    dr_f32.prefill_from_target_hidden(prompt, packed_f32, 12, None, greedy=True)
+
+    # Confirm the float32 reference actually crosses float16's 65504 ceiling
+    # in layer 0's MLP output and residual.
+    block = dr._block_tokens(12, BLOCK, mx.int32)
+    h_ref = dr_f32._embed_input_tokens(block)
+    l0 = dr_f32.layers[0]
+    x0, k0 = l0.attention_conv.prepare(l0.input_layernorm(h_ref))
+    h1_ref = l0.attention_conv.finish(
+        l0.self_attn.draft(x0, dr_f32.rope, dr_f32._cache[0]), k0, h_ref)
+    xm0, mk0 = l0.mlp_conv.prepare(l0.post_attention_layernorm(h1_ref))
+    mo_ref = l0.mlp(xm0)
+    h2_ref = l0.mlp_conv.finish(mo_ref, mk0, h1_ref)
+    mx.eval(mo_ref, h2_ref)
+    assert float(mx.abs(mo_ref).max().item()) > 65504.0
+    assert float(mx.abs(h2_ref).max().item()) > 65504.0
+
+    # Eager (call 1) and fused_pair (call 3 on GPU) both stay finite and match
+    # the float32 reference.
+    dh_ref = dr_f32._draft_hidden(block)[:, 1:]
+    dh_eager = dr._draft_hidden(block)[:, 1:]
+    _ = dr._draft_hidden(block)
+    dh_fused = dr._draft_hidden(block)[:, 1:]
+    mx.eval(dh_ref, dh_eager, dh_fused)
+    assert dh_eager.dtype == mx.float16 and dh_fused.dtype == mx.float16
+    assert mx.isfinite(dh_eager).all().item()
+    assert mx.isfinite(dh_fused).all().item()
+    a = dh_eager.astype(mx.float32)
+    b = dh_ref.astype(mx.float32)
+    cos = float(
+        (mx.sum(a * b) / (mx.linalg.norm(a) * mx.linalg.norm(b))).item()
+    )
+    assert cos > 0.99, f"cos={cos}"
+    assert np.allclose(
+        np.array(dh_eager.astype(mx.float32)),
+        np.array(dh_fused.astype(mx.float32)),
+        rtol=1e-2, atol=1e-2,
+    )
+    import mlx_kquant as kq
+    if (mx.default_device().type == mx.DeviceType.gpu
+            and dd._FUSE_GRAPH and hasattr(kq, "fuse_graph")):
+        for layer in dr.layers:
+            recs = layer.__dict__.get("_fuse_recs")
+            assert recs is not None
+            assert isinstance(recs[1].get(((1, BLOCK, H), mx.float32)), tuple)
+    toks_single = dr.draft_block(12, packed_f32, None, BLOCK, None, greedy=True)
+    mx.eval(toks_single)
+
+    # Batched rows path (_draft_rows + accept_verified_tokens_batch) with
+    # float32 captures also keeps float16 rings and finite drafts matching
+    # the single-row path.
+    dr.reset(tgt, left_padding=[0, 0])
+    packed_b = mx.concatenate([packed_f32, packed_f32], axis=0)
+    prompt_b = mx.concatenate([prompt, prompt], axis=0)
+    dr.prefill_from_target_hidden(prompt_b, packed_b, [12, 12], None, greedy=True)
+    for ring in dr._rows or []:
+        for c in ring:
+            assert c.keys.dtype == mx.float16 and c.values.dtype == mx.float16
+    toks_b = dr.draft_block(mx.array([12, 12]), packed_b, None, BLOCK, None,
+                            greedy=True)
+    mx.eval(toks_b)
+    assert toks_b.shape == (2, BLOCK - 1)
+    assert toks_b.tolist() == [toks_single.tolist()[0]] * 2
+    dr.accept_verified_tokens_batch(
+        packed_b[:, :BLOCK], toks_b, [1, 1], [[1, 2], [3, 4]], None,
+        greedy=True)
+    mx.eval([a for ring in (dr._rows or []) for a in dd._cache_arrays(ring)])
+    for ring in dr._rows or []:
+        for c in ring:
+            assert c.keys.dtype == mx.float16 and c.values.dtype == mx.float16
+            assert mx.isfinite(c.keys).all().item()
+            assert mx.isfinite(c.values).all().item()
