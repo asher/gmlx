@@ -625,3 +625,125 @@ def test_expert_site_capture_disables_and_restores_moe_bypasses():
     assert "_kq_shexp_fold" not in owner.__dict__
     assert owner.switch_mlp._kq_shexp_mod is shexp_ref
     assert "_gmlx_site_name" not in owner.switch_mlp.down_proj.__dict__
+
+
+def test_layer_capture_resolves_pending_combine_without_altering_return():
+    from typing import NamedTuple
+
+    class _FakePending(NamedTuple):
+        h: mx.array
+        out: mx.array
+        inject: mx.array
+
+        def resolve(self) -> mx.array:
+            return self.h + self.out[:, :, None, :] * self.inject[..., None]
+
+    seen = []
+
+    class _PendingLayer(nn.Module):
+        def __call__(self, x, mask=None, cache=None):
+            h = mx.stack([x, x * 2.0], axis=2)
+            out = mx.ones_like(x) * 3.0
+            inject = mx.full((x.shape[0], x.shape[1], 2), 0.5, dtype=x.dtype)
+            return _FakePending(h, out, inject)
+
+    class _ConsumerLayer(nn.Module):
+        def __call__(self, x, mask=None, cache=None):
+            seen.append(isinstance(x, _FakePending))
+            return x.resolve() if isinstance(x, _FakePending) else x
+
+    class _PendingTrunk(nn.Module):
+        def __init__(self, layers):
+            super().__init__()
+            rng = np.random.default_rng(7)
+            self.embed = mx.array(rng.standard_normal((_VOCAB, _D)).astype(np.float32))
+            self.layers = layers
+
+        def __call__(self, inputs, cache=None, keep_last=0):
+            h = self.embed[inputs]
+            for layer in self.layers:
+                h = layer(h)
+            return h
+
+    trunk = _PendingTrunk([_PendingLayer(), _ConsumerLayer()])
+    model = _wrap(trunk)
+    with layer_capture(capture_layers(model), 1) as rec:
+        got = np.array(block_outputs(model, _IDS, rec))
+    assert seen == [True]
+    # Layer 0's resolved output equals Layer 1's output, not the pre-combine h.
+    np.testing.assert_allclose(got[0], got[1], rtol=1e-5, atol=1e-6)
+    x_last = np.array(trunk.embed[_IDS[-1]])
+    want = (x_last + x_last * 2.0) * 0.5 + 1.5
+    np.testing.assert_allclose(got[0], want, rtol=1e-5, atol=1e-5)
+
+
+def test_qwen4_exp_hc_and_indexer_sites_bypass_fused_weight_reads():
+    import os
+
+    from helpers import _real_apple_gpu
+
+    from gmlx.models.qwen4_exp.model import (
+        HyperConnection,
+        _indexer_proj,
+        _indexer_proj_rows,
+        _layer_has_lora,
+    )
+    from gmlx.tune.capture import site_capture
+
+    prev_dev = mx.default_device()
+    if not os.environ.get("KQUANT_FORCE_CPU") and _real_apple_gpu():
+        mx.set_default_device(mx.gpu)
+    try:
+        mx.random.seed(23)
+        hc = HyperConnection(hidden=64, hc=4, lowrank=32, eps=1e-6)
+        hc.norm.weight = hc.norm.weight.astype(mx.bfloat16)
+        hc.down.weight = hc.down.weight.astype(mx.bfloat16)
+        hc.up.weight = hc.up.weight.astype(mx.bfloat16)
+        idx_lin = nn.Linear(64, 16, bias=False)
+        idx_lin.weight = idx_lin.weight.astype(mx.bfloat16)
+        hc.eval()
+        idx_lin.eval()
+        mx.eval(hc.parameters(), idx_lin.parameters())
+
+        h = mx.random.normal((1, 4, 4, 64), dtype=mx.float32)
+        x_idx = mx.random.normal((1, 4, 64), dtype=mx.bfloat16)
+        x_row = mx.random.normal((1, 1, 64), dtype=mx.bfloat16)
+        out_prev = mx.random.normal((1, 4, 64), dtype=mx.float32)
+        inj_prev = mx.ones((1, 4, 4), dtype=mx.float32)
+        mx.eval(h, x_idx, x_row, out_prev, inj_prev)
+
+        class _Holder(nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.hc = hc
+                self.idx = idx_lin
+
+        holder = _Holder()
+        assert not _layer_has_lora(holder)
+
+        sites = {
+            "blk.0.hc_down": hc.down,
+            "blk.0.hc_up": hc.up,
+            "blk.0.hc_inject": hc.inject,
+            "blk.0.idx_q": idx_lin,
+        }
+        with site_capture(sites, 2, model=holder) as srec:
+            assert _layer_has_lora(holder)
+            assert not hc.kq_foldable()
+            assert hc.fold_kq(h, out_prev, inj_prev) is None
+            assert hc.fold_prefill(h.astype(mx.bfloat16), out_prev.astype(mx.bfloat16), inj_prev) is None
+            assert _indexer_proj_rows(idx_lin, x_row) is None
+            srec.begin(4)
+            hc(h)
+            _indexer_proj(idx_lin, x_idx)
+            rows = srec.finish()
+            mx.eval(*[a for pair in rows.values() for a in pair])
+
+        for name, lin in sites.items():
+            x_cap, y_cap = (np.array(a, dtype=np.float64) for a in rows[name])
+            w = np.array(lin.weight.astype(mx.float32), dtype=np.float64)
+            rel = np.linalg.norm(x_cap @ w.T - y_cap) / (np.linalg.norm(y_cap) + 1e-12)
+            assert rel < 1e-2, f"{name}: rel err {rel:.2e}"
+        assert not _layer_has_lora(holder)
+    finally:
+        mx.set_default_device(prev_dev)

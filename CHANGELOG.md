@@ -111,6 +111,8 @@ adhere to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
 ### Fixed
 
+- `gmlx capture` now resolves deferred Qwen4 hyper-connection combines so
+  block means and rows include the FFN output.
 - `gmlx kld --reference` no longer refuses two GGUFs with the same vocabulary
   when they name different padding tokens.
 - DFlash 2 drafters now accept tokens under `float16` (`dtype: auto` on M1

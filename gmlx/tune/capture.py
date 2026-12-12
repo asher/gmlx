@@ -18,9 +18,9 @@ The wrapper:
   handed;
 - averages the streams of a hyper-connection model, whose wide residual
   is ``[B, T, streams, n_embd]``, as llama.cpp's ``hc_stream_mean`` does;
-- applies the pending expand of a hyper-connection layer in carry mode,
-  which returns the residual before its last expand and the expand's
-  inputs;
+- applies the pending expand or combine of a hyper-connection layer in
+  carry mode, which returns either the residual before its last expand
+  with the expand's inputs or a pending combine exposing ``resolve()``;
 - takes the active stream, stream 0, of a gemma-3n AltUp output
   ``[streams, B, T, n_embd]``, the slice that cvector-generator reads
   from llama.cpp's ``[n_embd, n_tokens, n_altup]`` ``l_out``.
@@ -87,8 +87,13 @@ def summarize(h: mx.array, positions: int, tokens: int) -> mx.array:
 
 def _block_output(out) -> mx.array:
     """The hidden state a layer returned. A hyper-connection layer in
-    carry mode returns ``(h, (x, residual, post, comb))``, where ``h`` is
-    the residual before its last expand; the block output is that expand."""
+    carry mode returns either a pending combine exposing ``resolve()``
+    (Qwen4) or ``(h, (x, residual, post, comb))`` (DeepSeek-V4), where
+    ``h`` is the residual before its last combine or expand; the block
+    output is that resolved tensor."""
+    resolve = getattr(out, "resolve", None)
+    if callable(resolve):
+        return resolve()
     if not isinstance(out, tuple):
         return out
     h = out[0]
