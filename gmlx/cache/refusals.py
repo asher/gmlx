@@ -45,9 +45,12 @@ def refuse_batch(self, left_padding):
 
 def keeps_own_rows(c) -> bool:
     """Whether ``c``, a class or an instance, takes ``refuse_batch`` as its
-    ``to_batch``. One bound on the instance counts."""
+    ``to_batch``. One bound on the instance counts, and so does a QSA cache
+    whose rows join the padded batch class (``dense_lift``): its
+    ``to_batch`` refuses as ``refuse_batch`` does."""
     to_batch = getattr(c, "to_batch", None)
-    return getattr(to_batch, "__func__", to_batch) is refuse_batch
+    return (getattr(to_batch, "__func__", to_batch) is refuse_batch
+            or bool(getattr(c, "dense_lift", False)))
 
 
 def _no_extract(self):

@@ -695,6 +695,11 @@ def _stacks():
     from gmlx.models.minimax_m3 import MSAKVCache
     from gmlx.models.qwen4_exp.model import QSAKVCache
 
+    def dense_qsa():
+        c = QSAKVCache(4)
+        c.dense_lift = True
+        return c
+
     def instance_refusal():
         c = KVCache()
         c.to_batch = types.MethodType(refuse_batch, c)
@@ -710,7 +715,10 @@ def _stacks():
         "msa": (True, lambda: [KVCache(), MSAKVCache()]),
         "hy4": (True, lambda: [CacheList(HyV4KVCache(), KVCache()),
                                HyV4KVCache()]),
-        "qsa": (True, lambda: [ArraysCache(2), QSAKVCache(4)]),
+        # QSA batches its rows (BatchQSAKVCache) unless they join the
+        # padded batch class, which takes no prompt batch.
+        "qsa": (False, lambda: [ArraysCache(2), QSAKVCache(4)]),
+        "qsa dense lift": (True, lambda: [ArraysCache(2), dense_qsa()]),
         "pools": (True, lambda: [CacheList(RotatingKVCache(64),
                                            DS4PoolingCache(4))]),
         "fp16 hold": (True, lambda: [hold_fp16(KVCache()), KVCache()]),

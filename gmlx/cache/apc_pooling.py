@@ -456,12 +456,12 @@ def refuses_prompt_batch(caches) -> bool:
     cache entries; a CacheList or tuple entry is read through its members.
     A stack refuses when any member has no batch form in mlx-vlm's batch
     constructor: the classes that take ``to_batch`` from
-    ``gmlx.cache.refusals`` (MSAKVCache, QSAKVCache, HyV4KVCache and their
-    subclasses, the fp16 holds of the KV policy), DS4PoolingCache, which no
-    arm takes, and a RotatingKVCache that keeps tokens. Such a stack prefills
-    one row at a time; each class's ``merge`` still joins the rows into the
-    decode batch. Nothing is built or changed, so live caches are safe to
-    pass.
+    ``gmlx.cache.refusals`` (MSAKVCache, HyV4KVCache and their subclasses,
+    a QSAKVCache with ``dense_lift``, the fp16 holds of the KV policy),
+    DS4PoolingCache, which no arm takes, and a RotatingKVCache that keeps
+    tokens. Such a stack prefills one row at a time; each class's ``merge``
+    still joins the rows into the decode batch. Nothing is built or
+    changed, so live caches are safe to pass.
     """
     return any(_member_refuses(c) for c in caches)
 

@@ -1,12 +1,13 @@
 """Requests admitted together on a model whose cache stack has no batch
 form prefill one at a time, then decode together.
 
-MiniMax-M3 with MSA (MSAKVCache), Hy4 (HyV4KVCache) and
-Qwen3.8-Flash-Next (QSAKVCache) build caches that refuse mlx-vlm's batch
-constructor, so a prompt batch of two rows raised and every request in
-flight failed. Two settings formed one: a decode batch above the prefill
-width of 8 (GMLX_DECODE_BATCH=16 here), and on the checkpoint tier a group
-of short-lived rows, at any width.
+MiniMax-M3 with MSA (MSAKVCache) and Hy4 (HyV4KVCache) build caches that
+refuse mlx-vlm's batch constructor, so a prompt batch of two rows raised
+and every request in flight failed. Two settings formed one: a decode
+batch above the prefill width of 8 (GMLX_DECODE_BATCH=16 here), and on the
+checkpoint tier a group of short-lived rows, at any width.
+Qwen3.8-Flash-Next (QSAKVCache) has a batch form (BatchQSAKVCache), so
+its requests prefill as one batch in both settings.
 
 A child installs the server's patches as ``gmlx serve`` does, builds each
 engine with the server's ``ResponseGenerator._new_batch_gen`` on a
@@ -176,8 +177,7 @@ print(json.dumps(res))
 '''
 
 MAX_TOKENS = 12
-REFUSING = {"minimax_m3": "MSAKVCache", "hy_v4": "HyV4KVCache",
-            "qwen4_exp": "QSAKVCache"}
+REFUSING = {"minimax_m3": "MSAKVCache", "hy_v4": "HyV4KVCache"}
 
 
 @pytest.fixture(scope="module")
@@ -201,13 +201,22 @@ def test_requests_admitted_together_under_a_wide_decode_batch(child, family):
     assert got["most"] == 2
 
 
+def test_qsa_requests_admitted_together_prefill_as_one_batch(child):
+    got = child["wide qwen4_exp"]
+    assert "QSAKVCache" in got["members"]
+    assert got["error"] is None
+    assert got["tokens"] == [MAX_TOKENS] * 2
+    assert got["prompt_rows"] == [2]
+    assert got["most"] == 2
+
+
 def test_short_lived_rows_on_the_checkpoint_tier(child):
     """Two short-lived rows on Qwen3.8-Flash-Next with the prompt cache on,
-    at the default decode width: the checkpoint tier grouped them into one
+    at the default decode width: the checkpoint tier groups them into one
     prompt batch."""
     got = child["short qwen4_exp"]
     assert got["ckpt"]
     assert got["error"] is None
     assert got["tokens"] == [MAX_TOKENS] * 2
-    assert got["prompt_rows"] == [1, 1]
+    assert got["prompt_rows"] == [2]
     assert got["most"] == 2
