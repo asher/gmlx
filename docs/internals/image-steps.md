@@ -215,9 +215,9 @@ LoRA memory is reserved in two stages:
   other Macs placed here, or macOS working-set pressure, the turn waits
   briefly for active chat models and drains those layers, then returns
   HTTP 503 naming the cause (active model load, busy models, layers other
-  Macs placed here, or working-set shortfall). If an eviction dropped LoRA pairs or
-  matrices for an active patch table, the next step returns HTTP 409 with
-  the size so the client re-uploads them.
+  Macs placed here, or working-set shortfall). If an eviction dropped LoRA
+  pairs or matrices for an active patch table, the next step returns HTTP
+  409 with the size so the client re-uploads them.
 
 ## Access
 
