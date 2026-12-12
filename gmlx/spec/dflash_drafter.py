@@ -1482,6 +1482,10 @@ class DFlashAttention(nn.Module):
                 or "sinks" in self or self.context_window is not None
                 or self.sliding_window is None):
             return False
+        dt = self.k_norm.weight.dtype
+        if (dt in (mx.float16, mx.bfloat16)
+                and (cache.keys.dtype != dt or cache.values.dtype != dt)):
+            return False
         idx, cap = int(cache._idx) + ahead, int(cache.keys.shape[2])
         if idx - most - (int(self.sliding_window) - 1) < 0:
             # A ring shorter than the window: the masked form, behind its
@@ -1699,8 +1703,11 @@ class Qwen3MLP(nn.Module):
         self.down_proj = nn.Linear(hidden_dim, dim, bias=False)
         self.up_proj = nn.Linear(dim, hidden_dim, bias=False)
 
-    def __call__(self, x: mx.array) -> mx.array:
+    def __call__(self, x: mx.array, *, wide_out: bool = False) -> mx.array:
         gate, up = _shared_input((self.gate_proj, self.up_proj), x)
+        if wide_out:
+            return self.down_proj(
+                swiglu(gate.astype(mx.float32), up.astype(mx.float32)))
         return self.down_proj(swiglu(gate, up))
 
 
@@ -1732,6 +1739,35 @@ class DFlash2DecoderLayer(DFlashDecoderLayer):
             config.hidden_size, config.conv_kernel_size, config.conv_group_size)
         self.mlp_conv = GroupedDynamicConv(
             config.hidden_size, config.conv_kernel_size, config.conv_group_size)
+
+    def _wide(self, h: mx.array) -> bool:
+        """Float32 residual stream in a float16 graph: sublayers run float16,
+        while conv finishes, MLP swiglu/down_proj and the residual stay wide."""
+        return (h.dtype == mx.float32
+                and self.input_layernorm.weight.dtype == mx.float16)
+
+    def _front(self, h: mx.array):
+        n1 = self.input_layernorm(h)
+        if self._wide(h):
+            n1 = n1.astype(mx.float16)
+        x, kern = self.attention_conv.prepare(n1)
+        q, k, v = self.self_attn._block_qkv(x)
+        return q, k, v, kern, x.dtype
+
+    def _back(self, o: mx.array, kern: mx.array, h: mx.array) -> mx.array:
+        B, L = int(h.shape[0]), int(h.shape[1])
+        ao = self.self_attn.o_proj(o.transpose(0, 2, 1, 3).reshape(B, L, -1))
+        if self._wide(h):
+            h2 = self.attention_conv.finish(
+                ao.astype(mx.float32), kern.astype(mx.float32), h)
+            xm, mk = self.mlp_conv.prepare(
+                self.post_attention_layernorm(h2).astype(mx.float16))
+            mo = self.mlp(xm, wide_out=True)
+            return self.mlp_conv.finish(
+                mo.astype(mx.float32), mk.astype(mx.float32), h2)
+        h2 = self.attention_conv.finish(ao, kern, h)
+        xm, mk = self.mlp_conv.prepare(self.post_attention_layernorm(h2))
+        return self.mlp_conv.finish(self.mlp(xm), mk, h2)
 
     def _fused_pair(self, h: mx.array):
         """Cached (front_id, back_id) kq.fuse_graph records for ``h``'s shape
@@ -1782,27 +1818,21 @@ class DFlash2DecoderLayer(DFlashDecoderLayer):
             return None
         if rec is False:
             table[key] = "plain"
-            B, L, _ = h.shape
             f_id = None
             try:
                 h_in = mx.zeros_like(h)
-                x, kern = self.attention_conv.prepare(self.input_layernorm(h_in))
-                q, k, v = self.self_attn._block_qkv(x)
+                q, k, v, kern, x_dtype = self._front(h_in)
                 f_id = kq.fuse_graph([h_in], [q, k, v, kern], direct=True)
-                o_in = mx.zeros(q.shape, dtype=x.dtype)
+                o_in = mx.zeros(q.shape, dtype=x_dtype)
                 k_in = mx.zeros_like(kern)
                 h_in2 = mx.zeros_like(h)
-                ao = self.self_attn.o_proj(
-                    o_in.transpose(0, 2, 1, 3).reshape(B, L, -1))
-                h2 = self.attention_conv.finish(ao, k_in, h_in2)
-                xm, mk = self.mlp_conv.prepare(self.post_attention_layernorm(h2))
-                h_out = self.mlp_conv.finish(self.mlp(xm), mk, h2)
+                h_out = self._back(o_in, k_in, h_in2)
                 b_id = kq.fuse_graph([o_in, k_in, h_in2], [h_out], direct=True)
             except (ValueError, RuntimeError, TypeError):
                 if f_id is not None and hasattr(kq, "fuse_release"):
                     kq.fuse_release(f_id)
                 return None
-            rec = (f_id, b_id, x.dtype)
+            rec = (f_id, b_id, x_dtype)
             table[key] = rec
         return rec
 
@@ -1813,11 +1843,9 @@ class DFlash2DecoderLayer(DFlashDecoderLayer):
             q, k, v, kernel = kq.fused_call(pair[0], [h])
             o = self.self_attn._attend(q, k, v, rope, cache, counted, pair[2])
             return kq.fused_call(pair[1], [o, kernel, h])[0]
-        x, kernel = self.attention_conv.prepare(self.input_layernorm(h))
-        h = self.attention_conv.finish(
-            self.self_attn.draft(x, rope, cache, counted), kernel, h)
-        x, kernel = self.mlp_conv.prepare(self.post_attention_layernorm(h))
-        return self.mlp_conv.finish(self.mlp(x), kernel, h)
+        q, k, v, kernel, dt = self._front(h)
+        o = self.self_attn._attend(q, k, v, rope, cache, counted, dt)
+        return self._back(o, kernel, h)
 
     def draft_rows(self, h: mx.array, rope, caches: list) -> mx.array:
         pair = self._fused_pair(h)
@@ -1829,11 +1857,12 @@ class DFlash2DecoderLayer(DFlashDecoderLayer):
                                         rope, c, None, pair[2])
                  for r, c in enumerate(caches)], axis=0)
             return kq.fused_call(pair[1], [o, kernel, h])[0]
-        x, kernel = self.attention_conv.prepare(self.input_layernorm(h))
-        h = self.attention_conv.finish(
-            self.self_attn.draft_rows(x, rope, caches), kernel, h)
-        x, kernel = self.mlp_conv.prepare(self.post_attention_layernorm(h))
-        return self.mlp_conv.finish(self.mlp(x), kernel, h)
+        q, k, v, kernel, dt = self._front(h)
+        o = mx.concatenate(
+            [self.self_attn._attend(q[r:r + 1], k[r:r + 1], v[r:r + 1],
+                                    rope, c, None, dt)
+             for r, c in enumerate(caches)], axis=0)
+        return self._back(o, kernel, h)
 
 
 # --- drafters -----------------------------------------------------------------
@@ -2064,10 +2093,24 @@ class DFlashDrafter(nn.Module):
         # buffer directly and would otherwise see the packed strides.
         return mx.contiguous(packed[..., self._hidden:])
 
+    def _encode_context(self, captures: mx.array) -> mx.array:
+        """Encode target captures into the drafter's ring dtype.
+
+        A target whose decode path emits float32 captures would otherwise run
+        KQuantLinear fc/k/v in bfloat16 while float16 norms promote keys to
+        float32, leaving a mixed ring that disagrees with float16 draft blocks.
+        Normalizing before the cast keeps large target residuals out of float16.
+        """
+        h_ctx = self.hidden_norm(self.fc(captures))
+        dt = self.hidden_norm.weight.dtype
+        if dt in (mx.float16, mx.bfloat16) and h_ctx.dtype != dt:
+            h_ctx = h_ctx.astype(dt)
+        return h_ctx
+
     def append_context(self, captures: mx.array, cache=None) -> None:
         """Encode committed positions and inject their K/V into the ring.
         ``cache`` names a parked row's ring instead of the live one."""
-        h_ctx = self.hidden_norm(self.fc(captures))
+        h_ctx = self._encode_context(captures)
         kv = self._context_kv(h_ctx)
         for layer, c, pair in zip(self.layers, self._cache if cache is None else cache, kv):
             layer.inject(h_ctx, self.rope, c, pair)
@@ -2088,10 +2131,19 @@ class DFlashDrafter(nn.Module):
 
     def _draft_hidden(self, tokens: mx.array, counted=None) -> mx.array:
         h = self._embed_input_tokens(tokens)
+        # DFlash 2 residual streams pass float16's 65504 ceiling; keep the
+        # residual in float32 while sublayers and the ring stay float16.
+        wide = (h.dtype == mx.float16
+                and bool(self.layers)
+                and isinstance(self.layers[0], DFlash2DecoderLayer)
+                and self.norm.weight.dtype == mx.float16)
+        if wide:
+            h = h.astype(mx.float32)
         for layer, c in zip(self.layers, self._cache):
             h = (layer.draft(h, self.rope, c) if counted is None
                  else layer.draft(h, self.rope, c, counted))
-        return self.norm(h)
+        out = self.norm(h)
+        return out.astype(mx.float16) if wide else out
 
     def _block_tokens(self, last_bonus, block_size: int, token_dtype) -> mx.array:
         if block_size > self._native_block_size:
@@ -2555,9 +2607,15 @@ class DFlash2Drafter(DFlashDrafter):
         for ring, t in zip(rows, bonus):
             _note_tokens(ring, [t])
         h = self._embed_input_tokens(block)
+        wide = h.dtype == mx.float16 and self.norm.weight.dtype == mx.float16
+        if wide:
+            h = h.astype(mx.float32)
         for li, layer in enumerate(self.layers):
             h = layer.draft_rows(h, self.rope, [ring[li] for ring in rows])
-        h = self.norm(h)[:, 1:]
+        h = self.norm(h)
+        if wide:
+            h = h.astype(mx.float16)
+        h = h[:, 1:]
         skip = self._head_skip_rows(rows)
         logits, skip = self._draft_logits(h, skip, use_skip=True)
         batched = self.candidate_selector.walk_batch_greedy(
@@ -2588,7 +2646,7 @@ class DFlash2Drafter(DFlashDrafter):
         if not rows:
             return
         n = max(acc) + 1
-        h_ctx = self.hidden_norm(self.fc(self._captures(verify_hidden[:, :n])))
+        h_ctx = self._encode_context(self._captures(verify_hidden[:, :n]))
         kv = self._context_kv(h_ctx)
         for r, ring in enumerate(rows):
             if new_tokens[r]:

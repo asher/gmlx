@@ -42,7 +42,9 @@ _kernel = None
 
 def enabled() -> bool:
     """GMLX_Q4_PLE_PREFILL_FUSE=0 runs the op chain."""
-    return env_bool("GMLX_Q4_PLE_PREFILL_FUSE", True)
+    return (mx.metal.is_available()
+            and mx.default_device().type == mx.DeviceType.gpu
+            and env_bool("GMLX_Q4_PLE_PREFILL_FUSE", True))
 
 
 def conv_supported(conv_state, rows, weight, dilation) -> bool:
