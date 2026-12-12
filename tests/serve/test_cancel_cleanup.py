@@ -70,10 +70,15 @@ def _engine(rg):
 
 def _sharing_engine(rg):
     """An engine whose prompt batches take several rows. Other tests'
-    installs can cap the decode width, which serializes prefill."""
+    installs can cap the decode width, which serializes prefill: the
+    engine then clamps its prompt batch to one row at init and keeps that
+    clamp and its short-row group width, so both are reset with the
+    widths."""
     gen = _engine(rg)
     gen.completion_batch_size = 32
     gen.prefill_batch_size = 8
+    gen._kq_pbs_clamped = False
+    gen._kq_short_group_width = 8
     return gen
 
 
